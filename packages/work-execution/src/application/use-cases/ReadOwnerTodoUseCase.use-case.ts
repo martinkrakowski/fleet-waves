@@ -24,9 +24,10 @@
  */
 
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
-import { OWNER_ITEM_LIMITS } from '@fleet/operator-coordination';
+import { OWNER_ITEM_LIMITS, OWNER_QUESTION_MAX_BLOCKS } from '@fleet/operator-coordination';
 
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
+import { MAX_LANE_WAITS_BOARD_LANES } from '../../domain/lane-waits.js';
 import { LANE_RUN_PARK_REASONS } from '../../domain/lane-run-records.js';
 import type { LaneRunParkReason } from '../../domain/lane-run-records.js';
 import { deriveOwnerEntries, type BoardOwnerEntry } from '../../domain/owner-entries.js';
@@ -71,11 +72,18 @@ import type {
  */
 export const QUESTION_TITLE_MAX_CODE_POINTS = 200 as const;
 
-/** Code points refused everywhere as format controls: C0, DEL/C1 and bidi/line-separator controls. */
+/**
+ * Code points refused everywhere as format controls: C0, DEL/C1, the direction
+ * marks, the bidi and line-separator controls and the byte order mark.
+ */
 function isForbiddenControlCodePoint(codePoint: number): boolean {
   return (
     codePoint < 0x20 ||
     (codePoint >= 0x7f && codePoint <= 0x9f) ||
+    codePoint === 0x061c ||
+    codePoint === 0x200e ||
+    codePoint === 0x200f ||
+    codePoint === 0xfeff ||
     codePoint === 0x2028 ||
     codePoint === 0x2029 ||
     (codePoint >= 0x202a && codePoint <= 0x202e) ||
@@ -117,9 +125,11 @@ export function isOwnerItemSubject(value: unknown): value is string {
 }
 
 /**
- * The question title as the writer's `OwnerQuestion.readText` screens it:
- * bounded single-line plain text, control-free and never secret-shaped (the
- * writer's byte bound is mirrored as its code-point superset above).
+ * A question title a reader may show: bounded single-line plain text,
+ * control-free and never secret-shaped. This is narrower than what the writer's
+ * `OwnerQuestion.readText` accepts, so `OwnerItemsReadAdapter` shows a fixed
+ * title in place of a stored one that fails it (the writer's byte bound is
+ * mirrored as its code-point superset above).
  */
 export function isQuestionTitle(value: unknown): value is string {
   return typeof value === 'string' && isPlainBoundedText(value, QUESTION_TITLE_MAX_CODE_POINTS);
@@ -164,6 +174,16 @@ const UNREAD_LANE_READINGS: readonly SourceReading[] = [
  * lane bound (the waits reader's `MAX_LANE_WAITS_BOARD_LANES`) works in.
  */
 const BOARD_LANES_READ_LIMIT = 10_000 as const;
+
+/**
+ * The most owner entries one board may carry, owner items and questions
+ * together: the two read limits, capped at the bound the waits reader puts on
+ * the same list, so that both readers take the same number of entries.
+ */
+const BOARD_OWNER_ENTRIES_READ_LIMIT = Math.min(
+  OWNER_ITEMS_READ_LIMIT + OWNER_QUESTIONS_READ_LIMIT,
+  MAX_LANE_WAITS_BOARD_LANES,
+);
 
 /** The most badges one lane card may carry: attempts, runs, PRs and declarations across rounds. */
 const BOARD_BADGES_READ_LIMIT = 256 as const;
@@ -384,7 +404,7 @@ function validatedQuestionFact(value: unknown, isProxy: ProxyDetector): BoardQue
   if (!isCanonicalIso(snapped.askedAtIso)) {
     return null;
   }
-  const blocks = validatedBlocks(snapped.blocks, OWNER_ITEM_BLOCKS_READ_LIMIT, isProxy);
+  const blocks = validatedBlocks(snapped.blocks, OWNER_QUESTION_MAX_BLOCKS, isProxy);
   if (blocks === null) {
     return null;
   }
@@ -765,7 +785,7 @@ function validatedBoardOutcome(value: unknown, isProxy: ProxyDetector): BoardVie
     }
     lanes.push(lane);
   }
-  const entryElements = denseElements(board.ownerItems, OWNER_ITEMS_READ_LIMIT, isProxy);
+  const entryElements = denseElements(board.ownerItems, BOARD_OWNER_ENTRIES_READ_LIMIT, isProxy);
   if (entryElements === null) {
     return null;
   }

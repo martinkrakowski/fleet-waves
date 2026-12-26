@@ -91,6 +91,11 @@
   },
   {
     "method": "GET",
+    "path": "/v1/attempts/[id]/tail",
+    "envelope": "stream"
+  },
+  {
+    "method": "GET",
     "path": "/v1/attention",
     "envelope": [
       "operationId",
@@ -455,6 +460,15 @@
     ]
   },
   {
+    "method": "GET",
+    "path": "/v1/reaper/findings",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
     "method": "POST",
     "path": "/v1/relays",
     "envelope": [
@@ -466,6 +480,24 @@
   {
     "method": "POST",
     "path": "/v1/relays/[id]/acknowledgement",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/v1/requests",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/v1/requests/[id]",
     "envelope": [
       "operationId",
       "code",
@@ -619,6 +651,15 @@
   {
     "method": "POST",
     "path": "/v1/seats/observations",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "GET",
+    "path": "/v1/settings",
     "envelope": [
       "operationId",
       "code",

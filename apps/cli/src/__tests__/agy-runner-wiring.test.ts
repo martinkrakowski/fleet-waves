@@ -21,7 +21,7 @@ import type {
   WorkOrderRecord,
 } from '@fleet/work-execution';
 
-import { createFleetCliRuntime } from '../composition.js';
+import { createFleetCliRuntime, editOnlyModeOf } from '../composition.js';
 
 const BASE = '0'.repeat(40);
 
@@ -350,5 +350,51 @@ describe('AG-5: agy runner wiring in the CLI root', () => {
     if (result.outcome === 'unknown' || result.outcome === 'still-running') {
       expect(result.reason).toContain('agy-run --abort');
     }
+  });
+
+  it('a stop through the composed runner reads the stored attempt', async () => {
+    const runtime = createFleetCliRuntime({ installation: makeInstallationWithAgy('edit-only') });
+    const stop = async (id: string, overrides: Partial<AttemptRecord>) => {
+      await runtime.execution.attemptRepository.saveAttempt(
+        storedAttempt({
+          id,
+          worktreePath: `/tmp/fleet-agy-worktrees/agy-example/${id}`,
+          sessionId: `agy-${id}`,
+          ...overrides,
+        }),
+      );
+      return runtime.execution.stopAttempt.stopAttempt({ attemptId: id });
+    };
+
+    const ended = await stop('attempt-ended-1', { agyRunUsage: { tokensTotal: 6, wallSeconds: 1.5 } });
+    // The configured agy-run does not exist, so only a stop that runs no command ends the attempt.
+    expect(ended.outcome).toBe('terminated');
+    const open = await stop('attempt-open-1', {});
+    expect(open).toMatchObject({ reason: expect.stringContaining('agy-run --abort') });
+  });
+});
+
+describe('the edit-only mode of a recorded agy host', () => {
+  type ModelHosts = Parameters<typeof editOnlyModeOf>[1];
+  const attemptOn = (hostName: string): AttemptRecord =>
+    ({ runner: { kind: 'agy', hostName } }) as unknown as AttemptRecord;
+
+  function fullHost(worktreeHost?: string): HostSection {
+    const host = agyHostFixture('agy-full', 46103, 'full');
+    return worktreeHost === undefined
+      ? host
+      : ({ ...host, runner: { ...host.runner, worktreeHost } } as HostSection);
+  }
+
+  it('is edit-only for a full host that names a worktreeHost', () => {
+    expect(editOnlyModeOf(attemptOn('agy-full'), { 'agy-full': fullHost('local') } as unknown as ModelHosts)).toBe(
+      'edit-only',
+    );
+    expect(editOnlyModeOf(attemptOn('agy-full'), { 'agy-full': fullHost() } as unknown as ModelHosts)).toBe(
+      'not-edit-only',
+    );
+    expect(
+      editOnlyModeOf(attemptOn('agy-gone'), { 'agy-full': fullHost('local') } as unknown as ModelHosts),
+    ).toBe('unknown');
   });
 });

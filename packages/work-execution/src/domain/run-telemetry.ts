@@ -25,7 +25,7 @@ import type { TelemetryAttributeValue, TelemetrySpanKind } from './run-telemetry
 export const TELEMETRY_SPAN_NAMES = [
   'lane-run', 'round', 'prepare', 'dispatch', 'attempt', 'usage', 'collect', 'reconcile', 'stop', 'gate',
   'brief-check', 'code-review', 'pre-merge', 'review', 'accept', 'open-pr', 'push', 'merge', 'ci', 'ci-wait',
-  'park', 'stop-request', 'seat-call',
+  'park', 'stop-request', 'seat-call', 'agy-guard',
 ] as const;
 export type TelemetrySpanName = (typeof TELEMETRY_SPAN_NAMES)[number];
 

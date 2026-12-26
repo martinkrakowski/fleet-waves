@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   hardenedGitArgv,
+  AgyRunnerAdapter,
+  AgyWorktreeRunnerAdapter,
   type AttemptRecord,
   type AttemptRunnerRecord,
   type CommandExecutorPort,
@@ -209,6 +211,7 @@ function composedHarness(options: {
   readonly relayExecutor?: ReturnType<typeof makeExecutor>;
   readonly resolveRelayTarget?: RelayTargetResolver;
   readonly pullRequestReads?: readonly unknown[];
+  readonly options?: ComposeExecutionHostsInput['options'];
 }): ComposedHarness {
   const relayExecutor = options.relayExecutor ?? makeExecutor();
   hostMock.resolve = () => ({ ok: true, executor: relayExecutor, hostSpec: {} });
@@ -224,6 +227,7 @@ function composedHarness(options: {
   const readGitHeadOverSsh = vi.fn(async () => HEAD_A);
   const readGitHeadLocally = vi.fn(async () => HEAD_A);
   const input: ComposeExecutionHostsInput = {
+    ...(options.options === undefined ? {} : { options: options.options }),
     roleExecutors: { worktree: {} as never, orchestrator: {} as never, verifier: {} as never },
     reviewLocatorRef: { locator: undefined },
     runnerProfile: undefined as never,
@@ -708,6 +712,74 @@ describe('agy relay head verification and push', () => {
     expect(unsafeNested.runGitCommand).not.toHaveBeenCalled();
   });
 
+  it('an agy attempt whose worktree another host holds verifies HEAD there and pushes it', async () => {
+    const attempt = makeAttempt('att-1', AGY_RUNNER, false);
+    const composed = composedHarness({});
+    hostMock.resolve = () => ({
+      ok: true,
+      executor: composed.relayExecutor,
+      hostSpec: {},
+      worktreeHostName: 'lane-host',
+    });
+    await composed.attemptRepository.saveAttempt(attempt);
+
+    const result = await composed.forgeAction.performForgeAction(request('push-and-open-pr'));
+
+    expect(result).toEqual({ outcome: 'executed', pullRequestNumber: 12, headSha: HEAD_A });
+    expect(composed.readGitHeadOverSsh).toHaveBeenCalledWith(CONTAINER_WORKTREE, SSH_ALIAS);
+    expect(composed.relayExecutor.run).not.toHaveBeenCalled();
+    expect(composed.runGitCommand.mock.calls).toEqual([
+      [['fetch', '--force', '--', `${SSH_ALIAS}:${CONTAINER_WORKTREE}`, `${HEAD_A}:refs/heads/${BRANCH}`]],
+      [['push', '-f', 'origin', `${HEAD_A}:refs/heads/${BRANCH}`]],
+    ]);
+  });
+
+  it('an agy attempt whose worktree another host holds is not pushed after its HEAD moved', async () => {
+    const composed = composedHarness({});
+    hostMock.resolve = () => ({
+      ok: true,
+      executor: composed.relayExecutor,
+      hostSpec: {},
+      worktreeHostName: 'lane-host',
+    });
+    composed.readGitHeadOverSsh.mockResolvedValue(HEAD_B);
+    await composed.attemptRepository.saveAttempt(makeAttempt('att-1', AGY_RUNNER, false));
+
+    const result = await composed.forgeAction.performForgeAction(request('push-and-open-pr'));
+
+    expect(result).toEqual({
+      outcome: 'refused',
+      refusalKind: 'other',
+      reason: `Moved head: branch ${BRANCH} is at ${HEAD_B}, expected ${HEAD_A}`,
+    });
+    expect(composed.runGitCommand).not.toHaveBeenCalled();
+  });
+
+  it('an agy attempt whose named worktree host does not resolve is refused and never read from a relay', async () => {
+    const composed = composedHarness({
+      options: {
+        installation: {
+          schemaVersion: 2,
+          hosts: { 'agy-lanes': { roles: ['lane-runner'], runner: { kind: 'agy', worktreeHost: 'lane-host' } } },
+        },
+      } as unknown as ComposeExecutionHostsInput['options'],
+      resolveRelayTarget: relayTargetFromHandoff,
+    });
+    const reason = 'recorded host lane-host changed or was removed';
+    hostMock.resolve = (recorded) =>
+      (recorded as AttemptRunnerRecord).hostName === LANE_HOST.hostName
+        ? { ok: true, executor: composed.relayExecutor, hostSpec: {} }
+        : { ok: false, reason };
+    await composed.attemptRepository.saveAttempt(makeAttempt('att-1', AGY_RUNNER, true));
+
+    const result = await composed.forgeAction.performForgeAction(request('push-and-open-pr'));
+
+    expect(result.outcome).toBe('ambiguous');
+    expect(composed.relayExecutor.run).not.toHaveBeenCalled();
+    expect(composed.runGitCommand).not.toHaveBeenCalled();
+    expect(composed.runGh).not.toHaveBeenCalled();
+  });
+
   it('opencode and legacy attempts keep existing worktree head check and seed behaviour unchanged', async () => {
     const opencodeAttempt = makeAttempt('att-1', LANE_HOST, false);
     const resolveRelayTarget = vi.fn(() => relayOf());
@@ -761,5 +833,71 @@ describe('relay target from handoff', () => {
     });
     expect(relayTargetFromHandoff(makeAttempt('att-1', AGY_RUNNER, false))).toBeNull();
     expect(relayTargetFromHandoff({ ...makeAttempt('att-1', AGY_RUNNER, false), handoff: null })).toBeNull();
+  });
+});
+
+describe('agy runners of a host that names a worktree host', () => {
+  function compose(worktreeHost: string | undefined, resolves = true) {
+    hostMock.resolve = () =>
+      resolves ? { ok: true, executor: makeExecutor(), hostSpec: {} } : { ok: false, reason: 'gone' };
+    const hosts = {
+      'agy-lanes': {
+        transport: 'ssh',
+        sshAlias: 'agy-ssh',
+        worktreeRoot: '/srv/agy/worktrees',
+        roles: ['lane-runner'],
+        runner: {
+          kind: 'agy',
+          guard: { sshAlias: 'guard-ssh', command: '/opt/guard --check-hashes' },
+          ...(worktreeHost === undefined ? {} : { worktreeHost }),
+        },
+      },
+    };
+    const composed = composeExecutionHosts({
+      options: { installation: { hosts } } as never,
+      installationModel: { hosts } as never,
+      agyHost: { name: 'agy-lanes', mode: 'edit-only', sshAlias: 'agy-ssh' },
+      roleExecutors: { worktree: {} as never, orchestrator: {} as never, verifier: {} as never },
+      reviewLocatorRef: { locator: undefined },
+      runnerProfile: undefined as never,
+      executorForHostName: () => ({ ok: true, executor: makeExecutor() }),
+      runGhSubprocess: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      ghBinaryCandidates: [],
+      forgeRead: {} as never,
+      forgeActionOverrides: () => ({}),
+      readGitHeadOverSsh: async () => HEAD_A,
+      readGitHeadLocally: async () => HEAD_A,
+      readGitHead: async () => HEAD_A,
+      headRouteForExecutor: () => ({ route: 'ssh', alias: SSH_ALIAS }),
+      runGitCommand: async () => '',
+    });
+    const recorded = composed.runnerForAttempt.runnerForAttempt({
+      runner: { ...AGY_RUNNER, model: null },
+    });
+    return { dispatch: composed.agyRunner, recorded };
+  }
+
+  const guardOf = (runner: unknown): unknown =>
+    (runner as { options: { guard?: unknown } }).options.guard;
+
+  it('wraps both the dispatch runner and the recorded-attempt runner, with the guard', () => {
+    const { dispatch, recorded } = compose('lane-host');
+    expect(dispatch).toBeInstanceOf(AgyWorktreeRunnerAdapter);
+    expect(recorded.ok && recorded.runner).toBeInstanceOf(AgyWorktreeRunnerAdapter);
+    const inner = (recorded as unknown as { runner: { options: { inner: unknown } } }).runner.options.inner;
+    expect(guardOf(inner)).toBeDefined();
+  });
+
+  it('leaves a host without a worktree host as it was', () => {
+    const { dispatch, recorded } = compose(undefined);
+    expect(dispatch).toBeInstanceOf(AgyRunnerAdapter);
+    expect(recorded.ok && recorded.runner).toBeInstanceOf(AgyRunnerAdapter);
+    expect(recorded.ok && guardOf(recorded.runner)).toBeUndefined();
+  });
+
+  it('gives a homed host no runner when its worktree host does not resolve', () => {
+    const { dispatch, recorded } = compose('lane-host', false);
+    expect(dispatch).toBeUndefined();
+    expect(recorded.ok).toBe(false);
   });
 });

@@ -1008,4 +1008,51 @@ describe("createFleetWebApiClient", () => {
       expect(workOrderSeats.fallbackReason).toContain("/v1/work-orders/wo-1/seats");
     });
   });
+
+  describe("fetchReaperFindings", () => {
+    const reaperReader = (client: ReturnType<typeof createFleetWebApiClient>) =>
+      client.fetchReaperFindings!;
+
+    it("uses /v1/reaper/findings with no query when none is given", async () => {
+      requestedUrls = [];
+      const client = clientWith(() =>
+        Promise.resolve(jsonResponse(200, { ok: true })),
+      );
+
+      await reaperReader(client)({}, null);
+
+      expect(requestedUrls).toEqual([`${BASE_URL}/v1/reaper/findings`]);
+    });
+
+    it("encodes limit into the query string", async () => {
+      requestedUrls = [];
+      const client = clientWith(() =>
+        Promise.resolve(jsonResponse(200, { ok: true })),
+      );
+
+      await reaperReader(client)({ limit: 200 }, null);
+
+      expect(requestedUrls).toEqual([`${BASE_URL}/v1/reaper/findings?limit=200`]);
+    });
+
+    it("invents nothing when unserved", async () => {
+      const client = clientWith(() =>
+        Promise.resolve(
+          jsonResponse(NOT_IMPLEMENTED_STATUS, {
+            operationId: "op-1",
+            code: "NOT_IMPLEMENTED",
+            result: null,
+          }),
+        ),
+      );
+      const fallback = { findings: [] };
+
+      const view = await reaperReader(client)({}, fallback);
+
+      expect(view.source).toBe("fixture-fallback");
+      expect(view.status).toBe(501);
+      expect(view.data).toBe(fallback);
+      expect(view.data.findings).toEqual([]);
+    });
+  });
 });

@@ -1,8 +1,8 @@
 /** The shared step context and the shared act helpers of AdvanceLaneRunUseCase (AL-1). */
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunRefusal, AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
+import { readAgyGuardChecks } from '../../../domain/agy-guard-check.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
-import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunFacts } from '../../../domain/lane-run-decider.js';
 import type { PremergeCarry } from '../../../domain/receipt-carry.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
@@ -21,15 +21,13 @@ import { classifyPark } from '../../../domain/park-class.js';
 import { decideConductorReviewOutcome, } from '../../../domain/lane-run-decider.js';
 import { buildLaneRunStepKey, laneRunParkLabelKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import { autoParkLabel, citationClearedAtLatestReviewHead, escalationRefusalOf, parkLabelOf, seatParkCountOf } from '../../../domain/park-label.js';
-import { CI_UNREADABLE_COUNT_CAP, LANE_RUN_MAX_ROUND, ciUnreadableCountOf, laneRunFixRoundLimitOf, resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
+import { CI_UNREADABLE_COUNT_CAP, ciUnreadableCountOf, laneRunFixRoundLimitOf, resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
 import { readBoundedDenseArray } from '../../../domain/plain-record-reads.js';
 import { canEnterLaneRunState, checkParkEscalation, workOrderReleaseFor } from '../../../domain/lane-run-transitions.js';
-import { SEAT_ESCALATION_ELIGIBLE_REASONS } from '../../../domain/park-escalation.js';
 import type { ParkEscalationMode, SEAT_ESCALATION_MODE } from '../../../domain/park-escalation.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { workOrderHoldFacts } from '../work-order-hold-facts.js';
-import { runSeatPlanOf } from '../gather-seat-selection-facts.js';
 
 /** What every advance step reads: the use case's dependencies. Per call, never per run. */
 export interface AdvanceStepContext {
@@ -146,7 +144,8 @@ function parkNeedsOwnerQuestion(reason: LaneRunParkReason, qualifier: string | n
  * and the park outcome is returned unchanged. No journal entry is written for
  * the notice (the park key is not a journal key shape); a failed notice leaves
  * `questionId` null for the next park (or the reaper) to re-raise under the
- * same key.
+ * same key. A `one-way-door` park never saves the id: a saved id keeps a merged
+ * PR from ending the run, so the keyed ask answers `exists` on later advances.
  */
 /** The park notice key for one park ordinal: `<runId>/park@<n>`. */
 export function parkNoticeKey(runId: string, parkOrdinal: number): string {
@@ -182,6 +181,50 @@ async function parkCausesFor(
     return { causes: read.causes, escalation: read.escalation, state: listed ? 'listed' : 'none' };
   } catch {
     return { causes: [], escalation: null, state: 'unreadable' };
+  }
+}
+
+/** The park reasons a refused start can end in. */
+const REFUSED_START_PARK_REASONS: readonly LaneRunParkReason[] = [
+  'seat-plan-exhausted', 'fix-seats-exhausted', 'escalation-seat-unavailable', 'step-refused',
+];
+
+/** True when the run's latest step result is the refusal of the dispatch that minted the attempt. */
+async function endedOnRefusedStart(ctx: AdvanceStepContext, runId: string, attemptId: string): Promise<boolean> {
+  const entries = await ctx.deps.runJournal.listForRun(runId);
+  const last = [...entries].reverse().find((entry) => entry.kind === 'result' && parseLaneRunKey(entry.key)?.kind === 'step');
+  const parsed = last === undefined ? null : parseLaneRunKey(last.key);
+  return (
+    last?.outcome === 'refused' &&
+    parsed?.kind === 'step' &&
+    parsed.step === 'dispatch' &&
+    entries.some((entry) => entry.kind === 'intent' && entry.key === last.key && entry.mintedId === attemptId)
+  );
+}
+
+/**
+ * The last guard check of the run's newest attempt when it was not clean and the park follows from that
+ * start's refusal, so the notice says why the lane host refused it. A later park for another cause gets
+ * none. An attempt or journal that cannot be read adds nothing and never blocks the notice.
+ */
+async function failedGuardCheckOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  reason: LaneRunParkReason,
+): Promise<Pick<LaneRunParkRequest, 'agyGuardCheck'>> {
+  const attemptId = record.attemptIds.at(-1);
+  if (attemptId === undefined || !REFUSED_START_PARK_REASONS.includes(reason)) {
+    return {};
+  }
+  try {
+    const attempt = await ctx.deps.attemptRepo.findAttemptById(attemptId);
+    const last = readAgyGuardChecks(attempt?.agyGuardChecks)?.at(-1);
+    if (last === undefined || last.outcome === 'clean') {
+      return {};
+    }
+    return (await endedOnRefusedStart(ctx, record.runId, attemptId)) ? { agyGuardCheck: last } : {};
+  } catch {
+    return {};
   }
 }
 
@@ -222,12 +265,13 @@ export async function raiseParkNotice(
         ? { findings: parkedFindings }
         : {}),
       ...(causes === null ? {} : { causes: causes.causes, causesState: causes.state, ...(causes.escalation === null ? {} : { escalation: causes.escalation }) }),
+      ...(await failedGuardCheckOf(ctx, record, reason)),
     };
     await parkNotice.recordParkAttention(parkRequest);
     if (parkNeedsOwnerQuestion(reason, qualifier)) {
       const asked = await parkNotice.askParkQuestion(parkRequest);
       const questionId = asked.outcome === 'recorded' || asked.outcome === 'exists' ? asked.questionId : undefined;
-      if (questionId !== undefined) {
+      if (questionId !== undefined && reason !== 'one-way-door') {
         const current = await ctx.deps.runRepo.get(record.runId);
         if (current !== null && current.parked !== null && current.parked.questionId === null) {
           await saveOrRefuse(ctx,
@@ -567,24 +611,6 @@ export async function recordProviderRefusal(
   }
 }
 
-/** Why an already-escalated run has no escalation seat: unconfigured, free-barred, unknown (the bar is unreadable), else not in the plan's fix seats. */
-async function escalationUnavailableCauseOf(ctx: AdvanceStepContext, record: LaneRunRecord): Promise<string> {
-  const configured = typeof ctx.deps.escalationSeat === 'string' ? ctx.deps.escalationSeat.trim() : '';
-  if (configured === '') {
-    return 'escalation-seat-unconfigured';
-  }
-  try {
-    const barred = ctx.deps.freeSeatBar === undefined ? [] : await ctx.deps.freeSeatBar(record.workOrderId, 'fix');
-    if (barred.includes(configured)) {
-      return 'escalation-seat-free-barred';
-    }
-  } catch {
-    // An unreadable bar cannot name the cause.
-    return 'escalation-seat-unknown';
-  }
-  return 'escalation-seat-not-in-plan';
-}
-
 export async function performPark(ctx: AdvanceStepContext,
   record: LaneRunRecord,
   reason: LaneRunParkReason,
@@ -630,8 +656,8 @@ export async function performPark(ctx: AdvanceStepContext,
     // CB16: a park clears the unreadable-CI counter, so a resumed run counts afresh.
     ...(record.ciUnreadable != null ? { ciUnreadable: null } : {}),
     // R7b2a: a re-park never carries an escalation forward; the once-per-run marker in the journal keeps it final.
-    // The resumable `escalation-seat-unavailable` park is the exception: its resume returns to fixing, and the
-    // escalation round needs the recorded seat and park findings to prepare on the same findings.
+    // The `escalation-seat-unavailable` park is the exception: it keeps the recorded escalation. A resume
+    // returns to fixing and parks the same way again.
     ...(record.seatEscalation != null && reason !== 'escalation-seat-unavailable' ? { seatEscalation: null } : {}),
   };
   const saved = await saveOrRefuse(ctx, parkedRecord, request);
@@ -644,7 +670,7 @@ export async function performPark(ctx: AdvanceStepContext,
   }
   await recordAutoParkLabel(ctx, request, reason);
   if (reason === 'escalation-seat-unavailable') {
-    await recordEscalationRefusal(ctx, request, await escalationUnavailableCauseOf(ctx, record));
+    await recordEscalationRefusal(ctx, request, 'escalation-seat-unconfigured');
   }
   // F198: preserve and NAME the worktree this run leaves behind, so work no
   // commit carries is discoverable instead of orphaned. Never resets, never
@@ -884,37 +910,6 @@ export async function dirtyWorktreeFactOf(
   return headAdvanced === undefined ? undefined : { trackedFilesChanged: bounded.length, headAdvanced };
 }
 
-export type SeatEscalationPrecheck =
-  | { readonly ok: true }
-  | {
-      readonly ok: false;
-      readonly reason: 'prior-not-collected-or-cancelled' | 'missing-seat-plan' | 'escalation-seat-not-in-plan';
-    };
-
-/**
- * R7b guards that read stored records: the latest attempt must be collected or
- * cancelled, and the escalation seat must be a fix seat of the frozen plan on
- * the first attempt. Pure; a refusal keeps the run parked.
- */
-export function seatEscalationPrecheck(
-  gathered: GatheredLaneRunFacts,
-  escalationSeat: string | null | undefined,
-): SeatEscalationPrecheck {
-  const attempt = gathered.facts.attempt;
-  if (attempt === null || (attempt.phase !== 'collected' && attempt.phase !== 'cancelled')) {
-    return { ok: false, reason: 'prior-not-collected-or-cancelled' };
-  }
-  const runPlan = runSeatPlanOf(gathered.attemptRecords);
-  if (runPlan === null) {
-    return { ok: false, reason: 'missing-seat-plan' };
-  }
-  const wanted = typeof escalationSeat === 'string' ? escalationSeat.trim() : '';
-  if (!runPlan.getSeats('fix').some((seat) => seat.id === wanted)) {
-    return { ok: false, reason: 'escalation-seat-not-in-plan' };
-  }
-  return { ok: true };
-}
-
 /**
  * Escalate a parked `fix-no-progress` run into `fixing` (`commit-pending`)
  * once, when the worktree has tracked uncommitted edits (CE1w). Every refusal
@@ -922,19 +917,6 @@ export function seatEscalationPrecheck(
  * its fix-round limit is not escalated (`fixingRules` would re-park
  * `blocker-after-round-2` on the next tick). The round check and the halt /
  * pending-intent guards are O(1) and run before any port read.
- *
- * R7b: when `deps.escalationSeat` is a non-empty string, a park at round 2 or
- * above whose reason is in `SEAT_ESCALATION_ELIGIBLE_REASONS` may escalate to
- * that seat instead (`checkParkEscalation` decides, with no worktree read).
- * The conduct entry into `fixing` itself carries `mode: 'escalation-seat'`, so
- * the once-per-run marker is in the journal before the save and before any
- * dispatch: a crash between them can never permit a second escalation. The
- * marker is also what the next advance reads (`laneRunSeatEscalated`): it
- * places the one escalation fix attempt in the last round and binds it to the
- * escalation seat (`implementerSeatOf`, `PrepareFixAttemptRequest.escalationSeatId`),
- * in a fresh attempt that never resumes the parked session. When the key is
- * absent every path above is unchanged. A run started with a lower fix-round
- * limit never escalates to the seat: its next step is a smaller unit.
  */
 export async function tryEscalatePark(
   ctx: AdvanceStepContext,
@@ -945,37 +927,20 @@ export async function tryEscalatePark(
   if (request.halted === true || gathered.facts.pendingIntent !== null) {
     return STAY_PARKED;
   }
-  const escalationSeat = ctx.deps.escalationSeat;
-  const seatConfigured = typeof escalationSeat === 'string' && escalationSeat.trim().length > 0;
   const limit = laneRunFixRoundLimitOf(record);
-  const seatEscalation =
-    seatConfigured &&
-    limit >= LANE_RUN_MAX_ROUND &&
-    Number.isSafeInteger(record.round) &&
-    record.round >= 2 &&
-    (SEAT_ESCALATION_ELIGIBLE_REASONS as readonly unknown[]).includes(record.parked?.reason);
-  if (!seatEscalation) {
-    // O(1). Entering `fixing` from the last fix round mints one past the
-    // limit, which `fixingRules` parks immediately.
-    if (!Number.isSafeInteger(record.round) || record.round >= limit) {
-      return STAY_PARKED;
-    }
-    // PF8: only a `fix-no-progress` park is ever escalated (`decideParkEscalation`
-    // stays parked for every other reason), so the worktree inspection (several
-    // remote calls) runs for that reason alone. The stay is the same one the
-    // check below would return.
-    if (record.parked?.reason !== 'fix-no-progress') {
-      return STAY_PARKED;
-    }
+  // O(1). Entering `fixing` from the last fix round mints one past the
+  // limit, which `fixingRules` parks immediately.
+  if (!Number.isSafeInteger(record.round) || record.round >= limit) {
+    return STAY_PARKED;
   }
-  if (seatEscalation) {
-    const precheck = seatEscalationPrecheck(gathered, escalationSeat);
-    if (!precheck.ok) {
-      await recordEscalationRefusal(ctx, request, precheck.reason);
-      return STAY_PARKED;
-    }
+  // PF8: only a `fix-no-progress` park is ever escalated (`decideParkEscalation`
+  // stays parked for every other reason), so the worktree inspection (several
+  // remote calls) runs for that reason alone. The stay is the same one the
+  // check below would return.
+  if (record.parked?.reason !== 'fix-no-progress') {
+    return STAY_PARKED;
   }
-  const dirtyWorktree = seatEscalation ? undefined : await dirtyWorktreeFactOf(ctx, gathered.latestAttempt);
+  const dirtyWorktree = await dirtyWorktreeFactOf(ctx, gathered.latestAttempt);
   // The escalation history is a fresh journal read. The value is untrusted:
   // a non-array, a throwing Proxy or an over-long list stays parked inside
   // `checkParkEscalation` / `decideParkEscalation`, and a throw from the
@@ -995,21 +960,11 @@ export async function tryEscalatePark(
       expectedRevision: record.revision,
       history: history as readonly unknown[],
       dirtyWorktree,
-      ...(seatEscalation
-        ? {
-            escalationSeat,
-            reviewerModel: ctx.deps.reviewerModel ?? null,
-            ...(ctx.deps.isProxy === undefined ? {} : { isProxy: ctx.deps.isProxy }),
-          }
-        : {}),
     });
   } catch {
     return STAY_PARKED;
   }
   if (!check.ok) {
-    if (seatEscalation && check.reason === 'escalation-seat-equals-reviewer') {
-      await recordEscalationRefusal(ctx, request, check.reason);
-    }
     return STAY_PARKED;
   }
   const built = buildLaneRunStepKey({
@@ -1027,26 +982,18 @@ export async function tryEscalatePark(
   if (!canEnterLaneRunState('parked', check.to, null, false, undefined, true)) {
     return { outcome: 'refused', reason: 'illegal-transition' };
   }
-  // R7b2a: the decision payload rides on the saved record across driver ticks. A record that
-  // would not save is refused here, before the once-per-run marker is journalled.
   const escalated: LaneRunRecord = {
     ...record,
     parked: null,
     revision: record.revision + 1,
     // AB-TP4A: a park-exit escalation clears any outstanding review-transport retry.
     ...(record.reviewTransportRetry != null ? { reviewTransportRetry: null } : {}),
-    ...(seatEscalation
-      ? { seatEscalation: { seat: check.seat ?? '', freshSession: true as const, findings: check.findings ?? [] } }
-      : {}),
   };
-  if (seatEscalation && (check.seat === undefined || check.freshSession !== true || !LaneRun.create(escalated, ctx.deps.isProxy).success)) {
-    return STAY_PARKED;
-  }
   const intentRefusal = await appendRunIntent(ctx, request, built.key, null);
   if (intentRefusal !== null) {
     return refusedResult(intentRefusal);
   }
-  const conducted = await appendConduct(ctx, request, check.to, seatEscalation ? check.mode : null);
+  const conducted = await appendConduct(ctx, request, check.to);
   if (!conducted.ok) {
     return refusedResult(conducted);
   }

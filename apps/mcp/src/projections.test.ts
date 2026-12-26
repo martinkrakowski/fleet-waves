@@ -10,6 +10,8 @@ import {
   projectContextProposals,
   projectFanOutCost,
   projectLaneRunList,
+  projectOutstandingCoordination,
+  projectTelemetryStatus,
   projectProjectList,
   projectQuestion,
   projectQuestionResult,
@@ -637,6 +639,15 @@ describe("fan-out cost projections", () => {
     expect(projection.costLine).toBe(
       "3 first passes, cap $1.50 · $0.20 measured over 2 of 2 attempts",
     );
+  });
+
+  it("counts an agy-run attempt that carries a cost as measured", () => {
+    const projection = projectUsageSum([
+      { usage: { source: "agy-run", costUsd: 0.25 } },
+    ]);
+    expect(projection.measured).toBe(1);
+    expect(projection.notMeasured).toBe(0);
+    expect(projection.measuredUsd).toBe(0.25);
   });
 
   it("returns null fanOut and costLine when fanOut is absent, off, or invalid", () => {
@@ -1325,5 +1336,159 @@ describe("seat projections", () => {
     expect(
       projectSeatNext({ outcome: "refused", reason: "seat-available" }).reason,
     ).toBe("seat-available");
+  });
+});
+
+describe("projectOutstandingCoordination", () => {
+  const REQUEST = {
+    id: "r-1",
+    projectId: "p-1",
+    kind: "relay",
+    state: "proposed",
+    actionScope: "scope-1",
+    expectedHeadSha: "abc",
+    proposalDigest: "digest",
+    policyRevision: "pol-1",
+    decisionRevision: "dec-1",
+    grantId: "g-1",
+    consumptions: [{ id: "c-1" }, { id: "c-2" }],
+    acknowledgements: [{ id: "a-1" }],
+    deliveryStatus: "pending",
+    deliveryGapReason: "gap",
+    revision: 4,
+    createdAtIso: "2026-10-31T00:00:00Z",
+    updatedAtIso: "2026-10-31T01:00:00Z",
+    policyGrant: { a: 1 },
+    mergeGrant: { a: 1 },
+    grantRecordVersion: 2,
+    grantAttemptId: "att-1",
+    releaseRoot: "root",
+    releaseNonce: "nonce",
+    shadowImportGrant: { a: 1 },
+    unknownField: "x",
+  };
+  const PROJECTED_REQUEST = {
+    id: "r-1",
+    projectId: "p-1",
+    kind: "relay",
+    state: "proposed",
+    actionScope: "scope-1",
+    expectedHeadSha: "abc",
+    policyRevision: "pol-1",
+    deliveryStatus: "pending",
+    revision: 4,
+    createdAtIso: "2026-10-31T00:00:00Z",
+    updatedAtIso: "2026-10-31T01:00:00Z",
+    consumptionCount: 2,
+    acknowledgementCount: 1,
+  };
+  const OBSERVATION = {
+    observationId: "o-1",
+    projectId: "p-1",
+    eventKind: "kind",
+    sourceAttemptId: "att-1",
+    payloadSummary: "summary",
+    recordedAtIso: "2026-10-31T00:00:00Z",
+  };
+  const NOTHING_READABLE = {
+    undecidedProposals: null,
+    unknownActions: null,
+    unacknowledgedRelays: null,
+    undeliveredObservations: null,
+  };
+
+  it("keeps only the listed fields of a coordination request", () => {
+    const projection = projectOutstandingCoordination({
+      undecidedProposals: [REQUEST],
+      unknownActions: [REQUEST],
+      unacknowledgedRelays: [REQUEST],
+      undeliveredObservations: [],
+      unknownList: [REQUEST],
+    });
+    expect(projection).toEqual({
+      undecidedProposals: [PROJECTED_REQUEST],
+      unknownActions: [PROJECTED_REQUEST],
+      unacknowledgedRelays: [PROJECTED_REQUEST],
+      undeliveredObservations: [],
+    });
+  });
+
+  it("reads each request list from its own field", () => {
+    const projection = projectOutstandingCoordination({
+      undecidedProposals: [{ ...REQUEST, id: "r-undecided" }],
+      unknownActions: [{ ...REQUEST, id: "r-unknown" }],
+      unacknowledgedRelays: [{ ...REQUEST, id: "r-unacknowledged" }],
+    });
+    expect(projection).toMatchObject({
+      undecidedProposals: [{ id: "r-undecided" }],
+      unknownActions: [{ id: "r-unknown" }],
+      unacknowledgedRelays: [{ id: "r-unacknowledged" }],
+    });
+  });
+
+  it("keeps only the listed fields of an undelivered observation", () => {
+    const projection = projectOutstandingCoordination({
+      undeliveredObservations: [{ ...OBSERVATION, unknownField: "x" }],
+    });
+    expect(projection.undeliveredObservations).toEqual([OBSERVATION]);
+  });
+
+  it("answers null for a list it cannot read", () => {
+    const projection = projectOutstandingCoordination({
+      undecidedProposals: { length: 1, 0: REQUEST },
+      unknownActions: "none",
+      unacknowledgedRelays: null,
+    });
+    expect(projection).toEqual(NOTHING_READABLE);
+    expect(
+      projectOutstandingCoordination({
+        undecidedProposals: [{ consumptions: { length: 1 } }],
+      }).undecidedProposals?.[0],
+    ).toMatchObject({ consumptionCount: null, acknowledgementCount: null });
+  });
+
+  it("cuts a long payload summary at 500 characters", () => {
+    const projection = projectOutstandingCoordination({
+      undeliveredObservations: [
+        { ...OBSERVATION, payloadSummary: `${"a".repeat(500)}b` },
+      ],
+    });
+    expect(projection.undeliveredObservations?.[0]?.payloadSummary).toBe(
+      "a".repeat(500),
+    );
+  });
+
+  it("counts a key named constructor like any other", () => {
+    const status = projectConductorStatus({
+      outcome: "listed",
+      schedule: {
+        rows: [{ state: "constructor" }, { state: "constructor" }],
+      },
+    });
+    expect(status).toMatchObject({ byState: { constructor: 2 } });
+    const telemetry = projectTelemetryStatus({ spans: {}, counters: {} });
+    expect(Object.getPrototypeOf(telemetry.spans)).toBeNull();
+    expect(Object.getPrototypeOf(telemetry.counters)).toBeNull();
+  });
+
+  it("never throws on a value of the wrong type", () => {
+    expect(projectOutstandingCoordination(null)).toEqual(NOTHING_READABLE);
+    expect(projectOutstandingCoordination(7)).toEqual(NOTHING_READABLE);
+    expect(projectOutstandingCoordination([REQUEST])).toEqual(NOTHING_READABLE);
+    const projection = projectOutstandingCoordination({
+      undecidedProposals: [null, "text"],
+      undeliveredObservations: [null, "text", { payloadSummary: 5 }],
+    });
+    expect(projection.undecidedProposals).toEqual([]);
+    expect(projection.undeliveredObservations).toEqual([
+      {
+        observationId: null,
+        projectId: null,
+        eventKind: null,
+        sourceAttemptId: null,
+        recordedAtIso: null,
+        payloadSummary: null,
+      },
+    ]);
   });
 });

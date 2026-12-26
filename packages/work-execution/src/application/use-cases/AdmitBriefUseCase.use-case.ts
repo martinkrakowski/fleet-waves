@@ -1,0 +1,268 @@
+/**
+ * Runs the intent, tree, dependency and done checks of one brief, asks `decideBriefAdmission` for the one verdict and
+ * stores one record per (digest, base). A stored verdict other than `unknown` is returned as it is. The request is
+ * read once, through `snapshotPlainData`. A check that throws or cannot be read is `unknown`, never `ready`. It
+ * starts no model and echoes no input text.
+ */
+
+import { snapshotPlainData } from '@fleet/shared';
+import type { IsProxy, PlainDataLimits } from '@fleet/shared';
+
+import { buildAdmissionRecord, decideBriefAdmission } from '../../domain/brief-admission.js';
+import type { AdmissionVerdict, BriefAdmissionDecision, BriefAdmissionRecord } from '../../domain/brief-admission.js';
+import { checkBriefDepends } from '../../domain/brief-depends-check.js';
+import type { BriefDependsCheckAnswer } from '../../domain/brief-depends-check.js';
+import { compareBriefIntent } from '../../domain/brief-intent.js';
+import { changedModulesOf, unlistedTestWarnings } from '../../domain/brief-test-references.js';
+import { briefOwnedPaths, briefTreePaths, checkBriefTree } from '../../domain/brief-tree-check.js';
+import type { BriefTreeEntry } from '../../domain/brief-tree-check.js';
+import type {
+  AdmitBriefPort,
+  AdmitBriefReason,
+  AdmitBriefRequest,
+  AdmitBriefResult,
+} from '../ports/in/AdmitBriefPort.in-port.js';
+import type { JudgeDoneEvidencePort } from '../ports/in/JudgeDoneEvidencePort.in-port.js';
+import type { BriefAdmissionStorePort } from '../ports/out/BriefAdmissionStorePort.out-port.js';
+import type { PinnedCommitReadPort } from '../ports/out/PinnedCommitReadPort.out-port.js';
+
+export interface AdmitBriefDependencies {
+  readonly isProxy: IsProxy;
+  /** The sha256 hex of a string's UTF-8 bytes. */
+  readonly digestText: (value: string) => string;
+  readonly commitRead: PinnedCommitReadPort;
+  readonly doneEvidence: JudgeDoneEvidencePort;
+  readonly store: BriefAdmissionStorePort;
+}
+
+const MAX_BRIEF_LENGTH = 65_536;
+const MAX_ID_LENGTH = 4096;
+const MAX_LOOKUPS = 128;
+const REQUEST_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 2,
+  maxKeys: 7,
+  maxArrayLength: 1024,
+  maxNodes: 2048,
+  maxStringLength: 4 * 1024 * 1024,
+});
+const REQUIRED_KEYS = ['workOrderId', 'repositoryPath', 'baseCommit', 'dispatch', 'notes', 'batchIds'] as const;
+const KEYS: readonly string[] = [...REQUIRED_KEYS, 'candidateNotes'];
+const BASE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+/** A NUL separates the digest fields, and a lone surrogate encodes like any other. */
+const AMBIGUOUS = /[\0\p{Cs}]/u;
+const WORD = /[A-Za-z0-9-]+/g;
+const DEPENDENCY_ID = /^[A-Z][A-Z-]*[0-9]/;
+
+function unknown(reason: AdmitBriefReason): AdmitBriefResult {
+  return Object.freeze({ outcome: 'unknown', verdict: 'unknown', reason });
+}
+
+const INVALID = unknown('invalid-input');
+const TOO_LONG: AdmitBriefResult = Object.freeze({ outcome: 'blocked', verdict: 'format', reason: 'too-long' });
+
+function outcomeOf(verdict: AdmissionVerdict): AdmitBriefResult['outcome'] {
+  if (verdict === 'ready' || verdict === 'unknown') {
+    return verdict;
+  }
+  return 'blocked';
+}
+
+function stored(record: BriefAdmissionRecord): AdmitBriefResult {
+  const { digest, base, verdict, reason } = record;
+  return Object.freeze({ outcome: outcomeOf(verdict), verdict, reason, digest, base });
+}
+
+function isText(value: unknown): value is string {
+  return typeof value === 'string' && !AMBIGUOUS.test(value);
+}
+
+function isId(value: unknown): value is string {
+  return isText(value) && value.length > 0 && value.length <= MAX_ID_LENGTH;
+}
+
+/** A comma joins the batch ids in the digest, so no id may hold one. */
+function isBatch(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((id) => isId(id) && !id.includes(','));
+}
+
+function hasExactKeys(record: object): boolean {
+  return Object.keys(record).every((key) => KEYS.includes(key)) && REQUIRED_KEYS.every((key) => Object.hasOwn(record, key));
+}
+
+function isRequest(value: unknown): value is AdmitBriefRequest {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || !hasExactKeys(value)) {
+    return false;
+  }
+  const request = value as Readonly<Record<string, unknown>>;
+  const { candidateNotes } = request;
+  const candidate = !Object.hasOwn(request, 'candidateNotes') || (isText(candidateNotes) && candidateNotes !== '');
+  return (
+    candidate &&
+    isId(request.workOrderId) &&
+    isId(request.repositoryPath) &&
+    typeof request.baseCommit === 'string' &&
+    BASE.test(request.baseCommit) &&
+    isText(request.dispatch) &&
+    isText(request.notes) &&
+    isBatch(request.batchIds)
+  );
+}
+
+function canonicalText(request: AdmitBriefRequest): string {
+  const { workOrderId, dispatch, notes, candidateNotes = '', batchIds } = request;
+  return [workOrderId, dispatch, notes, candidateNotes, [...batchIds].sort().join(',')].join('\0');
+}
+
+/** Every id-shaped word of a line that names the field: a superset of the ids the dependency check can ask about. */
+function dependencyIds(request: AdmitBriefRequest): readonly string[] {
+  const batch = new Set(request.batchIds);
+  const lines = [request.notes, request.dispatch].flatMap((text) => text.split('\n'));
+  const words = lines.filter((line) => line.includes('DEPENDS:')).flatMap((line) => line.match(WORD) ?? []);
+  return [...new Set(words)].filter((word) => DEPENDENCY_ID.test(word) && !batch.has(word));
+}
+
+/** Set by the tree check when the pinned commit answered for no path. */
+interface CommitSeen {
+  commitUnreadable: boolean;
+}
+
+async function settle(check: () => Promise<AdmissionVerdict> | AdmissionVerdict): Promise<AdmissionVerdict> {
+  try {
+    return await check();
+  } catch {
+    return 'unknown';
+  }
+}
+
+export class AdmitBriefUseCase implements AdmitBriefPort {
+  constructor(private readonly deps: AdmitBriefDependencies) {}
+
+  async execute(input: AdmitBriefRequest): Promise<AdmitBriefResult> {
+    const snapshot = snapshotPlainData(input, this.deps.isProxy, REQUEST_LIMITS);
+    if (!snapshot.ok || !isRequest(snapshot.value)) {
+      return INVALID;
+    }
+    const request = snapshot.value;
+    const { dispatch, notes, candidateNotes = '' } = request;
+    if ([dispatch, notes, candidateNotes].some((text) => text.length > MAX_BRIEF_LENGTH)) {
+      return TOO_LONG;
+    }
+    try {
+      const seen = { commitUnreadable: false };
+      const result = await this.admit(request, seen);
+      const warnings = seen.commitUnreadable ? [] : await this.testWarnings(request);
+      return warnings.length === 0 ? result : Object.freeze({ ...result, warnings: Object.freeze([...warnings]) });
+    } catch {
+      return unknown('store-unreadable');
+    }
+  }
+
+  /** Existing tests of the owned modules that the brief does not own. Never throws, never changes the verdict. */
+  private async testWarnings(request: AdmitBriefRequest): Promise<readonly string[]> {
+    const { repositoryPath, baseCommit, dispatch, notes } = request;
+    try {
+      const owned = briefOwnedPaths(dispatch, notes);
+      const modules = changedModulesOf(owned);
+      if (modules.length === 0 || this.deps.commitRead.findReferencingTests === undefined) {
+        return [];
+      }
+      const found = await this.deps.commitRead.findReferencingTests({ repositoryPath, commit: baseCommit, modules });
+      return found.status === 'read' ? unlistedTestWarnings(found.paths, owned, modules) : ['test-reference-check-unreadable'];
+    } catch {
+      return ['test-reference-check-unreadable'];
+    }
+  }
+
+  /** Only the digest and the store can throw out of here; each check settles itself. */
+  private async admit(request: AdmitBriefRequest, seen: CommitSeen): Promise<AdmitBriefResult> {
+    const digest = this.deps.digestText(canonicalText(request));
+    const found = await this.deps.store.find(digest, request.baseCommit);
+    if (found.status === 'unreadable') {
+      return unknown('store-unreadable');
+    }
+    if (found.status === 'found' && found.record.verdict !== 'unknown') {
+      return stored(found.record);
+    }
+    const decision = await this.decide(request, seen);
+    const built = buildAdmissionRecord({ digest, base: request.baseCommit, ...decision }, this.deps.isProxy);
+    if (!built.ok) {
+      return INVALID;
+    }
+    if (found.status === 'found' && decision.verdict === 'unknown') {
+      return stored(built.record);
+    }
+    return this.keep(built.record);
+  }
+
+  private async keep(record: BriefAdmissionRecord): Promise<AdmitBriefResult> {
+    const saved = await this.deps.store.save(record);
+    if (saved.status === 'stored') {
+      return stored(saved.record);
+    }
+    return unknown(saved.status === 'full' ? 'store-full' : `store-${saved.status}`);
+  }
+
+  private async decide(request: AdmitBriefRequest, seen: CommitSeen): Promise<BriefAdmissionDecision> {
+    const { notes, candidateNotes } = request;
+    const intent = await settle(() => compareBriefIntent(notes, candidateNotes ?? notes, this.deps.isProxy).verdict);
+    const tree = await settle(() => this.checkTree(request, seen));
+    const depends = await settle(() => this.checkDepends(request));
+    const done = await settle(async () => {
+      const answer = await this.deps.doneEvidence.execute({ workOrderId: request.workOrderId });
+      return answer.verdict;
+    });
+    const checks = [
+      { name: 'intent', verdict: intent },
+      { name: 'symbols', verdict: tree },
+      { name: 'citations', verdict: tree },
+      { name: 'depends', verdict: depends },
+      { name: 'done', verdict: done },
+    ];
+    return decideBriefAdmission({ checks }, this.deps.isProxy);
+  }
+
+  private async checkTree(request: AdmitBriefRequest, seen: CommitSeen): Promise<AdmissionVerdict> {
+    const { dispatch, notes } = request;
+    const needed = briefTreePaths(dispatch, notes);
+    if (!needed.ok) {
+      return needed.verdict;
+    }
+    const entries: BriefTreeEntry[] = [];
+    for (const path of needed.paths) {
+      entries.push(await this.readEntry(request, path));
+    }
+    // One unreadable path is that path's fault; every path unreadable is the repository's or the commit's.
+    seen.commitUnreadable = entries.length > 0 && entries.every((entry) => entry.kind === 'unreadable');
+    return checkBriefTree({ dispatch, notes, entries }, this.deps.isProxy).verdict;
+  }
+
+  /** The text read answers for a file; a directory is unreadable as text, so its kind is asked for. */
+  private async readEntry(request: AdmitBriefRequest, path: string): Promise<BriefTreeEntry> {
+    const at = { repositoryPath: request.repositoryPath, commit: request.baseCommit, path };
+    const read = await this.deps.commitRead.readText(at);
+    if (read.status === 'read') {
+      return { path, kind: 'blob', text: read.text };
+    }
+    if (read.status !== 'unreadable') {
+      return { path, kind: read.status, text: '' };
+    }
+    const kind = await this.deps.commitRead.readKind(at);
+    return { path, kind: kind === 'tree' ? 'tree' : 'unreadable', text: '' };
+  }
+
+  /** History is searched only when the texts and the batch alone leave an id unanswered. */
+  private async checkDepends(request: AdmitBriefRequest): Promise<AdmissionVerdict> {
+    const { notes, dispatch, batchIds, repositoryPath, baseCommit } = request;
+    const input = { notes, dispatch, batch: batchIds };
+    const unasked = checkBriefDepends({ ...input, lookup: {} }, this.deps.isProxy);
+    const ids = dependencyIds(request);
+    if (unasked.reason !== 'depends-unreadable' || ids.length > MAX_LOOKUPS) {
+      return unasked.verdict;
+    }
+    const lookup: Record<string, BriefDependsCheckAnswer> = {};
+    for (const token of ids) {
+      lookup[token] = await this.deps.commitRead.commitMentionsToken({ repositoryPath, commit: baseCommit, token });
+    }
+    return checkBriefDepends({ ...input, lookup }, this.deps.isProxy).verdict;
+  }
+}

@@ -72,7 +72,10 @@ function scripted(answers: Record<string, CommandRunResult | 'throw'>): Scripted
   return { executor, commands };
 }
 
+const CONFIG_READ = 'config -z --local --includes --name-only --list';
+
 const CLEAN: Record<string, CommandRunResult | 'throw'> = {
+  [CONFIG_READ]: ok(''),
   'status --porcelain': ok(''),
   'rev-parse --verify -q MERGE_HEAD': exit(1),
   'rev-parse --verify -q REBASE_HEAD': exit(1),
@@ -162,8 +165,10 @@ describe('WorkspaceAdapter refreshFromMain, scripted executor', () => {
           'rev-parse --verify refs/remotes/origin/main^{commit}': ok(SHA_C + '\n'),
           [failing]: answer,
         };
-        const { executor } = scripted(script);
+        const { executor, commands } = scripted(script);
         expect(await adapterOver(executor).refreshFromMain(validRequest)).toMatchObject({ outcome: 'unknown' });
+        // The unanswered command is the one that was reached.
+        expect(commands.at(-1)?.startsWith(failing)).toBe(true);
       }
     }
     // A thrown executor fault and an unresolvable host are unknown too, never an escape.
@@ -175,6 +180,18 @@ describe('WorkspaceAdapter refreshFromMain, scripted executor', () => {
     } as never);
     const host = { kind: 'opencode', remotePort: 1, host: null, hostName: 'nowhere', agent: null, model: null, variant: null };
     expect(await hostless.refreshFromMain({ ...validRequest, recordedHost: host as never })).toMatchObject({ outcome: 'unknown' });
+  });
+
+  it('an unreadable configuration is unknown and changes nothing', async () => {
+    const timedOut: CommandRunResult = { exitCode: null, signal: 'SIGTERM', stdout: '', stderr: '', error: 'timed out' };
+    for (const answer of [exit(128), timedOut, 'throw'] as const) {
+      const { executor, commands } = scripted({ ...CLEAN, [CONFIG_READ]: answer });
+      expect(await adapterOver(executor).refreshFromMain(validRequest)).toEqual({
+        outcome: 'unknown',
+        reason: 'worktree configuration could not be read',
+      });
+      expect(commands).toEqual([CONFIG_READ]);
+    }
   });
 });
 
@@ -238,7 +255,40 @@ function commitFile(dir: string, file: string, content: string, message: string)
   return git(dir, 'rev-parse', 'HEAD');
 }
 
+/** The real executor, keeping the git subcommand of every argv it runs. */
+function recording(): Scripted {
+  const commands: string[] = [];
+  const executor: CommandExecutorPort = {
+    async run(argv, options) {
+      commands.push(subcommandOf(argv));
+      return realExecutor.run(argv, options);
+    },
+  };
+  return { executor, commands };
+}
+
 describe('WorkspaceAdapter refreshFromMain, real git', () => {
+  it('refuses a worktree with an untrusted setting before the first git command', async () => {
+    for (const key of ['filter.example.smudge', 'merge.example.driver']) {
+      const { origin, worktree, baseCommit } = makeRepos();
+      const laneHead = commitFile(worktree, 'lane-one.txt', 'one\n', 'lane one');
+      commitFile(origin, 'main-only.txt', 'moved\n', 'main moves');
+      git(worktree, 'config', key, 'cat');
+      const { executor, commands } = recording();
+
+      const result = await adapterOver(executor).refreshFromMain({
+        worktreePath: worktree,
+        oldBaseCommit: baseCommit,
+        headCommit: laneHead,
+      });
+
+      expect(result).toEqual({ outcome: 'refused', reason: 'git-refused' });
+      expect(commands).toEqual([CONFIG_READ]);
+      expect(git(worktree, 'rev-parse', 'HEAD')).toBe(laneHead);
+      expect(git(worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/fleet/run-example');
+    }
+  }, 30_000);
+
   it('cherry-picks lane commits onto origin/main', async () => {
     const { origin, worktree, baseCommit } = makeRepos();
     const lane1 = commitFile(worktree, 'lane-one.txt', 'one\n', 'lane one');
@@ -297,13 +347,16 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
     const { origin, worktree, baseCommit } = makeRepos();
     const newMain = commitFile(origin, 'main-only.txt', 'moved\n', 'main moves');
 
+    const { executor, commands } = recording();
+
     expect(
-      await new WorkspaceAdapter({ executor: realExecutor }).refreshFromMain({
+      await adapterOver(executor).refreshFromMain({
         worktreePath: worktree,
         oldBaseCommit: baseCommit,
         headCommit: baseCommit,
       }),
     ).toEqual({ outcome: 'refreshed', newBaseCommit: newMain, newHeadCommit: newMain });
+    expect(commands[0]).toBe(CONFIG_READ);
     expect(git(worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/fleet/run-example');
   }, 30_000);
 

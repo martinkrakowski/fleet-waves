@@ -56,6 +56,27 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * How long one upstream call may take, its answer body included. A write gets
+ * longer than the longest limit in the browser, so the browser's comes first.
+ */
+const SESSION_CALL_LIMIT_MS = 10_000;
+const WRITE_CALL_LIMIT_MS = 130_000;
+
+const SESSION_NOT_ESTABLISHED_ERROR = "Unauthorized: the web session is not established";
+
+const LATE_LOGIN_ERROR =
+  "the api boundary did not answer the web login in time; the login code may be spent";
+const LATE_EXCHANGE_ERROR = "the api boundary did not answer the token exchange in time";
+const LATE_WRITE_ERROR =
+  "the api boundary did not answer in time; the action may have been carried out or may still be going on";
+
+/** Shorter or longer limits, for tests only: never read from a request or a setting. */
+export interface UpstreamLimits {
+  readonly sessionMs?: number;
+  readonly writeMs?: number;
+}
+
+/**
  * A scope a live read or tail relay may ask a web session to mint: the login
  * already grants both. Write-operation scopes (`WriteOperationScope`) stay
  * separate and unchanged.
@@ -374,6 +395,7 @@ export interface ExchangeLoginCodeInput {
   readonly fetchImpl?: typeof fetch;
   readonly store?: WebSessionStore;
   readonly nowMs?: number;
+  readonly limits?: UpstreamLimits;
 }
 
 interface WebLoginSuccessBody {
@@ -402,6 +424,59 @@ function isWebLoginSuccessBody(value: unknown): value is WebLoginSuccessBody {
 }
 
 /**
+ * The answer with a body that ends when the signal does. Once the headers are
+ * in, `fetch` may hold its link to a signal only weakly, so this listener holds
+ * the reader itself until the body is read.
+ */
+function endedBy(response: Response, signal: AbortSignal): Response {
+  if (response.body === null) {
+    return response;
+  }
+  const reader = response.body.getReader();
+  let end = (): void => {};
+  const release = (): void => signal.removeEventListener("abort", end);
+  const body = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        end = () => {
+          controller.error(signal.reason);
+          discard(reader);
+        };
+        if (signal.aborted) {
+          end();
+        } else {
+          signal.addEventListener("abort", end, { once: true });
+        }
+      },
+      async pull(controller) {
+        try {
+          const chunk = await reader.read();
+          if (signal.aborted) {
+            return;
+          }
+          if (chunk.done) {
+            release();
+            controller.close();
+          } else {
+            controller.enqueue(chunk.value);
+          }
+        } catch (error) {
+          release();
+          controller.error(error);
+        }
+      },
+      cancel(reason) {
+        release();
+        return reader.cancel(reason);
+      },
+    },
+    // Nothing is read ahead of the caller.
+    { highWaterMark: 0 },
+  );
+  return new Response(body, { headers: response.headers });
+}
+
+/**
  * Spend the single-use login code: call the API boundary's `POST
  * /sessions/login` server-side (no Origin header — the login refuses one) and
  * store the returned interactive session under a fresh random web session id.
@@ -421,7 +496,8 @@ export async function exchangeLoginCode(input: ExchangeLoginCodeInput): Promise<
     return { status: 503, body: { error: "Service Unavailable: the web session store is full" } };
   }
   try {
-    return await loginIntoReservedSlot(code, input.apiBaseUrl, fetchImpl, store, nowMs);
+    const limitMs = input.limits?.sessionMs ?? SESSION_CALL_LIMIT_MS;
+    return await loginIntoReservedSlot(code, input.apiBaseUrl, fetchImpl, store, nowMs, limitMs);
   } finally {
     store.releaseSlot();
   }
@@ -433,7 +509,10 @@ async function loginIntoReservedSlot(
   fetchImpl: typeof fetch,
   store: WebSessionStore,
   nowMs: number,
+  limitMs: number,
 ): Promise<ProxyResult> {
+  const signal = AbortSignal.timeout(limitMs);
+  const late: ProxyResult = { status: 504, body: { error: LATE_LOGIN_ERROR } };
   let response: Response;
   try {
     response = await fetchImpl(`${apiBaseUrl}${SESSION_LOGIN_PATH}`, {
@@ -444,21 +523,27 @@ async function loginIntoReservedSlot(
       },
       body: JSON.stringify({}),
       redirect: "error",
+      signal,
     });
   } catch (error) {
-    return { status: 502, body: { error: describeFailure(error) } };
+    return signal.aborted ? late : { status: 502, body: { error: describeFailure(error) } };
   }
 
   if (response.status === 403) {
+    discard(response.body);
     return { status: 403, body: { error: "Forbidden: the web login code was refused" } };
   }
   if (!response.ok) {
+    discard(response.body);
     return { status: 502, body: { error: "the api boundary refused the web login" } };
   }
 
-  const answer = await readBoundedUpstreamJson(response);
+  const answer = await readBoundedUpstreamJson(endedBy(response, signal));
   if (!answer.ok && answer.reason === "too-large") {
     return { status: 502, body: { error: OVERSIZED_ANSWER_ERROR } };
+  }
+  if (!answer.ok && signal.aborted) {
+    return late;
   }
   const parsed = answer.ok ? answer.value : null;
   if (!isWebLoginSuccessBody(parsed)) {
@@ -487,6 +572,7 @@ export interface ProxyWriteInput {
   readonly registry?: Readonly<Record<string, WriteOperationSpec>>;
   readonly store?: WebSessionStore;
   readonly nowMs?: number;
+  readonly limits?: UpstreamLimits;
 }
 
 type MintOutcome =
@@ -549,22 +635,14 @@ async function readBoundedExchangeAnswer(
     if (chunk.value.byteLength === 0) {
       emptyChunks += 1;
       if (emptyChunks > MAX_EXCHANGE_ANSWER_EMPTY_CHUNKS) {
-        try {
-          await reader.cancel();
-        } catch {
-          // The refusal does not depend on the cancel succeeding.
-        }
+        discard(reader);
         return null;
       }
       continue;
     }
     totalBytes += chunk.value.byteLength;
     if (totalBytes > maxBytes) {
-      try {
-        await reader.cancel();
-      } catch {
-        // The refusal does not depend on the cancel succeeding.
-      }
+      discard(reader);
       return null;
     }
     chunks.push(chunk.value);
@@ -601,7 +679,10 @@ async function performMint(
   apiBaseUrl: string,
   fetchImpl: typeof fetch,
   store: WebSessionStore,
+  limitMs: number,
 ): Promise<MintOutcome> {
+  const signal = AbortSignal.timeout(limitMs);
+  const late: MintOutcome = { ok: false, status: 504, error: LATE_EXCHANGE_ERROR };
   let response: Response;
   try {
     response = await fetchImpl(`${apiBaseUrl}${SESSION_EXCHANGE_PATH}`, {
@@ -612,26 +693,32 @@ async function performMint(
       },
       body: JSON.stringify({ scopes: [scope] }),
       redirect: "error",
+      signal,
     });
   } catch (error) {
-    return { ok: false, status: 502, error: describeFailure(error) };
+    return signal.aborted ? late : { ok: false, status: 502, error: describeFailure(error) };
   }
 
   if (response.status === 403) {
+    discard(response.body);
     // The interactive session is dead (an API restart or a refused
     // credential): drop the web session so its slots and tokens are freed.
     store.delete(session.webSessionId);
     return { ok: false, status: 403, error: "Forbidden: the web session is no longer alive" };
   }
   if (!response.ok) {
+    discard(response.body);
     return { ok: false, status: 502, error: "the api boundary refused the token exchange" };
   }
 
   let parsed: unknown;
   try {
-    parsed = await readBoundedExchangeAnswer(response);
+    parsed = await readBoundedExchangeAnswer(endedBy(response, signal));
   } catch {
     return { ok: false, status: 502, error: "the api boundary token exchange answer was unreadable" };
+  }
+  if (parsed === null && signal.aborted) {
+    return late;
   }
   if (parsed === null || !isExchangeTokenSuccessBody(parsed, scope)) {
     return { ok: false, status: 502, error: "the api boundary token exchange answer was unreadable" };
@@ -647,6 +734,7 @@ async function mintBearerToken(
   apiBaseUrl: string,
   fetchImpl: typeof fetch,
   store: WebSessionStore,
+  limitMs: number = SESSION_CALL_LIMIT_MS,
 ): Promise<MintOutcome> {
   const cached = session.mintedTokens.get(scope);
   if (cached !== undefined) {
@@ -656,7 +744,7 @@ async function mintBearerToken(
   if (inFlight !== undefined) {
     return inFlight;
   }
-  const mintPromise = performMint(session, scope, apiBaseUrl, fetchImpl, store).finally(() => {
+  const mintPromise = performMint(session, scope, apiBaseUrl, fetchImpl, store, limitMs).finally(() => {
     session.inFlightMints.delete(scope);
   });
   session.inFlightMints.set(scope, mintPromise);
@@ -670,12 +758,18 @@ export interface MintScopedSessionTokenInput {
   readonly fetchImpl?: typeof fetch;
   readonly store?: WebSessionStore;
   readonly nowMs?: number;
+  readonly limits?: UpstreamLimits;
 }
 
 export type ScopedSessionTokenMint =
   | { readonly outcome: "minted"; readonly token: string }
   | { readonly outcome: "unauthenticated" }
   | { readonly outcome: "unavailable" };
+
+/** The time of a first lookup moved on by what has passed since it: a passed `nowMs` moves on too. */
+function movedOnMs(checkedMs: number, startedMs: number): number {
+  return checkedMs + (Date.now() - startedMs);
+}
 
 /**
  * Mint one `read`- or `tail`-scoped bearer token from a live web session, for
@@ -708,11 +802,12 @@ export async function mintScopedSessionToken(input: MintScopedSessionTokenInput)
     return { outcome: "unauthenticated" };
   }
 
-  const mint = await mintBearerToken(session, input.scope, input.apiBaseUrl, fetchImpl, store);
+  const limitMs = input.limits?.sessionMs;
+  const mint = await mintBearerToken(session, input.scope, input.apiBaseUrl, fetchImpl, store, limitMs);
   // The session may have been logged out (or expired) while the exchange was
   // pending; never hand out a bearer for a session that is no longer live.
   // A passed `nowMs` is moved on by the time the exchange took.
-  if (store.get(input.webSessionId, checkedMs + (Date.now() - startedMs)) !== session) {
+  if (store.get(input.webSessionId, movedOnMs(checkedMs, startedMs)) !== session) {
     return { outcome: "unauthenticated" };
   }
   if (mint.ok) {
@@ -753,6 +848,19 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return true;
 }
 
+/**
+ * `sent` is this proxy's own word about a write it did not send, so a relayed
+ * answer object never carries it.
+ */
+function withoutSentMark(value: unknown): unknown {
+  if (value === null || typeof value !== "object" || Array.isArray(value) || !Object.hasOwn(value, "sent")) {
+    return value;
+  }
+  const copy: Record<string, unknown> = { ...value };
+  delete copy.sent;
+  return copy;
+}
+
 /** The web session id from the request, or null when absent, empty or unreadable. */
 function readWebSessionHeader(request: Request): string | null {
   try {
@@ -782,10 +890,10 @@ export function logoutWebSessionOnServer(input: {
 
 /**
  * Forward one write operation to the API boundary on behalf of a web session.
- * The registry is injectable for tests and defaults to the (empty) production
- * map; a missing operation is refused with 403 and there is never a path
- * passthrough. Concurrent first writes for the same (session, scope) share one
- * in-flight token mint.
+ * The registry is injectable for tests and defaults to the fixed production
+ * registry `WRITE_OPERATIONS`; an unregistered operation is refused with 403
+ * and there is never a path passthrough. Concurrent first writes for the same
+ * (session, scope) share one in-flight token mint.
  */
 export async function proxyWriteOperation(input: ProxyWriteInput): Promise<ProxyResult> {
   const store = input.store ?? getDefaultWebSessionStore();
@@ -796,9 +904,11 @@ export async function proxyWriteOperation(input: ProxyWriteInput): Promise<Proxy
   if (webSessionId === null) {
     return { status: 401, body: { error: "Unauthorized: the web session header is missing" } };
   }
-  const session = store.get(webSessionId, input.nowMs ?? Date.now());
+  const startedMs = Date.now();
+  const checkedMs = input.nowMs ?? startedMs;
+  const session = store.get(webSessionId, checkedMs);
   if (session === null) {
-    return { status: 401, body: { error: "Unauthorized: the web session is not established" } };
+    return { status: 401, body: { error: SESSION_NOT_ESTABLISHED_ERROR } };
   }
 
   const op = lookupWriteOperation(input.body.operationId, registry);
@@ -834,11 +944,21 @@ export async function proxyWriteOperation(input: ProxyWriteInput): Promise<Proxy
     };
   }
 
-  const mint = await mintBearerToken(session, op.scope, input.apiBaseUrl, fetchImpl, store);
+  const sessionMs = input.limits?.sessionMs;
+  const mint = await mintBearerToken(session, op.scope, input.apiBaseUrl, fetchImpl, store, sessionMs);
   if (!mint.ok) {
-    return { status: mint.status, body: { error: mint.error } };
+    // The write was never sent, and only here is that known for certain.
+    return { status: mint.status, body: { error: mint.error, sent: false } };
+  }
+  // The session may have been logged out (or expired) while the exchange was
+  // pending; never forward a write for a session that is no longer live.
+  if (store.get(webSessionId, movedOnMs(checkedMs, startedMs)) !== session) {
+    return { status: 401, body: { error: SESSION_NOT_ESTABLISHED_ERROR } };
   }
 
+  const signal = AbortSignal.timeout(input.limits?.writeMs ?? WRITE_CALL_LIMIT_MS);
+  // Never retried: the API may still be carrying the action out.
+  const late: ProxyResult = { status: 504, body: { error: LATE_WRITE_ERROR } };
   let upstream: Response;
   try {
     upstream = await fetchImpl(`${input.apiBaseUrl}${targetPath}`, {
@@ -849,12 +969,14 @@ export async function proxyWriteOperation(input: ProxyWriteInput): Promise<Proxy
       },
       body: JSON.stringify(payload),
       redirect: "error",
+      signal,
     });
   } catch (error) {
-    return { status: 502, body: { error: describeFailure(error) } };
+    return signal.aborted ? late : { status: 502, body: { error: describeFailure(error) } };
   }
 
   if (upstream.status === 401) {
+    discard(upstream.body);
     // The bearer is dead and the session behind it too: forget both.
     session.mintedTokens.delete(op.scope);
     store.delete(session.webSessionId);
@@ -864,12 +986,15 @@ export async function proxyWriteOperation(input: ProxyWriteInput): Promise<Proxy
     };
   }
 
-  const answer = await readBoundedUpstreamJson(upstream, MAX_WRITE_ANSWER_BYTES);
+  const answer = await readBoundedUpstreamJson(endedBy(upstream, signal), MAX_WRITE_ANSWER_BYTES);
   if (answer.ok) {
-    return { status: upstream.status, body: answer.value };
+    return { status: upstream.status, body: withoutSentMark(answer.value) };
   }
   if (answer.reason === "too-large") {
     return { status: 502, body: { error: OVERSIZED_ANSWER_ERROR } };
+  }
+  if (signal.aborted) {
+    return late;
   }
   return { status: upstream.status, body: { error: "the api boundary answer was unreadable" } };
 }

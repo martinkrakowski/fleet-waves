@@ -17,6 +17,7 @@ import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
 import { buildWorktreeRecreate } from './worktree-recreate.js';
 
 import {
+  WorktreeRecreateAdapter,
   AcceptanceAssessmentAdapter,
   AcceptanceEvidenceAdapter,
   ActionAuthorizationAdapter,
@@ -77,8 +78,11 @@ import {
   PolicyMergeGrantAdapter,
   PrepareBriefPackageUseCase,
   PrepareFixAttemptUseCase,
+  PreviewSeatSelectionUseCase,
   ProbeProjectUseCase,
   ProjectProbeAdapter,
+  ProjectProfileReadAdapter,
+  ReadSeatCatalogUseCase,
   ReconcileAttemptUseCase,
   RegisterWorkOrderUseCase,
   RequestAttemptAcceptanceUseCase,
@@ -91,6 +95,7 @@ import {
   pullStartJobId,
   PullStartLedgerFileAdapter,
   ShadowPullRunnerAdapter,
+  SpendBudgetAdapter,
   SpendLedgerFileAdapter,
   StopAttemptUseCase,
   consumptionId,
@@ -100,15 +105,17 @@ import {
   readGateToolchainVersions,
   sha256HexDigest,
   flagAuditGap,
+  gatherSeatSelectionFacts,
+  type GatherSeatSelectionRequest,
+  type PreviewSeatSelectionDependencies,
   withStopAuthorityEvents,
-  type AgyRunnerAdapter,
   type AttemptArtifactAdapter,
   type AttemptRecord,
-  type AttemptRepositoryAdapter,
+  AttemptRepositoryAdapter,
   type AutoMergeSettingsPort,
   type BriefAuthoringAdapter,
   type CiSuiteResultsAdapter,
-  type ExecutionJournalAdapter,
+  ExecutionJournalAdapter,
   type ExecutionRunnerAdapter,
   type ExecutionRunnerHost,
   type ExecutionRunnerPort,
@@ -117,7 +124,7 @@ import {
   type ExecutorForRecordedHostResult,
   type ForgeActionAdapter,
   type ForgeReadAdapter,
-  type OpencodeApiUsageAdapter,
+  type UsagePort,
   type ProjectProfileReadPort,
   type ProjectProbeRecordAdapter,
   type RunnerForAttemptAdapter,
@@ -126,6 +133,7 @@ import {
   type WorkspaceAdapter,
   type resolveInstallationForgeMode,
   type resolveRunnerCapabilityProfile,
+  worktreeHostNameOf,
 } from '@fleet/work-execution';
 import { assessmentIdForAttempt } from '@fleet/evidence-and-acceptance';
 import {
@@ -314,10 +322,10 @@ export interface ComposeExecutionInput {
   readonly workspace: WorkspaceAdapter;
   readonly runner: ExecutionRunnerAdapter;
   readonly runnerForAttempt: RunnerForAttemptAdapter;
-  readonly agyRunner?: AgyRunnerAdapter;
+  readonly agyRunner?: ExecutionRunnerPort;
   readonly runnerSelector: RunnerSelectorAdapter;
   readonly attemptArtifact: AttemptArtifactAdapter;
-  readonly opencodeUsage: OpencodeApiUsageAdapter;
+  readonly opencodeUsage: UsagePort;
   readonly briefAuthoring: BriefAuthoringAdapter;
   readonly forgeAction: ForgeActionAdapter;
   readonly editOnlyModeOf: (
@@ -325,6 +333,46 @@ export interface ComposeExecutionInput {
     hosts: FleetInstallationModel['hosts'] | undefined,
   ) => 'edit-only' | 'not-edit-only' | 'unknown';
   readonly readJsonRecord: typeof readJsonRecord;
+}
+
+/** The durable stores the seat preview reads, opened so that it can never write one. */
+function readOnlySeatStores(stateDir: string | undefined) {
+  return {
+    workOrderRepo: new WorkOrderRepositoryAdapter({ stateDir, readOnly: true }),
+    attemptRepo: new AttemptRepositoryAdapter({ stateDir, readOnly: true }),
+    seatTicketRepo: new SeatTicketRepositoryAdapter({ stateDir, readOnly: true }),
+    seatObservationRepo: new SeatObservationRepositoryAdapter({ stateDir, readOnly: true }),
+    executionJournal: new ExecutionJournalAdapter({ stateDir, readOnly: true }),
+  };
+}
+
+/** Project profiles through the instance that never quarantines an unreadable store. */
+function readOnlyProfileRead(coordination: FleetCliRuntime['coordination']) {
+  return new ProjectProfileReadAdapter({
+    inspect: async ({ projectId }) => {
+      const listed = await coordination.listProjectProfilesReadOnly.listProjectProfiles({});
+      if (listed.outcome !== 'listed') return listed;
+      const profile = listed.profiles.find((entry) => entry.projectId === projectId);
+      return profile === undefined ? { outcome: 'not-found' } : { outcome: 'found', profile };
+    },
+  });
+}
+
+/** The installation's lane-runner hosts, as the seat preview's busy check reads them. */
+function seatRunnerHostsOf(model: FleetInstallationModel | undefined) {
+  return Object.entries(model?.hosts ?? {}).flatMap(([name, { runner }]) => {
+    if (runner === undefined) return [];
+    const { kind, maxLanes } = runner;
+    return [{ name, kind, ...(maxLanes !== undefined ? { maxLanes } : {}) }];
+  });
+}
+
+/** The owner's cost class per seat id; a seat without one is left out. */
+function seatCostClassesOf(model: FleetInstallationModel | undefined) {
+  const classes = (model?.seats ?? []).flatMap(({ id, costClass }) =>
+    costClass === undefined ? [] : [[id, costClass] as const],
+  );
+  return new Map(classes);
 }
 
 export function composeExecution(input: ComposeExecutionInput) {
@@ -738,6 +786,11 @@ export function composeExecution(input: ComposeExecutionInput) {
 
   // CL2: one spend ledger instance records a row per collected attempt.
   const spendLedger = new SpendLedgerFileAdapter(stateDir === undefined ? {} : { stateDir });
+  // The provider caps over that ledger; with none configured every provider is allowed.
+  const spendBudget = new SpendBudgetAdapter({
+    ledger: spendLedger,
+    budgets: installationModel?.policy?.providerBudgets ?? [],
+  });
 
   // P0-5B: the lane usage telemetry log behind the read-only cost report.
   const laneUsageLog = new LaneUsageLogFileAdapter(stateDir === undefined ? {} : { stateDir });
@@ -916,6 +969,7 @@ export function composeExecution(input: ComposeExecutionInput) {
   const turnedOffSeats = (role: 'implementer' | 'fix' | 'reviewer', nowIso: string) =>
     turnedOffSeatsOf(seatCatalogForFreeSeats, role, nowIso);
   const commitSeatSelection = new CommitSeatSelectionUseCase({
+    spendBudget,
     profileRead,
     seatTicketRepo: seatTicketRepository,
     seatObservationRepo: commitSeatObservationRepository,
@@ -944,6 +998,35 @@ export function composeExecution(input: ComposeExecutionInput) {
       ),
   });
 
+  const readSeatCatalog = new ReadSeatCatalogUseCase({ seatCatalog: seatCatalogForFreeSeats, seatsPolicy: conductedSeats });
+  // Durable stores are read through read-only handles; in memory the live stores are the only record.
+  const seatStores = inMemory
+    ? {
+        workOrderRepo: workOrderRepository,
+        attemptRepo: attemptRepository,
+        seatTicketRepo: seatTicketRepository,
+        seatObservationRepo: commitSeatObservationRepository,
+        executionJournal,
+        profileRead,
+      }
+    : { ...readOnlySeatStores(stateDir), profileRead: readOnlyProfileRead(coordination) };
+  const readSeatAttempt = (attemptId: string) => seatStores.attemptRepo.findAttemptById(attemptId);
+  const readSeatWorkOrder = (workOrderId: string) => seatStores.workOrderRepo.findWorkOrderById(workOrderId);
+  const seatPreviewDeps: PreviewSeatSelectionDependencies = {
+    ...seatStores,
+    seatCatalog: seatCatalogForFreeSeats,
+    hosts: seatRunnerHostsOf(installationModel),
+    laneRunJournal,
+    seatsPolicy: conductedSeats,
+    seatCostClasses: seatCostClassesOf(installationModel),
+    sameModelFamily: (left, right) =>
+      isSameModelFamily(underlyingModelFamily(left), underlyingModelFamily(right)),
+    nowIso: () => new Date().toISOString(),
+  };
+  const previewSeatSelection = new PreviewSeatSelectionUseCase(seatPreviewDeps);
+  // The preview's own fact gathering, which says which attempt the preview reads its seat plan from.
+  const gatherSeatFacts = (request: GatherSeatSelectionRequest) => gatherSeatSelectionFacts(seatPreviewDeps, request);
+
   const shadowPullEnv = options?.env ?? process.env;
   const shadowPullProblems = new Set<string>();
   const pullStartClientOf = options?.createPullStartClient ?? createPullStartClient;
@@ -966,6 +1049,11 @@ export function composeExecution(input: ComposeExecutionInput) {
     freeSeatBar,
     turnedOffSeats,
     seatCatalog: seatCatalogForFreeSeats,
+    readSeatCatalog,
+    previewSeatSelection,
+    gatherSeatFacts,
+    readSeatAttempt,
+    readSeatWorkOrder,
     lanePlanRepository,
     declarationRepository,
     briefReadRepository,
@@ -985,6 +1073,9 @@ export function composeExecution(input: ComposeExecutionInput) {
     executionJournal,
     mergeRecordRepository,
     workspace,
+    savedEdits: new WorktreeRecreateAdapter({
+      executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
+    }),
     runner,
     runnerForAttempt,
     ...(runnerHost !== undefined ? { runnerHost } : {}),
@@ -1010,7 +1101,14 @@ export function composeExecution(input: ComposeExecutionInput) {
       profileRead,
       probe: new ProjectProbeAdapter({
         orchestrator: new LocalExecutor(),
-        executorForHost: executorForHostName,
+        // A homed host's clone is on the host holding its worktrees: probe it there.
+        executorForHost: (name) =>
+          executorForHostName(
+            worktreeHostNameOf(
+              options?.installation?.schemaVersion === 2 ? options.installation.hosts : undefined,
+              name,
+            ) ?? name,
+          ),
       }),
       probeRecord,
       verificationProcedureNames:
@@ -1087,6 +1185,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       artifactPort: attemptArtifact,
       computeDigest: sha256HexDigest,
       allowedSeats,
+      spendBudget,
       profileRead,
       processTreeTermination,
       runRepo: laneRunRepo,

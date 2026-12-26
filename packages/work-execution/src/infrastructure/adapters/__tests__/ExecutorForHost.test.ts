@@ -180,3 +180,55 @@ describe("ExecutorForHost host agent setting", () => {
   });
 });
 
+describe("ExecutorForHost with a worktreeHost", () => {
+  const copyHost: RunnerForAttemptHostSpec = {
+    transport: "ssh",
+    sshAlias: "copy.example",
+    roles: ["lane-runner"],
+    runner: { kind: "agy", worktreeHost: "home" },
+  };
+  const homeHost: RunnerForAttemptHostSpec = {
+    transport: "ssh",
+    sshAlias: "home.example",
+    roles: ["lane-runner"],
+    runner: { kind: "opencode", port: 46000 },
+  };
+  const record: AttemptRunnerRecord = {
+    ...recordedRunner(),
+    kind: "agy",
+    remotePort: null,
+    host: "copy.example",
+    hostName: "copy",
+  };
+
+  function resolve(hosts: Record<string, RunnerForAttemptHostSpec>, runner = record) {
+    return new ExecutorForHost({ hosts, legacyExecutor: LEGACY_EXECUTOR }).executorForRecordedHost(runner);
+  }
+
+  it("gives a homed record the named host's executor and spec, and no other agy record", () => {
+    const result = resolve({ copy: copyHost, home: homeHost });
+    expect(result).toMatchObject({ ok: true, hostSpec: homeHost, worktreeHostName: "home" });
+    expect(result.ok && (result.executor as SshExecutor).sshHost).toBe("home.example");
+
+    const unhomed = resolve({ copy: { ...copyHost, runner: { kind: "agy" } }, home: homeHost });
+    expect(unhomed.ok && (unhomed.executor as SshExecutor).sshHost).toBe("copy.example");
+    expect(unhomed.ok && unhomed.worktreeHostName).toBe(undefined);
+  });
+
+  it.each<[string, RunnerForAttemptHostSpec | undefined]>([
+    ["gone", undefined],
+    ["no longer a lane runner", { ...homeHost, roles: ["verifier"] }],
+    ["now an agy host", { ...homeHost, runner: { kind: "agy" } }],
+    ["without an ssh alias", { ...homeHost, sshAlias: "" }],
+  ])("refuses when the named host is %s", (_label, named) => {
+    expect(resolve({ copy: copyHost, ...(named === undefined ? {} : { home: named }) })).toEqual({
+      ok: false,
+      reason: "recorded host home changed or was removed",
+    });
+  });
+
+  it("resolves an alias-only record of the agy host to the named host", () => {
+    const result = resolve({ copy: copyHost, home: homeHost }, { ...record, hostName: null });
+    expect(result.ok && (result.executor as SshExecutor).sshHost).toBe("home.example");
+  });
+});

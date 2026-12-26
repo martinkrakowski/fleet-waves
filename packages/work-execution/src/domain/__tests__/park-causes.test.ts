@@ -3,7 +3,13 @@ import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
 
 import type { LaneRunJournalEntryRecord } from '../lane-run-journal.js';
-import { buildLaneRunStepKey, LANE_RUN_MAX_RETRY, laneRunParkLabelKey } from '../lane-run-keys.js';
+import {
+  buildLaneRunStepKey,
+  LANE_RUN_MAX_RETRY,
+  laneRunMergeEnqueueKey,
+  laneRunParkLabelKey,
+  laneRunPremergeKey,
+} from '../lane-run-keys.js';
 import type { LaneRunKeyStep } from '../lane-run-records.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../lane-run-step-facts.js';
@@ -34,7 +40,7 @@ function stepKey(round: number, step: LaneRunKeyStep, ordinal: number | null = n
     step,
     seatIndex: 0,
     attemptOrdinal: step === 'dispatch' || step === 'collect' || step === 'prepare' ? (ordinal ?? 1) : null,
-    head12: step === 'accept' || step === 'gate' || step === 'code-review' ? 'abcdef012345' : null,
+    head12: step === 'accept' || step === 'gate' || step === 'code-review' || step === 'push' ? 'abcdef012345' : null,
     retry: null,
   });
   if (!built.ok) throw new Error('fixture key ' + built.error);
@@ -53,6 +59,13 @@ function result(
 function labelKey(): string {
   const built = laneRunParkLabelKey(RUN, id());
   if (!built.ok) throw new Error('fixture key');
+  return built.key;
+}
+
+/** The key of a pre-merge step or of a merge request, which carry no seat. */
+function mergeKey(kind: 'premerge' | 'merge-enqueue', round = 2, head12 = 'abcdef012345', runId = RUN): string {
+  const built = (kind === 'premerge' ? laneRunPremergeKey : laneRunMergeEnqueueKey)(runId, round, head12);
+  if (!built.ok) throw new Error('fixture key ' + built.error);
   return built.key;
 }
 
@@ -218,6 +231,93 @@ describe('parkCausesOf', () => {
     // A success that came before the failure cures nothing.
     const notCured = [...success(1, 1), ...failure(2, 2)];
     expect(parkCausesOf(notCured, RUN, 2, isProxy).causes.map((cause) => cause.step)).toEqual([step]);
+  });
+
+  it('names a refused pre-merge step and a refused merge request as causes', () => {
+    const entries = [
+      ...result(mergeKey('premerge', 1), 'refused', 'grant-refused'),
+      ...result(mergeKey('premerge', 2, 'aaaaaaaaaaaa'), 'refused', 'forge-refused'),
+      ...result(mergeKey('merge-enqueue'), 'refused', 'merge-enqueue-refused', 'invalid-head'),
+      parked(),
+    ];
+    const read = parkCausesOf(entries, RUN, 2, isProxy);
+    expect(read.causes).toEqual([
+      { step: 'merge-enqueue', reasonCode: 'merge-enqueue-refused', detail: null, resumeHelps: false },
+      { step: 'premerge', reasonCode: 'forge-refused', detail: null, resumeHelps: false },
+      { step: 'premerge', reasonCode: 'grant-refused', detail: null, resumeHelps: false },
+    ]);
+    expect(boundedParkCauses(read.causes, isProxy)).toEqual(read.causes);
+    // A failed pre-merge step is completed, yet a failure: it is named, and it cures no earlier refusal.
+    const failed = [
+      ...result(mergeKey('premerge', 1), 'refused', 'forge-refused'),
+      ...result(mergeKey('premerge', 2), 'completed', 'premerge-failure'),
+    ];
+    expect(parkCausesOf(failed, RUN, 2, isProxy).causes.map((cause) => cause.reasonCode)).toEqual(['premerge-failure', 'forge-refused']);
+    // A later success of the same step and head still removes the cause.
+    const cured = [
+      ...result(mergeKey('premerge', 1), 'refused', 'forge-refused'),
+      ...result(mergeKey('premerge', 2), 'completed', 'premerge-success'),
+    ];
+    expect(parkCausesOf(cured, RUN, 2, isProxy).causes).toEqual([]);
+  });
+
+  it('names an interrupted push that could not be proved done', () => {
+    for (const code of ['observed-not-done', 'unobservable'] as const) {
+      const entries = [...result(stepKey(2, 'push'), 'uncertain', code), parked()];
+      expect(parkCausesOf(entries, RUN, 2, isProxy).causes).toEqual([
+        { step: 'push', reasonCode: code, detail: null, resumeHelps: false },
+      ]);
+    }
+    const forge = result(mergeKey('premerge'), 'ambiguous', 'forge-ambiguous');
+    expect(parkCausesOf(forge, RUN, 2, isProxy).causes).toEqual([
+      { step: 'premerge', reasonCode: 'forge-ambiguous', detail: null, resumeHelps: false },
+    ]);
+  });
+
+  it('drops an uncertain result once a later result closes its key', () => {
+    for (const key of [stepKey(2, 'push'), mergeKey('merge-enqueue')]) {
+      const entries = [
+        laneRunIntentEntry(id(), RUN, key, null, NOW),
+        laneRunResultEntry(id(), RUN, key, 'uncertain', 'unobservable', NOW, null),
+        laneRunResultEntry(id(), RUN, key, 'overtaken', 'unobservable', NOW, null),
+      ];
+      expect(parkCausesOf(entries, RUN, 2, isProxy).causes).toEqual([]);
+      expect(parkCausesOf(entries.slice(0, 2), RUN, 2, isProxy).causes).toHaveLength(1);
+    }
+  });
+
+  it('keeps the merge steps of another round and another run out of the causes', () => {
+    const otherRun = 'run-01JB0000000000000000000001';
+    for (const kind of ['premerge', 'merge-enqueue'] as const) {
+      const at = (round: number) => result(mergeKey(kind, round), 'refused', 'forge-refused');
+      expect(parkCausesOf(at(0), RUN, 2, isProxy).causes).toEqual([]);
+      expect(parkCausesOf(at(2), RUN, 1, isProxy).causes).toEqual([]);
+      expect(parkCausesOf(at(1), RUN, 2, isProxy).causes.map((cause) => cause.step)).toEqual([kind]);
+      // An entry of this run under the key of another run names nothing.
+      const foreign = result(mergeKey(kind, 2, 'abcdef012345', otherRun), 'refused', 'forge-refused');
+      expect(parkCausesOf(foreign, RUN, 2, isProxy).causes).toEqual([]);
+      expect(parkCausesOf(at(2), otherRun, 2, isProxy).causes).toEqual([]);
+    }
+  });
+
+  it.each(['premerge', 'merge-enqueue'] as const)('a later %s success clears a refusal at its own head only', (kind) => {
+    const refusal = result(mergeKey(kind, 2, 'aaaaaaaaaaaa'), 'refused', 'forge-refused');
+    const stepsAfter = (round: number, head12: string) =>
+      parkCausesOf([...refusal, ...result(mergeKey(kind, round, head12), 'completed', 'gate-passed')], RUN, 2, isProxy)
+        .causes.map((cause) => cause.step);
+    expect(stepsAfter(1, 'aaaaaaaaaaaa')).toEqual([]);
+    expect(stepsAfter(2, 'bbbbbbbbbbbb')).toEqual([kind]);
+  });
+
+  it('keeps an unknown code and detail of a merge step out of the causes text', () => {
+    const entries = [
+      ...result(mergeKey('premerge'), 'refused', 'carried-text-code' as LaneRunResultReasonCode, 'a path /etc/x'),
+      ...result(mergeKey('merge-enqueue'), 'refused', 'merge-enqueue-refused', 'no-reservation'),
+    ];
+    expect(parkCausesOf(entries, RUN, 2, isProxy).causes.map(parkCauseLine)).toEqual([
+      '- cause: merge-enqueue/merge-enqueue-refused, resume does not help',
+      '- cause: premerge/other, resume does not help',
+    ]);
   });
 
   it('drops an escalation detail that is not in the allow-list', () => {

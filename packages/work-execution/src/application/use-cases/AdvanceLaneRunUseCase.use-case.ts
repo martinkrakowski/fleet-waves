@@ -89,6 +89,7 @@ import type { PremergeMode } from '../../domain/lane-run-transitions.js';
 import { checkLeaseHeld } from '../../domain/lane-run-lease.js';
 import type { LeaseRefusal } from '../../domain/lane-run-lease.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import type { SavedEditsSteps } from './advance-lane-run/take-edits-out.js';
 import type { MergeTrainPartnerOptions } from './advance-lane-run/merge-train-partner.js';
 import { laneRunParkedConductCount } from '../../domain/lane-run-step-facts.js';
 import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
@@ -97,6 +98,7 @@ import type { LaneRunDecision } from '../../domain/lane-run-decider.js';
 import { nextLaneRunAction, nextLaneRunActionUnderCreditHold } from '../../domain/lane-run-decider.js';
 import { ciUnreadableExhausted } from '../../domain/lane-run-records.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './advance-lane-run/step-context.js';
+import { OUTSIDE_OWNED_REPLACED_PARKS, outsideOwnedGateOf, parkFailingOutsideOwned } from './advance-lane-run/outside-owned.js';
 import {
   appendConduct,
   performEnter,
@@ -119,7 +121,7 @@ import { performReview, reconcileReview, startCodeReviewBesideBriefCheck } from 
 import { performAccept, performOpenPr, performPush } from './advance-lane-run/merge.js';
 import { dropHeldMergeEntryForForceStop, performMergeEnqueue } from './advance-lane-run/merge-enqueue.js';
 import { performCiFailure, performPremerge } from './advance-lane-run/premerge.js';
-import { gatherFacts, performAdmissionWait } from './advance-lane-run/facts.js';
+import { gatherFacts, performAdmissionWait, worktreeCleanOf } from './advance-lane-run/facts.js';
 import { conductedRunnerOf } from './advance-lane-run/conducted-host.js';
 import { latestKeyResultIsUncertain } from './advance-lane-run/uncertain-guard.js';
 import type { IsProxy } from '@fleet/shared';
@@ -204,12 +206,14 @@ export interface AdvanceLaneRunDependencies {
   /** The record-only cancel of a never-dispatched attempt (K4-1, K4-5); absent → `not-wired stop`. */
   readonly cancelPreparedAttempt?: CancelPreparedAttemptPort;
   /**
-   * GB3: preserve a refused dispatch's uncommitted worktree edits as a patch
-   * outside the worktree and reset the worktree to its head; absent → today's
-   * park (the recovery is never attempted).
+   * GB3: save a refused dispatch's uncommitted worktree edits as a patch
+   * outside the worktree and take them out with it (needs `savedEdits` too);
+   * absent → today's park (the recovery is never attempted).
    */
-  readonly worktreeRecovery?: Pick<WorkspacePort, 'preserveWorktreeEdits' | 'resetWorktreeToHead'> &
-    Partial<Pick<WorkspacePort, 'removeUntrackedFiles'>>;
+  readonly worktreeRecovery?: Pick<WorkspacePort, 'preserveWorktreeEdits'> &
+    Partial<Pick<WorkspacePort, 'resetWorktreeToHead' | 'removeUntrackedFiles' | 'verifySavedPatchExact'>>;
+  /** Takes a saved patch's edits out of a worktree again; absent → the edits stay. */
+  readonly savedEdits?: SavedEditsSteps;
   /**
    * The size of a collected head's review diff. With `reviewEmbedLimits` it lets the collect step
    * park a head that a required reviewer role cannot take; absent → no check.
@@ -360,14 +364,6 @@ export interface AdvanceLaneRunDependencies {
   readonly receiptCarryEvidence?: ReceiptCarryEvidencePort;
   /** U6: the 12-hex digest naming the bare mirror of the forge repository; absent → no carry. */
   readonly repositoryDigest?: string;
-  /**
-   * R7b: the seat a parked run escalates to once, in a fresh session
-   * (`policy.conductor.escalationSeat`); absent or `null` → a park never
-   * escalates to a seat and behaviour is unchanged.
-   */
-  readonly escalationSeat?: string | null;
-  /** R7b: the review model the escalation seat must differ from; absent → no comparison. */
-  readonly reviewerModel?: string | null;
   /**
    * CB41: why a failed CI failed (quality-only or not) and the quality issues, read from the forge. Absent
    * → a CI failure after the review rounds are spent parks `ci-failed-no-rounds` as before.
@@ -533,11 +529,11 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       return { outcome: 'waiting', reason: 'facts-inconsistent' };
     }
     let decisionRecord: LaneRunRecord = record;
-    // A parked run whose notice did not land re-raises it under its saved park
-    // key on every advance until it lands. For an owner-question reason the
-    // question id is saved once it lands, which turns this condition off; for
-    // an attention-only reason the idempotent re-raise answers `exists` and
-    // costs one call per advance — acceptable.
+    // A parked run with no saved question id raises its notice again under its
+    // saved park key on every advance. For most owner-question reasons the id is
+    // saved once the question lands, which turns this condition off. A
+    // `one-way-door` park and an attention-only park never save one: the
+    // idempotent re-raise answers `exists` and costs one call per advance.
     if (
       record.parked !== null &&
       journalState === 'parked' &&
@@ -708,6 +704,18 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
         }
       }
       return performEnter(this.ctx, record, facts.state, decision.to, request);
+    }
+    // The one round for unowned failing tests ended without clearing them: the park names them.
+    // Uncommitted files, or a worktree that could not be inspected, keep the park's own reason.
+    if (
+      OUTSIDE_OWNED_REPLACED_PARKS.includes(decision.reason) &&
+      gathered.latestAttempt !== null &&
+      (await worktreeCleanOf(this.ctx, gathered.latestAttempt))
+    ) {
+      const outside = await outsideOwnedGateOf(this.ctx, record, gathered.latestAttempt, gathered.attemptRecords);
+      if (outside.spent !== null) {
+        return parkFailingOutsideOwned(this.ctx, record, outside.spent, decision.parkedFrom, request);
+      }
     }
     return performPark(this.ctx, record, decision.reason, decision.qualifier, decision.parkedFrom, request);
   }

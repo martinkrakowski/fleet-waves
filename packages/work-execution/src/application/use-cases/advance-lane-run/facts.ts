@@ -54,6 +54,7 @@ import { inexpressibleFixSeatIdsOf } from './run-assignment.js';
 import { reviewFactsOf } from './review-fix.js';
 import { acceptanceFactsOf } from './merge.js';
 import { premergeCarryFactsOf } from './carry.js';
+import { unownedSlowRerunOf } from './outside-owned.js';
 
 /** The manifest verdict of a collected attempt: the port's outcome, `missing` when absent or unreadable. */
 export async function manifestVerdictOf(
@@ -460,6 +461,11 @@ export async function gatherFacts(ctx: AdvanceStepContext,
   const gateLatestRound = laneRunGateLatestRound(entries, record.runId, head12);
   const gateFailed = laneRunGateFailed(entries, record.runId, head12);
   const fixRoundGateDriven = laneRunFixRoundGateDriven(entries, record.runId);
+  // A round handed only unowned slow-gate failures is re-gated too: the slow gate then runs once more.
+  const reGateDriven = fixRoundGateDriven || (
+    state === 'collecting' && attempt?.collection?.headUnchanged === true &&
+    (await unownedSlowRerunOf(ctx, record, entries, latest)) !== null
+  );
   // The worktree read is made exactly once, only for a collecting fix round the
   // gate drove at an unchanged head that has not already been re-gated this
   // round, and only when the attempt has collected artifacts to gate.
@@ -468,7 +474,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     attempt !== null &&
     attempt.round >= 1 &&
     attempt.collection?.headUnchanged === true &&
-    fixRoundGateDriven &&
+    reGateDriven &&
     (gateLatestRound === null || gateLatestRound < attempt.round) &&
     latest !== null &&
     latest.artifacts !== null;
@@ -495,7 +501,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     pendingIntent: laneRunJournalPendingIntent(entries, record.runId),
     admission: admitted ? 'admitted' : 'no-capacity',
     costCeilingReached,
-    implementerSeat: implementerSeatOf(record, state, entries, attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat, freeSeatBar, inexpressibleSeatIds),
+    implementerSeat: implementerSeatOf(record, state, entries, attemptRecords, ctx.deps.sameModelFamily, freeSeatBar, inexpressibleSeatIds),
     ...(state === 'fixing' && laneRunSeatEscalated(entries, record.runId) ? { seatEscalated: true } : {}),
     reviewSeat: review.reviewSeat,
     secondReviewSeat: review.secondReviewSeat,
@@ -512,7 +518,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     gateUnknown: laneRunGateUnknown(entries, record.runId, head12),
     gateLatestRound,
     gateFailed,
-    fixRoundGateDriven,
+    fixRoundGateDriven: reGateDriven,
     worktreeCleanForReGate,
     worktreePhantom: worktreePhantomOf(ctx, request),
     briefCheck: review.briefCheck,
@@ -640,7 +646,7 @@ function worktreePhantomOf(ctx: AdvanceStepContext, request: AdvanceLaneRunReque
  * a non-object answer, or a non-array or non-empty path list all read dirty,
  * so neither a re-gate nor a retry ever fires on a guess.
  */
-async function worktreeCleanOf(
+export async function worktreeCleanOf(
   ctx: AdvanceStepContext,
   latest: AttemptRecord,
 ): Promise<boolean> {
@@ -716,7 +722,7 @@ export function refreshGatheredJournalFacts(
       stopMode: stopFacts.stopMode,
       stopRequestedAtIso: stopFacts.stopRequestedAtIso,
       pendingIntent: laneRunJournalPendingIntent(entries, record.runId),
-      implementerSeat: implementerSeatOf(record, state, entries, gathered.attemptRecords, ctx.deps.sameModelFamily, ctx.deps.escalationSeat, gathered.freeSeatBar ?? [], gathered.inexpressibleSeatIds ?? []),
+      implementerSeat: implementerSeatOf(record, state, entries, gathered.attemptRecords, ctx.deps.sameModelFamily, gathered.freeSeatBar ?? [], gathered.inexpressibleSeatIds ?? []),
       ...(state === 'fixing' && laneRunSeatEscalated(entries, record.runId) ? { seatEscalated: true } : {}),
       reviewSeat: review.reviewSeat,
       secondReviewSeat: review.secondReviewSeat,
@@ -840,7 +846,6 @@ export function implementerSeatOf(
   entries: readonly LaneRunJournalEntryRecord[],
   attemptRecords: readonly (AttemptRecord | null)[],
   sameFamily?: SameModelFamily,
-  escalationSeat?: string | null,
   freeSeatBar: readonly string[] = [],
   inexpressibleSeatIds: readonly string[] = [],
 ): LaneRunSeatFact {
@@ -848,9 +853,8 @@ export function implementerSeatOf(
   if (runPlan === null) {
     return { ok: false };
   }
-  // R7b: the escalation fix round runs on the configured escalation seat and
-  // on no other. A seat that is not in the plan's fix seats (or a key that is
-  // no longer configured) is no seat, which parks the resumable `escalation-seat-unavailable`.
+  // A run journalled as escalated to a named seat (written by older builds) has no
+  // seat to run on: it parks `escalation-seat-unavailable`, again after every resume.
   if (laneRunSeatEscalated(entries, record.runId)) {
     // R7b2a: a failed escalation attempt never pivots to another fix seat: the
     // park that follows is final (`seat-plan-exhausted`).
@@ -858,15 +862,7 @@ export function implementerSeatOf(
       return { ok: false };
     }
     if (state === 'fixing') {
-      const configured = typeof escalationSeat === 'string' ? escalationSeat.trim() : '';
-      // The seat the decision recorded wins, but only while it is still the configured one.
-      const recorded = record.seatEscalation?.seat;
-      const wanted = recorded === undefined || recorded === configured ? configured : '';
-      const seatIndex =
-        wanted === '' || freeSeatBar.includes(wanted)
-          ? -1
-          : runPlan.getSeats('fix').findIndex((seat) => seat.id === wanted);
-      return seatIndex >= 0 ? { ok: true, seatIndex } : { ok: false, escalation: true };
+      return { ok: false, escalation: true };
     }
   }
   const selectionRound = fixSelectionRound(record, state, entries, attemptRecords);

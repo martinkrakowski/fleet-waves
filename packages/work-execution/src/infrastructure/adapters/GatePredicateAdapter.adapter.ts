@@ -10,7 +10,8 @@
  * lane diff check; a command never runs after either did not pass (those
  * commands are reported skipped). The fixed argv commands then run
  * concurrently (KS3), bounded by the host's in-process slot budget (the
- * declared gate-slot count). With one slot, or none declared, the run is the
+ * declared gate-slot count), the static checks first and the other commands only
+ * once every static one passed. With one slot, or none declared, the run is the
  * sequential gate of old: the first non-pass stops it and later commands are
  * reported skipped, never executed. Results come back in declared order, each as that
  * predicate really ended: one predicate's failure or timeout never cancels,
@@ -52,7 +53,8 @@ import type {
 } from '../../application/ports/out/LaneDiffCheckPort.out-port.js';
 import { sshHostOf } from './HostdExecutor.adapter.js';
 import { GateSlotBudget, readGateSlotCapacity } from './GateSlotBudget.helper.js';
-import { extractFailingFiles } from './GateFailingFile.helper.js';
+import { readFailingFiles } from './GateFailingFile.helper.js';
+import type { FailingFiles } from './GateFailingFile.helper.js';
 import { acquireRelayGateLock } from './RelayGateLock.helper.js';
 import {
   DECLARED_VALUE_MAX_BYTES as BATCH_DECLARED_VALUE_MAX_BYTES,
@@ -178,11 +180,16 @@ export interface GateReceiptReuseWiring {
 
 /**
  * The key of the machine a request runs on. The ssh alias names the machine for both a v2 record and a legacy
- * one, so it wins; the host name is the key only for a host with no alias (a local one).
+ * one, so it wins; the host name is the key only for a host with no alias (a local one). A record whose
+ * worktrees another host holds is keyed by that host, as that host's own records are.
  */
-function hostKeyFor(request: EvaluateGatePredicatesRequest): string {
-  const hostName = request.runner?.hostName;
-  const alias = request.runner?.host;
+function hostKeyFor(
+  request: EvaluateGatePredicatesRequest,
+  resolved: Extract<ExecutorForRecordedHostResult, { readonly ok: true }>,
+): string {
+  const named = resolved.worktreeHostName;
+  const hostName = named ?? request.runner?.hostName;
+  const alias = named === undefined ? request.runner?.host : resolved.hostSpec?.sshAlias;
   return typeof alias === 'string' && alias.length > 0
     ? 'alias:' + alias
     : typeof hostName === 'string' && hostName.length > 0
@@ -830,11 +837,16 @@ function skipped(
   };
 }
 
-function failingFileFields(failingFiles: readonly string[]): {
+function failingFileFields({ files, unplaced }: FailingFiles): {
   failingFiles: readonly string[];
   failingFile: string | null;
+  failingFilesTruncated?: true;
 } {
-  return { failingFiles, failingFile: failingFiles[0] ?? null };
+  return {
+    failingFiles: files,
+    failingFile: files[0] ?? null,
+    ...(unplaced ? { failingFilesTruncated: true as const } : {}),
+  };
 }
 
 function commandName(command: GateCommand, index: number): string {
@@ -1003,6 +1015,17 @@ function isLintArchCommand(command: GateCommand): boolean {
 /** Whether one gate command's argv invokes `typecheck` at the package-script position. */
 function isTypecheckCommand(command: GateCommand): boolean {
   return invokesScript(command, 'typecheck');
+}
+
+/** The package scripts that check sources without running tests. */
+const STATIC_GATE_SCRIPTS: readonly string[] = ['build', 'typecheck', 'lint', 'lint:arch', 'sync:check', 'check:turbo-env'];
+
+/** Whether one gate command is a static check: a concurrent gate runs these before any other command. */
+function isStaticGateCommand(command: GateCommand): boolean {
+  return (
+    STATIC_GATE_SCRIPTS.some((script) => invokesPackageScript(command.argv, script)) ||
+    (command.argv[0] === 'node' && command.argv[1] === 'scripts/check-turbo-env.mjs')
+  );
 }
 
 /**
@@ -1641,11 +1664,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
   }
 
   /** The budget of the request's host: the declared gate-slot count (one when none), cut by the adapter's own cap. */
-  private budgetFor(request: EvaluateGatePredicatesRequest, gateSlot: GateSlotConfiguration | undefined): GateSlotBudget {
+  private budgetFor(id: string, gateSlot: GateSlotConfiguration | undefined): GateSlotBudget {
     const declared = gateSlot === undefined ? 1 : readGateSlotCapacity(gateSlot.slots);
     const capacity =
       this.maxConcurrentPredicates === undefined ? declared : Math.min(declared, this.maxConcurrentPredicates);
-    const id = hostKeyFor(request);
     const existing = this.budgets.get(id);
     if (existing !== undefined) {
       existing.reconcile(capacity);
@@ -2071,13 +2093,14 @@ export class GatePredicateAdapter implements GatePredicatePort {
       }
       return await this.evaluateRelay(request, relay);
     }
-    if (requestRunner.kind === 'agy') {
-      return { outcome: 'unavailable', reason: 'agy gate requires a relay target' };
-    }
     const resolved =
       preResolved ?? this.executorForRecordedHost(requestRunner.record);
     if (!resolved.ok) {
       return { outcome: 'unavailable', reason: boundedDetail(resolved.reason) };
+    }
+    // An agy record is evaluated directly only when another host holds its worktree.
+    if (requestRunner.kind === 'agy' && resolved.worktreeHostName === undefined) {
+      return { outcome: 'unavailable', reason: 'agy gate requires a relay target' };
     }
     const executor = resolved.executor;
     // KF-30b: the host's declared gate-slot throttle. Absent means the
@@ -2089,7 +2112,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
             path: resolved.hostSpec.runner.gateSlot.path,
             slots: resolved.hostSpec.runner.gateSlot.slots,
           };
-    const budget = this.budgetFor(request, gateSlot);
+    const hostKey = hostKeyFor(request, resolved);
+    const budget = this.budgetFor(hostKey, gateSlot);
 
     // H51: a gate whose every command job is already journalled and still running decides nothing this
     // call, so poll the jobs and answer pending without re-running the commit and diff predicates (the
@@ -2108,14 +2132,23 @@ export class GatePredicateAdapter implements GatePredicatePort {
     if (early !== undefined && request.spec.commands.length > 0) {
       allStarted = true;
       let anyStarted = false;
-      for (let index = 0; index < request.spec.commands.length; index += 1) {
+      // A concurrent gate starts no other command before the static ones end, so a static phase whose
+      // jobs are all started (and no other job) blocks every later command, as a sequential set does.
+      let staticPhaseStarted = false;
+      let testStarted = false;
+      let staticUnstarted = false;
+      for (const [index, command] of request.spec.commands.entries()) {
+        const isStatic = isStaticGateCommand(command);
         if (early.known.has(early.keyHash + '-c' + String(index))) {
           anyStarted = true;
+          staticPhaseStarted ||= isStatic;
+          testStarted ||= !isStatic;
         } else {
           allStarted = false;
+          staticUnstarted ||= isStatic;
         }
       }
-      if (allStarted || (sequentialSet && anyStarted)) {
+      if (allStarted || (sequentialSet && anyStarted) || (staticPhaseStarted && !staticUnstarted && !testStarted)) {
         await this.holdWhileKnownJobsRun(early, true);
         if (early.running.length > 0) {
           return { outcome: 'pending', jobs: [...early.running] };
@@ -2176,7 +2209,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       commit.verdict !== 'pass' ? 'commit' : diff.verdict !== 'pass' ? 'diff-check' : null;
     let receiptContext: Promise<ReceiptContext | null> | null = null;
     const contextOnce = (): Promise<ReceiptContext | null> => {
-      receiptContext ??= this.readReceiptContext(executor, request, budget);
+      receiptContext ??= this.readReceiptContext(executor, request, budget, hostKey);
       return receiptContext;
     };
     // Per-gate-run environment readiness, memoized: the worktree's dependency
@@ -2582,7 +2615,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     };
   }
 
-  /** The commands' results in declared order: sequential with one slot (first non-pass skips the rest), concurrent otherwise. */
+  /** The commands' results in declared order: sequential with one slot (first non-pass skips the rest); otherwise concurrent, static commands first. */
   private async runCommands(
     executor: CommandExecutorPort,
     request: EvaluateGatePredicatesRequest,
@@ -2624,16 +2657,37 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return result;
     };
     if (!sequential) {
-      // Every command starts at once; the budget decides how many really run. Each
-      // predicateForCommand call settles on its own and never throws, so one
-      // command's failure or timeout cannot cancel or relabel another's result.
-      return Promise.all(
-        commands.map((command, index) =>
-          gateReason !== null
-            ? Promise.resolve(skipped(commandName(command, index), 'command', gateReason))
-            : runOne(command, index),
-        ),
-      );
+      if (gateReason !== null) {
+        return commands.map((command, index) => skipped(commandName(command, index), 'command', gateReason));
+      }
+      // Static commands start at once, then the rest once every static one passed; the budget decides how
+      // many really run. Each predicateForCommand call settles on its own and never throws, so one
+      // command's failure or timeout cannot cancel or relabel another's result within its phase.
+      const results: GatePredicateResult[] = new Array<GatePredicateResult>(commands.length);
+      const entries = commands.map((command, index) => ({ command, index, isStatic: isStaticGateCommand(command) }));
+      const runAll = async (selected: typeof entries): Promise<void> => {
+        await Promise.all(
+          selected.map(async ({ command, index }) => {
+            results[index] = await runOne(command, index);
+          }),
+        );
+      };
+      const staticEntries = entries.filter((entry) => entry.isStatic);
+      const testEntries = entries.filter((entry) => !entry.isStatic);
+      await runAll(staticEntries);
+      if (staticEntries.every(({ index }) => results[index]!.verdict === 'pass')) {
+        await runAll(testEntries);
+        return results;
+      }
+      // A job journalled by an earlier call is already started: it is still read (never started anew), so a
+      // gate with a running job stays pending.
+      const detached = ciRunState.detached;
+      const started = testEntries.filter(({ index }) => detached?.known.has(detached.keyHash + '-c' + String(index)));
+      for (const { command, index } of testEntries) {
+        results[index] = skipped(commandName(command, index), 'command', 'earlier-command');
+      }
+      await runAll(started);
+      return results;
     }
     if (
       gateReason === null &&
@@ -2736,6 +2790,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     executor: CommandExecutorPort,
     request: EvaluateGatePredicatesRequest,
     budget: GateSlotBudget,
+    hostKey: string,
   ): Promise<ReceiptContext | null> {
     const wiring = this.receiptReuse;
     if (wiring === undefined) {
@@ -2753,7 +2808,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
             executor,
             request.worktreePath,
             request.candidateHeadSha,
-            hostKeyFor(request),
+            hostKey,
             this.probeCache,
             this.nowMs,
           );
@@ -3556,7 +3611,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // PT1a: a failing command's output may name the file that failed; only the
     // screened, repo-relative path is carried, never the output.
     const failing = verdict === 'fail'
-      ? failingFileFields(extractFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
+      ? failingFileFields(readFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
       : {};
     // GD2: only a failing command carries the bounded, redacted output tail.
     const tail = verdict === 'fail' ? boundedRedactedOutputTail(run.stdout, run.stderr) : undefined;
@@ -3593,7 +3648,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       detail: detailForCommand(run, command, coverage),
       coverage,
       ...(coverageVerdict === 'fail'
-        ? failingFileFields(extractFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
+        ? failingFileFields(readFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
         : {}),
       ...(coverageTail === undefined ? {} : { outputTail: coverageTail }),
     };

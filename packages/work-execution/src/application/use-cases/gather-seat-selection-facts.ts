@@ -24,6 +24,9 @@
  *   seat's tool is at its `maxLanes`, counting live held reservations; when the
  *   reservations cannot be read or a matching host declares no `maxLanes`, no
  *   seat is marked busy and `busyUnknown` is reported instead;
+ * - provider budget (first-pass only, when a `spendBudget` port is wired): a seat
+ *   whose provider is not allowed is unavailable as `budget-exhausted` or
+ *   `budget-unknown`;
  * - review pins (§3.5.7): a recorded fail pins its seat (`recorded-fail`),
  *   a no-receipt with `retries === 0` pins its seat once (`retry-once`).
  *
@@ -65,7 +68,13 @@ import {
   type SeatCatalog,
   type SeatHistoryEntry,
   type SeatUnavailability,
+  type SeatUnavailableReason,
+  readSpendBudgetVerdict,
+  lookupSeatUnavailability,
+  seatUnavailabilityKey,
 } from '../../domain/seat-selection.js';
+import { providerOfModel } from '../../domain/spend-ledger.js';
+import type { SpendBudgetPort } from '../ports/out/SpendBudgetPort.out-port.js';
 import { budgetRestingSeats } from '../../domain/seat-daily-budget.js';
 import {
   laneRunAttemptPlacement,
@@ -143,7 +152,7 @@ export interface SeatRunnerHost {
 /** Why a seat is skipped right now (plan §3.5.4, D6). */
 export interface SeatSkipped {
   readonly id: string;
-  readonly reason: 'unhealthy' | 'cooling' | 'cooling-observed' | 'busy';
+  readonly reason: SeatUnavailableReason;
   readonly until?: string;
   readonly observationId?: string;
 }
@@ -191,6 +200,8 @@ export interface GatherSeatSelectionDependencies {
   readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
   /** The owner's cost class per seat id, from the installation's seats (§3.5.8). */
   readonly seatCostClasses?: ReadonlyMap<string, SeatCostClass>;
+  /** The provider spend cap check, asked for a first pass only; absent skips no seat for budget. */
+  readonly spendBudget?: SpendBudgetPort;
   /** Fresh clock, read only when the request carries no `nowIso`. */
   readonly nowIso?: () => string;
 }
@@ -201,6 +212,8 @@ export interface GatherSeatSelectionRequest {
   readonly kind?: LaneRunReviewKind;
   readonly workOrderId?: string;
   readonly nowIso?: string;
+  /** Seats of a request's own plan for this role: they get the budget check too. */
+  readonly requestSeats?: readonly SeatPlanSeat[];
 }
 
 /** The gathered seat facts, ready for a pure selector. */
@@ -681,6 +694,42 @@ function addBudgetResting(
   }
 }
 
+/** One provider's budget answer; a check that throws is `budget-unknown`. */
+async function budgetVerdictOf(port: SpendBudgetPort, provider: string, nowIso: string) {
+  try {
+    return readSpendBudgetVerdict(await port.checkProvider({ provider, nowIso }));
+  } catch {
+    return readSpendBudgetVerdict(undefined);
+  }
+}
+
+/**
+ * Add the seats of a provider whose budget does not allow a new first pass. A seat that is
+ * unhealthy or already unavailable keeps its reason and is not asked for; a provider is asked once.
+ */
+async function addBudgetUnavailable(
+  unavailable: Map<string, SeatUnavailability>,
+  input: {
+    readonly port: SpendBudgetPort;
+    readonly seats: readonly SeatPlanSeat[];
+    readonly unhealthySeatIds: readonly string[];
+    readonly nowIso: string;
+  },
+): Promise<void> {
+  const verdicts = new Map<string, Awaited<ReturnType<typeof budgetVerdictOf>>>();
+  for (const seat of input.seats) {
+    if (lookupSeatUnavailability(unavailable, seat) !== undefined || input.unhealthySeatIds.includes(seat.id)) {
+      continue;
+    }
+    const provider = providerOfModel(seat.model);
+    const verdict = verdicts.get(provider) ?? (await budgetVerdictOf(input.port, provider, input.nowIso));
+    verdicts.set(provider, verdict);
+    if (!verdict.allowed) {
+      unavailable.set(seatUnavailabilityKey(seat), { reason: verdict.reason });
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The async gathering.
 // ---------------------------------------------------------------------------
@@ -853,11 +902,21 @@ export async function gatherSeatSelectionFacts(
 
   // Busy (D6): every host of the seat's tool at its maxLanes, counting held reservations.
   const roleSeats = plan.getSeats(request.role);
-  const { busySeatIds, busyUnknown } = await busySeatIdsOf(deps, roleSeats);
-  for (const seatId of busySeatIds) {
-    if (!unavailable.has(seatId)) {
-      unavailable.set(seatId, { reason: 'busy' });
+  const { busySeats, busyUnknown } = await busySeatIdsOf(deps, [...roleSeats, ...(request.requestSeats ?? [])]);
+  for (const seat of busySeats) {
+    if (lookupSeatUnavailability(unavailable, seat) === undefined) {
+      unavailable.set(seatUnavailabilityKey(seat), { reason: 'busy' });
     }
+  }
+
+  // Last, so that a cooling, resting or busy seat keeps its reason.
+  if (request.role === 'first-pass' && deps.spendBudget !== undefined) {
+    await addBudgetUnavailable(unavailable, {
+      port: deps.spendBudget,
+      seats: [...roleSeats, ...(request.requestSeats ?? [])],
+      unhealthySeatIds,
+      nowIso,
+    });
   }
 
   // The lane's history, with the run journal's timeout overrides when wired.
@@ -1014,7 +1073,7 @@ export async function gatherSeatSelectionFacts(
     }
   }
 
-  const skipped = skippedSeatsOf(roleSeats, unhealthySeatIds, unavailable);
+  const skipped = skippedSeatsOf(request.requestSeats ?? roleSeats, unhealthySeatIds, unavailable);
 
   return {
     outcome: 'ok',
@@ -1109,19 +1168,19 @@ async function raiseTicketCorruption(
 /** The busy seats (D6) of one role's seats, and whether the capacity facts were incomplete. */
 async function busySeatIdsOf(
   deps: GatherSeatSelectionDependencies,
-  roleSeats: readonly SeatPlanSeat[],
-): Promise<{ readonly busySeatIds: ReadonlySet<string>; readonly busyUnknown: boolean }> {
+  seats: readonly SeatPlanSeat[],
+): Promise<{ readonly busySeats: readonly SeatPlanSeat[]; readonly busyUnknown: boolean }> {
   const hosts = deps.hosts;
   if (hosts === undefined) {
-    return { busySeatIds: new Set(), busyUnknown: true };
+    return { busySeats: [], busyUnknown: true };
   }
   const journal = deps.executionJournal;
   if (journal === undefined) {
-    return { busySeatIds: new Set(), busyUnknown: true };
+    return { busySeats: [], busyUnknown: true };
   }
   const reservations = await readOrNull(() => journal.listActiveReservations());
   if (reservations === null) {
-    return { busySeatIds: new Set(), busyUnknown: true };
+    return { busySeats: [], busyUnknown: true };
   }
   const heldByHost = new Map<string, number>();
   for (const reservation of reservations) {
@@ -1130,9 +1189,9 @@ async function busySeatIdsOf(
     }
     heldByHost.set(reservation.hostName, (heldByHost.get(reservation.hostName) ?? 0) + 1);
   }
-  const busySeatIds = new Set<string>();
+  const busySeats = new Map<string, SeatPlanSeat>();
   let busyUnknown = false;
-  for (const seat of roleSeats) {
+  for (const seat of seats) {
     const matching = hosts.filter((host) => host.kind === seat.tool);
     if (matching.length === 0) {
       continue;
@@ -1145,10 +1204,10 @@ async function busySeatIdsOf(
       continue;
     }
     if (matching.every((host) => (heldByHost.get(host.name) ?? 0) >= (host.maxLanes ?? 0))) {
-      busySeatIds.add(seat.id);
+      busySeats.set(seatUnavailabilityKey(seat), seat);
     }
   }
-  return { busySeatIds, busyUnknown };
+  return { busySeats: [...busySeats.values()], busyUnknown };
 }
 
 /** The role's skipped seats, one entry each, cooling and observations carrying their window. */
@@ -1163,7 +1222,7 @@ function skippedSeatsOf(
       skipped.push({ id: seat.id, reason: 'unhealthy' });
       continue;
     }
-    const availability = unavailable.get(seat.id);
+    const availability = lookupSeatUnavailability(unavailable, seat);
     if (availability !== undefined) {
       skipped.push({
         id: seat.id,

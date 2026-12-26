@@ -444,6 +444,10 @@ export function parseLaneSessionCursor(cursor: unknown): LaneSessionCursorParse 
  * event of a stream has no previous event and is accepted. A non-gap event
  * with `seq > prev.seq + 1` is `'unreported-gap'`; with `seq <= prev.seq` it
  * is `'non-monotonic-seq'`.
+ *
+ * Exception: the past-the-end gap of a journal tail carries the journal length
+ * as `seq`, and `summary.missing` counts the entries a cursor named after it,
+ * `seq + 1 .. seq + missing`. A reader of tail events must handle both meanings.
  */
 export function validateLaneSessionEventStream(
   events: unknown,

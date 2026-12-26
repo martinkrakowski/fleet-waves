@@ -32,6 +32,7 @@ import type {
   PlanRelaunchResult,
   RelaunchCloneRef,
 } from '@fleet/work-execution';
+import { listClonesOnce, worktreeHostNameOf } from '@fleet/work-execution';
 import type { HostSection } from '@fleet/installation';
 
 /**
@@ -70,7 +71,9 @@ const PROFILES_UNREADABLE: PlanRelaunchResult = { outcome: 'unknown', reasons: [
  * scan. An unreadable profile listing is not "no clones": it is null, and the
  * caller refuses rather than reporting zero hosts. CO29a-ro2: the listing
  * reads the read-only profile repository, so a corrupt store file is never
- * quarantined by a relaunch command.
+ * quarantined by a relaunch command. A homed host's entry is read once, under
+ * the host holding its worktrees; one that does not match that host's entry
+ * leaves the clone list incomplete, which is null too.
  */
 async function activeClones(hostName: string | null, rt: FleetCliRuntime): Promise<RelaunchCloneRef[] | null> {
   let profiles: Awaited<ReturnType<FleetCliRuntime['coordination']['listProjectProfiles']['listProjectProfiles']>>;
@@ -80,10 +83,14 @@ async function activeClones(hostName: string | null, rt: FleetCliRuntime): Promi
     return null;
   }
   if (profiles.outcome !== 'listed') return null;
+  const installation = rt.installation;
+  const hosts = installation?.schemaVersion === 2 ? installation.hosts : undefined;
   const clones: RelaunchCloneRef[] = [];
   for (const profile of profiles.profiles) {
     if (profile.status !== 'active') continue;
-    for (const [cloneHost, clone] of Object.entries(profile.clones)) {
+    const listing = listClonesOnce(profile.clones, (name) => worktreeHostNameOf(hosts, name));
+    if (listing.unmatched.some((name) => hostName === null || name === hostName)) return null;
+    for (const [cloneHost, clone] of listing.listed) {
       if (hostName !== null && cloneHost !== hostName) continue;
       clones.push({
         projectId: profile.projectId,

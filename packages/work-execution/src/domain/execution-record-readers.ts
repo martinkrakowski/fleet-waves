@@ -8,7 +8,8 @@
  */
 
 import { containsSecretShape } from '@fleet/shared';
-import { snapshotPlainDataRecord } from './plain-record-reads.js';
+import { readAgyGuardChecks, type AgyGuardCheckRecord } from './agy-guard-check.js';
+import { findInheritedPropertyDescriptor, snapshotPlainDataRecord } from './plain-record-reads.js';
 import {
   readRecordSchemaVersion,
   isPlainRecordObject,
@@ -499,6 +500,12 @@ function readAgyRunUsage(value: unknown): AgyRunUsageRecord | undefined {
   };
 }
 
+/** `{ agyGuardChecks }` for a value that reads as a list of guard checks, else `{}`. */
+function agyGuardChecksField(value: unknown): Pick<AttemptRecord, 'agyGuardChecks'> {
+  const agyGuardChecks = readAgyGuardChecks(value);
+  return agyGuardChecks === undefined ? {} : { agyGuardChecks };
+}
+
 /** `record` with a stored `agyRunUsage` read as `readAttemptRecord` reads it. */
 function withStoredAgyRunUsage(record: AttemptRecord): AttemptRecord {
   if (record.agyRunUsage === undefined) {
@@ -507,6 +514,15 @@ function withStoredAgyRunUsage(record: AttemptRecord): AttemptRecord {
   const { agyRunUsage, ...rest } = record;
   const read = readAgyRunUsage(agyRunUsage);
   return read === undefined ? rest : { ...rest, agyRunUsage: read };
+}
+
+/** `record` with a stored `agyGuardChecks` read as `readAttemptRecord` reads it. */
+function withStoredAgyGuardChecks(record: AttemptRecord): AttemptRecord {
+  if (record.agyGuardChecks === undefined) {
+    return record;
+  }
+  const { agyGuardChecks, ...rest } = record;
+  return { ...rest, ...agyGuardChecksField(agyGuardChecks) };
 }
 
 /** `record` without a stored `usage.tokensTotal` that is not a finite, non-negative number. */
@@ -528,7 +544,7 @@ function withStoredTokensTotal(record: AttemptRecord): AttemptRecord {
  * malformed value is dropped, never a reason to refuse the record. Nothing else is checked.
  */
 export function readStoredAgyRunFields(record: AttemptRecord): AttemptRecord {
-  return withStoredTokensTotal(withStoredAgyRunUsage(record));
+  return withStoredTokensTotal(withStoredAgyGuardChecks(withStoredAgyRunUsage(record)));
 }
 
 /** The usage block: null, or a plain data record matching `AttemptUsageRecord`. */
@@ -679,6 +695,87 @@ function readAttemptSeatOverride(value: unknown): AttemptSeatOverrideRecord | nu
   };
 }
 
+/** The stored override with only its declared fields, or unreadable. Never throws and never echoes the value. */
+export function readStoredSeatOverride(
+  value: unknown,
+): { readonly ok: true; readonly override: AttemptSeatOverrideRecord | null } | { readonly ok: false } {
+  try {
+    return { ok: true, override: readAttemptSeatOverride(value) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+const SEAT_OVERRIDE_FIELDS: readonly string[] = ['model', 'agent', 'variant', 'reason', 'setBy', 'expiresAtIso'];
+const UNDECLARED_SEAT_OVERRIDE_FIELD =
+  'Seat override accepts only model, agent, variant, reason, setBy and expiresAtIso';
+
+/** A requested seat override as a new record (`undefined` for none), or a fixed refusal reason. */
+export type RequestedSeatOverrideRead =
+  | { readonly ok: true; readonly override: AttemptSeatOverrideRecord | undefined }
+  | { readonly ok: false; readonly reason: string };
+
+/** Why a requested override is not plain data: a declared field that is not, else a further key. */
+function hiddenSeatOverrideReason(value: object): string {
+  const hidden = SEAT_OVERRIDE_FIELDS.find((field) => {
+    const own = findInheritedPropertyDescriptor(value, field, 1);
+    return own !== undefined && !isPlainDataDescriptor(own.descriptor);
+  });
+  return hidden === undefined
+    ? UNDECLARED_SEAT_OVERRIDE_FIELD
+    : `Seat override field '${hidden}' must be a plain data value`;
+}
+
+/**
+ * The record of the declared fields of a plain data snapshot. An absent `reason`,
+ * `setBy` or `expiresAtIso` is kept empty, for the caller's own check of that field.
+ */
+function seatOverrideFromSnapshot(snap: Record<string, unknown>): RequestedSeatOverrideRead {
+  const entries = Object.entries(snap).filter(([, entry]) => entry !== undefined);
+  if (entries.some(([key]) => !SEAT_OVERRIDE_FIELDS.includes(key))) {
+    return { ok: false, reason: UNDECLARED_SEAT_OVERRIDE_FIELD };
+  }
+  const notText = entries.find(([, entry]) => typeof entry !== 'string');
+  if (notText !== undefined) {
+    return { ok: false, reason: `Seat override field '${notText[0]}' must be text` };
+  }
+  const fields = Object.fromEntries(entries) as Partial<AttemptSeatOverrideRecord>;
+  const { model = '', agent, variant, reason = '', setBy = '', expiresAtIso = '' } = fields;
+  if (model.trim() === '') {
+    return { ok: false, reason: "Seat override requires a non-empty 'model'" };
+  }
+  const blank = (['agent', 'variant'] as const).find((key) => fields[key]?.trim() === '');
+  if (blank !== undefined) {
+    return { ok: false, reason: `Seat override field '${blank}' must not be empty when present` };
+  }
+  const optional = { ...(agent === undefined ? {} : { agent }), ...(variant === undefined ? {} : { variant }) };
+  return { ok: true, override: { model, reason, setBy, expiresAtIso, ...optional } };
+}
+
+/**
+ * The seat override of a dispatch request: a plain object holding only the
+ * declared fields, all text. Anything else is refused rather than dropped, so a
+ * misspelt key never changes what runs. A key with the value `undefined` counts
+ * as absent, and so does an override of `undefined` or `null`. Never throws,
+ * never runs an accessor, never echoes an input value.
+ */
+export function readRequestedSeatOverride(value: unknown): RequestedSeatOverrideRead {
+  if (value === undefined || value === null) {
+    return { ok: true, override: undefined };
+  }
+  try {
+    if (!isPlainRecordObject(value)) {
+      return { ok: false, reason: 'Seat override must be a plain object' };
+    }
+    const snap = snapshotPlainDataRecord(value);
+    return snap === null
+      ? { ok: false, reason: hiddenSeatOverrideReason(value) }
+      : seatOverrideFromSnapshot(snap);
+  } catch {
+    return { ok: false, reason: 'Seat override cannot be read' };
+  }
+}
+
 /** The seat plan block: null, or a descriptor-safe copy parsed and cleaned by `SeatPlan`. */
 function readAttemptSeatPlan(value: unknown): SeatPlanProps | null {
   if (value === null) {
@@ -724,6 +821,7 @@ interface AttemptOptionalFields {
   seatOverride?: AttemptSeatOverrideRecord | null;
   usage?: AttemptUsageRecord | null;
   agyRunUsage?: AgyRunUsageRecord;
+  agyGuardChecks?: readonly AgyGuardCheckRecord[];
   seatPlan?: SeatPlanProps | null;
   seatPlanRefresh?: AttemptSeatPlanRefreshRecord | null;
   seatSelection?: AttemptSeatSelectionRecord | null;
@@ -782,6 +880,7 @@ function assignAttemptRecordFields(snap: Record<string, unknown>): AttemptOption
   if (agyRunUsage !== undefined) {
     out.agyRunUsage = agyRunUsage;
   }
+  Object.assign(out, agyGuardChecksField(snap.agyGuardChecks));
   if (snap.seatSelection !== undefined) {
     out.seatSelection = readAttemptSeatSelection(snap.seatSelection);
   }
@@ -1013,6 +1112,7 @@ function nullableNormalizedToNull(value: unknown): string | null {
 interface JournalOptionalFields {
   stopReason?: StopReasonValue;
   observedSessionIds?: readonly string[];
+  agyGuardChecks?: readonly AgyGuardCheckRecord[];
   authorizedBy?: string;
   pullRequest?: ActionJournalPullRequestRef;
 }
@@ -1026,6 +1126,7 @@ function applyJournalOptionalFields(snap: Record<string, unknown>): JournalOptio
   if (snap.observedSessionIds !== undefined) {
     out.observedSessionIds = copyStringArray(snap.observedSessionIds);
   }
+  Object.assign(out, agyGuardChecksField(snap.agyGuardChecks));
   if (snap.authorizedBy !== undefined) {
     out.authorizedBy = requiredString(snap, 'authorizedBy');
   }

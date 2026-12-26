@@ -13,7 +13,7 @@
 
 import type { AttemptRecord } from '../../domain/execution-records.js';
 import { runnerHasHostName } from '../../domain/execution-records.js';
-import { FREE_SEATS_NOT_ALLOWED_REASON, historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
+import { historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
 import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
 import { SeatPlan } from '../../domain/value-objects/SeatPlan.vo.js';
 import {
@@ -36,6 +36,7 @@ import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
 import { readBoundedDenseArray } from '../../domain/plain-record-reads.js';
 import { snapshotPlainData } from '@fleet/shared';
+import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { call as callWithDeadline, recreateReleasedWorktree } from './resume-recreate-worktree.js';
 import type { ResumeRecreateDependencies } from './resume-recreate-worktree.js';
 
@@ -229,6 +230,11 @@ function isNonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+/** The id is later a part of file names beside the worktree. */
+function isPlainAttemptId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9._-]{1,128}$/.test(value) && value !== '.' && value !== '..';
+}
+
 /** Oldest first; ties keep repository order. */
 function byCreatedAt(left: AttemptRecord, right: AttemptRecord): number {
   return left.createdAtIso.localeCompare(right.createdAtIso);
@@ -286,7 +292,14 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
     if (missingFields.length > 0) {
       return { outcome: 'refused', reason: `Missing required fix attempt fields: ${missingFields.join(', ')}` };
     }
-    if (request.fixAttemptId === request.priorAttemptId) {
+    const { fixAttemptId, nowIso: requestedNowIso } = request;
+    if (!isPlainAttemptId(fixAttemptId)) {
+      return { outcome: 'refused', reason: 'fixAttemptId must be a plain id' };
+    }
+    if (requestedNowIso !== undefined && !isZonedIsoDateTime(requestedNowIso)) {
+      return { outcome: 'refused', reason: 'nowIso must be a zoned ISO time' };
+    }
+    if (fixAttemptId === request.priorAttemptId) {
       return { outcome: 'refused', reason: 'fixAttemptId must differ from priorAttemptId' };
     }
     if (!Array.isArray(request.numberedFixes) || request.numberedFixes.length === 0) {
@@ -304,7 +317,7 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
     const check = await checkFixPriorSettled(
       this.deps.attemptRepo,
       {
-        fixAttemptId: request.fixAttemptId,
+        fixAttemptId,
         workOrderId: request.workOrderId,
         priorAttemptId: request.priorAttemptId,
       },
@@ -318,7 +331,7 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
     if (request.worktreePath !== undefined && request.worktreePath !== prior.worktreePath) {
       return {
         outcome: 'refused',
-        reason: `worktreePath does not match prior attempt: expected ${prior.worktreePath}, got ${request.worktreePath}`,
+        reason: 'worktreePath does not match prior attempt',
       };
     }
     if (request.baseCommit !== undefined && request.baseCommit !== prior.baseCommit) {
@@ -328,44 +341,16 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       };
     }
 
-    const existingFix = await this.deps.attemptRepo.findAttemptById(request.fixAttemptId);
+    const existingFix = await this.deps.attemptRepo.findAttemptById(fixAttemptId);
     if (existingFix) {
-      return { outcome: 'refused', reason: `Fix attempt id already exists: ${request.fixAttemptId}` };
+      return { outcome: 'refused', reason: `Fix attempt id already exists: ${fixAttemptId}` };
     }
 
     // S1: a prior attempt with a seat plan hands the next fix seat to this
     // attempt by the per-lane round-robin. No plan keeps today's behaviour.
     let seatFields: Pick<AttemptRecord, 'seatPlan' | 'seatSelection'> = {};
     let fixTicket: FixTicket | null = null;
-    if (request.escalationSeatId !== undefined) {
-      // R7b: the escalation round names its seat; there is no rotation to fall back to.
-      if (!isNonEmpty(request.escalationSeatId)) {
-        return { outcome: 'refused', reason: 'escalationSeatId must be a non-empty string' };
-      }
-      const wanted = request.escalationSeatId.trim();
-      const created = SeatPlan.create(prior.seatPlan);
-      if (!created.success || created.value === undefined) {
-        return { outcome: 'refused', reason: 'Escalation seat needs a valid seat plan on the prior attempt' };
-      }
-      const seatIndex = created.value.getSeats('fix').findIndex((seat) => seat.id === wanted);
-      if (seatIndex < 0) {
-        return { outcome: 'refused', reason: 'No fix seat available: the escalation seat is not a fix seat of the plan' };
-      }
-      const unhealthy = request.unhealthySeatIds ?? [];
-      if (!Array.isArray(unhealthy) || !unhealthy.every((id) => typeof id === 'string')) {
-        return { outcome: 'refused', reason: 'unhealthySeatIds must be an array of strings' };
-      }
-      if (unhealthy.includes(wanted)) {
-        return { outcome: 'refused', reason: 'No fix seat available: the escalation seat is unhealthy' };
-      }
-      if (this.deps?.freeSeatBar !== undefined && (await this.deps.freeSeatBar(request.workOrderId, 'fix')).includes(wanted)) {
-        return { outcome: 'refused', reason: 'No fix seat available: ' + FREE_SEATS_NOT_ALLOWED_REASON };
-      }
-      seatFields = {
-        seatPlan: created.value.toJSON(),
-        seatSelection: seatSelectionRecord('fix', seatIndex, created.value.getSeats('fix')[seatIndex]),
-      };
-    } else if (prior.seatPlan) {
+    if (prior.seatPlan) {
       const created = SeatPlan.create(prior.seatPlan);
       if (!created.success || created.value === undefined) {
         return {
@@ -419,7 +404,7 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       }
     }
 
-    const nowIso = request.nowIso ?? new Date().toISOString();
+    const nowIso = requestedNowIso ?? new Date().toISOString();
     // A fix attempt is a fresh identity: it never inherits or resumes the
     // prior session's sessionId or conversation. It does inherit the prior
     // attempt's host block (its runner kind, host name, alias and port) so a
@@ -444,7 +429,7 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       return { outcome: 'refused', reason: next.reason };
     }
     const record: AttemptRecord = {
-      id: request.fixAttemptId,
+      id: fixAttemptId,
       workOrderId: request.workOrderId,
       kind: 'fix',
       fixNumber: next.fixNumber,

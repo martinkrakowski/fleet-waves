@@ -549,6 +549,10 @@
   color: var(--text-muted);
 }
 
+.liveStatus > span {
+  display: block;
+}
+
 .cliHint {
   display: flex;
   flex-direction: column;
@@ -586,6 +590,16 @@
 
 .actionRow:last-of-type {
   border-bottom: none;
+}
+
+/* A trigger is not natively disabled while a write runs, so it is dimmed here. */
+.actionRow button[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.actionRow button[aria-disabled="true"]:hover {
+  background: var(--bg-surface);
 }
 
 .actionBanner {

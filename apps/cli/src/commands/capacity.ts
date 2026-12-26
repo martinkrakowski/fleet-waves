@@ -31,7 +31,7 @@ async function hostsForWorkOrder(
   let hosts: readonly ReserveExecutionCapacityCandidateHost[];
   let projectId = '(no work order on record)';
   if (workOrder === null || workOrder === undefined) {
-    hosts = candidates.filter((host) => host.projects === undefined);
+    hosts = candidates.filter((host) => host.kind !== 'agy' && host.projects === undefined);
   } else {
     projectId = workOrder.projectId;
     const profile = await rt.conductor.profileRead.readProjectProfile(projectId);

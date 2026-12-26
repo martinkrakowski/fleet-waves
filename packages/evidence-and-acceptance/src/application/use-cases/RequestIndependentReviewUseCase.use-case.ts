@@ -8,6 +8,8 @@
 import type {
   EvidenceAssessmentRecord,
   ReceiptSubject,
+  ReviewFindingCitation,
+  ReviewFindingRecord,
   ReviewReceiptRecord,
 } from '../../domain/evidence-records.js';
 import {
@@ -22,6 +24,11 @@ import {
   isValidChainName,
   receiptSubjectOf,
 } from '../../domain/evidence-records.js';
+import {
+  MAX_CITATION_FINDINGS,
+  classifyFindingCitation,
+  type CitationRefusalReason,
+} from '../../domain/finding-citations.js';
 import { EvidenceAssessment } from '../../domain/entities/EvidenceAssessment.js';
 import { AssessmentState } from '../../domain/value-objects/AssessmentState.vo.js';
 import { ReviewReceipt, isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
@@ -50,6 +57,8 @@ export interface RequestIndependentReviewDependencies {
 }
 
 const NOT_IMPLEMENTED = 'Not implemented: RequestIndependentReviewUseCase';
+/** Saves of one finished review in all, the first included. */
+const MAX_SAVE_ATTEMPTS = 3;
 
 function isNonEmptyTrimmedString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
@@ -104,15 +113,108 @@ function manualReceiptIdOf(
 
 const HEAD_PATTERN = /^[0-9a-f]{40}$/;
 
-function ownValue(source: unknown, key: string): unknown {
+/** Sentinel of `ownDescriptor` for a property whose descriptor cannot be read. */
+const UNREADABLE_DESCRIPTOR = Symbol('unreadable-descriptor');
+
+/** The descriptor of an own property, read without running a getter; `undefined` when there is none. */
+function ownDescriptor(
+  source: unknown,
+  key: PropertyKey,
+): PropertyDescriptor | typeof UNREADABLE_DESCRIPTOR | undefined {
   try {
     if (typeof source !== 'object' || source === null) {
       return undefined;
     }
-    return Object.getOwnPropertyDescriptor(source, key)?.value;
+    return Object.getOwnPropertyDescriptor(source, key);
   } catch {
-    return undefined;
+    return UNREADABLE_DESCRIPTOR;
   }
+}
+
+function ownValue(source: unknown, key: string): unknown {
+  const descriptor = ownDescriptor(source, key);
+  return descriptor === UNREADABLE_DESCRIPTOR ? undefined : descriptor?.value;
+}
+
+/** The value of an own data property; `null` when it is absent, an accessor or unreadable. */
+function ownDataValue(source: unknown, key: PropertyKey): { readonly value: unknown } | null {
+  const descriptor = ownDescriptor(source, key);
+  if (descriptor === UNREADABLE_DESCRIPTOR || descriptor === undefined || !('value' in descriptor)) {
+    return null;
+  }
+  return { value: descriptor.value };
+}
+
+const FINDING_INPUT_FIELDS = ['findingId', 'severity', 'summary', 'filePath', 'line'] as const;
+
+type FindingInput = Pick<ReviewFindingRecord, (typeof FINDING_INPUT_FIELDS)[number]>;
+
+/** The declared input fields of one finding, read once; `null` when the finding is malformed. */
+function findingInputOf(finding: unknown): FindingInput | null {
+  const values: Record<string, unknown> = {};
+  for (const field of FINDING_INPUT_FIELDS) {
+    const read = ownDataValue(finding, field);
+    if (read === null) {
+      return null;
+    }
+    values[field] = read.value;
+  }
+  const { filePath, line } = values;
+  const isPathValid = filePath === null || typeof filePath === 'string';
+  const isLineValid = line === null || Number.isInteger(line);
+  // The other three fields are checked by the receipt's own validation.
+  return !Array.isArray(finding) && isPathValid && isLineValid ? (values as unknown as FindingInput) : null;
+}
+
+type CitationStep<T> = { readonly refusal: CitationRefusalReason } | { readonly value: T };
+
+/** The class of one finding; `diff` is `undefined` when the caller supplied none. */
+function citationClassOf(finding: FindingInput, diff: unknown): CitationStep<ReviewFindingCitation> {
+  if (diff === undefined) {
+    return { value: 'unknown' };
+  }
+  const classified = classifyFindingCitation({ filePath: finding.filePath, line: finding.line }, diff);
+  return classified.ok ? { value: classified.value } : { refusal: classified.reason };
+}
+
+/**
+ * The findings a completed review stores: fresh records of the declared input fields, unresolved (a
+ * reviewer-reported state is not a disposition), each with its citation class. A seat-supplied class is never read.
+ */
+function classifiedFindings(
+  request: RequestIndependentReviewRequest,
+  findings: unknown,
+): CitationStep<ReviewFindingRecord[]> {
+  const diff = ownDescriptor(request, 'citationDiff');
+  if (diff === UNREADABLE_DESCRIPTOR || (diff !== undefined && !('value' in diff))) {
+    return { refusal: 'malformed-diff' };
+  }
+  const length = ownDataValue(findings, 'length')?.value;
+  if (typeof length !== 'number' || !Array.isArray(findings)) {
+    return { refusal: 'malformed-finding' };
+  }
+  if (length > MAX_CITATION_FINDINGS) {
+    return { refusal: 'budget-exhausted' };
+  }
+  const classified: ReviewFindingRecord[] = [];
+  for (let index = 0; index < length; index += 1) {
+    const finding = findingInputOf(ownDataValue(findings, index)?.value);
+    if (finding === null) {
+      return { refusal: 'malformed-finding' };
+    }
+    const citation = citationClassOf(finding, diff?.value);
+    if ('refusal' in citation) {
+      return citation;
+    }
+    classified.push({
+      ...finding,
+      state: 'unresolved',
+      dispositionReason: null,
+      dispositionEvidenceRef: null,
+      citationClass: citation.value,
+    });
+  }
+  return { value: classified };
 }
 
 function nowIsoOf(request: RequestIndependentReviewRequest): string {
@@ -436,6 +538,32 @@ async function replayStep(
   return { result: { outcome: 'reviewed', receipt: found } };
 }
 
+/** The head, identity and terminal-state checks of an assessment that is to take a review, in their order. */
+function assessmentStateRefusal(
+  existing: EvidenceAssessmentRecord,
+  request: RequestIndependentReviewRequest,
+): RequestIndependentReviewResult | null {
+  if (existing.candidateHeadSha !== request.candidateHeadSha) {
+    return rejectedFor(
+      request,
+      'assessment-mismatch',
+      `Assessment '${request.assessmentId}' exists for candidate head '${existing.candidateHeadSha}', not '${request.candidateHeadSha}'`,
+    );
+  }
+  const mismatch = assessmentIdentityRefusal(existing, request);
+  if (mismatch !== null) {
+    return mismatch;
+  }
+  if (AssessmentState.create(existing.state).value?.isTerminal()) {
+    return rejectedFor(
+      request,
+      'assessment-terminal',
+      `Assessment '${existing.id}' is in terminal state '${existing.state}'`,
+    );
+  }
+  return null;
+}
+
 /** The seat policy, the assessment read, and the head, identity and terminal-state checks, in their order. */
 async function loadReviewableAssessment(
   deps: RequestIndependentReviewDependencies,
@@ -452,27 +580,9 @@ async function loadReviewableAssessment(
   if (existing === null) {
     return { result: noAssessmentRejection(request) };
   }
-  if (existing.candidateHeadSha !== request.candidateHeadSha) {
-    return {
-      result: rejectedFor(
-        request,
-        'assessment-mismatch',
-        `Assessment '${request.assessmentId}' exists for candidate head '${existing.candidateHeadSha}', not '${request.candidateHeadSha}'`,
-      ),
-    };
-  }
-  const mismatch = assessmentIdentityRefusal(existing, request);
-  if (mismatch !== null) {
-    return { result: mismatch };
-  }
-  if (AssessmentState.create(existing.state).value?.isTerminal()) {
-    return {
-      result: rejectedFor(
-        request,
-        'assessment-terminal',
-        `Assessment '${existing.id}' is in terminal state '${existing.state}'`,
-      ),
-    };
+  const refusal = assessmentStateRefusal(existing, request);
+  if (refusal !== null) {
+    return { result: refusal };
   }
   return { value: existing };
 }
@@ -505,6 +615,7 @@ async function unavailableRejection(
 function receiptCandidateOf(
   request: RequestIndependentReviewRequest,
   run: CompletedReview,
+  findings: readonly ReviewFindingRecord[],
   evidenceRef: string,
   subject: ReceiptSubject | undefined,
   existing: EvidenceAssessmentRecord,
@@ -547,17 +658,8 @@ function receiptCandidateOf(
     implementerModel: request.implementerModel,
     readOnlyVerified: run.readOnlyVerified,
     result: run.result,
-    // A reviewer-reported state is not a disposition: findings are stored
-    // unresolved, and only RecordFindingDispositionUseCase resolves them.
-    findings: scopeFindingIdsToReceipt(
-      receiptId,
-      run.findings.map((finding) => ({
-        ...finding,
-        state: 'unresolved' as const,
-        dispositionReason: null,
-        dispositionEvidenceRef: null,
-      })),
-    ),
+    // Already unresolved: only RecordFindingDispositionUseCase resolves a finding.
+    findings: scopeFindingIdsToReceipt(receiptId, findings),
     evidenceRef,
     policyRevision: request.policyRevision,
     completedAtIso: run.completedAtIso,
@@ -633,6 +735,60 @@ async function appendAndSaveReceipt(
   };
   await deps.repo.saveAssessment(updated);
   return { outcome: 'reviewed', receipt };
+}
+
+/**
+ * The assessment as it stands after another save moved it: a request id already recorded on it answers from the
+ * stored receipt, and the record passes the same checks as before a review. The seat is not asked again.
+ */
+async function rereadAssessment(
+  deps: RequestIndependentReviewDependencies,
+  request: RequestIndependentReviewRequest,
+  subject: ReceiptSubject | undefined,
+): Promise<Step<EvidenceAssessmentRecord>> {
+  const replay = await replayStep(deps, request, subject);
+  if ('result' in replay) {
+    return replay;
+  }
+  const existing = replay.value ?? (await deps.repo.findAssessmentById(request.assessmentId));
+  if (existing === null) {
+    return { result: noAssessmentRejection(request) };
+  }
+  const refusal = assessmentStateRefusal(existing, request);
+  return refusal === null ? { value: existing } : { result: refusal };
+}
+
+/**
+ * Save a finished review. When another save moved the assessment first, it is read again and the receipt is
+ * rebuilt from that record and appended to it; the reviewer is not called again. The third conflict is passed on.
+ */
+async function saveFinishedReview(
+  deps: RequestIndependentReviewDependencies,
+  request: RequestIndependentReviewRequest,
+  subject: ReceiptSubject | undefined,
+  loaded: EvidenceAssessmentRecord,
+  receiptFor: (existing: EvidenceAssessmentRecord) => Step<ReviewReceiptRecord>,
+  nowIso: string,
+): Promise<RequestIndependentReviewResult> {
+  let existing = loaded;
+  for (let attempt = 1; ; attempt += 1) {
+    const receipt = receiptFor(existing);
+    if ('result' in receipt) {
+      return receipt.result;
+    }
+    try {
+      return await appendAndSaveReceipt(deps, request, existing, receipt.value, nowIso);
+    } catch (error) {
+      if (!(error instanceof EvidenceAssessmentRevisionConflictError) || attempt >= MAX_SAVE_ATTEMPTS) {
+        throw error;
+      }
+    }
+    const reread = await rereadAssessment(deps, request, subject);
+    if ('result' in reread) {
+      return reread.result;
+    }
+    existing = reread.value;
+  }
 }
 
 export class RequestIndependentReviewUseCase implements RequestIndependentReviewPort {
@@ -733,16 +889,19 @@ export class RequestIndependentReviewUseCase implements RequestIndependentReview
       );
     }
 
+    // Checked before anything is written; the class never changes the seat's verdict.
+    const findings = classifiedFindings(request, run.findings);
+    if ('refusal' in findings) {
+      return rejectedFor(request, 'invalid-receipt', 'Citation check refused: ' + findings.refusal, 'invalid-receipt');
+    }
+
     const archived = await deps.archive.archiveEvidence({
       artifactId: `review-${request.assessmentId}-${request.candidateHeadSha}`,
       candidateHeadSha: request.candidateHeadSha,
       content: run.rawOutput,
     });
-    const candidate = receiptCandidateOf(request, run, archived.evidenceRef, subject, existing);
-    const validated = validatedReceipt(request, candidate);
-    if ('result' in validated) {
-      return validated.result;
-    }
-    return appendAndSaveReceipt(deps, request, existing, validated.value, nowIso);
+    const receiptFor = (record: EvidenceAssessmentRecord): Step<ReviewReceiptRecord> =>
+      validatedReceipt(request, receiptCandidateOf(request, run, findings.value, archived.evidenceRef, subject, record));
+    return saveFinishedReview(deps, request, subject, existing, receiptFor, nowIso);
   }
 }

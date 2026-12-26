@@ -143,7 +143,7 @@ function collectOneToolError(
   }
   if (name === 'agy') {
     errors.push(
-      `${path}.name: an agy runner declares its mode and the security acknowledgement, which no descriptor carries; add that host without --from-descriptor`,
+      `${path}.name: an agy runner declares its mode and the security acknowledgement, which no descriptor carries; pass --runner agy and --agy-mode instead of --from-descriptor`,
     );
   } else if (name !== 'opencode') {
     errors.push(`${path}.name: must be a known runner kind (opencode)`);

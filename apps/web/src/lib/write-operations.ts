@@ -1,11 +1,10 @@
 /**
- * UI-T6b: the fixed write-operation map skeleton.
+ * The fixed write-operation registry for the web write proxy.
  *
  * The write proxy forwards only operations named in `WRITE_OPERATIONS`; there
- * is no path passthrough. The map starts empty (zero write operations enabled),
- * so every `POST /api/write` is refused with 403 until a consumer unit adds its
- * own entries. Every future entry must declare its HTTP method and the session
- * scope it requires; `orchestrate` and `hook` are never writable scopes here.
+ * is no path passthrough, and an unknown operation is refused with 403. Each
+ * entry declares its HTTP method, the session scope it requires, and how its
+ * path is built; `orchestrate` and `hook` are never writable scopes here.
  */
 
 export type WriteHttpMethod = "POST" | "PATCH";
@@ -20,7 +19,7 @@ export interface WriteOperationSpec {
 }
 
 /**
- * Build the path builder for one attempt-scoped W5a operation. The only path
+ * Build the path builder for one attempt-scoped operation. The only path
  * parameter is the attempt id; an absent or unsafe id yields null so the proxy
  * refuses the write.
  */
@@ -35,8 +34,8 @@ function attemptOperationPath(suffix: string) {
 }
 
 /**
- * Build the path builder for the finding-scoped W8b operation. The only path
- * parameter is the finding id; an absent or unsafe id yields null so the
+ * Build the path builder for the finding-scoped disposition operation. The only
+ * path parameter is the finding id; an absent or unsafe id yields null so the
  * proxy refuses the write.
  */
 function findingOperationPath(suffix: string) {
@@ -65,10 +64,10 @@ function projectOperationPath(suffix: string) {
 }
 
 /**
- * The production registry. `W5a` owns the three attempt actions and `W8b`
- * owns the finding-disposition action; the remaining consumer units (W5b,
- * W7b, TD7, WB13b, KA5) add their own entries later. There is no path
- * passthrough: only these ids are forwardable.
+ * The production registry of write operations the web proxy may forward.
+ * Every entry requires the `operate` scope except the owner-question answer,
+ * which requires `message`. There is no path passthrough: only these ids are
+ * forwardable, and an unknown id is refused with 403.
  */
 export const WRITE_OPERATIONS: Readonly<Record<string, WriteOperationSpec>> = Object.freeze({
   reconcile: {

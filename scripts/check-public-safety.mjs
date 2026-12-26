@@ -74,6 +74,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const NAME = "check-public-safety";
+// The Git settings listed below are fixed for every call.
+const GIT_SETTINGS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "core.untrackedCache=false",
+  "-c",
+  "core.attributesFile=/dev/null",
+];
 const CHUNK = 1 << 16; // Streaming read size; no tracked file is skipped for size.
 const BINARY_WINDOW = 8192; // 8 KiB: a NUL byte within this prefix marks a binary file.
 // Bytewise order, the same on every host and locale.
@@ -302,7 +313,7 @@ try {
   const gitDir = () => (rootArg ? path.resolve(rootArg) : DEFAULT_ROOT);
   function gitOrDie(args) {
     try {
-      return execFileSync("git", ["-C", gitDir(), ...args], {
+      return execFileSync("git", ["-C", gitDir(), ...GIT_SETTINGS, ...args], {
         maxBuffer: 1 << 28,
         encoding: "utf8",
       }).trim();

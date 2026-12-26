@@ -1,5 +1,5 @@
 /**
- * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks INV1..INV17, INV19 and INV23.
+ * `fleet-v2 sentinel invariants [--json]`: one bounded, read-only pass of the invariant checks of `INVARIANT_IDS`.
  * It composes read-only stores and the snapshot adapter, never takes the conductor driver lock, and runs
  * under a 60 s overall deadline. Exit codes: 0 when every check is `ok`, 1 when any is `fail` or `unknown`
  * (or the pass was refused), 2 on a usage error.
@@ -37,6 +37,7 @@ import {
   HeldWorkOrderRepositoryAdapter,
   isZonedIsoDateTime,
   presentDoctorFindings,
+  isUnknownInvariantId,
   LANE_RUN_TERMINAL_STATES,
   WorkOrderRepositoryAdapter,
   LaneRunJournalAdapter,
@@ -49,7 +50,6 @@ import {
   TelemetryDispositionAdapter,
   createFetchDoctorGenerate,
   dispositionCounts,
-  proxyCreditTransport,
   readInvariantCredit,
   readInvariantRunFacts,
   readInvariantActiveRunWorktrees,
@@ -87,7 +87,8 @@ import {
 
 import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveMergePolicy, resolveSentinelPolicy, resolveTelemetryPolicy, type ConfigHealth, type LoadResult, type PolicySection } from '@fleet/installation';
 
-import { runGhSubprocess } from './composition.js';
+import { runGhSubprocess } from './composition/subprocess.js';
+import { creditTransportFrom } from './credit-proxy.js';
 import { GH_BINARY_CANDIDATES } from './gh-binary.js';
 import { denseList, ownData, readGateRepeatFailures } from './sentinel-gate-failures.js';
 import type { CliIo } from './index.js';
@@ -963,7 +964,7 @@ export function composeSentinelRun(
         ms,
       );
     },
-    creditBalance: (ms) => readInvariantCredit(options.creditTransport ?? (envValue(env, 'FLEET_REVIEW_API_BASE_URL') === undefined ? undefined : proxyCreditTransport(envValue(env, 'FLEET_REVIEW_API_BASE_URL') as string)), ms),
+    creditBalance: (ms) => readInvariantCredit(options.creditTransport ?? creditTransportFrom(env), ms),
     seatStats: async (ms) => (attemptRepo === undefined ? unavailable : readInvariantSeatStats(attemptRepo, nowMs(), 60, ms)),
     // INV11: the timed passes of the conductor-passes ring, oldest first; an unreadable ring is unknown, never a pass.
     passTimings: async () => {
@@ -1547,11 +1548,13 @@ async function findingsCommand(rest: readonly string[], io: CliIo, options: Sent
     io.stdout(`findings unreadable ${safeText(listed.reasonCode, SAFE_CODE, 'unknown')}\n`);
     return 1;
   }
-  const presented = presentDoctorFindings(listed.findings, nowIso);
+  // One time-ordered list: rows of unknown checks are matched with their claims like any other.
+  const presented = presentDoctorFindings([...listed.findings, ...(listed.unknownCheckFindings ?? [])], nowIso);
   if (presented.outcome !== 'presented') {
     io.stdout('findings unreadable rows-unclassifiable\n');
     return 1;
   }
+  const unknownChecks = presented.items.filter((item) => isUnknownInvariantId(item.invariantId)).length;
   const items = presented.items.slice(0, FINDINGS_MAX_ITEMS).map((item) => ({
     kind: item.kind,
     invariantId: safeText(item.invariantId, SAFE_TOKEN, '?'),
@@ -1567,7 +1570,7 @@ async function findingsCommand(rest: readonly string[], io: CliIo, options: Sent
       : {}),
   }));
   if (json) {
-    io.stdout(`${JSON.stringify({ outcome: 'listed', exitCode: 0, findings: items, hiddenClaims: presented.hiddenClaims })}\n`);
+    io.stdout(`${JSON.stringify({ outcome: 'listed', exitCode: 0, findings: items, hiddenClaims: presented.hiddenClaims, ...(unknownChecks === 0 ? {} : { unknownChecks }) })}\n`);
     return 0;
   }
   const lines = items.map((item) => {
@@ -1576,7 +1579,8 @@ async function findingsCommand(rest: readonly string[], io: CliIo, options: Sent
     const row = item as typeof item & { category: string; action: string; confidence: number | null; escalated: boolean };
     return `finding ${row.recordedAtIso} ${row.invariantId} ${row.category} ${row.action} confidence=${String(row.confidence)} escalated=${String(row.escalated)}`;
   });
-  lines.push(`findings shown=${items.length} hidden-claims=${presented.hiddenClaims}`);
+  const unknownText = unknownChecks === 0 ? '' : ` unknown-checks=${unknownChecks}`;
+  lines.push(`findings shown=${items.length} hidden-claims=${presented.hiddenClaims}${unknownText}`);
   io.stdout(`${lines.join('\n')}\n`);
   return 0;
 }

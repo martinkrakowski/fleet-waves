@@ -204,6 +204,14 @@ const STORE_LIST_LIMITS: PlainDataLimits = Object.freeze({
   maxStringLength: 8192,
 });
 
+/**
+ * The rows one store list may hold. A store keeps every run, so this is far above the array
+ * bound of `STORE_LIST_LIMITS`, which holds for the arrays inside one row.
+ */
+const STORE_LIST_MAX_ROWS = 20_000;
+/** The values all rows of one store list may hold together. */
+const STORE_LIST_MAX_VALUES = 2_000_000;
+
 const JOURNAL_LIST_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 5,
   maxKeys: 32,
@@ -276,11 +284,8 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
       if ('refusal' in terminal) {
         return terminal.refusal;
       }
-      const terminalRefusal = terminalRefusalFor(
-        workOrderId, terminal.workOrder, terminal.workOrder.state === 'stopped', bindExternal, state,
-      );
-      if (terminalRefusal !== null) {
-        return terminalRefusal;
+      if (staysTerminal(terminal.workOrder, bindExternal, state)) {
+        return alreadyTerminalRefusal(deps, workOrderId);
       }
       if (deps.leaseGuard === undefined) {
         return { outcome: 'refused', workOrderId, reason: 'needs-lease-wiring' };
@@ -304,9 +309,8 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
     }
     const { workOrder } = loaded;
     const stoppedToMerged = workOrder.state === 'stopped';
-    const terminal = terminalRefusalFor(workOrderId, workOrder, stoppedToMerged, bindExternal, state);
-    if (terminal !== null) {
-      return terminal;
+    if (staysTerminal(workOrder, bindExternal, state)) {
+      return alreadyTerminalRefusal(deps, workOrderId);
     }
     if (stoppedToMerged && deps.isProxy === undefined) {
       // The stopped-to-merged proof reads the stored state and the forge
@@ -347,7 +351,7 @@ export class CloseWorkOrderUseCase implements CloseWorkOrderPortContract {
         otherRunActive: false,
       });
     if (answer === null) {
-      return { outcome: 'refused', workOrderId, reason: 'already-terminal' };
+      return alreadyTerminalRefusal(deps, workOrderId);
     }
     return writeClosedWorkOrder(deps, request.nowIso, {
       workOrderId,
@@ -600,29 +604,71 @@ function isReadableWorkOrder(workOrder: WorkOrderRecord): boolean {
 }
 
 /**
- * The terminal refusals of one close: a merged order stays merged, and a
- * stopped order stays stopped unless an external binding proves it merged.
+ * Whether the work order's terminal state stands: a merged order stays merged,
+ * and a stopped order stays stopped unless an external binding proves it merged.
  */
-function terminalRefusalFor(
-  workOrderId: string,
-  workOrder: WorkOrderRecord,
-  stoppedToMerged: boolean,
-  bindExternal: boolean,
-  state: CloseWorkOrderState,
-): CloseWorkOrderOutcome | null {
+function staysTerminal(workOrder: WorkOrderRecord, bindExternal: boolean, state: CloseWorkOrderState): boolean {
   if (workOrder.state === 'merged') {
-    return { outcome: 'refused', workOrderId, reason: 'already-terminal' };
+    return true;
   }
-  if (stoppedToMerged && (!bindExternal || state !== 'merged')) {
-    return { outcome: 'refused', workOrderId, reason: 'already-terminal' };
-  }
-  return null;
+  return workOrder.state === 'stopped' && (!bindExternal || state !== 'merged');
 }
 
 /** One frozen list of store rows, or null: a hostile list is never a shorter list. */
 function snapshotList(value: unknown, isProxy: IsProxy, limits: PlainDataLimits): readonly unknown[] | null {
   const snapshot = snapshotPlainData(value, isProxy, limits);
   return snapshot.ok && Array.isArray(snapshot.value) ? snapshot.value : null;
+}
+
+/** The row count of a store list, or null: only a real, dense array within the row bound has one. */
+function storeListLength(value: unknown, isProxy: IsProxy): number | null {
+  if (isProxy(value) !== false || !Array.isArray(value)) {
+    return null;
+  }
+  const length = value.length;
+  // Every index is read later, so a key count of the rows plus `length` leaves no room for an extra key.
+  return length <= STORE_LIST_MAX_ROWS && Reflect.ownKeys(value).length === length + 1 ? length : null;
+}
+
+/** The values one frozen row holds, itself included. */
+function valueCountOf(value: unknown): number {
+  if (typeof value !== 'object' || value === null) {
+    return 1;
+  }
+  return Object.values(value).reduce<number>((total, child) => total + valueCountOf(child), 1);
+}
+
+/**
+ * One frozen store list, or null. Each row is checked alone, so the size of the store does not
+ * use up the bounds of a row; one bad row still makes the whole list unreadable.
+ */
+function snapshotStoreList(value: unknown, isProxy: IsProxy): readonly unknown[] | null {
+  try {
+    const length = storeListLength(value, isProxy);
+    if (length === null) {
+      return null;
+    }
+    const rows: unknown[] = [];
+    let total = 0;
+    for (let index = 0; index < length; index += 1) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, index);
+      if (descriptor === undefined || !('value' in descriptor) || !descriptor.enumerable) {
+        return null;
+      }
+      const row = snapshotPlainData(descriptor.value, isProxy, STORE_LIST_LIMITS);
+      if (!row.ok) {
+        return null;
+      }
+      total += valueCountOf(row.value);
+      if (total > STORE_LIST_MAX_VALUES) {
+        return null;
+      }
+      rows.push(row.value);
+    }
+    return Object.freeze(rows);
+  } catch {
+    return null;
+  }
 }
 
 /** A plain record without the keys a hostile prototype may carry. */
@@ -658,7 +704,7 @@ async function readSafeAttempts(deps: CloseWorkOrderDependencies, workOrderId: s
   } catch {
     return null;
   }
-  const values = snapshotList(raw, deps.isProxy, STORE_LIST_LIMITS);
+  const values = snapshotStoreList(raw, deps.isProxy);
   if (values === null) {
     return null;
   }
@@ -684,7 +730,7 @@ async function readSafeRuns(deps: CloseWorkOrderDependencies): Promise<readonly 
   } catch {
     return null;
   }
-  const values = snapshotList(raw, deps.isProxy, STORE_LIST_LIMITS);
+  const values = snapshotStoreList(raw, deps.isProxy);
   if (values === null) {
     return null;
   }
@@ -723,7 +769,7 @@ async function readSafeReservations(deps: CloseWorkOrderDependencies): Promise<r
   } catch {
     return null;
   }
-  const values = snapshotList(raw, deps.isProxy, STORE_LIST_LIMITS);
+  const values = snapshotStoreList(raw, deps.isProxy);
   if (values === null) {
     return null;
   }
@@ -868,6 +914,36 @@ async function readSafeHoldFacts(deps: CloseWorkOrderDependencies, workOrderId: 
   };
 }
 
+/** The attempts that have not ended, sorted. */
+function unfinishedAttemptIdsOf(holdFacts: SafeHoldFacts): readonly string[] {
+  return holdFacts.attempts
+    .filter((attempt) => !(CAPACITY_RELEASE_STATES as readonly string[]).includes(attempt.state))
+    .map((attempt) => attempt.id)
+    .sort(compareCodeUnits);
+}
+
+/**
+ * The refusal of a close whose work order is already terminal. It names what
+ * still holds the order: runs not terminal, and attempts unfinished or holding a
+ * slot. An unreadable store answer leaves the refusal without either list.
+ * Cost: the one read of the hold facts that every close makes.
+ */
+async function alreadyTerminalRefusal(deps: CloseWorkOrderDependencies, workOrderId: string): Promise<CloseWorkOrderOutcome> {
+  const refusal = { outcome: 'refused', workOrderId, reason: 'already-terminal' } as const;
+  const holdFacts = await readSafeHoldFacts(deps, workOrderId, false);
+  if (holdFacts === null) {
+    return refusal;
+  }
+  const runIds = holdFacts.nonTerminalRunIds;
+  const attemptIds = [...new Set([...unfinishedAttemptIdsOf(holdFacts), ...holdFacts.heldAttemptIds])]
+    .sort(compareCodeUnits);
+  return {
+    ...refusal,
+    ...(runIds.length > 0 ? { runIds } : {}),
+    ...(attemptIds.length > 0 ? { attemptIds } : {}),
+  };
+}
+
 /**
  * What holds the work order before any pull-request check: non-terminal runs, unfinished attempts
  * and held slots. A parked run passes only a verified pull-request close.
@@ -889,10 +965,7 @@ async function checkInitialHolds(deps: CloseWorkOrderDependencies,
   if (blockingRunIds.length > 0) {
     return { refusal: { outcome: 'refused', workOrderId, reason: 'run-not-terminal', runIds: blockingRunIds } };
   }
-  const unfinishedAttemptIds = holdFacts.attempts
-    .filter((attempt) => !(CAPACITY_RELEASE_STATES as readonly string[]).includes(attempt.state))
-    .map((attempt) => attempt.id)
-    .sort(compareCodeUnits);
+  const unfinishedAttemptIds = unfinishedAttemptIdsOf(holdFacts);
   if (unfinishedAttemptIds.length > 0) {
     return { refusal: { outcome: 'refused', workOrderId, reason: 'attempt-not-ended', attemptIds: unfinishedAttemptIds } };
   }
@@ -1323,7 +1396,7 @@ async function readOtherPullRequestClaims(deps: CloseWorkOrderDependencies): Pro
   } catch {
     return null;
   }
-  const values = snapshotList(raw, deps.isProxy, STORE_LIST_LIMITS);
+  const values = snapshotStoreList(raw, deps.isProxy);
   if (values === null) {
     return null;
   }

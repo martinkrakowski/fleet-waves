@@ -25,7 +25,8 @@ export const KEYED_DELTA_COMPACT_RECORDS = 512;
 export const KEYED_DELTA_COMPACT_BYTES = 4 * 1024 * 1024;
 /** A delta beyond this is unreadable; compaction keeps it far below. */
 export const KEYED_DELTA_MAX_BYTES = 32 * 1024 * 1024;
-const DELTA_MAX_LINE_BYTES = 1024 * 1024;
+/** One line, its newline included, is never appended above this. */
+export const KEYED_DELTA_MAX_LINE_BYTES = 1024 * 1024;
 const DELTA_VERSION = 1;
 
 /** The identity of a snapshot file as the header records it; `null` when the snapshot does not exist. */
@@ -120,7 +121,7 @@ export function parseKeyedDeltaBytes<R>(
   const records: R[] = [];
   for (let index = 1; index < lines.length; index += 1) {
     const line = lines[index] as string;
-    if (Buffer.byteLength(line, 'utf8') > DELTA_MAX_LINE_BYTES) {
+    if (Buffer.byteLength(line, 'utf8') > KEYED_DELTA_MAX_LINE_BYTES) {
       throw new StateFileUnreadableReadOnlyError(deltaPath, `delta line ${index} is over the line bound`);
     }
     let raw: unknown;
@@ -219,7 +220,7 @@ export async function appendKeyedDeltaLine(
 ): Promise<number> {
   const deltaPath = keyedDeltaPath(target);
   const line = `${recordLine}\n`;
-  if (Buffer.byteLength(line, 'utf8') > DELTA_MAX_LINE_BYTES) {
+  if (Buffer.byteLength(line, 'utf8') > KEYED_DELTA_MAX_LINE_BYTES) {
     throw new Error('record is over the keyed delta line bound');
   }
   if (existing === null) {

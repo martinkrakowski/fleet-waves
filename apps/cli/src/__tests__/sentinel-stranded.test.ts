@@ -297,4 +297,35 @@ describe('readStrandedWorkOrders', () => {
       rmSync(stateDir, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it('reads a wait that begins after the pass started as ok, halted or approved during the pass', async () => {
+    const read = vi.spyOn(InvariantSnapshotAdapter.prototype, 'read');
+    const readLater = new Date(Date.parse(NOW) + 5_000).toISOString();
+    const env = { FLEET_SENTINEL_DRIVER_UNIT: 'fleet-v2-sentinel-test.service', FLEET_SENTINEL_WORKTREE_CLONE: tmpdir(), FLEET_SENTINEL_WORKTREE_LIMIT: '10' };
+    try {
+      for (const { halted, updatedAtIso } of [
+        { halted: true, updatedAtIso: minutesAgo(500) },
+        { halted: false, updatedAtIso: readLater },
+      ]) {
+        const stateDir = mkdtempSync(join(tmpdir(), 'sentinel-stranded-'));
+        try {
+          await new WorkOrderRepositoryAdapter({ stateDir }).saveWorkOrder(order('wo-idle', { updatedAtIso }) as unknown as WorkOrderRecord);
+          if (halted) await new ConductorHaltAdapter({ stateDir }).set({ halted: true, nowIso: minutesAgo(300) });
+          // The pass starts at NOW; every clock read the composition makes after that is five seconds later.
+          const pass = await composeSentinelRun({ stateDir, now: () => readLater, env })({ nowIso: NOW, deadlineMs: 20_000 });
+          const { snapshot } = (await read.mock.results.at(-1)?.value) as { snapshot?: { strandedWorkOrders?: unknown } };
+          expect(snapshot?.strandedWorkOrders, `halted ${halted}`).toEqual([{ workOrderId: 'wo-idle', code: 'never-started', sinceIso: readLater }]);
+          const results = pass.outcome === 'ok' ? pass.results : [];
+          expect(results.find((entry) => entry.id === 'INV24'), `halted ${halted}`).toMatchObject({
+            verdict: 'ok',
+            evidence: ['stranded=0', 'thresholdMin=60'],
+          });
+        } finally {
+          rmSync(stateDir, { recursive: true, force: true });
+        }
+      }
+    } finally {
+      read.mockRestore();
+    }
+  }, 60_000);
 });

@@ -19,18 +19,18 @@ export interface NamedSecretPattern {
  * covers every standard PEM header) and the `jwt` start, which must begin a run of
  * token characters so each run is scanned once, with no cap on the first segment.
  */
-const LEGACY_SECRET_SHAPES: readonly NamedSecretPattern[] = [
+const LEGACY_SECRET_SHAPES: readonly NamedSecretPattern[] = Object.freeze([
   { name: 'private-key-block', regex: /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----/ },
   { name: 'github-token', regex: /\bgh[pousr]_[A-Za-z0-9]{20,}\b/ },
   { name: 'openai-style-key', regex: /\bsk-[A-Za-z0-9_-]{20,}\b/ },
   { name: 'aws-access-key', regex: /\bAKIA[0-9A-Z]{16}\b/ },
   { name: 'slack-token', regex: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/ },
   { name: 'jwt', regex: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
-];
+]);
 
-export const SECRET_PATTERNS: readonly RegExp[] = LEGACY_SECRET_SHAPES.map((s) => s.regex);
+export const SECRET_PATTERNS: readonly RegExp[] = Object.freeze(LEGACY_SECRET_SHAPES.map((s) => s.regex));
 
-export const SECRET_PATTERN_NAMES: readonly string[] = LEGACY_SECRET_SHAPES.map((s) => s.name);
+export const SECRET_PATTERN_NAMES: readonly string[] = Object.freeze(LEGACY_SECRET_SHAPES.map((s) => s.name));
 
 /** The legacy six shapes, in registry order. */
 export function namedSecretPatterns(): readonly NamedSecretPattern[] {
@@ -70,6 +70,15 @@ export const LANE_DIFF_SECRET_PATTERNS: readonly NamedSecretPattern[] = [
   { name: 'token-assignment', regex: /[Tt]oken[ \t\v\f\r]*[:=][ \t\v\f\r]*["'][A-Za-z0-9_./+=-]{16,}["']/ },
   { name: 'basic-auth-url', regex: /https?:\/\/[^/:@ \t\v\f\r]+:[^/@ \t\v\f\r]{6,}@/ },
 ];
+
+/**
+ * The text with every run of whitespace (line breaks, tabs and the Unicode
+ * spaces included) turned into one space: the folding a screen applies so that
+ * a shape written over several lines reads as one. Linear in the text length.
+ */
+export function normaliseForScreen(text: string): string {
+  return text.replace(/\s+/g, ' ');
+}
 
 /**
  * True when any secret pattern matches anywhere in `text`. Scans only the

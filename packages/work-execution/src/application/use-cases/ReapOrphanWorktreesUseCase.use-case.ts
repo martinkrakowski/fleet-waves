@@ -26,6 +26,7 @@
  */
 
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
+import { listClonesOnce } from '../../domain/homed-clones.js';
 import { LANE_RUN_ID_PATTERN } from '../../domain/lane-run-records.js';
 import { isCalendarDateTime, readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
@@ -68,6 +69,11 @@ export interface ReapOrphanWorktreesDependencies {
    * confirms; absent, a bare block that names only the host is used.
    */
   readonly recordedHostFor?: (hostName: string) => AttemptRunnerRecord;
+  /**
+   * The host holding a homed host's worktrees, undefined for every other host. A homed host's clone entry is
+   * never scanned under its own name. Absent: every entry is scanned.
+   */
+  readonly worktreeHostOf?: (hostName: string) => string | undefined;
   /** Clock override; production uses the system clock. */
   readonly now?: () => string;
   /** The deadline of one outbound call. Default 15 s. */
@@ -375,7 +381,9 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       return { outcome: 'unknown', reason: profiles.reason, removedPaths: [] };
     }
     const hostFilter = req.hostNames;
-    const clonesToScan = hostFilter === null ? profiles.value : profiles.value.filter((clone) => hostFilter.includes(clone.hostName));
+    const wanted = (hostName: string): boolean => hostFilter === null || hostFilter.includes(hostName);
+    const clonesToScan = profiles.value.clones.filter((clone) => wanted(clone.hostName));
+    const hostsFailed = new Set(profiles.value.unmatched.filter(wanted)).size;
     const live = await this.readLive(budget);
     if (!live.ok) {
       return { outcome: 'unknown', reason: live.reason, removedPaths: [] };
@@ -522,7 +530,7 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       outcome: 'completed',
       dryRun: req.dryRun,
       capped,
-      counts,
+      counts: hostsFailed === 0 ? counts : { ...counts, hostsFailed },
       wouldRemove,
       removedPaths,
     };
@@ -542,7 +550,9 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
   }
 
   /** The active profiles' clones, validated once. */
-  private async readClones(budget: number): Promise<Read<readonly Clone[]>> {
+  private async readClones(
+    budget: number,
+  ): Promise<Read<{ readonly clones: readonly Clone[]; readonly unmatched: readonly string[] }>> {
     const profileRead = this.deps.profileRead as ProjectProfileReadPort;
     const listed = await this.guarded(() => (profileRead.listActiveProfiles as NonNullable<ProjectProfileReadPort['listActiveProfiles']>)(), budget);
     if (!listed.ok) {
@@ -553,6 +563,7 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       return { ok: false, reason: 'store-unreadable' };
     }
     const clones: Clone[] = [];
+    const unmatched: string[] = [];
     const seen = new Set<string>();
     for (const item of profiles.array) {
       const profile = snapshotPlainDataRecord(item);
@@ -574,26 +585,32 @@ export class ReapOrphanWorktreesUseCase implements ReapOrphanWorktreesPort {
       if (hostNames.length > MAX_CLONES_PER_PROFILE) {
         return { ok: false, reason: 'record-malformed' };
       }
+      const entries: [string, { readonly path: string; readonly worktreeRoot: string }][] = [];
       for (const hostName of hostNames) {
         const clone = snapshotPlainDataRecord(cloneRecords[hostName]);
         if (clone === null || !isSafePath(clone['path']) || !isSafePath(clone['worktreeRoot'])) {
           return { ok: false, reason: 'record-malformed' };
         }
-        const key = `${hostName}\u0000${clone['path']}\u0000${clone['worktreeRoot']}`;
+        entries.push([hostName, { path: clone['path'], worktreeRoot: clone['worktreeRoot'] }]);
+      }
+      const listing = listClonesOnce(Object.fromEntries(entries), (name) => this.deps.worktreeHostOf?.(name));
+      unmatched.push(...listing.unmatched);
+      for (const [hostName, clone] of listing.listed) {
+        const key = `${hostName}\u0000${clone.path}\u0000${clone.worktreeRoot}`;
         if (seen.has(key)) {
           continue;
         }
         seen.add(key);
         const branch = typeof defaultBranch === 'string' && defaultBranch !== '' ? defaultBranch : 'main';
         clones.push({
-          path: clone['path'],
-          worktreeRoot: clone['worktreeRoot'],
+          path: clone.path,
+          worktreeRoot: clone.worktreeRoot,
           hostName,
           defaultRef: branch === 'main' ? 'refs/remotes/origin/main' : `refs/remotes/origin/${branch}`,
         });
       }
     }
-    return { ok: true, value: clones };
+    return { ok: true, value: { clones, unmatched } };
   }
 
   /** Every worktree a non-terminal run, an unfinished attempt or a held reservation owns. */

@@ -8,6 +8,18 @@ import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-r
 /** A receipt with more findings than this is never read as an outside fail. */
 const FINDINGS_MAX = 999;
 
+const FULL_SHA_PATTERN = /^[0-9a-f]{40}$/;
+
+/** The key form of the receipt's head; null without a full 40-character head. */
+function receiptHead12(receipt: unknown): string | null {
+  try {
+    const sha = snapshotPlainDataRecord(receipt)?.candidateHeadSha;
+    return typeof sha === 'string' && FULL_SHA_PATTERN.test(sha) ? sha.slice(0, 12) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * A `failed` pre-merge receipt with at least one `minor` and otherwise only `nit`
  * findings that answers a request this run never made: the recorder asked for a fix, not for a release.
@@ -49,7 +61,8 @@ export function isOutsideMinorPreMergeFail(
 /**
  * The pre-merge receipt's outcome for one run: the severity-derived outcome,
  * except that an outside minor-only fail reads `failed` while a Tier 2 run
- * still has a fix round and no `premerge` success was posted in this round.
+ * still has a fix round and no `premerge` success was posted in this round for
+ * the receipt's own head. A success keyed at any other head releases nothing.
  */
 export function preMergeOutcomeOf(
   receipt: unknown,
@@ -65,12 +78,13 @@ export function preMergeOutcomeOf(
   ) {
     return outcome;
   }
+  const head12 = receiptHead12(receipt);
   const released = entries.some((entry) => {
     if (entry.kind !== 'result' || entry.reasonCode !== 'premerge-success' || entry.key === null) {
       return false;
     }
     const parsed = parseLaneRunKey(entry.key);
-    return parsed !== null && parsed.kind === 'premerge' && parsed.runId === record.runId && parsed.round === record.round;
+    return parsed !== null && parsed.kind === 'premerge' && parsed.runId === record.runId && parsed.round === record.round && parsed.head12 === head12;
   });
   return released ? outcome : 'failed';
 }

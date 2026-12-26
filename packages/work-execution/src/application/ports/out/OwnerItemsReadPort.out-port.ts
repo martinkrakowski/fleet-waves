@@ -17,11 +17,19 @@ import type {
 
 /** The most owner items one read returns; the supplier truncates past this (ListOwnerItemsPort). */
 export const OWNER_ITEMS_READ_LIMIT = 200 as const;
-/** The most owner questions one read returns; the read never pages. */
-export const OWNER_QUESTIONS_READ_LIMIT = 200 as const;
+/**
+ * The most owner questions one read takes, closed ones included, and so the
+ * most it answers; the read pages the supplier in slices of
+ * `OWNER_QUESTIONS_PAGE_SIZE` up to this many total records, closed ones
+ * included. A bound on untrusted input, not a limit on how many questions may
+ * be asked.
+ */
+export const OWNER_QUESTIONS_READ_LIMIT = 10_000 as const;
+/** The slice owner questions are paged in (the supplier's own page cap). */
+export const OWNER_QUESTIONS_PAGE_SIZE = 500 as const;
 /** The most refs one owner item may name (the supplier's own item limit). */
 export const OWNER_ITEM_REFS_READ_LIMIT = 16 as const;
-/** The most blocks one owner item or question may carry (the supplier's own limit). */
+/** The most blocks one owner item may carry (the supplier's own item limit). */
 export const OWNER_ITEM_BLOCKS_READ_LIMIT = 16 as const;
 
 export type OwnerItemsReadOutcome =
@@ -35,6 +43,6 @@ export type OwnerQuestionsReadOutcome =
 export interface OwnerItemsReadPort {
   /** Read every open owner item as the board's facts. */
   readOwnerItems(): Promise<OwnerItemsReadOutcome>;
-  /** Read every owner question as the board's facts. */
+  /** Read every owner question that is not closed (`isClosedQuestion`) as the board's facts. */
   readQuestions(): Promise<OwnerQuestionsReadOutcome>;
 }

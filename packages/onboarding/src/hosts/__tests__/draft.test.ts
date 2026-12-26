@@ -439,6 +439,26 @@ describe('draftHost', () => {
       reason: 'invalid-new-name',
     });
   });
+
+  it('reads no more roles than a host may hold, and refuses the draft', () => {
+    const result = draftHost(sshInput({ roles: Array(200_000).fill('wizard') }));
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors[0]).toBe('hosts.lanehost.roles: must hold at most 16 roles');
+      expect(result.errors.length).toBeLessThanOrEqual(17);
+    }
+  });
+
+  it('checks no more role aliases than a host may hold, and refuses the draft', () => {
+    // Far past the limit is enough: each checked alias would add an error, and a larger map only costs time.
+    const roleAliases = Object.fromEntries(Array.from({ length: 1_000 }, (_, at) => [`k${at}`, 'lanehost']));
+    const result = draftHost(sshInput({ roleAliases }));
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.errors[0]).toBe('hosts.lanehost.roleAliases: must hold at most 16 role aliases');
+      expect(result.errors.length).toBeLessThanOrEqual(17);
+    }
+  });
 });
 
 describe('applyHostDraft', () => {

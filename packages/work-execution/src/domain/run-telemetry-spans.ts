@@ -20,7 +20,9 @@ import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
 import { LANE_RUN_MAX_ROUND, type LaneRunKeyStep, type LaneRunRecord } from './lane-run-records.js';
 import type { AttemptRecord, AttemptUsageRecord } from './execution-records.js';
 import { snapshotPlainDataRecord } from './plain-record-reads.js';
+import { readAgyGuardChecks } from './agy-guard-check.js';
 import {
+  agyGuardIdentity,
   attemptIdentity,
   attemptTraceRoot,
   ciWaitIdentity,
@@ -676,7 +678,7 @@ function buildUsageSpan(
   endIso: string,
 ): void {
   const usage = attempt.usage;
-  if (usage?.source !== 'opencode-db' && usage?.source !== 'opencode-api') {
+  if (usage?.source !== 'opencode-db' && usage?.source !== 'opencode-api' && usage?.source !== 'agy-run') {
     return;
   }
   const usageInput = telemetryHashInput(attempt.id);
@@ -696,6 +698,74 @@ function buildUsageSpan(
     parentSpanId: attemptBuilt.spanId,
     events: [],
   });
+}
+
+/**
+ * One GUARDRAIL span per recorded guard check of the attempt's latest dispatch. The host name stays
+ * in the attempt record: no host is ever sent (plan §3.2).
+ */
+function buildAgyGuardSpans(
+  ctx: RunMapperContext,
+  builder: SpanBuilder,
+  attempt: AttemptRecord,
+  parentSpanId: string,
+): void {
+  const attemptInput = telemetryHashInput(attempt.id);
+  const seen = new Map<string, number>();
+  for (const check of readAgyGuardChecks(attempt.agyGuardChecks) ?? []) {
+    const ordinal = seen.get(check.callPoint) ?? 0;
+    seen.set(check.callPoint, ordinal + 1);
+    const identity =
+      attemptInput === null
+        ? null
+        : agyGuardIdentity(attemptInput, attempt.dispatchRevision ?? 0, check.callPoint, ordinal);
+    if (identity === null) {
+      ctx.rejected.count += 1;
+      continue;
+    }
+    builder.build({
+      identity,
+      name: 'agy-guard',
+      kind: 'GUARDRAIL',
+      startIso: check.checkedAtIso,
+      endIso: new Date(Date.parse(check.checkedAtIso) + check.durationMs).toISOString(),
+      status: { code: check.outcome === 'clean' ? 'ok' : 'error', reasonCode: null },
+      attributes: {
+        ...ctx.sharedAttributes,
+        'fleet.guard.call_point': check.callPoint,
+        'fleet.guard.outcome': check.outcome,
+        'fleet.guard.duration_ms': check.durationMs,
+        ...(check.exitCode === null ? {} : { 'fleet.guard.exit_code': check.exitCode }),
+        ...(check.checks.length === 0 ? {} : { 'fleet.guard.failed_checks': check.checks.join('+') }),
+      },
+      parentSpanId,
+      events: [],
+    });
+  }
+}
+
+/**
+ * The guard spans of a run's terminal attempts, each under the step span of the dispatch that made the
+ * checks: a start the guard refused is never collected, so it has no attempt span to hang under.
+ */
+function buildDispatchGuardSpans(
+  ctx: RunMapperContext,
+  builder: SpanBuilder,
+  attempts: readonly AttemptRecord[],
+  groups: readonly KeyGroup[],
+): void {
+  for (const attempt of attempts) {
+    const dispatch = findDispatchGroup(groups, attempt.id);
+    if (dispatch === null || !(TERMINAL_ATTEMPT_STATES as readonly string[]).includes(attempt.state)) {
+      continue;
+    }
+    const key = telemetryHashInput(dispatch.group.key);
+    const identity = key === null ? null : journalKeyIdentity(key);
+    const spanId = identity === null ? null : telemetrySpanId(ctx.hmac, ctx.root, identity);
+    if (spanId !== null && builder.spans.some((span) => span.spanId === spanId)) {
+      buildAgyGuardSpans(ctx, builder, attempt, spanId);
+    }
+  }
 }
 
 /** Attempt and usage spans: an attempt's AGENT span under its round, its usage LLM child (plan §3.1). */
@@ -965,6 +1035,7 @@ export function laneRunSpans(hmac: TelemetryHmac, facts: LaneRunTelemetryFacts):
     buildRootSpan(ctx, builder, facts, journal, conduct, lastConduct, terminal);
     buildRoundSpans(ctx, builder, steps.roundOf, steps.pendingStepRounds, terminal, roundsStarted, maxRoundStarted);
     buildAttemptSpans(ctx, builder, facts.attempts, groups, workOrderDigest);
+    buildDispatchGuardSpans(ctx, builder, facts.attempts, groups);
     buildStopRequestSpans(ctx, builder, groups);
     buildCiWaitSpans(ctx, builder, conduct);
 
@@ -1051,6 +1122,7 @@ export function attemptTraceSpans(hmac: TelemetryHmac, facts: AttemptTraceTeleme
     }
 
     buildUsageSpan(ctx, builder, facts.attempt, attemptBuilt, startIso, endIso);
+    buildAgyGuardSpans(ctx, builder, facts.attempt, attemptBuilt.spanId);
     buildGateReceiptSpans(ctx, builder, facts.receipts.verification, attemptBuilt);
     buildReviewReceiptSpans(ctx, builder, facts.receipts.review, attemptBuilt);
 

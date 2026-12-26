@@ -11,7 +11,13 @@ import { render } from 'ink';
 import type { CliIo } from '../index.js';
 import type { FleetCliRuntime } from '../composition.js';
 import { TuiApp } from './app.js';
-import { createTuiApiClient, exchangeSessionToken } from './api.js';
+import {
+  createTuiApiClient,
+  exchangeSessionToken,
+  RETRYABLE_EXCHANGE_REASONS,
+  type TuiApiClient,
+  type TuiApiFailure,
+} from './api.js';
 import { createTuiDataSource } from './data.js';
 import {
   capturesKeys,
@@ -129,6 +135,18 @@ function offlineLine(kept: LastKnown, reason: string, nowIso: string): string {
   return `offline, last known ${age}: ${reason} (actions disabled)`;
 }
 
+/** The rows with the outcome of a write, when there is one, above them. */
+function underStatus(status: string | null, shown: readonly string[]): readonly string[] {
+  return status === null ? shown : [printable(status), ...shown];
+}
+
+/** What the shell says about a write that failed. */
+function writeFailureLine({ reason, outcomeUnknown }: TuiApiFailure): string {
+  return outcomeUnknown === true
+    ? `outcome unknown: ${reason}; check the list before you try again`
+    : `refused: ${reason}`;
+}
+
 type ParsedArgs =
   | { readonly ok: true; readonly threadId: string | null }
   | { readonly ok: false; readonly message: string };
@@ -209,24 +227,44 @@ export async function tuiCommand(
   const timers = options?.retryTimers ?? DEFAULT_RETRY_TIMERS;
   const retries = createRetrySchedule(timers.setTimer, timers.clearTimer);
   let rendered: TuiRendered | null = null;
-  let exchangeTried = false;
+  let exchangeRefused = false;
+  // Reads that overlap wait for the same exchange.
+  let exchanging: Promise<TuiApiFailure | null> | null = null;
 
-  async function client() {
-    if (token === null && sessionSecret !== null && apiUrl !== null && !exchangeTried) {
-      exchangeTried = true;
-      const exchanged = await exchangeSessionToken(apiUrl, sessionSecret, EXCHANGE_SCOPES, {
-        ...(options?.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
-        ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+  const requestOptions = {
+    ...(options?.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
+    ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+  };
+
+  /** One exchange; the failure when it may be tried again, otherwise `null`. */
+  async function exchange(url: string, secret: string): Promise<TuiApiFailure | null> {
+    const exchanged = await exchangeSessionToken(url, secret, EXCHANGE_SCOPES, requestOptions);
+    if (exchanged.ok) {
+      token = exchanged.token;
+      return null;
+    }
+    if (RETRYABLE_EXCHANGE_REASONS.includes(exchanged.reason)) {
+      return exchanged;
+    }
+    exchangeRefused = true;
+    return null;
+  }
+
+  /** The API client, or why there is no token for it yet. */
+  async function client(): Promise<TuiApiClient | TuiApiFailure> {
+    if (token === null && sessionSecret !== null && apiUrl !== null && !exchangeRefused) {
+      exchanging ??= exchange(apiUrl, sessionSecret).finally(() => {
+        exchanging = null;
       });
-      if (exchanged.ok) {
-        token = exchanged.token;
+      const failure = await exchanging;
+      if (failure !== null) {
+        return failure;
       }
     }
     return createTuiApiClient({
       baseUrl: apiUrl ?? '',
       ...(token === null ? {} : { token }),
-      ...(options?.fetchImpl === undefined ? {} : { fetchImpl: options.fetchImpl }),
-      ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      ...requestOptions,
     });
   }
 
@@ -239,17 +277,20 @@ export async function tuiCommand(
     if (apiUrl === null) {
       return { kind: 'notice', rows: NOT_CONFIGURED_ROWS };
     }
+    if (screenId !== 'questions' && threadId === null) {
+      return { kind: 'notice', rows: ['thread id not set (pass --thread-id <id>)'] };
+    }
     const api = await client();
+    if ('ok' in api) {
+      return { kind: 'failed', reason: api.reason, line: `${screenId} not read: ${api.reason}` };
+    }
     if (screenId === 'questions') {
       const result = await api.listOpenQuestions();
       return result.ok
         ? { kind: 'list', screen: 'questions', items: { questions: result.questions }, truncated: result.truncated }
         : { kind: 'failed', reason: result.reason, line: `questions not read: ${result.reason}` };
     }
-    if (threadId === null) {
-      return { kind: 'notice', rows: ['thread id not set (pass --thread-id <id>)'] };
-    }
-    const result = await api.listPendingPermissions(threadId);
+    const result = await api.listPendingPermissions(threadId ?? '');
     return result.ok
       ? { kind: 'list', screen: 'permissions', items: { permissions: result.requests }, truncated: result.truncated }
       : { kind: 'failed', reason: result.reason, line: `permissions not read: ${result.reason}` };
@@ -258,7 +299,7 @@ export async function tuiCommand(
   function showFailure(screenId: string, reason: string, line: string, status: string | null): void {
     const kept = lastKnown.get(screenId);
     const shown = kept === undefined ? [line] : [offlineLine(kept, reason, nowIso()), ...kept.lines];
-    rows = status === null ? shown : [printable(status), ...shown];
+    rows = underStatus(status, shown);
     stale = kept !== undefined;
     retries.failed(retry);
   }
@@ -277,7 +318,7 @@ export async function tuiCommand(
       lastKnown.set(screenId, { lines: keptListLines(read.screen, read.items), readAtIso: readIso });
       return;
     }
-    rows = read.rows;
+    rows = underStatus(status, read.rows);
     if (read.kind === 'rows') {
       lastKnown.set(screenId, { lines: read.rows, readAtIso: readIso });
     }
@@ -353,10 +394,13 @@ export async function tuiCommand(
 
   async function submit(effect: TuiInputEffect): Promise<string> {
     const api = await client();
+    if ('ok' in api) {
+      return `refused: ${api.reason}`;
+    }
     if (effect.kind === 'answer') {
       const result = await api.answerQuestion(effect.input);
       if (!result.ok) {
-        return `refused: ${result.reason}`;
+        return writeFailureLine(result);
       }
       return result.replayed ? 'answer was already recorded' : 'answer recorded';
     }
@@ -365,7 +409,7 @@ export async function tuiCommand(
     }
     const result = await api.givePermissionVerdict(threadId, effect.requestId, effect.decision);
     if (!result.ok) {
-      return `refused: ${result.reason}`;
+      return writeFailureLine(result);
     }
     return result.conflict ? `a different verdict was recorded first: ${result.decision}` : `verdict recorded: ${result.decision}`;
   }

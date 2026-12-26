@@ -526,6 +526,7 @@ schema.ensureWorkExecutionSchema(db);
           }),
         ),
       write: (work) => db.write(work),
+      writeCount: () => db.writeCount(),
       close: () => db.close(),
     };
 

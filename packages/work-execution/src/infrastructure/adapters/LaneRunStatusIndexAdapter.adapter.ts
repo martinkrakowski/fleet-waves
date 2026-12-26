@@ -5,9 +5,11 @@
  * never a source of truth: `lane-runs.json` and `run-journal.json` are, and
  * neither their locks nor their files are ever taken or touched here.
  */
+import { createHash } from 'node:crypto';
+import type { Hash } from 'node:crypto';
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import * as path from 'node:path';
-import { types } from 'node:util';
+import { isDeepStrictEqual, types } from 'node:util';
 
 import type { IsProxy } from '@fleet/shared';
 
@@ -32,8 +34,35 @@ import type {
   LaneRunStatusRunReadResult,
 } from '../../application/ports/out/LaneRunStatusIndexPort.out-port.js';
 import { parseLaneRunStatusRunId, parseStatusEventBatch } from '../../application/ports/out/LaneRunStatusIndexPort.out-port.js';
-import { FileLockTimeoutError, STORE_FILE_MAX_BYTES, readBoundedStoreBytes, withFileLock } from './file-store.js';
+import {
+  FileLockTimeoutError,
+  STORE_FILE_MAX_BYTES,
+  StateFileUnknownVersionError,
+  readBoundedStoreBytes,
+  withFileLock,
+} from './file-store.js';
+import type { VersionedRecordParseResult } from './file-store.js';
 import { writeFileDurably } from './journal-segments/manifest.js';
+import { parseVersionedLaneRunJournalStateRecord } from './LaneRunJournalAdapter.adapter.js';
+import { parseVersionedLaneRunStateRecord } from './LaneRunRepositoryAdapter.adapter.js';
+import { readRunJournalTail, relateRunJournalTail } from './run-journal-tail.js';
+import type { RunJournalTailRead } from './run-journal-tail.js';
+import {
+  createStagedStatusPath,
+  publishStatusPair,
+  settleStatusPublication,
+  statusPublicationPending,
+} from './StatusPublication.helper.js';
+import type { StagedFileIdentity, StatusPairPaths } from './StatusPublication.helper.js';
+import {
+  STATUS_REBUILD_MAX_ELEMENT_BYTES,
+  STATUS_REBUILD_MAX_SOURCE_BYTES,
+  StatusRebuildAbort,
+  StatusRebuildAccumulator,
+  streamJsonArrayElements,
+} from './StatusRebuildSource.helper.js';
+import type { LaneRunStatusRebuildRefusalReason } from './StatusRebuildSource.helper.js';
+import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 
 /** The event log's file name inside the state directory. */
 export const STATUS_EVENTS_FILE_NAME = 'status-events.jsonl';
@@ -54,6 +83,10 @@ const STATUS_EVENTS_TAIL_BYTES = 2 * 1024 * 1024;
 
 const STATUS_EVENTS_READ_CHUNK_BYTES = 64 * 1024;
 
+/** The two stores a rebuild reads; it never writes them or takes their locks. */
+const RUNS_STORE_FILE_NAME = 'lane-runs.json';
+const JOURNAL_STORE_FILE_NAME = 'run-journal.json';
+
 const EMPTY_STATUS_INDEX: StatusSnapshotIndex = Object.freeze({
   version: STATUS_PROJECTION_VERSION,
   indexRevision: 0,
@@ -67,6 +100,28 @@ export interface LaneRunStatusIndexAdapterOptions {
   readonly readOnly?: boolean;
   readonly lockTimeoutMs?: number;
   readonly isProxy?: IsProxy;
+  /** The time a rebuild records on its events. */
+  readonly nowMs?: () => number;
+  /** The largest store file a rebuild reads. */
+  readonly maxSourceBytes?: number;
+}
+
+export type LaneRunStatusRebuildResult =
+  | {
+      readonly outcome: 'rebuilt';
+      readonly indexRevision: number;
+      readonly updatedAtMs: number;
+      readonly runCount: number;
+      readonly eventCount: number;
+      /** False when the new pair is in place but the next write still has to remove its marker. */
+      readonly markerRemoved: boolean;
+    }
+  | { readonly outcome: 'refused'; readonly reason: LaneRunStatusRebuildRefusalReason };
+
+/** The new index and the number of events the stores produced. */
+interface RebuiltIndex {
+  readonly index: StatusSnapshotIndex;
+  readonly eventCount: number;
 }
 
 /** The event log's state before one append, so a refused pair can put it back. */
@@ -84,7 +139,23 @@ type EventAppendResult =
 interface LoggedEvents {
   readonly events: readonly StatusEventRecord[];
   readonly replacedAt: number;
+  /** True when the read started past the log's first byte. */
+  readonly truncated: boolean;
 }
+
+/** What one append knows of its batch's runs; `older` is filled by the whole-log read. */
+interface BatchRuns {
+  readonly present: Set<string>;
+  readonly gone: Set<string>;
+  /** Whether older lines of the log were left unread. */
+  readonly truncated: boolean;
+  older?: ReadonlySet<string>;
+}
+
+/** A fold's result; `shed` when tombstones were dropped to make room. */
+type FoldResult =
+  | { readonly ok: true; readonly value: StatusSnapshotIndex; readonly shed: boolean }
+  | { readonly ok: false; readonly reason: StatusValidationReason };
 
 /** One loaded index: the decoded value, whether it was absent, and its exact bytes. */
 type LoadedIndex =
@@ -96,12 +167,122 @@ type LoadedIndex =
     }
   | { readonly ok: false; readonly reason: 'store-unreadable' | StatusValidationReason };
 
+/** The last `count` of the removals, which are kept oldest first. */
+function newestRemovals(removed: readonly [string, number][], count: number): Record<string, number> {
+  return Object.fromEntries(removed.slice(Math.max(0, removed.length - Math.max(0, count))));
+}
+
+/** The runs `events` remove that have no tombstone in `index` yet. */
+function incomingRemovals(index: StatusSnapshotIndex, events: readonly StatusEventRecord[]): number {
+  const created = new Set<string>();
+  const removing = new Set<string>();
+  for (const { runId, kind } of events) {
+    if (kind === 'run-created') {
+      created.add(runId);
+      continue;
+    }
+    const known = created.has(runId) || Object.hasOwn(index.runs, runId);
+    if (kind === 'run-removed' && known && !Object.hasOwn(index.removedRevisions, runId)) {
+      removing.add(runId);
+    }
+  }
+  return removing.size;
+}
+
+/**
+ * Makes room below the cap for the removals in `events` by dropping the oldest
+ * tombstones they do not name. Live runs are never dropped. The caller must log
+ * a replace mark when `shed`, so no older line brings a dropped run back.
+ */
+function shedOldestTombstones(
+  index: StatusSnapshotIndex,
+  events: readonly StatusEventRecord[],
+): { readonly index: StatusSnapshotIndex; readonly shed: boolean } {
+  const removed = Object.entries(index.removedRevisions);
+  let excess = removed.length + incomingRemovals(index, events) - STATUS_INDEX_MAX_RUNS;
+  if (excess <= 0) {
+    return { index, shed: false };
+  }
+  const named = new Set(events.map((event) => event.runId));
+  const kept = removed.filter(([runId]) => {
+    const drop = excess > 0 && !named.has(runId);
+    excess -= drop ? 1 : 0;
+    return !drop;
+  });
+  return {
+    index: { ...index, removedRevisions: Object.fromEntries(kept) },
+    shed: kept.length < removed.length,
+  };
+}
+
+/** The log line after which earlier lines are not folded again, once the index reaches its revision. */
+function replaceMark(revision: number): object {
+  return { version: STATUS_PROJECTION_VERSION, replacedAtRevision: revision };
+}
+
 function isENOENT(error: unknown): boolean {
   return (
     typeof error === 'object' &&
     error !== null &&
     (error as { code?: unknown }).code === 'ENOENT'
   );
+}
+
+/** A rebuild's event log, written beside the old one until the pair is published. */
+class StagedEventLog {
+  private constructor(
+    readonly filePath: string,
+    private readonly handle: Awaited<ReturnType<typeof fs.open>>,
+    private readonly digest: Hash,
+    private size: number,
+  ) {}
+
+  /** Opens an owner-only staged log that starts with the header. */
+  static async create(target: string): Promise<StagedEventLog> {
+    return StagedEventLog.writing(async () => {
+      const filePath = await createStagedStatusPath(target);
+      const log = new StagedEventLog(filePath, await fs.open(filePath, 'wx', 0o600), createHash('sha256'), 0);
+      await log.append(STATUS_EVENTS_HEADER).catch(async (error: unknown) => {
+        await log.discard();
+        throw error;
+      });
+      return log;
+    });
+  }
+
+  /** Any failure to write the staged log is the refusal `write-failed`. */
+  private static async writing<T>(operation: () => Promise<T>): Promise<T> {
+    try {
+      return await operation();
+    } catch {
+      throw new StatusRebuildAbort('write-failed');
+    }
+  }
+
+  async add(event: StatusEventRecord): Promise<void> {
+    await StagedEventLog.writing(() => this.append(`${JSON.stringify(event)}\n`));
+  }
+
+  /** Syncs and closes the log and returns what its bytes are. */
+  async seal(): Promise<StagedFileIdentity> {
+    await StagedEventLog.writing(async () => {
+      await this.handle.sync();
+      await this.handle.close();
+    });
+    return { size: this.size, digest: this.digest.digest('hex') };
+  }
+
+  async discard(): Promise<void> {
+    await this.handle.close().catch(() => undefined);
+    await fs.rm(this.filePath, { force: true }).catch(() => undefined);
+  }
+
+  private async append(line: string): Promise<void> {
+    const bytes = Buffer.from(line, 'utf8');
+    await this.handle.writeFile(bytes);
+    this.digest.update(bytes);
+    this.size += bytes.length;
+  }
 }
 
 export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
@@ -116,7 +297,10 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
     this.isProxy = options.isProxy ?? types.isProxy;
   }
 
-  /** Appends one validated batch under the projection's lock; every event's revision is raised above the run's current one. */
+  /**
+   * Appends one validated batch under the projection's lock; every event's revision is raised above the run's current one.
+   * An interrupted publication is finished first; one that cannot be finished is `store-unreadable`.
+   */
   async appendEvents(events: readonly StatusEventRecord[]): Promise<LaneRunStatusAppendResult> {
     if (this.options.readOnly === true) {
       return { outcome: 'refused', reason: 'read-only' };
@@ -128,56 +312,7 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
     try {
       return await withFileLock(
         `${this.indexPath}.lock`,
-        async () => {
-          const loaded = await this.loadIndex();
-          if (!loaded.ok) {
-            return { outcome: 'refused' as const, reason: loaded.reason };
-          }
-          const logged = await this.readLoggedEvents(loaded.absent ? 'all' : 'tail');
-          if (logged === null) {
-            return { outcome: 'refused' as const, reason: 'store-unreadable' as const };
-          }
-          if (loaded.absent && logged.events.length > 0) {
-            return { outcome: 'refused' as const, reason: 'index-missing' as const };
-          }
-          const base = this.foldLoggedEvents(loaded.index, logged.events.slice(logged.replacedAt));
-          if (!base.ok) {
-            return { outcome: 'refused' as const, reason: base.reason };
-          }
-          const stamped = this.stampRevisions(batch.events, base.value);
-          // Only events that change the index are logged: an ignored one could
-          // apply when the log is folded again, and its revision is not used up.
-          const changes: StatusEventRecord[] = [];
-          const reduced = reduceStatusEvents(stamped, this.isProxy, base.value, (position) => {
-            changes.push(stamped[position] as StatusEventRecord);
-          });
-          if (!reduced.ok) {
-            return { outcome: 'refused' as const, reason: reduced.reason };
-          }
-          const eventAppend = changes.length === 0 ? null : await this.appendEventLines(changes);
-          if (eventAppend !== null && !eventAppend.ok) {
-            return { outcome: 'refused' as const, reason: 'write-failed' as const };
-          }
-          try {
-            await writeFileDurably(this.indexPath, `${JSON.stringify(reduced.value, null, 2)}\n`);
-          } catch (error: unknown) {
-            const indexRestored = await this.indexMatchesPrevious(loaded.bytes).catch(() => false);
-            if (!indexRestored) {
-              throw error;
-            }
-            if (eventAppend !== null) {
-              await this.restoreEventAppend(eventAppend.state);
-            }
-            return { outcome: 'refused' as const, reason: 'write-failed' as const };
-          }
-          return {
-            outcome: 'appended' as const,
-            applied: reduced.applied,
-            ignored: reduced.ignored,
-            indexRevision: reduced.value.indexRevision,
-            updatedAtMs: reduced.value.updatedAtMs,
-          };
-        },
+        () => this.appendLocked(batch.events),
         { timeoutMs: this.options.lockTimeoutMs ?? STATUS_INDEX_DEFAULT_LOCK_WAIT_MS },
       );
     } catch (error: unknown) {
@@ -188,8 +323,65 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
     }
   }
 
-  /** The compact snapshot index, read-only; an unreadable store is never an empty index. */
+  private async appendLocked(events: readonly StatusEventRecord[]): Promise<LaneRunStatusAppendResult> {
+    if ((await settleStatusPublication(this.publicationPaths)) === 'blocked') {
+      return { outcome: 'refused', reason: 'store-unreadable' };
+    }
+    const loaded = await this.loadIndex();
+    if (!loaded.ok) {
+      return { outcome: 'refused', reason: loaded.reason };
+    }
+    const logged = await this.readLoggedEvents(loaded.absent ? 'all' : 'tail', loaded.index.indexRevision);
+    if (logged === null) {
+      return { outcome: 'refused', reason: 'store-unreadable' };
+    }
+    if (loaded.absent && logged.events.length > 0) {
+      return { outcome: 'refused', reason: 'index-missing' };
+    }
+    const base = this.foldLoggedEvents(loaded.index, logged.events.slice(logged.replacedAt));
+    if (!base.ok) {
+      return { outcome: 'refused', reason: base.reason };
+    }
+    // The tombstones as loaded: the fold may have shed some.
+    const current = await this.dropGoneRunEvents(events, base.value, logged, loaded.index.removedRevisions);
+    if (current === null) {
+      return { outcome: 'refused', reason: 'store-unreadable' };
+    }
+    const stamped = this.stampRevisions(current.events, base.value);
+    const room = shedOldestTombstones(base.value, stamped);
+    // Only events that change the index are logged: an ignored one could
+    // apply when the log is folded again, and its revision is not used up.
+    const changes: StatusEventRecord[] = [];
+    const reduced = reduceStatusEvents(stamped, this.isProxy, room.index, (position) => {
+      changes.push(stamped[position] as StatusEventRecord);
+    });
+    if (!reduced.ok) {
+      return { outcome: 'refused', reason: reduced.reason };
+    }
+    const marks = base.shed || room.shed ? [replaceMark(reduced.value.indexRevision)] : [];
+    if (!(await this.writeAppend([...changes, ...marks], reduced.value, loaded.bytes))) {
+      return { outcome: 'refused', reason: 'write-failed' };
+    }
+    return {
+      outcome: 'appended',
+      applied: reduced.applied,
+      ignored: reduced.ignored + current.ignored,
+      indexRevision: reduced.value.indexRevision,
+      updatedAtMs: reduced.value.updatedAtMs,
+    };
+  }
+
+  /**
+   * The compact snapshot index, read-only; an unreadable store is never an empty index.
+   *
+   * While a publication is pending this answers `io-error` and writes nothing:
+   * the next append, replace or rebuild finishes it. A consumer that only reads
+   * gets `io-error` until some writer runs, and falls back to the stores.
+   */
   async readIndex(): Promise<LaneRunStatusIndexReadResult> {
+    if (await this.publicationPending()) {
+      return { outcome: 'unreadable', reason: 'io-error' };
+    }
     const loaded = await this.loadIndex();
     if (!loaded.ok) {
       return { outcome: 'unreadable', reason: loaded.reason === 'store-unreadable' ? 'io-error' : loaded.reason };
@@ -200,11 +392,19 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
     return { outcome: 'read', index: loaded.index };
   }
 
-  /** One run's snapshot entry, read-only; `runId` is decoded once through the port's parser. */
+  /**
+   * One run's snapshot entry, read-only; `runId` is decoded once through the port's parser.
+   *
+   * While a publication is pending this answers `io-error` and writes nothing,
+   * as `readIndex` does; a consumer that only reads falls back to the stores.
+   */
   async readRun(runId: string): Promise<LaneRunStatusRunReadResult> {
     const parsed = parseLaneRunStatusRunId(runId, this.isProxy);
     if (!parsed.ok) {
       return { outcome: 'refused', reason: parsed.reason };
+    }
+    if (await this.publicationPending()) {
+      return { outcome: 'unreadable', reason: 'io-error' };
     }
     const loaded = await this.loadIndex();
     if (!loaded.ok) {
@@ -254,79 +454,7 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
     try {
       return await withFileLock(
         `${this.indexPath}.lock`,
-        async () => {
-          // The old bytes decide whether a failed write is a clean refusal;
-          // an unreadable old index counts as not confirmed.
-          const previousBytes = await this.readPreviousIndexBytes();
-          // An index that cannot be decoded counts as none: replacing it is the repair.
-          const loaded = await this.loadIndex();
-          const current = loaded.ok && !loaded.absent ? loaded.index : null;
-          const logged = await this.readLoggedEvents(current === null ? 'all' : 'tail');
-          if (logged === null) {
-            return { outcome: 'refused' as const, reason: 'store-unreadable' as const };
-          }
-          // With no readable index there is nothing to fold onto, and a refused
-          // fold must not block the replace that repairs the store.
-          const folded =
-            current === null
-              ? { ok: true as const, value: EMPTY_STATUS_INDEX }
-              : this.foldLoggedEvents(current, logged.events.slice(logged.replacedAt));
-          if (!folded.ok) {
-            return { outcome: 'refused' as const, reason: folded.reason };
-          }
-          if (current !== null && folded.value.indexRevision !== current.indexRevision) {
-            // Keep the events the rebuild could not have seen, then make it start again.
-            try {
-              await writeFileDurably(this.indexPath, `${JSON.stringify(folded.value, null, 2)}\n`);
-            } catch (error: unknown) {
-              const indexRestored = await this.indexMatchesPrevious(previousBytes).catch(() => false);
-              if (!indexRestored) {
-                throw error;
-              }
-              return { outcome: 'refused' as const, reason: 'write-failed' as const };
-            }
-            return { outcome: 'refused' as const, reason: 'revision-conflict' as const };
-          }
-          if (
-            expectedIndexRevision !== (current?.indexRevision ?? null) ||
-            (current !== null && read.value.indexRevision <= current.indexRevision)
-          ) {
-            return { outcome: 'refused' as const, reason: 'revision-conflict' as const };
-          }
-          const merged = readStatusSnapshotIndex(
-            this.keepRevisionFloors(read.value, folded.value, logged.events),
-            this.isProxy,
-          );
-          if (!merged.ok) {
-            return { outcome: 'refused' as const, reason: merged.reason };
-          }
-          const value = merged.value;
-          // Lines before this mark are never folded again, so a replace may drop
-          // tombstones. It goes first: a mark with no new index loses nothing.
-          if (logged.events.length > 0) {
-            const marked = await this.appendEventLines([
-              { version: STATUS_PROJECTION_VERSION, replacedAtRevision: value.indexRevision },
-            ]);
-            if (!marked.ok) {
-              return { outcome: 'refused' as const, reason: 'write-failed' as const };
-            }
-          }
-          try {
-            await writeFileDurably(this.indexPath, `${JSON.stringify(value, null, 2)}\n`);
-          } catch (error: unknown) {
-            const indexRestored = await this.indexMatchesPrevious(previousBytes).catch(() => false);
-            if (!indexRestored) {
-              throw error;
-            }
-            return { outcome: 'refused' as const, reason: 'write-failed' as const };
-          }
-          return {
-            outcome: 'replaced' as const,
-            indexRevision: value.indexRevision,
-            updatedAtMs: value.updatedAtMs,
-            runCount: Object.keys(value.runs).length,
-          };
-        },
+        () => this.replaceLocked(read.value, expectedIndexRevision),
         { timeoutMs: this.options.lockTimeoutMs ?? STATUS_INDEX_DEFAULT_LOCK_WAIT_MS },
       );
     } catch (error: unknown) {
@@ -335,6 +463,237 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
       }
       throw error;
     }
+  }
+
+  private async replaceLocked(
+    next: StatusSnapshotIndex,
+    expectedIndexRevision: number | null,
+  ): Promise<LaneRunStatusReplaceResult> {
+    if ((await settleStatusPublication(this.publicationPaths)) === 'blocked') {
+      return { outcome: 'refused', reason: 'store-unreadable' };
+    }
+    // The old bytes decide whether a failed write is a clean refusal;
+    // an unreadable old index counts as not confirmed.
+    const previousBytes = await this.readPreviousIndexBytes();
+    // An index that cannot be decoded counts as none: replacing it is the repair.
+    const loaded = await this.loadIndex();
+    const current = loaded.ok && !loaded.absent ? loaded.index : null;
+    const logged = await this.readLoggedEvents(current === null ? 'all' : 'tail', current?.indexRevision);
+    if (logged === null) {
+      return { outcome: 'refused', reason: 'store-unreadable' };
+    }
+    // With no readable index there is nothing to fold onto, and a refused
+    // fold must not block the replace that repairs the store.
+    const folded: FoldResult =
+      current === null
+        ? { ok: true, value: EMPTY_STATUS_INDEX, shed: false }
+        : this.foldLoggedEvents(current, logged.events.slice(logged.replacedAt));
+    if (!folded.ok) {
+      return { outcome: 'refused', reason: folded.reason };
+    }
+    if (current !== null && folded.value.indexRevision !== current.indexRevision) {
+      // Keep the events the rebuild could not have seen, then make it start again.
+      const marks = folded.shed ? [replaceMark(folded.value.indexRevision)] : [];
+      const kept = await this.writeAppend(marks, folded.value, previousBytes);
+      return { outcome: 'refused', reason: kept ? 'revision-conflict' : 'write-failed' };
+    }
+    if (
+      expectedIndexRevision !== (current?.indexRevision ?? null) ||
+      (current !== null && next.indexRevision <= current.indexRevision)
+    ) {
+      return { outcome: 'refused', reason: 'revision-conflict' };
+    }
+    const merged = readStatusSnapshotIndex(this.keepRevisionFloors(next, folded.value, logged.events), this.isProxy);
+    if (!merged.ok) {
+      return { outcome: 'refused', reason: merged.reason };
+    }
+    const value = merged.value;
+    // Lines before this mark are never folded again, so a replace may drop
+    // tombstones. It goes first: a mark with no new index loses nothing.
+    const marks = logged.events.length > 0 ? [replaceMark(value.indexRevision)] : [];
+    if (!(await this.writeAppend(marks, value, previousBytes))) {
+      return { outcome: 'refused', reason: 'write-failed' };
+    }
+    return {
+      outcome: 'replaced',
+      indexRevision: value.indexRevision,
+      updatedAtMs: value.updatedAtMs,
+      runCount: Object.keys(value.runs).length,
+    };
+  }
+
+  /**
+   * Makes a new event log and index from `lane-runs.json`, `run-journal.json`
+   * and its tail, under the projection's lock, and publishes them as one pair.
+   * A publication that cannot be finished is superseded. A refusal leaves the
+   * old pair as it was. The removals and run revisions of an old index that can
+   * be read are carried over.
+   */
+  async rebuildFromStores(): Promise<LaneRunStatusRebuildResult> {
+    if (this.options.readOnly === true) {
+      return { outcome: 'refused', reason: 'read-only' };
+    }
+    try {
+      return await withFileLock(
+        `${this.indexPath}.lock`,
+        async () => {
+          // `blocked` does not stop a rebuild: it needs nothing of the old pair.
+          await settleStatusPublication(this.publicationPaths);
+          return this.stageAndPublish();
+        },
+        { timeoutMs: this.options.lockTimeoutMs ?? STATUS_INDEX_DEFAULT_LOCK_WAIT_MS },
+      );
+    } catch (error: unknown) {
+      if (error instanceof FileLockTimeoutError) {
+        return { outcome: 'refused', reason: 'lock-busy' };
+      }
+      if (error instanceof StatusRebuildAbort) {
+        return { outcome: 'refused', reason: error.reason };
+      }
+      throw error;
+    }
+  }
+
+  private async stageAndPublish(): Promise<LaneRunStatusRebuildResult> {
+    const staged = await StagedEventLog.create(this.eventsPath);
+    let rebuilt: RebuiltIndex;
+    let index: StatusSnapshotIndex;
+    let eventsIdentity: StagedFileIdentity;
+    try {
+      rebuilt = await this.readStores(staged);
+      index = await this.carryRevisionFloors(rebuilt.index);
+      eventsIdentity = await staged.seal();
+    } catch (error: unknown) {
+      await staged.discard();
+      throw error;
+    }
+    // From here the publication owns the staged log: it removes or keeps it.
+    const published = await publishStatusPair(this.publicationPaths, {
+      eventsTemp: staged.filePath,
+      eventsIdentity,
+      indexText: `${JSON.stringify(index, null, 2)}\n`,
+    });
+    if (!published.ok) {
+      return { outcome: 'refused', reason: published.reason };
+    }
+    return {
+      outcome: 'rebuilt',
+      indexRevision: index.indexRevision,
+      updatedAtMs: index.updatedAtMs,
+      runCount: Object.keys(index.runs).length,
+      eventCount: rebuilt.eventCount,
+      markerRemoved: published.markerRemoved,
+    };
+  }
+
+  /**
+   * The rebuilt index with what the old one knows and the stores do not: the
+   * removed runs and the revision each run had reached. An old index that is
+   * missing or cannot be read adds nothing.
+   *
+   * The oldest removals are shed, as a replace sheds them, to leave room below
+   * the cap for every rebuilt run, or one full batch if that is more, to be removed.
+   */
+  private async carryRevisionFloors(next: StatusSnapshotIndex): Promise<StatusSnapshotIndex> {
+    const loaded = await this.loadIndex();
+    if (!loaded.ok || loaded.absent) {
+      return next;
+    }
+    // Logged events the old index does not hold yet count too, as in a replace.
+    const logged = await this.readLoggedEvents('tail', loaded.index.indexRevision);
+    const events = logged?.events ?? [];
+    const folded = this.foldLoggedEvents(loaded.index, events.slice(logged?.replacedAt ?? 0));
+    const current = folded.ok ? folded.value : loaded.index;
+    const removed = Object.entries(current.removedRevisions).filter(([runId]) => !Object.hasOwn(next.runs, runId));
+    const limit = STATUS_INDEX_MAX_RUNS - Math.max(Object.keys(next.runs).length, STATUS_REDUCE_MAX_EVENTS_PER_CHUNK);
+    // Runs the stores no longer hold are the newest removals: make room for them first.
+    const dropped = Object.keys(current.runs).filter((runId) => !Object.hasOwn(next.runs, runId)).length;
+    const seeded = { ...next, removedRevisions: newestRemovals(removed, limit - dropped) };
+    const kept = this.keepRevisionFloors(seeded, current, events);
+    return { ...kept, removedRevisions: newestRemovals(Object.entries(kept.removedRevisions), limit) };
+  }
+
+  /** Folds the runs, the journal snapshot and the journal tail, in that order. */
+  private async readStores(staged: StagedEventLog): Promise<RebuiltIndex> {
+    // The tail is read before the snapshot and again after it.
+    const tail = await this.readTail();
+    const nowMs = (this.options.nowMs ?? Date.now)();
+    const accumulator = new StatusRebuildAccumulator(this.isProxy, nowMs, (event) => staged.add(event));
+    await this.readStore(RUNS_STORE_FILE_NAME, parseVersionedLaneRunStateRecord, (record) =>
+      accumulator.addRun(record),
+    );
+    const entryIds: string[] = [];
+    await this.readStore(JOURNAL_STORE_FILE_NAME, parseVersionedLaneRunJournalStateRecord, (entry) => {
+      entryIds.push(entry.entryId);
+      return accumulator.addJournalEntry(entry);
+    });
+    for (const entry of await this.unconsumedTail(tail, entryIds)) {
+      await accumulator.addJournalEntry(entry);
+    }
+    return { index: accumulator.finish(), eventCount: accumulator.events };
+  }
+
+  private async readStore<T>(
+    fileName: string,
+    parse: (raw: unknown) => VersionedRecordParseResult<T>,
+    add: (record: T) => Promise<void>,
+  ): Promise<void> {
+    const read = await streamJsonArrayElements(
+      path.join(this.stateDir, fileName),
+      this.options.maxSourceBytes ?? STATUS_REBUILD_MAX_SOURCE_BYTES,
+      STATUS_REBUILD_MAX_ELEMENT_BYTES,
+      async (element) => {
+        const parsed = parse(element);
+        if (parsed.status !== 'ok') {
+          throw new StatusRebuildAbort(parsed.status === 'unknown-version' ? 'unknown-version' : 'malformed');
+        }
+        await add(parsed.record);
+      },
+    );
+    if (!read.ok) {
+      throw new StatusRebuildAbort(read.reason);
+    }
+  }
+
+  private async readTail(): Promise<RunJournalTailRead | null> {
+    try {
+      return await readRunJournalTail(
+        path.join(this.stateDir, JOURNAL_STORE_FILE_NAME),
+        parseVersionedLaneRunJournalStateRecord,
+      );
+    } catch (error: unknown) {
+      const unknown = error instanceof StateFileUnknownVersionError;
+      throw new StatusRebuildAbort(unknown ? 'unknown-version' : 'store-unreadable');
+    }
+  }
+
+  /** The tail's records that the snapshot does not hold; a tail that moved is refused. */
+  private async unconsumedTail(
+    before: RunJournalTailRead | null,
+    entryIds: readonly string[],
+  ): Promise<readonly LaneRunJournalEntryRecord[]> {
+    if (!isDeepStrictEqual(before, await this.readTail())) {
+      throw new StatusRebuildAbort('store-unreadable');
+    }
+    if (before === null) {
+      return [];
+    }
+    // Only the length and the entry ids of the snapshot are compared.
+    const snapshot = entryIds.map((entryId) => ({ entryId }) as LaneRunJournalEntryRecord);
+    const relation = relateRunJournalTail(snapshot, before);
+    if (relation === 'mismatch') {
+      throw new StatusRebuildAbort('store-unreadable');
+    }
+    return relation === 'applied' ? before.records : [];
+  }
+
+  /** Whether a publication is pending; a marker that cannot be looked at counts as one. */
+  private async publicationPending(): Promise<boolean> {
+    return statusPublicationPending(this.publicationPaths).catch(() => true);
+  }
+
+  private get publicationPaths(): StatusPairPaths {
+    return { eventsPath: this.eventsPath, indexPath: this.indexPath };
   }
 
   private get eventsPath(): string {
@@ -347,10 +706,136 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
 
   /**
    * The log's decodable events, oldest first: all of them, or those in its last
-   * STATUS_EVENTS_TAIL_BYTES. A torn or foreign line is skipped. A missing log
-   * holds none; `null` when the log cannot be read.
+   * STATUS_EVENTS_TAIL_BYTES. A missing log holds none; `null` when the log
+   * cannot be read. A mark above `maxMarkRevision` was written for an index that
+   * was never committed, and is ignored.
    */
-  private async readLoggedEvents(scope: 'all' | 'tail'): Promise<LoggedEvents | null> {
+  private async readLoggedEvents(scope: 'all' | 'tail', maxMarkRevision?: number): Promise<LoggedEvents | null> {
+    const events: StatusEventRecord[] = [];
+    let replacedAt = 0;
+    const read = await this.scanEventLog(
+      scope,
+      (event) => events.push(event),
+      (revision) => {
+        if (maxMarkRevision === undefined || revision <= maxMarkRevision) {
+          replacedAt = events.length;
+        }
+      },
+    );
+    return read === null ? null : { events, replacedAt, truncated: read.truncated };
+  }
+
+  /** The id of every run the whole log names; the events themselves are not kept. */
+  private async readLoggedRunIds(): Promise<ReadonlySet<string> | null> {
+    const runIds = new Set<string>();
+    const read = await this.scanEventLog('all', (event) => runIds.add(event.runId));
+    return read === null ? null : runIds;
+  }
+
+  /**
+   * Leaves out the events of runs that are gone. A run id is used once and never
+   * again, so an event for a gone run, a create included, is always a late one.
+   * A run created earlier in the batch is not gone, one removed earlier in it
+   * is. `null` when the log cannot be read.
+   */
+  private async dropGoneRunEvents(
+    events: readonly StatusEventRecord[],
+    base: StatusSnapshotIndex,
+    logged: LoggedEvents,
+    loadedRemovals: StatusSnapshotIndex['removedRevisions'],
+  ): Promise<{ readonly events: readonly StatusEventRecord[]; readonly ignored: number } | null> {
+    const runs: BatchRuns = {
+      present: new Set(Object.keys(base.runs)),
+      gone: new Set([
+        ...Object.keys(loadedRemovals),
+        ...Object.keys(base.removedRevisions),
+        ...logged.events.map((event) => event.runId),
+      ]),
+      truncated: logged.truncated,
+    };
+    const kept: StatusEventRecord[] = [];
+    for (const event of events) {
+      const late = await this.isLateEvent(event, runs);
+      if (late === null) {
+        return null;
+      }
+      if (!late) {
+        this.followRun(event, runs);
+        kept.push(event);
+      }
+    }
+    return { events: kept, ignored: events.length - kept.length };
+  }
+
+  /**
+   * Whether the event's run is gone. A run with no entry is gone when it has a
+   * tombstone or the lines already read name it, or the whole log names it, read
+   * at most once; a create needs that read only when older lines were left
+   * unread. An update for a run that nothing names is not late, so that the lost
+   * create is refused. `null` when the log cannot be read.
+   */
+  private async isLateEvent({ runId, kind }: StatusEventRecord, runs: BatchRuns): Promise<boolean | null> {
+    if (runs.present.has(runId)) {
+      return false;
+    }
+    if (runs.gone.has(runId)) {
+      return true;
+    }
+    if (kind === 'run-removed' || (kind === 'run-created' && !runs.truncated)) {
+      return false;
+    }
+    runs.older ??= (await this.readLoggedRunIds()) ?? undefined;
+    return runs.older === undefined ? null : runs.older.has(runId);
+  }
+
+  /** Carries a kept event's create or removal over to the rest of the batch. */
+  private followRun({ runId, kind }: StatusEventRecord, runs: BatchRuns): void {
+    if (kind === 'run-created') {
+      runs.present.add(runId);
+    } else if (kind === 'run-removed' && runs.present.delete(runId)) {
+      runs.gone.add(runId);
+    }
+  }
+
+  /**
+   * Logs the lines and writes the index. `false` when the write failed and the
+   * log and index are as they were.
+   */
+  private async writeAppend(
+    lines: readonly object[],
+    index: StatusSnapshotIndex,
+    previousBytes: Buffer | null,
+  ): Promise<boolean> {
+    const eventAppend = lines.length === 0 ? null : await this.appendEventLines(lines);
+    if (eventAppend !== null && !eventAppend.ok) {
+      return false;
+    }
+    try {
+      await writeFileDurably(this.indexPath, `${JSON.stringify(index, null, 2)}\n`);
+    } catch (error: unknown) {
+      const indexRestored = await this.indexMatchesPrevious(previousBytes).catch(() => false);
+      if (!indexRestored) {
+        throw error;
+      }
+      if (eventAppend !== null) {
+        await this.restoreEventAppend(eventAppend.state);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Passes each decodable event of the log, or of its last
+   * STATUS_EVENTS_TAIL_BYTES, to `onEvent` and each replace mark to
+   * `onReplaceMark`. A torn or foreign line is skipped. A missing log holds
+   * nothing; `null` when the log cannot be read.
+   */
+  private async scanEventLog(
+    scope: 'all' | 'tail',
+    onEvent: (event: StatusEventRecord) => void,
+    onReplaceMark: (revision: number) => void = () => undefined,
+  ): Promise<{ readonly truncated: boolean } | null> {
     let handle: Awaited<ReturnType<typeof fs.open>>;
     try {
       handle = await fs.open(
@@ -358,15 +843,13 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
         fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
       );
     } catch (error: unknown) {
-      return isENOENT(error) ? { events: [], replacedAt: 0 } : null;
+      return isENOENT(error) ? { truncated: false } : null;
     }
     try {
       const stat = await handle.stat();
       if (!stat.isFile()) {
         return null;
       }
-      const events: StatusEventRecord[] = [];
-      let replacedAt = 0;
       const decode = (line: string): void => {
         let parsed: unknown;
         try {
@@ -375,15 +858,19 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
           return;
         }
         if (typeof parsed === 'object' && parsed !== null && Object.hasOwn(parsed, 'replacedAtRevision')) {
-          replacedAt = events.length;
+          const revision = (parsed as { replacedAtRevision: unknown }).replacedAtRevision;
+          if (typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 0) {
+            onReplaceMark(revision);
+          }
           return;
         }
         const read = readStatusEvent(parsed, this.isProxy);
         if (read.ok) {
-          events.push(read.value);
+          onEvent(read.value);
         }
       };
       let position = scope === 'all' ? 0 : Math.max(0, stat.size - STATUS_EVENTS_TAIL_BYTES);
+      const truncated = position > 0;
       const chunk = Buffer.alloc(STATUS_EVENTS_READ_CHUNK_BYTES);
       let rest = '';
       while (position < stat.size) {
@@ -398,7 +885,7 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
         lines.forEach(decode);
       }
       decode(rest);
-      return { events, replacedAt };
+      return { truncated };
     } catch {
       return null;
     } finally {
@@ -410,27 +897,35 @@ export class LaneRunStatusIndexAdapter implements LaneRunStatusIndexPort {
   private foldLoggedEvents(
     base: StatusSnapshotIndex,
     logged: readonly StatusEventRecord[],
-  ):
-    | { readonly ok: true; readonly value: StatusSnapshotIndex }
-    | { readonly ok: false; readonly reason: StatusValidationReason } {
+  ): FoldResult {
     const known = new Set([...Object.keys(base.runs), ...Object.keys(base.removedRevisions)]);
     // An update for a run nothing created cannot be folded, so it is left out.
     const foldable = logged.filter((event) => {
+      // Already covered by a removal, whose tombstone this fold may shed.
+      const removedAt = Object.hasOwn(base.removedRevisions, event.runId)
+        ? base.removedRevisions[event.runId]
+        : undefined;
+      if (removedAt !== undefined && event.revision <= removedAt) {
+        return false;
+      }
       if (event.kind === 'run-created') {
         known.add(event.runId);
       }
       return known.has(event.runId);
     });
     let value = base;
+    let shed = false;
     for (let start = 0; start < foldable.length; start += STATUS_REDUCE_MAX_EVENTS_PER_CHUNK) {
       const chunk = foldable.slice(start, start + STATUS_REDUCE_MAX_EVENTS_PER_CHUNK);
-      const reduced = reduceStatusEvents(chunk, this.isProxy, value);
+      const room = shedOldestTombstones(value, chunk);
+      shed ||= room.shed;
+      const reduced = reduceStatusEvents(chunk, this.isProxy, room.index);
       if (!reduced.ok) {
         return reduced;
       }
       value = reduced.value;
     }
-    return { ok: true, value };
+    return { ok: true, value, shed };
   }
 
   /**

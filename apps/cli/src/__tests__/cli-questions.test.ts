@@ -251,6 +251,168 @@ describe('fleet-v2 questions command group', () => {
     expect(jsonOf<{ outcome: string }>(missing).outcome).toBe('not-found');
   });
 
+  const askThree = async (): Promise<OwnerQuestionRecord[]> => {
+    const records: OwnerQuestionRecord[] = [];
+    for (const id of ['q-1', 'q-2', 'q-3']) {
+      const asked = await cli(['questions', 'ask', '--file', writeQuestionFile(`${id}.json`, twoWayQuestion(id))]);
+      records.push(jsonOf<{ question: OwnerQuestionRecord }>(asked).question);
+      // Keeps the asked-at instants distinct, so a --since bound can separate them.
+      await delay(5);
+    }
+    return records;
+  };
+
+  interface Listing {
+    readonly questions: readonly { readonly questionId: string }[];
+    readonly page?: unknown;
+  }
+
+  const idsAndPage = (invocation: Invocation): { ids: string[]; page: unknown } => {
+    const body = jsonOf<Listing>(invocation);
+    return { ids: body.questions.map((question) => question.questionId), page: body.page };
+  };
+
+  it('list --limit prints the newest questions with a cursor, and --before prints the rest', async () => {
+    await askThree();
+
+    // Without --limit the list is one bounded page too: newest first, with
+    // the page the use case answered.
+    const whole = await cli(['questions', 'list']);
+    expect(whole.code).toBe(0);
+    expect(idsAndPage(whole)).toEqual({
+      ids: ['q-3', 'q-2', 'q-1'],
+      page: { outcome: 'page', nextBefore: null },
+    });
+
+    const first = await cli(['questions', 'list', '--limit', '2']);
+    expect(first.code).toBe(0);
+    expect(idsAndPage(first)).toEqual({ ids: ['q-3', 'q-2'], page: { outcome: 'page', nextBefore: 'q-2' } });
+
+    const second = await cli(['questions', 'list', '--limit', '2', '--before', 'q-2']);
+    expect(second.code).toBe(0);
+    expect(idsAndPage(second)).toEqual({ ids: ['q-1'], page: { outcome: 'page', nextBefore: null } });
+  });
+
+  it('list without --limit defaults to a page of 100 newest questions and continues with --before alone', async () => {
+    for (let index = 1; index <= 101; index += 1) {
+      const id = `q-${String(index).padStart(3, '0')}`;
+      const asked = await cli(['questions', 'ask', '--file', writeQuestionFile(`${id}.json`, twoWayQuestion(id))]);
+      expect(asked.code, id).toBe(0);
+    }
+
+    // The default page holds the 100 newest questions and names the cursor of
+    // the next one.
+    const first = await cli(['questions', 'list']);
+    expect(first.code).toBe(0);
+    const page = jsonOf<Listing>(first);
+    expect(page.questions).toHaveLength(100);
+    expect(page.questions[0]?.questionId).toBe('q-101');
+    expect(page.questions[99]?.questionId).toBe('q-002');
+    expect(page.page).toEqual({ outcome: 'page', nextBefore: 'q-002' });
+
+    // The cursor alone continues: no --limit is needed for the next page.
+    const second = await cli(['questions', 'list', '--before', 'q-002']);
+    expect(second.code).toBe(0);
+    expect(idsAndPage(second)).toEqual({ ids: ['q-001'], page: { outcome: 'page', nextBefore: null } });
+
+    // A --json payload without a limit asks for the same default page.
+    const viaJson = await cli(['questions', 'list', '--json', '{"state":"open"}']);
+    expect(viaJson.code).toBe(0);
+    expect(jsonOf<Listing>(viaJson).questions).toHaveLength(100);
+  });
+
+  it('list refuses invalid, repeated, or out-of-range --limit and --before flags with exit 2', async () => {
+    const cases: readonly (readonly [readonly string[], string])[] = [
+      [['--limit'], "'--limit' must be a whole number"],
+      [['--limit', '0'], "'--limit' must be a whole number"],
+      [['--limit', '501'], "'--limit' must be a whole number"],
+      [['--limit', '1.5'], "'--limit' must be a whole number"],
+      [['--limit', 'two'], "'--limit' must be a whole number"],
+      [['--limit', ' 2 '], "'--limit' must be a whole number"],
+      [['--limit', '2', '--limit', '3'], "'--limit' must be a whole number"],
+      [['--before'], "'--before' must be a question id"],
+      [['--before', ''], "'--before' must be a question id"],
+      [['--before', '   '], "'--before' must be a question id"],
+      [['--before', 'q-1', '--before', 'q-2'], "'--before' must be a question id"],
+    ];
+    for (const [flags, message] of cases) {
+      const refused = await cli(['questions', 'list', ...flags]);
+      const label = flags.join(' ');
+      expect(refused.code, label).toBe(2);
+      expect(refused.stderr, label).toContain(message);
+      // No question list is printed for a refused page.
+      expect(refused.text, label).toBe('');
+    }
+  });
+
+  it('list refuses malformed, oversized, unknown-key, reserved-key, and wrong-type --json payloads with exit 2', async () => {
+    const oversized = JSON.stringify({ before: 'q'.repeat(17_000) });
+    expect(Buffer.byteLength(oversized, 'utf8')).toBeGreaterThan(16_384);
+    // An oversized text that is not JSON at all is refused on its size: the
+    // size is checked before the text is parsed.
+    const oversizedAndMalformed = `{${'q'.repeat(17_000)}`;
+    const cases: readonly (readonly [string, string])[] = [
+      ['{nope', 'not valid JSON'],
+      [oversized, '--json payload is larger than 16384 bytes'],
+      [oversizedAndMalformed, '--json payload is larger than 16384 bytes'],
+      ['null', 'must be a JSON object'],
+      ['[]', 'must be a JSON object'],
+      [JSON.stringify({ limit: 2, bogus: 1 }), 'was given an option it does not accept'],
+      ['{"limit":2,"__proto__":"x"}', 'was given an option it does not accept'],
+      ['{"limit":2,"constructor":"x"}', 'was given an option it does not accept'],
+      ['{"limit":2,"prototype":"x"}', 'was given an option it does not accept'],
+      [JSON.stringify({ limit: 'two' }), "'--limit' must be a whole number"],
+      [JSON.stringify({ limit: null }), "'--limit' must be a whole number"],
+      [JSON.stringify({ limit: [2] }), "'--limit' must be a whole number"],
+      [JSON.stringify({ limit: { 0: 2 } }), "'--limit' must be a whole number"],
+      [JSON.stringify({ before: 7 }), "'--before' must be a question id"],
+      [JSON.stringify({ before: ['q-1'] }), "'--before' must be a question id"],
+      [JSON.stringify({ state: [] }), 'state must be one of'],
+      [JSON.stringify({ since: 5 }), "'--since' must be an ISO timestamp"],
+    ];
+    for (const [payload, message] of cases) {
+      const refused = await cli(['questions', 'list', '--json', payload]);
+      const label = payload.slice(0, 40);
+      expect(refused.code, label).toBe(2);
+      expect(refused.stderr, label).toContain(message);
+      // No question list is printed for a refused payload.
+      expect(refused.text, label).toBe('');
+    }
+  });
+
+  it('list --limit narrows by --state and --since together', async () => {
+    const [, second] = await askThree();
+    await cli(['questions', 'answer', 'q-3', '--revision', '1', '--accept']);
+
+    const listed = await cli([
+      'questions',
+      'list',
+      '--limit',
+      '5',
+      '--state',
+      'open',
+      '--since',
+      second.askedAt,
+    ]);
+    expect(listed.code).toBe(0);
+    expect(idsAndPage(listed)).toEqual({ ids: ['q-2'], page: { outcome: 'page', nextBefore: null } });
+  });
+
+  it('list prints a refused page and exits 1 for an unknown or overlong cursor', async () => {
+    await askThree();
+    for (const [before, reason] of [
+      ['q-never-asked', 'unknown-cursor'],
+      ['q'.repeat(257), 'invalid-cursor'],
+    ]) {
+      // The cursor is refused with and without an explicit page size.
+      for (const flags of [['--limit', '2'], []]) {
+        const refused = await cli(['questions', 'list', ...flags, '--before', before]);
+        expect(refused.code, reason).toBe(1);
+        expect(jsonOf<Listing>(refused)).toEqual({ questions: [], page: { outcome: 'refused', reason } });
+      }
+    }
+  });
+
   it('ask refuses a malformed record and reports file problems as usage errors', async () => {
     const oneOption = twoWayQuestion('q-bad', {
       options: [{ id: 'only', label: 'Only choice', consequence: 'None' }],

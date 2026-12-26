@@ -5,6 +5,7 @@
  * does not prove saved work; `helped` requires demonstrated benefit.
  */
 
+import { KnowledgeEntry } from '../../domain/entities/KnowledgeEntry.js';
 import { KNOWLEDGE_REUSE_OUTCOMES } from '../../domain/value-objects/KnowledgeReuseOutcome.vo.js';
 import type {
   KnowledgeEntryRecord,
@@ -69,12 +70,14 @@ export class RecordKnowledgeReuseUseCase implements RecordKnowledgeReusePort {
       recordedAtIso,
     };
 
-    const updated: KnowledgeEntryRecord = {
-      ...entry,
-      reuses: [...entry.reuses, reuse],
-      revision: entry.revision + 1,
-      updatedAtIso: recordedAtIso,
-    };
+    let updated: KnowledgeEntryRecord;
+    try {
+      const aggregate = KnowledgeEntry.fromRecord(entry);
+      aggregate.recordReuse(reuse);
+      updated = aggregate.toRecord();
+    } catch (error) {
+      return { outcome: 'rejected', reason: error instanceof Error ? error.message : String(error) };
+    }
     await repo.saveEntry(updated);
 
     return { outcome: 'recorded', entry: updated, reuse };

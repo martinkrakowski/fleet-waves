@@ -36,7 +36,7 @@ export const SESSION_TOKEN_TTL_MS = SESSION_TTL_MS;
 
 /** Everything mintable except `orchestrate` (D-R10; orchestrator-interaction-plan.md:206-207). */
 export const MINTABLE_SESSION_SCOPES = [
-  "read", "message", "hook", "verdict", "operate", "tail",
+  "read", "message", "hook", "verdict", "operate", "tail", "halt",
 ] as const;
 
 export const LIVE_SESSION_LIMIT = 16;
@@ -129,7 +129,6 @@ function purgeExpiredSessions(nowMs: number): void {
  * client presents to the exchange. Returns `{ sessionId, secret, scopes, actor }`,
  * or `null` when the actor or scopes fail (fail closed; the reason is never echoed).
  */
-// Seam that T6's login calls; nothing calls it yet, so no session can exist until then.
 export function registerInteractiveSession(input: {
   actor: string;
   scopes: readonly string[];

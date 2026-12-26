@@ -14,6 +14,7 @@ import type { OwnDataRead } from '../../application/ports/in/InspectHeadCiStateP
 import type { EvidenceResultValue } from '../../domain/value-objects/EvidenceResult.vo.js';
 import {
   UNREADABLE_REQUIRED_CONTEXTS,
+  type AttestationCiRule,
   type ForgeCheckStatus,
   type ForgeEvidencePort,
   type ReadForgeCheckStatusRequest,
@@ -218,6 +219,88 @@ function ciStateFromBuckets(parsed: unknown, required: RequiredContexts): CiClas
   return classification(tally.pending ? 'pending' : 'pass', tally.nonRequired, required.status);
 }
 
+/** The value of one own data property of a plain object; anything else (an accessor included) is not ok. */
+function plainField(source: unknown, key: string): { readonly ok: boolean; readonly value?: unknown } {
+  if (source === null || typeof source !== 'object' || Array.isArray(source) || types.isProxy(source)) {
+    return { ok: false };
+  }
+  const read = readOwnDataProperty(source, key);
+  if (read.kind === 'accessor') {
+    return { ok: false };
+  }
+  return { ok: true, value: read.kind === 'data' ? read.value : undefined };
+}
+
+/** A validated copy of the status to ignore; null for anything unusable. */
+function readIgnoredStatus(
+  raw: unknown,
+  mustPass: ReadonlySet<string>,
+): NonNullable<AttestationCiRule['ignorePendingStatus']> | null {
+  const context = plainField(raw, 'context').value;
+  const posterLogin = plainField(raw, 'posterLogin').value;
+  return validContextName(context, mustPass) && typeof posterLogin === 'string' && posterLogin !== ''
+    ? { context, posterLogin }
+    : null;
+}
+
+/**
+ * The request's attestation rule, read once into a plain copy: undefined when the request has none, null
+ * when it has one that cannot be read or is malformed. Never throws and never runs a getter.
+ */
+function readAttestationRule(request: unknown): AttestationCiRule | null | undefined {
+  try {
+    const field = plainField(request, 'attestation');
+    if (!field.ok) {
+      return null;
+    }
+    if (field.value === undefined) {
+      return undefined;
+    }
+    const names = validateRequiredContexts(plainField(field.value, 'mustPass').value);
+    const ignored = plainField(field.value, 'ignorePendingStatus');
+    if (names.status !== 'known' || !ignored.ok) {
+      return null;
+    }
+    const mustPass = [...names.contexts];
+    if (ignored.value === undefined) {
+      return { mustPass };
+    }
+    const ignorePendingStatus = readIgnoredStatus(ignored.value, names.contexts);
+    return ignorePendingStatus === null ? null : { mustPass, ignorePendingStatus };
+  } catch {
+    return null;
+  }
+}
+
+/** A green or running answer is `unknown` unless every `mustPass` check is listed and passed. */
+function requirePassed(classified: CiClassification, parsed: unknown, mustPass: readonly string[]): CiClassification {
+  if (classified.ciState !== 'pass' && classified.ciState !== 'pending') {
+    return classified;
+  }
+  const entries = Array.isArray(parsed) ? parsed.map(readCheckEntry) : [];
+  const passed = mustPass.every((name) => {
+    const named = entries.filter((entry) => entry?.name === name);
+    return named.length > 0 && named.every((entry) => entry?.bucket === 'pass');
+  });
+  return passed ? classified : { ...classified, ciState: 'unknown' };
+}
+
+/** True only when the payload shows no check run at all under the asked name. */
+function hasNoCheckRun(payload: unknown): boolean {
+  return typeof payload === 'object' && payload !== null && (payload as { total_count?: unknown }).total_count === 0;
+}
+
+/** The newest commit status of this context (the API lists newest first) is pending and by this login. */
+function isOwnPendingStatus(payload: unknown, context: string, posterLogin: string): boolean {
+  if (!Array.isArray(payload)) {
+    return false;
+  }
+  const latest = payload.find((item) => (item as { context?: unknown } | null)?.context === context) as
+    | { state?: unknown; creator?: { login?: unknown } | null }
+    | undefined;
+  return latest?.state === 'pending' && latest.creator?.login === posterLogin;
+}
+
 /**
  * The single open pull request whose head is exactly this sha, as an integer
  * PR number. Zero matches, several matches and anything unreadable are null.
@@ -287,6 +370,52 @@ function unresolvedThreadCountFrom(payload: unknown): number | null {
 export class ForgeEvidenceAdapter implements ForgeEvidencePort {
   constructor(private readonly options: ForgeEvidenceOptions = {}) {}
 
+  /** The checks' answer, narrowed by the attestation rule when the caller gave one. */
+  private async classifyChecks(
+    runGh: NonNullable<ForgeEvidenceOptions['runGh']>,
+    commitPath: string,
+    parsed: unknown,
+    required: RequiredContexts,
+    rule: AttestationCiRule | null | undefined,
+  ): Promise<CiClassification> {
+    if (rule === undefined) {
+      return ciStateFromBuckets(parsed, required);
+    }
+    if (rule === null) {
+      return { ciState: 'unknown' };
+    }
+    const counted = await this.withoutOwnPendingStatus(runGh, commitPath, parsed, rule.ignorePendingStatus);
+    return requirePassed(ciStateFromBuckets(counted, required), counted, rule.mustPass);
+  }
+
+  /**
+   * The check list without the ignored status, only when that entry is proven to be a pending commit
+   * status from the named poster; any doubt returns the list unchanged, so the entry stays pending.
+   */
+  private async withoutOwnPendingStatus(
+    runGh: NonNullable<ForgeEvidenceOptions['runGh']>,
+    commitPath: string,
+    parsed: unknown,
+    ignore: AttestationCiRule['ignorePendingStatus'],
+  ): Promise<unknown> {
+    if (ignore === undefined || !Array.isArray(parsed)) {
+      return parsed;
+    }
+    const named = parsed.filter((raw) => readCheckEntry(raw)?.name === ignore.context);
+    if (named.length !== 1 || readCheckEntry(named[0])?.bucket !== 'pending') {
+      return parsed;
+    }
+    const runs = await runGh(['api', `${commitPath}/check-runs?check_name=${encodeURIComponent(ignore.context)}&filter=all`]);
+    if (runs.exitCode !== 0 || !hasNoCheckRun(parseJson(runs.stdout))) {
+      return parsed;
+    }
+    const statuses = await runGh(['api', `${commitPath}/statuses?per_page=100`]);
+    if (statuses.exitCode !== 0 || !isOwnPendingStatus(parseJson(statuses.stdout), ignore.context, ignore.posterLogin)) {
+      return parsed;
+    }
+    return parsed.filter((raw) => raw !== named[0]);
+  }
+
   /**
    * Read-only forge inspection. The adapter never opens, merges or mutates a
    * pull request, and an unreadable forge state is `unknown` with a `null`
@@ -294,6 +423,7 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
    */
   async readForgeCheckStatus(request: ReadForgeCheckStatusRequest): Promise<ForgeCheckStatus> {
     const candidateHeadSha = request.candidateHeadSha;
+    const attestation = readAttestationRule(request);
     let requiredContexts: RequiredContexts;
     try {
       const read = readOwnDataProperty(request, 'requiredContexts');
@@ -363,7 +493,7 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
       ]);
       const classified: CiClassification =
         checks.exitCode === 0 || checks.exitCode === 8
-          ? ciStateFromBuckets(parseJson(checks.stdout), requiredContexts)
+          ? await this.classifyChecks(runGh, `repos/${owner}/${repo}/commits/${candidateHeadSha}`, parseJson(checks.stdout), requiredContexts, attestation)
           : { ciState: 'unknown' };
       const { ciState } = classified;
 

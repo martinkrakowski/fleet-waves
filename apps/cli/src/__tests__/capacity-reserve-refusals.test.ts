@@ -173,6 +173,73 @@ describe("capacity reserve refusals and host selection", () => {
     expect(String(out["detail"])).toContain("hosts.<name>.runner.projects");
   });
 
+  it("a reserve whose work order is not on record offers no agy host", async () => {
+    const agyOnly = {
+      ...laneRunnerInstallation,
+      hosts: {
+        "host-c": {
+          transport: "local",
+          worktreeRoot: "/srv/fleet/worktrees",
+          roles: ["lane-runner"],
+          runner: { kind: "agy" },
+        },
+      },
+    } as unknown as FleetInstallation;
+    expect(laneRunnerCandidateHosts(agyOnly)?.map((h) => h.kind)).toEqual(["agy"]);
+    const { runtime, fake } = compose(agyOnly, undefined, reservedResult);
+    const { code, stdout } = await reserve(runtime, { seatTool: "agy" });
+    expect(code).toBe(1);
+    expect(fake.calls).toEqual([]);
+    expect((JSON.parse(stdout) as Record<string, unknown>)["reason"]).toBe("no-project-host");
+  });
+
+  function homedInstallation(namedAuthFile: string | undefined): FleetInstallation {
+    return {
+      ...laneRunnerInstallation,
+      hosts: {
+        "host-a": {
+          transport: "ssh",
+          sshAlias: "alias-a",
+          worktreeRoot: "/srv/named/worktrees",
+          roles: ["lane-runner"],
+          runner: {
+            kind: "opencode",
+            port: 46000,
+            ...(namedAuthFile === undefined ? {} : { authFile: namedAuthFile }),
+          },
+        },
+        "host-c": {
+          transport: "ssh",
+          sshAlias: "alias-c",
+          worktreeRoot: "/srv/agy/worktrees",
+          roles: ["lane-runner"],
+          runner: { kind: "agy", port: 46100, maxLanes: 1, worktreeHost: "host-a" },
+        },
+      },
+    } as unknown as FleetInstallation;
+  }
+
+  it("a host that names a worktreeHost offers that host's worktree root and keeps its own identity", () => {
+    const [named, homed] = laneRunnerCandidateHosts(homedInstallation("/run/fleet/opencode-auth")) ?? [];
+    expect(homed).toEqual({
+      name: "host-c",
+      kind: "agy",
+      transport: "ssh",
+      sshAlias: "alias-c",
+      port: 46100,
+      maxLanes: 1,
+      worktreeRoot: "/srv/named/worktrees",
+      reviewRoute: "available",
+    });
+    expect(named?.worktreeRoot).toBe("/srv/named/worktrees");
+  });
+
+  it("a host that names a worktreeHost takes its review route from that host's authFile", () => {
+    expect(laneRunnerCandidateHosts(homedInstallation("/run/fleet/opencode-auth"))?.[1]?.reviewRoute).toBe("available");
+    const homed = laneRunnerCandidateHosts(homedInstallation(undefined))?.[1];
+    expect(homed?.reviewRoute).toBe("no-auth-file");
+  });
+
   it("v2 installation: refuses --hostId with exit 2 and never calls reserveExecutionCapacity", async () => {
     const { runtime, fake } = compose(laneRunnerInstallation, undefined, reservedResult);
     const { code, stderr } = await reserve(runtime, { seatTool: "opencode", hostId: "host-x" });

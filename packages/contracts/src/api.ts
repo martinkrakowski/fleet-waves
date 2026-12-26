@@ -6,7 +6,7 @@
  * would break every client each time the server adds one.
  */
 
-export const SCOPES = ['read', 'message', 'hook', 'verdict', 'operate', 'orchestrate', 'tail'] as const;
+export const SCOPES = ['read', 'message', 'hook', 'verdict', 'operate', 'orchestrate', 'tail', 'halt'] as const;
 export type Scope = (typeof SCOPES)[number];
 
 export const ROUTES = [
@@ -16,8 +16,9 @@ export const ROUTES = [
 ] as const satisfies ReadonlyArray<{ method: 'GET' | 'POST'; path: string; scope: Scope }>;
 
 /**
- * The most entries of a list. It does not hold for the questions of `GET /v1/questions`: the API puts
- * no cap on that list and has no pages, so only the caller's limit on the size of the answer applies.
+ * The most entries of a list. It does not hold for the questions of `GET /v1/questions`: without `limit`
+ * the API caps nothing there, so only the caller's limit on the size of the answer applies. A caller may
+ * ask for a page.
  */
 export const MAX_LIST_ENTRIES = 1000;
 export const MAX_TEXT_CHARS = 8192;

@@ -3,10 +3,12 @@
  * wiring is asserted by source text in `attempt-source.test.ts` and siblings,
  * because this workspace has no component-render test transform.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ACTION_SPECS,
   ATTEMPT_ACTION_OPS,
+  timeLimitReason,
+  WRITE_LIMIT_MS,
   actionDisabledReason,
   buildActionRequest,
   isAttemptOffline,
@@ -18,6 +20,7 @@ import {
 import { WRITE_OPERATIONS } from "../../lib/write-operations";
 import type { PostWriteOperationResult } from "../../lib/web-session";
 import type { AttemptPageData } from "./live";
+import { elapsedText, ignoreSecondClick, isSlow, runningLine, startTicking, WAITING_REASON } from "./attempt-running";
 
 function pageData(
   overrides: Partial<AttemptPageData> & { view: AttemptPageData["view"] },
@@ -161,21 +164,21 @@ describe("parseActionResponse", () => {
     expect(outcome).toEqual({
       status: "completed",
       tone: "ok",
-      summary: "Reconcile completed.",
+      summary: "Reconcile: the API answered 'ended'",
       outcome: "ended",
     });
   });
 
-  it("reads an OK envelope with an outcome-less result as an error, never a success", () => {
+  it("reads an OK envelope with an outcome-less result as unknown, never a success", () => {
     const outcome = parseActionResponse("stop", 200, ok({}));
-    expect(outcome.status).toBe("error");
-    if (outcome.status !== "error") {
-      throw new Error("expected an error outcome");
+    expect(outcome.status).toBe("unknown");
+    if (outcome.status !== "unknown") {
+      throw new Error("expected an unknown outcome");
     }
     expect(outcome.reason).toContain("unreadable");
   });
 
-  it("reads an unrecognised or cross-operation outcome as an error, never a success", () => {
+  it("reads an unrecognised or cross-operation outcome as unknown, never a success", () => {
     for (const [op, name] of [
       ["reconcile", "bogus"],
       ["stop", "collected"],
@@ -183,7 +186,7 @@ describe("parseActionResponse", () => {
       ["stop", "not-found"],
     ] as const) {
       const outcome = parseActionResponse(op, 200, ok({ outcome: name }));
-      expect(outcome.status).toBe("error");
+      expect(outcome.status).toBe("unknown");
     }
   });
 
@@ -211,12 +214,12 @@ describe("parseActionResponse", () => {
     }
   });
 
-  it("treats an OK envelope with no valid result as an error, never a success", () => {
+  it("treats an OK envelope with no valid result as unknown, never a success", () => {
     for (const payload of [{ code: "OK" }, { code: "OK", result: "ended" }]) {
       const outcome = parseActionResponse("reconcile", 200, payload);
-      expect(outcome.status).toBe("error");
-      if (outcome.status !== "error") {
-        throw new Error("expected an error outcome");
+      expect(outcome.status).toBe("unknown");
+      if (outcome.status !== "unknown") {
+        throw new Error("expected an unknown outcome");
       }
       expect(outcome.reason).toContain("unreadable");
     }
@@ -336,10 +339,10 @@ describe("parseActionResponse", () => {
 
   it("never throws on network failure, null, or malformed answers", () => {
     const network = parseActionResponse("reconcile", null, null);
-    expect(network.status).toBe("error");
+    expect(network.status).toBe("unknown");
     for (const payload of [null, "nope", 42, [], ""]) {
       const outcome = parseActionResponse("stop", 200, payload);
-      expect(outcome.status).toBe("error");
+      expect(outcome.status).toBe("unknown");
       expect("reason" in outcome).toBe(true);
     }
   });
@@ -348,29 +351,99 @@ describe("parseActionResponse", () => {
     const reason = "The operation was aborted due to timeout";
     expect(parseActionResponse("stop", null, { error: reason })).toEqual({
       status: "unknown",
-      reason,
+      reason: timeLimitReason(10_000),
     });
   });
 
-  it("keeps a null-status non-timeout payload as an error", () => {
+  it("names the seconds of the limit the action has, and no other", () => {
+    expect(WRITE_LIMIT_MS).toEqual({ reconcile: 10_000, stop: 10_000, collect: 10_000, acceptance: 5_000 });
+    expect(timeLimitReason(150_000)).toBe(
+      "No answer arrived within 150 seconds. The action may have been carried out or may still be going on.",
+    );
+  });
+
+  it("reads a null-status non-timeout payload as unknown", () => {
     for (const payload of [{ error: "fetch failed (ENOTFOUND)" }, null]) {
       const outcome = parseActionResponse("stop", null, payload);
-      expect(outcome.status).toBe("error");
-      if (outcome.status !== "error") {
-        throw new Error("expected an error outcome");
+      expect(outcome.status).toBe("unknown");
+      if (outcome.status !== "unknown") {
+        throw new Error("expected an unknown outcome");
       }
-      expect(outcome.reason).toContain("did not reach the API boundary");
+      expect(outcome.reason).toContain("may have been carried out");
     }
   });
 
   it("keeps a proxy error body as an error with its reason", () => {
     const outcome = parseActionResponse("stop", 502, {
       error: "the api boundary refused the token exchange",
+      sent: false,
     });
     expect(outcome).toEqual({
       status: "error",
       reason: "the api boundary refused the token exchange",
     });
+  });
+
+  const failed = (reason: string) => () => ({ status: "error", reason });
+  const unsure = (reason: string) => () => ({ status: "unknown", reason });
+  const unreadable = (action: string) => ({
+    status: "unknown",
+    reason: `The ${action} answer was unreadable.`,
+  });
+  const noAnswer = () => ({
+    status: "unknown",
+    reason: "No answer arrived; the action may have been carried out or may still be going on.",
+  });
+  const answered = (status: number) => () => ({
+    status: "unknown",
+    reason: `The API answered ${status}; the action may have been carried out.`,
+  });
+  const session = failed(
+    "This action needs an authenticated web session with the operate scope.",
+  );
+  const notImplemented = failed("Endpoint not implemented on this station.");
+
+  const rows: ReadonlyArray<{ name: string; status: number | null; payload: unknown; expected: (action: string) => unknown }> = [
+    { name: "unsent without a status", status: null, payload: { error: "no web session", sent: false }, expected: failed("no web session") },
+    { name: "unsent 503", status: 503, payload: { error: "not configured", sent: false }, expected: failed("not configured") },
+    { name: "no status", status: null, payload: { error: "request failed" }, expected: noAnswer },
+    { name: "browser abort", status: null, payload: { error: "signal is aborted without reason" }, expected: unsure(timeLimitReason(10_000)) },
+    { name: "200 not-found", status: 200, payload: { code: "OK", result: { outcome: "not-found" } }, expected: unsure("No record of the attempt was found.") },
+    { name: "200 other code, completed outcome", status: 200, payload: { code: "CONFLICT", result: { outcome: "stopped" } }, expected: unreadable },
+    { name: "200 without a body", status: 200, payload: null, expected: unreadable },
+    { name: "200 unreadable", status: 200, payload: { error: "bad answer" }, expected: unsure("bad answer") },
+    { name: "200 BUSY", status: 200, payload: { code: "BUSY" }, expected: unreadable },
+    { name: "429", status: 429, payload: { code: "BUSY", result: { reason: "full" } }, expected: failed("Busy: full") },
+    { name: "500 BUSY", status: 500, payload: { code: "BUSY", result: { reason: "full" } }, expected: failed("Busy: full") },
+    { name: "501", status: 501, payload: {}, expected: notImplemented },
+    { name: "500 NOT_IMPLEMENTED", status: 500, payload: { code: "NOT_IMPLEMENTED" }, expected: notImplemented },
+    { name: "401", status: 401, payload: { error: "no" }, expected: session },
+    { name: "403", status: 403, payload: { error: "no" }, expected: session },
+    { name: "422", status: 422, payload: { error: "nope" }, expected: () => ({ status: "refused", reason: "nope" }) },
+    { name: "500 bare", status: 500, payload: null, expected: answered(500) },
+    { name: "502 with a reason", status: 502, payload: { error: "request failed" }, expected: unsure("request failed") },
+    { name: "500 CONFLICT", status: 500, payload: { code: "CONFLICT" }, expected: answered(500) },
+    { name: "500 success body", status: 500, payload: { code: "OK", result: { outcome: "stopped" } }, expected: answered(500) },
+    { name: "503 bare", status: 503, payload: null, expected: unsure("the API boundary could not reach its store") },
+  ];
+
+  it.each(rows)("classifies $name for every operation", ({ status, payload, expected }) => {
+    for (const op of ATTEMPT_ACTION_OPS) {
+      expect(parseActionResponse(op, status, payload)).toEqual(
+        expected(ACTION_SPECS[op].label.toLowerCase()),
+      );
+    }
+  });
+
+  it("trusts only an own sent property that is exactly false", () => {
+    for (const payload of [
+      { error: "e", sent: "false" },
+      { error: "e", sent: 0 },
+      { error: "e", sent: null },
+      Object.assign(Object.create({ sent: false }) as object, { error: "e" }),
+    ]) {
+      expect(parseActionResponse("stop", 500, payload)).toEqual({ status: "unknown", reason: "e" });
+    }
   });
 });
 
@@ -456,6 +529,7 @@ describe("the acceptance operation map entry (W5b)", () => {
 });
 
 describe("requestAttemptAcceptance", () => {
+  const unsureText = "No answer arrived; the action may have been carried out or may still be going on.";
   const input = {
     attemptId: "attempt-1",
     candidateHeadSha: "abc123",
@@ -615,7 +689,7 @@ describe("requestAttemptAcceptance", () => {
         receiptId: "receipt-1",
       },
     };
-    for (const status of [409, 429, 500, 501]) {
+    for (const status of [409, 429, 501]) {
       const { send } = sendResponding({
         ok: false,
         status,
@@ -641,18 +715,19 @@ describe("requestAttemptAcceptance", () => {
     expect(outcome).toEqual({
       ok: false,
       kind: "timeout",
-      reason: "The operation was aborted due to timeout",
+      reason: timeLimitReason(5_000),
+      noAnswer: true,
     });
   });
 
-  it("classifies a fetch rejection as a network error", async () => {
+  it("classifies a fetch rejection as unknown", async () => {
     const outcome = await requestAttemptAcceptance(input, () => {
       throw new Error("fetch failed");
     });
-    expect(outcome).toEqual({ ok: false, kind: "network-error", reason: "fetch failed" });
+    expect(outcome).toEqual({ ok: false, kind: "unknown", reason: unsureText, noAnswer: true });
   });
 
-  it("classifies a transport failure without a status as a network error", async () => {
+  it("classifies a transport failure without a status as unknown", async () => {
     const { send } = sendResponding({
       ok: false,
       status: null,
@@ -661,20 +736,183 @@ describe("requestAttemptAcceptance", () => {
     const outcome = await requestAttemptAcceptance(input, send);
     expect(outcome).toEqual({
       ok: false,
-      kind: "network-error",
-      reason: "fetch failed (ENOTFOUND)",
+      kind: "unknown",
+      reason: unsureText,
+      noAnswer: true,
     });
   });
 
-  it("reads malformed JSON and odd bodies as malformed responses", async () => {
+  it("reads malformed JSON and odd bodies as unknown", async () => {
     for (const body of [null, "nope", 42, [], { code: "OK" }, { code: "OK", result: { outcome: "???" } }]) {
       const { send } = sendResponding({ ok: true, status: 200, body });
       const outcome = await requestAttemptAcceptance(input, send);
       expect(outcome).toEqual({
         ok: false,
-        kind: "malformed-response",
+        kind: "unknown",
         reason: "The acceptance answer was unreadable.",
       });
     }
+  });
+
+  const unreadableText = "The acceptance answer was unreadable.";
+  const answeredText = (status: number) =>
+    `The API answered ${status}; the action may have been carried out.`;
+  const notAnswered = (status: number) => `The API answered ${status} for the acceptance request.`;
+
+  const rows: ReadonlyArray<{ name: string; status: number | null; body?: unknown; error?: string; sent?: false; kind: string; reason: string }> = [
+    { name: "no stored session", status: null, error: "no web session", sent: false, kind: "http-error", reason: "no web session" },
+    { name: "unsent 503", status: 503, body: { error: "not configured", sent: false }, kind: "http-error", reason: "not configured" },
+    { name: "no status", status: null, error: "request failed", kind: "unknown", reason: unsureText },
+    { name: "browser abort", status: null, error: "signal is aborted without reason", kind: "timeout", reason: timeLimitReason(5_000) },
+    { name: "429 without a code", status: 429, body: { error: "slow down" }, kind: "http-error", reason: "slow down" },
+    { name: "200 other code, accepted outcome", status: 200, body: { code: "CONFLICT", result: { outcome: "accepted", candidateHeadSha: "abc123", receiptId: "r" } }, kind: "unknown", reason: unreadableText },
+    { name: "result unknown on 409", status: 409, body: { code: "CONFLICT", result: { outcome: "unknown", reason: "no store" } }, kind: "unknown", reason: "no store" },
+    { name: "result unknown on 200", status: 200, body: { code: "OK", result: { outcome: "unknown", reason: "unsure" } }, kind: "unknown", reason: "unsure" },
+    { name: "result refused on 200", status: 200, body: { code: "OK", result: { outcome: "refused", reason: "not now" } }, kind: "http-error", reason: "not now" },
+    { name: "result refused on 500", status: 500, body: { code: "OK", result: { outcome: "refused", reason: "not now" } }, kind: "http-error", reason: "not now" },
+    { name: "200 without a body", status: 200, body: null, kind: "unknown", reason: unreadableText },
+    { name: "200 unreadable", status: 200, body: { error: "bad answer" }, kind: "unknown", reason: "bad answer" },
+    { name: "200 BUSY", status: 200, body: { code: "BUSY" }, kind: "unknown", reason: unreadableText },
+    { name: "429", status: 429, body: { code: "BUSY", result: { reason: "full" } }, kind: "http-error", reason: "full" },
+    { name: "500 BUSY", status: 500, body: { code: "BUSY", result: { reason: "full" } }, kind: "http-error", reason: "full" },
+    { name: "500 success body", status: 500, body: { code: "OK", result: { outcome: "accepted" } }, kind: "unknown", reason: answeredText(500) },
+    { name: "501", status: 501, body: {}, kind: "http-error", reason: notAnswered(501) },
+    { name: "500 NOT_IMPLEMENTED", status: 500, body: { code: "NOT_IMPLEMENTED" }, kind: "http-error", reason: notAnswered(500) },
+    { name: "401", status: 401, body: { error: "no" }, kind: "http-error", reason: "no" },
+    { name: "409", status: 409, body: { code: "CONFLICT" }, kind: "http-error", reason: notAnswered(409) },
+    { name: "500 bare", status: 500, body: null, error: "the write proxy answered 500", kind: "unknown", reason: "the write proxy answered 500" },
+    { name: "502 with a reason", status: 502, body: { error: "request failed" }, kind: "unknown", reason: "request failed" },
+    { name: "503 bare", status: 503, body: {}, kind: "unknown", reason: answeredText(503) },
+  ];
+
+  it.each(rows)("classifies $name", async ({ status, body, error, sent, kind, reason }) => {
+    const ok = status !== null && status >= 200 && status < 300;
+    const { send } = sendResponding(
+      ok
+        ? { ok: true, status, body }
+        : { ok: false, status, body, error: error ?? "refused", ...(sent === false ? { sent } : {}) },
+    );
+    const outcome = await requestAttemptAcceptance(input, send);
+    expect(outcome).toMatchObject({ ok: false, kind, reason });
+  });
+});
+
+afterEach(() => vi.useRealTimers());
+
+const HEAD = "Stop started from this tab";
+const LONG_REST =
+  "This page waits up to 150 seconds. You can open other pages of this app; the answer is shown here when you return. A reload or a closed tab loses the answer, not the action.";
+
+describe("running line", () => {
+  it("describes the dimmed buttons by what they wait for", () => {
+    expect(WAITING_REASON).toBe("Other actions on this attempt wait until the answer arrives.");
+  });
+
+  it("writes seconds below a minute, then minutes and seconds", () => {
+    const texts = [-5, 0, 999, 59_999, 60_000, 7_200_000].map(elapsedText);
+    expect(texts).toEqual(["0 s", "0 s", "0 s", "59 s", "1 min 0 s", "120 min 0 s"]);
+  });
+
+  it("takes the elapsed time from the clock, so a jump of two hours shows at once", () => {
+    expect(runningLine("Stop", 1_000, 7_204_000, 10_000)).toBe(`${HEAD} 120 min 3 s ago. Waiting for the answer.`);
+  });
+
+  it("says no answer yet after 10 s only for a limit longer than that", () => {
+    expect(runningLine("Stop", 0, 9_999, 150_000)).toBe(`${HEAD} 9 s ago. Waiting for the answer.`);
+    expect(runningLine("Stop", 0, 10_000, 150_000)).toBe(`${HEAD} 10 s ago, no answer yet. ${LONG_REST}`);
+    for (const limit of [5_000, 10_000]) {
+      expect(runningLine("Stop", 0, 60_000, limit)).not.toContain("no answer yet");
+      expect(isSlow(0, 60_000, limit)).toBe(false);
+    }
+  });
+});
+
+function fakePage() {
+  const page = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  const show = (state: "visible" | "hidden") => {
+    page.visibilityState = state;
+    page.dispatchEvent(new Event("visibilitychange"));
+  };
+  return { page: page as unknown as Document, show };
+}
+
+describe("ticking", () => {
+  it("ticks each second while visible, not while hidden, and leaves no timer behind", () => {
+    vi.useFakeTimers();
+    const { page, show } = fakePage();
+    const tick = vi.fn();
+    const stop = startTicking(tick, page);
+    vi.advanceTimersByTime(2_000);
+    expect(tick).toHaveBeenCalledTimes(3);
+    show("hidden");
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(60_000);
+    expect(tick).toHaveBeenCalledTimes(3);
+    show("visible");
+    show("visible");
+    expect(tick).toHaveBeenCalledTimes(5);
+    expect(vi.getTimerCount()).toBe(1);
+    stop();
+    expect(vi.getTimerCount()).toBe(0);
+    show("visible");
+    expect(tick).toHaveBeenCalledTimes(5);
+  });
+});
+
+describe("second click of a double click", () => {
+  const mouse = (type: string, detail: number) =>
+    Object.assign(new Event(type, { cancelable: true }), { detail });
+  /** Sends the events and says which were kept from the page. */
+  function send(target: EventTarget, events: readonly [string, number][]) {
+    return events.map(([type, detail]) => {
+      const event = mouse(type, detail);
+      target.dispatchEvent(event);
+      return event.defaultPrevented;
+    });
+  }
+
+  it("keeps every repeated mousedown and click from the page until the time is up", () => {
+    vi.useFakeTimers();
+    const target = new EventTarget();
+    ignoreSecondClick(target);
+    const click = mouse("click", 2);
+    const stopped = vi.spyOn(click, "stopPropagation");
+    expect(send(target, [["mousedown", 2]])).toEqual([true]);
+    target.dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(true);
+    expect(stopped).toHaveBeenCalledTimes(1);
+    expect(send(target, [["mousedown", 3], ["click", 3], ["mousedown", 4], ["click", 4]])).toEqual([true, true, true, true]);
+    vi.advanceTimersByTime(1_000);
+    expect(send(target, [["mousedown", 5], ["click", 5]])).toEqual([false, false]);
+  });
+
+  it("is gone after a separate click or in time, when no second click comes", () => {
+    vi.useFakeTimers();
+    const target = new EventTarget();
+    ignoreSecondClick(target);
+    const later: [string, number][] = [["mousedown", 1], ["click", 1], ["mousedown", 2], ["click", 2]];
+    expect(send(target, later)).toEqual([false, false, false, false]);
+    ignoreSecondClick(target);
+    vi.advanceTimersByTime(1_000);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(send(target, [["mousedown", 2], ["click", 2]])).toEqual([false, false]);
+  });
+});
+
+describe("the limit of an acceptance", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("is the one its text names", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("sessionStorage", { getItem: () => "web-session", removeItem: () => {} });
+    vi.stubGlobal("fetch", (_input: unknown, init: RequestInit) =>
+      new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(new Error("aborted")))));
+    let settled: unknown = null;
+    const input = { attemptId: "a1", candidateHeadSha: "abc123", reviewerModel: "m" };
+    void requestAttemptAcceptance(input).then((outcome) => (settled = outcome));
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(settled).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toMatchObject({ kind: "timeout", reason: timeLimitReason(5_000), noAnswer: true });
   });
 });

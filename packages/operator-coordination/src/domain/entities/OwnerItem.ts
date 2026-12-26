@@ -118,6 +118,60 @@ function isForbiddenControlCodePoint(codePoint: number): boolean {
   );
 }
 
+/**
+ * The direction marks and the byte order mark. A new item may not carry one in
+ * its text; a stored item that does is still read and kept as it is.
+ */
+const TEXT_MARK_PATTERN = /[\u061c\u200e\u200f\ufeff]/u;
+const UNSHOWN_TEXT = '(text not shown)';
+
+function hasTextMark(value: unknown): boolean {
+  return typeof value === 'string' && TEXT_MARK_PATTERN.test(value);
+}
+
+/**
+ * A stored text as it is shown: without its marks. When nothing is left to
+ * show, or what is left is secret-shaped, a fixed text stands in for it.
+ */
+function readableText(text: string): string {
+  if (!hasTextMark(text)) {
+    return text;
+  }
+  const stripped = text.replace(new RegExp(TEXT_MARK_PATTERN, 'gu'), '');
+  return stripped.trim() === '' || isSecretShaped(stripped) ? UNSHOWN_TEXT : stripped;
+}
+
+/** The text fields of a record or of its optional fields, the absent ones included. */
+function itemTexts(subject: unknown, optional: OwnerItemOptionalFields): readonly unknown[] {
+  return [subject, optional.finding, optional.recommendation, ...(optional.options ?? [])];
+}
+
+/**
+ * The record as it is returned or listed, every text field without its marks.
+ * For output only: the stored record keeps its texts as they are. A record
+ * with no mark is returned as it is.
+ */
+export function shownOwnerItem(record: OwnerItemRecord): OwnerItemRecord {
+  if (!itemTexts(record.subject, record).some(hasTextMark)) {
+    return record;
+  }
+  const { subject, finding, options, recommendation } = record;
+  return {
+    ...record,
+    subject: subject === null ? null : readableText(subject),
+    ...(finding === undefined ? {} : { finding: readableText(finding) }),
+    ...(options === undefined ? {} : { options: options.map(readableText) }),
+    ...(recommendation === undefined ? {} : { recommendation: readableText(recommendation) }),
+  };
+}
+
+/** The refusal of a new item whose text carries a mark, or null. It never echoes the text. */
+export function newTextMarkError(record: OwnerItemRecord): string | null {
+  return itemTexts(record.subject, record).some(hasTextMark)
+    ? 'OwnerItem text must not carry a direction mark or a byte order mark'
+    : null;
+}
+
 function idFieldError(field: string, value: unknown): string | null {
   if (typeof value !== 'string') {
     return `OwnerItem ${field} must be a non-empty id of at most 256 bytes`;
@@ -284,7 +338,7 @@ function repositoryError(repository: string): string | null {
   return null;
 }
 
-function timestampErrorValue(value: string): string | null {
+export function timestampErrorValue(value: string): string | null {
   if (typeof value !== 'string') {
     return 'invalid';
   }
@@ -856,6 +910,19 @@ export function isOwnerItemGating(record: OwnerItemRecord): boolean {
   return record.blocks.some((block) => block.kind === 'lane' || block.kind === 'work-order');
 }
 
+/**
+ * When a closed or withdrawn record left the open list; null for an open one.
+ * A record that `OwnerItem.create` accepts always carries this time.
+ */
+export function ownerItemLeftAtIso(record: OwnerItemRecord): string | null {
+  if (record.state === 'open') return null;
+  if (record.state === 'withdrawn') return record.withdrawal?.atIso ?? null;
+  const resolution = record.resolution;
+  if (resolution === null) return null;
+  if ('observedAtIso' in resolution) return resolution.observedAtIso;
+  return 'answeredAtIso' in resolution ? resolution.answeredAtIso : resolution.atIso;
+}
+
 /** The `lane` and `work-order` blocks of a gating item (input order); empty for a non-gating or non-open item. */
 export function ownerItemGatedBlocks(record: OwnerItemRecord): readonly OwnerItemBlockRecord[] {
   if (!isOwnerItemGating(record)) {
@@ -1031,11 +1098,25 @@ export class OwnerItem {
   }
 
   /**
-   * Builds and validates a new item from its open fields and the injected
-   * clock. Never throws. The optional fields are passed on as they are;
-   * `create` validates them.
+   * A new item from its open fields, as `draft` builds it, refused when a text
+   * carries a direction mark or a byte order mark. Never throws.
    */
   static open(input: unknown, nowIso: string): OwnerItemResult {
+    const drafted = OwnerItem.draft(input, nowIso);
+    if (!drafted.success) {
+      return drafted;
+    }
+    const markError = newTextMarkError(drafted.value.record);
+    return markError === null ? drafted : fail(markError);
+  }
+
+  /**
+   * Builds and validates a new item from its open fields and the injected
+   * clock, without the mark check: for finding the item already recorded under
+   * the same keys. Never throws. The optional fields are passed on as they are;
+   * `create` validates them.
+   */
+  static draft(input: unknown, nowIso: string): OwnerItemResult {
     let parsed: Record<string, unknown> | null;
     try {
       parsed = readPlainObjectWithOptional(input, OPEN_KEYS, OPEN_ALLOWED_KEYS, {

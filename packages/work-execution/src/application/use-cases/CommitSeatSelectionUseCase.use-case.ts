@@ -25,6 +25,7 @@ import {
   selectReviewSeat,
   seatPlanNamesCatalogueSeats,
   selectSeat,
+  lookupSeatUnavailability,
   type SameModelFamily,
 } from '../../domain/seat-selection.js';
 import { SeatPlan, type SeatPlanSeat } from '../../domain/value-objects/SeatPlan.vo.js';
@@ -95,6 +96,7 @@ export interface CommitSeatSelectionDependencies {
   readonly runId?: GatherSeatSelectionDependencies['runId'];
   readonly seatCostClasses?: GatherSeatSelectionDependencies['seatCostClasses'];
   readonly profileRead?: GatherSeatSelectionDependencies['profileRead'];
+  readonly spendBudget?: GatherSeatSelectionDependencies['spendBudget'];
 }
 
 const MAX_CAS_RETRIES = 16;
@@ -155,7 +157,7 @@ function availableCountOf(input: {
     if (
       input.facts.ineligibleSeatIds.includes(seat.id) ||
       input.facts.unhealthySeatIds.includes(seat.id) ||
-      input.facts.unavailable.has(seat.id)
+      lookupSeatUnavailability(input.facts.unavailable, seat) !== undefined
     ) {
       continue;
     }
@@ -273,6 +275,8 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
     // before the CAS: a plan the catalogue cannot answer consumes no ticket.
     const gatherRole: SeatPlanRole = role === 'pre-merge' ? 'review' : (role as SeatPlanRole);
     const gatherKind = kind ?? (role === 'pre-merge' ? 'pre-merge' : undefined);
+    // Read before the gather, so that the request plan's seats are checked too.
+    const requested = request.seatPlan !== undefined ? SeatPlan.create(request.seatPlan) : undefined;
     const gathered = await gatherSeatSelectionFacts(
       {
         seatCatalog: deps.seatCatalog,
@@ -290,6 +294,7 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
         ...(deps.runId !== undefined ? { runId: deps.runId } : {}),
         ...(deps.seatCostClasses !== undefined ? { seatCostClasses: deps.seatCostClasses } : {}),
         ...(deps.profileRead !== undefined ? { profileRead: deps.profileRead } : {}),
+        ...(deps.spendBudget !== undefined ? { spendBudget: deps.spendBudget } : {}),
         seatsPolicy: policy,
       },
       {
@@ -298,6 +303,7 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
         ...(gatherKind !== undefined ? { kind: gatherKind } : {}),
         ...(request.workOrderId !== undefined ? { workOrderId: request.workOrderId } : {}),
         nowIso: deps.nowIso(),
+        ...(requested?.value !== undefined ? { requestSeats: requested.value.getSeats(gatherRole) } : {}),
       },
     );
     if (gathered.outcome === 'refused') {
@@ -317,15 +323,14 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
     // catalogue plan: the frozen manifest carries the request plan, so the
     // commit must select from that same plan or the committed seat could be
     // absent from it. An invalid override is a refusal, never a fallback.
-    if (request.seatPlan !== undefined) {
-      const planCreated = SeatPlan.create(request.seatPlan);
-      if (!planCreated.success || planCreated.value === undefined) {
+    if (requested !== undefined) {
+      if (!requested.success || requested.value === undefined) {
         return refused('no-seat-plan', 'request seat plan is invalid');
       }
-      facts = { ...facts, plan: planCreated.value };
+      facts = { ...facts, plan: requested.value };
       // CB17: a request plan cannot name a seat of its own: every implementer seat must be the
       // catalogue's seat (same id, tool and model), so its cost class is the catalogue's.
-      if (!seatPlanNamesCatalogueSeats(planCreated.value, facts.catalog)) {
+      if (!seatPlanNamesCatalogueSeats(requested.value, facts.catalog)) {
         return refused('no-seat-plan', 'request seat plan names a seat that is not in the catalogue');
       }
     }

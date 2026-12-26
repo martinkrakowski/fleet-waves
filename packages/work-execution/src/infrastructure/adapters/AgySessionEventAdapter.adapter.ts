@@ -1,8 +1,8 @@
 /**
  * AgySessionEventAdapter implements LaneSessionEventPort for agy attempts: it
- * reads the four texts of the lane's run directory on the recorded host through
- * `CommandExecutorPort` (explicit argv, never a shell) and maps them with
- * `mapAgyRunFiles`. The directory is the one `bin/agy-run` writes:
+ * reads the four texts of the lane's run directory on the recorded host with one
+ * fixed script through `CommandExecutorPort` (explicit argv, never a shell) and
+ * maps them with `mapAgyRunFiles`. The directory is the one `bin/agy-run` writes:
  * `<state home>/agy-run/runs/<sha256 of the physical worktree path>`. Symlinks
  * are refused, every read is capped on the host, and every failure path is a
  * typed `unavailable` result; the adapter never throws.
@@ -12,11 +12,10 @@
  * runs only its lock is read: the other files are still being written, and
  * event numbers must not move under a reader's cursor.
  *
- * Cost per read: a fixed number of host commands (at most 20) and at most
- * 256 KiB of output from each.
+ * Cost per read: one host command under one time limit, and output bounded by
+ * the file limits.
  */
 
-import { createHash } from 'node:crypto';
 import { types } from 'node:util';
 
 import { snapshotPlainData, type PlainDataLimits } from '@fleet/shared';
@@ -36,15 +35,17 @@ import {
   type LaneSessionEventSource,
 } from '../../domain/value-objects/LaneSessionEvent.vo.js';
 import { mapAgyRunFiles, type AgyRunEventFiles } from './AgyRunEventMapper.helper.js';
+import {
+  AGY_RUN_FILES_OUTPUT_BYTES,
+  AGY_RUN_FILES_SCRIPT,
+  decodeAgyRunFiles,
+  ERR_TAIL_BYTES,
+} from './AgyRunFiles.helper.js';
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_EVENTS = 500;
 const MAX_MAX_EVENTS = 2000;
 const MAX_PATH_LENGTH = 4096;
-/** The mapper's own byte limits; a longer text is refused by the mapper. */
-const FILE_LIMITS = Object.freeze({ lock: 64 * 1024, out: 256 * 1024, last: 64 * 1024 });
-/** `err` is read as its tail, long enough for the mapper to report the dropped head. */
-const ERR_TAIL_BYTES = 256 * 1024;
 /** Recorded run times have whole seconds, on a clock that may not be the attempt's. */
 const START_SLACK_MS = 2000;
 const END_SLACK_MS = 1000;
@@ -69,9 +70,13 @@ export interface AgySessionEventAdapterOptions {
   readonly liveTailContent?: 'summaries' | 'full';
   /** Absolute state directory on the lane host; asked from the host when omitted. */
   readonly stateHome?: string;
-  /** Wall-clock budget of each host command; defaults to 20 000 ms. */
+  /** Wall-clock budget of the host command; defaults to 20 000 ms. */
   readonly timeoutMs?: number;
-  /** Lowers the read bound of `lock`, `out` and `last`; a longer file is refused. */
+  /**
+   * Lowers the read bounds of `lock`, `out` and `last` (64 KiB, 256 KiB and 64 KiB). A longer `lock` or `out`
+   * is refused; of a longer `last` the whole lines at its end are used, and it is refused when none is left.
+   * The `err` tail is not affected.
+   */
   readonly maxReadBytes?: number;
   /** The bounded page size; defaults to 500 and is clamped into 1..2000. */
   readonly maxEvents?: number;
@@ -115,6 +120,11 @@ function isAbsolutePath(value: unknown): value is string {
   );
 }
 
+/** True with no `.` or `..` segment and no double slash. */
+function isNormalised(path: string): boolean {
+  return !path.includes('//') && !path.split('/').some((part) => part === '.' || part === '..');
+}
+
 function positiveInteger(value: unknown, fallback: number): number {
   const effective = value ?? fallback;
   if (typeof effective !== 'number' || !Number.isSafeInteger(effective) || effective < 1) refuse('malformed');
@@ -149,7 +159,7 @@ function resolveOptions(options: AgySessionEventAdapterOptions): ResolvedOptions
     const stateHome = ownData(options, 'stateHome') ?? null;
     const now = ownData(options, 'now') ?? (() => new Date());
     if (typeof executorForAttempt !== 'function' || typeof now !== 'function') return null;
-    if (stateHome !== null && !isAbsolutePath(stateHome)) return null;
+    if (stateHome !== null && !(isAbsolutePath(stateHome) && isNormalised(stateHome))) return null;
     return Object.freeze({
       executorForAttempt: executorForAttempt as ResolvedOptions['executorForAttempt'],
       liveTailContent: policyOf(ownData(options, 'liveTailContent')),
@@ -206,96 +216,22 @@ function agyWorktreeOf(attempt: AttemptRecord): string {
   return lane.worktreePath;
 }
 
-interface HostAnswer {
-  readonly exitCode: number;
-  readonly stdout: string;
-}
-
-type Host = (argv: readonly string[], maxBytes?: number) => Promise<HostAnswer>;
-
-/** One host command; anything but exit 0 or 1 with text output refuses. */
-function hostOf(executor: CommandExecutorPort, timeoutMs: number): Host {
-  return async (argv, maxBytes = MAX_PATH_LENGTH) => {
-    const result = await executor.run(argv, { timeoutMs, maxBufferBytes: maxBytes + MAX_PATH_LENGTH });
-    if (result.errorCode === 'timeout') refuse('timeout');
-    const { exitCode, stdout } = result;
-    if ((exitCode !== 0 && exitCode !== 1) || typeof stdout !== 'string') refuse('executor error');
-    return { exitCode, stdout };
-  };
-}
-
-async function holds(host: Host, flag: '-L' | '-d' | '-f' | '-e', path: string): Promise<boolean> {
-  return (await host(['test', flag, path])).exitCode === 0;
-}
-
-/** The single path a command printed, or a refusal. */
-function printedPath(answer: HostAnswer): string {
-  const path = answer.stdout.replace(/\n$/, '');
-  if (answer.exitCode !== 0 || !isAbsolutePath(path)) refuse('executor error');
-  return path;
-}
-
-/** `${XDG_STATE_HOME:-$HOME/.local/state}` as the lane host reports it. */
-async function hostStateHome(host: Host): Promise<string> {
-  const configured = await host(['printenv', 'XDG_STATE_HOME']);
-  if (configured.exitCode === 0 && configured.stdout.replace(/\n$/, '') !== '') return printedPath(configured);
-  return `${printedPath(await host(['printenv', 'HOME']))}/.local/state`;
-}
-
-async function runDirectoryOf(host: Host, stateHome: string | null, worktree: string): Promise<string> {
-  const physical = printedPath(await host(['realpath', '--', worktree]));
-  let directory = (stateHome ?? (await hostStateHome(host))).replace(/\/+$/, '');
-  if (await holds(host, '-L', directory)) refuse('symlinked run directory');
-  for (const part of ['agy-run', 'runs', createHash('sha256').update(physical).digest('hex')]) {
-    directory = `${directory}/${part}`;
-    if (await holds(host, '-L', directory)) refuse('symlinked run directory');
-  }
-  if (!(await holds(host, '-d', directory))) refuse('missing run directory');
-  return directory;
-}
-
-/** The capped text of one regular file, or null when nothing exists at the path. */
-async function readRunFile(host: Host, path: string, tool: 'head' | 'tail', bytes: number): Promise<string | null> {
-  if (await holds(host, '-L', path)) refuse('symlinked run file');
-  if (!(await holds(host, '-f', path))) {
-    if (await holds(host, '-e', path)) refuse('irregular run file');
-    return null;
-  }
-  const answer = await host([tool, '-c', String(bytes), '--', path], bytes * 3);
-  if (answer.exitCode !== 0) refuse('executor error');
-  return answer.stdout;
-}
-
-/** A file read with `head`, one byte past its bound so that a longer text is seen. */
-async function readBounded(
-  host: Host,
-  directory: string,
-  name: keyof typeof FILE_LIMITS,
-  maxReadBytes: number,
-): Promise<string | null> {
-  const bound = Math.min(FILE_LIMITS[name], maxReadBytes);
-  const text = await readRunFile(host, `${directory}/${name}`, 'head', bound + 1);
-  if (text !== null && Buffer.byteLength(text, 'utf8') > bound) refuse(`oversized-${name}`);
-  return text;
-}
-
-/**
- * The texts of one run. `lock` exists only while a lane runs, and then nothing
- * else is read. `out` and `err` are created at dispatch, so their absence
- * refuses. A run that starts during the read is refused.
- */
-async function readRunFiles(host: Host, directory: string, maxReadBytes: number): Promise<AgyRunEventFiles> {
-  const lock = await readBounded(host, directory, 'lock', maxReadBytes);
-  if (lock !== null) return { lock, out: null, err: null, last: null };
-  const last = await readBounded(host, directory, 'last', maxReadBytes);
-  const out = await readBounded(host, directory, 'out', maxReadBytes);
-  const err = await readRunFile(host, `${directory}/err`, 'tail', ERR_TAIL_BYTES);
-  const restarted = await holds(host, '-e', `${directory}/lock`);
-  if (restarted || (await readBounded(host, directory, 'last', maxReadBytes)) !== last) {
-    refuse('run changed during read');
-  }
-  if (out === null || err === null) refuse('missing run file');
-  return { lock, out, err, last };
+/** The texts of one run, read by one host command. */
+async function readRunFiles(
+  executor: CommandExecutorPort,
+  worktree: string,
+  options: ResolvedOptions,
+): Promise<AgyRunEventFiles> {
+  const argv = ['python3', '-I', '-c', AGY_RUN_FILES_SCRIPT, worktree, options.stateHome ?? ''];
+  const result = await executor.run(argv, {
+    timeoutMs: options.timeoutMs,
+    maxBufferBytes: AGY_RUN_FILES_OUTPUT_BYTES,
+  });
+  if (result.errorCode === 'timeout') refuse('timeout');
+  if (result.exitCode !== 0 || typeof result.stdout !== 'string') refuse('executor error');
+  const decoded = decodeAgyRunFiles(result.stdout, options.maxReadBytes);
+  if (!decoded.ok) refuse(decoded.reason);
+  return decoded.files;
 }
 
 /** When the run whose files these are started, or NaN when they do not say. */
@@ -349,6 +285,15 @@ function gapAfter(source: LaneSessionEventSource, afterSeq: number, missing: num
   return gap.event;
 }
 
+/** The clock's time; an invalid date is refused. */
+function instantOf(now: () => Date): string {
+  try {
+    return now().toISOString();
+  } catch {
+    refuse('malformed');
+  }
+}
+
 /** The events after the cursor, bounded; what cannot be delivered becomes one gap. */
 function pageOf(
   events: readonly LaneSessionEvent[],
@@ -396,11 +341,12 @@ export class AgySessionEventAdapter implements LaneSessionEventPort {
     const worktree = agyWorktreeOf(parsed.attempt);
     const executor = options.executorForAttempt(parsed.attempt);
     if (executor === null) refuse('no executor');
-    const host = hostOf(executor, options.timeoutMs);
-    const directory = await runDirectoryOf(host, options.stateHome, worktree);
-    const files = await readRunFiles(host, directory, options.maxReadBytes);
+    const at = instantOf(options.now);
+    const source: LaneSessionEventSource = { attemptId: parsed.attemptId, kind: 'runner' };
+    // The event schema refuses an attempt id outside its limits, before any host command.
+    gapAfter(source, 0, 1, at);
+    const files = await readRunFiles(executor, worktree, options);
     if (!ownsRun(parsed.attempt, files)) refuse('run of another attempt');
-    const at = options.now().toISOString();
     const mapped = mapAgyRunFiles({
       attemptId: parsed.attemptId,
       files,
@@ -408,6 +354,6 @@ export class AgySessionEventAdapter implements LaneSessionEventPort {
       observedAtIso: at,
     });
     if (mapped.outcome !== 'mapped') refuse(mapped.reason);
-    return pageOf(mapped.events, { attemptId: parsed.attemptId, kind: 'runner' }, parsed, at);
+    return pageOf(mapped.events, source, parsed, at);
   }
 }

@@ -5,6 +5,7 @@ export {
   findSecretShapeLines,
   namedSecretPatterns,
   LANE_DIFF_SECRET_PATTERNS,
+  normaliseForScreen,
 } from './secret-patterns.js';
 
 export type { NamedSecretPattern } from './secret-patterns.js';
@@ -115,4 +116,20 @@ export type {
   Validated,
 } from './codec.js';
 
+export { decodeJsonDocument, DEFAULT_MAX_JSON_BYTES } from './decoded-json-read.js';
+export type {
+  DecodedJsonResult,
+  DecodedJsonRefusalReason,
+  DecodeJsonDocumentOptions,
+} from './decoded-json-read.js';
+
 export { repositoryKey, sameRepository } from './repository-alias.js';
+
+export {
+  matchesWildcard,
+  wildcardMatcher,
+  foldWildcardCase,
+  wildcardWorkWithinLimit,
+  WILDCARD_WORK_LIMIT,
+} from './wildcard-match.js';
+export type { WildcardOptions } from './wildcard-match.js';

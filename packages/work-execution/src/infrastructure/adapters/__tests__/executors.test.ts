@@ -1,6 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
+import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { readFile, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 import { SshExecutor, posixQuote, sshArgvFor } from '../SshExecutor.adapter.js';
@@ -84,6 +87,149 @@ describe('LocalExecutor', () => {
     );
     expect(result.error).toContain('maxBufferBytes');
     expect(result.exitCode).toBeNull();
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('commandEnded after a timeout', () => {
+  it('is true for a local sleep that timed out and left no group member', async () => {
+    const result = await new LocalExecutor().run(['/bin/sleep', '30'], { timeoutMs: 400 });
+    expect(result.errorCode).toBe('timeout');
+    expect(result.commandEnded).toBe(true);
+  });
+
+  it('is unset when only the direct child may be signalled', async () => {
+    const result = await new LocalExecutor().run(['/bin/sleep', '30'], {
+      timeoutMs: 400,
+      killProcessTree: false,
+    });
+    expect(result.errorCode).toBe('timeout');
+    expect(result.commandEnded).toBeUndefined();
+  });
+
+  it('is true after escalating to SIGKILL when a group member ignores SIGTERM', async () => {
+    // The member ignores SIGTERM and holds none of the pipes, so only the
+    // escalation ends it.
+    const result = await new LocalExecutor().run(
+      ['/bin/sh', '-c', "trap '' TERM; sleep 30 >/dev/null 2>&1 & echo $!; trap - TERM; wait"],
+      { timeoutMs: 500 },
+    );
+    const memberPid = Number(result.stdout.trim());
+    expect(memberPid).toBeGreaterThan(1);
+    let gone = false;
+    try {
+      await vi.waitFor(() => expect(() => process.kill(memberPid, 0)).toThrow('ESRCH'), {
+        timeout: 5000,
+      });
+      gone = true;
+      expect(result.errorCode).toBe('timeout');
+      expect(result.signal).toBe('SIGKILL');
+      expect(result.commandEnded).toBe(true);
+    } finally {
+      if (!gone) {
+        try {
+          process.kill(memberPid, 'SIGKILL');
+        } catch {
+          // ESRCH: it ended on its own.
+        }
+      }
+    }
+  });
+
+  it('is unset for a clean run', async () => {
+    const result = await new LocalExecutor().run(['/bin/echo', 'done']);
+    expect(result.exitCode).toBe(0);
+    expect(result.commandEnded).toBeUndefined();
+  });
+
+  it('is unset for a spawn error', async () => {
+    const result = await new LocalExecutor().run(['/definitely/not/a/binary']);
+    expect(result.errorCode).toBe('spawn-error');
+    expect(result.commandEnded).toBeUndefined();
+  });
+
+  it('is unset for a timed-out ssh run whose local client has ended', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'fake-ssh-'));
+    try {
+      await writeFile(join(dir, 'ssh'), '#!/bin/sh\nexec /bin/sleep 30\n');
+      await chmod(join(dir, 'ssh'), 0o755);
+      vi.stubEnv('PATH', dir);
+      const result = await new SshExecutor({ host: 'lanehost' }).run(['true'], { timeoutMs: 400 });
+      expect(result.errorCode).toBe('timeout');
+      expect(result.commandEnded).toBeUndefined();
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  /**
+   * Times out a mocked child and scripts what the group probe reports. A child
+   * that does not reach `close` is settled by the drain deadline.
+   */
+  async function timeOutMockedChild(
+    probeCode: string | undefined,
+    reaches: 'close' | 'exit' | 'nothing',
+  ) {
+    vi.resetModules();
+    const child = Object.assign(new EventEmitter(), {
+      pid: 42_431,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      stdin: { write: () => true, end: () => {}, on: () => undefined },
+      stdout: Object.assign(new EventEmitter(), { destroy: () => {} }),
+      stderr: Object.assign(new EventEmitter(), { destroy: () => {} }),
+      kill: vi.fn(),
+    });
+    vi.doMock('node:child_process', () => ({ spawn: () => child }));
+    const kill = vi.spyOn(process, 'kill').mockImplementation((_pid, signal) => {
+      if (signal === 0 && probeCode !== undefined) {
+        throw Object.assign(new Error(probeCode), { code: probeCode });
+      }
+      if (signal !== 0 && reaches !== 'nothing') {
+        child.signalCode = 'SIGTERM';
+        setImmediate(() => child.emit(reaches, null, 'SIGTERM'));
+      }
+      return true;
+    });
+    try {
+      const { runSpawnOutcome: freshRun } = await import('../spawn-run.js');
+      return await freshRun('command', [], { timeoutMs: 20 });
+    } finally {
+      kill.mockRestore();
+      vi.doUnmock('node:child_process');
+      vi.resetModules();
+    }
+  }
+
+  it('is true when the probe reports that the group does not exist', async () => {
+    const outcome = await timeOutMockedChild('ESRCH', 'close');
+    expect(outcome.commandEnded).toBe(true);
+  });
+
+  it('is unset while a member of the group is still alive at settle', async () => {
+    const outcome = await timeOutMockedChild(undefined, 'close');
+    expect(outcome.errorCode).toBe('timeout');
+    expect(outcome.signal).toBe('SIGKILL');
+    expect(outcome.commandEnded).toBeUndefined();
+  });
+
+  it('is unset when the probe is refused with EPERM', async () => {
+    const outcome = await timeOutMockedChild('EPERM', 'close');
+    expect(outcome.errorCode).toBe('timeout');
+    expect(outcome.commandEnded).toBeUndefined();
+  });
+
+  it('is unset when the child has exited but its stdio stays open', async () => {
+    const outcome = await timeOutMockedChild('ESRCH', 'exit');
+    expect(outcome.errorCode).toBe('timeout');
+    expect(outcome.error).not.toContain('had not exited');
+    expect(outcome.commandEnded).toBeUndefined();
+  });
+
+  it('is unset when the drain deadline settles a child that has not exited', async () => {
+    const outcome = await timeOutMockedChild('ESRCH', 'nothing');
+    expect(outcome.error).toContain('had not exited');
+    expect(outcome.commandEnded).toBeUndefined();
   });
 });
 
@@ -366,10 +512,8 @@ describe('WorkspaceAdapter with a fake executor', () => {
 });
 
 describe('AttemptArtifactAdapter with a fake executor', () => {
-  it('places a frozen brief through mkdir and stdin tee, byte-identical', async () => {
-    const { executor, calls } = fakeExecutor((call) =>
-      call.argv[0] === 'tee' ? { exitCode: 0 } : {},
-    );    const adapter = new AttemptArtifactAdapter({ executor: executor });
+  it('places a frozen brief through one stdin write for each file, byte-identical', async () => {
+    const { executor, calls } = fakeExecutor(() => ({}));    const adapter = new AttemptArtifactAdapter({ executor: executor });
     const result = await adapter.placeFrozenBrief({
       attemptId: 'att-1',
       worktreePath: '/wt',
@@ -377,15 +521,13 @@ describe('AttemptArtifactAdapter with a fake executor', () => {
       manifestJson: '{"k":1}',
     });
     expect(result.outcome).toBe('placed');
-    const mkdir = calls.find((call) => call.argv[0] === 'mkdir');
-    expect(mkdir?.argv).toEqual(['mkdir', '-p', '/wt/.lane']);
-    const teeCalls = calls.filter((call) => call.argv[0] === 'tee');
-    expect(teeCalls.map((call) => call.argv[1])).toEqual([
-      '/wt/.lane/brief.md',
-      '/wt/.lane/brief-manifest.json',
+    const writes = calls.filter((call) => call.options?.input !== undefined);
+    expect(writes.map((call) => call.argv.slice(4, 6))).toEqual([
+      ['/wt', 'brief.md'],
+      ['/wt', 'brief-manifest.json'],
     ]);
-    expect(teeCalls[0].options?.input).toBe('# Brief with \'quotes\' and $vars');
-    expect(teeCalls[1].options?.input).toBe('{"k":1}');
+    expect(writes[0].options?.input).toBe('# Brief with \'quotes\' and $vars');
+    expect(writes[1].options?.input).toBe('{"k":1}');
   });
 
   it('refuses a brief whose target paths are not gitignored', async () => {
@@ -1010,10 +1152,8 @@ describe('explicit per-command budgets through the adapters', () => {
     expect(calls[0].options?.timeoutMs).toBe(60_000);
   });
 
-  it('AttemptArtifactAdapter gives tee 120s and every other command 60s', async () => {
-    const { executor, calls } = fakeExecutor((call) =>
-      call.argv[0] === 'tee' ? { exitCode: 0 } : {},
-    );
+  it('AttemptArtifactAdapter gives brief writes 120s and every other command 60s', async () => {
+    const { executor, calls } = fakeExecutor(() => ({}));
     const adapter = new AttemptArtifactAdapter({ executor: executor });
     const result = await adapter.placeFrozenBrief({
       attemptId: 'att-1',
@@ -1022,24 +1162,24 @@ describe('explicit per-command budgets through the adapters', () => {
       manifestJson: '{}',
     });
     expect(result.outcome).toBe('placed');
-    const teeCalls = calls.filter((call) => call.argv[0] === 'tee');
-    expect(teeCalls).toHaveLength(2);
-    for (const call of teeCalls) {
+    const writes = calls.filter((call) => call.options?.input !== undefined);
+    expect(writes).toHaveLength(2);
+    for (const call of writes) {
       expect(call.options?.timeoutMs).toBe(120_000);
     }
-    const otherCalls = calls.filter((call) => call.argv[0] !== 'tee');
-    expect(otherCalls.length).toBeGreaterThanOrEqual(3); // 2x check-ignore + mkdir
+    const otherCalls = calls.filter((call) => call.options?.input === undefined);
+    expect(otherCalls).toHaveLength(3); // folder check + 2x check-ignore
     for (const call of otherCalls) {
       expect(call.options?.timeoutMs).toBe(60_000);
     }
   });
 
-  it('AttemptArtifactAdapter gives cat reads a 60s budget', async () => {
+  it('AttemptArtifactAdapter gives brief reads a 60s budget', async () => {
     const { executor, calls } = fakeExecutor(() => ({ stdout: '{}' }));
     const adapter = new AttemptArtifactAdapter({ executor: executor });
     await adapter.readBriefManifest('/wt');
     expect(calls).toHaveLength(1);
-    expect(calls[0].argv[0]).toBe('cat');
+    expect(calls[0].argv.at(-1)).toBe('/wt/.lane/brief-manifest.json');
     expect(calls[0].options?.timeoutMs).toBe(60_000);
   });
 });
@@ -1076,10 +1216,12 @@ describe('a hung command through an adapter is killed at its budget', () => {
     }
   });
 
-  it('AttemptArtifactAdapter: a hung tee dies at the 120s budget and the brief is refused, never placed', async () => {
+  it('AttemptArtifactAdapter: a hung brief write dies at the 120s budget and the brief is refused, never placed', async () => {
     let nextPid = 43_000;
     const hung = hungChild(42_429);
-    const spawnMock = vi.fn((file: string) => (file === 'tee' ? hung : quickChild(nextPid++)));
+    const spawnMock = vi.fn((_file: string, args: readonly string[]) =>
+      args.includes('brief.md') ? hung : quickChild(nextPid++),
+    );
     vi.doMock('node:child_process', () => ({ spawn: spawnMock }));
     vi.useFakeTimers();
     try {
@@ -1362,32 +1504,68 @@ describe('bounded settlement of killed runs (spawn-run)', () => {
   };
 
   it('settles at the timeout when a new-session grandchild holds the pipes open', async () => {
-    const started = Date.now();
-    let grandchild: number | undefined;
+    // Each process prints its pid; the grandchild prints its own only once it
+    // runs in its new session. The timeout is faked, so it cannot fire before
+    // both lines have arrived.
+    const script = "echo $$; setsid sh -c 'echo $$; exec sleep 20' & exec sleep 30";
+    let child: ChildProcess | undefined;
+    let pids: number[] = [];
+    vi.resetModules();
+    vi.doMock('node:child_process', async () => {
+      const actual = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+      return {
+        ...actual,
+        spawn: (file: string, args: string[], options: SpawnOptions) => {
+          child = actual.spawn(file, args, options);
+          return child;
+        },
+      };
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      const result = await runSpawnOutcome(
-        '/bin/sh',
-        ['-c', 'echo $$; setsid sleep 20 & echo $!; exec sleep 30'],
-        { timeoutMs: 300 },
-      );
-      const [first, second] = result.stdout.trim().split('\n').map(Number);
-      grandchild = second;
+      const { runSpawnOutcome: run } = await import('../spawn-run.js');
+      let done = false;
+      const pending = run('/bin/sh', ['-c', script], { timeoutMs: 300 }).then((outcome) => {
+        done = true;
+        return outcome;
+      });
+      const spawned = child!;
+      const exited = new Promise((resolve) => spawned.once('exit', resolve));
+      await new Promise<void>((resolve) => {
+        let seen = '';
+        spawned.stdout!.on('data', (chunk) => {
+          seen += String(chunk);
+          const lines = seen.split('\n').slice(0, -1);
+          if (lines.length < 2) return;
+          pids = lines.map(Number);
+          resolve();
+        });
+      });
+
+      await vi.advanceTimersByTimeAsync(300);
+      await exited;
+      await vi.advanceTimersByTimeAsync(499);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(done).toBe(true);
+
+      const result = await pending;
+      const [first, second] = pids;
       expect(result.errorCode).toBe('timeout');
       expect(result.exitCode).toBeNull();
-      expect(Date.now() - started).toBeLessThan(4000);
-      for (let waited = 0; waited < 2000 && isAlive(first); waited += 50) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      expect(isAlive(first)).toBe(false);
-      expect(isAlive(second)).toBe(true);
+      expect(result.stdout).toBe(`${String(first)}\n${String(second)}\n`);
+      expect(isAlive(first!)).toBe(false);
+      expect(isAlive(second!)).toBe(true);
     } finally {
-      if (grandchild !== undefined && Number.isFinite(grandchild)) {
-        try {
-          process.kill(grandchild, 'SIGKILL');
-        } catch {
-          // Already gone.
-        }
+      vi.useRealTimers();
+      vi.doUnmock('node:child_process');
+      vi.resetModules();
+      // The group of the direct child if it is still running, then the grandchild.
+      if (child?.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+        process.kill(-child.pid, 'SIGKILL');
       }
+      const grandchild = pids[1];
+      if (grandchild !== undefined && isAlive(grandchild)) process.kill(grandchild, 'SIGKILL');
     }
   }, 10_000);
 
@@ -1465,7 +1643,7 @@ describe('bounded settlement of killed runs (spawn-run)', () => {
       return pending;
     });
     expect(value.errorCode).toBe('timeout');
-    expect(value.signal).toBe('SIGTERM');
+    expect(value.signal).toBe('SIGKILL');
     expect(value.error).toContain('; the child had not exited');
     expect(child.kill).toHaveBeenCalledWith('SIGKILL');
     expect(child.stdout.destroy).toHaveBeenCalled();

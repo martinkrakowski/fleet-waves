@@ -3,7 +3,7 @@
  * root inputs; called by the CLI composition root.
  */
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
 import { newUlid } from '../ulid.js';
@@ -33,6 +33,7 @@ import {
   ListConductorPassesUseCase,
   LocalExecutor,
   LabelLaneRunParkUseCase,
+  LaneStreamTailAdapter,
   ListLaneRunsUseCase,
   ListStalledRunsUseCase,
   StallAttentionAdapter,
@@ -56,6 +57,9 @@ import {
   ReviewRequestAdapter,
   WorkspaceAdapter,
   WorkOrderRepositoryAdapter,
+  WatchLaneRunUseCase,
+  parseWatchLaneRunRequest,
+  type WatchLaneRunPort,
   sha256HexDigest,
   isCalendarDateTime,
   snapshotPlainDataRecord,
@@ -75,6 +79,7 @@ import {
   type RunnerForAttemptPort,
   withStopAuthorityEvents,
   parkCausesOf,
+  worktreeHostNameOf,
 } from '@fleet/work-execution';
 import type { CoordinationRequestRepositoryAdapter } from '@fleet/operator-coordination';
 
@@ -255,6 +260,27 @@ export function resolveGraceReapConfig(
     ...(rawDir !== undefined ? { bundleDir: rawDir } : {}),
     ...(protectedRoots.length > 0 ? { protectedRoots } : {}),
   };
+}
+
+/**
+ * The read-only lane stream view over `<stateDir>/watch-logs`. Without a state directory there is no stream
+ * to read, so a valid request is `unavailable`, never an empty `ok`.
+ */
+function composeWatchLaneRun(stateDir: string | undefined): WatchLaneRunPort {
+  if (stateDir === undefined || stateDir.trim() === '') {
+    return {
+      watchLaneRun: async (request) => {
+        const parsed = parseWatchLaneRunRequest(request, types.isProxy);
+        return parsed.ok
+          ? { outcome: 'unavailable', exitCode: 1, reason: 'unreadable' }
+          : { outcome: 'refused', exitCode: 1, reasonCode: parsed.reason };
+      },
+    };
+  }
+  return new WatchLaneRunUseCase({
+    streamTail: new LaneStreamTailAdapter({ rootDir: resolve(stateDir, 'watch-logs') }),
+    isProxy: types.isProxy,
+  });
 }
 
 export function composeConductor(input: ComposeConductorInput) {
@@ -567,6 +593,7 @@ export function composeConductor(input: ComposeConductorInput) {
       executionJournal,
       workOrderRepo: workOrderRepository,
     }),
+    watchLaneRun: composeWatchLaneRun(stateDir),
     // PT1a (SN3): `conductor status --stalled`, over the same stores and threshold as the pass.
     listStalledRuns: new ListStalledRunsUseCase({
       runRepo: laneRunRepository,
@@ -689,6 +716,8 @@ export function composeConductor(input: ComposeConductorInput) {
       workspace,
       // The recorded-host resolver confirms the alias and runner port against the installation.
       recordedHostFor: (hostName) => recordedHostRecord(installation, hostName),
+      worktreeHostOf: (hostName) =>
+        worktreeHostNameOf(installation?.schemaVersion === 2 ? installation.hosts : undefined, hostName),
     }),
     // EX-4: the operator-opt-in orphan-session reap, built beside the worktree
     // reap from the execution stores it scans and the per-host runner resolver.
@@ -718,6 +747,8 @@ export function composeConductor(input: ComposeConductorInput) {
     // KW4b': the zombie reaper pass. The merged-worktree removal is opt-in
     // behind `policy.conductor.reaper.repairs['merged-worktree']` (D-R6).
     reapZombies: new ReapZombiesUseCase({
+      worktreeHostOf: (hostName) =>
+        worktreeHostNameOf(installation?.schemaVersion === 2 ? installation.hosts : undefined, hostName),
       attemptRepo: attemptRepository,
       executionJournal,
       runJournal: laneRunJournal,
@@ -928,44 +959,78 @@ async function authorizeUnsealedRemovalWithScope(
   return result;
 }
 
-/** The synced question list, or the `unknown` reason it could not be read. */
+/** The ids one approval candidate is looked up and authorized by. */
+interface ApprovedQuestion {
+  readonly questionId: string;
+  readonly linkedRequestId: string;
+}
+
+/** The synced approval candidates, or the `unknown` reason they could not be read. */
 type SyncedOwnerQuestions =
-  | { readonly ok: true; readonly questions: readonly unknown[] }
+  | { readonly ok: true; readonly questions: readonly ApprovedQuestion[] }
   | {
       readonly ok: false;
       readonly reason: 'owner-question-sync-failed' | 'owner-question-list-too-large';
     };
 
 /**
- * Sync the one-way owner questions and return the listed questions; `ok:
- * false` when the listing is not a bounded array (the caller answers
- * `unknown` with the same reason).
+ * Sync the one-way owner questions and return the approval candidates among
+ * the answered ones; `ok: false` when the listing is not an array or either
+ * bound is passed (the caller answers `unknown` with the same reason).
  */
 async function syncOwnerQuestions(
   coordination: UnsealedRemovalAuthorizerDeps['coordination'],
 ): Promise<SyncedOwnerQuestions> {
   await coordination.syncOneWayOwnerQuestions.syncOneWayOwnerQuestions();
-  const listed = await coordination.listOwnerQuestions.listOwnerQuestions();
+  const listed = await coordination.listOwnerQuestions.listOwnerQuestions({ state: 'answered' });
   const questions: unknown = isRecordObject(listed) ? listed['questions'] : undefined;
   if (!Array.isArray(questions)) {
     return { ok: false, reason: 'owner-question-sync-failed' };
   }
-  if (questions.length > MAX_OWNER_QUESTIONS_SCAN) {
+  const approved = readApprovedQuestions(questions);
+  if (approved === null) {
     return { ok: false, reason: 'owner-question-list-too-large' };
   }
-  return { ok: true, questions };
+  return { ok: true, questions: approved };
+}
+
+/**
+ * The approval candidates in list order, each record read once; null when the
+ * list or the candidates pass their bound. The list length is checked before
+ * any element is read. A hole or a malformed record is skipped; a throwing
+ * element accessor throws, so the whole scan is unknown.
+ */
+function readApprovedQuestions(listed: readonly unknown[]): readonly ApprovedQuestion[] | null {
+  const total = listed.length;
+  if (total > MAX_OWNER_QUESTIONS_LIST) {
+    return null;
+  }
+  const approved: ApprovedQuestion[] = [];
+  for (let index = 0; index < total; index += 1) {
+    if (!Object.hasOwn(listed, index)) {
+      continue;
+    }
+    const question = readApprovedOneWayQuestion(listed[index]);
+    if (question === null) {
+      continue;
+    }
+    if (approved.length === MAX_OWNER_QUESTIONS_SCAN) {
+      return null;
+    }
+    approved.push(question);
+  }
+  return approved;
 }
 
 /** One matched question/request pairing the removal is authorized against. */
 interface SelectedOwnerQuestion {
-  readonly question: { readonly questionId: string; readonly linkedRequestId: string };
+  readonly question: ApprovedQuestion;
   readonly coordReq: CoordinationRequestSnapshot;
 }
 
 /**
- * The answered one-way owner questions whose linked coordination request is
- * bound to this exact removal scope (project, action scope, head, no policy
- * grant). A sparse array's hole is skipped, never read as a question.
+ * The approval candidates whose linked coordination request is bound to this
+ * exact removal scope (project, action scope, head, no policy grant).
  *
  * Yields lazily, in question order: each lookup happens only when the
  * consumer asks for the next candidate, so a rejection from a later
@@ -973,18 +1038,11 @@ interface SelectedOwnerQuestion {
  * qualifying match is used (the pre-refactor short-circuit behaviour).
  */
 async function* selectOwnerQuestions(
-  questions: readonly unknown[],
+  questions: readonly ApprovedQuestion[],
   scope: UnsealedRemovalScope,
   coordinationRequestRepository: CoordinationRequestRepositoryAdapter,
 ): AsyncGenerator<SelectedOwnerQuestion> {
-  for (let index = 0; index < questions.length; index += 1) {
-    if (!Object.hasOwn(questions, index)) {
-      continue;
-    }
-    const question = readApprovedOneWayQuestion(questions[index]);
-    if (question === null) {
-      continue;
-    }
+  for (const question of questions) {
     const coordReq = await coordinationRequestRepository.findRequestById(question.linkedRequestId);
     if (
       coordReq === null ||
@@ -1112,8 +1170,11 @@ async function freshConsume(
   };
 }
 
-/** The largest owner-question list one approval scan reads; more is unknown. */
+/** The most approval candidates one scan looks up; more is unknown. */
 const MAX_OWNER_QUESTIONS_SCAN = 4_096;
+
+/** The longest answered-question list one scan reads; more is unknown. */
+const MAX_OWNER_QUESTIONS_LIST = 100_000;
 
 function isRecordObject(value: unknown): value is Record<string, unknown> {
   return snapshotPlainDataRecordOrNull(value) !== null;

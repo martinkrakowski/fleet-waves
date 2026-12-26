@@ -10,7 +10,8 @@ import {
   v1FamilyWarnings,
   underlyingModelFamily,
 } from '../policy.js';
-import { loadInstallation } from '../load.js';
+import { checkInstallationModel, loadInstallation } from '../load.js';
+import { parseInstallation } from '../parse.js';
 
 function seat(overrides: Partial<SeatModel> & { id: string }): SeatModel {
   return {
@@ -283,6 +284,88 @@ describe('validateSeatPolicy', () => {
         'policy.forbiddenRoutes[0]: seat "blocked" matches the forbidden route',
       ),
     );
+  });
+
+  it('matches a forbidden route in any case', () => {
+    const errors = validateSeatPolicy(
+      installation({
+        seats: [seat({ id: 'impl', model: 'Provider-A/Model-A' })],
+        chains: { implementer: [{ seatId: 'impl' }] },
+        policy: { forbiddenRoutes: [{ tool: 'opencode', modelPattern: 'provider-a/model-?' }] },
+      }),
+    );
+    expect(errors).toContainEqual(expect.stringContaining('seat "impl" matches the forbidden route'));
+  });
+
+  it('checks many routes with many stars against many seats quickly, also after the parser', () => {
+    const seats = Array.from({ length: 20 }, (_, index) =>
+      seat({ id: `impl-${index}`, model: `provider-a/${'a'.repeat(100)}` }),
+    );
+    const chains = { implementer: seats.map(({ id }) => ({ seatId: id })) };
+    const policy = {
+      forbiddenRoutes: Array.from({ length: 30 }, () => ({ tool: 'opencode', modelPattern: `${'*a'.repeat(60)}b` })),
+    };
+    const started = performance.now();
+    expect(validateSeatPolicy(installation({ seats, chains, policy }))).toEqual([]);
+    const capabilities = {
+      networkEgressRestricted: true,
+      cpuAndMemoryLimited: true,
+      processTreeTermination: true,
+      filesystemScope: 'scoped-worktree',
+    };
+    const host = {
+      transport: 'local',
+      worktreeRoot: '/srv/fleet/worktrees',
+      roles: ['orchestrator', 'lane-runner'],
+      runner: { kind: 'opencode', port: 46000, capabilities, maxLanes: 2 },
+    };
+    const parsed = parseInstallation({
+      schemaVersion: 2,
+      hosts: { 'lane-host': host },
+      tools: ['opencode'],
+      seats,
+      chains,
+      policy,
+      shelf: { provider: 'local' },
+      forge: { mode: 'github', owner: 'example-owner', repo: 'example-repo' },
+      verification: { procedures: { gate: { command: 'yarn', args: ['test'] } } },
+    });
+    expect(parsed).toMatchObject({ ok: true });
+    if (parsed.ok) expect(checkInstallationModel(parsed.installation).errors).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(4_000);
+  });
+
+  const TOO_MUCH = 'policy.forbiddenRoutes: too many or too long patterns to check';
+
+  function routeErrors(patterns: readonly string[], models: readonly string[]): string[] {
+    const seats = models.map((model, index) => seat({ id: `impl-${index}`, model }));
+    return validateSeatPolicy(
+      installation({
+        seats,
+        chains: { implementer: seats.map(({ id }) => ({ seatId: id })) },
+        policy: { forbiddenRoutes: patterns.map((modelPattern) => ({ tool: 'opencode', modelPattern })) },
+      }),
+    );
+  }
+
+  it('matches up to the work limit, and one unit past it refuses the file instead of passing a seat', () => {
+    // Lengths count one more each: 10,000 times 20,000 is the limit itself.
+    const pattern = `*${'a'.repeat(9_998)}`;
+    const atLimit = `p/${'a'.repeat(19_997)}`;
+    expect(routeErrors([pattern], [atLimit])).toEqual([expect.stringContaining('matches the forbidden route')]);
+    expect(routeErrors([pattern], [`${atLimit}a`])).toEqual([TOO_MUCH]);
+    // A forbidden seat behind much other work is refused too, never skipped.
+    expect(routeErrors(['b'.repeat(30_000), 'provider-a/*'], ['provider-a/model-a', 'x'.repeat(10_000)])).toEqual([
+      TOO_MUCH,
+    ]);
+  });
+
+  it('refuses many routes against many seats, and one long pair, without matching them', () => {
+    const started = performance.now();
+    const slow = `*${'a'.repeat(49)}b`;
+    expect(routeErrors(Array(1_000).fill(slow), Array(700).fill(`p/${'a'.repeat(108)}`))).toEqual([TOO_MUCH]);
+    expect(routeErrors([`*${'a'.repeat(20_000)}b`], [`p/${'a'.repeat(40_000)}`])).toEqual([TOO_MUCH]);
+    expect(performance.now() - started).toBeLessThan(4_000);
   });
 
   it('does not refuse seats of another tool or a non-matching model', () => {

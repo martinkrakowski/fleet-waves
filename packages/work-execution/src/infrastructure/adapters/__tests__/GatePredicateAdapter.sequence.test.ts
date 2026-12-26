@@ -78,6 +78,24 @@ describe('GatePredicateAdapter gate sequence', { timeout: 30_000 }, () => {
   const log = (): string[] => (existsSync(join(base, 'log')) ? readFileSync(join(base, 'log'), 'utf8').trim().split('\n') : []);
   /** A command that writes its name when it starts, then runs `script`. */
   const step = (name: string, script = 'true'): string[] => ['sh', '-c', `echo ${name} >> "${base}/log"; ${script}`];
+  /** A shell command that holds until `gateFile` appears, bounded so no orphan survives a failed test. */
+  const barrier = (gateFile: string): string =>
+    `i=0; while [ ! -f "${gateFile}" ]; do [ "$i" -lt 200 ] || exit 1; sleep 0.05; i=$((i + 1)); done`;
+  /** Poll a condition up to a bounded deadline, then assert it holds. */
+  const pollUntil = async (ready: () => boolean): Promise<void> => {
+    for (let i = 0; i < 200 && !ready(); i += 1) await sleep(50);
+    expect(ready()).toBe(true);
+  };
+  const waitForFile = (file: string): Promise<void> => pollUntil(() => existsSync(file));
+  const waitForExit = (pid: number): Promise<void> =>
+    pollUntil(() => {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    });
   const pidOf = async (role: string): Promise<number> => {
     for (let i = 0; i < 100 && !existsSync(join(dirOf(role), 'pid')); i += 1) await sleep(50);
     return Number(readFileSync(join(dirOf(role), 'pid'), 'utf8'));
@@ -182,13 +200,18 @@ describe('GatePredicateAdapter gate sequence', { timeout: 30_000 }, () => {
   });
 
   it('answers a running sequence with one status read and names the command it is at', async () => {
-    const commands = [step('a'), step('b', 'sleep 3'), step('c')];
-    await pass(commands);
-    await pidOf('c1');
-    host.calls.length = 0;
-    const result = await pass(commands);
-    expect(result.outcome === 'pending' && result.jobs.map((job) => job.jobRef.slice(25))).toEqual(['c900', 'c1']);
-    expect(host.calls).toEqual(['fleet-gate-status']);
+    const gateFile = join(base, 'release-b');
+    const commands = [step('a'), step('b', barrier(gateFile)), step('c')];
+    try {
+      await pass(commands);
+      await pidOf('c1');
+      host.calls.length = 0;
+      const result = await pass(commands);
+      expect(result.outcome === 'pending' && result.jobs.map((job) => job.jobRef.slice(25))).toEqual(['c900', 'c1']);
+      expect(host.calls).toEqual(['fleet-gate-status']);
+    } finally {
+      writeFileSync(gateFile, '');
+    }
     expect(await sequenceEnds()).toMatch(/^done \d+ 3$/);
   });
 
@@ -207,15 +230,20 @@ describe('GatePredicateAdapter gate sequence', { timeout: 30_000 }, () => {
   });
 
   it('finishes the list one by one when the supervisor dies under a running command', async () => {
-    const commands = [step('a', 'sleep 3'), step('b'), step('c')];
-    await pass(commands);
-    await pidOf('c0');
-    process.kill(await pidOf('c900'), 'SIGKILL');
-    later();
-    host.calls.length = 0;
-    const waiting = await pass(commands);
-    expect(waiting.outcome === 'pending' && waiting.jobs.map((job) => job.jobRef.slice(25))).toEqual(['c0']);
-    expect(host.calls).toEqual(['fleet-gate-status']);
+    const gateFile = join(base, 'release-a');
+    const commands = [step('a', barrier(gateFile)), step('b'), step('c')];
+    try {
+      await pass(commands);
+      await pidOf('c0');
+      process.kill(await pidOf('c900'), 'SIGKILL');
+      later();
+      host.calls.length = 0;
+      const waiting = await pass(commands);
+      expect(waiting.outcome === 'pending' && waiting.jobs.map((job) => job.jobRef.slice(25))).toEqual(['c0']);
+      expect(host.calls).toEqual(['fleet-gate-status']);
+    } finally {
+      writeFileSync(gateFile, '');
+    }
     expect(await settle(commands)).toEqual([['pass', 0], ['pass', 0], ['pass', 0]]);
     expect(log()).toEqual(['a', 'b', 'c']);
   });
@@ -291,11 +319,19 @@ describe('GatePredicateAdapter gate sequence', { timeout: 30_000 }, () => {
   });
 
   it('refuses a result the command wrote itself', async () => {
-    const forged = `(sleep 1; echo "0 1 ${'0'.repeat(64)}" > "${root}/${KEY_HASH}-c0/exit") & exit 3`;
+    // The forged write lands only after the sequence has ended, so the wrapper's
+    // authenticated exit cannot overwrite it; the test releases it after reading
+    // the end marker, and the sentinel marks the write as done.
+    const release = join(base, 'release-forged');
+    const sentinel = join(base, 'forged');
+    const forged =
+      `(${barrier(release)}; ` +
+      `echo "0 1 ${'0'.repeat(64)}" > "${dirOf('c0')}/exit"; : > "${sentinel}") & exit 3`;
     const commands = [step('a', forged), step('b')];
     await pass(commands);
     await sequenceEnds();
-    await sleep(1500);
+    writeFileSync(release, '');
+    await waitForFile(sentinel);
     later();
     expect(await settle(commands)).toEqual([['unknown', null], ['skipped', null]]);
     expect(log()).toEqual(['a']);
@@ -344,9 +380,14 @@ describe('GatePredicateAdapter gate sequence', { timeout: 30_000 }, () => {
   });
 
   it('ends the whole sequence of a stopped worktree and leaves another one running', async () => {
-    const commands = [step('a', 'sleep 20'), step('b')];
+    // The stop signals one process at a time, in no useful order. A command that TERM ends can be reached before its
+    // wrapper, which then records exit 143; one that ignores TERM leaves no record in any order, and needs the KILL.
+    // The trap is set before the name is written, so it holds when the stop begins.
+    const command = ['sh', '-c', `trap '' TERM; echo $$ > "${base}/command-pid"; echo a >> "${base}/log"; sleep 20`];
+    const commands = [command, step('b')];
     await pass(commands);
     await started('a');
+    const commandPid = Number(readFileSync(join(base, 'command-pid'), 'utf8'));
     const other = makeWorktree('worktree2');
     const bystander = execFileSync('sh', ['-c', `cd "${other}" && { sleep 20 >/dev/null 2>&1 & echo $!; }`], { encoding: 'utf8' }).trim();
     const supervisor = await pidOf('c900');
@@ -354,7 +395,7 @@ describe('GatePredicateAdapter gate sequence', { timeout: 30_000 }, () => {
     expect(() => process.kill(supervisor, 0)).toThrow();
     expect(() => process.kill(Number(bystander), 0)).not.toThrow();
     process.kill(Number(bystander), 'SIGKILL');
-    await sleep(500);
+    await waitForExit(commandPid);
     expect(log()).toEqual(['a']);
     later();
     expect(await settle(commands)).toEqual([['unknown', null], ['skipped', null]]);

@@ -2,7 +2,8 @@
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { DispatchAttemptResult } from '../../ports/in/DispatchAttemptPort.in-port.js';
 import { AttemptRevisionConflictError } from '../../ports/out/AttemptRepositoryPort.out-port.js';
-import { parseSeatTool, type AttemptRecord, type AttemptSeatOverrideRecord, type AttemptSeatSelectionRecord } from '../../../domain/execution-records.js';
+import type { PreserveWorktreeEditsResult } from '../../ports/out/WorkspacePort.out-port.js';
+import { parseSeatTool, type AttemptRecord, type AttemptRunnerRecord, type AttemptSeatOverrideRecord, type AttemptSeatSelectionRecord } from '../../../domain/execution-records.js';
 import {
   DEFAULT_DISPATCH_STAGGER_MS,
   dispatchEndpointFactsOf,
@@ -24,6 +25,7 @@ import { SeatBarUnreadableError } from '../free-seat-eligibility.js';
 import { appendConduct, appendRunIntent, appendRunResult, ceilingPark, performPark, recordProviderRefusal, refusedResult, saveOrRefuse } from './step-context.js';
 import { manifestExpectedArtifacts, manifestPositiveInteger, manifestTimeLimitSeconds, classifyCollectManifestRead, frozenManifestUnreadableRetryOf, FROZEN_MANIFEST_UNREADABLE_DETAIL, readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { performFixPrepare } from './review-fix.js';
+import { takeEditsOut } from './take-edits-out.js';
 import { parkSpentOneWayKey } from './merge.js';
 import { isDirtyWorktreeDetail, lastDispatchLeftDirtyWorktree, lastStopLeftTimedOutSeat } from './dirty-handover.js';
 import { fixSeatExpressible } from '../../../domain/fix-seat-expressibility.js';
@@ -359,36 +361,15 @@ export function fixSeatForDispatch(
 }
 
 /**
- * R7b2a: the escalation round (the run's journal holds the escalation conduct) dispatches ONLY on
- * the configured escalation seat, and only as a fresh session. A seat that is not the configured one
- * (or not the one the escalation decision recorded), an attempt that carries no fix seat, or a
- * non-null `sessionId` is refused with the fixed details `seat-not-in-plan` / `seat-not-expressible`;
- * `dispatchAttempt` is never called. Any other round passes through unchanged. O(1).
+ * A run journalled as escalated to a named seat (written by older builds) has no seat to run on:
+ * its fix attempt is refused with `seat-not-in-plan` and never dispatched. Any other round, or a
+ * seat already refused, passes through unchanged. O(1).
  */
-function escalationGuardedSeat(
-  ctx: AdvanceStepContext,
-  record: LaneRunRecord,
-  facts: LaneRunFacts,
-  latest: AttemptRecord,
-  fixSeat: FixSeatForDispatch,
-): FixSeatForDispatch {
+function escalationGuardedSeat(facts: LaneRunFacts, fixSeat: FixSeatForDispatch): FixSeatForDispatch {
   if (facts.seatEscalated !== true || fixSeat.kind === 'refused') {
     return fixSeat;
   }
-  const configured = typeof ctx.deps.escalationSeat === 'string' ? ctx.deps.escalationSeat.trim() : '';
-  const recorded = record.seatEscalation?.seat;
-  if (
-    fixSeat.kind !== 'seat' ||
-    configured === '' ||
-    fixSeat.seat.seatId !== configured ||
-    (recorded !== undefined && recorded !== configured)
-  ) {
-    return { kind: 'refused', detail: 'seat-not-in-plan' };
-  }
-  if (latest.sessionId !== null) {
-    return { kind: 'refused', detail: 'seat-not-expressible' };
-  }
-  return fixSeat;
+  return { kind: 'refused', detail: 'seat-not-in-plan' };
 }
 
 function isWorktreePathValid(worktreePath: unknown): worktreePath is string {
@@ -424,7 +405,7 @@ export function worktreeRecoveryPatchInputsValid(worktreePath: unknown, attemptI
 /**
  * GB3: true when the execution journal holds a durable recovery intent for the
  * attempt that its completing entry does not close. An incomplete recovery must
- * never cancel-and-advance: the side effects (preserve, reset, cancel) may be
+ * never cancel-and-advance: the side effects (preserve, take-out, cancel) may be
  * unfinished, so the run parks instead.
  */
 async function hasIncompleteWorktreeRecovery(ctx: AdvanceStepContext, attemptId: string): Promise<boolean> {
@@ -447,13 +428,49 @@ async function hasIncompleteWorktreeRecovery(ctx: AdvanceStepContext, attemptId:
   return sawIntent && !sawCompleted;
 }
 
+/** The first recovery found nothing to save: no patch exists for this attempt. */
+const NOTHING_TO_TAKE_OUT_DETAIL = 'preserved uncommitted edits: nothing to take out';
+
+/**
+ * True only for a recovery recorded as having nothing to save, when the
+ * preserve answers so again (no patch file, no change against HEAD) and the
+ * index holds no staged difference. Reads only.
+ */
+async function hadNothingToTakeOut(
+  ctx: AdvanceStepContext,
+  attemptId: string,
+  preserved: PreserveWorktreeEditsResult,
+  worktree: { readonly worktreePath: string; readonly recordedHost: AttemptRunnerRecord },
+): Promise<boolean> {
+  if (preserved.outcome !== 'refused' || preserved.reason !== 'nothing-to-preserve') {
+    return false;
+  }
+  const entries = await ctx.deps.executionJournal.listJournalEntriesForAttempt(attemptId);
+  if (!entries.some((entry) => entry.action === 'dispatch' && entry.detail === NOTHING_TO_TAKE_OUT_DETAIL)) {
+    return false;
+  }
+  const difference = await ctx.deps.savedEdits?.readStagedDifference?.(worktree);
+  return difference?.outcome === 'none';
+}
+
+/** Every step taking the edits out needs; with one missing, recovery is not started. */
+function canTakeEditsOut(deps: AdvanceStepContext['deps']): boolean {
+  const { worktreeRecovery, savedEdits } = deps;
+  return (
+    worktreeRecovery?.preserveWorktreeEdits !== undefined &&
+    worktreeRecovery.verifySavedPatchExact !== undefined &&
+    savedEdits?.readStagedDifference !== undefined &&
+    savedEdits.revertSavedPatch !== undefined
+  );
+}
+
 function canAttemptWorktreeRecovery(
-  recovery: AdvanceStepContext['deps']['worktreeRecovery'],
+  deps: AdvanceStepContext['deps'],
   cancel: unknown,
   append: unknown,
   latest: AttemptRecord,
 ): boolean {
-  if (recovery?.preserveWorktreeEdits === undefined || recovery.resetWorktreeToHead === undefined || cancel === undefined || append === undefined) {
+  if (!canTakeEditsOut(deps) || cancel === undefined || append === undefined) {
     return false;
   }
   if (latest.state !== 'intent-recorded' || latest.worktreePath === null) {
@@ -463,13 +480,13 @@ function canAttemptWorktreeRecovery(
 }
 
 /**
- * GB3: preserve the refused attempt's uncommitted edits as a patch outside the
- * worktree, reset the worktree to its head, cancel the never-dispatched
+ * GB3: save the refused attempt's uncommitted edits as a patch outside the
+ * worktree, take exactly those edits out by applying it in reverse, cancel the never-dispatched
  * attempt, and journal the patch path. The durable recovery intent — including
  * the deterministic patch path — is journaled BEFORE any side effect, so the
  * patch path stays discoverable even when the process crashes mid-recovery; an
  * earlier intent without its completing entry means a crash left recovery
- * unfinished, and that run parks instead of re-running destructive steps. True
+ * unfinished, and that run parks instead of re-running those steps. True
  * only when every step succeeded; any failure keeps today's park.
  */
 async function recoverUncommittedWorktree(ctx: AdvanceStepContext,
@@ -477,20 +494,15 @@ async function recoverUncommittedWorktree(ctx: AdvanceStepContext,
   latest: AttemptRecord,
   request: AdvanceLaneRunRequest,
 ): Promise<boolean> {
-  const recovery = ctx.deps.worktreeRecovery;
-  const preserveWorktreeEdits = recovery?.preserveWorktreeEdits?.bind(recovery);
-  const resetWorktreeToHead = recovery?.resetWorktreeToHead?.bind(recovery);
   const cancel = ctx.deps.cancelPreparedAttempt;
   const append = ctx.deps.executionJournal.appendJournalEntry?.bind(ctx.deps.executionJournal);
-  if (!canAttemptWorktreeRecovery(recovery, cancel, append, latest)) {
+  if (!canAttemptWorktreeRecovery(ctx.deps, cancel, append, latest)) {
     return false;
   }
   const recordedHost = conductedRunnerOf(latest);
   if (
     recordedHost === null ||
     latest.worktreePath === null ||
-    preserveWorktreeEdits === undefined ||
-    resetWorktreeToHead === undefined ||
     cancel === undefined ||
     append === undefined
   ) {
@@ -519,20 +531,32 @@ async function recoverUncommittedWorktree(ctx: AdvanceStepContext,
       sessionId: null,
       detail: 'preserved uncommitted edits: ' + patchPath,
     });
-    const preserved = await preserveWorktreeEdits({ worktreePath: latest.worktreePath, patchPath, recordedHost });
-    if (preserved.outcome !== 'preserved') {
+    const taken = await takeEditsOut(ctx.deps, { worktreePath: latest.worktreePath, patchPath, recordedHost });
+    if (taken.kind !== 'out' && taken.kind !== 'nothing') {
       return false;
     }
-    const reset = await resetWorktreeToHead({ worktreePath: latest.worktreePath, recordedHost });
-    if (reset.outcome !== 'reset') {
-      return false;
+    let written = priorEntries.length + 1;
+    if (taken.kind === 'nothing') {
+      // Recorded before the cancel, so a crash after it still shows that no patch was expected.
+      written += 1;
+      await append({
+        id: latest.id + ':dispatch:' + String(written),
+        attemptId: latest.id,
+        workOrderId: record.workOrderId,
+        action: 'dispatch',
+        baseCommit: latest.baseCommit,
+        recordedAtIso: request.nowIso,
+        status: 'intent-recorded',
+        sessionId: null,
+        detail: NOTHING_TO_TAKE_OUT_DETAIL,
+      });
     }
     const cancelled = await cancel.cancelPreparedAttempt({ attemptId: latest.id, nowIso: request.nowIso });
     if (cancelled.outcome !== 'cancelled') {
       return false;
     }
     await append({
-      id: latest.id + ':dispatch:' + String(priorEntries.length + 2),
+      id: latest.id + ':dispatch:' + String(written + 1),
       attemptId: latest.id,
       workOrderId: record.workOrderId,
       action: 'dispatch',
@@ -549,11 +573,11 @@ async function recoverUncommittedWorktree(ctx: AdvanceStepContext,
 }
 
 function recoveryInputsValid(
-  recovery: AdvanceStepContext['deps']['worktreeRecovery'],
+  deps: AdvanceStepContext['deps'],
   latest: AttemptRecord,
   append: unknown,
 ): boolean {
-  if (recovery?.preserveWorktreeEdits === undefined || recovery.resetWorktreeToHead === undefined || append === undefined) {
+  if (!canTakeEditsOut(deps) || append === undefined) {
     return false;
   }
   if (latest.state !== 'cancelled' || latest.worktreePath === null) {
@@ -566,10 +590,12 @@ function recoveryInputsValid(
  * GB3: reconcile a crashed recovery whose attempt is already `cancelled` —
  * the crash landed after the cancel but before the recovery's completing
  * journal entry, so the intent is open while the next advance would otherwise
- * prepare the next seat over an unreconciled recovery. The preserve and reset
- * side effects may already have run, so the reconcile does not re-run them
+ * prepare the next seat over an unreconciled recovery. The preserve and
+ * take-out steps may already have run, so the reconcile does not re-run them
  * blindly: a `destination-exists` preserve proves the patch survived the
- * crash and the reset already ran, so the reconcile only closes the intent.
+ * crash and the edits were already taken out, so the reconcile only closes the
+ * intent. It also only closes it when the first recovery recorded that there
+ * was nothing to take out and the worktree still holds no change.
  */
 async function reconcileCancelledWorktreeRecovery(ctx: AdvanceStepContext,
   record: LaneRunRecord,
@@ -578,18 +604,15 @@ async function reconcileCancelledWorktreeRecovery(ctx: AdvanceStepContext,
 ): Promise<boolean> {
   const recovery = ctx.deps.worktreeRecovery;
   const preserveWorktreeEdits = recovery?.preserveWorktreeEdits?.bind(recovery);
-  const resetWorktreeToHead = recovery?.resetWorktreeToHead?.bind(recovery);
   const append = ctx.deps.executionJournal.appendJournalEntry?.bind(ctx.deps.executionJournal);
-  if (!recoveryInputsValid(recovery, latest, append)) {
+  if (!recoveryInputsValid(ctx.deps, latest, append)) {
     return false;
   }
   const recordedHost = conductedRunnerOf(latest);
   if (
     recordedHost === null ||
     latest.worktreePath === null ||
-    recovery === undefined ||
     preserveWorktreeEdits === undefined ||
-    resetWorktreeToHead === undefined ||
     append === undefined
   ) {
     return false;
@@ -599,16 +622,22 @@ async function reconcileCancelledWorktreeRecovery(ctx: AdvanceStepContext,
     const preserved = await preserveWorktreeEdits(
       { worktreePath: latest.worktreePath, patchPath, recordedHost },
     );
-    // A saved patch proves the first recovery reached its reset, because the
-    // cancel only follows a successful reset. Never reset again: anything in the
-    // worktree now is newer than that patch and is in no saved file.
+    // A saved patch proves the first recovery finished taking its edits out,
+    // because the cancel only follows that. Never take edits out again: anything
+    // in the worktree now is newer than that patch and is in no saved file.
     const savedEarlier = preserved.outcome === 'refused' && preserved.reason === 'destination-exists';
-    if (!savedEarlier) {
+    const worktree = { worktreePath: latest.worktreePath, recordedHost };
+    if (!savedEarlier && !(await hadNothingToTakeOut(ctx, latest.id, preserved, worktree))) {
       if (preserved.outcome !== 'preserved') {
         return false;
       }
-      const reset = await resetWorktreeToHead({ worktreePath: latest.worktreePath, recordedHost });
-      if (reset.outcome !== 'reset') {
+      const taken = await takeEditsOut(ctx.deps, {
+        worktreePath: latest.worktreePath,
+        patchPath,
+        recordedHost,
+        alreadyPreserved: true,
+      });
+      if (taken.kind !== 'out') {
         return false;
       }
     }
@@ -795,7 +824,7 @@ export async function performDispatch(ctx: AdvanceStepContext,
   // dispatches then (inputs are unreadable); the wait below applies to a fix attempt on any seat
   // tool, and the park after the budget is `dispatch-inputs-unreadable`, never `seat-not-expressible`.
   const fixSeat = escalationGuardedSeat(
-    ctx, record, facts, latest,
+    facts,
     classified.kind === 'manifest-unreadable' ? fixSeatPlanCheck(latest) : fixSeatForDispatch(latest, manifest, ctx.deps.isProxy),
   );
   // RSTPARK1a: a read that threw or returned null (an ssh exit 255 does) is
@@ -991,8 +1020,8 @@ async function dispatchPastEndpointGate(
   // reset or deleted. If the cancel does not land (unwired, refused or
   // throwing) the run parks at the bottom; such an attempt never reaches
   // `recoverUncommittedWorktree`. First-pass attempts keep today's GB3
-  // recovery exactly: preserve the edits as a patch outside the worktree, reset
-  // the worktree to its head, cancel the attempt, and journal the patch path.
+  // recovery: save the edits as a patch outside the worktree, take them out by
+  // applying it in reverse, cancel the attempt, and journal the patch path.
   // The spent refusal key is already recorded above. Success returns acted
   // without parking so the next advance prepares the next seat.
   const detail = dispatchRefusalDetail(dispatched.reason);
@@ -1416,7 +1445,7 @@ async function cancelNotStartedAttempt(
     }
     // GB3: an attempt with an incomplete worktree recovery (a durable recovery
     // intent without its completing journal entry) must not cancel-and-advance
-    // here: the preserve/reset/cancel side effects may be unfinished. Park, and
+    // here: the preserve/take-out/cancel side effects may be unfinished. Park, and
     // the run stays parked until recovery is durably complete or an owner acts.
     if (await hasIncompleteWorktreeRecovery(ctx, latest.id)) {
       return performPark(ctx, record, 'step-refused', 'dispatch', facts.state, request);

@@ -9,6 +9,7 @@ import {
   containsSecretShape,
   findSecretShapeLines,
   namedSecretPatterns,
+  normaliseForScreen,
 } from '../secret-patterns.js';
 
 // Each fake value is built from fragments so no pattern literal ever appears
@@ -176,5 +177,27 @@ describe('bounded pattern cost', () => {
       expect(legacy.regex.test(header), header).toBe(true);
       expect(containsSecretShape(header), header).toBe(true);
     }
+  });
+});
+
+describe('shared pattern lists', () => {
+  it('the shared pattern lists cannot be changed', () => {
+    const lists: readonly (readonly unknown[])[] = [SECRET_PATTERNS, SECRET_PATTERN_NAMES, namedSecretPatterns()];
+    for (const list of lists) {
+      const before = [...list];
+      expect(() => (list as unknown[]).push('extra')).toThrow(TypeError);
+      expect(() => (list as unknown[]).splice(0, 1)).toThrow(TypeError);
+      expect(list).toEqual(before);
+    }
+  });
+});
+
+describe('normaliseForScreen', () => {
+  it('folds every whitespace run to one space', () => {
+    const runs = ['\n', '\r\n', '\t', '\u00a0', '\u2028', '\u2029', ' \n\t '];
+    for (const run of runs) {
+      expect(normaliseForScreen(`a${run}b`), JSON.stringify(run)).toBe('a b');
+    }
+    expect(normaliseForScreen('plain text')).toBe('plain text');
   });
 });

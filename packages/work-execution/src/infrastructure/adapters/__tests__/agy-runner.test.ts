@@ -8,7 +8,11 @@ import type {
   CommandRunOptions,
   CommandRunResult,
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
-import type { StartRunnerSessionRequest, RunnerSessionRef } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
+import type {
+  AbortWorktreeRunRequest,
+  RunnerSessionRef,
+  StartRunnerSessionRequest,
+} from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import {
   AGY_MODEL_PATTERN,
@@ -283,6 +287,30 @@ describe('AgyRunnerAdapter argv (both modes)', () => {
       reason: "agy has no variant flag; the seat's variant 'high' cannot be honoured",
     });
     await expect(fs.access(path.join(lane.dir, 'args.log'))).rejects.toThrow();
+  });
+
+  it.each(['default', ' default '])('starts a seat whose variant is %j as one with no variant', async (variant) => {
+    const lane = await makeFakeLane();
+    const adapter = makeAdapter(lane);
+
+    const result = await adapter.startSession(makeStartRequest({ variant }));
+
+    expect(result).toMatchObject({ outcome: 'started', runner: { variant: null } });
+    const argv = await recordedArgv(lane);
+    expect(argv).not.toContain('--variant');
+    expect(argv.map((word) => word.trim())).not.toContain('default');
+  });
+
+  it("refuses the agent 'lane' before agy-run is invoked", async () => {
+    const lane = await makeFakeLane();
+
+    const result = await makeAdapter(lane).startSession(makeStartRequest({ agent: 'lane' }));
+
+    expect(result).toEqual({
+      outcome: 'refused',
+      reason: "agy has no agent flag; the seat's agent 'lane' cannot be honoured",
+    });
+    expect(await wasInvoked(lane)).toBe(false);
   });
 
   it('refuses a session with no model and a session whose isolation is unsatisfied', async () => {
@@ -749,6 +777,68 @@ describe('AgyRunnerAdapter failed runs', () => {
 });
 
 // ---------------------------------------------------------------------------
+// A guarded host: throwaway home, agy-run's own time limit, no detach
+// ---------------------------------------------------------------------------
+
+describe('AgyRunnerAdapter guarded argv and time limit', () => {
+  async function startRecorded(options: { guarded: boolean; timeLimitSeconds: number }) {
+    const calls: { argv: readonly string[]; timeoutMs: number | undefined }[] = [];
+    const adapter = new AgyRunnerAdapter({
+      executor: {
+        async run(argv: readonly string[], runOptions?: { timeoutMs?: number }) {
+          calls.push({ argv, timeoutMs: runOptions?.timeoutMs });
+          return { exitCode: 0, signal: null, stdout: '{"response":"done"}', stderr: '' };
+        },
+      },
+      agyRunBin: '/opt/agy-run',
+      transport: 'ssh',
+      sshAlias: 'lane-host',
+      ...(options.guarded
+        ? { guard: { check: () => Promise.resolve({ outcome: 'clean' as const }) } }
+        : {}),
+    });
+    const result = await adapter.startSession(
+      makeStartRequest({ timeLimitSeconds: options.timeLimitSeconds }),
+    );
+    expect(result.outcome).toBe('started');
+    expect(calls).toHaveLength(1);
+    return calls[0];
+  }
+
+  const pinned = ['/opt/agy-run', '--dir', '/lanes/att-1', '--model', 'gemini-3.1-pro', '--mode', 'accept-edits'];
+
+  it('a guarded host runs with an ephemeral home, --timeout and no --detach, the executor 120 s longer', async () => {
+    const call = await startRecorded({ guarded: true, timeLimitSeconds: 900 });
+    expect(call?.argv).toEqual([...pinned, '--timeout', '900s', '--ephemeral-home']);
+    expect(call?.timeoutMs).toBe(1_020_000);
+  });
+
+  it('a host with no guard keeps --detach, with no --ephemeral-home and no --timeout', async () => {
+    const call = await startRecorded({ guarded: false, timeLimitSeconds: 900 });
+    expect(call?.argv).toEqual([...pinned, '--detach']);
+    expect(call?.timeoutMs).toBe(900_000);
+  });
+
+  it('a guarded run with a time limit of 0 passes no --timeout and keeps the default budget', async () => {
+    const call = await startRecorded({ guarded: true, timeLimitSeconds: 0 });
+    expect(call?.argv).toEqual([...pinned, '--ephemeral-home']);
+    expect(call?.timeoutMs).toBe(45 * 60 * 1000);
+  });
+
+  it.each([undefined, 0, -5, 1.5, Number.NaN])('agyRunArgv passes no --timeout for %s', (timeoutSeconds) => {
+    const argv = agyRunArgv({
+      bin: 'agy-run',
+      worktreePath: '/lanes/att-1',
+      model: 'gemini-3.1-pro',
+      mode: 'edit-only',
+      ephemeralHome: true,
+      ...(timeoutSeconds === undefined ? {} : { timeoutSeconds }),
+    });
+    expect(argv).not.toContain('--timeout');
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Records, inspect and stop
 // ---------------------------------------------------------------------------
 
@@ -817,6 +907,11 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
       ['"usage":{"total_tokens":true,"wall_seconds":false}', null, null],
       // A literal too large for a double parses as Infinity.
       ['"usage":{"total_tokens":1e999,"wall_seconds":1e999}', null, null],
+      // Each number is judged on its own, whatever stands in place of the other.
+      ['"usage":{"total_tokens":[6],"wall_seconds":1.5}', null, 1.5],
+      ['"usage":{"total_tokens":6,"wall_seconds":[1.5]}', 6, null],
+      ['"usage":{"total_tokens":{"a":{"a":{"a":{"a":{"a":1}}}}},"wall_seconds":1.5}', null, 1.5],
+      ['"usage":{"total_tokens":6,"wall_seconds":{"a":{"a":{"a":{"a":{"a":1}}}}}}', 6, null],
     ];
     for (const [text, tokensTotal, wallSeconds] of rows) {
       expect(parseAgyRunResult(`{"conversation_id":"c-1","response":"done",${text}}`), text).toEqual({
@@ -853,6 +948,26 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
     expect(read).toStrictEqual({ tokensTotal: 6, wallSeconds: 1.5 });
     expect(Reflect.ownKeys(read)).toEqual(['tokensTotal', 'wallSeconds']);
     expect(Object.getPrototypeOf(read)).toBe(Object.prototype);
+  });
+
+  it('parseAgyRunResult reads a usage number only from an own key', () => {
+    const inherited = { total_tokens: 99, wall_seconds: 9, wallSeconds: 8 };
+    const keys = Object.keys(inherited) as (keyof typeof inherited)[];
+    for (const key of keys) {
+      Object.defineProperty(Object.prototype, key, { value: inherited[key], configurable: true });
+    }
+    try {
+      expect(parseAgyRunResult('{"response":"done","usage":{}}')?.usage).toStrictEqual({
+        tokensTotal: null,
+        wallSeconds: null,
+      });
+      expect(parseAgyRunResult('{"response":"done","usage":{"wall_seconds":1.5}}')?.usage).toStrictEqual({
+        tokensTotal: null,
+        wallSeconds: 1.5,
+      });
+    } finally {
+      for (const key of keys) Reflect.deleteProperty(Object.prototype, key);
+    }
   });
 
   it('a clean agy start carries usage on the started result', async () => {
@@ -1079,6 +1194,101 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
     },
   });
 
+  const hostError = 'synthetic-host-error-text';
+
+  /** Executors whose command fails: one rejects, one throws before it returns a promise. */
+  function failingExecutors(): { port: CommandExecutorPort; commands: string[] }[] {
+    const make = (fail: () => Promise<CommandRunResult>) => {
+      const commands: string[] = [];
+      const port: CommandExecutorPort = {
+        run(argv: readonly string[]) {
+          commands.push(argv.join(' '));
+          return fail();
+        },
+      };
+      return { port, commands };
+    };
+    return [
+      make(() => Promise.reject(new Error(hostError))),
+      make(() => {
+        throw new Error(hostError);
+      }),
+    ];
+  }
+
+  const nothingObserved = {
+    runnerReachable: 'unknown',
+    workspacePreparation: 'unprepared',
+    workerCommand: 'not-started',
+    completionReceipt: null,
+    artifactsCollected: false,
+  };
+
+  it('reports nothing observed when the status command throws', async () => {
+    for (const { port, commands } of failingExecutors()) {
+      const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: '/opt/agy-run' });
+
+      const status = await adapter.inspectSession({
+        attemptId: 'att-1',
+        sessionId: 'agy-att-1',
+        worktreePath: '/lanes/att-1',
+        runner: agyRecord(),
+      });
+
+      expect(commands).toEqual(['/opt/agy-run --status --dir /lanes/att-1']);
+      expect(status).toEqual(nothingObserved);
+    }
+  });
+
+  it('answers unknown when the abort command throws', async () => {
+    for (const { port, commands } of failingExecutors()) {
+      const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: '/opt/agy-run' });
+
+      const result = await adapter.stopSession(stopRequest('agy-att-1'));
+
+      expect(commands).toEqual([abortCommand]);
+      expect(result).toEqual({
+        outcome: 'unknown',
+        reason: 'agy-run --abort could not be run',
+      });
+      expect(JSON.stringify(result)).not.toContain(hostError);
+    }
+  });
+
+  it('answers unknown when the recorded attempt cannot be read', async () => {
+    const rejects = () => Promise.reject(new Error(hostError));
+    const throwsAtOnce = (): never => {
+      throw new Error(hostError);
+    };
+    const lookups: Partial<AgyRunnerAdapterOptions>[] = [
+      { resolveAttempt: rejects },
+      { resolveAttempt: throwsAtOnce },
+      // The runner record is on the request here, so only the worktree lookup fails.
+      { resolveWorktreePath: rejects },
+    ];
+    const reason = 'The recorded attempt could not be read';
+    for (const lookup of lookups) {
+      const { port, spawns } = zeroSpawnExecutor();
+      const adapter = new AgyRunnerAdapter({ executor: port, agyRunBin: '/opt/agy-run', ...lookup });
+      const ref = {
+        attemptId: 'att-1',
+        ...(lookup.resolveWorktreePath === undefined ? {} : { runner: agyRecord() }),
+      };
+
+      expect(await adapter.inspectSession({ ...ref, sessionId: 'agy-att-1' })).toEqual(
+        nothingObserved,
+      );
+      expect(
+        await adapter.stopSession({ ...ref, sessionId: 'agy-att-1', gracePeriodSeconds: 10 }),
+      ).toEqual({ outcome: 'unknown', reason });
+      // A recorded lane can omit the worktree path, which the port's type does not allow for.
+      const worktreeRef = { ...ref, gracePeriodSeconds: 10 } as unknown as AbortWorktreeRunRequest;
+      expect(await adapter.inspectWorktreeRun(worktreeRef)).toEqual({ state: 'unknown', reason });
+      expect(await adapter.abortWorktreeRun(worktreeRef)).toEqual({ outcome: 'unknown', reason });
+      expect(spawns).toEqual([]);
+    }
+  });
+
   it('stopping a session with a conversation id runs no abort and reports it terminated', async () => {
     const { adapter, commands } = recordingAdapter();
 
@@ -1147,6 +1357,68 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
     await adapter.stopSession(stopRequest('agy-att-1'));
 
     expect(commands).toEqual([abortCommand]);
+  });
+
+  /** A stored attempt whose agy run of `agy-att-1` ended. */
+  const endedAttempt = (overrides: Record<string, unknown> = {}): AttemptRecord =>
+    ({
+      id: 'att-1',
+      sessionId: 'agy-att-1',
+      runner: agyRecord(),
+      agyRunUsage: { tokensTotal: 6, wallSeconds: 1.5 },
+      ...overrides,
+    }) as unknown as AttemptRecord;
+
+  /** An adapter that saw no run, with `resolveAttempt` as its only knowledge of the attempt. */
+  function adapterOverStore(resolveAttempt: () => Promise<AttemptRecord | null>) {
+    const commands: string[] = [];
+    const reads: string[] = [];
+    const adapter = new AgyRunnerAdapter({
+      executor: {
+        async run(argv: readonly string[]) {
+          commands.push(argv.join(' '));
+          return { exitCode: 0, signal: null, stdout: '', stderr: '' };
+        },
+      },
+      agyRunBin: '/opt/agy-run',
+      resolveAttempt: (attemptId) => {
+        reads.push(attemptId);
+        return resolveAttempt();
+      },
+    });
+    return { adapter, commands, reads };
+  }
+
+  it('a new adapter runs no abort when the stored attempt shows that its run ended', async () => {
+    const { adapter, commands, reads } = adapterOverStore(async () => endedAttempt());
+
+    const result = await adapter.stopSession(stopRequest('agy-att-1'));
+
+    expect(result).toStrictEqual(stoppedReceipt('agy-att-1'));
+    expect(commands).toEqual([]);
+    expect(reads).toEqual(['att-1']);
+  });
+
+  it('still aborts when the stored attempt does not show that this run ended', async () => {
+    const answers: (() => Promise<AttemptRecord | null>)[] = [
+      async () => Promise.reject(new Error('unreadable store')),
+      async () => null,
+      async () => endedAttempt({ id: 'att-2' }),
+      async () => endedAttempt({ sessionId: 'c-conv-1' }),
+      async () => endedAttempt({ runner: { ...agyRecord(), kind: 'opencode' } }),
+      async () => endedAttempt({ runner: null }),
+      async () => endedAttempt({ agyRunUsage: null }),
+      async () => endedAttempt({ agyRunUsage: undefined }),
+    ];
+    for (const [index, answer] of answers.entries()) {
+      const { adapter, commands, reads } = adapterOverStore(answer);
+
+      const result = await adapter.stopSession(stopRequest('agy-att-1'));
+
+      expect(result, `answer ${index}`).toStrictEqual(stoppedReceipt('agy-att-1'));
+      expect(commands, `answer ${index}`).toEqual([abortCommand]);
+      expect(reads, `answer ${index}`).toEqual(['att-1']);
+    }
   });
 
   it('refuses to stop a finished session that is not recorded as agy', async () => {

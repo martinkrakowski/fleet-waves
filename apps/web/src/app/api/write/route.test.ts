@@ -9,6 +9,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetWebSessionStoreForTests } from "../../../lib/write-proxy";
+import { parseActionResponse } from "../../attempt/attempt-actions";
 
 const { POST } = await import("./route");
 const { POST: sessionPost } = await import("../session/route");
@@ -193,7 +194,63 @@ describe("POST /api/write", () => {
     const response = await POST(writeRequest({ operationId: "anything" }));
     expect(response.status).toBe(503);
     expect(response.headers.get("cache-control")).toBe("no-store");
-    await expect(response.json()).resolves.toEqual({ error: "api boundary is not configured" });
+    await expect(response.json()).resolves.toEqual({
+      error: "api boundary is not configured",
+      sent: false,
+    });
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it.each(["http://127.0.0.1:8090/base", "http://127.0.0.1:8090/?a=1", "http://name@127.0.0.1:8090", "ftp://127.0.0.1:8090"])("answers 503 with a fixed reason when the api address is not a bare origin: %s", async (address) => {
+    process.env.FLEET_API_URL = address;
+    const response = await POST(writeRequest({ operationId: "anything" }));
+    expect(response.status).toBe(503);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    await expect(response.json()).resolves.toEqual({ error: "api boundary URL is invalid", sent: false });
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  const json = jsonResponse;
+  const exchanged = () => json(200, { tokenId: "t", token: ["bearer", "1"].join("-"), scopes: ["operate"] });
+  const rejected = (): Response => {
+    throw new TypeError("Failed to fetch");
+  };
+  const unsent = (reason: string) => ({ status: "error", reason });
+  const unsure = (reason: string) => ({ status: "unknown", reason });
+  const refusedExchange = "the api boundary refused the token exchange";
+  const badExchange = "the api boundary token exchange answer was unreadable";
+  const tooLarge = "the api boundary answer exceeded the allowed size";
+  const badAnswer = "the api boundary answer was unreadable";
+  const after500 = unsure("The API answered 500; the action may have been carried out.");
+
+  // name, exchange answer, write answer, status, body, outcome
+  it.each([
+    ["the exchange is refused", () => json(500, {}), rejected, 502, { error: refusedExchange, sent: false }, unsent(refusedExchange)],
+    ["the exchange is unreadable", () => new Response("no"), rejected, 502, { error: badExchange, sent: false }, unsent(badExchange)],
+    ["the write fetch rejects", exchanged, rejected, 502, { error: "Failed to fetch" }, unsure("Failed to fetch")],
+    ["the write answer is too large", exchanged, () => json(200, { pad: "x".repeat(1_048_576) }), 502, { error: tooLarge }, unsure(tooLarge)],
+    ["a 200 answer is unreadable", exchanged, () => new Response("no"), 200, { error: badAnswer }, unsure(badAnswer)],
+    ["a 500 answer carries a code", exchanged, () => json(500, { code: "INTERNAL" }), 500, { code: "INTERNAL" }, after500],
+    ["a 500 answer claims nothing was sent", exchanged, () => json(500, { sent: false }), 500, {}, after500],
+  ])("answers body and outcome when %s", async (_name, exchange, write, status, body, outcome) => {
+    mockFetch.mockResolvedValueOnce(
+      json(200, { sessionId: "s-1", secret: "s-2", scopes: ["operate"], actor: "owner" }),
+    );
+    const webSessionId = await establishSession("login-code-1");
+    mockFetch.mockImplementation(async (url: unknown) =>
+      String(url).endsWith("/sessions/exchange") ? exchange() : write(),
+    );
+
+    const response = await POST(
+      writeRequest(
+        { operationId: "stop", params: { attemptId: "a1" } },
+        { "x-fleet-web-session": webSessionId },
+      ),
+    );
+    const answer: unknown = await response.json();
+
+    expect(response.status).toBe(status);
+    expect(answer).toStrictEqual(body);
+    expect(parseActionResponse("stop", response.status, answer)).toStrictEqual(outcome);
   });
 });

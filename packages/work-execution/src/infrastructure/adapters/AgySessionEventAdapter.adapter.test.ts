@@ -10,6 +10,7 @@ import type { ReadLaneSessionEventsRequest } from '../../application/ports/out/L
 import type { AttemptRecord } from '../../domain/execution-records.js';
 
 import { AgySessionEventAdapter, type AgySessionEventAdapterOptions } from './AgySessionEventAdapter.adapter.js';
+import { AGY_RUN_FILES_OUTPUT_BYTES } from './AgyRunFiles.helper.js';
 import { LocalExecutor } from './LocalExecutor.adapter.js';
 
 const AT = '2026-12-22T10:00:05.000Z';
@@ -50,6 +51,36 @@ const recording: CommandExecutorPort = {
     return new LocalExecutor().run(argv, options);
   },
 };
+
+/** The real script, after Python lines that change the files at a chosen step. */
+function patched(patch: readonly string[]): CommandExecutorPort {
+  return {
+    run(argv, options) {
+      const [python, isolated, command, script, ...values] = argv;
+      return recording.run([python, isolated, command, `${patch.join('\n')}\n${script}`, ...values], options);
+    },
+  };
+}
+
+/** Runs `lines` once, just before the script opens `name`. */
+function beforeOpening(name: string, ...lines: string[]): CommandExecutorPort {
+  return patched([
+    'import os',
+    'real_open, done = os.open, []',
+    'def hooked(path, *args, **kwargs):',
+    `    if path == ${JSON.stringify(name)} and not done:`,
+    '        done.append(True)',
+    ...lines.map((line) => `        ${line}`),
+    '    return real_open(path, *args, **kwargs)',
+    'os.open = hooked',
+  ]);
+}
+
+/** Runs the command with `HOME` and `XDG_STATE_HOME` as the lane host would have them. */
+function hostWith(home: string, state: string | undefined): CommandExecutorPort {
+  const variables = state === undefined ? ['-u', 'XDG_STATE_HOME', `HOME=${home}`] : [`HOME=${home}`, `XDG_STATE_HOME=${state}`];
+  return { run: (argv, options) => recording.run(['env', ...variables, ...argv], options) };
+}
 
 function scripted(result: Partial<CommandRunResult>): CommandExecutorPort {
   return {
@@ -103,7 +134,58 @@ describe('AgySessionEventAdapter', () => {
     ]);
     expect(result.events[2].summary).toEqual({ exit: 0, elapsedMs: 5000 });
     expect(result.events[1]).not.toHaveProperty('text');
-    expect(calls).toContainEqual(expect.arrayContaining([join(runDir, 'out')]));
+  });
+
+  it('reads a run with one host command', async () => {
+    let limits: unknown;
+    const measured: CommandExecutorPort = {
+      run(argv, options) {
+        limits = options;
+        return recording.run(argv, options);
+      },
+    };
+    expect(await reasonOf(read({}, { executorForAttempt: () => measured, timeoutMs: 7000 }))).toBe('read');
+    expect(calls).toHaveLength(1);
+    expect(calls[0].slice(0, 3)).toEqual(['python3', '-I', '-c']);
+    expect(calls[0].slice(4)).toEqual([worktree, stateHome]);
+    expect(limits).toMatchObject({ timeoutMs: 7000 });
+  });
+
+  it('reads files of the largest size in one answer', async () => {
+    writeFileSync(join(runDir, 'out'), JSON.stringify({ response: 'x'.repeat(256 * 1024 - 15) }));
+    writeFileSync(join(runDir, 'err'), 'e'.repeat(300 * 1024));
+    writeFileSync(join(runDir, 'last'), `${LAST.repeat(1_000)}`);
+    expect(await reasonOf(read())).toBe('read');
+  });
+
+  it('never follows a run file that is a link', async () => {
+    const aside = join(root, 'aside');
+    writeFileSync(aside, '{"response":"elsewhere"}');
+    const out = JSON.stringify(join(runDir, 'out'));
+    const swapping = beforeOpening('out', `os.remove(${out})`, `os.symlink(${JSON.stringify(aside)}, ${out})`);
+    expect(await reasonOf(read({}, { executorForAttempt: () => swapping }))).toBe('symlinked run file');
+  });
+
+  it('keeps reading the directory it opened when its path is replaced by a link', async () => {
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere);
+    writeFileSync(join(elsewhere, 'out'), JSON.stringify({ response: 'elsewhere' }));
+    writeFileSync(join(elsewhere, 'err'), '');
+    writeFileSync(join(elsewhere, 'last'), LAST);
+    const dir = JSON.stringify(runDir);
+    const swapping = beforeOpening(
+      'out',
+      `os.rename(${dir}, ${JSON.stringify(join(root, 'moved'))})`,
+      `os.symlink(${JSON.stringify(elsewhere)}, ${dir})`,
+    );
+    const result = await read({}, { executorForAttempt: () => swapping, liveTailContent: 'full' });
+    expect(result.events[1].text).toBe('finished the work');
+  });
+
+  it('does not wait on a run file that is a pipe', async () => {
+    rmSync(join(runDir, 'out'));
+    execFileSync('mkfifo', [join(runDir, 'out')]);
+    expect(await reasonOf(read({}, { timeoutMs: 3000 }))).toBe('irregular run file');
   });
 
   const LOCK = '1\nTue Dec 22 10:00:00 2026\nmodel-b\nfull\nhash\n';
@@ -179,13 +261,22 @@ describe('AgySessionEventAdapter', () => {
     });
 
     it('refuses a read during which another run started', async () => {
-      const racing: CommandExecutorPort = {
-        run(argv, options) {
-          if (argv[0] === 'tail') writeFileSync(join(runDir, 'lock'), LOCK);
-          return recording.run(argv, options);
-        },
-      };
+      const lock = JSON.stringify(join(runDir, 'lock'));
+      const racing = beforeOpening('err', `open(${lock}, 'w').close()`);
       expect(await reasonOf(read({}, { executorForAttempt: () => racing }))).toBe('run changed during read');
+    });
+
+    it('refuses a read during which the run record changed', async () => {
+      const last = JSON.stringify(join(runDir, 'last'));
+      const ending = beforeOpening('err', `open(${last}, 'a').write('more\\n')`);
+      expect(await reasonOf(read({}, { executorForAttempt: () => ending }))).toBe('run changed during read');
+    });
+
+    it('reads nothing but the lock of a running lane', async () => {
+      writeFileSync(join(runDir, 'lock'), LOCK);
+      rmSync(join(runDir, 'out'));
+      mkdirSync(join(runDir, 'out'));
+      expect(await reasonOf(read())).toBe('read');
     });
   });
 
@@ -200,20 +291,12 @@ describe('AgySessionEventAdapter', () => {
     ['unset', undefined, 'home', 'runner:2'],
     ['empty', '', 'home', 'runner:2'],
   ])('asks the host for the state directory when none is configured: %s', async (_name, state, home, cursor) => {
-    const variables = new Map([['XDG_STATE_HOME', state], ['HOME', home]]);
     const nested = join(root, 'home', '.local', 'state');
     mkdirSync(join(nested, 'agy-run', 'runs', shellRunHash(worktree)), { recursive: true });
     for (const file of ['out', 'err']) writeFileSync(join(nested, 'agy-run', 'runs', shellRunHash(worktree), file), '');
     writeFileSync(join(nested, 'agy-run', 'runs', shellRunHash(worktree), 'last'), LAST);
-    const host: CommandExecutorPort = {
-      run(argv, options) {
-        if (argv[0] !== 'printenv') return recording.run(argv, options);
-        const value = variables.get(argv[1]);
-        const found = value !== undefined;
-        const stdout = found ? `${value === '' ? '' : join(root, value)}\n` : '';
-        return Promise.resolve({ exitCode: found ? 0 : 1, signal: null, stdout, stderr: '' });
-      },
-    };
+    const value = state === undefined || state === '' ? state : join(root, state);
+    const host = hostWith(join(root, home), value);
     const result = await read({}, { stateHome: undefined, executorForAttempt: () => host });
     expect(result).toMatchObject({ outcome: 'read', cursor });
   });
@@ -258,6 +341,39 @@ describe('AgySessionEventAdapter', () => {
     expect(await reasonOf(read({}, { maxReadBytes: 40 }))).toBe('oversized-last');
   });
 
+  const OLD = LAST.replace('10:00:05Z', '08:00:05Z');
+
+  it('reads the newest run from a run record longer than its bound', async () => {
+    writeFileSync(join(runDir, 'last'), `${OLD.repeat(1_000)}${LAST}`);
+    const result = await read();
+    expect(result).toMatchObject({ outcome: 'read', cursor: 'runner:3' });
+    expect(result.events[2].at).toBe('2026-12-22T10:00:05.000Z');
+  });
+
+  it('never takes a cut first line for a run', async () => {
+    // One unbroken line whose last bytes, up to the bound, look like a run.
+    writeFileSync(join(runDir, 'last'), `${'x'.repeat(100)}${LAST}`);
+    expect(await reasonOf(read({}, { maxReadBytes: LAST.length }))).toBe('oversized-last');
+  });
+
+  it('refuses a run record whose last line is longer than the bound', async () => {
+    writeFileSync(join(runDir, 'last'), `${LAST}${LAST.trimEnd()}${'y'.repeat(64 * 1024)}\n`);
+    expect(await reasonOf(read())).toBe('oversized-last');
+  });
+
+  it('refuses an attempt id outside the event limits before any host command', async () => {
+    for (const id of ['', 'a'.repeat(129)]) {
+      expect(await reasonOf(read({ attempt: attempt({ id }) }))).toBe('malformed');
+    }
+    expect(calls).toEqual([]);
+    expect(await reasonOf(read({ attempt: attempt({ id: 'a'.repeat(128) }) }))).toBe('read');
+  });
+
+  it('refuses an invalid clock before any host command', async () => {
+    expect(await reasonOf(read({}, { now: () => new Date(Number.NaN) }))).toBe('malformed');
+    expect(calls).toEqual([]);
+  });
+
   it('runs nothing for an attempt without an agy runner record', async () => {
     const opencode = { ...attempt().runner, kind: 'opencode' };
     expect(await reasonOf(read({ attempt: attempt({ runner: null }) }))).toBe('unsupported runner kind');
@@ -278,22 +394,44 @@ describe('AgySessionEventAdapter', () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('is unavailable when a file read fails after the checks passed', async () => {
-    const failing: CommandExecutorPort = {
-      run: (argv, options) => argv[0] === 'head' || argv[0] === 'tail'
-        ? scripted({ exitCode: 2 }).run(argv, options)
-        : recording.run(argv, options),
-    };
-    expect(await reasonOf(read({}, { executorForAttempt: () => failing }))).toBe('executor error');
+  const encoded = { lock: null, last: null, out: null, err: null };
+
+  it.each([
+    ['no interpreter', { exitCode: 127 }],
+    ['a failed script', { exitCode: 1, stdout: JSON.stringify({ reason: 'changed' }) }],
+    ['text that does not parse', { stdout: '{' }],
+    ['null', { stdout: 'null' }],
+    ['an array-like', { stdout: JSON.stringify({ 0: null, length: 1 }) }],
+    ['an array', { stdout: '[null,null,null,null]' }],
+    ['a missing field', { stdout: JSON.stringify({ lock: null, last: null, out: null }) }],
+    ['an extra field', { stdout: JSON.stringify({ ...encoded, more: null }) }],
+    ['a reserved field', { stdout: '{"lock":null,"last":null,"out":null,"err":null,"__proto__":null}' }],
+    ['a reserved field in place of one', { stdout: '{"lock":null,"last":null,"out":null,"constructor":null}' }],
+    ['a wrong type', { stdout: JSON.stringify({ ...encoded, out: 1 }) }],
+    ['invalid base64', { stdout: JSON.stringify({ ...encoded, out: 'a!==' }) }],
+    ['a file over the read limit', { stdout: JSON.stringify({ ...encoded, lock: Buffer.alloc(64 * 1024 + 2).toString('base64') }) }],
+    ['an unknown reason', { stdout: JSON.stringify({ reason: '__proto__' }) }],
+    ['a reason beside files', { stdout: JSON.stringify({ ...encoded, reason: 'changed' }) }],
+    ['output over the limit', { stdout: `${JSON.stringify(encoded)}${' '.repeat(AGY_RUN_FILES_OUTPUT_BYTES)}` }],
+  ])('is unavailable when the host script gives no readable answer: %s', async (_name, result) => {
+    expect(await reasonOf(read({}, { executorForAttempt: () => scripted(result) }))).toBe('executor error');
   });
 
-  it('is unavailable when a path check itself fails', async () => {
-    const failing: CommandExecutorPort = {
-      run: (argv, options) => argv[0] === 'test'
-        ? scripted({ exitCode: 255 }).run(argv, options)
-        : recording.run(argv, options),
-    };
-    expect(await reasonOf(read({}, { executorForAttempt: () => failing }))).toBe('executor error');
+  it('refuses a state home that is not normalised', async () => {
+    const odd = [`${root}/./state`, `${root}/real-worktree/../state`, `${root}//state`, `${stateHome}//`];
+    for (const path of odd) expect(await reasonOf(read({}, { stateHome: path }))).toBe('malformed');
+    expect(calls).toEqual([]);
+    for (const path of odd) {
+      for (const host of [hostWith(root, path), hostWith(path, undefined)]) {
+        expect(await reasonOf(read({}, { stateHome: undefined, executorForAttempt: () => host }))).toBe('malformed');
+      }
+    }
+    expect(await reasonOf(read({}, { stateHome: `${stateHome}/` }))).toBe('read');
+  });
+
+  it('refuses a state home the host reports as a relative path', async () => {
+    const host = hostWith(root, 'state');
+    expect(await reasonOf(read({}, { stateHome: undefined, executorForAttempt: () => host }))).toBe('executor error');
   });
 
   it('refuses a missing or symlinked run directory', async () => {

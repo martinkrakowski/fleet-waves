@@ -13,10 +13,11 @@
  *   3. HEAD is pushed to `refs/heads/<run branch>` (never forced) and the
  *      remote head is read back and equals HEAD;
  *   4. the run's parked state and attempts are re-read FIRST; then the CURRENT
- *      tracked edits are saved to a fresh patch name (an existing patch, such
- *      as the park-time one, is never relied on) and verified, and the
- *      worktree is reset to HEAD; untracked files cannot be saved, so a
- *      worktree that has any is kept;
+ *      tracked edits are saved to a patch name (an existing patch, such as the
+ *      park-time one, is reused only when it equals them byte for byte) and verified, and exactly
+ *      the patch's edits are taken out of the worktree with the reverse patch; untracked files
+ *      cannot be saved, so a worktree that has any is kept, and so is one that holds what
+ *      `readStagedDifference` reports;
  *   5. the very last reads, adjacent: the remote branch head, then the worktree
  *      (head, branch, clean); only then `removeWorktree` runs with the expected
  *      head, branch and activity;
@@ -24,16 +25,22 @@
  *      fact journalled as a `collect` entry (a fact before the removal would
  *      repeat on every sweep when the removal failed).
  *
+ * Whenever there is a saved patch, a `worktree-release-intent` is journalled
+ * before the worktree is touched, and the parked state and a requested stop are
+ * read once more (either ends the release with nothing touched). When a later
+ * step refuses, the edits are put back; when the edits could not be taken out,
+ * the removal gave no answer or the sweep dies in between, the next one puts
+ * them back, or records the removal it finds done, and until then no resume runs
+ * on the worktree. A clean worktree without a lane archive has
+ * nothing to put back and gets no intent.
+ *
  * With a lane archive configured, step 4 changes. The saved patch may hold
  * untracked files too, and before anything is touched the worktree's full state
  * is archived and proven, together with the proof that HEAD plus that patch
  * gives exactly this state (what a resume rebuilds); a refusal or no answer
- * keeps the worktree. A `worktree-release-intent` is journalled, the parked
- * state and a requested stop are read once more (either ends the release with
- * nothing touched), then exactly the patch's edits are taken out of the worktree, so a file written in the
- * meantime survives and keeps it. When a later step refuses, the edits are put
- * back; when the sweep dies in between, the next one puts them back, or records
- * the removal it finds done, and until then no resume runs on the worktree.
+ * keeps the worktree. The intent is journalled for a clean worktree too. With or
+ * without an archive, a file written after the edits were saved survives and
+ * keeps the worktree.
  *
  * Every outbound call runs under a deadline and a `try/catch`; every list is
  * read once through `snapshotPlainData`.
@@ -85,16 +92,22 @@ export type ParkReleaseWorkspace = Required<Pick<WorkspacePort, 'inspectWorktree
   Partial<
     Pick<
       WorkspacePort,
-      'archiveWorktreeHead' | 'preserveWorktreeEdits' | 'verifySavedPatch' | 'verifySavedPatchExact' | 'resetWorktreeToHead'
+      'archiveWorktreeHead' | 'preserveWorktreeEdits' | 'verifySavedPatch' | 'verifySavedPatchExact'
     >
   >;
 
 type SavedEditsCall = NonNullable<ResumeRecreateWorkspace['applySavedPatch']>;
+type RegisterCall = NonNullable<ResumeRecreateWorkspace['registerForcedFiles']>;
 
-/** Both answer `applied` on success; a refusal has changed nothing in the worktree when its reason is `patch-does-not-apply`. */
+type StagedDifferenceAnswer = { readonly outcome: 'none' | 'present' } | { readonly outcome: 'unknown'; readonly reason: string };
+
+/** Applying and reverting answer `applied` on success, registering answers `registered`; a refusal has changed nothing in the worktree when its reason is `patch-does-not-apply`. */
 export interface SavedEdits {
   applySavedPatch(...request: Parameters<SavedEditsCall>): ReturnType<SavedEditsCall>;
   revertSavedPatch(...request: Parameters<SavedEditsCall>): ReturnType<SavedEditsCall>;
+  registerForcedFiles(...request: Parameters<RegisterCall>): ReturnType<RegisterCall>;
+  /** Asked before a patch is saved: anything but `none` keeps the worktree. */
+  readStagedDifference(request: { readonly worktreePath: string; readonly recordedHost: AttemptRunnerRecord }): Promise<StagedDifferenceAnswer>;
 }
 
 export interface ReleaseParkedWorktreesDependencies {
@@ -107,11 +120,11 @@ export interface ReleaseParkedWorktreesDependencies {
   readonly workspace?: ParkReleaseWorkspace;
   readonly remote?: ParkedWorktreeRemotePort;
   /**
-   * Null is the installation's explicit "no lane archive": nothing is archived and a release behaves as it did without
-   * one. Left out by mistake, every release refuses `not-configured`.
+   * Null is the installation's explicit "no lane archive": nothing is archived, untracked files keep the worktree and
+   * the edits are taken out by the reverse patch. Left out by mistake, every release refuses `not-configured`.
    */
   readonly laneArchive: LaneArchivePort | null;
-  /** Needed with a lane archive: takes a saved patch's edits out of a worktree, and puts them back. */
+  /** Needed with a lane archive or a dirty worktree: takes a saved patch's edits out and puts them back. */
   readonly savedEdits?: SavedEdits;
   /** The trusted Proxy detector (`util.types.isProxy`), passed in by infrastructure. */
   readonly isProxy: IsProxy;
@@ -545,10 +558,11 @@ export class ReleaseParkedWorktreesUseCase {
     }
     if (
       dirty &&
-      (workspace.preserveWorktreeEdits === undefined ||
+      (typeof this.deps.savedEdits?.registerForcedFiles !== 'function' ||
+        typeof this.deps.savedEdits.readStagedDifference !== 'function' ||
+        workspace.preserveWorktreeEdits === undefined ||
         workspace.verifySavedPatch === undefined ||
-        workspace.verifySavedPatchExact === undefined ||
-        workspace.resetWorktreeToHead === undefined)
+        workspace.verifySavedPatchExact === undefined)
     ) {
       return refuse('not-configured');
     }
@@ -573,7 +587,7 @@ export class ReleaseParkedWorktreesUseCase {
     }
     let patchPath: string | null = null;
     if (dirty) {
-      const saved = await this.savePatch(context, archiving);
+      const saved = await this.savePatch(context);
       if (saved.kind === 'refused') {
         return refuse(saved.reason);
       }
@@ -608,8 +622,9 @@ export class ReleaseParkedWorktreesUseCase {
     if (fact.patchPath !== null && !(await this.patchIsExact(context, fact.patchPath))) {
       return refuse('patch-failed');
     }
-    if (!archiving) {
-      return (await this.clearEdits(context, fact.patchPath, false)) ?? (await this.removeCleared(context, fact.headSha));
+    if (!archiving && fact.patchPath === null) {
+      // A clean tree and no archive: no edit is taken out, so there is nothing to begin or to put back.
+      return this.removeCleared(context, fact.headSha);
     }
     if (!(await this.journalFact(context, fact, WORKTREE_RELEASE_INTENT_VERSION))) {
       return refuse('release-unrecorded');
@@ -620,36 +635,35 @@ export class ReleaseParkedWorktreesUseCase {
     if (late !== null) {
       return refuse((await this.journalFact(context, fact, WORKTREE_RELEASE_UNDONE_VERSION)) ? late : 'release-unfinished');
     }
-    const uncleared = await this.clearEdits(context, fact.patchPath, true);
+    const uncleared = await this.clearEdits(context, fact.patchPath);
     if (uncleared?.kind === 'refused' && uncleared.reason === 'state-changed') {
-      // The worktree moved past the saved patch, so git took nothing out of it: there is nothing to put back.
+      // The worktree moved past the saved patch, so nothing was taken out of it: there is nothing to put back.
       return (await this.journalFact(context, fact, WORKTREE_RELEASE_UNDONE_VERSION)) ? uncleared : refuse('release-unfinished');
     }
     const failure = uncleared ?? (await this.removeCleared(context, fact.headSha));
-    // A removal that did not answer may still be running: the next sweep looks at what it left.
-    if (failure === null || (failure.kind === 'refused' && failure.reason === 'remove-unknown')) {
+    // A reverse patch or removal that did not succeed or answer may still be running: the next sweep looks at what it left.
+    if (failure === null || (failure.kind === 'refused' && (failure.reason === 'reset-failed' || failure.reason === 'remove-unknown'))) {
       return failure;
     }
     return (await this.putBack(context, fact, await this.inspect(context))) ? failure : refuse('release-unfinished');
   }
 
-  /** Take the saved edits out of the worktree; a refusal, or null when it stands at HEAD. */
-  private async clearEdits(context: RunContext, patchPath: string | null, archiving: boolean): Promise<Verdict | null> {
+  /** Take the saved edits out of the worktree; a refusal, or null when nothing of the patch is left in it. */
+  private async clearEdits(context: RunContext, patchPath: string | null): Promise<Verdict | null> {
     if (patchPath === null) {
       return null;
     }
-    const { workspace, savedEdits } = this.deps;
-    const request = { worktreePath: context.attempt.worktreePath, recordedHost: context.recordedHost };
-    if (archiving) {
-      const reverted = await this.call(async () => savedEdits?.revertSavedPatch({ ...request, patchPath }));
-      const answer = reverted.ok ? this.record(reverted.value) : null;
-      if (answer?.['outcome'] === 'applied') {
-        return null;
-      }
-      return refuse(answer?.['reason'] === 'patch-does-not-apply' ? 'state-changed' : 'reset-failed');
+    // The patch is compared once more as the last step before the edits are taken out.
+    if (!(await this.patchIsExact(context, patchPath))) {
+      return refuse('state-changed');
     }
-    const reset = await this.call(async () => workspace?.resetWorktreeToHead?.call(workspace, request));
-    return reset.ok && this.record(reset.value)?.['outcome'] === 'reset' ? null : refuse('reset-failed');
+    const request = { worktreePath: context.attempt.worktreePath, patchPath, recordedHost: context.recordedHost };
+    const reverted = await this.call(async () => this.deps.savedEdits?.revertSavedPatch(request));
+    const answer = reverted.ok ? this.record(reverted.value) : null;
+    if (answer?.['outcome'] === 'applied') {
+      return null;
+    }
+    return refuse(answer?.['reason'] === 'patch-does-not-apply' ? 'state-changed' : 'reset-failed');
   }
 
   /** The last reads and the removal itself; null when the worktree is gone. */
@@ -707,8 +721,9 @@ export class ReleaseParkedWorktreesUseCase {
 
   /**
    * Settle a release an earlier sweep began and did not end: a worktree that is gone gets its missing fact, one that
-   * stands gets its edits back. Without `savedEdits` (no lane archive now) edits that are out stay out, and the release
-   * stays unfinished. Null when there is none.
+   * stands gets its edits back. Without `savedEdits` a release with a saved patch stays unfinished, whether its edits
+   * are out or still there.
+   * Null when there is none.
    */
   private async settleEarlierRelease(context: RunContext, now: Inspection): Promise<Verdict | null> {
     const { executionJournal } = this.deps;
@@ -734,25 +749,38 @@ export class ReleaseParkedWorktreesUseCase {
 
   /**
    * Leave the saved edits in the worktree, as before its release began, and journal that. False, with the intent left
-   * open, when it is not at the release's HEAD, or the edits are neither wholly there nor can be applied.
+   * open, when it is not at the release's HEAD, the edits are neither wholly there nor can be applied, or the forced
+   * files among them cannot be registered.
    */
   private async putBack(context: RunContext, fact: WorktreeReleasedFact, now: Inspection): Promise<boolean> {
     if (now.kind !== 'inspected' || now.facts.head !== fact.headSha || now.facts.branch !== fact.branchName) {
       return false;
     }
-    const { patchPath, worktreePath } = fact;
-    if (patchPath !== null) {
-      const { workspace, savedEdits } = this.deps;
-      const request = { worktreePath, patchPath, recordedHost: context.recordedHost };
-      const stillThere = await this.call(async () => workspace?.verifySavedPatch?.call(workspace, request));
-      if (!stillThere.ok || stillThere.value !== true) {
-        const applied = await this.call(async () => savedEdits?.applySavedPatch(request));
-        if (!applied.ok || this.record(applied.value)?.['outcome'] !== 'applied') {
-          return false;
-        }
-      }
+    if (fact.patchPath !== null && !(await this.restoreSavedEdits(context, fact.patchPath, now.facts))) {
+      return false;
     }
     return this.journalFact(context, fact, WORKTREE_RELEASE_UNDONE_VERSION);
+  }
+
+  /** Apply the saved patch unless its edits are there, then register its forced files; false when either did not happen. */
+  private async restoreSavedEdits(context: RunContext, patchPath: string, facts: Inspected): Promise<boolean> {
+    const { workspace, savedEdits } = this.deps;
+    const request = { worktreePath: context.attempt.worktreePath, patchPath, recordedHost: context.recordedHost };
+    const checked = await this.call(async () => workspace?.verifySavedPatch?.call(workspace, request));
+    const there = checked.ok && checked.value === true;
+    // A clean tree holds no saved edit git knows of, so the patch is applied without relying on the check alone.
+    const clean = facts.tracked + facts.untracked + facts.unmerged === 0;
+    if (clean || !there) {
+      const applied = await this.call(async () => savedEdits?.applySavedPatch(request));
+      const answer = applied.ok ? this.record(applied.value) : null;
+      // Ignored files that were applied and never registered leave the tree reading as clean: the patch passes the
+      // check and does not apply a second time.
+      if (answer?.['outcome'] !== 'applied' && !(there && answer?.['reason'] === 'patch-does-not-apply')) {
+        return false;
+      }
+    }
+    const registered = await this.call(async () => savedEdits?.registerForcedFiles(request));
+    return registered.ok && this.record(registered.value)?.['outcome'] === 'registered';
   }
 
   private refusalOf(facts: Inspected, branchName: string): WorktreeReleaseRefusalReason | null {
@@ -947,14 +975,13 @@ export class ReleaseParkedWorktreesUseCase {
   /**
    * Save the worktree's CURRENT edits as a verified patch. The adapter never
    * overwrites a patch, so an existing one (the park-time patch) may be older
-   * than the worktree: it is never relied on and the current state goes to the
-   * next free sibling name (at most 8). With `reuse`, an existing patch that is
-   * byte for byte the current state is taken instead, so a sweep that keeps
-   * refusing the run does not use up the names.
+   * than the worktree: one that differs is never relied on and the current state
+   * goes to the next free sibling name (at most 8). One that is byte for byte
+   * the current state is taken instead, so a sweep that keeps refusing the run
+   * does not use up the names.
    */
   private async savePatch(
     context: RunContext,
-    reuse: boolean,
   ): Promise<{ readonly kind: 'saved'; readonly patchPath: string } | { readonly kind: 'refused'; readonly reason: WorktreeReleaseRefusalReason }> {
     const { workspace } = this.deps;
     const preserve = workspace?.preserveWorktreeEdits;
@@ -964,6 +991,11 @@ export class ReleaseParkedWorktreesUseCase {
     }
     const worktreePath = context.attempt.worktreePath;
     const recordedHost = context.recordedHost;
+    // Asked before a name is taken: such a worktree is kept, with nothing saved and nothing journalled.
+    const difference = await this.call(async () => this.deps.savedEdits?.readStagedDifference({ worktreePath, recordedHost }));
+    if (!difference.ok || this.record(difference.value)?.['outcome'] !== 'none') {
+      return { kind: 'refused', reason: 'patch-failed' };
+    }
     const base = worktreePath + '.' + context.attempt.id;
     let patchPath: string | null = null;
     for (let n = 0; n <= MAX_PATCH_SIBLINGS && patchPath === null; n += 1) {
@@ -978,12 +1010,12 @@ export class ReleaseParkedWorktreesUseCase {
         patchPath = candidate;
       } else if (!(result?.['outcome'] === 'refused' && result['reason'] === 'destination-exists')) {
         return { kind: 'refused', reason: 'patch-failed' };
-      } else if (reuse && (await this.patchIsExact(context, candidate))) {
+      } else if (await this.patchIsExact(context, candidate)) {
         patchPath = candidate;
       }
     }
     if (patchPath === null) {
-      // Every name is taken: keep the worktree rather than reset it unsaved.
+      // Every name is taken: keep the worktree rather than clear it unsaved.
       return { kind: 'refused', reason: 'patch-failed' };
     }
     return { kind: 'saved', patchPath };

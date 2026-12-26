@@ -137,9 +137,9 @@ while IFS="$(printf '\t')" read -r fl p <&3; do
     emit W "$n $lk $rc" "$T/w" ;;
   esac
   case $fl in *i*)
-    g cat-file -e ":$p" >/dev/null 2>&1; ip=$?
+    g cat-file -e ":0:$p" >/dev/null 2>&1; ip=$?
     ir=-
-    if [ "$ip" -eq 0 ]; then g cat-file blob ":$p" >"$T/i" 2>/dev/null; ir=$?; else : >"$T/i"; fi
+    if [ "$ip" -eq 0 ]; then g cat-file blob ":0:$p" >"$T/i" 2>/dev/null; ir=$?; else : >"$T/i"; fi
     emit I "$n $ip $ir" "$T/i"
     if [ "$MODE" = trusted ]; then
       g cat-file -e "$BASE:$p" >/dev/null 2>&1; bp=$?

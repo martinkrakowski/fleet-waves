@@ -41,6 +41,7 @@ import {
   PreflightRunnerPairsUseCase,
   RunnerPreflightAdapter,
   isPlatformRepository,
+  isSeatInactive,
   RUN_JOURNAL_LOCK_WAIT_MS,
   type LaneRunRepositoryAdapter,
   type KillallHaltMarkerPort,
@@ -50,7 +51,6 @@ import {
   type StartLaneRunPort,
   type WorkOrderRepositoryAdapter,
   parkCausesOf,
-  isSeatInactive,
   proxyCreditTransport,
   readInvariantCredit,
   creditFloorUnusableCount,
@@ -60,6 +60,7 @@ import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from
 
 import { baseBranchCiQuestion } from './base-branch-ci.js';
 import { createDryRunFakes } from './conductor-dry-run.js';
+import { isSafeCreditProxyUrl } from './credit-proxy.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-outcomes.js';
 import { types } from 'node:util';
 import { newUlid } from './ulid.js';
@@ -77,21 +78,6 @@ type CreditFloorOption = Pick<ConductorCreditFloor, 'minUsd' | 'readCredit' | 'c
 export function parseCreditFloorUsd(raw: string): number | null {
   const minUsd = /^\d+(?:\.\d+)?$/.test(raw) ? Number(raw) : Number.NaN;
   return minUsd > 0 && minUsd <= CREDIT_FLOOR_MAX_USD ? minUsd : null;
-}
-
-/** True for an HTTP(S) proxy URL without user information, a query or a fragment. */
-function isSafeCreditProxyUrl(baseUrl: string): boolean {
-  try {
-    const parsed = new URL(baseUrl);
-    return (
-      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
-      parsed.username === '' &&
-      parsed.password === '' &&
-      !/[?#]/.test(baseUrl)
-    );
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -138,6 +124,8 @@ async function resolveCreditFloorItems(runtime: FleetCliRuntime): Promise<void> 
  * (H9a2). Only hosts carrying the lane-runner role with a runner block are
  * offered; `maxLanes` defaults to 1 inside the use case when absent. A v1 or
  * absent installation yields `undefined` and keeps the legacy request path.
+ * An agy host that names a `worktreeHost` takes its worktree root and review
+ * route from that host; everything else is its own.
  */
 export function laneRunnerCandidateHosts(
   installation?: FleetInstallation,
@@ -149,12 +137,15 @@ export function laneRunnerCandidateHosts(
   for (const name of Object.keys(installation.hosts)) {
     const host = installation.hosts[name];
     if (!host.roles?.includes('lane-runner') || host.runner === undefined) continue;
+    const worktreeHostName = host.runner.kind === 'agy' ? host.runner.worktreeHost : undefined;
+    const home = worktreeHostName === undefined ? host : installation.hosts[worktreeHostName];
+    if (home?.runner === undefined) continue;
     // KF-14b: a remote review route needs `runner.authFile` over ssh (a
     // deliberate rule of `AttemptReviewLocator.routeFor`); an ssh host
     // without one is marked so the start refuses it before any run.
     const transport = host.transport === 'ssh' ? 'ssh' : 'local';
-    const authFile = host.runner.authFile?.trim() ?? '';
-    const reviewRoute = transport === 'ssh' && authFile === '' ? 'no-auth-file' : 'available';
+    const authFile = home.runner.authFile?.trim() ?? '';
+    const reviewRoute = home.transport === 'ssh' && authFile === '' ? 'no-auth-file' : 'available';
     candidates.push({
       name,
       kind: host.runner.kind,
@@ -165,7 +156,7 @@ export function laneRunnerCandidateHosts(
           : null,
       port: typeof host.runner.port === 'number' ? host.runner.port : null,
       maxLanes: host.runner.maxLanes,
-      worktreeRoot: host.worktreeRoot,
+      worktreeRoot: home.worktreeRoot,
       reviewRoute,
       // AB-TP3B: rank and availability pass through only when present, so an
       // unranked installation keeps the exact candidate shape it had before.
@@ -179,6 +170,19 @@ export function laneRunnerCandidateHosts(
     });
   }
   return candidates;
+}
+
+/**
+ * Whether an implementer or fix chain holds a turned-on step for a seat that runs on the agy lane host. An
+ * installation that declares no chain for either role says nothing, so it answers true.
+ */
+export function agyLaneSeatActive(installation: FleetInstallation | undefined, nowIso: string): boolean {
+  const steps = [...(installation?.chains?.implementer ?? []), ...(installation?.chains?.fix ?? [])];
+  if (steps.length === 0) return true;
+  return steps.some((step) => {
+    const seat = installation?.seats?.find((candidate) => candidate.id === step.seatId);
+    return seat?.tool === 'agy' && !isSeatInactive(step, nowIso) && !isSeatInactive(seat, nowIso);
+  });
 }
 
 /**
@@ -439,39 +443,6 @@ function mergeTrainPartnerWiringOf(
 }
 
 /**
- * R7b2b: the park-escalation wiring: `policy.conductor.escalationSeat` and the primary
- * reviewer's model. Both are omitted when the key is absent or blank; the seat is also
- * omitted when it names no installation seat or a seat with a blank model (never
- * fabricated), and the reviewer model when no reviewer seat resolves a non-blank one.
- */
-export function escalationWiringOf(installation?: FleetInstallation): {
-  readonly escalationSeat?: string;
-  readonly reviewerModel?: string;
-} {
-  const configured = installation?.policy?.conductor?.escalationSeat;
-  if (typeof configured !== 'string' || configured.trim() === '') {
-    return {};
-  }
-  const seats = installation?.seats ?? [];
-  // A turned-off escalation seat is skipped: a park simply does not escalate.
-  const nowIso = new Date().toISOString();
-  const escalation = seats.find(
-    (seat) =>
-      seat.id === configured.trim() &&
-      !isSeatInactive(seat, nowIso) &&
-      !(installation?.chains?.fix ?? []).some((step) => step.seatId === seat.id && isSeatInactive(step, nowIso)),
-  );
-  const reviewerSeatId = installation?.chains?.reviewer?.[0]?.seatId;
-  const chainModel = seats.find((seat) => seat.id === reviewerSeatId)?.model?.trim() ?? '';
-  const v1Model = installation?.reviewer?.model?.trim() ?? '';
-  const reviewerModel = chainModel !== '' ? chainModel : v1Model;
-  return {
-    ...(escalation !== undefined && escalation.model?.trim() !== '' ? { escalationSeat: escalation.id } : {}),
-    ...(reviewerModel !== '' ? { reviewerModel } : {}),
-  };
-}
-
-/**
  * `policy.conductor.slowSuites` as the live conductor uses it. `ci` needs the two-phase gate, and it cannot work with
  * merge train candidates: a candidate's first CI run reports no `gate`, which is the result this mode waits for. Either
  * way the conductor refuses to start instead of waiting on every run.
@@ -540,6 +511,7 @@ export function buildLiveConductorDriver(
     preflight: new RunnerPreflightAdapter({
       hosts: () => candidateHosts ?? [],
       endpointUp: tunnelUp,
+      agySeatActive: () => agyLaneSeatActive(runtime.installation, new Date().toISOString()),
       executionJournal: execution.executionJournal,
       executorForHost: (hostName) => {
         const resolved = execution.executorForHostName(hostName);
@@ -600,6 +572,7 @@ export function buildLiveConductorDriver(
     dispatchAttempt: execution.dispatchAttempt,
     cancelPreparedAttempt,
     worktreeRecovery: instrumentPort(execution.workspace, passRecorder, { '*': 'remote-probe' }),
+    savedEdits: instrumentPort(execution.savedEdits, passRecorder, { '*': 'remote-probe' }),
     // GD1: the same workspace port reads a fix attempt's worktree clean state.
     worktreeInspect: instrumentPort(execution.workspace, passRecorder, { '*': 'remote-probe' }),
     installationSchemaVersion: runtime.installation?.schemaVersion,
@@ -659,8 +632,6 @@ export function buildLiveConductorDriver(
     // carry across a clean base merge. Both need the installation's state
     // directory and forge repository; absent either, the hold keeps waiting.
     ...carryWiringOf(runtime, options.stateDir),
-    // R7b2b: the park escalation seat and the primary reviewer model; absent policy key passes neither.
-    ...escalationWiringOf(runtime.installation),
   });
   const baseBranchCi = baseBranchCiQuestion(runtime.installation, execution.forgeRead);
   const start = new StartLaneRunUseCase({

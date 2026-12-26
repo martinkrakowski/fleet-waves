@@ -25,11 +25,13 @@ import {
 } from '@fleet/installation';
 import type {
   AgyAcknowledgement,
+  AgyHostRunnerSection,
   GateSlotSection,
   HostRole,
   HostRunnerSection,
   HostSection,
   HostTransport,
+  OpencodeHostRunnerSection,
   RunnerCapabilityDeclaration,
 } from '@fleet/installation';
 
@@ -57,6 +59,72 @@ const MAX_ALIAS_LENGTH = 255;
 const MAX_CONTAINER_NAME_LENGTH = 64;
 const MAX_TUNNEL_OFFSET = 1024;
 const CONTAINER_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+/** Bounds on the copy of one present value an edit keeps. */
+const MAX_KEPT_DEPTH = 4;
+const MAX_KEPT_ITEMS = 1024;
+
+/** The host fields an edit merges by a rule of their own, or that a draft must carry. */
+type OwnRuleHostField = 'transport' | 'worktreeRoot' | 'roles' | 'roleAliases' | 'runner' | 'hostd';
+
+/**
+ * The fields an edit keeps when the draft leaves them out. Each record names
+ * every field of its type, so the compiler refuses a new field that is missing.
+ */
+const KEPT_HOST_FIELDS: Readonly<Record<Exclude<keyof HostSection, OwnRuleHostField>, true>> = {
+  sshAlias: true,
+  container: true,
+  tmpDir: true,
+  ciRunnerSlots: true,
+};
+const KEPT_RUNNER_FIELDS: {
+  readonly opencode: Readonly<Record<Exclude<keyof OpencodeHostRunnerSection, 'kind'>, true>>;
+  readonly agy: Readonly<Record<Exclude<keyof AgyHostRunnerSection, 'kind'>, true>>;
+} = {
+  opencode: {
+    port: true,
+    rank: true,
+    availability: true,
+    tunnelOffset: true,
+    authFile: true,
+    capabilities: true,
+    maxLanes: true,
+    gateSlot: true,
+    optional: true,
+    projects: true,
+  },
+  agy: {
+    port: true,
+    rank: true,
+    availability: true,
+    tunnelOffset: true,
+    authFile: true,
+    capabilities: true,
+    maxLanes: true,
+    gateSlot: true,
+    optional: true,
+    agyMode: true,
+    agyAcknowledgement: true,
+    guard: true,
+    worktreeHost: true,
+  },
+};
+/**
+ * The runner fields that also survive a change of the runner kind: every field both kinds carry. The
+ * compiler refuses a new common field that is missing here.
+ */
+const FIELDS_KEPT_ACROSS_KINDS: Readonly<
+  Record<Exclude<keyof OpencodeHostRunnerSection & keyof AgyHostRunnerSection, 'kind'>, true>
+> = {
+  port: true,
+  rank: true,
+  availability: true,
+  tunnelOffset: true,
+  authFile: true,
+  capabilities: true,
+  maxLanes: true,
+  gateSlot: true,
+  optional: true,
+};
 
 /**
  * A plain data record: an object whose prototype is `Object.prototype` or
@@ -605,7 +673,8 @@ function validateHostRoles(
   if (rolesField.length > MAX_ROLES) {
     errors.push(`${path}.roles: must hold at most ${MAX_ROLES} roles`);
   }
-  for (let index = 0; index < rolesField.length; index += 1) {
+  // No more are read than a host may hold: the error above already refuses the draft.
+  for (let index = 0; index < Math.min(rolesField.length, MAX_ROLES); index += 1) {
     if (!Object.hasOwn(rolesField, index)) {
       // A sparse array is refused: a hole would draft a silent undefined role.
       errors.push(
@@ -687,7 +756,8 @@ function validateRoleAliases(
       `${path}.roleAliases: must hold at most ${MAX_ROLE_ALIASES} role aliases`,
     );
   }
-  for (const key of aliasKeys) {
+  // As for the roles: no more are checked than a host may hold.
+  for (const key of aliasKeys.slice(0, MAX_ROLE_ALIASES)) {
     if (!HOST_ROLES.includes(key as HostRole)) {
       errors.push(`${path}.roleAliases: every key must be a known host role`);
       continue;
@@ -825,23 +895,6 @@ export type ApplyHostDraftResult =
 export type ApplyHostDraftMode = 'add' | 'edit';
 
 /**
- * In `edit` mode carry the contract fields the draft does not manage over to
- * the drafted entry, with drafted-precedence: a field the draft supplies
- * wins, and a field the draft omits keeps the existing entry's value.
- * `roleAliases` are the one exception when the draft omits them: the
- * inherited map is pruned to the roles the drafted host still holds, so an
- * edit that drops a role drops that role's alias too.
- * Every other field is the draft's: one the draft omits is dropped, so an
- * edit that moves a host to `local` does not keep the old `sshAlias`.
- * A role alias survives only while the drafted host is an ssh host that
- * still holds that role, and a tunnel offset only while the drafted host
- * has a runner. In `add` mode there is no existing entry, so nothing is
- * carried.
- * Every read goes through own-data guards: a base file carrying
- * `roleAliases: null`, arrays, primitives, non-plain prototypes or throwing
- * getters yields `undefined` and never throws.
- */
-/**
  * The alias map the merged host carries when the draft omits one: the draft's
  * own map wins as supplied; otherwise the inherited map survives only while
  * the drafted host is an ssh host, pruned to the roles the draft still holds.
@@ -880,55 +933,142 @@ function pruneInheritedRoleAliases(
 }
 
 /**
- * The runner the merged host carries: the draft's runner wins, with
- * drafted-precedence on `tunnelOffset` and `optional` — a field the draft
- * omits keeps the existing runner's value. `undefined` when the draft has no
- * runner or no override applies, so the merged host carries none.
+ * A copy of one present value made of plain data only, read without running a
+ * getter. `undefined` when any part of it is not plain data.
+ */
+function copyPlainValue(value: unknown, depth: number): unknown {
+  if (value === null || ['string', 'number', 'boolean'].includes(typeof value)) {
+    return value;
+  }
+  if (depth >= MAX_KEPT_DEPTH) {
+    return undefined;
+  }
+  try {
+    return Array.isArray(value)
+      ? copyPlainArray(value, depth)
+      : copyPlainObject(value, depth);
+  } catch {
+    return undefined;
+  }
+}
+
+function copyPlainArray(value: readonly unknown[], depth: number): unknown[] | undefined {
+  const length = ownDataValue(value, 'length');
+  if (typeof length !== 'number' || length > MAX_KEPT_ITEMS) {
+    return undefined;
+  }
+  const out: unknown[] = [];
+  for (let index = 0; index < length; index += 1) {
+    const item = copyPlainValue(ownDataValue(value, String(index)), depth + 1);
+    if (item === undefined) {
+      return undefined;
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+function copyPlainObject(value: unknown, depth: number): Record<string, unknown> | undefined {
+  const fields = copyOwnData(value);
+  // `copyOwnData` leaves an accessor out: a shorter copy means there was one.
+  if (fields === undefined || Object.keys(fields).length !== Object.keys(value as object).length) {
+    return undefined;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [key, field] of Object.entries(fields)) {
+    if (field === undefined) {
+      continue;
+    }
+    const copy = copyPlainValue(field, depth + 1);
+    if (copy === undefined) {
+      return undefined;
+    }
+    copyOwnDataProperty(out, key, copy);
+  }
+  return out;
+}
+
+/** The present values of `keys` that the drafted record leaves out. */
+function keptFields(
+  keys: readonly string[],
+  present: Record<string, unknown>,
+  drafted: object,
+): Record<string, unknown> {
+  const kept: Record<string, unknown> = {};
+  for (const key of keys) {
+    if (ownDataValue(drafted, key) !== undefined) {
+      continue;
+    }
+    const value = copyPlainValue(ownDataValue(present, key), 0);
+    if (value !== undefined) {
+      copyOwnDataProperty(kept, key, value);
+    }
+  }
+  return kept;
+}
+
+/** The host fields to keep: the ssh alias only while the host stays on ssh. */
+function keptHostKeys(drafted: HostSection, present: Record<string, unknown>): readonly string[] {
+  const staysSsh = drafted.transport === 'ssh' && ownDataValue(present, 'transport') === 'ssh';
+  return Object.keys(KEPT_HOST_FIELDS).filter((key) => key !== 'sshAlias' || staysSsh);
+}
+
+/**
+ * The runner fields to keep. A runner of another kind keeps only the fields
+ * both kinds carry, and an acknowledgement belongs to the
+ * agy mode it was given for.
+ */
+function keptRunnerKeys(
+  drafted: Record<string, unknown>,
+  present: Record<string, unknown>,
+): readonly string[] {
+  const kind = ownDataValue(drafted, 'kind');
+  if ((kind !== 'opencode' && kind !== 'agy') || ownDataValue(present, 'kind') !== kind) {
+    return Object.keys(FIELDS_KEPT_ACROSS_KINDS);
+  }
+  const keys = Object.keys(KEPT_RUNNER_FIELDS[kind]);
+  const mode = ownDataValue(drafted, 'agyMode');
+  return mode === undefined || mode === ownDataValue(present, 'agyMode')
+    ? keys
+    : keys.filter((key) => key !== 'agyAcknowledgement');
+}
+
+/**
+ * The runner the merged host carries: the draft's values win, and a field the
+ * draft leaves out keeps the present runner's value. `undefined` when there is
+ * nothing to add, so the drafted runner (or none) stands as it is.
  */
 function mergeRunnerSection(
-  draftedRunner: HostSection['runner'],
   guardedDraftedRunner: Record<string, unknown> | undefined,
   guardedExistingRunner: Record<string, unknown> | undefined,
 ): HostSection['runner'] | undefined {
-  if (draftedRunner === undefined) {
+  if (guardedDraftedRunner === undefined || guardedExistingRunner === undefined) {
     return undefined;
   }
-  const tunnelOffset =
-    guardedDraftedRunner === undefined
-      ? undefined
-      : readGuardedNumber(ownDataValue(guardedDraftedRunner, 'tunnelOffset')) ??
-        (guardedExistingRunner === undefined
-          ? undefined
-          : readGuardedNumber(
-              ownDataValue(guardedExistingRunner, 'tunnelOffset'),
-            ));
-  // A drafted runner that omits `optional` keeps the existing boolean.
-  const optional =
-    (guardedDraftedRunner === undefined
-      ? undefined
-      : readGuardedBoolean(ownDataValue(guardedDraftedRunner, 'optional'))) ??
-    (guardedExistingRunner === undefined
-      ? undefined
-      : readGuardedBoolean(ownDataValue(guardedExistingRunner, 'optional')));
-  if (tunnelOffset === undefined && optional === undefined) {
+  const kept = keptFields(
+    keptRunnerKeys(guardedDraftedRunner, guardedExistingRunner),
+    guardedExistingRunner,
+    guardedDraftedRunner,
+  );
+  if (Object.keys(kept).length === 0) {
     return undefined;
   }
-  return {
-    ...(guardedDraftedRunner ?? {}),
-    ...(tunnelOffset !== undefined ? { tunnelOffset } : {}),
-    ...(optional !== undefined ? { optional } : {}),
-  } as HostSection['runner'];
+  return { ...guardedDraftedRunner, ...kept } as unknown as HostSection['runner'];
 }
 
+/**
+ * The host an edit files. A field the draft supplies wins and a field it
+ * leaves out keeps its present value. The exceptions: a change of transport
+ * drops the ssh fields, a change of runner kind drops the old kind's own fields,
+ * a draft without a runner has none, and a role alias survives only for a role
+ * the drafted host still holds. Every present value is read through own-data
+ * guards, so no getter runs and nothing throws.
+ */
 function mergeDraftedHost(
   existing: HostSection,
   drafted: HostSection,
 ): HostSection {
   const guardedExisting = copyOwnData(existing);
-  const guardedContainer =
-    guardedExisting === undefined
-      ? undefined
-      : ownDataValue(guardedExisting, 'container');
   const guardedRunner =
     guardedExisting === undefined
       ? undefined
@@ -946,13 +1086,12 @@ function mergeDraftedHost(
       ? undefined
       : copyOwnData(drafted.runner);
 
-  const container = drafted.container ?? readGuardedString(guardedContainer);
+  const kept =
+    guardedExisting === undefined
+      ? {}
+      : keptFields(keptHostKeys(drafted, guardedExisting), guardedExisting, drafted);
   const roleAliases = pruneInheritedRoleAliases(guardedAliases, drafted);
-  const runner = mergeRunnerSection(
-    drafted.runner,
-    guardedDraftedRunner,
-    guardedRunner,
-  );
+  const runner = mergeRunnerSection(guardedDraftedRunner, guardedRunner);
 
   const hostd = mergeHostd(
     drafted,
@@ -965,7 +1104,7 @@ function mergeDraftedHost(
 
   return {
     ...draftedWithoutHostd,
-    ...(container !== undefined ? { container } : {}),
+    ...kept,
     ...(roleAliases !== undefined ? { roleAliases } : {}),
     ...(runner !== undefined ? { runner } : {}),
     ...(hostd !== undefined ? { hostd } : {}),
@@ -1002,19 +1141,11 @@ function mergeHostd(
 }
 
 /**
- * The guarded scalar reads over a copied own-data record: a value that is not
+ * The guarded scalar read over a copied own-data record: a value that is not
  * the expected plain type is absent, never carried.
  */
 function readGuardedString(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
-}
-
-function readGuardedBoolean(value: unknown): boolean | undefined {
-  return typeof value === 'boolean' ? value : undefined;
-}
-
-function readGuardedNumber(value: unknown): number | undefined {
-  return typeof value === 'number' ? value : undefined;
 }
 
 /**
@@ -1023,7 +1154,7 @@ function readGuardedNumber(value: unknown): number | undefined {
  * object whose `hosts` record is the current one plus the drafted entry. In
  * `add` mode a name already in the file is refused with `reason: "exists"`;
  * in `edit` mode a name that is not there is refused with `reason: "missing"`
- * and the contract fields the draft does not manage survive from the existing
+ * and the fields the draft leaves out survive from the existing
  * entry.
  * A file of schema version 1 carries no hosts and converting one is a mapping
  * step of its own (the conversion forces the isolation acknowledgement), so

@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { toneClassKey, type SemanticTone } from './tone';
 import classes from './StatCard.module.css';
@@ -23,6 +24,7 @@ export function StatCard({
   className,
   style,
 }: StatCardProps) {
+  const labelId = useId();
   const toneKey = toneClassKey(tone);
   const clamped =
     typeof progress === 'number' ? Math.min(100, Math.max(0, progress)) : undefined;
@@ -32,7 +34,9 @@ export function StatCard({
       style={style}
     >
       <div className={classes.topRow}>
-        <span className={classes.label}>{label}</span>
+        <span id={labelId} className={classes.label}>
+          {label}
+        </span>
         {icon != null ? (
           <span
             className={[classes.icon, classes[toneKey] ?? classes.toneNeutral]
@@ -50,6 +54,7 @@ export function StatCard({
         <div
           className={classes.progressTrack}
           role="progressbar"
+          aria-labelledby={labelId}
           aria-valuenow={Math.round(clamped)}
           aria-valuemin={0}
           aria-valuemax={100}

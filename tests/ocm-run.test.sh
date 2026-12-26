@@ -22,6 +22,7 @@ finish() {
   [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null
   # Only a pid that still belongs to this test run: a recorded pid may have ended and been reused.
   for p in $(cat "$T/pids" "$T/fakepids" 2>/dev/null); do
+    kill -0 "$p" 2>/dev/null || continue
     case "$(ps -o args= -p "$p" 2>/dev/null)" in
       *"$T"* | *ocm-run.test*) kill -9 "$p" 2>/dev/null ;;
     esac
@@ -454,7 +455,11 @@ busy() { printf '%s\n%s\n' "${3:-busy}" "$2" > "$T/sessions/$1"; }
 # A fake client outlives its test when only the session was aborted (--abort stops the
 # session, not the watching client): left running, it deletes its session file when it ends,
 # which can be the next test's id. Every test therefore starts with no fake client alive.
+# "$T/fakepids" only grows and nearly every pid in it has ended. "kill -0" is a shell builtin that
+# rules those out at no cost; one ps per ended pid makes the run take past 30 minutes on a host
+# with thousands of processes.
 fake_alive() {
+  kill -0 "$1" 2>/dev/null || return 1
   case "$(ps -o args= -p "$1" 2>/dev/null)" in
     *"$T/bin/opencode"*) return 0 ;;
   esac
@@ -1163,6 +1168,66 @@ clear_all; busy ses_http9 "$D"
 out=$(run OCM_ALLOW_BUSY=1 -- --detach --dir "$D" -s ses_http9 "p" 2>&1); rc=$?
 check "D5: an active caller -s id is refused with exit 75 under OCM_ALLOW_BUSY=1" '[ "$rc" = 75 ] && echo "$out" | grep -q "already running; --detach needs an idle session"'
 check "D5: the refused active id launched no client and was not interrupted" '[ ! -s "$T/args.log" ] && ! grep -q ses_http9 "$T/interrupts" && [ -e "$T/sessions/ses_http9" ]'
+
+# The detached log in a local worktree is opened only as a plain file in a real .lane folder.
+linked() { clear_all; L3="$T/linkwt"; rm -rf "$L3" "$T/elsewhere" "$T/keep"; mkdir -p "$L3" "$T/elsewhere"; printf 'keep me\n' > "$T/keep"; }
+refused() { [ "$rc" = 1 ] && grep -q "$1; not writing the detached log" "$T/out" && [ ! -s "$T/args.log" ] && grep -q "^ses_http1$" "$T/interrupts"; }
+
+linked; ln -s "$T/elsewhere" "$L3/.lane"
+run -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+check "a linked .lane folder is refused" 'refused "is not a real folder" && [ -z "$(ls -A "$T/elsewhere")" ]'
+linked; ln -s "$T/elsewhere" "$L3/.lane"; printf 'created\n%s\n' "$L3" > "$T/sessions/ses_http9"
+run -- --detach --dir "$L3" -s ses_http9 "p" > "$T/out" 2>&1; rc=$?
+check "a linked .lane folder never aborts the caller's own id" '[ "$rc" = 1 ] && [ ! -s "$T/args.log" ] && [ ! -s "$T/interrupts" ]'
+
+linked; mkdir "$L3/.lane"; ln -s "$T/keep" "$L3/.lane/ocm-run.ses_http1.log"
+run -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+check "a linked log is refused and its target is unchanged" 'refused "is not a plain file" && [ "$(cat "$T/keep")" = "keep me" ]'
+linked; mkdir "$L3/.lane"; ln -s "$T/keep" "$L3/.lane/ocm-run.ses_http9.log"; printf 'created\n%s\n' "$L3" > "$T/sessions/ses_http9"
+run -- --detach --dir "$L3" -s ses_http9 "p" > "$T/out" 2>&1; rc=$?
+check "a linked log of a resumed session is refused and its id is not aborted" '[ "$rc" = 1 ] && [ ! -s "$T/args.log" ] && [ ! -s "$T/interrupts" ] && [ "$(cat "$T/keep")" = "keep me" ]'
+linked; mkdir "$L3/.lane"; ln -s "$T/elsewhere/absent" "$L3/.lane/ocm-run.ses_http1.log"
+run -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+check "a log that is a link to nothing is refused" 'refused "is not a plain file" && [ ! -e "$T/elsewhere/absent" ]'
+linked; mkdir -p "$L3/.lane/ocm-run.ses_http1.log"
+run -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+check "a folder with the log name is refused" 'refused "is not a plain file"'
+
+linked; mkdir "$L3/.lane"; ln "$T/keep" "$L3/.lane/ocm-run.ses_http1.log"
+run -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+check "a log with a second name is refused and the other name keeps its content" 'refused "has another name" && [ "$(cat "$T/keep")" = "keep me" ]'
+linked; mkdir "$L3/.lane" "$T/nofind.d" 2>/dev/null; : > "$L3/.lane/ocm-run.ses_http1.log"
+printf '#!/bin/sh\nexit 1\n' > "$T/nofind.d/find"; chmod +x "$T/nofind.d/find"
+run PATH="$T/nofind.d:$T/bin:$PATH" -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+check "a log whose link count cannot be read is refused" 'refused "could not read the link count of .*"'
+
+linked; mkdir "$L3/.lane"; printf 'old content\n' > "$L3/.lane/ocm-run.ses_http1.log"
+run FAKE_TICKS=50 -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+# The fake client lists the session just before it writes the line: wait for the line.
+j=0
+while ! grep -q "a line on stderr" "$L3/.lane/ocm-run.ses_http1.log" && [ "$j" -lt 50 ]; do sleep 0.1; j=$((j + 1)); done
+check "a plain log of an earlier run is written again" '[ "$rc" = 0 ] && grep -q "a line on stderr" "$L3/.lane/ocm-run.ses_http1.log" && ! grep -q "old content" "$L3/.lane/ocm-run.ses_http1.log"'
+
+# The retry launches a second time, so the log is checked again then.
+linked; : > "$T/locked-once"
+runbg OCM_RETRY_SLEEP=4 OCM_START_MAX=30 -- --detach --dir "$L3" "p" > "$T/out" 2>&1; bg=$!
+j=0
+while ! grep -q "retrying once" "$T/out" 2>/dev/null && [ "$j" -lt 100 ]; do sleep 0.1; j=$((j + 1)); done
+rm -f "$L3/.lane/ocm-run.ses_http1.log"; ln -s "$T/keep" "$L3/.lane/ocm-run.ses_http1.log"
+wait "$bg"; rc=$?
+check "a log turned into a link before the retry is refused" '[ "$rc" = 1 ] && grep -q "is not a plain file" "$T/out" && [ "$(wc -l < "$T/args.log" | tr -d " ")" = 1 ] && grep -q "^ses_http1$" "$T/interrupts" && [ "$(cat "$T/keep")" = "keep me" ]'
+
+linked; : > "$T/locked-once"
+runbg OCM_RETRY_SLEEP=4 OCM_START_MAX=30 -- --detach --dir "$L3" "p" > "$T/out" 2>&1; bg=$!
+j=0
+while ! grep -q "retrying once" "$T/out" 2>/dev/null && [ "$j" -lt 100 ]; do sleep 0.1; j=$((j + 1)); done
+rm -f "$L3/.lane/ocm-run.ses_http1.log"; ln "$T/keep" "$L3/.lane/ocm-run.ses_http1.log"
+wait "$bg"; rc=$?
+check "a log given a second name before the retry is refused and keeps its content" '[ "$rc" = 1 ] && grep -q "has another name" "$T/out" && [ "$(wc -l < "$T/args.log" | tr -d " ")" = 1 ] && grep -q "^ses_http1$" "$T/interrupts" && [ "$(cat "$T/keep")" = "keep me" ]'
+
+clear_all
+run OCM_RETRY_SLEEP=x -- --dir "$D" "p" > "$T/out" 2>&1; rc=$?
+check "OCM_RETRY_SLEEP is checked without --detach too" '[ "$rc" = 2 ] && grep -q "OCM_RETRY_SLEEP must be a whole number" "$T/out" && ! grep -q "^POST /api/session$" "$T/http.log" && [ ! -s "$T/args.log" ]'
 
 # --- 8b. SEATHLTH-1: a structured provider error of THIS session, before it lists, ends --detach at once.
 # The fake client writes the error line to the detached log (its stdout) and waits; "wait-event" makes the

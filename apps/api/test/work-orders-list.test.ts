@@ -130,6 +130,33 @@ describe("GET /v1/work-orders", () => {
     expect(unknownBody.result).toEqual({ outcome: "unknown", reason: "store-unreadable" });
   });
 
+  it("refuses every query name it does not know", async () => {
+    configureApi();
+    seed();
+    const queries = [
+      "?nowIso=2026-10-01T00:00:00.000Z",
+      "?__proto__=x",
+      "?constructor=x",
+      "?prototype=x",
+      "?%5F_proto__=x",
+      "?LIMIT=1",
+      "?limit=1&nowIso=x",
+    ];
+    for (const query of queries) {
+      const res = await get(query);
+      expect(res.status, query).toBe(400);
+      const refused = await res.json();
+      expect(refused.code, query).toBe("INVALID_REQUEST");
+      expect(refused.result, query).toEqual({ outcome: "rejected", reason: "invalid-request" });
+    }
+  });
+
+  it("answers 501 before it looks at the query when it is not configured", async () => {
+    const res = await get("?nowIso=x&__proto__=x");
+    expect(res.status).toBe(501);
+    expect((await res.json()).code).toBe("NOT_IMPLEMENTED");
+  });
+
   it("writes nothing for a corrupt store", async () => {
     configureApi();
     const corrupt = "{ not valid json";

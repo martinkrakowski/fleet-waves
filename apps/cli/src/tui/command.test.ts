@@ -311,11 +311,16 @@ interface Timer {
 
 /** What one read route answers: a good list, a refusal, or a reply the test releases later. */
 type Reply = 'good' | 'fail' | 'held';
+/**
+ * How a held request ends; `lost` is a connection that drops with no answer and
+ * `control-reason` a 422 whose reason text carries control characters.
+ */
+type Release = 'good' | 'fail' | 'lost' | 'control-reason';
 
 interface OfflineShell {
   readonly calls: Array<{ url: string; method: string }>;
   readonly timers: Timer[];
-  readonly held: Array<(reply: 'good' | 'fail') => void>;
+  readonly held: Array<(reply: Release) => void>;
   readonly route: { questions: Reply; permissions: Reply; runs: 'good' | 'fail'; write: 'good' | 'held' };
   readonly clock: { now: string };
   readonly props: () => Props & { stale?: boolean; readAtIso: string };
@@ -327,7 +332,10 @@ interface OfflineShell {
   readonly finish: () => Promise<number>;
 }
 
-async function offlineShell(runsAtStart: 'good' | 'fail' = 'good'): Promise<OfflineShell> {
+async function offlineShell(
+  runsAtStart: 'good' | 'fail' = 'good',
+  argv: readonly string[] = ['--thread-id', 'th-1'],
+): Promise<OfflineShell> {
   const calls: OfflineShell['calls'] = [];
   const timers: Timer[] = [];
   const held: OfflineShell['held'] = [];
@@ -336,17 +344,29 @@ async function offlineShell(runsAtStart: 'good' | 'fail' = 'good'): Promise<Offl
   let draws = 0;
   const good = fetchScript([]);
   const refused = { status: 503, text: async () => JSON.stringify({ error: 'Unavailable' }) } as unknown as Response;
+  const controlReason = {
+    status: 422,
+    text: async () => JSON.stringify({ code: 'REFUSED', result: { reason: 'bad\u001b[31m\u0007\nvalue\u009b' } }),
+  } as unknown as Response;
   const fetchImpl = (async (url: string, init: RequestInit) => {
     calls.push({ url: String(url), method: String(init.method) });
     const isWrite = init.method === 'POST';
     const chosen = isWrite ? route.write : route[String(url).includes('/permissions') ? 'permissions' : 'questions'];
-    const settle = (reply: 'good' | 'fail') => (reply === 'good' ? good(url, init) : Promise.resolve(refused));
+    const settle = (reply: Release) => {
+      if (reply === 'lost') {
+        return Promise.reject(new Error('connection lost'));
+      }
+      if (reply === 'control-reason') {
+        return Promise.resolve(controlReason);
+      }
+      return reply === 'good' ? good(url, init) : Promise.resolve(refused);
+    };
     if (chosen !== 'held') {
       return settle(chosen);
     }
-    return new Promise<Response>((resolve) => {
+    return new Promise<Response>((resolve, reject) => {
       held.push((reply) => {
-        void settle(reply).then(resolve);
+        void settle(reply).then(resolve, reject);
       });
     });
   }) as unknown as typeof fetch;
@@ -367,7 +387,7 @@ async function offlineShell(runsAtStart: 'good' | 'fail' = 'good'): Promise<Offl
     },
   };
   const h = recordingRender();
-  const run = tuiCommand(['--thread-id', 'th-1'], captureIo(), runtime, {
+  const run = tuiCommand(argv, captureIo(), runtime, {
     interactive: true,
     render: (tree) => {
       const rendered = h.render(tree);
@@ -596,6 +616,86 @@ describe('tuiCommand offline display', () => {
     await shell.finish();
   });
 
+  it('shows the write status above the runs when the screen moved to Runs during the write', async () => {
+    const shell = await offlineShell();
+    const runs = [...shell.props().rows];
+    await shell.act('next');
+    shell.route.write = 'held';
+    await confirmAnswer(shell);
+    await shell.act('prev');
+    expect(shell.props().rows).toEqual(runs);
+    shell.held[0]('good');
+    await flush();
+    expect(runs.length).toBeGreaterThan(0);
+    expect(shell.props().rows).toEqual(['answer recorded', ...runs]);
+    await shell.act('reload');
+    expect(shell.props().rows).toEqual(runs);
+    await shell.finish();
+  });
+
+  it('shows an unknown outcome above the runs when the screen moved to Runs during the write', async () => {
+    const shell = await offlineShell();
+    const runs = [...shell.props().rows];
+    await shell.act('next');
+    shell.route.write = 'held';
+    await confirmAnswer(shell);
+    await shell.act('prev');
+    shell.held[0]('lost');
+    await flush();
+    expect(shell.props().rows).toHaveLength(runs.length + 1);
+    expect(shell.props().rows[0]).toMatch(/^outcome unknown: .+; check the list before you try again$/);
+    expect(shell.props().rows.slice(1)).toEqual(runs);
+    await shell.finish();
+  });
+
+  it('shows a write status with its control characters replaced by spaces', async () => {
+    const shell = await offlineShell();
+    const runs = [...shell.props().rows];
+    await shell.act('next');
+    shell.route.write = 'held';
+    await confirmAnswer(shell);
+    await shell.act('prev');
+    shell.held[0]('control-reason');
+    await flush();
+    expect(shell.props().rows).toEqual(['refused: bad [31m  value ', ...runs]);
+    await shell.finish();
+  });
+
+  it('shows the write status above a notice screen reached during the write', async () => {
+    const shell = await offlineShell('good', []);
+    await shell.act('next');
+    shell.route.write = 'held';
+    await confirmAnswer(shell);
+    await shell.act('next');
+    const notice = [...shell.props().rows];
+    expect(notice).toEqual(['thread id not set (pass --thread-id <id>)']);
+    shell.held[0]('good');
+    await flush();
+    expect(shell.props().rows).toEqual(['answer recorded', ...notice]);
+    await shell.act('reload');
+    expect(shell.props().rows).toEqual(notice);
+    await shell.finish();
+  });
+
+  it('leaves the write status out of the offline copy of Runs', async () => {
+    const shell = await offlineShell();
+    const runs = [...shell.props().rows];
+    await shell.act('next');
+    shell.route.write = 'held';
+    await confirmAnswer(shell);
+    await shell.act('prev');
+    shell.held[0]('good');
+    await flush();
+    expect(shell.props().rows[0]).toBe('answer recorded');
+    shell.route.runs = 'fail';
+    await shell.act('reload');
+    expect(shell.props().rows).toEqual([
+      'offline, last known just now: lane runs not read (actions disabled)',
+      ...runs,
+    ]);
+    await shell.finish();
+  });
+
   it('keeps the last runs and the last permissions when their read fails', async () => {
     const shell = await offlineShell();
     const runs = [...shell.props().rows];
@@ -638,5 +738,213 @@ describe('tuiCommand offline display', () => {
     expect(shell.props().onRawInput).toBeUndefined();
     expect(shell.timers.map((timer) => timer.cleared)).toEqual([true, false]);
     await shell.finish();
+  });
+});
+
+/** A shell that holds only a session secret, with an exchange the test controls. */
+async function signInShell() {
+  const calls: Array<{ url: string; method: string; body: unknown }> = [];
+  const timers: Array<() => void> = [];
+  const held: Array<() => void> = [];
+  const exchange: { mode: 'good' | 'down' | 'held' | 'cut'; status: number } = { mode: 'down', status: 0 };
+  const good = fetchScript(calls);
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    if (!String(url).endsWith('/sessions/exchange') || exchange.mode === 'good') {
+      return good(url, init);
+    }
+    calls.push({ url: String(url), method: String(init.method), body: null });
+    if (exchange.mode === 'down') {
+      throw new Error('down');
+    }
+    if (exchange.mode === 'cut') {
+      const body = new ReadableStream({ pull: (stream) => stream.error(new Error('cut')) });
+      return new Response(body, { status: exchange.status });
+    }
+    return new Promise<Response>((resolve) => {
+      held.push(() => {
+        // Answered without a second record: the call is already in `calls`.
+        void fetchScript([])(url, init).then(resolve);
+      });
+    });
+  }) as unknown as typeof fetch;
+  const h = recordingRender();
+  const run = tuiCommand(['--thread-id', 'th-1'], captureIo(), makeRuntime(), {
+    interactive: true, render: h.render, nowIso: () => NOW,
+    apiUrl: 'http://api.test', sessionSecret: 'session-secret', fetchImpl,
+    retryTimers: { setTimer: (callback) => timers.push(callback), clearTimer: () => {} },
+  });
+  await flush();
+  const props = () => h.latest() as unknown as Props;
+  return {
+    calls,
+    timers,
+    held,
+    exchange,
+    props,
+    exchanges: () => calls.filter((c) => c.url.endsWith('/sessions/exchange')).length,
+    act: async (action: string) => {
+      props().onAction(action);
+      await flush();
+    },
+    finish: async () => {
+      h.finish();
+      await run;
+    },
+  };
+}
+
+describe('tuiCommand sign-in after an offline start', () => {
+  it('exchanges the secret again after the API was not reachable and then reads the screen', async () => {
+    const shell = await signInShell();
+    await shell.act('next');
+    expect(shell.exchanges()).toBe(1);
+    shell.exchange.mode = 'good';
+    shell.timers[0]?.();
+    await flush();
+    expect(shell.exchanges()).toBe(2);
+    expect(shell.props().inputLines?.join('\n')).toContain('q-1');
+    await shell.act('reload');
+    expect(shell.exchanges()).toBe(2);
+    await shell.finish();
+  });
+
+  it('shows why there is no token while the exchange cannot be reached', async () => {
+    const shell = await signInShell();
+    await shell.act('next');
+    expect(shell.props().rows).toEqual(['questions not read: network-error']);
+    await shell.act('next');
+    expect(shell.props().rows).toEqual(['permissions not read: network-error']);
+    await shell.finish();
+  });
+
+  it('sends no write while the exchange cannot be reached', async () => {
+    const shell = await signInShell();
+    const pressWriteKeys = async () => {
+      for (const key of [{ input: '', return: true }, { input: 'a' }, { input: 'y' }]) {
+        shell.props().onRawInput?.(key);
+        await flush();
+      }
+    };
+    await shell.act('next');
+    await pressWriteKeys();
+    shell.timers[0]?.();
+    await flush();
+    await pressWriteKeys();
+    expect(shell.props().onRawInput).toBeUndefined();
+    expect(shell.props().rows).toEqual(['questions not read: network-error']);
+    expect(shell.calls.map((c) => c.url)).toEqual(Array(2).fill('http://api.test/sessions/exchange'));
+    await shell.finish();
+  });
+
+  it('names no unknown outcome when only the exchange request failed', async () => {
+    const shell = await signInShell();
+    await shell.act('next');
+    for (const key of [{ input: '', return: true }, { input: 'a' }, { input: 'y' }]) {
+      shell.props().onRawInput?.(key);
+      await flush();
+    }
+    expect(shell.props().rows.join('\n')).not.toContain('outcome unknown');
+    expect(shell.calls.filter((c) => !c.url.endsWith('/sessions/exchange'))).toEqual([]);
+    await shell.finish();
+  });
+
+  it('sends the secret once when the body of a 403 answer is cut off', async () => {
+    const shell = await signInShell();
+    shell.exchange.mode = 'cut';
+    shell.exchange.status = 403;
+    await shell.act('next');
+    expect(shell.exchanges()).toBe(1);
+    expect(shell.timers.length).toBeGreaterThan(0);
+    shell.timers.at(-1)?.();
+    await flush();
+    await shell.act('reload');
+    expect(shell.exchanges()).toBe(1);
+    await shell.finish();
+  });
+
+  it('sends the secret again when the body of a 502 answer is cut off', async () => {
+    const shell = await signInShell();
+    shell.exchange.mode = 'cut';
+    shell.exchange.status = 502;
+    await shell.act('next');
+    expect(shell.exchanges()).toBe(1);
+    shell.timers.at(-1)?.();
+    await flush();
+    expect(shell.exchanges()).toBe(2);
+    await shell.finish();
+  });
+
+  it('two reads at the same time share one exchange', async () => {
+    const shell = await signInShell();
+    shell.exchange.mode = 'held';
+    await shell.act('next');
+    await shell.act('reload');
+    expect(shell.exchanges()).toBe(1);
+    shell.held[0]?.();
+    await flush();
+    expect(shell.exchanges()).toBe(1);
+    expect(shell.props().inputLines?.join('\n')).toContain('q-1');
+    await shell.finish();
+  });
+});
+
+/** A shell whose reads succeed and whose writes get the given status. */
+async function writeShell(status: number, screen: 'next' | 'prev') {
+  const calls: Array<{ url: string; method: string; body: unknown }> = [];
+  const good = fetchScript(calls);
+  const fetchImpl = (async (url: string, init: RequestInit) => {
+    if (init.method !== 'POST') {
+      return good(url, init);
+    }
+    calls.push({ url: String(url), method: 'POST', body: null });
+    return new Response(JSON.stringify({ code: 'REFUSED', result: null }), { status });
+  }) as unknown as typeof fetch;
+  const h = recordingRender();
+  const run = tuiCommand(['--thread-id', 'th-1'], captureIo(), makeRuntime(), {
+    interactive: true, render: h.render, nowIso: () => NOW, apiUrl: 'http://api.test', token: 'tok', fetchImpl,
+  });
+  await flush();
+  const props = () => h.latest() as unknown as Props;
+  props().onAction(screen);
+  await flush();
+  const press = async (keys: ReadonlyArray<{ input: string; return?: boolean }>) => {
+    for (const key of keys) {
+      props().onRawInput?.(key);
+      await flush();
+    }
+  };
+  return {
+    calls,
+    press,
+    text: () => (props().inputLines ?? props().rows).join('\n'),
+    finish: async () => {
+      h.finish();
+      await run;
+    },
+  };
+}
+
+describe('tuiCommand after a write that failed', () => {
+  const writes = [
+    { name: 'answer', screen: 'next', key: 'a', suffix: '/answers', read: '/v1/questions?state=open' },
+    { name: 'verdict', screen: 'prev', key: 'd', suffix: '/verdict', read: '/permissions?state=pending' },
+  ] as const;
+
+  describe.each(writes)('for one $name', ({ screen, key, suffix, read }) => {
+    it.each([
+      [500, 'outcome unknown: server-error; check the list before you try again'],
+      [403, 'refused: forbidden'],
+    ])('shows the text for status %i, posts once and reads the list again', async (status, text) => {
+      const shell = await writeShell(status, screen);
+      await shell.press([{ input: '', return: true }, { input: key }, { input: 'y' }]);
+      expect(shell.text().split('\n')).toContain(text);
+      const writesSent = shell.calls.filter((c) => c.method === 'POST');
+      expect(writesSent).toHaveLength(1);
+      expect(writesSent[0].url.endsWith(suffix)).toBe(true);
+      const after = shell.calls.slice(shell.calls.indexOf(writesSent[0]) + 1);
+      expect(after.map((c) => c.method)).toEqual(['GET']);
+      expect(after[0].url.endsWith(read)).toBe(true);
+      await shell.finish();
+    });
   });
 });

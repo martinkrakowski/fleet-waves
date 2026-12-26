@@ -12,6 +12,7 @@ import {
   gatherBoardFacts,
   BOARD_SOURCES,
 } from '@fleet/work-execution';
+import { OwnerItemsReadAdapter } from '../../../infrastructure/adapters/OwnerItemsReadAdapter.adapter.js';
 import type {
   BoardOwnerItemFact,
   BoardQuestionFact,
@@ -851,6 +852,47 @@ describe('ReadWorkBoardUseCase', () => {
       { nowIso: NOW, slotBudget: 4 },
     );
     expect(readingOf(facts.sources, 'attention')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
+  });
+});
+
+describe('ReadWorkBoardUseCase over a long question history', () => {
+  const LANE = `${PROJECT_ID}/${PLAN_ID}/A1`;
+
+  function record(questionId: string, state: string, answer: unknown): Record<string, unknown> {
+    return { questionId, title: 'Question title', state, askedAt: EARLIER, blocks: [{ kind: 'lane', ref: LANE }], answer };
+  }
+
+  it('keeps rejected and expired questions gating their lane and gives a closed one no entry', async () => {
+    const accepted = { shape: 'accept', optionId: 'opt-1', text: null };
+    const records = [
+      ...Array.from({ length: 300 }, (_, index) => record(`q-closed-${index}`, 'answered', accepted)),
+      record('q-referenced-closed', 'acknowledged', accepted),
+      record('q-rejected', 'rejected', { shape: 'reject', optionId: null, text: null }),
+      record('q-expired', 'expired', null),
+    ];
+    const item = ownerItem({ refs: [{ kind: 'question', id: 'q-referenced-closed' }] });
+    const useCase = new ReadWorkBoardUseCase({
+      ...completeDeps(),
+      merges: { listMergeRecords: async () => [] },
+      ownerItems: new OwnerItemsReadAdapter(
+        {
+          listOwnerItems: (async () => ({
+            outcome: 'listed',
+            items: [{ item, revision: 1, gating: false, gatedBlocks: [] }],
+            truncated: false,
+          })) as never,
+          listOwnerQuestions: (async () => ({ questions: records, page: { outcome: 'page', nextBefore: null } })) as never,
+        },
+        () => NOW,
+      ),
+      nowIso: () => NOW,
+    });
+    const result = await useCase.readWorkBoard({ slotBudget: 4 });
+    if (result.outcome !== 'read') throw new Error(`refused: ${result.reason}`);
+    expect(readingOf(result.board.sources, 'questions').status).toBe('read');
+    const questionEntries = result.board.ownerItems.filter((entry) => entry.origin === 'question');
+    expect(questionEntries.map((entry) => entry.id).sort()).toEqual(['q-expired', 'q-rejected']);
+    expect(questionEntries.map((entry) => entry.gatesLanes)).toEqual([[LANE], [LANE]]);
   });
 });
 

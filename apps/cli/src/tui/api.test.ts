@@ -1,3 +1,6 @@
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -53,6 +56,28 @@ describe('createTuiApiClient', () => {
     expect(calls[0].url).toBe(`${BASE}/v1/questions?state=open`);
     expect(calls[0].url).not.toContain(TOKEN);
     expect((calls[0].init.headers as Record<string, string>).authorization).toBe(`Bearer ${TOKEN}`);
+  });
+
+  it('the terminal client follows no redirect', async () => {
+    const paths: string[] = [];
+    const server = createServer((request, response) => {
+      paths.push(request.url ?? '');
+      if (request.url === '/elsewhere') {
+        response.writeHead(200).end(JSON.stringify(okQuestions([])));
+        return;
+      }
+      response.writeHead(302, { location: '/elsewhere' }).end();
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const { port } = server.address() as AddressInfo;
+      const api = createTuiApiClient({ baseUrl: `http://127.0.0.1:${port}`, token: TOKEN });
+      expect(await api.listOpenQuestions()).toEqual({ ok: false, reason: 'network-error' });
+      expect(paths).toEqual(['/v1/questions?state=open']);
+    } finally {
+      server.closeAllConnections();
+      server.close();
+    }
   });
 
   it('refuses when baseUrl is empty', async () => {
@@ -173,7 +198,8 @@ describe('createTuiApiClient', () => {
       [418, {}, 'unexpected-status'],
     ];
     for (const [status, body, reason] of cases) {
-      expect(await client(fakeFetch(status, body)).answerQuestion({ questionId: 'q', questionRevision: 1, shape: 'accept' })).toEqual({ ok: false, reason });
+      const result = await client(fakeFetch(status, body)).answerQuestion({ questionId: 'q', questionRevision: 1, shape: 'accept' });
+      expect(result).toMatchObject({ ok: false, reason });
     }
   });
 
@@ -203,7 +229,7 @@ describe('createTuiApiClient', () => {
     expect(await api.givePermissionVerdict('t', '\ud800', 'allow')).toEqual({ ok: false, reason: 'invalid-id' });
     expect(called).toBe(false);
     const noFlag = await client(fakeFetch(200, { code: 'OK', result: { outcome: 'answered' } })).answerQuestion({ questionId: 'q', questionRevision: 1, shape: 'accept' });
-    expect(noFlag).toEqual({ ok: false, reason: 'malformed-envelope' });
+    expect(noFlag).toEqual({ ok: false, reason: 'malformed-envelope', outcomeUnknown: true });
   });
 
   it('lists pending permissions and carries the first verdict of a 409 conflict', async () => {
@@ -216,7 +242,103 @@ describe('createTuiApiClient', () => {
   });
 });
 
+const rejects = (async () => {
+  throw new Error('down');
+}) as unknown as typeof fetch;
+const stalls = ((_url: string, init: RequestInit) =>
+  new Promise((_resolve, reject) => {
+    init.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+  })) as unknown as typeof fetch;
+const cutBody = (status: number) =>
+  (async () =>
+    new Response(new ReadableStream({ pull: (stream) => stream.error(new Error('cut')) }), { status })) as unknown as typeof fetch;
+
+const WRITES = [
+  {
+    name: 'an answer',
+    send: (fetchImpl: typeof fetch, token?: string | null) =>
+      client(fetchImpl, token, { timeoutMs: 10 }).answerQuestion({ questionId: 'q', questionRevision: 1, shape: 'accept' }),
+  },
+  {
+    name: 'a verdict',
+    send: (fetchImpl: typeof fetch, token?: string | null) =>
+      client(fetchImpl, token, { timeoutMs: 10 }).givePermissionVerdict('t', 'r', 'allow'),
+  },
+];
+
+describe.each(WRITES)('the outcome of $name', ({ send }) => {
+  it.each([
+    ['the fetch fails', rejects, 'network-error'],
+    ['the request times out', stalls, 'request-timeout'],
+    ['a 200 body is cut off', cutBody(200), 'network-error'],
+    ['a 200 body is not JSON', fakeFetch(200, '<html>'), 'invalid-response'],
+    ['a 200 body is too large', fakeFetch(200, 'x'.repeat(MAX_RESPONSE_BYTES + 1)), 'response-too-large'],
+    ['a 403 body is not JSON', fakeFetch(403, '<html>'), 'invalid-response'],
+    ['a 200 envelope cannot be read', fakeFetch(200, { code: 'OK', result: {} }), 'malformed-envelope'],
+    ['the status is 500', fakeFetch(500, {}), 'server-error'],
+    ['the status is 503', fakeFetch(503, {}), 'store-unavailable'],
+    ['the status is not listed', fakeFetch(429, {}), 'unexpected-status'],
+    ['the body of a 500 is cut off', cutBody(500), 'network-error'],
+  ])('is not known when %s', async (_name, fetchImpl, reason) => {
+    expect(await send(fetchImpl)).toStrictEqual({ ok: false, reason, outcomeUnknown: true });
+  });
+
+  it.each([
+    [400, 'refused'],
+    [401, 'unexpected-status'],
+    [403, 'forbidden'],
+    [404, 'not-found'],
+    [409, 'conflict'],
+    [415, 'unexpected-status'],
+    [422, 'refused'],
+    [501, 'not-implemented'],
+  ])('is a refusal for status %i, whether the body is read or cut off', async (status, reason) => {
+    expect(await send(fakeFetch(status, { code: 'REFUSED', result: null }))).toStrictEqual({ ok: false, reason });
+    expect(await send(cutBody(status))).toStrictEqual({ ok: false, reason });
+  });
+
+  it('is a refusal when the token is missing', async () => {
+    expect(await send(rejects, null)).toStrictEqual({ ok: false, reason: 'missing-token' });
+  });
+
+  it('is a refusal when the base URL holds only slashes', async () => {
+    const api = createTuiApiClient({ baseUrl: '/', token: TOKEN, fetchImpl: rejects });
+    expect(await api.answerQuestion({ questionId: 'q', questionRevision: 1, shape: 'accept' })).toStrictEqual({
+      ok: false,
+      reason: 'api-not-configured',
+    });
+  });
+});
+
+describe('a verdict conflict that cannot be read', () => {
+  it('is a refusal, because the server holds another verdict', async () => {
+    const api = client(fakeFetch(409, { code: 'OK', result: {} }));
+    expect(await api.givePermissionVerdict('t', 'r', 'allow')).toStrictEqual({ ok: false, reason: 'conflict' });
+  });
+});
+
+describe('a read that fails', () => {
+  it.each([
+    ['the fetch fails', rejects, 'network-error'],
+    ['the request times out', stalls, 'request-timeout'],
+    ['a 200 body is cut off', cutBody(200), 'network-error'],
+    ['a 403 body is cut off', cutBody(403), 'network-error'],
+    ['the envelope cannot be read', fakeFetch(200, { code: 'OK' }), 'malformed-envelope'],
+    ['the status is 500', fakeFetch(500, {}), 'server-error'],
+  ])('says nothing about an outcome when %s', async (_name, fetchImpl, reason) => {
+    const api = client(fetchImpl, TOKEN, { timeoutMs: 10 });
+    expect(await api.listOpenQuestions()).toStrictEqual({ ok: false, reason });
+    expect(await api.listPendingPermissions('t')).toStrictEqual({ ok: false, reason });
+  });
+});
+
 describe('exchangeSessionToken', () => {
+  it('says nothing about an outcome when the exchange fails', async () => {
+    for (const fetchImpl of [rejects, cutBody(500), fakeFetch(200, {})]) {
+      expect(await exchangeSessionToken(BASE, 's', ['read'], { fetchImpl })).not.toHaveProperty('outcomeUnknown');
+    }
+  });
+
   it('returns the in-memory token with the header and no token in the URL', async () => {
     const calls: Call[] = [];
     const result = await exchangeSessionToken(BASE, 'secret-1', ['read'], {
@@ -234,7 +356,71 @@ describe('exchangeSessionToken', () => {
     const down = (async () => {
       throw new Error('down');
     }) as unknown as typeof fetch;
-    expect(await exchangeSessionToken(BASE, 's', ['read'], { fetchImpl: down })).toEqual({ ok: false, reason: 'session-exchange-refused' });
+    expect(await exchangeSessionToken(BASE, 's', ['read'], { fetchImpl: down })).toEqual({ ok: false, reason: 'network-error' });
     expect(await exchangeSessionToken('', 's', ['read'])).toEqual({ ok: false, reason: 'api-not-configured' });
+  });
+
+  it('names a failed connection and a server error apart from a refusal', async () => {
+    const reasonFor = async (fetchImpl: typeof fetch, timeoutMs?: number) => {
+      const result = await exchangeSessionToken(BASE, 's', ['read'], {
+        fetchImpl,
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      });
+      return result.ok ? 'ok' : result.reason;
+    };
+    const down = (async () => {
+      throw new Error('down');
+    }) as unknown as typeof fetch;
+    const slow = ((_url: string, init: RequestInit) =>
+      new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+      })) as unknown as typeof fetch;
+    expect(await reasonFor(down)).toBe('network-error');
+    expect(await reasonFor(slow, 5)).toBe('request-timeout');
+    const serverAnswers = [
+      [500, { error: 'Error' }],
+      [502, '<html>Bad Gateway</html>'],
+      [503, ''],
+      [502, 'x'.repeat(MAX_RESPONSE_BYTES + 1)],
+    ] as const;
+    for (const [status, body] of serverAnswers) {
+      expect(await reasonFor(fakeFetch(status, body))).toBe('session-exchange-unavailable');
+    }
+    for (const [status, body] of [[403, '<html></html>'], [429, {}], [200, 'not json']] as const) {
+      expect(await reasonFor(fakeFetch(status, body))).toBe('session-exchange-refused');
+    }
+  });
+
+  it('judges an answer whose body is cut off by its status', async () => {
+    const cutOff = (status: number) =>
+      (async () =>
+        new Response(new ReadableStream({ pull: (stream) => stream.error(new Error('cut')) }), {
+          status,
+        })) as unknown as typeof fetch;
+    for (const [status, reason] of [
+      [200, 'session-exchange-refused'],
+      [403, 'session-exchange-refused'],
+      [499, 'session-exchange-refused'],
+      [500, 'session-exchange-unavailable'],
+      [502, 'session-exchange-unavailable'],
+    ] as const) {
+      expect(await exchangeSessionToken(BASE, 's', ['read'], { fetchImpl: cutOff(status) })).toEqual({ ok: false, reason });
+    }
+  });
+
+  it('refuses a 403 whose body outlasts the time limit', async () => {
+    const stalled = (async (_url: string, init: RequestInit) =>
+      new Response(
+        new ReadableStream({
+          start: (stream) => {
+            init.signal?.addEventListener('abort', () => stream.error(new Error('aborted')));
+          },
+        }),
+        { status: 403 },
+      )) as unknown as typeof fetch;
+    expect(await exchangeSessionToken(BASE, 's', ['read'], { fetchImpl: stalled, timeoutMs: 5 })).toEqual({
+      ok: false,
+      reason: 'session-exchange-refused',
+    });
   });
 });

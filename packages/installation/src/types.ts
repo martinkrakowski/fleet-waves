@@ -250,6 +250,11 @@ export interface AgyHostRunnerSection extends HostRunnerCommon {
   readonly agyMode: 'edit-only' | 'full';
   readonly agyAcknowledgement?: AgyAcknowledgement;
   readonly guard?: AgyGuardSection;
+  /**
+   * The lane host that holds the worktrees of this runner's runs: their git,
+   * file, gate and review work runs there. Needs `guard`.
+   */
+  readonly worktreeHost?: string;
 }
 
 export type HostRunnerSection = OpencodeHostRunnerSection | AgyHostRunnerSection;
@@ -532,17 +537,6 @@ export interface ConductorPolicy {
   readonly codeReviewBesideBriefCheck?: boolean;
   readonly premergeMode?: ConductorPremergeMode;
   /**
-   * R7a: the id of the `seats` entry a park may escalate to in a fresh session. Absent: the
-   * feature is off. Its seat's model must differ from every reviewer seat's model.
-   */
-  readonly escalationSeat?: string;
-  /** Whether automatic escalation triage is enabled; absent means off. */
-  readonly escalationTriage?: 'off' | 'on';
-  /** Maximum escalation spend in USD; absent or null means no cap. */
-  readonly escalationCostCapUsd?: number | null;
-  /** Automatic landing classes, at most two distinct entries; absent means none. */
-  readonly autoLandClasses?: readonly ('tier-1' | 'tier-2')[];
-  /**
    * CB41: how many CI-fix rounds a run gets when its required CI fails only on non-test quality
    * checks after its review rounds are spent; 0..2, default 1, independent of the review rounds.
    */
@@ -705,12 +699,6 @@ export interface ResolvedConductorPolicy {
   /** Whether a head's code review runs in the same step as its brief check (default false). */
   readonly codeReviewBesideBriefCheck: boolean;
   readonly premergeMode: ConductorPremergeMode;
-  /** Whether automatic escalation triage is enabled (default off). */
-  readonly escalationTriage: 'off' | 'on';
-  /** Maximum escalation spend in USD (default null, no cap). */
-  readonly escalationCostCapUsd: number | null;
-  /** Automatic landing classes (default empty). */
-  readonly autoLandClasses: readonly ('tier-1' | 'tier-2')[];
   /** CB41: the CI-fix round budget (0..2, default 1). */
   readonly ciFixRounds: number;
   /** Where the slow test suites run (default `local`). */
@@ -876,11 +864,12 @@ export interface MergeDaemonSection {
   readonly budgetSeconds?: number;
   readonly settleSeconds?: number;
   /**
-   * Chain refresh mode as written. Only `shadow` is valid; `live` and any
-   * unknown value load with a `chain-refresh-mode-invalid` warning and are
-   * kept verbatim so a write round-trips the operator's own text.
+   * Chain refresh mode as written. The parser accepts `shadow` and `off` without a warning, and
+   * each resolves to itself. Any other value, `live` included, loads with a
+   * `chain-refresh-mode-invalid` warning and resolves to `invalid`. Every value is kept verbatim
+   * so a write round-trips the operator's own text.
    */
-  readonly chainRefresh?: 'shadow' | 'live' | (string & {});
+  readonly chainRefresh?: 'shadow' | 'off' | 'live' | (string & {});
   /**
    * PT1a: minutes a run may sit parked before the conductor raises its stall attention; 1..1440,
    * default 30. As written: a value outside that range or not an integer loads with a
@@ -937,9 +926,10 @@ export interface ResolvedMergeDaemonPolicy {
   readonly settleSeconds: number;
   /**
    * The effective chain-refresh mode: `shadow` when written `shadow` or absent,
-   * `invalid` when written `live` or anything unknown. Never `live`.
+   * `off` when written `off`, `invalid` when written `live` or anything unknown.
+   * Never `live`.
    */
-  readonly chainRefresh: 'shadow' | 'invalid';
+  readonly chainRefresh: 'shadow' | 'off' | 'invalid';
   /** PT1a: the stall threshold in minutes with the default (30) applied. */
   readonly stallAfterMinutes: number;
   /** PT1b1: the auto-resume budget with the default (2) applied. */
@@ -1263,6 +1253,7 @@ export interface AgyHostRunnerModel {
   readonly agyMode: 'edit-only' | 'full';
   readonly agyAcknowledgement?: AgyAcknowledgement;
   readonly guard?: AgyGuardSection;
+  readonly worktreeHost?: string;
 }
 
 /** The `runner` block of a model host; capabilities are always derived. */

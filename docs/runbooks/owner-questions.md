@@ -1,6 +1,6 @@
 # Runbook: answer owner questions
 
-*Date: 2026-11-28 · Status: tool (CLI and API; web read-only until Q5) · Owner decisions 2026-10-16*
+*Date: 2026-11-28 · Status: tool (CLI, API and web; web question answering live) · Owner decisions 2026-10-16*
 
 When the orchestrator needs the owner's advice, it records an **owner question** and the owner answers it. The answer is recorded advice: it **grants no authority** — it never approves a forge, merge, acceptance or dispatch action by itself, and it never fires anything. An answer only unblocks; the orchestrator acts.
 
@@ -13,7 +13,7 @@ All commands below take the global `--state-dir <path>` (or `FLEET_STATE_DIR`). 
 
 ## Answering a two-way question
 
-In the web app (`/questions`), each card shows the title, body, options with their consequences, the recommendation and why, what the question blocks, and the door kind. Until Q5 is deployed there is no answer button on the web; answer with the CLI (the card prints the exact command):
+In the web app (`/questions`), each card shows the title, body, options with their consequences, the recommendation and why, what the question blocks, and the door kind. Two-way questions can be answered on the web with explicit confirmation, or with the CLI (the card prints the exact command):
 
 ```sh
 fleet-v2 questions answer <question-id> --revision <n> --accept
@@ -23,7 +23,7 @@ fleet-v2 questions answer <question-id> --revision <n> --option <id> [--text <te
 
 Exactly one of `--accept`, `--reject` or `--option <id>` is given: `--accept` takes no `--reason` or `--text`, `--reject` takes an optional `--reason` only, and `--text` answers alongside `--option <id>`.
 
-The Q5 design (not yet deployed) adds the web answer flow: **Accept recommendation**, **Reject** and **Answer differently** buttons, each opening an `AlertBox` that states what the action does (records an answer and unblocks the named items), what it does not do (no dispatch, merge, acceptance or deployment; grants nothing) and that no live route exists until Q5 is deployed. Nothing fires on click alone.
+On the web, **Accept recommendation**, **Reject** and **Answer differently** each open an `AlertBox` that states what the action does (records an answer and unblocks the named items), what it does not do (no dispatch, merge, acceptance or deployment; grants nothing) and asks for explicit confirmation; nothing fires on click alone. The answer is sent through `POST /v1/questions/:id/answers`, which requires the session's `message` scope. One-way questions cannot be answered on the web or CLI; the next section describes how they settle.
 
 ## Answering a one-way question
 
@@ -39,25 +39,30 @@ fleet-v2 questions sync
 
 ```sh
 fleet-v2 questions ask --file <path>        # one JSON question record
-fleet-v2 questions list [--state open|answered|rejected|expired|acknowledged] [--since <iso-with-zone>]
+fleet-v2 questions list [--state open|answered|rejected|expired|acknowledged] [--since <iso-with-zone>] [--limit <n> [--before <question-id>]]
 fleet-v2 questions show <question-id>
 fleet-v2 questions wait <question-id> [--max <duration>] [--interval <duration>]
 fleet-v2 questions expire
+fleet-v2 questions digest
 fleet-v2 questions acknowledge <question-id> --by <name>
 fleet-v2 questions sync
 ```
 
+- A question asked without `expiresAt` gets one seven days after it was asked. One asked without `defaultAnswer` gets its recommendation as the default, marked `escalate`: it waits for the owner.
+- `expire` does one of three things with a two-way question past its expiry. A default marked `apply` is recorded as the answer, with `default` as its route; only `stop` on a parked run may be marked `apply`. A default marked `escalate` leaves the question open and answerable, and the command lists it as overdue. A question stored without a default moves to `expired`, stays blocking and is to be asked again. A one-way question is never answered by `expire`.
+- `digest` is a short read-only list of the open questions that still need the owner, overdue ones first. It takes no flags.
 - `--since` must be an ISO timestamp with an explicit zone (e.g. `2026-10-16T08:00:00Z` or `+02:00`).
+- `--limit <n>` (a whole number from 1 to 500) prints one page, newest first, with `page.nextBefore`: pass it as `--before` to read the next page; `null` means nothing older matches. `--before` needs `--limit`. A cursor that is unknown or longer than 256 characters is reported in `page` and exits `1`.
 - `wait` polls (defaulting per the CLI's `--max`/`--interval` durations) and **syncs first on every round**: a one-way question is settled by the signed owner decision its linked request carries, never by the poll. Exit `0` on a terminal answer, `1` on rejected, expired or timeout (the result says which), `2` on a usage error. A timeout fails closed — it is not an answer.
 - `acknowledge` records that the orchestrator acted on the answer; only the orchestrator's own composition writes it, never the answer path.
 
 ## Through the API
 
-`/v1` routes (bearer token required):
+`/v1` routes (bearer token required): `GET` routes need the `read` scope, and `POST /v1/questions/:id/answers` needs the `message` scope. The web login session carries `read` and `message` among its scopes.
 
 | Operation | Route |
 |---|---|
-| list | `GET /v1/questions[?state=...&since=...]` |
+| list | `GET /v1/questions[?state=...&since=...&limit=...&before=...]` |
 | show | `GET /v1/questions/:id` (`404` when absent) |
 | answer | `POST /v1/questions/:id/answers` |
 
@@ -65,7 +70,7 @@ A refusal is `422` with the reason. `answeredVia` is set server-side from the pr
 
 ## Failure rules (all fail closed, never succeed silently)
 
-- **Expired two-way questions** stay blocking and are re-asked; they **never fall back to the recommendation** (owner decision, 2026-10-16).
+- **The recommendation is never taken because time ran out** (owner decision, 2026-10-16). Only a stored default marked `apply` is recorded at expiry, and that can only be `stop`, which for some parked runs is also the recommendation. An applied `stop` is recorded advice too; it stops nothing by itself.
 - **Stale revisions**: an answer naming an older `questionRevision` is refused; answers are idempotent on `(questionId, questionRevision)`.
 - **Secret-pattern hits** in the title, body, options, recommendation, answer text or reject reason refuse the record; they are never redacted.
 - **One-way answers without a signed decision**: no web or CLI answer settles a one-way question; only a verified decision file for its linked request does.

@@ -1,14 +1,15 @@
 // GET /setup/state: the current installation file's existence, schema
 // version, hash, single/multi-host profile and loader validity. The file's
-// contents are never returned; credential-shaped values never leave here.
+// contents are never returned: the loader's errors name places by position.
 import type { H3Event } from "h3";
 import { defineEventHandler, setResponseStatus } from "h3";
 import {
   isFleetInstallationV2,
   parseInstallation,
+  positionedErrors,
   resolveInstallationFile,
 } from "@fleet/installation";
-import { readInstallationFile } from "@fleet/onboarding";
+import { boundSetupLines, readInstallationFile } from "@fleet/onboarding";
 
 export default defineEventHandler(async (event: H3Event) => {
   const file = resolveInstallationFile(undefined, process.env, process.cwd());
@@ -31,7 +32,7 @@ export default defineEventHandler(async (event: H3Event) => {
       hash: "unknown",
       profile: null,
       valid: false,
-      errors: [`installation file unreadable: ${current.reason}`],
+      errors: boundSetupLines([`installation file unreadable: ${current.reason}`]),
     };
   }
   const parsed = parseInstallation(current.value);
@@ -42,7 +43,7 @@ export default defineEventHandler(async (event: H3Event) => {
       hash: current.hash,
       profile: null,
       valid: false,
-      errors: parsed.errors,
+      errors: boundSetupLines(positionedErrors(current.value, parsed.errors)),
     };
   }
   const profile =

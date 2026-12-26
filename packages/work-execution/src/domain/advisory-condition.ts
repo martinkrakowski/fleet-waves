@@ -475,10 +475,26 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
     }
     return tokens;
   },
+  // `sig=<signature> ...`: the signatures; run counts and times are jitter. Above eight failing
+  // signatures the shown ones depend on the run counts, so the whole set is one fixed token.
+  INV18: (evidence) => {
+    if (evidence.some((line) => /^failingSignatures=[0-9]+$/.test(line))) return ['failingSignatures>8'];
+    const tokens = evidence.flatMap((line) => line.match(/^sig=[^ ]+/) ?? []);
+    return [...new Set(tokens)].sort((a, b) => Number(a > b) - Number(a < b));
+  },
   // `state=<state>`: the pending count and the age are jitter.
   INV19: (evidence) => evidence.filter((line) => /^state=[a-z-]+$/.test(line)),
   // The finding lines `<code> <host>/<unit>`; the counts are jitter.
   INV23: (evidence) => evidence.filter((line) => /^[a-z-]+ [a-z0-9-]+\//.test(line)),
+  // `stranded=<n>` and `<order id>=<code>`: the count bucket and the distinct codes; never an order id.
+  INV24: (evidence) => {
+    const counts = evidence.flatMap((line) => {
+      const match = line.match(/^stranded=(\d+)$/);
+      return match ? [`stranded${bucketDigitRun(match[1] ?? '0')}`] : [];
+    });
+    const codes = evidence.flatMap((line) => line.match(/(?<==)(?:dead-prerequisite|never-started)$/) ?? []);
+    return [...counts, ...[...new Set(codes)].sort((a, b) => Number(a > b) - Number(a < b))];
+  },
 });
 
 /**
@@ -486,7 +502,8 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
  * tokens, but wrong for tokens whose digits are labels, not magnitudes: unescaped, it
  * collapses `branch=release-1` and `branch=release-2` (INV17) and the distinct p50
  * buckets `121-300s` and `301-600s` (INV11) onto the same digest text, so a material
- * change between those labels would be missed. For those two invariants each digit is
+ * change between those labels would be missed. The same holds for the line numbers in
+ * the signatures of INV18 and the unit names of INV23. For those invariants each digit is
  * therefore escaped as `~` + a letter before digesting. The escape character itself is
  * doubled (`~` → `~~`) so a literal `~` in a label can never read as an escaped digit:
  * the mapping is decodable left to right, hence injective, and label digits keep being
@@ -522,11 +539,11 @@ export function computeMaterialSignature(input: unknown, isProxy: IsProxy): Mate
   const projectedTokens: readonly string[] = isBlindDrivenEvidence(lines)
     ? ['blind', invariantId]
     : SIGNATURE_PROJECTIONS[invariantId](lines);
-  // INV11, INV17 and INV23 tokens carry label digits, not magnitudes, so they are escaped
+  // INV11, INV17, INV18 and INV23 tokens carry label digits, not magnitudes, so they are escaped
   // before digesting (see `escapeDigestLabelDigits`); every other invariant keeps the
   // magnitude bucketing of its count tokens.
   const digestTokens =
-    invariantId === 'INV11' || invariantId === 'INV17' || invariantId === 'INV23'
+    invariantId === 'INV11' || invariantId === 'INV17' || invariantId === 'INV18' || invariantId === 'INV23'
       ? escapeDigestLabelDigits(projectedTokens)
       : projectedTokens;
   const signature = computeEvidenceDigest(invariantId, digestTokens);
@@ -568,6 +585,11 @@ function freshOpenCondition(
 
 function isActiveState(state: AdvisoryState): boolean {
   return state === 'open' || state === 'acknowledged' || state === 'acting';
+}
+
+/** True when at least `STALE_AFTER_MS` elapsed since the condition's last verdict. */
+function hasVerdictGap(condition: AdvisoryCondition, nowIso: string): boolean {
+  return Date.parse(nowIso) - Date.parse(condition.lastVerdictAtIso) >= STALE_AFTER_MS;
 }
 
 interface VerdictStep {
@@ -630,12 +652,13 @@ function applyFailVerdict(step: VerdictStep): AdvisoryStepResult {
       notify: 'open',
     };
   }
+  // A verdict arriving at or after the staleness threshold starts a fresh streak;
+  // only a fail strictly inside the threshold carries the persisted streak forward.
+  const baseFails = hasVerdictGap(condition, nowIso) ? 0 : condition.consecutiveFails;
+  const nextFails = baseFails + 1;
   if (!isActiveState(condition.state)) {
-    // The specified carry-over behaviour: a stale or recovered condition keeps its
-    // persisted fail streak, and the next fail is `consecutiveFails + 1` whatever
-    // `lastFailAtIso` says. The condition reopens only when the carried streak plus
-    // the fresh failures reaches the open threshold again.
-    const nextFails = condition.consecutiveFails + 1;
+    // A stale or recovered condition keeps its persisted fail streak when no verdict
+    // gap intervened, and reopens once the carried streak reaches the open threshold.
     if (nextFails >= OPEN_FAIL_STREAK) {
       return {
         ok: true,
@@ -656,7 +679,6 @@ function applyFailVerdict(step: VerdictStep): AdvisoryStepResult {
       notify: null,
     };
   }
-  const nextFails = condition.consecutiveFails + 1;
   return {
     ok: true,
     condition: {
@@ -688,7 +710,8 @@ function applyNonFailVerdict(step: VerdictStep): AdvisoryStepResult {
       notify: null,
     };
   }
-  const nextOk = condition.consecutiveOk + 1;
+  const baseOk = hasVerdictGap(condition, nowIso) ? 0 : condition.consecutiveOk;
+  const nextOk = baseOk + 1;
   if (isActiveState(condition.state) && nextOk >= RECOVER_OK_STREAK) {
     return {
       ok: true,
@@ -716,8 +739,9 @@ function applyNonFailVerdict(step: VerdictStep): AdvisoryStepResult {
  * nowIso, priorFailStreak? }`; the `condition` key is required and its `null` value is
  * the valid "no condition yet" state. Opens on the third consecutive fail, recovers on
  * the third consecutive ok, carries a stale or recovered condition's persisted fail
- * streak into the next fail (`consecutiveFails + 1`), and never opens or fabricates a
- * condition for a null one on an ok or unknown verdict. Never throws.
+ * streak into the next fail (`consecutiveFails + 1`) when no verdict gap intervened,
+ * resets either streak to `1` at or after `STALE_AFTER_MS`, and never opens or
+ * fabricates a condition for a null one on an ok or unknown verdict. Never throws.
  */
 export function applyAdvisoryVerdict(input: unknown, isProxy: IsProxy): AdvisoryStepResult {
   if (!hasUsableDetector(isProxy)) return { ok: false, reason: 'invalid-input' };
@@ -761,7 +785,7 @@ export function evaluateAdvisoryStaleness(input: unknown, isProxy: IsProxy): Adv
     return {
       ok: true,
       // Staleness changes only the state: the verdict counters keep their values, so
-      // the specified `consecutiveFails + 1` carry-over applies to the stale condition.
+      // a fail inside the staleness threshold carries the persisted streak forward.
       condition: { ...condition, state: 'stale', staleAtIso: nowIso },
       notify: null,
     };

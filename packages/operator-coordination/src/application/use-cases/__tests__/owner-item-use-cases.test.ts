@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { OwnerItem } from '../../../domain/entities/OwnerItem.js';
+import { OwnerItem, ownerItemLeftAtIso, type OwnerItemResult } from '../../../domain/entities/OwnerItem.js';
 import type { OwnerItemRecord } from '../../../domain/owner-item-records.js';
 import type {
   OwnerItemClock,
@@ -821,5 +821,224 @@ describe('WB3a-3-2 required regression: record after a domain close', () => {
     });
 
     expect(await repo.list()).toHaveLength(1);
+  });
+});
+
+describe('owner item texts carrying a direction mark', () => {
+  const MARKED = {
+    subject: 'which\u200e door?',
+    finding: 'two\u200f doors',
+    options: ['free\u061cze', 'roll'],
+    recommendation: 'free\ufeffze',
+  };
+  const SHOWN = { subject: 'which door?', finding: 'two doors', options: ['freeze', 'roll'], recommendation: 'freeze' };
+
+  /** A repository holding a decision item whose texts carry marks, saved past the write refusal. */
+  async function markedRepo(): Promise<OwnerItemRepositoryAdapter> {
+    const opened = OwnerItem.open(
+      { ...DECISION_BODY, itemId: 'oi-marked', createdBy: 'orch-example-1' },
+      NOW_ISO,
+    );
+    if (!opened.success) {
+      throw new Error('fixture open failed');
+    }
+    const repo = new OwnerItemRepositoryAdapter();
+    await repo.save({ ...opened.value.toRecord(), ...MARKED }, 0);
+    return repo;
+  }
+
+  it('answers exists, shown without marks, when the body of a stored marked decision is recorded again', async () => {
+    const repo = await markedRepo();
+    const uc = new RecordOwnerItemUseCase({ itemRepo: repo, clock: clock(), ids: ids() });
+
+    const result = await uc.recordOwnerItem({ ...DECISION_BODY, subject: MARKED.subject }, 'orch-example-1');
+
+    expect(result).toMatchObject({ outcome: 'exists', item: { itemId: 'oi-marked', ...SHOWN }, revision: 1 });
+    expect((await repo.get('oi-marked'))?.item).toMatchObject(MARKED);
+  });
+
+  it('refuses a new item carrying a mark and saves nothing', async () => {
+    const repo = new OwnerItemRepositoryAdapter();
+    const uc = new RecordOwnerItemUseCase({ itemRepo: repo, clock: clock(), ids: ids() });
+
+    const result = await uc.recordOwnerItem({ ...DECISION_BODY, subject: MARKED.subject }, 'orch-example-1');
+
+    expect(result).toMatchObject({ outcome: 'refused', code: 'invalid' });
+    expect(await repo.list()).toEqual([]);
+  });
+
+  it('lists every text field without marks and leaves the stored texts', async () => {
+    const repo = await markedRepo();
+
+    const result = await new ListOwnerItemsUseCase({ itemRepo: repo }).listOwnerItems();
+
+    expect(result).toMatchObject({ outcome: 'listed', items: [{ item: SHOWN }] });
+    expect((await repo.get('oi-marked'))?.item).toMatchObject(MARKED);
+  });
+});
+
+describe('ListOwnerItemsUseCase leftSinceIso', () => {
+  const SINCE = '2026-10-13T10:00:00.000Z';
+  const OLD = '2026-09-01T10:00:00.000Z';
+  const sinceShifted = (ms: number): string => new Date(Date.parse(SINCE) + ms).toISOString();
+
+  const value = (result: OwnerItemResult): OwnerItem => {
+    if (!result.success) throw result.error;
+    return result.value;
+  };
+
+  function openItem(itemId: string, createdIso: string, kind = 'other', refs: unknown[] = []): OwnerItem {
+    const body = { itemId, projectId: 'example-project', kind, subject: itemId, refs, blocks: [], createdBy: 'cli' };
+    return value(OwnerItem.open(body, createdIso));
+  }
+
+  function doneItem(itemId: string, leftIso: string, createdIso: string = OLD): OwnerItemRecord {
+    return value(openItem(itemId, createdIso).markDone({ via: 'cli', by: 'cli', atIso: leftIso })).toRecord();
+  }
+
+  async function listing(records: readonly OwnerItemRecord[]): Promise<ListOwnerItemsUseCase> {
+    const repo = new OwnerItemRepositoryAdapter();
+    for (const record of records) await repo.save(record, 0);
+    return new ListOwnerItemsUseCase({ itemRepo: repo });
+  }
+
+  /** The item ids and the truncation flag of one listed answer. */
+  async function listed(uc: ListOwnerItemsUseCase, request: ListOwnerItemsRequest): Promise<[string[], boolean]> {
+    const result = await uc.listOwnerItems(request);
+    if (result.outcome !== 'listed') throw new Error(result.reason);
+    return [result.items.map((entry) => entry.item.itemId), result.truncated];
+  }
+
+  const many = (count: number, leftIso: string): OwnerItemRecord[] =>
+    Array.from({ length: count }, (_, i) => doneItem(`many-${1000 + i}`, leftIso));
+
+  it('filters before the 200 cut, so the newest items are not lost', async () => {
+    const late = [1, 2, 3, 4, 5].map((n) => doneItem(`late-${n}`, NOW_ISO, SINCE));
+    const uc = await listing([...many(245, OLD), ...late]);
+
+    expect(await listed(uc, { state: 'closed', leftSinceIso: SINCE })).toEqual([
+      ['late-1', 'late-2', 'late-3', 'late-4', 'late-5'],
+      false,
+    ]);
+    const [all, truncated] = await listed(uc, { state: 'closed' });
+    expect([all.length, truncated]).toEqual([200, true]);
+  });
+
+  it('still cuts at 200 when more than 200 items left since then', async () => {
+    const [kept, truncated] = await listed(await listing(many(201, NOW_ISO)), { state: 'closed', leftSinceIso: SINCE });
+    expect([kept.length, truncated]).toEqual([200, true]);
+  });
+
+  it('counts the time an item left, not the time it was created', async () => {
+    const handMade = { ...doneItem('made-today', OLD), createdAtIso: NOW_ISO };
+    const records = [doneItem('closed-today', NOW_ISO), handMade];
+    const repo = { list: async () => records.map((item) => ({ item, revision: 1 })) };
+    const uc = new ListOwnerItemsUseCase({ itemRepo: repo as unknown as OwnerItemRepositoryPort });
+
+    expect(await listed(uc, { state: 'closed', leftSinceIso: SINCE })).toEqual([['closed-today'], false]);
+  });
+
+  it.each([SINCE, '2026-10-13T12:00:00.000+02:00', '2026-10-13T05:00:00.000-05:00'])(
+    'keeps an item that left exactly at %s and drops one 1 ms earlier',
+    async (leftSinceIso) => {
+      const uc = await listing([doneItem('at', SINCE), doneItem('before', sinceShifted(-1))]);
+      expect(await listed(uc, { state: 'closed', leftSinceIso })).toEqual([['at'], false]);
+    },
+  );
+
+  const AT = { atIso: SINCE };
+  const pr = [{ kind: 'pr', repository: 'example-org/example-repo', number: 7 }];
+  const question = [{ kind: 'question', id: 'q-example-1' }];
+  const planned = [{ kind: 'plan-decision', planId: '2026-10-27_example', decisionId: 'D1' }];
+  const observed = (state: string, source: string): OwnerItemResult =>
+    openItem('oi', OLD, 'merge', pr).observePullRequest({
+      repository: 'example-org/example-repo',
+      number: 7,
+      state,
+      source,
+      observedAtIso: SINCE,
+    });
+  const planDecision = (outcome: string): OwnerItemResult =>
+    openItem('oi', OLD, 'decision', planned).recordPlanDecision({
+      planId: '2026-10-27_example',
+      decisionId: 'D1',
+      outcome,
+      planRevision: 2,
+      ...AT,
+    });
+
+  it.each<[string, 'closed' | 'withdrawn', () => OwnerItemResult]>([
+    ['merged', 'closed', () => observed('merged', 'merge-record')],
+    ['pr-closed', 'closed', () => observed('closed', 'forge-observation')],
+    [
+      'answered',
+      'closed',
+      () =>
+        openItem('oi', OLD, 'decision', question).recordAnswer({
+          questionId: 'q-example-1',
+          shape: 'accept',
+          hasOption: false,
+          hasText: false,
+          answeredAtIso: SINCE,
+        }),
+    ],
+    ['plan-decided', 'closed', () => planDecision('decided')],
+    ['decision-removed', 'closed', () => planDecision('removed')],
+    ['done', 'closed', () => openItem('oi', OLD).markDone({ via: 'web', by: 'cli', ...AT })],
+    ['withdrawn', 'withdrawn', () => openItem('oi', OLD).withdraw({ reason: 'duplicate', by: 'cli', ...AT })],
+  ])('reads the leaving time of a %s item', async (_name, state, make) => {
+    const record = value(make()).toRecord();
+    expect(ownerItemLeftAtIso(record)).toBe(SINCE);
+    const uc = await listing([record]);
+    expect(await listed(uc, { state, leftSinceIso: SINCE })).toEqual([['oi'], false]);
+    expect(await listed(uc, { state, leftSinceIso: sinceShifted(1) })).toEqual([[], false]);
+  });
+
+  it('gives an open item no leaving time', () => {
+    expect(ownerItemLeftAtIso(openItem('oi', OLD).toRecord())).toBeNull();
+  });
+
+  const FIELD = 'ListOwnerItems a filter field is invalid';
+  const STATE = 'ListOwnerItems leftSinceIso needs the state closed or withdrawn';
+  const UNREADABLE = 'ListOwnerItems the filter could not be read';
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+
+  it.each<[string, unknown, string]>([
+    ['a number', { state: 'closed', leftSinceIso: 1798000000000 }, FIELD],
+    ['null', { state: 'closed', leftSinceIso: null }, FIELD],
+    ['a Date', { state: 'closed', leftSinceIso: new Date(0) }, FIELD],
+    ['empty', { state: 'closed', leftSinceIso: '' }, FIELD],
+    ['not a time', { state: 'withdrawn', leftSinceIso: 'yesterday' }, FIELD],
+    ['given with no state', { leftSinceIso: SINCE }, STATE],
+    ['given with the open state', { state: 'open', leftSinceIso: SINCE }, STATE],
+    [
+      'behind a getter that throws',
+      {
+        state: 'closed',
+        get leftSinceIso(): string {
+          throw new Error('boom');
+        },
+      },
+      UNREADABLE,
+    ],
+    ['inside a revoked proxy', revoked.proxy, 'ListOwnerItems requires a filter object or no argument'],
+  ])('refuses a leftSinceIso that is %s', async (_name, request, reason) => {
+    const uc = await listing([]);
+    expect(await uc.execute(request)).toEqual({ outcome: 'refused', code: 'request', reason });
+  });
+
+  it('reads leftSinceIso once', async () => {
+    let reads = 0;
+    const request: ListOwnerItemsRequest = {
+      state: 'closed',
+      get leftSinceIso(): string {
+        reads += 1;
+        return reads === 1 ? SINCE : 'yesterday';
+      },
+    };
+    const uc = await listing([doneItem('oi', NOW_ISO)]);
+    expect(await listed(uc, request)).toEqual([['oi'], false]);
+    expect(reads).toBe(1);
   });
 });
