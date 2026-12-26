@@ -31,16 +31,16 @@
  * step refuses, the edits are put back; when the edits could not be taken out,
  * the removal gave no answer or the sweep dies in between, the next one puts
  * them back, or records the removal it finds done, and until then no resume runs
- * on the worktree. A clean worktree without a lane archive has
- * nothing to put back and gets no intent.
+ * on the worktree. A clean worktree has no edits taken out and writes no intent
+ * or undone row, with or without a lane archive.
  *
  * With a lane archive configured, step 4 changes. The saved patch may hold
  * untracked files too, and before anything is touched the worktree's full state
  * is archived and proven, together with the proof that HEAD plus that patch
  * gives exactly this state (what a resume rebuilds); a refusal or no answer
- * keeps the worktree. The intent is journalled for a clean worktree too. With or
- * without an archive, a file written after the edits were saved survives and
- * keeps the worktree.
+ * keeps the worktree. For a clean worktree the parked state and a requested stop
+ * are still read once more after the archive. With or without an archive, a file
+ * written after the edits were saved survives and keeps the worktree.
  *
  * Every outbound call runs under a deadline and a `try/catch`; every list is
  * read once through `snapshotPlainData`.
@@ -619,19 +619,18 @@ export class ReleaseParkedWorktreesUseCase {
 
   /** The steps that change the worktree, up to its removal; null once it is gone. */
   private async clearAndRemove(context: RunContext, fact: WorktreeReleasedFact, archiving: boolean): Promise<Verdict | null> {
-    if (fact.patchPath !== null && !(await this.patchIsExact(context, fact.patchPath))) {
-      return refuse('patch-failed');
+    if (fact.patchPath === null) {
+      return this.removeUnchanged(context, fact.headSha, archiving);
     }
-    if (!archiving && fact.patchPath === null) {
-      // A clean tree and no archive: no edit is taken out, so there is nothing to begin or to put back.
-      return this.removeCleared(context, fact.headSha);
+    if (!(await this.patchIsExact(context, fact.patchPath))) {
+      return refuse('patch-failed');
     }
     if (!(await this.journalFact(context, fact, WORKTREE_RELEASE_INTENT_VERSION))) {
       return refuse('release-unrecorded');
     }
     // Saving and archiving take minutes, so the run and the stop are read again. After the intent, not before it: a
     // resume that reads the journal from here on is refused, and one that has already left the park shows in these reads.
-    const late = !(await this.stillParked(context)) ? 'state-changed' : this.stopRequested ? 'stopped' : null;
+    const late = await this.lateRefusal(context);
     if (late !== null) {
       return refuse((await this.journalFact(context, fact, WORKTREE_RELEASE_UNDONE_VERSION)) ? late : 'release-unfinished');
     }
@@ -648,11 +647,22 @@ export class ReleaseParkedWorktreesUseCase {
     return (await this.putBack(context, fact, await this.inspect(context))) ? failure : refuse('release-unfinished');
   }
 
-  /** Take the saved edits out of the worktree; a refusal, or null when nothing of the patch is left in it. */
-  private async clearEdits(context: RunContext, patchPath: string | null): Promise<Verdict | null> {
-    if (patchPath === null) {
-      return null;
+  /** Remove a clean tree: no edit is taken out, so there is nothing to begin or to put back. */
+  private async removeUnchanged(context: RunContext, head: string, archiving: boolean): Promise<Verdict | null> {
+    // Archiving takes minutes, so the run and the stop are read again.
+    const late = archiving ? await this.lateRefusal(context) : null;
+    return late === null ? this.removeCleared(context, head) : refuse(late);
+  }
+
+  private async lateRefusal(context: RunContext): Promise<'state-changed' | 'stopped' | null> {
+    if (!(await this.stillParked(context))) {
+      return 'state-changed';
     }
+    return this.stopRequested ? 'stopped' : null;
+  }
+
+  /** Take the saved edits out of the worktree; a refusal, or null when nothing of the patch is left in it. */
+  private async clearEdits(context: RunContext, patchPath: string): Promise<Verdict | null> {
     // The patch is compared once more as the last step before the edits are taken out.
     if (!(await this.patchIsExact(context, patchPath))) {
       return refuse('state-changed');
