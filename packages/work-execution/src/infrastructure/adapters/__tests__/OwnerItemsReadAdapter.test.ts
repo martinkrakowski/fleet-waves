@@ -14,6 +14,7 @@ import {
   AskOwnerQuestionUseCase,
   CoordinationRequestRepositoryAdapter,
   ExpireOwnerQuestionsUseCase,
+  ListOwnerQuestionsUseCase,
   OWNER_ITEM_LIMITS,
   OWNER_QUESTION_MAX_BLOCKS,
   OwnerQuestion,
@@ -30,9 +31,11 @@ import type {
 import { ReadOwnerTodoUseCase } from '../../../application/use-cases/ReadOwnerTodoUseCase.use-case.js';
 import { isClosedQuestion } from '../../../domain/owner-entries.js';
 import { LANE_RUN_PARK_REASONS } from '../../../domain/lane-run-records.js';
+import { OWNER_QUESTIONS_READ_LIMIT } from '../../../application/ports/out/OwnerItemsReadPort.out-port.js';
 import { LaneRunParkNoticeAdapter } from '../LaneRunParkNoticeAdapter.adapter.js';
 import { QUESTION_TITLE_MAX_CODE_POINTS } from '../OwnerItemsReadAdapter.adapter.js';
 import { OwnerItemsReadAdapter, type OwnerItemsReadDelegate } from '../OwnerItemsReadAdapter.adapter.js';
+import { OWNER_QUESTIONS_PAGE_SIZE } from '../../../application/ports/out/OwnerItemsReadPort.out-port.js';
 
 const READ_AT = '2026-11-28T11:59:00.000Z';
 const CREATED_AT = '2026-11-01T00:00:00.000Z';
@@ -109,8 +112,22 @@ function questionRecord(overrides: Record<string, unknown> = {}): Record<string,
   };
 }
 
-function questionsResponse(questions: unknown[]): Record<string, unknown> {
-  return { questions };
+function questionsResponse(questions: unknown[], nextBefore: string | null = null): Record<string, unknown> {
+  return { questions, page: { outcome: 'page', nextBefore } };
+}
+
+/**
+ * A questions delegate that serves `records` in slices of
+ * `OWNER_QUESTIONS_PAGE_SIZE`, advancing its cursor each call, so a walk
+ * pages through everything before the stop page.
+ */
+function pagedQuestions(records: unknown[]): () => unknown {
+  let served = 0;
+  return () => {
+    const slice = records.slice(served, served + OWNER_QUESTIONS_PAGE_SIZE);
+    served += slice.length;
+    return questionsResponse(slice, served < records.length ? `cursor-${served}` : null);
+  };
 }
 
 interface Recorder {
@@ -215,10 +232,10 @@ describe('OwnerItemsReadAdapter happy paths', () => {
     expect(await adapter(delegate).readOwnerItems()).toEqual(UNAVAILABLE);
   });
 
-  it('calls listOwnerQuestions with an empty request and maps records to board facts', async () => {
+  it('calls listOwnerQuestions with a bounded first page and maps records to board facts', async () => {
     const { delegate, calls } = recorder(() => listedResponse([]), () => questionsResponse([questionRecord()]));
     const outcome: OwnerQuestionsReadOutcome = await adapter(delegate).readQuestions();
-    expect(calls.questions).toEqual([{}]);
+    expect(calls.questions).toEqual([{ limit: OWNER_QUESTIONS_PAGE_SIZE }]);
     expect(outcome).toEqual({ outcome: 'read', readAtIso: READ_AT, questions: [MAPPED_QUESTION] });
   });
 
@@ -608,8 +625,7 @@ describe('OwnerItemsReadAdapter closed questions and the question bound', () => 
   }
 
   function readQuestions(records: unknown[]): ReturnType<OwnerItemsReadAdapter['readQuestions']> {
-    const { delegate } = recorder(() => listedResponse([]), () => questionsResponse(records));
-    return adapter(delegate).readQuestions();
+    return questionsAdapter(records).readQuestions();
   }
 
   it('reads many records and answers only the ones that are not closed', async () => {
@@ -637,6 +653,168 @@ describe('OwnerItemsReadAdapter closed questions and the question bound', () => 
   it('leaves a closed record out only after validating it: a malformed one is unavailable', async () => {
     expect(await readQuestions([closedRecord(0)])).toEqual({ outcome: 'read', readAtIso: READ_AT, questions: [] });
     expect(await readQuestions([closedRecord(0, { askedAt: 'not-a-time' })])).toEqual(UNAVAILABLE);
+  });
+});
+
+describe('OwnerItemsReadAdapter paged question walks', () => {
+  const ACCEPTED = { shape: 'accept', optionId: 'opt-1', text: null };
+
+  it('returns not-configured when listOwnerQuestions is absent', async () => {
+    expect(await adapter(undefined).readQuestions()).toEqual(NOT_CONFIGURED);
+    const itemsOnly = adapter({ listOwnerItems: () => Promise.resolve(listedResponse([])) });
+    expect(await itemsOnly.readQuestions()).toEqual(NOT_CONFIGURED);
+  });
+
+  it('walks multiple pages with limit 500 and before cursor through the real ListOwnerQuestionsUseCase and ReadOwnerTodoUseCase', async () => {
+    const ownerQuestionRepo = new OwnerQuestionRepositoryAdapter();
+    const count = 1_203;
+    for (let index = 0; index < count; index += 1) {
+      await ownerQuestionRepo.save(storedQuestion({ questionId: `q-real-${index}` }), 0);
+    }
+    const useCase = new ListOwnerQuestionsUseCase({ ownerQuestionRepo });
+    const requests: unknown[] = [];
+    const read = new OwnerItemsReadAdapter(
+      {
+        listOwnerQuestions: (request: unknown) => {
+          requests.push(request);
+          return useCase.listOwnerQuestions(request as { limit: number; before?: string });
+        },
+      } as unknown as OwnerItemsReadDelegate,
+      () => READ_AT,
+      { isProxy: types.isProxy },
+    );
+    const outcome = await read.readQuestions();
+    expect(outcome.outcome).toBe('read');
+    if (outcome.outcome !== 'read') {
+      throw new Error('unreachable: the real paged walk must read');
+    }
+    expect(requests.length).toBe(Math.ceil(count / OWNER_QUESTIONS_PAGE_SIZE));
+    expect(requests[0]).toEqual({ limit: OWNER_QUESTIONS_PAGE_SIZE });
+    expect(requests[1]).toEqual({ limit: OWNER_QUESTIONS_PAGE_SIZE, before: expect.any(String) });
+    // Each id appears at most once, and every stored question is answered.
+    const ids = outcome.questions.map((question) => question.questionId);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(new Set(ids)).toEqual(new Set(Array.from({ length: count }, (_, index) => `q-real-${index}`)));
+    const todo = await new ReadOwnerTodoUseCase({ ownerItemsRead: read, nowIso: () => READ_AT }).readOwnerTodo();
+    if (todo.outcome !== 'read') {
+      throw new Error('unreachable: the to-do read answers read');
+    }
+    expect(todo.todo.entries.length).toBe(count);
+  });
+
+  it('refuses a missing, refused, or malformed page envelope as unavailable', async () => {
+    const responses: unknown[] = [
+      { questions: [] }, // a page missing entirely
+      { questions: [], page: { outcome: 'refused', reason: 'invalid-limit' } }, // a refused page
+      { questions: [], page: { outcome: 'page' } }, // nextBefore missing
+      { questions: [], page: { outcome: 'page', nextBefore: null, extra: 1 } }, // an extra page key
+      { questions: [], page: { outcome: 'page', nextBefore: 42 } }, // a number where a string cursor is declared
+      { questions: [], page: { outcome: 'page', nextBefore: '   ' } }, // a blank cursor
+      { questions: [], page: { outcome: 'page', nextBefore: 'c'.repeat(257) } }, // an over-long cursor
+      { questions: [], page: 'nope' }, // a non-object page
+      { questions: [], page: { outcome: 'unknown', nextBefore: null } }, // a wrong page outcome
+    ];
+    for (const response of responses) {
+      const { delegate } = recorder(() => listedResponse([]), () => response);
+      expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
+    }
+  });
+
+  it('refuses a repeated cursor or empty continuing page as unavailable', async () => {
+    const requests: unknown[] = [];
+    let repeated = 0;
+    const repeatDelegate = {
+      listOwnerQuestions: (request: unknown) => {
+        requests.push(request);
+        repeated += 1;
+        return Promise.resolve(questionsResponse([questionRecord()], 'cursor-same'));
+      },
+    };
+    expect(await adapter(repeatDelegate).readQuestions()).toEqual(UNAVAILABLE);
+    expect(requests[0]).toEqual({ limit: OWNER_QUESTIONS_PAGE_SIZE });
+    expect(requests[1]).toEqual({ limit: OWNER_QUESTIONS_PAGE_SIZE, before: 'cursor-same' });
+    expect(repeated).toBe(2);
+    let empty = 0;
+    const emptyContinuing = {
+      listOwnerQuestions: () => {
+        empty += 1;
+        return Promise.resolve(questionsResponse([], 'cursor-next'));
+      },
+    };
+    expect(await adapter(emptyContinuing).readQuestions()).toEqual(UNAVAILABLE);
+    expect(empty).toBe(1);
+  });
+
+  it('refuses when the shared deadline expires across pages or total records exceed the cap', async () => {
+    // The deadline is shared: a first page that spends most of it leaves the
+    // next page only what is left of the whole budget, never a fresh one.
+    const started = Date.now();
+    const deadline = 200;
+    let first = true;
+    const slowThenNever = {
+      listOwnerQuestions: () => {
+        if (first) {
+          first = false;
+          return new Promise((resolve) => {
+            setTimeout(() => resolve(questionsResponse([questionRecord()], 'cursor-1')), deadline - 50);
+          });
+        }
+        return new Promise<never>(() => {});
+      },
+    };
+    expect(await adapter(slowThenNever, { delegateDeadlineMs: deadline }).readQuestions()).toEqual(UNAVAILABLE);
+    // A fresh deadline per page would have waited about twice the budget.
+    expect(Date.now() - started).toBeLessThan(deadline + 100);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    // Pages of closed records with a continuing cursor break the total cap.
+    let pages = 0;
+    const endless = {
+      listOwnerQuestions: () => {
+        pages += 1;
+        const records = Array.from({ length: OWNER_QUESTIONS_PAGE_SIZE }, (_, index) => questionRecord({
+          questionId: `q-closed-${pages}-${index}`,
+          state: 'answered',
+          answer: ACCEPTED,
+        }));
+        return Promise.resolve(questionsResponse(records, `cursor-${pages}`));
+      },
+    };
+    expect(await adapter(endless).readQuestions()).toEqual(UNAVAILABLE);
+    expect(pages).toBe(OWNER_QUESTIONS_READ_LIMIT / OWNER_QUESTIONS_PAGE_SIZE);
+  });
+
+  it('refuses hostile page envelopes: null, undefined, non-iterable, sparse array, wrong primitive, throwing getter, Proxy, array-like with enormous length, and prototype-polluting keys', async () => {
+    const holed: unknown[] = [questionRecord(), questionRecord({ questionId: 'q-2' })];
+    delete holed[0];
+    const enormous: unknown[] = [];
+    enormous.length = 1e9;
+    const getterTarget: Record<string, unknown> = { page: { outcome: 'page', nextBefore: null } };
+    Object.defineProperty(getterTarget, 'questions', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        throw new Error('hostile getter');
+      },
+    });
+    const withProto: Record<string, unknown> = { questions: [], page: { outcome: 'page', nextBefore: null } };
+    Object.defineProperty(withProto, '__proto__', { value: 'polluted', enumerable: true, configurable: true, writable: true });
+    const responses: unknown[] = [
+      null,
+      undefined,
+      { questions: 42, page: { outcome: 'page', nextBefore: null } }, // a number where an array is declared
+      holed, // a sparse array hole in the questions array
+      { questions: [42], page: { outcome: 'page', nextBefore: null } }, // a number where a record is declared
+      { questions: [questionRecord({ questionId: 42 })], page: { outcome: 'page', nextBefore: null } }, // a number where a string is declared
+      getterTarget, // a throwing getter
+      new Proxy(questionsResponse([questionRecord()]), {}), // a Proxy over a valid-looking envelope
+      enormous, // an array-like with an enormous length
+      withProto, // a prototype-polluting own key
+      { questions: [], page: { outcome: 'page', nextBefore: null }, constructor: 'polluted' },
+    ];
+    for (const response of responses) {
+      const { delegate } = recorder(() => listedResponse([]), () => response);
+      expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
+    }
   });
 });
 
@@ -684,7 +862,7 @@ function blocksOfCount(count: number): { kind: 'lane'; ref: string }[] {
 }
 
 function questionsAdapter(records: readonly unknown[]): OwnerItemsReadAdapter {
-  return adapter(recorder(() => listedResponse([]), () => questionsResponse([...records])).delegate);
+  return adapter(recorder(() => listedResponse([]), pagedQuestions([...records])).delegate);
 }
 
 async function todoOf(records: readonly unknown[]) {

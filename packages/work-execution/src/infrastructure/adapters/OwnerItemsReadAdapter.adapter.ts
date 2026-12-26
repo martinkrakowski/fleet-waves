@@ -21,7 +21,11 @@
  * shows as `FALLBACK_QUESTION_TITLE`, and the stored text goes nowhere. A
  * question id and its block refs are passed on as stored, because an answer
  * names the question by them; a surface that cannot render them safely screens
- * them itself. A delegate call is waited
+ * them itself. The question read walks the supplier's paged delegate in
+ * bounded slices (`OWNER_QUESTIONS_PAGE_SIZE`) under one shared deadline and
+ * the `OWNER_QUESTIONS_READ_LIMIT` total-record cap, refusing a refused,
+ * malformed, non-advancing or cycling page as `unavailable`. A delegate call
+ * is waited
  * for at most `OWNER_ITEMS_READ_DELEGATE_DEADLINE_MS` (overridable per
  * adapter); a call that never settles is a timed-out refusal (`unavailable`),
  * never a hang.
@@ -42,7 +46,7 @@ import {
   type ListOwnerItemsPort,
   type ListOwnerQuestionsPort,
 } from '@fleet/operator-coordination';
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
 
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
 import { FALLBACK_QUESTION_TITLE, isClosedQuestion } from '../../domain/owner-entries.js';
@@ -55,7 +59,7 @@ import type {
   BoardOwnerItemRefFact,
   BoardQuestionFact,
 } from '../../domain/work-board-facts.js';
-import { OWNER_QUESTIONS_READ_LIMIT } from '../../application/ports/out/OwnerItemsReadPort.out-port.js';
+import { OWNER_QUESTIONS_PAGE_SIZE, OWNER_QUESTIONS_READ_LIMIT } from '../../application/ports/out/OwnerItemsReadPort.out-port.js';
 import type {
   OwnerItemsReadOutcome,
   OwnerItemsReadPort,
@@ -416,6 +420,66 @@ function validatedQuestionFact(value: unknown, isProxy: ProxyDetector): BoardQue
   };
 }
 
+/**
+ * The explicit bounds one page response is snapshotted under: a page of at
+ * most `OWNER_QUESTIONS_PAGE_SIZE` records, each record's own shape bounded by
+ * the writer's limits.
+ */
+const QUESTION_PAGE_SNAPSHOT_LIMITS = Object.freeze({
+  maxDepth: 16,
+  maxKeys: 128,
+  // A block array may carry up to the writer's own block cap, so the array
+  // bound is the block cap, not the page size; the page's record count is
+  // still bounded separately (`denseElements` with `OWNER_QUESTIONS_PAGE_SIZE`).
+  maxArrayLength: OWNER_QUESTION_MAX_BLOCKS,
+  maxNodes: 65_536,
+  maxStringLength: 16_384,
+});
+
+/** The most characters a page cursor may carry (the supplier's own cursor bound). */
+const QUESTION_CURSOR_MAX_LENGTH = 256 as const;
+
+/** A page cursor: a bounded, non-blank string, or exactly null to stop. */
+function isQuestionCursor(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= QUESTION_CURSOR_MAX_LENGTH && value.trim() !== '';
+}
+
+/** One snapshotted and validated page envelope: its records and its stop cursor. */
+interface ValidatedQuestionPage {
+  readonly questions: readonly unknown[];
+  readonly nextBefore: string | null;
+}
+
+/**
+ * Snapshots a page response ONCE through `snapshotPlainData` and validates the
+ * page envelope field by field. Any `refused` page outcome, missing `page`,
+ * unexpected shape or hostile value reads as untrustable (null), never as data.
+ */
+function validatedQuestionPage(raw: unknown, isProxy: ProxyDetector): ValidatedQuestionPage | null {
+  const snapshot = snapshotPlainData(raw, isProxy, QUESTION_PAGE_SNAPSHOT_LIMITS);
+  if (!snapshot.ok) {
+    return null;
+  }
+  const snapped = snap(snapshot.value, isProxy);
+  if (snapped === null || !hasExactKeys(snapped, ['questions', 'page'])) {
+    return null;
+  }
+  const page = snap(snapped.page, isProxy);
+  if (page === null || !hasExactKeys(page, ['outcome', 'nextBefore']) || page.outcome !== 'page') {
+    return null;
+  }
+  if (page.nextBefore !== null && !isQuestionCursor(page.nextBefore)) {
+    return null;
+  }
+  const elements = denseElements(snapped.questions, OWNER_QUESTIONS_PAGE_SIZE, isProxy);
+  return elements === null ? null : { questions: elements, nextBefore: page.nextBefore };
+}
+
+/** The page request for `before`: bounded first page, then the cursor page. */
+function questionPageRequest(before: string | undefined): { limit: number; before?: string } {
+  return before === undefined ? { limit: OWNER_QUESTIONS_PAGE_SIZE } : { limit: OWNER_QUESTIONS_PAGE_SIZE, before };
+}
+
 export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
   private readonly delegate: OwnerItemsReadDelegate | undefined;
   private readonly nowIso: () => string;
@@ -484,37 +548,73 @@ export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
   }
 
   async readQuestions(): Promise<OwnerQuestionsReadOutcome> {
-    let raw: unknown;
+    let listOwnerQuestions: OwnerItemsReadDelegate['listOwnerQuestions'];
     try {
-      const delegate = this.delegate;
-      const listOwnerQuestions = delegate?.listOwnerQuestions;
-      if (typeof listOwnerQuestions !== 'function') {
-        return NOT_CONFIGURED_QUESTIONS;
-      }
-      raw = await withDelegateDeadline(() => Promise.resolve(listOwnerQuestions({})), this.deadlineMs);
+      listOwnerQuestions = this.delegate?.listOwnerQuestions;
     } catch {
+      // A delegate whose method accessor throws is untrustable, not unbound.
       return UNAVAILABLE_QUESTIONS;
+    }
+    if (typeof listOwnerQuestions !== 'function') {
+      return NOT_CONFIGURED_QUESTIONS;
     }
     const readAtIso = this.readNowIso();
-    const snapped = snap(raw, this.isProxy);
-    if (snapped === null || !hasExactKeys(snapped, ['questions'])) {
-      return UNAVAILABLE_QUESTIONS;
-    }
-    const elements = denseElements(snapped.questions, OWNER_QUESTIONS_READ_LIMIT, this.isProxy);
-    if (elements === null) {
-      return UNAVAILABLE_QUESTIONS;
-    }
+    // One shared deadline across every page: a slow or never-settling page
+    // spends the whole budget, never extends it.
+    const deadlineAt = Date.now() + this.deadlineMs;
+    const maxPages = Math.ceil(OWNER_QUESTIONS_READ_LIMIT / OWNER_QUESTIONS_PAGE_SIZE);
+    const seenCursors = new Set<string>();
     const questions: BoardQuestionFact[] = [];
-    for (const element of elements) {
-      const fact = validatedQuestionFact(element, this.isProxy);
-      if (fact === null) {
+    let totalSeen = 0;
+    let before: string | undefined;
+    for (let page = 0; page < maxPages; page += 1) {
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) {
         return UNAVAILABLE_QUESTIONS;
       }
-      if (!isClosedQuestion(fact)) {
-        questions.push(fact);
+      let raw: unknown;
+      try {
+        raw = await withDelegateDeadline(
+          () => Promise.resolve(listOwnerQuestions(questionPageRequest(before))),
+          remaining,
+        );
+      } catch {
+        return UNAVAILABLE_QUESTIONS;
       }
+      const validated = validatedQuestionPage(raw, this.isProxy);
+      if (validated === null) {
+        return UNAVAILABLE_QUESTIONS;
+      }
+      for (const element of validated.questions) {
+        const fact = validatedQuestionFact(element, this.isProxy);
+        if (fact === null) {
+          return UNAVAILABLE_QUESTIONS;
+        }
+        totalSeen += 1;
+        if (!isClosedQuestion(fact)) {
+          questions.push(fact);
+        }
+      }
+      if (totalSeen > OWNER_QUESTIONS_READ_LIMIT) {
+        return UNAVAILABLE_QUESTIONS;
+      }
+      const nextBefore = validated.nextBefore;
+      if (nextBefore === null) {
+        return { outcome: 'read', readAtIso, questions };
+      }
+      // A continuing page must carry records, must advance past a cursor the
+      // walk has not already requested, and must leave bound headroom.
+      if (
+        totalSeen >= OWNER_QUESTIONS_READ_LIMIT
+        || validated.questions.length === 0
+        || seenCursors.has(nextBefore)
+      ) {
+        return UNAVAILABLE_QUESTIONS;
+      }
+      seenCursors.add(nextBefore);
+      before = nextBefore;
     }
-    return { outcome: 'read', readAtIso, questions };
+    return UNAVAILABLE_QUESTIONS;
   }
 
   private readNowIso(): string {
