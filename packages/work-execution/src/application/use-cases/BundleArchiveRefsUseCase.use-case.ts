@@ -91,6 +91,20 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
       projects.push(outcome);
       await this.record(outcome, request.nowIso);
     }
+    for (const { projectId, hostName, reason } of request.unlisted ?? []) {
+      if (request.excludeProjects?.includes(projectId) === true) {
+        continue;
+      }
+      // Named by project and host, so it never reads as the listed clone's own outcome.
+      const failed: BundleArchiveProjectOutcome = {
+        projectId: `${projectId}-${hostName}`,
+        status: 'failed',
+        step: 'clone-listing',
+        reason: reasonCode(reason),
+      };
+      projects.push(failed);
+      await this.record(failed, request.nowIso, projectId);
+    }
     return { outcome: 'completed', projects };
   }
 
@@ -208,7 +222,12 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
   }
 
   /** Journal the run and, on a failure, raise one attention item. Neither may throw. */
-  private async record(outcome: BundleArchiveProjectOutcome, nowIso: string): Promise<void> {
+  private async record(
+    outcome: BundleArchiveProjectOutcome,
+    nowIso: string,
+    // The project an attention item belongs to, when the outcome is named more narrowly.
+    attentionProjectId: string = outcome.projectId,
+  ): Promise<void> {
     try {
       await this.deps.journal.record({
         recordedAtIso: nowIso,
@@ -224,17 +243,17 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
       // a journal failure never changes the run
     }
     const failed = outcome.status === 'failed' || (outcome.status === 'written' && outcome.pruneFailed > 0);
-    if (failed && this.deps.attention !== undefined && PROJECT_ID.test(outcome.projectId)) {
+    if (failed && this.deps.attention !== undefined && PROJECT_ID.test(attentionProjectId)) {
       try {
         await this.deps.attention.recordAttentionItem(
           {
-            projectId: outcome.projectId,
+            projectId: attentionProjectId,
             kind: 'archive-bundle-failed',
-            subject: { kind: 'project', ref: outcome.projectId },
+            subject: { kind: 'project', ref: attentionProjectId },
             workOrderId: null,
             summary:
               outcome.status === 'failed'
-                ? `Nightly archive bundle failed at step ${outcome.step}${outcome.reason !== undefined ? ` (${outcome.reason})` : ''}`
+                ? `Nightly archive bundle${attentionProjectId === outcome.projectId ? '' : ` ${outcome.projectId}`} failed at step ${outcome.step}${outcome.reason !== undefined ? ` (${outcome.reason})` : ''}`
                 : 'Nightly archive bundle written; some old bundles could not be pruned',
           },
           'archive-bundle',
