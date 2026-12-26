@@ -416,6 +416,71 @@ describe('PromoteWaitingStartsUseCase', () => {
     expect(abandonStart).not.toHaveBeenCalled();
   });
 
+  it('settles only once a held slot has been released', async () => {
+    await seed('dropped');
+    const { abandonStart, run } = harness();
+    abandonStart.mockResolvedValueOnce({ outcome: 'abandoned', capacity: 'held', attemptCancelled: true });
+
+    expect(await run()).toEqual(ran([entry('abandon-capacity-held')]));
+    expect(await savedReport()).toEqual(ran([entry('abandon-capacity-held')]));
+    expect((await stored())[0]).toMatchObject({ status: 'dropped', settledAtIso: null });
+
+    expect(await run()).toEqual(ran([entry('settled')]));
+    expect(abandonStart).toHaveBeenCalledTimes(2);
+    expect((await stored())[0]?.settledAtIso).toBe(NOW);
+  });
+
+  it('saves the report when the second list fails after an empty first one', async () => {
+    const list = vi.fn().mockResolvedValueOnce({ outcome: 'ok', records: [] }).mockResolvedValueOnce({ outcome: 'unreadable' });
+    const { abandonStart, run } = harness({ store: storeWith({ list }) });
+    expect(await run()).toEqual(ran([], 'relist-failed'));
+    expect(await savedReport()).toEqual(ran([], 'relist-failed'));
+    expect(abandonStart).not.toHaveBeenCalled();
+  });
+
+  it('saves the report of a record that appears after an empty first list', async () => {
+    await seed('dropped');
+    const list = vi.fn(() => store.list()).mockResolvedValueOnce({ outcome: 'ok', records: [] });
+    const { abandonStart, run } = harness({ store: storeWith({ list }) });
+    expect(await run()).toEqual(ran([entry('settled')]));
+    expect(await savedReport()).toEqual(ran([entry('settled')]));
+    expect(abandonStart).toHaveBeenCalledTimes(1);
+  });
+
+  it('abandons the attempt of the record read under the lock', async () => {
+    await seed('dropped');
+    const listed = await store.list();
+    if (listed.outcome !== 'ok') throw new Error('store not readable');
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(listed)
+      .mockResolvedValueOnce(listed)
+      .mockResolvedValueOnce({ outcome: 'ok', records: [{ ...listed.records[0]!, attemptId: ATTEMPT_B }] });
+    const { abandonStart, run } = harness({ store: storeWith({ list }) });
+    expect(await run()).toEqual(ran([entry('settled')]));
+    expect(abandonStart).toHaveBeenCalledWith({ runId: RUN_A, attemptId: ATTEMPT_B, nowIso: NOW });
+  });
+
+  it('keeps the actions in the report when saving it throws', async () => {
+    await seed('dropped');
+    const { abandonStart, run } = harness();
+    const save = vi.spyOn(pass, 'saveReport').mockRejectedValueOnce(new Error('boom'));
+    expect(await run()).toEqual(ran([entry('settled')]));
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(abandonStart).toHaveBeenCalledTimes(1);
+    expect((await stored())[0]?.settledAtIso).toBe(NOW);
+  });
+
+  it('reports a stale start lock guard and abandons nothing', async () => {
+    await seed('dropped');
+    const { abandonStart, run } = harness();
+    vi.spyOn(pass, 'withStartLock').mockResolvedValue({ outcome: 'busy', reason: 'start-lock-stale-guard' });
+    expect(await run()).toEqual(ran([entry('start-lock-stale-guard')]));
+    expect(await savedReport()).toEqual(ran([entry('start-lock-stale-guard')]));
+    expect(abandonStart).not.toHaveBeenCalled();
+    expect((await stored())[0]?.settledAtIso).toBeNull();
+  });
+
   it('returns the report when it cannot be saved', async () => {
     await seed('dropped');
     const { abandonStart, run } = harness();

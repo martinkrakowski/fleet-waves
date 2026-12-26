@@ -73,7 +73,9 @@ export class PromoteWaitingStartsUseCase {
       reason,
       entries: [...entries].map(([workOrderId, code]) => ({ workOrderId, code })),
     };
-    return listed.records.length === 0 ? report : this.save(report);
+    // The second list may hold records, or fail, when the first one was empty.
+    const quiet = listed.records.length === 0 && entries.size === 0 && reason === null;
+    return quiet ? report : this.save(report);
   }
 
   private async save(report: WaitingStartPassReport): Promise<WaitingStartPassReport> {
@@ -147,7 +149,7 @@ export class PromoteWaitingStartsUseCase {
 
   /** Under the start lock only. */
   private async abandon(record: WaitingStartRecord, nowIso: string, entries: Entries): Promise<void> {
-    const { workOrderId, runId, attemptId } = record;
+    const { workOrderId, runId } = record;
     const listed = await this.deps.store.list();
     if (listed.outcome !== 'ok') {
       entries.set(workOrderId, 'relist-failed');
@@ -160,12 +162,15 @@ export class PromoteWaitingStartsUseCase {
     }
     let answer: Awaited<ReturnType<StartLaneRunPort['abandonStart']>>;
     try {
-      answer = await this.deps.start.abandonStart({ runId, attemptId, nowIso });
+      answer = await this.deps.start.abandonStart({ runId, attemptId: current.attemptId, nowIso });
     } catch {
       entries.set(workOrderId, 'abandon-failed');
       return;
     }
-    if (answer.outcome === 'abandoned') {
+    if (answer.outcome === 'abandoned' && answer.capacity === 'held') {
+      // The slot was not released: the drop stays unsettled, so the next pass asks again.
+      entries.set(workOrderId, 'abandon-capacity-held');
+    } else if (answer.outcome === 'abandoned') {
       const settled = await this.deps.store.settle(workOrderId, runId, nowIso);
       entries.set(workOrderId, codeOf(settled, 'settle', 'settled'));
     } else if (answer.reason === 'run-exists') {
