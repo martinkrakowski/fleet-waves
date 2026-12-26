@@ -3228,7 +3228,7 @@ describe('GD1: gate retries and the clean fix-round re-gate', () => {
   });
 
   it.each([
-    ['other/old.test.ts', { outcome: 'entered', state: 'gating' }],
+    ['packages/other/old.test.ts', { outcome: 'entered', state: 'gating' }],
     ['src/own.test.ts', { outcome: 'parked', reason: 'fix-no-progress', qualifier: null }],
   ])('an unchanged fix round after the slow gate failed in %s', async (file, expected) => {
     const harness = await fixRoundHarness({ inspectAnswer: () => ({ uncommittedPaths: [], untrackedPaths: [] }) });

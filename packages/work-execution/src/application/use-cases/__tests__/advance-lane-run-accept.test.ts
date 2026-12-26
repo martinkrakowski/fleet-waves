@@ -32,6 +32,11 @@ import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJ
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
+import { RequestAttemptAcceptanceUseCase } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import type { RequestAttemptAcceptanceDependencies } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { slowRunKindOf, unownedSlowRerunOf } from '../advance-lane-run/outside-owned.js';
+import type { AdvanceStepContext } from '../advance-lane-run/step-context.js';
+import { GatePredicateAdapter } from '../../../infrastructure/adapters/GatePredicateAdapter.adapter.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 
@@ -1557,18 +1562,217 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     const harness = await unchangedFixHarness(UNOWNED);
     const requests = await scriptedSlowGate(harness, ['passed'], { stored: 'none' });
     expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'accepted', detail: 'passed-on-second-run' });
-    expect(requests).toMatchObject([{ attemptId: 'attempt-fx-1', phase: 'slow', gateRun: 1 }]);
+    expect(requests).toMatchObject([{ attemptId: 'attempt-fx-1', phase: 'slow' }]);
+    expect(requests[0]).not.toHaveProperty('gateRun');
     const recorded = await harness.deps.executionJournal!.listJournalEntriesForAttempt('attempt-fx-1');
-    expect(JSON.parse(recorded[0]!.detail!)).toEqual({ passedOnSecondRun: true, failedFirst: [{ file: UNOWNED, test: null }] });
+    expect(recorded.map((entry) => JSON.parse(entry.detail!) as unknown)).toEqual([
+      { secondRun: 'started', failedFirst: [{ file: UNOWNED, test: null }] },
+      { passedOnSecondRun: true, failedFirst: [{ file: UNOWNED, test: null }] },
+    ]);
   });
+
+  const startedRecords = async (harness: Harness) =>
+    (await harness.deps.executionJournal!.listJournalEntriesForAttempt('attempt-fx-1')).filter((entry) =>
+      entry.id.includes(':second-run:'));
 
   it('never runs it a third time when the second run fails: the head goes on to the fix path', async () => {
     const harness = await unchangedFixHarness(UNOWNED);
     const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { stored: 'none' });
     expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    await conduct(harness, 'accepting', LATER);
+    await advance(harness);
     expect(requests).toHaveLength(1);
-    expect((await resultsOf(harness)).filter((entry) => entry.detail === 'passed-on-second-run')).toEqual([]);
+    expect((await resultsOf(harness)).filter((entry) => entry.reasonCode === 'accepted')).toEqual([]);
+  });
+
+  it('records the second run before it starts, and a restart before its result continues the same run', async () => {
+    const harness = await unchangedFixHarness(UNOWNED);
+    const requests: unknown[] = [];
+    const startedAtCall: number[] = [];
+    await scriptedSlowGate(harness, [], { stored: 'none' });
+    (harness.deps as { evaluateAttemptGate?: unknown }).evaluateAttemptGate = {
+      evaluateAttemptGate: async (request: unknown) => {
+        requests.push(request);
+        startedAtCall.push((await startedRecords(harness)).length);
+        return requests.length === 1 ? { verdict: 'pending', jobs: [] } : { verdict: 'passed', results: [], commandIndexes: [] };
+      },
+    };
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'gate-pending' });
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'accepted', detail: 'passed-on-second-run' });
+    expect(startedAtCall).toEqual([1, 1]);
+    for (const request of requests) {
+      expect(request).not.toHaveProperty('gateRun');
+    }
+  });
+
+  it('gives a second run that answers without a verdict no new run number', async () => {
+    const harness = await unchangedFixHarness(UNOWNED);
+    const requests = await scriptedSlowGate(harness, ['unknown', 'unknown', 'unknown'], { stored: 'none' });
+    for (let run = 0; run < 3; run += 1) {
+      expect(await advance(harness)).toMatchObject({ reasonCode: 'acceptance-rejected', detail: 'slow-gate-infra' });
+    }
+    expect(requests).toHaveLength(3);
+    for (const request of requests) {
+      expect(request).not.toHaveProperty('gateRun');
+    }
+  });
+
+  const factsContext = (harness: Harness): AdvanceStepContext => {
+    (harness.deps as { gatePhases?: boolean }).gatePhases = true;
+    (harness.deps as { workOrderRepo?: unknown }).workOrderRepo = { findWorkOrderById: async () => ({ ownedPaths: ['packages/mine/src'] }) };
+    return { deps: harness.deps } as unknown as AdvanceStepContext;
+  };
+  const ROUND_1 = () => runRecord({ round: 1, attemptIds: ['attempt-example-1', 'attempt-fx-1'] });
+  const fixLatest = collectedAttempt({ id: 'attempt-fx-1', kind: 'fix', fixNumber: 1, priorAttemptId: 'attempt-example-1' });
+
+  it('is spent once the head has had two slow-gate failures', async () => {
+    const harness = await unchangedFixHarness(UNOWNED);
+    const retried = acceptKey() + '/retry1';
+    await appendIntent(harness, retried, null, NOW);
+    await appendResult(harness, retried, 'completed', 'acceptance-rejected', NOW, 'slow-gate');
+    const ctx = factsContext(harness);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(await unownedSlowRerunOf(ctx, ROUND_1(), entries, fixLatest)).toBeNull();
+    expect(await slowRunKindOf(ctx, ROUND_1(), fixLatest, LATER)).toEqual({ kind: 'spent' });
+  });
+
+  it('owes nothing more once the second run was started, before any result of it', async () => {
+    const harness = await unchangedFixHarness(UNOWNED);
+    const ctx = factsContext(harness);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(await unownedSlowRerunOf(ctx, ROUND_1(), entries, fixLatest)).not.toBeNull();
+    expect(await slowRunKindOf(ctx, ROUND_1(), fixLatest, LATER)).toMatchObject({ kind: 'second' });
+    expect(await unownedSlowRerunOf(ctx, ROUND_1(), entries, fixLatest)).toBeNull();
+  });
+
+  it('writes no pass mark when the accept after a passing second run is rejected', async () => {
+    const harness = await unchangedFixHarness(UNOWNED);
+    await scriptedSlowGate(harness, ['passed'], { stored: 'none' });
+    harness.setReceiptsAnswer({ outcome: 'rejected', reasons: [], blockerDetails: [] } as never);
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'acceptance-rejected' });
+    const written = await harness.deps.executionJournal!.listJournalEntriesForAttempt('attempt-fx-1');
+    expect(written.map((entry) => entry.id).filter((id) => id.includes('second-run'))).toEqual([`attempt-fx-1:accept:second-run:${COMMIT}`]);
+  });
+
+  it('neither runs nor accepts when the facts of a second run cannot be read', async () => {
+    const harness = await unchangedFixHarness(UNOWNED);
+    const requests = await scriptedSlowGate(harness, ['passed'], { stored: 'none' });
+    // Readable while the step is chosen, unreadable when the accept asks again.
+    let reads = 0;
+    (harness.deps as { workOrderRepo?: unknown }).workOrderRepo = {
+      findWorkOrderById: async () => {
+        reads += 1;
+        if (reads > 1) throw new Error('unreadable');
+        return { ownedPaths: ['packages/mine/src'] };
+      },
+    };
+    expect(await advance(harness)).toMatchObject({ step: 'accept', result: 'ambiguous', reasonCode: 'acceptance-unknown' });
+    expect(requests).toHaveLength(0);
+  });
+
+  it('gives no second run when the latest attempt records no head', async () => {
+    const harness = await unchangedFixHarness(UNOWNED);
+    const latest = { ...collectedAttempt({ id: 'attempt-fx-1', kind: 'fix', priorAttemptId: 'attempt-example-1' }), artifacts: null };
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    const ctx = { deps: { ...harness.deps, gatePhases: true, workOrderRepo: { findWorkOrderById: async () => ({ ownedPaths: ['packages/mine/src'] }) } } } as unknown as AdvanceStepContext;
+    expect(await unownedSlowRerunOf(ctx, runRecord({ round: 1, attemptIds: ['attempt-example-1', 'attempt-fx-1'] }), entries, latest)).toBeNull();
+  });
+
+  // Collect, fast gate and accept, with the real acceptance use case over a faked command runner. The two reviews
+  // between the gate and the accept are not part of it: the test moves the run to `accepting` itself.
+  async function realGate(secondRun: 'passes' | 'fails') {
+    const PROSE = '# brief\n';
+    const raw = JSON.stringify({
+      baseCommit: COMMIT,
+      acceptanceSpec: {
+        commitRequired: true,
+        diffCheck: true,
+        commands: [{ argv: ['corepack', 'yarn', 'build'] }, { argv: ['corepack', 'yarn', 'test'] }],
+      },
+      acceptanceChecks: ['build', 'test'],
+      allowedPathPrefixes: ['packages'],
+      ownedPaths: ['packages/mine/src'],
+    });
+    const attempt = (overrides: Partial<AttemptRecord> = {}) =>
+      collectedAttempt({ briefDigest: simpleDeterministicHexDigest(PROSE + '\n' + raw), ...overrides });
+    const fx1 = attempt({ id: 'attempt-fx-1', kind: 'fix', fixNumber: 1, priorAttemptId: 'attempt-example-1' });
+    const fx2 = attempt({ id: 'attempt-fx-2', kind: 'fix', fixNumber: 2, priorAttemptId: 'attempt-fx-1' });
+    const harness = await makeHarness(
+      runRecord({ round: 2, attemptIds: ['attempt-example-1', 'attempt-fx-1', 'attempt-fx-2'], cursors: { 'first-pass': 0, fix: 0, review: null } }),
+      [attempt(), fx1, fx2],
+    );
+    let testRuns = 0;
+    const answer = (stdout = '', exitCode = 0) => ({ exitCode, signal: null, stdout, stderr: '' });
+    const executor = {
+      run: async (argv: readonly string[]) => {
+        if (argv.includes('rev-parse')) return answer(COMMIT + '\n');
+        if (argv.includes('rev-list')) return answer('1\n');
+        if (argv.join(' ').includes('yarn test')) {
+          testRuns += 1;
+          return testRuns === 1 || secondRun === 'fails'
+            ? answer(' FAIL  packages/mine/test/detached.test.ts > detached > stays\n', 1)
+            : answer();
+        }
+        return answer();
+      },
+    };
+    const workOrderRepo = { findWorkOrderById: async () => ({ ownedPaths: ['packages/mine/src'] }) };
+    const artifactPort = {
+      ...harness.deps.artifactPort,
+      verifyArtifactManifest: async () => ({ outcome: 'sealed' }) as never,
+      readBriefFile: async () => PROSE,
+      readBriefManifest: async () => raw,
+    };
+    const acceptance = new RequestAttemptAcceptanceUseCase({
+      attemptRepo: harness.attemptRepo,
+      workOrderRepo,
+      artifactPort,
+      journal: harness.deps.executionJournal,
+      gatePhases: true,
+      gatePredicates: new GatePredicateAdapter({
+        executorForRecordedHost: () => ({ ok: true, executor }),
+        laneDiffCheckFor: () => ({ checkLaneDiff: async () => ({ outcome: 'clean' }) }),
+        nowMs: () => 0,
+      }),
+    } as unknown as RequestAttemptAcceptanceDependencies);
+    Object.assign(harness.deps, {
+      gatePhases: true,
+      artifactPort,
+      workOrderRepo,
+      evaluateAttemptGate: acceptance,
+      worktreeInspect: { inspectWorktree: async () => ({ uncommittedPaths: [], untrackedPaths: [], checkedOutCommit: COMMIT }) },
+    });
+    // Round 1: the slow gate fails in one unowned test.
+    for (const phase of ['fast', 'slow'] as const) {
+      await acceptance.evaluateAttemptGate({ attemptId: 'attempt-fx-1', candidateHeadSha: COMMIT, phase });
+    }
+    const rejected = stepKey({ round: 1, step: 'accept', seatIndex: 0, attemptOrdinal: null, head12: HEAD12 });
+    await appendIntent(harness, rejected, null, NOW);
+    await appendResult(harness, rejected, 'completed', 'acceptance-rejected', NOW, 'slow-gate');
+    // Round 2 changed nothing and is collected.
+    const prepare = stepKey({ round: 2, step: 'prepare', seatIndex: 0, attemptOrdinal: 2, head12: null });
+    await appendIntent(harness, prepare, 'attempt-fx-2', NOW);
+    await appendResult(harness, prepare, 'completed', 'prepared', NOW);
+    await conduct(harness, 'collecting', NOW);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'gating' });
+    expect(await advance(harness)).toMatchObject({ step: 'gate', reasonCode: 'gate-passed' });
+    await conduct(harness, 'accepting', LATER);
+    return { harness, testRuns: () => testRuns };
+  }
+
+  it('from collect to accept: a second run that passes is accepted with the mark', async () => {
+    const { harness, testRuns } = await realGate('passes');
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'accepted', detail: 'passed-on-second-run' });
+    expect(testRuns()).toBe(2);
+  });
+
+  it('from collect to accept: a second failure parks the run, never accepted', async () => {
+    const { harness, testRuns } = await realGate('fails');
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'gate-unrelated' });
+    expect(testRuns()).toBe(2);
+    expect((await resultsOf(harness)).filter((entry) => entry.reasonCode === 'accepted')).toEqual([]);
   });
 
   it('gives no second run to a failure in an owned file', async () => {
