@@ -2,6 +2,7 @@
 
 export * from "./attempt-migration.js";
 export * from "./attempt-shadow-writer.js";
+export * from "./attempt-switch.js";
 export * from "./node-sqlite.js";
 export * from "./open-state-connection.js";
 export * from "./sqlite-attempt-rows.js";
