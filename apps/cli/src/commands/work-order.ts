@@ -135,11 +135,16 @@ export const workOrderCommands: Readonly<Record<string, CommandHandler>> = {
       ) {
         throw new CliUsageError('work-order register --split-waiver needs a reason');
       }
+      // A flag, not a value: anything but a boolean is a usage error.
+      if (Object.hasOwn(p, 'retirePredecessor') && typeof p.retirePredecessor !== 'boolean') {
+        throw new CliUsageError('work-order register --retire-predecessor takes no value');
+      }
       const pullRequestTitle =
         Object.hasOwn(p, 'pullRequestTitle') && typeof p.pullRequestTitle === 'string'
           ? p.pullRequestTitle
           : undefined;
       return rt.execution.registerWorkOrder.registerWorkOrder({
+        ...(p.retirePredecessor === true ? { retirePredecessor: true } : {}),
         workOrderId: str(p, 'workOrderId'),
         projectId: str(p, 'projectId'),
         taskId: str(p, 'taskId'),

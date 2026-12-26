@@ -85,7 +85,7 @@ export async function citationDecisionOf(
   receipt: { readonly receiptId: string; readonly findings: readonly ReviewRequestFinding[] },
   mappedReasonCode: string,
   reviewedKey: string,
-): Promise<{ readonly reReview: boolean; readonly stands: boolean }> {
+): Promise<{ readonly reReview: boolean; readonly stands: boolean; readonly storeUnavailable?: true }> {
   if (step !== 'code-review' || mappedReasonCode !== 'review-failed') {
     return { reReview: false, stands: false };
   }
@@ -98,10 +98,16 @@ export async function citationDecisionOf(
     return { reReview: false, stands: false };
   }
   const nextKey = nextReviewKeyOf(reviewedKey);
-  if (citation === 'reReview' && (nextKey === null || !(await supersedeReceipt(ctx, prior, head, receipt.receiptId, nextKey)))) {
-    // Without the supersede the discarded receipt would keep blocking acceptance after a passing
-    // re-review, so the re-review is not asked for: the receipt stands as it does today.
-    return { reReview: false, stands: false };
+  if (citation === 'reReview') {
+    const superseded = nextKey === null ? 'refused' : await supersedeReceipt(ctx, prior, head, receipt.receiptId, nextKey);
+    if (superseded === 'unavailable') {
+      return { reReview: false, stands: false, storeUnavailable: true };
+    }
+    if (superseded === 'refused') {
+      // Without the supersede the discarded receipt would keep blocking acceptance after a passing
+      // re-review, so the re-review is not asked for: the receipt stands as it does today.
+      return { reReview: false, stands: false };
+    }
   }
   return { reReview: citation === 'reReview', stands: citation === 'stands' };
 }
@@ -109,8 +115,8 @@ export async function citationDecisionOf(
 /**
  * Records the supersession fact for the discarded receipt (never a finding disposition): the assessment
  * drops it only once a later receipt for the head and kind has passed, so a head whose re-review is
- * unavailable or fails stays blocked by it. The receipt and its journal result stay for audit. False when
- * the fact cannot be recorded.
+ * unavailable or fails stays blocked by it. The receipt and its journal result stay for audit. `refused`
+ * when the fact will not be recorded, `unavailable` when whether it can be is not established.
  */
 async function supersedeReceipt(
   ctx: AdvanceStepContext,
@@ -118,15 +124,16 @@ async function supersedeReceipt(
   head: string,
   receiptId: string,
   supersedingReviewKey: string,
-): Promise<boolean> {
+): Promise<'recorded' | 'refused' | 'unavailable'> {
   const port = ctx.deps.reviewRequest;
   if (port?.recordSupersession === undefined) {
-    return false;
+    return 'refused';
   }
   try {
-    return (await port.recordSupersession({ attemptId: prior.id, candidateHeadSha: head, receiptId, supersedingReviewKey })).outcome === 'recorded';
+    const { outcome } = await port.recordSupersession({ attemptId: prior.id, candidateHeadSha: head, receiptId, supersedingReviewKey });
+    return outcome === 'recorded' || outcome === 'refused' ? outcome : 'unavailable';
   } catch {
-    return false;
+    return 'unavailable';
   }
 }
 
