@@ -46,9 +46,9 @@ const MAX_ATTEMPT_ID_LENGTH = 200;
 
 /**
  * The two input snapshots are bounded before their arrays are traversed. The
- * attempt snapshot admits at most 500 attempts. The receipt snapshot admits at
- * most 100 entries in every array, so an oversized nested review list is
- * refused before its rows are copied.
+ * attempt snapshot and the receipt snapshot each admit at most 500 entries in
+ * every array, one reading per attempt. The tighter cap of 100 review rows per
+ * reading is applied when the snapshot is parsed.
  */
 const ATTEMPT_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 8,
@@ -60,7 +60,7 @@ const ATTEMPT_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
 const RECEIPT_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 8,
   maxKeys: 64,
-  maxArrayLength: LANE_HISTORY_MAX_RECEIPTS_PER_ATTEMPT,
+  maxArrayLength: LANE_HISTORY_MAX_ATTEMPTS,
   maxNodes: 2_000_000,
   maxStringLength: 1024,
 });
@@ -412,7 +412,7 @@ function parseReceipts(input: unknown): ReceiptsParseResult {
   if (!Array.isArray(input)) {
     return { ok: false, reason: 'invalid-input' };
   }
-  if (input.length > LANE_HISTORY_MAX_RECEIPTS_PER_ATTEMPT) {
+  if (input.length > LANE_HISTORY_MAX_ATTEMPTS) {
     return { ok: false, reason: 'too-large' };
   }
   const seenAttemptIds = new Set<string>();

@@ -447,16 +447,20 @@ describe('deriveLaneHistory', () => {
       expectedRefusal(many, [], 'too-large');
     });
 
-    it('refuses more than 100 receipt readings', () => {
-      const many = Array.from({ length: 101 }, (_, index) => reading({ attemptId: 'a' + String(index) }));
+    it('refuses more than 500 receipt readings', () => {
+      const many = Array.from({ length: 501 }, (_, index) => reading({ attemptId: 'a' + String(index) }));
       expectedRefusal([attempt()], many, 'too-large');
     });
 
-    it('accepts 100 receipt readings and reports the matching attempt', () => {
-      const many = Array.from({ length: 100 }, (_, index) => reading({ attemptId: 'a' + String(index) }));
-      const history = historyOf([attempt({ id: 'a0' })], many);
-      expect(history.attempts.map((entry) => entry.attemptId)).toEqual(['a0']);
-      expect(history.heads[0].reviewStatus).toBe('none');
+    it('accepts a receipt reading for each of 500 attempts', () => {
+      const ids = Array.from({ length: 500 }, (_, index) => 'a' + String(index));
+      const history = historyOf(
+        ids.map((id) => attempt({ id })),
+        ids.map((id) => reading({ attemptId: id, outcome: 'found', review: [reviewRow()] })),
+      );
+      expect(history.attempts).toHaveLength(500);
+      expect(history.heads.map((head) => head.reviewStatus)).toEqual(history.heads.map(() => 'read'));
+      expect(history.heads.flatMap((head) => head.rounds)).toHaveLength(500);
     });
 
     it('refuses more than 100 review rows for one attempt', () => {
@@ -468,7 +472,7 @@ describe('deriveLaneHistory', () => {
     });
 
     it('refuses an oversized review array before copying its rows', () => {
-      const manyRows = Array.from({ length: 101 }, () =>
+      const manyRows = Array.from({ length: 501 }, () =>
         reviewRow({ completedAtIso: '2026-10-27T10:00:00.000Z' }),
       );
       const rows = new Set<object>(manyRows);
