@@ -893,6 +893,10 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         reason: 'The seat override stored with this attempt cannot be read; dispatch with a new seat override',
       };
     }
+    // The reservation alone chooses the runner, so an override naming another tool is refused.
+    if (carried.override?.seatTool !== undefined && carried.override.seatTool !== reservedTool) {
+      return { outcome: 'refused', reason: 'Seat override tool does not match the reservation seat tool' };
+    }
 
     const rawBindTool = manifestModelAssignment.seatTool;
     const seatBinding = this.bindSeat(
