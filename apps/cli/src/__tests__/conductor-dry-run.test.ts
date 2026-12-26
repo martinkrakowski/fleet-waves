@@ -38,7 +38,7 @@ import { DRY_RUN_BRIEF_PROSE, DRY_RUN_MANIFEST_JSON } from '../conductor-dry-run
 
 // Capture the dry-run fakes the CLI composes, so a test can read the recorder
 // without the dry-run printing it (the scratch stores are removed on return).
-const capturedFakes = vi.hoisted(() => ({ current: null as unknown }));
+const capturedFakes = vi.hoisted(() => ({ current: null as unknown, scenario: undefined as string | undefined }));
 vi.mock('../conductor-dry-run.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../conductor-dry-run.js')>();
   return {
@@ -46,7 +46,8 @@ vi.mock('../conductor-dry-run.js', async (importOriginal) => {
     createDryRunFakes: (
       ...args: Parameters<typeof actual.createDryRunFakes>
     ): ReturnType<typeof actual.createDryRunFakes> => {
-      const fakes = actual.createDryRunFakes(...args);
+      const [stores, nowIso, scenario] = args;
+      const fakes = actual.createDryRunFakes(stores, nowIso, capturedFakes.scenario ?? scenario);
       capturedFakes.current = fakes;
       return fakes;
     },
@@ -113,6 +114,16 @@ const ATTEMPT: AttemptRecord = {
   createdAtIso: NOW,
   updatedAtIso: NOW,
 };
+
+const PREMERGE_READ = { kind: 'pre-merge', candidateHeadSha: 'd'.repeat(40) } as never as Parameters<
+  DryRunFakes['reviewRequest']['findLatestReceiptOfKind']
+>[0];
+
+/** The unwrapped factory; these reads touch no store. */
+async function actualFakes(scenario?: string): Promise<DryRunFakes> {
+  const actual = await vi.importActual<typeof import('../conductor-dry-run.js')>('../conductor-dry-run.js');
+  return actual.createDryRunFakes({} as never, () => NOW, scenario);
+}
 
 /** A spy runner: the dry-run must never dispatch a subprocess. */
 function throwingRunSubprocess(): never {
@@ -460,7 +471,32 @@ describe('conductor run --dry-run (K7-8)', () => {
     rmSync(privateTmp, { recursive: true, force: true });
   });
 
-  it('drives a seeded run end to end over a scratch copy, printing would and entered lines, and reaches no host', async () => {
+  afterEach(() => {
+    capturedFakes.scenario = undefined;
+  });
+
+  it('the default dry run waits in premerge-pending and does not merge', async () => {
+    const dir = tempStateDir();
+    await seedCompletedStart(runtimeOf(dir));
+    const controller = new AbortController();
+    const result = await runConductor(runtimeOf(dir), ['run', '--dry-run'], {
+      stateDir: dir,
+      stopSignal: controller.signal,
+      sleep: recorderSleep([], 4, controller),
+    });
+
+    expect(result.code).toBe(0);
+    const entered = enteredLines(result.stdout).map((line) => line.entered);
+    expect(entered).not.toContain('merged');
+    const steps = passLines(result.stdout).flatMap((pass) => pass.runs.flatMap((run) => run.steps));
+    expect(steps.some((step) => step.outcome === 'waiting' && step.reason === 'premerge-pending')).toBe(true);
+    expect(steps.some((step) => step.reasonCode === 'premerge-success')).toBe(false);
+    const ports = (capturedFakes.current as DryRunFakes).recorder.calls.map((call) => call.port);
+    expect(ports).not.toContain('enqueueMerge');
+  });
+
+  it('a dry run started in the receipt scenario posts premerge success and merges', async () => {
+    capturedFakes.scenario = 'receipt';
     const dir = tempStateDir();
     const runSubprocess = vi.fn(throwingRunSubprocess);
     const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess });
@@ -588,6 +624,41 @@ describe('conductor run --dry-run (K7-8)', () => {
     expect(hashStateFiles(dir)).toEqual(beforeHashes);
     expect(dryRunScratchDirs()).toEqual(beforeScratch);
     expect(runSubprocess).not.toHaveBeenCalled();
+  });
+
+  it('the default dry-run pre-merge read is not-found', async () => {
+    const fakes = await actualFakes();
+    expect(fakes.premergeScenario).toBe('wait');
+    expect((await actualFakes('other')).premergeScenario).toBe('wait');
+    await expect(fakes.reviewRequest.findLatestReceiptOfKind(PREMERGE_READ)).resolves.toEqual({ outcome: 'not-found' });
+  });
+
+  it('a receipt scenario returns a passed pre-merge receipt and nothing else', async () => {
+    const fakes = await actualFakes('receipt');
+    await expect(fakes.reviewRequest.findLatestReceiptOfKind(PREMERGE_READ)).resolves.toEqual({
+      outcome: 'found',
+      receipt: {
+        receiptId: 'pm-dry-run-1',
+        requestId: null,
+        kind: 'pre-merge',
+        reviewerModel: 'example/dry-run-reviewer',
+        candidateHeadSha: 'd'.repeat(40),
+        verdict: 'passed',
+        findings: [],
+      },
+    });
+  });
+
+  it('a receipt scenario still returns not-found for a non-pre-merge kind and for an unreadable request', async () => {
+    const fakes = await actualFakes('receipt');
+    const hostile = Object.defineProperty({}, 'kind', {
+      get: () => {
+        throw new Error('getter');
+      },
+    });
+    for (const request of [{ ...PREMERGE_READ, kind: 'code' }, { kind: 'pre-merge' }, { ...PREMERGE_READ, candidateHeadSha: 7 }, null, undefined, hostile]) {
+      await expect(fakes.reviewRequest.findLatestReceiptOfKind(request as never)).resolves.toEqual({ outcome: 'not-found' });
+    }
   });
 
   it('never dispatches for real: the composed execution ports are never called', async () => {

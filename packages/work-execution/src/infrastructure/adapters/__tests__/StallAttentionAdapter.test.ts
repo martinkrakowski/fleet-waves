@@ -65,6 +65,30 @@ describe('StallAttentionAdapter (PT1a)', () => {
     expect(called).toBe(false);
   });
 
+  it('an unknown state is raised with no age claim', async () => {
+    const bodies: unknown[] = [];
+    const adapter = new StallAttentionAdapter({
+      recordAttentionItem: async (body) => {
+        bodies.push(body);
+        return { outcome: 'raised' };
+      },
+    });
+    const answer = await adapter.raiseStallAttention({
+      projectId: 'fleet-v2',
+      workOrderId: 'wo-fleet-v2-sr1c-dedupe-2026-10-29',
+      runId: RUN,
+      state: 'unknown',
+      ageMinutes: 121,
+      lastAdvancedAtIso: '2026-11-06T19:00:00.000Z',
+    });
+    expect(answer).toEqual({ outcome: 'raised', reasonCode: null });
+    expect(bodies).toEqual([
+      expect.objectContaining({
+        summary: `stall:${RUN} state=unknown idle=unknown work-order=wo-fleet-v2-sr1c-dedupe-2026-10-29`,
+      }),
+    ]);
+  });
+
   it('raises an idle item with a state= summary and no class or parked text', async () => {
     const calls: { body: unknown; actor: string }[] = [];
     const adapter = new StallAttentionAdapter({

@@ -22,7 +22,8 @@ export interface ParkedStallRow {
 
 export interface IdleStallRow {
   readonly runId: string;
-  readonly state: LaneRunStateValue;
+  /** `unknown` when the journal or the clock of a wait cannot be read. */
+  readonly state: LaneRunStateValue | 'unknown';
   readonly ageMinutes: number;
   readonly workOrderId: string;
   readonly lastAdvancedAtIso: string;

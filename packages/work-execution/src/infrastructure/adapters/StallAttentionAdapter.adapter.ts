@@ -36,6 +36,7 @@ export const STALL_ATTENTION_ACTOR = 'conductor';
 
 const CLEAR_VIA = 'machine';
 const AGE_BUCKET_MINUTES = 5;
+const UNKNOWN_STATE = 'unknown';
 const PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const WORK_ORDER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const ATTENTION_KIND_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
@@ -91,6 +92,9 @@ function summaryOf(runId: string, workOrderId: string, parkClass: string, ageMin
 }
 
 function idleSummaryOf(runId: string, workOrderId: string, state: string, ageMinutes: number): string {
+  if (state === UNKNOWN_STATE) {
+    return `${stallAttentionKey(runId)} state=unknown idle=unknown work-order=${workOrderId}`;
+  }
   const bucket = Math.floor(ageMinutes / AGE_BUCKET_MINUTES) * AGE_BUCKET_MINUTES;
   return `${stallAttentionKey(runId)} state=${state} idle>=${bucket}m work-order=${workOrderId}`;
 }
@@ -134,7 +138,7 @@ export class StallAttentionAdapter implements StallAttentionPort {
           !validRunId(runId) ||
           !validWorkOrderId(workOrderId) ||
           typeof state !== 'string' ||
-          !LANE_RUN_STATES.includes(state as LaneRunStateValue) ||
+          (state !== UNKNOWN_STATE && !LANE_RUN_STATES.includes(state as LaneRunStateValue)) ||
           typeof ageMinutes !== 'number' ||
           !Number.isSafeInteger(ageMinutes) ||
           ageMinutes < 0
