@@ -72,41 +72,34 @@ run_one() {
   case "$1" in
     git)
       shift
-      d=''
-      lit=''
-      while [ "$#" -gt 0 ]; do
-        case "$1" in
-          --literal-pathspecs) lit=--literal-pathspecs; shift ;;
-          -C) d=$2; shift 2 ;;
-          -c) shift 2 ;;
-          *) break ;;
+      sub=''; skipnext=0
+      for a in "$@"; do
+        if [ "$skipnext" = 1 ]; then skipnext=0; continue; fi
+        case "$a" in
+          -C | -c) skipnext=1 ;;
+          -*) ;;
+          *) sub=$a; break ;;
         esac
       done
-      sub=${1:-}; shift
+      # Every argument and stdin reach the real git; the knobs below only replace an answer.
       case "$sub" in
-        init) [ "$1" = -q ] && shift; mkdir -p "$(dirname "$1")"; git -c init.defaultBranch=main init -q "$1" ;;
-        symbolic-ref) git -C "$d" symbolic-ref "$@" ;;
-        checkout) [ "$1" = -q ] && shift; git -C "$d" checkout -q "$1" ;;
+        init) mkdir -p "$(dirname "$3")"; git -c init.defaultBranch=main "$@" ;;
         check-ignore)
           [ -f "__T__/ignore-err" ] && exit 255
           [ ! -f "__T__/ignore-fail" ]
           ;;
         status)
           [ -f "__T__/status-fail" ] && exit 255
-          git -C "$d" status --porcelain
+          git "$@"
           ;;
-        diff)
-          if [ "$1" = --stat ]; then git -C "$d" diff --stat
-          elif [ "$1" = --cached ] && [ "$2" = --quiet ]; then git -C "$d" diff --cached --quiet
-          fi
+        config)
+          [ -f "__T__/config-fail" ] && exit 255
+          if [ -f "__T__/config-listing" ]; then cat "__T__/config-listing"; else git "$@"; fi
           ;;
-        add) shift; git ${lit:+"$lit"} -C "$d" add -- "$@" ;;
-        commit)
-          f=''; prev=''
-          for a in "$@"; do [ "$prev" = -F ] && f=$a; prev=$a; done
-          git -C "$d" -c core.hooksPath=/dev/null commit -q -F "$f"
+        ls-files)
+          if [ -f "__T__/index-listing" ]; then cat "__T__/index-listing"; else git "$@"; fi
           ;;
-        log) git -C "$d" log --oneline -1 ;;
+        *) git "$@" ;;
       esac
       ;;
     agy-run)
@@ -119,6 +112,10 @@ run_one() {
       if [ -f "__T__/agy-out" ]; then cat "__T__/agy-out"; fi
       rc=$(cat "__T__/agyrc" 2>/dev/null)
       exit "${rc:-0}"
+      ;;
+    sh)
+      [ -f "__T__/shape-fail" ] && exit 255
+      shift; sh "$@"
       ;;
     mkdir) shift; mkdir -p "$@" ;;
     rm) shift; rm -f "$@" ;;
@@ -134,6 +131,7 @@ run_one() {
       shift; exec git upload-pack "$1"
       ;;
     test) shift; [ "$1" = -e ] && shift; test -e "$1" ;;
+    *) exit 127 ;;
   esac
 }
 while [ -n "$cmd" ]; do
@@ -424,8 +422,23 @@ echo 'edited' >> "$T/container/cm1/a.ts"
 run commit --name cm1 --message-file "$T/msg" -- ./a.ts
 check 'commit exits 0' '[ "$(rc)" = 0 ]'
 check 'commit really commits the change with the message subject' '[ -z "$(git -C "$T/container/cm1" status --porcelain -- a.ts)" ] && git -C "$T/container/cm1" log -1 --format=%s | grep -qx "$(head -1 "$T/msg")"'
-check 'commit runs scp with -o BatchMode=yes' 'grep -A1 -x -- "-o" "$T/scp.log" | grep -qx "BatchMode=yes"'
-check 'commit uses fixed temp name .lane/agy-round-msg.txt' 'grep -q "\.lane/agy-round-msg\.txt$" "$T/scp.log"'
+
+mkcontainer cm2
+echo 'edited' >> "$T/container/cm2/a.ts"
+printf 'subject  \n\n\n# kept line\n\tbody \047 $x `y`\n' > "$T/msg-bytes"
+: > "$T/scp.log"
+# A cleanup mode set outside the clone must not change the message either.
+GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_1=commit.cleanup GIT_CONFIG_VALUE_1=strip \
+  "$RUNSH" "$SCRIPT" commit --name cm2 --message-file "$T/msg-bytes" -- a.ts > "$T/o" 2> "$T/e"
+echo $? > "$T/rc"
+git -C "$T/container/cm2" cat-file commit HEAD | sed '1,/^$/d' > "$T/msg-got"
+check 'commit writes no file into the clone and keeps the message byte for byte' '[ "$(rc)" = 0 ] && cmp -s "$T/msg-bytes" "$T/msg-got" && [ ! -s "$T/scp.log" ] && [ ! -e "$T/container/cm2/.lane" ] && [ -z "$(git -C "$T/container/cm2" status --porcelain --ignored)" ]'
+
+mkcontainer cm3
+echo 'edited' >> "$T/container/cm3/a.ts"
+: > "$T/empty-msg"
+run commit --name cm3 --message-file "$T/empty-msg" -- a.ts
+check 'an empty message file exits 1 and commits nothing' '[ "$(rc)" = 1 ] && [ "$(git -C "$T/container/cm3" rev-list --count HEAD)" = 1 ]'
 
 # Next.js App Router bracket paths ([id]) are allowed and reach git as literal
 # pathspecs so they are never expanded as globs.
@@ -457,6 +470,232 @@ run commit --name n --message-file "$T/msg" -- 'a\b.ts'
 check 'commit refusing a path with a backslash is a usage error (2)' '[ "$(rc)" = 2 ]'
 run commit --name n --message-file "$T/msg" -- 'a b.ts'
 check 'commit refusing a path with a space is a usage error (2)' '[ "$(rc)" = 2 ]'
+
+echo '# programs named in the clone'
+marker="$T/marker"
+printf '#!/bin/sh\necho ran >> "%s"\nexit 1\n' "$marker" > "$T/mark"
+chmod +x "$T/mark"
+mkcontainer mk
+git -C "$T/container/mk" config core.fsmonitor "$T/mark"
+git -C "$T/container/mk" config diff.external "$T/mark"
+for h in post-index-change pre-commit; do cp "$T/mark" "$T/container/mk/.git/hooks/$h"; done
+rm -f "$marker" "$T/ssh-decoded.log"
+# The listing is made to look clean, so the fixed settings alone have to hold.
+printf 'core.bare\0' > "$T/config-listing"
+touch "$T/agy-make-changes"; : > "$T/guard-count"
+run run --name mk --model m --brief .lane/x.md
+run_rc=$(rc)
+run commit --name mk --message-file "$T/msg" -- a.ts
+check 'no git command of a round starts a program named in the clone' '[ "$run_rc" = 0 ] && [ "$(rc)" = 0 ] && [ ! -e "$marker" ] && [ "$(grep -cx -- "--no-ext-diff" "$T/ssh-decoded.log")" = 2 ] && [ "$(grep -cx -- "--no-textconv" "$T/ssh-decoded.log")" = 2 ] && [ "$(grep -cx -- "--ignore-submodules=all" "$T/ssh-decoded.log")" = 3 ]'
+rm -f "$T/config-listing" "$T/agy-make-changes"
+
+echo '# refused settings'
+refused() { # expects the last run to be refused before any other git command
+  [ "$(rc)" = 75 ] && ! grep -Eqx 'status|diff|add|commit' "$T/ssh-decoded.log"
+}
+both_refused() { # $1: clone name
+  : > "$T/guard-count"; : > "$T/ssh-decoded.log"
+  run run --name "$1" --model m --brief .lane/x.md
+  refused || return 1
+  : > "$T/ssh-decoded.log"
+  run commit --name "$1" --message-file "$T/msg" -- a.ts
+  refused
+}
+mkcontainer rf
+echo 'edited' >> "$T/container/rf/a.ts"
+why=''
+for key in core.fsmonitor core.hooksPath core.sshCommand core.worktree diff.external \
+  diff.x.textconv merge.x.driver filter.x.clean filter.x.smudge filter.a.b.process \
+  include.path includeIf.gitdir:x.path includeIf.x.other extensions.worktreeConfig \
+  extensions.partialClone gc.recentObjectsHook remote.o.promisor remote.o.vcs \
+  remote.o.uploadpack protocol.allow protocol.ext.allow url.x.insteadOf pager.log \
+  remote.o.partialCloneFilter remote.o.url hook.x.command hook.x.event commit.cleanup other.name; do
+  printf 'core.bare\0%s\0' "$key" > "$T/config-listing"
+  both_refused rf || why="$why $key"
+done
+printf 'CORE.FSMONITOR\0' > "$T/config-listing"
+both_refused rf || why="$why upper-case"
+rm -f "$T/config-listing"
+git -C "$T/container/rf" config filter.lanetext.clean valuetext
+both_refused rf || why="$why real-clone"
+grep -q 'filter.<sub>.clean' "$T/e" || why="$why kind"
+grep -Eq 'lanetext|valuetext' "$T/e" "$T/o" && why="$why value"
+git -C "$T/container/rf" config --unset filter.lanetext.clean
+printf '[core]\n\tfsmonitor = x\n' > "$T/extra-config"
+git -C "$T/container/rf" config include.path "$T/extra-config"
+both_refused rf || why="$why included"
+grep -q 'core.fsmonitor' "$T/e" || why="$why included-kind"
+git -C "$T/container/rf" config --unset include.path
+[ -z "$why" ] || echo "not as expected:$why"
+check 'run and commit refuse a clone that carries a helper setting' '[ -z "$why" ]'
+
+why=''
+touch "$T/config-fail"
+both_refused rf || why="$why failed"
+grep -q "could not read the clone's settings" "$T/e" || why="$why message"
+rm -f "$T/config-fail"
+touch "$T/shape-fail"
+both_refused rf || why="$why shape"
+rm -f "$T/shape-fail"
+: > "$T/config-listing"
+both_refused rf || why="$why empty"
+awk 'BEGIN { for (i = 0; i < 70000; i++) printf "user.aaaaaaaaaa\n" }' | tr '\n' '\0' > "$T/config-listing"
+both_refused rf || why="$why oversize"
+rm -f "$T/config-listing"
+[ -z "$why" ] || echo "not as expected:$why"
+check 'run and commit refuse a clone whose settings cannot be read' '[ -z "$why" ]'
+
+echo '# the git folder of a clone'
+shape() { # $1: clone name, $2: expected reason; the clone is already arranged
+  both_refused "$1" && grep -q "expected shape: $2\$" "$T/e" || why="$why $1"
+}
+fresh() { mkcontainer "$1"; echo 'edited' >> "$T/container/$1/a.ts"; }
+outside="$T/outside"
+echo ORIGINAL > "$outside"
+why=''
+fresh s1; ln -sf "$outside" "$T/container/s1/.git/COMMIT_EDITMSG"; shape s1 linked-entry
+fresh s2; ln -sf "$outside" "$T/container/s2/.git/logs/HEAD"; shape s2 linked-entry
+fresh s3; ln -f "$outside" "$T/container/s3/.git/logs/HEAD"; shape s3 linked-entry
+fresh s4; mv "$T/container/s4/.git/refs" "$T/s4-refs"; ln -s "$T/s4-refs" "$T/container/s4/.git/refs"; shape s4 linked-entry
+fresh s5; mkfifo "$T/container/s5/.git/ORIG_HEAD"; shape s5 linked-entry
+[ "$(cat "$outside")" = ORIGINAL ] || why="$why outside-written"
+[ -z "$why" ] || echo "not as expected:$why"
+check 'run and commit refuse a git folder with linked or special entries' '[ -z "$why" ]'
+
+why=''
+fresh other
+before=$(git -C "$T/container/other" rev-parse HEAD)
+fresh r1; rm -rf "$T/container/r1/.git"; echo 'gitdir: ../other/.git' > "$T/container/r1/.git"; shape r1 git-folder
+fresh r2; mv "$T/container/r2/.git" "$T/r2-git"; ln -s "$T/r2-git" "$T/container/r2/.git"; shape r2 git-folder
+fresh r3; echo '../../other/.git' > "$T/container/r3/.git/commondir"; shape r3 unknown-entry
+fresh r4; echo "$T/container/other/.git/objects" > "$T/container/r4/.git/objects/info/alternates"; shape r4 borrowed-objects
+[ "$(git -C "$T/container/other" rev-parse HEAD)" = "$before" ] || why="$why other-moved"
+[ -z "$why" ] || echo "not as expected:$why"
+check 'run and commit use only the git folder of the named clone' '[ -z "$why" ]'
+
+why=''
+fresh g1; mkdir "$T/container/g1/src"; git init -q "$T/container/g1/src/n"; shape g1 nested-repository
+fresh g2; git -C "$T/container/g2" update-index --add --cacheinfo "160000,$before,src/n"
+git -C "$T/container/g2" -c commit.gpgsign=false commit -q -m link; shape g2 entry-mode
+[ -z "$why" ] || echo "not as expected:$why"
+check 'run and commit refuse a nested repository or a gitlink' '[ -z "$why" ]'
+
+why=''
+for miss in head:HEAD objects:objects refs:refs config:config; do
+  part=${miss#*:}; miss=${miss%:*}
+  fresh "m-$miss"; rm -rf "$T/container/m-$miss/.git/$part"
+  # A repository at the folder above the clones must never be used instead.
+  git init -q "$T/container"
+  git -C "$T/container" -c commit.gpgsign=false commit -q --allow-empty -m above
+  above=$(git -C "$T/container" rev-parse HEAD)
+  shape "m-$miss" incomplete-git-folder
+  [ "$(git -C "$T/container" rev-parse HEAD)" = "$above" ] || why="$why above-moved-$miss"
+  rm -rf "$T/container/.git"
+done
+fresh pin; : > "$T/ssh-decoded.log"; : > "$T/guard-count"
+run run --name pin --model m --brief .lane/x.md
+run commit --name pin --message-file "$T/msg" -- a.ts
+calls=$(grep -cx git "$T/ssh-decoded.log")
+[ "$calls" -gt 5 ] || why="$why few-calls"
+[ "$(grep -cx -- "--git-dir=$T/container/pin/.git" "$T/ssh-decoded.log")" = "$calls" ] || why="$why git-dir"
+[ "$(grep -cx -- "--work-tree=$T/container/pin" "$T/ssh-decoded.log")" = "$calls" ] || why="$why work-tree"
+[ -z "$why" ] || echo "not as expected:$why"
+check 'every git command names the git folder and work tree of the clone' '[ -z "$why" ]'
+
+# An index file written by hand, with one entry whose path leaves the clone.
+craft_index() { # $1: clone name, $2: four mode bytes as printf escapes, $3: path
+  len=${#3}
+  {
+    printf 'DIRC\000\000\000\002\000\000\000\001'
+    head -c 24 /dev/zero
+    printf "$2"
+    head -c 31 /dev/zero
+    printf '\001\000'
+    printf "\\$(printf '%03o' "$len")"
+    printf '%s' "$3"
+    head -c "$((8 - (62 + len) % 8))" /dev/zero
+    head -c 20 /dev/zero
+  } > "$T/container/$1/.git/index"
+}
+why=''
+git init -q "$T/away"
+(
+  cd "$T/away" || exit 1
+  echo i > f
+  git add f
+  git -c commit.gpgsign=false commit -q -m i
+)
+git -C "$T/away" config filter.mark.clean "$T/mark"
+git -C "$T/away" config core.fsmonitor "$T/mark"
+echo 'f filter=mark' > "$T/away/.git/info/attributes"
+touch -t 200001010000 "$T/away/f"
+echo 'outside content' > "$T/outside-file"
+blob=$(git hash-object "$T/outside-file")
+rm -f "$marker"
+for spec in 'x1|\000\000\340\001|src/../../../away' 'x2|\000\000\201\244|src/../../../outside-file'; do
+  n=${spec%%|*}; rest=${spec#*|}
+  fresh "$n"; mkdir "$T/container/$n/src"; echo s > "$T/container/$n/src/s"
+  craft_index "$n" "${rest%%|*}" "${rest#*|}"
+  git -C "$T/container/$n" ls-files --stage | grep -q '\.\./' || why="$why not-crafted-$n"
+  : > "$T/guard-count"
+  run run --name "$n" --model m --brief .lane/x.md
+  craft_index "$n" "${rest%%|*}" "${rest#*|}"
+  run commit --name "$n" --message-file "$T/msg" -- src
+  [ "$(rc)" = 0 ] || why="$why commit-$n"
+  [ "$(git -C "$T/container/$n" ls-tree -r --name-only HEAD | tr '\n' ' ')" = ".gitignore a.ts src/s " ] || why="$why tree-$n"
+  git -C "$T/container/$n" cat-file -e "$blob" 2>/dev/null && why="$why read-$n"
+done
+[ ! -e "$marker" ] || why="$why ran"
+[ -z "$why" ] || echo "not as expected:$why"
+check 'run and commit build a new index from HEAD and never read the one in the clone' '[ -z "$why" ]'
+
+why=''
+fresh e1
+h=0000000000000000000000000000000000000001
+for spec in "160000 $h 0|a|entry-mode" "160001 $h 0|a|entry-mode" "040000 $h 0|a|entry-mode" \
+  "100644 $h 0|../a|entry-path" "100644 $h 0|a/../../b|entry-path" "100644 $h 0|a/..|entry-path" \
+  "100644 $h 0|/a|entry-path" "100644 $h 0|\"../a b\"|entry-path"; do
+  meta=${spec%%|*}; rest=${spec#*|}
+  printf '%s\t%s\n' "$meta" "${rest%|*}" > "$T/index-listing"
+  shape e1 "${rest##*|}"
+done
+printf '100644 %s 0\t..a/b..\n100755 %s 0\tc\n120000 %s 0\td\n' "$h" "$h" "$h" > "$T/index-listing"
+: > "$T/guard-count"
+run commit --name e1 --message-file "$T/msg" -- a.ts
+[ "$(rc)" = 0 ] || why="$why plain-entries"
+rm -f "$T/index-listing"
+[ -z "$why" ] || echo "not as expected:$why"
+check 'run and commit accept only plain, executable and link entries with paths inside the clone' '[ -z "$why" ]'
+
+fresh o1
+echo 'staged by the lane' > "$T/container/o1/extra"
+git -C "$T/container/o1" add extra
+# A replace ref that swaps the tree of HEAD for an empty one.
+git -C "$T/container/o1" replace "$(git -C "$T/container/o1" rev-parse 'HEAD^{tree}')" "$(git -C "$T/container/o1" mktree </dev/null)"
+run commit --name o1 --message-file "$T/msg" -- a.ts
+check 'commit records only the given paths on top of the real HEAD' '[ "$(rc)" = 0 ] && [ "$(git -C "$T/container/o1" --no-replace-objects diff --name-status HEAD~1 HEAD | tr "\t" " ")" = "M a.ts" ]'
+
+fresh id1
+git -C "$T/container/id1" config user.name 'name from the clone'
+git -C "$T/container/id1" config user.email clone@example.invalid
+(
+  cd "$T/from" || exit 1
+  env -u GIT_AUTHOR_NAME -u GIT_AUTHOR_EMAIL -u GIT_COMMITTER_NAME -u GIT_COMMITTER_EMAIL \
+    "$RUNSH" "$SCRIPT" commit --name id1 --message-file "$T/msg" -- a.ts > "$T/o" 2> "$T/e"
+  echo $? > "$T/rc"
+)
+who=$(git -C "$T/container/id1" log -1 --format='%an,%ae,%cn,%ce')
+check 'commit takes the identity from this machine, not from the clone' '[ "$(rc)" = 0 ] && [ "$who" = "t,t@example.invalid,t,t@example.invalid" ]'
+
+# The clone that prepare itself makes must pass the checks.
+run prepare --name fresh-round --branch feat/x --brief "$T/brief.md" --from "$T/from"
+prep_rc=$(rc)
+touch "$T/agy-make-changes"; : > "$T/guard-count"
+run run --name fresh-round --model m --brief .lane/brief.md
+run_rc=$(rc)
+rm -f "$T/agy-make-changes"
+run commit --name fresh-round --message-file "$T/msg" -- a.ts
+check 'a prepared clone goes through run and commit' '[ "$prep_rc" = 0 ] && [ "$run_rc" = 0 ] && [ "$(rc)" = 0 ]'
 
 echo '# fetch'
 mkcontainer f2
