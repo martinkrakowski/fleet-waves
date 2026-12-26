@@ -24,6 +24,7 @@ import { preMergeOutcomeOf } from '../../../domain/pre-merge-outcome.js';
 import { withMergeTrainCode } from '../../../domain/merge-train-candidate.js';
 import { mergeTrainPartnerInSight } from './merge-train-partner.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
+import { recordSecondRunPass, unownedSlowRerunOf } from './outside-owned.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, PHASED_RERUN_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
@@ -35,6 +36,8 @@ import { normalizeWorkOrderRepository, recordPullRequestLink } from '../ExecuteA
 
 /** The `acceptance-rejected` detail of a head whose slow gate phase failed (GATEPHASE). */
 export const SLOW_GATE_REJECTION_DETAIL = 'slow-gate';
+/** An accept that passed only when the slow gate ran a second time at the head. */
+const SECOND_RUN_PASS_DETAIL = 'passed-on-second-run';
 
 /**
  * The `acceptance-rejected` detail of a head whose slow gate phase gave no verdict because of infrastructure (no gate
@@ -854,6 +857,10 @@ async function slowGateRetryOf(
   if (await suitesInCiOf(ctx, record)) {
     return null;
   }
+  // A fix round that changed nothing at this head after failures only in unowned tests: run it once more.
+  if ((await unownedSlowRerunOf(ctx, record, entries, latest)) !== null) {
+    return acceptIntentsAtHead;
+  }
   try {
     const workOrder = await ctx.deps.workOrderRepo.findWorkOrderById(record.workOrderId);
     if (workOrder === null) {
@@ -1132,6 +1139,13 @@ async function runAcceptBody(
   // reconciled when the halt ends.
   if (await haltBegan(request)) {
     return { outcome: 'waiting', reason: 'halted' };
+  }
+  const failedFirst = reasonCode === 'accepted'
+    ? await unownedSlowRerunOf(ctx, record, await ctx.deps.runJournal.listForRun(record.runId), latest)
+    : null;
+  if (failedFirst !== null) {
+    detail = SECOND_RUN_PASS_DETAIL;
+    await recordSecondRunPass(ctx, record, latest, failedFirst, request.nowIso);
   }
   const resultRefusal = await appendRunResult(ctx, request, key, result, reasonCode, detail);
   if (resultRefusal !== null) {

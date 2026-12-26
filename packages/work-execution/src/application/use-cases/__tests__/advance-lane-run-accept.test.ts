@@ -1532,6 +1532,52 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     expect(requests).toHaveLength(3);
   });
 
+  /** Round 1: the fix attempt changed nothing and passed its re-gate; the slow gate had failed at the head in round 0. */
+  async function unchangedFixHarness(file: string): Promise<Harness> {
+    const harness = await makeHarness(
+      runRecord({ round: 1, attemptIds: ['attempt-example-1', 'attempt-fx-1'] }),
+      [collectedAttempt(), collectedAttempt({ id: 'attempt-fx-1', kind: 'fix', fixNumber: 1, priorAttemptId: 'attempt-example-1' })],
+    );
+    await storeSlowPredicate(harness, 0, 'fail', [file]);
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'slow-gate');
+    const prepare = stepKey({ round: 1, step: 'prepare', seatIndex: 0, attemptOrdinal: 1, head12: null });
+    await appendIntent(harness, prepare, 'attempt-fx-1', NOW);
+    await appendResult(harness, prepare, 'completed', 'prepared', NOW);
+    await conduct(harness, 'accepting', NOW);
+    return harness;
+  }
+
+  const UNOWNED = 'packages/mine/test/detached.test.ts';
+  const resultsOf = async (harness: Harness) =>
+    (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'result');
+
+  // Each `advance` builds a new use case over the same stores, as a restarted conductor does.
+  it('runs the slow gate once more after an unchanged fix round, and records a pass on the second run', async () => {
+    const harness = await unchangedFixHarness(UNOWNED);
+    const requests = await scriptedSlowGate(harness, ['passed'], { stored: 'none' });
+    expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'accepted', detail: 'passed-on-second-run' });
+    expect(requests).toMatchObject([{ attemptId: 'attempt-fx-1', phase: 'slow', gateRun: 1 }]);
+    const recorded = await harness.deps.executionJournal!.listJournalEntriesForAttempt('attempt-fx-1');
+    expect(JSON.parse(recorded[0]!.detail!)).toEqual({ passedOnSecondRun: true, failedFirst: [{ file: UNOWNED, test: null }] });
+  });
+
+  it('never runs it a third time when the second run fails: the head goes on to the fix path', async () => {
+    const harness = await unchangedFixHarness(UNOWNED);
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { stored: 'none' });
+    expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(1);
+    expect((await resultsOf(harness)).filter((entry) => entry.detail === 'passed-on-second-run')).toEqual([]);
+  });
+
+  it('gives no second run to a failure in an owned file', async () => {
+    const harness = await unchangedFixHarness('packages/mine/src/a.test.ts');
+    const requests = await scriptedSlowGate(harness, ['passed'], { stored: 'none' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(0);
+  });
+
   it('parks a slow-gate failure at round 2 instead of starting another fix round', async () => {
     const harness = await makeHarness(
       runRecord({ round: 2, attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'], cursors: { 'first-pass': 0, fix: 0, review: null } }),

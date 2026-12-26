@@ -7,6 +7,8 @@
 import { failingTestReportsOf } from '../../../domain/gate-failure-report.js';
 import type { FailingTestReport } from '../../../domain/gate-failure-report.js';
 import { isRenderableHandoverPath } from '../../../domain/lane-run-handover.js';
+import { parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import type { ParkCause } from '../../../domain/park-causes.js';
@@ -112,6 +114,68 @@ export async function outsideOwnedGateOf(
     return { onlyOutside: true, spent: same ? failingTestReportsOf(now.files, now.tails) : null };
   } catch {
     return NOT_OUTSIDE;
+  }
+}
+
+/**
+ * The one more slow-gate run at the same head for a fix round that changed nothing: owed when the failure it was
+ * handed is a slow-gate failure only in unowned test files. The answer is the tests that failed then, else null.
+ * Read from the journals alone, so it holds across a restart; the run itself is bounded by the accept results at
+ * the head.
+ */
+export async function unownedSlowRerunOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
+  latest: AttemptRecord | null,
+): Promise<readonly FailingTestReport[] | null> {
+  try {
+    if (ctx.deps.gatePhases !== true || latest === null || latest.kind !== 'fix' || latest.priorAttemptId === null) return null;
+    const previous = await ctx.deps.attemptRepo.findAttemptById(latest.priorAttemptId);
+    const head = previous?.artifacts?.headCommit;
+    if (previous === null || head === undefined || (latest.artifacts !== null && latest.artifacts.headCommit !== head)) return null;
+    const slowRejected = entries.some((entry) => {
+      if (entry.kind !== 'result' || entry.runId !== record.runId || entry.key === null) return false;
+      if (entry.reasonCode !== 'acceptance-rejected' || entry.detail !== 'slow-gate') return false;
+      const parsed = parseLaneRunKey(entry.key);
+      return parsed !== null && parsed.kind === 'step' && parsed.step === 'accept' && parsed.head12 === head.slice(0, 12);
+    });
+    if (!slowRejected) return null;
+    const owned = (await ctx.deps.workOrderRepo?.findWorkOrderById(record.workOrderId))?.ownedPaths;
+    if (owned === undefined || owned.length === 0) return null;
+    const before = await failureOf(ctx, previous, owned);
+    return before.files === null ? null : failingTestReportsOf(before.files, before.tails);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Keeps, beside the accept results, that this head passed only on the second run and which tests failed the first.
+ * Best effort: the run journal's `passed-on-second-run` detail already says the former.
+ */
+export async function recordSecondRunPass(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  failedFirst: readonly FailingTestReport[],
+  recordedAtIso: string,
+): Promise<void> {
+  try {
+    const head = latest.artifacts!.headCommit;
+    await ctx.deps.executionJournal?.appendJournalEntry?.({
+      id: `${latest.id}:accept:second-run:${head}`,
+      attemptId: latest.id,
+      workOrderId: record.workOrderId,
+      action: 'accept',
+      baseCommit: latest.baseCommit,
+      recordedAtIso,
+      status: 'completed',
+      sessionId: null,
+      detail: JSON.stringify({ passedOnSecondRun: true, failedFirst: failedFirst.map(({ file, test }) => ({ file, test })) }),
+    });
+  } catch {
+    // See above.
   }
 }
 
