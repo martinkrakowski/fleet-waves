@@ -233,7 +233,7 @@ function snapshotPlain(value: unknown, depth = 0, softKey?: string): unknown {
 }
 
 /** A frozen plain-data copy of a request or ref, or null when it is hostile. */
-function readPlainRequest<T>(value: unknown, softKey?: string): T | null {
+export function readPlainRequest<T>(value: unknown, softKey?: string): T | null {
   try {
     if (value === null || typeof value !== 'object') return null;
     const copy = snapshotPlain(value, 0, softKey);
@@ -536,7 +536,7 @@ const LOOKUP_FAILED = Symbol('attempt lookup failed');
 const LOOKUP_FAILED_REASON = 'The recorded attempt could not be read';
 
 /** Nothing observed, nothing concluded: the fail-closed session status. */
-function unknownStatus(): RunnerSessionStatus {
+export function unknownStatus(): RunnerSessionStatus {
   return {
     runnerReachable: 'unknown',
     workspacePreparation: 'unprepared',
@@ -550,7 +550,7 @@ function unknownStatus(): RunnerSessionStatus {
  * A confirmed stop. It records exitStatus null and stoppedByRequest, never the 143 of the signal
  * the script may have had to escalate to.
  */
-function stoppedByRequestResult(request: StopRunnerSessionRequest): StopRunnerSessionResult {
+export function stoppedByRequestResult(request: StopRunnerSessionRequest): StopRunnerSessionResult {
   return {
     outcome: 'terminated',
     receipt: {

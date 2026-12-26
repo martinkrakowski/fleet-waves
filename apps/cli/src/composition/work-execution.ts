@@ -108,7 +108,6 @@ import {
   type GatherSeatSelectionRequest,
   type PreviewSeatSelectionDependencies,
   withStopAuthorityEvents,
-  type AgyRunnerAdapter,
   type AttemptArtifactAdapter,
   type AttemptRecord,
   AttemptRepositoryAdapter,
@@ -322,7 +321,7 @@ export interface ComposeExecutionInput {
   readonly workspace: WorkspaceAdapter;
   readonly runner: ExecutionRunnerAdapter;
   readonly runnerForAttempt: RunnerForAttemptAdapter;
-  readonly agyRunner?: AgyRunnerAdapter;
+  readonly agyRunner?: ExecutionRunnerPort;
   readonly runnerSelector: RunnerSelectorAdapter;
   readonly attemptArtifact: AttemptArtifactAdapter;
   readonly opencodeUsage: UsagePort;

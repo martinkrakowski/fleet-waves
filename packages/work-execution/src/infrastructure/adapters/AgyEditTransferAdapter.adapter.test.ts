@@ -449,3 +449,135 @@ describe("discard and exists", () => {
     expect(existsSync(home)).toBe(true);
   });
 });
+
+describe("a discard and a collect of one copy", () => {
+  /** Runs a discard just as the collect is about to read the copy's files. */
+  function discardingDuringAdd(): { readonly agy: Intercepting; readonly done: () => Promise<unknown> } {
+    let pending: Promise<unknown> = Promise.resolve();
+    const local = new Intercepting();
+    const agy = new (class extends Intercepting {
+      override async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
+        if (argv.includes("add") && argv.includes("-A")) {
+          pending = adapter({ agy: local }).discard({ containerPath: copy });
+          await pending;
+        }
+        return super.run(argv, options);
+      }
+    })();
+    return { agy, done: () => pending };
+  }
+
+  test("a discard during a collect leaves the collected copy whole", async () => {
+    const transfer = adapter();
+    const seedTree = await seeded(transfer);
+    writeFileSync(path.join(copy, "edit.txt"), "three\n");
+    const { agy, done } = discardingDuringAdd();
+
+    expect(await adapter({ agy }).collect({ ...request(), seedTree })).toEqual({ status: "applied" });
+
+    expect(await done()).toEqual({ status: "discarded" });
+    expect(readFileSync(path.join(home, "edit.txt"), "utf8")).toBe("three\n");
+    expect(existsSync(path.join(home, "delete.txt"))).toBe(true);
+  });
+
+  test("a discard cut off while removing leaves nothing to collect", async () => {
+    const transfer = adapter();
+    const seedTree = await seeded(transfer);
+    const cutOff = new Intercepting((argv) =>
+      argv.at(-1)?.includes(".discard-") === true && argv.length === 4 ? { exitCode: 1 } : undefined,
+    );
+
+    expect(await adapter({ agy: cutOff }).discard({ containerPath: copy })).toMatchObject({ status: "unknown" });
+
+    expect(existsSync(copy)).toBe(false);
+    expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("invalid-path"));
+  });
+
+  test("a collect moves the copy aside and gives it its name again", async () => {
+    const seedTree = await seeded(adapter());
+    let heldItsName: boolean | undefined;
+    const agy = new Intercepting(undefined, (argv) => {
+      if (argv.includes("add")) heldItsName = existsSync(copy);
+    });
+
+    expect(await adapter({ agy }).collect({ ...request(), seedTree })).toEqual({ status: "no-edits" });
+
+    expect(heldItsName).toBe(false);
+    expect(readdirSync(agyRoot)).toEqual([COPY_NAME]);
+  });
+
+  /** Makes something at the copy's own name while the copy is moved aside. */
+  test.each([
+    ["before", false],
+    ["after", true],
+  ])("a name taken %s the move back looks for it keeps what took it", async (_when, unseen) => {
+    const seedTree = await seeded(adapter());
+    const taking = new Intercepting(undefined, (argv) => {
+      if (!argv.includes("add")) return;
+      mkdirSync(copy);
+      writeFileSync(path.join(copy, "other.txt"), "other\n");
+    });
+    // Unseen: the move's own look for the name is answered as if it were still free.
+    let replaced = 0;
+    const agy: CommandExecutorPort = {
+      run: (argv, options) => {
+        if (!unseen) return taking.run(argv, options);
+        const altered = argv.map((arg) => arg.replace("os.lstat(new, dir_fd=fd)", "raise FileNotFoundError"));
+        if (altered.some((arg, index) => arg !== argv[index])) replaced += 1;
+        return taking.run(altered, options);
+      },
+    };
+
+    expect(await adapter({ agy }).collect({ ...request(), seedTree })).toEqual({ status: "no-edits" });
+
+    expect(readdirSync(agyRoot)).toEqual([COPY_NAME]);
+    expect(readdirSync(copy)).toEqual(["other.txt"]);
+    // The claim and the move back both ran the altered script.
+    expect(replaced).toBe(unseen ? 2 : 0);
+  });
+
+  test("a move that fails after renaming is moved back", async () => {
+    const seedTree = await seeded(adapter());
+    const local = new LocalExecutor();
+    const agy: CommandExecutorPort = {
+      run: async (argv, options) => {
+        const result = await local.run(argv, options);
+        const claim = argv.length === 5 && argv[4]!.includes(".collect-");
+        return claim ? { ...result, exitCode: 1 } : result;
+      },
+    };
+
+    expect(await adapter({ agy }).collect({ ...request(), seedTree })).toMatchObject({ status: "unknown" });
+
+    expect(readdirSync(agyRoot)).toEqual([COPY_NAME]);
+  });
+
+  test("a move that answers a failure is not moved back", async () => {
+    const seedTree = await seeded(adapter());
+    let moves = 0;
+    const agy = new Intercepting((argv) => {
+      if (argv.length !== 5 || !argv.some((arg) => arg.includes(".collect-"))) return undefined;
+      moves += 1;
+      return { exitCode: 4 };
+    });
+
+    expect(await adapter({ agy }).collect({ ...request(), seedTree })).toMatchObject({ status: "unknown" });
+
+    expect(moves).toBe(1);
+  });
+
+  test("an apply without an answer says the worktree may hold the edits", async () => {
+    const transfer = adapter();
+    const seedTree = await seeded(transfer);
+    writeFileSync(path.join(copy, "edit.txt"), "three\n");
+    const silent = new Intercepting((argv) =>
+      argv.includes("apply") && !argv.includes("--cached") ? { exitCode: null, errorCode: "timeout" } : undefined,
+    );
+
+    expect(await adapter({ home: silent }).collect({ ...request(), seedTree })).toEqual({
+      status: "unknown",
+      reason: "timeout",
+      homeMayBeWritten: true,
+    });
+  });
+});

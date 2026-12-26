@@ -49,6 +49,8 @@ export type AgyEditCollectRefusal =
 export interface AgyEditUnknown {
   readonly status: "unknown";
   readonly reason: "timeout" | "max-buffer" | "spawn-error" | "transport";
+  /** Set when the step that writes the home worktree was begun: it may hold the edits. */
+  readonly homeMayBeWritten?: boolean;
 }
 
 export type AgyEditSeedResult =
