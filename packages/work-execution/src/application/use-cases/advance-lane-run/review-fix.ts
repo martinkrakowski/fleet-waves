@@ -1179,6 +1179,10 @@ export async function performReview(
     outcome.outcome === 'receipt'
       ? await citationDecisionOf(ctx, record.runId, decision.step, latest, head, outcome.receipt, mapped.reasonCode, key)
       : { reReview: false, stands: false };
+  if (citationDecision.storeUnavailable === true) {
+    // Nothing is established about the discarded receipt: the reconcile runs the check again.
+    return pendingReview(reviewDecision);
+  }
   if (citationDecision.reReview) {
     return finishReviewCleared(reviewDecision, 'completed', 'review-unknown', REVIEW_CITATION_INVALID_DETAIL);
   }
@@ -1682,6 +1686,19 @@ async function finishDetachedReviewExit(
     : finishReview(ctx, request, decision, 'completed', 'review-no-receipt', exit.detail);
 }
 
+/** Journals the reconciled intent `ambiguous` / `review-unknown`, leaving the run record as it is. */
+async function ambiguousReview(
+  ctx: AdvanceStepContext,
+  request: AdvanceLaneRunRequest,
+  decision: Extract<LaneRunDecision, { kind: 'reconcile' }>,
+): Promise<AdvanceLaneRunResult> {
+  const resultRefusal = await appendRunResult(ctx, request, decision.key, 'ambiguous', 'review-unknown');
+  if (resultRefusal !== null) {
+    return refusedResult(resultRefusal);
+  }
+  return { outcome: 'acted', step: decision.step, key: decision.key, result: 'ambiguous', reasonCode: 'review-unknown' };
+}
+
 /**
  * The review reconcile (§3.5): an intent without a final result — after a
  * crash, or a review whose `requestReview` left nothing established — is
@@ -1713,11 +1730,7 @@ export async function reconcileReview(
   }
   const requestId = await intentMintedIdOf(ctx, decision.key);
   if (requestId === null) {
-    const resultRefusal = await appendRunResult(ctx, request, decision.key, 'ambiguous', 'review-unknown');
-    if (resultRefusal !== null) {
-      return refusedResult(resultRefusal);
-    }
-    return { outcome: 'acted', step: decision.step, key: decision.key, result: 'ambiguous', reasonCode: 'review-unknown' };
+    return ambiguousReview(ctx, request, decision);
   }
   const headCommit = latest.artifacts.headCommit;
   const readReceipt = (): Promise<FindReviewReceiptResult> => reviewReceiptOf(ctx, latest.id, requestId, headCommit);
@@ -1748,6 +1761,10 @@ export async function reconcileReview(
     const citationDecision = await citationDecisionOf(
       ctx, record.runId, decision.step, latest, latest.artifacts.headCommit, found.receipt, mappedReceipt.reasonCode, decision.key,
     );
+    if (citationDecision.storeUnavailable === true) {
+      // An unreadable store never turns the receipt into a standing failure.
+      return ambiguousReview(ctx, request, decision);
+    }
     if (citationDecision.reReview) {
       resolved = { result: 'completed', reasonCode: 'review-unknown', detail: REVIEW_CITATION_INVALID_DETAIL };
     } else {
