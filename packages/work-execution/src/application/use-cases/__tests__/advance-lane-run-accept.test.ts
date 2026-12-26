@@ -1710,7 +1710,7 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
         if (argv.includes('rev-list')) return answer('1\n');
         if (argv.join(' ').includes('yarn test')) {
           testRuns += 1;
-          return testRuns === 1 || secondRun === 'fails'
+          return testRuns === 1 || (secondRun === 'fails' && testRuns === 2)
             ? answer(' FAIL  packages/mine/test/detached.test.ts > detached > stays\n', 1)
             : answer();
         }
@@ -1758,7 +1758,20 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'gating' });
     expect(await advance(harness)).toMatchObject({ step: 'gate', reasonCode: 'gate-passed' });
     await conduct(harness, 'accepting', LATER);
-    return { harness, testRuns: () => testRuns };
+    // A later fix attempt that changed nothing, with an accept intent left open at the same head.
+    const laterAttempt = async (overrides: Partial<AttemptRecord> = {}) => {
+      const fx3 = attempt({ id: 'attempt-fx-3', kind: 'fix', fixNumber: 3, priorAttemptId: 'attempt-fx-2', ...overrides });
+      await harness.attemptRepo.saveAttempt(fx3);
+      const current = (await harness.runRepo.get(RUN_ID))!;
+      const saved = await harness.runRepo.save(
+        { ...current, parked: null, attemptIds: [...current.attemptIds, fx3.id], revision: current.revision + 1 },
+        { holderId: HOLDER, fence: 1, nowIso: LATER },
+      );
+      expect(saved.outcome).toBe('saved');
+      const open = stepKey({ round: 2, step: 'accept', seatIndex: 0, attemptOrdinal: null, head12: HEAD12 }) + '/retry2';
+      await appendIntent(harness, open, null, LATER);
+    };
+    return { harness, testRuns: () => testRuns, laterAttempt, raw, prose: PROSE };
   }
 
   it('from collect to accept: a second run that passes is accepted with the mark', async () => {
@@ -1773,6 +1786,52 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'gate-unrelated' });
     expect(testRuns()).toBe(2);
     expect((await resultsOf(harness)).filter((entry) => entry.reasonCode === 'accepted')).toEqual([]);
+  });
+
+  it('a later attempt at a head that passed on the second run reuses that result and keeps the mark', async () => {
+    const { harness, testRuns, laterAttempt } = await realGate('passes');
+    await advance(harness);
+    const recorded: { attemptId: string; receipts: readonly { procedureName: string; result: string }[] }[] = [];
+    Object.assign(harness.deps, {
+      reviewAssessment: { openReviewAssessment: async () => ({ outcome: 'open' }) },
+      gateReceipts: {
+        recordGateReceipts: async (request: (typeof recorded)[number]) => {
+          recorded.push(request);
+          return { outcome: 'recorded', count: request.receipts.length };
+        },
+      },
+    });
+    await laterAttempt({ runner: { ...collectedAttempt().runner!, model: 'model-example-1' } });
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'accepted', detail: 'passed-on-second-run' });
+    expect(testRuns()).toBe(2);
+    expect(recorded).toMatchObject([{ attemptId: 'attempt-fx-3', receipts: [{ procedureName: 'test', result: 'pass' }] }]);
+    const marks = await harness.deps.executionJournal!.listJournalEntriesForAttempt('attempt-fx-3');
+    expect(JSON.parse(marks.find((entry) => entry.id.includes(':second-run-pass:'))!.detail!)).toEqual({
+      passedOnSecondRun: true,
+      failedFirst: [{ file: 'packages/mine/test/detached.test.ts', test: null }],
+    });
+  });
+
+  it('does not reuse the second-run pass for a later attempt with other checks', async () => {
+    const { harness, testRuns, laterAttempt, raw, prose } = await realGate('passes');
+    await advance(harness);
+    const other = raw.replace('"test"]', '"test-other"]');
+    expect(other).not.toBe(raw);
+    (harness.deps.artifactPort as { readBriefManifest: unknown }).readBriefManifest = async (_worktree: string, path?: string) =>
+      path?.includes('other') === true ? other : raw;
+    await laterAttempt({ briefPackagePath: '.lane/other', briefDigest: simpleDeterministicHexDigest(prose + '\n' + other) });
+    expect(await advance(harness)).toMatchObject({ result: 'ambiguous', reasonCode: 'acceptance-unknown' });
+    expect(testRuns()).toBe(2);
+  });
+
+  it('an open accept intent on a later attempt at a head with both results used up runs nothing and accepts nothing', async () => {
+    const { harness, testRuns, laterAttempt } = await realGate('fails');
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
+    await laterAttempt();
+    expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
+    expect(testRuns()).toBe(2);
+    expect((await resultsOf(harness)).filter((entry) => entry.reasonCode === 'accepted')).toEqual([]);
+    expect(harness.receiptsRequests).toEqual([]);
   });
 
   it('gives no second run to a failure in an owned file', async () => {

@@ -1087,7 +1087,7 @@ async function runAcceptBody(
   const slow = owed.length > 0 ? 'passed'
     : run.kind === 'spent' ? 'failed'
     : run.kind === 'unknown' ? 'unknown'
-    : await runSlowGatePhase(ctx, record, latest, request, key, inCi, run.kind === 'second');
+    : await runSlowGatePhase(ctx, record, latest, request, key, inCi, run);
   if (slow === 'pending') {
     return { outcome: 'waiting', reason: 'gate-pending' };
   }
@@ -1230,7 +1230,7 @@ async function runSlowGatePhase(
   request: AdvanceLaneRunRequest,
   key: string,
   inCi: boolean,
-  second: boolean,
+  run: SlowRunKind,
 ): Promise<'passed' | 'failed' | 'pending' | 'infra' | 'unknown'> {
   const gate = ctx.deps.evaluateAttemptGate;
   if (latest.artifacts === null) {
@@ -1246,10 +1246,12 @@ async function runSlowGatePhase(
   }
   const parsedKey = parseLaneRunKey(key);
   // The one re-run names no run number, so a retry or a restart reads or continues it and never starts another.
-  const gateRun = !second && parsedKey !== null && parsedKey.kind === 'step' ? (parsedKey.retry ?? undefined) : undefined;
+  // One that already passed is read under the attempt that ran it; its receipts are recorded for this attempt.
+  const gatedAttemptId = run.kind === 'second' && run.storedIn !== undefined ? run.storedIn : latest.id;
+  const gateRun = run.kind !== 'second' && parsedKey !== null && parsedKey.kind === 'step' ? (parsedKey.retry ?? undefined) : undefined;
   try {
     const verdict = await gate.evaluateAttemptGate({
-      attemptId: latest.id,
+      attemptId: gatedAttemptId,
       candidateHeadSha: latest.artifacts.headCommit,
       ...(gateRun === undefined ? {} : { gateRun }),
       phase: 'slow',

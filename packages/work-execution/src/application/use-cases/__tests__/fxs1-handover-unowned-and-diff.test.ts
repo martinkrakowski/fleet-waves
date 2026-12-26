@@ -495,7 +495,12 @@ describe('outsideOwnedGateOf when the latest round left the head unchanged', () 
   };
   const failedRow = gateEntry(0, { predicate: 'command 0', kind: 'command', failingFiles: [OUTSIDE] });
 
-  async function gateOf(latestRows: readonly ActionJournalEntryRecord[], driver: 'gate' | 'ci') {
+  async function gateOf(
+    latestRows: readonly ActionJournalEntryRecord[],
+    driver: 'gate' | 'ci',
+    ownedPaths: readonly string[] = ['packages/example/src'],
+    earlierRow: ActionJournalEntryRecord = failedRow,
+  ) {
     const key = buildLaneRunStepKey({
       runId: RUN_ID, round: 0, step: driver, seatIndex: 0, attemptOrdinal: null, head12: HEAD.slice(0, 12), retry: null,
     });
@@ -507,9 +512,9 @@ describe('outsideOwnedGateOf when the latest round left the head unchanged', () 
     ];
     const ctx = {
       deps: {
-        workOrderRepo: { findWorkOrderById: async () => ({ ownedPaths: ['packages/example/src'] }) },
+        workOrderRepo: { findWorkOrderById: async () => ({ ownedPaths }) },
         executionJournal: {
-          listJournalEntriesForAttempt: async (id: string) => (id === latest.id ? latestRows : [failedRow]),
+          listJournalEntriesForAttempt: async (id: string) => (id === latest.id ? latestRows : [earlierRow]),
         },
         runJournal: { listForRun: async () => entries },
       },
@@ -530,6 +535,11 @@ describe('outsideOwnedGateOf when the latest round left the head unchanged', () 
 
   it('is not spent when the round was gated again and passed', async () => {
     expect(await gateOf([passedRow], 'gate')).toEqual({ onlyOutside: false, spent: null });
+  });
+
+  it('does not place a path that may be relative to a package, though it shares a top directory with an owned one', async () => {
+    const row = gateEntry(0, { predicate: 'command 0', kind: 'command', failingFiles: ['src/other.test.ts'] });
+    expect(await gateOf([], 'gate', ['src/own'], row)).toEqual({ onlyOutside: false, spent: null });
   });
 
   it('says nothing about a run fixing a CI failure', async () => {

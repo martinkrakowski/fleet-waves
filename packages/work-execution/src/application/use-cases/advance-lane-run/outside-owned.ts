@@ -18,6 +18,7 @@ import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in
 import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
 import { hasUnreadableGateRow, nonPassingGatePredicatesOf, storedDetailOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { fixingFailureSourceOf } from './fixing-source.js';
+import { readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { performPark } from './step-context.js';
 import type { AdvanceStepContext } from './step-context.js';
 
@@ -46,12 +47,11 @@ interface AttemptFailure {
 }
 
 /**
- * Whether a failing file is known to be repo-relative: under a workspace directory, or under the same top-level
- * directory as an owned path. A path read from output that named no workspace is neither, and counts as unknown.
+ * Whether a failing file is known to be repo-relative: under a workspace directory. Any other path, such as
+ * `src/x.test.ts`, may be relative to a package as much as to the repository, so it counts as unknown.
  */
-function isPlacedPath(file: string, owned: readonly string[]): boolean {
-  const top = file.split('/')[0];
-  return /^(?:apps|packages)\/[^/]+\//.test(file) || owned.some((path) => path.split('/')[0] === top);
+function isPlacedPath(file: string): boolean {
+  return /^(?:apps|packages)\/[^/]+\//.test(file);
 }
 
 async function failureOf(ctx: AdvanceStepContext, attempt: AttemptRecord, owned: readonly string[]): Promise<AttemptFailure> {
@@ -70,7 +70,7 @@ async function failureOf(ctx: AdvanceStepContext, attempt: AttemptRecord, owned:
       predicate.failingFilesTruncated !== true &&
       predicate.failingFiles !== undefined &&
       predicate.failingFiles.every(
-        (file) => isRenderableHandoverPath(file) && isPlacedPath(file, owned) && !isOwnedPath(file, owned),
+        (file) => isRenderableHandoverPath(file) && isPlacedPath(file) && !isOwnedPath(file, owned),
       ),
   );
   const tails: string[] = [];
@@ -224,13 +224,27 @@ export async function unownedSlowRerunOf(
 export type SlowRunKind =
   /** Not a re-run: the slow gate runs as usual. */
   | { readonly kind: 'usual' }
-  /** The one re-run, claimed: the same stored gate run is asked for however often this is repeated. */
-  | { readonly kind: 'second'; readonly failedFirst: readonly FailingTestReport[] }
-  /** The head already had its two runs: the slow gate is not run again. */
+  /**
+   * The one re-run, claimed: the same stored gate run is asked for however often this is repeated. `storedIn` names
+   * the attempt whose re-run already passed: a later attempt at the head reads that stored result.
+   */
+  | { readonly kind: 'second'; readonly failedFirst: readonly FailingTestReport[]; readonly storedIn?: string }
+  /** The head already had its two results: the slow gate is not run again. */
   | { readonly kind: 'spent' }
   | { readonly kind: 'unknown' };
 
-/** What the accept may run at this head. A re-run is recorded here, before the slow gate is asked. */
+/** The frozen acceptance spec and check names of an attempt. Throws when they cannot be read and verified. */
+async function frozenChecksOf(ctx: AdvanceStepContext, attempt: AttemptRecord | null): Promise<string> {
+  const manifest = attempt === null ? null : await readVerifiedFrozenManifest(attempt, ctx.deps.artifactPort, ctx.deps.computeDigest);
+  if (manifest === null) throw new Error('the frozen checks cannot be read');
+  return JSON.stringify([manifest.acceptanceSpec, manifest.acceptanceChecks]);
+}
+
+/**
+ * What the accept may run at this head. A re-run is recorded here, before the slow gate is asked. The limit is on
+ * results, not runs: at most two slow-gate results (passed or failed) per head. A run that stopped before its result
+ * was stored, or answered `unknown`, gave no result, so running again then is right.
+ */
 export async function slowRunKindOf(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
@@ -245,7 +259,11 @@ export async function slowRunKindOf(
     const claim = await claimAt(ctx, record, head);
     if (claim !== null) {
       if (claim.attemptId === latest.id) return { kind: 'second', failedFirst: claim.failedFirst };
-      return slowRejectionsAt(entries, record.runId, head, SECOND_RUN_PASS_DETAIL) > 0 ? { kind: 'usual' } : { kind: 'spent' };
+      if (slowRejectionsAt(entries, record.runId, head, SECOND_RUN_PASS_DETAIL) === 0) return { kind: 'spent' };
+      // The stored pass stands only for the same checks.
+      const claimed = await ctx.deps.attemptRepo.findAttemptById(claim.attemptId);
+      if ((await frozenChecksOf(ctx, claimed)) !== (await frozenChecksOf(ctx, latest))) return { kind: 'unknown' };
+      return { kind: 'second', failedFirst: claim.failedFirst, storedIn: claim.attemptId };
     }
     const failedFirst = await owedRerunOf(ctx, record, entries, latest, head);
     if (failedFirst === null) {
