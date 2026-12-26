@@ -200,14 +200,18 @@ export class RecordReviewReceiptUseCase implements RecordReviewReceiptPort {
           ...receipt,
           findings: scopeFindingIdsToReceipt(
             receipt.id,
-            receipt.findings.map((finding) =>
-              declaredReviewFinding({
+            receipt.findings.map((finding) => {
+              const normalized = declaredReviewFinding({
                 ...finding,
                 state: 'unresolved' as const,
                 dispositionReason: null,
                 dispositionEvidenceRef: null,
-              }),
-            ),
+              });
+              // A citation class is only ever this service's own check; a caller's is dropped.
+              const { citationClass: _dropped, ...withoutCitation } = normalized;
+              void _dropped;
+              return withoutCitation;
+            }),
           ),
         }
       : receipt;

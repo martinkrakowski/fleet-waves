@@ -56,6 +56,7 @@ const finding: Required<ReviewFindingRecord> = {
   state: 'unresolved',
   dispositionReason: null,
   dispositionEvidenceRef: null,
+  citationClass: 'cited',
 };
 
 const subject: Required<ReceiptSubject> = {
@@ -198,7 +199,10 @@ describe('assessment records hold declared fields only', () => {
     expect(answer.outcome).toBe('recorded');
     expect(JSON.stringify(answer)).not.toContain('invented');
     const stored = answer.outcome === 'recorded' ? answer.assessment.reviewReceipts[0] : undefined;
-    expect(stored?.findings).toEqual([finding]);
+    // A manual receipt keeps no caller-supplied citation class.
+    const { citationClass: _dropped, ...manualFinding } = finding;
+    void _dropped;
+    expect(stored?.findings).toStrictEqual([manualFinding]);
     expect(Object.keys(stored?.subject ?? {})).toEqual(Object.keys(subject));
     expect(await snapshot()).not.toContain('invented');
   });
