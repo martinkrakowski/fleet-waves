@@ -19,7 +19,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import { ATTEMPT_STORE_MAX_BYTES, AttemptRepositoryAdapter } from '../../adapters/AttemptRepositoryAdapter.adapter.js';
 import { ConductorDriverLeaseAdapter } from '../../adapters/ConductorDriverLeaseAdapter.adapter.js';
-import { startAttemptShadow } from '../attempt-migration.js';
+import { compareAttemptStores, startAttemptShadow } from '../attempt-migration.js';
 import { SHADOW_ERROR_FILE_MAX_BYTES, SHADOW_ERROR_FILE_NAME } from '../attempt-shadow-writer.js';
 import { switchAttemptStoreToDatabase } from '../attempt-switch.js';
 import { loadNodeSqlite } from '../node-sqlite.js';
@@ -161,10 +161,6 @@ describe('switchAttemptStoreToDatabase', () => {
     const rowless = await shadowDir();
     withDatabase(rowless, (statements) => statements.run('DELETE FROM store_state'));
     await expectRefusal(rowless, 'no-shadow');
-
-    const rowSwitched = await shadowDir();
-    withDatabase(rowSwitched, (statements) => statements.run("UPDATE store_state SET mode = 'database'"));
-    await expectRefusal(rowSwitched, 'already-switched');
 
     const marked = await shadowDir();
     writeFileSync(attemptsFile(marked), formatStoreMarker('attempts', 'a'.repeat(32)));
@@ -312,5 +308,104 @@ describe('switchAttemptStoreToDatabase', () => {
     expect(during).toMatchObject({ mode: 'database', changed_at: NOW });
     expect(result).toEqual({ ok: false, reason: 'marker-write-failed' });
     expect(storeRow(dir)).toEqual(before);
+  });
+});
+
+/** The state a crash leaves between the database update and the write of the marker. */
+async function interruptedDir(): Promise<string> {
+  const dir = await shadowDir();
+  withDatabase(dir, (statements) => statements.run("UPDATE store_state SET mode = 'database'"));
+  return dir;
+}
+
+const fileRecords = (dir: string): AttemptRecord[] =>
+  JSON.parse(readFileSync(attemptsFile(dir), 'utf8')) as AttemptRecord[];
+
+async function expectSwitched(dir: string, records: number): Promise<void> {
+  const result = await switchAttemptStoreToDatabase(dir, { nowIso: NOW });
+  if (!result.ok) throw new Error(result.reason);
+  expect(result.records).toBe(records);
+  expect(readFileSync(attemptsFile(dir))).toEqual(formatStoreMarker('attempts', result.generation));
+  expect(storeRow(dir)).toEqual({ mode: 'database', generation: result.generation, changed_at: NOW });
+}
+
+describe('switchAttemptStoreToDatabase after an interrupted switch', () => {
+  it('completes the switch when the file and the database are equal', async () => {
+    await expectSwitched(await interruptedDir(), 2);
+  });
+
+  it('returns to shadow when the file moved on, and the shadow migration then lets it switch', async () => {
+    const dir = await interruptedDir();
+    const adapter = new AttemptRepositoryAdapter({ stateDir: dir });
+    await adapter.saveAttempt(record('a-1', { revision: 1, updatedAtIso: NOW }));
+    await adapter.saveAttempt(record('a-3'));
+    const file = readFileSync(attemptsFile(dir));
+
+    expect(await switchAttemptStoreToDatabase(dir, { nowIso: NOW })).toEqual({ ok: false, reason: 'stores-differ' });
+    expect(storeRow(dir)).toMatchObject({ mode: 'shadow' });
+    expect(readFileSync(attemptsFile(dir))).toEqual(file);
+    expect(attemptRows(dir)).toHaveLength(2);
+
+    expect(await startAttemptShadow(dir)).toEqual({ ok: true, records: 3 });
+    await expectSwitched(dir, 3);
+  });
+
+  it('changes nothing when a row is missing from the file, newer than it, or differs at its revision', async () => {
+    const changes: readonly ((records: AttemptRecord[]) => AttemptRecord[])[] = [
+      (records) => [records[0]!],
+      (records) => [{ ...records[0]!, baseCommit: 'other' }, records[1]!],
+      (records) => [{ ...records[0]!, revision: 1 }],
+    ];
+    for (const change of changes) {
+      const dir = await interruptedDir();
+      writeFileSync(attemptsFile(dir), JSON.stringify(change(fileRecords(dir))));
+      await expectRefusal(dir, 'interrupted-switch-ambiguous');
+    }
+  });
+
+  it('refuses an old file restored over the marker after later saves', async () => {
+    const dir = await shadowDir();
+    const old = readFileSync(attemptsFile(dir));
+    await expectSwitched(dir, 2);
+    await new AttemptRepositoryAdapter({ stateDir: dir }).saveAttempt(record('a-1', { revision: 1 }));
+    writeFileSync(attemptsFile(dir), old);
+    const before = snapshot(dir);
+    expect(await switchAttemptStoreToDatabase(dir, { nowIso: NOW })).toEqual({
+      ok: false,
+      reason: 'interrupted-switch-ambiguous',
+    });
+    expect(snapshot(dir)).toEqual(before);
+  });
+
+  it('recovers when neither the marker nor the restore of shadow could be written', async () => {
+    const dir = await shadowDir();
+    const sql = (text: string): void => {
+      const connection = new (loadNodeSqlite()!.DatabaseSync)(databaseFile(dir));
+      try {
+        connection.exec(text);
+      } finally {
+        connection.close();
+      }
+    };
+    const failed = await switchAttemptStoreToDatabase(dir, {
+      nowIso: NOW,
+      afterDatabaseUpdate: () => {
+        sql("CREATE TRIGGER held BEFORE UPDATE ON store_state BEGIN SELECT RAISE(ABORT, 'held'); END");
+        throw new Error('disk full');
+      },
+    });
+    expect(failed).toEqual({ ok: false, reason: 'marker-write-failed' });
+    sql('DROP TRIGGER held');
+    expect(storeRow(dir)).toMatchObject({ mode: 'database' });
+    expect(fileRecords(dir)).toHaveLength(2);
+
+    await expectSwitched(dir, 2);
+  });
+
+  it('tells a comparison whether the file was there', async () => {
+    const dir = await shadowDir();
+    expect(await compareAttemptStores(dir)).toMatchObject({ ok: true, fileMissing: false });
+    rmSync(attemptsFile(dir));
+    expect(await compareAttemptStores(dir)).toMatchObject({ ok: true, fileMissing: true });
   });
 });
