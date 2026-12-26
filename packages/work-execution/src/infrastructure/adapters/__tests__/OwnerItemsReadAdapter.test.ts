@@ -252,13 +252,13 @@ describe('OwnerItemsReadAdapter happy paths', () => {
     };
     const { delegate } = recorder(
       () => listedResponse([]),
-      () => questionsResponse([questionRecord({ state: 'rejected', answer })]),
+      () => questionsResponse([questionRecord({ state: 'acknowledged', answer })]),
     );
     const outcome = await adapter(delegate).readQuestions();
     if (outcome.outcome !== 'read') {
       throw new Error('unreachable: a plain delegate answer must read');
     }
-    expect(outcome.questions[0]).toEqual({ ...MAPPED_QUESTION, state: 'rejected', answer: { shape: 'reject', hasOption: false, hasText: true } });
+    expect(outcome.questions[0]).toEqual({ ...MAPPED_QUESTION, state: 'acknowledged', answer: { shape: 'reject', hasOption: false, hasText: true } });
     expect(JSON.stringify(outcome)).not.toContain('the answered text');
     expect(JSON.stringify(outcome)).not.toContain('the answered reason');
   });
@@ -633,10 +633,10 @@ describe('OwnerItemsReadAdapter closed questions and the question bound', () => 
       questionRecord({ questionId: 'q-open-1' }),
       questionRecord({ questionId: 'q-open-2' }),
       questionRecord({ questionId: 'q-open-3' }),
-      questionRecord({ questionId: 'q-rejected', state: 'rejected', answer: { shape: 'reject', optionId: null, text: null } }),
       questionRecord({ questionId: 'q-expired', state: 'expired' }),
     ];
-    const outcome = await readQuestions([...closedRecords(1_495), ...live]);
+    const rejected = questionRecord({ questionId: 'q-rejected', state: 'rejected', answer: { shape: 'reject', optionId: null, text: null } });
+    const outcome = await readQuestions([...closedRecords(1_495), rejected, ...live]);
     expect(outcome.outcome).toBe('read');
     if (outcome.outcome !== 'read') return;
     expect(outcome.questions.map((question) => question.questionId)).toEqual(
@@ -1018,6 +1018,27 @@ describe('which stored answers close a question', () => {
     const reject = { shape: 'reject', optionId: null, text: null };
     const outcome = await questionsAdapter([questionRecord({ state: 'acknowledged', answer: reject })]).readQuestions();
     expect(outcome).toMatchObject({ outcome: 'read', questions: [{ questionId: 'q-1', state: 'acknowledged' }] });
+  });
+
+  it('omits a rejected record while returning open neighbours', async () => {
+    const outcome = await questionsAdapter([
+      questionRecord({ questionId: 'q-open-1', state: 'open' }),
+      questionRecord({ questionId: 'q-rejected', state: 'rejected', answer: { shape: 'reject', optionId: null, text: null } }),
+      questionRecord({ questionId: 'q-open-2', state: 'open' }),
+    ]).readQuestions();
+    expect(outcome).toMatchObject({
+      outcome: 'read',
+      questions: [
+        { questionId: 'q-open-1', state: 'open' },
+        { questionId: 'q-open-2', state: 'open' },
+      ],
+    });
+  });
+
+  it('keeps an answered record whose answer carries neither option nor text', async () => {
+    const empty = { shape: 'answer', optionId: null, text: null };
+    const outcome = await questionsAdapter([questionRecord({ state: 'answered', answer: empty })]).readQuestions();
+    expect(outcome).toMatchObject({ outcome: 'read', questions: [{ questionId: 'q-1', state: 'answered' }] });
   });
 });
 
