@@ -103,7 +103,7 @@ describe('stalledRunsOf (PT1a)', () => {
     expect(first !== undefined && 'parkClass' in first ? first.parkClass : undefined).toBe('other');
     expect(stalledRunsOf({ records, journals, stallAfterMinutes: 30, nowIso: 'not a time' })).toEqual([]);
     expect(stalledRunsOf({ records, journals: new Map([[RUN_A, null as never]]), stallAfterMinutes: 30, nowIso: NOW })).toEqual([
-      expect.objectContaining({ runId: RUN_A, state: 'unknown', ageMinutes: 121, lastAdvancedAtIso: NOW }),
+      expect.objectContaining({ runId: RUN_A, state: 'unknown', ageMinutes: null, lastAdvancedAtIso: NOW }),
     ]);
   });
 
@@ -405,7 +405,7 @@ describe('the pre-merge hold bound', () => {
 
   it('an unreadable journal is listed with state unknown', () => {
     expect(list([null])).toEqual([
-      expect.objectContaining({ runId: RUN_C, state: 'unknown', ageMinutes: 121, lastAdvancedAtIso: PAST }),
+      expect.objectContaining({ runId: RUN_C, state: 'unknown', ageMinutes: null, lastAdvancedAtIso: PAST }),
     ]);
     const parked = record(RUN_C, 'wo-fleet-v2-t2c-2026-11-06', PARK);
     const journals = new Map([[RUN_C, null as never]]);
@@ -515,6 +515,35 @@ describe('the pre-merge hold bound', () => {
     const stalled = stalledRunsOf({ records: [bad, sibling], journals, stallAfterMinutes: 30, nowIso: PAST });
     expect(stalled.map(({ runId }) => runId).sort()).toEqual([RUN_A, RUN_C]);
     expect(stalled.find(({ runId }) => runId === RUN_C)).toMatchObject({ state: 'unknown' });
+  });
+
+  it('a journal entry that throws while the end of a run is read lists it as unknown beside a stalled sibling', () => {
+    const trap = new Proxy(holdEntry, {
+      getPrototypeOf: () => {
+        throw new Error('trap');
+      },
+    });
+    const sibling = record(RUN_A, 'wo-fleet-v2-rv4-2026-11-06', null);
+    const journals = new Map([
+      [RUN_C, [trap]],
+      [RUN_A, [conduct('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_A, 'gating', SINCE)]],
+    ]);
+    const stalled = stalledRunsOf({ records: [HELD, sibling], journals, stallAfterMinutes: 30, nowIso: PAST });
+    expect(stalled.map((view) => [view.runId, 'state' in view ? view.state : null])).toEqual([
+      [RUN_C, 'unknown'],
+      [RUN_A, 'gating'],
+    ]);
+  });
+
+  it('parked and idle views carry a work order id the adapter accepts', () => {
+    const parked = record(RUN_A, 'x y', PARK);
+    const idle = record(RUN_C, 'x y', null);
+    const journals = new Map([
+      [RUN_A, [conduct('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_A, 'parked', SINCE)]],
+      [RUN_C, [conduct('01M64PT1PX2MAZVQDYAYMZ7WN3', RUN_C, 'gating', SINCE)]],
+    ]);
+    const stalled = stalledRunsOf({ records: [parked, idle], journals, stallAfterMinutes: 30, nowIso: PAST });
+    expect(stalled.map(({ workOrderId }) => workOrderId)).toEqual(['redacted', 'redacted']);
   });
 
   function throwingField(key: string): object {

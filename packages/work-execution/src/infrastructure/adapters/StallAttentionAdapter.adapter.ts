@@ -91,8 +91,16 @@ function summaryOf(runId: string, workOrderId: string, parkClass: string, ageMin
   return `${stallAttentionKey(runId)} class=${parkClass} parked>=${bucket}m work-order=${workOrderId}`;
 }
 
-function idleSummaryOf(runId: string, workOrderId: string, state: string, ageMinutes: number): string {
+/** An unknown state carries no age; every other idle state carries whole minutes. */
+function isIdleAge(state: string, value: unknown): value is number | null {
   if (state === UNKNOWN_STATE) {
+    return value === null;
+  }
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function idleSummaryOf(runId: string, workOrderId: string, state: string, ageMinutes: number | null): string {
+  if (ageMinutes === null) {
     return `${stallAttentionKey(runId)} state=unknown idle=unknown work-order=${workOrderId}`;
   }
   const bucket = Math.floor(ageMinutes / AGE_BUCKET_MINUTES) * AGE_BUCKET_MINUTES;
@@ -139,9 +147,7 @@ export class StallAttentionAdapter implements StallAttentionPort {
           !validWorkOrderId(workOrderId) ||
           typeof state !== 'string' ||
           (state !== UNKNOWN_STATE && !LANE_RUN_STATES.includes(state as LaneRunStateValue)) ||
-          typeof ageMinutes !== 'number' ||
-          !Number.isSafeInteger(ageMinutes) ||
-          ageMinutes < 0
+          !isIdleAge(state, ageMinutes)
         ) {
           return { outcome: 'refused', reasonCode: 'invalid-request' };
         }

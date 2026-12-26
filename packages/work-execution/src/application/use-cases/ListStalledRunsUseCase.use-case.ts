@@ -90,7 +90,7 @@ export class ListStalledRunsUseCase implements ListStalledRunsPort {
             : {
                 runId: view.runId,
                 state: view.state,
-                ageMinutes: view.state === 'unknown' ? null : view.ageMinutes,
+                ageMinutes: view.ageMinutes,
                 workOrderId: view.workOrderId,
                 lastAdvancedAtIso: view.lastAdvancedAtIso,
               },

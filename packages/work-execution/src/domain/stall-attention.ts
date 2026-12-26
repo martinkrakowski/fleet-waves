@@ -62,7 +62,8 @@ export interface IdleStallView {
   readonly workOrderId: string;
   /** `unknown` when the journal or the clock of a wait cannot be read. */
   readonly state: LaneRunStateValue | 'unknown';
-  readonly ageMinutes: number;
+  /** Null when the state is `unknown`: no age can be claimed. */
+  readonly ageMinutes: number | null;
   readonly lastAdvancedAtIso: string;
 }
 
@@ -300,10 +301,12 @@ export function isLegitimateIdleWait(
   return idleWaitOf(record, entries, bound).legitimate;
 }
 
-/** The oldest-first order: larger age first, then run id bytewise. */
+/** The oldest-first order: an unknown age first, then larger age, then run id bytewise. */
 function compareViews(a: StalledRunView | IdleStallView, b: StalledRunView | IdleStallView): number {
-  if (a.ageMinutes !== b.ageMinutes) {
-    return a.ageMinutes > b.ageMinutes ? -1 : 1;
+  const ageA = a.ageMinutes ?? Number.MAX_SAFE_INTEGER;
+  const ageB = b.ageMinutes ?? Number.MAX_SAFE_INTEGER;
+  if (ageA !== ageB) {
+    return ageA > ageB ? -1 : 1;
   }
   if (a.runId === b.runId) {
     return 0;
@@ -346,7 +349,7 @@ interface RunIds {
 function directView(
   run: RunIds,
   state: IdleStallView['state'],
-  ageMinutes: number,
+  ageMinutes: number | null,
   lastAdvancedAtIso: string,
 ): IdleStallView {
   const { runId } = run;
@@ -354,10 +357,10 @@ function directView(
   return { runId, key: stallAttentionKey(runId), workOrderId, state, ageMinutes, lastAdvancedAtIso };
 }
 
-/** A wait that cannot be judged: listed as unknown, aged just past the pre-merge limit. */
+/** A wait that cannot be judged: listed as unknown, with no age. */
 function unknownView(run: RunIds, input: StalledRunsInput): IdleStallView {
   const atIso = isCanonicalIso(input.nowIso) ? input.nowIso : UNREAD_AT_ISO;
-  return directView(run, 'unknown', premergeLimitOf(input.premergeHoldMinutes) + 1, atIso);
+  return directView(run, 'unknown', null, atIso);
 }
 
 function gatherParked(gathered: Gathered, record: LaneRunRecord, scan: RunJournalScan): void {
@@ -421,19 +424,23 @@ function fieldOf(record: unknown, key: 'runId' | 'workOrderId'): unknown {
   }
 }
 
-/** Whether the run's latest conduct entry ends it, at any journal length. */
+/** Whether the run's latest conduct entry ends it, at any journal length; an unreadable journal does not. */
 function hasEnded(entries: unknown, runId: string): boolean {
-  const list = readBoundedDenseArray(entries, Number.MAX_SAFE_INTEGER);
-  for (let index = (list?.length ?? 0) - 1; index >= 0; index -= 1) {
-    const entry = snapshotPlainDataRecord(list?.array[index]);
-    if (entry === null) {
-      return false;
+  try {
+    const list = readBoundedDenseArray(entries, Number.MAX_SAFE_INTEGER);
+    for (let index = (list?.length ?? 0) - 1; index >= 0; index -= 1) {
+      const entry = snapshotPlainDataRecord(list?.array[index]);
+      if (entry === null) {
+        return false;
+      }
+      if (entry['runId'] === runId && entry['kind'] === 'conduct' && typeof entry['state'] === 'string') {
+        return entry['state'] === 'merged' || entry['state'] === 'stopped';
+      }
     }
-    if (entry['runId'] === runId && entry['kind'] === 'conduct' && typeof entry['state'] === 'string') {
-      return entry['state'] === 'merged' || entry['state'] === 'stopped';
-    }
+    return false;
+  } catch {
+    return false;
   }
-  return false;
 }
 
 function gatherRecord(gathered: Gathered, record: unknown, input: StalledRunsInput): void {
@@ -481,7 +488,8 @@ function viewOfFinding(finding: StallFinding, gathered: Gathered): StalledRunVie
   if (runId === undefined || record === undefined || typeof minutes !== 'number') {
     return null;
   }
-  const base = { runId, key: stallAttentionKey(runId), workOrderId: record.workOrderId, ageMinutes: minutes };
+  const workOrderId = safeWorkOrderId(record.workOrderId);
+  const base = { runId, key: stallAttentionKey(runId), workOrderId, ageMinutes: minutes };
   if (finding.rule === 'driver-not-adopting') {
     const state = gathered.stateById.get(runId) ?? 'unknown';
     return typeof lastAdvancedAtIso === 'string' ? { ...base, state, lastAdvancedAtIso } : null;

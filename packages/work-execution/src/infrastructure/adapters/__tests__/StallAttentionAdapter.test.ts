@@ -94,7 +94,7 @@ describe('StallAttentionAdapter (PT1a)', () => {
       workOrderId: 'wo-fleet-v2-sr1c-dedupe-2026-10-29',
       runId: RUN,
       state: 'unknown',
-      ageMinutes: 121,
+      ageMinutes: null,
       lastAdvancedAtIso: '2026-11-06T19:00:00.000Z',
     });
     expect(answer).toEqual({ outcome: 'raised', reasonCode: null });
