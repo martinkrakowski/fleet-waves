@@ -21,13 +21,19 @@ import {
 
 import type { FleetCliRuntime } from './composition.js';
 import type { CliIo } from './index.js';
+import {
+  formatTodoDigest,
+  isTodoDigestIncomplete,
+  resolveDigestSinceIso,
+  SINCE_MAX_CHARS,
+} from './todo-digest.js';
 
 export interface TodoCliOptions {
   /** Clock override for tests; production uses the system clock. */
   readonly now?: () => Date;
 }
 
-export const TODO_HELP = `Usage: fleet-v2 todo [--project <id>] [--kind <kind>] [--all] [--json]
+export const TODO_HELP = `Usage: fleet-v2 todo [--project <id>] [--kind <kind>] [--all] [--json] [--digest [--since <iso>]]
 
 The owner to-do list: open owner items and open owner questions, grouped as
 blocking lanes, yours to do, and clearing on their own. It writes nothing; a
@@ -41,6 +47,11 @@ carry --state-dir: add it, or set FLEET_STATE_DIR.
   --all           also list items closed or withdrawn in the last 14 days, and
                   count those left out for a missing or future closing time
   --json          print one JSON line
+  --digest        print a short plain-text morning summary instead of the table;
+                  cannot be combined with --all or --json
+  --since <iso>   with --digest, the cutoff for 'New since' (an ISO timestamp
+                  with an explicit zone, at most 64 characters); default is 24
+                  hours before now
 
 Merge, decision and secret items and every open question count as blocking, so
 'Clears on its own' is empty with today's data. The list is incomplete with more
@@ -70,8 +81,10 @@ interface TodoFlags {
   readonly help: boolean;
   readonly all: boolean;
   readonly json: boolean;
+  readonly digest: boolean;
   readonly project?: string;
   readonly kind?: OwnerItemKindValue;
+  readonly since?: string;
 }
 
 interface ClosedRow {
@@ -92,30 +105,34 @@ interface RecentClosed {
   readonly leftOut: number;
 }
 
-const SWITCHES: ReadonlyMap<string, 'help' | 'all' | 'json'> = new Map([
+const SWITCHES: ReadonlyMap<string, 'help' | 'all' | 'json' | 'digest'> = new Map([
   ['--help', 'help'],
   ['-h', 'help'],
   ['--all', 'all'],
   ['--json', 'json'],
+  ['--digest', 'digest'],
 ]);
 
 function isKind(value: unknown): value is OwnerItemKindValue {
   return (OWNER_ITEM_KINDS as readonly unknown[]).includes(value);
 }
 
-function isUsableValue(name: 'project' | 'kind', value: string | undefined): value is string {
+function isUsableValue(name: 'project' | 'kind' | 'since', value: string | undefined): value is string {
   if (value === undefined || value === '' || value.startsWith('--')) return false;
   if (name === 'kind') return isKind(value);
+  if (name === 'since') {
+    return value.length <= SINCE_MAX_CHARS && !value.startsWith('-') && !RESERVED_PROJECT_IDS.has(value);
+  }
   return value.length <= PROJECT_MAX_CHARS && !RESERVED_PROJECT_IDS.has(value);
 }
 
-/** One `--project` or `--kind` flag at `index`; the number of tokens it used, or null for a usage error. */
+/** One value flag (`--project`, `--kind` or `--since`) at `index`; tokens used, or null for a usage error. */
 function readValueFlag(argv: readonly string[], index: number, flags: Map<string, string | true>): number | null {
   const token = argv[index] as string;
   const equals = token.indexOf('=');
   const flag = equals === -1 ? token : token.slice(0, equals);
-  if (flag !== '--project' && flag !== '--kind') return null;
-  const name = flag === '--project' ? 'project' : 'kind';
+  if (flag !== '--project' && flag !== '--kind' && flag !== '--since') return null;
+  const name = flag === '--project' ? 'project' : flag === '--kind' ? 'kind' : 'since';
   const value = equals === -1 ? argv[index + 1] : token.slice(equals + 1);
   if (flags.has(name) || !isUsableValue(name, value)) return null;
   flags.set(name, value);
@@ -140,12 +157,15 @@ function parseFlags(argv: readonly string[]): TodoFlags | null {
   }
   const project = flags.get('project');
   const kind = flags.get('kind');
+  const since = flags.get('since');
   return {
     help: flags.has('help'),
     all: flags.has('all'),
     json: flags.has('json'),
+    digest: flags.has('digest'),
     ...(typeof project === 'string' ? { project } : {}),
     ...(isKind(kind) ? { kind } : {}),
+    ...(typeof since === 'string' ? { since } : {}),
   };
 }
 
@@ -363,10 +383,22 @@ export async function todoCommand(
     io.stdout(`${TODO_HELP}\n`);
     return 0;
   }
+  const usageError = (): number => {
+    io.stderr(`${USAGE_ERROR}\n${TODO_HELP}\n`);
+    return 2;
+  };
+  if (flags.since !== undefined && !flags.digest) return usageError();
+  if (flags.digest && (flags.json || flags.all)) return usageError();
+  const now = options.now?.() ?? new Date();
+  let digestSince: string | undefined;
+  if (flags.digest) {
+    const resolved = resolveDigestSinceIso(flags.since, now);
+    if (resolved === null) return usageError();
+    digestSince = resolved;
+  }
   // Opened only now, so help and usage errors touch no installation and no state.
   const runtime = openRuntime();
   if (runtime === null) return 2;
-  const now = options.now?.() ?? new Date();
   const read = await readOpenList(runtime, now.toISOString());
   if (read === null) {
     io.stderr(`${LIST_UNREADABLE}\n`);
@@ -375,6 +407,10 @@ export async function todoCommand(
   const recent = flags.all ? await readRecentClosed(runtime, flags, now) : undefined;
   if (recent === null) io.stderr(`${CLOSED_UNREADABLE}\n`);
   const todo = { ...narrowed(read, flags), complete: read.complete && recent !== null };
+  if (digestSince !== undefined) {
+    io.stdout(`${formatTodoDigest(todo, digestSince)}\n`);
+    return isTodoDigestIncomplete(todo) ? 1 : 0;
+  }
   const hidden = flags.project === undefined ? undefined : questionsHiddenByProject(read, flags);
   const printed = {
     ...todo,

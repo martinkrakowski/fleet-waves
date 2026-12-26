@@ -1305,7 +1305,7 @@ Commands:
     (owner-key init --out <path> generates a 0600 Ed25519 owner key file; owner-key public --key <path> derives the public key)
   questions ask|list|show|digest|answer|sync|expire|acknowledge|wait
   owner-items add|list|resolve|withdraw
-  todo [--project <id>] [--kind <kind>] [--all] [--json]
+  todo [--project <id>] [--kind <kind>] [--all] [--json] [--digest [--since <iso>]]
   plan import|check|link-pr|declare|brief-check|list
   help | --help
 
