@@ -83,7 +83,7 @@ function deepFreeze<T>(value: T): T {
 }
 
 function historyOf(attempts: unknown, receipts: unknown): LaneHistory {
-  const result = deriveLaneHistory(attempts, receipts, types.isProxy);
+  const result = deriveLaneHistory(attempts, receipts);
   expect(result.ok).toBe(true);
   if (!result.ok) {
     throw new Error('expected a history');
@@ -92,7 +92,7 @@ function historyOf(attempts: unknown, receipts: unknown): LaneHistory {
 }
 
 function expectedRefusal(attempts: unknown, receipts: unknown, reason: Extract<LaneHistoryResult, { ok: false }>['reason']): void {
-  expect(deriveLaneHistory(attempts, receipts, types.isProxy)).toEqual({ ok: false, reason });
+  expect(deriveLaneHistory(attempts, receipts)).toEqual({ ok: false, reason });
 }
 
 describe('deriveLaneHistory', () => {
@@ -267,7 +267,7 @@ describe('deriveLaneHistory', () => {
   it('is deterministic across calls on the same input', () => {
     const attempts = [attempt({ id: 'a' }), attempt({ id: 'b' })];
     const receipts = [reading({ attemptId: 'a', outcome: 'found', review: [reviewRow()] })];
-    expect(deriveLaneHistory(attempts, receipts, types.isProxy)).toEqual(deriveLaneHistory(attempts, receipts, types.isProxy));
+    expect(deriveLaneHistory(attempts, receipts)).toEqual(deriveLaneHistory(attempts, receipts));
   });
 
   it('never echoes a worktree path', () => {
@@ -361,22 +361,21 @@ describe('deriveLaneHistory', () => {
       expect(getterCalls).toBe(0);
     });
 
-    it('fails closed when the detector is omitted or not a function', () => {
-      let trapCalls = 0;
-      const onTrap = (): void => {
-        trapCalls += 1;
-      };
-      const proxiedAttempt = trackedProxy(attempt({ id: 'omitted-detector' }), onTrap);
-      expect(deriveLaneHistory([proxiedAttempt], [])).toEqual({
-        ok: false,
-        reason: 'unreadable-input',
-      });
-      expect(trapCalls).toBe(0);
+    it('supports existing two-argument callers when the detector is omitted', () => {
+      const result = deriveLaneHistory(
+        [attempt({ id: 'default-detector' })],
+        [reading({ attemptId: 'default-detector', review: [reviewRow()] })],
+      );
+      expect(result.ok).toBe(true);
+      if (!result.ok) {
+        throw new Error('expected a history');
+      }
+      expect(result.history.attempts[0]?.attemptId).toBe('default-detector');
+      expect(result.history.heads[0]?.reviewStatus).toBe('read');
+    });
+
+    it('refuses a non-function detector as unreadable input', () => {
       expect(deriveLaneHistory([attempt()], [], null as never)).toEqual({
-        ok: false,
-        reason: 'unreadable-input',
-      });
-      expect(deriveLaneHistory([attempt()], [])).toEqual({
         ok: false,
         reason: 'unreadable-input',
       });
@@ -448,13 +447,13 @@ describe('deriveLaneHistory', () => {
       expectedRefusal(many, [], 'too-large');
     });
 
-    it('refuses more than 500 receipt readings', () => {
-      const many = Array.from({ length: 501 }, (_, index) => reading({ attemptId: 'a' + String(index) }));
+    it('refuses more than 100 receipt readings', () => {
+      const many = Array.from({ length: 101 }, (_, index) => reading({ attemptId: 'a' + String(index) }));
       expectedRefusal([attempt()], many, 'too-large');
     });
 
-    it('accepts 500 receipt readings and reports the matching attempt', () => {
-      const many = Array.from({ length: 500 }, (_, index) => reading({ attemptId: 'a' + String(index) }));
+    it('accepts 100 receipt readings and reports the matching attempt', () => {
+      const many = Array.from({ length: 100 }, (_, index) => reading({ attemptId: 'a' + String(index) }));
       const history = historyOf([attempt({ id: 'a0' })], many);
       expect(history.attempts.map((entry) => entry.attemptId)).toEqual(['a0']);
       expect(history.heads[0].reviewStatus).toBe('none');
@@ -466,6 +465,26 @@ describe('deriveLaneHistory', () => {
       );
       const receipts = [reading({ attemptId: 'a', outcome: 'found', review: manyRows })];
       expectedRefusal([attempt({ id: 'a' })], receipts, 'too-large');
+    });
+
+    it('refuses an oversized review array before copying its rows', () => {
+      const manyRows = Array.from({ length: 101 }, () =>
+        reviewRow({ completedAtIso: '2026-10-27T10:00:00.000Z' }),
+      );
+      const rows = new Set<object>(manyRows);
+      let inspectedRows = 0;
+      const detector = (value: unknown): boolean => {
+        if (typeof value === 'object' && value !== null && rows.has(value)) {
+          inspectedRows += 1;
+        }
+        return types.isProxy(value);
+      };
+      const receipts = [reading({ attemptId: 'a', outcome: 'found', review: manyRows })];
+      expect(deriveLaneHistory([attempt({ id: 'a' })], receipts, detector)).toEqual({
+        ok: false,
+        reason: 'too-large',
+      });
+      expect(inspectedRows).toBe(0);
     });
   });
 
