@@ -57,7 +57,7 @@ export interface RepeatedFailureTotals {
   readonly runsWithSignature: number;
   /** Runs seen in the period, not merged, and with no failure signature. */
   readonly unmergedRunsWithoutSignature: number;
-  /** Metered cost of unmerged runs with a signature, each run counted once; `null` when unmeasured. */
+  /** Metered cost of unmerged runs seen in the period, each run counted once; `null` when unmeasured. */
   readonly unmergedMeteredUsd: number | null;
   readonly attemptsWithoutCost: number;
 }
@@ -361,6 +361,11 @@ export function buildRepeatedFailureReport(input: RepeatedFailureReportInput): R
       }
       runIds.add(run.runId);
     }
+    const cost = !merged && current.seen ? costOfRun(run.attemptIds, spendByAttempt) : null;
+    if (cost !== null) {
+      totalMeteredUsd = addNullableUsd(totalMeteredUsd, cost.meteredUsd);
+      totalAttemptsWithoutCost += cost.attemptsWithoutCost;
+    }
     if (current.failures.size === 0) {
       if (current.seen && !merged) {
         unmergedRunsWithoutSignature += 1;
@@ -368,11 +373,6 @@ export function buildRepeatedFailureReport(input: RepeatedFailureReportInput): R
       continue;
     }
     runsWithSignature += 1;
-    const cost = merged ? null : costOfRun(run.attemptIds, spendByAttempt);
-    if (cost !== null) {
-      totalMeteredUsd = addNullableUsd(totalMeteredUsd, cost.meteredUsd);
-      totalAttemptsWithoutCost += cost.attemptsWithoutCost;
-    }
     for (const [signature, range] of current.failures) {
       let row = rows.get(signature);
       if (row === undefined) {

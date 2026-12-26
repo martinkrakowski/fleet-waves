@@ -339,6 +339,41 @@ describe('buildRepeatedFailureReport', () => {
     expect(result.totals.unmergedMeteredUsd).toBeNull();
   });
 
+  it('totals include the cost of unmerged runs that have no failure signature', () => {
+    const measured = run('run-m', ['attempt-m1', 'attempt-m2']);
+    const missing = run('run-n', ['attempt-n1']);
+    const unseen = run('run-o', ['attempt-o1']);
+    const passedEntry = (runId: string): LaneRunJournalEntryRecord =>
+      laneRunResultEntry(
+        nextEntryId(),
+        runId,
+        `${runId}/r0/gate/0@0123456789ab`,
+        'completed',
+        'gate-passed',
+        '2026-12-21T10:00:00.000Z',
+      );
+    const result = okReport(build({
+      runs: [measured, missing, unseen],
+      entriesByRun: entries([
+        [measured.runId, [passedEntry(measured.runId)]],
+        [missing.runId, [passedEntry(missing.runId)]],
+      ]),
+      spend: [
+        spend('attempt-m1', 2, { runId: null }),
+        spend('attempt-m2', 3, { runId: null }),
+        spend('attempt-o1', 100, { runId: null }),
+      ],
+    }));
+
+    expect(result.totals).toEqual({
+      runsSeen: 2,
+      runsWithSignature: 0,
+      unmergedRunsWithoutSignature: 2,
+      unmergedMeteredUsd: 5,
+      attemptsWithoutCost: 1,
+    });
+  });
+
   it('a period that ends before it starts is refused as invalid-period', () => {
     expect(build({ startIso: END, endIso: START })).toEqual({ ok: false, reason: 'invalid-period' });
     expect(build({ startIso: START, endIso: START })).toEqual({ ok: false, reason: 'invalid-period' });
