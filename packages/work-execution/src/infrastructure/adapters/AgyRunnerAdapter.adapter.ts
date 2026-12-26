@@ -461,24 +461,24 @@ function agyRefusalClass(stderr: unknown): StopReasonValue {
 const AGY_FAILURE_TAIL_LIMIT = 65_536;
 /** agy-run's `why` text for broken settings can be a multi-line traceback; how far back its first line is sought. */
 const AGY_SETTINGS_WHY_LIMIT = 40;
-/** The only action names a reason may carry; any other is `other`. */
-const AGY_DENIABLE_ACTIONS: readonly string[] = [
-  'command', 'execute_url', 'mcp', 'read_file', 'read_url', 'unsandboxed', 'write_file',
-];
+/** The only action names a reason may carry, in the order it lists them; any other is `other`. */
+const AGY_DENIABLE_ACTIONS: ReadonlySet<string> = new Set([
+  'command', 'execute_url', 'mcp', 'other', 'read_file', 'read_url', 'unsandboxed', 'write_file',
+]);
 // The lines bin/agy-run itself writes, spelled as it writes them.
-const AGY_LINE_ENDED = /^agy-run: ended after \d{1,9} s with exit (\d{1,3}) \(model /;
-const AGY_LINE_EMPTY = 'agy-run: agy returned an EMPTY response; that is a failed run, never a clean result';
-const AGY_LINE_NO_JSON = 'agy-run: agy returned no JSON result';
-const AGY_LINE_AGENT_ERROR = 'agy-run: agy reported a model or agent error (its exit 3); see AGY_ERROR above';
-const AGY_LINE_DENIED = 'agy-run: agy DENIED itself these actions (headless mode cannot ask):';
-const AGY_LINE_ALLOW_RULE =
+export const AGY_LINE_ENDED = /^agy-run: ended after \d{1,9} s with exit (\d{1,3}) \(model /;
+export const AGY_LINE_EMPTY = 'agy-run: agy returned an EMPTY response; that is a failed run, never a clean result';
+export const AGY_LINE_NO_JSON = 'agy-run: agy returned no JSON result';
+export const AGY_LINE_AGENT_ERROR = 'agy-run: agy reported a model or agent error (its exit 3); see AGY_ERROR above';
+export const AGY_LINE_DENIED = 'agy-run: agy DENIED itself these actions (headless mode cannot ask):';
+export const AGY_LINE_ALLOW_RULE =
   "agy-run: an allow rule for them belongs in agy's settings on this host, scoped to the worktree root; that is an owner change";
-const AGY_LINE_TARGETS = "agy-run: denied targets, from agy's record of conversation ";
-const AGY_LINE_TARGET = 'agy-run:   ';
-const AGY_LINE_SETTINGS_WHY = "agy-run: the lane's own agy settings BREAK the rule after the run: ";
-const AGY_LINE_SETTINGS =
+export const AGY_LINE_TARGETS = "agy-run: denied targets, from agy's record of conversation ";
+export const AGY_LINE_TARGET = 'agy-run:   ';
+export const AGY_LINE_SETTINGS_WHY = "agy-run: the lane's own agy settings BREAK the rule after the run: ";
+export const AGY_LINE_SETTINGS =
   'agy-run: a lane may not widen its own permissions (trustedWorkspaces empty, no read_url); this run is a failure and the owner looks';
-const AGY_LINE_CLEANUP = /^agy-run: (?:refusing to remove .*: it is not under |.* is a symlink; leaving it alone$)/;
+export const AGY_LINE_CLEANUP = /^agy-run: (?:refusing to remove .*: it is not under |.* is a symlink; leaving it alone$)/;
 
 /**
  * A closed code for why an agy run left no result, for the recorded reason
@@ -492,50 +492,73 @@ const AGY_LINE_CLEANUP = /^agy-run: (?:refusing to remove .*: it is not under |.
  * so the code is a diagnostic label and nothing may decide on it.
  */
 function agyFailureCode(stderr: unknown, exitCode: number): string {
-  const lines = (typeof stderr === 'string' ? stderr.slice(-AGY_FAILURE_TAIL_LIMIT) : '')
+  const lines = agyTailLines(stderr);
+  const ended = AGY_LINE_ENDED.exec(lines.at(-1) ?? '');
+  if (ended === null) return agyNoEndedCode(lines, exitCode);
+  if (Number(ended[1]) !== exitCode) return 'unclassified';
+  let at = lines.length - 2;
+  while (AGY_LINE_CLEANUP.test(lines[at] ?? '')) at -= 1;
+  if (lines[at] === AGY_LINE_SETTINGS) return agySettingsCode(lines, at);
+  const denied = agyDeniedBlock(lines, at);
+  return agyVerdictCode(lines[denied?.above ?? at], exitCode, denied?.actions ?? null);
+}
+
+/** The non-empty lines of the end of stderr, as written but for trailing space. */
+function agyTailLines(stderr: unknown): readonly string[] {
+  return (typeof stderr === 'string' ? stderr.slice(-AGY_FAILURE_TAIL_LIMIT) : '')
     .split('\n')
     .map((line) => line.trimEnd())
     .filter((line) => line !== '');
-  let at = lines.length - 1;
-  const ended = AGY_LINE_ENDED.exec(lines[at] ?? '');
-  if (ended === null) {
-    const beforeStart =
-      (exitCode === 1 || exitCode === 2) &&
-      !lines.some((line) => line.includes('agy-run: ended after ')) &&
-      lines.some((line) => line.startsWith('agy-run: '));
-    return beforeStart ? 'setup-failed' : 'unclassified';
-  }
-  if (Number(ended[1]) !== exitCode) return 'unclassified';
-  at -= 1;
-  while (AGY_LINE_CLEANUP.test(lines[at] ?? '')) at -= 1;
-  if (lines[at] === AGY_LINE_SETTINGS) {
-    for (let why = at - 1; why >= Math.max(0, at - AGY_SETTINGS_WHY_LIMIT); why -= 1) {
-      if (lines[why]!.startsWith(AGY_LINE_SETTINGS_WHY)) return 'settings-broken';
-    }
-    return 'unclassified';
-  }
-  let denied: string | null = null;
+}
+
+/** The code of a stderr whose last line is not agy-run's `ended after` line. */
+function agyNoEndedCode(lines: readonly string[], exitCode: number): string {
+  const beforeStart =
+    (exitCode === 1 || exitCode === 2) &&
+    !lines.some((line) => line.includes('agy-run: ended after ')) &&
+    lines.some((line) => line.startsWith('agy-run: '));
+  return beforeStart ? 'setup-failed' : 'unclassified';
+}
+
+/** `at` holds the closing settings line; its opening line must sit within the limit above it. */
+function agySettingsCode(lines: readonly string[], at: number): string {
+  const opened = lines
+    .slice(Math.max(0, at - AGY_SETTINGS_WHY_LIMIT), at)
+    .some((line) => line.startsWith(AGY_LINE_SETTINGS_WHY));
+  return opened ? 'settings-broken' : 'unclassified';
+}
+
+/** The denied-actions block ending at `at`: its actions and the index above it; null when there is none. */
+function agyDeniedBlock(
+  lines: readonly string[],
+  at: number,
+): { readonly actions: string; readonly above: number } | null {
   let top = at;
   while ((lines[top] ?? '').startsWith(AGY_LINE_TARGET)) top -= 1;
   if (top !== at && (lines[top] ?? '').startsWith(AGY_LINE_TARGETS)) top -= 1;
   const names = lines[top - 1] ?? '';
-  if (lines[top] === AGY_LINE_ALLOW_RULE && names.startsWith(AGY_LINE_DENIED)) {
-    denied = agyDeniedActions(names.slice(AGY_LINE_DENIED.length));
-    at = top - 2;
-  }
-  if (exitCode === 4 && lines[at] === AGY_LINE_AGENT_ERROR) return 'agent-error';
+  if (lines[top] !== AGY_LINE_ALLOW_RULE || !names.startsWith(AGY_LINE_DENIED)) return null;
+  return { actions: agyDeniedActions(names.slice(AGY_LINE_DENIED.length)), above: top - 2 };
+}
+
+/** The code from agy-run's verdict line and the denied actions; a verdict counts only with its exit status. */
+function agyVerdictCode(verdict: string | undefined, exitCode: number, denied: string | null): string {
+  if (exitCode === 4 && verdict === AGY_LINE_AGENT_ERROR) return 'agent-error';
   if (denied !== null) return `action-denied:${denied}`;
-  if (exitCode === 1 && lines[at] === AGY_LINE_EMPTY) return 'empty-response';
-  if (exitCode === 1 && lines[at] === AGY_LINE_NO_JSON) return 'no-json';
+  if (exitCode === 1 && verdict === AGY_LINE_EMPTY) return 'empty-response';
+  if (exitCode === 1 && verdict === AGY_LINE_NO_JSON) return 'no-json';
   return 'unclassified';
 }
 
 function agyDeniedActions(names: string): string {
-  const known = names
-    .split(' ')
-    .filter((name) => name !== '')
-    .map((name) => (AGY_DENIABLE_ACTIONS.includes(name) ? name : 'other'));
-  return known.length === 0 ? 'other' : [...new Set(known)].sort().join(',');
+  const found = new Set(
+    names
+      .split(' ')
+      .filter((name) => name !== '')
+      .map((name) => (AGY_DENIABLE_ACTIONS.has(name) ? name : 'other')),
+  );
+  if (found.size === 0) return 'other';
+  return [...AGY_DENIABLE_ACTIONS].filter((action) => found.has(action)).join(',');
 }
 
 export interface AgyRunnerAdapterOptions {

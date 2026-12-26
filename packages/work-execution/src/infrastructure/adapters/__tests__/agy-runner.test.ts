@@ -16,6 +16,17 @@ import type {
 import type { AttemptRecord, AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import { classifyRunnerRefusal } from '../../../domain/seat-selection.js';
 import {
+  AGY_LINE_AGENT_ERROR,
+  AGY_LINE_ALLOW_RULE,
+  AGY_LINE_CLEANUP,
+  AGY_LINE_DENIED,
+  AGY_LINE_EMPTY,
+  AGY_LINE_ENDED,
+  AGY_LINE_NO_JSON,
+  AGY_LINE_SETTINGS,
+  AGY_LINE_SETTINGS_WHY,
+  AGY_LINE_TARGET,
+  AGY_LINE_TARGETS,
   AGY_MODEL_PATTERN,
   AGY_RUNNER_ENV_ALLOWLIST,
   AgyRunnerAdapter,
@@ -2389,19 +2400,26 @@ describe('AgyRunnerAdapter failure codes', () => {
     }
   });
 
-  it('spells every matched line as bin/agy-run writes it', async () => {
+  it('matches lines bin/agy-run still writes', async () => {
     const script = await fs.readFile(new URL('../../../../../../bin/agy-run', import.meta.url), 'utf8');
-    for (const line of [empty, noJson, agentError, settings[2]!, denied('x')[1]!]) {
-      expect(script).toContain(line.replace('agy-run: ', ''));
-    }
-    for (const piece of [
-      'agy-run: agy DENIED itself these actions (headless mode cannot ask): $names',
-      "agy-run: denied targets, from agy's record of conversation $cid:",
-      "s/^/agy-run:   /",
-      "agy-run: the lane's own agy settings BREAK the rule after the run: ${cls_why:-unreadable}",
-      'agy-run: ended after $(( $(date +%s) - start )) s with exit $status (model $model',
+    for (const line of [
+      AGY_LINE_EMPTY,
+      AGY_LINE_NO_JSON,
+      AGY_LINE_AGENT_ERROR,
+      AGY_LINE_DENIED,
+      AGY_LINE_ALLOW_RULE,
+      AGY_LINE_TARGETS,
+      AGY_LINE_SETTINGS_WHY,
+      AGY_LINE_SETTINGS,
     ]) {
-      expect(script).toContain(piece);
+      expect(script).toContain(`echo "${line}`);
     }
+    expect(script).toContain(`s/^/${AGY_LINE_TARGET}/`);
+    // The two patterns, against the echoed text with its shell expansions still in place.
+    const echoed = [...script.matchAll(/echo "(agy-run: [^"\n]*(?:\$\(\([^\n]*?\)\)[^"\n]*)?)"/g)].map(
+      (match) => match[1]!.replace(/\$\(\(.*?\)\) s/, '36 s').replace('$status', '1'),
+    );
+    expect(echoed.filter((line) => AGY_LINE_ENDED.test(line))).toHaveLength(1);
+    expect(echoed.filter((line) => AGY_LINE_CLEANUP.test(line))).toHaveLength(2);
   });
 });
