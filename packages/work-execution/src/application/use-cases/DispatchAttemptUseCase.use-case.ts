@@ -327,23 +327,6 @@ function startGuardChecks(
   }
 }
 
-/**
- * The held reservation's seat tool must be the tool that will run; a legacy
- * reservation without one skips the check here.
- */
-function reservationToolRefusal(
-  reservationTool: RunnerKind | null | undefined,
-  effectiveSeatTool: RunnerKind,
-  override: AttemptSeatOverrideRecord | undefined,
-): string | null {
-  if (reservationTool === null || reservationTool === undefined || reservationTool === effectiveSeatTool) {
-    return null;
-  }
-  return override?.seatTool === undefined
-    ? 'Frozen brief seat tool does not match the reservation seat tool'
-    : 'Seat override tool does not match the reservation seat tool';
-}
-
 /** agy takes no agent and no variant; `default` names no variant. */
 function agyOverrideRefusal(
   effectiveSeatTool: RunnerKind,
@@ -818,6 +801,11 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
 
     const nowIso = request.nowIso ?? new Date().toISOString();
 
+    // The reservation alone chooses the runner, so an override naming another tool is refused
+    // before the selector is asked. A legacy reservation without a tool is opencode.
+    if (seatOverride?.seatTool !== undefined && seatOverride.seatTool !== reservedTool) {
+      return { outcome: 'refused', reason: 'Seat override tool does not match the reservation seat tool' };
+    }
     // The override's tool, when it names one, replaces the brief's.
     const briefSeatTool = parseSeatTool(manifestModelAssignment.seatTool);
     const effectiveSeatTool = seatOverride?.seatTool ?? briefSeatTool ?? 'opencode';
@@ -859,11 +847,19 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     // reservation was taken for; a mismatch refuses before anything is
     // written, whether or not a selector is wired. Any reservation that names
     // a seat tool (agy or opencode) refuses a dispatch running another tool.
-    const toolRefusal =
-      reservationToolRefusal(heldReservation.seatTool, effectiveSeatTool, seatOverride) ??
-      agyOverrideRefusal(effectiveSeatTool, seatOverride);
-    if (toolRefusal !== null) {
-      return { outcome: 'refused', reason: toolRefusal };
+    if (
+      heldReservation.seatTool !== null &&
+      heldReservation.seatTool !== undefined &&
+      effectiveSeatTool !== heldReservation.seatTool
+    ) {
+      return {
+        outcome: 'refused',
+        reason: 'Frozen brief seat tool does not match the reservation seat tool',
+      };
+    }
+    const agyRefusal = agyOverrideRefusal(effectiveSeatTool, seatOverride);
+    if (agyRefusal !== null) {
+      return { outcome: 'refused', reason: agyRefusal };
     }
 
     const existingAttempt = await this.deps.attemptRepo.findAttemptById(request.attemptId);

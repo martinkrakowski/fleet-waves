@@ -349,6 +349,8 @@ describe('dispatch across tools', () => {
       ['opencode', { seatTool: 'agy' }, mismatch],
       ['agy', { seatTool: 'opencode' }, mismatch],
       [null, { seatTool: 'agy' }, mismatch],
+      // The mismatch answers before the selector is asked.
+      ['opencode', { seatTool: 'agy' }, mismatch, { selectRunner: () => ({ ok: false, reason: 'runner-not-available' }) }],
       ['agy', {}, 'Frozen brief seat tool does not match the reservation seat tool'],
       ['agy', { seatTool: 'agy' }, 'runner-not-available', { selectRunner: () => ({ ok: false, reason: 'runner-not-available' }) }],
     ];
