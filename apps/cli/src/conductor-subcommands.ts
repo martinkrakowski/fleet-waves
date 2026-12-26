@@ -17,6 +17,7 @@ import { refreshSeatPlanCommand } from './conductor-refresh-seat-plan.js';
 import { releaseDueCommand } from './conductor-release-due.js';
 import { reviewJobRunCommand } from './conductor-review-job.js';
 import { statusSummaryCommand } from './conductor-status-summary.js';
+import { releaseStartCommand, waitingStartsCommand } from './conductor-waiting-starts.js';
 import { watchCommand } from './conductor-watch.js';
 import type { CliIo } from './index.js';
 
@@ -135,6 +136,20 @@ the checkout first.`,
     run: (argv, io, runtime, options) => releaseDueCommand(argv, io, runtime, options),
   },
   {
+    name: 'release-start',
+    usage: [
+      'fleet-v2 conductor release-start --request <file> --tier <1|2> --notes <file> --repository-path <abs dir> [--batch-id <unit>]... [--hold <code>]',
+      'fleet-v2 conductor release-start --drop <workOrderId>',
+    ],
+    help: `conductor release-start records a unit whose brief passes admission as a waiting start,
+with a frozen copy of its brief request; it starts nothing. --drop drops a waiting start:
+a pending drop is settled by the pass, also while auto start is off, and a start already
+under way may still produce a run, which is then stopped as any run is. It prints one JSON
+document, exits 0 when recorded or dropped, 1 when refused and 2 on a usage error or without
+a durable state directory.`,
+    run: (argv, io, runtime, options) => releaseStartCommand(argv, io, runtime, options),
+  },
+  {
     name: 'review-job',
     usage: ['fleet-v2 conductor review-job run --job <abs dir> --request-id <id> --attempt <id> --head <sha> --kind <kind> --digest <sha256>'],
     help: `conductor review-job run is the body of one detached review job, started by the
@@ -157,6 +172,14 @@ prints one JSON document and exits 0, or 2 on a usage error. conductor status --
 unfinished runs themselves.`,
     claims: (argv) => argv.includes('--summary'),
     run: (argv, io, runtime, options) => statusSummaryCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'waiting-starts',
+    usage: ['fleet-v2 conductor waiting-starts'],
+    help: `conductor waiting-starts is read-only: it prints every waiting start record (ids, tier,
+status, codes and times) as one JSON document, exits 0, 1 when the store cannot be read and
+2 on a usage error or without a durable state directory.`,
+    run: (argv, io, _runtime, options) => waitingStartsCommand(argv, io, options),
   },
   {
     name: 'watch',

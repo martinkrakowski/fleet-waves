@@ -227,3 +227,61 @@ describe('AdmitBriefUseCase', () => {
     expect(save).not.toHaveBeenCalled();
   });
 });
+
+describe('AdmitBriefUseCase test references', () => {
+  const owning: AdmitBriefRequest = {
+    ...request,
+    dispatch: 'DEPENDS: none\n## Files\n- `packages/x/src/thing.ts`\n',
+    notes: 'TIER: 1\nOWNED: packages/x/src/thing.ts, packages/x/test/own.test.ts\nDEPENDS: none\n',
+  };
+  const withTests = (find: NonNullable<PinnedCommitReadPort['findReferencingTests']>) =>
+    setup({ commitRead: { ...commitRead(), findReferencingTests: find } });
+
+  it('warns about a referring test the brief does not own, without changing the verdict', async () => {
+    const find = vi.fn(async () => ({
+      status: 'read' as const,
+      paths: ['packages/x/test/own.test.ts', 'packages/x/test/old.test.ts'],
+    }));
+    const plain = await setup().useCase.execute(owning);
+    const { useCase, store } = withTests(find);
+    const result = await useCase.execute(owning);
+    expect(result).toEqual({ ...plain, warnings: ['test-not-listed: packages/x/test/old.test.ts'] });
+    expect(find).toHaveBeenCalledWith({
+      repositoryPath: '/repo',
+      commit: BASE,
+      modules: [{ name: 'thing', stem: 'thing', root: 'packages/x', folder: 'packages/x/src' }],
+    });
+    expect(await recordsOf(store)).toEqual([expect.not.objectContaining({ warnings: expect.anything() })]);
+    expect(await useCase.execute(owning)).toEqual(result);
+  });
+
+  it('says the search could not be read', async () => {
+    const { useCase } = withTests(async () => {
+      throw new Error('git failed');
+    });
+    expect((await useCase.execute(owning)).warnings).toEqual(['test-reference-check-unreadable']);
+  });
+
+  it('adds no warning when every referring test is owned', async () => {
+    const find = vi.fn(async () => ({ status: 'read' as const, paths: ['packages/x/test/own.test.ts'] }));
+    const { useCase } = withTests(find);
+    expect(await useCase.execute(owning)).not.toHaveProperty('warnings');
+    expect(find).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not search when the pinned commit answers for no path', async () => {
+    const find = vi.fn(async () => ({ status: 'unreadable' as const }));
+    const { useCase } = setup({
+      commitRead: {
+        ...commitRead(),
+        readText: async () => ({ status: 'unreadable' }),
+        readKind: async () => 'unreadable',
+        findReferencingTests: find,
+      },
+    });
+    const result = await useCase.execute(owning);
+    expect(result).toMatchObject({ outcome: 'unknown', verdict: 'unknown' });
+    expect(result).not.toHaveProperty('warnings');
+    expect(find).not.toHaveBeenCalled();
+  });
+});
