@@ -54,6 +54,7 @@ import { inexpressibleFixSeatIdsOf } from './run-assignment.js';
 import { reviewFactsOf } from './review-fix.js';
 import { acceptanceFactsOf } from './merge.js';
 import { premergeCarryFactsOf } from './carry.js';
+import { unownedSlowRerunOf } from './outside-owned.js';
 
 /** The manifest verdict of a collected attempt: the port's outcome, `missing` when absent or unreadable. */
 export async function manifestVerdictOf(
@@ -460,6 +461,11 @@ export async function gatherFacts(ctx: AdvanceStepContext,
   const gateLatestRound = laneRunGateLatestRound(entries, record.runId, head12);
   const gateFailed = laneRunGateFailed(entries, record.runId, head12);
   const fixRoundGateDriven = laneRunFixRoundGateDriven(entries, record.runId);
+  // A round handed only unowned slow-gate failures is re-gated too: the slow gate then runs once more.
+  const reGateDriven = fixRoundGateDriven || (
+    state === 'collecting' && attempt?.collection?.headUnchanged === true &&
+    (await unownedSlowRerunOf(ctx, record, entries, latest)) !== null
+  );
   // The worktree read is made exactly once, only for a collecting fix round the
   // gate drove at an unchanged head that has not already been re-gated this
   // round, and only when the attempt has collected artifacts to gate.
@@ -468,7 +474,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     attempt !== null &&
     attempt.round >= 1 &&
     attempt.collection?.headUnchanged === true &&
-    fixRoundGateDriven &&
+    reGateDriven &&
     (gateLatestRound === null || gateLatestRound < attempt.round) &&
     latest !== null &&
     latest.artifacts !== null;
@@ -512,7 +518,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     gateUnknown: laneRunGateUnknown(entries, record.runId, head12),
     gateLatestRound,
     gateFailed,
-    fixRoundGateDriven,
+    fixRoundGateDriven: reGateDriven,
     worktreeCleanForReGate,
     worktreePhantom: worktreePhantomOf(ctx, request),
     briefCheck: review.briefCheck,
