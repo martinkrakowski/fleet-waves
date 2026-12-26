@@ -39,6 +39,15 @@ describe('listClonesOnce', () => {
     expect(listClonesOnce({ agy: CLONE }, homeOf)).toEqual({ listed: [], unmatched: ['agy'] });
   });
 
+  it.each([
+    ['is itself homed', { a: 'b', b: 'c' }],
+    ['names itself', { a: 'a' }],
+    ['names each other', { a: 'b', b: 'a' }],
+  ])('reports rather than drops an entry whose named host %s', (_what, homes: Record<string, string>) => {
+    const listing = listClonesOnce({ a: CLONE, b: CLONE, c: CLONE }, (name) => homes[name]);
+    expect(listing.unmatched).toContain('a');
+  });
+
   it('lists every entry when no host is homed', () => {
     const clones = { lane: CLONE, 'agy-own': CLONE };
     expect(listClonesOnce(clones, homeOf)).toEqual({ listed: Object.entries(clones), unmatched: [] });

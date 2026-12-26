@@ -91,6 +91,14 @@ export class BundleArchiveRefsUseCase implements BundleArchiveRefsPort {
       projects.push(outcome);
       await this.record(outcome, request.nowIso);
     }
+    for (const { projectId, reason } of request.unlisted ?? []) {
+      if (request.excludeProjects?.includes(projectId) === true) {
+        continue;
+      }
+      const failed: BundleArchiveProjectOutcome = { projectId, status: 'failed', step: 'clone-listing', reason: reasonCode(reason) };
+      projects.push(failed);
+      await this.record(failed, request.nowIso);
+    }
     return { outcome: 'completed', projects };
   }
 

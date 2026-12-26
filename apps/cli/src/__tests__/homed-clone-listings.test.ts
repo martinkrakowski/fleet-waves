@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 
 import { parseInstallation, type FleetInstallation } from '@fleet/installation';
 import type { BundleArchiveRefsRequest, InventoryRelaunchRequest } from '@fleet/work-execution';
@@ -97,17 +97,20 @@ describe('relaunch inventory with a homed host', () => {
 });
 
 describe('archive bundle with a homed host', () => {
-  async function run(clones: Record<string, unknown>, excludeProjects: string[] = []) {
-    const bundle = vi.fn(async (request: BundleArchiveRefsRequest) => ({
-      outcome: 'completed' as const,
-      projects: request.projects.map((p) => ({ projectId: p.projectId, status: 'nothing-to-bundle' as const })),
-    }));
-    const runtime = fakeRuntime(clones, { conductor: { bundleArchiveRefs: { bundleArchiveRefs: bundle } } });
-    return runArchiveBundle({
+  /** The request the run hands the use case, which journals what it lists as unlisted. */
+  async function run(clones: Record<string, unknown>): Promise<BundleArchiveRefsRequest> {
+    let captured: BundleArchiveRefsRequest | undefined;
+    const bundleArchiveRefs = async (request: BundleArchiveRefsRequest) => {
+      captured = request;
+      return { outcome: 'completed' as const, projects: [] };
+    };
+    const runtime = fakeRuntime(clones, { conductor: { bundleArchiveRefs: { bundleArchiveRefs } } });
+    await runArchiveBundle({
       runtime,
-      archive: { destination: '/d', retentionDays: 30, excludeProjects },
+      archive: { destination: '/d', retentionDays: 30, excludeProjects: [] },
       nowIso: '2026-12-10T08:00:00.000Z',
     });
+    return captured as BundleArchiveRefsRequest;
   }
 
   it('bundles an equal entry once and keeps the one-clone project name', async () => {
@@ -115,14 +118,11 @@ describe('archive bundle with a homed host', () => {
     expect(projects?.map((p) => [p.projectId, p.recordedHost.hostName])).toEqual([['proj-1', 'lane']]);
   });
 
-  it('reports a homed entry that matches nothing as failed', async () => {
-    const failed = { projectId: 'proj-1-agy', status: 'failed', step: 'clone-listing', reason: 'homed-clone-mismatch' };
-    expect(await run({ lane: HOME, agy: OTHER })).toEqual({
-      outcome: 'completed',
-      projects: [{ projectId: 'proj-1', status: 'nothing-to-bundle' }, failed],
-    });
-    expect(await run({ agy: HOME })).toEqual({ outcome: 'completed', projects: [failed] });
-    expect(await run({ agy: HOME }, ['proj-1'])).toEqual({ outcome: 'completed', projects: [] });
+  it('hands a homed entry that matches nothing to the use case as unlisted', async () => {
+    const unlisted = [{ projectId: 'proj-1', reason: 'homed-clone-mismatch' }];
+    expect((await run({ lane: HOME, agy: OTHER })).unlisted).toEqual(unlisted);
+    expect((await run({ agy: HOME })).unlisted).toEqual(unlisted);
+    expect((await run({ lane: HOME, agy: HOME })).unlisted).toEqual([]);
   });
 });
 

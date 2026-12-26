@@ -1816,6 +1816,11 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     workspace,
     runnerForAttempt,
     computeDigest: sha256HexDigest,
+    worktreeHostOf: (name) =>
+      worktreeHostNameOf(
+        options?.installation?.schemaVersion === 2 ? options.installation.hosts : undefined,
+        name,
+      ),
   });
 
   const { telemetry } = composeTelemetry({

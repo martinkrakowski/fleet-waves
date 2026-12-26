@@ -38,7 +38,9 @@ export function listClonesOnce<T extends { readonly path: unknown; readonly work
       listed.push([hostName, clone]);
       continue;
     }
-    const held = Object.hasOwn(clones, home) ? clones[home] : undefined;
+    // The named host must itself be listed here, or this entry would be read nowhere.
+    const homeListed = home !== hostName && Object.hasOwn(clones, home) && worktreeHostOf(home) === undefined;
+    const held = homeListed ? clones[home] : undefined;
     if (held === undefined || held.path !== clone.path || held.worktreeRoot !== clone.worktreeRoot) {
       unmatched.push(hostName);
     }

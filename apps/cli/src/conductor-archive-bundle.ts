@@ -50,7 +50,7 @@ export function cloneHostBlock(runtime: FleetCliRuntime, hostName: string): Atte
  */
 async function archiveBundleListing(
   runtime: FleetCliRuntime,
-): Promise<{ readonly projects: readonly BundleArchiveProject[]; readonly unmatched: readonly { readonly projectId: string; readonly hostName: string }[] } | null> {
+): Promise<{ readonly projects: readonly BundleArchiveProject[]; readonly unmatched: readonly { readonly projectId: string }[] } | null> {
   const listed = await runtime.coordination.listProjectProfiles.listProjectProfiles({ status: 'active' });
   if (listed.outcome !== 'listed') {
     return null;
@@ -58,10 +58,10 @@ async function archiveBundleListing(
   const installation = runtime.installation;
   const installed = installation?.schemaVersion === 2 ? installation.hosts : undefined;
   const projects: BundleArchiveProject[] = [];
-  const unmatched: { projectId: string; hostName: string }[] = [];
+  const unmatched: { projectId: string }[] = [];
   for (const profile of listed.profiles) {
     const listing = listClonesOnce(profile.clones, (name) => worktreeHostNameOf(installed, name));
-    unmatched.push(...listing.unmatched.map((hostName) => ({ projectId: profile.projectId, hostName })));
+    unmatched.push(...listing.unmatched.map(() => ({ projectId: profile.projectId })));
     const hosts = [...listing.listed].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     for (const [hostName, clone] of hosts) {
       if (typeof clone.path !== 'string' || clone.path === '') {
@@ -98,26 +98,15 @@ export async function runArchiveBundle(input: ArchiveBundleRunInput): Promise<Bu
     if (listing === null) {
       return { outcome: 'unknown' };
     }
-    const result = await input.runtime.conductor.bundleArchiveRefs.bundleArchiveRefs({
+    return await input.runtime.conductor.bundleArchiveRefs.bundleArchiveRefs({
       projects: listing.projects,
+      unlisted: listing.unmatched.map(({ projectId }) => ({ projectId, reason: 'homed-clone-mismatch' })),
       destination: input.archive.destination,
       retentionDays: input.archive.retentionDays,
       excludeProjects: input.archive.excludeProjects,
       nowIso: input.nowIso,
       ...(input.deadlineAtMs !== undefined ? { deadlineAtMs: input.deadlineAtMs } : {}),
     });
-    if (result.outcome !== 'completed') {
-      return result;
-    }
-    const failed = listing.unmatched
-      .filter(({ projectId }) => !input.archive.excludeProjects.includes(projectId))
-      .map(({ projectId, hostName }) => ({
-        projectId: `${projectId}-${hostName}`,
-        status: 'failed' as const,
-        step: 'clone-listing',
-        reason: 'homed-clone-mismatch',
-      }));
-    return { outcome: 'completed', projects: [...result.projects, ...failed] };
   } catch {
     return { outcome: 'unknown' };
   }

@@ -747,6 +747,8 @@ export function composeConductor(input: ComposeConductorInput) {
     // KW4b': the zombie reaper pass. The merged-worktree removal is opt-in
     // behind `policy.conductor.reaper.repairs['merged-worktree']` (D-R6).
     reapZombies: new ReapZombiesUseCase({
+      worktreeHostOf: (hostName) =>
+        worktreeHostNameOf(installation?.schemaVersion === 2 ? installation.hosts : undefined, hostName),
       attemptRepo: attemptRepository,
       executionJournal,
       runJournal: laneRunJournal,
