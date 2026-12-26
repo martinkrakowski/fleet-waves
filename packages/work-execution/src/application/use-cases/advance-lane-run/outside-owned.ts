@@ -44,12 +44,11 @@ interface AttemptFailure {
 }
 
 /**
- * Whether a failing file is known to be repo-relative: under a workspace directory, or under the same top-level
- * directory as an owned path. A path read from output that named no workspace is neither, and counts as unknown.
+ * Whether a failing file is known to be repo-relative: under a workspace directory. Any other path, such as
+ * `src/x.test.ts`, may be relative to a package as much as to the repository, so it counts as unknown.
  */
-function isPlacedPath(file: string, owned: readonly string[]): boolean {
-  const top = file.split('/')[0];
-  return /^(?:apps|packages)\/[^/]+\//.test(file) || owned.some((path) => path.split('/')[0] === top);
+function isPlacedPath(file: string): boolean {
+  return /^(?:apps|packages)\/[^/]+\//.test(file);
 }
 
 async function failureOf(ctx: AdvanceStepContext, attempt: AttemptRecord, owned: readonly string[]): Promise<AttemptFailure> {
@@ -68,7 +67,7 @@ async function failureOf(ctx: AdvanceStepContext, attempt: AttemptRecord, owned:
       predicate.failingFilesTruncated !== true &&
       predicate.failingFiles !== undefined &&
       predicate.failingFiles.every(
-        (file) => isRenderableHandoverPath(file) && isPlacedPath(file, owned) && !isOwnedPath(file, owned),
+        (file) => isRenderableHandoverPath(file) && isPlacedPath(file) && !isOwnedPath(file, owned),
       ),
   );
   const tails: string[] = [];
