@@ -551,9 +551,10 @@ describe('conductor premerge attest and its own pending premerge status', () => 
     ['gate is missing', { checks: [pass('build'), PENDING_PREMERGE] }],
     ['gate is missing and every listed check passed', { checks: [pass('build')] }],
     ['gate was skipped', { checks: [{ name: 'gate', bucket: 'skipping' }, PENDING_PREMERGE] }],
+    ['gate was skipped and nothing is pending', { checks: [{ name: 'gate', bucket: 'skipping' }, pass('build')] }],
     ['premerge is the only check', { checks: [PENDING_PREMERGE] }],
     ['premerge failed', { checks: [pass('gate'), { name: 'premerge', bucket: 'fail' }] }],
-    ['premerge is a check run', { checks: [pass('gate'), PENDING_PREMERGE], premergeCheckRuns: 1, statuses: [] }],
+    ['premerge is a check run', { checks: [pass('gate'), PENDING_PREMERGE], premergeCheckRuns: 1 }],
     ['a check run shares the name', { checks: [pass('gate'), pass('premerge'), PENDING_PREMERGE], premergeCheckRuns: 1 }],
     [
       'someone else posted the pending status',

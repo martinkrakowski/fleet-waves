@@ -219,15 +219,57 @@ function ciStateFromBuckets(parsed: unknown, required: RequiredContexts): CiClas
   return classification(tally.pending ? 'pending' : 'pass', tally.nonRequired, required.status);
 }
 
-/** A rule that names what it must: at least one check, and a usable status to ignore when it has one. */
-function validAttestationRule(rule: AttestationCiRule): boolean {
-  const names = validateRequiredContexts(rule.mustPass);
-  const ignore = rule.ignorePendingStatus;
-  return (
-    names.status === 'known' &&
-    (ignore === undefined ||
-      (validContextName(ignore.context, names.contexts) && typeof ignore.posterLogin === 'string' && ignore.posterLogin !== ''))
-  );
+/** The value of one own data property of a plain object; anything else (an accessor included) is not ok. */
+function plainField(source: unknown, key: string): { readonly ok: boolean; readonly value?: unknown } {
+  if (source === null || typeof source !== 'object' || Array.isArray(source) || types.isProxy(source)) {
+    return { ok: false };
+  }
+  const read = readOwnDataProperty(source, key);
+  if (read.kind === 'accessor') {
+    return { ok: false };
+  }
+  return { ok: true, value: read.kind === 'data' ? read.value : undefined };
+}
+
+/** A validated copy of the status to ignore; null for anything unusable. */
+function readIgnoredStatus(
+  raw: unknown,
+  mustPass: ReadonlySet<string>,
+): NonNullable<AttestationCiRule['ignorePendingStatus']> | null {
+  const context = plainField(raw, 'context').value;
+  const posterLogin = plainField(raw, 'posterLogin').value;
+  return validContextName(context, mustPass) && typeof posterLogin === 'string' && posterLogin !== ''
+    ? { context, posterLogin }
+    : null;
+}
+
+/**
+ * The request's attestation rule, read once into a plain copy: undefined when the request has none, null
+ * when it has one that cannot be read or is malformed. Never throws and never runs a getter.
+ */
+function readAttestationRule(request: unknown): AttestationCiRule | null | undefined {
+  try {
+    const field = plainField(request, 'attestation');
+    if (!field.ok) {
+      return null;
+    }
+    if (field.value === undefined) {
+      return undefined;
+    }
+    const names = validateRequiredContexts(plainField(field.value, 'mustPass').value);
+    const ignored = plainField(field.value, 'ignorePendingStatus');
+    if (names.status !== 'known' || !ignored.ok) {
+      return null;
+    }
+    const mustPass = [...names.contexts];
+    if (ignored.value === undefined) {
+      return { mustPass };
+    }
+    const ignorePendingStatus = readIgnoredStatus(ignored.value, names.contexts);
+    return ignorePendingStatus === null ? null : { mustPass, ignorePendingStatus };
+  } catch {
+    return null;
+  }
 }
 
 /** A green or running answer is `unknown` unless every `mustPass` check is listed and passed. */
@@ -334,12 +376,12 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
     commitPath: string,
     parsed: unknown,
     required: RequiredContexts,
-    rule: AttestationCiRule | undefined,
+    rule: AttestationCiRule | null | undefined,
   ): Promise<CiClassification> {
     if (rule === undefined) {
       return ciStateFromBuckets(parsed, required);
     }
-    if (!validAttestationRule(rule)) {
+    if (rule === null) {
       return { ciState: 'unknown' };
     }
     const counted = await this.withoutOwnPendingStatus(runGh, commitPath, parsed, rule.ignorePendingStatus);
@@ -381,6 +423,7 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
    */
   async readForgeCheckStatus(request: ReadForgeCheckStatusRequest): Promise<ForgeCheckStatus> {
     const candidateHeadSha = request.candidateHeadSha;
+    const attestation = readAttestationRule(request);
     let requiredContexts: RequiredContexts;
     try {
       const read = readOwnDataProperty(request, 'requiredContexts');
@@ -450,7 +493,7 @@ export class ForgeEvidenceAdapter implements ForgeEvidencePort {
       ]);
       const classified: CiClassification =
         checks.exitCode === 0 || checks.exitCode === 8
-          ? await this.classifyChecks(runGh, `repos/${owner}/${repo}/commits/${candidateHeadSha}`, parseJson(checks.stdout), requiredContexts, request.attestation)
+          ? await this.classifyChecks(runGh, `repos/${owner}/${repo}/commits/${candidateHeadSha}`, parseJson(checks.stdout), requiredContexts, attestation)
           : { ciState: 'unknown' };
       const { ciState } = classified;
 

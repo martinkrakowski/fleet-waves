@@ -154,7 +154,6 @@ export class InspectHeadCiStateUseCase implements InspectHeadCiStatePort {
       attestation = request === null || typeof request !== 'object' ? attestation : safeRead(request, 'attestation', this.deps?.readOwnData);
     } catch {
       candidateHeadSha = undefined;
-      attestation = { kind: 'accessor' };
     }
     if (typeof candidateHeadSha !== 'string' || !HEAD_SHA_PATTERN.test(candidateHeadSha)) {
       return unknownResult(typeof candidateHeadSha === 'string' ? candidateHeadSha : '', 'invalid-head');
