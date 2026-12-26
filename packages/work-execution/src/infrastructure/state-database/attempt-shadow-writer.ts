@@ -38,8 +38,47 @@ interface KeptHandle {
   readonly handle: StateDatabase;
 }
 
-/** One handle per database path, kept for as long as the path names the same file. */
+/** The most database handles kept open at once. */
+export const SHADOW_HANDLE_CACHE_LIMIT = 8;
+
+/**
+ * One handle per database path, kept while the path names the same file, the last
+ * write through it did not throw and it is among the most recently used. The
+ * map's order is that of use, oldest first.
+ */
 const HANDLES = new Map<string, KeptHandle>();
+
+/** A handle that fails to close is dropped; it must not change the result of a write. */
+function closeSafely(handle: StateDatabase | undefined): void {
+  try {
+    handle?.close();
+  } catch {
+    // Nothing is left to do with it.
+  }
+}
+
+function dropHandle(filePath: string): void {
+  const kept = HANDLES.get(filePath);
+  HANDLES.delete(filePath);
+  closeSafely(kept?.handle);
+}
+
+function keepHandle(filePath: string, kept: KeptHandle): void {
+  while (HANDLES.size >= SHADOW_HANDLE_CACHE_LIMIT) {
+    const oldest = HANDLES.keys().next().value;
+    if (oldest === undefined) break;
+    dropHandle(oldest);
+  }
+  HANDLES.set(filePath, kept);
+}
+
+export function shadowHandleCacheSize(): number {
+  return HANDLES.size;
+}
+
+export function clearShadowHandles(): void {
+  for (const filePath of [...HANDLES.keys()]) dropHandle(filePath);
+}
 
 /** The database file's status without following a link, or `undefined` when there is none. */
 function statusOf(filePath: string): Stats | undefined {
@@ -69,11 +108,14 @@ function openWithSchema(filePath: string): StateDatabase | null {
 function handleFor(filePath: string, status: Stats): StateDatabase | null {
   const identity = `${status.dev}:${status.ino}`;
   const kept = HANDLES.get(filePath);
-  if (kept?.identity === identity) return kept.handle;
-  HANDLES.delete(filePath);
-  kept?.handle.close();
+  if (kept?.identity === identity) {
+    HANDLES.delete(filePath);
+    HANDLES.set(filePath, kept);
+    return kept.handle;
+  }
+  dropHandle(filePath);
   const handle = openWithSchema(filePath);
-  if (handle !== null) HANDLES.set(filePath, { identity, handle });
+  if (handle !== null) keepHandle(filePath, { identity, handle });
   return handle;
 }
 
@@ -92,7 +134,14 @@ function writeRow(filePath: string, record: AttemptRecord): AttemptShadowResult 
   // An empty file holds no row, and opening it would write to it.
   if (status === undefined || (status.isFile() && status.size === 0)) return INACTIVE;
   const handle = handleFor(filePath, status);
-  return handle === null ? INACTIVE : writeWhileShadow(handle, record);
+  if (handle === null) return INACTIVE;
+  try {
+    return writeWhileShadow(handle, record);
+  } catch (error) {
+    // A handle that failed a write is not reused.
+    dropHandle(filePath);
+    throw error;
+  }
 }
 
 /** The code of a named refusal; never a message, which could carry SQL or a path. */
