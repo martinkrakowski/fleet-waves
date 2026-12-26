@@ -1,8 +1,9 @@
 /**
  * WaitingStartStoreAdapter implements WaitingStartStorePort in the state
  * directory: the records in `waiting-starts.json` and one payload per record in
- * `waiting-starts/<workOrderId>.request.json`. Every write runs under one file
- * lock and is atomic; reads are bounded before parsing. A list that cannot be
+ * `waiting-starts/<workOrderId>.<payload sha256>.request.json`, so a payload
+ * file never takes different bytes. Every write runs under one file lock and is
+ * atomic; reads are bounded before parsing. A list that cannot be
  * read is `unreadable`: it is never quarantined, emptied or overwritten.
  */
 import { createHash } from 'node:crypto';
@@ -33,6 +34,9 @@ const PAYLOAD_DIR = 'waiting-starts';
 const MAX_RECORDS = 500;
 const MAX_PAYLOAD_BYTES = 384 * 1024;
 const MAX_TEXT_LENGTH = 256;
+const MAX_PAYLOAD_READS = 3;
+/** The names `payloadName` makes; nothing else in the payload folder is ever deleted. */
+const PAYLOAD_NAME = /^[A-Za-z0-9._-]{1,128}\.[0-9a-f]{64}\.request\.json$/;
 
 const WORK_ORDER_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const ATTEMPT_ID = /^attempt-[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
@@ -109,12 +113,15 @@ const sha256 = (bytes: Buffer): string => createHash('sha256').update(bytes).dig
 
 type Records = readonly WaitingStartRecord[];
 
+/** Only called with a checked record, so both parts are safe in a file name. */
+const payloadName = (record: WaitingStartRecord): string =>
+  `${record.workOrderId}.${record.payloadSha256}.request.json`;
+
 /** What one locked change answers, and what it writes: nothing unless `next` is set. */
 interface Change<T> {
   readonly result: T;
   readonly next?: Records;
-  readonly payload?: { readonly workOrderId: string; readonly bytes: Buffer };
-  readonly removePayload?: string;
+  readonly payload?: { readonly record: WaitingStartRecord; readonly bytes: Buffer };
 }
 
 /** The index of the settled dropped record released first, or -1. */
@@ -135,16 +142,12 @@ function oldestSettledDrop(records: Records): number {
 function addRecord(records: Records, record: WaitingStartRecord, bytes: Buffer): Change<WaitingStartReleaseResult> {
   const write = {
     result: { outcome: 'released', record } as const,
-    payload: { workOrderId: record.workOrderId, bytes },
+    payload: { record, bytes },
   };
   if (records.length < MAX_RECORDS) return { ...write, next: [...records, record] };
   const pruned = oldestSettledDrop(records);
   if (pruned < 0) return { result: { outcome: 'store-full' } };
-  return {
-    ...write,
-    next: [...records.filter((_, index) => index !== pruned), record],
-    removePayload: records[pruned].workOrderId,
-  };
+  return { ...write, next: [...records.filter((_, index) => index !== pruned), record] };
 }
 
 /** A release over a waiting record: the stored ids always stay. */
@@ -153,7 +156,11 @@ function waitingReleaseChange(
   current: WaitingStartRecord,
   record: WaitingStartRecord,
 ): Change<WaitingStartReleaseResult> {
-  if (current.payloadSha256 !== record.payloadSha256 || current.tier !== record.tier) {
+  const differs =
+    current.projectId !== record.projectId ||
+    current.payloadSha256 !== record.payloadSha256 ||
+    current.tier !== record.tier;
+  if (differs) {
     return { result: { outcome: 'conflict' } };
   }
   if (current.holdCode === record.holdCode) return { result: { outcome: 'unchanged', record: current } };
@@ -173,7 +180,7 @@ function releaseChange(records: Records, record: WaitingStartRecord, bytes: Buff
   return {
     result: { outcome: 'replaced', record },
     next: records.map((candidate) => (candidate === current ? record : candidate)),
-    payload: { workOrderId: record.workOrderId, bytes },
+    payload: { record, bytes },
   };
 }
 
@@ -232,12 +239,21 @@ export class WaitingStartStoreAdapter implements WaitingStartStorePort {
   }
 
   async readPayload(workOrderId: string): Promise<WaitingStartPayloadResult> {
+    // No lock: a release or removal may delete the file between the two reads, so a missing one is looked up again.
+    let result = await this.readPayloadOnce(workOrderId);
+    for (let reads = 1; reads < MAX_PAYLOAD_READS && result.outcome === 'payload-missing'; reads += 1) {
+      result = await this.readPayloadOnce(workOrderId);
+    }
+    return result;
+  }
+
+  private async readPayloadOnce(workOrderId: string): Promise<WaitingStartPayloadResult> {
     const records = await this.readRecords();
     if (records === null) return { outcome: 'unreadable' };
     const record = records.find((candidate) => candidate.workOrderId === workOrderId);
     if (record === undefined) return { outcome: 'not-found' };
     try {
-      const read = await readBoundedStoreBytes(this.payloadPath(record.workOrderId), MAX_PAYLOAD_BYTES);
+      const read = await readBoundedStoreBytes(this.payloadPath(record), MAX_PAYLOAD_BYTES);
       if (read.status === 'missing') return { outcome: 'payload-missing' };
       if (read.status === 'too-large') return { outcome: 'payload-too-large' };
       if (read.status !== 'ok') return { outcome: 'unreadable' };
@@ -289,7 +305,7 @@ export class WaitingStartStoreAdapter implements WaitingStartStorePort {
       if (current.runId !== runId) return { result: { outcome: 'run-mismatch' } };
       const next = records.filter((record) => record !== current);
       const result = { outcome: 'removed', status: current.status, reason: current.lastCode } as const;
-      return { result, next, removePayload: workOrderId };
+      return { result, next };
     });
   }
 
@@ -310,9 +326,21 @@ export class WaitingStartStoreAdapter implements WaitingStartStorePort {
     return this.change((records) => updateChange(records, workOrderId, runId, update));
   }
 
-  /** Only called with an id that passed `isWorkOrderId`: it comes from a checked record. */
-  private payloadPath(workOrderId: string): string {
-    return path.join(this.payloadDir, `${workOrderId}.request.json`);
+  private payloadPath(record: WaitingStartRecord): string {
+    return path.join(this.payloadDir, payloadName(record));
+  }
+
+  /**
+   * Deletes the payload files no record refers to. Best effort, never throwing:
+   * the list is already committed, and what stays is retried at the next write.
+   */
+  private async sweepPayloads(records: Records): Promise<void> {
+    const kept = new Set(records.map(payloadName));
+    const entries = await fs.readdir(this.payloadDir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isFile() || !PAYLOAD_NAME.test(entry.name) || kept.has(entry.name)) continue;
+      await fs.rm(path.join(this.payloadDir, entry.name), { force: true }).catch(() => undefined);
+    }
   }
 
   /** The records of the list; `null` when it cannot be read. Never writes. */
@@ -332,7 +360,7 @@ export class WaitingStartStoreAdapter implements WaitingStartStorePort {
 
   /**
    * One change under the lock. A new payload is written before the list names it,
-   * and a removed one is deleted after the list no longer does.
+   * and files the list no longer names are deleted only after it is written.
    */
   private async change<T>(
     apply: (records: Records) => Change<T>,
@@ -343,11 +371,11 @@ export class WaitingStartStoreAdapter implements WaitingStartStorePort {
         if (records === null) return { outcome: 'unreadable' } as const;
         const change = apply(records);
         if (change.payload !== undefined) {
-          await writeBytesAtomically(this.payloadPath(change.payload.workOrderId), change.payload.bytes);
+          await writeBytesAtomically(this.payloadPath(change.payload.record), change.payload.bytes);
         }
-        if (change.next !== undefined) await writeJsonAtomically(this.listPath, change.next);
-        if (change.removePayload !== undefined) {
-          await fs.rm(this.payloadPath(change.removePayload), { force: true });
+        if (change.next !== undefined) {
+          await writeJsonAtomically(this.listPath, change.next);
+          await this.sweepPayloads(change.next);
         }
         return change.result;
       });

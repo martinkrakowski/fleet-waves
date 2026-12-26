@@ -2,10 +2,35 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { WaitingStartRecord } from '../../application/ports/out/WaitingStartStorePort.out-port.js';
+import type * as FileStore from './file-store.js';
 import { WaitingStartStoreAdapter } from './WaitingStartStoreAdapter.adapter.js';
+
+/** Steps a test runs inside the store's own file calls; each is off unless set. */
+const hooks = vi.hoisted(() => ({
+  beforeListWrite: undefined as (() => Promise<void>) | undefined,
+  afterNextRead: undefined as (() => Promise<void>) | undefined,
+}));
+
+vi.mock('./file-store.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof FileStore>();
+  return {
+    ...actual,
+    writeJsonAtomically: async (filePath: string, data: unknown) => {
+      await hooks.beforeListWrite?.();
+      await actual.writeJsonAtomically(filePath, data);
+    },
+    readBoundedStoreBytes: async (filePath: string, maxBytes?: number) => {
+      const read = await actual.readBoundedStoreBytes(filePath, maxBytes);
+      const step = hooks.afterNextRead;
+      hooks.afterNextRead = undefined;
+      await step?.();
+      return read;
+    },
+  };
+});
 
 const T0 = '2026-12-01T00:00:00.000Z';
 const T1 = '2026-12-02T00:00:00.000Z';
@@ -48,11 +73,17 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  hooks.beforeListWrite = undefined;
+  hooks.afterNextRead = undefined;
+  vi.restoreAllMocks();
   await fs.rm(stateDir, { recursive: true, force: true });
 });
 
 const listFile = (): string => path.join(stateDir, 'waiting-starts.json');
-const payloadFile = (id: string): string => path.join(stateDir, 'waiting-starts', `${id}.request.json`);
+const payloadName = (id: string, text: string = PAYLOAD): string => `${id}.${sha(text)}.request.json`;
+const payloadFile = (id: string, text: string = PAYLOAD): string =>
+  path.join(stateDir, 'waiting-starts', payloadName(id, text));
+const payloadNames = async (): Promise<string[]> => (await fs.readdir(path.join(stateDir, 'waiting-starts'))).sort();
 
 async function snapshot(): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
@@ -126,7 +157,8 @@ describe('WaitingStartStoreAdapter', () => {
     expect(await store.release(record, next)).toEqual({ outcome: 'replaced', record });
 
     expect(await recordsOnDisk()).toEqual([record]);
-    expect(await fs.readFile(payloadFile('wo-1'), 'utf8')).toBe(next);
+    expect(await fs.readFile(payloadFile('wo-1', next), 'utf8')).toBe(next);
+    expect(await payloadNames()).toEqual([payloadName('wo-1', next)]);
   });
 
   it('settles a drop at once when no start was called', async () => {
@@ -227,7 +259,10 @@ describe('WaitingStartStoreAdapter', () => {
 
     expect(await store.remove('wo-1', RUN)).toEqual({ outcome: 'removed', status: 'waiting', reason: null });
 
-    expect(Object.keys(await snapshot()).sort()).toEqual(['waiting-starts.json', 'waiting-starts/wo-2.request.json']);
+    expect(Object.keys(await snapshot()).sort()).toEqual([
+      'waiting-starts.json',
+      `waiting-starts/${payloadName('wo-2')}`,
+    ]);
     expect(await recordsOnDisk()).toEqual([makeRecord(2)]);
   });
 
@@ -311,8 +346,10 @@ describe('WaitingStartStoreAdapter', () => {
       '{"0":{},"length":1}',
       JSON.stringify([missing]),
       JSON.stringify([{ ...one, tier: '2' }]),
-      JSON.stringify([{ ...one, constructor: 1 }]),
-      `[${JSON.stringify(one).slice(0, -1)},"__proto__":{}}]`,
+      // A reserved key in place of a field, so the key count is right.
+      JSON.stringify([{ ...without(one, 'noticedAtIso'), constructor: null }]),
+      JSON.stringify([{ ...without(one, 'noticedAtIso'), prototype: null }]),
+      `[${JSON.stringify(without(one, 'noticedAtIso')).slice(0, -1)},"__proto__":null}]`,
       JSON.stringify([one, one]),
       JSON.stringify(Array.from({ length: 501 }, (_, i) => makeRecord(i))),
       `[]${' '.repeat(8 * 1024 * 1024)}`,
@@ -391,6 +428,95 @@ describe('WaitingStartStoreAdapter', () => {
     expect(await store.note('wo-1', RUN, 'x'.repeat(257), T0)).toEqual(invalid);
     expect(await store.drop('wo-1', RUN, '', T0)).toEqual(invalid);
     expect(await store.markStartCalled('wo-1', RUN, 5 as unknown as string)).toEqual(invalid);
+    expect(await snapshot()).toEqual(before);
+  });
+
+  const nextPayload = JSON.stringify({ workOrderId: 'wo-1', note: 'second' });
+  const nextRecord = makeRecord(1, { runId: `run-${ulid(7)}`, payloadSha256: sha(nextPayload) });
+
+  /** A settled drop of `wo-1`: the next release of the order replaces it. */
+  async function releaseAndDrop(): Promise<void> {
+    await store.release(makeRecord(1), PAYLOAD);
+    await store.drop('wo-1', RUN, 'stopped', T0);
+  }
+
+  it('writes the payload before the list names it', async () => {
+    let seen: string | undefined;
+    hooks.beforeListWrite = async () => {
+      seen = await fs.readFile(payloadFile('wo-1'), 'utf8');
+    };
+
+    expect((await store.release(makeRecord(1), PAYLOAD)).outcome).toBe('released');
+
+    expect(seen).toBe(PAYLOAD);
+  });
+
+  it('keeps the old record readable when the list write of a replacement fails', async () => {
+    await releaseAndDrop();
+    const list = await fs.readFile(listFile(), 'utf8');
+    hooks.beforeListWrite = async () => {
+      throw new Error('injected');
+    };
+
+    expect(await store.release(nextRecord, nextPayload)).toEqual({ outcome: 'unavailable' });
+
+    expect(await fs.readFile(listFile(), 'utf8')).toBe(list);
+    expect(await store.readPayload('wo-1')).toEqual({ outcome: 'ok', payload: JSON.parse(PAYLOAD) });
+  });
+
+  it('answers success when an old payload cannot be deleted, and deletes it at a later write', async () => {
+    await releaseAndDrop();
+    const rm = vi.spyOn(fs, 'rm').mockRejectedValue(new Error('injected'));
+
+    expect(await store.release(nextRecord, nextPayload)).toEqual({ outcome: 'replaced', record: nextRecord });
+    expect(await recordsOnDisk()).toEqual([nextRecord]);
+    expect(await payloadNames()).toEqual([payloadName('wo-1'), payloadName('wo-1', nextPayload)].sort());
+
+    rm.mockRestore();
+    await store.release(makeRecord(2), PAYLOAD);
+    expect(await payloadNames()).toEqual([payloadName('wo-1', nextPayload), payloadName('wo-2')].sort());
+  });
+
+  it('answers removed when the payload cannot be deleted', async () => {
+    await store.release(makeRecord(1), PAYLOAD);
+    vi.spyOn(fs, 'rm').mockRejectedValue(new Error('injected'));
+
+    expect(await store.remove('wo-1', RUN)).toEqual({ outcome: 'removed', status: 'waiting', reason: null });
+
+    expect(await recordsOnDisk()).toEqual([]);
+  });
+
+  it('deletes only unreferenced files that have a payload name', async () => {
+    await store.release(makeRecord(1), PAYLOAD);
+    const others = ['notes.txt', 'wo-9.request.json', `${payloadName('wo-9')}.1-ab.tmp`];
+    for (const name of [...others, payloadName('wo-9')]) {
+      await fs.writeFile(path.join(stateDir, 'waiting-starts', name), PAYLOAD);
+    }
+
+    await store.release(makeRecord(2), PAYLOAD);
+
+    expect(await payloadNames()).toEqual([...others, payloadName('wo-1'), payloadName('wo-2')].sort());
+  });
+
+  it('reads the new payload when a replacement lands between the two reads', async () => {
+    await releaseAndDrop();
+    hooks.afterNextRead = async () => {
+      await store.release(nextRecord, nextPayload);
+    };
+
+    expect(await store.readPayload('wo-1')).toEqual({ outcome: 'ok', payload: JSON.parse(nextPayload) });
+  });
+
+  it('refuses a second release under another project', async () => {
+    await store.release(makeRecord(1), PAYLOAD);
+    await store.release(makeRecord(2, { holdCode: 'held-by-operator' }), PAYLOAD);
+    const before = await snapshot();
+
+    for (const n of [1, 2]) {
+      const other = makeRecord(n, { projectId: 'project-b' });
+      expect(await store.release(other, PAYLOAD)).toEqual({ outcome: 'conflict' });
+    }
+
     expect(await snapshot()).toEqual(before);
   });
 

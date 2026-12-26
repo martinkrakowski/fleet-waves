@@ -23,7 +23,13 @@ export interface WaitingStartRecord {
   readonly noticedAtIso: string | null;
 }
 
-/** The store itself could not be used; nothing was written by the call. */
+/**
+ * The store itself could not be used. `unreadable`: nothing was written.
+ * `unavailable`: the records were not changed, though a payload file may be left
+ * for a later write to delete. One exception: when the list was replaced but the
+ * state directory could not be synced, the list may already show the change, so
+ * list again before deciding.
+ */
 export type WaitingStartStoreFailure = { readonly outcome: 'unreadable' } | { readonly outcome: 'unavailable' };
 
 export type WaitingStartListResult =
@@ -71,7 +77,8 @@ export interface WaitingStartStorePort {
   list(): Promise<WaitingStartListResult>;
   /**
    * A waiting held record released again without its hold keeps its ids and
-   * loses the hold. A drop that is not settled refuses with `drop-pending`.
+   * loses the hold. A drop that is not settled refuses with `drop-pending`, and
+   * a waiting record of another project, payload or tier with `conflict`.
    */
   release(record: WaitingStartRecord, payloadText: string): Promise<WaitingStartReleaseResult>;
   readPayload(workOrderId: string): Promise<WaitingStartPayloadResult>;
