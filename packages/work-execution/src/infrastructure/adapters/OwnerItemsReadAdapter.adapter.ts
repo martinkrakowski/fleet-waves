@@ -626,12 +626,14 @@ export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
     // One shared deadline across every page: a slow or never-settling page
     // spends the whole budget, never extends it.
     const deadlineAt = Date.now() + this.deadlineMs;
-    const maxPages = Math.ceil(OWNER_QUESTIONS_READ_LIMIT / OWNER_QUESTIONS_PAGE_SIZE);
     const seenCursors = new Set<string>();
     const questions: BoardQuestionFact[] = [];
     let totalSeen = 0;
     let before: string | undefined;
-    for (let page = 0; page < maxPages; page += 1) {
+    // The supplier may answer fewer records than asked for on any page, so the
+    // walk counts records, not pages: every continuing page adds at least one,
+    // which ends it within `OWNER_QUESTIONS_READ_LIMIT` pages.
+    for (;;) {
       const remaining = deadlineAt - Date.now();
       if (remaining <= 0) {
         return UNAVAILABLE_QUESTIONS;
@@ -657,7 +659,6 @@ export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
       seenCursors.add(nextBefore);
       before = nextBefore;
     }
-    return UNAVAILABLE_QUESTIONS;
   }
 
   private readNowIso(): string {

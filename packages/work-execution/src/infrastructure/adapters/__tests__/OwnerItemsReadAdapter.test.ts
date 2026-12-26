@@ -7,7 +7,7 @@
  */
 
 import { types } from 'node:util';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   AnswerOwnerQuestionUseCase,
@@ -716,6 +716,36 @@ describe('OwnerItemsReadAdapter paged question walks', () => {
     expect(outcome.questions.every((question) => question.blocks.length === count)).toBe(true);
   }, 60_000);
 
+  it('reads short non-final pages up to the record cap, however many pages that takes', async () => {
+    // 499 records a page: 21 pages to reach 10,000, one more than full pages need.
+    const shortPage = OWNER_QUESTIONS_PAGE_SIZE - 1;
+    const serve = (total: number) => {
+      let served = 0;
+      let pages = 0;
+      const delegate = {
+        listOwnerQuestions: () => {
+          pages += 1;
+          const size = Math.min(shortPage, total - served);
+          const records = Array.from({ length: size }, (_, index) => questionRecord({
+            questionId: `q-short-${served + index}`,
+          }));
+          served += size;
+          return Promise.resolve(questionsResponse(records, served < total ? `cursor-${served}` : null));
+        },
+      };
+      return { delegate, pages: () => pages };
+    };
+    const atCap = serve(OWNER_QUESTIONS_READ_LIMIT);
+    const outcome = await adapter(atCap.delegate, { delegateDeadlineMs: 60_000 }).readQuestions();
+    if (outcome.outcome !== 'read') {
+      throw new Error('unreachable: short pages within the record cap must read');
+    }
+    expect(outcome.questions).toHaveLength(OWNER_QUESTIONS_READ_LIMIT);
+    expect(atCap.pages()).toBe(21);
+    const overCap = serve(OWNER_QUESTIONS_READ_LIMIT + 1);
+    expect(await adapter(overCap.delegate, { delegateDeadlineMs: 60_000 }).readQuestions()).toEqual(UNAVAILABLE);
+  }, 60_000);
+
   it('refuses a missing, refused, or malformed page envelope as unavailable', async () => {
     const responses: unknown[] = [
       { questions: [] }, // a page missing entirely
@@ -762,24 +792,36 @@ describe('OwnerItemsReadAdapter paged question walks', () => {
   it('refuses when the shared deadline expires across pages or total records exceed the cap', async () => {
     // The deadline is shared: a first page that spends most of it leaves the
     // next page only what is left of the whole budget, never a fresh one.
-    const started = Date.now();
-    const deadline = 200;
-    let first = true;
-    const slowThenNever = {
-      listOwnerQuestions: () => {
-        if (first) {
-          first = false;
-          return new Promise((resolve) => {
-            setTimeout(() => resolve(questionsResponse([questionRecord()], 'cursor-1')), deadline - 50);
-          });
-        }
-        return new Promise<never>(() => {});
-      },
-    };
-    expect(await adapter(slowThenNever, { delegateDeadlineMs: deadline }).readQuestions()).toEqual(UNAVAILABLE);
-    // A fresh deadline per page would have waited about twice the budget.
-    expect(Date.now() - started).toBeLessThan(deadline + 100);
-    expect(Date.now() - started).toBeLessThan(5_000);
+    vi.useFakeTimers();
+    try {
+      const deadline = 200;
+      let calls = 0;
+      const slowThenNever = {
+        listOwnerQuestions: () => {
+          calls += 1;
+          if (calls === 1) {
+            return new Promise((resolve) => {
+              setTimeout(() => resolve(questionsResponse([questionRecord()], 'cursor-1')), deadline - 50);
+            });
+          }
+          return new Promise<never>(() => {});
+        },
+      };
+      let settled: unknown;
+      void adapter(slowThenNever, { delegateDeadlineMs: deadline })
+        .readQuestions()
+        .then((outcome) => {
+          settled = outcome;
+        });
+      await vi.advanceTimersByTimeAsync(deadline - 50);
+      expect(calls).toBe(2);
+      expect(settled).toBeUndefined();
+      // A fresh deadline per page would still be waiting here.
+      await vi.advanceTimersByTimeAsync(50);
+      expect(settled).toEqual(UNAVAILABLE);
+    } finally {
+      vi.useRealTimers();
+    }
     // Pages of closed records with a continuing cursor break the total cap.
     let pages = 0;
     const endless = {
@@ -819,6 +861,9 @@ describe('OwnerItemsReadAdapter paged question walks', () => {
       withProto, // a prototype-polluting own key
       { questions: [], page: { outcome: 'page', nextBefore: null }, constructor: 'polluted' },
     ];
+    // The same envelope without the hostility reads, so each refusal is earned.
+    const control = recorder(() => listedResponse([]), () => questionsResponse([questionRecord()]));
+    expect((await adapter(control.delegate).readQuestions()).outcome).toBe('read');
     for (const response of responses) {
       const { delegate } = recorder(() => listedResponse([]), () => response);
       expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
@@ -827,6 +872,7 @@ describe('OwnerItemsReadAdapter paged question walks', () => {
 
   it('refuses a sparse questions array as unavailable', async () => {
     const holed: unknown[] = [questionRecord(), questionRecord({ questionId: 'q-2' })];
+    expect((await questionsAdapter([...holed]).readQuestions()).outcome).toBe('read');
     delete holed[0];
     const { delegate } = recorder(() => listedResponse([]), () => questionsResponse(holed));
     expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
@@ -834,6 +880,7 @@ describe('OwnerItemsReadAdapter paged question walks', () => {
 
   it('refuses a questions array with enormous length as unavailable', async () => {
     const enormous: unknown[] = [];
+    expect((await questionsAdapter([...enormous]).readQuestions()).outcome).toBe('read');
     enormous.length = 1e9;
     const { delegate } = recorder(() => listedResponse([]), () => questionsResponse(enormous));
     expect(await adapter(delegate).readQuestions()).toEqual(UNAVAILABLE);
