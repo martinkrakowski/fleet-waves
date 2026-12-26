@@ -7,6 +7,8 @@ import type { FleetInstallation } from '@fleet/installation';
 import { RegisterWorkOrderUseCase, SpendLedgerFileAdapter, type SubprocessRunner } from '@fleet/work-execution';
 import { exitCodeForResult, resolveRunnerSettings, runCli, type CliIo } from './index.js';
 import { createFleetCliRuntime } from './composition.js';
+import type { SetupChildSpec } from './setup-lifecycle.js';
+import type { SetupCliOptions } from './setup.js';
 
 describe('CLI installation wiring', () => {
   let tempDir: string;
@@ -778,6 +780,69 @@ describe('CLI installation wiring', () => {
       const code = await runCli(argv, io, runtime);
       expect({ code, stderr: stderr.join('') }).toEqual({ code: 0, stderr: '' });
       expect(typeof JSON.parse(stdout.join(''))).toBe('object');
+    });
+  });
+
+  describe('setup dispatch', () => {
+    it('lists setup in the help', async () => {
+      const { io, stdout } = createMockIo();
+
+      expect(await runCli(['help'], io)).toBe(0);
+      expect(stdout.join('')).toContain('\n  setup --ui [--web-port <n>]\n');
+    });
+
+    it('runs setup without loading the installation', async () => {
+      const file = join(tempDir, 'invalid-fleet.json');
+      writeFileSync(file, JSON.stringify({ schemaVersion: 1, UNKNOWN_KEY: 'foo' }));
+      process.env.FLEET_INSTALLATION_FILE = file;
+      const { io, stdout, stderr } = createMockIo();
+
+      expect(await runCli(['setup', '--help'], io)).toBe(0);
+      expect(stdout.join('')).toContain('Usage: fleet-v2 setup --ui');
+      expect(stderr).toEqual([]);
+    });
+
+    it.each([
+      ['the --state-dir flag', 'flag'],
+      ['FLEET_STATE_DIR', 'environment'],
+    ])('passes the state directory from %s to the API child only', async (_name, source) => {
+      const stateDir = join(tempDir, 'state');
+      if (source === 'environment') {
+        process.env.FLEET_STATE_DIR = stateDir;
+      } else {
+        delete process.env.FLEET_STATE_DIR;
+      }
+      const argv = ['setup', '--ui', ...(source === 'flag' ? ['--state-dir', stateDir] : [])];
+      const specs: SetupChildSpec[] = [];
+      const { io, stderr } = createMockIo();
+      const setupOptions: SetupCliOptions = {
+        // No state directory here: it has to come from the dispatch.
+        env: {},
+        repositoryRoot: tempDir,
+        exists: () => true,
+        resolveNext: () => '/fixture/next',
+        makeTempDirectory: () => mkdtempSync(join(tempDir, 'run-')),
+        registerSignal: () => () => {},
+        spawn: (spec) => {
+          specs.push(spec);
+          return { exited: Promise.resolve({ code: 1, signal: null }), kill: () => {} };
+        },
+      };
+      const unused = undefined;
+
+      const code = await runCli(
+        argv, io,
+        unused, unused, unused, unused, unused, unused, unused, unused, unused, unused, unused,
+        unused, unused, unused, unused, unused, unused, unused, unused, unused, unused, unused,
+        setupOptions,
+      );
+
+      expect(code).toBe(1);
+      expect(stderr.join('')).toBe('setup: child process ended\n');
+      expect(specs.map((spec) => [spec.name, spec.env.FLEET_STATE_DIR])).toEqual([
+        ['api', stateDir],
+        ['web', undefined],
+      ]);
     });
   });
 
