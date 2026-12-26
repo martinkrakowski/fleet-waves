@@ -177,6 +177,20 @@ function isStringArray(value: unknown): value is readonly string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
 
+function isCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function isCounts(value: unknown): value is OwnerTodoCounts {
+  return (
+    isRecord(value) &&
+    isCount(value['total']) &&
+    isCount(value['gating']) &&
+    isCount(value['yours']) &&
+    isCount(value['clearsItself'])
+  );
+}
+
 function isEntry(value: unknown): value is OwnerTodoEntry {
   return (
     isRecord(value) &&
@@ -184,24 +198,37 @@ function isEntry(value: unknown): value is OwnerTodoEntry {
     typeof value['id'] === 'string' &&
     (value['projectId'] === null || typeof value['projectId'] === 'string') &&
     isKind(value['kind']) &&
+    (value['subject'] === null || typeof value['subject'] === 'string') &&
+    typeof value['sinceIso'] === 'string' &&
     typeof value['gating'] === 'boolean' &&
-    CLEARS.has(value['closedBy'] as string) &&
-    typeof value['ageDays'] === 'number' &&
+    isCount(value['ageDays']) &&
     isStringArray(value['gatesLanes']) &&
+    isStringArray(value['namesLanes']) &&
+    isStringArray(value['questionIds']) &&
+    CLEARS.has(value['closedBy'] as string) &&
     isStringArray(value['commands'])
   );
 }
 
 function isSourceReading(value: unknown): boolean {
-  return isRecord(value) && typeof value['source'] === 'string' && typeof value['status'] === 'string';
+  return (
+    isRecord(value) &&
+    typeof value['source'] === 'string' &&
+    (value['status'] === 'read' || value['status'] === 'not-read') &&
+    (value['reason'] === undefined || typeof value['reason'] === 'string')
+  );
 }
 
 function isTodoList(value: unknown): value is OwnerTodoList {
   return (
     isRecord(value) &&
-    typeof value['complete'] === 'boolean' &&
+    value['schemaVersion'] === 1 &&
+    typeof value['readAtIso'] === 'string' &&
     Array.isArray(value['sources']) &&
     value['sources'].every(isSourceReading) &&
+    typeof value['complete'] === 'boolean' &&
+    isCounts(value['counts']) &&
+    (value['parksWithoutItem'] === null || isCount(value['parksWithoutItem'])) &&
     Array.isArray(value['entries']) &&
     value['entries'].every(isEntry)
   );

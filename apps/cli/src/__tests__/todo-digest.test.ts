@@ -374,6 +374,29 @@ describe('todo digest refusals', () => {
     expect(result.out).not.toContain('To-do list');
   });
 
+  it.each<[string, unknown]>([
+    ['missing counts', list({ counts: undefined })],
+    ['a non-numeric count', list({ counts: { total: '14', gating: 2, yours: 9, clearsItself: 5 } })],
+    ['a negative count', list({ counts: { total: -1, gating: 0, yours: 0, clearsItself: 0 } })],
+    ['a missing read time', list({ readAtIso: undefined })],
+    ['a non-numeric parks count', list({ parksWithoutItem: '2' })],
+    ['a non-integer parks count', list({ parksWithoutItem: 1.5 })],
+    ['a missing schema version', list({ schemaVersion: undefined })],
+    ['a malformed source', list({ sources: [{ source: 'runs', status: 'maybe' }] })],
+    ['an entry missing its subject', list({ entries: [entry('a', { subject: undefined })] })],
+    ['an entry missing its since time', list({ entries: [entry('a', { sinceIso: undefined })] })],
+    ['an entry missing its names lanes', list({ entries: [entry('a', { namesLanes: undefined })] })],
+    ['an entry missing its question ids', list({ entries: [entry('a', { questionIds: undefined })] })],
+    ['an entry with a non-integer age', list({ entries: [entry('a', { ageDays: 1.5 })] })],
+  ])('exits 1 with a stderr message and no digest when the read returns %s', async (_name, todo) => {
+    const result = await run(['--digest'], fakes(todo).runtime);
+    expect(result).toEqual({
+      code: 1,
+      out: '',
+      err: 'todo: the to-do list could not be read\n',
+    });
+  });
+
   it('prints the INCOMPLETE line first and exits 1 when complete is true but a source is not-read', async () => {
     const todo = list({
       complete: true,
