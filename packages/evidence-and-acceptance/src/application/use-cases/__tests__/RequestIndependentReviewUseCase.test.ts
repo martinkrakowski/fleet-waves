@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import type { EvidenceAssessmentRecord, ReceiptSubject } from '../../../domain/evidence-records.js';
+import type { EvidenceAssessmentRecord, ReceiptSubject, ReviewFindingRecord } from '../../../domain/evidence-records.js';
 import type {
   ArchiveEvidenceRequest,
   ArchiveEvidenceResult,
@@ -25,6 +25,7 @@ import { ReviewReceipt } from '../../../domain/entities/ReviewReceipt.js';
 import {
   assessmentIdForBrief,
   attemptIdForBrief,
+  declaredReviewFinding,
   isValidChainName,
   receiptSubjectOf,
 } from '../../../domain/evidence-records.js';
@@ -1294,5 +1295,262 @@ describe('RequestIndependentReview transport provenance (APIRV1a)', () => {
     expect('transport' in (stored ?? {})).toBe(false);
     expect('fallbackFrom' in (stored ?? {})).toBe(false);
     expect('fallbackCode' in (stored ?? {})).toBe(false);
+  });
+});
+
+describe('citation class of structured review findings', () => {
+  const DIFF = { files: [{ path: 'a/b.ts', lines: [569, 10], lineCount: 390 }] };
+
+  function finding(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      findingId: 'f1',
+      severity: 'major',
+      summary: 'SUMMARY-TEXT',
+      filePath: 'a/b.ts',
+      line: 10,
+      state: 'unresolved',
+      dispositionReason: null,
+      dispositionEvidenceRef: null,
+      ...overrides,
+    };
+  }
+
+  function citationRequest(overrides: Record<string, unknown> = {}): RequestIndependentReviewRequest {
+    return {
+      assessmentId: 'asm-1',
+      projectId: 'proj-1',
+      attemptId: 'att-1',
+      candidateHeadSha: HEAD1,
+      policyRevision: 'pol-1',
+      implementerModel: 'anthropic/claude-3-5-sonnet',
+      reviewerModel: 'openai/gpt-4o',
+      kind: 'code-review',
+      requestId: 'review-01JB0000000000000000000001',
+      ...overrides,
+    } as RequestIndependentReviewRequest;
+  }
+
+  function harness(findings: unknown) {
+    const repo = new InMemoryAssessmentRepo([sampleRecord()]);
+    const save = vi.spyOn(repo, 'saveAssessment');
+    const archive = new StubArchive();
+    const reviewer = new StubReviewer();
+    reviewer.runIndependentReview = async (call) => {
+      reviewer.calls.push(call);
+      return {
+        outcome: 'completed',
+        readOnlyVerified: true,
+        result: 'fail',
+        findings,
+        rawOutput: 'findings',
+        completedAtIso: '2026-10-15T12:00:00.000Z',
+      } as RunIndependentReviewResult;
+    };
+    const useCase = new RequestIndependentReviewUseCase({ repo, reviewer, archive });
+    return { repo, save, archive, reviewer, useCase };
+  }
+
+  async function reviewedReceipt(findings: unknown[], overrides: Record<string, unknown> = {}) {
+    const { useCase, repo } = harness(findings);
+    const result = await useCase.requestIndependentReview(citationRequest(overrides));
+    if (result.outcome !== 'reviewed') {
+      throw new Error('expected a recorded review: ' + result.reason);
+    }
+    const stored = await repo.findAssessmentById('asm-1');
+    expect(stored?.reviewReceipts[0]?.findings).toEqual(result.receipt.findings);
+    return result.receipt;
+  }
+
+  async function expectRefused(
+    findings: unknown,
+    overrides: Record<string, unknown>,
+    reason: 'malformed-finding' | 'malformed-diff' | 'budget-exhausted',
+  ): Promise<void> {
+    const { useCase, save, archive, reviewer } = harness(findings);
+    const result = await useCase.requestIndependentReview(citationRequest(overrides));
+    expect(result).toEqual({
+      outcome: 'rejected',
+      rejection: 'invalid-receipt',
+      code: 'invalid-receipt',
+      reason: 'Citation check refused: ' + reason,
+    });
+    expect(reviewer.calls).toHaveLength(1);
+    expect(archive.calls).toHaveLength(0);
+    expect(save).not.toHaveBeenCalled();
+  }
+
+  function throwingGetter(target: object, key: string) {
+    const getter = vi.fn(() => {
+      throw new Error('trap');
+    });
+    Object.defineProperty(target, key, { enumerable: true, get: getter });
+    return getter;
+  }
+
+  function trapped(target: object): object {
+    return new Proxy(target, {
+      getOwnPropertyDescriptor() {
+        throw new Error('trap');
+      },
+    });
+  }
+
+  it('stores cited, line-past-end, line-not-in-diff, file-not-in-diff, and no-file citation classes while preserving fail verdict', async () => {
+    const receipt = await reviewedReceipt(
+      [
+        finding({ findingId: 'f1', line: 10 }),
+        finding({ findingId: 'f2', line: 569 }),
+        finding({ findingId: 'f3', line: 11 }),
+        finding({ findingId: 'f4', filePath: 'c/d.ts' }),
+        finding({ findingId: 'f5', filePath: null, line: null }),
+      ],
+      { citationDiff: DIFF },
+    );
+
+    expect(receipt.result).toBe('fail');
+    expect(receipt.findings.map((entry) => entry.citationClass)).toEqual([
+      'cited',
+      'line-past-end',
+      'line-not-in-diff',
+      'file-not-in-diff',
+      'no-file',
+    ]);
+  });
+
+  it('stores citationClass unknown when citationDiff is absent while keeping fail verdict', async () => {
+    for (const overrides of [{}, { citationDiff: undefined }]) {
+      const receipt = await reviewedReceipt(
+        [finding({ citationClass: 'cited' }), finding({ findingId: 'f2', filePath: null, line: null })],
+        overrides,
+      );
+      expect(receipt.result).toBe('fail');
+      expect(receipt.findings.map((entry) => entry.citationClass)).toEqual(['unknown', 'unknown']);
+    }
+  });
+
+  it('overwrites a seat-supplied citationClass with the classified value', async () => {
+    const receipt = await reviewedReceipt([finding({ line: 569, citationClass: 'cited' })], { citationDiff: DIFF });
+    expect(receipt.findings[0]?.citationClass).toBe('line-past-end');
+  });
+
+  it('preserves citationClass through declaredReviewFinding and omits it when absent', () => {
+    const declared = declaredReviewFinding({
+      ...finding(),
+      citationClass: 'file-not-in-diff',
+      extra: 1,
+    } as unknown as ReviewFindingRecord);
+    expect(declared.citationClass).toBe('file-not-in-diff');
+    expect('extra' in declared).toBe(false);
+    expect('citationClass' in declaredReviewFinding(finding() as unknown as ReviewFindingRecord)).toBe(false);
+  });
+
+  it('replays a recorded requestId with its stored citationClass without calling the reviewer again', async () => {
+    const { useCase, reviewer } = harness([finding()]);
+    await useCase.requestIndependentReview(citationRequest({ citationDiff: DIFF }));
+    const replay = await useCase.requestIndependentReview(citationRequest({ citationDiff: null }));
+
+    expect(replay.outcome).toBe('reviewed');
+    if (replay.outcome === 'reviewed') {
+      expect(replay.receipt.findings[0]?.citationClass).toBe('cited');
+    }
+    expect(reviewer.calls).toHaveLength(1);
+  });
+
+  it('stores no-file for a filePath-null finding even when citationDiff exceeds the file cap', async () => {
+    const receipt = await reviewedReceipt([finding({ filePath: null, line: null })], {
+      citationDiff: { files: new Array(2001) },
+    });
+    expect(receipt.findings[0]?.citationClass).toBe('no-file');
+  });
+
+  it('rejects non-array and sparse findings with malformed-finding without saving or archiving', async () => {
+    const sparse = [finding(), finding({ findingId: 'f2' })];
+    delete sparse[0];
+    for (const findings of [undefined, null, 7, { 0: finding(), length: 1 }, sparse, [null], [[]]]) {
+      await expectRefused(findings, {}, 'malformed-finding');
+    }
+  });
+
+  it('rejects null and hostile citationDiff inputs with malformed-diff without saving or archiving', async () => {
+    const file = DIFF.files[0];
+    const holeFiles = new Array(1);
+    const holeLines = new Array(1);
+    const diffs: unknown[] = [
+      null,
+      { files: 7 },
+      { files: {} },
+      { files: holeFiles },
+      { files: [{ ...file, lines: holeLines }] },
+      { files: [{ ...file, lineCount: '390' }] },
+      { files: [{ ...file, lines: ['10'] }] },
+      { files: { 0: file, length: 1 } },
+      trapped({ ...DIFF }),
+    ];
+    for (const citationDiff of diffs) {
+      await expectRefused([finding()], { citationDiff }, 'malformed-diff');
+    }
+
+    const request = citationRequest();
+    const getter = throwingGetter(request, 'citationDiff');
+    const { useCase, save, archive } = harness([finding()]);
+    const result = await useCase.requestIndependentReview(request);
+    expect(result).toMatchObject({ outcome: 'rejected', reason: 'Citation check refused: malformed-diff' });
+    expect(getter).not.toHaveBeenCalled();
+    expect(archive.calls).toHaveLength(0);
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('keeps prototype-polluting keys on a diff or finding out of Object.prototype and the stored finding', async () => {
+    const polluting = '{"__proto__":{"polluted":true},"constructor":{"polluted":true},"prototype":{"polluted":true}}';
+    const hostile = Object.assign(JSON.parse(polluting) as Record<string, unknown>, finding());
+    Object.defineProperty(hostile, '__proto__', { enumerable: true, value: { polluted: true } });
+    const diff = Object.assign(JSON.parse(polluting) as Record<string, unknown>, DIFF);
+
+    const receipt = await reviewedReceipt([hostile], { citationDiff: diff });
+
+    expect(receipt.findings[0]?.citationClass).toBe('cited');
+    for (const key of ['__proto__', 'constructor', 'prototype', 'polluted']) {
+      expect(Object.keys(receipt.findings[0] ?? {})).not.toContain(key);
+    }
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
+  });
+
+  it('rejects malformed finding primitives, throwing getters, and throwing Proxies with malformed-finding', async () => {
+    const getters: Array<ReturnType<typeof throwingGetter>> = [];
+    const accessors = ['findingId', 'severity', 'summary', 'filePath', 'line'].map((key) => {
+      const hostile = finding();
+      getters.push(throwingGetter(hostile, key));
+      return hostile;
+    });
+    const hostiles: unknown[] = [
+      finding({ filePath: 7 }),
+      finding({ line: '569' }),
+      finding({ line: 1.5 }),
+      finding({ filePath: 'x'.repeat(501) }),
+      ...accessors,
+      trapped(finding()),
+    ];
+    for (const hostile of hostiles) {
+      await expectRefused([hostile], { citationDiff: DIFF }, 'malformed-finding');
+    }
+    for (const getter of getters) {
+      expect(getter).not.toHaveBeenCalled();
+    }
+  });
+
+  it('rejects malformed and hostile findings with malformed-finding even when citationDiff is absent', async () => {
+    const accessor = finding();
+    const getter = throwingGetter(accessor, 'filePath');
+    const missing = finding();
+    delete missing['line'];
+    for (const hostile of [finding({ filePath: 7 }), finding({ line: '569' }), accessor, missing, trapped(finding())]) {
+      await expectRefused([hostile], {}, 'malformed-finding');
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it('rejects findings or diff files exceeding citation budgets with budget-exhausted', async () => {
+    await expectRefused(new Array(101), {}, 'budget-exhausted');
+    await expectRefused([finding()], { citationDiff: { files: new Array(2001) } }, 'budget-exhausted');
   });
 });
