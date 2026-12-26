@@ -3,13 +3,18 @@ import type { LaneSessionSourceKind } from '@fleet/work-execution';
 import {
   KEEP_ALIVE_LINE,
   TAIL_STREAM_MAX_OPEN,
+  TAIL_STREAM_MAX_OPEN_PER_TOKEN,
   TAIL_STREAM_MAX_QUEUE,
   TAIL_STREAM_MAX_QUEUE_BYTES,
   TailStream,
+  hasTailStreamRoom,
   openTailStreamCount,
+  openTailStreamCountForToken,
   parseTailAfter,
   setTailStreamMaxOpenForTests,
+  setTailStreamMaxOpenPerTokenForTests,
   tailStreamMaxOpen,
+  tailStreamMaxOpenPerToken,
   type TailStreamReadResult,
 } from './tail-stream.js';
 
@@ -51,6 +56,7 @@ async function settle(): Promise<void> {
 afterEach(() => {
   vi.useRealTimers();
   setTailStreamMaxOpenForTests(TAIL_STREAM_MAX_OPEN);
+  setTailStreamMaxOpenPerTokenForTests(TAIL_STREAM_MAX_OPEN_PER_TOKEN);
 });
 
 describe('TailStream', () => {
@@ -773,5 +779,93 @@ describe('parseTailAfter', () => {
     ]) {
       expect(parseTailAfter(raw, ['runner'])).toEqual({ ok: false, reason: 'invalid-after' });
     }
+  });
+});
+
+function idleStream(ownerTokenId?: string): TailStream {
+  return new TailStream({
+    read: () => ({ outcome: 'events', events: [] }),
+    after: null,
+    allowedSources: ALLOWED,
+    sink: fakeSink().sink,
+    ...(ownerTokenId === undefined ? {} : { ownerTokenId }),
+  });
+}
+
+describe('TailStream per-token count', () => {
+  it('releases the per-token count once on close and lets the token reopen', () => {
+    vi.useFakeTimers();
+    setTailStreamMaxOpenPerTokenForTests(2);
+    const first = idleStream('token-a');
+    const second = idleStream('token-a');
+    const unowned = idleStream();
+    const again = idleStream('token-a');
+    try {
+      idleStream('token-a').close();
+      expect(openTailStreamCountForToken('token-a')).toBe(0);
+      first.start();
+      first.start();
+      second.start();
+      unowned.start();
+      expect(openTailStreamCountForToken('token-a')).toBe(2);
+      expect(hasTailStreamRoom('token-a')).toBe(false);
+      first.close();
+      first.close();
+      expect(openTailStreamCountForToken('token-a')).toBe(1);
+      expect(hasTailStreamRoom('token-a')).toBe(true);
+      again.start();
+      expect(openTailStreamCountForToken('token-a')).toBe(2);
+      second.close();
+      again.close();
+      expect(openTailStreamCountForToken('token-a')).toBe(0);
+    } finally {
+      first.close();
+      second.close();
+      unowned.close();
+      again.close();
+    }
+    expect(openTailStreamCount()).toBe(0);
+  });
+
+  it('refuses invalid, overlong and non-string token ids and tracks reserved string keys safely', () => {
+    vi.useFakeTimers();
+    let trapped = 0;
+    const trap = () => { trapped += 1; throw new Error('trap'); };
+    const invalid: unknown[] = [
+      '',
+      'a'.repeat(257),
+      undefined,
+      null,
+      7,
+      ['token-a'],
+      Object.defineProperty({}, 'length', { get: trap }),
+      new Proxy({}, { get: trap, getPrototypeOf: trap }),
+    ];
+    for (const tokenId of invalid) {
+      expect(hasTailStreamRoom(tokenId)).toBe(false);
+      expect(openTailStreamCountForToken(tokenId)).toBe(0);
+    }
+    expect(trapped).toBe(0);
+    expect(hasTailStreamRoom('a'.repeat(256))).toBe(true);
+
+    const overlong = idleStream('a'.repeat(257));
+    const reserved = ['__proto__', 'constructor', 'prototype'];
+    const streams = reserved.map((tokenId) => idleStream(tokenId));
+    try {
+      overlong.start();
+      expect(openTailStreamCountForToken('a'.repeat(257))).toBe(0);
+      for (const tokenId of reserved) expect(openTailStreamCountForToken(tokenId)).toBe(0);
+      for (const stream of streams) stream.start();
+      for (const tokenId of reserved) expect(openTailStreamCountForToken(tokenId)).toBe(1);
+      expect(Object.getPrototypeOf({})).toBe(Object.prototype);
+      expect(tailStreamMaxOpenPerToken()).toBe(TAIL_STREAM_MAX_OPEN_PER_TOKEN);
+      setTailStreamMaxOpenPerTokenForTests(-1);
+      setTailStreamMaxOpenPerTokenForTests(1.5);
+      expect(tailStreamMaxOpenPerToken()).toBe(TAIL_STREAM_MAX_OPEN_PER_TOKEN);
+    } finally {
+      overlong.close();
+      for (const stream of streams) stream.close();
+    }
+    for (const tokenId of reserved) expect(openTailStreamCountForToken(tokenId)).toBe(0);
   });
 });
