@@ -228,6 +228,8 @@ export interface WorktreeGcInput {
   readonly renewFor?: (leaseMs: number) => Promise<boolean>;
   /** How often the release pass renews its lease; tests only (production: 5 minutes). */
   readonly releaseHeartbeatMs?: number;
+  /** Skip the gate-job directory sweep (a later batch of a command that has already run it). */
+  readonly skipGateJobs?: boolean;
   /** True for every batch after the first of a manual sweep: the release and extra-root passes run once per command. */
   readonly skipParkedRelease?: boolean;
   /**
@@ -608,6 +610,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   // composition that never configured one, makes no host call from this sweep.
   if (
     reaper.enabled &&
+    input.skipGateJobs !== true &&
     (input.deadlineAtMs === undefined || Date.now() < input.deadlineAtMs) &&
     (input.renew === undefined || (await input.renew()))
   ) {
@@ -1731,7 +1734,10 @@ function mergeBatches(total: WorktreeGcSummary | null, next: WorktreeGcSummary):
     gateJobs: next.gateJobs ?? total.gateJobs ?? null,
     ...mergedParkedRelease(total.parkedRelease, next.parkedRelease),
     ...((next.laneArchives ?? total.laneArchives) === undefined ? {} : { laneArchives: next.laneArchives ?? total.laneArchives }),
-    retrySoon: next.retrySoon || parkedReleaseNeedsRetry(total.parkedRelease),
+    retrySoon:
+      next.retrySoon ||
+      parkedReleaseNeedsRetry(total.parkedRelease) ||
+      (total.gateJobs?.outcome === 'swept' && total.gateJobs.capped),
     refusedRunIds: [...new Set([...total.refusedRunIds, ...next.refusedRunIds])].slice(0, 4096),
     ...(total.refusedOutcomes !== undefined || next.refusedOutcomes !== undefined
       ? {
@@ -1835,6 +1841,8 @@ export async function sweepInBatches(input: {
       dryRun: false,
       maxRemovals: WORKTREE_GC_MAX_REMOVALS,
       skipParkedRelease: batch > 0,
+      // One gate-job sweep per command, so what a command removes is bounded however many batches it runs.
+      skipGateJobs: total !== null && total.gateJobs !== null,
       renewFor: async (ms) => (input.shouldStop?.() === true ? false : input.gate.renew(Date.parse(input.nowIso()), ms)),
       deadlineAtMs: Date.now() + WORKTREE_GC_MANUAL_BATCH_MS - WORKTREE_GC_PRE_DEADLINE_MS,
       skipRunIds: [...new Set([...memoSkips, ...(total?.refusedRunIds ?? [])])].slice(0, 4096),

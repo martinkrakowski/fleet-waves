@@ -34,6 +34,8 @@ import {
 
 const RUN_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const ATTEMPT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+/** The most journal entries one sweep takes; over it the sweep is refused. */
+const SWEEP_MAX_JOURNAL_REFS = 5_000_000;
 const ACCEPT_ENTRY_ID = /^(.+?):accept:([0-9a-f]{40}|[0-9a-f]{64})(?:\/g(\d{1,2}))?:/;
 
 function ownValue(record: unknown, key: string): unknown {
@@ -77,7 +79,7 @@ function allGateJobKeys(entries: readonly unknown[], attemptId: string): readonl
 export interface GateJobSweeperDeps {
   readonly runRepo: InvariantRunFactsDeps['runRepo'];
   readonly runJournal: InvariantRunFactsDeps['runJournal'];
-  readonly executionJournal: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>;
+  readonly executionJournal: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt' | 'listJournalEntryRefs'>;
   /** The gate hosts to sweep, resolved at call time. */
   readonly hostExecutors: () => readonly CommandExecutorPort[];
   readonly gateJobs?: DetachedGateJobsOptions;
@@ -136,7 +138,7 @@ export class GateJobSweeper {
       let hostsFailed = 0;
       let capped = false;
       let left = maxRemovals;
-      for (const executor of executors) {
+      for (const [index, executor] of executors.entries()) {
         if (left <= 0) {
           capped = true;
           break;
@@ -147,7 +149,8 @@ export class GateJobSweeper {
         }
         const result = await new DetachedGateJobs(executor, this.deps.gateJobs).sweepFinished({
           retentionSeconds: retentionDays * 86_400,
-          maxRemovals: left,
+          // An even share of what is left, so one host's backlog never takes the whole bound from the next.
+          maxRemovals: Math.ceil(left / (executors.length - index)),
           dryRun: request.dryRun,
           liveKeyHashes: sets.liveKeyHashes,
           knownRunIds: sets.knownRunIds,
@@ -184,7 +187,9 @@ export class GateJobSweeper {
    * The key hashes of every live run's gate jobs and every run id this installation knows (the stored run ids and
    * the gate run id of every gate evaluation of every stored attempt). null when either set cannot be trusted
    * whole (an unreadable store or journal, a malformed record, a known set over the cap), 'timeout' when it ran
-   * out of time. Each attempt's journal is read once.
+   * out of time. Only live attempts are read one by one; the ids of the others come from ONE read of the whole
+   * journal (a store without that read is read per attempt), because a per-attempt read of every stored attempt
+   * takes longer than the sweep's budget.
    */
   private async readSets(
     timeoutMs: number,
@@ -227,19 +232,45 @@ export class GateJobSweeper {
       if (known.size > SWEEP_MAX_KNOWN_RUN_IDS) return null;
     }
     const liveAttempts = new Set<string>(live.attemptIds);
-    const hashes = new Set<string>();
-    for (const attemptId of attemptIds) {
-      if (Date.now() >= deadlineMs) return 'timeout';
-      let entries: readonly unknown[] | null;
+    const journal = this.deps.executionJournal;
+    const byAttempt = new Map<string, unknown[]>();
+    const bulk = typeof journal.listJournalEntryRefs === 'function';
+    if (bulk) {
       try {
         const read = await withinMs(
-          Promise.resolve().then(() => this.deps.executionJournal.listJournalEntriesForAttempt(attemptId)),
+          Promise.resolve().then(() => journal.listJournalEntryRefs!(attemptIds)),
           Math.max(1, Math.min(timeoutMs, deadlineMs - Date.now())),
         );
         if (read === TIMED_OUT) return 'timeout';
-        entries = denseArray(read, 100_000);
+        const refs = denseArray(read, SWEEP_MAX_JOURNAL_REFS);
+        if (refs === null) return null;
+        for (const ref of refs) {
+          const attemptId = ownValue(ref, 'attemptId');
+          if (typeof attemptId !== 'string') return null;
+          const list = byAttempt.get(attemptId);
+          if (list === undefined) byAttempt.set(attemptId, [ref]);
+          else list.push(ref);
+        }
       } catch {
         return null;
+      }
+    }
+    const hashes = new Set<string>();
+    for (const attemptId of attemptIds) {
+      if (Date.now() >= deadlineMs) return 'timeout';
+      let entries: readonly unknown[] | null = byAttempt.get(attemptId) ?? [];
+      // A live attempt's latest gate key is always read from its own journal, with the recorded times.
+      if (!bulk || liveAttempts.has(attemptId)) {
+        try {
+          const read = await withinMs(
+            Promise.resolve().then(() => journal.listJournalEntriesForAttempt(attemptId)),
+            Math.max(1, Math.min(timeoutMs, deadlineMs - Date.now())),
+          );
+          if (read === TIMED_OUT) return 'timeout';
+          entries = denseArray(read, 100_000);
+        } catch {
+          return null;
+        }
       }
       if (entries === null) return null;
       if (liveAttempts.has(attemptId)) {

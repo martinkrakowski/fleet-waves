@@ -29,6 +29,7 @@ import {
   JOURNAL_SENTINEL_MAX_BYTES,
   JOURNAL_SENTINEL_SCHEMA_VERSION,
   listSegmentedEntriesForAttempt,
+  scanSegmentedEntries,
 } from '../segmented-journal.js';
 
 let dir: string;
@@ -471,5 +472,42 @@ describe('listSegmentedEntriesForAttempt', () => {
     await index.catchUp(join(journalDir, 'active-1.jsonl'), 'active-2.jsonl');
     expect((await listSegmentedEntriesForAttempt(listOptions(journalDir, 'x', [sealed], index))).map((r) => r.id)).toEqual(['s1', 'a1']);
     expect(await readSealedIndex(join(journalDir, 'sealed-1.idx.json'))).toMatchObject({ schemaVersion: 1 });
+  });
+});
+
+describe('scanSegmentedEntries', () => {
+  async function scan(sealed: readonly SealedSegmentRef[], wanted: readonly string[]): Promise<string[]> {
+    const ids: string[] = [];
+    await scanSegmentedEntries({
+      journalDir: join(dir, 'journal'),
+      manifest: manifest(sealed),
+      attemptIds: new Set(wanted),
+      parseRecord,
+      visit: (record) => ids.push(record.id),
+    });
+    return ids;
+  }
+
+  it('visits the wanted attempts over sealed and active segments, ignoring the torn tail', async () => {
+    const ref = await sealSegment(1, [entry('s1', 'a'), entry('s2', 'b')]);
+    const journalDir = await writeSegmentedLayout([ref]);
+    writeFileSync(join(journalDir, 'active-1.jsonl'), line(entry('a1', 'a')) + line(entry('a2', 'c')) + '{"id":"torn"');
+    expect(await scan([ref], ['a', 'c'])).toEqual(['s1', 'a1', 'a2']);
+  });
+
+  it('refuses a sealed segment shorter than its manifest reference', async () => {
+    const ref = await sealSegment(1, [entry('s1', 'a'), entry('s2', 'a')]);
+    const journalDir = await writeSegmentedLayout([ref]);
+    writeFileSync(join(journalDir, ref.file), line(entry('s1', 'a')));
+    await expect(scan([ref], ['a'])).rejects.toBeInstanceOf(JournalSegmentError);
+  });
+
+  it('refuses an entry without an attempt and an invalid record of a wanted attempt, never a shorter list', async () => {
+    const journalDir = await writeSegmentedLayout();
+    writeFileSync(join(journalDir, 'active-1.jsonl'), line({ id: 'x' }));
+    await expect(scan([], ['a'])).rejects.toBeInstanceOf(JournalSegmentError);
+    writeFileSync(join(journalDir, 'active-1.jsonl'), line({ attemptId: 'a' }));
+    await expect(scan([], ['a'])).rejects.toBeInstanceOf(JournalSegmentError);
+    expect(await scan([], ['b'])).toEqual([]);
   });
 });

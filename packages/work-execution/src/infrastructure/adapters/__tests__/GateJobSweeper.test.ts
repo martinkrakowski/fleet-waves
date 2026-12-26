@@ -401,6 +401,69 @@ describe('GateJobSweeper', () => {
     await new Promise((resolve) => setTimeout(resolve, 400));
     expect(existsSync(dir)).toBe(true);
   });
+
+  describe('with a journal that answers the ids in one read', () => {
+    /** A live run and `terminal` finished ones; only live attempts may be read one by one. */
+    function withBulk(terminal: number, over: { refs?: () => unknown } = {}) {
+      const runs = [{ runId: 'run-live', attemptIds: ['att-live'] }];
+      for (let n = 0; n < terminal; n += 1) runs.push({ runId: `run-${n}`, attemptIds: [`att-${n}`] });
+      const entries = runs.map((run) => ({ ...(acceptEntry(run.attemptIds[0] as string, 0) as object), attemptId: run.attemptIds[0] as string }));
+      const single: string[] = [];
+      let bulkReads = 0;
+      const sweeperUnderTest = new GateJobSweeper({
+        runRepo: { list: async () => runs as never },
+        runJournal: { listForRun: async (runId: string) => [conduct(runId === 'run-live' ? 'gating' : 'merged')] as never } as never,
+        executionJournal: {
+          listJournalEntriesForAttempt: async (attemptId: string) => {
+            single.push(attemptId);
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            return entries.filter((entry) => entry.attemptId === attemptId) as never;
+          },
+          listJournalEntryRefs: async () => {
+            bulkReads += 1;
+            return (over.refs === undefined ? entries : over.refs()) as never;
+          },
+        },
+        hostExecutors: () => [new LocalExecutor()],
+        gateJobs: { root },
+      });
+      return { sweeper: sweeperUnderTest, single, bulkReads: () => bulkReads };
+    }
+
+    it('reads only the live attempts one by one, and still knows every stored run', async () => {
+      const key = gateJobKey('att-7', HEAD, 0);
+      const done = makeDir(`${gateJobKeyHash(key)}-c1`, { run: gateRunId(key) });
+      const liveKey = gateJobKey('att-live', HEAD, 0);
+      const live = makeDir(`${gateJobKeyHash(liveKey)}-c1`, { run: gateRunId(liveKey) });
+      const under = withBulk(500);
+      // 501 attempts at 20 ms each would outlast this budget (4 x 500 ms).
+      expect(await under.sweeper.sweep({ ...request, timeoutMs: 500 })).toMatchObject({ outcome: 'swept', removed: 1, keptLive: 1, refused: 0 });
+      expect(under.single).toEqual(['att-live']);
+      expect(under.bulkReads()).toBe(1);
+      expect(existsSync(done)).toBe(false);
+      expect(existsSync(live)).toBe(true);
+    });
+
+    it('a bulk read that fails cancels the sweep before anything is removed', async () => {
+      const dir = makeDir(`${gateJobKeyHash('x')}-c1`);
+      const under = withBulk(1, { refs: () => { throw new Error('unreadable'); } });
+      expect(await under.sweeper.sweep(request)).toEqual({ outcome: 'unknown', reason: 'live-set-unreadable' });
+      expect(existsSync(dir)).toBe(true);
+    });
+  });
+
+  it('shares the removal bound between hosts, so one backlog never takes it all', async () => {
+    const asked: string[] = [];
+    const host = (): CommandExecutorPort => ({
+      run: async (argv) => {
+        asked.push(argv[6] as string);
+        return { exitCode: 0, signal: null, stdout: `SWEEP ${argv[6]} ${argv[6]} 0 0 0 0 1 0\n`, stderr: '' };
+      },
+    });
+    const out = await sweeper({ runs: {}, journals: {}, executors: [host(), host()] }).sweep(request);
+    expect(asked).toEqual(['50', '50']);
+    expect(out).toMatchObject({ outcome: 'swept', removed: 100, capped: true });
+  });
 });
 
 function request0() {

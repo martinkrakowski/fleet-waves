@@ -1142,6 +1142,24 @@ describe('GC1: one claim across concurrent processes', () => {
     }
   });
 
+  it('a manual sweep of several batches sweeps the gate-job directories once, and keeps its capped flag', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gategc-batches-'));
+    try {
+      let page = 0;
+      const reap = vi.fn(async () => ({ ...reaped([]), nextCursor: page++ === 0 ? 'more' : null }));
+      const gateSweep = vi.fn(async () => swept({ removed: 200, capped: true }));
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await gate.claim(Date.parse(NOW), false, 135_000, true)).toBeNull();
+      const summary = await sweepInBatches({ runtime: fakeRuntime({ reap, gateSweep }), reaper: REAPER, nowIso: () => NOW, gate });
+      expect(reap).toHaveBeenCalledTimes(2);
+      expect(gateSweep).toHaveBeenCalledTimes(1);
+      expect(summary.gateJobs).toMatchObject({ outcome: 'swept', removed: 200, capped: true });
+      expect(summary.retrySoon).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('a stale gate that no longer owns the schedule writes nothing, even over an empty owner', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'gc1-stale-'));
     try {

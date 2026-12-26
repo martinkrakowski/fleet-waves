@@ -3,7 +3,7 @@
 
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -23,7 +23,6 @@ const RUN_FOREIGN = createHash('sha256').update('gate-run:foreign').digest('hex'
 const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
 /** 24-hex job hashes that never collide with HASH_A..C. */
 const hashN = (n: number): string => sha(`job-${n}`).slice(0, 24);
-const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
 
 /** The pid of a process that has already exited: not alive now. */
 const DEAD_PID = String(spawnSync('true').pid);
@@ -324,58 +323,19 @@ describe('DetachedGateJobs.sweepFinished against a real shell', () => {
     expect(existsSync(finished)).toBe(true);
   });
 
-  it('a failed temp-file creation or stdin copy reports ok:false instead of an all-zero refusal count', async () => {
+  it('a failed stdin read or a host without the interpreter reports ok:false instead of an all-zero refusal count', async () => {
     const local = new LocalExecutor();
-    const failing = (prefix: string): CommandExecutorPort => ({
-      run: (argv, options) => local.run(argv[0] === 'sh' && argv[1] === '-c' ? ['sh', '-c', prefix + argv[2], ...argv.slice(3)] : argv, options),
+    const changed = (from: string, to: string): CommandExecutorPort => ({
+      run: (argv, options) => local.run(['sh', '-c', (argv[2] as string).replaceAll(from, to), ...argv.slice(3)], options),
     });
     job(root, `${HASH_A}-c1`);
-    for (const prefix of ['mktemp() { return 1; }\n', 'cat() { return 1; }\n']) {
-      const jobs = new DetachedGateJobs(failing(prefix), { root });
+    for (const executor of [changed('sys.stdin.buffer.read()', 'open("/nonexistent").read()'), changed('/bin/python3', '/bin/no-python3')]) {
+      const jobs = new DetachedGateJobs(executor, { root });
       expect(
         await jobs.sweepFinished({ retentionSeconds: 3 * DAY, maxRemovals: 10, dryRun: false, liveKeyHashes: [], knownRunIds: [RUN_OWN] }),
       ).toEqual({ ok: false });
     }
     expect(existsSync(join(root, `${HASH_A}-c1`))).toBe(true);
-  });
-
-  it('the sweep script removes its temp file on a PIPE signal as well as INT, TERM and HUP', async () => {
-    const local = new LocalExecutor();
-    for (const signal of ['PIPE', 'INT', 'TERM', 'HUP'] as const) {
-      const recordPath = join(base, `signal-${signal}.path`);
-      const tempTemplate = join(base, `signal-${signal}-temp.XXXXXX`);
-      const prefix = [
-        `mktemp() { command mktemp ${shellQuote(tempTemplate)}; }`,
-        `cat() { printf '%s\\n' "$rf" > ${shellQuote(recordPath)}; kill -s ${shellQuote(signal)} "$$"; }`,
-        '',
-      ].join('\n');
-      let outcome: CommandRunResult | undefined;
-      const executor: CommandExecutorPort = {
-        run: async (argv, options) => {
-          const command = argv[0] === 'sh' && argv[1] === '-c'
-            ? ['sh', '-c', prefix + argv[2], ...argv.slice(3)]
-            : argv;
-          outcome = await local.run(command, options);
-          return outcome;
-        },
-      };
-      const result = await new DetachedGateJobs(executor, { root }).sweepFinished({
-        retentionSeconds: 3 * DAY,
-        maxRemovals: 10,
-        dryRun: false,
-        liveKeyHashes: [],
-        knownRunIds: [RUN_OWN],
-      });
-      expect(result).toEqual({ ok: false });
-      expect(outcome?.exitCode).toBe(1);
-      expect(outcome?.signal).toBeNull();
-      expect(outcome?.error).toBeUndefined();
-      expect(existsSync(recordPath)).toBe(true);
-      const tempPath = readFileSync(recordPath, 'utf8').trim();
-      expect(tempPath).not.toBe('');
-      expect(tempPath.startsWith(`${base}/`)).toBe(true);
-      expect(existsSync(tempPath)).toBe(false);
-    }
   });
 
   it('rejects knownRunIds over the cap or with invalid characters without running anything', async () => {
