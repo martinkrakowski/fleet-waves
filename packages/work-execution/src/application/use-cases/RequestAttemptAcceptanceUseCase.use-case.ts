@@ -488,6 +488,7 @@ export function nonPassingGatePredicatesOf(
   exitCode: number | null;
   outputEvidenceRef?: string;
   failingFiles?: readonly string[];
+  failingFilesTruncated?: true;
   detail?: string;
 }> {
   for (let run = onlyRun ?? GATE_SLOW_RUN_BASE + GATE_RUN_MAX; run >= (onlyRun ?? 0); run -= 1) {
@@ -501,6 +502,7 @@ export function nonPassingGatePredicatesOf(
         exitCode: number | null;
         outputEvidenceRef?: string;
         failingFiles?: readonly string[];
+        failingFilesTruncated?: true;
         detail?: string;
       };
     }> = [];
@@ -531,6 +533,7 @@ export function nonPassingGatePredicatesOf(
           ...(parsed.failingFiles === undefined || parsed.failingFiles.length === 0
             ? {}
             : { failingFiles: parsed.failingFiles }),
+          ...(parsed.failingFilesTruncated === true ? { failingFilesTruncated: true as const } : {}),
           ...(parsed.kind === 'diff-check' && parsed.detail.length > 0 ? { detail: parsed.detail } : {}),
         },
       });

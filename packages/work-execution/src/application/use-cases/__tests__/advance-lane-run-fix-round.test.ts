@@ -2002,7 +2002,8 @@ describe('AdvanceLaneRunUseCase fix-round prepare (K5-5)', () => {
         exitCode: 1,
         durationMs: 10,
         detail: 'exit code 1',
-        failingFiles: ['packages/other/src/broken.test.ts'],
+        // One owned file among them: a gate failing only outside the owned paths parks instead.
+        failingFiles: ['packages/other/src/broken.test.ts', 'packages/example/src/changed.test.ts'],
       }),
     });
 

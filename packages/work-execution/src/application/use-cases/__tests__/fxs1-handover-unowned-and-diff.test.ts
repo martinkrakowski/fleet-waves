@@ -19,6 +19,7 @@ import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneR
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
+import { LaneRunParkNoticeAdapter } from '../../../infrastructure/adapters/LaneRunParkNoticeAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
@@ -140,12 +141,19 @@ const diffEntry = (detail: unknown): ActionJournalEntryRecord =>
 async function prepareAfterFailedGate(
   entries: readonly ActionJournalEntryRecord[],
   manifest: string = manifestJson(),
-): Promise<{ readonly reasonCode: string; readonly prose: string }> {
+  options: { readonly slowGate?: boolean; readonly tail?: string } = {},
+): Promise<{
+  readonly reasonCode: string;
+  readonly prose: string;
+  readonly parked: { readonly reason: string } | null;
+  readonly summaries: readonly string[];
+}> {
   const runRepo = new LaneRunRepositoryAdapter();
   const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
   const executionJournal = new ExecutionJournalAdapter();
   const briefRequests: PrepareBriefPackageUseCaseRequest[] = [];
+  const summaries: string[] = [];
   let ulid = 0;
   const newUlid = (): string => '01JB00000000000000000000' + String(ulid++).padStart(2, '0');
 
@@ -182,7 +190,7 @@ async function prepareAfterFailedGate(
   const key = buildLaneRunStepKey({
     runId: RUN_ID,
     round: 0,
-    step: 'gate',
+    step: options.slowGate === true ? 'accept' : 'gate',
     seatIndex: 0,
     attemptOrdinal: null,
     head12: HEAD.slice(0, 12),
@@ -192,7 +200,11 @@ async function prepareAfterFailedGate(
     throw new Error('fixture must build a gate key');
   }
   await runJournal.append(laneRunIntentEntry(newUlid(), RUN_ID, key.key, null, NOW));
-  await runJournal.append(laneRunResultEntry(newUlid(), RUN_ID, key.key, 'completed', 'gate-failed', NOW, null));
+  await runJournal.append(
+    options.slowGate === true
+      ? laneRunResultEntry(newUlid(), RUN_ID, key.key, 'completed', 'acceptance-rejected', NOW, 'slow-gate')
+      : laneRunResultEntry(newUlid(), RUN_ID, key.key, 'completed', 'gate-failed', NOW, null),
+  );
   await runJournal.append(laneRunConductEntry(newUlid(), RUN_ID, 'fixing', NOW));
 
   const deps = {
@@ -208,7 +220,17 @@ async function prepareAfterFailedGate(
       readBriefManifest: async () => manifest,
       readBriefFile: async () => PROSE,
     },
-    workOrderRepo: { findWorkOrderById: async () => null },
+    workOrderRepo: {
+      findWorkOrderById: async () =>
+        options.tail === undefined ? null : { projectId: 'project-example-1', ownedPaths: ['packages/example/src'] },
+    },
+    evidenceArchive: { readArchivedEvidence: async () => options.tail ?? null },
+    parkNotice: new LaneRunParkNoticeAdapter({
+      recordAttentionItem: async (body) => {
+        summaries.push((body as { readonly summary: string }).summary);
+        return { outcome: 'raised' };
+      },
+    }),
     reviewRequest: {
       findReviewReceipt: async () => ({ outcome: 'not-found' }),
       findLatestReceiptOfKind: async () => ({ outcome: 'not-found' }),
@@ -255,6 +277,8 @@ async function prepareAfterFailedGate(
   return {
     reasonCode: (result.outcome === 'acted' ? result.reasonCode : result.outcome) ?? 'none',
     prose: briefRequests[0]?.proseMarkdown ?? '',
+    parked: (await runRepo.get(RUN_ID))?.parked ?? null,
+    summaries,
   };
 }
 
@@ -331,5 +355,61 @@ describe('fix handover after a failed gate', () => {
     ]);
     expect(reasonCode).toBe('prepared');
     expect(listUnder(prose, DIFF_HEADING)).toEqual(['ok.ts']);
+  });
+});
+
+const OUTSIDE = 'packages/example/test/old.test.ts';
+const TAIL = [
+  '@fleet/example:test:  FAIL  test/old.test.ts > Example suite > keeps the default page',
+  '@fleet/example:test: AssertionError: expected 2 to be 1',
+].join('\n');
+
+const archived = (index: number, failingFiles: readonly string[], extra: Record<string, unknown> = {}): ActionJournalEntryRecord =>
+  gateEntry(index, {
+    predicate: `command ${index}`,
+    kind: 'command',
+    failingFiles,
+    outputEvidenceRef: 'evidence://attempt-example-1/tail',
+    ...extra,
+  });
+
+describe('a gate that failed only outside the owned paths', () => {
+  it.each([false, true])('parks naming the file instead of preparing a fix round (slow gate %s)', async (slowGate) => {
+    const result = await prepareAfterFailedGate([archived(0, [OUTSIDE])], manifestJson(), { slowGate, tail: TAIL });
+    expect(result.prose).toBe('');
+    expect(result.parked?.reason).toBe('gate-unrelated');
+    expect(result.summaries).toHaveLength(1);
+    expect(result.summaries[0]).toContain(`failing test outside the run's allowed paths: ${OUTSIDE}`);
+    expect(result.summaries[0]).toContain('test: Example suite > keeps the default page');
+    expect(result.summaries[0]).toContain('excerpt: AssertionError: expected 2 to be 1');
+  });
+
+  it('withholds a secret-shaped excerpt and still names the file', async () => {
+    const tail = `${TAIL.split('\n')[0]}\n@fleet/example:test: Error: token ghp_${'a1B2'.repeat(9)}`;
+    const result = await prepareAfterFailedGate([archived(0, [OUTSIDE])], manifestJson(), { tail });
+    expect(result.summaries[0]).toContain(OUTSIDE);
+    expect(result.summaries[0]).not.toContain('ghp_');
+  });
+
+  it('prepares a fix round, naming the failing tests, when one failing file is owned', async () => {
+    const result = await prepareAfterFailedGate(
+      [archived(0, [OUTSIDE, 'packages/example/src/own.test.ts'])],
+      manifestJson(),
+      { tail: TAIL },
+    );
+    expect(result.reasonCode).toBe('prepared');
+    expect(result.parked).toBeNull();
+    expect(result.prose).toContain(`${OUTSIDE} > Example suite > keeps the default page`);
+    expect(result.prose).toContain('packages/example/src/own.test.ts');
+  });
+
+  it.each([
+    ['a second check names no file', [archived(0, [OUTSIDE]), archived(1, [])]],
+    ['the file list was cut', [archived(0, [OUTSIDE], { truncated: true })]],
+    ['the diff check failed too', [diffEntry('no list'), archived(1, [OUTSIDE])]],
+  ])('keeps the fix round when %s', async (_label, entries) => {
+    const result = await prepareAfterFailedGate(entries, manifestJson(), { tail: TAIL });
+    expect(result.reasonCode).toBe('prepared');
+    expect(result.parked).toBeNull();
   });
 });
