@@ -296,8 +296,10 @@ describe('AgyRunnerAdapter with a guard', () => {
 
   it('a failed pre-check that is not a changed pin is the same stop and names its check, never the pins', async () => {
     const withoutEvidence: AgyGuardCheckResult = { outcome: 'changed', reason: 'changed' };
+    // A sole left process is re-checked (agy-guard-recheck.test.ts); any other check is not.
+    const otherCheck = { ...failed, evidence: { ...failed.evidence!, checks: ['settings-rule' as const] } };
     for (const [answer, reason] of [
-      [failed, 'agy guard: check failed; security stop, do not retry (exit 1; process-left)'],
+      [otherCheck, 'agy guard: check failed; security stop, do not retry (exit 1; settings-rule)'],
       [withoutEvidence, 'agy guard: check failed; security stop, do not retry'],
     ] as const) {
       const agy = new FakeExecutor([]);
