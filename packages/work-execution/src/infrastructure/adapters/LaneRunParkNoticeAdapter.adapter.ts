@@ -20,6 +20,7 @@ import type {
 
 import { types } from 'node:util';
 
+import { agyGuardCheckText, readAgyGuardChecks } from '../../domain/agy-guard-check.js';
 import { LANE_RUN_PARK_REASONS } from '../../domain/lane-run-records.js';
 import { boundedParkCauses, PARK_CAUSE_ESCALATION_TOKENS, PARK_CAUSES_STATES, parkCauseLine, parkCausesStateText, parkCauseText, parkReasonHasCauses } from '../../domain/park-causes.js';
 import type { ParkCause, ParkCausesState } from '../../domain/park-causes.js';
@@ -398,6 +399,15 @@ function causesSummaryPart(request: LaneRunParkRequest): string {
   return '; causes: ' + parts.join('; ');
 }
 
+/** The attention summary's guard part: the call point, the exit code and the failed checks, re-read as closed codes. */
+function guardSummaryPart(request: LaneRunParkRequest): string {
+  const [check] = readAgyGuardChecks([request.agyGuardCheck]) ?? [];
+  if (check === undefined || check.outcome === 'clean') {
+    return '';
+  }
+  return `; agy guard check ${check.callPoint === 'before-run' ? 'before' : 'after'} the run: ${check.outcome} (${agyGuardCheckText(check)})`;
+}
+
 /** The wait ordinals this instance assigned to one run, per full head sha in first-seen order. */
 interface RunWaitOrdinals {
   highest: number;
@@ -576,7 +586,7 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       kind: PARK_ATTENTION_KIND,
       subject: { kind: 'run', ref: request.runId },
       workOrderId: request.workOrderId,
-      summary: `The conductor parked ${request.runId} with reason ${request.reason}${qualifier}${smallerUnitPart(request.reason)}${causesSummaryPart(request)}${occurrence}.`,
+      summary: `The conductor parked ${request.runId} with reason ${request.reason}${qualifier}${smallerUnitPart(request.reason)}${causesSummaryPart(request)}${guardSummaryPart(request)}${occurrence}.`,
     };
     try {
       const answer = await recordAttentionItem(body, PARK_ACTOR);
