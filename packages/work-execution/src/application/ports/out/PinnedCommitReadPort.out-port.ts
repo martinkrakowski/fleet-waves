@@ -28,7 +28,24 @@ export interface PinnedCommitTokenRequest {
 
 export type PinnedTokenMention = 'mentioned' | 'not-mentioned' | 'unreadable';
 
+export interface PinnedCommitTestsRequest {
+  readonly repositoryPath: string;
+  /** The pinned commit: 40 to 64 lowercase hex characters. */
+  readonly commit: string;
+  /** Changed modules: file name without extension, the name up to its first dot, and the package folder. */
+  readonly modules: readonly { readonly name: string; readonly stem: string; readonly root: string }[];
+}
+
+export type PinnedTestsRead =
+  | { readonly status: 'read'; readonly paths: readonly string[] }
+  | { readonly status: 'unreadable' };
+
 export interface PinnedCommitReadPort {
+  /**
+   * The test files of the commit that import a module of their own package or are named after one. Optional so a port built
+   * before it stays valid; an unbound port adds no warning.
+   */
+  findReferencingTests?(request: PinnedCommitTestsRequest): Promise<PinnedTestsRead>;
   readKind(request: PinnedCommitReadRequest): Promise<PinnedPathKind>;
   readText(request: PinnedCommitReadRequest): Promise<PinnedTextRead>;
   /** Whether a commit message reachable from the pinned commit names the token as a whole word, in any case. */
