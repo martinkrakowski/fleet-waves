@@ -4,7 +4,8 @@
  * CommandExecutorPort. The executor must be a LOCAL one: the argv below is
  * itself the ssh invocation, so it is never wrapped in a second ssh to the
  * lane host. The argv is fixed — `ssh -o BatchMode=yes <alias> <command>` —
- * with no shell, no interpolation, no `env`, no `cwd` and no `input`.
+ * with no shell, no interpolation, no `env`, no `cwd` and no `input`, under a
+ * fixed time limit; a check that reaches it has no exit status.
  *
  * Exit 0 is clean, 75 busy, 255 (ssh's own failure) or no exit status
  * unavailable, and any other exit changed: the guard did not pass, and the
@@ -29,6 +30,12 @@ const GUARD_ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** The installation parser's command rule, duplicated on purpose. */
 const GUARD_COMMAND = /^[A-Za-z0-9_./-]+ --check-hashes$/;
 const GUARD_COMMAND_MAX = 512;
+
+/**
+ * The time limit of one check: far past a normal one (seconds), and well inside the conductor's
+ * five-minute lease even with the 60 s of re-checks before a run.
+ */
+export const AGY_GUARD_TIMEOUT_MS = 120_000;
 
 const EXIT_BUSY = 75;
 const EXIT_SSH_FAILURE = 255;
@@ -72,7 +79,9 @@ export class AgyGuardAdapter implements AgyGuardPort {
       return answer('unavailable', null, ['not-run']);
     }
     try {
-      const result = await executor.run(['ssh', '-o', 'BatchMode=yes', sshAlias, command]);
+      const result = await executor.run(['ssh', '-o', 'BatchMode=yes', sshAlias, command], {
+        timeoutMs: AGY_GUARD_TIMEOUT_MS,
+      });
       const code = result.exitCode;
       if (code === 0) return answer('clean', code, []);
       if (code === null || code === undefined) return answer('unavailable', null, ['no-exit-status']);

@@ -37,7 +37,7 @@ export const AGY_GUARD_CHECK_CODES = [
   'hashes-unreadable', 'no-baseline', 'processes-unreadable', 'scan-failed',
   // Any other `STOP:` line: the guard refused its own set-up before it checked anything.
   'guard-setup',
-  // A failing exit whose text names no known check.
+  // A failing exit whose text names no known check, or holds a failure line that names none.
   'unclassified',
   // The check gave no verdict: ssh failed, no exit status came back, or it was never started.
   'ssh-failed', 'no-exit-status', 'not-run',
@@ -79,7 +79,13 @@ export function agyGuardCheckRecord(
 /** The guard writes a few lines and a short listing; no more than this much of its text is read. */
 const GUARD_TEXT_MAX = 65_536;
 
-/** The failed checks named in the text a failing guard wrote to standard error; `unclassified` when it names none. */
+/** How the guard indents the listings under a failure line (changed files, left processes). */
+const GUARD_DETAIL_INDENT = '    ';
+
+/**
+ * The failed checks named in the text a failing guard wrote to standard error. `unclassified` when it names
+ * none, and beside the named ones when any other line is not a listing, or the text is too long to read whole.
+ */
 export function agyGuardFailedChecks(text: string): readonly AgyGuardCheckCode[] {
   const found = new Set<string>();
   for (const line of text.slice(0, GUARD_TEXT_MAX).split('\n')) {
@@ -88,8 +94,11 @@ export function agyGuardFailedChecks(text: string): readonly AgyGuardCheckCode[]
       found.add(known[0]);
     } else if (line.startsWith('STOP: ')) {
       found.add('guard-setup');
+    } else if (line.trim() !== '' && !line.startsWith(GUARD_DETAIL_INDENT)) {
+      found.add('unclassified');
     }
   }
+  if (text.length > GUARD_TEXT_MAX) found.add('unclassified');
   return found.size === 0 ? ['unclassified'] : AGY_GUARD_CHECK_CODES.filter((code) => found.has(code));
 }
 
