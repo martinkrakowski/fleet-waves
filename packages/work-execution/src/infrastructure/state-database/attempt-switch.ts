@@ -4,6 +4,10 @@
  * kept in quarantine, the database row is set to `database` and the file is
  * replaced by the store marker.
  *
+ * A switch that stopped between the last two steps leaves a `database` row
+ * beside a file that is no marker. The next switch puts the row back to
+ * `shadow`, provided the file holds every row at its revision or a later one.
+ *
  * The file, the lease, the error lines and the rows come from disk and pass the
  * stores' own bounded readers and parsers. Results carry reason codes and
  * counts, never a path or record text.
@@ -119,12 +123,21 @@ function hasDatabaseFile(stateDir: string): boolean {
   }
 }
 
-/** The rows of a store whose row is not `database`; no table is ever created. */
-function readShadowRows(database: StateDatabase, stateDir: string): Map<string, AttemptRecord> {
+/** Refuses a database without the schema; no table is ever created. */
+function assertSchema(database: StateDatabase): void {
   const version = database.read((statements) => statements.get('PRAGMA user_version'));
   if ((version as { user_version?: unknown } | undefined)?.user_version === 0) throw new Refused('no-shadow');
   ensureWorkExecutionSchema(database);
-  const source: AttemptRowSource = { parse: parseVersionedAttemptStateRecord, filePath: databasePath(stateDir) };
+}
+
+const rowSource = (stateDir: string): AttemptRowSource => ({
+  parse: parseVersionedAttemptStateRecord,
+  filePath: databasePath(stateDir),
+});
+
+/** The rows of a store whose row is not `database`. */
+function readShadowRows(database: StateDatabase, stateDir: string): Map<string, AttemptRecord> {
+  const source = rowSource(stateDir);
   const rows = database.read((statements) => {
     stateOf(statements);
     return readAllAttemptRows(statements, source);
@@ -146,6 +159,34 @@ function sameRecords(file: Map<string, AttemptRecord>, rows: Map<string, Attempt
   return [...file].every(([id, record]) => {
     const row = rows.get(id);
     return row !== undefined && sortedForm(row) === sortedForm(record);
+  });
+}
+
+/** True when the file's copy of a row is a later revision of it, or the same record. */
+function fileCovers(inFile: AttemptRecord | undefined, row: AttemptRecord): boolean {
+  if (inFile === undefined) return false;
+  const ahead = (inFile.revision ?? 0) - (row.revision ?? 0);
+  return ahead > 0 || (ahead === 0 && sortedForm(inFile) === sortedForm(row));
+}
+
+/**
+ * Called when the file is no marker. A `database` row beside it is a switch that did not finish: it goes back to
+ * `shadow` when the file is at least as new as every row, and nothing changes otherwise.
+ */
+function reopenInterruptedSwitch(
+  database: StateDatabase,
+  stateDir: string,
+  file: Map<string, AttemptRecord>,
+  nowIso: string,
+): void {
+  database.write((statements) => {
+    const row = statements.get(SELECT_STATE, 'attempts') as StoreState | undefined;
+    if (row?.mode !== 'database') return;
+    const rows = readAllAttemptRows(statements, rowSource(stateDir));
+    if (!rows.every((entry) => fileCovers(file.get(entry.id), entry))) {
+      throw new Refused('interrupted-switch-ambiguous');
+    }
+    statements.run(UPDATE_STATE, 'shadow', row.generation, nowIso, 'attempts');
   });
 }
 
@@ -241,6 +282,8 @@ async function switchUnderLock(
   const file = await readFileSide(stateDir);
   const database = openStateDatabase({ filePath: databasePath(stateDir), create: false });
   try {
+    assertSchema(database);
+    reopenInterruptedSwitch(database, stateDir, file.records, nowIso);
     if (!sameRecords(file.records, readShadowRows(database, stateDir))) throw new Refused('stores-differ');
     await assertNoShadowErrors(stateDir);
     const backupName = file.bytes === null ? null : await keepBackup(stateDir, file.bytes);
@@ -264,7 +307,7 @@ function reasonOf(error: unknown): string {
 /**
  * Switches a shadow attempt store to the state database. It refuses while the
  * conductor driver lease is live and unless both sides hold the same records
- * with no shadow error line.
+ * with no shadow error line. Running it again recovers an interrupted switch.
  */
 export async function switchAttemptStoreToDatabase(
   stateDir: string,

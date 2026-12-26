@@ -242,6 +242,23 @@ describe('AgyWorktreeRunnerAdapter start', () => {
     expect(transfer.discard).toHaveBeenCalledTimes(1);
   });
 
+  it("hands over the inner runner's guard checks, also when the edits were refused", async () => {
+    const { runner, inner, transfer } = harness();
+    const check = { callPoint: 'after-run', outcome: 'clean' };
+    const asked: string[] = [];
+    Object.assign(inner, {
+      takeAgyGuardChecks: (attemptId: string) => {
+        asked.push(attemptId);
+        return [check];
+      },
+    });
+    transfer.collect.mockResolvedValue({ status: 'refused', reason: 'forbidden-path' });
+    await expect(runner.startSession(request)).resolves.toMatchObject({ outcome: 'refused' });
+    expect(runner.takeAgyGuardChecks(request.attemptId)).toEqual([check]);
+    expect(asked).toEqual([request.attemptId]);
+    expect(harness().runner.takeAgyGuardChecks(request.attemptId)).toEqual([]);
+  });
+
   it('keeps the copy when the inner start is blocked', async () => {
     const { runner, inner, transfer } = harness();
     inner.startSession.mockResolvedValue({ outcome: 'blocked', reason: 'busy' });

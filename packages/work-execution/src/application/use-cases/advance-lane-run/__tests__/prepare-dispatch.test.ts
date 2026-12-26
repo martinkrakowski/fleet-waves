@@ -35,6 +35,15 @@ describe('fixSeatForDispatch', () => {
 
     expect(fixSeatForDispatch(attempt, {
       modelAssignment: { seatTool: 'opencode', agent: 'lane' },
+    }, types.isProxy)).toMatchObject({ kind: 'seat' });
+
+    const namedAgy = {
+      ...attempt,
+      seatPlan: { ...attempt.seatPlan, fix: [{ id: 'fx1', model: 'beta-1', tool: 'agy', agent: 'lane' }] },
+      seatSelection: { ...attempt.seatSelection!, agent: 'lane' },
+    } as unknown as AttemptRecord;
+    expect(fixSeatForDispatch(namedAgy, {
+      modelAssignment: { seatTool: 'opencode', agent: 'lane' },
     }, types.isProxy)).toEqual({ kind: 'refused', detail: 'seat-not-expressible' });
 
     const agentAttempt = {
@@ -90,9 +99,20 @@ describe('fixSeatForDispatch', () => {
     expect(fixSeatForDispatch(longAgent, {
       modelAssignment: { seatTool: 'opencode', agent: 'lane' },
     }, types.isProxy)).toMatchObject({ kind: 'seat' });
-    // ... and an over-long seat agent in a run on another tool is still refused by that comparison.
+    // ... and so is one in a run on another tool, while an agy seat with an over-long agent is refused.
     expect(fixSeatForDispatch(longAgent, {
       modelAssignment: { seatTool: 'agy', agent: 'lane' },
+    }, types.isProxy)).toMatchObject({ kind: 'seat' });
+    const longAgy = {
+      ...attempt,
+      seatPlan: {
+        ...attempt.seatPlan,
+        fix: [{ id: 'fx1', model: 'beta-1', tool: 'agy', agent: 'a'.repeat(257) }],
+      },
+      seatSelection: { ...attempt.seatSelection!, tool: 'agy', agent: 'a'.repeat(257) },
+    } as unknown as AttemptRecord;
+    expect(fixSeatForDispatch(longAgy, {
+      modelAssignment: { seatTool: 'opencode' },
     }, types.isProxy)).toEqual({ kind: 'refused', detail: 'seat-not-expressible' });
 
     // The same seat under a readable assignment that names no agent is the

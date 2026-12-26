@@ -36,7 +36,7 @@ function isHeadCiReason(value: unknown): boolean {
 export class CiStateAdapter implements CiStatePort {
   constructor(private readonly delegates: CiStateDelegates = {}) {}
 
-  async readHeadCiState({ headSha }: ReadHeadCiStateRequest): Promise<HeadCiStateRead> {
+  async readHeadCiState({ headSha, attestation }: ReadHeadCiStateRequest): Promise<HeadCiStateRead> {
     if (!HEAD_PATTERN.test(headSha)) {
       return { headSha, state: 'unknown', reason: 'invalid-head' };
     }
@@ -45,7 +45,10 @@ export class CiStateAdapter implements CiStatePort {
     }
     let answer: InspectHeadCiStateResult;
     try {
-      answer = await this.delegates.inspectHeadCiState({ candidateHeadSha: headSha });
+      answer = await this.delegates.inspectHeadCiState({
+        candidateHeadSha: headSha,
+        ...(attestation === undefined ? {} : { attestation }),
+      });
     } catch {
       return { headSha, state: 'unknown', reason: 'unreadable' };
     }

@@ -42,6 +42,7 @@ import { LANE_RUN_JOURNAL_ENTRY_VERSION } from '../lane-run-journal.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalEntryKind, LaneRunJournalOutcome } from '../lane-run-journal.js';
 import type { LaneRunStateValue } from '../value-objects/LaneRunState.vo.js';
 import { pricingSafe, type TelemetrySpan } from '../run-telemetry.js';
+import type { AgyGuardCheckRecord } from '../agy-guard-check.js';
 import type { AttemptRecord } from '../execution-records.js';
 
 const SALT = 'example-telemetry-salt-0123456789abcdef0123456789abcdef';
@@ -758,6 +759,92 @@ describe('laneRunSpans attempt and usage spans (OT1b-2)', () => {
   });
 });
 
+const GUARD_REFUSED: AgyGuardCheckRecord = {
+  callPoint: 'before-run',
+  outcome: 'failed',
+  hostName: 'example-host',
+  checkedAtIso: time(3),
+  durationMs: 1500,
+  exitCode: 1,
+  checks: ['settings-rule', 'process-left'],
+};
+
+describe('agy-guard spans', () => {
+  const refusedAttempt = {
+    id: ATTEMPT_ID,
+    state: 'cancelled',
+    dispatchRevision: 1,
+    agyGuardChecks: [GUARD_REFUSED],
+  } as unknown as AttemptRecord;
+
+  function dispatchJournal(): LaneRunJournalEntryRecord[] {
+    entryCounter = 0;
+    return [
+      entry('intent', { key: DISPATCH_KEY, recordedAtIso: time(3), mintedId: ATTEMPT_ID }),
+      stepResult(DISPATCH_KEY, 5),
+      conductOf('stopped', 6),
+    ];
+  }
+
+  it('a start the guard refused gets one guard span under its dispatch step, without the host', () => {
+    const { spans } = laneRunSpans(hmac, factsOf(dispatchJournal(), 'example', [refusedAttempt]));
+    const guard = spans.filter((span) => span.name === 'agy-guard');
+    expect(guard).toHaveLength(1);
+    expect(guard[0]).toMatchObject({
+      kind: 'GUARDRAIL',
+      parentSpanId: spanNamed(spans, 'dispatch')?.spanId,
+      startIso: time(3),
+      endIso: '2026-10-29T10:00:04.500Z',
+      status: { code: 'error', reasonCode: null },
+    });
+    expect(guard[0]?.attributes).toMatchObject({
+      'fleet.guard.call_point': 'before-run',
+      'fleet.guard.outcome': 'failed',
+      'fleet.guard.exit_code': 1,
+      'fleet.guard.duration_ms': 1500,
+      'fleet.guard.failed_checks': 'settings-rule+process-left',
+    });
+    expect(JSON.stringify(spans)).not.toContain('example-host');
+  });
+
+  it('gives the checks before and after a run their own ids and no failed checks to a clean one', () => {
+    const clean: AgyGuardCheckRecord = { ...GUARD_REFUSED, outcome: 'clean', exitCode: 0, checks: [] };
+    const attempt = { ...refusedAttempt, agyGuardChecks: [clean, { ...GUARD_REFUSED, callPoint: 'after-run' as const }] };
+    const { spans } = laneRunSpans(hmac, factsOf(dispatchJournal(), 'example', [attempt]));
+    const guard = spans.filter((span) => span.name === 'agy-guard');
+    expect(new Set(guard.map((span) => span.spanId)).size).toBe(2);
+    expect(guard[0]?.status.code).toBe('ok');
+    expect(guard[0]?.attributes).not.toHaveProperty('fleet.guard.failed_checks');
+  });
+
+  it('gives two checks at one call point their own ids, the same on every export', () => {
+    const attempt = { ...refusedAttempt, agyGuardChecks: [GUARD_REFUSED, { ...GUARD_REFUSED, durationMs: 800 }] };
+    const ids = () =>
+      laneRunSpans(hmac, factsOf(dispatchJournal(), 'example', [attempt]))
+        .spans.filter((span) => span.name === 'agy-guard')
+        .map((span) => span.spanId);
+    expect(new Set(ids()).size).toBe(2);
+    expect(ids()).toEqual(ids());
+  });
+
+  it('drops a check whose duration is out of bounds and keeps the rest of the trace', () => {
+    const huge = { ...GUARD_REFUSED, durationMs: Number.MAX_SAFE_INTEGER };
+    const attempt = { ...refusedAttempt, agyGuardChecks: [huge, GUARD_REFUSED] };
+    const { spans } = laneRunSpans(hmac, factsOf(dispatchJournal(), 'example', [attempt]));
+    expect(spans.filter((span) => span.name === 'agy-guard')).toHaveLength(1);
+    expect(spanNamed(spans, 'dispatch')).toBeDefined();
+  });
+
+  it('sends none for an attempt that is not terminal or that no dispatch key minted', () => {
+    const control = laneRunSpans(hmac, factsOf(dispatchJournal(), 'example', [refusedAttempt]));
+    expect(spanNamed(control.spans, 'agy-guard')).toBeDefined();
+    const running = { ...refusedAttempt, state: 'running' as const };
+    const other = { ...refusedAttempt, id: 'attempt-example-2' };
+    const { spans } = laneRunSpans(hmac, factsOf(dispatchJournal(), 'example', [running, other]));
+    expect(spanNamed(spans, 'agy-guard')).toBeUndefined();
+  });
+});
+
 describe('attemptTraceSpans (OT1b-2)', () => {
   const HAND_ATTEMPT_ID = 'attempt-hand-run-1';
 
@@ -862,6 +949,12 @@ describe('attemptTraceSpans (OT1b-2)', () => {
     expect(review.attributes['fleet.review.result']).toBe('pass');
     expect(review.attributes['fleet.review.findings.major']).toBe(1);
     expect(review.attributes['fleet.review.findings.nit']).toBe(3);
+  });
+
+  it('hangs a guard check of a hand-run attempt under the attempt span', () => {
+    const attempt = makeHandAttempt({ agyGuardChecks: [GUARD_REFUSED] });
+    const { spans } = attemptTraceSpans(hmac, handFacts({ attempt }));
+    expect(spanNamed(spans, 'agy-guard')?.parentSpanId).toBe(spanNamed(spans, 'attempt')?.spanId);
   });
 
   it('derives the attempt, usage, gate receipt and review receipt span ids from the §3.4 table', () => {

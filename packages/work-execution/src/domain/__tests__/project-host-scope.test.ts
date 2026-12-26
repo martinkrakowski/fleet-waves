@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { containerPathMatches, hostServesProject } from '../project-host-scope.js';
+import { containerPathMatches, hostServesProject, noProjectHostDetail } from '../project-host-scope.js';
 
 const PROJECT_ID = 'project-example-1';
 const DIGEST = '0123456789abcdef'.repeat(2);
@@ -33,6 +33,15 @@ describe('hostServesProject', () => {
     expect(hostServesProject(declared, platform([]))).toBe(false);
     expect(hostServesProject(declared, other(['lane-example']))).toBe(true);
     expect(hostServesProject({ ...OPENCODE, projects: [] }, platform(['lane-example']), true)).toBe(false);
+  });
+});
+
+describe('noProjectHostDetail', () => {
+  it('names an agy host that needs a clone entry', () => {
+    const detail = noProjectHostDetail(PROJECT_ID);
+    expect(detail).toContain(`no lane-runner host serves project '${PROJECT_ID}'`);
+    expect(detail).toContain('host whose opencode server can see its clone');
+    expect(detail).toContain('an agy host serves the project only when the profile has a clone entry for it');
   });
 });
 

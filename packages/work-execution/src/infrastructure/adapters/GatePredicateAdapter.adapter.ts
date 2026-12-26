@@ -53,7 +53,8 @@ import type {
 } from '../../application/ports/out/LaneDiffCheckPort.out-port.js';
 import { sshHostOf } from './HostdExecutor.adapter.js';
 import { GateSlotBudget, readGateSlotCapacity } from './GateSlotBudget.helper.js';
-import { extractFailingFiles } from './GateFailingFile.helper.js';
+import { readFailingFiles } from './GateFailingFile.helper.js';
+import type { FailingFiles } from './GateFailingFile.helper.js';
 import { acquireRelayGateLock } from './RelayGateLock.helper.js';
 import {
   DECLARED_VALUE_MAX_BYTES as BATCH_DECLARED_VALUE_MAX_BYTES,
@@ -836,11 +837,16 @@ function skipped(
   };
 }
 
-function failingFileFields(failingFiles: readonly string[]): {
+function failingFileFields({ files, unplaced }: FailingFiles): {
   failingFiles: readonly string[];
   failingFile: string | null;
+  failingFilesTruncated?: true;
 } {
-  return { failingFiles, failingFile: failingFiles[0] ?? null };
+  return {
+    failingFiles: files,
+    failingFile: files[0] ?? null,
+    ...(unplaced ? { failingFilesTruncated: true as const } : {}),
+  };
 }
 
 function commandName(command: GateCommand, index: number): string {
@@ -1087,16 +1093,88 @@ export function fixedNoExitCause(run: CommandRunResult): string | null {
   return null;
 }
 
+/** The most of a runner error that is rewritten, far above the detail bound. */
+const MAX_SCANNED_ERROR_LENGTH = 2000;
+/** A name and its `=` or `:`; the value follows. */
+const NAMED_VALUE = /(?<![\w.-])([\w.-]+)["']? ?[=:] ?/g;
+const PRIVATE_NAME = /key|token|secret|pass|pwd|auth|credential|cookie|session/i;
+/** One value, quoted or not, with the scheme word that may stand before it. */
+const VALUE_TEXT = /(?:(?:bearer|basic|digest|token) )?(?:"(?:\\.|[^"\\])*"?|'[^']*'?|`[^`]*`?|\S*)/iy;
+const USER_AT_HOST = /(?<![^\s'"()<>,;=[\]{}/@])[^\s'"()<>,;=[\]{}/@]+@[^\s'"()<>,;=:[\]{}/@]+/g;
+const WINDOWS_PATH = /(?:(?<![A-Za-z0-9])[A-Za-z]:\\|\\\\)[^\s'"]*/g;
+/** A stretch that may be a path: everything up to a space, quote or closing mark. */
+const PATH_CANDIDATE = /[^\s'",;:)\]]+/g;
+const LONG_RUN = /[A-Za-z0-9+/_=-]{20,}/g;
+
+/** The text with the value behind every private-sounding name replaced. A cookie takes the rest of the line. */
+function withoutNamedValues(text: string): string {
+  let out = '';
+  let kept = 0;
+  for (const match of text.matchAll(NAMED_VALUE)) {
+    const name = match[1]!;
+    const start = match.index + match[0].length;
+    if (start < kept || !PRIVATE_NAME.test(name)) continue;
+    VALUE_TEXT.lastIndex = start;
+    const value = VALUE_TEXT.exec(text)?.[0] ?? '';
+    out += text.slice(kept, start) + '<withheld>';
+    kept = /cookie/i.test(name) ? text.length : start + value.length;
+  }
+  return out + text.slice(kept);
+}
+
+/** `<path>` for an absolute path or one of several segments, keeping any opening marks before it. */
+function hiddenPath(candidate: string): string {
+  const opening = /^[([{<]*/.exec(candidate)![0];
+  const rest = candidate.slice(opening.length);
+  return rest.includes('/') && !/^\/+$/.test(rest) ? opening + '<path>' : candidate;
+}
+
+function withoutWorktreePath(text: string, worktreePath: string): string {
+  const root = worktreePath.replace(/(?<!\/)\/+$/, '');
+  if (root === '' || root === '/') return text;
+  const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // The root counts only where a path can begin, never in the middle of a longer one.
+  const before = `(?<![^\\s'"\`([{<=:])`;
+  return text.replace(new RegExp(before + escaped + `(?:/[^\\s'",;:)\\]]*)?(?=$|[\\s/:,;'")\\]])`, 'g'), '<worktree>');
+}
+
+/**
+ * A runner's error text as it may be shown: one line of printable ASCII, bounded, without private values, hosts or
+ * paths, and withheld whole when it has a known secret shape. Empty for anything that is not text.
+ */
+export function sanitiseRunnerError(error: unknown, worktreePath: string): string {
+  if (typeof error !== 'string') return '';
+  // eslint-disable-next-line no-control-regex
+  const line = error.replace(/[\x00-\x1f\x7f\s]+/g, ' ').trim();
+  // Seen whole before anything is rewritten, and once more with the characters that are dropped later removed.
+  const joined = line.replace(/[^\x20-\x7e]|[`@]/g, '');
+  if ([line, joined].some((text) => boundedDetail(text) === WITHHELD_DETAIL)) return WITHHELD_DETAIL;
+  const printable = line.replace(/[^\x20-\x7e]+/g, ' ').replace(/ +/g, ' ').trim();
+  const located = withoutWorktreePath(printable.slice(0, MAX_SCANNED_ERROR_LENGTH), worktreePath);
+  const shown = withoutNamedValues(located)
+    .replace(USER_AT_HOST, '<user-host>')
+    .replace(WINDOWS_PATH, '<path>')
+    .replace(PATH_CANDIDATE, hiddenPath)
+    .replace(/[`@]/g, '')
+    .replace(LONG_RUN, (run) => (/[A-Za-z]/.test(run) && /\d/.test(run) ? '<redacted>' : run));
+  return boundedDetail(shown);
+}
+
+function exitDetail(run: CommandRunResult, worktreePath: string): string {
+  if (run.exitCode !== null) return 'exit ' + String(run.exitCode);
+  const cause = fixedNoExitCause(run);
+  if (cause !== null) return 'no exit code (' + cause + ')';
+  const error = sanitiseRunnerError(run.error, worktreePath);
+  return error === '' ? 'no exit code' : 'no exit code: ' + error;
+}
+
 function detailForCommand(
   run: CommandRunResult,
   command: GateCommand,
   coverage: CheckCoverage | undefined,
+  worktreePath = '',
 ): string {
-  let exit = 'exit ' + String(run.exitCode);
-  if (run.exitCode === null) {
-    const cause = fixedNoExitCause(run);
-    exit = cause === null ? 'no exit code' : 'no exit code (' + cause + ')';
-  }
+  const exit = exitDetail(run, worktreePath);
   if (command.coverage === undefined) {
     return exit;
   }
@@ -3605,7 +3683,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // PT1a: a failing command's output may name the file that failed; only the
     // screened, repo-relative path is carried, never the output.
     const failing = verdict === 'fail'
-      ? failingFileFields(extractFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
+      ? failingFileFields(readFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
       : {};
     // GD2: only a failing command carries the bounded, redacted output tail.
     const tail = verdict === 'fail' ? boundedRedactedOutputTail(run.stdout, run.stderr) : undefined;
@@ -3616,7 +3694,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         verdict,
         exitCode: run.exitCode,
         durationMs: this.nowMs() - started,
-        detail: detailForCommand(run, command, undefined),
+        detail: detailForCommand(run, command, undefined, worktreePath),
         ...failing,
         ...(tail === undefined ? {} : { outputTail: tail }),
       };
@@ -3639,10 +3717,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
       verdict: coverageVerdict,
       exitCode: run.exitCode,
       durationMs: this.nowMs() - started,
-      detail: detailForCommand(run, command, coverage),
+      detail: detailForCommand(run, command, coverage, worktreePath),
       coverage,
       ...(coverageVerdict === 'fail'
-        ? failingFileFields(extractFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
+        ? failingFileFields(readFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
         : {}),
       ...(coverageTail === undefined ? {} : { outputTail: coverageTail }),
     };

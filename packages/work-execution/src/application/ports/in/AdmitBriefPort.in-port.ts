@@ -26,6 +26,11 @@ export interface AdmitBriefResult {
   /** Present, with `base`, only for a result that names a stored record. */
   readonly digest?: string;
   readonly base?: string;
+  /**
+   * Advice that never changes the verdict and is not stored: `test-not-listed: <path>` for an existing test of an
+   * owned module that the brief does not own, or `test-reference-check-unreadable`.
+   */
+  readonly warnings?: readonly string[];
 }
 
 export interface AdmitBriefPort {

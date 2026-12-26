@@ -1,6 +1,6 @@
 /**
  * The attribute allow-list of run telemetry (plan §3.2): the span kinds, the
- * `RUN_TELEMETRY_ATTRIBUTES` table (56 keys, each with a type and a
+ * `RUN_TELEMETRY_ATTRIBUTES` table (61 keys, each with a type and a
  * validator), the never-sent keys and prefixes, and the resource attributes.
  * This is what reaches Phoenix (Tier 2), so every key is named here before it
  * can be sent, and a value that fails its rule drops the attribute, never the
@@ -9,6 +9,7 @@
 
 import { containsSecretShape } from '@fleet/shared';
 import { readExactPlainRecord } from './plain-record-reads.js';
+import { AGY_GUARD_CALL_POINTS, AGY_GUARD_CHECK_CODES, AGY_GUARD_OUTCOMES } from './agy-guard-check.js';
 import { ATTEMPT_OUTCOMES } from './value-objects/AttemptOutcome.vo.js';
 import { LANE_RUN_STATES } from './value-objects/LaneRunState.vo.js';
 import { SEAT_PLAN_ROLES } from './value-objects/SeatPlan.vo.js';
@@ -236,6 +237,12 @@ export function isTelemetryParkQualifier(reason: unknown, qualifier: unknown): b
   }
 }
 
+/** One or more guard check codes joined by `+`, each once. */
+function isGuardCheckList(value: unknown): boolean {
+  const codes = typeof value === 'string' ? value.split('+') : [];
+  return codes.length > 0 && new Set(codes).size === codes.length && codes.every(oneOf(AGY_GUARD_CHECK_CODES));
+}
+
 const digest: TelemetryAttributeRule = { type: 'string', check: (v) => typeof v === 'string' && TELEMETRY_DIGEST_PATTERN.test(v) };
 const result: TelemetryAttributeRule = { type: 'string', check: oneOf(TELEMETRY_RESULTS) };
 const count: TelemetryAttributeRule = { type: 'int', check: isCount };
@@ -299,6 +306,11 @@ export const RUN_TELEMETRY_ATTRIBUTES: Readonly<Record<string, TelemetryAttribut
   'fleet.cost.basis': { type: 'string', check: oneOf(TELEMETRY_COST_BASES) },
   'fleet.pr.number': { type: 'int', check: intIn(1, Number.MAX_SAFE_INTEGER) },
   'fleet.head12': { type: 'string', check: (v) => typeof v === 'string' && HEAD12_PATTERN.test(v) },
+  'fleet.guard.call_point': { type: 'string', check: oneOf(AGY_GUARD_CALL_POINTS) },
+  'fleet.guard.outcome': { type: 'string', check: oneOf(AGY_GUARD_OUTCOMES) },
+  'fleet.guard.exit_code': { type: 'int', check: intIn(0, 255) },
+  'fleet.guard.duration_ms': count,
+  'fleet.guard.failed_checks': { type: 'string', check: isGuardCheckList },
 });
 
 /** Set only by TelemetrySpan.build (OT1a-3); filterTelemetryAttributes drops them from input. */

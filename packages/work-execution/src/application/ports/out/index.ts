@@ -168,6 +168,8 @@ export * from "./TelemetryDispositionPort.out-port.js";
 export * from "./TrainHealthAttentionPort.out-port.js";
 export * from "./TrainHealthStateReadPort.out-port.js";
 export * from "./UsagePort.out-port.js";
+export * from "./WaitingStartPassPort.out-port.js";
+export * from "./WaitingStartStorePort.out-port.js";
 export * from "./WakeDeliveryLedgerPort.out-port.js";
 export * from "./WakeOrganizationPort.out-port.js";
 export * from "./WatchLogSourcePort.out-port.js";

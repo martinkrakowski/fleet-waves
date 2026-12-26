@@ -13,6 +13,7 @@
  * before being joined with `/`, so no two distinct component tuples collide.
  */
 
+import { AGY_GUARD_CALL_POINTS, type AgyGuardCallPoint } from './agy-guard-check.js';
 import { parseLaneRunKey, REQUEST_ID_PATTERN } from './lane-run-keys.js';
 import { readExactPlainRecord } from './plain-record-reads.js';
 import { LANE_RUN_ID_PATTERN, LANE_RUN_MAX_ROUND } from './lane-run-records.js';
@@ -342,6 +343,27 @@ export function usageCallIdentity(
       return null;
     }
     return mint(SPAN_IDENTITY_TEXT, identityText('usage', attemptText, 'msg', messageText));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `agy-guard/<attemptId>/r<dispatchRevision>/<callPoint>/<ordinal>`: one guard check of one dispatch of the
+ * attempt. The ordinal is the check's place among the recorded checks of the same call point, from 0.
+ */
+export function agyGuardIdentity(
+  attemptId: TelemetryHashInput,
+  dispatchRevision: number,
+  callPoint: AgyGuardCallPoint,
+  ordinal: number,
+): TelemetrySpanIdentity | null {
+  try {
+    const text = readText(HASH_INPUT_TEXT, attemptId);
+    if (text === null || !Number.isSafeInteger(dispatchRevision) || !AGY_GUARD_CALL_POINTS.includes(callPoint) || !Number.isSafeInteger(ordinal)) {
+      return null;
+    }
+    return mint(SPAN_IDENTITY_TEXT, identityText('agy-guard', text, `r${dispatchRevision}`, callPoint, String(ordinal)));
   } catch {
     return null;
   }

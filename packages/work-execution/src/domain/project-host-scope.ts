@@ -81,6 +81,7 @@ export function containerPathMatches(root: string, worktreePath: string): boolea
 export function noProjectHostDetail(projectId: string): string {
   return (
     `no lane-runner host serves project '${projectId}'; declare it in hosts.<name>.runner.projects ` +
-    `of the host whose opencode server can see its clone, and add that host to the project profile's clones`
+    `of the host whose opencode server can see its clone, and add that host to the project profile's clones; ` +
+    `an agy host serves the project only when the profile has a clone entry for it`
   );
 }

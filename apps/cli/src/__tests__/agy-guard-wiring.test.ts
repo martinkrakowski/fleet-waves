@@ -50,7 +50,7 @@ describe('buildAgyGuardOptions', () => {
       local,
     );
     expect(options?.settleSeconds).toBe(20);
-    expect(await options?.guard.check()).toEqual({ outcome: 'clean' });
+    expect(await options?.guard.check()).toMatchObject({ outcome: 'clean' });
     expect(local.argvs).toEqual([
       ['ssh', '-o', 'BatchMode=yes', 'guard-host', 'scripts/agy-lanes-host.sh --check-hashes'],
     ]);

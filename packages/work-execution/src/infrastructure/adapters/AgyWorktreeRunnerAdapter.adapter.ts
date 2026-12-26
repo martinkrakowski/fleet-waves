@@ -30,6 +30,7 @@ import type {
   WorktreeRunRef,
   WorktreeRunState,
 } from "../../application/ports/out/ExecutionRunnerPort.out-port.js";
+import type { AgyGuardCheckRecord } from "../../domain/agy-guard-check.js";
 import type { AttemptRecord, AttemptRunnerRecord } from "../../domain/execution-records.js";
 import {
   isSafeAgyWorktreePath,
@@ -94,6 +95,10 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
 
   describeRunner(): AttemptRunnerRecord | undefined {
     return this.options.inner.describeRunner();
+  }
+
+  takeAgyGuardChecks(attemptId: string): readonly AgyGuardCheckRecord[] {
+    return this.options.inner.takeAgyGuardChecks?.(attemptId) ?? [];
   }
 
   async startSession(rawRequest: StartRunnerSessionRequest): Promise<StartRunnerSessionResult> {
