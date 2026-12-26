@@ -164,6 +164,8 @@ describe('DispatchAttemptUseCase agy guard checks', () => {
   });
 
   it('a runner that reports none, reports nonsense or throws while reporting changes nothing', async () => {
+    const control = await dispatch(() => ({ outcome: 'refused', reason: 'no' }), () => [REFUSED]);
+    expect(control.saved.at(-1)?.agyGuardChecks).toEqual([{ ...REFUSED, hostName: HOST }]);
     const takes = [
       undefined,
       () => [],

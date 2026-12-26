@@ -711,9 +711,14 @@ function buildAgyGuardSpans(
   parentSpanId: string,
 ): void {
   const attemptInput = telemetryHashInput(attempt.id);
+  const seen = new Map<string, number>();
   for (const check of readAgyGuardChecks(attempt.agyGuardChecks) ?? []) {
+    const ordinal = seen.get(check.callPoint) ?? 0;
+    seen.set(check.callPoint, ordinal + 1);
     const identity =
-      attemptInput === null ? null : agyGuardIdentity(attemptInput, attempt.dispatchRevision ?? 0, check.callPoint);
+      attemptInput === null
+        ? null
+        : agyGuardIdentity(attemptInput, attempt.dispatchRevision ?? 0, check.callPoint, ordinal);
     if (identity === null) {
       ctx.rejected.count += 1;
       continue;

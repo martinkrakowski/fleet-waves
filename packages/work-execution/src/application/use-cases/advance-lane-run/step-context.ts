@@ -184,22 +184,45 @@ async function parkCausesFor(
   }
 }
 
+/** The park reasons a refused start can end in. */
+const REFUSED_START_PARK_REASONS: readonly LaneRunParkReason[] = [
+  'seat-plan-exhausted', 'fix-seats-exhausted', 'escalation-seat-unavailable', 'step-refused',
+];
+
+/** True when the run's latest step result is the refusal of the dispatch that minted the attempt. */
+async function endedOnRefusedStart(ctx: AdvanceStepContext, runId: string, attemptId: string): Promise<boolean> {
+  const entries = await ctx.deps.runJournal.listForRun(runId);
+  const last = [...entries].reverse().find((entry) => entry.kind === 'result' && parseLaneRunKey(entry.key)?.kind === 'step');
+  const parsed = last === undefined ? null : parseLaneRunKey(last.key);
+  return (
+    last?.outcome === 'refused' &&
+    parsed?.kind === 'step' &&
+    parsed.step === 'dispatch' &&
+    entries.some((entry) => entry.kind === 'intent' && entry.key === last.key && entry.mintedId === attemptId)
+  );
+}
+
 /**
- * The last guard check of the run's newest attempt when it was not clean, so the notice says why the
- * lane host refused the start. An attempt that cannot be read adds nothing and never blocks the notice.
+ * The last guard check of the run's newest attempt when it was not clean and the park follows from that
+ * start's refusal, so the notice says why the lane host refused it. A later park for another cause gets
+ * none. An attempt or journal that cannot be read adds nothing and never blocks the notice.
  */
 async function failedGuardCheckOf(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
+  reason: LaneRunParkReason,
 ): Promise<Pick<LaneRunParkRequest, 'agyGuardCheck'>> {
   const attemptId = record.attemptIds.at(-1);
-  if (attemptId === undefined) {
+  if (attemptId === undefined || !REFUSED_START_PARK_REASONS.includes(reason)) {
     return {};
   }
   try {
     const attempt = await ctx.deps.attemptRepo.findAttemptById(attemptId);
     const last = readAgyGuardChecks(attempt?.agyGuardChecks)?.at(-1);
-    return last === undefined || last.outcome === 'clean' ? {} : { agyGuardCheck: last };
+    if (last === undefined || last.outcome === 'clean') {
+      return {};
+    }
+    return (await endedOnRefusedStart(ctx, record.runId, attemptId)) ? { agyGuardCheck: last } : {};
   } catch {
     return {};
   }
@@ -242,7 +265,7 @@ export async function raiseParkNotice(
         ? { findings: parkedFindings }
         : {}),
       ...(causes === null ? {} : { causes: causes.causes, causesState: causes.state, ...(causes.escalation === null ? {} : { escalation: causes.escalation }) }),
-      ...(await failedGuardCheckOf(ctx, record)),
+      ...(await failedGuardCheckOf(ctx, record, reason)),
     };
     await parkNotice.recordParkAttention(parkRequest);
     if (parkNeedsOwnerQuestion(reason, qualifier)) {

@@ -18,7 +18,11 @@ import type {
   AgyGuardPort,
 } from '../../application/ports/out/AgyGuardPort.out-port.js';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
-import { agyGuardFailedChecks, type AgyGuardCheckCode } from '../../domain/agy-guard-check.js';
+import {
+  AGY_GUARD_DURATION_MS_MAX,
+  agyGuardFailedChecks,
+  type AgyGuardCheckCode,
+} from '../../domain/agy-guard-check.js';
 
 /** The installation parser's alias rule, duplicated on purpose. */
 const GUARD_ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -52,7 +56,7 @@ export class AgyGuardAdapter implements AgyGuardPort {
     ): AgyGuardCheckResult => {
       const evidence = {
         checkedAtIso: new Date(startedAt).toISOString(),
-        durationMs: Math.max(0, Math.round(now() - startedAt)),
+        durationMs: Math.min(AGY_GUARD_DURATION_MS_MAX, Math.max(0, Math.round(now() - startedAt))),
         exitCode,
         checks,
       };
