@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 import type {
   CommandExecutorPort,
@@ -24,7 +24,12 @@ import {
   buildAgyRunnerEnv,
   parseAgyRunResult,
 } from '../AgyRunnerAdapter.adapter.js';
+import {
+  AgyWorktreeRunnerAdapter,
+  type AgyCopyRunner,
+} from '../AgyWorktreeRunnerAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { RunnerForAttemptAdapter } from '../RunnerForAttemptAdapter.adapter.js';
 
 /**
  * Lane O14c2: the agy adapter runs on a fake `agy-run` script. The real agy is
@@ -1005,7 +1010,7 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
 
     const status = await adapter.inspectSession({
       attemptId: 'att-1',
-      sessionId: 'c-conv-1',
+      sessionId: 'agy-att-1',
       worktreePath: '/lanes/att-1',
       runner: agyRecord(),
     });
@@ -1032,7 +1037,7 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
 
     const status = await adapter.inspectSession({
       attemptId: 'att-1',
-      sessionId: 'c-conv-1',
+      sessionId: 'agy-att-1',
       worktreePath: '/lanes/att-1',
       runner: agyRecord(),
     });
@@ -1040,7 +1045,7 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
     expect(status.workerCommand).toBe('ended');
     expect(status.completionReceipt).toMatchObject({
       attemptId: 'att-1',
-      sessionId: 'c-conv-1',
+      sessionId: 'agy-att-1',
       authoritative: true,
       exitStatus: null,
       stoppedByRequest: false,
@@ -1054,7 +1059,7 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
 
     const status = await adapter.inspectSession({
       attemptId: 'att-1',
-      sessionId: 'c-conv-1',
+      sessionId: 'agy-att-1',
       worktreePath: '/lanes/att-1',
       runner: agyRecord(),
     });
@@ -1103,7 +1108,7 @@ describe('AgyRunnerAdapter records, inspect and stop', () => {
     } as AttemptRecord;
     const adapter = makeAdapter(lane, { resolveAttempt: () => attempt });
 
-    const status = await adapter.inspectSession({ attemptId: 'att-1', sessionId: 'c-conv-1' });
+    const status = await adapter.inspectSession({ attemptId: 'att-1', sessionId: 'agy-att-1' });
 
     expect(status.workerCommand).toBe('active');
     expect(await recordedArgv(lane)).toEqual([
@@ -2221,5 +2226,346 @@ describe('Hostile input at every level', () => {
       expect(await adapter.inspectWorktreeRun(ref)).toEqual(expect.objectContaining({ state: 'unknown' }));
     }
     expect(spawns).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Session and worktree calls against a worktree another attempt may hold
+// ---------------------------------------------------------------------------
+
+describe('AgyRunnerAdapter and its worktree wrapper on a shared worktree', () => {
+  const HOME = '/srv/home/worktrees/run-1';
+  const HELD = { outcome: 'refused', reason: 'Worktree is held by another agy attempt' };
+  const UNREAD = { outcome: 'unknown', reason: 'The recorded attempt could not be read' };
+  const NOTHING_OBSERVED = {
+    runnerReachable: 'unknown',
+    workspacePreparation: 'unprepared',
+    workerCommand: 'not-started',
+    completionReceipt: null,
+    artifactsCollected: false,
+  };
+
+  const ref = () => ({ attemptId: 'att-1', worktreePath: HOME, runner: agyRecord() });
+  const session = () => ({ ...ref(), sessionId: 'agy-att-1' });
+  const stop = () => ({ ...session(), gracePeriodSeconds: 1 });
+  const abort = () => ({ ...ref(), gracePeriodSeconds: 1 });
+
+  /** An executor on which a lane is running in every worktree: status exits 3, abort exits 0. */
+  function busyExecutor() {
+    const commands: string[] = [];
+    const executor: CommandExecutorPort = {
+      async run(argv: readonly string[]) {
+        commands.push(argv.join(' '));
+        const exitCode = argv[1] === '--status' ? 3 : 0;
+        return { exitCode, signal: null, stdout: '', stderr: '' };
+      },
+    };
+    return { executor, commands };
+  }
+
+  function direct(options: Partial<AgyRunnerAdapterOptions> = {}) {
+    const { executor, commands } = busyExecutor();
+    const adapter = new AgyRunnerAdapter({ executor, agyRunBin: '/opt/agy-run', ...options });
+    return { adapter, commands };
+  }
+
+  function wrapped(lookup?: AgyRunnerAdapterOptions['resolveActiveAttemptIdsForWorktree']) {
+    const { adapter: real, commands } = direct();
+    const inner = {
+      describeCapabilities: vi.fn(() => real.describeCapabilities()),
+      describeRunner: vi.fn(() => agyRecord()),
+      startSession: vi.fn<AgyCopyRunner['startSession']>(),
+      inspectSession: vi.fn<AgyCopyRunner['inspectSession']>((value) => real.inspectSession(value)),
+      stopSession: vi.fn<AgyCopyRunner['stopSession']>((value) => real.stopSession(value)),
+      inspectWorktreeRun: vi.fn<AgyCopyRunner['inspectWorktreeRun']>((value) =>
+        real.inspectWorktreeRun(value),
+      ),
+      abortWorktreeRun: vi.fn<AgyCopyRunner['abortWorktreeRun']>((value) =>
+        real.abortWorktreeRun(value),
+      ),
+    } satisfies AgyCopyRunner;
+    const transfer = {
+      seed: vi.fn(async () => ({ status: 'seeded' as const, seedTree: 'a'.repeat(40) })),
+      collect: vi.fn(async () => ({ status: 'applied' as const })),
+      discard: vi.fn(async () => ({ status: 'discarded' as const })),
+      exists: vi.fn(async () => ({ status: 'present' as const })),
+    };
+    const adapter = new AgyWorktreeRunnerAdapter({
+      inner,
+      transfer,
+      agyRoot: '/srv/agy/worktrees',
+      ...(lookup !== undefined ? { resolveActiveAttemptIdsForWorktree: lookup } : {}),
+    });
+    return { adapter, inner, transfer, commands };
+  }
+
+  /** Starts att-2 through the wrapper and leaves its inner start open until `end`. */
+  async function holdSuccessorStart(harness: ReturnType<typeof wrapped>) {
+    let end = (): void => undefined;
+    harness.transfer.exists.mockResolvedValueOnce({ status: 'absent' } as never);
+    const entered = new Promise<void>((resolve) => {
+      harness.inner.startSession.mockImplementation(() => {
+        resolve();
+        return new Promise((done) => {
+          end = () => done({ outcome: 'started', sessionId: 'conv-2', runner: agyRecord() });
+        });
+      });
+    });
+    const started = harness.adapter.startSession(
+      makeStartRequest({ attemptId: 'att-2', worktreePath: HOME }),
+    );
+    await entered;
+    return { started, end: () => end() };
+  }
+
+  const storedAttempt = (overrides: Partial<AttemptRecord>): AttemptRecord =>
+    ({
+      id: 'att-1',
+      sessionId: 'agy-att-1',
+      worktreePath: HOME,
+      runner: agyRecord(),
+      state: 'running',
+      completionReceipt: null,
+      ...overrides,
+    }) as AttemptRecord;
+
+  const receipt = (authoritative: boolean) =>
+    ({ completionReceipt: { authoritative } }) as unknown as Partial<AttemptRecord>;
+
+  it('does not probe or abort a successor lane when inspecting or stopping a finished or terminal attempt', async () => {
+    const terminal: Partial<AttemptRecord>[] = [
+      { state: 'cancelled' },
+      { state: 'collected' },
+      { state: 'ended', ...receipt(true) },
+    ];
+    for (const overrides of terminal) {
+      const { adapter, commands } = direct({ resolveAttempt: () => storedAttempt(overrides) });
+      await expect(adapter.inspectSession(session())).resolves.toMatchObject({
+        workerCommand: 'ended',
+        completionReceipt: { sessionId: 'agy-att-1', authoritative: true },
+      });
+      await expect(adapter.stopSession(stop())).resolves.toMatchObject({ outcome: 'terminated' });
+      expect(commands).toEqual([]);
+    }
+
+    // The same calls do reach the lane while the stored attempt does not show an end.
+    for (const overrides of [{ state: 'running' as const }, { state: 'ended' as const, ...receipt(false) }]) {
+      const { adapter, commands } = direct({ resolveAttempt: () => storedAttempt(overrides) });
+      await expect(adapter.inspectSession(session())).resolves.toMatchObject({ workerCommand: 'active' });
+      await adapter.stopSession(stop());
+      expect(commands).toEqual([
+        `/opt/agy-run --status --dir ${HOME}`,
+        `/opt/agy-run --abort --dir ${HOME}`,
+      ]);
+    }
+
+    // A later attempt on the worktree ends an earlier session without a stored record.
+    const later = direct({ resolveActiveAttemptIdsForWorktree: () => ['att-2'] });
+    await expect(later.adapter.inspectSession(session())).resolves.toMatchObject({ workerCommand: 'ended' });
+    await expect(later.adapter.stopSession(stop())).resolves.toMatchObject({ outcome: 'terminated' });
+    expect(later.commands).toEqual([]);
+
+    const lookup = vi.fn(async () => ['att-2']);
+    const homed = wrapped(lookup);
+    await expect(homed.adapter.inspectSession(session())).resolves.toMatchObject({ workerCommand: 'ended' });
+    await expect(homed.adapter.stopSession(stop())).resolves.toMatchObject({ outcome: 'terminated' });
+    expect(lookup.mock.calls).toEqual([[HOME], [HOME]]);
+    expect(homed.transfer.exists).not.toHaveBeenCalled();
+    expect(homed.transfer.discard).not.toHaveBeenCalled();
+    expect(homed.inner.inspectSession).not.toHaveBeenCalled();
+    expect(homed.inner.stopSession).not.toHaveBeenCalled();
+  });
+
+  it('refuses abortWorktreeRun when another active attempt holds the worktree', async () => {
+    const lookup = vi.fn(async () => ['att-1', 'att-2']);
+    const plain = direct({ resolveActiveAttemptIdsForWorktree: lookup });
+    await expect(plain.adapter.abortWorktreeRun(abort())).resolves.toEqual(HELD);
+    expect(plain.commands).toEqual([]);
+    expect(lookup).toHaveBeenCalledWith(HOME);
+
+    const homedLookup = vi.fn(async () => ['att-2']);
+    const homed = wrapped(homedLookup);
+    await expect(homed.adapter.abortWorktreeRun(abort())).resolves.toEqual(HELD);
+    expect(homedLookup).toHaveBeenCalledWith(HOME);
+    expect(homed.transfer.exists).not.toHaveBeenCalled();
+    expect(homed.transfer.discard).not.toHaveBeenCalled();
+    expect(homed.inner.abortWorktreeRun).not.toHaveBeenCalled();
+
+    // A start in flight holds the worktree even when the stored attempts do not show it.
+    const inFlight = wrapped(() => []);
+    const successor = await holdSuccessorStart(inFlight);
+    inFlight.transfer.exists.mockClear();
+    await expect(inFlight.adapter.abortWorktreeRun(abort())).resolves.toEqual(HELD);
+    expect(inFlight.transfer.exists).not.toHaveBeenCalled();
+    expect(inFlight.inner.abortWorktreeRun).not.toHaveBeenCalled();
+    successor.end();
+    await expect(successor.started).resolves.toMatchObject({ outcome: 'started' });
+    expect(inFlight.transfer.collect).toHaveBeenCalledTimes(1);
+
+    // A start that begins while the copy is looked for is left alone as well.
+    const racing = wrapped(() => []);
+    let successorDuringLook: Awaited<ReturnType<typeof holdSuccessorStart>> | undefined;
+    racing.transfer.exists.mockImplementationOnce(async () => {
+      successorDuringLook = await holdSuccessorStart(racing);
+      return { status: 'present' };
+    });
+    await expect(racing.adapter.abortWorktreeRun(abort())).resolves.toEqual(HELD);
+    expect(racing.inner.abortWorktreeRun).not.toHaveBeenCalled();
+    successorDuringLook?.end();
+    await expect(successorDuringLook?.started).resolves.toMatchObject({ outcome: 'started' });
+  });
+
+  it('keeps inspectWorktreeRun truthful for running lanes and allows orphan abort when no active attempt exists', async () => {
+    for (const ids of [[], ['att-2']]) {
+      const { adapter } = direct({ resolveActiveAttemptIdsForWorktree: () => ids });
+      await expect(adapter.inspectWorktreeRun(ref())).resolves.toEqual({
+        state: 'running',
+        sessionId: 'agy-att-1',
+      });
+      const homed = wrapped(() => ids);
+      await expect(homed.adapter.inspectWorktreeRun(ref())).resolves.toMatchObject({ state: 'running' });
+      expect(homed.transfer.discard).not.toHaveBeenCalled();
+    }
+
+    const orphan = direct({ resolveActiveAttemptIdsForWorktree: () => [] });
+    await expect(orphan.adapter.abortWorktreeRun(abort())).resolves.toMatchObject({ outcome: 'aborted' });
+    expect(orphan.commands).toEqual([`/opt/agy-run --abort --dir ${HOME}`]);
+
+    const homedOrphan = wrapped(() => []);
+    await expect(homedOrphan.adapter.abortWorktreeRun(abort())).resolves.toMatchObject({ outcome: 'aborted' });
+    expect(homedOrphan.inner.abortWorktreeRun).toHaveBeenCalledTimes(1);
+    expect(homedOrphan.transfer.discard).toHaveBeenCalledTimes(1);
+
+    const successor = wrapped();
+    const held = await holdSuccessorStart(successor);
+    await expect(successor.adapter.inspectWorktreeRun(ref())).resolves.toEqual({
+      state: 'running',
+      sessionId: 'agy-att-2',
+    });
+    held.end();
+    await held.started;
+  });
+
+  it('fails closed when active-attempt worktree lookup throws or returns an invalid value', async () => {
+    let trapped = 0;
+    const trap = (): never => {
+      trapped += 1;
+      throw new Error('trap');
+    };
+    const getterArray: unknown[] = [];
+    Object.defineProperty(getterArray, 0, { enumerable: true, get: trap });
+    const proxied = new Proxy(['att-1'], { get: trap, ownKeys: trap, getPrototypeOf: trap });
+    const answers: readonly (() => unknown)[] = [
+      () => {
+        throw new Error('lookup');
+      },
+      () => Promise.reject(new Error('lookup')),
+      () => null,
+      () => undefined,
+      () => Promise.resolve(null),
+      () => ({}),
+      () => 42,
+      () => 'att-1',
+      // eslint-disable-next-line no-sparse-arrays -- the hole is the case under test
+      () => ['att-1', , 'att-1'],
+      () => proxied,
+      () => getterArray,
+      () => ({ length: 1_000_000_000, 0: 'att-1' }),
+      () => new Array(1_000_000_000),
+      () => Array.from({ length: 65 }, () => 'att-1'),
+      () => [7],
+      () => [''],
+      () => Object.assign(['att-1'], { constructor: 'x' }),
+    ];
+    for (const answer of answers) {
+      const lookup = answer as NonNullable<AgyRunnerAdapterOptions['resolveActiveAttemptIdsForWorktree']>;
+      const plain = direct({ resolveActiveAttemptIdsForWorktree: lookup });
+      await expect(plain.adapter.inspectSession(session())).resolves.toEqual(NOTHING_OBSERVED);
+      await expect(plain.adapter.stopSession(stop())).resolves.toEqual(UNREAD);
+      await expect(plain.adapter.abortWorktreeRun(abort())).resolves.toEqual(UNREAD);
+      expect(plain.commands).toEqual([]);
+
+      const homed = wrapped(lookup);
+      await expect(homed.adapter.inspectSession(session())).resolves.toEqual(NOTHING_OBSERVED);
+      await expect(homed.adapter.stopSession(stop())).resolves.toEqual(UNREAD);
+      await expect(homed.adapter.abortWorktreeRun(abort())).resolves.toEqual(UNREAD);
+      expect(homed.transfer.exists).not.toHaveBeenCalled();
+      expect(homed.commands).toEqual([]);
+    }
+    expect(trapped).toBe(0);
+  });
+
+  it('accepts 64 active ids that all name the asking attempt', async () => {
+    const { adapter, commands } = direct({
+      resolveActiveAttemptIdsForWorktree: () => Array.from({ length: 64 }, () => 'att-1'),
+    });
+    await expect(adapter.abortWorktreeRun(abort())).resolves.toMatchObject({ outcome: 'aborted' });
+    expect(commands).toEqual([`/opt/agy-run --abort --dir ${HOME}`]);
+  });
+
+  it('refuses reserved keys, accessors and proxies on agy session and worktree requests', async () => {
+    let trapped = 0;
+    const trap = (): never => {
+      trapped += 1;
+      throw new Error('trap');
+    };
+    const withKey = (base: object, key: string): object =>
+      Object.defineProperty({ ...base }, key, { value: { polluted: true }, enumerable: true });
+    const bad: readonly ((base: object) => unknown)[] = [
+      () => null,
+      () => undefined,
+      () => [],
+      () => ({ length: 1_000_000_000 }),
+      (base) => ({ ...base, length: 1_000_000_000 }),
+      (base) => withKey(base, '__proto__'),
+      (base) => withKey(base, 'constructor'),
+      (base) => withKey(base, 'prototype'),
+      (base) => ({ ...base, runner: withKey(agyRecord(), '__proto__') }),
+      (base) => Object.defineProperty({ ...base }, 'attemptId', { enumerable: true, get: trap }),
+      (base) => new Proxy(base, { get: trap, ownKeys: trap, getPrototypeOf: trap, has: trap }),
+      (base) => ({ ...base, attemptId: 1 }),
+      (base) => ({ ...base, worktreePath: 1 }),
+    ];
+    const lookup = vi.fn(() => []);
+    const resolveAttempt = vi.fn(() => null);
+    const plain = direct({ resolveActiveAttemptIdsForWorktree: lookup, resolveAttempt });
+    const homed = wrapped(lookup);
+    for (const make of bad) {
+      for (const adapter of [plain.adapter, homed.adapter]) {
+        await expect(adapter.inspectSession(make(session()) as never)).resolves.toEqual(NOTHING_OBSERVED);
+        await expect(adapter.inspectWorktreeRun(make(ref()) as never)).resolves.toMatchObject({
+          state: 'unknown',
+        });
+        await expect(adapter.stopSession(make(stop()) as never)).resolves.toMatchObject({
+          outcome: 'refused',
+        });
+        await expect(adapter.abortWorktreeRun(make(abort()) as never)).resolves.toMatchObject({
+          outcome: 'refused',
+        });
+      }
+    }
+    expect(trapped).toBe(0);
+    expect(lookup).not.toHaveBeenCalled();
+    expect(plain.commands).toEqual([]);
+    expect(homed.commands).toEqual([]);
+    expect(homed.transfer.exists).not.toHaveBeenCalled();
+    expect(({} as { polluted?: boolean }).polluted).toBeUndefined();
+  });
+
+  it('hands the worktree lookup to the runner built for a recorded agy host', async () => {
+    const { executor, commands } = busyExecutor();
+    const lookup = vi.fn(async () => ['att-2']);
+    const selected = new RunnerForAttemptAdapter({
+      hosts: { 'agy-lanes': { roles: ['lane-runner'], runner: { kind: 'agy' } } },
+      legacyRunner: direct().adapter,
+      agyExecutorForHost: () => executor,
+      resolveActiveAttemptIdsForWorktree: lookup,
+    }).runnerForAttempt({ runner: agyRecord({ hostName: 'agy-lanes' }) });
+
+    expect(selected.ok).toBe(true);
+    if (!selected.ok) return;
+    await expect(selected.runner.abortWorktreeRun?.(abort())).resolves.toEqual(HELD);
+    expect(lookup).toHaveBeenCalledWith(HOME);
+    expect(commands).toEqual([]);
   });
 });

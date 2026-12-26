@@ -292,15 +292,29 @@ export async function findAttemptForReview(
   return attemptRepository.findAttemptById(attemptId);
 }
 
-/** The attempt read both runner adapters share: one recorded attempt per id. */
+/** An attempt that no longer holds its worktree. */
+function isFinishedAttempt(attempt: AttemptRecord): boolean {
+  if (attempt.state === 'cancelled' || attempt.state === 'collected') return true;
+  return attempt.state === 'ended' && attempt.completionReceipt?.authoritative === true;
+}
+
+/**
+ * The attempt reads the runner adapters share: one recorded attempt per id, and the ids of the
+ * unfinished attempts recorded on a worktree.
+ */
 function buildAttemptResolvers(attemptRepository: BriefAttemptStore): {
   resolveWorktreePath: (attemptId: string) => Promise<string | null>;
   resolveAttempt: (attemptId: string) => Promise<AttemptRecord | null>;
+  resolveActiveAttemptIdsForWorktree: (worktreePath: string) => Promise<readonly string[]>;
 } {
   return {
     resolveWorktreePath: async (attemptId) =>
       (await attemptRepository.findAttemptById(attemptId))?.worktreePath ?? null,
     resolveAttempt: async (attemptId) => await attemptRepository.findAttemptById(attemptId),
+    resolveActiveAttemptIdsForWorktree: async (worktreePath) =>
+      (await attemptRepository.listAllAttempts())
+        .filter((attempt) => attempt.worktreePath === worktreePath && !isFinishedAttempt(attempt))
+        .map((attempt) => attempt.id),
   };
 }
 
@@ -438,6 +452,7 @@ function buildAgyRunner(
       : {}),
     resolveWorktreePath: resolvers.resolveWorktreePath,
     resolveAttempt: resolvers.resolveAttempt,
+    resolveActiveAttemptIdsForWorktree: resolvers.resolveActiveAttemptIdsForWorktree,
   });
   return wrapAgyRunner(agyHost.name, inner) ?? undefined;
 }
@@ -947,6 +962,7 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
     ...buildRunnerProfileFields(runnerProfile),
     resolveWorktreePath: attemptResolvers.resolveWorktreePath,
     resolveAttempt: attemptResolvers.resolveAttempt,
+    resolveActiveAttemptIdsForWorktree: attemptResolvers.resolveActiveAttemptIdsForWorktree,
   });
   // AG-5: the agy runner of the installation's agy lane-runner host. Absent
   // host or executor: no agy runner, and an agy reservation is refused as
