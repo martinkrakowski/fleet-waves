@@ -33,7 +33,8 @@ import {
 const RELEASED = '2026-12-01T09:00:00.000Z';
 const CALLED = '2026-12-01T09:30:00.000Z';
 const NOW = '2026-12-01T10:00:00.000Z';
-const payloadOf = (workOrderId: string) => JSON.stringify({ workOrderId, projectId: 'project-1' });
+const BASE = 'a'.repeat(40);
+const payloadOf = (workOrderId: string) => JSON.stringify({ workOrderId, projectId: 'project-1', baseCommit: BASE });
 const RUN_A = 'run-01JB000000000000000000000A';
 const RUN_B = 'run-01JB000000000000000000000B';
 const ATTEMPT_A = 'attempt-01JB000000000000000000000A';
@@ -141,7 +142,7 @@ function order(id: string, over: Partial<WorkOrderRecord> = {}): WorkOrderRecord
     taskId: `task-${id}`,
     laneId: `lane-${id}`,
     repository: 'owner/repo',
-    baseCommit: 'a'.repeat(40),
+    baseCommit: BASE,
     ownedPaths: [`src/${id}`],
     policyRevision: 'policy-1',
     prerequisiteWorkOrderIds: [],
@@ -577,7 +578,7 @@ describe('PromoteWaitingStartsUseCase', () => {
           attemptId: ATTEMPT_A,
           tier: 1,
           runPolicyRevision: 'run-policy-1',
-          brief: { workOrderId: 'wo-a', projectId: 'project-1' },
+          brief: { workOrderId: 'wo-a', projectId: 'project-1', baseCommit: BASE },
           nowIso: NOW,
         },
       ],
@@ -704,12 +705,16 @@ describe('PromoteWaitingStartsUseCase', () => {
     ['differs from its digest', { outcome: 'payload-mismatch' }],
     ['is null', { outcome: 'ok', payload: null }],
     ['is an array', { outcome: 'ok', payload: [] }],
-    ['names another work order', { outcome: 'ok', payload: { workOrderId: 'wo-z', projectId: 'project-1' } }],
-    ['names another project', { outcome: 'ok', payload: { workOrderId: 'wo-a', projectId: 'project-z' } }],
+    ['names another work order', { outcome: 'ok', payload: { workOrderId: 'wo-z', projectId: 'project-1', baseCommit: BASE } }],
+    ['names another project', { outcome: 'ok', payload: { workOrderId: 'wo-a', projectId: 'project-z', baseCommit: BASE } }],
+    ['names another base commit', { outcome: 'ok', payload: { workOrderId: 'wo-a', projectId: 'project-1', baseCommit: 'b' } }],
+    ['names no base commit', { outcome: 'ok', payload: { workOrderId: 'wo-a', projectId: 'project-1' } }],
   ] as const)('keeps a unit whose payload %s', async (_case, answer) => {
     await seed('waiting');
     const h = harness({ orders: [order('wo-a')], store: storeWith({ readPayload: async () => answer }) });
     await expectKept(h, 'brief-changed');
+    // Refused before the forge is asked.
+    expect(h.openPrOverlap).not.toHaveBeenCalled();
   });
 
   it('keeps a unit whose payload changed', async () => {
@@ -718,6 +723,53 @@ describe('PromoteWaitingStartsUseCase', () => {
     const [file] = await fs.readdir(dir);
     await fs.writeFile(path.join(dir, file!), '{"workOrderId":"wo-a","projectId":"project-1","more":1}');
     await expectKept(h, 'brief-changed');
+  });
+
+  /** The first read of the work orders answers `before`, the read under the lock `after`. */
+  async function changing(before: readonly WorkOrderRecord[], after: readonly WorkOrderRecord[]) {
+    const h = await ready();
+    h.listOrders.mockResolvedValueOnce(before).mockResolvedValueOnce(after);
+    return h;
+  }
+
+  const newer = order('wo-n', { laneId: 'lane-wo-a', createdAtIso: NOW, updatedAtIso: NOW });
+
+  it('drops instead of starting an order superseded before the lock', async () => {
+    const h = await changing([order('wo-a')], [order('wo-a'), newer]);
+    expect(await h.run()).toEqual(ran([entry('superseded')]));
+    expect(h.startLaneRun).not.toHaveBeenCalled();
+    expect((await stored())[0]).toMatchObject({
+      status: 'dropped',
+      lastCode: 'superseded',
+      startCalledAtIso: null,
+      settledAtIso: NOW,
+    });
+  });
+
+  it('abandons an earlier called start of an order stopped before the lock', async () => {
+    await seed('called');
+    const h = harness();
+    h.listOrders.mockResolvedValueOnce([order('wo-a')]).mockResolvedValueOnce([order('wo-a', { state: 'stopped' })]);
+    h.abandonStart.mockResolvedValueOnce({ outcome: 'refused', reason: 'attempt-unreadable' });
+    expect(await h.run()).toEqual(ran([entry('abandon-attempt-unreadable')]));
+    expect(h.startLaneRun).not.toHaveBeenCalled();
+    expect(h.abandonStart).toHaveBeenCalledWith({ runId: RUN_A, attemptId: ATTEMPT_A, nowIso: NOW });
+    expect((await stored())[0]).toMatchObject({ status: 'dropped', lastCode: 'order-terminal', settledAtIso: null });
+  });
+
+  it('records the wait of an order that stops being approved before the lock', async () => {
+    await expectKept(await changing([order('wo-a')], [order('wo-a', { state: 'verifying' })]), 'not-approved');
+  });
+
+  it('does not start when the work orders cannot be read under the lock', async () => {
+    const h = await ready();
+    h.listOrders.mockResolvedValueOnce([order('wo-a')]).mockRejectedValueOnce(new Error('boom'));
+    await expectKept(h, 'work-orders-unreadable');
+  });
+
+  it('does not start when the base commit of the order changes before the lock', async () => {
+    const moved = order('wo-a', { baseCommit: 'b'.repeat(40) });
+    await expectKept(await changing([order('wo-a')], [moved]), 'brief-changed');
   });
 
   it('does not start a record replaced during the pass', async () => {
@@ -882,6 +934,20 @@ describe('PromoteWaitingStartsUseCase', () => {
     h.startLaneRun.mockResolvedValueOnce({ outcome: 'refused', reason: 'no-host' });
     await h.run();
     expect(h.startLaneRun).toHaveBeenCalledTimes(3);
+  });
+
+  it('starts a unit behind starts that never complete by the second pass', async () => {
+    const h = await three();
+    h.startLaneRun.mockImplementation(async (request) =>
+      request.runId === RUN_B
+        ? startedAnswer(request)
+        : { outcome: 'incomplete', runId: request.runId, attemptId: request.attemptId, step: 'brief', reason: 'x' },
+    );
+    const stuck = [entry('incomplete-brief', 'wo-c'), entry('incomplete-brief')];
+    expect(await h.run()).toEqual(ran([...stuck, entry('pass-limit', 'wo-b')]));
+    expect(await h.run()).toEqual(ran([...stuck, entry('started', 'wo-b')]));
+    expect(await h.run()).toEqual(ran(stuck));
+    expect((await stored()).map((record) => record.workOrderId).sort()).toEqual(['wo-a', 'wo-c']);
   });
 
   it('starts nothing when the limit is not a number', async () => {
