@@ -168,6 +168,7 @@ export interface WorktreeGcSummary {
         readonly keptNoExit: number;
         readonly refused: number;
         readonly hostsFailed: number;
+        readonly cursorUnsaved: number;
         readonly capped: boolean;
       }
     | { readonly outcome: 'unknown'; readonly reason: string }
@@ -228,6 +229,8 @@ export interface WorktreeGcInput {
   readonly renewFor?: (leaseMs: number) => Promise<boolean>;
   /** How often the release pass renews its lease; tests only (production: 5 minutes). */
   readonly releaseHeartbeatMs?: number;
+  /** Skip the gate-job directory sweep (a later batch of a command that has already run it). */
+  readonly skipGateJobs?: boolean;
   /** True for every batch after the first of a manual sweep: the release and extra-root passes run once per command. */
   readonly skipParkedRelease?: boolean;
   /**
@@ -608,6 +611,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
   // composition that never configured one, makes no host call from this sweep.
   if (
     reaper.enabled &&
+    input.skipGateJobs !== true &&
     (input.deadlineAtMs === undefined || Date.now() < input.deadlineAtMs) &&
     (input.renew === undefined || (await input.renew()))
   ) {
@@ -1058,6 +1062,7 @@ async function sweepGateJobDirs(
       keptNoExit: result.keptNoExit,
       refused: result.refused,
       hostsFailed: result.hostsFailed,
+      cursorUnsaved: result.cursorUnsaved,
       capped: result.capped,
     };
   } catch (error) {
@@ -1593,12 +1598,18 @@ export function worktreeSweepIsNotable(summary: WorktreeGcSummary): boolean {
     summary.retrySoon ||
     (summary.gateJobs?.outcome === 'swept' && (summary.gateJobs.removed > 0 || summary.gateJobs.refused > 0)) ||
     (summary.gateJobs?.outcome === 'unknown') ||
+    gateJobSweepUnclean(summary.gateJobs) ||
     (idle !== null && (idle.repaired > 0 || idle.unknown > 0)) ||
     (summary.orphanWorktrees?.outcome === 'completed' && (summary.orphanWorktrees.removed > 0 || summary.orphanWorktrees.refused > 0)) ||
     summary.orphanWorktrees?.outcome === 'unknown' ||
     (summary.extraRoots?.outcome === 'completed' && (summary.extraRoots.removed > 0 || summary.extraRoots.refused > 0)) ||
     summary.extraRoots?.outcome === 'unknown'
   );
+}
+
+/** A gate-job sweep that reached its hosts but not all of them, or whose host kept no resume record. */
+export function gateJobSweepUnclean(gateJobs: WorktreeGcSummary['gateJobs'] | undefined): boolean {
+  return gateJobs?.outcome === 'swept' && (gateJobs.hostsFailed > 0 || gateJobs.cursorUnsaved > 0);
 }
 
 /** One log record per sweep decision (GC1): a silent worktree GC is impossible. */
@@ -1614,7 +1625,7 @@ export type WorktreeGcDecision =
       readonly refused: number;
       readonly capped: boolean;
       readonly idle: 'disabled' | 'not-run' | { readonly repaired: number; readonly unknown: number };
-      readonly gateJobs: 'not-run' | { readonly removed: number; readonly keptLive: number; readonly keptYoung: number; readonly keptNoExit: number; readonly refused: number; readonly capped: boolean } | { readonly unknown: string };
+      readonly gateJobs: 'not-run' | { readonly removed: number; readonly keptLive: number; readonly keptYoung: number; readonly keptNoExit: number; readonly refused: number; readonly capped: boolean; readonly hostsFailed: number; readonly cursorUnsaved?: number } | { readonly unknown: string };
       readonly problem?: string;
       readonly refusedByCode?: Readonly<Record<string, number>>;
       readonly skippedByReason?: Readonly<Record<string, number>>;
@@ -1653,7 +1664,7 @@ export function decisionOfSummary(summary: WorktreeGcSummary | null, reaperEnabl
       ? 'not-run'
       : g.outcome === 'unknown'
         ? { unknown: g.reason }
-        : { removed: g.removed, keptLive: g.keptLive, keptYoung: g.keptYoung, keptNoExit: g.keptNoExit, refused: g.refused, capped: g.capped };
+        : { removed: g.removed, keptLive: g.keptLive, keptYoung: g.keptYoung, keptNoExit: g.keptNoExit, refused: g.refused, capped: g.capped, hostsFailed: g.hostsFailed, ...(g.cursorUnsaved > 0 ? { cursorUnsaved: g.cursorUnsaved } : {}) };
   if (
     r.outcome !== 'reaped' &&
     (r.reason === 'halted' || r.reason === 'halt-unreadable') &&
@@ -1731,7 +1742,10 @@ function mergeBatches(total: WorktreeGcSummary | null, next: WorktreeGcSummary):
     gateJobs: next.gateJobs ?? total.gateJobs ?? null,
     ...mergedParkedRelease(total.parkedRelease, next.parkedRelease),
     ...((next.laneArchives ?? total.laneArchives) === undefined ? {} : { laneArchives: next.laneArchives ?? total.laneArchives }),
-    retrySoon: next.retrySoon || parkedReleaseNeedsRetry(total.parkedRelease),
+    retrySoon:
+      next.retrySoon ||
+      parkedReleaseNeedsRetry(total.parkedRelease) ||
+      (total.gateJobs?.outcome === 'swept' && total.gateJobs.capped),
     refusedRunIds: [...new Set([...total.refusedRunIds, ...next.refusedRunIds])].slice(0, 4096),
     ...(total.refusedOutcomes !== undefined || next.refusedOutcomes !== undefined
       ? {
@@ -1835,6 +1849,8 @@ export async function sweepInBatches(input: {
       dryRun: false,
       maxRemovals: WORKTREE_GC_MAX_REMOVALS,
       skipParkedRelease: batch > 0,
+      // One gate-job sweep per command, so what a command removes is bounded however many batches it runs.
+      skipGateJobs: total !== null && total.gateJobs !== null,
       renewFor: async (ms) => (input.shouldStop?.() === true ? false : input.gate.renew(Date.parse(input.nowIso()), ms)),
       deadlineAtMs: Date.now() + WORKTREE_GC_MANUAL_BATCH_MS - WORKTREE_GC_PRE_DEADLINE_MS,
       skipRunIds: [...new Set([...memoSkips, ...(total?.refusedRunIds ?? [])])].slice(0, 4096),

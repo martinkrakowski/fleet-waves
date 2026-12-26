@@ -124,6 +124,7 @@ import {
   WORKTREE_GC_MAX_REMOVALS,
   WorktreeGcGate,
   decisionOfSummary,
+  gateJobSweepUnclean,
   type WorktreeGcDecision,
   cleanUpMergedRuns,
   mergedRunIdsOf,
@@ -2877,11 +2878,12 @@ async function worktreesCommand(
   }
 }
 
-function printWorktreeSummary(summary: Awaited<ReturnType<typeof sweepWorktrees>>, io: CliIo): number {
+export function printWorktreeSummary(summary: Awaited<ReturnType<typeof sweepWorktrees>>, io: CliIo): number {
   io.stdout(`${JSON.stringify(summary)}\n`);
   return summary.runWorktrees.outcome === 'reaped' &&
     summary.runWorktrees.refused === 0 &&
     summary.runWorktrees.journalFailed === 0 &&
+    !gateJobSweepUnclean(summary.gateJobs) &&
     (summary.idleWorktrees === null || summary.idleWorktrees.unknown === 0) &&
     (summary.parkedRelease === undefined ||
       summary.parkedRelease === null ||
