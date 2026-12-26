@@ -391,13 +391,24 @@ describe('loadInstallation', () => {
   const HAS_MKFIFO = mkfifoAvailable();
 
   it('reports a real directory as invalid and unreadable, promptly', () => {
-    // The timeout and the real objects make this fail when the
-    // regular-file check is skipped: a directory must be refused before any
-    // read is attempted, with main's `unreadable` label.
+    // The real object and the seam make this fail when the regular-file check
+    // is skipped: a directory must be refused before any read is attempted,
+    // with main's `unreadable` label.
     const directory = makeTempDirectory();
     const file = join(directory, 'fleet-directory');
     mkdirSync(file);
-    const result = loadInstallation({ file, env: {} });
+    let readAttempted = false;
+    const result = loadInstallation({
+      file,
+      env: {},
+      seam: {
+        readAll: () => {
+          readAttempted = true;
+          return '';
+        },
+      },
+    });
+    expect(readAttempted).toBe(false);
     expect(result.status).toBe('invalid');
     if (result.status === 'invalid') {
       expect(result.errors).toEqual([`${file}: unreadable`]);
@@ -411,13 +422,25 @@ describe('loadInstallation', () => {
     const directory = makeTempDirectory();
     const file = join(directory, 'fleet-fifo');
     execFileSync('mkfifo', [file]);
-    const result = loadInstallation({ file, env: {} });
+    let readAttempted = false;
+    const result = loadInstallation({
+      file,
+      env: {},
+      seam: {
+        readAll: () => {
+          readAttempted = true;
+          return '';
+        },
+      },
+    });
+    // A read of a real FIFO with no writer can block synchronously, which the
+    // test timeout cannot interrupt; recording any read makes a skipped
+    // regular-file check fail at once instead of hanging the worker.
+    expect(readAttempted).toBe(false);
     expect(result.status).toBe('invalid');
     if (result.status === 'invalid') {
       expect(result.errors).toEqual([`${file}: unreadable`]);
     }
-    // A FIFO with no writer would hang an uncapped read: the test timeout is
-    // what fails if the regular-file check is skipped, without flaking on a busy host.
   }, 15_000);
 
   it('reports schema errors from the file as invalid', () => {

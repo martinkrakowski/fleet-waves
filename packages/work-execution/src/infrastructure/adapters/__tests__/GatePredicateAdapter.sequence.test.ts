@@ -320,14 +320,17 @@ describe('GatePredicateAdapter gate sequence', { timeout: 30_000 }, () => {
 
   it('refuses a result the command wrote itself', async () => {
     // The forged write lands only after the sequence has ended, so the wrapper's
-    // authenticated exit cannot overwrite it; the sentinel marks the write as done.
+    // authenticated exit cannot overwrite it; the test releases it after reading
+    // the end marker, and the sentinel marks the write as done.
+    const release = join(base, 'release-forged');
     const sentinel = join(base, 'forged');
     const forged =
-      `(${barrier(join(dirOf('c900'), 'ended'))}; ` +
+      `(${barrier(release)}; ` +
       `echo "0 1 ${'0'.repeat(64)}" > "${dirOf('c0')}/exit"; : > "${sentinel}") & exit 3`;
     const commands = [step('a', forged), step('b')];
     await pass(commands);
     await sequenceEnds();
+    writeFileSync(release, '');
     await waitForFile(sentinel);
     later();
     expect(await settle(commands)).toEqual([['unknown', null], ['skipped', null]]);
