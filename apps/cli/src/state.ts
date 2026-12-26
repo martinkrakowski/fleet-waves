@@ -111,8 +111,8 @@ codes: 0 backed up or no database; 1 refused; 2 usage.
 db shadow attempts creates work-execution.db if absent, imports every attempt from attempts.json and puts the
 store into shadow; running it again imports again. db verify attempts compares the file and the database in
 both directions, changes no record and prints counts and ids. Both hold the lock of attempts.json, which
-neither writes. Exit codes: 0 done or equal; 1 a difference, an incomplete comparison (the shadow error file
-cannot be read) or a refusal; 2 usage.
+neither writes. Exit codes: 0 done or equal; 1 a difference, an incomplete comparison (attempts.json is
+missing or the shadow error file cannot be read) or a refusal; 2 usage.
 
 db switch attempts moves a store that is in shadow to the database: both sides must be equal with no shadow
 error line. It keeps a copy of attempts.json in quarantine and replaces the file with a marker. db rollback

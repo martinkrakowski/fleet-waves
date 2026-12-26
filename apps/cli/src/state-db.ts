@@ -3,6 +3,9 @@
  * compare the two, switch the store to the database and roll it back. Output is
  * reason codes, counts and ids; never a path or record text.
  */
+import { existsSync } from 'node:fs';
+import * as path from 'node:path';
+
 import {
   compareAttemptStores,
   rollbackAttemptStoreToFile,
@@ -58,12 +61,19 @@ function report(result: Compared): string {
   );
 }
 
+/** Why the comparison did not cover both sides, or `undefined` when it did. */
+function incompleteReason(result: Compared, stateDir: string): string | undefined {
+  if (!existsSync(path.join(stateDir, 'attempts.json'))) return 'file-missing';
+  return result.shadowErrorLines === null ? 'shadow-errors-unreadable' : undefined;
+}
+
 async function verify(io: CliIo, stateDir: string): Promise<number> {
   const result = await compareAttemptStores(stateDir);
   if (!result.ok) return refused(io, 'verify', result.reason);
   io.stdout(report(result));
-  if (result.shadowErrorLines === null) {
-    io.stderr('state db verify: incomplete (shadow-errors-unreadable)\n');
+  const gap = incompleteReason(result, stateDir);
+  if (gap !== undefined) {
+    io.stderr(`state db verify: incomplete (${gap})\n`);
     return 1;
   }
   const differences = result.differing.count + result.onlyInFile.count + result.onlyInDatabase.count;

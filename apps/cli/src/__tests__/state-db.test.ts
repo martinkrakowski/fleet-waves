@@ -223,4 +223,20 @@ describe('state db verify', () => {
       err: 'state db verify: incomplete (shadow-errors-unreadable)\n',
     });
   });
+
+  it('reports a missing attempts file with exit code 1', async () => {
+    const none = makeDir();
+    expect((await db(none, ['shadow', 'attempts'])).code).toBe(0);
+    const some = await shadowed();
+    for (const [dir, onlyInDatabase] of [
+      [none, 0],
+      [some, 1],
+    ] as const) {
+      rmSync(attemptsFile(dir), { force: true });
+      const result = await db(dir, ['verify', 'attempts']);
+      expect(result.code).toBe(1);
+      expect(result.out).toContain(`0 equal, 0 differing, 0 only in the file, ${onlyInDatabase} only in the database`);
+      expect(result.err).toBe('state db verify: incomplete (file-missing)\n');
+    }
+  });
 });
