@@ -2,6 +2,8 @@
  * Read the CI state of one exact head through the forge, read-only (conductor plan §3.3, CI row).
  * Unknown is never a pass: an unreadable forge, no checks, or an answer for another head is `unknown`.
  */
+import type { AttestationCiRule } from '../out/ForgeEvidencePort.out-port.js';
+
 export const HEAD_CI_STATES = ['pending', 'passed', 'failed', 'unknown'] as const;
 export type HeadCiState = (typeof HEAD_CI_STATES)[number];
 
@@ -25,6 +27,8 @@ export interface InspectHeadCiStateRequest {
   readonly candidateHeadSha: string;
   /** Required check names; absent, empty or malformed makes every failing check block. */
   readonly requiredContexts?: readonly string[];
+  /** The owner attestation's CI rule, forwarded to the forge-evidence port. */
+  readonly attestation?: AttestationCiRule;
 }
 
 export interface InspectHeadCiStateResult {
