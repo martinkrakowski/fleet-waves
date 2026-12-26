@@ -308,14 +308,26 @@ function fixSeatPlanCheck(
   return { kind: 'seat', seat: selection };
 }
 
+/** A selection's tool as written, a blank one read as opencode. */
+function selectionToolOf(selection: { readonly tool?: string | null }): string {
+  return (selection.tool ?? '').trim() || 'opencode';
+}
+
 /** The dispatch-time comparison, kept as the backstop when the shared rule cannot decide. */
 function legacySeatNotExpressible(
-  selection: { readonly tool?: string | null; readonly agent?: string | null },
+  selection: { readonly tool?: string | null; readonly agent?: string | null; readonly variant?: string | null },
   assignmentTool: string,
   assignmentAgent: string,
 ): boolean {
-  const seatTool = (selection.tool ?? '').trim() === '' ? 'opencode' : (selection.tool as string).trim();
-  return seatTool !== assignmentTool || ((selection.agent ?? '').trim() === '' && assignmentAgent !== '');
+  const seatTool = parseSeatTool(selectionToolOf(selection));
+  if (seatTool === undefined || parseSeatTool(assignmentTool) === undefined) {
+    return true;
+  }
+  const agent = (selection.agent ?? '').trim();
+  if (seatTool === 'agy') {
+    return agent !== '' || !isUnsetVariant(selection.variant);
+  }
+  return assignmentTool === 'opencode' && agent === '' && assignmentAgent !== '';
 }
 
 export function fixSeatForDispatch(
@@ -328,18 +340,17 @@ export function fixSeatForDispatch(
     return planned;
   }
   const selection = planned.seat;
-  // The override carries model, agent and variant only: the frozen
-  // assignment's tool is the one dispatched, and an unset override field
-  // inherits the assignment's value. A seat whose variant is unset while the
-  // assignment sets one is still nameable: the override carries
-  // `variant: 'default'` explicitly (KF-26).
+  // The override carries the seat's model and tool and, for an opencode seat,
+  // its agent and variant. Between two opencode seats an unset field inherits
+  // the assignment's value, so a seat whose variant is unset while the
+  // assignment sets one carries `variant: 'default'` explicitly (KF-26).
   const raw = manifest?.['modelAssignment'];
   const assignment = typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
   const { tool: assignmentTool, agent: assignmentAgent } = runAssignmentOfManifest(manifest);
   const assignmentVariant = typeof assignment['variant'] === 'string' ? assignment['variant'] : null;
   const expressibility = fixSeatExpressible(
     { tool: assignmentTool, agent: assignmentAgent },
-    { tool: selection.tool ?? null, agent: selection.agent ?? null },
+    { tool: selection.tool ?? null, agent: selection.agent ?? null, variant: selection.variant ?? null },
     isProxy ?? (() => false),
   );
   // Only a decided refusal parks here. `unknown` and `invalid-input` leave the decision to the
@@ -355,8 +366,9 @@ export function fixSeatForDispatch(
   // KF-26: a fix seat whose variant is unset while the assignment sets one is
   // still expressible — the override carries `variant: 'default'` explicitly,
   // so the seat runs with no variant instead of inheriting the assignment's.
+  const bothOpencode = selectionToolOf(selection) === 'opencode' && assignmentTool === 'opencode';
   const overrideVariant: 'default' | undefined =
-    isUnsetVariant(selection.variant) && !isUnsetVariant(assignmentVariant) ? 'default' : undefined;
+    bothOpencode && isUnsetVariant(selection.variant) && !isUnsetVariant(assignmentVariant) ? 'default' : undefined;
   return { kind: 'seat', seat: selection, ...(overrideVariant !== undefined ? { overrideVariant } : {}) };
 }
 
@@ -1064,11 +1076,19 @@ function seatOverrideFor(
   if (seatForOverride === null) {
     return null;
   }
+  const seatTool = parseSeatTool(seatForOverride.tool);
+  // agy takes no agent and no variant, so its override names neither.
+  const named = seatTool === 'agy'
+    ? {}
+    : {
+        ...(seatForOverride.agent !== null ? { agent: seatForOverride.agent } : {}),
+        ...(seatForOverride.variant !== null ? { variant: seatForOverride.variant } : {}),
+        ...(fixSeat.kind === 'seat' && fixSeat.overrideVariant !== undefined ? { variant: fixSeat.overrideVariant } : {}),
+      };
   return {
     model: seatForOverride.model,
-    ...(seatForOverride.agent !== null ? { agent: seatForOverride.agent } : {}),
-    ...(seatForOverride.variant !== null ? { variant: seatForOverride.variant } : {}),
-    ...(fixSeat.kind === 'seat' && fixSeat.overrideVariant !== undefined ? { variant: fixSeat.overrideVariant } : {}),
+    ...(seatTool !== undefined ? { seatTool } : {}),
+    ...named,
     reason:
       latest.kind === 'fix'
         ? 'fix seat ' + seatForOverride.seatId

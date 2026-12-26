@@ -1,8 +1,10 @@
 /**
  * The pure rule for whether a fix seat can be expressed by the run it would
- * repair. A fix override carries the model, agent and variant, but not the
- * runner tool. The seat's tool must therefore match the tool frozen for the
- * run, and a seat with no agent cannot replace an assignment that names one.
+ * repair. A fix override carries the model, the runner tool and, for an
+ * opencode seat, the agent and variant, so a seat may name another tool than
+ * the one the run started on. An agy seat can name no agent and no variant,
+ * and an opencode seat with no agent cannot replace an opencode assignment
+ * that names one.
  *
  * The rule reads unknown and malformed facts without guessing: a run that could
  * not be read is `unknown`, malformed input is `invalid-input`, and neither is
@@ -10,42 +12,54 @@
  *
  * Hostile input is decoded once through `snapshotPlainData`. Each input is
  * snapshotted once and every later read uses that frozen copy. The cost is
- * O(own keys), with one validation enumeration per input and at most two keys
+ * O(own keys), with one validation enumeration per input and at most three keys
  * per input. The injected Proxy detector runs before any other operation on
  * each object.
  */
 
 import { snapshotPlainData, type IsProxy, type PlainDataLimits } from '@fleet/shared';
 
+import { parseSeatTool } from './execution-records.js';
+
 /** The two facts that decide whether a fix override can name a seat. */
 export interface FixSeatExpressibilityFacts {
   readonly tool?: string | null;
   readonly agent?: string | null;
+  readonly variant?: string | null;
 }
 
 /** The typed, total outcome of the expressibility rule. */
 export type FixSeatExpressibilityResult =
   | { readonly kind: 'expressible' }
-  | { readonly kind: 'refused'; readonly reason: 'tool-differs' | 'agent-missing' }
+  | {
+      readonly kind: 'refused';
+      readonly reason: 'tool-unsupported' | 'agy-forbids-agent-or-variant' | 'agent-missing';
+    }
   | { readonly kind: 'unknown' }
   | { readonly kind: 'invalid-input' };
 
-/** Bounds for one two-field facts object. */
+/** Bounds for one three-field facts object. */
 export const FIX_SEAT_EXPRESSIBILITY_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 2,
-  maxKeys: 2,
+  maxKeys: 3,
   maxArrayLength: 2,
-  maxNodes: 4,
+  maxNodes: 6,
   maxStringLength: 256,
 });
 
-const ALLOWED_KEYS: readonly string[] = ['tool', 'agent'];
+const ALLOWED_KEYS: readonly string[] = ['tool', 'agent', 'variant'];
 const POLLUTING_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
 const DEFAULT_TOOL = 'opencode';
 
 interface NormalizedFacts {
   readonly tool: string;
   readonly agent: string;
+  readonly variant: string;
+}
+
+/** True for an absent, null or string field. */
+function isOptionalText(value: unknown): value is string | null | undefined {
+  return value === undefined || value === null || typeof value === 'string';
 }
 
 /** Validate and normalize one frozen snapshot without reading the original. */
@@ -55,7 +69,7 @@ function normalizedFacts(value: unknown): NormalizedFacts | null {
   }
   const record = value as Record<string, unknown>;
   const keys = Object.keys(record);
-  if (keys.length > 2) {
+  if (keys.length > 3) {
     return null;
   }
   for (const key of keys) {
@@ -65,18 +79,30 @@ function normalizedFacts(value: unknown): NormalizedFacts | null {
   }
   const rawTool = record['tool'];
   const rawAgent = record['agent'];
-  if (
-    (rawTool !== undefined && rawTool !== null && typeof rawTool !== 'string') ||
-    (rawAgent !== undefined && rawAgent !== null && typeof rawAgent !== 'string')
-  ) {
+  const rawVariant = record['variant'];
+  if (!isOptionalText(rawTool) || !isOptionalText(rawAgent) || !isOptionalText(rawVariant)) {
     return null;
   }
-  const tool = typeof rawTool === 'string' ? rawTool.trim() : '';
-  const agent = typeof rawAgent === 'string' ? rawAgent.trim() : '';
   return {
-    tool: tool === '' ? DEFAULT_TOOL : tool,
-    agent,
+    tool: (rawTool ?? '').trim() || DEFAULT_TOOL,
+    agent: (rawAgent ?? '').trim(),
+    variant: (rawVariant ?? '').trim(),
   };
+}
+
+/** The rule over two readable fact sets. `default` names no variant, which agy accepts. */
+function decided(run: NormalizedFacts, seat: NormalizedFacts): FixSeatExpressibilityResult {
+  const seatTool = parseSeatTool(seat.tool);
+  if (seatTool === undefined || parseSeatTool(run.tool) === undefined) {
+    return { kind: 'refused', reason: 'tool-unsupported' };
+  }
+  if (seatTool === 'agy' && (seat.agent !== '' || (seat.variant !== '' && seat.variant !== 'default'))) {
+    return { kind: 'refused', reason: 'agy-forbids-agent-or-variant' };
+  }
+  if (seatTool === 'opencode' && run.tool === 'opencode' && seat.agent === '' && run.agent !== '') {
+    return { kind: 'refused', reason: 'agent-missing' };
+  }
+  return { kind: 'expressible' };
 }
 
 /**
@@ -110,11 +136,5 @@ export function fixSeatExpressible(
   if (normalizedRun === null) {
     return { kind: 'invalid-input' };
   }
-  if (normalizedSeat.tool !== normalizedRun.tool) {
-    return { kind: 'refused', reason: 'tool-differs' };
-  }
-  if (normalizedSeat.agent === '' && normalizedRun.agent !== '') {
-    return { kind: 'refused', reason: 'agent-missing' };
-  }
-  return { kind: 'expressible' };
+  return decided(normalizedRun, normalizedSeat);
 }

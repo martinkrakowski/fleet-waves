@@ -43,9 +43,11 @@ const HOLDER = 'driver';
 const COMMIT = 'a'.repeat(40);
 const PROSE = '# Task\n\nFix it.\n';
 
-type Seat = { id: string; model: string; tool: string; agent?: string };
+type Seat = { id: string; model: string; tool: string; agent?: string; variant?: string };
 
-const AGY: Seat = { id: 'fx-agy', model: 'fix-model-agy', tool: 'agy' };
+/** An agy seat naming an agent, which no run can express; `AGY_PLAIN` is the same seat without one. */
+const AGY: Seat = { id: 'fx-agy', model: 'fix-model-agy', tool: 'agy', agent: 'lane' };
+const AGY_PLAIN: Seat = { id: 'fx-agy', model: 'fix-model-agy', tool: 'agy' };
 const OPEN_A: Seat = { id: 'fx-a', model: 'fix-model-a', tool: 'opencode' };
 const OPEN_B: Seat = { id: 'fx-b', model: 'fix-model-b', tool: 'opencode' };
 const REVIEW_FAMILY: Seat = { id: 'fx-rev', model: 'review-model-1', tool: 'opencode' };
@@ -568,7 +570,7 @@ describe('fix seats the run cannot express', () => {
     const seats: Seat[] = [
       OPEN_A,
       { ...OPEN_B, agent: 'lane' },
-      AGY,
+      AGY_PLAIN,
       { id: 'fx-agy-lane', model: 'm4', tool: 'agy', agent: 'lane' },
     ];
     const rows = [
@@ -597,11 +599,21 @@ describe('fix seats the run cannot express', () => {
       expect(skipped).toEqual(refused.map((seat) => seat.id));
       skippedByRow.push(skipped);
     }
-    expect(skippedByRow).toEqual([
-      [AGY.id, 'fx-agy-lane'],
-      [OPEN_A.id, AGY.id, 'fx-agy-lane'],
-      [OPEN_A.id, OPEN_B.id],
-    ]);
+    expect(skippedByRow).toEqual([['fx-agy-lane'], [OPEN_A.id, 'fx-agy-lane'], ['fx-agy-lane']]);
+  });
+
+  it('skips an agy fix seat naming a variant, as the dispatch-time check would refuse it', async () => {
+    const harness = await makeHarness({ fix: [{ ...AGY_PLAIN, variant: 'high' }, OPEN_A] });
+    const gathered = await harness.facts();
+    expect(gathered.inexpressibleSeatIds).toEqual([AGY_PLAIN.id]);
+    expect(gathered.facts.implementerSeat).toEqual({ ok: true, seatIndex: 1 });
+  });
+
+  it('a plain agy fix seat is expressible in an opencode run', async () => {
+    const harness = await makeHarness({ fix: [AGY_PLAIN, OPEN_A] });
+    const gathered = await harness.facts();
+    expect(gathered.inexpressibleSeatIds).toEqual([]);
+    expect(gathered.facts.implementerSeat).toEqual({ ok: true, seatIndex: 0 });
   });
 
   it('the seat chosen after a skip passes the reviewer-family rule', async () => {
