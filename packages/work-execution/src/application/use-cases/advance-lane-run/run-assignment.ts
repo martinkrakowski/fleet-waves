@@ -101,7 +101,7 @@ function refusedFixSeatIds(plan: SeatPlan, run: RunAssignment | null, isProxy: I
   return plan
     .getSeats('fix')
     .filter((seat) => {
-      const facts = { tool: seat.tool ?? null, agent: seat.agent ?? null };
+      const facts = { tool: seat.tool ?? null, agent: seat.agent ?? null, variant: seat.variant ?? null };
       return fixSeatExpressible(run, facts, isProxy).kind === 'refused';
     })
     .map((seat) => seat.id);
