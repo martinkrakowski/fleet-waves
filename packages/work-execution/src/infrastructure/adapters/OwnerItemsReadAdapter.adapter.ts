@@ -428,10 +428,11 @@ function validatedQuestionFact(value: unknown, isProxy: ProxyDetector): BoardQue
 const QUESTION_PAGE_SNAPSHOT_LIMITS = Object.freeze({
   maxDepth: 16,
   maxKeys: 128,
-  // A block array may carry up to the writer's own block cap, so the array
-  // bound is the block cap, not the page size; the page's record count is
-  // still bounded separately (`denseElements` with `OWNER_QUESTIONS_PAGE_SIZE`).
-  maxArrayLength: OWNER_QUESTION_MAX_BLOCKS,
+  // The envelope's `questions` array may carry a full page of
+  // `OWNER_QUESTIONS_PAGE_SIZE` records, while a record's `blocks` array has
+  // its own writer cap; the snapshot must admit both, and each array is still
+  // bounded separately by its own validator.
+  maxArrayLength: Math.max(OWNER_QUESTIONS_PAGE_SIZE, OWNER_QUESTION_MAX_BLOCKS),
   maxNodes: 65_536,
   maxStringLength: 16_384,
 });
@@ -478,6 +479,62 @@ function validatedQuestionPage(raw: unknown, isProxy: ProxyDetector): ValidatedQ
 /** The page request for `before`: bounded first page, then the cursor page. */
 function questionPageRequest(before: string | undefined): { limit: number; before?: string } {
   return before === undefined ? { limit: OWNER_QUESTIONS_PAGE_SIZE } : { limit: OWNER_QUESTIONS_PAGE_SIZE, before };
+}
+
+/** Requests one page under the remaining shared deadline and validates its envelope. */
+async function readQuestionPage(
+  listOwnerQuestions: NonNullable<OwnerItemsReadDelegate['listOwnerQuestions']>,
+  before: string | undefined,
+  remainingMs: number,
+  isProxy: ProxyDetector,
+): Promise<ValidatedQuestionPage | null> {
+  let raw: unknown;
+  try {
+    raw = await withDelegateDeadline(
+      () => Promise.resolve(listOwnerQuestions(questionPageRequest(before))),
+      remainingMs,
+    );
+  } catch {
+    return null;
+  }
+  return validatedQuestionPage(raw, isProxy);
+}
+
+/**
+ * Validates every record of one page, appends the non-closed facts to
+ * `questions`, and returns the new total seen (closed records included), or
+ * null when any record is malformed.
+ */
+function collectQuestionPage(
+  page: ValidatedQuestionPage,
+  totalSeen: number,
+  questions: BoardQuestionFact[],
+  isProxy: ProxyDetector,
+): number | null {
+  let seen = totalSeen;
+  for (const element of page.questions) {
+    const fact = validatedQuestionFact(element, isProxy);
+    if (fact === null) {
+      return null;
+    }
+    seen += 1;
+    if (!isClosedQuestion(fact)) {
+      questions.push(fact);
+    }
+  }
+  return seen;
+}
+
+/** True when a continuing page is non-empty, advances to a new cursor and leaves headroom. */
+function continuesQuestionWalk(
+  nextBefore: string,
+  pageLength: number,
+  totalSeen: number,
+  seenCursors: ReadonlySet<string>,
+): boolean {
+  return totalSeen < OWNER_QUESTIONS_READ_LIMIT
+    && pageLength > 0
+    && !seenCursors.has(nextBefore);
 }
 
 export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
@@ -572,43 +629,22 @@ export class OwnerItemsReadAdapter implements OwnerItemsReadPort {
       if (remaining <= 0) {
         return UNAVAILABLE_QUESTIONS;
       }
-      let raw: unknown;
-      try {
-        raw = await withDelegateDeadline(
-          () => Promise.resolve(listOwnerQuestions(questionPageRequest(before))),
-          remaining,
-        );
-      } catch {
-        return UNAVAILABLE_QUESTIONS;
-      }
-      const validated = validatedQuestionPage(raw, this.isProxy);
+      const validated = await readQuestionPage(listOwnerQuestions, before, remaining, this.isProxy);
       if (validated === null) {
         return UNAVAILABLE_QUESTIONS;
       }
-      for (const element of validated.questions) {
-        const fact = validatedQuestionFact(element, this.isProxy);
-        if (fact === null) {
-          return UNAVAILABLE_QUESTIONS;
-        }
-        totalSeen += 1;
-        if (!isClosedQuestion(fact)) {
-          questions.push(fact);
-        }
-      }
-      if (totalSeen > OWNER_QUESTIONS_READ_LIMIT) {
+      const seen = collectQuestionPage(validated, totalSeen, questions, this.isProxy);
+      if (seen === null || seen > OWNER_QUESTIONS_READ_LIMIT) {
         return UNAVAILABLE_QUESTIONS;
       }
+      totalSeen = seen;
       const nextBefore = validated.nextBefore;
       if (nextBefore === null) {
         return { outcome: 'read', readAtIso, questions };
       }
       // A continuing page must carry records, must advance past a cursor the
       // walk has not already requested, and must leave bound headroom.
-      if (
-        totalSeen >= OWNER_QUESTIONS_READ_LIMIT
-        || validated.questions.length === 0
-        || seenCursors.has(nextBefore)
-      ) {
+      if (!continuesQuestionWalk(nextBefore, validated.questions.length, totalSeen, seenCursors)) {
         return UNAVAILABLE_QUESTIONS;
       }
       seenCursors.add(nextBefore);

@@ -562,7 +562,7 @@ describe('ReadOwnerTodoUseCase refusals', () => {
         ownerItemsRead: new OwnerItemsReadAdapter(
           {
             listOwnerItems: (request: unknown) => list.listOwnerItems(request as never),
-            listOwnerQuestions: () => Promise.resolve({ questions: [], page: { outcome: 'page', nextBefore: null } }),
+            listOwnerQuestions: () => Promise.resolve({ questions: [] }),
           } as never,
           () => READ_AT,
           { isProxy: types.isProxy },
@@ -1202,8 +1202,7 @@ describe('ReadOwnerTodoUseCase question bounds', () => {
     return new OwnerItemsReadAdapter(
       {
         listOwnerItems: () => Promise.resolve({ outcome: 'listed', items: [], truncated: false }),
-        listOwnerQuestions: () =>
-          Promise.resolve({ questions: records, page: { outcome: 'page', nextBefore: null } }),
+        listOwnerQuestions: () => Promise.resolve({ questions: records }),
       } as never,
       () => READ_AT,
       { isProxy: types.isProxy },
