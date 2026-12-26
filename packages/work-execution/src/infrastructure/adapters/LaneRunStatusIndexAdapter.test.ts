@@ -637,7 +637,7 @@ describe('LaneRunStatusIndexAdapter', () => {
     expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'found' });
   });
 
-  it('lets a replace shed tombstones at the cap, and no older line brings a shed run back', async () => {
+  it('sheds a tombstone at the cap for a removal, lets a replace drop the rest, and no older line brings a shed run back', async () => {
     const adapter = await adapterWithRunA();
     await adapter.appendEvents([removed(RUN_A)]);
     const full = {
@@ -646,9 +646,12 @@ describe('LaneRunStatusIndexAdapter', () => {
     };
     // Seeded directly: a store that is already at the tombstone cap.
     await fs.writeFile(indexPath(), JSON.stringify({ ...full, indexRevision: 2 }), 'utf8');
-    expect(await adapter.appendEvents([removed(RUN_B)])).toEqual(refusedResult('too-large'));
+    expect(await adapter.appendEvents([removed(RUN_B)])).toEqual(appendedResult(1, 3));
+    const shedOnce = (await readIndexFile())['removedRevisions'] as Record<string, number>;
+    expect(Object.keys(shedOnce)).toHaveLength(4096);
+    expect(shedOnce[RUN_B]).toBe(2);
 
-    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_B, 1)]), 2)).toMatchObject({
+    expect(await adapter.replaceIndex(snapshotIndex([entryOf(RUN_B, 1)]), 3)).toMatchObject({
       outcome: 'replaced',
     });
 
@@ -800,5 +803,183 @@ describe('LaneRunStatusIndexAdapter', () => {
     vi.restoreAllMocks();
     expect(await fs.readFile(eventsPath())).toEqual(eventsBefore);
     expect(await fs.readFile(indexPath())).toEqual(indexBefore);
+  });
+
+  /** A store at the tombstone cap: `oldest` first, RUN_B live. */
+  const seedFullStore = async (indexRevision: number, oldest: Record<string, number>): Promise<void> => {
+    const removedRevisions = { ...oldest, ...tombstones(4096 - Object.keys(oldest).length) };
+    const full = { ...snapshotIndex([entryOf(RUN_B, 1)]), indexRevision, removedRevisions };
+    await fs.writeFile(indexPath(), JSON.stringify(full), { mode: 0o600 });
+  };
+  const removedIds = async (): Promise<string[]> =>
+    Object.keys((await readIndexFile())['removedRevisions'] as Record<string, number>);
+  /** An adapter over a log that holds only its header, so only `orphan` lines are folded. */
+  const adapterWithEmptyLog = async (): Promise<LaneRunStatusIndexAdapter> => {
+    await fs.writeFile(eventsPath(), '{"version":1}\n', { mode: 0o600 });
+    return new LaneRunStatusIndexAdapter({ stateDir: tempDir });
+  };
+  const storeText = async (): Promise<string[]> => [await fs.readFile(eventsPath(), 'utf8'), await fs.readFile(indexPath(), 'utf8')];
+
+  it('ignores a late create for a shed run that only the older part of the log names', async () => {
+    const adapter = await adapterWithShedRunA();
+    await padEventLog();
+    const reads = watchLogReads();
+
+    expect(await adapter.appendEvents([runCreated(RUN_A), runCreated(RUN_B)])).toEqual({
+      ...appendedResult(1, 9),
+      ignored: 1,
+    });
+    expect(reads.count).toBe(2);
+    expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'not-found' });
+    expect(await adapter.readRun(RUN_B)).toMatchObject({ outcome: 'found' });
+  });
+
+  it('answers store-unreadable and writes nothing when checking a late create on a padded log fails to read the log', async () => {
+    const adapter = await adapterWithRunA();
+    await padEventLog();
+    const before = await storeText();
+    const reads = watchLogReads(2);
+
+    expect(await adapter.appendEvents([runCreated(RUN_B)])).toEqual(refusedResult('store-unreadable'));
+    expect(reads.count).toBe(2);
+    vi.restoreAllMocks();
+    expect(await storeText()).toStrictEqual(before);
+  });
+
+  it('sheds the oldest tombstone on append at the cap and ignores a late create for the shed run', async () => {
+    const adapter = await adapterWithRunA();
+    await adapter.appendEvents([removed(RUN_A)]);
+    await seedFullStore(2, { [RUN_A]: 2 });
+
+    expect(await adapter.appendEvents([removed(RUN_B)])).toEqual(appendedResult(1, 3));
+    const ids = await removedIds();
+    expect(ids).toHaveLength(4096);
+    expect(ids).not.toContain(RUN_A);
+    expect(ids).toContain(runId(100));
+    expect(ids).toContain(RUN_B);
+
+    expect(await adapter.appendEvents([runCreated(RUN_A)])).toEqual({ ...appendedResult(0, 3), ignored: 1 });
+    await padEventLog();
+    expect(await adapter.appendEvents([runCreated(RUN_A)])).toEqual({ ...appendedResult(0, 3), ignored: 1 });
+    expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'not-found' });
+  });
+
+  it('does not replay tail lines of a tombstone shed on append during later folds or replaceIndex', async () => {
+    const adapter = await adapterWithRunA();
+    await adapter.appendEvents([removed(RUN_A)]);
+    await seedFullStore(2, { [RUN_A]: 2 });
+    expect(await adapter.appendEvents([removed(RUN_B)])).toEqual(appendedResult(1, 3));
+
+    expect(await adapter.appendEvents([runCreated(runId(3))])).toEqual(appendedResult(1, 4));
+    expect(await removedIds()).not.toContain(RUN_A);
+    expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'not-found' });
+    expect(await adapter.replaceIndex(snapshotIndex([entryOf(runId(3), 1)]), 4)).toMatchObject({
+      outcome: 'replaced',
+    });
+  });
+
+  it('marks the log when a replace folds in removals that shed a tombstone, so a retry replaces', async () => {
+    const adapter = await adapterWithRunA();
+    await adapter.appendEvents([removed(RUN_A)]);
+    await seedFullStore(2, { [RUN_A]: 2 });
+    await orphan(removed(RUN_B, 2));
+    const next = snapshotIndex([]);
+
+    expect(await adapter.replaceIndex(next, 2)).toEqual(refusedResult('revision-conflict'));
+    expect(await removedIds()).not.toContain(RUN_A);
+    expect(await adapter.replaceIndex(next, 3)).toMatchObject({ outcome: 'replaced' });
+    expect(await adapter.readRun(RUN_A)).toMatchObject({ outcome: 'not-found' });
+  });
+
+  it('restores the log and index when the write of a shedding replace fold fails', async () => {
+    const adapter = await adapterWithEmptyLog();
+    await seedFullStore(1, {});
+    await orphan(removed(RUN_B, 2));
+    const before = await storeText();
+    failIndexDirectorySync(indexPath());
+
+    expect(await adapter.replaceIndex(snapshotIndex([]), 1)).toEqual(refusedResult('write-failed'));
+    expect(await storeText()).toStrictEqual(before);
+  });
+
+  it('ignores a late create for a run whose unlogged tombstone the same append fold sheds', async () => {
+    const adapter = await adapterWithEmptyLog();
+    const shedRun = runId(9);
+    await seedFullStore(1, { [shedRun]: 1 });
+    await orphan(removed(RUN_B, 2));
+
+    expect(await adapter.appendEvents([runCreated(shedRun)])).toEqual({ ...appendedResult(0, 2), ignored: 1 });
+    expect(await removedIds()).not.toContain(shedRun);
+    expect(await adapter.readRun(shedRun)).toMatchObject({ outcome: 'not-found' });
+  });
+
+  it('ignores an uncommitted replay mark above the index revision so orphaned events still fold', async () => {
+    const adapter = await adapterWithRunA();
+    await orphan(stateChanged(RUN_A, 2));
+    await fs.appendFile(eventsPath(), '{"version":1,"replacedAtRevision":99}\n');
+
+    expect(await adapter.appendEvents([runCreated(RUN_B)])).toEqual(appendedResult(1, 3));
+    expect(await runEntry(RUN_A)).toMatchObject({ state: 'running', revision: 2 });
+  });
+
+  it('skips a replay mark whose revision is not a non-negative safe integer', async () => {
+    const adapter = await adapterWithRunA();
+    await orphan(stateChanged(RUN_A, 2));
+    for (const revision of [-1, 0.5, '0', null]) {
+      await fs.appendFile(eventsPath(), `${JSON.stringify({ version: 1, replacedAtRevision: revision })}\n`);
+    }
+
+    expect(await adapter.appendEvents([runCreated(RUN_B)])).toEqual(appendedResult(1, 3));
+    expect(await runEntry(RUN_A)).toMatchObject({ state: 'running', revision: 2 });
+  });
+
+  it('folds logged removals past the tombstone cap without refusing too-large', async () => {
+    const adapter = await adapterWithEmptyLog();
+    await seedFullStore(1, {});
+    await orphan(removed(RUN_B, 2));
+
+    expect(await adapter.appendEvents([runCreated(runId(3))])).toEqual(appendedResult(1, 3));
+    const ids = await removedIds();
+    expect(ids).toHaveLength(4096);
+    expect(ids).toContain(RUN_B);
+    expect(ids).not.toContain(runId(100));
+  });
+
+  it('refuses creating a run past the live-run cap even when tombstones can be shed', async () => {
+    const adapter = await adapterWithRunA();
+    const live = Array.from({ length: 4096 }, (_unused, index) => entryOf(runId(index + 10_000), 1));
+    const full = { ...snapshotIndex(live), indexRevision: 1, removedRevisions: tombstones(4096) };
+    await fs.writeFile(indexPath(), JSON.stringify(full), { mode: 0o600 });
+    const before = await storeText();
+
+    expect(await adapter.appendEvents([runCreated(RUN_B)])).toEqual(refusedResult('too-large'));
+    expect(await storeText()).toStrictEqual(before);
+  }, 30_000);
+
+  it('refuses invalid, array-shaped, and reserved-key index snapshots without writing', async () => {
+    const adapter = await adapterWithRunA();
+    const valid = { version: 1, indexRevision: 1, updatedAtMs: NOW, runs: {}, removedRevisions: {} };
+    const body = (change: Record<string, unknown>): string => JSON.stringify({ ...valid, ...change });
+    const reserved = (key: string): string => body({}).replace('"runs":{}', `"runs":{"${key}":{}}`);
+    const rows: readonly [string, string][] = [
+      ['{ not json', 'malformed'],
+      [body({ updatedAtMs: undefined }), 'malformed'],
+      [body({ runs: null }), 'malformed'],
+      [body({ indexRevision: '1' }), 'malformed'],
+      [body({ extra: 1 }), 'malformed'],
+      [body({ removedRevisions: [] }), 'malformed'],
+      [body({ runs: { length: 1 } }), 'malformed'],
+      [body({ removedRevisions: [1] }), 'too-large'],
+      [reserved('__proto__'), 'hostile-input'],
+      [reserved('constructor'), 'hostile-input'],
+      [reserved('prototype'), 'hostile-input'],
+    ];
+    for (const [text, reason] of rows) {
+      await fs.writeFile(indexPath(), text, { mode: 0o600 });
+      const before = await storeText();
+      expect(await adapter.appendEvents([runCreated(RUN_B)])).toEqual(refusedResult(reason));
+      expect(await adapter.readIndex()).toEqual({ outcome: 'unreadable', reason });
+      expect(await storeText()).toStrictEqual(before);
+    }
   });
 });
