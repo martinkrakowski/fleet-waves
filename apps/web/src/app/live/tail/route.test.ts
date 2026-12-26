@@ -1,24 +1,22 @@
 /**
  * Unit tests for the `/live/tail` GET route (UI-L4).
  *
- * The route's only collaborators — the web client token reader and the tail
- * relay — are mocked; every test drives `GET()` against a fixed environment and
- * asserts the exact response contract.
+ * The route's relay is mocked and the bearer comes from a real temporary file,
+ * so every test drives `GET()` against a fixed environment and asserts the
+ * exact response contract.
  */
 
+import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockCreateTailRelay, mockReadWebClientApiToken } = vi.hoisted(() => ({
+const { mockCreateTailRelay } = vi.hoisted(() => ({
   mockCreateTailRelay: vi.fn(),
-  mockReadWebClientApiToken: vi.fn(),
 }));
 
 vi.mock("../../../lib/live/tail-relay", () => ({
   createTailRelay: mockCreateTailRelay,
-}));
-
-vi.mock("../../../lib/api-client", () => ({
-  readWebClientApiToken: mockReadWebClientApiToken,
 }));
 
 const { GET } = await import("./route");
@@ -26,9 +24,12 @@ const { GET } = await import("./route");
 const RELAYS_KEY = Symbol.for("fleet.web.activeTailRelays");
 const CHANGE_RELAYS_KEY = Symbol.for("fleet.web.activeChangeRelays");
 
-const TOKEN_FIXTURE = ["test", "token", "value"].join("-");
+/** The largest bearer file the route reads, in bytes; the route's own bound. */
+const TOKEN_FILE_BOUND = 4096;
 
-/** The fake bearer the token reader hands back; no real credential shape. */
+const TOKEN_FIXTURE = ["tail", "relay", "bearer", "fixture", "0123456789"].join("-");
+
+/** The fake bearer the token file holds; no real credential shape. */
 function readTokenFixture(): string {
   return TOKEN_FIXTURE;
 }
@@ -54,12 +55,17 @@ function expectNoStore(res: Response): void {
 describe("GET /live/tail", () => {
   let originalFleetApiUrl: string | undefined;
   let originalNextPublicFleetApiUrl: string | undefined;
+  let originalTokenFile: string | undefined;
+  let tempDir: string;
 
   beforeEach(() => {
     originalFleetApiUrl = process.env.FLEET_API_URL;
     originalNextPublicFleetApiUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+    originalTokenFile = process.env.FLEET_API_TOKEN_FILE;
     delete process.env.FLEET_API_URL;
     delete process.env.NEXT_PUBLIC_FLEET_API_URL;
+    delete process.env.FLEET_API_TOKEN_FILE;
+    tempDir = mkdtempSync(join(tmpdir(), "fleet-web-tail-test-"));
     vi.clearAllMocks();
     delete (globalThis as Record<symbol, unknown>)[RELAYS_KEY];
     delete (globalThis as Record<symbol, unknown>)[CHANGE_RELAYS_KEY];
@@ -76,12 +82,29 @@ describe("GET /live/tail", () => {
     } else {
       process.env.NEXT_PUBLIC_FLEET_API_URL = originalNextPublicFleetApiUrl;
     }
+    if (originalTokenFile === undefined) {
+      delete process.env.FLEET_API_TOKEN_FILE;
+    } else {
+      process.env.FLEET_API_TOKEN_FILE = originalTokenFile;
+    }
+    rmSync(tempDir, { recursive: true, force: true });
     vi.clearAllMocks();
   });
 
-  function configured(token: string | null = readTokenFixture()): void {
+  /** Writes a bearer file with the given content and mode, and names its path. */
+  function writeTokenFile(name: string, content: string, mode = 0o600): string {
+    const path = join(tempDir, name);
+    writeFileSync(path, content, { mode });
+    chmodSync(path, mode);
+    return path;
+  }
+
+  function configured(): void {
     process.env.FLEET_API_URL = "http://env-api-1";
-    mockReadWebClientApiToken.mockReturnValue(token);
+    process.env.FLEET_API_TOKEN_FILE = writeTokenFile(
+      "bearer",
+      `${TOKEN_FIXTURE}\n`,
+    );
   }
 
   it("answers 403 no-store json for a cross-origin request without configuring or opening a relay", async () => {
@@ -488,5 +511,103 @@ describe("GET /live/tail", () => {
     await res.text().catch(() => undefined);
 
     expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(1);
+  });
+
+  it("passes the bearer of a private token file to the relay", async () => {
+    configured();
+    mockCreateTailRelay.mockResolvedValue({ status: "refused", reason: "bad-targets" });
+
+    await GET(sameOriginRequest("http://127.0.0.1:3000/live/tail?attemptId=a1"));
+
+    expect(mockCreateTailRelay).toHaveBeenCalledWith(
+      expect.objectContaining({ token: readTokenFixture() }),
+    );
+  });
+
+  it("passes the bearer of a token file of exactly the byte bound to the relay", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    const padding = TOKEN_FILE_BOUND - TOKEN_FIXTURE.length - 1;
+    const content = `${TOKEN_FIXTURE}\n${"x".repeat(padding)}`;
+    expect(Buffer.byteLength(content)).toBe(TOKEN_FILE_BOUND);
+    process.env.FLEET_API_TOKEN_FILE = writeTokenFile("bearer-at-bound", content);
+    mockCreateTailRelay.mockResolvedValue({ status: "refused", reason: "bad-targets" });
+
+    await GET(sameOriginRequest("http://127.0.0.1:3000/live/tail?attemptId=a1"));
+
+    expect(mockCreateTailRelay).toHaveBeenCalledWith(
+      expect.objectContaining({ token: readTokenFixture() }),
+    );
+  });
+
+  it("passes no bearer to the relay when the token file is over the byte bound", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    const content = `${TOKEN_FIXTURE}\n${"x".repeat(TOKEN_FILE_BOUND)}`;
+    expect(Buffer.byteLength(content)).toBeGreaterThan(TOKEN_FILE_BOUND);
+    process.env.FLEET_API_TOKEN_FILE = writeTokenFile("bearer-over-bound", content);
+    mockCreateTailRelay.mockResolvedValue({ status: "refused", reason: "bad-targets" });
+
+    await GET(sameOriginRequest("http://127.0.0.1:3000/live/tail?attemptId=a1"));
+
+    expect(mockCreateTailRelay).toHaveBeenCalledWith(
+      expect.objectContaining({ token: null }),
+    );
+  });
+
+  it("passes no bearer to the relay when the token file is readable by others", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    process.env.FLEET_API_TOKEN_FILE = writeTokenFile(
+      "bearer-open",
+      `${TOKEN_FIXTURE}\n`,
+      0o644,
+    );
+    mockCreateTailRelay.mockResolvedValue({ status: "refused", reason: "bad-targets" });
+
+    await GET(sameOriginRequest("http://127.0.0.1:3000/live/tail?attemptId=a1"));
+
+    expect(mockCreateTailRelay).toHaveBeenCalledWith(
+      expect.objectContaining({ token: null }),
+    );
+  });
+
+  it("passes no bearer to the relay when the token file is a symlink", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    const target = writeTokenFile("bearer-target", `${TOKEN_FIXTURE}\n`);
+    const link = join(tempDir, "bearer-link");
+    symlinkSync(target, link);
+    process.env.FLEET_API_TOKEN_FILE = link;
+    mockCreateTailRelay.mockResolvedValue({ status: "refused", reason: "bad-targets" });
+
+    await GET(sameOriginRequest("http://127.0.0.1:3000/live/tail?attemptId=a1"));
+
+    expect(mockCreateTailRelay).toHaveBeenCalledWith(
+      expect.objectContaining({ token: null }),
+    );
+  });
+
+  it("passes no bearer to the relay when the token file does not hold a bearer line", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    process.env.FLEET_API_TOKEN_FILE = writeTokenFile(
+      "bearer-short",
+      "not-a-bearer\n",
+    );
+    mockCreateTailRelay.mockResolvedValue({ status: "refused", reason: "bad-targets" });
+
+    await GET(sameOriginRequest("http://127.0.0.1:3000/live/tail?attemptId=a1"));
+
+    expect(mockCreateTailRelay).toHaveBeenCalledWith(
+      expect.objectContaining({ token: null }),
+    );
+  });
+
+  it("passes no bearer to the relay when the environment names no token file", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    delete process.env.FLEET_API_TOKEN_FILE;
+    mockCreateTailRelay.mockResolvedValue({ status: "refused", reason: "bad-targets" });
+
+    await GET(sameOriginRequest("http://127.0.0.1:3000/live/tail?attemptId=a1"));
+
+    expect(mockCreateTailRelay).toHaveBeenCalledWith(
+      expect.objectContaining({ token: null }),
+    );
   });
 });

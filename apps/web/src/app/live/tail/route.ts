@@ -7,7 +7,8 @@
  * every refusal is a fixed status with `no-store`.
  */
 
-import { readWebClientApiToken } from "../../../lib/api-client";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+
 import { configuredApiOrigin } from "../../../lib/api/configured-origin";
 import { createTailRelay } from "../../../lib/live/tail-relay";
 import { verifySameOriginRequest } from "../../../lib/write-proxy";
@@ -22,6 +23,10 @@ const MAX_QUERY_BYTES = 4096;
 const MAX_ATTEMPT_IDS = 16;
 const MAX_ATTEMPT_ID_LENGTH = 128;
 const MAX_CURSOR_LENGTH = 200;
+/** The largest bearer file the route reads, in bytes. */
+const MAX_TOKEN_FILE_BYTES = 4096;
+/** The bearer shape the API accepts: base64url characters, 32 of them at least. */
+const TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,}$/;
 const ATTEMPT_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 const RESERVED_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -113,112 +118,183 @@ function readTailInput(request: Request): TailInputResult {
   return { ok: true, input: { attemptIds, after: headerCursor ?? after } };
 }
 
-function activeRelays(): number {
-  const value = (globalThis as Record<symbol, unknown>)[ACTIVE_RELAYS_KEY];
-  return typeof value === "number" ? value : 0;
+/**
+ * The API bearer, read from the file the environment names, with a bound on
+ * every step: the file is opened once without following a link, its type and
+ * mode are checked on that descriptor, and at most one byte more than the
+ * bound is read from it. A file that is not a private regular file, or that
+ * carries more than the bound, yields no bearer at all — so a huge file never
+ * reaches memory and never holds the request.
+ */
+function readApiToken(): string | null {
+  const filePath = (process.env.FLEET_API_TOKEN_FILE ?? "").trim();
+  if (filePath.length === 0) {
+    return null;
+  }
+  let descriptor: number | null = null;
+  try {
+    // A link and a pipe never open here; the descriptor is checked again below.
+    descriptor = openSync(
+      filePath,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    const stats = fstatSync(descriptor);
+    if (!stats.isFile() || (stats.mode & 0o077) !== 0) {
+      return null;
+    }
+    // One byte more than the bound, so a file that grew since the descriptor
+    // was checked is noticed instead of being cut into a bearer.
+    const bytes = Buffer.alloc(MAX_TOKEN_FILE_BYTES + 1);
+    let total = 0;
+    while (total < bytes.length) {
+      const read = readSync(descriptor, bytes, total, bytes.length - total, null);
+      if (read === 0) {
+        break;
+      }
+      total += read;
+    }
+    if (total > MAX_TOKEN_FILE_BYTES) {
+      return null;
+    }
+    const [firstLine = ""] = bytes.toString("utf8", 0, total).split(/\r?\n/);
+    const bearer = firstLine.trim();
+    return TOKEN_PATTERN.test(bearer) ? bearer : null;
+  } catch {
+    return null;
+  } finally {
+    if (descriptor !== null) {
+      try {
+        closeSync(descriptor);
+      } catch {
+        // The descriptor is already gone; nothing is left to release.
+      }
+    }
+  }
 }
 
-function setActiveRelays(count: number): void {
-  (globalThis as Record<symbol, unknown>)[ACTIVE_RELAYS_KEY] = Math.max(0, count);
+/** How many tail relays this process holds right now. */
+function heldRelays(): number {
+  const held = Reflect.get(globalThis, ACTIVE_RELAYS_KEY);
+  return typeof held === "number" && Number.isFinite(held) ? held : 0;
 }
 
-function jsonRefusal(status: number, payload: unknown): Response {
-  return new Response(JSON.stringify(payload), {
+/** Records how many tail relays this process holds. */
+function recordHeldRelays(held: number): void {
+  Reflect.set(globalThis, ACTIVE_RELAYS_KEY, Math.max(0, held));
+}
+
+/**
+ * Takes one of the route's slots, or answers `null` when every slot is taken.
+ * The slot is given back exactly once, however often `release` is called.
+ */
+function holdSlot(): { readonly release: () => void } | null {
+  if (heldRelays() >= MAX_ACTIVE_RELAYS) {
+    return null;
+  }
+  recordHeldRelays(heldRelays() + 1);
+  let given = false;
+  return {
+    release: () => {
+      if (given) {
+        return;
+      }
+      given = true;
+      recordHeldRelays(heldRelays() - 1);
+    },
+  };
+}
+
+/** A refusal with its fixed status and the no-store header. */
+function refuse(status: number, payload: unknown): Response {
+  return Response.json(payload, {
     status,
-    headers: { "content-type": "application/json", "cache-control": "no-store" },
+    headers: { "cache-control": "no-store" },
   });
 }
 
-interface SlotBody {
+/** The stream the browser reads, with the way to cancel the relay behind it. */
+interface RelayBody {
   readonly stream: ReadableStream<Uint8Array>;
-  /** Releases the slot and cancels the upstream relay; safe to call repeatedly. */
-  readonly shutdown: () => void;
+  readonly cancel: () => void;
 }
 
-/** Passes the relay body through and releases the slot exactly once when it ends. */
-function withSlotRelease(
+/**
+ * Wraps the relay body in the stream the browser reads: the frames pass
+ * through unchanged, the relay is given back when the stream ends, and the
+ * upstream relay is cancelled when the browser goes away.
+ */
+function wrapRelayBody(
   body: ReadableStream<Uint8Array>,
-  release: () => void,
-): SlotBody {
+  giveBack: () => void,
+): RelayBody {
   const reader = body.getReader();
-  const cancelUpstream = async (reason?: unknown): Promise<void> => {
-    try {
-      await reader.cancel(reason);
-    } catch {
-      // The relay is going away either way.
-    }
+  const cancel = (): void => {
+    void reader.cancel().catch(() => undefined);
   };
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
-        const { done, value } = await reader.read();
-        if (done) {
-          release();
+        const next = await reader.read();
+        if (next.done) {
+          giveBack();
           controller.close();
           return;
         }
-        controller.enqueue(value);
+        controller.enqueue(next.value);
       } catch (error) {
-        release();
+        giveBack();
         controller.error(error);
       }
     },
     async cancel(reason) {
-      release();
-      await cancelUpstream(reason);
+      try {
+        await reader.cancel(reason);
+      } catch {
+        // The relay is going away either way.
+      }
+      giveBack();
     },
   });
-  return {
-    stream,
-    shutdown: () => {
-      release();
-      void cancelUpstream();
-    },
-  };
+  return { stream, cancel };
 }
 
 export async function GET(request: Request): Promise<Response> {
   const originCheck = verifySameOriginRequest(request);
   if (!originCheck.ok) {
-    return jsonRefusal(403, { error: originCheck.error });
+    return refuse(403, { error: originCheck.error });
   }
   const api = configuredApiOrigin();
   if (api.status === "unconfigured") {
-    return jsonRefusal(503, { reason: "api boundary is not configured" });
+    return refuse(503, { reason: "api boundary is not configured" });
   }
   if (api.status === "invalid") {
-    return jsonRefusal(503, { reason: api.reason });
+    return refuse(503, { reason: api.reason });
   }
 
-  if (activeRelays() >= MAX_ACTIVE_RELAYS) {
-    return jsonRefusal(429, { reason: "too many concurrent tail relays" });
+  const slot = holdSlot();
+  if (slot === null) {
+    return refuse(429, { reason: "too many concurrent tail relays" });
   }
-  setActiveRelays(activeRelays() + 1);
-  let released = false;
-  const release = (): void => {
-    if (!released) {
-      released = true;
-      setActiveRelays(activeRelays() - 1);
-    }
-  };
 
-  // A hard bound on how long one relay may hold a slot, whatever else happens.
-  let shutdown: () => void = release;
-  const lifetime = setTimeout(() => shutdown(), MAX_RELAY_LIFETIME_MS);
+  // Everything that ends this request goes through one door: the slot goes
+  // back, the upstream relay is cancelled and the lifetime bound is cleared.
+  let cancelUpstream: () => void = () => undefined;
+  let close: () => void = () => undefined;
+  const lifetime = setTimeout(() => close(), MAX_RELAY_LIFETIME_MS);
   lifetime.unref?.();
-  const onAbort = (): void => shutdown();
-  const releaseAll = (): void => {
+  const onAbort = (): void => close();
+  close = (): void => {
     clearTimeout(lifetime);
     request.signal.removeEventListener("abort", onAbort);
-    release();
+    slot.release();
+    cancelUpstream();
   };
-  shutdown = releaseAll;
   request.signal.addEventListener("abort", onAbort, { once: true });
 
   const parsed = readTailInput(request);
   if (!parsed.ok) {
-    releaseAll();
-    return jsonRefusal(400, { reason: parsed.reason });
+    close();
+    return refuse(400, { reason: parsed.reason });
   }
   const { attemptIds, after } = parsed.input;
 
@@ -226,33 +302,33 @@ export async function GET(request: Request): Promise<Response> {
   try {
     relay = await createTailRelay({
       url: api.origin,
-      token: readWebClientApiToken(),
+      token: readApiToken(),
       targets: attemptIds.map((id) => ({ type: "attempt", id })),
       after,
       signal: request.signal,
     });
   } catch (error) {
-    releaseAll();
+    close();
     throw error;
   }
 
   if (relay.status === "refused") {
-    releaseAll();
-    return jsonRefusal(400, { reason: relay.reason });
+    close();
+    return refuse(400, { reason: relay.reason });
   }
   if (relay.status === "unavailable") {
-    releaseAll();
-    return jsonRefusal(503, { reason: relay.reason });
+    close();
+    return refuse(503, { reason: relay.reason });
   }
 
-  const slot = withSlotRelease(relay.body, releaseAll);
-  shutdown = slot.shutdown;
+  const wrapped = wrapRelayBody(relay.body, close);
+  cancelUpstream = wrapped.cancel;
   if (request.signal.aborted) {
-    slot.shutdown();
-    return jsonRefusal(499, { reason: "the request was abandoned" });
+    close();
+    return refuse(499, { reason: "the request was abandoned" });
   }
 
-  return new Response(slot.stream, {
+  return new Response(wrapped.stream, {
     status: 200,
     headers: {
       "content-type": "text/event-stream; charset=utf-8",
