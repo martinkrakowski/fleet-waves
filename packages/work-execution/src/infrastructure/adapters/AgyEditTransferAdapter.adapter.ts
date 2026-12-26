@@ -88,7 +88,7 @@ export interface AgyEditTransferAdapterDeps {
 
 /** Renames one directory beside itself without following links: 3 nothing there, 4 the new name is taken. */
 const PYTHON_MOVE_SCRIPT = [
-  "import os, sys",
+  "import errno, os, sys",
   "parts = [s for s in sys.argv[1].split('/') if s]",
   "new = sys.argv[2].rsplit('/', 1)[1]",
   "fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)",
@@ -107,6 +107,10 @@ const PYTHON_MOVE_SCRIPT = [
   "    os.rename(parts[-1], new, src_dir_fd=fd, dst_dir_fd=fd)",
   "except FileNotFoundError:",
   "    sys.exit(3)",
+  "except OSError as e:",
+  "    if e.errno not in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR):",
+  "        raise",
+  "    sys.exit(4)",
 ].join("\n");
 
 type Refusal = AgyEditSeedRefusal | AgyEditCollectRefusal;
@@ -474,6 +478,8 @@ export class AgyEditTransferAdapter implements AgyEditTransferPort {
     // Recorded first: a move whose answer is lost is still moved back.
     state.moved = { from: containerPath, to: workTree };
     const moved = await this.move(containerPath, workTree);
+    // An answered failure moved nothing, so there is nothing to move back.
+    if (moved.exitCode !== 0) state.moved = undefined;
     if (moved.exitCode === 3) return refuse("invalid-path");
     if (moved.exitCode !== 0) return unknown();
     const gitDir = `${agyDir}/fresh.git`;

@@ -461,6 +461,7 @@ describe('AgyWorktreeRunnerAdapter around a collect and a discard', () => {
     inner.inspectWorktreeRun.mockResolvedValue({ state: 'running', sessionId: 's' });
     held.end({ outcome: 'blocked', reason: 'x' });
     await expect(start).resolves.toMatchObject({ outcome: 'blocked' });
+    expect(inner.inspectWorktreeRun).toHaveBeenCalledTimes(1);
     expect(transfer.discard).not.toHaveBeenCalled();
   });
 
@@ -522,18 +523,55 @@ describe('AgyWorktreeRunnerAdapter around a collect and a discard', () => {
           await during();
           return { state: 'idle' };
         });
-        await expect(runner.inspectWorktreeRun(ref)).resolves.toMatchObject({ state: 'running' });
+        await expect(runner.inspectWorktreeRun(ref)).resolves.toMatchObject({ state: 'unknown' });
       } else {
         const ended = await inner.inspectSession(session);
         inner.inspectSession.mockImplementationOnce(async () => {
           await during();
           return ended;
         });
-        await expect(runner.inspectSession(session)).resolves.toMatchObject({ workerCommand: 'active' });
+        await expect(runner.inspectSession(session)).resolves.toMatchObject({ runnerReachable: 'unknown' });
       }
       expect(transfer.discard).not.toHaveBeenCalled();
     },
   );
+
+  it.each([
+    ['att-1', { workerCommand: 'active' }, 'att-1'],
+    ['att-2', { workerCommand: 'ended' }, 'att-2'],
+  ])('answers for the start of %s that began during an inspect', async (attemptId, status, running) => {
+    for (const method of ['inspectSession', 'inspectWorktreeRun'] as const) {
+      const { runner, inner, transfer } = harness({ present: true });
+      const ended = await inner.inspectSession(session);
+      const held = holdStart(inner);
+      let start: Promise<unknown> = Promise.resolve();
+      const begin = async () => {
+        transfer.exists.mockResolvedValueOnce({ status: 'absent' });
+        start = runner.startSession({ ...request, attemptId });
+        await held.running;
+      };
+      if (method === 'inspectSession') {
+        inner.inspectSession.mockImplementationOnce(async () => (await begin(), ended));
+        await expect(runner.inspectSession(session)).resolves.toMatchObject(status);
+      } else {
+        inner.inspectWorktreeRun.mockImplementationOnce(async () => (await begin(), { state: 'idle' }));
+        await expect(runner.inspectWorktreeRun(ref)).resolves.toEqual({
+          state: 'running',
+          sessionId: `agy-${running}`,
+        });
+      }
+      held.end();
+      await start;
+    }
+  });
+
+  it('forgets a path once its discards have settled', async () => {
+    const copies = newAgyCopyState();
+    const { runner } = harness({ copies, present: true });
+    await runner.inspectWorktreeRun(ref);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(copies.discards.size).toBe(0);
+  });
 
   it("leaves another attempt's start alone", async () => {
     const { runner, inner } = harness();

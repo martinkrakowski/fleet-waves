@@ -493,13 +493,57 @@ describe("a discard and a collect of one copy", () => {
     expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("invalid-path"));
   });
 
-  test("a collect gives the copy its name again", async () => {
-    const transfer = adapter();
-    const seedTree = await seeded(transfer);
+  test("a collect moves the copy aside and gives it its name again", async () => {
+    const seedTree = await seeded(adapter());
+    let heldItsName: boolean | undefined;
+    const agy = new Intercepting(undefined, (argv) => {
+      if (argv.includes("add")) heldItsName = existsSync(copy);
+    });
 
-    expect(await transfer.collect({ ...request(), seedTree })).toEqual({ status: "no-edits" });
+    expect(await adapter({ agy }).collect({ ...request(), seedTree })).toEqual({ status: "no-edits" });
+
+    expect(heldItsName).toBe(false);
+    expect(readdirSync(agyRoot)).toEqual([COPY_NAME]);
+  });
+
+  /** Makes something at the copy's own name while the copy is moved aside. */
+  test.each([
+    ["before", false],
+    ["after", true],
+  ])("a name taken %s the move back looks for it keeps what took it", async (_when, unseen) => {
+    const seedTree = await seeded(adapter());
+    const taking = new Intercepting(undefined, (argv) => {
+      if (!argv.includes("add")) return;
+      mkdirSync(copy);
+      writeFileSync(path.join(copy, "other.txt"), "other\n");
+    });
+    // Unseen: the move's own look for the name is answered as if it were still free.
+    const agy: CommandExecutorPort = {
+      run: (argv, options) =>
+        taking.run(
+          unseen ? argv.map((arg) => arg.replace("os.lstat(new, dir_fd=fd)", "raise FileNotFoundError")) : argv,
+          options,
+        ),
+    };
+
+    expect(await adapter({ agy }).collect({ ...request(), seedTree })).toEqual({ status: "no-edits" });
 
     expect(readdirSync(agyRoot)).toEqual([COPY_NAME]);
+    expect(readdirSync(copy)).toEqual(["other.txt"]);
+  });
+
+  test("a move that answers a failure is not moved back", async () => {
+    const seedTree = await seeded(adapter());
+    let moves = 0;
+    const agy = new Intercepting((argv) => {
+      if (argv.length !== 5 || !argv.some((arg) => arg.includes(".collect-"))) return undefined;
+      moves += 1;
+      return { exitCode: 4 };
+    });
+
+    expect(await adapter({ agy }).collect({ ...request(), seedTree })).toMatchObject({ status: "unknown" });
+
+    expect(moves).toBe(1);
   });
 
   test("an apply without an answer says the worktree may hold the edits", async () => {

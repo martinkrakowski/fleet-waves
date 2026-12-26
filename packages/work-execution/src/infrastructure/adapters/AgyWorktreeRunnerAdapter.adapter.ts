@@ -208,7 +208,11 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
     const status = await this.options.inner.inspectSession(this.onCopy(session, containerPath));
     if (status.workerCommand !== "ended") return status;
     // A start may have begun while the status command ran: its copy stays.
-    if (this.startCount(containerPath) !== count) return activeStatus();
+    if (this.startCount(containerPath) !== count) {
+      const later = this.copies.starts.get(containerPath);
+      if (later === undefined) return unknownStatus();
+      return later.attemptId === session.attemptId ? activeStatus() : endedStatus(session);
+    }
     return (await this.discard(containerPath)) ? status : unknownStatus();
   }
 
@@ -229,7 +233,10 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
     if (found.status !== "present") return unreadable;
     const state = await this.options.inner.inspectWorktreeRun(this.onCopy(ref, containerPath));
     if (state.state !== "idle") return state;
-    if (this.startCount(containerPath) !== count) return running(ref.attemptId);
+    if (this.startCount(containerPath) !== count) {
+      const later = this.copies.starts.get(containerPath);
+      return later === undefined ? unreadable : running(later.attemptId);
+    }
     return (await this.discard(containerPath)) ? state : unreadable;
   }
 
@@ -344,7 +351,11 @@ export class AgyWorktreeRunnerAdapter implements ExecutionRunnerPort {
       .discard({ containerPath })
       .then((result) => result.status === "discarded");
     const settled = removed.catch(() => false);
-    this.copies.discards.set(containerPath, Promise.all([this.copies.discards.get(containerPath), settled]));
+    const pending: Promise<void> = Promise.all([this.copies.discards.get(containerPath), settled]).then(() => {
+      // The entry goes once nothing is left to wait for.
+      if (this.copies.discards.get(containerPath) === pending) this.copies.discards.delete(containerPath);
+    });
+    this.copies.discards.set(containerPath, pending);
     return removed;
   }
 
