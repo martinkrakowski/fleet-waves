@@ -431,6 +431,7 @@ bounded_contexts:
           - AdmitBriefUseCase
           - ReportAdmissionBacklogUseCase
           - PromoteWaitingStartsUseCase
+          - ReleaseWaitingStartUseCase
           - VerifyBriefUseCase
           - AppendScorecardUseCase
           - CompareScorecardUseCase

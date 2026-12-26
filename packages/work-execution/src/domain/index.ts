@@ -59,6 +59,7 @@ export * from "./finding-verdicts.js";
 export * from "./fix-proof-commands.js";
 export * from "./fix-seat-expressibility.js";
 export * from "./forge-credential.js";
+export * from "./gate-failure-report.js";
 export * from "./gate-flake-quarantine.js";
 export * from "./gate-host-census.js";
 export * from "./gate-phases.js";
