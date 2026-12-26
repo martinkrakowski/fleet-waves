@@ -12,10 +12,10 @@ import { RUNNER_AVAILABILITY_VALUES } from './types.js';
 type Json = Record<string, unknown>;
 
 const WORKER_SOURCE = `
-import { parentPort, workerData } from 'node:worker_threads';
-import { registerHooks } from 'node:module';
-import { existsSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
+const { parentPort, workerData } = require('node:worker_threads');
+const { registerHooks } = require('node:module');
+const { existsSync } = require('node:fs');
+const { fileURLToPath } = require('node:url');
 
 registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -32,8 +32,10 @@ registerHooks({
     return nextResolve(specifier, context);
   },
 });
-const { positionedErrors } = await import(workerData.module);
-parentPort.postMessage(positionedErrors(workerData.raw, workerData.errors));
+void (async () => {
+  const { positionedErrors } = await import(workerData.module);
+  parentPort.postMessage(positionedErrors(workerData.raw, workerData.errors));
+})();
 `;
 
 /**
