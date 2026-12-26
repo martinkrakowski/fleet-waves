@@ -931,14 +931,19 @@ export const LANE_RUN_STOP_INTENT_SCAN_MAX = 10_000;
  * The unique stop-intent keys of `runId` that have no final result, in append order.
  * Untrusted `entries` is read ONCE through `snapshotPlainData` and every later read is of
  * that snapshot; two linear passes bounded by `LANE_RUN_STOP_INTENT_SCAN_MAX`. Never throws:
- * an invalid `runId`, non-array or refused snapshot, and a sparse or over-bound array all
- * return `[]`. Dense-array holes are refused by the snapshot without invoking any getter.
+ * an invalid `runId`, a missing or invalid Proxy detector, non-array or refused snapshot, and
+ * a sparse or over-bound array all return `[]`. Without a trusted detector no object is
+ * reflected, so a Proxy cannot run a trap. Dense-array holes are refused by the snapshot
+ * without invoking any getter.
  */
 export function pendingStopIntentKeys(
   entries: unknown,
   runId: unknown,
-  isProxy: IsProxy = () => false,
+  isProxy?: IsProxy,
 ): readonly string[] {
+  if (typeof isProxy !== 'function') {
+    return [];
+  }
   if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
     return [];
   }
@@ -969,12 +974,23 @@ function collectClosedResultKeys(items: readonly unknown[]): Set<string> {
       entry !== null &&
       entry.kind === 'result' &&
       typeof entry.key === 'string' &&
-      !isNonFinalLaneRunOutcome(entry.outcome)
+      isKnownFinalStopResultOutcome(entry.outcome)
     ) {
       closed.add(entry.key);
     }
   }
   return closed;
+}
+
+/**
+ * Whether one result outcome is a known final outcome for a stop key. A
+ * malformed outcome is not evidence that the intent closed, so it leaves the
+ * stop intent pending.
+ */
+function isKnownFinalStopResultOutcome(outcome: unknown): boolean {
+  return typeof outcome === 'string'
+    && (LANE_RUN_JOURNAL_OUTCOMES as readonly string[]).includes(outcome)
+    && !isNonFinalLaneRunOutcome(outcome);
 }
 
 function collectPendingStopIntentKeys(

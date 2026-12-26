@@ -45,7 +45,7 @@ function intent(key: string, runId: string = RUN_ID): Record<string, unknown> {
 
 const OTHER_RUN_STOP_KEY = mustBuild(laneRunStopKey(RUN_ID_2, 'web'));
 
-function result(key: string, outcome: string): Record<string, unknown> {
+function result(key: string, outcome: unknown): Record<string, unknown> {
   return { kind: 'result', runId: RUN_ID, key, outcome };
 }
 
@@ -63,54 +63,63 @@ describe('pendingStopIntentKeys', () => {
       result(STEP_KEY, 'completed'),
     ];
 
-    expect(pendingStopIntentKeys(entries, RUN_ID)).toEqual([STOP_WEB_KEY, STOP_FORCE_KEY]);
+    expect(pendingStopIntentKeys(entries, RUN_ID, isProxy)).toEqual([STOP_WEB_KEY, STOP_FORCE_KEY]);
 
     const withAmbiguous = [
       intent(STOP_CLI_KEY),
       result(STOP_CLI_KEY, 'ambiguous'),
     ];
-    expect(pendingStopIntentKeys(withAmbiguous, RUN_ID)).toEqual([STOP_CLI_KEY]);
+    expect(pendingStopIntentKeys(withAmbiguous, RUN_ID, isProxy)).toEqual([STOP_CLI_KEY]);
 
     const withUncertain = [
       intent(STOP_CLI_KEY),
       result(STOP_CLI_KEY, 'uncertain'),
     ];
-    expect(pendingStopIntentKeys(withUncertain, RUN_ID)).toEqual([STOP_CLI_KEY]);
+    expect(pendingStopIntentKeys(withUncertain, RUN_ID, isProxy)).toEqual([STOP_CLI_KEY]);
 
     const closed = [intent(STOP_CLI_KEY), result(STOP_CLI_KEY, 'cancelled-unstarted')];
-    expect(pendingStopIntentKeys(closed, RUN_ID)).toEqual([]);
+    expect(pendingStopIntentKeys(closed, RUN_ID, isProxy)).toEqual([]);
 
     const appendedAfterClose = [intent(STOP_CLI_KEY), result(STOP_CLI_KEY, 'refused'), intent(STOP_CLI_KEY)];
-    expect(pendingStopIntentKeys(appendedAfterClose, RUN_ID)).toEqual([]);
+    expect(pendingStopIntentKeys(appendedAfterClose, RUN_ID, isProxy)).toEqual([]);
+  });
+
+  it('keeps a stop intent pending when its result outcome is malformed', () => {
+    const malformedOutcomes: readonly unknown[] = ['not-an-outcome', null, 7, { code: 'unknown' }];
+
+    for (const outcome of malformedOutcomes) {
+      const entries = [intent(STOP_CLI_KEY), result(STOP_CLI_KEY, outcome)];
+      expect(pendingStopIntentKeys(entries, RUN_ID, isProxy)).toEqual([STOP_CLI_KEY]);
+    }
   });
 
   it('returns empty array for invalid runId, non-array, sparse array, and over-bound input', () => {
     const validEntries = [intent(STOP_WEB_KEY)];
 
     // Typed refusals: [] (never a named error).
-    expect(pendingStopIntentKeys(validEntries, 42)).toEqual([]);
-    expect(pendingStopIntentKeys(validEntries, 'not-a-run-id')).toEqual([]);
-    expect(pendingStopIntentKeys(validEntries, null)).toEqual([]);
-    expect(pendingStopIntentKeys(validEntries, undefined)).toEqual([]);
+    expect(pendingStopIntentKeys(validEntries, 42, isProxy)).toEqual([]);
+    expect(pendingStopIntentKeys(validEntries, 'not-a-run-id', isProxy)).toEqual([]);
+    expect(pendingStopIntentKeys(validEntries, null, isProxy)).toEqual([]);
+    expect(pendingStopIntentKeys(validEntries, undefined, isProxy)).toEqual([]);
 
-    expect(pendingStopIntentKeys(null, RUN_ID)).toEqual([]);
-    expect(pendingStopIntentKeys(undefined, RUN_ID)).toEqual([]);
-    expect(pendingStopIntentKeys({ 0: intent(STOP_WEB_KEY), length: 1 }, RUN_ID)).toEqual([]);
-    expect(pendingStopIntentKeys(STOP_WEB_KEY, RUN_ID)).toEqual([]);
-    expect(pendingStopIntentKeys(7, RUN_ID)).toEqual([]);
+    expect(pendingStopIntentKeys(null, RUN_ID, isProxy)).toEqual([]);
+    expect(pendingStopIntentKeys(undefined, RUN_ID, isProxy)).toEqual([]);
+    expect(pendingStopIntentKeys({ 0: intent(STOP_WEB_KEY), length: 1 }, RUN_ID, isProxy)).toEqual([]);
+    expect(pendingStopIntentKeys(STOP_WEB_KEY, RUN_ID, isProxy)).toEqual([]);
+    expect(pendingStopIntentKeys(7, RUN_ID, isProxy)).toEqual([]);
 
     const sparse: unknown[] = [];
     sparse[1] = intent(STOP_WEB_KEY);
-    expect(pendingStopIntentKeys(sparse, RUN_ID)).toEqual([]);
+    expect(pendingStopIntentKeys(sparse, RUN_ID, isProxy)).toEqual([]);
 
     const overBound = Array.from(
       { length: LANE_RUN_STOP_INTENT_SCAN_MAX + 1 },
       () => intent(STOP_WEB_KEY),
     );
-    expect(pendingStopIntentKeys(overBound, RUN_ID)).toEqual([]);
+    expect(pendingStopIntentKeys(overBound, RUN_ID, isProxy)).toEqual([]);
 
     const lyingLength = { 0: intent(STOP_WEB_KEY), length: 1e15 };
-    expect(pendingStopIntentKeys(lyingLength, RUN_ID)).toEqual([]);
+    expect(pendingStopIntentKeys(lyingLength, RUN_ID, isProxy)).toEqual([]);
   });
 
   it('scans a dense array at the exact entry bound and collapses duplicate stop keys', () => {
@@ -118,7 +127,7 @@ describe('pendingStopIntentKeys', () => {
       { length: LANE_RUN_STOP_INTENT_SCAN_MAX },
       () => intent(STOP_WEB_KEY),
     );
-    expect(pendingStopIntentKeys(atBound, RUN_ID)).toEqual([STOP_WEB_KEY]);
+    expect(pendingStopIntentKeys(atBound, RUN_ID, isProxy)).toEqual([STOP_WEB_KEY]);
   });
 
   it('refuses throwing getters and Proxies without invoking getters', () => {
@@ -167,6 +176,12 @@ describe('pendingStopIntentKeys', () => {
     expect(pendingStopIntentKeys(transparentProxy, RUN_ID, isProxy)).toEqual([]);
     expect(proxyTraps).toBe(0);
 
+    // Without a trusted detector the function refuses before reflecting, so an
+    // omitted detector cannot let a Proxy run a trap.
+    expect(pendingStopIntentKeys(transparentProxy, RUN_ID, undefined)).toEqual([]);
+    expect(pendingStopIntentKeys([intent(STOP_WEB_KEY)], RUN_ID, undefined)).toEqual([]);
+    expect(proxyTraps).toBe(0);
+
     const throwingProxy = new Proxy({}, {
       get() {
         throw new Error('proxy trap');
@@ -197,9 +212,9 @@ describe('pendingStopIntentKeys', () => {
     ) as unknown;
 
     // Typed refusals: [] (never a named error).
-    expect(pendingStopIntentKeys(forged, RUN_ID)).toEqual([]);
-    expect(pendingStopIntentKeys([forged], RUN_ID)).toEqual([]);
-    expect(pendingStopIntentKeys(hostileEntries, RUN_ID)).toEqual([]);
+    expect(pendingStopIntentKeys(forged, RUN_ID, isProxy)).toEqual([]);
+    expect(pendingStopIntentKeys([forged], RUN_ID, isProxy)).toEqual([]);
+    expect(pendingStopIntentKeys(hostileEntries, RUN_ID, isProxy)).toEqual([]);
 
     const probe = {} as Record<string, unknown>;
     expect(probe.kind).toBeUndefined();
@@ -234,14 +249,18 @@ describe('laneRunParkedStopExit', () => {
       }
     }
 
-    // A missing parked reason is not `halted`, so the unhalted graceful run still ends stopped.
-    expect(laneRunParkedStopExit({
-      state: 'parked', stopMode: 'graceful', attemptPhase: null, halted: false,
-    }, isProxy)).toBe('stopped');
-
     const record = {
       parked: { reason: 'halted', parkedFrom: 'running' },
     } as unknown as LaneRunRecord;
+
+    // A missing parked reason is malformed. It must not manufacture a
+    // `stopped` exit that pre-empts the halt-lift exit.
+    const missingReasonInput = {
+      state: 'parked', stopMode: 'graceful', attemptPhase: null, halted: false,
+    };
+    expect(laneRunParkedStopExit(missingReasonInput, isProxy)).toBeNull();
+    expect(laneRunHaltLiftExit({ record, state: 'parked', halted: false, stopMode: 'graceful' })).toBe('running');
+
     const haltLiftInput = {
       state: 'parked',
       stopMode: 'graceful' as const,
@@ -285,6 +304,10 @@ describe('laneRunParkedStopExit', () => {
       expect(laneRunParkedStopExit({ ...valid, halted }, isProxy)).toBeNull();
     }
 
+    for (const parkedReason of [null, undefined, 7, {}]) {
+      expect(laneRunParkedStopExit({ ...valid, parkedReason }, isProxy)).toBeNull();
+    }
+
     let getterCalls = 0;
     const hostile: Record<string, unknown> = {
       stopMode: 'graceful',
@@ -318,6 +341,12 @@ describe('laneRunParkedStopExit', () => {
       },
     });
     expect(laneRunParkedStopExit(transparentProxy, isProxy)).toBeNull();
+    expect(proxyTraps).toBe(0);
+
+    // Without a trusted detector the function refuses before reflecting, so an
+    // omitted detector cannot let a Proxy run a trap.
+    expect(laneRunParkedStopExit(transparentProxy, undefined)).toBeNull();
+    expect(laneRunParkedStopExit(valid, undefined)).toBeNull();
     expect(proxyTraps).toBe(0);
 
     const throwingProxy = new Proxy(valid, {

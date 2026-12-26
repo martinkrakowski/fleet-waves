@@ -512,12 +512,17 @@ export function laneRunHaltLiftExit(input: {
  * Whether a parked run whose stop intent is pending, and which has no live attempt, ends
  * `stopped` (the pending stop completes without a live attempt to cancel).
  * Untrusted `input` is read ONCE through `snapshotPlainData` with a one-level, eight-key
- * bound; every later read is of that snapshot. Never throws: a refused snapshot, a
- * non-plain input, an unknown or live `attemptPhase`, a non-boolean `halted`, or an unknown
- * `stopMode` returns null. An unhalted graceful `halted` park returns null so
- * `laneRunHaltLiftExit` keeps its exit to `parkedFrom`.
+ * bound; every later read is of that snapshot. Never throws: a missing or invalid Proxy
+ * detector, a refused snapshot, a non-plain input, a missing or non-string `parkedReason`,
+ * an unknown or live `attemptPhase`, a non-boolean `halted`, or an unknown `stopMode`
+ * returns null. Without a trusted detector no object is reflected, so a Proxy cannot run
+ * a trap. An unhalted graceful `halted` park returns null so `laneRunHaltLiftExit` keeps
+ * its exit to `parkedFrom`.
  */
-export function laneRunParkedStopExit(input: unknown, isProxy: IsProxy = () => false): 'stopped' | null {
+export function laneRunParkedStopExit(input: unknown, isProxy?: IsProxy): 'stopped' | null {
+  if (typeof isProxy !== 'function') {
+    return null;
+  }
   const snapshot = snapshotPlainData(input, isProxy, {
     maxDepth: 1,
     maxKeys: 8,
@@ -540,6 +545,9 @@ export function laneRunParkedStopExit(input: unknown, isProxy: IsProxy = () => f
     return null;
   }
   if (typeof halted !== 'boolean') {
+    return null;
+  }
+  if (typeof parkedReason !== 'string') {
     return null;
   }
   if (parkedReason === 'halted' && halted === false && stopMode === 'graceful') {
