@@ -209,6 +209,7 @@ describe.skipIf(process.platform === 'win32')('commandEnded after a timeout', ()
   it('is unset while a member of the group is still alive at settle', async () => {
     const outcome = await timeOutMockedChild(undefined, 'close');
     expect(outcome.errorCode).toBe('timeout');
+    expect(outcome.signal).toBe('SIGKILL');
     expect(outcome.commandEnded).toBeUndefined();
   });
 

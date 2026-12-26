@@ -1,7 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import ts from 'typescript';
 
 import { expireOpenSpawnRuns, runSpawnOutcome } from '../spawn-run.js';
 import type { SpawnRunOptions } from '../spawn-run.js';
@@ -51,6 +55,25 @@ function killIfAlive(pid: number): void {
   }
 }
 
+/** Runs one `runSpawnOutcome` in its own node process that holds no other handle. */
+async function runStandalone(dir: string, args: readonly string[], options: SpawnRunOptions) {
+  const source = await readFile(new URL('../spawn-run.ts', import.meta.url), 'utf8');
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  });
+  const modulePath = join(dir, 'spawn-run.mjs');
+  const mainPath = join(dir, 'main.mjs');
+  await writeFile(modulePath, outputText);
+  await writeFile(
+    mainPath,
+    `import { runSpawnOutcome } from ${JSON.stringify(pathToFileURL(modulePath).href)};
+const outcome = await runSpawnOutcome('/bin/sh', ${JSON.stringify(args)}, ${JSON.stringify(options)});
+process.stdout.write(JSON.stringify(outcome));
+`,
+  );
+  return promisify(execFile)(process.execPath, [mainPath], { timeout: 10_000 });
+}
+
 /** Runs `body` with a temp directory and kills every grandchild it recorded there. */
 async function withPidFiles(
   names: readonly string[],
@@ -85,6 +108,18 @@ describe.skipIf(process.platform === 'win32')('runSpawnOutcome process group ter
       });
     },
   );
+
+  it('settles in a standalone process when the drain timer is the only handle left', async () => {
+    await withPidFiles(['pid'], async ([pidFile]) => {
+      const { stdout } = await runStandalone(
+        dirname(pidFile!),
+        ['-c', parentScript(REDIRECTED), 'sh', pidFile!],
+        { timeoutMs: 500, killGraceMs: 100 },
+      );
+      expect(JSON.parse(stdout)).toMatchObject({ signal: 'SIGKILL', errorCode: 'timeout' });
+      await expectGone(await readPid(pidFile!));
+    });
+  });
 
   it('expireOpenSpawnRuns kills TERM-ignoring grandchildren in open runs and leaves later runs alone', async () => {
     await withPidFiles(['piped', 'redirected'], async ([piped, redirected]) => {

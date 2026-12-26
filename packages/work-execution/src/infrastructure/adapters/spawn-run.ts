@@ -301,6 +301,8 @@ export function runSpawnOutcome(
     // A killed run waits briefly for the stdio to close; past that the pipes
     // are destroyed and the run settles, so a process holding them open
     // cannot keep the promise pending.
+    // The timer stays ref'd: once the stdio has closed it can be the only handle
+    // left, and a standalone process would otherwise exit with the run unsettled.
     const armDrainSettle = (signalName: string | null): void => {
       if (drainTimer !== undefined || settled) return;
       drainTimer = setTimeout(() => {
@@ -321,7 +323,6 @@ export function runSpawnOutcome(
           ...(errorCode !== undefined ? { errorCode } : {}),
         }, stdioClosed);
       }, KILL_DRAIN_MS);
-      drainTimer.unref();
     };
 
     const terminate = (signal: string, reason: string): void => {
