@@ -1,5 +1,7 @@
 import {
   chmodSync,
+  copyFileSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -21,7 +23,6 @@ import {
   MAX_LATE_RESULTS,
   MAX_MEMORY_FILE_BYTES,
   MEMORY_VERSION,
-  RETAINED_BACKUP_FILE_NAME,
   type RunnerMemory,
   type RunnerMemoryCancel,
   type RunnerMemoryGrant,
@@ -31,54 +32,52 @@ import {
   type RunnerMemoryOutcomeTooLarge,
 } from "./runner-memory-file.js";
 
-// Seams for simulated interruptions: a failing flush during save, a failing rename and a failing
-// link, each of them the next call or the call at a counted position.
+// The calls a save makes that change or flush something, in order. `failAt` makes the call at that
+// position fail; `before` runs ahead of each call, to look at the directory as a crash would leave it.
+type Step = "write" | "flush" | "close" | "rename";
 const seam = vi.hoisted(() => ({
-  failNextFsync: false,
-  failFsyncAt: 0,
-  fsyncCalls: 0,
-  failNextRename: false,
-  failRenameAt: 0,
-  renameCalls: 0,
-  failLinkAt: 0,
-  linkCalls: 0,
+  steps: [] as string[],
+  failAt: 0,
+  before: null as (() => void) | null,
 }));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
-  const fsyncSync = ((fd: Parameters<typeof actual.fsyncSync>[0]) => {
-    seam.fsyncCalls += 1;
-    if (seam.failNextFsync || seam.fsyncCalls === seam.failFsyncAt) {
-      seam.failNextFsync = false;
-      seam.failFsyncAt = 0;
-      throw new Error("simulated flush interruption");
+  const step = (name: Step): void => {
+    const hook = seam.before;
+    if (hook !== null) {
+      seam.before = null;
+      hook();
+      seam.before = hook;
     }
-    return actual.fsyncSync(fd);
-  }) as typeof actual.fsyncSync;
-  const renameSync = ((
-    from: Parameters<typeof actual.renameSync>[0],
-    to: Parameters<typeof actual.renameSync>[1],
-  ) => {
-    seam.renameCalls += 1;
-    if (seam.failNextRename || seam.renameCalls === seam.failRenameAt) {
-      seam.failNextRename = false;
-      seam.failRenameAt = 0;
-      throw new Error("simulated rename interruption");
+    seam.steps.push(name);
+    if (seam.steps.length === seam.failAt) {
+      throw new Error(`simulated failure of ${name}`);
     }
-    return actual.renameSync(from, to);
-  }) as typeof actual.renameSync;
-  const linkSync = ((
-    target: Parameters<typeof actual.linkSync>[0],
-    path: Parameters<typeof actual.linkSync>[1],
-  ) => {
-    seam.linkCalls += 1;
-    if (seam.linkCalls === seam.failLinkAt) {
-      seam.failLinkAt = 0;
-      throw new Error("simulated link interruption");
-    }
-    return actual.linkSync(target, path);
-  }) as typeof actual.linkSync;
-  return { ...actual, fsyncSync, renameSync, linkSync };
+  };
+  const writeSync = ((fd: number, bytes: Buffer, offset: number, length: number) => {
+    step("write");
+    return actual.writeSync(fd, bytes, offset, length);
+  }) as typeof actual.writeSync;
+  const fsyncSync = (fd: number): void => {
+    step("flush");
+    actual.fsyncSync(fd);
+  };
+  const closeSync = (fd: number): void => {
+    // As the system does: the handle is gone also when the close reports an error.
+    actual.closeSync(fd);
+    step("close");
+  };
+  const renameSync: typeof actual.renameSync = (from, to) => {
+    step("rename");
+    actual.renameSync(from, to);
+  };
+  return { ...actual, writeSync, fsyncSync, closeSync, renameSync };
 });
+
+/** What a save does once its directory is prepared. */
+const SAVE_STEPS: readonly Step[] = ["write", "flush", "close", "rename", "flush", "close"];
+const RENAME_AT = 4;
+const LAST_FLUSH_AT = 5;
 
 const CLOCK = 1_700_000_000_000;
 const clock = (): number => CLOCK;
@@ -126,16 +125,22 @@ function validFile(): RunnerMemory {
   };
 }
 
+/** Run one call with the step at `position` failing. */
+function failing<T>(position: number, run: () => T): T {
+  seam.steps = [];
+  seam.failAt = position;
+  try {
+    return run();
+  } finally {
+    seam.failAt = 0;
+  }
+}
+
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "runner-memory-"));
-  seam.failNextFsync = false;
-  seam.failFsyncAt = 0;
-  seam.failNextRename = false;
-  seam.failRenameAt = 0;
-  seam.failLinkAt = 0;
-  seam.fsyncCalls = 0;
-  seam.renameCalls = 0;
-  seam.linkCalls = 0;
+  seam.steps = [];
+  seam.failAt = 0;
+  seam.before = null;
 });
 afterEach(() => {
   try {
@@ -190,81 +195,154 @@ describe("createRunnerMemoryFile", () => {
     expect(file.save({ ...initial, grants: Array.from({ length: MAX_EPOCH_MARKS + 1 }, (_, i) => grant(`g-${i}`, CLOCK)) })).toBe(false);
     expect(rawFile()).toBe(before);
 
-    // A failed rename leaves no temporary file and does not touch the old file.
-    seam.failNextRename = true;
-    expect(file.save({ ...emptyRunnerMemory(), cancels: [cancel("other", CLOCK)] })).toBe(false);
-    expect(rawFile()).toBe(before);
+    // Every step up to and including the rename: no temporary file, and the old file untouched.
+    const next = { ...emptyRunnerMemory(), cancels: [cancel("other", CLOCK)] };
+    for (let position = 1; position <= RENAME_AT; position += 1) {
+      expect(failing(position, () => file.save(next))).toBe(false);
+      expect(seam.steps[position - 1]).toBe(SAVE_STEPS[position - 1]);
+      expect(rawFile()).toBe(before);
+      expect(readdirSync(memoryDir())).toEqual(["memory.json"]);
+      expect(file.load()).toEqual({ ok: true, memory: initial, recovered: false });
+    }
+
+    // Not a constant refusal: the same save works once nothing fails, in exactly these steps.
+    seam.steps = [];
+    expect(file.save(next)).toBe(true);
+    expect(seam.steps).toEqual(SAVE_STEPS);
+    expect(file.load()).toEqual({ ok: true, memory: next, recovered: false });
+  });
+
+  it("answers false with the new file whole in place when only the last directory flush fails", () => {
+    const file = adapter();
+    const initial = validFile();
+    const next = { ...emptyRunnerMemory(), outcomes: [outcomeTooLarge("new-job", CLOCK)] };
+    expect(file.save(initial)).toBe(true);
+
+    expect(failing(LAST_FLUSH_AT, () => file.save(next))).toBe(false);
+    expect(seam.steps).toEqual(SAVE_STEPS);
     expect(readdirSync(memoryDir())).toEqual(["memory.json"]);
+    expect(file.load()).toEqual({ ok: true, memory: next, recovered: false });
+
+    // The caller still holds the old memory; its next save puts that in place.
+    expect(file.save(initial)).toBe(true);
     expect(file.load()).toEqual({ ok: true, memory: initial, recovered: false });
   });
 
-  it("keeps the old file when a write is interrupted", () => {
-    const file = adapter();
-    const initial = validFile();
-    expect(file.save(initial)).toBe(true);
-    const before = rawFile();
+  it("gives no epoch twice whichever memory a failed save leaves on disk", () => {
+    // The rule for a caller, in its smallest form: save first, and give only when the save answers true.
+    const caller = () => {
+      const file = adapter();
+      const loaded = file.load();
+      let known = loaded.ok ? loaded.memory : emptyRunnerMemory();
+      return (epoch: number): "given" | "stale" | "unsaved" => {
+        if (known.grants.some((entry) => entry.jobId === "job" && entry.epoch >= epoch)) {
+          return "stale";
+        }
+        const next = { ...known, grants: [grant("job", CLOCK, epoch)] };
+        if (!file.save(next)) {
+          return "unsaved";
+        }
+        known = next;
+        return "given";
+      };
+    };
+    const first = caller();
+    expect(first(1)).toBe("given");
 
-    seam.failNextFsync = true;
-    expect(file.save({ ...emptyRunnerMemory(), outcomes: [outcomeTooLarge("new-job", CLOCK)] })).toBe(false);
-    expect(seam.fsyncCalls).toBeGreaterThan(0);
-    expect(rawFile()).toBe(before);
-    expect(readdirSync(memoryDir())).toEqual(["memory.json"]);
-    expect(file.load()).toEqual({ ok: true, memory: initial, recovered: false });
+    // Old content on disk: after a restart the epoch that was not given is still free, and is given once.
+    expect(failing(RENAME_AT, () => first(2))).toBe("unsaved");
+    const second = caller();
+    expect(second(1)).toBe("stale");
+    expect(second(2)).toBe("given");
+
+    // New content on disk: the same process may still give the epoch; a restarted one refuses it.
+    expect(failing(LAST_FLUSH_AT, () => second(3))).toBe("unsaved");
+    const restarted = caller();
+    expect(restarted(3)).toBe("stale");
+    expect(restarted(4)).toBe("given");
+    expect(failing(LAST_FLUSH_AT, () => restarted(5))).toBe("unsaved");
+    expect(restarted(5)).toBe("given");
+    expect(caller()(5)).toBe("stale");
   });
 
-  it("keeps the old file when the directory flush fails after the rename", () => {
+  it("holds the whole old or the whole new memory when the process ends at any step of a save", () => {
     const file = adapter();
     const initial = validFile();
+    const next = { ...emptyRunnerMemory(), cancels: [cancel("next", CLOCK)] };
     expect(file.save(initial)).toBe(true);
-    const before = rawFile();
 
-    // The temporary file flush is the next call; the directory flush after the rename is the one after it.
-    seam.failFsyncAt = seam.fsyncCalls + 2;
-    expect(file.save({ ...emptyRunnerMemory(), outcomes: [outcomeTooLarge("new-job", CLOCK)] })).toBe(false);
-    expect(rawFile()).toBe(before);
-    expect(readdirSync(memoryDir())).toEqual(["memory.json"]);
-    expect(file.load()).toEqual({ ok: true, memory: initial, recovered: false });
+    const seen: unknown[] = [];
+    seam.steps = [];
+    seam.before = () => {
+      const copy = mkdtempSync(join(dir, "crash-"));
+      mkdirSync(join(copy, "runner-state"), { mode: 0o700 });
+      for (const name of readdirSync(memoryDir())) {
+        copyFileSync(join(memoryDir(), name), join(copy, "runner-state", name));
+      }
+      const steps = seam.steps;
+      seam.steps = [];
+      const after = createRunnerMemoryFile({ stateDir: copy, now: clock });
+      seen.push(after.load());
+      // The next process saves as usual, and the temporary file of the ended one is gone.
+      expect(after.save(initial)).toBe(true);
+      expect(readdirSync(join(copy, "runner-state"))).toEqual(["memory.json"]);
+      seam.steps = steps;
+    };
+    expect(file.save(next)).toBe(true);
+    seam.before = null;
+
+    const old = { ok: true, memory: initial, recovered: false };
+    const fresh = { ok: true, memory: next, recovered: false };
+    expect(seen).toEqual([old, old, old, old, fresh, fresh]);
   });
 
-  it("keeps the old file when the backup cannot be renamed back", () => {
+  it("removes only its own leftover temporary files", () => {
+    put({ v: MEMORY_VERSION, ...validFile() });
+    const leftover = "memory.json.123-0123456789abcdef.tmp";
+    const others = ["memory.json.123-0123456789abcdef.tmp.keep", "memory.json.unreadable-1-abc", "other.tmp"];
+    for (const name of [leftover, ...others]) {
+      writeFileSync(join(memoryDir(), name), "x", { mode: 0o600 });
+    }
     const file = adapter();
-    const initial = validFile();
-    expect(file.save(initial)).toBe(true);
-    const before = rawFile();
-
-    // The directory flush after the rename fails, and so does the rename that puts the old file back.
-    seam.failFsyncAt = seam.fsyncCalls + 2;
-    seam.failRenameAt = seam.renameCalls + 2;
-    expect(file.save({ ...emptyRunnerMemory(), outcomes: [outcomeTooLarge("new-job", CLOCK)] })).toBe(false);
-
-    // The old file is whole at the canonical path, and the new one is not left there.
-    expect(rawFile()).toBe(before);
-    expect(readdirSync(memoryDir())).toEqual(["memory.json"]);
-    expect(file.load()).toEqual({ ok: true, memory: initial, recovered: false });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+    expect(existsSync(join(memoryDir(), leftover))).toBe(true);
+    expect(file.save(validFile())).toBe(true);
+    expect(readdirSync(memoryDir()).sort()).toEqual(["memory.json", ...others].sort());
   });
 
-  it("reads the old state from the retained backup when the old file cannot be put back", () => {
+  it("saves nothing until the entry of a new directory is flushed", () => {
     const file = adapter();
-    const initial = validFile();
-    expect(file.save(initial)).toBe(true);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      // The handle that checked the directory is closed first; the flush of the parent comes next.
+      expect(failing(2, () => file.save(validFile()))).toBe(false);
+      expect(seam.steps.slice(0, 2)).toEqual(["close", "flush"]);
+      expect(readdirSync(memoryDir())).toEqual([]);
+    }
+    expect(file.save(validFile())).toBe(true);
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+  });
+
+  it("uses no directory that is a link or that others can enter", () => {
+    const outside = join(dir, "outside");
+    mkdirSync(outside, { mode: 0o700 });
+    writeFileSync(join(outside, "memory.json"), "damaged", { mode: 0o600 });
+    symlinkSync(outside, memoryDir());
+    expect(adapter().load()).toEqual({ ok: false });
+    expect(adapter().save(validFile())).toBe(false);
+    expect(readdirSync(outside)).toEqual(["memory.json"]);
+    expect(readFileSync(join(outside, "memory.json"), "utf8")).toBe("damaged");
+
+    rmSync(memoryDir());
+    put({ v: MEMORY_VERSION, ...validFile() });
     const before = rawFile();
-
-    // The directory flush after the rename fails, the rename that puts the old file back fails, and
-    // so does the link that would put it back under the canonical name.
-    seam.failFsyncAt = seam.fsyncCalls + 2;
-    seam.failRenameAt = seam.renameCalls + 2;
-    seam.failLinkAt = seam.linkCalls + 2;
-    expect(file.save({ ...emptyRunnerMemory(), outcomes: [outcomeTooLarge("new-job", CLOCK)] })).toBe(false);
-
-    // The canonical path holds no state the caller was told was not saved; the old state waits
-    // under the retained backup name.
-    expect(() => lstatSync(memoryPath())).toThrow();
-    expect(readdirSync(memoryDir())).toEqual([RETAINED_BACKUP_FILE_NAME]);
-
-    // The old state is what the caller gets, and it goes back to the canonical path.
-    expect(file.load()).toEqual({ ok: true, memory: initial, recovered: true });
-    expect(rawFile()).toBe(before);
-    expect(readdirSync(memoryDir())).toEqual(["memory.json"]);
+    for (const mode of [0o750, 0o701]) {
+      chmodSync(memoryDir(), mode);
+      expect(adapter().load()).toEqual({ ok: false });
+      expect(adapter().save(emptyRunnerMemory())).toBe(false);
+      expect(rawFile()).toBe(before);
+    }
+    chmodSync(memoryDir(), 0o700);
+    expect(adapter().load()).toEqual({ ok: true, memory: validFile(), recovered: false });
   });
 
   it("does not read through a link or a file others can read", () => {
@@ -309,10 +387,11 @@ describe("createRunnerMemoryFile", () => {
     expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
   });
 
-  it("starts empty when the recovery rename fails", () => {
+  it("answers not ok and leaves the damaged file when it cannot be moved aside", () => {
     put("damaged");
-    seam.failNextRename = true;
-    expect(adapter().load()).toEqual({ ok: false });
+    // Two handles are closed first, the directory and the file; the rename is the third step.
+    expect(failing(3, () => adapter().load())).toEqual({ ok: false });
+    expect(seam.steps).toEqual(["close", "close", "rename"]);
     expect(rawFile()).toBe("damaged");
     expect(asides()).toEqual([]);
   });
@@ -362,15 +441,22 @@ describe("createRunnerMemoryFile", () => {
 
   it("saves and loads a memory that is at every limit", () => {
     const file = adapter();
+    // Ids of the full length, and bodies in which every character is escaped in the file.
+    const id = (prefix: string, index: number): string => `${prefix}-${index}-`.padEnd(128, "x");
     const memory: RunnerMemory = {
-      grants: Array.from({ length: MAX_EPOCH_MARKS }, (_, i) => grant(`g-${i}`, CLOCK - MAX_EPOCH_MARKS + i, i)),
-      cancels: Array.from({ length: MAX_CANCELLED_JOBS }, (_, i) => cancel(`c-${i}`, CLOCK - MAX_CANCELLED_JOBS + i)),
+      grants: Array.from({ length: MAX_EPOCH_MARKS }, (_, i) => ({
+        jobId: id("g", i),
+        leaseId: id("lease", i),
+        epoch: Number.MAX_SAFE_INTEGER,
+        runnerId: id("runner", i),
+        hostScope: id("host", i),
+        at: CLOCK - MAX_EPOCH_MARKS + i,
+      })),
+      cancels: Array.from({ length: MAX_CANCELLED_JOBS }, (_, i) => cancel(id("c", i), CLOCK - MAX_CANCELLED_JOBS + i)),
       outcomes: Array.from({ length: MAX_COMPLETED_OUTCOMES }, (_, i) =>
-        i % 2 === 0
-          ? outcomeBody(`o-${i}`, CLOCK - MAX_COMPLETED_OUTCOMES + i, "x".repeat(MAX_OUTCOME_BYTES))
-          : outcomeTooLarge(`o-${i}`, CLOCK - MAX_COMPLETED_OUTCOMES + i)),
+        outcomeBody(id("o", i), CLOCK - MAX_COMPLETED_OUTCOMES + i, '"'.repeat(MAX_OUTCOME_BYTES))),
       lateResults: Array.from({ length: MAX_LATE_RESULTS }, (_, i) =>
-        lateResult(`l-${i}`, CLOCK - MAX_LATE_RESULTS + i, "y".repeat(MAX_LATE_RESULT_BYTES))),
+        lateResult(id("l", i), CLOCK - MAX_LATE_RESULTS + i, '"'.repeat(MAX_LATE_RESULT_BYTES))),
     };
     expect(file.save(memory)).toBe(true);
     expect(Buffer.byteLength(rawFile(), "utf8")).toBeLessThanOrEqual(MAX_MEMORY_FILE_BYTES);
