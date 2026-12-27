@@ -12,8 +12,22 @@ const MAX_RUN_ID_LENGTH = 128;
 /** Time after a job's end that its supervisor gets to write its own record. */
 const RECORD_GRACE_SECONDS = 10;
 
+/**
+ * Bound on every name the `gate.list` scan reads, matching or not: an answer
+ * that read more is `truncated`, and exactly this many is still complete.
+ */
+export const GATE_LIST_MAX_TOTAL_ENTRIES = 8192;
+
+/** The caps one `gate.list` scan runs under. */
+export interface GateListLimits {
+  readonly maxEntries: number;
+  readonly maxTotalEntries: number;
+}
+
 export interface GateReadOptions {
   readonly config: ConfigLoadResult;
+  /** Lower limits for tests; the default is the full bound of each. */
+  readonly listLimits?: Partial<GateListLimits>;
 }
 
 type Presence = 'present' | 'absent' | 'error';
@@ -310,16 +324,21 @@ interface ListScan {
   readonly skipped: number;
 }
 
-function scanJobs(dir: Dir, stateRoot: string, prefixes: readonly string[]): ListScan {
+function scanJobs(dir: Dir, stateRoot: string, prefixes: readonly string[], limits: GateListLimits): ListScan {
   const jobs: ListJob[] = [];
   let examined = 0;
   let skipped = 0;
-  for (let entry = dir.readSync(); entry !== null; entry = dir.readSync()) {
+  let read = 0;
+  for (;;) {
+    const entry = dir.readSync();
+    if (entry === null) break;
+    read += 1;
+    if (read > limits.maxTotalEntries) return { jobs, truncated: true, skipped };
     if (!isListedName(entry.name, prefixes)) continue;
     const jobDir = `${stateRoot}/${entry.name}`;
     let job: ListJob | null = null;
     if (isJobDirectory(jobDir)) {
-      if (examined >= GATE_LIST_MAX_ENTRIES) return { jobs, truncated: true, skipped };
+      if (examined >= limits.maxEntries) return { jobs, truncated: true, skipped };
       examined += 1;
       job = readListJob(entry.name, jobDir);
     }
@@ -333,10 +352,15 @@ function scanJobs(dir: Dir, stateRoot: string, prefixes: readonly string[]): Lis
  * Read-only `gate.list`: bounded scan of the gate state root. The scan stops
  * once `GATE_LIST_MAX_ENTRIES` matching directories have been examined
  * (listed or skipped) — the cap applies during the scan, not after filtering
- * and sorting. `truncated` says that a further matching directory was left
+ * and sorting — and also once more than `GATE_LIST_MAX_TOTAL_ENTRIES` names
+ * of any kind have been read. `truncated` says that a further entry was left
  * unread, `skipped` counts the matching names left out.
  */
 export function createGateListHandler(options: GateReadOptions): { handle(args: unknown): Promise<VerbHandlerOutcome> } {
+  const limits: GateListLimits = {
+    maxEntries: options.listLimits?.maxEntries ?? GATE_LIST_MAX_ENTRIES,
+    maxTotalEntries: options.listLimits?.maxTotalEntries ?? GATE_LIST_MAX_TOTAL_ENTRIES,
+  };
   return {
     handle: async (args: unknown): Promise<VerbHandlerOutcome> => {
       if (!options.config.ok) return { ok: false, code: 'not-registered' };
@@ -361,7 +385,7 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
       }
       let scan: ListScan;
       try {
-        scan = scanJobs(dir, stateRoot, prefixes);
+        scan = scanJobs(dir, stateRoot, prefixes, limits);
       } catch {
         return refuseInternal();
       } finally {

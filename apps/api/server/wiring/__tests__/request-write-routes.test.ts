@@ -12,6 +12,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { OrchestratorRequestRecord } from "@fleet/operator-coordination";
 import { createApp, createRouter, eventHandler, toNodeListener, type EventHandler } from "h3";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import securityMiddleware from "../../middleware/security.js";
@@ -381,5 +382,289 @@ describe("POST /v1/requests", () => {
     const changed = await post(createBody());
     expect(changed.status).toBe(422);
     expect(changed.text).not.toContain(session.sessionId);
+  });
+});
+
+describe("POST /v1/requests/:id/cancel", () => {
+  const CANCEL_EXTRA_FIELDS = "orchestrator request cancel accepts only expectedRevision";
+
+  let tempDir: string;
+  let server: Server;
+  let baseUrl: string;
+  let cancelHandler: EventHandler;
+  let session: Session;
+
+  beforeAll(async () => {
+    cancelHandler = (await import("../../routes/v1/requests/[id]/cancel.post.js")).default;
+  });
+
+  beforeEach(async () => {
+    tempDir = realpathSync(mkdtempSync(join(tmpdir(), "fleet-api-request-cancel-")));
+    configureFleetApiRuntime(null);
+    configureOperatorComposition(null);
+    configurePresentedTokenResolver(null);
+    configureSessionExchange();
+    configureRunnerFromEnv({});
+    setActiveApiToken(null);
+    const app = createApp();
+    app.use(securityMiddleware);
+    const router = createRouter();
+    router.post("/v1/requests/:id/cancel", eventHandler((event) => cancelHandler(event)));
+    app.use(router.handler);
+    server = createServer(toNodeListener(app));
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    });
+    configureFleetApiRuntime(null);
+    configureOperatorComposition(null);
+    configurePresentedTokenResolver(null);
+    configureSessionExchange();
+    configureRunnerFromEnv({});
+    setActiveApiToken(null);
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function configureApi(
+    scopes: readonly string[] = ["read", "message"],
+    mintedScopes: readonly string[] = ["message"],
+  ): Session {
+    setActiveApiToken(VALID_TOKEN);
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const established = registerInteractiveSession({ actor: "owner", scopes });
+    const active = established === null ? null : getInteractiveSession(established.sessionId);
+    const minted = active === null ? null : mintSessionToken(active, mintedScopes);
+    if (minted === null) {
+      throw new Error("session token minting failed");
+    }
+    return { token: minted.token, sessionId: minted.sessionId, scopes: minted.scopes };
+  }
+
+  function seed(text: string): void {
+    writeFileSync(join(tempDir, STORE), text);
+  }
+
+  async function post(
+    body: unknown,
+    token: string = session.token,
+    requestId: string = REQUEST_ID,
+  ): Promise<ApiResponse> {
+    const payload = typeof body === "string" ? body : JSON.stringify(body);
+    const res = await fetch(`${baseUrl}/v1/requests/${encodeURIComponent(requestId)}/cancel`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        // With a charset parameter the body parser preserves a scalar constructor key for the route to refuse.
+        "content-type": "application/json; charset=utf-8",
+      },
+      body: payload,
+    });
+    const text = await res.text();
+    return { status: res.status, text, body: JSON.parse(text) as ApiResponse["body"] };
+  }
+
+  it("answers cancel 501 unconfigured", async () => {
+    const cancel = vi.spyOn(getOperatorComposition().orchestratorRequestWrites, "cancel");
+    const res = await post({ expectedRevision: 1 }, VALID_TOKEN);
+    expect(res.status).toBe(501);
+    expect(res.body.code).toBe("NOT_IMPLEMENTED");
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it("refuses an extra field on cancel", async () => {
+    session = configureApi();
+    const cancel = vi.spyOn(getOperatorComposition().orchestratorRequestWrites, "cancel");
+    const extraBodies: Array<Record<string, unknown>> = [
+      { expectedRevision: 1, nowIso: AT },
+      { expectedRevision: 1, sessionId: "spoofed-session" },
+      { expectedRevision: 1, requestedBy: { via: "web", sessionId: "spoofed-session" } },
+      { expectedRevision: 1, actor: "spoofed-actor" },
+      { expectedRevision: 1, extra: "marker" },
+      { expectedRevision: 1, constructor: "marker" },
+      { expectedRevision: 1, prototype: 1 },
+    ];
+    for (const body of extraBodies) {
+      const res = await post(body);
+      expect(res.status).toBe(422);
+      expect(res.body.code).toBe("REFUSED");
+      expect(res.body.result).toEqual({ reason: CANCEL_EXTRA_FIELDS });
+    }
+    expect(cancel).not.toHaveBeenCalled();
+    expect(existsSync(join(tempDir, STORE))).toBe(false);
+  });
+
+  it("refuses a bad cancel body", async () => {
+    session = configureApi();
+    const cancel = vi.spyOn(getOperatorComposition().orchestratorRequestWrites, "cancel");
+    const invalidJson = await post("{ not json");
+    expect(invalidJson.status).toBe(400);
+    expect(invalidJson.body.code).toBe("BAD_REQUEST");
+    for (const body of ["[]", "42", '"text"']) {
+      const res = await post(body);
+      expect(res.status, body).toBe(400);
+      expect(res.body.code, body).toBe("BAD_REQUEST");
+    }
+    const oversized = await post(`${" ".repeat(64 * 1024)}${JSON.stringify({ expectedRevision: 1 })}`);
+    expect(oversized.status).toBe(413);
+    expect(oversized.body.code).toBe("BAD_REQUEST");
+
+    const invalidBodies: Array<[string, unknown]> = [
+      ["null body", "null"],
+      ["missing expectedRevision", {}],
+      ["null expectedRevision", { expectedRevision: null }],
+      ["string expectedRevision", { expectedRevision: "1" }],
+      ["array expectedRevision", { expectedRevision: [] }],
+      ["fractional expectedRevision", { expectedRevision: 1.5 }],
+      ["zero expectedRevision", { expectedRevision: 0 }],
+    ];
+    for (const [label, body] of invalidBodies) {
+      const res = await post(body);
+      expect(res.status, label).toBe(422);
+      expect(res.body.code, label).toBe("REFUSED");
+      expect(res.body.result, label).not.toBeNull();
+    }
+    expect(cancel).toHaveBeenCalledTimes(invalidBodies.length);
+    cancel.mockClear();
+    const badParam = await post({ expectedRevision: 1 }, session.token, "bad\nid");
+    expect(badParam.status).toBe(400);
+    expect(badParam.body.code).toBe("BAD_REQUEST");
+    expect(cancel).not.toHaveBeenCalled();
+  });
+
+  it("maps each cancel outcome", async () => {
+    session = configureApi();
+    const stored = storedRecord(REQUEST_ID, session.sessionId) as unknown as OrchestratorRequestRecord;
+    const cancelled = { ...stored, revision: 2, state: "cancelled" as const };
+    const cancel = vi.spyOn(getOperatorComposition().orchestratorRequestWrites, "cancel");
+
+    cancel.mockResolvedValueOnce({ outcome: "not-found", requestId: REQUEST_ID });
+    const missing = await post({ expectedRevision: 1 });
+    expect(missing.status).toBe(404);
+    expect(missing.body.code).toBe("NOT_FOUND");
+    expect(missing.body.result).toBeNull();
+
+    cancel.mockResolvedValueOnce({
+      outcome: "refused",
+      code: "state",
+      reason: "fixed refusal reason",
+    });
+    const refused = await post({ expectedRevision: 1 });
+    expect(refused.status).toBe(422);
+    expect(refused.body.code).toBe("REFUSED");
+    expect(refused.body.result).toEqual({ reason: "fixed refusal reason" });
+
+    cancel.mockResolvedValueOnce({
+      outcome: "unknown",
+      code: "io-error",
+      reason: "fixed store fault",
+    });
+    const unknown = await post({ expectedRevision: 1 });
+    expect(unknown.status).toBe(503);
+    expect(unknown.body.code).toBe("STORE_UNAVAILABLE");
+    expect(unknown.body.result).toBeNull();
+    expect(unknown.text).not.toContain("fixed store fault");
+
+    cancel.mockResolvedValueOnce({ outcome: "unchanged", request: stored });
+    const unchanged = await post({ expectedRevision: 1 });
+    expect(unchanged.status).toBe(200);
+    expect(unchanged.body.code).toBe("OK");
+    expect(Object.keys(unchanged.body.result?.request as Record<string, unknown>).sort()).toEqual(VIEW_KEYS);
+    expect(unchanged.body.result).toEqual({
+      outcome: "unchanged",
+      request: unchanged.body.result?.request,
+    });
+
+    cancel.mockResolvedValueOnce({ outcome: "cancelled", request: cancelled });
+    const mockedCancelled = await post({ expectedRevision: 1 });
+    expect(mockedCancelled.status).toBe(200);
+    expect(mockedCancelled.body.result?.outcome).toBe("cancelled");
+    expect((mockedCancelled.body.result?.request as Record<string, unknown>).state).toBe("cancelled");
+
+    cancel.mockRestore();
+    seed(JSON.stringify([stored]));
+    const real = await post({ expectedRevision: 1 });
+    expect(real.status).toBe(200);
+    expect(real.body.code).toBe("OK");
+    expect(real.body.result?.outcome).toBe("cancelled");
+    const view = real.body.result?.request as Record<string, unknown>;
+    expect(Object.keys(view).sort()).toEqual(VIEW_KEYS);
+    expect(view.state).toBe("cancelled");
+    expect(view.revision).toBe(2);
+    expect(view.requestedBy).toEqual({ via: "web" });
+    expect(storedRecords(tempDir)[0]).toMatchObject({
+      requestId: REQUEST_ID,
+      revision: 2,
+      state: "cancelled",
+    });
+
+    const afterCancel = storedRecords(tempDir);
+    expect(afterCancel).toHaveLength(1);
+    const staleRevision = await post({ expectedRevision: 1 });
+    expect(staleRevision.status).toBe(422);
+    expect(staleRevision.body.code).toBe("REFUSED");
+    expect(storedRecords(tempDir)).toEqual(afterCancel);
+    const terminal = await post({ expectedRevision: 2 });
+    expect(terminal.status).toBe(422);
+    expect(terminal.body.code).toBe("REFUSED");
+    expect(storedRecords(tempDir)).toEqual(afterCancel);
+    const absent = await post({ expectedRevision: 1 }, session.token, "01JB0000000000000000000001");
+    expect(absent.status).toBe(404);
+    expect(absent.body.code).toBe("NOT_FOUND");
+
+    const corrupt = "{ not valid json";
+    seed(corrupt);
+    const unavailable = await post({ expectedRevision: 1 });
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.body.code).toBe("STORE_UNAVAILABLE");
+    expect(readFileSync(join(tempDir, STORE), "utf8")).toBe(corrupt);
+  });
+
+  it("requires the message scope to cancel", async () => {
+    session = configureApi(["read"], ["read"]);
+    const readOnly = await post({ expectedRevision: 1 });
+    expect(readOnly.status).toBe(403);
+    expect(readOnly.text).not.toContain(REQUEST_ID);
+    expect(existsSync(join(tempDir, STORE))).toBe(false);
+  });
+
+  it("never sends the session id on cancel", async () => {
+    session = configureApi();
+    seed(JSON.stringify([storedRecord(REQUEST_ID, session.sessionId)]));
+    const cancelled = await post({ expectedRevision: 1 });
+    expect(cancelled.status).toBe(200);
+    expect(cancelled.text).not.toContain(session.sessionId);
+
+    const other = configureApi();
+    seed(JSON.stringify([storedRecord(REQUEST_ID, session.sessionId)]));
+    const byOtherSession = await post({ expectedRevision: 1 }, other.token);
+    expect(byOtherSession.status).toBe(200);
+    expect(byOtherSession.body.result?.outcome).toBe("cancelled");
+    expect(byOtherSession.text).not.toContain(session.sessionId);
+    expect(byOtherSession.text).not.toContain(other.sessionId);
+
+    seed(JSON.stringify([storedRecord(REQUEST_ID, session.sessionId)]));
+    const absent = await post({ expectedRevision: 1 }, other.token, "01JB0000000000000000000001");
+    expect(absent.status).toBe(404);
+    expect(absent.text).not.toContain(session.sessionId);
+    expect(absent.text).not.toContain(other.sessionId);
+
+    const refused = await post({ expectedRevision: 7 }, other.token);
+    expect(refused.status).toBe(422);
+    expect(refused.text).not.toContain(session.sessionId);
+    expect(refused.text).not.toContain(other.sessionId);
+
+    // A store that does not parse, with the stored session id in its text.
+    seed(JSON.stringify([storedRecord(REQUEST_ID, session.sessionId)]).slice(0, -1));
+    const unavailable = await post({ expectedRevision: 1 }, other.token);
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.text).not.toContain(session.sessionId);
+    expect(unavailable.text).not.toContain(other.sessionId);
   });
 });

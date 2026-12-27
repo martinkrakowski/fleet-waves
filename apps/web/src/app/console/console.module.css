@@ -1,0 +1,129 @@
+/* Console view layout — colours come from globals.css custom properties only. */
+
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin: var(--space-3) 0 0;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+}
+
+.announced {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin: 0;
+}
+
+.note {
+  margin: var(--space-2) 0 0;
+  color: var(--text-muted);
+  font-size: 0.72rem;
+}
+
+.stream {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-height: 16rem;
+  max-height: 60vh;
+  overflow: auto;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  background: var(--bg-surface-secondary);
+  padding: var(--space-2);
+}
+
+.rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.row {
+  border: 1px solid var(--border-color-light);
+  border-left: 3px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2);
+  min-width: 0;
+  transition: background-color 120ms ease;
+}
+
+.errorRow {
+  border-left-color: var(--red);
+  background: var(--red-lt);
+}
+
+.activeRow {
+  border-left-color: var(--yellow);
+  background: var(--yellow-lt);
+}
+
+.rowMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+}
+
+.attemptLink {
+  font-family: var(--font-mono);
+}
+
+.summaryLine {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-1) 0 0;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+}
+
+.rowText {
+  margin: var(--space-2) 0 0;
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.withheld {
+  margin: var(--space-1) 0 0;
+  color: var(--text-faint);
+  font-style: italic;
+  font-size: 0.72rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .row {
+    transition: none;
+    animation: none;
+  }
+}

@@ -215,6 +215,18 @@ const STAT_MARKER = 'stat -c %Y';
 const ACTIVITY_EPOCH = 1793923200;
 /** A stat answer with a sub-second part, older than `ACTIVITY_ISO`. */
 const QUIET_STAT = '1700000000 2023-11-14 22:13:20.123456789 +0000\n';
+/** A whole-second stat answer with an all-zero fraction, older than `ACTIVITY_ISO`. */
+const OLD_WHOLE_SECOND_STAT = '1700000000 2023-11-14 22:13:20.000000000 +0000\n';
+/** A whole-second stat answer with no fraction token, just older than `ACTIVITY_ISO`. */
+const WHOLE_SECOND_STAT = '1793923199 2026-11-05 23:59:59 +0000\n';
+/** A fine stat answer just older than `ACTIVITY_ISO`. */
+const OLD_FINE_STAT = '1793923199 2026-11-05 23:59:59.500000000 +0000\n';
+/** Sub-millisecond fine reading: its millisecond is the same as `WHOLE_SECOND_STAT`'s. */
+const SUB_MS_FINE_STAT = '1793923199 2026-11-05 23:59:59.000000001 +0000\n';
+/** The all-zero-fraction reading tied with `SUB_MS_FINE_STAT` at the same millisecond. */
+const TIED_WHOLE_SECOND_STAT = '1793923199 2026-11-05 23:59:59.000000000 +0000\n';
+/** A fine stat answer after `ACTIVITY_ISO`. */
+const NEWER_FINE_STAT = '1793923200 2026-11-06 00:00:00.500000000 +0000\n';
 const INDEX_MARKER = 'rev-parse --git-path index';
 
 /**
@@ -231,6 +243,19 @@ function quietActivityCanned(): Readonly<Record<string, CannedSpec>> {
     [FIND_MARKER]: { stdout: QUIET_STAT },
     [STAT_MARKER]: { stdout: QUIET_STAT },
     [INDEX_MARKER]: { stdout: `${WORKTREE}/.git/index\n` },
+  };
+}
+
+/** The reads every activity-resolution test needs before reaching the activity check. */
+function quietPreActivityCanned(): Readonly<Record<string, CannedSpec>> {
+  return {
+    [LIST_MARKER]: ({ callIndex }) =>
+      callIndex === 0 ? { stdout: worktreeList() } : { stdout: listWithoutWorktree() },
+    [HEAD_MARKER]: { stdout: `${HEAD}\n` },
+    [STATUS_MARKER]: { stdout: '' },
+    [GIT_DIR_MARKER]: { stdout: `${WORKTREE}/.git\n` },
+    [TEST_E_MARKER]: { exitCode: 1 },
+    [REMOVE_MARKER]: { exitCode: 0 },
   };
 }
 
@@ -598,6 +623,89 @@ describe('removeWorktree over a fake executor', () => {
     expect(same.result).toEqual({ outcome: 'removed', branchTip: HEAD });
   });
 
+  it('removes when only an older file has a whole-second time', async () => {
+    const { result, calls } = await removeWith({
+      ...quietPreActivityCanned(),
+      ...quietActivityCanned(),
+      [FIND_MARKER]: { stdout: `${OLD_WHOLE_SECOND_STAT}${OLD_FINE_STAT}` },
+    });
+    expect(result).toEqual({ outcome: 'removed', branchTip: HEAD });
+    expect(calls.some((call) => call.argv.includes('remove'))).toBe(true);
+  });
+
+  it('refuses busy when the newest reading has no sub-second part', async () => {
+    const { result, calls } = await removeWith({
+      ...quietPreActivityCanned(),
+      ...quietActivityCanned(),
+      [FIND_MARKER]: { stdout: `${QUIET_STAT}${WHOLE_SECOND_STAT}` },
+    });
+    expect(result).toEqual({ outcome: 'refused', reason: 'busy' });
+    expect(calls.some((call) => call.argv.includes('remove'))).toBe(false);
+  });
+
+  it('refuses busy when a whole-second reading ties with the newest', async () => {
+    const { result, calls } = await removeWith({
+      ...quietPreActivityCanned(),
+      ...quietActivityCanned(),
+      [FIND_MARKER]: { stdout: `${SUB_MS_FINE_STAT}${TIED_WHOLE_SECOND_STAT}` },
+    });
+    expect(result).toEqual({ outcome: 'refused', reason: 'busy' });
+    expect(calls.some((call) => call.argv.includes('remove'))).toBe(false);
+  });
+
+  it('refuses busy when a write after the baseline sits beside an old whole-second file', async () => {
+    const canned = {
+      ...quietPreActivityCanned(),
+      ...quietActivityCanned(),
+      [FIND_MARKER]: { stdout: `${OLD_WHOLE_SECOND_STAT}${NEWER_FINE_STAT}` },
+    };
+    const later = await removeWith(canned, makeRequest({ expectedLastActivityIso: '2026-11-06T00:00:00.200Z' }));
+    expect(later.result).toEqual({ outcome: 'refused', reason: 'busy' });
+    expect(later.calls.some((call) => call.argv.includes('remove'))).toBe(false);
+    const after = await removeWith(canned, makeRequest({ expectedLastActivityIso: '2026-11-06T00:00:01.000Z' }));
+    expect(after.result).toEqual({ outcome: 'removed', branchTip: HEAD });
+  });
+
+  it('refuses busy with the unchanged walk buffer bound when the walk output is over the limit', async () => {
+    const { result, calls } = await removeWith({
+      ...quietPreActivityCanned(),
+      ...quietActivityCanned(),
+      [FIND_MARKER]: { exitCode: null, error: 'output exceeded maxBufferBytes' },
+    });
+    expect(result).toEqual({ outcome: 'refused', reason: 'busy' });
+    const walk = calls.find((call) => call.argv[0] === 'find' && call.argv.includes('-exec'));
+    expect(walk?.options?.maxBufferBytes).toBe(32 * 1024 * 1024);
+  });
+
+  it('refuses busy when the walk emits an unparseable line beside fine readings', async () => {
+    const malformed = await removeWith({
+      ...quietPreActivityCanned(),
+      ...quietActivityCanned(),
+      [FIND_MARKER]: { stdout: `garbage\n${QUIET_STAT}\nnull\n` },
+    });
+    expect(malformed.result).toEqual({ outcome: 'refused', reason: 'busy' });
+    expect(malformed.calls.some((call) => call.argv.includes('remove'))).toBe(false);
+
+    const none = await removeWith({
+      ...quietPreActivityCanned(),
+      ...quietActivityCanned(),
+      [FIND_MARKER]: { stdout: 'garbage\n' },
+      [STAT_MARKER]: { stdout: '' },
+    });
+    expect(none.result).toEqual({ outcome: 'refused', reason: 'busy' });
+    expect(none.calls.some((call) => call.argv.includes('remove'))).toBe(false);
+  });
+
+  it('refuses busy when a walk line carries malformed stat fields', async () => {
+    const malformed = await removeWith({
+      ...quietPreActivityCanned(),
+      ...quietActivityCanned(),
+      [FIND_MARKER]: { stdout: '1700000000 garbage 22:13:20.123 +0000\n' },
+    });
+    expect(malformed.result).toEqual({ outcome: 'refused', reason: 'busy' });
+    expect(malformed.calls.some((call) => call.argv.includes('remove'))).toBe(false);
+  });
+
   it('refuses busy when the activity readings carry no sub-second part', async () => {
     const { result, calls } = await removeWith({
       [LIST_MARKER]: { stdout: worktreeList() },
@@ -607,6 +715,7 @@ describe('removeWorktree over a fake executor', () => {
       [TEST_E_MARKER]: { exitCode: 1 },
       ...quietActivityCanned(),
       [FIND_MARKER]: { stdout: '1700000000\n' },
+      [STAT_MARKER]: { stdout: '1700000000\n' },
       [REMOVE_MARKER]: { exitCode: 0 },
     });
     expect(result).toEqual({ outcome: 'refused', reason: 'busy' });
@@ -671,7 +780,8 @@ describe('removeWorktree over a fake executor', () => {
       [GIT_DIR_MARKER]: { stdout: `${WORKTREE}/.git\n` },
       [TEST_E_MARKER]: { exitCode: 1 },
       ...quietActivityCanned(),
-      [FIND_MARKER]: { stdout: '1700000000 2023-11-14 22:13:20.000000000 +0000\n' },
+      [FIND_MARKER]: { stdout: OLD_WHOLE_SECOND_STAT },
+      [STAT_MARKER]: { stdout: OLD_WHOLE_SECOND_STAT },
       [REMOVE_MARKER]: { exitCode: 0 },
     });
     expect(result).toEqual({ outcome: 'refused', reason: 'busy' });
@@ -749,8 +859,8 @@ describe('removeWorktree over a fake executor', () => {
       [GIT_DIR_MARKER]: { stdout: `${WORKTREE}/.git\n` },
       [TEST_E_MARKER]: { exitCode: 1 },
       [REFLOG_MARKER]: { stdout: 'HEAD@{2026-11-05T00:00:00+00:00}\n' },
-      [FIND_MARKER]: { stdout: '1900000000\n' },
-      [STAT_MARKER]: { stdout: '1700000000\n' },
+      [FIND_MARKER]: { stdout: '1900000000 2030-03-23 22:13:20.123456789 +0000\n' },
+      [STAT_MARKER]: { stdout: QUIET_STAT },
       [INDEX_MARKER]: { stdout: `${WORKTREE}/.git/index\n` },
     });
     expect(result).toEqual({ outcome: 'refused', reason: 'busy' });
@@ -766,7 +876,7 @@ describe('removeWorktree over a fake executor', () => {
       [TEST_E_MARKER]: { exitCode: 1 },
       [REFLOG_MARKER]: { stdout: 'HEAD@{2026-11-05T00:00:00+00:00}\n' },
       [FIND_MARKER]: { exitCode: 128 },
-      [STAT_MARKER]: { stdout: '1700000000\n' },
+      [STAT_MARKER]: { stdout: QUIET_STAT },
       [INDEX_MARKER]: { stdout: `${WORKTREE}/.git/index\n` },
     });
     expect(result).toEqual({ outcome: 'refused', reason: 'busy' });
@@ -874,7 +984,7 @@ describe('removeWorktree manifest gate and hardening (C2\')', () => {
     expect(locked.result).toEqual({ outcome: 'refused', reason: 'locked' });
 
     const busy = await removeWith(
-      { ...CLEAN_CANNED, [FIND_MARKER]: { stdout: '1900000000\n' } },
+      { ...CLEAN_CANNED, [FIND_MARKER]: { stdout: '1900000000 2030-03-23 22:13:20.123456789 +0000\n' } },
       makeRequest({ manifest: force }),
     );
     expect(busy.result).toEqual({ outcome: 'refused', reason: 'busy' });

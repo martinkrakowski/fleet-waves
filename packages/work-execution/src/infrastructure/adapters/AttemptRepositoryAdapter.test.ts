@@ -914,7 +914,8 @@ describe('AttemptRepositoryAdapter stored field rules', () => {
     baseCommit: 'commit-1',
     createdAtIso: '2026-10-15T10:00:00.000Z',
     updatedAtIso: '2026-10-15T10:00:00.000Z',
-    priorAttemptId: 'att-0',
+    priorAttemptId: null,
+    resumedFromHead: 'a'.repeat(40),
     sessionId: 'ses-1',
     briefDigest: 'digest-1',
     briefPackagePath: 'brief/path',
@@ -969,12 +970,19 @@ describe('AttemptRepositoryAdapter stored field rules', () => {
 
   it('refuses a stored attempt for each field of a wrong type', async () => {
     expect(statusOf(complete)).toBe('ok');
+    const withoutResumedFromHead = { ...complete };
+    delete withoutResumedFromHead.resumedFromHead;
+    expect(statusOf(withoutResumedFromHead), 'resumedFromHead: absent').toBe('invalid');
     for (const key of nullable) {
       expect(statusOf({ ...complete, [key]: null }), `${key}: null`).toBe('ok');
     }
+    // Without a head and with a prior attempt, only the rule on `kind` itself can refuse a wrong kind.
+    const headless = { ...withoutResumedFromHead, priorAttemptId: 'att-0' };
+    expect(statusOf(headless), 'prior attempt, no head').toBe('ok');
     for (const [key, values] of Object.entries(wrong)) {
+      const base = key === 'kind' ? headless : complete;
       for (const value of values) {
-        expect(statusOf({ ...complete, [key]: value }), `${key}: ${JSON.stringify(value)}`).toBe('invalid');
+        expect(statusOf({ ...base, [key]: value }), `${key}: ${JSON.stringify(value)}`).toBe('invalid');
       }
     }
     expect(statusOf(null)).toBe('invalid');

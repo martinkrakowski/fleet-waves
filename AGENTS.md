@@ -106,7 +106,7 @@ runner environment allowlist to smuggle a setting through.
   inspected), or pushed and idle 24 h. Paths must be
   absolute and never `/`, the home directory or the pool root.
 
-- `policy.conductor.ciFixRounds` (installation config, 0 to 2, default 1) — extra fix rounds, independent of the review rounds, for a run whose required CI fails only on allowlisted quality checks (every context complete, every non-success one an exact-name or app-slug quality check); any other failure parks as before. Owner OK 2026-12-16.
+- `policy.conductor.ciFixRounds` (installation config, 0 to 2, default 1) — extra fix rounds, independent of the review rounds, for a run whose required CI fails only on allowlisted quality checks (every context complete, every non-success one an exact-name or app-slug quality check, completed skipped ones ignored); any other failure parks as before. Owner OK 2026-12-16.
 
 - `policy.conductor.slowSuites` (installation config, `local` or `ci`, default `local`) — `ci` opens a conducted run's pull request as soon as its reviews and fast gate pass, and takes `yarn test`, `yarn test:bin` and `yarn test:e2e` from that pull request's `gate` at the exact head instead of running them on the lane host. The head is accepted, and its premerge result posted, only after that `gate` succeeds. On a documents-only change CI skips those suites, and they are recorded as not applicable, never as passed. Work orders of this platform's own repository only; a started run keeps the mode of its first gate. The live conductor refuses to start with `ci` when `FLEET_GATE_PHASES` is not `1` or `FLEET_TRAIN_TITLE_CODE` is `1`.
 
@@ -162,6 +162,14 @@ runner environment allowlist to smuggle a setting through.
   only the job status and `GET /v1/runners`. Read on every use. Absent means no such token exists; an unreadable or
   malformed file, or one that lists the API's own token, stops the API from starting. Never passed to a runner.
   Owner OK 2026-12-22.
+
+- `FLEET_CLAIM_CHECK_ROOT` — API process only. Absolute path of an existing directory other than `/`, normally a
+  source tree of the repository the knowledge claims are about (it need not be a git checkout); it bounds the
+  knowledge claim check (`POST /v1/knowledge/checks`). The check only looks whether the request's `targetPath`, an absolute path below this
+  directory, exists: it reads no file content, runs nothing, and follows no link below the directory. A target outside
+  it, with a `..` part or behind a link answers `unverified`. The variable is read at start, the directory on every
+  check. Absent, or not such a directory, every check answers `unverified` and the API still starts. The CLI's own
+  claim check does not use it. Owner OK 2026-12-27.
 
 - `FLEET_SHADOW_PULL_RUNNERS`, `FLEET_SHADOW_PULL_OPERATE_TOKEN_FILE`, `FLEET_SHADOW_PULL_READ_TOKEN_FILE` — conductor host
   only. The absolute path of the runner registry, and of the two files (mode 0600, no link in the path) that hold the

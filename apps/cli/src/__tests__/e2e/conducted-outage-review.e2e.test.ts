@@ -34,7 +34,7 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted outage over ssh (G
     ] as const)('$kind is an unread verdict that is retried once and then read', async ({ kind, unreadCode }) => {
       const current = await startFixture({ committingLane: true, reviewOutages: [kind] });
       expect((await current.start(1)).code).toBe(0);
-      const observed = await drivePasses(current, () => false);
+      const observed = await drivePasses(current, `${kind} on a review`, () => false);
       const codes = bareCodes(lastOf(observed).codes);
       expect(current.reviewOutagesServed()).toBe(1);
       // The unread verdict is journalled once, before any review passed.
@@ -55,7 +55,8 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')('conducted outage over ssh (G
         const current = await startFixture({ committingLane: true, reviewOutages: [kind] });
         expect((await current.start(1)).code).toBe(0);
         let waitingSince = -1;
-        const observed = await drivePasses(current, (all) => {
+        // Meant to end while the run may still wait: it settles a fixed number of passes after the wait is journalled.
+        const observed = await drivePasses(current, `${kind} on a review`, (all) => {
           if (waitingSince < 0 && lastOf(all).codes.some((code) => code.startsWith('seat-busy'))) {
             waitingSince = all.length - 1;
           }
