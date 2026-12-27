@@ -261,6 +261,28 @@ describe("API attempt usage wiring (SPEND-1C)", () => {
     expect(spendRows![0]).toMatchObject({ attemptId: ATTEMPT_ID });
   });
 
+  it("a reconcile through the API composition records one spend row and no usage row", async () => {
+    const stateDir = await makeTempDir("fleet-spend1c-reconcile-");
+    const ocmRunBin = await makeOcmRunStub();
+    await seedAttempt(stateDir, "running");
+    const work = createConfiguredWorkComposition({
+      stateDir,
+      ocmRunBin,
+      runnerRemotePort: RUNNER_REMOTE_PORT,
+    });
+
+    const reconciled = await work.reconcileAttempt.reconcileAttempt({
+      attemptId: ATTEMPT_ID,
+      nowIso: NOW_ISO,
+    });
+    expect(reconciled.outcome).toBe("ended");
+
+    const spendRows = await readSpendRows(stateDir);
+    expect(spendRows).toHaveLength(1);
+    expect(spendRows![0]).toMatchObject({ attemptId: ATTEMPT_ID, month: "2026-11" });
+    expect(await readTelemetryRows(stateDir, "lane-usage.jsonl")).toBeNull();
+  }, 20_000);
+
   it("a usage read that fails leaves the stop terminated and stores the usage as unavailable", async () => {
     const stateDir = await makeTempDir("fleet-spend1c-failed-read-");
     const ocmRunBin = await makeOcmRunStub({ usageFails: true });
