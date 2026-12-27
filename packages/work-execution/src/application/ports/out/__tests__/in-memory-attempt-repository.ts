@@ -15,6 +15,7 @@ const immutableAttemptIdentityFields = [
   'kind',
   'fixNumber',
   'priorAttemptId',
+  'resumedFromHead',
   'worktreePath',
   'baseCommit',
 ] as const;

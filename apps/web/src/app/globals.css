@@ -40,6 +40,9 @@
   --primary-dk: #169f85;
   --primary-lt: rgba(26, 187, 156, 0.06);
 
+  /* Border of a selected row or card; at least 3:1 on every surface */
+  --selected-ring: #0f7a66;
+
   /* Semantic tones */
   --green: #2fb344;
   --green-lt: rgba(47, 179, 68, 0.06);
@@ -129,6 +132,8 @@
   --primary: #1abb9c;
   --primary-dk: #169f85;
   --primary-lt: rgba(26, 187, 156, 0.14);
+
+  --selected-ring: #1abb9c;
 
   --green: #2fb344;
   --green-lt: rgba(47, 179, 68, 0.16);

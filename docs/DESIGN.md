@@ -87,6 +87,10 @@ a translucent `-lt` wash:
 Supporting hues follow the same solid/wash pairing: `--blue`/`--blue-lt`,
 `--azure`/`--azure-lt`, `--cyan`/`--cyan-lt`, `--orange`/`--orange-lt`.
 
+The border of a selected row or card is `--selected-ring`, which stays at least
+3:1 against every surface in the light theme. The keyboard focus ring is a
+separate 2px `--primary` outline.
+
 ## Typography & spacing
 
 The system is **pure**: zero CDN font requests, no `Inter` in the font stack —

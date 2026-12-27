@@ -37,6 +37,30 @@ describe("tokens client source", () => {
     expect(clientSource).not.toMatch(/onClick=\{\(\) => \{[^}]*revokeApiToken/);
   });
 
+  it("the rotate and revoke dialogs name their target and disable confirm without one", () => {
+    const rotateStart = clientSource.indexOf('open={dialog === "rotate"}');
+    const rotateEnd = clientSource.indexOf("</AlertBox>", rotateStart);
+    expect(rotateStart).toBeGreaterThan(-1);
+    expect(rotateEnd).toBeGreaterThan(rotateStart);
+    const rotateBlock = clientSource.slice(rotateStart, rotateEnd);
+    expect(rotateBlock).toContain("<p>{target.line}</p>");
+    expect(rotateBlock).toContain("confirmDisabled={submitting || !target.found}");
+    expect(rotateBlock.indexOf("<p>{target.line}</p>")).toBeLessThan(
+      rotateBlock.indexOf("<p>{rotateCopy.does}</p>"),
+    );
+
+    const revokeStart = clientSource.indexOf('open={dialog === "revoke"}');
+    const revokeEnd = clientSource.indexOf("</AlertBox>", revokeStart);
+    expect(revokeStart).toBeGreaterThan(-1);
+    expect(revokeEnd).toBeGreaterThan(revokeStart);
+    const revokeBlock = clientSource.slice(revokeStart, revokeEnd);
+    expect(revokeBlock).toContain("<p>{target.line}</p>");
+    expect(revokeBlock).toContain("confirmDisabled={submitting || !target.found}");
+    expect(revokeBlock.indexOf("<p>{target.line}</p>")).toBeLessThan(
+      revokeBlock.indexOf("<p>{revokeCopy.does}</p>"),
+    );
+  });
+
   it("the token list is read again only after an action succeeded", () => {
     const start = clientSource.indexOf("async function perform(");
     expect(start).toBeGreaterThan(-1);
