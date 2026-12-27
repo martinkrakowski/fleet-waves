@@ -44,7 +44,7 @@ import { composeReadOnlyRelaunch } from './composition/relaunch.js';
 import { recordedHostOf } from './relaunch.js';
 import { composeKnowledge } from './composition/knowledge.js';
 import { composeEvidence } from './composition/evidence.js';
-import { composeExecutionHosts } from './composition/work-execution-hosts.js';
+import { composeExecutionHosts, runnerCommandModeOf } from './composition/work-execution-hosts.js';
 import { composeExecution } from './composition/work-execution.js';
 import type { createPullStartClient } from './shadow-pull-client.js';
 import { composeConductor, resolveGraceReapConfig } from './composition/conductor.js';
@@ -1630,6 +1630,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     briefAuthoring,
     forgeAction,
     editOnlyModeOf,
+    runnerCommandModeOf: (seatTool) => runnerCommandModeOf(seatTool, agyHost),
     readJsonRecord,
     ...(laneRunStoresShared ? { laneRunRepository, laneRunJournal } : {}),
   });

@@ -14,6 +14,7 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify, types } from 'node:util';
 
+import { laneStartPrompt } from '@fleet/hostd-protocol';
 import { isSafeSshHost, isValidHostName, snapshotPlainData } from '@fleet/shared';
 
 import type { IsProxy } from '@fleet/shared';
@@ -1180,7 +1181,7 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
     // -m is ALWAYS passed
     args.push('-m', model);
     if (variant !== undefined && variant.trim() !== '') args.push('--variant', variant);
-    args.push('--format', 'json', `Read and execute ${request.briefPackagePath}`);
+    args.push('--format', 'json', laneStartPrompt(request.briefPackagePath));
 
     const env = this.remotePortEnv();
     const startBudgetSeconds = this.resolveStartBudgetSeconds();

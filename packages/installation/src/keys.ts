@@ -437,6 +437,7 @@ export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'waitAttentionHours',
   'gateSequence',
   'detachedReviews',
+  'reviewQueueCap',
   'orchestratorTick',
   'reaper',
   'workOrders',

@@ -3837,6 +3837,9 @@ function parseConductorPolicy(
   const detachedReviews = Object.hasOwn(value, 'detachedReviews')
     ? readRequiredBoolean(value, 'detachedReviews', 'policy.conductor.detachedReviews', errors)
     : undefined;
+  const reviewQueueCap = Object.hasOwn(value, 'reviewQueueCap')
+    ? readRequiredBoolean(value, 'reviewQueueCap', 'policy.conductor.reviewQueueCap', errors)
+    : undefined;
   const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
   refuseUnsafeLaneArchive(reaper, hosts, errors);
@@ -3859,6 +3862,7 @@ function parseConductorPolicy(
     ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
     ...(gateSequence !== undefined ? { gateSequence } : {}),
     ...(detachedReviews !== undefined ? { detachedReviews } : {}),
+    ...(reviewQueueCap !== undefined ? { reviewQueueCap } : {}),
     ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
     ...(reviewFixRounds !== undefined ? { reviewFixRounds } : {}),
