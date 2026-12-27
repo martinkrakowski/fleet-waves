@@ -823,13 +823,15 @@ describe("API Security and Hardening", () => {
         setActiveApiToken(VALID_TOKEN);
         configureFleetApiRuntime({ stateDir: tempDir });
 
-        // Overlong authorization text is refused by authentication before scope evaluation.
+        // Overlong authorization text is refused by authentication before scope evaluation,
+        // with the ordinary typed 401 result and no container parsing.
         const longHeader = await fetch(`${baseUrl}/v1/changes`, {
           headers: { authorization: `Bearer ${"x".repeat(8192)}` },
         });
         expect(longHeader.status).toBe(401);
 
-        // A repeated authorization header is judged as today, without object access.
+        // A repeated authorization header is judged as today (a typed 401 refusal),
+        // not as an array-like object; the handler never runs.
         const repeated = new Headers();
         repeated.append("authorization", `Bearer ${VALID_TOKEN}`);
         repeated.append("authorization", `Bearer ${VALID_TOKEN}`);
@@ -837,14 +839,32 @@ describe("API Security and Hardening", () => {
         expect(repeatedRes.status).toBe(401);
         expect(changesGetHandlerInvoked).toBe(false);
 
-        // An unmapped or unparsable path keeps the ordinary typed refusal for a scoped token.
+        // The switch is not an object: environment entries are text, so no unknown key exists
+        // and there is no unknown-key case to accept or refuse; reserved path segments take
+        // the ordinary typed route decision.
         configurePresentedTokenResolver(() => ({ tokenId: "test-session", scopes: ["read"] }));
         const badEscape = await fetch(`${baseUrl}/v1/ch%ZZanges`, { headers: sharedHeaders });
         expect(badEscape.status).toBe(403);
         expect(await badEscape.json()).toEqual({ error: "Forbidden: unmapped route" });
         expect(changesGetHandlerInvoked).toBe(false);
 
+        // A null or wrong-typed switch value is coerced to text that is not exactly "1",
+        // so the switch is off and the shared bearer receives its ordinary typed 200 result.
         configurePresentedTokenResolver(null);
+        for (const [raw, coerced] of [
+          [null, "null"],
+          [{ enabled: true }, "[object Object]"],
+        ] as const) {
+          process.env.FLEET_API_LIVE_SCOPED_ONLY = raw as unknown as string;
+          expect(process.env.FLEET_API_LIVE_SCOPED_ONLY).toBe(coerced);
+          changesGetHandlerInvoked = false;
+          const offRes = await fetch(`${baseUrl}/v1/changes`, { headers: sharedHeaders });
+          expect(offRes.status).toBe(200);
+          expect(changesGetHandlerInvoked).toBe(true);
+        }
+
+        process.env.FLEET_API_LIVE_SCOPED_ONLY = "1";
+        changesGetHandlerInvoked = false;
         const sharedLive = await fetch(`${baseUrl}/v1/changes`, { headers: sharedHeaders });
         expect(sharedLive.status).toBe(403);
         expect(changesGetHandlerInvoked).toBe(false);
