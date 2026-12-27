@@ -936,7 +936,7 @@ function excluded(
 /**
  * The explicit exclusion list. The MCP surface covers the owner-question ask
  * (MX6c) and the knowledge proposal (MX6c) routes with real tools; the rest
- * of the `message` (6) and `operate` (30) routes are excluded with the
+ * of the `message` (7) and `operate` (30) routes are excluded with the
  * follow-up unit that owns each tool landing. The list is validated by the
  * parity test; a stale, redundant or reason-less entry fails the suite loudly.
  */
@@ -948,6 +948,7 @@ export const PARITY_EXCLUSIONS: readonly ParityExclusion[] = [
   excluded("POST", "/v1/questions/expire", "FVM1", "question-expiry"),
   excluded("POST", "/v1/relays", "FVM1", "relay"),
   excluded("POST", "/v1/relays/:id/acknowledgement", "FVM1", "relay-acknowledgement"),
+  excluded("POST", "/v1/requests", "FVM6", "orchestrator-request"),
   // operate scope — conductor run control; tools land with FVM3.
   excluded("POST", "/v1/attempts/:id/stop", "FVM3", "attempt-stop"),
   excluded("POST", "/v1/runs/halt", "FVM3", "run-halt"),

@@ -207,13 +207,14 @@ describe("requiredScope route-table invariants", () => {
     expect(isRunnerClientRoute("GET", "/v1/reaper/findings")).toBe(false);
   });
 
-  it("maps the request reads to read and no other method on those paths", () => {
+  it("maps the request reads to read, POST /v1/requests to message, and leaves the other methods unmapped", () => {
     for (const path of ["/v1/requests", "/v1/requests/01J0000000000000000000000A"]) {
       expect(requiredScope("GET", path), path).toBe("read");
-      expect(requiredScope("POST", path), path).toBeNull();
       expect(requiredScope("DELETE", path), path).toBeNull();
       expect(isRunnerClientRoute("GET", path), path).toBe(false);
     }
+    expect(requiredScope("POST", "/v1/requests")).toBe("message");
+    expect(requiredScope("POST", "/v1/requests/01J0000000000000000000000A")).toBeNull();
   });
 
   it("maps only the read for GET /v1/knowledge/candidates", () => {

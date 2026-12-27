@@ -52,6 +52,8 @@ export interface KnowledgeCompositionOptions {
   readonly fetch?: typeof fetch;
   /** Stub key reader override for the ranking advice provider (tests only). */
   readonly readKey?: (path: string) => Promise<string>;
+  /** Root directory bounding claim target inspection; absent means checks answer no-root. */
+  readonly claimCheckRoot?: string;
 }
 
 let composition: KnowledgeComposition | undefined;
@@ -108,7 +110,11 @@ export function createConfiguredKnowledgeComposition(
     fetch: options?.fetch ?? globalThis.fetch,
     ...(options?.readKey !== undefined ? { readKey: options.readKey } : {}),
   });
-  const verifier = new ClaimVerificationAdapter();
+  const verifier = new ClaimVerificationAdapter(
+    options?.claimCheckRoot !== undefined
+      ? { targetScope: { kind: 'root', root: options.claimCheckRoot } }
+      : undefined,
+  );
   const publisher = new KeeperPublicationAdapter({ stateDir });
 
   return {

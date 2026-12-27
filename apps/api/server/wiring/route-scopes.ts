@@ -69,6 +69,7 @@ export const MUTATION_ROUTE_RULES: ReadonlyArray<readonly [string, string, strin
   ["POST", "/v1/questions/expire", "message"],
   ["POST", "/v1/relays", "message"],
   ["POST", "/v1/relays/:id/acknowledgement", "message"],
+  ["POST", "/v1/requests", "message"],
   ["POST", "/v1/reviews", "verdict"],
   ["POST", "/v1/reviews/:id/receipt", "verdict"],
   ["POST", "/v1/decisions", "verdict"],
