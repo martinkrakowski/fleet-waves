@@ -45,6 +45,7 @@ import type {
   ResolvedConductorOrchestratorTickPolicy,
   ResolvedConductorPolicy,
   ResolvedConductorReviewFixRoundsPolicy,
+  ResolvedConductorAutoStartPolicy,
   ResolvedConductorReaperArchivePolicy,
   ResolvedConductorReaperDiskPolicy,
   ConductorReaperExtraRoot,
@@ -718,6 +719,19 @@ export const CONDUCTOR_MINUTE_BOUNDS = Object.freeze({
   graceMinutes: Object.freeze({ min: 4, max: 1440 }),
   staleStopMinutes: Object.freeze({ min: 5, max: 1440 }),
   approvedTtlMinutes: Object.freeze({ min: 5, max: 10080 }),
+});
+
+/** AUTOSTART-3a: inclusive bounds of `policy.conductor.autoStart`. */
+export const CONDUCTOR_AUTO_START_BOUNDS = Object.freeze({
+  maxPerPass: Object.freeze({ min: 1, max: 8 }),
+  staleAfterDays: Object.freeze({ min: 1, max: 30 }),
+});
+
+/** AUTOSTART-3a: the resolved default of `policy.conductor.autoStart`, deeply frozen. */
+export const DEFAULT_CONDUCTOR_AUTO_START: ResolvedConductorAutoStartPolicy = Object.freeze({
+  enabled: false,
+  maxPerPass: 3,
+  staleAfterDays: 5,
 });
 
 /** CB41: inclusive bounds and default of `policy.conductor.ciFixRounds`. */
@@ -1469,6 +1483,10 @@ function readReviewFixRounds(block: Record<string, unknown>): ResolvedConductorR
   return tier1 === undefined || tier2 === undefined ? undefined : Object.freeze({ tier1, tier2 });
 }
 
+function freshDefaultConductorAutoStart(): ResolvedConductorAutoStartPolicy {
+  return Object.freeze({ ...DEFAULT_CONDUCTOR_AUTO_START });
+}
+
 function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
   return Object.freeze({
     enabled: false,
@@ -1489,6 +1507,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     orchestratorTick: freshDefaultConductorOrchestratorTick(),
     reaper: freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
+    autoStart: freshDefaultConductorAutoStart(),
   });
 }
 
@@ -1703,6 +1722,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     orchestratorTick,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
+    autoStart: freshDefaultConductorAutoStart(),
   });
 }
 
