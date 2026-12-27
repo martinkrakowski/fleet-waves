@@ -308,7 +308,9 @@ function consumeAssignmentValue(text: string, start: number): AssignmentValue {
 /** The names that count before an equals sign. */
 const EQUALS_NAME = /TOKEN|SECRET|PASSWORD|KEY/i;
 /** The names that count before a colon; a plain `key: value` in prose stays. */
-const COLON_NAME = /TOKEN|SECRET|PASSWORD|(?:api|access|private|signing)[ \t_.-]?key/i;
+const COLON_NAME = /TOKEN|PASSWORD|(?:api|access|private|signing|secret)[ \t_.-]?key/i;
+/** The word "secret" in a name before a colon; a longer word such as "secretary" does not count. */
+const SECRET_WORD = /[Ss][Ee][Cc][Rr][Ee](?:t[Ss]?(?![a-z])|T[Ss]?(?![A-Za-z]))/;
 /** What may follow a `case` label without being a value. */
 const CASE_BODY = /^(?:\{|(?:return|break|throw|continue);?)?$/;
 
@@ -338,6 +340,11 @@ function skipBack(text: string, index: number, accepts: (character: string) => b
     current -= 1;
   }
   return current;
+}
+
+/** Whether a name counts before this operator. */
+function isSensitiveName(name: string, operator: string): boolean {
+  return operator === ':' ? COLON_NAME.test(name) || SECRET_WORD.test(name) : EQUALS_NAME.test(name);
 }
 
 /** Reads the unquoted name that ends at `last`. */
@@ -446,8 +453,7 @@ function applyNamedValueRule(text: string, rule: OrchestratorRedactionRule): { r
     if (header?.overlong === true) {
       return { text: `[redacted:${rule.name}]`, count: count + 1 };
     }
-    const names = match[0] === ':' ? COLON_NAME : EQUALS_NAME;
-    if (header === undefined || !names.test(header.name)) {
+    if (header === undefined || !isSensitiveName(header.name, match[0])) {
       continue;
     }
     const start = namedValueStart(text, match.index);
@@ -483,12 +489,12 @@ function applyNamedValueRule(text: string, rule: OrchestratorRedactionRule): { r
  * ordinary character, so they match exactly what they match without it.
  */
 const OPEN_VALUE = '\uE000';
-const OPEN_VALUE_PATTERN = /\uE000(\\{0,64})`/g;
+const OPEN_VALUE_PATTERN = /\uE000(\\*)`/g;
 
 /** The open-value mark for an assignment value that ends at `end`, or nothing when it is complete. */
 function openValueMark(text: string, start: number, end: number): string {
   const slashes = openingSlashes(text, start);
-  if (slashes < 0 || slashes > 64 || text.charAt(start + slashes) !== '`') {
+  if (slashes < 0 || text.charAt(start + slashes) !== '`') {
     return '';
   }
   const value =

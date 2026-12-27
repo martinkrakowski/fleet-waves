@@ -397,6 +397,7 @@ describe('orchestrator redaction', () => {
     const units = [
       '":', '\\', '\\":', `"${token}":`, `"${token}":a`, `${token}:\\`, `"${token}":\\"`, `x["${token}"] = `, ' ', "a '", '"a ',
       '`:', '\\`', `\`${token}\`:`, `${token}=\`a `, `${token}=\\\`a `, `${`${token}=\`a\\ `.repeat(200)} `,
+      `${token}=${'\\'.repeat(99)}\`a `, '\uE000\\',
       `case '${token}': `, 'Authorization:', `Authorization:${' '.repeat(60)}`, `Authorization\\\\": `, 'Basic ', `"${token}"=a `, ']=', '[ "',
       `${`"${token}":a`.repeat(300)} `, `${`${secret}:\\`.repeat(400)} `,
     ];
@@ -464,5 +465,33 @@ describe('orchestrator redaction', () => {
     expect(redactOrchestratorText(`Use \`${password}\`: \`a b\`, then \`c d\` and \`e\`.`, 4096).text).toBe(
       `Use ${marker}, then \`c d\` and \`e\`.`,
     );
+  });
+
+  it('redacts a backtick value behind any number of backslashes', () => {
+    const name = ['SERVICE', token.toUpperCase()].join('_');
+    for (const count of [1, 63, 64, 65, 127, 5000]) {
+      const quote = `${'\\'.repeat(count)}\``;
+      for (const operator of ['=', ': ']) {
+        const { text } = redactOrchestratorText(`${name}${operator}${quote}two ${hidden}${quote}`, 65_536);
+        expect(text).not.toContain(hidden);
+        expect(text).toMatch(/^\[redacted:[a-z-]+\]$/);
+      }
+    }
+  });
+
+  it('counts the word secret before a colon, not a longer word that starts with it', () => {
+    const [upper, capital] = [secret.toUpperCase(), `S${secret.slice(1)}`];
+    for (const name of [
+      secret, `${secret}s`, capital, upper, `${upper}S`, `client_${secret}`, `client${capital}`, `client${capital}s`, `client${capital}Value`,
+      `${upper}_KEY`, `${upper}KEY`, `${secret}key`, `${secret}Key`, `x-${secret}`, `${secret}_id`, `${secret}2`,
+    ]) {
+      expect(redactOrchestratorText(`${name}: ${hidden}`, 4096).text).toBe(marker);
+      expect(redactOrchestratorText(`"${name}": "${hidden}"`, 4096).text).toBe(marker);
+    }
+    for (const name of [`${secret}ary`, `${capital}ary`, `${upper}ARY`, `${secret}ariat`, `${secret}ly`, `press_${secret}ary`]) {
+      for (const text of [`${name}: Alice runs the front desk`, `"${name}": "Alice"`]) {
+        expect(redactOrchestratorText(text, 4096)).toEqual({ text, redactions: 0, truncated: false });
+      }
+    }
   });
 });
