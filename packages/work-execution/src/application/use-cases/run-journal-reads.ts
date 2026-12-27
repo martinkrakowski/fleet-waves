@@ -405,6 +405,7 @@ function wireKeyKindOf(parsed: ParsedLaneRunKey): LaneRunWireKeyKind {
     case 'request':
     case 'park-label': // CRI C8: an operator-or-code label; the wire contract has no kind of its own
     case 'claim': // a path-claim control key; the wire contract has no kind of its own
+    case 'start-resume':
       return 'request';
     case 'reaper':
       return 'reaper';

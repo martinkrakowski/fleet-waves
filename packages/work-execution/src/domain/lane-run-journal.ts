@@ -178,9 +178,17 @@ export type LaneRunJournalEntryRead =
   | { readonly ok: true; readonly entry: LaneRunJournalEntryRecord }
   | { readonly ok: false; readonly error: string };
 
-export function readLaneRunJournalEntry(input: unknown): LaneRunJournalEntryRead {
+const JOURNAL_ENTRY_SNAPSHOT_LIMITS = {
+  maxDepth: 8,
+  maxKeys: 64,
+  maxArrayLength: 64,
+  maxNodes: 1024,
+  maxStringLength: 4096,
+} as const;
+
+export function readLaneRunJournalEntry(input: unknown, isProxy?: IsProxy): LaneRunJournalEntryRead {
   try {
-    const outcome = readJournalEntryWithVersion(input, LANE_RUN_JOURNAL_SCHEMA_VERSION);
+    const outcome = readJournalEntryWithVersion(input, LANE_RUN_JOURNAL_SCHEMA_VERSION, isProxy);
     if (!outcome.ok) {
       return { ok: false, error: outcome.error };
     }
@@ -195,15 +203,31 @@ type JournalEntryVersionedRead =
   | { readonly ok: true; readonly entry: LaneRunJournalEntryRecord; readonly schemaVersion: number }
   | { readonly ok: false; readonly reason: RecordSchemaFailureReason; readonly error: string };
 
-function readJournalEntryWithVersion(input: unknown, currentVersion: number): JournalEntryVersionedRead {
-  if (!isPlainRecordObject(input)) {
+function snapshotJournalEntryInput(input: unknown, isProxy: IsProxy | undefined): unknown {
+  if (isProxy === undefined) {
+    return input;
+  }
+  if (typeof isProxy !== 'function') {
+    return null;
+  }
+  const snapshot = snapshotPlainData(input, isProxy, JOURNAL_ENTRY_SNAPSHOT_LIMITS);
+  return snapshot.ok ? snapshot.value : null;
+}
+
+function readJournalEntryWithVersion(
+  input: unknown,
+  currentVersion: number,
+  isProxy?: IsProxy,
+): JournalEntryVersionedRead {
+  const candidate = snapshotJournalEntryInput(input, isProxy);
+  if (!isPlainRecordObject(candidate)) {
     return journalEntryBodyError('LaneRunJournal entry must be a record with exactly the entry keys');
   }
-  const versionRead = readRecordSchemaVersion(input, currentVersion);
+  const versionRead = readRecordSchemaVersion(candidate, currentVersion);
   if (!versionRead.ok) {
     return { ok: false, reason: versionRead.reason, error: 'LaneRunJournal schemaVersion is not supported' };
   }
-  const snapshot = readPlainRecordWithOptionalKeys(input, LEGACY_ENTRY_KEYS, [
+  const snapshot = readPlainRecordWithOptionalKeys(candidate, LEGACY_ENTRY_KEYS, [
     'detail',
     'schemaVersion',
     'digest',
@@ -365,13 +389,36 @@ function entryPayloadError(
   return null;
 }
 
+/** Options for the versioned entry read; the Proxy detector may be supplied here or positionally. */
+export interface ReadLaneRunJournalEntryRecordOptions extends ReadRecordSchemaOptions {
+  readonly isProxy?: IsProxy;
+}
+
+function resolveJournalReadOptions(
+  options: ReadLaneRunJournalEntryRecordOptions | IsProxy | undefined,
+  extraDetector: IsProxy | undefined,
+): { readonly currentVersion: number; readonly isProxy: IsProxy | undefined } {
+  if (typeof options === 'function') {
+    return { currentVersion: LANE_RUN_JOURNAL_SCHEMA_VERSION, isProxy: extraDetector ?? options };
+  }
+  const objectOptions = typeof options === 'object' && options !== null
+    ? (options as ReadLaneRunJournalEntryRecordOptions)
+    : undefined;
+  return {
+    currentVersion: objectOptions?.currentVersion ?? LANE_RUN_JOURNAL_SCHEMA_VERSION,
+    isProxy: extraDetector ?? objectOptions?.isProxy,
+  };
+}
+
 /** The versioned stored-record read of a run-journal entry; always stamps `schemaVersion` (absent → 1). */
 export function readLaneRunJournalEntryRecord(
   input: unknown,
-  options?: ReadRecordSchemaOptions,
+  options?: ReadLaneRunJournalEntryRecordOptions | IsProxy,
+  extraDetector?: IsProxy,
 ): VersionedRecordRead<LaneRunJournalEntryRecord> {
   try {
-    const outcome = readJournalEntryWithVersion(input, options?.currentVersion ?? LANE_RUN_JOURNAL_SCHEMA_VERSION);
+    const resolved = resolveJournalReadOptions(options, extraDetector);
+    const outcome = readJournalEntryWithVersion(input, resolved.currentVersion, resolved.isProxy);
     if (!outcome.ok) {
       return { ok: false, reason: outcome.reason };
     }
@@ -454,6 +501,12 @@ function entryRunIdError(
       parsedKey.kind === 'claim'
     ) {
       if (runId !== parsedKey.runId) {
+        return 'LaneRunJournal runId does not match its key';
+      }
+      return null;
+    }
+    if (parsedKey.kind === 'start-resume') {
+      if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
         return 'LaneRunJournal runId does not match its key';
       }
       return null;

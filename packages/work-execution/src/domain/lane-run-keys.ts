@@ -27,7 +27,8 @@
  * a second intent with the same key.
  */
 
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
+import type { IsProxy } from '@fleet/shared';
 import {
   LANE_RUN_ID_PATTERN,
   LANE_RUN_KEY_ATTEMPT_RULE,
@@ -100,6 +101,8 @@ export type MergeKeyRetryableOutcome = (typeof MERGE_KEY_RETRYABLE_OUTCOMES)[num
 export const MERGE_KEY_TRANSIENT_REFUSAL_REASON = 'forge-error' as const;
 
 const HEAD12_PATTERN = /^[0-9a-f]{12}$/;
+const START_RESUME_ORDINAL_TEXT_PATTERN = /^[0-9]+$/;
+const NO_PROXY_DETECTOR: IsProxy = () => false;
 const COMMIT_HEX_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const ROUND_SEGMENT_PATTERN = /^r[0-2]$/;
 const SEAT_INDEX_TEXT_PATTERN = /^(?:0|[1-9][0-9]{0,2})$/;
@@ -149,6 +152,13 @@ export interface ParsedMergeKeyParts {
   readonly retry: number | null;
 }
 
+export interface ParsedStartResumeKey {
+  readonly kind: 'start-resume';
+  readonly branchDigest12: string;
+  readonly head12: string;
+  readonly ordinal: number;
+}
+
 export type ParsedLaneRunKey =
   | ({ readonly kind: 'step' } & LaneRunStepKeyParts)
   | {
@@ -179,7 +189,8 @@ export type ParsedLaneRunKey =
       readonly subjectId: string;
       readonly findingKind: ReaperFindingKind;
       readonly findingId: string;
-    };
+    }
+  | ParsedStartResumeKey;
 
 export type LaneRunKeyResult =
   | { readonly ok: true; readonly key: string }
@@ -437,6 +448,48 @@ export function laneRunMergeEnqueueKey(runId: string, round: number, head12: str
     return { ok: false, error: 'LaneRun key head12 must be 12 lowercase hex characters' };
   }
   return { ok: true, key: runId + '/r' + round + '/merge-enqueue@' + head12 };
+}
+
+function snapshotStartResumeDigest(value: unknown, isProxy: IsProxy | undefined): string | null {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const snapshot = snapshotPlainData(value, isProxy ?? NO_PROXY_DETECTOR, { maxStringLength: 12 });
+  return snapshot.ok && typeof snapshot.value === 'string' ? snapshot.value : null;
+}
+
+function snapshotStartResumeOrdinal(value: unknown, isProxy: IsProxy | undefined): number | null {
+  if (typeof value !== 'number') {
+    return null;
+  }
+  const snapshot = snapshotPlainData(value, isProxy ?? NO_PROXY_DETECTOR);
+  return snapshot.ok && typeof snapshot.value === 'number' ? snapshot.value : null;
+}
+
+/**
+ * The resume key `start-resume/<branchDigest12>@<head12>/<ordinal>`: both
+ * digests are 12 lowercase hex characters and the ordinal is a safe integer
+ * from 0 to 15, written canonically. Never throws.
+ */
+export function laneRunStartResumeKey(
+  branchDigest12: string,
+  head12: string,
+  ordinal: number,
+  isProxy?: IsProxy,
+): LaneRunKeyResult {
+  const digest = snapshotStartResumeDigest(branchDigest12, isProxy);
+  if (digest === null || !HEAD12_PATTERN.test(digest)) {
+    return { ok: false, error: 'LaneRun start-resume key branch digest must be 12 lowercase hex characters' };
+  }
+  const head = snapshotStartResumeDigest(head12, isProxy);
+  if (head === null || !HEAD12_PATTERN.test(head)) {
+    return { ok: false, error: 'LaneRun start-resume key head must be 12 lowercase hex characters' };
+  }
+  const ordinalValue = snapshotStartResumeOrdinal(ordinal, isProxy);
+  if (ordinalValue === null || !Number.isSafeInteger(ordinalValue) || ordinalValue < 0 || ordinalValue > 15) {
+    return { ok: false, error: 'LaneRun start-resume key ordinal must be an integer from 0 to 15' };
+  }
+  return { ok: true, key: 'start-resume/' + digest + '@' + head + '/' + String(ordinalValue) };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -897,43 +950,79 @@ function parseResumeKeySegments(segments: string[], key: string): ParsedLaneRunK
   return { kind: 'resume', runId: segments[0], parkOrdinal, via: via as LaneRunKeyVia };
 }
 
-export function parseLaneRunKey(key: unknown): ParsedLaneRunKey | null {
-  if (typeof key !== 'string' || key.length > LANE_RUN_KEY_MAX_LENGTH) {
+function parseStartResumeKeySegments(segments: string[], key: string): ParsedLaneRunKey | null {
+  if (segments[0] !== 'start-resume' || segments.length !== 3) {
     return null;
   }
-  const segments = key.split('/');
+  const tail = segments[1];
+  const ordinalText = segments[2];
+  const atIndex = tail.indexOf('@');
+  if (atIndex === -1 || tail.indexOf('@', atIndex + 1) !== -1) {
+    return null;
+  }
+  if (!START_RESUME_ORDINAL_TEXT_PATTERN.test(ordinalText)) {
+    return null;
+  }
+  const branchDigest12 = tail.slice(0, atIndex);
+  const head12 = tail.slice(atIndex + 1);
+  const ordinal = Number(ordinalText);
+  const built = laneRunStartResumeKey(branchDigest12, head12, ordinal);
+  if (!built.ok || built.key !== key) {
+    return null;
+  }
+  return { kind: 'start-resume', branchDigest12, head12, ordinal };
+}
+
+export function parseLaneRunKey(key: unknown, isProxy?: IsProxy): ParsedLaneRunKey | null {
+  if (typeof key !== 'string') {
+    return null;
+  }
+  const snapshot = snapshotPlainData(key, isProxy ?? NO_PROXY_DETECTOR, {
+    maxStringLength: LANE_RUN_KEY_MAX_LENGTH,
+  });
+  if (!snapshot.ok || typeof snapshot.value !== 'string') {
+    return null;
+  }
+  const snapshotKey = snapshot.value;
+  if (snapshotKey.length > LANE_RUN_KEY_MAX_LENGTH) {
+    return null;
+  }
+  const segments = snapshotKey.split('/');
   if (segments[0] === 'merge') {
-    return parseMergeKeySegments(segments, key);
+    return parseMergeKeySegments(segments, snapshotKey);
   }
   if (segments[0] === 'claim') {
-    return parseClaimKeySegments(segments, key);
+    return parseClaimKeySegments(segments, snapshotKey);
   }
   if (segments.length === 2) {
     if (segments[0] === 'request') {
-      return parseRequestKeySegments(segments, key);
+      return parseRequestKeySegments(segments, snapshotKey);
     }
-    return parseStopKeySegments(segments, key);
+    return parseStopKeySegments(segments, snapshotKey);
   }
   if (segments.length === 3) {
-    const premerge = parsePremergeKeySegments(segments, key);
+    if (segments[0] === 'start-resume') {
+      return parseStartResumeKeySegments(segments, snapshotKey);
+    }
+    const premerge = parsePremergeKeySegments(segments, snapshotKey);
     if (premerge !== null) {
       return premerge;
     }
-    const mergeEnqueue = parseMergeEnqueueKeySegments(segments, key);
+    const mergeEnqueue = parseMergeEnqueueKeySegments(segments, snapshotKey);
     if (mergeEnqueue !== null) {
       return mergeEnqueue;
     }
     if (segments[1] === 'park-label') {
       const built = laneRunParkLabelKey(segments[0]!, segments[2]!);
-      return built.ok && built.key === key ? { kind: 'park-label', runId: segments[0]!, labelId: segments[2]! } : null;
+      return built.ok && built.key === snapshotKey ? { kind: 'park-label', runId: segments[0]!, labelId: segments[2]! } : null;
     }
-    return parseReaperKeySegments(segments, key);
+    return parseReaperKeySegments(segments, snapshotKey);
   }
   if (segments.length === 4 && segments[1] === 'park') {
-    return parseResumeKeySegments(segments, key);
+    return parseResumeKeySegments(segments, snapshotKey);
   }
   if (segments.length === 4 || segments.length === 5 || segments.length === 6) {
-    return parseStepKeySegments(segments, key);
+    return parseStepKeySegments(segments, snapshotKey);
   }
   return null;
 }

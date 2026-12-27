@@ -15,7 +15,8 @@ import type { LaneRunParkFindingView } from './park-findings-view.js';
 import { copyParkFinding, copyParkFindings } from './park-findings-view.js';
 import type { LaneRunParkClass } from './park-class.js';
 import { snapshotPlainDataRecord } from './plain-record-reads.js';
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, snapshotPlainData } from '@fleet/shared';
+import type { IsProxy } from '@fleet/shared';
 
 export const LANE_RUN_RECORD_VERSION = 1 as const;
 
@@ -91,6 +92,67 @@ export function parseLaneRunFanOutMode(value: unknown): LaneRunFanOutMode | unde
 
 /** `run-` followed by a ULID: no `/` or `@`, so it can never break a key. */
 export const LANE_RUN_ID_PATTERN = /^run-[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+
+/** The prefix of a conductor worktree branch. */
+export const CONDUCTOR_BRANCH_PREFIX = 'fleet/';
+
+/** A conductor branch that names the run it was created for. */
+export const LANE_RUN_BRANCH_PATTERN = /^fleet\/(run-[0-7][0-9A-HJKMNP-TV-Z]{25})$/;
+
+const NO_PROXY_DETECTOR: IsProxy = () => false;
+// eslint-disable-next-line no-control-regex -- branch names must contain no control characters
+const BRANCH_WHITESPACE_OR_CONTROL = /[\s\u0000-\u001f\u007f]/;
+const START_RESUME_BRANCH_MIN_LENGTH = 7;
+const START_RESUME_BRANCH_MAX_LENGTH = 200;
+
+function hasLaneDiffSecretShape(text: string): boolean {
+  return LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(text));
+}
+
+/**
+ * A conductor branch is a bounded `fleet/` branch safe for checkout: no
+ * traversal, no double slash or `@{` sequence, no backslash, whitespace or
+ * control character, a non-empty non-numeric remainder that starts with
+ * neither `/` nor `.`, and no secret-shaped value. Untrusted input is
+ * snapshotted once; a wrong type is a typed `false`, never a throw.
+ */
+export function isSafeConductorBranch(branch: unknown, isProxy?: IsProxy): branch is string {
+  if (typeof branch !== 'string') {
+    return false;
+  }
+  const snapshot = snapshotPlainData(branch, isProxy ?? NO_PROXY_DETECTOR, {
+    maxStringLength: START_RESUME_BRANCH_MAX_LENGTH,
+  });
+  if (!snapshot.ok || typeof snapshot.value !== 'string') {
+    return false;
+  }
+  return safeConductorBranchText(snapshot.value);
+}
+
+function safeConductorBranchText(branch: string): boolean {
+  if (branch.length < START_RESUME_BRANCH_MIN_LENGTH || branch.length > START_RESUME_BRANCH_MAX_LENGTH) {
+    return false;
+  }
+  if (!branch.startsWith(CONDUCTOR_BRANCH_PREFIX) || !isSafeLaneBranchName(branch)) {
+    return false;
+  }
+  if (branch.includes('//') || branch.includes('@{') || branch.includes('\\') || BRANCH_WHITESPACE_OR_CONTROL.test(branch)) {
+    return false;
+  }
+  const remainder = branch.slice(CONDUCTOR_BRANCH_PREFIX.length);
+  if (remainder.length === 0 || remainder.startsWith('/') || remainder.startsWith('.') || /^\d+$/.test(remainder)) {
+    return false;
+  }
+  return !containsSecretShape(branch) && !hasLaneDiffSecretShape(branch);
+}
+
+/** The resumed run id named by a `fleet/<runId>` branch, else `undefined`. Never throws. */
+export function resumedRunIdFromBranch(branch: unknown): string | undefined {
+  if (typeof branch !== 'string' || branch.length !== 36) {
+    return undefined;
+  }
+  return LANE_RUN_BRANCH_PATTERN.test(branch) ? branch.slice(CONDUCTOR_BRANCH_PREFIX.length) : undefined;
+}
 
 /**
  * The action steps that carry a step key (plan §3.2, §3.3). `prepare` mints a fresh attempt for
