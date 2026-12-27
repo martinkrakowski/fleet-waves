@@ -1,5 +1,6 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -185,8 +186,7 @@ describe('work-execution stored-record compatibility corpus', () => {
     let dir: string;
 
     beforeEach(async () => {
-      await mkdir('/tmp/opencode', { recursive: true });
-      dir = await mkdtemp(join('/tmp/opencode', 'state-corpus-'));
+      dir = await mkdtemp(join(tmpdir(), 'state-corpus-'));
     });
 
     afterEach(async () => {
