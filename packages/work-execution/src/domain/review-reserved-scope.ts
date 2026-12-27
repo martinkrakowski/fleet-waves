@@ -30,7 +30,7 @@ export interface ReviewReservedScope {
    * brief has no such bullet, an empty one, one that goes on below its first
    * line, one with an invisible character, or one over
    * `MAX_REVIEW_BOUNDED_BYTES_LENGTH` characters, and when a second line of the
-   * section names bounded bytes in any form. It is never truncated, and like
+   * brief, in any section, names bounded bytes in any form. It is never truncated, and like
    * the goal it is absent when a fix-round handover cut the brief.
    */
   readonly boundedBytes?: string;
@@ -185,7 +185,7 @@ function boundedBytesOf(prose: string): string | undefined {
     if (SECTION_HEADING.test(line)) {
       inSection = line.trimEnd() === HOSTILE_INPUT_HEADING;
     }
-    if (inSection && namesBoundedBytes(line)) {
+    if (namesBoundedBytes(line)) {
       count += 1;
     }
     if (ANY_ITEM_OR_HEADING.test(line)) {
