@@ -20,6 +20,7 @@ import type {
   ChainTrigger,
   ChainsSection,
   CiRunnerSlotSection,
+  ConductorAutoStartPolicy,
   ConductorOrchestratorTickCaps,
   ConductorOrchestratorTickMode,
   ConductorOrchestratorTickPolicy,
@@ -97,6 +98,7 @@ import type {
 
 import {
   BOARD_BOUNDS,
+  CONDUCTOR_AUTO_START_BOUNDS,
   CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
@@ -139,6 +141,7 @@ import {
   CHAIN_STEP_KEYS,
   CI_RUNNER_SLOT_KEYS,
   CLAIM_TRIAGE_CONSUMER_KEYS,
+  CONDUCTOR_AUTO_START_KEYS,
   CONDUCTOR_KEYS,
   CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS,
   CONDUCTOR_ORCHESTRATOR_TICK_KEYS,
@@ -3845,6 +3848,7 @@ function parseConductorPolicy(
   refuseUnsafeLaneArchive(reaper, hosts, errors);
   const reviewFixRounds = parseConductorReviewFixRounds(value, errors);
   const workOrders = parseConductorWorkOrders(value, errors);
+  const autoStart = parseConductorAutoStart(value, errors);
   if (errors.length !== before || enabled === undefined) {
     return undefined;
   }
@@ -3867,6 +3871,7 @@ function parseConductorPolicy(
     ...(reaper !== undefined ? { reaper } : {}),
     ...(reviewFixRounds !== undefined ? { reviewFixRounds } : {}),
     ...(workOrders !== undefined ? { workOrders } : {}),
+    ...(autoStart !== undefined ? { autoStart } : {}),
   };
 }
 
@@ -3904,6 +3909,36 @@ function parseConductorWorkOrders(conductor: JsonObject, errors: string[]): Cond
     errors,
   );
   return approvedTtlMinutes === undefined ? {} : { approvedTtlMinutes };
+}
+
+function parseConductorAutoStart(conductor: JsonObject, errors: string[]): ConductorAutoStartPolicy | undefined {
+  if (!Object.hasOwn(conductor, 'autoStart')) {
+    return undefined;
+  }
+  const path = 'policy.conductor.autoStart';
+  const value = conductor.autoStart;
+  if (!isJsonObject(value)) {
+    errors.push(`${path}: must be an object`);
+    return undefined;
+  }
+  collectUnknownKeys(value, CONDUCTOR_AUTO_START_KEYS, path, errors);
+  const enabled = readRequiredBoolean(value, 'enabled', `${path}.enabled`, errors);
+  const maxPerPass = readConductorMinutes(value, 'maxPerPass', path, CONDUCTOR_AUTO_START_BOUNDS.maxPerPass, errors);
+  const staleAfterDays = readConductorMinutes(
+    value,
+    'staleAfterDays',
+    path,
+    CONDUCTOR_AUTO_START_BOUNDS.staleAfterDays,
+    errors,
+  );
+  if (enabled === undefined) {
+    return undefined;
+  }
+  return {
+    enabled,
+    ...(maxPerPass === undefined ? {} : { maxPerPass }),
+    ...(staleAfterDays === undefined ? {} : { staleAfterDays }),
+  };
 }
 
 function readBoardMinutes(
