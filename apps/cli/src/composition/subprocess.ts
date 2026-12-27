@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import type { CommandExecutorPort, GhInvocationResult } from '@fleet/work-execution';
-import { isSafeSshHost, sshHostOf } from '@fleet/work-execution';
+import { isSafeSshHost, noteForgeCall, sshHostOf } from '@fleet/work-execution';
 import { GH_BINARY_CANDIDATES, resolveGhBinary } from '../gh-binary.js';
 import { SSH_BINARY_CANDIDATES, resolveSshBinary } from '../ssh-binary.js';
 
@@ -93,7 +93,9 @@ export function buildGhChildEnvironment(
  * environment, with ambient tokens stripped when `GH_CONFIG_DIR` is set; the
  * value is never logged. A timeout that kills the subprocess also rejects: an
  * expired write may have reached the forge, so the adapters report it ambiguous,
- * never as proof of success.
+ * never as proof of success. The started command is counted for the conductor
+ * pass (a no-op outside one); the count changes no command, no result and no
+ * decision.
  */
 export function runGhSubprocess(
   args: readonly string[],
@@ -116,6 +118,10 @@ export function runGhSubprocess(
     executionOptions.env = childEnv;
   }
   return new Promise((resolve, reject) => {
+    // Counted here, where the program is known and the command is about to
+    // start: a missing program counts nothing, and a command that fails or
+    // runs out of time counts once.
+    noteForgeCall();
     execFile(ghBinary, [...applyGhEnvironmentOverrides(args)], executionOptions, (error, stdout, stderr) => {
       if (error === null) {
         resolve({ exitCode: 0, stdout: String(stdout), stderr: String(stderr) });

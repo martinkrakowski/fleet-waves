@@ -2,10 +2,11 @@
 import { describe, expect, it } from 'vitest';
 
 import type { RunIndependentReviewRequest } from '../../../application/ports/out/IndependentReviewPort.out-port.js';
-import { BOUNDED_BYTES_RULE, GOAL_SCOPE_RULE, RESERVED_SCOPE_RULE, reservedScopeSections } from '../../../domain/review-reserved-scope.js';
+import { BOUNDED_BYTES_RULE, GOAL_SCOPE_RULE, RESERVED_SCOPE_RULE, reservedScopeSections, TIER_TWO_QUESTIONS } from '../../../domain/review-reserved-scope.js';
 import { BRIEF_SCOPE_RULE, INPUT_BOUNDARY_RULE } from '../../../domain/untrusted-input.js';
 import { AGY_REVIEW_ARGV_TEMPLATE, MAX_CLI_PROMPT_BYTES } from '../CliReviewTransport.adapter.js';
 import { MAX_OCM_EMBEDDED_DIFF_BYTES, MAX_OCM_PROMPT_BYTES } from '../OcmReviewTransport.adapter.js';
+import { REVIEW_REPLY_CONTRACT } from '../review-prompt-builder.js';
 import {
   CONFORMANCE_NONCE,
   jsonReply,
@@ -163,6 +164,61 @@ describe.each(TRANSPORTS)('the %s transport', (transport) => {
   it('adds nothing to a brief-check, which carries the whole brief', async () => {
     const { prompt } = await review(transport, makeConformanceRequest({ kind: 'brief-check', briefText: 'Do it.', reservedScope: SCOPE }));
     expect(prompt).not.toContain('Reserved for other units');
+  });
+
+  it('asks a tier 2 code review and pre-merge review both questions through every transport', async () => {
+    expect(TIER_TWO_QUESTIONS.length).toBeLessThanOrEqual(900);
+    expect(TIER_TWO_QUESTIONS).not.toMatch(/\b(PASS|FAIL|verdict)\b/);
+    expect(TIER_TWO_QUESTIONS).toContain('stale, late or reordered state');
+    expect(TIER_TWO_QUESTIONS).toContain('Which test would still pass if the change did nothing? Name the test.');
+    expect(TIER_TWO_QUESTIONS).toContain('every missing or empty test in this one answer rather than one per round');
+    expect(TIER_TWO_QUESTIONS).toContain('its true severity and a concrete failure scenario');
+    expect(TIER_TWO_QUESTIONS).toContain('when nothing is wrong for a question, report nothing for it');
+    for (const kind of ['code-review', 'pre-merge'] as const) {
+      const { prompt, result } = await review(transport, makeConformanceRequest({ kind, reservedScope: { ...SCOPE, tier: 2 } }));
+      expect(prompt.split(TIER_TWO_QUESTIONS)).toHaveLength(2);
+      expect(result.result).toBe('pass');
+    }
+  });
+
+  it('asks nothing more when the scope names no tier', async () => {
+    const expected = [
+      `${RESERVED_SCOPE_RULE}\n<<<UNTRUSTED nonce=${CONFORMANCE_NONCE} label="reserved scope">>>\n` +
+        'Reserved for other units:\n- the command registration -> UNIT-2\nOwned by this change:\n- src/a.ts\n' +
+        `<<<END UNTRUSTED nonce=${CONFORMANCE_NONCE}>>>`,
+    ];
+    for (const kind of ['code-review', 'pre-merge'] as const) {
+      const plain = await review(transport, makeConformanceRequest({ kind, reservedScope: SCOPE }));
+      const undefinedTier = await review(transport, makeConformanceRequest({ kind, reservedScope: { ...SCOPE, tier: undefined } }));
+      expect(undefinedTier.prompt).toBe(plain.prompt);
+      expect(plain.prompt).not.toContain(TIER_TWO_QUESTIONS);
+      expect(reservedScopeSections({ kind, reservedScope: SCOPE }, CONFORMANCE_NONCE)).toEqual(expected);
+    }
+  });
+
+  it('asks a brief check nothing of the two questions', async () => {
+    const plain = await review(transport, makeConformanceRequest({ kind: 'brief-check', briefText: 'Do it.', reservedScope: SCOPE }));
+    const tiered = await review(transport, makeConformanceRequest({ kind: 'brief-check', briefText: 'Do it.', reservedScope: { ...SCOPE, tier: 2 } }));
+    expect(tiered.prompt).toBe(plain.prompt);
+    expect(tiered.prompt).not.toContain(TIER_TWO_QUESTIONS);
+  });
+
+  it('keeps the reply contract and every other section of the prompt as they were', async () => {
+    const scope = {
+      ...SCOPE,
+      inputBoundary: 'Input-boundary: no, argv',
+      boundedBytes: 'Bounded bytes: no new limit is wanted.',
+      goal: 'Add the setting.',
+    };
+    for (const kind of ['code-review', 'pre-merge'] as const) {
+      const plain = await review(transport, makeConformanceRequest({ kind, reservedScope: scope }));
+      const tiered = await review(transport, makeConformanceRequest({ kind, reservedScope: { ...scope, tier: 2 } }));
+      expect(tiered.prompt.replace(`\n\n${TIER_TWO_QUESTIONS}`, '')).toBe(plain.prompt);
+      expect(tiered.prompt.indexOf(TIER_TWO_QUESTIONS)).toBeGreaterThan(tiered.prompt.indexOf(GOAL_SCOPE_RULE));
+      if (transport !== 'api') {
+        expect(tiered.prompt.split(REVIEW_REPLY_CONTRACT)).toHaveLength(2);
+      }
+    }
   });
 });
 

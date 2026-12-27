@@ -2,11 +2,15 @@
  * The `fleet-v2 tui` CLI boundary: help/usage handling, interactive-terminal
  * refusal, and the shell loop. The Runs and To-do screens read in-process from
  * the local state stores; Questions and Permissions read and submit over /v1
- * only with an explicit confirmation before each write. A token lives in memory only.
+ * only with an explicit confirmation before each write; Watch reads a lane
+ * run's redacted output incrementally and never writes or accepts input. A
+ * token lives in memory only.
  */
 import { createElement } from 'react';
 import type { ReactElement } from 'react';
 import { render } from 'ink';
+
+import { WATCH_BUFFER_LIMITS } from '@fleet/work-execution';
 
 import type { CliIo } from '../index.js';
 import type { FleetCliRuntime } from '../composition.js';
@@ -17,8 +21,9 @@ import {
   RETRYABLE_EXCHANGE_REASONS,
   type TuiApiClient,
   type TuiApiFailure,
+  type TuiWatchResult,
 } from './api.js';
-import { createTuiDataSource } from './data.js';
+import { createTuiDataSource, type TuiWatchRun } from './data.js';
 import {
   capturesKeys,
   initialInputState,
@@ -33,16 +38,18 @@ import {
 import { createRetrySchedule, formatLastKnownAge } from './offline.js';
 import { nextScreenId, type TuiAction, type TuiScreen } from './shell.js';
 
-export const TUI_HELP = `Usage: fleet-v2 tui [--thread-id <id>]
+export const TUI_HELP = `Usage: fleet-v2 tui [--thread-id <id>] [--run-id <id>]
 
 Open the shared fleet-v2 terminal shell. The Runs and To-do screens are read
 in-process from the local state stores. The Questions and Permissions screens
 read and submit over /v1 HTTP when FLEET_API_URL is configured, with an explicit
-confirmation before every write; one-way questions stay read-only.
+confirmation before every write; one-way questions stay read-only. The Watch
+screen reads one lane run's redacted output incrementally and is strictly
+read-only: it accepts no input and writes nothing.
 A screen whose read fails keeps its last known rows, dimmed, with their age and
 no actions, and is read again after a delay.
 
-  n   next screen (Runs, Questions, Permissions, To-do)
+  n   next screen (Runs, Questions, Permissions, To-do, Watch)
   p   previous screen
   r   re-read the current screen's data
   q   quit
@@ -55,6 +62,7 @@ Questions and Permissions:
 
 Options and environment:
   --thread-id <id>   thread for Permissions
+  --run-id <id>      lane run for Watch
   FLEET_API_URL      the /v1 base URL
 
 Writes need a bearer token, or an interactive session secret exchanged once for
@@ -84,6 +92,10 @@ export interface TuiCommandOptions {
   readonly sessionSecret?: string;
   /** Thread for the Permissions screen; `--thread-id` overrides it. */
   readonly threadId?: string;
+  /** Lane run for the Watch screen; `--run-id` overrides it. */
+  readonly runId?: string;
+  /** Read-only watch source; default: the runtime's in-process `watchLaneRun` port. */
+  readonly watchRun?: TuiWatchRun;
   /** Default: global fetch. */
   readonly fetchImpl?: typeof fetch;
   /** Request timeout in ms; default 5000. */
@@ -148,28 +160,42 @@ function writeFailureLine({ reason, outcomeUnknown }: TuiApiFailure): string {
 }
 
 type ParsedArgs =
-  | { readonly ok: true; readonly threadId: string | null }
+  | { readonly ok: true; readonly threadId: string | null; readonly runId: string | null }
   | { readonly ok: false; readonly message: string };
 
 function parseTuiArgs(argv: readonly string[]): ParsedArgs {
   let threadId: string | null = null;
+  let runId: string | null = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
+    let name: '--thread-id' | '--run-id';
     let value: string | undefined;
-    if (arg === '--thread-id') {
-      value = argv[i + 1];
-      i += 1;
-    } else if (arg.startsWith('--thread-id=')) {
-      value = arg.slice('--thread-id='.length);
+    if (arg === '--thread-id' || arg.startsWith('--thread-id=')) {
+      name = '--thread-id';
+      value = arg === '--thread-id' ? argv[i + 1] : arg.slice('--thread-id='.length);
+      if (arg === '--thread-id') {
+        i += 1;
+      }
+    } else if (arg === '--run-id' || arg.startsWith('--run-id=')) {
+      name = '--run-id';
+      value = arg === '--run-id' ? argv[i + 1] : arg.slice('--run-id='.length);
+      if (arg === '--run-id') {
+        i += 1;
+      }
     } else {
       return { ok: false, message: `unknown tui option: ${arg}` };
     }
     if (value === undefined || value.trim().length === 0 || value.startsWith('--')) {
-      return { ok: false, message: '--thread-id needs a value' };
+      return { ok: false, message: `${name} needs a value` };
     }
-    threadId = value.trim();
+    const trimmed = value.trim();
+    if (name === '--thread-id') {
+      threadId = trimmed;
+    } else {
+      runId = trimmed;
+    }
   }
-  return { ok: true, threadId };
+  return { ok: true, threadId, runId };
 }
 
 function nonEmpty(value: string | undefined): string | null {
@@ -202,23 +228,30 @@ export async function tuiCommand(
   const renderTree = options?.render ?? render;
   const apiUrl = nonEmpty(options?.apiUrl ?? process.env.FLEET_API_URL);
   const threadId = parsed.threadId ?? nonEmpty(options?.threadId);
+  const runId = parsed.runId ?? nonEmpty(options?.runId);
   const sessionSecret = nonEmpty(options?.sessionSecret);
   let token = nonEmpty(options?.token);
+  const watchPort = runtime.conductor?.watchLaneRun;
   const dataSource = createTuiDataSource(
     (readIso) => runtime.conductor.listLaneRuns.listLaneRuns({ nowIso: readIso }),
     (readIso) => runtime.execution.readOwnerTodo.readOwnerTodo({ nowIso: readIso }),
+    watchPort === undefined ? undefined : (request) => watchPort.watchLaneRun(request),
   );
+  const watchRun: TuiWatchRun = options?.watchRun ?? dataSource.watchRun;
   const screens: readonly TuiScreen[] = [
     { id: 'runs', title: 'Runs', rows: [] },
     { id: 'questions', title: 'Questions', rows: [] },
     { id: 'permissions', title: 'Permissions', rows: [] },
     { id: 'todo', title: 'To-do', rows: [] },
+    { id: 'watch', title: 'Watch', rows: [] },
   ];
 
   let currentId = 'runs';
   let rows: readonly string[] = [];
   let readAtIso = nowIso();
   let inputState: TuiInputState | null = null;
+  const watchLines: string[] = [];
+  let watchCursor: number | undefined;
   let busy = false;
   let stale = false;
   let closed = false;
@@ -304,6 +337,66 @@ export async function tuiCommand(
       : { kind: 'failed', reason: result.reason, line: `permissions not read: ${result.reason}` };
   }
 
+  /** One incremental read of the Watch screen; never writes, throws or sends input. */
+  async function readWatch(): Promise<TuiWatchResult> {
+    if (runId === null) {
+      return { ok: false, reason: 'run-id-not-set' };
+    }
+    try {
+      if (apiUrl !== null) {
+        // Watch never exchanges a session secret: even authentication is a POST,
+        // and this screen must send no POST at all.
+        const api = createTuiApiClient({
+          baseUrl: apiUrl,
+          ...(token === null ? {} : { token }),
+          ...requestOptions,
+        });
+        return await api.watchRun(runId, watchCursor);
+      }
+      return await watchRun(runId, watchCursor);
+    } catch {
+      return { ok: false, reason: 'unavailable' };
+    }
+  }
+
+  /** Applies one Watch read to the bounded display buffer and its status row. */
+  function applyWatch(result: TuiWatchResult, status: string | null): void {
+    if (runId === null) {
+      rows = underStatus(status, ['run id not set (pass --run-id <id>)']);
+      retries.cancel();
+      retries.opened();
+      return;
+    }
+    if (!result.ok) {
+      if (result.reason === 'cursor-expired') {
+        watchCursor = result.earliestCursor;
+        rows = underStatus(status, [
+          ...watchLines,
+          `[cursor expired, re-sync from ${result.earliestCursor ?? 'start'} on next reload]`,
+        ]);
+      } else {
+        rows = underStatus(status, [...watchLines, `watch unavailable: ${printable(result.reason)}`]);
+      }
+      retries.failed(retry);
+      return;
+    }
+    for (const line of result.lines) {
+      watchLines.push(printable(line));
+    }
+    if (watchLines.length > WATCH_BUFFER_LIMITS.maxLines) {
+      watchLines.splice(0, watchLines.length - WATCH_BUFFER_LIMITS.maxLines);
+    }
+    watchCursor = result.nextCursor;
+    const statusRow = result.eof
+      ? '[eof]'
+      : watchLines.length === 0
+        ? '[no output yet]'
+        : `[cursor ${result.nextCursor}]`;
+    rows = underStatus(status, [...watchLines, statusRow]);
+    retries.cancel();
+    retries.opened();
+  }
+
   function showFailure(screenId: string, reason: string, line: string, status: string | null): void {
     const kept = lastKnown.get(screenId);
     const shown = kept === undefined ? [line] : [offlineLine(kept, reason, nowIso()), ...kept.lines];
@@ -338,14 +431,26 @@ export async function tuiCommand(
     const readNumber = latestRead;
     const screenId = currentId;
     const readIso = nowIso();
+    // Watch stays strictly read-only: no input state, no key capture.
     inputState = null;
-    const read = await readScreen(screenId, readIso);
+    const outcome:
+      | { readonly kind: 'watch'; readonly result: TuiWatchResult }
+      | { readonly kind: 'screen'; readonly read: ScreenRead } =
+      screenId === 'watch'
+        ? { kind: 'watch', result: await readWatch() }
+        : { kind: 'screen', read: await readScreen(screenId, readIso) };
     if (closed || readNumber !== latestRead) {
       return false;
     }
     const status = writeStatus;
     writeStatus = null;
-    applyRead(screenId, read, readIso, status);
+    if (outcome.kind === 'watch') {
+      readAtIso = readIso;
+      stale = false;
+      applyWatch(outcome.result, status);
+    } else {
+      applyRead(screenId, outcome.read, readIso, status);
+    }
     return true;
   }
 
@@ -387,7 +492,7 @@ export async function tuiCommand(
           void handleAction(action);
         },
         ...(stale ? { stale } : {}),
-        ...(state === null
+        ...(state === null || currentId === 'watch'
           ? {}
           : {
               inputLines: renderInputLines(state),

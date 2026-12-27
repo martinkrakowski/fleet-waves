@@ -1227,6 +1227,9 @@ export function composeExecution(input: ComposeExecutionInput) {
       journal: executionJournal,
       runner,
       runnerForAttempt,
+      usage: opencodeUsage,
+      spendLedger,
+      isProxy: types.isProxy,
     }),
     // FC12B fix round 2: the stop use case is wrapped with the authority
     // event emission; the audited wrapper's outcome is flattened back to the

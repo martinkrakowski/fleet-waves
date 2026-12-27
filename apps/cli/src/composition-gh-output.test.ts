@@ -1,7 +1,8 @@
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { PassPhaseRecorder } from '@fleet/work-execution';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { runGhSubprocess } from './composition.js';
@@ -94,5 +95,81 @@ describe('runGhSubprocess child environment and endings', () => {
     const places = [join(folder, 'absent'), join(folder, 'also-absent')];
 
     await expect(runGhSubprocess(['api', 'user'], places)).rejects.toThrow('gh not found in fixed locations');
+  });
+});
+
+describe('runGhSubprocess GitHub command counter', () => {
+  let folder: string;
+
+  /** Write one fake `gh` program with the given body. */
+  const writeFake = (name: string, body: string): string => {
+    const path = join(folder, name);
+    writeFileSync(path, `#!/bin/sh\n${body}`);
+    chmodSync(path, 0o755);
+    return path;
+  };
+
+  beforeEach(() => {
+    folder = mkdtempSync(join(tmpdir(), 'gh-count-'));
+  });
+
+  afterEach(() => {
+    rmSync(folder, { recursive: true, force: true });
+  });
+
+  it('counts one GitHub command for each start, also when it fails or runs out of time', async () => {
+    const working = writeFake('working-gh', 'echo out\n');
+    const failing = writeFake('failing-gh', 'echo out\nexit 3\n');
+    const slow = writeFake('slow-gh', 'exec sleep 3\n');
+    const recorder = new PassPhaseRecorder(() => 0);
+    const { timing } = await recorder.measure(async () => {
+      await recorder.inPhase('pr-ops', async () => {
+        await expect(runGhSubprocess(['api', 'user'], [working])).resolves.toMatchObject({ exitCode: 0 });
+      });
+      await recorder.inPhase('pr-ops', async () => {
+        await expect(runGhSubprocess(['api', 'user'], [failing])).resolves.toMatchObject({ exitCode: 3 });
+      });
+      await recorder.inPhase('pr-ops', async () => {
+        await expect(runGhSubprocess(['api', 'user'], [slow], undefined, 100)).rejects.toMatchObject({ killed: true });
+      });
+    });
+    // Three starts, three counts: a command that fails or runs out of time
+    // still ran.
+    expect(timing?.phases.find((p) => p.phase === 'pr-ops')?.forgeCalls).toBe(3);
+    // A phase that started no GitHub command carries no count.
+    expect('forgeCalls' in (timing?.phases.find((p) => p.phase === 'collect') ?? {})).toBe(false);
+  });
+
+  it('counts nothing when there is no program to run', async () => {
+    const recorder = new PassPhaseRecorder(() => 0);
+    const { timing } = await recorder.measure(async () => {
+      await recorder.inPhase('pr-ops', async () => {
+        await expect(runGhSubprocess(['api', 'user'], [join(folder, 'absent')])).rejects.toThrow(
+          'gh not found in fixed locations',
+        );
+      });
+    });
+    expect(timing?.phases.find((p) => p.phase === 'pr-ops')?.forgeCalls).toBeUndefined();
+  });
+
+  it('never changes the command when counting fails', async () => {
+    const runs = join(folder, 'runs');
+    const counting = writeFake('counting-gh', `echo ran >> ${runs}\necho out\n`);
+    const recorder = new PassPhaseRecorder(() => 0);
+    const spy = vi.spyOn(recorder, 'addForgeCall').mockImplementation(() => {
+      throw new Error('count failed');
+    });
+    const { result, timing } = await recorder.measure(async () => {
+      return await recorder.inPhase('pr-ops', async () => await runGhSubprocess(['api', 'user'], [counting]));
+    });
+    // The command ran once and produced its own result.
+    expect(result).toEqual({ exitCode: 0, stdout: 'out\n', stderr: '' });
+    expect(readFileSync(runs, 'utf8')).toBe('ran\n');
+    // The count was attempted once, in the phase that was active.
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith('pr-ops');
+    // The failed count left no number behind and broke no timing.
+    expect(timing?.phases.find((p) => p.phase === 'pr-ops')?.forgeCalls).toBeUndefined();
+    expect(timing?.phases.find((p) => p.phase === 'pr-ops')).toMatchObject({ ms: 0, remoteCalls: 0 });
   });
 });

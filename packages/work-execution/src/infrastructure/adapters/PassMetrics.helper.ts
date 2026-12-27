@@ -8,6 +8,7 @@
  * - `pass_duration_seconds`: histogram of whole-pass wall time.
  * - `remote_calls_total{phase}`: remote executor calls by phase.
  * - `pass_phase_seconds_total{phase}`: time spent by phase.
+ * - `forge_calls_total{phase}`: GitHub commands started by phase.
  */
 
 import { join } from 'node:path';
@@ -24,6 +25,7 @@ export class PassMetrics {
   private sumSeconds = 0;
   private readonly calls = new Map<string, number>();
   private readonly phaseSeconds = new Map<string, number>();
+  private readonly forgeCalls = new Map<string, number>();
 
   constructor(private readonly stateDir?: string) {}
 
@@ -39,6 +41,7 @@ export class PassMetrics {
     for (const phase of timing.phases) {
       this.calls.set(phase.phase, (this.calls.get(phase.phase) ?? 0) + phase.remoteCalls);
       this.phaseSeconds.set(phase.phase, (this.phaseSeconds.get(phase.phase) ?? 0) + phase.ms / 1000);
+      this.forgeCalls.set(phase.phase, (this.forgeCalls.get(phase.phase) ?? 0) + (phase.forgeCalls ?? 0));
     }
   }
 
@@ -62,6 +65,11 @@ export class PassMetrics {
     lines.push('# TYPE pass_phase_seconds_total counter');
     for (const phase of CONDUCTOR_PASS_PHASES) {
       lines.push(`pass_phase_seconds_total{phase="${phase}"} ${this.phaseSeconds.get(phase) ?? 0}`);
+    }
+    lines.push('# HELP forge_calls_total GitHub commands started by conductor pass phase.');
+    lines.push('# TYPE forge_calls_total counter');
+    for (const phase of CONDUCTOR_PASS_PHASES) {
+      lines.push(`forge_calls_total{phase="${phase}"} ${this.forgeCalls.get(phase) ?? 0}`);
     }
     return `${lines.join('\n')}\n`;
   }
