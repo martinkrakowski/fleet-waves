@@ -13,6 +13,7 @@ import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import type { ParkCause } from '../../../domain/park-causes.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
+import { secondRunClaimEntryId, secondRunPassEntryId } from '../../../domain/execution-records.js';
 import type { ActionJournalEntryRecord, AttemptRecord } from '../../../domain/execution-records.js';
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
@@ -155,8 +156,6 @@ function slowRejectionsAt(entries: readonly LaneRunJournalEntryRecord[], runId: 
   return keys.size;
 }
 
-const claimId = (attemptId: string, head: string): string => `${attemptId}:accept:second-run:${head}`;
-
 interface SecondRunClaim {
   readonly attemptId: string;
   readonly failedFirst: readonly FailingTestReport[];
@@ -166,7 +165,7 @@ interface SecondRunClaim {
 async function claimAt(ctx: AdvanceStepContext, record: LaneRunRecord, head: string): Promise<SecondRunClaim | null> {
   for (const attemptId of record.attemptIds) {
     const journal = await ctx.deps.executionJournal!.listJournalEntriesForAttempt(attemptId);
-    const entry = journal.find((candidate) => candidate.id === claimId(attemptId, head));
+    const entry = journal.find((candidate) => candidate.id === secondRunClaimEntryId(attemptId, head));
     if (entry === undefined) continue;
     // A detail that does not decode throws below, which reads as unknown.
     const failedFirst = storedDetailOf(entry)?.failedFirst as readonly { file: string; test: string | null }[];
@@ -270,7 +269,7 @@ export async function slowRunKindOf(
       return slowRejectionsAt(entries, record.runId, head, 'slow-gate') > 1 ? { kind: 'spent' } : { kind: 'usual' };
     }
     await ctx.deps.executionJournal!.appendJournalEntry!(
-      secondRunEntry(record, latest, claimId(latest.id, head), { secondRun: 'started', failedFirst: namesOf(failedFirst) }, recordedAtIso),
+      secondRunEntry(record, latest, secondRunClaimEntryId(latest.id, head), { secondRun: 'started', failedFirst: namesOf(failedFirst) }, recordedAtIso),
     );
     return { kind: 'second', failedFirst };
   } catch {
@@ -314,7 +313,7 @@ export async function recordSecondRunPass(
   try {
     const head = latest.artifacts!.headCommit;
     await ctx.deps.executionJournal?.appendJournalEntry?.(
-      secondRunEntry(record, latest, `${latest.id}:accept:second-run-pass:${head}`, { passedOnSecondRun: true, failedFirst: namesOf(failedFirst) }, recordedAtIso),
+      secondRunEntry(record, latest, secondRunPassEntryId(latest.id, head), { passedOnSecondRun: true, failedFirst: namesOf(failedFirst) }, recordedAtIso),
     );
   } catch {
     // See above.
