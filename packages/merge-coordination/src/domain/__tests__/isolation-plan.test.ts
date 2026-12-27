@@ -27,6 +27,16 @@ function outcome(
   return { result, members: list, infrastructureRetriesUsed: retriesUsed, maxInfrastructureRetries: maxRetries };
 }
 
+/** Values that are not a member list, one of them with a length and entries. */
+const NOT_ARRAYS: readonly unknown[] = [
+  null,
+  undefined,
+  42,
+  'nope',
+  {},
+  { length: 2, 0: member(1, 'a'), 1: member(2, 'b') },
+];
+
 describe('planIsolationSplit', () => {
   it('splits four members into [1,2] and [3,4] on the right bases', () => {
     const result = planIsolationSplit(members(4));
@@ -63,6 +73,22 @@ describe('planIsolationSplit', () => {
     if (!result.ok) {
       expect(result.reason).toContain('already isolated');
     }
+  });
+
+  it('refuses a member list that is not an array', () => {
+    for (const list of NOT_ARRAYS) {
+      expect(planIsolationSplit(list as readonly BatchMemberRecord[])).toEqual({
+        ok: false,
+        reason: 'a batch of fewer than two members is already isolated and cannot be split',
+      });
+    }
+  });
+
+  it('refuses a sparse member list', () => {
+    const sparse: BatchMemberRecord[] = [member(1, 'a')];
+    sparse[2] = member(3, 'c');
+    expect(1 in sparse).toBe(false);
+    expect(planIsolationSplit(sparse)).toEqual({ ok: false, reason: 'batch member must be a plain object' });
   });
 
   it('refuses a repeated pull request number', () => {
@@ -148,6 +174,37 @@ describe('decideIsolationStep', () => {
   it('passes a refusal through', () => {
     const result = decideIsolationStep(outcome('passed', []));
     expect(result.ok).toBe(false);
+  });
+
+  it('refuses a null gate outcome without throwing', () => {
+    for (const input of [null, undefined, 42, 'nope', []]) {
+      expect(decideIsolationStep(input as unknown as GateOutcomeInput)).toEqual({
+        ok: false,
+        reason: 'gate outcome input must be an object',
+      });
+    }
+  });
+
+  it('refuses a member list that is not an array', () => {
+    for (const list of NOT_ARRAYS) {
+      expect(decideIsolationStep(outcome('failed', list as readonly BatchMemberRecord[]))).toEqual({
+        ok: false,
+        reason: 'gate outcome needs at least one batch member',
+      });
+    }
+  });
+
+  it('reads the member list once for the check and the decision', () => {
+    let reads = 0;
+    const input: GateOutcomeInput = {
+      ...outcome('passed', []),
+      get members() {
+        reads += 1;
+        return members(reads);
+      },
+    };
+    expect(decideIsolationStep(input)).toEqual({ ok: true, value: { action: 'promote', members: members(1) } });
+    expect(reads).toBe(1);
   });
 
   it('refuses a failed gate with a malformed member { prNumber: 0, headSha: "" } rather than blocking an invalid PR', () => {

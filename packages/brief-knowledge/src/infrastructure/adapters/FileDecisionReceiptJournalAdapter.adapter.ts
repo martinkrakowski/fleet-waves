@@ -8,7 +8,10 @@
  * owner-decision inbox `<stateDir>/decisions/`. Every append and every
  * read-then-append runs under the brief-knowledge `withFileLock`. A malformed
  * line throws (fail closed): spend is never understated or silently skipped.
- * Settling is once only per reservation id, so spend is monotone there.
+ * Settling is once only per reservation id, so spend is monotone there: it
+ * holds the current month's lock and the previous month's together, reads the
+ * clock again under both and starts over when the month changed, so one
+ * reservation is settled once even across a UTC month boundary.
  *
  * K2: every line carries its `consumer` and every settled line its
  * `contextRef`, `latencyMs` and `questionKinds`; a line written before K2
@@ -16,6 +19,8 @@
  * fields read as empty, so an existing month file keeps parsing. Outcomes go
  * to a separate file, `<stateDir>/decision-receipts/outcomes-<YYYY-MM>.jsonl`
  * under its own lock, so this parser never meets a line kind it does not know.
+ * An outcome joins only a settled receipt of its own consumer, so one
+ * consumer's outcome is never recorded against another consumer's call.
  *
  * K4: `readJournal` reads every recorded month of both files for one
  * consumer, each under its own lock. Fix round: a malformed line of either
@@ -255,6 +260,9 @@ const MONTH_FILE_PATTERN = /^\d{4}-\d{2}\.jsonl$/;
 
 /** `outcomes-<YYYY-MM>.jsonl` — a recorded outcomes month. */
 const OUTCOME_FILE_PATTERN = /^outcomes-\d{4}-\d{2}\.jsonl$/;
+
+/** How many times a settle may start over when the UTC month changes under it. */
+const SETTLE_ATTEMPTS = 2;
 
 /**
  * The consumer a report reads: a usable declared string, refused never
@@ -614,62 +622,108 @@ export class FileDecisionReceiptJournalAdapter implements DecisionReceiptJournal
 
   async settle(reservationId: string, receipt: DecisionCallReceipt): Promise<void> {
     const validated = requireValidatedReceipt(reservationId, receipt);
-    const atDate = this.now();
-    const monthKey = utcMonthKey(atDate);
-    await withFileLock(
-      this.monthLockPath(monthKey),
-      async () => {
-      // The reservation is always resolved, whether or not the receipt
-      // reports a cost: the current month's file first, then the previous
-      // month's (a call may cross a UTC month boundary between reserve and
-      // settle).
-      const monthEntries = await this.readMonthEntries(monthKey);
-      let previousEntries: JournalEntry[] = [];
-      let reservation: ReservedEntry | undefined = findReservedEntry(monthEntries, reservationId);
-      if (!reservation) {
-        previousEntries = await this.readMonthEntries(previousUtcMonthKey(atDate));
-        reservation = findReservedEntry(previousEntries, reservationId);
+    for (let attempt = 0; attempt < SETTLE_ATTEMPTS; attempt += 1) {
+      const firstDate = this.now();
+      const monthKey = utcMonthKey(firstDate);
+      const previousKey = previousUtcMonthKey(firstDate);
+      // The current month's lock and the previous month's are held together —
+      // the order `appendOutcome` uses, so no two paths wait on each other —
+      // and the clock is read again while both are held. A month that changed
+      // in between starts the settle over: the pair of locks then no longer
+      // covers the month the reservation and the settled line live in.
+      const appended = await withFileLock(
+        this.monthLockPath(monthKey),
+        async () =>
+          withFileLock(
+            this.monthLockPath(previousKey),
+            async () => {
+              const atDate = this.now();
+              if (utcMonthKey(atDate) !== monthKey) {
+                return false;
+              }
+              await this.appendSettledLine(
+                monthKey,
+                previousKey,
+                atDate,
+                reservationId,
+                validated,
+              );
+              return true;
+            },
+            this.lockOptions(),
+          ),
+        this.lockOptions(),
+      );
+      if (appended) {
+        return;
       }
-      if (!reservation) {
-        throw new Error(
-          `FileDecisionReceiptJournalAdapter cannot settle unknown reservation ${reservationId}`,
-        );
-      }
-      // Settling is once only: spend stays monotone per reservation.
-      if (
-        findSettledEntry(monthEntries, reservationId) !== undefined ||
-        findSettledEntry(previousEntries, reservationId) !== undefined
-      ) {
-        throw new Error(
-          `FileDecisionReceiptJournalAdapter reservation ${reservationId} is already settled`,
-        );
-      }
-      // No reported cost: record the reservation's assumed cost, marked
-      // estimated. The check-and-append above runs inside this month's lock.
-      const costUsd = validated.costUsd ?? reservation.assumedCostUsd;
-      const estimated = validated.costUsd === undefined;
-      const entry: SettledEntry = {
-        kind: 'settled',
-        reservationId,
-        consumer: validated.consumer,
-        contextRef: validated.contextRef,
-        provider: validated.provider,
-        model: validated.model,
-        requestId: validated.requestId,
-        costUsd,
-        estimated,
-        questionKinds: [...validated.questionKinds],
-        minConfidenceObserved: validated.minConfidenceObserved,
-        latencyMs: validated.latencyMs,
-        lexicalOrder: [...validated.lexicalOrder],
-        decidedOrder: [...validated.decidedOrder],
-        unknownReason: validated.unknownReason,
-        at: atDate.toISOString(),
-      };
-      await this.appendEntry(monthKey, entry);
-      },
-      this.lockOptions(),
+    }
+    // A clock whose month keeps changing refuses rather than risking a
+    // second settle of the same reservation. Nothing was appended.
+    throw new Error(
+      'FileDecisionReceiptJournalAdapter could not settle: the month changed while the locks were taken',
     );
+  }
+
+  /**
+   * The settle body under both month locks: the reservation is resolved from
+   * the current month's file first and the previous month's only when it is not
+   * there (a reservation is never settled in a month before its own), the
+   * once-only check covers the settled lines of every file read, and the
+   * settled line is appended to the current month's file with the `at` of the
+   * reading taken under the locks.
+   */
+  private async appendSettledLine(
+    monthKey: string,
+    previousKey: string,
+    atDate: Date,
+    reservationId: string,
+    validated: ValidatedReceipt,
+  ): Promise<void> {
+    const monthEntries = await this.readMonthEntries(monthKey);
+    let previousEntries: JournalEntry[] = [];
+    let reservation = findReservedEntry(monthEntries, reservationId);
+    if (!reservation) {
+      previousEntries = await this.readMonthEntries(previousKey);
+      reservation = findReservedEntry(previousEntries, reservationId);
+    }
+    if (!reservation) {
+      throw new Error(
+        `FileDecisionReceiptJournalAdapter cannot settle unknown reservation ${reservationId}`,
+      );
+    }
+    // Settling is once only: spend stays monotone per reservation.
+    if (
+      findSettledEntry(monthEntries, reservationId) !== undefined ||
+      findSettledEntry(previousEntries, reservationId) !== undefined
+    ) {
+      throw new Error(
+        `FileDecisionReceiptJournalAdapter reservation ${reservationId} is already settled`,
+      );
+    }
+    // No reported cost: record the reservation's assumed cost, marked
+    // estimated. The check-and-append above runs under both month locks.
+    const costUsd = validated.costUsd ?? reservation.assumedCostUsd;
+    const estimated = validated.costUsd === undefined;
+    const entry: SettledEntry = {
+      kind: 'settled',
+      reservationId,
+      consumer: validated.consumer,
+      contextRef: validated.contextRef,
+      provider: validated.provider,
+      model: validated.model,
+      requestId: validated.requestId,
+      costUsd,
+      estimated,
+      questionKinds: [...validated.questionKinds],
+      minConfidenceObserved: validated.minConfidenceObserved,
+      latencyMs: validated.latencyMs,
+      lexicalOrder: [...validated.lexicalOrder],
+      decidedOrder: [...validated.decidedOrder],
+      unknownReason: validated.unknownReason,
+      at: atDate.toISOString(),
+    };
+    await this.appendEntry(monthKey, entry);
   }
 
   async monthSpendUsd(monthUtc: Date): Promise<number> {
@@ -690,9 +744,10 @@ export class FileDecisionReceiptJournalAdapter implements DecisionReceiptJournal
   }
 
   /**
-   * Best effort by contract: a contextRef with no settled receipt is skipped,
-   * and no read, lock, parse or append failure ever reaches the caller — the
-   * operation the outcome describes must not fail because it was not recorded.
+   * Best effort by contract: a contextRef with no settled receipt of the same
+   * consumer is skipped, and no read, lock, parse or append failure ever
+   * reaches the caller — the operation the outcome describes must not fail
+   * because it was not recorded.
    *
    * The budget file is read under the month lock it is appended to, and under
    * the previous month's: a concurrent reserve or settle must never be observed
@@ -716,9 +771,10 @@ export class FileDecisionReceiptJournalAdapter implements DecisionReceiptJournal
               await withFileLock(
                 this.monthLockPath(previousUtcMonthKey(atDate)),
                 async () => {
-                  if (!(await this.hasSettledReceipt(entry.contextRef, atDate))) {
-                    // No settled receipt for this reference: nothing was decided
-                    // by a call, so there is no outcome to join.
+                  if (!(await this.hasSettledReceipt(entry.contextRef, entry.consumer, atDate))) {
+                    // No settled receipt of this consumer for this reference:
+                    // nothing was decided by a call, so there is no outcome to
+                    // join.
                     return;
                   }
                   await fs.appendFile(
@@ -898,10 +954,14 @@ export class FileDecisionReceiptJournalAdapter implements DecisionReceiptJournal
     );
   }
 
-  /** A settled line for this reference in this month or the one before it. */
-  private async hasSettledReceipt(contextRef: string, atDate: Date): Promise<boolean> {
+  /** A settled line for this reference and consumer in this month or the one before it. */
+  private async hasSettledReceipt(
+    contextRef: string,
+    consumer: string,
+    atDate: Date,
+  ): Promise<boolean> {
     const settled = (entries: readonly JournalEntry[]): boolean =>
-      findSettledByContextRef(entries, contextRef) !== undefined;
+      findSettledByContextRef(entries, contextRef, consumer) !== undefined;
     if (settled(await this.readMonthEntries(utcMonthKey(atDate)))) {
       return true;
     }
@@ -1002,14 +1062,19 @@ function findSettledEntry(
   return found;
 }
 
-/** The settled receipt an outcome line joins on. */
+/** The settled receipt an outcome line joins on: its reference and its consumer. */
 function findSettledByContextRef(
   entries: readonly JournalEntry[],
   contextRef: string,
+  consumer: string,
 ): SettledEntry | undefined {
   let found: SettledEntry | undefined;
   for (const entry of entries) {
-    if (entry.kind === 'settled' && entry.contextRef === contextRef) {
+    if (
+      entry.kind === 'settled' &&
+      entry.contextRef === contextRef &&
+      entry.consumer === consumer
+    ) {
       found = entry;
     }
   }
