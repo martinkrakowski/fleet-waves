@@ -63,7 +63,7 @@ const CHILD_VARIABLES = [
 /** The release of the build under test names the run folder; it never names a path of its own. */
 const SHA_PATTERN = /^[0-9a-fA-F]{7,64}$/;
 /** The name of a run folder. */
-const RUN_FOLDER_PATTERN = /^[0-9a-fA-F]{7,64}-\d{8}t\d{6}$/;
+export const RUN_FOLDER_PATTERN = /^[0-9a-fA-F]{7,64}-\d{8}t\d{6}$/;
 
 // ---------------------------------------------------------------------------------------------------------------
 // The parts the caller injects
