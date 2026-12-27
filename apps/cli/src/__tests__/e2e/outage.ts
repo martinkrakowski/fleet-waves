@@ -15,9 +15,11 @@ import {
 import { startFixture } from './live-fixtures.js';
 
 export const TEST_TIMEOUT_MS = 150000;
-const PASS_BUDGET = 14;
 const PASS_PAUSE_MS = 750;
-/** The driving loop's own wall-clock budget inside the scenario bound. */
+/**
+ * The driving loop's own wall-clock budget inside the scenario bound, and its only one: a pass with nothing to do
+ * takes about a second, so a count of passes would run out while a slow host is still working on the lane.
+ */
 const DRIVE_BUDGET_MS = 120000;
 
 function journalOf(current: ConductedFixture) {
@@ -55,7 +57,7 @@ export interface PassObservation {
 /**
  * Drive passes (recording the acceptance receipts once the journal shows
  * `collected`) until `settled` holds for an observation, the run parks, or the
- * pass or wall-clock budget runs out. Answers every pass's observation.
+ * wall-clock budget runs out. Answers every pass's observation.
  */
 export async function drivePasses(
   current: ConductedFixture,
@@ -64,7 +66,7 @@ export async function drivePasses(
   const deadline = Date.now() + DRIVE_BUDGET_MS;
   const observed: PassObservation[] = [];
   let receiptsRecorded = false;
-  for (let pass = 0; pass < PASS_BUDGET && Date.now() < deadline; pass += 1) {
+  for (let pass = 0; Date.now() < deadline; pass += 1) {
     const result = await current.runPass();
     expect(result.code, 'a conducted pass exited non-zero').toBe(0);
     await new Promise((resolve) => setTimeout(resolve, PASS_PAUSE_MS));
@@ -112,7 +114,11 @@ export async function forgeOutageRun(kind: OutageKind, read: RunForgeRead): Prom
   });
   expect((await current.start(1)).code, 'the conductor start exited non-zero').toBe(0);
   const observed = await drivePasses(current, (all) => lastOf(all).enqueueIntents > 0);
-  expect(current.forgeOutagesServed()).toBe(1);
+  const run = await current.runtime.conductor.laneRunRepository.get(current.runId);
+  expect(
+    current.forgeOutagesServed(),
+    `the ${read} read was never served; ${observed.length} passes, parked ${JSON.stringify(run?.parked ?? null)}, codes ${lastOf(observed).codes.join(' ')}`,
+  ).toBe(1);
   // The order: the failed read, then a read of the same kind that still sees no success and no
   // hand-off (the re-read), then the success, then the hand-off. The forge stub recorded the
   // journal as it was when each read arrived.
