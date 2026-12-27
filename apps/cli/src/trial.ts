@@ -1,0 +1,485 @@
+/**
+ * `fleet-v2 trial`: record alternating arm assignments for work orders.
+ *
+ * Arms are names only; the command changes no seats and routes no work. One
+ * record per trial lives at `<stateDir>/trials/<name>.json`, installed by an
+ * atomic temporary-file rename under an exclusive `<file>.lock`.
+ *
+ * Hostile input is decoded once, at the boundary (`decodeTrialText` for the
+ * file and `parseTrialArgs` for the command line), through one `createCodec`
+ * schema. Every hostile case returns a typed refusal (`{ ok: false, reason,
+ * path }`) and exits 1; only usage errors (a missing state directory or an
+ * unknown subcommand) throw `CliUsageError` and exit 2.
+ */
+
+import { randomBytes } from 'node:crypto';
+import { mkdir, lstat, open, readFile, rename, unlink, type FileHandle } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { types } from 'node:util';
+
+import { createCodec, type DecodeRefusalReason, type InferSchema, type RootCodecSchema, type Validated } from '@fleet/shared';
+
+import { CliUsageError } from './commands/payload.js';
+import type { CliIo } from './index.js';
+
+export const TRIAL_MAX_BYTES = 256 * 1024;
+export const TRIAL_MAX_ASSIGNMENTS = 1000;
+const TRIAL_MAX_ARMS = 32;
+const LOCK_WAIT_MS = 250;
+const LOCK_POLL_MS = 10;
+const VALUE_FLAGS: ReadonlySet<string> = new Set(['trial', 'arms', 'work-order', 'json']);
+
+export const TRIAL_HELP = `Usage: fleet-v2 trial assign --trial <name> --arms <a,b[,c]> --work-order <id>
+       fleet-v2 trial list --trial <name>
+
+Record which arm a work order belongs to, alternating: the arm with the fewest
+assignments, ties by the order given. Asking again for the same work order
+returns its recorded arm. The arm list is stored on first use; a later different
+list is refused. Arms are names only: nothing changes seats or routes work.
+The record is <state dir>/trials/<name>.json; a state directory is required.
+
+Exit codes: 0 completed, 1 refused, 2 usage error.`;
+
+const NAME_SCHEMA = {
+  kind: 'string',
+  maxLength: 128,
+  pattern: '[A-Za-z0-9][A-Za-z0-9._:@-]*',
+} as const;
+
+const ARMS_SCHEMA = {
+  kind: 'array',
+  maxItems: TRIAL_MAX_ARMS,
+  items: NAME_SCHEMA,
+} as const;
+
+const ASSIGNMENTS_SCHEMA = {
+  kind: 'array',
+  maxItems: TRIAL_MAX_ASSIGNMENTS,
+  items: {
+    kind: 'object',
+    exact: true,
+    fields: { workOrder: NAME_SCHEMA, arm: NAME_SCHEMA },
+  },
+} as const;
+
+/** The single schema for both the trial file and the command-line boundary. */
+const TRIAL_BOUNDARY_SCHEMA = {
+  kind: 'object',
+  exact: true,
+  fields: {
+    schemaVersion: { optional: { kind: 'literal', value: 1 } },
+    trial: { optional: NAME_SCHEMA },
+    arms: { optional: ARMS_SCHEMA },
+    workOrder: { optional: NAME_SCHEMA },
+    assignments: { optional: ASSIGNMENTS_SCHEMA },
+  },
+} as const satisfies RootCodecSchema;
+
+const TRIAL_CODEC = createCodec('cli.trial.boundary', TRIAL_BOUNDARY_SCHEMA, { isProxy: types.isProxy });
+
+type TrialBoundary = Validated<InferSchema<typeof TRIAL_BOUNDARY_SCHEMA>>;
+
+export type TrialRefusalReason =
+  | DecodeRefusalReason
+  | 'too-large'
+  | 'invalid-text'
+  | 'invalid-arms'
+  | 'changed-arms'
+  | 'lock-held'
+  | 'lock-unavailable'
+  | 'trial-missing'
+  | 'unreadable'
+  | 'io-error';
+
+export type TrialBoundaryResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly reason: TrialRefusalReason; readonly path: string | null };
+
+interface TrialAssignment {
+  readonly workOrder: string;
+  readonly arm: string;
+}
+
+interface TrialRecord {
+  readonly schemaVersion: 1;
+  readonly arms: readonly string[];
+  readonly assignments: readonly TrialAssignment[];
+}
+
+interface AssignInput {
+  readonly trial: string;
+  readonly arms: readonly string[];
+  readonly workOrder: string;
+}
+
+interface AssignOutcome {
+  readonly outcome: 'recorded';
+  readonly trial: string;
+  readonly workOrder: string;
+  readonly arm: string;
+}
+
+export interface TrialCliOptions {
+  readonly stateDir?: string;
+}
+
+function refuse(reason: TrialRefusalReason, path: string | null): { readonly ok: false; readonly reason: TrialRefusalReason; readonly path: string | null } {
+  return { ok: false, reason, path };
+}
+
+export type TrialBoundaryKind = 'record' | 'assign' | 'list';
+
+function requiredFieldsFor(kind: TrialBoundaryKind): readonly string[] {
+  if (kind === 'record') return ['schemaVersion', 'arms', 'assignments'];
+  if (kind === 'assign') return ['trial', 'arms', 'workOrder'];
+  return ['trial'];
+}
+
+function decodeTrialValue(value: unknown, kind: TrialBoundaryKind): TrialBoundaryResult<TrialBoundary> {
+  const decoded = TRIAL_CODEC.decode(value);
+  if (!decoded.ok) return decoded;
+  for (const field of requiredFieldsFor(kind)) {
+    if (!Object.hasOwn(decoded.value, field)) return refuse('missing-key', field);
+  }
+  return decoded;
+}
+
+/**
+ * Decode one bounded JSON text through the single boundary schema: bytes are
+ * checked before `JSON.parse`, and the 1000-assignment ceiling is enforced by
+ * the schema before any assignment item is decoded. Typed refusal on failure.
+ */
+export function decodeTrialText(
+  text: string,
+  kind: TrialBoundaryKind = 'record',
+): TrialBoundaryResult<TrialBoundary> {
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > TRIAL_MAX_BYTES) {
+    return refuse('too-large', null);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return refuse('invalid-text', null);
+  }
+  return decodeTrialValue(parsed, kind);
+}
+
+function defineOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+function applyJsonCandidate(candidate: Record<string, unknown>, raw: string): TrialRefusalReason | null {
+  if (Buffer.byteLength(raw, 'utf8') > TRIAL_MAX_BYTES) return 'too-large';
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return 'invalid-text';
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return 'wrong-type';
+  for (const key of Object.keys(parsed)) {
+    defineOwn(candidate, key, (parsed as Record<string, unknown>)[key]);
+  }
+  return null;
+}
+
+function applyFlag(
+  candidate: Record<string, unknown>,
+  token: string,
+  next: string | undefined,
+): { readonly nextIndex: number; readonly refusal?: TrialRefusalReason } {
+  const body = token.slice(2);
+  const separator = body.indexOf('=');
+  const key = separator === -1 ? body : body.slice(0, separator);
+  if (!VALUE_FLAGS.has(key)) {
+    // An unknown or reserved flag name reaches the schema as an own key so the
+    // schema refuses it with a typed result.
+    defineOwn(candidate, key, true);
+    return { nextIndex: 1 };
+  }
+  const raw = separator === -1 ? next : body.slice(separator + 1);
+  if (raw === undefined) return { nextIndex: 1, refusal: 'missing-key' };
+  if (key === 'json') {
+    const refusal = applyJsonCandidate(candidate, raw);
+    return { nextIndex: separator === -1 ? 2 : 1, ...(refusal === null ? {} : { refusal }) };
+  }
+  const name = key === 'work-order' ? 'workOrder' : key;
+  defineOwn(candidate, name, key === 'arms' ? raw.split(',') : raw);
+  return { nextIndex: separator === -1 ? 2 : 1 };
+}
+
+interface ParsedArgs {
+  readonly subcommand: 'assign' | 'list';
+  readonly boundary: TrialBoundary;
+}
+
+/** Decode the command-line boundary through the same schema as the file. */
+function parseTrialArgs(argv: readonly string[]): TrialBoundaryResult<ParsedArgs> {
+  const subcommand = argv[0];
+  if (subcommand !== 'assign' && subcommand !== 'list') {
+    throw new CliUsageError('trial: usage');
+  }
+  const candidate: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (let index = 1; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (!token.startsWith('--')) return refuse('unknown-key', null);
+    const step = applyFlag(candidate, token, argv[index + 1]);
+    if (step.refusal !== undefined) return refuse(step.refusal, null);
+    index += step.nextIndex - 1;
+  }
+  const text = JSON.stringify(candidate);
+  if (Buffer.byteLength(text, 'utf8') > TRIAL_MAX_BYTES) return refuse('too-large', null);
+  const decoded = decodeTrialValue(candidate, subcommand);
+  return decoded.ok ? { ok: true, value: { subcommand, boundary: decoded.value } } : decoded;
+}
+
+function hasRecordFields(boundary: TrialBoundary): boolean {
+  return boundary.schemaVersion !== undefined || boundary.assignments !== undefined;
+}
+
+function readAssignInput(boundary: TrialBoundary): TrialBoundaryResult<AssignInput> {
+  const { trial, arms, workOrder } = boundary;
+  if (trial === undefined) return refuse('missing-key', 'trial');
+  if (arms === undefined) return refuse('missing-key', 'arms');
+  if (workOrder === undefined) return refuse('missing-key', 'workOrder');
+  if (arms.length === 0 || new Set(arms).size !== arms.length) return refuse('invalid-arms', 'arms');
+  return { ok: true, value: { trial, arms, workOrder } };
+}
+
+function readListInput(boundary: TrialBoundary): TrialBoundaryResult<{ readonly trial: string }> {
+  const { trial, schemaVersion, arms, workOrder, assignments } = boundary;
+  if (trial === undefined) return refuse('missing-key', 'trial');
+  if (schemaVersion !== undefined) return refuse('unknown-key', 'schemaVersion');
+  if (arms !== undefined) return refuse('unknown-key', 'arms');
+  if (workOrder !== undefined) return refuse('unknown-key', 'workOrder');
+  if (assignments !== undefined) return refuse('unknown-key', 'assignments');
+  return { ok: true, value: { trial } };
+}
+
+function trialFilePath(stateDir: string, trial: string): string {
+  return join(stateDir, 'trials', `${trial}.json`);
+}
+
+function missingRecordPath(value: TrialBoundary): string {
+  if (value.schemaVersion === undefined) return 'schemaVersion';
+  if (value.arms === undefined) return 'arms';
+  return 'assignments';
+}
+
+/** Read and decode one trial file; a missing file is a known `null`, never an empty record. */
+async function readTrialRecord(filePath: string): Promise<TrialBoundaryResult<TrialRecord | null>> {
+  let text: string;
+  try {
+    const stat = await lstat(filePath);
+    if (stat.size > TRIAL_MAX_BYTES) return refuse('too-large', null);
+    if (!stat.isFile()) return refuse('unreadable', null);
+    text = await readFile(filePath, 'utf8');
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+      return { ok: true, value: null };
+    }
+    return refuse('unreadable', null);
+  }
+  const decoded = decodeTrialText(text, 'record');
+  if (!decoded.ok) return decoded;
+  const value = decoded.value;
+  if (value.schemaVersion !== 1 || value.arms === undefined || value.assignments === undefined) {
+    return refuse('missing-key', missingRecordPath(value));
+  }
+  return {
+    ok: true,
+    value: {
+      schemaVersion: 1,
+      arms: [...value.arms],
+      assignments: value.assignments.map((row) => ({ workOrder: row.workOrder, arm: row.arm })),
+    },
+  };
+}
+
+/** Install one record through a private temporary file and an atomic rename. */
+async function writeTrialRecord(filePath: string, record: TrialRecord): Promise<TrialRefusalReason | null> {
+  const temp = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  let handle: FileHandle | undefined;
+  try {
+    await mkdir(dirname(filePath), { recursive: true });
+    handle = await open(temp, 'wx', 0o600);
+    await handle.writeFile(`${JSON.stringify(record)}\n`, 'utf8');
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    await rename(temp, filePath);
+    return null;
+  } catch {
+    return 'io-error';
+  } finally {
+    if (handle !== undefined) {
+      await handle.close().catch(() => undefined);
+    }
+    await unlink(temp).catch(() => undefined);
+  }
+}
+
+/** Acquire the exclusive lock, waiting briefly for a concurrent assign; a still-held lock is a refusal. */
+async function acquireTrialLock(lockPath: string): Promise<TrialBoundaryResult<FileHandle>> {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      return { ok: true, value: await open(lockPath, 'wx', 0o600) };
+    } catch (error) {
+      if (!(error instanceof Error) || !('code' in error) || error.code !== 'EEXIST') {
+        return refuse('lock-unavailable', null);
+      }
+      if (Date.now() >= deadline) return refuse('lock-held', null);
+      await new Promise<void>((resolve) => setTimeout(resolve, LOCK_POLL_MS));
+    }
+  }
+}
+
+/** Hold one exclusive lock file for the read-decide-write critical section. */
+async function withExclusiveLock<T>(
+  lockPath: string,
+  fn: () => Promise<TrialBoundaryResult<T>>,
+): Promise<TrialBoundaryResult<T>> {
+  await mkdir(dirname(lockPath), { recursive: true });
+  const acquired = await acquireTrialLock(lockPath);
+  if (!acquired.ok) return acquired;
+  const handle = acquired.value;
+  try {
+    await handle.writeFile('locked', 'utf8');
+    await handle.close();
+  } catch {
+    await handle.close().catch(() => undefined);
+    await unlink(lockPath).catch(() => undefined);
+    return refuse('lock-unavailable', null);
+  }
+  try {
+    return await fn();
+  } finally {
+    await unlink(lockPath).catch(() => undefined);
+  }
+}
+
+function sameArms(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((arm, index) => arm === right[index]);
+}
+
+/** Fewest assignments wins; strict `<` keeps ties in the order the arms were given. */
+function pickArm(arms: readonly string[], assignments: readonly TrialAssignment[]): string {
+  const counts = new Map<string, number>();
+  for (const arm of arms) counts.set(arm, 0);
+  for (const row of assignments) {
+    const count = counts.get(row.arm);
+    if (count !== undefined) counts.set(row.arm, count + 1);
+  }
+  let chosen = arms[0] ?? '';
+  let lowest = counts.get(chosen) ?? 0;
+  for (let index = 1; index < arms.length; index += 1) {
+    const arm = arms[index] ?? '';
+    const count = counts.get(arm) ?? 0;
+    if (count < lowest) {
+      lowest = count;
+      chosen = arm;
+    }
+  }
+  return chosen;
+}
+
+async function assignToExisting(
+  filePath: string,
+  input: AssignInput,
+  record: TrialRecord,
+): Promise<TrialBoundaryResult<AssignOutcome>> {
+  if (!sameArms(record.arms, input.arms)) return refuse('changed-arms', 'arms');
+  const found = record.assignments.find((row) => row.workOrder === input.workOrder);
+  if (found !== undefined) {
+    return { ok: true, value: { outcome: 'recorded', trial: input.trial, workOrder: input.workOrder, arm: found.arm } };
+  }
+  const arm = pickArm(record.arms, record.assignments);
+  const next: TrialRecord = {
+    schemaVersion: 1,
+    arms: record.arms,
+    assignments: [...record.assignments, { workOrder: input.workOrder, arm }],
+  };
+  const failure = await writeTrialRecord(filePath, next);
+  if (failure !== null) return refuse(failure, null);
+  return { ok: true, value: { outcome: 'recorded', trial: input.trial, workOrder: input.workOrder, arm } };
+}
+
+async function assignInTrial(stateDir: string, input: AssignInput): Promise<TrialBoundaryResult<AssignOutcome>> {
+  const filePath = trialFilePath(stateDir, input.trial);
+  return await withExclusiveLock(`${filePath}.lock`, async () => {
+    const existing = await readTrialRecord(filePath);
+    if (!existing.ok) return existing;
+    if (existing.value !== null) return await assignToExisting(filePath, input, existing.value);
+    const arm = input.arms[0] ?? '';
+    const next: TrialRecord = {
+      schemaVersion: 1,
+      arms: input.arms,
+      assignments: [{ workOrder: input.workOrder, arm }],
+    };
+    const failure = await writeTrialRecord(filePath, next);
+    if (failure !== null) return refuse(failure, null);
+    return { ok: true, value: { outcome: 'recorded', trial: input.trial, workOrder: input.workOrder, arm } };
+  });
+}
+
+function emitRefusal(io: CliIo, reason: TrialRefusalReason): number {
+  io.stdout(`${JSON.stringify({ outcome: 'refused', reason })}\n`);
+  return 1;
+}
+
+function isHelp(argv: readonly string[]): boolean {
+  return argv.includes('--help') || argv.includes('-h');
+}
+
+/**
+ * `fleet-v2 trial assign ... | list ...`. Throws `CliUsageError` for usage
+ * errors; every hostile or store failure returns a typed refusal document and
+ * exits 1 without writing a record.
+ */
+export async function trialCommand(
+  argv: readonly string[],
+  io: CliIo,
+  options: TrialCliOptions = {},
+): Promise<number> {
+  if (!Array.isArray(argv) || argv.length === 0) {
+    throw new CliUsageError('trial: usage');
+  }
+  if (isHelp(argv)) {
+    io.stdout(`${TRIAL_HELP}\n`);
+    return 0;
+  }
+  const stateDir = options.stateDir;
+  if (typeof stateDir !== 'string' || stateDir.trim() === '') {
+    throw new CliUsageError('trial requires a state directory');
+  }
+  const parsed = parseTrialArgs(argv);
+  if (!parsed.ok) return emitRefusal(io, parsed.reason);
+  if (parsed.value.subcommand === 'list') {
+    const input = readListInput(parsed.value.boundary);
+    if (!input.ok) return emitRefusal(io, input.reason);
+    const record = await readTrialRecord(trialFilePath(stateDir, input.value.trial));
+    if (!record.ok) return emitRefusal(io, record.reason);
+    if (record.value === null) return emitRefusal(io, 'trial-missing');
+    io.stdout(`${JSON.stringify({
+      outcome: 'listed',
+      trial: input.value.trial,
+      arms: record.value.arms,
+      assignments: record.value.assignments,
+    })}\n`);
+    return 0;
+  }
+  if (hasRecordFields(parsed.value.boundary)) return emitRefusal(io, 'unknown-key');
+  const input = readAssignInput(parsed.value.boundary);
+  if (!input.ok) return emitRefusal(io, input.reason);
+  const result = await assignInTrial(stateDir, input.value);
+  if (!result.ok) return emitRefusal(io, result.reason);
+  io.stdout(`${JSON.stringify(result.value)}\n`);
+  return 0;
+}

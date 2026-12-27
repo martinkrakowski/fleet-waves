@@ -1,0 +1,228 @@
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { CliUsageError } from '../commands/payload.js';
+import type { CliIo } from '../index.js';
+import { decodeTrialText, TRIAL_MAX_ASSIGNMENTS, TRIAL_MAX_BYTES, trialCommand } from '../trial.js';
+
+interface RunResult {
+  readonly code: number;
+  readonly out: string;
+  readonly err: string;
+  readonly json: Record<string, unknown> | undefined;
+}
+
+interface StoredTrial {
+  readonly schemaVersion: number;
+  readonly arms: string[];
+  readonly assignments: readonly { readonly workOrder: string; readonly arm: string }[];
+}
+
+async function run(argv: readonly string[], stateDir?: string): Promise<RunResult> {
+  let out = '';
+  let err = '';
+  const io: CliIo = {
+    stdout: (text) => { out += text; },
+    stderr: (text) => { err += text; },
+  };
+  const code = await trialCommand(argv, io, stateDir === undefined ? {} : { stateDir });
+  return { code, out, err, json: out.trim() === '' ? undefined : JSON.parse(out.trim()) as Record<string, unknown> };
+}
+
+function trialFile(dir: string, name: string): string {
+  return join(dir, 'trials', `${name}.json`);
+}
+
+async function readStored(dir: string, name: string): Promise<StoredTrial> {
+  return JSON.parse(await readFile(trialFile(dir, name), 'utf8')) as StoredTrial;
+}
+
+async function listFiles(dir: string): Promise<string[]> {
+  return await readdir(dir).catch(() => []);
+}
+
+describe('trial command', () => {
+  let dir: string;
+
+  beforeEach(async () => {
+    dir = await mkdtemp('/tmp/opencode/fleet-trial-');
+  });
+
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('alternates across the arms', async () => {
+    const expected = ['a', 'b', 'c', 'a', 'b', 'c', 'a'];
+    for (let index = 0; index < expected.length; index += 1) {
+      const result = await run(
+        ['assign', '--trial', 'alpha', '--arms', 'a,b,c', '--work-order', `wo-${index}`],
+        dir,
+      );
+      expect(result.code).toBe(0);
+      expect(result.json).toMatchObject({
+        outcome: 'recorded',
+        trial: 'alpha',
+        workOrder: `wo-${index}`,
+        arm: expected[index],
+      });
+    }
+    const stored = await readStored(dir, 'alpha');
+    expect(stored.schemaVersion).toBe(1);
+    expect(stored.arms).toEqual(['a', 'b', 'c']);
+    expect(stored.assignments.map((row) => row.workOrder)).toEqual(expected.map((_, i) => `wo-${i}`));
+    expect(stored.assignments.map((row) => row.arm)).toEqual(expected);
+    expect(await listFiles(join(dir, 'trials'))).toEqual(['alpha.json']);
+  });
+
+  it('the same work order keeps its arm', async () => {
+    const first = await run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1'], dir);
+    expect(first.code).toBe(0);
+    expect(first.json?.['arm']).toBe('a');
+    const second = await run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-2'], dir);
+    expect(second.json?.['arm']).toBe('b');
+    const repeat = await run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1'], dir);
+    expect(repeat.code).toBe(0);
+    expect(repeat.json?.['arm']).toBe('a');
+    expect((await readStored(dir, 'alpha')).assignments).toHaveLength(2);
+  });
+
+  it('refuses a changed arm list', async () => {
+    const created = await run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1'], dir);
+    expect(created.code).toBe(0);
+    const before = await readFile(trialFile(dir, 'alpha'), 'utf8');
+    for (const arms of ['a,b,c', 'b,a', 'a']) {
+      const result = await run(['assign', '--trial', 'alpha', '--arms', arms, '--work-order', 'wo-2'], dir);
+      expect(result.code).toBe(1);
+      expect(result.json).toMatchObject({ outcome: 'refused', reason: 'changed-arms' });
+      expect(await readFile(trialFile(dir, 'alpha'), 'utf8')).toBe(before);
+    }
+  });
+
+  it('refuses a held lock and leaves the record unchanged', async () => {
+    const created = await run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1'], dir);
+    expect(created.code).toBe(0);
+    const before = await readFile(trialFile(dir, 'alpha'), 'utf8');
+    await writeFile(`${trialFile(dir, 'alpha')}.lock`, 'held', { flag: 'wx' });
+    const blocked = await run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-2'], dir);
+    expect(blocked.code).toBe(1);
+    expect(blocked.json).toMatchObject({ outcome: 'refused', reason: 'lock-held' });
+    expect(await readFile(trialFile(dir, 'alpha'), 'utf8')).toBe(before);
+    await rm(`${trialFile(dir, 'alpha')}.lock`);
+    const after = await run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-2'], dir);
+    expect(after.code).toBe(0);
+    expect(after.json?.['arm']).toBe('b');
+  });
+
+  it('refuses a malformed trial file and leaves it unchanged', async () => {
+    await mkdir(join(dir, 'trials'), { recursive: true });
+    const path = trialFile(dir, 'alpha');
+    const malformed = [
+      '{',
+      'not json',
+      'null',
+      '[]',
+      '{"schemaVersion":1,"arms":["a"],"assignments":[],"extra":1}',
+      '{"schemaVersion":2,"arms":["a"],"assignments":[]}',
+      '{"schemaVersion":1,"arms":["a"]}',
+      '{"schemaVersion":1,"arms":{"0":"a","length":1},"assignments":[]}',
+    ];
+    for (const text of malformed) {
+      await writeFile(path, text);
+      const assigned = await run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1'], dir);
+      expect(assigned.code).toBe(1);
+      expect(assigned.json?.['outcome']).toBe('refused');
+      expect(await readFile(path, 'utf8')).toBe(text);
+      const listed = await run(['list', '--trial', 'alpha'], dir);
+      expect(listed.code).toBe(1);
+      expect(listed.json?.['outcome']).toBe('refused');
+      expect(await readFile(path, 'utf8')).toBe(text);
+    }
+    expect((await listFiles(join(dir, 'trials'))).filter((name) => name.includes('.tmp'))).toEqual([]);
+  });
+
+  it('refuses oversized, unknown and reserved input', async () => {
+    // Every hostile case below is refused with a typed result ({ ok: false, reason, path }),
+    // never a thrown error. Usage errors alone throw CliUsageError from trialCommand.
+    const valid = { schemaVersion: 1, arms: ['a', 'b'], assignments: [] };
+    const oversized = JSON.stringify({ ...valid, arms: ['a'.repeat(TRIAL_MAX_BYTES)] });
+    expect(Buffer.byteLength(oversized, 'utf8')).toBeGreaterThan(TRIAL_MAX_BYTES);
+    expect(decodeTrialText(oversized)).toMatchObject({ ok: false, reason: 'too-large' });
+
+    const tooMany = JSON.stringify({
+      ...valid,
+      assignments: Array.from({ length: TRIAL_MAX_ASSIGNMENTS + 1 }, (_, i) => ({
+        workOrder: `w${String(i)}`,
+        arm: 'a',
+      })),
+    });
+    expect(decodeTrialText(tooMany)).toMatchObject({ ok: false, reason: 'out-of-bounds', path: 'assignments' });
+
+    const badTexts: readonly (readonly [string, string])[] = [
+      ['{', 'invalid-text'],
+      ['null', 'wrong-type'],
+      [JSON.stringify({ schemaVersion: 1, arms: ['a'] }), 'missing-key'],
+      [JSON.stringify({ ...valid, arms: 5 }), 'wrong-type'],
+      [JSON.stringify({ ...valid, extra: 1 }), 'unknown-key'],
+      ['{"schemaVersion":1,"arms":["a"],"assignments":[],"__proto__":1}', 'reserved-key'],
+      ['{"schemaVersion":1,"arms":["a"],"assignments":[],"constructor":1}', 'reserved-key'],
+      ['{"schemaVersion":1,"arms":["a"],"assignments":[],"prototype":1}', 'reserved-key'],
+      [JSON.stringify({ ...valid, arms: { 0: 'a', length: 1 } }), 'wrong-type'],
+    ];
+    for (const [text, reason] of badTexts) {
+      expect(decodeTrialText(text)).toMatchObject({ ok: false, reason });
+    }
+
+    const hostileArgv: readonly (readonly string[])[] = [
+      ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', `w-${'x'.repeat(TRIAL_MAX_BYTES)}`],
+      ['assign', '--trial', 'alpha', '--arms', 'a,b'],
+      ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1', '--json', '{'],
+      ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1', '--json', 'null'],
+      ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1', '--json', '{"unknown":1}'],
+      ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1', '--json', '{"__proto__":1}'],
+      ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1', '--json', '{"arms":{"0":"a","length":1}}'],
+    ];
+    for (const argv of hostileArgv) {
+      const result = await run(argv, dir);
+      expect(result.code).toBe(1);
+      expect(result.json?.['outcome']).toBe('refused');
+    }
+    expect(await listFiles(dir)).toEqual([]);
+  });
+
+  it('lists the assignments of a stored trial and refuses an absent one', async () => {
+    await run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1'], dir);
+    const listed = await run(['list', '--trial', 'alpha'], dir);
+    expect(listed.code).toBe(0);
+    expect(listed.json).toMatchObject({
+      outcome: 'listed',
+      trial: 'alpha',
+      arms: ['a', 'b'],
+      assignments: [{ workOrder: 'wo-1', arm: 'a' }],
+    });
+    const absent = await run(['list', '--trial', 'missing'], dir);
+    expect(absent.code).toBe(1);
+    expect(absent.json).toMatchObject({ outcome: 'refused', reason: 'trial-missing' });
+  });
+
+  it('requires a state directory and rejects bad usage', async () => {
+    const argv = ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1'];
+    await expect(run(argv)).rejects.toThrow(CliUsageError);
+    await expect(run(['list', '--trial', 'alpha'])).rejects.toThrow(CliUsageError);
+    await expect(run(['bogus', '--trial', 'alpha'], dir)).rejects.toThrow(CliUsageError);
+    expect(await listFiles(dir)).toEqual([]);
+  });
+
+  it('serialises concurrent assigns under the exclusive lock', async () => {
+    const results = await Promise.all([
+      run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1'], dir),
+      run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-2'], dir),
+    ]);
+    expect(results.map((result) => result.code)).toEqual([0, 0]);
+    expect(results.map((result) => result.json?.['arm']).sort()).toEqual(['a', 'b']);
+    expect((await readStored(dir, 'alpha')).assignments).toHaveLength(2);
+    expect(await listFiles(join(dir, 'trials'))).toEqual(['alpha.json']);
+  });
+});
