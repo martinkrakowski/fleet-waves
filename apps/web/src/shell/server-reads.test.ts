@@ -278,6 +278,25 @@ describe("server reads shared by one render", () => {
     });
   });
 
+  it("rejects a client missing a required method", () => {
+    expect(() =>
+      createServerReads(testMemo, () => ({}) as FleetWebApiClient),
+    ).toThrow(TypeError);
+  });
+
+  it("rejects a client whose method is not callable", () => {
+    const client = countingClient({
+      projects: () => ok(projectsEnvelope([])),
+      attempts: () => ok(attemptsEnvelope([])),
+      questions: () => ok(questionsEnvelope([])),
+    });
+    const broken = {
+      ...client,
+      fetchQuestionList: "not a function",
+    } as unknown as FleetWebApiClient;
+    expect(() => createServerReads(testMemo, () => broken)).toThrow(TypeError);
+  });
+
   it("falls back when the project read fails", async () => {
     let unhandled: unknown = null;
     const onUnhandled = (reason: unknown) => {

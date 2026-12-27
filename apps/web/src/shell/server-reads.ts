@@ -24,11 +24,40 @@ export type ServerMemo = <T>(fn: () => T) => () => T;
 type AttemptListQuery = Parameters<FleetWebApiClient["fetchAttemptList"]>[0];
 type QuestionListQuery = Parameters<FleetWebApiClient["fetchQuestionList"]>[0];
 
+const REQUIRED_CLIENT_METHODS = [
+  "fetchAttemptView",
+  "fetchAttemptList",
+  "fetchAttemptJournal",
+  "fetchCoordinationView",
+  "fetchAttentionView",
+  "fetchQuestionList",
+  "fetchHeadEvidenceView",
+  "fetchProjectList",
+  "fetchProjectView",
+  "fetchWorkOrderView",
+] as const;
+
+function isFleetWebApiClient(value: unknown): value is FleetWebApiClient {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  return REQUIRED_CLIENT_METHODS.every(
+    (name) => typeof candidate[name] === "function",
+  );
+}
+
 export function createServerReads(
   memo: ServerMemo = cache,
   createClient: () => FleetWebApiClient = createFleetWebApiClient,
 ): FleetWebApiClient {
-  const base = memo(createClient);
+  const base = memo(() => {
+    const client = createClient();
+    if (!isFleetWebApiClient(client)) {
+      throw new TypeError("createServerReads requires a FleetWebApiClient");
+    }
+    return client;
+  });
   const attempts = memo(() => base().fetchAttemptList({ limit: 200 }, null));
   const questions = memo(() => base().fetchQuestionList({ state: "open" }, null));
 
