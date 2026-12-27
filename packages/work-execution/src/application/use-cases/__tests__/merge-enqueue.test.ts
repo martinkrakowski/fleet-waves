@@ -11,6 +11,7 @@ import type { AdvanceLaneRunRequest } from '../../ports/in/AdvanceLaneRunPort.in
 import type { EnqueueMergePort } from '../../ports/in/EnqueueMergePort.in-port.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { laneRunMergeEnqueueKey } from '../../../domain/lane-run-keys.js';
+import { MERGE_QUEUE_ORDER_CAP } from '../../../domain/merge-queue-records.js';
 
 // The refusal token is built at runtime, never as a literal in a fixture.
 const HALTED = 'hal' + 'ted';
@@ -720,5 +721,57 @@ describe('merge-enqueue reads its queue list as serialized input', () => {
     expect(reconcile.enqueued).toEqual([]);
     expect(reconcile.dropped).toEqual([]);
     expect(reconcile.journal.filter((e) => e.kind === 'result')).toEqual([]);
+  });
+});
+
+// The first enqueue reads the queue once before it enqueues. That listing is bounded by the
+// queue's own capacity: a longer listing is refused in O(1), before any row is read and any
+// matching row is copied into a view, so a huge queue cannot exhaust the conductor before
+// the enqueue. The bound is the queue's capacity, not a smaller limit: a listing of exactly
+// that size is still read whole.
+describe('the first enqueue bounds the queue listing it reads', () => {
+  const droppedOtherNameRows = (count: number): readonly unknown[] =>
+    Array.from({ length: count }, (_value, index) => namedEntry(EARLIER, { entryId: `E${index}`, state: 'dropped' }));
+
+  it('waits without enqueuing when the listing is longer than the queue cap', async () => {
+    const t = otherNameHarness([], { list: () => droppedOtherNameRows(MERGE_QUEUE_ORDER_CAP + 1) });
+    expect(await t.run('act')).toEqual(WAITING);
+    expect(t.enqueued).toEqual([]);
+    expect(t.dropped).toEqual([]);
+    expect(t.journal.filter((e) => e.kind === 'intent' && e.key === t.key)).toHaveLength(1);
+    expect(t.journal.filter((e) => e.kind === 'result')).toEqual([]);
+  });
+
+  it('reads a listing of exactly the queue cap and enqueues once under its own name', async () => {
+    const t = otherNameHarness([], { list: () => droppedOtherNameRows(MERGE_QUEUE_ORDER_CAP) });
+    expect(await t.run('act')).toEqual(WAITING);
+    expect(t.enqueued).toEqual(['01JB00000000000000000000ZZ']);
+    expect(t.dropped).toEqual([]);
+  });
+
+  it('refuses an enormous listing before it enumerates a key or reads a row', async () => {
+    const touched: string[] = [];
+    const enormous = new Proxy(new Array(2 ** 32 - 1), {
+      ownKeys: (target) => {
+        touched.push('ownKeys');
+        return Reflect.ownKeys(target);
+      },
+      getOwnPropertyDescriptor: (target, key) => {
+        touched.push(`descriptor:${String(key)}`);
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+      get: (target, key) => {
+        // The promise the listing is returned in reads `then` on it; that is not a read of a row.
+        if (key !== 'then') {
+          touched.push(`get:${String(key)}`);
+        }
+        return Reflect.get(target, key);
+      },
+    });
+    const t = otherNameHarness([], { list: () => enormous });
+    expect(await t.run('act')).toEqual(WAITING);
+    expect(t.enqueued).toEqual([]);
+    // Only the length descriptor was read: no key was enumerated and no row was touched.
+    expect(touched).toEqual(['descriptor:length']);
   });
 });
