@@ -67,11 +67,20 @@ describe('createAdmissionSerializer (B3)', () => {
   it('serializers on different state directories do not exclude each other', async () => {
     const other = await mkdtemp(path.join(tmpdir(), 'admission-lock-other-'));
     try {
-      const { maxRunning } = await trackExclusion(
-        [createAdmissionSerializer({ stateDir: dir }), createAdmissionSerializer({ stateDir: other })],
-        1,
+      // Each work waits for the other to be inside: with a shared lock neither could ever end.
+      let inside = 0;
+      let bothInside: () => void = () => undefined;
+      const both = new Promise<void>((resolve) => { bothInside = resolve; });
+      const work = async () => {
+        inside += 1;
+        if (inside === 2) bothInside();
+        await both;
+        return inside;
+      };
+      const results = await Promise.all(
+        [dir, other].map((stateDir) => createAdmissionSerializer({ stateDir })(work)),
       );
-      expect(maxRunning).toBe(2);
+      expect(results).toEqual([{ outcome: 'ran', value: 2 }, { outcome: 'ran', value: 2 }]);
     } finally {
       await rm(other, { recursive: true, force: true });
     }
@@ -87,8 +96,10 @@ describe('createAdmissionSerializer (B3)', () => {
     const waiter = createAdmissionSerializer({ stateDir: dir, timeoutMs: 150 });
     let waiterRan = false;
     let release: () => void = () => undefined;
-    const held = holder(() => new Promise<void>((resolve) => { release = resolve; }));
-    await sleep(50);
+    let held: Promise<unknown> = Promise.resolve();
+    await new Promise<void>((entered) => {
+      held = holder(() => new Promise<void>((resolve) => { release = resolve; entered(); }));
+    });
     const result = await waiter(async () => {
       waiterRan = true;
       return 1;
