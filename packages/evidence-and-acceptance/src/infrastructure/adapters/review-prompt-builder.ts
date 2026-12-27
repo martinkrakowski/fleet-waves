@@ -1,4 +1,4 @@
-import { BRIEF_INPUT_RULE, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { BRIEF_INPUT_RULE, briefScopeRuleFor, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { renderReReviewSection } from '../../domain/review-rereview.js';
 import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
@@ -221,11 +221,12 @@ export function buildReviewPrompt(
   embeddedDiff?: string | null,
   diffUnavailable?: boolean,
   fixDiff: string | null = null,
+  withScopeRule = true,
 ): string {
   if (request.kind === undefined) {
     return buildManualReviewPrompt(request, nonce);
   }
-  return buildKindReviewPrompt(request, nonce, embeddedDiff, diffUnavailable, fixDiff);
+  return buildKindReviewPrompt(request, nonce, embeddedDiff, diffUnavailable, fixDiff, withScopeRule);
 }
 
 /** The prompt a manual review (no kind) receives; byte-for-byte the pre-kind text. */
@@ -273,6 +274,7 @@ function buildKindReviewPrompt(
   embeddedDiff?: string | null,
   diffUnavailable?: boolean,
   fixDiff: string | null = null,
+  withScopeRule = true,
 ): string {
   const plan = requireKindPromptPlan(request.kind);
   const sections: string[] = [
@@ -292,6 +294,10 @@ function buildKindReviewPrompt(
   }
 
   sections.push(plan.brief ? briefInstructions(request, nonce, plan.instructions) : plan.instructions);
+  const scopeRule = withScopeRule ? briefScopeRuleFor(request.kind, request.briefText) : null;
+  if (scopeRule !== null) {
+    sections.push(scopeRule);
+  }
   if (request.kind === 'code-review' && request.reReview !== undefined) {
     sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
   }

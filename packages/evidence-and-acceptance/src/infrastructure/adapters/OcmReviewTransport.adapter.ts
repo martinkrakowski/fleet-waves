@@ -1699,12 +1699,15 @@ export function createOcmReviewTransport(
       }
     }
     let prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff, undefined, fixDiff);
-    // The fix diff and the reserved scope are extra context: they never push a prompt over the cap.
+    // The fix diff, the reserved scope and the left-out-work rule are extra context: they never push a prompt over the cap.
     if (fixDiff !== null && Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
       prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff);
     }
     if (request.reservedScope !== undefined && Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
       prompt = buildReviewPrompt({ ...request, reservedScope: undefined }, nonce, diffOutcome.embeddedDiff);
+    }
+    if (request.kind === 'brief-check' && Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
+      prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff, undefined, null, false);
     }
     // The prompt travels as one argv element; Linux caps a single argument at
     // 131,072 bytes, and a larger prompt makes the spawn report E2BIG as a
