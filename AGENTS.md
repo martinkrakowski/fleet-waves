@@ -106,7 +106,7 @@ runner environment allowlist to smuggle a setting through.
   inspected), or pushed and idle 24 h. Paths must be
   absolute and never `/`, the home directory or the pool root.
 
-- `policy.conductor.ciFixRounds` (installation config, 0 to 2, default 1) — extra fix rounds, independent of the review rounds, for a run whose required CI fails only on allowlisted quality checks (every context complete, every non-success one an exact-name or app-slug quality check); any other failure parks as before. Owner OK 2026-12-16.
+- `policy.conductor.ciFixRounds` (installation config, 0 to 2, default 1) — extra fix rounds, independent of the review rounds, for a run whose required CI fails only on allowlisted quality checks (every context complete, every non-success one an exact-name or app-slug quality check, completed skipped ones ignored); any other failure parks as before. Owner OK 2026-12-16.
 
 - `policy.conductor.slowSuites` (installation config, `local` or `ci`, default `local`) — `ci` opens a conducted run's pull request as soon as its reviews and fast gate pass, and takes `yarn test`, `yarn test:bin` and `yarn test:e2e` from that pull request's `gate` at the exact head instead of running them on the lane host. The head is accepted, and its premerge result posted, only after that `gate` succeeds. On a documents-only change CI skips those suites, and they are recorded as not applicable, never as passed. Work orders of this platform's own repository only; a started run keeps the mode of its first gate. The live conductor refuses to start with `ci` when `FLEET_GATE_PHASES` is not `1` or `FLEET_TRAIN_TITLE_CODE` is `1`.
 
