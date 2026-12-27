@@ -55,6 +55,8 @@ export interface OrchestratorRedactionRule {
   readonly credentialUrl?: boolean;
   /** The match is an authorization header name whose value is consumed by the bounded header scanner. */
   readonly authorizationHeader?: boolean;
+  /** The bounded match scanner that decides which parts of a long run stay readable. */
+  readonly scanner?: 'long-hex' | 'long-opaque-blob';
 }
 
 /** The result of redacting one bounded piece of text. */
@@ -152,6 +154,14 @@ function frozenAuthorizationHeaderRule(name: string): OrchestratorRedactionRule 
   });
 }
 
+function frozenScannerRule(
+  name: string,
+  pattern: RegExp,
+  scanner: 'long-hex' | 'long-opaque-blob',
+): OrchestratorRedactionRule {
+  return Object.freeze({ name, pattern: Object.freeze(pattern), scanner });
+}
+
 /**
  * The complete rule set. Names shared with `scripts/lane-diff-check.sh` keep
  * the same spelling there; `home-path` is the broader rule required for an
@@ -200,6 +210,8 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   ),
   frozenAuthorizationHeaderRule('authorization-header'),
   frozenNamedValueRule('named-value'),
+  frozenScannerRule('long-hex', /[0-9A-Fa-f]{32,}/, 'long-hex'),
+  frozenScannerRule('long-opaque-blob', /[A-Za-z0-9+/_-]{40,}={0,2}/, 'long-opaque-blob'),
 ]);
 
 const INVALID_REDACTION_RESULT: OrchestratorRedactionResult = Object.freeze({
@@ -1138,6 +1150,156 @@ function assignmentStep(rule: OrchestratorRedactionRule, text: string, match: Ru
   return { kind: 'redact', start: header.nameStart, end, next: end, mark };
 }
 
+/** The maximum look-back for a commit label or a known-id prefix. */
+const MAX_RULE_LOOKBACK = 64;
+/** The shortest piece of an opaque run that can hide the rest of the run. */
+const MIN_OPAQUE_PIECE_LENGTH = 20;
+
+/** A commit-id label directly before a forty-digit value, within the look-back bound. */
+const COMMIT_LABEL_PATTERN =
+  /(?:^|[^A-Za-z0-9_])["'`]?(?:merge[ \t]?sha|headrefoid|sha|oid|commit|head|base)["'`]?[ \t]*(?:[:=][ \t]*|[ \t]+)["'`]?$/i;
+
+/** One known id shape kept readable in a long run: prefix, payload alphabet and allowed lengths. */
+interface KnownIdShape {
+  readonly prefix: string;
+  /** The payload alphabet as a character class body. */
+  readonly alphabet: string;
+  /** Inclusive allowed payload lengths. */
+  readonly minLength: number;
+  readonly maxLength: number;
+  /** Lower-case words and digits joined by hyphens, instead of one fixed-length payload. */
+  readonly joined?: boolean;
+  /** The payload is a hexadecimal run, so it can be a long-hex match. */
+  readonly hex?: boolean;
+}
+
+/** The one table of known ids shared by the long-hex and long-opaque-blob rules. */
+const KNOWN_ID_SHAPES: readonly KnownIdShape[] = Object.freeze([
+  Object.freeze({ prefix: 'run-', alphabet: '0-9A-Fa-f', minLength: 64, maxLength: 64, hex: true }),
+  Object.freeze({ prefix: 'run-', alphabet: '0-9A-HJKMNP-TV-Z', minLength: 26, maxLength: 26 }),
+  Object.freeze({ prefix: 'attempt-', alphabet: '0-9A-HJKMNP-TV-Z', minLength: 26, maxLength: 26 }),
+  Object.freeze({ prefix: 'pass-', alphabet: '0-9A-HJKMNP-TV-Z', minLength: 26, maxLength: 26 }),
+  Object.freeze({ prefix: 'wo-', alphabet: 'a-z0-9', minLength: 1, maxLength: MAX_RULE_LOOKBACK, joined: true }),
+]);
+
+/** The global search patterns compiled from the known-id table. */
+const KNOWN_ID_PATTERNS: readonly (readonly [shape: KnownIdShape, pattern: RegExp])[] = KNOWN_ID_SHAPES.map((shape) => {
+  const body =
+    shape.joined === true
+      ? `[${shape.alphabet}]+(?:-[${shape.alphabet}]+)*`
+      : `[${shape.alphabet}]{${shape.minLength},${shape.maxLength}}`;
+  const after = shape.joined === true ? '(?![A-Za-z0-9_-])' : '(?![A-Za-z0-9])';
+  return [shape, new RegExp(`(?<![A-Za-z0-9_-])${shape.prefix}${body}${after}`, 'g')];
+});
+
+/** Whether a labelled forty-digit commit id stands directly before `start`. */
+function hasCommitLabel(text: string, start: number): boolean {
+  return COMMIT_LABEL_PATTERN.test(text.slice(Math.max(0, start - MAX_RULE_LOOKBACK), start));
+}
+
+/** Whether a hex match is the exact payload of a known id in the table. */
+function isKnownHexId(text: string, start: number, length: number): boolean {
+  const before = text.slice(Math.max(0, start - MAX_RULE_LOOKBACK), start);
+  const after = text.charAt(start + length);
+  return KNOWN_ID_SHAPES.some((shape) => {
+    if (shape.hex !== true || shape.minLength !== length || shape.maxLength !== length) {
+      return false;
+    }
+    const beforePrefix = before.charAt(before.length - shape.prefix.length - 1);
+    return (
+      before.endsWith(shape.prefix) &&
+      !/[A-Za-z0-9]/.test(beforePrefix) &&
+      !/[A-Za-z0-9]/.test(after)
+    );
+  });
+}
+
+/** Decides what one long-hex match does, keeping only the two declared exceptions. */
+function longHexStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatch): RuleStep {
+  const length = match.end - match.start;
+  if ((length === 40 && hasCommitLabel(text, match.start)) || isKnownHexId(text, match.start, length)) {
+    return { kind: 'skip', next: match.end };
+  }
+  return redactStep(match.start, match.end, match.end);
+}
+
+/** One known-id span inside an opaque match. */
+interface KnownIdRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+/** Finds the non-overlapping known ids inside one opaque match, in source order. */
+function knownIdRanges(value: string): readonly KnownIdRange[] {
+  const ranges: KnownIdRange[] = [];
+  for (const [shape, pattern] of KNOWN_ID_PATTERNS) {
+    pattern.lastIndex = 0;
+    for (let match = pattern.exec(value); match !== null; match = pattern.exec(value)) {
+      if (match[0].length - shape.prefix.length <= shape.maxLength) {
+        ranges.push({ start: match.index, end: match.index + match[0].length });
+      }
+    }
+  }
+  ranges.sort((a, b) => a.start - b.start);
+  const kept: KnownIdRange[] = [];
+  let cursor = 0;
+  for (const range of ranges) {
+    if (range.start >= cursor) {
+      kept.push(range);
+      cursor = range.end;
+    }
+  }
+  return kept;
+}
+
+/** Whether one piece split at the known ids and at `/` is opaque enough to hide the run. */
+function isOpaquePiece(piece: string): boolean {
+  return (
+    piece.length >= MIN_OPAQUE_PIECE_LENGTH &&
+    /[A-Z]/.test(piece) &&
+    /[a-z]/.test(piece) &&
+    /[0-9]/.test(piece)
+  );
+}
+
+/**
+ * Decides what one long-opaque match does. A labelled forty-digit commit id and
+ * the runs with no opaque piece stay; otherwise every gap between the known ids
+ * is replaced with this rule's marker and the known ids are kept.
+ */
+function longOpaqueStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatch): RuleStep {
+  const value = text.slice(match.start, match.end);
+  if (value.length === 40 && /^[0-9A-Fa-f]{40}$/.test(value) && hasCommitLabel(text, match.start)) {
+    return { kind: 'skip', next: match.end };
+  }
+  const ranges = knownIdRanges(value);
+  const gaps: string[] = [];
+  let cursor = 0;
+  for (const range of ranges) {
+    gaps.push(value.slice(cursor, range.start));
+    cursor = range.end;
+  }
+  gaps.push(value.slice(cursor));
+  if (!gaps.some((gap) => gap.split('/').some(isOpaquePiece))) {
+    return { kind: 'skip', next: match.end };
+  }
+
+  const marker = `[redacted:${rule.name}]`;
+  const parts: string[] = [];
+  let at = 0;
+  for (const range of ranges) {
+    if (range.start > at) {
+      parts.push(marker);
+    }
+    parts.push(value.slice(range.start, range.end));
+    at = range.end;
+  }
+  if (at < value.length) {
+    parts.push(marker);
+  }
+  return redactStep(match.start, match.end, match.end, parts.join(''));
+}
+
 /**
  * Decides what one plain match does. A match that stopped while the
  * credential shape could continue fails the whole text closed.
@@ -1159,6 +1321,12 @@ function ruleStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatc
   }
   if (rule.authorizationHeader === true) {
     return authorizationHeaderStep(text, match);
+  }
+  if (rule.scanner === 'long-hex') {
+    return longHexStep(rule, text, match);
+  }
+  if (rule.scanner === 'long-opaque-blob') {
+    return longOpaqueStep(rule, text, match);
   }
   return plainStep(rule, text, match);
 }
