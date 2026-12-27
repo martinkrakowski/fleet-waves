@@ -25,10 +25,10 @@ export type AttemptActionTone = "ok" | "neutral" | "warn";
 
 /** How long this page waits for the answer of each write; its texts name these seconds. */
 export const WRITE_LIMIT_MS: Readonly<Record<AttemptWriteOp | "acceptance", number>> = Object.freeze({
-  reconcile: 10_000,
-  stop: 10_000,
-  collect: 10_000,
-  acceptance: 5_000,
+  reconcile: 150_000,
+  stop: 150_000,
+  collect: 150_000,
+  acceptance: 150_000,
 });
 
 export type AttemptActionOutcome =
@@ -363,7 +363,11 @@ export function parseActionResponse(
       reason: reason ?? "the API boundary could not reach its store",
     };
   }
-  if (code === "BUSY" || status === 429 || (status === 409 && code === "BUSY")) {
+  if (code === "BUSY" && status === 409) {
+    // Another action holds this attempt, so the server did not start this one.
+    return { status: "refused", reason: busyReason(result) };
+  }
+  if (code === "BUSY" || status === 429) {
     return { status: "error", reason: busyReason(result) };
   }
   if (code === "NOT_IMPLEMENTED" || status === 501) {
@@ -436,7 +440,7 @@ export function actionDisabledReason(
 /**
  * W5b: the acceptance write sender, injectable for tests. The default sends
  * through `postWriteOperation` (the same-origin `/api/write` proxy) with a
- * five-second request timeout — the browser never calls `/v1` directly.
+ * 150-second request timeout — the browser never calls `/v1` directly.
  */
 export type AcceptanceSend = (input: {
   operationId: string;
