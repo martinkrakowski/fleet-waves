@@ -737,9 +737,11 @@ export interface SeatsPolicy {
    */
   readonly restRefusedSeats?: boolean;
   /**
-   * Reserved switch for the seat-health behaviour: `true` declares that seats recorded as unhealthy
-   * should be skipped when selecting a seat; absent or false keeps the default. Seat selection does
-   * not read this field yet; this change only parses and resolves it.
+   * Reserved switch for the separate runtime seat-health key rule: `true` asks a later seat-selection
+   * consumer to skip seats whose runtime health key is unhealthy; absent or false leaves that rule off.
+   *
+   * This is not the `seats[].health` filter: an operator-declared unhealthy seat remains ineligible.
+   * No consumer reads this field yet; this change only parses and resolves it.
    */
   readonly skipUnhealthySeatKeys?: boolean;
 }
