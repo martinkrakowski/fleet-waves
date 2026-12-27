@@ -1656,19 +1656,24 @@ export async function runCli(
         return planHelpExit;
       }
     }
-    // `scorecard --help` needs no runtime. A `--state-dir` that is not an
-    // existing directory is refused before anything is composed or run, so the
-    // scorecard adapter never creates the path and `compare` never reads a
-    // missing directory as an absent scorecard.
-    if (group === 'scorecard') {
-      if (restArgv.length === 2 && isHelpToken(restArgv[1])) {
-        io.stdout(`${groupHelp(group)}\n`);
-        return 0;
-      }
-      if (stateDir !== undefined && !(existsSync(stateDir) && statSync(stateDir).isDirectory())) {
-        io.stderr('--state-dir must name an existing directory\n');
-        return 2;
-      }
+    // A table group's own help request needs no runtime: answer it before
+    // the scorecard state-directory check and before composing a runtime or
+    // loading the installation.
+    if (
+      Object.hasOwn(COMMANDS, group) &&
+      restArgv.length === 2 &&
+      isHelpToken(restArgv[1])
+    ) {
+      io.stdout(`${groupHelp(group)}\n`);
+      return 0;
+    }
+    // A `scorecard` `--state-dir` that is not an existing directory is refused
+    // before anything is composed or run, so the scorecard adapter never
+    // creates the path and `compare` never reads a missing directory as an
+    // absent scorecard.
+    if (group === 'scorecard' && stateDir !== undefined && !(existsSync(stateDir) && statSync(stateDir).isDirectory())) {
+      io.stderr('--state-dir must name an existing directory\n');
+      return 2;
     }
     // A missing or unknown subcommand of a table group is a usage error whatever the installation says.
     const tableCommand = Object.hasOwn(COMMANDS, group)

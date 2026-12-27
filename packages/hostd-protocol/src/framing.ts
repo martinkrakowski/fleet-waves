@@ -1,8 +1,9 @@
-import { Buffer } from 'node:buffer';
 import { types } from 'node:util';
 import { MAX_FRAME_BYTES, type DecodeErrorCode } from './errors.js';
 
 const NEWLINE = 0x0a;
+const INITIAL_CAPACITY = 64;
+const EMPTY: Uint8Array = new Uint8Array(0);
 
 const TYPED_ARRAY_PROTOTYPE: object = Object.getPrototypeOf(Uint8Array.prototype);
 
@@ -63,7 +64,7 @@ export function encodeFrame(frame: unknown): Uint8Array {
  * poisons the decoder permanently.
  */
 export class FrameDecoder {
-  private pending: Uint8Array[] = [];
+  private buffer: Uint8Array = EMPTY;
   private pendingBytes = 0;
   private failed = false;
 
@@ -82,8 +83,7 @@ export class FrameDecoder {
         const newline = view.indexOf(NEWLINE, start);
         const end = newline === -1 ? view.length : newline;
         if (this.pendingBytes + (end - start) > MAX_FRAME_BYTES) return this.fail(frames, 'frame-too-long');
-        this.pending.push(new Uint8Array(view.subarray(start, end)));
-        this.pendingBytes += end - start;
+        this.append(view, start, end);
         if (newline === -1) break;
         const decoded = this.finishLine();
         if (typeof decoded === 'string') return this.fail(frames, decoded);
@@ -98,15 +98,36 @@ export class FrameDecoder {
 
   private fail(frames: readonly Record<string, unknown>[], error: DecodeErrorCode): FrameDecoderResult {
     this.failed = true;
-    this.pending = [];
-    this.pendingBytes = 0;
+    this.release();
     return { frames, error };
   }
 
-  private finishLine(): Record<string, unknown> | DecodeErrorCode {
-    const line = Buffer.concat(this.pending, this.pendingBytes);
-    this.pending = [];
+  private release(): void {
+    this.buffer = EMPTY;
     this.pendingBytes = 0;
+  }
+
+  /** Copy one piece into the single growing buffer, doubling up to the frame limit. */
+  private append(view: Uint8Array, start: number, end: number): void {
+    const length = end - start;
+    if (length === 0) return;
+    const required = this.pendingBytes + length;
+    let buffer = this.buffer;
+    if (required > buffer.length) {
+      let capacity = buffer.length === 0 ? INITIAL_CAPACITY : buffer.length;
+      while (capacity < required) capacity = Math.min(capacity * 2, MAX_FRAME_BYTES);
+      const grown = new Uint8Array(capacity);
+      grown.set(buffer.subarray(0, this.pendingBytes));
+      buffer = grown;
+      this.buffer = grown;
+    }
+    buffer.set(view.subarray(start, end), this.pendingBytes);
+    this.pendingBytes = required;
+  }
+
+  private finishLine(): Record<string, unknown> | DecodeErrorCode {
+    const line = this.buffer.subarray(0, this.pendingBytes);
+    this.release();
     if (line.length === 0) return 'not-an-object';
     let text: string;
     try {

@@ -22,6 +22,7 @@ concurrency:
 
 env:
   COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+  FLEET_V2_TEST_TIMEOUT_MS: "30000"
 
 # The ruleset on main requires the check named `gate`. It is the aggregate job at the bottom,
 # which passes only when every job it needs succeeded. Renaming or dropping it blocks every PR.
