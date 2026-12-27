@@ -15,6 +15,7 @@
 
 import { containsSecretShape, type IsProxy } from '@fleet/shared';
 
+import { CONTROL_CHARACTER } from '../../domain/entities/CoordinationRequest.js';
 import {
   OrchestratorRequest,
   ORCHESTRATOR_REQUEST_CLAIM_LEASE_SECONDS,
@@ -634,6 +635,11 @@ export class ReconcileOrchestratorRequestUseCase implements ReconcileOrchestrato
     const holderCheck = this.holderCheck(record, orchestratorId, expectedRevision, fence, requestId);
     if (!holderCheck.ok) {
       return holderCheck.result;
+    }
+
+    // `complete` refuses such a link id, so it must not reach the journal as a final result first.
+    if (result.linkedId !== null && CONTROL_CHARACTER.test(result.linkedId)) {
+      return refused('invalid-request', requestId);
     }
 
     return this.appendAndApplyResult(record, { orchestratorId, expectedRevision, fence }, result, requestId);

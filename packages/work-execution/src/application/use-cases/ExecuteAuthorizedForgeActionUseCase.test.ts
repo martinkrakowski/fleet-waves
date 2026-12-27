@@ -1707,14 +1707,14 @@ describe("ExecuteAuthorizedForgeActionUseCase", () => {
       });
     });
 
-    it("forwards the PR base branch for push-and-open-pr (CB-D2)", async () => {
+    it.each(["push-and-open-pr", "push-to-pr"] as const)("forwards the PR base branch for %s (CB-D2)", async (kind) => {
       const { useCase, seen } = capturingDeps();
 
       const result = await useCase.executeAuthorizedForgeAction({
         actionId: "act-open",
         attemptId: "att-001",
         workOrderId: "wo-001",
-        kind: "push-and-open-pr",
+        kind,
         expectedHeadSha: HEAD,
         authorizationGrantId: "grant-001",
         branchName: "fleet/run-01JB0000000000000000000000",
@@ -1745,7 +1745,7 @@ describe("ExecuteAuthorizedForgeActionUseCase", () => {
       expect(seen[0]).not.toHaveProperty("baseBranch");
     });
 
-    it("refuses an unparsable base branch for push-and-open-pr before any grant is consumed (CB-D2)", async () => {
+    it.each(["push-and-open-pr", "push-to-pr"] as const)("refuses an unparsable base branch for %s before any grant is consumed (CB-D2)", async (kind) => {
       for (const baseBranch of [
         "release",
         "main ",
@@ -1799,7 +1799,7 @@ describe("ExecuteAuthorizedForgeActionUseCase", () => {
           actionId: "act-1",
           attemptId: "att-001",
           workOrderId: "wo-001",
-          kind: "push-and-open-pr",
+          kind,
           expectedHeadSha: HEAD,
           authorizationGrantId: "grant-001",
           baseBranch,
