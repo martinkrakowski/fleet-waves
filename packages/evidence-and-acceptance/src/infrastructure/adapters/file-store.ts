@@ -803,6 +803,17 @@ export async function keepQuarantineCopy(
   const existingPattern = new RegExp(
     `^${escapeRegExp(basename)}\\.\\d{8}T\\d{6}\\.\\d{3}Z-\\d+\\.${digest}(?:-dup\\d+)?$`,
   );
+  try {
+    const stat = await fs.lstat(quarantineDir);
+    if (!stat.isDirectory()) {
+      throw new Error('quarantine directory is not a real directory');
+    }
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new Error('quarantine directory is not a real directory');
+    }
+    // The directory may not exist yet; write a new copy.
+  }
   let entries: string[] = [];
   try {
     entries = await fsImpl.readdir(quarantineDir);
