@@ -22,8 +22,13 @@ import {
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { ExecutionRunnerPort } from '../ports/out/ExecutionRunnerPort.out-port.js';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
+import {
+  recordAttemptUsageBestEffort,
+  type AttemptUsageRecordingDeps,
+} from './record-attempt-usage.js';
 
-export interface ReconcileAttemptDependencies {
+export interface ReconcileAttemptDependencies
+  extends Omit<AttemptUsageRecordingDeps, 'usageLog'> {
   readonly attemptRepo: AttemptRepositoryPort;
   readonly journal: ExecutionJournalPort;
   readonly runner: ExecutionRunnerPort;
@@ -516,6 +521,16 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       };
       await deps.attemptRepo.saveAttempt(ended);
       await deps.journal.releaseCapacityReservation(attempt.id, nowIso);
+      const { attempt: recorded, gap } = await recordAttemptUsageBestEffort({
+        attempt: ended,
+        nowIso,
+        attemptRepo: deps.attemptRepo,
+        deps: {
+          usage: deps.usage,
+          spendLedger: deps.spendLedger,
+          isProxy: deps.isProxy,
+        },
+      });
       await appendJournalEntry(deps.journal, {
         attemptId: attempt.id,
         workOrderId: attempt.workOrderId,
@@ -524,9 +539,11 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
         recordedAtIso: nowIso,
         status: 'completed',
         sessionId: attempt.sessionId,
-        detail: 'Authoritative completion receipt matched',
+        detail:
+          'Authoritative completion receipt matched' +
+          (gap !== undefined ? `; ${gap}` : ''),
       });
-      return { outcome: 'ended', attempt: ended, receipt };
+      return { outcome: 'ended', attempt: recorded, receipt };
     }
 
     if (status.workerCommand === 'active') {

@@ -1,0 +1,410 @@
+import { types } from 'node:util';
+
+import { describe, expect, it } from 'vitest';
+
+import { CollectAttemptArtifactsUseCase } from '../CollectAttemptArtifactsUseCase.use-case.js';
+import { ReconcileAttemptUseCase } from '../ReconcileAttemptUseCase.use-case.js';
+import type {
+  ActionJournalEntryRecord,
+  AttemptRecord,
+  AttemptUsageRecord,
+  CommandCompletionReceipt,
+} from '../../../domain/execution-records.js';
+import type { LaneUsageLogRow } from '../../../domain/lane-usage-log.js';
+import type { SpendLedgerRow } from '../../../domain/spend-ledger.js';
+import type { AttemptArtifactPort } from '../../ports/out/AttemptArtifactPort.out-port.js';
+import type { AttemptRepositoryPort } from '../../ports/out/AttemptRepositoryPort.out-port.js';
+import type { ExecutionJournalPort } from '../../ports/out/ExecutionJournalPort.out-port.js';
+import type { ExecutionRunnerPort } from '../../ports/out/ExecutionRunnerPort.out-port.js';
+import type { LaneUsageLogAppendResult } from '../../ports/out/LaneUsageLogPort.out-port.js';
+import type { SpendLedgerAppendResult } from '../../ports/out/SpendLedgerPort.out-port.js';
+import type { UsagePort } from '../../ports/out/UsagePort.out-port.js';
+
+const NOW_ISO = '2026-12-27T10:00:00.000Z';
+const ATTEMPT_ID = 'attempt-1';
+const SESSION_ID = 'session-1';
+
+function attempt(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
+  return {
+    id: ATTEMPT_ID,
+    workOrderId: 'wo-1',
+    kind: 'initial',
+    fixNumber: 0,
+    priorAttemptId: null,
+    worktreePath: '/lanes/run-1/attempt-1',
+    baseCommit: 'abc123',
+    state: 'running',
+    revision: 1,
+    outcome: null,
+    briefDigest: 'digest-1',
+    briefPackagePath: '.lane/brief.md',
+    sessionId: SESSION_ID,
+    completionReceipt: null,
+    artifacts: null,
+    runner: {
+      kind: 'opencode',
+      remotePort: 4097,
+      host: null,
+      hostName: null,
+      agent: null,
+      model: null,
+      variant: null,
+    },
+    createdAtIso: '2026-12-27T08:00:00.000Z',
+    updatedAtIso: '2026-12-27T08:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function meteredUsage(
+  overrides: Partial<AttemptUsageRecord> = {},
+): AttemptUsageRecord {
+  return {
+    source: 'opencode-db',
+    readAtIso: NOW_ISO,
+    sessionId: SESSION_ID,
+    steps: 12,
+    wallSeconds: 120,
+    runnerMinutes: 2,
+    tokensInput: 500,
+    tokensOutput: 100,
+    tokensReasoning: 25,
+    tokensCacheRead: 50,
+    tokensCacheWrite: 5,
+    costUsd: 0.02,
+    model: 'openai/gpt-6-luna',
+    agent: 'implementer',
+    reason: null,
+    ...overrides,
+  };
+}
+
+function completionReceipt(): CommandCompletionReceipt {
+  return {
+    attemptId: ATTEMPT_ID,
+    sessionId: SESSION_ID,
+    endedAtIso: NOW_ISO,
+    authoritative: true,
+    exitStatus: 0,
+    stoppedByRequest: false,
+  };
+}
+
+class UsageLogFake {
+  readonly rows: LaneUsageLogRow[] = [];
+
+  async append(row: LaneUsageLogRow): Promise<LaneUsageLogAppendResult> {
+    if (this.rows.some((stored) => stored.attemptId === row.attemptId)) {
+      return { outcome: 'duplicate' };
+    }
+    this.rows.push(row);
+    return { outcome: 'appended' };
+  }
+}
+
+class SpendLedgerFake {
+  readonly rows: SpendLedgerRow[] = [];
+
+  constructor(private readonly mode: 'append' | 'refuse' = 'append') {}
+
+  async append(row: SpendLedgerRow): Promise<SpendLedgerAppendResult> {
+    if (this.mode === 'refuse') {
+      return { outcome: 'refused', reason: 'store-unreadable' };
+    }
+    if (this.rows.some((stored) => stored.attemptId === row.attemptId)) {
+      return { outcome: 'duplicate' };
+    }
+    this.rows.push(row);
+    return { outcome: 'appended' };
+  }
+}
+
+function attemptRepo(
+  seed: AttemptRecord,
+): AttemptRepositoryPort & { attempts: Map<string, AttemptRecord> } {
+  const attempts = new Map([[seed.id, seed]]);
+  return {
+    attempts,
+    async saveAttempt(record) {
+      attempts.set(record.id, record);
+    },
+    async findAttemptById(attemptId) {
+      return attempts.get(attemptId) ?? null;
+    },
+    async listAttemptsByWorkOrder(workOrderId) {
+      return [...attempts.values()].filter(
+        (record) => record.workOrderId === workOrderId,
+      );
+    },
+    async listAllAttempts() {
+      return [...attempts.values()];
+    },
+  };
+}
+
+function actionJournal(): ExecutionJournalPort & {
+  entries: ActionJournalEntryRecord[];
+  releaseCount: number;
+} {
+  const entries: ActionJournalEntryRecord[] = [];
+  const journal = {
+    entries,
+    releaseCount: 0,
+    async listJournalEntriesForAttempt() {
+      return entries;
+    },
+    async appendJournalEntry(entry: ActionJournalEntryRecord) {
+      entries.push(entry);
+    },
+    async releaseCapacityReservation() {
+      journal.releaseCount += 1;
+      return true;
+    },
+  };
+  return journal as unknown as ExecutionJournalPort & {
+    entries: ActionJournalEntryRecord[];
+    releaseCount: number;
+  };
+}
+
+function endingRunner(): ExecutionRunnerPort {
+  return {
+    async inspectSession() {
+      return {
+        runnerReachable: 'reachable',
+        workspacePreparation: 'prepared',
+        workerCommand: 'ended',
+        completionReceipt: completionReceipt(),
+        artifactsCollected: false,
+      };
+    },
+  } as unknown as ExecutionRunnerPort;
+}
+
+function measuringUsage(): UsagePort {
+  return {
+    async readUsage() {
+      return { outcome: 'read', usage: meteredUsage() };
+    },
+  };
+}
+
+function throwingUsage(): UsagePort {
+  return {
+    async readUsage() {
+      throw new Error('usage read failed');
+    },
+  };
+}
+
+function collectingArtifactPort(): AttemptArtifactPort {
+  return {
+    async collectCompletedAttemptArtifacts() {
+      return {
+        outcome: 'collected',
+        artifacts: {
+          headCommit: 'head-1',
+          commitsSinceBase: ['commit-1'],
+          collectedArtifactPaths: [],
+          notes: 'present',
+        },
+      };
+    },
+  } as unknown as AttemptArtifactPort;
+}
+
+function collectionRequest() {
+  return {
+    attemptId: ATTEMPT_ID,
+    workOrderId: 'wo-1',
+    expectedArtifacts: [],
+    completionReceipt: completionReceipt(),
+  };
+}
+
+describe('reconcile attempt usage', () => {
+  it('records usage when an attempt ends', async () => {
+    const repo = attemptRepo(attempt());
+    const journal = actionJournal();
+    const spendLedger = new SpendLedgerFake();
+
+    const result = await new ReconcileAttemptUseCase({
+      attemptRepo: repo,
+      journal,
+      runner: endingRunner(),
+      usage: measuringUsage(),
+      spendLedger,
+      isProxy: types.isProxy,
+    }).reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW_ISO });
+
+    expect(result.outcome).toBe('ended');
+    if (result.outcome !== 'ended') {
+      throw new Error('expected an ended attempt');
+    }
+    expect(result.attempt.usage).toEqual(meteredUsage());
+    expect(repo.attempts.get(ATTEMPT_ID)?.usage).toEqual(meteredUsage());
+    expect(spendLedger.rows).toHaveLength(1);
+    expect(spendLedger.rows[0]).toMatchObject({
+      attemptId: ATTEMPT_ID,
+      costUsd: 0.02,
+      tokensInput: 500,
+    });
+    expect(journal.entries.at(-1)?.detail).toBe(
+      'Authoritative completion receipt matched',
+    );
+  });
+
+  it('a failed usage read keeps the ended outcome', async () => {
+    const repo = attemptRepo(attempt());
+    const spendLedger = new SpendLedgerFake();
+
+    const result = await new ReconcileAttemptUseCase({
+      attemptRepo: repo,
+      journal: actionJournal(),
+      runner: endingRunner(),
+      usage: throwingUsage(),
+      spendLedger,
+      isProxy: types.isProxy,
+    }).reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW_ISO });
+
+    expect(result.outcome).toBe('ended');
+    if (result.outcome !== 'ended') {
+      throw new Error('expected an ended attempt');
+    }
+    expect(result.attempt.usage).toMatchObject({
+      source: 'unavailable',
+      costUsd: null,
+      reason: 'usage read failed',
+    });
+    expect(spendLedger.rows).toHaveLength(0);
+  });
+
+  it('a failed usage save keeps the ended outcome and names the gap', async () => {
+    const base = attemptRepo(attempt());
+    const repo = {
+      ...base,
+      async saveAttempt(record: AttemptRecord) {
+        if (record.usage !== undefined && record.usage !== null) {
+          throw new Error('save failed');
+        }
+        await base.saveAttempt(record);
+      },
+    };
+    const journal = actionJournal();
+
+    const result = await new ReconcileAttemptUseCase({
+      attemptRepo: repo,
+      journal,
+      runner: endingRunner(),
+      usage: measuringUsage(),
+      spendLedger: new SpendLedgerFake(),
+      isProxy: types.isProxy,
+    }).reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW_ISO });
+
+    expect(result.outcome).toBe('ended');
+    if (result.outcome !== 'ended') {
+      throw new Error('expected an ended attempt');
+    }
+    expect(result.attempt.usage).toBeUndefined();
+    expect(repo.attempts.get(ATTEMPT_ID)?.usage).toBeUndefined();
+    expect(journal.entries.at(-1)?.detail).toBe(
+      'Authoritative completion receipt matched; usage not saved on the attempt record',
+    );
+  });
+
+  it('names a spend ledger gap in the journal', async () => {
+    const journal = actionJournal();
+
+    const result = await new ReconcileAttemptUseCase({
+      attemptRepo: attemptRepo(attempt()),
+      journal,
+      runner: endingRunner(),
+      usage: measuringUsage(),
+      spendLedger: new SpendLedgerFake('refuse'),
+      isProxy: types.isProxy,
+    }).reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW_ISO });
+
+    expect(result.outcome).toBe('ended');
+    expect(journal.entries.at(-1)?.detail).toBe(
+      'Authoritative completion receipt matched; spend ledger gap: append refused: store-unreadable',
+    );
+  });
+
+  it('a later collection adds no second spend row', async () => {
+    const repo = attemptRepo(attempt());
+    const spendLedger = new SpendLedgerFake();
+    const deps = {
+      attemptRepo: repo,
+      journal: actionJournal(),
+      runner: endingRunner(),
+      usage: measuringUsage(),
+      usageLog: new UsageLogFake(),
+      spendLedger,
+      isProxy: types.isProxy,
+    };
+
+    await new ReconcileAttemptUseCase(deps).reconcileAttempt({
+      attemptId: ATTEMPT_ID,
+      nowIso: NOW_ISO,
+    });
+    const collected = await new CollectAttemptArtifactsUseCase({
+      ...deps,
+      artifactPort: collectingArtifactPort(),
+    }).collectAttemptArtifacts(collectionRequest());
+
+    expect(collected.outcome).toBe('collected');
+    expect(spendLedger.rows).toHaveLength(1);
+  });
+
+  it('a later collection still writes the usage row with its outcome', async () => {
+    const usageLog = new UsageLogFake();
+    const deps = {
+      attemptRepo: attemptRepo(attempt()),
+      journal: actionJournal(),
+      runner: endingRunner(),
+      usage: measuringUsage(),
+      usageLog,
+      spendLedger: new SpendLedgerFake(),
+      isProxy: types.isProxy,
+    };
+
+    await new ReconcileAttemptUseCase(deps).reconcileAttempt({
+      attemptId: ATTEMPT_ID,
+      nowIso: NOW_ISO,
+    });
+    expect(usageLog.rows).toHaveLength(0);
+
+    const collected = await new CollectAttemptArtifactsUseCase({
+      ...deps,
+      artifactPort: collectingArtifactPort(),
+    }).collectAttemptArtifacts(collectionRequest());
+
+    expect(collected.outcome).toBe('collected');
+    expect(usageLog.rows).toHaveLength(1);
+    expect(usageLog.rows[0]).toMatchObject({
+      attemptId: ATTEMPT_ID,
+      outcome: 'done',
+    });
+  });
+
+  it('reconcile without usage ports behaves as before', async () => {
+    const repo = attemptRepo(attempt());
+    const journal = actionJournal();
+
+    const result = await new ReconcileAttemptUseCase({
+      attemptRepo: repo,
+      journal,
+      runner: endingRunner(),
+    }).reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW_ISO });
+
+    expect(result.outcome).toBe('ended');
+    if (result.outcome !== 'ended') {
+      throw new Error('expected an ended attempt');
+    }
+    expect(result.attempt.usage).toBeUndefined();
+    expect(journal.releaseCount).toBe(1);
+    expect(journal.entries.at(-1)?.detail).toBe(
+      'Authoritative completion receipt matched',
+    );
+  });
+});
