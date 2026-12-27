@@ -116,6 +116,11 @@ export interface ReviewReceiptSummary {
   readonly findings: readonly ReviewRequestFinding[];
   /** Fixed cause code when `verdict === 'unknown'`; absent otherwise. */
   readonly unknownReason?: ReviewUnknownReason;
+  /**
+   * Only on a receipt read back from the store: every blocking finding is resolved out-of-scope there. The verdict
+   * and the findings stay the reviewer's; `decideStoredReviewOutcome` says what this means for a run.
+   */
+  readonly clearedByScope?: true;
 }
 
 export const REVIEW_REQUEST_REFUSALS = [

@@ -64,7 +64,7 @@ describe('WorkspaceAdapter and AttemptArtifactAdapter are executor-only', () => 
     const executor = {
       run: async (argv: readonly string[]) => {
         calls.push({ argv });
-        return { exitCode: 0, signal: null, stdout: 'commit1234567\n', stderr: '' };
+        return { exitCode: 0, signal: null, stdout: argv.includes('ls-files') ? '' : 'commit1234567\n', stderr: '' };
       },
     };
     const adapter = new WorkspaceAdapter({ executor });

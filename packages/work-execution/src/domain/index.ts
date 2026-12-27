@@ -204,6 +204,7 @@ export * from "./start-incomplete-fact.js";
 export * from "./state-compaction.js";
 export * from "./status-projection.js";
 export * from "./stopped-attempt.js";
+export * from "./stored-review-outcome.js";
 export * from "./stranded-remedy.js";
 export * from "./test-change-signals.js";
 export * from "./train-health-announcements.js";
