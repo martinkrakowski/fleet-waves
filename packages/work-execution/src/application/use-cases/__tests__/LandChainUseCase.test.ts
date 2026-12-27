@@ -114,12 +114,12 @@ function attemptRecord(overrides: Record<string, unknown> = {}): Record<string, 
   };
 }
 
-function preMergeReceipt(result = 'pass') {
+function preMergeReceipt(result = 'pass', counts: { blocker?: unknown; major?: unknown; minor?: unknown; nit?: unknown } = {}) {
   return {
     receiptId: hashInput(`receipt:${result}`),
     kind: 'pre-merge',
     result,
-    findings: { blocker: 0, major: 0, minor: 0, nit: 0 },
+    findings: { blocker: 0, major: 0, minor: 0, nit: 0, ...counts },
     completedAtIso: NOW,
   };
 }
@@ -241,7 +241,7 @@ interface Overrides {
   /** What reading a head-lookup candidate other than the link PR answers. */
   candidatePullRequest?: 'not-found' | 'unavailable';
   integrationPullRequest?: Record<string, unknown>;
-  reviewReceipt?: 'not-found' | { candidateHeadSha?: string; kind?: string; verdict?: string };
+  reviewReceipt?: 'not-found' | { candidateHeadSha?: string; kind?: string; verdict?: string; findings?: unknown };
   linkReceipts?: 'none' | 'unavailable' | ((attemptId: string, headSha: string) => unknown);
   containsCommit?: { outcome: 'answered'; contains: boolean } | { outcome: 'unavailable'; reason: string };
   unfinishedBatch?: 'none' | 'targets' | 'unreadable' | 'missing-method';
@@ -403,7 +403,7 @@ function makeWorld(overrides: Overrides = {}): World {
             reviewerModel: 'm',
             candidateHeadSha: reviewReceipt.candidateHeadSha ?? TIP,
             verdict: reviewReceipt.verdict ?? 'passed',
-            findings: [],
+            findings: 'findings' in reviewReceipt ? reviewReceipt.findings : [],
           },
         };
       },
@@ -489,6 +489,11 @@ const LAND_KEY = `chain-land/${CHAIN}@${TIP.slice(0, 12)}`;
 const LINK_HEAD = 'c'.repeat(40);
 type StoredMark = { revision: number; mark: { headSha: string; pullRequestNumber: number; key: string; state: 'landing' | 'withdrawn' } };
 const keyAt = (sha: string): string => `chain-land/${CHAIN}@${sha.slice(0, 12)}`;
+
+/** One finding of a stored review, at the given severity. */
+function finding(severity: string) {
+  return { findingId: `finding-${severity}`, severity, summary: 'A finding.', filePath: null, line: null };
+}
 
 /** A world of `total` listed lane runs of which the first `matching` belong to the chain, each a settled link. */
 function manyLinkWorld(matching: number, total: number): World {
@@ -791,6 +796,47 @@ describe('LandChainUseCase read phase', () => {
     expect(result).toEqual({ outcome: 'refused', reason: 'verdict-failed' });
   });
 
+  it('a chain review with a major refuses verdict-failed, whatever its verdict word', async () => {
+    for (const severity of ['major', 'blocker']) {
+      for (const verdict of ['passed', 'failed']) {
+        const { result, world } = await run(
+          {},
+          { reviewReceipt: { verdict, findings: [finding('minor'), finding(severity)] }, laneRuns: [laneRun({ tier: 2 })] },
+        );
+        expect(result, `${verdict} with a ${severity}`).toEqual({ outcome: 'refused', reason: 'verdict-failed' });
+        expect(world.landing.calls.openOrAdopt).toBe(0);
+        expect(world.calls.enqueueMergeEntry).toBe(0);
+      }
+    }
+  });
+
+  it('a failed chain review with minors only is still refused', async () => {
+    const { result, world } = await run(
+      {},
+      { reviewReceipt: { verdict: 'failed', findings: [finding('minor')] }, laneRuns: [laneRun({ tier: 2 })] },
+    );
+    expect(result).toEqual({ outcome: 'refused', reason: 'verdict-failed' });
+    expect(world.calls.enqueueMergeEntry).toBe(0);
+  });
+
+  it('a passed chain review with minors only still lands', async () => {
+    const { result, world } = await run(
+      {},
+      { reviewReceipt: { verdict: 'passed', findings: [finding('minor'), finding('nit')] }, laneRuns: [laneRun({ tier: 2 })] },
+    );
+    expect(result).toMatchObject({ outcome: 'landed' });
+    expect(world.calls.enqueueMergeEntry).toBe(1);
+  });
+
+  it('a passed chain review whose findings are missing or malformed is verdict-unknown and does not open', async () => {
+    for (const findings of [undefined, null, 'none', [null], new Array(1), [finding('critical')], [{ summary: 'No severity.' }]]) {
+      const { result, world } = await run({}, { reviewReceipt: { verdict: 'passed', findings }, laneRuns: [laneRun({ tier: 2 })] });
+      expect(result, JSON.stringify(findings)).toEqual({ outcome: 'unknown', reason: 'verdict-unknown' });
+      expect(world.landing.calls.openOrAdopt).toBe(0);
+      expect(world.calls.enqueueMergeEntry).toBe(0);
+    }
+  });
+
   it('a chain verdict that is unknown, malformed or missing is verdict-unknown and does not open', async () => {
     for (const verdict of ['unknown', 'garbage', 'maybe-passed', 'PASSED', '']) {
       const { result, world } = await run({}, { reviewReceipt: { verdict }, laneRuns: [laneRun({ tier: 2 })] });
@@ -852,6 +898,32 @@ describe('LandChainUseCase read phase', () => {
     });
     const result = await new LandChainUseCase(world.deps).execute({ ...BASE_COMMAND });
     expect(result).toEqual({ outcome: 'refused', reason: 'link-receipt-failed' });
+  });
+
+  it('a link review with a major refuses link-receipt-failed, whatever its result', async () => {
+    for (const counts of [{ major: 1 }, { blocker: 1 }]) {
+      for (const word of ['pass', 'fail']) {
+        const world = makeWorld({
+          linkReceipts: () => ({ outcome: 'found', verification: [], review: [preMergeReceipt(word, counts)] }),
+        });
+        const result = await new LandChainUseCase(world.deps).execute({ ...BASE_COMMAND });
+        expect(result, `${word} with ${JSON.stringify(counts)}`).toEqual({ outcome: 'refused', reason: 'link-receipt-failed' });
+        expect(world.landing.calls.openOrAdopt).toBe(0);
+        expect(world.calls.enqueueMergeEntry).toBe(0);
+      }
+    }
+  });
+
+  it('a passed link review whose counts are missing or malformed is verdict-unknown and does not open', async () => {
+    for (const counts of [{ major: undefined }, { blocker: null }, { major: '1' }, { blocker: -1 }, { major: Number.NaN }]) {
+      const world = makeWorld({
+        linkReceipts: () => ({ outcome: 'found', verification: [], review: [preMergeReceipt('pass', counts)] }),
+      });
+      const result = await new LandChainUseCase(world.deps).execute({ ...BASE_COMMAND });
+      expect(result).toEqual({ outcome: 'unknown', reason: 'verdict-unknown' });
+      expect(world.landing.calls.openOrAdopt).toBe(0);
+      expect(world.calls.enqueueMergeEntry).toBe(0);
+    }
   });
 
   it('an unavailable link receipt read is store-unavailable', async () => {
@@ -1570,6 +1642,34 @@ describe('LandChainUseCase apply', () => {
     expect(world.calls.enqueueMergeEntry).toBe(0);
     const mark = world.landing.marks.get(`${OWNER}/${REPO}#${CHAIN}`);
     expect(mark?.mark.state).toBe('withdrawn');
+  });
+
+  it('a major that appears in a passed review after the landing mark withdraws the mark and is not enqueued', async () => {
+    for (const late of ['chain', 'link']) {
+      let chainReads = 0;
+      let linkReads = 0;
+      const world = makeWorld({
+        laneRuns: [laneRun({ tier: 2 })],
+        linkReceipts: () => {
+          linkReads += 1;
+          const counts = late === 'link' && linkReads > 1 ? { major: 1 } : {};
+          return { outcome: 'found', verification: [], review: [preMergeReceipt('pass', counts)] };
+        },
+      });
+      const readChainReceipt = world.deps.reviews.findReviewReceipt.bind(world.deps.reviews);
+      world.deps.reviews.findReviewReceipt = async (request) => {
+        chainReads += 1;
+        const found = await readChainReceipt(request);
+        return late === 'chain' && chainReads > 1 && found.outcome === 'found'
+          ? { ...found, receipt: { ...found.receipt, findings: [finding('major') as never] } }
+          : found;
+      };
+      const result = await new LandChainUseCase(world.deps).execute({ ...BASE_COMMAND });
+      expect(result, late).toEqual({ outcome: 'refused', reason: late === 'chain' ? 'verdict-failed' : 'link-receipt-failed' });
+      expect(world.calls.openOrAdopt).toBe(1);
+      expect(world.calls.enqueueMergeEntry).toBe(0);
+      expect(world.landing.marks.get(MARK_ID)?.mark.state).toBe('withdrawn');
+    }
   });
 
   it('a withdrawn mark for another head does not conflict: the chain lands and the stored mark becomes this run\'s', async () => {
