@@ -2,9 +2,9 @@
  * Drives one fixed test order through a build under test: the build's own command line starts the order, the build's
  * own API says what happened, and every fact that cannot be read is a missing fact and never a good one. The child
  * gets only the named variables; no value of them is read, printed or stored. The output of a child is kept within
- * its limit while it streams, and every child is ended with its whole process group. The API of the build is always
- * closed again. The run folder is removed after a pass and kept otherwise, for someone to read; the fix session a pass
- * may have started belongs to the next unit.
+ * its limit while it streams, and every child is ended with its whole process group. Before the answer, and also when
+ * a signal ends the canary, every run in its own state folder is stopped and the API of the build is closed. The run
+ * folder is removed after a pass and kept otherwise, for someone to read. The worktree of the run always stays.
  */
 
 import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -43,7 +43,13 @@ const CHILD_LIMIT_MS = 120_000;
 const PASS_LIMIT_MS = 300_000;
 /** The wait for the end of a child after it was told to end. */
 const END_LIMIT_MS = 10_000;
-/** The wait between two passes. */
+/** The limit of the whole stop at the end. It is longer than the five minutes for which a killed pass holds its lease. */
+const STOP_LIMIT_MS = 480_000;
+/** The signals that end the canary, with its exit codes. */
+const SIGNAL_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const;
+/** One pass of the build over the one run of the test. */
+const PASS_ARGS = ['conductor', 'run', '--live', '--once', '--max-active-runs', '1'] as const;
+/** The wait between two passes, and between two tries of the stop. */
 const POLL_MS = 10_000;
 /** The variables of the operator that the child gets; every other one stays out of it. */
 const CHILD_VARIABLES = [
@@ -146,6 +152,8 @@ export interface CanaryRunResult {
   readonly laneCostUsd: number | null;
   /** The folder of this run, kept for someone to read; `null` when it is gone after a pass or was never made. */
   readonly runFolder: string | null;
+  /** What the canary started and did not see end: `run:<id>`, `runs-unknown` when the runs cannot be read, `api`. */
+  readonly leftBehind: readonly string[];
   /** The folders of earlier runs in the work folder. They are reported and never removed. */
   readonly leftovers: readonly string[];
 }
@@ -167,6 +175,22 @@ const START_OUTPUT_CODEC = createCodec('fleet.release-canary.start-output', STAR
   isProxy: types.isProxy,
 });
 
+const RUNS_OUTPUT_SCHEMA = {
+  kind: 'open-object',
+  fields: {
+    outcome: { kind: 'string', maxLength: 64 },
+    runs: {
+      optional: {
+        kind: 'array',
+        maxItems: 100,
+        items: { kind: 'open-object', fields: { runId: { kind: 'string', maxLength: 128, pattern: 'run-[0-9A-Z]+' } } },
+      },
+    },
+  },
+} as const satisfies RootCodecSchema;
+
+const RUNS_OUTPUT_CODEC = createCodec('fleet.release-canary.runs-output', RUNS_OUTPUT_SCHEMA, { isProxy: types.isProxy });
+
 /** The answer of a start, as the schema of the boundary knows it. */
 type StartOutput = Validated<InferSchema<typeof START_OUTPUT_SCHEMA>>;
 
@@ -180,11 +204,15 @@ function lastLine(text: string): string | null {
   return null;
 }
 
+interface OutputCodec<T> {
+  readonly decode: (value: unknown) => { readonly ok: true; readonly value: T } | { readonly ok: false };
+}
+
 /**
  * The answer of the child, decoded once through the schema of the boundary. Everything that is not the expected
  * answer is `null`: a missing fact that the caller reads as a missing fact. Nothing here throws.
  */
-function readStartOutput(text: string | null): StartOutput | null {
+function readOutput<T>(text: string | null, codec: OutputCodec<T>): T | null {
   const line = text === null ? null : lastLine(text);
   if (line === null) return null;
   let parsed: unknown;
@@ -194,7 +222,7 @@ function readStartOutput(text: string | null): StartOutput | null {
     return null;
   }
   // The codec bounds the depth and refuses a reserved key of its own fields; the walk also covers the ignored ones.
-  const decoded = START_OUTPUT_CODEC.decode(parsed);
+  const decoded = codec.decode(parsed);
   return decoded.ok && !hasReservedKey(parsed) ? decoded.value : null;
 }
 
@@ -442,6 +470,21 @@ async function callChild(deps: CanaryRunDeps, command: CanaryChildCommand, limit
   return { exitCode: end.exitCode, text: output.text() };
 }
 
+/** The starter of the steps of the run: once `signal` aborts, their children are ended and no other one starts. */
+function untilAborted(deps: CanaryRunDeps, signal: AbortSignal): CanaryRunDeps {
+  const live = new Set<CanaryChildHandle>();
+  signal.addEventListener('abort', () => live.forEach((handle) => endGroup(deps, handle.pid)), { once: true });
+  const start = (spec: CanaryChildSpec): CanaryChildHandle => {
+    if (signal.aborted) return { pid: undefined, done: Promise.resolve({ exitCode: null, signal: null }) };
+    const handle = deps.start(spec);
+    const forget = (): void => void live.delete(handle);
+    live.add(handle);
+    handle.done.then(forget, forget);
+    return handle;
+  };
+  return { ...deps, start };
+}
+
 function cliEntry(build: string): string {
   return join(build, 'apps', 'cli', 'dist', 'bin.js');
 }
@@ -489,6 +532,7 @@ function partsWithout(api: CanaryFacts['api']): RunParts {
     reviews: [],
     timedOut: false,
     passBroken: false,
+    leftRunning: false,
     laneSessionActive: null,
   };
 }
@@ -587,7 +631,7 @@ async function drive(
   prepared: Prepared,
   ids: { readonly runId: string; readonly attemptId: string },
 ): Promise<DrivenFacts & Pick<RunParts, 'timedOut' | 'passBroken'>> {
-  const pass = cliSpec(prepared, ['conductor', 'run', '--live', '--once', '--max-active-runs', '1']);
+  const pass = cliSpec(prepared, PASS_ARGS);
   const deadlineAt = deps.clock.now() + prepared.config.timeLimitSeconds * 1000;
   for (;;) {
     const passBroken = (await callChild(deps, pass, PASS_LIMIT_MS)).exitCode !== 0;
@@ -600,6 +644,50 @@ async function drive(
       return { ...(await readFacts(api, ids.runId, ids.attemptId)), timedOut: true, passBroken };
     }
   }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The end of what the run started
+
+/** One call of the command line, within its own limit and the one of the whole stop. */
+type StopCall = (args: readonly string[], limitMs: number) => Promise<ChildAnswer>;
+
+/** The runs in the state folder of the canary that have not ended; `null` when that cannot be read. */
+async function readLiveRuns(call: StopCall): Promise<readonly string[] | null> {
+  const { exitCode, text } = await call(['conductor', 'status', '--live'], CHILD_LIMIT_MS);
+  const output = exitCode === 0 ? readOutput(text, RUNS_OUTPUT_CODEC) : null;
+  return output?.outcome === 'listed' ? (output.runs?.map((run) => run.runId) ?? null) : null;
+}
+
+/** Orders the stop of every run and lets one pass carry it out. Without all the orders a pass would drive a run on. */
+async function stopRuns(call: StopCall, runs: readonly string[]): Promise<void> {
+  for (const runId of runs) {
+    if ((await call(['conductor', 'stop', runId, '--force'], CHILD_LIMIT_MS)).exitCode !== 0) return;
+  }
+  await call(PASS_ARGS, PASS_LIMIT_MS);
+}
+
+/**
+ * Stops every run in the state folder of the canary and gives those that are not seen to have ended. A run whose fix
+ * session was started by the last pass is one of them, and so is one whose start broke before it said its id.
+ */
+async function endRuns(deps: CanaryRunDeps, prepared: Prepared): Promise<readonly string[]> {
+  // Without a written request no start was tried.
+  if (!isFile(prepared.requestPath)) return [];
+  const { clock } = deps;
+  const endsAt = clock.now() + STOP_LIMIT_MS;
+  const call: StopCall = (args, limitMs) =>
+    callChild(deps, cliSpec(prepared, args), Math.max(1, Math.min(limitMs, endsAt - clock.now())));
+  let known: readonly string[] | null = null;
+  for (let tries = 0; clock.now() < endsAt; tries += 1) {
+    // The first look after a stop needs no wait; a stop that is refused or not confirmed does.
+    if (tries > 1) await clock.wait(POLL_MS);
+    const runs = await readLiveRuns(call);
+    if (runs?.length === 0) return [];
+    known = runs ?? known;
+    if (runs !== null) await stopRuns(call, runs);
+  }
+  return known?.map((runId) => `run:${runId}`) ?? ['runs-unknown'];
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -647,7 +735,7 @@ async function register(api: CanaryApi, prepared: Prepared, requests: CanaryRequ
 async function startOrder(deps: CanaryRunDeps, prepared: Prepared): Promise<StartAnswer> {
   const args = ['conductor', 'start', '--brief-request', prepared.requestPath, '--tier', '1'];
   const { exitCode, text } = await callChild(deps, cliSpec(prepared, args), CHILD_LIMIT_MS);
-  const answer = startAnswer(readStartOutput(text));
+  const answer = startAnswer(readOutput(text, START_OUTPUT_CODEC));
   const isBroken = answer.fact?.outcome === 'started' && exitCode !== 0;
   return isBroken ? { fact: null, ids: null } : answer;
 }
@@ -672,42 +760,82 @@ async function carryOut({ deps }: CanaryRunInput, prepared: Prepared, api: Canar
   return { parts: { ...parts, ...driven, timedOut, passBroken }, laneCostUsd: costUsd };
 }
 
-/** Opens the API of the build, carries the order out and closes the API; `isClosed` is false when a part of it is left. */
-async function runInFolder(input: CanaryRunInput, prepared: Prepared): Promise<Outcome & { readonly isClosed: boolean }> {
-  const { build, runFolder, installationFile, env, ghDir, tmpDir } = prepared;
-  if (!isFile(cliEntry(build))) return { ...withoutCost(partsWithout('build-incomplete')), isClosed: true };
-  mkdirSync(tmpDir, { mode: 0o700 });
-  const opened = await input.deps.openApi({ build, runDir: runFolder, installationFile, baseEnv: env });
-  if (!opened.ok) return { ...withoutCost(partsWithout(opened.reason)), isClosed: opened.cleanup === 'done' };
-  let isClosed = false;
-  let outcome: Outcome;
-  try {
-    mkdirSync(ghDir, { recursive: true, mode: 0o700 });
-    outcome = await carryOut(input, prepared, opened.api);
-  } finally {
-    isClosed = (await opened.api.close()) === 'done';
-  }
-  return { ...outcome, isClosed };
+/** Settles when the signal has come. */
+function abortOf(signal: AbortSignal): Promise<void> {
+  return new Promise((resolveAbort) => {
+    if (signal.aborted) resolveAbort();
+    else signal.addEventListener('abort', () => resolveAbort(), { once: true });
+  });
 }
 
-/**
- * Runs the fixed test order through the build under test and says what it saw. A guard that refuses answers `unable`
- * with its reason and starts no child; a build without a command line answers `fail` with `build-incomplete`.
- */
-export async function runReleaseCanary(input: CanaryRunInput): Promise<CanaryRunResult> {
+/** Opens the API of the build, carries the order out, closes the API and stops the runs, in this order. */
+async function runInFolder(
+  input: CanaryRunInput,
+  prepared: Prepared,
+  signal: AbortSignal,
+): Promise<Outcome & { readonly leftBehind: readonly string[] }> {
+  const { deps } = input;
+  const { build, runFolder, installationFile, env, ghDir, tmpDir } = prepared;
+  if (!isFile(cliEntry(build))) return { ...withoutCost(partsWithout('build-incomplete')), leftBehind: [] };
+  mkdirSync(tmpDir, { mode: 0o700 });
+  const opened = await deps.openApi({ build, runDir: runFolder, installationFile, baseEnv: env });
+  if (!opened.ok) {
+    return { ...withoutCost(partsWithout(opened.reason)), leftBehind: opened.cleanup === 'done' ? [] : ['api'] };
+  }
+  const leftBehind: string[] = [];
+  let outcome: Outcome = withoutCost(partsWithout('ready'));
+  try {
+    mkdirSync(ghDir, { recursive: true, mode: 0o700 });
+    const steps = { ...input, deps: untilAborted(deps, signal) };
+    const interrupted = abortOf(signal).then(() => outcome);
+    if (!signal.aborted) outcome = await Promise.race([carryOut(steps, prepared, opened.api), interrupted]);
+  } finally {
+    // The stop needs no API. Should the canary be killed while it stops the runs, the API has ended already.
+    if ((await opened.api.close()) !== 'done') leftBehind.push('api');
+    leftBehind.push(...(await endRuns(deps, prepared)));
+  }
+  return { ...outcome, leftBehind };
+}
+
+async function runUntil(input: CanaryRunInput, signal: AbortSignal): Promise<CanaryRunResult> {
   const { deps, sha } = input;
   const startedAt = deps.clock.now();
   const stamp = stampOf(startedAt);
   const preparation = prepare(input, stamp, join(resolve(input.workDir), `${sha}-${stamp}`));
   const { leftovers } = preparation;
   if (!preparation.ok) {
-    const reason = preparation.guard;
-    return { result: 'unable', reason, review: 'none', sha, seconds: 0, laneCostUsd: null, runFolder: null, leftovers };
+    const none = { seconds: 0, laneCostUsd: null, runFolder: null, leftBehind: [] };
+    return { result: 'unable', reason: preparation.guard, review: 'none', sha, ...none, leftovers };
   }
-  const { runFolder } = preparation.prepared;
-  const { parts, laneCostUsd, isClosed } = await runInFolder(input, preparation.prepared);
-  const { result, reason, review } = canaryVerdict({ guard: 'ok', ...parts });
+  const { prepared } = preparation;
+  const { parts, laneCostUsd, leftBehind } = await runInFolder(input, prepared, signal);
+  const { result, reason, review } = canaryVerdict({ guard: 'ok', ...parts, leftRunning: leftBehind.length > 0 });
   const seconds = Math.max(0, Math.round((deps.clock.now() - startedAt) / 1000));
-  const kept = result === 'pass' && isClosed ? removeRunFolder(runFolder) : runFolder;
-  return { result, reason, review, sha, seconds, laneCostUsd, runFolder: kept, leftovers };
+  // A pass has seen the end of everything that wrote to the folder.
+  const kept = result === 'pass' ? removeRunFolder(prepared.runFolder) : prepared.runFolder;
+  return { result, reason, review, sha, seconds, laneCostUsd, runFolder: kept, leftBehind, leftovers };
+}
+
+/**
+ * Runs the fixed test order through the build under test and says what it saw. A guard that refuses answers `unable`
+ * with its reason and starts no child; a build without a command line answers `fail` with `build-incomplete`. SIGHUP,
+ * SIGINT and SIGTERM end the children, the run and the API, and then the process with a nonzero exit code.
+ */
+export async function runReleaseCanary(input: CanaryRunInput): Promise<CanaryRunResult> {
+  const interrupt = new AbortController();
+  const received: { code: number | null } = { code: null };
+  const handlers = Object.entries(SIGNAL_EXIT_CODES).map(([name, code]) => {
+    const handler = (): void => {
+      received.code ??= code;
+      interrupt.abort();
+    };
+    process.on(name, handler);
+    return { name, handler };
+  });
+  try {
+    return await runUntil(input, interrupt.signal);
+  } finally {
+    for (const { name, handler } of handlers) process.off(name, handler);
+    if (received.code !== null) process.exit(received.code);
+  }
 }

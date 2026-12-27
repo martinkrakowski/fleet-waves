@@ -129,7 +129,11 @@ const { readFileSync, appendFileSync, statSync } = require('node:fs');
 const { dirname, join } = require('node:path');
 const argv = process.argv.slice(2);
 const runFolder = dirname(argv[1]);
-const sub = argv.includes('--abandon') ? 'abandon' : argv[3];
+const seen = readFileSync(join(__dirname, 'calls.log'), 'utf8').split('\\n').filter(Boolean).map((line) => JSON.parse(line))
+  .filter((call) => call.argv[1] === argv[1]).map((call) => call.sub);
+const named = argv.includes('--abandon') ? 'abandon' : argv[3];
+// The pass after an ordered stop is the one that carries it out.
+const sub = named === 'run' && seen.includes('stop') ? 'last-pass' : named;
 const modeOf = (name) => statSync(join(runFolder, name)).mode & 0o777;
 appendFileSync(join(__dirname, 'calls.log'), JSON.stringify({
   argv,
@@ -138,7 +142,11 @@ appendFileSync(join(__dirname, 'calls.log'), JSON.stringify({
   cwd: process.cwd(),
   modes: [modeOf('.'), modeOf('brief.md'), modeOf('brief-request.json')],
 }) + '\\n');
-const { out = '', code = 0, holdMs = 0, signal, helper = false } = JSON.parse(readFileSync(join(__dirname, 'reply.json'), 'utf8'))[sub] ?? {};
+const replies = [JSON.parse(readFileSync(join(__dirname, 'reply.json'), 'utf8'))[sub] ?? {}].flat();
+const live = seen.includes('last-pass') ? [] : [{ runId: '${RUN_ID}', state: 'fixing' }];
+const usual = sub === 'status' ? JSON.stringify({ outcome: 'listed', runs: live }) : '';
+const count = seen.filter((name) => name === sub).length;
+const { out = usual, code = 0, holdMs = 0, signal, helper = false } = replies[Math.min(count, replies.length - 1)];
 if (helper) {
   // It stays in the process group of this script and outlives it.
   const left = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
@@ -167,7 +175,11 @@ function calls(): CallRecord[] {
   return lines.filter((line) => line !== '').map((line) => JSON.parse(line) as CallRecord);
 }
 
-const passes = (): CallRecord[] => calls().filter((call) => call.sub === 'run');
+const subs = (): string[] => calls().map((call) => call.sub);
+const STOP_SUBS = ['status', 'stop', 'last-pass'];
+/** The calls that carry the order out, without the ones that end it. */
+const steps = (): CallRecord[] => calls().filter((call) => !STOP_SUBS.includes(call.sub));
+const passes = (): CallRecord[] => steps().filter((call) => call.sub === 'run');
 
 /** What the script of the build does for one subcommand; `helper` leaves a process of its own behind. */
 interface Reply {
@@ -178,8 +190,8 @@ interface Reply {
   readonly helper?: boolean;
 }
 
-/** The answers the script of the build gives, by subcommand. */
-function writeReply(reply: Record<string, Reply>): void {
+/** The answers the script of the build gives, by subcommand; of a list, one by one, and then the last one again. */
+function writeReply(reply: Record<string, Reply | readonly Reply[]>): void {
   writeFileSync(join(paths.dist, 'reply.json'), JSON.stringify(reply));
 }
 
@@ -263,13 +275,18 @@ interface Harness {
   routes: Routes;
   now: number;
   passMs: number;
+  /** The time that each call takes once the canary ends what it started. */
+  stopMs: number;
+  isStopping: boolean;
+  /** The children that carry the order out; one that is ended at once may not have recorded its call. */
+  steps: number;
   closed: number;
   cleanup: Cleanup;
-  /** The limits of a child, in milliseconds, that pass at once; every other one never passes. */
+  /** The limits of a child of the order, in milliseconds, that pass at once; every other one never passes. */
   expired: readonly number[];
   /** What a limit that passes waits for. */
   untilExpired: () => Promise<void>;
-  /** The end of a child is never seen. */
+  /** The end of a child is never seen, and every limit passes. */
   endless: boolean;
   /** The ends of the children and the closing of the API, in order. */
   readonly order: string[];
@@ -285,7 +302,10 @@ let harness: Harness;
 async function run(overrides: Partial<CanaryRunInput> = {}): Promise<CanaryRunResult> {
   const deps: CanaryRunDeps = {
     start: (spec) => {
-      if (spec.args.includes('run')) harness.now += harness.passMs;
+      harness.isStopping ||= spec.args.includes('status');
+      if (harness.isStopping) harness.now += harness.stopMs;
+      else harness.steps += 1;
+      if (!harness.isStopping && spec.args.includes('run')) harness.now += harness.passMs;
       const child = spawn(spec.command, [...spec.args], { cwd: spec.cwd, env: { ...spec.env }, stdio: ['ignore', 'pipe', 'ignore'], detached: true });
       harness.spawned.push(child.pid);
       child.stdout.setEncoding('utf8').on('data', spec.onOutput);
@@ -310,7 +330,7 @@ async function run(overrides: Partial<CanaryRunInput> = {}): Promise<CanaryRunRe
       now: () => harness.now,
       wait: async (ms, signal) => {
         if (signal === undefined) harness.now += ms;
-        else if (harness.expired.includes(ms)) await harness.untilExpired();
+        else if (harness.endless || (!harness.isStopping && harness.expired.includes(ms))) await harness.untilExpired();
         else await new Promise((resolve) => signal.addEventListener('abort', resolve));
       },
     },
@@ -320,11 +340,15 @@ async function run(overrides: Partial<CanaryRunInput> = {}): Promise<CanaryRunRe
     harness.order.push('closed');
     return harness.cleanup;
   };
+  harness.isStopping = false;
   const files = { build: paths.build, configFile: paths.config, installationFile: paths.installation, workDir: paths.work };
   const result = await runReleaseCanary({ ...files, sha: SHA, env: OPERATOR_ENV, deps, ...overrides });
   harness.now += 1_000;
   return result;
 }
+
+// Every call is a real child process, and a test with many cases starts some dozens of them.
+vi.setConfig({ testTimeout: 90_000 });
 
 beforeEach(() => {
   paths.root = realpathSync(mkdtempSync(join(tmpdir(), 'canary-run-')));
@@ -344,6 +368,9 @@ beforeEach(() => {
     routes: new Map(),
     now: START_TIME,
     passMs: 0,
+    stopMs: 0,
+    isStopping: false,
+    steps: 0,
     closed: 0,
     cleanup: 'done',
     expired: [],
@@ -446,12 +473,16 @@ describe('the release canary', () => {
 
   it('passes when the new build carries the order to a passing review', async () => {
     const runFolder = join(paths.work, `${SHA}-${STAMP}`);
-    expect(await run()).toEqual({ result: 'pass', reason: null, review: 'pass', sha: SHA, seconds: 0, laneCostUsd: 0.25, runFolder: null, leftovers: [] });
+    expect(await run()).toEqual({ result: 'pass', reason: null, review: 'pass', sha: SHA, seconds: 0, laneCostUsd: 0.25, runFolder: null, leftBehind: [], leftovers: [] });
     const recorded = calls();
     const conductor = ['--state-dir', join(runFolder, 'state'), 'conductor'];
     expect(recorded.map((call) => call.argv)).toEqual([
       [...conductor, 'start', '--brief-request', join(runFolder, 'brief-request.json'), '--tier', '1'],
       [...conductor, 'run', '--live', '--once', '--max-active-runs', '1'],
+      [...conductor, 'status', '--live'],
+      [...conductor, 'stop', RUN_ID, '--force'],
+      [...conductor, 'run', '--live', '--once', '--max-active-runs', '1'],
+      [...conductor, 'status', '--live'],
     ]);
     expect(recorded[0]).toMatchObject({ cwd: paths.build, modes: [0o700, 0o600, 0o600] });
     expect(harness.opened).toEqual([
@@ -532,7 +563,7 @@ describe('the release canary', () => {
     // What fits within the limit reads as a good answer. The child holds on, so that only the driver ends it early.
     writeReply({ start: { out: `${JSON.stringify(STARTED)}${'\n'.repeat(MAX_CANARY_CHILD_BYTES)}`, holdMs: 60_000 } });
     expect(await run()).toMatchObject({ result: 'fail', reason: 'facts-missing' });
-    expect(harness.spawned).toHaveLength(1);
+    expect(steps()).toHaveLength(1);
     expect([...new Set(harness.killed)]).toEqual(harness.spawned);
   });
 
@@ -547,7 +578,8 @@ describe('the release canary', () => {
       GH_CONFIG_DIR: join(runFolder, 'gh-config'),
       FLEET_GATE_JOBS_DIR: join(runFolder, 'gate-jobs'),
     };
-    expect(calls().map((call) => call.env)).toEqual([env, env]);
+    expect(new Set(subs())).toEqual(new Set(['start', 'run', 'status', 'stop', 'last-pass']));
+    for (const call of calls()) expect(call.env, call.sub).toEqual(env);
     expect(readdirSync(env.GH_CONFIG_DIR)).toEqual([]);
     expect(statSync(env.TMPDIR).mode & 0o777).toBe(0o700);
   });
@@ -566,7 +598,7 @@ describe('the release canary', () => {
       Object.assign(harness, { expired, passMs });
       expect(await run(), name).toMatchObject({ result: 'fail', reason: 'pass-failed', review: 'pass' });
     }
-    expect(harness.spawned).toHaveLength(2 * broken.length);
+    expect(harness.steps).toBe(2 * broken.length);
   });
 
   it('takes a start that broke for no start, and goes on only when the child has ended', async () => {
@@ -581,16 +613,17 @@ describe('the release canary', () => {
       harness.expired = expired;
       harness.order.length = 0;
       expect(await run(), name).toMatchObject({ result: 'fail', reason: 'facts-missing' });
-      expect(harness.order, name).toEqual(['ended', 'closed']);
+      expect(harness.order.slice(0, 2), name).toEqual(['ended', 'closed']);
     }
-    expect(harness.spawned).toHaveLength(broken.length);
+    expect(harness.steps).toBe(broken.length);
+    // Such a start may have made a run all the same, so the state folder is asked and its run is stopped.
+    expect(calls().filter((call) => call.sub === 'stop').map((call) => call.argv[4])).toEqual(broken.map(() => RUN_ID));
   });
 
   it('does not wait without a limit for a child whose end is never seen', async () => {
     harness.endless = true;
-    harness.expired = [120_000, 10_000];
     writeReply({ start: { holdMs: 60_000 } });
-    expect(await run()).toMatchObject({ result: 'fail', reason: 'facts-missing' });
+    expect(await run()).toMatchObject({ result: 'fail', reason: 'facts-missing', leftBehind: ['runs-unknown'] });
     expect(harness.killed).toEqual(harness.spawned);
     expect(harness.closed).toBe(1);
   });
@@ -620,7 +653,7 @@ describe('the release canary', () => {
     // Something of the API is still there, so its folder stays.
     harness.cleanup = 'incomplete';
     const open = await run();
-    expect(open).toMatchObject({ result: 'pass', leftovers: [failed.runFolder] });
+    expect(open).toMatchObject({ result: 'fail', reason: 'stop-unconfirmed', leftBehind: ['api'], leftovers: [failed.runFolder] });
     expect(readdirSync(paths.work).map((name) => join(paths.work, name))).toEqual(
       expect.arrayContaining([failed.runFolder, open.runFolder, join(paths.work, 'notes.txt')]),
     );
@@ -650,6 +683,47 @@ describe('the release canary', () => {
     expect(await run()).toMatchObject({ result: 'unable', reason: 'lane-output-wrong', review: 'pass' });
   });
 
+  it('stops the run whose fix round the last pass started, before it answers', async () => {
+    setRoutes({ review: 'fail', run: { state: 'fixing', round: 1, latestAttemptId: FIX_ATTEMPT_ID } });
+    expect(await run()).toMatchObject({ result: 'fail', reason: 'review-failed', leftBehind: [] });
+    expect(subs()).toEqual(['start', 'run', 'status', 'stop', 'last-pass', 'status']);
+    // The API has ended before the stop begins, which does not need it.
+    expect(harness.order.indexOf('closed')).toBe(2);
+  });
+
+  it('orders a refused stop again and lets no pass run before the order is taken', async () => {
+    writeReply({ start: { out: JSON.stringify(STARTED) }, stop: [{ code: 1 }, { code: 1 }, {}] });
+    expect(await run()).toMatchObject({ result: 'pass', leftBehind: [] });
+    const refused = ['status', 'stop'];
+    expect(subs()).toEqual(['start', 'run', ...refused, ...refused, 'status', 'stop', 'last-pass', 'status']);
+  });
+
+  it('is never healthy and names what may still run when the stop is not confirmed in time', async () => {
+    const start = { out: JSON.stringify(STARTED) };
+    const listed = (runs: unknown): Reply => ({ out: JSON.stringify({ outcome: 'listed', runs }) });
+    const live = listed([{ runId: RUN_ID, state: 'parked' }]);
+    const named = [`run:${RUN_ID}`];
+    const cases: readonly (readonly [string, Record<string, Reply | readonly Reply[]>, readonly string[]])[] = [
+      ['a run that goes on', { status: live }, named],
+      ['a stop that is always refused', { stop: { code: 1 } }, named],
+      ['a state that can no longer be read', { status: [live, { code: 1 }] }, named],
+      ['a state that cannot be read', { status: { ...listed([]), code: 1 } }, ['runs-unknown']],
+      ['no list', { status: { out: JSON.stringify({ outcome: 'listed' }) } }, ['runs-unknown']],
+      ['another outcome', { status: { out: JSON.stringify({ outcome: 'refused', runs: [] }) } }, ['runs-unknown']],
+      ['a list that is not one', { status: listed({ length: 0 }) }, ['runs-unknown']],
+      ['an id that is an option', { status: listed([{ runId: '--all' }]) }, ['runs-unknown']],
+    ];
+    harness.stopMs = 60_000;
+    for (const [name, replies, leftBehind] of cases) {
+      writeReply({ start, ...replies });
+      const answer = await run();
+      expect(answer, name).toMatchObject({ result: 'fail', reason: 'stop-unconfirmed', review: 'pass', leftBehind });
+      expect(answer.runFolder, name).not.toBeNull();
+      // Eight minutes, and the calls of the try that began before they were over.
+      expect(answer.seconds, name).toBeLessThanOrEqual(480 + 3 * 60);
+    }
+  }, 90_000);
+
   it('ignores an unknown key in the answer of the child', async () => {
     writeReply({ start: { out: textWith(STARTED, 'aNewField', 'from a newer build') } });
     expect(await run()).toMatchObject({ result: 'pass', review: 'pass' });
@@ -667,7 +741,7 @@ describe('the release canary', () => {
     const answer = { outcome: 'incomplete', runId: RUN_ID, attemptId: ATTEMPT_ID, step: 'brief', reason: 'r'.repeat(2_000) };
     writeReply({ start: { out: JSON.stringify(answer), code: 1 } });
     expect(await run()).toMatchObject({ result: 'fail', reason: 'start-refused' });
-    expect(calls().map((call) => call.sub)).toEqual(['start', 'abandon']);
+    expect(steps().map((call) => call.sub)).toEqual(['start', 'abandon']);
     expect(calls()[1]?.argv.slice(2)).toEqual(['conductor', 'start', '--abandon', '--run-id', RUN_ID, '--attempt-id', ATTEMPT_ID]);
   });
 

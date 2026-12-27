@@ -261,6 +261,7 @@ describe('the verdict', () => {
     timedOut: false,
     passBroken: false,
     laneSessionActive: false,
+    leftRunning: false,
   };
   /** A run that has started and has produced nothing yet. */
   const EMPTY: CanaryFacts = { ...GOOD, headSha: null, commits: null, gate: null, reviews: [] };
@@ -283,6 +284,7 @@ describe('the verdict', () => {
       expect(canaryVerdict({ ...GOOD, [name]: name === 'reviews' ? [] : null }).result, name).toBe('fail');
     }
     expect(canaryVerdict({ ...GOOD, gate: 'unknown' })).toMatchObject({ result: 'fail', reason: 'facts-missing' });
+    expect(canaryVerdict({ ...GOOD, leftRunning: true })).toEqual({ result: 'fail', reason: 'stop-unconfirmed', review: 'pass' });
     expect(canaryVerdict({ ...GOOD, passBroken: true })).toEqual({ result: 'fail', reason: 'pass-failed', review: 'pass' });
     expect(canaryVerdict({ ...GOOD, headSha: OTHER_HEAD })).toEqual({ result: 'fail', reason: 'review-missing', review: 'none' });
     expect(canaryVerdict({ ...GOOD, reviews: [review('pass', 'pre-merge')] })).toEqual({

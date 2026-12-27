@@ -11,11 +11,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { CanaryCallResult } from "../../cli/src/release-canary-answer.js";
 import { openCanaryApi, type CanaryApi } from "../../cli/src/release-canary-api.js";
-import { runReleaseCanary, type CanaryRunDeps, type CanaryRunResult } from "../../cli/src/release-canary.js";
+import { runReleaseCanary, type CanaryRunDeps, type CanaryRunInput, type CanaryRunResult } from "../../cli/src/release-canary.js";
 
 const BUILD = fileURLToPath(new URL("../../../", import.meta.url));
 const HOST = "sample-host";
@@ -23,9 +23,11 @@ const PROJECT = "sample-project";
 const SHA = "abcdef0123456789abcdef0123456789abcdef01";
 const STAND_INS = ["ssh", "gh", "curl", "opencode", "nc"];
 const POLL_MS = 250;
+const WAIT = { timeout: 120_000, interval: POLL_MS };
 const E2E = path.join(BUILD, "tests/e2e");
 const OWNED = "scripts/release-canary";
-const REVIEW = "```json\n" + JSON.stringify({ verdict: "PASS", findings: [] }) + "\n```";
+const REVIEW_PASS = { verdict: "PASS", findings: [] };
+const REVIEW_FAIL = { verdict: "FAIL", findings: [{ severity: "blocker", file: `${OWNED}/sum.mjs`, line: 1, summary: "example" }] };
 
 interface ChildRecord {
   output: string;
@@ -75,8 +77,12 @@ function writeProgram(name: string, ...lines: string[]): void {
   chmodSync(at("bin", name), 0o755);
 }
 
-/** A loopback server and a client in the place of the lane, which makes one commit, and of the reviewer, which passes it. */
-async function makeLane(): Promise<void> {
+/**
+ * A loopback server and a client in the place of the lane, which makes one commit, and of the reviewer. The first
+ * `ending` sessions of the lane end by themselves; every later one stays busy until it is interrupted.
+ * `check` is what the check of the order does first.
+ */
+async function makeLane(review: object, ending: number, check: readonly string[] = []): Promise<void> {
   // The real two only ever ask the loopback address here: no host is configured.
   for (const name of ["curl", "nc"]) rmSync(at("bin", name));
   const lane = [
@@ -86,18 +92,23 @@ async function makeLane(): Promise<void> {
     "import assert from 'node:assert';",
     "import test from 'node:test';",
     "import { sum } from './sum.mjs';",
+    ...check,
     "test('adds', () => assert.equal(sum(1, 2), 3));",
     "EOF",
     `git add ${OWNED}`,
     "git -c user.name=sample -c user.email=sample@example.invalid commit -q -m 'add a sum'",
   ];
   writeFileSync(at("lane.sh"), lane.join("\n"));
-  const events = [{ type: "step_start", part: { type: "step-start" } }, { type: "text", part: { type: "text", text: REVIEW } }, { type: "step_finish" }];
+  const events = [{ type: "step_start", part: { type: "step-start" } }, { type: "text", part: { type: "text", text: "```json\n" + JSON.stringify(review) + "\n```" } }, { type: "step_finish" }];
   writeFileSync(at("review.jsonl"), events.map((event) => JSON.stringify(event)).join("\n"));
   writeProgram(
     "opencode",
     `case " $* " in *" --agent reviewer "*) exec cat '${at("review.jsonl")}' ;; esac`,
-    `export FAKE_OPENCODE_PIDS_FILE='${at("clients.log")}' FAKE_OPENCODE_LANE_SCRIPT='${at("lane.sh")}' FAKE_OPENCODE_FLIP=1 FAKE_OPENCODE_END=1`,
+    `export FAKE_OPENCODE_PIDS_FILE='${at("clients.log")}' FAKE_OPENCODE_FLIP=1`,
+    `echo client >> '${at("sessions.log")}'`,
+    `if [ "$(wc -l < '${at("sessions.log")}')" -le ${String(ending)} ]; then`,
+    `  export FAKE_OPENCODE_LANE_SCRIPT='${at("lane.sh")}' FAKE_OPENCODE_END=1`,
+    "fi",
     `exec sh '${path.join(E2E, "fake-opencode")}' "$@"`,
   );
   // The gate asks the package manager for its version. The real one could load itself from the network into a cache of its
@@ -189,6 +200,17 @@ function track(child: ChildProcess): ChildProcess {
   return child;
 }
 
+function canaryInput(): Omit<CanaryRunInput, "deps"> {
+  return {
+    build: BUILD,
+    sha: SHA,
+    configFile: at("config.json"),
+    installationFile: at("installation.json"),
+    workDir: at("work"),
+    env: { PATH: `${at("bin")}:${process.env["PATH"] ?? ""}`, HOME: at("home"), TMPDIR: at("tmp"), OCM_REMOTE_PORT: String(port) },
+  };
+}
+
 async function runCanary(): Promise<{ result: CanaryRunResult; children: ChildRecord[]; answers: Answer[] }> {
   const children: ChildRecord[] = [];
   const answers: Answer[] = [];
@@ -235,21 +257,14 @@ async function runCanary(): Promise<{ result: CanaryRunResult; children: ChildRe
     clock: {
       now: () => now,
       wait: async (ms, signal) => {
+        if (signal === undefined) writeFileSync(at("pass-ended"), "");
         // The wait between two passes is a short one here; a limit of a child is a real one.
         await sleep(signal === undefined ? POLL_MS : ms, undefined, { signal }).catch(() => undefined);
         if (signal === undefined) now += ms;
       },
     },
   };
-  const result = await runReleaseCanary({
-    build: BUILD,
-    sha: SHA,
-    configFile: at("config.json"),
-    installationFile: at("installation.json"),
-    workDir: at("work"),
-    env: { PATH: `${at("bin")}:${process.env["PATH"] ?? ""}`, HOME: at("home"), TMPDIR: at("tmp"), OCM_REMOTE_PORT: String(port) },
-    deps,
-  });
+  const result = await runReleaseCanary({ ...canaryInput(), deps });
   return { result, children, answers };
 }
 
@@ -274,10 +289,57 @@ function expectNothingOutside(): void {
   for (const dir of ["home", "tmp", "live-state"]) expect(readdirSync(at(dir), { recursive: true }), dir).toEqual([]);
 }
 
+interface ServerState {
+  readonly sessions: Record<string, string>;
+  readonly interrupts: string[];
+}
+
+const serverState = async (): Promise<ServerState> => (await (await fetch(`http://127.0.0.1:${String(port)}/__state`)).json()) as ServerState;
+
+/** A session of the lane was interrupted, and no session works any more. */
+async function expectNoSession(): Promise<void> {
+  const { sessions, interrupts } = await serverState();
+  expect(interrupts).not.toEqual([]);
+  expect(Object.values(sessions)).not.toContain("busy");
+}
+
+/** The canary as a process of its own; `log` gives the lines it wrote. */
+function startProcess(): { child: ChildProcess; log: () => string[]; ended: Promise<{ code: number | null; signal: string | null }> } {
+  const script = fileURLToPath(new URL("release-canary-process.mjs", import.meta.url));
+  const child = track(spawn(process.execPath, [script, JSON.stringify(canaryInput()), at("process.log")], { stdio: "ignore" }));
+  const ended = new Promise<{ code: number | null; signal: string | null }>((resolve) => {
+    child.once("close", (code, signal) => resolve({ code, signal }));
+  });
+  const log = (): string[] => (existsSync(at("process.log")) ? readFileSync(at("process.log"), "utf8").trim().split("\n") : []);
+  return { child, log, ended };
+}
+
+function isGone(target: number): boolean {
+  try {
+    process.kill(target, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
+/** Neither the API nor anything in the process group of a child of the canary is left, and no result was written. */
+async function expectAllGone(log: string[]): Promise<void> {
+  const targets = log.flatMap((line) => {
+    const [name, pid] = line.split(" ");
+    if (name !== "child" && name !== "api") return [];
+    return [name === "api" ? Number(pid) : -Number(pid)];
+  });
+  expect(log.filter((line) => line.startsWith("api "))).toHaveLength(1);
+  expect(log.filter((line) => line.startsWith("child ")).length).toBeGreaterThan(1);
+  await vi.waitFor(() => expect(targets.filter((target) => !isGone(target))).toEqual([]), WAIT);
+  expect(log.filter((line) => line.startsWith("result "))).toEqual([]);
+}
+
 describe("the release canary against the built command line and API", () => {
   it("carries its registration, work order, start and pass through the real build", async () => {
     const { result, children, answers } = await runCanary();
-    const [start, pass] = children;
+    const [start, pass, ...stop] = children;
     const started = JSON.parse(start?.output ?? "") as { runId: string };
     expect(started).toMatchObject({ outcome: "started", hostName: HOST });
     // No model can be reached: the pass gives the order to the runner, is refused there and parks the run.
@@ -285,7 +347,9 @@ describe("the release canary against the built command line and API", () => {
       outcome: "completed",
       runs: [{ runId: started.runId, steps: [{ step: "dispatch", reasonCode: "runner-refused" }, {}, { outcome: "parked" }] }],
     });
-    expect(children.map((child) => child.exitCode)).toEqual([0, 0]);
+    expect(children.map((child) => child.exitCode)).toEqual([0, 0, 0, 0, 0, 0]);
+    // The parked run is stopped too: status, stop, pass, status.
+    expect(JSON.parse(stop.at(-1)?.output ?? "")).toMatchObject({ outcome: "listed", runs: [] });
     expect(answers.map(({ call, ok }) => `${call} ${String(ok)}`)).toEqual([
       "project true",
       "work-order true",
@@ -295,7 +359,7 @@ describe("the release canary against the built command line and API", () => {
     ]);
     expect(answers[3]?.value).toMatchObject({ runId: started.runId, state: "parked", parked: { reason: "seat-plan-exhausted" } });
     expect(answers[4]?.value).toMatchObject({ state: "cancelled", headCommit: null, commitsSinceBase: [], costUsd: null });
-    expect(result).toMatchObject({ result: "unable", reason: "seat-refused", review: "none", laneCostUsd: null });
+    expect(result).toMatchObject({ result: "unable", reason: "seat-refused", review: "none", laneCostUsd: null, leftBehind: [] });
     expectNothingOutside();
     // The runner only asked whether something listens on the loopback port.
     const asked = readFileSync(at("stand-ins.log"), "utf8").trim().split("\n");
@@ -303,7 +367,7 @@ describe("the release canary against the built command line and API", () => {
   }, 180_000);
 
   it("carries the order through its gate and its review and writes only to the run folder, the clone and the worktrees", async () => {
-    await makeLane();
+    await makeLane(REVIEW_PASS, 1);
     writeInstallation();
     const before = readdirSync(root);
     const { result, children, answers } = await runCanary();
@@ -315,13 +379,13 @@ describe("the release canary against the built command line and API", () => {
         { kind: "code-review", result: "pass" },
       ],
     });
-    expect(result).toMatchObject({ result: "pass", reason: null, review: "pass", runFolder: null, leftovers: [] });
+    expect(result).toMatchObject({ result: "pass", reason: null, review: "pass", runFolder: null, leftBehind: [], leftovers: [] });
     expect(new Set(children.map((child) => child.exitCode))).toEqual(new Set([0]));
     // The gate ran as a job of its own, and its folder was inside the run folder, which is gone after the pass.
     expect(gateJobs).not.toEqual([]);
     expect(readdirSync(at("work"))).toEqual([]);
     expectNothingOutside();
-    expect(readdirSync(root).filter((name) => !before.includes(name))).toEqual(["clients.log"]);
+    expect(readdirSync(root).filter((name) => !before.includes(name))).toEqual(["clients.log", "pass-ended", "sessions.log"]);
   }, 300_000);
 
   it("abandons a start that the real build could not finish", async () => {
@@ -332,8 +396,51 @@ describe("the release canary against the built command line and API", () => {
     expect(children.map((child) => JSON.parse(child.output.split("\n")[0] ?? "") as unknown)).toMatchObject([
       { outcome: "incomplete", step: "worktree" },
       { outcome: "abandoned", capacity: "released" },
+      { outcome: "listed", runs: [] },
     ]);
-    expect(children.map((child) => child.exitCode)).toEqual([1, 0]);
-    expect(result).toMatchObject({ result: "fail", reason: "start-refused" });
+    expect(children.map((child) => child.exitCode)).toEqual([1, 0, 0]);
+    expect(result).toMatchObject({ result: "fail", reason: "start-refused", leftBehind: [] });
   }, 180_000);
+
+  it("interrupts the fix session that a pass started, before it answers", async () => {
+    // The check goes on until the pass that began it has ended, so the next pass has the steps left to start a session.
+    rmSync(at("pass-ended"), { force: true });
+    await makeLane(REVIEW_FAIL, 1, [
+      "import { existsSync, rmSync } from 'node:fs';",
+      "import { setTimeout as sleep } from 'node:timers/promises';",
+      `rmSync('${at("pass-ended")}', { force: true });`,
+      `while (!existsSync('${at("pass-ended")}')) await sleep(50);`,
+    ]);
+    writeInstallation();
+    const { result, children } = await runCanary();
+    expect(result).toMatchObject({ result: "fail", reason: "review-failed", review: "fail", leftBehind: [] });
+    // The second session of the lane is the one of the fix round.
+    expect(readFileSync(at("sessions.log"), "utf8").trim().split("\n")).toHaveLength(2);
+    await expectNoSession();
+    expect(JSON.parse(children.at(-1)?.output ?? "")).toMatchObject({ outcome: "listed", runs: [] });
+  }, 300_000);
+
+  it("ends its children, its API and its session on SIGTERM and exits with 143", async () => {
+    await makeLane(REVIEW_PASS, 0);
+    writeInstallation();
+    const { child, log, ended } = startProcess();
+    // The lane works and the canary waits for the next pass.
+    await vi.waitFor(() => expect(log()).toContain("waiting"), WAIT);
+    expect(Object.values((await serverState()).sessions)).toContain("busy");
+    child.kill("SIGTERM");
+    expect(await ended).toEqual({ code: 143, signal: null });
+    await expectNoSession();
+    await expectAllGone(log());
+  }, 300_000);
+
+  it("ends a start that hangs, with its process group, on SIGINT and exits with 130", async () => {
+    const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    const hangs = `*" worktree add "*) echo hangs >> '${at("git.log")}'; exec sleep 600 ;;`;
+    writeProgram("git", `case " $* " in ${hangs} esac`, `exec '${real}' "$@"`);
+    const { child, log, ended } = startProcess();
+    await vi.waitFor(() => expect(existsSync(at("git.log"))).toBe(true), WAIT);
+    child.kill("SIGINT");
+    expect(await ended).toEqual({ code: 130, signal: null });
+    await expectAllGone(log());
+  }, 300_000);
 });

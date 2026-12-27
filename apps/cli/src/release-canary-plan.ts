@@ -307,6 +307,8 @@ export interface CanaryFacts {
   /** A pass of the build did not end by itself with exit code 0. */
   readonly passBroken: boolean;
   readonly laneSessionActive: boolean | null;
+  /** Something that the test started was not seen to end: a run, or the API. */
+  readonly leftRunning: boolean;
 }
 
 /** Causes outside the build. The list is closed: every other cause is a failure. */
@@ -329,6 +331,7 @@ export type CanaryFailReason =
   | 'gate-failed'
   | 'review-failed'
   | 'review-missing'
+  | 'stop-unconfirmed'
   | 'time-limit'
   | 'facts-contradict'
   | 'facts-missing';
@@ -438,7 +441,8 @@ function passFinding(facts: CanaryFacts, review: CanaryVerdict['review']): Findi
   // The order asks for one commit, and a lane that made more did not do what it was asked.
   if (commits !== 1) return 'lane-output-wrong';
   if (!headReviews(facts).some((entry) => entry.kind === 'code-review')) return 'review-missing';
-  return review === 'pass' ? null : 'facts-missing';
+  if (review !== 'pass') return 'facts-missing';
+  return facts.leftRunning === false ? null : 'stop-unconfirmed';
 }
 
 export function canaryVerdict(facts: CanaryFacts): CanaryVerdict {
