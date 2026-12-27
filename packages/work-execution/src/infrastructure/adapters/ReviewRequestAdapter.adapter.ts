@@ -1793,6 +1793,14 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     if (subject.kind === 'invalid') {
       return { outcome: 'refused', reason: 'invalid-request', detail: null };
     }
+    // The tier is copied once with the other optional fields and read only from
+    // that copy; a tier that is neither 1 nor 2 refuses the request on every
+    // subject path, including the brief and chain subjects.
+    const tierFields = snapshotOptionalFields(request, ['tier']);
+    const tier = tierFields === null ? null : readRequestTier(tierFields.tier);
+    if (tier === null) {
+      return { outcome: 'refused', reason: 'invalid-request', detail: null };
+    }
     if (subject.kind === 'brief') {
       return this.requestBriefReview(request, subject.brief);
     }
@@ -1802,14 +1810,11 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     if (subject.kind === 'chain') {
       return this.requestChainReview(request, subject.chain);
     }
-    const optional = snapshotOptionalFields(request, ['briefText', 'briefManifestRaw', 'briefPackageDigest', 'reReview', 'reservedScope', 'nowIso', 'tier']);
+    const optional = snapshotOptionalFields(request, ['briefText', 'briefManifestRaw', 'briefPackageDigest', 'reReview', 'reservedScope', 'nowIso']);
     const briefText = optional?.briefText;
     const nowIso = optional?.nowIso;
     const reReview = readReReview(optional?.reReview);
     const reservedScope = readReservedScope(optional?.reservedScope);
-    // The tier is copied once with the other optional fields and read only from
-    // that copy; a tier that is neither 1 nor 2 refuses the request.
-    const tier = readRequestTier(optional?.tier);
     // BL04 (fix round 3): the required request fields are snapshotted once
     // through own data properties before anything re-reads the request; the
     // snapshot is validated in place of the request, so a Proxy that changes
@@ -1820,7 +1825,6 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
       optional === null ||
       requestSnapshot === null ||
       reReview === null ||
-      tier === null ||
       !isValidReviewRequest(requestSnapshot as unknown as ReviewRequest) ||
       (nowIso !== undefined && typeof nowIso !== 'string') ||
       (briefText !== undefined &&

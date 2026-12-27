@@ -10,7 +10,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { assessmentIdForChain, attemptIdForChain } from '@fleet/evidence-and-acceptance';
+import { assessmentIdForChain, attemptIdForBrief, attemptIdForChain } from '@fleet/evidence-and-acceptance';
 import type {
   EvidenceAssessmentRecord,
   InspectAcceptanceEvidenceRequest,
@@ -1368,6 +1368,40 @@ describe('ReviewRequestAdapter with a chain subject', () => {
       expect(await adapter.requestReview(chainRequest(overrides))).toEqual({ outcome: 'refused', reason: 'invalid-request', detail: null });
     }
     expect(calls).toHaveLength(0);
+  });
+
+  it('refuses an invalid tier on a chain or brief subject as invalid-request and calls no delegate', async () => {
+    const { calls, requestIndependentReview } = makeRequestReviewFake({ outcome: 'reviewed', receipt: chainReceipt() });
+    const adapter = new ReviewRequestAdapter({ requestIndependentReview });
+    const briefText = '1. Add the review seat.';
+    const manifestRaw = '# manifest\n';
+    const computed = computeBriefPackageDigest({ prose: briefText, manifestRaw }, sha256HexDigest);
+    if (!computed.ok) {
+      throw new Error('fixture digest must compute');
+    }
+    const briefSubject = { ...BRIEF_SUBJECT, briefPackageDigest: computed.briefDigest };
+    const briefRequest = (tier: unknown) => makeReviewRequest({
+      kind: 'brief-verify',
+      attemptId: attemptIdForBrief(PROJECT, computed.briefDigest),
+      projectId: PROJECT,
+      subject: briefSubject,
+      briefText,
+      briefManifestRaw: manifestRaw,
+      tier: tier as 1 | 2,
+    });
+    // A valid tier on each subject path reaches its handler.
+    expect((await adapter.requestReview(chainRequest({ tier: 2 }))).outcome).toBe('receipt');
+    expect(await adapter.requestReview(briefRequest(2))).toEqual({ outcome: 'unknown', reason: 'receipt-mismatch' });
+    const callsBeforeBadTier = calls.length;
+    for (const bad of [null, 0, 3, '2', [2], { 0: 2, length: 1 }]) {
+      expect(await adapter.requestReview(chainRequest({ tier: bad as never }))).toEqual({
+        outcome: 'refused', reason: 'invalid-request', detail: null,
+      });
+      expect(await adapter.requestReview(briefRequest(bad))).toEqual({
+        outcome: 'refused', reason: 'invalid-request', detail: null,
+      });
+    }
+    expect(calls).toHaveLength(callsBeforeBadTier);
   });
 
   it('refuses a request whose subject is an accessor, even one returning a chain subject, and calls no delegate', async () => {
