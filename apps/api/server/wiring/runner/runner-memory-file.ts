@@ -2,6 +2,9 @@
 // job, its cancels, the results of jobs and the late results of starts. The file holds no token and
 // no digest of one. It is written whole through a private temporary file, flushed and renamed, and
 // decoded once through one schema at the boundary. An unreadable file is moved aside, never deleted.
+// While a save is in flight the old file is kept under a second name, so that a save which fails
+// leaves the old state at the canonical path; when it cannot be put back there, the old state waits
+// under that name and the next load reads it from there.
 import { randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -31,6 +34,11 @@ export const MAX_LATE_RESULT_BYTES = 8 * 1024;
 
 const DIRECTORY_NAME = "runner-state";
 const FILE_NAME = "memory.json";
+/**
+ * The name the old file keeps while a save is in flight. It stays there when a save that replaced
+ * the file could not put the old one back, and the next load reads the old state from it.
+ */
+export const RETAINED_BACKUP_FILE_NAME = `${FILE_NAME}.bak`;
 
 export interface RunnerMemoryGrant {
   readonly jobId: string;
@@ -74,6 +82,11 @@ export interface RunnerMemory {
   readonly lateResults: readonly RunnerMemoryLateResult[];
 }
 
+/**
+ * `recovered` is true when the memory did not come from an intact canonical file: either a damaged
+ * file was moved aside and the store starts empty, or the old state kept under the retained backup
+ * name was used.
+ */
 export type RunnerMemoryLoadResult =
   | { readonly ok: true; readonly memory: RunnerMemory; readonly recovered: boolean }
   | { readonly ok: false };
@@ -334,25 +347,142 @@ function flushDirectory(dir: string): void {
   }
 }
 
+function pathExists(path: string): boolean {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Keep the file at the canonical path under a second name, so that it can be put back when the save
+ * that replaces it fails. False when there is no file to keep.
+ */
+function keepOldFile(filePath: string, backupPath: string): boolean {
+  if (!pathExists(filePath)) {
+    return false;
+  }
+  rmSync(backupPath, { force: true });
+  linkSync(filePath, backupPath);
+  return true;
+}
+
+/**
+ * Put the old file back at the canonical path after a save that failed. False when it could not be
+ * put back: the old file then stays under the backup name, where the next load finds it, and the
+ * canonical path holds no state the caller was told was not saved.
+ */
+function restoreOldFile(filePath: string, backupPath: string, backupCreated: boolean): boolean {
+  if (backupCreated) {
+    try {
+      renameSync(backupPath, filePath);
+      return true;
+    } catch {
+      // the atomic replace failed; try to point the path at the old file again
+    }
+    try {
+      rmSync(filePath, { force: true });
+      linkSync(backupPath, filePath);
+      return true;
+    } catch {
+      // the old file could not be put back; it stays under the backup name
+    }
+  }
+  try {
+    rmSync(filePath, { force: true });
+  } catch {
+    // the new file stays; there is nothing else to try
+  }
+  return false;
+}
+
+/** Put the old state back at the canonical path, so that the next save finds it there. */
+function putBack(dir: string, filePath: string, backupPath: string): void {
+  try {
+    renameSync(backupPath, filePath);
+  } catch {
+    // the old state was read; it stays under the backup name
+    return;
+  }
+  try {
+    flushDirectory(dir);
+  } catch {
+    // the old state was read; the rename is not known to be durable
+  }
+}
+
+/**
+ * The old state kept under the backup name, when there is one. Null when there is no backup file.
+ */
+function readRetained(
+  dir: string,
+  filePath: string,
+  backupPath: string,
+  now: number,
+): RunnerMemoryLoadResult | null {
+  const read = readFileBytes(backupPath);
+  if (read.kind === "missing") {
+    return null;
+  }
+  if (read.kind === "bad") {
+    return recover(backupPath, now);
+  }
+  const memory = decodeFile(read.bytes);
+  if (memory === null) {
+    return recover(backupPath, now);
+  }
+  putBack(dir, filePath, backupPath);
+  return { ok: true, memory: normalizeMemory(memory, now), recovered: true };
+}
+
+/**
+ * Move a damaged canonical file aside and answer with what is left: the old state kept under the
+ * backup name, or an empty memory.
+ */
+function recoverMemory(
+  dir: string,
+  filePath: string,
+  backupPath: string,
+  now: number,
+): RunnerMemoryLoadResult {
+  const recovered = recover(filePath, now);
+  if (!recovered.ok) {
+    return recovered;
+  }
+  const retained = readRetained(dir, filePath, backupPath, now);
+  if (retained !== null) {
+    return retained;
+  }
+  return recovered;
+}
+
 /** Create a synchronous, bounded file adapter for one state directory. */
 export function createRunnerMemoryFile(options: RunnerMemoryFileOptions): RunnerMemoryFile {
   const stateDir = options.stateDir;
   const now = options.now ?? Date.now;
   const filePath = join(stateDir, DIRECTORY_NAME, FILE_NAME);
+  const backupPath = join(stateDir, DIRECTORY_NAME, RETAINED_BACKUP_FILE_NAME);
   const dir = join(stateDir, DIRECTORY_NAME);
 
   return {
     load(): RunnerMemoryLoadResult {
       const read = readFileBytes(filePath);
       if (read.kind === "missing") {
+        // A missing file is an empty memory, unless a save left the old state under the backup name.
+        const retained = readRetained(dir, filePath, backupPath, now());
+        if (retained !== null) {
+          return retained;
+        }
         return { ok: true, memory: emptyRunnerMemory(), recovered: false };
       }
       if (read.kind === "bad") {
-        return recover(filePath, now());
+        return recoverMemory(dir, filePath, backupPath, now());
       }
       const memory = decodeFile(read.bytes);
       if (memory === null) {
-        return recover(filePath, now());
+        return recoverMemory(dir, filePath, backupPath, now());
       }
       return { ok: true, memory: normalizeMemory(memory, now()), recovered: false };
     },
@@ -366,9 +496,9 @@ export function createRunnerMemoryFile(options: RunnerMemoryFileOptions): Runner
         return false;
       }
       let tempPath: string | null = null;
-      let backupPath: string | null = null;
+      let backupCreated = false;
       let renamed = false;
-      let restoreFailed = false;
+      let keepBackup = false;
       let fd: number | null = null;
       try {
         prepareDirectory(dir);
@@ -378,40 +508,18 @@ export function createRunnerMemoryFile(options: RunnerMemoryFileOptions): Runner
         fsyncSync(fd);
         closeQuietly(fd);
         fd = null;
-        backupPath = `${filePath}.${process.pid}-${randomBytes(8).toString("hex")}.bak`;
-        try {
-          linkSync(filePath, backupPath);
-        } catch (error: unknown) {
-          if (!isMissing(error)) {
-            throw error;
-          }
-          backupPath = null;
-        }
+        backupCreated = keepOldFile(filePath, backupPath);
         renameSync(tempPath, filePath);
         tempPath = null;
         renamed = true;
         flushDirectory(dir);
-        if (backupPath !== null) {
-          rmSync(backupPath, { force: true });
-          backupPath = null;
-        }
         return true;
       } catch {
         if (renamed) {
-          if (backupPath !== null) {
-            try {
-              renameSync(backupPath, filePath);
-              backupPath = null;
-            } catch {
-              restoreFailed = true;
-            }
-          } else {
-            try {
-              rmSync(filePath, { force: true });
-            } catch {
-              // the old file was absent, so there is none to keep
-            }
-          }
+          // The new file is at the canonical path and the caller is told the save failed, so the old
+          // file goes back there; when it cannot, the canonical path is emptied and the old file
+          // waits under the backup name, where the next load reads it from.
+          keepBackup = !restoreOldFile(filePath, backupPath, backupCreated);
           try {
             flushDirectory(dir);
           } catch {
@@ -430,7 +538,9 @@ export function createRunnerMemoryFile(options: RunnerMemoryFileOptions): Runner
             // the result is already decided
           }
         }
-        if (backupPath !== null && !(renamed && restoreFailed)) {
+        // The backup is dropped once the old state is at the canonical path again, and once a save
+        // that kept it has made the new state canonical; it stays only while it holds the old state.
+        if (!keepBackup && (backupCreated || renamed)) {
           try {
             rmSync(backupPath, { force: true });
           } catch {

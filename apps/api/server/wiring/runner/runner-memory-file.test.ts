@@ -21,6 +21,7 @@ import {
   MAX_LATE_RESULTS,
   MAX_MEMORY_FILE_BYTES,
   MEMORY_VERSION,
+  RETAINED_BACKUP_FILE_NAME,
   type RunnerMemory,
   type RunnerMemoryCancel,
   type RunnerMemoryGrant,
@@ -30,8 +31,18 @@ import {
   type RunnerMemoryOutcomeTooLarge,
 } from "./runner-memory-file.js";
 
-// Seams for simulated interruptions: a failing flush during save and a failing recovery rename.
-const seam = vi.hoisted(() => ({ failNextFsync: false, failFsyncAt: 0, fsyncCalls: 0, failNextRename: false }));
+// Seams for simulated interruptions: a failing flush during save, a failing rename and a failing
+// link, each of them the next call or the call at a counted position.
+const seam = vi.hoisted(() => ({
+  failNextFsync: false,
+  failFsyncAt: 0,
+  fsyncCalls: 0,
+  failNextRename: false,
+  failRenameAt: 0,
+  renameCalls: 0,
+  failLinkAt: 0,
+  linkCalls: 0,
+}));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   const fsyncSync = ((fd: Parameters<typeof actual.fsyncSync>[0]) => {
@@ -47,13 +58,26 @@ vi.mock("node:fs", async (importOriginal) => {
     from: Parameters<typeof actual.renameSync>[0],
     to: Parameters<typeof actual.renameSync>[1],
   ) => {
-    if (seam.failNextRename) {
+    seam.renameCalls += 1;
+    if (seam.failNextRename || seam.renameCalls === seam.failRenameAt) {
       seam.failNextRename = false;
+      seam.failRenameAt = 0;
       throw new Error("simulated rename interruption");
     }
     return actual.renameSync(from, to);
   }) as typeof actual.renameSync;
-  return { ...actual, fsyncSync, renameSync };
+  const linkSync = ((
+    target: Parameters<typeof actual.linkSync>[0],
+    path: Parameters<typeof actual.linkSync>[1],
+  ) => {
+    seam.linkCalls += 1;
+    if (seam.linkCalls === seam.failLinkAt) {
+      seam.failLinkAt = 0;
+      throw new Error("simulated link interruption");
+    }
+    return actual.linkSync(target, path);
+  }) as typeof actual.linkSync;
+  return { ...actual, fsyncSync, renameSync, linkSync };
 });
 
 const CLOCK = 1_700_000_000_000;
@@ -107,7 +131,11 @@ beforeEach(() => {
   seam.failNextFsync = false;
   seam.failFsyncAt = 0;
   seam.failNextRename = false;
+  seam.failRenameAt = 0;
+  seam.failLinkAt = 0;
   seam.fsyncCalls = 0;
+  seam.renameCalls = 0;
+  seam.linkCalls = 0;
 });
 afterEach(() => {
   try {
@@ -196,6 +224,47 @@ describe("createRunnerMemoryFile", () => {
     expect(rawFile()).toBe(before);
     expect(readdirSync(memoryDir())).toEqual(["memory.json"]);
     expect(file.load()).toEqual({ ok: true, memory: initial, recovered: false });
+  });
+
+  it("keeps the old file when the backup cannot be renamed back", () => {
+    const file = adapter();
+    const initial = validFile();
+    expect(file.save(initial)).toBe(true);
+    const before = rawFile();
+
+    // The directory flush after the rename fails, and so does the rename that puts the old file back.
+    seam.failFsyncAt = seam.fsyncCalls + 2;
+    seam.failRenameAt = seam.renameCalls + 2;
+    expect(file.save({ ...emptyRunnerMemory(), outcomes: [outcomeTooLarge("new-job", CLOCK)] })).toBe(false);
+
+    // The old file is whole at the canonical path, and the new one is not left there.
+    expect(rawFile()).toBe(before);
+    expect(readdirSync(memoryDir())).toEqual(["memory.json"]);
+    expect(file.load()).toEqual({ ok: true, memory: initial, recovered: false });
+  });
+
+  it("reads the old state from the retained backup when the old file cannot be put back", () => {
+    const file = adapter();
+    const initial = validFile();
+    expect(file.save(initial)).toBe(true);
+    const before = rawFile();
+
+    // The directory flush after the rename fails, the rename that puts the old file back fails, and
+    // so does the link that would put it back under the canonical name.
+    seam.failFsyncAt = seam.fsyncCalls + 2;
+    seam.failRenameAt = seam.renameCalls + 2;
+    seam.failLinkAt = seam.linkCalls + 2;
+    expect(file.save({ ...emptyRunnerMemory(), outcomes: [outcomeTooLarge("new-job", CLOCK)] })).toBe(false);
+
+    // The canonical path holds no state the caller was told was not saved; the old state waits
+    // under the retained backup name.
+    expect(() => lstatSync(memoryPath())).toThrow();
+    expect(readdirSync(memoryDir())).toEqual([RETAINED_BACKUP_FILE_NAME]);
+
+    // The old state is what the caller gets, and it goes back to the canonical path.
+    expect(file.load()).toEqual({ ok: true, memory: initial, recovered: true });
+    expect(rawFile()).toBe(before);
+    expect(readdirSync(memoryDir())).toEqual(["memory.json"]);
   });
 
   it("does not read through a link or a file others can read", () => {
