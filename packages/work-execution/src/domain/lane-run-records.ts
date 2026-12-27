@@ -104,8 +104,9 @@ const CONDUCTOR_BRANCH_MAX_LENGTH = 200;
 /**
  * An existing `fleet/` branch a run may be started from: 7 to 200 characters,
  * a name `isSafeLaneBranchName` accepts (its character list already leaves out
- * whitespace, control characters, `\` and `@{`), no `//`, a remainder that
- * does not start with `.` and is not all digits, and no secret-shaped value.
+ * whitespace, control characters, `\` and `@{`), no `//`, no path component
+ * that starts with `.` or ends in `.lock` (git refuses both), a remainder that
+ * is not all digits, and no secret-shaped value.
  * A value that is not a string is `false`; never throws. The length is checked
  * before any pattern runs.
  */
@@ -116,13 +117,14 @@ export function isSafeConductorBranch(branch: unknown): branch is string {
     branch.length > CONDUCTOR_BRANCH_MAX_LENGTH ||
     !branch.startsWith(CONDUCTOR_BRANCH_PREFIX) ||
     !isSafeLaneBranchName(branch) ||
-    branch.includes('//')
+    branch.includes('//') ||
+    branch.includes('/.') ||
+    branch.includes('.lock/')
   ) {
     return false;
   }
   const remainder = branch.slice(CONDUCTOR_BRANCH_PREFIX.length);
   return (
-    !remainder.startsWith('.') &&
     !/^\d+$/.test(remainder) &&
     !LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(branch))
   );

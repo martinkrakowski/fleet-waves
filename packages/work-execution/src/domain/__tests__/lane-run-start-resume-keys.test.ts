@@ -105,7 +105,7 @@ describe('conductor branch helpers', () => {
     }
 
     // Safe branches that name no run, at both length bounds.
-    for (const branch of ['fleet/a', 'fleet/topic-1', 'fleet/feature/thing', 'fleet/123abc', `fleet/${'a'.repeat(194)}`]) {
+    for (const branch of ['fleet/a', 'fleet/topic-1', 'fleet/feature/thing', 'fleet/123abc', 'fleet/a.b/c.locked/d', `fleet/${'a'.repeat(194)}`]) {
       expect(isSafeConductorBranch(branch), branch).toBe(true);
       expect(resumedRunIdFromBranch(branch), branch).toBeUndefined();
     }
@@ -124,7 +124,7 @@ describe('conductor branch helpers', () => {
     const unsafe: unknown[] = [
       '', 'fleet/', 'feature/x', 'FLEET/x', 'refs/heads/fleet/x', 'fleetx/topic',
       `${CONDUCTOR_BRANCH_PREFIX}${'a'.repeat(195)}`, `${CONDUCTOR_BRANCH_PREFIX}${'a'.repeat(1_000_000)}`,
-      'fleet/../x', 'fleet/a..b', 'fleet/x/', 'fleet/.hidden', 'fleet/a.', 'fleet/a.lock', 'fleet//x', 'fleet/a//b', 'fleet/123',
+      'fleet/../x', 'fleet/a..b', 'fleet/x/', 'fleet/.hidden', 'fleet/a/.b', 'fleet/a.', 'fleet/a.lock', 'fleet/a.lock/b', 'fleet/.lock/b', 'fleet//x', 'fleet/a//b', 'fleet/123',
       'fleet/a@{b', 'fleet/a\\b', 'fleet/a b', 'fleet/a\tb', 'fleet/a\nb', 'fleet/a\n', 'fleet/a\u0000b', 'fleet/a\u007fb',
       `fleet/gh${'p_'}${'A'.repeat(30)}`,
       // Known only to the wider pattern list.
