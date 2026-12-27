@@ -602,22 +602,22 @@ describe('formBatch — policy constraints', () => {
 });
 
 describe('formBatch — walk budget', () => {
-  it('forms the head when 100_000 one-path candidates land on the walk budget', () => {
-    const onePath = ['src/shared.ts'];
-    const many = Array.from({ length: 100_000 }, (_, index) => candidate(index + 1, onePath, index + 1));
+  it('forms the head when 2_000 candidates of 99 paths land on the walk budget', () => {
+    const paths = new Array<string>(99).fill('src/shared.ts');
+    const many = Array.from({ length: 2_000 }, (_, index) => candidate(index + 1, paths, index + 1));
     // Getter-free counter: one visit per candidate and one per changedPaths element.
     let visits = 0;
     for (const item of many) {
       visits += 1 + item.changedPaths.length;
     }
-    expect(many.every((item) => item.changedPaths === onePath)).toBe(true);
+    expect(many.every((item) => item.changedPaths === paths)).toBe(true);
     expect(visits).toBe(200_000);
 
     const result = formBatch(input(many));
     expect(result.kind).toBe('form');
     if (result.kind !== 'form') throw new Error('unreachable');
     expect(result.members.map((member) => member.prNumber)).toEqual([1]);
-    expect(many).toHaveLength(100_000);
+    expect(many).toHaveLength(2_000);
   });
 
   it('refuses 100_000 candidates sharing one 100_000-element changedPaths array', () => {

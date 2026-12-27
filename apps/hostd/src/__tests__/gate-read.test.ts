@@ -231,7 +231,9 @@ describe('gate.list completeness', () => {
   it('a list that stops at the limit says so', async () => {
     const root = mkdtempSync(path.join(TMP_ROOT, 'gate-list-'));
     try {
-      for (let n = 0; n < GATE_LIST_MAX_ENTRIES; n += 1) addJob(root, n);
+      // The limit counts job folders, and one without a record is listed as lost, so most need no file.
+      addJob(root, 0);
+      for (let n = 1; n < GATE_LIST_MAX_ENTRIES; n += 1) mkdirSync(path.join(root, ref(n)), { mode: 0o700 });
       const full = await listOf(root);
       expect(full.entries).toHaveLength(GATE_LIST_MAX_ENTRIES);
       expect(full.truncated).toBe(false);

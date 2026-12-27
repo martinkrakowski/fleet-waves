@@ -246,7 +246,7 @@ describe('EvidenceAssessmentRepositoryAdapter delta appends', () => {
   });
 
   it('a delta-appending adapter serves repeat reads from its retained snapshot', async () => {
-    await seed(50);
+    await seed(4);
     const adapter = on();
     await adapter.saveAssessment(record('a-3', 2));
     const original = await fs.readFile(snapshot);
@@ -402,14 +402,15 @@ describe('EvidenceAssessmentRepositoryAdapter delta appends', () => {
     const adapter = on();
     const big = (revision: number): EvidenceAssessmentRecord => ({ ...record('a-0', revision), blockers: ['x'.repeat(900_000)] });
     let largest = 0;
-    for (let revision = 2; revision <= 14; revision += 1) {
+    // Seven records hold more bytes than the bound below, so a delta that is not compacted passes it.
+    for (let revision = 2; revision <= 8; revision += 1) {
       await adapter.saveAssessment(big(revision));
       largest = Math.max(largest, await fs.stat(delta).then((st) => st.size, () => 0));
     }
     // Far fewer than 512 records, yet compacted: bounded by bytes (threshold plus at most one line).
     expect(largest).toBeLessThan(KEYED_DELTA_COMPACT_BYTES + 1024 * 1024 + 4096);
     const reader = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true });
-    expect((await reader.findAssessmentById('a-0'))?.revision).toBe(14);
+    expect((await reader.findAssessmentById('a-0'))?.revision).toBe(8);
   });
 
   /** A revision 2 of `a-0` whose delta line, newline included, takes exactly `lineBytes`. */

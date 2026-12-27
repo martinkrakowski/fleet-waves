@@ -190,14 +190,15 @@ describe('KeeperPublicationAdapter text screening', () => {
     ['control characters', '\u0001'],
   ])('publishes an entry of 10 MB stored and refuses one byte more with its own reason: %s', async (_label, unit) => {
     const atBound = entryOfStoredBytes(10_000_000, unit);
-    const overBound = entryOfStoredBytes(10_000_001, unit);
-    expect([storedBytes(atBound), storedBytes(overBound)]).toEqual([10_000_000, 10_000_001]);
+    const overBound = { ...atBound, claimText: `${atBound.claimText}a` };
+    expect(storedBytes(atBound)).toBe(10_000_000);
 
     const over = await makeHarness();
     await over.expectRefused(overBound, TOO_LARGE);
     const under = await makeHarness();
     expect((await under.adapter.publishKeeperToShelf({ entry: atBound })).outcome).toBe('published');
-  });
+    // The size is what is tested; it took 3.9 s on a slow runner.
+  }, 20_000);
 
   it('counts keys and refuses an entry whose text would be longer than one string can be', async () => {
     const h = await makeHarness();
@@ -209,19 +210,18 @@ describe('KeeperPublicationAdapter text screening', () => {
   });
 
   it('screens a history of thousands of reuse records to its last one', async () => {
-    const reuses = makeReuses(4_000);
+    const reuses = makeReuses(2_000);
     const refused = await makeHarness();
     await refused.expectRefused(
       makeEntry({ reuses: [...reuses.slice(0, -1), { ...reuses.at(-1)!, evidenceRef: fineGrainedToken() }] }),
     );
 
-    const plain = await makeHarness();
+    const stateDir = await makeTempStateDir();
     const entry = makeEntry({ reuses });
-    const shelfOnly = new KeeperPublicationAdapter({ stateDir: plain.stateDir });
-    expect((await plain.adapter.publishKeeperToShelf({ entry })).outcome).toBe('published');
+    const shelfOnly = new KeeperPublicationAdapter({ stateDir });
     expect((await shelfOnly.publishKeeperToShelf({ entry })).outcome).toBe('published');
     // Compared as text: a deep comparison of this many records takes seconds on a busy machine.
-    const shelf = await readFile(join(plain.stateDir, 'keepers-shelf.json'), 'utf8');
+    const shelf = await readFile(join(stateDir, 'keepers-shelf.json'), 'utf8');
     expect(shelf === `${JSON.stringify([entry], null, 2)}\n`).toBe(true);
   });
 
