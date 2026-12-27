@@ -191,6 +191,8 @@ const RUNTIME_ONLY = new Set([
   "SSH_ASKPASS",
   // Operator-host root bounding API claim target checks, read once when the API runtime is composed; no build or test output depends on it.
   String("FLEET_CLAIM_CHECK_ROOT"),
+  // API process switch requiring a scoped token on live routes, read per request; tests set it for themselves, so no ambient task output depends on it.
+  String("FLEET_API_LIVE_SCOPED_ONLY"),
 ]);
 
 // Credential-shaped names (or their file paths and sockets): never declared in turbo.json, never
