@@ -64,6 +64,11 @@ describe('CB41 CI-fix round in the decider', () => {
     expect(nextLaneRunAction(record(2), facts({ ciFixAvailable: false }), NOW)).toEqual(parked);
   });
 
+  it('waits while the checks beside a quality failure still run, only where it would park', () => {
+    expect(nextLaneRunAction(record(2), facts({ ciFixPending: true }), NOW)).toEqual({ kind: 'wait', reason: 'ci-pending' });
+    expect(nextLaneRunAction(record(1), facts({ attempt: attemptFact({ round: 1 }), ciFixPending: true }), NOW)).toMatchObject({ kind: 'act', step: 'ci' });
+  });
+
   it('a round left keeps today\'s ordinary fix round, flag or not', () => {
     const act = { kind: 'act', step: 'ci', round: 1 };
     expect(nextLaneRunAction(record(1), facts({ attempt: attemptFact({ round: 1 }) }), NOW)).toMatchObject(act);

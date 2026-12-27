@@ -4495,6 +4495,28 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     expect(harness.fixRequests).toHaveLength(0);
   });
 
+  it('a quality failure beside running checks waits, then takes its round or parks by how they end', async () => {
+    const running: HeadCiFailureDetails = { headSha: COMMIT_A, failureClass: 'pending', issues: [] };
+    for (const [ending, expected] of [
+      [SONAR_ISSUES, { outcome: 'acted', step: 'ci', reasonCode: 'ci-failed' }],
+      [{ headSha: COMMIT_A, failureClass: 'other', issues: [] }, { outcome: 'parked', reason: 'ci-failed-no-rounds' }],
+    ] as const) {
+      const { harness } = await spentRoundsHarness(null);
+      let answer: HeadCiFailureDetails = running;
+      Object.assign(harness.deps, { ciFailureDetails: { readHeadCiFailureDetails: async () => answer } });
+      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
+      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
+      answer = ending;
+      expect(await advance(harness)).toMatchObject(expected);
+    }
+  });
+
+  it('running checks do not hold a run whose CI-fix budget is 0', async () => {
+    const { harness, detailReads } = await spentRoundsHarness({ headSha: COMMIT_A, failureClass: 'pending', issues: [] }, { ciFixRounds: 0 });
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ci-failed-no-rounds' });
+    expect(detailReads).toEqual([]);
+  });
+
   it('an unwired or unreadable failure read never opens a CI-fix round', async () => {
     const unreadable = await spentRoundsHarness(null);
     expect(await advance(unreadable.harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });

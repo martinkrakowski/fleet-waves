@@ -698,6 +698,8 @@ export interface LaneRunFacts {
    * absent reads as false, so a test failure or an unreadable failure keeps the park.
    */
   readonly ciFixAvailable?: boolean;
+  /** CB41: as `ciFixAvailable`, but other checks of the head still run, so the choice waits for them; absent reads as false. */
+  readonly ciFixPending?: boolean;
   /**
    * CB49: the retry ordinal of the next `push` at `head12` when the previous push intent was abandoned by an
    * operator resume while the PR still shows another head; absent or null keeps the plain, once-only push key.
@@ -1891,6 +1893,9 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     // CB41: a quality-only CI failure after the review rounds are spent gets its own bounded CI-fix round
     // before the park; the `ci` result below is recorded at the last round and sends the run to `fixing`.
     if (outcome.kind === 'park' && facts.ciFixAvailable !== true) {
+      if (facts.ciFixPending === true) {
+        return wait('ci-pending');
+      }
       return park(outcome.reason, null);
     }
     const attempt = facts.attempt;
