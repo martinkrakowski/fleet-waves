@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { runSpawnOutcome } from '@fleet/evidence-and-acceptance';
+import { REVIEW_JOB_MAX_REQUEST_BYTES } from '@fleet/work-execution';
 import type { ReviewRequest, ReviewRequestResult } from '@fleet/work-execution';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -139,6 +140,40 @@ describe('conductor review-job run', () => {
     expect(code).toBe(1);
     expect(requestReview).not.toHaveBeenCalled();
     expect(exitText()).toBe('error invalid-job -\n');
+  });
+
+  it('a detached job accepts the tier and still refuses an unknown key', async () => {
+    const withTier = JSON.stringify(requestOf({ tier: 2 }));
+    const accepted = await run({ outcome: 'receipt' } as never, { stdin: withTier });
+    expect(accepted.code).toBe(0);
+    expect(accepted.requestReview).toHaveBeenCalledTimes(1);
+    expect(accepted.requestReview.mock.calls[0]?.[0]).toEqual(requestOf({ tier: 2 }));
+    rmSync(join(job, 'exit'));
+    for (const key of ['extra', '__proto__', 'constructor', 'prototype']) {
+      const stdin = `${withTier.slice(0, -1)},"${key}":1`;
+      const refused = await run({ outcome: 'receipt' } as never, { stdin });
+      expect(refused.code).toBe(1);
+      expect(refused.requestReview).not.toHaveBeenCalled();
+      expect(exitText()).toBe('error invalid-job -\n');
+      rmSync(join(job, 'exit'));
+    }
+  });
+
+  it('keeps the existing limit on the job input and reads no more than it', async () => {
+    const stdin = JSON.stringify(requestOf({ tier: 2 }));
+    let limit = 0;
+    const requestReview = vi.fn(async (): Promise<ReviewRequestResult> => ({ outcome: 'no-receipt', reason: 'review-unavailable', detail: null }));
+    const runtime = { conductor: { reviewRequest: { requestReview } } } as unknown as FleetCliRuntime;
+    const io: CliIo = { stdout: () => undefined, stderr: () => undefined };
+    const code = await reviewJobRunCommand(argvOf({ '--digest': sha(stdin) }), io, runtime, {}, {
+      readStdin: async (maxBytes) => {
+        limit = maxBytes;
+        return stdin;
+      },
+    });
+    expect(code).toBe(0);
+    expect(limit).toBe(512 * 1024);
+    expect(limit).toBe(REVIEW_JOB_MAX_REQUEST_BYTES);
   });
 
   it('refuses a meta record that is too large or whose times no job can have, and never reviews', async () => {
