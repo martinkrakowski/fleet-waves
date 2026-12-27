@@ -101,6 +101,94 @@ interface SettledLine {
 
 type JournalLine = ReservedLine | SettledLine;
 
+/**
+ * Serialized journal lines that the parser refuses: a required field is
+ * missing, null or the wrong type, an optional field has the wrong type, or a
+ * declared array is given an array-like object. Each line parses as JSON and
+ * fails the strict field validation with MalformedReceiptLineError.
+ */
+const REFUSED_JOURNAL_LINES: readonly (readonly [string, string])[] = [
+  [
+    'a missing required field',
+    JSON.stringify({
+      kind: 'reserved',
+      assumedCostUsd: 0.25,
+      stateSha256: SHA_A,
+      at: '2026-01-15T10:00:00.000Z',
+    }),
+  ],
+  [
+    'a null field',
+    JSON.stringify({
+      kind: 'reserved',
+      id: null,
+      assumedCostUsd: 0.25,
+      stateSha256: SHA_A,
+      at: '2026-01-15T10:00:00.000Z',
+    }),
+  ],
+  [
+    'a wrong-type field',
+    JSON.stringify({
+      kind: 'reserved',
+      id: 'bad-reservation',
+      assumedCostUsd: '0.25',
+      stateSha256: SHA_A,
+      at: '2026-01-15T10:00:00.000Z',
+    }),
+  ],
+  [
+    'a wrong-type optional field',
+    JSON.stringify({
+      kind: 'settled',
+      reservationId: 'other',
+      consumer: 'knowledge-ranking',
+      contextRef: CONTEXT_REF,
+      provider: 'jev',
+      model: 'typesafe/jev-1.14',
+      costUsd: 0.25,
+      estimated: false,
+      latencyMs: '12',
+      lexicalOrder: ['bk-1'],
+      decidedOrder: ['bk-1'],
+      at: '2026-01-15T10:00:00.000Z',
+    }),
+  ],
+  [
+    'an array-like value for a declared array',
+    JSON.stringify({
+      kind: 'settled',
+      reservationId: 'other',
+      consumer: 'knowledge-ranking',
+      contextRef: CONTEXT_REF,
+      provider: 'jev',
+      model: 'typesafe/jev-1.14',
+      costUsd: 0.25,
+      estimated: false,
+      lexicalOrder: { '0': 'bk-1', length: 1 },
+      decidedOrder: ['bk-1'],
+      at: '2026-01-15T10:00:00.000Z',
+    }),
+  ],
+  [
+    'an array-like optional array value',
+    JSON.stringify({
+      kind: 'settled',
+      reservationId: 'other',
+      consumer: 'knowledge-ranking',
+      contextRef: CONTEXT_REF,
+      provider: 'jev',
+      model: 'typesafe/jev-1.14',
+      costUsd: 0.25,
+      estimated: false,
+      questionKinds: { '0': 'score', length: 1 },
+      lexicalOrder: ['bk-1'],
+      decidedOrder: ['bk-1'],
+      at: '2026-01-15T10:00:00.000Z',
+    }),
+  ],
+];
+
 async function readJournalLines(stateDir: string, month: string): Promise<JournalLine[]> {
   const raw = await fs.readFile(path.join(stateDir, 'decision-receipts', `${month}.jsonl`), 'utf8');
   return raw
@@ -565,6 +653,110 @@ describe('FileDecisionReceiptJournalAdapter', () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]?.kind).toBe('reserved');
     expect(await fs.readFile(previousPath, 'utf8')).toBe(corrupted);
+  });
+
+  it.each(REFUSED_JOURNAL_LINES)(
+    'refuses a journal line with %s and appends nothing on settle',
+    async (_caseName, line) => {
+      const adapter = new FileDecisionReceiptJournalAdapter(
+        tempDir,
+        () => new Date('2026-01-15T10:00:00.000Z'),
+      );
+      const reserved = await adapter.reserve({
+        assumedCostUsd: 0.25,
+        monthlyBudgetUsd: 1,
+        stateSha256: SHA_A,
+      });
+      if (!reserved.ok) throw new Error('reserve below budget must succeed');
+      const filePath = path.join(tempDir, 'decision-receipts', '2026-01.jsonl');
+      await fs.appendFile(filePath, `${line}\n`, 'utf8');
+      const before = await fs.readFile(filePath, 'utf8');
+
+      await expect(
+        adapter.settle(reserved.reservationId, rankingReceipt({ costUsd: 0.125 })),
+      ).rejects.toThrow(MalformedReceiptLineError);
+
+      expect(await fs.readFile(filePath, 'utf8')).toBe(before);
+      const lines = await readJournalLines(tempDir, '2026-01');
+      expect(lines).toHaveLength(2);
+      expect(lines[0]?.kind).toBe('reserved');
+      expect(lines[1]).toBeDefined();
+    },
+  );
+
+  it('ignores an unknown key on a serialized line and parses its declared fields', async () => {
+    const filePath = path.join(tempDir, 'decision-receipts', '2026-01.jsonl');
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(
+      filePath,
+      `${JSON.stringify({
+        kind: 'settled',
+        reservationId: 'orphan',
+        consumer: KNOWLEDGE_RANKING_CONSUMER,
+        contextRef: CONTEXT_REF,
+        provider: 'jev',
+        model: 'typesafe/jev-1.14',
+        costUsd: 0.25,
+        estimated: false,
+        lexicalOrder: ['bk-1'],
+        decidedOrder: ['bk-1'],
+        at: '2026-01-02T00:00:00.000Z',
+        unexpectedKey: { nested: true },
+      })}\n`,
+      'utf8',
+    );
+    const adapter = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      () => new Date('2026-01-15T10:00:00.000Z'),
+    );
+
+    expect(await adapter.monthSpendUsd(new Date('2026-01-20T00:00:00.000Z'))).toBe(0.25);
+    const snapshot = await adapter.readJournal({ consumer: KNOWLEDGE_RANKING_CONSUMER });
+    expect(snapshot.skippedLines).toBe(0);
+    expect(snapshot.receipts).toHaveLength(1);
+    expect(snapshot.receipts[0]).toMatchObject({
+      consumer: KNOWLEDGE_RANKING_CONSUMER,
+      contextRef: CONTEXT_REF,
+      provider: 'jev',
+      model: 'typesafe/jev-1.14',
+      costUsd: 0.25,
+      estimated: false,
+      lexicalOrder: ['bk-1'],
+      decidedOrder: ['bk-1'],
+    });
+    expect(Object.hasOwn(snapshot.receipts[0] ?? {}, 'unexpectedKey')).toBe(false);
+  });
+
+  it('ignores reserved keys on a serialized line without prototype pollution', async () => {
+    const filePath = path.join(tempDir, 'decision-receipts', '2026-01.jsonl');
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(
+      filePath,
+      `${[
+        '{"kind":"settled","reservationId":"orphan","consumer":"knowledge-ranking",',
+        `"contextRef":${JSON.stringify(CONTEXT_REF)},"provider":"jev",`,
+        '"model":"typesafe/jev-1.14","costUsd":0.25,"estimated":false,',
+        '"lexicalOrder":["bk-1"],"decidedOrder":["bk-1"],',
+        '"at":"2026-01-02T00:00:00.000Z",',
+        '"__proto__":{"polluted":true},"constructor":"ignored","prototype":"ignored"}\n',
+      ].join('')}`,
+      'utf8',
+    );
+    const adapter = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      () => new Date('2026-01-15T10:00:00.000Z'),
+    );
+
+    expect(await adapter.monthSpendUsd(new Date('2026-01-20T00:00:00.000Z'))).toBe(0.25);
+    const snapshot = await adapter.readJournal({ consumer: KNOWLEDGE_RANKING_CONSUMER });
+    expect(snapshot.skippedLines).toBe(0);
+    expect(snapshot.receipts).toHaveLength(1);
+    expect(snapshot.receipts[0]?.costUsd).toBe(0.25);
+    expect(snapshot.receipts[0]?.contextRef).toBe(CONTEXT_REF);
+    expect(Object.hasOwn({}, 'polluted')).toBe(false);
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      expect(Object.hasOwn(snapshot.receipts[0] ?? {}, key)).toBe(false);
+    }
   });
 
   it('writes exactly the declared key sets for a reserved and a settled line', async () => {
