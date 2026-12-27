@@ -1,12 +1,13 @@
 // Implemented for lane bk-usecases-adapters (migration step 6); refined for lane o1-shelf (plan D1):
-// the secret-pattern refusal moved here and scans every text field of an entry before any provider.
+// the secret-pattern refusal moved here and scans every string value of an entry before any provider.
 /**
  * KeeperPublicationAdapter implements KeeperPublicationPort: attributed
  * keeper entries go to an injected publish callback or an optional local
  * shelf file (`keepers-shelf.json`) under stateDir. Before any provider
- * runs, every text field of the entry (claimText, dispositionReason and
- * every string inside checks and reuses) is scanned against SECRET_PATTERNS;
- * a matching entry is refused with `retryable: false` and written nowhere.
+ * runs, every string value of the entry (path prefixes, checker id and all
+ * other fields included) is scanned raw and whitespace-folded against
+ * `containsSecretShape` and `LANE_DIFF_SECRET_PATTERNS`; a matching entry is
+ * refused with `retryable: false` and written nowhere.
  * When an injected publish callback fails or throws and fallbackToShelfFile
  * is enabled, entries are also appended to stateDir/keepers-shelf.json for
  * reconciliation. Failed delivery is returned for reconciliation —
@@ -15,7 +16,11 @@
 
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { SECRET_PATTERNS } from '@fleet/shared';
+import {
+  LANE_DIFF_SECRET_PATTERNS,
+  containsSecretShape,
+  normaliseForScreen,
+} from '@fleet/shared';
 import { withFileLock, writeJsonAtomically } from './file-store.js';
 import type { KnowledgeEntryRecord } from '../../domain/knowledge-records.js';
 import type {
@@ -156,35 +161,23 @@ export class KeeperPublicationAdapter implements KeeperPublicationPort {
   }
 }
 
-/** True when any text field of the entry matches a secret pattern. */
+/** True when any string value of the entry matches a secret pattern, raw or folded. */
 function entryMatchesSecretPattern(entry: KnowledgeEntryRecord): boolean {
-  return collectEntryTextFields(entry).some((text) =>
-    SECRET_PATTERNS.some((pattern) => pattern.test(text)),
+  const texts: string[] = [];
+  collectStrings(entry, texts);
+  return texts.some(
+    (text) => matchesSecretShape(text) || matchesSecretShape(normaliseForScreen(text)),
   );
 }
 
-/**
- * Collects every text field of an entry: claimText, dispositionReason and
- * every string inside checks and reuses (walked recursively so nested
- * records stay covered).
- */
-function collectEntryTextFields(entry: KnowledgeEntryRecord): string[] {
-  const texts: string[] = [];
-  if (typeof entry.claimText === 'string') {
-    texts.push(entry.claimText);
-  }
-  if (typeof entry.dispositionReason === 'string') {
-    texts.push(entry.dispositionReason);
-  }
-  for (const group of [entry.checks, entry.reuses]) {
-    if (!Array.isArray(group)) continue;
-    for (const record of group) {
-      collectStrings(record, texts);
-    }
-  }
-  return texts;
+function matchesSecretShape(text: string): boolean {
+  return (
+    containsSecretShape(text)
+    || LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(text))
+  );
 }
 
+/** Collects every string value anywhere in the entry, walking objects and arrays recursively. */
 function collectStrings(value: unknown, into: string[]): void {
   if (typeof value === 'string') {
     into.push(value);
