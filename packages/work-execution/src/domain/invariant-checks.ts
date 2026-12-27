@@ -1,5 +1,5 @@
 /**
- * Pure sentinel invariant checks (INV1..INV19, INV21, INV23 and INV24). One typed snapshot of probe
+ * Pure sentinel invariant checks (INV1..INV19 and INV21..INV24). One typed snapshot of probe
  * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
@@ -37,7 +37,8 @@ export const INVARIANT_IDS = [
   "INV18",
   "INV19",
   "INV21",
-  // INV20 and INV22 are taken by checks that are planned or under review.
+  "INV22",
+  // INV20 is taken by a check that is planned or under review.
   "INV23",
   "INV24",
 ] as const;
@@ -116,6 +117,10 @@ export interface InvariantThresholds {
   readonly gateRepeatWindowMinutes: number;
   /** INV24: a work order that never started counts as stranded only after this many minutes of waiting. */
   readonly strandedOrderMinutes: number;
+  /** INV22: an advisory open without acknowledgement for more than this many minutes fails the check. */
+  readonly advisoryOpenUnackedMinutes: number;
+  /** INV22: an advisory acting for more than this many minutes without recovering fails the check. */
+  readonly advisoryActingMinutes: number;
 }
 
 export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
@@ -142,6 +147,8 @@ export const DEFAULT_INVARIANT_THRESHOLDS: InvariantThresholds = Object.freeze({
   gateRepeatMinRuns: 3,
   gateRepeatWindowMinutes: 60,
   strandedOrderMinutes: 60,
+  advisoryOpenUnackedMinutes: 120,
+  advisoryActingMinutes: 1440,
 });
 
 export interface InvariantSnapshot {
@@ -273,7 +280,7 @@ export interface InvariantSnapshot {
     readonly pending: number;
     readonly lastExportAtIso: string | null;
   }>;
-  /** The stored advisory conditions' state and times, for the advisory-age check. No check reads it yet. */
+  /** INV22: the stored advisory conditions' state and times, at most 512 rows. */
   readonly advisoryAge?: InvariantProbe<
     readonly {
       readonly state: "open" | "acknowledged" | "acting" | "recovered" | "stale";
@@ -356,6 +363,7 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV18: "gateRepeatFailures",
   INV19: "telemetryExport",
   INV21: "legacyRootWrites",
+  INV22: "advisoryAge",
   INV23: "scheduledJobs",
   INV24: "strandedWorkOrders",
 };
@@ -1208,6 +1216,62 @@ function inv21Armed(p: Rec): Outcome {
   };
 }
 
+const ADVISORY_AGE_ROW_KEYS: readonly string[] = ["state", "openedAtIso", "actingAtIso"];
+const ADVISORY_AGE_STATES: readonly string[] = ["open", "acknowledged", "acting", "recovered", "stale"];
+const ADVISORY_AGE_MAX_ROWS = 512;
+
+/**
+ * INV22: advisories stuck in one state too long. An open advisory counts once it has waited
+ * unacknowledged for more than the configured minutes, an acting one once it has acted for more
+ * than its own limit without recovering; acknowledged, recovered and stale rows never count.
+ * A malformed row makes the whole reading unknown, and a time after now is unknown, never ok,
+ * unless another row already fails the check.
+ */
+function inv22(p: unknown, t: Thresholds, nowMs: number): Outcome {
+  if (!Array.isArray(p) || p.length > ADVISORY_AGE_MAX_ROWS) return MALFORMED;
+  let openOverdue = 0;
+  let actingOverdue = 0;
+  let oldestMs = 0;
+  let future = false;
+  for (const raw of p as unknown[]) {
+    if (!isRec(raw)) return MALFORMED;
+    if (Object.keys(raw).some((key) => !ADVISORY_AGE_ROW_KEYS.includes(key))) return MALFORMED;
+    const state = own(raw, "state");
+    const openedAtIso = own(raw, "openedAtIso");
+    const actingAtIso = own(raw, "actingAtIso");
+    if (typeof state !== "string" || !ADVISORY_AGE_STATES.includes(state)) return MALFORMED;
+    if (!isZonedIsoDateTime(openedAtIso)) return MALFORMED;
+    if (actingAtIso !== null && !isZonedIsoDateTime(actingAtIso)) return MALFORMED;
+    // An acting row is judged by when it started acting; without that time it cannot be judged at all.
+    if (state === "acting" && actingAtIso === null) return MALFORMED;
+    const openedMs = Date.parse(openedAtIso);
+    if (openedMs > nowMs + GATE_CLOCK_SLACK_MS) future = true;
+    const actingMs = actingAtIso === null ? null : Date.parse(actingAtIso);
+    if (actingMs !== null && actingMs > nowMs + GATE_CLOCK_SLACK_MS) future = true;
+    const openedAgeMs = nowMs - openedMs;
+    if (state === "open" && openedAgeMs > t.advisoryOpenUnackedMinutes * 60_000) {
+      openOverdue += 1;
+      oldestMs = Math.max(oldestMs, openedAgeMs);
+    }
+    if (state === "acting" && actingMs !== null && nowMs - actingMs > t.advisoryActingMinutes * 60_000) {
+      actingOverdue += 1;
+      oldestMs = Math.max(oldestMs, nowMs - actingMs);
+    }
+  }
+  const overdue = openOverdue + actingOverdue;
+  if (overdue === 0 && future) return FUTURE_RUN;
+  return {
+    verdict: overdue > 0 ? "fail" : "ok",
+    evidence: [
+      `open=${openOverdue}`,
+      `acting=${actingOverdue}`,
+      `oldestMin=${overdue === 0 ? 0 : Math.floor(oldestMs / 60_000)}`,
+      `openLimitMin=${t.advisoryOpenUnackedMinutes}`,
+      `actingLimitMin=${t.advisoryActingMinutes}`,
+    ],
+  };
+}
+
 const SCHEDULED_JOBS_EVIDENCE_FINDINGS = 4;
 
 /** INV23: any settled finding fails; with none, a listed host that was not read, by design or not, is unknown and never ok. */
@@ -1360,8 +1424,12 @@ function readThresholds(raw: unknown): Thresholds | null {
   const gateRepeatMinRuns = int(pick("gateRepeatMinRuns"), 3, 1, 64);
   const gateRepeatWindowMinutes = int(pick("gateRepeatWindowMinutes"), 60, 1, 60);
   const strandedOrderMinutes = int(pick("strandedOrderMinutes"), 60, 1, 10_080);
+  const advisoryOpenUnackedMinutes = int(pick("advisoryOpenUnackedMinutes"), 120, 1, 10_080);
+  const advisoryActingMinutes = int(pick("advisoryActingMinutes"), 1440, 1, 43_200);
   if (
     strandedOrderMinutes === null ||
+    advisoryOpenUnackedMinutes === null ||
+    advisoryActingMinutes === null ||
     gateRepeatMinRuns === null ||
     gateRepeatWindowMinutes === null ||
     leaseLapse === null ||
@@ -1422,6 +1490,8 @@ function readThresholds(raw: unknown): Thresholds | null {
     gateRepeatMinRuns,
     gateRepeatWindowMinutes,
     strandedOrderMinutes,
+    advisoryOpenUnackedMinutes,
+    advisoryActingMinutes,
   };
 }
 
@@ -1532,6 +1602,9 @@ export function evaluateInvariants(
             break;
           case "INV21":
             outcome = inv21(probe);
+            break;
+          case "INV22":
+            outcome = inv22(probe, t, nowMs);
             break;
           case "INV23":
             outcome = inv23(probe);
