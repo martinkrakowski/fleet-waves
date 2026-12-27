@@ -4,6 +4,7 @@
  * or non-regular `journal/` entry refuses with exit 1, a fixed message and no scratch directory left.
  */
 
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promises as fs, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -68,6 +69,24 @@ async function runDryRun(
   return { code, stdout: captured.outLines.join(''), stderr: captured.errLines.join('') };
 }
 
+/** The dry-run must finish promptly even when a FIFO stands in for a state store. */
+async function runDryRunWithinTwoSeconds(
+  runtime: FleetCliRuntime,
+  cliOptions: Omit<ConductorCliOptions, 'now'>,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('the dry-run did not finish within two seconds')), 2_000);
+  });
+  try {
+    return await Promise.race([runDryRun(runtime, cliOptions), deadline]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 const ENTRY = (id: string) => ({
   id,
   attemptId: 'attempt-1',
@@ -121,7 +140,7 @@ function dryRunScratchDirs(): string[] {
   return readdirSync(tmpdir()).filter((name) => name.startsWith('fleet-v2-conductor-dry-run-'));
 }
 
-describe('conductor run --dry-run copies the segmented journal', { timeout: 30_000 }, () => {
+describe('conductor run --dry-run copies state stores safely', { timeout: 30_000 }, () => {
   const savedTmpdir = process.env.TMPDIR;
   let privateTmp = '';
   let dir = '';
@@ -345,5 +364,72 @@ describe('conductor run --dry-run copies the segmented journal', { timeout: 30_0
     expect(replaced).not.toBeNull();
     expect(journalFiles(journalDir).get(replaced!)).not.toBe(original.get(replaced!));
     expect(copiedHash).toBe(original.get(replaced!));
+  });
+
+  it('refuses a symlinked store file', async () => {
+    const storePath = path.join(dir, 'attempts.json');
+    const missingTarget = path.join(privateTmp, 'missing-attempts.json');
+    await fs.symlink(missingTarget, storePath);
+    const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
+    const scratchBefore = dryRunScratchDirs();
+
+    const result = await runDryRun(runtime, { stateDir: dir, sleep: async () => undefined });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr.split('\n')[0]).toBe('conductor run --dry-run could not copy the state stores');
+    expect(result.stderr).not.toContain(dir);
+    expect((await fs.lstat(storePath)).isSymbolicLink()).toBe(true);
+    expect(dryRunScratchDirs()).toEqual(scratchBefore);
+  });
+
+  it('refuses a non-regular store file without hanging', async () => {
+    const storePath = path.join(dir, 'attempts.json');
+    const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
+    const scratchBefore = dryRunScratchDirs();
+
+    await fs.mkdir(storePath);
+    const directoryResult = await runDryRunWithinTwoSeconds(runtime, {
+      stateDir: dir,
+      sleep: async () => undefined,
+    });
+    expect(directoryResult.code).toBe(1);
+    expect(directoryResult.stderr.split('\n')[0]).toBe('conductor run --dry-run could not copy the state stores');
+    expect(directoryResult.stderr).not.toContain(dir);
+    expect((await fs.lstat(storePath)).isDirectory()).toBe(true);
+    expect(dryRunScratchDirs()).toEqual(scratchBefore);
+
+    await fs.rm(storePath, { recursive: true });
+    execFileSync('mkfifo', [storePath]);
+    const fifoResult = await runDryRunWithinTwoSeconds(runtime, {
+      stateDir: dir,
+      sleep: async () => undefined,
+    });
+    expect(fifoResult.code).toBe(1);
+    expect(fifoResult.stderr.split('\n')[0]).toBe('conductor run --dry-run could not copy the state stores');
+    expect(fifoResult.stderr).not.toContain(dir);
+    expect((await fs.lstat(storePath)).isFIFO()).toBe(true);
+    expect(dryRunScratchDirs()).toEqual(scratchBefore);
+  });
+
+  it('still skips a missing store file', async () => {
+    await fs.writeFile(path.join(dir, 'work-orders.json'), '[]\n', 'utf8');
+    const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
+    let scratchEntries: string[] = [];
+    let copiedBytes: string | undefined;
+
+    const result = await runDryRun(runtime, { stateDir: dir, sleep: async () => undefined }, () => {
+      const [scratch] = dryRunScratchDirs();
+      if (scratch !== undefined) {
+        const scratchPath = path.join(tmpdir(), scratch);
+        scratchEntries = readdirSync(scratchPath);
+        copiedBytes = readFileSync(path.join(scratchPath, 'work-orders.json'), 'utf8');
+      }
+    });
+
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe('');
+    expect(scratchEntries).toContain('work-orders.json');
+    expect(scratchEntries).not.toContain('attempts.json');
+    expect(copiedBytes).toBe('[]\n');
   });
 });
