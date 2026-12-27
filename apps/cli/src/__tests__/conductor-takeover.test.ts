@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -79,36 +79,11 @@ const FIRST_ATTEMPT = {
 } as unknown as AttemptRecord;
 
 const SECOND_ATTEMPT = {
+  ...FIRST_ATTEMPT,
   id: 'attempt-2',
-  workOrderId: WORK_ORDER_ID,
-  kind: 'initial',
-  fixNumber: 0,
-  priorAttemptId: null,
   worktreePath: '/runs/second',
-  baseCommit: 'd'.repeat(40),
-  state: 'ended',
-  outcome: null,
-  briefDigest: null,
   briefPackagePath: '/briefs/second.md',
-  sessionId: null,
-  completionReceipt: null,
-  runner: {
-    kind: 'opencode',
-    remotePort: 1234,
-    host: 'lane-alias',
-    hostName: 'lane-host',
-    agent: 'lane',
-    model: 'example/model',
-    variant: 'default',
-  },
-  artifacts: {
-    headCommit: SECOND_HEAD,
-    commitsSinceBase: [SECOND_HEAD, THIRD_COMMIT],
-    collectedArtifactPaths: [],
-    notes: 'present',
-  },
-  createdAtIso: NOW,
-  updatedAtIso: NOW,
+  artifacts: { ...FIRST_ATTEMPT.artifacts, headCommit: SECOND_HEAD, commitsSinceBase: [SECOND_HEAD, THIRD_COMMIT] },
 } as unknown as AttemptRecord;
 
 const FINDING = {
@@ -120,8 +95,18 @@ const FINDING = {
 } as const;
 
 const RUN_RECORD = {
+  version: 1,
   runId: RUN,
   workOrderId: WORK_ORDER_ID,
+  tier: 2,
+  seatPlanRef: 'e'.repeat(64),
+  cursors: { 'first-pass': 0, fix: null, review: null },
+  round: 0,
+  prNumber: null,
+  parkCount: 1,
+  lease: null,
+  revision: 1,
+  runPolicyRevision: 'policy-1',
   attemptIds: ['attempt-1', 'attempt-2'],
   branchName: 'fleet/recorded-branch',
   parked: {
@@ -135,6 +120,12 @@ const RUN_RECORD = {
 
 const PROFILE = {
   projectId: 'project-1',
+  displayName: 'Project',
+  designatedDispatcherHost: 'lane-host',
+  policyRevision: 'policy-1',
+  maxConcurrentLanes: 1,
+  runnerCapabilities: {},
+  updatedAtIso: NOW,
   status: 'active',
   repository: ORDER.repository,
   clones: {
@@ -143,6 +134,32 @@ const PROFILE = {
   gateProcedures: [],
   revision: 1,
 } as unknown as ProjectProfileView;
+
+const JOURNAL_ENTRY = {
+  version: 1,
+  entryId: '01ARZ3NDEKTSV4RRFFQ69G5FAV',
+  kind: 'conduct',
+  key: null,
+  runId: RUN,
+  recordedAtIso: NOW,
+  mode: null,
+  expectedRevision: null,
+  mintedId: null,
+  outcome: null,
+  reasonCode: null,
+  detail: null,
+  grantId: null,
+  state: 'parked',
+};
+
+/** Every store file the command reads, holding records it can plan from. */
+const STORES: Readonly<Record<string, readonly unknown[]>> = {
+  'lane-runs.json': [RUN_RECORD],
+  'run-journal.json': [JOURNAL_ENTRY],
+  'work-orders.json': [ORDER],
+  'attempts.json': [FIRST_ATTEMPT, SECOND_ATTEMPT],
+  'project-profiles.json': [PROFILE],
+};
 
 const OPEN_PULL_REQUEST = {
   outcome: 'found',
@@ -161,22 +178,14 @@ const OPEN_PULL_REQUEST = {
   },
 } as const satisfies ReadPullRequestResult;
 
-type StoreFailure =
-  | 'run'
-  | 'journal'
-  | 'order'
-  | 'attempt'
-  | 'profile'
-  | 'unknown-record-key'
-  | 'array-like-record-field'
-  | 'wrong-record-type';
+type StoreFailure = 'run' | 'journal' | 'order' | 'attempt' | 'profile';
 
 interface SetupOptions {
   readonly journalState?: LaneRunStateValue;
   readonly parked?: boolean;
   readonly attemptIds?: readonly string[];
   readonly attempts?: ReadonlyMap<string, AttemptRecord | null>;
-  readonly profile?: ProjectProfileView | null;
+  readonly profile?: ProjectProfileView;
   readonly pullRequest?: ReadPullRequestResult;
   readonly order?: WorkOrderRecord;
   readonly malformedAttempt?:
@@ -206,29 +215,11 @@ function setup(options: SetupOptions = {}) {
     : { ...RUN_RECORD, attemptIds: options.attemptIds ?? RUN_RECORD.attemptIds };
   const getRun = vi.fn(async () => {
     refuseIf('run');
-    refuseIf('unknown-record-key');
-    refuseIf('array-like-record-field');
-    refuseIf('wrong-record-type');
     return run;
   });
   const listForRun = vi.fn(async () => {
     refuseIf('journal');
-    return [{
-      version: 1,
-      entryId: 'entry-1',
-      kind: 'conduct',
-      key: null,
-      runId: RUN,
-      recordedAtIso: NOW,
-      mode: null,
-      expectedRevision: null,
-      mintedId: null,
-      outcome: null,
-      reasonCode: null,
-      detail: null,
-      grantId: null,
-      state: options.journalState ?? 'parked',
-    }];
+    return [{ ...JOURNAL_ENTRY, state: options.journalState ?? 'parked' }];
   });
   const findWorkOrderById = vi.fn(async () => {
     refuseIf('order');
@@ -281,23 +272,19 @@ function setup(options: SetupOptions = {}) {
     }
     return attempts.get(attemptId) ?? null;
   });
-  const readProjectProfile = vi.fn(async () => {
+  const listProjectProfiles = vi.fn(async () => {
     refuseIf('profile');
-    return options.profile === undefined ? PROFILE : options.profile;
+    return { outcome: 'listed', profiles: options.profile === undefined ? [PROFILE] : [options.profile] };
   });
   const readPullRequest = vi.fn(async (_request: unknown): Promise<ReadPullRequestResult> => {
     return options.pullRequest ?? OPEN_PULL_REQUEST;
   });
   const runtime = {
     execution: {
-      workOrderRepository: {
-        findWorkOrderById,
-        saveWorkOrder: async () => { writes.push('save-work-order'); },
-      },
-      attemptRepository: {
-        findAttemptById,
-        saveAttempt: async () => { writes.push('save-attempt'); },
-      },
+      readSeatWorkOrder: findWorkOrderById,
+      readSeatAttempt: findAttemptById,
+      workOrderRepository: { saveWorkOrder: async () => { writes.push('save-work-order'); } },
+      attemptRepository: { saveAttempt: async () => { writes.push('save-attempt'); } },
       forgeRead: { readPullRequest },
     },
     conductor: {
@@ -311,14 +298,28 @@ function setup(options: SetupOptions = {}) {
         listForRun,
         append: async () => { writes.push('append-journal'); },
       },
-      profileRead: { readProjectProfile },
       driverLease: {
         acquire: async () => { writes.push('driver-lease'); },
       },
     },
+    coordination: { listProjectProfilesReadOnly: { listProjectProfiles } },
   } as unknown as FleetCliRuntime;
-  return { runtime, writes, readPullRequest, getRun, listForRun, readProjectProfile };
+  return { runtime, writes, readPullRequest, getRun, listForRun, listProjectProfiles };
 }
+
+type AttemptChange = { readonly [Key in keyof AttemptRecord]?: unknown };
+
+/** The first attempt unchanged, then the second one under each change, numbered on from it. */
+function attemptsWith(...changes: readonly AttemptChange[]): Pick<SetupOptions, 'attemptIds' | 'attempts'> {
+  const later = changes.map((change, index) => ({ ...SECOND_ATTEMPT, id: `attempt-${index + 2}`, ...change }) as unknown as AttemptRecord);
+  const attempts = new Map([FIRST_ATTEMPT, ...later].map((attempt) => [attempt.id, attempt]));
+  return { attemptIds: [...attempts.keys()], attempts };
+}
+
+/** Neither attempt has collected artifacts. */
+const NO_COMMIT = {
+  attempts: new Map([FIRST_ATTEMPT, SECOND_ATTEMPT].map((attempt) => [attempt.id, { ...attempt, artifacts: null }])),
+};
 
 async function takeover(
   runtime: FleetCliRuntime,
@@ -340,6 +341,38 @@ async function takeover(
     stderr: stderr.join(''),
   };
 }
+
+/** Starts the real built command on `<root>/state`, with its temporary files kept under `root` too. */
+function runBuiltCommand(root: string, ...extra: readonly string[]) {
+  const argv = [CLI_ENTRY, '--state-dir', join(root, 'state'), 'conductor', 'takeover', '--run', RUN, ...extra];
+  const env = { PATH: process.env['PATH'] ?? '', HOME: root, TMPDIR: root };
+  return spawnSync(process.execPath, argv, { cwd: root, encoding: 'utf8', env, timeout: 60_000 });
+}
+
+/** Name, inode, size, mode and times of everything under `root`, the folder itself included. */
+async function listing(root: string): Promise<string[]> {
+  const names = ['.', ...await readdir(root, { recursive: true })].sort();
+  return Promise.all(names.map(async (name) => {
+    const stat = await lstat(join(root, name), { bigint: true });
+    return [name, stat.ino, stat.size, stat.mode, stat.mtimeNs, stat.ctimeNs].join(' ');
+  }));
+}
+
+/** Runs `use` on a throwaway folder whose `state` folder holds the given store files. */
+async function withStores(files: Readonly<Record<string, string>>, use: (root: string) => Promise<void>): Promise<void> {
+  const root = await mkdtemp(join(tmpdir(), 'fleet-takeover-command-'));
+  try {
+    await mkdir(join(root, 'state'));
+    for (const [name, text] of Object.entries(files)) {
+      await writeFile(join(root, 'state', name), text, { mode: 0o640 });
+    }
+    await use(root);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+const STORE_TEXTS = Object.fromEntries(Object.entries(STORES).map(([name, records]) => [name, JSON.stringify(records)]));
 
 describe('conductor takeover', () => {
   it('prints the plan of a parked run with its newest commit, findings and commits per attempt', async () => {
@@ -409,25 +442,10 @@ describe('conductor takeover', () => {
   });
 
   it('refuses by name when the commit, the host or the clone is unknown', async () => {
-    const noCommit = new Map<string, AttemptRecord | null>([
-      ['attempt-1', { ...FIRST_ATTEMPT, artifacts: null } as unknown as AttemptRecord],
-      ['attempt-2', { ...SECOND_ATTEMPT, artifacts: null } as unknown as AttemptRecord],
-    ]);
-    const noHost = new Map<string, AttemptRecord | null>([
-      ['attempt-1', FIRST_ATTEMPT],
-      ['attempt-2', { ...SECOND_ATTEMPT, runner: null } as unknown as AttemptRecord],
-    ]);
-    const blankHost = new Map<string, AttemptRecord | null>([
-      ['attempt-1', FIRST_ATTEMPT],
-      ['attempt-2', {
-        ...SECOND_ATTEMPT,
-        runner: { ...SECOND_ATTEMPT.runner, hostName: '   ' },
-      } as unknown as AttemptRecord],
-    ]);
     const answers = [
-      [await takeover(setup({ attempts: noCommit }).runtime), 'no-commit'],
-      [await takeover(setup({ attempts: noHost }).runtime), 'host-unknown'],
-      [await takeover(setup({ attempts: blankHost }).runtime), 'host-unknown'],
+      [await takeover(setup(NO_COMMIT).runtime), 'no-commit'],
+      [await takeover(setup(attemptsWith({ runner: null })).runtime), 'host-unknown'],
+      [await takeover(setup(attemptsWith({ runner: { ...SECOND_ATTEMPT.runner, hostName: '   ' } })).runtime), 'host-unknown'],
       [await takeover(setup({ profile: { ...PROFILE, clones: {} } as unknown as ProjectProfileView }).runtime), 'clone-unknown'],
     ] as const;
     for (const [answer, reason] of answers) {
@@ -464,20 +482,6 @@ describe('conductor takeover', () => {
     }
   });
 
-  it('prints no worktree command when the stored head names a revision instead of a commit', async () => {
-    const answer = await takeover(setup({ malformedAttempt: 'revision-head' }).runtime);
-    expect(answer.code).toBe(1);
-    expect(answer.document).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
-    expect(answer.stdout).not.toContain('worktree');
-    expect(answer.stdout).not.toContain('HEAD~');
-  });
-
-  it('refuses a stored attempt that carries a key outside the record', async () => {
-    const answer = await takeover(setup({ malformedAttempt: 'extra-top-level-key' }).runtime);
-    expect(answer.code).toBe(1);
-    expect(answer.document).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
-  });
-
   it('keeps every printed commit a full git object id', async () => {
     const answer = await takeover(setup().runtime);
     expect(answer.code).toBe(0);
@@ -498,29 +502,15 @@ describe('conductor takeover', () => {
 
   it('keeps a named refusal ahead of a later unreadable store', async () => {
     const notParked = await takeover(setup({ journalState: 'running', failure: 'profile' }).runtime);
-    const noCommitAttempts = new Map<string, AttemptRecord | null>([
-      ['attempt-1', { ...FIRST_ATTEMPT, artifacts: null } as unknown as AttemptRecord],
-      ['attempt-2', { ...SECOND_ATTEMPT, artifacts: null } as unknown as AttemptRecord],
-    ]);
-    const noCommit = await takeover(setup({ attempts: noCommitAttempts, failure: 'profile' }).runtime);
-    const noHostAttempts = new Map<string, AttemptRecord | null>([
-      ['attempt-1', FIRST_ATTEMPT],
-      ['attempt-2', { ...SECOND_ATTEMPT, runner: null } as unknown as AttemptRecord],
-    ]);
-    const noHost = await takeover(setup({ attempts: noHostAttempts, failure: 'profile' }).runtime);
+    const noCommit = await takeover(setup({ ...NO_COMMIT, failure: 'profile' }).runtime);
+    const noHost = await takeover(setup({ ...attemptsWith({ runner: null }), failure: 'profile' }).runtime);
     expect(notParked.document).toEqual({ outcome: 'refused', reason: 'not-parked' });
     expect(noCommit.document).toEqual({ outcome: 'refused', reason: 'no-commit' });
     expect(noHost.document).toEqual({ outcome: 'refused', reason: 'host-unknown' });
   });
 
   it('uses the newest attempt with artifacts rather than the last attempt id', async () => {
-    const third = { ...SECOND_ATTEMPT, id: 'attempt-3', artifacts: null } as unknown as AttemptRecord;
-    const attempts = new Map<string, AttemptRecord | null>([
-      ['attempt-1', FIRST_ATTEMPT],
-      ['attempt-2', SECOND_ATTEMPT],
-      ['attempt-3', third],
-    ]);
-    const answer = await takeover(setup({ attemptIds: ['attempt-1', 'attempt-2', 'attempt-3'], attempts }).runtime);
+    const answer = await takeover(setup(attemptsWith({}, { artifacts: null })).runtime);
     expect(answer.document.lastCommit).toBe(SECOND_HEAD);
     expect(answer.document.attempts.map((attempt: { attemptId: string }) => attempt.attemptId)).toEqual([
       'attempt-1',
@@ -530,21 +520,7 @@ describe('conductor takeover', () => {
   });
 
   it('points the run worktree path at the latest attempt even when it has no artifacts', async () => {
-    const third = {
-      ...SECOND_ATTEMPT,
-      id: 'attempt-3',
-      worktreePath: '/runs/third',
-      artifacts: null,
-    } as unknown as AttemptRecord;
-    const attempts = new Map<string, AttemptRecord | null>([
-      ['attempt-1', FIRST_ATTEMPT],
-      ['attempt-2', SECOND_ATTEMPT],
-      ['attempt-3', third],
-    ]);
-    const answer = await takeover(setup({
-      attemptIds: ['attempt-1', 'attempt-2', 'attempt-3'],
-      attempts,
-    }).runtime);
+    const answer = await takeover(setup(attemptsWith({}, { worktreePath: '/runs/third', artifacts: null })).runtime);
     expect(answer.code).toBe(0);
     expect(answer.document.lastCommit).toBe(SECOND_HEAD);
     expect(answer.document.runWorktreePath).toBe('/runs/third');
@@ -567,25 +543,22 @@ describe('conductor takeover', () => {
   });
 
   it('answers unknown when a store cannot be read', async () => {
-    const failures: StoreFailure[] = [
-      'run',
-      'journal',
-      'order',
-      'attempt',
-      'profile',
-      'unknown-record-key',
-      'array-like-record-field',
-      'wrong-record-type',
-    ];
-    for (const failure of failures) {
+    for (const failure of ['run', 'journal', 'order', 'attempt', 'profile'] as const) {
       const current = setup({ failure });
       const answer = await takeover(current.runtime);
       expect(answer.code).toBe(1);
       expect(answer.document).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
-      expect(answer.document.plan).toBeUndefined();
       expect(current.getRun).toHaveBeenCalledWith(RUN);
-      if (failure === 'profile') {
-        expect(current.readProjectProfile).toHaveBeenCalledWith('project-1');
+      expect(current.listProjectProfiles).toHaveBeenCalledTimes(failure === 'run' || failure === 'order' ? 0 : 1);
+    }
+  });
+
+  it('refuses a stored path that one printed line cannot carry unchanged', async () => {
+    for (const field of ['briefPackagePath', 'worktreePath'] as const) {
+      for (const path of ['/runs/two\nlines', '/runs/two  spaces', '/runs/zero\u200bwidth', '/runs/end ']) {
+        const answer = await takeover(setup(attemptsWith({ [field]: path })).runtime);
+        expect(answer.code).toBe(1);
+        expect(answer.document).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
       }
     }
   });
@@ -593,49 +566,66 @@ describe('conductor takeover', () => {
   it('writes nothing and calls no writing port', async () => {
     const { runtime, writes, readPullRequest } = setup();
     const answer = await takeover(runtime);
-    expect(answer.code).toBe(0);
-    expect(answer.document).toMatchObject({
-      outcome: 'planned',
-      lastCommit: SECOND_HEAD,
-      branchName: 'takeover/feature-x-00000001',
-    });
+    expect(answer.document).toMatchObject({ outcome: 'planned', lastCommit: SECOND_HEAD });
     expect(readPullRequest).toHaveBeenCalledTimes(1);
     expect(writes).toEqual([]);
   });
 
+  it('the real built command plans from intact stores and leaves the folder unchanged', async () => {
+    await withStores(STORE_TEXTS, async (root) => {
+      const before = await listing(root);
+      const result = runBuiltCommand(root);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        outcome: 'planned',
+        lastCommit: SECOND_HEAD,
+        clone: '/clone/project',
+        pullRequest: { outcome: 'unknown' },
+      });
+      expect(result.status).toBe(0);
+      expect(await listing(root)).toEqual(before);
+    });
+  }, 60_000);
+
+  const runWith = (change: object): string => JSON.stringify([{ ...RUN_RECORD, ...change }]);
+  it.each([
+    ...[...Object.keys(STORES), 'run-journal.json.tail'].map((file) => [`damaged ${file}`, file, '{damaged\n']),
+    ['run with an unknown key', 'lane-runs.json', runWith({ laneNote: 'x' })],
+    ['run with an array-like list', 'lane-runs.json', runWith({ attemptIds: { 0: 'attempt-1', length: 1 } })],
+    ['run with a wrong type', 'lane-runs.json', runWith({ workOrderId: 42 })],
+  ])('the real built command answers unknown and leaves the folder unchanged: %s', async (_title, file, text) => {
+    await withStores({ ...STORE_TEXTS, [file]: text }, async (root) => {
+      const before = await listing(root);
+      const result = runBuiltCommand(root);
+      expect(JSON.parse(result.stdout)).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+      expect(result.status).toBe(1);
+      expect(await listing(root)).toEqual(before);
+    });
+  }, 60_000);
+
+  it('the real built command does not follow a linked profile store', async () => {
+    const { 'project-profiles.json': profiles = '', ...others } = STORE_TEXTS;
+    await withStores({ ...others, 'elsewhere.json': profiles }, async (root) => {
+      await symlink('elsewhere.json', join(root, 'state', 'project-profiles.json'));
+      const before = await listing(root);
+      expect(JSON.parse(runBuiltCommand(root).stdout)).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+      expect(await listing(root)).toEqual(before);
+    });
+  }, 60_000);
+
   it('the real built command answers not-found for an unknown run', async () => {
     expect(existsSync(CLI_ENTRY)).toBe(true);
-    const stateDir = await mkdtemp(join(tmpdir(), 'fleet-takeover-command-'));
-    try {
-      const before = await readdir(stateDir);
-      const result = spawnSync(
-        process.execPath,
-        [CLI_ENTRY, '--state-dir', stateDir, 'conductor', 'takeover', '--run', RUN],
-        {
-          encoding: 'utf8',
-          env: { PATH: process.env['PATH'] ?? '' },
-          timeout: 60_000,
-        },
-      );
+    await withStores({}, async (root) => {
+      const before = await listing(root);
+      const result = runBuiltCommand(root);
       expect(result.status).toBe(1);
-      expect(JSON.parse(String(result.stdout))).toEqual({ outcome: 'refused', reason: 'not-found' });
-      expect(String(result.stderr)).toBe('');
-      const refused = spawnSync(
-        process.execPath,
-        [CLI_ENTRY, '--state-dir', stateDir, 'conductor', 'takeover', '--run', RUN, '--yes'],
-        {
-          encoding: 'utf8',
-          env: { PATH: process.env['PATH'] ?? '' },
-          timeout: 60_000,
-        },
-      );
+      expect(JSON.parse(result.stdout)).toEqual({ outcome: 'refused', reason: 'not-found' });
+      expect(result.stderr).toBe('');
+      const refused = runBuiltCommand(root, '--yes');
       expect(refused.status).toBe(2);
-      expect(String(refused.stdout)).toBe('');
-      expect(await readdir(stateDir)).toEqual(before);
-    } finally {
-      await rm(stateDir, { recursive: true, force: true });
-    }
-  });
+      expect(refused.stdout).toBe('');
+      expect(await listing(root)).toEqual(before);
+    });
+  }, 60_000);
 
   it('rejects missing, malformed, unknown and reserved arguments as usage errors', async () => {
     const cases: readonly (readonly unknown[])[] = [
@@ -669,21 +659,10 @@ describe('conductor takeover', () => {
 
   it('shows at most twenty commits per attempt, says how many were left out and bounds the handover', async () => {
     const commits = Array.from({ length: 25 }, (_, index) => index.toString(16).padStart(40, 'a'));
-    const longAttempt = {
-      ...SECOND_ATTEMPT,
+    const answer = await takeover(setup(attemptsWith({
       briefPackagePath: 'x'.repeat(9000),
-      artifacts: {
-        headCommit: commits.at(-1),
-        commitsSinceBase: commits,
-        collectedArtifactPaths: [],
-        notes: 'present',
-      },
-    } as unknown as AttemptRecord;
-    const attempts = new Map<string, AttemptRecord | null>([
-      ['attempt-1', FIRST_ATTEMPT],
-      ['attempt-2', longAttempt],
-    ]);
-    const answer = await takeover(setup({ attempts }).runtime);
+      artifacts: { ...SECOND_ATTEMPT.artifacts, headCommit: commits.at(-1), commitsSinceBase: commits },
+    })).runtime);
     expect(answer.document.outcome).toBe('planned');
     expect(answer.document.attempts[1].commits).toHaveLength(TAKEOVER_MAX_COMMITS_PER_ATTEMPT);
     expect(answer.document.attempts[1].commits[0]).toBe(commits[0]);

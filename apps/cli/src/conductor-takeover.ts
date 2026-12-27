@@ -20,6 +20,7 @@ import {
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   parseForgeRepositoryCoordinates,
+  ProjectProfileReadAdapter,
   readAttemptRecord,
   resolveWorkOrderBaseBranch,
   PARK_FINDINGS_MAX_COUNT,
@@ -128,20 +129,12 @@ type ReadFact<T> =
   | { readonly outcome: 'absent' }
   | { readonly outcome: 'unreadable' };
 
-interface TakeoverFindingFacts {
-  readonly findingId: string;
-  readonly severity: 'blocker' | 'major' | 'minor' | 'nit';
-  readonly summary: string;
-  readonly filePath: string | null;
-  readonly line: number | null;
-}
-
 interface TakeoverRunFacts {
   readonly runId: string;
   readonly workOrderId: string;
   readonly attemptIds: readonly string[];
   readonly branchName?: string;
-  readonly parked: { readonly findings?: readonly TakeoverFindingFacts[] | null } | null;
+  readonly parked: { readonly findings?: readonly TakeoverFindingPlan[] | null } | null;
 }
 
 interface TakeoverWorkOrderFacts {
@@ -315,7 +308,7 @@ function handoverLines(
     '',
     '# Manual takeover handover',
     '',
-    `Brief: ${briefPath === null ? 'not recorded' : oneLine(briefPath)}`,
+    `Brief: ${briefPath ?? 'not recorded'}`,
     '',
     '## Findings',
     '',
@@ -454,6 +447,22 @@ function cloneDecision(profile: ProjectProfileView, host: string): TakeoverDecis
 }
 
 /**
+ * The two stored paths the plan prints. One that a printed line cannot carry unchanged is a record
+ * this command cannot show: a silently altered path would send a person to the wrong place.
+ */
+function pathsDecision(
+  collected: AttemptRecord,
+  latest: AttemptRecord,
+): TakeoverDecision<{ readonly briefPath: string | null; readonly runWorktreePath: string }> {
+  const briefPath = collected.briefPackagePath;
+  const runWorktreePath = latest.worktreePath;
+  if ([briefPath ?? '', runWorktreePath].some((path) => oneLine(path) !== path)) {
+    return reject(unknownStore());
+  }
+  return accept({ briefPath, runWorktreePath });
+}
+
+/**
  * The pure decision over the records read: a plan, one named refusal, or an unreadable store. It
  * never reads a store, takes a lock or writes anything.
  */
@@ -499,20 +508,22 @@ export function planTakeover(facts: TakeoverFacts): TakeoverPlanResult {
   if (!isSafeParkBranchName(branchName)) {
     return refuse('branch-unsafe');
   }
-  const worktreePath = oneLine(join(clone.value.worktreeRoot, branchName.replaceAll('/', '-')));
+  const paths = pathsDecision(collected, attempts.value.at(-1) ?? collected);
+  if (!paths.ok) {
+    return paths.result;
+  }
+  const { briefPath, runWorktreePath } = paths.value;
+  const worktreePath = join(clone.value.worktreeRoot, branchName.replaceAll('/', '-'));
   const findings = findingPlans(run.value);
-  const briefPath = collected.briefPackagePath === null ? null : oneLine(collected.briefPackagePath);
   const handover = boundedHandover(handoverLines(order.value.id, briefPath, findings, attemptPlan.value));
   const baseBranch = resolveWorkOrderBaseBranch(order.value);
   const workOrderId = oneLine(order.value.id);
-  const latestAttempt = attempts.value[attempts.value.length - 1] ?? collected;
-  const runWorktreePath = oneLine(latestAttempt.worktreePath);
   return {
     outcome: 'planned',
     runId: run.value.runId,
     workOrderId,
     host: oneLine(host.value),
-    clone: oneLine(clone.value.path),
+    clone: clone.value.path,
     lastCommit,
     branchName,
     worktreePath,
@@ -526,7 +537,7 @@ export function planTakeover(facts: TakeoverFacts): TakeoverPlanResult {
       run.value.runId,
       workOrderId,
       baseBranch,
-      oneLine(clone.value.path),
+      clone.value.path,
       branchName,
       worktreePath,
       runWorktreePath,
@@ -584,6 +595,19 @@ function laneStores(runtime: FleetCliRuntime, stateDir: string): {
   };
 }
 
+/** The project's profile through the instance that never quarantines, locks or follows a link. */
+function readProfile(runtime: FleetCliRuntime, projectId: string): Promise<ProjectProfileView | null> {
+  const profiles = new ProjectProfileReadAdapter({
+    inspect: async () => {
+      const listed = await runtime.coordination.listProjectProfilesReadOnly.listProjectProfiles({});
+      if (listed.outcome !== 'listed') return listed;
+      const profile = listed.profiles.find((entry) => entry.projectId === projectId);
+      return profile === undefined ? { outcome: 'not-found' } : { outcome: 'found', profile };
+    },
+  });
+  return profiles.readProjectProfile(projectId);
+}
+
 /**
  * Whether every own key the stored attempt carries is a key the domain reader kept. The reader
  * rebuilds a record of the fields it knows and drops the rest, so a key it dropped is one this
@@ -634,21 +658,19 @@ async function readFacts(runtime: FleetCliRuntime, runId: string, stateDir: stri
     };
   }
   const run: TakeoverRunFacts = runRead.value;
-  const attemptReader = runtime.execution.readSeatAttempt
-    ?? ((attemptId: string) => runtime.execution.attemptRepository.findAttemptById(attemptId));
-  const workOrderReader = runtime.execution.readSeatWorkOrder
-    ?? ((workOrderId: string) => runtime.execution.workOrderRepository.findWorkOrderById(workOrderId));
+  // The read-only instances of both stores, never the writable repositories.
+  const { readSeatAttempt, readSeatWorkOrder } = runtime.execution;
   const [journalRead, workOrderRead, attempts] = await Promise.all([
     capture(() => stores.journal.listForRun(runId)),
-    capture(() => workOrderReader(run.workOrderId)),
-    readAttempts(attemptReader, run.attemptIds),
+    capture(() => readSeatWorkOrder(run.workOrderId)),
+    readAttempts(readSeatAttempt, run.attemptIds),
   ]);
   const workOrder: TakeoverWorkOrderFacts | null = workOrderRead.outcome === 'read'
     ? workOrderRead.value
     : null;
   const profile = workOrder === null
     ? unreadable<ProjectProfileView>()
-    : await capture(() => runtime.conductor.profileRead.readProjectProfile(workOrder.projectId));
+    : await capture(() => readProfile(runtime, workOrder.projectId));
   return {
     run: { outcome: 'read', value: run },
     journal: journalRead,
