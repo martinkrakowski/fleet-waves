@@ -20,6 +20,7 @@ import { REVIEW_JOB_DEADLINE_MAX_SECONDS } from '../../ports/out/ReviewJobPort.o
 import type { ReviewJobExit, ReviewJobPort, ReviewJobStatusResult } from '../../ports/out/ReviewJobPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { HandoverFinding, RenderHandoverBriefInput } from '../../../domain/lane-run-handover.js';
+import { withoutEditOnlyInstruction } from '../../../domain/edit-only-instruction.js';
 import { ciIssueFindingsOf, isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { fixProofCommandsOf } from '../../../domain/fix-proof-commands.js';
@@ -1113,7 +1114,7 @@ export async function performReview(
   // handover without one yields no extract.
   let reservedScope: ReviewReservedScope | undefined;
   if (decision.step !== 'brief-check' && frozen.kind === 'verified') {
-    const original = latest.kind === 'fix' ? originalBriefOf(frozen.prose) : frozen.prose;
+    const original = latest.kind === 'fix' ? originalBriefOf(frozen.prose) : withoutEditOnlyInstruction(frozen.prose);
     reservedScope = original === null ? undefined : reviewReservedScopeOf(original, frozen.manifest);
   }
   // Owner decision 2026-12-15: a code-review at round >= 1 is scoped.
@@ -2923,7 +2924,8 @@ async function fixPrepareProofCommandsStep(
  * prose verbatim; round 2 extracts the previous handover's original
  * section. KF-28: when the verified prose is a cancelled fix attempt's
  * handover, it is a handover too — the original brief is extracted from it
- * even though the prior itself is not a fix attempt.
+ * even though the prior itself is not a fix attempt. The edit-only instruction
+ * of the prior's brief is left out: the prepare adds it for this attempt's runner.
  */
 async function fixPrepareOriginalBriefStep(
   shared: FixPrepareWired,
@@ -2931,7 +2933,7 @@ async function fixPrepareOriginalBriefStep(
   prose: string,
   trustedHandover: AttemptRecord | null,
 ): Promise<FixPrepareStepOutcome<string>> {
-  const originalBrief = trustedHandover === null && prior.kind !== 'fix' ? prose : originalBriefOf(prose);
+  const originalBrief = trustedHandover === null && prior.kind !== 'fix' ? withoutEditOnlyInstruction(prose) : originalBriefOf(prose);
   if (originalBrief === null) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-original-brief') };
   }

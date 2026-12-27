@@ -7,6 +7,11 @@
  * an executor.
  */
 
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
@@ -22,6 +27,7 @@ import type {
 } from '@fleet/work-execution';
 
 import { createFleetCliRuntime, editOnlyModeOf } from '../composition.js';
+import { runnerCommandModeOf } from '../composition/work-execution-hosts.js';
 
 const BASE = '0'.repeat(40);
 
@@ -276,6 +282,43 @@ describe('AG-5: agy runner wiring in the CLI root', () => {
     expect(() =>
       createFleetCliRuntime({ installation: makeInstallationWithAgy('edit-only') }),
     ).not.toThrow();
+  });
+
+  it('the command mode of a recorded host is its declared agyMode, and an unnamed agy host reads edit-only', () => {
+    const runner = (kind: 'agy' | 'opencode', hostName: string) => ({ ...storedAttempt().runner!, kind, hostName });
+    const editOnly = makeInstallationWithAgy('edit-only').hosts as Parameters<typeof runnerCommandModeOf>[1];
+    const full = makeInstallationWithAgy('full').hosts as Parameters<typeof runnerCommandModeOf>[1];
+    expect(runnerCommandModeOf(runner('agy', 'agy-example'), editOnly)).toBe('edit-only');
+    expect(runnerCommandModeOf(runner('agy', 'agy-example'), full)).toBe('commands-allowed');
+    expect(runnerCommandModeOf(runner('opencode', 'local'), editOnly)).toBe('commands-allowed');
+    expect(runnerCommandModeOf(runner('agy', 'missing'), full)).toBe('edit-only');
+    expect(runnerCommandModeOf(runner('agy', 'agy-example'), undefined)).toBe('edit-only');
+  });
+
+  it.each(['edit-only', 'full'] as const)('the wired prepare freezes the instruction for an edit-only host only (%s)', async (mode) => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-edit-only-'));
+    try {
+      execFileSync('git', ['init', '-q', root]);
+      writeFileSync(join(root, '.gitignore'), '.lane/\n');
+      const runtime = createFleetCliRuntime({ installation: makeInstallationWithAgy(mode) });
+      const result = await runtime.execution.prepareBriefPackage.prepareBriefPackage({
+        workOrderId: 'wo-agy-1', projectId: 'proj-agy-1', taskId: 'task-agy-1', laneId: 'lane-agy-1',
+        repository: 'git@example.org:acme/app.git', baseCommit: BASE, policyRevision: 'policy-agy-1',
+        modelAssignment: { model: 'provider/model', variant: 'default', fallbackModel: 'provider/model', seatTool: 'agy' },
+        independentReviewer: 'other/reviewer', ownedPaths: ['src/a.ts'], permissions: [], acceptanceChecks: [],
+        acceptanceSpec: { commitRequired: true, diffCheck: true, commands: [{ argv: ['corepack', 'yarn', 'build'] }] },
+        allowedPathPrefixes: ['src'], stepLimit: 40, timeLimitSeconds: 3600, resourceBounds: {}, expectedArtifacts: [],
+        ownerDecisionReferences: [], contextDecisions: [], proseMarkdown: '# Unit\n', worktreePath: root,
+        attemptId: 'attempt-agy-1', recordedHost: storedAttempt().runner!,
+      });
+      expect(result, JSON.stringify(result)).toMatchObject({ outcome: 'prepared' });
+      const prose = readFileSync(join(root, '.lane/brief.md'), 'utf8');
+      expect(prose.startsWith('Use only your file reading, search and edit tools; run no shell command.')).toBe(mode === 'edit-only');
+      expect(prose.endsWith('# Unit\n')).toBe(true);
+      expect(prose === '# Unit\n').toBe(mode === 'full');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('two agy hosts wire only the first for dispatch; recorded attempts on the second still resolve', async () => {

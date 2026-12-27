@@ -401,6 +401,20 @@ function buildAgyWrap(
 }
 
 /**
+ * Whether a seat on the recorded host may run shell commands: the host's declared agyMode, never a seat or model
+ * name. An agy host the installation does not name reads edit-only, the mode its runner falls back to. Not the same
+ * question as `editOnlyModeOf` (who commits): a `full` host with a `worktreeHost` runs commands.
+ */
+export function runnerCommandModeOf(
+  recordedHost: AttemptRunnerRecord,
+  hosts: FleetInstallationModel['hosts'] | undefined,
+): 'edit-only' | 'commands-allowed' {
+  if (recordedHost.kind !== 'agy') return 'commands-allowed';
+  const runner = hosts?.[recordedHost.hostName?.trim() ?? '']?.runner;
+  return runner?.kind === 'agy' && runner.agyMode === 'full' ? 'commands-allowed' : 'edit-only';
+}
+
+/**
  * AG-5: the agy runner of the installation's agy lane-runner host. Its
  * executor runs `bin/agy-run` on that host; its mode is the host's declared
  * agyMode (D7). Absent host or executor: no agy runner, and an agy

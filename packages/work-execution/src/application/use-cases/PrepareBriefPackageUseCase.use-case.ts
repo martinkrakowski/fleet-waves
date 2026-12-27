@@ -57,6 +57,7 @@ import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-p
 import type { CommitSeatSelectionPort } from '../ports/in/CommitSeatSelectionPort.in-port.js';
 import type { AuthoredBriefResult, BriefAuthoringPort } from '../ports/out/BriefAuthoringPort.out-port.js';
 import { readBriefFixRounds } from '../../domain/brief-header.js';
+import { withEditOnlyInstruction, type RunnerCommandMode } from '../../domain/edit-only-instruction.js';
 import type { LaneRunFixRoundLimit } from '../../domain/lane-run-records.js';
 import type { BriefKnowledgePort } from '../ports/out/BriefKnowledgePort.out-port.js';
 import { isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
@@ -81,6 +82,12 @@ export interface PrepareBriefPackageDependencies {
   readonly handWrittenBriefPath?: string | null;
   /** Resolves the project's `shellTestRunner` gate opt-in; absent means never opted in. */
   readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
+  /**
+   * Whether the runner of the attempt's recorded host lets a seat run shell commands. For `edit-only` the frozen
+   * prose opens with the fixed edit-only instruction, before the digest is computed. Asked only when the request
+   * names a recorded host; absent, the prose is frozen as it was authored.
+   */
+  readonly runnerCommandModeOf?: (recordedHost: AttemptRunnerRecord) => RunnerCommandMode;
 }
 
 /** The request may carry placement details the composition root knows. */
@@ -836,6 +843,16 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
     const fixRounds = readBriefFixRounds(authored.brief.proseMarkdown);
     if (!fixRounds.ok) {
       return { reason: fixRounds.reason };
+    }
+
+    // Everything after this point (digest, placement, review) reads the prose with the instruction in it.
+    if (request.recordedHost && deps.runnerCommandModeOf?.(request.recordedHost) === 'edit-only') {
+      const proseMarkdown = withEditOnlyInstruction(authored.brief.proseMarkdown);
+      // Every later reader of the frozen prose holds the same bound.
+      if (proseTooLarge(proseMarkdown)) {
+        return { reason: PROSE_TOO_LARGE };
+      }
+      authored = { ...authored, brief: { ...authored.brief, proseMarkdown } };
     }
 
     const attemptId = request.attemptId ?? deps.attemptId ?? `${request.workOrderId}-attempt-1`;

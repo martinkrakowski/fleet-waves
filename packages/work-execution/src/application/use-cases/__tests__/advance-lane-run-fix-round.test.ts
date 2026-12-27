@@ -61,6 +61,7 @@ import type {
   PrepareBriefPackageResult,
 } from '../../ports/in/PrepareBriefPackagePort.in-port.js';
 import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
+import { withEditOnlyInstruction } from '../../../domain/edit-only-instruction.js';
 import { ORIGINAL_BRIEF_MARKER, originalBriefOf, renderHandoverBrief, SUITES_LEFT_TO_GATE_NOTE } from '../../../domain/lane-run-handover.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import type {
@@ -2283,6 +2284,22 @@ describe('AdvanceLaneRunUseCase fix-round prepare (K5-5)', () => {
     expect(a3Prose.indexOf(ORIGINAL_BRIEF_MARKER)).toBeGreaterThan(-1);
     expect(originalBriefOf(a3Prose)).toBe(DEFAULT_PROSE);
     expect(a3Prose).toContain('[blocker] src/ex.ts:4 — blocks the acceptance check');
+  });
+
+  it('o2b) the edit-only instruction of the prior brief is left out of the next brief, which the prepare then freezes for its own runner', async () => {
+    const requestFrom = async (disk: string) => {
+      const briefDigest = simpleDeterministicHexDigest(disk + '\n' + FULL_MANIFEST_JSON);
+      const harness = await makeHarness(runRecord(), [{ ...collectedAttempt(), briefDigest }]);
+      harness.setProse(disk);
+      await seedReviewFailure(harness, [blockerFinding()]);
+      expect(await advance(harness)).toMatchObject({ step: 'prepare', result: 'completed' });
+      return harness.briefRequests[0]!.proseMarkdown!;
+    };
+    const plain = await requestFrom(DEFAULT_PROSE);
+    const afterEditOnly = await requestFrom(withEditOnlyInstruction(DEFAULT_PROSE));
+    expect(afterEditOnly).toBe(plain);
+    // Round 2 reads round 1's frozen handover, which opens with the instruction again.
+    expect(originalBriefOf(withEditOnlyInstruction(afterEditOnly))).toBe(DEFAULT_PROSE);
   });
 
   it('o3) a disk prose matching neither the prior\'s nor a cancelled attempt\'s digest still refuses (KF-28)', async () => {

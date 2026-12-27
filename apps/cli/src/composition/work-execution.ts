@@ -14,6 +14,7 @@ import { withFileLock, writeJsonAtomically } from '../file-store.js';
 import { createPullStartClient } from '../shadow-pull-client.js';
 import { newUlid } from '../ulid.js';
 import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
+import { runnerCommandModeOf } from './work-execution-hosts.js';
 import { buildWorktreeRecreate } from './worktree-recreate.js';
 
 import {
@@ -1161,6 +1162,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       // SR5a: `firstPassSeat auto` commits the first-pass seat and its ticket
       // through the installation's seat policy before the brief is placed.
       commitSeatSelection,
+      runnerCommandModeOf: (recordedHost) => runnerCommandModeOf(recordedHost, installationModel?.hosts),
     }),
     reserveExecutionCapacity: new ReserveExecutionCapacityUseCase({
       journal: executionJournal,
