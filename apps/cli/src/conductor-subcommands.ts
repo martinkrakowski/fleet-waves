@@ -18,6 +18,7 @@ import { refreshSeatPlanCommand } from './conductor-refresh-seat-plan.js';
 import { releaseDueCommand } from './conductor-release-due.js';
 import { reviewJobRunCommand } from './conductor-review-job.js';
 import { statusSummaryCommand } from './conductor-status-summary.js';
+import { takeoverCommand } from './conductor-takeover.js';
 import { releaseStartCommand, waitingStartsCommand } from './conductor-waiting-starts.js';
 import { watchCommand } from './conductor-watch.js';
 import type { CliIo } from './index.js';
@@ -187,6 +188,18 @@ orders each are shown; more and unread say how many are left out. It exits 0, 1 
       argv.includes('--summary')
         ? statusSummaryCommand(argv, io, runtime, options)
         : parkedHoldsCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'takeover',
+    usage: ['fleet-v2 conductor takeover --run <runId>'],
+    help: `conductor takeover is read-only: for a parked run it prints one JSON document with the
+host, clone, last collected commit, takeover branch and worktree path, frozen brief path,
+bounded park findings, collected commits per attempt, the run's open pull request, a short
+Markdown handover and the next steps. It creates nothing, records nothing and takes no lock.
+A run that is not parked, has no collected commit, host or clone, or needs an unsafe branch is
+refused by name; a store that cannot be read is unknown. It needs a durable state directory,
+exits 0 for a plan, 1 for a refusal or unknown and 2 on a usage error. --yes is not accepted.`,
+    run: (argv, io, runtime, options) => takeoverCommand(argv, io, runtime, options),
   },
   {
     name: 'waiting-starts',
