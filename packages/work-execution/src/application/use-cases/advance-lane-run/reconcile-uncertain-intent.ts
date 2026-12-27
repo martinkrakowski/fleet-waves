@@ -19,7 +19,7 @@ import { MERGE_QUEUE_ENTRY_STATES } from '../../../domain/merge-queue-records.js
 import { matchLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
-import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
+import { readBoundedDenseArray, readExactPlainRecord, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunResult, refusedResult } from './step-context.js';
 import { chooseRunEntry } from './merge-enqueue.js';
@@ -349,9 +349,24 @@ interface QueueEntryAtHead {
   readonly runId: string | null;
 }
 
-/** A repository pair from a snapshotted field: both parts strings, else null. */
+const QUEUE_ENTRY_KEYS: readonly string[] = [
+  'entryId', 'state', 'reason', 'supersedes', 'headOid', 'pullRequest', 'repository', 'runId',
+];
+
+const ENTRY_REPOSITORY_KEYS: readonly string[] = ['owner', 'repo'];
+
+/** The exact-key record read, wrapped so a hostile Proxy's throw is a refusal. */
+function readExactEntry(value: unknown, keys: readonly string[]): Record<string, unknown> | null {
+  try {
+    return readExactPlainRecord(value, keys);
+  } catch {
+    return null;
+  }
+}
+
+/** A repository pair from an exact-key record: both parts strings, else null. */
 function readEntryRepository(value: unknown): { readonly owner: string; readonly repo: string } | null {
-  const snapshot = snapshotEntry(value);
+  const snapshot = readExactEntry(value, ENTRY_REPOSITORY_KEYS);
   if (snapshot === null) {
     return null;
   }
@@ -365,14 +380,18 @@ function readEntryRepository(value: unknown): { readonly owner: string; readonly
 
 /** One snapshotted entry at the run's head, or null when any required field is malformed. */
 function readQueueEntryAtHead(entry: Record<string, unknown>): QueueEntryAtHead | null {
-  const headOid = entry['headOid'];
-  const state = entry['state'];
-  const pullRequest = entry['pullRequest'];
-  const entryId = entry['entryId'];
-  const supersedes = entry['supersedes'];
-  const runId = entry['runId'];
-  const reason = entry['reason'];
-  const repository = readEntryRepository(entry['repository']);
+  const exact = readExactEntry(entry, QUEUE_ENTRY_KEYS);
+  if (exact === null) {
+    return null;
+  }
+  const headOid = exact['headOid'];
+  const state = exact['state'];
+  const pullRequest = exact['pullRequest'];
+  const entryId = exact['entryId'];
+  const supersedes = exact['supersedes'];
+  const runId = exact['runId'];
+  const reason = exact['reason'];
+  const repository = readEntryRepository(exact['repository']);
   if (
     typeof headOid !== 'string' ||
     typeof state !== 'string' ||

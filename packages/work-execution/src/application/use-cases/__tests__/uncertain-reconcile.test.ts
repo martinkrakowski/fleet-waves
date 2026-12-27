@@ -991,6 +991,36 @@ describe('UN2 interrupted-intent reconcile', () => {
         expectedResult: 'uncertain',
         expectedReason: 'unobservable',
       },
+      {
+        name: 'merged row with extra unknown entry key at the head',
+        listing: [baseEntry({ state: 'merged', unexpected: true })],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'merged row with extra unknown repository key at the head',
+        listing: [baseEntry({ state: 'merged', repository: { ...CURRENT, unexpected: true } })],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'merged row with a repository carrying many extra keys at the head',
+        listing: [baseEntry({
+          state: 'merged',
+          repository: {
+            ...CURRENT,
+            ...Object.fromEntries(Array.from({ length: 256 }, (_value, index) => [`extra${index}`, index])),
+          },
+        })],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
     ];
     for (const scenario of scenarios) {
       const directCtx = ctxWith(new FakeRunJournal(), {
