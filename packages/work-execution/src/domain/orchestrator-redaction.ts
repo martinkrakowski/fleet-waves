@@ -106,7 +106,7 @@ const CREDENTIAL_WORD = /passwd|passphrase|pwd/i;
 /** A name whose last part is "pass": after a separator, or as a capitalised part (`dbPass`, `DBPass`, not `COMPASS`). */
 const COMPOUND_PASS = /[^A-Za-z0-9][Pp][Aa][Ss][Ss]$|[a-z0-9]P[Aa][Ss][Ss]$|[A-Z]Pass$/;
 /** The word before a last part "pass" that is set off by a hyphen or a blank. */
-const PASS_QUALIFIER = /([A-Za-z0-9]+)[- \t]pass$/i;
+const PASS_QUALIFIER = /(?:^|[^a-z0-9])([a-z0-9]{1,16})[- \t]pass$/i;
 /** Words that count or order a pass over some work (`first-pass`), which is a phase and no credential name. */
 const COUNTING_WORDS: ReadonlySet<string> = new Set([
   'first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth',
@@ -338,7 +338,7 @@ interface RuleMatch {
  */
 function ruleSearch(source: ScanText, rule: OrchestratorRedactionRule): (from: number) => RuleMatch | undefined {
   const { text, joints, marked } = source;
-  if (joints.length === 0 || !rule.pattern.source.includes('\\b')) {
+  if (joints.length === 0 || !rule.pattern.source.includes(String.raw`\b`)) {
     const pattern = new RegExp(rule.pattern.source, `${rule.pattern.flags}g`);
     return (from) => {
       pattern.lastIndex = from;
@@ -1227,8 +1227,9 @@ function ruleEdits(source: ScanText, rule: OrchestratorRedactionRule): ScanEdits
     }
     const end = coveringEnd(covered, step.end);
     next = Math.max(next, end);
+    const marker = step.replacement ?? `[redacted:${rule.name}]`;
     const mark = step.mark || carriedMark(text.slice(step.start, end));
-    edits.push({ start: step.start, end, replacement: `${step.replacement ?? `[redacted:${rule.name}]`}${mark}` });
+    edits.push({ start: step.start, end, replacement: `${marker}${mark}` });
   }
   return { edits, failed: false };
 }

@@ -929,23 +929,27 @@ describe('orchestrator redaction', () => {
     expect(redactOrchestratorText(`pwd="Authorization": "${basic}"\nkept`, 4096).text).toBe(`${credentialMarker}"\nkept`);
   });
 
-  it('reads a line with many headers or names about as fast as the same text on short lines', () => {
+  it('reads each line and each name a fixed number of times', () => {
     const phrase = ['pass', 'phrase'].join('');
-    for (const unit of [`Authorization: ${bearerMarker} `, `"${phrase}":a`]) {
+    const pairs = [`Authorization: ${bearerMarker} `, `"${phrase}":a`].map((unit) => {
       const perLine = Math.floor(4000 / unit.length);
-      const elapsed = (text: string): number => {
-        const times = [1, 2, 3].map(() => {
-          const started = performance.now();
-          expect(redactOrchestratorText(text, 1_048_576).redactions).toBeLessThan(text.length / unit.length + 1);
-          return performance.now() - started;
-        });
-        return Math.min(...times);
-      };
       const lines = Math.floor(1_000_000 / (perLine * (unit.length + 1)));
-      const short = elapsed(`${unit}\n`.repeat(perLine * lines));
-      const long = elapsed(`${unit.repeat(perLine)}\n`.repeat(lines));
-      // The two texts have the same length and names; reading a line again for every name on it shows as a multiple.
-      expect(long, unit).toBeLessThan(Math.max(short, 5) * 3);
+      return { simple: `${unit}\n`.repeat(perLine * lines), costly: `${unit.repeat(perLine)}\n`.repeat(lines) };
+    });
+    const filler = 'a'.repeat(1000);
+    pairs.push({ simple: `${filler}bypass: x `.repeat(1000), costly: `${filler}db_pass: x `.repeat(1000) });
+    const elapsed = (text: string): number => {
+      const times = [1, 2, 3].map(() => {
+        const started = performance.now();
+        expect(redactOrchestratorText(text, 8_388_608).truncated).toBe(false);
+        return performance.now() - started;
+      });
+      return Math.min(...times);
+    };
+    for (const { simple, costly } of pairs) {
+      // Both texts have about the same length. Reading a line again for every name on it, or a
+      // name again from each of its characters, shows as a multiple.
+      expect(elapsed(costly), costly.slice(0, 20)).toBeLessThan(Math.max(elapsed(simple), 5) * 3);
     }
   }, 60_000);
 
