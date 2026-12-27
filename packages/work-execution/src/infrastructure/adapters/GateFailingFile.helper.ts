@@ -20,6 +20,8 @@
 import { screenFailingFile } from '@fleet/evidence-and-acceptance';
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 
+import { invokesPackageScript } from '../../domain/ci-gate-parity.js';
+
 /** Output beyond this many characters is not scanned (the cap bounds the work). */
 const SCAN_LIMIT_CHARS = 1_000_000;
 
@@ -37,7 +39,7 @@ const ESLINT_ROW = /^\s+\d+:\d+\s+(?:error|warning)\s/;
 const TURBO_PREFIX = /^(@fleet\/[a-z0-9-]+):[a-z0-9:_-]+:\s?/;
 
 /** The workspaces that live under `apps/`; every other `@fleet/<name>` is under `packages/`. */
-const APP_WORKSPACES: ReadonlySet<string> = new Set(['api', 'cli', 'mcp', 'web']);
+const APP_WORKSPACES: ReadonlySet<string> = new Set(['api', 'cli', 'hostd', 'mcp', 'web']);
 
 function isSecretShaped(text: string): boolean {
   return containsSecretShape(text) || LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(text));
@@ -53,10 +55,16 @@ function workspaceDirOf(packageName: string): string | null {
   return (APP_WORKSPACES.has(name) ? 'apps/' : 'packages/') + name;
 }
 
-/** The workspace a command runs in, from its `workspace <name>` argument; null when it names none. */
-function commandWorkspaceDir(argv: unknown): string | null {
+/**
+ * The workspace a command runs in, from its `workspace <name>` argument, or null when it names none. In this
+ * platform's own repository the root `test:e2e` script runs in `apps/cli`; elsewhere nothing is known about it.
+ */
+function commandWorkspaceDir(argv: unknown, platformRepository: boolean): string | null {
   if (!Array.isArray(argv)) {
     return null;
+  }
+  if (platformRepository && invokesPackageScript(argv, 'test:e2e')) {
+    return 'apps/cli';
   }
   const at = argv.indexOf('workspace');
   const name: unknown = at === -1 ? undefined : argv[at + 1];
@@ -145,6 +153,7 @@ export function readFailingFiles(
   stderr: unknown,
   worktreePath: unknown,
   argv?: unknown,
+  platformRepository = false,
 ): FailingFiles {
   // Malformed inputs are refused, not tolerated: a non-string stream, a
   // non-string worktree path or a non-array argv stops extraction outright,
@@ -160,7 +169,7 @@ export function readFailingFiles(
   }
   try {
     const text = (stdout + '\n' + stderr).slice(0, SCAN_LIMIT_CHARS).replace(ANSI, '');
-    const lines = linesOf(text, commandWorkspaceDir(argv));
+    const lines = linesOf(text, commandWorkspaceDir(argv, platformRepository));
     const found: string[] = [];
     const unplaced = collectScreened(found, lines, worktreePath);
     return { files: found, unplaced };
@@ -175,8 +184,9 @@ export function extractFailingFiles(
   stderr: unknown,
   worktreePath: unknown,
   argv?: unknown,
+  platformRepository = false,
 ): readonly string[] {
-  return readFailingFiles(stdout, stderr, worktreePath, argv).files;
+  return readFailingFiles(stdout, stderr, worktreePath, argv, platformRepository).files;
 }
 
 /** The first screened failing file named by `stdout` and `stderr` of the command `argv`, or null. */
@@ -185,6 +195,7 @@ export function extractFailingFile(
   stderr: unknown,
   worktreePath: unknown,
   argv?: unknown,
+  platformRepository = false,
 ): string | null {
-  return extractFailingFiles(stdout, stderr, worktreePath, argv)[0] ?? null;
+  return extractFailingFiles(stdout, stderr, worktreePath, argv, platformRepository)[0] ?? null;
 }

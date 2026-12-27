@@ -47,6 +47,7 @@ import type {
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
+import { isPlatformRepository } from '../../domain/ci-gate-parity.js';
 import { gateJobKey } from '../../domain/execution-records.js';
 import type { AttemptRecord, WorkOrderRecord, ActionJournalEntryRecord } from '../../domain/execution-records.js';
 import { CI_SUITE_WAIT_LIMIT_MINUTES } from '../../domain/lane-run-records.js';
@@ -1748,6 +1749,7 @@ export class RequestAttemptAcceptanceUseCase
         allowedPathPrefixes,
         ...(ownedPaths !== undefined ? { ownedPaths } : {}),
         ...(expectedArtifacts !== undefined ? { expectedArtifacts } : {}),
+        ...(gateWorkOrder !== null && isPlatformRepository(gateWorkOrder.repository) ? { platformRepository: true } : {}),
         spec: plan.kind === 'two-phase'
           ? { ...spec.toJSON(), commands: retrySubset === null ? phaseCommands : retrySubset.indexes.map((index) => phaseCommands[index]) }
           : spec.toJSON(),
