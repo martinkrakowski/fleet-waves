@@ -648,7 +648,7 @@ describe('tuiCommand offline display', () => {
     await shell.finish();
   });
 
-  it('shows a write status with its control characters replaced by spaces', async () => {
+  it('shows a write status without control characters', async () => {
     const shell = await offlineShell();
     const runs = [...shell.props().rows];
     await shell.act('next');

@@ -2,6 +2,10 @@
  * The one decoded JSON boundary read: a byte-size cap before anything else,
  * strict UTF-8, one `JSON.parse`, then validation and freezing by the supplied
  * trusted codec. It never throws; every failure is a typed refusal.
+ *
+ * Duplicate keys within a JSON object are resolved by `JSON.parse`: at any
+ * depth the last occurrence wins and only that last value reaches the codec.
+ * An earlier valid value never excuses a last value the codec refuses.
  */
 
 import type { Codec, DecodeRefusalReason, Validated } from './codec.js';

@@ -167,6 +167,7 @@ const TOOL_INPUTS: Record<string, unknown> = {
     kind: "code-review",
   },
   fleet_seat_assignments: { workOrderId: "wo-1" },
+  fleet_reaper_finding_list: {},
 };
 
 /** The exact route each registered tool must call, in `:param` form. */
@@ -193,6 +194,7 @@ const EXPECTED_ROUTES: Record<string, { method: string; path: string }> = {
     method: "GET",
     path: "/v1/work-orders/:param/seats",
   },
+  fleet_reaper_finding_list: { method: "GET", path: "/v1/reaper/findings" },
 };
 
 /** Concrete id segments used by the minimal tool inputs, for normalization. */
