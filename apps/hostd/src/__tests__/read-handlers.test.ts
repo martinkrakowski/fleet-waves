@@ -208,6 +208,21 @@ describe('worktree.inspect handler', () => {
     expect(Buffer.from(status.b64, 'base64').equals(raw)).toBe(true);
     expect(status.bytes).toBe(raw.byteLength);
   });
+
+  it('refuses a status larger than the bound', async () => {
+    const root = tempDir('wt-root-');
+    const repo = path.join(root, 'repo');
+    initRepo(repo, 'tracked.txt');
+    const longName = `${'untracked-'.repeat(12)}.txt`;
+    writeFileSync(path.join(repo, longName), 'x\n');
+    const tight = createWorktreeInspectHandler({ config: configFor([root], path.join(root, 'gate-jobs')), statusMaxBufferBytes: 32 });
+    expect(await tight.handle({ worktree: repo, existsPaths: [] })).toEqual({ ok: false, code: 'internal' });
+    const generous = createWorktreeInspectHandler({ config: configFor([root], path.join(root, 'gate-jobs')), statusMaxBufferBytes: 1024 * 1024 });
+    const allowed = await generous.handle({ worktree: repo, existsPaths: [] });
+    fail(allowed);
+    const status = allowed.result['status'] as { bytes: number };
+    expect(status.bytes).toBeGreaterThan(32);
+  });
 });
 
 describe('path confinement', () => {
