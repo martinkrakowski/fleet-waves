@@ -1835,3 +1835,79 @@ export function projectOutstandingCoordination(
     ),
   };
 }
+
+export interface ReaperFindingProjection {
+  readonly findingId: string | null;
+  readonly kind: string | null;
+  readonly subject: string | null;
+  readonly action: string | null;
+  readonly state: string | null;
+  readonly sightings: number | null;
+  readonly firstSightingIso: string | null;
+  readonly lastSightingIso: string | null;
+  readonly revision: number | null;
+}
+
+export type ReaperFindingListProjection =
+  | {
+      readonly outcome: "listed";
+      readonly store: string | null;
+      readonly reason: string | null;
+      readonly total: number | null;
+      readonly truncated: boolean | null;
+      readonly findings: ReaperFindingProjection[];
+    }
+  | {
+      readonly outcome: string;
+      readonly store: string | null;
+      readonly reason: string | null;
+    };
+
+/**
+ * Project the reaper-findings list. Every field outside the named allow-list
+ * is dropped, a wrong-typed value becomes null and a non-record finding is
+ * omitted. Never throws.
+ */
+export function projectReaperFindingList(
+  result: unknown,
+): ReaperFindingListProjection {
+  try {
+    const record = asRecord(result);
+    if (record?.outcome !== "listed") {
+      return {
+        outcome: asString(record?.outcome) ?? "unknown",
+        store: asString(record?.store),
+        reason: asString(record?.reason),
+      };
+    }
+    const findings = Array.isArray(record.findings) ? record.findings : [];
+    return {
+      outcome: "listed",
+      store: asString(record.store),
+      reason: asString(record.reason),
+      total: asNumber(record.total),
+      truncated: asBoolean(record.truncated),
+      findings: findings.flatMap((raw) => {
+        const finding = asRecord(raw);
+        if (!finding) {
+          return [];
+        }
+        return [
+          {
+            findingId: asString(finding.findingId),
+            kind: asString(finding.kind),
+            subject: asString(finding.subject),
+            action: asString(finding.action),
+            state: asString(finding.state),
+            sightings: asNumber(finding.sightings),
+            firstSightingIso: asString(finding.firstSightingIso),
+            lastSightingIso: asString(finding.lastSightingIso),
+            revision: asNumber(finding.revision),
+          },
+        ];
+      }),
+    };
+  } catch {
+    return { outcome: "unknown", store: null, reason: null };
+  }
+}
