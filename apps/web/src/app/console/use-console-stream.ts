@@ -78,6 +78,17 @@ export interface ConsoleStreamConnection {
   readonly stop: () => void;
 }
 
+/**
+ * The controls of one target that a reopened source may only be repeating. A
+ * control carries no number, so its place among the rows tells: `here` follows
+ * the old row repeated last, `trailing` follows the target's last row. Each
+ * held control accounts for one repetition; any other one is shown.
+ */
+interface ControlReplay {
+  here: TailControlFrame[];
+  readonly trailing: TailControlFrame[];
+}
+
 interface StreamSession {
   readonly targets: readonly string[];
   readonly onSnapshot: (snapshot: ConsoleStreamSnapshot) => void;
@@ -86,6 +97,8 @@ interface StreamSession {
   /** The state last reported; every change goes through a new state. */
   published: ConsoleState | null;
   buffer: TailBuffer;
+  /** Per target, from a reopen until the target's first new row on that source. */
+  replays: Map<string, ControlReplay>;
   /** The current source; an event of any other source is ignored. */
   source: EventSource | null;
   /** The id of the last frame received, from which a new source resumes. */
@@ -132,6 +145,7 @@ function publish(session: StreamSession): void {
 function closeSource(session: StreamSession): void {
   session.source?.close();
   session.source = null;
+  apply(session, { type: "stream-dropped" });
 }
 
 function retryLater(session: StreamSession): void {
@@ -142,20 +156,66 @@ function retryLater(session: StreamSession): void {
   });
 }
 
-function isSameControl(row: TailRow, frame: TailControlFrame): boolean {
-  return (
-    row.type === "control" &&
-    row.control === frame.control &&
-    row.reason === frame.reason &&
-    row.target?.id === frame.target?.id
-  );
+/** Both are controls of the same target. */
+function isSameControl(held: TailControlFrame, frame: TailControlFrame): boolean {
+  return held.control === frame.control && held.reason === frame.reason;
 }
 
-/** A reopened stream repeats its controls, and they carry no number to tell them apart. */
-function keepControl(session: StreamSession, frame: TailControlFrame): void {
-  if (!session.buffer.rows.some((row) => isSameControl(row, frame))) {
-    session.buffer = appendTailEvent(session.buffer, frame, session.targets);
+function isRowOf(row: TailRow, id: string): row is TailEventFrame {
+  return row.type === "tail" && row.attemptId === id;
+}
+
+/** The target's controls after the row at `index`, up to its next row. */
+function controlsAfter(rows: readonly TailRow[], id: string, index: number): TailControlFrame[] {
+  const controls: TailControlFrame[] = [];
+  for (const row of rows.slice(index + 1)) {
+    if (isRowOf(row, id)) {
+      break;
+    }
+    if (row.type === "control" && row.target?.id === id) {
+      controls.push(row);
+    }
   }
+  return controls;
+}
+
+function startReplay(rows: readonly TailRow[], id: string): ControlReplay {
+  const last = rows.findLastIndex((row) => isRowOf(row, id));
+  return { here: [], trailing: controlsAfter(rows, id, last) };
+}
+
+/** Moves the target's replay to the old row just repeated. */
+function followReplay(session: StreamSession, frame: TailEventFrame): void {
+  const id = frame.attemptId;
+  const replay = session.replays.get(id);
+  if (replay === undefined) {
+    return;
+  }
+  const { rows } = session.buffer;
+  const isRepeated = (row: TailRow): boolean =>
+    isRowOf(row, id) && row.source === frame.source && row.seq === frame.seq;
+  const index = rows.findLastIndex(isRepeated);
+  const isLast = index === rows.findLastIndex((row) => isRowOf(row, id));
+  // What follows the last row is already counted as trailing; a dropped row has no place.
+  replay.here = index === -1 || isLast ? [] : controlsAfter(rows, id, index);
+}
+
+function takeSame(controls: TailControlFrame[], frame: TailControlFrame): boolean {
+  const index = controls.findIndex((held) => isSameControl(held, frame));
+  if (index === -1) {
+    return false;
+  }
+  controls.splice(index, 1);
+  return true;
+}
+
+/** Shows every control but a repeated one; in doubt it is shown twice, never hidden. */
+function keepControl(session: StreamSession, frame: TailControlFrame): void {
+  const replay = session.replays.get(frame.target?.id ?? "");
+  if (replay !== undefined && (takeSame(replay.here, frame) || takeSame(replay.trailing, frame))) {
+    return;
+  }
+  session.buffer = appendTailEvent(session.buffer, frame, session.targets);
 }
 
 function takeControl(session: StreamSession, frame: TailControlFrame): void {
@@ -169,9 +229,14 @@ function takeControl(session: StreamSession, frame: TailControlFrame): void {
 }
 
 function takeTail(session: StreamSession, frame: TailEventFrame): void {
-  if (!session.targets.includes(frame.attemptId) || !isNewSequence(session.buffer, frame)) {
+  if (!session.targets.includes(frame.attemptId)) {
     return;
   }
+  if (!isNewSequence(session.buffer, frame)) {
+    followReplay(session, frame);
+    return;
+  }
+  session.replays.delete(frame.attemptId);
   session.buffer = appendTailEvent(session.buffer, frame, session.targets);
   apply(session, { type: "tail-row" });
   // Only a new row proves the stream works: a failing one also opens and repeats old rows.
@@ -211,23 +276,21 @@ function openSource(session: StreamSession): void {
   source.addEventListener("tail", onFrame);
   source.addEventListener("control", onFrame);
   source.onopen = () => whileCurrent(() => apply(session, { type: "open" }));
-  source.onerror = () =>
-    whileCurrent(() => {
-      apply(session, { type: "stream-dropped" });
-      retryLater(session);
-    });
+  source.onerror = () => whileCurrent(() => retryLater(session));
 }
 
 /** The only way to a second source: every target reports afresh and the rows stay. */
 function reopen(session: StreamSession): void {
   apply(session, { type: "reopened" });
+  session.replays = new Map(
+    session.targets.map((id) => [id, startReplay(session.buffer.rows, id)]),
+  );
   openSource(session);
 }
 
 function suspend(session: StreamSession): void {
   session.schedule.cancel();
   closeSource(session);
-  apply(session, { type: "stream-dropped" });
 }
 
 function followVisibility(session: StreamSession): void {
@@ -260,6 +323,7 @@ export function connectConsoleStream(options: ConsoleStreamOptions): ConsoleStre
     state: startingState(options.targets, options.configured),
     published: null,
     buffer: emptyTailBuffer,
+    replays: new Map(),
     source: null,
     cursor: null,
     visible: document.visibilityState === "visible",

@@ -76,10 +76,10 @@ class FakeEventSource {
     this.listeners.get(type)?.({ type, data, lastEventId });
   }
 
-  row(id: string, seq: number): void {
+  row(id: string, seq: number, kind = "runner"): void {
     const frame = {
       schemaVersion: 1,
-      source: { attemptId: id, kind: "runner" },
+      source: { attemptId: id, kind },
       seq,
       at: "2026-01-01T00:00:00.000Z",
       kind: "message",
@@ -87,7 +87,7 @@ class FakeEventSource {
       redaction: "none",
       text: `line ${seq}`,
     };
-    this.send("tail", JSON.stringify(frame), `attempt:${id}:runner:${seq}`);
+    this.send("tail", JSON.stringify(frame), `attempt:${id}:${kind}:${seq}`);
   }
 
   control(control: string, id: string, reason = "stream-closed"): void {
@@ -313,23 +313,36 @@ describe("the console stream's places and transitions", () => {
     }
   });
 
-  it.each(Object.keys(PLACES))("may be stopped from inside a report: %s", (place) => {
-    const page = new Page();
-    page.onReport = () => page.connection.stop();
-    PLACES[place]?.(page);
-    expect(openSources()).toBe(place === "connecting" ? 1 : 0);
-    expect(vi.getTimerCount()).toBe(0);
-    expect(tab.listeners.size).toBe(place === "connecting" ? 1 : 0);
-  });
+  const REPORTING_STEPS = Object.entries(TRANSITIONS).flatMap(([place, { to }]) =>
+    Object.keys(to)
+      .filter((event) => event !== "stop" && event !== "hide")
+      .map((event) => [place, event] as const),
+  );
 
-  it.each(["retry time", "show"])("may be stopped from inside the report of a reopen: %s", (event) => {
+  it.each([...REPORTING_STEPS, ["connecting", "malformed"], ["open", "hide"]] as const)(
+    "may be stopped from inside the report of an event: %s, then %s",
+    (place, event) => {
+      const page = new Page();
+      PLACES[place]?.(page);
+      const onReport = vi.fn(() => page.connection.stop());
+      page.onReport = onReport;
+      EVENTS[event]?.(page);
+      expect(onReport).toHaveBeenCalledTimes(1);
+      expect(openSources()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(tab.listeners.size).toBe(0);
+    },
+  );
+
+  it.each(EVERY_STEP)("calls a connection open only while it has a source: %s, then %s", (place, event) => {
     const page = new Page();
-    PLACES[event === "show" ? "hidden" : "offline"]?.(page);
-    page.onReport = () => page.connection.stop();
+    PLACES[place]?.(page);
+    const reports = page.snapshots.length;
     EVENTS[event]?.(page);
-    expect(sources).toHaveLength(2);
-    expect(openSources()).toBe(0);
-    expect(vi.getTimerCount()).toBe(0);
+    if (page.snapshots.length > reports) {
+      const expected = openSources() === 1 ? ["connecting", "open"] : ["offline"];
+      expect(expected).toContain(page.last.state.connection);
+    }
   });
 
   const LATE: Record<string, (old: FakeEventSource) => void> = {
@@ -524,6 +537,17 @@ describe("the console stream connection", () => {
     expect(sources).toHaveLength(2);
   });
 
+  it("reports every new row while following", () => {
+    const page = new Page();
+    latest().onopen?.();
+    latest().row("a", 1);
+    const reports = page.snapshots.length;
+    latest().row("a", 2);
+    expect(page.snapshots).toHaveLength(reports + 1);
+    expect(page.last.state).toMatchObject({ following: true, newLines: 0 });
+    expect(page.rows).toBe("live a1 a2");
+  });
+
   it("counts new rows only while not following", () => {
     const page = new Page();
     latest().row("a", 1);
@@ -547,6 +571,147 @@ describe("the console stream connection", () => {
     expect(tab.listeners.size).toBe(0);
     vi.advanceTimersByTime(120_000);
     expect(sources).toHaveLength(1);
+  });
+});
+
+describe("the controls among the rows", () => {
+  /** `a1` is a row, `gap:a` a dropped line, `outage:a` a session outage, `unavailable:a` a closed stream. */
+  function send(...frames: string[]): void {
+    for (const frame of frames) {
+      const [control = "", id] = frame.split(":");
+      if (id === undefined) {
+        latest().row(frame.slice(0, 1), Number(frame.slice(1)));
+      } else if (control === "outage") {
+        latest().control("unavailable", id, "session-events-unavailable");
+      } else {
+        latest().control(control, id, control === "gap" ? "malformed-line" : "stream-closed");
+      }
+    }
+  }
+  function reconnect(): void {
+    hide();
+    show();
+    latest().onopen?.();
+  }
+  function shown(page: Page): string {
+    return page.rows.replace(/^\S+ /, "");
+  }
+
+  it("shows the same control each time it comes on one connection", () => {
+    const page = new Page();
+    send("a1", "gap:a", "a2", "gap:a", "gap:a", "a3", "outage:a", "a4", "outage:a");
+    expect(shown(page)).toBe(
+      "a1 gap:a a2 gap:a gap:a a3 unavailable:a a4 unavailable:a",
+    );
+  });
+
+  it("shows a second outage after a recovery", () => {
+    const page = new Page();
+    send("a1", "unavailable:a");
+    vi.advanceTimersByTime(1_000);
+    send("a2", "unavailable:a");
+    expect(shown(page)).toBe("a1 unavailable:a a2 unavailable:a");
+  });
+
+  it.each([
+    ["from the start", ["a1", "gap:a", "a2", "gap:a"]],
+    ["from the last row", ["gap:a"]],
+  ])("does not show a repeated control again: %s", (_from, replay) => {
+    const page = new Page();
+    send("a1", "gap:a", "a2", "gap:a");
+    for (let round = 0; round < 3; round += 1) {
+      reconnect();
+      send(...replay);
+      expect(shown(page)).toBe("a1 gap:a a2 gap:a");
+    }
+  });
+
+  it.each([
+    ["after the repeated ones", ["a1", "gap:a", "a2", "gap:a"], "a1 gap:a a2 gap:a"],
+    ["resumed after the last row", ["gap:a"], "a1 gap:a a2 gap:a"],
+    ["after the first new row", ["a1", "gap:a", "a2", "a3", "gap:a"], "a1 gap:a a2 a3 gap:a"],
+    ["and one more after it", ["a1", "gap:a", "gap:a", "a2"], "a1 gap:a a2 gap:a"],
+  ])("shows a new control that equals an old one: %s", (_where, frames, expected) => {
+    const page = new Page();
+    send("a1", "gap:a", "a2");
+    reconnect();
+    send(...frames);
+    expect(shown(page)).toBe(expected);
+  });
+
+  it("accounts for a trailing control only once", () => {
+    const page = new Page();
+    send("a1", "gap:a");
+    reconnect();
+    send("a1", "gap:a", "gap:a", "a2");
+    expect(shown(page)).toBe("a1 gap:a gap:a a2");
+  });
+
+  it("tells the controls of two targets apart", () => {
+    const page = new Page(["a", "b"]);
+    send("a1", "gap:a", "b1", "gap:b");
+    reconnect();
+    send("a2", "gap:a", "b1", "gap:b", "b2", "gap:b");
+    expect(shown(page)).toBe("a1 gap:a b1 gap:b a2 gap:a b2 gap:b");
+  });
+
+  it("takes only the same control with the same reason for a repeated one", () => {
+    const page = new Page();
+    send("a1");
+    latest().control("gap", "a", "stream-closed");
+    reconnect();
+    latest().control("gap", "a", "line-too-long");
+    send("unavailable:a");
+    expect(shown(page)).toBe("a1 gap:a gap:a unavailable:a");
+  });
+
+  it("compares a control only with those between the same two rows of its target", () => {
+    const page = new Page(["a", "b"]);
+    send("a1", "gap:b", "a2", "gap:a", "a3");
+    reconnect();
+    send("a1", "gap:a");
+    expect(shown(page)).toBe("a1 gap:b a2 gap:a a3 gap:a");
+  });
+
+  it("tells rows of the two sources of a target apart", () => {
+    const page = new Page();
+    send("a1", "gap:a");
+    latest().row("a", 1, "conductor");
+    send("a2");
+    reconnect();
+    send("a1", "gap:a");
+    expect(shown(page)).toBe("a1 gap:a a1 a2");
+  });
+
+  it("shows a control again when the row before it is no longer held", () => {
+    const page = new Page(["a", "b"]);
+    send("a1", "a2", "gap:a", "a3");
+    for (let seq = 1; seq <= 1_997; seq += 1) {
+      send(`b${seq}`);
+    }
+    expect(shown(page)).toMatch(/^dropped gap:a a3 b1 .* b1997$/);
+    reconnect();
+    send("a1", "gap:a");
+    expect(shown(page)).toMatch(/ b1997 gap:a$/);
+  });
+
+  it("settles when a repeated control comes at another place", () => {
+    const page = new Page();
+    send("gap:a", "a1");
+    for (let round = 0; round < 5; round += 1) {
+      reconnect();
+      send("gap:a", "a1");
+    }
+    expect(shown(page)).toBe("gap:a a1 gap:a");
+  });
+
+  it("keeps the rows bounded when only controls come", () => {
+    const page = new Page();
+    for (let count = 0; count < 2_100; count += 1) {
+      send("gap:a");
+    }
+    const { rows } = page.last;
+    expect(rows.kind === "last-known" && rows.buffer.rows.length).toBe(2_000);
   });
 });
 
