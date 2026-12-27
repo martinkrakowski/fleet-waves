@@ -221,6 +221,23 @@ describe('recording the same finding disposition twice', () => {
     expect(again).toEqual({ outcome: 'recorded', assessment: stored });
     expect(saved.saves()).toBe(0);
     expect((await saved.bytes()).equals(before)).toBe(true);
+
+    // The repeat saved nothing because it was equal, not because nothing is ever
+    // saved: a disposition that differs in one declared field is appended.
+    const changed = await useCase.recordFindingDisposition({
+      assessmentId: 'ea-1',
+      disposition: disposition({ reason: 'a different fix', recordedAtIso: LATER_TIME }),
+      nowIso: LATER_TIME,
+    });
+    expect(changed.outcome).toBe('recorded');
+    if (changed.outcome !== 'recorded') {
+      throw new Error('expected the changed disposition to be recorded');
+    }
+    expect(changed.assessment.findingDispositions).toEqual([
+      disposition({ recordedAtIso: NOW }),
+      disposition({ reason: 'a different fix', recordedAtIso: LATER_TIME }),
+    ]);
+    expect(saved.saves()).toBe(1);
   });
 
   it('completes a list that was recorded only in part without a second entry for the first finding', async () => {
@@ -489,6 +506,27 @@ describe('recording the same finding disposition twice', () => {
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(saved.saves()).toBe(0);
     expect((await saved.bytes()).equals(before)).toBe(true);
+
+    // The unknown and reserved keys never make a repeat differ, and a declared
+    // field still does: the same polluted disposition with another reason is
+    // appended rather than stored once.
+    const changed = await useCase.recordFindingDisposition({
+      assessmentId: 'ea-1',
+      disposition: {
+        ...disposition({ reason: 'a different fix', recordedAtIso: LATER_TIME }),
+        ...polluted,
+      } as FindingDispositionRecord,
+      nowIso: LATER_TIME,
+    });
+    expect(changed.outcome).toBe('recorded');
+    if (changed.outcome !== 'recorded') {
+      throw new Error('expected the changed disposition to be recorded');
+    }
+    expect(changed.assessment.findingDispositions).toHaveLength(2);
+    expect(changed.assessment.findingDispositions[1]).toEqual(
+      disposition({ reason: 'a different fix', recordedAtIso: LATER_TIME }),
+    );
+    expect(saved.saves()).toBe(1);
   });
 
   it('malformed disposition fields are rejected before the comparison', async () => {
