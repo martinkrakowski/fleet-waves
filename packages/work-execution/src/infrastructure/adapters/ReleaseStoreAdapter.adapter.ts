@@ -102,6 +102,13 @@ export type ReleaseStoreFs = Pick<
   'lstat' | 'readdir' | 'readlink' | 'readFile' | 'writeFile' | 'mkdir' | 'symlink' | 'rename' | 'rm'
 >;
 
+/** What a repoint set out to link, and what `current` held before it. */
+interface UndoTarget {
+  readonly link: string;
+  readonly sha: string;
+  readonly linkedBefore: string | null;
+}
+
 export class ReleaseStoreAdapter implements ReleaseStorePort {
   private readonly fsOps: ReleaseStoreFs;
 
@@ -212,15 +219,11 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
     let previousMarker: string | null = null;
     // The exact marker text this repoint wrote; null until it is in place.
     let ownMarker: string | null = null;
+    let undo: UndoTarget = { link: path.join(input.root, CURRENT_NAME), sha: input.sha, linkedBefore: null };
     try {
       const existing = await lstatOrNull(path.join(input.root, CURRENT_NAME), this.fsOps);
       if (existing !== null && !existing.isSymbolicLink()) {
         return { outcome: 'unreadable' };
-      }
-      // The fence is asked twice. First here, before anything is written: an
-      // operation without the lease touches neither the marker nor `current`.
-      if (input.fence !== undefined && !(await passesFence(input.fence))) {
-        return { outcome: 'fenced' };
       }
       // CO14b #4c: the store-level marker is written BEFORE the second fence,
       // so that one is the LAST awaited step before the atomic rename: the
@@ -231,15 +234,25 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
       // `readLastCurrentOp` answers `unreadable` for a repoint that already
       // landed. A repoint that does not land puts the previous marker back
       // (or removes its own when none existed).
+      const link = path.join(input.root, CURRENT_NAME);
+      const linkedBefore = existing === null ? null : await this.fsOps.readlink(link);
       previousMarker = await readSmall(markerPath, this.fsOps);
       await this.fsOps.symlink(input.sha, temp);
       await this.fsOps.mkdir(opsDir, { recursive: true });
+      // The fence is asked twice. First here, after the preparation and as the
+      // last awaited step before the marker is written: an operation without
+      // the lease leaves the marker and `current` as they are.
+      if (input.fence !== undefined && !(await passesFence(input.fence))) {
+        await this.fsOps.rm(temp, { force: true }).catch(() => undefined);
+        return { outcome: 'fenced' };
+      }
+      undo = { link, sha: input.sha, linkedBefore };
       const marker = JSON.stringify({ version: 1, sha: input.sha, opId: input.opId ?? null });
       await writeAtomically(opsDir, CURRENT_OP_NAME, marker, this.fsOps);
       ownMarker = marker;
       if (input.fence !== undefined && !(await passesFence(input.fence))) {
         await this.fsOps.rm(temp, { force: true }).catch(() => undefined);
-        const restored = await this.putMarkerBack(opsDir, previousMarker, ownMarker);
+        const restored = await this.putMarkerBack(opsDir, previousMarker, ownMarker, undo);
         return { outcome: restored ? 'fenced' : 'restore-failed' };
       }
       // Nothing is awaited between the fence and this one atomic rename.
@@ -251,7 +264,7 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
         return { outcome: 'unreadable' };
       }
       try {
-        const restored = await this.putMarkerBack(opsDir, previousMarker, ownMarker);
+        const restored = await this.putMarkerBack(opsDir, previousMarker, ownMarker, undo);
         return { outcome: restored ? 'unreadable' : 'restore-failed' };
       } catch {
         // The restore of the previous marker failed too, so this must never
@@ -267,20 +280,28 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
 
   /**
    * Undoes this repoint's marker, only while the marker still holds exactly the
-   * text this repoint wrote (its sha and its opId, or null without one). Any
-   * other marker is left as it is. `false` means the marker could not be read
-   * or its removal failed; a failed write of the previous marker throws.
+   * text this repoint wrote (its sha and its opId, or null without one) and
+   * `current` has not moved to that sha since this repoint began. Any other
+   * marker is left as it is, and so is a marker file that cannot be read (a
+   * directory at that path is no marker and is removed). `false` means the
+   * marker could not be read or its removal failed; a failed write of the
+   * previous marker throws.
    */
-  private async putMarkerBack(opsDir: string, previous: string | null, own: string): Promise<boolean> {
+  private async putMarkerBack(
+    opsDir: string,
+    previous: string | null,
+    own: string,
+    undo: UndoTarget,
+  ): Promise<boolean> {
     const markerPath = path.join(opsDir, CURRENT_OP_NAME);
     let held: string | null;
     try {
       held = await readSmall(markerPath, this.fsOps);
     } catch {
-      await this.fsOps.rm(markerPath, { force: true, recursive: true }).catch(() => undefined);
+      await this.removeDirectoryAt(markerPath);
       return false;
     }
-    if (held !== own) {
+    if (held !== own || (await this.movedSince(undo))) {
       return true;
     }
     if (previous !== null) {
@@ -290,6 +311,29 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
     try {
       await this.fsOps.rm(markerPath, { force: true });
       return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Best effort: clears a directory found where the marker file belongs. */
+  private async removeDirectoryAt(target: string): Promise<void> {
+    try {
+      if ((await lstatOrNull(target, this.fsOps))?.isDirectory() === true) {
+        await this.fsOps.rm(target, { force: true, recursive: true });
+      }
+    } catch {
+      // The caller already answers with a failure.
+    }
+  }
+
+  /** Whether `current` points at the sha now and did not when the repoint began. */
+  private async movedSince({ link, sha, linkedBefore }: UndoTarget): Promise<boolean> {
+    if (linkedBefore === sha) {
+      return false;
+    }
+    try {
+      return (await this.fsOps.readlink(link)) === sha;
     } catch {
       return false;
     }

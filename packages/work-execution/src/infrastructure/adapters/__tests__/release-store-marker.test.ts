@@ -56,7 +56,7 @@ describe('the release marker and the lease', () => {
     await fs.mkdir(path.join(root, 'current', 'kept'), { recursive: true });
   }
 
-  it('without the lease nothing is written', async () => {
+  it('without the lease the marker and current are left untouched', async () => {
     await adapter.repoint({ root, sha: A, opId: FIRST });
     const operations: string[] = [];
     const recording: Partial<ReleaseStoreFs> = Object.fromEntries(
@@ -78,7 +78,8 @@ describe('the release marker and the lease', () => {
     for (const fence of refusals) {
       expect(await watched.repoint({ root, sha: B, opId: OWN, fence })).toEqual({ outcome: 'fenced' });
     }
-    expect(operations).toEqual([]);
+    expect(operations.filter((name) => name === 'writeFile' || name === 'rename')).toEqual([]);
+    expect((await fs.readdir(root)).filter((name) => name.startsWith('.current.'))).toEqual([]);
     expect(await marker()).toEqual({ outcome: 'read', sha: A, opId: FIRST });
     expect(await fs.readlink(path.join(root, 'current'))).toBe(A);
   });
@@ -134,16 +135,56 @@ describe('the release marker and the lease', () => {
     expect(await marker()).toEqual({ outcome: 'read', sha: A, opId: FIRST });
   });
 
-  it('a marker that cannot be read before it is put back is restore-failed', async () => {
+  it('a lease lost during the preparation leaves the marker untouched', async () => {
     await adapter.repoint({ root, sha: A, opId: FIRST });
-    const unreadable = atLastCheck(async () => {
-      await fs.rm(markerPath());
-      await fs.mkdir(markerPath());
+    let held = true;
+    const operations: string[] = [];
+    const losing = new ReleaseStoreAdapter({
+      mkdir: (async (...args: Parameters<typeof fs.mkdir>) => {
+        held = false;
+        return fs.mkdir(...args);
+      }) as typeof fs.mkdir,
+      writeFile: async (...args: Parameters<typeof fs.writeFile>) => {
+        operations.push('writeFile');
+        return fs.writeFile(...args);
+      },
+    });
+    expect(await losing.repoint({ root, sha: B, opId: OWN, fence: async () => held })).toEqual({ outcome: 'fenced' });
+    expect(operations).toEqual([]);
+    expect(await marker()).toEqual({ outcome: 'read', sha: A, opId: FIRST });
+    expect((await fs.readdir(root)).filter((name) => name.startsWith('.current.'))).toEqual([]);
+  });
+
+  it('a marker stays once the same operation has moved current to that build', async () => {
+    await adapter.repoint({ root, sha: A, opId: FIRST });
+    const overtaken = atLastCheck(async () => {
+      await adapter.repoint({ root, sha: B, opId: OWN });
       return false;
     });
-    expect(await adapter.repoint({ root, sha: B, opId: OWN, fence: unreadable })).toEqual({
+    expect(await adapter.repoint({ root, sha: B, opId: OWN, fence: overtaken })).toEqual({ outcome: 'fenced' });
+    expect(await marker()).toEqual({ outcome: 'read', sha: B, opId: OWN });
+    expect(await fs.readlink(path.join(root, 'current'))).toBe(B);
+  });
+
+  it('a marker that cannot be read at that point stays and the result is restore-failed', async () => {
+    await adapter.repoint({ root, sha: A, opId: FIRST });
+    let failing = false;
+    const blind = new ReleaseStoreAdapter({
+      readFile: (async (file: string, encoding: 'utf8') => {
+        if (failing && file === markerPath()) {
+          throw Object.assign(new Error('EIO'), { code: 'EIO' });
+        }
+        return fs.readFile(file, encoding);
+      }) as unknown as typeof fs.readFile,
+    });
+    const unreadable = atLastCheck(async () => {
+      await adapter.repoint({ root, sha: C, opId: NEXT });
+      failing = true;
+      return false;
+    });
+    expect(await blind.repoint({ root, sha: B, opId: OWN, fence: unreadable })).toEqual({
       outcome: 'restore-failed',
     });
-    expect(await marker()).toEqual({ outcome: 'none' });
+    expect(await marker()).toEqual({ outcome: 'read', sha: C, opId: NEXT });
   });
 });
