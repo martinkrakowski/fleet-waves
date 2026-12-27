@@ -3,15 +3,20 @@
 import './nitro-globals.js';
 
 import { createServer, type Server } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createApp, createRouter, toNodeListener } from 'h3';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import {
+  LANE_PLAN_RECORD_VERSION,
+  MERGE_RECORD_SCHEMA_VERSION,
+} from '@fleet/work-execution';
 import securityMiddleware from '../../middleware/security';
 import changesGet from '../../routes/v1/changes.get';
+import { workComposition } from '../work/composition';
 import { configureFleetApiRuntime, getChangeFeed } from '../runtime';
 import { setActiveApiToken } from '../token';
 import {
@@ -19,6 +24,7 @@ import {
   openChangeStreamCount,
   setChangeStreamMaxOpenForTests,
 } from '../changes/change-stream';
+import type { ChangeFeed } from '../changes/change-feed';
 
 const TOKEN = 'a'.repeat(32);
 
@@ -277,5 +283,111 @@ describe('GET /v1/changes', () => {
       retried.abort();
       setChangeStreamMaxOpenForTests(CHANGE_STREAM_MAX_OPEN);
     }
+  });
+
+  // The watcher drives itself on a 2s interval: a foreign write is confirmed
+  // only on the third tick (baseline, suspect, foreign), so the fake clock is
+  // advanced past three ticks instead of sleeping on real timers.
+  const TICKS = 2000;
+  const WATCHED_CYCLES = 7000;
+
+  function kindsSince(feed: ChangeFeed, cursor: string): string[] {
+    const read = feed.read(cursor);
+    if (read.kind !== 'entries') return [];
+    return read.entries.map((entry) => entry.kind);
+  }
+
+  async function withFakeWatcherClock(run: (stateDir: string, feed: ChangeFeed) => Promise<void>) {
+    vi.useFakeTimers();
+    try {
+      const stateDir = await makeTempDir();
+      setActiveApiToken(TOKEN);
+      configureFleetApiRuntime({ stateDir });
+      await run(stateDir, getChangeFeed()!);
+    } finally {
+      configureFleetApiRuntime(null);
+      setActiveApiToken(null);
+      vi.useRealTimers();
+    }
+  }
+
+  it('a foreign write to the plan store becomes a resync', async () => {
+    await withFakeWatcherClock(async (stateDir, feed) => {
+      const cursor = `${feed.streamId}:${feed.headSeq}`;
+      // The watcher baselines on its first tick, so let that pass before the
+      // foreign write; the change is then reported on the third tick after it.
+      await vi.advanceTimersByTimeAsync(TICKS);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(0);
+      await writeFile(join(stateDir, 'lane-plans.json'), '{}\n');
+      await vi.advanceTimersByTimeAsync(WATCHED_CYCLES + TICKS);
+      const kinds = kindsSince(feed, cursor);
+      expect(kinds).toContain('resync');
+      expect(kinds).not.toContain('plan');
+    });
+  });
+
+  it('a foreign write to the merge record store becomes a resync', async () => {
+    await withFakeWatcherClock(async (stateDir, feed) => {
+      const cursor = `${feed.streamId}:${feed.headSeq}`;
+      await vi.advanceTimersByTimeAsync(TICKS);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(0);
+      await writeFile(join(stateDir, 'merge-records.json'), '{}\n');
+      await vi.advanceTimersByTimeAsync(WATCHED_CYCLES + TICKS);
+      const kinds = kindsSince(feed, cursor);
+      expect(kinds).toContain('resync');
+      expect(kinds).not.toContain('merge');
+    });
+  });
+
+  it('a plan saved by this process gives a plan entry and no resync', async () => {
+    await withFakeWatcherClock(async (stateDir, feed) => {
+      const cursor = `${feed.streamId}:${feed.headSeq}`;
+      // Baseline before saving so the save itself is observed as a change the
+      // watcher must recognize as local, not as the first baseline stamp.
+      await vi.advanceTimersByTimeAsync(TICKS);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(0);
+      await workComposition().lanePlanRepo.saveLanePlan({
+        version: LANE_PLAN_RECORD_VERSION,
+        projectId: 'proj-changes',
+        planId: 'plan-a',
+        revision: 1,
+        digest: 'a'.repeat(64),
+        doc: '{}',
+        lanes: [],
+        decisions: [],
+        exclusiveOrder: [],
+        importedAtIso: new Date().toISOString(),
+      });
+      await vi.advanceTimersByTimeAsync(WATCHED_CYCLES + TICKS);
+      const kinds = kindsSince(feed, cursor);
+      expect(kinds).toContain('plan');
+      expect(kinds).not.toContain('resync');
+    });
+  });
+
+  it('a merge record saved by this process gives a merge entry and no resync', async () => {
+    await withFakeWatcherClock(async (stateDir, feed) => {
+      const cursor = `${feed.streamId}:${feed.headSeq}`;
+      await vi.advanceTimersByTimeAsync(TICKS);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(0);
+      await workComposition().mergeRecordRepo.saveMergeRecord({
+        schemaVersion: MERGE_RECORD_SCHEMA_VERSION,
+        repository: 'example/repo',
+        number: 7,
+        headSha: 'b'.repeat(40),
+        mergedAtIso: new Date().toISOString(),
+        firstSeenAtIso: new Date().toISOString(),
+        source: 'forge-observation',
+        merger: 'unknown',
+      });
+      await vi.advanceTimersByTimeAsync(WATCHED_CYCLES + TICKS);
+      const kinds = kindsSince(feed, cursor);
+      expect(kinds).toContain('merge');
+      expect(kinds).not.toContain('resync');
+    });
   });
 });
