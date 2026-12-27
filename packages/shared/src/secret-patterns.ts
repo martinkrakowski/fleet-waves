@@ -36,15 +36,39 @@ export function namedSecretPatterns(): readonly NamedSecretPattern[] {
   return LEGACY_SECRET_SHAPES;
 }
 
+/** A key-block header with up to 40 characters of words. */
+const KEY_HEADER = /BEGIN [A-Z ]{0,40}PRIVATE KEY/;
+
+/** A header with 41 to 256 characters of words and no further `BEGIN ` in them. */
+const LONG_KEY_HEADER = /BEGIN (?:(?!BEGIN )[A-Z ]){41,256}PRIVATE KEY/;
+
 /** A `jwt` whose first part begins a run of token characters. */
 const JWT_AT_RUN_START = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/;
 
-/** A `jwt` that starts after a `-` or `_`: its first part up to the next such start, then two or more later parts. */
+/** One later part of a `jwt` that is not itself the start of one `JWT_AT_RUN_START` reads. */
+const JWT_LATER_PART = String.raw`\.(?!eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10})[A-Za-z0-9_-]{10,16384}`;
+
+/**
+ * A `jwt` that starts after a `-` or `_`. Its parts have bounds, so that time stays linear: the
+ * first part has at most 20 + 512 letters and digits before its first `-` or `_`, at most 512
+ * between two of them and at most 64 of them, and is read only as far as the next such start; the
+ * second part has at most 16,384 characters, and the third is read up to that many. A token
+ * outside these bounds is not read by this rule.
+ */
 const JWT_AFTER_SEPARATOR = [
   String.raw`(?<=[_-])eyJ[A-Za-z0-9_-]{20}`,
   String.raw`[A-Za-z0-9]{0,512}(?:[_-](?!eyJ)[A-Za-z0-9]{0,512}){0,64}`,
-  String.raw`(?:\.[A-Za-z0-9_-]{10,16384}){2,101}`,
+  JWT_LATER_PART,
+  JWT_LATER_PART,
 ].join('');
+
+/**
+ * Two readings of one shape, the narrow one first. The wide one never holds a place where the
+ * narrow one could start, so a global replace hides all that the narrow one alone would hide.
+ */
+function eitherOf(narrow: RegExp, wide: string): RegExp {
+  return new RegExp(`${narrow.source}|${wide}`);
+}
 
 /**
  * The one canonical secret-pattern registry. All 17 named rules live here, in
@@ -52,7 +76,7 @@ const JWT_AFTER_SEPARATOR = [
  * RegExp, except in two rules, so that no rule costs quadratic time on a long
  * line: the key-block header words carry an upper bound (256), and `jwt` starts
  * at the beginning of a token-character run or, with bounded parts, after a `-`
- * or `_` in one, where a first part is read only as far as the next such start.
+ * or `_` in one.
  * A start after a letter or digit is left out, as names of code
  * such as `keyJournal.entry.reader` hold those letters. Both rules use only what
  * `grep -P` reads too, as the lane archive joins these sources. The parity test
@@ -68,13 +92,13 @@ export const LANE_DIFF_SECRET_PATTERNS: readonly NamedSecretPattern[] = [
   { name: 'aws-access-key', regex: /AKIA[0-9A-Z]{16}/ },
   { name: 'github-token', regex: /gh[pousr]_[A-Za-z0-9]{20,}/ },
   { name: 'github-fine-grained-token', regex: /github_pat_[A-Za-z0-9_]{20,}/ },
-  { name: 'private-key-block', regex: /BEGIN [A-Z ]{0,256}PRIVATE KEY/ },
+  { name: 'private-key-block', regex: eitherOf(KEY_HEADER, LONG_KEY_HEADER.source) },
   { name: 'google-oauth-access-token', regex: /ya29\.[A-Za-z0-9_-]{20,}/ },
   { name: 'google-api-key', regex: /AIza[0-9A-Za-z_-]{30,}/ },
   { name: 'openai-style-key', regex: /sk-[A-Za-z0-9_-]{20,}/ },
   { name: 'openrouter-key', regex: /sk-or-v1-[0-9a-f]{20,}/ },
   { name: 'slack-token', regex: /xox[abpr]-[A-Za-z0-9-]{10,}/ },
-  { name: 'jwt', regex: new RegExp(`${JWT_AT_RUN_START.source}|${JWT_AFTER_SEPARATOR}`) },
+  { name: 'jwt', regex: eitherOf(JWT_AT_RUN_START, JWT_AFTER_SEPARATOR) },
   { name: 'ssh-public-key-material', regex: /ssh-(rsa|ed25519|dss|ecdsa) AAAA[A-Za-z0-9+/]{20,}/ },
   { name: 'opencode-server-password', regex: /OPENCODE_SERVER_PASSWORD[ \t\v\f\r]*=[ \t\v\f\r]*[^ \t\v\f\r]+/ },
   { name: 'agy-oauth-file', regex: /antigravity-oauth-token/ },

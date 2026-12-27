@@ -144,6 +144,43 @@ describe('jwt with a long first segment', () => {
   });
 });
 
+/** Numbers below a bound, the same on every run. */
+function sequence(seed: number): (bound: number) => number {
+  let state = seed;
+  return (bound) => {
+    state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+    return (state >>> 16) % bound;
+  };
+}
+
+/** One to twelve dotted parts, many of them token starts, with lengths around the bounds of the rule. */
+function tokenText(next: (bound: number) => number): string {
+  const lengths = [9, 10, 11, 12, 19, 20, 21, 24, 43, 60];
+  const rare = [511, 512, 513, 532, 533, 16_383, 16_384, 16_385, 17_000];
+  const prefixes = ['', '', '', 'x-', '_', '-', 'name_', 'a', '='];
+  const separators = ['.', '.', '.', '.', '.', '.', '.', '..', ' ', '/'];
+  let text = '';
+  for (let part = 1 + next(12); part > 0; part -= 1) {
+    const length = next(12) === 0 ? rare[next(rare.length)]! : lengths[next(lengths.length)]!;
+    const head = prefixes[next(prefixes.length)]! + (next(2) === 0 ? ['ey', 'J'].join('') : '');
+    const inner = next(4) === 0 ? ['-', '_', '-ey' + 'J', '_ey' + 'J'][next(4)]! + 'b'.repeat(next(25)) : '';
+    text += head + 'a'.repeat(length) + inner + separators[next(separators.length)]!;
+    text += next(30) === 0 ? `${'d'.repeat(12)}.`.repeat(96 + next(8)) : '';
+  }
+  return text;
+}
+
+/** Header words, starts and ends in any order, with lengths around the bounds of the rule. */
+function headerText(next: (bound: number) => number): string {
+  const pieces = ['BEGIN ', 'BEGIN ', 'PRIVATE KEY', 'PRIVATE KEY', 'RSA ', ' ', 'B', '-----', 'x', 'KEY '];
+  const lengths = [1, 20, 28, 39, 40, 41, 100, 200, 245, 255, 256, 257];
+  let text = '';
+  for (let piece = 1 + next(12); piece > 0; piece -= 1) {
+    text += next(4) === 0 ? 'W'.repeat(lengths[next(lengths.length)]!) : pieces[next(pieces.length)]!;
+  }
+  return text;
+}
+
 describe('jwt and private-key-block', () => {
   const canonical = (name: string): RegExp => LANE_DIFF_SECRET_PATTERNS.find((p) => p.name === name)!.regex;
   const legacy = (name: string): RegExp => namedSecretPatterns().find((p) => p.name === name)!.regex;
@@ -156,7 +193,39 @@ describe('jwt and private-key-block', () => {
       expect(match, before).not.toBeNull();
       expect(match!.index + match![0].length, before).toBe(before.length + token.length);
     }
-    expect(canonical('jwt').exec(['x-', token, tail].join(''))![0]).toBe(token + tail);
+  });
+
+  it('a global replace hides all that the narrow readings alone hide', () => {
+    // The two rules without their second branches.
+    const narrow: Readonly<Record<string, RegExp>> = {
+      jwt: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
+      'private-key-block': /BEGIN [A-Z ]{0,40}PRIVATE KEY/g,
+    };
+    const count = Number(process.env['SHAPE_TEXTS'] ?? 3_000);
+    const next = sequence(7);
+    const seen: Record<string, number> = { jwt: 0, 'private-key-block': 0 };
+    for (let round = 0; round < count; round += 1) {
+      const name = round % 2 === 0 ? 'jwt' : 'private-key-block';
+      const text = name === 'jwt' ? tokenText(next) : headerText(next);
+      const wide = new RegExp(canonical(name).source, 'g');
+      const hidden = [...text.matchAll(wide)].map((match) => [match.index, match.index + match[0].length] as const);
+      for (const match of text.matchAll(narrow[name]!)) {
+        seen[name]! += 1;
+        const end = match.index + match[0].length;
+        const covered = hidden.some(([from, to]) => from <= match.index && end <= to);
+        expect(covered, `${name}, text ${round}, characters ${match.index} to ${end}`).toBe(true);
+      }
+    }
+    expect(Math.min(...Object.values(seen))).toBeGreaterThan(count / 20);
+  }, 300_000);
+
+  it('dotted parts before a token leave the whole token hidden', () => {
+    const jwt = new RegExp(canonical('jwt').source, 'g');
+    const start = ['x-ey', 'J', 'a'.repeat(24)].join('');
+    const long = ['ey', 'J', 'a'.repeat(24), '.', 'b'.repeat(17_000), '.', 'c'.repeat(43)].join('');
+    expect((start + `.${'d'.repeat(12)}`.repeat(100) + '.' + token).replace(jwt, '#')).toMatch(/#$/);
+    expect(`${start}.${'d'.repeat(12)}.${long}`.replace(jwt, '#')).toMatch(/#$/);
+    expect(`${start}.${long}`.replace(jwt, '#')).toMatch(/#$/);
   });
 
   it('names of code with the same letters inside a word do not match', () => {
