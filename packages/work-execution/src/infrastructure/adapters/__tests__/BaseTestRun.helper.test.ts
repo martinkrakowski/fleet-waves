@@ -80,7 +80,9 @@ code=0
 sep=
 find . -name node_modules -prune -o -type f '(' -name '*.test.ts' -o -name '*.test.tsx' ')' -print | LC_ALL=C sort > "$HOME/collected"
 {
-  printf '{"success":true,"testResults":['
+  printf '{"success":true,'
+  if [ -f "$HOME/large-report" ]; then printf '"pad":"'; head -c 9000000 /dev/zero | tr '\\0' x; printf '",'; fi
+  printf '"testResults":['
   while IFS= read -r f; do
     selected=
     for part in $filters; do case $f in *"$part"*) selected=1;; esac; done
@@ -341,7 +343,25 @@ function scriptedExecutor(responses: readonly (readonly string[] | Partial<Comma
   };
 }
 
-const READER_GATE_SLOT = GATE_SLOT;
+function readerWith(responses: readonly (readonly string[] | Partial<CommandRunResult>)[]) {
+  const { executor, calls } = scriptedExecutor(responses);
+  const reader = createBaseTestReader({
+    executor,
+    worktreePath: '/srv/worktree',
+    baseCommit: 'a'.repeat(40),
+    gitHardening: [...GIT_HARDENING],
+    gateSlot: GATE_SLOT,
+  });
+  return { reader, calls };
+}
+
+const done = (...reports: readonly string[]): readonly string[] => [`DONE ${reports.length}`, ...reports];
+
+/** A report of exactly `bytes` bytes with one passing test; the rest is a key that nobody reads. */
+function reportOf(bytes: number, title: string): string {
+  const withPad = (pad: string) => JSON.stringify({ pad, testResults: [{ assertionResults: [{ title, status: 'passed' }] }] });
+  return withPad('x'.repeat(bytes - withPad('').length));
+}
 
 describe('BaseTestRun.helper', () => {
   afterEach(() => {
@@ -552,29 +572,12 @@ describe('BaseTestRun.helper', () => {
   }, 10_000);
 
   it('answers not-judged when the host does not answer', async () => {
-    const throwing: CommandExecutorPort = {
-      run: async () => {
-        throw new Error('ssh down');
-      },
-    };
-    const reader = createBaseTestReader({
-      executor: throwing,
-      worktreePath: '/srv/worktree',
-      baseCommit: 'a'.repeat(40),
-      gitHardening: [...GIT_HARDENING],
-      gateSlot: READER_GATE_SLOT,
-    });
-    await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'not-judged', reason: 'host-unanswered' });
-    const failing = scriptedExecutor([{ exitCode: 255, stdout: '', stderr: '' }]);
-    const reader2 = createBaseTestReader({
-      executor: failing.executor,
-      worktreePath: '/srv/worktree',
-      baseCommit: 'a'.repeat(40),
-      gitHardening: [...GIT_HARDENING],
-      gateSlot: READER_GATE_SLOT,
-    });
-    await expect(reader2('b'.repeat(40))).resolves.toEqual({ state: 'not-judged', reason: 'host-unanswered' });
-    expect(failing.calls).toHaveLength(1);
+    // Without a scripted response the executor throws.
+    for (const responses of [[], [{ exitCode: 255 }]]) {
+      const { reader, calls } = readerWith(responses);
+      await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'not-judged', reason: 'host-unanswered' });
+      expect(calls).toHaveLength(1);
+    }
   });
 
   it('starts nothing for an unsupported file name', async () => {
@@ -585,30 +588,54 @@ describe('BaseTestRun.helper', () => {
 
   it('leaves the worktree and the branches of the clone as they were', async () => {
     const h = makeHarness();
-    const before = sh(h.repo, 'git status --porcelain=v1 && git for-each-ref --format="%(refname) %(objectname)"');
+    const state = () =>
+      sh(h.repo, 'git symbolic-ref HEAD && git status --porcelain=v1 --ignored && git for-each-ref && git worktree list');
+    const before = state();
+    expect(before.split('\n')[0]).toBe('refs/heads/main');
     await h.reader(h.head);
-    const judged = await until(() => h.reader(h.head), (a) => a.state === 'judged');
-    expect(judged.state).toBe('judged');
-    const after = sh(h.repo, 'git status --porcelain=v1 && git for-each-ref --format="%(refname) %(objectname)"');
-    expect(after).toBe(before);
+    expect((await ended(h)).state).toBe('judged');
+    expect(h.order()).toEqual(['install', 'vitest-end', 'vitest-end']);
+    expect(state()).toBe(before);
+  }, 20_000);
+
+  it('does not judge a head that changes only a shell test', async () => {
+    const h = makeHarness();
+    writeTestFile(h.repo, 'tests/only.test.sh', 'shell test', 'value = 1');
+    const head = sh(h.repo, 'git add . && git commit -qm shell && git rev-parse HEAD');
+    await h.reader(head);
+    expect(await ended(h, head)).toEqual({ state: 'not-judged', reason: 'no-tests-ran' });
+    expect(h.order()).toEqual(['install', 'vitest-end']);
+  }, 20_000);
+
+  it('removes the recorded private folder of a lost job and no other', async () => {
+    const h = makeHarness({ hold: true });
+    const other = join(h.gateTmp, 'fleet-base-tests.other1');
+    mkdirSync(other);
+    await h.reader(h.head);
+    const pidFile = join(h.root, 'vitest.pid');
+    await until(() => Promise.resolve(existsSync(pidFile) && readFileSync(pidFile, 'utf8') !== ''), (ok) => ok);
+    process.kill(Number(sh(h.root, `ps -o sid= -p ${readFileSync(pidFile, 'utf8')}`)), 'SIGKILL');
+    h.release();
+    await until(() => Promise.resolve(h.order()), (lines) => lines.length === 3);
+    expect(h.privateFolders()).toHaveLength(2);
+    writeFileSync(join(h.resultDir(h.head), 'started'), `${Math.floor(Date.now() / 1000) - 4000}\n`);
+    expect(await h.reader(h.head)).toEqual({ state: 'not-judged', reason: 'lost' });
+    const left = await until(() => Promise.resolve(h.privateFolders()), (names) => names.length === 1);
+    expect(left).toEqual(['fleet-base-tests.other1']);
+  }, 40_000);
+
+  it('keeps no more of a report than the reader needs to refuse it', async () => {
+    const h = makeHarness();
+    writeFileSync(join(h.root, 'large-report'), '');
+    await h.reader(h.head);
+    expect(await ended(h)).toEqual({ state: 'not-judged', reason: 'report-unreadable' });
+    const reports = join(h.resultDir(h.head), 'reports');
+    const bytes = readdirSync(reports).map((name) => readFileSync(join(reports, name)).length);
+    expect(bytes).toEqual([8 * 1024 * 1024 + 1, 0]);
   }, 20_000);
 });
 
 describe('BaseTestRun.helper hostile input', () => {
-  const readerWith = (responses: readonly (readonly string[] | Partial<CommandRunResult>)[]) => {
-    const script = scriptedExecutor(responses);
-    const reader = createBaseTestReader({
-      executor: script.executor,
-      worktreePath: '/srv/worktree',
-      baseCommit: 'a'.repeat(40),
-      gitHardening: [...GIT_HARDENING],
-      gateSlot: READER_GATE_SLOT,
-    });
-    return { reader, calls: script.calls };
-  };
-
-  const done = (report: string): readonly string[] => ['DONE 1', report];
-
   it('refuses more than 1 MiB of file names with files-unsupported and starts nothing', async () => {
     const long = `packages/demo/src/${'a'.repeat(1024 * 1024)}.test.ts\0`;
     const { reader, calls } = readerWith([['NONE'], { stdout: long }]);
@@ -616,11 +643,23 @@ describe('BaseTestRun.helper hostile input', () => {
     expect(calls).toHaveLength(2);
   });
 
-  it('refuses more than 8 MiB of reports with report-unreadable', async () => {
-    const big = `{"testResults":[{"assertionResults":[{"title":"${'x'.repeat(8 * 1024 * 1024)}","status":"passed"}]}]}`;
-    const { reader, calls } = readerWith([done(big)]);
-    await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'not-judged', reason: 'report-unreadable' });
-    expect(calls).toHaveLength(1);
+  it.each([
+    ['reads 8 MiB of reports', 0, { state: 'judged', passing: ['one', 'two'] }],
+    ['refuses one byte more than 8 MiB of reports', 1, { state: 'not-judged', reason: 'report-unreadable' }],
+  ])('%s', async (_name, extra, expected) => {
+    const half = 4 * 1024 * 1024;
+    const { reader } = readerWith([done(reportOf(half, 'one'), reportOf(half + extra, 'two'))]);
+    await expect(reader('b'.repeat(40))).resolves.toEqual(expected);
+  });
+
+  it.each([
+    ['no file', [], { state: 'not-judged', reason: 'no-tests-ran' }],
+    ['a file without a result', [{ assertionResults: [] }], { state: 'not-judged', reason: 'no-tests-ran' }],
+    ['only a skipped test', [{ assertionResults: [{ title: 't', status: 'pending' }] }], { state: 'not-judged', reason: 'no-tests-ran' }],
+    ['only a failed test', [{ assertionResults: [{ title: 't', status: 'failed' }] }], { state: 'judged', passing: [] }],
+  ])('tells a run without tests from a run without a passing test: %s', async (_name, testResults, expected) => {
+    const { reader } = readerWith([done(JSON.stringify({ testResults }))]);
+    await expect(reader('b'.repeat(40))).resolves.toEqual(expected);
   });
 
   it('refuses a host max-buffer read overflow as unreadable reports', async () => {
@@ -672,22 +711,9 @@ describe('BaseTestRun.helper hostile input', () => {
     await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'judged', passing: ['kept title'] });
   });
 
-  it('reads the same titles from a report that carries a reporter field over the string limit', async () => {
-    const assertions = [
-      { title: 'kept title', status: 'passed', duration: 3 },
-      { title: 'failed title', status: 'failed', duration: 4 },
-    ];
-    const plain = JSON.stringify({ success: true, testResults: [{ name: 'suite', assertionResults: assertions }] });
-    const withLongField = JSON.stringify({
-      success: true,
-      stdout: 'x'.repeat(16_385),
-      testResults: [{ name: 'suite', assertionResults: assertions }],
-    });
-    const expected = { state: 'judged', passing: ['kept title'] };
-    const plainReader = readerWith([done(plain)]);
-    const longReader = readerWith([done(withLongField)]);
-    await expect(plainReader.reader('b'.repeat(40))).resolves.toEqual(expected);
-    await expect(longReader.reader('b'.repeat(40))).resolves.toEqual(expected);
+  it('reads the titles of a report that carries a reporter field over the string limit', async () => {
+    const { reader } = readerWith([done(reportOf(20_000, 'kept title'))]);
+    await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'judged', passing: ['kept title'] });
   });
 
   it('reads a suite with more results than one decoded list may hold', async () => {
@@ -696,11 +722,11 @@ describe('BaseTestRun.helper hostile input', () => {
     await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'judged', passing: ['t1498', 't1499'] });
   });
 
-  it('names at most 500 titles', async () => {
+  it('names the first 500 of 501 titles', async () => {
     const assertionResults = Array.from({ length: 501 }, (_, i) => ({ title: `t${i}`, status: 'passed' }));
     const { reader } = readerWith([done(JSON.stringify({ testResults: [{ assertionResults }] }))]);
-    const answer = await reader('b'.repeat(40));
-    expect(answer.state === 'judged' ? answer.passing.length : answer).toBe(500);
+    const passing = assertionResults.slice(0, 500).map(({ title }) => title);
+    await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'judged', passing });
   });
 
   it.each([

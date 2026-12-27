@@ -62,9 +62,24 @@ const RESULT_WORDS: readonly string[] = [
 /** The state root snippet every host command uses, so all of them agree on one folder. */
 const STATE_ROOT_SH = 'state=$XDG_STATE_HOME\n[ -n "$state" ] || state=$HOME/.local/state\n';
 
-/** Command 1: read the recorded word or the reports, once, in one bounded call. */
+/** Delete the private folder `$tmp`, also when a test left a closed folder in it. */
+const CLEANUP_SH = String.raw`cleanup() {
+  [ -n "$tmp" ] || return 0
+  rm -rf -- "$tmp" && return 0
+  chmod -R u+rwX -- "$tmp"
+  sleep 1
+  rm -rf -- "$tmp"
+}
+`;
+
+/**
+ * Command 1: read the recorded word or the reports, once, in one bounded call.
+ * For a lost job it also deletes, in the background, the private folder which
+ * that job recorded: the exact path, once, and never one found by a search.
+ */
 export const BASE_TEST_READ_SCRIPT = String.raw`
-` + STATE_ROOT_SH + String.raw`dir=$state/fleet-v2/base-tests/$1-$2
+` + STATE_ROOT_SH + String.raw`tmp=
+` + CLEANUP_SH + String.raw`dir=$state/fleet-v2/base-tests/$1-$2
 [ -d "$dir" ] || { printf 'NONE\n'; exit 0; }
 if [ -f "$dir/word" ]; then
   word=
@@ -95,6 +110,13 @@ case $started in ''|*[!0-9]*) started=$(stat -c %Y -- "$dir" 2>/dev/null) ;; esa
 case $started in ''|*[!0-9]*) printf 'AGE unknown\n'; exit 0;; esac
 age=$((now - started))
 [ "$age" -lt 0 ] && age=0
+if [ "$age" -gt "$3" ] && mv -- "$dir/private" "$dir/private.lost" 2>/dev/null; then
+  IFS= read -r tmp < "$dir/private.lost"
+  case $tmp in
+    */../*) ;;
+    /*/fleet-base-tests.??????) (trap '' HUP; cleanup) </dev/null >/dev/null 2>&1 & ;;
+  esac
+fi
 printf 'AGE %d\n' "$age"
 `;
 
@@ -125,7 +147,7 @@ printf 'STARTED\n'
 
 /**
  * The outer job script. Positional arguments: base, head, worktree, gate-slot
- * path, slots, changed files, inner script. It works from `/`, resolves the
+ * path, slots, changed files, inner script, most bytes of reports to keep. It works from `/`, resolves the
  * common git dir once, creates the private folder with `mktemp -d`, takes one
  * host-wide lock and one gate slot, bounds the inner work to 1500 seconds from
  * the moment the slot is taken, and writes one result word by rename.
@@ -142,14 +164,7 @@ export const BASE_TEST_OUTER_SCRIPT = String.raw`
 dir=$root/$1-$2
 tmp=
 job=
-cleanup() {
-  [ -n "$tmp" ] || return 0
-  rm -rf -- "$tmp" && return 0
-  chmod -R u+rwX -- "$tmp"
-  sleep 1
-  rm -rf -- "$tmp"
-}
-end() {
+` + CLEANUP_SH + String.raw`end() {
   printf '%s\n' "$1" > "$dir/word.tmp" && mv -f -- "$dir/word.tmp" "$dir/word"
   cleanup
   exit 0
@@ -172,8 +187,9 @@ tmpbase=$FLEET_V2_GATE_TMPDIR
 [ -n "$tmpbase" ] || tmpbase=$TMPDIR
 [ -n "$tmpbase" ] || tmpbase=/tmp
 tmp=$(mktemp -d "$tmpbase/fleet-base-tests.XXXXXX") || end setup-failed
+printf '%s\n' "$tmp" > "$dir/private"
 mkdir -p -- "$dir/reports" || end setup-failed
-flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$5" FLEET_V2_GATE_WAIT_MAX_SECONDS=600 "$4" timeout -k 10 1500 sh -c "$7" fleet-base-test-inner "$common" "$1" "$2" "$tmp" "$6" "$dir" 2>"$dir/stderr" &
+flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$5" FLEET_V2_GATE_WAIT_MAX_SECONDS=600 "$4" timeout -k 10 1500 sh -c "$7" fleet-base-test-inner "$common" "$1" "$2" "$tmp" "$6" "$dir" "$8" 2>"$dir/stderr" &
 job=$!
 wait "$job"
 rc=$?
@@ -200,7 +216,8 @@ cleanup
  * literally, so every character `FILE_PATH` admits means itself. Vitest selects
  * by a part of the path, so the test files of the base are deleted before those
  * of the head come in (their snapshots stay): only a changed test can then run.
- * `./` keeps a name that starts with a dash from being read as an option.
+ * `./` keeps a name that starts with a dash from being read as an option. The
+ * reports are cut one byte over their limit, so that the reader still refuses them.
  */
 export const BASE_TEST_INNER_SCRIPT = String.raw`exec 9>&-
 set -f
@@ -238,6 +255,7 @@ for f in $5; do
   case " $wss " in *" $ws "*) ;; *) wss="$wss $ws";; esac
 done
 i=0
+left=$7
 for ws in $wss; do
   files=
   for f in $5; do
@@ -249,7 +267,8 @@ for ws in $wss; do
   cd -- "$work/$ws" || exit 3
   clean "$work/node_modules/.bin/vitest" run --reporter=json --outputFile="$tmp/report-$i.json" --maxWorkers=2 --coverage.enabled=false $files
   [ -s "$tmp/report-$i.json" ] || exit 3
-  tr -d '\r\n' < "$tmp/report-$i.json" > "$tmp/report-$i.line" || exit 3
+  tr -d '\r\n' < "$tmp/report-$i.json" | head -c "$left" > "$tmp/report-$i.line" || exit 3
+  left=$((left - $(wc -c < "$tmp/report-$i.line")))
   mv -f -- "$tmp/report-$i.line" "$res/reports/report-$i.json" || exit 3
 done
 exit 0
@@ -293,9 +312,6 @@ function isTransportOk(run: CommandRunResult): boolean {
  * shape, extra line, count mismatch or overlong answer is `unreadable`.
  */
 function parseReadOutcome(stdout: string): ReadOutcome {
-  if (Buffer.byteLength(stdout) > MAX_REPORT_BYTES + MAX_PROTOCOL_SLACK) {
-    return { kind: 'unreadable' };
-  }
   const lines = stdout.split('\n');
   if (lines.pop() !== '') {
     return { kind: 'unreadable' };
@@ -417,16 +433,14 @@ function decodeReport(line: string): readonly TestResult[] | null {
   return results;
 }
 
-function passingTitlesFromReports(reports: readonly string[]): readonly string[] | null {
-  if (reports.length === 0 || reports.length > MAX_REPORTS) {
-    return null;
-  }
+/** The answer of a finished job. Reports in which no test passed or failed prove nothing. */
+function answerFromReports(reports: readonly string[]): BaseTestRunAnswer {
   const passed = new Set<string>();
   const failed = new Set<string>();
   for (const line of reports) {
     const results = decodeReport(line);
     if (results === null) {
-      return null;
+      return refused('report-unreadable');
     }
     // Titles travel as plain text, never as object keys.
     for (const { title, status } of results) {
@@ -436,6 +450,9 @@ function passingTitlesFromReports(reports: readonly string[]): readonly string[]
         failed.add(title);
       }
     }
+  }
+  if (passed.size + failed.size === 0) {
+    return refused('no-tests-ran');
   }
   const passing: string[] = [];
   for (const title of passed) {
@@ -447,7 +464,7 @@ function passingTitlesFromReports(reports: readonly string[]): readonly string[]
       break;
     }
   }
-  return passing;
+  return { state: 'judged', passing };
 }
 
 function refused(reason: string): BaseTestRunAnswer {
@@ -463,7 +480,7 @@ async function readRecorded(
   run: CommandRunner,
 ): Promise<{ readonly kind: 'answer'; readonly answer: BaseTestRunAnswer } | { readonly kind: 'none' }> {
   const read = await run(
-    ['sh', '-c', BASE_TEST_READ_SCRIPT, 'fleet-base-tests-read', base, head],
+    ['sh', '-c', BASE_TEST_READ_SCRIPT, 'fleet-base-tests-read', base, head, String(LOST_AGE_SECONDS)],
     MAX_REPORT_BYTES + MAX_PROTOCOL_SLACK,
   );
   if (read === null) {
@@ -488,11 +505,7 @@ async function readRecorded(
   if (outcome.kind === 'unreadable') {
     return { kind: 'answer', answer: refused('report-unreadable') };
   }
-  const passing = passingTitlesFromReports(outcome.reports);
-  return {
-    kind: 'answer',
-    answer: passing === null ? refused('report-unreadable') : { state: 'judged', passing },
-  };
+  return { kind: 'answer', answer: answerFromReports(outcome.reports) };
 }
 
 /** Commands 2 and 3: list changed test files, then create the lock and start the job. */
@@ -530,7 +543,7 @@ async function listAndStart(
     [
       'sh', '-c', BASE_TEST_START_SCRIPT, 'fleet-base-tests-start',
       BASE_TEST_OUTER_SCRIPT, base, head, options.worktreePath,
-      gateSlot.path, String(readGateSlotCapacity(gateSlot.slots)), files.join(' '), BASE_TEST_INNER_SCRIPT,
+      gateSlot.path, String(readGateSlotCapacity(gateSlot.slots)), files.join(' '), BASE_TEST_INNER_SCRIPT, String(MAX_REPORT_BYTES + 1),
     ],
     4096,
   );
