@@ -1528,6 +1528,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     gateSequence: false,
     detachedReviews: false,
     reviewQueueCap: false,
+    ciRerunFailedOnce: false,
     orchestratorTick: freshDefaultConductorOrchestratorTick(),
     reaper: freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
@@ -1639,6 +1640,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   if (Object.hasOwn(block, 'reviewQueueCap') && typeof reviewQueueCap !== 'boolean') {
     return freshDefaultConductorPolicy();
   }
+  const ciRerunFailedOnce = readOwnDataProperty(block, 'ciRerunFailedOnce');
+  if (Object.hasOwn(block, 'ciRerunFailedOnce') && typeof ciRerunFailedOnce !== 'boolean') {
+    return freshDefaultConductorPolicy();
+  }
   const orchestratorTick = readResolvedConductorOrchestratorTick(block);
   if (orchestratorTick === undefined) {
     return freshDefaultConductorPolicy();
@@ -1747,6 +1752,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     gateSequence: gateSequence === true,
     detachedReviews: detachedReviews === true,
     reviewQueueCap: reviewQueueCap === true,
+    ciRerunFailedOnce: ciRerunFailedOnce === true,
     orchestratorTick,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),

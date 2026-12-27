@@ -3843,6 +3843,9 @@ function parseConductorPolicy(
   const reviewQueueCap = Object.hasOwn(value, 'reviewQueueCap')
     ? readRequiredBoolean(value, 'reviewQueueCap', 'policy.conductor.reviewQueueCap', errors)
     : undefined;
+  const ciRerunFailedOnce = Object.hasOwn(value, 'ciRerunFailedOnce')
+    ? readRequiredBoolean(value, 'ciRerunFailedOnce', 'policy.conductor.ciRerunFailedOnce', errors)
+    : undefined;
   const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
   refuseUnsafeLaneArchive(reaper, hosts, errors);
@@ -3867,6 +3870,7 @@ function parseConductorPolicy(
     ...(gateSequence !== undefined ? { gateSequence } : {}),
     ...(detachedReviews !== undefined ? { detachedReviews } : {}),
     ...(reviewQueueCap !== undefined ? { reviewQueueCap } : {}),
+    ...(ciRerunFailedOnce !== undefined ? { ciRerunFailedOnce } : {}),
     ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
     ...(reviewFixRounds !== undefined ? { reviewFixRounds } : {}),
