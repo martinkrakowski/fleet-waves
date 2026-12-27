@@ -610,6 +610,25 @@ describe('OrchestratorRequestRepositoryAdapter', () => {
     expect(await other.get(R1)).toEqual({ outcome: 'found', request: initialRequest(R1) });
   });
 
+  it('keeps a store readable and writable when a stored record holds ids a new request may not use', async () => {
+    const older = initialRequest(R1, { projectId: 'a\nb', target: { attemptId: 'a\u0000b' } });
+    const plain = initialRequest(R2);
+    await fs.writeFile(
+      path.join(tempDir, 'orchestrator-requests.json'),
+      JSON.stringify([older, plain].map((record) => ({ schemaVersion: 1, ...record }))),
+    );
+    const adapter = new OrchestratorRequestRepositoryAdapter({ stateDir: tempDir });
+
+    expect(await adapter.get(R1)).toEqual({ outcome: 'found', request: older });
+    expect(await adapter.list()).toEqual({ outcome: 'ok', requests: [older, plain], truncated: false });
+    expect(await adapter.save(initialRequest(R3), 0)).toMatchObject({ outcome: 'saved' });
+    expect(await adapter.save(claimed(older), 1)).toMatchObject({ outcome: 'saved' });
+    expect(await adapter.list()).toMatchObject({
+      outcome: 'ok',
+      requests: [{ requestId: R1, state: 'claimed' }, { requestId: R2 }, { requestId: R3 }],
+    });
+  });
+
   it('returns defensive copies from save, get, and list so caller mutation cannot alter stored target, claim, or outcome links', async () => {
     const adapter = new OrchestratorRequestRepositoryAdapter({ stateDir: tempDir });
     const saved = await adapter.save(initialRequest(R1), 0);
