@@ -113,6 +113,24 @@ describe('KeeperPublicationAdapter text screening', () => {
     } as unknown as KnowledgeEntryRecord);
   });
 
+  it('refuses a deeply nested or oversized entry without throwing', async () => {
+    const h = await makeHarness();
+    let nested: unknown = { note: 'leaf' };
+    for (let depth = 0; depth < 50_000; depth += 1) {
+      nested = { child: nested };
+    }
+
+    await h.expectRefused({ ...makeEntry(), extra: nested } as KnowledgeEntryRecord);
+    await h.expectRefused({
+      ...makeEntry(),
+      extra: new Array<string>(20_000).fill('plain'),
+    } as unknown as KnowledgeEntryRecord);
+    await h.expectRefused({
+      ...makeEntry(),
+      extra: 'a'.repeat(1_100_000),
+    } as unknown as KnowledgeEntryRecord);
+  });
+
   it('publishes an ordinary entry', async () => {
     const h = await makeHarness();
     const entry = makeEntry({

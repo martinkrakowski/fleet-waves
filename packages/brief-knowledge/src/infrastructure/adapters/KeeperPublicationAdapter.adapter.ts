@@ -161,13 +161,43 @@ export class KeeperPublicationAdapter implements KeeperPublicationPort {
   }
 }
 
-/** True when any string value of the entry matches a secret pattern, raw or folded. */
+// Bounds on the walk, so an oversized or deeply nested entry is refused instead of hanging.
+const MAX_SCREEN_DEPTH = 64;
+const MAX_SCREEN_NODES = 10_000;
+const MAX_SCREEN_CHARS = 1_000_000;
+
+/** True when any string value of the entry matches a secret pattern, raw or folded, or the walk exceeds its bounds. */
 function entryMatchesSecretPattern(entry: KnowledgeEntryRecord): boolean {
-  const texts: string[] = [];
-  collectStrings(entry, texts);
-  return texts.some(
-    (text) => matchesSecretShape(text) || matchesSecretShape(normaliseForScreen(text)),
-  );
+  const stack: Array<{ readonly value: unknown; readonly depth: number }> = [
+    { value: entry, depth: 0 },
+  ];
+  let nodes = 0;
+  let characters = 0;
+  while (stack.length > 0) {
+    const { value, depth } = stack.pop()!;
+    if (depth > MAX_SCREEN_DEPTH) return true;
+    nodes += 1;
+    if (nodes > MAX_SCREEN_NODES) return true;
+    if (typeof value === 'string') {
+      characters += value.length;
+      if (characters > MAX_SCREEN_CHARS) return true;
+      if (matchesSecretText(value)) return true;
+      continue;
+    }
+    if (value === null || typeof value !== 'object') continue;
+    if (Array.isArray(value) && value.length > MAX_SCREEN_NODES) return true;
+    const children = Object.values(value);
+    if (nodes + stack.length + children.length > MAX_SCREEN_NODES) return true;
+    const childDepth = depth + 1;
+    for (const child of children) {
+      stack.push({ value: child, depth: childDepth });
+    }
+  }
+  return false;
+}
+
+function matchesSecretText(text: string): boolean {
+  return matchesSecretShape(text) || matchesSecretShape(normaliseForScreen(text));
 }
 
 function matchesSecretShape(text: string): boolean {
@@ -175,25 +205,6 @@ function matchesSecretShape(text: string): boolean {
     containsSecretShape(text)
     || LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(text))
   );
-}
-
-/** Collects every string value anywhere in the entry, walking objects and arrays recursively. */
-function collectStrings(value: unknown, into: string[]): void {
-  if (typeof value === 'string') {
-    into.push(value);
-    return;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      collectStrings(item, into);
-    }
-    return;
-  }
-  if (value !== null && typeof value === 'object') {
-    for (const item of Object.values(value)) {
-      collectStrings(item, into);
-    }
-  }
 }
 
 /** Returns the parsed shelf keepers, an empty array when absent, or a failure reason string. */
