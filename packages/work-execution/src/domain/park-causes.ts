@@ -102,7 +102,7 @@ const DETAIL_TOKENS: readonly string[] = [
   // gate
   'command-not-found', 'gate-record-unwritable', 'gate-failures-exhausted',
   // collect
-  'manifest-unreadable', 'digest-mismatch',
+  'manifest-unreadable', 'digest-mismatch', 'published-head-replaced', 'published-head-unreadable',
   // the edit-only commit's closed refusals
   'attempt-missing', 'not-ended', 'no-allowed-prefixes', 'brief-changed', 'diff-findings',
   'head-moved', 'detached-head', 'ref-moved', 'outside-allowed-paths', 'merge-state-present',

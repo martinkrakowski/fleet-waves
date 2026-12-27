@@ -15,12 +15,14 @@
 
 import { constants as fsConstants, promises as fs } from 'node:fs';
 import * as path from 'node:path';
+import { types } from 'node:util';
 
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import {
   LANE_RUN_JOURNAL_SCHEMA_VERSION,
   prepareLaneRunJournalAppend,
   readLaneRunJournalEntry,
+  snapshotLiveJournalEntry,
 } from '../../domain/lane-run-journal.js';
 import type { FenceRefusal, FenceToken } from '../../domain/fence-token.js';
 import { readFenceToken } from '../../domain/fence-token.js';
@@ -369,6 +371,8 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
         timeoutMs: this.lockTimeoutMs,
       });
     }
+    // The caller still holds `entry`: it is copied once here, before any await.
+    const submitted = snapshotLiveJournalEntry(entry, types.isProxy);
     const target = this.statePath;
     if (target === null) {
       // In-memory branch: the whole decide-then-push runs synchronously (no
@@ -378,7 +382,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       if (precondition !== undefined && !precondition(this.inMemoryEntries)) {
         return { outcome: 'refused', reason: 'precondition-failed', detail: null };
       }
-      const decision = prepareLaneRunJournalAppend(this.inMemoryEntries, entry);
+      const decision = prepareLaneRunJournalAppend(this.inMemoryEntries, submitted);
       if (!decision.ok) {
         return { outcome: 'refused', reason: decision.reason, detail: decision.detail };
       }
@@ -393,7 +397,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
       if (precondition !== undefined && !precondition(view.entries)) {
         return { outcome: 'refused', reason: 'precondition-failed', detail: null };
       }
-      const decision = prepareLaneRunJournalAppend(view.entries, entry);
+      const decision = prepareLaneRunJournalAppend(view.entries, submitted);
       if (!decision.ok) {
         return { outcome: 'refused', reason: decision.reason, detail: decision.detail };
       }
@@ -443,7 +447,7 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
     }
     // 3. The entry is read once into a snapshot; nothing below touches the
     //    caller's object again, so it cannot change under the awaits.
-    const read = readLaneRunJournalEntry(entry);
+    const read = readLaneRunJournalEntry(snapshotLiveJournalEntry(entry, types.isProxy));
     if (!read.ok) {
       return { outcome: 'refused', reason: 'invalid-entry', detail: read.error };
     }

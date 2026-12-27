@@ -33,17 +33,24 @@ function AgyHostCard({ hostName, runner, onMode }: AgyHostCardProps) {
   const floorOk = allowsFullMode(runner);
   const canEnable = choice === "full" && floorOk && buildAcknowledgement(typed, "") !== null;
   const enable = choice === "full";
+  const draftMode = runner.agyMode === "edit-only" || runner.agyMode === "full" ? runner.agyMode : "not set";
+  const choose = (next: AgyMode) => {
+    setChoice(next);
+    if (next === "edit-only") {
+      setTyped("");
+    }
+  };
 
   return createElement(
     Card,
     { padded: true, title: `Agy runner on ${hostName}` } as ComponentProps<typeof Card>,
+    createElement("p", null, `Mode in the draft: ${draftMode}`),
     createElement(
       Select,
       {
         label: "Agy mode",
         value: choice,
-        onChange: (event: ChangeEvent<HTMLSelectElement>) =>
-          setChoice(event.target.value === "full" ? "full" : "edit-only"),
+        onChange: (event: ChangeEvent<HTMLSelectElement>) => choose(event.target.value === "full" ? "full" : "edit-only"),
       },
       createElement("option", { value: "edit-only" }, "edit-only"),
       createElement("option", { value: "full", disabled: !floorOk }, "full"),
@@ -76,6 +83,7 @@ function AgyHostCard({ hostName, runner, onMode }: AgyHostCardProps) {
           if (pending !== null) {
             onMode(pending.mode, pending.typed);
             setPending(null);
+            setTyped("");
           }
         },
         onCancel: () => setPending(null),
@@ -98,14 +106,14 @@ function AgyHostCard({ hostName, runner, onMode }: AgyHostCardProps) {
 
 /** Shown only when the draft declares an `agy` runner. */
 export function StepAgySecurity({ draft, onChange }: SetupStepProps) {
-  if (!isRecord(draft.candidate.hosts)) {
+  const hosts = draft.candidate.hosts;
+  if (!Object.hasOwn(draft.candidate, "hosts")) {
     return null;
   }
   const read = readHostEntries(JSON.stringify(draft.candidate));
-  if (!read.ok) {
+  if (!read.ok || !isRecord(hosts)) {
     return createElement(Banner, { tone: "danger", title: "This step cannot show the agy runners of the draft." });
   }
-  const hosts = draft.candidate.hosts;
   const agyHosts = read.hosts
     .map((host): { readonly name: string; readonly runner: Candidate } => {
       const record = hosts[host.name];

@@ -181,6 +181,34 @@ function finalResultOf(entries: readonly LaneRunJournalEntryRecord[], key: strin
   return null;
 }
 
+/** The results of an `open-pr` or `push` key that prove its head is on the remote branch. */
+const PUBLISHED_REASON_CODES: ReadonlySet<string | null> = new Set(['pr-opened', 'pushed', 'observed-done']);
+
+/**
+ * The head the run last published (`open-pr` or `push`), or null when no publication is proven. `settled` is false
+ * when a later publication was started without that proof: the remote branch may then hold another head.
+ */
+export function laneRunPublishedHead(
+  entries: readonly LaneRunJournalEntryRecord[], runId: string,
+): { readonly head12: string; readonly settled: boolean } | null {
+  let published: { readonly head12: string; readonly settled: boolean } | null = null;
+  for (const { entry, parsed } of stepIntentsOf(entries, runId)) {
+    if ((parsed.step !== 'open-pr' && parsed.step !== 'push') || parsed.head12 === null || entry.key === null) {
+      continue;
+    }
+    const result = finalResultOf(entries, entry.key);
+    if (
+      result !== null && (result.outcome === 'completed' || result.outcome === 'reconciled') &&
+      PUBLISHED_REASON_CODES.has(result.reasonCode)
+    ) {
+      published = { head12: parsed.head12, settled: true };
+    } else if (published !== null) {
+      published = { head12: published.head12, settled: false };
+    }
+  }
+  return published;
+}
+
 /** Round and seat of an attempt: its prepare or dispatch intent (mintedId === attemptId), else null. */
 export function laneRunAttemptPlacement(
   entries: readonly LaneRunJournalEntryRecord[], runId: string, attemptId: string,
@@ -1423,6 +1451,12 @@ const COLLECT_RETRY_NONE: CollectManifestRetryPlan = { kind: 'none' };
 /** The detail token of a collect refusal whose frozen manifest could not be read. */
 const COLLECT_MANIFEST_UNREADABLE_DETAIL = 'manifest-unreadable';
 
+/** The detail token of a collect refusal whose head does not contain the head the run has published. */
+export const PUBLISHED_HEAD_REPLACED_DETAIL = 'published-head-replaced';
+
+/** The collect refusals another collection can cure: the manifest is readable again, or the branch was put right. */
+const COLLECT_RETRY_DETAILS: ReadonlySet<unknown> = new Set([COLLECT_MANIFEST_UNREADABLE_DETAIL, PUBLISHED_HEAD_REPLACED_DETAIL]);
+
 const COLLECT_RETRY_SNAPSHOT_LIMITS = {
   maxDepth: 8,
   maxKeys: 64,
@@ -1441,7 +1475,8 @@ function snapshotField(entry: unknown, field: string): unknown {
 /**
  * Plan the retry a resume mints when the run's latest collect of `round`
  * refused only because the frozen manifest could not be read (a throwing or
- * null read, journaled with detail `manifest-unreadable`). It mints the same
+ * null read, journaled with detail `manifest-unreadable`), or because its head
+ * did not contain the published one (`published-head-replaced`). It mints the same
  * round, seat and attempt ordinal under the next `/retry<n>` so the next
  * advance reconciles it and reads the manifest again. A digest mismatch, a
  * null detail, a legacy key without an attempt ordinal, retry 9, an existing
@@ -1510,7 +1545,7 @@ function collectIntentsOf(list: readonly unknown[], runId: string, round: number
 
 /**
  * Whether the last final result of the collect key `key` lets a resume retry it:
- * a transient manifest-unreadable refusal, or (CB26) an intent the operator's
+ * a refusal of `COLLECT_RETRY_DETAILS`, or (CB26) an intent the operator's
  * resume abandoned (an ambiguous collect, safe to repeat).
  */
 function collectResultAllowsRetry(list: readonly unknown[], runId: string, key: string): boolean {
@@ -1531,5 +1566,5 @@ function collectResultAllowsRetry(list: readonly unknown[], runId: string, key: 
   }
   return snapshotField(result, 'outcome') === 'refused' &&
     snapshotField(result, 'reasonCode') === 'collect-refused' &&
-    snapshotField(result, 'detail') === COLLECT_MANIFEST_UNREADABLE_DETAIL;
+    COLLECT_RETRY_DETAILS.has(snapshotField(result, 'detail'));
 }

@@ -30,6 +30,7 @@ function snapshot(blindProbe: boolean): Record<string, unknown> {
     gateRepeatFailures: [],
     scheduledJobs: { jobs: 2, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] },
     strandedWorkOrders: [],
+    legacyRootWrites: { armed: true, markerIso: '2026-12-01T00:00:00.000Z', checkedRoots: 2, violations: [] },
   };
 }
 
