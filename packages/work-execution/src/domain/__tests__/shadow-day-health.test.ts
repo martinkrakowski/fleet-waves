@@ -839,6 +839,15 @@ describe('evaluateShadowStateIntegrity (S9)', () => {
     }))).toEqual(s9Eval('pass', 'state-consistent', { stateChecked: 5, journalKeys: 1 }));
   });
 
+  it('passes a lone start-resume intent open for 16 minutes, and still fails a step intent beside it', () => {
+    const start = journalEntry('start-resume/a1b2c3d4e5f6@0123456789ab/0', 'intent', null, '2026-11-10T23:44:00.000Z');
+    const step = journalEntry('run-01JB0000000000000000000000/r0/gate/0@0123456789ab', 'intent', null, '2026-11-10T23:44:00.000Z');
+    expect(evaluateShadowStateIntegrity(stateInput({ journal: [start] })))
+      .toEqual(s9Eval('pass', 'state-consistent', { stateChecked: 5, journalKeys: 1 }));
+    expect(evaluateShadowStateIntegrity(stateInput({ journal: [start, step] })))
+      .toEqual(s9Eval('fail', 'unreconciled-intent', { stateChecked: 5, journalKeys: 2, unreconciledIntents: 1 }));
+  });
+
   it('passes when an ambiguous result is followed later by a real final result', () => {
     expect(evaluateShadowStateIntegrity(stateInput({
       journal: [

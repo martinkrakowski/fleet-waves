@@ -903,6 +903,28 @@ describe('LaneRunJournalAdapter fence (FT2)', () => {
     await expect(fs.stat(`${journalPath()}.fence.json`)).rejects.toThrow();
   });
 
+  it('refuses a forwarding Proxy entry on every append path before one of its traps runs', async () => {
+    const plainDir = path.join(tempDir, 'plain');
+    await fs.mkdir(plainDir);
+    const adapters = [
+      { adapter: new LaneRunJournalAdapter(), fence: undefined },
+      { adapter: new LaneRunJournalAdapter({ stateDir: plainDir }), fence: undefined },
+      { adapter: fenceAdapter(async () => null), fence: token(1) },
+    ];
+    for (const { adapter, fence } of adapters) {
+      const entry = stepIntent('dispatch');
+      let traps = 0;
+      const forwarding = new Proxy(entry, {
+        ownKeys: (target) => { traps += 1; return Reflect.ownKeys(target); },
+        getPrototypeOf: (target) => { traps += 1; return Reflect.getPrototypeOf(target); },
+        getOwnPropertyDescriptor: (target, name) => { traps += 1; return Reflect.getOwnPropertyDescriptor(target, name); },
+      });
+      expect(await adapter.append(forwarding, fence)).toMatchObject({ outcome: 'refused', reason: 'invalid-entry' });
+      expect(traps).toBe(0);
+      expect((await adapter.append(entry, fence)).outcome).toBe('appended');
+    }
+  });
+
   it('fenced append writes the normalized entry snapshot even if the caller mutates entry during verification', async () => {
     const entry = stepIntent('dispatch');
     const adapter = fenceAdapter(async () => {

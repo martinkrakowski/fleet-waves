@@ -744,6 +744,30 @@ describe('performMergeLiveAction never throws and never acts twice (DT9b fix rou
     expect(forgeAction.requests).toHaveLength(0);
   });
 
+  it('acts only on journal answers that hold no Proxy, on the key read and on the append', async () => {
+    const wrap = <T extends object>(value: T): T => new Proxy(value, {});
+    const listed = build();
+    seedIntent(listed.journal, KEY_MERGE_PR);
+    seedFinalResult(listed.journal, KEY_MERGE_PR, 'completed');
+    const plainRead = await performMergeLiveAction(listed.deps, makeRequest());
+    expect(plainRead).not.toMatchObject({ reasonCode: 'journal-unavailable' });
+    listed.journal.listForKey = async () => listed.journal.entries.map(wrap);
+    expect(await performMergeLiveAction(listed.deps, makeRequest())).toMatchObject({
+      outcome: 'unavailable', reasonCode: 'journal-unavailable',
+    });
+
+    const appended = build();
+    const append = appended.journal.append.bind(appended.journal);
+    appended.journal.append = async (entry) => {
+      const answer = await append(entry);
+      return answer.outcome === 'appended' ? { outcome: 'appended', entry: wrap(answer.entry) } : answer;
+    };
+    expect(await performMergeLiveAction(appended.deps, makeRequest())).toMatchObject({
+      outcome: 'unavailable', reasonCode: 'journal-unavailable',
+    });
+    expect(appended.forgeAction.requests).toHaveLength(0);
+  });
+
   it('keeps the key pending when an ok reconcile read has an off-contract merge state or thread count', async () => {
     for (const bad of [
       { outcome: 'ok', prState: 'open', liveHeadSha: HEAD, mergeState: 'bogus', contexts: [], unresolvedThreads: 0 },
