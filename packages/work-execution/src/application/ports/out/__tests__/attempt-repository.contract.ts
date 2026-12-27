@@ -82,6 +82,24 @@ export function describeAttemptRepositoryContract(
       expect(stored.revision).toBe(0);
     });
 
+    it('a save with another resumed head or without it is refused', async () => {
+      const port = createPort();
+      const head = 'a'.repeat(40);
+      // The prior attempt keeps the record valid without a head, so only the identity check can refuse.
+      const withoutHead = makeAttempt({ kind: 'fix', fixNumber: 1, priorAttemptId: 'att-0' });
+      await port.saveAttempt({ ...withoutHead, resumedFromHead: head });
+
+      for (const changed of [{ ...withoutHead, resumedFromHead: 'b'.repeat(40) }, withoutHead]) {
+        await expect(port.saveAttempt({ ...changed, revision: 1 })).rejects.toThrow(
+          'Immutable attempt identity changed for att-1: resumedFromHead',
+        );
+      }
+
+      const stored = (await port.findAttemptById('att-1'))!;
+      expect(stored.resumedFromHead).toBe(head);
+      expect(stored.revision).toBe(0);
+    });
+
     it('one work order\'s attempts, in creation order', async () => {
       const port = createPort();
       await port.saveAttempt(
