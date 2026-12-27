@@ -100,6 +100,7 @@ const OPTIONAL_RECORD_KEYS: readonly string[] = [
   'branchName',
   'baseBranch',
   'provenance',
+  'resumedFromRunId',
   'fixRoundLimit',
   'schemaVersion',
   'reviewTransportRetry',
@@ -295,6 +296,9 @@ export class LaneRun {
       ...(this.record.branchName === undefined ? {} : { branchName: this.record.branchName }),
       ...(this.record.baseBranch === undefined ? {} : { baseBranch: this.record.baseBranch }),
       ...(this.record.provenance === undefined ? {} : { provenance: this.record.provenance }),
+      ...(this.record.resumedFromRunId === undefined
+        ? {}
+        : { resumedFromRunId: this.record.resumedFromRunId }),
       ...(this.record.fixRoundLimit === undefined ? {} : { fixRoundLimit: this.record.fixRoundLimit }),
       ...(this.record.fanOut === undefined ? {} : { fanOut: this.record.fanOut }),
       ...(this.record.fanOutN === undefined ? {} : { fanOutN: this.record.fanOutN }),
@@ -340,6 +344,10 @@ export class LaneRun {
 
   getRevision(): number {
     return this.record.revision;
+  }
+
+  getResumedFromRunId(): string | undefined {
+    return this.record.resumedFromRunId;
   }
 
   getParked(): LaneRunParkRecord | null {
@@ -560,6 +568,29 @@ function readOptionalProvenance(recordInput: Record<string, unknown>): {
   return { ok: true, provenance: parsed };
 }
 
+/**
+ * `resumedFromRunId` is optional: an absent key stays absent; when present it must be a
+ * lane-run id different from this run's own id (an explicit `undefined`, a getter, or any
+ * other value is refused, never defaulted or read).
+ */
+function readOptionalResumedFromRunId(recordInput: Record<string, unknown>): {
+  ok: true;
+  resumedFromRunId: string | undefined;
+} | { ok: false; error: string } {
+  if (!Object.hasOwn(recordInput, 'resumedFromRunId')) {
+    return { ok: true, resumedFromRunId: undefined };
+  }
+  const value = recordInput.resumedFromRunId;
+  if (
+    typeof value !== 'string' ||
+    !LANE_RUN_ID_PATTERN.test(value) ||
+    value === recordInput.runId
+  ) {
+    return { ok: false, error: 'LaneRun resumedFromRunId must be another run- id' };
+  }
+  return { ok: true, resumedFromRunId: value };
+}
+
 /** `fixRoundLimit` is optional; when the key is present the value must be exactly 1 or 2, never defaulted. */
 function readOptionalFixRoundLimit(recordInput: Record<string, unknown>): {
   ok: true;
@@ -680,6 +711,7 @@ function readOptionalBranchFields(
   branchName: string | undefined;
   baseBranch: BaseBranchValue | undefined;
   provenance: LaneRunProvenance | undefined;
+  resumedFromRunId: string | undefined;
   fixRoundLimit: LaneRunFixRoundLimit | undefined;
   reviewTransportRetry: LaneRunReviewRetryRecord | null | undefined;
   seatEscalation: LaneRunSeatEscalationRecord | null | undefined;
@@ -704,6 +736,10 @@ function readOptionalBranchFields(
   const provenance = readOptionalProvenance(recordInput);
   if (!provenance.ok) {
     return { ok: false, error: provenance.error };
+  }
+  const resumedFromRunId = readOptionalResumedFromRunId(recordInput);
+  if (!resumedFromRunId.ok) {
+    return { ok: false, error: resumedFromRunId.error };
   }
   const fixRoundLimit = readOptionalFixRoundLimit(recordInput);
   if (!fixRoundLimit.ok) {
@@ -731,6 +767,7 @@ function readOptionalBranchFields(
     branchName: branchName.branchName,
     baseBranch: baseBranch.baseBranch,
     provenance: provenance.provenance,
+    resumedFromRunId: resumedFromRunId.resumedFromRunId,
     fixRoundLimit: fixRoundLimit.fixRoundLimit,
     reviewTransportRetry: reviewTransportRetry.reviewTransportRetry,
     seatEscalation: seatEscalation.seatEscalation,
@@ -746,6 +783,7 @@ function optionalRecordFieldsOf(fields: {
   readonly branchName: string | undefined;
   readonly baseBranch: BaseBranchValue | undefined;
   readonly provenance: LaneRunProvenance | undefined;
+  readonly resumedFromRunId: string | undefined;
   readonly fixRoundLimit: LaneRunFixRoundLimit | undefined;
   readonly reviewTransportRetry: LaneRunReviewRetryRecord | null | undefined;
   readonly seatEscalation: LaneRunSeatEscalationRecord | null | undefined;
@@ -760,6 +798,7 @@ function optionalRecordFieldsOf(fields: {
     ...(fields.branchName === undefined ? {} : { branchName: fields.branchName }),
     ...(fields.baseBranch === undefined ? {} : { baseBranch: fields.baseBranch }),
     ...(fields.provenance === undefined ? {} : { provenance: fields.provenance }),
+    ...(fields.resumedFromRunId === undefined ? {} : { resumedFromRunId: fields.resumedFromRunId }),
     ...(fields.fixRoundLimit === undefined ? {} : { fixRoundLimit: fields.fixRoundLimit }),
     ...(fields.reviewTransportRetry === undefined ? {} : { reviewTransportRetry: fields.reviewTransportRetry }),
     ...(fields.seatEscalation === undefined ? {} : { seatEscalation: fields.seatEscalation }),
