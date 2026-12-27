@@ -560,7 +560,7 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
     }
     try {
       const text = await readSmall(path.join(opsDir, matches[0].name));
-      const parsed = parseOpIdAndSha(text);
+      const parsed = parseOpIdAndSha(text, input.action);
       return parsed === null
         ? { outcome: 'unreadable' }
         : { outcome: 'open', opId: parsed.opId, sha: parsed.sha, repointed: parsed.repointed, openedAtIso: parsed.openedAtIso };
@@ -807,6 +807,7 @@ function parseOpId(text: string | null): string | null {
  */
 function parseOpIdAndSha(
   text: string | null,
+  action: 'install' | 'swap' | 'rollback',
 ): { readonly opId: string; readonly sha: string; readonly repointed: boolean; readonly openedAtIso?: string } | null {
   if (text === null) {
     return null;
@@ -816,10 +817,19 @@ function parseOpIdAndSha(
     if (typeof parsed !== 'object' || parsed === null) {
       return null;
     }
-    const record = parsed as { opId?: unknown; sha?: unknown; repointed?: unknown; createdAtIso?: unknown };
-    const { opId, sha, repointed, createdAtIso } = record;
+    const record = parsed as {
+      version?: unknown;
+      opId?: unknown;
+      action?: unknown;
+      sha?: unknown;
+      repointed?: unknown;
+      createdAtIso?: unknown;
+    };
+    const { version, opId, sha, repointed, createdAtIso } = record;
     const openedAtIso = parseIsoInstantMs(createdAtIso) === null ? undefined : (createdAtIso as string);
-    return typeof opId === 'string' &&
+    return version === 1 &&
+      record.action === action &&
+      typeof opId === 'string' &&
       OP_ID_PATTERN.test(opId) &&
       typeof sha === 'string' &&
       SHA_PATTERN.test(sha) &&

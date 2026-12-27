@@ -130,6 +130,22 @@ describe('the open peek start time', () => {
     expect(await store.peekAnyOpenOperation({ root, action: 'rollback' })).toEqual({ outcome: 'unreadable' });
   });
 
+  it('refuses an intent with an unsupported version or action', async () => {
+    const base = intentBody(T0);
+    const bodies = [
+      base.replace('"version":1', '"version":2'),
+      base.replace('"version":1', '"version":"1"'),
+      base.replace('"action":"rollback"', '"action":"prune"'),
+      base.replace('"action":"rollback"', '"action":"install"'),
+      base.replace('"version":1,', ''),
+      base.replace(',"action":"rollback"', ''),
+    ];
+    for (const body of bodies) {
+      await writeIntent(body);
+      expect(await store.peekAnyOpenOperation({ root, action: 'rollback' })).toEqual({ outcome: 'unreadable' });
+    }
+  });
+
   it('a begun intent peeks with the time it was begun with', async () => {
     const begun = await store.beginOperation({ root, action: 'rollback', sha: SHA, opId: OP_ID, nowIso: T0 });
     expect(begun).toEqual({ outcome: 'started', opId: OP_ID });
