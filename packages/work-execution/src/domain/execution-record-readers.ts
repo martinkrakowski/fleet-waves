@@ -1018,27 +1018,18 @@ function assignOptionalAttemptFields(snap: Record<string, unknown>): AttemptOpti
 }
 
 export interface ReadAttemptRecordOptions extends ReadRecordSchemaOptions {
+  /** A trusted Proxy detector (production: `types.isProxy`); supply it for untrusted input. */
   readonly isProxy?: IsProxy;
 }
 
-/** True when the injected detector identifies `input` as a Proxy before any trap runs. */
-function isTopLevelProxy(input: unknown, isProxy: IsProxy | undefined): boolean {
-  return typeof isProxy === 'function' && typeof input === 'object' && input !== null && isProxy(input) !== false;
-}
-
-/** Snapshot `input` once through the plain-data kernel when a detector is supplied. */
-function snapshotAttemptInput(
-  input: unknown,
-  isProxy: IsProxy | undefined,
-): Record<string, unknown> | null {
-  if (typeof isProxy !== 'function') {
-    return snapshotPlainDataRecord(input);
-  }
+/**
+ * One deep copy of untrusted input. The kernel asks the detector about each
+ * value before any reflection touches it, so a Proxy at any depth is refused
+ * without running a trap.
+ */
+function snapshotUntrustedAttempt(input: unknown, isProxy: IsProxy): Record<string, unknown> | null {
   const snapshot = snapshotPlainData(input, isProxy);
-  if (!snapshot.ok || typeof snapshot.value !== 'object' || snapshot.value === null || Array.isArray(snapshot.value)) {
-    return null;
-  }
-  return snapshot.value as Record<string, unknown>;
+  return snapshot.ok && isPlainRecordObject(snapshot.value) ? snapshot.value : null;
 }
 
 function hasReservedOwnKey(snap: Record<string, unknown>): boolean {
@@ -1050,22 +1041,24 @@ function hasReservedOwnKey(snap: Record<string, unknown>): boolean {
 }
 
 /**
- * Read and validate an attempt record. The `schemaVersion` contract runs
- * first; a version failure is returned before any body-key check. All
- * nested objects and arrays on the result are fresh copies. When `isProxy` is
- * supplied, untrusted input is decoded once through `snapshotPlainData`.
+ * Read and validate an attempt record. All nested objects and arrays on the
+ * result are fresh copies.
+ *
+ * Without `isProxy`, the `schemaVersion` contract runs on the input first and
+ * a version failure is returned before any body check. With `isProxy`, the
+ * input is copied once and everything, `schemaVersion` included, is read from
+ * that copy: input the copy refuses is `'malformed'` whatever version it
+ * names, and a version failure is still returned before any field check.
  */
 export function readAttemptRecord(input: unknown, options?: ReadAttemptRecordOptions): VersionedRecordRead<AttemptRecord> {
   try {
     const isProxy = options?.isProxy;
-    if (isTopLevelProxy(input, isProxy)) {
-      return { ok: false, reason: 'malformed' };
-    }
-    const versionRead = readRecordSchemaVersion(input, options?.currentVersion ?? ATTEMPT_RECORD_SCHEMA_VERSION);
+    const source = typeof isProxy === 'function' ? snapshotUntrustedAttempt(input, isProxy) : input;
+    const versionRead = readRecordSchemaVersion(source, options?.currentVersion ?? ATTEMPT_RECORD_SCHEMA_VERSION);
     if (!versionRead.ok) {
       return { ok: false, reason: versionRead.reason };
     }
-    const snap = snapshotAttemptInput(input, isProxy);
+    const snap = snapshotPlainDataRecord(source);
     if (snap === null || hasReservedOwnKey(snap)) {
       return { ok: false, reason: 'malformed' };
     }

@@ -18,7 +18,7 @@ import {
   parseVersionedAttemptStateRecord,
 } from '../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { StateFileUnreadableError } from '../../infrastructure/adapters/file-store.js';
-import { openStateDatabase } from '../../infrastructure/state-database/state-database.js';
+import { openStateDatabase, type StateDatabase } from '../../infrastructure/state-database/state-database.js';
 import { ensureWorkExecutionSchema } from '../../infrastructure/state-database/work-execution-schema.js';
 
 const HEAD_A = 'a1b2c3d4'.repeat(5);
@@ -70,11 +70,25 @@ function withOwnKey(record: AttemptRecord, key: string): unknown {
 describe('attempt resumed head', () => {
   let tempDir: string;
 
+  let handles: StateDatabase[];
+
+  function openDatabaseStore(): { adapter: AttemptRepositoryAdapter; handle: StateDatabase } {
+    const filePath = path.join(tempDir, 'work-execution.db');
+    const handle = openStateDatabase({ filePath, create: true });
+    handles.push(handle);
+    ensureWorkExecutionSchema(handle);
+    return { adapter: new AttemptRepositoryAdapter({ database: { handle, filePath } }), handle };
+  }
+
   beforeEach(async () => {
+    handles = [];
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-resumed-head-test-'));
   });
 
   afterEach(async () => {
+    for (const handle of handles) {
+      handle.close();
+    }
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
   });
 
@@ -112,10 +126,7 @@ describe('attempt resumed head', () => {
     await fileAdapter.saveAttempt(record);
     expect(await fileAdapter.findAttemptById(record.id)).toEqual(record);
 
-    const databaseFile = path.join(tempDir, 'work-execution.db');
-    const handle = openStateDatabase({ filePath: databaseFile, create: true });
-    ensureWorkExecutionSchema(handle);
-    const dbAdapter = new AttemptRepositoryAdapter({ database: { handle, filePath: databaseFile } });
+    const { adapter: dbAdapter } = openDatabaseStore();
     await dbAdapter.saveAttempt(resumedFix({ id: 'att-resumed-db' }));
     expect(await dbAdapter.findAttemptById('att-resumed-db')).toEqual(
       resumedFix({ id: 'att-resumed-db' }),
@@ -168,20 +179,78 @@ describe('attempt resumed head', () => {
   });
 
   it('refuses mutating resumedFromHead on an existing attempt', async () => {
+    const stores: readonly (readonly [string, AttemptRepositoryAdapter])[] = [
+      ['memory', new AttemptRepositoryAdapter()],
+      ['file', new AttemptRepositoryAdapter({ stateDir: tempDir })],
+      ['database', openDatabaseStore().adapter],
+    ];
+    for (const [label, adapter] of stores) {
+      const original = resumedFix({ priorAttemptId: 'att-prior' });
+      await adapter.saveAttempt(original);
+      const headless = fixAttempt({ id: 'att-headless', priorAttemptId: 'att-prior' });
+      await adapter.saveAttempt(headless);
+
+      // Only the head differs, so no other identity field can be what is refused.
+      const refused: readonly AttemptRecord[] = [
+        { ...original, resumedFromHead: HEAD_B, revision: 1 },
+        fixAttempt({ priorAttemptId: 'att-prior', revision: 1 }),
+        { ...headless, resumedFromHead: HEAD_A, revision: 1 },
+      ];
+      for (const record of refused) {
+        await expect(adapter.saveAttempt(record), label).rejects.toThrow(
+          `Immutable attempt identity changed for ${record.id}: resumedFromHead`,
+        );
+      }
+      expect(await adapter.findAttemptById(original.id), label).toEqual(original);
+      expect(await adapter.findAttemptById(headless.id), label).toEqual(headless);
+
+      const advanced = { ...original, state: 'running', revision: 1 } as const;
+      await adapter.saveAttempt(advanced);
+      expect(await adapter.findAttemptById(original.id), label).toEqual(advanced);
+    }
+  });
+
+  it('reads an own null head as malformed everywhere and an own undefined head as absent only in the entity and on save', async () => {
+    const withNull = resumedFix({ priorAttemptId: 'att-prior', resumedFromHead: null as unknown as string });
     const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
-    const original = resumedFix();
-    await adapter.saveAttempt(original);
+    expect(() => Attempt.fromRecord(withNull)).toThrow('Attempt has an invalid resumedFromHead');
+    expect(readAttemptRecord(withNull)).toEqual(MALFORMED);
+    expect(parseVersionedAttemptStateRecord(withNull)).toEqual({ status: 'invalid' });
+    await expect(adapter.saveAttempt(withNull)).rejects.toThrow(/resumedFromHead/);
 
-    const changed = { ...original, resumedFromHead: HEAD_B, revision: 1 };
-    await expect(adapter.saveAttempt(changed)).rejects.toThrow(/Immutable attempt identity changed.*resumedFromHead/);
+    const withUndefined = resumedFix({ priorAttemptId: 'att-prior', resumedFromHead: undefined });
+    expect(resumedHeadOf(Attempt.fromRecord(withUndefined).toRecord())).toBeUndefined();
+    expect(readAttemptRecord(withUndefined)).toEqual(MALFORMED);
+    expect(parseVersionedAttemptStateRecord(withUndefined)).toEqual({ status: 'invalid' });
+    await adapter.saveAttempt(withUndefined);
+    const stored = await adapter.findAttemptById(withUndefined.id);
+    expect(stored).not.toBeNull();
+    expect(Object.hasOwn(stored ?? {}, 'resumedFromHead')).toBe(false);
+  });
 
-    const removed = {
-      ...fixAttempt({ priorAttemptId: 'att-prior' }),
-      revision: 1,
-    };
-    await expect(adapter.saveAttempt(removed)).rejects.toThrow(/Immutable attempt identity changed.*resumedFromHead/);
+  it('reads the schema version from the one copy when a detector is supplied and from the input first when it is not', () => {
+    const newer = { ...resumedFix(), schemaVersion: 99 };
+    const unknownVersion = { ok: false, reason: 'unknown-schema-version' };
+    expect(readAttemptRecord(newer)).toEqual(unknownVersion);
+    expect(readAttemptRecord(newer, { isProxy: types.isProxy })).toEqual(unknownVersion);
 
-    expect(await adapter.findAttemptById(original.id)).toEqual(original);
+    // The version is unknown and the copy refuses the body: the two paths answer differently.
+    const newerWithHole = { ...newer, ownerDecisionReferences: new Array<string>(1) };
+    expect(readAttemptRecord(newerWithHole)).toEqual(unknownVersion);
+    expect(readAttemptRecord(newerWithHole, { isProxy: types.isProxy })).toEqual(MALFORMED);
+
+    // A detector that misses the Proxy lets its descriptor answers be counted.
+    const asked = new Map<PropertyKey, number>();
+    const counted = new Proxy(resumedFix(), {
+      getOwnPropertyDescriptor(target, key) {
+        asked.set(key, (asked.get(key) ?? 0) + 1);
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    const read = readAttemptRecord(counted, { isProxy: () => false });
+    expect(read).toEqual({ ok: true, record: resumedFix() });
+    // Enumeration may ask as well, for every key alike: the version is never asked for more often than any other key.
+    expect(asked.get('schemaVersion')).toBe(asked.get('id'));
   });
 
   it('refuses hostile runtime inputs, Proxies, and prototype-polluting keys on readAttemptRecord', () => {
@@ -291,9 +360,7 @@ describe('attempt resumed head', () => {
       StateFileUnreadableError,
     );
 
-    const databaseFile = path.join(tempDir, 'work-execution.db');
-    const handle = openStateDatabase({ filePath: databaseFile, create: true });
-    ensureWorkExecutionSchema(handle);
+    const { adapter: dbAdapter, handle } = openDatabaseStore();
     handle.write((statements) => {
       statements.run(
         'INSERT INTO attempt (id, work_order_id, state, revision, created_at, updated_at, body) VALUES (?, ?, ?, ?, ?, ?, ?)',
@@ -306,8 +373,6 @@ describe('attempt resumed head', () => {
         JSON.stringify(badHead),
       );
     });
-    await expect(
-      new AttemptRepositoryAdapter({ database: { handle, filePath: databaseFile } }).findAttemptById(badHead.id),
-    ).rejects.toBeInstanceOf(StateFileUnreadableError);
+    await expect(dbAdapter.findAttemptById(badHead.id)).rejects.toBeInstanceOf(StateFileUnreadableError);
   });
 });
