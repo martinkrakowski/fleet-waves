@@ -226,9 +226,10 @@ describe('acceptanceFactsOf CI rerun fact', () => {
     expect(facts.ci).toBe('pending');
   });
 
-  it('keeps the rerun answer only when the CI state names the asked head', async () => {
-    const { ctx } = harness({ ...rerunOutcome('rerunning'), ciHead: 'b'.repeat(40) });
+  it('asks for no rerun when the CI state names another head', async () => {
+    const { ctx, rerunHeads } = harness({ ...rerunOutcome('rerunning'), ciHead: 'b'.repeat(40) });
     const facts = await acceptanceFactsOf(ctx, RECORD, 'watching-ci', [], LATEST, HEAD12_A, false);
     expect(facts.ci).toBe('unknown');
+    expect(rerunHeads).toEqual([]);
   });
 });

@@ -71,9 +71,12 @@ const RERUN_WORKFLOW_PATH = '.github/workflows/gate.yml';
 /** The job conclusions of the run's latest attempt that a rerun may cover. */
 const RERUNNABLE_JOB_CONCLUSIONS: ReadonlySet<string> = new Set(['failure', 'cancelled', 'timed_out']);
 
+/** The statuses GitHub gives a workflow run; any other one cannot be read as ended or still running. */
+const RUN_STATUSES = ['queued', 'in_progress', 'completed', 'waiting', 'requested', 'pending'] as const;
+
 /** The gate runs of one head, projected to exactly the fields the rerun reads (`repository` from the head repository). */
 const GATE_RUNS_JQ =
-  '{runs: [.workflow_runs[] | {id, run_attempt, status, conclusion, head_sha, event, path, repository: .head_repository.full_name}]}';
+  '{total: .total_count, runs: [.workflow_runs[] | {id, run_attempt, status, conclusion, head_sha, event, path, repository: .head_repository.full_name}]}';
 /** The jobs of a gate run's latest attempt, projected to exactly the fields the rerun reads. */
 const GATE_JOBS_JQ = '{total: .total_count, jobs: [.jobs[] | {name, conclusion, head_sha}]}';
 
@@ -83,6 +86,7 @@ const RERUN_GATE_RUNS = createCodec(
     kind: 'object',
     exact: true,
     fields: {
+      total: { kind: 'integer', min: 0 },
       runs: {
         kind: 'array',
         maxItems: PAGE_SIZE,
@@ -92,12 +96,12 @@ const RERUN_GATE_RUNS = createCodec(
           fields: {
             id: { kind: 'integer', min: 1 },
             run_attempt: { kind: 'integer', min: 1 },
-            status: { kind: 'string', maxLength: 32 },
+            status: { kind: 'enum', values: RUN_STATUSES },
             conclusion: { kind: 'nullable', of: { kind: 'string', maxLength: 32 } },
             head_sha: { kind: 'string', maxLength: 64, pattern: '^[0-9a-f]{40}$' },
             event: { kind: 'string', maxLength: 32 },
             path: { kind: 'string', maxLength: 300 },
-            repository: { kind: 'nullable', of: { kind: 'string', maxLength: 300 } },
+            repository: { kind: 'string', maxLength: 300 },
           },
         },
       },
@@ -150,21 +154,28 @@ function safeParse(text: string): unknown {
   }
 }
 
-/** The runs of one head exactly as `newestRunOf` counts them, or null when the answer cannot be read. */
+/**
+ * The pull request runs of this workflow, head and repository, or null when the list is unreadable or incomplete,
+ * or holds an ended run without a conclusion.
+ */
 function rerunRunsOf(stdout: string, headSha: string, repository: string): readonly RerunRunFact[] | null {
   if (stdout.length > MAX_STDOUT_BYTES) {
     return null;
   }
   const decoded = RERUN_GATE_RUNS.decode(safeParse(stdout));
-  if (!decoded.ok) {
+  if (!decoded.ok || decoded.value.total !== decoded.value.runs.length) {
     return null;
   }
   const runs: RerunRunFact[] = [];
   for (const run of decoded.value.runs) {
+    const completed = run.status === 'completed';
+    if (completed && run.conclusion === null) {
+      return null;
+    }
     if (run.head_sha !== headSha || run.event !== 'pull_request' || run.path !== RERUN_WORKFLOW_PATH || run.repository !== repository) {
       continue;
     }
-    runs.push({ id: run.id, attempt: run.run_attempt, completed: run.status === 'completed' });
+    runs.push({ id: run.id, attempt: run.run_attempt, completed });
   }
   return runs;
 }
@@ -538,7 +549,8 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
       if (!newest.completed) {
         return { outcome: newest.attempt === 1 ? 'still-running' : 'rerunning' };
       }
-      return newest.attempt > 1 ? notEligible : await rerunFirstAttempt(gh, repository, headSha, newest.id, red);
+      // Once per head, not per run: a reopened pull request starts another first attempt at the same head.
+      return runs.some((run) => run.attempt > 1) ? notEligible : await rerunFirstAttempt(gh, repository, headSha, newest.id, red);
     } catch {
       return unreadable;
     }

@@ -28,7 +28,7 @@ const rollup = (nodes: readonly Node[]): { exitCode: number; stdout: string } =>
 });
 
 const GATE_RUNS_JQ =
-  '{runs: [.workflow_runs[] | {id, run_attempt, status, conclusion, head_sha, event, path, repository: .head_repository.full_name}]}';
+  '{total: .total_count, runs: [.workflow_runs[] | {id, run_attempt, status, conclusion, head_sha, event, path, repository: .head_repository.full_name}]}';
 const GATE_JOBS_JQ = '{total: .total_count, jobs: [.jobs[] | {name, conclusion, head_sha}]}';
 
 const gateRun = (over: Node = {}): Node => ({
@@ -44,7 +44,7 @@ const gateRun = (over: Node = {}): Node => ({
 });
 const runsAnswer = (runs: readonly Node[], over: Node = {}): { exitCode: number; stdout: string } => ({
   exitCode: 0,
-  stdout: JSON.stringify({ runs, ...over }),
+  stdout: JSON.stringify({ total: runs.length, runs, ...over }),
 });
 const jobsAnswer = (total: number, jobs: readonly unknown[]): { exitCode: number; stdout: string } => ({
   exitCode: 0,
@@ -57,13 +57,15 @@ interface Forge {
   contexts: { exitCode: number; stdout: string };
   runs: { exitCode: number; stdout: string } | null;
   /** Successive run answers, when the state changes between the first read and the read after a POST. */
-  runAnswers?: readonly ({ exitCode: number; stdout: string } | null)[];
+  runAnswers?: readonly ({ exitCode: number; stdout: string } | 'throws' | null)[];
   jobs: { exitCode: number; stdout: string } | null;
   post: { exitCode: number } | null;
   /** The kind of call that throws instead of answering. */
   throwing?: 'graphql' | '/runs?' | '/jobs?' | '--method';
   readonly calls: Call[];
   readonly timeouts: (number | undefined)[];
+  /** The adapter's own options, over the configured repository `o/r`. */
+  options?: { readonly owner?: string | undefined; readonly repo?: string | undefined; readonly timeoutMs?: number };
 }
 
 function forge(over: Partial<Forge> = {}): { adapter: CiFailureDetailsAdapter; forge: Forge } {
@@ -80,6 +82,7 @@ function forge(over: Partial<Forge> = {}): { adapter: CiFailureDetailsAdapter; f
   const adapter = new CiFailureDetailsAdapter({
     owner: 'o',
     repo: 'r',
+    ...state.options,
     runGh: async (args, timeoutMs) => {
       state.calls.push(args);
       state.timeouts.push(timeoutMs);
@@ -101,6 +104,9 @@ function forge(over: Partial<Forge> = {}): { adapter: CiFailureDetailsAdapter; f
       if (sequence !== undefined) {
         const selected = sequence[runReadCount];
         runReadCount += 1;
+        if (selected === 'throws') {
+          throw new Error('forge down');
+        }
         return selected === undefined || selected === null ? { ...answer, exitCode: 1 } : { ...answer, ...selected };
       }
       return state.runs === null ? { ...answer, exitCode: 1 } : { ...answer, ...state.runs };
@@ -128,12 +134,9 @@ describe('CiFailureDetailsAdapter rerunFailedJobsOnce', () => {
     expect(await second.adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'not-eligible' });
     expect(reruns(second.forge.calls)).toBeUndefined();
 
-    const secondRed = forge({ runs: runsAnswer([gateRun({ run_attempt: 2, status: 'in_progress' })]) });
-    expect(await secondRed.adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'rerunning' });
-
-    const finished = forge({ runs: runsAnswer([gateRun({ run_attempt: 2, status: 'completed' })]) });
-    expect(await finished.adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'not-eligible' });
-    expect(reruns(finished.forge.calls)).toBeUndefined();
+    const secondRunning = forge({ runs: runsAnswer([gateRun({ run_attempt: 2, status: 'in_progress' })]) });
+    expect(await secondRunning.adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'rerunning' });
+    expect(reruns(secondRunning.forge.calls)).toBeUndefined();
   });
 
   it('never reruns gitleaks, audit, premerge or a check outside the run', async () => {
@@ -160,6 +163,11 @@ describe('CiFailureDetailsAdapter rerunFailedJobsOnce', () => {
   });
 
   it('waits without posting while the first attempt still runs', async () => {
+    for (const unfinished of ['queued', 'in_progress', 'waiting', 'requested', 'pending']) {
+      const early = forge({ runs: runsAnswer([gateRun({ status: unfinished, conclusion: null })]) });
+      expect(await early.adapter.rerunFailedJobsOnce({ headSha: HEAD }), unfinished).toEqual({ outcome: 'still-running' });
+      expect(reruns(early.forge.calls)).toBeUndefined();
+    }
     const waiting = forge({ runs: runsAnswer([gateRun({ status: 'in_progress' })]) });
     expect(await waiting.adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'still-running' });
     expect(reruns(waiting.forge.calls)).toBeUndefined();
@@ -227,6 +235,10 @@ describe('CiFailureDetailsAdapter rerunFailedJobsOnce', () => {
 
     const refusedPostUnreadable = forge({ post: { exitCode: 1 }, runAnswers: [runsAnswer([gateRun()]), null] });
     expect(await refusedPostUnreadable.adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'unknown' });
+
+    const rereadThrows = forge({ post: { exitCode: 1 }, runAnswers: [runsAnswer([gateRun()]), 'throws'] });
+    expect(await rereadThrows.adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'unknown' });
+    expect(rereadThrows.forge.calls).toHaveLength(5);
   });
 
   it('does not mistake another run for the target rerun after a refused POST', async () => {
@@ -265,32 +277,45 @@ describe('CiFailureDetailsAdapter rerunFailedJobsOnce', () => {
       `repos/${REPOSITORY}/actions/runs/30/jobs?filter=latest&per_page=100`,
     ]);
     expect(state.calls.flat()).not.toContain('--paginate');
+
+    const shorter = forge({ options: { timeoutMs: 5_000 } });
+    await shorter.adapter.rerunFailedJobsOnce({ headSha: HEAD });
+    expect(shorter.forge.timeouts).toEqual([5_000, 5_000, 5_000, 5_000]);
   });
 
   describe('projected answers', () => {
-    const validRuns: Node = { runs: [gateRun()] };
-    const validAfter: Node = { runs: [gateRun({ run_attempt: 2, status: 'in_progress' })] };
+    const validRuns: Node = { total: 1, runs: [gateRun()] };
+    const validAfter: Node = { total: 1, runs: [gateRun({ run_attempt: 2, status: 'in_progress' })] };
     const validJobs: Node = { total: 1, jobs: [job('tests', 'failure')] };
     const answer = (stdout: string) => ({ exitCode: 0, stdout });
+
+    /** Values of the declared type that a field of a run may still not hold. */
+    const badRuns: Node[] = [
+      { id: 0 }, { run_attempt: 0 }, { head_sha: 'a'.repeat(39) }, { head_sha: 'A'.repeat(40) },
+      { status: '' }, { status: 'bogus' }, { status: 'completed', conclusion: null },
+    ];
 
     /** Each answer the adapter decodes, alone replaced by a given text while every other answer stays valid. */
     const boundaries = [
       {
         name: 'runs', list: 'runs', valid: validRuns, posts: false,
         fields: ['id', 'run_attempt', 'status', 'conclusion', 'head_sha', 'event', 'path', 'repository'],
-        nullable: ['conclusion', 'repository'],
+        nullable: ['conclusion'],
+        bad: badRuns,
         over: (text: string): Partial<Forge> => ({ runs: answer(text) }),
       },
       {
         name: 'runs after a refused POST', list: 'runs', valid: validAfter, posts: true,
         fields: ['id', 'run_attempt', 'status', 'conclusion', 'head_sha', 'event', 'path', 'repository'],
-        nullable: ['conclusion', 'repository'],
+        nullable: ['conclusion'],
+        bad: badRuns,
         over: (text: string): Partial<Forge> => ({ post: null, runAnswers: [answer(JSON.stringify(validRuns)), answer(text)] }),
       },
       {
         name: 'jobs', list: 'jobs', valid: validJobs, posts: false,
         fields: ['name', 'conclusion', 'head_sha'],
         nullable: ['conclusion'],
+        bad: [{ head_sha: 'a'.repeat(39) }, { head_sha: 'A'.repeat(40) }] as Node[],
         over: (text: string): Partial<Forge> => ({ jobs: answer(text) }),
       },
     ];
@@ -300,7 +325,7 @@ describe('CiFailureDetailsAdapter rerunFailedJobsOnce', () => {
     const withKey = (node: Node, key: string, value: unknown): Node => ({ ...node, [key]: value });
 
     /** Every malformed text of one answer; each differs from the valid text in exactly one way. */
-    function malformed({ list, valid, fields, nullable }: (typeof boundaries)[number]): [string, string][] {
+    function malformed({ list, valid, fields, nullable, bad }: (typeof boundaries)[number]): [string, string][] {
       const item = (valid[list] as Node[])[0] ?? {};
       const withItem = (changed: unknown): Node => ({ ...valid, [list]: [changed] });
       const cases: [string, unknown][] = [
@@ -310,6 +335,10 @@ describe('CiFailureDetailsAdapter rerunFailedJobsOnce', () => {
         ['a text item', withItem('item')],
         ['an array item', withItem([item])],
         ['an array-like list', { ...valid, [list]: { 0: item, length: 1 } }],
+        ['more items than a page', { total: 101, [list]: Array.from({ length: 101 }, () => item) }],
+        ['a total above the items', { ...valid, total: 2 }],
+        ['a total below the items', { ...valid, total: 0 }],
+        ...bad.map((over): [string, unknown] => [`an item with ${JSON.stringify(over)}`, withItem({ ...item, ...over })]),
         ['an unknown key', withKey(valid, 'surprise', 1)],
         ['an unknown item key', withItem(withKey(item, 'surprise', 1))],
       ];
@@ -360,13 +389,11 @@ describe('CiFailureDetailsAdapter rerunFailedJobsOnce', () => {
       }
     });
 
-    it('reads a null conclusion as no result and a null repository as another repository', async () => {
-      const runWithout = forge({ runs: runsAnswer([gateRun({ conclusion: null })]) });
-      expect(await runWithout.adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'rerunning' });
+    it('accepts a null conclusion of a run that has not ended and reads one of a job as no failure', async () => {
+      const running = forge({ runs: runsAnswer([gateRun({ status: 'in_progress', conclusion: null })]) });
+      expect(await running.adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'still-running' });
       const jobWithout = forge({ jobs: jobsAnswer(1, [job('tests', null)]) });
       expect(await jobWithout.adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'not-eligible' });
-      const noRepository = forge({ runs: runsAnswer([gateRun({ repository: null })]) });
-      expect(await noRepository.adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'not-eligible' });
     });
   });
 
@@ -378,12 +405,23 @@ describe('CiFailureDetailsAdapter rerunFailedJobsOnce', () => {
     }
   });
 
-  it('decides on the newest run in any order of the answer', async () => {
-    const older = gateRun({ id: 29, run_attempt: 2 });
+  it('reruns the newest of several first attempts in any order of the answer', async () => {
+    const older = gateRun({ id: 29 });
     for (const runs of [[older, gateRun()], [gateRun(), older]]) {
       const { adapter, forge: state } = forge({ runs: runsAnswer(runs) });
       expect(await adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'rerunning' });
       expect(reruns(state.calls)?.at(-1)).toBe(`repos/${REPOSITORY}/actions/runs/30/rerun-failed-jobs`);
+    }
+  });
+
+  it('refuses a rerun when any run of the head was already rerun, in any order of the answer', async () => {
+    for (const [first, second] of [[1, 2], [2, 1]] as const) {
+      const pair = [gateRun({ run_attempt: first }), gateRun({ id: 31, run_attempt: second })];
+      for (const runs of [pair, [...pair].reverse()]) {
+        const { adapter, forge: state } = forge({ runs: runsAnswer(runs) });
+        expect(await adapter.rerunFailedJobsOnce({ headSha: HEAD }), JSON.stringify(runs)).toEqual({ outcome: 'not-eligible' });
+        expect(state.calls).toHaveLength(2);
+      }
     }
   });
 
@@ -433,5 +471,10 @@ describe('CiFailureDetailsAdapter rerunFailedJobsOnce', () => {
         headSha: 'nothex',
       }),
     ).toEqual({ outcome: 'unknown' });
+    for (const options of [{ owner: undefined }, { repo: undefined }, { owner: 'o/x' }, { repo: '..' }, { repo: '' }]) {
+      const invalid = forge({ options });
+      expect(await invalid.adapter.rerunFailedJobsOnce({ headSha: HEAD }), JSON.stringify(options)).toEqual({ outcome: 'unknown' });
+      expect(invalid.forge.calls).toEqual([]);
+    }
   });
 });
