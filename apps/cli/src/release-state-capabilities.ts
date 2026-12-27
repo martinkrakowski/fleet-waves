@@ -7,14 +7,18 @@
  * the decoder here is small, closed and throws nothing. Every refusal is the
  * typed result `false`, never a thrown named error and never an echo of input.
  *
- * The file is read through one handle: the open refuses a link at the last
- * component, the size is taken from that handle and the read is bounded. What
- * is checked is what is read, a path swapped under the reader cannot be
- * followed, and a file over the limit costs nothing to refuse.
+ * The build directory may itself be reached through a link; its real path is
+ * resolved once. Below it no link is accepted: after the open, the folder must
+ * resolve to exactly `<real build directory>/apps/cli` and the file at that path
+ * must be the one that is open. The size is taken from the open handle and the
+ * bounded read uses the same handle, so a path changed later does not matter,
+ * and a file over the limit is refused without being read.
  */
 
-import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import * as path from 'node:path';
+
+import { checkJsonDuplicateKeys } from '@fleet/evidence-and-acceptance';
 
 /** The most bytes of the capability file to read; more is refused before parsing. */
 const MAX_BYTES = 4096;
@@ -32,8 +36,10 @@ interface StateCapabilities {
   readonly schema: Readonly<Record<string, number>>;
 }
 
-const capabilitiesPath = (buildDir: string): string =>
-  path.join(buildDir, 'apps', 'cli', 'state-capabilities.json');
+const CAPABILITIES_FILE_NAME = 'state-capabilities.json';
+
+/** A schema version is a safe integer from 1 up, in the file and as the argument. */
+const isSchemaVersion = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 1;
 
 /** True for a plain record holding exactly the wanted keys and no reserved one. */
 function isRecordWithKeys(value: unknown, keys: ReadonlySet<string>): value is Record<string, unknown> {
@@ -49,9 +55,12 @@ function isRecordWithKeys(value: unknown, keys: ReadonlySet<string>): value is R
 
 /** Decodes the file's bytes or returns `null` for every unreadable or unknown shape. */
 function decodeCapabilities(bytes: Buffer): StateCapabilities | null {
+  const text = bytes.toString('utf8');
+  // `JSON.parse` keeps the last value of a repeated key, so a repeat is refused before it.
+  if (!checkJsonDuplicateKeys(text, MAX_BYTES).ok) return null;
   let parsed: unknown;
   try {
-    parsed = JSON.parse(bytes.toString('utf8'));
+    parsed = JSON.parse(text);
   } catch {
     return null;
   }
@@ -62,7 +71,7 @@ function decodeCapabilities(bytes: Buffer): StateCapabilities | null {
   const schema = parsed[SCHEMA_KEY];
   if (!isRecordWithKeys(schema, new Set([WORK_EXECUTION_KEY]))) return null;
   const workExecution = schema[WORK_EXECUTION_KEY];
-  if (typeof workExecution !== 'number' || !Number.isSafeInteger(workExecution)) return null;
+  if (!isSchemaVersion(workExecution)) return null;
   return { version: 1, databaseStores: stores as readonly string[], schema: { [WORK_EXECUTION_KEY]: workExecution } };
 }
 
@@ -82,43 +91,55 @@ function readBounded(fd: number): Buffer {
   return buffer.subarray(0, length);
 }
 
+/** True when `folder` holds no link and the file at `filePath` is the one open as `opened`. */
+function isOpenedInPlace(folder: string, filePath: string, opened: { dev: bigint; ino: bigint }): boolean {
+  if (realpathSync(folder) !== folder) return false;
+  const found = lstatSync(filePath, { bigint: true });
+  return found.dev === opened.dev && found.ino === opened.ino;
+}
+
 /**
- * Opens the capability file without following a link and reads it within the
- * byte limit. Returns null for a file that is missing, linked, not a regular
- * file, over the limit or unreadable.
+ * Opens the capability file of a build and reads it within the byte limit.
+ * Returns null for a file that is missing, reached through a link below the
+ * build directory, not a regular file, over the limit or unreadable.
  */
-function readCapabilityBytes(filePath: string): Buffer | null {
-  let fd: number;
+function readCapabilityBytes(buildDir: string): Buffer | null {
+  let fd: number | undefined;
   try {
+    const folder = path.join(realpathSync(buildDir), 'apps', 'cli');
+    const filePath = path.join(folder, CAPABILITIES_FILE_NAME);
     // O_NOFOLLOW refuses a link at the last component; O_NONBLOCK keeps a pipe
     // from holding the open until a writer arrives.
     fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  } catch {
-    return null;
-  }
-  try {
-    const stats = fstatSync(fd);
+    const stats = fstatSync(fd, { bigint: true });
     if (!stats.isFile() || stats.size > MAX_BYTES) return null;
+    if (!isOpenedInPlace(folder, filePath, stats)) return null;
     const bytes = readBounded(fd);
     return bytes.length > MAX_BYTES ? null : bytes;
   } catch {
     return null;
   } finally {
-    try {
-      closeSync(fd);
-    } catch {
-      // the handle is gone either way
-    }
+    if (fd !== undefined) closeQuietly(fd);
+  }
+}
+
+function closeQuietly(fd: number): void {
+  try {
+    closeSync(fd);
+  } catch {
+    // the handle is gone either way
   }
 }
 
 /**
- * True only when the build at `buildDir` carries a capability file that names
- * `attempts` among its database stores and a `work-execution.db` schema that
- * is an integer of at least `schemaVersion`. Every other answer is `false`.
+ * True only when `schemaVersion` is a safe integer from 1 up and the build at
+ * `buildDir` carries a capability file that names `attempts` among its database
+ * stores and a `work-execution.db` schema of at least that version. Every other
+ * answer is `false`.
  */
 export function readsMovedAttempts(buildDir: string, schemaVersion: number): boolean {
-  const bytes = readCapabilityBytes(capabilitiesPath(buildDir));
+  if (!isSchemaVersion(schemaVersion)) return false;
+  const bytes = readCapabilityBytes(buildDir);
   if (bytes === null) return false;
   const capabilities = decodeCapabilities(bytes);
   if (capabilities === null) return false;

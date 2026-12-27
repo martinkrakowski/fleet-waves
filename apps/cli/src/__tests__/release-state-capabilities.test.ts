@@ -1,5 +1,14 @@
 import type * as NodeFs from 'node:fs';
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -14,22 +23,23 @@ const BYTE_LIMIT = 4096;
 
 /**
  * The reader's file calls are hooked: `afterCheck` runs right after the reader
- * has checked the file, so a test can put a link in its place, and
- * `bytesRead` counts the bytes the reader takes from a file.
+ * has checked the file, so a test can put a link in its place, `afterOpen`
+ * runs right after the reader has opened it, and `bytesRead` counts the bytes the reader takes from a file.
  */
 const fsHook = vi.hoisted(() => ({
   afterCheck: null as (() => void) | null,
+  afterOpen: null as (() => void) | null,
   bytesRead: 0,
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof NodeFs>();
-  const afterCheck =
-    <A extends unknown[], R>(call: (...args: A) => R) =>
+  const hooked =
+    <A extends unknown[], R>(hook: 'afterCheck' | 'afterOpen', call: (...args: A) => R) =>
     (...args: A): R => {
       const result = call(...args);
-      const run = fsHook.afterCheck;
-      fsHook.afterCheck = null;
+      const run = fsHook[hook];
+      fsHook[hook] = null;
       run?.();
       return result;
     };
@@ -37,8 +47,9 @@ vi.mock('node:fs', async (importOriginal) => {
   const readSync = actual.readSync as unknown as (...args: unknown[]) => number;
   return {
     ...actual,
-    fstatSync: afterCheck(actual.fstatSync as unknown as (...args: unknown[]) => NodeFs.Stats),
-    lstatSync: afterCheck(actual.lstatSync as unknown as (...args: unknown[]) => NodeFs.Stats),
+    openSync: hooked('afterOpen', actual.openSync as unknown as (...args: unknown[]) => number),
+    fstatSync: hooked('afterCheck', actual.fstatSync as unknown as (...args: unknown[]) => NodeFs.Stats),
+    lstatSync: hooked('afterCheck', actual.lstatSync as unknown as (...args: unknown[]) => NodeFs.Stats),
     readFileSync: (...args: unknown[]) => {
       const result = readFile(...args);
       fsHook.bytesRead += typeof result === 'string' ? Buffer.byteLength(result) : result.byteLength;
@@ -56,6 +67,7 @@ const dirs: string[] = [];
 
 afterEach(() => {
   fsHook.afterCheck = null;
+  fsHook.afterOpen = null;
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -160,6 +172,73 @@ describe('readsMovedAttempts', () => {
         expect(readsMovedAttempts(dir, 1), text).toBe(false);
       }
     }
+  });
+
+  it('answers false when a key is repeated at the top or inside schema, whatever the last value says', () => {
+    const dir = buildDir();
+    for (const text of [
+      '{"version":2,"databaseStores":["attempts"],"schema":{"work-execution.db":1},"version":1}',
+      '{"version":1,"databaseStores":[],"databaseStores":["attempts"],"schema":{"work-execution.db":1}}',
+      '{"version":1,"databaseStores":["attempts"],"schema":{"work-execution.db":0,"work-execution.db":1}}',
+      '{"version":1,"databaseStores":["attempts"],"schema":{"work-execution.db":1},"\\u0076ersion":1}',
+    ]) {
+      writeCapabilities(dir, text);
+      expect(readsMovedAttempts(dir, 1), text).toBe(false);
+    }
+  });
+
+  it('answers false for a schema version below 1 or not a safe integer, in the file or as the argument', () => {
+    const dir = buildDir();
+    writeCapabilities(dir, VALID);
+    for (const asked of [0, -1, 0.5, Number.NaN, -Infinity]) {
+      expect(readsMovedAttempts(dir, asked), String(asked)).toBe(false);
+    }
+    writeCapabilities(dir, VALID.replace('.db":1', '.db":2'));
+    expect(readsMovedAttempts(dir, 1.5)).toBe(false);
+    for (const declared of ['0', '-1', '1.5', '9007199254740992']) {
+      writeCapabilities(dir, VALID.replace('.db":1', `.db":${declared}`));
+      for (const asked of [-1, 0, 1]) expect(readsMovedAttempts(dir, asked), declared).toBe(false);
+    }
+  });
+
+  it('answers false when apps or apps/cli is a link, and true when only the build directory is one', () => {
+    const other = buildDir();
+    writeCapabilities(other, VALID);
+
+    const linkedApps = mkdtempSync(join(tmpdir(), 'state-capabilities-'));
+    dirs.push(linkedApps);
+    symlinkSync(join(other, 'apps'), join(linkedApps, 'apps'));
+    expect(readsMovedAttempts(linkedApps, 1)).toBe(false);
+
+    // A link that stays inside the build is refused as well.
+    const linkedCli = buildDir();
+    writeCapabilities(linkedCli, VALID);
+    renameSync(join(linkedCli, 'apps', 'cli'), join(linkedCli, 'apps', 'moved'));
+    symlinkSync('moved', join(linkedCli, 'apps', 'cli'));
+    expect(readsMovedAttempts(linkedCli, 1)).toBe(false);
+
+    const current = join(linkedApps, 'current');
+    symlinkSync(other, current);
+    expect(readsMovedAttempts(current, 1)).toBe(true);
+  });
+
+  it('answers false when the folder was a link only while the file was opened', () => {
+    const other = buildDir();
+    writeCapabilities(other, VALID);
+    const dir = buildDir();
+    writeCapabilities(dir, VALID);
+    const cli = join(dir, 'apps', 'cli');
+    renameSync(cli, `${cli}-real`);
+    symlinkSync(join(other, 'apps', 'cli'), cli);
+    fsHook.afterOpen = () => {
+      rmSync(cli);
+      renameSync(`${cli}-real`, cli);
+    };
+
+    expect(readsMovedAttempts(dir, 1)).toBe(false);
+    expect(fsHook.afterOpen).toBeNull();
+    // With the real folder back in place the same build is read.
+    expect(readsMovedAttempts(dir, 1)).toBe(true);
   });
 
   it('answers false when the path becomes a link right after the file was checked', () => {
