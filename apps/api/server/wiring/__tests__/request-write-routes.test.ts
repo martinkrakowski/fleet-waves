@@ -461,7 +461,8 @@ describe("POST /v1/requests/:id/cancel", () => {
       method: "POST",
       headers: {
         authorization: `Bearer ${token}`,
-        "content-type": "application/json",
+        // With a charset parameter the body parser preserves a scalar constructor key for the route to refuse.
+        "content-type": "application/json; charset=utf-8",
       },
       body: payload,
     });
@@ -480,12 +481,13 @@ describe("POST /v1/requests/:id/cancel", () => {
   it("refuses an extra field on cancel", async () => {
     session = configureApi();
     const cancel = vi.spyOn(getOperatorComposition().orchestratorRequestWrites, "cancel");
-    const extraBodies = [
+    const extraBodies: Array<Record<string, unknown>> = [
       { expectedRevision: 1, nowIso: AT },
       { expectedRevision: 1, sessionId: "spoofed-session" },
       { expectedRevision: 1, requestedBy: { via: "web", sessionId: "spoofed-session" } },
       { expectedRevision: 1, actor: "spoofed-actor" },
       { expectedRevision: 1, extra: "marker" },
+      { expectedRevision: 1, constructor: "marker" },
       { expectedRevision: 1, prototype: 1 },
     ];
     for (const body of extraBodies) {
