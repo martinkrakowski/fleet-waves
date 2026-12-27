@@ -344,6 +344,11 @@ describe('GET /v1/changes', () => {
   it('a plan saved by this process gives a plan entry and no resync', async () => {
     await withFakeWatcherClock(async (stateDir, feed) => {
       const cursor = `${feed.streamId}:${feed.headSeq}`;
+      // Baseline before saving so the save itself is observed as a change the
+      // watcher must recognize as local, not as the first baseline stamp.
+      await vi.advanceTimersByTimeAsync(TICKS);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(0);
       await workComposition().lanePlanRepo.saveLanePlan({
         version: LANE_PLAN_RECORD_VERSION,
         projectId: 'proj-changes',
@@ -366,6 +371,9 @@ describe('GET /v1/changes', () => {
   it('a merge record saved by this process gives a merge entry and no resync', async () => {
     await withFakeWatcherClock(async (stateDir, feed) => {
       const cursor = `${feed.streamId}:${feed.headSeq}`;
+      await vi.advanceTimersByTimeAsync(TICKS);
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(0);
       await workComposition().mergeRecordRepo.saveMergeRecord({
         schemaVersion: MERGE_RECORD_SCHEMA_VERSION,
         repository: 'example/repo',
