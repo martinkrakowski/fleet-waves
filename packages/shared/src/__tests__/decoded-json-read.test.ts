@@ -239,6 +239,40 @@ describe('decodeJsonDocument codec validation', () => {
   });
 });
 
+describe('decodeJsonDocument duplicate keys', () => {
+  it('keeps the last value of a duplicate key, at any depth', () => {
+    expect(decode('{"v":"first","v":"last"}')).toEqual({ ok: true, value: { v: 'last' } });
+    expect(decode(utf8('{"v":"first","v":"last"}'))).toEqual({ ok: true, value: { v: 'last' } });
+    const nested = createCodec(
+      'test.nested-string',
+      objectSchema({ outer: objectSchema({ v: { kind: 'string', maxLength: 16 } }) }),
+      env,
+    );
+    expect(decodeJsonDocument('{"outer":{"v":"first","v":"last"},"outer":{"v":"again","v":"final"}}', nested)).toEqual({
+      ok: true,
+      value: { outer: { v: 'final' } },
+    });
+  });
+
+  it('refuses when the last value of a duplicate key is invalid', () => {
+    expect(decode('{"v":"ok","v":5}')).toEqual(refusal('wrong-type', 'v'));
+    expect(decode('{"v":5,"v":"ok"}')).toEqual(OK);
+    expect(decode('{"v":"ok","v":"abcdefghijklmnopq"}')).toEqual(refusal('out-of-bounds', 'v'));
+    let seen: unknown;
+    const validator = {
+      schemaId: 'test.validator',
+      decode: (input: unknown) => {
+        seen = input;
+        return (input as { readonly v?: unknown }).v === 'ok'
+          ? { ok: true, value: input }
+          : { ok: false, reason: 'invalid-value', path: 'v' };
+      },
+    } as unknown as Codec<unknown>;
+    expect(decodeJsonDocument('{"v":"ok","v":"bad"}', validator)).toEqual(refusal('invalid-value', 'v'));
+    expect(seen).toEqual({ v: 'bad' });
+  });
+});
+
 describe('decoded-json-read source', () => {
   it('decoded-json-read.ts contains no runtime specifier', () => {
     const names = [...new Set(builtinModules.map((module) => module.replace(/^node:/, '')))]
