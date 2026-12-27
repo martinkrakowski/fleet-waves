@@ -479,6 +479,8 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
           // Another run recorded a different operation first: it owns the intent.
           return { outcome: 'busy' };
         }
+        // The same applies to an existing intent before it is resumed.
+        await syncDirectory(path.dirname(names.intent), this.stagedWriteOps());
         started = false;
       }
       if (!(await takeClaim(names.claim, input.nowIso))) {
@@ -654,9 +656,14 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
         return { outcome: 'unbound' };
       }
       const stateDir = text.trim();
-      return stateDir.startsWith('/') && stateDir.length <= MARKER_MAX_BYTES
-        ? { outcome: 'bound', stateDir }
-        : { outcome: 'unreadable' };
+      if (!stateDir.startsWith('/') || stateDir.length > MARKER_MAX_BYTES) {
+        return { outcome: 'unreadable' };
+      }
+      // The entry may come from a write whose folder sync failed: `bound` is
+      // answered only once the folder is synced. `bindDriver` answers for an
+      // existing binding through here too.
+      await syncDirectory(input.root, this.stagedWriteOps());
+      return { outcome: 'bound', stateDir };
     } catch {
       return { outcome: 'unreadable' };
     }

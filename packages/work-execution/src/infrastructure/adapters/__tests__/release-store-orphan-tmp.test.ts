@@ -197,6 +197,36 @@ describe('staged driver binding files', () => {
     expect(await readFile(join(root, '.release-driver'), 'utf8')).toBe(STATE_DIR);
   });
 
+  it('a repeated bind answers bound only after the directory sync succeeds', async () => {
+    let failures = 2;
+    const flaky = recordingStore([], (file) => file === root && failures-- > 0);
+    const bind = () => flaky.bindDriver({ root, stateDir: STATE_DIR });
+    expect(await bind()).toEqual({ outcome: 'unreadable' });
+    expect(await bind()).toEqual({ outcome: 'unreadable' });
+    expect(await readFile(join(root, '.release-driver'), 'utf8')).toBe(STATE_DIR);
+    expect(await bind()).toEqual({ outcome: 'bound', stateDir: STATE_DIR });
+    expect(await readdir(root)).toEqual(['.release-driver']);
+  });
+
+  it('a binding read answers bound only when the directory sync succeeds', async () => {
+    expect(await store.bindDriver({ root, stateDir: STATE_DIR })).toMatchObject({ outcome: 'bound' });
+    const failing = recordingStore([], (file) => file === root);
+    expect(await failing.readDriverBinding({ root })).toEqual({ outcome: 'unreadable' });
+    expect(await store.readDriverBinding({ root })).toEqual({ outcome: 'bound', stateDir: STATE_DIR });
+    expect(await readdir(root)).toEqual(['.release-driver']);
+  });
+
+  it('a repeated operation start is resumed only after the directory sync succeeds', async () => {
+    let failures = 2;
+    const flaky = recordingStore([], (file) => file === join(root, '.release-ops') && failures-- > 0);
+    const opId = '1'.repeat(32);
+    const begin = () =>
+      flaky.beginOperation({ root, action: 'swap', sha: 'a'.repeat(40), opId, nowIso: '2026-11-01T09:00:00.000Z' });
+    expect(await begin()).toEqual({ outcome: 'unreadable' });
+    expect(await begin()).toEqual({ outcome: 'unreadable' });
+    expect(await begin()).toEqual({ outcome: 'resumed', opId });
+  });
+
   it('a refused directory sync is reported as a failure', async () => {
     const refused = recordingStore([], (file) => file === root, 'EPERM');
     expect(await refused.bindDriver({ root, stateDir: STATE_DIR })).toEqual({ outcome: 'unreadable' });
