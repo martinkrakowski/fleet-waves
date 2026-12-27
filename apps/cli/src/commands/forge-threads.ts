@@ -86,7 +86,17 @@ const CREDENTIAL_BODY_REFUSAL =
   'forge threads reply: the body file holds text that looks like a credential; nothing was posted';
 
 function matchesCredentialShape(text: string): boolean {
-  return containsSecretShape(text) || LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(text));
+  if (containsSecretShape(text)) {
+    return true;
+  }
+  return LANE_DIFF_SECRET_PATTERNS.some((pattern) => {
+    // Reset before and after so a stateful flag (g/y) cannot carry lastIndex
+    // into a later screen or leak out of this one.
+    pattern.regex.lastIndex = 0;
+    const matched = pattern.regex.test(text);
+    pattern.regex.lastIndex = 0;
+    return matched;
+  });
 }
 
 /** Refuse credential-shaped text before it can reach the forge. */
