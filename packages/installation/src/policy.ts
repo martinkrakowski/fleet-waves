@@ -1531,6 +1531,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     orchestratorTick: freshDefaultConductorOrchestratorTick(),
     reaper: freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
+    watchLogs: Object.freeze({ enabled: false }),
     autoStart: freshDefaultConductorAutoStart(),
   });
 }
@@ -1750,6 +1751,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     orchestratorTick,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
+    watchLogs: Object.freeze({ enabled: false }),
     autoStart,
   });
 }

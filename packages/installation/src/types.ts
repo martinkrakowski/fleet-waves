@@ -608,6 +608,20 @@ export interface ResolvedConductorWorkOrdersPolicy {
 }
 
 /**
+ * The v2 `policy.conductor.watchLogs` block as written; absent fields default. The installation
+ * file does not accept the key yet, so no file carries the block.
+ */
+export interface ConductorWatchLogsPolicy {
+  /** Whether the conductor keeps the watch logs of its runs; default false. */
+  readonly enabled?: boolean;
+}
+
+/** The effective `policy.conductor.watchLogs` block: every field present. */
+export interface ResolvedConductorWatchLogsPolicy {
+  readonly enabled: boolean;
+}
+
+/**
  * The v2 `policy.conductor.autoStart` block as written; `enabled` is required, absent numbers default.
  */
 export interface ConductorAutoStartPolicy {
@@ -747,6 +761,8 @@ export interface ResolvedConductorPolicy {
   readonly orchestratorTick: ResolvedConductorOrchestratorTickPolicy;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
+  /** Whether the conductor keeps the watch logs of its runs (default off); not read yet. */
+  readonly watchLogs: ResolvedConductorWatchLogsPolicy;
   /** Whether new starts open automatically for approved work orders (default off); not read yet. */
   readonly autoStart: ResolvedConductorAutoStartPolicy;
 }
