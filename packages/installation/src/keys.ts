@@ -25,6 +25,7 @@ import type {
   ConductorPolicy,
   ConductorReviewFixRoundsPolicy,
   ConductorWorkOrdersPolicy,
+  ConductorWatchLogsPolicy,
   ConductorAutoStartPolicy,
   ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
@@ -482,6 +483,10 @@ export const CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS: readonly string[] = freezeKeys<Co
 
 export const CONDUCTOR_WORK_ORDERS_KEYS: readonly string[] = freezeKeys<ConductorWorkOrdersPolicy>()([
   'approvedTtlMinutes',
+]);
+
+export const CONDUCTOR_WATCH_LOGS_KEYS: readonly string[] = freezeKeys<ConductorWatchLogsPolicy>()([
+  'enabled',
 ]);
 
 export const CONDUCTOR_AUTO_START_KEYS: readonly string[] = freezeKeys<ConductorAutoStartPolicy>()([

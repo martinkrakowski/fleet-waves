@@ -607,6 +607,7 @@ export function buildLiveConductorDriver(
     workOrderRelease: execution.workOrderRepository,
     prepareFixAttempt: execution.prepareFixAttempt,
     freeSeatBar: execution.freeSeatBar,
+    budgetResting: execution.budgetResting,
     turnedOffSeats: execution.turnedOffSeats,
     prepareBrief: execution.prepareBriefPackage,
     // K6-8: the conductor's acceptance, PR, push, merge and park ports.
