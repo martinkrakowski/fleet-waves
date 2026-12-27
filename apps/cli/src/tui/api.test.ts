@@ -640,6 +640,23 @@ describe('the TUI watch client', () => {
     );
   });
 
+  it('watchRun reads a full watch window whose C0 controls expand in JSON', async () => {
+    const lines = Array.from({ length: WATCH_BUFFER_LIMITS.maxBytes / WATCH_BUFFER_LIMITS.maxLineChars }, () =>
+      '\0'.repeat(WATCH_BUFFER_LIMITS.maxLineChars),
+    );
+    const body = okWatch(lines);
+    const bytes = new TextEncoder().encode(body).length;
+    // The former cap allowed only twice the source bytes, but JSON encodes each
+    // one-byte C0 control as the six bytes of a `\\u0000` escape.
+    expect(bytes).toBeGreaterThan(2 * WATCH_BUFFER_LIMITS.maxBytes + 65_536);
+    expect(bytes).toBeLessThanOrEqual(MAX_WATCH_RESPONSE_BYTES);
+
+    const result = await client(fakeFetch(200, body)).watchRun(RUN_ID);
+    expect(result.ok).toBe(true);
+    expect(result.ok && result.lines).toHaveLength(lines.length);
+    expect(result.ok && result.lines.every((line, index) => line === lines[index])).toBe(true);
+  });
+
   it('watchRun refuses an answer with more lines than the watch window holds', async () => {
     const lines = Array.from({ length: WATCH_BUFFER_LIMITS.maxLines + 1 }, (_value, index) => `line ${index}`);
     expect(await client(fakeFetch(200, okWatch(lines))).watchRun(RUN_ID)).toStrictEqual({

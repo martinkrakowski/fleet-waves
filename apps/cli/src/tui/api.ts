@@ -17,10 +17,12 @@ export const MAX_INPUT_TEXT_CHARS = 1024;
 export const MAX_RESPONSE_BYTES = 262_144;
 /**
  * The byte cap of one watch answer: the watch buffer holds 524288 bytes of
- * lines, so one answer can hold twice that with its envelope and the JSON
- * around it. Every other call keeps `MAX_RESPONSE_BYTES`.
+ * lines, and JSON can expand each one-byte C0 control into the six bytes of
+ * a `\u0000` escape. The cap therefore allows that worst-case expansion plus
+ * room for the envelope, quotes and separators. Every other call keeps
+ * `MAX_RESPONSE_BYTES`.
  */
-export const MAX_WATCH_RESPONSE_BYTES = 2 * WATCH_BUFFER_LIMITS.maxBytes + 65_536;
+export const MAX_WATCH_RESPONSE_BYTES = 6 * WATCH_BUFFER_LIMITS.maxBytes + 65_536;
 const DEFAULT_TIMEOUT_MS = 5000;
 const MAX_FIELD_CHARS = 4096;
 const MAX_OPTIONS = 32;
