@@ -30,6 +30,9 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   return (
     <html lang="en" suppressHydrationWarning>
       <body>
+        <a className="skip-link" href="#main-content">
+          Skip to content
+        </a>
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
         <div className="app-shell">
           <Sidebar
@@ -39,9 +42,9 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
           />
           <div className="main">
             <Topbar orchestratorPresence={orchestratorPresence} />
-            <div className="page-wrapper">
+            <main id="main-content" className="page-wrapper" tabIndex={-1}>
               <Suspense fallback={null}>{children}</Suspense>
-            </div>
+            </main>
             <Footer />
           </div>
         </div>
