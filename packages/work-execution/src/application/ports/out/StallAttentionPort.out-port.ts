@@ -37,6 +37,19 @@ export interface ClearStallAttentionCommand {
   readonly runId: string;
 }
 
+export interface RaiseReservationStallCommand {
+  readonly projectId: string;
+  readonly workOrderId: string;
+  readonly reservationId: string;
+  readonly slotIndex: number;
+  readonly attemptId: string;
+}
+
+export interface ClearReservationStallCommand {
+  readonly projectId: string;
+  readonly reservationId: string;
+}
+
 export type RaiseStallAttentionResult =
   | { readonly outcome: 'raised' | 'refreshed' | 'reopened'; readonly reasonCode: null }
   | { readonly outcome: 'refused'; readonly reasonCode: string };
@@ -47,6 +60,14 @@ export type ClearStallAttentionResult =
 
 export type ListOpenStallAttentionResult =
   | { readonly outcome: 'found'; readonly items: readonly ClearStallAttentionCommand[] }
+  | { readonly outcome: 'unavailable' };
+
+export type LoadHeldReservationsResult =
+  | { readonly outcome: 'read'; readonly reservations: readonly unknown[] }
+  | { readonly outcome: 'unavailable' };
+
+export type ListOpenReservationStallsResult =
+  | { readonly outcome: 'found'; readonly items: readonly ClearReservationStallCommand[] }
   | { readonly outcome: 'unavailable' };
 
 /** One open attention item whose subject is a run, of any kind (U7). */
@@ -69,4 +90,12 @@ export interface StallAttentionPort {
   listOpenRunAttention?(): Promise<ListOpenRunAttentionResult>;
   /** Resolve one open run-subject attention item by key as `resolved` via `machine`. */
   resolveRunAttention?(command: OpenRunAttentionItem): Promise<ClearStallAttentionResult>;
+  /** The held reservations read from the execution journal, read-only. */
+  loadHeldReservations?(): Promise<LoadHeldReservationsResult>;
+  /** The open reservation-stall attention items, read-only. */
+  listOpenReservationStalls?(): Promise<ListOpenReservationStallsResult>;
+  /** Raise one reservation-stall item keyed by the held reservation. */
+  raiseReservationStall?(command: RaiseReservationStallCommand): Promise<RaiseStallAttentionResult>;
+  /** Resolve one open reservation-stall item by its reservation key. */
+  clearReservationStall?(command: ClearReservationStallCommand): Promise<ClearStallAttentionResult>;
 }

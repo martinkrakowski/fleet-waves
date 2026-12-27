@@ -5,6 +5,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { types } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildLaneRunStepKey,
@@ -167,5 +168,114 @@ describe('conductor gate hosts', () => {
 
     expect(gateHostExecutors(installation, resolve)).toEqual([opencodeExecutor]);
     expect(resolve).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('conductor composition: reservation stall attention wiring', () => {
+  let stateDir: string;
+
+  beforeEach(async () => {
+    stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-cli-conductor-reservation-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(stateDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  function heldReservation(id = 'res-cli-1', attemptId = 'attempt-cli-1') {
+    return {
+      id,
+      attemptId,
+      hostId: 'lane-example',
+      slotIndex: 0,
+      held: true,
+      seatTool: 'opencode' as const,
+      workOrderId: 'wo-cli-1',
+      reservedAtIso: '2026-11-06T10:00:00.000Z',
+      releasedAtIso: null,
+    };
+  }
+
+  it('composed listStalledRuns includes long-held empty reservations from executionJournal', async () => {
+    const runtime = createFleetCliRuntime({ stateDir });
+    await runtime.execution.executionJournal.saveCapacityReservation(heldReservation());
+
+    const result = await runtime.conductor.listStalledRuns.listStalledRuns({
+      nowIso: '2026-11-06T11:00:00.000Z',
+    });
+
+    expect(result.outcome).toBe('listed');
+    if (result.outcome !== 'listed') {
+      return;
+    }
+    expect(result.stalled).toContainEqual({
+      reservationId: 'res-cli-1',
+      slotIndex: 0,
+      attemptId: 'attempt-cli-1',
+      blockedMinutes: 60,
+      workOrderId: 'wo-cli-1',
+    });
+  });
+
+  it('composed stallAttention loads held reservations from executionJournal and records, lists, and clears reservation stalls', async () => {
+    const runtime = createFleetCliRuntime({ stateDir });
+    await runtime.execution.executionJournal.saveCapacityReservation(heldReservation());
+    const stallAttention = runtime.conductor.stallAttention;
+
+    const loaded = await stallAttention.loadHeldReservations();
+    expect(loaded.outcome).toBe('read');
+    if (loaded.outcome !== 'read') {
+      return;
+    }
+    expect(loaded.reservations).toHaveLength(1);
+    expect(loaded.reservations[0]).toMatchObject({
+      id: 'res-cli-1',
+      attemptId: 'attempt-cli-1',
+      held: true,
+      reservedAtIso: '2026-11-06T10:00:00.000Z',
+    });
+
+    expect(
+      await stallAttention.raiseReservationStall({
+        projectId: 'project-cli-1',
+        workOrderId: 'wo-cli-1',
+        reservationId: 'res-cli-1',
+        slotIndex: 0,
+        attemptId: 'attempt-cli-1',
+      }),
+    ).toEqual({ outcome: 'raised', reasonCode: null });
+    expect(await stallAttention.listOpenReservationStalls()).toEqual({
+      outcome: 'found',
+      items: [{ projectId: 'project-cli-1', reservationId: 'res-cli-1' }],
+    });
+    expect(
+      await stallAttention.clearReservationStall({
+        projectId: 'project-cli-1',
+        reservationId: 'res-cli-1',
+      }),
+    ).toEqual({ outcome: 'cleared', reasonCode: null });
+    expect(await stallAttention.listOpenReservationStalls()).toEqual({
+      outcome: 'found',
+      items: [],
+    });
+  });
+
+  it('composed listStalledRuns refuses a proxied reservation read', async () => {
+    const runtime = createFleetCliRuntime({ stateDir });
+    const read = runtime.execution.executionJournal.listActiveReservations.bind(
+      runtime.execution.executionJournal,
+    );
+    await runtime.execution.executionJournal.saveCapacityReservation(heldReservation());
+    const saved = await read();
+    vi.spyOn(runtime.execution.executionJournal, 'listActiveReservations').mockImplementation(
+      async () => new Proxy(saved, {}) as typeof saved,
+    );
+
+    expect(types.isProxy(saved)).toBe(false);
+    expect(
+      await runtime.conductor.listStalledRuns.listStalledRuns({
+        nowIso: '2026-11-06T11:00:00.000Z',
+      }),
+    ).toEqual({ outcome: 'refused', reason: 'unreadable' });
   });
 });
