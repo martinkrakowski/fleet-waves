@@ -421,7 +421,7 @@ describe('shadow day intake (S8)', () => {
     expect(evaluateShadowIntake(input)).toMatchObject({ status: 'fail', reason: 'import-divergence' });
   });
 
-  it('a comparator drop of a secret-shaped-looking (but ordinary) base is unknown/comparator-dropped-items, not a false fail', () => {
+  it('a comparator drop of a secret-shaped-looking (but ordinary) base is unknown/comparator-dropped-items, not a false fail (as before)', () => {
     // compareShadowEnqueueSets's secret-shape scan is unanchored (an
     // openai-style-key shape, no word boundary), so an entirely ordinary
     // chain branch name with a digit that contains that shape as a substring is
@@ -465,7 +465,7 @@ describe('shadow day intake (S8)', () => {
     expect(evaluateShadowIntake(input)).toMatchObject({ status: 'pass', reason: 'intake-equal' });
   });
 
-  it('a comparator drop on comparison A (the live-coverage side) is unknown/comparator-dropped-items, not a false pass', () => {
+  it('a comparator drop on comparison A (the live-coverage side) is unknown/comparator-dropped-items, not a false pass (as before)', () => {
     // The A-side twin of the drop-detection test above, which only exercises
     // comparison B (the import-fidelity side, via importPresent). Here the
     // same secret-shaped-looking (but ordinary) base is carried by
@@ -486,6 +486,13 @@ describe('shadow day intake (S8)', () => {
     const importPresent = [key(1)];
     const input = twoSamples({ shellLive, fleetLive, importPresent }, { shellLive, fleetLive, importPresent });
     expect(evaluateShadowIntake(input)).toMatchObject({ status: 'unknown', reason: 'comparator-dropped-items' });
+  });
+
+  it('a base that only holds ordinary words is compared and gets its own reason, not dropped', () => {
+    const base = ['chain/tas', 'k-refactor-the-queue-intake-now'].join('');
+    const keys = [key(1), key(2, HEAD, base)];
+    const all = { shellLive: keys, fleetLive: keys, importPresent: [key(1)] };
+    expect(evaluateShadowIntake(twoSamples(all, all))).toMatchObject({ status: 'fail', reason: 'chain-base-not-importable' });
   });
 
   it('a sample with extra keys is samples-invalid', () => {
