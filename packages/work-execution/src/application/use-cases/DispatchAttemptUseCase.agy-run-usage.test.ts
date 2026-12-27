@@ -412,14 +412,16 @@ describe('DispatchAttemptUseCase agy-run usage', () => {
     }
   });
 
-  it('a store error while the session is recorded is still thrown', async () => {
+  it('a store error while the session is recorded stops it and answers unknown', async () => {
     const sameDispatch: StoreChange = (stored) => ({ ...stored, revision: 5 });
     const blocked: StoreChange = (stored) => ({ ...stored, state: 'blocked' });
     const failure = new Error('the store is full');
 
     // The first save, the rebuilt one, and the one that records the session on a moved record.
     for (const conflicts of [[failure], [sameDispatch, failure], [blocked, failure]]) {
-      await expect(dispatch({ start: () => started(USAGE), conflicts })).rejects.toBe(failure);
+      const { result, stopped } = await dispatch({ start: () => started(USAGE), conflicts });
+      expect(result.outcome).toBe('unknown');
+      expect(stopped).toEqual(['session-1']);
     }
   });
 
