@@ -72,6 +72,18 @@ const VIEWS = [
     ),
   },
   {
+    href: "/console",
+    label: "Console",
+    sample: false,
+    icon: (
+      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M4 5h16v14H4z" />
+        <path d="M7 9l3 3-3 3" />
+        <path d="M12 15h5" />
+      </svg>
+    ),
+  },
+  {
     href: "/seats",
     label: "Seats",
     sample: false,
