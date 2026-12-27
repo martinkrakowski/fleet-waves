@@ -1,7 +1,7 @@
 // Lane CO5b: read-only rollback export of the fleet-v2 merge queue as two
 // legacy shell documents that `parseLegacyTrainQueue` accepts. Nothing is
 // written, mutated or logged; the documents travel in the command payload.
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, sameRepositoryRef } from '@fleet/shared';
 
 import { DEFAULT_BASE_BRANCH, parseBaseBranch, type BaseBranchValue } from '../../domain/base-branch.js';
 import { parseLegacyTrainQueue } from '../../domain/legacy-train-queue.js';
@@ -54,16 +54,12 @@ function ownValue(record: Record<string, unknown>, name: string): unknown {
   return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
 }
 
+/** The list holds entries stored under either name of the repository; all of them are exported. */
 function isPlainDataRepository(
   value: unknown,
   repository: ExportLegacyTrainStateRequest['repository'],
-): boolean {
-  if (!isDataRecord(value)) return false;
-  const record = value;
-  return (
-    record['owner'] === repository.owner &&
-    record['repo'] === repository.repo
-  );
+): value is ExportLegacyTrainStateRequest['repository'] {
+  return isDataRecord(value) && sameRepositoryRef(value, repository);
 }
 
 const ENTRY_BASE_KEYS = ['baseBranch', 'base', 'baseRef', 'targetRef', 'targetBranch'] as const;
@@ -96,6 +92,26 @@ function resolveEntryBaseBranch(record: Record<string, unknown>): BaseBranchValu
 /** Render one legacy line with its resolved base branch (`main` when none is recorded). */
 function renderLegacyLine(pullRequest: number, headOid: string, base: BaseBranchValue): string {
   return `${pullRequest} ${headOid} ${base}`;
+}
+
+/** One entry of the export: its legacy line, and the repository name it is stored under. */
+interface ExportedEntry {
+  readonly entryId: string | null;
+  readonly storedName: string;
+  readonly underRequestedName: boolean;
+  readonly state: string;
+  readonly line: string;
+}
+
+/**
+ * Of one pull request and head held under both repository names with the same base and state, the entry
+ * to export: the one under the requested name, else the first. Null for any other duplicate.
+ */
+function keptOfBothNames(first: ExportedEntry, next: ExportedEntry): ExportedEntry | null {
+  if (first.storedName === next.storedName || first.state !== next.state || first.line !== next.line) {
+    return null;
+  }
+  return next.underRequestedName ? next : first;
 }
 
 /** Export the merge queue's live entries as queue and parked legacy documents. */
@@ -171,9 +187,7 @@ export class ExportLegacyTrainStateUseCase implements ExportLegacyTrainStatePort
       return { outcome: 'refused', reason: 'queue-too-large' };
     }
 
-    const seen = new Map<string, string | null>();
-    const queueLines: string[] = [];
-    const parkedLines: string[] = [];
+    const seen = new Map<string, ExportedEntry>();
 
     for (let i = 0; i < entries.length; i += 1) {
       if (!(i in entries)) {
@@ -226,23 +240,32 @@ export class ExportLegacyTrainStateUseCase implements ExportLegacyTrainStatePort
       }
 
       const identityKey = `${repository.owner}/${repository.repo}#${pullRequest}@${headOid}`;
-      const firstId = seen.get(identityKey);
-      if (firstId !== undefined) {
-        if (firstId === null || entryId === null) {
-          return { outcome: 'refused', reason: 'malformed-entry', entryId: null };
-        }
-        return { outcome: 'refused', reason: 'duplicate-identity', entryIds: [firstId, entryId] as const };
-      }
-      seen.set(identityKey, entryId);
-
+      const storedName = `${entryRepository.owner}/${entryRepository.repo}`;
+      const underRequestedName = storedName === `${repository.owner}/${repository.repo}`;
       const line = renderLegacyLine(pullRequest, headOid, base);
-      if (state === 'parked') {
-        parkedLines.push(line);
-      } else {
-        queueLines.push(line);
+      const next: ExportedEntry = { entryId, storedName, underRequestedName, state, line };
+      const first = seen.get(identityKey);
+      if (first === undefined) {
+        seen.set(identityKey, next);
+        continue;
+      }
+      if (first.entryId === null || entryId === null) {
+        return { outcome: 'refused', reason: 'malformed-entry', entryId: null };
+      }
+      const kept = keptOfBothNames(first, next);
+      if (kept === null) {
+        return { outcome: 'refused', reason: 'duplicate-identity', entryIds: [first.entryId, entryId] as const };
+      }
+      if (kept === next) {
+        // Deleted first, so the kept entry takes its own place in the list order.
+        seen.delete(identityKey);
+        seen.set(identityKey, next);
       }
     }
 
+    const exported = [...seen.values()];
+    const parkedLines = exported.filter((entry) => entry.state === 'parked').map((entry) => entry.line);
+    const queueLines = exported.filter((entry) => entry.state !== 'parked').map((entry) => entry.line);
     const queueDocument = queueLines.join('\n');
     const parkedDocument = parkedLines.join('\n');
 

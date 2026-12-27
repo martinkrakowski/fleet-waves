@@ -211,6 +211,15 @@ describe('invalidateFrom', () => {
   });
 });
 
+/** Assess a chain that must advance; any other answer fails the test. */
+function advanced(chain: CandidateChain, observedBaseSha: string) {
+  const result = assessChainAgainstBase(chain, observedBaseSha);
+  if (!result.ok || result.value.action !== 'advance') {
+    throw new Error(`expected an advance, got ${JSON.stringify(result)}`);
+  }
+  return result.value;
+}
+
 describe('assessChainAgainstBase', () => {
   it('returns intact for the head base', () => {
     expect(assessChainAgainstBase(goodChain, sha(1))).toEqual({ ok: true, value: { action: 'intact' } });
@@ -219,8 +228,51 @@ describe('assessChainAgainstBase', () => {
   it('returns advance for the head result', () => {
     expect(assessChainAgainstBase(goodChain, sha(2))).toEqual({
       ok: true,
-      value: { action: 'advance', landed: c1, remaining: [c2, c3] },
+      value: { action: 'advance', landed: c1, remaining: [{ ...c2, parentCandidateId: null }, c3] },
     });
+  });
+
+  it('returns a remaining chain that validates against the landed result', () => {
+    const { landed, remaining } = advanced(goodChain, sha(2));
+    expect(remaining.map((record) => record.id)).toEqual(['c2', 'c3']);
+    expect(validateCandidateChain(remaining, landed.resultSha)).toEqual({ ok: true, value: remaining });
+  });
+
+  it('returns a remaining chain that is still refused when its first record names another parent', () => {
+    const stray = { ...c2, parentCandidateId: 'other' };
+    const { landed, remaining } = advanced([c1, stray, c3], sha(2));
+    expect(remaining).toEqual([stray, c3]);
+    expect(validateCandidateChain(remaining, landed.resultSha)).toEqual({
+      ok: false,
+      reason: 'head candidate c2 must have a null parentCandidateId',
+    });
+  });
+
+  it('does not change the input chain on advance', () => {
+    const input = [{ ...c1 }, { ...c2 }, { ...c3 }];
+    const { remaining } = advanced(input, sha(2));
+    expect(remaining[0]).not.toBe(input[1]);
+    expect(input).toEqual([c1, c2, c3]);
+  });
+
+  it('advances a single-record chain to an empty remaining chain', () => {
+    expect(advanced([c1], sha(2))).toEqual({ action: 'advance', landed: c1, remaining: [] });
+  });
+
+  it('passes on a next entry that is not an object as it is', () => {
+    for (const entry of [null, undefined, 42, 'nope']) {
+      const { remaining } = advanced([c1, entry, c3] as unknown as CandidateChain, sha(2));
+      expect(remaining).toStrictEqual([entry, c3]);
+    }
+  });
+
+  it('keeps a hole after the head as a hole on advance', () => {
+    const sparse: CandidateRecord[] = [c1];
+    sparse[2] = c3;
+    const { remaining } = advanced(sparse, sha(2));
+    expect(remaining).toHaveLength(2);
+    expect(0 in remaining).toBe(false);
+    expect(remaining[1]).toBe(c3);
   });
 
   it('returns rebuild for a different base', () => {
