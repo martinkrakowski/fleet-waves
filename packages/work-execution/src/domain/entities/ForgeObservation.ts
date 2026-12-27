@@ -12,7 +12,12 @@
 import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 
 import { CANONICAL_ISO_PATTERN, PLAN_PROJECT_ID_PATTERN } from '../lane-plan-records.js';
-import { isPlanSecretShaped, pullRequestRefError } from '../lane-plan-sidecar.js';
+import {
+  isControlCodePoint,
+  isForbiddenTextCodePoint,
+  isPlanSecretShaped,
+  pullRequestRefError,
+} from '../lane-plan-sidecar.js';
 
 export const FORGE_OBSERVATION_SCHEMA_VERSION = 1 as const;
 export const FORGE_OBSERVATION_OUTCOMES = ['read', 'unavailable'] as const;
@@ -85,6 +90,7 @@ const ENTRY_REQUIRED_KEYS: readonly string[] = [
 export class ForgeObservation {
   private constructor(private readonly record: ForgeObservationRecord) {
     // Invariants are validated in readRecord; the record is deep-frozen on the way in.
+    Object.freeze(this);
   }
 
   /** The only way in for a new record; never throws. */
@@ -191,7 +197,7 @@ function readRecord(input: unknown, isProxy: IsProxy): RecordRead {
   let reason: string | undefined;
   if (Object.hasOwn(fields, 'reason')) {
     const candidate = fields.reason;
-    if (!isPlainText(candidate, FORGE_OBSERVATION_LIMITS.maxReasonLength)) {
+    if (!isPlainText(candidate, FORGE_OBSERVATION_LIMITS.maxReasonLength) || candidate.trim().length === 0) {
       return fail('ForgeObservation reason: must be plain text');
     }
     if (isPlanSecretShaped(candidate)) {
@@ -298,7 +304,7 @@ function readPullRequest(
   });
 }
 
-/** Refuses a secret-shaped, control-character or over-limit ref without echoing it. */
+/** Refuses a ref that is secret-shaped, over the limit or not plain text, without echoing it. */
 function readRef(value: unknown): string | null {
   if (!isPlainText(value, FORGE_OBSERVATION_LIMITS.maxRefLength) || isPlanSecretShaped(value)) {
     return null;
@@ -306,15 +312,19 @@ function readRef(value: unknown): string | null {
   return value;
 }
 
-/** null stays null; a secret-shaped title is withheld; any control character refuses the record. */
+/**
+ * null stays null; a control character or an over-limit title refuses the
+ * record. Other people write titles, so one that is secret-shaped or holds a
+ * separator or direction mark is withheld and the rest of the record is kept.
+ */
 function readTitle(value: unknown): string | null | undefined {
   if (value === null) {
     return null;
   }
-  if (!isPlainText(value, FORGE_OBSERVATION_LIMITS.maxTitleLength)) {
+  if (!isBoundedText(value, FORGE_OBSERVATION_LIMITS.maxTitleLength) || hasCodePoint(value, isControlCodePoint)) {
     return undefined;
   }
-  return isPlanSecretShaped(value) ? WITHHELD_TITLE : value;
+  return isPlanSecretShaped(value) || hasCodePoint(value, isForbiddenTextCodePoint) ? WITHHELD_TITLE : value;
 }
 
 function isOptionalIso(value: unknown): value is string | null {
@@ -332,17 +342,23 @@ function isCanonicalIsoTimestamp(value: unknown): value is string {
   }
 }
 
+function isBoundedText(value: unknown, maxLength: number): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= maxLength;
+}
+
+/** Bounded text without any character the plan text rule forbids. */
 function isPlainText(value: unknown, maxLength: number): value is string {
-  if (typeof value !== 'string' || value.length === 0 || value.length > maxLength) {
-    return false;
-  }
-  for (let index = 0; index < value.length; index += 1) {
-    const codePoint = value.codePointAt(index);
-    if (codePoint !== undefined && (codePoint < 0x20 || (codePoint >= 0x7f && codePoint <= 0x9f))) {
-      return false;
+  return isBoundedText(value, maxLength) && !hasCodePoint(value, isForbiddenTextCodePoint);
+}
+
+function hasCodePoint(text: string, matches: (codePoint: number) => boolean): boolean {
+  for (const character of text) {
+    const codePoint = character.codePointAt(0);
+    if (codePoint !== undefined && matches(codePoint)) {
+      return true;
     }
   }
-  return true;
+  return false;
 }
 
 /** Exact own enumerable string keys on a frozen snapshot; extra keys include polluting ones. */
