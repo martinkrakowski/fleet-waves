@@ -4,7 +4,7 @@ import { types } from 'node:util';
 import { describe, expect, it, vi } from 'vitest';
 
 import { BriefAdmissionStoreAdapter } from '../../../infrastructure/adapters/BriefAdmissionStoreAdapter.adapter.js';
-import type { AdmitBriefRequest } from '../../ports/in/AdmitBriefPort.in-port.js';
+import type { AdmitBriefRequest, ReportWorkOnBaseRequest } from '../../ports/in/AdmitBriefPort.in-port.js';
 import type { BriefAdmissionStorePort } from '../../ports/out/BriefAdmissionStorePort.out-port.js';
 import type { PinnedCommitReadPort } from '../../ports/out/PinnedCommitReadPort.out-port.js';
 import { AdmitBriefUseCase } from '../AdmitBriefUseCase.use-case.js';
@@ -283,5 +283,325 @@ describe('AdmitBriefUseCase test references', () => {
     expect(result).toMatchObject({ outcome: 'unknown', verdict: 'unknown' });
     expect(result).not.toHaveProperty('warnings');
     expect(find).not.toHaveBeenCalled();
+  });
+});
+
+describe('AdmitBriefUseCase work on base', () => {
+  const briefText = [
+    '# AB-1: work on base',
+    'DEPENDS: none',
+    '## Files',
+    '- `src/a.ts`',
+    '## Required Test Titles',
+    '- `alpha behaviour holds`',
+    '- `beta behaviour holds`',
+  ].join('\n');
+  const titled: AdmitBriefRequest = { ...request, dispatch: briefText };
+  const idOnly: AdmitBriefRequest = {
+    ...request,
+    dispatch: '# AB-1: work on base\nDEPENDS: none\n## Files\n- `src/a.ts`\n',
+  };
+
+  function withWorkOnBase(
+    findTestTitles?: PinnedCommitReadPort['findTestTitles'],
+    mergedUnitOrder?: PinnedCommitReadPort['mergedUnitOrder'],
+  ) {
+    const read: PinnedCommitReadPort = {
+      ...commitRead(),
+      ...(findTestTitles === undefined ? {} : { findTestTitles }),
+      ...(mergedUnitOrder === undefined ? {} : { mergedUnitOrder }),
+    };
+    return setup({ commitRead: read });
+  }
+
+  function reportRequest(dispatch: string): ReportWorkOnBaseRequest {
+    return { repositoryPath: '/repo', baseCommit: BASE, dispatch };
+  }
+
+  it('warns when every required test title is on the base, without changing the verdict or the record', async () => {
+    const control = await withWorkOnBase(
+      vi.fn(async () => ({ status: 'read' as const, titles: [] })),
+      vi.fn(async () => ({ status: 'read' as const, order: null })),
+    ).useCase.execute(titled);
+    const findTestTitles = vi.fn(async () => ({
+      status: 'read' as const,
+      titles: ['alpha behaviour holds', 'beta behaviour holds'],
+    }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: null }));
+    const { useCase, store, save } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+    const result = await useCase.execute(titled);
+    expect(findTestTitles).toHaveBeenCalledWith({
+      repositoryPath: '/repo',
+      commit: BASE,
+      titles: ['alpha behaviour holds', 'beta behaviour holds'],
+    });
+    expect(mergedUnitOrder).toHaveBeenCalledWith({ repositoryPath: '/repo', commit: BASE, id: 'AB-1' });
+    expect(result).toEqual({ ...control, warnings: ['work-on-base: all 2 required test titles exist'] });
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(await recordsOf(store)).toEqual([
+      { digest: result.digest, base: BASE, verdict: 'ready', reason: 'admitted' },
+    ]);
+  });
+
+  it('warns when a merged order carries the id of the unit', async () => {
+    const findTestTitles = vi.fn(async () => ({ status: 'read' as const, titles: [] }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' }));
+    const { useCase, store } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+    const result = await useCase.execute(idOnly);
+    expect(result.warnings).toEqual(['work-on-base: merged as 42']);
+    expect(findTestTitles).not.toHaveBeenCalled();
+    expect(mergedUnitOrder).toHaveBeenCalledWith({ repositoryPath: '/repo', commit: BASE, id: 'AB-1' });
+    expect(await recordsOf(store)).toEqual([
+      { digest: result.digest, base: BASE, verdict: 'ready', reason: 'admitted' },
+    ]);
+  });
+
+  it('adds no warning when one required title is missing on the base', async () => {
+    const findTestTitles = vi.fn(async () => ({
+      status: 'read' as const,
+      titles: ['alpha behaviour holds'],
+    }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: null }));
+    const { useCase } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+    const result = await useCase.execute(titled);
+    expect(findTestTitles).toHaveBeenCalledTimes(1);
+    expect(result).not.toHaveProperty('warnings');
+    expect(await useCase.reportWorkOnBase(reportRequest(briefText))).toEqual({
+      outcome: 'reported',
+      findings: [],
+    });
+  });
+
+  it('adds no title warning for a brief without titles', async () => {
+    const findTestTitles = vi.fn(async () => ({
+      status: 'read' as const,
+      titles: ['alpha behaviour holds'],
+    }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: null }));
+    const { useCase } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+    const result = await useCase.execute(idOnly);
+    expect(findTestTitles).not.toHaveBeenCalled();
+    expect(mergedUnitOrder).toHaveBeenCalledTimes(1);
+    expect(result).not.toHaveProperty('warnings');
+    expect(await useCase.reportWorkOnBase(reportRequest(idOnly.dispatch))).toEqual({
+      outcome: 'reported',
+      findings: [],
+    });
+  });
+
+  it('says by name when the base could not be read', async () => {
+    const unreadableTitles = withWorkOnBase(
+      vi.fn(async () => ({ status: 'unreadable' as const })),
+      vi.fn(async () => ({ status: 'read' as const, order: null })),
+    );
+    expect((await unreadableTitles.useCase.execute(titled)).warnings).toEqual(['work-on-base-check-unreadable']);
+    expect(await unreadableTitles.useCase.reportWorkOnBase(reportRequest(briefText))).toEqual({
+      outcome: 'unknown',
+      reason: 'work-on-base-check-unreadable',
+    });
+    const unreadableOrder = withWorkOnBase(
+      vi.fn(async () => ({ status: 'read' as const, titles: [] })),
+      vi.fn(async () => ({ status: 'unreadable' as const })),
+    );
+    expect((await unreadableOrder.useCase.execute(idOnly)).warnings).toEqual(['work-on-base-check-unreadable']);
+    const throwingTitles = withWorkOnBase(
+      vi.fn(async () => {
+        throw new Error('git failed');
+      }),
+      vi.fn(async () => ({ status: 'read' as const, order: null })),
+    );
+    expect((await throwingTitles.useCase.execute(titled)).warnings).toEqual(['work-on-base-check-unreadable']);
+    const missing = withWorkOnBase();
+    expect((await missing.useCase.execute(titled)).warnings).toEqual(['work-on-base-check-unreadable']);
+    const malformed = withWorkOnBase(
+      vi.fn(async () => ({ status: 'read' as const, titles: [] })),
+      vi.fn(async () => ({ status: 'read' as const, order: null })),
+    ).useCase;
+    const badTitles = '# AB-1: bad\n## Required Test Titles\n- plain title without backticks\n';
+    expect((await malformed.execute({ ...request, dispatch: badTitles })).warnings).toEqual([
+      'work-on-base-check-unreadable',
+    ]);
+  });
+
+  it('reports the same findings for a brief text alone and writes no record', async () => {
+    const findTestTitles = vi.fn(async () => ({
+      status: 'read' as const,
+      titles: ['alpha behaviour holds', 'beta behaviour holds'],
+    }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' }));
+    const { useCase, store, save } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+    const find = vi.spyOn(store, 'find');
+    const report = await useCase.reportWorkOnBase(reportRequest(briefText));
+    expect(report).toEqual({
+      outcome: 'reported',
+      findings: [
+        'work-on-base: all 2 required test titles exist',
+        'work-on-base: merged as 42',
+      ],
+    });
+    expect(find).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    expect(await recordsOf(store)).toEqual([]);
+    const admitted = await useCase.execute(titled);
+    if (report.outcome !== 'reported') {
+      throw new Error('expected reported findings');
+    }
+    expect(admitted.warnings).toEqual(report.findings);
+  });
+
+  it('does not run the check when the pinned commit answers for no path', async () => {
+    const findTestTitles = vi.fn(async () => ({ status: 'read' as const, titles: ['alpha behaviour holds'] }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' }));
+    const { useCase } = setup({
+      commitRead: {
+        ...commitRead(),
+        readText: async () => ({ status: 'unreadable' }),
+        readKind: async () => 'unreadable',
+        findTestTitles,
+        mergedUnitOrder,
+      },
+    });
+    const result = await useCase.execute(titled);
+    expect(result).toMatchObject({ outcome: 'unknown', verdict: 'unknown' });
+    expect(result).not.toHaveProperty('warnings');
+    expect(findTestTitles).not.toHaveBeenCalled();
+    expect(mergedUnitOrder).not.toHaveBeenCalled();
+  });
+
+  it('refuses a malformed request without a read', async () => {
+    const findTestTitles = vi.fn(async () => ({
+      status: 'read' as const,
+      titles: ['alpha behaviour holds', 'beta behaviour holds'],
+    }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' }));
+    const { useCase, store, save, read } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+    const find = vi.spyOn(store, 'find');
+    const reserved = (key: string): unknown =>
+      JSON.parse(`{"${key}":1,"repositoryPath":"/repo","baseCommit":"${BASE}","dispatch":"text"}`);
+    const malformed: unknown[] = [
+      null,
+      undefined,
+      '{not json',
+      'plain text',
+      [],
+      { repositoryPath: '/repo', baseCommit: BASE },
+      { repositoryPath: '/repo', baseCommit: BASE, dispatch: null },
+      { repositoryPath: '/repo', baseCommit: BASE, dispatch: 7 },
+      { repositoryPath: '/repo', baseCommit: 'abc', dispatch: 'text' },
+      { repositoryPath: '/repo', baseCommit: BASE, dispatch: [] },
+      { repositoryPath: '/repo', baseCommit: BASE, dispatch: { length: 1 } },
+      { repositoryPath: '/repo', baseCommit: BASE, dispatch: 'text', extra: 'x' },
+      reserved('__proto__'),
+      reserved('constructor'),
+      reserved('prototype'),
+    ];
+    for (const input of malformed) {
+      expect(await useCase.reportWorkOnBase(input as ReportWorkOnBaseRequest)).toEqual({
+        outcome: 'unknown',
+        reason: 'invalid-input',
+      });
+    }
+    expect(findTestTitles).not.toHaveBeenCalled();
+    expect(mergedUnitOrder).not.toHaveBeenCalled();
+    expect(read.readText).not.toHaveBeenCalled();
+    expect(read.readKind).not.toHaveBeenCalled();
+    expect(read.commitMentionsToken).not.toHaveBeenCalled();
+    expect(find).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('returns invalid-input for a brief text that does not parse or has a missing field, null or wrong type', async () => {
+    const findTestTitles = vi.fn(async () => ({
+      status: 'read' as const,
+      titles: ['alpha behaviour holds', 'beta behaviour holds'],
+    }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' }));
+    const { useCase } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+    const malformed: unknown[] = [
+      '{not json',
+      { repositoryPath: '/repo', baseCommit: BASE },
+      { repositoryPath: '/repo', baseCommit: null, dispatch: 'text' },
+      { repositoryPath: 7, baseCommit: BASE, dispatch: 'text' },
+      { repositoryPath: '/repo', baseCommit: BASE, dispatch: null },
+      { repositoryPath: '/repo', baseCommit: BASE, dispatch: 7 },
+    ];
+    for (const input of malformed) {
+      expect(await useCase.reportWorkOnBase(input as ReportWorkOnBaseRequest)).toEqual({
+        outcome: 'unknown',
+        reason: 'invalid-input',
+      });
+    }
+    expect(findTestTitles).not.toHaveBeenCalled();
+    expect(mergedUnitOrder).not.toHaveBeenCalled();
+  });
+
+  it('returns invalid-input for an unknown key or a reserved key', async () => {
+    const findTestTitles = vi.fn(async () => ({
+      status: 'read' as const,
+      titles: ['alpha behaviour holds', 'beta behaviour holds'],
+    }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' }));
+    const { useCase } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+    const reserved = (key: string): unknown =>
+      JSON.parse(`{"${key}":1,"repositoryPath":"/repo","baseCommit":"${BASE}","dispatch":"text"}`);
+    const malformed: unknown[] = [
+      { repositoryPath: '/repo', baseCommit: BASE, dispatch: 'text', extra: 'x' },
+      reserved('__proto__'),
+      reserved('constructor'),
+      reserved('prototype'),
+    ];
+    for (const input of malformed) {
+      expect(await useCase.reportWorkOnBase(input as ReportWorkOnBaseRequest)).toEqual({
+        outcome: 'unknown',
+        reason: 'invalid-input',
+      });
+    }
+    expect(findTestTitles).not.toHaveBeenCalled();
+    expect(mergedUnitOrder).not.toHaveBeenCalled();
+  });
+
+  it('returns invalid-input for a brief given as an array or an array-like object', async () => {
+    const findTestTitles = vi.fn(async () => ({
+      status: 'read' as const,
+      titles: ['alpha behaviour holds', 'beta behaviour holds'],
+    }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' }));
+    const { useCase } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+    const malformed: unknown[] = [
+      [briefText],
+      { repositoryPath: '/repo', baseCommit: BASE, dispatch: [briefText] },
+      { repositoryPath: '/repo', baseCommit: BASE, dispatch: { length: 1, 0: briefText } },
+    ];
+    for (const input of malformed) {
+      expect(await useCase.reportWorkOnBase(input as ReportWorkOnBaseRequest)).toEqual({
+        outcome: 'unknown',
+        reason: 'invalid-input',
+      });
+    }
+    expect(findTestTitles).not.toHaveBeenCalled();
+    expect(mergedUnitOrder).not.toHaveBeenCalled();
+  });
+
+  it('refuses an over-long brief from its length as too-long before reading it', async () => {
+    const findTestTitles = vi.fn(async () => ({
+      status: 'read' as const,
+      titles: ['alpha behaviour holds', 'beta behaviour holds'],
+    }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' }));
+    const { useCase } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+    const long = `${briefText}\n${'x'.repeat(65_536)}`;
+    expect(long.length).toBeGreaterThan(65_536);
+    expect(await useCase.reportWorkOnBase(reportRequest(long))).toEqual({
+      outcome: 'unknown',
+      reason: 'too-long',
+    });
+    expect(findTestTitles).not.toHaveBeenCalled();
+    expect(mergedUnitOrder).not.toHaveBeenCalled();
+    const exact = `# AB-1: x\n${''}`.padEnd(65_536, 'y');
+    expect(exact).toHaveLength(65_536);
+    expect(await useCase.reportWorkOnBase(reportRequest(exact))).toEqual({
+      outcome: 'reported',
+      findings: ['work-on-base: merged as 42'],
+    });
   });
 });

@@ -13,7 +13,12 @@ import type { AdmissionVerdict, BriefAdmissionDecision, BriefAdmissionRecord } f
 import { checkBriefDepends } from '../../domain/brief-depends-check.js';
 import type { BriefDependsCheckAnswer } from '../../domain/brief-depends-check.js';
 import { compareBriefIntent } from '../../domain/brief-intent.js';
-import { changedModulesOf, unlistedTestWarnings } from '../../domain/brief-test-references.js';
+import {
+  changedModulesOf,
+  requiredTestTitlesOf,
+  unlistedTestWarnings,
+  unitIdOf,
+} from '../../domain/brief-test-references.js';
 import { briefOwnedPaths, briefTreePaths, checkBriefTree } from '../../domain/brief-tree-check.js';
 import type { BriefTreeEntry } from '../../domain/brief-tree-check.js';
 import type {
@@ -21,6 +26,8 @@ import type {
   AdmitBriefReason,
   AdmitBriefRequest,
   AdmitBriefResult,
+  ReportWorkOnBaseRequest,
+  ReportWorkOnBaseResult,
 } from '../ports/in/AdmitBriefPort.in-port.js';
 import type { JudgeDoneEvidencePort } from '../ports/in/JudgeDoneEvidencePort.in-port.js';
 import type { BriefAdmissionStorePort } from '../ports/out/BriefAdmissionStorePort.out-port.js';
@@ -45,8 +52,16 @@ const REQUEST_LIMITS: PlainDataLimits = Object.freeze({
   maxNodes: 2048,
   maxStringLength: 4 * 1024 * 1024,
 });
+const REPORT_LIMITS: PlainDataLimits = Object.freeze({
+  maxDepth: 2,
+  maxKeys: 3,
+  maxArrayLength: 1024,
+  maxNodes: 2048,
+  maxStringLength: 4 * 1024 * 1024,
+});
 const REQUIRED_KEYS = ['workOrderId', 'repositoryPath', 'baseCommit', 'dispatch', 'notes', 'batchIds'] as const;
 const KEYS: readonly string[] = [...REQUIRED_KEYS, 'candidateNotes'];
+const REPORT_KEYS = ['repositoryPath', 'baseCommit', 'dispatch'] as const;
 const BASE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 /** A NUL separates the digest fields, and a lone surrogate encodes like any other. */
 const AMBIGUOUS = /[\0\p{Cs}]/u;
@@ -59,6 +74,12 @@ function unknown(reason: AdmitBriefReason): AdmitBriefResult {
 
 const INVALID = unknown('invalid-input');
 const TOO_LONG: AdmitBriefResult = Object.freeze({ outcome: 'blocked', verdict: 'format', reason: 'too-long' });
+const REPORT_INVALID: ReportWorkOnBaseResult = Object.freeze({ outcome: 'unknown', reason: 'invalid-input' });
+const REPORT_TOO_LONG: ReportWorkOnBaseResult = Object.freeze({ outcome: 'unknown', reason: 'too-long' });
+const REPORT_UNREADABLE: ReportWorkOnBaseResult = Object.freeze({
+  outcome: 'unknown',
+  reason: 'work-on-base-check-unreadable',
+});
 
 function outcomeOf(verdict: AdmissionVerdict): AdmitBriefResult['outcome'] {
   if (verdict === 'ready' || verdict === 'unknown') {
@@ -108,6 +129,24 @@ function isRequest(value: unknown): value is AdmitBriefRequest {
   );
 }
 
+function hasExactReportKeys(record: object): boolean {
+  return Object.keys(record).every((key) => (REPORT_KEYS as readonly string[]).includes(key))
+    && REPORT_KEYS.every((key) => Object.hasOwn(record, key));
+}
+
+function isReportRequest(value: unknown): value is ReportWorkOnBaseRequest {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || !hasExactReportKeys(value)) {
+    return false;
+  }
+  const request = value as Readonly<Record<string, unknown>>;
+  return (
+    isId(request.repositoryPath) &&
+    typeof request.baseCommit === 'string' &&
+    BASE.test(request.baseCommit) &&
+    isText(request.dispatch)
+  );
+}
+
 function canonicalText(request: AdmitBriefRequest): string {
   const { workOrderId, dispatch, notes, candidateNotes = '', batchIds } = request;
   return [workOrderId, dispatch, notes, candidateNotes, [...batchIds].sort().join(',')].join('\0');
@@ -151,10 +190,102 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       const seen = { commitUnreadable: false };
       const result = await this.admit(request, seen);
       const warnings = seen.commitUnreadable ? [] : await this.testWarnings(request);
-      return warnings.length === 0 ? result : Object.freeze({ ...result, warnings: Object.freeze([...warnings]) });
+      const baseWarnings = seen.commitUnreadable ? [] : await this.workOnBaseWarnings(request);
+      const all = [...warnings, ...baseWarnings];
+      return all.length === 0 ? result : Object.freeze({ ...result, warnings: Object.freeze([...all]) });
     } catch {
       return unknown('store-unreadable');
     }
+  }
+
+  async reportWorkOnBase(input: ReportWorkOnBaseRequest): Promise<ReportWorkOnBaseResult> {
+    const snapshot = snapshotPlainData(input, this.deps.isProxy, REPORT_LIMITS);
+    if (!snapshot.ok || !isReportRequest(snapshot.value)) {
+      return REPORT_INVALID;
+    }
+    const request = snapshot.value;
+    if (request.dispatch.length > MAX_BRIEF_LENGTH) {
+      return REPORT_TOO_LONG;
+    }
+    const findings = await this.workOnBaseFindings(request);
+    if (findings === null) {
+      return REPORT_UNREADABLE;
+    }
+    return Object.freeze({ outcome: 'reported', findings: Object.freeze([...findings]) });
+  }
+
+  /** Never throws, reads no store; null when a check that was asked for could not be read. */
+  private async workOnBaseFindings(request: ReportWorkOnBaseRequest): Promise<readonly string[] | null> {
+    const { repositoryPath, baseCommit, dispatch } = request;
+    try {
+      const titles = requiredTestTitlesOf(dispatch);
+      if (titles === null) {
+        return null;
+      }
+      const findings: string[] = [];
+      if (titles.length > 0) {
+        const found = await this.titleFindings(repositoryPath, baseCommit, titles);
+        if (found === null) {
+          return null;
+        }
+        findings.push(...found);
+      }
+      const id = unitIdOf(dispatch);
+      if (id !== null) {
+        const merged = await this.mergedFinding(repositoryPath, baseCommit, id);
+        if (merged === null) {
+          return null;
+        }
+        findings.push(...merged);
+      }
+      return findings;
+    } catch {
+      return null;
+    }
+  }
+
+  private async titleFindings(
+    repositoryPath: string,
+    baseCommit: string,
+    titles: readonly string[],
+  ): Promise<readonly string[] | null> {
+    const read = this.deps.commitRead.findTestTitles;
+    if (read === undefined) {
+      return null;
+    }
+    const answer = await read({ repositoryPath, commit: baseCommit, titles });
+    if (typeof answer !== 'object' || answer === null || answer.status !== 'read' || !Array.isArray(answer.titles)) {
+      return null;
+    }
+    const all = titles.every((title) => answer.titles.includes(title));
+    return all ? [`work-on-base: all ${titles.length} required test titles exist`] : [];
+  }
+
+  private async mergedFinding(
+    repositoryPath: string,
+    baseCommit: string,
+    id: string,
+  ): Promise<readonly string[] | null> {
+    const read = this.deps.commitRead.mergedUnitOrder;
+    if (read === undefined) {
+      return null;
+    }
+    const answer = await read({ repositoryPath, commit: baseCommit, id });
+    if (typeof answer !== 'object' || answer === null || answer.status !== 'read') {
+      return null;
+    }
+    if (answer.order === null) {
+      return [];
+    }
+    if (typeof answer.order !== 'string') {
+      return null;
+    }
+    return [`work-on-base: merged as ${answer.order}`];
+  }
+
+  private async workOnBaseWarnings(request: AdmitBriefRequest): Promise<readonly string[]> {
+    const findings = await this.workOnBaseFindings(request);
+    return findings === null ? ['work-on-base-check-unreadable'] : findings;
   }
 
   /** Existing tests of the owned modules that the brief does not own. Never throws, never changes the verdict. */
