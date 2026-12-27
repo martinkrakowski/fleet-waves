@@ -837,8 +837,9 @@ describe('VerifyBriefUseCase', () => {
       expect(result, name).toEqual(unreadable);
     }
     const missing = await verifyReviewedWith((digest) => {
-      const { findings: _findings, ...rest } = receiptFor(digest, 'passed') as Record<string, unknown>;
-      return rest;
+      const receipt = { ...(receiptFor(digest, 'passed') as Record<string, unknown>) };
+      delete receipt.findings;
+      return receipt;
     });
     expect(missing, 'no findings at all').toEqual(unreadable);
     // The same receipt with one readable finding verifies, so the findings alone decided above.
