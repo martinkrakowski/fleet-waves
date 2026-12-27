@@ -50,7 +50,8 @@ function hasNonDefaultOrchestratorTick(policy: ResolvedConductorPolicy): boolean
 
 /**
  * The canonical JSON the revision hashes: `enabled`, `stopGraceMinutes`, `premergeMode` (only
- * when `'auto-attest'`, so `'human-gate'` and absent hash identically), then `reaper` with
+ * when `'auto-attest'`, so `'human-gate'` and absent hash identically), `autoStart` (only when it
+ * is on, with `enabled`, `maxPerPass` and `staleAfterDays`), then `reaper` with
  * `enabled`, `intervalMinutes`, `graceMinutes`, `staleStopMinutes`, `repairs` (every kind, in
  * CONDUCTOR_REAPER_REPAIR_KINDS order; `park-release` only when it is on), `worktrees` (`retentionHours`, `maxRemovalsPerPass`,
  * `passBudgetSeconds`) and `disk` (`minFreePercent`, `clearFreePercent`), no whitespace. Pass a
@@ -96,6 +97,16 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     ...(policy.detachedReviews ? { detachedReviews: true } : {}),
     // C2: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.workOrders.approvedTtlMinutes === 120 ? {} : { workOrders: { approvedTtlMinutes: policy.workOrders.approvedTtlMinutes } }),
+    // Hashed only when it is on, so existing installations keep their revision.
+    ...(policy.autoStart.enabled
+      ? {
+          autoStart: {
+            enabled: policy.autoStart.enabled,
+            maxPerPass: policy.autoStart.maxPerPass,
+            staleAfterDays: policy.autoStart.staleAfterDays,
+          },
+        }
+      : {}),
     // Hashed only when it differs from the default, so existing installations keep their revision.
     ...(hasNonDefaultOrchestratorTick(policy) ? { orchestratorTick: canonicalOrchestratorTick(policy) } : {}),
     reaper: {

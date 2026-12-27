@@ -116,9 +116,14 @@ function snapshot(dir: string): unknown {
 }
 
 /** Rolls back, expects the reason, and expects the file and the store row to be untouched. */
-async function expectRefusal(dir: string, reason: string, nowIso: string = LATER): Promise<void> {
+async function expectRefusal(
+  dir: string,
+  reason: string,
+  nowIso: string = LATER,
+  options: Partial<RollbackAttemptStoreOptions> = {},
+): Promise<void> {
   const before = snapshot(dir);
-  expect(await rollbackAttemptStoreToFile(dir, { nowIso })).toEqual({ ok: false, reason });
+  expect(await rollbackAttemptStoreToFile(dir, { nowIso, ...options })).toEqual({ ok: false, reason });
   expect(snapshot(dir)).toEqual(before);
 }
 
@@ -169,6 +174,65 @@ describe('rollbackAttemptStoreToFile', () => {
       return lease;
     });
     await expectRefusal(dir, 'driver-live');
+  });
+
+  it('refuses rollback at a malformed time, whether the lease is absent, lapsed or held by the named holder', async () => {
+    const dir = await switchedDir();
+    const named = { heldByHolderId: 'release-rollback' };
+    await expectRefusal(dir, 'driver-live', 'not a time');
+    await expectRefusal(dir, 'driver-live', 'not a time', named);
+    for (const leaseUntilIso of ['2026-01-15T00:00:00.000Z', '2026-03-01T00:00:00.000Z']) {
+      writeLease(dir, leaseUntilIso, { holderId: 'release-rollback' });
+      await expectRefusal(dir, 'driver-live', 'not a time', named);
+    }
+  });
+
+  it('rollback accepts a live lease held by the named holder', async () => {
+    const dir = await switchedDir();
+    const { generation } = storeRow(dir);
+    writeLease(dir, '2026-03-01T00:00:00.000Z', { holderId: 'release-rollback' });
+    const lease = readFileSync(leaseFile(dir));
+
+    expect(await rollbackAttemptStoreToFile(dir, { nowIso: LATER, heldByHolderId: 'release-rollback' })).toEqual({
+      ok: true,
+      records: 2,
+    });
+    expect(storeRow(dir)).toEqual({ mode: 'shadow', generation, changed_at: LATER });
+    expect(fileIds(dir)).toEqual(['a-1', 'a-2']);
+    expect(readFileSync(leaseFile(dir))).toEqual(lease);
+  });
+
+  it('rollback still refuses a lease held by someone else', async () => {
+    const dir = await switchedDir();
+    const live = '2026-03-01T00:00:00.000Z';
+    writeLease(dir, live, { holderId: 'release-rollback' });
+    // Only the exact holder id counts: no prefix, longer id, other case or empty name.
+    for (const heldByHolderId of ['someone-else', 'release', 'release-rollback-2', 'Release-Rollback', '']) {
+      await expectRefusal(dir, 'driver-live', LATER, { heldByHolderId });
+    }
+
+    // Someone else who takes the lease after the first look is seen again under the lock.
+    const read = ConductorDriverLeaseAdapter.prototype.read;
+    vi.spyOn(ConductorDriverLeaseAdapter.prototype, 'read').mockImplementationOnce(async function (
+      this: ConductorDriverLeaseAdapter,
+    ) {
+      const lease = await read.call(this);
+      writeLease(dir, live, { holderId: 'someone-else', fence: 2 });
+      return lease;
+    });
+    await expectRefusal(dir, 'driver-live', LATER, { heldByHolderId: 'release-rollback' });
+  });
+
+  it('rollback refuses an unreadable lease even for a named holder', async () => {
+    const dir = await switchedDir();
+    const named = { heldByHolderId: 'release-rollback' };
+    for (const text of ['{', '[null]', '{"0":1,"length":1}']) {
+      writeFileSync(leaseFile(dir), text);
+      await expectRefusal(dir, 'lease-unreadable', LATER, named);
+    }
+    // A lease that names the holder but does not decode is unreadable, not held.
+    writeLease(dir, '2026-03-01T00:00:00.000Z', { holderId: 'release-rollback', extra: true });
+    await expectRefusal(dir, 'lease-unreadable', LATER, named);
   });
 
   it('refuses rollback when marker generation differs or store is not switched', async () => {
