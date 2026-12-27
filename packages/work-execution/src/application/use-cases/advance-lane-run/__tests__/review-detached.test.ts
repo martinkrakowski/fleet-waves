@@ -457,11 +457,53 @@ describe('detached reviews', () => {
       expect(harness.statusReads).toEqual([]);
     });
 
-    it('leaves a reconciled out-of-path failure as it is when detached reviews are off', async () => {
-      const harness = await harnessOf({ detached: false });
-      await harness.intent(keyOf('brief-check'), 'review-1');
-      harness.fakes.receipts = [receiptAnswer('brief-check', 'failed', [finding('src/other.ts')])];
-      expect(await harness.advance()).toMatchObject({ reasonCode: 'review-failed' });
+    it('resolves a reconciled inline review as the live path does', async () => {
+      // Out-of-path cases and the two over-cap cases, with detached reviews off
+      // so the reconcile reads a stored receipt as a crash restart does.
+      const parityCases = cases.filter(([, , , , , , detail]) =>
+        detail === 'out-of-scope-findings' || detail === 'prior-findings-over-cap',
+      );
+      expect(parityCases).toHaveLength(5);
+      for (const [, step, options, verdict, findings, reasonCode, detail] of parityCases) {
+        const inline = await harnessOf({ ...options, detached: false });
+        inline.fakes.review = async (request) => ({
+          outcome: 'receipt',
+          receipt: (await receiptAnswer(step, verdict, findings)(request)).receipt,
+        });
+        await inline.advance(NOW);
+        const key = (await inline.entries()).filter((entry) => entry.kind === 'intent').at(-1)!.key!;
+        const liveResult = await resultOf(inline, key);
+        expect(liveResult).toEqual({ outcome: 'completed', reasonCode, detail });
+        if (detail === 'out-of-scope-findings') {
+          expect(inline.outOfScope.length).toBeGreaterThan(0);
+        }
+
+        const harness = await harnessOf({ ...options, detached: false });
+        await harness.intent(key, 'review-1');
+        harness.fakes.receipts = [receiptAnswer(step, verdict, findings)];
+        const reconciled = await harness.advance();
+        expect(reconciled).toMatchObject({ outcome: 'acted', result: 'reconciled', reasonCode });
+        expect(await resultOf(harness, key)).toEqual(liveResult);
+        expect(harness.outOfScope).toEqual(inline.outOfScope);
+      }
+    });
+
+    it('keeps a reconciled strict pass unknown when the cap is not the reason', async () => {
+      const harness = await startedHarness({ priorFindings: 1 });
+      harness.deps.reviewRequest!.findLatestReceiptOfKind = async () => ({ outcome: 'unavailable', reason: 'unreadable' });
+      harness.fakes.receipts = [receiptAnswer('code-review', 'passed')];
+      expect(await harness.advance()).toMatchObject({
+        outcome: 'acted',
+        result: 'reconciled',
+        reasonCode: 'review-unknown',
+        detail: 'prior-receipt-unreadable',
+      });
+      const key = (await harness.entries()).filter((entry) => entry.kind === 'intent').at(-1)!.key!;
+      expect(await resultOf(harness, key)).toEqual({
+        outcome: 'completed',
+        reasonCode: 'review-unknown',
+        detail: 'prior-receipt-unreadable',
+      });
       expect(harness.outOfScope).toEqual([]);
     });
   });

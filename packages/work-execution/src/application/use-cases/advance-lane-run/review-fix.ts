@@ -1179,7 +1179,6 @@ export async function performReview(
       : { kind: 'none' };
   // Under `strict` the receipt's own verdict stands: no out-of-path disposition may
   // turn a failure into a pass. The out-of-path disposition runs only under `none` and `full`.
-  const strictReason = scopeDecision.kind === 'strict' ? scopeDecision.reason : null;
   const reReview: ReReviewScope | undefined = scopeDecision.kind === 'scoped' ? scopeDecision : undefined;
   const reviewRequest: ReviewRequest = {
     requestId,
@@ -1246,22 +1245,14 @@ export async function performReview(
     return finishReviewCleared(reviewDecision, 'completed', 'review-unknown', REVIEW_CITATION_INVALID_DETAIL);
   }
   const citationStands = citationDecision.stands;
-  const resolved =
-    outcome.outcome === 'receipt' &&
-    reReview !== undefined &&
-    (mapped.reasonCode === 'review-failed' || mapped.reasonCode === 'review-passed')
-      ? await reReviewDispositionOf(ctx, latest, head, outcome.receipt, mapped, reReview)
-      : outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed' &&
-          (scopeDecision.kind === 'none' || scopeDecision.kind === 'full')
-        ? await unscopedDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped, scopeDecision)
-        : mapped;
-  // An unscoped (strict) verdict because the prior findings exceeded the cap says so.
+  let resolved = mapped;
+  if (outcome.outcome === 'receipt') {
+    resolved = await receiptDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped, scopeDecision, true);
+  }
   const detail =
-    strictReason !== null && resolved.detail === null
-      ? strictReason
-      : citationStands && resolved.reasonCode === 'review-failed' && resolved.detail === null
-        ? REVIEW_CITATION_STANDS_DETAIL
-        : resolved.detail;
+    citationStands && resolved.reasonCode === 'review-failed' && resolved.detail === null
+      ? REVIEW_CITATION_STANDS_DETAIL
+      : resolved.detail;
   return finishReviewCleared(reviewDecision, resolved.result, resolved.reasonCode, detail);
 }
 
@@ -1684,12 +1675,15 @@ export async function startReviewsInFlight(
 type MappedReceipt = Awaited<ReturnType<typeof reviewScopeDispositionOf>>;
 
 /**
- * The scope disposition of a reconciled receipt. A detached review ends only here, so it gets what
- * `performReview` gives an inline one: the out-of-path disposition of an unscoped failure, and a pass that
- * stands when the prior findings exceed the cap (a fixed fact of the earlier heads, so the review was asked
- * without a scope). Any other strict reason may be new since the request, so its pass is no pass.
+ * The journal result of one receipt, shared by `performReview` and
+ * `reconcileReview`. Only an outcome with a receipt reaches this function; a
+ * live `no-receipt` or `refused` keeps its own mapping. `passMayStand` is always
+ * true live, and true on reconcile only for `prior-findings-over-cap` (a fixed
+ * fact of earlier heads, so the review was asked without a scope); any other
+ * strict reason may be new since the request, so its pass is no pass. Out-of-path
+ * dispositions run under `none` and `full` whether or not detached reviews are on.
  */
-async function reconciledDispositionOf(
+async function receiptDispositionOf(
   ctx: AdvanceStepContext,
   gathered: GatheredLaneRunFacts,
   latest: AttemptRecord,
@@ -1697,21 +1691,19 @@ async function reconciledDispositionOf(
   receipt: { readonly findings: readonly ReviewRequestFinding[] },
   mapped: MappedReceipt,
   scope: ReReviewDecision,
-  detached: boolean,
+  passMayStand: boolean,
 ): Promise<MappedReceipt> {
-  const failed = mapped.reasonCode === 'review-failed';
-  const passed = mapped.reasonCode === 'review-passed';
   if (scope.kind === 'scoped') {
-    return failed || passed ? reReviewDispositionOf(ctx, latest, head, receipt, mapped, scope) : mapped;
+    return mapped.reasonCode === 'review-failed' || mapped.reasonCode === 'review-passed'
+      ? reReviewDispositionOf(ctx, latest, head, receipt, mapped, scope)
+      : mapped;
   }
   if (scope.kind === 'none' || scope.kind === 'full') {
-    // After a fix round an inline review gets its disposition here too, as a scoped re-review does.
-    return failed && (detached || scope.kind === 'full')
+    return mapped.reasonCode === 'review-failed'
       ? unscopedDispositionOf(ctx, gathered, latest, head, receipt, mapped, scope)
       : mapped;
   }
-  const passStands = detached && scope.reason === 'prior-findings-over-cap';
-  if (passed && !passStands) {
+  if (mapped.reasonCode === 'review-passed' && !passMayStand) {
     return { result: 'completed', reasonCode: 'review-unknown', detail: scope.reason };
   }
   return mapped.detail === null ? { ...mapped, detail: scope.reason } : mapped;
@@ -1930,7 +1922,16 @@ export async function reconcileReview(
         decision.step === 'code-review'
           ? await reReviewContextOf(ctx, record.runId, gathered, latest, headCommit, parsed.round)
           : { kind: 'none' };
-      resolved = await reconciledDispositionOf(ctx, gathered, latest, headCommit, found.receipt, mappedReceipt, scope, reviewJobs !== null);
+      resolved = await receiptDispositionOf(
+        ctx,
+        gathered,
+        latest,
+        headCommit,
+        found.receipt,
+        mappedReceipt,
+        scope,
+        scope.kind === 'strict' && scope.reason === 'prior-findings-over-cap',
+      );
     }
     if (citationDecision.stands && resolved.reasonCode === 'review-failed' && resolved.detail === null) {
       resolved = { ...resolved, detail: REVIEW_CITATION_STANDS_DETAIL };
