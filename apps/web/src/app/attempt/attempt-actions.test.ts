@@ -278,14 +278,16 @@ describe("parseActionResponse", () => {
   });
 
   it("reads BUSY 409 as a refusal and 429 as an error, both naming the busy reason", () => {
-    const conflict = parseActionResponse("reconcile", 409, {
-      code: "BUSY",
-      result: { reason: "a reconcile of attempt-1 is already running" },
-    });
-    expect(conflict).toEqual({
-      status: "refused",
-      reason: "Busy: a reconcile of attempt-1 is already running",
-    });
+    for (const op of ["reconcile", "stop", "collect"] as const) {
+      const conflict = parseActionResponse(op, 409, {
+        code: "BUSY",
+        result: { reason: "a reconcile of attempt-1 is already running" },
+      });
+      expect(conflict).toEqual({
+        status: "refused",
+        reason: "Busy: a reconcile of attempt-1 is already running",
+      });
+    }
     const throttled = parseActionResponse("stop", 429, {
       code: "BUSY",
       result: { reason: "attempt capacity is busy; retry shortly" },

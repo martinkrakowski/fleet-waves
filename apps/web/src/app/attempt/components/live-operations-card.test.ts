@@ -164,6 +164,7 @@ describe("the buttons while a write waits", () => {
     expect(text(dialog("stop"))).toContain("Collect artifacts is still waiting for its answer:");
     expect(text(dialog("reconcile"))).not.toContain("still waiting");
     await answer("collect", 200, { code: "OK", result: { outcome: "collected" } });
+    expect(dialog("stop").props).toMatchObject({ open: true, confirmDisabled: false });
     expect(text(dialog("stop"))).not.toContain("still waiting");
   });
 
@@ -181,29 +182,43 @@ describe("the buttons while a write waits", () => {
 describe("two answers", () => {
   const BUSY = { code: "BUSY", result: { reason: "another action on it is already running" } };
   const refused = { title: "Stop refused", detail: "Busy: another action on it is already running" };
-  const ended = { code: "OK", result: { outcome: "ended" } };
+  const done = [
+    ["reconcile", { outcome: "ended" }, "Reconcile: the API answered 'ended'"],
+    ["collect", { outcome: "collected" }, "Collect artifacts: the API answered 'collected'"],
+    [
+      "acceptance",
+      { outcome: "accepted", candidateHeadSha: "a".repeat(40), receiptId: "r1" },
+      "Request acceptance: the API answered 'accepted'",
+    ],
+  ] as const;
 
-  it("shows a stop that the server refused beside the later answer of the action", async () => {
-    press("reconcile");
+  it("shows a collect that the server refused as busy as refused", async () => {
+    press("collect");
+    await answer("collect", 409, BUSY);
+    expect(results()).toMatchObject([{ ...refused, title: "Collect artifacts refused" }]);
+  });
+
+  it.each(done)("shows a refused stop beside the later answer of %s", async (write, result, title) => {
+    press(write);
     press("stop");
     await answer("stop", 409, BUSY);
     expect(results()).toMatchObject([refused]);
-    expect(button("reconcile").props["aria-disabled"]).toBe("true");
-    await answer("reconcile", 200, ended);
-    expect(results()).toMatchObject([{ title: expect.stringContaining("Reconcile: the API answered 'ended'") }, refused]);
-    expect(button("reconcile").props["aria-disabled"]).toBeUndefined();
+    expect(button(write).props["aria-disabled"]).toBe("true");
+    await answer(write, 200, { code: "OK", result });
+    expect(results()).toMatchObject([{ title: expect.stringContaining(title) }, refused]);
+    expect(button(write).props["aria-disabled"]).toBeUndefined();
   });
 
-  it("keeps the stop waiting when the action is answered first", async () => {
-    press("reconcile");
+  it.each(done)("keeps the stop waiting when %s is answered first", async (write, result, title) => {
+    press(write);
     press("stop");
-    await answer("reconcile", 200, ended);
+    await vi.waitFor(() => expect(answers.has(write)).toBe(true));
+    await answer(write, 200, { code: "OK", result });
     expect(results()).toHaveLength(1);
-    expect(button("stop").props["aria-disabled"]).toBe("true");
-    expect(button("collect").props["aria-disabled"]).toBe("true");
+    for (const next of ["stop", ...OTHERS] as const) expect(button(next).props["aria-disabled"]).toBe("true");
     await answer("stop", 200, { code: "OK", result: { outcome: "terminated" } });
     expect(results()).toMatchObject([
-      { title: expect.stringContaining("Reconcile: the API answered 'ended'") },
+      { title: expect.stringContaining(title) },
       { title: expect.stringContaining("Stop: the API answered 'terminated'") },
     ]);
   });
