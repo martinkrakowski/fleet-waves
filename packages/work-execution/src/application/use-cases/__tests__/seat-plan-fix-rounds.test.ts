@@ -31,6 +31,7 @@ import type {
 import type { RequestAttemptAcceptanceRequest } from '../../ports/in/RequestAttemptAcceptancePort.in-port.js';
 import { CollectAttemptArtifactsUseCase } from '../CollectAttemptArtifactsUseCase.use-case.js';
 import { PrepareFixAttemptUseCase } from '../PrepareFixAttemptUseCase.use-case.js';
+import type { CommitSeatSelectionPort } from '../../ports/in/CommitSeatSelectionPort.in-port.js';
 import { RequestAttemptAcceptanceUseCase } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 
@@ -325,7 +326,15 @@ function validFixRequest(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function makeFixSetup(options: { prior?: Partial<AttemptRecord>; existingFix?: AttemptRecord } = {}) {
+function makeFixSetup(
+  options: {
+    prior?: Partial<AttemptRecord>;
+    existingFix?: AttemptRecord;
+    freeSeatBar?: (workOrderId: string, role?: 'implementer' | 'fix' | 'reviewer') => Promise<readonly string[]>;
+    budgetResting?: () => Promise<readonly string[]>;
+    commitSeatSelection?: CommitSeatSelectionPort;
+  } = {},
+) {
   const attemptRepo = makeAttemptRepo();
   attemptRepo.attempts.set(
     'attempt-1',
@@ -334,7 +343,21 @@ function makeFixSetup(options: { prior?: Partial<AttemptRecord>; existingFix?: A
   if (options.existingFix) {
     attemptRepo.attempts.set(options.existingFix.id, options.existingFix);
   }
-  const useCase = new PrepareFixAttemptUseCase({ attemptRepo });
+  const useCase = new PrepareFixAttemptUseCase({
+    attemptRepo,
+    ...(options.freeSeatBar === undefined ? {} : { freeSeatBar: options.freeSeatBar }),
+    ...(options.budgetResting === undefined ? {} : { budgetResting: options.budgetResting }),
+    ...(options.commitSeatSelection === undefined
+      ? {}
+      : {
+          commitSeatSelection: options.commitSeatSelection,
+          workOrderRepo: {
+            async findWorkOrderById() {
+              return { id: 'wo-1', projectId: 'proj-1' } as never;
+            },
+          },
+        }),
+  });
   return { attemptRepo, useCase };
 }
 
@@ -527,6 +550,95 @@ describe('PrepareFixAttemptUseCase seat plan', () => {
     }
     // fx-1's model sits out (payment); fx-2 is next.
     expect(fourth.attempt.seatSelection?.seatId).toBe('fx-2');
+  });
+
+  it('a fix round with every seat over budget still prepares', async () => {
+    const setup = makeFixSetup({
+      prior: {
+        state: 'collected',
+        outcome: 'done',
+        stopReason: 'gate-failed',
+        seatPlan: planJson,
+        seatSelection: fpSelection,
+        runner: RUNNER_FIRST_PASS,
+      },
+      budgetResting: async () => ['fx-1', 'fx-2', 'fx-3'],
+    });
+
+    const result = await setup.useCase.prepareFixAttempt(validFixRequest());
+
+    expect(result.outcome).toBe('prepared');
+    if (result.outcome !== 'prepared') {
+      throw new Error('unreachable');
+    }
+    expect(result.attempt.seatSelection?.seatId).toBe('fx-1');
+  });
+
+  it('a rotation ticket over budget gives way to a fix seat under budget', async () => {
+    const commitSeatSelection: CommitSeatSelectionPort = {
+      async commitSeatSelection(request, beforeTicket) {
+        const plan = SeatPlan.create(request.seatPlan).value!;
+        const selected = {
+          outcome: 'selected' as const,
+          role: 'fix' as const,
+          seatIndex: 0,
+          seat: plan.getSeats('fix')[0]!,
+          ticket: 0,
+          availableCount: 3,
+        };
+        if (beforeTicket !== undefined && !(await beforeTicket(selected))) {
+          return { outcome: 'refused', code: 'seat-declined', reason: 'the chosen seat was turned down' };
+        }
+        return selected;
+      },
+    };
+    const setup = makeFixSetup({
+      prior: {
+        state: 'collected',
+        outcome: 'done',
+        stopReason: 'gate-failed',
+        seatPlan: planJson,
+        seatSelection: fpSelection,
+        runner: RUNNER_FIRST_PASS,
+      },
+      commitSeatSelection,
+      budgetResting: async () => ['fx-1'],
+    });
+
+    const result = await setup.useCase.prepareFixAttempt(validFixRequest());
+
+    expect(result.outcome).toBe('prepared');
+    if (result.outcome !== 'prepared') {
+      throw new Error('unreachable');
+    }
+    expect(result.attempt.seatSelection?.seatId).toBe('fx-2');
+  });
+
+  it('a barred fix seat stays barred when the budget is spent', async () => {
+    const singleFixPlan = SeatPlan.create({
+      version: 1,
+      'first-pass': PLAN_RAW['first-pass'],
+      fix: [PLAN_RAW.fix[0]],
+    }).value!.toJSON();
+    const setup = makeFixSetup({
+      prior: {
+        state: 'collected',
+        outcome: 'done',
+        stopReason: 'gate-failed',
+        seatPlan: singleFixPlan,
+        seatSelection: fpSelection,
+        runner: RUNNER_FIRST_PASS,
+      },
+      freeSeatBar: async () => ['fx-1'],
+      budgetResting: async () => ['fx-1'],
+    });
+
+    const result = await setup.useCase.prepareFixAttempt(validFixRequest());
+
+    expect(result.outcome).toBe('refused');
+    if (result.outcome === 'refused') {
+      expect(result.reason).toMatch(/^No fix seat available: /);
+    }
   });
 
   it('skips an unhealthy fix seat', async () => {

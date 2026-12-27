@@ -15,6 +15,8 @@ import type { AttemptRecord, RunnerKind } from '../../domain/execution-records.j
 import { parseSeatTool, runnerHasHostName } from '../../domain/execution-records.js';
 import { historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
 import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
+import { withinBudget } from './budget-preference.js';
+import type { BudgetRestingResolver } from './budget-preference.js';
 import { SeatPlan } from '../../domain/value-objects/SeatPlan.vo.js';
 import {
   FIX_READY_PRIOR_STATES,
@@ -47,6 +49,11 @@ export interface PrepareFixAttemptDependencies {
    * as it skips an unhealthy seat. Absent: nothing is barred here (the dispatch check still guards).
    */
   readonly freeSeatBar?: FreeSeatBarResolver;
+  /**
+   * The seats over their daily request budget. Soft: passed over while another allowed fix seat
+   * exists, and used when none does. Absent or failing: no seat rests for budget.
+   */
+  readonly budgetResting?: BudgetRestingResolver;
   readonly attemptRepo: AttemptRepositoryPort;
   /** Read-only lane run store; with `runJournal`, lets a normalized collect refusal excuse an `ended` sibling. */
   readonly runRepo?: Pick<LaneRunRepositoryPort, 'list'>;
@@ -162,6 +169,19 @@ export async function checkFixPriorSettled(
   return { prior, refusal: null };
 }
 
+/** The seats over their daily budget; an absent or failing resolver rests no seat. */
+async function restingSeatIdsOf(resolver: BudgetRestingResolver | undefined): Promise<readonly string[]> {
+  if (resolver === undefined) {
+    return [];
+  }
+  try {
+    const resting = await resolver();
+    return Array.isArray(resting) ? resting : [];
+  } catch {
+    return [];
+  }
+}
+
 const MALFORMED_FIX_NUMBER_REASON = 'Malformed fixNumber on existing attempt';
 
 function readValidFixNumber(attempt: AttemptRecord): { ok: true; value: number } | { ok: false } {
@@ -256,6 +276,8 @@ interface FixTicket {
   readonly projectId: string;
   readonly plan: SeatPlan;
   readonly unhealthySeatIds: readonly string[];
+  /** The seats over their daily request budget when the ticket was prepared. */
+  readonly budgetResting: readonly string[];
   /** The per-lane selection, run again when the committed seat may not be used. */
   readonly perLane: (ineligibleSeatIds: readonly string[]) => ReturnType<typeof selectSeat>;
 }
@@ -407,9 +429,11 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
           ...(noOpSeatIndexes !== undefined && noOpSeatIndexes.length > 0 ? { noOpSeatIndexes } : {}),
           ineligibleSeatIds,
         });
-      const selection = perLane(
-        this.deps.freeSeatBar !== undefined ? await this.deps.freeSeatBar(request.workOrderId, 'fix') : [],
-      );
+      const barred =
+        this.deps.freeSeatBar !== undefined ? await this.deps.freeSeatBar(request.workOrderId, 'fix') : [];
+      const resting = await restingSeatIdsOf(this.deps.budgetResting);
+      const withBudget = perLane(withinBudget(barred, resting, plan.getSeats('fix')));
+      const selection = withBudget.ok || resting.length === 0 ? withBudget : perLane(barred);
       if (!selection.ok) {
         return { outcome: 'refused', reason: 'No fix seat available: ' + selection.reason };
       }
@@ -423,7 +447,7 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
         if (projectId === null) {
           return { outcome: 'refused', reason: 'No fix seat available: the work order project cannot be read' };
         }
-        fixTicket = { commit, projectId, plan, unhealthySeatIds: unhealthy, perLane };
+        fixTicket = { commit, projectId, plan, unhealthySeatIds: unhealthy, budgetResting: resting, perLane };
       }
     }
 
@@ -592,7 +616,8 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
 
   /**
    * The seat to record for a chosen one. The commit does not know the seats turned off or resting, so the bar is read
-   * again here: a chosen seat that is barred or unhealthy gives way to the per-lane seat, with no ticket recorded.
+   * again here: a chosen seat that is barred, unhealthy or over budget while another fix seat is under budget gives
+   * way to the per-lane seat, with no ticket recorded.
    */
   private async settleFixSeat(ticket: FixTicket, workOrderId: string, selected: SelectedSeat): Promise<FixTicketSeat> {
     const planned = ticket.plan.getSeats('fix')[selected.seatIndex];
@@ -605,7 +630,9 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
     } catch {
       return { ok: false, reason: 'the seat bar cannot be read' };
     }
-    if (!barred.includes(planned.id) && !ticket.unhealthySeatIds.includes(planned.id)) {
+    const hardBarred = barred.includes(planned.id) || ticket.unhealthySeatIds.includes(planned.id);
+    const budgetBarred = withinBudget(barred, ticket.budgetResting, ticket.plan.getSeats('fix'));
+    if (!hardBarred && !budgetBarred.includes(planned.id)) {
       return {
         ok: true,
         seatSelection: {
@@ -615,10 +642,22 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
         },
       };
     }
-    const fallback = ticket.perLane(barred);
+    const fallback = this.fallbackFixSeat(ticket, barred, budgetBarred);
     return fallback.ok
       ? { ok: true, seatSelection: seatSelectionRecord('fix', fallback.seatIndex, fallback.seat) }
       : { ok: false, reason: fallback.reason };
+  }
+
+  private fallbackFixSeat(
+    ticket: FixTicket,
+    barred: readonly string[],
+    budgetBarred: readonly string[],
+  ): ReturnType<FixTicket['perLane']> {
+    const withBudget = ticket.perLane(budgetBarred);
+    if (withBudget.ok || ticket.budgetResting.length === 0) {
+      return withBudget;
+    }
+    return ticket.perLane(barred);
   }
 
   /**
