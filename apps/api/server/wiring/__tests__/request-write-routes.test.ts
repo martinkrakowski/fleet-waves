@@ -604,12 +604,16 @@ describe("POST /v1/requests/:id/cancel", () => {
       state: "cancelled",
     });
 
+    const afterCancel = storedRecords(tempDir);
+    expect(afterCancel).toHaveLength(1);
     const staleRevision = await post({ expectedRevision: 1 });
     expect(staleRevision.status).toBe(422);
     expect(staleRevision.body.code).toBe("REFUSED");
+    expect(storedRecords(tempDir)).toEqual(afterCancel);
     const terminal = await post({ expectedRevision: 2 });
     expect(terminal.status).toBe(422);
     expect(terminal.body.code).toBe("REFUSED");
+    expect(storedRecords(tempDir)).toEqual(afterCancel);
     const absent = await post({ expectedRevision: 1 }, session.token, "01JB0000000000000000000001");
     expect(absent.status).toBe(404);
     expect(absent.body.code).toBe("NOT_FOUND");
@@ -649,5 +653,18 @@ describe("POST /v1/requests/:id/cancel", () => {
     const absent = await post({ expectedRevision: 1 }, other.token, "01JB0000000000000000000001");
     expect(absent.status).toBe(404);
     expect(absent.text).not.toContain(session.sessionId);
+    expect(absent.text).not.toContain(other.sessionId);
+
+    const refused = await post({ expectedRevision: 7 }, other.token);
+    expect(refused.status).toBe(422);
+    expect(refused.text).not.toContain(session.sessionId);
+    expect(refused.text).not.toContain(other.sessionId);
+
+    // A store that does not parse, with the stored session id in its text.
+    seed(JSON.stringify([storedRecord(REQUEST_ID, session.sessionId)]).slice(0, -1));
+    const unavailable = await post({ expectedRevision: 1 }, other.token);
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.text).not.toContain(session.sessionId);
+    expect(unavailable.text).not.toContain(other.sessionId);
   });
 });
