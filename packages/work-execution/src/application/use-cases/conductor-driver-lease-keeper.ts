@@ -96,6 +96,10 @@ export class ConductorDriverLeaseKeeper {
   private lastSentUntilMs: number | null = null;
   /** The fence of the lease this keeper last held (acquired or renewed); null until it held one. */
   private heldFenceValue: number | null = null;
+  /** The expiry the store last confirmed for this keeper's lease, in ms. */
+  private confirmedUntilMs = Number.NEGATIVE_INFINITY;
+  /** Whether a timer renewal failed since the store last confirmed the lease. */
+  private failedSinceConfirmed = false;
   /** Timer renewals since the last renewal before a step. */
   private renewalsInStep = 0;
 
@@ -114,21 +118,45 @@ export class ConductorDriverLeaseKeeper {
   /**
    * Extend the held lease while a step runs, in the same queue as `renew`. It never acquires: a lapsed
    * lease is left as it is, for the next step to take as before, and another holder's lease is a loss even
-   * when it lapsed. A renewal that is refused, throws or is ended by `within` latches a loss. Never rejects.
+   * when it lapsed. A refusal is a loss at once. A renewal that throws is tried again by the next tick, and
+   * becomes a loss only once the expiry the store last confirmed has passed. `answered` waits for the work,
+   * at most until that expiry, and tells whether it settled: the queue stays closed that long, so no second
+   * renewal is sent beside an open one, and an unanswered one is then a loss. Never rejects.
    */
-  renewDuringStep(within: (work: Promise<void>) => Promise<void>): Promise<void> {
+  renewDuringStep(answered: (work: Promise<void>, untilExpiryMs: number) => Promise<boolean>): Promise<void> {
     const call = this.chain.then(async () => {
       if (this.latched !== null) {
         return;
       }
       try {
-        await within(this.extendHeldLease());
+        if (!(await answered(this.extendHeldLease(), this.confirmedUntilMs - this.nowMs()))) {
+          this.latched ??= { outcome: 'lost', reason: 'driver-lease-refused' };
+        }
       } catch {
-        this.latched ??= { outcome: 'lost', reason: 'driver-lease-refused' };
+        this.failedSinceConfirmed = true;
+        // Written so that an unreadable clock counts as expired.
+        if (!(this.nowMs() < this.confirmedUntilMs)) {
+          this.latched ??= { outcome: 'lost', reason: 'driver-lease-refused' };
+        }
       }
     });
     this.chain = call;
     return call;
+  }
+
+  /** The clock in ms; NaN when it cannot be read. */
+  private nowMs(): number {
+    try {
+      return Date.parse(this.deps.now());
+    } catch {
+      return Number.NaN;
+    }
+  }
+
+  private confirm(lease: LaneRunLeaseRecord): void {
+    this.heldFenceValue = lease.fence;
+    this.confirmedUntilMs = Date.parse(lease.leaseUntilIso);
+    this.failedSinceConfirmed = false;
   }
 
   private async extendHeldLease(): Promise<void> {
@@ -146,7 +174,13 @@ export class ConductorDriverLeaseKeeper {
       this.latched = { outcome: 'lost', reason: 'driver-lease-held' };
       return;
     }
-    if (isLeaseLapsed(current, nowIso) || this.renewalsInStep >= DRIVER_LEASE_MAX_RENEWALS_PER_STEP) {
+    if (isLeaseLapsed(current, nowIso)) {
+      if (this.failedSinceConfirmed) {
+        this.latched = { outcome: 'lost', reason: 'driver-lease-refused' };
+      }
+      return;
+    }
+    if (this.renewalsInStep >= DRIVER_LEASE_MAX_RENEWALS_PER_STEP) {
       return;
     }
     this.renewalsInStep += 1;
@@ -154,7 +188,9 @@ export class ConductorDriverLeaseKeeper {
     const result = await this.deps.driverLease.renew({ holderId: this.deps.holderId, fence, leaseUntilIso: until, nowIso });
     if (result.outcome === 'refused') {
       this.latched ??= { outcome: 'lost', reason: 'driver-lease-refused' };
+      return;
     }
+    this.confirm(result.lease);
   }
 
   /** Run one driver-lease take or renewal, strictly one at a time; latches on loss. */
@@ -212,7 +248,7 @@ export class ConductorDriverLeaseKeeper {
       this.latched = { outcome: 'lost', reason: 'driver-lease-refused' };
       return this.latched;
     }
-    this.heldFenceValue = held.lease.fence;
+    this.confirm(held.lease);
     this.renewalsInStep = 0;
     return { outcome: 'held', nowIso };
   }

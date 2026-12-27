@@ -848,7 +848,9 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     const renewal = new ConductorDriverLeaseRenewal({
       keeper: driverKeeper,
       timers: this.deps.leaseTimers,
-      // A renewal the pass gave up on may still write: no lease is released before it settled.
+      // A renewal the pass gave up on may still write: the store then extends only this driver's own lease,
+      // to five minutes from that renewal's start, and refuses it once another driver took the lease. It would
+      // also extend a lease released meanwhile, so no lease is released before the renewal settled.
       track: (work) => void this.trackStep(work),
     });
     try {

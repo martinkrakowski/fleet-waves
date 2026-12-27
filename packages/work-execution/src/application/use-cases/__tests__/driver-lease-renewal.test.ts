@@ -1,5 +1,9 @@
 // The driver lease is renewed on a timer while a step of the pass runs. The clock and the timers are
 // injected; no test waits for real time.
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it, vi } from 'vitest';
 
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
@@ -244,26 +248,76 @@ describe('RunConductorPassUseCase driver lease renewal while a step runs', () =>
     expect(await fx.lease.read()).toEqual(taken);
   });
 
-  it.each([
-    ['is refused', async () => ({ outcome: 'refused', reason: 'lease-moved' }) as const],
-    ['throws', async () => { throw new Error('store failed'); }],
-  ])('starts no further step when a renewal %s, without an unhandled rejection', async (_title, answer) => {
+  it('starts no further step once a renewal is refused, although the lease has not expired', async () => {
+    const step = gate<AdvanceLaneRunResult>();
+    let refusing = false;
+    const fx = await fixture({
+      runIds: [RUN_1, RUN_2],
+      advance: () => step.promise,
+      port: (real) => ({
+        renew: async (request) => (refusing ? { outcome: 'refused', reason: 'lease-moved' } : real.renew(request)),
+      }),
+    });
+    const pass = fx.run();
+    await settle();
+    refusing = true;
+    await fx.time.advance(MINUTE);
+    refusing = false;
+    expect(await fx.isLive()).toBe(true);
+    expect(fx.time.armed()).toBe(0);
+    step.open(DONE);
+    expect(await pass).toEqual({ outcome: 'refused', reason: 'driver-lease-refused' });
+    expect(fx.started).toEqual([RUN_1]);
+  });
+
+  it.each(['read', 'renew'] as const)('goes on after one failed %s: the next tick renews and the pass completes', async (call) => {
+    const step = gate<AdvanceLaneRunResult>();
+    let failing = false;
+    const fail = async () => { throw new Error('store failed'); };
+    const fx = await fixture({
+      runIds: [RUN_1, RUN_2],
+      advance: (runId) => (runId === RUN_1 ? step.promise : Promise.resolve(DONE)),
+      port: (real) => ({
+        read: () => (failing && call === 'read' ? fail() : real.read()),
+        renew: (request) => (failing && call === 'renew' ? fail() : real.renew(request)),
+      }),
+    });
+    const pass = fx.run();
+    // Past the expiry the pass started with: what counts is the expiry the last renewal confirmed.
+    await fx.time.advance(6 * MINUTE);
+    failing = true;
+    await fx.time.advance(MINUTE);
+    failing = false;
+    await fx.time.advance(2 * MINUTE);
+    expect(await fx.lease.read()).toMatchObject({ holderId: HOLDER, fence: 1, leaseUntilIso: '2026-10-27T10:14:00.000Z' });
+    step.open(DONE);
+    expect(await pass).toMatchObject({ outcome: 'completed' });
+    expect(fx.started).toEqual([RUN_1, RUN_2]);
+  });
+
+  it.each(['read', 'renew'] as const)('counts a %s that fails until the confirmed expiry as a lost lease, without an unhandled rejection', async (call) => {
     const unhandled = vi.fn();
     process.on('unhandledRejection', unhandled);
     try {
       const step = gate<AdvanceLaneRunResult>();
       let failing = false;
+      const fail = async () => { throw new Error('store failed'); };
       const fx = await fixture({
         runIds: [RUN_1, RUN_2],
         advance: () => step.promise,
-        port: (real) => ({ renew: (request) => (failing ? answer() : real.renew(request)) }),
+        port: (real) => ({
+          read: () => (failing && call === 'read' ? fail() : real.read()),
+          renew: (request) => (failing && call === 'renew' ? fail() : real.renew(request)),
+        }),
       });
       const pass = fx.run();
       await settle();
       failing = true;
+      await fx.time.advance(4 * MINUTE);
+      expect(fx.time.armed()).toBe(1);
       await fx.time.advance(MINUTE);
-      failing = false;
       expect(fx.time.armed()).toBe(0);
+      failing = false;
       step.open(DONE);
       expect(await pass).toEqual({ outcome: 'refused', reason: 'driver-lease-refused' });
       expect(fx.started).toEqual([RUN_1]);
@@ -274,7 +328,123 @@ describe('RunConductorPassUseCase driver lease renewal while a step runs', () =>
     }
   });
 
-  it('starts no further step when a renewal is not answered, and returns only once it settled', async () => {
+  it('sends no second renewal beside one that takes minutes, and goes on once it is answered', async () => {
+    const step = gate<AdvanceLaneRunResult>();
+    const answer = gate<void>();
+    let hang = false;
+    let calls = 0;
+    const fx = await fixture({
+      runIds: [RUN_1],
+      advance: () => step.promise,
+      port: (real) => ({
+        renew: async (request) => {
+          calls += 1;
+          if (hang) {
+            await answer.promise;
+          }
+          return real.renew(request);
+        },
+      }),
+    });
+    const pass = fx.run();
+    await settle();
+    hang = true;
+    calls = 0;
+    await fx.time.advance(4 * MINUTE);
+    expect(calls).toBe(1);
+    hang = false;
+    answer.open();
+    await fx.time.advance(MINUTE);
+    expect(calls).toBe(2);
+    expect(await fx.lease.read()).toMatchObject({ fence: 1, leaseUntilIso: '2026-10-27T10:10:00.000Z' });
+    step.open(DONE);
+    expect(await pass).toMatchObject({ outcome: 'completed' });
+  });
+
+  it('leaves the lease of another driver as it is when a renewal reaches the file store late', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'driver-lease-'));
+    try {
+      const store = new ConductorDriverLeaseAdapter({ stateDir });
+      const at = (ms: number) => new Date(START_MS + ms).toISOString();
+      await store.acquire({ holderId: HOLDER, observedFence: 0, leaseUntilIso: at(5 * MINUTE), nowIso: at(0) });
+      const late = { holderId: HOLDER, fence: 1, leaseUntilIso: at(6 * MINUTE), nowIso: at(MINUTE) };
+      const taken = await store.acquire({ holderId: HOLDER_2, observedFence: 1, leaseUntilIso: at(11 * MINUTE), nowIso: at(6 * MINUTE) });
+      expect(taken.outcome).toBe('ok');
+      const file = join(stateDir, 'conductor-driver-lease.json');
+      const before = await readFile(file, 'utf8');
+      expect(await store.renew(late)).toEqual({ outcome: 'refused', reason: 'lease-not-held' });
+      expect(await readFile(file, 'utf8')).toBe(before);
+    } finally {
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it('releases no lease while a given-up renewal is open; its late answer extends to five minutes from its start', async () => {
+    const step = gate<AdvanceLaneRunResult>();
+    const answer = gate<void>();
+    const released = vi.fn();
+    let hang = false;
+    const fx = await fixture({
+      runIds: [RUN_1],
+      advance: () => step.promise,
+      port: (real) => ({
+        renew: async (request) => {
+          if (hang) {
+            await answer.promise;
+          }
+          return real.renew(request);
+        },
+        release: (request) => {
+          released();
+          return real.release(request);
+        },
+      }),
+    });
+    // Only the pass's own bounded wait for open work uses the system timers here.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const pass = fx.run();
+      await settle();
+      hang = true;
+      await fx.time.advance(5 * MINUTE);
+      step.open(DONE);
+      await settle();
+      await vi.advanceTimersByTimeAsync(30 * SECOND);
+      expect(await pass).toEqual({ outcome: 'refused', reason: 'driver-lease-refused' });
+      const shutdown = fx.useCase.releaseLeases({ holderId: HOLDER, nowIso: fx.time.nowIso() });
+      await settle();
+      await vi.advanceTimersByTimeAsync(30 * SECOND);
+      expect(await shutdown).toEqual({ released: 0, releaseFailed: true });
+      expect(released).not.toHaveBeenCalled();
+      answer.open();
+      await settle();
+      expect(await fx.lease.read()).toMatchObject({ holderId: HOLDER, fence: 1, leaseUntilIso: '2026-10-27T10:06:00.000Z' });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the lease through the steps of two workers at once, and a loss stops both from starting more', async () => {
+    const RUN_3 = 'run-01JB0000000000000000000002';
+    const steps = new Map([[RUN_1, gate<AdvanceLaneRunResult>()], [RUN_2, gate<AdvanceLaneRunResult>()]]);
+    const fx = await fixture({
+      runIds: [RUN_1, RUN_2, RUN_3],
+      advance: (runId) => steps.get(runId)?.promise ?? Promise.resolve(DONE),
+      deps: { passConcurrency: 2 },
+    });
+    const pass = fx.run();
+    await fx.time.advance(9 * MINUTE);
+    expect(fx.started).toEqual([RUN_1, RUN_2]);
+    expect(await fx.lease.read()).toMatchObject({ holderId: HOLDER, fence: 1, leaseUntilIso: '2026-10-27T10:14:00.000Z' });
+    await replaceHolder(fx.lease, fx.time.nowIso());
+    await fx.time.advance(MINUTE);
+    steps.get(RUN_1)!.open(DONE);
+    steps.get(RUN_2)!.open(DONE);
+    expect(await pass).toEqual({ outcome: 'refused', reason: 'driver-lease-held' });
+    expect(fx.started).toEqual([RUN_1, RUN_2]);
+  });
+
+  it('starts no further step when a renewal is not answered by the expiry, and returns only once it settled', async () => {
     const step = gate<AdvanceLaneRunResult>();
     const answer = gate<void>();
     let hang = false;
@@ -294,7 +464,7 @@ describe('RunConductorPassUseCase driver lease renewal while a step runs', () =>
     const pass = fx.run().finally(() => { returned = true; });
     await settle();
     hang = true;
-    await fx.time.advance(MINUTE + 30 * SECOND);
+    await fx.time.advance(5 * MINUTE);
     expect(fx.time.armed()).toBe(0);
     step.open(DONE);
     await settle();
@@ -329,7 +499,7 @@ describe('RunConductorPassUseCase driver lease renewal while a step runs', () =>
     await settle();
     hang = true;
     renew.mockClear();
-    await fx.time.advance(MINUTE + 30 * SECOND);
+    await fx.time.advance(5 * MINUTE);
     answer.open();
     await settle();
     step.open(DONE);
@@ -502,6 +672,34 @@ describe('RunConductorPassUseCase driver lease renewal while a step runs', () =>
     step.open(DONE);
     expect(await pass).toMatchObject({ outcome: 'completed' });
     expect(await fx.lease.read()).toMatchObject({ holderId: HOLDER, fence: 2 });
+  });
+
+  it('gives a lease read time to answer after the lease lapsed while the process slept', async () => {
+    const step = gate<AdvanceLaneRunResult>();
+    const answer = gate<void>();
+    let slow = false;
+    const fx = await fixture({
+      runIds: [RUN_1],
+      advance: () => step.promise,
+      port: (real) => ({
+        read: async () => {
+          if (slow) {
+            await answer.promise;
+          }
+          return real.read();
+        },
+      }),
+    });
+    const pass = fx.run();
+    await settle();
+    slow = true;
+    fx.time.jump(6 * MINUTE);
+    await fx.time.advance(10 * SECOND);
+    slow = false;
+    answer.open();
+    await settle();
+    step.open(DONE);
+    expect(await pass).toMatchObject({ outcome: 'completed' });
   });
 
   it('starts no further maintenance step once the lease is lost in one of them', async () => {
