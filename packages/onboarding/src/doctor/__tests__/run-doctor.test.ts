@@ -2120,7 +2120,7 @@ describe('runDoctor CI runner slots (OG-28c)', () => {
     expect(lines.map((doctorLine) => doctorLine.status)).toEqual(['FAIL', 'FAIL', 'FAIL', 'FAIL']);
     expect(lines.map((doctorLine) => doctorLine.detail)).toEqual([
       FALLBACK,
-      'slot slot-2 not active; fix: sudo systemctl restart actions-runner-fleet-v2-01.service on ci-alias',
+      FALLBACK,
       FALLBACK,
       'slot slot-4 not active; fix: sudo systemctl restart fleet-ci@4.service on ci-alias',
     ]);

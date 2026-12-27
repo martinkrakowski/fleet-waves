@@ -150,7 +150,7 @@ describe('boundDoctorDetail', () => {
       [['to', 'ken', '="', 'A'.repeat(20), '"'].join(''), '[redacted]'],
       [
         ['https', '://', 'user:passphrase123', '@example.invalid/path'].join(''),
-        '[redacted]example.invalid/path',
+        '[redacted].invalid/path',
       ],
     ];
     for (const [detail, expected] of cases) {
@@ -186,15 +186,18 @@ describe('boundDoctorDetail', () => {
     }
   });
 
-  it('keeps a long model id', () => {
-    const modelId = ['meta', '-llama', '-3', '-70b', '-instruct'].join('');
-    const secret = ['AK', 'IA', 'Q'.repeat(16)].join('');
-    expect(modelId.length).toBeGreaterThanOrEqual(24);
-    expect(boundDoctorDetail(`model ${modelId} ok`)).toBe(`model ${modelId} ok`);
-    expect(boundDoctorDetail(`model ${modelId} detail ${secret}`)).toBe(
-      `model ${modelId} detail [redacted]`,
-    );
-  });
+  it.each(['claude-haiku-4-5-20251001', 'claude-opus-4-5-20251101', 'claude-sonnet-4-5-20250929'])(
+    'keeps a long model id: %s',
+    (id) => {
+      expect(id.length).toBeGreaterThanOrEqual(24);
+      expect(boundDoctorDetail(`model anthropic/${id}: ok`)).toBe(`model anthropic/${id}: ok`);
+      const keyId = ['AK', 'IA', 'Q'.repeat(16)].join('');
+      expect(boundDoctorDetail(`model ${id} detail ${keyId}`)).toBe(`model ${id} detail [redacted]`);
+      for (const near of [`${id}-v1`, `${id}0`, `x-${id}`, `${id}_${keyId}`, id.replace('claude', 'Claude'), id.replace('4-5', '4-6')]) {
+        expect(boundDoctorDetail(`model ${near} ok`)).toBe('model [redacted] ok');
+      }
+    },
+  );
 
   it('still redacts a long identifier that is not model-like', () => {
     const uuid = ['550e8400', '-e29b', '-41d4', '-a716', '-446655440000'].join('');
@@ -209,38 +212,44 @@ describe('boundDoctorDetail', () => {
   });
 
   it.each([
-    'actions-runner-fleet-v2-01',
-    'claude-3-5-sonnet-20241022',
-    'claude-code-claude-sonnet-4-5',
-    'claude-haiku-4-5-20251001',
-    'claude-sonnet-4-5-20250929-v1',
-    'gemini-4-argon-high-preview-02',
-    'gpt-5-2-codex-mini-2026-01-15',
-    'meta-llama-3-1-70b-instruct',
-    'opencode-openrouter-anthropic-claude-sonnet-4-5',
-  ])('keeps the long name %s', (name) => {
-    expect(name.length).toBeGreaterThanOrEqual(24);
-    expect(boundDoctorDetail(`name ${name} ok`)).toBe(`name ${name} ok`);
-  });
-
-  it.each([
-    ['an unknown start', ['correct', 'horse', 'battery', 'staple', '42']],
-    ['an unknown start and a year', ['summer', 'vacation', 'beach', '2024']],
-    ['a number as its start', ['1234', '5678', 'abcd', 'efgh', 'ijklm']],
-    ['a short label as its start', ['tok', '1699999999', 'abcdefghijkl']],
-    ['a known name further on', ['my', 'claude', '3', '5', 'sonnet', '20241022']],
-    ['a capital in a part', ['claude', '3', '5', 'Sonnet', '20241022']],
-    ['a word longer than a name part', ['claude', '7', 'abcdefghijk', 'sonnet']],
-    ['a number longer than a date', ['claude', '169999999', 'sonnet', 'five']],
-    ['letters and digits in turn', ['claude', '4', 'x7k2m9p4', 'q8w3r5t1']],
-    ['a word with a long number', ['claude', '4', 'sonnet2024', 'instruct']],
-    ['a number with a long word', ['claude', '4', '20sonnet', 'instruct']],
-    ['no plain number', ['claude', 'sonnet', 'preview', 'v4', 'instruct']],
-    ['parts of one length', ['meta', 'wxyz', '1234', 'abcd', 'qrst', '5678']],
-  ])('hides a long word with %s', (_what, parts) => {
+    ['groups of one length', ['claude', 'wxyz', '1234', 'abcd', 'qrst', '5678']],
+    ['groups of digits', ['claude', '12345', '12345', '12345', '12345']],
+    ['a model id that is not listed', ['meta', 'llama', '3', '1', '70b', 'instruct']],
+    ['a unit name', ['actions', 'runner', 'fleet', 'v2', '01']],
+  ])('hides a long word made of %s', (_what, parts) => {
     const word = parts.join('-');
     expect(word.length).toBeGreaterThanOrEqual(24);
     expect(boundDoctorDetail(`id ${word} end`)).toBe('id [redacted] end');
+  });
+
+  it('shows a long word behind a label only when the label is a whole shown word', () => {
+    const token = 'Ab3'.repeat(10);
+    const keyId = ['AK', 'IA', 'Q'.repeat(16)].join('');
+    expect(boundDoctorDetail(`is expected ${token}`)).toBe(`is expected ${token}`);
+    expect(boundDoctorDetail(`Bearer expected ${token}`)).toBe('[redacted] [redacted]');
+    expect(boundDoctorDetail(`sk-test-key-sha256 ${token}`)).toBe('[redacted] [redacted]');
+    expect(boundDoctorDetail(`${keyId}-sha256 ${token}`)).toBe('[redacted] [redacted]');
+    expect(boundDoctorDetail(`https://user:passphrase@expected ${token}`)).toBe('[redacted] [redacted]');
+    expect(boundDoctorDetail(`unexpected ${token}`)).toBe('unexpected [redacted]');
+  });
+
+  it.each(['\u00a0', '\u2003', '\u3000', '\u200b', '\u2060', '\ufeff', '\u0000', '\r', '\u001b[0m', '\u001b]0;x\u0007'])(
+    'takes %j as a separator, but not as the space behind a label',
+    (separator) => {
+      const token = 'Ab3'.repeat(10);
+      expect(boundDoctorDetail(`sha256${separator}${token}`)).toMatch(/^(?:sha256 )?\[redacted\]$/);
+      expect(boundDoctorDetail(`sha256 ${separator}${token}`)).toBe('sha256 [redacted]');
+      const vendor = ['sk', '-abc123def456'].join('');
+      expect(boundDoctorDetail(`key${separator}${vendor}`)).toMatch(/^(?:key )?\[redacted\]$/);
+    },
+  );
+
+  it.each(['\u00a0', '\u00a0\u2003', '\r', '\u200b '])('takes %j as the space inside a key header', (gap) => {
+    expect(boundDoctorDetail(['a BEGIN EC PRIVATE', gap, 'KEY b'].join(''))).toBe('[redacted]');
+  });
+
+  it('hides a vendor shape whose first letter would end a terminal sequence', () => {
+    expect(boundDoctorDetail(['a \u001b[', 'sk', '-abc123def456 b'].join(''))).not.toContain('abc123');
   });
 
   it('hides the whole word that holds a shape', () => {
@@ -249,12 +258,13 @@ describe('boundDoctorDetail', () => {
     for (const word of [`x-${keyId}`, `${keyId}-y`, `${vendor}_SHORTTAIL12`, `${vendor}-tail`, `pre-${keyId}`, `pre_${keyId}_post`, `${keyId}lower`]) {
       expect(boundDoctorDetail(`a ${word} b`)).toBe('a [redacted] b');
     }
-    expect(boundDoctorDetail(`claude-3-5-sonnet-20241022/${keyId}`)).toBe('claude-3-5-sonnet-20241022/[redacted]');
+    expect(boundDoctorDetail(`claude-haiku-4-5-20251001/${keyId}`)).toBe('claude-haiku-4-5-20251001/[redacted]');
   });
 
-  it('hides everything the doctor\'s first four rules hide, except the known long names', () => {
-    const firstRules = [/\bsk-[A-Za-z0-9_-]{8,}\b/g, /gh[pousr]_[A-Za-z0-9_]{8,}\b/g, /\bBearer\s+\S+/gi, /\b[A-Za-z0-9_-]{24,}\b/g];
-    const known = ['claude-3-5-sonnet-20241022', 'meta-llama-3-1-70b-instruct'];
+  it('hides every part of a random word that the four original rules hide', () => {
+    const original = (detail: string): string =>
+      [/\bsk-[A-Za-z0-9_-]{8,}\b/g, /gh[pousr]_[A-Za-z0-9_]{8,}\b/g, /\bBearer\s+\S+/gi, /(?<!sha256 )(?<!expected )\b[A-Za-z0-9_-]{24,}\b/g]
+        .reduce((text, rule) => text.replace(rule, '[redacted]'), detail.replace(/\s*\r?\n\s*/g, ' ').replace(/[\t ]+/g, ' ').trim());
     let seed = 20261227;
     const below = (limit: number): number => {
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -262,31 +272,24 @@ describe('boundDoctorDetail', () => {
     };
     const oneOf = (choices: readonly string[]): string => choices[below(choices.length)] ?? '';
     const letters = [...'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz0123456789'];
-    const random = (length: number): string => Array.from({ length }, () => oneOf(letters)).join('');
-    const starts = ['', '', 'sk-', 'sk-or-v1-', ['gh', 'p_'].join(''), 'Bearer ', ['AK', 'IA'].join(''), 'xoxb-', 'gemini-', 'gpt-'];
-    const joints = ['-', '_', '', '.', '/', ' ', '\r', '\n'];
+    const starts = ['', '', '', 'sk-', 'sk-or-v1-', 'gh' + 'p_', 'Bearer ', 'AK' + 'IA', 'xoxb-', 'claude-', 'sha256 ', 'expected ', 'Bearer expected ', 'claude-haiku-4-5-20251001 ', 'claude-haiku-4-5-20251001'];
+    const joints = ['-', '-', '_', '', '.', '/', ' ', ' ', '\r', '\n', '\t', '\f', '\u00a0', '\u2003', '\u200b', '\u2028', '\u0000', '\u001b[0m', '\u001b[', '\u001b]0;', '\u0007'];
     let hiddenCount = 0;
-    for (let round = 0; round < 5_000; round += 1) {
-      const pieces = Array.from({ length: 1 + below(5) }, () => oneOf(starts) + random(1 + below(30)) + oneOf(joints));
-      const text = `${pieces.join('')} ${oneOf(known)} end`.replace(/\s*\n\s*/g, ' ').trim();
-      const hidden: string[] = [];
-      let left = text;
-      for (const rule of firstRules) {
-        left = left.replace(rule, (match) => {
-          hidden.push(match);
-          return '[redacted]';
-        });
-      }
+    const leaks: string[] = [];
+    for (let round = 0; round < 10_000; round += 1) {
+      const words = Array.from({ length: 1 + below(4) }, () => Array.from({ length: 6 + below(30) }, () => oneOf(letters)).join(''));
+      const text = words.map((word) => oneOf(starts) + oneOf(joints) + word + oneOf(joints) + oneOf(starts)).join('');
+      const before = original(text);
       const shown = boundDoctorDetail(text);
-      for (const secret of hidden.filter((match) => match.length >= 8 && !match.includes('[') && !known.includes(match))) {
-        hiddenCount += 1;
-        expect(shown, text).not.toContain(secret);
-        expect(shown, text).not.toContain(secret.slice(-8));
+      for (const word of words) {
+        const parts = Array.from({ length: word.length - 5 }, (_, at) => word.slice(at, at + 6)).filter((part) => !before.includes(part));
+        hiddenCount += parts.length;
+        leaks.push(...parts.filter((part) => shown.includes(part)).map(() => JSON.stringify(text)));
       }
-      expect(shown.length === 200 || known.some((name) => shown.endsWith(`${name} end`)), text).toBe(true);
     }
-    expect(hiddenCount).toBeGreaterThan(5_000);
-  });
+    expect(leaks).toEqual([]);
+    expect(hiddenCount).toBeGreaterThan(50_000);
+  }, 60_000);
 
   it('leaves no space at either end when control characters surround the text', () => {
     for (const edge of ['\u0000', '\u200b', '\u001b', '\r', '\f', '\u001b[0m']) {
