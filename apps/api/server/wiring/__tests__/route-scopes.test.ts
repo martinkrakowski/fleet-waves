@@ -207,7 +207,7 @@ describe("requiredScope route-table invariants", () => {
     expect(isRunnerClientRoute("GET", "/v1/reaper/findings")).toBe(false);
   });
 
-  it("maps the request reads to read, POST /v1/requests to message, and leaves the other methods unmapped", () => {
+  it("maps the request reads to read, POST /v1/requests and its cancel to message, and leaves the other methods unmapped", () => {
     for (const path of ["/v1/requests", "/v1/requests/01J0000000000000000000000A"]) {
       expect(requiredScope("GET", path), path).toBe("read");
       expect(requiredScope("DELETE", path), path).toBeNull();
@@ -215,6 +215,10 @@ describe("requiredScope route-table invariants", () => {
     }
     expect(requiredScope("POST", "/v1/requests")).toBe("message");
     expect(requiredScope("POST", "/v1/requests/01J0000000000000000000000A")).toBeNull();
+    expect(requiredScope("POST", "/v1/requests/01J0000000000000000000000A/cancel")).toBe("message");
+    expect(requiredScope("POST", "/v1/requests//cancel")).toBeNull();
+    expect(requiredScope("DELETE", "/v1/requests/01J0000000000000000000000A/cancel")).toBeNull();
+    expect(isRunnerClientRoute("POST", "/v1/requests/01J0000000000000000000000A/cancel")).toBe(false);
   });
 
   it("maps only the read for GET /v1/knowledge/candidates", () => {
