@@ -1,16 +1,23 @@
 /**
- * `fleet-v2 conductor takeover --run <runId>`: show how a parked run would be taken over by hand.
+ * `fleet-v2 conductor takeover --run <runId>`: show how a parked run would be taken over by hand,
+ * and with `--yes --handover <abs file>` prepare it.
  *
- * The command is read-only. It creates no worktree or handover file, records nothing and takes no
- * lock. The durable stores own their full record decoding; this command reuses those decoded
+ * Without `--yes` the command is read-only: it creates no worktree or handover file, records
+ * nothing and takes no lock. With `--yes` it reads and plans again under the driver lease guard,
+ * creates the worktree on the new branch there, and then writes the handover to a new file. It
+ * never changes the run, its journal, branch, worktree or pull request, and installs nothing.
+ *
+ * The durable stores own their full record decoding; this command reuses those decoded
  * values and applies the attempt record's own reader once. It plans only from a record whose every
  * key the reader kept and whose every commit is a full git object id: a record it cannot read
  * answers `unknown` with `store-unreadable`. The command arguments are plain text parsed once at
- * this boundary: anything other than exactly `--run <id>` is a usage error.
+ * this boundary: anything other than `--run <id>`, alone or with both `--yes` and `--handover`, is
+ * a usage error.
  */
 
+import { lstat, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { types } from 'node:util';
+import { isDeepStrictEqual, types } from 'node:util';
 
 import { createCodec } from '@fleet/shared';
 import {
@@ -25,13 +32,14 @@ import {
   resolveWorkOrderBaseBranch,
   PARK_FINDINGS_MAX_COUNT,
   type AttemptRecord,
+  type AttemptRunnerRecord,
   type LaneRunJournalEntryRecord,
   type ProjectProfileView,
   type ReadPullRequestResult,
 } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from './composition.js';
-import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
+import { CONDUCTOR_HELP, recordUnderDriverLeaseGuard, type ConductorCliOptions } from './conductor.js';
 import type { CliIo } from './index.js';
 
 /** The one argument schema; a wrong type, null or missing value is a usage error, never a named error. */
@@ -40,6 +48,8 @@ const TAKEOVER_ARGUMENTS_CODEC = createCodec('cli.conductor.takeover.arguments',
   exact: true,
   fields: {
     run: { kind: 'string', maxLength: 32 },
+    yes: { optional: { kind: 'literal', value: true } },
+    handover: { optional: { kind: 'string', maxLength: 4096 } },
   },
 }, { isProxy: types.isProxy });
 
@@ -72,6 +82,26 @@ export type TakeoverRefusalReason =
   | 'host-unknown'
   | 'clone-unknown'
   | 'branch-unsafe';
+
+/** Every refusal of the worktree creation, printed under its own name. */
+const CREATE_REFUSAL_REASONS = [
+  'invalid-request',
+  'protected-branch',
+  'clone-config-untrusted',
+  'outside-worktree-root',
+  'path-exists',
+  'commit-missing',
+  'not-a-commit',
+  'branch-exists',
+  'git-refused',
+  'head-mismatch',
+  'branch-mismatch',
+] as const;
+
+export type TakeoverCreateRefusalReason = (typeof CREATE_REFUSAL_REASONS)[number];
+
+/** The refusals that come after git added the worktree, so there is something to look at. */
+const REFUSED_AFTER_ADD: ReadonlySet<string> = new Set<TakeoverCreateRefusalReason>(['head-mismatch', 'branch-mismatch']);
 
 export interface TakeoverAttemptPlan {
   readonly attemptId: string;
@@ -123,6 +153,22 @@ export type TakeoverPlanResult =
   | ({ readonly outcome: 'planned' } & TakeoverPlan)
   | { readonly outcome: 'refused'; readonly reason: TakeoverRefusalReason }
   | { readonly outcome: 'unknown'; readonly reason: 'store-unreadable' | 'attempt-mismatch' };
+
+/** Where a worktree may have been left, and how to look before anything else is done. */
+interface TakeoverLookFirst {
+  readonly host: string;
+  readonly branchName: string;
+  readonly worktreePath: string;
+  readonly nextSteps: readonly string[];
+}
+
+/** The answer of `--yes`: the prepared plan, one named refusal, or an unknown state. */
+export type TakeoverPrepareResult =
+  | ({ readonly outcome: 'prepared'; readonly handoverPath: string; readonly handoverWritten: boolean } & TakeoverPlan)
+  | Exclude<TakeoverPlanResult, { readonly outcome: 'planned' }>
+  | { readonly outcome: 'refused'; readonly reason: 'driver-lease-live' | 'run-changed' }
+  | ({ readonly outcome: 'refused'; readonly reason: TakeoverCreateRefusalReason } & Partial<TakeoverLookFirst>)
+  | ({ readonly outcome: 'unknown'; readonly reason: string } & TakeoverLookFirst);
 
 type ReadFact<T> =
   | { readonly outcome: 'read'; readonly value: T }
@@ -351,25 +397,42 @@ function boundedHandover(lines: readonly string[]): string {
   return kept === '' ? HANDOVER_TRUNCATION_LINE : `${kept}${suffix}`;
 }
 
-function nextSteps(
-  runId: string,
-  workOrderId: string,
-  baseBranch: string,
-  clone: string,
-  branchName: string,
-  worktreePath: string,
-  runWorktreePath: string,
-  lastCommit: string,
-): string[] {
+interface NextStepFacts {
+  readonly runId: string;
+  readonly workOrderId: string;
+  readonly baseBranch: string;
+  readonly host: string;
+  readonly clone: string;
+  readonly branchName: string;
+  readonly worktreePath: string;
+  readonly runWorktreePath: string;
+  readonly lastCommit: string;
+}
+
+/** The steps that make the worktree, or once it is made (`handoverPath` given) the ones that follow. */
+function worktreeSteps(facts: NextStepFacts, handoverPath: string | null): string[] {
+  if (handoverPath === null) {
+    return [
+      `git -C ${shellQuote(facts.clone)} worktree add -b ${shellQuote(facts.branchName)} ${shellQuote(facts.worktreePath)} ${shellQuote(facts.lastCommit)}`,
+    ];
+  }
+  return [
+    `The new worktree is on ${facts.host}; the handover file is on the machine that ran this command.`,
+    `cd ${shellQuote(facts.worktreePath)} && yarn install --immutable  # the dependencies are not installed yet`,
+  ];
+}
+
+function nextSteps(facts: NextStepFacts, handoverPath: string | null): string[] {
+  const { runId, workOrderId, baseBranch, branchName, worktreePath, runWorktreePath } = facts;
   const bodyLine = `Work order: ${workOrderId}`;
   return [
     `The conductor may resume a parked run; fleet-v2 conductor stop ${runId} prevents that.`,
     'The close accepts a stopped run; fleet-v2 conductor close-work-order --bind-external needs a run that has ended.',
     `fleet-v2 conductor stop ${runId}`,
     `git -C ${shellQuote(runWorktreePath)} status --short  # the run's own worktree may hold edits after the last collected commit`,
-    `git -C ${shellQuote(clone)} worktree add -b ${shellQuote(branchName)} ${shellQuote(worktreePath)} ${shellQuote(lastCommit)}`,
+    ...worktreeSteps(facts, handoverPath),
     `git -C ${shellQuote(worktreePath)} push --set-upstream origin ${shellQuote(branchName)}`,
-    `gh pr create --base ${shellQuote(baseBranch)} --head ${shellQuote(branchName)} --title ${shellQuote(bodyLine)} --body-file ${shellQuote('<handover-file>')}  # the body starts with: ${bodyLine}`,
+    `gh pr create --base ${shellQuote(baseBranch)} --head ${shellQuote(branchName)} --title ${shellQuote(bodyLine)} --body-file ${shellQuote(handoverPath ?? '<handover-file>')}  # the body starts with: ${bodyLine}`,
     `fleet-v2 conductor close-work-order --work-order-id ${shellQuote(workOrderId)} --pr '<pr-number>' --merge-sha '<merge-sha>' --bind-external --yes`,
   ];
 }
@@ -474,9 +537,10 @@ function pathsDecision(
 
 /**
  * The pure decision over the records read: a plan, one named refusal, or an unreadable store. It
- * never reads a store, takes a lock or writes anything.
+ * never reads a store, takes a lock or writes anything. With `handoverPath` the next steps are the
+ * ones that follow once the worktree is made and that file is written.
  */
-export function planTakeover(facts: TakeoverFacts): TakeoverPlanResult {
+export function planTakeover(facts: TakeoverFacts, handoverPath: string | null = null): TakeoverPlanResult {
   const run = runDecision(facts);
   if (!run.ok) {
     return run.result;
@@ -525,7 +589,6 @@ export function planTakeover(facts: TakeoverFacts): TakeoverPlanResult {
   const { briefPath, runWorktreePath, worktreePath } = paths.value;
   const findings = findingPlans(run.value);
   const handover = boundedHandover(handoverLines(order.value.id, briefPath, findings, attemptPlan.value));
-  const baseBranch = resolveWorkOrderBaseBranch(order.value);
   const workOrderId = oneLine(order.value.id);
   return {
     outcome: 'planned',
@@ -542,16 +605,17 @@ export function planTakeover(facts: TakeoverFacts): TakeoverPlanResult {
     attempts: attemptPlan.value,
     pullRequest: pullRequestPlan(facts.pullRequest),
     handover,
-    nextSteps: nextSteps(
-      run.value.runId,
+    nextSteps: nextSteps({
+      runId: run.value.runId,
       workOrderId,
-      baseBranch,
-      clone.value.path,
+      baseBranch: resolveWorkOrderBaseBranch(order.value),
+      host: oneLine(host.value),
+      clone: clone.value.path,
       branchName,
       worktreePath,
       runWorktreePath,
       lastCommit,
-    ),
+    }, handoverPath),
   };
 }
 
@@ -653,7 +717,13 @@ async function readAttempts(
   return { outcome: 'read', value: attempts };
 }
 
-async function readFacts(runtime: FleetCliRuntime, runId: string, stateDir: string): Promise<TakeoverFacts> {
+/** Reads every record. A `knownPullRequest` is reused, so a second read never waits for the forge. */
+async function readFacts(
+  runtime: FleetCliRuntime,
+  runId: string,
+  stateDir: string,
+  knownPullRequest?: ReadPullRequestResult,
+): Promise<TakeoverFacts> {
   const stores = laneStores(runtime, stateDir);
   const runRead = await capture(() => stores.runs.get(runId));
   if (runRead.outcome !== 'read') {
@@ -686,49 +756,235 @@ async function readFacts(runtime: FleetCliRuntime, runId: string, stateDir: stri
     workOrder: workOrder === null ? unreadable() : { outcome: 'read', value: workOrder },
     attempts,
     profile,
-    pullRequest: await readPullRequest(runtime, run, workOrder),
+    pullRequest: knownPullRequest ?? await readPullRequest(runtime, run, workOrder),
   };
 }
 
-/** Parse the one accepted option shape and decode its value once. */
-function runArgument(argv: readonly string[]): string | null {
-  let candidate: unknown;
-  if (argv.length === 0 || (argv[0] === '--run' && argv.length === 1)) {
-    candidate = {};
-  } else if (argv[0] !== '--run' || argv.length !== 2) {
-    return null;
-  } else {
-    candidate = { run: argv[1] };
+interface TakeoverArguments {
+  readonly run: string;
+  /** The new file of `--yes --handover`, or null for the dry run. */
+  readonly handover: string | null;
+}
+
+/** The options as one plain record, or null when one is unknown, repeated or lacks its value. */
+function optionRecord(argv: readonly string[]): Record<string, unknown> | null {
+  const options = new Map<string, unknown>();
+  const words = [...argv];
+  while (words.length > 0) {
+    const word = words.shift();
+    const isFlag = word === '--yes';
+    if ((!isFlag && word !== '--run' && word !== '--handover') || options.has(word) || (!isFlag && words.length === 0)) {
+      return null;
+    }
+    options.set(word, isFlag ? true : words.shift());
   }
-  const decoded = TAKEOVER_ARGUMENTS_CODEC.decode(candidate);
+  return Object.fromEntries([...options].map(([name, value]) => [name.slice(2), value]));
+}
+
+/** Decode the arguments once; `--yes` and `--handover` are accepted only together. */
+function takeoverArguments(argv: readonly string[]): TakeoverArguments | null {
+  const decoded = TAKEOVER_ARGUMENTS_CODEC.decode(optionRecord(argv));
   if (!decoded.ok || !LANE_RUN_ID_PATTERN.test(decoded.value.run)) {
     return null;
   }
-  return decoded.value.run;
+  const { run, yes, handover } = decoded.value;
+  if ((yes === undefined) !== (handover === undefined)) {
+    return null;
+  }
+  return { run, handover: handover ?? null };
 }
 
-/** `conductor takeover --run <runId>`: one JSON document; 0 for a plan, 1 for a refusal or unknown. */
+/** Whether the path is absolute and plain, names nothing yet (not even a link) and has an existing folder. */
+async function isNewFilePath(path: string): Promise<boolean> {
+  if (!isPlainPath(path)) {
+    return false;
+  }
+  try {
+    await lstat(path);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      return false;
+    }
+  }
+  try {
+    return (await stat(dirname(path))).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function lookFirst(plan: TakeoverPlan): TakeoverLookFirst {
+  return {
+    host: plan.host,
+    branchName: plan.branchName,
+    worktreePath: plan.worktreePath,
+    nextSteps: [
+      `Look at ${plan.worktreePath} on ${plan.host} first: the worktree or its branch may have been made.`,
+      `git -C ${shellQuote(plan.clone)} worktree list`,
+      `git -C ${shellQuote(plan.clone)} branch --list ${shellQuote(plan.branchName)}`,
+    ],
+  };
+}
+
+/** Create the planned worktree; null when it was created. The adapter bounds every command it runs. */
+async function createWorktree(
+  runtime: FleetCliRuntime,
+  plan: TakeoverPlan,
+  recordedHost: AttemptRunnerRecord,
+): Promise<TakeoverPrepareResult | null> {
+  let answer: Awaited<ReturnType<FleetCliRuntime['conductor']['takeoverWorkspace']['createWorktreeOnNewBranch']>>;
+  try {
+    answer = await runtime.conductor.takeoverWorkspace.createWorktreeOnNewBranch({
+      clonePath: plan.clone,
+      // The plan puts the worktree directly under the stored root.
+      worktreeRoot: dirname(plan.worktreePath),
+      worktreePath: plan.worktreePath,
+      branchName: plan.branchName,
+      startCommit: plan.lastCommit,
+      recordedHost,
+    });
+  } catch {
+    return { outcome: 'unknown', reason: 'create-failed', ...lookFirst(plan) };
+  }
+  if (answer.outcome === 'created') {
+    return null;
+  }
+  const { outcome, reason } = answer;
+  if (outcome === 'unknown') {
+    return { outcome, reason, ...lookFirst(plan) };
+  }
+  const known = CREATE_REFUSAL_REASONS.find((entry) => entry === reason);
+  if (known === undefined) {
+    return { outcome: 'unknown', reason: 'create-refusal-unrecognised', ...lookFirst(plan) };
+  }
+  return REFUSED_AFTER_ADD.has(known)
+    ? { outcome, reason: known, ...lookFirst(plan) }
+    : { outcome, reason: known };
+}
+
+type GuardedCreation = { readonly created: TakeoverPlan } | { readonly stopped: TakeoverPrepareResult };
+
+/** Under the guard: read again, refuse any difference from the first read, then create the worktree. */
+async function replanAndCreate(
+  runtime: FleetCliRuntime,
+  stateDir: string,
+  runId: string,
+  first: TakeoverFacts,
+  handoverPath: string,
+): Promise<GuardedCreation> {
+  const facts = await readFacts(runtime, runId, stateDir, first.pullRequest);
+  const plan = planTakeover(facts, handoverPath);
+  if (plan.outcome === 'unknown') {
+    return { stopped: plan };
+  }
+  // The whole records are compared: a resume that is only journaled leaves the plan itself the same.
+  if (plan.outcome !== 'planned' || !isDeepStrictEqual(facts, first)) {
+    return { stopped: { outcome: 'refused', reason: 'run-changed' } };
+  }
+  const attempts = facts.attempts.outcome === 'read' ? facts.attempts.value : [];
+  const recordedHost = newestCollectedAttempt(attempts)?.runner ?? null;
+  if (recordedHost === null) {
+    return { stopped: { outcome: 'refused', reason: 'host-unknown' } };
+  }
+  const stopped = await createWorktree(runtime, plan, recordedHost);
+  return stopped === null ? { created: plan } : { stopped };
+}
+
+/** Write the handover to a new file only; false when it could not be written in full. */
+async function writeHandover(path: string, text: string): Promise<boolean> {
+  try {
+    await writeFile(path, text, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The `--yes` path, after a first read that could be planned from. */
+async function prepareTakeover(
+  runtime: FleetCliRuntime,
+  stateDir: string,
+  runId: string,
+  first: TakeoverFacts,
+  handoverPath: string,
+  nowIso: string,
+): Promise<TakeoverPrepareResult> {
+  // Kept outside the guard: a guard that fails after the creation must not hide what was created.
+  const answers: GuardedCreation[] = [];
+  await recordUnderDriverLeaseGuard(runtime, stateDir, nowIso, async () => {
+    answers.push(await replanAndCreate(runtime, stateDir, runId, first, handoverPath));
+  });
+  const [answer] = answers;
+  if (answer === undefined) {
+    return { outcome: 'refused', reason: 'driver-lease-live' };
+  }
+  if ('stopped' in answer) {
+    return answer.stopped;
+  }
+  const plan = answer.created;
+  const handoverWritten = await writeHandover(handoverPath, plan.handover);
+  const missing = 'The handover file was not written in full: put the handover text of this document in a file first.';
+  return {
+    ...plan,
+    outcome: 'prepared',
+    handoverPath,
+    handoverWritten,
+    nextSteps: handoverWritten ? plan.nextSteps : [missing, ...plan.nextSteps],
+  };
+}
+
+async function takeoverResult(
+  runtime: FleetCliRuntime,
+  stateDir: string,
+  { run, handover }: TakeoverArguments,
+  nowIso: string,
+): Promise<TakeoverPlanResult | TakeoverPrepareResult> {
+  let first: TakeoverFacts;
+  let plan: TakeoverPlanResult;
+  try {
+    first = await readFacts(runtime, run, stateDir);
+    plan = planTakeover(first);
+  } catch {
+    return unknownStore();
+  }
+  if (handover === null || plan.outcome !== 'planned') {
+    return plan;
+  }
+  return prepareTakeover(runtime, stateDir, run, first, handover, nowIso);
+}
+
+function exitCodeOf(result: TakeoverPlanResult | TakeoverPrepareResult): number {
+  const done = result.outcome === 'planned' || (result.outcome === 'prepared' && result.handoverWritten);
+  return done ? 0 : 1;
+}
+
+/**
+ * `conductor takeover --run <runId> [--yes --handover <abs file>]`: one JSON document; 0 for a plan
+ * or a complete preparation, 1 for a refusal, an unknown state or a handover that was not written.
+ */
 export async function takeoverCommand(
   argv: readonly string[],
   io: CliIo,
   runtime: FleetCliRuntime,
   options: ConductorCliOptions,
 ): Promise<number> {
-  const runId = runArgument(argv);
-  if (runId === null) {
-    io.stderr(`conductor takeover takes exactly --run <runId>\n${CONDUCTOR_HELP}\n`);
+  const parsed = takeoverArguments(argv);
+  if (parsed === null) {
+    io.stderr(`conductor takeover takes --run <runId>, alone or with both --yes and --handover <abs file>\n${CONDUCTOR_HELP}\n`);
     return 2;
   }
-  if (options.stateDir === undefined || options.stateDir.trim() === '') {
+  const { stateDir } = options;
+  if (stateDir === undefined || stateDir.trim() === '') {
     io.stderr(`conductor takeover needs a durable state directory (--state-dir or FLEET_STATE_DIR)\n${CONDUCTOR_HELP}\n`);
     return 2;
   }
-  let result: TakeoverPlanResult;
-  try {
-    result = planTakeover(await readFacts(runtime, runId, options.stateDir));
-  } catch {
-    result = unknownStore();
+  if (parsed.handover !== null && !(await isNewFilePath(parsed.handover))) {
+    io.stderr(`conductor takeover --handover takes the absolute path of a file that does not exist, in an existing folder\n${CONDUCTOR_HELP}\n`);
+    return 2;
   }
+  const nowIso = options.now !== undefined ? options.now() : new Date().toISOString();
+  const result = await takeoverResult(runtime, stateDir, parsed, nowIso);
   io.stdout(`${JSON.stringify(result)}\n`);
-  return result.outcome === 'planned' ? 0 : 1;
+  return exitCodeOf(result);
 }
