@@ -68,8 +68,13 @@ type PreparedAdd =
   | Refused
   | Unknown;
 
-const isObjectRecord = (value: unknown): value is Readonly<Record<string, unknown>> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
+const isObjectRecord = (value: unknown): value is Readonly<Record<string, unknown>> => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const length = Reflect.getOwnPropertyDescriptor(value, 'length');
+  return length === undefined || typeof length.value !== 'number';
+};
 
 export interface WorktreeRecreateAdapterOptions {
   readonly executorForRecordedHost: (recorded: AttemptRunnerRecord) => ExecutorForRecordedHostResult;

@@ -374,10 +374,12 @@ describe('createWorktreeOnNewBranch', () => {
         });
       }
     }
-    expect(await ws.createWorktreeOnNewBranch(request(env, { recordedHost: [] }))).toEqual({
-      outcome: 'refused',
-      reason: 'invalid-request',
-    });
+    for (const recordedHost of [[], arrayLike]) {
+      expect(await ws.createWorktreeOnNewBranch(request(env, { recordedHost }))).toEqual({
+        outcome: 'refused',
+        reason: 'invalid-request',
+      });
+    }
     expect(rec.calls).toHaveLength(0);
   });
 
