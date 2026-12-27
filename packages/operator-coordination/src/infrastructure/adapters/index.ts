@@ -17,7 +17,6 @@ export * from "./owner-key.js";
 export * from "./OwnerItemRepositoryAdapter.adapter.js";
 export * from "./OwnerKeyAdapter.adapter.js";
 export * from "./OwnerQuestionRepositoryAdapter.adapter.js";
-export * from "./PeerChannelRepositoryAdapter.adapter.js";
 export * from "./PermissionRequestRepositoryAdapter.adapter.js";
 export * from "./ProjectProfileRepositoryAdapter.adapter.js";
 export * from "./record-list-store.js";

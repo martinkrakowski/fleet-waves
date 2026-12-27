@@ -1,9 +1,8 @@
 /**
- * PB1: Peer message record, validators, depth cap, routing, and idempotency
- * digest.
+ * PB1: Peer message record, validators, depth cap, and idempotency digest.
  *
  * One peer message in `@fleet/operator-coordination`: closed fields, a depth
- * cap, role-or-session routing, a canonical idempotency digest, and a refusal
+ * cap, a canonical idempotency digest, and a refusal
  * when `summary` matches a `LANE_DIFF_SECRET_PATTERNS` rule. This module
  * grants nothing: it does not park, halt, merge, dispatch, or clear an
  * attention item. Storage, session `role` and `topics`, ports, and routes are
@@ -15,8 +14,8 @@
  * read, so no function here ever iterates a caller-supplied length. The UTF-8
  * byte walk and the seventeen `LANE_DIFF_SECRET_PATTERNS` probes run only on a
  * string the snapshot already capped at 4096 code units, and the walk stops as
- * soon as the running total passes 4096 bytes. The digest, idempotency,
- * routing, and raise operations copy only that already-capped, already-frozen
+ * soon as the running total passes 4096 bytes. The digest and idempotency
+ * operations copy only that already-capped, already-frozen
  * value: O(1) bounded work per call, no reflection on the original input.
  *
  * Hostile-input rule: nothing here throws and no getter or Proxy trap ever
@@ -86,14 +85,6 @@ export const PEER_MESSAGE_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
   maxArrayLength: 0,
   maxNodes: 32,
   maxStringLength: 4096,
-});
-
-export const PEER_AUDIENCE_SNAPSHOT_LIMITS: PlainDataLimits = Object.freeze({
-  maxDepth: 2,
-  maxKeys: 2,
-  maxArrayLength: 0,
-  maxNodes: 8,
-  maxStringLength: 128,
 });
 
 /** Every refusal code this module returns; a refusal is exactly `{ ok: false, code }`. */
@@ -250,10 +241,10 @@ const TOO_LARGE_REASONS: readonly PlainDataRefusalReason[] = [
 ];
 
 /**
- * The `WeakSet` of frozen records this module's parsers returned. Digest,
- * idempotency, routing, and depth raising accept only members, so a
- * hand-built plain object, a proxy, or a parser-refused value is always
- * `invalid-record`, never `replay`, `distinct`, or `reaches`.
+ * The `WeakSet` of frozen records this module's parsers returned. Digest and
+ * idempotency accept only members, so a hand-built plain object, a proxy, or
+ * a parser-refused value is always `invalid-record`, never `replay` or
+ * `distinct`.
  */
 const parsedRecords: WeakSet<object> = new WeakSet();
 
@@ -880,100 +871,4 @@ export function decidePeerIdempotency(
     return { ok: true, outcome: 'replay' };
   }
   return { ok: false, code: 'idempotency-mismatch' };
-}
-
-/**
- * Routes one parsed message to one audience. The audience is decoded with the
- * bounded snapshot kernel; because an audience is the caller's claim about
- * who is listening, any malformed audience — including a hostile one — is a
- * bad target, so every decode or shape failure is `invalid-target`, never
- * `reaches`. A valid audience is exactly `{ orchestratorId, role }` with the
- * id pattern and a sender role. On success `reaches` is a boolean: an `all`
- * target reaches every role including `observer`, a `primary` or `shadow`
- * target reaches only that role, and a `session` target reaches only its own
- * `orchestratorId`.
- */
-export function routePeerMessage(
-  message: unknown,
-  audience: unknown,
-  isProxy: IsProxy,
-):
-  | { readonly ok: true; readonly reaches: boolean }
-  | { readonly ok: false; readonly code: 'invalid-record' | 'invalid-target' } {
-  if (!isParsedRecord(message)) {
-    return { ok: false, code: 'invalid-record' };
-  }
-  let snapshot;
-  try {
-    snapshot = snapshotPlainData(audience, isProxy, PEER_AUDIENCE_SNAPSHOT_LIMITS);
-  } catch {
-    return { ok: false, code: 'invalid-target' };
-  }
-  if (!snapshot.ok) {
-    return { ok: false, code: 'invalid-target' };
-  }
-  const decoded: unknown = snapshot.value;
-  if (decoded === null || typeof decoded !== 'object' || Array.isArray(decoded)) {
-    return { ok: false, code: 'invalid-target' };
-  }
-  const audienceRecord = decoded as Readonly<Record<string, unknown>>;
-  const keys = Object.keys(audienceRecord);
-  if (keys.length !== 2 || !keys.includes('orchestratorId') || !keys.includes('role')) {
-    return { ok: false, code: 'invalid-target' };
-  }
-  const audienceId = audienceRecord.orchestratorId;
-  const audienceRole = audienceRecord.role;
-  if (
-    typeof audienceId !== 'string' || !PEER_MESSAGE_ID_PATTERN.test(audienceId) ||
-    typeof audienceRole !== 'string' ||
-    !(PEER_MESSAGE_SENDER_ROLES as readonly string[]).includes(audienceRole)
-  ) {
-    return { ok: false, code: 'invalid-target' };
-  }
-  const target = message.target;
-  if (target.kind === 'role') {
-    return { ok: true, reaches: target.role === 'all' || target.role === audienceRole };
-  }
-  return { ok: true, reaches: target.orchestratorId === audienceId };
-}
-
-/**
- * Raises one parsed peer message's reply depth by one, up to the cap. A
- * non-orchestrator sender, or a record already at depth 2, is
- * `peer-depth-exceeded`. Depth 0 or 1 returns a fresh frozen WeakSet-tracked
- * record with `depth + 1` and every other field copied — the input record is
- * never mutated, and `seq` is preserved only when the input had one. A value
- * that did not come from this module's parsers is `invalid-record`.
- */
-export function raisePeerReplyDepth(
-  message: unknown,
-):
-  | { readonly ok: true; readonly message: PeerMessageRecord }
-  | { readonly ok: false; readonly code: 'invalid-record' | 'peer-depth-exceeded' } {
-  if (!isParsedRecord(message)) {
-    return { ok: false, code: 'invalid-record' };
-  }
-  if (message.sender.kind !== 'orchestrator' || message.depth === 2) {
-    return { ok: false, code: 'peer-depth-exceeded' };
-  }
-  const raised: Record<string, unknown> = {
-    schemaVersion: message.schemaVersion,
-    messageId: message.messageId,
-    correlationId: message.correlationId,
-    depth: message.depth + 1,
-    sender: message.sender,
-    target: message.target,
-    kind: message.kind,
-    trigger: message.trigger,
-    urgency: message.urgency,
-    subject: message.subject,
-    summary: message.summary,
-    senderBinding: message.senderBinding,
-  };
-  if (message.seq !== undefined) {
-    raised.seq = message.seq;
-  }
-  const frozen = Object.freeze(raised) as unknown as PeerMessageRecord;
-  parsedRecords.add(frozen);
-  return { ok: true, message: frozen };
 }

@@ -1,3 +1,5 @@
+> **Dropped on 2026-12-26.** This plan is kept for reference only; its remaining units will not be built.
+
 # Plan: runner-native peer and shadow messaging bus
 
 Date: 2026-12-14. Status: revised draft for owner approval. Supersedes the design note `peer-shadow-bus-design.md` (2026-12-13).
