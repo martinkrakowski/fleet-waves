@@ -605,7 +605,7 @@ export interface QuarantineFs {
   ): Promise<void>;
   readdir(dirPath: string): Promise<string[]>;
   rm(targetPath: string, options?: { force?: boolean }): Promise<void>;
-  lstat?(targetPath: string): Promise<{ isFile(): boolean }>;
+  lstat?(targetPath: string): Promise<{ isFile(): boolean; isDirectory(): boolean }>;
 }
 
 /**
@@ -803,6 +803,18 @@ export async function keepQuarantineCopy(
   const existingPattern = new RegExp(
     `^${escapeRegExp(basename)}\\.\\d{8}T\\d{6}\\.\\d{3}Z-\\d+\\.${digest}(?:-dup\\d+)?$`,
   );
+  const lstat = fsImpl.lstat ?? fs.lstat;
+  try {
+    const stat = await lstat(quarantineDir);
+    if (!stat.isDirectory()) {
+      throw new Error('quarantine directory is not a real directory');
+    }
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new Error('quarantine directory is not a real directory');
+    }
+    // The directory may not exist yet; write a new copy.
+  }
   let entries: string[] = [];
   try {
     entries = await fsImpl.readdir(quarantineDir);

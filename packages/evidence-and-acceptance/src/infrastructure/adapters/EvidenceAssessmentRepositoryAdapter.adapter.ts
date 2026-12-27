@@ -246,17 +246,31 @@ function copyRecord(record: EvidenceAssessmentRecord): EvidenceAssessmentRecord 
 }
 
 function isAssessmentRecord(value: unknown): value is EvidenceAssessmentRecord {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const candidate = value as Partial<EvidenceAssessmentRecord>;
   return (
-    typeof value === 'object' &&
-    value !== null &&
-    typeof (value as { id?: unknown }).id === 'string' &&
-    typeof (value as { revision?: unknown }).revision === 'number'
+    typeof candidate.id === 'string' &&
+    typeof candidate.revision === 'number' &&
+    Array.isArray(candidate.requiredChecks) &&
+    Array.isArray(candidate.verificationReceipts) &&
+    Array.isArray(candidate.reviewReceipts) &&
+    Array.isArray(candidate.findingDispositions) &&
+    Array.isArray(candidate.blockers)
   );
 }
 
 /** The reader's record parser, shared with `fleet-v2 state check`. */
 export function parseAssessmentStateRecord(raw: unknown): EvidenceAssessmentRecord | undefined {
-  return isAssessmentRecord(raw) ? copyRecord(raw) : undefined;
+  if (!isAssessmentRecord(raw)) {
+    return undefined;
+  }
+  try {
+    return copyRecord(raw);
+  } catch {
+    return undefined;
+  }
 }
 
 export class EvidenceAssessmentRepositoryAdapter implements EvidenceAssessmentRepositoryPort {

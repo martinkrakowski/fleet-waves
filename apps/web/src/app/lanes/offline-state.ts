@@ -86,6 +86,23 @@ export interface LastKnownSnapshot {
   readonly observedAtIso: string;
 }
 
+/**
+ * Keeps the most recent live snapshot in client state. A fallback read never
+ * replaces what the API last answered.
+ */
+export function rememberLive<T extends LastKnownSnapshot>(
+  incoming: T,
+  previous: T | null,
+): T | null {
+  return incoming.source === "api" ? incoming : previous;
+}
+
+/** The offline notice, with the age counted to the failed read's server time. */
+export function offlineNotice(observedAtIso: string, nowMs: number): string {
+  const age = formatLastKnownAge(observedAtIso, nowMs);
+  return `offline, last known ${age ?? "at an unknown time"}, retrying`;
+}
+
 export interface ResolvedLastKnown<T> {
   readonly shown: T;
   readonly stale: boolean;

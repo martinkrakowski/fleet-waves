@@ -42,6 +42,7 @@ import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/Execut
 import { RegisterWorkOrderUseCase } from '../RegisterWorkOrderUseCase.use-case.js';
 import type { WorkOrderRepositoryPort } from '../../ports/out/WorkOrderRepositoryPort.out-port.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
+import { ResumeLaneRunUseCase } from '../ResumeLaneRunUseCase.use-case.js';
 import { EnqueueMergeUseCase } from '../EnqueueMergeUseCase.use-case.js';
 import { MergeQueueRepositoryAdapter } from '../../../infrastructure/adapters/MergeQueueRepositoryAdapter.adapter.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
@@ -988,6 +989,44 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
     expect(harness.enqueueRequests[0]!.entryId).toBe('MINTED00000000000000000001');
     const intents = (await journalOf(harness)).filter((entry) => entry.kind === 'intent' && entry.key === enqueueKey());
     expect(intents).toHaveLength(1);
+  });
+
+  /** The operator resumes the parked run; the lease is still the harness's own. */
+  async function resumeParked(harness: Harness): Promise<void> {
+    const resume = new ResumeLaneRunUseCase({
+      runRepo: harness.runRepo, runJournal: harness.runJournal, newUlid: harness.deps.newUlid,
+      forgeRead: harness.deps.forgeRead, attemptRepo: harness.attemptRepo,
+    });
+    expect((await resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: '01JB0000000000000000000091', nowIso: LATER })).outcome).toBe('resume-recorded');
+    expect((await resume.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: LATER })).outcome).toBe('resumed');
+  }
+
+  it('an open hand-off whose pull request stays unreadable waits, then parks, and a resume enqueues it once it can be read', async () => {
+    const harness = await queueHarness();
+    const askedAt = '2026-10-27T09:00:00.000Z';
+    await appendIntent(harness, enqueueKey(), 'MINTED00000000000000000001', askedAt);
+    harness.setForgeReadAnswer('throw');
+    expect(await advance(harness, { nowIso: '2026-10-27T09:44:59.000Z' })).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'merge-enqueue' });
+    expect(harness.enqueueRequests).toHaveLength(0);
+    expect(await resultsOf(harness, enqueueKey())).toEqual([]);
+    // While parked nothing parks a second time.
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect((await harness.runRepo.get(RUN_ID))?.parkCount).toBe(1);
+    await resumeParked(harness);
+    harness.setForgeReadAnswer(openPullRequestAtHead(7));
+    expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(harness.enqueueRequests.map((request) => request.entryId)).toEqual(['MINTED00000000000000000001']);
+  });
+
+  it('a resumed hand-off whose key an operator abandoned parks instead of waiting for the queue', async () => {
+    const harness = await queueHarness();
+    await appendIntent(harness, enqueueKey(), 'MINTED00000000000000000001', NOW);
+    await appendResult(harness, enqueueKey(), 'ambiguous', 'forge-ambiguous', NOW);
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'merge-enqueue' });
+    await resumeParked(harness);
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'step-refused', qualifier: 'merge-enqueue' });
+    expect(harness.enqueueRequests).toHaveLength(0);
   });
 
   it('a throwing enqueue leaves the intent open and the next advance asks again under the same entry id', async () => {

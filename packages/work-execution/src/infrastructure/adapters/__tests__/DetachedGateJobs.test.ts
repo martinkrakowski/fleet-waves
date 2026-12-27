@@ -3,7 +3,7 @@
 // conductor's per-job MAC is accepted: a forged or unsigned result is never a pass.
 
 import { createHmac, randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -12,11 +12,23 @@ import type { CommandExecutorPort, CommandRunResult } from '../../../application
 import { DetachedGateJobs, gateResultMacValid } from '../DetachedGateJobs.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const REF = 'a'.repeat(24) + '-c0';
 const ok = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
+/** Only ever reached by a broken job: nothing here is timed, so a slow host just takes longer. */
+const WAIT_BOUND_MS = 90_000;
 
-describe('DetachedGateJobs', () => {
+/** Repeats `read` until it answers something other than null; fails with `what` past the bound. */
+async function until<T>(what: string, read: () => Promise<T | null> | T | null): Promise<T> {
+  const end = Date.now() + WAIT_BOUND_MS;
+  for (;;) {
+    const value = await read();
+    if (value !== null) return value;
+    if (Date.now() > end) throw new Error(`never happened: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+describe('DetachedGateJobs', { timeout: 120_000 }, () => {
   let base: string;
   let root: string;
   let ptrace: string;
@@ -31,7 +43,8 @@ describe('DetachedGateJobs', () => {
     jobs = new DetachedGateJobs(new LocalExecutor(), { root, ptraceScopeFile: ptrace });
   });
   afterEach(() => {
-    rmSync(base, { recursive: true, force: true });
+    // This also ends a job still waiting in `untilReleased`.
+    rmSync(base, { recursive: true, force: true, maxRetries: 20, retryDelay: 50 });
   });
 
   const request = (argv: string[], over: { mode?: 'start' | 'read'; timeoutMs?: number; key?: string; jobRef?: string; runId?: string; maxOutputBytes?: number } = {}) => ({
@@ -39,22 +52,62 @@ describe('DetachedGateJobs', () => {
     jobRef: over.jobRef ?? REF,
     mode: over.mode ?? ('start' as const),
     key: over.key ?? key,
-    timeoutMs: over.timeoutMs ?? 60_000,
+    timeoutMs: over.timeoutMs ?? 600_000,
     argv,
     maxOutputBytes: over.maxOutputBytes ?? 1_000_000,
   });
   const dirOf = (ref = REF): string => join(root, ref);
+  const fileThere = (path: string): Promise<true> => until(path, () => (existsSync(path) ? true : null));
+  /** The wrapper's last act is to move its exit file into place, so the job is over once that is there. */
+  const ended = (ref = REF): Promise<true> => fileThere(join(dirOf(ref), 'exit'));
+  /**
+   * Shell text that holds a job until the test calls `release()`. It also ends by itself: once the cleanup has removed
+   * the base directory, after a failed assertion too, the command exits here and runs nothing that follows.
+   */
+  const untilReleased = (): string => `while [ ! -e "${base}/release" ]; do [ -d "${base}" ] || exit 1; sleep 0.05; done`;
+  const release = (): void => writeFileSync(join(base, 'release'), '');
+  /** Whether a process can still act: one that has ended but is not yet collected by its parent cannot. */
+  const canAct = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return stat.charAt(stat.lastIndexOf(')') + 2) !== 'Z';
+    } catch {
+      return false;
+    }
+  };
+  /**
+   * Waits until no process of this test's jobs is left. A start forks the job before it answers, and from that fork on
+   * every process of a job, down to a command that names a file in `base`, carries the `base` path in its arguments.
+   * So once none is left, a command that has not run never will.
+   */
+  const noJobProcessLeft = (): Promise<true> =>
+    until('the end of every job process', () => {
+      const left = readdirSync('/proc').some((name) => {
+        if (!/^\d+$/.test(name)) return false;
+        try {
+          return readFileSync(`/proc/${name}/cmdline`, 'utf8').includes(base);
+        } catch {
+          return false;
+        }
+      });
+      return left ? null : true;
+    });
 
   it('returns at once while the job runs, never starts it twice, and collects authenticated output and exit code', async () => {
     const counter = join(base, 'starts');
-    const argv = ['sh', '-c', `echo x >> "${counter}"; sleep 2; echo out; echo err >&2; exit 3`];
-    const t0 = Date.now();
+    const argv = ['sh', '-c', `echo x >> "${counter}"; ${untilReleased()}; echo out; echo err >&2; exit 3`];
+    // The job cannot end before `release()`, so an answer here is one that did not wait for it.
+    const startedAt = Date.now();
     expect((await jobs.poll(request(argv))).state).toBe('running');
-    expect(Date.now() - t0).toBeLessThan(1500);
+    // Not tight on purpose: a busy host takes seconds to run a shell, a start that waits for the held job never answers.
+    expect(Date.now() - startedAt).toBeLessThan(20_000);
     // A second start is refused (the directory exists), never a second run.
     const again = await jobs.poll(request(argv));
     expect(again.state).toBe('done');
-    await sleep(2600);
+    expect((await jobs.poll(request(argv, { mode: 'read' }))).state).toBe('running');
+    release();
+    await ended();
     const done = await jobs.poll(request(argv, { mode: 'read' }));
     expect(done.state).toBe('done');
     if (done.state === 'done') {
@@ -63,35 +116,44 @@ describe('DetachedGateJobs', () => {
       expect(done.run.stderr).toBe('err\n');
     }
     expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
-  }, 15_000);
+  });
 
   it('keeps job state outside any worktree, in a 0700 directory', async () => {
-    await jobs.poll(request(['sh', '-c', 'sleep 1']));
+    await jobs.poll(request(['true']));
     expect(readdirSync(root)).toEqual([REF]);
-    await sleep(200);
+    for (const dir of [root, dirOf()]) expect(statSync(dir).mode & 0o777, dir).toBe(0o700);
+    await ended();
   });
 
   it('a forged exit file is not a pass: the command that writes it still runs, the result fails the MAC', async () => {
-    const argv = ['sh', '-c', `echo "0 9999999999 ${'0'.repeat(64)}" > "${dirOf()}/exit"; sleep 1; exit 5`];
+    const forgery = `echo "0 9999999999 ${'0'.repeat(64)}" > "${base}/forged" && mv "${base}/forged" "${dirOf()}/exit"`;
+    const argv = ['sh', '-c', `${forgery}; ${untilReleased()}; exit 5`];
     expect((await jobs.poll(request(argv))).state).toBe('running');
-    await sleep(300);
+    // The command is held until `release()`, so the exit file that is there now is the forged one.
+    await ended();
     const forged = await jobs.poll(request(argv, { mode: 'read' }));
     expect(forged.state).toBe('done');
     if (forged.state === 'done') {
       expect(forged.run.exitCode).toBeNull();
       expect(forged.run.error).toMatch(/not authenticated/);
     }
-  }, 15_000);
+    release();
+    const code = await until('the genuine result', async () => {
+      const read = await jobs.poll(request(argv, { mode: 'read' }));
+      return read.state === 'done' ? read.run.exitCode : null;
+    });
+    expect(code).toBe(5);
+  });
 
   it('a result signed with another key is not a pass', async () => {
     const argv = ['sh', '-c', 'exit 0'];
     await jobs.poll(request(argv));
-    await sleep(800);
+    await ended();
     const wrong = await jobs.poll(request(argv, { mode: 'read', key: randomBytes(32).toString('hex') }));
     expect(wrong.state === 'done' && wrong.run.exitCode).toBeNull();
     const right = await jobs.poll(request(argv, { mode: 'read' }));
     expect(right.state === 'done' && right.run.exitCode).toBe(0);
-  }, 15_000);
+  });
 
   it('a job directory that already exists is refused, the command never runs, and nothing reads as passed', async () => {
     const ran = join(base, 'ran');
@@ -102,7 +164,7 @@ describe('DetachedGateJobs', () => {
     expect(started.state === 'done' && started.run.exitCode).toBeNull();
     const read = await jobs.poll(request(['sh', '-c', 'true'], { mode: 'read' }));
     expect(read.state === 'done' && read.run.exitCode).toBeNull();
-    await sleep(300);
+    await noJobProcessLeft();
     expect(readdirSync(base)).not.toContain('ran');
   });
 
@@ -110,19 +172,20 @@ describe('DetachedGateJobs', () => {
 
   it('an existing directory whose meta carries THIS run id is re-attached and polled, never started twice (H30)', async () => {
     const counter = join(base, 'starts');
-    const argv = ['sh', '-c', `echo x >> "${counter}"; sleep 1; exit 4`];
+    const argv = ['sh', '-c', `echo x >> "${counter}"; ${untilReleased()}; exit 4`];
     expect((await jobs.poll(request(argv, { runId: RUN }))).state).toBe('running');
     // The conductor lost its record and starts again under the same run: it re-attaches.
     const again = await jobs.poll(request(argv, { runId: RUN, key: randomBytes(32).toString('hex') }));
     expect(again.state).toBe('running');
-    await sleep(1800);
+    release();
+    await ended();
     const done = await jobs.poll(request(argv, { runId: RUN, key: randomBytes(32).toString('hex') }));
     // The original key is gone, so the finished result is not authenticated: unknown, never a pass.
     expect(done.state).toBe('done');
     expect(done.state === 'done' && done.run.exitCode).toBeNull();
     expect(done.state === 'done' && done.run.error).toMatch(/not authenticated/);
     expect(readFileSync(counter, 'utf8').trim().split('\n')).toHaveLength(1);
-  }, 15_000);
+  });
 
   it('a foreign pre-existing directory stays refused even when a run id is given (H30)', async () => {
     const ran = join(base, 'ran');
@@ -133,17 +196,29 @@ describe('DetachedGateJobs', () => {
     mkdirSync(dirOf('b'.repeat(24) + '-c0'), { recursive: true });
     const noMeta = await jobs.poll(request(['sh', '-c', `touch "${ran}"`], { runId: RUN, jobRef: 'b'.repeat(24) + '-c0' }));
     expect(noMeta.state === 'done' && noMeta.run.error).toMatch(/already exists/);
-    await sleep(300);
+    await noJobProcessLeft();
     expect(readdirSync(base)).not.toContain('ran');
   });
 
   it('a same-run start that finds the directory before its meta is written waits for the meta and re-attaches (H30)', async () => {
     mkdirSync(dirOf(), { recursive: true });
-    setTimeout(() => writeFileSync(join(dirOf(), 'meta'), `${Math.floor(Date.now() / 1000)} ${Math.floor(Date.now() / 1000) + 60} ${RUN}\n`), 500);
-    const result = await jobs.poll(request(['sh', '-c', 'true'], { runId: RUN }));
+    // The start's own wait calls `sleep`; this one writes the meta, so it appears only once the start is waiting for it.
+    const bin = join(base, 'bin');
+    mkdirSync(bin);
+    const now = Math.floor(Date.now() / 1000);
+    const meta = join(dirOf(), 'meta');
+    writeFileSync(join(bin, 'sleep'), `#!/bin/sh\necho "${now} ${now + 600} ${RUN}" > "${meta}.tmp" && mv "${meta}.tmp" "${meta}"\n`);
+    chmodSync(join(bin, 'sleep'), 0o755);
+    const local = new LocalExecutor();
+    const waiting = new DetachedGateJobs(
+      { run: (argv, options) => local.run(argv, { ...options, env: { PATH: bin + ':' + (process.env.PATH ?? '') } }) },
+      { root, ptraceScopeFile: ptrace },
+    );
+    const result = await waiting.poll(request(['sh', '-c', 'true'], { runId: RUN }));
+    expect(existsSync(meta)).toBe(true);
     // Not refused as foreign: the job has no pid yet, so it reads as running.
     expect(result.state).toBe('running');
-  }, 15_000);
+  });
 
   it('uses timeout and python3 at their trusted absolute paths, never a PATH lookalike (H30)', async () => {
     const shadow = join(base, 'shadow');
@@ -160,19 +235,35 @@ describe('DetachedGateJobs', () => {
     );
     const argv = ['sh', '-c', 'exit 0'];
     await shadowed.poll(request(argv));
-    await sleep(800);
+    await ended();
     const done = await shadowed.poll(request(argv, { mode: 'read' }));
     expect(done.state === 'done' && done.run.exitCode).toBe(0);
     expect(readdirSync(base)).not.toContain('shadow-used');
-  }, 15_000);
+  });
 
   it('kills a hung job at its deadline and reports the typed timeout, even when nobody polls', async () => {
     const sentinel = join(base, 'survived');
-    const argv = ['sh', '-c', `sleep 4; touch "${sentinel}"`];
-    expect((await jobs.poll(request(argv, { timeoutMs: 1000 }))).state).toBe('running');
-    await sleep(5500);
+    const pidFile = join(base, 'command-pid');
+    const argv = ['sh', '-c', `echo $$ > "${pidFile}"; ${untilReleased()}; touch "${sentinel}"`];
+    // A slow host may reach the deadline before the command has recorded its pid: start again with a longer one.
+    let timeoutMs = 1000;
+    let attempt = 0;
+    const pid = await until('a command that recorded its pid before the deadline', async () => {
+      const jobRef = `${'a'.repeat(24)}-c${attempt}`;
+      expect((await jobs.poll(request(argv, { timeoutMs, jobRef }))).state).toBe('running');
+      // Nobody polls and nobody releases the command: only the job's own deadline can end it.
+      await ended(jobRef);
+      const recorded = existsSync(pidFile) ? readFileSync(pidFile, 'utf8').trim() : '';
+      if (/^\d+$/.test(recorded)) return Number(recorded);
+      timeoutMs *= 2;
+      attempt += 1;
+      return null;
+    });
+    release();
+    await until('the end of the command itself', () => (canAct(pid) ? null : true));
     expect(readdirSync(base)).not.toContain('survived');
-    const done = await jobs.poll(request(argv, { mode: 'read', timeoutMs: 1000 }));
+    const jobRef = `${'a'.repeat(24)}-c${attempt}`;
+    const done = await jobs.poll(request(argv, { mode: 'read', timeoutMs, jobRef }));
     expect(done.state === 'done' && done.run.errorCode).toBe('timeout');
     expect(done.state).toBe('done');
     if (done.state === 'done') {
@@ -180,16 +271,18 @@ describe('DetachedGateJobs', () => {
       expect(done.run.errorCode).toBe('timeout');
       expect(done.run.error).toBe('gate job exceeded its deadline');
     }
-  }, 20_000);
+  });
 
   it('reports a job killed without an exit code as died, never as a pass', async () => {
-    const argv = ['sh', '-c', 'sleep 60'];
+    const argv = ['sh', '-c', `touch "${base}/started"; ${untilReleased()}`];
     await jobs.poll(request(argv));
-    await sleep(300);
+    await fileThere(join(base, 'started'));
     const pid = readFileSync(join(dirOf(), 'pid'), 'utf8').trim();
     process.kill(-Number(pid), 'SIGKILL');
-    await sleep(300);
-    const done = await jobs.poll(request(argv, { mode: 'read' }));
+    const done = await until('the killed job read as ended', async () => {
+      const read = await jobs.poll(request(argv, { mode: 'read' }));
+      return read.state === 'done' ? read : null;
+    });
     expect(done.state === 'done' && done.run.exitCode).toBeNull();
     expect(done.state).toBe('done');
     if (done.state === 'done') {
@@ -197,18 +290,13 @@ describe('DetachedGateJobs', () => {
       expect(done.run.errorCode).toBe('spawn-error');
       expect(done.run.error).toBe('gate job ended without an exit code');
     }
-  }, 15_000);
+  });
 
   it('refuses a FINISHED result with an empty or invalid MAC as unauthenticated', async () => {
     const argv = ['sh', '-c', 'exit 0'];
     await jobs.poll(request(argv));
-    // Wait until the wrapper has exited and written its own exit file, so it cannot overwrite the forgery.
-    let settled = await jobs.poll(request(argv, { mode: 'read' }));
-    for (let attempt = 0; attempt < 100 && settled.state !== 'done'; attempt += 1) {
-      await sleep(50);
-      settled = await jobs.poll(request(argv, { mode: 'read' }));
-    }
-    expect(settled.state).toBe('done');
+    // Wait until the wrapper has written its own exit file, so it cannot overwrite the forgery.
+    await ended();
     // A finished record with no MAC at all, then one with a MAC of the wrong value.
     for (const mac of ['', '0'.repeat(64)]) {
       writeFileSync(join(dirOf(), 'exit'), `0 9999999999 ${mac}\n`);
@@ -220,12 +308,12 @@ describe('DetachedGateJobs', () => {
         expect(done.run.error).toBe('gate job result is not authenticated');
       }
     }
-  }, 15_000);
+  });
 
   it('refuses a job whose output exceeds maxOutputBytes with max-buffer', async () => {
     const argv = ['sh', '-c', "head -c 2000 /dev/zero | tr '\\0' x; exit 0"];
     await jobs.poll(request(argv, { maxOutputBytes: 100 }));
-    await sleep(800);
+    await ended();
     const done = await jobs.poll(request(argv, { mode: 'read', maxOutputBytes: 100 }));
     expect(done.state).toBe('done');
     if (done.state === 'done') {
@@ -233,7 +321,7 @@ describe('DetachedGateJobs', () => {
       expect(done.run.errorCode).toBe('max-buffer');
       expect(done.run.error).toBe('gate job output exceeded its cap');
     }
-  }, 15_000);
+  });
 
   it('never runs the command when its pid cannot be recorded', async () => {
     const ran = join(base, 'ran');
@@ -248,21 +336,23 @@ describe('DetachedGateJobs', () => {
       { root, ptraceScopeFile: ptrace },
     );
     expect((await broken.poll(request(['sh', '-c', `touch "${ran}"`]))).state).toBe('running');
-    await sleep(800);
+    await ended();
+    await noJobProcessLeft();
     expect(readdirSync(base)).not.toContain('ran');
     const done = await broken.poll(request(['sh', '-c', 'true'], { mode: 'read' }));
     expect(done.state === 'done' && done.run.exitCode).toBeNull();
-  }, 15_000);
+  });
 
   it('refuses to run the command when ptrace_scope is 0 or unreadable (fail closed)', async () => {
     const ran = join(base, 'ran');
     writeFileSync(ptrace, '0\n');
     await jobs.poll(request(['sh', '-c', `touch "${ran}"`]));
-    await sleep(800);
+    await ended();
+    await noJobProcessLeft();
     expect(readdirSync(base)).not.toContain('ran');
     const done = await jobs.poll(request(['sh', '-c', 'true'], { mode: 'read' }));
     expect(done.state === 'done' && done.run.exitCode).toBeNull();
-  }, 15_000);
+  });
 
   it('treats a journalled job whose directory is gone as lost and starts nothing', async () => {
     const ran = join(base, 'ran');
@@ -273,7 +363,7 @@ describe('DetachedGateJobs', () => {
       expect(done.run.errorCode).toBe('spawn-error');
       expect(done.run.error).toBe('gate job record is gone from the host');
     }
-    await sleep(300);
+    await noJobProcessLeft();
     expect(readdirSync(base)).not.toContain('ran');
   });
 
