@@ -1,12 +1,15 @@
 // Implemented for lane bk-usecases-adapters (migration step 6); refined for lane o1-shelf (plan D1):
-// the secret-pattern refusal moved here and scans every text field of an entry before any provider.
+// the secret-pattern refusal moved here and scans every string value of an entry before any provider.
 /**
  * KeeperPublicationAdapter implements KeeperPublicationPort: attributed
  * keeper entries go to an injected publish callback or an optional local
  * shelf file (`keepers-shelf.json`) under stateDir. Before any provider
- * runs, every text field of the entry (claimText, dispositionReason and
- * every string inside checks and reuses) is scanned against SECRET_PATTERNS;
- * a matching entry is refused with `retryable: false` and written nowhere.
+ * runs, every string value and every object key of the entry (path prefixes,
+ * checker id and unknown fields included) is scanned raw and whitespace-folded against
+ * `containsSecretShape` and `LANE_DIFF_SECRET_PATTERNS`; a matching entry is
+ * refused with `retryable: false` and written nowhere. An entry over 10 MB
+ * in its stored JSON form, or nested deeper than 64 levels, is refused the
+ * same way, each with its own reason.
  * When an injected publish callback fails or throws and fallbackToShelfFile
  * is enabled, entries are also appended to stateDir/keepers-shelf.json for
  * reconciliation. Failed delivery is returned for reconciliation —
@@ -15,7 +18,11 @@
 
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { SECRET_PATTERNS } from '@fleet/shared';
+import {
+  LANE_DIFF_SECRET_PATTERNS,
+  containsSecretShape,
+  normaliseForScreen,
+} from '@fleet/shared';
 import { withFileLock, writeJsonAtomically } from './file-store.js';
 import type { KnowledgeEntryRecord } from '../../domain/knowledge-records.js';
 import type {
@@ -56,12 +63,9 @@ export class KeeperPublicationAdapter implements KeeperPublicationPort {
     }
 
     // Refusal runs before any provider: a refused keeper is written nowhere.
-    if (entryMatchesSecretPattern(request.entry)) {
-      return {
-        outcome: 'failed',
-        reason: 'keeper text matches a secret pattern; not published',
-        retryable: false,
-      };
+    const refusal = screenEntry(request.entry);
+    if (refusal !== null) {
+      return { outcome: 'failed', reason: refusal, retryable: false };
     }
 
     if (this.deps?.publish) {
@@ -121,11 +125,9 @@ export class KeeperPublicationAdapter implements KeeperPublicationPort {
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
     // Defense in depth: a refused keeper is written nowhere, even if a future
     // call path reaches the shelf append directly.
-    if (entryMatchesSecretPattern(entry)) {
-      return {
-        ok: false,
-        reason: 'keeper text matches a secret pattern; not published',
-      };
+    const refusal = screenEntry(entry);
+    if (refusal !== null) {
+      return { ok: false, reason: refusal };
     }
     const shelfPath = join(stateDir, SHELF_FILE);
     try {
@@ -156,51 +158,78 @@ export class KeeperPublicationAdapter implements KeeperPublicationPort {
   }
 }
 
-/** True when any text field of the entry matches a secret pattern. */
-function entryMatchesSecretPattern(entry: KnowledgeEntryRecord): boolean {
-  return collectEntryTextFields(entry).some((text) =>
-    SECRET_PATTERNS.some((pattern) => pattern.test(text)),
-  );
+const SECRET_REASON = 'keeper text matches a secret pattern; not published';
+const TOO_LARGE_REASON = 'keeper entry is larger than 10 MB in its stored form; not published';
+const TOO_DEEP_REASON = 'keeper entry is nested deeper than 64 levels; not published';
+
+/** The entry itself is level 0. An ordinary one nests two levels below it; the margin is for new fields. */
+const MAX_ENTRY_DEPTH = 64;
+
+/** Bytes of the entry in the JSON text a shelf file with this one entry holds. */
+const MAX_STORED_BYTES = 10_000_000;
+
+/** The reason the entry must not be published, or null. The bounds are settled before any text is scanned. */
+function screenEntry(entry: KnowledgeEntryRecord): string | null {
+  const refusal = walkBounds(entry, 0, { left: MAX_STORED_BYTES });
+  if (refusal !== null) return refusal;
+  if (!fitsStoredForm(entry)) return TOO_LARGE_REASON;
+  return hasSecretText(entry) ? SECRET_REASON : null;
 }
 
 /**
- * Collects every text field of an entry: claimText, dispositionReason and
- * every string inside checks and reuses (walked recursively so nested
- * records stay covered).
+ * The depth, and a first estimate of the size that is never above the stored
+ * one, so that a far larger entry is refused without being serialized.
  */
-function collectEntryTextFields(entry: KnowledgeEntryRecord): string[] {
-  const texts: string[] = [];
-  if (typeof entry.claimText === 'string') {
-    texts.push(entry.claimText);
+function walkBounds(value: unknown, depth: number, budget: { left: number }): string | null {
+  if (depth > MAX_ENTRY_DEPTH) return TOO_DEEP_REASON;
+  budget.left -= typeof value === 'string' ? value.length + 1 : 1;
+  if (budget.left < 0) return TOO_LARGE_REASON;
+  for (const child of childrenOf(value)) {
+    const refusal = walkBounds(child, depth + 1, budget);
+    if (refusal !== null) return refusal;
   }
-  if (typeof entry.dispositionReason === 'string') {
-    texts.push(entry.dispositionReason);
-  }
-  for (const group of [entry.checks, entry.reuses]) {
-    if (!Array.isArray(group)) continue;
-    for (const record of group) {
-      collectStrings(record, texts);
-    }
-  }
-  return texts;
+  return null;
 }
 
-function collectStrings(value: unknown, into: string[]): void {
-  if (typeof value === 'string') {
-    into.push(value);
-    return;
+/** Measures the text itself: escapes, keys, indentation and multi-byte characters all count. */
+function fitsStoredForm(entry: KnowledgeEntryRecord): boolean {
+  try {
+    return Buffer.byteLength(JSON.stringify([entry], null, 2), 'utf8') <= MAX_STORED_BYTES;
+  } catch (error) {
+    // The text would be longer than one string can be.
+    if (error instanceof RangeError) return false;
+    throw error;
   }
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      collectStrings(item, into);
-    }
-    return;
-  }
-  if (value !== null && typeof value === 'object') {
-    for (const item of Object.values(value)) {
-      collectStrings(item, into);
-    }
-  }
+}
+
+/** True when any string value or object key matches. Call only on an entry within the bounds. */
+function hasSecretText(value: unknown): boolean {
+  if (typeof value === 'string') return matchesSecretText(value);
+  return keysOf(value).some(matchesSecretText) || childrenOf(value).some(hasSecretText);
+}
+
+function keysOf(value: unknown): readonly string[] {
+  return value === null || typeof value !== 'object' || Array.isArray(value) ? [] : Object.keys(value);
+}
+
+function childrenOf(value: unknown): readonly unknown[] {
+  if (value === null || typeof value !== 'object') return [];
+  return Array.isArray(value) ? value : Object.values(value);
+}
+
+/** Whitespace that folding would change: anything but single plain spaces. */
+const FOLDABLE = /\s\s|[^\S ]/;
+
+function matchesSecretText(text: string): boolean {
+  if (matchesSecretShape(text)) return true;
+  return FOLDABLE.test(text) && matchesSecretShape(normaliseForScreen(text));
+}
+
+function matchesSecretShape(text: string): boolean {
+  return (
+    containsSecretShape(text)
+    || LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(text))
+  );
 }
 
 /** Returns the parsed shelf keepers, an empty array when absent, or a failure reason string. */
