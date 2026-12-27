@@ -18,7 +18,7 @@ import type { ParkCause, ParkCausesState } from '../../../domain/park-causes.js'
 import { PARK_CAUSE_PROVIDER_CODES, parkReasonHasCauses } from '../../../domain/park-causes.js';
 import { preserveParkedWorktree } from './park-preserve.js';
 import { classifyPark } from '../../../domain/park-class.js';
-import { decideConductorReviewOutcome, } from '../../../domain/lane-run-decider.js';
+import { decideStoredReviewOutcome, type StoredReviewRun } from '../../../domain/stored-review-outcome.js';
 import { buildLaneRunStepKey, laneRunParkLabelKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { ParkDetailCode } from '../../../domain/park-label.js';
 import { autoParkLabel, citationClearedAtLatestReviewHead, escalationRefusalOf, parkDetailCodeOf, parkLabelOf, seatParkCountOf } from '../../../domain/park-label.js';
@@ -373,8 +373,8 @@ export async function releaseWorkOrderAtEnd(ctx: AdvanceStepContext,
  * round-2` or `acceptance-rejected`), read once at park time and frozen on
  * the parked record (GB2 correction 2, RV3 req (d)). The review kinds are
  * ordered by `parkedFrom` and the attempts are walked newest-first to the
- * latest collected head; the first review receipt whose severity outcome is
- * `failed` supplies the causing blocking findings through
+ * latest collected head; the first review receipt that still blocks
+ * (`decideStoredReviewOutcome`) supplies the causing blocking findings through
  * `causingParkFindingsView` (guaranteed non-empty when a blocking receipt is
  * found).
  *
@@ -424,6 +424,13 @@ async function blockerFindingsFor(
         ? ['pre-merge', 'code-review', 'brief-check']
         : ['code-review', 'brief-check', 'pre-merge'];
   let sawUnavailableOrThrow = false;
+  // An unreadable journal lifts nothing: a failed receipt then stays a cause, as recorded.
+  let run: StoredReviewRun = { runId: record.runId, round: record.round, entries: [] };
+  try {
+    run = { ...run, entries: await ctx.deps.runJournal.listForRun(record.runId) };
+  } catch {
+    // Kept without entries on purpose (see above).
+  }
   for (const kind of kinds) {
     let found: FindLatestReceiptOfKindResult;
     try {
@@ -436,7 +443,7 @@ async function blockerFindingsFor(
       sawUnavailableOrThrow = true;
       continue;
     }
-    if (found.outcome === 'found' && decideConductorReviewOutcome(found.receipt).outcome === 'failed') {
+    if (found.outcome === 'found' && decideStoredReviewOutcome(found.receipt, run) === 'failed') {
       const caused = causingParkFindingsView(found.receipt.findings);
       return caused.length > 0 ? caused : null;
     }
@@ -466,7 +473,7 @@ async function blockerFindingsFor(
           });
           if (
             byRequest.outcome === 'found' &&
-            decideConductorReviewOutcome(byRequest.receipt).outcome === 'failed'
+            decideStoredReviewOutcome(byRequest.receipt, run) === 'failed'
           ) {
             const caused = causingParkFindingsView(byRequest.receipt.findings);
             return caused.length > 0 ? caused : null;
