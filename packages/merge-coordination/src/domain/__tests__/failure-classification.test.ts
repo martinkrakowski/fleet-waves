@@ -77,6 +77,39 @@ describe('classifyGateOutcome', () => {
     expect(result.ok).toBe(false);
   });
 
+  it('refuses a null gate outcome without throwing', () => {
+    for (const input of [null, undefined, 42, 'nope', []]) {
+      expect(classifyGateOutcome(input as unknown as GateOutcomeInput)).toEqual({
+        ok: false,
+        reason: 'gate outcome input must be an object',
+      });
+    }
+  });
+
+  it('refuses a member list that is not an array', () => {
+    for (const list of [null, undefined, 42, 'nope', {}, { length: 1, 0: member(1, 'a') }]) {
+      const input = { ...outcome('failed'), members: list } as unknown as GateOutcomeInput;
+      expect(classifyGateOutcome(input)).toEqual({ ok: false, reason: 'gate outcome needs at least one batch member' });
+    }
+  });
+
+  it('refuses an outcome without a member list', () => {
+    expect(classifyGateOutcome({ result: 'failed' } as unknown as GateOutcomeInput)).toEqual({
+      ok: false,
+      reason: 'gate outcome needs at least one batch member',
+    });
+  });
+
+  it('refuses a sparse member list', () => {
+    const sparse: BatchMemberRecord[] = [member(1, 'a')];
+    sparse[2] = member(3, 'c');
+    expect(1 in sparse).toBe(false);
+    expect(classifyGateOutcome({ ...outcome('failed'), members: sparse })).toEqual({
+      ok: false,
+      reason: 'batch member must be a plain object',
+    });
+  });
+
   it('refuses a malformed member such as { prNumber: 0, headSha: "" }', () => {
     const result = classifyGateOutcome({
       result: 'failed',
