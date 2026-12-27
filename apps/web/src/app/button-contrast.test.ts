@@ -1,5 +1,5 @@
 /**
- * Contrast contracts for button and dialog tone colours.
+ * Contrast contracts for button and dialog tone colours and the selected ring.
  *
  * The checks read the three stylesheets as text and resolve every custom
  * property from the theme block being checked. They take the colours from the
@@ -24,6 +24,17 @@ const read = (...parts: string[]) =>
 const GLOBALS = read(APP_DIR, "globals.css");
 const BUTTON = read(REPO_ROOT, "packages", "ui", "src", "Button.module.css");
 const ALERT = read(REPO_ROOT, "packages", "ui", "src", "AlertBox.module.css");
+
+/** Every rule that draws the ring of a selected row or card. */
+const SELECTED_RINGS = [
+  { css: read(APP_DIR, "lanes", "lanes.module.css"), selector: ".laneSel", base: ".lane" },
+  {
+    css: read(APP_DIR, "brief", "brief.module.css"),
+    selector: '.woItem[aria-current="true"]',
+    base: ".woItem",
+  },
+  { css: read(APP_DIR, "attempt", "attempt.module.css"), selector: ".siblingCurrent", base: ".sibling" },
+];
 
 const THEMES = ["light", "dark"] as const;
 const TONES = ["neutral", "accent", "ok", "warn", "danger", "decision"] as const;
@@ -310,6 +321,65 @@ describe("button and dialog tone contrast", () => {
         resolve({ value: "var(--bg-surface)" }, vars, where),
       );
       expect(ratio, `${where}: ${ratio.toFixed(2)} to 1`).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+});
+
+/** The only declaration of `name` under exactly this selector, at any depth; a second one is refused. */
+function declared(css: string, selector: string, name: string): string {
+  const values = [...css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, found]) => found.trim() === selector)
+    .flatMap(([, , body]) => body.split(";"))
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith(`${name}:`))
+    .map((line) => line.slice(name.length + 1).trim());
+  if (values.length !== 1) {
+    throw new Error(`${selector}: ${values.length} declarations of ${name}`);
+  }
+  return values[0];
+}
+
+describe("selected ring contrast", () => {
+  const vars = (theme: (typeof THEMES)[number]) => themeTokens(GLOBALS, theme);
+
+  it.each(SELECTED_RINGS)(
+    "$selector reaches 3 to 1 against its fill, its halo and the page surfaces in the light theme",
+    ({ css, selector, base }) => {
+      const light = vars("light");
+      const ring = resolve({ value: declared(css, selector, "border-color") }, light, selector);
+      const halo = declared(css, selector, "box-shadow").match(/^0 0 0 3px (var\(--[\w-]+\))$/)?.[1];
+      const failures: string[] = [];
+      const check = (source: Source, name: string) => {
+        const ratio = contrast(ring, resolve(source, light, selector));
+        if (ratio < 3) {
+          failures.push(`${name}: ${ratio.toFixed(2)} to 1`);
+        }
+      };
+      check({ value: declared(css, base, "background") }, "fill");
+      for (const surface of SURFACES) {
+        check({ value: surface }, surface);
+        check({ value: required(halo, `${selector} halo`), over: surface }, `halo on ${surface}`);
+      }
+      expect(failures).toEqual([]);
+    },
+  );
+
+  it("the keyboard focus ring is wider than every selected ring and stands off the control", () => {
+    const width = (value: string) => Number(value.match(/^(\d+)px solid /)?.[1]);
+    const focus = width(declared(GLOBALS, ":focus-visible", "outline"));
+    for (const { css, base } of SELECTED_RINGS) {
+      expect(focus, base).toBeGreaterThan(width(declared(css, base, "border")));
+    }
+    expect(declared(GLOBALS, ":focus-visible", "outline-offset")).toMatch(/^[1-9]\d*px$/);
+  });
+
+  it("the keyboard focus ring and the selected ring differ in colour in the light theme", () => {
+    const light = vars("light");
+    const focus = declared(GLOBALS, ":focus-visible", "outline").replace(/^\d+px solid /, "");
+    const focusColour = resolve({ value: focus }, light, "focus ring");
+    for (const { css, selector } of SELECTED_RINGS) {
+      const ring = resolve({ value: declared(css, selector, "border-color") }, light, selector);
+      expect(contrast(focusColour, ring), selector).toBeGreaterThan(2);
     }
   });
 });
