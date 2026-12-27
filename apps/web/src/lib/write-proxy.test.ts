@@ -1528,7 +1528,7 @@ describe("proxyWriteOperation with an injected registry", () => {
       [[{ sent: false }], [{ sent: false }]],
       ["sent", "sent"],
     ]) {
-      const { fetchImpl } = mintingFetch({ upstreamStatus: 500, upstreamBody });
+      const { fetchImpl } = mintingFetch({ upstreamStatus: 422, upstreamBody });
       const result = await proxyWriteOperation({
         request: writeRequest(webSessionId, body),
         body,
@@ -1537,7 +1537,7 @@ describe("proxyWriteOperation with an injected registry", () => {
         store,
         registry: TEST_REGISTRY,
       });
-      expect(result).toStrictEqual({ status: 500, body: relayed });
+      expect(result).toStrictEqual({ status: 422, body: relayed });
     }
   });
 
@@ -1554,6 +1554,146 @@ describe("proxyWriteOperation with an injected registry", () => {
       registry: TEST_REGISTRY,
     });
     expect(result).toEqual({ status: 422, body: { error: "nope" } });
+  });
+});
+
+describe("proxyWriteOperation upstream answer status and body", () => {
+  const BODY = { operationId: "append-evidence", params: { attemptId: "a1" } };
+  const FIXED_SERVER_ERROR = { error: "the api boundary failed the request" };
+  const UNREADABLE_ANSWER = { error: "the api boundary answer was unreadable" };
+  const OVERSIZED_ANSWER = { error: "the api boundary answer exceeded the allowed size" };
+  const SERVER_MARKER = "upstream-diagnostic-marker";
+
+  /** A stream that counts pulls and cancels, for proving whether a body was read. */
+  function unreadBody(status: number, headers: Record<string, string> = {}, bytes = 65_536) {
+    const chunk = new TextEncoder().encode("u".repeat(bytes));
+    const cancel = vi.fn();
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulls += 1;
+          controller.enqueue(chunk.slice());
+        },
+        cancel,
+      },
+      { highWaterMark: 0 },
+    );
+    return { response: new Response(stream, { status, headers }), cancel, pulled: () => pulls };
+  }
+
+  async function writeWith(answer: Response) {
+    const store = new WebSessionStore();
+    const webSessionId = await createSession(store);
+    const { fetchImpl, calls } = makeFetch((url) =>
+      url.endsWith("/sessions/exchange")
+        ? jsonResponse(200, { token: SAMPLE_BEARER, scopes: ["message"] })
+        : answer,
+    );
+    const result = await proxyWriteOperation({
+      request: writeRequest(webSessionId, BODY),
+      body: BODY,
+      apiBaseUrl: API_BASE,
+      fetchImpl,
+      store,
+      registry: TEST_REGISTRY,
+    });
+    return { result, store, webSessionId, calls };
+  }
+
+  it("answers a fixed body for a server error", async () => {
+    const serverCases: Array<{ status: number; answer: Response }> = [
+      { status: 500, answer: jsonResponse(500, { error: SERVER_MARKER, sent: false, extra: "detail" }) },
+      { status: 502, answer: textResponse(502, `<html>${SERVER_MARKER}</html>`) },
+      {
+        status: 503,
+        answer: textResponse(503, `{"__proto__":{"marker":"${SERVER_MARKER}"},"unknown":true}`),
+      },
+      { status: 504, answer: jsonResponse(504, SERVER_MARKER) },
+      { status: 599, answer: jsonResponse(599, { "0": "a", length: 1 }) },
+    ];
+    for (const { status, answer } of serverCases) {
+      const { result, store, webSessionId, calls } = await writeWith(answer);
+      expect(result).toStrictEqual({ status, body: FIXED_SERVER_ERROR });
+      expect(JSON.stringify(result)).not.toContain(SERVER_MARKER);
+      expect(result.body).not.toHaveProperty("sent");
+      expect(store.get(webSessionId)).not.toBeNull();
+      expect(calls.filter((call) => !call.url.endsWith("/sessions/exchange"))).toHaveLength(1);
+    }
+
+    const declared = unreadBody(503, { "content-length": "2000000" });
+    expect((await writeWith(declared.response)).result).toStrictEqual({
+      status: 503,
+      body: FIXED_SERVER_ERROR,
+    });
+    expect(declared.pulled()).toBe(0);
+    expect(declared.cancel).toHaveBeenCalledTimes(1);
+
+    const endless = unreadBody(500);
+    expect((await writeWith(endless.response)).result).toStrictEqual({
+      status: 500,
+      body: FIXED_SERVER_ERROR,
+    });
+    expect(endless.pulled()).toBe(0);
+    expect(endless.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the refusal body of a client error", async () => {
+    const clientCases: Array<{ status: number; body: unknown; expected: unknown }> = [
+      {
+        status: 400,
+        body: { error: "bad params", detail: "attemptId" },
+        expected: { error: "bad params", detail: "attemptId" },
+      },
+      { status: 403, body: { error: "forbidden", sent: false }, expected: { error: "forbidden" } },
+      {
+        status: 422,
+        body: { error: "conflict", code: "STALE_HEAD", extra: ["one", "two"] },
+        expected: { error: "conflict", code: "STALE_HEAD", extra: ["one", "two"] },
+      },
+      { status: 429, body: ["slow down", 1], expected: ["slow down", 1] },
+      { status: 422, body: null, expected: null },
+      { status: 422, body: "refused", expected: "refused" },
+      { status: 422, body: 42, expected: 42 },
+      { status: 422, body: false, expected: false },
+      { status: 422, body: { "0": "a", length: 1 }, expected: { "0": "a", length: 1 } },
+      { status: 422, body: { unknownKey: null }, expected: { unknownKey: null } },
+    ];
+    for (const { status, body, expected } of clientCases) {
+      const { result } = await writeWith(jsonResponse(status, body));
+      expect(result).toStrictEqual({ status, body: expected });
+      expect(result.body).not.toEqual(FIXED_SERVER_ERROR);
+    }
+  });
+
+  it("keeps the existing unreadable and oversized results below 500", async () => {
+    for (const status of [400, 422]) {
+      for (const text of [
+        "<html>upstream-marker</html>",
+        "",
+        '{"__proto__":{"marker":1}}',
+        `${"[".repeat(9)}${"]".repeat(9)}`,
+      ]) {
+        expect((await writeWith(textResponse(status, text))).result).toStrictEqual({
+          status,
+          body: UNREADABLE_ANSWER,
+        });
+      }
+      expect((await writeWith(new Response(null, { status }))).result).toStrictEqual({
+        status,
+        body: UNREADABLE_ANSWER,
+      });
+      expect((await writeWith(textResponse(status, JSON.stringify("x".repeat(1_048_576 - 1))))).result)
+        .toStrictEqual({ status: 502, body: OVERSIZED_ANSWER });
+    }
+
+    const declared = unreadBody(422, { "content-length": "2000000" });
+    expect((await writeWith(declared.response)).result).toStrictEqual({
+      status: 502,
+      body: OVERSIZED_ANSWER,
+    });
+    expect(declared.pulled()).toBe(0);
+    expect(declared.cancel).toHaveBeenCalledTimes(1);
   });
 });
 

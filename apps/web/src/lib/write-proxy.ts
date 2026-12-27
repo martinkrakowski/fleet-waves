@@ -987,6 +987,15 @@ export async function proxyWriteOperation(input: ProxyWriteInput): Promise<Proxy
     };
   }
 
+  if (upstream.status >= 500) {
+    discard(upstream.body);
+    // The write may have been carried out, so never claim it was not sent.
+    return {
+      status: upstream.status,
+      body: { error: "the api boundary failed the request" },
+    };
+  }
+
   const answer = await readBoundedUpstreamJson(endedBy(upstream, signal), MAX_WRITE_ANSWER_BYTES);
   if (answer.ok) {
     return { status: upstream.status, body: withoutSentMark(answer.value) };
