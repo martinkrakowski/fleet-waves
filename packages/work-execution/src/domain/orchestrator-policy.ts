@@ -10,10 +10,10 @@
  * The rules of record, in the order of precedence that decides a code:
  * `mode-invalid`, `source-unavailable`, `snapshot-truncated`,
  * `snapshot-conflict`, `facts-unknown`, `halted`, `unknown-id`, `owner-hold`,
- * `run-not-stoppable`, `finding-not-open`, `lane-not-ready`, `lane-busy`,
- * `tier2-needs-fable-brief`, `no-capacity`, `park-handled-by-conductor`,
- * `run-not-terminal`, `run-not-parked`, `close-open-pr`, `duplicate-proposal`,
- * `cap-exceeded`. The first rule that
+ * `run-not-stoppable`, `not-stuck`, `run-active`, `finding-not-open`,
+ * `lane-not-ready`, `lane-busy`, `tier2-needs-fable-brief`, `no-capacity`,
+ * `park-handled-by-conductor`, `run-not-terminal`, `run-not-parked`,
+ * `close-open-pr`, `duplicate-proposal`, `cap-exceeded`. The first rule that
  * refuses a proposal sets its code, so a proposal carries exactly one code.
  * `shadow` and `act` decide the same way: shadow records what act would have
  * done.
@@ -33,9 +33,10 @@
  * and its own limits bound it. A hostile or malformed input is the typed
  * refusal `malformed-input`.
  *
- * Cost: one plain-data snapshot (one enumeration of every own key and every
- * list) plus O(runs x units) to attribute each run to its lane and
- * O(proposals) to decide them. Every list is capped at its stated maximum:
+ * Cost: one plain-data snapshot of the input (one enumeration of every own key
+ * and every list), one shared stuck answer per run row, O(runs x units) to
+ * attribute each run to its lane and O(proposals) to decide them. Every list is
+ * capped at its stated maximum:
  * the proposals at `ORCHESTRATOR_TICK_PROPOSALS_MAX`, the snapshot lists at
  * the snapshot builder's own caps and the capacity list at eight rows; a
  * longer capacity list is refused from the length of its copy, before any row
@@ -45,7 +46,7 @@
 import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 
 import type { OrchestratorProposal } from './orchestrator-proposal.js';
-import type { OrchestratorSnapshot, OrchestratorSource } from './orchestrator-snapshot.js';
+import type { OrchestratorRunStuck, OrchestratorSnapshot, OrchestratorSource } from './orchestrator-snapshot.js';
 import {
   ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES,
   ORCHESTRATOR_SNAPSHOT_FINDINGS_MAX,
@@ -54,6 +55,7 @@ import {
   ORCHESTRATOR_SNAPSHOT_OPEN_PRS_MAX,
   ORCHESTRATOR_SNAPSHOT_RUNS_MAX,
   ORCHESTRATOR_SNAPSHOT_UNITS_MAX,
+  orchestratorRunStuck,
 } from './orchestrator-snapshot.js';
 import { isTerminalLaneRunState } from './value-objects/LaneRunState.vo.js';
 
@@ -74,6 +76,8 @@ export type OrchestratorPolicyRefusal =
   | 'unknown-id'
   | 'owner-hold'
   | 'run-not-stoppable'
+  | 'not-stuck'
+  | 'run-active'
   | 'finding-not-open'
   | 'lane-not-ready'
   | 'lane-busy'
@@ -210,7 +214,24 @@ const POLICY_LIMITS = Object.freeze({
 /** The most host capacity rows a snapshot may carry; a longer list is malformed. */
 const POLICY_CAPACITY_MAX = 8;
 
-interface PolicyRun {
+type PolicyStopMode = 'graceful' | 'force' | 'none' | null;
+
+type PolicyPendingIntent =
+  | { readonly step: string; readonly reconciliation: 'unread' | 'ambiguous' }
+  | 'none'
+  | null;
+
+/** The five stop facts of one frozen run row, with the shared stuck answer taken beside them. */
+interface PolicyStopFacts {
+  readonly minutesInState: number | null;
+  readonly minutesSinceActivity: number | null;
+  readonly stageLimitMinutes: number | null;
+  readonly pendingIntent: PolicyPendingIntent;
+  readonly stopMode: PolicyStopMode;
+  readonly stuck: OrchestratorRunStuck;
+}
+
+interface PolicyRun extends PolicyStopFacts {
   readonly runId: string;
   readonly round: number;
   readonly workOrderId: string | null;
@@ -375,6 +396,79 @@ function nullableNumber(record: Record<string, unknown>, key: string): number | 
   return value;
 }
 
+const STOP_MODES: ReadonlySet<string> = new Set(['graceful', 'force', 'none']);
+
+/**
+ * A whole minute count from 0, or null for an absent or null fact, undefined
+ * for a wrong type. A count above the snapshot's bound is well typed here:
+ * the shared stuck rule reads it as unknown.
+ */
+function optionalMinute(record: Record<string, unknown>, key: string): number | null | undefined {
+  if (!Object.hasOwn(record, key) || record[key] === null) {
+    return null;
+  }
+  const value = record[key];
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/** The recorded stop mode, null when absent or null, undefined for a wrong type. */
+function optionalStopMode(record: Record<string, unknown>): PolicyStopMode | undefined {
+  if (!Object.hasOwn(record, 'stopMode') || record.stopMode === null) {
+    return null;
+  }
+  const value = record.stopMode;
+  return typeof value === 'string' && STOP_MODES.has(value) ? value as PolicyStopMode : undefined;
+}
+
+/** The recorded pending intent, null when absent or null, undefined for a wrong type. */
+function optionalPendingIntent(record: Record<string, unknown>): PolicyPendingIntent | undefined {
+  if (!Object.hasOwn(record, 'pendingIntent') || record.pendingIntent === null) {
+    return null;
+  }
+  const value = record.pendingIntent;
+  if (value === 'none') {
+    return 'none';
+  }
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const { step, reconciliation } = value;
+  if (typeof step !== 'string' || (reconciliation !== 'unread' && reconciliation !== 'ambiguous')) {
+    return undefined;
+  }
+  return { step, reconciliation };
+}
+
+/**
+ * Reads the five stop facts of one frozen run row and takes the shared stuck
+ * answer once, beside them. The row is already frozen plain data, so the proxy
+ * detector cannot fire on it.
+ */
+function parseStopFacts(record: Record<string, unknown>): PolicyStopFacts | null {
+  const minutesInState = optionalMinute(record, 'minutesInState');
+  const minutesSinceActivity = optionalMinute(record, 'minutesSinceActivity');
+  const stageLimitMinutes = optionalMinute(record, 'stageLimitMinutes');
+  const pendingIntent = optionalPendingIntent(record);
+  const stopMode = optionalStopMode(record);
+  if (
+    minutesInState === undefined ||
+    minutesSinceActivity === undefined ||
+    stageLimitMinutes === undefined ||
+    pendingIntent === undefined ||
+    stopMode === undefined
+  ) {
+    return null;
+  }
+  return {
+    minutesInState,
+    minutesSinceActivity,
+    stageLimitMinutes,
+    pendingIntent,
+    stopMode,
+    stuck: orchestratorRunStuck(record, () => false),
+  };
+}
+
 /** Reads one run of the frozen snapshot. A wrong field type is a malformed input. */
 function parseRun(value: unknown): PolicyRun | null {
   if (!isRecord(value)) {
@@ -397,7 +491,11 @@ function parseRun(value: unknown): PolicyRun | null {
   if (workOrderId === undefined || parkReason === undefined || ownerHold === undefined || prNumber === undefined) {
     return null;
   }
-  return { runId, round, state, workOrderId, parkReason, ownerHold, prNumber };
+  const stopFacts = parseStopFacts(value);
+  if (stopFacts === null) {
+    return null;
+  }
+  return { runId, round, state, workOrderId, parkReason, ownerHold, prNumber, ...stopFacts };
 }
 
 /** Reads one work unit of the frozen snapshot. */
@@ -833,6 +931,17 @@ function uniqueRows<T>(
   return { rows: [...byId.values()], conflict };
 }
 
+/** Compares pending intents by value, never by record identity. */
+function samePendingIntent(left: PolicyPendingIntent, right: PolicyPendingIntent): boolean {
+  if (left === right) {
+    return true;
+  }
+  if (left === 'none' || left === null || right === 'none' || right === null) {
+    return false;
+  }
+  return left.step === right.step && left.reconciliation === right.reconciliation;
+}
+
 function sameRun(left: PolicyRun, right: PolicyRun): boolean {
   return (
     left.workOrderId === right.workOrderId &&
@@ -840,7 +949,12 @@ function sameRun(left: PolicyRun, right: PolicyRun): boolean {
     left.round === right.round &&
     left.parkReason === right.parkReason &&
     left.ownerHold === right.ownerHold &&
-    left.prNumber === right.prNumber
+    left.prNumber === right.prNumber &&
+    left.minutesInState === right.minutesInState &&
+    left.minutesSinceActivity === right.minutesSinceActivity &&
+    left.stageLimitMinutes === right.stageLimitMinutes &&
+    samePendingIntent(left.pendingIntent, right.pendingIntent) &&
+    left.stopMode === right.stopMode
   );
 }
 
@@ -1022,7 +1136,25 @@ function isStoppable(run: PolicyRun): boolean {
   return isTerminalLaneRunState(run.state) && run.prNumber !== null;
 }
 
-/** A stop. The run must be in the snapshot, not held by its owner, and in a state a stop may be proposed in. */
+/**
+ * The refusal from the five stop facts of a run in a stoppable state, or null
+ * when the stop may go on. A known stop mode of graceful or force comes before
+ * unknown facts; otherwise an unknown fact wins over the answer of a known one.
+ */
+function stopFactRefusal(run: PolicyRun): OrchestratorPolicyRefusal | null {
+  if (run.stopMode === 'graceful' || run.stopMode === 'force') {
+    return 'run-not-stoppable';
+  }
+  if (run.pendingIntent === null || run.stopMode === null || run.stuck === 'unknown') {
+    return 'facts-unknown';
+  }
+  if (run.stuck === 'within' || run.stuck === 'over' || run.stuck === 'waiting') {
+    return 'not-stuck';
+  }
+  return run.stuck === 'over-but-active' ? 'run-active' : null;
+}
+
+/** A stop. The run must be in the snapshot, not held by its owner, and stuck. */
 function decideStop(
   proposal: ParsedProposal,
   context: PolicyContext,
@@ -1039,6 +1171,13 @@ function decideStop(
   }
   if (!isStoppable(run)) {
     return 'run-not-stoppable';
+  }
+  // A terminal run with a recorded pull request skips the stuck check.
+  if ((ORCHESTRATOR_STOPPABLE_STATES as readonly string[]).includes(run.state)) {
+    const factRefusal = stopFactRefusal(run);
+    if (factRefusal !== null) {
+      return factRefusal;
+    }
   }
   if (state.stoppedRuns.has(run.runId)) {
     return 'duplicate-proposal';
