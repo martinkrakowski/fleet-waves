@@ -1439,13 +1439,13 @@ describe('ManageCutoverUseCase switch shadow parks', () => {
   it('answers deadline-exceeded when the deadline passes between the park append and the queue release, releasing nothing', async () => {
     const h = await harness({ seed: null, daemonPaused: true });
     await parkedEntry(h, 'octo', 'repo', 1);
-    const deadlineIso = new Date(Date.parse(NOW) + 30_000).toISOString();
+    const deadlineIso = QUEUE_DEADLINE;
     // The park intent append succeeds but moves the harness clock past the
     // deadline, so the guarded `applyMergeTransition` call answers `deadline`
     // before the queue is ever written.
     const realAppend = Object.getPrototypeOf(h.shadowParkJournal).append as CutoverJournalAdapter['append'];
     h.spies.shadowParkAppend.mockImplementationOnce(async (...args: Parameters<CutoverJournalAdapter['append']>) => {
-      h.clock.now = new Date(Date.parse(NOW) + 60_000).toISOString();
+      h.clock.now = new Date(Date.parse(deadlineIso) + 60_000).toISOString();
       return realAppend.apply(h.shadowParkJournal, args);
     });
     const useCase = useCaseWithReaders(h, { mergePolicy: shadowPolicy('octo/repo') });
@@ -1510,6 +1510,89 @@ describe('ManageCutoverUseCase switch shadow parks', () => {
     expect(h.spies.shadowParkAppend).not.toHaveBeenCalled();
     expect(h.spies.applyMergeTransition).not.toHaveBeenCalled();
     expect(await journalEntries(h, 'cutover/switch@0')).toEqual([]);
+  });
+
+  it('hands the caller deadline to every queue call of a switch', async () => {
+    const h = await harness({ seed: null, daemonPaused: true });
+    await parkedEntry(h, 'octo', 'repo', 1);
+    await parkedEntry(h, 'octo', 'repo', 2);
+    const callerDeadlineIso = new Date(Math.max(Date.now(), Date.parse(NOW)) + 300_000).toISOString();
+    const useCase = useCaseWithReaders(h, { mergePolicy: shadowPolicy('octo/repo') });
+    resetSpies(h);
+
+    const result = await useCase.execute(switchRequest({ deadlineIso: callerDeadlineIso }));
+    expect(result).toMatchObject({ outcome: 'completed', state: 'switched', releasedParks: 2, vetoHoldParks: 0 });
+    expect(h.spies.listMergeEntries).toHaveBeenCalledTimes(1);
+    expect(h.spies.listMergeEntries).toHaveBeenCalledWith({ deadlineIso: callerDeadlineIso });
+    expect(h.spies.applyMergeTransition).toHaveBeenCalledTimes(2);
+    for (const [command] of h.spies.applyMergeTransition.mock.calls) {
+      expect(command.deadlineIso).toBe(callerDeadlineIso);
+    }
+  });
+
+  it('uses the default queue deadline when the request has none', async () => {
+    const h = await harness({ seed: null, daemonPaused: true });
+    await parkedEntry(h, 'octo', 'repo', 1);
+    const useCase = useCaseWithReaders(h, { mergePolicy: shadowPolicy('octo/repo') });
+    resetSpies(h);
+
+    const beforeMs = Date.now();
+    const result = await useCase.execute(switchRequest());
+    const afterMs = Date.now();
+
+    expect(result).toMatchObject({ outcome: 'completed', state: 'switched', releasedParks: 1, vetoHoldParks: 0 });
+    expect(h.spies.listMergeEntries).toHaveBeenCalledTimes(1);
+    expect(h.spies.applyMergeTransition).toHaveBeenCalledTimes(1);
+    const listDeadlineMs = Date.parse(h.spies.listMergeEntries.mock.calls[0][0].deadlineIso);
+    const transitionDeadlineMs = Date.parse(h.spies.applyMergeTransition.mock.calls[0][0].deadlineIso);
+    expect(listDeadlineMs).toBeGreaterThanOrEqual(beforeMs + 60_000);
+    expect(listDeadlineMs).toBeLessThanOrEqual(afterMs + 60_000);
+    expect(transitionDeadlineMs).toBeGreaterThanOrEqual(beforeMs + 60_000);
+    expect(transitionDeadlineMs).toBeLessThanOrEqual(afterMs + 60_000);
+  });
+
+  it('stops with no further release once the queue reports the deadline passed', async () => {
+    // A transition refused for an expired deadline stops the release loop
+    // immediately with no further park intent, release, or cutover write.
+    const h = await harness({ seed: null, daemonPaused: true });
+    await parkedEntry(h, 'octo', 'repo', 1);
+    await parkedEntry(h, 'octo', 'repo', 2);
+    const callerDeadlineIso = new Date(Math.max(Date.now(), Date.parse(NOW)) + 300_000).toISOString();
+    h.spies.applyMergeTransition.mockResolvedValueOnce({ outcome: 'refused', reason: 'invalid-deadline' });
+    const useCase = useCaseWithReaders(h, { mergePolicy: shadowPolicy('octo/repo') });
+    resetSpies(h);
+
+    expect(await useCase.execute(switchRequest({ deadlineIso: callerDeadlineIso }))).toEqual({
+      outcome: 'unknown',
+      reason: 'merge-queue-write-failed',
+    });
+    expect(h.spies.applyMergeTransition).toHaveBeenCalledTimes(1);
+    expect(h.spies.applyMergeTransition.mock.calls[0][0].deadlineIso).toBe(callerDeadlineIso);
+    expect(h.spies.shadowParkAppend).toHaveBeenCalledTimes(1);
+    expect(h.spies.trainPauseSet).not.toHaveBeenCalled();
+    expect(h.spies.compareAndSet).not.toHaveBeenCalled();
+    const remaining = await h.mergeQueue.listMergeEntries({ deadlineIso: QUEUE_DEADLINE });
+    expect(remaining.every((entry) => entry.state === 'parked')).toBe(true);
+
+    // A queue list thrown because the caller's deadline has already passed
+    // against the queue clock returns merge-queue-unreadable with zero writes.
+    const listed = await harness({ seed: null, daemonPaused: true });
+    await parkedEntry(listed, 'octo', 'repo', 1);
+    const expiredAtQueue = new Date(Date.now() - 10_000).toISOString();
+    listed.clock.now = new Date(Date.now() - 60_000).toISOString();
+    const listedUseCase = useCaseWithReaders(listed, { mergePolicy: shadowPolicy('octo/repo') });
+    resetSpies(listed);
+
+    expect(await listedUseCase.execute(switchRequest({ deadlineIso: expiredAtQueue }))).toEqual({
+      outcome: 'unknown',
+      reason: 'merge-queue-unreadable',
+    });
+    expect(listed.spies.listMergeEntries).toHaveBeenCalledWith({ deadlineIso: expiredAtQueue });
+    expect(listed.spies.journalAppend).not.toHaveBeenCalled();
+    expect(listed.spies.shadowParkAppend).not.toHaveBeenCalled();
+    expect(listed.spies.applyMergeTransition).not.toHaveBeenCalled();
+    expect(listed.spies.trainPauseSet).not.toHaveBeenCalled();
+    expect(listed.spies.compareAndSet).not.toHaveBeenCalled();
   });
 });
 
