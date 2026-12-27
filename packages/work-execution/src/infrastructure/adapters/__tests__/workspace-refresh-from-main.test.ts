@@ -464,12 +464,17 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
       execFileSync('mkdir', ['-p', join(origin, 'nested')]);
       addExport(origin, 'main.ts');
 
+      const { executor, commands } = recording();
       const result = await new WorkspaceAdapter({
-        executor: realExecutor,
+        executor,
         barrelRegenerationArgv: ['sh', '-c', `${REGEN[2]}; git init --quiet nested`],
       }).refreshFromMain({ worktreePath: worktree, oldBaseCommit: baseCommit, headCommit: laneHead });
 
       expect(git(worktree, 'ls-files', '--stage', 'nested')).toContain('160000');
+      // The start of the refresh, before and after the regeneration.
+      const statuses = commands.filter((command) => command.includes('status --porcelain'));
+      expect(statuses).toHaveLength(3);
+      for (const status of statuses) expect(status).toContain('--ignore-submodules=dirty');
       expect(result).toEqual({ outcome: 'conflict' });
       expect(git(worktree, 'rev-parse', 'HEAD')).toBe(laneHead);
     }, 60_000);
