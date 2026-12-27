@@ -40,6 +40,8 @@ import {
   type PullRequestRef,
 } from '@fleet/work-execution';
 
+import { findMergeRepository } from '@fleet/installation';
+
 import type { FleetCliRuntime } from './composition.js';
 import { forgeRepositoryOf, premergeCarryCommand } from './conductor-premerge-carry.js';
 import { CONDUCTOR_HELP, type ConductorCliOptions } from './conductor.js';
@@ -397,7 +399,7 @@ interface AttestationCi {
  * The merge policy's answer for the installation's repository. An unreadable policy, no matching
  * repository or no configured poster ignores nothing, so a pending `premerge` still refuses.
  */
-async function attestationCiRule(runtime: FleetCliRuntime): Promise<AttestationCi> {
+export async function attestationCiRule(runtime: FleetCliRuntime): Promise<AttestationCi> {
   const strict: AttestationCi = { mustPass: [GATE_CONTEXT] };
   try {
     const repository = forgeRepositoryOf(runtime.installation);
@@ -405,7 +407,7 @@ async function attestationCiRule(runtime: FleetCliRuntime): Promise<AttestationC
     if (repository === undefined || answer.outcome !== 'known') {
       return strict;
     }
-    const entry = answer.repositories.find((candidate) => candidate.owner === repository.owner && candidate.repo === repository.repo);
+    const entry = findMergeRepository(answer.repositories, `${repository.owner}/${repository.repo}`);
     if (entry === undefined) {
       return strict;
     }
