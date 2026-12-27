@@ -2940,7 +2940,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
           );
         }
         const run = await budget.run(() =>
-          this.runCommand(executor, request.worktreePath, command, index, gateSlot, ciRunState, request.baseCommit),
+          this.runCommand(executor, request.worktreePath, command, index, gateSlot, ciRunState, request.baseCommit, request.platformRepository === true),
         );
         return run.ok
           ? run.value
@@ -3472,6 +3472,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     gateSlot: GateSlotConfiguration | undefined,
     ciRunState: CiGateRunState,
     baseCommit: string,
+    platformRepository: boolean,
   ): Promise<GatePredicateResult> {
     let started = this.nowMs();
     const name = commandName(command, index);
@@ -3683,7 +3684,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // PT1a: a failing command's output may name the file that failed; only the
     // screened, repo-relative path is carried, never the output.
     const failing = verdict === 'fail'
-      ? failingFileFields(readFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
+      ? failingFileFields(readFailingFiles(run.stdout, run.stderr, worktreePath, command.argv, platformRepository))
       : {};
     // GD2: only a failing command carries the bounded, redacted output tail.
     const tail = verdict === 'fail' ? boundedRedactedOutputTail(run.stdout, run.stderr) : undefined;
@@ -3720,7 +3721,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       detail: detailForCommand(run, command, coverage, worktreePath),
       coverage,
       ...(coverageVerdict === 'fail'
-        ? failingFileFields(readFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
+        ? failingFileFields(readFailingFiles(run.stdout, run.stderr, worktreePath, command.argv, platformRepository))
         : {}),
       ...(coverageTail === undefined ? {} : { outputTail: coverageTail }),
     };
