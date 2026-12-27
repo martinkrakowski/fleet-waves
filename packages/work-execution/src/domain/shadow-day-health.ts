@@ -747,11 +747,9 @@ function isCount(value: unknown): value is number {
 
 /**
  * For every kind of lane-run key, whether its intent may stay without a result
- * for good. Those are the control kinds: they are no external action, and the
- * journal never reads one as pending (`lane-run-journal.ts`'s
- * `pendingStepIntent`), so nothing settles one whose result was not written.
- * A stop never expects a result, and a park label's result is best effort. The
- * type names every kind, so a new kind does not compile until it is decided here.
+ * for good. The kinds that may are no external action, and the journal never
+ * reads one as pending (`lane-run-journal.ts`'s `pendingStepIntent`). The type
+ * names every kind, so a new kind does not compile until it is decided here.
  */
 const MAY_STAY_WITHOUT_RESULT: Readonly<Record<ParsedLaneRunKey['kind'], boolean>> = {
   stop: true,
@@ -759,16 +757,18 @@ const MAY_STAY_WITHOUT_RESULT: Readonly<Record<ParsedLaneRunKey['kind'], boolean
   'start-resume': true,
   request: true,
   reaper: true,
-  claim: true,
-  'park-label': true,
   step: false,
   premerge: false,
   'merge-enqueue': false,
   merge: false,
+  // The result is what makes a label count, and no other reader reports an intent that lost it.
+  'park-label': false,
+  // Nothing writes this kind yet: its writer decides, and until then an open one is reported.
+  claim: false,
 };
 
 /**
- * Whether `key` is of a control kind, whose open intent the grace check below
+ * Whether `key` is of a kind that may stay without a result, whose open intent the grace check below
  * must never flag as `unreconciled-intent`, whatever its age. A key that is
  * not a recognized lane-run key (for example a synthetic test key) is not a
  * control key and stays subject to the grace check.

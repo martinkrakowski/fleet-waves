@@ -862,8 +862,6 @@ describe('evaluateShadowStateIntegrity (S9)', () => {
       ['start-resume', `start-resume/a1b2c3d4e5f6@${HEAD}/0`],
       ['request', `request/${ULID}`],
       ['reaper', `reaper/${RUN}/dead-attempt@${ULID}`],
-      ['claim', `claim/${RUN}/claims-released@${ULID}`],
-      ['park-label', `${RUN}/park-label/${ULID}`],
     ])('passes a %s key, which may stay without a result', (kind, key) => {
       expect(parseLaneRunKey(key)?.kind).toBe(kind);
       expect(loneIntent(key)).toEqual(s9Eval('pass', 'state-consistent', { stateChecked: 5, journalKeys: 1 }));
@@ -874,6 +872,8 @@ describe('evaluateShadowStateIntegrity (S9)', () => {
       ['premerge', `${RUN}/r0/premerge@${HEAD}`],
       ['merge-enqueue', `${RUN}/r0/merge-enqueue@${HEAD}`],
       ['merge', `merge/a1b2c3d4e5f6/42/${HEAD}/merge-pr`],
+      ['park-label', `${RUN}/park-label/${ULID}`],
+      ['claim', `claim/${RUN}/claims-released@${ULID}`],
     ])('fails a %s key, whose result is owed', (kind, key) => {
       expect(parseLaneRunKey(key)?.kind).toBe(kind);
       expect(loneIntent(key)).toEqual(s9Eval('fail', 'unreconciled-intent', { stateChecked: 5, journalKeys: 1, unreconciledIntents: 1 }));
