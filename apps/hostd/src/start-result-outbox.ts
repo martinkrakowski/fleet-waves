@@ -1,4 +1,9 @@
 // Keeps the answer of a lane start on disk until it is confirmed, and remembers which starts are still in progress.
+//
+// The outbox never removes a result the reader has not taken: neither the age of an entry nor the number of
+// stored entries removes one. A reader that comes back after a day still finds the session id of the start it
+// asks about. The bound on the number of entries is kept by refusing a new result while the outbox is full,
+// and that refusal is reported, so a result never goes missing unnoticed.
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { chmod, link, lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
@@ -43,19 +48,26 @@ export type StartResultDecode =
 export type PutState = 'stored' | 'exists' | 'failed';
 
 export interface PutAnswer {
+  /** `stored` when the entry is on disk, `exists` when the job already has one, `failed` when it was not stored. */
   readonly state: PutState;
+  /** The number of results this call did not keep: one when the entry was not stored. */
   readonly dropped: number;
 }
 
 export interface QuarantineAnswer {
   readonly ok: boolean;
+  /** The number of quarantined entries that were removed to keep the bound of the set aside entries. */
   readonly dropped: number;
 }
 
 export interface StartResultOutbox {
+  /** Stores the answer of a start; the first answer of a job stays and a second one is refused as `exists`. */
   put(input: StartResultInput): Promise<PutAnswer>;
+  /** Every stored answer, oldest first. Nothing is removed: an answer stays until the reader confirms it. */
   list(): Promise<readonly StartResultEntry[]>;
+  /** The confirmation of the reader: the answer is taken and its file goes. */
   remove(jobId: string): Promise<boolean>;
+  /** Sets an answer aside: it stays on disk, is never listed and does not count towards the bound of the entries. */
   quarantine(jobId: string): Promise<QuarantineAnswer>;
 }
 
@@ -72,9 +84,9 @@ export interface RecordingLauncher extends LaneRunnerLauncher {
 const ENTRY_KEYS: readonly string[] = ['v', 'jobId', 'leaseId', 'epoch', 'at', 'result'];
 const RESERVED_NAMES: readonly string[] = ['__proto__', 'constructor', 'prototype'];
 const MAX_ENTRY_BYTES = 32 * 1024;
+/** The number of answers the outbox keeps; a further answer is refused, never traded for an older one. */
 const MAX_ENTRIES = 256;
 const MAX_QUARANTINED = 64;
-const ENTRY_TTL_MS = 24 * 60 * 60 * 1000;
 const CONFLICT_SUFFIX = '.conflict';
 const ENTRY_NAME = /^[0-9a-f]{64}$/;
 const CONFLICT_NAME = /^[0-9a-f]{64}\.conflict$/;
@@ -198,18 +210,17 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
     }
   };
 
-  const loadEntries = async (): Promise<Array<{ entry: StartResultEntry; filePath: string }>> => {
-    const loaded: Array<{ entry: StartResultEntry; filePath: string }> = [];
+  const loadEntries = async (): Promise<StartResultEntry[]> => {
+    const loaded: StartResultEntry[] = [];
     for (const name of await readNames()) {
       if (!ENTRY_NAME.test(name)) continue;
-      const filePath = path.join(directory, name);
-      const decoded = await readEntryFile(filePath);
+      const decoded = await readEntryFile(path.join(directory, name));
       if (!decoded.ok) continue;
       const expectedName = createHash('sha256').update(decoded.value.jobId).digest('hex');
       if (name !== expectedName) continue;
-      loaded.push({ entry: decoded.value, filePath });
+      loaded.push(decoded.value);
     }
-    loaded.sort((left, right) => left.entry.at - right.entry.at || left.entry.jobId.localeCompare(right.entry.jobId));
+    loaded.sort((left, right) => left.at - right.at || left.jobId.localeCompare(right.jobId));
     return loaded;
   };
 
@@ -227,12 +238,12 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
     return removed;
   };
 
-  const pruneEntries = async (): Promise<number> => {
-    const names = (await readNames()).filter((name) => ENTRY_NAME.test(name));
-    if (names.length <= MAX_ENTRIES) return 0;
-    const loaded = await loadEntries();
-    if (loaded.length <= MAX_ENTRIES) return 0;
-    return removeOldest(loaded, loaded.length - MAX_ENTRIES);
+  /** The number of answers the outbox holds; every one of them waits for the reader. */
+  const storedCount = async (): Promise<number> => {
+    const names = await readNames();
+    // A file that does not hold a readable answer counts too: the bound is on the directory, and a file
+    // that is not an answer never takes the place of an answer.
+    return names.filter((name) => ENTRY_NAME.test(name)).length;
   };
 
   const conflictAge = async (filePath: string): Promise<number> => {
@@ -248,6 +259,8 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
   const pruneConflicts = async (): Promise<number> => {
     const names = (await readNames()).filter((name) => CONFLICT_NAME.test(name));
     if (names.length <= MAX_QUARANTINED) return 0;
+    // The set aside entries are the reader's own: it asked for them to be kept apart, and the ones that
+    // do not fit are reported as dropped.
     const conflicts: Array<{ age: number; filePath: string }> = [];
     for (const name of names) {
       const filePath = path.join(directory, name);
@@ -283,6 +296,8 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
       await chmod(directory, 0o700);
       const finalPath = entryPath(input.jobId);
       if (await pathExists(`${finalPath}${CONFLICT_SUFFIX}`)) return { state: 'exists', dropped: 0 };
+      // The outbox is full: the new answer is refused, because an answer the reader has not taken is never removed.
+      if ((await storedCount()) >= MAX_ENTRIES) return { state: 'failed', dropped: 1 };
       tempPath = path.join(directory, `.tmp-${randomBytes(12).toString('hex')}`);
       await writeTemp(tempPath, makeEntry(input));
       try {
@@ -292,9 +307,9 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
         throw error;
       }
       await syncDirectory();
-      return { state: 'stored', dropped: await pruneEntries() };
+      return { state: 'stored', dropped: 0 };
     } catch {
-      return { state: 'failed', dropped: 0 };
+      return { state: 'failed', dropped: 1 };
     } finally {
       if (tempPath !== undefined) {
         try {
@@ -308,20 +323,9 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
 
   const list = async (): Promise<readonly StartResultEntry[]> => {
     try {
-      const current = now();
-      const kept: StartResultEntry[] = [];
-      for (const item of await loadEntries()) {
-        if (current - item.entry.at > ENTRY_TTL_MS) {
-          try {
-            await unlink(item.filePath);
-          } catch {
-            // An entry that cannot be removed is still not listed.
-          }
-        } else {
-          kept.push(item.entry);
-        }
-      }
-      return kept;
+      // Nothing is removed here: an answer stays on disk until the reader confirms it, so a reader that
+      // comes back late still finds the session id of the start it asks about.
+      return await loadEntries();
     } catch {
       return [];
     }
@@ -383,7 +387,7 @@ function notifyDropped(onDropped: (() => unknown) | undefined): void {
 
 /**
  * Wraps a launcher: every real start's answer is put in the outbox before the answer is returned, and `settled`
- * waits until no start is in progress.
+ * waits until no start is in progress. `onDropped` is called once, without a value, when an answer was not kept.
  */
 export function recordingLauncher(
   inner: LaneRunnerLauncher,
