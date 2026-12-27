@@ -108,6 +108,7 @@ import { spendCommands } from './commands/spend.js';
 import { laneCommand } from './commands/lane.js';
 import { tuiCommand, type TuiCommandOptions } from './tui/command.js';
 import { todoCommand, type TodoCliOptions } from './todo.js';
+import { trialCommand, type TrialCliOptions } from './trial.js';
 
 export { resolveRunnerSettings };
 
@@ -1286,6 +1287,7 @@ Commands:
   report weekly
   report lane-usage [--since <ISO>] [--until <ISO>] [--infra-usd-per-hour <n>] [--infra-rate-source <label>] [--infra-usd-measured <n>] [--infra-minutes <n>]
   report change-cost --input <file> [--since <ISO>] [--until <ISO>]
+  trial assign --trial <name> --arms <a,b[,c]> --work-order <id> | list --trial <name>
   relaunch inventory [--host <name>]
   relaunch plan [--host <name>] [--max-active-runs <n>] [--dispatch-stagger-ms <ms>] [--deadline <iso>] [--now <iso>]
   relaunch request-grant --plan-digest <64 hex> --policy-revision <revision> [--now <iso>]
@@ -1448,6 +1450,7 @@ export async function runCli(
   lifecycleOptions?: LifecycleCliOptions,
   todoOptions?: TodoCliOptions,
   setupOptions?: SetupCliOptions,
+  trialOptions?: TrialCliOptions,
 ): Promise<number> {
   try {
     const { stateDir, restArgv } = extractStateDirOption(
@@ -1544,6 +1547,13 @@ export async function runCli(
     }
     if (group === 'todo') {
       return await todoCommand(restArgv.slice(1), io, () => openTodoRuntime(stateDir, io, runtime), todoOptions);
+    }
+    // `trial` manages its own state directory record; it composes no runtime or installation.
+    if (group === 'trial') {
+      return await trialCommand(restArgv.slice(1), io, {
+        ...trialOptions,
+        stateDir: trialOptions?.stateDir ?? stateDir,
+      });
     }
     // The hostd group prints one host's agent configuration from the installation; it composes no runtime and opens no connection.
     if (group === 'hostd') {
