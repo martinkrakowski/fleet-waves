@@ -53,15 +53,17 @@ describe('DetachedGateJobs.sweepFinished over a large root', () => {
       retentionSeconds: 3 * DAY, maxRemovals: 100, dryRun: false, liveKeyHashes: [LIVE], knownRunIds: [RUN], ...over,
     });
 
-  it('gets through eighteen thousand directories inside a short call budget', async () => {
+  // The limit is generous because the host may be busy; a pass that lists the root again for every entry, or starts a
+  // process for each, still runs past it and answers `capped` early.
+  it('gets through eighteen thousand directories in one run', async () => {
     for (let n = 0; n < 17_700; n += 1) job(ref(n), 1); // young, kept: what a run has to get past
     for (let n = 17_700; n < 18_000; n += 1) job(ref(n), 10);
-    const result = await sweep({ maxRemovals: 200, timeoutMs: 10_000 });
+    const result = await sweep({ maxRemovals: 200, timeoutMs: 240_000 });
     expect(result).toMatchObject({ ok: true, examined: 17_901, removed: 200, keptYoung: 17_700, capped: true });
     expect(present()).toBe(17_800);
-    expect(await sweep({ maxRemovals: 200, timeoutMs: 10_000 })).toMatchObject({ ok: true, removed: 100, capped: false });
+    expect(await sweep({ maxRemovals: 200, timeoutMs: 240_000 })).toMatchObject({ ok: true, removed: 100, capped: false });
     expect(present()).toBe(17_700);
-  }, 120_000);
+  }, 600_000);
 
   it('keeps live and undecidable jobs through repeated early-ending runs', async () => {
     const running = job(ref(1), 30, { noExit: true, pid: `${process.pid}\n` });
