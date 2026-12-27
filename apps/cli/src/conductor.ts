@@ -67,6 +67,7 @@ import {
   type ConductorPassTraceInput,
   type ConductorPassTiming,
   slowestPhaseOf,
+  STORE_FILE_MAX_BYTES,
   type ConductorPassTracePort,
   type RunTelemetryMarkPort,
   type WorkOrderRecord,
@@ -2218,10 +2219,36 @@ function isEnoent(error: unknown): boolean {
   );
 }
 
+const DRY_RUN_STORE_READ_CHUNK_BYTES = 65_536;
+
+/**
+ * Read a dry-run store from its descriptor without reading past `STORE_FILE_MAX_BYTES`, including
+ * when the file grows after `fstat`. A larger file is refused rather than buffered whole.
+ */
+async function readBoundedDryRunStore(sourceFile: FileHandle, declaredSize: number): Promise<Buffer> {
+  if (declaredSize > STORE_FILE_MAX_BYTES) {
+    throw new Error('the dry-run state store source exceeds the store file size limit');
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  while (total <= STORE_FILE_MAX_BYTES) {
+    const remaining = Math.min(DRY_RUN_STORE_READ_CHUNK_BYTES, STORE_FILE_MAX_BYTES + 1 - total);
+    const chunk = Buffer.allocUnsafe(remaining);
+    const { bytesRead } = await sourceFile.read(chunk, 0, remaining, total);
+    if (bytesRead === 0) {
+      return Buffer.concat(chunks, total);
+    }
+    chunks.push(chunk.subarray(0, bytesRead));
+    total += bytesRead;
+  }
+  throw new Error('the dry-run state store source exceeds the store file size limit');
+}
+
 /**
  * Copy one dry-run state store from a descriptor that cannot follow a symbolic link. `O_NONBLOCK`
  * keeps a FIFO from blocking the open; `fstat` then refuses any descriptor that is not a regular
- * file. The scratch file is created exclusively, so an existing destination is never overwritten.
+ * file. The read is bounded, and the scratch file is created exclusively, so an existing
+ * destination is never overwritten.
  */
 async function copyDryRunStoreFile(source: string, destination: string): Promise<void> {
   const sourceFile = await fsOpen(
@@ -2233,7 +2260,8 @@ async function copyDryRunStoreFile(source: string, destination: string): Promise
     if (!stat.isFile()) {
       throw new Error('the dry-run state store source is not a regular file');
     }
-    await fsWriteFile(destination, await sourceFile.readFile(), { flag: 'wx' });
+    const bytes = await readBoundedDryRunStore(sourceFile, stat.size);
+    await fsWriteFile(destination, bytes, { flag: 'wx' });
   } finally {
     await sourceFile.close().catch(() => undefined);
   }

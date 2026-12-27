@@ -12,7 +12,7 @@ import * as path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { migrateJournalToSegments } from '@fleet/work-execution';
+import { migrateJournalToSegments, STORE_FILE_MAX_BYTES } from '@fleet/work-execution';
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { runCli } from '../index.js';
@@ -408,6 +408,26 @@ describe('conductor run --dry-run copies state stores safely', { timeout: 30_000
     expect(fifoResult.stderr.split('\n')[0]).toBe('conductor run --dry-run could not copy the state stores');
     expect(fifoResult.stderr).not.toContain(dir);
     expect((await fs.lstat(storePath)).isFIFO()).toBe(true);
+    expect(dryRunScratchDirs()).toEqual(scratchBefore);
+  });
+
+  it('refuses an oversized store file without buffering it', async () => {
+    const storePath = path.join(dir, 'attempts.json');
+    await fs.writeFile(storePath, '');
+    await fs.truncate(storePath, STORE_FILE_MAX_BYTES + 1);
+    const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
+    const scratchBefore = dryRunScratchDirs();
+
+    const result = await runDryRunWithinTwoSeconds(runtime, {
+      stateDir: dir,
+      sleep: async () => undefined,
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.stderr.split('\n')[0]).toBe('conductor run --dry-run could not copy the state stores');
+    expect(result.stderr).not.toContain(dir);
+    expect((await fs.lstat(storePath)).isFile()).toBe(true);
+    expect((await fs.stat(storePath)).size).toBe(STORE_FILE_MAX_BYTES + 1);
     expect(dryRunScratchDirs()).toEqual(scratchBefore);
   });
 
