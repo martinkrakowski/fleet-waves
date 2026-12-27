@@ -56,29 +56,27 @@ export function readPlainRecord(raw: unknown): Readonly<Record<string, unknown>>
 
 /**
  * The shared secret-shape registry mirrored locally (contexts never import
- * across): the legacy six `SECRET_PATTERNS` of `@fleet/shared` and all 17
- * `LANE_DIFF_SECRET_PATTERNS`, each regex character-for-character. The
- * matched text is never reported — only whether a shape appears.
+ * across): the legacy six `SECRET_PATTERNS` of `@fleet/shared` and the 17
+ * `LANE_DIFF_SECRET_PATTERNS`. The private-key header and the three-part token
+ * are read by `containsPrivateKeyHeader` and `containsThreePartToken` below;
+ * every other shape is a pattern here. The matched text is never reported —
+ * only whether a shape appears.
  */
 const REVIEW_SECRET_PATTERNS: readonly RegExp[] = [
-  // The legacy six (SECRET_PATTERNS order).
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  // From the legacy six (SECRET_PATTERNS order).
   /\bgh[pousr]_[A-Za-z0-9]{20,}\b/,
   /\bsk-[A-Za-z0-9_-]{20,}\b/,
   /\bAKIA[0-9A-Z]{16}\b/,
   /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/,
-  /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/,
-  // The canonical 17 (LANE_DIFF_SECRET_PATTERNS order).
+  // From the canonical 17 (LANE_DIFF_SECRET_PATTERNS order).
   /AKIA[0-9A-Z]{16}/,
   /gh[pousr]_[A-Za-z0-9]{20,}/,
   /github_pat_[A-Za-z0-9_]{20,}/,
-  /BEGIN [A-Z ]*PRIVATE KEY/,
   /ya29\.[A-Za-z0-9_-]{20,}/,
   /AIza[0-9A-Za-z_-]{30,}/,
   /sk-[A-Za-z0-9_-]{20,}/,
   /sk-or-v1-[0-9a-f]{20,}/,
   /xox[abpr]-[A-Za-z0-9-]{10,}/,
-  /eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
   /ssh-(rsa|ed25519|dss|ecdsa) AAAA[A-Za-z0-9+/]{20,}/,
   /OPENCODE_SERVER_PASSWORD[ \t\v\f\r]*=[ \t\v\f\r]*[^ \t\v\f\r]+/,
   new RegExp('antigravity' + '-oauth-token'),
@@ -88,8 +86,80 @@ const REVIEW_SECRET_PATTERNS: readonly RegExp[] = [
   /https?:\/\/[^/:@ \t\v\f\r]+:[^/@ \t\v\f\r]{6,}@/,
 ];
 
+const PRIVATE_KEY_START = 'BEGIN ';
+const PRIVATE_KEY_END = 'PRIVATE KEY';
+
 /**
- * True when any mirrored secret pattern matches `text`, raw or with every
+ * The same answer as `/BEGIN [A-Z ]*PRIVATE KEY/` (which also covers the form
+ * with dashes), in one pass: each run of capitals and spaces is read once, and
+ * its first start is compared with its last end.
+ */
+function containsPrivateKeyHeader(text: string): boolean {
+  for (const [run] of text.matchAll(/[A-Z ]+/g)) {
+    const start = run.indexOf(PRIVATE_KEY_START);
+    if (start !== -1 && run.lastIndexOf(PRIVATE_KEY_END) >= start + PRIVATE_KEY_START.length) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True when `text` holds `eyJ`, at a place `start` accepts, with at least `minimum` characters after it. */
+function hasTokenStart(text: string, start: RegExp, minimum: number): boolean {
+  const index = text.search(start);
+  return index !== -1 && text.length - index - 'eyJ'.length >= minimum;
+}
+
+/** True when three dot-joined runs of token characters have one of the two token shapes. */
+function isThreePartToken(first: string, second: string, third: string): boolean {
+  if (second.length < 10 || third.length < 10) {
+    return false;
+  }
+  // `\beyJ` + 10 characters, the third part reaching a word boundary after at least 10.
+  if (hasTokenStart(first, /\beyJ/, 10) && /\w/.test(third.slice(9))) {
+    return true;
+  }
+  // `eyJ` anywhere in the first part + 20 characters.
+  return hasTokenStart(first, /eyJ/, 20);
+}
+
+/**
+ * The same answer as these two patterns together, where `T` is `[A-Za-z0-9_-]`:
+ * `/\beyJT{10,}\.T{10,}\.T{10,}\b/` and `/eyJT{20,}\.T{10,}\.T{10,}/`. The text
+ * is read as whole runs of token characters, so each run is looked at a fixed
+ * number of times. The earliest `eyJ` of a run leaves the most characters after
+ * it, so no later one needs a look.
+ */
+function containsThreePartToken(text: string): boolean {
+  let first = '';
+  let second = '';
+  let end = -1;
+  for (const match of text.matchAll(/[A-Za-z0-9_-]+/g)) {
+    const run = match[0];
+    if (match.index !== end + 1 || text[end] !== '.') {
+      first = '';
+      second = '';
+    }
+    if (isThreePartToken(first, second, run)) {
+      return true;
+    }
+    first = second;
+    second = run;
+    end = match.index + run.length;
+  }
+  return false;
+}
+
+function matchesSecretShape(text: string): boolean {
+  return (
+    REVIEW_SECRET_PATTERNS.some((pattern) => pattern.test(text)) ||
+    containsPrivateKeyHeader(text) ||
+    containsThreePartToken(text)
+  );
+}
+
+/**
+ * True when any mirrored secret shape appears in `text`, raw or with every
  * whitespace run collapsed, so a spaced-out token cannot slip past. A
  * non-string is a match (refuse what cannot be read). Never returns or logs
  * the matched text.
@@ -99,9 +169,7 @@ export function containsReviewSecretShape(text: unknown): boolean {
     return true;
   }
   const collapsed = text.replace(/\s+/g, '');
-  return REVIEW_SECRET_PATTERNS.some(
-    (pattern) => pattern.test(text) || pattern.test(collapsed),
-  );
+  return matchesSecretShape(text) || matchesSecretShape(collapsed);
 }
 
 /**

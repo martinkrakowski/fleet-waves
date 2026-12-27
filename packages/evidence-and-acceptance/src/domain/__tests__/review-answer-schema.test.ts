@@ -111,6 +111,87 @@ describe('containsReviewSecretShape', () => {
   it('is true for a non-string', () => {
     expect(containsReviewSecretShape(42)).toBe(true);
   });
+
+  it('keeps existing secret pattern matches unchanged', () => {
+    const tail = '.' + 'b'.repeat(12) + '.' + 'c'.repeat(12);
+    const shortToken = 'eyJ' + 'a'.repeat(12) + tail;
+    const longToken = 'eyJ' + 'a'.repeat(24) + tail;
+    const matching = [
+      '-----BEGIN ' + 'RSA PRIVATE KEY-----',
+      'BEGIN ' + 'EC PRIVATE KEY',
+      'eyJ' + 'a'.repeat(12) + '.' + 'b'.repeat(12) + '.' + 'c'.repeat(12),
+      'eyJ' + 'a'.repeat(24) + '.' + 'b'.repeat(12) + '.' + 'c'.repeat(12),
+      'BEGIN ' + 'A'.repeat(60) + ' PRIVATE KEY',
+      'BEGIN BEGIN ' + 'PRIVATE KEY',
+      ...['-', '--', 'a-', '_-', '.', '..', '=', 'eyJ-'].map((before) => before + shortToken),
+      ...['-', '_', '--', 'a', '9', 'a-', '.', '=', 'eyJ'].map((before) => before + longToken),
+      shortToken + '-',
+      longToken + '-----------',
+      'x'.repeat(12) + '.' + shortToken,
+      shortToken.split('').join(' '),
+    ];
+    for (const value of matching) {
+      expect(containsReviewSecretShape(value), value).toBe(true);
+    }
+
+    const nonMatching = [
+      'ordinary review prose',
+      '-----BEGIN RSA PUBLIC KEY-----',
+      'BEGIN' + ' PRIVATE KEY'.toLowerCase(),
+      'BEGIN PRIVATE' + 'KEY',
+      'PRIVATE KEY ' + 'BEGIN ',
+      'eyJshort.short.short',
+      'x' + shortToken,
+      '_' + shortToken,
+      'eyJ' + 'a'.repeat(9) + tail,
+      'eyJ' + 'a'.repeat(12) + '.' + 'b'.repeat(9) + '.' + 'c'.repeat(12),
+      'eyJ' + 'a'.repeat(24) + '.' + 'b'.repeat(12) + '.' + 'c'.repeat(9),
+      'eyJ' + 'a'.repeat(12) + '..' + 'b'.repeat(12) + '.' + 'c'.repeat(12),
+      'eyJ' + 'a'.repeat(12) + '.' + 'b'.repeat(12) + '.' + 'c'.repeat(9) + '-'.repeat(9),
+    ];
+    for (const value of nonMatching) {
+      expect(containsReviewSecretShape(value), value).toBe(false);
+    }
+  });
+
+  it('gives the same answer as the reference patterns on generated text', () => {
+    const token = '[A-Za-z0-9_-]';
+    const reference = [
+      new RegExp('BEGIN [A-Z ]*' + 'PRIVATE KEY'),
+      new RegExp(`\\beyJ${token}{10,}\\.${token}{10,}\\.${token}{10,}\\b`),
+      new RegExp(`eyJ${token}{20,}\\.${token}{10,}\\.${token}{10,}`),
+    ];
+    const pieces = [
+      'eyJ', 'eyJ', '.', '.', '.', '-', '_', 'a', 'é', '=', ' ', '\n', '-'.repeat(9), 'b'.repeat(9),
+      'c'.repeat(10), 'D'.repeat(20), 'BEGIN ', 'BEGIN', 'PRIVATE KEY', 'PRIVATE ', 'KEY', 'X'.repeat(45),
+    ];
+    // A fixed linear congruential sequence: every run reads the same texts.
+    let state = 1;
+    const next = (bound: number): number => {
+      state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+      return (state >>> 16) % bound;
+    };
+    let matches = 0;
+    for (let round = 0; round < 20_000; round += 1) {
+      const text = Array.from({ length: 1 + next(14) }, () => pieces[next(pieces.length)]).join('');
+      const collapsed = text.replace(/\s+/g, '');
+      const expected = reference.some((pattern) => pattern.test(text) || pattern.test(collapsed));
+      matches += expected ? 1 : 0;
+      expect(containsReviewSecretShape(text), JSON.stringify(text)).toBe(expected);
+    }
+    expect(matches).toBeGreaterThan(300);
+  });
+
+  // The limit is far above the linear cost (milliseconds) and far below the
+  // quadratic one, so a busy machine does not change the outcome.
+  it('completes long non-matching secret lines in bounded time', () => {
+    for (const piece of ['BEGIN ', 'eyJ', '-eyJ', 'eyJa.', '_eyJ', 'eyJ-.']) {
+      const value = piece.repeat(Math.ceil(200_000 / piece.length));
+      const started = performance.now();
+      expect(containsReviewSecretShape(value), piece).toBe(false);
+      expect(performance.now() - started, piece).toBeLessThan(5_000);
+    }
+  });
 });
 
 describe('isSafeRelativeFilePath', () => {

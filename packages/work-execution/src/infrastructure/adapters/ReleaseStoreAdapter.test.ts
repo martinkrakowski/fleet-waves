@@ -28,6 +28,15 @@ describe('ReleaseStoreAdapter', () => {
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
+  /** A fence that passes the first question of each repoint and runs `act` at the last one. */
+  function atLastCheck(act: () => Promise<boolean>): () => Promise<boolean> {
+    let calls = 0;
+    return async () => {
+      calls += 1;
+      return calls % 2 === 1 ? true : act();
+    };
+  }
+
   async function staged(
     id: string,
   ): Promise<{ buildId: string; buildDir: string; archivePath: string; homeDir: string }> {
@@ -116,7 +125,7 @@ describe('ReleaseStoreAdapter', () => {
     expect(await adapter.repoint({ root, sha: A, opId: 'a'.repeat(32) })).toEqual({ outcome: 'ok' });
     expect(await adapter.readLastCurrentOp({ root })).toEqual({ outcome: 'read', sha: A, opId: 'a'.repeat(32) });
     const markerPath = path.join(root, '.release-ops', 'current-op.json');
-    const sabotage = async () => {
+    const sabotage = atLastCheck(async () => {
       // The rename cannot land: `current` becomes a non-empty directory.
       await fs.unlink(path.join(root, 'current'));
       await fs.mkdir(path.join(root, 'current'));
@@ -127,7 +136,7 @@ describe('ReleaseStoreAdapter', () => {
       await fs.rm(markerPath);
       await fs.mkdir(markerPath);
       return true;
-    };
+    });
     // The new marker was already written when the rename failed; the restore
     // of the previous marker then fails too. The result must be the distinct
     // typed failure, never success, and the marker must not claim the new
@@ -433,13 +442,13 @@ describe('ReleaseStoreAdapter', () => {
   });
 
   it('repoint restores the previous current-op.json marker when the rename fails', async () => {
-    const blockingFence = async () => {
+    const blockingFence = atLastCheck(async () => {
       // Replace `current` with a non-empty directory so the pre-rename
       // `list`/`lstatOrNull` checks pass but `fs.rename` fails.
       await fs.rm(path.join(targetRoot, 'current'), { force: true });
       await fs.mkdir(path.join(targetRoot, 'current', 'nested'), { recursive: true });
       return true;
-    };
+    });
     // Case 1: a previous marker exists and must be restored.
     let targetRoot = root;
     await verified('a', 1);
@@ -493,7 +502,8 @@ describe('ReleaseStoreAdapter', () => {
     // No previous marker: this is the first repoint, the fence refuses, and the
     // marker written before the fence must be removed. A failed removal means
     // the store may claim an operation that never landed.
-    expect(await fenced.repoint({ root, sha: A, fence: async () => false })).toEqual({
+    expect(await fenced.repoint({ root, sha: A, fence: async () => false })).toEqual({ outcome: 'fenced' });
+    expect(await fenced.repoint({ root, sha: A, fence: atLastCheck(async () => false) })).toEqual({
       outcome: 'restore-failed',
     });
     // The fence refused before the rename, so `current` was never repointed.
@@ -512,11 +522,11 @@ describe('ReleaseStoreAdapter', () => {
       },
     };
     const broken = new ReleaseStoreAdapter(removingMarkerFails);
-    const renameFails = async (): Promise<boolean> => {
+    const renameFails = atLastCheck(async () => {
       // The rename cannot land: `current` becomes a non-empty directory.
       await fs.mkdir(path.join(root, 'current', 'kept'), { recursive: true });
       return true;
-    };
+    });
     expect(await broken.repoint({ root, sha: A, fence: renameFails })).toEqual({
       outcome: 'restore-failed',
     });
@@ -553,12 +563,12 @@ describe('ReleaseStoreAdapter', () => {
       },
     };
     const broken = new ReleaseStoreAdapter(failing);
-    const renameFails = async (): Promise<boolean> => {
+    const renameFails = atLastCheck(async () => {
       // The rename cannot land: `current` becomes a non-empty directory.
       await fs.rm(path.join(root, 'current'), { force: true });
       await fs.mkdir(path.join(root, 'current', 'kept'), { recursive: true });
       return true;
-    };
+    });
     expect(await broken.repoint({ root, sha: B, opId: 'b'.repeat(32), fence: renameFails })).toEqual({
       outcome: 'restore-failed',
     });
