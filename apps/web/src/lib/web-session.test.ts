@@ -702,8 +702,8 @@ describe("what an attempt write with no usable answer says", () => {
   const cases = WRITES.flatMap((write) => [
     [write, 200, "cut", 1, CUT] as const,
     [write, 200, "cut after complete JSON", 1, CUT] as const,
-    [write, 200, "stalled", 1, late(150)] as const,
-    [write, 200, "no headers", 0, timeLimitReason(150_000)] as const,
+    [write, 200, "stalled", 1, late(write === "acceptance" ? 5 : 10)] as const,
+    [write, 200, "no headers", 0, timeLimitReason(write === "acceptance" ? 5_000 : 10_000)] as const,
   ]);
 
   it.each([...cases, ...[401, 403, 409, 503].map((status) => ["stop", status, "cut", 1, CUT] as const)])(
@@ -734,10 +734,10 @@ describe("a write that gets no headers within the limit", () => {
       expect(result).toEqual({ ok: false, status: null, error: LATE_WRITE });
       if (result.ok) return;
       const action = parseActionResponse("stop", result.status, writeAnswerPayload(result));
-      expect(action).toEqual({ status: "unknown", reason: timeLimitReason(150_000) });
+      expect(action).toEqual({ status: "unknown", reason: timeLimitReason(10_000) });
       const input = { attemptId: "a1", candidateHeadSha: "a".repeat(40), reviewerModel: "m" };
       const accepted = await requestAttemptAcceptance(input, async () => result);
-      expect(accepted).toEqual({ ok: false, kind: "timeout", reason: timeLimitReason(150_000), noAnswer: true });
+      expect(accepted).toEqual({ ok: false, kind: "timeout", reason: timeLimitReason(5_000), noAnswer: true });
       expect(mapWriteFailure(result)).toMatchObject({ code: "timeout", reason: LATE_WRITE });
       expect(await revokeApiToken("t1", async () => result)).toMatchObject({ reason: LATE_WRITE });
     }));
