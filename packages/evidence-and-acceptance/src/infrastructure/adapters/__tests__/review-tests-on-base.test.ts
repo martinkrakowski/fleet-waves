@@ -183,6 +183,9 @@ interface Producer {
   }): (headSha: string) => Promise<unknown>;
 }
 
+// The source of the codec that the real method uses, so that no built package has to exist.
+vi.mock('@fleet/shared', async () => import(new URL('../../../../../shared/src/index.ts', import.meta.url).href));
+
 /** The real location method; its host prints the given texts, one for each command, and then fails. */
 async function realAnswer(...stdout: readonly string[]): Promise<(headSha: string) => Promise<unknown>> {
   const { createBaseTestReader } = (await import(PRODUCER_URL.href)) as Producer;
@@ -513,7 +516,7 @@ describe('the tests-on-base report of the router', () => {
       const keyReads = vi.spyOn(Reflect, 'ownKeys');
       try {
         const { prompt, result } = await runReview(fixture, request);
-        expect(reads.mock.calls.filter(([target]) => target === titles)).toEqual([]);
+        expect(reads.mock.calls.filter(([target, key]) => target === titles && key !== 'length')).toEqual([]);
         expect(keyReads.mock.calls.filter(([target]) => target === titles)).toEqual([]);
         expect(prompt).toContain('could not be judged: unreadable.');
         expect(prompt).not.toContain('Passes without the change:');
@@ -560,7 +563,7 @@ describe('the tests-on-base report of the router', () => {
       }
     });
 
-    it('refuses a missing field, a null and a wrong type with the typed not-judged result', async () => {
+    it('refuses a missing field, a null, a wrong type and an overlong reason with the typed not-judged result', async () => {
       for (const answer of [
         async () => ({ state: 'judged' }),
         async () => ({ state: 'not-judged' }),
@@ -568,6 +571,8 @@ describe('the tests-on-base report of the router', () => {
         async () => ({ state: 'judged', passing: 'no array' }),
         async () => ({ passing: ['pins the base behaviour'] }),
         async () => ({ state: 'judged', passing: [7] }),
+        async () => ({ state: 'done', passing: [] }),
+        async () => ({ state: 'not-judged', reason: 'x'.repeat(65) }),
         async () => ({ state: 'judged', passing: [], reason: 'unreadable' }),
         async () => ({ state: 'nothing-to-run', passing: [] }),
       ]) {
@@ -601,23 +606,33 @@ describe('the tests-on-base report of the router', () => {
       expect(prompt).toContain(`Passes without the change:\n- ${title}\n<<<END UNTRUSTED`);
     });
 
-    it('refuses a revoked proxy and a field behind an accessor, and never runs the accessor', async () => {
-      let reads = 0;
-      const { proxy, revoke } = Proxy.revocable<string[]>([], {});
-      revoke();
-      const guarded = Object.defineProperty({ state: 'judged' }, 'passing', {
-        enumerable: true,
-        get: () => {
-          reads += 1;
-          return [];
+    it('refuses a proxy and a field behind an accessor, and runs neither a trap nor the accessor', async () => {
+      let runs = 0;
+      const count = (): undefined => {
+        runs += 1;
+        return undefined;
+      };
+      const traps: ProxyHandler<object> = {
+        get: count,
+        getOwnPropertyDescriptor: count,
+        getPrototypeOf: () => {
+          count();
+          return null;
         },
-      });
-      for (const answer of [guarded, { state: 'judged', passing: proxy }]) {
+      };
+      const guarded = Object.defineProperty({ state: 'judged' }, 'passing', { enumerable: true, get: count });
+      const answers = [
+        guarded,
+        { state: 'judged', passing: new Proxy(['pins the base behaviour'], traps) },
+        // A promise reads `then` of what it resolves to, so a whole proxied answer has no `get` trap here.
+        new Proxy({ state: 'judged', passing: [] }, { ...traps, get: undefined }),
+      ];
+      for (const answer of answers) {
         const { prompt, result } = await runReview(makeFixture({ answer: async () => answer }), request);
         expect(prompt).toContain('could not be judged: unreadable.');
         expect(result.result).toBe('pass');
       }
-      expect(reads).toBe(0);
+      expect(runs).toBe(0);
     });
 
     it('refuses an array-like where the array is declared with the typed not-judged result', async () => {

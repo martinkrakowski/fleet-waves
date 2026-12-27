@@ -35,7 +35,6 @@ import type { ReviewFallbackCode } from '../../domain/evidence-records.js';
 import { isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
 import { partitionDiff } from '../../domain/mutation-proof.js';
 import type { ReviewReservedScope } from '../../domain/review-reserved-scope.js';
-import { createCodec } from '@fleet/shared';
 import { isProxy } from 'node:util/types';
 import type { OcmReviewTransportOptions, OcmReviewTransportSpawn } from './OcmReviewTransport.adapter.js';
 import { describeApiReviewConfigProblem, isApiReviewConfigProblemCode } from './ApiReviewSettings.js';
@@ -682,69 +681,43 @@ type TestsOnBaseAnswer =
   | { readonly state: 'not-judged'; readonly reason: string }
   | { readonly state: 'nothing-to-run' };
 
-/** The one schema the answer is decoded through at this boundary. */
-const TESTS_ON_BASE_ANSWER_CODEC = createCodec(
-  'evidence-and-acceptance.tests-on-base-answer',
-  {
-    kind: 'object',
-    exact: true,
-    fields: {
-      state: { kind: 'enum', values: ['judged', 'not-judged', 'nothing-to-run'] },
-      passing: {
-        optional: {
-          kind: 'array',
-          maxItems: MAX_TESTS_ON_BASE_ANSWER_TITLES,
-          items: { kind: 'string', maxLength: MAX_TESTS_ON_BASE_ANSWER_TITLE_LENGTH },
-        },
-      },
-      reason: { optional: { kind: 'string', maxLength: MAX_TESTS_ON_BASE_REASON_LENGTH } },
-    },
-  },
-  { isProxy },
-);
-
-/**
- * Whether the answer names more titles than one answer may carry, from the
- * length of its list alone. The codec copies a list before it checks the
- * bound of the schema, so this check stands before it. It reads one own data
- * field and never a proxy or an accessor; every other shape is left to the codec.
- */
-function hasTooManyTitles(answer: unknown): boolean {
-  if (typeof answer !== 'object' || answer === null || isProxy(answer)) {
-    return false;
-  }
-  const passing: unknown = Object.getOwnPropertyDescriptor(answer, 'passing')?.value;
-  return !isProxy(passing) && Array.isArray(passing) && passing.length > MAX_TESTS_ON_BASE_ANSWER_TITLES;
+/** The titles of a judged answer: a true array of bounded strings, refused from its length before a title is read. */
+function decodePassingTitles(value: unknown): readonly string[] | null {
+  const items = isProxy(value) ? null : ownArrayItems(value, MAX_TESTS_ON_BASE_ANSWER_TITLES);
+  const isTitle = (item: unknown): item is string =>
+    typeof item === 'string' && item.length <= MAX_TESTS_ON_BASE_ANSWER_TITLE_LENGTH;
+  return items?.every(isTitle) === true ? items : null;
 }
 
 /**
- * The location's answer, an object, decoded once at this boundary through the
- * shared codec; only the decoded copy is used afterwards. Every refusal is the
- * typed result null, which the caller reports as not judged with `unreadable`,
- * and never a thrown error: a value that is no plain object, a missing field,
- * a wrong type, an unknown or reserved key, a list over 500 titles, a title or
- * reason over its bound, and a key that belongs to another state.
+ * The location's answer, an object, decoded once at this boundary from its own
+ * data fields; only the decoded copy is used afterwards, and no accessor and
+ * no proxy ever runs. Every refusal is the typed result null, which the caller
+ * reports as not judged with `unreadable`, and never a thrown error: a value
+ * that is no plain object, a missing field, a wrong type, an unknown or
+ * reserved key, a key that belongs to another state, a list over 500 titles,
+ * and a title or reason over its bound.
  */
 function decodeTestsOnBaseAnswer(answer: unknown): TestsOnBaseAnswer | null {
-  if (hasTooManyTitles(answer)) {
+  if (isProxy(answer) || !isPlainObject(answer)) {
     return null;
   }
-  const decoded = TESTS_ON_BASE_ANSWER_CODEC.decode(answer);
-  if (!decoded.ok) {
+  const state = ownString(answer, 'state');
+  // Each state has its own fields and no other, so the count makes the keys exact.
+  const fields = Reflect.ownKeys(answer).length;
+  if (state === 'nothing-to-run') {
+    return fields === 1 ? { state } : null;
+  }
+  if (fields !== 2) {
     return null;
   }
-  const value = decoded.value;
-  if (value.state === 'nothing-to-run') {
-    return value.passing === undefined && value.reason === undefined ? { state: 'nothing-to-run' } : null;
+  if (state === 'not-judged') {
+    const reason = ownString(answer, 'reason');
+    return reason !== null && reason.length <= MAX_TESTS_ON_BASE_REASON_LENGTH ? { state, reason } : null;
   }
-  if (value.state === 'not-judged') {
-    return value.passing === undefined && value.reason !== undefined
-      ? { state: 'not-judged', reason: value.reason }
-      : null;
-  }
-  return value.reason === undefined && value.passing !== undefined
-    ? { state: 'judged', passing: value.passing }
-    : null;
+  const list = readOwn(answer, 'passing');
+  const passing = state === 'judged' && list.kind === 'value' ? decodePassingTitles(list.value) : null;
+  return passing === null ? null : { state: 'judged', passing };
 }
 
 /**
