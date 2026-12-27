@@ -52,8 +52,9 @@ export interface SeatHealthStorePort {
   load(): Promise<SeatHealthLoadResult>;
   /**
    * Replaces both lists when the stored revision is `expectedRevision`; the store
-   * sets the version and the new revision itself. Of `cleared` it keeps the newest
-   * entry of each key, and drops the oldest keys above the limit.
+   * sets the version and the new revision itself. Of `cleared` it keeps the last
+   * entry given for each key, and drops the oldest keys above the limit. It has no
+   * clock: a clear time still ahead is stored, and the reader ignores it.
    */
   save(
     expectedRevision: number,

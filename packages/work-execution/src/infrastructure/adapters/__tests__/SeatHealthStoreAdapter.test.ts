@@ -198,11 +198,11 @@ describe('SeatHealthStoreAdapter', () => {
     expect(await store.save(0, { marks: range(128).map((n) => mark(n)), cleared: [] })).toEqual({ outcome: 'saved' });
   });
 
-  it('keeps the newest time of a cleared key and drops the oldest keys above 64', async () => {
+  it('keeps the last entry given for a cleared key and drops the oldest keys above 64', async () => {
     const entries = range(66).map((n) => clearedAt(n, later(n)));
-    const cleared = [...[...entries].reverse(), clearedAt(0, later(100)), clearedAt(65, later(1))];
+    const cleared = [clearedAt(65, later(1000)), ...[...entries].reverse()];
     expect(await store.save(0, { marks: [], cleared })).toEqual({ outcome: 'saved' });
-    const expected = [...entries.slice(3), clearedAt(0, later(100))];
+    const expected = entries.slice(2);
     expect(await store.load()).toMatchObject({ outcome: 'ok', state: { cleared: expected } });
   });
 

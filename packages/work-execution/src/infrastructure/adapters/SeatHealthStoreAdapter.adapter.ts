@@ -113,20 +113,20 @@ export function inspectSeatHealthStore(bytes: Buffer): StateFileInspection {
   }
 }
 
-/** The newest entry of each key, oldest first, cut to the limit from the old end; `null` when an entry is not valid. */
-function newestCleared(cleared: readonly SeatHealthClearedKey[]): SeatHealthClearedKey[] | null {
-  const newest = new Map<string, { readonly entry: SeatHealthClearedKey; readonly atMs: number }>();
+/**
+ * The last entry given for each key, oldest first, cut to the limit from the old end; `null` when an entry is not
+ * valid. The last one wins, not the latest time, so a new clear always replaces an earlier one with a wrong time.
+ */
+function lastCleared(cleared: readonly SeatHealthClearedKey[]): SeatHealthClearedKey[] | null {
+  const last = new Map<string, { readonly entry: SeatHealthClearedKey; readonly atMs: number }>();
   for (const entry of cleared) {
     const atMs = parseIsoInstantMs(entry.clearedAtIso);
     if (atMs === null || !isSeatKey(entry.key)) {
       return null;
     }
-    const held = newest.get(entry.key);
-    if (held === undefined || atMs >= held.atMs) {
-      newest.set(entry.key, { entry, atMs });
-    }
+    last.set(entry.key, { entry, atMs });
   }
-  return [...newest.values()]
+  return [...last.values()]
     .sort((left, right) => left.atMs - right.atMs)
     .slice(-SEAT_HEALTH_MAX_CLEARED)
     .map((held) => held.entry);
@@ -135,7 +135,7 @@ function newestCleared(cleared: readonly SeatHealthClearedKey[]): SeatHealthClea
 /** The exact bytes of the next state, or `null` when a later load would refuse them. */
 function encodeNext(revision: number, next: Pick<SeatHealthState, 'marks' | 'cleared'>): Buffer | null {
   try {
-    const cleared = newestCleared(next.cleared);
+    const cleared = lastCleared(next.cleared);
     if (cleared === null) {
       return null;
     }
