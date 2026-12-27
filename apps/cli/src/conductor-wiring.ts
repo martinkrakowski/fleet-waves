@@ -580,6 +580,7 @@ export function buildLiveConductorDriver(
     savedEdits: instrumentPort(execution.savedEdits, passRecorder, { '*': 'remote-probe' }),
     // GD1: the same workspace port reads a fix attempt's worktree clean state.
     worktreeInspect: instrumentPort(execution.workspace, passRecorder, { '*': 'remote-probe' }),
+    publishedHead: instrumentPort(execution.workspace, passRecorder, { '*': 'remote-probe' }),
     installationSchemaVersion: runtime.installation?.schemaVersion,
     stopAttempt: execution.stopAttempt,
     collectAttemptArtifacts: instrumentPort(execution.collectAttemptArtifacts, passRecorder, { '*': 'collect' }),
@@ -857,6 +858,7 @@ export function buildDryRunConductorDriver(
     stopAttempt: fakes.stopAttempt,
     collectAttemptArtifacts: fakes.collectAttemptArtifacts,
     commitEditOnlyAttempt: fakes.commitEditOnlyAttempt,
+    publishedHead: fakes.publishedHead,
     evaluateAttemptGate: fakes.evaluateAttemptGate,
     runnerForAttempt: fakes.runnerForAttempt,
     reviewRequest: fakes.reviewRequest,

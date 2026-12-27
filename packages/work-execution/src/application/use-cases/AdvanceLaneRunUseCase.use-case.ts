@@ -351,6 +351,11 @@ export interface AdvanceLaneRunDependencies {
    */
   readonly worktreeInspect?: Pick<WorkspacePort, 'inspectWorktree' | 'isStrictDescendant'>;
   /**
+   * Compares a round's head with the head the run last published and rebuilds an amended commit on it;
+   * absent → a round of a run that has published is not collected.
+   */
+  readonly publishedHead?: Pick<WorkspacePort, 'keepPublishedHead'>;
+  /**
    * GD2: the evidence archive a fix handover reads a failed gate's archived
    * output tail from (read-only); absent → the handover renders without the
    * tail and keeps the predicate name and exit code.
