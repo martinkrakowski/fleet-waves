@@ -142,14 +142,19 @@ function wholeWordPattern(token: string): string {
   return `(^|[^A-Za-z0-9-])${escapePattern(token)}($|[^A-Za-z0-9-])`;
 }
 
-/** An anchored `Fleet work order <order>` line for the unit id, with one capture for the order. */
+/** The order id pattern shared by the git search and the line matcher. */
+function orderIdPattern(id: string): string {
+  return `wo-[a-z0-9-]+-${escapePattern(id.toLowerCase())}-[0-9]{4}[A-Za-z0-9-]*`;
+}
+
+/** An anchored `Fleet work order <order>` line for the unit id. */
 function unitOrderPattern(id: string): string {
-  return `^Fleet work order (wo-[a-z0-9-]+-${escapePattern(id.toLowerCase())}-[0-9]{4}[A-Za-z0-9-]*)$`;
+  return `^Fleet work order ${orderIdPattern(id)}$`;
 }
 
 function orderMatcher(id: string): RegExp | null {
   try {
-    return new RegExp(unitOrderPattern(id));
+    return new RegExp(`^Fleet work order (?<order>${orderIdPattern(id)})$`);
   } catch {
     return null;
   }
@@ -403,7 +408,7 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
       repositoryPath,
       [
         'log', commit, '--extended-regexp', '-n', '1',
-        '--format=%B', '--no-show-signature', '--grep', matcher.source,
+        '--format=%B', '--no-show-signature', '--grep', unitOrderPattern(id),
       ],
       MAX_LISTING_BYTES,
     );
@@ -414,7 +419,7 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
     if (lines === null) {
       return { status: 'unreadable' };
     }
-    const order = lines.map((line) => matcher.exec(line)?.[1]).find((candidate) => candidate !== undefined);
+    const order = lines.map((line) => matcher.exec(line)?.groups?.order).find((candidate) => candidate !== undefined);
     return { status: 'read', order: order ?? null };
   }
 
