@@ -33,6 +33,14 @@ describe('extractFailingFile (PT1a)', () => {
     );
   });
 
+  it('places the paths of the e2e script, which runs in the cli workspace, and of the hostd workspace', () => {
+    const failure = ' FAIL  src/__tests__/e2e/first-run.e2e.test.ts > a > b';
+    expect(extractFailingFile(failure, '', WORKTREE, ['yarn', 'test:e2e'])).toBe('apps/cli/src/__tests__/e2e/first-run.e2e.test.ts');
+    expect(extractFailingFile('@fleet/hostd:test:  FAIL  src/a.test.ts > a', '', WORKTREE, ['yarn', 'test'])).toBe('apps/hostd/src/a.test.ts');
+    // Any other script names no workspace, so its paths stay as they are printed.
+    expect(extractFailingFile(failure, '', WORKTREE, ['yarn', 'test'])).toBe('src/__tests__/e2e/first-run.e2e.test.ts');
+  });
+
   it('reads a turbo-prefixed line, strips colour and reads stderr as well', () => {
     const turbo = '@fleet/installation:test:  \u001b[41m FAIL \u001b[49m src/__tests__/merge-policy.test.ts > resolveMergePolicy > applies defaults';
     // The colour codes sit between FAIL and the path: after stripping, the line matches the FAIL shape.

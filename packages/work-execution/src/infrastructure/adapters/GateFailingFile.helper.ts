@@ -20,6 +20,8 @@
 import { screenFailingFile } from '@fleet/evidence-and-acceptance';
 import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 
+import { invokesPackageScript } from '../../domain/ci-gate-parity.js';
+
 /** Output beyond this many characters is not scanned (the cap bounds the work). */
 const SCAN_LIMIT_CHARS = 1_000_000;
 
@@ -37,7 +39,7 @@ const ESLINT_ROW = /^\s+\d+:\d+\s+(?:error|warning)\s/;
 const TURBO_PREFIX = /^(@fleet\/[a-z0-9-]+):[a-z0-9:_-]+:\s?/;
 
 /** The workspaces that live under `apps/`; every other `@fleet/<name>` is under `packages/`. */
-const APP_WORKSPACES: ReadonlySet<string> = new Set(['api', 'cli', 'mcp', 'web']);
+const APP_WORKSPACES: ReadonlySet<string> = new Set(['api', 'cli', 'hostd', 'mcp', 'web']);
 
 function isSecretShaped(text: string): boolean {
   return containsSecretShape(text) || LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(text));
@@ -53,10 +55,13 @@ function workspaceDirOf(packageName: string): string | null {
   return (APP_WORKSPACES.has(name) ? 'apps/' : 'packages/') + name;
 }
 
-/** The workspace a command runs in, from its `workspace <name>` argument; null when it names none. */
+/** The workspace a command runs in, from its `workspace <name>` argument; the root `test:e2e` script runs in `apps/cli`. Null when it names none. */
 function commandWorkspaceDir(argv: unknown): string | null {
   if (!Array.isArray(argv)) {
     return null;
+  }
+  if (invokesPackageScript(argv, 'test:e2e')) {
+    return 'apps/cli';
   }
   const at = argv.indexOf('workspace');
   const name: unknown = at === -1 ? undefined : argv[at + 1];
