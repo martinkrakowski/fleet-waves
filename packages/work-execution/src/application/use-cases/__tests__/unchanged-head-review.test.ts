@@ -37,6 +37,8 @@ const NOW = '2026-10-27T10:00:00.000Z';
 const HEAD = 'a'.repeat(40);
 const OTHER_HEAD = 'b'.repeat(40);
 const POLICY = 'policy-example-1';
+const BRIEF_REQUEST = 'review-01JB0000000000000000000A01';
+const CODE_REQUEST = 'review-01JB0000000000000000000A02';
 const CHECKS = ['check-1', 'check-2'];
 const PROSE = '# Task\n\nExample.\n';
 const MANIFEST = JSON.stringify({
@@ -67,6 +69,8 @@ interface Options {
   readonly outsideReceipt?: 'pass' | 'fail';
   /** How the first attempt's assessment reads back for its receipts; `read` by default. */
   readonly receiptRead?: 'read' | 'throws' | 'missing';
+  /** A passed review of the first attempt whose receipt is not on its assessment, which still reads. */
+  readonly lostReceipt?: 'brief-check' | 'code-review';
   /**
    * An attempt before the first one, never collected and without an assessment. `idle`: the journal shows that the
    * next attempt was prepared right after it. `gated`: a gate entry lies in between. `unprepared`: as `idle`,
@@ -259,7 +263,7 @@ async function scenario(options: Options = {}) {
         );
         return { outcome: 'receipt', receipt: answerOf(stored) };
       },
-      findReviewReceipt: async () => ({ outcome: 'not-found' }),
+      findReviewReceipt: (request: Parameters<typeof receipts.findReviewReceipt>[0]) => receipts.findReviewReceipt(request),
       readReviewStandingAt: (request: { attemptId: string; candidateHeadSha: string }) => receipts.readReviewStandingAt(request),
       findLatestReceiptOfKind: async (request: { attemptId: string; kind: string }) => {
         const record = await assessments.findAssessmentById(assessmentIdForAttempt(request.attemptId));
@@ -273,8 +277,8 @@ async function scenario(options: Options = {}) {
     expect((await runJournal.append(entry)).outcome).toBe('appended');
   };
   const conduct = (state: LaneRunStateValue) => append(laneRunConductEntry(newUlid(), RUN_ID, state, NOW));
-  const step = async (key: string, reasonCode: Parameters<typeof laneRunResultEntry>[4], detail: string | null = null) => {
-    await append(laneRunIntentEntry(newUlid(), RUN_ID, key, null, NOW));
+  const step = async (key: string, reasonCode: Parameters<typeof laneRunResultEntry>[4], detail: string | null = null, requestId: string | null = null) => {
+    await append(laneRunIntentEntry(newUlid(), RUN_ID, key, requestId, NOW));
     await append(laneRunResultEntry(newUlid(), RUN_ID, key, 'completed', reasonCode, NOW, detail));
   };
   const advance = () =>
@@ -299,15 +303,18 @@ async function scenario(options: Options = {}) {
   const firstPolicy = options.firstPolicy ?? POLICY;
   await openFor(first, 'glm-5', firstPolicy);
   await step(stepKey(0, 'gate'), 'gate-passed', 'phased');
-  await step(stepKey(0, 'brief-check'), 'review-passed');
+  await step(stepKey(0, 'brief-check'), 'review-passed', null, BRIEF_REQUEST);
   // With a blocker, a later key of the same step passed afterwards: the failure still stands in the journal.
   if (options.blocker === true) {
-    await step(stepKey(0, 'code-review'), 'review-failed');
+    await step(stepKey(0, 'code-review'), 'review-failed', null, CODE_REQUEST);
     await step(stepKey(0, 'code-review') + '/retry1', 'review-passed');
   } else {
-    await step(stepKey(0, 'code-review'), 'review-passed');
+    await step(stepKey(0, 'code-review'), 'review-passed', null, CODE_REQUEST);
   }
-  await recordReview('attempt-1', 'review-first', 'code-review', 'qwen-4', options.blocker === true);
+  if (options.lostReceipt !== 'brief-check') await recordReview('attempt-1', BRIEF_REQUEST, 'brief-check', 'qwen-4');
+  if (options.lostReceipt !== 'code-review') {
+    await recordReview('attempt-1', CODE_REQUEST, 'code-review', 'qwen-4', options.blocker === true);
+  }
   if (options.outsideReceipt !== undefined) {
     await recordReview('attempt-1', 'review-outside', 'code-review', 'mistral-9', options.outsideReceipt === 'fail');
     await recordReview('attempt-1', 'review-later', 'code-review', 'qwen-4');
@@ -426,6 +433,8 @@ describe('a fix round that changed nothing (unchanged head)', () => {
     ['an outside receipt on the earlier assessment fails the head', { outsideReceipt: 'pass' }, { outsideReceipt: 'fail' }],
     ['the earlier assessment cannot be read', { receiptRead: 'read' }, { receiptRead: 'throws' }],
     ['the earlier assessment at the head is missing', { receiptRead: 'read' }, { receiptRead: 'missing' }],
+    ['the receipt of the passed code review is gone', {}, { lostReceipt: 'code-review' }],
+    ['the receipt of the passed brief check is gone', {}, { lostReceipt: 'brief-check' }],
     ['an attempt without an assessment got as far as a gate', { extraAttempt: 'idle' }, { extraAttempt: 'gated' }],
     ['the prepare entry of an attempt without an assessment is gone', { extraAttempt: 'idle' }, { extraAttempt: 'unprepared' }],
   ])('asks for the review, but not when %s', async (_name, asks, stops) => {
