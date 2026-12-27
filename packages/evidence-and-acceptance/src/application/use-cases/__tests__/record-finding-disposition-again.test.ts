@@ -531,6 +531,39 @@ describe('recording the same finding disposition twice', () => {
     expect((await saved.bytes()).equals(before)).toBe(true);
   });
 
+  it('a stored disposition missing recordedAtIso is refused instead of matching a valid repeat', async () => {
+    const complete = disposition({ recordedAtIso: EARLIER_TIME });
+    const withoutRecordedAt = {
+      id: complete.id,
+      assessmentId: complete.assessmentId,
+      findingId: complete.findingId,
+      candidateHeadSha: complete.candidateHeadSha,
+      state: complete.state,
+      reason: complete.reason,
+      evidenceRef: complete.evidenceRef,
+      recordedBy: complete.recordedBy,
+    } as FindingDispositionRecord;
+    const saved = await store(stateDir, [
+      assessmentRecord({ findingDispositions: [withoutRecordedAt] }),
+    ]);
+    const before = await saved.bytes();
+    const useCase = new RecordFindingDispositionUseCase({ repo: saved.repo });
+
+    const result = await useCase.recordFindingDisposition({
+      assessmentId: 'ea-1',
+      disposition: disposition({ recordedAtIso: LATER_TIME }),
+      nowIso: LATER_TIME,
+    });
+
+    expect(result.outcome).toBe('rejected');
+    if (result.outcome !== 'rejected') {
+      throw new Error('expected the malformed stored disposition to be refused');
+    }
+    expect(result.reason).toContain('invalid finding disposition');
+    expect(saved.saves()).toBe(0);
+    expect((await saved.bytes()).equals(before)).toBe(true);
+  });
+
   it('an unparsable stored assessment throws the store reader error', async () => {
     const saved = await store(stateDir, [assessmentRecord()]);
     await fs.writeFile(path.join(stateDir, 'assessments.json'), '{not json', 'utf8');
