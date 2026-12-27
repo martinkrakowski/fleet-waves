@@ -73,6 +73,9 @@ describe('WorkspaceAdapter and AttemptArtifactAdapter are executor-only', () => 
       baseCommit: 'commit1234567',
       expectedArtifactPaths: [],
     });
-    expect(calls[0].argv.slice(0, 3)).toEqual(['git', '-C', '/tmp']);
+    const firstGitCall = calls.find((call) => call.argv.includes('git'));
+    expect(firstGitCall).toBeDefined();
+    const at = firstGitCall!.argv.indexOf('git');
+    expect(firstGitCall!.argv.slice(at, at + 3)).toEqual(['git', '-C', '/tmp']);
   });
 });

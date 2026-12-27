@@ -16,6 +16,10 @@ import { PassPhaseRecorder } from '../PassPhaseRecorder.adapter.js';
 import { SshExecutor } from '../SshExecutor.adapter.js';
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 import {
+  CLONE_GIT_CONFIG_PINS,
+  CLONE_LOCAL_GIT_ENV_VARS,
+} from '../GitClonePinning.helper.js';
+import {
   inspectWorktreeViaVerb,
   parsePorcelainStatus,
   worktreeInspectionsEqual,
@@ -30,10 +34,11 @@ const PRESENT = new Set([`${ROOT}/.lane/brief.md`, `${ROOT}/out/result.json`]);
 
 const ok = (stdout = ''): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
 
-/** Scripted ssh answers for the five commands inspectWorktree issues today. */
-function sshRun(calls: string[][], failOn?: string) {
+/** Scripted ssh answers for the six commands inspectWorktree issues. */
+function sshRun(calls: string[][], failOn?: string, config?: Partial<CommandRunResult>) {
   return async (argv: readonly string[]): Promise<CommandRunResult> => {
     calls.push([...argv]);
+    if (argv.includes('config')) return { ...ok(), ...config };
     if (failOn !== undefined && argv.includes(failOn)) {
       return { exitCode: null, signal: 'SIGKILL', stdout: '', stderr: '', error: 'timeout' };
     }
@@ -84,9 +89,13 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     const calls: string[][] = [];
     const adapter = new WorkspaceAdapter({ executor: { run: sshRun(calls) } as CommandExecutorPort });
     const inspection = await adapter.inspectWorktree(request);
-    expect(calls.map((argv) => argv.slice(0, 4).join(' '))).toEqual([
-      `git -C ${ROOT} rev-parse`,
-      `git -C ${ROOT} --no-optional-locks`,
+    const pinned = ['env', ...CLONE_LOCAL_GIT_ENV_VARS, 'git', '-C', ROOT, ...CLONE_GIT_CONFIG_PINS];
+    expect(calls.slice(0, 3)).toEqual([
+      [...pinned, 'config', '-z', '--local', '--includes', '--name-only', '--list'],
+      [...pinned, 'rev-parse', 'HEAD'],
+      [...pinned, '--no-optional-locks', '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '-uall'],
+    ]);
+    expect(calls.slice(3).map((argv) => argv.slice(0, 3).join(' '))).toEqual([
       `test -e ${ROOT}/.lane/brief.md`,
       `test -e ${ROOT}/.lane/brief-manifest.json`,
       `test -e ${ROOT}/.lane/notes.md`,
@@ -103,15 +112,16 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     });
   });
 
-  it('in mode on, inspectWorktree makes one verb call and no ssh call', async () => {
+  it('in mode on, inspectWorktree reads the clone configuration once over ssh and makes one verb call', async () => {
     const { adapter, run, verb } = setup('on', verbAnswer());
     await adapter.inspectWorktree(request);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0]?.[0]).toContain('config');
     expect(verb).toHaveBeenCalledTimes(1);
     expect(verb).toHaveBeenCalledWith('worktree.inspect', {
       worktree: ROOT,
       existsPaths: [...RESIDUE, 'out/result.json', 'out/other.json'],
     });
-    expect(run).not.toHaveBeenCalled();
   });
 
   it('in mode on, the inspection built from the verb equals the one built from ssh for the same fixture', async () => {
@@ -127,15 +137,16 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     const { adapter, verb, sshCalls } = setup('on', { ok: false, kind: 'transport', reason: 'down' });
     const { verbFallbacks, shadowMismatches } = await counted(() => adapter.inspectWorktree(request));
     expect(verb).toHaveBeenCalledTimes(1);
-    expect(sshCalls).toHaveLength(7);
+    expect(sshCalls).toHaveLength(8);
     expect(verbFallbacks).toBe(1);
     expect(shadowMismatches).toBe(0);
   });
 
-  it('in mode on, a typed refusal throws and makes no ssh call', async () => {
+  it('in mode on, a typed refusal after the configuration check throws and makes no fallback call', async () => {
     const { adapter, run } = setup('on', { ok: false, kind: 'refusal', code: 'not-registered' } as HostVerbResult);
     const { verbFallbacks } = await counted(() => expect(adapter.inspectWorktree(request)).rejects.toThrow(/not-registered/));
-    expect(run).not.toHaveBeenCalled();
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0]?.[0]).toContain('config');
     expect(verbFallbacks).toBe(0);
   });
 
@@ -173,7 +184,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
         inspection = await adapter.inspectWorktree(request);
       });
       expect(inspection?.checkedOutCommit).toBe(HEAD);
-      expect(sshCalls).toHaveLength(7);
+      expect(sshCalls).toHaveLength(8);
       expect(shadowMismatches).toBe(1);
       expect(verbFallbacks).toBe(0);
     }
@@ -225,7 +236,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     const on = setup('on', short);
     const onCounts = await counted(() => on.adapter.inspectWorktree(request));
     expect(onCounts.verbFallbacks).toBe(1);
-    expect(on.sshCalls).toHaveLength(7);
+    expect(on.sshCalls).toHaveLength(8);
     const shadow = setup('shadow', short);
     const shadowCounts = await counted(() => shadow.adapter.inspectWorktree(request));
     expect(shadowCounts).toMatchObject({ shadowMismatches: 1, verbFallbacks: 0 });
@@ -236,7 +247,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     const many = Array.from({ length: 300 }, (_, index) => `out/f${index}.json`);
     const inspection = await adapter.inspectWorktree({ ...request, expectedArtifactPaths: many });
     expect(verb).not.toHaveBeenCalled();
-    expect(sshCalls.length).toBe(2 + RESIDUE.length + many.length);
+    expect(sshCalls.length).toBe(3 + RESIDUE.length + many.length);
     expect(inspection.missingExpectedArtifacts).toHaveLength(many.length);
     // A dotted but contained path is normalised before it reaches the verb.
     const dotted = setup('on', verbAnswer({ exists: [true, false, false, true, false] }));
@@ -247,11 +258,70 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     });
   });
 
+  it('refuses an inspection when the clone configuration is not trusted', async () => {
+    const calls: string[][] = [];
+    const adapter = new WorkspaceAdapter({
+      executor: { run: sshRun(calls, undefined, { stdout: 'filter.x.clean\0' }) } as CommandExecutorPort,
+    });
+    // The whole message: no key name, value or path is part of it.
+    await expect(adapter.inspectWorktree(request)).rejects.toThrow(
+      /^Unable to inspect: the clone configuration holds settings that are not trusted$/,
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain('config');
+  });
+
+  it('refuses an inspection when the clone configuration cannot be read', async () => {
+    const unreadable: Partial<CommandRunResult>[] = [
+      { exitCode: 1 },
+      { exitCode: null, signal: 'SIGKILL', error: 'timeout' },
+    ];
+    for (const answer of unreadable) {
+      const calls: string[][] = [];
+      const adapter = new WorkspaceAdapter({
+        executor: { run: sshRun(calls, undefined, answer) } as CommandExecutorPort,
+      });
+      await expect(adapter.inspectWorktree(request)).rejects.toThrow(
+        /^Unable to inspect: the clone configuration could not be read$/,
+      );
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toContain('config');
+    }
+  });
+
+  it('refuses before the worktree.inspect verb when the clone configuration is not trusted', async () => {
+    const calls: string[][] = [];
+    const executor = new HostdExecutor({ host: 'runner', mode: 'on' });
+    const runner = vi.spyOn(executor, 'run').mockImplementation(sshRun(calls, undefined, { stdout: 'core.fsmonitor\0' }));
+    const verbSpy = vi.spyOn(executor, 'verb').mockResolvedValue(verbAnswer());
+    const adapter = new WorkspaceAdapter({ executor });
+    await expect(adapter.inspectWorktree(request)).rejects.toThrow(
+      'Unable to inspect: the clone configuration holds settings that are not trusted',
+    );
+    expect(runner).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain('config');
+    expect(verbSpy).not.toHaveBeenCalled();
+  });
+
+  it('runs rev-parse and status with the pinned settings', async () => {
+    const calls: string[][] = [];
+    const adapter = new WorkspaceAdapter({ executor: { run: sshRun(calls) } as CommandExecutorPort });
+    const inspection = await adapter.inspectWorktree(request);
+    expect(inspection.checkedOutCommit).toBe(HEAD);
+    const gitCalls = calls.filter((argv) => argv.includes('git') && !argv.includes('config'));
+    const pinned = ['env', ...CLONE_LOCAL_GIT_ENV_VARS, 'git', '-C', ROOT, ...CLONE_GIT_CONFIG_PINS];
+    expect(gitCalls).toEqual([
+      [...pinned, 'rev-parse', 'HEAD'],
+      [...pinned, '--no-optional-locks', '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '-uall'],
+    ]);
+  });
+
   it('a verb head that is not a full object id is never used', async () => {
     for (const head of ['a', 'a'.repeat(39), 'A'.repeat(40), 'g'.repeat(40), `${HEAD}0`]) {
       const { adapter, sshCalls } = setup('on', verbAnswer({ head }));
       const inspection = await adapter.inspectWorktree(request);
-      expect(sshCalls).toHaveLength(7);
+      expect(sshCalls).toHaveLength(8);
       expect(inspection.checkedOutCommit).toBe(HEAD);
     }
     const sha256 = 'c'.repeat(64);
@@ -263,7 +333,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     for (const over of [{ status: STATUS }, { exists: [true, false, false, 1, false] }, { exists: 'no' }]) {
       const { adapter, sshCalls } = setup('on', verbAnswer(over));
       await adapter.inspectWorktree(request);
-      expect(sshCalls).toHaveLength(7);
+      expect(sshCalls).toHaveLength(8);
     }
   });
 
@@ -287,7 +357,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     expect(new HostdExecutor({ host: 'h' }).mode).toBe('shadow');
   });
 
-  it('resolveRoleExecutors with hostd.sshAlias routes inspectWorktree verb over sessionHost and leaves argv on host', async () => {
+  it('resolveRoleExecutors with hostd.sshAlias checks configuration on the host and routes the verb over sessionHost', async () => {
     const roles = resolveRoleExecutors({
       hosts: {
         remote: {
@@ -305,8 +375,9 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     const run = vi.spyOn(SshExecutor.prototype, 'run').mockResolvedValue(ok());
     const verb = vi.spyOn(executor, 'verb').mockResolvedValue(verbAnswer());
     await new WorkspaceAdapter({ executor }).inspectWorktree(request);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(run.mock.calls[0]?.[0]).toContain('config');
     expect(verb).toHaveBeenCalledTimes(1);
-    expect(run).not.toHaveBeenCalled();
   });
 });
 

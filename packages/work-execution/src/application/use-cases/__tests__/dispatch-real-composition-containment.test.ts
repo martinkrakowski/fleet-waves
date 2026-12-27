@@ -41,7 +41,7 @@ function fakeExecutor(): { executor: CommandExecutorPort; calls: RunCall[] } {
   const executor: CommandExecutorPort = {
     run: async (argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> => {
       calls.push({ argv, options });
-      if (argv[0] === 'git') {
+      if (argv.includes('git')) {
         const stdout = argv.includes('rev-parse') ? 'abc123\n' : '';
         return { exitCode: 0, signal: null, stdout, stderr: '' };
       }
