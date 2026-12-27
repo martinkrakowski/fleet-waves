@@ -70,12 +70,15 @@ function normalizeEre(ere: string): string {
 
 /** Normalize a JS RegExp source for comparison with a shell ERE. */
 function normalizeSource(source: string): string {
-  // The registry bounds two quantifiers the shell table leaves open (the
-  // private-key header words and the jwt run-start lookbehind); undo exactly those
-  // two differences so the rest of each source is still compared character for character.
+  // The registry differs from the shell table in two rules, private-key-block and jwt: each has a
+  // second branch with bounds, and the first is written so that a long line costs linear time.
+  // Undo exactly those differences so the rest of each source is still compared character for
+  // character.
   return source
     .split('\\/')
     .join('/')
+    .replace(/\|BEGIN \(\?:.*$/, '')
+    .replace(/\|\(\?<=\[_-\]\)eyJ.*$/, '')
     .replace('BEGIN [A-Z ]{0,40}PRIVATE KEY', 'BEGIN [A-Z ]*PRIVATE KEY')
     .replace('(?<![A-Za-z0-9_-])eyJ', 'eyJ');
 }

@@ -144,6 +144,176 @@ describe('jwt with a long first segment', () => {
   });
 });
 
+/** Numbers below a bound, the same on every run. */
+function sequence(seed: number): (bound: number) => number {
+  let state = seed;
+  return (bound) => {
+    state = (Math.imul(state, 1103515245) + 12345) >>> 0;
+    return (state >>> 16) % bound;
+  };
+}
+
+/** One to twelve dotted parts, many of them token starts, with lengths around the bounds of the rule. */
+function tokenText(next: (bound: number) => number): string {
+  const lengths = [9, 10, 11, 12, 19, 20, 21, 24, 43, 60];
+  const rare = [511, 512, 513, 532, 533, 16_383, 16_384, 16_385, 17_000];
+  const prefixes = ['', '', '', 'x-', '_', '-', 'name_', 'a', '='];
+  const separators = ['.', '.', '.', '.', '.', '.', '.', '..', ' ', '/'];
+  let text = '';
+  for (let part = 1 + next(12); part > 0; part -= 1) {
+    const length = next(12) === 0 ? rare[next(rare.length)]! : lengths[next(lengths.length)]!;
+    const head = prefixes[next(prefixes.length)]! + (next(2) === 0 ? ['ey', 'J'].join('') : '');
+    const inner = next(4) === 0 ? ['-', '_', '-ey' + 'J', '_ey' + 'J'][next(4)]! + 'b'.repeat(next(25)) : '';
+    text += head + 'a'.repeat(length) + inner + separators[next(separators.length)]!;
+    text += next(30) === 0 ? `${'d'.repeat(12)}.`.repeat(96 + next(8)) : '';
+  }
+  return text;
+}
+
+/** Header words, starts and ends in any order, with lengths around the bounds of the rule. */
+function headerText(next: (bound: number) => number): string {
+  const pieces = ['BEGIN ', 'BEGIN ', 'PRIVATE KEY', 'PRIVATE KEY', 'RSA ', ' ', 'B', '-----', 'x', 'KEY '];
+  const lengths = [1, 20, 28, 39, 40, 41, 100, 200, 245, 255, 256, 257];
+  let text = '';
+  for (let piece = 1 + next(12); piece > 0; piece -= 1) {
+    text += next(4) === 0 ? 'W'.repeat(lengths[next(lengths.length)]!) : pieces[next(pieces.length)]!;
+  }
+  return text;
+}
+
+describe('jwt and private-key-block', () => {
+  const canonical = (name: string): RegExp => LANE_DIFF_SECRET_PATTERNS.find((p) => p.name === name)!.regex;
+  const legacy = (name: string): RegExp => namedSecretPatterns().find((p) => p.name === name)!.regex;
+  const tail = ['.', 'b'.repeat(12), '.', 'c'.repeat(12)].join('');
+  const token = ['ey', 'J', 'a'.repeat(24), tail].join('');
+
+  it('the canonical rule matches a token to its end at a run start and after a hyphen or underscore', () => {
+    for (const before of ['', '.', '=', '-', '--', '_', 'a-', 'name_', '9-', 'eyJ-']) {
+      const match = canonical('jwt').exec(before + token);
+      expect(match, before).not.toBeNull();
+      expect(match!.index + match![0].length, before).toBe(before.length + token.length);
+    }
+  });
+
+  it('a global replace hides all that the narrow readings alone hide', () => {
+    // The two rules without their second branches.
+    const narrow: Readonly<Record<string, RegExp>> = {
+      jwt: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
+      'private-key-block': /BEGIN [A-Z ]{0,40}PRIVATE KEY/g,
+    };
+    const count = 3_000;
+    const next = sequence(7);
+    const seen: Record<string, number> = { jwt: 0, 'private-key-block': 0 };
+    for (let round = 0; round < count; round += 1) {
+      const name = round % 2 === 0 ? 'jwt' : 'private-key-block';
+      const text = name === 'jwt' ? tokenText(next) : headerText(next);
+      const wide = new RegExp(canonical(name).source, 'g');
+      const hidden = [...text.matchAll(wide)].map((match) => [match.index, match.index + match[0].length] as const);
+      for (const match of text.matchAll(narrow[name]!)) {
+        seen[name]! += 1;
+        const end = match.index + match[0].length;
+        const covered = hidden.some(([from, to]) => from <= match.index && end <= to);
+        expect(covered, `${name}, text ${round}, characters ${match.index} to ${end}`).toBe(true);
+      }
+    }
+    expect(Math.min(...Object.values(seen))).toBeGreaterThan(count / 20);
+  }, 60_000);
+
+  it('dotted parts before a token leave the whole token hidden', () => {
+    const jwt = new RegExp(canonical('jwt').source, 'g');
+    const start = ['x-ey', 'J', 'a'.repeat(24)].join('');
+    const long = ['ey', 'J', 'a'.repeat(24), '.', 'b'.repeat(17_000), '.', 'c'.repeat(43)].join('');
+    expect((start + `.${'d'.repeat(12)}`.repeat(100) + '.' + token).replace(jwt, '#')).toMatch(/#$/);
+    expect(`${start}.${'d'.repeat(12)}.${long}`.replace(jwt, '#')).toMatch(/#$/);
+    expect(`${start}.${long}`.replace(jwt, '#')).toMatch(/#$/);
+  });
+
+  it('names of code with the same letters inside a word do not match', () => {
+    for (const name of [
+      'keyJournalEntries.schemaVersion.description',
+      'monkeyJsonSerializer.integration.test-helpers.ts',
+      'monkeyJsonSerializerForIntegrationSuites.integration.test-helpers.ts',
+      'read-keyJournalEntriesOfEveryStoredRecord.schemaVersion.description',
+      'survey_keyJoinedColumnsOfTheWholeTable.schemaVersion.description',
+    ]) {
+      expect(containsSecretShape(name), name).toBe(false);
+      expect(LANE_DIFF_SECRET_PATTERNS.some((p) => p.regex.test(name)), name).toBe(false);
+    }
+  });
+
+  it('a header with up to 256 characters of words is matched by both registries', () => {
+    for (const words of ['', 'RSA ', 'A'.repeat(41) + ' ', 'BIG WORD '.repeat(20), 'B'.repeat(256)]) {
+      const header = ['-----BEGIN ', words, 'PRIVATE KEY-----'].join('');
+      expect(canonical('private-key-block').test(header), header).toBe(true);
+      expect(legacy('private-key-block').test(header), header).toBe(true);
+    }
+    const other = ['-----BEGIN ', 'A'.repeat(60), ' PUBLIC KEY-----'].join('');
+    expect(canonical('private-key-block').test(other) || legacy('private-key-block').test(other)).toBe(false);
+  });
+});
+
+describe('growth of the pattern cost', () => {
+  const KIB = 1024;
+  const jwtStart = ['ey', 'J'].join('');
+  const starts = [
+    jwtStart, `-${jwtStart}`, `_${jwtStart}`, `x${jwtStart}`, jwtStart + 'a'.repeat(20), `-${jwtStart}` + 'a'.repeat(20),
+    jwtStart + '-'.repeat(13), `-${jwtStart}` + '-'.repeat(23), 'BEGIN ', 'BEGIN B', '-----BEGIN ', 'BEGIN PRIVATE ',
+    'ghp_', 'github_pat_', 'sk-', 'sk-or-v1-', 'xoxb-', 'AKIA', 'ya29.', 'AIza', 'ssh-rsa AAAA', 'https://a:', 'password=', 'token: ',
+    '/home/a',
+  ];
+  const separators = ['', '.', '-', '_', ' ', '/', '\t'];
+  const all = [...LANE_DIFF_SECRET_PATTERNS, ...namedSecretPatterns()];
+
+  function timeMs(regex: RegExp, text: string): number {
+    const started = performance.now();
+    regex.test(text);
+    return performance.now() - started;
+  }
+
+  /** Below this a timing is mostly noise. A quadratic scan of these texts takes seconds. */
+  const FLOOR_MS = 50;
+  /** Over this no second measurement is worth the wait: a linear scan takes under 100 ms. */
+  const HOPELESS_MS = 3_000;
+
+  /**
+   * True when the longer texts cost in line with their length. A busy machine only adds time, so
+   * each text keeps its least timing, and a result over the limit is measured again.
+   */
+  function growsWithLength(regex: RegExp, texts: readonly string[]): boolean {
+    const least = texts.map(() => Infinity);
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      texts.forEach((text, index) => {
+        least[index] = Math.min(least[index]!, timeMs(regex, text));
+      });
+      const base = Math.max(least[0]!, FLOOR_MS);
+      if (least[1]! < 5 * base && least[2]! < 10 * base) {
+        return true;
+      }
+      if (Math.max(...least) > HOPELESS_MS) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  // Doubling the text twice makes a linear scan 4 times as long and a quadratic one 16 times.
+  it.each(separators.map((separator) => [JSON.stringify(separator), separator] as const))(
+    'repeated starts with %s between them cost time in line with the length',
+    (_label, separator) => {
+      for (const start of starts) {
+        const unit = start + separator;
+        const texts = [64, 128, 256].map((kib) => unit.repeat(Math.ceil((kib * KIB) / unit.length)));
+        // The two rules with open runs read every text; the others read their own kinds of start.
+        const read = all.filter(({ name }) => name === 'jwt' || name === 'private-key-block' || !/eyJ|BEGIN/.test(start));
+        for (const { name, regex } of read) {
+          expect(growsWithLength(regex, texts), `${name} ${unit}`).toBe(true);
+        }
+      }
+    },
+    60_000,
+  );
+});
+
 describe('bounded pattern cost', () => {
   const MIB = 1024 * 1024;
   const prefixFor = (name: string): string =>
