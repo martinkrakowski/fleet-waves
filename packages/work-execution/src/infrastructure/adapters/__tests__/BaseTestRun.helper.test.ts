@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import type {
   CommandExecutorPort,
@@ -182,6 +182,8 @@ function writeTestFile(repo: string, relative: string, title: string, requires: 
   writeRepoFile(repo, relative, `// VITEST title: ${title}\n// VITEST requires: ${requires}\n${extra}`);
 }
 
+const harnesses: Harness[] = [];
+
 function makeHarness(options: HarnessOptions = {}): Harness {
   const root = mkdtempSync(join(tmpdir(), 'fleet-base-tests-'));
   const repo = join(root, 'repo');
@@ -269,7 +271,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     gateSlot: { path: options.gateSlotPath ?? join(binDir, 'gate-slot'), slots: options.slots ?? GATE_SLOT.slots },
   });
 
-  return {
+  const harness: Harness = {
     root,
     repo,
     base,
@@ -286,6 +288,8 @@ function makeHarness(options: HarnessOptions = {}): Harness {
     privateFolders: () => readdirSync(gateTmp).filter((name) => name.startsWith('fleet-base-tests.')),
     stop: () => rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }),
   };
+  harnesses.push(harness);
+  return harness;
 }
 
 async function until<T>(read: () => Promise<T>, accept: (value: T) => boolean, ms = 15_000): Promise<T> {
@@ -340,25 +344,27 @@ function scriptedExecutor(responses: readonly (readonly string[] | Partial<Comma
 const READER_GATE_SLOT = GATE_SLOT;
 
 describe('BaseTestRun.helper', () => {
-  it('names the changed tests that pass on the product files of the base', async () => {
-    const h = makeHarness();
-    try {
-      const first = await h.reader(h.head);
-      expect(first).toEqual({ state: 'not-judged', reason: 'running' });
-      const judged = await until(() => h.reader(h.head), (a) => a.state !== 'not-judged' || a.reason !== 'running');
-      expect(judged).toEqual({
-        state: 'judged',
-        passing: [
-          'head test that passes on base',
-          'other workspace test passes on base',
-        ],
-      });
-      expect(readFileSync(join(h.root, 'install.marker'), 'utf8')).toBe('installed');
-      expect(readFileSync(join(h.root, 'build.marker'), 'utf8')).toBe('built');
-      expect(readFileSync(join(h.resultDir(h.head), 'word'), 'utf8')).toBe('done\n');
-    } finally {
+  afterEach(() => {
+    for (const h of harnesses.splice(0)) {
       h.stop();
     }
+  });
+
+  it('names the changed tests that pass on the product files of the base', async () => {
+    const h = makeHarness();
+    const first = await h.reader(h.head);
+    expect(first).toEqual({ state: 'not-judged', reason: 'running' });
+    const judged = await until(() => h.reader(h.head), (a) => a.state !== 'not-judged' || a.reason !== 'running');
+    expect(judged).toEqual({
+      state: 'judged',
+      passing: [
+        'head test that passes on base',
+        'other workspace test passes on base',
+      ],
+    });
+    expect(readFileSync(join(h.root, 'install.marker'), 'utf8')).toBe('installed');
+    expect(readFileSync(join(h.root, 'build.marker'), 'utf8')).toBe('built');
+    expect(readFileSync(join(h.resultDir(h.head), 'word'), 'utf8')).toBe('done\n');
   }, 20_000);
 
   it('runs a changed test with every supported character in its name and not the one a pattern would match', async () => {
@@ -372,23 +378,19 @@ describe('BaseTestRun.helper', () => {
       },
       baseTests: { 'packages/demo/p/q.test.ts': 'unchanged test in a plain folder' },
     });
-    try {
-      await h.reader(h.head);
-      expect(await ended(h)).toEqual({
-        state: 'judged',
-        passing: [
-          'marked test',
-          'test in a bracketed folder',
-          'short path',
-          'bracketed test',
-          'changed sibling test',
-          'head test that passes on base',
-          'other workspace test passes on base',
-        ],
-      });
-    } finally {
-      h.stop();
-    }
+    await h.reader(h.head);
+    expect(await ended(h)).toEqual({
+      state: 'judged',
+      passing: [
+        'marked test',
+        'test in a bracketed folder',
+        'short path',
+        'bracketed test',
+        'changed sibling test',
+        'head test that passes on base',
+        'other workspace test passes on base',
+      ],
+    });
   }, 20_000);
 
   it('does not name an unchanged test whose path contains the path of a changed one', async () => {
@@ -398,41 +400,29 @@ describe('BaseTestRun.helper', () => {
         'packages/demo/src/more/src/head-pass.test.ts': 'unchanged deeper path',
       },
     });
-    try {
-      await h.reader(h.head);
-      expect(await ended(h)).toEqual({
-        state: 'judged',
-        passing: ['head test that passes on base', 'other workspace test passes on base'],
-      });
-    } finally {
-      h.stop();
-    }
+    await h.reader(h.head);
+    expect(await ended(h)).toEqual({
+      state: 'judged',
+      passing: ['head test that passes on base', 'other workspace test passes on base'],
+    });
   }, 20_000);
 
   it('runs a changed test outside every workspace and skips a changed shell test there', async () => {
     const h = makeHarness({ headTests: { 'tests/root-check.test.sh': 'shell test', 'tests/root.test.ts': 'root test' } });
-    try {
-      await h.reader(h.head);
-      expect(await ended(h)).toEqual({
-        state: 'judged',
-        passing: ['head test that passes on base', 'other workspace test passes on base', 'root test'],
-      });
-    } finally {
-      h.stop();
-    }
+    await h.reader(h.head);
+    expect(await ended(h)).toEqual({
+      state: 'judged',
+      passing: ['head test that passes on base', 'other workspace test passes on base', 'root test'],
+    });
   }, 20_000);
 
   it('gives the tests an environment without the variables of the host', async () => {
     const h = makeHarness();
-    try {
-      await h.reader(h.head);
-      expect((await ended(h)).state).toBe('judged');
-      const names = readFileSync(join(h.root, 'vitest.env'), 'utf8').trim().split('\n');
-      const ofTheShell = ['OLDPWD', 'PWD', 'SHLVL', '_'];
-      expect(names.filter((name) => !ofTheShell.includes(name))).toEqual(['HOME', 'LANG', 'PATH', 'TMPDIR']);
-    } finally {
-      h.stop();
-    }
+    await h.reader(h.head);
+    expect((await ended(h)).state).toBe('judged');
+    const names = readFileSync(join(h.root, 'vitest.env'), 'utf8').trim().split('\n');
+    const ofTheShell = ['OLDPWD', 'PWD', 'SHLVL', '_'];
+    expect(names.filter((name) => !ofTheShell.includes(name))).toEqual(['HOME', 'LANG', 'PATH', 'TMPDIR']);
   }, 20_000);
 
   it.each([
@@ -440,196 +430,125 @@ describe('BaseTestRun.helper', () => {
     ['has the same files', 'git commit -q --allow-empty -m change'],
   ])('answers nothing-to-run and starts nothing for a head that %s', async (_name, change) => {
     const h = makeHarness();
-    try {
-      const head = sh(h.repo, `${change} && git rev-parse HEAD`);
-      expect(await h.reader(head)).toEqual({ state: 'nothing-to-run' });
-      expect(existsSync(h.resultDir(head))).toBe(false);
-    } finally {
-      h.stop();
-    }
+    const head = sh(h.repo, `${change} && git rev-parse HEAD`);
+    expect(await h.reader(head)).toEqual({ state: 'nothing-to-run' });
+    expect(existsSync(h.resultDir(head))).toBe(false);
   }, 10_000);
 
   it('a new test that does not compile on the base is not named and stops no other test', async () => {
     const h = makeHarness();
-    try {
-      await h.reader(h.head);
-      const answer = await until(() => h.reader(h.head), (a) => a.state === 'judged');
-      expect(answer.state).toBe('judged');
-      if (answer.state === 'judged') {
-        expect(answer.passing).toContain('head test that passes on base');
-        expect(answer.passing).toContain('other workspace test passes on base');
-        expect(answer.passing).not.toContain('new test that does not compile on base');
-        expect(answer.passing).not.toContain('base test follows head product');
-      }
-    } finally {
-      h.stop();
+    await h.reader(h.head);
+    const answer = await until(() => h.reader(h.head), (a) => a.state === 'judged');
+    expect(answer.state).toBe('judged');
+    if (answer.state === 'judged') {
+      expect(answer.passing).toContain('head test that passes on base');
+      expect(answer.passing).toContain('other workspace test passes on base');
+      expect(answer.passing).not.toContain('new test that does not compile on base');
+      expect(answer.passing).not.toContain('base test follows head product');
     }
   }, 20_000);
 
   it('starts one job for two calls at the same time and answers at once', async () => {
     const h = makeHarness({ hold: true });
-    try {
-      const answers = await Promise.all([h.reader(h.head), h.reader(h.head)]);
-      expect(answers).toEqual([
-        { state: 'not-judged', reason: 'running' },
-        { state: 'not-judged', reason: 'running' },
-      ]);
-      const folder = join(h.stateHome, 'fleet-v2', 'base-tests');
-      expect(readdirSync(folder).filter((name) => name !== 'host.lock')).toEqual([`${h.base}-${h.head}`]);
-      await until(() => Promise.resolve(h.order()), (lines) => lines.length > 0);
-      // Time for a second job to make its own private folder.
-      await until(() => Promise.resolve(h.privateFolders()), (names) => names.length > 1, 700);
-      expect(h.privateFolders()).toHaveLength(1);
-      h.release();
-      expect((await ended(h)).state).toBe('judged');
-      expect(h.order().filter((line) => line === 'install')).toHaveLength(1);
-    } finally {
-      h.stop();
-    }
+    const answers = await Promise.all([h.reader(h.head), h.reader(h.head)]);
+    expect(answers).toEqual([
+      { state: 'not-judged', reason: 'running' },
+      { state: 'not-judged', reason: 'running' },
+    ]);
+    const folder = join(h.stateHome, 'fleet-v2', 'base-tests');
+    expect(readdirSync(folder).filter((name) => name !== 'host.lock')).toEqual([`${h.base}-${h.head}`]);
+    await until(() => Promise.resolve(h.order()), (lines) => lines.length > 0);
+    // Time for a second job to make its own private folder.
+    await until(() => Promise.resolve(h.privateFolders()), (names) => names.length > 1, 700);
+    expect(h.privateFolders()).toHaveLength(1);
+    h.release();
+    expect((await ended(h)).state).toBe('judged');
+    expect(h.order().filter((line) => line === 'install')).toHaveLength(1);
   }, 20_000);
 
-  it('names the reason when the job ended before the tests', async () => {
-    const install = makeHarness({ failInstall: true });
-    try {
-      await install.reader(install.head);
-      const answer = await until(
-        () => install.reader(install.head),
-        (a) => a.state !== 'not-judged' || a.reason !== 'running',
-      );
-      expect(answer).toEqual({ state: 'not-judged', reason: 'install-failed' });
-      expect(existsSync(join(install.root, 'build.marker'))).toBe(false);
-    } finally {
-      install.stop();
-    }
-
-    const build = makeHarness({ failBuild: true });
-    try {
-      await build.reader(build.head);
-      const answer = await until(
-        () => build.reader(build.head),
-        (a) => a.state !== 'not-judged' || a.reason !== 'running',
-      );
-      expect(answer).toEqual({ state: 'not-judged', reason: 'build-failed' });
-    } finally {
-      build.stop();
-    }
-
-    for (const mode of [75, 76] as const) {
-      const noSlot = makeHarness({ noSlot: mode });
-      try {
-        await noSlot.reader(noSlot.head);
-        const answer = await until(
-          () => noSlot.reader(noSlot.head),
-          (a) => a.state !== 'not-judged' || a.reason !== 'running',
-        );
-        expect(answer).toEqual({ state: 'not-judged', reason: 'no-slot' });
-      } finally {
-        noSlot.stop();
-      }
-    }
-
-    const setup = makeHarness({ gateSlotPath: '/nonexistent/gate-slot' });
-    try {
-      await setup.reader(setup.head);
-      expect(await ended(setup)).toEqual({ state: 'not-judged', reason: 'setup-failed' });
-      expect(await folderGone(setup)).toEqual([]);
-    } finally {
-      setup.stop();
-    }
-  }, 60_000);
+  it.each([
+    ['install-failed', { failInstall: true }, false],
+    ['build-failed', { failBuild: true }, true],
+    ['no-slot', { noSlot: 75 }, false],
+    ['no-slot', { noSlot: 76 }, false],
+    ['setup-failed', { gateSlotPath: '/nonexistent/gate-slot' }, false],
+  ] as const)('names the reason when the job ended before the tests', async (reason, options, installed) => {
+    const h = makeHarness(options);
+    await h.reader(h.head);
+    expect(await ended(h)).toEqual({ state: 'not-judged', reason });
+    expect(existsSync(join(h.root, 'install.marker'))).toBe(installed);
+    expect(existsSync(join(h.root, 'vitest.pid'))).toBe(false);
+    expect(await folderGone(h)).toEqual([]);
+  }, 20_000);
 
   it.each([
     ['result folder', (h: Harness) => h.resultDir(h.head)],
     ['folder above it', (h: Harness) => join(h.stateHome, 'fleet-v2')],
   ])('answers setup-failed and not running when the %s cannot be made', async (_name, pathOf) => {
     const h = makeHarness();
-    try {
-      mkdirSync(join(pathOf(h), '..'), { recursive: true });
-      writeFileSync(pathOf(h), 'a file where the folder belongs');
-      expect(await h.reader(h.head)).toEqual({ state: 'not-judged', reason: 'setup-failed' });
-      expect(h.order()).toEqual([]);
-    } finally {
-      h.stop();
-    }
+    mkdirSync(join(pathOf(h), '..'), { recursive: true });
+    writeFileSync(pathOf(h), 'a file where the folder belongs');
+    expect(await h.reader(h.head)).toEqual({ state: 'not-judged', reason: 'setup-failed' });
+    expect(h.order()).toEqual([]);
   }, 10_000);
 
   it('lets a second job on the same host wait until the first has ended', async () => {
     const h = makeHarness({ slots: 2, hold: true, secondHead: true });
-    try {
-      const head2 = h.head2 ?? '';
-      expect(await h.reader(h.head)).toEqual({ state: 'not-judged', reason: 'running' });
-      await until(() => Promise.resolve(existsSync(join(h.root, 'vitest.pid'))), (ok) => ok);
-      expect(await h.reader(head2)).toEqual({ state: 'not-judged', reason: 'running' });
-      await until(() => Promise.resolve(h.privateFolders()), (names) => names.length === 2);
-      // Time for a second job that does not wait; a job that waits stays at one install.
-      await until(() => Promise.resolve(h.order()), (lines) => lines.length > 1, 700);
-      expect(h.order()).toEqual(['install']);
-      h.release();
-      expect((await ended(h)).state).toBe('judged');
-      expect(await ended(h, head2)).toEqual({ state: 'judged', passing: ['second head test passes on base'] });
-      expect(h.order()).toEqual(['install', 'vitest-end', 'vitest-end', 'install', 'vitest-end']);
-    } finally {
-      h.stop();
-    }
+    const head2 = h.head2 ?? '';
+    expect(await h.reader(h.head)).toEqual({ state: 'not-judged', reason: 'running' });
+    await until(() => Promise.resolve(existsSync(join(h.root, 'vitest.pid'))), (ok) => ok);
+    expect(await h.reader(head2)).toEqual({ state: 'not-judged', reason: 'running' });
+    await until(() => Promise.resolve(h.privateFolders()), (names) => names.length === 2);
+    // Time for a second job that does not wait; a job that waits stays at one install.
+    await until(() => Promise.resolve(h.order()), (lines) => lines.length > 1, 700);
+    expect(h.order()).toEqual(['install']);
+    h.release();
+    expect((await ended(h)).state).toBe('judged');
+    expect(await ended(h, head2)).toEqual({ state: 'judged', passing: ['second head test passes on base'] });
+    expect(h.order()).toEqual(['install', 'vitest-end', 'vitest-end', 'install', 'vitest-end']);
   }, 40_000);
 
   it('ends the work at its limit and removes its private folder', async () => {
     const h = makeHarness({ shortTimeout: true, hold: true });
-    try {
-      await h.reader(h.head);
-      expect(await ended(h)).toEqual({ state: 'not-judged', reason: 'timeout' });
-      expect(await folderGone(h)).toEqual([]);
-      expect(h.order()).toEqual(['install']);
-    } finally {
-      h.stop();
-    }
+    await h.reader(h.head);
+    expect(await ended(h)).toEqual({ state: 'not-judged', reason: 'timeout' });
+    expect(await folderGone(h)).toEqual([]);
+    expect(h.order()).toEqual(['install']);
   }, 40_000);
 
   it('removes a private folder in which a test left a closed folder', async () => {
     const h = makeHarness();
-    try {
-      writeFileSync(join(h.root, 'leave-closed-folder'), '');
-      await h.reader(h.head);
-      expect((await ended(h)).state).toBe('judged');
-      expect(await folderGone(h)).toEqual([]);
-    } finally {
-      h.stop();
-    }
+    writeFileSync(join(h.root, 'leave-closed-folder'), '');
+    await h.reader(h.head);
+    expect((await ended(h)).state).toBe('judged');
+    expect(await folderGone(h)).toEqual([]);
   }, 40_000);
 
   it('ends its work and removes its private folder when the job is told to stop', async () => {
     const h = makeHarness({ hold: true });
-    try {
-      await h.reader(h.head);
-      const pidFile = join(h.root, 'vitest.pid');
-      await until(() => Promise.resolve(existsSync(pidFile) && readFileSync(pidFile, 'utf8') !== ''), (ok) => ok);
-      const vitest = Number(readFileSync(pidFile, 'utf8'));
-      const job = Number(sh(h.root, `ps -o sid= -p ${vitest}`));
-      expect(job).toBeGreaterThan(1);
-      process.kill(job, 'SIGTERM');
-      expect(await folderGone(h)).toEqual([]);
-      expect(() => process.kill(vitest, 0)).toThrow('ESRCH');
-      expect(existsSync(join(h.resultDir(h.head), 'word'))).toBe(false);
-      expect(await h.reader(h.head)).toEqual({ state: 'not-judged', reason: 'running' });
-    } finally {
-      h.stop();
-    }
+    await h.reader(h.head);
+    const pidFile = join(h.root, 'vitest.pid');
+    await until(() => Promise.resolve(existsSync(pidFile) && readFileSync(pidFile, 'utf8') !== ''), (ok) => ok);
+    const vitest = Number(readFileSync(pidFile, 'utf8'));
+    const job = Number(sh(h.root, `ps -o sid= -p ${vitest}`));
+    expect(job).toBeGreaterThan(1);
+    process.kill(job, 'SIGTERM');
+    expect(await folderGone(h)).toEqual([]);
+    expect(() => process.kill(vitest, 0)).toThrow('ESRCH');
+    expect(existsSync(join(h.resultDir(h.head), 'word'))).toBe(false);
+    expect(await h.reader(h.head)).toEqual({ state: 'not-judged', reason: 'running' });
   }, 40_000);
 
   it('reads an old lock without a result as lost and starts nothing', async () => {
     const h = makeHarness();
-    try {
-      const dir = h.resultDir(h.head);
-      mkdirSync(dir, { recursive: true });
-      const old = String(Math.floor(Date.now() / 1000) - 4000);
-      writeFileSync(join(dir, 'started'), `${old}\n`);
-      utimesSync(dir, new Date(Number(old) * 1000), new Date(Number(old) * 1000));
-      expect(await h.reader(h.head)).toEqual({ state: 'not-judged', reason: 'lost' });
-      expect(readdirSync(dir)).toEqual(['started']);
-      expect(readdirSync(h.gateTmp).filter((name) => name.startsWith('fleet-base-tests.'))).toEqual([]);
-    } finally {
-      h.stop();
-    }
+    const dir = h.resultDir(h.head);
+    mkdirSync(dir, { recursive: true });
+    const old = String(Math.floor(Date.now() / 1000) - 4000);
+    writeFileSync(join(dir, 'started'), `${old}\n`);
+    utimesSync(dir, new Date(Number(old) * 1000), new Date(Number(old) * 1000));
+    expect(await h.reader(h.head)).toEqual({ state: 'not-judged', reason: 'lost' });
+    expect(readdirSync(dir)).toEqual(['started']);
+    expect(readdirSync(h.gateTmp).filter((name) => name.startsWith('fleet-base-tests.'))).toEqual([]);
   }, 10_000);
 
   it('answers not-judged when the host does not answer', async () => {
@@ -660,26 +579,18 @@ describe('BaseTestRun.helper', () => {
 
   it('starts nothing for an unsupported file name', async () => {
     const h = makeHarness({ badFileName: 'weird?.test.ts' });
-    try {
-      expect(await h.reader(h.head)).toEqual({ state: 'not-judged', reason: 'files-unsupported' });
-      expect(existsSync(h.resultDir(h.head))).toBe(false);
-    } finally {
-      h.stop();
-    }
+    expect(await h.reader(h.head)).toEqual({ state: 'not-judged', reason: 'files-unsupported' });
+    expect(existsSync(h.resultDir(h.head))).toBe(false);
   }, 10_000);
 
   it('leaves the worktree and the branches of the clone as they were', async () => {
     const h = makeHarness();
-    try {
-      const before = sh(h.repo, 'git status --porcelain=v1 && git for-each-ref --format="%(refname) %(objectname)"');
-      await h.reader(h.head);
-      const judged = await until(() => h.reader(h.head), (a) => a.state === 'judged');
-      expect(judged.state).toBe('judged');
-      const after = sh(h.repo, 'git status --porcelain=v1 && git for-each-ref --format="%(refname) %(objectname)"');
-      expect(after).toBe(before);
-    } finally {
-      h.stop();
-    }
+    const before = sh(h.repo, 'git status --porcelain=v1 && git for-each-ref --format="%(refname) %(objectname)"');
+    await h.reader(h.head);
+    const judged = await until(() => h.reader(h.head), (a) => a.state === 'judged');
+    expect(judged.state).toBe('judged');
+    const after = sh(h.repo, 'git status --porcelain=v1 && git for-each-ref --format="%(refname) %(objectname)"');
+    expect(after).toBe(before);
   }, 20_000);
 });
 
