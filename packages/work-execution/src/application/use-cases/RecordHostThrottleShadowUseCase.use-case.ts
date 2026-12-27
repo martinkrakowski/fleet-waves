@@ -10,8 +10,9 @@
  *
  * The request and every dependency answer are decoded once at the boundary through a schema
  * (`createCodec` / `decodeJsonDocument`) or the bounded dense-array reader; every later read uses
- * the decoded value. Unread pressure signals arrive as `'unknown'` or `null` and both decode to
- * `null`, never to a healthy default.
+ * the decoded value. Every schema is exact, nested records included, so an unknown key at any
+ * depth refuses the answer instead of being dropped. Unread pressure signals arrive as
+ * `'unknown'` or `null` and both decode to `null`, never to a healthy default.
  */
 
 import {
@@ -32,10 +33,19 @@ import {
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import type { HostPressureReading, PressureValue } from '../../domain/host-pressure-reading.js';
 import { laneRunJournalState, LANE_RUN_JOURNAL_OUTCOMES, type LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
+import { LANE_RUN_MAX_SEAT_INDEX } from '../../domain/lane-run-keys.js';
+import {
+  CI_UNREADABLE_COUNT_CAP,
+  LANE_RUN_PARK_REASONS,
+  LANE_RUN_REVIEW_RETRY_STEPS,
+} from '../../domain/lane-run-records.js';
 import { MAX_ORPHAN_RESERVATION_SCAN, MAX_RUN_SCAN } from '../../domain/orphan-reservations.js';
+import { LANE_RUN_PARK_CLASSES } from '../../domain/park-class.js';
+import { PARK_FINDINGS_MAX_COUNT } from '../../domain/park-findings-view.js';
 import { readBoundedDenseArray } from '../../domain/plain-record-reads.js';
 import {
   isTerminalLaneRunState,
+  LANE_RUN_RESUMABLE_STATES,
   LANE_RUN_STATES,
   type LaneRunStateValue,
 } from '../../domain/value-objects/LaneRunState.vo.js';
@@ -169,11 +179,12 @@ const int = (min = 0, max?: number): CodecSchema => ({
   min,
   ...(max === undefined ? {} : { max }),
 });
+/** An integer of any value: an exit code may be negative. */
+const anyInt = (): CodecSchema => ({ kind: 'integer' });
 const bool: CodecSchema = { kind: 'boolean' };
 const nullable = (of: CodecSchema): CodecSchema => ({ kind: 'nullable', of });
 const optional = (of: CodecSchema): OptionalField => ({ optional: of });
 const exact = (fields: CodecFields): ObjectSchema => ({ kind: 'object', exact: true, fields });
-const open = (): CodecSchema => ({ kind: 'open-object', fields: {} });
 const enumeration = (values: readonly string[]): CodecSchema => ({ kind: 'enum', values });
 
 function compiled(schemaId: string, schema: ObjectSchema | CodecSchema): Codec<unknown> {
@@ -230,20 +241,90 @@ const RESERVATION_SCHEMA = exact({
   releasedAtIso: nullable(str(64)),
 });
 
-/** The run's exact stored keys; nested metadata the pass never reads is snapshotted opaquely. */
+/**
+ * The nested records a stored run carries: every one of them has its own exact
+ * key set, so an unknown key inside `cursors`, `parked` or `lease` refuses the
+ * read exactly like an unknown key at the top of the record. The key sets and
+ * the field bounds come from the domain's own stored shapes
+ * (`domain/entities/LaneRun.ts`, `domain/lane-run-records.ts`,
+ * `domain/park-findings-view.ts`).
+ */
+
+/** The seat cursor of each role: a seat index or null, and never another key. */
+const CURSORS_SCHEMA = exact({
+  'first-pass': nullable(int(0, LANE_RUN_MAX_SEAT_INDEX)),
+  fix: nullable(int(0, LANE_RUN_MAX_SEAT_INDEX)),
+  review: nullable(int(0, LANE_RUN_MAX_SEAT_INDEX)),
+});
+
+/** One bounded park finding: exactly the five stored fields. */
+const PARK_FINDING_SCHEMA = exact({
+  findingId: str(128),
+  severity: enumeration(['blocker', 'major', 'minor', 'nit']),
+  summary: str(512),
+  filePath: nullable(str(256)),
+  line: nullable(int(0)),
+});
+const PARK_FINDINGS_SCHEMA: CodecSchema = {
+  kind: 'array',
+  items: PARK_FINDING_SCHEMA,
+  maxItems: PARK_FINDINGS_MAX_COUNT,
+};
+
+/** The park record's exact keys; the findings snapshot and the class are optional. */
+const PARKED_SCHEMA = exact({
+  reason: enumeration(LANE_RUN_PARK_REASONS),
+  qualifier: nullable(str(64)),
+  parkedFrom: enumeration(LANE_RUN_RESUMABLE_STATES),
+  questionId: nullable(str(256)),
+  findings: optional(nullable(PARK_FINDINGS_SCHEMA)),
+  class: optional(enumeration(LANE_RUN_PARK_CLASSES)),
+});
+
+/** The lease record's exact keys. */
+const LEASE_SCHEMA = exact({
+  holderId: str(256),
+  fence: int(1),
+  leaseUntilIso: str(64),
+});
+
+/** The review-transport retry record's exact keys; the first busy stamp is optional. */
+const REVIEW_RETRY_SCHEMA = exact({
+  step: enumeration(LANE_RUN_REVIEW_RETRY_STEPS),
+  head12: str(64),
+  count: int(0, 100),
+  nextRetryAtIso: str(64),
+  firstBusyAtIso: optional(str(64)),
+});
+
+/** The seat escalation record's exact keys. */
+const SEAT_ESCALATION_SCHEMA = exact({
+  seat: str(256),
+  freshSession: { kind: 'literal', value: true },
+  findings: PARK_FINDINGS_SCHEMA,
+});
+
+/** The unreadable-CI counter's exact keys; the first unknown stamp is optional. */
+const CI_UNREADABLE_SCHEMA = exact({
+  head12: str(64),
+  count: int(0, CI_UNREADABLE_COUNT_CAP),
+  firstUnknownAtIso: optional(str(64)),
+});
+
+/** The run's exact stored keys; every nested record carries its own exact keys. */
 const RUN_SCHEMA = exact({
   version: int(1),
   runId: str(64),
   workOrderId: str(256),
   tier: int(1),
   seatPlanRef: str(256),
-  cursors: open(),
+  cursors: CURSORS_SCHEMA,
   round: int(0),
   attemptIds: { kind: 'array', items: str(256), maxItems: 1_024 },
   prNumber: nullable(int(0)),
-  parked: nullable(open()),
+  parked: nullable(PARKED_SCHEMA),
   parkCount: int(0),
-  lease: nullable(open()),
+  lease: nullable(LEASE_SCHEMA),
   revision: int(0),
   runPolicyRevision: str(256),
   branchName: optional(str(256)),
@@ -255,9 +336,31 @@ const RUN_SCHEMA = exact({
   fanOutBudgetUsd: optional(num()),
   fanOutWinnerAttemptId: optional(nullable(str(256))),
   schemaVersion: optional(int(1)),
-  reviewTransportRetry: optional(nullable(open())),
-  seatEscalation: optional(nullable(open())),
-  ciUnreadable: optional(nullable(open())),
+  reviewTransportRetry: optional(nullable(REVIEW_RETRY_SCHEMA)),
+  seatEscalation: optional(nullable(SEAT_ESCALATION_SCHEMA)),
+  ciUnreadable: optional(nullable(CI_UNREADABLE_SCHEMA)),
+});
+
+/** The premerge carry's exact keys; the path list is bounded by the codec's own cap. */
+const CARRY_SCHEMA = exact({
+  attemptId: str(256),
+  fromHeadSha: str(64),
+  toHeadSha: str(64),
+  mainParentSha: str(64),
+  mainRangeBaseSha: str(64),
+  changedPaths: { kind: 'array', items: str(4_096), maxItems: 1_024 },
+  decidedAtIso: str(64),
+  reason: enumeration(['base-merge-clean']),
+});
+
+/** The gate failure's exact keys. */
+const GATE_FAILURE_SCHEMA = exact({
+  name: str(160),
+  exitCode: nullable(anyInt()),
+  cause: nullable(str(64)),
+  durationMs: int(0),
+  outputDigest: nullable(str(128)),
+  outputTail: nullable(str(1_024)),
 });
 
 /** The run-journal entry's exact stored keys, including the optional recovery metadata. */
@@ -280,8 +383,8 @@ const JOURNAL_ENTRY_SCHEMA = exact({
   digest: optional(nullable(str(256))),
   reasonKind: optional(nullable(str(64))),
   linkedId: optional(nullable(str(256))),
-  carry: optional(nullable(open())),
-  gateFailure: optional(nullable(open())),
+  carry: optional(nullable(CARRY_SCHEMA)),
+  gateFailure: optional(nullable(GATE_FAILURE_SCHEMA)),
 });
 
 const REQUEST_CODEC = compiled('host-throttle-shadow.request', REQUEST_SCHEMA);

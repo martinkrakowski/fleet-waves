@@ -135,7 +135,7 @@ function run(runId: string, attemptIds: readonly string[]): LaneRunRecord {
     workOrderId: 'wo-1',
     tier: 1,
     seatPlanRef: 'ref',
-    cursors: {} as LaneRunRecord['cursors'],
+    cursors: { 'first-pass': null, fix: null, review: null },
     round: 0,
     attemptIds: [...attemptIds],
     prNumber: null,
@@ -857,6 +857,152 @@ describe('RecordHostThrottleShadowUseCase', () => {
       await h.useCase.recordHostThrottleShadow(request(['host-a']));
 
       expect(h.rows[0].reasonCode).toBe('facts-unavailable');
+    });
+  });
+
+  describe('nested stored records', () => {
+    const nestedRunCases: readonly (readonly [string, string, unknown])[] = [
+      ['cursors', 'cursors', { 'first-pass': 0, fix: null, review: null, surprise: 0 }],
+      [
+        'park record',
+        'parked',
+        { reason: 'ambiguous', qualifier: 'dispatch', parkedFrom: 'running', questionId: null, surprise: 1 },
+      ],
+      [
+        'park finding',
+        'parked',
+        {
+          reason: 'blocker-after-round-2',
+          qualifier: 'none',
+          parkedFrom: 'gating',
+          questionId: 'q-1',
+          findings: [
+            { findingId: 'f-1', severity: 'major', summary: 'a finding', filePath: 'src/a.ts', line: 3, surprise: 1 },
+          ],
+        },
+      ],
+      ['lease', 'lease', { holderId: 'driver-1', fence: 3, leaseUntilIso: NOW, surprise: 1 }],
+      [
+        'review transport retry',
+        'reviewTransportRetry',
+        { step: 'code-review', head12: '0123456789ab', count: 2, nextRetryAtIso: NOW, surprise: 1 },
+      ],
+      [
+        'seat escalation',
+        'seatEscalation',
+        { seat: 'seat-1', freshSession: true, findings: [], surprise: 1 },
+      ],
+      ['unreadable CI counter', 'ciUnreadable', { head12: '0123456789ab', count: 2, surprise: 1 }],
+    ];
+
+    it.each(nestedRunCases)(
+      "records facts-unavailable for an unknown key inside a run record's %s",
+      async (_label, field, value) => {
+        const h = harness({
+          runsImpl: async () => serialize([{ ...run(runIdOf(13), []), [field]: value }]),
+        });
+
+        await h.useCase.recordHostThrottleShadow(request(['host-a']));
+
+        expect(h.rows[0].reasonCode).toBe('facts-unavailable');
+      },
+    );
+
+    const nestedEntryCases: readonly (readonly [string, string, unknown])[] = [
+      [
+        'carry',
+        'carry',
+        {
+          attemptId: 'a1',
+          fromHeadSha: 'a'.repeat(40),
+          toHeadSha: 'b'.repeat(40),
+          mainParentSha: 'c'.repeat(40),
+          mainRangeBaseSha: 'd'.repeat(40),
+          changedPaths: ['src/a.ts'],
+          decidedAtIso: NOW,
+          reason: 'base-merge-clean',
+          surprise: 1,
+        },
+      ],
+      [
+        'gate failure',
+        'gateFailure',
+        {
+          name: 'command 2: yarn test',
+          exitCode: 1,
+          cause: null,
+          durationMs: 12,
+          outputDigest: null,
+          outputTail: null,
+          surprise: 1,
+        },
+      ],
+    ];
+
+    it.each(nestedEntryCases)(
+      "records facts-unavailable for an unknown key inside a run journal entry's %s",
+      async (_label, field, value) => {
+        const r1 = runIdOf(14);
+        const h = harness({
+          reservations: [reservation('x2', 'host-a')],
+          runs: [run(r1, ['x2'])],
+          entriesImpl: async () => serialize([{ ...conduct(r1, 'running'), [field]: value }]),
+        });
+
+        await h.useCase.recordHostThrottleShadow(request(['host-a']));
+
+        expect(h.rows[0].reasonCode).toBe('facts-unavailable');
+      },
+    );
+
+    it('counts a run whose nested records carry their exact keys', async () => {
+      const r1 = runIdOf(15);
+      const stored = {
+        ...run(r1, ['x3']),
+        cursors: { 'first-pass': 0, fix: null, review: null },
+        parked: {
+          reason: 'ambiguous',
+          qualifier: 'dispatch',
+          parkedFrom: 'running',
+          questionId: null,
+          findings: [
+            { findingId: 'f-1', severity: 'major', summary: 'a finding', filePath: 'src/a.ts', line: 3 },
+          ],
+          class: 'other',
+        },
+        lease: { holderId: 'driver-1', fence: 3, leaseUntilIso: NOW },
+        reviewTransportRetry: { step: 'code-review', head12: '0123456789ab', count: 2, nextRetryAtIso: NOW },
+        seatEscalation: { seat: 'seat-1', freshSession: true, findings: [] },
+        ciUnreadable: { head12: '0123456789ab', count: 2 },
+      };
+      const h = harness({
+        reservations: [reservation('x3', 'host-a')],
+        runsImpl: async () => serialize([stored]),
+        entriesImpl: async () =>
+          serialize([
+            conduct(r1, 'running'),
+            {
+              ...conduct(r1, 'running'),
+              kind: 'result',
+              outcome: 'refused',
+              state: null,
+              gateFailure: {
+                name: 'command 2: yarn test',
+                exitCode: 1,
+                cause: null,
+                durationMs: 12,
+                outputDigest: null,
+                outputTail: null,
+              },
+            },
+          ]),
+      });
+
+      const result = await h.useCase.recordHostThrottleShadow(request(['host-a']));
+
+      expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 0, appendRefused: 0 });
+      expect(h.rows[0].reasonCode).toBe('ok');
+      expect(h.rows[0]).toMatchObject({ activeRuns: 1, continuingPending: 0, lookAheadGateDemand: 1 });
     });
   });
 });
