@@ -72,6 +72,7 @@ export * from "./FileOrchestratorTickJournalAdapter.adapter.js";
 export * from "./FindingCauseReadAdapter.adapter.js";
 export * from "./FindingsLogJsonlAdapter.adapter.js";
 export * from "./ForgeActionAdapter.adapter.js";
+export * from "./ForgeObservationRepositoryAdapter.adapter.js";
 export * from "./ForgeReadAdapter.adapter.js";
 export * from "./GateFailingFile.helper.js";
 export * from "./GateFailingFileAdapter.adapter.js";

@@ -7,7 +7,15 @@
 export const SLOW_AFTER_MS = 10_000;
 
 /** The part of the running line that does not change; it describes the dimmed buttons. */
-export const WAITING_REASON = "Other actions on this attempt wait until the answer arrives.";
+export function waitingReason(write: string): string {
+  const others = write === "stop" ? "Other actions on this attempt" : "Other actions on this attempt, except Stop,";
+  return `${others} wait until the answer arrives.`;
+}
+
+/** What the confirmation of a stop adds while another action has no answer yet. */
+export function stopBesideText(label: string): string {
+  return `${label} is still waiting for its answer: this stop does not cancel it, and the API may refuse the stop while it runs.`;
+}
 
 export function elapsedText(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1000));
