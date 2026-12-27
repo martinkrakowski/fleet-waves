@@ -667,6 +667,11 @@ export interface AttemptRecord {
   readonly kind: AttemptKind;
   readonly fixNumber: number;
   readonly priorAttemptId: string | null;
+  /**
+   * The 40-hex commit head a resumed fix attempt starts from; required when a fix attempt's
+   * `priorAttemptId` is `null`. Leave the key out when there is no head: an own `undefined` is refused.
+   */
+  readonly resumedFromHead?: string;
   readonly worktreePath: string;
   readonly baseCommit: string;
   readonly state: AttemptStateValue;
@@ -748,6 +753,14 @@ export interface AttemptRecord {
   readonly handoff?: AttemptHandoffRecord | null;
   readonly createdAtIso: string;
   readonly updatedAtIso: string;
+}
+
+/**
+ * The record's own resumed head, whatever it holds, or undefined when the
+ * record carries none. An inherited key is not a head.
+ */
+export function resumedHeadOf(record: AttemptRecord): unknown {
+  return Object.hasOwn(record, 'resumedFromHead') ? record.resumedFromHead : undefined;
 }
 
 /** One physical slot held for one attempt until the attempt ends. */

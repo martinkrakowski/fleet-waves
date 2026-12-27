@@ -7,7 +7,7 @@
  * input value.
  */
 
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, snapshotPlainData, type IsProxy } from '@fleet/shared';
 import { readAgyGuardChecks, type AgyGuardCheckRecord } from './agy-guard-check.js';
 import { findInheritedPropertyDescriptor, snapshotPlainDataRecord } from './plain-record-reads.js';
 import {
@@ -278,9 +278,27 @@ const ARTIFACT_KEYS: readonly string[] = [
   'manifestSha256',
 ];
 
-function validateAttemptPriorAttempt(kind: unknown, priorAttemptId: unknown): void {
+const RESUMED_HEAD_PATTERN = /^[0-9a-f]{40}$/;
+
+/** An own `resumedFromHead` key is valid only on a fix attempt with a 40-hex SHA. */
+function readResumedFromHead(snap: Record<string, unknown>): string {
+  if (
+    snap.kind !== 'fix' ||
+    typeof snap.resumedFromHead !== 'string' ||
+    !RESUMED_HEAD_PATTERN.test(snap.resumedFromHead)
+  ) {
+    malformed();
+  }
+  return snap.resumedFromHead;
+}
+
+function validateAttemptPriorAttempt(
+  kind: unknown,
+  priorAttemptId: unknown,
+  hasResumedFromHead: boolean,
+): void {
   if (priorAttemptId === null) {
-    if (kind === 'fix') {
+    if (kind === 'fix' && !hasResumedFromHead) {
       malformed();
     }
     return;
@@ -305,7 +323,11 @@ function readAttemptIdentity(snap: Record<string, unknown>): void {
   if (!Number.isSafeInteger(snap.fixNumber) || (snap.fixNumber as number) < 0) {
     malformed();
   }
-  validateAttemptPriorAttempt(kind, snap.priorAttemptId);
+  const hasResumedFromHead = Object.hasOwn(snap, 'resumedFromHead');
+  if (hasResumedFromHead) {
+    readResumedFromHead(snap);
+  }
+  validateAttemptPriorAttempt(kind, snap.priorAttemptId, hasResumedFromHead);
   if (!AttemptState.create(snap.state).success) {
     malformed();
   }
@@ -838,6 +860,7 @@ function readAttemptSeatPlanRefresh(value: unknown): AttemptSeatPlanRefreshRecor
 
 /** The optional attempt fields that are only included when present on the input. */
 interface AttemptOptionalFields {
+  resumedFromHead?: string;
   dispatchRevision?: number;
   seatOverride?: AttemptSeatOverrideRecord | null;
   usage?: AttemptUsageRecord | null;
@@ -948,6 +971,9 @@ function readOptionalReviewerSeat(value: unknown): string | null | undefined {
 
 function assignAttemptScalarFields(snap: Record<string, unknown>): AttemptOptionalFields {
   const out: AttemptOptionalFields = {};
+  if (Object.hasOwn(snap, 'resumedFromHead')) {
+    out.resumedFromHead = readResumedFromHead(snap);
+  }
   const stopReason = readOptionalStopReason(snap.stopReason);
   if (stopReason !== undefined) {
     out.stopReason = stopReason;
@@ -991,19 +1017,49 @@ function assignOptionalAttemptFields(snap: Record<string, unknown>): AttemptOpti
   };
 }
 
+export interface ReadAttemptRecordOptions extends ReadRecordSchemaOptions {
+  /** A trusted Proxy detector (production: `types.isProxy`); supply it for untrusted input. */
+  readonly isProxy?: IsProxy;
+}
+
 /**
- * Read and validate an attempt record. The `schemaVersion` contract runs
- * first; a version failure is returned before any body-key check. All
- * nested objects and arrays on the result are fresh copies.
+ * One deep copy of untrusted input. The kernel asks the detector about each
+ * value before any reflection touches it, so a Proxy at any depth is refused
+ * without running a trap.
  */
-export function readAttemptRecord(input: unknown, options?: ReadRecordSchemaOptions): VersionedRecordRead<AttemptRecord> {
+function snapshotUntrustedAttempt(input: unknown, isProxy: IsProxy): Record<string, unknown> | null {
+  const snapshot = snapshotPlainData(input, isProxy);
+  return snapshot.ok && isPlainRecordObject(snapshot.value) ? snapshot.value : null;
+}
+
+function hasReservedOwnKey(snap: Record<string, unknown>): boolean {
+  return (
+    Object.hasOwn(snap, '__proto__') ||
+    Object.hasOwn(snap, 'constructor') ||
+    Object.hasOwn(snap, 'prototype')
+  );
+}
+
+/**
+ * Read and validate an attempt record. All nested objects and arrays on the
+ * result are fresh copies.
+ *
+ * Without `isProxy`, the `schemaVersion` contract runs on the input first and
+ * a version failure is returned before any body check. With `isProxy`, the
+ * input is copied once and everything, `schemaVersion` included, is read from
+ * that copy: input the copy refuses is `'malformed'` whatever version it
+ * names, and a version failure is still returned before any field check.
+ */
+export function readAttemptRecord(input: unknown, options?: ReadAttemptRecordOptions): VersionedRecordRead<AttemptRecord> {
   try {
-    const versionRead = readRecordSchemaVersion(input, options?.currentVersion ?? ATTEMPT_RECORD_SCHEMA_VERSION);
+    const isProxy = options?.isProxy;
+    const source = typeof isProxy === 'function' ? snapshotUntrustedAttempt(input, isProxy) : input;
+    const versionRead = readRecordSchemaVersion(source, options?.currentVersion ?? ATTEMPT_RECORD_SCHEMA_VERSION);
     if (!versionRead.ok) {
       return { ok: false, reason: versionRead.reason };
     }
-    const snap = snapshotPlainDataRecord(input);
-    if (snap === null) {
+    const snap = snapshotPlainDataRecord(source);
+    if (snap === null || hasReservedOwnKey(snap)) {
       return { ok: false, reason: 'malformed' };
     }
     readAttemptIdentity(snap);
