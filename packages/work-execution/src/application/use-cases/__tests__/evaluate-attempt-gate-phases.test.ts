@@ -170,6 +170,21 @@ describe('two-phase gate (GATEPHASE)', () => {
     expect(gate.commandsOf(0)).toEqual(['yarn build', 'yarn lint']);
   });
 
+  it.each([
+    ['martinkrakowski/fleet-waves', true],
+    ['martinkrakowski/other', undefined],
+  ])('tells the gate whether %s is the platform repository', async (repository, expected) => {
+    const { useCase, gate } = setup([BUILD], true, {
+      workOrderRepo: {
+        saveWorkOrder: async () => {},
+        findWorkOrderById: async () => ({ ...WORK_ORDER, repository }),
+        listWorkOrdersByProject: async () => [],
+      },
+    });
+    await useCase.evaluateAttemptGate(request('fast'));
+    expect(gate.requests[0]!.platformRepository).toBe(expected);
+  });
+
   it('never runs phase 2 after a phase-1 failure: the fast phase fails and the whole gate stops there', async () => {
     const { useCase, gate } = setup([BUILD, LINT, TEST], true);
     gate.failing.add('yarn lint');

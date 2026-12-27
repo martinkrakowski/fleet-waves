@@ -35,8 +35,10 @@ describe('extractFailingFile (PT1a)', () => {
 
   it('places the paths of the e2e script, which runs in the cli workspace, and of the hostd workspace', () => {
     const failure = ' FAIL  src/__tests__/e2e/first-run.e2e.test.ts > a > b';
-    expect(extractFailingFile(failure, '', WORKTREE, ['yarn', 'test:e2e'])).toBe('apps/cli/src/__tests__/e2e/first-run.e2e.test.ts');
+    expect(extractFailingFile(failure, '', WORKTREE, ['yarn', 'test:e2e'], true)).toBe('apps/cli/src/__tests__/e2e/first-run.e2e.test.ts');
     expect(extractFailingFile('@fleet/hostd:test:  FAIL  src/a.test.ts > a', '', WORKTREE, ['yarn', 'test'])).toBe('apps/hostd/src/a.test.ts');
+    // Another project's script of that name runs somewhere else, so its paths stay as they are printed.
+    expect(extractFailingFile(' FAIL  tests/e2e/x.test.ts > a', '', WORKTREE, ['yarn', 'test:e2e'])).toBe('tests/e2e/x.test.ts');
     // Any other script names no workspace, so its paths stay as they are printed.
     expect(extractFailingFile(failure, '', WORKTREE, ['yarn', 'test'])).toBe('src/__tests__/e2e/first-run.e2e.test.ts');
   });
