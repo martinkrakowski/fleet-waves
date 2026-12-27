@@ -1,8 +1,9 @@
 /**
  * PF3: the conductor pass phase recorder. One recorder per pass accumulates,
- * per phase, the time spent and the remote executor calls made. The active
- * phase travels in an AsyncLocalStorage context, so concurrent runs in one
- * pass attribute their own calls; code outside a pass records nothing.
+ * per phase, the time spent, the remote executor calls made and the GitHub
+ * commands started. The active phase travels in an AsyncLocalStorage context,
+ * so concurrent runs in one pass attribute their own calls; code outside a
+ * pass records nothing.
  *
  * `instrumentPort` wraps the named methods of a port so each call runs in a
  * phase. The recorder never throws and never alters a result or an error.
@@ -33,6 +34,7 @@ interface PhaseAccumulator {
   verbCalls: number;
   verbFallbacks: number;
   shadowMismatches: number;
+  forgeCalls: number;
   callDurationSumMs: number;
   callDurationMaxMs: number;
   callDurationSamples: number[];
@@ -56,6 +58,7 @@ const EMPTY_ACCUMULATOR: () => PhaseAccumulator = () => ({
   verbCalls: 0,
   verbFallbacks: 0,
   shadowMismatches: 0,
+  forgeCalls: 0,
   callDurationSumMs: 0,
   callDurationMaxMs: 0,
   callDurationSamples: [],
@@ -161,6 +164,17 @@ export function noteVerbFallback(): void {
 export function noteShadowMismatch(): void {
   noteInActivePhase((recorder, phase) => {
     recorder.addShadowMismatch(phase);
+  });
+}
+
+/**
+ * Called when a GitHub command starts; a no-op outside a pass. The command
+ * counts in the phase that was active, once per started command. It reads no
+ * clock, changes no result and never throws.
+ */
+export function noteForgeCall(): void {
+  noteInActivePhase((recorder, phase) => {
+    recorder.addForgeCall(phase);
   });
 }
 
@@ -298,6 +312,11 @@ export class PassPhaseRecorder {
     this.bump(phase, 'shadowMismatches');
   }
 
+  /** Adds one started GitHub command to the phase it ran in. */
+  addForgeCall(phase: ConductorPassPhase): void {
+    this.bump(phase, 'forgeCalls');
+  }
+
   nowMs(): number {
     return this.clockMs();
   }
@@ -381,6 +400,10 @@ export class PassPhaseRecorder {
                 verbCalls: acc.verbCalls,
                 verbFallbacks: acc.verbFallbacks,
                 shadowMismatches: acc.shadowMismatches,
+                // The GitHub command count is left out when the phase started
+                // none, so a timing without GitHub commands reads exactly as
+                // it did before the counter existed.
+                ...(acc.forgeCalls > 0 ? { forgeCalls: acc.forgeCalls } : {}),
                 ...(acc.stateReadMs > 0 ? { stateReadMs: acc.stateReadMs } : {}),
                 ...(acc.stateWriteMs > 0 ? { stateWriteMs: acc.stateWriteMs } : {}),
                 ...(acc.lockWaitMs > 0 ? { lockWaitMs: acc.lockWaitMs } : {}),
@@ -407,7 +430,7 @@ export class PassPhaseRecorder {
     );
   }
 
-  private bump(phase: ConductorPassPhase, field: 'verbCalls' | 'verbFallbacks' | 'shadowMismatches'): void {
+  private bump(phase: ConductorPassPhase, field: 'verbCalls' | 'verbFallbacks' | 'shadowMismatches' | 'forgeCalls'): void {
     const current = this.phases.get(phase) ?? EMPTY_ACCUMULATOR();
     current[field] += 1;
     this.phases.set(phase, current);
