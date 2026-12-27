@@ -191,7 +191,7 @@ describe('KeeperPublicationAdapter text screening', () => {
   ])('publishes an entry of 10 MB stored and refuses one byte more with its own reason: %s', async (_label, unit) => {
     const atBound = entryOfStoredBytes(10_000_000, unit);
     const overBound = { ...atBound, claimText: `${atBound.claimText}a` };
-    expect(storedBytes(atBound)).toBe(10_000_000);
+    expect([storedBytes(atBound), storedBytes(overBound)]).toEqual([10_000_000, 10_000_001]);
 
     const over = await makeHarness();
     await over.expectRefused(overBound, TOO_LARGE);
@@ -209,21 +209,26 @@ describe('KeeperPublicationAdapter text screening', () => {
     await h.expectRefused({ ...makeEntry(), extra: chunks } as KnowledgeEntryRecord, TOO_LARGE);
   });
 
-  it('screens a history of thousands of reuse records to its last one', async () => {
+  it('refuses a history of thousands of reuse records for a shape in its last one', async () => {
     const reuses = makeReuses(2_000);
     const refused = await makeHarness();
     await refused.expectRefused(
       makeEntry({ reuses: [...reuses.slice(0, -1), { ...reuses.at(-1)!, evidenceRef: fineGrainedToken() }] }),
     );
+  }, 20_000);
 
-    const stateDir = await makeTempStateDir();
-    const entry = makeEntry({ reuses });
-    const shelfOnly = new KeeperPublicationAdapter({ stateDir });
+  it('publishes a history of thousands of reuse records through the callback and to the shelf', async () => {
+    const plain = await makeHarness();
+    const entry = makeEntry({ reuses: makeReuses(2_000) });
+    const shelfOnly = new KeeperPublicationAdapter({ stateDir: plain.stateDir });
+    expect((await plain.adapter.publishKeeperToShelf({ entry })).outcome).toBe('published');
+    expect(plain.publish.mock.calls[0]?.[0].entry === entry).toBe(true);
     expect((await shelfOnly.publishKeeperToShelf({ entry })).outcome).toBe('published');
     // Compared as text: a deep comparison of this many records takes seconds on a busy machine.
-    const shelf = await readFile(join(stateDir, 'keepers-shelf.json'), 'utf8');
+    const shelf = await readFile(join(plain.stateDir, 'keepers-shelf.json'), 'utf8');
     expect(shelf === `${JSON.stringify([entry], null, 2)}\n`).toBe(true);
-  });
+    // The length of the history is what is tested; with the refused one above it took 5.5 s on a slow runner.
+  }, 20_000);
 
   it('publishes an ordinary entry', async () => {
     const h = await makeHarness();
