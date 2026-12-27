@@ -339,7 +339,13 @@ describe('loadInstallation', () => {
     // assertion below.
     mkdirSync(join(cwd, 'installation'));
     writeInstallationFile(join(cwd, 'installation'), JSON.stringify({ schemaVersion: 1 }));
-    for (const invalidRoot of ['relative/root', '/has/../dots', `/${'a'.repeat(4100)}`, '/ctrl\u0007char']) {
+    for (const invalidRoot of [
+      'relative/root',
+      '/has/../dots',
+      `/${'a'.repeat(4100)}`,
+      '/ctrl\u0007char',
+      '/tmp/root\n',
+    ]) {
       const result = loadInstallation({ cwd, env: { FLEET_CONFIG_ROOT: invalidRoot } });
       expect(result).toEqual({
         status: 'invalid',

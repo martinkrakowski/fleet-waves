@@ -148,7 +148,7 @@ export function resolveInstallationFile(file: string | undefined, env: EnvRecord
   if (fromEnvironment !== undefined) {
     return resolve(cwd, fromEnvironment);
   }
-  const configRoot = readEnvironmentValue(env, 'FLEET_CONFIG_ROOT');
+  const configRoot = readConfigRoot(env);
   if (configRoot !== undefined) {
     if (!isUsableConfigRoot(configRoot)) {
       throw new Error(CONFIG_ROOT_ERROR);
@@ -156,6 +156,19 @@ export function resolveInstallationFile(file: string | undefined, env: EnvRecord
     return join(configRoot, 'fleet.json');
   }
   return join(cwd, 'installation', 'fleet.json');
+}
+
+/**
+ * Read the configured config root: an empty or blank value counts as unset;
+ * any other value is returned as written so a trailing control character is
+ * refused by validation rather than trimmed away.
+ */
+function readConfigRoot(env: EnvRecord): string | undefined {
+  const value = env.FLEET_CONFIG_ROOT;
+  if (typeof value !== 'string' || value.trim() === '') {
+    return undefined;
+  }
+  return value;
 }
 
 /** The fixed refusal for a set but unusable config root; names no value. */
@@ -167,8 +180,7 @@ const MAX_CONFIG_ROOT_CHARACTERS = 4096;
 
 /**
  * A usable config root: absolute, at most 4096 characters, no NUL or control
- * character and no `..` segment. The value is already trimmed by
- * `readEnvironmentValue`, so only its shape is checked here.
+ * character and no `..` segment. The value is checked as written.
  */
 function isUsableConfigRoot(root: string): boolean {
   if (!root.startsWith('/') || root.length > MAX_CONFIG_ROOT_CHARACTERS) {
