@@ -23,6 +23,7 @@ import type {
   CommandRunOptions,
   CommandRunResult,
 } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import { readGateSlotCapacity } from './GateSlotBudget.helper.js';
 
 export type BaseTestRunAnswer =
   | { readonly state: 'judged'; readonly passing: readonly string[] }
@@ -105,15 +106,19 @@ git -C "$wt" "$@" diff --name-only -z --no-renames --diff-filter=AM "$b" "$h"
 
 /**
  * Command 3: create the result folder as the atomic lock and, only for the
- * winner, start the constant outer script detached with all streams closed.
+ * winner, start the constant outer script detached with all streams closed. A
+ * folder that cannot be made and does not exist either is a failed setup.
  */
 const BASE_TEST_START_SCRIPT = String.raw`script=$1
 shift
 ` + STATE_ROOT_SH + String.raw`root=$state/fleet-v2/base-tests
 umask 077
-mkdir -p -- "$root" 2>/dev/null || { printf 'RUNNING\n'; exit 0; }
+mkdir -p -- "$root" 2>/dev/null || { printf 'FAILED\n'; exit 0; }
 dir=$root/$1-$2
-if ! mkdir -m 700 -- "$dir" 2>/dev/null; then printf 'RUNNING\n'; exit 0; fi
+if ! mkdir -m 700 -- "$dir" 2>/dev/null; then
+  if [ -d "$dir" ]; then printf 'RUNNING\n'; else printf 'FAILED\n'; fi
+  exit 0
+fi
 setsid sh -c "$script" fleet-base-test-run "$@" </dev/null >/dev/null 2>&1 &
 printf 'STARTED\n'
 `;
@@ -125,46 +130,64 @@ printf 'STARTED\n'
  * host-wide lock and one gate slot, bounds the inner work to 1500 seconds from
  * the moment the slot is taken, and writes one result word by rename.
  *
- * The `started` file is written first; its age decays to the folder's mtime if
- * the job crashed before that. A word is deliberately not written for an
- * unexpected crash, so an old lock without one reads as `lost`.
+ * The `started` file is written first; without it the age is that of the folder.
+ * Every end that this script sees gets a word, and only then is the private
+ * folder deleted. A stopped or crashed job leaves no word on purpose, so its old
+ * lock reads as `lost`. The work runs in the background, so that a signal ends
+ * it (through `timeout`, which passes it on to its whole process group) before
+ * the folder is deleted.
  */
 export const BASE_TEST_OUTER_SCRIPT = String.raw`
 ` + STATE_ROOT_SH + String.raw`root=$state/fleet-v2/base-tests
 dir=$root/$1-$2
-inner=$7
 tmp=
-fin() { printf '%s\n' "$1" > "$dir/word.tmp" && mv -f -- "$dir/word.tmp" "$dir/word"; }
-cleanup() { [ -z "$tmp" ] || rm -rf -- "$tmp"; }
-trap 'cleanup; exit 143' HUP INT TERM
-(date +%s > "$dir/started.tmp" && mv -f -- "$dir/started.tmp" "$dir/started")
-cd / || { fin setup-failed; exit 0; }
-common=$(git -C "$3" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
-if [ -z "$common" ]; then fin setup-failed; exit 0; fi
+job=
+cleanup() {
+  [ -n "$tmp" ] || return 0
+  rm -rf -- "$tmp" && return 0
+  chmod -R u+rwX -- "$tmp"
+  sleep 1
+  rm -rf -- "$tmp"
+}
+end() {
+  printf '%s\n' "$1" > "$dir/word.tmp" && mv -f -- "$dir/word.tmp" "$dir/word"
+  cleanup
+  exit 0
+}
+stop() {
+  trap '' HUP INT TERM
+  if [ -n "$job" ]; then
+    pkill -TERM -P "$job" || kill -TERM "$job"
+    wait "$job"
+  fi
+  cleanup
+  exit 143
+}
+trap stop HUP INT TERM
+date +%s > "$dir/started.tmp" && mv -f -- "$dir/started.tmp" "$dir/started"
+cd / || end setup-failed
+common=$(git -C "$3" rev-parse --path-format=absolute --git-common-dir)
+[ -n "$common" ] || end setup-failed
 tmpbase=$FLEET_V2_GATE_TMPDIR
 [ -n "$tmpbase" ] || tmpbase=$TMPDIR
 [ -n "$tmpbase" ] || tmpbase=/tmp
-tmp=$(mktemp -d "$tmpbase/fleet-base-tests.XXXXXX") || { fin setup-failed; exit 0; }
-mkdir -p -- "$dir/reports" 2>/dev/null || { cleanup; fin setup-failed; exit 0; }
-flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$5" FLEET_V2_GATE_WAIT_MAX_SECONDS=600 "$4" timeout -k 10 1500 sh -c "$inner" fleet-base-test-inner "$common" "$1" "$2" "$tmp" "$6" "$dir" 2>"$dir/stderr"
+tmp=$(mktemp -d "$tmpbase/fleet-base-tests.XXXXXX") || end setup-failed
+mkdir -p -- "$dir/reports" || end setup-failed
+flock -o -w 600 -E 76 "$root/host.lock" env FLEET_V2_GATE_SLOTS="$5" FLEET_V2_GATE_WAIT_MAX_SECONDS=600 "$4" timeout -k 10 1500 sh -c "$7" fleet-base-test-inner "$common" "$1" "$2" "$tmp" "$6" "$dir" 2>"$dir/stderr" &
+job=$!
+wait "$job"
 rc=$?
-last=
-if [ -f "$dir/stderr" ]; then last=$(tail -n 1 -- "$dir/stderr"); fi
-if [ "$rc" -eq 76 ] || { [ "$rc" -eq 75 ] && [ "$last" = 'gate-slot: no slot within the wait limit' ]; }; then
-  fin no-slot
-elif [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-  fin timeout
-elif [ "$rc" -eq 0 ]; then
-  fin done
-elif [ "$rc" -eq 3 ]; then
-  fin setup-failed
-elif [ "$rc" -eq 4 ]; then
-  fin install-failed
-elif [ "$rc" -eq 5 ]; then
-  fin build-failed
-fi
+job=
+case $rc in
+  0) end done;;
+  4) end install-failed;;
+  5) end build-failed;;
+  75) if [ "$(tail -n 1 -- "$dir/stderr")" = 'gate-slot: no slot within the wait limit' ]; then end no-slot; fi;;
+  76) end no-slot;;
+  124|137) end timeout;;
+esac
+[ "$rc" -gt 128 ] || end setup-failed
 cleanup
-exit 0
 `;
 
 /**
@@ -172,41 +195,43 @@ exit 0
  * Descriptor 9 is closed before anything else, so a process left behind cannot
  * hold the slot. Install, build and vitest get an environment with only
  * PATH, HOME, LANG and TMPDIR.
+ *
+ * The file list is split at spaces with globbing off, and git reads its paths
+ * literally, so every character `FILE_PATH` admits means itself. Vitest selects
+ * by a part of the path, so the test files of the base are deleted before those
+ * of the head come in (their snapshots stay): only a changed test can then run.
+ * `./` keeps a name that starts with a dash from being read as an option.
  */
 export const BASE_TEST_INNER_SCRIPT = String.raw`exec 9>&-
 set -f
-GIT_LITERAL_PATHSPECS=1
-export GIT_LITERAL_PATHSPECS
+umask 022
+trap 'exit 143' HUP INT TERM
+common=$1
 tmp=$4
 res=$6
-cd -- "$tmp" || exit 3
+work=$tmp/work
+mkdir -- "$work" "$tmp/tmp" || exit 3
+cd -- "$work" || exit 3
 exec >"$tmp/log" 2>&1
-cleanup() { rm -rf -- "$tmp"; }
-trap 'cleanup; exit 143' HUP INT TERM
-if [ -n "$LANG" ]; then
-  clean() { env -i PATH="$PATH" HOME="$HOME" LANG="$LANG" TMPDIR="$tmp" "$@"; }
-else
-  clean() { env -i PATH="$PATH" HOME="$HOME" TMPDIR="$tmp" "$@"; }
-fi
+clean() { env -i PATH="$PATH" HOME="$HOME" ${"$"}{LANG:+"LANG=$LANG"} TMPDIR="$tmp/tmp" "$@"; }
+unpack() {
+  GIT_LITERAL_PATHSPECS=1 git --git-dir="$common" -c core.fsmonitor=false -c core.hooksPath=/dev/null archive "$@" > "$tmp/tree.tar" || return 1
+  tar -xf "$tmp/tree.tar" || return 1
+  rm -f -- "$tmp/tree.tar"
+}
 ws_of() {
-  first=$(printf '%s\n' "$1" | cut -d/ -f1)
-  second=$(printf '%s\n' "$1" | cut -d/ -f2)
-  if [ "$1" != "$first/$second" ] && [ -f "$tmp/$first/$second/package.json" ]; then
-    printf '%s\n' "$first/$second"
+  dirs=$(printf '%s\n' "$1" | cut -d/ -f1,2)
+  if [ "$1" != "$dirs" ] && [ -f "$work/$dirs/package.json" ]; then
+    printf '%s\n' "$dirs"
   else
     printf '.\n'
   fi
 }
-git --git-dir="$1" archive "$2" > "$tmp/base.tar" || exit 3
-tar -xf "$tmp/base.tar" || exit 3
-rm -f -- "$tmp/base.tar"
+unpack "$2" || exit 3
 clean yarn install --immutable || exit 4
 clean yarn build || exit 5
-if [ -n "$5" ]; then
-  git --git-dir="$1" archive "$3" -- $5 > "$tmp/head.tar" || exit 3
-  tar -xf "$tmp/head.tar" || exit 3
-  rm -f -- "$tmp/head.tar"
-fi
+find . -name node_modules -prune -o -type f '(' -name '*.test.*' -o -name '*.spec.*' ')' ! -name '*.snap' -exec rm -f -- {} + || exit 3
+unpack "$3" -- $5 || exit 3
 wss=
 for f in $5; do
   ws=$(ws_of "$f")
@@ -214,24 +239,16 @@ for f in $5; do
 done
 i=0
 for ws in $wss; do
-  if [ "$ws" = . ]; then
-    [ -d "$tmp" ] || exit 3
-  else
-    [ -d "$tmp/$ws" ] || exit 3
-  fi
   files=
   for f in $5; do
-    fw=$(ws_of "$f")
-    [ "$fw" = "$ws" ] || continue
-    if [ "$ws" = . ]; then
-      files="$files $f"
-    else
-      files="$files $(printf '%s\n' "$f" | cut -d/ -f3-)"
-    fi
+    [ "$(ws_of "$f")" = "$ws" ] || continue
+    [ "$ws" = . ] || f=$(printf '%s\n' "$f" | cut -d/ -f3-)
+    files="$files ./$f"
   done
   i=$((i + 1))
-  (cd -- "$tmp/$ws" && clean yarn vitest run --reporter=json --maxWorkers=2 $files) > "$tmp/report-$i.json" 2>"$tmp/vitest-$i.log"
-  if [ ! -s "$tmp/report-$i.json" ]; then exit 3; fi
+  cd -- "$work/$ws" || exit 3
+  clean "$work/node_modules/.bin/vitest" run --reporter=json --outputFile="$tmp/report-$i.json" --maxWorkers=2 --coverage.enabled=false $files
+  [ -s "$tmp/report-$i.json" ] || exit 3
   tr -d '\r\n' < "$tmp/report-$i.json" > "$tmp/report-$i.line" || exit 3
   mv -f -- "$tmp/report-$i.line" "$res/reports/report-$i.json" || exit 3
 done
@@ -239,40 +256,26 @@ exit 0
 `;
 
 /**
- * Only these keys are read: `testResults[].assertionResults[].title` and
- * `.status`. Every other key belongs to the reporter and is dropped from the
- * parsed text before the schema sees it, so an ignored field can never change
- * the typed result.
+ * The two keys that are read of one assertion. The codec sees nothing else of
+ * the report, so a field that belongs to the reporter never changes the answer.
  */
-const REPORT_CODEC = createCodec(
-  'base-test-report-v1',
+const ASSERTION_CODEC = createCodec(
+  'base-test-assertion-v1',
   {
-    kind: 'open-object',
+    kind: 'object',
+    exact: true,
     fields: {
-      testResults: {
-        kind: 'array',
-        maxItems: 1024,
-        items: {
-          kind: 'open-object',
-          fields: {
-            assertionResults: {
-              kind: 'array',
-              maxItems: 1024,
-              items: {
-                kind: 'open-object',
-                fields: {
-                  title: { kind: 'string', maxLength: 16_384 },
-                  status: { kind: 'string', maxLength: 64 },
-                },
-              },
-            },
-          },
-        },
-      },
+      title: { kind: 'string', maxLength: 16_384 },
+      status: { kind: 'string', maxLength: 64 },
     },
   },
   { isProxy: types.isProxy },
 );
+
+interface TestResult {
+  readonly title: string;
+  readonly status: string;
+}
 
 type ReadOutcome =
   | { readonly kind: 'none' }
@@ -337,9 +340,13 @@ function parseReadOutcome(stdout: string): ReadOutcome {
 
 /**
  * The changed paths, decoded once at the boundary. Accepts bounded, plain,
- * repository-relative paths only; returns null for anything else.
+ * repository-relative paths only; returns null for anything else. Two commits
+ * without an added or modified file give no output at all: an empty list.
  */
 function changedTestFiles(stdout: string): readonly string[] | null {
+  if (stdout === '') {
+    return [];
+  }
   if (Buffer.byteLength(stdout) > MAX_FILE_NAMES_BYTES || !stdout.endsWith('\0')) {
     return null;
   }
@@ -353,10 +360,8 @@ function changedTestFiles(stdout: string): readonly string[] | null {
     if (parts.some((part) => part === '' || part === '..')) {
       return null;
     }
-    const isTest =
-      name.includes('.test.') ||
-      name.includes('.spec.') ||
-      parts.includes('__tests__');
+    const file = parts.pop() ?? '';
+    const isTest = file.includes('.test.') || file.includes('.spec.') || parts.includes('__tests__');
     if (isTest) {
       kept.push(name);
     }
@@ -369,74 +374,44 @@ function isTextObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/**
- * One assertion reduced to the two keys this reader reads. The values are
- * passed on untouched, so the schema still refuses a missing field, a null
- * and a wrong type; only the keys nobody reads are dropped.
- */
-function projectAssertion(assertion: unknown): unknown {
-  if (!isTextObject(assertion)) {
-    return assertion;
+/** Decode one suite; null when `assertionResults` or one of its entries is not what the reporter writes. */
+function decodeSuite(suite: unknown): readonly TestResult[] | null {
+  if (!isTextObject(suite) || !Array.isArray(suite['assertionResults'])) {
+    return null;
   }
-  const read: Record<string, unknown> = {};
-  if (Object.hasOwn(assertion, 'title')) {
-    read['title'] = assertion['title'];
+  const results: TestResult[] = [];
+  for (const assertion of suite['assertionResults'] as readonly unknown[]) {
+    if (!isTextObject(assertion)) {
+      return null;
+    }
+    const decoded = ASSERTION_CODEC.decode({ title: assertion['title'], status: assertion['status'] });
+    if (!decoded.ok) {
+      return null;
+    }
+    results.push(decoded.value);
   }
-  if (Object.hasOwn(assertion, 'status')) {
-    read['status'] = assertion['status'];
-  }
-  return read;
+  return results;
 }
 
-/** One suite reduced to the one key this reader reads. */
-function projectSuite(suite: unknown): unknown {
-  if (!isTextObject(suite)) {
-    return suite;
-  }
-  const assertions = suite['assertionResults'];
-  if (!Array.isArray(assertions)) {
-    return { assertionResults: assertions };
-  }
-  return { assertionResults: assertions.map(projectAssertion) };
-}
-
-/**
- * The report reduced to the keys this reader reads. The reporter's other
- * fields — a name, a duration, a captured stdout, a string of any length —
- * are dropped here, so that decoding judges the same typed result for a
- * report with them and for the same report without them.
- */
-function projectReport(parsed: unknown): unknown {
-  if (!isTextObject(parsed)) {
-    return parsed;
-  }
-  const suites = parsed['testResults'];
-  if (!Array.isArray(suites)) {
-    return { testResults: suites };
-  }
-  return { testResults: suites.map(projectSuite) };
-}
-
-/** Decode one report line through the single schema; null when unreadable. */
-function decodeReportTitles(line: string): readonly { readonly title: string; readonly status: 'passed' | 'failed' }[] | null {
+/** Decode one report line; null when unreadable. */
+function decodeReport(line: string): readonly TestResult[] | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
   } catch {
     return null;
   }
-  const decoded = REPORT_CODEC.decode(projectReport(parsed));
-  if (!decoded.ok) {
+  if (!isTextObject(parsed) || !Array.isArray(parsed['testResults'])) {
     return null;
   }
-  const results: { readonly title: string; readonly status: 'passed' | 'failed' }[] = [];
-  for (const suite of decoded.value.testResults) {
-    for (const assertion of suite.assertionResults) {
-      if (assertion.status !== 'passed' && assertion.status !== 'failed') {
-        continue;
-      }
-      // Titles travel as plain text, never as object keys.
-      results.push({ title: assertion.title, status: assertion.status });
+  const results: TestResult[] = [];
+  for (const suite of parsed['testResults'] as readonly unknown[]) {
+    const decoded = decodeSuite(suite);
+    if (decoded === null) {
+      return null;
+    }
+    for (const result of decoded) {
+      results.push(result);
     }
   }
   return results;
@@ -449,15 +424,16 @@ function passingTitlesFromReports(reports: readonly string[]): readonly string[]
   const passed = new Set<string>();
   const failed = new Set<string>();
   for (const line of reports) {
-    const titles = decodeReportTitles(line);
-    if (titles === null) {
+    const results = decodeReport(line);
+    if (results === null) {
       return null;
     }
-    for (const entry of titles) {
-      if (entry.status === 'passed') {
-        passed.add(entry.title);
-      } else {
-        failed.add(entry.title);
+    // Titles travel as plain text, never as object keys.
+    for (const { title, status } of results) {
+      if (status === 'passed') {
+        passed.add(title);
+      } else if (status === 'failed') {
+        failed.add(title);
       }
     }
   }
@@ -550,14 +526,11 @@ async function listAndStart(
     return { state: 'nothing-to-run' };
   }
   const gateSlot = options.gateSlot;
-  const slots = Number.isSafeInteger(gateSlot.slots) && gateSlot.slots >= 1 && gateSlot.slots <= 64
-    ? String(gateSlot.slots)
-    : '1';
   const start = await run(
     [
       'sh', '-c', BASE_TEST_START_SCRIPT, 'fleet-base-tests-start',
       BASE_TEST_OUTER_SCRIPT, base, head, options.worktreePath,
-      gateSlot.path, slots, files.join(' '), BASE_TEST_INNER_SCRIPT,
+      gateSlot.path, String(readGateSlotCapacity(gateSlot.slots)), files.join(' '), BASE_TEST_INNER_SCRIPT,
     ],
     4096,
   );
@@ -565,6 +538,9 @@ async function listAndStart(
     return refused('host-unanswered');
   }
   const line = start.stdout.trim();
+  if (line === 'FAILED') {
+    return refused('setup-failed');
+  }
   return line === 'RUNNING' || line === 'STARTED'
     ? refused('running')
     : refused('host-unanswered');
