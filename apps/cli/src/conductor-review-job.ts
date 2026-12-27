@@ -50,7 +50,7 @@ const KINDS: readonly string[] = ['brief-check', 'brief-verify', 'code-review', 
 const REQUEST_KEYS: Readonly<Record<keyof ReviewRequest, true>> = {
   requestId: true, kind: true, attemptId: true, projectId: true, candidateHeadSha: true, subject: true,
   policyRevision: true, implementerModel: true, reviewerModel: true, briefText: true, briefManifestRaw: true,
-  briefPackageDigest: true, diffSummary: true, reReview: true, reservedScope: true, nowIso: true,
+  briefPackageDigest: true, diffSummary: true, reReview: true, reservedScope: true, nowIso: true, tier: true,
 };
 
 export interface ReviewJobRunSeams {
