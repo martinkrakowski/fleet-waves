@@ -167,9 +167,8 @@ export function requiredTestTitlesOf(brief: unknown): readonly string[] | null {
   const bounded = boundedLinesOf(brief);
   if (bounded === null) return null;
   const lines = withoutFencedLines(bounded);
-  const isHeading = (line: string): boolean => REQUIRED_TITLES_HEADING.test(line);
-  const start = lines.findIndex(isHeading);
-  return start >= 0 && start === lines.findLastIndex(isHeading) ? titlesInSection(lines, start) : [];
+  const sections = lines.flatMap((line, index) => (REQUIRED_TITLES_HEADING.test(line) ? [index] : []));
+  return sections.length === 1 ? titlesInSection(lines, sections[0]!) : [];
 }
 
 /** The unit id after `# ` up to the colon of the first line; null when malformed or not bounded text. Pure. */
