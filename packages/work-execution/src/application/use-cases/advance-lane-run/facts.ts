@@ -13,6 +13,7 @@ import {
   laneRunAttemptPlacement,
   laneRunCiFailureRecorded,
   laneRunCiFixRoundsUsed,
+  laneRunCiWatchedSinceIso,
   laneRunCollectRefusalNormalized,
   laneRunDispatchedAtIso,
   laneRunGateCongestion,
@@ -599,8 +600,9 @@ function ciFixFactsOf(
  * CB41: whether a quality-only CI failure may take a CI-fix round. The forge is read only when every
  * other condition already holds: `watching-ci`, a failed head at the last review round, no CI result
  * recorded for the head yet, and a budget (`policy.conductor.ciFixRounds`, default 1) not yet used.
- * While other checks of the head still run the answer is `ciFixPending`, so the run waits for them. An unwired
- * port, a throw or an unclear answer reads as unavailable, so the run parks as before.
+ * While other checks of the head still run the answer is `ciFixPending`, so the run waits for them, up to a
+ * limit counted from the journal's `watching-ci` entry. An unwired port, a throw or an unclear answer reads as
+ * unavailable, so the run parks as before.
  */
 async function ciFixAvailableOf(
   ctx: AdvanceStepContext,
@@ -610,7 +612,7 @@ async function ciFixAvailableOf(
   ci: LaneRunFacts['ci'],
   headSha: string | null,
   head12: string | null,
-): Promise<{ readonly ciFixAvailable?: true; readonly ciFixPending?: true }> {
+): Promise<{ readonly ciFixAvailable?: true; readonly ciFixPending?: true; readonly ciWatchedSinceIso?: string | null }> {
   const port = ctx.deps.ciFailureDetails;
   const budget = ctx.deps.ciFixRounds ?? DEFAULT_CI_FIX_ROUNDS;
   const limit = laneRunFixRoundLimitOf(record);
@@ -632,7 +634,7 @@ async function ciFixAvailableOf(
       return {};
     }
     if (details.failureClass === 'pending') {
-      return { ciFixPending: true };
+      return { ciFixPending: true, ciWatchedSinceIso: laneRunCiWatchedSinceIso(entries, record.runId) };
     }
     return details.failureClass === 'quality-only' ? { ciFixAvailable: true } : {};
   } catch {
