@@ -6,16 +6,36 @@ import type { AttemptRecord } from '@fleet/work-execution';
 const startDeps = vi.hoisted(
   () => [] as { budgetResting?: () => Promise<readonly string[]> }[],
 );
+const advanceDeps = vi.hoisted(
+  () => [] as { budgetResting?: () => Promise<readonly string[]> }[],
+);
+const fixDeps = vi.hoisted(
+  () => [] as { budgetResting?: () => Promise<readonly string[]> }[],
+);
 
 vi.mock('@fleet/work-execution', async (importOriginal) => {
   const original = await importOriginal<Record<string, unknown>>();
-  const Original = original.StartLaneRunUseCase as new (deps: unknown) => object;
+  const OriginalStart = original.StartLaneRunUseCase as new (deps: unknown) => object;
+  const OriginalAdvance = original.AdvanceLaneRunUseCase as new (deps: unknown) => object;
+  const OriginalFix = original.PrepareFixAttemptUseCase as new (deps: unknown) => object;
   return {
     ...original,
-    StartLaneRunUseCase: class extends Original {
+    StartLaneRunUseCase: class extends OriginalStart {
       constructor(deps: unknown) {
         super(deps);
         startDeps.push(deps as { budgetResting?: () => Promise<readonly string[]> });
+      }
+    },
+    AdvanceLaneRunUseCase: class extends OriginalAdvance {
+      constructor(deps: unknown) {
+        super(deps);
+        advanceDeps.push(deps as { budgetResting?: () => Promise<readonly string[]> });
+      }
+    },
+    PrepareFixAttemptUseCase: class extends OriginalFix {
+      constructor(deps: unknown) {
+        super(deps);
+        fixDeps.push(deps as { budgetResting?: () => Promise<readonly string[]> });
       }
     },
   };
@@ -97,6 +117,8 @@ function attemptOfToday(nowIso: string): AttemptRecord {
 
 beforeEach(() => {
   startDeps.length = 0;
+  advanceDeps.length = 0;
+  fixDeps.length = 0;
 });
 
 afterEach(() => {
@@ -123,6 +145,17 @@ describe('live conductor daily request budget wiring', () => {
 
     expect(startDeps).toHaveLength(1);
     await expect(startDeps[0]?.budgetResting?.()).resolves.toEqual([]);
+  });
+
+  it('the live advance and fix preparation are given the seats that spent their budget', async () => {
+    const runtime = createFleetCliRuntime({ installation: installation() });
+    await runtime.execution.attemptRepository.saveAttempt(attemptOfToday(new Date().toISOString()));
+    buildLiveConductorDriver(runtime, { maxActiveRuns: 1 });
+
+    expect(advanceDeps).toHaveLength(1);
+    expect(fixDeps).toHaveLength(1);
+    await expect(advanceDeps[0]?.budgetResting?.()).resolves.toEqual([SEAT_ID]);
+    await expect(fixDeps[0]?.budgetResting?.()).resolves.toEqual([SEAT_ID]);
   });
 
   it('the live start proceeds when the catalogue cannot be read', async () => {
