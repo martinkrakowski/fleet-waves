@@ -14,13 +14,18 @@ import {
 } from './conducted.js';
 import { startFixture } from './live-fixtures.js';
 
-export const TEST_TIMEOUT_MS = 150000;
-const PASS_PAUSE_MS = 750;
 /**
- * The driving loop's own wall-clock budget inside the scenario bound, and its only one: a pass with nothing to do
+ * The time of one scenario, all of it here: the setup (fixture and start), the driving, and the stop of a pass that is
+ * still running when the driving time is over add up to less than the test's own limit, so a scenario that never
+ * settles fails with its own message and not with the runner's. Time is the only budget: a pass with nothing to do
  * takes about a second, so a count of passes would run out while a slow host is still working on the lane.
  */
-const DRIVE_BUDGET_MS = 120000;
+export const TEST_TIMEOUT_MS = 150000;
+const SETUP_ALLOWANCE_MS = 25000;
+const PASS_STOP_ALLOWANCE_MS = 5000;
+const SPARE_MS = 5000;
+const DRIVE_BUDGET_MS = TEST_TIMEOUT_MS - SETUP_ALLOWANCE_MS - PASS_STOP_ALLOWANCE_MS - SPARE_MS;
+const PASS_PAUSE_MS = 750;
 
 function journalOf(current: ConductedFixture) {
   return current.runtime.conductor.laneRunJournal.listForRun(current.runId);
@@ -54,20 +59,40 @@ export interface PassObservation {
   readonly reviewOutagesServed: number;
 }
 
+/** The pass's result, or null when it has not ended `PASS_STOP_ALLOWANCE_MS` after the time it was given. */
+async function passWithin(current: ConductedFixture, limitMs: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), limitMs + PASS_STOP_ALLOWANCE_MS);
+  });
+  try {
+    return await Promise.race([current.runPass([], limitMs), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Drive passes (recording the acceptance receipts once the journal shows
- * `collected`) until `settled` holds for an observation, the run parks, or the
- * wall-clock budget runs out. Answers every pass's observation.
+ * `collected`) until `settled` holds for an observation or the run parks.
+ * Answers every pass's observation. Running out of time is always a failure,
+ * named after `scenario`: a scenario that may end while its run still waits
+ * says so in its own `settled`.
  */
 export async function drivePasses(
   current: ConductedFixture,
+  scenario: string,
   settled: (observed: readonly PassObservation[]) => boolean,
 ): Promise<readonly PassObservation[]> {
   const deadline = Date.now() + DRIVE_BUDGET_MS;
   const observed: PassObservation[] = [];
   let receiptsRecorded = false;
   for (let pass = 0; Date.now() < deadline; pass += 1) {
-    const result = await current.runPass();
+    const result = await passWithin(current, deadline - Date.now());
+    // A pass that was stopped at the deadline is reported below, whatever it answered.
+    if (result === null || (result.code !== 0 && Date.now() >= deadline)) {
+      break;
+    }
     expect(result.code, 'a conducted pass exited non-zero').toBe(0);
     await new Promise((resolve) => setTimeout(resolve, PASS_PAUSE_MS));
     const codes = await resultCodesOf(current);
@@ -83,10 +108,15 @@ export async function drivePasses(
     });
     const run = await current.runtime.conductor.laneRunRepository.get(current.runId);
     if ((run !== null && run.parked !== null) || settled(observed)) {
-      break;
+      return observed;
     }
   }
-  return observed;
+  const last = observed.at(-1);
+  throw new Error(
+    `${scenario}: the run neither settled nor parked within ${DRIVE_BUDGET_MS} ms; ${observed.length} passes, ` +
+      `outages served: forge ${current.forgeOutagesServed()}, review ${current.reviewOutagesServed()}; ` +
+      `codes: ${last === undefined || last.codes.length === 0 ? 'none' : last.codes.join(' ')}`,
+  );
 }
 
 export function lastOf<T>(items: readonly T[]): T {
@@ -113,7 +143,7 @@ export async function forgeOutageRun(kind: OutageKind, read: RunForgeRead): Prom
     forgeOutageRead: read,
   });
   expect((await current.start(1)).code, 'the conductor start exited non-zero').toBe(0);
-  const observed = await drivePasses(current, (all) => lastOf(all).enqueueIntents > 0);
+  const observed = await drivePasses(current, `${kind} on the ${read} read`, (all) => lastOf(all).enqueueIntents > 0);
   const run = await current.runtime.conductor.laneRunRepository.get(current.runId);
   expect(
     current.forgeOutagesServed(),
