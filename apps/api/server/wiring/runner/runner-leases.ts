@@ -191,6 +191,7 @@ function knownStartBytes(bytes: Uint8Array): Uint8Array | null {
   try {
     const parsed: unknown = JSON.parse(Buffer.from(bytes).toString("utf8"));
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    if (Object.keys(parsed).sort().join(",") !== "ok,result") return null;
     const { ok, result } = parsed as { ok?: unknown; result?: unknown };
     if (ok !== true) return null;
     const decoded = decodeLaneDispatchResult(result);
@@ -293,9 +294,11 @@ export class LeaseStore {
     if (live !== undefined && live.pending.length >= MAX_FRAMES_PER_PULL) {
       return { ok: false, reason: "queue-full" };
     }
-    // A re-enqueue at a higher epoch is a new attempt: drop the previous epoch's captured outcome so a
-    // retry that never completes reports absent or pending, never the result it was submitted to replace.
+    // A re-enqueue at a higher epoch is a new attempt: drop the previous epoch's captured outcome and
+    // late result so a retry that never completes reports absent or pending, never the result it was
+    // submitted to replace.
     this.outcomes.delete(spec.jobId);
+    this.lateResults.delete(spec.jobId);
     if (live !== undefined) {
       live.superseded = true;
       live.pending.push({ type: "cancel", reason: "superseded" });

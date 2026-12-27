@@ -262,6 +262,32 @@ describe("LeaseStore late start results", () => {
     expect(outcomeText(store, "attempt-k.p1")).toEqual({ ok: true, result: START });
   });
 
+  it("ignores a malformed captured start wrapper with extra keys", () => {
+    const store = make();
+    const g = grant(store, A, { jobId: "attempt-extra.p1" });
+    postOutcome(store, "attempt-extra.p1", g.jobToken, { ok: true, result: START, extra: 1 });
+    expect(outcomeText(store, "attempt-extra.p1")).toEqual({ ok: true, result: START, extra: 1 });
+    expect(store.acceptLateResult(A, claim({ jobId: "attempt-extra.p1", result: REFUSED }))).toBe("ok");
+    expect(outcomeText(store, "attempt-extra.p1")).toEqual({ ok: true, result: REFUSED });
+  });
+
+  it("drops a late result when a higher epoch is queued and then cancelled or ages out", () => {
+    const cancelled = make();
+    expire(grant(cancelled, A, { leaseId: "lease-1", epoch: 1 }));
+    expect(cancelled.acceptLateResult(A, claim({ leaseId: "lease-1", epoch: 1 }))).toBe("ok");
+    expect(cancelled.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 })).ok).toBe(true);
+    expect(cancelled.outcomeOf("attempt-1.p1")).toEqual({ state: "pending" });
+    expect(cancelled.cancel("attempt-1.p1", "operator")).toBe(true);
+    expect(cancelled.outcomeOf("attempt-1.p1")).toEqual({ state: "absent" });
+
+    const aged = make();
+    expire(grant(aged, A, { leaseId: "lease-1", epoch: 1 }));
+    expect(aged.acceptLateResult(A, claim({ leaseId: "lease-1", epoch: 1 }))).toBe("ok");
+    expect(aged.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 })).ok).toBe(true);
+    clock += 900_000;
+    expect(aged.outcomeOf("attempt-1.p1")).toEqual({ state: "absent" });
+  });
+
   it("answers ok to the same result twice", () => {
     const store = make();
     expire(grant(store, A));
