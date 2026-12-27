@@ -16,7 +16,11 @@
  * - a name before `=` that only has a closing quote (`NAME"=v`);
  * - bare and quoted secret, api key, access key, private key and signing key
  *   names before `:`, in camel, kebab, snake or spaced spelling;
- * - `Basic` credentials after an `Authorization` name, quoted or not.
+ * - `Basic` credentials after an `Authorization` name, quoted or not;
+ * - an authorization header value of any scheme, replacing the value only;
+ * - password names spelled with `passwd`, `passphrase`, `pwd` or `pass`.
+ * Control and invisible characters are removed before any rule runs, and
+ * input past one megabyte of UTF-16 units is refused.
  * A double quote, a single quote and a backtick all count as quotes. The
  * assignment rules read a backtick value up to the first blank; the rest of it,
  * up to its closing backtick, is removed right after them.
@@ -40,10 +44,14 @@ export interface OrchestratorRedactionRule {
   readonly assignmentName?: RegExp;
   /** Whether an overlong assignment name makes this rule fail the whole text closed. */
   readonly failOnLongName?: boolean;
+  /** An operator-sensitive check for an assignment name, when the name depends on the operator. */
+  readonly assignmentNameCheck?: (name: string, operator: string) => boolean;
   /** The match is an operator after a quoted, bracketed or colon-separated name. */
   readonly namedValue?: boolean;
   /** The match starts a URL whose credential fields are consumed by the bounded URL scanner. */
   readonly credentialUrl?: boolean;
+  /** The match is an authorization header name whose value is consumed by the bounded header scanner. */
+  readonly authorizationHeader?: boolean;
 }
 
 /** The result of redacting one bounded piece of text. */
@@ -90,6 +98,42 @@ function frozenCredentialUrlRule(name: string, pattern: RegExp): OrchestratorRed
   return Object.freeze({ name, pattern: Object.freeze(pattern), credentialUrl: true });
 }
 
+/** Whether an assignment name is one of the password words this rule reads. */
+function isCredentialAssignmentName(name: string, operator: string): boolean {
+  if (/passwd|passphrase|pwd/i.test(name)) {
+    return true;
+  }
+  if (!/pass$/i.test(name)) {
+    return false;
+  }
+  const prefix = name.slice(0, -4);
+  if (prefix === '') {
+    return operator === '=';
+  }
+  if (name.toLowerCase() === 'first-pass') {
+    return false;
+  }
+  return /[^A-Za-z0-9]$/.test(prefix) || /[A-Z]/.test(name.charAt(name.length - 4));
+}
+
+function frozenCredentialAssignmentRule(name: string): OrchestratorRedactionRule {
+  return Object.freeze({
+    name,
+    pattern: Object.freeze(/(?=[=:])/),
+    assignment: true,
+    failOnLongName: true,
+    assignmentNameCheck: isCredentialAssignmentName,
+  });
+}
+
+function frozenAuthorizationHeaderRule(name: string): OrchestratorRedactionRule {
+  return Object.freeze({
+    name,
+    pattern: Object.freeze(/\b(?:Proxy-)?Authorization/i),
+    authorizationHeader: true,
+  });
+}
+
 /**
  * The complete rule set. Names shared with `scripts/lane-diff-check.sh` keep
  * the same spelling there; `home-path` is the broader rule required for an
@@ -99,6 +143,7 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   frozenRule('bearer-token', /\bBearer[ \t]{1,64}[A-Za-z0-9._~+/=-]{8,512}/i, /[A-Za-z0-9._~+/=-]/),
   frozenRule('github-token', /\bgh[pousr]_[A-Za-z0-9]{20,512}/, /[A-Za-z0-9]/),
   frozenRule('github-fine-grained-token', /\bgithub_pat_[A-Za-z0-9_]{20,1024}/, /[A-Za-z0-9_]/),
+  frozenRule('gitlab-token', /\bglpat-[A-Za-z0-9_-]{20,512}/, /[A-Za-z0-9_-]/),
   frozenRule('aws-access-key', /\bAKIA[0-9A-Z]{16}/, /[0-9A-Z]/),
   frozenRule(
     'private-key-block',
@@ -109,8 +154,8 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   frozenRule('google-oauth-access-token', /\bya29\.[A-Za-z0-9_-]{20,512}/, /[A-Za-z0-9_-]/),
   frozenRule('google-api-key', /\bAIza[0-9A-Za-z_-]{30,512}/, /[0-9A-Za-z_-]/),
   frozenRule('openrouter-key', /\bsk-or-v1-[0-9a-f]{20,512}/, /[0-9a-f]/),
-  frozenRule('openai-style-key', /\bsk-[A-Za-z0-9_-]{20,512}/, /[A-Za-z0-9_-]/),
-  frozenRule('slack-token', /\bxox[abpr]-[A-Za-z0-9-]{10,512}/, /[A-Za-z0-9-]/),
+  frozenRule('openai-style-key', /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{20,512}/, /[A-Za-z0-9_-]/),
+  frozenRule('slack-token', /\bxox[abprs]-[A-Za-z0-9-]{10,512}/, /[A-Za-z0-9-]/),
   frozenRule('jwt', /\beyJ[A-Za-z0-9_-]{20,512}(?:\.[A-Za-z0-9_-]{10,512}){0,2}/, /[A-Za-z0-9_-]/),
   frozenRule(
     'ssh-public-key-material',
@@ -122,6 +167,7 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   frozenAssignmentRule('secret-env-assignment', /(?:TOKEN|SECRET|PASSWORD|KEY)/i),
   frozenAssignmentRule('password-assignment', /PASSWORD/i, true, /(?=[=:])/),
   frozenAssignmentRule('token-assignment', /TOKEN/i, true, /(?=[=:])/),
+  frozenCredentialAssignmentRule('credential-assignment'),
   frozenCredentialUrlRule('basic-auth-url', /:\/\//),
   // The user name keeps its dots (`lane.tester`), so a dotted home path is
   // one match and not a match that stops at the dot.
@@ -134,6 +180,7 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
     /\bBasic(?<=\bAuthorization[\\"'`\]]{0,64}[ \t]{0,64}[:=][ \t]{0,64}[\\"'`]{0,64}Basic)[ \t]{1,64}[A-Za-z0-9+/=_-]{4,512}/i,
     /[A-Za-z0-9+/=_-]/,
   ),
+  frozenAuthorizationHeaderRule('authorization-header'),
   frozenNamedValueRule('named-value'),
 ]);
 
@@ -142,6 +189,41 @@ const INVALID_REDACTION_RESULT: OrchestratorRedactionResult = Object.freeze({
   redactions: 0,
   truncated: true,
 });
+
+/** The largest input scanned in one pass, in UTF-16 code units. */
+const MAX_REDACTION_INPUT_LENGTH = 1024 * 1024;
+
+/** Whether one UTF-16 code unit is one of the control or invisible characters removed before the rules. */
+function isRemovedControlByte(code: number): boolean {
+  if (code <= 0x08 || code === 0x0b || code === 0x0c) {
+    return true;
+  }
+  if (code >= 0x0e && code <= 0x1f) {
+    return true;
+  }
+  if (code >= 0x7f && code <= 0x9f) {
+    return true;
+  }
+  if (code === 0x00ad || code === 0x2060 || code === 0xfeff) {
+    return true;
+  }
+  return code >= 0x200b && code <= 0x200f;
+}
+
+/** Removes control and invisible characters before any rule runs; tab, line feed and carriage return stay. */
+function removeControlBytes(text: string): string {
+  const kept: string[] = [];
+  let from = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    if (isRemovedControlByte(text.charCodeAt(index))) {
+      if (index > from) {
+        kept.push(text.slice(from, index));
+      }
+      from = index + 1;
+    }
+  }
+  return from === 0 ? text : `${kept.join('')}${text.slice(from)}`;
+}
 
 /** Whether a bounded match stopped while the credential shape could continue. */
 function isOverlongMatch(rule: OrchestratorRedactionRule, text: string, match: RegExpExecArray): boolean {
@@ -651,6 +733,95 @@ function consumeCredentialUrl(text: string, start: number): CredentialUrl {
   return { end: remainder.end, matched: true, overlong: remainder.overlong };
 }
 
+const MAX_AUTHORIZATION_VALUE_LENGTH = 4096;
+
+interface AuthorizationValue {
+  readonly start: number;
+  readonly end: number;
+  readonly overlong: boolean;
+}
+
+/** Whether a character may stand between an authorization name and its operator. */
+function isAuthorizationNameTail(character: string): boolean {
+  return isBlank(character) || isBackslash(character) || isQuote(character) || character === ']';
+}
+
+/** The index where the value after an authorization name starts, or -1 when no operator follows. */
+function authorizationValueStart(text: string, afterName: number): number {
+  let index = afterName;
+  while (index < text.length && isAuthorizationNameTail(text.charAt(index))) {
+    index += 1;
+  }
+  if (index >= text.length || (text.charAt(index) !== ':' && text.charAt(index) !== '=')) {
+    return -1;
+  }
+  index += 1;
+  while (index < text.length && isBlank(text.charAt(index))) {
+    index += 1;
+  }
+  return index;
+}
+
+/** Consumes the content of a quoted header value up to its closing quote. */
+function consumeQuotedAuthorizationValue(
+  text: string,
+  start: number,
+  quote: string,
+  opened: number,
+): AuthorizationValue {
+  let index = start;
+  let slashes = 0;
+  while (index < text.length) {
+    const character = text.charAt(index);
+    if (character === quote && closesEscapedValue(slashes, opened)) {
+      return { start, end: index - slashes, overlong: false };
+    }
+    if (index - start >= MAX_AUTHORIZATION_VALUE_LENGTH) {
+      return { start, end: index, overlong: true };
+    }
+    slashes = isBackslash(character) ? slashes + 1 : 0;
+    index += 1;
+  }
+  return { start, end: index, overlong: false };
+}
+
+/** Consumes a bare header value up to the end of its line. */
+function consumeBareAuthorizationValue(text: string, start: number): AuthorizationValue {
+  let index = start;
+  while (index < text.length && text.charAt(index) !== '\r' && text.charAt(index) !== '\n') {
+    if (index - start >= MAX_AUTHORIZATION_VALUE_LENGTH) {
+      return { start, end: index, overlong: true };
+    }
+    index += 1;
+  }
+  return { start, end: index, overlong: false };
+}
+
+/**
+ * Decides what one authorization header match does. Only the value is
+ * replaced, up to its closing quote or the end of the line. A value that is
+ * already a marker stays, so the bearer and basic rules keep their own marks;
+ * an overlong value fails the whole text closed.
+ */
+function authorizationHeaderStep(text: string, match: RegExpExecArray): RuleStep {
+  const start = authorizationValueStart(text, match.index + match[0].length);
+  if (start < 0) {
+    return skipStep(match);
+  }
+  const slashes = openingSlashes(text, start);
+  const value =
+    slashes < 0
+      ? consumeBareAuthorizationValue(text, start)
+      : consumeQuotedAuthorizationValue(text, start + slashes + 1, text.charAt(start + slashes), slashes);
+  if (value.overlong) {
+    return { kind: 'fail-closed' };
+  }
+  if (text.startsWith('[redacted:', value.start)) {
+    return skipStep(match);
+  }
+  return redactStep(value.start, value.end, value.end);
+}
+
 /**
  * What one rule step decides about the text: replace one span, leave the
  * text alone and move the scan on, or fail the whole text closed.
@@ -693,6 +864,16 @@ function credentialUrlStep(text: string, match: RegExpExecArray): RuleStep {
   return redactStep(scheme.start, url.end, url.end);
 }
 
+/** Whether one assignment rule reads this name before this operator. */
+function matchesAssignmentName(rule: OrchestratorRedactionRule, name: string, operator: string): boolean {
+  const check = rule.assignmentNameCheck;
+  if (check !== undefined) {
+    return check(name, operator);
+  }
+  const pattern = rule.assignmentName;
+  return pattern !== undefined && pattern.test(name);
+}
+
 /**
  * Decides what one assignment match does. An assignment whose name does not
  * match the rule is skipped; an overlong name fails the text closed only
@@ -706,8 +887,7 @@ function assignmentStep(rule: OrchestratorRedactionRule, text: string, match: Re
     }
     return skipStep(match);
   }
-  const namePattern = rule.assignmentName;
-  if (namePattern === undefined || !namePattern.test(header.name)) {
+  if (!matchesAssignmentName(rule, header.name, text.charAt(match.index))) {
     return skipStep(match);
   }
   const value = consumeAssignmentValue(text, header.valueStart);
@@ -740,6 +920,9 @@ function ruleStep(rule: OrchestratorRedactionRule, text: string, match: RegExpEx
   }
   if (rule.assignment === true) {
     return assignmentStep(rule, text, match);
+  }
+  if (rule.authorizationHeader === true) {
+    return authorizationHeaderStep(text, match);
   }
   return plainStep(rule, text, match);
 }
@@ -817,17 +1000,23 @@ function truncateUtf8(text: string, maxBytes: number): { readonly text: string; 
 
 /**
  * Redacts every rule match in `text`, then cuts the result at `maxBytes` on a
- * code-point boundary. A non-string or a cap that is not a positive safe
- * integer returns the fixed empty/truncated refusal. The function is total and
- * never throws.
+ * code-point boundary. Control and invisible characters are removed before
+ * any rule runs, without counting as a redaction. A non-string, an input past
+ * the scan bound or a cap that is not a positive safe integer returns the fixed
+ * empty/truncated refusal. The function is total and never throws.
  */
 export function redactOrchestratorText(text: unknown, maxBytes: unknown): OrchestratorRedactionResult {
   try {
-    if (typeof text !== 'string' || !Number.isSafeInteger(maxBytes) || (maxBytes as number) <= 0) {
+    if (
+      typeof text !== 'string' ||
+      text.length > MAX_REDACTION_INPUT_LENGTH ||
+      !Number.isSafeInteger(maxBytes) ||
+      (maxBytes as number) <= 0
+    ) {
       return INVALID_REDACTION_RESULT;
     }
 
-    let redacted = text;
+    let redacted = removeControlBytes(text);
     let redactions = 0;
     for (const rule of ORCHESTRATOR_REDACTION_RULES) {
       if (rule.name === 'basic-credential') {
