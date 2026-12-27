@@ -158,6 +158,7 @@ function makeSetup(
     readonly conflicts?: readonly RunningFault[];
     readonly adoptedHead?: boolean;
     readonly failJournalAfterStart?: boolean;
+    readonly usage?: AttemptRecord['agyRunUsage'];
   } = {},
 ) {
   const attempts = new Map<string, AttemptRecord>();
@@ -195,7 +196,11 @@ function makeSetup(
   const journal = makeJournal();
   const stopped: string[] = [];
   const processCalls: unknown[] = [];
-  const startResult: StartRunnerSessionResult = { outcome: 'started', sessionId: 'session-1' };
+  const startResult: StartRunnerSessionResult = {
+    outcome: 'started',
+    sessionId: 'session-1',
+    ...(options.usage ? { usage: options.usage } : {}),
+  };
   const runner: ExecutionRunnerPort = {
     describeCapabilities: () => ({
       filesystemScope: 'scoped-worktree',
@@ -374,6 +379,47 @@ describe('DispatchAttemptUseCase stops an unrecorded session on store and journa
     expect(result).toMatchObject({
       outcome: 'started',
       attempt: { state: 'running', sessionId: 'session-1' },
+    });
+    expect(setup.stopped).toEqual([]);
+    expect(setup.processCalls).toStrictEqual([]);
+  });
+
+  it('answers unknown with the pre-start record when the store cannot be read after the numbers conflict', async () => {
+    const usage: NonNullable<AttemptRecord['agyRunUsage']> = { tokensTotal: 42, wallSeconds: 1.5 };
+    const adopted: StoredChange = (stored) => ({
+      ...stored,
+      state: 'running',
+      sessionId: 'session-1',
+      revision: 5,
+    });
+    const moved: StoredChange = (stored) => ({ ...stored, revision: 6 });
+    const setup = makeSetup({ usage, conflicts: [adopted, moved] });
+    const save = setup.attemptRepo.saveAttempt.bind(setup.attemptRepo);
+    let conflicts = 0;
+    setup.attemptRepo.saveAttempt = async (record) => {
+      try {
+        await save(record);
+      } catch (error) {
+        conflicts += 1;
+        throw error;
+      }
+    };
+    const find = setup.attemptRepo.findAttemptById.bind(setup.attemptRepo);
+    setup.attemptRepo.findAttemptById = async (attemptId) => {
+      if (conflicts >= 2) {
+        throw new Error('the store cannot be read');
+      }
+      return find(attemptId);
+    };
+
+    const result = await setup.useCase.dispatchAttempt(validDispatchRequest());
+
+    // The record that cannot be read is stale, so the pre-start record is
+    // reported and never one that claims a running session.
+    expect(result).toMatchObject({
+      outcome: 'unknown',
+      reason: 'Attempt attempt-1 could not be read after a conflict; session session-1 was not stopped',
+      attempt: { state: 'dispatching', sessionId: null },
     });
     expect(setup.stopped).toEqual([]);
     expect(setup.processCalls).toStrictEqual([]);

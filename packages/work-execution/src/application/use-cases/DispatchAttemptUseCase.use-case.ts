@@ -1782,7 +1782,13 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       return { kind: 'conflict', result: { outcome: 'unknown', attempt: freshAgain ?? dispatchingAttempt, reason } };
     };
     const alreadyRecorded = async (record: AttemptRecord): Promise<RunningSaveOutcome> => {
-      const added = await this.saveUsageOnRecordedSession(record, sessionId, runningAttempt.agyRunUsage, nowIso);
+      const added = await this.saveUsageOnRecordedSession(
+        record,
+        sessionId,
+        runningAttempt.agyRunUsage,
+        nowIso,
+        dispatchingAttempt,
+      );
       // The record may have moved off this session while the numbers were added.
       return added.kind === 'moved' ? stopAfterSecondConflict(added.record) : added;
     };
@@ -1941,7 +1947,9 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
    * The numbers never cost the start: a conflict while adding them is retried
    * once on the fresh record, a second one leaves that record as it is, and any
    * other store error answers with the record as it is stored. A record that
-   * cannot be read after a conflict is stale and is reported as unknown.
+   * cannot be read after a conflict is stale — the store moved on — so the
+   * answer carries the pre-start record instead of the stale one, and it is
+   * reported as unknown.
    * `moved` means a conflict showed that the record no longer holds this
    * session, so the caller must not report it as started.
    */
@@ -1950,6 +1958,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     sessionId: string,
     usage: AttemptRecord['agyRunUsage'],
     nowIso: string,
+    dispatchingAttempt: AttemptRecord,
     retryOnConflict = true,
   ): Promise<RunningSaveOutcome | MovedRecord> {
     if (record.state === 'cancelled' || record.state === 'collected' || record.state === 'ended') {
@@ -1985,7 +1994,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           kind: 'conflict',
           result: {
             outcome: 'unknown',
-            attempt: record,
+            attempt: dispatchingAttempt,
             reason: `Attempt ${record.id} could not be read after a conflict; session ${sessionId} was not stopped`,
           },
         };
@@ -1994,7 +2003,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         return { kind: 'moved', record: latest };
       }
       const usageToRetry = retryOnConflict ? usage : undefined;
-      return this.saveUsageOnRecordedSession(latest, sessionId, usageToRetry, nowIso, false);
+      return this.saveUsageOnRecordedSession(latest, sessionId, usageToRetry, nowIso, dispatchingAttempt, false);
     }
   }
 
