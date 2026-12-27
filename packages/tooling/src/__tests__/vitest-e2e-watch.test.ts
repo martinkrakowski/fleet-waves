@@ -66,8 +66,11 @@ async function runScenarios(files: Record<string, string>, limits: Limits): Prom
     })};\n`,
   );
   for (const [name, body] of Object.entries(files)) await writeFile(join(directory, `${name}.scenario.ts`), body);
+  // CI colours the output, which would split the texts looked for below.
+  const env: NodeJS.ProcessEnv = { ...process.env, NO_COLOR: '1' };
+  delete env.FORCE_COLOR;
   return await new Promise((done) => {
-    execFile(process.execPath, [vitestBin, 'run'], { cwd: directory, timeout: 100_000 }, (error, stdout, stderr) => {
+    execFile(process.execPath, [vitestBin, 'run'], { cwd: directory, env, timeout: 100_000 }, (error, stdout, stderr) => {
       done({ code: error === null ? 0 : Number(error.code ?? -1), output: `${stdout}\n${stderr}` });
     });
   });
