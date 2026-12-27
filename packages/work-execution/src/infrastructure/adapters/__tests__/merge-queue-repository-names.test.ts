@@ -1,5 +1,5 @@
 // The merge queue readers treat the two names of the repository as one: a
-// list, the list use case and the enqueue reader find entries stored under
+// list, the list use case and the export find entries stored under
 // the earlier or the current name of the renamed repository, while the
 // stored duplicate check, the stored digest and look-alike names stay exact.
 import { createHash } from 'node:crypto';
@@ -15,7 +15,7 @@ import {
 } from '../MergeQueueRepositoryAdapter.adapter.js';
 import { ExportLegacyTrainStateUseCase } from '../../../application/use-cases/ExportLegacyTrainStateUseCase.use-case.js';
 import { ListMergeQueueUseCase } from '../../../application/use-cases/ListMergeQueueUseCase.use-case.js';
-import { reconcileMergeEnqueue } from '../../../application/use-cases/advance-lane-run/merge-enqueue.js';
+import { dropHeldMergeEntryForForceStop, reconcileMergeEnqueue } from '../../../application/use-cases/advance-lane-run/merge-enqueue.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from '../../../application/use-cases/advance-lane-run/step-context.js';
 import type { AdvanceLaneRunRequest } from '../../../application/ports/in/AdvanceLaneRunPort.in-port.js';
 import type { MergeQueueRepositoryPort } from '../../../application/ports/out/MergeQueueRepositoryPort.out-port.js';
@@ -98,18 +98,22 @@ const RUN_ID = 'run-01JB0000000000000000000000';
 const HEAD12 = HEAD_A.slice(0, 12);
 const MINTED = '01JB00000000000000000000AA';
 
-/** One queue entry at the run's head as the merge step reads it; by default another actor's queued entry. */
-function mergeStepEntry(repository: typeof EARLIER, fields: Record<string, unknown>): Record<string, unknown> {
-  return {
-    repository, pullRequest: 7, entryId: nextEntryId(), state: 'queued', reason: null, supersedes: null,
-    headOid: HEAD_A, runId: null, ...fields,
-  };
+type StoredFields = Partial<Record<keyof MergeQueueEntryRecord, unknown>>;
+
+/** One stored entry of the run's pull request at the run's head. */
+function runEntry(repository: typeof EARLIER, fields: StoredFields): MergeQueueEntryRecord {
+  const stored = queuedRecord({ entryId: nextEntryId(), ...repository, pullRequest: 7, headOid: HEAD_A });
+  return { ...stored, ...fields } as MergeQueueEntryRecord;
 }
 
-/** The merge step of a run under the current name whose enqueue intent is open, over the given queue. */
-function mergeStep(entries: readonly Record<string, unknown>[], facts: Record<string, unknown> = {}) {
-  const appended: Record<string, unknown>[] = [];
+/** Everything the merge step of a run under the current name does over the stored queue, read by the real list. */
+async function mergeStepOver(stored: readonly MergeQueueEntryRecord[], facts: Record<string, unknown>) {
+  await writeQueue(stored);
+  const adapter = new MergeQueueRepositoryAdapter({ stateDir });
+  const appended: unknown[] = [];
   const enqueued: string[] = [];
+  const dropped: string[] = [];
+  let listed = 0;
   const key = `${RUN_ID}/r0/merge-enqueue@${HEAD12}`;
   const ctx = {
     deps: {
@@ -120,12 +124,20 @@ function mergeStep(entries: readonly Record<string, unknown>[], facts: Record<st
         },
       },
       mergeQueue: {
-        listMergeEntries: async () => entries,
+        listMergeEntries: async () => {
+          const entries = await adapter.listMergeEntries({ repository: CURRENT, deadlineIso: futureDeadline() });
+          listed = entries.length;
+          return entries;
+        },
+        dropMergeEntry: async (command: { entryId: string }) => {
+          dropped.push(command.entryId);
+          return { outcome: 'dropped' };
+        },
       },
       forgeRepository: CURRENT,
       newUlid: () => '01JB00000000000000000000ZZ',
       runJournal: {
-        append: async (entry: Record<string, unknown>) => {
+        append: async (entry: unknown) => {
           appended.push(entry);
           return { outcome: 'appended', entry };
         },
@@ -134,17 +146,18 @@ function mergeStep(entries: readonly Record<string, unknown>[], facts: Record<st
       },
     },
   } as unknown as AdvanceStepContext;
+  const pr = { headSha: HEAD_A, baseRef: 'main' };
   const gathered = {
-    facts: { head12: HEAD12, ci: 'passed', state: 'merging', stopMode: null, halted: false, pr: null, ...facts },
+    facts: { head12: HEAD12, ci: 'passed', state: 'merging', stopMode: null, halted: false, pr, ...facts },
     deadlineUnknown: false,
     latestAttempt: { artifacts: { headCommit: HEAD_A } },
     attemptRecords: [],
   } as unknown as GatheredLaneRunFacts;
   const record = { runId: RUN_ID, prNumber: 7, tier: 2, round: 0 } as unknown as LaneRunRecord;
   const request = { runId: RUN_ID, nowIso: '2026-12-15T12:00:00.000Z' } as AdvanceLaneRunRequest;
-  const reconcile = () =>
-    reconcileMergeEnqueue(ctx, record, gathered, { kind: 'reconcile', step: 'merge-enqueue', key }, request);
-  return { reconcile, appended, enqueued };
+  const reconciled = await reconcileMergeEnqueue(ctx, record, gathered, { kind: 'reconcile', step: 'merge-enqueue', key }, request);
+  const heldStop = await dropHeldMergeEntryForForceStop(ctx, record, gathered, request);
+  return { did: { reconciled, heldStop, appended, enqueued, dropped }, listed };
 }
 
 /** The legacy export of the stored queue file, asked for under the given name. */
@@ -317,35 +330,33 @@ describe('merge queue repository names', () => {
     expect(view.heads[0]?.repository).toEqual({ owner: earlierEntry.repository.owner, repo: earlierEntry.repository.repo });
   });
 
-  it('the enqueue reader finds an entry stored under the earlier name', async () => {
-    // The queue holds the run's own entry under the earlier name: the reconcile
-    // reads it and journals the merge instead of enqueueing again.
-    const step = mergeStep([mergeStepEntry(EARLIER, { entryId: MINTED, state: 'merged', runId: RUN_ID })]);
-
-    expect(await step.reconcile()).toMatchObject({ outcome: 'acted', reasonCode: 'merged' });
-    expect(step.enqueued).toEqual([]);
-    expect(step.appended.map((entry) => entry.kind)).toEqual(['result']);
-  });
-
-  it('a head live under both names is settled by the entry under the name of the run', async () => {
-    // Only the entry under the run's name is held, so the answer shows which one was read.
-    const step = mergeStep([
-      mergeStepEntry(EARLIER, { state: 'queued' }),
-      mergeStepEntry(CURRENT, { state: 'parked', reason: 'veto-hold' }),
-    ]);
-
-    expect(await step.reconcile()).toMatchObject({ outcome: 'acted', reasonCode: 'merge-held' });
-    expect(step.enqueued).toEqual([]);
-  });
-
-  it('a force stop waits on an unreadable entry under the name of the run and passes one under the earlier name', async () => {
-    const unreadable = { state: 7 };
-    const own = mergeStep([mergeStepEntry(CURRENT, unreadable)], { stopMode: 'force' });
-    expect(await own.reconcile()).toEqual({ outcome: 'waiting', reason: 'merge-train' });
-    expect(own.appended).toEqual([]);
-
-    const earlier = mergeStep([mergeStepEntry(EARLIER, unreadable)], { stopMode: 'force' });
-    expect(await earlier.reconcile()).toMatchObject({ outcome: 'acted', reasonCode: 'merge-overtaken' });
+  const MERGED = { state: 'merged', mergeCommitOid: HEAD_B, mergedAtIso: '2026-11-01T10:00:00.000Z' };
+  it.each<[string, StoredFields]>([
+    ['queued', { state: 'queued' }],
+    ['merging', { state: 'merging' }],
+    ['held', { state: 'parked', reason: 'veto-hold' }],
+    ['dropped', { state: 'dropped', reason: 'operator-dropped' }],
+    ['superseded', { state: 'superseded' }],
+    ['merged', MERGED],
+  ])('the merge step of a run does the same with and without a %s entry under the earlier name', async (_name, fields) => {
+    const own: MergeQueueEntryRecord[][] = [
+      [],
+      ...[{ state: 'queued' }, { state: 'merging' }, { state: 'parked', reason: 'veto-hold' }, MERGED].map((ownFields) => [
+        runEntry(CURRENT, { ...ownFields, entryId: MINTED, runId: RUN_ID }),
+      ]),
+    ];
+    const situations = [{}, { ci: 'failed' }, { stopMode: 'force' }];
+    for (const ownEntries of own) {
+      // The earlier entry is the run's own, minted id included where that id is free.
+      const entryId = ownEntries.length === 0 ? MINTED : nextEntryId();
+      const other = runEntry(EARLIER, { ...fields, entryId, runId: RUN_ID });
+      for (const facts of situations) {
+        const without = await mergeStepOver(ownEntries, facts);
+        const withOther = await mergeStepOver([other, ...ownEntries], facts);
+        expect(withOther.listed).toBe(without.listed + 1);
+        expect(withOther.did).toEqual(without.did);
+      }
+    }
   });
 
   it('the export renders the entries stored under either name', async () => {
