@@ -769,6 +769,38 @@ git update-ref -d refs/remotes/origin/main 2>/dev/null || :
 git ls-files --error-unmatch packages/x/src/guard.ts > /dev/null 2>&1 || rm -f packages/x/src/guard.ts
 git symbolic-ref --short HEAD | grep -qx "$cur" || git checkout -q "$cur"
 
+echo '# file names that a tool could read as something else'
+N=$T/names; mkdir -p "$N" && cd "$N" || exit 1
+git init -q . && git config user.email t@example.invalid && git config user.name t
+for n in - a=b.ts -n.ts '(x).ts'; do echo 'line one' > "./$n"; done
+git add . && git -c commit.gpgsign=false commit -q -m names
+nbase=$(git rev-parse HEAD)
+nt="ghp_"; nt="${nt}abcdefghijklmnopqrstuvwxyz0123456789"
+alone=1
+followed=1
+for n in - a=b.ts -n.ts '(x).ts'; do
+  printf '%s\n' "$nt" >> "./$n"
+  run "$N" --base "$nbase"
+  [ "$(rc)" = 1 ] && grep -Fxq -- "secret-pattern: $n:2 (github-token)" "$T/o" && grep -q ' 1 finding(s)' "$T/o" || alone=0
+  echo "$nt" > z.ts; ln -s z.ts z-link
+  run "$N" --base "$nbase"
+  [ "$(rc)" = 1 ] && grep -Fxq -- "secret-pattern: $n:2 (github-token)" "$T/o" && grep -Fxq 'secret-pattern: z.ts:1 (github-token)' "$T/o" && grep -Fxq 'symlink: z-link' "$T/o" && grep -q ' 3 finding(s)' "$T/o" || followed=0
+  rm -f z.ts z-link; git checkout -q -- "./$n"
+done
+check 'a file named dash or like an assignment is scanned' '[ "$alone" = 1 ]'
+check 'a file after such a name is still scanned, links included' '[ "$followed" = 1 ]'
+# No input makes the loop stop short, so this runs a changed copy of the script, one that takes a
+# name from the list inside the loop.
+mkdir -p "$T/short" && cp "$here/scripts/lane-diff-check.protected" "$T/short/"
+awk '{ print } $0 == "  visited=$((visited + 1))" { print "  IFS= read -r skipped <&3 || :" }' "$SCRIPT" > "$T/short/lane-diff-check.sh"
+echo 'one' > y.ts; echo 'two' > z.ts
+whole=$SCRIPT; SCRIPT=$T/short/lane-diff-check.sh
+run "$N" --base "$nbase"
+SCRIPT=$whole
+check 'a list that was not read to its end is a finding' '[ "$(rc)" = 1 ] && grep -Fxq "unscanned-files: 1 of 2" "$T/o"'
+rm -f y.ts z.ts
+cd "$R" || exit 1
+
 echo
 echo "$(grep -o "check '" "$self" | wc -l | tr -d ' ') checks defined, $fails failed"
 [ "$fails" = 0 ]

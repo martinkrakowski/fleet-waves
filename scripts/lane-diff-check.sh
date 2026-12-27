@@ -538,7 +538,12 @@ symlink_leaves_worktree() {
 
 # The worktree root, physically: a path whose directory resolves elsewhere is read nowhere.
 top_phys=$(CDPATH= cd -P "$top" 2>/dev/null && pwd -P) || exit 2
-while IFS= read -r f; do
+# The file list is read from descriptor 3 and the pattern list from descriptor 4, so no command in
+# the loop can take names or patterns from them. The names visited are counted against the list.
+listed=$(wc -l < "$T/files" | tr -d ' ')
+visited=0
+while IFS= read -r f <&3; do
+  visited=$((visited + 1))
   if [ -L "$f" ]; then
     symlink_leaves_worktree "$f" "$top"
     rc=$?
@@ -574,7 +579,8 @@ while IFS= read -r f; do
     esac
     [ -f "$f" ] || continue
     [ -r "$f" ] || { say "unreadable: $f"; findings=$((findings + 1)); continue; }
-    scan_target="$f"; label="$f"
+    # With ./ in front, no tool can read the name as an option, standard input or an assignment.
+    scan_target="./$f"; label="$f"
   fi
   sz=$(wc -c < "$scan_target" 2>/dev/null | tr -d '[:space:]')
   if [ -z "$sz" ] || [ "$sz" -gt 5242880 ]; then
@@ -585,7 +591,7 @@ while IFS= read -r f; do
   # Every matched line number, once, across all patterns; then decide which of them the base
   # already had (KF-27). Only line numbers ever leave grep or awk, never a line's text.
   : > "$T/hits"
-  while IFS='|' read -r name re; do
+  while IFS='|' read -r name re <&4; do
     [ -n "$name" ] || continue
     # The lint-suppression pattern must not flag its own definition or tests: these files
     # contain the strings they match, so a match in them is a definition, not a suppression.
@@ -613,7 +619,7 @@ while IFS= read -r f; do
     else
       grep -naE -e "$re" -- "$scan_target" 2>/dev/null | cut -d: -f1 | sed "s/\$/ $name/" >> "$T/hits"
     fi
-  done < "$T/patterns"
+  done 4< "$T/patterns"
   [ -s "$T/hits" ] || continue
   : > "$T/excused"
   # Some awks cut a line at a NUL byte, so two different lines could compare equal: a NUL on
@@ -632,7 +638,7 @@ while IFS= read -r f; do
       (NR in hit) { if (cnt[$0] > 0) { cnt[$0]--; print NR } }
     ' "$scan_target" > "$T/excused" 2>/dev/null || : > "$T/excused"
   fi
-  while IFS='|' read -r name re; do
+  while IFS='|' read -r name re <&4; do
     [ -n "$name" ] || continue
     lines=$(awk -v n="$name" '$2 == n { print $1 }' "$T/hits" | grep -vxFf "$T/excused" | tr '\n' ',' | sed 's/,$//')
     gone=$(awk -v n="$name" '$2 == n { print $1 }' "$T/hits" | grep -xFf "$T/excused" | tr '\n' ',' | sed 's/,$//')
@@ -645,8 +651,12 @@ while IFS= read -r f; do
       *) say "secret-pattern: $label:$lines ($name)" ;;
     esac
     findings=$((findings + 1))
-  done < "$T/patterns"
-done < "$T/files"
+  done 4< "$T/patterns"
+done 3< "$T/files"
+if [ "$visited" != "$listed" ]; then
+  say "unscanned-files: $visited of $listed"
+  findings=$((findings + 1))
+fi
 
 # outside-owned-paths (OWN2): the shell twin of the TypeScript owned-scope rule. Each list is read once;
 # every comparison is a literal string comparison in awk or a quoted case pattern, so * ? [ ] in an
