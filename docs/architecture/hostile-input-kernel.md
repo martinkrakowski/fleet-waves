@@ -32,6 +32,12 @@ because parsed JSON cannot produce one. Array-like refusal (an object like
 `{ 0: 'a', length: 2 }` where an array was expected) also belongs to schema
 decoding, since the kernel classifies shapes, not intents.
 
+For duplicate keys within one JSON document, `JSON.parse` keeps the last
+occurrence at any depth, and `decodeJsonDocument` passes only that surviving
+value to the codec for validation. A duplicate whose final value the codec
+refuses is therefore refused even when an earlier occurrence was valid; the
+CLI's separate refusal of duplicate flag keys stays in place.
+
 ## The adversarial corpus
 
 `ADVERSARIAL_CORPUS` is a frozen `readonly AdversarialCorpusEntry[]` of 20

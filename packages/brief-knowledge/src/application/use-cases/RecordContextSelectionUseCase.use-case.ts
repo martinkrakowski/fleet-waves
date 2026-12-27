@@ -100,6 +100,12 @@ export class RecordContextSelectionUseCase implements RecordContextSelectionPort
             reason: `Only accepted keepers may be selected: entry ${entry.id} is not an accepted keeper (disposition: ${entry.disposition}, verification: ${entry.verification})`,
           };
         }
+        if (item.version !== entry.version) {
+          return {
+            outcome: 'rejected',
+            reason: `Knowledge entry ${entry.id} has stored version "${entry.version}", but the selection names version "${item.version}"`,
+          };
+        }
       }
 
       const created = ContextSelection.create({
