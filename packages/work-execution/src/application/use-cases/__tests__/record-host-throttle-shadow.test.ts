@@ -541,8 +541,11 @@ describe('RecordHostThrottleShadowUseCase', () => {
     expect(h.rows[0]).toMatchObject({ reasonCode: 'facts-unavailable', activeRuns: 0, continuingPending: 0 });
   });
 
-  it('records facts-unavailable rows when a facts store cannot be read', async () => {
-    const h = harness({ reservationsImpl: async () => { throw new Error('store unreadable'); } });
+  it.each<readonly [string, () => Promise<string>]>([
+    ['rejects', async () => { throw new Error('store unreadable'); }],
+    ['throws at once', () => { throw new Error('store unreadable'); }],
+  ])('records facts-unavailable rows when a facts store %s', async (_label, reservationsImpl) => {
+    const h = harness({ reservationsImpl });
 
     const result = await h.useCase.recordHostThrottleShadow(request(['host-a']));
 

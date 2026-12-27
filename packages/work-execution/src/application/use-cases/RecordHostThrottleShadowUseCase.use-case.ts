@@ -557,12 +557,8 @@ export class RecordHostThrottleShadowUseCase implements RecordHostThrottleShadow
     if (this.remainingMs(deadline) <= 0) {
       return { kind: 'expired' };
     }
-    let pending: Promise<T>;
-    try {
-      pending = Promise.resolve(operation());
-    } catch {
-      return { kind: 'failed' };
-    }
+    // Starts at once, and a synchronous throw becomes a rejection like any other failure.
+    const pending = (async (): Promise<T> => operation())();
     pending.catch(() => undefined);
     try {
       const answer: Bounded<T> = await Promise.race([
