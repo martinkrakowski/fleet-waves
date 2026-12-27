@@ -8,11 +8,11 @@
  * unavailable and gets no row. Nothing here reads a row to admit, refuse, stop or delay a run,
  * and nothing is written to a run, its journal, a reservation or an attempt.
  *
- * The request and every dependency answer are decoded once at the boundary through a schema
- * (`createCodec` / `decodeJsonDocument`) or the bounded dense-array reader; every later read uses
- * the decoded value. Every schema is exact, nested records included, so an unknown key at any
- * depth refuses the answer instead of being dropped. Unread pressure signals arrive as
- * `'unknown'` or `null` and both decode to `null`, never to a healthy default.
+ * The request and every dependency answer are decoded once at the boundary: runs and run-journal
+ * entries by the domain readers that own those records, everything else through an exact schema.
+ * An unknown key at any depth, or a record version other than the one those readers accept,
+ * refuses the answer instead of being dropped. Unread pressure signals arrive as `'unknown'` or
+ * `null` and both decode to `null`, never to a healthy default.
  */
 
 import {
@@ -31,25 +31,17 @@ import {
 } from '@fleet/shared';
 
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
+import { readLaneRunRecord } from '../../domain/entities/LaneRun.js';
+import type { CapacityReservationRecord } from '../../domain/execution-records.js';
 import type { HostPressureReading, PressureValue } from '../../domain/host-pressure-reading.js';
-import { laneRunJournalState, LANE_RUN_JOURNAL_OUTCOMES, type LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
-import { LANE_RUN_MAX_SEAT_INDEX } from '../../domain/lane-run-keys.js';
-import {
-  CI_UNREADABLE_COUNT_CAP,
-  LANE_RUN_PARK_REASONS,
-  LANE_RUN_REVIEW_RETRY_STEPS,
-} from '../../domain/lane-run-records.js';
+import { laneRunJournalState, readLaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
+import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import { MAX_ORPHAN_RESERVATION_SCAN, MAX_RUN_SCAN } from '../../domain/orphan-reservations.js';
-import { LANE_RUN_PARK_CLASSES } from '../../domain/park-class.js';
-import { PARK_FINDINGS_MAX_COUNT } from '../../domain/park-findings-view.js';
 import { readBoundedDenseArray } from '../../domain/plain-record-reads.js';
-import {
-  isTerminalLaneRunState,
-  LANE_RUN_RESUMABLE_STATES,
-  LANE_RUN_STATES,
-  type LaneRunStateValue,
-} from '../../domain/value-objects/LaneRunState.vo.js';
+import { INITIAL_RECORD_SCHEMA_VERSION, type VersionedRecordRead } from '../../domain/record-schema-version.js';
+import { isTerminalLaneRunState, LANE_RUN_STATES, type LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
 import type {
+  RecordHostThrottleShadowHost,
   RecordHostThrottleShadowPort,
   RecordHostThrottleShadowRequest,
   RecordHostThrottleShadowResult,
@@ -98,54 +90,27 @@ const PROBE_REASONS = [
   'empty-output', 'executor-error', 'missing-port-method',
 ] as const;
 
-const SIGNAL_KEYS = [
-  'memAvailableBytes',
-  'psiCpuSome10',
-  'psiCpuSome300',
-  'psiCpuFull10',
-  'psiCpuFull300',
-  'psiMemorySome10',
-  'psiMemorySome300',
-  'psiMemoryFull10',
-  'psiMemoryFull300',
-  'psiIoSome10',
-  'psiIoSome300',
-  'psiIoFull10',
-  'psiIoFull300',
-  'worktreeFreeBytes',
-  'rootFreeBytes',
-  'btrfsCommitMs',
-  'gateQueueDepth',
-  'gateWaitMs',
-  'gateHeldSlots',
-] as const;
+/** Every signal is null: an unavailable sample never carries a healthy default. */
+const NULL_SIGNALS: HostThrottleShadowSignals = Object.freeze({
+  memAvailableBytes: null,
+  psiCpuSome10: null, psiCpuSome300: null, psiCpuFull10: null, psiCpuFull300: null,
+  psiMemorySome10: null, psiMemorySome300: null, psiMemoryFull10: null, psiMemoryFull300: null,
+  psiIoSome10: null, psiIoSome300: null, psiIoFull10: null, psiIoFull300: null,
+  worktreeFreeBytes: null, rootFreeBytes: null, btrfsCommitMs: null,
+  gateQueueDepth: null, gateWaitMs: null, gateHeldSlots: null,
+});
 
 const ZERO_COUNTS = Object.freeze({ activeRuns: 0, continuingPending: 0, lookAheadGateDemand: 0 });
 
-interface HostCounts {
-  readonly activeRuns: number;
-  readonly continuingPending: number;
-  readonly lookAheadGateDemand: number;
-}
-
-type CountField = keyof HostCounts;
+type CountField = keyof typeof ZERO_COUNTS;
+type HostCounts = Readonly<Record<CountField, number>>;
 
 interface Facts {
   readonly byHost: ReadonlyMap<string, HostCounts>;
   readonly ok: boolean;
 }
 
-interface ValidHost {
-  readonly hostName: string;
-  readonly configuredMaxLanes: number;
-  readonly pressure: HostPressureRequest;
-}
-
-interface ValidRequest {
-  readonly hosts: readonly ValidHost[];
-  readonly nowIso: string;
-  readonly deadlineMs: number;
-}
+type ValidRequest = RecordHostThrottleShadowRequest & { readonly deadlineMs: number };
 
 interface Deadline {
   readonly durationMs: number;
@@ -179,8 +144,6 @@ const int = (min = 0, max?: number): CodecSchema => ({
   min,
   ...(max === undefined ? {} : { max }),
 });
-/** An integer of any value: an exit code may be negative. */
-const anyInt = (): CodecSchema => ({ kind: 'integer' });
 const bool: CodecSchema = { kind: 'boolean' };
 const nullable = (of: CodecSchema): CodecSchema => ({ kind: 'nullable', of });
 const optional = (of: CodecSchema): OptionalField => ({ optional: of });
@@ -221,9 +184,12 @@ const GATE_SCHEMA = exact({
   heldSlots: nullable(num()), queueDepth: nullable(num()), oldestWaitSeconds: nullable(num()),
 });
 
-/** The reservation's exact stored keys; legacy optional fields remain optional. */
+/**
+ * The reservation's exact stored keys; legacy optional fields remain optional. The shared
+ * reservation reader drops unknown keys and this pass refuses them, so it keeps its own schema.
+ */
 const RESERVATION_SCHEMA = exact({
-  schemaVersion: optional(int(1)),
+  schemaVersion: optional({ kind: 'literal', value: INITIAL_RECORD_SCHEMA_VERSION }),
   id: str(256),
   attemptId: str(256),
   hostId: str(128),
@@ -241,177 +207,41 @@ const RESERVATION_SCHEMA = exact({
   releasedAtIso: nullable(str(64)),
 });
 
-/**
- * The nested records a stored run carries: every one of them has its own exact
- * key set, so an unknown key inside `cursors`, `parked` or `lease` refuses the
- * read exactly like an unknown key at the top of the record. The key sets and
- * the field bounds come from the domain's own stored shapes
- * (`domain/entities/LaneRun.ts`, `domain/lane-run-records.ts`,
- * `domain/park-findings-view.ts`).
- */
-
-/** The seat cursor of each role: a seat index or null, and never another key. */
-const CURSORS_SCHEMA = exact({
-  'first-pass': nullable(int(0, LANE_RUN_MAX_SEAT_INDEX)),
-  fix: nullable(int(0, LANE_RUN_MAX_SEAT_INDEX)),
-  review: nullable(int(0, LANE_RUN_MAX_SEAT_INDEX)),
-});
-
-/** One bounded park finding: exactly the five stored fields. */
-const PARK_FINDING_SCHEMA = exact({
-  findingId: str(128),
-  severity: enumeration(['blocker', 'major', 'minor', 'nit']),
-  summary: str(512),
-  filePath: nullable(str(256)),
-  line: nullable(int(0)),
-});
-const PARK_FINDINGS_SCHEMA: CodecSchema = {
-  kind: 'array',
-  items: PARK_FINDING_SCHEMA,
-  maxItems: PARK_FINDINGS_MAX_COUNT,
-};
-
-/** The park record's exact keys; the findings snapshot and the class are optional. */
-const PARKED_SCHEMA = exact({
-  reason: enumeration(LANE_RUN_PARK_REASONS),
-  qualifier: nullable(str(64)),
-  parkedFrom: enumeration(LANE_RUN_RESUMABLE_STATES),
-  questionId: nullable(str(256)),
-  findings: optional(nullable(PARK_FINDINGS_SCHEMA)),
-  class: optional(enumeration(LANE_RUN_PARK_CLASSES)),
-});
-
-/** The lease record's exact keys. */
-const LEASE_SCHEMA = exact({
-  holderId: str(256),
-  fence: int(1),
-  leaseUntilIso: str(64),
-});
-
-/** The review-transport retry record's exact keys; the first busy stamp is optional. */
-const REVIEW_RETRY_SCHEMA = exact({
-  step: enumeration(LANE_RUN_REVIEW_RETRY_STEPS),
-  head12: str(64),
-  count: int(0, 100),
-  nextRetryAtIso: str(64),
-  firstBusyAtIso: optional(str(64)),
-});
-
-/** The seat escalation record's exact keys. */
-const SEAT_ESCALATION_SCHEMA = exact({
-  seat: str(256),
-  freshSession: { kind: 'literal', value: true },
-  findings: PARK_FINDINGS_SCHEMA,
-});
-
-/** The unreadable-CI counter's exact keys; the first unknown stamp is optional. */
-const CI_UNREADABLE_SCHEMA = exact({
-  head12: str(64),
-  count: int(0, CI_UNREADABLE_COUNT_CAP),
-  firstUnknownAtIso: optional(str(64)),
-});
-
-/** The run's exact stored keys; every nested record carries its own exact keys. */
-const RUN_SCHEMA = exact({
-  version: int(1),
-  runId: str(64),
-  workOrderId: str(256),
-  tier: int(1),
-  seatPlanRef: str(256),
-  cursors: CURSORS_SCHEMA,
-  round: int(0),
-  attemptIds: { kind: 'array', items: str(256), maxItems: 1_024 },
-  prNumber: nullable(int(0)),
-  parked: nullable(PARKED_SCHEMA),
-  parkCount: int(0),
-  lease: nullable(LEASE_SCHEMA),
-  revision: int(0),
-  runPolicyRevision: str(256),
-  branchName: optional(str(256)),
-  baseBranch: optional(str(64)),
-  provenance: optional(enumeration(['started', 'adopted'])),
-  fixRoundLimit: optional(int(1)),
-  fanOut: optional(enumeration(['off', 'best-of-n'])),
-  fanOutN: optional(int(0)),
-  fanOutBudgetUsd: optional(num()),
-  fanOutWinnerAttemptId: optional(nullable(str(256))),
-  schemaVersion: optional(int(1)),
-  reviewTransportRetry: optional(nullable(REVIEW_RETRY_SCHEMA)),
-  seatEscalation: optional(nullable(SEAT_ESCALATION_SCHEMA)),
-  ciUnreadable: optional(nullable(CI_UNREADABLE_SCHEMA)),
-});
-
-/** The premerge carry's exact keys; the path list is bounded by the codec's own cap. */
-const CARRY_SCHEMA = exact({
-  attemptId: str(256),
-  fromHeadSha: str(64),
-  toHeadSha: str(64),
-  mainParentSha: str(64),
-  mainRangeBaseSha: str(64),
-  changedPaths: { kind: 'array', items: str(4_096), maxItems: 1_024 },
-  decidedAtIso: str(64),
-  reason: enumeration(['base-merge-clean']),
-});
-
-/** The gate failure's exact keys. */
-const GATE_FAILURE_SCHEMA = exact({
-  name: str(160),
-  exitCode: nullable(anyInt()),
-  cause: nullable(str(64)),
-  durationMs: int(0),
-  outputDigest: nullable(str(128)),
-  outputTail: nullable(str(1_024)),
-});
-
-/** The run-journal entry's exact stored keys, including the optional recovery metadata. */
-const JOURNAL_ENTRY_SCHEMA = exact({
-  version: int(1),
-  entryId: str(64),
-  kind: enumeration(['intent', 'result', 'conduct']),
-  key: nullable(str(512)),
-  runId: nullable(str(64)),
-  recordedAtIso: str(64),
-  mode: nullable(str(64)),
-  expectedRevision: nullable(int(0)),
-  mintedId: nullable(str(256)),
-  outcome: nullable(enumeration(LANE_RUN_JOURNAL_OUTCOMES)),
-  reasonCode: nullable(str(128)),
-  detail: nullable(str(256)),
-  grantId: nullable(str(256)),
-  state: nullable(enumeration(LANE_RUN_STATES)),
-  schemaVersion: optional(int(1)),
-  digest: optional(nullable(str(256))),
-  reasonKind: optional(nullable(str(64))),
-  linkedId: optional(nullable(str(256))),
-  carry: optional(nullable(CARRY_SCHEMA)),
-  gateFailure: optional(nullable(GATE_FAILURE_SCHEMA)),
-});
-
 const REQUEST_CODEC = compiled('host-throttle-shadow.request', REQUEST_SCHEMA);
-const RESERVATION_LIST_CODEC = listCodec(compiled('host-throttle-shadow.reservation', RESERVATION_SCHEMA), MAX_ORPHAN_RESERVATION_SCAN);
-const RUN_LIST_CODEC = listCodec(compiled('host-throttle-shadow.run', RUN_SCHEMA), MAX_RUN_SCAN);
-const JOURNAL_LIST_CODEC = listCodec(compiled('host-throttle-shadow.journal-entry', JOURNAL_ENTRY_SCHEMA), MAX_RUN_JOURNAL_SCAN);
+const RESERVATION_CODEC = compiled('host-throttle-shadow.reservation', RESERVATION_SCHEMA);
+const RESERVATION_LIST_CODEC = listCodec(
+  (item) => RESERVATION_CODEC.decode(item) as unknown as DecodeResult<CapacityReservationRecord>,
+  MAX_ORPHAN_RESERVATION_SCAN,
+);
+const RUN_LIST_CODEC = listCodec((item) => recordResult(readLaneRunRecord(item)), MAX_RUN_SCAN);
+const JOURNAL_LIST_CODEC = listCodec(
+  (item) => recordResult(readLaneRunJournalEntryRecord(item)),
+  MAX_RUN_JOURNAL_SCAN,
+);
+
+/** A domain reader's answer in the codec's result shape. */
+function recordResult<T>(read: VersionedRecordRead<T>): DecodeResult<T> {
+  return read.ok ? { ok: true, value: read.record } : { ok: false, reason: 'wrong-type', path: null };
+}
 
 /** Decode one element at a time, refusing any array over `cap` instead of cutting it. */
-function listCodec(element: Codec<unknown>, cap: number): Codec<unknown> {
-  return {
-    schemaId: 'host-throttle-shadow.list',
-    decode(input: unknown): DecodeResult<unknown> {
-      const dense = readBoundedDenseArray(input, cap);
-      if (dense === null) {
-        return { ok: false, reason: 'out-of-bounds', path: null };
+function listCodec<T>(decodeItem: (item: unknown) => DecodeResult<T>, cap: number): Codec<readonly T[]> {
+  const decode = (input: unknown): DecodeResult<readonly T[]> => {
+    const dense = readBoundedDenseArray(input, cap);
+    if (dense === null) {
+      return { ok: false, reason: 'out-of-bounds', path: null };
+    }
+    const items: T[] = [];
+    for (const item of dense.array) {
+      const decoded = decodeItem(item);
+      if (!decoded.ok) {
+        return decoded;
       }
-      const items: unknown[] = [];
-      for (let index = 0; index < dense.length; index += 1) {
-        const decoded = element.decode(dense.array[index]);
-        if (!decoded.ok) {
-          return decoded;
-        }
-        items.push(decoded.value);
-      }
-      return { ok: true, value: Object.freeze(items) as unknown };
-    },
-  } as unknown as Codec<unknown>;
+      items.push(decoded.value);
+    }
+    return { ok: true, value: Object.freeze(items) };
+  };
+  return { schemaId: 'host-throttle-shadow.list', decode } as unknown as Codec<readonly T[]>;
 }
 
 /** Replace the reading's `'unknown'` signal marker with `null` inside the boundary decode. */
@@ -419,11 +249,8 @@ function normalizeUnknown(value: unknown, depth: number): unknown {
   if (value === 'unknown') {
     return null;
   }
-  if (depth <= 0 || typeof value !== 'object' || value === null) {
+  if (depth <= 0 || typeof value !== 'object' || value === null || Array.isArray(value)) {
     return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => normalizeUnknown(item, depth - 1));
   }
   // A null-prototype object keeps every key as an own data property, including `__proto__`.
   const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
@@ -448,118 +275,50 @@ function normalizedCodec(inner: Codec<unknown>): Codec<unknown> {
 }
 
 /** Decode serialized text once at the boundary; every later read uses the decoded value. */
-function decodeBoundary(
-  raw: unknown,
-  codec: Codec<unknown>,
-  maxBytes: number,
-  normalize = false,
-): unknown | null {
-  const active = normalize ? normalizedCodec(codec) : codec;
+function decodeBoundary<T>(raw: unknown, codec: Codec<T>, maxBytes: number): T | null {
   try {
     const answer = typeof raw === 'string' || raw instanceof Uint8Array
-      ? decodeJsonDocument(raw, active, { maxBytes })
-      : active.decode(raw);
-    return answer.ok ? answer.value : null;
+      ? decodeJsonDocument(raw, codec, { maxBytes })
+      : codec.decode(raw);
+    return answer.ok ? (answer.value as T) : null;
   } catch {
     return null;
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isSafePath(value: unknown): value is string {
+function isSafePath(value: string): boolean {
   return (
-    typeof value === 'string' &&
     value.startsWith('/') &&
-    value.length <= MAX_PATH_LENGTH &&
     !value.includes('..') &&
     !value.includes('\\') &&
     !/[\0\r\n]/.test(value)
   );
 }
 
-function validatePressure(raw: unknown): HostPressureRequest | null {
-  if (!isRecord(raw) || !Array.isArray(raw.paths) || raw.paths.length < 1) {
-    return null;
-  }
-  const paths: string[] = [];
-  for (const candidate of raw.paths) {
-    if (!isSafePath(candidate)) {
-      return null;
-    }
-    paths.push(candidate);
-  }
-  const lockDir = raw.gateSlotLockDir;
-  if (lockDir !== undefined && !isSafePath(lockDir)) {
-    return null;
-  }
-  const slotCount = raw.gateSlotCount;
-  return {
-    paths,
-    ...(lockDir === undefined ? {} : { gateSlotLockDir: lockDir }),
-    ...(slotCount === undefined ? {} : { gateSlotCount: slotCount as number }),
-  };
-}
-
-function validateHost(raw: unknown): ValidHost | null {
-  if (!isRecord(raw)) {
-    return null;
-  }
-  const hostName = raw['hostName'];
-  const configuredMaxLanes = raw['configuredMaxLanes'];
-  const pressure = validatePressure(raw['pressure']);
-  if (
-    typeof hostName !== 'string' ||
-    !isValidHostName(hostName) ||
-    typeof configuredMaxLanes !== 'number' ||
-    pressure === null
-  ) {
-    return null;
-  }
-  return { hostName, configuredMaxLanes, pressure };
+function isValidHost({ hostName, pressure }: RecordHostThrottleShadowHost): boolean {
+  const { paths, gateSlotLockDir } = pressure;
+  return (
+    isValidHostName(hostName) &&
+    paths.length >= 1 &&
+    paths.every(isSafePath) &&
+    (gateSlotLockDir === undefined || isSafePath(gateSlotLockDir))
+  );
 }
 
 function validateRequest(raw: unknown): ValidRequest | null {
-  const decoded = decodeBoundary(raw, REQUEST_CODEC, REQUEST_MAX_BYTES, true);
-  if (!isRecord(decoded)) {
+  const decoded = decodeBoundary(raw, REQUEST_CODEC, REQUEST_MAX_BYTES) as RecordHostThrottleShadowRequest | null;
+  if (decoded === null || !isZonedIsoDateTime(decoded.nowIso)) {
     return null;
   }
-  const hostsRaw = decoded['hosts'];
-  const nowIso = decoded['nowIso'];
-  const deadlineMs = decoded['deadlineMs'];
-  if (!Array.isArray(hostsRaw) || hostsRaw.length < 1 || !isZonedIsoDateTime(nowIso)) {
-    return null;
-  }
-  const names = new Set<string>();
-  const hosts: ValidHost[] = [];
-  for (const entry of hostsRaw) {
-    const host = validateHost(entry);
-    if (host === null || names.has(host.hostName)) {
-      return null;
-    }
-    names.add(host.hostName);
-    hosts.push(host);
-  }
-  return {
-    hosts,
-    nowIso,
-    deadlineMs: typeof deadlineMs === 'number' ? deadlineMs : DEFAULT_DEADLINE_MS,
-  };
+  const { hosts, nowIso, deadlineMs = DEFAULT_DEADLINE_MS } = decoded;
+  const distinct = new Set(hosts.map((host) => host.hostName)).size === hosts.length;
+  return hosts.length >= 1 && distinct && hosts.every(isValidHost) ? { hosts, nowIso, deadlineMs } : null;
 }
 
 /** The reading of one timely `ok` probe, or null for an unavailable or inconsistent answer. */
 function readingOf(decoded: unknown): HostPressureReading | null {
-  if (!isRecord(decoded)) {
-    return null;
-  }
-  const reading = decoded['reading'];
-  const valid =
-    decoded['outcome'] === 'ok' &&
-    decoded['reason'] === undefined &&
-    isRecord(reading);
-  return valid ? (reading as unknown as HostPressureReading) : null;
+  const probe = decoded as { outcome: string; reading?: HostPressureReading; reason?: string } | null;
+  return probe?.outcome === 'ok' && probe.reason === undefined ? (probe.reading ?? null) : null;
 }
 
 function probeCodec(paths: readonly string[]): Codec<unknown> {
@@ -567,7 +326,7 @@ function probeCodec(paths: readonly string[]): Codec<unknown> {
   for (const path of paths) {
     pathFields[path] = nullable(num());
   }
-  return compiled('host-throttle-shadow.probe', exact({
+  return normalizedCodec(compiled('host-throttle-shadow.probe', exact({
     outcome: enumeration(['ok', 'unavailable']),
     reading: optional(exact({
       psi: exact({ cpu: PSI_SCHEMA, memory: PSI_SCHEMA, io: PSI_SCHEMA }),
@@ -577,7 +336,7 @@ function probeCodec(paths: readonly string[]): Codec<unknown> {
       gateSlot: GATE_SCHEMA,
     })),
     reason: optional(enumeration(PROBE_REASONS)),
-  }));
+  })));
 }
 
 function numericOrNull(value: PressureValue<number>): number | null {
@@ -629,17 +388,8 @@ function signalsOf(reading: HostPressureReading, paths: readonly string[]): Host
   };
 }
 
-/** Every signal is null: an unavailable sample never carries a healthy default. */
-function nullSignals(): HostThrottleShadowSignals {
-  const out: Record<string, null> = {};
-  for (const key of SIGNAL_KEYS) {
-    out[key] = null;
-  }
-  return out as unknown as HostThrottleShadowSignals;
-}
-
 function hasAnySignal(signals: HostThrottleShadowSignals): boolean {
-  return SIGNAL_KEYS.some((key) => signals[key] !== null);
+  return Object.values(signals).some((signal) => signal !== null);
 }
 
 function reasonCodeOf(unavailable: boolean, factsOk: boolean): 'sample-unavailable' | 'ok' | 'facts-unavailable' {
@@ -649,52 +399,25 @@ function reasonCodeOf(unavailable: boolean, factsOk: boolean): 'sample-unavailab
   return factsOk ? 'ok' : 'facts-unavailable';
 }
 
-function addCount(
-  counts: Map<string, HostCounts>,
-  hostName: string,
-  field: CountField,
-  amount: number,
-): void {
-  const current = counts.get(hostName) ?? { ...ZERO_COUNTS };
-  counts.set(hostName, { ...current, [field]: current[field] + amount });
+function addCount(counts: Map<string, HostCounts>, hostName: string, field: CountField): void {
+  const current = counts.get(hostName) ?? ZERO_COUNTS;
+  counts.set(hostName, { ...current, [field]: current[field] + 1 });
 }
 
-/** Host of each held reservation's attempt, from `domain/execution-records.ts` (`CapacityReservationRecord`). */
-function hostByAttemptOf(reservations: readonly unknown[]): Map<string, string> {
-  const byAttempt = new Map<string, string>();
-  for (const record of reservations) {
-    if (!isRecord(record) || record['held'] !== true) {
-      continue;
-    }
-    const attemptId = record['attemptId'];
-    const hostName = record['hostName'];
-    if (
-      typeof attemptId === 'string' &&
-      typeof hostName === 'string' &&
-      isValidHostName(hostName) &&
-      !byAttempt.has(attemptId)
-    ) {
-      byAttempt.set(attemptId, hostName);
+/** Hosts of each held reservation's attempt, from `domain/execution-records.ts` (`CapacityReservationRecord`). */
+function hostsByAttemptOf(reservations: readonly CapacityReservationRecord[]): Map<string, Set<string>> {
+  const byAttempt = new Map<string, Set<string>>();
+  for (const { held, attemptId, hostName } of reservations) {
+    if (held && typeof hostName === 'string' && isValidHostName(hostName)) {
+      byAttempt.set(attemptId, (byAttempt.get(attemptId) ?? new Set<string>()).add(hostName));
     }
   }
   return byAttempt;
 }
 
-/** Every host of a run's attempts that still hold a reservation. */
-function hostsOfRun(run: unknown, byAttempt: ReadonlyMap<string, string>): ReadonlySet<string> {
-  const hosts = new Set<string>();
-  if (!isRecord(run) || !Array.isArray(run['attemptIds'])) {
-    return hosts;
-  }
-  for (const attemptId of run['attemptIds']) {
-    if (typeof attemptId === 'string') {
-      const hostName = byAttempt.get(attemptId);
-      if (hostName !== undefined) {
-        hosts.add(hostName);
-      }
-    }
-  }
-  return hosts;
+/** Every host on which one of the run's attempts still holds a reservation. */
+function hostsOfRun(run: LaneRunRecord, byAttempt: ReadonlyMap<string, ReadonlySet<string>>): ReadonlySet<string> {
+  return new Set(run.attemptIds.flatMap((attemptId) => [...(byAttempt.get(attemptId) ?? [])]));
 }
 
 /**
@@ -762,7 +485,7 @@ export class RecordHostThrottleShadowUseCase implements RecordHostThrottleShadow
 
   /** The complete pass, bounded by the one shared deadline. */
   private async recordWithinDeadline(
-    hosts: readonly ValidHost[],
+    hosts: readonly RecordHostThrottleShadowHost[],
     nowIso: string,
     deadline: Deadline,
   ): Promise<RecordHostThrottleShadowResult> {
@@ -793,13 +516,13 @@ export class RecordHostThrottleShadowUseCase implements RecordHostThrottleShadow
   }
 
   private rowOf(
-    host: ValidHost,
+    host: RecordHostThrottleShadowHost,
     sample: Sample,
     facts: Facts,
     nowIso: string,
   ): HostThrottleShadowRow {
     const reading = sample.kind === 'reading' ? sample.reading : null;
-    const signals = reading === null ? nullSignals() : signalsOf(reading, host.pressure.paths);
+    const signals = reading === null ? NULL_SIGNALS : signalsOf(reading, host.pressure.paths);
     const unavailable = reading === null || !hasAnySignal(signals);
     const reasonCode = reasonCodeOf(unavailable, facts.ok);
     const counts = facts.ok ? (facts.byHost.get(host.hostName) ?? ZERO_COUNTS) : ZERO_COUNTS;
@@ -870,14 +593,14 @@ export class RecordHostThrottleShadowUseCase implements RecordHostThrottleShadow
 
   /** One probe bounded by the shared deadline. A late probe never causes an append. */
   private async sample(request: HostPressureRequest, deadline: Deadline): Promise<Sample> {
-    const answer = await this.bounded(deadline, () => this.deps.hostPressure.readHostPressure(request));
+    const answer = await this.bounded(deadline, () => this.deps.hostPressure.readHostPressure({ ...request }));
     if (answer.kind === 'expired' || answer.kind === 'timeout') {
       return { kind: 'late' };
     }
     if (answer.kind === 'failed') {
       return { kind: 'unavailable' };
     }
-    const reading = readingOf(decodeBoundary(answer.value, probeCodec(request.paths), PROBE_MAX_BYTES, true));
+    const reading = readingOf(decodeBoundary(answer.value, probeCodec(request.paths), PROBE_MAX_BYTES));
     return reading === null ? { kind: 'unavailable' } : { kind: 'reading', reading };
   }
 
@@ -887,7 +610,8 @@ export class RecordHostThrottleShadowUseCase implements RecordHostThrottleShadow
     if (answer.kind !== 'value') {
       return 'refused';
     }
-    return answer.value.outcome === 'appended' ? 'appended' : 'refused';
+    const result: { readonly outcome?: unknown } | null | undefined = answer.value;
+    return result?.outcome === 'appended' ? 'appended' : 'refused';
   }
 
   /**
@@ -914,56 +638,45 @@ export class RecordHostThrottleShadowUseCase implements RecordHostThrottleShadow
 
     const reservations = decodeBoundary(reservationsRaw.value, RESERVATION_LIST_CODEC, FACTS_MAX_BYTES);
     const runs = decodeBoundary(runsRaw.value, RUN_LIST_CODEC, FACTS_MAX_BYTES);
-    if (!Array.isArray(reservations) || !Array.isArray(runs)) return unavailable;
+    if (reservations === null || runs === null) return unavailable;
 
-    const byAttempt = hostByAttemptOf(reservations);
-    const runAttemptIds = new Set<string>();
-    for (const run of runs) {
-      if (!isRecord(run) || !Array.isArray(run['attemptIds'])) return unavailable;
-      for (const id of run['attemptIds']) {
-        if (typeof id === 'string') runAttemptIds.add(id);
-      }
-    }
-    const counts = this.continuingPendingOf(reservations, runAttemptIds);
+    const byAttempt = hostsByAttemptOf(reservations);
+    const counts = this.continuingPendingOf(reservations, new Set(runs.flatMap((run) => run.attemptIds)));
     return this.countRuns(runs, byAttempt, counts, deadline);
   }
 
   private continuingPendingOf(
-    reservations: readonly unknown[],
+    reservations: readonly CapacityReservationRecord[],
     runAttemptIds: ReadonlySet<string>,
   ): Map<string, HostCounts> {
     const counts = new Map<string, HostCounts>();
-    for (const record of reservations) {
-      if (!isRecord(record) || record['held'] !== true) continue;
-      const attemptId = record['attemptId'];
-      const hostName = record['hostName'];
-      if (typeof attemptId !== 'string' || runAttemptIds.has(attemptId)) continue;
+    for (const { held, attemptId, hostName } of reservations) {
+      if (!held || runAttemptIds.has(attemptId)) continue;
       if (typeof hostName !== 'string' || !isValidHostName(hostName)) continue;
-      addCount(counts, hostName, 'continuingPending', 1);
+      addCount(counts, hostName, 'continuingPending');
     }
     return counts;
   }
 
   /** Add each host-bound run to its host's active and look-ahead counts from its journal state. */
   private async countRuns(
-    runs: readonly unknown[],
-    byAttempt: ReadonlyMap<string, string>,
+    runs: readonly LaneRunRecord[],
+    byAttempt: ReadonlyMap<string, ReadonlySet<string>>,
     counts: Map<string, HostCounts>,
     deadline: Deadline,
   ): Promise<Facts> {
     for (const run of runs) {
       const hostNames = hostsOfRun(run, byAttempt);
       if (hostNames.size === 0) continue;
-      const runId = (run as Record<string, unknown>)['runId'];
-      if (typeof runId !== 'string') return { byHost: new Map(), ok: false };
+      const { runId } = run;
       const entriesRaw = await this.bounded(deadline, () => this.deps.runJournal.listForRun(runId));
       if (entriesRaw.kind !== 'value') return { byHost: new Map(), ok: false };
       const entries = decodeBoundary(entriesRaw.value, JOURNAL_LIST_CODEC, FACTS_MAX_BYTES);
-      if (!Array.isArray(entries)) return { byHost: new Map(), ok: false };
-      const state = laneRunJournalState(entries as unknown as readonly LaneRunJournalEntryRecord[], runId);
+      if (entries === null) return { byHost: new Map(), ok: false };
+      const state = laneRunJournalState(entries, runId);
       for (const hostName of hostNames) {
-        if (!isTerminalLaneRunState(state)) addCount(counts, hostName, 'activeRuns', 1);
-        if (isBeforeGating(state)) addCount(counts, hostName, 'lookAheadGateDemand', 1);
+        if (!isTerminalLaneRunState(state)) addCount(counts, hostName, 'activeRuns');
+        if (isBeforeGating(state)) addCount(counts, hostName, 'lookAheadGateDemand');
       }
     }
     return { byHost: counts, ok: true };

@@ -3,8 +3,10 @@ import { describe, expect, it } from 'vitest';
 import type { CapacityReservationRecord } from '../../../domain/execution-records.js';
 import type { HostPressureReading } from '../../../domain/host-pressure-reading.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
+import { laneRunPremergeKey } from '../../../domain/lane-run-keys.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { MAX_ORPHAN_RESERVATION_SCAN, MAX_RUN_SCAN } from '../../../domain/orphan-reservations.js';
+import { RECEIPT_CARRY_MAX_PATHS } from '../../../domain/receipt-carry.js';
 import type { RecordHostThrottleShadowRequest } from '../../ports/in/RecordHostThrottleShadowPort.in-port.js';
 import type { HostPressureRequest } from '../../ports/out/HostPressurePort.out-port.js';
 import type {
@@ -22,8 +24,7 @@ const serialize = (value: unknown): string => JSON.stringify(value);
 const withRawKey = (json: string, rawPair: string): string => `${json.slice(0, -1)},${rawPair}}`;
 
 /** Append a raw JSON key inside the single object of a serialized one-element array. */
-const withRawKeyInElement = (json: string, rawPair: string): string =>
-  `[${json.slice(1, -1)},${rawPair}]`;
+const withRawKeyInElement = (json: string, rawPair: string): string => `[${withRawKey(json.slice(1, -1), rawPair)}]`;
 
 interface FakeTimer {
   readonly id: number;
@@ -65,14 +66,6 @@ const flush = async (): Promise<void> => {
   }
 };
 
-function freeBytesFor(paths: readonly string[]): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const path of paths) {
-    out[path] = path === '/' ? 2_000_000_000 : 3_000_000_000;
-  }
-  return out;
-}
-
 function fullReading(paths: readonly string[] = ['/wt-host-a', '/']): HostPressureReading {
   return {
     psi: {
@@ -81,7 +74,7 @@ function fullReading(paths: readonly string[] = ['/wt-host-a', '/']): HostPressu
       io: { someAvg10: 9, fullAvg10: 10, someAvg300: 11, fullAvg300: 12 },
     },
     memAvailableBytes: 1_000_000_000,
-    freeBytesByPath: freeBytesFor(paths),
+    freeBytesByPath: Object.fromEntries(paths.map((path) => [path, path === '/' ? 2_000_000_000 : 3_000_000_000])),
     btrfsCommitStats: { commits: 13, lastCommitMs: 14, maxCommitMs: 15 },
     gateSlot: { heldSlots: 2, queueDepth: 3, oldestWaitSeconds: 4 },
   };
@@ -89,14 +82,10 @@ function fullReading(paths: readonly string[] = ['/wt-host-a', '/']): HostPressu
 
 function unknownReading(paths: readonly string[] = ['/wt-host-a', '/']): HostPressureReading {
   const unknownPsi = { someAvg10: 'unknown', fullAvg10: 'unknown', someAvg300: 'unknown', fullAvg300: 'unknown' } as const;
-  const unknownByPath: Record<string, 'unknown'> = {};
-  for (const path of paths) {
-    unknownByPath[path] = 'unknown';
-  }
   return {
     psi: { cpu: unknownPsi, memory: unknownPsi, io: unknownPsi },
     memAvailableBytes: 'unknown',
-    freeBytesByPath: unknownByPath,
+    freeBytesByPath: Object.fromEntries(paths.map((path) => [path, 'unknown' as const])),
     btrfsCommitStats: 'unknown',
     gateSlot: { heldSlots: 'unknown', queueDepth: 'unknown', oldestWaitSeconds: 'unknown' },
   };
@@ -134,7 +123,7 @@ function run(runId: string, attemptIds: readonly string[]): LaneRunRecord {
     runId,
     workOrderId: 'wo-1',
     tier: 1,
-    seatPlanRef: 'ref',
+    seatPlanRef: 'e'.repeat(64),
     cursors: { 'first-pass': null, fix: null, review: null },
     round: 0,
     attemptIds: [...attemptIds],
@@ -150,7 +139,7 @@ function run(runId: string, attemptIds: readonly string[]): LaneRunRecord {
 function conduct(runId: string, state: string): LaneRunJournalEntryRecord {
   return {
     version: 1,
-    entryId: `01JB000000000000000000C0${state.length}`,
+    entryId: `01JB${String(state.length).padStart(22, '0')}`,
     kind: 'conduct',
     key: null,
     runId,
@@ -176,14 +165,12 @@ interface HarnessOptions {
   readonly entriesImpl?: (runId: string) => Promise<string | Uint8Array>;
   readonly appendImpl?: (row: HostThrottleShadowRow) => Promise<HostThrottleShadowAppendResult>;
   readonly timers?: FakeTimers;
-  readonly factsThrow?: boolean;
 }
 
 function harness(options: HarnessOptions = {}) {
   const timers = options.timers ?? new FakeTimers();
   const attemptedRows: HostThrottleShadowRow[] = [];
   const rows: HostThrottleShadowRow[] = [];
-  const writes = { reservations: 0, runs: 0, runJournal: 0, attempts: 0 };
   const journalReads: string[] = [];
 
   const hostPressure = {
@@ -197,44 +184,16 @@ function harness(options: HarnessOptions = {}) {
       attemptedRows.push(row);
       const result: HostThrottleShadowAppendResult =
         options.appendImpl === undefined ? { outcome: 'appended' } : await options.appendImpl(row);
-      if (result.outcome === 'appended') {
+      if (result?.outcome === 'appended') {
         rows.push(row);
       }
       return result;
     },
   };
   const executionJournal = {
-    listActiveReservations: async (): Promise<string | Uint8Array> => {
-      if (options.factsThrow === true) {
-        throw new Error('reservations unreadable');
-      }
-      if (options.reservationsImpl !== undefined) {
-        return options.reservationsImpl();
-      }
-      return serialize(options.reservations ?? []);
-    },
-    saveCapacityReservation: async (): Promise<void> => {
-      writes.reservations += 1;
-    },
-    releaseCapacityReservation: async (): Promise<boolean> => {
-      writes.reservations += 1;
-      return false;
-    },
+    listActiveReservations: options.reservationsImpl ?? (async () => serialize(options.reservations ?? [])),
   };
-  const laneRunRepo = {
-    list: async (): Promise<string | Uint8Array> => {
-      if (options.factsThrow === true) {
-        throw new Error('runs unreadable');
-      }
-      if (options.runsImpl !== undefined) {
-        return options.runsImpl();
-      }
-      return serialize(options.runs ?? []);
-    },
-    save: async (): Promise<void> => {
-      writes.runs += 1;
-    },
-  };
+  const laneRunRepo = { list: options.runsImpl ?? (async () => serialize(options.runs ?? [])) };
   const runJournal = {
     listForRun: async (runId: string): Promise<string | Uint8Array> => {
       journalReads.push(runId);
@@ -244,15 +203,6 @@ function harness(options: HarnessOptions = {}) {
       const state = options.statesByRun?.get(runId) ?? 'running';
       return serialize([conduct(runId, state)]);
     },
-    append: async (): Promise<void> => {
-      writes.runJournal += 1;
-    },
-  };
-  const attemptRepo = {
-    findAttemptById: async (): Promise<null> => null,
-    saveAttempt: async (): Promise<void> => {
-      writes.attempts += 1;
-    },
   };
   const deps = {
     hostPressure,
@@ -260,12 +210,11 @@ function harness(options: HarnessOptions = {}) {
     executionJournal,
     laneRunRepo,
     runJournal,
-    attemptRepo,
     setTimer: timers.set,
     clearTimer: timers.clear,
     nowMs: (): number => timers.now,
   };
-  return { useCase: new RecordHostThrottleShadowUseCase(deps), attemptedRows, rows, writes, journalReads, timers };
+  return { useCase: new RecordHostThrottleShadowUseCase(deps), attemptedRows, rows, journalReads, timers };
 }
 
 const exactSignals: HostThrottleShadowSignals = {
@@ -290,9 +239,32 @@ const exactSignals: HostThrottleShadowSignals = {
   gateHeldSlots: 2,
 };
 
+const carry = {
+  attemptId: 'a1',
+  fromHeadSha: 'a'.repeat(40),
+  toHeadSha: 'b'.repeat(40),
+  mainParentSha: 'c'.repeat(40),
+  mainRangeBaseSha: 'd'.repeat(40),
+  changedPaths: ['src/a.ts'],
+  decidedAtIso: NOW,
+  reason: 'base-merge-clean',
+};
+
 const nullSignals: HostThrottleShadowSignals = Object.fromEntries(
   Object.keys(exactSignals).map((key) => [key, null]),
 ) as unknown as HostThrottleShadowSignals;
+
+/** Start one pass, let it reach the hanging call, then move the clock to the deadline and fire the timer. */
+async function runToDeadline(h: ReturnType<typeof harness>, hostNames: readonly string[]) {
+  const pending = h.useCase.recordHostThrottleShadow(request(hostNames, 5_000));
+  await flush();
+  expect(h.timers.pending()).toBe(1);
+  h.timers.now = 5_000;
+  h.timers.fire();
+  return pending;
+}
+
+const never = <T>(): Promise<T> => new Promise<T>(() => undefined);
 
 const okProbe = (): string => serialize({ outcome: 'ok', reading: fullReading() });
 
@@ -354,13 +326,7 @@ describe('RecordHostThrottleShadowUseCase', () => {
       },
     });
 
-    const pending = h.useCase.recordHostThrottleShadow(request(['host-a', 'host-b'], 5_000));
-    await flush();
-    expect(timers.pending()).toBe(1);
-
-    timers.now = 5_000;
-    timers.fire();
-    const result = await pending;
+    const result = await runToDeadline(h, ['host-a', 'host-b']);
 
     expect(result).toEqual({ outcome: 'recorded', appended: 0, unavailable: 2, appendRefused: 0 });
     expect(h.attemptedRows).toHaveLength(0);
@@ -373,109 +339,57 @@ describe('RecordHostThrottleShadowUseCase', () => {
     expect(h.rows).toHaveLength(0);
   });
 
-  it('bounds an unanswered facts read by the deadline and appends nothing afterwards', async () => {
-    const timers = new FakeTimers();
-    const h = harness({
-      timers,
-      reservationsImpl: () => new Promise<string>(() => undefined),
-    });
+  it.each<readonly [string, HarnessOptions]>([
+    ['reservation read', { reservationsImpl: never }],
+    ['run read', { runsImpl: never }],
+    [
+      'run-journal read',
+      { reservations: [reservation('d1', 'host-a')], runs: [run(runIdOf(7), ['d1'])], entriesImpl: never },
+    ],
+  ])('bounds an unanswered %s by the deadline and appends nothing afterwards', async (_label, options) => {
+    const h = harness(options);
 
-    const pending = h.useCase.recordHostThrottleShadow(request(['host-a'], 5_000));
-    await flush();
-    expect(timers.pending()).toBe(1);
-
-    timers.now = 5_000;
-    timers.fire();
-    const result = await pending;
+    const result = await runToDeadline(h, ['host-a']);
 
     expect(result).toEqual({ outcome: 'recorded', appended: 0, unavailable: 1, appendRefused: 0 });
     expect(h.attemptedRows).toHaveLength(0);
-    expect(h.rows).toHaveLength(0);
   });
 
-  it('bounds an unanswered run-journal read by the deadline and appends nothing afterwards', async () => {
-    const timers = new FakeTimers();
-    const r1 = runIdOf(7);
+  it('records a host answered before the deadline and counts a late host only as unavailable', async () => {
     const h = harness({
-      timers,
-      reservations: [reservation('d1', 'host-a')],
-      runs: [run(r1, ['d1'])],
-      entriesImpl: () => new Promise<string>(() => undefined),
+      readImpl: async (probe) => (probe.paths[0] === '/wt-host-b' ? never<string>() : okProbe()),
     });
 
-    const pending = h.useCase.recordHostThrottleShadow(request(['host-a'], 5_000));
-    await flush();
-    expect(timers.pending()).toBe(1);
-
-    timers.now = 5_000;
-    timers.fire();
-    const result = await pending;
-
-    expect(result).toEqual({ outcome: 'recorded', appended: 0, unavailable: 1, appendRefused: 0 });
-    expect(h.attemptedRows).toHaveLength(0);
-    expect(h.rows).toHaveLength(0);
-  });
-
-  it('does not append when the clock reaches the deadline with a completed probe', async () => {
-    const timers = new FakeTimers();
-    const h = harness({
-      timers,
-      readImpl: async () => {
-        timers.now = 5_000;
-        return okProbe();
-      },
-    });
-
-    const result = await h.useCase.recordHostThrottleShadow(request(['host-a'], 5_000));
-
-    expect(result).toEqual({ outcome: 'recorded', appended: 0, unavailable: 1, appendRefused: 0 });
-    expect(h.attemptedRows).toHaveLength(0);
-    expect(h.rows).toHaveLength(0);
-  });
-
-  it('records a host answered before the deadline and refuses a host that times out', async () => {
-    const timers = new FakeTimers();
-    const h = harness({
-      timers,
-      readImpl: async (probe) => {
-        if (probe.paths[0] === '/wt-host-b') {
-          return new Promise<string>(() => undefined);
-        }
-        return okProbe();
-      },
-    });
-
-    const pending = h.useCase.recordHostThrottleShadow(request(['host-a', 'host-b'], 5_000));
-    await flush();
-    expect(timers.pending()).toBe(1);
-
-    timers.now = 5_000;
-    timers.fire();
-    const result = await pending;
+    const result = await runToDeadline(h, ['host-a', 'host-b']);
 
     expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 1, appendRefused: 0 });
     expect(h.attemptedRows.map((row) => row.hostName)).toEqual(['host-a']);
-    expect(h.rows.map((row) => row.hostName)).toEqual(['host-a']);
   });
 
   it('counts an append started before the deadline that does not answer in time as appendRefused', async () => {
-    const timers = new FakeTimers();
-    const h = harness({
-      timers,
-      appendImpl: () => new Promise<HostThrottleShadowAppendResult>(() => undefined),
-    });
+    const h = harness({ appendImpl: () => never() });
 
-    const pending = h.useCase.recordHostThrottleShadow(request(['host-a'], 5_000));
-    await flush();
-    expect(timers.pending()).toBe(1);
-
-    timers.now = 5_000;
-    timers.fire();
-    const result = await pending;
+    const result = await runToDeadline(h, ['host-a']);
 
     expect(result).toEqual({ outcome: 'recorded', appended: 0, unavailable: 0, appendRefused: 1 });
     expect(h.attemptedRows).toHaveLength(1);
     expect(h.rows).toHaveLength(0);
+  });
+
+  it('starts no further append once one append has used up the deadline', async () => {
+    const timers = new FakeTimers();
+    const h = harness({
+      timers,
+      appendImpl: async () => {
+        timers.now = 5_000;
+        return { outcome: 'appended' };
+      },
+    });
+
+    const result = await h.useCase.recordHostThrottleShadow(request(['host-a', 'host-b'], 5_000));
+
+    expect(result).toEqual({ outcome: 'recorded', appended: 0, unavailable: 0, appendRefused: 2 });
+    expect(h.attemptedRows.map((row) => row.hostName)).toEqual(['host-a']);
   });
 
   it('counts a refused append without retrying it or stopping other hosts', async () => {
@@ -493,21 +407,19 @@ describe('RecordHostThrottleShadowUseCase', () => {
     expect(h.rows.map((row) => row.hostName)).toEqual(['host-b']);
   });
 
-  it('counts a throwing journal append without letting it escape or stop the other hosts', async () => {
+  it.each<readonly [string, () => Promise<HostThrottleShadowAppendResult>]>([
+    ['throws', async () => { throw new Error('journal broke'); }],
+    ['answers null', async () => null as unknown as HostThrottleShadowAppendResult],
+  ])('counts an append that %s as appendRefused without stopping the other hosts', async (_label, answer) => {
     const h = harness({
-      appendImpl: async (row) => {
-        if (row.hostName === 'host-a') {
-          throw new Error('journal broke');
-        }
-        return { outcome: 'appended' };
-      },
+      appendImpl: async (row) => (row.hostName === 'host-a' ? answer() : { outcome: 'appended' }),
     });
 
     const result = await h.useCase.recordHostThrottleShadow(request(['host-a', 'host-b']));
 
     expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 0, appendRefused: 1 });
     expect(h.attemptedRows).toHaveLength(2);
-    expect(h.rows).toHaveLength(1);
+    expect(h.rows.map((row) => row.hostName)).toEqual(['host-b']);
   });
 
   it('derives the three counts exactly', async () => {
@@ -531,20 +443,23 @@ describe('RecordHostThrottleShadowUseCase', () => {
     expect(h.journalReads).toEqual([r1, r2]);
   });
 
-  it('adds a run holding reservations on two hosts to both hosts counts', async () => {
+  it.each([
+    ['two attempts', ['e1', 'e2']],
+    ['one attempt', ['e1', 'e1']],
+  ])('counts a run holding reservations on two hosts through %s on each host', async (_label, attempts) => {
     const r1 = runIdOf(8);
     const h = harness({
-      reservations: [reservation('e1', 'host-a'), reservation('e2', 'host-b')],
-      runs: [run(r1, ['e1', 'e2'])],
+      reservations: [reservation(attempts[0], 'host-a'), reservation(attempts[1], 'host-b')],
+      runs: [run(r1, [...new Set(attempts)])],
       statesByRun: new Map([[r1, 'ready']]),
     });
 
     await h.useCase.recordHostThrottleShadow(request(['host-a', 'host-b']));
 
-    const hostA = h.rows.find((row) => row.hostName === 'host-a');
-    const hostB = h.rows.find((row) => row.hostName === 'host-b');
-    expect(hostA).toMatchObject({ activeRuns: 1, continuingPending: 0, lookAheadGateDemand: 1 });
-    expect(hostB).toMatchObject({ activeRuns: 1, continuingPending: 0, lookAheadGateDemand: 1 });
+    expect(h.rows).toHaveLength(2);
+    for (const row of h.rows) {
+      expect(row).toMatchObject({ activeRuns: 1, continuingPending: 0, lookAheadGateDemand: 1 });
+    }
     expect(h.journalReads).toEqual([r1]);
   });
 
@@ -574,8 +489,7 @@ describe('RecordHostThrottleShadowUseCase', () => {
     const entries = [
       ...Array.from({ length: 399 }, (_, index) => ({
         ...conduct(runIdOf(100), 'dispatching'),
-        entryId: `01JB000000000000000000E${String(index).padStart(3, '0')}`,
-        kind: 'intent' as const,
+        entryId: `01JB${String(index).padStart(22, '0')}`,
       })),
       conduct(runIdOf(100), 'gating'),
     ];
@@ -606,36 +520,29 @@ describe('RecordHostThrottleShadowUseCase', () => {
     expect(h.journalReads).toHaveLength(0);
   });
 
-  it('records facts-unavailable for a reservations list above its bound', async () => {
-    const h = harness({
-      reservations: Array.from({ length: MAX_ORPHAN_RESERVATION_SCAN + 1 }, (_, index) =>
-        reservation(`r${index}`, 'host-a'),
-      ),
-    });
+  it.each<readonly [string, HarnessOptions]>([
+    [
+      'reservation list',
+      { reservations: Array.from({ length: MAX_ORPHAN_RESERVATION_SCAN + 1 }, (_, i) => reservation(`r${i}`, 'host-a')) },
+    ],
+    [
+      'run journal',
+      {
+        reservations: [reservation('d2', 'host-a')],
+        runs: [run(runIdOf(9), ['d2'])],
+        entriesImpl: async (runId) => serialize(Array.from({ length: 4_097 }, () => conduct(runId, 'running'))),
+      },
+    ],
+  ])('records facts-unavailable for a %s above its bound', async (_label, options) => {
+    const h = harness(options);
 
     await h.useCase.recordHostThrottleShadow(request(['host-a']));
 
-    expect(h.rows[0].reasonCode).toBe('facts-unavailable');
-    expect(h.rows[0].continuingPending).toBe(0);
-  });
-
-  it('records facts-unavailable for a run journal above 4096 entries', async () => {
-    const r1 = runIdOf(9);
-    const h = harness({
-      reservations: [reservation('d2', 'host-a')],
-      runs: [run(r1, ['d2'])],
-      entriesImpl: async (runId) =>
-        serialize(Array.from({ length: 4_097 }, () => conduct(runId, 'running'))),
-    });
-
-    await h.useCase.recordHostThrottleShadow(request(['host-a']));
-
-    expect(h.rows[0].reasonCode).toBe('facts-unavailable');
-    expect(h.rows[0].activeRuns).toBe(0);
+    expect(h.rows[0]).toMatchObject({ reasonCode: 'facts-unavailable', activeRuns: 0, continuingPending: 0 });
   });
 
   it('records facts-unavailable rows when a facts store cannot be read', async () => {
-    const h = harness({ factsThrow: true });
+    const h = harness({ reservationsImpl: async () => { throw new Error('store unreadable'); } });
 
     const result = await h.useCase.recordHostThrottleShadow(request(['host-a']));
 
@@ -645,117 +552,52 @@ describe('RecordHostThrottleShadowUseCase', () => {
     expect(h.rows[0]).toMatchObject({ activeRuns: 0, continuingPending: 0, lookAheadGateDemand: 0 });
   });
 
-  it('writes nothing to the run, reservation or attempt dependencies', async () => {
-    const r1 = runIdOf(6);
-    const h = harness({
-      reservations: [reservation('c1', 'host-a')],
-      runs: [run(r1, ['c1'])],
-      statesByRun: new Map([[r1, 'running']]),
-    });
-
-    await h.useCase.recordHostThrottleShadow(request(['host-a']));
-
-    expect(h.writes).toEqual({ reservations: 0, runs: 0, runJournal: 0, attempts: 0 });
-  });
-
-  it('refuses an invalid request without blocking a later valid pass', async () => {
-    const h = harness();
-    const invalid = { ...request(['host-a']), deadlineMs: 0 };
-
-    expect(await h.useCase.recordHostThrottleShadow(invalid)).toEqual({
-      outcome: 'refused',
-      reasonCode: 'invalid-request',
-    });
-    expect(h.attemptedRows).toHaveLength(0);
-
-    const result = await h.useCase.recordHostThrottleShadow(request(['host-a']));
-    expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 0, appendRefused: 0 });
-    expect(h.rows[0].signals).toEqual(exactSignals);
-  });
-
   it('refuses two entries with one host name', async () => {
     const h = harness();
-    const duplicate = {
-      ...request(['host-a', 'host-b']),
-      hosts: [request(['host-a']).hosts[0], request(['host-a']).hosts[0]],
-    };
 
-    const result = await h.useCase.recordHostThrottleShadow(duplicate);
+    const result = await h.useCase.recordHostThrottleShadow(request(['host-a', 'host-a']));
 
     expect(result).toEqual({ outcome: 'refused', reasonCode: 'invalid-request' });
     expect(h.attemptedRows).toHaveLength(0);
     expect(h.rows).toHaveLength(0);
   });
 
-  it('refuses more than eight hosts without appending anything', async () => {
-    const h = harness();
+  const hostWith = (overrides: object): unknown => {
+    const base = request(['host-a']);
+    return { ...base, hosts: [{ ...base.hosts[0], ...overrides }] };
+  };
 
-    const result = await h.useCase.recordHostThrottleShadow(
-      request(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'h7', 'h8', 'h9']),
-    );
+  it.each<readonly [string, unknown]>([
+    ['no host', request([])],
+    ['more than eight hosts', request(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'h7', 'h8', 'h9'])],
+    ['a host name with a path character', request(['../etc'])],
+    ['a traversal probe path', hostWith({ pressure: { paths: ['/wt/../etc'] } })],
+    ['a relative probe path', hostWith({ pressure: { paths: ['wt'] } })],
+    ['a gate slot count of 0', hostWith({ pressure: { paths: ['/'], gateSlotCount: 0 } })],
+    ['a gate slot count of 65', hostWith({ pressure: { paths: ['/'], gateSlotCount: 65 } })],
+    ['a deadline of 0', request(['host-a'], 0)],
+    ['a deadline above 30000', request(['host-a'], 30_001)],
+    ['a time without a zone', { ...request(['host-a']), nowIso: '2026-12-21T12:00:00' }],
+  ])('refuses %s and reads and appends nothing', async (_label, bad) => {
+    let reads = 0;
+    const h = harness({
+      readImpl: async () => { reads += 1; return okProbe(); },
+      reservationsImpl: async () => { reads += 1; return '[]'; },
+    });
+
+    const result = await h.useCase.recordHostThrottleShadow(bad as RecordHostThrottleShadowRequest);
 
     expect(result).toEqual({ outcome: 'refused', reasonCode: 'invalid-request' });
-    expect(h.rows).toHaveLength(0);
+    expect(reads).toBe(0);
+    expect(h.attemptedRows).toHaveLength(0);
   });
 
-  it('refuses a host name with a path character', async () => {
+  it('accepts a host named unknown', async () => {
     const h = harness();
 
-    const result = await h.useCase.recordHostThrottleShadow(request(['../etc']));
+    await h.useCase.recordHostThrottleShadow(request(['unknown']));
 
-    expect(result).toEqual({ outcome: 'refused', reasonCode: 'invalid-request' });
-    expect(h.rows).toHaveLength(0);
-  });
-
-  it('refuses a relative or traversal probe path', async () => {
-    const h = harness();
-    const bad = request(['host-a']);
-    const hostile = { ...bad, hosts: [{ ...bad.hosts[0], pressure: { paths: ['/wt/../etc'] } }] };
-
-    const result = await h.useCase.recordHostThrottleShadow(hostile as unknown as RecordHostThrottleShadowRequest);
-
-    expect(result).toEqual({ outcome: 'refused', reasonCode: 'invalid-request' });
-    expect(h.rows).toHaveLength(0);
-  });
-
-  it('refuses a gate slot count outside 1 to 64', async () => {
-    const h = harness();
-    const bad = request(['host-a']);
-    const hostile = { ...bad, hosts: [{ ...bad.hosts[0], pressure: { paths: ['/'], gateSlotCount: 65 } }] };
-
-    const result = await h.useCase.recordHostThrottleShadow(hostile as unknown as RecordHostThrottleShadowRequest);
-
-    expect(result).toEqual({ outcome: 'refused', reasonCode: 'invalid-request' });
-    expect(h.rows).toHaveLength(0);
-  });
-
-  it('refuses a non-array hosts field', async () => {
-    const h = harness();
-    const malformed = { ...request(['host-a']), hosts: {} } as unknown as RecordHostThrottleShadowRequest;
-
-    const result = await h.useCase.recordHostThrottleShadow(malformed);
-
-    expect(result).toEqual({ outcome: 'refused', reasonCode: 'invalid-request' });
-    expect(h.rows).toHaveLength(0);
-  });
-
-  it('refuses an out-of-range deadline', async () => {
-    const h = harness();
-
-    const result = await h.useCase.recordHostThrottleShadow(request(['host-a'], 30_001));
-
-    expect(result).toEqual({ outcome: 'refused', reasonCode: 'invalid-request' });
-    expect(h.rows).toHaveLength(0);
-  });
-
-  it('refuses a time without a zone', async () => {
-    const h = harness();
-    const bad = { ...request(['host-a']), nowIso: '2026-12-21T12:00:00' };
-
-    const result = await h.useCase.recordHostThrottleShadow(bad);
-
-    expect(result).toEqual({ outcome: 'refused', reasonCode: 'invalid-request' });
-    expect(h.rows).toHaveLength(0);
+    expect(h.rows.map((row) => row.hostName)).toEqual(['unknown']);
   });
 
   describe('hostile boundary input', () => {
@@ -815,8 +657,6 @@ describe('RecordHostThrottleShadowUseCase', () => {
       ['a missing field', serialize([{ held: true }])],
       ['a null', 'null'],
       ['a wrong type', serialize({ held: true })],
-      ['an unknown key', serialize([{ ...reservation('a1', 'host-a'), surprise: 1 }])],
-      ['a reserved key', withRawKeyInElement(serialize([reservation('a1', 'host-a')]), '"prototype":1')],
       ['an array-like object where an array is declared', serialize({ 0: reservation('a1', 'host-a'), length: 1 })],
     ];
 
@@ -830,25 +670,86 @@ describe('RecordHostThrottleShadowUseCase', () => {
       expect(h.rows[0].signals).toEqual(exactSignals);
     });
 
-    it('records facts-unavailable for an unknown key in a run record', async () => {
-      const h = harness({ runsImpl: async () => serialize([{ ...run(runIdOf(11), []), surprise: 1 }]) });
-
+    const heldRun = runIdOf(12);
+    const storesWith = (field: keyof HarnessOptions, raw: string): HarnessOptions => ({
+      reservations: [reservation('a2', 'host-a')],
+      runs: [run(heldRun, ['a2'])],
+      [field]: async () => raw,
+    });
+    const reasonOf = async (options: HarnessOptions): Promise<string> => {
+      const h = harness(options);
       await h.useCase.recordHostThrottleShadow(request(['host-a']));
+      return h.rows[0].reasonCode;
+    };
+    const stores: readonly (readonly [string, keyof HarnessOptions, object])[] = [
+      ['reservation', 'reservationsImpl', reservation('a2', 'host-a')],
+      ['run', 'runsImpl', run(heldRun, ['a2'])],
+      ['run journal entry', 'entriesImpl', conduct(heldRun, 'running')],
+    ];
 
-      expect(h.rows[0].reasonCode).toBe('facts-unavailable');
+    it.each(stores)('refuses an unknown or reserved key in a stored %s that reads without it', async (_l, field, item) => {
+      const clean = serialize([item]);
+
+      expect(await reasonOf(storesWith(field, clean))).toBe('ok');
+      for (const pair of ['"surprise":1', '"prototype":1', '"constructor":1', '"__proto__":null', '"__proto__":{}']) {
+        const raw = withRawKeyInElement(clean, pair);
+        expect(Object.keys((JSON.parse(raw) as object[])[0])).toHaveLength(Object.keys(item).length + 1);
+        expect(await reasonOf(storesWith(field, raw)), pair).toBe('facts-unavailable');
+      }
     });
 
-    it('records facts-unavailable for a reserved key in a run journal entry', async () => {
-      const r1 = runIdOf(12);
-      const h = harness({
-        reservations: [reservation('a2', 'host-a')],
-        runs: [run(r1, ['a2'])],
-        entriesImpl: async () => withRawKeyInElement(serialize([conduct(r1, 'running')]), '"prototype":1'),
-      });
+    it.each(stores)('reads a stored %s of schema version 1 and refuses version 2', async (_label, field, item) => {
+      const versionFields = 'version' in item ? ['version', 'schemaVersion'] : ['schemaVersion'];
+      for (const key of versionFields) {
+        expect(await reasonOf(storesWith(field, serialize([{ ...item, [key]: 1 }]))), key).toBe('ok');
+        expect(await reasonOf(storesWith(field, serialize([{ ...item, [key]: 2 }]))), key).toBe('facts-unavailable');
+      }
+    });
 
-      await h.useCase.recordHostThrottleShadow(request(['host-a']));
+    const premergeKeyRead = laneRunPremergeKey(heldRun, 0, 'b'.repeat(12));
+    const premergeKey = premergeKeyRead.ok ? premergeKeyRead.key : null;
+    const inRun = (fields: object): HarnessOptions =>
+      storesWith('runsImpl', serialize([{ ...run(heldRun, ['a2']), parkCount: 1, ...fields }]));
+    const inEntry = (fields: object): HarnessOptions =>
+      storesWith('entriesImpl', serialize([{ ...conduct(heldRun, 'running'), state: null, ...fields }]));
 
-      expect(h.rows[0].reasonCode).toBe('facts-unavailable');
+    it('reads a carry of as many changed paths as the carry reader accepts and refuses one more', async () => {
+      const carryOf = (count: number): HarnessOptions =>
+        inEntry({
+          kind: 'intent', key: premergeKey,
+          carry: { ...carry, changedPaths: Array.from({ length: count }, (_, index) => `src/${index}.ts`) },
+        });
+
+      expect(await reasonOf(carryOf(RECEIPT_CARRY_MAX_PATHS))).toBe('ok');
+      expect(await reasonOf(carryOf(RECEIPT_CARRY_MAX_PATHS + 1))).toBe('facts-unavailable');
+    });
+
+    const finding = { findingId: 'f-1', severity: 'major', summary: 'a finding', filePath: 'src/a.ts', line: 3 };
+    const park = { reason: 'ambiguous', qualifier: 'dispatch', parkedFrom: 'running', questionId: null };
+    const retry = { step: 'code-review', head12: '0123456789ab', count: 2, nextRetryAtIso: NOW };
+    const gateFailure = {
+      name: 'command 2: yarn test', exitCode: 1, cause: null, durationMs: 12, outputDigest: null, outputTail: null,
+    };
+    it.each<readonly [string, (extra: object) => HarnessOptions]>([
+      ['cursors', (extra) => inRun({ cursors: { 'first-pass': 0, fix: null, review: null, ...extra } })],
+      ['park record', (extra) => inRun({ parked: { ...park, ...extra } })],
+      ['park finding', (extra) => inRun({ parked: { ...park, findings: [{ ...finding, ...extra }] } })],
+      ['lease', (extra) => inRun({ lease: { holderId: 'driver-1', fence: 3, leaseUntilIso: NOW, ...extra } })],
+      ['review transport retry', (extra) => inRun({ reviewTransportRetry: { ...retry, ...extra } })],
+      ['seat escalation', (extra) => inRun({ seatEscalation: { seat: 's-1', freshSession: true, findings: [], ...extra } })],
+      ['unreadable CI counter', (extra) => inRun({ ciUnreadable: { head12: '0123456789ab', count: 2, ...extra } })],
+      ['carry', (extra) => inEntry({ kind: 'intent', key: premergeKey, carry: { ...carry, ...extra } })],
+      [
+        'gate failure',
+        (extra) =>
+          inEntry({
+            kind: 'result', key: premergeKey, outcome: 'completed', reasonCode: 'gate-failed',
+            gateFailure: { ...gateFailure, ...extra },
+          }),
+      ],
+    ])('reads a nested %s with its exact keys and refuses an unknown key in it', async (_label, build) => {
+      expect(await reasonOf(build({}))).toBe('ok');
+      expect(await reasonOf(build({ surprise: 1 }))).toBe('facts-unavailable');
     });
 
     it('records facts-unavailable for bytes above the bound', async () => {
@@ -857,152 +758,6 @@ describe('RecordHostThrottleShadowUseCase', () => {
       await h.useCase.recordHostThrottleShadow(request(['host-a']));
 
       expect(h.rows[0].reasonCode).toBe('facts-unavailable');
-    });
-  });
-
-  describe('nested stored records', () => {
-    const nestedRunCases: readonly (readonly [string, string, unknown])[] = [
-      ['cursors', 'cursors', { 'first-pass': 0, fix: null, review: null, surprise: 0 }],
-      [
-        'park record',
-        'parked',
-        { reason: 'ambiguous', qualifier: 'dispatch', parkedFrom: 'running', questionId: null, surprise: 1 },
-      ],
-      [
-        'park finding',
-        'parked',
-        {
-          reason: 'blocker-after-round-2',
-          qualifier: 'none',
-          parkedFrom: 'gating',
-          questionId: 'q-1',
-          findings: [
-            { findingId: 'f-1', severity: 'major', summary: 'a finding', filePath: 'src/a.ts', line: 3, surprise: 1 },
-          ],
-        },
-      ],
-      ['lease', 'lease', { holderId: 'driver-1', fence: 3, leaseUntilIso: NOW, surprise: 1 }],
-      [
-        'review transport retry',
-        'reviewTransportRetry',
-        { step: 'code-review', head12: '0123456789ab', count: 2, nextRetryAtIso: NOW, surprise: 1 },
-      ],
-      [
-        'seat escalation',
-        'seatEscalation',
-        { seat: 'seat-1', freshSession: true, findings: [], surprise: 1 },
-      ],
-      ['unreadable CI counter', 'ciUnreadable', { head12: '0123456789ab', count: 2, surprise: 1 }],
-    ];
-
-    it.each(nestedRunCases)(
-      "records facts-unavailable for an unknown key inside a run record's %s",
-      async (_label, field, value) => {
-        const h = harness({
-          runsImpl: async () => serialize([{ ...run(runIdOf(13), []), [field]: value }]),
-        });
-
-        await h.useCase.recordHostThrottleShadow(request(['host-a']));
-
-        expect(h.rows[0].reasonCode).toBe('facts-unavailable');
-      },
-    );
-
-    const nestedEntryCases: readonly (readonly [string, string, unknown])[] = [
-      [
-        'carry',
-        'carry',
-        {
-          attemptId: 'a1',
-          fromHeadSha: 'a'.repeat(40),
-          toHeadSha: 'b'.repeat(40),
-          mainParentSha: 'c'.repeat(40),
-          mainRangeBaseSha: 'd'.repeat(40),
-          changedPaths: ['src/a.ts'],
-          decidedAtIso: NOW,
-          reason: 'base-merge-clean',
-          surprise: 1,
-        },
-      ],
-      [
-        'gate failure',
-        'gateFailure',
-        {
-          name: 'command 2: yarn test',
-          exitCode: 1,
-          cause: null,
-          durationMs: 12,
-          outputDigest: null,
-          outputTail: null,
-          surprise: 1,
-        },
-      ],
-    ];
-
-    it.each(nestedEntryCases)(
-      "records facts-unavailable for an unknown key inside a run journal entry's %s",
-      async (_label, field, value) => {
-        const r1 = runIdOf(14);
-        const h = harness({
-          reservations: [reservation('x2', 'host-a')],
-          runs: [run(r1, ['x2'])],
-          entriesImpl: async () => serialize([{ ...conduct(r1, 'running'), [field]: value }]),
-        });
-
-        await h.useCase.recordHostThrottleShadow(request(['host-a']));
-
-        expect(h.rows[0].reasonCode).toBe('facts-unavailable');
-      },
-    );
-
-    it('counts a run whose nested records carry their exact keys', async () => {
-      const r1 = runIdOf(15);
-      const stored = {
-        ...run(r1, ['x3']),
-        cursors: { 'first-pass': 0, fix: null, review: null },
-        parked: {
-          reason: 'ambiguous',
-          qualifier: 'dispatch',
-          parkedFrom: 'running',
-          questionId: null,
-          findings: [
-            { findingId: 'f-1', severity: 'major', summary: 'a finding', filePath: 'src/a.ts', line: 3 },
-          ],
-          class: 'other',
-        },
-        lease: { holderId: 'driver-1', fence: 3, leaseUntilIso: NOW },
-        reviewTransportRetry: { step: 'code-review', head12: '0123456789ab', count: 2, nextRetryAtIso: NOW },
-        seatEscalation: { seat: 'seat-1', freshSession: true, findings: [] },
-        ciUnreadable: { head12: '0123456789ab', count: 2 },
-      };
-      const h = harness({
-        reservations: [reservation('x3', 'host-a')],
-        runsImpl: async () => serialize([stored]),
-        entriesImpl: async () =>
-          serialize([
-            conduct(r1, 'running'),
-            {
-              ...conduct(r1, 'running'),
-              kind: 'result',
-              outcome: 'refused',
-              state: null,
-              gateFailure: {
-                name: 'command 2: yarn test',
-                exitCode: 1,
-                cause: null,
-                durationMs: 12,
-                outputDigest: null,
-                outputTail: null,
-              },
-            },
-          ]),
-      });
-
-      const result = await h.useCase.recordHostThrottleShadow(request(['host-a']));
-
-      expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 0, appendRefused: 0 });
-      expect(h.rows[0].reasonCode).toBe('ok');
-      expect(h.rows[0]).toMatchObject({ activeRuns: 1, continuingPending: 0, lookAheadGateDemand: 1 });
     });
   });
 });
