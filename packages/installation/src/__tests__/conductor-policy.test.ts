@@ -1075,3 +1075,51 @@ describe('policy.conductor.slowSuites', () => {
     expect(resolveConductorPolicy({ conductor: { enabled: true, slowSuites: 'CI' } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
   });
 });
+
+describe('policy.conductor.autoStart', () => {
+  const revisionOf = (conductor: object) => conductorRevision(resolveConductorPolicy({ conductor } as never));
+  const canonicalOf = (conductor: object) => canonicalConductorJson(resolveConductorPolicy({ conductor } as never));
+
+  it('keeps the revision while autoStart is off and changes it when on', () => {
+    const without = revisionOf({ enabled: true });
+    // A block that is off changes nothing, whatever its numbers say.
+    for (const autoStart of [{ enabled: false }, { enabled: false, maxPerPass: 1, staleAfterDays: 30 }]) {
+      expect(revisionOf({ enabled: true, autoStart })).toBe(without);
+    }
+    // A block that is on changes the revision, and the whole resolved block is hashed.
+    const on = revisionOf({ enabled: true, autoStart: { enabled: true } });
+    expect(on).not.toBe(without);
+    expect(canonicalOf({ enabled: true, autoStart: { enabled: true } })).toContain(
+      '"autoStart":{"enabled":true,"maxPerPass":3,"staleAfterDays":5}',
+    );
+    // Each of the two numbers changes the revision again, so the block and its four
+    // variants are five different revisions.
+    const revisions = new Set([on]);
+    for (const autoStart of [
+      { enabled: true, maxPerPass: 1 },
+      { enabled: true, maxPerPass: 8 },
+      { enabled: true, staleAfterDays: 1 },
+      { enabled: true, staleAfterDays: 30 },
+    ]) {
+      const revision = revisionOf({ enabled: true, autoStart });
+      expect(revision).not.toBe(on);
+      revisions.add(revision);
+    }
+    expect(revisions.size).toBe(5);
+  });
+
+  it('a malformed autoStart block gives the default revision', () => {
+    for (const autoStart of [
+      { enabled: 'yes' },
+      { enabled: true, maxPerPass: 9 },
+      { enabled: true, staleAfterDays: 0 },
+      { maxPerPass: 3, staleAfterDays: 5 },
+    ]) {
+      const resolved = resolveConductorPolicy({ conductor: { enabled: true, autoStart } } as never);
+      // The resolver fails closed: a malformed block answers the whole default policy.
+      expect(resolved).toEqual(DEFAULT_CONDUCTOR_POLICY);
+      expect(conductorRevision(resolved)).toBe(conductorRevision(DEFAULT_CONDUCTOR_POLICY));
+    }
+    expect(conductorRevision(DEFAULT_CONDUCTOR_POLICY)).toBe('78cc1fdb1b30');
+  });
+});

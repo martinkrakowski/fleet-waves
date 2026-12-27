@@ -126,6 +126,12 @@ export interface ExecuteAuthorizedForgeActionDependencies {
    * unverified number never merges.
    */
   readonly forgeRead?: Pick<ForgeReadPort, "readPullRequest">;
+  /**
+   * Apply the work order's bound-repository check to every forge action kind,
+   * not only `merge-pr`, before any grant is consumed, journal entry written or
+   * command run. Only the literal `true` turns it on.
+   */
+  readonly checkRepositoryForEveryAction?: boolean;
 }
 
 /** The forge action kinds that act on a pull request (WB5b pre-flight resolution). */
@@ -837,7 +843,10 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
     // guessed. A thrown pre-flight read refuses before the grant is consumed.
     // The verifying read, the merge and the record must name one repository
     // (WB5b2): the work order's must be the one the forge port is bound to.
-    if (request.kind === "merge-pr") {
+    if (
+      request.kind === "merge-pr" ||
+      deps.checkRepositoryForEveryAction === true
+    ) {
       const mismatch = this.boundRepositoryRefusal(deps, workOrder.repository);
       if (mismatch !== null) {
         return { outcome: "refused", reason: mismatch };
