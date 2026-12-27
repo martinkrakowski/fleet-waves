@@ -14,7 +14,11 @@ import {
 import type { LanesData } from "./live";
 import type { QuestionSummary } from "../questions/summary";
 import { STATE_ORDER, kpiScopeNote, summary, woOf } from "./derive";
-import { NOT_CONFIGURED_REASON, useAutoRefresh } from "./use-auto-refresh";
+import {
+  NOT_CONFIGURED_REASON,
+  shouldSubscribe,
+  useAutoRefresh,
+} from "./use-auto-refresh";
 import { useChangeSignals } from "./use-change-signals";
 import { LanesKpiRow } from "./components/lanes-kpi-row";
 import { LanesToolbar } from "./components/lanes-toolbar";
@@ -41,7 +45,7 @@ export function LanesClient({
   plan?: OptimizerPlanView | null;
 }) {
   useAutoRefresh(data.source, data.fallbackReason);
-  useChangeSignals();
+  useChangeSignals({ enabled: shouldSubscribe(data.source, data.fallbackReason) });
   const [showEnded, setShowEnded] = useState(true);
   const [stateFilter, setStateFilter] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);

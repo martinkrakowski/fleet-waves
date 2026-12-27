@@ -10,6 +10,18 @@ export const NOT_CONFIGURED_REASON = "api boundary is not configured";
 export const ATTEMPT_REFRESH_MS = 10_000;
 
 /**
+ * The Lanes page subscribes when the source is the live API or the page fell
+ * back to the fixture because a configured API failed. Only an unconfigured
+ * API opens no subscription.
+ */
+export function shouldSubscribe(
+  source: LanesData["source"],
+  fallbackReason: string | null,
+): boolean {
+  return source === "api" || fallbackReason !== NOT_CONFIGURED_REASON;
+}
+
+/**
  * The Lanes page re-fetches while the tab is visible when the source is the
  * live API or the page fell back to the fixture because a configured API
  * failed. Only an unconfigured API never refreshes.
@@ -19,10 +31,7 @@ export function shouldRefresh(
   fallbackReason: string | null,
   visibility: string,
 ): boolean {
-  return (
-    visibility === "visible" &&
-    (source === "api" || fallbackReason !== NOT_CONFIGURED_REASON)
-  );
+  return visibility === "visible" && shouldSubscribe(source, fallbackReason);
 }
 
 /**
