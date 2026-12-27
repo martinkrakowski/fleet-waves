@@ -162,9 +162,25 @@ export async function abandonAmbiguousIntentForStop(ctx: AdvanceStepContext,
   ) {
     return { kind: 'unchanged' };
   }
-  const keyEntries = await ctx.deps.runJournal.listForKey(pending.key);
+  try {
+    return await closeAbandonedIntent(ctx, record, gathered, pending.key, request);
+  } catch {
+    // A journal that cannot be read or written refuses this step only: the run
+    // keeps its state, the pass goes on, and the next pass tries again.
+    return { kind: 'refused', result: refusedResult({ reason: 'journal-refused' }) };
+  }
+}
+
+/** Write the one final `overtaken` result of an abandoned intent (unless its key has one), then refresh the journal facts. */
+async function closeAbandonedIntent(ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  key: string,
+  request: AdvanceLaneRunRequest,
+): Promise<AbandonAmbiguousStopOutcome> {
+  const keyEntries = await ctx.deps.runJournal.listForKey(key);
   if (!keyEntries.some((entry) => entry.kind === 'result' && !isNonFinalLaneRunOutcome(entry.outcome))) {
-    const resultRefusal = await appendRunResult(ctx, request, pending.key, 'overtaken', LANE_RUN_INTENT_ABANDONED_REASON_CODE);
+    const resultRefusal = await appendRunResult(ctx, request, key, 'overtaken', LANE_RUN_INTENT_ABANDONED_REASON_CODE);
     if (resultRefusal !== null) {
       return { kind: 'refused', result: refusedResult(resultRefusal) };
     }

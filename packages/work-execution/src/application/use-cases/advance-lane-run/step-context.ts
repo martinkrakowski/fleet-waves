@@ -148,6 +148,22 @@ async function completeParkedStopIntents(
   return null;
 }
 
+/** A terminal write of a parked stop: a throwing store is the typed refusal `reason`; any other enter keeps its throw. */
+async function writeOrRefuse(
+  parkedStop: boolean,
+  reason: 'journal-refused' | 'save-refused',
+  write: () => Promise<WriteOutcome>,
+): Promise<WriteOutcome> {
+  try {
+    return await write();
+  } catch (error) {
+    if (!parkedStop) {
+      throw error;
+    }
+    return { ok: false, reason };
+  }
+}
+
 export async function performEnter(ctx: AdvanceStepContext,
   record: LaneRunRecord,
   from: LaneRunStateValue,
@@ -165,7 +181,8 @@ export async function performEnter(ctx: AdvanceStepContext,
   // G4k: a parked run entering `stopped` closes its pending stop intents
   // first, so a crash before the terminal entries leaves a repeat that still
   // finds them unclosed (the writes are idempotent per key).
-  if (to === 'stopped' && record.parked !== null) {
+  const parkedStop = to === 'stopped' && record.parked !== null;
+  if (parkedStop) {
     const stopRefusal = await completeParkedStopIntents(ctx, record, request);
     if (stopRefusal !== null) {
       return refusedResult(stopRefusal);
@@ -176,7 +193,7 @@ export async function performEnter(ctx: AdvanceStepContext,
     // non-terminal run the next pass re-ends (the release is idempotent).
     await releaseWorkOrderAtEnd(ctx, record, to, request);
   }
-  const appended = await appendConduct(ctx, request, to);
+  const appended = await writeOrRefuse(parkedStop, 'journal-refused', () => appendConduct(ctx, request, to));
   if (!appended.ok) {
     return refusedResult(appended);
   }
@@ -188,12 +205,12 @@ export async function performEnter(ctx: AdvanceStepContext,
     record.reviewTransportRetry !== null &&
     record.reviewTransportRetry.step !== to;
   if (record.parked !== null || staleRetry) {
-    const saved = await saveOrRefuse(ctx,
+    const saved = await writeOrRefuse(parkedStop, 'save-refused', () => saveOrRefuse(ctx,
       // AB-TP4A/AB-TP4B: leaving a park clears it; so does a state exit with
       // an outstanding review-transport retry for a different step.
       { ...record, parked: null, reviewTransportRetry: staleRetry ? null : (record.reviewTransportRetry ?? null), revision: record.revision + 1 },
       request,
-    );
+    ));
     if (!saved.ok) {
       return { outcome: 'refused', reason: saved.reason };
     }

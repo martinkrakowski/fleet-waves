@@ -996,4 +996,133 @@ describe('AdvanceLaneRunUseCase completes a pending stop for a parked run (G4k)'
     expect((await harness.runRepo.get(RUN_ID))?.parked).not.toBeNull();
     expect(harness.workOrders.get('wo-example-1')).toMatchObject({ state: 'approved', revision: 1 });
   });
+
+  /** The harness with some store calls replaced; the stores behind them stay readable. */
+  function withStores(
+    harness: Harness,
+    runJournal: Partial<AdvanceLaneRunDependencies['runJournal']>,
+    runRepo: Partial<AdvanceLaneRunDependencies['runRepo']> = {},
+  ): Harness {
+    const { runJournal: journal, runRepo: repo } = harness;
+    return {
+      ...harness,
+      deps: {
+        ...harness.deps,
+        runJournal: {
+          append: (entry, fence) => journal.append(entry, fence),
+          listForRun: (runId) => journal.listForRun(runId),
+          listForKey: (key) => journal.listForKey(key),
+          ...runJournal,
+        },
+        runRepo: {
+          create: (record) => repo.create(record),
+          save: (next, guard) => repo.save(next, guard),
+          get: (runId) => repo.get(runId),
+          list: () => repo.list(),
+          acquireLease: (runId, request) => repo.acquireLease(runId, request),
+          renewLease: (runId, request) => repo.renewLease(runId, request),
+          releaseLease: (runId, request) => repo.releaseLease(runId, request),
+          ...runRepo,
+        },
+      },
+    };
+  }
+
+  function storeFailure(): never {
+    throw new Error('store unavailable');
+  }
+
+  it.each(['key read', 'result append', 'refresh read'] as const)(
+    'a throwing %s while the ambiguous reconcile intent is abandoned refuses the step, leaves the run parked and lets the pass complete',
+    async (failing) => {
+      const ended = attemptFixture({ state: 'ended', sessionId: 'session-example-1', completionReceipt: receipt() });
+      const harness = await makeHarness(
+        runRecord({
+          parked: { reason: 'ambiguous', qualifier: 'dispatch', parkedFrom: 'running', questionId: null },
+          parkCount: 1,
+        }),
+        [ended],
+        { wireWorkOrderRelease: true, holder: DRIVER },
+      );
+      await conduct(harness, 'parked', NOW);
+      await appendIntent(harness, dispatchKey(), 'attempt-example-1', NOW);
+      await appendResult(harness, dispatchKey(), 'completed', 'dispatch-started', NOW);
+      await appendIntent(harness, reconcileKey(), 'attempt-example-1', NOW);
+      await appendResult(harness, reconcileKey(), 'ambiguous', 'dispatch-unknown', NOW);
+      await appendStopIntent(harness, 'graceful', NOW);
+      let listCalls = 0;
+      const broken = withStores(harness, {
+        ...(failing === 'key read' ? { listForKey: async () => storeFailure() } : {}),
+        ...(failing === 'result append' ? { append: async () => storeFailure() } : {}),
+        ...(failing === 'refresh read'
+          ? {
+              // The advance's own read is the first; the refresh after the abandonment is the second.
+              listForRun: async (runId: string) => {
+                listCalls += 1;
+                return listCalls >= 2 ? storeFailure() : harness.runJournal.listForRun(runId);
+              },
+            }
+          : {}),
+      });
+
+      const result = await pass(broken);
+      expect(result.outcome).toBe('completed');
+      expect(result.runs[0]!.steps[0]).toEqual({ outcome: 'refused', reason: 'journal-refused' });
+      const after = await harness.runJournal.listForRun(RUN_ID);
+      expect(laneRunJournalState(after, RUN_ID)).toBe('parked');
+      expect(resultsOf(after, gracefulStopKey())).toHaveLength(0);
+      expect((await harness.runRepo.get(RUN_ID))?.parked).not.toBeNull();
+      expect(harness.workOrders.get('wo-example-1')).toMatchObject({ state: 'approved', revision: 1 });
+
+      // With the stores back, the next pass completes and closes each key once.
+      const repeat = await pass(harness);
+      expect(repeat.runs[0]!.steps[0]).toEqual({ outcome: 'entered', state: 'stopped' });
+      const entries = await harness.runJournal.listForRun(RUN_ID);
+      expect(resultsOf(entries, reconcileKey()).filter((entry) => entry.outcome === 'overtaken')).toHaveLength(1);
+      expect(resultsOf(entries, gracefulStopKey())).toHaveLength(1);
+    },
+  );
+
+  it('a throwing stop result append refuses the step before the work order is released', async () => {
+    const harness = await parkedStopHarness({ wireWorkOrderRelease: true });
+    await appendStopIntent(harness, 'graceful', NOW);
+    const broken = withStores(harness, {
+      append: async (entry, fence) =>
+        entry.reasonCode === STOPPED_BY_INTENT ? storeFailure() : harness.runJournal.append(entry, fence),
+    });
+
+    expect(await advance(broken)).toEqual({ outcome: 'refused', reason: 'journal-refused' });
+    expect(laneRunJournalState(await harness.runJournal.listForRun(RUN_ID), RUN_ID)).toBe('parked');
+    expect((await harness.runRepo.get(RUN_ID))?.parked).not.toBeNull();
+    expect(harness.workOrders.get('wo-example-1')).toMatchObject({ state: 'approved', revision: 1 });
+  });
+
+  it('a throwing terminal entry append refuses the step and the repeat completes without a second stop result', async () => {
+    const harness = await parkedStopHarness({ wireWorkOrderRelease: true });
+    await appendStopIntent(harness, 'graceful', NOW);
+    const broken = withStores(harness, {
+      append: async (entry, fence) =>
+        entry.kind === 'conduct' ? storeFailure() : harness.runJournal.append(entry, fence),
+    });
+
+    expect(await advance(broken)).toEqual({ outcome: 'refused', reason: 'journal-refused' });
+    expect(laneRunJournalState(await harness.runJournal.listForRun(RUN_ID), RUN_ID)).toBe('parked');
+    expect((await harness.runRepo.get(RUN_ID))?.parked).not.toBeNull();
+
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'stopped' });
+    expect(resultsOf(await harness.runJournal.listForRun(RUN_ID), gracefulStopKey())).toHaveLength(1);
+  });
+
+  it('a throwing park-clearing save refuses the step and the repeat clears the park', async () => {
+    const harness = await parkedStopHarness({ wireWorkOrderRelease: true });
+    await appendStopIntent(harness, 'graceful', NOW);
+    const broken = withStores(harness, {}, { save: async () => storeFailure() });
+
+    expect(await advance(broken)).toEqual({ outcome: 'refused', reason: 'save-refused' });
+    expect((await harness.runRepo.get(RUN_ID))?.parked).not.toBeNull();
+
+    expect(await advance(harness)).toEqual({ outcome: 'repaired', state: 'stopped' });
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+    expect(resultsOf(await harness.runJournal.listForRun(RUN_ID), gracefulStopKey())).toHaveLength(1);
+  });
 });
