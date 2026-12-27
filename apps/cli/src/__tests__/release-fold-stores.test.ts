@@ -363,7 +363,9 @@ describe('foldStoresAroundSwap with a moved attempt store', () => {
   it('switches back for a target id that is not a commit id', async () => {
     const stateDir = await switchedStateDir();
     const root = releaseRoot();
-    const targetSha = '../not-a-commit-id';
+    // The folder says it can read the store, so only the shape of the id decides.
+    const targetSha = CAPABLE.toUpperCase();
+    writeCapabilities(root, targetSha, VALID_CAPABILITIES);
     let seenDuringWork: unknown;
     const result = await foldStoresAroundSwap(stateDir, root)(async () => {
       seenDuringWork = await inspectAttemptStoreMarker(stateDir);
