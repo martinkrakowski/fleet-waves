@@ -245,6 +245,55 @@ describe('fleet-v2 seats show, next and take', () => {
     expect(await lane.ticket()).toBe(1);
   });
 
+  it('forwards the kind only for a review take', async () => {
+    const ports = fakePorts({ outcome: 'selected', seat: { id: 'review-one', model: 'provider-b/gpt-6.1' } });
+    const options = { selection: ports };
+    const review = await run(TAKE, createFleetCliRuntime({}), options);
+    expect(review.code).toBe(0);
+    expect(ports.commitSeatSelection.commitSeatSelection.mock.calls).toEqual([
+      [{ projectId: PROJECT_ID, role: 'review', workOrderId: WORK_ORDER_ID, kind: 'code-review' }],
+    ]);
+
+    const preMerge = await run(
+      ['seats', 'take', '--role', 'pre-merge', '--workOrder', WORK_ORDER_ID, '--kind', 'pre-merge'],
+      createFleetCliRuntime({}),
+      options,
+    );
+    expect(preMerge.code).toBe(0);
+    expect(ports.commitSeatSelection.commitSeatSelection.mock.calls).toEqual([
+      [{ projectId: PROJECT_ID, role: 'review', workOrderId: WORK_ORDER_ID, kind: 'code-review' }],
+      [{ projectId: PROJECT_ID, role: 'pre-merge', workOrderId: WORK_ORDER_ID }],
+    ]);
+  });
+
+  it('forwards the preview ids and a numeric round', async () => {
+    const ports = fakePorts({ outcome: 'selected', seat: { id: 'review-one', model: 'provider-b/gpt-6.1' } });
+    const result = await run(
+      [
+        ...NEXT,
+        '--kind', 'code-review',
+        '--workOrderId', WORK_ORDER_ID,
+        '--attemptId', 'att-1',
+        '--round', '3',
+      ],
+      createFleetCliRuntime({}),
+      { selection: ports },
+    );
+    expect(result.code).toBe(0);
+    expect(ports.previewSeatSelection.execute.mock.calls).toEqual([
+      [{
+        projectId: PROJECT_ID,
+        role: 'review',
+        kind: 'code-review',
+        workOrderId: WORK_ORDER_ID,
+        attemptId: 'att-1',
+        round: 3,
+      }],
+    ]);
+    expect(ports.readSeatCatalog.execute).not.toHaveBeenCalled();
+    expect(ports.commitSeatSelection.commitSeatSelection).not.toHaveBeenCalled();
+  });
+
   it('seats take asks for a pre-merge seat by role, without a kind', async () => {
     const ports = fakePorts({ outcome: 'refused', code: 'no-seat-plan', reason: 'no-plan' });
     const result = await run(
