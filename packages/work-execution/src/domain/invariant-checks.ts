@@ -1,5 +1,5 @@
 /**
- * Pure sentinel invariant checks (INV1..INV19, INV23 and INV24). One typed snapshot of probe
+ * Pure sentinel invariant checks (INV1..INV19, INV21, INV23 and INV24). One typed snapshot of probe
  * readings goes in, one typed result per check comes out, always in `INVARIANT_IDS` order.
  * No port, no I/O, no clock read (`nowIso` is passed in), no randomness, never
  * an exception. A reading that is missing, unavailable or malformed is never
@@ -36,7 +36,8 @@ export const INVARIANT_IDS = [
   "INV17",
   "INV18",
   "INV19",
-  // INV20 to INV22 are taken by checks that are planned or under review.
+  "INV21",
+  // INV20 and INV22 are taken by checks that are planned or under review.
   "INV23",
   "INV24",
 ] as const;
@@ -289,6 +290,30 @@ export interface InvariantSnapshot {
       readonly sinceIso: string;
     }[]
   >;
+  /**
+   * INV21: the writes under a state or config root the installation retired. Optional: while no probe fills
+   * it the check reads unknown, as every check without its configuration does. An unarmed probe means the
+   * marker is absent, so the roots are not watched yet and the check is unknown, never ok.
+   */
+  readonly legacyRootWrites?: InvariantProbe<
+    | { readonly armed: false; readonly reason: "marker-absent" }
+    | {
+        readonly armed: true;
+        /** When the marker was laid, a zoned ISO time. */
+        readonly markerIso: string;
+        /** How many roots the probe watched, from 1 to 32. */
+        readonly checkedRoots: number;
+        /** The writes seen under the retired roots, at most 32 records; repeated classes are combined. */
+        readonly violations: readonly {
+          /** The class of the path, never the path itself. */
+          readonly pathClass: string;
+          /** How many writes of that class were seen. */
+          readonly count: number;
+          /** When the newest write of that class happened, a zoned ISO time. */
+          readonly latestMtimeIso: string;
+        }[];
+      }
+  >;
 }
 
 export const INVARIANT_EVIDENCE_MAX_ITEMS = 8;
@@ -322,6 +347,7 @@ const PROBE_KEYS: Readonly<Record<InvariantId, string>> = {
   INV17: "defaultBranchCi",
   INV18: "gateRepeatFailures",
   INV19: "telemetryExport",
+  INV21: "legacyRootWrites",
   INV23: "scheduledJobs",
   INV24: "strandedWorkOrders",
 };
@@ -1078,6 +1104,102 @@ function inv19(p: unknown, t: Thresholds, nowMs: number): Outcome {
   };
 }
 
+const LEGACY_ROOT_CLASS_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
+const LEGACY_ARMED_KEYS: readonly string[] = ["armed", "checkedRoots", "markerIso", "violations"];
+const LEGACY_UNARMED_KEYS: readonly string[] = ["armed", "reason"];
+const LEGACY_VIOLATION_KEYS: readonly string[] = ["pathClass", "count", "latestMtimeIso"];
+const LEGACY_MAX_ROOTS = 32;
+const LEGACY_MAX_VIOLATIONS = 32;
+const LEGACY_EVIDENCE_CLASSES = 6;
+
+interface LegacyViolation {
+  readonly pathClass: string;
+  readonly count: number;
+  readonly latestMtimeIso: string;
+}
+
+/** True when the own keys are exactly the expected ones: one enumeration, no more. */
+function hasExactKeys(keys: readonly string[], expected: readonly string[]): boolean {
+  return keys.length === expected.length && expected.every((key) => keys.includes(key));
+}
+
+/** One violation record, or null when it is not exactly the three fields the reading declares. */
+function legacyViolation(raw: unknown): LegacyViolation | null {
+  if (!isRec(raw)) return null;
+  const keys = Object.keys(raw);
+  if (!hasExactKeys(keys, LEGACY_VIOLATION_KEYS)) return null;
+  const pathClass = own(raw, "pathClass");
+  const count = own(raw, "count");
+  const latestMtimeIso = own(raw, "latestMtimeIso");
+  if (typeof pathClass !== "string" || !LEGACY_ROOT_CLASS_PATTERN.test(pathClass)) return null;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 1) return null;
+  if (!isZonedIsoDateTime(latestMtimeIso)) return null;
+  return { pathClass, count, latestMtimeIso };
+}
+
+/**
+ * INV21: the writes under a state or config root the installation retired. An unarmed probe means the
+ * marker is absent, so the roots are not watched yet: that is unknown, never ok. An armed probe with no
+ * violation is ok; one violation of any class fails. A malformed reading is unknown, never ok.
+ * The evidence names the classes, the counts and the times only: never a path, never file content.
+ */
+function inv21(p: unknown): Outcome {
+  if (!isRec(p)) return MALFORMED;
+  const keys = Object.keys(p);
+  const armed = own(p, "armed");
+  if (typeof armed !== "boolean") return MALFORMED;
+  if (armed === false) {
+    if (!hasExactKeys(keys, LEGACY_UNARMED_KEYS) || own(p, "reason") !== "marker-absent") return MALFORMED;
+    return { verdict: "unknown", evidence: ["state=not-armed"] };
+  }
+  if (!hasExactKeys(keys, LEGACY_ARMED_KEYS)) return MALFORMED;
+  return inv21Armed(p);
+}
+
+/**
+ * The armed reading: the marker time, the number of watched roots and the writes seen under them. Repeated
+ * records of one class are combined: their counts add and the newest write time wins.
+ */
+function inv21Armed(p: Rec): Outcome {
+  const markerIso = own(p, "markerIso");
+  const checkedRoots = own(p, "checkedRoots");
+  const violations = own(p, "violations");
+  if (!isZonedIsoDateTime(markerIso)) return MALFORMED;
+  if (typeof checkedRoots !== "number" || !Number.isInteger(checkedRoots) || checkedRoots < 1 || checkedRoots > LEGACY_MAX_ROOTS) {
+    return MALFORMED;
+  }
+  if (!Array.isArray(violations) || violations.length > LEGACY_MAX_VIOLATIONS) return MALFORMED;
+  const byClass = new Map<string, LegacyViolation>();
+  for (const raw of violations as unknown[]) {
+    const violation = legacyViolation(raw);
+    if (violation === null) return MALFORMED;
+    const current = byClass.get(violation.pathClass);
+    if (current === undefined) {
+      byClass.set(violation.pathClass, violation);
+      continue;
+    }
+    const count = current.count + violation.count;
+    if (!Number.isSafeInteger(count)) return MALFORMED;
+    const latestMtimeIso =
+      Date.parse(violation.latestMtimeIso) > Date.parse(current.latestMtimeIso)
+        ? violation.latestMtimeIso
+        : current.latestMtimeIso;
+    byClass.set(violation.pathClass, { pathClass: violation.pathClass, count, latestMtimeIso });
+  }
+  const ordered = [...byClass.values()].sort(
+    (a, b) => Number(a.pathClass > b.pathClass) - Number(a.pathClass < b.pathClass),
+  );
+  return {
+    verdict: ordered.length > 0 ? "fail" : "ok",
+    evidence: [
+      `violations=${ordered.length}`,
+      ...ordered
+        .slice(0, LEGACY_EVIDENCE_CLASSES)
+        .map((violation) => `class=${violation.pathClass} count=${violation.count} latest=${violation.latestMtimeIso}`),
+    ],
+  };
+}
+
 const SCHEDULED_JOBS_EVIDENCE_FINDINGS = 4;
 
 /** INV23: any settled finding fails; with none, a listed host that was not read, by design or not, is unknown and never ok. */
@@ -1399,6 +1521,9 @@ export function evaluateInvariants(
             break;
           case "INV19":
             outcome = inv19(probe, t, nowMs);
+            break;
+          case "INV21":
+            outcome = inv21(probe);
             break;
           case "INV23":
             outcome = inv23(probe);

@@ -43,6 +43,12 @@ function healthy(): Record<string, unknown> {
     gateRepeatFailures: [],
     scheduledJobs: { jobs: 2, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] },
     strandedWorkOrders: [],
+    legacyRootWrites: {
+      armed: true,
+      markerIso: "2026-12-01T00:00:00.000Z",
+      checkedRoots: 2,
+      violations: [],
+    },
   };
 }
 
@@ -1974,6 +1980,254 @@ describe("INV19 run telemetry export", () => {
     { configured: true, pending: 1, lastExportAtIso: null, extra: 1 },
   ])("is unknown for the malformed probe %j", (probe) => {
     expect(inv19(probe)).toMatchObject({ verdict: "unknown", evidence: ["refusal:malformed-field"] });
+  });
+});
+
+describe("INV21 writes under a retired root", () => {
+  const MARKER = "2026-12-01T00:00:00.000Z";
+  const LATEST = "2026-12-02T11:00:00.000Z";
+  const unarmed = { armed: false, reason: "marker-absent" };
+  const armed = (violations: unknown[] = [], over: Record<string, unknown> = {}) => ({
+    armed: true,
+    markerIso: MARKER,
+    checkedRoots: 3,
+    violations,
+    ...over,
+  });
+  const violation = (pathClass: string, count = 1, latestMtimeIso = LATEST) => ({
+    pathClass,
+    count,
+    latestMtimeIso,
+  });
+  const inv21 = (probe: unknown) => run({ legacyRootWrites: probe }).find((r) => r.id === "INV21")!;
+  const refused = (code: string) => ({ verdict: "unknown", evidence: [`refusal:${code}`] });
+  const signatureFor = (probe: unknown) => {
+    const read = computeMaterialSignature(
+      { invariantId: "INV21", evidence: inv21(probe).evidence },
+      types.isProxy,
+    );
+    if (!read.ok) throw new Error(read.reason);
+    return read;
+  };
+
+  it("a clean armed probe is ok", () => {
+    const clean = inv21(armed([]));
+    expect(clean).toMatchObject({ verdict: "ok", evidence: ["violations=0"] });
+    // The clean reading is not the answer of a reading that saw a write, so a constant
+    // answer cannot pass this test.
+    expect(inv21(armed([violation("state-dir")])).verdict).not.toBe(clean.verdict);
+  });
+
+  it("any violation fails with class, count and time only", () => {
+    const r = inv21(armed([violation("state-dir", 4, LATEST)]));
+    expect(r).toMatchObject({
+      verdict: "fail",
+      evidence: ["violations=1", `class=state-dir count=4 latest=${LATEST}`],
+    });
+    // The evidence names the class, the count and the time: never a path, never file content.
+    expect(r.evidence).toHaveLength(2);
+    expect(r.evidence.join(" ")).not.toContain("/");
+    // Any violation fails, not one class only, and every class carries its own count and time.
+    const other = inv21(armed([violation("config-dir", 1, LATEST)]));
+    expect(other.verdict).toBe("fail");
+    expect(other.evidence).toEqual(["violations=1", `class=config-dir count=1 latest=${LATEST}`]);
+  });
+
+  it("the new id sits in numeric order", () => {
+    const numbers = INVARIANT_IDS.map((id) => Number(id.slice(3)));
+    expect(numbers).toEqual([...numbers].sort((a, b) => a - b));
+    expect(INVARIANT_IDS.indexOf("INV21")).toBe(INVARIANT_IDS.indexOf("INV19") + 1);
+    expect(INVARIANT_IDS.indexOf("INV21")).toBeLessThan(INVARIANT_IDS.indexOf("INV23"));
+    expect(new Set(INVARIANT_IDS).size).toBe(INVARIANT_IDS.length);
+  });
+
+  it("the signature keeps the classes and ignores counts and times", () => {
+    const first = signatureFor(armed([violation("state-dir", 1, LATEST)]));
+    expect(first.projectedTokens).toEqual(["class=state-dir"]);
+    // The count and the time are jitter: the same classes keep the same signature.
+    const jitter = signatureFor(armed([violation("state-dir", 900, "2026-12-02T11:59:59.000Z")]));
+    expect(jitter.projectedTokens).toEqual(first.projectedTokens);
+    expect(jitter.signature).toBe(first.signature);
+    // A digit in a class name is a label, not a magnitude: two classes that differ only in it differ.
+    expect(signatureFor(armed([violation("state-dir2")])).signature).not.toBe(
+      signatureFor(armed([violation("state-dir3")])).signature,
+    );
+  });
+
+  it("an unarmed probe is unknown", () => {
+    expect(inv21(unarmed)).toMatchObject({ verdict: "unknown", evidence: ["state=not-armed"] });
+    // The unarmed reading is told apart from a clean armed one, so a constant answer cannot pass.
+    expect(inv21(unarmed).evidence).not.toEqual(inv21(armed([])).evidence);
+  });
+
+  it("an absent probe is unknown", () => {
+    const absent = healthy();
+    delete absent.legacyRootWrites;
+    const results = evaluateInvariants(
+      absent as unknown as InvariantSnapshot,
+      { minFreeDiskGiB: { "/a": 10 } },
+      NOW,
+      types.isProxy,
+    );
+    expect(results.find((r) => r.id === "INV21")).toMatchObject(refused("invalid-snapshot"));
+    expect(results.filter((r) => r.id !== "INV21").every((r) => r.verdict === "ok")).toBe(true);
+  });
+
+  it("a malformed legacy root probe is unknown", () => {
+    const withViolations = (violations: unknown[]) => armed(violations);
+    // The two well formed readings are not refused, so the refusals below are about the shape.
+    expect(inv21(armed([])).verdict).toBe("ok");
+    expect(inv21(unarmed).verdict).toBe("unknown");
+    const cases: [string, unknown][] = [
+      ["null", null],
+      ["a number", 7],
+      ["a string", "armed"],
+      ["a boolean", true],
+      ["an empty record", {}],
+      ["an array", []],
+      ["an array-like record", { length: 1, 0: violation("state-dir") }],
+      ["an array-like with a lying length", { length: 1000, 0: violation("state-dir") }],
+      ["an array-like with an enormous length", { length: 2 ** 31, 0: violation("state-dir") }],
+      ["no armed flag", { markerIso: MARKER, checkedRoots: 1, violations: [] }],
+      ["a non-boolean armed flag", { armed: "yes", reason: "marker-absent" }],
+      ["an unknown reason", { armed: false, reason: "marker-lost" }],
+      ["a reason that is not a string", { armed: false, reason: 7 }],
+      ["an extra key beside the reason", { armed: false, reason: "marker-absent", extra: 1 }],
+      ["an armed reading without a marker", { armed: true, checkedRoots: 1, violations: [] }],
+      ["an armed reading without the roots", { armed: true, markerIso: MARKER, violations: [] }],
+      ["an armed reading without the violations", { armed: true, markerIso: MARKER, checkedRoots: 1 }],
+      ["an extra key on the armed reading", { armed: true, markerIso: MARKER, checkedRoots: 1, violations: [], extra: 1 }],
+      ["no root watched", { armed: true, markerIso: MARKER, checkedRoots: 0, violations: [] }],
+      ["too many roots", { armed: true, markerIso: MARKER, checkedRoots: 33, violations: [] }],
+      ["a fractional root count", { armed: true, markerIso: MARKER, checkedRoots: 1.5, violations: [] }],
+      ["a marker without a zone", { armed: true, markerIso: "2026-12-01T00:00:00", checkedRoots: 1, violations: [] }],
+      ["a marker that is not a time", { armed: true, markerIso: "yesterday", checkedRoots: 1, violations: [] }],
+      ["violations that are not a list", { armed: true, markerIso: MARKER, checkedRoots: 1, violations: 42 }],
+      ["violations that are an array-like", { armed: true, markerIso: MARKER, checkedRoots: 1, violations: { length: 1, 0: violation("state-dir") } }],
+      ["a violation that is not a record", withViolations([7])],
+      ["a violation without a class", withViolations([{ count: 1, latestMtimeIso: LATEST }])],
+      ["a violation without a count", withViolations([{ pathClass: "state-dir", latestMtimeIso: LATEST }])],
+      ["a violation without a time", withViolations([{ pathClass: "state-dir", count: 1 }])],
+      ["a violation with an extra key", withViolations([{ ...violation("state-dir"), path: "/old/root" }])],
+      ["a class that is not lower case", withViolations([violation("State-Dir")])],
+      ["an empty class", withViolations([violation("")])],
+      ["a class with a slash", withViolations([violation("state/dir")])],
+      ["a class with an underscore", withViolations([violation("state_dir")])],
+      ["a class of 33 characters", withViolations([violation("a".repeat(33))])],
+      ["a count of zero", withViolations([violation("state-dir", 0)])],
+      ["a negative count", withViolations([violation("state-dir", -1)])],
+      ["a fractional count", withViolations([violation("state-dir", 1.5)])],
+      ["a count above the safe integer range", withViolations([violation("state-dir", 1e21)])],
+      [
+        "a repeated class count above the safe integer range",
+        withViolations([violation("state-dir", Number.MAX_SAFE_INTEGER), violation("state-dir", 1)]),
+      ],
+      ["a time without a zone", withViolations([violation("state-dir", 1, "2026-12-02T11:00:00")])],
+      ["33 violations", withViolations(Array.from({ length: 33 }, (_, i) => violation(`class-${String(i).padStart(2, "0")}`)))],
+      ["a polluted probe", JSON.parse('{"armed":false,"reason":"marker-absent","__proto__":{"x":1}}')],
+      ["a probe with the prototype key", { armed: true, markerIso: MARKER, checkedRoots: 1, violations: [], prototype: 1 }],
+      ["a polluted violation", withViolations([{ ...violation("state-dir"), constructor: 1 }])],
+    ];
+    for (const [label, probe] of cases) {
+      const all = run({ legacyRootWrites: probe });
+      expect(all.find((r) => r.id === "INV21"), label).toMatchObject(refused("malformed-field"));
+      expect(all.filter((r) => r.id !== "INV21").every((r) => r.verdict === "ok"), label).toBe(true);
+    }
+  });
+
+  it("names the classes in code unit order and at most six of them", () => {
+    const classes = ["zeta", "alpha", "beta", "gamma", "delta", "epsilon", "eta", "theta"];
+    const r = inv21(armed(classes.map((pathClass) => violation(pathClass))));
+    expect(r.verdict).toBe("fail");
+    expect(r.evidence[0]).toBe("violations=8");
+    expect(r.evidence.slice(1).map((line) => line.split(" ")[0])).toEqual([
+      "class=alpha",
+      "class=beta",
+      "class=delta",
+      "class=epsilon",
+      "class=eta",
+      "class=gamma",
+    ]);
+    expect(r.evidence).toHaveLength(7);
+  });
+
+  it("accepts 32 violation classes and refuses 33", () => {
+    const many = (count: number) =>
+      Array.from({ length: count }, (_, i) => violation(`class-${String(i).padStart(2, "0")}`));
+    expect(inv21(armed(many(32))).evidence[0]).toBe("violations=32");
+    expect(inv21(armed(many(33)))).toMatchObject(refused("malformed-field"));
+  });
+
+  it("reports a repeated class once with its total count and newest write", () => {
+    const older = "2026-12-02T10:00:00.000Z";
+    const probe = armed([violation("state-dir", 2, LATEST), violation("state-dir", 3, older)]);
+
+    const r = inv21(probe);
+    expect(r).toMatchObject({
+      verdict: "fail",
+      evidence: ["violations=1", `class=state-dir count=5 latest=${LATEST}`],
+    });
+    expect(r.evidence.filter((line) => line.startsWith("class="))).toHaveLength(1);
+    expect(signatureFor(probe).projectedTokens).toEqual(["class=state-dir"]);
+  });
+
+  it("is unknown for a null or undefined snapshot", () => {
+    for (const bad of [null, undefined]) {
+      const r = evaluateInvariants(bad as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
+      expect(r.map((x) => x.verdict)).toEqual(Array(INVARIANT_IDS.length).fill("unknown"));
+      expect(r.find((x) => x.id === "INV21")).toMatchObject(refused("invalid-snapshot"));
+    }
+  });
+
+  it("refuses a hostile legacy root reading as hostile input and runs no getter and no trap", () => {
+    let getterRuns = 0;
+    let trapRuns = 0;
+    const count = () => {
+      trapRuns += 1;
+      return undefined;
+    };
+    const trap = {
+      get: count,
+      ownKeys: () => [String(count())],
+      getOwnPropertyDescriptor: count,
+      getPrototypeOf: () => count() ?? null,
+    };
+    const getterViolation = {
+      pathClass: "state-dir",
+      count: 1,
+      get latestMtimeIso(): string {
+        getterRuns += 1;
+        throw new Error("boom");
+      },
+    };
+    const holey = new Array(2);
+    holey[1] = violation("state-dir");
+    const cases: [string, unknown][] = [
+      ["a getter in a violation", armed([getterViolation])],
+      ["a proxy probe", new Proxy(armed([]), trap)],
+      ["a proxy violation", armed([new Proxy(violation("state-dir"), trap)])],
+      ["an array hole in the violations", armed(holey)],
+      ["a symbol key in a violation", armed([{ ...violation("state-dir"), [Symbol("k")]: 1 }])],
+      ["an enormous violations array", armed(new Array(2 ** 31))],
+    ];
+    for (const [label, probe] of cases) {
+      const r = run({ legacyRootWrites: probe });
+      expect(r.map((x) => x.id), label).toEqual([...INVARIANT_IDS]);
+      expect(
+        r.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:hostile-input"),
+        label,
+      ).toBe(true);
+    }
+    expect(getterRuns).toBe(0);
+    expect(trapRuns).toBe(0);
+  });
+
+  it("has a glossary entry that says when it fails", () => {
+    expect(INVARIANT_GLOSSARY.INV21).toContain("retired");
+  });
+
+  it("allows no doctor action", () => {
+    expect(INVARIANT_ALLOWED_ACTIONS.INV21).toEqual(["none"]);
   });
 });
 

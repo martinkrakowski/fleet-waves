@@ -379,7 +379,7 @@ describe('CG1: a parked run with no recorded PR number reads its PR by branch, k
     expect(harness.forgeRequests).toHaveLength(0);
   });
 
-  it('a parked run with an owner question is not decided by the merged-PR lookup', async () => {
+  it('a parked run with an owner question ends merged when its PR merged with the lane head', async () => {
     const { record, attempts } = parkedFixture();
     const parkedRecord = runRecord({
       ...record,
@@ -390,7 +390,7 @@ describe('CG1: a parked run with no recorded PR number reads its PR by branch, k
     await conduct(harness, 'parked', NOW);
     harness.setForgeAnswer(mergedPullRequest());
     const result = await advance(harness);
-    expect(result).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect(result).toMatchObject({ outcome: 'entered', state: 'merged' });
   });
 
   it('a recorded prNumber reads the PR by number and an open PR keeps the run parked', async () => {
@@ -493,7 +493,7 @@ describe('CX2: a parked run whose PR merged with the lane head goes to merged, f
     expect(laneRunJournalState(await harness.runJournal.listForRun(RUN_ID), RUN_ID)).not.toBe('merged');
   });
 
-  it('a one-way-door park with an owner question stays parked even when the PR merged', async () => {
+  it('a one-way-door park with an owner question enters merged when the PR merged', async () => {
     const record = runRecord({
       prNumber: 9,
       parked: { reason: 'one-way-door', qualifier: null, parkedFrom: 'fixing', questionId: 'question-example-1' },
@@ -503,7 +503,7 @@ describe('CX2: a parked run whose PR merged with the lane head goes to merged, f
     await conduct(harness, 'parked', NOW);
     harness.setForgeAnswer(mergedPullRequest());
     const result = await advance(harness);
-    expect(result).toEqual({ outcome: 'waiting', reason: 'parked' });
+    expect(result).toMatchObject({ outcome: 'entered', state: 'merged' });
   });
 });
 
