@@ -550,9 +550,14 @@ describe("hostile input at the page boundary", () => {
   });
 
   it("refuses reserved keys as malformed in answers and as null in the stored draft", async () => {
+    expect(await decodeAnswer("state", JSON.stringify(STATE_ABSENT))).toEqual({
+      ok: true,
+      value: STATE_ABSENT,
+    });
+    expect(loadSetupDraft(readOnlyStorage(JSON.stringify(DRAFT)))).toEqual(DRAFT);
     for (const key of ["__proto__", "constructor", "prototype"]) {
-      const answer = `{"exists":false,"hash":"absent","valid":false,"${key}":{}}`;
-      const stored = `{"version":1,"baseHash":"absent","withheld":[],"updatedAtIso":"${NOW}","candidate":{"hosts":{"box":{"${key}":{}}}}}`;
+      const answer = `{"exists":false,"schemaVersion":null,"profile":null,"hash":"absent","valid":false,"${key}":{}}`;
+      const stored = `{"version":1,"baseHash":"absent","withheld":[],"updatedAtIso":"${NOW}","candidate":{"schemaVersion":2,"hosts":{"box":{"${key}":{}}}}}`;
       expect(await decodeAnswer("state", answer), key).toEqual({ ok: false, reason: "malformed" });
       expect(loadSetupDraft(readOnlyStorage(stored)), key).toBeNull();
     }

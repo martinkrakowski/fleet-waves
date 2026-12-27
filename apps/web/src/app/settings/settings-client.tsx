@@ -12,8 +12,9 @@
  * confirmation.
  */
 import { createElement, useEffect, useState } from "react";
-import type { ReactNode } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { Banner, Button, Stepper } from "@fleet/ui";
+import type { StepItem } from "@fleet/ui";
 
 import {
   callSetupOperation,
@@ -70,6 +71,7 @@ type LoadState =
     };
 
 type Loaded = Extract<LoadState, { readonly phase: "ready" }>;
+type Unready = Exclude<LoadState, Loaded>;
 
 function refusalPhase(reason: SetupFailureReason): "session" | "error" {
   return SESSION_REASONS.has(reason) ? "session" : "error";
@@ -112,6 +114,77 @@ async function readViolations(draft: SetupDraft): Promise<readonly string[]> {
   return result.ok ? result.value.errors : [failureText(result.reason)];
 }
 
+function withLoadedDraft(next: LoadState, draft: SetupDraft): SetupDraft {
+  if (next.phase !== "ready") {
+    return draft;
+  }
+  return {
+    ...draft,
+    candidate: withDetectedTools(draft.candidate, next.detection),
+  };
+}
+
+type LoadSetters = {
+  readonly setLoad: (next: LoadState) => void;
+  readonly setDraft: (next: SetupDraft) => void;
+  readonly setDraftNotKept: (value: boolean) => void;
+};
+
+function commitLoaded(next: LoadState, updated: SetupDraft, setters: LoadSetters): void {
+  setters.setLoad(next);
+  if (next.phase !== "ready") {
+    return;
+  }
+  setters.setDraft(updated);
+  setters.setDraftNotKept(!saveSetupDraft(updated));
+}
+
+/** Start the mount reads and stop applying their answer after unmount. */
+function startSetupLoad(
+  draft: SetupDraft,
+  apply: (next: LoadState, updated: SetupDraft) => void,
+): () => void {
+  let live = true;
+  void readSetup().then((next) => {
+    if (live) {
+      apply(next, withLoadedDraft(next, draft));
+    }
+  });
+  return () => {
+    live = false;
+  };
+}
+
+type SetupLoad = {
+  readonly draft: SetupDraft;
+  readonly changeDraft: (next: SetupDraft) => void;
+  readonly load: LoadState;
+  readonly draftNotKept: boolean;
+};
+
+function useSetupLoad(): SetupLoad {
+  const [draft, setDraft] = useState(() =>
+    firstRunDraft(loadSetupDraft(), new Date().toISOString()),
+  );
+  const [load, setLoad] = useState<LoadState>({ phase: "loading" });
+  const [draftNotKept, setDraftNotKept] = useState(false);
+
+  useEffect(
+    () =>
+      startSetupLoad(draft, (next, updated) =>
+        commitLoaded(next, updated, { setLoad, setDraft, setDraftNotKept }),
+      ),
+    [],
+  );
+
+  const changeDraft = (next: SetupDraft) => {
+    setDraft(next);
+    setDraftNotKept(!saveSetupDraft(next));
+  };
+
+  return { draft, changeDraft, load, draftNotKept };
+}
+
 type SeatControls = {
   readonly recommendation: SetupRecommendation | null;
   readonly recommendError: string | null;
@@ -119,6 +192,73 @@ type SeatControls = {
   readonly recommending: boolean;
   readonly violations: readonly string[];
 };
+
+type RecommendSetters = {
+  readonly setRecommendation: (value: SetupRecommendation | null) => void;
+  readonly setRecommendError: (value: string | null) => void;
+  readonly setRecommending: (value: boolean) => void;
+};
+
+function requestSeats(
+  load: LoadState,
+  draft: SetupDraft,
+  recommending: boolean,
+  setters: RecommendSetters,
+): void {
+  if (load.phase !== "ready" || recommending) {
+    return;
+  }
+  setters.setRecommending(true);
+  setters.setRecommendError(null);
+  void requestRecommendation(load.detection, draft.candidate).then((answer) => {
+    setters.setRecommendation(answer.recommendation);
+    setters.setRecommendError(answer.error);
+    setters.setRecommending(false);
+  });
+}
+
+/** Read the validation violations when the seats step opens. */
+function watchViolations(
+  current: SettingsStepId,
+  load: LoadState,
+  draft: SetupDraft,
+  apply: (found: readonly string[]) => void,
+): (() => void) | undefined {
+  if (current !== "seats" || load.phase !== "ready") {
+    return undefined;
+  }
+  let live = true;
+  void readViolations(draft).then((found) => {
+    if (live) {
+      apply(found);
+    }
+  });
+  return () => {
+    live = false;
+  };
+}
+
+function useSeats(draft: SetupDraft, load: LoadState, current: SettingsStepId): SeatControls {
+  const [recommendation, setRecommendation] = useState<SetupRecommendation | null>(null);
+  const [recommendError, setRecommendError] = useState<string | null>(null);
+  const [recommending, setRecommending] = useState(false);
+  const [violations, setViolations] = useState<readonly string[]>([]);
+
+  useEffect(
+    () => watchViolations(current, load, draft, setViolations),
+    [current, load.phase],
+  );
+
+  const onRecommend = () => {
+    requestSeats(load, draft, recommending, {
+      setRecommendation,
+      setRecommendError,
+      setRecommending,
+    });
+  };
+
+  return { recommendation, recommendError, onRecommend, recommending, violations };
+}
 
 function stepContent(
   id: SettingsStepId,
@@ -151,181 +291,157 @@ function stepContent(
   }
 }
 
-export function SettingsClient() {
-  const [draft, setDraft] = useState(() =>
-    firstRunDraft(loadSetupDraft(), new Date().toISOString()),
-  );
-  const [load, setLoad] = useState<LoadState>({ phase: "loading" });
-  const [activeId, setActiveId] = useState<SettingsStepId | null>(null);
-  const [draftNotKept, setDraftNotKept] = useState(false);
-  const [recommendation, setRecommendation] = useState<SetupRecommendation | null>(null);
-  const [recommendError, setRecommendError] = useState<string | null>(null);
-  const [recommending, setRecommending] = useState(false);
-  const [violations, setViolations] = useState<readonly string[]>([]);
+type StepView = {
+  readonly steps: readonly SettingsStepId[];
+  readonly index: number;
+  readonly current: SettingsStepId;
+  readonly items: StepItem[];
+  readonly activeLabel: ReactNode;
+};
 
-  useEffect(() => {
-    let live = true;
-    void readSetup().then((next) => {
-      if (!live) {
-        return;
-      }
-      setLoad(next);
-      if (next.phase !== "ready") {
-        return;
-      }
-      const updated: SetupDraft = {
-        ...draft,
-        candidate: withDetectedTools(draft.candidate, next.detection),
-      };
-      setDraft(updated);
-      if (!saveSetupDraft(updated)) {
-        setDraftNotKept(true);
-      }
-    });
-    return () => {
-      live = false;
-    };
-  }, []);
-
-  const steps = visibleSteps(draft.candidate);
+function resolveStep(candidate: SettingsCandidate, activeId: SettingsStepId | null): StepView {
+  const steps = visibleSteps(candidate);
   const requested = activeId === null ? -1 : steps.indexOf(activeId);
   const index = requested < 0 ? 0 : requested;
   const current = steps[index] ?? "profile-hosts";
   const items = stepItems(steps, current);
   const activeLabel = items[index]?.label ?? current;
+  return { steps, index, current, items, activeLabel };
+}
 
-  useEffect(() => {
-    if (current !== "seats" || load.phase !== "ready") {
-      return;
-    }
-    let live = true;
-    void readViolations(draft).then((found) => {
-      if (live) {
-        setViolations(found);
-      }
-    });
-    return () => {
-      live = false;
-    };
-  }, [current, load.phase]);
-
-  const changeDraft = (next: SetupDraft) => {
-    setDraft(next);
-    setDraftNotKept(!saveSetupDraft(next));
-  };
-
-  const onRecommend = () => {
-    if (load.phase !== "ready" || recommending) {
-      return;
-    }
-    setRecommending(true);
-    setRecommendError(null);
-    void requestRecommendation(load.detection, draft.candidate).then((answer) => {
-      setRecommendation(answer.recommendation);
-      setRecommendError(answer.error);
-      setRecommending(false);
-    });
-  };
-
-  const move = (delta: number) => {
-    const target = steps[index + delta];
-    if (target !== undefined) {
-      setActiveId(target);
-    }
-  };
-
-  const head = createElement(
+function renderHead(): ReactElement {
+  return createElement(
     "header",
     { className: styles.header },
     createElement("h1", { className: styles.title }, "Settings"),
   );
+}
 
+function renderShell(content: ReactNode): ReactElement {
+  return createElement("main", { className: styles.page }, renderHead(), content);
+}
+
+function renderUnready(load: Unready): ReactElement {
   if (load.phase === "loading") {
-    return createElement(
-      "main",
-      { className: styles.page },
-      head,
+    return renderShell(
       createElement("p", { className: styles.muted }, "Reading the setup state…"),
     );
   }
   if (load.phase === "session") {
-    return createElement(
-      "main",
-      { className: styles.page },
-      head,
+    return renderShell(
       createElement(Banner, { tone: "warn", title: "Setup session" }, sessionBanner(load.reason)),
     );
   }
-  if (load.phase === "error" || load.phase !== "ready") {
-    return createElement(
-      "main",
-      { className: styles.page },
-      head,
-      createElement(
-        Banner,
-        { tone: "danger", title: "Setup state could not be read" },
-        failureText(load.reason),
-      ),
-    );
-  }
-  if (load.state.exists) {
-    return createElement(
-      "main",
-      { className: styles.page },
-      head,
-      createElement(
-        Banner,
-        { tone: "warn", title: "This page handles first-run setup only" },
-        createElement(
-          "p",
-          null,
-          "An installation file exists already, so this page offers no editor.",
-        ),
-      ),
-    );
-  }
+  return renderShell(
+    createElement(
+      Banner,
+      { tone: "danger", title: "Setup state could not be read" },
+      failureText(load.reason),
+    ),
+  );
+}
 
+function renderExisting(state: SetupState): ReactElement | null {
+  if (!state.exists) {
+    return null;
+  }
+  return renderShell(
+    createElement(
+      Banner,
+      { tone: "warn", title: "This page handles first-run setup only" },
+      createElement(
+        "p",
+        null,
+        "An installation file exists already, so this page offers no editor.",
+      ),
+    ),
+  );
+}
+
+function renderNotKept(show: boolean): ReactNode {
+  if (!show) {
+    return null;
+  }
+  return createElement(
+    Banner,
+    { tone: "danger", title: "This change is not kept in this tab" },
+    createElement("p", null, "The browser could not store this draft; the earlier stored value stays."),
+  );
+}
+
+type EditorProps = {
+  readonly load: Loaded;
+  readonly draft: SetupDraft;
+  readonly draftNotKept: boolean;
+  readonly view: StepView;
+  readonly seats: SeatControls;
+  readonly onChange: (next: SetupDraft) => void;
+  readonly onMove: (delta: number) => void;
+};
+
+function renderEditor(props: EditorProps): ReactElement {
+  const { load, draft, draftNotKept, view, seats, onChange, onMove } = props;
   return createElement(
     "main",
     { className: styles.page },
-    head,
+    renderHead(),
     createElement(
       Banner,
       { tone: "warn", title: "Unsaved values are client state in this browser, not a record" },
       createElement("p", null, "Each change stays in this browser tab until the installation file is written."),
     ),
-    draftNotKept &&
-      createElement(
-        Banner,
-        { tone: "danger", title: "This change is not kept in this tab" },
-        createElement("p", null, "The browser could not store this draft; the earlier stored value stays."),
-      ),
-    createElement(Stepper, { steps: items, className: styles.stepper }),
+    renderNotKept(draftNotKept),
+    createElement(Stepper, { steps: view.items, className: styles.stepper }),
     createElement(
       "div",
       { className: styles.body },
-      stepContent(current, activeLabel, load, draft, changeDraft, {
-        recommendation,
-        recommendError,
-        onRecommend,
-        recommending,
-        violations,
-      }),
+      stepContent(view.current, view.activeLabel, load, draft, onChange, seats),
     ),
     createElement(
       "div",
       { className: styles.controls },
       createElement(Button, {
-        onClick: () => move(-1),
-        disabled: index === 0,
+        onClick: () => onMove(-1),
+        disabled: view.index === 0,
         children: "Back",
       }),
       createElement(Button, {
-        onClick: () => move(1),
-        disabled: index === steps.length - 1,
+        onClick: () => onMove(1),
+        disabled: view.index === view.steps.length - 1,
         children: "Next",
       }),
-      createElement("span", { className: styles.note }, `${index + 1} of ${steps.length}`),
+      createElement("span", { className: styles.note }, `${view.index + 1} of ${view.steps.length}`),
     ),
   );
+}
+
+export function SettingsClient() {
+  const { draft, changeDraft, load, draftNotKept } = useSetupLoad();
+  const [activeId, setActiveId] = useState<SettingsStepId | null>(null);
+  const view = resolveStep(draft.candidate, activeId);
+  const seats = useSeats(draft, load, view.current);
+
+  const move = (delta: number) => {
+    const target = view.steps[view.index + delta];
+    if (target !== undefined) {
+      setActiveId(target);
+    }
+  };
+
+  if (load.phase !== "ready") {
+    return renderUnready(load);
+  }
+  const existing = renderExisting(load.state);
+  if (existing !== null) {
+    return existing;
+  }
+  return renderEditor({
+    load,
+    draft,
+    draftNotKept,
+    view,
+    seats,
+    onChange: changeDraft,
+    onMove: move,
+  });
 }
