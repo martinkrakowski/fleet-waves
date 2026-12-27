@@ -281,9 +281,7 @@ describe("frame decoding", () => {
         tailData({ source: { attemptId: "a".repeat(129), kind: "runner" } }),
       ),
     ).toEqual(MALFORMED);
-    expect(
-      parseTailFrame("tail", tailData({ source: { attemptId: 1, kind: "runner" } })),
-    ).toEqual(MALFORMED);
+    expect(parseTailFrame("tail", tailData({ source: { attemptId: 1, kind: "runner" } }))).toEqual(MALFORMED);
   });
 
   it("accepts text longer than the codec ceiling when the frame allows it", () => {
@@ -360,7 +358,19 @@ describe("the row buffer", () => {
     expect(buffer.rows).toEqual([entry(5), gap]);
     expect(append(buffer, gap)).toBe(buffer);
     expect(append(buffer, entry(2))).toBe(buffer);
-    expect(append(buffer, entry(3)).rows).toHaveLength(3);
+    // Each time the entries reach the position again, the same gap adds nothing.
+    for (let reopen = 0; reopen < 2; reopen += 1) {
+      for (const seq of [3, 4, 5]) {
+        buffer = append(buffer, entry(seq));
+      }
+      expect(append(buffer, gap)).toBe(buffer);
+    }
+    expect(buffer.rows).toEqual([entry(5), gap, entry(3), entry(4), entry(5)]);
+    // Another gap is shown: one with more entries missing, then one further on.
+    buffer = append(append(buffer, entry(6)), gapRow("conductor", 2, 4));
+    expect(buffer.rows).toHaveLength(7);
+    buffer = append(append(buffer, entry(7)), gapRow("conductor", 4, 3));
+    expect(buffer.rows).toHaveLength(9);
   });
 
   it("ignores frames of a target the page does not follow", () => {
@@ -389,9 +399,7 @@ describe("the row buffer", () => {
     expect(buffer.rows).toHaveLength(2000);
     // The oldest rows are gone and one gap row stands for them.
     expect(buffer.rows[0]).toEqual({ type: "dropped" });
-    expect(
-      buffer.rows.filter((row) => row.type === "dropped"),
-    ).toHaveLength(1);
+    expect(buffer.rows.filter((row) => row.type === "dropped")).toHaveLength(1);
     // The newest row is still there.
     expect(buffer.rows[buffer.rows.length - 1]).toEqual({
       ...expectEvent(eventRow(2000)),
@@ -575,11 +583,7 @@ describe("the stream state", () => {
   });
 
   it("stays not configured whatever the connection reports", () => {
-    const off = reduceConsoleState(
-      initialConsoleState,
-      { type: "configure", configured: false },
-      targets,
-    );
+    const off = reduceConsoleState(initialConsoleState, { type: "configure", configured: false }, targets);
     for (const type of ["connect", "open", "stream-dropped", "reopened"] as const) {
       expect(reduceConsoleState(off, { type }, targets), type).toEqual(off);
     }
@@ -625,9 +629,7 @@ describe("the stream state", () => {
         expect(reduceConsoleState(state, action, targets).phase, action.type).toBe(last);
       }
       expect(reduceConsoleState(state, { type: "connect" }, targets).phase).toBe("connecting");
-      expect(
-        reduceConsoleState(state, { type: "configure", configured: true }, targets).phase,
-      ).toBe("idle");
+      expect(reduceConsoleState(state, { type: "configure", configured: true }, targets).phase).toBe("idle");
     }
   });
 
@@ -711,11 +713,7 @@ describe("the stream state", () => {
     let state = opened(targets);
     state = reduceConsoleState(state, control("unavailable", "attempt-1", "open-failed"), targets);
     expect(state.phase).toBe("open");
-    state = reduceConsoleState(
-      { ...state, newLines: 4, following: false },
-      { type: "reopened" },
-      targets,
-    );
+    state = reduceConsoleState({ ...state, newLines: 4, following: false }, { type: "reopened" }, targets);
     expect(state.phase).toBe("connecting");
     expect(state.newLines).toBe(4);
     // The unavailable target counts as running again.

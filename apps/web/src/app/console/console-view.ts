@@ -344,8 +344,8 @@ export interface TailBuffer {
   readonly textBytes: number;
   /** The sequence number of the last row taken, per attempt id and source. */
   readonly lastSeq: Readonly<Record<string, number>>;
-  /** The sequence number of the last gap taken, per attempt id and source. */
-  readonly lastGap: Readonly<Record<string, number>>;
+  /** The last gap taken, as `gapKey` names it, per attempt id and source. */
+  readonly lastGap: Readonly<Record<string, string>>;
 }
 
 export const emptyTailBuffer: TailBuffer = { rows: [], textBytes: 0, lastSeq: {}, lastGap: {} };
@@ -418,12 +418,17 @@ export function appendTailEvent(
   if (row.type !== "tail") {
     return { ...buffer, ...taken };
   }
-  const seq = { [seqKey(row.attemptId, row.source)]: row.seq };
+  const key = seqKey(row.attemptId, row.source);
   return {
     ...taken,
-    lastSeq: { ...buffer.lastSeq, ...seq },
-    lastGap: row.kind === "gap" ? { ...buffer.lastGap, ...seq } : buffer.lastGap,
+    lastSeq: { ...buffer.lastSeq, [key]: row.seq },
+    lastGap: row.kind === "gap" ? { ...buffer.lastGap, [key]: gapKey(row) } : buffer.lastGap,
   };
+}
+
+/** Names one gap of a source: where it stands and how much is missing. */
+function gapKey(gap: TailEventFrame): string {
+  return `${gap.seq}:${gap.summary["missing"]}`;
 }
 
 /**
@@ -431,18 +436,17 @@ export function appendTailEvent(
  * lost there although its sequence number is not a new one. The runner's gap
  * carries the position itself. The conductor's carries the length of a journal
  * that ends before the position, and counts the entries missing up to it.
+ * The gap taken last is not taken again when a reopened stream repeats it.
  */
 function isGapAtPosition(buffer: TailBuffer, frame: TailEventFrame, position: number): boolean {
-  if (frame.kind !== "gap") {
+  if (
+    frame.kind !== "gap" ||
+    buffer.lastGap[seqKey(frame.attemptId, frame.source)] === gapKey(frame)
+  ) {
     return false;
   }
-  if (frame.source === "conductor") {
-    return frame.seq + Number(frame.summary["missing"]) === position;
-  }
-  return (
-    frame.seq === position &&
-    buffer.lastGap[seqKey(frame.attemptId, frame.source)] !== frame.seq
-  );
+  const missing = frame.source === "conductor" ? Number(frame.summary["missing"]) : 0;
+  return frame.seq + missing === position;
 }
 
 /**
@@ -570,6 +574,10 @@ export const initialConsoleState: ConsoleState = {
 
 export type ConsoleAction =
   | { readonly type: "configure"; readonly configured: boolean }
+  /**
+   * Opens a new stream for new targets, so it starts from the initial state even
+   * after `ended`; `reopened` is the one that keeps a finished phase.
+   */
   | { readonly type: "connect" }
   | { readonly type: "open" }
   | { readonly type: "stream-dropped" }
