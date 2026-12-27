@@ -16,6 +16,7 @@ import {
   isNamedAfter,
   isTestFile,
   REQUIRED_TEST_TITLES_MAX,
+  TEST_FILE_PATTERNS,
   TEST_TITLE_MAX_CHARS,
   UNIT_ID_MAX_CHARS,
 } from '../../domain/brief-test-references.js';
@@ -93,7 +94,6 @@ const LOG_OUTPUT = createCodec(
 const MAX_LISTING_BYTES = 16 * 1024 * 1024;
 const MAX_LINE_CHARS = 4096;
 const MODULE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
-const TEST_PATHSPECS = ['*.test.ts', '*.test.tsx', '*.spec.ts', '*.spec.tsx'] as const;
 const QUOTES = ["'", '"', '`'] as const;
 
 const LINE_OUTPUT = createCodec(
@@ -384,7 +384,7 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
     const patterns = titles.flatMap((title) => quotedForms(title).flatMap((form) => ['-e', form]));
     const run = await this.runGit(
       request.repositoryPath,
-      ['grep', '-h', '-o', '-I', '--no-color', '-F', ...patterns, request.commit, '--', ...TEST_PATHSPECS],
+      ['grep', '-h', '-o', '-I', '--no-color', '-F', ...patterns, request.commit, '--', ...TEST_FILE_PATTERNS],
       MAX_LISTING_BYTES,
     );
     // `grep` exits 1 when nothing matched.

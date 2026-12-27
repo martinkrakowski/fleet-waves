@@ -80,6 +80,7 @@ describe('brief test references', () => {
     expect(unitIdOf('# QA-3-b: read from a pinned commit\n# ZZ-9: a later heading\n')).toBe('QA-3-b');
     expect(unitIdOf('# E5: short id\r\nmore text')).toBe('E5');
     expect(unitIdOf('# H7: short id')).toBe('H7');
+    expect(unitIdOf('# Ab3: a lower-case letter before the first digit')).toBe('Ab3');
     expect(unitIdOf('# ABC: no digit')).toBeNull();
     expect(unitIdOf('# qa-3: lowercase start')).toBeNull();
     expect(unitIdOf('# QA-3 without a colon')).toBeNull();
@@ -120,5 +121,23 @@ describe('brief test references', () => {
     ].join('\n');
     expect(requiredTestTitlesOf(brief)).toEqual(['constructor', 'prototype', '__proto__']);
     expect(unitIdOf(brief)).toBe('QA-3');
+  });
+
+  it('closes a code fence only with a marker of its own kind and length', () => {
+    const inFence = (open: string, inner: string, close: string): string =>
+      [
+        '# QA-3: fact', '', open, inner, '## Required Test Titles', '- `fenced title`', close, '',
+        '## Required Test Titles', '', '- `first title`', open, inner, '- `inside fence title`', close,
+        '- `last title`', '',
+      ].join('\n');
+    const fences = [['```', '~~~', '```'], ['~~~', '```', '~~~'], ['````md', '```', '````'], ['```', '```ts', '`````']];
+    for (const [open, inner, close] of fences) {
+      expect(requiredTestTitlesOf(inFence(open!, inner!, close!))).toEqual(['first title', 'last title']);
+    }
+  });
+
+  it('reads a line that opens and ends a code span as text, not as a fence', () => {
+    const brief = '# QA-3: fact\n\n```inline```\n\n## Required Test Titles\n\n- `first title`\n';
+    expect(requiredTestTitlesOf(brief)).toEqual(['first title']);
   });
 });

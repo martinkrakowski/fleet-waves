@@ -12,6 +12,7 @@ import {
   REQUIRED_TEST_TITLES_MAX,
   TEST_TITLE_MAX_CHARS,
   changedModulesOf,
+  isTestFile,
 } from '../../../domain/brief-test-references.js';
 import { PinnedCommitReadAdapter } from '../PinnedCommitReadAdapter.adapter.js';
 
@@ -22,6 +23,24 @@ const executor: CommandExecutorPort = {
     return { exitCode: run.status, signal: run.signal, stdout: run.stdout, stderr: run.stderr };
   },
 };
+
+/** One title stands in each file; a file is searched exactly when the domain calls it a test. */
+const TITLE_PATHS = [
+  '__tests__/helper.ts',
+  'packages/w/__tests__/cases.ts',
+  'packages/w/__tests__/deep/view.tsx',
+  'packages/w/__tests__/data.json',
+  'packages/w/my__tests__/cases.ts',
+  'packages/w/__tests__.ts',
+  'packages/w/src/one.test.ts',
+  'packages/w/src/two.test.tsx',
+  'packages/w/src/three.spec.ts',
+  'packages/w/src/four.spec.tsx',
+  'packages/w/src/five.test.js',
+  'packages/w/src/sixtest.ts',
+  'packages/w/src/näme "quoted" file.test.ts',
+  'packages/w/src/plain.ts',
+];
 
 let repo = '';
 let commit = '';
@@ -56,12 +75,16 @@ beforeAll(() => {
       "it('alpha behaviour holds', () => {});",
       'it("beta behaviour holds", () => {});',
       'it(`__proto__`, () => {});',
+      "it('größe → [a-z]+ (50%) $x', () => {});",
       "it('alpha \\'escaped\\' behaviour holds', () => {});",
       '',
     ].join('\n'),
   );
   write('packages/z/src/other.spec.tsx', "it('gamma behaviour holds', () => {});\n");
   write('packages/z/src/title-product.test.ts.bak', "'title in a backup file'\n");
+  for (const [index, path] of TITLE_PATHS.entries()) {
+    write(path, `it('placed title ${String(index)}.', () => {});\n`);
+  }
   git('init', '-q');
   git('add', '-A');
   git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'base');
@@ -189,6 +212,19 @@ describe('PinnedCommitReadAdapter.findTestTitles and mergedUnitOrder', () => {
       .toEqual(found);
     expect(await adapter().findTestTitles({ repositoryPath: repo, commit, titles: [] }))
       .toEqual({ status: 'read', titles: [] });
+  });
+
+  it('searches exactly the files that the domain calls tests', async () => {
+    const titleOf = (path: string): string => `placed title ${String(TITLE_PATHS.indexOf(path))}.`;
+    const found = await adapter().findTestTitles({ repositoryPath: repo, commit, titles: TITLE_PATHS.map(titleOf) });
+    expect(found).toEqual({ status: 'read', titles: TITLE_PATHS.filter(isTestFile).map(titleOf) });
+    expect(TITLE_PATHS.filter(isTestFile)).toHaveLength(8);
+  });
+
+  it('finds a title with letters outside ASCII and pattern characters as plain text', async () => {
+    const titles = ['größe → [a-z]+ (50%) $x', 'größe → [a-z]+ (50%) $y'];
+    expect(await adapter().findTestTitles({ repositoryPath: repo, commit, titles }))
+      .toEqual({ status: 'read', titles: [titles[0]] });
   });
 
   it('does not find a title that stands only in a product file', async () => {

@@ -25,8 +25,13 @@ export const TEST_TITLE_MAX_CHARS = 300;
 export const UNIT_ID_MAX_CHARS = 128;
 
 const SOURCE_FILE = /^(?:.*\/)?([A-Za-z0-9_][A-Za-z0-9_.-]*)\.(?:ts|tsx)$/;
-/** TypeScript only: named `.test.` or `.spec.`, or anywhere under `__tests__/`. */
-const TEST_FILE = /(?:\.(?:test|spec)|(?:^|\/)__tests__\/.*)\.tsx?$/;
+/** TypeScript only: named `.test.` or `.spec.`, or anywhere under `__tests__/`. In each, `*` stands for any text, `/` included. */
+export const TEST_FILE_PATTERNS: readonly string[] = ['*.test', '*.spec', '__tests__/*', '*/__tests__/*']
+  .flatMap((pattern) => [`${pattern}.ts`, `${pattern}.tsx`]);
+const TEST_FILE = new RegExp(
+  `^(?:${TEST_FILE_PATTERNS.map((pattern) => pattern.replaceAll('.', String.raw`\.`).replaceAll('*', '.*')).join('|')})$`,
+  's',
+);
 
 export function isTestFile(path: string): boolean {
   return TEST_FILE.test(path);
@@ -93,7 +98,7 @@ export function unlistedTestWarnings(
 const REQUIRED_TITLES_HEADING = /^## Required Test Titles\s*$/;
 const ANY_HEADING = /^#{1,6}\s/;
 const LIST_ITEM = /^\s*[-*+]\s+(.*)$/;
-const CODE_FENCE = /^\s*(?:`{3,}|~{3,})/;
+const CODE_FENCE = /^\s*(`{3,}|~{3,})(.*)$/;
 const UNIT_ID = /^[A-Z][A-Za-z0-9-]*[0-9][A-Za-z0-9-]*$/;
 
 function hasControlCharacter(value: string): boolean {
@@ -111,32 +116,35 @@ function boundedLinesOf(brief: unknown): readonly string[] | null {
   return brief.split(/\r?\n/);
 }
 
-/** Indices of the lines matching `pattern` outside code fences. */
-function headingsOutsideFences(lines: readonly string[], pattern: RegExp): readonly number[] {
-  let inFence = false;
-  const found: number[] = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    if (CODE_FENCE.test(line)) {
-      inFence = !inFence;
-    } else if (!inFence && pattern.test(line)) {
-      found.push(i);
+/** The marker that opens a fence on this line; a backtick fence has no backtick after its marker. */
+function openedFence(line: string): string | null {
+  const [, marker = '', rest = ''] = CODE_FENCE.exec(line) ?? [];
+  return marker === '' || (marker.startsWith('`') && rest.includes('`')) ? null : marker;
+}
+
+/** Whether the line ends the open fence: the same kind of marker, at least as long, and nothing after it. */
+function closesFence(line: string, open: string): boolean {
+  const [, marker = '', rest = ''] = CODE_FENCE.exec(line) ?? [];
+  return marker.startsWith(open) && rest.trim() === '';
+}
+
+/** The lines with every fenced one, markers included, emptied. */
+function withoutFencedLines(lines: readonly string[]): readonly string[] {
+  let open: string | null = null;
+  return lines.map((line) => {
+    if (open !== null) {
+      if (closesFence(line, open)) open = null;
+      return '';
     }
-  }
-  return found;
+    open = openedFence(line);
+    return open === null ? line : '';
+  });
 }
 
 /** The backticked titles of one section's list items; null when any title is malformed or too many. */
 function titlesInSection(lines: readonly string[], start: number): readonly string[] | null {
   const titles: string[] = [];
-  let inFence = false;
-  for (let i = start + 1; i < lines.length; i += 1) {
-    const line = lines[i]!;
-    if (CODE_FENCE.test(line)) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence) continue;
+  for (const line of lines.slice(start + 1)) {
     if (ANY_HEADING.test(line)) break;
     const item = LIST_ITEM.exec(line)?.[1];
     if (item === undefined) continue;
@@ -156,10 +164,12 @@ function titlesInSection(lines: readonly string[], start: number): readonly stri
  * missing or stands more than once; null when the brief is not bounded text or a title is malformed or too many. Pure.
  */
 export function requiredTestTitlesOf(brief: unknown): readonly string[] | null {
-  const lines = boundedLinesOf(brief);
-  if (lines === null) return null;
-  const sections = headingsOutsideFences(lines, REQUIRED_TITLES_HEADING);
-  return sections.length === 1 ? titlesInSection(lines, sections[0]!) : [];
+  const bounded = boundedLinesOf(brief);
+  if (bounded === null) return null;
+  const lines = withoutFencedLines(bounded);
+  const isHeading = (line: string): boolean => REQUIRED_TITLES_HEADING.test(line);
+  const start = lines.findIndex(isHeading);
+  return start >= 0 && start === lines.findLastIndex(isHeading) ? titlesInSection(lines, start) : [];
 }
 
 /** The unit id after `# ` up to the colon of the first line; null when malformed or not bounded text. Pure. */
