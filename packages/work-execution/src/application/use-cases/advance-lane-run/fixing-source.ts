@@ -1,5 +1,6 @@
 /** Why a run is fixing: pure reads of its journal entries. */
 
+import { ACCEPTANCE_REFUSAL_DETAILS } from '../../../domain/park-causes.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import { parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 
@@ -90,7 +91,7 @@ function fixingSourceOfEntry(
   if (
     parsed.step === 'accept' &&
     entry.reasonCode === 'acceptance-rejected' &&
-    (entry.detail === 'review-findings' || entry.detail === null)
+    (entry.detail === 'review-findings' || entry.detail === null || ACCEPTANCE_REFUSAL_DETAILS.includes(entry.detail))
   ) {
     // AR1/MX7: the review source of an accept rejection is receipt-driven.
     // No key is picked from the journal result alone: `performFixPrepare`
@@ -112,7 +113,7 @@ function fixingSourceOfEntry(
  * source read from the latest pre-merge receipt).
  * AR1/F61 add the review-blocked acceptance rejection: an `accept` result with
  * reason `acceptance-rejected` and detail `review-findings` (AR1), or a null
- * detail (F61, a pre-AR1 rejection classified from the assessment), hands the
+ * detail or blocker code (F61, a rejection classified from the assessment), hands the
  * review results at that head to the fix round; `performFixPrepare` then picks
  * the candidate whose receipt carries unresolved findings (MX7).
  */

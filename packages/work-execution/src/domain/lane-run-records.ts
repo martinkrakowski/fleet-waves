@@ -482,6 +482,11 @@ export interface LaneRunRecord {
    */
   readonly provenance?: LaneRunProvenance;
   /**
+   * The earlier run whose branch this run resumed from, when it was started as
+   * a salvage of that run. Absent for every run not started from an existing branch.
+   */
+  readonly resumedFromRunId?: string;
+  /**
    * How many fix rounds this run may take, fixed at its start from the brief or
    * `policy.conductor.reviewFixRounds`; absent reads as `LANE_RUN_MAX_ROUND` (`laneRunFixRoundLimitOf`).
    */

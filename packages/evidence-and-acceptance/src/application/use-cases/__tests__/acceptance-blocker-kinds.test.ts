@@ -451,3 +451,20 @@ describe('acceptance blocker kinds (AM3c-1, A11)', () => {
     expect(Object.isFrozen(acceptanceBlocker('other', 'x'))).toBe(true);
   });
 });
+
+describe('acceptance blocker codes', () => {
+  const codeOf = async (...args: Parameters<typeof assess>) => {
+    const result = await assess(...args);
+    return result.outcome === 'blocked' ? result.blockerCode : result.outcome;
+  };
+
+  it('names a refusal by one fixed code', async () => {
+    expect(await codeOf(sampleRecord({ reviewReceipts: [] }))).toBe('review-missing');
+    expect(await codeOf(sampleRecord(), { forgeEvidence: forge('fail', 0) })).toBe('ci-failed');
+  });
+
+  it('names review-missing only when nothing else blocks', async () => {
+    expect(await codeOf(sampleRecord({ reviewReceipts: [], requiredChecks: ['unrun-check'] }))).toBe('check-missing');
+    expect(await codeOf(sampleRecord({ reviewReceipts: [] }), { forgeEvidence: forge('pass', 1) })).toBe('threads-unresolved');
+  });
+});
