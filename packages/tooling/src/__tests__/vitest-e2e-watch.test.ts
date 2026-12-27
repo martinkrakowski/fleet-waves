@@ -2,12 +2,12 @@
 // files written for each test. The modules lie outside this package's `rootDir`, so they are named
 // by URL and imported through a variable specifier.
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const repositoryRoot = resolve(import.meta.dirname, '../../../..');
 const vitestBin = join(repositoryRoot, 'node_modules/vitest/vitest.mjs');
@@ -26,7 +26,6 @@ interface RunningProcess {
 }
 interface WatchModule {
   readonly killSameProcess: (entry: RunningProcess) => boolean;
-  readonly publicLines: (text: string) => string[];
   readonly E2E_LIMITS: Limits;
   readonly watchesE2eScenarios: (env: Record<string, string | undefined>, argv: readonly string[]) => boolean;
 }
@@ -52,31 +51,41 @@ const blocks = `
   const { writeFileSync } = await import('node:fs');
   const left = execFileSync('sh', ['-c', 'sleep 7001 > /dev/null 2>&1 & echo $!'], { encoding: 'utf8' });
   writeFileSync(${'`${import.meta.dirname}/pids`'}, process.pid + ' ' + left.trim());
-  console.log('the last thing it said');
-  execFileSync('sleep', ['7002']);
+  // The shell becomes the sleep, so the pid it adds is the sleep's own.
+  execFileSync('sh', ['-c', 'printf " %s" $$ >> "$0"; exec sleep 7002', ${'`${import.meta.dirname}/pids`'}]);
 `;
 
-async function runScenarios(files: Record<string, string>, limits: Limits): Promise<{ code: number; output: string }> {
+interface RunOptions {
+  /** Where the run's files go; its own temp root is left out when the test gives it a shared one. */
+  readonly folder?: string;
+  readonly sharedTmp?: string;
+}
+
+async function runScenarios(
+  files: Record<string, string>,
+  limits: Limits,
+  { folder = directory, sharedTmp }: RunOptions = {},
+): Promise<{ code: number; output: string }> {
   await writeFile(
-    join(directory, 'watch.ts'),
+    join(folder, 'watch.ts'),
     `import { startScenarioWatch } from ${JSON.stringify(watchUrl)};\nexport default () => startScenarioWatch(${JSON.stringify(limits)});\n`,
   );
   await writeFile(
-    join(directory, 'vitest.config.mjs'),
+    join(folder, 'vitest.config.mjs'),
     `export default ${JSON.stringify({
       test: {
         globals: true,
         include: ['*.scenario.ts'],
-        globalSetup: [inRoot('vitest.global-tmp.ts'), './watch.ts'],
+        globalSetup: sharedTmp === undefined ? [inRoot('vitest.global-tmp.ts'), './watch.ts'] : ['./watch.ts'],
         setupFiles: [inRoot('vitest.config.e2e-record.ts')],
       },
     })};\n`,
   );
-  for (const [name, body] of Object.entries(files)) await writeFile(join(directory, `${name}.scenario.ts`), body);
+  for (const [name, body] of Object.entries(files)) await writeFile(join(folder, `${name}.scenario.ts`), body);
   // CI colours the output, which would split the texts looked for below.
-  const env = { ...process.env, NO_COLOR: '1', FORCE_COLOR: undefined };
+  const env = { ...process.env, NO_COLOR: '1', FORCE_COLOR: undefined, ...(sharedTmp === undefined ? {} : { TMPDIR: sharedTmp }) };
   return await new Promise((done) => {
-    execFile(process.execPath, [vitestBin, 'run'], { cwd: directory, env, timeout: 100_000 }, (error, stdout, stderr) => {
+    execFile(process.execPath, [vitestBin, 'run'], { cwd: folder, env, timeout: 100_000 }, (error, stdout, stderr) => {
       done({ code: error === null ? 0 : Number(error.code ?? -1), output: `${stdout}\n${stderr}` });
     });
   });
@@ -90,11 +99,16 @@ const isRunning = (pid: number): boolean => {
     return false;
   }
 };
-const startedPids = (): number[] => readFileSync(join(directory, 'pids'), 'utf8').split(' ').map(Number);
+/** The worker, the child that left the process tree, and the child in it. */
+const startedPids = (folder = directory): number[] => {
+  const pids = readFileSync(join(folder, 'pids'), 'utf8').split(' ').map(Number);
+  expect(pids).toHaveLength(3);
+  return pids;
+};
 
 describe.skipIf(!existsSync('/proc/self/stat'))('the e2e time limits', () => {
   it(
-    'a scenario that never ends is named with its last line and its processes, which are ended, and the run fails',
+    'a scenario that never ends is named with its processes, which are ended, and the run fails',
     async () => {
       const { code, output } = await runScenarios(
         {
@@ -106,10 +120,10 @@ describe.skipIf(!existsSync('/proc/self/stat'))('the e2e time limits', () => {
       expect(code).toBe(1);
       expect(output).toContain('e2e time limit: waits for ever\n  file: blocked.scenario.ts');
       expect(output).toContain('limit reached: 1.5 s for the scenario');
-      expect(output).toContain('    the last thing it said\n');
-      const [worker, left] = startedPids();
+      const [worker, left, inTree] = startedPids();
       expect(output).toMatch(new RegExp(`pid ${worker} age \\d+ s node forks\\.js\n`));
       expect(output).toMatch(new RegExp(`pid ${left} age \\d+ s sleep\n`));
+      expect(output).toMatch(new RegExp(`pid ${inTree} age \\d+ s sleep\n`));
       expect(output).toContain('processes still running (3), now ended:');
       expect(startedPids().filter(isRunning)).toEqual([]);
       expect(output).toMatch(/Tests +1 passed \(2\)/);
@@ -118,7 +132,7 @@ describe.skipIf(!existsSync('/proc/self/stat'))('the e2e time limits', () => {
   );
 
   it(
-    'a credential-shaped value that a scenario prints or passes to a child is not in the report',
+    'neither what a scenario printed nor the arguments of its processes are in the report',
     async () => {
       // Put together here so that no scan of this repository reads them as real.
       const printed = ['ghp', 'A1b2C3d4'.repeat(4)].join('_');
@@ -128,7 +142,6 @@ describe.skipIf(!existsSync('/proc/self/stat'))('the e2e time limits', () => {
           blocked: `it('waits for ever', async () => {
             const { execFileSync } = await import('node:child_process');
             console.log('using ' + ${JSON.stringify(printed)});
-            console.log('an ordinary line');
             execFileSync(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', '--token=' + ${JSON.stringify(passed)}]);
           }, 500);`,
         },
@@ -137,10 +150,60 @@ describe.skipIf(!existsSync('/proc/self/stat'))('the e2e time limits', () => {
       expect(code).toBe(1);
       // Vitest prints the scenario's console itself; only the report is judged here.
       const report = /e2e time limit: waits for ever\n(?: {2}.*\n)+/.exec(output)?.[0] ?? '';
-      expect(report).toContain('  last lines (2):\n    [line withheld]\n    an ordinary line\n');
       expect(report).toMatch(/processes still running \(2\), now ended:\n.* node forks\.js\n {4}pid \d+ age \d+ s node\n$/);
       expect(report).not.toContain(printed);
       expect(report).not.toContain(passed);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it(
+    'two runs that share a temp folder watch only their own workers',
+    async () => {
+      const folderOf = async (name: string): Promise<string> => {
+        const folder = join(directory, name);
+        await mkdir(folder);
+        return folder;
+      };
+      const sharedTmp = await folderOf('tmp');
+      const waiting = await folderOf('waiting');
+      const blocked = await folderOf('blocked');
+      const release = join(waiting, 'release');
+      const ready = join(waiting, 'ready');
+      // Waits before its first scenario: longer than the other run allows, not longer than its own.
+      const patient = runScenarios(
+        {
+          waits: `
+            const { existsSync, renameSync, writeFileSync } = await import('node:fs');
+            writeFileSync(${JSON.stringify(`${ready}.new`)}, String(process.pid));
+            renameSync(${JSON.stringify(`${ready}.new`)}, ${JSON.stringify(ready)});
+            while (!existsSync(${JSON.stringify(release)})) await new Promise((next) => setTimeout(next, 50));
+            it('goes on', () => {});`,
+        },
+        { graceMs: NEVER_MS, betweenMs: NEVER_MS, runMs: NEVER_MS },
+        { folder: waiting, sharedTmp },
+      );
+      try {
+        await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 60_000, interval: 50 });
+        const expired = await runScenarios(
+          { early: `${blocks}\nit('is never reached', () => {});` },
+          { graceMs: NEVER_MS, betweenMs: 5_000, runMs: NEVER_MS },
+          { folder: blocked, sharedTmp },
+        );
+        expect(expired.code).toBe(1);
+        expect(expired.output).toContain('file: early.scenario.ts');
+        expect(expired.output).not.toContain('waits.scenario.ts');
+        expect(startedPids(blocked).filter(isRunning)).toEqual([]);
+        const pid = readFileSync(ready, 'utf8');
+        expect(isRunning(Number(pid))).toBe(true);
+        const left = readdirSync(sharedTmp, { recursive: true, encoding: 'utf8' });
+        expect(left.filter((path) => path.endsWith(`/${pid}.json`))).toHaveLength(1);
+      } finally {
+        await writeFile(release, '');
+      }
+      const { code, output } = await patient;
+      expect(code).toBe(0);
+      expect(output).not.toContain('e2e time limit');
     },
     TEST_TIMEOUT_MS,
   );
@@ -204,19 +267,6 @@ describe.skipIf(!existsSync('/proc/self/stat'))('the e2e time limits', () => {
     },
     TEST_TIMEOUT_MS,
   );
-});
-
-describe('the recorded lines in the report', () => {
-  it('a line with a named value or inside a key block is withheld, and the rest is capped', async () => {
-    const { publicLines } = await loadWatch();
-    const key = (edge: string): string => `-----${edge} PRIVATE KEY-----`;
-    const withheld = '[line withheld]';
-    expect(
-      publicLines(['before', 'Authorization: Bearer madeup123', 'api_key=madeup123', key('BEGIN'), 'bWFkZXVw', key('END'), 'after'].join('\n')),
-    ).toEqual(['before', withheld, withheld, withheld, withheld, withheld, 'after']);
-    expect(publicLines('x'.repeat(5_000))).toEqual([`${'x'.repeat(300)}...`]);
-    expect(publicLines(Array.from({ length: 50 }, (_, index) => `line ${index}`).join('\n'))).toHaveLength(20);
-  });
 });
 
 describe('which run is limited, and by how much', () => {

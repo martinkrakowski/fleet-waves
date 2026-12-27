@@ -29,7 +29,6 @@ import { runCli } from '../../index.js';
 import type { TunnelSpawner } from '../../runner-tunnel.js';
 import { buildLiveConductorDriver, type ConductorDriver } from '../../conductor-wiring.js';
 import { processHasArgument, resolveE2eDir, startE2eFixture, type E2eFixture } from './fixture.js';
-import { recordScenarioLine } from './scenario-record.js';
 import { grantCapabilities } from '../capability-grant-fixture.js';
 import { ephemeralOwnerKey } from '../signed-decision-fixture.js';
 
@@ -314,11 +313,9 @@ function captureIo(): CapturedIo {
     errLines,
     stdout: (text: string) => {
       outLines.push(text);
-      recordScenarioLine(text);
     },
     stderr: (text: string) => {
       errLines.push(text);
-      recordScenarioLine(text);
     },
   };
 }

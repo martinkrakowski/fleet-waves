@@ -3,17 +3,15 @@
 // Vitest's own timeout is a timer inside the worker, so it never fires while the worker is blocked
 // (a synchronous child process call, a busy loop), and no timer at all covers a file between its
 // scenarios. This watch reads the record each worker keeps (`vitest.config.e2e-record.ts`). When a
-// limit passes it prints the scenario, its last lines and the processes still running, ends exactly
+// limit passes it prints the scenario and the processes still running, ends exactly
 // those processes, and makes the run fail; the other files go on. A limit on the whole run, below
 // the CI job's own, does the same for everything still running and then exits.
 //
 // The name starts with `vitest.config.` so that lane-diff-check protects it like the config itself.
-import { mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 
-// The source, not the built package: the config is loaded before anything is built.
-import { LANE_DIFF_SECRET_PATTERNS, SECRET_PATTERNS } from './packages/shared/src/secret-patterns.ts';
 import { removeRunTmpDir } from './vitest.global-tmp.ts';
 
 export interface ScenarioLimits {
@@ -29,9 +27,6 @@ export interface ScenarioLimits {
 export const E2E_LIMITS: ScenarioLimits = { graceMs: 45_000, betweenMs: 150_000, runMs: 540_000 };
 
 const POLL_MS = 500;
-const LAST_LINES = 20;
-const MAX_LINE = 300;
-const MAX_SCANNED_LINE = 4096;
 const KILL_ROUNDS = 20;
 
 /** What a worker writes about itself; `timeoutMs` is null outside a scenario. */
@@ -44,7 +39,15 @@ export interface ScenarioRecord {
   readonly dirs: readonly string[];
 }
 
-export const recordDirectory = (): string => join(tmpdir(), 'e2e-watch');
+/**
+ * Where this run's workers keep their records. The watch makes the directory for itself and names it
+ * in the environment the workers inherit, so two runs that share a temp folder never meet.
+ */
+export function recordDirectory(): string {
+  const directory = process.env.FLEET_E2E_WATCH_DIR;
+  if (!directory) throw new Error('FLEET_E2E_WATCH_DIR is not set: the e2e watch did not start');
+  return directory;
+}
 
 /** Only a run that names the e2e directory is watched: FLEET_E2E_SSH alone may be a whole suite. */
 export function watchesE2eScenarios(
@@ -145,41 +148,6 @@ async function endProcesses(record: ScenarioRecord, recordPath: string, first: r
   }
 }
 
-// Spellings of a credential that the shared registry leaves to its callers.
-const NAMED_VALUE = /(?:authorization|bearer|password|passwd|secret|token|api[_-]?key|credential)[\w-]*["']?\s*[:= ]\s*\S{6}/i;
-const WITHHELD = '[line withheld]';
-
-/** The log is public: a line that looks like it holds a credential is left out whole. */
-export function publicLines(text: string): string[] {
-  let inKeyBlock = false;
-  return text
-    .trimEnd()
-    .split('\n')
-    .map((line) => {
-      const scanned = line.slice(0, MAX_SCANNED_LINE);
-      const starts = /BEGIN [A-Z ]{0,256}PRIVATE KEY/.test(scanned);
-      const withheld =
-        inKeyBlock ||
-        starts ||
-        NAMED_VALUE.test(scanned) ||
-        SECRET_PATTERNS.some((pattern) => pattern.test(scanned)) ||
-        LANE_DIFF_SECRET_PATTERNS.some(({ regex }) => regex.test(scanned));
-      if (/END [A-Z ]{0,256}PRIVATE KEY/.test(scanned)) inKeyBlock = false;
-      else if (starts) inKeyBlock = true;
-      if (withheld) return WITHHELD;
-      return scanned.length > MAX_LINE ? `${scanned.slice(0, MAX_LINE)}...` : scanned;
-    })
-    .slice(-LAST_LINES);
-}
-
-function lastLines(recordPath: string): string[] {
-  try {
-    return publicLines(readFileSync(`${recordPath}.log`, 'utf8'));
-  } catch {
-    return [];
-  }
-}
-
 function programOf(pid: number): string {
   try {
     return basename(readlinkSync(`/proc/${pid}/exe`));
@@ -209,21 +177,18 @@ function ageOf(entry: RunningProcess): string {
   }
 }
 
-/** Never the arguments or the environment: the log is public. */
+/** Never the arguments or the environment, nor what the scenario printed: the log is public. */
 function describeProcess(entry: RunningProcess): string {
   const program = programOf(entry.pid);
   return `pid ${entry.pid} age ${ageOf(entry)} ${program}${program === 'node' ? nodeScriptOf(entry.pid) : ''}`;
 }
 
-function report(record: ScenarioRecord, recordPath: string, running: readonly RunningProcess[], limit: string): string {
-  const lines = lastLines(recordPath);
+function report(record: ScenarioRecord, running: readonly RunningProcess[], limit: string): string {
   const seconds = Math.round((Date.now() - record.sinceMs) / 1000);
   return [
     `e2e time limit: ${record.scenario}`,
     `  file: ${record.file}`,
     `  running for ${seconds} s; limit reached: ${limit}`,
-    `  last lines (${lines.length}):`,
-    ...lines.map((line) => `    ${line}`),
     `  processes still running (${running.length}), now ended:`,
     ...running.map((entry) => `    ${describeProcess(entry)}`),
     '',
@@ -241,14 +206,14 @@ function readRecords(directory: string): { path: string; record: ScenarioRecord 
 
 /** Starts the watch; the returned function stops it. `globalSetup` of the e2e run calls it. */
 export function startScenarioWatch(limits: ScenarioLimits): () => void {
-  const directory = recordDirectory();
-  mkdirSync(directory, { recursive: true });
+  const directory = mkdtempSync(join(tmpdir(), 'e2e-watch-'));
+  process.env.FLEET_E2E_WATCH_DIR = directory;
   const runEndsMs = Date.now() + limits.runMs;
 
   const expire = async (path: string, record: ScenarioRecord, limit: string): Promise<void> => {
     const running = processesOf(record, path, []);
     process.exitCode = 1;
-    process.stderr.write(report(record, path, running, limit));
+    process.stderr.write(report(record, running, limit));
     await endProcesses(record, path, running);
     rmSync(path, { force: true });
   };
@@ -269,6 +234,7 @@ export function startScenarioWatch(limits: ScenarioLimits): () => void {
     }
     if (runIsOver) {
       process.stderr.write(`e2e time limit: the whole run took longer than ${limits.runMs / 1000} s\n`);
+      rmSync(directory, { recursive: true, force: true });
       const runDirectory = dirname(directory);
       if (basename(runDirectory).startsWith('fleet-vitest-')) removeRunTmpDir(runDirectory, dirname(runDirectory));
       process.exit(1);
@@ -295,6 +261,8 @@ export function startScenarioWatch(limits: ScenarioLimits): () => void {
   return () => {
     stopped = true;
     clearTimeout(timer);
+    delete process.env.FLEET_E2E_WATCH_DIR;
+    rmSync(directory, { recursive: true, force: true });
   };
 }
 
