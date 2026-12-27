@@ -677,6 +677,30 @@ const MAX_TESTS_ON_BASE_MATCH_LENGTH = 2_048;
 /** The length bound of one reason word. */
 const MAX_TESTS_ON_BASE_REASON_LENGTH = 64;
 
+/**
+ * The most bytes one title of the serialized answer can take: its two quotes
+ * and, at worst, six bytes per character (a control character is written as
+ * `\u00XX`).
+ */
+const MAX_TESTS_ON_BASE_ANSWER_TITLE_BYTES = 2 + MAX_TESTS_ON_BASE_MATCH_LENGTH * 6;
+
+/**
+ * The bytes the serialized answer's own envelope may take: its keys, its
+ * brackets and the separators between its titles.
+ */
+const MAX_TESTS_ON_BASE_ANSWER_ENVELOPE_BYTES = 4_096;
+
+/**
+ * The most bytes the serialized answer may carry before it is parsed. The cap
+ * is derived from the schema's own bounds, so an answer the schema could
+ * accept is never refused for its length: the most titles it may carry, at
+ * the most bytes one of them can take, plus the envelope. A longer text is
+ * refused before `JSON.parse` sees it, so a padded or hostile answer cannot
+ * spend unbounded parsing time and memory on the fields the caps do bound.
+ */
+export const MAX_TESTS_ON_BASE_ANSWER_BYTES =
+  MAX_TESTS_ON_BASE_ANSWER_TITLES * MAX_TESTS_ON_BASE_ANSWER_TITLE_BYTES + MAX_TESTS_ON_BASE_ANSWER_ENVELOPE_BYTES;
+
 type TestsOnBaseAnswer =
   | { readonly state: 'judged'; readonly passing: readonly string[] }
   | { readonly state: 'not-judged'; readonly reason: string }
@@ -704,17 +728,36 @@ const TESTS_ON_BASE_ANSWER_CODEC = createCodec(
 );
 
 /**
+ * Whether the serialized answer is within its byte cap. The length in
+ * characters is checked first, because every character is at least one byte:
+ * a text longer than the cap in characters cannot fit under it in bytes, and
+ * is refused without being measured. The byte count is then exact, so an
+ * answer of few characters but many bytes is refused as well.
+ */
+function withinAnswerBytes(answer: string): boolean {
+  if (answer.length > MAX_TESTS_ON_BASE_ANSWER_BYTES) {
+    return false;
+  }
+  return Buffer.byteLength(answer, 'utf8') <= MAX_TESTS_ON_BASE_ANSWER_BYTES;
+}
+
+/**
  * The location's serialized answer, parsed once and decoded once at this
  * boundary through the shared codec: a plain object whose exact keys are the
- * ones its state needs. Every refusal is the typed result null — the caller
- * reports not judged with `unreadable` — never a thrown error: a non-string, a
- * string that does not parse, a null, a wrong type, a missing field, an
- * unknown or reserved key, an array-like where the array is declared, a title
- * list over 500 entries (refused by length before any title is read), a title
- * or reason over its bound, and a key that belongs to another state.
+ * ones its state needs. A text over `MAX_TESTS_ON_BASE_ANSWER_BYTES` is
+ * refused before `JSON.parse` runs. Every refusal is the typed result null —
+ * the caller reports not judged with `unreadable` — never a thrown error: a
+ * non-string, a text over the byte cap, a string that does not parse, a null,
+ * a wrong type, a missing field, an unknown or reserved key, an array-like
+ * where the array is declared, a title list over 500 entries (refused by
+ * length before any title is read), a title or reason over its bound, and a
+ * key that belongs to another state.
  */
 function decodeTestsOnBaseAnswer(answer: unknown): TestsOnBaseAnswer | null {
   if (typeof answer !== 'string') {
+    return null;
+  }
+  if (!withinAnswerBytes(answer)) {
     return null;
   }
   let parsed: unknown;

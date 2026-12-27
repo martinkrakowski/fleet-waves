@@ -14,6 +14,7 @@ import type { IndependentReviewTransportResult } from '../IndependentReviewAdapt
 import { createOcmReviewTransport, type OcmReviewTransportSpawn } from '../OcmReviewTransport.adapter.js';
 import {
   createReviewTransportRouter,
+  MAX_TESTS_ON_BASE_ANSWER_BYTES,
   TESTS_ON_BASE_TIMEOUT_MS,
   type ReviewLocation,
   type ReviewTransportChains,
@@ -431,6 +432,53 @@ describe('the tests-on-base report of the router', () => {
       const fixture = makeFixture({ answer: async () => JSON.stringify({ state: 'judged', passing: arrayLike }) });
       const { prompt, result } = await runReview(fixture, request);
       expect(prompt).toContain('could not be judged: unreadable.');
+      expect(result.result).toBe('pass');
+    });
+
+    it('refuses a padded answer over the byte cap before JSON.parse sees it', async () => {
+      // A valid answer padded past the cap: its parse would succeed, so only
+      // the cap before the parse can turn it into the not-judged report.
+      const padded = ' '.repeat(MAX_TESTS_ON_BASE_ANSWER_BYTES) + '{"state":"judged","passing":[]}';
+      const fixture = makeFixture({ answer: async () => padded });
+      const parseSpy = vi.spyOn(JSON, 'parse');
+      try {
+        const { prompt, result } = await runReview(fixture, request);
+        expect(prompt).toContain('could not be judged: unreadable.');
+        expect(prompt).not.toContain('No changed test was seen to pass without the change.');
+        expect(parseSpy.mock.calls.some(([text]) => text === padded)).toBe(false);
+        expect(result.result).toBe('pass');
+      } finally {
+        parseSpy.mockRestore();
+      }
+    });
+
+    it('counts the bytes of the answer and not its characters', async () => {
+      // The euro sign is three UTF-8 bytes in one character, so this text is
+      // under the cap in characters and over it in bytes.
+      const wide = `{"state":"judged","passing":["${'\u20AC'.repeat(Math.floor(MAX_TESTS_ON_BASE_ANSWER_BYTES / 3) + 1)}"]}`;
+      expect(wide.length).toBeLessThan(MAX_TESTS_ON_BASE_ANSWER_BYTES);
+      const fixture = makeFixture({ answer: async () => wide });
+      const parseSpy = vi.spyOn(JSON, 'parse');
+      try {
+        const { prompt, result } = await runReview(fixture, request);
+        expect(prompt).toContain('could not be judged: unreadable.');
+        expect(parseSpy.mock.calls.some(([text]) => text === wide)).toBe(false);
+        expect(result.result).toBe('pass');
+      } finally {
+        parseSpy.mockRestore();
+      }
+    });
+
+    it('still judges an answer that carries the most titles the schema allows', async () => {
+      // The byte cap is derived from the schema's bounds, so the largest
+      // answer the schema accepts is judged and not refused for its length.
+      const titles = Array.from({ length: 500 }, (_unused, index) => `title ${index}`.padEnd(2048, 'x'));
+      const answer = JSON.stringify({ state: 'judged', passing: titles });
+      expect(Buffer.byteLength(answer, 'utf8')).toBeLessThan(MAX_TESTS_ON_BASE_ANSWER_BYTES);
+      const fixture = makeFixture({ answer: async () => answer });
+      const { prompt, result } = await runReview(fixture, request);
+      expect(prompt).toContain('No changed test was seen to pass without the change.');
+      expect(prompt).not.toContain('could not be judged:');
       expect(result.result).toBe('pass');
     });
   });
