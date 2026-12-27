@@ -87,6 +87,14 @@ describe('seat health', () => {
     expect(unhealthy(rows, clearedAt('not a time'))).toEqual([KEY]);
   });
 
+  it('clears nothing with a clear time after now, and everything with one exactly at now', () => {
+    const rows = [refusal('2026-03-01T11:50:00.000Z'), refusal(NOW)];
+    const cleared = (iso: string): ReadonlyMap<string, string> => new Map([[KEY, iso]]);
+    expect(unhealthy(rows, cleared('2026-03-01T12:00:00.001Z'))).toEqual([KEY]);
+    expect(unhealthy(rows, cleared('2027-03-01T12:00:00.000Z'))).toEqual([KEY]);
+    expect(unhealthy(rows, cleared(NOW))).toEqual([]);
+  });
+
   it('does not count a row with an unreadable or future time', () => {
     const rows = [refusal('2026-03-01T11:50:00.000Z'), refusal('2026-03-01T11:55:00.000Z')];
     expect(unhealthy([rows[0], refusal('yesterday')])).toEqual([]);

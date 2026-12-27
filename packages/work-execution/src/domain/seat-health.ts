@@ -33,7 +33,7 @@ export interface SeatRefusal {
 export interface UnhealthyKeysInput {
   readonly refusals: readonly SeatRefusal[];
   readonly nowIso: string;
-  /** When each key was last cleared: refusals up to that instant no longer count. */
+  /** When each key was last cleared: refusals up to that instant no longer count. A time after `nowIso` is ignored. */
   readonly clearedAtByKey: ReadonlyMap<string, string>;
 }
 
@@ -55,14 +55,19 @@ export function seatCredentialKeyOf(
   return isSeatKey(key) ? key : null;
 }
 
+/** A clear time that cannot be read, or lies after now, clears nothing: it must not hide refusals still to be judged. */
+function isCleared(atMs: number, nowMs: number, clearedAtIso: string | undefined): boolean {
+  const clearedMs = parseIsoInstantMs(clearedAtIso);
+  return clearedMs !== null && clearedMs <= nowMs && atMs <= clearedMs;
+}
+
 function countsAgainstKey(refusal: SeatRefusal, nowMs: number, clearedAtIso: string | undefined): boolean {
   const atMs = parseIsoInstantMs(refusal.atIso);
   if (atMs === null || !COUNTED_CODES.has(refusal.code)) {
     return false;
   }
   const ageMs = nowMs - atMs;
-  const clearedMs = parseIsoInstantMs(clearedAtIso);
-  return ageMs >= 0 && ageMs <= WINDOW_MS && (clearedMs === null || atMs > clearedMs);
+  return ageMs >= 0 && ageMs <= WINDOW_MS && !isCleared(atMs, nowMs, clearedAtIso);
 }
 
 /** The keys with enough counted refusals inside the window, sorted; none when `nowIso` cannot be read. */
