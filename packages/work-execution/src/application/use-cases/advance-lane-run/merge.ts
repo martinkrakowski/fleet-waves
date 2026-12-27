@@ -10,7 +10,7 @@ import type { ReviewRequestPort, FindReviewReceiptResult, FindLatestReceiptOfKin
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import { conductedOpenPullRequestTitle } from '../../../domain/held-work-order.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
-import { resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
+import { matchLaneRunBaseBranch, resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { pullRequestTierLabel } from '../../../domain/pull-request-tier-label.js';
 import { head12Of, LANE_RUN_MAX_RETRY, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
 import type { LaneRunPrBodyFrozen, LaneRunCarriedMinor, RenderPrBodyResult } from '../../../domain/lane-run-pr-body.js';
@@ -2033,10 +2033,12 @@ async function linkReconciledPullRequest(
  * The open-pr/push reconcile (§3.5): both are one-way, so the reconcile only
  * reads the forge and records — never re-sends the action. The PR is read by
  * number when `record.prNumber` is set, else by the branch name (the last path
- * segment of the latest attempt's worktreePath). A found open same-repository PR
- * at the full head SHA reconciles and fills a missing `prNumber`; another head,
+ * segment of the latest attempt's worktreePath). A found same-repository open
+ * or merged PR at the full head SHA, on the run's resolved base branch,
+ * reconciles and fills a missing `prNumber`; another head, another base,
  * another state or not-found is refused. An unreadable or cross-repository PR,
- * or a head that is not a full SHA on either side, is ambiguous.
+ * one that names no base, or a head that is not a full SHA on either side, is
+ * ambiguous.
  */
 export async function reconcilePrPush(
   ctx: AdvanceStepContext,
@@ -2061,10 +2063,15 @@ export async function reconcilePrPush(
   }
   if (read.outcome === 'found') {
     const snapshot = read.pullRequest;
-    if (!headsAreComparable(snapshot, gathered.facts.headSha)) {
+    const base = matchLaneRunBaseBranch(record, snapshot.baseRef);
+    if (!headsAreComparable(snapshot, gathered.facts.headSha) || base === 'unreadable') {
       return appendReconcileResult(ctx, request, decision, 'ambiguous', 'forge-ambiguous');
     }
-    if (snapshot.state === 'open' && snapshot.headSha === gathered.facts.headSha) {
+    const adoptable =
+      (snapshot.state === 'open' || snapshot.state === 'merged') &&
+      snapshot.headSha === gathered.facts.headSha &&
+      base === 'run-base';
+    if (adoptable) {
       if (record.prNumber === null) {
         const saved = await saveOrRefuse(ctx,
           { ...record, prNumber: snapshot.number, revision: record.revision + 1 },
@@ -2090,9 +2097,9 @@ export async function reconcilePrPush(
  * The reconcile of a pre-KS7b `merge` intent (K6-7): merge is one-way, so the reconcile only reads the
  * PR at the head through `forgeRead` and records — never a second
  * `autoMergeAttempt` under the key. A merged same-repository PR at the run's
- * full head SHA completes; an open one is refused (`merge-not-merged`, the
+ * full head SHA and on its base branch completes; an open one is refused (`merge-not-merged`, the
  * decider acts again); a cross-repository PR, a head that is not a full SHA, any
- * other head or state, `unavailable` or a throw is ambiguous.
+ * other head, base or state, `unavailable` or a throw is ambiguous.
  */
 export async function reconcileMerge(
   ctx: AdvanceStepContext,
@@ -2118,7 +2125,8 @@ export async function reconcileMerge(
   if (
     read.outcome === 'found' &&
     headsAreComparable(read.pullRequest, gathered.facts.headSha) &&
-    read.pullRequest.headSha === gathered.facts.headSha
+    read.pullRequest.headSha === gathered.facts.headSha &&
+    matchLaneRunBaseBranch(record, read.pullRequest.baseRef) === 'run-base'
   ) {
     const snapshot = read.pullRequest;
     if (snapshot.state === 'merged') {
