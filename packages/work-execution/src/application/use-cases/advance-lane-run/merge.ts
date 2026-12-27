@@ -10,6 +10,7 @@ import type { ReviewRequestPort, FindReviewReceiptResult, FindLatestReceiptOfKin
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import { conductedOpenPullRequestTitle } from '../../../domain/held-work-order.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
+import { laneRunJournalStopFacts } from '../../../domain/lane-run-journal.js';
 import { matchLaneRunBaseBranch, resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { pullRequestTierLabel } from '../../../domain/pull-request-tier-label.js';
 import { head12Of, LANE_RUN_MAX_RETRY, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
@@ -679,6 +680,37 @@ async function ciFactOf(
 }
 
 /**
+ * The failed jobs of a watched head's required workflow are rerun once at the forge while the CI fact reads
+ * pending, so a single slow or flaky job costs no fix round. The call is made only when the dependency is on,
+ * the state is `watching-ci`, the fact reads `failed`, the run is not halted and no stop is recorded. A rerun
+ * in progress (`rerunning`) or one the forge refuses until its first attempt ends (`still-running`) reads the
+ * fact `pending`; every other answer, an absent port method and a throw keep `failed`, so no fix or review
+ * round is spent by a rerun.
+ */
+async function ciRerunFactOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  state: LaneRunStateValue,
+  entries: readonly LaneRunJournalEntryRecord[],
+  headSha: string,
+  ci: AcceptanceFacts['ci'],
+): Promise<AcceptanceFacts['ci']> {
+  const port = ctx.deps.ciFailureDetails;
+  if (ctx.deps.ciRerunFailedOnce !== true || state !== 'watching-ci' || ci !== 'failed' || port?.rerunFailedJobsOnce === undefined) {
+    return ci;
+  }
+  if (laneRunJournalStopFacts(entries, record.runId).stopMode !== null) {
+    return ci;
+  }
+  try {
+    const answer = await port.rerunFailedJobsOnce({ headSha });
+    return answer.outcome === 'rerunning' || answer.outcome === 'still-running' ? 'pending' : ci;
+  } catch {
+    return ci;
+  }
+}
+
+/**
  * The ancestry answer as a boolean (CT-2b): only an `answered` true is true;
  * unavailable or a throwing port is false, and the PR snapshot is kept so the
  * decider parks `ambiguous merge` rather than waiting on inconsistent facts.
@@ -1080,6 +1112,7 @@ export async function acceptanceFactsOf(
     }
     if (ctx.deps.ciState !== undefined) {
       ci = await ciFactOf(ctx.deps.ciState, headSha);
+      ci = await ciRerunFactOf(ctx, record, state, entries, headSha, ci);
     }
   }
   // CT-2a: an owner-merge park reads the PR so G5 can leave once the PR merges

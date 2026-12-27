@@ -171,16 +171,22 @@ describe('policy.conductor.autoStart', () => {
     expect(conductorRevision(withDefault)).toBe(conductorRevision(without));
   });
 
-  it('does not hash a changed autoStart block yet', () => {
-    const without = resolveConductorPolicy({ conductor: { enabled: true } });
-    const changed = resolveConductorPolicy({
-      conductor: { enabled: true, autoStart: { enabled: true, maxPerPass: 8, staleAfterDays: 30 } },
+  it('adds an autoStart block from the file to the canonical JSON and the revision only while it is on', () => {
+    const resolvedWith = (autoStart?: object) =>
+      resolveConductorPolicy(parsedPolicy(fileWith({ enabled: true, ...(autoStart && { autoStart }) })));
+    const without = resolvedWith();
+    for (const off of [{ enabled: false }, { enabled: false, maxPerPass: 8, staleAfterDays: 30 }]) {
+      expect(canonicalConductorJson(resolvedWith(off))).toBe(canonicalConductorJson(without));
+      expect(conductorRevision(resolvedWith(off))).toBe(conductorRevision(without));
+    }
+    const autoStart = { enabled: true, maxPerPass: 8, staleAfterDays: 30 };
+    const on = resolvedWith(autoStart);
+    // The block is the only difference: every other hashed field stays as it is.
+    expect(JSON.parse(canonicalConductorJson(on))).toEqual({
+      ...JSON.parse(canonicalConductorJson(without)),
+      autoStart,
     });
-    expect(changed.autoStart).toEqual({ enabled: true, maxPerPass: 8, staleAfterDays: 30 });
-    // The revision hashes named fields only and autoStart is not one of them, so even a block that
-    // differs from the default leaves the revision as it is. Nothing reads the setting either.
-    expect(canonicalConductorJson(changed)).toBe(canonicalConductorJson(without));
-    expect(conductorRevision(changed)).toBe(conductorRevision(without));
+    expect(conductorRevision(on)).not.toBe(conductorRevision(without));
   });
 
   it('resolves a given autoStart block and fills the two default numbers', () => {
