@@ -523,10 +523,9 @@ describe('the job codecs', () => {
   });
 
   it('writes an optional field that is present but undefined as absent', () => {
-    const { model: _model, ...start } = SAMPLE_REQUEST.start;
-    const value = { ...SAMPLE_REQUEST, start: { ...start, model: undefined } } as unknown as AgyLaneJobRequestInput;
+    const value = withField(SAMPLE_REQUEST, 'start.model', undefined);
     const decoded = decodeAgyLaneJobRequest(encodeAgyLaneJobRequest(value), notProxy);
-    expect(decoded).toEqual({ version: 1, ...SAMPLE_REQUEST, start });
+    expect(decoded).toEqual({ version: 1, ...value });
     expect(Object.hasOwn(decoded?.start ?? {}, 'model')).toBe(false);
   });
 
