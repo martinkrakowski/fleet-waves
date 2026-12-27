@@ -31,6 +31,7 @@ import {
   revokeConfirmCopy,
   rotateConfirmCopy,
   TOKEN_PAGE_SCOPES,
+  tokenTargetCopy,
   validateCreateDraft,
   type TokenPageScope,
 } from "./tokens-view";
@@ -170,6 +171,8 @@ export function TokensClient({ data }: { readonly data: TokensData }) {
   }
 
   const draftValidation = validateCreateDraft(draftInput());
+  const listedTokens = data.view === "listed" ? data.tokens : [];
+  const target = tokenTargetCopy(listedTokens, selectedTokenId);
 
   function toggleScope(scope: TokenPageScope): void {
     setDraft((current) => ({
@@ -389,12 +392,13 @@ export function TokensClient({ data }: { readonly data: TokensData }) {
         title="Rotate this token?"
         confirmLabel="Rotate token"
         busy={submitting}
-        confirmDisabled={submitting}
+        confirmDisabled={submitting || !target.found}
         onConfirm={() => {
           void perform(() => rotateApiToken(selectedTokenId));
         }}
         onCancel={() => setDialog(null)}
       >
+        <p>{target.line}</p>
         <p>{rotateCopy.does}</p>
         <p>{rotateCopy.doesNot}</p>
         <p>{rotateCopy.route}</p>
@@ -406,12 +410,13 @@ export function TokensClient({ data }: { readonly data: TokensData }) {
         title="Revoke this token?"
         confirmLabel="Revoke token"
         busy={submitting}
-        confirmDisabled={submitting}
+        confirmDisabled={submitting || !target.found}
         onConfirm={() => {
           void perform(() => revokeApiToken(selectedTokenId));
         }}
         onCancel={() => setDialog(null)}
       >
+        <p>{target.line}</p>
         <p>{revokeCopy.does}</p>
         <p>{revokeCopy.doesNot}</p>
         <p>{revokeCopy.route}</p>
