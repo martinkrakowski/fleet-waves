@@ -77,6 +77,7 @@ const CONFIG_READ = 'config -z --local --includes --name-only --list';
 const CLEAN: Record<string, CommandRunResult | 'throw'> = {
   [CONFIG_READ]: ok(''),
   'status --porcelain': ok(''),
+  'ls-files -z --stage': ok(''),
   'rev-parse --verify -q MERGE_HEAD': exit(1),
   'rev-parse --verify -q REBASE_HEAD': exit(1),
   'rev-parse --verify -q CHERRY_PICK_HEAD': exit(1),
@@ -450,6 +451,27 @@ describe('WorkspaceAdapter refreshFromMain, real git', () => {
       expect(result).toEqual({ outcome: 'conflict' });
       expect(git(worktree, 'rev-parse', 'HEAD')).toBe(laneHead);
       expect(git(worktree, 'status', '--porcelain')).toBe('');
+    }, 60_000);
+
+    it('keeps the conflict when a nested repository is checked out during regeneration', async () => {
+      const { origin, worktree } = barrelRepos();
+      git(origin, 'update-index', '--add', '--cacheinfo', `160000,${git(origin, 'rev-parse', 'HEAD')},nested`);
+      git(origin, 'commit', '--quiet', '-m', 'nested');
+      git(worktree, 'pull', '--quiet', '--ff-only', 'origin', 'main');
+      const baseCommit = git(worktree, 'rev-parse', 'HEAD');
+      const laneHead = addExport(worktree, 'lane.ts');
+      // `add -A` in the origin would drop the absent nested entry: keep its folder.
+      execFileSync('mkdir', ['-p', join(origin, 'nested')]);
+      addExport(origin, 'main.ts');
+
+      const result = await new WorkspaceAdapter({
+        executor: realExecutor,
+        barrelRegenerationArgv: ['sh', '-c', `${REGEN[2]}; git init --quiet nested`],
+      }).refreshFromMain({ worktreePath: worktree, oldBaseCommit: baseCommit, headCommit: laneHead });
+
+      expect(git(worktree, 'ls-files', '--stage', 'nested')).toContain('160000');
+      expect(result).toEqual({ outcome: 'conflict' });
+      expect(git(worktree, 'rev-parse', 'HEAD')).toBe(laneHead);
     }, 60_000);
 
     it('does not regenerate when a non-barrel file conflicts too', async () => {

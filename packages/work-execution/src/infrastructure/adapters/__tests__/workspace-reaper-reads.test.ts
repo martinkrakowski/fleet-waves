@@ -52,7 +52,7 @@ function fakeExecutor(
           (key) => joined.includes(key) && (key === '/proc' || !joined.includes(' /proc ')),
         );
         const partial =
-          marker !== undefined ? { exitCode: 0, ...canned[marker] } : { exitCode: 2 };
+          marker !== undefined ? { exitCode: 0, ...canned[marker] } : { exitCode: argv.includes('ls-files') ? 0 : 2 };
         return { signal: null, stdout: '', stderr: '', ...partial };
       },
     },
@@ -291,14 +291,16 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
     expect(gitCalls.length).toBeGreaterThanOrEqual(7);
     for (const call of gitCalls) {
       expect(call.argv.slice(0, hardenedPrefix.length)).toEqual(hardenedPrefix);
-      expect(call.options?.maxBufferBytes).toBe(1_048_576);
+      // The index listing grows with the number of tracked files and has its own cap.
+      expect(call.options?.maxBufferBytes).toBe(call.argv.includes('ls-files') ? 16_777_216 : 1_048_576);
     }
     const subcommands = gitCalls.map((call) => call.argv.slice(hardenedPrefix.length + 2).join(' '));
     expect(subcommands).toEqual(
       expect.arrayContaining([
         'worktree list --porcelain',
         `merge-base --is-ancestor ${HEAD} ${DEFAULT_REF}`,
-        'status --porcelain --untracked-files=all',
+        'status --porcelain --untracked-files=all --ignore-submodules=dirty',
+        'ls-files -z --stage',
         'rev-parse --git-dir',
         'reflog show -1 --date=iso-strict --format=%gD HEAD',
         'rev-parse --git-path index',

@@ -43,7 +43,7 @@ import type {
   VerifyArtifactManifestRequest,
 } from '../../application/ports/out/AttemptArtifactPort.out-port.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
-import { INSPECTION_STATUS_GIT_ARGS } from '@fleet/hostd-protocol';
+import { INSPECTION_STATUS_GIT_ARGS, STATUS_NESTED_GIT_ARG } from '@fleet/hostd-protocol';
 import { isSafeSshHost } from '@fleet/shared';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
@@ -57,7 +57,7 @@ import { readCommittedPathCover } from './CommittedPathCover.helper.js';
 import {
   checkCloneConfigTrusted,
   pinnedLocalGitArgv,
-  readGitlinkPaths,
+  nestedRepositoryState,
   CLONE_GIT_CONFIG_PINS,
   CLONE_LOCAL_GIT_ENV_VARS,
   pinnedRemoteGitArgv,
@@ -342,6 +342,11 @@ const REMOVAL_READ_MAX_BUFFER_BYTES = 1_048_576;
 /** The bounded output buffer of the activity file walk: a lane worktree with `node_modules` lists ~40k files at ~47 bytes per line. */
 const REMOVAL_WALK_MAX_BUFFER_BYTES = 32 * 1024 * 1024;
 
+/** The full argv of one hardened git read. */
+function removalGitReadArgv(repoOrWorktreePath: string, gitArgs: readonly string[]): string[] {
+  return [...REMOVAL_GIT_READ_PREFIX, '-C', repoOrWorktreePath, ...gitArgs];
+}
+
 /**
  * C2': one hardened git read. A thrown executor rejection is answered as an
  * unanswered `CommandRunResult` (`exitCode: null`), which every caller reads
@@ -354,7 +359,7 @@ async function runRemovalGitRead(
 ): Promise<CommandRunResult> {
   try {
     return await executor.run(
-      [...REMOVAL_GIT_READ_PREFIX, '-C', repoOrWorktreePath, ...gitArgs],
+      removalGitReadArgv(repoOrWorktreePath, gitArgs),
       { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: REMOVAL_READ_MAX_BUFFER_BYTES },
     );
   } catch {
@@ -582,7 +587,7 @@ async function removeCleanListedWorktree(
   branchTip: string,
 ): Promise<RemoveLaneWorktreeResult> {
   const statusRun = await executor.run(
-    pinnedLocalGitArgv(worktreePath, ['status', '--porcelain', '--untracked-files=all']),
+    pinnedLocalGitArgv(worktreePath, ['status', '--porcelain', '--untracked-files=all', STATUS_NESTED_GIT_ARG]),
     { timeoutMs: GIT_TIMEOUT_MS },
   );
   if (statusRun.exitCode === null || statusRun.error !== undefined) {
@@ -593,6 +598,10 @@ async function removeCleanListedWorktree(
   }
   if (statusRun.stdout.trim() !== '') {
     return { outcome: 'refused', reason: 'dirty' };
+  }
+  const nested = await nestedRepositoryState(executor, worktreePath, GIT_TIMEOUT_MS);
+  if (nested !== 'absent') {
+    return nested === 'present' ? { outcome: 'refused', reason: 'git-refused' } : { outcome: 'unknown' };
   }
   const removeRun = await executor.run(
     pinnedLocalGitArgv(clonePath, ['worktree', 'remove', worktreePath]),
@@ -1337,14 +1346,12 @@ export class WorkspaceAdapter implements WorkspacePort {
 
     // A nested repository has a configuration of its own, and its changes are
     // not part of the status below: with one checked out the state is unknown.
-    const gitlinks = await readGitlinkPaths(executor, worktreePath, GIT_TIMEOUT_MS);
-    if (gitlinks === null) {
-      throw new Error('Unable to inspect: the index of the worktree could not be read');
+    const nested = await nestedRepositoryState(executor, worktreePath, GIT_TIMEOUT_MS);
+    if (nested === 'unknown') {
+      throw new Error('Unable to inspect: the nested repositories of the worktree could not be read');
     }
-    for (const gitlink of gitlinks) {
-      if (await this.pathExists(worktreePath, path.posix.join(worktreePath, gitlink, '.git'), executor)) {
-        throw new Error('Unable to inspect: a nested repository is checked out in the worktree');
-      }
+    if (nested === 'present') {
+      throw new Error('Unable to inspect: a nested repository is checked out in the worktree');
     }
 
     let checkedOutCommit: string;
@@ -2193,7 +2200,7 @@ export class WorkspaceAdapter implements WorkspacePort {
     const unknown = (reason: string): RefreshFromMainResult => ({ outcome: 'unknown', reason });
     try {
       // 1. Preconditions: clean tree, no operation in progress, a checked-out branch, the expected head.
-      const status = await git(['status', '--porcelain']);
+      const status = await git(['status', '--porcelain', STATUS_NESTED_GIT_ARG]);
       if (status === null) {
         return unknown('git status did not answer');
       }
@@ -2202,6 +2209,12 @@ export class WorkspaceAdapter implements WorkspacePort {
       }
       if (status.stdout.trim() !== '') {
         return { outcome: 'refused', reason: 'dirty-worktree' };
+      }
+      const nested = await nestedRepositoryState(executor, worktreePath, GIT_TIMEOUT_MS);
+      if (nested !== 'absent') {
+        return nested === 'present'
+          ? { outcome: 'refused', reason: 'git-refused' }
+          : unknown('nested repositories could not be read');
       }
       for (const ref of ['MERGE_HEAD', 'REBASE_HEAD', 'CHERRY_PICK_HEAD']) {
         const probe = await git(['rev-parse', '--verify', '-q', ref]);
@@ -2316,8 +2329,9 @@ export class WorkspaceAdapter implements WorkspacePort {
         );
       };
       const statusLines = async (): Promise<Set<string> | null> => {
-        const run = await git(['status', '--porcelain', '-z', '--untracked-files=all']);
-        return run === null || run.exitCode !== 0 ? null : new Set(run.stdout.split('\0').filter((line) => line !== ''));
+        const run = await git(['status', '--porcelain', '-z', '--untracked-files=all', STATUS_NESTED_GIT_ARG]);
+        const nested = await nestedRepositoryState(executor, worktreePath, GIT_TIMEOUT_MS);
+        return run === null || run.exitCode !== 0 || nested !== 'absent' ? null : new Set(run.stdout.split('\0').filter((line) => line !== ''));
       };
       // Both sides of every conflicted barrel must carry the generated header (exact marker, or the marker
       // followed by a non-empty hexagen descriptive suffix).
@@ -3844,13 +3858,14 @@ export class WorkspaceAdapter implements WorkspacePort {
     hardened: boolean = false,
   ): Promise<{ outcome: 'read'; status: WorktreeStatusCounts } | { outcome: 'unknown'; reason: string }> {
     const statusRun = hardened
-      ? await runRemovalGitRead(executor, worktreePath, ['status', '--porcelain', '--untracked-files=all'])
+      ? await runRemovalGitRead(executor, worktreePath, ['status', '--porcelain', '--untracked-files=all', STATUS_NESTED_GIT_ARG])
       : await executor.run(
           pinnedLocalGitArgv(worktreePath, [
             '--no-optional-locks',
             'status',
             '--porcelain',
             '--untracked-files=all',
+            STATUS_NESTED_GIT_ARG,
           ]),
           { timeoutMs: GIT_TIMEOUT_MS },
         );
@@ -3859,6 +3874,18 @@ export class WorkspaceAdapter implements WorkspacePort {
     }
     if (statusRun.exitCode !== 0) {
       return { outcome: 'unknown', reason: 'git status failed' };
+    }
+    const nested = await nestedRepositoryState(
+      executor,
+      worktreePath,
+      GIT_TIMEOUT_MS,
+      hardened ? removalGitReadArgv : pinnedLocalGitArgv,
+    );
+    if (nested !== 'absent') {
+      return {
+        outcome: 'unknown',
+        reason: nested === 'present' ? 'a nested repository is checked out' : 'nested repositories could not be read',
+      };
     }
     return { outcome: 'read', status: parseWorktreeStatusCounts(statusRun.stdout) };
   }
@@ -4041,7 +4068,7 @@ export class WorkspaceAdapter implements WorkspacePort {
         { timeoutMs: GIT_TIMEOUT_MS },
       ),
       executor.run(
-        pinnedLocalGitArgv(worktreePath, ['status', '--porcelain', '--untracked-files=all']),
+        pinnedLocalGitArgv(worktreePath, ['status', '--porcelain', '--untracked-files=all', STATUS_NESTED_GIT_ARG]),
         { timeoutMs: GIT_TIMEOUT_MS },
       ),
       executor.run(pinnedLocalGitArgv(clonePath, ['worktree', 'list', '--porcelain']), {
@@ -4085,7 +4112,14 @@ export class WorkspaceAdapter implements WorkspacePort {
       head === baseCommit &&
       statusRun.stdout.trim() === '' &&
       listedMatches;
-    return exactlyPrepared
+    if (!exactlyPrepared) {
+      return { outcome: 'refused', reason: 'path-exists-other' };
+    }
+    const nested = await nestedRepositoryState(executor, worktreePath, GIT_TIMEOUT_MS);
+    if (nested === 'unknown') {
+      return { outcome: 'unknown' };
+    }
+    return nested === 'absent'
       ? { outcome: 'already-prepared' }
       : { outcome: 'refused', reason: 'path-exists-other' };
   }
