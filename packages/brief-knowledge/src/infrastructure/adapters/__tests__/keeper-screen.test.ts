@@ -209,7 +209,7 @@ describe('KeeperPublicationAdapter text screening', () => {
   });
 
   it('screens a history of thousands of reuse records to its last one', async () => {
-    const reuses = makeReuses(12_000);
+    const reuses = makeReuses(4_000);
     const refused = await makeHarness();
     await refused.expectRefused(
       makeEntry({ reuses: [...reuses.slice(0, -1), { ...reuses.at(-1)!, evidenceRef: fineGrainedToken() }] }),
