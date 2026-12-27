@@ -300,6 +300,29 @@ describe('trial report', () => {
     });
   });
 
+  it('the last appended conduct entry decides the run state when timestamps skew', async () => {
+    await assignWorkOrder(dir, 'epsilon', 'a', 'wo-7');
+    await seedStores(dir, {
+      attempts: [attempt('attempt-9', 'wo-7', { usage: usage(1) })],
+      runs: [laneRun(runId(7), 'wo-7')],
+      conduct: [
+        conduct(runId(7), 'merged', '2026-12-01T12:00:00.000Z', ulid(17)),
+        conduct(runId(7), 'stopped', '2026-12-01T11:00:00.000Z', ulid(18)),
+      ],
+    });
+
+    const result = await run(['report', '--trial', 'epsilon'], dir);
+
+    expect(result.code).toBe(0);
+    expect(armsOf(result)[0]).toMatchObject({
+      arm: 'a',
+      units: 1,
+      merged: 0,
+      mergeRate: 0,
+      meanMinutesToMerge: 'unknown',
+    });
+  });
+
   it('refuses when a store cannot be read', async () => {
     await assignWorkOrder(dir, 'delta', 'a', 'wo-6');
     await seedStores(dir, {

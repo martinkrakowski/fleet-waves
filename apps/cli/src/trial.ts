@@ -841,7 +841,7 @@ function meanMinutesToMerge(samples: readonly number[]): number | 'unknown' {
   return roundTo(mean, 2);
 }
 
-/** The last conduct entry of one run by recorded time, and the state it names. */
+/** The last conduct entry of one run in journal append order, and the state it names. */
 function lastConductEntry(
   runId: string,
   entries: readonly LaneRunJournalEntryRecord[],
@@ -849,9 +849,7 @@ function lastConductEntry(
   let last: LaneRunJournalEntryRecord | null = null;
   for (const entry of entries) {
     if (entry.kind !== 'conduct' || entry.runId !== runId) continue;
-    if (last === null || Date.parse(entry.recordedAtIso) >= Date.parse(last.recordedAtIso)) {
-      last = entry;
-    }
+    last = entry;
   }
   return last;
 }
