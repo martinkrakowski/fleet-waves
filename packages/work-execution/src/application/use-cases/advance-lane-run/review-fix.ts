@@ -30,7 +30,7 @@ import { isOwnedPath } from '../../../domain/park-class.js';
 import { failingTestReportsOf, failingTestReportText } from '../../../domain/gate-failure-report.js';
 import type { FailingTestReport } from '../../../domain/gate-failure-report.js';
 import { outsideOwnedBriefText, outsideOwnedGateOf, parkFailingOutsideOwned } from './outside-owned.js';
-import { isNonFinalLaneRunOutcome, type LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
+import { isNonFinalLaneRunOutcome, LANE_RUN_JOURNAL_OUTCOMES, type LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { LaneRunReviewKind } from '../../../domain/lane-run-review-facts.js';
 import {
   isLaneRunReviewUnreachableDetail,
@@ -1328,22 +1328,48 @@ function detachedRequestIdOf(ctx: AdvanceStepContext, key: string): string {
 
 const INLINE_REVIEW_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
 
+/** True only for a stored outcome value this release knows and treats as final. */
+function isKnownFinalJournalOutcome(outcome: unknown): boolean {
+  return (
+    typeof outcome === 'string' &&
+    (LANE_RUN_JOURNAL_OUTCOMES as readonly string[]).includes(outcome) &&
+    !isNonFinalLaneRunOutcome(outcome)
+  );
+}
+
 /**
  * True when `id` is already spent: an intent carries it, and its key has no
  * final result or its latest final result is anything but `review-passed`.
+ * Journal data is checked before it is trusted: keys parse, outcomes are known
+ * final tokens, and the passing reason is a string.
  */
 function inlineReviewRequestIdSpent(entries: readonly LaneRunJournalEntryRecord[], id: string): boolean {
   for (const intent of entries) {
-    if (intent.kind !== 'intent' || intent.mintedId !== id) {
+    if (
+      intent.kind !== 'intent' ||
+      typeof intent.mintedId !== 'string' ||
+      intent.mintedId !== id ||
+      parseLaneRunKey(intent.key) === null
+    ) {
       continue;
     }
     let latestFinal: LaneRunJournalEntryRecord | null = null;
     for (const entry of entries) {
-      if (entry.kind === 'result' && entry.key === intent.key && !isNonFinalLaneRunOutcome(entry.outcome)) {
-        latestFinal = entry;
+      if (
+        entry.kind !== 'result' ||
+        entry.key !== intent.key ||
+        parseLaneRunKey(entry.key) === null ||
+        !isKnownFinalJournalOutcome(entry.outcome)
+      ) {
+        continue;
       }
+      latestFinal = entry;
     }
-    if (latestFinal === null || latestFinal.reasonCode !== 'review-passed') {
+    if (
+      latestFinal === null ||
+      typeof latestFinal.reasonCode !== 'string' ||
+      latestFinal.reasonCode !== 'review-passed'
+    ) {
       return true;
     }
   }
