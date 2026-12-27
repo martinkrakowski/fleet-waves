@@ -575,9 +575,9 @@ export interface ConductorPolicy {
   readonly workOrders?: ConductorWorkOrdersPolicy;
   /**
    * Whether the conductor starts approved work by itself, and within which limits; default off.
-   * Nothing reads it yet, and it is not part of the conductor revision yet. Remove the key before
-   * rolling back to a build that does not know it: that build refuses the whole installation as
-   * invalid because of the unknown key.
+   * Nothing acts on it yet; the conductor revision names the block only while it is on. Remove the
+   * key before rolling back to a build that does not know it: that build refuses the whole
+   * installation as invalid because of the unknown key.
    */
   readonly autoStart?: ConductorAutoStartPolicy;
 }
