@@ -4,18 +4,18 @@
  * KeeperPublicationAdapter implements KeeperPublicationPort: attributed
  * keeper entries go to an injected publish callback or an optional local
  * shelf file (`keepers-shelf.json`) under stateDir. Before any provider
- * runs, every string value of the entry (path prefixes, checker id and all
- * other fields included) is scanned raw and whitespace-folded against
+ * runs, every string value and every object key of the entry (path prefixes,
+ * checker id and unknown fields included) is scanned raw and whitespace-folded against
  * `containsSecretShape` and `LANE_DIFF_SECRET_PATTERNS`; a matching entry is
- * refused with `retryable: false` and written nowhere. An entry too large or
- * too deeply nested to check is refused the same way, with its own reason.
+ * refused with `retryable: false` and written nowhere. An entry over 10 MB
+ * in its stored JSON form, or nested deeper than 64 levels, is refused the
+ * same way, each with its own reason.
  * When an injected publish callback fails or throws and fallbackToShelfFile
  * is enabled, entries are also appended to stateDir/keepers-shelf.json for
  * reconciliation. Failed delivery is returned for reconciliation —
  * publication never throws and never rejects otherwise acceptable work.
  */
 
-import { constants } from 'node:buffer';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -159,40 +159,57 @@ export class KeeperPublicationAdapter implements KeeperPublicationPort {
 }
 
 const SECRET_REASON = 'keeper text matches a secret pattern; not published';
-const TOO_LARGE_REASON = 'keeper entry is too large or too deeply nested to check; not published';
+const TOO_LARGE_REASON = 'keeper entry is larger than 10 MB in its stored form; not published';
+const TOO_DEEP_REASON = 'keeper entry is nested deeper than 64 levels; not published';
 
-/** An entry nests three levels; the margin leaves room for new fields while keeping the walk's recursion small. */
-const MAX_SCREEN_DEPTH = 64;
+/** The entry itself is level 0. An ordinary one nests two levels below it; the margin is for new fields. */
+const MAX_ENTRY_DEPTH = 64;
 
-/**
- * The entry store reads its file as one string, so no stored entry can be
- * longer than this. `measure` counts at most the entry's JSON length, so every
- * entry the store can hold is within the bound.
- */
-const MAX_SCREEN_SIZE = constants.MAX_STRING_LENGTH;
+/** Bytes of the entry in the JSON text a shelf file with this one entry holds. */
+const MAX_STORED_BYTES = 10_000_000;
 
-/** The reason the entry must not be published, or null. The size is settled before any text is scanned. */
+/** The reason the entry must not be published, or null. The bounds are settled before any text is scanned. */
 function screenEntry(entry: KnowledgeEntryRecord): string | null {
-  if (measure(entry, 0) > MAX_SCREEN_SIZE) return TOO_LARGE_REASON;
+  const refusal = walkBounds(entry, 0, { left: MAX_STORED_BYTES });
+  if (refusal !== null) return refusal;
+  if (!fitsStoredForm(entry)) return TOO_LARGE_REASON;
   return hasSecretText(entry) ? SECRET_REASON : null;
 }
 
-/** One per value plus the length of every string; Infinity once a bound is passed. */
-function measure(value: unknown, depth: number): number {
-  if (depth > MAX_SCREEN_DEPTH) return Infinity;
-  if (typeof value === 'string') return 1 + value.length;
-  let size = 1;
+/**
+ * The depth, and a first estimate of the size that is never above the stored
+ * one, so that a far larger entry is refused without being serialized.
+ */
+function walkBounds(value: unknown, depth: number, budget: { left: number }): string | null {
+  if (depth > MAX_ENTRY_DEPTH) return TOO_DEEP_REASON;
+  budget.left -= typeof value === 'string' ? value.length + 1 : 1;
+  if (budget.left < 0) return TOO_LARGE_REASON;
   for (const child of childrenOf(value)) {
-    size += measure(child, depth + 1);
-    if (size > MAX_SCREEN_SIZE) return Infinity;
+    const refusal = walkBounds(child, depth + 1, budget);
+    if (refusal !== null) return refusal;
   }
-  return size;
+  return null;
 }
 
-/** True when any string value matches, raw or folded. Call only on a measured value: the depth is not checked here. */
+/** Measures the text itself: escapes, keys, indentation and multi-byte characters all count. */
+function fitsStoredForm(entry: KnowledgeEntryRecord): boolean {
+  try {
+    return Buffer.byteLength(JSON.stringify([entry], null, 2), 'utf8') <= MAX_STORED_BYTES;
+  } catch (error) {
+    // The text would be longer than one string can be.
+    if (error instanceof RangeError) return false;
+    throw error;
+  }
+}
+
+/** True when any string value or object key matches. Call only on an entry within the bounds. */
 function hasSecretText(value: unknown): boolean {
   if (typeof value === 'string') return matchesSecretText(value);
-  return childrenOf(value).some(hasSecretText);
+  return keysOf(value).some(matchesSecretText) || childrenOf(value).some(hasSecretText);
+}
+
+function keysOf(value: unknown): readonly string[] {
+  return value === null || typeof value !== 'object' || Array.isArray(value) ? [] : Object.keys(value);
 }
 
 function childrenOf(value: unknown): readonly unknown[] {
@@ -205,22 +222,7 @@ const FOLDABLE = /\s\s|[^\S ]/;
 
 function matchesSecretText(text: string): boolean {
   if (matchesSecretShape(text)) return true;
-  return FOLDABLE.test(text) && matchesSecretShape(foldInPieces(text));
-}
-
-const FOLD_PIECE_LENGTH = 2 ** 20;
-
-/** `normaliseForScreen` piece by piece: folding a very long text in one call needs many times its size in memory. */
-function foldInPieces(text: string): string {
-  const pieces: string[] = [];
-  let afterSpace = false;
-  for (let start = 0; start < text.length; start += FOLD_PIECE_LENGTH) {
-    const piece = normaliseForScreen(text.slice(start, start + FOLD_PIECE_LENGTH));
-    // A whitespace run cut by the piece boundary still folds to one space.
-    pieces.push(afterSpace && piece.startsWith(' ') ? piece.slice(1) : piece);
-    afterSpace = piece.endsWith(' ');
-  }
-  return pieces.join('');
+  return FOLDABLE.test(text) && matchesSecretShape(normaliseForScreen(text));
 }
 
 function matchesSecretShape(text: string): boolean {
