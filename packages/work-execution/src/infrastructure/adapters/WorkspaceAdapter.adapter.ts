@@ -382,7 +382,7 @@ function removalActivityExecutor(executor: CommandExecutorPort): CommandExecutor
 // it, that is gone or answers `No such process`. Such an entry (often `net`) goes away only when its process ends, and
 // a process gives up its cwd before that; `find` still reads the cwd of every other process.
 const CWD_PERMISSION_DENIED_LINE =
-  /^find: [\u2018'`"]?\/proc\/[0-9]+(?:\/cwd[\u2019'`"]?: Permission denied|(?:\/[a-z_]+)?[\u2019'`"]?: No such (?:file or directory|process))$/;
+  /^find: [\u2018'`"]?\/proc\/\d+(?:\/cwd[\u2019'`"]?: Permission denied|(?:\/[a-z_]+)?[\u2019'`"]?: No such (?:file or directory|process))$/;
 
 /** True when every non-empty stderr line is a `Permission denied` on a `/proc/<pid>/cwd` link or names a process that ended. */
 export function onlyCwdPermissionDenied(stderr: string): boolean {
