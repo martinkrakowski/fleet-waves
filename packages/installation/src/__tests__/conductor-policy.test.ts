@@ -946,6 +946,44 @@ describe('policy.conductor.reviewQueueCap', () => {
   });
 });
 
+describe('policy.conductor.ciRerunFailedOnce', () => {
+  it('the rerun setting is off when absent', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY.ciRerunFailedOnce).toBe(false);
+    const parsed = parseV2Fixture(withConductor({ enabled: true }));
+    expect(Object.hasOwn(parsed.policy?.conductor ?? {}, 'ciRerunFailedOnce')).toBe(false);
+    const resolved = resolveConductorPolicy(parsed.policy);
+    expect(resolved.enabled).toBe(true);
+    expect(resolved.ciRerunFailedOnce).toBe(false);
+  });
+
+  it('keeps a boolean rerun setting as written', () => {
+    for (const ciRerunFailedOnce of [true, false]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, ciRerunFailedOnce }));
+      expect(parsed.policy?.conductor?.ciRerunFailedOnce).toBe(ciRerunFailedOnce);
+      expect(resolveConductorPolicy(parsed.policy)).toEqual({ ...DEFAULT_CONDUCTOR_POLICY, enabled: true, ciRerunFailedOnce });
+    }
+  });
+
+  it('refuses a rerun setting that is not a boolean', () => {
+    for (const ciRerunFailedOnce of ['true', 1, null, [], {}, { 0: true, length: 1 }]) {
+      expect(parseInstallation(withConductor({ enabled: true, ciRerunFailedOnce }))).toEqual({
+        ok: false,
+        errors: ['policy.conductor.ciRerunFailedOnce: must be a boolean'],
+      });
+      expect(resolveConductorPolicy({ conductor: { enabled: true, ciRerunFailedOnce } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+  });
+
+  it('refuses a missing enabled, and an unknown or reserved key, beside the rerun setting', () => {
+    expect(parseInstallation(withConductor({ ciRerunFailedOnce: true })).ok).toBe(false);
+    expect(resolveConductorPolicy({ conductor: { ciRerunFailedOnce: true } } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    for (const key of ['ciRerunFailedOnces', '__proto__', 'constructor', 'prototype']) {
+      const block: unknown = JSON.parse(`{"enabled":true,"ciRerunFailedOnce":true,"${key}":true}`);
+      expect(parseInstallation(withConductor(block))).toEqual({ ok: false, errors: ['policy.conductor: unknown key'] });
+    }
+  });
+});
+
 describe('policy.conductor.maxSeatParks', () => {
   it('defaults to 3 and keeps the default conductor revision', () => {
     expect(DEFAULT_CONDUCTOR_POLICY.maxSeatParks).toBe(3);
