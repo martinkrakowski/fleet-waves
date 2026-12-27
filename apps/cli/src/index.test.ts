@@ -797,6 +797,8 @@ describe('CLI installation wiring', () => {
       });
       await rendered;
       (props as unknown as { onAction: (action: string) => void }).onAction('prev');
+      await vi.waitFor(() => expect((props as unknown as { title: string }).title).toBe('Watch'));
+      (props as unknown as { onAction: (action: string) => void }).onAction('prev');
       await vi.waitFor(() => expect((props as unknown as { title: string }).title).toBe('To-do'));
       (props as unknown as { onAction: (action: string) => void }).onAction('prev');
       await vi.waitFor(() => expect(requests).toHaveLength(1));
@@ -806,7 +808,7 @@ describe('CLI installation wiring', () => {
 
       const help = createMockIo();
       await runCli(['help'], help.io, runtime);
-      expect(help.stdout.join('')).toContain('tui [--thread-id <id>]');
+      expect(help.stdout.join('')).toContain('tui [--thread-id <id>] [--run-id <id>]');
       expect(help.stdout.join('')).not.toContain('the shell never writes');
     });
   });
