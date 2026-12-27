@@ -171,6 +171,14 @@ export type FindLatestReceiptOfKindResult =
   | { readonly outcome: 'not-found' }
   | { readonly outcome: 'unavailable'; readonly reason: 'invalid-request' | 'not-configured' | 'unreadable' | 'receipt-mismatch' };
 
+export interface ReviewStandingRequest {
+  readonly attemptId: string;
+  readonly candidateHeadSha: string;
+}
+
+/** `failed`: some receipt on the attempt's assessment at the head still fails it. `unreadable` is never `clear`. */
+export type ReviewStandingResult = { readonly outcome: 'clear' | 'failed' | 'unreadable' };
+
 /**
  * KF-33b2: the conductor's out-of-scope dispositions for one failed review
  * receipt. The ids are the receipt-scoped finding ids; the head is the
@@ -208,6 +216,8 @@ export interface ReviewRequestPort {
    * one the evidence store recorded, never the one with the greatest
    * `completedAtIso` (a receipt without a kind never matches). Read-only.
    */
+  /** Every receipt of the attempt's assessment at the head, of any kind. Absent reads as unreadable. */
+  readReviewStandingAt?(request: ReviewStandingRequest): Promise<ReviewStandingResult>;
   findLatestReceiptOfKind(request: FindLatestReceiptOfKindRequest): Promise<FindLatestReceiptOfKindResult>;
   /**
    * KF-33b2: record `out-of-scope` dispositions for the receipt-scoped finding

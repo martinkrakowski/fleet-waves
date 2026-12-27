@@ -392,7 +392,8 @@ function blockersAllowReviewRouting(
  * Whether the head's assessment, refused only for having no review, is owed one: a fix round that changed nothing.
  * The head's passed reviews are then filed under an earlier attempt, and the decider reads them as done. They are
  * never counted for this attempt (its brief and implementer differ); the review is asked for again. A failed
- * review of the head in an earlier round, or anything unreadable, owes nothing: the run parks. This round's
+ * review of the head in an earlier round, a failing receipt on an earlier attempt's assessment (one recorded from
+ * outside is in no journal), or anything unreadable, owes nothing: the run parks. This round's
  * reviews are not read here: the one asked for stays owed until the head is assessed again, whatever it said.
  */
 async function reviewOwedAt(
@@ -427,15 +428,21 @@ async function reviewOwedAt(
     return false;
   }
   try {
+    let unchanged = false;
     for (const attemptId of record.attemptIds) {
-      if (attemptId !== latest.id && (await ctx.deps.attemptRepo.findAttemptById(attemptId))?.artifacts?.headCommit === head) {
-        return true;
+      if (attemptId === latest.id) {
+        continue;
       }
+      const standing = await ctx.deps.reviewRequest?.readReviewStandingAt?.({ attemptId, candidateHeadSha: head });
+      if (standing?.outcome !== 'clear') {
+        return false;
+      }
+      unchanged ||= (await ctx.deps.attemptRepo.findAttemptById(attemptId))?.artifacts?.headCommit === head;
     }
+    return unchanged;
   } catch {
     return false;
   }
-  return false;
 }
 
 /**

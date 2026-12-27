@@ -8,6 +8,7 @@ import {
   AssessHeadAcceptanceUseCase,
   EvidenceAssessment,
   EvidenceAssessmentRepositoryAdapter,
+  InspectAcceptanceEvidenceUseCase,
   OpenEvidenceAssessmentUseCase,
   assessmentIdForAttempt,
   type ReviewReceiptRecord,
@@ -24,6 +25,7 @@ import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/Attem
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
+import { ReviewRequestAdapter } from '../../../infrastructure/adapters/ReviewRequestAdapter.adapter.js';
 import { ReviewAssessmentAdapter } from '../../../infrastructure/adapters/ReviewAssessmentAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
@@ -56,8 +58,12 @@ interface Options {
   readonly reviewSeats?: readonly string[];
   /** The policy revision of the first attempt's assessment; the run's by default. */
   readonly firstPolicy?: string;
-  /** The first attempt's code review raised an unresolved blocker. */
+  /** The first attempt's code review raised an unresolved blocker, journalled as failed. */
   readonly blocker?: boolean;
+  /** A blocker is on the first attempt's assessment only: the journal reads passed, and a later receipt passes. */
+  readonly receiptOnlyBlocker?: boolean;
+  /** The first attempt's assessment cannot be read back for its receipts. */
+  readonly unreadableReceipts?: boolean;
   /** Every review requested from the conductor raises a blocker. */
   readonly newBlocker?: boolean;
 }
@@ -197,6 +203,14 @@ async function scenario(options: Options = {}) {
     candidateHeadSha: receipt.candidateHeadSha, verdict: receipt.result === 'pass' ? 'passed' : 'failed', findings: receipt.findings,
   });
 
+  const inspector = new InspectAcceptanceEvidenceUseCase({ repo: assessments });
+  const receipts = new ReviewRequestAdapter({
+    inspectAcceptanceEvidence: async (request) => {
+      if (options.unreadableReceipts === true) throw new Error('unreadable');
+      return inspector.inspectAcceptanceEvidence(request);
+    },
+  });
+
   let slowRuns = 0;
   const deps = {
     runRepo,
@@ -233,6 +247,7 @@ async function scenario(options: Options = {}) {
         return { outcome: 'receipt', receipt: answerOf(stored) };
       },
       findReviewReceipt: async () => ({ outcome: 'not-found' }),
+      readReviewStandingAt: (request: { attemptId: string; candidateHeadSha: string }) => receipts.readReviewStandingAt(request),
       findLatestReceiptOfKind: async (request: { attemptId: string; kind: string }) => {
         const record = await assessments.findAssessmentById(assessmentIdForAttempt(request.attemptId));
         const found = record?.reviewReceipts.filter((receipt) => receipt.kind === request.kind).at(-1);
@@ -265,6 +280,11 @@ async function scenario(options: Options = {}) {
     await step(stepKey(0, 'code-review'), 'review-passed');
   }
   await recordReview('attempt-1', 'review-first', 'code-review', 'qwen-4', options.blocker === true);
+  if (options.receiptOnlyBlocker === true) {
+    // As `evidence record-review` writes it: no journal entry. A later passing receipt does not clear it.
+    await recordReview('attempt-1', 'review-outside', 'code-review', 'mistral-9', true);
+    await recordReview('attempt-1', 'review-later', 'code-review', 'qwen-4');
+  }
   await conduct('accepting');
 
   // The failing slow test is in the lane's package but in no owned path.
@@ -371,6 +391,17 @@ describe('a fix round that changed nothing (unchanged head)', () => {
     expect(await run.toEnd()).toMatchObject(REFUSED);
     expect(run.reviews).toEqual([]);
     expect(await run.accepts()).toEqual(['slow-gate', 'review-missing']);
+  });
+
+  it.each([
+    ['a failed receipt the journal does not name', { receiptOnlyBlocker: true }],
+    ['an assessment that cannot be read', { unreadableReceipts: true }],
+  ])('owes no review, and accepts nothing, when an earlier attempt has %s', async (_name, options) => {
+    const run = await scenario(options);
+    await firstSlowFailure(run);
+    await run.fixRound();
+    expect(await run.toEnd()).toMatchObject(REFUSED);
+    expect(run.reviews).toEqual([]);
   });
 
   it('takes a blocker the new review raises to the next fix round', async () => {
