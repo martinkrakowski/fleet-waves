@@ -34,7 +34,7 @@ const PRESENT = new Set([`${ROOT}/.lane/brief.md`, `${ROOT}/out/result.json`]);
 
 const ok = (stdout = ''): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
 
-/** Scripted ssh answers for the six commands inspectWorktree issues. */
+/** Scripted ssh answers for the commands inspectWorktree issues. */
 function sshRun(calls: string[][], failOn?: string, config?: Partial<CommandRunResult>) {
   return async (argv: readonly string[]): Promise<CommandRunResult> => {
     calls.push([...argv]);
@@ -43,6 +43,7 @@ function sshRun(calls: string[][], failOn?: string, config?: Partial<CommandRunR
       return { exitCode: null, signal: 'SIGKILL', stdout: '', stderr: '', error: 'timeout' };
     }
     if (argv[0] === 'test') return { ...ok(), exitCode: PRESENT.has(argv[2] ?? '') ? 0 : 1 };
+    if (argv.includes('ls-files')) return ok();
     if (argv.includes('rev-parse')) return ok(`${HEAD}\n`);
     if (argv.includes('status')) return ok(STATUS);
     return { exitCode: 2, signal: null, stdout: '', stderr: 'unexpected' };
@@ -85,17 +86,18 @@ afterEach(() => {
 });
 
 describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () => {
-  it('with a plain ssh executor inspectWorktree issues exactly the commands it issues today', async () => {
+  it('with a plain ssh executor inspectWorktree issues exactly the pinned commands', async () => {
     const calls: string[][] = [];
     const adapter = new WorkspaceAdapter({ executor: { run: sshRun(calls) } as CommandExecutorPort });
     const inspection = await adapter.inspectWorktree(request);
     const pinned = ['env', ...CLONE_LOCAL_GIT_ENV_VARS, 'git', '-C', ROOT, ...CLONE_GIT_CONFIG_PINS];
-    expect(calls.slice(0, 3)).toEqual([
+    expect(calls.slice(0, 4)).toEqual([
       [...pinned, 'config', '-z', '--local', '--includes', '--name-only', '--list'],
+      [...pinned, 'ls-files', '-z', '--stage'],
       [...pinned, 'rev-parse', 'HEAD'],
-      [...pinned, '--no-optional-locks', '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '-uall'],
+      [...pinned, '--no-optional-locks', 'status', '--porcelain=v1', '-uall', '--ignore-submodules=dirty'],
     ]);
-    expect(calls.slice(3).map((argv) => argv.slice(0, 3).join(' '))).toEqual([
+    expect(calls.slice(4).map((argv) => argv.slice(0, 3).join(' '))).toEqual([
       `test -e ${ROOT}/.lane/brief.md`,
       `test -e ${ROOT}/.lane/brief-manifest.json`,
       `test -e ${ROOT}/.lane/notes.md`,
@@ -137,7 +139,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     const { adapter, verb, sshCalls } = setup('on', { ok: false, kind: 'transport', reason: 'down' });
     const { verbFallbacks, shadowMismatches } = await counted(() => adapter.inspectWorktree(request));
     expect(verb).toHaveBeenCalledTimes(1);
-    expect(sshCalls).toHaveLength(8);
+    expect(sshCalls).toHaveLength(9);
     expect(verbFallbacks).toBe(1);
     expect(shadowMismatches).toBe(0);
   });
@@ -184,7 +186,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
         inspection = await adapter.inspectWorktree(request);
       });
       expect(inspection?.checkedOutCommit).toBe(HEAD);
-      expect(sshCalls).toHaveLength(8);
+      expect(sshCalls).toHaveLength(9);
       expect(shadowMismatches).toBe(1);
       expect(verbFallbacks).toBe(0);
     }
@@ -236,7 +238,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     const on = setup('on', short);
     const onCounts = await counted(() => on.adapter.inspectWorktree(request));
     expect(onCounts.verbFallbacks).toBe(1);
-    expect(on.sshCalls).toHaveLength(8);
+    expect(on.sshCalls).toHaveLength(9);
     const shadow = setup('shadow', short);
     const shadowCounts = await counted(() => shadow.adapter.inspectWorktree(request));
     expect(shadowCounts).toMatchObject({ shadowMismatches: 1, verbFallbacks: 0 });
@@ -247,7 +249,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     const many = Array.from({ length: 300 }, (_, index) => `out/f${index}.json`);
     const inspection = await adapter.inspectWorktree({ ...request, expectedArtifactPaths: many });
     expect(verb).not.toHaveBeenCalled();
-    expect(sshCalls.length).toBe(3 + RESIDUE.length + many.length);
+    expect(sshCalls.length).toBe(4 + RESIDUE.length + many.length);
     expect(inspection.missingExpectedArtifacts).toHaveLength(many.length);
     // A dotted but contained path is normalised before it reaches the verb.
     const dotted = setup('on', verbAnswer({ exists: [true, false, false, true, false] }));
@@ -312,8 +314,9 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     const gitCalls = calls.filter((argv) => argv.includes('git') && !argv.includes('config'));
     const pinned = ['env', ...CLONE_LOCAL_GIT_ENV_VARS, 'git', '-C', ROOT, ...CLONE_GIT_CONFIG_PINS];
     expect(gitCalls).toEqual([
+      [...pinned, 'ls-files', '-z', '--stage'],
       [...pinned, 'rev-parse', 'HEAD'],
-      [...pinned, '--no-optional-locks', '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '-uall'],
+      [...pinned, '--no-optional-locks', 'status', '--porcelain=v1', '-uall', '--ignore-submodules=dirty'],
     ]);
   });
 
@@ -321,7 +324,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     for (const head of ['a', 'a'.repeat(39), 'A'.repeat(40), 'g'.repeat(40), `${HEAD}0`]) {
       const { adapter, sshCalls } = setup('on', verbAnswer({ head }));
       const inspection = await adapter.inspectWorktree(request);
-      expect(sshCalls).toHaveLength(8);
+      expect(sshCalls).toHaveLength(9);
       expect(inspection.checkedOutCommit).toBe(HEAD);
     }
     const sha256 = 'c'.repeat(64);
@@ -333,7 +336,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     for (const over of [{ status: STATUS }, { exists: [true, false, false, 1, false] }, { exists: 'no' }]) {
       const { adapter, sshCalls } = setup('on', verbAnswer(over));
       await adapter.inspectWorktree(request);
-      expect(sshCalls).toHaveLength(8);
+      expect(sshCalls).toHaveLength(9);
     }
   });
 

@@ -85,6 +85,7 @@ import {
   CommitEditOnlyAttemptUseCase,
   CommitSeatSelectionUseCase,
   type FreeSeatBarResolver,
+  type BudgetRestingResolver,
   type SeatCatalogPort,
   DropHeldWorkOrderUseCase,
   ListHeldWorkOrdersUseCase,
@@ -999,6 +1000,8 @@ export interface FleetCliRuntime {
     readonly commitSeatSelection: CommitSeatSelectionUseCase;
     /** CB17: the free seat ids a work order's project may not use (its profile's `allowFreeSeats`). */
     readonly freeSeatBar: FreeSeatBarResolver;
+    /** The seats over their daily request budget at the current time. */
+    readonly budgetResting: BudgetRestingResolver;
     /** A role's chain and the seats of it turned off at `nowIso`. */
     readonly turnedOffSeats: (
       role: 'implementer' | 'fix' | 'reviewer',

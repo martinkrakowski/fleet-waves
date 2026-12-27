@@ -715,14 +715,11 @@ function isFindingDispositionedOutOfScope(
   );
 }
 
-/** Whether a read-only fail has every blocking finding dispositioned out-of-scope. */
-function isFailFullyDispositioned(
+/** Whether every blocking finding of the receipt is dispositioned out-of-scope for it. */
+function blockingFindingsOutOfScope(
   later: ReviewReceiptRecord,
   record: EffectiveReviewReceiptsInput,
 ): boolean {
-  if (later.readOnlyVerified !== true || later.result !== 'fail' || later.findings.length === 0) {
-    return false;
-  }
   return later.findings.every((finding) => {
     if (isMinorOrNitSeverity(finding.severity)) {
       return true;
@@ -732,6 +729,40 @@ function isFailFullyDispositioned(
     }
     return isFindingDispositionedOutOfScope(finding, later, record);
   });
+}
+
+/** Whether a read-only fail has every blocking finding dispositioned out-of-scope. */
+function isFailFullyDispositioned(
+  later: ReviewReceiptRecord,
+  record: EffectiveReviewReceiptsInput,
+): boolean {
+  return (
+    later.readOnlyVerified === true &&
+    later.result === 'fail' &&
+    later.findings.length > 0 &&
+    blockingFindingsOutOfScope(later, record)
+  );
+}
+
+/**
+ * Whether only its scope keeps a verified receipt from blocking its head: it raised at least one blocking finding,
+ * and every one is resolved `out-of-scope` for this receipt, head and assessment. A finding resolved as `fixed` or
+ * `refuted`, an id that two receipts hold, a disposition of another head, and anything unreadable are `false`.
+ */
+export function isReviewClearedByScope(
+  receipt: ReviewReceiptRecord,
+  record: EffectiveReviewReceiptsInput,
+): boolean {
+  try {
+    return (
+      receipt.readOnlyVerified === true &&
+      (receipt.result === 'fail' || receipt.result === 'pass') &&
+      receipt.findings.some((finding) => isBlockingFindingSeverity(finding.severity)) &&
+      blockingFindingsOutOfScope(receipt, record)
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** Whether a later receipt clears an earlier superseded one: about the assessment, independent, and passed. */
