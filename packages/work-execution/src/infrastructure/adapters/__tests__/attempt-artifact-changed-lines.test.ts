@@ -206,6 +206,7 @@ describe('AttemptArtifactAdapter.readChangedLineRanges', () => {
       'new lines from line zero': text(...FILE, '@@ -4 +0,2 @@', ...HUNK.slice(1)),
       'a number that is no safe integer': text(...FILE, '@@ -4 +9007199254740993,2 @@', ...HUNK.slice(1)),
       'an end that is no safe integer': text(...FILE, '@@ -4 +9007199254740991,2 @@', ...HUNK.slice(1)),
+      'a deletion whose end is no safe integer': text(...FILE, '@@ -4 +9007199254740991,0 @@', '-old'),
     };
     for (const [name, stdout] of Object.entries(unreadable)) {
       expect(await readText(stdout), name).toBeNull();

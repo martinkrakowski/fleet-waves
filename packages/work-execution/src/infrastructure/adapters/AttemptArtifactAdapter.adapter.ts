@@ -226,7 +226,7 @@ function diffHunkAt(lines: readonly string[], start: number): DiffStep<ChangedLi
     return null;
   }
   const [oldStart, oldCount, newStart, newCount] = [header[1], header[2] ?? '1', header[3], header[4] ?? '1'].map(Number) as [number, number, number, number];
-  const safe = [oldStart, oldCount, newStart, newCount, oldStart + oldCount, newStart + newCount].every(Number.isSafeInteger);
+  const safe = [oldStart, oldCount, newStart, newCount, oldStart + oldCount, newStart + Math.max(1, newCount)].every(Number.isSafeInteger);
   if (!safe || oldCount + newCount === 0 || (newCount > 0 && newStart === 0)) {
     return null;
   }
