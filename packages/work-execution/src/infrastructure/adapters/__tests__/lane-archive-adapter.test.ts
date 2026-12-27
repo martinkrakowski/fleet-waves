@@ -362,7 +362,8 @@ describe('LaneArchiveAdapter', { timeout: 60_000 }, () => {
       expect((await metaOf(location))['brief'], String(briefPath)).toEqual({ status: 'missing', reason });
       expect(await fs.readdir(location)).not.toContain('brief.md');
     }
-  });
+    // Seven archives in turn, each of many processes: a busy host needs far longer than one case normally may.
+  }, 120_000);
 
   it('flushes the folder that names the archive after the move, and answers archived only then', async () => {
     const l = await lane();

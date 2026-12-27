@@ -25,6 +25,14 @@ describe('resolveTestTimeoutMs', () => {
     expect(resolveTestTimeoutMs({ FLEET_V2_TEST_TIMEOUT_MS: ' 30000 ' })).toBe(30000);
   });
 
+  it('gives an e2e run 30 seconds by default, and a set value still wins', async () => {
+    const { resolveTestTimeoutMs } = await loadTimeout();
+    expect(resolveTestTimeoutMs({ FLEET_E2E_SSH: '1' })).toBe(30000);
+    expect(resolveTestTimeoutMs({ FLEET_E2E_SSH: '1', FLEET_V2_TEST_TIMEOUT_MS: ' ' })).toBe(30000);
+    expect(resolveTestTimeoutMs({ FLEET_E2E_SSH: '1', FLEET_V2_TEST_TIMEOUT_MS: '9000' })).toBe(9000);
+    expect(resolveTestTimeoutMs({ FLEET_E2E_SSH: '0' })).toBeUndefined();
+  });
+
   it('refuses null and undefined env', async () => {
     const { resolveTestTimeoutMs } = await loadTimeout();
     expect(() => resolveTestTimeoutMs(null as never)).toThrow('FLEET_V2_TEST_TIMEOUT_MS environment record must be an object');
