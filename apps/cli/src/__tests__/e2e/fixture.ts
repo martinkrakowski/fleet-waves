@@ -18,6 +18,7 @@ import { parseInstallation, writeInstallationV2 } from '@fleet/installation';
 import type { FleetInstallationV2 } from '@fleet/installation';
 import type { RunnerForAttemptHostSpec } from '@fleet/work-execution';
 import { claimPortPair, isPortCollisionFailure, releasePortPair } from './port-pair.js';
+import { recordFixtureDirectory } from './scenario-record.js';
 
 /** Settle sleep the e2e fixture gives the conductor's gate after it starts a detached job. */
 export const E2E_GATE_SETTLE_MS = 500;
@@ -433,6 +434,7 @@ export async function stopFixtureForwarders(configPath: string): Promise<void> {
 export async function startE2eFixture(): Promise<E2eFixture> {
   const e2eDir = resolveE2eDir();
   const ssh = runSshFixture(e2eDir, ['start']);
+  recordFixtureDirectory(ssh.dir);
   let fake: FakeServer | undefined;
   const sshConfigPath = path.join(ssh.home, '.ssh', 'config');
   const stopSshFixture = (): void => {

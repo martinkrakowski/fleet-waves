@@ -22,8 +22,13 @@ import {
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { ExecutionRunnerPort } from '../ports/out/ExecutionRunnerPort.out-port.js';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
+import {
+  recordAttemptUsageBestEffort,
+  type AttemptUsageRecordingDeps,
+} from './record-attempt-usage.js';
 
-export interface ReconcileAttemptDependencies {
+export interface ReconcileAttemptDependencies
+  extends Omit<AttemptUsageRecordingDeps, 'usageLog'> {
   readonly attemptRepo: AttemptRepositoryPort;
   readonly journal: ExecutionJournalPort;
   readonly runner: ExecutionRunnerPort;
@@ -153,6 +158,46 @@ async function appendJournalEntry(
   };
   await journal.appendJournalEntry(entry);
   return entry;
+}
+
+/**
+ * The answer when the session ended but its capacity could not be released:
+ * the attempt stays as it was, so a later reconcile tries again. A journal that
+ * fails too does not turn the answer into a throw.
+ */
+async function releaseFailed(
+  journal: ExecutionJournalPort,
+  attempt: AttemptRecord,
+  nowIso: string,
+): Promise<ReconcileAttemptResult> {
+  const reason = 'Session ended, but its capacity reservation could not be released';
+  try {
+    await appendJournalEntry(journal, {
+      attemptId: attempt.id,
+      workOrderId: attempt.workOrderId,
+      action: 'reconcile',
+      baseCommit: attempt.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'ambiguous',
+      sessionId: attempt.sessionId,
+      detail: reason,
+    });
+  } catch {
+    // The answer itself names the failure.
+  }
+  return { outcome: 'unknown', attempt, reason };
+}
+
+/** The journal text of an ended attempt; it names a recording gap, or usage that could not be read. */
+function endedDetail(recorded: AttemptRecord, gap: string | undefined): string {
+  const usage = recorded.usage ?? null;
+  const unavailable =
+    usage?.source === 'unavailable' ? `usage unavailable: ${usage.reason}` : undefined;
+  const missing = gap ?? unavailable;
+  return (
+    'Authoritative completion receipt matched' +
+    (missing !== undefined ? `; ${missing}` : '')
+  );
 }
 
 export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
@@ -514,8 +559,25 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
         completionReceipt: receipt,
         updatedAtIso: nowIso,
       };
+      // Release before saving the terminal record. A failed release must leave
+      // the attempt retryable: the conductor reconciles running attempts, but
+      // skips an attempt already recorded as ended.
+      try {
+        await deps.journal.releaseCapacityReservation(attempt.id, nowIso);
+      } catch {
+        return releaseFailed(deps.journal, attempt, nowIso);
+      }
       await deps.attemptRepo.saveAttempt(ended);
-      await deps.journal.releaseCapacityReservation(attempt.id, nowIso);
+      const { attempt: recorded, gap } = await recordAttemptUsageBestEffort({
+        attempt: ended,
+        nowIso,
+        attemptRepo: deps.attemptRepo,
+        deps: {
+          usage: deps.usage,
+          spendLedger: deps.spendLedger,
+          isProxy: deps.isProxy,
+        },
+      });
       await appendJournalEntry(deps.journal, {
         attemptId: attempt.id,
         workOrderId: attempt.workOrderId,
@@ -524,9 +586,9 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
         recordedAtIso: nowIso,
         status: 'completed',
         sessionId: attempt.sessionId,
-        detail: 'Authoritative completion receipt matched',
+        detail: endedDetail(recorded, gap),
       });
-      return { outcome: 'ended', attempt: ended, receipt };
+      return { outcome: 'ended', attempt: recorded, receipt };
     }
 
     if (status.workerCommand === 'active') {
