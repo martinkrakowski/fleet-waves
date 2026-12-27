@@ -101,15 +101,24 @@ export interface OrchestratorTickDetail {
   readonly appliedFor: string | null;
 }
 
+/**
+ * `complete` is false when the journal read passed over an unfinished line, as
+ * a stopped append leaves one: a record may then be missing from the answer.
+ */
 export type ReadOrchestratorTicksResult =
-  | { readonly outcome: 'ok'; readonly kind: 'list'; readonly summaries: readonly OrchestratorTickSummary[] }
+  | { readonly outcome: 'ok'; readonly kind: 'list'; readonly summaries: readonly OrchestratorTickSummary[]; readonly complete: boolean }
   | { readonly outcome: 'ok'; readonly kind: 'tick'; readonly tick: OrchestratorTickDetail }
-  | { readonly outcome: 'not-found' }
+  | { readonly outcome: 'not-found'; readonly complete: boolean }
   | { readonly outcome: 'absent' }
   | { readonly outcome: 'unknown'; readonly reason: 'invalid-request' | 'io' };
 
+export type OrchestratorTickReadJournal = Pick<
+  OrchestratorTickJournalPort,
+  'listWithDiagnostics' | 'getWithDiagnostics'
+>;
+
 export interface ReadOrchestratorTicksDependencies {
-  readonly journal: OrchestratorTickJournalPort | null;
+  readonly journal: OrchestratorTickReadJournal | null;
   readonly isProxy?: IsProxy;
 }
 
@@ -178,15 +187,20 @@ export class ReadOrchestratorTicksUseCase {
     }
     try {
       if (query.id !== undefined) {
-        const record = await journal.get(query.id);
+        const { record, skippedMalformedLines } = await journal.getWithDiagnostics(query.id);
         if (record === null) {
-          return { outcome: 'not-found' };
+          return { outcome: 'not-found', complete: skippedMalformedLines === 0 };
         }
         return { outcome: 'ok', kind: 'tick', tick: detailOf(record) };
       }
       const limit = query.limit === undefined ? DEFAULT_TICK_LIMIT : Number(query.limit);
-      const records = await journal.list({ limit });
-      return { outcome: 'ok', kind: 'list', summaries: records.map(summaryOf) };
+      const { records, skippedMalformedLines } = await journal.listWithDiagnostics({ limit });
+      return {
+        outcome: 'ok',
+        kind: 'list',
+        summaries: records.map(summaryOf),
+        complete: skippedMalformedLines === 0,
+      };
     } catch {
       return { outcome: 'unknown', reason: 'io' };
     }

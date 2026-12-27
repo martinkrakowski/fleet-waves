@@ -4,12 +4,12 @@ import { createCodec, type RootCodecSchema } from '@fleet/shared';
 import { describe, expect, it } from 'vitest';
 
 import type {
-  OrchestratorTickJournalPort,
   OrchestratorTickRecord,
 } from '../../ports/out/OrchestratorTickJournalPort.out-port.js';
 import {
   createOrchestratorTicksQueryCodec,
   ReadOrchestratorTicksUseCase,
+  type OrchestratorTickReadJournal,
 } from '../ReadOrchestratorTicksUseCase.use-case.js';
 
 const HOSTILE = 'MARK-' + 'HOSTILE-INPUT';
@@ -28,27 +28,27 @@ interface FakeJournalOptions {
   readonly onGet?: (tickId: string) => void;
   readonly listThrows?: boolean;
   readonly getThrows?: boolean;
+  readonly skippedMalformedLines?: number;
 }
 
-function fakeJournal(options: FakeJournalOptions = {}): OrchestratorTickJournalPort {
+function fakeJournal(options: FakeJournalOptions = {}): OrchestratorTickReadJournal {
   const records = options.records ?? [];
+  const skippedMalformedLines = options.skippedMalformedLines ?? 0;
   return {
-    append: async () => ({ ok: true }),
-    list: async (query) => {
+    listWithDiagnostics: async (query) => {
       options.onList?.(query);
       if (options.listThrows) {
         throw new Error(`MARK-JOURNAL-IO ${HOSTILE}`);
       }
-      return records.slice(0, query.limit);
+      return { records: records.slice(0, query.limit), skippedMalformedLines };
     },
-    get: async (tickId) => {
+    getWithDiagnostics: async (tickId) => {
       options.onGet?.(tickId);
       if (options.getThrows) {
         throw new Error(`MARK-JOURNAL-IO ${HOSTILE}`);
       }
-      return records.find((record) => record.tickId === tickId) ?? null;
+      return { record: records.find((record) => record.tickId === tickId) ?? null, skippedMalformedLines };
     },
-    prune: async () => 0,
   };
 }
 
@@ -117,6 +117,7 @@ describe('ReadOrchestratorTicksUseCase', () => {
       outcome: 'ok',
       kind: 'list',
       summaries: [summaryOf(newest), summaryOf(middle), summaryOf(oldest)],
+      complete: true,
     });
     expect(calls).toEqual([{ limit: 50 }]);
     expect(JSON.stringify(all)).not.toContain('reasoning');
@@ -128,6 +129,7 @@ describe('ReadOrchestratorTicksUseCase', () => {
       outcome: 'ok',
       kind: 'list',
       summaries: [summaryOf(newest), summaryOf(middle)],
+      complete: true,
     });
     expect(calls).toEqual([{ limit: 50 }, { limit: 2 }]);
   });
@@ -155,8 +157,23 @@ describe('ReadOrchestratorTicksUseCase', () => {
     expect(JSON.stringify(one)).not.toContain(SECRET);
 
     const missing = await useCase.execute({ id: ID_C });
-    expect(missing).toEqual({ outcome: 'not-found' });
+    expect(missing).toEqual({ outcome: 'not-found', complete: true });
     expect(gets).toEqual([ID_B, ID_C]);
+  });
+
+  it('marks a list and a missing tick as not complete when journal lines were skipped', async () => {
+    const useCase = new ReadOrchestratorTicksUseCase({
+      isProxy,
+      journal: fakeJournal({ records: [tick()], skippedMalformedLines: 1 }),
+    });
+    expect(await useCase.execute({})).toEqual({
+      outcome: 'ok',
+      kind: 'list',
+      summaries: [summaryOf(tick())],
+      complete: false,
+    });
+    expect(await useCase.execute({ id: ID_C })).toEqual({ outcome: 'not-found', complete: false });
+    expect(await useCase.execute({ id: ID_A })).toEqual({ outcome: 'ok', kind: 'tick', tick: tick() });
   });
 
   it('refuses a malformed id, limit or unknown key without echoing input', async () => {

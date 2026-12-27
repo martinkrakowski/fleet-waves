@@ -270,6 +270,72 @@ describe("GET /v1/orchestrator/ticks", () => {
     expect(snapshotDir(tempDir)).toEqual(before);
   });
 
+  function writeDayFile(content: string): void {
+    const dir = join(tempDir, "orchestrator-ticks");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "ticks-2026-12-19.jsonl"), content);
+  }
+
+  const TORN = JSON.stringify(tick({ tickId: ID_B })).slice(0, 60);
+
+  it("marks a list as not complete when the journal holds only an unfinished last line", async () => {
+    configureDurable();
+    writeDayFile(TORN);
+    const before = snapshotDir(tempDir);
+
+    const res = await get("/v1/orchestrator/ticks");
+    expect(res.status).toBe(200);
+    expect(res.body.code).toBe("OK");
+    expect(res.body.result).toEqual({ outcome: "ok", kind: "list", summaries: [], complete: false });
+    expect(snapshotDir(tempDir)).toEqual(before);
+  });
+
+  it("lists the good records and marks the list as not complete before an unfinished last line", async () => {
+    configureDurable();
+    writeDayFile(`${JSON.stringify(tick())}\n${TORN}`);
+    const before = snapshotDir(tempDir);
+
+    const res = await get("/v1/orchestrator/ticks");
+    expect(res.status).toBe(200);
+    expect(res.body.result?.complete).toBe(false);
+    expect((res.body.result?.summaries as Array<Record<string, unknown>>).map((item) => item.tickId)).toEqual([ID_A]);
+
+    const found = await get(`/v1/orchestrator/ticks?id=${ID_A}`);
+    expect(found.status).toBe(200);
+    expect(found.body.result?.kind).toBe("tick");
+
+    const missing = await get(`/v1/orchestrator/ticks?id=${ID_B}`);
+    expect(missing.status).toBe(404);
+    expect(missing.body.code).toBe("NOT_FOUND");
+    expect(missing.body.result).toEqual({ outcome: "not-found", complete: false });
+    expect(missing.text).not.toContain(ID_B);
+    expect(snapshotDir(tempDir)).toEqual(before);
+  });
+
+  it("answers 503 for a malformed line between good records", async () => {
+    configureDurable();
+    writeDayFile(`${JSON.stringify(tick())}\n${TORN}\n${JSON.stringify(tick({ tickId: ID_B }))}\n`);
+    for (const query of ["", `?id=${ID_MISSING}`]) {
+      const res = await get(`/v1/orchestrator/ticks${query}`);
+      expect(res.status, query).toBe(503);
+      expect(res.body.code, query).toBe("STORE_UNAVAILABLE");
+      expect(res.body.result, query).toBeNull();
+    }
+  });
+
+  it("marks a list as complete when every line was read", async () => {
+    configureDurable();
+    writeDayFile(`${JSON.stringify(tick())}\n`);
+    const res = await get("/v1/orchestrator/ticks");
+    expect(res.status).toBe(200);
+    expect(res.body.result?.complete).toBe(true);
+    expect(res.body.result?.summaries).toHaveLength(1);
+
+    const missing = await get(`/v1/orchestrator/ticks?id=${ID_MISSING}`);
+    expect(missing.status).toBe(404);
+    expect(missing.body.result).toBeNull();
+  });
+
   it("returns bare 500 INTERNAL_ERROR on an unexpected throw", async () => {
     configureWorkComposition({
       ...createConfiguredWorkComposition({ stateDir: tempDir }),
