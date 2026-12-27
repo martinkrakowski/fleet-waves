@@ -7,6 +7,20 @@
  * the input length for the rule set as a whole. A value that exceeds a rule's
  * bound fails closed: the whole text becomes that rule's redaction marker. The
  * module is pure: no clock, no I/O and no environment access.
+ *
+ * Written forms of a named value. The assignment rules read a bare name before
+ * `=`, and a bare password or token name before `:`. The two rules after them
+ * run on their result and add:
+ * - a name in quotes, also with blanks in it (`"db password": "v"`), behind any
+ *   number of backslashes (`\"name\":\"v\"`) or in brackets (`x["name"] = "v"`);
+ * - a name before `=` that only has a closing quote (`NAME"=v`);
+ * - bare and quoted secret, api key, access key, private key and signing key
+ *   names before `:`, in camel, kebab, snake or spaced spelling;
+ * - `Basic` credentials after an `Authorization` name, quoted or not.
+ * A `case 'name':` label followed by a line end, a brace or a bare statement
+ * keyword stays. Other forms are not read: a list or an object as the value, a
+ * value on the next line, a name with other punctuation in it, or a name spelled
+ * with character escapes.
  */
 
 /** One named redaction rule. The pattern is cloned before use, so its state is never shared. */
@@ -21,10 +35,10 @@ export interface OrchestratorRedactionRule {
   readonly assignment?: boolean;
   /** The assignment name that this rule redacts. */
   readonly assignmentName?: RegExp;
-  /** The names that count before a colon; absent means `assignmentName` counts there too. */
-  readonly colonName?: RegExp;
   /** Whether an overlong assignment name makes this rule fail the whole text closed. */
   readonly failOnLongName?: boolean;
+  /** The match is an operator after a quoted, bracketed or colon-separated name. */
+  readonly namedValue?: boolean;
   /** The match starts a URL whose credential fields are consumed by the bounded URL scanner. */
   readonly credentialUrl?: boolean;
 }
@@ -55,7 +69,6 @@ function frozenAssignmentRule(
   namePattern: RegExp,
   failOnLongName = true,
   operatorPattern: RegExp = /(?==)/,
-  colonName?: RegExp,
 ): OrchestratorRedactionRule {
   return Object.freeze({
     name,
@@ -63,8 +76,11 @@ function frozenAssignmentRule(
     assignment: true,
     assignmentName: Object.freeze(namePattern),
     failOnLongName,
-    ...(colonName === undefined ? {} : { colonName: Object.freeze(colonName) }),
   });
+}
+
+function frozenNamedValueRule(name: string): OrchestratorRedactionRule {
+  return Object.freeze({ name, pattern: Object.freeze(/[=:]/), namedValue: true });
 }
 
 function frozenCredentialUrlRule(name: string, pattern: RegExp): OrchestratorRedactionRule {
@@ -78,12 +94,6 @@ function frozenCredentialUrlRule(name: string, pattern: RegExp): OrchestratorRed
  */
 export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] = Object.freeze([
   frozenRule('bearer-token', /\bBearer[ \t]{1,64}[A-Za-z0-9._~+/=-]{8,512}/i, /[A-Za-z0-9._~+/=-]/),
-  // Only after an authorization header name, so the plain word "basic" stays.
-  frozenRule(
-    'basic-credential',
-    /(?<=\bAuthorization["']?[ \t]{0,8}[:=][ \t]{0,8}["']?)Basic[ \t]{1,64}[A-Za-z0-9+/=_-]{4,512}/i,
-    /[A-Za-z0-9+/=_-]/,
-  ),
   frozenRule('github-token', /\bgh[pousr]_[A-Za-z0-9]{20,512}/, /[A-Za-z0-9]/),
   frozenRule('github-fine-grained-token', /\bgithub_pat_[A-Za-z0-9_]{20,1024}/, /[A-Za-z0-9_]/),
   frozenRule('aws-access-key', /\bAKIA[0-9A-Z]{16}/, /[0-9A-Z]/),
@@ -106,15 +116,7 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   ),
   frozenRule('agy-oauth-file', new RegExp(`\\bantigravity-${'oauth'}-token\\b`, 'i')),
   frozenAssignmentRule('opencode-server-password', /^OPENCODE_SERVER_PASSWORD$/, false),
-  // Before a colon only compound key names count, so `key: value` in prose
-  // stays; password and token names before a colon have their own rules below.
-  frozenAssignmentRule(
-    'secret-env-assignment',
-    /(?:TOKEN|SECRET|PASSWORD|KEY)/i,
-    true,
-    /(?=[=:])/,
-    /(?:SECRET|api[_-]?key|access_key|private_key|secret_key)/i,
-  ),
+  frozenAssignmentRule('secret-env-assignment', /(?:TOKEN|SECRET|PASSWORD|KEY)/i),
   frozenAssignmentRule('password-assignment', /PASSWORD/i, true, /(?=[=:])/),
   frozenAssignmentRule('token-assignment', /TOKEN/i, true, /(?=[=:])/),
   frozenCredentialUrlRule('basic-auth-url', /:\/\//),
@@ -122,6 +124,14 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   // one match and not a match that stops at the dot.
   frozenRule('home-path', /\/home\/[A-Za-z0-9._-]{1,64}(?:\/[^\s"'<>]{0,1024})?/i, /[^\s"'<>]/),
   frozenRule('email-address', /\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\b/i, /[A-Za-z0-9._%+-]/),
+  // The rules above come first and unchanged, so these two can only remove more.
+  // Only after an authorization name, so the plain word "basic" stays.
+  frozenRule(
+    'basic-credential',
+    /\bBasic(?<=\bAuthorization[\\"'\]]{0,64}[ \t]{0,64}[:=][ \t]{0,64}[\\"']{0,64}Basic)[ \t]{1,64}[A-Za-z0-9+/=_-]{4,512}/i,
+    /[A-Za-z0-9+/=_-]/,
+  ),
+  frozenNamedValueRule('named-value'),
 ]);
 
 const INVALID_REDACTION_RESULT: OrchestratorRedactionResult = Object.freeze({
@@ -169,14 +179,8 @@ function isAssignmentNameCharacter(character: string): boolean {
   return /[A-Za-z0-9_.-]/.test(character);
 }
 
-/** Whether a character opens or closes a quoted assignment name. */
-function isQuote(character: string): boolean {
-  return character === '"' || character === "'";
-}
-
 /**
- * Reads the bounded name before one operator, bare or in one pair of matching
- * quotes; a quoted name starts at its opening quote. A name longer than the bound
+ * Reads the bounded name before one equals sign. A name longer than the bound
  * is marked overlong so a sensitive-assignment rule can fail the text closed.
  */
 function readAssignmentHeader(text: string, equalsIndex: number): AssignmentHeader {
@@ -186,8 +190,6 @@ function readAssignmentHeader(text: string, equalsIndex: number): AssignmentHead
     index -= 1;
     spaces += 1;
   }
-  const closing = isQuote(text.charAt(index)) ? text.charAt(index) : '';
-  index -= closing.length;
   const nameEnd = index + 1;
   let nameLength = 0;
   while (index >= 0 && isAssignmentNameCharacter(text.charAt(index))) {
@@ -197,9 +199,7 @@ function readAssignmentHeader(text: string, equalsIndex: number): AssignmentHead
       return { name: '', nameStart: index + 1, valueStart: equalsIndex + 1, overlong: true };
     }
   }
-  const unmatched = closing !== '' && text.charAt(index) !== closing;
-  const name = unmatched ? '' : text.slice(index + 1, nameEnd);
-  const nameStart = index + 1 - closing.length;
+  const nameStart = index + 1;
   let valueStart = equalsIndex + 1;
   let valueSpaces = 0;
   while (valueStart < text.length && (text.charAt(valueStart) === ' ' || text.charAt(valueStart) === '\t')) {
@@ -207,7 +207,7 @@ function readAssignmentHeader(text: string, equalsIndex: number): AssignmentHead
     valueSpaces += 1;
   }
   return {
-    name,
+    name: text.slice(nameStart, nameEnd),
     nameStart,
     valueStart,
     overlong: spaces > MAX_ASSIGNMENT_SPACES || valueSpaces > MAX_ASSIGNMENT_SPACES,
@@ -300,6 +300,176 @@ function consumeAssignmentValue(text: string, start: number): AssignmentValue {
     return consumeQuotedAssignmentValue(text, start, quote);
   }
   return consumeUnquotedAssignmentValue(text, start);
+}
+
+/** The names that count before an equals sign. */
+const EQUALS_NAME = /TOKEN|SECRET|PASSWORD|KEY/i;
+/** The names that count before a colon; a plain `key: value` in prose stays. */
+const COLON_NAME = /TOKEN|SECRET|PASSWORD|(?:api|access|private|signing)[ \t_.-]?key/i;
+/** What may follow a `case` label without being a value. */
+const CASE_BODY = /^(?:\{|(?:return|break|throw|continue);?)?$/;
+
+interface NamedHeader {
+  readonly name: string;
+  readonly start: number;
+  readonly quoted: boolean;
+  readonly overlong: boolean;
+}
+
+function isBlank(character: string): boolean {
+  return character === ' ' || character === '\t';
+}
+
+function isBackslash(character: string): boolean {
+  return character === '\\';
+}
+
+function isQuote(character: string): boolean {
+  return character === '"' || character === "'";
+}
+
+/** The last index at or before `index` whose character does not satisfy `accepts`. */
+function skipBack(text: string, index: number, accepts: (character: string) => boolean): number {
+  let current = index;
+  while (current >= 0 && accepts(text.charAt(current))) {
+    current -= 1;
+  }
+  return current;
+}
+
+/** Reads the unquoted name that ends at `last`. */
+function readBareName(text: string, last: number): NamedHeader {
+  const start = skipBack(text, last, isAssignmentNameCharacter) + 1;
+  return { name: text.slice(start, last + 1), start, quoted: false, overlong: false };
+}
+
+/**
+ * Reads the name before one operator. No name holds an operator or a quote, so
+ * each character is read for a fixed number of operators at most.
+ */
+function readNamedHeader(text: string, operator: number): NamedHeader | undefined {
+  let closing = skipBack(text, operator - 1, isBlank);
+  const bracketed = text.charAt(closing) === ']';
+  if (bracketed) {
+    closing = skipBack(text, closing - 1, isBlank);
+  }
+  const quote = text.charAt(closing);
+  if (!isQuote(quote)) {
+    // The assignment rules already read every bare name before an equals sign.
+    return bracketed || text.charAt(operator) === '=' ? undefined : readBareName(text, closing);
+  }
+  const last = skipBack(text, closing - 1, isBackslash);
+  const opening = skipBack(text, last, (character) => isAssignmentNameCharacter(character) || isBlank(character));
+  if (last - opening > MAX_ASSIGNMENT_NAME_LENGTH) {
+    return { name: '', start: opening + 1, quoted: true, overlong: true };
+  }
+  if (text.charAt(opening) !== quote) {
+    return text.charAt(operator) === '=' ? readBareName(text, last) : undefined;
+  }
+  let before = skipBack(text, opening - 1, isBackslash);
+  if (bracketed) {
+    const bracket = skipBack(text, before, isBlank);
+    before = text.charAt(bracket) === '[' ? bracket - 1 : before;
+  }
+  return { name: text.slice(opening + 1, last + 1), start: before + 1, quoted: true, overlong: false };
+}
+
+/**
+ * Whether a quote behind `slashes` backslashes ends a value that was opened
+ * behind `opened` backslashes: one level of escaping is taken off at a time.
+ */
+function closesEscapedValue(slashes: number, opened: number): boolean {
+  let left = slashes;
+  let levels = opened;
+  while (levels > 0 && left % 2 === 1) {
+    left = (left - 1) / 2;
+    levels = Math.floor((levels - 1) / 2);
+  }
+  return left % 2 === 0;
+}
+
+/** Consumes a value whose opening quote stood behind `opened` backslashes. */
+function consumeEscapedQuotedValue(text: string, start: number, quote: string, opened: number): AssignmentValue {
+  let slashes = 0;
+  for (let index = start; index < text.length; index += 1) {
+    if (index - start > MAX_ASSIGNMENT_VALUE_LENGTH) {
+      return { end: index, overlong: true };
+    }
+    const character = text.charAt(index);
+    if (character === quote && closesEscapedValue(slashes, opened)) {
+      return { end: index + 1, overlong: false };
+    }
+    slashes = isBackslash(character) ? slashes + 1 : 0;
+  }
+  return { end: text.length, overlong: false };
+}
+
+/** The number of backslashes before the quote that opens a value, or -1 when none opens it. */
+function openingSlashes(text: string, start: number): number {
+  let opening = start;
+  while (isBackslash(text.charAt(opening))) {
+    opening += 1;
+  }
+  return isQuote(text.charAt(opening)) ? opening - start : -1;
+}
+
+/** The index after an operator, the rest of a longer one (`:=`, `=>`) and blanks. */
+function namedValueStart(text: string, operator: number): number {
+  let index = operator + 1;
+  while (index < text.length && /[=:> \t]/.test(text.charAt(index))) {
+    index += 1;
+  }
+  return index;
+}
+
+/** Whether a quoted name is a `case` label in front of nothing but code. */
+function isCaseLabel(text: string, header: NamedHeader, value: string): boolean {
+  return header.quoted && CASE_BODY.test(value) && /\bcase[ \t]{1,8}$/.test(text.slice(Math.max(0, header.start - 16), header.start));
+}
+
+/**
+ * Replaces every named value. An unquoted value is searched again for further
+ * names, because a quoted value with blanks may begin inside it; spans that
+ * touch become one marker, and the end of the unquoted run is read only once.
+ */
+function applyNamedValueRule(text: string, rule: OrchestratorRedactionRule): { readonly text: string; readonly count: number } {
+  const pattern = new RegExp(rule.pattern.source, 'g');
+  const parts: string[] = [];
+  let cursor = 0;
+  let count = 0;
+  let unquotedEnd = 0;
+  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+    const header = readNamedHeader(text, match.index);
+    if (header?.overlong === true) {
+      return { text: `[redacted:${rule.name}]`, count: count + 1 };
+    }
+    const names = match[0] === ':' ? COLON_NAME : EQUALS_NAME;
+    if (header === undefined || !names.test(header.name)) {
+      continue;
+    }
+    const start = namedValueStart(text, match.index);
+    const slashes = openingSlashes(text, start);
+    let value: AssignmentValue = { end: unquotedEnd, overlong: false };
+    if (slashes > 0) {
+      value = consumeEscapedQuotedValue(text, start + slashes + 1, text.charAt(start + slashes), slashes);
+    } else if (slashes === 0 || start >= unquotedEnd) {
+      value = consumeAssignmentValue(text, start);
+    }
+    if (value.overlong) {
+      return { text: `[redacted:${rule.name}]`, count: count + 1 };
+    }
+    if (isCaseLabel(text, header, text.slice(start, value.end))) {
+      continue;
+    }
+    if (count === 0 || header.start >= cursor) {
+      parts.push(text.slice(cursor, header.start), `[redacted:${rule.name}]`);
+      count += 1;
+    }
+    cursor = Math.max(cursor, value.end);
+    unquotedEnd = slashes < 0 ? value.end : unquotedEnd;
+    pattern.lastIndex = slashes < 0 ? start : value.end;
+  }
+  return { text: count === 0 ? text : `${parts.join('')}${text.slice(cursor)}`, count };
 }
 
 const MAX_URL_SCHEME_LENGTH = 64;
@@ -474,7 +644,7 @@ function assignmentStep(rule: OrchestratorRedactionRule, text: string, match: Re
     }
     return skipStep(match);
   }
-  const namePattern = text.charAt(match.index) === ':' ? (rule.colonName ?? rule.assignmentName) : rule.assignmentName;
+  const namePattern = rule.assignmentName;
   if (namePattern === undefined || !namePattern.test(header.name)) {
     return skipStep(match);
   }
@@ -513,6 +683,9 @@ function ruleStep(rule: OrchestratorRedactionRule, text: string, match: RegExpEx
 
 /** Applies one rule and returns the rewritten text plus its match count. */
 function applyRule(text: string, rule: OrchestratorRedactionRule): { readonly text: string; readonly count: number } {
+  if (rule.namedValue === true) {
+    return applyNamedValueRule(text, rule);
+  }
   const flags = rule.pattern.flags.replace(/g/g, '');
   const pattern = new RegExp(rule.pattern.source, `${flags}g`);
   const parts: string[] = [];
