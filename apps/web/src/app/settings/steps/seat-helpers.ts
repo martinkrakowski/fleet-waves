@@ -5,14 +5,15 @@
  * The stored draft text is decoded once here, at the boundary, with the decoder
  * of `setup-client.ts`. A key this module does not know is kept unchanged in the
  * candidate, for the loader to judge on validate. A chain that is not an array
- * refuses the draft at that boundary, because the merge never writes over a
- * chain it cannot read. The recommendation answer is already decoded by
+ * of steps with a seat id refuses the draft at that boundary, because the merge
+ * never writes over a chain it cannot read. The recommendation answer is already decoded by
  * `callSetupOperation("recommend", body)` and refused there when it carries an
  * unknown key; it is accepted here as `SetupRecommendation`.
  *
  * Every undecodable input is refused with the typed result
- * `{ ok: false, reason: "malformed" }`; no function in this module throws on
- * input.
+ * `{ ok: false, reason: "malformed" }`, and one nested deeper than
+ * `MAX_CANDIDATE_DEPTH` with the reason `"too-deep"`; no function in this module
+ * throws on input read that way.
  */
 
 import { MAX_SETUP_TEXT_BYTES, isRecord, parseJson, shape } from "../setup-client";
@@ -47,9 +48,13 @@ export type AgyMode = "edit-only" | "full";
 
 export type SeatsRead =
   | { readonly ok: true; readonly candidate: Candidate; readonly seats: readonly SetupSeat[] }
-  | { readonly ok: false; readonly reason: "malformed" };
+  | { readonly ok: false; readonly reason: "malformed" | "too-deep" };
+
+/** The most levels of lists and records in a candidate, itself included. A real draft needs fewer than ten. */
+export const MAX_CANDIDATE_DEPTH = 64;
 
 const MALFORMED = { ok: false, reason: "malformed" } as const;
+const TOO_DEEP = { ok: false, reason: "too-deep" } as const;
 
 const SEAT_ROLES: readonly SetupSeatRole[] = ["implementer", "reviewer", "high-risk-reviewer"];
 const SEAT_KEYS = ["id", "tool", "model", "variant", "roles", "costClass"] as const;
@@ -123,6 +128,35 @@ export function seatsOf(candidate: Candidate): readonly SetupSeat[] | null {
   return seats;
 }
 
+function isContainer(value: unknown): value is object {
+  return typeof value === "object" && value !== null;
+}
+
+/**
+ * Whether a value holds more levels than `MAX_CANDIDATE_DEPTH`. It goes level by
+ * level and never calls itself, so it runs before anything that does (the
+ * reviver of `parseJson`, `JSON.stringify`, `canonical`).
+ */
+function isTooDeep(value: unknown): boolean {
+  let level = [value].filter(isContainer);
+  for (let depth = 1; level.length > 0; depth++) {
+    if (depth > MAX_CANDIDATE_DEPTH) {
+      return true;
+    }
+    level = level.flatMap((entry) => Object.values(entry)).filter(isContainer);
+  }
+  return false;
+}
+
+/** The value of a JSON text, or `undefined` when it does not parse. Used only to count its levels. */
+function plainJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
 /** The chains of a candidate, read once. */
 type ChainsOf = {
   /** Whether the container of the chains is a record (or absent). */
@@ -158,17 +192,25 @@ function chainsOf(candidate: Candidate): ChainsOf {
   return { ok: true, readable, unreadable };
 }
 
+function isChainStep(step: unknown): boolean {
+  return isRecord(step) && typeof step.seatId === "string";
+}
+
 /**
  * Decode draft text once at the boundary. Refuses with
  * `{ ok: false, reason: "malformed" }` when over `MAX_SETUP_TEXT_BYTES`,
  * unparseable, naming a reserved key, missing a required field, or carrying a
  * wrong type (including an array-like object where an array is declared).
- * A chain that is not an array refuses the draft as well: it cannot be read,
- * so no merge may write over it.
+ * A chain that is not an array, or holds a step that is not a record with a
+ * seat id, refuses the draft as well: it cannot be read, so no merge may write
+ * over it. Text nested too deep is refused with the reason `"too-deep"`.
  */
 export function readSeats(text: string): SeatsRead {
   if (new TextEncoder().encode(text).byteLength > MAX_SETUP_TEXT_BYTES) {
     return MALFORMED;
+  }
+  if (isTooDeep(plainJson(text))) {
+    return TOO_DEEP;
   }
   const parsed = parseJson(text);
   if (parsed === null || !isRecord(parsed.value)) {
@@ -179,7 +221,15 @@ export function readSeats(text: string): SeatsRead {
   if (seats === null || !chains.ok || chains.unreadable.length > 0) {
     return MALFORMED;
   }
+  if (!Object.values(chains.readable).every((steps) => steps?.every(isChainStep))) {
+    return MALFORMED;
+  }
   return { ok: true, candidate: parsed.value, seats };
+}
+
+/** `readSeats` for a candidate already in memory; its levels are counted before it is written as text. */
+export function readCandidateSeats(candidate: Candidate): SeatsRead {
+  return isTooDeep(candidate) ? TOO_DEEP : readSeats(JSON.stringify(candidate));
 }
 
 /** Whether a runner block declares the `agy` kind. */

@@ -8,8 +8,9 @@ import { isRecord } from "../setup-client";
 import type { SetupRecommendation, SetupSeat, SetupSeatRole } from "../setup-types";
 import {
   applyRecommendation,
+  MAX_CANDIDATE_DEPTH,
   matchSeatViolations,
-  readSeats,
+  readCandidateSeats,
   recommendationView,
   setUseFreeSeats,
   updateSeat,
@@ -176,9 +177,13 @@ export function StepSeats({
   recommending,
   violations,
 }: StepSeatsProps) {
-  const read = readSeats(JSON.stringify(draft.candidate));
+  const read = readCandidateSeats(draft.candidate);
   if (!read.ok) {
-    return createElement(Banner, { tone: "danger", title: "This step cannot show the seats of the draft." });
+    return createElement(
+      Banner,
+      { tone: "danger", title: "This step cannot show the seats of the draft." },
+      read.reason === "too-deep" ? `The draft is nested deeper than ${MAX_CANDIDATE_DEPTH} levels.` : undefined,
+    );
   }
   const { candidate, seats } = read;
   const matched = matchSeatViolations(violations, seats);

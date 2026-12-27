@@ -13,6 +13,7 @@ import {
   applyRecommendation,
   buildAcknowledgement,
   matchSeatViolations,
+  MAX_CANDIDATE_DEPTH,
   readSeats,
   recommendationDiff,
   recommendationView,
@@ -188,6 +189,91 @@ describe("candidate decoding (all refusals are typed { ok: false, reason: 'malfo
     const atLimit = base + " ".repeat(MAX_SETUP_TEXT_BYTES - base.length);
     expect(readSeats(atLimit).ok).toBe(true);
     expect(readSeats(`${atLimit} `)).toEqual(MALFORMED);
+  });
+
+  describe("a value nested deep in a chain step", () => {
+    const TOO_DEEP = { ok: false, reason: "too-deep" } as const;
+    // The candidate, `chains`, the chain and its step are the first four levels.
+    const LEVELS_ABOVE = 4;
+    const nest: Readonly<Record<string, (levels: number) => string>> = {
+      objects: (levels) => `${'{"a":'.repeat(levels - 1)}{}${"}".repeat(levels - 1)}`,
+      arrays: (levels) => "[".repeat(levels) + "]".repeat(levels),
+    };
+    const textAt = (kind: string, levels: number): string =>
+      `{"seats":[${JSON.stringify(SEAT_A)}],"chains":{"implementer":[{"seatId":"alpha","extra":${nest[kind]?.(levels - LEVELS_ABOVE)}}]}}`;
+    const recommendation = {
+      outcome: "catalogue",
+      seats: [SEAT_A],
+      chains: { implementer: [{ seatId: "alpha" }] },
+      reasons: {},
+      skipped: [],
+    } as unknown as SetupRecommendation;
+    const stepOf = (text: string) =>
+      render(
+        StepSeats,
+        {
+          draft: draftOf(JSON.parse(text) as Record<string, unknown>),
+          onChange: vi.fn(),
+          recommendation,
+          recommendError: null,
+          onRecommend: vi.fn(),
+          recommending: false,
+          violations: [],
+        } satisfies StepSeatsProps,
+        [],
+      );
+
+    it.each(["objects", "arrays"])("is read, compared and merged at the limit of levels: %s", (kind) => {
+      const read = readSeats(textAt(kind, MAX_CANDIDATE_DEPTH));
+      expect(read.ok).toBe(true);
+      if (read.ok) {
+        expect(recommendationDiff(read.candidate, recommendation)).toEqual([]);
+        expect(applyRecommendation(read.candidate, recommendation)).toEqual(read.candidate);
+      }
+      expect(find(stepOf(textAt(kind, MAX_CANDIDATE_DEPTH)), Banner)).toEqual([]);
+    });
+
+    it.each([
+      ["objects", MAX_CANDIDATE_DEPTH + 1],
+      ["objects", 3_000],
+      ["arrays", MAX_CANDIDATE_DEPTH + 1],
+      ["arrays", 3_000],
+      ["arrays", 100_000],
+    ])("is refused as too deep: %s, %d levels", (kind, levels) => {
+      expect(readSeats(textAt(kind, levels))).toEqual(TOO_DEEP);
+    });
+
+    it.each([
+      ["objects", MAX_CANDIDATE_DEPTH + 1],
+      ["objects", 3_000],
+      ["objects", 100_000],
+      ["arrays", MAX_CANDIDATE_DEPTH + 1],
+      ["arrays", 3_000],
+      ["arrays", 100_000],
+    ])("is named by the step and never thrown into the page: %s, %d levels", (kind, levels) => {
+      const banner = stepOf(textAt(kind, levels)) as ReactElement<Props>;
+      expect(banner.type).toBe(Banner);
+      expect(banner.props.children).toBe(`The draft is nested deeper than ${MAX_CANDIDATE_DEPTH} levels.`);
+    });
+
+    it("does not count brackets inside a text, nor many values side by side", () => {
+      const wide = { seats: [SEAT_A], note: "[{".repeat(500), list: Array.from({ length: 500 }, () => [{}]) };
+      expect(readSeats(JSON.stringify(wide)).ok).toBe(true);
+    });
+  });
+
+  it.each([
+    ["a null", null],
+    ["a number", 7],
+    ["a string", "alpha"],
+    ["an array", ["alpha"]],
+    ["an object without a seat id", { state: "inactive" }],
+    ["an object whose seat id is not a string", { seatId: 7 }],
+  ])("refuses a draft whose chain holds %s as a step", (_what, step) => {
+    for (const chain of [[step], [{ seatId: "alpha" }, step]]) {
+      expect(readSeats(JSON.stringify({ seats: [SEAT_A], chains: { implementer: chain } }))).toEqual(MALFORMED);
+      expect(readSeats(JSON.stringify({ seats: [SEAT_A], chains: { implementer: [], fix: chain } }))).toEqual(MALFORMED);
+    }
   });
 
   it("refuses unparseable text, a missing field, a null and a wrong type", () => {
