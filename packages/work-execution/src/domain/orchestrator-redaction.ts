@@ -110,7 +110,7 @@ function isCredentialAssignmentName(name: string, operator: string): boolean {
   if (prefix === '') {
     return operator === '=';
   }
-  if (name.toLowerCase() === 'first-pass') {
+  if (operator === ':' && name.toLowerCase() === 'first-pass') {
     return false;
   }
   return /[^A-Za-z0-9]$/.test(prefix) || /[A-Z]/.test(name.charAt(name.length - 4));
@@ -741,6 +741,13 @@ interface AuthorizationValue {
   readonly overlong: boolean;
 }
 
+const REDACTION_MARKER_PATTERN = /\[redacted:(?:bearer-token|basic-credential)\]/;
+
+/** The first complete bearer or basic redaction marker in one bounded value. */
+function redactionMarkerWithin(text: string, start: number, end: number): string | undefined {
+  return REDACTION_MARKER_PATTERN.exec(text.slice(start, end))?.[0];
+}
+
 /** Whether a character may stand between an authorization name and its operator. */
 function isAuthorizationNameTail(character: string): boolean {
   return isBlank(character) || isBackslash(character) || isQuote(character) || character === ']';
@@ -799,9 +806,10 @@ function consumeBareAuthorizationValue(text: string, start: number): Authorizati
 
 /**
  * Decides what one authorization header match does. Only the value is
- * replaced, up to its closing quote or the end of the line. A value that is
- * already a marker stays, so the bearer and basic rules keep their own marks;
- * an overlong value fails the whole text closed.
+ * replaced, up to its closing quote or the end of the line. A value that
+ * starts with a marker stays, and a marker inside a larger value keeps its
+ * identity while the whole value is replaced, so the bearer and basic rules
+ * keep their own marks; an overlong value fails the whole text closed.
  */
 function authorizationHeaderStep(text: string, match: RegExpExecArray): RuleStep {
   const start = authorizationValueStart(text, match.index + match[0].length);
@@ -819,6 +827,10 @@ function authorizationHeaderStep(text: string, match: RegExpExecArray): RuleStep
   if (text.startsWith('[redacted:', value.start)) {
     return skipStep(match);
   }
+  const existingMarker = redactionMarkerWithin(text, value.start, value.end);
+  if (existingMarker !== undefined) {
+    return redactStep(value.start, value.end, value.end, existingMarker);
+  }
   return redactStep(value.start, value.end, value.end);
 }
 
@@ -827,7 +839,14 @@ function authorizationHeaderStep(text: string, match: RegExpExecArray): RuleStep
  * text alone and move the scan on, or fail the whole text closed.
  */
 type RuleStep =
-  | { readonly kind: 'redact'; readonly start: number; readonly end: number; readonly next: number; readonly mark?: string }
+  | {
+      readonly kind: 'redact';
+      readonly start: number;
+      readonly end: number;
+      readonly next: number;
+      readonly mark?: string;
+      readonly replacement?: string;
+    }
   | { readonly kind: 'skip'; readonly next: number }
   | { readonly kind: 'fail-closed' };
 
@@ -836,9 +855,15 @@ function skipStep(match: RegExpExecArray): RuleStep {
   return { kind: 'skip', next: match.index + 1 };
 }
 
-/** A step that replaces one span with the rule's marker. */
-function redactStep(start: number, end: number, next: number): RuleStep {
-  return { kind: 'redact', start, end, next };
+/** A step that replaces one span with the rule's marker or a supplied marker. */
+function redactStep(start: number, end: number, next: number, replacement?: string): RuleStep {
+  return {
+    kind: 'redact',
+    start,
+    end,
+    next,
+    ...(replacement === undefined ? {} : { replacement }),
+  };
 }
 
 /**
@@ -952,7 +977,8 @@ function applyRule(text: string, rule: OrchestratorRedactionRule): { readonly te
       continue;
     }
     parts.push(text.slice(cursor, step.start));
-    parts.push(`[redacted:${rule.name}]${step.mark || carriedMark(text.slice(step.start, step.end))}`);
+    const replacement = step.replacement ?? `[redacted:${rule.name}]`;
+    parts.push(`${replacement}${step.mark || carriedMark(text.slice(step.start, step.end))}`);
     cursor = step.end;
     count += 1;
   }

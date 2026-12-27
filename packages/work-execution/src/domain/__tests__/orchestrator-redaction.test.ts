@@ -582,15 +582,32 @@ describe('orchestrator redaction', () => {
         });
       }
     }
+
+    const prefixedBearer = `Authorization: ${custom} ${['Bea', 'rer'].join('')} ${'a'.repeat(24)}`;
+    expect(redactOrchestratorText(prefixedBearer, 4096)).toEqual({
+      text: 'Authorization: [redacted:bearer-token]',
+      redactions: 2,
+      truncated: false,
+    });
   });
 
   it('redacts the names passwd, pwd, passphrase and pass', () => {
-    const names = ['passwd', 'pwd', 'passphrase', 'pass', 'db_pass', 'db-pass', 'db.pass', 'dbPass'];
+    const names = [
+      'passwd',
+      'pwd',
+      'passphrase',
+      'pass',
+      'db_pass',
+      'db-pass',
+      'db.pass',
+      'dbPass',
+      ['first', 'pass'].join('-'),
+    ];
     for (const name of names) {
       for (const operator of ['=', ':']) {
         const input = `${name}${operator} ${hidden}`;
         const result = redactOrchestratorText(input, 4096);
-        if (name === 'pass' && operator === ':') {
+        if ((name === 'pass' || name === 'first-pass') && operator === ':') {
           expect(result).toEqual({ text: input, redactions: 0, truncated: false });
           continue;
         }
