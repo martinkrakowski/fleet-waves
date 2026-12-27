@@ -7,6 +7,7 @@ import { deriveInstallationModel } from '../model.js';
 import { parseInstallation } from '../parse.js';
 import {
   canonicalMergePolicyJson,
+  findMergeRepository,
   mergePolicyRevision,
   readProjectPrepareArgv,
   resolveMergePolicy,
@@ -725,6 +726,130 @@ describe('the parsed installation', () => {
     for (const parsed of [keyed, valued]) {
       expect(parsed.ok).toBe(false);
       expect(JSON.stringify(parsed)).not.toContain(secret);
+    }
+  });
+});
+
+describe('findMergeRepository', () => {
+  const earlierEntry = { projectId: 'project-a', shadow: true, requiredContexts: ['gate'] };
+  const currentEntry = { projectId: 'project-b', shadow: false, requiredContexts: ['premerge'] };
+
+  function resolvedRepos(merge: unknown): readonly ResolvedMergeRepositoryPolicy[] {
+    return expectResolved(resolveMergePolicy(policyWith(merge))).repositories;
+  }
+
+  it('an entry under one name is found by the other', () => {
+    const repositories = resolvedRepos({ repos: { 'martinkrakowski/fleet-v2': earlierEntry } });
+    const found = findMergeRepository(repositories, 'martinkrakowski/fleet-waves');
+    expect(found?.repositoryKey).toBe('martinkrakowski/fleet-v2');
+    const reversed = resolvedRepos({ repos: { 'martinkrakowski/fleet-waves': earlierEntry } });
+    expect(findMergeRepository(reversed, 'martinkrakowski/fleet-v2')?.repositoryKey).toBe(
+      'martinkrakowski/fleet-waves',
+    );
+  });
+
+  it('with both names present the exact name wins', () => {
+    const repositories = resolvedRepos({
+      repos: { 'martinkrakowski/fleet-v2': earlierEntry, 'martinkrakowski/fleet-waves': currentEntry },
+    });
+    expect(findMergeRepository(repositories, 'martinkrakowski/fleet-v2')).toMatchObject({
+      repositoryKey: 'martinkrakowski/fleet-v2',
+      projectId: 'project-a',
+      shadow: true,
+      requiredContexts: ['gate'],
+    });
+    expect(findMergeRepository(repositories, 'martinkrakowski/fleet-waves')).toMatchObject({
+      repositoryKey: 'martinkrakowski/fleet-waves',
+      projectId: 'project-b',
+      shadow: false,
+      requiredContexts: ['premerge'],
+    });
+  });
+
+  it('a policy naming the repository under both names stays valid', () => {
+    const parsed = parseInstallation({
+      ...validV2,
+      policy: {
+        ...validV2.policy,
+        merge: {
+          repos: {
+            'martinkrakowski/fleet-v2': {
+              projectId: 'project-a',
+              shadow: true,
+              premergePosterLogin: 'example-poster',
+              requiredContexts: ['gate', 'premerge'],
+            },
+            'martinkrakowski/fleet-waves': {
+              projectId: 'project-a',
+              shadow: true,
+              premergePosterLogin: 'example-poster',
+              requiredContexts: ['gate', 'premerge'],
+            },
+          },
+        },
+      },
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      throw new Error(parsed.errors.join('; '));
+    }
+    const read = expectResolved(resolveMergePolicy(deriveInstallationModel(parsed.installation).model.policy));
+    expect(read.repositories).toHaveLength(2);
+    expect(read.repositories[0]).toMatchObject({
+      owner: 'martinkrakowski',
+      repo: 'fleet-v2',
+      repositoryKey: 'martinkrakowski/fleet-v2',
+      projectId: 'project-a',
+      shadow: true,
+      premergePosterLogin: 'example-poster',
+      requiredContexts: ['gate', 'premerge'],
+    });
+    expect(read.repositories[1]).toMatchObject({
+      owner: 'martinkrakowski',
+      repo: 'fleet-waves',
+      repositoryKey: 'martinkrakowski/fleet-waves',
+      projectId: 'project-a',
+      shadow: true,
+      premergePosterLogin: 'example-poster',
+      requiredContexts: ['gate', 'premerge'],
+    });
+    expect(read.policyRevision).toBe('0f52a9596ee9');
+  });
+
+  it('two different repositories of one project stay valid', () => {
+    const parsed = parseInstallation({
+      ...validV2,
+      policy: {
+        ...validV2.policy,
+        merge: {
+          repos: {
+            'example-owner/example-repo': { projectId: 'project-a' },
+            'example-owner/other-repo': { projectId: 'project-a' },
+          },
+        },
+      },
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      throw new Error(parsed.errors.join('; '));
+    }
+    const read = expectResolved(resolveMergePolicy(deriveInstallationModel(parsed.installation).model.policy));
+    expect(read.repositories.map((entry) => entry.repositoryKey)).toEqual([
+      'example-owner/example-repo',
+      'example-owner/other-repo',
+    ]);
+  });
+
+  it('a look-alike name finds nothing', () => {
+    const repositories = resolvedRepos({ repos: { 'martinkrakowski/fleet-waves': earlierEntry } });
+    expect(findMergeRepository(repositories, 'martinkrakowskii/fleet-waves')).toBeUndefined();
+    expect(findMergeRepository(repositories, 'martinkrakowski/fleet-wavess')).toBeUndefined();
+  });
+
+  it('a malformed target finds nothing', () => {
+    const repositories = resolvedRepos({ repos: { 'martinkrakowski/fleet-waves': earlierEntry } });
+    for (const target of ['', 'fleet-waves', 'owner/repo/extra', 'owner//repo']) {
+      expect(findMergeRepository(repositories, target)).toBeUndefined();
     }
   });
 });

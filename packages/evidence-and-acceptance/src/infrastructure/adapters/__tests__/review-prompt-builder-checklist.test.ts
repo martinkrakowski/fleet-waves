@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { INPUT_BOUNDARY_RULE } from '../../../domain/untrusted-input.js';
 import {
   BRIEF_CHECK_QUESTION,
   BRIEF_VERIFY_CHECKLIST,
@@ -64,5 +65,12 @@ describe('reviewChecklist', () => {
       expect(BRIEF_CHECK_QUESTION).not.toContain(added);
       expect(BRIEF_VERIFY_CHECKLIST).not.toContain(added);
     }
+  });
+
+  it('pins the wording of the brief check question', () => {
+    expect(BRIEF_CHECK_QUESTION).toBe(
+      'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding.\n\n' +
+        INPUT_BOUNDARY_RULE,
+    );
   });
 });
