@@ -947,6 +947,8 @@ describe('policy.conductor.reviewQueueCap', () => {
 });
 
 describe('policy.conductor.ciRerunFailedOnce', () => {
+  const revision = (block: object): string => conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never));
+
   it('the rerun setting is off when absent', () => {
     expect(DEFAULT_CONDUCTOR_POLICY.ciRerunFailedOnce).toBe(false);
     const parsed = parseV2Fixture(withConductor({ enabled: true }));
@@ -980,6 +982,27 @@ describe('policy.conductor.ciRerunFailedOnce', () => {
     for (const key of ['ciRerunFailedOnces', '__proto__', 'constructor', 'prototype']) {
       const block: unknown = JSON.parse(`{"enabled":true,"ciRerunFailedOnce":true,"${key}":true}`);
       expect(parseInstallation(withConductor(block))).toEqual({ ok: false, errors: ['policy.conductor: unknown key'] });
+    }
+  });
+
+  it('the conductor revision changes only when the rerun setting is true', () => {
+    const before = 'ed656a35e15c';
+    expect(revision({})).toBe(before);
+    expect(revision({ ciRerunFailedOnce: false })).toBe(before);
+    expect(revision({ ciRerunFailedOnce: true })).not.toBe(before);
+    const on = resolveConductorPolicy({ conductor: { enabled: true, ciRerunFailedOnce: true } } as never);
+    expect(JSON.parse(canonicalConductorJson(on))).toEqual({
+      ...(JSON.parse(canonicalConductorJson({ ...on, ciRerunFailedOnce: false })) as object),
+      ciRerunFailedOnce: true,
+    });
+  });
+
+  it('a malformed rerun setting gives the default revision', () => {
+    const defaultRevision = conductorRevision(DEFAULT_CONDUCTOR_POLICY);
+    // The conductor around the setting is on, so an answer that only dropped the setting would differ.
+    expect(revision({})).not.toBe(defaultRevision);
+    for (const ciRerunFailedOnce of ['true', 1, null, [], {}]) {
+      expect(revision({ ciRerunFailedOnce })).toBe(defaultRevision);
     }
   });
 });
