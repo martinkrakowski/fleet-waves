@@ -65,6 +65,10 @@ const RUNTIME_ONLY = new Set([
   // Operator directory of the premerge receipt files `receipt-<pr>` (one directory per repository), read once at the
   // `conductor land adopt` CLI boundary (apps/cli/src/conductor-land.ts); no build or test output depends on it.
   "FLEET_LAND_RECEIPT_DIR",
+  // Operator-host folder of the detached gate jobs and the state root that supplies it when unset, read once at
+  // composition (apps/cli/src/gate-jobs-root.ts); runtime paths, not build or test inputs.
+  "FLEET_GATE_JOBS_DIR",
+  "FLEET_STATE_ROOT",
   // Operator file of literal path roots that need an owner approval, read per call by the same command
   // (apps/cli/src/conductor-land.ts); no build or test output depends on it.
   "FLEET_LAND_RESTRICTED_PATHS_FILE",

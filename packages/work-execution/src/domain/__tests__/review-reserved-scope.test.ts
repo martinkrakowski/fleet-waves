@@ -4,6 +4,7 @@ import {
   MAX_RESERVED_LINE_LENGTH,
   MAX_RESERVED_OWNED_PATHS,
   MAX_RESERVED_PARTS,
+  MAX_REVIEW_GOAL_LENGTH,
   reviewReservedScopeOf,
 } from '../review-reserved-scope.js';
 
@@ -119,6 +120,32 @@ describe('the reserved scope of a brief', () => {
     const scope = reviewReservedScopeOf(prose, MANIFEST);
     expect(scope?.inputBoundary).toBe('Hostile-input-override: no, argv (parsed elsewhere)');
     expect(scope?.inputBoundary).not.toContain('\r');
+  });
+
+  it('carries the goal of the brief on one line, without any other section', () => {
+    const prose = ['# UNIT-1', '', '## Goal', '', 'Add the setting,', 'off by default.\tNothing reads it yet.', '', '### Why', '', '## Steps', '', '- write it'].join('\n');
+    expect(reviewReservedScopeOf(prose, MANIFEST)).toEqual({
+      reservedParts: [],
+      ownedPaths: ['src/a.ts', 'src/a.test.ts'],
+      goal: 'Add the setting, off by default. Nothing reads it yet. ### Why',
+    });
+  });
+
+  it('carries a goal of exactly the limit and never cuts a longer one', () => {
+    const goalOf = (goal: string) => reviewReservedScopeOf(brief('## Goal', '', goal, '', '## Deferred', '', '- a part -> UNIT-2'), MANIFEST);
+    expect(goalOf('g'.repeat(MAX_REVIEW_GOAL_LENGTH))?.goal).toHaveLength(MAX_REVIEW_GOAL_LENGTH);
+    const longer = goalOf('g'.repeat(MAX_REVIEW_GOAL_LENGTH + 1));
+    expect(longer?.reservedParts).toEqual(['a part -> UNIT-2']);
+    expect(longer).not.toHaveProperty('goal');
+  });
+
+  it.each([
+    ['empty', ['## Goal', '']],
+    ['repeated', ['## Goal', 'One.', '## Goal', 'Two.']],
+    ['inside a code fence', ['```text', '## Goal', 'One.', '```']],
+    ['under a longer heading', ['## Goals of later units', 'One.']],
+  ])('carries no goal that is %s', (_name, lines) => {
+    expect(reviewReservedScopeOf(brief(...lines), MANIFEST)).toBeUndefined();
   });
 
   it('keeps each entry on one line and takes no owned path that is not text', () => {
