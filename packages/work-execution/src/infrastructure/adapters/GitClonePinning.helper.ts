@@ -16,6 +16,8 @@
  * is unset and `origin` is reached over ssh or https.
  */
 
+import path from 'node:path';
+
 import {
   CLONE_CONFIG_NAMES_GIT_ARGS,
   CLONE_GIT_CONFIG_PINS,
@@ -226,16 +228,49 @@ export async function checkCloneConfigTrusted(
 }
 
 /**
- * Paths of the nested repositories recorded in the worktree's index, or null
- * when the index could not be read in full.
+ * Whether a nested repository recorded in the worktree's index is checked out.
+ * Its changes are not part of a status read with `STATUS_NESTED_GIT_ARG`, so
+ * only `absent` lets a caller call the worktree clean. `unknown` means the
+ * index or a path could not be read. `gitArgv` builds the index read; a caller
+ * with a stricter command prefix passes its own.
  */
-export async function readGitlinkPaths(
+export async function nestedRepositoryState(
   executor: CommandExecutorPort,
   worktreePath: string,
   timeoutMs: number,
+  gitArgv: (path: string, gitArgs: readonly string[]) => string[] = pinnedLocalGitArgv,
+): Promise<'absent' | 'present' | 'unknown'> {
+  const gitlinks = await readGitlinkPaths(executor, gitArgv(worktreePath, INDEX_ENTRIES_GIT_ARGS), timeoutMs);
+  if (gitlinks === null) {
+    return 'unknown';
+  }
+  try {
+    for (const gitlink of gitlinks) {
+      const probe = await executor.run(['test', '-e', path.posix.join(worktreePath, gitlink, '.git')], { timeoutMs });
+      if (probe.error !== undefined || (probe.exitCode !== 0 && probe.exitCode !== 1)) {
+        return 'unknown';
+      }
+      if (probe.exitCode === 0) {
+        return 'present';
+      }
+    }
+    return 'absent';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/**
+ * Paths of the nested repositories recorded in the worktree's index, or null
+ * when the index could not be read in full.
+ */
+async function readGitlinkPaths(
+  executor: CommandExecutorPort,
+  argv: readonly string[],
+  timeoutMs: number,
 ): Promise<string[] | null> {
   try {
-    const run = await executor.run(pinnedLocalGitArgv(worktreePath, INDEX_ENTRIES_GIT_ARGS), {
+    const run = await executor.run(argv, {
       timeoutMs,
       maxBufferBytes: INDEX_ENTRIES_MAX_BUFFER_BYTES,
     });

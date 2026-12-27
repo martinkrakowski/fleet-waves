@@ -88,6 +88,7 @@ export const INVARIANT_GLOSSARY: Readonly<Record<InvariantId, string>> = Object.
   INV17: 'Checks the base branch head commit against its required checks on the forge; fails when a required check is red, usually a broken commit on the default branch, and is unknown when the forge cannot answer.',
   INV18: 'Checks the recent gate failures; fails when one failure signature appears in at least the configured number of different runs inside the window, usually a test or a check that fails on the lane hosts whatever the change, so fix rounds cannot clear it.',
   INV19: 'Checks the run telemetry export; fails when spans are pending and none was exported for the configured minutes, usually a sender timer that is off, a wrong endpoint or token, or a collector that is down.',
+  INV21: 'Checks the writes under a state or config root the installation retired; fails when any path class under such a root was written, usually a tool that still points at the old root, and is unknown while the marker that arms the watch is absent.',
   INV23: 'Checks the scheduled jobs of the hosts against the list the operator keeps; fails when a job keeps failing, only skips, is on or off against the list, runs without being listed or needs a job that is off, and is unknown when the list cannot be read or a listed host was not checked.',
   INV24: 'Checks the approved work orders that nothing will start; fails at once for one whose prerequisite can never finish, and after the configured minutes for one whose prerequisites all merged but that no run picked up, usually a stopped prerequisite with no successor or a start that was missed.',
 });
@@ -113,6 +114,7 @@ export const INVARIANT_ALLOWED_ACTIONS: Readonly<Record<InvariantId, readonly Do
   INV17: Object.freeze(['none'] as const),
   INV18: Object.freeze(['none'] as const),
   INV19: Object.freeze(['none'] as const),
+  INV21: Object.freeze(['none'] as const),
   INV23: Object.freeze(['none'] as const),
   INV24: Object.freeze(['none'] as const),
 });

@@ -840,10 +840,9 @@ const MERGED_CONFIRMED_STATES: readonly LaneRunStateValue[] = [
 /**
  * REM-MERGEDRUN: whether a confirmed merged PR may decide this run. Not under a halt or a recorded stop, not for `ready` or a terminal
  * state, not while an unread intent of another step is pending (it reconciles first, as under G3f; an unread gate
- * intent therefore delays the rule until that gate answers), not while a started dispatch is unreconciled (G4j), and
- * never for a park with an open owner question other than the owner-merge one. Total; never throws.
+ * intent therefore delays the rule until that gate answers), and not while a started dispatch is unreconciled (G4j). Total; never throws.
  */
-function mergedConfirmedMayDecide(record: LaneRunRecord, facts: LaneRunFacts): boolean {
+function mergedConfirmedMayDecide(facts: LaneRunFacts): boolean {
   // An operator stop always wins: the stop rules decide while a stop is recorded.
   if (facts.halted || facts.stopMode !== null || facts.pr === null || facts.pr.state !== 'merged' || facts.pr.mergedConfirmed !== true) {
     return false;
@@ -858,20 +857,19 @@ function mergedConfirmedMayDecide(record: LaneRunRecord, facts: LaneRunFacts): b
   if (facts.attempt !== null && facts.attempt.phase === 'prepared' && facts.attempt.dispatchResult === 'started') {
     return false;
   }
-  return !(record.parked !== null && record.parked.reason !== 'owner-merge' && record.parked.questionId !== null);
+  return true;
 }
 
 /**
  * G3f (R4c): a merged PR that carries the lane head ends the run from an
- * eligible waiting state — a park (for every reason, without an open owner
- * question or a live attempt), `awaiting-premerge`, `watching-ci` or
- * `merging` — by itself. An unread intent shadows the rule unless its step is
+ * eligible waiting state — a park (for every reason, without a live attempt),
+ * `awaiting-premerge`, `watching-ci` or `merging` — by itself. An unread intent shadows the rule unless its step is
  * `premerge` or `merge-enqueue` (a pending queue hand-off must not hide the merge the queue made); any other unread intent reconciles first. An
  * ambiguous intent cannot shadow it. Under a halt nothing changes (the halt
  * rules decide, as today), and a merged PR that does not carry the lane head
  * is left to the existing rules. Total; never throws.
  */
-function laneRunMergedPrDecision(record: LaneRunRecord, facts: LaneRunFacts): LaneRunDecision | null {
+function laneRunMergedPrDecision(facts: LaneRunFacts): LaneRunDecision | null {
   if (facts.halted) {
     return null;
   }
@@ -891,19 +889,7 @@ function laneRunMergedPrDecision(record: LaneRunRecord, facts: LaneRunFacts): La
   if (!mergedPrCarriesLaneHead(facts.pr, facts.head12)) {
     return null;
   }
-  // 2. A park whose record holds a question id returns null. The owner-merge
-  // park is the exception: its question asks for this merge, so the merge
-  // answers it (CT-2a). A one-way-door park raises an owner question but never
-  // saves its id, so the merge ends the run and the question can stay open. A
-  // merged PR that carries the lane head also ends a park with no saved id.
-  if (
-    record.parked !== null &&
-    record.parked.reason !== 'owner-merge' &&
-    record.parked.questionId !== null
-  ) {
-    return null;
-  }
-  // 3. A parked run whose latest attempt is still live returns null.
+  // 2. A parked run whose latest attempt is still live returns null.
   if (facts.state === 'parked' && facts.attempt !== null) {
     const live =
       facts.attempt.phase === 'dispatching' ||
@@ -2080,9 +2066,9 @@ export function evaluateGlobalLaneRunGuards(
 
     // G3f (R4c): a merged PR carrying the lane head ends the run from an
     // eligible waiting state. An unread intent shadows it unless its step is
-    // premerge; a park with an open owner question, or a parked run with a live
-    // attempt returns null. Under a halt it decides nothing.
-    const mergedPr = laneRunMergedPrDecision(record, facts);
+    // premerge; a parked run with a live attempt returns null. Under a halt it
+    // decides nothing.
+    const mergedPr = laneRunMergedPrDecision(facts);
     if (mergedPr !== null) {
       return mergedPr;
     }
@@ -2091,7 +2077,7 @@ export function evaluateGlobalLaneRunGuards(
     // first (the next pass decides again); then a merge carrying the newest collected head ends `merged`, any other
     // merge parks for a person and an unreadable ancestry waits. A parked run is never parked again.
     // A parked run is touched only by a merge that carries its head: any other merge neither stops its attempt nor parks it again.
-    if (mergedConfirmedMayDecide(record, facts) && facts.pr !== null && (facts.state !== 'parked' || facts.pr.carry === 'carried')) {
+    if (mergedConfirmedMayDecide(facts) && facts.pr !== null && (facts.state !== 'parked' || facts.pr.carry === 'carried')) {
       const live = facts.attempt !== null && (facts.attempt.phase === 'dispatching' || facts.attempt.phase === 'running' || facts.attempt.phase === 'blocked');
       if (live && facts.attempt !== null) {
         // Out of stop attempts: park visibly, as the force path does; a parked run cannot park again, so it waits.
