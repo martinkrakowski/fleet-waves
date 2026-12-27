@@ -325,6 +325,90 @@ describe('RecordContextSelectionUseCase', () => {
     }
   });
 
+  it('refuses an accepted selection of another version and writes nothing', async () => {
+    const repo = new InMemoryKnowledgeEntryRepository();
+    const keeper = createEntryRecord({
+      id: 'ke-accepted-version',
+      version: '1.0.0',
+      disposition: 'accepted',
+      verification: 'supported',
+      checkerId: 'checker-ci',
+      supersededById: null,
+    });
+    await repo.saveEntry(keeper);
+
+    const contextRef = `ranking:lane-k4:${'f'.repeat(64)}`;
+    const journal = new RecordingSelectionJournal([contextRef]);
+    const useCase = new RecordContextSelectionUseCase({ repo, journal });
+    const result = await useCase.execute({
+      attemptId: 'att-version-mismatch',
+      rankingContextRef: contextRef,
+      nowIso: '2026-10-17T10:00:00.000Z',
+      selections: [
+        {
+          proposalId: 'prop-1',
+          knowledgeEntryId: 'ke-accepted-version',
+          version: '1.0.0',
+          accepted: true,
+          decisionBecause: 'The entry version applies',
+        },
+        {
+          proposalId: 'prop-2',
+          knowledgeEntryId: 'ke-accepted-version',
+          version: '2.0.0',
+          accepted: true,
+          decisionBecause: 'Another version was selected',
+        },
+      ],
+    });
+
+    expect(result.outcome).toBe('rejected');
+    if (result.outcome === 'rejected') {
+      expect(result.reason).toContain('ke-accepted-version');
+      expect(result.reason).toContain('1.0.0');
+      expect(result.reason).toContain('2.0.0');
+    }
+    expect(await repo.listContextSelections('att-version-mismatch')).toEqual([]);
+    expect(journal.appendCalls).toBe(0);
+    expect(journal.appended).toEqual([]);
+  });
+
+  it('records a not-accepted selection that names another version', async () => {
+    const repo = new InMemoryKnowledgeEntryRepository();
+    const candidate = createEntryRecord({
+      id: 'ke-candidate-version',
+      version: '1.0.0',
+      disposition: 'candidate',
+      verification: 'unverified',
+    });
+    await repo.saveEntry(candidate);
+
+    const useCase = new RecordContextSelectionUseCase({ repo });
+    const result = await useCase.execute({
+      attemptId: 'att-not-accepted-version',
+      selections: [
+        {
+          proposalId: 'prop-1',
+          knowledgeEntryId: 'ke-candidate-version',
+          version: '2.0.0',
+          accepted: false,
+          decisionBecause: 'The orchestrator did not accept this selection',
+        },
+      ],
+    });
+
+    expect(result).toEqual({ outcome: 'recorded', recordedCount: 1 });
+    expect(await repo.listContextSelections('att-not-accepted-version')).toEqual([
+      {
+        attemptId: 'att-not-accepted-version',
+        knowledgeEntryId: 'ke-candidate-version',
+        version: '2.0.0',
+        accepted: false,
+        decisionBecause: 'The orchestrator did not accept this selection',
+      },
+    ]);
+  });
+
   it('records selection for accepted keeper and retains orchestrator real reason', async () => {
     const repo = new InMemoryKnowledgeEntryRepository();
     const keeper = createEntryRecord({

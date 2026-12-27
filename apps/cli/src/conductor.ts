@@ -125,6 +125,7 @@ import {
   WorktreeGcGate,
   decisionOfSummary,
   gateJobSweepUnclean,
+  idleRan,
   type WorktreeGcDecision,
   cleanUpMergedRuns,
   mergedRunIdsOf,
@@ -2884,9 +2885,10 @@ export function printWorktreeSummary(summary: Awaited<ReturnType<typeof sweepWor
     summary.runWorktrees.refused === 0 &&
     summary.runWorktrees.journalFailed === 0 &&
     !gateJobSweepUnclean(summary.gateJobs) &&
-    (summary.idleWorktrees === null || summary.idleWorktrees.unknown === 0) &&
+    (idleRan(summary.idleWorktrees)?.unknown ?? 0) === 0 &&
     (summary.parkedRelease === undefined ||
       summary.parkedRelease === null ||
+      summary.parkedRelease.outcome === 'skipped' ||
       (summary.parkedRelease.outcome === 'completed' && summary.parkedRelease.journalFailed === 0))
     ? 0
     : 1;

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
-import { loadInstallation } from '../load.js';
+import { loadInstallation, withoutOwnerKey } from '../load.js';
 import { V1_SHELF_IGNORED_WARNING } from '../model.js';
 import type { FleetInstallationModel } from '../types.js';
 
@@ -769,5 +769,44 @@ describe('loadInstallation', () => {
       });
       expect(result.warnings).toEqual([]);
     }
+  });
+});
+
+describe('withoutOwnerKey', () => {
+  const OWNER_KEY = Buffer.alloc(32, 1).toString('base64');
+  const HOSTILE_JSON =
+    `{"schemaVersion": 1, "owner": {"publicKey": "${OWNER_KEY}"}, ` +
+    '"__proto__": {"polluted": true}}';
+
+  it('keeps __proto__ as an own key when copying without owner', () => {
+    // `JSON.parse` keeps a `__proto__` key as an own data property.
+    const parsed: unknown = JSON.parse(HOSTILE_JSON);
+
+    const copy = withoutOwnerKey(parsed) as Record<string, unknown>;
+
+    expect(Object.hasOwn(copy, '__proto__')).toBe(true);
+    expect(Object.getPrototypeOf(copy)).toBeNull();
+    expect(Object.getOwnPropertyDescriptor(copy, '__proto__')?.value).toEqual({
+      polluted: true,
+    });
+    expect(Object.hasOwn(copy, 'owner')).toBe(false);
+    expect(copy.schemaVersion).toBe(1);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  it('refuses a file with an own __proto__ key without touching any prototype', () => {
+    // The owner-trust pass copies the parsed file before it parses the owner
+    // section: a file carrying an own `__proto__` key is refused as an
+    // unknown key, and no prototype is touched on the way.
+    const directory = makeTempDirectory();
+    const file = writeInstallationFile(directory, HOSTILE_JSON);
+
+    const result = loadInstallation({ file, env: {} });
+
+    expect(result.status).toBe('invalid');
+    if (result.status === 'invalid') {
+      expect(result.errors).toContain('installation: unknown key');
+    }
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });
