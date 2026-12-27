@@ -1,6 +1,7 @@
 /**
- * The one rule that says whether a STORED brief-check or code-review receipt blocks its head, for every reader
- * after the review step: acceptance routing, the park's findings and the status view. The receipt keeps the
+ * The one rule that says whether a STORED brief-check, code-review or pre-merge receipt blocks its head, for every
+ * reader after the review step: acceptance routing, the premerge status and its merge hold (`preMergeOutcomeOf`), the
+ * owner's attestation, the park's findings and the status view. The receipt keeps the
  * reviewer's `fail`, so its severities alone would contradict a step that passed it by its scope. Fix
  * preparation takes its sources from the same step result (`review-failed`).
  *
@@ -10,7 +11,8 @@
  * - none of its findings is a `blocker`;
  * - the run's journal holds a final `review-passed` of the step that asked for exactly this receipt (its request
  *   id), at the receipt's head and in the run's present round.
- * Anything missing or unreadable keeps `failed`. A pre-merge receipt has no scope step and is never lifted.
+ * Anything missing or unreadable keeps `failed`. A receipt without a request id (an owner's) is never lifted, and a
+ * lifted pre-merge receipt is a passed review only: a Tier 2 run still waits for the owner's own receipt.
  */
 
 import { decideConductorReviewOutcome } from './lane-run-decider.js';
@@ -37,7 +39,7 @@ function stepPassed(run: StoredReviewRun, requestId: string, kind: string, head1
   const parsed = key === null ? null : parseLaneRunKey(key);
   if (
     parsed === null || parsed.kind !== 'step' || parsed.step !== kind ||
-    (kind !== 'brief-check' && kind !== 'code-review') || parsed.round !== run.round || parsed.head12 !== head12
+    (kind !== 'brief-check' && kind !== 'code-review' && kind !== 'pre-merge') || parsed.round !== run.round || parsed.head12 !== head12
   ) {
     return false;
   }
