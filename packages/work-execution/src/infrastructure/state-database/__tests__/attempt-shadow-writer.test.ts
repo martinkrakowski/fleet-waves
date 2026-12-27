@@ -504,6 +504,21 @@ describe('the attempt shadow writer', () => {
     expect(logged(dir)).toMatchObject([{ attemptId: 'a-2', reason: 'unknown' }]);
   });
 
+  it('closes the database handle it opens for a version-0 file and does not keep', () => {
+    clearShadowHandles();
+    const dir = stateDir();
+    emptyFile(databaseFile(dir));
+    const bare = new DatabaseSync(databaseFile(dir));
+    bare.exec('PRAGMA journal_mode = WAL');
+    bare.close();
+    expect(holdsOpen(dir)).toBe(false);
+
+    expect(writeAttemptShadow(dir, record('a-1'))).toEqual({ kind: 'inactive' });
+
+    expect(holdsOpen(dir)).toBe(false);
+    expect(shadowHandleCacheSize()).toBe(0);
+  });
+
   it('leaves missing, empty, and version-0 database files out of the handle cache', () => {
     clearShadowHandles();
     const missing = stateDir();
