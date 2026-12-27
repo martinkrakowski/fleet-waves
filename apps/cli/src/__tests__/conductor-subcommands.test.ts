@@ -123,13 +123,13 @@ prints one JSON document and exits 0, or 2 on a usage error. conductor status --
 unfinished runs themselves.
 
 conductor status --parked-holds is read-only: it lists the parked runs that others wait for, with
-the waiting work orders, the files, the minutes and the command that closes the run. A run gives
-its files back when it is closed; a stop ends its order as stopped, and an order that waits for the
-merge needs close-work-order instead, which takes only the run's own pull request or branch.
-Both are refused while a driver lease is live.
-landed is yes when the run's own head is on its base branch, no when it is not (the work may have
-landed as another commit) and unknown when that cannot be read. It exits 0, 1 when a store cannot
-be read and 2 on a usage error. A live pass names the same runs as parkedHolds, without landed.
+the waiting work orders, the files and the minutes. landed is yes only when a merged pull request
+carried exactly the run's last commit, that commit is on the base branch and the run's worktree has
+nothing newer; it is no when some of its work is not there as the run made it, and unknown when that
+cannot be told. Only a yes names the command that closes the run: a stop frees its files and ends its
+order as stopped; an order that waits for the merge needs close-work-order instead, which takes only
+the run's own pull request or branch. Both are refused while a driver lease is live. The first 20 runs
+are checked, the others are unknown. It exits 0, 1 when a store cannot be read and 2 on a usage error.
 
 conductor waiting-starts is read-only: it prints every waiting start record (ids, tier,
 status, codes and times) as one JSON document, exits 0, 1 when the store cannot be read and

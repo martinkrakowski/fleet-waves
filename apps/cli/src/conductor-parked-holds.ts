@@ -1,11 +1,11 @@
 /**
- * The parked runs that hold up other work, for the conductor's pass line and for
- * `fleet-v2 conductor status --parked-holds`. Read-only: it names the command that closes a run and never runs it.
- * The pass line reads the stores only; the status command also asks the forge whether a run's own head is already
- * on its base branch. A store or forge answer that cannot be read is `unknown`.
+ * `fleet-v2 conductor status --parked-holds`: the parked runs that hold up other work, and whether a run's own work is
+ * already on its base branch. Read-only: it names the command that closes a landed run and never runs it. A store,
+ * worktree or forge answer that cannot be read is `unknown`.
  */
 
 import {
+  MAX_MERGED_PULL_REQUESTS_SINCE,
   parkedHoldCandidates,
   parkedHoldsOf,
   parseForgeRepositoryCoordinates,
@@ -23,30 +23,39 @@ const BASE_HEAD_PROBE_CHECK = 'fleet-parked-holds-base-head';
 /** The most runs one command asks the forge about; the others stay `unknown`. */
 export const PARKED_HOLDS_MAX_LANDED_READS = 20;
 
+/**
+ * `yes`: a pull request with exactly the run's last commit is merged, that commit is on the base branch, and the run's
+ * worktree has nothing newer. `no`: some of the run's work is not on the base branch as the run made it.
+ */
+export type ParkedHoldLanded = 'yes' | 'no' | 'unknown';
+
 export interface ParkedHoldRow extends ParkedHold {
-  readonly closeCommand: string;
-  /** Closes the order as merged; present when an order waits for the merge, which a stop never satisfies. */
+  readonly landed: ParkedHoldLanded;
+  /** Only with `landed: yes`: nothing else may lead an operator to close a run. */
+  readonly closeCommand?: string;
+  /** Closes the order as merged; given when an order waits for the merge, which a stop never satisfies. */
   readonly closeAsMergedCommand?: string;
 }
-
-/** `yes`: the run's own head is on its base branch. `no`: it is not; the work may still have landed as another commit. */
-export type ParkedHoldLanded = 'yes' | 'no' | 'unknown';
 
 type Reads = Pick<FleetCliRuntime, 'execution' | 'conductor'>;
 
 interface Gathered {
-  readonly rows: readonly ParkedHoldRow[];
+  readonly holds: readonly ParkedHold[];
   readonly orders: ReadonlyMap<string, WorkOrderRecord>;
   readonly lastAttempts: ReadonlyMap<string, string | undefined>;
 }
 
-function rowOf(hold: ParkedHold): ParkedHoldRow {
+function rowOf(hold: ParkedHold, { landed, pullRequest }: LandedRead): ParkedHoldRow {
+  if (landed !== 'yes') {
+    return { ...hold, landed };
+  }
   const forMerge = hold.waiting.some((wait) => wait.waitsFor === 'prerequisite');
   return {
     ...hold,
+    landed,
     closeCommand: `fleet-v2 conductor stop ${hold.runId}`,
     ...(forMerge
-      ? { closeAsMergedCommand: `fleet-v2 conductor close-work-order --work-order-id ${hold.workOrderId} --pr <n> --merge-sha <sha> --yes` }
+      ? { closeAsMergedCommand: `fleet-v2 conductor close-work-order --work-order-id ${hold.workOrderId} --pr ${pullRequest} --merge-sha <sha> --yes` }
       : {}),
   };
 }
@@ -69,7 +78,7 @@ async function gather({ execution, conductor }: Reads, nowIso: string): Promise<
     // The journal is the largest store: it is read only when a run may be holding something.
     const journals = runIds.length === 0 ? new Map() : await conductor.laneRunJournal.listForRuns(runIds);
     return {
-      rows: parkedHoldsOf(candidates, journals, nowIso).map(rowOf),
+      holds: parkedHoldsOf(candidates, journals, nowIso),
       orders: new Map(workOrders.map((order) => [order.id, order])),
       lastAttempts: new Map(runs.map((run) => [run.runId, run.attemptIds.at(-1)])),
     };
@@ -78,49 +87,85 @@ async function gather({ execution, conductor }: Reads, nowIso: string): Promise<
   }
 }
 
-/** The pass line's field: absent when nothing is held up, `unknown` when a store cannot be read. Never throws. */
-export async function parkedHoldsField(
-  runtime: Reads,
-  nowIso: string,
-): Promise<{ readonly parkedHolds?: readonly ParkedHoldRow[] | 'unknown' }> {
-  if (runtime.execution?.heldWorkOrderRepository === undefined || runtime.conductor?.laneRunRepository === undefined) {
-    return {};
+type LandedRead =
+  | { readonly landed: 'yes'; readonly pullRequest: number }
+  | { readonly landed: 'no' | 'unknown'; readonly pullRequest?: undefined };
+
+const NO: LandedRead = { landed: 'no' };
+const UNKNOWN: LandedRead = { landed: 'unknown' };
+
+/**
+ * The merged pull request that carried exactly `head` onto the order's base and changed one of its files. A head the
+ * run only fast-forwarded to is a commit of the base branch, never such a pull request's head.
+ */
+async function carryingPullRequest(
+  { execution: { forgeRead } }: Reads,
+  order: WorkOrderRecord,
+  head: string,
+  repository: { readonly owner: string; readonly repo: string },
+): Promise<number | null> {
+  const listed = await forgeRead.listMergedPullRequestsSince({
+    sinceIso: order.createdAtIso,
+    repository,
+    limit: MAX_MERGED_PULL_REQUESTS_SINCE,
+  });
+  if (listed.outcome !== 'listed') {
+    return null;
   }
-  const gathered = await gather(runtime, nowIso);
-  if (gathered === null) {
-    return { parkedHolds: 'unknown' };
+  const baseBranch = resolveWorkOrderBaseBranch(order);
+  const carrier = listed.pullRequests.find((pr) => pr.headRefOid === head && pr.baseRefName === baseBranch);
+  if (carrier === undefined) {
+    return null;
   }
-  return gathered.rows.length === 0 ? {} : { parkedHolds: gathered.rows };
+  const changed = await forgeRead.readPullRequestChangedFiles({ pullRequestNumber: carrier.number, repository });
+  const own = changed.outcome === 'found'
+    && changed.files.some((file) => order.ownedPaths.some((owned) => file === owned || file.startsWith(`${owned}/`)));
+  return own ? carrier.number : null;
 }
 
-/** Whether the head of the run's last attempt is on the base branch. A head without a commit of its own proves nothing. */
+/** Whether all of the run's own work is on the base branch; every doubt is `unknown`. */
 async function landedOf(
-  { execution }: Reads,
+  runtime: Reads,
   order: WorkOrderRecord | undefined,
   attemptId: string | undefined,
   baseHeadOf: (order: WorkOrderRecord) => Promise<string | null>,
-): Promise<ParkedHoldLanded> {
+): Promise<LandedRead> {
+  const { attemptRepository, forgeRead, workspace } = runtime.execution;
   try {
     const repository = order === undefined ? null : parseForgeRepositoryCoordinates(order.repository);
-    if (order === undefined || repository === null || attemptId === undefined) {
-      return 'unknown';
+    const attempt = attemptId === undefined ? null : await attemptRepository.findAttemptById(attemptId);
+    const head = attempt?.artifacts?.headCommit;
+    if (order === undefined || repository === null || !attempt || !head) {
+      return UNKNOWN;
     }
-    const artifacts = (await execution.attemptRepository.findAttemptById(attemptId))?.artifacts;
-    const head = artifacts?.headCommit;
-    if (!head || head === order.baseCommit || !artifacts?.commitsSinceBase?.includes(head)) {
-      return 'unknown';
+    if (head === order.baseCommit || !attempt.artifacts?.commitsSinceBase.includes(head)) {
+      return UNKNOWN;
     }
     const descendantSha = await baseHeadOf(order);
     if (descendantSha === null) {
-      return 'unknown';
+      return UNKNOWN;
     }
-    const answer = await execution.forgeRead.containsCommit({ ancestorSha: head, descendantSha, repository });
+    const answer = await forgeRead.containsCommit({ ancestorSha: head, descendantSha, repository });
     if (answer.outcome !== 'answered') {
-      return 'unknown';
+      return UNKNOWN;
     }
-    return answer.contains ? 'yes' : 'no';
+    if (!answer.contains) {
+      return NO;
+    }
+    // The collected head can be behind the worktree: a later commit or edit is work that has not landed.
+    const seen = await workspace.inspectWorktree({
+      worktreePath: attempt.worktreePath,
+      baseCommit: attempt.baseCommit,
+      expectedArtifactPaths: [],
+      recordedHost: attempt.runner ?? null,
+    });
+    if (seen.checkedOutCommit !== head || seen.uncommittedPaths.length > 0 || seen.untrackedPaths.length > 0) {
+      return NO;
+    }
+    const pullRequest = await carryingPullRequest(runtime, order, head, repository);
+    return pullRequest === null ? UNKNOWN : { landed: 'yes', pullRequest };
   } catch {
-    return 'unknown';
+    return UNKNOWN;
   }
 }
 
@@ -161,12 +206,12 @@ export async function parkedHoldsCommand(
     return 1;
   }
   const baseHeadOf = baseHeadReader(runtime);
-  const parkedHolds: (ParkedHoldRow & { readonly landed: ParkedHoldLanded })[] = [];
-  for (const [index, row] of gathered.rows.entries()) {
-    const landed = index < PARKED_HOLDS_MAX_LANDED_READS
-      ? await landedOf(runtime, gathered.orders.get(row.workOrderId), gathered.lastAttempts.get(row.runId), baseHeadOf)
-      : 'unknown';
-    parkedHolds.push({ ...row, landed });
+  const parkedHolds: ParkedHoldRow[] = [];
+  for (const [index, hold] of gathered.holds.entries()) {
+    const read = index < PARKED_HOLDS_MAX_LANDED_READS
+      ? await landedOf(runtime, gathered.orders.get(hold.workOrderId), gathered.lastAttempts.get(hold.runId), baseHeadOf)
+      : UNKNOWN;
+    parkedHolds.push(rowOf(hold, read));
   }
   io.stdout(`${JSON.stringify({ outcome: 'listed', parkedHolds })}\n`);
   return 0;

@@ -27,12 +27,15 @@ function holds(facts: Partial<ParkedHoldFacts>, states: Record<string, readonly 
 }
 
 describe('parked holds', () => {
-  it('names the parked run, the waiting registration, the shared files and both waits', () => {
-    const facts = { runs: [run(R1, 'a')], workOrders: [order('a', { ownedPaths: ['src/a.ts', 'src/dir'] })], held: [held('b', 'a', ['src/dir/x.ts', 'src/other.ts'])] };
+  it('names the parked run, the waiting registration, the shared files and both kinds of wait', () => {
+    const facts = { runs: [run(R1, 'a')], workOrders: [order('a', { ownedPaths: ['src/a.ts', 'src/dir'] }), order('c', { prerequisiteWorkOrderIds: ['a'] })], held: [held('b', 'a', ['src/dir/x.ts', 'src/other.ts'])] };
     expect(holds(facts, { [R1]: [conduct(R1, 'parked')] })).toEqual([
       {
         runId: R1, workOrderId: 'a', state: 'parked', parkedMinutes: 120, laneSlot: 'none',
-        waiting: [{ workOrderId: 'b', waitsFor: 'files', files: ['src/dir/x.ts'], waitedMinutes: 30 }],
+        waiting: [
+          { workOrderId: 'b', waitsFor: 'files', files: ['src/dir/x.ts'], waitedMinutes: 30 },
+          { workOrderId: 'c', waitsFor: 'prerequisite', waitedMinutes: 60 },
+        ],
       },
     ]);
   });

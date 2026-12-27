@@ -115,7 +115,6 @@ import {
   conductorSubcommandUsageLines,
   findConductorSubcommand,
 } from './conductor-subcommands.js';
-import { parkedHoldsField } from './conductor-parked-holds.js';
 import { ArchiveBundleGate, runArchiveBundle } from './conductor-archive-bundle.js';
 import {
   WORKTREE_GC_DEADLINE_MS,
@@ -1526,8 +1525,7 @@ async function runCommand(
         nextBeatDelayMs,
         eachPass: async (pass, result, nowIso, timing) => {
           const passId = 'pass-' + runtime.conductor.newUlid();
-          const parkedHolds = result.outcome === 'completed' ? await parkedHoldsField(runtime, nowIsoOf(options)) : {};
-          io.stdout(`${JSON.stringify({ pass, ...withSanitizedAdmissionBlockers(result), ...parkedHolds })}\n`);
+          io.stdout(`${JSON.stringify({ pass, ...withSanitizedAdmissionBlockers(result) })}\n`);
           logAdmissionWaits(io, result);
           if (result.outcome === 'refused') {
             passOutcomeRecorded = true;
