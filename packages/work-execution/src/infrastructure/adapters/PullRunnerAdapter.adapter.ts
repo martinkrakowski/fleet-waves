@@ -73,6 +73,34 @@ export function pullStartJobId(attemptId: string, dispatchRevision: number): str
   return `${attemptId}.p${dispatchRevision}`;
 }
 
+/**
+ * How one pull start ended, as the runner's own answer: the outcome, the
+ * reason and the session id when the start created one. The runner record of
+ * the lane is not part of it; the adapter adds that itself.
+ *
+ * A start that certainly did not happen is `runner-unavailable`; every other
+ * end that cannot be read as one is `unknown`, so an end that names a session
+ * never becomes "nothing runs".
+ */
+export function pullStartResultOf(
+  read: Extract<PullStartRead, { state: 'ended' | 'failed' }>,
+): StartRunnerSessionResult {
+  if (read.state === 'failed') {
+    const reason = `pull-start-${read.code}`;
+    return NOT_LAUNCHED_CODES.has(read.code)
+      ? { outcome: 'runner-unavailable', reason }
+      : { outcome: 'unknown', reason };
+  }
+  const reason = read.reason ?? 'pull-start-no-reason';
+  if (read.outcome === 'started') {
+    return read.sessionId === null ? { outcome: 'unknown', reason } : { outcome: 'started', sessionId: read.sessionId };
+  }
+  // An end that names a session does not prove that nothing runs.
+  if (read.sessionId !== null) return { outcome: 'unknown', reason };
+  if (read.outcome === 'refused' && read.reason === SHADOW_REFUSAL) return { outcome: 'runner-unavailable', reason };
+  return { outcome: read.outcome, reason };
+}
+
 export class PullRunnerAdapter implements ExecutionRunnerPort {
   describeRunner?: ExecutionRunnerPort['describeRunner'];
   inspectWorktreeRun?: ExecutionRunnerPort['inspectWorktreeRun'];
@@ -158,19 +186,10 @@ export class PullRunnerAdapter implements ExecutionRunnerPort {
     return { outcome: 'unknown', reason: last.state === 'unreadable' ? `pull-start-${last.reason}` : 'pull-start-timeout' };
   }
 
+  /** The runner's own answer to a pull start, with the runner record of the lane added. */
   private resultOf(read: Extract<PullStartRead, { state: 'ended' | 'failed' }>, job: PullStartJob): StartRunnerSessionResult {
-    if (read.state === 'failed') {
-      const reason = `pull-start-${read.code}`;
-      return NOT_LAUNCHED_CODES.has(read.code) ? { outcome: 'runner-unavailable', reason } : { outcome: 'unknown', reason };
-    }
-    const reason = read.reason ?? 'pull-start-no-reason';
-    if (read.outcome === 'started') {
-      return read.sessionId === null ? { outcome: 'unknown', reason } : { outcome: 'started', sessionId: read.sessionId, ...this.runnerOf(job) };
-    }
-    // An end that names a session does not prove that nothing runs.
-    if (read.sessionId !== null) return { outcome: 'unknown', reason };
-    if (read.outcome === 'refused' && read.reason === SHADOW_REFUSAL) return { outcome: 'runner-unavailable', reason };
-    return { outcome: read.outcome, reason };
+    const result = pullStartResultOf(read);
+    return result.outcome === 'started' ? { ...result, ...this.runnerOf(job) } : result;
   }
 
   /** The same runner record an ssh start leaves, because every later step reaches the session the ssh way. */

@@ -17,6 +17,8 @@ import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunSta
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
 import {
   laneRunConductEntry,
+  laneRunIntentEntry,
+  laneRunResultEntry,
 } from '../../../domain/lane-run-step-facts.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
@@ -178,7 +180,7 @@ function makeUlidMinter(): () => string {
   };
 }
 
-function reviewKey(step: 'brief-check' | 'code-review' | 'pre-merge', seatIndex: number, head12: string, retry: number | null = null): string {
+function reviewKey(step: 'brief-check' | 'code-review' | 'pre-merge' | 'accept', seatIndex: number, head12: string, retry: number | null = null): string {
   const built = buildLaneRunStepKey({
     runId: RUN_ID,
     round: 0,
@@ -433,5 +435,42 @@ describe('AdvanceLaneRunUseCase brief-check digest binding (BL04)', () => {
     }
     expect(entry.outcome).toBe('refused');
     expect(entry.reasonCode).toBe('review-refused');
+  });
+});
+
+describe('AdvanceLaneRunUseCase run tier in the review request', () => {
+  /** Runs one review step of a run with the given tier and returns the only request it sent. */
+  async function requestSentAt(state: 'brief-check' | 'code-review' | 'awaiting-premerge', tier: 1 | 2): Promise<ReviewRequest> {
+    const harness = await makeHarness(runRecord({ tier }), [collectedAttempt()]);
+    await conduct(harness, state, NOW);
+    if (state === 'awaiting-premerge') {
+      const key = reviewKey('accept', 0, HEAD12_A);
+      const { newUlid } = harness.deps;
+      expect((await harness.runJournal.append(laneRunIntentEntry(newUlid(), RUN_ID, key, null, NOW))).outcome).toBe('appended');
+      expect(
+        (await harness.runJournal.append(laneRunResultEntry(newUlid(), RUN_ID, key, 'completed', 'accepted', NOW))).outcome,
+      ).toBe('appended');
+    }
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', reasonCode: 'review-passed' });
+    expect(harness.reviewRequests).toHaveLength(1);
+    return harness.reviewRequests[0]!;
+  }
+
+  it('sends tier 2 with the code review of a tier 2 run', async () => {
+    expect(await requestSentAt('code-review', 2)).toMatchObject({ kind: 'code-review', tier: 2 });
+  });
+
+  it('sends tier 2 with the pre-merge review of a tier 2 run', async () => {
+    expect(await requestSentAt('awaiting-premerge', 2)).toMatchObject({ kind: 'pre-merge', tier: 2 });
+  });
+
+  it('sends tier 1 for a tier 1 run', async () => {
+    expect(await requestSentAt('code-review', 1)).toMatchObject({ kind: 'code-review', tier: 1 });
+  });
+
+  it('sends no tier with a brief check', async () => {
+    const request = await requestSentAt('brief-check', 2);
+    expect(request.kind).toBe('brief-check');
+    expect(request).not.toHaveProperty('tier');
   });
 });
