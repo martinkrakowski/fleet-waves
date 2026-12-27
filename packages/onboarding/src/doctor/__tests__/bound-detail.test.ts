@@ -208,26 +208,84 @@ describe('boundDoctorDetail', () => {
     expect(boundDoctorDetail(`token ${dashGroupedToken} end`)).toBe('token [redacted] end');
   });
 
-  it('keeps the model ids of standing length that the seats use, and hides words in even groups', () => {
-    const kept = [
-      'claude-3-5-sonnet-20241022',
-      'claude-sonnet-4-5-20250929-v1',
-      'claude-haiku-4-5-20251001',
-      'meta-llama-3-1-70b-instruct',
-    ];
-    for (const id of kept) {
-      expect(id.length).toBeGreaterThanOrEqual(24);
-      expect(boundDoctorDetail(`model ${id} ok`)).toBe(`model ${id} ok`);
+  it.each([
+    'actions-runner-fleet-v2-01',
+    'claude-3-5-sonnet-20241022',
+    'claude-code-claude-sonnet-4-5',
+    'claude-haiku-4-5-20251001',
+    'claude-sonnet-4-5-20250929-v1',
+    'gemini-4-argon-high-preview-02',
+    'gpt-5-2-codex-mini-2026-01-15',
+    'meta-llama-3-1-70b-instruct',
+    'opencode-openrouter-anthropic-claude-sonnet-4-5',
+  ])('keeps the long name %s', (name) => {
+    expect(name.length).toBeGreaterThanOrEqual(24);
+    expect(boundDoctorDetail(`name ${name} ok`)).toBe(`name ${name} ok`);
+  });
+
+  it.each([
+    ['an unknown start', ['correct', 'horse', 'battery', 'staple', '42']],
+    ['an unknown start and a year', ['summer', 'vacation', 'beach', '2024']],
+    ['a number as its start', ['1234', '5678', 'abcd', 'efgh', 'ijklm']],
+    ['a short label as its start', ['tok', '1699999999', 'abcdefghijkl']],
+    ['a known name further on', ['my', 'claude', '3', '5', 'sonnet', '20241022']],
+    ['a capital in a part', ['claude', '3', '5', 'Sonnet', '20241022']],
+    ['a word longer than a name part', ['claude', '7', 'abcdefghijk', 'sonnet']],
+    ['a number longer than a date', ['claude', '169999999', 'sonnet', 'five']],
+    ['letters and digits in turn', ['claude', '4', 'x7k2m9p4', 'q8w3r5t1']],
+    ['a word with a long number', ['claude', '4', 'sonnet2024', 'instruct']],
+    ['a number with a long word', ['claude', '4', '20sonnet', 'instruct']],
+    ['no plain number', ['claude', 'sonnet', 'preview', 'v4', 'instruct']],
+    ['parts of one length', ['meta', 'wxyz', '1234', 'abcd', 'qrst', '5678']],
+  ])('hides a long word with %s', (_what, parts) => {
+    const word = parts.join('-');
+    expect(word.length).toBeGreaterThanOrEqual(24);
+    expect(boundDoctorDetail(`id ${word} end`)).toBe('id [redacted] end');
+  });
+
+  it('hides the whole word that holds a shape', () => {
+    const vendor = ['gh', 'p_', 'A'.repeat(24)].join('');
+    const keyId = ['AK', 'IA', 'Q'.repeat(16)].join('');
+    for (const word of [`x-${keyId}`, `${keyId}-y`, `${vendor}_SHORTTAIL12`, `${vendor}-tail`, `pre-${keyId}`, `pre_${keyId}_post`, `${keyId}lower`]) {
+      expect(boundDoctorDetail(`a ${word} b`)).toBe('a [redacted] b');
     }
-    expect(boundDoctorDetail('model gpt-4o-mini ok')).toBe('model gpt-4o-mini ok');
-    const evenGroups = [
-      ['wxyz', '1234', 'ab12', 'qrst', '9876'],
-      ['kmnpq', '40718', 'rstuv', 'ab123', 'wxyzk'],
-      ['qwertyui', '90817263', 'zxcvbnmk'],
-    ];
-    for (const groups of evenGroups) {
-      expect(boundDoctorDetail(`id ${groups.join('-')} end`)).toBe('id [redacted] end');
+    expect(boundDoctorDetail(`claude-3-5-sonnet-20241022/${keyId}`)).toBe('claude-3-5-sonnet-20241022/[redacted]');
+  });
+
+  it('hides everything the doctor\'s first four rules hide, except the known long names', () => {
+    const firstRules = [/\bsk-[A-Za-z0-9_-]{8,}\b/g, /gh[pousr]_[A-Za-z0-9_]{8,}\b/g, /\bBearer\s+\S+/gi, /\b[A-Za-z0-9_-]{24,}\b/g];
+    const known = ['claude-3-5-sonnet-20241022', 'meta-llama-3-1-70b-instruct'];
+    let seed = 20261227;
+    const below = (limit: number): number => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return Math.floor((seed / 2 ** 32) * limit);
+    };
+    const oneOf = (choices: readonly string[]): string => choices[below(choices.length)] ?? '';
+    const letters = [...'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz0123456789'];
+    const random = (length: number): string => Array.from({ length }, () => oneOf(letters)).join('');
+    const starts = ['', '', 'sk-', 'sk-or-v1-', ['gh', 'p_'].join(''), 'Bearer ', ['AK', 'IA'].join(''), 'xoxb-', 'gemini-', 'gpt-'];
+    const joints = ['-', '_', '', '.', '/', ' ', '\r', '\n'];
+    let hiddenCount = 0;
+    for (let round = 0; round < 5_000; round += 1) {
+      const pieces = Array.from({ length: 1 + below(5) }, () => oneOf(starts) + random(1 + below(30)) + oneOf(joints));
+      const text = `${pieces.join('')} ${oneOf(known)} end`.replace(/\s*\n\s*/g, ' ').trim();
+      const hidden: string[] = [];
+      let left = text;
+      for (const rule of firstRules) {
+        left = left.replace(rule, (match) => {
+          hidden.push(match);
+          return '[redacted]';
+        });
+      }
+      const shown = boundDoctorDetail(text);
+      for (const secret of hidden.filter((match) => match.length >= 8 && !match.includes('[') && !known.includes(match))) {
+        hiddenCount += 1;
+        expect(shown, text).not.toContain(secret);
+        expect(shown, text).not.toContain(secret.slice(-8));
+      }
+      expect(shown.length === 200 || known.some((name) => shown.endsWith(`${name} end`)), text).toBe(true);
     }
+    expect(hiddenCount).toBeGreaterThan(5_000);
   });
 
   it('leaves no space at either end when control characters surround the text', () => {
@@ -268,16 +326,18 @@ describe('boundDoctorDetail', () => {
     expect(boundDoctorDetail(`a${fill(' ')}b`)).toBe('a b');
     expect(boundDoctorDetail(`a${fill('\t \r')}b`)).toBe('a b');
     expect(boundDoctorDetail(`a${fill('-')}`)).toMatch(/^a-{199}$/);
-    expect(boundDoctorDetail(fill('a-'))).toBe('[redacted]-');
+    expect(boundDoctorDetail(fill('a-'))).toBe('[redacted]');
     expect(boundDoctorDetail(fill('x\r'))).toBe('[redacted]');
     expect(boundDoctorDetail(fill('w.\r')).startsWith('w. w. w.')).toBe(true);
     expect(performance.now() - started).toBeLessThan(5_000);
   }, 60_000);
 
-  it('hides a token that crosses the last kept character', () => {
-    const token = ['gh', 'p_', 'd'.repeat(30)].join('');
-    const words = 'word '.repeat(39);
-    expect(boundDoctorDetail(`${words}${token}`)).toBe(`${words}[reda`);
+  it('hides a shape only the shared list knows where it crosses the last kept character', () => {
+    const keyId = ['AK', 'IA', 'Q'.repeat(16)].join('');
+    const words = 'word '.repeat(38);
+    expect(`${words}${keyId}`.length).toBeGreaterThan(200);
+    expect(boundDoctorDetail(`${words}${keyId}`)).toBe(`${words}[redacted]`);
+    expect(boundDoctorDetail(`${words}word ${keyId}`)).toBe(`${words}word [reda`);
   });
 });
 

@@ -144,110 +144,79 @@ const SHARED_REDACTION_RULES: readonly RegExp[] = LANE_DIFF_SECRET_PATTERNS
   ));
 
 /**
- * Local vendor-prefixed and header shapes, applied after the shared list.
- */
-const VENDOR_SECRET_SHAPES: readonly (readonly [RegExp, string])[] = [
-  [/\bsk-[A-Za-z0-9_-]{8,}\b/g, REDACTED],
-  [/gh[pousr]_[A-Za-z0-9_]{8,}\b/g, REDACTED],
-  [/\bBearer\s+\S+/gi, REDACTED],
-];
-
-/**
  * The generic token-like shape catches everything else of standing length.
  * It does not eat the expected-vs-actual `sha256 <hex>` pair the runner-binary
  * check reports, so it refuses a match directly behind either label.
  */
 const GENERIC_SECRET_SHAPE = /(?<!sha256 )(?<!expected )\b[A-Za-z0-9_-]{24,}\b/g;
 
+/** Local vendor-prefixed and header shapes, and the generic one, applied beside the shared list. */
+const LOCAL_SECRET_SHAPES: readonly RegExp[] = [
+  /\bsk-[A-Za-z0-9_-]{8,}\b/g,
+  /gh[pousr]_[A-Za-z0-9_]{8,}\b/g,
+  /\bBearer\s+\S+/gi,
+  GENERIC_SECRET_SHAPE,
+];
+
+/** The first parts of the long names a detail may show: model families, and the unit of a CI runner. */
+const KNOWN_NAME_STARTS: ReadonlySet<string> = new Set(['actions', 'claude', 'gemini', 'gpt', 'meta', 'opencode']);
+
+/** One later part of such a name: a word, a number up to a date, or a short version such as `v2`, `70b` or `4o`. */
+const NAME_PART = /^(?:[a-z]{1,10}|[0-9]{1,8}|[a-z]{1,2}[0-9]{1,3}|[0-9]{1,3}[a-z])$/;
+
 /**
- * One part of a model-id-like word: lowercase letters and digits with at
- * most one change between them, so random mixed tokens are not exempt.
+ * True for a long model or unit name: it starts with a known name, every later part is one a real name has, one of
+ * them is a plain number, and the parts do not all have one length, as the groups of a generated key do. When in
+ * doubt a word is hidden.
  */
-const MODEL_ID_PART = /^(?:[a-z]+|[0-9]+|[a-z]+[0-9]+|[0-9]+[a-z]+)$/;
-
-/** A standalone model-name or unit-name part, rather than a mixed random block. */
-const MODEL_ID_WORD = /^[a-z]+$/;
-
-/** A standalone numeric version part. */
-const MODEL_ID_NUMBER = /^[0-9]+$/;
-
-/**
- * True for a model-id-like word: at least three dash-separated parts, each
- * 1 to 12 lowercase alphanumeric characters with at most one letter/digit
- * change. It must also contain a standalone word, a standalone number and a
- * letter from g to z, and its parts must not all have one length, as the
- * groups of a generated key do. Lowercase UUIDs, hex runs and groups of mixed
- * random blocks stay redacted. When in doubt a word is hidden.
- */
-function isModelIdLike(word: string): boolean {
-  const parts = word.split('-');
-  if (parts.length < 3 || parts.every((part) => part.length === parts[0]?.length)) {
-    return false;
-  }
-  let hasLateLetter = false;
-  let hasWord = false;
-  let hasNumber = false;
-  for (const part of parts) {
-    if (part.length > 12 || !MODEL_ID_PART.test(part)) {
-      return false;
-    }
-    if (MODEL_ID_WORD.test(part)) {
-      hasWord = true;
-    }
-    if (MODEL_ID_NUMBER.test(part)) {
-      hasNumber = true;
-    }
-    if (/[g-z]/.test(part)) {
-      hasLateLetter = true;
-    }
-  }
-  return hasLateLetter && hasWord && hasNumber;
+function isKnownLongName(word: string): boolean {
+  const [start = '', ...rest] = word.split('-');
+  return KNOWN_NAME_STARTS.has(start) &&
+    rest.every((part) => NAME_PART.test(part)) &&
+    rest.some((part) => /^[0-9]+$/.test(part)) &&
+    rest.some((part) => part.length !== start.length);
 }
-
-/** Replace every secret-shaped substring with `[redacted]`. */
-export function redactSecretShapes(text: string): string {
-  if (PRIVATE_KEY_RULE?.regex.test(text)) {
-    return REDACTED;
-  }
-  let redacted = text;
-  for (const pattern of SHARED_REDACTION_RULES) {
-    redacted = redacted.replace(pattern, REDACTED);
-  }
-  for (const [pattern, replacement] of VENDOR_SECRET_SHAPES) {
-    redacted = redacted.replace(new RegExp(pattern.source, pattern.flags), replacement);
-  }
-  return redacted.replace(GENERIC_SECRET_SHAPE, (match) =>
-    isModelIdLike(match) ? match : REDACTED,
-  );
-}
-
-/** A lone carriage return, form feed or vertical tab, after folding: it may part two words or split one shape. */
-const LONE_BREAK = '\r';
 
 /** One stretch of a text, end excluded. */
 type Span = readonly [start: number, end: number];
 
-/** Where any rule finds a secret shape in `text`. */
-function secretSpans(text: string): Span[] {
+const WORD_CHARACTER = /[A-Za-z0-9_-]/;
+
+/** The matches of `pattern`, each widened to the whole word it touches, so that no rest of the word stays visible. */
+function wholeWordSpans(text: string, pattern: RegExp): Span[] {
   const spans: Span[] = [];
-  const patterns = [...SHARED_REDACTION_RULES, ...VENDOR_SECRET_SHAPES.map(([pattern]) => pattern), GENERIC_SECRET_SHAPE];
-  for (const pattern of patterns) {
-    for (const match of text.matchAll(pattern)) {
-      if (pattern !== GENERIC_SECRET_SHAPE || !isModelIdLike(match[0])) {
-        spans.push([match.index, match.index + match[0].length]);
-      }
+  const isWord = (index: number): boolean => WORD_CHARACTER.test(text.charAt(index));
+  let covered = 0;
+  for (const match of text.matchAll(pattern)) {
+    let start = match.index;
+    let end = start + match[0].length;
+    if (end <= covered || (pattern === GENERIC_SECRET_SHAPE && isKnownLongName(match[0]))) {
+      continue;
     }
+    while (start > covered && isWord(start) && isWord(start - 1)) {
+      start -= 1;
+    }
+    while (end < text.length && isWord(end - 1) && isWord(end)) {
+      end += 1;
+    }
+    spans.push([start, end]);
+    covered = end;
   }
   return spans;
+}
+
+/** Where any rule finds a secret shape in `text`; every rule reads the text as it came. */
+function secretSpans(text: string): Span[] {
+  return [...SHARED_REDACTION_RULES, ...LOCAL_SECRET_SHAPES].flatMap((pattern) => wholeWordSpans(text, pattern));
 }
 
 /** Replace each run of overlapping spans of `text` with one `[redacted]`. */
 function redactSpans(text: string, spans: readonly Span[]): string {
   const pieces: string[] = [];
   let shownTo = 0;
-  let hiddenTo = 0;
+  let hiddenTo = -1;
   for (const [start, end] of [...spans].sort((a, b) => a[0] - b[0])) {
-    if (start >= hiddenTo) {
+    if (start > hiddenTo) {
       pieces.push(text.slice(shownTo, start), REDACTED);
     }
     hiddenTo = Math.max(hiddenTo, end);
@@ -257,13 +226,21 @@ function redactSpans(text: string, spans: readonly Span[]): string {
   return pieces.join('');
 }
 
+/** Replace every secret-shaped substring, and the word around it, with `[redacted]`. */
+export function redactSecretShapes(text: string): string {
+  return PRIVATE_KEY_RULE?.regex.test(text) ? REDACTED : redactSpans(text, secretSpans(text));
+}
+
+/** A lone carriage return, form feed or vertical tab, after folding: it may part two words or split one shape. */
+const LONE_BREAK = '\r';
+
 /**
- * Turn each lone break into a space, unless it stands inside a secret shape. The text is read twice, with the breaks
- * as spaces and without them, and what either reading finds is hidden.
+ * Redact a folded text and turn each lone break into a space, unless it stands inside a secret shape. The text is
+ * read twice, with the breaks as spaces and without them, and what either reading finds is hidden.
  */
-function resolveLoneBreaks(text: string): string {
+function redactFolded(text: string): string {
   if (!text.includes(LONE_BREAK)) {
-    return text;
+    return redactSecretShapes(text);
   }
   const joined = text.replaceAll(LONE_BREAK, '');
   if (PRIVATE_KEY_RULE?.regex.test(joined)) {
@@ -298,7 +275,7 @@ export function boundDoctorDetail(detail: string): string {
     .replace(CONTROL_CHARACTERS, '')
     .replace(/\s+/g, (gap) => (/^[\r\f\v]+$/.test(gap) ? LONE_BREAK : ' '))
     .trim();
-  const bounded = redactSecretShapes(resolveLoneBreaks(folded));
+  const bounded = redactFolded(folded);
   return bounded.length > MAX_DETAIL_CHARS
     ? bounded.slice(0, MAX_DETAIL_CHARS)
     : bounded;
