@@ -351,6 +351,90 @@ describe('hostd stdio session', () => {
     await h.done;
   });
 
+  it('still audits a refusal under the limit', async () => {
+    const calls = { count: 0 };
+    const hostState = { highestEpoch: 5 };
+    const h = harness({ handlers: gateHandlers(calls), hostState, maxInFlight: 1 });
+    h.send(request('stale', 'gate.start', GATE_START_ARGS, { epoch: 3 }));
+    await h.until(() => h.responsesFor('stale').length === 1);
+    expect(h.responsesFor('stale')[0]).toEqual({ v: 1, id: 'stale', ok: false, error: { code: 'stale-epoch' } });
+    expect(h.auditLines).toHaveLength(1);
+    expect(JSON.parse(h.auditLines[0])).toMatchObject({ id: 'stale', outcome: 'stale-epoch' });
+    h.send(request('fresh', 'gate.start', GATE_START_ARGS, { epoch: 5 }));
+    await h.until(() => h.responsesFor('fresh').length === 1);
+    expect(h.responsesFor('fresh')[0]).toMatchObject({ ok: true });
+    expect(calls.count).toBe(1);
+    h.input.end();
+    expect(await h.done).toBe(0);
+  });
+
+  it('answers busy once pending refusal audits reach the limit', async () => {
+    const calls = { count: 0 };
+    const hostState = { highestEpoch: 5 };
+    const pending: Array<() => void> = [];
+    const h = harness({
+      handlers: gateHandlers(calls),
+      hostState,
+      maxInFlight: 3,
+      audit: {
+        append: () =>
+          new Promise<void>((resolve) => {
+            pending.push(resolve);
+          }),
+      },
+    });
+    h.send(request('stale', 'gate.start', GATE_START_ARGS, { epoch: 3 }));
+    h.send(request('bad', 'gate.start', { ...GATE_START_ARGS, timeoutSeconds: 0 }, { epoch: 6 }));
+    await h.until(() => pending.length === 2);
+    hostState.highestEpoch = Number.NaN;
+    h.send(request('w', 'gate.start', GATE_START_ARGS, { epoch: 6 }));
+    await h.until(() => pending.length === 3);
+    expect(calls.count).toBe(0);
+    h.send(request('over', 'gate.start', GATE_START_ARGS, { epoch: 6 }));
+    await h.until(() => h.responsesFor('over').length === 1);
+    expect(h.responsesFor('over')[0]).toEqual({ v: 1, id: 'over', ok: false, error: { code: 'busy' } });
+    expect(pending).toHaveLength(3);
+    for (const resolve of pending) resolve();
+    await h.until(() => h.responsesFor('stale').length === 1 && h.responsesFor('bad').length === 1 && h.responsesFor('w').length === 1);
+    expect(h.responsesFor('stale')[0]).toMatchObject({ ok: false, error: { code: 'stale-epoch' } });
+    expect(h.responsesFor('bad')[0]).toMatchObject({ ok: false, error: { code: 'invalid-args' } });
+    expect(h.responsesFor('w')[0]).toMatchObject({ ok: false, error: { code: 'internal' } });
+    h.input.end();
+    expect(await h.done).toBe(0);
+  });
+
+  it('releases the slot when an audit fails', async () => {
+    const calls = { count: 0 };
+    let failedOnce = false;
+    const auditLines: string[] = [];
+    const h = harness({
+      handlers: gateHandlers(calls),
+      hostState: { highestEpoch: 5 },
+      maxInFlight: 1,
+      audit: {
+        append: async (line: string) => {
+          if (!failedOnce) {
+            failedOnce = true;
+            throw new Error('disk full');
+          }
+          auditLines.push(line);
+        },
+      },
+    });
+    h.send(request('stale', 'gate.start', GATE_START_ARGS, { epoch: 3 }));
+    await h.until(() => h.responsesFor('stale').length === 1);
+    expect(h.responsesFor('stale')[0]).toEqual({ v: 1, id: 'stale', ok: false, error: { code: 'internal' } });
+    h.send(request('fresh', 'gate.start', GATE_START_ARGS, { epoch: 5 }));
+    await h.until(() => h.responsesFor('fresh').length === 1);
+    expect(h.responsesFor('fresh')[0]).not.toMatchObject({ error: { code: 'busy' } });
+    expect(h.responsesFor('fresh')[0]).toMatchObject({ ok: true });
+    expect(calls.count).toBe(1);
+    expect(auditLines).toHaveLength(1);
+    expect(JSON.parse(auditLines[0])).toMatchObject({ id: 'fresh', outcome: 'ok' });
+    h.input.end();
+    expect(await h.done).toBe(0);
+  });
+
   it('a missing or malformed configuration file refuses every verb but host.probe with not-registered', async () => {
     const reasons: Array<'missing' | 'unreadable' | 'malformed'> = ['missing', 'unreadable', 'malformed'];
     for (const reason of reasons) {
