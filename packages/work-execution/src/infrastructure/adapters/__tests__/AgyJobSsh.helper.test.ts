@@ -85,6 +85,15 @@ function settingLines(stdout: string): Map<string, string> {
   return lines;
 }
 
+/**
+ * The control path the client resolved. A client that has the path turned off
+ * prints `none`; a client that names no path prints no line at all. Both say
+ * that the job shares no connection.
+ */
+function resolvedControlPath(settings: Map<string, string>): string {
+  return settings.get('controlpath') ?? 'none';
+}
+
 /** A private `ssh -G` answer with a known baseline value. */
 const PRIVATE_ANSWER = 'controlmaster false\n';
 
@@ -107,7 +116,7 @@ describe('per-job ssh config and wrapper', () => {
     expect(near.exitCode).toBe(0);
     const nearSettings = settingLines(near.stdout);
     expect(nearSettings.get('controlmaster')).toBe('false');
-    expect(nearSettings.has('controlpath')).toBe(false);
+    expect(resolvedControlPath(nearSettings)).toBe('none');
 
     // ProxyJump starts a second ssh through an implicit ProxyCommand; that
     // command must carry the same -F config rather than only command-line options.
@@ -215,6 +224,20 @@ describe('per-job ssh config and wrapper', () => {
     expect(await agyJobSshIsPrivate(executor, 'relative/job')).toBe(false);
   }, 15_000);
 
+  it('is private when the client names no control path or says that the path is disabled', async () => {
+    const directory = await jobFolder();
+
+    // A client that leaves the line out and a client that prints the disabled
+    // path both say that this job shares no connection.
+    expect(await agyJobSshIsPrivate(answeringExecutor('controlmaster false\n').executor, directory)).toBe(true);
+    expect(await agyJobSshIsPrivate(answeringExecutor('controlmaster false\ncontrolpath none\n').executor, directory)).toBe(true);
+
+    // A named path is a path another process could own, and a shared
+    // connection is shared whatever the path says.
+    expect(await agyJobSshIsPrivate(answeringExecutor('controlmaster false\ncontrolpath /tmp/shared-ssh\n').executor, directory)).toBe(false);
+    expect(await agyJobSshIsPrivate(answeringExecutor('controlmaster auto\ncontrolpath none\n').executor, directory)).toBe(false);
+  });
+
   it('works when the user has no ssh config', async () => {
     const directory = await jobFolder();
     const files = await installJobSsh(directory, join(directory, 'absent_user_config'));
@@ -225,7 +248,7 @@ describe('per-job ssh config and wrapper', () => {
     const answer = await executor.run([files.wrapper.path, '-G', 'fleet-check']);
     expect(answer.exitCode).toBe(0);
     expect(settingLines(answer.stdout).get('controlmaster')).toBe('false');
-    expect(settingLines(answer.stdout).has('controlpath')).toBe(false);
+    expect(resolvedControlPath(settingLines(answer.stdout))).toBe('none');
   }, 15_000);
 });
 

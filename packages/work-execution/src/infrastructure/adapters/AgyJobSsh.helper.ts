@@ -33,6 +33,13 @@ const SSH_G_TIMEOUT_MS = 10_000;
 /** One `key value` line from `ssh -G`; the value may be absent (empty). */
 const SETTING_LINE = /^([A-Za-z0-9_]+)[ \t]+(.*)$/;
 
+/**
+ * What a client prints for a control path that is turned off. A client that
+ * names no path at all leaves the line out; both spellings say that no
+ * connection is shared.
+ */
+const CONTROL_PATH_DISABLED = 'none';
+
 /** The only line names the decision reads. */
 const READ_KEYS: readonly string[] = ['controlmaster', 'controlpath'];
 
@@ -145,13 +152,22 @@ function readSshGSettings(text: string): Record<string, string | null> | null {
   return settings;
 }
 
-/** True only when the decoded answer says `controlmaster false` with no `controlpath`. */
+/**
+ * True only when the decoded answer says `controlmaster false` and names no
+ * control path. A client prints `controlpath none` for a path that is turned
+ * off and leaves the line out when it names none, so both spellings of "no
+ * path" are private; a path that is named is not.
+ */
 function decodedSshGIsPrivate(stdout: string): boolean {
   if (Buffer.byteLength(stdout, 'utf8') > SSH_G_MAX_BYTES) return false;
   const candidate = readSshGSettings(stdout);
   if (candidate === null) return false;
   const decoded = SSH_G_SETTINGS.decode(candidate);
-  return decoded.ok && decoded.value.controlmaster === 'false' && decoded.value.controlpath === undefined;
+  if (!decoded.ok) return false;
+  if (decoded.value.controlmaster !== 'false') return false;
+  const controlPath = decoded.value.controlpath;
+  return controlPath === undefined
+    || controlPath.trim().toLowerCase() === CONTROL_PATH_DISABLED;
 }
 
 /**
