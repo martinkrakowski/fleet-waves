@@ -30,6 +30,8 @@ const MAX_CURSOR_CHARS = 200;
 
 // eslint-disable-next-line no-control-regex -- refusing control characters is the job here
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+/** Every control character except the line feed and the tab. */
+const COPY_CONTROL_CHARS = /[^\P{Cc}\n\t]/gu;
 
 // ---------------------------------------------------------------------------
 // Targets
@@ -295,16 +297,6 @@ function parseEventFrame(parsed: unknown): TailFrameResult {
   if (!isRecord(parsed)) {
     return malformed;
   }
-  // The attempt id is bounded before anything reads it as one.
-  const source = parsed["source"];
-  const attemptId = isRecord(source) ? source["attemptId"] : undefined;
-  if (
-    typeof attemptId !== "string" ||
-    attemptId.length === 0 ||
-    attemptId.length > MAX_TARGET_LENGTH
-  ) {
-    return malformed;
-  }
   const text = parsed["text"];
   if (text !== undefined && !handCheckedText(text)) {
     return malformed;
@@ -362,6 +354,18 @@ function rowTextBytes(row: TailRow): number {
     : 0;
 }
 
+/** The attempt a row names, or null when it names none. */
+function rowAttemptId(row: TailRow): string | null {
+  switch (row.type) {
+    case "tail":
+      return row.attemptId;
+    case "control":
+      return row.target?.id ?? null;
+    case "dropped":
+      return null;
+  }
+}
+
 function seqKey(attemptId: string, source: TailSource): string {
   // An attempt id never carries `:`, so the pair is one key.
   return `${attemptId}:${source}`;
@@ -373,9 +377,18 @@ function seqKey(attemptId: string, source: TailSource): string {
  * and one gap row stands in for them. A tail row whose sequence number is not
  * above the highest seen for its attempt and source is ignored, because a
  * resumed stream sends the other source and the other attempts again from
- * the start.
+ * the start. A row of an attempt that is not one of `targets` is ignored too,
+ * so the sequence numbers kept are bounded by the targets.
  */
-export function appendTailEvent(buffer: TailBuffer, row: TailRow): TailBuffer {
+export function appendTailEvent(
+  buffer: TailBuffer,
+  row: TailRow,
+  targets: readonly string[],
+): TailBuffer {
+  const attemptId = rowAttemptId(row);
+  if (attemptId !== null && !targets.includes(attemptId)) {
+    return buffer;
+  }
   const add = rowTextBytes(row);
   if (add > MAX_TEXT_BYTES) {
     return buffer;
@@ -480,13 +493,14 @@ export function findPreviousError(
 
 /**
  * The text a copy of the row may carry: its own text only when the row is not
- * withheld. Withheld text is never printed.
+ * withheld. Withheld text is never printed. Line breaks are copied as line
+ * feeds and tabs are kept; every other control character is left out.
  */
 export function formatPlainTextCopy(row: TailRow): string | null {
   if (row.type !== "tail" || row.redaction !== "none" || row.text === null) {
     return null;
   }
-  return row.text;
+  return row.text.replaceAll(/\r\n?/g, "\n").replaceAll(COPY_CONTROL_CHARS, "");
 }
 
 // ---------------------------------------------------------------------------
@@ -502,22 +516,31 @@ export type ConsolePhase =
   | "ended"
   | "unavailable";
 
+/** What the connection itself is doing, whatever the targets have reported. */
+export type ConsoleConnection = Exclude<ConsolePhase, "ended" | "unavailable">;
+
 export type TargetRunState = "running" | "ended" | "unavailable";
 
 export interface ConsoleState {
+  /** Always derived from `connection`, `runs` and the targets. */
   readonly phase: ConsolePhase;
+  readonly connection: ConsoleConnection;
   /** A target without an entry here is running. */
   readonly runs: Readonly<Record<string, TargetRunState>>;
   /** New lines seen while not following, cleared when following resumes. */
   readonly newLines: number;
   readonly following: boolean;
+  /** Frames refused as malformed since the page connected; none is shown. */
+  readonly malformedFrames: number;
 }
 
 export const initialConsoleState: ConsoleState = {
   phase: "idle",
+  connection: "idle",
   runs: {},
   newLines: 0,
   following: true,
+  malformedFrames: 0,
 };
 
 export type ConsoleAction =
@@ -533,6 +556,7 @@ export type ConsoleAction =
     }
   | { readonly type: "reopened" }
   | { readonly type: "tail-row" }
+  | { readonly type: "malformed-frame" }
   | { readonly type: "follow"; readonly following: boolean };
 
 /** A target's own recorded state; a target with no entry of its own is running. */
@@ -543,25 +567,27 @@ function recordedRunState(
   return Object.hasOwn(runs, id) ? runs[id] : "running";
 }
 
-function everyTargetEnded(
-  targets: readonly string[],
+/**
+ * The one place the phase comes from. While a target is running the
+ * connection decides; once none is, the targets do, in whatever order they
+ * finished. Without a target there is nothing to connect to.
+ */
+function derivePhase(
+  connection: ConsoleConnection,
   runs: Readonly<Record<string, TargetRunState>>,
-): boolean {
-  return targets.every((id) => recordedRunState(runs, id) === "ended");
-}
-
-function noTargetRunning(
   targets: readonly string[],
-  runs: Readonly<Record<string, TargetRunState>>,
-): boolean {
-  return targets.every((id) => recordedRunState(runs, id) !== "running");
-}
-
-function anyTargetUnavailable(
-  targets: readonly string[],
-  runs: Readonly<Record<string, TargetRunState>>,
-): boolean {
-  return targets.some((id) => recordedRunState(runs, id) === "unavailable");
+): ConsolePhase {
+  if (connection === "not-configured") {
+    return connection;
+  }
+  if (targets.length === 0) {
+    return "idle";
+  }
+  const states = new Set(targets.map((id) => recordedRunState(runs, id)));
+  if (states.has("running")) {
+    return connection;
+  }
+  return states.has("unavailable") ? "unavailable" : "ended";
 }
 
 function reduceControl(
@@ -585,50 +611,39 @@ function reduceControl(
   }
   const runState: TargetRunState =
     action.control === "ended" ? "ended" : "unavailable";
-  const runs: Record<string, TargetRunState> = { ...state.runs, [id]: runState };
-  if (action.control === "ended" && everyTargetEnded(targets, runs)) {
-    return { ...state, phase: "ended", runs };
-  }
-  if (
-    action.control === "unavailable" &&
-    noTargetRunning(targets, runs) &&
-    anyTargetUnavailable(targets, runs)
-  ) {
-    return { ...state, phase: "unavailable", runs };
-  }
-  return { ...state, runs };
+  return { ...state, runs: { ...state.runs, [id]: runState } };
 }
 
-/**
- * The stream state for one control frame or connection event. `targets` is
- * the list of attempt ids the page follows: `ended` is read only when every
- * one of them has sent an `ended` control, and `unavailable` only when no
- * target is left running and at least one was unavailable.
- */
-export function reduceConsoleState(
+/** Applies the action to everything but the phase. */
+function applyAction(
   state: ConsoleState,
   action: ConsoleAction,
   targets: readonly string[],
 ): ConsoleState {
   switch (action.type) {
     case "configure":
-      return { ...state, phase: action.configured ? "idle" : "not-configured" };
+      return {
+        ...state,
+        connection: action.configured ? "idle" : "not-configured",
+        runs: {},
+      };
     case "connect":
       return {
-        phase: "connecting",
-        runs: {},
-        newLines: 0,
+        ...initialConsoleState,
+        connection: "connecting",
         following: state.following,
       };
     case "open":
-      return state.phase === "connecting" ? { ...state, phase: "open" } : state;
+      return state.connection === "connecting"
+        ? { ...state, connection: "open" }
+        : state;
     case "stream-dropped":
-      return state.phase === "ended" ? state : { ...state, phase: "offline" };
+      return { ...state, connection: "offline" };
     case "reopened":
-      // Every target starts afresh as running; the new-line count stays.
+      // Every target starts afresh as running; the counts stay.
       return state.phase === "ended"
         ? state
-        : { ...state, phase: "connecting", runs: {} };
+        : { ...state, connection: "connecting", runs: {} };
     case "follow":
       return {
         ...state,
@@ -637,9 +652,27 @@ export function reduceConsoleState(
       };
     case "tail-row":
       return state.following ? state : { ...state, newLines: state.newLines + 1 };
+    case "malformed-frame":
+      return { ...state, malformedFrames: state.malformedFrames + 1 };
     case "control":
       return reduceControl(state, action, targets);
   }
+}
+
+/**
+ * The stream state after one frame or connection event. `targets` is the list
+ * of attempt ids the page follows: `ended` is read only when every one of them
+ * has sent an `ended` control, and `unavailable` only when no target is left
+ * running and at least one was unavailable. Either stays when the connection
+ * then drops, since nothing was left to follow.
+ */
+export function reduceConsoleState(
+  state: ConsoleState,
+  action: ConsoleAction,
+  targets: readonly string[],
+): ConsoleState {
+  const next = applyAction(state, action, targets);
+  return { ...next, phase: derivePhase(next.connection, next.runs, targets) };
 }
 
 // ---------------------------------------------------------------------------
