@@ -1784,6 +1784,46 @@ describe('reap zombies KW4b merged-worktree repair', () => {
     });
   });
 
+  it('takes no hold once the caller stopped waiting, and gives a hold back when it stops under one', async () => {
+    const run = async (stopAt: 'before-hold' | 'under-hold' | 'never'): Promise<{ events: string[]; appended: number }> => {
+      const store = new InMemoryReaperFindingRepositoryAdapter();
+      await seedOpenFinding(store, subjectOfFixtureWorktree(), 'merged-worktree');
+      const events: string[] = [];
+      let waiting = true;
+      const journal = makeJournal();
+      const listForKey = journal.listForKey.bind(journal);
+      journal.listForKey = (key) => {
+        waiting = stopAt !== 'before-hold';
+        return listForKey(key);
+      };
+      const reserve = makeReserve(events);
+      const harness = gatherHarness({
+        store,
+        journal,
+        attempts: [sealedCollectedAttempt('att-1')],
+        workspace: makeWorkspace({
+          removeAnswer: () => {
+            events.push('remove');
+            return { outcome: 'removed', branchTip: COMMIT };
+          },
+        }),
+        reserveCapacity: async (request) => {
+          waiting = stopAt !== 'under-hold';
+          return await reserve(request);
+        },
+        releaseCapacity: async () => {
+          events.push('release');
+          return true;
+        },
+      });
+      await runPass(harness, { policy: MERGED_POLICY, keepGoing: () => waiting });
+      return { events, appended: journal.state.appendCalls.length };
+    };
+    expect(await run('before-hold')).toEqual({ events: [], appended: 0 });
+    expect(await run('under-hold')).toEqual({ events: ['hold', 'release'], appended: 0 });
+    expect(await run('never')).toEqual({ events: ['hold', 'remove', 'release'], appended: 2 });
+  });
+
   it('closes the repaired merged-worktree finding and clears its attention once the worktree is gone', async () => {
     const store = new InMemoryReaperFindingRepositoryAdapter();
     const subject = subjectOfFixtureWorktree();
@@ -2783,5 +2823,139 @@ describe('reap zombies with a homed host', () => {
     const { result, listed } = await pass({ [HOST_NAME]: home, 'agy-host': { ...home, path: '/srv/elsewhere' } });
     expect(listed).toBe(1);
     expect(result).toMatchObject({ outcome: 'completed', unknown: [{ subject: '', reason: 'homed-clone-mismatch' }] });
+  });
+});
+
+describe('a pass its caller no longer waits for', () => {
+  interface CutFixture {
+    readonly harness: Harness;
+    /** The writes in order, each marked with whether the caller still waited when it was made. */
+    readonly writes: { readonly name: string; readonly waiting: boolean }[];
+    waiting: boolean;
+  }
+
+  function openAttentionItem(kind: string, subjectKind: string, ref: string): Record<string, unknown> {
+    return { kind, subject: { kind: subjectKind, ref }, state: 'open', summary: 's' };
+  }
+
+  /** One dead attempt and one stale item to repair, one resolved finding to close, one worktree to report on. */
+  async function cutFixture(worktree: 'busy' | 'no-longer-busy'): Promise<CutFixture> {
+    const store = new InMemoryReaperFindingRepositoryAdapter();
+    await seedOpenFinding(store, 'att-dead');
+    await seedOpenFinding(store, 'att-ended:dead-attempt', 'stale-attention');
+    await seedOpenFinding(store, 'att-resolved');
+    const attentionItems = [
+      openAttentionItem('dead-attempt', 'attempt', 'att-ended'),
+      ...(worktree === 'busy' ? [] : [openAttentionItem('worktree-busy', 'worktree', subjectOfFixtureWorktree())]),
+    ];
+    const harness = gatherHarness({
+      store,
+      attentionItems,
+      attempts: [
+        attemptFixture('att-dead', { worktreePath: '/tmp/worktree-example-2' }),
+        attemptFixture('att-ended', { state: 'ended', sessionId: null, worktreePath: '/tmp/worktree-example-3' }),
+        attemptFixture('att-resolved', { state: 'ended', sessionId: null, worktreePath: '/tmp/worktree-example-4' }),
+      ],
+      workspace: makeWorkspace({
+        facts: () => removalFacts(worktree === 'busy' ? { inProgressOperations: ['MERGE_HEAD'] } : {}),
+      }),
+    });
+    const fixture: CutFixture = { harness, writes: [], waiting: true };
+    const spy = <K extends string>(target: Record<K, unknown>, method: K, nameOf: (args: unknown[]) => string): void => {
+      const original = (target[method] as (...args: unknown[]) => unknown).bind(target);
+      target[method] = (...args: unknown[]) => {
+        fixture.writes.push({ name: nameOf(args), waiting: fixture.waiting });
+        return original(...args);
+      };
+    };
+    const first = (args: unknown[]): Record<string, unknown> => args[0] as Record<string, unknown>;
+    spy(store as unknown as Record<'upsertFinding', unknown>, 'upsertFinding', () => 'upsert');
+    spy(store as unknown as Record<'closeFinding', unknown>, 'closeFinding', () => 'close');
+    spy(harness.journal as unknown as Record<'append', unknown>, 'append', (args) => String(first(args).kind));
+    spy(harness.reconcile as unknown as Record<'reconcileAttempt', unknown>, 'reconcileAttempt', () => 'reconcile');
+    spy(harness.attentionPort as unknown as Record<'recordAttentionItem', unknown>, 'recordAttentionItem', () => 'raise');
+    spy(harness.attentionPort as unknown as Record<'clearAttentionItem', unknown>, 'clearAttentionItem', (args) =>
+      first(args).kind === 'worktree-busy' ? 'clear-busy' : 'clear',
+    );
+    return fixture;
+  }
+
+  const CUT_POLICY = { graceMinutes: 5, repairs: { 'dead-attempt': true, 'stale-attention': true } };
+
+  it('writes nothing when its reads answer only after the caller stopped waiting', async () => {
+    const fixture = await cutFixture('busy');
+    const { harness } = fixture;
+    const before = await harness.store.listOpenFindings();
+    const real = makeAttemptRepo(harness.attempts);
+    let answer: () => void = () => undefined;
+    const blocked = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    harness.attemptRepo = { ...real, listAllAttempts: () => blocked.then(() => harness.attempts) };
+    const late = runPass(harness, { policy: CUT_POLICY, keepGoing: () => fixture.waiting });
+    fixture.waiting = false;
+    answer();
+    expect(await late).toMatchObject({ outcome: 'refused', reason: 'abandoned', repairs: [] });
+    expect(fixture.writes).toEqual([]);
+    expect(await harness.store.listOpenFindings()).toEqual(before);
+  });
+
+  it('starts no write after any point at which the caller stops waiting, and finishes the one repair it began', async () => {
+    for (const worktree of ['busy', 'no-longer-busy'] as const) {
+      const whole = await cutFixture(worktree);
+      await runPass(whole.harness, { policy: CUT_POLICY, keepGoing: () => true });
+      const names = whole.writes.map((write) => write.name);
+      // The fixture makes every kind of write, so a missing check shows below.
+      expect(new Set(names)).toEqual(
+        new Set(['upsert', 'raise', 'intent', 'reconcile', 'result', 'clear', 'close', ...(worktree === 'busy' ? [] : ['clear-busy'])]),
+      );
+      // Stop right after every single write in turn.
+      for (let cut = 1; cut <= names.length; cut += 1) {
+        const fixture = await cutFixture(worktree);
+        const waiting = (): boolean => {
+          fixture.waiting = fixture.writes.length < cut;
+          return fixture.waiting;
+        };
+        await runPass(fixture.harness, { policy: CUT_POLICY, keepGoing: waiting });
+        const late = fixture.writes.slice(cut).map((write) => write.name);
+        for (const name of late) {
+          expect(['reconcile', 'clear', 'result'], `cut ${cut}: ${late.join(',')}`).toContain(name);
+        }
+        expect(late.length).toBeLessThanOrEqual(2);
+        const appended = fixture.harness.journal.state.appendCalls;
+        const intents = appended.filter((entry) => entry.kind === 'intent').map((entry) => entry.key);
+        const results = appended.filter((entry) => entry.kind === 'result').map((entry) => entry.key);
+        expect(results).toEqual(intents);
+      }
+    }
+  });
+
+  it('takes a throwing answer as no longer waiting and refuses one that is not a function', async () => {
+    const throwing = await cutFixture('busy');
+    const result = await runPass(throwing.harness, {
+      policy: CUT_POLICY,
+      keepGoing: () => {
+        throw new Error('gone');
+      },
+    });
+    expect(result).toMatchObject({ outcome: 'refused', reason: 'abandoned' });
+    expect(throwing.writes).toEqual([]);
+    const wrong = await cutFixture('busy');
+    expect(await runPass(wrong.harness, { keepGoing: true as never })).toMatchObject({
+      outcome: 'refused',
+      reason: 'request-invalid',
+    });
+    expect(wrong.writes).toEqual([]);
+  });
+
+  it('keeps one pass going while another on the same use case is stopped', async () => {
+    const fixture = await cutFixture('busy');
+    const useCase = build(fixture.harness);
+    const [stopped, live] = await Promise.all([
+      useCase.reapZombies(request({ policy: CUT_POLICY, keepGoing: () => false })),
+      useCase.reapZombies(request({ policy: CUT_POLICY })),
+    ]);
+    expect(stopped).toMatchObject({ outcome: 'refused', reason: 'abandoned' });
+    expect(live.repairs.filter((repair) => repair.outcome === 'completed')).toHaveLength(2);
   });
 });
