@@ -51,6 +51,7 @@ import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
 import { SeatBarUnreadableError } from './free-seat-eligibility.js';
 import type { FreeSeatBarResolver, SeatBarRole } from './free-seat-eligibility.js';
+import type { BudgetRestingResolver } from './budget-preference.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
 import type { ReconcileAttemptPort } from '../ports/in/ReconcileAttemptPort.in-port.js';
@@ -329,6 +330,11 @@ export interface AdvanceLaneRunDependencies {
    * Absent: nothing is barred here and the dispatch check is the only guard.
    */
   readonly freeSeatBar?: FreeSeatBarResolver;
+  /**
+   * The seats over their daily request budget. Soft: a derived implementer seat passes over them
+   * while another allowed seat exists and uses them when none does. Absent: no seat rests for budget.
+   */
+  readonly budgetResting?: BudgetRestingResolver;
   /** A role's chain and the seats of it the installation has turned off at `nowIso`. */
   readonly turnedOffSeats?: (
     role: SeatBarRole,
