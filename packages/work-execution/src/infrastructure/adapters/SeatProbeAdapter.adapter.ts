@@ -90,6 +90,7 @@ export class SeatProbeAdapter implements SeatProbePort {
   async probe(request: ProbeSeatKeyRequest): Promise<ProbeSeatKeyResult> {
     let runner: ExecutionRunnerPort;
     let executor: CommandExecutorPort | null;
+    let directory: string;
     try {
       const found = this.options.runners.runnerForHostName(request.host);
       if (!found.ok) {
@@ -97,6 +98,7 @@ export class SeatProbeAdapter implements SeatProbePort {
       }
       runner = found.runner;
       executor = this.options.executorFor(request.host);
+      directory = `${PROBE_PARENT}/seat-probe.${randomBytes(16).toString('hex')}`;
     } catch {
       return UNKNOWN;
     }
@@ -104,7 +106,6 @@ export class SeatProbeAdapter implements SeatProbePort {
       return UNKNOWN;
     }
 
-    const directory = `${PROBE_PARENT}/seat-probe.${randomBytes(16).toString('hex')}`;
     const state: ProbeState = { directory: 'absent', session: 'none' };
     const answer = await this.runProbe(runner, executor, directory, request, state).catch(() => UNKNOWN);
     const clean = await cleanUp(executor, directory, state);
@@ -134,8 +135,9 @@ export class SeatProbeAdapter implements SeatProbePort {
     if (start.outcome === 'started') {
       return stopAndAnswer(runner, attemptId, directory, start, state);
     }
-    if (start.outcome === 'refused' || start.outcome === 'runner-unavailable') {
-      // By the runner's contract these two starts created no session.
+    if (start.outcome === 'runner-unavailable') {
+      // The only start that, by the runner's contract, failed before a session existed. A `refused`
+      // one gives no such promise: a runner may refuse after its run, when a check of it fails.
       state.session = 'none';
     }
     return answerOfFailedStart(start);

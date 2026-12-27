@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { CommandExecutorPort, CommandRunOptions, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
@@ -5,6 +7,11 @@ import type { ExecutionRunnerPort, StartRunnerSessionResult, StopRunnerSessionRe
 import type { RunnerForAttemptResult } from '../../../application/ports/out/RunnerForAttemptPort.out-port.js';
 import { PROVIDER_REFUSAL_CODES } from '../../../domain/park-causes.js';
 import { SeatProbeAdapter } from '../SeatProbeAdapter.adapter.js';
+
+vi.mock('node:crypto', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:crypto')>();
+  return { ...actual, randomBytes: vi.fn(actual.randomBytes) };
+});
 
 const HOST = 'lane-host';
 const CAPABILITIES = {
@@ -122,7 +129,11 @@ const NO_SESSION_LEFT: readonly (readonly [string, Scenario, object])[] = [
     { start: () => ({ outcome: 'runner-unavailable', reason: 'provider-auth' }) },
     { outcome: 'refused', code: 'provider-auth' },
   ],
-  ['a start refused by the runner', { start: () => ({ outcome: 'refused', reason: 'no' }) }, { outcome: 'unknown' }],
+  [
+    'a start that found no runner',
+    { start: () => ({ outcome: 'runner-unavailable', reason: 'no session came up' }) },
+    { outcome: 'unknown' },
+  ],
   ['a brief that was not written', { commands: { tee: () => exit(1) } }, { outcome: 'unknown' }],
   ['a brief write that threw', { commands: { tee: boom } }, { outcome: 'unknown' }],
   ['no attempt id', { newId: boom }, { outcome: 'unknown' }],
@@ -134,6 +145,7 @@ const SESSION_MAY_BE_LIVE: readonly (readonly [string, Scenario])[] = [
   ['the start throws', { start: boom }],
   ['the start throws before it returns a promise', { runner: { startSession: boom } }],
   ['the start is unknown', { start: () => ({ outcome: 'unknown', reason: 'lost' }) }],
+  ['the start is refused', { start: () => ({ outcome: 'refused', reason: 'no' }) }],
   ['the start is blocked', { start: () => ({ outcome: 'blocked', reason: 'busy' }) }],
   ['building the stop request throws', { runner: { describeRunner: boom } }],
   ['the stop throws', { stop: boom }],
@@ -195,7 +207,7 @@ describe('SeatProbeAdapter', () => {
       { outcome: 'runner-unavailable', reason: 'something else' },
       { outcome: 'refused', reason: 'provider-auth' },
     ] as const) {
-      expect(await fixture({ start: () => start }).probe()).toEqual({ outcome: 'unknown' });
+      expect((await fixture({ start: () => start }).probe()).outcome).toBe('unknown');
     }
   });
 
@@ -224,6 +236,14 @@ describe('SeatProbeAdapter', () => {
     expect(await refused.probe()).toEqual({ outcome: 'unknown' });
     expect(refused.executor.calls).toHaveLength(1);
     expect(refused.startSession).not.toHaveBeenCalled();
+  });
+
+  it('answers unknown and runs nothing when no directory name can be made', async () => {
+    vi.mocked(randomBytes).mockImplementationOnce(boom);
+    const f = fixture();
+    expect(await f.probe()).toEqual({ outcome: 'unknown' });
+    expect(f.executor.calls).toEqual([]);
+    expect(f.startSession).not.toHaveBeenCalled();
   });
 
   it('answers unknown when the runner throws', async () => {
@@ -308,6 +328,7 @@ describe('SeatProbeAdapter', () => {
     for (const mkdir of [
       () => exit(null, { error: 'timed out', errorCode: 'timeout' }),
       () => exit(0, { error: 'output overrun' }),
+      () => exit(1, { error: 'output overrun' }),
       () => exit(255),
       boom,
     ]) {
