@@ -20,6 +20,38 @@ finish() {
   rm -rf "$T"
 }
 trap finish EXIT
+# No check below depends on how fast the host is: a test waits for the state it needs, and the
+# limit only ends a run in which that state never comes. That is a failure of its own.
+wait_for() { # <command>: until it succeeds, at most 120 s
+  n=0
+  until eval "$1"; do
+    [ "$n" -lt 1200 ] || { bad "waited 120 s in vain for: $1"; return 1; }
+    n=$((n + 1))
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+}
+# hold: takes slot 1 in the background and keeps it until `release`, never for a fixed time.
+# It gives the slot up when the folder of this test is gone.
+cat > "$T/keep" <<'KEEP'
+#!/bin/sh
+: > "$1/held"
+while [ -d "$1" ] && [ ! -e "$1/release" ]; do sleep 0.1 2>/dev/null || sleep 1; done
+KEEP
+hold() {
+  rm -f "$T/held" "$T/release"
+  flock "$T/fleet-v2-gate-slot.1" sh "$T/keep" "$T" &
+  holder=$!
+  wait_for '[ -e "$T/held" ]' || bad 'the test could not take the slot'
+}
+release() {
+  : > "$T/release"
+  wait "$holder" 2>/dev/null
+  holder=''
+}
+# A sleep that records its argument first: gate-slot sleeps only when no slot is free.
+mkdir "$T/logged"
+printf '#!/bin/sh\nprintf "%%s\\n" "$1" >> "%s/sleeps"\nexec "%s" "$@"\n' "$T" "$(command -v sleep)" > "$T/logged/sleep"
+chmod +x "$T/logged/sleep"
 run() { env FLEET_V2_GATE_LOCK_DIR="$T" FLEET_V2_GATE_POLL_SECONDS=1 "$@"; }
 
 # Usage and setup errors exit 2 and run nothing.
@@ -53,26 +85,25 @@ out=$(run env FLEET_V2_GATE_TMPDIR=$T/tmp sh "$SCRIPT" sh -c 'echo "$TMPDIR"')
 [ "$out" = "$T/tmp" ] && ok 'FLEET_V2_GATE_TMPDIR becomes TMPDIR' || bad "FLEET_V2_GATE_TMPDIR becomes TMPDIR ($out)"
 
 # A held slot is skipped; with every slot held the command waits until one is released.
-: > "$T/fleet-v2-gate-slot.1"
-flock "$T/fleet-v2-gate-slot.1" sleep 3 &
-holder=$!
-sleep 0.5 2>/dev/null || sleep 1
+hold
 out=$(run env FLEET_V2_GATE_SLOTS=2 sh "$SCRIPT" sh -c 'echo "$FLEET_V2_GATE_SLOT"')
 [ "$out" = 2 ] && ok 'a held slot is skipped' || bad "a held slot is skipped ($out)"
-start=$(date +%s)
-out=$(run env FLEET_V2_GATE_SLOTS=1 sh "$SCRIPT" sh -c 'echo "$FLEET_V2_GATE_SLOT"')
-waited=$(( $(date +%s) - start ))
-if [ "$out" = 1 ] && [ "$waited" -ge 1 ]; then ok 'a full host waits for a released slot'; else bad "a full host waits for a released slot ($out after ${waited}s)"; fi
-wait "$holder" 2>/dev/null
-holder=''
+rm -f "$T/sleeps" "$T/out"
+run env PATH="$T/logged:$PATH" FLEET_V2_GATE_SLOTS=1 sh "$SCRIPT" sh -c 'echo "$FLEET_V2_GATE_SLOT"' > "$T/out" &
+waiter=$!
+wait_for '[ -s "$T/sleeps" ]'
+early=$(cat "$T/out")
+release
+wait "$waiter"
+if [ -s "$T/sleeps" ] && [ -z "$early" ] && [ "$(cat "$T/out")" = 1 ]; then ok 'a full host waits for a released slot'; else bad "a full host waits for a released slot (before the release: '$early', after it: '$(cat "$T/out")')"; fi
 
 # The slot is held for the command's whole life: a second caller cannot take it meanwhile.
-run env FLEET_V2_GATE_SLOTS=1 sh "$SCRIPT" sleep 2 &
+rm -f "$T/held" "$T/release"
+run env FLEET_V2_GATE_SLOTS=1 sh "$SCRIPT" sh "$T/keep" "$T" &
 holder=$!
-sleep 0.5 2>/dev/null || sleep 1
+wait_for '[ -e "$T/held" ]' || bad 'the command did not start'
 if flock -n "$T/fleet-v2-gate-slot.1" true; then bad 'the slot is held while the command runs'; else ok 'the slot is held while the command runs'; fi
-wait "$holder" 2>/dev/null
-holder=''
+release
 
 # The wait is bounded: with every slot held past the limit the script exits 75 with the fixed
 # line and never runs the command; a slot that frees within the limit still runs it unchanged.
@@ -80,10 +111,7 @@ for v in x 0 00 05; do
   run env FLEET_V2_GATE_WAIT_MAX_SECONDS=$v sh "$SCRIPT" true >/dev/null 2>&1
   [ $? -eq 2 ] && ok "wait limit '$v' refused" || bad "wait limit '$v' refused"
 done
-: > "$T/fleet-v2-gate-slot.1"
-flock "$T/fleet-v2-gate-slot.1" sleep 6 &
-holder=$!
-sleep 0.5 2>/dev/null || sleep 1
+hold
 rm -f "$T/ran"
 run env FLEET_V2_GATE_SLOTS=1 FLEET_V2_GATE_WAIT_MAX_SECONDS=2 sh "$SCRIPT" touch "$T/ran" 2>"$T/err"
 rc=$?
@@ -92,27 +120,22 @@ if [ $rc -eq 75 ] && [ ! -e "$T/ran" ] && [ "$(cat "$T/err")" = 'gate-slot: no s
 else
   bad "a full host past the wait limit exits 75 with the fixed line and runs nothing (rc $rc)"
 fi
-wait "$holder" 2>/dev/null
-holder=''
-flock "$T/fleet-v2-gate-slot.1" sleep 2 &
-holder=$!
-sleep 0.5 2>/dev/null || sleep 1
-run env FLEET_V2_GATE_SLOTS=1 FLEET_V2_GATE_WAIT_MAX_SECONDS=10 sh "$SCRIPT" sh -c 'exit 7' >/dev/null 2>&1
-[ $? -eq 7 ] && ok 'a slot freed within the wait limit runs the command, exit code unchanged' || bad 'a slot freed within the wait limit runs the command, exit code unchanged'
-wait "$holder" 2>/dev/null
-holder=''
+rm -f "$T/sleeps"
+run env PATH="$T/logged:$PATH" FLEET_V2_GATE_SLOTS=1 FLEET_V2_GATE_WAIT_MAX_SECONDS=300 sh "$SCRIPT" sh -c 'exit 7' >/dev/null 2>&1 &
+waiter=$!
+wait_for '[ -s "$T/sleeps" ]'
+release
+wait "$waiter"
+[ $? -eq 7 ] && [ -s "$T/sleeps" ] && ok 'a slot freed within the wait limit runs the command, exit code unchanged' || bad 'a slot freed within the wait limit runs the command, exit code unchanged'
 
 # A wait limit shorter than the poll interval is honoured, not rounded up to a full poll.
-flock "$T/fleet-v2-gate-slot.1" sleep 8 &
-holder=$!
-sleep 0.5 2>/dev/null || sleep 1
-start=$(date +%s)
-env FLEET_V2_GATE_LOCK_DIR="$T" FLEET_V2_GATE_POLL_SECONDS=6 FLEET_V2_GATE_SLOTS=1 FLEET_V2_GATE_WAIT_MAX_SECONDS=1 sh "$SCRIPT" true >/dev/null 2>&1
+hold
+rm -f "$T/sleeps"
+env PATH="$T/logged:$PATH" FLEET_V2_GATE_LOCK_DIR="$T" FLEET_V2_GATE_POLL_SECONDS=6 FLEET_V2_GATE_SLOTS=1 FLEET_V2_GATE_WAIT_MAX_SECONDS=1 sh "$SCRIPT" true >/dev/null 2>&1
 rc=$?
-waited=$(( $(date +%s) - start ))
-if [ $rc -eq 75 ] && [ "$waited" -lt 5 ]; then ok 'a wait limit below the poll interval is not rounded up'; else bad "a wait limit below the poll interval is not rounded up (rc $rc after ${waited}s)"; fi
-kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
-holder=''
+slept=$(cat "$T/sleeps")
+if [ $rc -eq 75 ] && [ "$slept" = 1 ]; then ok 'a wait limit below the poll interval is not rounded up'; else bad "a wait limit below the poll interval is not rounded up (rc $rc, slept: $slept)"; fi
+release
 
 # Metrics: off by default, one line per acquisition or timeout, never an argument, never fatal.
 M=$T/metrics.jsonl
@@ -120,23 +143,20 @@ run sh "$SCRIPT" true >/dev/null 2>&1
 [ ! -e "$M" ] && ok 'writes nothing when the metrics file is not set' || bad 'writes nothing when the metrics file is not set'
 run env FLEET_V2_GATE_SLOTS= FLEET_V2_GATE_METRICS_FILE="$M" sh "$SCRIPT" sh -c 'exit 3' secret-argument >/dev/null 2>&1
 rc=$?
-sleep 1
+wait_for '[ -s "$M" ]'
 if [ $rc -eq 3 ] && [ "$(wc -l < "$M")" -eq 1 ] && grep -q '"outcome":"acquired","waitedSeconds":[0-9]*,"slot":[1-9],"slots":8,' "$M"; then
   ok 'records one line with the wait and the slot'
 else bad "records one line with the wait and the slot (rc $rc)"; fi
 if grep -q 'secret-argument' "$M" || ! grep -q '"command":"sh"}' "$M"; then bad 'never records arguments beyond the command name'; else ok 'never records arguments beyond the command name'; fi
 : > "$M"
-flock "$T/fleet-v2-gate-slot.1" sleep 4 &
-holder=$!
-sleep 0.5 2>/dev/null || sleep 1
+hold
 run env FLEET_V2_GATE_METRICS_FILE="$M" FLEET_V2_GATE_SLOTS=1 FLEET_V2_GATE_WAIT_MAX_SECONDS=1 sh "$SCRIPT" true >/dev/null 2>&1
 rc=$?
-sleep 1
+wait_for '[ -s "$M" ]'
 if [ $rc -eq 75 ] && grep -q '"outcome":"timeout","waitedSeconds":[1-9][0-9]*,"slot":null' "$M"; then
   ok 'records a timeout line and still exits 75'
 else bad "records a timeout line and still exits 75 (rc $rc)"; fi
-wait "$holder" 2>/dev/null
-holder=''
+release
 : > "$T/target"
 ln -s "$T/target" "$T/link"
 rm -f "$T/ran"
@@ -148,17 +168,26 @@ if [ $? -eq 0 ] && [ -e "$T/ran" ] && [ ! -s "$T/err" ]; then ok 'an unwritable 
 
 # A stalled recording never delays the command or keeps its slot.
 mkdir "$T/slow"
-printf '#!/bin/sh\nsleep 6\n' > "$T/slow/awk"
+cat > "$T/slow/awk" <<SLOW
+#!/bin/sh
+: > "$T/stalled"
+n=0
+while [ -d "$T" ] && [ ! -e "$T/go-on" ] && [ "\$n" -lt 600 ]; do sleep 0.1 2>/dev/null || sleep 1; n=\$((n + 1)); done
+: > "$T/stall-over"
+SLOW
 chmod +x "$T/slow/awk"
-start=$(date +%s)
 out=$(run env PATH="$T/slow:$PATH" FLEET_V2_GATE_METRICS_FILE="$T/m2" FLEET_V2_GATE_SLOTS=20 sh "$SCRIPT" echo ran 2>&1)
-waited=$(( $(date +%s) - start ))
-if [ "$out" = ran ] && [ "$waited" -lt 4 ]; then ok 'a stalled write does not delay the command'; else bad "a stalled write does not delay the command ($out after ${waited}s)"; fi
+over=no
+[ ! -e "$T/stall-over" ] || over=yes
+wait_for '[ -e "$T/stalled" ]' || over='never stalled'
+if [ "$out" = ran ] && [ "$over" = no ]; then ok 'a stalled write does not delay the command'; else bad "a stalled write does not delay the command ($out, stall over: $over)"; fi
+: > "$T/go-on"
 
 # Printable names are kept as they are; anything that would break the line is masked.
 for n in 'check$fast' 'a"b' 'a\b'; do printf '#!/bin/sh\nexit 0\n' > "$T/$n"; chmod +x "$T/$n"; done
 : > "$M"
-for n in 'check$fast' 'a"b' 'a\b'; do run env FLEET_V2_GATE_METRICS_FILE="$M" FLEET_V2_GATE_SLOTS=20 sh "$SCRIPT" "$T/$n" >/dev/null 2>&1; sleep 1; done
+for n in 'check$fast' 'a"b' 'a\b'; do run env FLEET_V2_GATE_METRICS_FILE="$M" FLEET_V2_GATE_SLOTS=20 sh "$SCRIPT" "$T/$n" >/dev/null 2>&1; done
+wait_for '[ "$(wc -l < "$M")" -ge 3 ]'
 if grep -qF '"command":"check$fast"}' "$M" && [ "$(grep -c '"command":"unprintable"}' "$M")" -eq 2 ]; then ok 'keeps a printable name and masks a quote or backslash'; else bad 'keeps a printable name and masks a quote or backslash'; fi
 
 [ "$fails" -eq 0 ] && echo 'gate-slot: all tests passed' || echo "gate-slot: $fails failure(s)"

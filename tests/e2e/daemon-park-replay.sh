@@ -25,8 +25,13 @@ REPLAY_REPO=alpha
 REPLAY_HEAD=0123456789abcdef0123456789abcdef01234567
 REPLAY_WORK=''
 
+# The state lives in memory where the host has /dev/shm. A tick gives a lease release 2 s, and the
+# release syncs a file and its folder: on a disk that other work keeps busy that takes longer, and a
+# tick whose job did all its work is then refused. What a disk does is not what these tests prove.
 replay_init() {
-  REPLAY_WORK=$(mktemp -d "${TMPDIR:-/tmp}/fleet-daemon-e2e.XXXXXX") || return 1
+  replay_base=${TMPDIR:-/tmp}
+  [ -d /dev/shm ] && [ -w /dev/shm ] && replay_base=/dev/shm
+  REPLAY_WORK=$(mktemp -d "$replay_base/fleet-daemon-e2e.XXXXXX") || return 1
 }
 
 replay_cleanup() {

@@ -19,6 +19,8 @@ export interface ReviewReservedScope {
   readonly boundedBytes?: string;
   /** The brief's `## Goal` section on one line; absent when the brief has none that can be carried whole. */
   readonly goal?: string;
+  /** Absent means that no extra question is asked. */
+  readonly tier?: 2;
 }
 
 /** How a reviewer names a reserved part, as a nit: it is on record and never blocks. */
@@ -60,6 +62,17 @@ export const BOUNDED_BYTES_RULE = [
   'Whatever else the line says, no other finding changes severity. In doubt, report it as usual.',
 ].join('\n');
 
+/**
+ * Two fixed questions for a tier 2 code review and pre-merge review. Plain text
+ * with no request data and no verdict rule: the reply contract decides the verdict.
+ */
+export const TIER_TWO_QUESTIONS = [
+  'Answer these two questions once, in this one review, and name every missing or empty test in this one answer rather than one per round:',
+  '(1) What does the change do with stale, late or reordered state — a value kept past the event that produced it, a reply arriving after its request was withdrawn, or writes that may land in either order?',
+  '(2) Which test would still pass if the change did nothing? Name the test.',
+  'For each question, report a defect found through it as a finding with its true severity and a concrete failure scenario; when nothing is wrong for a question, report nothing for it.',
+].join('\n');
+
 /** The kinds that judge the change without its brief. */
 const KINDS_WITH_RESERVED_SCOPE: readonly unknown[] = ['code-review', 'pre-merge'] satisfies readonly ReviewKind[];
 
@@ -77,14 +90,17 @@ export function carriesReservedScope(kind: unknown): boolean {
  * The bounded bytes line, when the brief has one, adds `BOUNDED_BYTES_RULE` and
  * the line fenced as data, for a code review only.
  * The goal, when the brief has one, adds `GOAL_SCOPE_RULE` and the goal with the
- * owned files, fenced as data.
+ * owned files, fenced as data. When the scope names tier 2, `TIER_TWO_QUESTIONS`
+ * is pushed last, so a transport that drops the scope to fit its prompt limit
+ * drops the questions with it.
  *
  * Prompt size: these sections stand outside `REVIEW_PROMPT_FRAMING_RESERVE_BYTES`,
  * as the reserved-parts section always has; that constant covers a prompt
  * without a scope. They are bounded by the extract's own limits (the line at
- * most `MAX_RESERVED_LINE_LENGTH` characters, the bounded bytes line at most `MAX_REVIEW_BOUNDED_BYTES_LENGTH`, the goal at most `MAX_REVIEW_GOAL_LENGTH`) and by the length of the rules,
- * and a diff so close to the limit that they do not fit is refused by the
- * transport's own prompt check, as today.
+ * most `MAX_RESERVED_LINE_LENGTH` characters, the bounded bytes line at most `MAX_REVIEW_BOUNDED_BYTES_LENGTH`, the goal at most `MAX_REVIEW_GOAL_LENGTH`) and by the length of the rules and of `TIER_TWO_QUESTIONS`
+ * (at most 900 characters). A prompt within that length of the limit can lose
+ * the fix diff or the scope with the questions, as any longer extract does
+ * today; the limits do not change.
  */
 export function reservedScopeSections(
   request: { readonly kind?: ReviewKind; readonly reservedScope?: ReviewReservedScope },
@@ -114,6 +130,9 @@ export function reservedScopeSections(
   if (scope.goal !== undefined) {
     const text = ['Goal:', scope.goal, 'Owned by this change:', ...list(scope.ownedPaths)].join('\n');
     sections.push(`${GOAL_SCOPE_RULE}\n${wrapUntrusted({ label: 'goal', text, nonce })}`);
+  }
+  if (scope.tier === 2) {
+    sections.push(TIER_TWO_QUESTIONS);
   }
   return sections;
 }

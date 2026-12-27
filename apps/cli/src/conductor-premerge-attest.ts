@@ -34,10 +34,11 @@ import {
 } from '@fleet/evidence-and-acceptance';
 import {
   MAX_RUN_ATTEMPT_IDS,
-  decideConductorReviewOutcome,
+  decideStoredReviewOutcome,
   readBoundedDenseArray,
   snapshotPlainDataRecord,
   type PullRequestRef,
+  type StoredReviewRun,
 } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from './composition.js';
@@ -346,9 +347,27 @@ async function verifyPullRequestHead(
   return { ok: true, value: undefined };
 }
 
-/** The pre-merge review step: the latest pre-merge receipt at the exact head. */
+/**
+ * The run as the stored-review rule reads it. An unreadable journal or round lifts nothing: a review that is failed
+ * by its severities then stays failed.
+ */
+async function storedReviewRunOf(
+  conductor: FleetCliRuntime['conductor'],
+  run: Record<string, unknown>,
+  runId: string,
+): Promise<StoredReviewRun> {
+  const round = fieldOf(run, 'round');
+  try {
+    return { runId, round: typeof round === 'number' ? round : -1, entries: await conductor.laneRunJournal.listForRun(runId) };
+  } catch {
+    return { runId, round: -1, entries: [] };
+  }
+}
+
+/** The pre-merge review step: the latest pre-merge receipt at the exact head, read by the conductor's own rule. */
 async function loadPassedPreMergeReview(
   conductor: FleetCliRuntime['conductor'],
+  run: Record<string, unknown>,
   attemptId: string,
   headSha: string,
   runId: string,
@@ -375,7 +394,7 @@ async function loadPassedPreMergeReview(
     receiptField.kind === 'absent' ||
     fieldOf(receiptField.value, 'kind') !== 'pre-merge' ||
     fieldOf(receiptField.value, 'candidateHeadSha') !== headSha ||
-    decideConductorReviewOutcome(receiptField.value).outcome !== 'passed'
+    decideStoredReviewOutcome(receiptField.value, await storedReviewRunOf(conductor, run, runId)) !== 'passed'
   ) {
     return { ok: false, refuse: { outcome: 'refused', reason: 'review-not-passed', runId } };
   }
@@ -575,7 +594,7 @@ export async function premergeAttestCommand(
     return refuseRecord(io, headStep.refuse);
   }
 
-  const reviewStep = await loadPassedPreMergeReview(conductor, attemptId, headSha, runId);
+  const reviewStep = await loadPassedPreMergeReview(conductor, run, attemptId, headSha, runId);
   if (!reviewStep.ok) {
     return refuseRecord(io, reviewStep.refuse);
   }
