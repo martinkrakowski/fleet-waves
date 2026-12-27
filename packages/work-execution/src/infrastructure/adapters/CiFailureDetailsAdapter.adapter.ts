@@ -56,8 +56,8 @@ const PASSING_CONCLUSIONS: ReadonlySet<string> = new Set(['SUCCESS']);
 /** The check run statuses and status context states of a check that has not ended. */
 const RUNNING_CHECK_STATUSES: ReadonlySet<string> = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED']);
 const RUNNING_STATUS_STATES: ReadonlySet<string> = new Set(['PENDING', 'EXPECTED']);
-/** The completed check run conclusions that are neither red nor passing: skipped and neutral prove nothing. */
-const RED_CHECK_CONCLUSIONS: ReadonlySet<string> = new Set(['SUCCESS', 'SKIPPED', 'NEUTRAL']);
+/** The completed check run conclusions that are not red for a rerun decision; every other one is. */
+const NOT_RED_CHECK_CONCLUSIONS: ReadonlySet<string> = new Set(['SUCCESS', 'SKIPPED', 'NEUTRAL']);
 /** The status context states that read red for a rerun decision. */
 const RED_STATUS_STATES: ReadonlySet<string> = new Set(['FAILURE', 'ERROR']);
 /** The check runs a rerun may cover: the workflow's own app, never the security audits. */
@@ -220,7 +220,7 @@ interface ContextFact {
   readonly running: boolean;
   readonly passing: boolean;
   readonly failed: boolean;
-  /** Read red for a rerun decision: a complete check run with any other conclusion, or a failed status state. */
+  /** Red for a rerun decision: a complete check run that is not a success, skip or neutral, or a failed status state. */
   readonly red: boolean;
   readonly title: string;
   readonly summary: string;
@@ -283,7 +283,7 @@ function parseCheckRun(raw: Record<string, unknown>): ContextFact | null {
     running: RUNNING_CHECK_STATUSES.has(raw.status),
     passing: complete && PASSING_CONCLUSIONS.has(conclusion),
     failed: complete && conclusion === 'FAILURE',
-    red: complete && !RED_CHECK_CONCLUSIONS.has(conclusion),
+    red: complete && !NOT_RED_CHECK_CONCLUSIONS.has(conclusion),
     title: cleanText(raw.title, MAX_TEXT_CHARS),
     summary: cleanText(raw.summary, MAX_TEXT_CHARS),
   };
@@ -398,6 +398,51 @@ async function collectQualityIssues(
   return issues.slice(0, MAX_CI_QUALITY_ISSUES);
 }
 
+/** One `gh api` call: its text, or null when the forge refused it. A throw is the caller's to settle. */
+type GhApiRead = (args: readonly string[]) => Promise<string | null>;
+
+async function rerunRunsAt(gh: GhApiRead, repository: string, headSha: string): Promise<readonly RerunRunFact[] | null> {
+  const text = await gh(
+    [`repos/${repository}/actions/workflows/gate.yml/runs?head_sha=${headSha}&event=pull_request&per_page=${PAGE_SIZE}`, '--jq', GATE_RUNS_JQ],
+  );
+  return text === null ? null : rerunRunsOf(text, headSha, repository);
+}
+
+/** Whether the forge took the POST; a throw counts as refused, because the request may still have arrived. */
+async function postRerun(gh: GhApiRead, repository: string, runId: number): Promise<boolean> {
+  try {
+    return (await gh(['--method', 'POST', `repos/${repository}/actions/runs/${runId}/rerun-failed-jobs`])) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** Reruns the failed jobs of a completed first attempt when they explain every red context. */
+async function rerunFirstAttempt(
+  gh: GhApiRead,
+  repository: string,
+  headSha: string,
+  runId: number,
+  red: readonly ContextFact[],
+): Promise<RerunFailedJobsOnceResult> {
+  const text = await gh([`repos/${repository}/actions/runs/${runId}/jobs?filter=latest&per_page=${PAGE_SIZE}`, '--jq', GATE_JOBS_JQ]);
+  const jobs = text === null ? null : rerunJobsOf(text, headSha);
+  if (jobs === null) {
+    return { outcome: 'unknown' };
+  }
+  const rerunnable = new Set(jobs.filter((job) => RERUNNABLE_JOB_CONCLUSIONS.has(job.conclusion)).map((job) => job.name));
+  if (!red.every((context) => rerunnable.has(context.name))) {
+    return { outcome: 'not-eligible' };
+  }
+  if (await postRerun(gh, repository, runId)) {
+    return { outcome: 'rerunning' };
+  }
+  // Only the run that was asked for proves the rerun; another run of the same head may also be past attempt 1.
+  const after = await rerunRunsAt(gh, repository, headSha);
+  const target = after?.find((run) => run.id === runId);
+  return { outcome: target !== undefined && target.attempt > 1 ? 'rerunning' : 'unknown' };
+}
+
 export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
   constructor(private readonly options: CiFailureDetailsAdapterOptions = {}) {}
 
@@ -461,37 +506,21 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
     }
     const timeoutMs = this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     const repository = `${owner}/${repo}`;
-    const gh = async (args: readonly string[]): Promise<GhInvocationResult | null> => {
-      try {
-        const answer = await runGh(['api', ...args], timeoutMs);
-        return answer.exitCode === 0 ? answer : null;
-      } catch {
-        return null;
-      }
-    };
-    const readRuns = async (): Promise<readonly RerunRunFact[] | null> => {
-      const answer = await gh(
-        [`repos/${repository}/actions/workflows/gate.yml/runs?head_sha=${headSha}&event=pull_request&per_page=${PAGE_SIZE}`, '--jq', GATE_RUNS_JQ],
-      );
-      return answer === null ? null : rerunRunsOf(answer.stdout, headSha, repository);
+    const gh: GhApiRead = async (args) => {
+      const answer = await runGh(['api', ...args], timeoutMs);
+      return answer.exitCode === 0 ? answer.stdout : null;
     };
     try {
-      const listed = await runGh(
-        ['api', 'graphql', '-f', `query=${CONTEXTS_QUERY}`, '-f', `owner=${owner}`, '-f', `repo=${repo}`, '-f', `oid=${headSha}`],
-        timeoutMs,
-      );
-      if (listed.exitCode !== 0) {
-        return unreadable;
-      }
-      const read = contextsOf(listed.stdout);
-      if (!read.ok) {
+      const listed = await gh(['graphql', '-f', `query=${CONTEXTS_QUERY}`, '-f', `owner=${owner}`, '-f', `repo=${repo}`, '-f', `oid=${headSha}`]);
+      const read = listed === null ? null : contextsOf(listed);
+      if (read === null || !read.ok) {
         return unreadable;
       }
       const red = this.rerunnableRedContexts(read.contexts);
       if (red === null) {
         return notEligible;
       }
-      const runs = await readRuns();
+      const runs = await rerunRunsAt(gh, repository, headSha);
       if (runs === null) {
         return unreadable;
       }
@@ -500,29 +529,9 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
         return notEligible;
       }
       if (!newest.completed) {
-        return newest.attempt === 1 ? { outcome: 'still-running' } : { outcome: 'rerunning' };
+        return { outcome: newest.attempt === 1 ? 'still-running' : 'rerunning' };
       }
-      if (newest.attempt > 1) {
-        return notEligible;
-      }
-      const jobsAnswer = await gh(
-        [`repos/${repository}/actions/runs/${newest.id}/jobs?filter=latest&per_page=${PAGE_SIZE}`, '--jq', GATE_JOBS_JQ],
-      );
-      const jobs = jobsAnswer === null ? null : rerunJobsOf(jobsAnswer.stdout, headSha);
-      if (jobs === null) {
-        return unreadable;
-      }
-      const rerunnable = jobs.filter((job) => RERUNNABLE_JOB_CONCLUSIONS.has(job.conclusion)).map((job) => job.name);
-      if (!red.every((context) => rerunnable.includes(context.name))) {
-        return notEligible;
-      }
-      const posted = await gh(['--method', 'POST', `repos/${repository}/actions/runs/${newest.id}/rerun-failed-jobs`]);
-      if (posted !== null) {
-        return { outcome: 'rerunning' };
-      }
-      const after = await readRuns();
-      const afterTarget = after?.find((run) => run.id === newest.id);
-      return afterTarget !== undefined && afterTarget.attempt > 1 ? { outcome: 'rerunning' } : unreadable;
+      return newest.attempt > 1 ? notEligible : await rerunFirstAttempt(gh, repository, headSha, newest.id, red);
     } catch {
       return unreadable;
     }

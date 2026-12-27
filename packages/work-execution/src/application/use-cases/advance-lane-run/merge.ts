@@ -695,15 +695,15 @@ async function ciRerunFactOf(
   headSha: string,
   ci: AcceptanceFacts['ci'],
 ): Promise<AcceptanceFacts['ci']> {
-  const rerun = ctx.deps.ciFailureDetails?.rerunFailedJobsOnce;
-  if (ctx.deps.ciRerunFailedOnce !== true || state !== 'watching-ci' || ci !== 'failed' || rerun === undefined) {
+  const port = ctx.deps.ciFailureDetails;
+  if (ctx.deps.ciRerunFailedOnce !== true || state !== 'watching-ci' || ci !== 'failed' || port?.rerunFailedJobsOnce === undefined) {
     return ci;
   }
   if (laneRunJournalStopFacts(entries, record.runId).stopMode !== null) {
     return ci;
   }
   try {
-    const answer = await rerun({ headSha });
+    const answer = await port.rerunFailedJobsOnce({ headSha });
     return answer.outcome === 'rerunning' || answer.outcome === 'still-running' ? 'pending' : ci;
   } catch {
     return ci;

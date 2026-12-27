@@ -197,10 +197,33 @@ describe('acceptanceFactsOf CI rerun fact', () => {
     expect(stopped.rerunHeads).toEqual([]);
     expect(stopped.facts.ci).toBe('failed');
 
-    const otherState = await factsOf({ ...rerunOutcome('rerunning'), state: 'accepting' });
-    expect(otherState.rerunHeads).toEqual([]);
-    // Outside the fact-read states the CI fact is not read at all, let alone rerun.
-    expect(otherState.facts.ci).toBe('unknown');
+    // These states read the CI fact too, so only the state condition keeps the rerun away.
+    for (const state of ['awaiting-premerge', 'opening-pr', 'pushing', 'merging'] as const) {
+      const otherState = await factsOf({ ...rerunOutcome('rerunning'), state });
+      expect(otherState.rerunHeads, state).toEqual([]);
+      expect(otherState.facts.ci, state).toBe('failed');
+    }
+    const unread = await factsOf({ ...rerunOutcome('rerunning'), state: 'accepting' });
+    expect(unread.rerunHeads).toEqual([]);
+    expect(unread.facts.ci).toBe('unknown');
+  });
+
+  it('asks a port whose rerun method reads its own fields', async () => {
+    class OwnStatePort implements CiFailureDetailsPort {
+      private readonly outcome = 'rerunning' as const;
+      async readHeadCiFailureDetails() {
+        return { headSha: '', failureClass: 'unknown' as const, issues: [] };
+      }
+      async rerunFailedJobsOnce(): Promise<RerunFailedJobsOnceResult> {
+        return { outcome: this.outcome };
+      }
+    }
+    const { ctx } = harness({ ciRerunFailedOnce: true });
+    const facts = await acceptanceFactsOf(
+      { ...ctx, deps: { ...ctx.deps, ciFailureDetails: new OwnStatePort() } },
+      RECORD, 'watching-ci', [], LATEST, HEAD12_A, false,
+    );
+    expect(facts.ci).toBe('pending');
   });
 
   it('keeps the rerun answer only when the CI state names the asked head', async () => {
