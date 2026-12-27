@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -380,6 +380,20 @@ describe('the release canary', () => {
     expect(refusedState.result).toBe('unable');
     expect(refusedState.reason).toBe('state-dir-refused');
 
+    expect(calls()).toEqual([]);
+    expect(harness.opened()).toEqual([]);
+  });
+
+  it('refuses a work directory that links into a forbidden state directory', async () => {
+    const liveState = join(paths.root, 'live-state');
+    const linkedWork = join(paths.root, 'work-link');
+    mkdirSync(liveState, { mode: 0o700 });
+    symlinkSync(liveState, linkedWork);
+    writeConfig({ forbiddenStateDirs: [liveState] });
+    const result = await runReleaseCanary(harness.input({ workDir: linkedWork }));
+    expect(result.result).toBe('unable');
+    expect(result.reason).toBe('state-dir-refused');
+    expect(existsSync(join(liveState, `${SHA}-${STAMP}`))).toBe(false);
     expect(calls()).toEqual([]);
     expect(harness.opened()).toEqual([]);
   });

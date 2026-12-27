@@ -5,8 +5,8 @@
  * again; the run folder and the fix session a pass may have started belong to the next unit.
  */
 
-import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { chmodSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { types } from 'node:util';
 
 import { loadInstallation } from '@fleet/installation';
@@ -287,6 +287,38 @@ function stampOf(now: number): string {
   return `${iso.slice(0, 4)}${iso.slice(5, 7)}${iso.slice(8, 10)}t${iso.slice(11, 13)}${iso.slice(14, 16)}${iso.slice(17, 19)}`;
 }
 
+/**
+ * The real path of `path`, with the longest existing prefix resolved through links and the rest appended:
+ * `null` when a part of the path cannot be resolved.
+ */
+function realPath(path: string): string | null {
+  const missing: string[] = [];
+  let current = resolve(path);
+  for (;;) {
+    try {
+      const real = realpathSync(current);
+      return missing.length === 0 ? real : join(real, ...missing.reverse());
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+      const parent = dirname(current);
+      if (parent === current) return null;
+      missing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+/** The real paths of the forbidden state directories, or `null` when one cannot be resolved. */
+function realForbidden(dirs: readonly string[]): string[] | null {
+  const resolved: string[] = [];
+  for (const dir of dirs) {
+    const real = realPath(dir);
+    if (real === null) return null;
+    resolved.push(real);
+  }
+  return resolved;
+}
+
 /** The guards of the plan, then the run folder. */
 function prepare(input: CanaryRunInput, paths: RunPaths, stamp: string, runFolder: string): PrepareResult {
   if (!SHA_PATTERN.test(input.sha)) return { ok: false, guard: 'config-invalid' };
@@ -294,7 +326,10 @@ function prepare(input: CanaryRunInput, paths: RunPaths, stamp: string, runFolde
   if (config === null) return { ok: false, guard: 'config-invalid' };
   const installation = readInstallationFile(paths.installationFile);
   if (canaryInstallationProblem(installation) !== null) return { ok: false, guard: 'config-invalid' };
-  const state = checkCanaryStateDir({ candidate: runFolder, forbidden: config.forbiddenStateDirs });
+  const candidate = realPath(runFolder);
+  const forbidden = realForbidden(config.forbiddenStateDirs);
+  if (candidate === null || forbidden === null) return { ok: false, guard: 'state-dir-refused' };
+  const state = checkCanaryStateDir({ candidate, forbidden });
   if (!state.ok) return { ok: false, guard: 'state-dir-refused' };
   if (!makeRunFolder(paths.workDir, runFolder)) return { ok: false, guard: 'state-dir-refused' };
   const ghDir = join(runFolder, 'gh-config');
