@@ -153,7 +153,7 @@ describe('start-path argv equals its pinned argv', () => {
       pinnedLocalGitArgv(WORKTREE, ['rev-parse', '--show-toplevel', 'HEAD', '--abbrev-ref', 'HEAD']),
     );
     expect(gitCalls).toContainEqual(
-      pinnedLocalGitArgv(WORKTREE, ['status', '--porcelain', '--untracked-files=all']),
+      pinnedLocalGitArgv(WORKTREE, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=dirty']),
     );
     expect(gitCalls).toContainEqual(pinnedLocalGitArgv(CLONE, ['worktree', 'list', '--porcelain']));
     expect(calls.every((call) => call.argv[0] !== 'git')).toBe(true);

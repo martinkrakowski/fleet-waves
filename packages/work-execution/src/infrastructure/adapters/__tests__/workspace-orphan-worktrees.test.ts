@@ -86,6 +86,7 @@ function cleanCanned(overrides: Readonly<Record<string, CannedSpec>> = {}): Read
     'pwd -P': ({ argv }) => ({ stdout: `${argv[argv.length - 1]}\n` }),
     'rev-parse HEAD': { stdout: `${HEAD}\n` },
     'status --porcelain --untracked-files=all': { stdout: '' },
+    'ls-files -z --stage': { stdout: '' },
     'rev-parse --git-dir': { stdout: `${WORKTREE}/.git\n` },
     'reflog show': { stdout: 'HEAD@{2026-11-05T00:00:00+00:00}\n' },
     'rev-parse --git-path index': { stdout: `${WORKTREE}/.git/index\n` },
