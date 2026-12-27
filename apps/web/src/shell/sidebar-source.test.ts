@@ -22,12 +22,15 @@ function backdropTag(sidebar: string): string {
 describe("Sidebar backdrop", () => {
   const sidebar = read(SHELL_DIR, "sidebar.tsx");
 
-  it("gives the backdrop a presentation role and a keyboard path", () => {
+  it("gives the backdrop a presentation role and a click path", () => {
     const backdrop = backdropTag(sidebar);
     expect(backdrop).toContain('role="presentation"');
-    expect(backdrop).toContain("onClick={closeDrawer}");
-    expect(backdrop).toContain(
-      'onKeyDown={(event) => { if (event.key === "Escape") closeDrawer(); }}',
-    );
+    expect(backdrop).toContain("onClick={() => closeDrawer(document.body)}");
+    expect(backdrop).not.toContain("onKeyDown");
+  });
+
+  it("closes on Escape through the window listener, not the backdrop", () => {
+    expect(sidebar).toContain('window.addEventListener("keydown"');
+    expect(sidebar).toContain("handleDrawerKey(event, document.body)");
   });
 });
