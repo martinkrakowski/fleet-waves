@@ -1,6 +1,6 @@
 /**
- * Source-text assertions for the Request acceptance wiring (W5b), because
- * this workspace has no component-render test transform.
+ * Source-text assertions for the Request acceptance wiring (W5b). What the
+ * buttons do is tested in `live-operations-card.test.ts`.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -21,7 +21,7 @@ describe("LiveOperationsCard acceptance wiring", () => {
   });
 
   it("opens the AlertBox and waits for an explicit confirm, never firing on click", () => {
-    expect(card).toContain('onClick={() => openWhenIdle(() => setAcceptanceOpen(true))}');
+    expect(card).toContain('onClick={() => openWhenFree("acceptance", () => setAcceptanceOpen(true))}');
     expect(card).toContain('tone="accent"');
     expect(card).toContain('confirmLabel="Request acceptance"');
     expect(card).toContain('cancelLabel="Cancel"');
@@ -63,8 +63,8 @@ describe("LiveOperationsCard acceptance wiring", () => {
       "disabled={acceptancePending}",
       "disabled={hint.disabledReason !== null}",
     ]);
-    expect(card).toContain('aria-disabled={!eligibility.eligible || running !== null ? "true" : undefined}');
-    expect(card).toContain("if (attemptWrites.get(data.attemptId).running === null) open();");
+    expect(card).toContain('aria-disabled={!eligibility.eligible || holding !== null ? "true" : undefined}');
+    expect(card).toContain("if (mayStart(attemptWrites.get(data.attemptId), write)) open();");
   });
 
   it("renders the reviewer model input empty by default, with the seat as read-only hint only", () => {
@@ -82,7 +82,7 @@ describe("LiveOperationsCard acceptance wiring", () => {
     expect(card).toContain("result.receiptId");
     expect(card).toContain("result.candidateHeadSha");
     expect(card).toContain("result.reason");
-    expect(card).toMatch(/async function sendAcceptance[\s\S]*?finish\(banner, true\);/);
+    expect(card).toMatch(/async function sendAcceptance[\s\S]*?finish\("acceptance", banner, true\);/);
     expect(client).toContain("void router.refresh()");
   });
 
@@ -101,7 +101,7 @@ describe("LiveOperationsCard acceptance wiring", () => {
     expect(card).toContain("Request acceptance: the API answered 'accepted' after ");
     expect(card).toContain('unknownTitle("acceptance"');
     // Without the id: the page puts it in front for another attempt.
-    expect(card).toContain("attemptWrites.finish(data.attemptId, spokenResult(bannerState), reload);");
+    expect(card).toContain("attemptWrites.finish(data.attemptId, write, spokenResult(bannerState), reload);");
   });
 
   it("reloads and says what to do after an unknown acceptance", () => {
@@ -115,8 +115,8 @@ describe("LiveOperationsCard acceptance wiring", () => {
 
   it("only opens a dialog on a click; a write follows its confirm alone", () => {
     expect(card.match(/onClick=\{[^\n]*/g)).toEqual([
-      "onClick={() => openWhenIdle(() => setPendingOp(op))}",
-      "onClick={() => openWhenIdle(() => setAcceptanceOpen(true))}",
+      "onClick={() => openWhenFree(op, () => setPendingOp(op))}",
+      'onClick={() => openWhenFree("acceptance", () => setAcceptanceOpen(true))}',
       "onClick={() => void copy(hint)}",
     ]);
     for (const name of ["confirmAction", "confirmAcceptance"]) {
@@ -135,7 +135,7 @@ describe("LiveOperationsCard acceptance wiring", () => {
   it("keeps no write state in the card: the store holds it per attempt", () => {
     expect(card).toContain("useAttemptWrite(data.attemptId)");
     expect(card).not.toMatch(/useState[^\n]*(InFlight|Banner|Pending\(false)/);
-    expect(card).toContain("const disabled = disabledReason !== null || running !== null;");
+    expect(card).toContain("const disabled = disabledReason !== null || held;");
     expect(client).toContain("announcementOn(data.attemptId, writtenId, text)");
   });
 

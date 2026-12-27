@@ -28,7 +28,7 @@ export default defineEventHandler(async (event) => {
       if (stopped.reason === "busy-project") {
         setResponseStatus(event, 409);
         return envelope(operationId, "BUSY", {
-          reason: `a stop of ${attemptId} is already running`,
+          reason: `another action on ${attemptId} is already running`,
         });
       }
       setResponseStatus(event, 429);
