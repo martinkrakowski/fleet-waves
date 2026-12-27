@@ -70,6 +70,7 @@ import type { AttemptRepositoryPort } from '../../application/ports/out/AttemptR
 import { parseChainName } from '../../domain/chain-records.js';
 import { LANE_RUN_JOURNAL_REASON_CODE_PATTERN } from '../../domain/lane-run-journal.js';
 import {
+  INVISIBLE_CHARACTER,
   MAX_RESERVED_LINE_LENGTH,
   MAX_RESERVED_OWNED_PATHS,
   MAX_RESERVED_PARTS,
@@ -431,9 +432,9 @@ function readReservedText(source: unknown, key: string, max: number): string | u
  * input boundary line, the bounded bytes line and the goal are each copied only
  * when they are an own data property holding a string within its limit
  * (`MAX_RESERVED_LINE_LENGTH`, `MAX_REVIEW_BOUNDED_BYTES_LENGTH`,
- * `MAX_REVIEW_GOAL_LENGTH`) without control characters; anything else
- * drops that field and keeps the rest of the scope. Any other own key is
- * ignored, never copied.
+ * `MAX_REVIEW_GOAL_LENGTH`) without control characters, and the bounded bytes
+ * line without invisible ones; anything else drops that field and keeps the
+ * rest of the scope. Any other own key is ignored, never copied.
  */
 function readReservedScope(value: unknown): ReviewReservedScope | undefined {
   try {
@@ -447,7 +448,8 @@ function readReservedScope(value: unknown): ReviewReservedScope | undefined {
       return undefined;
     }
     const inputBoundary = readReservedText(value, 'inputBoundary', MAX_RESERVED_LINE_LENGTH);
-    const boundedBytes = readReservedText(value, 'boundedBytes', MAX_REVIEW_BOUNDED_BYTES_LENGTH);
+    const line = readReservedText(value, 'boundedBytes', MAX_REVIEW_BOUNDED_BYTES_LENGTH);
+    const boundedBytes = line !== undefined && INVISIBLE_CHARACTER.test(line) ? undefined : line;
     const goal = readReservedText(value, 'goal', MAX_REVIEW_GOAL_LENGTH);
     return {
       reservedParts,

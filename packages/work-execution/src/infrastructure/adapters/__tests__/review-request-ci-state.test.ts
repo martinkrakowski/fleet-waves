@@ -221,7 +221,7 @@ describe('ReviewRequestAdapter.requestReview', () => {
     it('copies a bounded bytes line within its limit, and drops a malformed one without the rest of the scope', async () => {
       const withLine = { ...WITH_BOUNDARY, boundedBytes: 'b'.repeat(500) };
       expect((await forwarded('code-review', withLine)).reservedScope).toEqual(withLine);
-      for (const boundedBytes of [null, 7, ['a'], 'b'.repeat(501), 'a\nb']) {
+      for (const boundedBytes of [null, 7, ['a'], 'b'.repeat(501), 'a\nb', 'a\u200Bb', 'a\u202Eb']) {
         expect((await forwarded('code-review', { ...WITH_BOUNDARY, boundedBytes })).reservedScope).toEqual(WITH_BOUNDARY);
       }
     });

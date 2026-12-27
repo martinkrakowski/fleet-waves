@@ -27,9 +27,9 @@ export interface ReviewReservedScope {
   /**
    * The one `- Bounded bytes: …` bullet of the `## Hostile input` section, on
    * one line and without its list marker, outside code fences. Absent when the
-   * brief has no such bullet, more than one, an empty one, one that goes on
-   * below its first line, or one over `MAX_REVIEW_BOUNDED_BYTES_LENGTH`
-   * characters; it is never truncated, and like the goal it is absent when a
+   * brief has no such bullet, more than one in any list form, an empty one, one
+   * that goes on below its first line, one with an invisible character, or one
+   * over `MAX_REVIEW_BOUNDED_BYTES_LENGTH` characters; it is never truncated, and like the goal it is absent when a
    * fix-round handover cut the brief.
    */
   readonly boundedBytes?: string;
@@ -51,6 +51,8 @@ export const GOAL_HEADING = '## Goal';
 export const HOSTILE_INPUT_HEADING = '## Hostile input';
 /** Characters of the bounded bytes line; a longer one is not carried. */
 export const MAX_REVIEW_BOUNDED_BYTES_LENGTH = 500;
+/** Characters that do not show in a text; a bounded bytes line that holds one is not carried. */
+export const INVISIBLE_CHARACTER = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 /** Characters of the goal on one line; a longer goal is not carried. */
 export const MAX_REVIEW_GOAL_LENGTH = 2000;
 export const MAX_RESERVED_PARTS = 10;
@@ -66,8 +68,11 @@ const NO_PART = /^(?:nothing|none|n\/a)\.?$/i;
 /** The line of a brief that declares what hostile input the change handles. */
 const INPUT_BOUNDARY_LINE = /^(?:Input-boundary|Hostile-input-override):/;
 
+const EVERY_INVISIBLE = new RegExp(INVISIBLE_CHARACTER, 'gu');
 const BOUNDED_BYTES_LABEL = 'Bounded bytes:';
 const BOUNDED_BYTES_ITEM = /^[-*] +(Bounded bytes:[^]*)$/;
+/** The label in any list form (bullet, number, nested, bold, other letter case): each one counts as a repeat. */
+const ANY_BOUNDED_BYTES_ITEM = /^\s*(?:(?:[-*+]|\d{1,9}[.)])\s+)+[*_]*bounded\s+bytes/i;
 const ANY_ITEM_OR_HEADING = /^(?:[-*] |#{1,6} )/;
 
 /** At most `max` one-line entries of at most `MAX_RESERVED_LINE_LENGTH` characters; a last entry counts the rest. */
@@ -167,7 +172,8 @@ function boundedBytesOf(prose: string): string | undefined {
   if (isTruncatedOriginalBrief(prose)) {
     return undefined;
   }
-  const items: string[] = [];
+  let found = '';
+  let count = 0;
   let inSection = false;
   let inItem = false;
   let continued = false;
@@ -176,17 +182,20 @@ function boundedBytesOf(prose: string): string | undefined {
     if (SECTION_HEADING.test(line)) {
       inSection = line.trimEnd() === HOSTILE_INPUT_HEADING;
     }
+    if (inSection && ANY_BOUNDED_BYTES_ITEM.test(line.replace(EVERY_INVISIBLE, ''))) {
+      count += 1;
+    }
     if (ANY_ITEM_OR_HEADING.test(line)) {
       const item = inSection ? BOUNDED_BYTES_ITEM.exec(line)?.[1] : undefined;
       inItem = item !== undefined;
-      items.push(...(item !== undefined ? [item] : []));
+      found = item ?? found;
     } else if (inItem) {
       continued ||= continuesItem(line, previous);
     }
     previous = line;
   });
-  const text = (items[0] ?? '').replace(/[\s\p{Cc}]+/gu, ' ').trim();
-  const usable = items.length === 1 && !continued && text !== BOUNDED_BYTES_LABEL;
+  const text = found.replace(/[\s\p{Cc}]+/gu, ' ').trim();
+  const usable = found !== '' && count === 1 && !continued && !INVISIBLE_CHARACTER.test(found) && text !== BOUNDED_BYTES_LABEL;
   return usable && text.length <= MAX_REVIEW_BOUNDED_BYTES_LENGTH ? text : undefined;
 }
 
