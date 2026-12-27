@@ -1284,16 +1284,33 @@ describe('orchestrator proposal policy', () => {
             ).toHaveLength(1);
           }
         }
-        // A refused evaluation still takes exactly one snapshot of its input.
-        snapshotSpy.mockClear();
-        const nineRows = {
-          ...input,
-          snapshot: snapshot({
-            ops: { releaseRunning: false, capacity: [...rows, capacityRow({ host: 'host-8' })] },
-          }),
-        } as unknown as OrchestratorPolicyInput;
-        expect(evaluateProposals(nineRows, types.isProxy)).toEqual({ ok: false, reason: 'malformed-input' });
+      } finally {
+        ownKeys.mockRestore();
+        descriptor.mockRestore();
+      }
+    });
+
+    it('refuses an over-capacity list before reading a row beyond the eight-row bound', () => {
+      const rows = Array.from({ length: 200 }, (_, index) =>
+        capacityRow({ host: `host-${index}`, lanesInUse: 0, lanesMax: 1 }),
+      );
+      const input = {
+        proposals: [],
+        snapshot: snapshot({ ops: { releaseRunning: false, capacity: rows } }),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      } as unknown as OrchestratorPolicyInput;
+      const snapshotSpy = vi.mocked(snapshotPlainData);
+      snapshotSpy.mockClear();
+      const ownKeys = vi.spyOn(Reflect, 'ownKeys');
+      const descriptor = vi.spyOn(Object, 'getOwnPropertyDescriptor');
+      try {
+        expect(evaluateProposals(input, types.isProxy)).toEqual({ ok: false, reason: 'malformed-input' });
         expect(snapshotSpy).toHaveBeenCalledTimes(1);
+        for (const row of rows.slice(8)) {
+          expect(ownKeys.mock.calls.filter(([target]) => target === row)).toHaveLength(0);
+          expect(descriptor.mock.calls.filter(([target]) => target === row)).toHaveLength(0);
+        }
       } finally {
         ownKeys.mockRestore();
         descriptor.mockRestore();
