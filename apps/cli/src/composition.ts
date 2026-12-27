@@ -22,6 +22,7 @@ import { join } from 'node:path';
 import { types } from 'node:util';
 
 import { parseConfiguredCliPath } from './release.js';
+import { resolveGateJobsOptions } from './gate-jobs-root.js';
 import { CliUsageError } from './commands/payload.js';
 import {
   isUsableSshHost,
@@ -1405,6 +1406,12 @@ export function validateGateSettleMs(options: FleetCliRuntimeOptions | undefined
 
 export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCliRuntime {
   const gateSettleMs = validateGateSettleMs(options);
+  const gateJobsFromEnv = resolveGateJobsOptions(options?.env ?? process.env);
+  const gateJobs = options?.detachedGateJobOptions ?? gateJobsFromEnv;
+  const gateExecutionOptions =
+    gateJobs === undefined
+      ? options
+      : { ...(options ?? {}), detachedGateJobOptions: gateJobs };
   const stateDir = options?.stateDir;
   // Taken before any adapter is composed (some create the directory): the relaunch commands refuse
   // a state directory that did not exist as a directory instead of reading it as an empty installation.
@@ -1589,7 +1596,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
   const { execution } = composeExecution({
     ciSuites: new CiSuiteResultsAdapter(ciForgeRead),
     stateDir,
-    options,
+    options: gateExecutionOptions,
     ...(gateSettleMs !== undefined ? { gateSettleMs } : {}),
     installationModel,
     runnerHost,
@@ -1661,6 +1668,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
   const reviewApiSettings = resolveApiReviewSettings(options?.env ?? process.env);
   const { conductor } = composeConductor({
     stateDir,
+    ...(gateJobs !== undefined ? { gateJobs } : {}),
     graceReap: resolveGraceReapConfig(options?.env ?? process.env, options?.installation),
     laneRunRepository,
     laneRunJournal,
