@@ -25,6 +25,7 @@ import {
   type TailEventKind,
   type TailRow,
 } from "./console-view";
+import { createRowKeys, findErrorJump } from "./row-identity";
 import { useConsoleStream } from "./use-console-stream";
 import styles from "./console.module.css";
 
@@ -47,13 +48,8 @@ const PHASE_WORDS: Readonly<Record<ConsolePhase, string>> = {
   unavailable: "Unavailable",
 };
 
-interface VisibleRow {
-  readonly row: TailRow;
-  readonly index: number;
-}
-
-function rowDomId(index: number): string {
-  return `console-row-${index}`;
+function rowDomId(key: string): string {
+  return `console-row-${key}`;
 }
 
 function plural(count: number, singular: string): string {
@@ -100,7 +96,7 @@ function visibleRows(
   buffer: TailBuffer,
   attemptFilter: string,
   kindFilter: string,
-): readonly VisibleRow[] {
+): readonly TailRow[] {
   const active = attemptFilter !== "" || kindFilter !== "";
   const matched = active
     ? new Set<TailRow>(
@@ -110,9 +106,7 @@ function visibleRows(
         }),
       )
     : null;
-  return buffer.rows
-    .map((row, index) => ({ row, index }))
-    .filter(({ row }) => matched === null || matched.has(row));
+  return matched === null ? buffer.rows : buffer.rows.filter((row) => matched.has(row));
 }
 
 function summaryLine(row: TailEventFrame): ReactNode {
@@ -207,7 +201,8 @@ export function ConsoleClient({
   const [attemptFilter, setAttemptFilter] = useState("");
   const [kindFilter, setKindFilter] = useState("");
   const [copyNote, setCopyNote] = useState("");
-  const [errorIndex, setErrorIndex] = useState<number | null>(null);
+  const [errorRow, setErrorRow] = useState<TailRow | null>(null);
+  const [rowKey] = useState(createRowKeys);
   const streamRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -256,15 +251,12 @@ export function ConsoleClient({
     if (buffer === null) {
       return;
     }
-    const errorRows = visible.filter(({ row }) => isErrorRow(row));
-    const found = forward
-      ? errorRows.find(({ index }) => errorIndex === null || index > errorIndex)
-      : [...errorRows].reverse().find(({ index }) => errorIndex === null || index < errorIndex);
-    if (found === undefined) {
+    const found = findErrorJump(buffer.rows, visible, errorRow, forward);
+    if (found === null) {
       return;
     }
-    setErrorIndex(found.index);
-    document.getElementById(rowDomId(found.index))?.scrollIntoView({ block: "center" });
+    setErrorRow(found);
+    document.getElementById(rowDomId(rowKey(found)))?.scrollIntoView({ block: "center" });
   }
 
   function pauseOnScrollUp(): void {
@@ -376,15 +368,16 @@ export function ConsoleClient({
               />
             ) : (
               <ol className={styles.rows}>
-                {visible.map(({ row, index }) => {
+                {visible.map((row) => {
+                  const key = rowKey(row);
                   const classes =
-                    errorIndex === index
+                    row === errorRow
                       ? `${styles.row} ${styles.activeRow}`
                       : isErrorRow(row)
                         ? `${styles.row} ${styles.errorRow}`
                         : styles.row;
                   return (
-                    <li key={`${row.type}-${index}`} id={rowDomId(index)} className={classes}>
+                    <li key={key} id={rowDomId(key)} className={classes}>
                       <RowBody row={row} onCopy={(picked) => void copyRow(picked)} />
                     </li>
                   );

@@ -99,7 +99,7 @@ describe("Console page wiring", () => {
 
     const snapshot = client.indexOf("const buffer = rows.kind");
     const visibleRowsAt = client.indexOf("const visible = buffer === null");
-    const renderRowsAt = client.indexOf("{visible.map(({ row, index }) => {");
+    const renderRowsAt = client.indexOf("{visible.map((row) => {");
     expect(snapshot).toBeGreaterThan(-1);
     expect(visibleRowsAt).toBeGreaterThan(snapshot);
     expect(renderRowsAt).toBeGreaterThan(visibleRowsAt);
@@ -151,10 +151,18 @@ describe("Console page wiring", () => {
     const end = client.indexOf("\n  function pauseOnScrollUp", start);
     expect(end).toBeGreaterThan(start);
     const jumpBody = client.slice(start, end);
-    expect(jumpBody).toContain("visible.filter(({ row }) => isErrorRow(row))");
+    expect(jumpBody).toContain("findErrorJump(buffer.rows, visible, errorRow, forward)");
     expect(jumpBody).not.toContain("findNextError(buffer");
     expect(jumpBody).not.toContain("findPreviousError(buffer");
-    expect(jumpBody).toContain("document.getElementById(rowDomId(found.index))");
+    expect(jumpBody).toContain("document.getElementById(rowDomId(rowKey(found)))");
+  });
+
+  it("marks and keys a row by the row itself, not by its position", () => {
+    expect(client).toContain("setErrorRow(found)");
+    expect(client).toContain("row === errorRow");
+    expect(client).toContain("const [rowKey] = useState(createRowKeys);");
+    expect(client).toContain("<li key={key} id={rowDomId(key)}");
+    expect(client).not.toMatch(/\bindex\b/);
   });
 
   it("handles a refused clipboard", () => {
