@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import type { ChildProcess, SpawnOptions } from 'node:child_process';
+import { spawnSync, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -35,36 +35,41 @@ function fakeExecutor(respond: (call: RunCall, index: number) => Partial<Command
   };
 }
 
-/**
- * Runs a script that writes a grandchild's pid to the file named by its first argument, and lets it run into the time
- * limit. On a slow host the limit can end the script before the pid is written; that run shows nothing, so it is
- * repeated with twice the limit. An empty file is never taken for a pid: `Number('')` is 0, and signalling 0 ends this
- * test run's own process group.
- */
-async function timedOutAfterRecording(
-  script: string,
-  options: Pick<CommandRunOptions, 'killProcessTree'> = {},
-): Promise<{ result: CommandRunResult; pid: number }> {
-  const dir = await mkdtemp(join(tmpdir(), 'executors-pid-'));
-  try {
-    for (let timeoutMs = 300; timeoutMs < 20_000; timeoutMs *= 2) {
-      const pidFile = join(dir, String(timeoutMs));
-      const result = await new LocalExecutor().run(['sh', '-c', script, 'sh', pidFile], { ...options, timeoutMs });
-      const recorded = await readFile(pidFile, 'utf8').catch(() => '');
-      if (/^[1-9]\d*\n$/.test(recorded)) return { result, pid: Number(recorded) };
-    }
-    throw new Error('the script never recorded a pid before its time limit');
-  } finally {
-    await rm(dir, { recursive: true, force: true });
-  }
-}
+/** Holds until its folder is gone, for a minute at most, so a grandchild that runs it never has to be signalled. */
+const HOLD = 'n=0; while [ -d "$1" ] && [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done';
 
-function killIfAlive(pid: number): void {
-  try {
-    process.kill(pid, 'SIGKILL');
-  } catch {
-    // ESRCH: already gone.
+/**
+ * Starts a child with a grandchild, records the grandchild's pid, lets the child run into the time limit and calls
+ * `check`. On a slow host the limit can end the child before the pid is written; that run shows nothing, so it is
+ * repeated with twice the limit. An empty file is never taken for a pid: `Number('')` is 0, and signalling 0 ends this
+ * test run's own process group. Nothing here sends a signal: the grandchild ends with the folder of its run, and
+ * `alive` asks for the command of the pid, so another process that got the same pid does not count.
+ */
+async function timedOutWithGrandchild(
+  script: (grandchild: string) => string,
+  options: Pick<CommandRunOptions, 'killProcessTree'>,
+  check: (result: CommandRunResult, alive: () => boolean) => void | Promise<void>,
+): Promise<void> {
+  for (let timeoutMs = 300; timeoutMs < 20_000; timeoutMs *= 2) {
+    const dir = await mkdtemp(join(tmpdir(), 'executors-pid-'));
+    try {
+      const pidFile = join(dir, 'pid');
+      const argv = ['sh', '-c', script('sh -c "$2" holder "$3"'), 'sh', pidFile, HOLD, dir];
+      const result = await new LocalExecutor().run(argv, { ...options, timeoutMs });
+      const recorded = await readFile(pidFile, 'utf8').catch(() => '');
+      const pid = Number(recorded);
+      if (!/^\d+\n$/.test(recorded) || !Number.isSafeInteger(pid) || pid <= 1) continue;
+      await check(result, () => {
+        const ps = spawnSync('ps', ['-ww', '-o', 'args=', '-p', String(pid)], { encoding: 'utf8' });
+        if (ps.error !== undefined) throw ps.error;
+        return ps.stdout.includes(dir);
+      });
+      return;
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   }
+  throw new Error('the script never recorded a pid before its time limit');
 }
 
 describe('LocalExecutor', () => {
@@ -1395,43 +1400,35 @@ describe('killed runs keep their output', () => {
   });
 
   it('settles when a surviving grandchild holds the pipes open (killProcessTree false)', async () => {
-    const { result, pid } = await timedOutAfterRecording(
-      'echo before; sleep 60 & echo $! > "$1"; exec sleep 60',
+    await timedOutWithGrandchild(
+      (grandchild) => `echo before; ${grandchild} & echo $! > "$1"; exec sleep 60`,
       { killProcessTree: false },
+      (result, alive) => {
+        // It still holds the pipes, so the run did not wait for it.
+        expect(alive()).toBe(true);
+        expect(result.exitCode).toBeNull();
+        expect(result.stdout).toContain('before');
+      },
     );
-    try {
-      expect(result.exitCode).toBeNull();
-      expect(result.stdout).toContain('before');
-      // It still holds the pipes, so the run did not wait for it.
-      expect(() => process.kill(pid, 0)).not.toThrow();
-    } finally {
-      killIfAlive(pid);
-    }
   }, 60_000);
 });
 
 describe('LocalExecutor killProcessTree option', () => {
   // The grandchild's own output goes to /dev/null so it never holds the
   // child's stdio pipes open; the child keeps running until the timeout.
-  const grandchildScript = 'sleep 60 >/dev/null 2>&1 & echo $! > "$1"; exec sleep 60';
+  const script = (grandchild: string): string => `${grandchild} >/dev/null 2>&1 & echo $! > "$1"; exec sleep 60`;
 
   it('leaves the detached grandchild alive when killProcessTree is false', async () => {
-    const { pid } = await timedOutAfterRecording(grandchildScript, { killProcessTree: false });
-    try {
-      expect(() => process.kill(pid, 0)).not.toThrow();
-    } finally {
-      killIfAlive(pid);
-    }
+    await timedOutWithGrandchild(script, { killProcessTree: false }, (_result, alive) => {
+      expect(alive()).toBe(true);
+    });
   }, 60_000);
 
   it('kills the whole tree when the option is omitted', async () => {
-    const { pid } = await timedOutAfterRecording(grandchildScript);
-    try {
-      // The group kill is asynchronous and the orphan is reaped by init.
-      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow('ESRCH'), { timeout: 5000 });
-    } finally {
-      killIfAlive(pid);
-    }
+    await timedOutWithGrandchild(script, {}, async (_result, alive) => {
+      // The group kill is asynchronous.
+      await vi.waitFor(() => expect(alive()).toBe(false), { timeout: 5000 });
+    });
   }, 60_000);
 });
 
