@@ -287,7 +287,10 @@ describe("H9b2 reads through the recorded host's executor", () => {
     });
     expect(inspection.worktreePath).toBe("/wt-b");
     expect(calls.length).toBeGreaterThan(0);
-    expect(calls[0].slice(0, 3)).toEqual(["git", "-C", "/wt-b"]);
+    const firstGitCall = calls.find((argv) => argv.includes("git"));
+    expect(firstGitCall).toBeDefined();
+    const firstGitAt = firstGitCall!.indexOf("git");
+    expect(firstGitCall!.slice(firstGitAt, firstGitAt + 3)).toEqual(["git", "-C", "/wt-b"]);
 
     // A legacy record keeps the legacy executor: none of B's calls grow.
     const legacyCallsBefore = legacyExecutor.calls.length;
@@ -298,7 +301,9 @@ describe("H9b2 reads through the recorded host's executor", () => {
       recordedHost: attemptRunner(null, null, 4001),
     });
     expect(legacyExecutor.calls.length).toBeGreaterThan(legacyCallsBefore);
-    expect(legacyExecutor.calls[legacyCallsBefore].slice(0, 3)).toEqual([
+    const legacyFirstCall = legacyExecutor.calls[legacyCallsBefore];
+    const legacyGitAt = legacyFirstCall.indexOf("git");
+    expect(legacyFirstCall.slice(legacyGitAt, legacyGitAt + 3)).toEqual([
       "git",
       "-C",
       "/wt-legacy",

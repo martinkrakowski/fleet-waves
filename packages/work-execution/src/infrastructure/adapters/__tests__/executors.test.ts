@@ -482,11 +482,12 @@ describe('SshExecutor argv construction', () => {
 
 describe('WorkspaceAdapter with a fake executor', () => {
   it('runs git through the executor and reads the status porcelain output', async () => {
-    const { executor, calls } = fakeExecutor((call, index) =>
-      index === 0
+    const { executor, calls } = fakeExecutor((call) => {
+      if (call.argv.includes('config')) return { stdout: '' };
+      return call.argv.includes('rev-parse')
         ? { stdout: 'commit1234567\n' }
-        : { stdout: ' M src/a.ts\n?? notes.md\n' },
-    );
+        : { stdout: ' M src/a.ts\n?? notes.md\n' };
+    });
     const adapter = new WorkspaceAdapter({ executor: executor });
     const inspection = await adapter.inspectWorktree({
       worktreePath: '/wt',
@@ -496,7 +497,10 @@ describe('WorkspaceAdapter with a fake executor', () => {
     expect(inspection.checkedOutCommit).toBe('commit1234567');
     expect(inspection.uncommittedPaths).toEqual(['src/a.ts']);
     expect(inspection.untrackedPaths).toEqual(['notes.md']);
-    expect(calls[0].argv.slice(0, 3)).toEqual(['git', '-C', '/wt']);
+    const firstGitCall = calls.find((call) => call.argv.includes('git'));
+    expect(firstGitCall).toBeDefined();
+    const at = firstGitCall!.argv.indexOf('git');
+    expect(firstGitCall!.argv.slice(at, at + 3)).toEqual(['git', '-C', '/wt']);
     // Existence probes run as commands through the executor, not the local fs.
     expect(calls.some((call) => call.argv[0] === 'test' && call.argv[1] === '-e')).toBe(true);
   });
@@ -1125,16 +1129,19 @@ describe('default run timeout (spawn-run)', () => {
 
 describe('explicit per-command budgets through the adapters', () => {
   it('WorkspaceAdapter gives every git command and test probe a 60s budget', async () => {
-    const { executor, calls } = fakeExecutor((call, index) =>
-      index === 0 ? { stdout: 'base0000\n' } : index === 1 ? { stdout: '' } : { exitCode: 1 },
-    );
+    const { executor, calls } = fakeExecutor((call) => {
+      if (call.argv.includes('config')) return { stdout: '' };
+      if (call.argv.includes('rev-parse')) return { stdout: 'base0000\n' };
+      if (call.argv.includes('status')) return { stdout: '' };
+      return { exitCode: 1 };
+    });
     const adapter = new WorkspaceAdapter({ executor: executor });
     await adapter.inspectWorktree({
       worktreePath: '/wt',
       baseCommit: 'base0000',
       expectedArtifactPaths: [],
     });
-    const gitCalls = calls.filter((call) => call.argv[0] === 'git');
+    const gitCalls = calls.filter((call) => call.argv.includes('git'));
     const probeCalls = calls.filter((call) => call.argv[0] === 'test');
     expect(gitCalls.length).toBeGreaterThanOrEqual(2);
     expect(probeCalls.length).toBeGreaterThanOrEqual(1); // residue probes
@@ -1185,9 +1192,11 @@ describe('explicit per-command budgets through the adapters', () => {
 });
 
 describe('a hung command through an adapter is killed at its budget', () => {
-  it('WorkspaceAdapter: a hung git command dies at the 60s budget and the inspection fails, never succeeds', async () => {
+  it('WorkspaceAdapter: a hung rev-parse dies at the 60s budget after the configuration check and the inspection fails, never succeeds', async () => {
     const child = hungChild(42_428);
-    const spawnMock = vi.fn(() => child);
+    const spawnMock = vi.fn((_file: string, args: readonly string[]) =>
+      args.includes('config') ? quickChild(42_430) : child,
+    );
     vi.doMock('node:child_process', () => ({ spawn: spawnMock }));
     vi.useFakeTimers();
     try {
@@ -1209,6 +1218,10 @@ describe('a hung command through an adapter is killed at its budget', () => {
       await vi.advanceTimersByTimeAsync(1);
       expect(child.kill).toHaveBeenCalledWith('SIGTERM');
       await expectation;
+      expect(spawnMock).toHaveBeenCalledTimes(2);
+      const spawned = spawnMock.mock.calls.map((call) => call[1] as readonly string[]);
+      expect(spawned[0]).toContain('config');
+      expect(spawned[1]).toContain('rev-parse');
     } finally {
       vi.useRealTimers();
       vi.doUnmock('node:child_process');
