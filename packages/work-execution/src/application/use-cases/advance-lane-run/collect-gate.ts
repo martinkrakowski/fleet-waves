@@ -36,6 +36,7 @@ import { stoppedAttemptAdvancedHead } from './facts.js';
 import { startReviewsInFlight } from './review-fix.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import { worktreeRecoveryPatchInputsValid } from './prepare-dispatch.js';
+import { keepPublishedHead, PUBLISHED_HEAD_KEPT_DETAIL } from './published-head.js';
 import { takeEditsOut } from './take-edits-out.js';
 import { editOnlyUnknownDetail } from '../CommitEditOnlyAttemptUseCase.use-case.js';
 
@@ -218,6 +219,7 @@ export async function runCollectBody(ctx: AdvanceStepContext,
   // A stopped attempt is collected only for a new commit on a clean worktree, where this step has
   // nothing to commit; `collectStoppedAttempt` reads both again.
   const stopped = latest.state === 'cancelled';
+  let collectedDetail: string | null = null;
   if (!stopped) {
     const committed = await commitEditOnlyAttempt.commitEditOnlyAttempt({
       attemptId: latest.id,
@@ -270,6 +272,21 @@ export async function runCollectBody(ctx: AdvanceStepContext,
       }
       return { outcome: 'acted', step: decision.step, key, result: 'ambiguous', reasonCode: 'edit-only-unknown' };
     }
+    // A head without the published one can never be pushed: it is known here, before the gate and the reviews.
+    // A stopped attempt's head is a strict descendant of the head it started from, so it needs no check.
+    const published = await keepPublishedHead(ctx, record, gathered, latest, request);
+    if (published.kind === 'refused' || published.kind === 'unknown') {
+      await recordRefusedAttemptUsage(ctx, latest);
+      const [result, reasonCode] = published.kind === 'refused'
+        ? (['refused', 'collect-refused'] as const)
+        : (['ambiguous', 'edit-only-unknown'] as const);
+      const resultRefusal = await appendRunResult(ctx, request, key, result, reasonCode, published.detail);
+      if (resultRefusal !== null) {
+        return refusedResult(resultRefusal);
+      }
+      return { outcome: 'acted', step: decision.step, key, result, reasonCode };
+    }
+    collectedDetail = published.kind === 'rebuilt' ? PUBLISHED_HEAD_KEPT_DETAIL : null;
   }
   const collectRequest: CollectAttemptArtifactsRequest = {
     attemptId: latest.id,
@@ -291,7 +308,7 @@ export async function runCollectBody(ctx: AdvanceStepContext,
       }
       return performPark(ctx, record, 'diff-too-large', null, gathered.facts.state, request);
     }
-    const resultRefusal = await appendRunResult(ctx, request, key, 'completed', 'collected');
+    const resultRefusal = await appendRunResult(ctx, request, key, 'completed', 'collected', collectedDetail);
     if (resultRefusal !== null) {
       return refusedResult(resultRefusal);
     }

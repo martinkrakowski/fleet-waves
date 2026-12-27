@@ -618,7 +618,8 @@ describe('formBatch — walk budget', () => {
     if (result.kind !== 'form') throw new Error('unreachable');
     expect(result.members.map((member) => member.prNumber)).toEqual([1]);
     expect(many).toHaveLength(100_000);
-  });
+    // The size is what is tested; it took 3.1 s on a slow runner.
+  }, 20_000);
 
   it('refuses 100_000 candidates sharing one 100_000-element changedPaths array', () => {
     const sharedPaths = new Array<string>(100_000).fill('src/app.ts');

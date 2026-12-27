@@ -35,6 +35,7 @@ import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJ
 import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
+import { parsePullRequestView } from '../../../infrastructure/adapters/ForgeReadAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import { ResumeLaneRunUseCase } from '../ResumeLaneRunUseCase.use-case.js';
@@ -260,23 +261,52 @@ interface HarnessOptions {
   readonly wireForgeRead?: boolean;
 }
 
-function openPullRequestAtHead(number: number): ReadPullRequestResult {
+type FoundPullRequest = Extract<ReadPullRequestResult, { outcome: 'found' }>['pullRequest'];
+
+/** A found open pull request at the collected head on `main`; an override changes the one field a case is about. */
+function pullRequestAtHead(overrides: Partial<FoundPullRequest> = {}): ReadPullRequestResult {
   return {
     outcome: 'found',
     pullRequest: {
-      number,
+      number: 7,
       state: 'open',
       mergeState: 'clean',
       headSha: COMMIT,
       headRef: 'wt-example-1',
       isCrossRepository: false,
-      headRepositoryOwner: 'example-owner',      baseRef: 'main',
+      headRepositoryOwner: 'example-owner',
+      baseRef: 'main',
       mergedAtIso: null,
       closedAtIso: null,
       mergeCommitSha: null,
+      ...overrides,
     },
   };
 }
+
+function openPullRequestAtHead(number: number): ReadPullRequestResult {
+  return pullRequestAtHead({ number });
+}
+
+/** One `gh pr view` answer for the open pull request at the head; an `undefined` override leaves the field out. */
+function pullRequestView(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({
+    number: 7,
+    state: 'OPEN',
+    headRefOid: COMMIT,
+    headRefName: 'wt-example-1',
+    baseRefName: 'main',
+    mergedAt: null,
+    closedAt: null,
+    mergeCommit: null,
+    mergeStateStatus: 'CLEAN',
+    isCrossRepository: false,
+    headRepositoryOwner: { login: 'example-owner' },
+    ...overrides,
+  });
+}
+
+const BRANCH_REF = { kind: 'branch', branchName: 'wt-example-1' } as const;
 
 async function makeHarness(
   record: LaneRunRecord,
@@ -813,6 +843,164 @@ describe('AdvanceLaneRunUseCase open-pr act (K6-6)', () => {
     });
   });
 
+  it('reconciles a merged pull request at the head and the run then ends merged', async () => {
+    const harness = await openingPrHarness();
+    await appendIntent(harness, openPrKey(), 'forge-01JB00000000000000000000', NOW);
+    harness.setForgeReadAnswer(pullRequestAtHead({
+      state: 'merged',
+      mergedAtIso: LATER,
+      mergeCommitSha: 'd'.repeat(40),
+    }));
+    const reconciled = await advance(harness);
+    expect(reconciled).toEqual({
+      outcome: 'acted',
+      step: 'open-pr',
+      key: openPrKey(),
+      result: 'reconciled',
+      reasonCode: 'pr-opened',
+    });
+    // The reconcile only reads the forge: it reads the run's pull request and
+    // never sends the action again.
+    expect(harness.forgeReadRequests[harness.forgeReadRequests.length - 1]?.ref).toEqual({
+      kind: 'branch',
+      branchName: 'wt-example-1',
+    });
+    expect(harness.forgeRequests).toHaveLength(0);
+    const results = (await harness.runJournal.listForRun(RUN_ID)).filter(
+      (entry) => entry.kind === 'result' && entry.key === openPrKey(),
+    );
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ outcome: 'reconciled', reasonCode: 'pr-opened' });
+    const record = await harness.runRepo.get(RUN_ID);
+    expect(record?.prNumber).toBe(7);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'watching-ci' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'merged' });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries.some((entry) => entry.kind === 'conduct' && entry.state === 'merged')).toBe(true);
+  });
+
+  it('refuses a reconcile against a pull request on another base', async () => {
+    const cases = [
+      { name: 'an open one', pullRequest: pullRequestAtHead({ baseRef: 'chain/other' }) },
+      {
+        name: 'a merged one',
+        pullRequest: pullRequestAtHead({
+          state: 'merged',
+          baseRef: 'chain/other',
+          mergedAtIso: LATER,
+          mergeCommitSha: 'd'.repeat(40),
+        }),
+      },
+    ];
+    for (const { name, pullRequest } of cases) {
+      const harness = await openingPrHarness();
+      await appendIntent(harness, openPrKey(), null, NOW);
+      harness.setForgeReadAnswer(pullRequest);
+      expect(await advance(harness), name).toEqual({
+        outcome: 'acted',
+        step: 'open-pr',
+        key: openPrKey(),
+        result: 'refused',
+        reasonCode: 'forge-refused',
+      });
+      const record = await harness.runRepo.get(RUN_ID);
+      expect(record?.prNumber, name).toBeNull();
+      expect(harness.forgeRequests, name).toHaveLength(0);
+      const results = (await harness.runJournal.listForRun(RUN_ID)).filter(
+        (entry) => entry.kind === 'result' && entry.key === openPrKey(),
+      );
+      expect(results, name).toHaveLength(1);
+      expect(results[0], name).toMatchObject({ outcome: 'refused', reasonCode: 'forge-refused' });
+    }
+  });
+
+  it('compares the base of the pull request with the base branch the run records', async () => {
+    const chainRun = runRecord({ baseBranch: 'chain/example' });
+    const own = await openingPrHarness({}, chainRun);
+    await appendIntent(own, openPrKey(), null, NOW);
+    own.setForgeReadAnswer(pullRequestAtHead({ baseRef: 'chain/example' }));
+    expect(await advance(own)).toMatchObject({ result: 'reconciled', reasonCode: 'pr-opened' });
+    expect((await own.runRepo.get(RUN_ID))?.prNumber).toBe(7);
+
+    const other = await openingPrHarness({}, chainRun);
+    await appendIntent(other, openPrKey(), null, NOW);
+    other.setForgeReadAnswer(pullRequestAtHead({ baseRef: 'main' }));
+    expect(await advance(other)).toMatchObject({ result: 'refused', reasonCode: 'forge-refused' });
+    expect((await other.runRepo.get(RUN_ID))?.prNumber).toBeNull();
+  });
+
+  it('reads a stored run without a base branch as a run on main', async () => {
+    expect(Object.hasOwn(runRecord(), 'baseBranch')).toBe(false);
+    for (const [baseRef, result, prNumber] of [['main', 'reconciled', 7], ['chain/example', 'refused', null]] as const) {
+      const harness = await openingPrHarness();
+      await appendIntent(harness, openPrKey(), null, NOW);
+      harness.setForgeReadAnswer(pullRequestAtHead({ baseRef }));
+      expect(await advance(harness), baseRef).toMatchObject({ result });
+      expect((await harness.runRepo.get(RUN_ID))?.prNumber, baseRef).toBe(prNumber);
+    }
+  });
+
+  it.each([
+    ['text that does not parse', '{"number":7,'],
+    ['a null answer', 'null'],
+    ['a missing base', pullRequestView({ baseRefName: undefined })],
+    ['a null base', pullRequestView({ baseRefName: null })],
+    ['an empty base', pullRequestView({ baseRefName: '' })],
+    ['a base of a wrong type', pullRequestView({ baseRefName: 7 })],
+    ['a missing head', pullRequestView({ headRefOid: undefined })],
+    ['a null head', pullRequestView({ headRefOid: null })],
+    ['a head of a wrong type', pullRequestView({ headRefOid: 7 })],
+    ['a missing state', pullRequestView({ state: undefined })],
+  ])('a forge answer with %s is unavailable and leaves the reconcile ambiguous', async (_name, stdout) => {
+    // The same answer without the defect is adopted, so only the defect decides.
+    expect(parsePullRequestView(pullRequestView(), BRANCH_REF)).toEqual(pullRequestAtHead());
+    const read = parsePullRequestView(stdout, BRANCH_REF);
+    expect(read.outcome).toBe('unavailable');
+    const harness = await openingPrHarness();
+    await appendIntent(harness, openPrKey(), null, NOW);
+    harness.setForgeReadAnswer(read);
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'open-pr',
+      key: openPrKey(),
+      result: 'ambiguous',
+      reasonCode: 'forge-ambiguous',
+    });
+    expect((await harness.runRepo.get(RUN_ID))?.prNumber).toBeNull();
+    expect(harness.forgeRequests).toHaveLength(0);
+  });
+
+  it('refuses a merged pull request at another head and a closed one', async () => {
+    const moved = await openingPrHarness();
+    await appendIntent(moved, openPrKey(), null, NOW);
+    moved.setForgeReadAnswer(pullRequestAtHead({
+      state: 'merged',
+      headSha: MOVED_COMMIT,
+      mergedAtIso: LATER,
+      mergeCommitSha: 'd'.repeat(40),
+    }));
+    expect(await advance(moved)).toEqual({
+      outcome: 'acted',
+      step: 'open-pr',
+      key: openPrKey(),
+      result: 'refused',
+      reasonCode: 'forge-refused',
+    });
+    expect((await moved.runRepo.get(RUN_ID))?.prNumber).toBeNull();
+    const closed = await openingPrHarness();
+    await appendIntent(closed, openPrKey(), null, NOW);
+    closed.setForgeReadAnswer(pullRequestAtHead({ state: 'closed', closedAtIso: LATER }));
+    expect(await advance(closed)).toEqual({
+      outcome: 'acted',
+      step: 'open-pr',
+      key: openPrKey(),
+      result: 'refused',
+      reasonCode: 'forge-refused',
+    });
+    expect((await closed.runRepo.get(RUN_ID))?.prNumber).toBeNull();
+    expect(closed.forgeRequests).toHaveLength(0);
+  });
+
   it('test 6: a forge refusal with no ambiguity journals forge-refused', async () => {
     const harness = await openingPrHarness();
     harness.setForgeAnswer({ outcome: 'refused', reason: 'head moved' });
@@ -937,12 +1125,19 @@ describe('AdvanceLaneRunUseCase push act (K6-6)', () => {
     });
     expect(harness.forgeRequests[0]!.title).toBeUndefined();
     expect(harness.forgeRequests[0]!.body).toBeUndefined();
-    // CB-D2: a push act carries no base branch and its result detail stays null.
-    expect(harness.forgeRequests[0]!.baseBranch).toBeUndefined();
+    // The push names the base its pull request must be on (`main` for a record without one); its result detail stays null.
+    expect(harness.forgeRequests[0]!.baseBranch).toBe('main');
     const record = await harness.runRepo.get(RUN_ID);
     expect(record?.prNumber).toBeNull();
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(entries.some((entry) => entry.kind === 'result' && entry.key === pushKey() && entry.outcome === 'completed' && entry.reasonCode === 'pushed' && entry.detail === null)).toBe(true);
+  });
+
+  it('a push of a run on a chain branch names that branch on the forge request', async () => {
+    const harness = await pushingHarness({}, runRecord({ baseBranch: 'chain/example' }));
+    harness.setForgeReadAnswer(pullRequestAtHead({ headSha: MOVED_COMMIT, baseRef: 'chain/example' }));
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'push', result: 'completed' });
+    expect(harness.forgeRequests).toMatchObject([{ kind: 'push-to-pr', baseBranch: 'chain/example' }]);
   });
 
   it('test 10: an ambiguous push outcome leaves the intent pending and a reconcile at the head pushes once', async () => {
@@ -983,6 +1178,19 @@ describe('AdvanceLaneRunUseCase push act (K6-6)', () => {
       result: 'reconciled',
       reasonCode: 'observed-done',
     });
+    expect(harness.forgeRequests).toHaveLength(1);
+  });
+
+  it('a push that landed before its pull request changed base is recorded as neither refused nor missing, and parks', async () => {
+    const harness = await pushingHarness();
+    harness.setForgeReadAnswer(pullRequestAtHead({ headSha: MOVED_COMMIT }));
+    harness.setForgeAnswer({ outcome: 'refused', reason: FORGE_REASON, forgeAmbiguous: true });
+    expect(await advance(harness)).toMatchObject({ step: 'push', result: 'ambiguous' });
+    harness.setForgeReadAnswer(pullRequestAtHead({ baseRef: 'chain/example' }));
+    expect(await advance(harness)).toMatchObject({ step: 'push', result: 'uncertain', reasonCode: 'unobservable' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous', qualifier: 'push' });
+    const results = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'result' && entry.key === pushKey());
+    expect(results.map((entry) => entry.outcome)).toEqual(['uncertain']);
     expect(harness.forgeRequests).toHaveLength(1);
   });
 

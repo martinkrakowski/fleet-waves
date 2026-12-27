@@ -571,6 +571,7 @@ export function recommendationDiff(
 }
 
 export type RecommendationView =
+  | { readonly kind: "none" }
   | { readonly kind: "unavailable"; readonly reason: string }
   | { readonly kind: "no-catalogue"; readonly reasons: readonly string[]; readonly skipped: readonly string[] }
   | {
@@ -591,7 +592,7 @@ export function recommendationView(
     return { kind: "unavailable", reason: recommendError };
   }
   if (recommendation === null) {
-    return { kind: "unavailable", reason: "No recommendation has been requested." };
+    return { kind: "none" };
   }
   if (recommendation.outcome === "no-valid-catalogue") {
     return { kind: "no-catalogue", reasons: recommendation.reasons, skipped: recommendation.skipped };

@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   BASE_BRANCH_INVALID_MESSAGE,
   DEFAULT_BASE_BRANCH,
+  matchLaneRunBaseBranch,
   parseBaseBranch,
   resolveLaneRunBaseBranch,
   resolveWorkOrderBaseBranch,
@@ -91,6 +92,28 @@ describe('resolveWorkOrderBaseBranch and resolveLaneRunBaseBranch', () => {
     expect(resolveWorkOrderBaseBranch(workOrderRecord({ baseBranch: 'chain/example' }))).toBe(
       'chain/example',
     );
+  });
+});
+
+describe('matchLaneRunBaseBranch', () => {
+  it('matches only the exact base branch of the run', () => {
+    expect(matchLaneRunBaseBranch({ baseBranch: 'chain/example' }, 'chain/example')).toBe('run-base');
+    for (const other of ['main', 'chain/example-2', 'Chain/example', ' chain/example', 'refs/heads/chain/example']) {
+      expect(matchLaneRunBaseBranch({ baseBranch: 'chain/example' }, other), other).toBe('other-base');
+    }
+  });
+
+  it('compares with main for a stored run without a readable base branch', () => {
+    for (const record of [{}, { baseBranch: undefined }, { baseBranch: null }, { baseBranch: 'staging' }]) {
+      expect(matchLaneRunBaseBranch(record, 'main')).toBe('run-base');
+      expect(matchLaneRunBaseBranch(record, 'staging')).toBe('other-base');
+    }
+  });
+
+  it('reads a base that is absent, null, empty or not text as unreadable', () => {
+    for (const baseRef of [undefined, null, '', 7, true, ['main'], { name: 'main' }]) {
+      expect(matchLaneRunBaseBranch({}, baseRef)).toBe('unreadable');
+    }
   });
 });
 

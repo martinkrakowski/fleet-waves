@@ -1101,4 +1101,83 @@ describe('ReconcileOrchestratorRequestUseCase', () => {
       requestId: ID,
     });
   });
+
+  const RESULT = {
+    requestId: ID, orchestratorId: ORCH, expectedRevision: 2, fence: 1,
+    outcome: 'completed', reasonCode: null, reasonKind: null, linkedId: 'attempt-example-2',
+  };
+
+  it('a claim under an orchestrator id holding a control character is refused and the request stays queued', async () => {
+    const orchestratorId = 'orch\n1';
+    env.sessions.set({ ...env.sessions.sessions.get(ORCH)!, orchestratorId });
+    await env.requestRepo.save(requestRecord('prepare-fix'), 0);
+
+    const result = await env.useCase.execute('claim', { requestId: ID, orchestratorId, expectedRevision: 1 });
+    expect(result).toEqual({ outcome: 'refused', code: 'invalid-request', requestId: ID });
+    expect(await env.requestRepo.get(ID)).toMatchObject({ outcome: 'found', request: { state: 'queued' } });
+  });
+
+  it('a link id holding a control character is refused before any journal append and a clean one then completes', async () => {
+    await env.requestRepo.save(requestRecord('prepare-fix'), 0);
+    await env.useCase.execute('claim', { requestId: ID, orchestratorId: ORCH, expectedRevision: 1 });
+    await env.useCase.execute('record-intent', { requestId: ID, orchestratorId: ORCH, expectedRevision: 2, fence: 1 });
+
+    const result = await env.useCase.execute('record-result', { ...RESULT, linkedId: 'a\nb' });
+    expect(result).toEqual({ outcome: 'refused', code: 'invalid-request', requestId: ID });
+    expect(env.journal.appends).toBe(1);
+
+    expect(await env.useCase.execute('record-result', RESULT)).toEqual({ outcome: 'result-recorded', requestId: ID });
+  });
+
+  it('a request claimed earlier under such an orchestrator id is finished by its holder', async () => {
+    const orchestratorId = 'orch\n1';
+    const queued = requestRecord('prepare-fix');
+    const claimed = {
+      ...queued,
+      revision: 2,
+      state: 'claimed' as const,
+      fence: 1,
+      claim: { orchestratorId, fence: 1, leaseUntilIso: '2026-10-27T10:02:00.000Z' },
+    };
+    await env.requestRepo.save(queued, 0);
+    expect(await env.requestRepo.save(claimed, 1)).toMatchObject({ outcome: 'saved' });
+
+    const intent = { requestId: ID, orchestratorId, expectedRevision: 2, fence: 1 };
+    expect(await env.useCase.execute('record-intent', intent)).toEqual({ outcome: 'intent-recorded', requestId: ID });
+    expect(await env.useCase.execute('record-result', { ...RESULT, orchestratorId })).toEqual({
+      outcome: 'result-recorded',
+      requestId: ID,
+    });
+    expect(await env.requestRepo.get(ID)).toMatchObject({ outcome: 'found', request: { state: 'dispatched' } });
+  });
+
+  it('a link id the journal already holds is still applied by a retry and by claim recovery', async () => {
+    const linkedId = 'a\nb';
+    for (const recover of [
+      { action: 'record-result', body: { ...RESULT, linkedId }, answer: { outcome: 'unchanged', requestId: ID } },
+      {
+        action: 'claim',
+        body: { requestId: ID, orchestratorId: ORCH, expectedRevision: 2 },
+        answer: { outcome: 'already-dispatched', requestId: ID },
+      },
+    ]) {
+      const own = await fresh();
+      try {
+        await own.requestRepo.save(requestRecord('prepare-fix'), 0);
+        await own.useCase.execute('claim', { requestId: ID, orchestratorId: ORCH, expectedRevision: 1 });
+        await own.useCase.execute('record-intent', { requestId: ID, orchestratorId: ORCH, expectedRevision: 2, fence: 1 });
+        await new OrchestratorRequestJournalAdapter(own.journal).appendResult(`request/${ID}`, {
+          entryId: ID2, recordedAtIso: NOW_ISO, outcome: 'completed', reasonCode: null, reasonKind: null, linkedId,
+        });
+
+        expect(await own.useCase.execute(recover.action, recover.body)).toEqual(recover.answer);
+        expect(await own.requestRepo.get(ID)).toMatchObject({
+          outcome: 'found',
+          request: { state: 'dispatched', linked: { attemptId: linkedId } },
+        });
+      } finally {
+        await fs.rm(own.tempDir, { recursive: true, force: true });
+      }
+    }
+  });
 });

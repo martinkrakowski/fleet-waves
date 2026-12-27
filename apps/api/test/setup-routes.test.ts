@@ -147,6 +147,7 @@ describe("API /setup routes", () => {
 
   afterEach(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    vi.unstubAllEnvs();
     rmSync(tempDir, { recursive: true, force: true });
     delete process.env.FLEET_INSTALLATION_FILE;
   });
@@ -444,14 +445,30 @@ describe("API /setup routes", () => {
     });
 
     it("detects the platform and platform tools with an empty list", async () => {
+      // Small programs in place of the installed ones: a real one, such as a
+      // yarn that looks for its release, can take longer than the time limit.
+      const bin = join(tempDir, "bin");
+      mkdirSync(bin);
+      for (const name of ["node", "yarn", "git", "gh", "curl", "ssh"]) {
+        writeFileSync(join(bin, name), `#!/bin/sh\necho "${name} 1.2.3"\n`, { mode: 0o755 });
+      }
+      writeFileSync(join(bin, "sh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      writeFileSync(join(bin, "uname"), "#!/bin/sh\necho TestOS\n", { mode: 0o755 });
+      writeFileSync(join(bin, "pwd"), "#!/bin/sh\npwd\n", { mode: 0o755 });
+      vi.stubEnv("PATH", bin);
       const result = (await post("/setup/detect", { enabledTools: [] })) as unknown as {
         status: number;
         body: { platform: string; cwd: string; platformTools: unknown[] };
       };
       expect(result.status).toBe(200);
-      expect(typeof result.body.platform).toBe("string");
-      expect(typeof result.body.cwd).toBe("string");
-      expect(result.body.platformTools).toHaveLength(8);
+      expect(result.body.platform).toBe("TestOS");
+      expect(result.body.cwd).toBe(process.cwd());
+      expect(result.body.platformTools).toEqual([
+        ...["node", "yarn", "git", "gh"].map((name) => ({ name, present: true, version: `${name} 1.2.3` })),
+        { name: "sh", present: true },
+        { name: "nc", present: false },
+        ...["curl", "ssh"].map((name) => ({ name, present: true, version: `${name} 1.2.3` })),
+      ]);
     });
   });
 

@@ -732,6 +732,8 @@ describe('CLI installation wiring', () => {
       });
       await rendered;
       (props as unknown as { onAction: (action: string) => void }).onAction('prev');
+      await vi.waitFor(() => expect((props as unknown as { title: string }).title).toBe('To-do'));
+      (props as unknown as { onAction: (action: string) => void }).onAction('prev');
       await vi.waitFor(() => expect(requests).toHaveLength(1));
       finish();
       expect(await run).toBe(0);

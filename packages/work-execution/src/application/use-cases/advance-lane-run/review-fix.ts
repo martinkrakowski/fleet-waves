@@ -514,15 +514,25 @@ interface ReReviewScope {
   readonly fixFiles: readonly string[];
 }
 
+/** An unscoped review after a fix round, with the fix-diff files the conductor read from git. */
+interface FullReview {
+  readonly kind: 'full';
+  readonly fixFiles: readonly string[];
+}
+
 /**
  * The closed answer of the re-review scope decision. `none`: round 0, or a
  * first review with no failed code-review before it (the pre-existing path,
- * out-of-path disposition included). `scoped`: the re-review. `strict`: any
+ * out-of-path disposition included). `full`: an earlier receipt
+ * failed but no finding is open, so there is nothing to re-check and the
+ * review is asked for unscoped; its findings are waived by
+ * `unscopedDispositionOf`. `scoped`: the re-review, never without a prior finding. `strict`: any
  * error, unknown or unreadable fact; the receipt's own verdict stands and no
  * disposition runs. The reason is a fixed kebab token, journalled as the detail.
  */
 type ReReviewDecision =
   | { readonly kind: 'none' }
+  | FullReview
   | ReReviewScope
   | { readonly kind: 'strict'; readonly reason: 'prior-findings-over-cap' | 'fix-files-unreadable' | 'prior-receipt-unreadable' | 're-review-context-error' };
 
@@ -535,6 +545,7 @@ type EarlierReceipt = {
   readonly receiptId: string;
   readonly verdict: string;
   readonly findings: readonly ReviewRequestFinding[];
+  readonly superseded?: true;
 };
 type EarlierReceiptAt = { readonly segment: AttemptRecord; readonly receipt: EarlierReceipt };
 
@@ -693,7 +704,8 @@ async function reReviewContextOf(
     if (!receipts.some((entry) => entry.receipt.verdict === 'failed')) {
       return { kind: 'none' };
     }
-    const priorFindings = await openFindingsOf(ctx, gathered, receipts);
+    // A superseded receipt raises and resolves nothing here, as it does not count at acceptance.
+    const priorFindings = await openFindingsOf(ctx, gathered, receipts.filter((entry) => entry.receipt.superseded !== true));
     // Never truncate: more open findings than the cap means no scoping at all.
     if (priorFindings.length > MAX_RE_REVIEW_PRIOR_FINDINGS) {
       return STRICT('prior-findings-over-cap');
@@ -714,10 +726,42 @@ async function reReviewContextOf(
     if (fixFiles === null) {
       return STRICT('fix-files-unreadable');
     }
+    if (priorFindings.length === 0) {
+      return { kind: 'full', fixFiles };
+    }
     return { kind: 'scoped', context: { fixBaseSha: baseHead, priorFindings }, fixFiles };
   } catch {
     return STRICT('re-review-context-error');
   }
+}
+
+/**
+ * The disposition of a failed receipt whose review was asked for without a scope. After a fix round (`full`)
+ * the out-of-path disposition runs only when a re-review of the fix would block on none of the findings either:
+ * a blocker, or a finding in a file the fix touched, stays a failure.
+ */
+async function unscopedDispositionOf(
+  ctx: AdvanceStepContext,
+  gathered: GatheredLaneRunFacts,
+  latest: AttemptRecord,
+  head: string,
+  receipt: { readonly findings: readonly ReviewRequestFinding[] },
+  mapped: MappedReceipt,
+  scope: Extract<ReReviewDecision, { kind: 'none' | 'full' }>,
+): Promise<MappedReceipt> {
+  if (scope.kind === 'full') {
+    const { blocking } = partitionReReview({
+      findings: receipt.findings,
+      prior: [],
+      fixFiles: scope.fixFiles,
+      worktreePath: latest.worktreePath,
+      trackedPaths: await trackedPathsOf(ctx, latest, head),
+    });
+    if (blocking.length > 0) {
+      return mapped;
+    }
+  }
+  return reviewScopeDispositionOf(ctx, gathered, latest, head, receipt, mapped);
 }
 
 /** One follow-up recording through the port; false on any refusal or throw. */
@@ -1134,7 +1178,7 @@ export async function performReview(
       ? await reReviewContextOf(ctx, record.runId, gathered, latest, head, decision.round)
       : { kind: 'none' };
   // Under `strict` the receipt's own verdict stands: no out-of-path disposition may
-  // turn a failure into a pass. The out-of-path disposition runs only under `none`.
+  // turn a failure into a pass. The out-of-path disposition runs only under `none` and `full`.
   const strictReason = scopeDecision.kind === 'strict' ? scopeDecision.reason : null;
   const reReview: ReReviewScope | undefined = scopeDecision.kind === 'scoped' ? scopeDecision : undefined;
   const reviewRequest: ReviewRequest = {
@@ -1207,8 +1251,9 @@ export async function performReview(
     reReview !== undefined &&
     (mapped.reasonCode === 'review-failed' || mapped.reasonCode === 'review-passed')
       ? await reReviewDispositionOf(ctx, latest, head, outcome.receipt, mapped, reReview)
-      : outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed' && scopeDecision.kind === 'none'
-        ? await reviewScopeDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped)
+      : outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed' &&
+          (scopeDecision.kind === 'none' || scopeDecision.kind === 'full')
+        ? await unscopedDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped, scopeDecision)
         : mapped;
   // An unscoped (strict) verdict because the prior findings exceeded the cap says so.
   const detail =
@@ -1527,7 +1572,7 @@ async function startReviewInFlight(
   }
   try {
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
-    const seat = reviewSeatOf(ctx, record, kind, entries, gathered.attemptRecords, null, gathered.turnedOffReviewSeats);
+    const seat = reviewSeatOf(ctx, record, kind, entries, gathered.attemptRecords, head12, gathered.turnedOffReviewSeats);
     if (!seat.ok) {
       return null;
     }
@@ -1659,8 +1704,11 @@ async function reconciledDispositionOf(
   if (scope.kind === 'scoped') {
     return failed || passed ? reReviewDispositionOf(ctx, latest, head, receipt, mapped, scope) : mapped;
   }
-  if (scope.kind === 'none') {
-    return detached && failed ? reviewScopeDispositionOf(ctx, gathered, latest, head, receipt, mapped) : mapped;
+  if (scope.kind === 'none' || scope.kind === 'full') {
+    // After a fix round an inline review gets its disposition here too, as a scoped re-review does.
+    return failed && (detached || scope.kind === 'full')
+      ? unscopedDispositionOf(ctx, gathered, latest, head, receipt, mapped, scope)
+      : mapped;
   }
   const passStands = detached && scope.reason === 'prior-findings-over-cap';
   if (passed && !passStands) {

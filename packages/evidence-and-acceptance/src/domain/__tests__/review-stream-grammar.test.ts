@@ -22,6 +22,9 @@ const textEvent = (text: string, extra: Record<string, unknown> = {}): string =>
 const toolEvent = (extra: Record<string, unknown> = {}): string =>
   JSON.stringify({ type: 'tool', tool: 'grep', ...extra });
 
+/** The same tool event many times, written out once. */
+const toolEvents = (count: number): string[] => new Array<string>(count).fill(toolEvent());
+
 /** One well-formed single-step stream carrying the given text. */
 const oneStep = (text = 'hello'): string =>
   [stepStart(), toolEvent(), textEvent(text), stepFinish()].join('\n');
@@ -63,7 +66,7 @@ describe('parseReviewStreamGrammar', () => {
     const atCap = [
       blankLines,
       stepStart(),
-      ...Array.from({ length: MAX_REVIEW_STREAM_EVENTS - 2 }, () => toolEvent()),
+      ...toolEvents(MAX_REVIEW_STREAM_EVENTS - 2),
       stepFinish(),
       blankLines,
     ].join('\n');
@@ -72,21 +75,22 @@ describe('parseReviewStreamGrammar', () => {
     // One valid tool event over the cap: only the count can refuse it.
     const over = [
       stepStart(),
-      ...Array.from({ length: MAX_REVIEW_STREAM_EVENTS - 1 }, () => toolEvent()),
+      ...toolEvents(MAX_REVIEW_STREAM_EVENTS - 1),
       stepFinish(),
     ].join('\n');
-    expect(over.split('\n')).toHaveLength(MAX_REVIEW_STREAM_EVENTS + 1);
+    expect(over.split('\n').length).toBe(MAX_REVIEW_STREAM_EVENTS + 1);
     expect(parseReviewStreamGrammar(over)).toEqual(refused);
-  });
+    // The number of events is what is tested; it took 2.7 s on a slow runner.
+  }, 20_000);
 
   it('refuses on the event cap without parsing an invalid 50,001st line', () => {
     const sentinel = '{not json RVG2-over-cap-sentinel';
     const stream = [
       stepStart(),
-      ...Array.from({ length: MAX_REVIEW_STREAM_EVENTS - 1 }, () => toolEvent()),
+      ...toolEvents(MAX_REVIEW_STREAM_EVENTS - 1),
       sentinel,
     ].join('\n');
-    expect(stream.split('\n')).toHaveLength(MAX_REVIEW_STREAM_EVENTS + 1);
+    expect(stream.split('\n').length).toBe(MAX_REVIEW_STREAM_EVENTS + 1);
     const parse = vi.spyOn(JSON, 'parse');
     try {
       expect(parseReviewStreamGrammar(stream)).toEqual(refused);
@@ -95,7 +99,8 @@ describe('parseReviewStreamGrammar', () => {
     } finally {
       parse.mockRestore();
     }
-  });
+    // The number of events is what is tested; it took 1.9 s on a slow runner.
+  }, 20_000);
 
   it('returns a frozen refusal that a caller cannot mutate', () => {
     const first = parseReviewStreamGrammar('') as Record<string, unknown>;

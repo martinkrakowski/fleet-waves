@@ -8,6 +8,8 @@ import {
   createRetrySchedule,
   formatLastKnownAge,
   nextBackoffMs,
+  offlineNotice,
+  rememberLive,
   resolveLastKnown,
 } from "./offline-state";
 import { NOT_CONFIGURED_REASON } from "./use-auto-refresh";
@@ -66,7 +68,13 @@ describe("last known snapshot selection", () => {
       fallbackReason: NOT_CONFIGURED_REASON,
     };
 
+    expect(rememberLive(incoming, LIVE)).toBe(LIVE);
     expect(resolveLastKnown(incoming, LIVE)).toEqual({
+      shown: incoming,
+      stale: false,
+      reason: null,
+    });
+    expect(resolveLastKnown(incoming, rememberLive(incoming, LIVE))).toEqual({
       shown: incoming,
       stale: false,
       reason: null,
@@ -74,7 +82,13 @@ describe("last known snapshot selection", () => {
   });
 
   it("never presents sample data as last known", () => {
+    expect(rememberLive(FALLBACK, null)).toBeNull();
     expect(resolveLastKnown(FALLBACK, null)).toEqual({
+      shown: FALLBACK,
+      stale: false,
+      reason: null,
+    });
+    expect(resolveLastKnown(FALLBACK, rememberLive(FALLBACK, null))).toEqual({
       shown: FALLBACK,
       stale: false,
       reason: null,
@@ -92,6 +106,42 @@ describe("last known snapshot selection", () => {
       stale: true,
       reason: FALLBACK.fallbackReason,
     });
+  });
+
+  it("keeps the last live value when a read falls back", () => {
+    const remembered = rememberLive(LIVE, null);
+    expect(remembered).toBe(LIVE);
+    expect(rememberLive(FALLBACK, remembered)).toBe(LIVE);
+
+    const resolved = resolveLastKnown(
+      FALLBACK,
+      rememberLive(FALLBACK, remembered),
+    );
+    expect(resolved).toEqual({
+      shown: LIVE,
+      stale: true,
+      reason: FALLBACK.fallbackReason,
+    });
+    expect(
+      offlineNotice(
+        resolved.shown.observedAtIso,
+        Date.parse(FALLBACK.observedAtIso),
+      ),
+    ).toBe("offline, last known 1m ago, retrying");
+    expect(
+      offlineNotice("not-a-time", Date.parse(FALLBACK.observedAtIso)),
+    ).toBe("offline, last known at an unknown time, retrying");
+
+    const recovered: Snapshot = {
+      ...LIVE,
+      observedAtIso: "2026-12-22T12:02:00.000Z",
+    };
+    expect(resolveLastKnown(recovered, remembered)).toEqual({
+      shown: recovered,
+      stale: false,
+      reason: null,
+    });
+    expect(rememberLive(recovered, remembered)).toBe(recovered);
   });
 });
 

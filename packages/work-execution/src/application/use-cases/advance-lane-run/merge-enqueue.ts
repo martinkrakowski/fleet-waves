@@ -15,12 +15,14 @@
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { MergeQueueEnqueueCommand } from '../../ports/out/MergeQueueRepositoryPort.out-port.js';
 import { head12Of, laneRunMergeEnqueueKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import { matchLaneRunBaseBranch } from '../../../domain/base-branch.js';
+import { ciWaitLimitReached } from '../../../domain/lane-run-records.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import { MERGE_DROP_REASONS } from '../../../domain/merge-queue-records.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
-import { appendRunIntent, appendRunResult, intentMintedIdOf, refusedResult } from './step-context.js';
+import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult } from './step-context.js';
 
 type ActDecision = Extract<LaneRunDecision, { kind: 'act' }>;
 type ReconcileDecision = Extract<LaneRunDecision, { kind: 'reconcile' }>;
@@ -194,7 +196,7 @@ async function appendFinal(
   ctx: AdvanceStepContext,
   request: AdvanceLaneRunRequest,
   decision: ActDecision | ReconcileDecision,
-  outcome: 'completed' | 'refused' | 'overtaken',
+  outcome: 'completed' | 'refused' | 'overtaken' | 'ambiguous',
   reasonCode: LaneRunResultReasonCode,
   detail: string | null,
 ): Promise<AdvanceLaneRunResult> {
@@ -250,6 +252,10 @@ function isInputs(value: EnqueueInputs | AdvanceLaneRunResult): value is Enqueue
  * Enqueue the run's head under the minted entry id and report the result: a refusal is a final
  * refused result; a created, duplicate or superseding answer, a throw or an answer of any other
  * shape leaves the intent open (the queue holds the entry, or the reconcile asks again).
+ * Only a pull request read on the run's base branch is enqueued: another base is refused, a
+ * base the read does not name is ambiguous, and without a read the run waits. A `merging` run
+ * whose intent is older than the wait limit parks instead; the intent stays open, so a resumed
+ * run enqueues once the pull request can be read.
  */
 async function enqueueEntry(
   ctx: AdvanceStepContext,
@@ -258,10 +264,24 @@ async function enqueueEntry(
   request: AdvanceLaneRunRequest,
   inputs: EnqueueInputs,
   entryId: string,
+  { pr, state }: GatheredLaneRunFacts['facts'],
 ): Promise<AdvanceLaneRunResult> {
   const enqueueMerge = ctx.deps.enqueueMerge;
   if (enqueueMerge === undefined) {
     return { outcome: 'not-wired', step: decision.step };
+  }
+  if (pr === null) {
+    const intent = (await ctx.deps.runJournal.listForKey(decision.key)).find((entry) => entry.kind === 'intent');
+    return state === 'merging' && ciWaitLimitReached(intent?.recordedAtIso, Date.parse(request.nowIso))
+      ? performPark(ctx, record, 'ambiguous', decision.step, state, request)
+      : WAIT;
+  }
+  const base = matchLaneRunBaseBranch(record, pr.baseRef);
+  if (base === 'unreadable') {
+    return appendFinal(ctx, request, decision, 'ambiguous', 'forge-ambiguous', null);
+  }
+  if (base === 'other-base') {
+    return appendFinal(ctx, request, decision, 'refused', 'merge-enqueue-refused', 'other-base');
   }
   const command: MergeQueueEnqueueCommand = {
     repository: inputs.repository,
@@ -303,8 +323,8 @@ async function enqueueEntry(
 
 /**
  * The `act merge-enqueue` step: one keyed intent whose minted id is the queue entry id, then
- * the enqueue. A spent key (an intent already journalled) is never written again: the
- * reconcile owns it.
+ * the enqueue. An open intent is the reconcile's, so an intent found here is settled: its spent
+ * key is never written again and the run parks.
  */
 export async function performMergeEnqueue(
   ctx: AdvanceStepContext,
@@ -322,7 +342,7 @@ export async function performMergeEnqueue(
   }
   const entries = await ctx.deps.runJournal.listForKey(decision.key);
   if (entries.some((entry) => entry.kind === 'intent')) {
-    return WAIT;
+    return performPark(ctx, record, 'step-refused', decision.step, gathered.facts.state, request);
   }
   const entryId = ctx.deps.newUlid();
   const intentRefusal = await appendRunIntent(ctx, request, decision.key, entryId);
@@ -335,7 +355,7 @@ export async function performMergeEnqueue(
   if (gathered.facts.state === 'merging' && gathered.facts.ci === 'failed' && prHead !== undefined && prHead === inputs.headSha) {
     return appendFinal(ctx, request, decision, 'completed', 'merge-dropped', 'checks');
   }
-  return enqueueEntry(ctx, record, decision, request, inputs, entryId);
+  return enqueueEntry(ctx, record, decision, request, inputs, entryId, gathered.facts);
 }
 
 /**
@@ -502,7 +522,7 @@ export async function reconcileMergeEnqueue(
     if (redChecks) {
       return settleRedChecks(ctx, decision, request, null, inputs.deadlineIso);
     }
-    return enqueueEntry(ctx, record, decision, request, inputs, mintedId);
+    return enqueueEntry(ctx, record, decision, request, inputs, mintedId, gathered.facts);
   }
   const final = finalAnswerOf(tip);
   if (redChecks && (final === null || (final.reasonCode === 'merge-dropped' && final.detail === 'operator-dropped'))) {

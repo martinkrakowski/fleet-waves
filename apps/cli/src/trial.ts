@@ -1,9 +1,22 @@
 /**
- * `fleet-v2 trial`: record alternating arm assignments for work orders.
+ * `fleet-v2 trial`: record alternating arm assignments for work orders and
+ * report what each arm of a recorded trial achieved.
  *
  * Arms are names only; the command changes no seats and routes no work. One
  * record per trial lives at `<stateDir>/trials/<name>.json`, installed by an
  * atomic temporary-file rename under an exclusive `<file>.lock`.
+ *
+ * The report is read-only: it reads the assignments, the attempts and the
+ * runs of the state directory and writes nothing. A figure it cannot measure
+ * is printed as `unknown`, never as a smaller number, and a store it cannot
+ * read is refused whole.
+ *
+ * Every input of the report arrives at a boundary: the command line and the
+ * trial file through the codec below, the stored records through the
+ * work-execution ports. The attempt records are read again through
+ * `readAttemptRecord`, the versioned reader that owns their type, before a
+ * figure is computed; a record that does not read is an unreadable store, and
+ * the whole report is refused.
  *
  * Hostile input is decoded once, at the boundary (`decodeTrialText` for the
  * file and `parseTrialArgs` for the command line), through one `createCodec`
@@ -20,6 +33,15 @@ import { join } from 'node:path';
 import { types } from 'node:util';
 
 import { createCodec, type DecodeRefusalReason, type InferSchema, type RootCodecSchema, type Validated } from '@fleet/shared';
+import {
+  AttemptRepositoryAdapter,
+  LaneRunJournalAdapter,
+  LaneRunRepositoryAdapter,
+  readAttemptRecord,
+  type AttemptRecord,
+  type LaneRunJournalEntryRecord,
+  type LaneRunRecord,
+} from '@fleet/work-execution';
 
 import { CliUsageError } from './commands/payload.js';
 import { FileLockTimeoutError, withFileLock, type FileLockOptions, type FileLockRefusalReason } from './file-store.js';
@@ -34,12 +56,20 @@ const VALUE_FLAGS: ReadonlySet<string> = new Set(['trial', 'arms', 'work-order',
 
 export const TRIAL_HELP = `Usage: fleet-v2 trial assign --trial <name> --arms <a,b[,c]> --work-order <id>
        fleet-v2 trial list --trial <name>
+       fleet-v2 trial report --trial <name>
 
 Record which arm a work order belongs to, alternating: the arm with the fewest
 assignments, ties by the order given. Asking again for the same work order
 returns its recorded arm. The arm list is stored on first use; a later different
 list is refused. Arms are names only: nothing changes seats or routes work.
 The record is <state dir>/trials/<name>.json; a state directory is required.
+
+The report (read-only) prints one row per arm of the recorded trial: the units
+assigned to it, the units whose run record says merged, the merge rate, the fix
+attempts per merged unit, the total measured cost, the cost per merged unit,
+the mean minutes from the first attempt to the merge, and the parks. A figure
+it cannot measure is printed as unknown; a store it cannot read is refused
+whole, with no partial figures. It writes nothing.
 
 An assign waits up to 10 seconds for another one. The lock of a process that is
 gone is taken over. A 'lock-held' refusal names the lock file and the reason. If
@@ -96,6 +126,7 @@ export type TrialRefusalReason =
   | 'inconsistent-record'
   | 'lock-held'
   | 'lock-unavailable'
+  | 'stores-unreadable'
   | 'trials-dir-unsafe'
   | 'trials-dir-unavailable'
   | 'trial-missing'
@@ -153,7 +184,7 @@ function refuse(reason: TrialRefusalReason, path: string | null): TrialRefusal {
   return { ok: false, reason, path };
 }
 
-export type TrialBoundaryKind = 'record' | 'assign' | 'list';
+export type TrialBoundaryKind = 'record' | 'assign' | 'list' | 'report';
 
 function requiredFieldsFor(kind: TrialBoundaryKind): readonly string[] {
   if (kind === 'record') return ['schemaVersion', 'arms', 'assignments'];
@@ -498,14 +529,14 @@ function applyFlag(
 }
 
 interface ParsedArgs {
-  readonly subcommand: 'assign' | 'list';
+  readonly subcommand: 'assign' | 'list' | 'report';
   readonly boundary: TrialBoundary;
 }
 
 /** Decode the command-line boundary through the same schema as the file. */
 function parseTrialArgs(argv: readonly string[]): TrialBoundaryResult<ParsedArgs> {
   const subcommand = argv[0];
-  if (subcommand !== 'assign' && subcommand !== 'list') {
+  if (subcommand !== 'assign' && subcommand !== 'list' && subcommand !== 'report') {
     throw new CliUsageError('trial: usage');
   }
   const candidate: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
@@ -535,7 +566,8 @@ function readAssignInput(boundary: TrialBoundary): TrialBoundaryResult<AssignInp
   return { ok: true, value: { trial, arms, workOrder } };
 }
 
-function readListInput(boundary: TrialBoundary): TrialBoundaryResult<{ readonly trial: string }> {
+/** The name of one trial: the only field the list and the report read. */
+function readNamedTrialInput(boundary: TrialBoundary): TrialBoundaryResult<{ readonly trial: string }> {
   const { trial, schemaVersion, arms, workOrder, assignments } = boundary;
   if (trial === undefined) return refuse('missing-key', 'trial');
   if (schemaVersion !== undefined) return refuse('unknown-key', 'schemaVersion');
@@ -739,6 +771,293 @@ async function assignInTrial(
   });
 }
 
+// ---------------------------------------------------------------------------
+// The report
+// ---------------------------------------------------------------------------
+
+/** The rows one work order contributes: its attempts, its runs and their journal entries. */
+export interface TrialWorkOrderRows {
+  readonly arm: string;
+  readonly attempts: readonly AttemptRecord[];
+  readonly runs: readonly LaneRunRecord[];
+  readonly journalEntries: readonly LaneRunJournalEntryRecord[];
+}
+
+/**
+ * One arm's row of the report. A figure that cannot be measured is the word
+ * `unknown`, never a smaller number: an unmeasured cost, an arm without a
+ * merged unit, a merged unit without an attempt and an attempt time that does
+ * not parse are all unknown.
+ */
+export interface TrialArmSummary {
+  readonly arm: string;
+  readonly units: number;
+  readonly merged: number;
+  readonly mergeRate: number;
+  readonly fixAttemptsPerMergedUnit: number | 'unknown';
+  readonly totalMeasuredCostUsd: number | 'unknown';
+  readonly costPerMergedUnitUsd: number | 'unknown';
+  readonly meanMinutesToMerge: number | 'unknown';
+  readonly parks: number;
+}
+
+/** The word a figure the report cannot measure carries. */
+const UNKNOWN = 'unknown';
+
+/** A number rounded to the digits it is printed with, so no float noise is shown. */
+function roundTo(value: number, digits: number): number {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+/** The measured cost of one attempt, or null when it was never measured. */
+function measuredCostUsd(attempt: AttemptRecord): number | null {
+  const cost = attempt.usage?.costUsd;
+  return typeof cost === 'number' ? cost : null;
+}
+
+/**
+ * The arm's measured cost: the sum of its attempts' costs, or unknown when one
+ * of them was not measured or a merged unit has no attempt on record.
+ */
+function totalMeasuredCost(attempts: readonly AttemptRecord[], attemptsMissing: boolean): number | 'unknown' {
+  if (attemptsMissing) return UNKNOWN;
+  let total = 0;
+  for (const attempt of attempts) {
+    const cost = measuredCostUsd(attempt);
+    if (cost === null) return UNKNOWN;
+    total += cost;
+  }
+  return roundTo(total, 6);
+}
+
+/** The share of the arm's units that merged; an arm without a unit has no merge. */
+function mergeRateOf(merged: number, units: number): number {
+  return units === 0 ? 0 : roundTo(merged / units, 4);
+}
+
+/** The fix attempts the arm's merged units took, per merged unit; unknown when one of them has no attempt on record. */
+function fixAttemptsPerMergedUnit(mergedFacts: readonly WorkOrderFacts[], attemptsMissing: boolean): number | 'unknown' {
+  if (mergedFacts.length === 0 || attemptsMissing) return UNKNOWN;
+  const fixAttempts = mergedFacts.reduce((sum, fact) => sum + fact.fixAttempts, 0);
+  return roundTo(fixAttempts / mergedFacts.length, 4);
+}
+
+/** The arm's measured cost per merged unit. */
+function costPerMergedUnit(total: number | 'unknown', merged: number): number | 'unknown' {
+  if (typeof total !== 'number' || merged === 0) return UNKNOWN;
+  return roundTo(total / merged, 6);
+}
+
+/**
+ * The mean minutes from the first attempt to the merge, over the merged units
+ * of the arm. A merged unit whose span cannot be measured makes the mean
+ * unknown: a mean over the units that happen to have one is never the arm's
+ * mean.
+ */
+function meanMinutesToMerge(spans: readonly (number | null)[]): number | 'unknown' {
+  if (spans.length === 0) return UNKNOWN;
+  let total = 0;
+  for (const span of spans) {
+    if (span === null) return UNKNOWN;
+    total += span;
+  }
+  return roundTo(total / spans.length, 2);
+}
+
+/** The last conduct entry of one run in journal append order, and the state it names. */
+function lastConductEntry(
+  runId: string,
+  entries: readonly LaneRunJournalEntryRecord[],
+): LaneRunJournalEntryRecord | null {
+  let last: LaneRunJournalEntryRecord | null = null;
+  for (const entry of entries) {
+    if (entry.kind !== 'conduct' || entry.runId !== runId) continue;
+    last = entry;
+  }
+  return last;
+}
+
+/** What one run contributes: whether it says it merged, when, and how often it parked. */
+interface RunFacts {
+  readonly merged: boolean;
+  readonly mergedAtIso: string | null;
+  readonly parks: number;
+}
+
+function runFacts(run: LaneRunRecord, entries: readonly LaneRunJournalEntryRecord[]): RunFacts {
+  const last = lastConductEntry(run.runId, entries);
+  const merged = last !== null && last.state === 'merged';
+  return {
+    merged,
+    mergedAtIso: merged && last !== null ? last.recordedAtIso : null,
+    parks: run.parkCount,
+  };
+}
+
+/** What one work order contributes to its arm. */
+interface WorkOrderFacts {
+  readonly merged: boolean;
+  readonly mergedAtIso: string | null;
+  readonly firstAttemptAtIso: string | null;
+  readonly attempts: number;
+  readonly fixAttempts: number;
+  readonly parks: number;
+}
+
+/**
+ * The time of the earliest attempt of a work order, or null when it has none or
+ * one of the times does not parse: that attempt may be the earliest.
+ */
+function firstAttemptAtIso(attempts: readonly AttemptRecord[]): string | null {
+  let earliest: { readonly at: string; readonly ms: number } | null = null;
+  for (const attempt of attempts) {
+    const ms = Date.parse(attempt.createdAtIso);
+    if (!Number.isFinite(ms)) return null;
+    if (earliest === null || ms < earliest.ms) earliest = { at: attempt.createdAtIso, ms };
+  }
+  return earliest?.at ?? null;
+}
+
+/**
+ * A work order's runs follow each other and arrive oldest first, so the first
+ * merged run is the unit's first merge. The attempts and parks of all its runs count.
+ */
+function workOrderFacts(row: TrialWorkOrderRows): WorkOrderFacts {
+  const runs = row.runs.map((run) => runFacts(run, row.journalEntries));
+  const mergedRun = runs.find((facts) => facts.merged) ?? null;
+  return {
+    merged: mergedRun !== null,
+    mergedAtIso: mergedRun?.mergedAtIso ?? null,
+    firstAttemptAtIso: firstAttemptAtIso(row.attempts),
+    attempts: row.attempts.length,
+    fixAttempts: row.attempts.filter((attempt) => attempt.kind === 'fix').length,
+    parks: runs.reduce((sum, facts) => sum + facts.parks, 0),
+  };
+}
+
+/** The minutes from a work order's first attempt to its merge, or null when it has no such span. */
+function minutesToMerge(facts: WorkOrderFacts): number | null {
+  if (!facts.merged || facts.mergedAtIso === null || facts.firstAttemptAtIso === null) return null;
+  const ms = Date.parse(facts.mergedAtIso) - Date.parse(facts.firstAttemptAtIso);
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  return ms / 60_000;
+}
+
+function summariseArm(arm: string, rows: readonly TrialWorkOrderRows[]): TrialArmSummary {
+  const facts = rows.map(workOrderFacts);
+  const mergedFacts = facts.filter((fact) => fact.merged);
+  const merged = mergedFacts.length;
+  // A merged unit took at least one attempt: none on record is a gap, not a 0.
+  const attemptsMissing = mergedFacts.some((fact) => fact.attempts === 0);
+  const total = totalMeasuredCost(rows.flatMap((row) => row.attempts), attemptsMissing);
+  const spans = mergedFacts.map((fact) => minutesToMerge(fact));
+  return {
+    arm,
+    units: rows.length,
+    merged,
+    mergeRate: mergeRateOf(merged, rows.length),
+    fixAttemptsPerMergedUnit: fixAttemptsPerMergedUnit(mergedFacts, attemptsMissing),
+    totalMeasuredCostUsd: total,
+    costPerMergedUnitUsd: costPerMergedUnit(total, merged),
+    meanMinutesToMerge: meanMinutesToMerge(spans),
+    parks: facts.reduce((sum, fact) => sum + fact.parks, 0),
+  };
+}
+
+/**
+ * The report's one pure step: the arms of a trial, summarised over the rows
+ * read. It reads nothing and writes nothing.
+ */
+export function summariseTrialArms(
+  arms: readonly string[],
+  rows: readonly TrialWorkOrderRows[],
+): readonly TrialArmSummary[] {
+  return arms.map((arm) => summariseArm(arm, rows.filter((row) => row.arm === arm)));
+}
+
+/**
+ * A store the report cannot use: the whole report is refused, never a part of
+ * it. The reason is one word; the value that failed is never echoed.
+ */
+class TrialStoreUnreadableError extends Error {
+  constructor() {
+    super('a store the trial report reads could not be read');
+    this.name = 'TrialStoreUnreadableError';
+  }
+}
+
+/**
+ * The attempt records of one work order, each read again through
+ * `readAttemptRecord`, the versioned reader that owns the type. A record that
+ * does not read is not a figure: the store is unreadable, and the report is
+ * refused whole.
+ */
+function validatedAttempts(attempts: readonly AttemptRecord[]): readonly AttemptRecord[] {
+  return attempts.map((attempt) => {
+    const read = readAttemptRecord(attempt);
+    if (!read.ok) throw new TrialStoreUnreadableError();
+    return read.record;
+  });
+}
+
+/**
+ * The rows of every assigned work order, read from the state directory's own
+ * stores. The command line and the trial file reach this point through the
+ * boundary the command already owns; the records arrive through the
+ * work-execution ports, and the attempt records through their own reader.
+ */
+async function readTrialRows(stateDir: string, record: TrialRecord): Promise<TrialWorkOrderRows[]> {
+  const attempts = new AttemptRepositoryAdapter({ stateDir, readOnly: true });
+  const runs = new LaneRunRepositoryAdapter({ stateDir, readOnly: true });
+  const journal = new LaneRunJournalAdapter({ stateDir, readOnly: true });
+  const assigned = new Set(record.assignments.map((row) => row.workOrder));
+  const runsByWorkOrder = new Map<string, LaneRunRecord[]>();
+  for (const run of (await runs.list())) {
+    if (!assigned.has(run.workOrderId)) continue;
+    const own = runsByWorkOrder.get(run.workOrderId) ?? [];
+    own.push(run);
+    runsByWorkOrder.set(run.workOrderId, own);
+  }
+  const entriesByRun = await journal.listForRuns(
+    [...runsByWorkOrder.values()].flat().map((run) => run.runId),
+  );
+  const rows: TrialWorkOrderRows[] = [];
+  for (const assignment of record.assignments) {
+    const ownRuns = runsByWorkOrder.get(assignment.workOrder) ?? [];
+    rows.push({
+      arm: assignment.arm,
+      attempts: validatedAttempts(await attempts.listAttemptsByWorkOrder(assignment.workOrder)),
+      runs: ownRuns,
+      journalEntries: ownRuns.flatMap((run) => entriesByRun.get(run.runId) ?? []),
+    });
+  }
+  return rows;
+}
+
+/** `fleet-v2 trial report --trial <name>`: one row per arm of the recorded trial. */
+async function reportTrial(trial: string, io: CliIo, stateDir: string): Promise<number> {
+  const unusable = await trialsDirRefusal(stateDir);
+  if (unusable !== null) return emitRefusal(io, unusable.reason);
+  const record = await readTrialRecord(trialFilePath(stateDir, trial));
+  if (!record.ok) return emitRefusal(io, record.reason);
+  if (record.value === null) return emitRefusal(io, 'trial-missing');
+  let rows: readonly TrialWorkOrderRows[];
+  try {
+    rows = await readTrialRows(stateDir, record.value);
+  } catch {
+    // A store that cannot be read is refused whole: no arm is printed. A
+    // record that does not read is such a store.
+    return emitRefusal(io, 'stores-unreadable');
+  }
+  io.stdout(`${JSON.stringify({
+    outcome: 'reported',
+    trial,
+    arms: summariseTrialArms(record.value.arms, rows),
+  })}\n`);
+  return 0;
+}
+
 function emitRefusal(io: CliIo, reason: TrialRefusalReason, lock?: TrialLockHolder): number {
   io.stdout(`${JSON.stringify({ outcome: 'refused', reason, ...(lock === undefined ? {} : { lock }) })}\n`);
   return 1;
@@ -749,9 +1068,9 @@ function isHelp(argv: readonly string[]): boolean {
 }
 
 /**
- * `fleet-v2 trial assign ... | list ...`. Throws `CliUsageError` for usage
- * errors; every hostile or store failure returns a typed refusal document and
- * exits 1 without writing a record.
+ * `fleet-v2 trial assign ... | list ... | report ...`. Throws `CliUsageError`
+ * for usage errors; every hostile or store failure returns a typed refusal
+ * document and exits 1 without writing a record.
  */
 export async function trialCommand(
   argv: readonly string[],
@@ -772,7 +1091,7 @@ export async function trialCommand(
   const parsed = parseTrialArgs(argv);
   if (!parsed.ok) return emitRefusal(io, parsed.reason);
   if (parsed.value.subcommand === 'list') {
-    const input = readListInput(parsed.value.boundary);
+    const input = readNamedTrialInput(parsed.value.boundary);
     if (!input.ok) return emitRefusal(io, input.reason);
     const unusable = await trialsDirRefusal(stateDir);
     if (unusable !== null) return emitRefusal(io, unusable.reason);
@@ -786,6 +1105,13 @@ export async function trialCommand(
       assignments: record.value.assignments,
     })}\n`);
     return 0;
+  }
+  if (parsed.value.subcommand === 'report') {
+    // The command line arrives decoded: the report names one trial and reads
+    // nothing else from the arguments.
+    const input = readNamedTrialInput(parsed.value.boundary);
+    if (!input.ok) return emitRefusal(io, input.reason);
+    return await reportTrial(input.value.trial, io, stateDir);
   }
   if (hasRecordFields(parsed.value.boundary)) return emitRefusal(io, 'unknown-key');
   const input = readAssignInput(parsed.value.boundary);

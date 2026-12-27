@@ -350,6 +350,7 @@ function handoverPathsOf(
 const EDIT_BOUNDARY_RULES: readonly string[] = [
   'A failing test in a file you do not own is not yours: report it in your final message and do not edit it, not even its timeout.',
   'Never edit vitest.config.ts, package.json or another package.',
+  'When you commit, add a new commit on top of the branch; never amend, rebase, squash or reset a commit that is already there.',
 ];
 
 /** Said when the full suites were left out of the proof commands; it outranks the original brief's own command list. */

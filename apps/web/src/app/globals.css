@@ -58,6 +58,18 @@
   --orange: #f76707;
   --orange-lt: rgba(247, 103, 7, 0.06);
 
+  /* Button and dialog tone text and fill */
+  --btn-accent-text: #0f7a66;
+  --btn-ok-text: #1e7a30;
+  --btn-warn-text: #8a5a00;
+  --btn-danger-text: #b42a2a;
+  --btn-decision-text: #8e2fa6;
+  --btn-accent-fill: #0f7a66;
+  --btn-ok-fill: #1e7a30;
+  --btn-danger-fill: #b42a2a;
+  --btn-decision-fill: #8e2fa6;
+  --btn-solid-text: #ffffff;
+
   /* Lines */
   --border-color: #e6e7eb;
   --border-color-light: #f0f1f5;
@@ -134,6 +146,18 @@
   --cyan-lt: rgba(23, 162, 184, 0.16);
   --orange: #f76707;
   --orange-lt: rgba(247, 103, 7, 0.16);
+
+  /* Button and dialog tone text and fill */
+  --btn-accent-text: #2fd0b1;
+  --btn-ok-text: #5fd173;
+  --btn-warn-text: #f5b23d;
+  --btn-danger-text: #ff8a8a;
+  --btn-decision-text: #d58be8;
+  --btn-accent-fill: #0f7a66;
+  --btn-ok-fill: #1e7a30;
+  --btn-danger-fill: #b42a2a;
+  --btn-decision-fill: #8e2fa6;
+  --btn-solid-text: #ffffff;
 
   --border-color: rgba(255, 255, 255, 0.08);
   --border-color-light: rgba(255, 255, 255, 0.05);

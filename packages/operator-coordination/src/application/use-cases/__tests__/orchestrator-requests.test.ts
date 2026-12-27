@@ -426,6 +426,38 @@ describe('OrchestratorRequestsUseCase', () => {
       expect(repo.calls.save).toBe(0);
     });
 
+    it('create refuses control characters in projectId and target with zero store calls', async () => {
+      for (const overrides of [{ projectId: 'a\nb' }, { target: { workOrderId: 'a\u001bb' } }]) {
+        expect(await useCase.create(bodyFor(ID, overrides), REQUESTED_BY)).toMatchObject({
+          outcome: 'refused',
+          code: 'invalid-input',
+        });
+      }
+      expect(repo.total()).toBe(0);
+    });
+
+    it('answers exists to the later of two creates that both found the id free', async () => {
+      const [first, second] = await Promise.all([
+        useCase.create(bodyFor(ID), REQUESTED_BY),
+        useCase.create(bodyFor(ID), REQUESTED_BY),
+      ]);
+
+      expect(first.outcome).toBe('created');
+      expect(second).toEqual({ outcome: 'exists', request: repo.records.get(ID) });
+      expect(repo.calls.save).toBe(2);
+    });
+
+    it('refuses the later of two creates at once when their immutable fields differ', async () => {
+      const [first, second] = await Promise.all([
+        useCase.create(bodyFor(ID), REQUESTED_BY),
+        useCase.create(bodyFor(ID, { projectId: 'other-project' }), REQUESTED_BY),
+      ]);
+
+      expect(first.outcome).toBe('created');
+      expect(second).toMatchObject({ outcome: 'refused', code: 'immutable-field-changed' });
+      expect(repo.records.get(ID)?.projectId).toBe(PROJECT);
+    });
+
     it('maps preflight get refusals, unknowns, and throws without calling save', async () => {
       repo.override.get = { outcome: 'refused', code: 'invalid-store-config' };
       expect(await useCase.create(bodyFor(ID), REQUESTED_BY)).toMatchObject({

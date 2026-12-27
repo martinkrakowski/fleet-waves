@@ -83,7 +83,7 @@
 }
 
 .toneAccent {
-  color: var(--primary);
+  color: var(--btn-accent-text);
 }
 
 .toneAccent::before {
@@ -91,7 +91,7 @@
 }
 
 .toneOk {
-  color: var(--green);
+  color: var(--btn-ok-text);
 }
 
 .toneOk::before {
@@ -99,7 +99,7 @@
 }
 
 .toneWarn {
-  color: var(--yellow);
+  color: var(--btn-warn-text);
 }
 
 .toneWarn::before {
@@ -107,7 +107,7 @@
 }
 
 .toneDanger {
-  color: var(--red);
+  color: var(--btn-danger-text);
 }
 
 .toneDanger::before {
@@ -115,7 +115,7 @@
 }
 
 .toneDecision {
-  color: var(--purple);
+  color: var(--btn-decision-text);
 }
 
 .toneDecision::before {

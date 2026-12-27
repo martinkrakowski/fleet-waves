@@ -40,7 +40,8 @@ import type {
 } from '../../application/ports/out/ForgeReadPort.out-port.js';
 import { containsSecretShape } from '@fleet/shared';
 import type { ForgeRefusalKind } from '../../domain/coordination-keys.js';
-import { parseBaseBranch } from '../../domain/base-branch.js';
+import { matchLaneRunBaseBranch, parseBaseBranch } from '../../domain/base-branch.js';
+import type { PullRequestBaseMatch } from '../../domain/base-branch.js';
 import { isPullRequestTierLabel } from '../../domain/pull-request-tier-label.js';
 import { classifyGhRefusal } from './gh-refusal.js';
 import { isValidRepositorySegment } from './gh-repository-ref.js';
@@ -123,6 +124,11 @@ const HEX_40_PATTERN = /^[0-9a-f]{40}$/;
 /** A refused `other` result; the shared refusal shape for post-status validation. */
 function refusedOther(reason: string): ForgeActionResult {
   return { outcome: 'refused', reason, refusalKind: 'other' };
+}
+
+/** The base a read pull request names against the one the request names; a request that names none checks nothing. */
+function requestedBaseMatch(request: ForgeActionRequest, baseRef: unknown): PullRequestBaseMatch {
+  return request.baseBranch === undefined ? 'run-base' : matchLaneRunBaseBranch(request, baseRef);
 }
 
 /** Whether a status description is paired with its state (rule: exactly these pairs). */
@@ -604,7 +610,9 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
    * before anything is pushed and again afterwards; a missing, closed or
    * unreadable PR refuses, an already-current head is a no-op, and a
    * post-push confirmation that does not show the head is ambiguous for
-   * reconciliation.
+   * reconciliation. When the request names a base branch, both reads must show
+   * it: before the push another base refuses and an unreadable one is
+   * ambiguous; after the push either is ambiguous.
    */
   private async runPushToPr(request: ForgeActionRequest): Promise<ForgeActionResult> {
     const reader = this.delegate?.pullRequestRead;
@@ -652,6 +660,13 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
         refusalKind: 'other',
       };
     }
+    const base = requestedBaseMatch(request, snapshot.baseRef);
+    if (base === 'unreadable') {
+      return { outcome: 'ambiguous', reason: `Pull request #${snapshot.number} for branch ${request.branchName} names no base branch` };
+    }
+    if (base === 'other-base') {
+      return refusedOther(`Pull request #${snapshot.number} for branch ${request.branchName} is on another base branch`);
+    }
     if (snapshot.headSha === request.expectedHeadSha) {
       return {
         outcome: 'executed',
@@ -678,7 +693,8 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
       postRead.outcome === 'found' &&
       postRead.pullRequest.state === 'open' &&
       postRead.pullRequest.number === snapshot.number &&
-      postRead.pullRequest.headSha.startsWith(request.expectedHeadSha)
+      postRead.pullRequest.headSha.startsWith(request.expectedHeadSha) &&
+      requestedBaseMatch(request, postRead.pullRequest.baseRef) === 'run-base'
     ) {
       return {
         outcome: 'executed',
@@ -688,7 +704,9 @@ export class ForgeActionAdapter implements ForgeActionPort, MergeForgeActionPort
     }
     const whatWasRead =
       postRead.outcome === 'found'
-        ? `#${postRead.pullRequest.number} ${postRead.pullRequest.state} at ${postRead.pullRequest.headSha}`
+        ? `#${postRead.pullRequest.number} ${postRead.pullRequest.state} at ${postRead.pullRequest.headSha}${
+            requestedBaseMatch(request, postRead.pullRequest.baseRef) === 'run-base' ? '' : ' on another base branch'
+          }`
         : postRead.outcome === 'not-found'
           ? 'no pull request'
           : postRead.reason;
