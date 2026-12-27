@@ -46,6 +46,7 @@ async function freeze(
   committedIndex = 1,
 ) {
   const placed: PlaceFrozenBriefRequest[] = [];
+  const tickets: number[] = [];
   const asked: RunnerKind[] = [];
   const useCase = new PrepareBriefPackageUseCase({
     briefAuthoring: { authorBrief: async () => ({ outcome: 'unavailable', reason: 'unused' }) },
@@ -58,9 +59,17 @@ async function freeze(
       collectCompletedAttemptArtifacts: async () => { throw new Error('unused'); },
     },
     commitSeatSelection: {
-      commitSeatSelection: async () => ({
-        outcome: 'selected', role: 'first-pass', seatIndex: committedIndex, seat: SEATS[committedIndex]!, ticket: 1, availableCount: 2,
-      }),
+      commitSeatSelection: async (_request, beforeTicket) => {
+        const selected = {
+          outcome: 'selected' as const, role: 'first-pass' as const, seatIndex: committedIndex, seat: SEATS[committedIndex]!,
+          ticket: 1, availableCount: 2,
+        };
+        if (beforeTicket !== undefined && !(await beforeTicket(selected))) {
+          return { outcome: 'refused', code: 'seat-declined', reason: 'declined' };
+        }
+        tickets.push(selected.ticket);
+        return selected;
+      },
     },
     ...(mode === undefined ? {} : {
       runnerCommandModeOf: (seatTool: RunnerKind) => {
@@ -70,8 +79,16 @@ async function freeze(
     }),
   });
   const result = await useCase.prepareBriefPackage(request(overrides));
-  return { result, placed, asked };
+  return { result, placed, asked, tickets };
 }
+
+const autoSeat = (requested: RunnerKind) => ({
+  firstPassSeat: 'auto' as const,
+  modelAssignment: { model: '', variant: 'default', fallbackModel: '', seatTool: requested },
+  seatPlan: {
+    version: 1 as const, 'first-pass': SEATS, fix: [SEATS[0]!], review: [{ id: 'rv-1', model: 'reviewer-model', tool: 'review-cli' }],
+  },
+});
 
 const countOf = (text: string) => text.split(EDIT_ONLY_INSTRUCTION).length - 1;
 
@@ -92,16 +109,8 @@ describe('the edit-only instruction of a frozen brief', () => {
   });
 
   it('follows a first-pass seat that is chosen at prepare, not the seat the request names', async () => {
-    const auto = {
-      firstPassSeat: 'auto' as const,
-      seatPlan: {
-        version: 1 as const, 'first-pass': SEATS, fix: [SEATS[0]!], review: [{ id: 'rv-1', model: 'reviewer-model', tool: 'review-cli' }],
-      },
-    };
     for (const [requested, index, count] of [['agy', 1, 1], ['opencode', 1, 1], ['agy', 2, 0]] as const) {
-      const { result, placed } = await freeze('edit-only', {
-        ...auto, modelAssignment: { model: '', variant: 'default', fallbackModel: '', seatTool: requested },
-      }, index);
+      const { result, placed } = await freeze('edit-only', autoSeat(requested), index);
       const { proseMarkdown, manifestJson } = placed[0]!;
       expect(countOf(proseMarkdown)).toBe(count);
       expect('openingInstruction' in JSON.parse(manifestJson)).toBe(count === 1);
@@ -139,5 +148,24 @@ describe('the edit-only instruction of a frozen brief', () => {
     const { result, placed } = await freeze('edit-only', { proseMarkdown });
     expect(result).toEqual({ outcome: 'rejected', reason: 'proseMarkdown must be at most 64 KiB' });
     expect(placed).toEqual([]);
+  });
+
+  it('measures the brief for the chosen seat, at the limit and one byte over, before a ticket is taken', async () => {
+    const lineBytes = Buffer.byteLength(withEditOnlyInstruction(''));
+    const cases = [
+      ['agy', 2, PROSE_MARKDOWN_MAX_BYTES, true],
+      ['agy', 2, PROSE_MARKDOWN_MAX_BYTES + 1, false],
+      ['opencode', 1, PROSE_MARKDOWN_MAX_BYTES - lineBytes, true],
+      ['opencode', 1, PROSE_MARKDOWN_MAX_BYTES - lineBytes + 1, false],
+    ] as const;
+    for (const [requested, index, bytes, fits] of cases) {
+      const { result, placed, tickets } = await freeze(
+        'edit-only', { ...autoSeat(requested), proseMarkdown: 'a'.repeat(bytes) }, index,
+      );
+      if (!fits) {
+        expect(result).toEqual({ outcome: 'rejected', reason: 'proseMarkdown must be at most 64 KiB' });
+      }
+      expect([result.outcome, placed.length, tickets.length]).toEqual(fits ? ['prepared', 1, 1] : ['rejected', 0, 0]);
+    }
   });
 });

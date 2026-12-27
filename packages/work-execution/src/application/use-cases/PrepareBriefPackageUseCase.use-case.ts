@@ -870,8 +870,10 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
     }
 
     // Everything after this point (digest, placement, review) reads the prose with the instruction in it. A seat
-    // that is committed later is asked again, for its own tool.
-    const instructed = instructedProse(authored.brief.proseMarkdown, runnerToolOf(request), deps);
+    // that is still to be chosen decides for itself: only the authored prose is held to the limit here.
+    const instructed = request.firstPassSeat === 'auto'
+      ? { proseMarkdown: authored.brief.proseMarkdown, manifestFields: {} }
+      : instructedProse(authored.brief.proseMarkdown, runnerToolOf(request), deps);
     if ('reason' in instructed) {
       return { reason: instructed.reason };
     }
@@ -1039,20 +1041,34 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
       if (commitSeatSelection === undefined) {
         return { outcome: 'rejected', reason: 'firstPassSeat auto requires a wired seat commit' };
       }
-      const committed = await commitSeatSelection.commitSeatSelection({
-        projectId: built.request.projectId,
-        role: 'first-pass',
-        ...(built.request.workOrderId !== undefined ? { workOrderId: built.request.workOrderId } : {}),
-        ...(built.attemptId !== undefined ? { attemptId: built.attemptId } : {}),
-        // The manifest freezes the request's seat plan, so the commit must
-        // select from that same plan; with a custom --seatPlan the catalogue's
-        // plan could name a different first-pass seat.
-        ...(built.request.seatPlan !== undefined ? { seatPlan: built.request.seatPlan } : {}),
-      });
+      // The line for the chosen seat's runner may take the prose over the limit: refused before the ticket is taken.
+      const { proseMarkdown } = built.authored.brief;
+      const deps = this.deps;
+      let declinedReason: string | null = null;
+      const committed = await commitSeatSelection.commitSeatSelection(
+        {
+          projectId: built.request.projectId,
+          role: 'first-pass',
+          ...(built.request.workOrderId !== undefined ? { workOrderId: built.request.workOrderId } : {}),
+          ...(built.attemptId !== undefined ? { attemptId: built.attemptId } : {}),
+          // The manifest freezes the request's seat plan, so the commit must
+          // select from that same plan; with a custom --seatPlan the catalogue's
+          // plan could name a different first-pass seat.
+          ...(built.request.seatPlan !== undefined ? { seatPlan: built.request.seatPlan } : {}),
+        },
+        async (selected) => {
+          const checked = instructedProse(proseMarkdown, parseSeatTool(selected.seat.tool) ?? 'opencode', deps);
+          declinedReason = 'reason' in checked ? checked.reason : null;
+          return declinedReason === null;
+        },
+      );
       // The port's runtime answer is untrusted: a null, non-object or array
       // reply is malformed and rejects the prepare; it is never read.
       if (typeof committed !== 'object' || committed === null || Array.isArray(committed)) {
         return { outcome: 'rejected', reason: 'seat commit returned a malformed answer' };
+      }
+      if (committed.outcome === 'refused' && committed.code === 'seat-declined' && declinedReason !== null) {
+        return { outcome: 'rejected', reason: declinedReason };
       }
       if (committed.outcome === 'refused') {
         return {

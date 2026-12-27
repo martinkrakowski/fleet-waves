@@ -280,4 +280,82 @@ describe('PrepareFixAttemptUseCase first fix seat ticket', () => {
       expect(harness.attempts.get(FIX_ID)?.seatSelection).not.toHaveProperty('ticket');
     }
   });
+
+  /** A commit with a real counter: the seat follows the ticket, and `rival` takes the first ticket under a check. */
+  function rotating(tools: readonly string[], rival = false) {
+    const seats = FIX_SEATS.map((seat, index) => ({ ...seat, tool: tools[index]! }));
+    const state = { counter: 0, rival };
+    const commitSeatSelection: NonNullable<PrepareFixAttemptDependencies['commitSeatSelection']> = {
+      async commitSeatSelection(_request, beforeTicket) {
+        for (;;) {
+          const ticket = state.counter;
+          const seatIndex = ticket % seats.length;
+          const selected = {
+            outcome: 'selected' as const, role: 'fix' as const, seatIndex, seat: seats[seatIndex]!, ticket, availableCount: 2,
+          };
+          if (beforeTicket !== undefined && !(await beforeTicket(selected))) {
+            return { outcome: 'refused', code: 'seat-declined', reason: 'declined' };
+          }
+          if (state.rival) {
+            state.rival = false;
+            state.counter += 1;
+          }
+          if (state.counter === ticket) {
+            state.counter += 1;
+            return selected;
+          }
+        }
+      },
+    };
+    const harness = setup({ seed: [attempt({ seatPlan: { ...PLAN, fix: seats } })], deps: { commitSeatSelection } });
+    return { harness, state };
+  }
+
+  it('a refused or failed freeze takes no ticket, and the retry gets the same seat', async () => {
+    const { harness, state } = rotating(['agy', 'opencode']);
+    const asked: unknown[] = [];
+
+    const refused = await harness.useCase.prepareFixAttempt(request(), async (tool) => {
+      asked.push(tool);
+      return { outcome: 'refused', reason: 'too long' };
+    });
+
+    expect(refused).toEqual({ outcome: 'refused', reason: 'too long' });
+    await expect(
+      harness.useCase.prepareFixAttempt(request(), async () => Promise.reject(new Error('down'))),
+    ).rejects.toThrow('down');
+    expect(state.counter).toBe(0);
+    expect(harness.events).toEqual([]);
+
+    const retried = await harness.useCase.prepareFixAttempt(request(), async (tool) => {
+      asked.push(tool);
+      return { outcome: 'frozen', briefDigest: 'digest-fix', briefPackagePath: '.lane/brief.md' };
+    });
+
+    expect(retried.outcome).toBe('prepared');
+    expect(asked).toEqual(['agy', 'agy']);
+    expect(state.counter).toBe(1);
+    expect(harness.attempts.get(FIX_ID)).toMatchObject({
+      briefDigest: 'digest-fix', seatSelection: { seatId: 'fix-a', ticket: 0 },
+    });
+  });
+
+  it('a pass that loses its ticket to another one freezes again for the next seat when the tool differs', async () => {
+    for (const [tools, expected] of [[['agy', 'opencode'], ['agy', 'opencode']], [['agy', 'agy'], ['agy']]] as const) {
+      const { harness, state } = rotating(tools, true);
+      const asked: unknown[] = [];
+
+      const result = await harness.useCase.prepareFixAttempt(request(), async (tool) => {
+        asked.push(tool);
+        return { outcome: 'frozen', briefDigest: `digest-${tool}`, briefPackagePath: '.lane/brief.md' };
+      });
+
+      expect(result.outcome).toBe('prepared');
+      expect(asked).toEqual(expected);
+      expect(state.counter).toBe(2);
+      expect(harness.attempts.get(FIX_ID)).toMatchObject({
+        briefDigest: `digest-${tools[1]}`, seatSelection: { seatId: 'fix-b', ticket: 1 },
+      });
+    }
+  });
 });

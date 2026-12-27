@@ -11,7 +11,7 @@
  * order takes its seat from the rotation instead.
  */
 
-import type { AttemptRecord } from '../../domain/execution-records.js';
+import type { AttemptRecord, RunnerKind } from '../../domain/execution-records.js';
 import { parseSeatTool, runnerHasHostName } from '../../domain/execution-records.js';
 import { historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
 import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
@@ -21,7 +21,7 @@ import {
   FIX_NON_BLOCKING_SIBLING_STATES,
   attemptStateLabel,
 } from '../../domain/value-objects/AttemptState.vo.js';
-import type { CommitSeatSelectionPort, CommitSeatSelectionResult } from '../ports/in/CommitSeatSelectionPort.in-port.js';
+import type { CommitSeatSelectionPort, CommitSeatSelectionResult, SelectedSeat } from '../ports/in/CommitSeatSelectionPort.in-port.js';
 import type {
   FreezeFixBrief,
   PrepareFixAttemptPort,
@@ -264,6 +264,22 @@ type FixTicketSeat =
   | { readonly ok: true; readonly seatSelection: NonNullable<AttemptRecord['seatSelection']> }
   | { readonly ok: false; readonly reason: string };
 
+interface FrozenFixBrief {
+  readonly briefDigest: string;
+  readonly briefPackagePath: string;
+}
+
+/** Freezes the brief for a seat, once per tool; a refusal reason, or null. */
+type FreezeForSeat = (selection: AttemptRecord['seatSelection']) => Promise<string | null>;
+
+function frozenBriefOf(frozen: { readonly brief: FrozenFixBrief } | null): Partial<FrozenFixBrief> {
+  return frozen?.brief ?? {};
+}
+
+function settledRefusalOf(settled: { readonly seat: FixTicketSeat } | null): string | null {
+  return settled === null || settled.seat.ok ? null : settled.seat.reason;
+}
+
 async function readProjectId(
   workOrderRepo: PrepareFixAttemptDependencies['workOrderRepo'],
   workOrderId: string,
@@ -477,54 +493,115 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       }
     }
     let prepared = record;
+    // The brief is frozen for the tool of the seat, and again only when another tool is chosen after all.
+    let frozen: { readonly tool: RunnerKind | null; readonly brief: FrozenFixBrief } | null = null;
+    // A thrown freeze is kept and thrown again below: the seat commit must see an answer, the caller the error.
+    const thrown: unknown[] = [];
+    let freezeRefusal: string | null = null;
+    const freezeFor: FreezeForSeat = async (selection) => {
+      if (freezeBrief === undefined) {
+        return null;
+      }
+      const tool = selection == null ? null : (parseSeatTool(selection.tool) ?? 'opencode');
+      if (frozen !== null && frozen.tool === tool) {
+        return null;
+      }
+      frozen = null;
+      try {
+        const answer = await freezeBrief(tool);
+        if (answer.outcome !== 'frozen') {
+          freezeRefusal = answer.reason;
+          return answer.reason;
+        }
+        frozen = { tool, brief: { briefDigest: answer.briefDigest, briefPackagePath: answer.briefPackagePath } };
+        return null;
+      } catch (error) {
+        thrown.push(error);
+        return 'the fix brief could not be frozen';
+      }
+    };
     if (fixTicket !== null) {
-      // After every ordinary refusal, so none consumes a ticket. Only the brief below needs the seat first.
-      const seat = await this.takeFixTicket(fixTicket, request);
+      // Last before the save. The brief is frozen before the ticket is taken, so no refusal consumes one.
+      const seat = await this.takeFixTicket(fixTicket, request, freezeFor);
+      if (thrown.length > 0) {
+        throw thrown[0];
+      }
       if (!seat.ok) {
-        return { outcome: 'refused', reason: 'No fix seat available: ' + seat.reason };
+        return { outcome: 'refused', reason: freezeRefusal ?? 'No fix seat available: ' + seat.reason };
       }
       prepared = { ...record, seatSelection: seat.seatSelection };
     }
-    if (freezeBrief !== undefined) {
-      const selection = prepared.seatSelection ?? null;
-      const frozen = await freezeBrief(selection === null ? null : (parseSeatTool(selection.tool) ?? 'opencode'));
-      if (frozen.outcome !== 'frozen') {
-        return { outcome: 'refused', reason: frozen.reason };
-      }
-      prepared = { ...prepared, briefDigest: frozen.briefDigest, briefPackagePath: frozen.briefPackagePath };
+    const refusal = await freezeFor(prepared.seatSelection ?? null);
+    if (thrown.length > 0) {
+      throw thrown[0];
     }
+    if (refusal !== null) {
+      return { outcome: 'refused', reason: refusal };
+    }
+    prepared = { ...prepared, ...frozenBriefOf(frozen) };
     await this.deps.attemptRepo.saveAttempt(prepared);
     return { outcome: 'prepared', attempt: prepared };
   }
 
   /**
-   * Commits the rotation ticket and answers the seat to record. The commit does not know the seats
-   * turned off or resting, so the bar is read again after it: a committed seat that is barred or
-   * unhealthy gives way to the per-lane seat, with no ticket recorded and the taken one consumed.
+   * Commits the rotation ticket and answers the seat to record. The seat is settled and its brief frozen before the
+   * ticket is taken, so a refusal leaves the rotation where it was; a pass that loses the ticket to another one
+   * settles the next seat.
    */
-  private async takeFixTicket(ticket: FixTicket, request: PrepareFixAttemptRequest): Promise<FixTicketSeat> {
+  private async takeFixTicket(
+    ticket: FixTicket,
+    request: PrepareFixAttemptRequest,
+    freezeFor: FreezeForSeat,
+  ): Promise<FixTicketSeat> {
+    let settled: { readonly ticket: number; readonly seat: FixTicketSeat } | null = null;
+    const settle = async (selected: SelectedSeat): Promise<FixTicketSeat> => {
+      if (settled?.ticket === selected.ticket) {
+        return settled.seat;
+      }
+      let seat = await this.settleFixSeat(ticket, request.workOrderId, selected);
+      if (seat.ok) {
+        const reason = await freezeFor(seat.seatSelection);
+        seat = reason === null ? seat : { ok: false, reason };
+      }
+      settled = { ticket: selected.ticket, seat };
+      return seat;
+    };
     let committed: CommitSeatSelectionResult;
     try {
-      committed = await ticket.commit.commitSeatSelection({
-        projectId: ticket.projectId,
-        role: 'fix',
-        workOrderId: request.workOrderId,
-        attemptId: request.fixAttemptId,
-        seatPlan: ticket.plan.toJSON(),
-      });
+      committed = await ticket.commit.commitSeatSelection(
+        {
+          projectId: ticket.projectId,
+          role: 'fix',
+          workOrderId: request.workOrderId,
+          attemptId: request.fixAttemptId,
+          seatPlan: ticket.plan.toJSON(),
+        },
+        async (selected) => (await settle(selected)).ok,
+      );
     } catch {
       return { ok: false, reason: 'the seat commit failed' };
     }
-    if (committed.outcome !== 'selected') {
-      return { ok: false, reason: committed.reason };
+    if (committed.outcome === 'selected') {
+      return settle(committed);
     }
-    const planned = ticket.plan.getSeats('fix')[committed.seatIndex];
-    if (planned === undefined || planned.id !== committed.seat.id) {
+    const declined = settledRefusalOf(settled);
+    return declined !== null && committed.outcome === 'refused' && committed.code === 'seat-declined'
+      ? { ok: false, reason: declined }
+      : { ok: false, reason: committed.reason };
+  }
+
+  /**
+   * The seat to record for a chosen one. The commit does not know the seats turned off or resting, so the bar is read
+   * again here: a chosen seat that is barred or unhealthy gives way to the per-lane seat, with no ticket recorded.
+   */
+  private async settleFixSeat(ticket: FixTicket, workOrderId: string, selected: SelectedSeat): Promise<FixTicketSeat> {
+    const planned = ticket.plan.getSeats('fix')[selected.seatIndex];
+    if (planned === undefined || planned.id !== selected.seat.id) {
       return { ok: false, reason: 'the committed seat is not a fix seat of the plan' };
     }
     let barred: readonly string[] = [];
     try {
-      barred = (await this.deps?.freeSeatBar?.(request.workOrderId, 'fix')) ?? [];
+      barred = (await this.deps?.freeSeatBar?.(workOrderId, 'fix')) ?? [];
     } catch {
       return { ok: false, reason: 'the seat bar cannot be read' };
     }
@@ -532,9 +609,9 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       return {
         ok: true,
         seatSelection: {
-          ...seatSelectionRecord('fix', committed.seatIndex, planned),
-          ticket: committed.ticket,
-          availableCount: committed.availableCount,
+          ...seatSelectionRecord('fix', selected.seatIndex, planned),
+          ticket: selected.ticket,
+          availableCount: selected.availableCount,
         },
       };
     }
