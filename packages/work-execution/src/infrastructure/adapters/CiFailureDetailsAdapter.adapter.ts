@@ -8,6 +8,7 @@
  * cancelled, stale, timed-out or unreadable context, a failing status context, a truncated page or a context
  * not on the allowlist reads `unknown` (a complete failed non-allowlisted check run reads `other`), and either
  * parks as before.
+ * `rerunFailedJobsOnce` is the one write: it asks the forge to rerun the failed jobs of a completed first attempt.
  * Output is bounded, control, bidi and zero-width characters are stripped, nothing is executed, and
  * credentials stay in the host-bound `runGh` delegate.
  */
