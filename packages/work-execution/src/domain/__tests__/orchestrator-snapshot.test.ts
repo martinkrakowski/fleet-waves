@@ -544,6 +544,22 @@ describe('orchestrator snapshot', () => {
     expect(renderOrchestratorSnapshot(snapshot)).toContain('review receipt present, unverified');
   });
 
+  it('accepts the release notes through the real builder and refuses a malformed one', () => {
+    const accepted = built(input({
+      ops: operations({
+        notes: ['release-open:123', 'release-stale:0', 'release-age-unknown'],
+      }) as never,
+    }));
+    expect(accepted.ops?.notes).toEqual(['release-open:123', 'release-stale:0', 'release-age-unknown']);
+
+    for (const malformed of ['release-open:abc', 'release-stale:', 'release-open:1234567']) {
+      const refused = built(input({
+        ops: operations({ notes: [malformed] }) as never,
+      }));
+      expect(refused.ops?.notes).toBeNull();
+    }
+  });
+
   it('keeps the ops notes through the allow-list', () => {
     const snapshot = built(input({
       ops: operations({ notes: ['port-unwired:ReleaseStorePort'] }) as never,
