@@ -607,6 +607,32 @@ describe('BaseTestRun.helper hostile input', () => {
     await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'judged', passing: ['kept title'] });
   });
 
+  it('reads the same titles from a report that carries a reporter field over the string limit', async () => {
+    const assertions = [
+      { title: 'kept title', status: 'passed', duration: 3 },
+      { title: 'failed title', status: 'failed', duration: 4 },
+    ];
+    const plain = JSON.stringify({ success: true, testResults: [{ name: 'suite', assertionResults: assertions }] });
+    const withLongField = JSON.stringify({
+      success: true,
+      stdout: 'x'.repeat(16_385),
+      testResults: [{ name: 'suite', assertionResults: assertions }],
+    });
+    const expected = { state: 'judged', passing: ['kept title'] };
+    const plainReader = readerWith([done(plain)]);
+    const longReader = readerWith([done(withLongField)]);
+    await expect(plainReader.reader('b'.repeat(40))).resolves.toEqual(expected);
+    await expect(longReader.reader('b'.repeat(40))).resolves.toEqual(expected);
+  });
+
+  it('refuses a report whose title is over the string limit', async () => {
+    const report = JSON.stringify({
+      testResults: [{ assertionResults: [{ title: 'x'.repeat(16_385), status: 'passed' }] }],
+    });
+    const { reader } = readerWith([done(report)]);
+    await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'not-judged', reason: 'report-unreadable' });
+  });
+
   it('compares reserved-key titles as text and never as object keys', async () => {
     const report = JSON.stringify({
       testResults: [{

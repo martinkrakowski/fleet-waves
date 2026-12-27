@@ -238,7 +238,12 @@ done
 exit 0
 `;
 
-/** Only these keys are read; the reporter's other keys are ignored by the open schemas. */
+/**
+ * Only these keys are read: `testResults[].assertionResults[].title` and
+ * `.status`. Every other key belongs to the reporter and is dropped from the
+ * parsed text before the schema sees it, so an ignored field can never change
+ * the typed result.
+ */
 const REPORT_CODEC = createCodec(
   'base-test-report-v1',
   {
@@ -359,6 +364,59 @@ function changedTestFiles(stdout: string): readonly string[] | null {
   return kept.length <= MAX_TEST_FILES ? kept : null;
 }
 
+/** A parsed-text object: `JSON.parse` yields plain objects and arrays only. */
+function isTextObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * One assertion reduced to the two keys this reader reads. The values are
+ * passed on untouched, so the schema still refuses a missing field, a null
+ * and a wrong type; only the keys nobody reads are dropped.
+ */
+function projectAssertion(assertion: unknown): unknown {
+  if (!isTextObject(assertion)) {
+    return assertion;
+  }
+  const read: Record<string, unknown> = {};
+  if (Object.hasOwn(assertion, 'title')) {
+    read['title'] = assertion['title'];
+  }
+  if (Object.hasOwn(assertion, 'status')) {
+    read['status'] = assertion['status'];
+  }
+  return read;
+}
+
+/** One suite reduced to the one key this reader reads. */
+function projectSuite(suite: unknown): unknown {
+  if (!isTextObject(suite)) {
+    return suite;
+  }
+  const assertions = suite['assertionResults'];
+  if (!Array.isArray(assertions)) {
+    return { assertionResults: assertions };
+  }
+  return { assertionResults: assertions.map(projectAssertion) };
+}
+
+/**
+ * The report reduced to the keys this reader reads. The reporter's other
+ * fields — a name, a duration, a captured stdout, a string of any length —
+ * are dropped here, so that decoding judges the same typed result for a
+ * report with them and for the same report without them.
+ */
+function projectReport(parsed: unknown): unknown {
+  if (!isTextObject(parsed)) {
+    return parsed;
+  }
+  const suites = parsed['testResults'];
+  if (!Array.isArray(suites)) {
+    return { testResults: suites };
+  }
+  return { testResults: suites.map(projectSuite) };
+}
+
 /** Decode one report line through the single schema; null when unreadable. */
 function decodeReportTitles(line: string): readonly { readonly title: string; readonly status: 'passed' | 'failed' }[] | null {
   let parsed: unknown;
@@ -367,7 +425,7 @@ function decodeReportTitles(line: string): readonly { readonly title: string; re
   } catch {
     return null;
   }
-  const decoded = REPORT_CODEC.decode(parsed);
+  const decoded = REPORT_CODEC.decode(projectReport(parsed));
   if (!decoded.ok) {
     return null;
   }
