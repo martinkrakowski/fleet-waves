@@ -11,16 +11,26 @@ import { types } from 'node:util';
 
 import { createCodec } from '@fleet/shared';
 
-import { isInPackageOf, isNamedAfter, isTestFile } from '../../domain/brief-test-references.js';
+import {
+  isInPackageOf,
+  isNamedAfter,
+  isTestFile,
+  REQUIRED_TEST_TITLES_MAX,
+  TEST_TITLE_MAX_CHARS,
+} from '../../domain/brief-test-references.js';
 
 import type {
   PinnedCommitReadPort,
   PinnedCommitReadRequest,
   PinnedCommitTestsRequest,
+  PinnedCommitTitlesRequest,
   PinnedCommitTokenRequest,
+  PinnedCommitUnitRequest,
+  PinnedMergedOrderRead,
   PinnedPathKind,
   PinnedTestsRead,
   PinnedTextRead,
+  PinnedTitlesRead,
   PinnedTokenMention,
 } from '../../application/ports/out/PinnedCommitReadPort.out-port.js';
 import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
@@ -80,7 +90,16 @@ const LOG_OUTPUT = createCodec(
 );
 
 const MAX_LISTING_BYTES = 16 * 1024 * 1024;
+const MAX_LINE_CHARS = 4096;
 const MODULE_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
+const TEST_PATHSPECS = ['*.test.ts', '*.test.tsx', '*.spec.ts', '*.spec.tsx'] as const;
+const QUOTES = ["'", '"', '`'] as const;
+
+const LINE_OUTPUT = createCodec(
+  'pinned-commit-bounded-line',
+  { kind: 'object', exact: true, fields: { line: { kind: 'string', maxLength: MAX_LINE_CHARS } } },
+  { isProxy: types.isProxy },
+);
 
 /** An import specifier ending in one of the module names. */
 function importPattern(names: readonly string[]): string {
@@ -102,10 +121,26 @@ function isSearchToken(token: unknown): token is string {
   );
 }
 
+function escapePattern(value: string): string {
+  return value.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 /** The token as a whole word: neither neighbour is a letter, a digit or a hyphen. */
 function wholeWordPattern(token: string): string {
-  const escaped = token.replaceAll(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return `(^|[^A-Za-z0-9-])${escaped}($|[^A-Za-z0-9-])`;
+  return `(^|[^A-Za-z0-9-])${escapePattern(token)}($|[^A-Za-z0-9-])`;
+}
+
+/** An anchored `Fleet work order <order>` line for the unit id, with one capture for the order. */
+function unitOrderPattern(id: string): string {
+  return `^Fleet work order (wo-[a-z0-9-]+-${escapePattern(id.toLowerCase())}-[0-9]{4}[A-Za-z0-9-]*)$`;
+}
+
+function orderMatcher(id: string): RegExp | null {
+  try {
+    return new RegExp(unitOrderPattern(id));
+  } catch {
+    return null;
+  }
 }
 
 function hasControlCharacter(value: string): boolean {
@@ -113,6 +148,46 @@ function hasControlCharacter(value: string): boolean {
     const code = character.codePointAt(0) ?? 0;
     return code < 0x20 || (code >= 0x7f && code <= 0x9f);
   });
+}
+
+function isTestTitle(title: unknown): title is string {
+  return typeof title === 'string'
+    && title.length > 0
+    && title.length <= TEST_TITLE_MAX_CHARS
+    && !hasControlCharacter(title);
+}
+
+function isTitlesRequest(request: PinnedCommitTitlesRequest): boolean {
+  const { repositoryPath, commit, titles } = request;
+  return Array.isArray(titles)
+    && titles.length <= REQUIRED_TEST_TITLES_MAX
+    && titles.every(isTestTitle)
+    && isPinnedCheckout(repositoryPath, commit);
+}
+
+/** The three quoted forms a title can stand as in a test file. */
+function quotedForms(title: string): readonly string[] {
+  return QUOTES.map((quote) => `${quote}${title}${quote}`);
+}
+
+function foundTitles(titles: readonly string[], lines: readonly string[]): readonly string[] {
+  return titles.filter((title) => quotedForms(title).some((form) => lines.some((line) => line.includes(form))));
+}
+
+/** Git output lines decoded once at the boundary; null when over the byte bound or a line is malformed. */
+function decodedLines(stdout: unknown): readonly string[] | null {
+  if (typeof stdout !== 'string' || Buffer.byteLength(stdout, 'utf8') > MAX_LISTING_BYTES) {
+    return null;
+  }
+  const lines: string[] = [];
+  for (const line of stdout.split('\n')) {
+    const decoded = LINE_OUTPUT.decode({ line });
+    if (!decoded.ok) {
+      return null;
+    }
+    lines.push(decoded.value.line);
+  }
+  return lines;
 }
 
 function isPinnedCheckout(repositoryPath: unknown, commit: unknown): boolean {
@@ -279,6 +354,56 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
     }
     const named = listing.stdout.split('\0').filter((path) => modules.some((module) => isNamedAfter(path, module)));
     return { status: 'read', paths: [...new Set([...importing, ...named])] };
+  }
+
+  public async findTestTitles(request: PinnedCommitTitlesRequest): Promise<PinnedTitlesRead> {
+    if (!isTitlesRequest(request) || !(await this.isCommit(request))) {
+      return { status: 'unreadable' };
+    }
+    const titles = [...new Set(request.titles)];
+    if (titles.length === 0) {
+      return { status: 'read', titles: [] };
+    }
+    const patterns = titles.flatMap((title) => quotedForms(title).flatMap((form) => ['-e', form]));
+    const run = await this.runGit(
+      request.repositoryPath,
+      ['grep', '-h', '-o', '-I', '--no-color', '-F', ...patterns, request.commit, '--', ...TEST_PATHSPECS],
+      MAX_LISTING_BYTES,
+    );
+    // `grep` exits 1 when nothing matched.
+    if (run === null || run.error !== undefined || (run.exitCode !== 0 && run.exitCode !== 1)) {
+      return { status: 'unreadable' };
+    }
+    const lines = decodedLines(run.stdout);
+    return lines === null ? { status: 'unreadable' } : { status: 'read', titles: foundTitles(titles, lines) };
+  }
+
+  public async mergedUnitOrder(request: PinnedCommitUnitRequest): Promise<PinnedMergedOrderRead> {
+    const { repositoryPath, commit, id } = request;
+    if (!isSearchToken(id) || !isPinnedCheckout(repositoryPath, commit) || !(await this.isCommit(request))) {
+      return { status: 'unreadable' };
+    }
+    const matcher = orderMatcher(id);
+    if (matcher === null) {
+      return { status: 'unreadable' };
+    }
+    const run = await this.runGit(
+      repositoryPath,
+      [
+        'log', commit, '--extended-regexp', '-n', '1',
+        '--format=%B', '--no-show-signature', '--grep', matcher.source,
+      ],
+      MAX_LISTING_BYTES,
+    );
+    if (run === null || !succeeded(run)) {
+      return { status: 'unreadable' };
+    }
+    const lines = decodedLines(run.stdout);
+    if (lines === null) {
+      return { status: 'unreadable' };
+    }
+    const order = lines.map((line) => matcher.exec(line)?.[1]).find((candidate) => candidate !== undefined);
+    return { status: 'read', order: order ?? null };
   }
 
   /** The tests of one package that import one of the names; null when the search failed. */

@@ -18,6 +18,11 @@ export interface ChangedModule {
 /** At most this many modules are searched for, and this many tests named. */
 export const BRIEF_TEST_MODULES_MAX = 32;
 export const BRIEF_TEST_WARNINGS_MAX = 20;
+/** Bounds on the brief text and the facts read from it. */
+export const BRIEF_TEXT_MAX_CHARS = 65536;
+export const REQUIRED_TEST_TITLES_MAX = 64;
+export const TEST_TITLE_MAX_CHARS = 300;
+export const UNIT_ID_MAX_CHARS = 128;
 
 const SOURCE_FILE = /^(?:.*\/)?([A-Za-z0-9_][A-Za-z0-9_.-]*)\.(?:ts|tsx)$/;
 /** TypeScript only: named `.test.` or `.spec.`, or anywhere under `__tests__/`. */
@@ -83,4 +88,91 @@ export function unlistedTestWarnings(
   const named = unlisted.slice(0, BRIEF_TEST_WARNINGS_MAX).map((test) => `test-not-listed: ${test}`);
   const more = unlisted.length - named.length;
   return more > 0 ? [...named, `test-not-listed: ${more} more`] : named;
+}
+
+const REQUIRED_TITLES_HEADING = /^## Required Test Titles\s*$/;
+const ANY_HEADING = /^#{1,6}\s/;
+const LIST_ITEM = /^\s*[-*+]\s+(.*)$/;
+const CODE_FENCE = /^\s*(?:`{3,}|~{3,})/;
+const UNIT_ID = /^[A-Z][A-Za-z0-9-]*[0-9][A-Za-z0-9-]*$/;
+
+function hasControlCharacter(value: string): boolean {
+  return [...value].some((character) => {
+    const code = character.codePointAt(0) ?? 0;
+    return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+  });
+}
+
+/** The brief's lines, read once at the boundary; null for non-text or overlong input. */
+function boundedLinesOf(brief: unknown): readonly string[] | null {
+  if (typeof brief !== 'string' || brief.length > BRIEF_TEXT_MAX_CHARS) {
+    return null;
+  }
+  return brief.split(/\r?\n/);
+}
+
+/** Indices of the lines matching `pattern` outside code fences. */
+function headingsOutsideFences(lines: readonly string[], pattern: RegExp): readonly number[] {
+  let inFence = false;
+  const found: number[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (CODE_FENCE.test(line)) {
+      inFence = !inFence;
+    } else if (!inFence && pattern.test(line)) {
+      found.push(i);
+    }
+  }
+  return found;
+}
+
+/** The backticked titles of one section's list items; null when any title is malformed or too many. */
+function titlesInSection(lines: readonly string[], start: number): readonly string[] | null {
+  const titles: string[] = [];
+  let inFence = false;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (CODE_FENCE.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (ANY_HEADING.test(line)) break;
+    const item = LIST_ITEM.exec(line)?.[1];
+    if (item === undefined) continue;
+    const first = item.indexOf('`');
+    const last = item.lastIndexOf('`');
+    if (first < 0 || last <= first + 1) return null;
+    const title = item.slice(first + 1, last);
+    if (title.length > TEST_TITLE_MAX_CHARS || hasControlCharacter(title)) return null;
+    titles.push(title);
+    if (titles.length > REQUIRED_TEST_TITLES_MAX) return null;
+  }
+  return [...new Set(titles)];
+}
+
+/**
+ * The quoted titles listed under `## Required Test Titles`, deduplicated in order. An empty list when that section is
+ * missing or stands more than once; null when the brief is not bounded text or a title is malformed or too many. Pure.
+ */
+export function requiredTestTitlesOf(brief: unknown): readonly string[] | null {
+  const lines = boundedLinesOf(brief);
+  if (lines === null) return null;
+  const sections = headingsOutsideFences(lines, REQUIRED_TITLES_HEADING);
+  return sections.length === 1 ? titlesInSection(lines, sections[0]!) : [];
+}
+
+/** The unit id after `# ` up to the colon of the first line; null when malformed or not bounded text. Pure. */
+export function unitIdOf(brief: unknown): string | null {
+  const lines = boundedLinesOf(brief);
+  if (lines === null) return null;
+  const first = lines[0];
+  if (first === undefined || !first.startsWith('# ')) return null;
+  const colon = first.indexOf(':', 2);
+  if (colon < 0) return null;
+  const id = first.slice(2, colon).trim();
+  if (id.length === 0 || id.length > UNIT_ID_MAX_CHARS || !UNIT_ID.test(id)) {
+    return null;
+  }
+  return id;
 }

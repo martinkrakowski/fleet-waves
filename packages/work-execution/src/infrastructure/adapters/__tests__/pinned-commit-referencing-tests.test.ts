@@ -7,8 +7,12 @@ import { dirname, join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
-import type { CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
-import { changedModulesOf } from '../../../domain/brief-test-references.js';
+import type { CommandExecutorPort, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
+import {
+  REQUIRED_TEST_TITLES_MAX,
+  TEST_TITLE_MAX_CHARS,
+  changedModulesOf,
+} from '../../../domain/brief-test-references.js';
 import { PinnedCommitReadAdapter } from '../PinnedCommitReadAdapter.adapter.js';
 
 const executor: CommandExecutorPort = {
@@ -45,9 +49,32 @@ beforeAll(() => {
   }
   write('rooted.test.ts', "import './rooted.js';\n");
   write('packages/x/src/rooted.test.ts', "import './rooted.js';\n");
+  write('packages/z/src/title-product.ts', "export const text = 'quoted title in product';\n");
+  write(
+    'packages/z/src/__tests__/title-check.test.ts',
+    [
+      "it('alpha behaviour holds', () => {});",
+      'it("beta behaviour holds", () => {});',
+      'it(`__proto__`, () => {});',
+      "it('alpha \\'escaped\\' behaviour holds', () => {});",
+      '',
+    ].join('\n'),
+  );
+  write('packages/z/src/other.spec.tsx', "it('gamma behaviour holds', () => {});\n");
+  write('packages/z/src/title-product.test.ts.bak', "'title in a backup file'\n");
   git('init', '-q');
   git('add', '-A');
   git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'base');
+  const author = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid'];
+  git(...author, 'commit', '-q', '--allow-empty', '-m', 'feat: neighbour\n\nFleet work order wo-fleet-v2-qa-3-b-2026-12-27\n');
+  git(
+    ...author,
+    'commit',
+    '-q',
+    '--allow-empty',
+    '-m',
+    'feat: other unit\n\nFleet work order wo-fleet-v2-ui-e7-2026-12-27\nDiscussed with wo-fleet-v2-qa-3-2026-12-27\n',
+  );
   commit = git('rev-parse', 'HEAD').trim();
 });
 
@@ -116,5 +143,125 @@ describe('PinnedCommitReadAdapter.findReferencingTests', () => {
       modules: changedModulesOf(['packages/x/src/thing.ts']),
     });
     expect(answer).toEqual({ status: 'unreadable' });
+  });
+});
+
+const COMMIT_TYPE: CommandRunResult = { exitCode: 0, signal: null, stdout: 'commit\n', stderr: '' };
+const FAILED_GIT: CommandRunResult = { exitCode: 128, signal: null, stdout: '', stderr: 'git failed' };
+
+/** Answers the commit-type check, then the scripted git search result. */
+function searchExecutor(result: CommandRunResult | 'throw'): CommandExecutorPort {
+  return {
+    async run(argv) {
+      if (argv.at(-2) === '-t' && !argv.at(-1)?.includes(':')) return COMMIT_TYPE;
+      if (result === 'throw') throw new Error('down');
+      return result;
+    },
+  };
+}
+
+describe('PinnedCommitReadAdapter.findTestTitles and mergedUnitOrder', () => {
+  const adapter = () => new PinnedCommitReadAdapter({ executor });
+
+  it('finds the titles that stand quoted in a test file and names no other', async () => {
+    const titles = [
+      'alpha behaviour holds',
+      'beta behaviour holds',
+      '__proto__',
+      'gamma behaviour holds',
+      'absent title',
+      "alpha 'escaped' behaviour holds",
+    ];
+    const found = await adapter().findTestTitles({ repositoryPath: repo, commit, titles });
+    expect(found).toEqual({
+      status: 'read',
+      titles: ['alpha behaviour holds', 'beta behaviour holds', '__proto__', 'gamma behaviour holds'],
+    });
+    expect(await adapter().findTestTitles({ repositoryPath: repo, commit, titles: [...titles, 'beta behaviour holds'] }))
+      .toEqual(found);
+    expect(await adapter().findTestTitles({ repositoryPath: repo, commit, titles: [] }))
+      .toEqual({ status: 'read', titles: [] });
+  });
+
+  it('does not find a title that stands only in a product file', async () => {
+    expect(await adapter().findTestTitles({
+      repositoryPath: repo,
+      commit,
+      titles: ['quoted title in product', 'title in a backup file', 'beta behaviour holds'],
+    })).toEqual({ status: 'read', titles: ['beta behaviour holds'] });
+  });
+
+  it('finds the merged order of a unit and not that of a neighbour with a longer id', async () => {
+    const orderOf = (id: string) => adapter().mergedUnitOrder({ repositoryPath: repo, commit, id });
+    expect(await orderOf('QA-3')).toEqual({ status: 'read', order: null });
+    expect(await orderOf('QA-3-B')).toEqual({ status: 'read', order: 'wo-fleet-v2-qa-3-b-2026-12-27' });
+    expect(await orderOf('E7')).toEqual({ status: 'read', order: 'wo-fleet-v2-ui-e7-2026-12-27' });
+    expect(await orderOf('ZZ-9')).toEqual({ status: 'read', order: null });
+  });
+
+  it('answers unreadable when git fails or the commit is not a commit', async () => {
+    const git = (...args: string[]): string => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+    const tree = git('rev-parse', `${commit}^{tree}`);
+    const blob = git('rev-parse', 'HEAD:packages/z/src/title-product.ts');
+    for (const badCommit of ['b'.repeat(40), 'HEAD', tree, blob]) {
+      expect(await adapter().findTestTitles({ repositoryPath: repo, commit: badCommit, titles: ['alpha behaviour holds'] }))
+        .toEqual({ status: 'unreadable' });
+      expect(await adapter().mergedUnitOrder({ repositoryPath: repo, commit: badCommit, id: 'QA-3' }))
+        .toEqual({ status: 'unreadable' });
+    }
+    const badAnswers: (CommandRunResult | 'throw')[] = [
+      FAILED_GIT,
+      'throw',
+      { ...COMMIT_TYPE, stdout: 'x'.repeat(4097) },
+      { ...COMMIT_TYPE, stdout: 42 as unknown as string },
+    ];
+    for (const answer of badAnswers) {
+      const failing = new PinnedCommitReadAdapter({ executor: searchExecutor(answer) });
+      expect(await failing.findTestTitles({ repositoryPath: repo, commit, titles: ['alpha behaviour holds'] }))
+        .toEqual({ status: 'unreadable' });
+      expect(await failing.mergedUnitOrder({ repositoryPath: repo, commit, id: 'QA-3' }))
+        .toEqual({ status: 'unreadable' });
+    }
+    expect(await adapter().findTestTitles({ repositoryPath: repo, commit, titles: ['alpha behaviour holds'] }))
+      .toEqual({ status: 'read', titles: ['alpha behaviour holds'] });
+    expect(await adapter().mergedUnitOrder({ repositoryPath: repo, commit, id: 'QA-3-B' }))
+      .toEqual({ status: 'read', order: 'wo-fleet-v2-qa-3-b-2026-12-27' });
+  });
+
+  it('refuses malformed title and id requests without running git', async () => {
+    const recorded: (readonly string[])[] = [];
+    const recording = new PinnedCommitReadAdapter({
+      executor: {
+        async run(argv: readonly string[]) {
+          recorded.push([...argv]);
+          return FAILED_GIT;
+        },
+      },
+    });
+    const titles: unknown[] = [
+      { 0: 'alpha behaviour holds', length: 1 },
+      [null],
+      [''],
+      [`x`.repeat(TEST_TITLE_MAX_CHARS + 1)],
+      ['title with a\u0007 control'],
+      Array.from({ length: REQUIRED_TEST_TITLES_MAX + 1 }, (_, i) => `title ${String(i)}`),
+    ];
+    for (const candidate of titles) {
+      expect(await recording.findTestTitles({ repositoryPath: repo, commit, titles: candidate as string[] }))
+        .toEqual({ status: 'unreadable' });
+    }
+    for (const id of ['', 'qa-3', '__proto__', 'QA', 'QA-3;x', `A${'1'.repeat(128)}`]) {
+      expect(await recording.mergedUnitOrder({ repositoryPath: repo, commit, id }))
+        .toEqual({ status: 'unreadable' });
+    }
+    expect(await recording.findTestTitles({ repositoryPath: 'relative', commit, titles: ['alpha behaviour holds'] }))
+      .toEqual({ status: 'unreadable' });
+    expect(await recording.mergedUnitOrder({ repositoryPath: repo, commit: 'HEAD', id: 'QA-3' }))
+      .toEqual({ status: 'unreadable' });
+    expect(recorded).toEqual([]);
+    expect(await adapter().findTestTitles({ repositoryPath: repo, commit, titles: ['alpha behaviour holds'] }))
+      .toEqual({ status: 'read', titles: ['alpha behaviour holds'] });
+    expect(await adapter().mergedUnitOrder({ repositoryPath: repo, commit, id: 'E7' }))
+      .toEqual({ status: 'read', order: 'wo-fleet-v2-ui-e7-2026-12-27' });
   });
 });
