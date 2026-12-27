@@ -9,6 +9,7 @@ export * from "./AdvisoryStoreAdapter.adapter.js";
 export * from "./AgyBranchHandoffAdapter.adapter.js";
 export * from "./AgyEditTransferAdapter.adapter.js";
 export * from "./AgyGuardAdapter.adapter.js";
+export * from "./AgyJobSsh.helper.js";
 export * from "./AgyOrchestratorModelAdapter.adapter.js";
 export * from "./AgyRunEventMapper.helper.js";
 export * from "./AgyRunFiles.helper.js";
