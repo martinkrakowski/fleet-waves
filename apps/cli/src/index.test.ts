@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -822,7 +823,7 @@ describe('CLI installation wiring', () => {
         exists: () => true,
         resolveNext: () => '/fixture/next',
         makeTempDirectory: () => mkdtempSync(join(tempDir, 'run-')),
-        registerSignal: () => () => {},
+        signals: new EventEmitter(),
         spawn: (spec) => {
           specs.push(spec);
           return { exited: Promise.resolve({ code: 1, signal: null }), kill: () => {} };

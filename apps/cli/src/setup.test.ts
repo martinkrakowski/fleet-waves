@@ -10,7 +10,8 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { EventEmitter } from 'node:events';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { CliIo } from './index.js';
 import { DEFAULT_WEB_PORT, SETUP_BUILD_COMMAND, SETUP_MESSAGES } from './setup-input.js';
@@ -22,6 +23,8 @@ interface FakeChildConfig {
   readonly ignoreKill?: boolean;
 }
 
+const STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+
 class FakeChild implements SetupChild {
   readonly spec: SetupChildSpec;
   readonly pid = 1000;
@@ -29,6 +32,7 @@ class FakeChild implements SetupChild {
   readonly report: PassThrough | undefined;
   readonly exited: Promise<SetupChildExit>;
   ended = false;
+  released = false;
   private readonly ignoreTerm: boolean;
   private readonly ignoreKill: boolean;
   private resolveExit: (exit: SetupChildExit) => void = () => {};
@@ -49,6 +53,10 @@ class FakeChild implements SetupChild {
     }
     this.ended = true;
     this.resolveExit(exit);
+  }
+
+  release(): void {
+    this.released = true;
   }
 
   pushLine(line: string): void {
@@ -87,7 +95,8 @@ interface Harness {
   readonly stderr: string[];
   readonly spawned: FakeChild[];
   readonly createdDirs: string[];
-  triggerSignal(): void;
+  /** False when nothing listens, where a real process would have died. */
+  triggerSignal(name?: (typeof STOP_SIGNALS)[number]): boolean;
   signalDisposed(): boolean;
   api(): FakeChild;
   web(): FakeChild;
@@ -124,8 +133,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
   const stderr: string[] = [];
   const spawned: FakeChild[] = [];
   const createdDirs: string[] = [];
-  let signalHandler: (() => void) | null = null;
-  let disposed = false;
+  const signals = new EventEmitter();
   let counter = 0;
   const makeTempDirectory = (): string => {
     counter += 1;
@@ -148,13 +156,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
     resolveNext: options.resolveNext ?? (() => '/fixture/next/dist/bin/next'),
     spawn,
     makeTempDirectory,
-    registerSignal: (handler) => {
-      signalHandler = handler;
-      return () => {
-        disposed = true;
-        signalHandler = null;
-      };
-    },
+    signals,
     timing: {
       readyMs: 1000,
       idleMs: 1000,
@@ -177,10 +179,8 @@ function createHarness(options: HarnessOptions = {}): Harness {
     stderr,
     spawned,
     createdDirs,
-    triggerSignal: () => {
-      signalHandler?.();
-    },
-    signalDisposed: () => disposed,
+    triggerSignal: (name = 'SIGINT') => signals.emit(name),
+    signalDisposed: () => STOP_SIGNALS.every((name) => signals.listenerCount(name) === 0),
     api: () => {
       const api = spawned.find((child) => child.spec.name === 'api');
       if (api === undefined) {
@@ -196,6 +196,15 @@ function createHarness(options: HarnessOptions = {}): Harness {
       return web;
     },
   };
+}
+
+/** Let pipe data and promise chains run; uses no timer, so fake timers are fine. */
+async function settle(): Promise<void> {
+  for (let turn = 0; turn < 5; turn += 1) {
+    await new Promise((resolveTurn) => {
+      setImmediate(resolveTurn);
+    });
+  }
 }
 
 function stdoutHasUrl(stdout: readonly string[]): boolean {
@@ -331,16 +340,20 @@ describe('setupCommand', () => {
     expect(tempHarness.spawned).toEqual([]);
 
     // A spawn failure stops the child already started and removes the directory.
+    const started: FakeChild[] = [];
     const spawnHarness = createHarness({
       spawn: (spec) => {
         if (spec.name === 'web') {
           throw new Error('spawn refused');
         }
-        return new FakeChild(spec);
+        const child = new FakeChild(spec);
+        started.push(child);
+        return child;
       },
     });
     const spawnCode = await setupCommand(['--ui'], spawnHarness.io, spawnHarness.options);
     expect(spawnCode).toBe(1);
+    expect(started.map((child) => child.killed)).toEqual([['SIGTERM']]);
     expect(spawnHarness.stderr).toEqual([`${SETUP_MESSAGES.spawnFailed}\n`]);
     expect(spawnHarness.createdDirs).toHaveLength(1);
     expect(existsSync(spawnHarness.createdDirs[0] ?? '')).toBe(false);
@@ -418,6 +431,8 @@ describe('setupCommand', () => {
         HOST: '0.0.0.0',
         PORT: '9999',
         HOSTNAME: 'parent-host',
+        FLEET_SETUP_API_SOCKET: '/parent/api.sock',
+        FLEET_SETUP_PORT_FD: '7',
         NITRO_HOST: '0.0.0.0',
         NITRO_PORT: '9998',
         FLEET_STATE_DIR: '/parent/state',
@@ -452,8 +467,11 @@ describe('setupCommand', () => {
       '-p',
       '3456',
     ]);
-    expect(api.spec.stdio).toEqual(['ignore', 'inherit', 'inherit']);
-    expect(web.spec.stdio).toEqual(['ignore', 'inherit', 'inherit', 'pipe']);
+    // Neither child writes to this command's stdout.
+    expect(api.spec.stdio).toEqual(['ignore', 'ignore', 'inherit']);
+    expect(web.spec.stdio).toEqual(['ignore', 'ignore', 'inherit', 'pipe']);
+    expect('FLEET_SETUP_API_SOCKET' in api.spec.env).toBe(false);
+    expect('FLEET_SETUP_PORT_FD' in api.spec.env).toBe(false);
 
     for (const removed of [
       'FLEET_API_TOKEN_FILE',
@@ -542,20 +560,6 @@ describe('setupCommand', () => {
     expect(idle.web().killed).toContain('SIGTERM');
     expect(existsSync(idle.createdDirs[0] ?? '')).toBe(false);
 
-    // An activity line resets the idle limit.
-    const active = createHarness({ timing: { idleMs: 200, stopGraceMs: 5 } });
-    const { pending: activePending } = await startReady(active);
-    let settled = false;
-    void activePending.then(() => {
-      settled = true;
-    });
-    await delay(80);
-    active.web().pushLine('activity');
-    await delay(150);
-    expect(settled).toBe(false);
-    expect(await activePending).toBe(0);
-    expect(existsSync(active.createdDirs[0] ?? '')).toBe(false);
-
     // An invalid line after ready stops both children and exits 1.
     const badAfterReady = createHarness();
     const { pending: badAfterReadyPending } = await startReady(badAfterReady);
@@ -564,6 +568,118 @@ describe('setupCommand', () => {
     expect(badAfterReady.stderr).toEqual([`${SETUP_MESSAGES.invalidLine}\n`]);
     expect(badAfterReady.api().killed).toContain('SIGTERM');
     expect(existsSync(badAfterReady.createdDirs[0] ?? '')).toBe(false);
+  });
+
+  it('restarts the idle limit on an activity line', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const harness = createHarness({ timing: { idleMs: 1000 } });
+      let code: number | undefined;
+      void setupCommand(['--ui'], harness.io, harness.options).then((result) => {
+        code = result;
+      });
+      harness.web().pushLine('3000');
+      await settle();
+      expect(stdoutHasUrl(harness.stdout)).toBe(true);
+      await vi.advanceTimersByTimeAsync(999);
+      harness.web().pushLine('activity');
+      await settle();
+      await vi.advanceTimersByTimeAsync(999);
+      await settle();
+      expect(code).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await settle();
+      expect(code).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['SIGINT', 'SIGTERM', 'SIGHUP'] as const)(
+    'keeps listening during clean-up after %s and a repeated signal changes nothing',
+    async (name) => {
+      const harness = createHarness({
+        timing: { stopGraceMs: 30 },
+        childConfig: () => ({ ignoreTerm: true }),
+      });
+      const { pending } = await startReady(harness);
+      expect(harness.triggerSignal(name)).toBe(true);
+      await waitFor(() => harness.api().killed.includes('SIGTERM'), 'SIGTERM');
+      expect(harness.api().ended).toBe(false);
+      expect(harness.triggerSignal(name)).toBe(true);
+      expect(await pending).toBe(0);
+      for (const child of [harness.api(), harness.web()]) {
+        expect(child.killed).toEqual(['SIGTERM', 'SIGKILL']);
+        expect(child.ended).toBe(true);
+        expect(child.released).toBe(true);
+      }
+      expect(existsSync(harness.createdDirs[0] ?? '')).toBe(false);
+      expect(harness.signalDisposed()).toBe(true);
+    },
+  );
+
+  it('returns and releases a child that never reports its end', async () => {
+    const harness = createHarness({
+      timing: { stopGraceMs: 5 },
+      childConfig: () => ({ ignoreTerm: true, ignoreKill: true }),
+    });
+    const { pending } = await startReady(harness);
+    harness.triggerSignal();
+    expect(await pending).toBe(0);
+    expect(harness.api().ended).toBe(false);
+    expect(harness.api().released).toBe(true);
+    expect(harness.web().released).toBe(true);
+    expect(existsSync(harness.createdDirs[0] ?? '')).toBe(false);
+  });
+
+  it('stops on a signal that arrives before the web server is ready', async () => {
+    const harness = createHarness();
+    const pending = setupCommand(['--ui'], harness.io, harness.options);
+    await waitFor(() => harness.spawned.length === 2, 'children');
+    harness.triggerSignal();
+    expect(await pending).toBe(0);
+    expect(harness.stdout).toEqual([]);
+    expect(harness.stderr).toEqual([]);
+    expect(harness.api().killed).toEqual(['SIGTERM']);
+    expect(harness.web().killed).toEqual(['SIGTERM']);
+    expect(existsSync(harness.createdDirs[0] ?? '')).toBe(false);
+  });
+
+  it('stops the API child when the web child ends first', async () => {
+    const harness = createHarness();
+    const { pending } = await startReady(harness);
+    harness.web().finish({ code: 1, signal: null });
+    expect(await pending).toBe(1);
+    expect(harness.stderr).toEqual([`${SETUP_MESSAGES.childEnded}\n`]);
+    expect(harness.api().killed).toEqual(['SIGTERM']);
+    expect(harness.web().killed).toEqual([]);
+    expect(existsSync(harness.createdDirs[0] ?? '')).toBe(false);
+  });
+
+  it('waits for the start limit when the pipe closes before ready', async () => {
+    const harness = createHarness({ timing: { readyMs: 30 } });
+    const pending = setupCommand(['--ui'], harness.io, harness.options);
+    await waitFor(() => harness.spawned.length === 2, 'children');
+    harness.web().report?.end();
+    expect(await pending).toBe(1);
+    expect(harness.stderr).toEqual([`${SETUP_MESSAGES.readyTimeout}\n`]);
+    expect(existsSync(harness.createdDirs[0] ?? '')).toBe(false);
+  });
+
+  it('keeps running when the pipe closes after ready, until a signal', async () => {
+    const harness = createHarness();
+    const { pending } = await startReady(harness);
+    let done = false;
+    void pending.then(() => {
+      done = true;
+    });
+    harness.web().report?.end();
+    await settle();
+    expect(done).toBe(false);
+    expect(harness.api().killed).toEqual([]);
+    harness.triggerSignal();
+    expect(await pending).toBe(0);
+    expect(existsSync(harness.createdDirs[0] ?? '')).toBe(false);
   });
 
   it('starts the web child in the directory whose build it checked', async () => {

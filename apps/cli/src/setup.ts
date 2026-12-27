@@ -10,6 +10,7 @@
  */
 
 import { existsSync } from 'node:fs';
+import type { EventEmitter } from 'node:events';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 
@@ -76,8 +77,8 @@ export interface SetupOptions {
   readonly spawn?: SetupSpawn;
   /** Creates the private temporary directory; defaults to `mkdtemp` under `/tmp`. */
   readonly makeTempDirectory?: () => string;
-  /** Registers one stop handler for SIGINT and SIGTERM; returns its disposer. */
-  readonly registerSignal?: (handler: () => void) => () => void;
+  /** Where SIGINT, SIGTERM and SIGHUP arrive; defaults to `process`. */
+  readonly signals?: Pick<EventEmitter, 'on' | 'removeListener'>;
   /** Clock limits; tests shorten them. */
   readonly timing?: Partial<SetupTiming>;
 }
@@ -111,6 +112,8 @@ const CHILD_ENV_DELETE = [
   'NITRO_HOST',
   'NITRO_PORT',
   'FLEET_STATE_DIR',
+  'FLEET_SETUP_API_SOCKET',
+  'FLEET_SETUP_PORT_FD',
 ] as const;
 
 function snapshotEnvironment(env: NodeJS.ProcessEnv): RawRecord {
@@ -180,12 +183,24 @@ function defaultResolveNext(repositoryRoot: string): string | undefined {
   }
 }
 
-function defaultRegisterSignal(handler: () => void): () => void {
-  process.once('SIGINT', handler);
-  process.once('SIGTERM', handler);
+const STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+
+/**
+ * Listen with `on`, not `once`: while a listener is installed a repeated signal
+ * cannot end this process before the children are stopped and the directory is
+ * removed.
+ */
+function registerStopSignals(
+  signals: NonNullable<SetupOptions['signals']>,
+  handler: () => void,
+): () => void {
+  for (const name of STOP_SIGNALS) {
+    signals.on(name, handler);
+  }
   return () => {
-    process.removeListener('SIGINT', handler);
-    process.removeListener('SIGTERM', handler);
+    for (const name of STOP_SIGNALS) {
+      signals.removeListener(name, handler);
+    }
   };
 }
 
@@ -336,8 +351,7 @@ function armIdleTimer(state: SetupRunState): void {
 }
 
 function installBoundaryHooks(state: SetupRunState, options: SetupOptions): void {
-  const registerSignal = options.registerSignal ?? defaultRegisterSignal;
-  state.disposeSignals = registerSignal(() => {
+  state.disposeSignals = registerStopSignals(options.signals ?? process, () => {
     state.stop.trigger({ kind: 'signal' });
   });
   state.readyTimer = setTimeout(() => {
@@ -347,6 +361,9 @@ function installBoundaryHooks(state: SetupRunState, options: SetupOptions): void
 
 async function performCleanup(state: SetupRunState): Promise<void> {
   await stopChildren(state.records, state.timing.stopGraceMs);
+  for (const record of state.records) {
+    record.child.release?.();
+  }
   removeDirectory(state.dir);
 }
 
@@ -381,6 +398,7 @@ function spawnWatched(spawnChild: SetupSpawn, state: SetupRunState, spec: SetupC
 
 function startSetupChildren(input: RunInput, state: SetupRunState): LineReader | null {
   const envs = childEnvironments(input);
+  // Both children's stdout is dropped: this command's stdout is the address alone.
   const spawnChild = input.options.spawn ?? defaultSpawn;
   try {
     spawnWatched(spawnChild, state, {
@@ -389,7 +407,7 @@ function startSetupChildren(input: RunInput, state: SetupRunState): LineReader |
       args: [input.apiEntry],
       cwd: input.repositoryRoot,
       env: envs.api,
-      stdio: ['ignore', 'inherit', 'inherit'],
+      stdio: ['ignore', 'ignore', 'inherit'],
     });
     const webChild = spawnWatched(spawnChild, state, {
       name: 'web',
@@ -397,7 +415,7 @@ function startSetupChildren(input: RunInput, state: SetupRunState): LineReader |
       args: [input.nextBin, 'start', '-H', '127.0.0.1', '-p', String(input.args.webPort)],
       cwd: input.webDirectory,
       env: envs.web,
-      stdio: ['ignore', 'inherit', 'inherit', 'pipe'],
+      stdio: ['ignore', 'ignore', 'inherit', 'pipe'],
     });
     state.reader = createLineReader(webChild.report);
     return state.reader;
@@ -478,8 +496,8 @@ async function runPreparedSetup(input: RunInput): Promise<number> {
   } finally {
     clearRunTimers(state);
     state.reader?.dispose();
-    state.disposeSignals?.();
     await cleanupRun(state);
+    state.disposeSignals?.();
   }
 }
 
