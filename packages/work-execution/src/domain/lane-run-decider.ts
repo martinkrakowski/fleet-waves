@@ -32,6 +32,7 @@ import {
   afterLaneRunPreMergePass,
   laneRunDrainContinues,
   laneRunHaltLiftExit,
+  laneRunParkedStopExit,
   laneRunBranchBehindExit,
   laneRunHeadChanged,
   laneRunMergeHold,
@@ -2347,6 +2348,28 @@ export function evaluateGlobalLaneRunGuards(
         seatIndex: facts.attempt.seatIndex,
         retry,
       };
+    }
+
+    // G4k: a parked run whose stop intent is still pending, with no live or
+    // prepared attempt, ends `stopped`: the pending stop completes without an
+    // attempt to cancel. The input is a literal of plain values built here, so
+    // the Proxy detector is `() => false` (without one the exit always reads
+    // null). An unhalted graceful `halted` park keeps its G4h lift exit; under
+    // a halt in force the stop still completes (no pull request is read under
+    // a halt), as a force stop already does through G4a.
+    if (
+      laneRunParkedStopExit(
+        {
+          state: facts.state,
+          halted: facts.halted,
+          stopMode: facts.stopMode,
+          attemptPhase: facts.attempt?.phase ?? null,
+          parkedReason: record.parked?.reason,
+        },
+        () => false,
+      ) === 'stopped'
+    ) {
+      return enter('stopped');
     }
 
     // G4f / G4g: outside a park, a graceful stop parks a started prepared attempt as an

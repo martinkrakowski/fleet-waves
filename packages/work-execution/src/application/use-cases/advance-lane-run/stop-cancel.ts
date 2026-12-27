@@ -108,8 +108,12 @@ export type AbandonAmbiguousStopOutcome =
  * decider applies the stop rules. FS: the same applies to an unread `premerge`
  * intent (a `wait` hold with no result) under a force stop with no halt — the
  * decider no longer reconciles it (G3a), so it would block the stop forever on
- * `premerge-pending`. Nothing is read or written unless a stop is recorded over
- * an ambiguous non-reconcile intent or over an unread premerge intent under a
+ * `premerge-pending`. G4k: the same applies to an ambiguous `reconcile` intent
+ * on a parked run with a pending stop, once its attempt is absent or settled
+ * (a `prepared` attempt keeps its intent, so G4j does not loop on a spent key).
+ * Nothing is read or written unless a stop is recorded over
+ * an ambiguous non-reconcile intent, over such a parked `reconcile` intent, or
+ * over an unread premerge intent under a
  * force stop; a merged PR (G3f) still ends the run `merged`, and a key that
  * already has a final result is not written twice.
  */
@@ -131,10 +135,28 @@ export async function abandonAmbiguousIntentForStop(ctx: AdvanceStepContext,
     (gathered.facts.stopMode === 'force' ||
       (gathered.facts.stopMode === 'graceful' && gathered.facts.state === 'parked')) &&
     !gathered.facts.halted;
+  // G4k: a parked run with a pending stop and no live or prepared attempt ends
+  // `stopped`, and the ambiguous `reconcile` intent a started prepared attempt
+  // minted through G4j would keep it waiting forever (G3b runs ahead of the
+  // stop rules). It is abandoned like any other ambiguous intent — but only
+  // once the attempt is absent or settled: a `prepared` attempt with
+  // `dispatchResult === 'started'` still owns its reconcile key (G4j returns
+  // the same key again and the journal refuses a second final result with
+  // `result-after-final`), so the run waits parked instead.
+  const parkedStopOverAmbiguousReconcile =
+    pending !== null &&
+    pending.reconciliation === 'ambiguous' &&
+    pending.step === 'reconcile' &&
+    gathered.facts.state === 'parked' &&
+    gathered.facts.stopMode !== null &&
+    (() => {
+      const phase = gathered.facts.attempt?.phase ?? null;
+      return phase === null || phase === 'ended' || phase === 'collected' || phase === 'cancelled';
+    })();
   if (
     gathered.facts.stopMode === null ||
     pending === null ||
-    (!ambiguousNonReconcile && !forceStopOverUnreadPremerge) ||
+    (!ambiguousNonReconcile && !forceStopOverUnreadPremerge && !parkedStopOverAmbiguousReconcile) ||
     decision.kind === 'done' ||
     (decision.kind === 'enter' && decision.to === 'merged')
   ) {

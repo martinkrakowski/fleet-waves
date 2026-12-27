@@ -8,7 +8,8 @@ import type { PremergeCarry } from '../../../domain/receipt-carry.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import { fenceTokenOf } from '../../../domain/fence-token.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
-import type { LaneRunGateFailure, LaneRunJournalOutcome, LaneRunJournalRefusal } from '../../../domain/lane-run-journal.js';
+import type { LaneRunGateFailure, LaneRunJournalEntryRecord, LaneRunJournalOutcome, LaneRunJournalRefusal } from '../../../domain/lane-run-journal.js';
+import { pendingStopIntentKeys } from '../../../domain/lane-run-journal.js';
 import type { LaneRunParkReason, LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
 import type { FindLatestReceiptOfKindResult } from '../../ports/out/ReviewRequestPort.out-port.js';
@@ -82,6 +83,41 @@ export interface GatheredLaneRunFacts {
   readonly turnedOffReviewSeats?: readonly string[];
 }
 
+/**
+ * G4k: the pending stop intents of a parked run entering `stopped` are closed
+ * before anything terminal happens: each unclosed stop intent key of the run
+ * gets one final `completed` `stopped-by-intent` result. A repeat after a
+ * refusal finds the keys already closed and returns null, so no key is ever
+ * given a second result. A journal that cannot be read, or a refused or
+ * throwing result append, is a typed refusal the caller reports before it
+ * releases the work order or appends the terminal conduct entry. Capacity
+ * reservations are never touched here.
+ */
+async function completeParkedStopIntents(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceStepRefusal | null> {
+  let entries: readonly LaneRunJournalEntryRecord[];
+  try {
+    entries = await ctx.deps.runJournal.listForRun(record.runId);
+  } catch {
+    return { reason: 'journal-refused' };
+  }
+  const keys = pendingStopIntentKeys(entries, record.runId, ctx.deps.isProxy ?? (() => false));
+  for (const key of keys) {
+    try {
+      const refusal = await appendRunResult(ctx, request, key, 'completed', 'stopped-by-intent');
+      if (refusal !== null) {
+        return refusal;
+      }
+    } catch {
+      return { reason: 'journal-refused' };
+    }
+  }
+  return null;
+}
+
 export async function performEnter(ctx: AdvanceStepContext,
   record: LaneRunRecord,
   from: LaneRunStateValue,
@@ -95,6 +131,15 @@ export async function performEnter(ctx: AdvanceStepContext,
     record.prNumber !== null;
   if (!canEnterLaneRunState(from, to, record.parked?.parkedFrom ?? null, settledOpenPr, resolveLaneRunProvenance(record))) {
     return { outcome: 'refused', reason: 'illegal-transition' };
+  }
+  // G4k: a parked run entering `stopped` closes its pending stop intents
+  // first, so a crash before the terminal entries leaves a repeat that still
+  // finds them unclosed (the writes are idempotent per key).
+  if (to === 'stopped' && record.parked !== null) {
+    const stopRefusal = await completeParkedStopIntents(ctx, record, request);
+    if (stopRefusal !== null) {
+      return refusedResult(stopRefusal);
+    }
   }
   if (to === 'merged' || to === 'stopped') {
     // Before the terminal conduct entry: a crash between the two leaves a
