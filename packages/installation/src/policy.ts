@@ -66,6 +66,7 @@ import {
 import {
   BOARD_KEYS,
   CHAIN_KEYS,
+  CONDUCTOR_AUTO_START_KEYS,
   CONDUCTOR_KEYS,
   CONDUCTOR_ORCHESTRATOR_TICK_CAPS_KEYS,
   CONDUCTOR_ORCHESTRATOR_TICK_KEYS,
@@ -1487,6 +1488,28 @@ function freshDefaultConductorAutoStart(): ResolvedConductorAutoStartPolicy {
   return Object.freeze({ ...DEFAULT_CONDUCTOR_AUTO_START });
 }
 
+/** The auto start block: the default when absent, its numbers defaulted, `undefined` when malformed. */
+function readConductorAutoStart(block: Record<string, unknown>): ResolvedConductorAutoStartPolicy | undefined {
+  if (!Object.hasOwn(block, 'autoStart')) {
+    return freshDefaultConductorAutoStart();
+  }
+  const value = readOwnDataProperty(block, 'autoStart');
+  if (!isPlainRecordSafe(value) || hasUnknownKeys(value, CONDUCTOR_AUTO_START_KEYS)) {
+    return undefined;
+  }
+  const enabled = readOwnDataProperty(value, 'enabled');
+  const limit = (field: 'maxPerPass' | 'staleAfterDays'): number | undefined =>
+    Object.hasOwn(value, field)
+      ? readBoundedInteger(readOwnDataProperty(value, field), CONDUCTOR_AUTO_START_BOUNDS[field])
+      : DEFAULT_CONDUCTOR_AUTO_START[field];
+  const maxPerPass = limit('maxPerPass');
+  const staleAfterDays = limit('staleAfterDays');
+  if (typeof enabled !== 'boolean' || maxPerPass === undefined || staleAfterDays === undefined) {
+    return undefined;
+  }
+  return Object.freeze({ enabled, maxPerPass, staleAfterDays });
+}
+
 function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
   return Object.freeze({
     enabled: false,
@@ -1619,6 +1642,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   if (orchestratorTick === undefined) {
     return freshDefaultConductorPolicy();
   }
+  const autoStart = readConductorAutoStart(block);
+  if (autoStart === undefined) {
+    return freshDefaultConductorPolicy();
+  }
   let approvedTtlMinutes: number | undefined;
   if (Object.hasOwn(block, 'workOrders')) {
     const workOrders = readOwnDataProperty(block, 'workOrders');
@@ -1722,7 +1749,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     orchestratorTick,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
-    autoStart: freshDefaultConductorAutoStart(),
+    autoStart,
   });
 }
 
