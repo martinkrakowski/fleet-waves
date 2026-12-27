@@ -1250,7 +1250,7 @@ unknown, and exits 1, when any registered runner has no heartbeat age. runners d
 credential-mode line is never probed there, stays UNKNOWN and does not change the
 verdict. Run 'fleet-v2 runners --help'.
 
-The tui group opens the shared terminal shell: Runs is read in-process from the local state stores; Questions and Permissions read and, after an explicit confirmation, answer two-way questions and give permission verdicts over /v1 when FLEET_API_URL is set. Run 'fleet-v2 tui --help'.
+The tui group opens the shared terminal shell: Runs and To-do are read in-process from the local state stores; Questions and Permissions read and, after an explicit confirmation, answer two-way questions and give permission verdicts over /v1 when FLEET_API_URL is set; Watch reads one lane run's redacted output incrementally and is strictly read-only. Run 'fleet-v2 tui --help'.
 
 The lane group runs the lane diff check over one worktree (read-only, findings
 carry path, line and rule name only): lane diff-check <worktree>
@@ -1306,7 +1306,7 @@ Commands:
   spend markers --month <YYYY-MM>
   spend clear-marker --month <YYYY-MM> --marker <64 hex> [--allow-unrecorded]
   lane diff-check <worktree> --allowed-path-prefixes '<json array>' [--base <value>]
-  tui [--thread-id <id>]
+  tui [--thread-id <id>] [--run-id <id>]
   brief prepare --acceptanceSpec '<json>' [--allowedPathPrefixes '["packages/x/src"]'] [--seatPlan '<json>' | --seatPlanFromInstallation] [--firstPassSeat auto]
   capacity reserve
   attempt dispatch|reconcile|stop|collect|usage|fix|next-seat|accept|auto-merge|cancel-prepared|explain
@@ -1733,6 +1733,8 @@ export async function runCli(
         ...(tuiOptions?.token !== undefined ? { token: tuiOptions.token } : {}),
         ...(tuiOptions?.sessionSecret !== undefined ? { sessionSecret: tuiOptions.sessionSecret } : {}),
         ...(tuiOptions?.threadId !== undefined ? { threadId: tuiOptions.threadId } : {}),
+        ...(tuiOptions?.runId !== undefined ? { runId: tuiOptions.runId } : {}),
+        ...(tuiOptions?.watchRun !== undefined ? { watchRun: tuiOptions.watchRun } : {}),
         ...(tuiOptions?.interactive !== undefined ? { interactive: tuiOptions.interactive } : {}),
         ...(tuiOptions?.render !== undefined ? { render: tuiOptions.render } : {}),
         ...(tuiOptions?.nowIso !== undefined ? { nowIso: tuiOptions.nowIso } : {}),
