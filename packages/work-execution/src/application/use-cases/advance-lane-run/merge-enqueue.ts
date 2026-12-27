@@ -22,8 +22,7 @@ import { ciWaitLimitReached } from '../../../domain/lane-run-records.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
-import { MERGE_DROP_REASONS, MERGE_QUEUE_ORDER_CAP } from '../../../domain/merge-queue-records.js';
-import { readBoundedDenseArray } from '../../../domain/plain-record-reads.js';
+import { MERGE_DROP_REASONS } from '../../../domain/merge-queue-records.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult } from './step-context.js';
 
@@ -396,9 +395,7 @@ async function enqueueEntry(
  * the enqueue. An open intent is the reconcile's, so an intent found here is settled: its spent
  * key is never written again and the run parks. Before its own enqueue the step reads the queue
  * once: an other-name entry of its pull request and head is never written beside (merged ends
- * the run merged, live parks it visibly, terminal frees the own enqueue). That listing is bounded
- * by the queue's own capacity: a longer one is unreadable, so the run waits instead of enqueuing
- * beside a queue it could not read whole.
+ * the run merged, live parks it visibly, terminal frees the own enqueue).
  */
 export async function performMergeEnqueue(
   ctx: AdvanceStepContext,
@@ -437,14 +434,10 @@ export async function performMergeEnqueue(
   } catch {
     return WAIT;
   }
-  // The listing is bounded by the queue's own capacity (`MERGE_QUEUE_ORDER_CAP`): a longer
-  // listing is refused in O(1), before any row is read or any matching row is copied into a
-  // view, so a huge queue can never exhaust the conductor before the enqueue.
-  const listing = readBoundedDenseArray(rawEntries, MERGE_QUEUE_ORDER_CAP);
-  if (listing === null) {
+  if (!Array.isArray(rawEntries)) {
     return WAIT;
   }
-  const views = viewsOfList(listing.array, inputs.repository, inputs.pullRequest, false);
+  const views = viewsOfList(rawEntries, inputs.repository, inputs.pullRequest, false);
   if (views === null) {
     return WAIT;
   }

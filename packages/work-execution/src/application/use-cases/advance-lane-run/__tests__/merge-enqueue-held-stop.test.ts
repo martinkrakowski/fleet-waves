@@ -414,7 +414,7 @@ describe('AdvanceLaneRunUseCase force stop of a held run', () => {
     expect(wired.drops).toEqual([]);
   });
 
-  it.each(['queued', 'merging'])('enters stopped and leaves an entry held only under the other repository name %s', async (state) => {
+  it.each(['queued', 'merging'])('enters stopped without a drop when the only entry is under the other repository name and %s', async (state) => {
     const wired = await heldRun();
     Object.assign(wired.deps, { forgeRepository: { owner: 'martinkrakowski', repo: 'fleet-waves' } });
     wired.queue[0] = heldEntry({ repository: { owner: 'martinkrakowski', repo: 'fleet-v2' }, state, reason: null });
