@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { FleetCliRuntime } from '../composition.js';
 import { conductorCommand, type ConductorCliOptions } from '../conductor.js';
-import { PARKED_HOLDS_MAX_LANDED_READS } from '../conductor-parked-holds.js';
+import { PARKED_HOLDS_MAX_JOURNAL_READS, PARKED_HOLDS_MAX_LANDED_READS, PARKED_HOLDS_MAX_ROWS, PARKED_HOLDS_MAX_WAITING } from '../conductor-parked-holds.js';
 import type { CliIo } from '../index.js';
 
 const NOW = '2026-01-01T12:00:00.000Z';
@@ -11,6 +11,8 @@ const RUN = `run-${'1'.padStart(26, '0')}`;
 const HEAD = 'a'.repeat(40);
 const BASE = 'b'.repeat(40);
 const MAIN = 'c'.repeat(40);
+const BRANCH = `fleet/${RUN}`;
+const localTip = (head: string, branch: string | null = BRANCH) => ({ outcome: 'listed', worktrees: [{ path: '/w', head, branch, locked: false, prunable: false }] });
 const options = { now: () => NOW } as ConductorCliOptions;
 
 interface Setup {
@@ -24,14 +26,20 @@ interface Setup {
   readonly listed?: unknown;
   readonly files?: unknown;
   readonly runs?: number;
+  /** The worktrees git lists, and what the remote says of the run's own branch. */
+  readonly local?: unknown;
+  readonly remote?: unknown;
+  readonly waiting?: number;
 }
 
 function setup(over: Setup = {}) {
   const order = (id: string, prerequisiteWorkOrderIds: string[] = []) => ({
-    id, state: 'approved', repository: 'https://github.com/o/r.git', baseBranch: 'main', baseCommit: BASE,
+    id, projectId: 'p', state: 'approved', repository: 'https://github.com/o/r.git', baseBranch: 'main', baseCommit: BASE,
     ownedPaths: ['src/a.ts'], prerequisiteWorkOrderIds, createdAtIso: '2026-01-01T11:00:00.000Z',
   });
   const waiting = { stage: 'held', workOrderId: 'wo-b', blockerKind: 'active-work-order', blockerId: 'wo-a', heldAtIso: '2026-01-01T11:30:00.000Z', request: { ownedPaths: ['src/a.ts'] } };
+  const runIds = Array.from({ length: over.runs ?? 1 }, (_, index) => `run-${String(index + 1).padStart(26, '0')}`);
+  const readRemoteBranchHead = vi.fn(async () => over.remote ?? { outcome: 'read', headSha: HEAD });
   const containsCommit = vi.fn(async () => over.contains ?? { outcome: 'answered', contains: true });
   const listForRuns = vi.fn(async (ids: readonly string[]) => new Map(ids.map((runId) => [runId, [
     { version: 1, entryId: 'e1', runId, kind: 'conduct', key: null, state: 'parked', recordedAtIso: '2026-01-01T10:00:00.000Z' },
@@ -39,25 +47,30 @@ function setup(over: Setup = {}) {
   const runtime = {
     execution: {
       workOrderRepository: { listWorkOrdersByProject: async () => [order('wo-a'), ...(over.dependent ? [order('wo-c', ['wo-a'])] : [])] },
-      heldWorkOrderRepository: { listHeldWorkOrders: async () => over.held ?? { outcome: 'ok', records: [waiting] } },
+      heldWorkOrderRepository: { listHeldWorkOrders: async () => over.held ?? { outcome: 'ok', records: Array.from({ length: over.waiting ?? 1 }, () => waiting) } },
       executionJournal: { listActiveReservations: async () => [] },
-      attemptRepository: { findAttemptById: async () => ({ worktreePath: '/w', baseCommit: BASE, artifacts: over.artifacts ?? { headCommit: HEAD, commitsSinceBase: [HEAD] } }) },
+      attemptRepository: { findAttemptById: async () => ({ worktreePath: '/w', baseCommit: BASE, runner: { hostName: 'h' }, artifacts: over.artifacts ?? { headCommit: HEAD, commitsSinceBase: [HEAD] } }) },
       forgeRead: {
         readBaseBranchCiState: async () => over.base ?? { outcome: 'found', baseBranch: 'main', headSha: MAIN },
         containsCommit,
         listMergedPullRequestsSince: async () => over.listed ?? { outcome: 'listed', pullRequests: [{ number: 7, headRef: 'x', headRefOid: HEAD, baseRefName: 'main', ...over.pullRequest }] },
         readPullRequestChangedFiles: async () => over.files ?? { outcome: 'found', files: ['src/a.ts'] },
       },
-      workspace: { inspectWorktree: async () => ({ checkedOutCommit: HEAD, uncommittedPaths: [], untrackedPaths: [], ...over.worktree }) },
+      workspace: {
+        inspectWorktree: async () => ({ checkedOutCommit: HEAD, uncommittedPaths: [], untrackedPaths: [], ...over.worktree }),
+        listWorktrees: async () => over.local ?? { outcome: 'listed', worktrees: runIds.map((runId) => ({ path: '/w', head: HEAD, branch: `fleet/${runId}`, locked: false, prunable: false })) },
+      },
     },
     conductor: {
-      laneRunRepository: { list: async () => Array.from({ length: over.runs ?? 1 }, (_, index) => ({
-          runId: `run-${String(index + 1).padStart(26, '0')}`, workOrderId: 'wo-a', attemptIds: ['attempt-0', 'attempt-1'], parked: { reason: 'gate-unrelated' },
+      laneRunRepository: { list: async () => runIds.map((runId) => ({
+          runId, workOrderId: 'wo-a', attemptIds: ['attempt-0', 'attempt-1'], parked: { reason: 'gate-unrelated' },
         })) },
       laneRunJournal: { listForRuns },
+      profileRead: { readProjectProfile: async () => ({ clones: { h: { path: '/clone' } } }) },
+      readRemoteBranchHead,
     },
   } as unknown as FleetCliRuntime;
-  return { runtime, containsCommit };
+  return { runtime, containsCommit, listForRuns, readRemoteBranchHead };
 }
 
 async function status(runtime: FleetCliRuntime, extra: readonly string[] = []) {
@@ -98,7 +111,13 @@ describe('conductor status --parked-holds', () => {
     ['unknown', 'the pull request changed none of the files', { files: { outcome: 'found', files: ['src/a.tsx'] } }],
     ['unknown', 'the changed files cannot be read', { files: { outcome: 'unknown', reason: 'x' } }],
     ['unknown', 'the merged list is partial', { listed: { outcome: 'unavailable', reason: 'x' } }],
-    ['no', 'the branch has a commit made after the collection', { worktree: { checkedOutCommit: MAIN } }],
+    ['unknown', 'the worktree has another commit checked out', { worktree: { checkedOutCommit: MAIN } }],
+    ['unknown', 'the local branch has a newer commit', { local: localTip(MAIN) }],
+    ['unknown', 'the worktree is detached, so the local tip is not known', { local: localTip(HEAD, null) }],
+    ['unknown', 'the worktrees cannot be listed', { local: { outcome: 'unknown', reason: 'x' } }],
+    ['unknown', 'the remote branch has a newer commit', { remote: { outcome: 'read', headSha: MAIN } }],
+    ['unknown', 'the remote branch cannot be read', { remote: { outcome: 'unknown', reason: 'x' } }],
+    ['unknown', 'the remote branch is gone and the merged pull request had another one', { remote: { outcome: 'read', headSha: null } }],
     ['no', 'the worktree has an uncommitted edit', { worktree: { uncommittedPaths: ['src/a.ts'] } }],
     ['no', 'the worktree has a new file', { worktree: { untrackedPaths: ['src/b.ts'] } }],
     ['unknown', 'the run made no commit', { artifacts: { headCommit: HEAD, commitsSinceBase: [] } }],
@@ -116,6 +135,49 @@ describe('conductor status --parked-holds', () => {
       expect(await status(runtime)).toEqual({ code: 0, document: { outcome: 'listed', parkedHolds: [{ ...ROW, landed: 'unknown' }] } });
     },
   );
+
+  it('takes the merged pull request of the run\'s own branch as its last remote tip once that branch is deleted', async () => {
+    const { document } = await status(setup({ remote: { outcome: 'read', headSha: null }, pullRequest: { headRef: BRANCH } }).runtime);
+    expect(document.parkedHolds[0].landed).toBe('yes');
+  });
+
+  it('reads both tips of the run\'s own branch in its recorded clone', async () => {
+    const { runtime, readRemoteBranchHead } = setup();
+    await status(runtime);
+    expect(readRemoteBranchHead).toHaveBeenCalledWith({ repositoryRoot: '/clone', branchName: BRANCH, projectId: 'p', recordedHost: { hostName: 'h' } });
+  });
+
+  it('says unknown when the local or the remote tip read throws', async () => {
+    const fail = async () => { throw new Error('offline'); };
+    const local = setup().runtime;
+    Object.assign(local.execution.workspace, { listWorktrees: fail });
+    const remote = setup().runtime;
+    Object.assign(remote.conductor, { readRemoteBranchHead: fail });
+    for (const runtime of [local, remote]) {
+      expect((await status(runtime)).document.parkedHolds[0].landed).toBe('unknown');
+    }
+  });
+
+  it('shows a bounded number of rows and says how many more there are', async () => {
+    const { document } = await status(setup({ runs: PARKED_HOLDS_MAX_ROWS + 3 }).runtime);
+    expect(document.parkedHolds).toHaveLength(PARKED_HOLDS_MAX_ROWS);
+    expect(document.more).toBe('3 more not shown');
+    expect(document.unread).toBeUndefined();
+  });
+
+  it('reads a bounded number of journals and says how many runs it did not read', async () => {
+    const { runtime, listForRuns } = setup({ runs: PARKED_HOLDS_MAX_JOURNAL_READS + 4 });
+    const { document } = await status(runtime);
+    expect(listForRuns.mock.calls.map(([ids]) => ids.length)).toEqual([PARKED_HOLDS_MAX_JOURNAL_READS]);
+    expect(document.more).toBe(`${PARKED_HOLDS_MAX_JOURNAL_READS - PARKED_HOLDS_MAX_ROWS} more not shown`);
+    expect(document.unread).toBe('4 more not read, some may be parked');
+  });
+
+  it('shows a bounded number of waiting orders in a row', async () => {
+    const [row] = (await status(setup({ waiting: PARKED_HOLDS_MAX_WAITING + 2 }).runtime)).document.parkedHolds;
+    expect(row.waiting).toHaveLength(PARKED_HOLDS_MAX_WAITING);
+    expect(row.waitingMore).toBe('2 more not shown');
+  });
 
   it('asks the forge about 20 runs and lists the others as unknown', async () => {
     const { runtime, containsCommit } = setup({ runs: PARKED_HOLDS_MAX_LANDED_READS + 2 });

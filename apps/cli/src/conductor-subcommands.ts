@@ -174,12 +174,14 @@ unfinished runs themselves.
 
 conductor status --parked-holds is read-only: it lists the parked runs that others wait for, with
 the waiting work orders, the files and the minutes. landed is yes only when a merged pull request
-carried exactly the run's last commit, that commit is on the base branch and the run's worktree has
-nothing newer; it is no when some of its work is not there as the run made it, and unknown when that
+carried exactly the run's last commit, that commit is on the base branch and is still the tip of the
+run's branch, locally and on the remote, and the run's worktree has no edits; it is no when the
+commit is not on the base branch or the worktree has edits, and unknown when that
 cannot be told. Only a yes names the command that closes the run: a stop frees its files and ends its
 order as stopped; an order that waits for the merge needs close-work-order instead, which takes only
 the run's own pull request or branch. Both are refused while a driver lease is live. The first 20 runs
-are checked, the others are unknown. It exits 0, 1 when a store cannot be read and 2 on a usage error.`,
+are checked, the others are unknown. At most 200 journals are read and 50 rows with 20 waiting
+orders each are shown; more and unread say how many are left out. It exits 0, 1 when a store cannot be read and 2 on a usage error.`,
     claims: (argv) => argv.includes('--summary') || argv.includes('--parked-holds'),
     run: (argv, io, runtime, options) =>
       argv.includes('--summary')
