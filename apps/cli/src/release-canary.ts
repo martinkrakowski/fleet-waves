@@ -2,11 +2,12 @@
  * Drives one fixed test order through a build under test: the build's own command line starts the order, the build's
  * own API says what happened, and every fact that cannot be read is a missing fact and never a good one. The child
  * gets only the named variables; no value of them is read, printed or stored. The output of a child is kept within
- * its limit while it streams, and a child that writes more is ended by its process id. The API of the build is always
- * closed again; the run folder and the fix session a pass may have started belong to the next unit.
+ * its limit while it streams, and every child is ended with its whole process group. The API of the build is always
+ * closed again. The run folder is removed after a pass and kept otherwise, for someone to read; the fix session a pass
+ * may have started belongs to the next unit.
  */
 
-import { chmodSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { types } from 'node:util';
 
@@ -18,6 +19,7 @@ import type { CanaryProbeCheck, CanaryRunView } from './release-canary-api-calls
 import { hasReservedKey, type CanaryCallResult } from './release-canary-answer.js';
 import {
   buildCanaryRequests,
+  CANARY_CHECK,
   canaryInstallationProblem,
   canaryVerdict,
   checkCanaryStateDir,
@@ -39,13 +41,14 @@ export const MAX_CANARY_CHILD_BYTES = 1024 * 1024;
 const CHILD_LIMIT_MS = 120_000;
 /** The limit of one child call that runs a pass. */
 const PASS_LIMIT_MS = 300_000;
+/** The wait for the end of a child after it was told to end. */
+const END_LIMIT_MS = 10_000;
 /** The wait between two passes. */
 const POLL_MS = 10_000;
 /** The variables of the operator that the child gets; every other one stays out of it. */
 const CHILD_VARIABLES = [
   'PATH',
   'HOME',
-  'TMPDIR',
   'OCM_HOST',
   'OCM_REMOTE_PORT',
   'FLEET_WORKTREE_SSH_HOST',
@@ -53,6 +56,8 @@ const CHILD_VARIABLES = [
 ] as const;
 /** The release of the build under test names the run folder; it never names a path of its own. */
 const SHA_PATTERN = /^[0-9a-fA-F]{7,64}$/;
+/** The name of a run folder. */
+const RUN_FOLDER_PATTERN = /^[0-9a-fA-F]{7,64}-\d{8}t\d{6}$/;
 
 // ---------------------------------------------------------------------------------------------------------------
 // The parts the caller injects
@@ -60,7 +65,8 @@ const SHA_PATTERN = /^[0-9a-fA-F]{7,64}$/;
 export interface CanaryClock {
   /** The wall clock of the run, in milliseconds. */
   readonly now: () => number;
-  readonly wait: (ms: number) => Promise<void>;
+  /** Settles after `ms`, or at once when `signal` aborts; it leaves no timer behind then. */
+  readonly wait: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 export interface CanaryChildCommand {
@@ -88,7 +94,7 @@ export interface CanaryChildResult {
 export interface CanaryChildHandle {
   /** `undefined` when the child was never started. */
   readonly pid: number | undefined;
-  /** Settles when the child ends. */
+  /** Settles when the child has ended and its output is closed. */
   readonly done: Promise<CanaryChildResult>;
 }
 
@@ -102,10 +108,10 @@ export interface CanaryApiOpenInput {
 export interface CanaryRunDeps {
   /**
    * Starts one child of the build under test and hands its output over in pieces, as it comes; the starter keeps no
-   * copy of it. The starter ends only the child it started, by its process id, and never by a name.
+   * copy of it. The child leads a process group of its own.
    */
   readonly start: (spec: CanaryChildSpec) => CanaryChildHandle;
-  /** Ends one child that this run started, by its process id. */
+  /** Ends the process group of one child that this run started, by the child's process id; the child may be gone. */
   readonly kill: (pid: number) => void;
   /** Opens the API of the build under test for one run folder. */
   readonly openApi: (input: CanaryApiOpenInput) => Promise<OpenCanaryApiResult>;
@@ -138,8 +144,10 @@ export interface CanaryRunResult {
   readonly seconds: number;
   /** The cost of the lane; `null` when it is not known, never 0. */
   readonly laneCostUsd: number | null;
-  /** The folder of this run; a guard refuses before it is made. */
-  readonly runFolder: string;
+  /** The folder of this run, kept for someone to read; `null` when it is gone after a pass or was never made. */
+  readonly runFolder: string | null;
+  /** The folders of earlier runs in the work folder. They are reported and never removed. */
+  readonly leftovers: readonly string[];
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -214,6 +222,7 @@ interface Prepared {
   readonly runFolder: string;
   readonly stateDir: string;
   readonly ghDir: string;
+  readonly tmpDir: string;
   readonly briefPath: string;
   readonly requestPath: string;
   readonly config: CanaryConfig;
@@ -221,9 +230,10 @@ interface Prepared {
   readonly env: Readonly<Record<string, string>>;
 }
 
-type PrepareResult =
+type PrepareResult = { readonly leftovers: readonly string[] } & (
   | { readonly ok: true; readonly prepared: Prepared }
-  | { readonly ok: false; readonly guard: 'config-invalid' | 'state-dir-refused' };
+  | { readonly ok: false; readonly guard: 'config-invalid' | 'state-dir-refused' }
+);
 
 /** The operator's file of the test order, read within its own limit; `null` when it cannot be used. */
 function readConfigFile(path: string): CanaryConfig | null {
@@ -244,15 +254,18 @@ function readInstallationFile(path: string): CanaryInstallation | null {
   return load.installation;
 }
 
-/** The variables of the child: the named ones of the operator, plus the two of the test. */
-function childEnv(input: CanaryRunInput, installationFile: string, ghDir: string): Record<string, string> {
+/** The variables of the child: the named ones of the operator, plus those of the test, whose folders are its own. */
+function childEnv(input: CanaryRunInput, installationFile: string, runFolder: string): Record<string, string> {
   const env: Record<string, string> = {};
   for (const name of CHILD_VARIABLES) {
     const value = input.env[name];
     if (typeof value === 'string') env[name] = value;
   }
   env['FLEET_INSTALLATION_FILE'] = installationFile;
-  env['GH_CONFIG_DIR'] = ghDir;
+  env['GH_CONFIG_DIR'] = join(runFolder, 'gh-config');
+  // Without these two the build writes its gate jobs under HOME and its scratch files into the shared folder.
+  env['FLEET_GATE_JOBS_DIR'] = join(runFolder, 'gate-jobs');
+  env['TMPDIR'] = join(runFolder, 'tmp');
   return env;
 }
 
@@ -289,14 +302,26 @@ function realPath(path: string): string | null {
   for (;;) {
     try {
       const real = realpathSync(current);
-      return missing.length === 0 ? real : join(real, ...missing.reverse());
+      return join(real, ...missing);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || hasEntry(current)) return null;
       const parent = dirname(current);
       if (parent === current) return null;
-      missing.push(basename(current));
+      missing.unshift(basename(current));
       current = parent;
     }
+  }
+}
+
+/** The run folders in the work folder. */
+function runFoldersIn(workDir: string): readonly string[] {
+  try {
+    return readdirSync(workDir)
+      .filter((name) => RUN_FOLDER_PATTERN.test(name))
+      .sort((left, right) => (left < right ? -1 : 1))
+      .map((name) => join(workDir, name));
+  } catch {
+    return [];
   }
 }
 
@@ -305,29 +330,33 @@ function prepare(input: CanaryRunInput, stamp: string, namedFolder: string): Pre
   const installationFile = resolve(input.installationFile);
   const config = SHA_PATTERN.test(input.sha) ? readConfigFile(resolve(input.configFile)) : null;
   if (config === null || canaryInstallationProblem(readInstallationFile(installationFile)) !== null) {
-    return { ok: false, guard: 'config-invalid' };
+    return { ok: false, guard: 'config-invalid', leftovers: [] };
   }
   // From here on only the real path is used, so that a link that is changed later leads nowhere else.
   const runFolder = realPath(namedFolder);
   const forbidden = config.forbiddenStateDirs.map(realPath).filter((dir) => dir !== null);
   const known = runFolder !== null && forbidden.length === config.forbiddenStateDirs.length;
-  if (!known || !checkCanaryStateDir({ candidate: runFolder, forbidden }).ok || !makeRunFolder(runFolder)) {
-    return { ok: false, guard: 'state-dir-refused' };
+  if (!known || !checkCanaryStateDir({ candidate: runFolder, forbidden }).ok) {
+    return { ok: false, guard: 'state-dir-refused', leftovers: [] };
   }
-  const ghDir = join(runFolder, 'gh-config');
+  // Only a folder that is not forbidden is read, and before the folder of this run is in it.
+  const leftovers = runFoldersIn(dirname(runFolder));
+  if (!makeRunFolder(runFolder)) return { ok: false, guard: 'state-dir-refused', leftovers };
   return {
     ok: true,
+    leftovers,
     prepared: {
       build: resolve(input.build),
       installationFile,
       runFolder,
       stateDir: join(runFolder, 'state'),
-      ghDir,
+      ghDir: join(runFolder, 'gh-config'),
+      tmpDir: join(runFolder, 'tmp'),
       briefPath: join(runFolder, 'brief.md'),
       requestPath: join(runFolder, 'brief-request.json'),
       config,
       stamp,
-      env: childEnv(input, installationFile, ghDir),
+      env: childEnv(input, installationFile, runFolder),
     },
   };
 }
@@ -335,15 +364,23 @@ function prepare(input: CanaryRunInput, stamp: string, namedFolder: string): Pre
 // ---------------------------------------------------------------------------------------------------------------
 // The children of the build
 
-const TIMED_OUT = Symbol('timed-out');
-
-/** Ends one child that this run started, by its process id. */
-function endChild(deps: CanaryRunDeps, pid: number | undefined): void {
+/** Ends the process group of one child, by the child's process id. */
+function endGroup(deps: CanaryRunDeps, pid: number | undefined): void {
   if (pid === undefined) return;
   try {
     deps.kill(pid);
   } catch {
-    // The child may have ended on its own.
+    // Everything in the group may have ended on its own.
+  }
+}
+
+/** How the child ended, or `null` when it did not end within `ms` on the clock of the run. */
+async function endWithin(deps: CanaryRunDeps, handle: CanaryChildHandle, ms: number): Promise<CanaryChildResult | null> {
+  const ended = new AbortController();
+  try {
+    return await Promise.race([handle.done, deps.clock.wait(ms, ended.signal).then(() => null)]);
+  } finally {
+    ended.abort();
   }
 }
 
@@ -379,28 +416,30 @@ function boundedOutput(limitBytes: number, onOverLimit: () => void): BoundedOutp
   return { add, text: () => chunks.join(''), overLimit: () => over };
 }
 
+/** What one child left: `exitCode` is `null` unless it ended by itself, within its limits. */
+interface ChildAnswer {
+  readonly exitCode: number | null;
+  /** The output, or `null` when there is no answer to read. */
+  readonly text: string | null;
+}
+
 /**
- * Runs one child of the build and gives its output, or `null` when there is no answer to read: a child that writes
- * more than the limit or does not end within `limitMs` is ended by its process id.
+ * Runs one child of the build. A child that writes more than the limit or does not end within `limitMs` is ended, and
+ * so is whatever a child leaves in its process group when it ends. The next step does not begin before the end of the
+ * child is seen, or its own limit has passed.
  */
-async function callChild(deps: CanaryRunDeps, command: CanaryChildCommand, limitMs: number): Promise<string | null> {
+async function callChild(deps: CanaryRunDeps, command: CanaryChildCommand, limitMs: number): Promise<ChildAnswer> {
   const started: { pid: number | undefined } = { pid: undefined };
-  const output = boundedOutput(MAX_CANARY_CHILD_BYTES, () => endChild(deps, started.pid));
+  const output = boundedOutput(MAX_CANARY_CHILD_BYTES, () => endGroup(deps, started.pid));
   const handle = deps.start({ ...command, maxOutputBytes: MAX_CANARY_CHILD_BYTES, onOutput: output.add });
   started.pid = handle.pid;
   // A child that wrote over the limit before its process id was known is ended now.
-  if (output.overLimit()) endChild(deps, handle.pid);
-  let timer: NodeJS.Timeout | undefined;
-  const limit = new Promise<typeof TIMED_OUT>((resolveLimit) => {
-    timer = setTimeout(() => resolveLimit(TIMED_OUT), limitMs);
-  });
-  try {
-    if ((await Promise.race([handle.done, limit])) !== TIMED_OUT) return output.overLimit() ? null : output.text();
-    endChild(deps, handle.pid);
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+  if (output.overLimit()) endGroup(deps, handle.pid);
+  const end = await endWithin(deps, handle, limitMs);
+  endGroup(deps, handle.pid);
+  if (end === null) await endWithin(deps, handle, END_LIMIT_MS);
+  if (end === null || end.signal !== null || output.overLimit()) return { exitCode: null, text: null };
+  return { exitCode: end.exitCode, text: output.text() };
 }
 
 function cliEntry(build: string): string {
@@ -449,6 +488,7 @@ function partsWithout(api: CanaryFacts['api']): RunParts {
     gate: null,
     reviews: [],
     timedOut: false,
+    passBroken: false,
     laneSessionActive: null,
   };
 }
@@ -474,12 +514,12 @@ function hostReachableOf(
   return null;
 }
 
-/** The gate at the collected head: one failure is a failure, no receipt is no gate at all. */
-function gateOf(receipts: readonly { readonly result: string }[]): CanaryFacts['gate'] {
-  if (receipts.length === 0) return null;
+/** The gate at the collected head: any failure is one, and only the check of the test order itself can pass it. */
+function gateOf(receipts: readonly { readonly procedureName: string; readonly result: string }[]): CanaryFacts['gate'] {
   if (receipts.some((receipt) => receipt.result === 'fail')) return 'fail';
-  if (receipts.every((receipt) => receipt.result === 'pass')) return 'pass';
-  return 'unknown';
+  const own = receipts.filter((receipt) => receipt.procedureName === CANARY_CHECK);
+  if (own.length === 0) return null;
+  return own.every((receipt) => receipt.result === 'pass') ? 'pass' : 'unknown';
 }
 
 /** Whether the session of the attempt still runs; `null` when the state says nothing about it. */
@@ -540,24 +580,26 @@ function shouldStop({ run, reviews }: DrivenFacts['parts']): boolean {
 
 /**
  * Drives the run until it says enough or the deadline has passed. The deadline is checked again after a pass: one
- * that ends too late is read, but it is no answer in time.
+ * that ends too late is read, but it is no answer in time. After a pass that broke there is no other one.
  */
 async function drive(
   deps: CanaryRunDeps,
   api: CanaryApi,
   prepared: Prepared,
   ids: { readonly runId: string; readonly attemptId: string },
-): Promise<DrivenFacts & { readonly timedOut: boolean }> {
+): Promise<DrivenFacts & Pick<RunParts, 'timedOut' | 'passBroken'>> {
   const pass = cliSpec(prepared, ['conductor', 'run', '--live', '--once', '--max-active-runs', '1']);
   const deadlineAt = deps.clock.now() + prepared.config.timeLimitSeconds * 1000;
   for (;;) {
-    await callChild(deps, pass, PASS_LIMIT_MS);
+    const passBroken = (await callChild(deps, pass, PASS_LIMIT_MS)).exitCode !== 0;
     const facts = await readFacts(api, ids.runId, ids.attemptId);
-    if (deps.clock.now() >= deadlineAt) return { ...facts, timedOut: true };
-    if (shouldStop(facts.parts)) return { ...facts, timedOut: false };
+    const timedOut = deps.clock.now() >= deadlineAt;
+    if (passBroken || timedOut || shouldStop(facts.parts)) return { ...facts, timedOut, passBroken };
     await deps.clock.wait(POLL_MS);
     // The session can have ended during the wait, so it is read again before the deadline is put down to it.
-    if (deps.clock.now() >= deadlineAt) return { ...(await readFacts(api, ids.runId, ids.attemptId)), timedOut: true };
+    if (deps.clock.now() >= deadlineAt) {
+      return { ...(await readFacts(api, ids.runId, ids.attemptId)), timedOut: true, passBroken };
+    }
   }
 }
 
@@ -572,17 +614,22 @@ function isFile(path: string): boolean {
   }
 }
 
-/** The verdict of the facts, with the run's own numbers. */
-function finish(
-  input: CanaryRunInput,
-  parts: RunParts,
-  runFolder: string,
-  startedAt: number,
-  laneCostUsd: number | null = null,
-): CanaryRunResult {
-  const { result, reason, review } = canaryVerdict({ guard: 'ok', ...parts });
-  const seconds = Math.max(0, Math.round((input.deps.clock.now() - startedAt) / 1000));
-  return { result, reason, review, sha: input.sha, seconds, laneCostUsd, runFolder };
+/** What the steps of one run came to; the folder and the time are added at the end. */
+interface Outcome {
+  readonly parts: RunParts;
+  readonly laneCostUsd: number | null;
+}
+
+const withoutCost = (parts: RunParts): Outcome => ({ parts, laneCostUsd: null });
+
+/** Removes the run folder that this run made; the folder when something of it is left. */
+function removeRunFolder(runFolder: string): string | null {
+  try {
+    rmSync(runFolder, { recursive: true, force: true });
+    return hasEntry(runFolder) ? runFolder : null;
+  } catch {
+    return runFolder;
+  }
 }
 
 /** Registers the project and the work order of the test and probes the dispatcher host. */
@@ -597,31 +644,51 @@ async function register(api: CanaryApi, prepared: Prepared, requests: CanaryRequ
   };
 }
 
+/** The start of the order: a start says that it is one with exit code 0, and one that broke is no answer. */
+async function startOrder(deps: CanaryRunDeps, prepared: Prepared): Promise<StartAnswer> {
+  const args = ['conductor', 'start', '--brief-request', prepared.requestPath, '--tier', '1'];
+  const { exitCode, text } = await callChild(deps, cliSpec(prepared, args), CHILD_LIMIT_MS);
+  const answer = startAnswer(readStartOutput(text));
+  const isBroken = answer.fact?.outcome === 'started' && exitCode !== 0;
+  return isBroken ? { fact: null, ids: null } : answer;
+}
+
 /** Starts the order in the build under test and drives it. */
-async function carryOut(
-  input: CanaryRunInput,
-  prepared: Prepared,
-  api: CanaryApi,
-  startedAt: number,
-): Promise<CanaryRunResult> {
-  const { deps } = input;
-  const { config, stamp, briefPath, requestPath, runFolder } = prepared;
+async function carryOut({ deps }: CanaryRunInput, prepared: Prepared, api: CanaryApi): Promise<Outcome> {
+  const { config, stamp, briefPath } = prepared;
   const requests = buildCanaryRequests({ config, stamp, briefPath });
   const registered = await register(api, prepared, requests);
   // The run starts only when the API is ready, the order is registered and the dispatcher host answered its checks.
   const isReady = registered.api === 'ready' && registered.registered && registered.hostReachable === true;
-  if (!isReady || !writeBrief(prepared, requests)) return finish(input, registered, runFolder, startedAt);
-  const startArgs = ['conductor', 'start', '--brief-request', requestPath, '--tier', '1'];
-  const { fact, ids } = startAnswer(readStartOutput(await callChild(deps, cliSpec(prepared, startArgs), CHILD_LIMIT_MS)));
+  if (!isReady || !writeBrief(prepared, requests)) return withoutCost(registered);
+  const { fact, ids } = await startOrder(deps, prepared);
   const parts = { ...registered, start: fact };
-  if (ids === null) return finish(input, parts, runFolder, startedAt);
+  if (ids === null) return withoutCost(parts);
   if (fact?.outcome !== 'started') {
     const abandonArgs = ['conductor', 'start', '--abandon', '--run-id', ids.runId, '--attempt-id', ids.attemptId];
     await callChild(deps, cliSpec(prepared, abandonArgs), CHILD_LIMIT_MS);
-    return finish(input, parts, runFolder, startedAt);
+    return withoutCost(parts);
   }
-  const driven = await drive(deps, api, prepared, ids);
-  return finish(input, { ...parts, ...driven.parts, timedOut: driven.timedOut }, runFolder, startedAt, driven.costUsd);
+  const { parts: driven, costUsd, timedOut, passBroken } = await drive(deps, api, prepared, ids);
+  return { parts: { ...parts, ...driven, timedOut, passBroken }, laneCostUsd: costUsd };
+}
+
+/** Opens the API of the build, carries the order out and closes the API; `isClosed` is false when a part of it is left. */
+async function runInFolder(input: CanaryRunInput, prepared: Prepared): Promise<Outcome & { readonly isClosed: boolean }> {
+  const { build, runFolder, installationFile, env, ghDir, tmpDir } = prepared;
+  if (!isFile(cliEntry(build))) return { ...withoutCost(partsWithout('build-incomplete')), isClosed: true };
+  mkdirSync(tmpDir, { mode: 0o700 });
+  const opened = await input.deps.openApi({ build, runDir: runFolder, installationFile, baseEnv: env });
+  if (!opened.ok) return { ...withoutCost(partsWithout(opened.reason)), isClosed: opened.cleanup === 'done' };
+  let isClosed = false;
+  let outcome: Outcome;
+  try {
+    mkdirSync(ghDir, { recursive: true, mode: 0o700 });
+    outcome = await carryOut(input, prepared, opened.api);
+  } finally {
+    isClosed = (await opened.api.close()) === 'done';
+  }
+  return { ...outcome, isClosed };
 }
 
 /**
@@ -632,21 +699,16 @@ export async function runReleaseCanary(input: CanaryRunInput): Promise<CanaryRun
   const { deps, sha } = input;
   const startedAt = deps.clock.now();
   const stamp = stampOf(startedAt);
-  const namedFolder = join(resolve(input.workDir), `${sha}-${stamp}`);
-  const preparation = prepare(input, stamp, namedFolder);
+  const preparation = prepare(input, stamp, join(resolve(input.workDir), `${sha}-${stamp}`));
+  const { leftovers } = preparation;
   if (!preparation.ok) {
     const reason = preparation.guard;
-    return { result: 'unable', reason, review: 'none', sha, seconds: 0, laneCostUsd: null, runFolder: namedFolder };
+    return { result: 'unable', reason, review: 'none', sha, seconds: 0, laneCostUsd: null, runFolder: null, leftovers };
   }
-  const { prepared } = preparation;
-  const { build, runFolder, installationFile } = prepared;
-  if (!isFile(cliEntry(build))) return finish(input, partsWithout('build-incomplete'), runFolder, startedAt);
-  const opened = await deps.openApi({ build, runDir: runFolder, installationFile, baseEnv: input.env });
-  if (!opened.ok) return finish(input, partsWithout(opened.reason), runFolder, startedAt);
-  try {
-    mkdirSync(prepared.ghDir, { recursive: true, mode: 0o700 });
-    return await carryOut(input, prepared, opened.api, startedAt);
-  } finally {
-    await opened.api.close();
-  }
+  const { runFolder } = preparation.prepared;
+  const { parts, laneCostUsd, isClosed } = await runInFolder(input, preparation.prepared);
+  const { result, reason, review } = canaryVerdict({ guard: 'ok', ...parts });
+  const seconds = Math.max(0, Math.round((deps.clock.now() - startedAt) / 1000));
+  const kept = result === 'pass' && isClosed ? removeRunFolder(runFolder) : runFolder;
+  return { result, reason, review, sha, seconds, laneCostUsd, runFolder: kept, leftovers };
 }

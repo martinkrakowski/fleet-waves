@@ -2,12 +2,14 @@
  * The release canary against the built API and the built command line: every registration, start, pass and abandon is
  * answered by the real thing, so a request that the build refuses fails here. The repository, the state and the home
  * folder are throwaway folders. No program that could reach a network or a model can run: the first folder of `PATH`
- * holds stand-ins that only record their call and fail. A missing build fails; it never skips.
+ * holds stand-ins that only record their call and fail. Where a run is to reach its gate, a script takes the place of
+ * the lane and of the reviewer, behind a server on the loopback address. A missing build fails; it never skips.
  */
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -20,6 +22,10 @@ const HOST = "sample-host";
 const PROJECT = "sample-project";
 const SHA = "abcdef0123456789abcdef0123456789abcdef01";
 const STAND_INS = ["ssh", "gh", "curl", "opencode", "nc"];
+const POLL_MS = 250;
+const E2E = path.join(BUILD, "tests/e2e");
+const OWNED = "scripts/release-canary";
+const REVIEW = "```json\n" + JSON.stringify({ verdict: "PASS", findings: [] }) + "\n```";
 
 interface ChildRecord {
   output: string;
@@ -32,6 +38,9 @@ interface Answer {
 }
 
 let root = "";
+let port = 1;
+/** The entries of the gate jobs folder of the run, as they were at the end of the last child. */
+let gateJobs: string[] = [];
 const running = new Set<ChildProcess>();
 const at = (...parts: string[]): string => path.join(root, ...parts);
 
@@ -60,11 +69,52 @@ function makeFolders(): string {
   return git(at("clone"), "rev-parse", "HEAD");
 }
 
+/** An executable of the first folder of `PATH`. */
+function writeProgram(name: string, ...lines: string[]): void {
+  writeFileSync(at("bin", name), ["#!/bin/sh", ...lines, ""].join("\n"));
+  chmodSync(at("bin", name), 0o755);
+}
+
+/** A loopback server and a client in the place of the lane, which makes one commit, and of the reviewer, which passes it. */
+async function makeLane(): Promise<void> {
+  // The real two only ever ask the loopback address here: no host is configured.
+  for (const name of ["curl", "nc"]) rmSync(at("bin", name));
+  const lane = [
+    `mkdir -p ${OWNED}`,
+    `echo 'export const sum = (a, b) => a + b;' > ${OWNED}/sum.mjs`,
+    `cat > ${OWNED}/sum.test.mjs <<'EOF'`,
+    "import assert from 'node:assert';",
+    "import test from 'node:test';",
+    "import { sum } from './sum.mjs';",
+    "test('adds', () => assert.equal(sum(1, 2), 3));",
+    "EOF",
+    `git add ${OWNED}`,
+    "git -c user.name=sample -c user.email=sample@example.invalid commit -q -m 'add a sum'",
+  ];
+  writeFileSync(at("lane.sh"), lane.join("\n"));
+  const events = [{ type: "step_start", part: { type: "step-start" } }, { type: "text", part: { type: "text", text: REVIEW } }, { type: "step_finish" }];
+  writeFileSync(at("review.jsonl"), events.map((event) => JSON.stringify(event)).join("\n"));
+  writeProgram(
+    "opencode",
+    `case " $* " in *" --agent reviewer "*) exec cat '${at("review.jsonl")}' ;; esac`,
+    `export FAKE_OPENCODE_PIDS_FILE='${at("clients.log")}' FAKE_OPENCODE_LANE_SCRIPT='${at("lane.sh")}' FAKE_OPENCODE_FLIP=1 FAKE_OPENCODE_END=1`,
+    `exec sh '${path.join(E2E, "fake-opencode")}' "$@"`,
+  );
+  // The gate asks the package manager for its version. The real one could load itself from the network into a cache of its
+  // own under HOME, which no variable of the canary reaches; this one leaves a scratch file.
+  writeProgram("yarn", 'touch "$TMPDIR/scratch"', "echo 4.0.0");
+  const server = track(spawn(process.execPath, [path.join(E2E, "fake-opencode-server.mjs")], { stdio: ["ignore", "pipe", "ignore"] }));
+  port = await new Promise<number>((resolve, reject) => {
+    server.once("close", () => reject(new Error("the loopback server ended")));
+    server.stdout?.setEncoding("utf8").once("data", (line: string) => resolve(Number(line.trim().replace("port=", ""))));
+  });
+}
+
 function writeInstallation(): void {
   const seat = { tool: "opencode", costClass: "plan-quota" };
   const runner = {
     kind: "opencode",
-    port: 1,
+    port,
     maxLanes: 1,
     capabilities: {
       networkEgressRestricted: true,
@@ -107,7 +157,7 @@ function writeConfig(baseCommit: string): void {
       firstPass: { id: "seat-first", tool: "opencode", model: "example/implementer-model", agent: "lane" },
       review: { id: "seat-review", model: "example/reviewer-model" },
     },
-    timeLimitSeconds: 60,
+    timeLimitSeconds: 1200,
     forbiddenStateDirs: [at("live-state")],
   };
   writeFileSync(at("config.json"), JSON.stringify(config));
@@ -147,7 +197,7 @@ async function runCanary(): Promise<{ result: CanaryRunResult; children: ChildRe
     start: (spec) => {
       const record: ChildRecord = { output: "", exitCode: null };
       children.push(record);
-      const child = spawn(spec.command, [...spec.args], { cwd: spec.cwd, env: { ...spec.env }, stdio: ["ignore", "pipe", "ignore"] });
+      const child = spawn(spec.command, [...spec.args], { cwd: spec.cwd, env: { ...spec.env }, stdio: ["ignore", "pipe", "ignore"], detached: true });
       track(child);
       child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
         record.output += chunk;
@@ -157,12 +207,14 @@ async function runCanary(): Promise<{ result: CanaryRunResult; children: ChildRe
         child.once("error", () => resolve({ exitCode: null, signal: null }));
         child.once("close", (exitCode, signal) => {
           record.exitCode = exitCode;
+          const [folder = ""] = readdirSync(at("work"));
+          if (existsSync(at("work", folder, "gate-jobs"))) gateJobs = readdirSync(at("work", folder, "gate-jobs"));
           resolve({ exitCode, signal });
         });
       });
       return { pid: child.pid, done };
     },
-    kill: (pid) => [...running].find((child) => child.pid === pid)?.kill("SIGKILL"),
+    kill: (pid) => void process.kill(-pid, "SIGKILL"),
     openApi: async (input) => {
       const opened = await openCanaryApi({
         ...input,
@@ -180,7 +232,14 @@ async function runCanary(): Promise<{ result: CanaryRunResult; children: ChildRe
       });
       return opened.ok ? { ok: true, api: recorded(opened.api, answers) } : opened;
     },
-    clock: { now: () => now, wait: async (ms) => void (now += ms) },
+    clock: {
+      now: () => now,
+      wait: async (ms, signal) => {
+        // The wait between two passes is a short one here; a limit of a child is a real one.
+        await sleep(signal === undefined ? POLL_MS : ms, undefined, { signal }).catch(() => undefined);
+        if (signal === undefined) now += ms;
+      },
+    },
   };
   const result = await runReleaseCanary({
     build: BUILD,
@@ -188,7 +247,7 @@ async function runCanary(): Promise<{ result: CanaryRunResult; children: ChildRe
     configFile: at("config.json"),
     installationFile: at("installation.json"),
     workDir: at("work"),
-    env: { PATH: `${at("bin")}:${process.env["PATH"] ?? ""}`, HOME: at("home"), TMPDIR: at("tmp"), OCM_REMOTE_PORT: "1" },
+    env: { PATH: `${at("bin")}:${process.env["PATH"] ?? ""}`, HOME: at("home"), TMPDIR: at("tmp"), OCM_REMOTE_PORT: String(port) },
     deps,
   });
   return { result, children, answers };
@@ -198,6 +257,8 @@ beforeEach(() => {
   for (const entry of ["apps/api/.output/server/index.mjs", "apps/cli/dist/bin.js"]) {
     if (!existsSync(path.join(BUILD, entry))) throw new Error(`build output missing: ${entry}`);
   }
+  port = 1;
+  gateJobs = [];
   root = realpathSync(mkdtempSync(path.join(tmpdir(), "release-canary-built-")));
   writeConfig(makeFolders());
   writeInstallation();
@@ -205,10 +266,13 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const child of running) child.kill("SIGKILL");
-  // A test may have taken the right to write from it.
-  chmodSync(at("worktrees"), 0o700);
   rmSync(root, { recursive: true, force: true });
 });
+
+/** What the build wrote under `HOME`, the scratch folder of the operator and the live state. */
+function expectNothingOutside(): void {
+  for (const dir of ["home", "tmp", "live-state"]) expect(readdirSync(at(dir), { recursive: true }), dir).toEqual([]);
+}
 
 describe("the release canary against the built command line and API", () => {
   it("carries its registration, work order, start and pass through the real build", async () => {
@@ -232,15 +296,38 @@ describe("the release canary against the built command line and API", () => {
     expect(answers[3]?.value).toMatchObject({ runId: started.runId, state: "parked", parked: { reason: "seat-plan-exhausted" } });
     expect(answers[4]?.value).toMatchObject({ state: "cancelled", headCommit: null, commitsSinceBase: [], costUsd: null });
     expect(result).toMatchObject({ result: "unable", reason: "seat-refused", review: "none", laneCostUsd: null });
-    expect(readdirSync(at("live-state"))).toEqual([]);
+    expectNothingOutside();
     // The runner only asked whether something listens on the loopback port.
     const asked = readFileSync(at("stand-ins.log"), "utf8").trim().split("\n");
     expect(asked.filter((line) => !line.startsWith("nc -z 127.0.0.1 "))).toEqual([]);
   }, 180_000);
 
+  it("carries the order through its gate and its review and writes only to the run folder, the clone and the worktrees", async () => {
+    await makeLane();
+    writeInstallation();
+    const before = readdirSync(root);
+    const { result, children, answers } = await runCanary();
+    const evidence = answers.filter(({ call }) => call === "evidence").at(-1)?.value;
+    expect(evidence).toMatchObject({
+      verificationReceipts: [{ procedureName: "release canary test", result: "pass" }],
+      reviewReceipts: [
+        { kind: "brief-check", result: "pass" },
+        { kind: "code-review", result: "pass" },
+      ],
+    });
+    expect(result).toMatchObject({ result: "pass", reason: null, review: "pass", runFolder: null, leftovers: [] });
+    expect(new Set(children.map((child) => child.exitCode))).toEqual(new Set([0]));
+    // The gate ran as a job of its own, and its folder was inside the run folder, which is gone after the pass.
+    expect(gateJobs).not.toEqual([]);
+    expect(readdirSync(at("work"))).toEqual([]);
+    expectNothingOutside();
+    expect(readdirSync(root).filter((name) => !before.includes(name))).toEqual(["clients.log"]);
+  }, 300_000);
+
   it("abandons a start that the real build could not finish", async () => {
-    // The folder of the worktrees is there, so the probe passes, but nothing can be made in it.
-    chmodSync(at("worktrees"), 0o500);
+    // The probe passes, but the one command that makes a worktree fails.
+    const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    writeProgram("git", 'case " $* " in *" worktree add "*) exit 1 ;; esac', `exec '${real}' "$@"`);
     const { result, children } = await runCanary();
     expect(children.map((child) => JSON.parse(child.output.split("\n")[0] ?? "") as unknown)).toMatchObject([
       { outcome: "incomplete", step: "worktree" },

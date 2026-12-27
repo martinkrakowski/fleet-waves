@@ -1,11 +1,11 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import type { AttemptRecord } from '@fleet/work-execution';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { CanaryApi } from '../release-canary-api.js';
 import { buildCalls } from '../release-canary-api-calls.js';
@@ -124,7 +124,8 @@ const STARTED = { outcome: 'started', runId: RUN_ID, attemptId: ATTEMPT_ID, host
  * The script that stands in for the command line of the build under test; the test of the built command line, next to
  * the API, shows that the real one takes the same arguments and gives the same answers.
  */
-const SCRIPT = `const { readFileSync, appendFileSync, statSync } = require('node:fs');
+const SCRIPT = `const { spawn } = require('node:child_process');
+const { readFileSync, appendFileSync, statSync } = require('node:fs');
 const { dirname, join } = require('node:path');
 const argv = process.argv.slice(2);
 const runFolder = dirname(argv[1]);
@@ -135,11 +136,18 @@ appendFileSync(join(__dirname, 'calls.log'), JSON.stringify({
   sub,
   env: process.env,
   cwd: process.cwd(),
-  modes: [modeOf('brief.md'), modeOf('brief-request.json')],
+  modes: [modeOf('.'), modeOf('brief.md'), modeOf('brief-request.json')],
 }) + '\\n');
-const { out = '', code = 0, holdMs = 0 } = JSON.parse(readFileSync(join(__dirname, 'reply.json'), 'utf8'))[sub] ?? {};
+const { out = '', code = 0, holdMs = 0, signal, helper = false } = JSON.parse(readFileSync(join(__dirname, 'reply.json'), 'utf8'))[sub] ?? {};
+if (helper) {
+  // It stays in the process group of this script and outlives it.
+  const left = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60_000)'], { stdio: 'ignore' });
+  appendFileSync(join(__dirname, 'helpers.log'), left.pid + '\\n');
+  left.unref();
+}
 process.stdout.write(out);
-if (holdMs === 0) process.exitCode = code;
+if (signal !== undefined) process.kill(process.pid, signal);
+else if (holdMs === 0) process.exitCode = code;
 else setTimeout(() => process.exit(code), holdMs);
 `;
 
@@ -161,8 +169,17 @@ function calls(): CallRecord[] {
 
 const passes = (): CallRecord[] => calls().filter((call) => call.sub === 'run');
 
+/** What the script of the build does for one subcommand; `helper` leaves a process of its own behind. */
+interface Reply {
+  readonly out?: string;
+  readonly code?: number;
+  readonly holdMs?: number;
+  readonly signal?: NodeJS.Signals;
+  readonly helper?: boolean;
+}
+
 /** The answers the script of the build gives, by subcommand. */
-function writeReply(reply: Record<string, { readonly out?: string; readonly code?: number; readonly holdMs?: number }>): void {
+function writeReply(reply: Record<string, Reply>): void {
   writeFileSync(join(paths.dist, 'reply.json'), JSON.stringify(reply));
 }
 
@@ -182,8 +199,11 @@ function writeShortConfig(): void {
 
 type Routes = Map<string, unknown>;
 
+/** The end of the API, as its `close` says it. */
+type Cleanup = Awaited<ReturnType<CanaryApi['close']>>;
+
 /** The API of the build, over a fake transport: the readers of the answers are the real ones. */
-function makeApi(routes: Routes, asked: string[], onClose: () => void): CanaryApi {
+function makeApi(routes: Routes, asked: string[], onClose: () => Cleanup): CanaryApi {
   const fetchFake: CanaryFetch = async (url, init) => {
     const path = new URL(url).pathname;
     asked.push(path);
@@ -195,15 +215,13 @@ function makeApi(routes: Routes, asked: string[], onClose: () => void): CanaryAp
     return new Response(JSON.stringify({ operationId: 'op-1', code, result: result ?? null }), { status });
   };
   const ctx = { baseUrl: 'http://127.0.0.1:1', token: 'a-token', fetch: fetchFake };
-  const close = async (): Promise<'done'> => {
-    onClose();
-    return 'done';
-  };
-  return { ...buildCalls(ctx, { callMs: 1_000, probeMs: 1_000 }, () => false), close };
+  return { ...buildCalls(ctx, { callMs: 1_000, probeMs: 1_000 }, () => false), close: async () => onClose() };
 }
 
+const OWN_RECEIPT = { procedureName: 'release canary test', result: 'pass', candidateHeadSha: HEAD };
+
 /** The run, the attempt and the evidence of a passing first round, with the given changes. */
-function setRoutes(changes: { readonly run?: object; readonly attempt?: object; readonly review?: string } = {}): void {
+function setRoutes(changes: { readonly run?: object; readonly attempt?: object; readonly review?: string; readonly receipts?: object[] } = {}): void {
   const run = { runId: RUN_ID, state: 'accepting', round: 0, latestAttemptId: ATTEMPT_ID, parked: null, ...changes.run };
   // The fields the reader takes, by the names the record has.
   const collected = {
@@ -232,7 +250,7 @@ function setRoutes(changes: { readonly run?: object; readonly attempt?: object; 
         outcome: 'found',
         assessment: {
           candidateHeadSha: HEAD,
-          verificationReceipts: [{ procedureName: 'node --test', result: 'pass', candidateHeadSha: HEAD }],
+          verificationReceipts: changes.receipts ?? [OWN_RECEIPT],
           reviewReceipts: [{ kind: 'code-review', result: changes.review ?? 'pass', candidateHeadSha: HEAD }],
         },
       },
@@ -246,6 +264,15 @@ interface Harness {
   now: number;
   passMs: number;
   closed: number;
+  cleanup: Cleanup;
+  /** The limits of a child, in milliseconds, that pass at once; every other one never passes. */
+  expired: readonly number[];
+  /** What a limit that passes waits for. */
+  untilExpired: () => Promise<void>;
+  /** The end of a child is never seen. */
+  endless: boolean;
+  /** The ends of the children and the closing of the API, in order. */
+  readonly order: string[];
   readonly asked: string[];
   readonly opened: CanaryApiOpenInput[];
   readonly spawned: (number | undefined)[];
@@ -256,34 +283,42 @@ let harness: Harness;
 
 /** Runs the canary with the script of the build; every run gets a folder of its own. */
 async function run(overrides: Partial<CanaryRunInput> = {}): Promise<CanaryRunResult> {
-  const children = new Map<number | undefined, ChildProcess>();
   const deps: CanaryRunDeps = {
     start: (spec) => {
       if (spec.args.includes('run')) harness.now += harness.passMs;
-      const child = spawn(spec.command, [...spec.args], { cwd: spec.cwd, env: { ...spec.env }, stdio: ['ignore', 'pipe', 'ignore'] });
+      const child = spawn(spec.command, [...spec.args], { cwd: spec.cwd, env: { ...spec.env }, stdio: ['ignore', 'pipe', 'ignore'], detached: true });
       harness.spawned.push(child.pid);
-      children.set(child.pid, child);
       child.stdout.setEncoding('utf8').on('data', spec.onOutput);
       const done = new Promise<CanaryChildResult>((resolve) => {
         child.once('error', () => resolve({ exitCode: null, signal: null }));
-        child.once('close', (exitCode, signal) => resolve({ exitCode, signal }));
+        child.once('close', (exitCode, signal) => {
+          harness.order.push('ended');
+          if (!harness.endless) resolve({ exitCode, signal });
+        });
       });
       return { pid: child.pid, done };
     },
     kill: (pid) => {
       harness.killed.push(pid);
-      children.get(pid)?.kill('SIGKILL');
+      process.kill(-pid, 'SIGKILL');
     },
     openApi: async (input) => {
       harness.opened.push(input);
-      return { ok: true, api: makeApi(harness.routes, harness.asked, () => (harness.closed += 1)) };
+      return { ok: true, api: makeApi(harness.routes, harness.asked, onClose) };
     },
     clock: {
       now: () => harness.now,
-      wait: async (ms) => {
-        harness.now += ms;
+      wait: async (ms, signal) => {
+        if (signal === undefined) harness.now += ms;
+        else if (harness.expired.includes(ms)) await harness.untilExpired();
+        else await new Promise((resolve) => signal.addEventListener('abort', resolve));
       },
     },
+  };
+  const onClose = (): Cleanup => {
+    harness.closed += 1;
+    harness.order.push('closed');
+    return harness.cleanup;
   };
   const files = { build: paths.build, configFile: paths.config, installationFile: paths.installation, workDir: paths.work };
   const result = await runReleaseCanary({ ...files, sha: SHA, env: OPERATOR_ENV, deps, ...overrides });
@@ -305,7 +340,21 @@ beforeEach(() => {
   writeFileSync(paths.config, JSON.stringify(CONFIG));
   writeFileSync(paths.installation, JSON.stringify(INSTALLATION));
   writeReply({ start: { out: `${JSON.stringify(STARTED)}\n` } });
-  harness = { routes: new Map(), now: START_TIME, passMs: 0, closed: 0, asked: [], opened: [], spawned: [], killed: [] };
+  harness = {
+    routes: new Map(),
+    now: START_TIME,
+    passMs: 0,
+    closed: 0,
+    cleanup: 'done',
+    expired: [],
+    untilExpired: async () => {},
+    endless: false,
+    order: [],
+    asked: [],
+    opened: [],
+    spawned: [],
+    killed: [],
+  };
   setRoutes();
 });
 
@@ -324,6 +373,13 @@ describe('the release canary', () => {
       ['a wrong type', textWith(withoutLimit, 'timeLimitSeconds', '600')],
       ['text that does not parse', '{not json'],
       ['a list that is not one', JSON.stringify({ ...CONFIG, forbiddenStateDirs: { 0: '/sample/live-state', length: 1 } })],
+      ...[{ path: 'sample/clone' }, { path: '/sample/../clone' }, { worktreeRoot: 'worktrees' }, { worktreeRoot: '/sample/./worktrees' }].map(
+        (part) =>
+          [
+            `a folder of the repository that is not a resolved path: ${JSON.stringify(part)}`,
+            JSON.stringify({ ...CONFIG, project: { ...CONFIG.project, clone: { ...CONFIG.project.clone, ...part } } }),
+          ] as const,
+      ),
       ['a file that is too large', JSON.stringify(CONFIG).padEnd(16 * 1024 + 1)],
     ];
     for (const [name, text] of refused) {
@@ -351,6 +407,8 @@ describe('the release canary', () => {
     };
     const linked = link('link', live);
     const cases: readonly (readonly [string, string, string])[] = [
+      // The first run has the first stamp. Neither folder exists, so only the guard can refuse.
+      ['a run folder that would hold it', paths.work, join(paths.work, `${SHA}-${STAMP}`, 'live')],
       ['the state directory', live, live],
       ['a folder in it', join(live, 'inside'), live],
       ['a link to it', linked, live],
@@ -364,6 +422,7 @@ describe('the release canary', () => {
       writeFileSync(paths.config, JSON.stringify({ ...CONFIG, forbiddenStateDirs: [forbidden] }));
       expect(await run({ workDir }), name).toMatchObject({ result: 'unable', reason: 'state-dir-refused' });
     }
+    expect(readdirSync(paths.work)).toEqual([]);
     expect(readdirSync(live)).toEqual(['inside']);
     expect(readdirSync(join(live, 'inside'))).toEqual([]);
     expect(existsSync(join(paths.root, 'gone'))).toBe(false);
@@ -371,8 +430,10 @@ describe('the release canary', () => {
   });
 
   it('refuses a run folder that exists already', async () => {
-    mkdirSync(join(paths.work, `${SHA}-${STAMP}`));
-    expect(await run()).toMatchObject({ result: 'unable', reason: 'state-dir-refused' });
+    const existing = join(paths.work, `${SHA}-${STAMP}`);
+    mkdirSync(existing);
+    expect(await run()).toMatchObject({ result: 'unable', reason: 'state-dir-refused', runFolder: null, leftovers: [existing] });
+    expect(readdirSync(paths.work)).toHaveLength(1);
     expect(harness.opened).toEqual([]);
   });
 
@@ -385,19 +446,19 @@ describe('the release canary', () => {
 
   it('passes when the new build carries the order to a passing review', async () => {
     const runFolder = join(paths.work, `${SHA}-${STAMP}`);
-    expect(await run()).toEqual({ result: 'pass', reason: null, review: 'pass', sha: SHA, seconds: 0, laneCostUsd: 0.25, runFolder });
-    expect(statSync(runFolder).mode & 0o777).toBe(0o700);
+    expect(await run()).toEqual({ result: 'pass', reason: null, review: 'pass', sha: SHA, seconds: 0, laneCostUsd: 0.25, runFolder: null, leftovers: [] });
     const recorded = calls();
     const conductor = ['--state-dir', join(runFolder, 'state'), 'conductor'];
     expect(recorded.map((call) => call.argv)).toEqual([
       [...conductor, 'start', '--brief-request', join(runFolder, 'brief-request.json'), '--tier', '1'],
       [...conductor, 'run', '--live', '--once', '--max-active-runs', '1'],
     ]);
-    expect(recorded[0]).toMatchObject({ cwd: paths.build, modes: [0o600, 0o600] });
+    expect(recorded[0]).toMatchObject({ cwd: paths.build, modes: [0o700, 0o600, 0o600] });
     expect(harness.opened).toEqual([
-      { build: paths.build, runDir: runFolder, installationFile: paths.installation, baseEnv: OPERATOR_ENV },
+      { build: paths.build, runDir: runFolder, installationFile: paths.installation, baseEnv: recorded[0]?.env },
     ]);
     expect(harness.closed).toBe(1);
+    expect(readdirSync(paths.work)).toEqual([]);
   });
 
   it('starts no further pass after a failed review and reports the review of the first attempt', async () => {
@@ -472,15 +533,118 @@ describe('the release canary', () => {
     writeReply({ start: { out: `${JSON.stringify(STARTED)}${'\n'.repeat(MAX_CANARY_CHILD_BYTES)}`, holdMs: 60_000 } });
     expect(await run()).toMatchObject({ result: 'fail', reason: 'facts-missing' });
     expect(harness.spawned).toHaveLength(1);
-    expect(harness.killed).toEqual(harness.spawned);
+    expect([...new Set(harness.killed)]).toEqual(harness.spawned);
   });
 
-  it('gives the child only the named variables', async () => {
-    const { runFolder } = await run();
-    const named = without(OPERATOR_ENV, 'FLEET_API_TOKEN', 'SECRET_THING');
-    const env = { ...named, FLEET_INSTALLATION_FILE: paths.installation, GH_CONFIG_DIR: join(runFolder, 'gh-config') };
+  it('gives the child only the named variables, and folders of the run for what it writes', async () => {
+    // A failed review keeps the run folder.
+    setRoutes({ review: 'fail' });
+    const runFolder = (await run()).runFolder ?? '';
+    const env = {
+      ...without(OPERATOR_ENV, 'FLEET_API_TOKEN', 'SECRET_THING'),
+      TMPDIR: join(runFolder, 'tmp'),
+      FLEET_INSTALLATION_FILE: paths.installation,
+      GH_CONFIG_DIR: join(runFolder, 'gh-config'),
+      FLEET_GATE_JOBS_DIR: join(runFolder, 'gate-jobs'),
+    };
     expect(calls().map((call) => call.env)).toEqual([env, env]);
     expect(readdirSync(env.GH_CONFIG_DIR)).toEqual([]);
+    expect(statSync(env.TMPDIR).mode & 0o777).toBe(0o700);
+  });
+
+  it('fails a pass that breaks, whatever the API says and however late it is', async () => {
+    writeShortConfig();
+    const start = { out: JSON.stringify(STARTED) };
+    const broken: readonly (readonly [string, Reply, readonly number[], number])[] = [
+      ['a nonzero exit', { code: 1 }, [], 0],
+      ['a signal', { signal: 'SIGTERM' }, [], 0],
+      ['no end within its limit', { holdMs: 60_000 }, [300_000], 0],
+      ['a nonzero exit after the deadline', { code: 1 }, [], 61_000],
+    ];
+    for (const [name, pass, expired, passMs] of broken) {
+      writeReply({ start, run: pass });
+      Object.assign(harness, { expired, passMs });
+      expect(await run(), name).toMatchObject({ result: 'fail', reason: 'pass-failed', review: 'pass' });
+    }
+    expect(harness.spawned).toHaveLength(2 * broken.length);
+  });
+
+  it('takes a start that broke for no start, and goes on only when the child has ended', async () => {
+    const out = JSON.stringify(STARTED);
+    const broken: readonly (readonly [string, Reply, readonly number[]])[] = [
+      ['a nonzero exit', { out, code: 1 }, []],
+      ['a signal', { out, signal: 'SIGTERM' }, []],
+      ['no end within its limit', { out, holdMs: 60_000 }, [120_000]],
+    ];
+    for (const [name, start, expired] of broken) {
+      writeReply({ start });
+      harness.expired = expired;
+      harness.order.length = 0;
+      expect(await run(), name).toMatchObject({ result: 'fail', reason: 'facts-missing' });
+      expect(harness.order, name).toEqual(['ended', 'closed']);
+    }
+    expect(harness.spawned).toHaveLength(broken.length);
+  });
+
+  it('does not wait without a limit for a child whose end is never seen', async () => {
+    harness.endless = true;
+    harness.expired = [120_000, 10_000];
+    writeReply({ start: { holdMs: 60_000 } });
+    expect(await run()).toMatchObject({ result: 'fail', reason: 'facts-missing' });
+    expect(harness.killed).toEqual(harness.spawned);
+    expect(harness.closed).toBe(1);
+  });
+
+  it('ends what a child leaves in its process group, after a normal end and after its limit', async () => {
+    const isGone = (pid: string): boolean => /^(Z.*)?$/.test(spawnSync('ps', ['-o', 'stat=', '-p', pid], { encoding: 'utf8' }).stdout.trim());
+    const helpers = (): string[] => readFileSync(join(paths.dist, 'helpers.log'), 'utf8').trim().split('\n');
+    const start = { out: JSON.stringify(STARTED), helper: true };
+    writeReply({ start, run: { helper: true } });
+    expect(await run()).toMatchObject({ result: 'pass' });
+    expect(helpers()).toHaveLength(2);
+    // The limit of the pass comes once its helper runs.
+    writeReply({ start, run: { helper: true, holdMs: 60_000 } });
+    harness.expired = [300_000];
+    harness.untilExpired = () => vi.waitFor(() => expect(helpers()).toHaveLength(4), { timeout: 30_000 });
+    expect(await run()).toMatchObject({ result: 'fail', reason: 'pass-failed' });
+    await vi.waitFor(() => expect(helpers().filter((pid) => !isGone(pid))).toEqual([]), { timeout: 30_000 });
+  }, 90_000);
+
+  it('removes only the folder of a passed run and reports the ones that earlier runs left', async () => {
+    writeFileSync(join(paths.work, 'notes.txt'), '');
+    setRoutes({ review: 'fail' });
+    const failed = await run();
+    expect(failed).toMatchObject({ result: 'fail', runFolder: join(paths.work, `${SHA}-${STAMP}`), leftovers: [] });
+    setRoutes();
+    expect(await run()).toMatchObject({ result: 'pass', runFolder: null, leftovers: [failed.runFolder] });
+    // Something of the API is still there, so its folder stays.
+    harness.cleanup = 'incomplete';
+    const open = await run();
+    expect(open).toMatchObject({ result: 'pass', leftovers: [failed.runFolder] });
+    expect(readdirSync(paths.work).map((name) => join(paths.work, name))).toEqual(
+      expect.arrayContaining([failed.runFolder, open.runFolder, join(paths.work, 'notes.txt')]),
+    );
+    expect(readdirSync(paths.work)).toHaveLength(3);
+  });
+
+  it('counts only a receipt of the check of the order at the collected head as its gate', async () => {
+    const parked = { state: 'parked', parked: { reason: 'step-refused' } };
+    const cases: readonly (readonly [string, object[], string])[] = [
+      ['another check', [{ ...OWN_RECEIPT, procedureName: 'another check' }], 'facts-missing'],
+      ['another head', [{ ...OWN_RECEIPT, candidateHeadSha: CONFIG.baseCommit }], 'facts-missing'],
+      ['no receipt', [], 'facts-missing'],
+      ['an unknown result of its own beside a pass', [{ ...OWN_RECEIPT, result: 'unknown' }, { ...OWN_RECEIPT, procedureName: 'x' }], 'facts-missing'],
+      ['a failure of another check', [OWN_RECEIPT, { ...OWN_RECEIPT, procedureName: 'x', result: 'fail' }], 'gate-failed'],
+    ];
+    for (const [name, receipts, reason] of cases) {
+      setRoutes({ run: parked, receipts });
+      expect(await run(), name).toMatchObject({ result: 'fail', reason, review: 'pass' });
+    }
+  });
+
+  it('does not pass an attempt with more than one commit', async () => {
+    setRoutes({ attempt: { artifacts: { headCommit: HEAD, commitsSinceBase: [HEAD, CONFIG.baseCommit] } } });
+    expect(await run()).toMatchObject({ result: 'unable', reason: 'lane-output-wrong', review: 'pass' });
   });
 
   it('ignores an unknown key in the answer of the child', async () => {
