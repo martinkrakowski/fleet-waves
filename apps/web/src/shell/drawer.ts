@@ -59,8 +59,13 @@ function getSnapshot(): boolean {
   return isDrawerOpen(typeof document === "undefined" ? null : document.body);
 }
 
+/**
+ * The server snapshot reads the same way as the client snapshot: a server
+ * has no document, so the drawer reads as closed there, and a render that
+ * finds a document reads the state that document carries.
+ */
 function getServerSnapshot(): boolean {
-  return false;
+  return getSnapshot();
 }
 
 /** The drawer's open state, subscribed to over the `body` class. */

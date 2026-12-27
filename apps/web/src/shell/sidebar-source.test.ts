@@ -33,4 +33,17 @@ describe("Sidebar backdrop", () => {
     expect(sidebar).toContain('window.addEventListener("keydown"');
     expect(sidebar).toContain("handleDrawerKey(event, document.body)");
   });
+
+  it("registers the window Escape listener in an effect, not on the backdrop", () => {
+    const effectStart = sidebar.indexOf("useEffect(");
+    const effectEnd = sidebar.indexOf(", []);", effectStart);
+    expect(effectStart).toBeGreaterThanOrEqual(0);
+    expect(effectEnd).toBeGreaterThan(effectStart);
+    const effect = sidebar.slice(effectStart, effectEnd);
+    expect(effect).toContain('window.addEventListener("keydown", onKeyDown)');
+    expect(effect).toContain(
+      'return () => window.removeEventListener("keydown", onKeyDown)',
+    );
+    expect(backdropTag(sidebar)).not.toContain("onKeyDown");
+  });
 });
