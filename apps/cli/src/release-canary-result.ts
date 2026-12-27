@@ -131,6 +131,7 @@ function writeStored(workDir: string, stored: StoredResult): boolean {
   const path = storedPath(workDir, stored.sha);
   const temporary = `${path}.${String(process.pid)}.tmp`;
   try {
+    if (decodeStored(JSON.stringify(stored), stored.sha) === null) throw new Error('it would read as none');
     writeFileSync(temporary, `${JSON.stringify(stored)}\n`, { mode: 0o600, flag: 'wx' });
     renameSync(temporary, path);
     return true;

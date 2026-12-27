@@ -464,6 +464,42 @@ function readReservedScope(value: unknown): ReviewReservedScope | undefined {
 }
 
 /**
+ * The tier a request carries: 1, 2, or none. Any other value — a wrong type,
+ * a `null`, a number that is not 1 or 2, an array or an array-like object — is
+ * a malformed request: `null` here refuses it, and no reviewer is called. The
+ * value is read once, from the snapshot of the optional fields, so no later
+ * read of the request sees another answer. Never throws.
+ */
+function readRequestTier(value: unknown): 1 | 2 | undefined | null {
+  if (value === undefined) {
+    return undefined;
+  }
+  return value === 1 || value === 2 ? value : null;
+}
+
+/**
+ * The reserved scope handed to a reviewer: the scope read from the request,
+ * plus the tier for a tier 2 request of a kind other than a brief check. A
+ * tier 2 request whose scope is unusable is handed an empty scope, so the
+ * tier 2 questions are asked even for a brief that yields no extract. A brief
+ * check, a tier 1 request and a request without a tier are handed exactly what
+ * they were handed before.
+ */
+function reservedScopeForReview(
+  kind: ReviewKind,
+  tier: 1 | 2 | undefined,
+  scope: ReviewReservedScope | undefined,
+): RequestIndependentReviewRequest['reservedScope'] {
+  if (kind === 'brief-check') {
+    return undefined;
+  }
+  if (tier !== 2) {
+    return scope;
+  }
+  return scope === undefined ? { reservedParts: [], ownedPaths: [], tier: 2 } : { ...scope, tier: 2 };
+}
+
+/**
  * The validated re-review context of a request, copied through own data
  * properties (a getter never runs). `undefined` when absent; `null` when
  * present but malformed, so the request is refused rather than sent unscoped.
@@ -1757,6 +1793,14 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     if (subject.kind === 'invalid') {
       return { outcome: 'refused', reason: 'invalid-request', detail: null };
     }
+    // The tier is copied once with the other optional fields and read only from
+    // that copy; a tier that is neither 1 nor 2 refuses the request on every
+    // subject path, including the brief and chain subjects.
+    const tierFields = snapshotOptionalFields(request, ['tier']);
+    const tier = tierFields === null ? null : readRequestTier(tierFields.tier);
+    if (tier === null) {
+      return { outcome: 'refused', reason: 'invalid-request', detail: null };
+    }
     if (subject.kind === 'brief') {
       return this.requestBriefReview(request, subject.brief);
     }
@@ -1813,6 +1857,9 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     const attemptId = requestSnapshot.attemptId as string;
     const projectId = requestSnapshot.projectId as string;
     const candidateHeadSha = requestSnapshot.candidateHeadSha as string;
+    // The scope a reviewer is handed: the extract of the frozen brief, and for
+    // a tier 2 request the tier with it.
+    const scope = reservedScopeForReview(kind, tier, reservedScope);
     return this.dispatchReview(
       {
         assessmentId: assessmentIdForAttempt(attemptId),
@@ -1830,7 +1877,7 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
         // The re-review scope reaches only a code-review's reviewer.
         ...(kind === 'code-review' && reReview !== undefined ? { reReview } : {}),
         // A brief-check reads the whole brief, so the extract is for the other two kinds.
-        ...(kind !== 'brief-check' && reservedScope !== undefined ? { reservedScope } : {}),
+        ...(scope !== undefined ? { reservedScope: scope } : {}),
         ...(nowIso !== undefined ? { nowIso } : {}),
       },
       { requestId: requestSnapshot.requestId as string, candidateHeadSha },

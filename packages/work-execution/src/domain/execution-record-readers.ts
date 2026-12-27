@@ -512,7 +512,7 @@ function nonNegativeFiniteOrNull(value: unknown): number | null {
  * numbers. Anything but a plain, not array-like object reads as absent rather
  * than making the whole attempt malformed.
  */
-function readAgyRunUsage(value: unknown): AgyRunUsageRecord | undefined {
+export function readAgyRunUsage(value: unknown): AgyRunUsageRecord | undefined {
   if (!isPlainRecordObject(value) || Object.hasOwn(value, 'length')) {
     return undefined;
   }
