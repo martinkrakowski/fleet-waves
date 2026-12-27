@@ -18,14 +18,16 @@ const acceptRecord = (raw: unknown): unknown => (typeof raw === 'object' && raw 
 
 async function inTempDir(action: (dir: string) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(path.join(tmpdir(), 'kdt-safety-'));
-  const previousCwd = process.cwd();
-  process.chdir(dir);
   try {
     await action(dir);
   } finally {
-    process.chdir(previousCwd);
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+function relativeDeltaName(): string {
+  const unique = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return `.kdt-safety-${unique}.json`;
 }
 
 describe('keyed delta safety', () => {
@@ -34,14 +36,17 @@ describe('keyed delta safety', () => {
   });
 
   it('appends to a relative delta path using its own directory', async () => {
-    await inTempDir(async () => {
+    const relativeTarget = relativeDeltaName();
+    try {
       const openSpy = vi.spyOn(fs, 'open');
-      await appendKeyedDeltaLine('store.json', null, null, '{"kind":"record"}');
+      await appendKeyedDeltaLine(relativeTarget, null, null, '{"kind":"record"}');
       const directoryPaths = openSpy.mock.calls
         .filter(([openedPath, flags]) => typeof openedPath === 'string' && typeof flags === 'number' && (flags & fsConstants.O_DIRECTORY) !== 0)
         .map(([openedPath]) => openedPath);
       expect(directoryPaths).toContain('.');
-    });
+    } finally {
+      await rm(keyedDeltaPath(relativeTarget), { force: true });
+    }
   });
 
   it('refuses a FIFO at the delta path without hanging', async (ctx) => {

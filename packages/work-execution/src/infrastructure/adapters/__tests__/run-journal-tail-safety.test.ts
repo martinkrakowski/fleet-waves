@@ -20,14 +20,16 @@ const refuseRecord = (): { readonly status: 'invalid' } => ({ status: 'invalid' 
 
 async function inTempDir(action: (dir: string) => Promise<void>): Promise<void> {
   const dir = await mkdtemp(path.join(tmpdir(), 'rjt-safety-'));
-  const previousCwd = process.cwd();
-  process.chdir(dir);
   try {
     await action(dir);
   } finally {
-    process.chdir(previousCwd);
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+function relativeTailName(): string {
+  const unique = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  return `.rjt-safety-${unique}.state`;
 }
 
 describe('run journal tail safety', () => {
@@ -36,14 +38,17 @@ describe('run journal tail safety', () => {
   });
 
   it('appends to a relative tail path using its own directory', async () => {
-    await inTempDir(async () => {
+    const relativeTarget = relativeTailName();
+    try {
       const openSpy = vi.spyOn(fs, 'open');
-      await appendRunJournalTailLine('journal.state', null, [], '{"kind":"entry"}');
+      await appendRunJournalTailLine(relativeTarget, null, [], '{"kind":"entry"}');
       const directoryPaths = openSpy.mock.calls
         .filter(([openedPath, flags]) => typeof openedPath === 'string' && typeof flags === 'number' && (flags & fsConstants.O_DIRECTORY) !== 0)
         .map(([openedPath]) => openedPath);
       expect(directoryPaths).toContain('.');
-    });
+    } finally {
+      await rm(runJournalTailPath(relativeTarget), { force: true });
+    }
   });
 
   it('refuses a FIFO at the tail path without hanging', async (ctx) => {
