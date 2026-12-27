@@ -45,22 +45,51 @@ type Colour = { rgb: Rgb; alpha: number };
 type Source = { value: string; over?: string };
 type Rule = { selector: string; specificity: number; parts: string[]; body: string };
 
-function themeBlock(theme: (typeof THEMES)[number]): string {
-  const pattern =
-    theme === "light"
-      ? /:root,\s*:root\[data-theme="light"\]\s*\{([\s\S]*?)\n\}/
-      : /:root\[data-theme="dark"\]\s*\{([\s\S]*?)\n\}/;
-  const blocks = [...GLOBALS.matchAll(new RegExp(pattern, "g"))];
-  expect(blocks, `expected exactly one ${theme} token block`).toHaveLength(1);
-  return blocks[0][1];
-}
+const THEME_SELECTORS: Record<(typeof THEMES)[number], string> = {
+  light: ':root, :root[data-theme="light"]',
+  dark: ':root[data-theme="dark"]',
+};
 
-function variables(block: string): Map<string, string> {
-  const result = new Map<string, string>();
-  for (const match of block.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/g)) {
-    result.set(match[1], match[2].trim());
+/**
+ * The tokens of one theme, read from its top-level block only. A token that is set a second
+ * time, in that block or under any other rule, is refused: its effective value is not known here.
+ */
+function themeTokens(css: string, theme: (typeof THEMES)[number]): Map<string, string> {
+  const tokens = new Map<string, string>();
+  const elsewhere: { name: string; path: string }[] = [];
+  const open: string[] = [];
+  for (const [, chunk, end] of css
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .matchAll(/([^{};]*)([{};])/g)) {
+    if (end === "{") {
+      open.push(chunk.trim().replace(/\s+/g, " "));
+      continue;
+    }
+    const declaration = chunk.trim().match(/^(--[\w-]+)\s*:\s*([\s\S]+)$/);
+    if (declaration) {
+      const [, name, value] = declaration;
+      const path = open.join(" > ");
+      if (path === THEME_SELECTORS[theme]) {
+        if (tokens.has(name)) {
+          throw new Error(`${theme} theme sets ${name} twice`);
+        }
+        tokens.set(name, value.trim());
+      } else if (!Object.values(THEME_SELECTORS).includes(path)) {
+        elsewhere.push({ name, path });
+      }
+    }
+    if (end === "}") {
+      open.pop();
+    }
   }
-  return result;
+  if (tokens.size === 0) {
+    throw new Error(`no top-level ${theme} token block`);
+  }
+  const override = elsewhere.find(({ name }) => tokens.has(name));
+  if (override) {
+    throw new Error(`${theme} theme token ${override.name} is also set in ${override.path}`);
+  }
+  return tokens;
 }
 
 /** Reads a flat component stylesheet; anything beyond class and state selectors is refused. */
@@ -240,7 +269,7 @@ describe("button and dialog tone contrast", () => {
 
   it.each(THEMES)("every enabled button state reaches 4.5 to 1 in the %s theme", (theme) => {
     expect(contrast([0, 0, 0], [255, 255, 255])).toBeCloseTo(21, 5);
-    const vars = variables(themeBlock(theme));
+    const vars = themeTokens(GLOBALS, theme);
     const failures: string[] = [];
     for (const { name, classes } of BUTTONS) {
       for (const [state, pseudo] of Object.entries(STATES)) {
@@ -260,7 +289,7 @@ describe("button and dialog tone contrast", () => {
   // WCAG 1.4.3 exempts inactive controls, so the dimmed ratio has no minimum here. What
   // must hold is that hovering a disabled button never changes how it is painted.
   it.each(THEMES)("a disabled button ignores hover and press in the %s theme", (theme) => {
-    const vars = variables(themeBlock(theme));
+    const vars = themeTokens(GLOBALS, theme);
     for (const { name, classes } of BUTTONS) {
       for (const surface of SURFACES) {
         const at = (...states: string[]) =>
@@ -272,7 +301,7 @@ describe("button and dialog tone contrast", () => {
   });
 
   it.each(THEMES)("every dialog tone reaches 4.5 to 1 in the %s theme", (theme) => {
-    const vars = variables(themeBlock(theme));
+    const vars = themeTokens(GLOBALS, theme);
     for (const tone of TONES) {
       const where = `${theme} dialog ${tone}`;
       const text = required(winning(alertRules, ["dialog", toneClass(tone)], [], "color"), where);
@@ -293,6 +322,17 @@ describe("the stylesheet reader", () => {
     expect(() => resolve({ value: half }, none, "x")).toThrow(/needs a backdrop/);
     expect(() => resolve({ value: "#ffffff", over: half }, none, "x")).toThrow(/needs a backdrop/);
     expect(resolve({ value: half, over: "#ffffff" }, none, "x")).toEqual([128, 128, 128]);
+  });
+
+  it("refuses a theme block that is nested or whose token is set again", () => {
+    const block = (value: string) => `:root[data-theme="dark"] {\n  --text: ${value};\n}\n`;
+    const nested = `@media print {\n${block("#000000")}}\n`;
+    const read = (css: string) => () => themeTokens(css, "dark");
+    expect(themeTokens(block("#ffffff"), "dark").get("--text")).toBe("#ffffff");
+    expect(read(nested)).toThrow(/no top-level dark token block/);
+    expect(read(block("#ffffff") + nested)).toThrow(/--text is also set in @media print/);
+    expect(read(`${block("#ffffff")}html { --text: #000000; }`)).toThrow(/also set in html/);
+    expect(read(block("#ffffff") + block("#000000"))).toThrow(/sets --text twice/);
   });
 
   it("takes a later duplicate and a more specific override, wherever they stand", () => {
