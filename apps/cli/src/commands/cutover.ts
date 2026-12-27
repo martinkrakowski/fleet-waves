@@ -19,6 +19,7 @@
 
 import { firstPositional, str, CliUsageError, type Payload } from './payload.js';
 import type { CommandHandler, CommandSideChannel } from './payload.js';
+import { sameRepositoryRef } from '@fleet/shared';
 import {
   checkLaneRunWarnCount,
   compareShadowEnqueueSets,
@@ -369,20 +370,25 @@ async function fleetEnqueueSet(
   const deadlineIso = new Date(Date.now() + 60_000).toISOString();
   // The fleet list use case partitions the queue by base (an omitted base
   // selects `main`), so every live entry is compared under its own recorded
-  // base, `main` when it has none.
+  // base, `main` when it has none. The repository comparison treats the
+  // renamed repository and its earlier name as one, and one pull request,
+  // head and base held under both names counts once.
   const records = await runtime.execution.mergeQueueRepository.listMergeEntries({ repository, deadlineIso });
-  return records
-    .filter(
-      (entry) =>
-        isMergeQueueEntryLive(entry) &&
-        entry.repository.owner === repository.owner &&
-        entry.repository.repo === repository.repo,
-    )
-    .map((entry) => ({
-      pullRequest: entry.pullRequest,
-      headOid: entry.headOid,
-      base: entry.baseBranch ?? 'main',
-    }));
+  const seen = new Set<string>();
+  const entries: { readonly pullRequest: number; readonly headOid: string; readonly base: string }[] = [];
+  for (const entry of records) {
+    if (!isMergeQueueEntryLive(entry) || !sameRepositoryRef(entry.repository, repository)) {
+      continue;
+    }
+    const base = entry.baseBranch ?? 'main';
+    const key = `${entry.pullRequest}@${entry.headOid}@${base}`;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    entries.push({ pullRequest: entry.pullRequest, headOid: entry.headOid, base });
+  }
+  return entries;
 }
 
 /** `cutover shadow report`: compares the fleet merge queue with the shell train's enqueue set. */

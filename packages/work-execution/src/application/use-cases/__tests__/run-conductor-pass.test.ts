@@ -776,8 +776,168 @@ describe('RunConductorPassUseCase per-step lease renewal', () => {
     const result = await pass.runPass({ holderId: HOLDER, nowIso: NOW });
     expect(result).toMatchObject({ outcome: 'completed', progressed: true });
     expect(advance.calls).toHaveLength(3);
-    expect(driverRenews).toBe(3);
+    // Three step renewals plus the renewal directly before the maintenance steps.
+    expect(driverRenews).toBe(4);
     expect(runRenews).toBe(3);
+  });
+});
+
+describe('RunConductorPassUseCase driver lease renewal before maintenance steps', () => {
+  function maintenanceSpies() {
+    return {
+      releaseHeldWorkOrders: vi.fn(async (): Promise<void> => undefined),
+      startWaitingUnits: vi.fn(async (): Promise<void> => undefined),
+      expireApprovedWorkOrders: vi.fn(async (): Promise<void> => undefined),
+    };
+  }
+
+  function passWithMaintenanceSpies(
+    fx: Stores,
+    advance: AdvanceLaneRunPort,
+    now: () => string,
+    spies: ReturnType<typeof maintenanceSpies>,
+    driverLease: ConductorDriverLeasePort = fx.driverLease,
+  ): RunConductorPassUseCase {
+    return new RunConductorPassUseCase({
+      isProxy: () => false,
+      driverLease,
+      runRepo: fx.repo,
+      runJournal: fx.journal,
+      halt: fx.halt,
+      resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+      advance,
+      now,
+      ...spies,
+    });
+  }
+
+  it('runs no maintenance step after the driver lease is taken over', async () => {
+    const fx = stores();
+    await createRun(fx.repo);
+    let advanceCalls = 0;
+    const advance: AdvanceLaneRunPort = {
+      async advanceLaneRun(): Promise<AdvanceLaneRunResult> {
+        advanceCalls += 1;
+        // The second holder takes over inside the advance that ends the run's turn.
+        await fx.driverLease.acquire({
+          holderId: HOLDER_2,
+          observedFence: 1,
+          leaseUntilIso: '2026-10-27T10:11:00.000Z',
+          nowIso: LATER,
+        });
+        return { outcome: 'waiting', reason: 'admission' };
+      },
+    };
+    // NOW at pass start and the run's step, LATER at the renewal before maintenance.
+    const times = [NOW, NOW, LATER];
+    let index = 0;
+    const clock = () => times[Math.min(index++, times.length - 1)];
+    const spies = maintenanceSpies();
+    const pass = passWithMaintenanceSpies(fx, advance, clock, spies);
+    expect(await pass.runPass({ holderId: HOLDER, nowIso: NOW })).toEqual({
+      outcome: 'refused',
+      reason: 'driver-lease-held',
+    });
+    expect(advanceCalls).toBe(1);
+    expect(spies.releaseHeldWorkOrders).not.toHaveBeenCalled();
+    expect(spies.startWaitingUnits).not.toHaveBeenCalled();
+    expect(spies.expireApprovedWorkOrders).not.toHaveBeenCalled();
+    expect(await fx.driverLease.read()).toMatchObject({ holderId: HOLDER_2, fence: 2 });
+  });
+
+  it('runs no maintenance step when the clock is invalid after the runs', async () => {
+    const fx = stores();
+    await createRun(fx.repo);
+    const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
+    // NOW at pass start and the run's step, then an invalid clock before maintenance.
+    const times = [NOW, NOW, 'not-an-iso-time'];
+    let index = 0;
+    const clock = () => times[Math.min(index++, times.length - 1)];
+    const spies = maintenanceSpies();
+    const pass = passWithMaintenanceSpies(fx, advance, clock, spies);
+    expect(await pass.runPass({ holderId: HOLDER, nowIso: NOW })).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+    });
+    expect(advance.calls).toHaveLength(1);
+    expect(spies.releaseHeldWorkOrders).not.toHaveBeenCalled();
+    expect(spies.startWaitingUnits).not.toHaveBeenCalled();
+    expect(spies.expireApprovedWorkOrders).not.toHaveBeenCalled();
+    expect(await fx.driverLease.read()).toMatchObject({ holderId: HOLDER, fence: 1 });
+  });
+
+  it('renews the driver lease once more before the maintenance steps', async () => {
+    const fx = stores();
+    await createRun(fx.repo);
+    const advance = new ScriptedAdvance(
+      new Map([
+        [
+          RUN_ID,
+          [
+            { outcome: 'entered', state: 'dispatching' },
+            { outcome: 'entered', state: 'dispatching' },
+            { outcome: 'waiting', reason: 'admission' },
+          ] as AdvanceLaneRunResult[],
+        ],
+      ]),
+    );
+    const events: string[] = [];
+    const driverLease = fx.driverLease;
+    const wrappedDriver: ConductorDriverLeasePort = {
+      read: () => driverLease.read(),
+      acquire: (request) => driverLease.acquire(request),
+      renew: (request) => {
+        events.push('driver-lease');
+        return driverLease.renew(request);
+      },
+      release: (request) => driverLease.release(request),
+      check: (request) => driverLease.check(request),
+      verifyFence: (token, nowIso) => driverLease.verifyFence(token, nowIso),
+    };
+    const spies = {
+      releaseHeldWorkOrders: vi.fn(async () => { events.push('held-release'); }),
+      startWaitingUnits: vi.fn(async () => { events.push('waiting-start'); }),
+      expireApprovedWorkOrders: vi.fn(async () => { events.push('approved-expiry'); }),
+    };
+    const pass = passWithMaintenanceSpies(fx, advance, () => NOW, spies, wrappedDriver);
+    expect(await pass.runPass({ holderId: HOLDER, nowIso: NOW })).toMatchObject({ outcome: 'completed' });
+    expect(advance.calls).toHaveLength(3);
+    expect(events).toEqual([
+      'driver-lease', 'driver-lease', 'driver-lease', 'driver-lease',
+      'held-release', 'waiting-start', 'approved-expiry',
+    ]);
+    expect((await fx.driverLease.read())?.leaseUntilIso).toBe('2026-10-27T10:05:00.000Z');
+  });
+
+  it('a throwing renewal before the maintenance steps propagates', async () => {
+    const fx = stores();
+    await createRun(fx.repo);
+    const advance = new ScriptedAdvance(new Map([[RUN_ID, [{ outcome: 'waiting', reason: 'admission' }]]]));
+    const failure = new Error('lease record unreadable');
+    const driverLease = fx.driverLease;
+    let renews = 0;
+    const wrappedDriver: ConductorDriverLeasePort = {
+      read: () => driverLease.read(),
+      acquire: (request) => driverLease.acquire(request),
+      renew: (request) => {
+        renews += 1;
+        if (renews === 2) {
+          throw failure;
+        }
+        return driverLease.renew(request);
+      },
+      release: (request) => driverLease.release(request),
+      check: (request) => driverLease.check(request),
+      verifyFence: (token, nowIso) => driverLease.verifyFence(token, nowIso),
+    };
+    const spies = maintenanceSpies();
+    const pass = passWithMaintenanceSpies(fx, advance, () => NOW, spies, wrappedDriver);
+    await expect(pass.runPass({ holderId: HOLDER, nowIso: NOW })).rejects.toBe(failure);
+    expect(renews).toBe(2);
+    expect(advance.calls).toHaveLength(1);
+    expect(spies.releaseHeldWorkOrders).not.toHaveBeenCalled();
+    expect(spies.startWaitingUnits).not.toHaveBeenCalled();
+    expect(spies.expireApprovedWorkOrders).not.toHaveBeenCalled();
   });
 });
 

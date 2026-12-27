@@ -86,3 +86,50 @@ describe("LanesClient fixture fallback wiring", () => {
     expect(row).toContain("Open");
   });
 });
+
+describe("LanesClient last known wiring", () => {
+  const client = read("lanes-client.tsx");
+  const css = read("lanes.module.css");
+
+  it("takes every lanes value from the shown data", () => {
+    expect(client).toContain("rememberLive(data, null)");
+    expect(client).toContain("resolveLastKnown(data, remembered)");
+    expect(client).toContain("useAutoRefresh(data.source, data.fallbackReason)");
+    expect(client).toContain("const rows = shown.attempts");
+    expect(client).toContain("const scopedCount = shown.attempts");
+    expect(client).toContain("const queued = shown.attempts");
+    expect(client).toContain("const unknown = shown.attempts");
+    expect(client).toContain("const blocked = shown.attempts");
+    expect(client).toContain("const heldAttempts = shown.attempts");
+    expect(client).toContain("const pendingAttempts = shown.attempts");
+    expect(client).toMatch(/scopeNote=\{kpiScopeNote\(\s*shown\.total,/);
+    expect(client).toContain("slots={shown.capacity?.slots ?? null}");
+    expect(client).toContain("host={shown.capacity?.host ?? null}");
+    expect(client).toContain("port={shown.capacity?.port ?? null}");
+    expect(client).toContain("workOrders={shown.workOrders}");
+    expect(client).toContain("attempts={shown.attempts}");
+    expect(client).toContain("capacity={shown.capacity}");
+    expect(client).not.toContain("data.attempts");
+    expect(client).not.toContain("data.workOrders");
+    expect(client).not.toContain("data.capacity");
+  });
+
+  it("never shows the live chip while offline", () => {
+    expect(client).toContain(
+      "offlineNotice(shown.observedAtIso, Date.parse(data.observedAtIso))",
+    );
+    expect(client).toMatch(
+      /if \(stale\) \{[\s\S]*?<RouteChip variant="gap">\s*offline/,
+    );
+    expect(client).toMatch(
+      /<RouteChip variant="gap">\s*offline[\s\S]*?\} else if \(shown\.source === "api"\)/,
+    );
+    expect(client).toContain("inert={stale}");
+    expect(client).toContain("Links are disabled while offline.");
+    expect(client).toContain(
+      'className={stale ? `${styles.lanes} ${styles.stale}` : styles.lanes}',
+    );
+    expect(client).toContain("className={stale ? styles.stale : undefined}");
+    expect(css).toContain(".stale {");
+  });
+});

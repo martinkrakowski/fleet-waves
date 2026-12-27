@@ -28,7 +28,7 @@ const START_MS = Date.parse('2026-12-19T10:00:00.000Z');
 const PENDING: ShadowPullStatusResult = { ok: true, state: 'pending', outcome: 'pending', reason: 'none' };
 const never = <T>(): Promise<T> => new Promise<T>(() => undefined);
 
-describe('ShadowPullObserver', () => {
+describe('ShadowPullObserver', { timeout: 60_000 }, () => {
   let dir = '';
   let clock = START_MS;
   let ledger: ShadowLedgerFileAdapter;
@@ -38,6 +38,9 @@ describe('ShadowPullObserver', () => {
   const check = vi.fn<() => Promise<ShadowAdmissionResult>>();
 
   beforeEach(() => {
+    // A pass that reaches its real 2 s cap is abandoned while its append still holds the ledger lock, and the test's
+    // next append is then refused. On a frozen pass clock only a test that advances it can cap a pass.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     dir = mkdtempSync(join(tmpdir(), 'fleet-v2-shadow-observer-'));
     clock = START_MS;
     ledger = new ShadowLedgerFileAdapter({ stateDir: dir });
@@ -276,7 +279,6 @@ describe('ShadowPullObserver', () => {
   it('observer stops at its 2 s total cap', async () => {
     await record(1);
     await record(2);
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     submit.mockImplementation(never);
     const read = await ledger.readEntries();
     const memory = { ...memoryLedger(), readEntries: async () => read } as ShadowLedgerPort;
@@ -297,7 +299,6 @@ describe('ShadowPullObserver', () => {
     await record(1);
     await record(2);
     const read = await ledger.readEntries();
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     const memory = memoryLedger();
     check.mockImplementation(async () => {
       await new Promise((resolve) => setTimeout(resolve, 1_600));

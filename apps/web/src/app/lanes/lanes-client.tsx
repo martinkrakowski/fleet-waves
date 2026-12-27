@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { useSearchParams } from "next/navigation";
 import {
   Card,
@@ -20,6 +20,7 @@ import {
   useAutoRefresh,
 } from "./use-auto-refresh";
 import { useChangeSignals } from "./use-change-signals";
+import { offlineNotice, rememberLive, resolveLastKnown } from "./offline-state";
 import { LanesKpiRow } from "./components/lanes-kpi-row";
 import { LanesToolbar } from "./components/lanes-toolbar";
 import { LaneRow } from "./components/lane-row";
@@ -46,13 +47,21 @@ export function LanesClient({
 }) {
   useAutoRefresh(data.source, data.fallbackReason);
   useChangeSignals({ enabled: shouldSubscribe(data.source, data.fallbackReason) });
+  const [lastKnown, setLastKnown] = useState<LanesData | null>(() =>
+    rememberLive(data, null),
+  );
+  const remembered = rememberLive(data, lastKnown);
+  if (remembered !== lastKnown) {
+    setLastKnown(remembered);
+  }
+  const { shown, stale, reason } = resolveLastKnown(data, remembered);
   const [showEnded, setShowEnded] = useState(true);
   const [stateFilter, setStateFilter] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const project = useSearchParams().get("project") ?? "";
 
-  const rows = data.attempts
-    .filter((a) => !project || woOf(a, data.workOrders).project === project)
+  const rows = shown.attempts
+    .filter((a) => !project || woOf(a, shown.workOrders).project === project)
     .filter((a) => showEnded || a.capacity !== "released")
     .filter((a) => !stateFilter || summary(a)[0] === stateFilter)
     .sort((x, y) => {
@@ -62,19 +71,51 @@ export function LanesClient({
         x.startedAt ?? x.queuedAt ?? ""
       );
     });
-  const scopedCount = data.attempts.filter(
-    (a) => !project || woOf(a, data.workOrders).project === project
+  const scopedCount = shown.attempts.filter(
+    (a) => !project || woOf(a, shown.workOrders).project === project
   ).length;
 
-  const queued = data.attempts.filter((a) => a.capacity === "pending").length;
-  const unknown = data.attempts.filter((a) => summary(a)[0] === "unknown").length;
-  const blocked = data.attempts.filter((a) => summary(a)[0] === "blocked").length;
-  const heldAttempts = data.attempts
+  const queued = shown.attempts.filter((a) => a.capacity === "pending").length;
+  const unknown = shown.attempts.filter((a) => summary(a)[0] === "unknown").length;
+  const blocked = shown.attempts.filter((a) => summary(a)[0] === "blocked").length;
+  const heldAttempts = shown.attempts
     .filter((a) => a.capacity === "held")
     .sort((x, y) => (x.slot ?? 0) - (y.slot ?? 0));
-  const pendingAttempts = data.attempts
+  const pendingAttempts = shown.attempts
     .filter((a) => a.capacity === "pending")
     .sort((x, y) => (x.queuedAt ?? "").localeCompare(y.queuedAt ?? ""));
+
+  let chip: ReactNode;
+  if (stale) {
+    chip = (
+      <RouteChip variant="gap">
+        offline · last known · {shown.total} recorded
+        {shown.truncated ? ` · showing ${shown.attempts.length}` : ""}
+      </RouteChip>
+    );
+  } else if (shown.source === "api") {
+    chip = (
+      <RouteChip>
+        live · GET /v1/attempts · {shown.total} recorded
+        {shown.truncated ? ` · showing ${shown.attempts.length}` : ""}
+      </RouteChip>
+    );
+  } else {
+    chip = <RouteChip variant="gap">fixture · {data.fallbackReason}</RouteChip>;
+  }
+
+  let meta: string;
+  if (stale) {
+    meta = `${offlineNotice(shown.observedAtIso, Date.parse(data.observedAtIso))} · ${reason ?? "the API did not answer"}`;
+  } else if (shown.source === "api") {
+    meta = `Recorded state, not runner observations · read ${shown.observedAtIso} · refreshes on change signals · 30 s poll as fallback`;
+  } else {
+    meta = `Sample data, not this station · read ${shown.observedAtIso}${
+      shown.fallbackReason !== NOT_CONFIGURED_REASON
+        ? " · the API did not answer; retrying every 30 s"
+        : ""
+    }`;
+  }
 
   return (
     <div className={styles.page} data-contained-scroll>
@@ -89,39 +130,22 @@ export function LanesClient({
             and labelled as derived.
           </>
         }
-        actions={
-          data.source === "api" ? (
-            <RouteChip>
-              live · GET /v1/attempts · {data.total} recorded
-              {data.truncated ? ` · showing ${data.attempts.length}` : ""}
-            </RouteChip>
-          ) : (
-            <RouteChip variant="gap">fixture · {data.fallbackReason}</RouteChip>
-          )
-        }
+        actions={chip}
       />
-      <p className={styles.meta}>
-        {data.source === "api"
-          ? `Recorded state, not runner observations · read ${data.observedAtIso} · refreshes on change signals · 30 s poll as fallback`
-          : `Sample data, not this station · read ${data.observedAtIso}${
-              data.fallbackReason !== NOT_CONFIGURED_REASON
-                ? " · the API did not answer; retrying every 30 s"
-                : ""
-            }`}
-      </p>
+      <p className={styles.meta}>{meta}</p>
       <LanesKpiRow
         queued={queued}
         unknown={unknown}
         blocked={blocked}
         held={heldAttempts.length}
-        slots={data.capacity?.slots ?? null}
-        host={data.capacity?.host ?? null}
-        port={data.capacity?.port ?? null}
+        slots={shown.capacity?.slots ?? null}
+        host={shown.capacity?.host ?? null}
+        port={shown.capacity?.port ?? null}
         queuedAll={pendingAttempts.length}
         scopeNote={kpiScopeNote(
-          data.total,
-          data.attempts.length,
-          data.truncated
+          shown.total,
+          shown.attempts.length,
+          shown.truncated
         )}
       />
       <LanesToolbar
@@ -153,14 +177,22 @@ export function LanesClient({
             role="region"
             aria-label="Lanes"
           >
+            {stale && (
+              <p className={styles.staleNote}>
+                Links are disabled while offline.
+              </p>
+            )}
             {rows.length > 0 ? (
-              <ul className={styles.lanes}>
+              <ul
+                className={stale ? `${styles.lanes} ${styles.stale}` : styles.lanes}
+                inert={stale}
+              >
                 {rows.map((a) => (
                   <LaneRow
                     key={a.id}
                     attempt={a}
-                    workOrders={data.workOrders}
-                    attempts={data.attempts}
+                    workOrders={shown.workOrders}
+                    attempts={shown.attempts}
                     selected={selectedId === a.id}
                     onSelect={() =>
                       setSelectedId((cur) => (cur === a.id ? null : a.id))
@@ -189,13 +221,15 @@ export function LanesClient({
           role="region"
           aria-label="Attention"
         >
-          <CapacityCard
-            heldAttempts={heldAttempts}
-            pendingAttempts={pendingAttempts}
-            capacity={data.capacity}
-          />
+          <div className={stale ? styles.stale : undefined} inert={stale}>
+            <CapacityCard
+              heldAttempts={heldAttempts}
+              pendingAttempts={pendingAttempts}
+              capacity={shown.capacity}
+            />
+          </div>
           <OptimizerView plan={plan} />
-          <AttentionCard attempts={data.attempts} questions={questions} />
+          <AttentionCard attempts={shown.attempts} questions={questions} />
         </div>
       </div>
     </div>
