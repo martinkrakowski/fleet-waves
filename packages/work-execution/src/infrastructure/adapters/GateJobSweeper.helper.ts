@@ -113,7 +113,7 @@ export type GateJobSweepSummary =
       readonly refused: number;
       readonly capped: boolean;
     }
-  | { readonly outcome: 'unknown'; readonly reason: 'bad-request' | 'live-set-unreadable' | 'known-set-over-cap' | 'no-hosts' | 'timeout' | 'lease-lost' };
+  | { readonly outcome: 'unknown'; readonly reason: 'bad-request' | 'live-set-unreadable' | 'live-entry-malformed' | 'known-set-over-cap' | 'no-hosts' | 'timeout' | 'lease-lost' };
 
 export class GateJobSweeper {
   constructor(private readonly deps: GateJobSweeperDeps) {}
@@ -135,6 +135,7 @@ export class GateJobSweeper {
       if (sets === 'timeout') return { outcome: 'unknown', reason: 'timeout' };
       if (sets === 'over-cap') return { outcome: 'unknown', reason: 'known-set-over-cap' };
       if (sets === null) return { outcome: 'unknown', reason: 'live-set-unreadable' };
+      if (sets === 'malformed-live-entry') return { outcome: 'unknown', reason: 'live-entry-malformed' };
       const executors = this.deps.hostExecutors();
       if (executors.length === 0) return { outcome: 'unknown', reason: 'no-hosts' };
       const total = { examined: 0, removed: 0, removedNoExit: 0, keptLive: 0, keptYoung: 0, keptNoExit: 0, refused: 0 };
@@ -192,7 +193,8 @@ export class GateJobSweeper {
   /**
    * The key hashes of every live run's gate jobs and every run id this installation knows (the stored run ids and
    * the gate run id of every gate evaluation of every stored attempt). null when either set cannot be trusted
-   * whole (an unreadable store or journal, a malformed record), 'over-cap' when the known set is larger than a
+   * whole (an unreadable store or journal, a malformed record), 'malformed-live-entry' when a live attempt's journal
+   * was read but holds an accept entry that cannot be keyed, 'over-cap' when the known set is larger than a
    * sweep takes, 'timeout' when it ran out of time. Only live attempts are read one by one; the ids of the others come from ONE read of the whole
    * journal (a store without that read is read per attempt), because a per-attempt read of every stored attempt
    * takes longer than the sweep's budget.
@@ -200,7 +202,7 @@ export class GateJobSweeper {
   private async readSets(
     timeoutMs: number,
     deadlineMs: number,
-  ): Promise<{ readonly liveKeyHashes: readonly string[]; readonly knownRunIds: readonly string[] } | null | 'timeout' | 'over-cap'> {
+  ): Promise<{ readonly liveKeyHashes: readonly string[]; readonly knownRunIds: readonly string[] } | null | 'timeout' | 'over-cap' | 'malformed-live-entry'> {
     // The initial live read is raced on THIS pass's own budget, so a read that outlasts it is a timeout,
     // not an unreadable set: `readLiveRunAttemptIds` cannot distinguish the two, so it runs against the
     // whole sweep deadline and the earlier `withinMs` boundary decides the reason.
@@ -281,7 +283,7 @@ export class GateJobSweeper {
       if (entries === null) return null;
       if (liveAttempts.has(attemptId)) {
         const key = latestGateJobKey(entries, attemptId);
-        if (key === 'malformed') return null;
+        if (key === 'malformed') return 'malformed-live-entry';
         if (key !== null) hashes.add(gateJobKeyHash(key));
       }
       // An accept entry that cannot be read names no known run id: its job directory is only ever kept, never removed.
