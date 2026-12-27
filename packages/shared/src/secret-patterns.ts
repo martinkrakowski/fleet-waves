@@ -70,6 +70,15 @@ function eitherOf(narrow: RegExp, wide: string): RegExp {
   return new RegExp(`${narrow.source}|${wide}`);
 }
 
+/** An `sk-` key that does not start right after a letter. */
+const SK_KEY = /(?<![A-Za-z])sk-[A-Za-z0-9_-]{20,}/;
+
+/**
+ * An `sk-` key right after a letter. Words such as `task-board-adapters` hold the same letters, so
+ * one of its first 129 characters must be a digit, a capital or `_`. The bound keeps time linear.
+ */
+const SK_KEY_AFTER_LETTER = String.raw`(?<=[A-Za-z])sk-(?=[a-z-]{0,128}[A-Z0-9_])[A-Za-z0-9_-]{20,}`;
+
 /**
  * The one canonical secret-pattern registry. All 17 named rules live here, in
  * the shell table's order, each POSIX ERE translated to an equivalent JS
@@ -79,8 +88,11 @@ function eitherOf(narrow: RegExp, wide: string): RegExp {
  * or `_` in one.
  * A start after a letter or digit is left out, as names of code
  * such as `keyJournal.entry.reader` hold those letters. Both rules use only what
- * `grep -P` reads too, as the lane archive joins these sources. The parity test
- * rewrites those two differences.
+ * `grep -P` reads too, as the lane archive joins these sources. Two more rules
+ * differ so that ordinary text is not read as a key: `openai-style-key` needs a
+ * digit, a capital or `_` when it starts right after a letter, and in
+ * `basic-auth-url` a port at the end of a line is not a password. The parity
+ * test rewrites these four differences.
  * The exported name is historical — this list began as the lane-diff
  * check's rule set and the barrel keeps the old name. The shell twin's table
  * is the `PAT` heredoc in `scripts/lane-diff-check.sh` (its non-secret rows are declared in the parity test); the parity test that pins this
@@ -95,7 +107,7 @@ export const LANE_DIFF_SECRET_PATTERNS: readonly NamedSecretPattern[] = [
   { name: 'private-key-block', regex: eitherOf(KEY_HEADER, LONG_KEY_HEADER.source) },
   { name: 'google-oauth-access-token', regex: /ya29\.[A-Za-z0-9_-]{20,}/ },
   { name: 'google-api-key', regex: /AIza[0-9A-Za-z_-]{30,}/ },
-  { name: 'openai-style-key', regex: /sk-[A-Za-z0-9_-]{20,}/ },
+  { name: 'openai-style-key', regex: eitherOf(SK_KEY, SK_KEY_AFTER_LETTER) },
   { name: 'openrouter-key', regex: /sk-or-v1-[0-9a-f]{20,}/ },
   { name: 'slack-token', regex: /xox[abpr]-[A-Za-z0-9-]{10,}/ },
   { name: 'jwt', regex: eitherOf(JWT_AT_RUN_START, JWT_AFTER_SEPARATOR) },
@@ -105,7 +117,7 @@ export const LANE_DIFF_SECRET_PATTERNS: readonly NamedSecretPattern[] = [
   { name: 'home-credential-path', regex: /\/home\/[a-z]+\/\.(ssh|config\/gh|gemini|aws|docker\/config\.json)/ },
   { name: 'password-assignment', regex: /[Pp]assword[ \t\v\f\r]*[:=][ \t\v\f\r]*["'][^"']{6,}["']/ },
   { name: 'token-assignment', regex: /[Tt]oken[ \t\v\f\r]*[:=][ \t\v\f\r]*["'][A-Za-z0-9_./+=-]{16,}["']/ },
-  { name: 'basic-auth-url', regex: /https?:\/\/[^/:@ \t\v\f\r]+:[^/@ \t\v\f\r]{6,}@/ },
+  { name: 'basic-auth-url', regex: /https?:\/\/[^/:@ \t\v\f\r]+:(?!\d{1,5}\n)[^/@ \t\v\f\r]{6,}@/ },
 ];
 
 /**

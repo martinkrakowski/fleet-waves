@@ -252,6 +252,75 @@ describe('jwt and private-key-block', () => {
   });
 });
 
+describe('openai-style-key and basic-auth-url in ordinary text', () => {
+  const canonical = (name: string): RegExp => LANE_DIFF_SECRET_PATTERNS.find((p) => p.name === name)!.regex;
+  const matchesAny = (text: string): boolean =>
+    containsSecretShape(text) || LANE_DIFF_SECRET_PATTERNS.some((p) => p.regex.test(text));
+  const prefix = ['s', 'k-'].join('');
+
+  it('words that hold the letters of the prefix do not match', () => {
+    for (const text of [
+      'packages/task-board-infrastructure-adapters/',
+      'docs/risk-assessment-and-mitigation.md',
+      'disk-cache-invalidation-helper',
+      'a-task-and-a-risk-and-a-disk-in-one-long-name',
+      `ta${prefix}${'word-'.repeat(200)}`,
+    ]) {
+      expect(matchesAny(text), text).toBe(false);
+    }
+  });
+
+  it('a port at the end of a line is not a password, and a password still matches', () => {
+    for (const port of ['80', '8080', '18080']) {
+      expect(matchesAny(`http://localhost:${port}\n@fleet/shared`), port).toBe(false);
+      expect(matchesAny(`http://localhost:${port}\n\n@fleet/shared and more`), port).toBe(false);
+    }
+    for (const password of ['180801', '18080x', '8080-made-up', 'made\nup99', '180801\n']) {
+      const url = ['http', '://', 'alice', ':', password, '@', 'example.invalid'].join('');
+      expect(canonical('basic-auth-url').test(url), JSON.stringify(password)).toBe(true);
+    }
+  });
+
+  it('a global replace hides every key to its end, also right after a letter', () => {
+    const next = sequence(11);
+    const pick = (letters: string, count: number): string =>
+      Array.from({ length: count }, () => letters[next(letters.length)]!).join('');
+    const lower = 'abcdefghijklmnopqrstuvwxyz';
+    const marks = `${lower.toUpperCase()}0123456789_`;
+    const befores = ['', ' ', '=', '"', '/', '-', '_', '9', 'a', 'Z', 'ta', 'key', 'risk-', 'my-task-board-', 'a-disk-and-a-task-'];
+    const heads = ['', '', 'proj-', 'ant-api03-', 'svcacct-', 'or-v1-'];
+    const afters = ['', ' ', '"', '.', '/', '\n'];
+    const wide = new RegExp(canonical('openai-style-key').source, 'g');
+    const broad = new RegExp(`${prefix}[A-Za-z0-9_-]{20,}`, 'g');
+    let afterLetter = 0;
+    let atBound = 0;
+    for (let round = 0; round < 20_000; round += 1) {
+      const before = befores[next(befores.length)]!;
+      // Lower-case letters and hyphens up to the bound, then one digit, capital or underscore.
+      const lead = next(10) === 0 ? 120 + next(9) : next(30);
+      const head = heads[next(heads.length)]!.slice(0, 128);
+      const plain = (head + pick(`${lower}-`, lead)).slice(0, 128);
+      const key = prefix + plain + pick(marks, 1) + pick(`${lower}${marks}-`, 20 + next(40));
+      const text = `${before}${key}${afters[next(afters.length)]!}`;
+      const end = before.length + key.length;
+      afterLetter += /[A-Za-z]$/.test(before) ? 1 : 0;
+      atBound += plain.length === 128 ? 1 : 0;
+      const covers = (regex: RegExp): boolean =>
+        [...text.matchAll(regex)].some((match) => match.index <= before.length && match.index + match[0].length >= end);
+      expect(covers(broad), `the broad reading, text ${round}`).toBe(true);
+      expect(covers(wide), `text ${round}: ${before.length} before, ${plain.length} plain, ${key.length} in all`).toBe(true);
+    }
+    expect(afterLetter).toBeGreaterThan(5_000);
+    expect(atBound).toBeGreaterThan(100);
+  }, 60_000);
+
+  it('a key that does not follow a letter matches in lower case alone too', () => {
+    for (const before of ['', ' ', '=', '/', '-', '_', '9']) {
+      expect(canonical('openai-style-key').test(`${before}${prefix}${'abcde'.repeat(4)}`), before).toBe(true);
+    }
+  });
+});
+
 describe('growth of the pattern cost', () => {
   const KIB = 1024;
   const jwtStart = ['ey', 'J'].join('');
@@ -259,7 +328,7 @@ describe('growth of the pattern cost', () => {
     jwtStart, `-${jwtStart}`, `_${jwtStart}`, `x${jwtStart}`, jwtStart + 'a'.repeat(20), `-${jwtStart}` + 'a'.repeat(20),
     jwtStart + '-'.repeat(13), `-${jwtStart}` + '-'.repeat(23), 'BEGIN ', 'BEGIN B', '-----BEGIN ', 'BEGIN PRIVATE ',
     'ghp_', 'github_pat_', 'sk-', 'sk-or-v1-', 'xoxb-', 'AKIA', 'ya29.', 'AIza', 'ssh-rsa AAAA', 'https://a:', 'password=', 'token: ',
-    '/home/a',
+    '/home/a', ['as', 'k-'].join(''), ['as', 'k-'].join('') + 'b'.repeat(127), 'http://a:80\n', 'http://a:8',
   ];
   const separators = ['', '.', '-', '_', ' ', '/', '\t'];
   const all = [...LANE_DIFF_SECRET_PATTERNS, ...namedSecretPatterns()];
