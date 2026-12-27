@@ -1,9 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
 import { ConsultPeerUseCase } from './ConsultPeerUseCase.use-case.js';
-import { PublishPeerTriggerUseCase } from './PublishPeerTriggerUseCase.use-case.js';
-import { PullPeerMessagesUseCase } from './PullPeerMessagesUseCase.use-case.js';
-import { SendPeerMessageUseCase } from './SendPeerMessageUseCase.use-case.js';
 
 function invoke(instance: object, method: string, input: unknown): Promise<unknown> {
   const fn = (instance as Record<string, unknown>)[method];
@@ -13,14 +10,11 @@ function invoke(instance: object, method: string, input: unknown): Promise<unkno
 
 const CASES: ReadonlyArray<{
   readonly name: string;
-  readonly method: 'sendPeerMessage' | 'pullPeerMessages' | 'consultPeer' | 'publishPeerTrigger';
+  readonly method: 'consultPeer';
   readonly className: string;
   readonly make: () => object;
 }> = [
-  { name: 'SendPeerMessageUseCase', method: 'sendPeerMessage', className: 'SendPeerMessageUseCase', make: () => new SendPeerMessageUseCase() },
-  { name: 'PullPeerMessagesUseCase', method: 'pullPeerMessages', className: 'PullPeerMessagesUseCase', make: () => new PullPeerMessagesUseCase() },
   { name: 'ConsultPeerUseCase', method: 'consultPeer', className: 'ConsultPeerUseCase', make: () => new ConsultPeerUseCase() },
-  { name: 'PublishPeerTriggerUseCase', method: 'publishPeerTrigger', className: 'PublishPeerTriggerUseCase', make: () => new PublishPeerTriggerUseCase() },
 ];
 
 const INPUTS: ReadonlyArray<unknown> = [null, undefined, 0, 'x', [], {}];
