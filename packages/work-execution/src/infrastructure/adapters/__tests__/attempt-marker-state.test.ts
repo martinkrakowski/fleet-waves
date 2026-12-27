@@ -126,6 +126,10 @@ describe('inspectAttemptStoreMarker', () => {
     expect(await inspectAttemptStoreMarker(small)).toEqual({ kind: 'none' });
     expect(await readAttemptStoreMarker(small)).toBeUndefined();
 
+    const stringVersion = stateDir();
+    await writeAttempts(stringVersion, '[{"schemaVersion":"records","id":"a-1"}]\n');
+    expect(await inspectAttemptStoreMarker(stringVersion)).toEqual({ kind: 'none' });
+
     const empty = stateDir();
     await writeAttempts(empty, '[]\n');
     expect(await inspectAttemptStoreMarker(empty)).toEqual({ kind: 'none' });

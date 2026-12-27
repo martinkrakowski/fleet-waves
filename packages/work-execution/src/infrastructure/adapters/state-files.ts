@@ -472,11 +472,11 @@ const ATTEMPT_MARKER_CODEC = createCodec(
   { isProxy: types.isProxy },
 );
 
-/** Keys unique to a marker; their presence (or a string schemaVersion) marks a damaged marker. */
+/** Keys unique to a marker; their presence (or the marker schema version) marks a damaged marker. */
 const MARKER_ONLY_KEYS: readonly string[] = ['database', 'store', 'generation'];
 
 function isMarkerLike(record: Record<string, unknown>): boolean {
-  if (typeof record['schemaVersion'] === 'string') return true;
+  if (record['schemaVersion'] === 'database') return true;
   return MARKER_ONLY_KEYS.some((key) => Object.hasOwn(record, key));
 }
 
