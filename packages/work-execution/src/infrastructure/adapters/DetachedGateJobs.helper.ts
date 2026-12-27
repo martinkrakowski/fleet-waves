@@ -1390,16 +1390,21 @@ export class DetachedGateJobs {
         elapsedMs: parsed.elapsedMs,
       };
     }
+    if (!tails.readable) {
+      return { state: 'unreachable', run: failedRun('gate job output could not be read', 'spawn-error') };
+    }
     if (tails.overrun) {
       return { state: 'done', run: { ...tails.run, exitCode: null, error: 'gate job output exceeded its cap', errorCode: 'max-buffer' }, elapsedMs: parsed.elapsedMs };
     }
     return { state: 'done', run: { ...tails.run, exitCode: parsed.exitCode }, elapsedMs: parsed.elapsedMs };
   }
 
-  private async readTails(request: DetachedPollRequest): Promise<{ run: CommandRunResult; overrun: boolean }> {
+  private async readTails(
+    request: DetachedPollRequest,
+  ): Promise<{ run: CommandRunResult; overrun: boolean; readable: boolean }> {
     const cap = request.maxOutputBytes;
     const root = this.options.root;
-    const read = async (name: string): Promise<string> => {
+    const read = async (name: string): Promise<{ text: string; readable: boolean }> => {
       try {
         const out = await this.executor.run(
           root !== undefined
@@ -1411,16 +1416,19 @@ export class DetachedGateJobs {
               ],
           { timeoutMs: 60_000, maxBufferBytes: cap + 4096 },
         );
-        return out.exitCode === 0 && typeof out.stdout === 'string' ? out.stdout : '';
+        return out !== null && typeof out === 'object' && out.exitCode === 0 && typeof out.stdout === 'string'
+          ? { text: out.stdout, readable: true }
+          : { text: '', readable: false };
       } catch {
-        return '';
+        return { text: '', readable: false };
       }
     };
     const [stdout, stderr] = await Promise.all([read('stdout'), read('stderr')]);
-    const overrun = Buffer.byteLength(stdout) + Buffer.byteLength(stderr) > cap;
+    const overrun = Buffer.byteLength(stdout.text) + Buffer.byteLength(stderr.text) > cap;
     return {
-      run: { exitCode: null, signal: null, stdout: stdout.slice(-cap), stderr: stderr.slice(-cap) },
+      run: { exitCode: null, signal: null, stdout: stdout.text.slice(-cap), stderr: stderr.text.slice(-cap) },
       overrun,
+      readable: stdout.readable && stderr.readable,
     };
   }
 }

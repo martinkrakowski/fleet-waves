@@ -8,11 +8,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import type { CommandExecutorPort, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { DetachedGateJobs, gateResultMacValid } from '../DetachedGateJobs.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const REF = 'a'.repeat(24) + '-c0';
+const ok = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
 
 describe('DetachedGateJobs', () => {
   let base: string;
@@ -312,5 +314,102 @@ describe('DetachedGateJobs', () => {
     expect(gateResultMacValid(key, REF, 1, 100, mac)).toBe(false);
     expect(gateResultMacValid(key, REF, 0, 101, mac)).toBe(false);
     expect(gateResultMacValid(key, 'b'.repeat(24) + '-c0', 0, 100, mac)).toBe(false);
+  });
+
+  const unreadableOutput = {
+    exitCode: null,
+    signal: null,
+    stdout: '',
+    stderr: '',
+    error: 'gate job output could not be read',
+    errorCode: 'spawn-error',
+  };
+
+  /** A fake executor whose poll answers `status` and whose two tail reads answer `tailOf(name)`. */
+  const withTails = (status: CommandRunResult, tailOf: (name: string) => CommandRunResult | Error) => {
+    const tailReads: string[] = [];
+    const executor: CommandExecutorPort = {
+      run: async (argv) => {
+        if (argv[3] === 'fleet-gate-poll') return status;
+        const name = argv[argv.length - 1]!.split('/').pop()!;
+        tailReads.push(name);
+        const tail = tailOf(name);
+        if (tail instanceof Error) throw tail;
+        return tail;
+      },
+    };
+    return { jobs: new DetachedGateJobs(executor), tailReads };
+  };
+  const finishedStatus = (code: number, ended: number): CommandRunResult =>
+    ok(`FINISHED 1000 2000 ${code} ${ended} ${createHmac('sha256', key).update(`${REF}|${code}|${ended}`).digest('hex')}`);
+  const tailFailures: readonly (CommandRunResult | Error)[] = [
+    new Error('ssh gone'),
+    { exitCode: 1, signal: null, stdout: 'partial', stderr: '' },
+    { exitCode: null, signal: 'SIGKILL', stdout: 'partial', stderr: '', errorCode: 'timeout' },
+    null as unknown as CommandRunResult,
+    'not a result' as unknown as CommandRunResult,
+  ];
+
+  it('answers unreachable when a tail of a finished job cannot be read', async () => {
+    const status = finishedStatus(3, 1500);
+    for (const failure of tailFailures) {
+      for (const broken of ['stdout', 'stderr'] as const) {
+        const { jobs, tailReads } = withTails(status, (name) => (name === broken ? failure : ok('part\n')));
+        expect(await jobs.poll(request(['true'], { mode: 'read' }))).toEqual({ state: 'unreachable', run: unreadableOutput });
+        expect(tailReads.sort()).toEqual(['stderr', 'stdout']);
+      }
+    }
+    const both = withTails(status, () => new Error('host down'));
+    expect(await both.jobs.poll(request(['true'], { mode: 'read' }))).toEqual({ state: 'unreachable', run: unreadableOutput });
+  });
+
+  it('reports the exit code once the tails can be read', async () => {
+    let readable = false;
+    const { jobs, tailReads } = withTails(finishedStatus(3, 1500), (name) =>
+      readable ? ok(`${name}: done\n`) : new Error('not yet'),
+    );
+    expect(await jobs.poll(request(['true'], { mode: 'read' }))).toEqual({ state: 'unreachable', run: unreadableOutput });
+    readable = true;
+    expect(await jobs.poll(request(['true'], { mode: 'read' }))).toEqual({
+      state: 'done',
+      run: { exitCode: 3, signal: null, stdout: 'stdout: done\n', stderr: 'stderr: done\n' },
+      elapsedMs: 500_000,
+    });
+    expect(tailReads).toEqual(['stdout', 'stderr', 'stdout', 'stderr']);
+  });
+
+  it('keeps the timeout answer when a tail cannot be read', async () => {
+    const { jobs, tailReads } = withTails(ok('TIMEOUT 1000 2000'), () => new Error('tail gone'));
+    expect(await jobs.poll(request(['true'], { mode: 'read' }))).toEqual({
+      state: 'done',
+      run: { exitCode: null, signal: null, stdout: '', stderr: '', error: 'gate job exceeded its deadline', errorCode: 'timeout' },
+      elapsedMs: 1_000_000,
+    });
+    expect(tailReads.sort()).toEqual(['stderr', 'stdout']);
+  });
+
+  it('keeps the died and unauthenticated answers when a tail cannot be read', async () => {
+    const died = withTails(ok('DIED 1000 2000'), () => new Error('tail gone'));
+    expect(await died.jobs.poll(request(['true'], { mode: 'read' }))).toEqual({
+      state: 'done',
+      run: { exitCode: null, signal: null, stdout: '', stderr: '', error: 'gate job ended without an exit code', errorCode: 'spawn-error' },
+      elapsedMs: 1_000_000,
+    });
+    const forged = withTails(ok(`FINISHED 1000 2000 0 1500 ${'0'.repeat(64)}`), () => new Error('tail gone'));
+    expect(await forged.jobs.poll(request(['true'], { mode: 'read' }))).toEqual({
+      state: 'done',
+      run: { exitCode: null, signal: null, stdout: '', stderr: '', error: 'gate job result is not authenticated', errorCode: 'spawn-error' },
+      elapsedMs: 500_000,
+    });
+  });
+
+  it('checks unreadable tails before the output cap', async () => {
+    const { jobs } = withTails(finishedStatus(0, 1500), (name) =>
+      name === 'stdout' ? { exitCode: 1, signal: null, stdout: '', stderr: '' } : ok('x'.repeat(100)),
+    );
+    expect(await jobs.poll(request(['true'], { mode: 'read', maxOutputBytes: 10 }))).toEqual({
+      state: 'unreachable',
+      run: unreadableOutput,
+    });
   });
 });
