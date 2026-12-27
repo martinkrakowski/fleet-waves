@@ -876,19 +876,20 @@ function verbPollClass(outcome: GatePollVerbOutcome): string {
 }
 
 /**
- * The tail of one output file: its text, and whether the read itself worked. Only a tail that ran and
- * exited zero holds output the caller may trust. A tail that exits non-zero (a missing file, a refused
- * read, a killed command) holds no output at all: the job's output is then unknown, never empty.
+ * The tail of one output file: its text, and whether the read itself worked. It worked only when the tail ran to
+ * its own end: exit code zero, no signal, and no error of the executor (a spawn failure, a timeout, an overrun).
+ * After any other answer (also a missing file or a refused read) the job's output is unknown, never empty.
  */
 function decodeTailOutput(out: unknown): { text: string; readable: boolean } {
   if (typeof out !== 'object' || out === null) {
     return { text: '', readable: false };
   }
   const result = out as Partial<CommandRunResult>;
-  if (result.exitCode === 0 && typeof result.stdout === 'string') {
-    return { text: result.stdout, readable: true };
+  if (result.exitCode !== 0 || typeof result.stdout !== 'string') {
+    return { text: '', readable: false };
   }
-  return { text: '', readable: false };
+  const failure = result.error ?? result.errorCode ?? result.signal ?? null;
+  return { text: result.stdout, readable: failure === null };
 }
 
 export class DetachedGateJobs {
