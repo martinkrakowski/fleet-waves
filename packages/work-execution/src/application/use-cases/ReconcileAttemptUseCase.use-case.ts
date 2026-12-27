@@ -7,8 +7,14 @@
  * frees capacity.
  */
 
-import type { ActionJournalEntryRecord, AttemptRecord } from '../../domain/execution-records.js';
+import type {
+  ActionJournalEntryRecord,
+  AttemptRecord,
+  AttemptRunnerRecord,
+} from '../../domain/execution-records.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
+import { classifyRunnerRefusal } from '../../domain/seat-selection.js';
+import { STOP_REASONS, type StopReasonValue } from '../../domain/value-objects/StopReason.vo.js';
 import type {
   ReconcileAttemptPort,
   ReconcileAttemptRequest,
@@ -20,7 +26,11 @@ import {
   type AttemptRepositoryPort,
 } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
-import type { ExecutionRunnerPort } from '../ports/out/ExecutionRunnerPort.out-port.js';
+import type {
+  ExecutionRunnerPort,
+  StartRunnerSessionResult,
+  WorktreeRunState,
+} from '../ports/out/ExecutionRunnerPort.out-port.js';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
 import {
   recordAttemptUsageBestEffort,
@@ -38,6 +48,15 @@ export interface ReconcileAttemptDependencies
    * Without it the behaviour is unchanged.
    */
   readonly runnerForAttempt?: RunnerForAttemptPort;
+  /**
+   * Optional. Reads the result of exactly this attempt's own dispatch when
+   * that dispatch's own answer never arrived: the reader is asked only for an
+   * attempt without a session that is `dispatching`, or `reconciling` with an
+   * uncertain dispatch. It answers `null` when it has no result for the
+   * attempt, and a reader that throws counts as no result. Without it every
+   * answer, record and journal entry stays as it is.
+   */
+  readonly readLateStart?: (attempt: AttemptRecord) => Promise<StartRunnerSessionResult | null>;
 }
 
 type JournalEntryDraft = Omit<ActionJournalEntryRecord, 'id'>;
@@ -110,7 +129,90 @@ async function journalHasUncertainSessionlessDispatch(
   );
 }
 
-/** Append one journal entry with an identity derived from the attempt's history. */
+/**
+ * The reader's answer as a typed start result, or `null` when the answer is
+ * not one. The answer is decoded once at the reader's own boundary, so it
+ * holds plain data: it can hold no accessor and no trap. Every refusal here
+ * is a typed `null`, never a named error:
+ *
+ * - bounded bytes are settled by the reader's client; no new limit is added
+ *   here, on purpose;
+ * - an answer with a missing field, a `null` session id for a started
+ *   outcome, or an outcome of a wrong type counts as `null`; text that does
+ *   not parse never gets past the client;
+ * - a further field is ignored;
+ * - a reserved key is never used as a key;
+ * - an array-like object has no known outcome and counts as `null`.
+ */
+function lateStartAnswer(value: unknown): StartRunnerSessionResult | null {
+  if (typeof value !== 'object' || value === null) {
+    return null;
+  }
+  const answer = value as {
+    readonly outcome?: unknown;
+    readonly sessionId?: unknown;
+    readonly reason?: unknown;
+    readonly reasonClass?: unknown;
+    readonly runner?: unknown;
+  };
+  if (answer.outcome === 'started') {
+    const sessionId = answer.sessionId;
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
+      return null;
+    }
+    const runner = answer.runner;
+    if (runner !== undefined && (typeof runner !== 'object' || runner === null)) {
+      return null;
+    }
+    return {
+      outcome: 'started',
+      sessionId,
+      ...(runner === undefined ? {} : { runner: runner as AttemptRunnerRecord }),
+    };
+  }
+  if (answer.outcome === 'refused') {
+    if (typeof answer.reason !== 'string') {
+      return null;
+    }
+    const reasonClass = answer.reasonClass;
+    const declared = typeof reasonClass === 'string' && (STOP_REASONS as readonly string[]).includes(reasonClass);
+    return {
+      outcome: 'refused',
+      reason: answer.reason,
+      ...(declared ? { reasonClass: reasonClass as StopReasonValue } : {}),
+    };
+  }
+  const outcome = answer.outcome;
+  if (outcome === 'unknown' || outcome === 'runner-unavailable' || outcome === 'blocked') {
+    return typeof answer.reason === 'string' ? { outcome, reason: answer.reason } : null;
+  }
+  return null;
+}
+
+/**
+ * What a late start settles: a final answer, or an attempt that now carries
+ * the session of its own dispatch and goes on as a normal running one.
+ */
+type LateStartSettlement =
+  | { readonly kind: 'answered'; readonly result: ReconcileAttemptResult }
+  | { readonly kind: 'with-session'; readonly attempt: AttemptRecord };
+
+/**
+ * The definite answers of a late start: a start that happened, or one that
+ * certainly did not. An unknown or blocked answer is not a definite one.
+ */
+type SettledLateStart =
+  | Extract<StartRunnerSessionResult, { outcome: 'started' }>
+  | Extract<StartRunnerSessionResult, { outcome: 'refused' | 'runner-unavailable' }>;
+
+/** Whether the reader's answer settles the start. */
+function isSettledLateStart(result: StartRunnerSessionResult | null): result is SettledLateStart {
+  return (
+    result !== null &&
+    (result.outcome === 'started' || result.outcome === 'refused' || result.outcome === 'runner-unavailable')
+  );
+}
+
 /**
  * True when `detail` names `sessionId` as a whole token: the id is bounded by
  * the start or end of the text or by a character that cannot be part of a
@@ -129,6 +231,7 @@ export function detailNamesSession(detail: string, sessionId: string): boolean {
   }
 }
 
+/** Append one journal entry with an identity derived from the attempt's history. */
 async function appendJournalEntry(
   journal: ExecutionJournalPort,
   draft: JournalEntryDraft,
@@ -297,18 +400,41 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     // `dispatching` before awaiting the runner start), so reconcile leaves it
     // and its reservation untouched (`attempt stop` is the explicit operator
     // exit for a crashed dispatch; `StopAttemptUseCase` is unchanged).
+    const claimingAttempt =
+      !attempt.sessionId &&
+      (attempt.state === 'dispatching' || attempt.state === 'reconciling' || attempt.state === 'blocked');
+    // UN2: an uncertain dispatch start (timeout/crash before any session id
+    // was returned) is never resolved into a cancel by an idle worktree —
+    // the session may exist unseen, so the attempt stays `reconciling` and
+    // the reservation held. Cost bound: one `listJournalEntriesForAttempt`
+    // read, only for a session-less `reconciling` attempt.
+    const uncertainDispatchPending =
+      claimingAttempt &&
+      attempt.state === 'reconciling' &&
+      (await journalHasUncertainSessionlessDispatch(deps.journal, attempt.id));
+
+    // The result of this attempt's own dispatch, when it arrives late. A start
+    // that happened is recorded with its session and the attempt goes on as a
+    // normal running one; a start that certainly did not happen cancels the
+    // attempt and frees its slot. Without a reader every answer, record and
+    // journal entry stays as it is.
+    if (claimingAttempt) {
+      const late = await this.readLateStart(attempt, uncertainDispatchPending);
+      if (isSettledLateStart(late)) {
+        const settled = await this.settleLateStart(attempt, late, nowIso, runner);
+        if (settled.kind === 'answered') {
+          return settled.result;
+        }
+        // The attempt now carries the session of its own dispatch, so the
+        // path below is the one of an attempt with a session.
+        attempt = settled.attempt;
+      }
+    }
+
     if (
       !attempt.sessionId &&
       (attempt.state === 'dispatching' || attempt.state === 'reconciling' || attempt.state === 'blocked')
     ) {
-      // UN2: an uncertain dispatch start (timeout/crash before any session id
-      // was returned) is never resolved into a cancel by an idle worktree —
-      // the session may exist unseen, so the attempt stays `reconciling` and
-      // the reservation held. Cost bound: one `listJournalEntriesForAttempt`
-      // read, only for a session-less `reconciling` attempt.
-      const uncertainDispatchPending =
-        attempt.state === 'reconciling' &&
-        (await journalHasUncertainSessionlessDispatch(deps.journal, attempt.id));
       if (!runner.inspectWorktreeRun) {
         return {
           outcome: 'unknown',
@@ -321,10 +447,6 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
         worktreePath: attempt.worktreePath,
         runner: attempt.runner,
       });
-      // Journal details and result reasons name the actual state, not always
-      // 'blocked' (brief-fix2 item 1a).
-      const stateLabel = `${attempt.state[0]!.toUpperCase()}${attempt.state.slice(1)}`;
-
       if (worktreeState.state === 'idle') {
         if (uncertainDispatchPending) {
           const reason =
@@ -378,101 +500,7 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       }
 
       if (worktreeState.state === 'running') {
-        const observedId = worktreeState.sessionId;
-        // Adoption has an ownership check (brief-fix2 item 2b): the id is
-        // adopted only when this attempt's own history named it — a journal
-        // entry for this attempt with sessionId === id, or an ambiguous
-        // DISPATCH entry whose detail names the id as a whole token (how an
-        // ambiguous start records the session it may have created). Reconcile
-        // and stop entries never name: a refusal below writes the id into its
-        // own detail, and that must not make the next reconcile adopt it. An
-        // id that appears only in a blocked entry's observedSessionIds is
-        // evidence, never proof, and never names. The agy runner reports only
-        // that a lane runs and derives a synthetic id from the attempt id, so
-        // that id is never adoptable.
-        const syntheticAgyId = `agy-${attempt.id}`;
-        let refusalReason: string | undefined;
-        if (observedId.length === 0) {
-          refusalReason = `Worktree runs a lane that reports no session id, which attempt ${attempt.id} cannot adopt; run 'attempt stop' to abort it`;
-        } else if (observedId === syntheticAgyId) {
-          refusalReason = `Worktree runs session ${observedId}, which attempt ${attempt.id} never started; run 'attempt stop' to abort it`;
-        } else {
-          // The history is untrusted: every entry is read through a plain
-          // snapshot (never a getter or Proxy), and a history that cannot be
-          // read safely refuses the adoption — it can neither prove nor
-          // disprove ownership, so the id is never adopted on a hostile read.
-          const history = await snapshotAttemptHistory(deps.journal, attempt.id);
-          if (history === null) {
-            refusalReason = `The attempt's journal history could not be read safely, so attempt ${attempt.id} cannot establish whether it started session ${observedId}; run 'attempt stop' to abort it`;
-          } else {
-            const namedByHistory =
-              history.some((entry) => entry['sessionId'] === observedId) ||
-              history.some(
-                (entry) =>
-                  entry['action'] === 'dispatch' &&
-                  // UN2: `uncertain` marks an unfinished dispatch start exactly
-                  // like `ambiguous`, so a detail that names the id adopts too.
-                  (entry['status'] === 'ambiguous' || entry['status'] === 'uncertain') &&
-                  typeof entry['detail'] === 'string' &&
-                  detailNamesSession(entry['detail'], observedId),
-              ) ||
-              // UN2: an uncertain start (timeout/crash before any session id
-              // was returned) names no id, yet the attempt did start a
-              // session: the one observed running in its own worktree is that
-              // session, and it is adoptable.
-              history.some(
-                (entry) =>
-                  entry['action'] === 'dispatch' && entry['status'] === 'uncertain' && entry['sessionId'] === null,
-              );
-            if (!namedByHistory) {
-              refusalReason = `Worktree runs session ${observedId}, which attempt ${attempt.id} never started; run 'attempt stop' to abort it`;
-            }
-          }
-        }
-        if (refusalReason !== undefined) {
-          // Not adoptable: no save, the reservation stays held, and the
-          // operator is pointed at 'attempt stop'.
-          await appendJournalEntry(deps.journal, {
-            attemptId: attempt.id,
-            workOrderId: attempt.workOrderId,
-            action: 'reconcile',
-            baseCommit: attempt.baseCommit,
-            recordedAtIso: nowIso,
-            status: 'ambiguous',
-            sessionId: null,
-            detail: refusalReason,
-          });
-          return { outcome: 'unknown', attempt, reason: refusalReason };
-        }
-        const running: AttemptRecord = {
-          ...attempt,
-          revision: nextAttemptRevision(attempt),
-          state: 'running',
-          sessionId: observedId,
-          updatedAtIso: nowIso,
-        };
-        await deps.attemptRepo.saveAttempt(running);
-        await appendJournalEntry(deps.journal, {
-          attemptId: attempt.id,
-          workOrderId: attempt.workOrderId,
-          action: 'reconcile',
-          baseCommit: attempt.baseCommit,
-          recordedAtIso: nowIso,
-          status: 'completed',
-          sessionId: observedId,
-          detail: `${stateLabel} attempt adopted the session running in its worktree: ${observedId}`,
-        });
-        return {
-          outcome: 'active',
-          attempt: running,
-          status: {
-            runnerReachable: 'reachable',
-            workspacePreparation: 'prepared',
-            workerCommand: 'active',
-            completionReceipt: null,
-            artifactsCollected: false,
-          },
-        };
+        return this.adoptRunningSession(attempt, worktreeState.sessionId, nowIso);
       }
 
       // unknown: nothing is established, so nothing is written and the
@@ -657,6 +685,266 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       }
       throw error;
     }
+  }
+
+  /**
+   * The late result of this attempt's own dispatch, or `null` when there is
+   * none. The reader is asked only for an attempt without a session that is
+   * `dispatching`, or `reconciling` with an uncertain dispatch; never for a
+   * `blocked` attempt, whose worktree may still hold a live lane and whose
+   * start was never certain. A reader that throws counts as no result.
+   */
+  private async readLateStart(
+    attempt: AttemptRecord,
+    uncertainDispatchPending: boolean,
+  ): Promise<StartRunnerSessionResult | null> {
+    const read = this.deps?.readLateStart;
+    if (read === undefined || attempt.sessionId !== null || attempt.state === 'blocked') {
+      return null;
+    }
+    if (attempt.state !== 'dispatching' && !uncertainDispatchPending) {
+      return null;
+    }
+    let answer: unknown;
+    try {
+      answer = await read(attempt);
+    } catch {
+      return null;
+    }
+    return lateStartAnswer(answer);
+  }
+
+  /**
+   * Settle an attempt from the late result of its own dispatch. The worktree
+   * is read first: a start that happened is recorded with its session and the
+   * attempt goes on as a normal running one; a start that certainly did not
+   * happen cancels the attempt on an idle worktree and frees its slot. A
+   * worktree that runs another session, or that cannot be read, establishes
+   * nothing: nothing is written and the answer stays `unknown`.
+   */
+  private async settleLateStart(
+    attempt: AttemptRecord,
+    late: SettledLateStart,
+    nowIso: string,
+    runner: ExecutionRunnerPort,
+  ): Promise<LateStartSettlement> {
+    if (!runner.inspectWorktreeRun) {
+      return {
+        kind: 'answered',
+        result: {
+          outcome: 'unknown',
+          attempt,
+          reason: 'Runner cannot inspect a worktree without a session',
+        },
+      };
+    }
+    const worktreeState = await runner.inspectWorktreeRun({
+      attemptId: attempt.id,
+      worktreePath: attempt.worktreePath,
+      runner: late.outcome === 'started' ? late.runner ?? attempt.runner : attempt.runner,
+    });
+    if (late.outcome === 'started') {
+      return this.settleLateStartedSession(attempt, late, worktreeState, nowIso);
+    }
+    if (worktreeState.state === 'idle') {
+      return { kind: 'answered', result: await this.cancelAfterLateRefusal(attempt, late, nowIso) };
+    }
+    if (worktreeState.state === 'running') {
+      return {
+        kind: 'answered',
+        result: await this.adoptRunningSession(attempt, worktreeState.sessionId, nowIso),
+      };
+    }
+    // The worktree cannot be read: nothing is established, so nothing is written.
+    return { kind: 'answered', result: { outcome: 'unknown', attempt, reason: worktreeState.reason } };
+  }
+
+  /**
+   * A late start that happened: the attempt is recorded with the session of
+   * its own dispatch and goes on as a normal running one. The worktree must
+   * be idle or run exactly that session; a worktree that runs another
+   * session, or that cannot be read, establishes nothing and is never written.
+   */
+  private async settleLateStartedSession(
+    attempt: AttemptRecord,
+    late: Extract<StartRunnerSessionResult, { outcome: 'started' }>,
+    worktreeState: WorktreeRunState,
+    nowIso: string,
+  ): Promise<LateStartSettlement> {
+    const runsThatSession =
+      worktreeState.state === 'running' && worktreeState.sessionId === late.sessionId;
+    if (worktreeState.state !== 'idle' && !runsThatSession) {
+      const reason =
+        worktreeState.state === 'running'
+          ? `The worktree runs session ${worktreeState.sessionId}, not the session ${late.sessionId} the attempt's dispatch answered with`
+          : worktreeState.reason;
+      return { kind: 'answered', result: { outcome: 'unknown', attempt, reason } };
+    }
+    const deps = this.deps!;
+    const running: AttemptRecord = {
+      ...attempt,
+      revision: nextAttemptRevision(attempt),
+      state: 'running',
+      sessionId: late.sessionId,
+      runner: late.runner ?? attempt.runner ?? null,
+      updatedAtIso: nowIso,
+    };
+    await deps.attemptRepo.saveAttempt(running);
+    await appendJournalEntry(deps.journal, {
+      attemptId: attempt.id,
+      workOrderId: attempt.workOrderId,
+      action: 'reconcile',
+      baseCommit: attempt.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'completed',
+      sessionId: late.sessionId,
+      detail: `The attempt's own dispatch answered with session ${late.sessionId}; recorded and reconciled as running`,
+    });
+    return { kind: 'with-session', attempt: running };
+  }
+
+  /**
+   * A late start that certainly did not happen, on an idle worktree: the
+   * attempt is cancelled with the stop reason of a refused dispatch and its
+   * capacity reservation is freed.
+   */
+  private async cancelAfterLateRefusal(
+    attempt: AttemptRecord,
+    late: Extract<StartRunnerSessionResult, { outcome: 'refused' | 'runner-unavailable' }>,
+    nowIso: string,
+  ): Promise<ReconcileAttemptResult> {
+    const deps = this.deps!;
+    const stopReason: StopReasonValue =
+      late.outcome === 'runner-unavailable'
+        ? 'runner-unavailable'
+        : (late.reasonClass ?? classifyRunnerRefusal(late.reason));
+    const cancelled: AttemptRecord = {
+      ...attempt,
+      revision: nextAttemptRevision(attempt),
+      state: 'cancelled',
+      outcome: 'stopped',
+      stopReason,
+      updatedAtIso: nowIso,
+    };
+    await deps.attemptRepo.saveAttempt(cancelled);
+    await deps.journal.releaseCapacityReservation(attempt.id, nowIso);
+    const reason =
+      "The attempt's own dispatch answered that it never started; nothing runs in its worktree; cancelled and capacity released";
+    await appendJournalEntry(deps.journal, {
+      attemptId: attempt.id,
+      workOrderId: attempt.workOrderId,
+      action: 'reconcile',
+      baseCommit: attempt.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'completed',
+      sessionId: null,
+      detail: reason,
+    });
+    return { outcome: 'cancelled', attempt: cancelled, reason };
+  }
+
+  /**
+   * The attempt adopts the session running in its own worktree when its own
+   * history named it: a journal entry for this attempt with that session id,
+   * an ambiguous or uncertain dispatch entry whose detail names the id as a
+   * whole token, or an uncertain dispatch start that named no id at all. A
+   * reconcile or stop entry never names a session, and the agy runner's
+   * synthetic id is never adoptable. A session the attempt never started is
+   * not adopted: the attempt stays as it is, the reservation stays held, and
+   * the operator is pointed at 'attempt stop'.
+   */
+  private async adoptRunningSession(
+    attempt: AttemptRecord,
+    observedId: string,
+    nowIso: string,
+  ): Promise<ReconcileAttemptResult> {
+    const deps = this.deps!;
+    // Journal details and result reasons name the actual state, not always
+    // 'blocked' (brief-fix2 item 1a).
+    const stateLabel = `${attempt.state[0]!.toUpperCase()}${attempt.state.slice(1)}`;
+    const syntheticAgyId = `agy-${attempt.id}`;
+    let refusalReason: string | undefined;
+    if (observedId.length === 0) {
+      refusalReason = `Worktree runs a lane that reports no session id, which attempt ${attempt.id} cannot adopt; run 'attempt stop' to abort it`;
+    } else if (observedId === syntheticAgyId) {
+      refusalReason = `Worktree runs session ${observedId}, which attempt ${attempt.id} never started; run 'attempt stop' to abort it`;
+    } else {
+      // The history is untrusted: every entry is read through a plain
+      // snapshot (never a getter or Proxy), and a history that cannot be
+      // read safely refuses the adoption — it can neither prove nor
+      // disprove ownership, so the id is never adopted on a hostile read.
+      const history = await snapshotAttemptHistory(deps.journal, attempt.id);
+      if (history === null) {
+        refusalReason = `The attempt's journal history could not be read safely, so attempt ${attempt.id} cannot establish whether it started session ${observedId}; run 'attempt stop' to abort it`;
+      } else {
+        const namedByHistory =
+          history.some((entry) => entry['sessionId'] === observedId) ||
+          history.some(
+            (entry) =>
+              entry['action'] === 'dispatch' &&
+              // UN2: `uncertain` marks an unfinished dispatch start exactly
+              // like `ambiguous`, so a detail that names the id adopts too.
+              (entry['status'] === 'ambiguous' || entry['status'] === 'uncertain') &&
+              typeof entry['detail'] === 'string' &&
+              detailNamesSession(entry['detail'], observedId),
+          ) ||
+          // UN2: an uncertain start (timeout/crash before any session id
+          // was returned) names no id, yet the attempt did start a
+          // session: the one observed running in its own worktree is that
+          // session, and it is adoptable.
+          history.some(
+            (entry) =>
+              entry['action'] === 'dispatch' && entry['status'] === 'uncertain' && entry['sessionId'] === null,
+          );
+        if (!namedByHistory) {
+          refusalReason = `Worktree runs session ${observedId}, which attempt ${attempt.id} never started; run 'attempt stop' to abort it`;
+        }
+      }
+    }
+    if (refusalReason !== undefined) {
+      // Not adoptable: no save, the reservation stays held, and the
+      // operator is pointed at 'attempt stop'.
+      await appendJournalEntry(deps.journal, {
+        attemptId: attempt.id,
+        workOrderId: attempt.workOrderId,
+        action: 'reconcile',
+        baseCommit: attempt.baseCommit,
+        recordedAtIso: nowIso,
+        status: 'ambiguous',
+        sessionId: null,
+        detail: refusalReason,
+      });
+      return { outcome: 'unknown', attempt, reason: refusalReason };
+    }
+    const running: AttemptRecord = {
+      ...attempt,
+      revision: nextAttemptRevision(attempt),
+      state: 'running',
+      sessionId: observedId,
+      updatedAtIso: nowIso,
+    };
+    await deps.attemptRepo.saveAttempt(running);
+    await appendJournalEntry(deps.journal, {
+      attemptId: attempt.id,
+      workOrderId: attempt.workOrderId,
+      action: 'reconcile',
+      baseCommit: attempt.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'completed',
+      sessionId: observedId,
+      detail: `${stateLabel} attempt adopted the session running in its worktree: ${observedId}`,
+    });
+    return {
+      outcome: 'active',
+      attempt: running,
+      status: {
+        runnerReachable: 'reachable',
+        workspacePreparation: 'prepared',
+        workerCommand: 'active',
+        completionReceipt: null,
+        artifactsCollected: false,
+      },
+    };
   }
 
   async execute(input?: unknown): Promise<ReconcileAttemptResult> {
