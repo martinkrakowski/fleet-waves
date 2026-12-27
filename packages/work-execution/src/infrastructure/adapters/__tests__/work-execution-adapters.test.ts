@@ -4,6 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { laneStartPrompt } from '@fleet/hostd-protocol';
 import { afterAll, describe, expect, it } from 'vitest';
 
 import type {
@@ -922,7 +923,7 @@ describe('ExecutionRunnerAdapter', () => {
       'glm-5',
       '--format',
       'json',
-      `Read and execute ${runnerBriefPackagePath}`,
+      laneStartPrompt(runnerBriefPackagePath),
     ]);
     expect(calls[0]?.env).toEqual({ OCM_START_MAX: '60' });
   });
@@ -969,7 +970,7 @@ describe('ExecutionRunnerAdapter', () => {
       'fast',
       '--format',
       'json',
-      `Read and execute ${runnerBriefPackagePath}`,
+      laneStartPrompt(runnerBriefPackagePath),
     ]);
     expect(calls[0]?.env).toEqual({ OCM_REMOTE_PORT: '7777', OCM_START_MAX: '60' });
   });

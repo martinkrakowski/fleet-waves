@@ -437,6 +437,7 @@ export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'waitAttentionHours',
   'gateSequence',
   'detachedReviews',
+  'reviewQueueCap',
   'orchestratorTick',
   'reaper',
   'workOrders',
@@ -551,6 +552,7 @@ export const SEATS_POLICY_KEYS: readonly string[] = freezeKeys<SeatsPolicy>()([
   'cooldownMinutes',
   'observationCooldownMinutes',
   'restRefusedSeats',
+  'skipUnhealthySeatKeys',
 ]);
 
 export const SENTINEL_POLICY_KEYS: readonly string[] = freezeKeys<SentinelPolicy>()(['invariants']);

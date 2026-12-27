@@ -563,6 +563,12 @@ export interface ConductorPolicy {
    * (`CancelPolicyGrantsUseCase`), and the next grant is issued under the new one.
    */
   readonly detachedReviews?: boolean;
+  /**
+   * Whether the conductor caps new starts while too many reviews are unfinished; default false.
+   * Nothing reads it yet. Remove the key before rolling back to a build that does not know it: that
+   * build refuses the whole installation as invalid because of the unknown key.
+   */
+  readonly reviewQueueCap?: boolean;
   readonly orchestratorTick?: ConductorOrchestratorTickPolicy;
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
@@ -713,6 +719,8 @@ export interface ResolvedConductorPolicy {
   readonly gateSequence: boolean;
   /** Whether a review runs as a detached job that a later pass accepts from its receipt (default false). */
   readonly detachedReviews: boolean;
+  /** Whether new starts are capped while too many reviews are unfinished (default false); not read yet. */
+  readonly reviewQueueCap: boolean;
   readonly orchestratorTick: ResolvedConductorOrchestratorTickPolicy;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
@@ -736,6 +744,14 @@ export interface SeatsPolicy {
    * unless that would leave a role with no seat. Absent or false: conducted runs do not rest seats.
    */
   readonly restRefusedSeats?: boolean;
+  /**
+   * Reserved switch for the separate runtime seat-health key rule: `true` asks a later seat-selection
+   * consumer to skip seats whose runtime health key is unhealthy; absent or false leaves that rule off.
+   *
+   * This is not the `seats[].health` filter: an operator-declared unhealthy seat remains ineligible.
+   * No consumer reads this field yet; this change only parses and resolves it.
+   */
+  readonly skipUnhealthySeatKeys?: boolean;
 }
 
 /** The effective seat policy: every field present (`resolveSeatsPolicy`). */
@@ -744,6 +760,7 @@ export interface ResolvedSeatsPolicy {
   readonly cooldownMinutes: number;
   readonly observationCooldownMinutes: number;
   readonly restRefusedSeats: boolean;
+  readonly skipUnhealthySeatKeys: boolean;
 }
 
 /**

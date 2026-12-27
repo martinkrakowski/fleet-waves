@@ -22,13 +22,12 @@ import type {
   RunIndependentReviewRequest,
 } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
+import { kindInstructionSections } from './review-prompt-builder.js';
 import { resolveReviewBase } from './ReviewBaseGuard.js';
 import { UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
-import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
-import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
+import { boundedFixDiff } from '../../domain/review-rereview.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import {
-  briefInstructions,
   DEFAULT_REVIEW_TIMEOUT_MS,
   MAX_RAW_OUTPUT_LENGTH,
   MAX_TRANSPORT_STDERR_BYTES,
@@ -252,6 +251,7 @@ export function buildEmbeddedReviewPrompt(
   diff: string,
   nonce: string,
   fixDiff: string | null = null,
+  withScopeRule = true,
 ): string {
   // Every lane-written text in this prompt goes through `wrapUntrusted`.
   const chunkedDiff = chunkLongLines(diff);
@@ -299,11 +299,7 @@ export function buildEmbeddedReviewPrompt(
     sections.push(summarySection);
   }
 
-  sections.push(plan.brief ? briefInstructions(request, nonce, plan.instructions) : plan.instructions);
-  if (request.kind === 'code-review' && request.reReview !== undefined) {
-    sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
-  }
-  sections.push(...reservedScopeSections(request, nonce));
+  sections.push(...kindInstructionSections(request, nonce, plan, fixDiff, withScopeRule));
 
   sections.push(REVIEW_REPLY_CONTRACT);
 
@@ -449,19 +445,22 @@ function buildAndValidateCliPrompt(
   const isAgy = options.argvTemplate[0] === 'agy';
   const isGrok = options.argvTemplate[0] === 'grok';
   const maxPromptBytes = options.maxPromptBytes ?? MAX_CLI_PROMPT_BYTES;
-  const promptWith = (fix: string | null, from: RunIndependentReviewRequest = request): string => {
-    const basePrompt = buildEmbeddedReviewPrompt(from, diff, nonce, fix);
+  const promptWith = (fix: string | null, from: RunIndependentReviewRequest = request, withScopeRule = true): string => {
+    const basePrompt = buildEmbeddedReviewPrompt(from, diff, nonce, fix, withScopeRule);
     // Headless agy auto-denies shell commands and then answers empty, so its
     // prompt starts with the no-shell preamble; the grok prompt is unchanged.
     return isAgy ? `${AGY_NO_SHELL_PREAMBLE}\n\n${basePrompt}` : basePrompt;
   };
-  // The fix diff and the reserved scope are extra context: they never push a prompt over the cap.
+  // The fix diff, the reserved scope and the left-out-work rule are extra context: they never push a prompt over the cap.
   let prompt = promptWith(fixDiff);
   if (fixDiff !== null && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
     prompt = promptWith(null);
   }
   if (request.reservedScope !== undefined && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
     prompt = promptWith(null, { ...request, reservedScope: undefined });
+  }
+  if (request.kind === 'brief-check' && Buffer.byteLength(prompt, 'utf8') > maxPromptBytes) {
+    prompt = promptWith(null, request, false);
   }
   const bytes = Buffer.byteLength(prompt, 'utf8');
   if (bytes > maxPromptBytes) {

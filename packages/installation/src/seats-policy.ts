@@ -60,6 +60,10 @@ export function readSeatsPolicyBlock(value: unknown): SeatsPolicyRead {
     if (restRefusedSeats !== undefined && typeof restRefusedSeats !== 'boolean') {
       errors.push('policy.seats.restRefusedSeats: must be a boolean');
     }
+    const skipUnhealthySeatKeys = readOwnDataProperty(value, 'skipUnhealthySeatKeys');
+    if (skipUnhealthySeatKeys !== undefined && typeof skipUnhealthySeatKeys !== 'boolean') {
+      errors.push('policy.seats.skipUnhealthySeatKeys: must be a boolean');
+    }
     if (errors.length > 0) {
       return { ok: false, errors };
     }
@@ -76,6 +80,9 @@ export function readSeatsPolicyBlock(value: unknown): SeatsPolicyRead {
     if (typeof restRefusedSeats === 'boolean') {
       policy.restRefusedSeats = restRefusedSeats;
     }
+    if (typeof skipUnhealthySeatKeys === 'boolean') {
+      policy.skipUnhealthySeatKeys = skipUnhealthySeatKeys;
+    }
     return { ok: true, policy };
   } catch {
     return { ok: false, errors: ['policy.seats: must be an object'] };
@@ -89,6 +96,7 @@ function freshDefaultSeatsPolicy(): ResolvedSeatsPolicy {
     cooldownMinutes: DEFAULT_SEAT_COOLDOWN_MINUTES,
     observationCooldownMinutes: DEFAULT_SEAT_OBSERVATION_COOLDOWN_MINUTES,
     restRefusedSeats: false,
+    skipUnhealthySeatKeys: false,
   });
 }
 
@@ -112,5 +120,6 @@ export function resolveSeatsPolicy(policy: unknown): ResolvedSeatsPolicy {
     cooldownMinutes: block.cooldownMinutes ?? DEFAULT_SEAT_COOLDOWN_MINUTES,
     observationCooldownMinutes: block.observationCooldownMinutes ?? DEFAULT_SEAT_OBSERVATION_COOLDOWN_MINUTES,
     restRefusedSeats: block.restRefusedSeats ?? false,
+    skipUnhealthySeatKeys: block.skipUnhealthySeatKeys ?? false,
   });
 }

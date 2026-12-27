@@ -44,6 +44,14 @@ vi.mock("react", async (load) => ({
     }
     return [slots[at], (value: unknown) => void (slots[at] = value)];
   },
+  useRef: (initial: unknown) => {
+    const { slots } = hooks;
+    const at = hooks.next++;
+    if (at >= slots.length) {
+      slots[at] = { current: initial };
+    }
+    return slots[at];
+  },
 }));
 
 vi.mock("../setup-client", async (load) => ({
@@ -247,6 +255,7 @@ describe("canWrite", () => {
         draft: DRAFT,
         checked: checked({ ok: true, value: VALIDATION_OK }),
         busy: false,
+        written: false,
       }),
     ).toBe(true);
   });
@@ -258,13 +267,14 @@ describe("canWrite", () => {
         draft: DRAFT,
         checked: checked({ ok: true, value: VALIDATION_OK }),
         busy: true,
+        written: false,
       }),
     ).toBe(false);
   });
 
   it("offers no write for a draft that was never checked", () => {
     expect(
-      canWrite({ state: STATE_ABSENT, draft: DRAFT, checked: null, busy: false }),
+      canWrite({ state: STATE_ABSENT, draft: DRAFT, checked: null, busy: false, written: false }),
     ).toBe(false);
   });
 
@@ -275,6 +285,7 @@ describe("canWrite", () => {
         draft: DRAFT,
         checked: checked({ ok: true, value: VALIDATION_REFUSED }),
         busy: false,
+        written: false,
       }),
     ).toBe(false);
   });
@@ -286,17 +297,19 @@ describe("canWrite", () => {
         draft: DRAFT,
         checked: checked({ ok: false, reason: "unreachable" }),
         busy: false,
+        written: false,
       }),
     ).toBe(false);
   });
 
-  it("offers no write over an existing file", () => {
+  it("an existing file blocks the write after a valid check", () => {
     expect(
       canWrite({
         state: STATE_EXISTING,
         draft: DRAFT,
         checked: checked({ ok: true, value: VALIDATION_OK }),
         busy: false,
+        written: false,
       }),
     ).toBe(false);
   });
@@ -305,10 +318,22 @@ describe("canWrite", () => {
 describe("writeBlocker", () => {
   it("names the reason a write is not offered", () => {
     expect(
-      writeBlocker({ state: STATE_EXISTING, draft: DRAFT, checked: null, busy: false }),
+      writeBlocker({
+        state: STATE_EXISTING,
+        draft: DRAFT,
+        checked: null,
+        busy: false,
+        written: false,
+      }),
     ).toContain("installation file exists already");
     expect(
-      writeBlocker({ state: STATE_ABSENT, draft: DRAFT, checked: null, busy: false }),
+      writeBlocker({
+        state: STATE_ABSENT,
+        draft: DRAFT,
+        checked: null,
+        busy: false,
+        written: false,
+      }),
     ).toContain("not been checked");
     expect(
       writeBlocker({
@@ -316,6 +341,7 @@ describe("writeBlocker", () => {
         draft: DRAFT,
         checked: { fingerprint: "other", result: { ok: true, value: VALIDATION_OK } },
         busy: false,
+        written: false,
       }),
     ).toContain("changed since it was checked");
     expect(
@@ -324,6 +350,7 @@ describe("writeBlocker", () => {
         draft: DRAFT,
         checked: { fingerprint: draftFingerprint(DRAFT), result: { ok: false, reason: "unreachable" } },
         busy: false,
+        written: false,
       }),
     ).toBe("The setup route could not be reached.");
     expect(
@@ -332,8 +359,21 @@ describe("writeBlocker", () => {
         draft: DRAFT,
         checked: { fingerprint: draftFingerprint(DRAFT), result: { ok: true, value: VALIDATION_OK } },
         busy: false,
+        written: false,
       }),
     ).toBeNull();
+  });
+
+  it("blocks a second write before the busy reason", () => {
+    expect(
+      writeBlocker({
+        state: STATE_ABSENT,
+        draft: DRAFT,
+        checked: { fingerprint: draftFingerprint(DRAFT), result: { ok: true, value: VALIDATION_OK } },
+        busy: true,
+        written: true,
+      }),
+    ).toBe("The installation file was written by this step.");
   });
 });
 
@@ -350,10 +390,12 @@ describe("draftFingerprint", () => {
 });
 
 describe("the confirmation of the write", () => {
-  it("states what the write does, what it does not do, and that the setup route writes", () => {
+  it("the confirmation names no fixed file", () => {
     const confirmation = writeConfirmation(CANDIDATE);
     const lines = confirmation.lines.join(" ");
-    expect(lines).toContain("installation/fleet.json");
+    expect(lines).not.toContain("installation/fleet.json");
+    expect(lines).not.toContain("fleet.json");
+    expect(lines).toContain("a new installation file at the location the setup route uses");
     expect(lines).toContain("no lane");
     expect(lines).toContain("no credential");
     expect(lines).toContain("live setup route");
@@ -415,18 +457,45 @@ describe("the confirmation of the write", () => {
     });
     expect(writeConfirmation(candidate).lines.join(" ")).toContain("refused by the write");
   });
+
+  it("an empty textVersion is not an acknowledgement", () => {
+    for (const textVersion of ["", "   ", "\t\n"]) {
+      const candidate = {
+        hosts: {
+          box: {
+            runner: {
+              kind: "agy",
+              agyMode: "full",
+              agyAcknowledgement: { textVersion },
+            },
+          },
+        },
+      };
+      expect(agyFullState(candidate), JSON.stringify(textVersion)).toEqual({
+        turnsFullOn: true,
+        textVersions: [],
+        unacknowledged: true,
+      });
+    }
+  });
 });
 
 describe("the review and write step", () => {
   const writeCalls = () => client.callSetupOperation.mock.calls.filter((entry) => entry[0] === "write");
 
-  function step(overrides: { readonly state?: SetupState; readonly draft?: SetupDraft } = {}) {
+  function step(
+    overrides: {
+      readonly state?: SetupState;
+      readonly draft?: SetupDraft;
+      readonly onWritten?: (write: SetupWrite) => void;
+    } = {},
+  ) {
     const slots: unknown[] = [];
     const view = {
       draft: overrides.draft ?? DRAFT,
       state: overrides.state ?? STATE_ABSENT,
     };
-    const onWritten = vi.fn();
+    const onWritten = overrides.onWritten ?? vi.fn();
     const tree = () => render(StepReviewWrite, { draft: view.draft, state: view.state, onWritten }, slots);
     const button = (label: string) =>
       find(tree(), Button).find((node) => node.props.children === label);
@@ -529,7 +598,7 @@ describe("the review and write step", () => {
     await call(view.button("Check the draft"), "onClick");
     await call(view.button("Write the installation file"), "onClick");
     await call(view.dialog(), "onConfirm");
-    expect(view.titles().join(" ")).toContain("The installation file was written:");
+    expect(view.titles().join(" ")).toContain("The installation file was written.");
     expect(view.titles().join(" ")).toContain("The checks are unknown:");
   });
 
@@ -545,6 +614,309 @@ describe("the review and write step", () => {
     expect(text).toContain("installation");
     expect(text).toContain("loads");
     expect(text).toContain("PASS");
+  });
+
+  it("the written banner shows no path", async () => {
+    const view = step();
+    await call(view.button("Check the draft"), "onClick");
+    await call(view.button("Write the installation file"), "onClick");
+    await call(view.dialog(), "onConfirm");
+    expect(view.titles()).toContain("The installation file was written.");
+    expect(view.titles().join(" ")).not.toContain(WRITE_OK.file);
+    expect(view.titles().join(" ")).not.toContain("installation/");
+  });
+
+  it("the result and the checks stay on screen after the parent reports an existing file", async () => {
+    let reportExisting = (): void => undefined;
+    const view = step({ onWritten: () => reportExisting() });
+    reportExisting = () => {
+      view.view.state = STATE_EXISTING;
+    };
+    await call(view.button("Check the draft"), "onClick");
+    await call(view.button("Write the installation file"), "onClick");
+    await call(view.dialog(), "onConfirm");
+    expect(view.view.state.exists).toBe(true);
+    expect(view.titles()).toContain("The installation file was written.");
+    expect(view.titles().join(" ")).not.toContain("first-run setup only");
+    expect(findWithProp(view.tree(), "lines")[0]?.props.lines).toEqual(DOCTOR_LINES);
+  });
+
+  it("a second write stays blocked after a completed one", async () => {
+    const view = step();
+    await call(view.button("Check the draft"), "onClick");
+    await call(view.button("Write the installation file"), "onClick");
+    await call(view.dialog(), "onConfirm");
+    const blocker = findWithProp(view.tree(), "role").find((node) => node.props.role === "alert");
+    expect(String(blocker?.props.children)).toBe("The installation file was written by this step.");
+    expect(view.button("Write the installation file")?.props.disabled).toBe(true);
+    expect(view.dialog()?.props.confirmDisabled).toBe(true);
+    await call(view.dialog(), "onConfirm");
+    expect(writeCalls()).toHaveLength(1);
+  });
+
+  it("a double click sends one request", async () => {
+    let finishWrite = (_result: unknown): void => undefined;
+    const pendingWrite = new Promise<unknown>((resolve) => {
+      finishWrite = resolve;
+    });
+    client.callSetupOperation.mockImplementation(async (operation: string) => {
+      if (operation === "validate") {
+        return { ok: true, value: VALIDATION_OK };
+      }
+      if (operation === "write") {
+        return pendingWrite;
+      }
+      return { ok: false, reason: "refused" };
+    });
+    const view = step();
+    await call(view.button("Check the draft"), "onClick");
+    await call(view.button("Write the installation file"), "onClick");
+    const dialog = view.dialog();
+    const first = call(dialog, "onConfirm") as Promise<unknown>;
+    const second = call(dialog, "onConfirm") as Promise<unknown>;
+    const requests = writeCalls().length;
+    finishWrite({ ok: true, value: WRITE_OK });
+    await Promise.all([first, second]);
+    expect(requests).toBe(1);
+    expect(client.streamSetupDoctor).toHaveBeenCalledTimes(1);
+  });
+
+  it("a double click on the check sends one request", async () => {
+    let finishCheck = (_result: unknown): void => undefined;
+    const pendingCheck = new Promise<unknown>((resolve) => {
+      finishCheck = resolve;
+    });
+    client.callSetupOperation.mockImplementation(async (operation: string) =>
+      operation === "validate" ? pendingCheck : { ok: false, reason: "refused" },
+    );
+    const view = step();
+    const button = view.button("Check the draft");
+    const first = call(button, "onClick") as Promise<unknown>;
+    const second = call(button, "onClick") as Promise<unknown>;
+    const requests = client.callSetupOperation.mock.calls.filter((entry) => entry[0] === "validate").length;
+    finishCheck({ ok: true, value: VALIDATION_OK });
+    await Promise.all([first, second]);
+    expect(requests).toBe(1);
+  });
+
+  it("a throwing call leaves the step usable", async () => {
+    client.callSetupOperation.mockImplementation(async (operation: string) => {
+      if (operation === "validate") {
+        return { ok: true, value: VALIDATION_OK };
+      }
+      throw new Error("the route threw");
+    });
+    const view = step();
+    await call(view.button("Check the draft"), "onClick");
+    await call(view.button("Write the installation file"), "onClick");
+    const pending = call(view.dialog(), "onConfirm") as Promise<unknown>;
+    await expect(pending).resolves.toBeUndefined();
+    expect(view.titles().join(" ")).toContain("The setup route could not be reached.");
+    expect(view.titles().join(" ")).not.toContain("was written");
+    expect(view.onWritten).not.toHaveBeenCalled();
+    expect(client.streamSetupDoctor).not.toHaveBeenCalled();
+    expect(view.button("Write the installation file")?.props.disabled).not.toBe(true);
+    await call(view.button("Write the installation file"), "onClick");
+    expect(view.dialog()?.props.open).toBe(true);
+  });
+
+  it("a throwing check leaves the step usable", async () => {
+    client.callSetupOperation.mockImplementation(async (operation: string) => {
+      if (operation === "validate") {
+        throw new Error("the route threw");
+      }
+      return { ok: false, reason: "refused" };
+    });
+    const view = step();
+    const pending = call(view.button("Check the draft"), "onClick") as Promise<unknown>;
+    await expect(pending).resolves.toBeUndefined();
+    expect(view.titles().join(" ")).toContain("The setup route could not be reached.");
+    expect(view.button("Check the draft")).toBeDefined();
+    expect(writeCalls()).toHaveLength(0);
+  });
+
+  it("a throwing doctor leaves the written result on screen", async () => {
+    client.streamSetupDoctor.mockImplementation(async () => {
+      throw new Error("the doctor threw");
+    });
+    const view = step();
+    await call(view.button("Check the draft"), "onClick");
+    await call(view.button("Write the installation file"), "onClick");
+    const pending = call(view.dialog(), "onConfirm") as Promise<unknown>;
+    await expect(pending).resolves.toBeUndefined();
+    expect(view.titles()).toContain("The installation file was written.");
+    expect(view.titles().join(" ")).toContain("The checks are unknown:");
+    expect(view.titles().join(" ")).toContain("The setup route could not be reached.");
+  });
+
+  it("onWritten that flips the parent state keeps the written banner", async () => {
+    let reportExisting = (): void => undefined;
+    const view = step({ onWritten: () => reportExisting() });
+    reportExisting = () => {
+      view.view.state = STATE_EXISTING;
+    };
+    await call(view.button("Check the draft"), "onClick");
+    await call(view.button("Write the installation file"), "onClick");
+    await call(view.dialog(), "onConfirm");
+    expect(view.view.state.exists).toBe(true);
+    expect(view.titles()).toContain("The installation file was written.");
+    expect(view.titles().join(" ")).not.toContain("first-run setup only");
+  });
+
+  it("an onWritten that throws keeps the written result and runs the checks", async () => {
+    const view = step({
+      onWritten: () => {
+        throw new Error("the parent threw");
+      },
+    });
+    await call(view.button("Check the draft"), "onClick");
+    await call(view.button("Write the installation file"), "onClick");
+    const pending = call(view.dialog(), "onConfirm") as Promise<unknown>;
+    await expect(pending).resolves.toBeUndefined();
+    expect(view.titles()).toContain("The installation file was written.");
+    expect(client.streamSetupDoctor).toHaveBeenCalledTimes(1);
+    expect(findWithProp(view.tree(), "lines")[0]?.props.lines).toEqual(DOCTOR_LINES);
+  });
+
+  it("a refused result stays on screen with the first-run notice", async () => {
+    client.callSetupOperation.mockImplementation(async (operation: string) => {
+      if (operation === "validate") {
+        return { ok: true, value: VALIDATION_OK };
+      }
+      return { ok: false, reason: "conflict" };
+    });
+    const view = step();
+    await call(view.button("Check the draft"), "onClick");
+    await call(view.button("Write the installation file"), "onClick");
+    await call(view.dialog(), "onConfirm");
+    view.view.state = STATE_EXISTING;
+    expect(view.titles().join(" ")).toContain("The write was refused:");
+    expect(view.titles().join(" ")).toContain("first-run setup only");
+  });
+
+  it("shows the typed malformed answer without a write", async () => {
+    client.callSetupOperation.mockImplementation(async (operation: string) =>
+      operation === "validate" ? { ok: false, reason: "malformed" } : { ok: false, reason: "refused" },
+    );
+    const view = step();
+    await call(view.button("Check the draft"), "onClick");
+    expect(view.titles()).toContain("The answer of the setup route could not be read.");
+    expect(view.titles().join(" ")).not.toContain("was written");
+    expect(writeCalls()).toHaveLength(0);
+  });
+});
+
+describe("the setup answer boundary", () => {
+  const storage = {
+    getItem: () => "test-session",
+    setItem: () => undefined,
+  };
+
+  const fetchText = (text: string): typeof fetch =>
+    (async () => new Response(text, { status: 200 })) as typeof fetch;
+
+  const actualClient = () => vi.importActual<typeof import("../setup-client")>("../setup-client");
+
+  it("an answer over the byte limit returns a typed malformed result", async () => {
+    const actual = await actualClient();
+    const answer = JSON.stringify({
+      ok: true,
+      currentHash: "absent",
+      errors: [],
+      diff: { removed: [], added: ["x".repeat(actual.MAX_SETUP_TEXT_BYTES)] },
+    });
+    const result = await actual.callSetupOperation(
+      "validate",
+      {},
+      { storage, fetchImpl: fetchText(answer) },
+    );
+    expect(result).toEqual({ ok: false, reason: "malformed" });
+  });
+
+  it("schema violations return a typed malformed result", async () => {
+    const actual = await actualClient();
+    const answers = [
+      "not json",
+      JSON.stringify({ ok: true, currentHash: "absent" }),
+      "null",
+      JSON.stringify({ ok: "yes", currentHash: "absent", errors: [], diff: { removed: [], added: [] } }),
+    ];
+    for (const answer of answers) {
+      const result = await actual.callSetupOperation(
+        "validate",
+        {},
+        { storage, fetchImpl: fetchText(answer) },
+      );
+      expect(result, answer).toEqual({ ok: false, reason: "malformed" });
+    }
+  });
+
+  it("an unknown answer key returns a typed malformed result", async () => {
+    const actual = await actualClient();
+    const answer = JSON.stringify({
+      ok: true,
+      currentHash: "absent",
+      errors: [],
+      diff: { removed: [], added: [] },
+      unexpected: true,
+    });
+    const result = await actual.callSetupOperation(
+      "validate",
+      {},
+      { storage, fetchImpl: fetchText(answer) },
+    );
+    expect(result).toEqual({ ok: false, reason: "malformed" });
+  });
+
+  it("a reserved answer key returns a typed malformed result", async () => {
+    const actual = await actualClient();
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      const answer = JSON.stringify({
+        ok: true,
+        currentHash: "absent",
+        errors: [],
+        diff: { removed: [], added: [] },
+        [key]: "reserved",
+      });
+      const result = await actual.callSetupOperation(
+        "validate",
+        {},
+        { storage, fetchImpl: fetchText(answer) },
+      );
+      expect(result, key).toEqual({ ok: false, reason: "malformed" });
+    }
+  });
+
+  it("an array-like answer list returns a typed malformed result", async () => {
+    const actual = await actualClient();
+    const answer = JSON.stringify({
+      ok: true,
+      currentHash: "absent",
+      errors: { 0: "bad", length: 1 },
+      diff: { removed: [], added: [] },
+    });
+    const result = await actual.callSetupOperation(
+      "validate",
+      {},
+      { storage, fetchImpl: fetchText(answer) },
+    );
+    expect(result).toEqual({ ok: false, reason: "malformed" });
+  });
+
+  it("an array-like doctor report returns a typed malformed result", async () => {
+    const actual = await actualClient();
+    const report = JSON.stringify({
+      0: {
+        scope: "installation",
+        subject: "fleet.json",
+        check: "loads",
+        status: "PASS",
+        detail: "",
+      },
+      length: 1,
+    });
+    const result = await actual.streamSetupDoctor({}, { storage, fetchImpl: fetchText(`${report}\n`) });
+    expect(result).toEqual({ ok: false, reason: "malformed" });
   });
 });
 
@@ -563,5 +935,14 @@ describe("the source of the review and write step", () => {
 
   it("gives the confirm of the dialog to the handler that writes", () => {
     expect(source).toContain("onConfirm: confirmWrite");
+  });
+
+  it("keys both sides of the difference", () => {
+    const card = source.slice(
+      source.indexOf("function DiffCard"),
+      source.indexOf("/** The report of the checks"),
+    );
+    expect(card).toContain('key: "removed"');
+    expect(card).toContain('key: "added"');
   });
 });

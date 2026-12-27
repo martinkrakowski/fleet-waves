@@ -273,6 +273,43 @@ describe('CommitSeatSelectionUseCase', () => {
       expect(store.tickets.get(ticketKey(PROJECT, 'first-pass'))?.ticket).toBe(2);
     });
 
+    it('a seat turned down before its ticket leaves the counter, and the next commit gets the same seat', async () => {
+      const store = makeStore();
+      const useCase = new CommitSeatSelectionUseCase(depsOf(store));
+      const offered: number[] = [];
+      const answers = [async () => false, async () => Promise.reject(new Error('down')), async () => true];
+      const results = [];
+      for (const answer of answers) {
+        results.push(await useCase.commitSeatSelection(request() as never, (seat) => {
+          offered.push(seat.seatIndex);
+          return answer();
+        }));
+      }
+      expect(results).toMatchObject([
+        { outcome: 'refused', code: 'seat-declined' },
+        { outcome: 'refused', code: 'seat-declined' },
+        { outcome: 'selected', ticket: 0, seatIndex: 0 },
+      ]);
+      expect(offered).toEqual([0, 0, 0]);
+      expect(store.tickets.get(ticketKey(PROJECT, 'first-pass'))?.ticket).toBe(1);
+    });
+
+    it('two commits that check their seat at once own distinct tickets, each for the seat it checked last', async () => {
+      const store = makeStore();
+      const useCase = new CommitSeatSelectionUseCase(depsOf(store));
+      const checked: number[][] = [[], []];
+      const results = await Promise.all(checked.map((seen) =>
+        useCase.commitSeatSelection(request() as never, async (seat) => {
+          seen.push(seat.ticket);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+          return true;
+        })));
+      const picked = pickedOf(results);
+      expect(picked.map((result) => result.ticket).sort()).toEqual([0, 1]);
+      expect(checked.map((seen) => seen.at(-1))).toEqual(picked.map((result) => result.ticket));
+      expect(checked.flat().sort()).toEqual([0, 0, 1]);
+    });
+
     it('[A, B, C] with A cooling: two parallel commits both land on B and take distinct tickets', async () => {
       const store = makeStore({ attempts: [refusalAttempt('fp-1', 0)] });
       const useCase = new CommitSeatSelectionUseCase(depsOf(store));

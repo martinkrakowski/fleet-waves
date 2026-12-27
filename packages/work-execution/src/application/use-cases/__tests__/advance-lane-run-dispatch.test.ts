@@ -856,6 +856,21 @@ describe('AdvanceLaneRunUseCase dispatch, prepare and cancel acts (K4-5)', () =>
     expect(harness.dispatchRequests).toHaveLength(0);
   });
 
+  it('asks for turned-off review seats at the pass time', async () => {
+    const harness = await makeHarness(runRecord(), [attemptFixture()]);
+    await admit(harness, 'attempt-example-1');
+    const reviewerTimes: string[] = [];
+    Object.assign(harness.deps, {
+      turnedOffSeats: (role: string, nowIso: string) => {
+        if (role === 'reviewer') reviewerTimes.push(nowIso);
+        return { off: [] };
+      },
+    });
+    await advance(harness);
+    expect(reviewerTimes.length).toBeGreaterThan(0);
+    expect(new Set(reviewerTimes)).toEqual(new Set([LATER]));
+  });
+
   it('waits, neither dispatching nor parking, when the seat bar cannot be read', async () => {
     const harness = await makeHarness(runRecord(), [attemptFixture()]);
     await admit(harness, 'attempt-example-1');
