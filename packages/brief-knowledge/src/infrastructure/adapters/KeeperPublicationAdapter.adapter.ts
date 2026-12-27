@@ -205,7 +205,22 @@ const FOLDABLE = /\s\s|[^\S ]/;
 
 function matchesSecretText(text: string): boolean {
   if (matchesSecretShape(text)) return true;
-  return FOLDABLE.test(text) && matchesSecretShape(normaliseForScreen(text));
+  return FOLDABLE.test(text) && matchesSecretShape(foldInPieces(text));
+}
+
+const FOLD_PIECE_LENGTH = 2 ** 20;
+
+/** `normaliseForScreen` piece by piece: folding a very long text in one call needs many times its size in memory. */
+function foldInPieces(text: string): string {
+  const pieces: string[] = [];
+  let afterSpace = false;
+  for (let start = 0; start < text.length; start += FOLD_PIECE_LENGTH) {
+    const piece = normaliseForScreen(text.slice(start, start + FOLD_PIECE_LENGTH));
+    // A whitespace run cut by the piece boundary still folds to one space.
+    pieces.push(afterSpace && piece.startsWith(' ') ? piece.slice(1) : piece);
+    afterSpace = piece.endsWith(' ');
+  }
+  return pieces.join('');
 }
 
 function matchesSecretShape(text: string): boolean {

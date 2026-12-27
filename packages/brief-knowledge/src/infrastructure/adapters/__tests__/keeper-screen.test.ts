@@ -125,6 +125,14 @@ describe('KeeperPublicationAdapter text screening', () => {
     await h.expectRefused(makeEntry({ dispositionReason: `note: ${foldedPrivateKey()}` }));
   });
 
+  it('folds a whitespace run anywhere in a long text to one space', async () => {
+    const h = await makeHarness();
+    // The run covers every position from just under to just over one mebi-character.
+    const keyLine = ['ssh', '-rsa', '\n'.repeat(200), 'AAAA', 'B3NzaC1yc2E'.repeat(3)].join('');
+
+    await h.expectRefused(makeEntry({ claimText: `${'x'.repeat(2 ** 20 - 110)}${keyLine}` }));
+  });
+
   it('screens string values under unknown keys and in array-like objects', async () => {
     const h = await makeHarness();
 
