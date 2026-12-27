@@ -43,6 +43,7 @@ function healthy(): Record<string, unknown> {
     gateRepeatFailures: [],
     scheduledJobs: { jobs: 2, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] },
     strandedWorkOrders: [],
+    advisoryAge: [],
     legacyRootWrites: {
       armed: true,
       markerIso: "2026-12-01T00:00:00.000Z",
@@ -2751,6 +2752,208 @@ describe("INV24 stranded work orders", () => {
       const r = run({ strandedWorkOrders: probe });
       expect(r.map((x) => x.id), label).toEqual([...INVARIANT_IDS]);
       expect(r.find((x) => x.id === "INV24"), label).toMatchObject(refused("hostile-input"));
+      expect(r.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:hostile-input"), label).toBe(true);
+    }
+    expect(getterRuns).toBe(0);
+    expect(trapRuns).toBe(0);
+  });
+});
+
+describe("INV22 advisory age", () => {
+  const row = (state: string, openedAgeMin: number, actingAgeMin: number | null = null, extraMs = 0) => ({
+    state,
+    openedAtIso: minutesAgo(openedAgeMin, extraMs),
+    actingAtIso: actingAgeMin === null ? null : minutesAgo(actingAgeMin, extraMs),
+  });
+  const inv22 = (advisoryAge: unknown, thresholds?: unknown) =>
+    run({ advisoryAge }, thresholds).find((r) => r.id === "INV22")!;
+  const signatureFor = (rows: unknown) => {
+    const read = computeMaterialSignature({ invariantId: "INV22", evidence: inv22(rows).evidence }, types.isProxy);
+    if (!read.ok) throw new Error(read.reason);
+    return read;
+  };
+  const none = () => ({
+    verdict: "ok",
+    evidence: ["open=0", "acting=0", "oldestMin=0", "openLimitMin=120", "actingLimitMin=1440"],
+  });
+  const refused = (code: string) => ({ verdict: "unknown", evidence: [`refusal:${code}`] });
+
+  it("an open advisory older than the limit fails the check", () => {
+    expect(inv22([row("open", 121)])).toMatchObject({
+      verdict: "fail",
+      evidence: ["open=1", "acting=0", "oldestMin=121", "openLimitMin=120", "actingLimitMin=1440"],
+    });
+    expect(inv22([row("open", 10_081)], { advisoryOpenUnackedMinutes: 10_080 })).toMatchObject({
+      verdict: "fail",
+      evidence: ["open=1", "acting=0", "oldestMin=10081", "openLimitMin=10080", "actingLimitMin=1440"],
+    });
+    // The oldest open age wins, whatever the order of the rows.
+    for (const rows of [[row("open", 121), row("open", 500)], [row("open", 500), row("open", 121)]]) {
+      expect(inv22(rows).evidence[2]).toBe("oldestMin=500");
+    }
+  });
+
+  it("an acting advisory older than the limit fails the check", () => {
+    expect(inv22([row("acting", 0, 1441)])).toMatchObject({
+      verdict: "fail",
+      evidence: ["open=0", "acting=1", "oldestMin=1441", "openLimitMin=120", "actingLimitMin=1440"],
+    });
+    expect(inv22([row("acting", 0, 43_201)], { advisoryActingMinutes: 43_200 })).toMatchObject({
+      verdict: "fail",
+      evidence: ["open=0", "acting=1", "oldestMin=43201", "openLimitMin=120", "actingLimitMin=43200"],
+    });
+    // An acting row is judged by when it started acting, never by how long ago it opened.
+    expect(inv22([row("acting", 100_000, 10)])).toMatchObject(none());
+  });
+
+  it("acknowledged, recovered and stale advisories never count", () => {
+    for (const state of ["acknowledged", "recovered", "stale"] as const) {
+      expect(inv22([row(state, 100_000, 100_000)]), state).toMatchObject(none());
+    }
+    expect(inv22([])).toMatchObject(none());
+  });
+
+  it("an advisory exactly at the limit does not count", () => {
+    expect(inv22([row("open", 120)])).toMatchObject(none());
+    expect(inv22([row("acting", 0, 1440)])).toMatchObject(none());
+    expect(inv22([row("open", 1)], { advisoryOpenUnackedMinutes: 1 })).toMatchObject({
+      verdict: "ok",
+      evidence: ["open=0", "acting=0", "oldestMin=0", "openLimitMin=1", "actingLimitMin=1440"],
+    });
+    // One millisecond past the limit does count.
+    expect(inv22([row("open", 120, null, 1)]).verdict).toBe("fail");
+    expect(inv22([row("acting", 0, 1440)], { advisoryActingMinutes: 1440 }).verdict).toBe("ok");
+    expect(inv22([row("acting", 0, 1440, 1)], { advisoryActingMinutes: 1440 }).verdict).toBe("fail");
+  });
+
+  it("an unreadable advisory store makes the check unknown", () => {
+    expect(inv22(UNAVAILABLE)).toMatchObject(refused("probe-unavailable"));
+    const absent = healthy();
+    delete absent.advisoryAge;
+    const results = evaluateInvariants(absent as unknown as InvariantSnapshot, undefined, NOW, types.isProxy);
+    expect(results.find((r) => r.id === "INV22")).toMatchObject(refused("invalid-snapshot"));
+    const badClock = evaluateInvariants(healthy() as unknown as InvariantSnapshot, undefined, "today", types.isProxy);
+    expect(badClock.find((r) => r.id === "INV22")).toMatchObject(refused("invalid-clock"));
+  });
+
+  it("a malformed row or a future time is never ok", () => {
+    const good = row("open", 90);
+    const without = (key: string) => Object.fromEntries(Object.entries(good).filter(([name]) => name !== key));
+    const malformed: [string, unknown][] = [
+      ["null", null],
+      ["number", 7],
+      ["string", "rows"],
+      ["boolean", true],
+      ["empty record", {}],
+      ["array-like", { length: 1, 0: good }],
+      ["null row", [null]],
+      ["string row", ["open"]],
+      ["array row", [[good]]],
+      ["no state", [without("state")]],
+      ["no opened time", [without("openedAtIso")]],
+      ["no acting time", [without("actingAtIso")]],
+      ["extra key", [{ ...good, extra: 1 }]],
+      ["own __proto__", JSON.parse(`[{"__proto__":1,"state":"open","openedAtIso":"${NOW}","actingAtIso":null}]`)],
+      ["own constructor", [{ ...good, constructor: 1 }]],
+      ["own prototype", [{ ...good, prototype: 1 }]],
+      ["number state", [{ ...good, state: 5 }]],
+      ["number opened time", [{ ...good, openedAtIso: 5 }]],
+      ["number acting time", [{ ...good, actingAtIso: 5 }]],
+      ["unknown state", [{ ...good, state: "held" }]],
+      ["acting without a time", [{ ...good, state: "acting" }]],
+      ["no ISO time", [{ ...good, openedAtIso: "yesterday" }]],
+      ["time without zone", [{ ...good, openedAtIso: "2026-12-02T11:00:00" }]],
+      ["acting time without zone", [{ ...good, state: "acting", actingAtIso: "2026-12-02T11:00:00" }]],
+    ];
+    for (const [label, probe] of malformed) {
+      const all = run({ advisoryAge: probe });
+      expect(all.find((r) => r.id === "INV22"), label).toMatchObject(refused("malformed-field"));
+      expect(all.filter((r) => r.id !== "INV22").every((r) => r.verdict === "ok"), label).toBe(true);
+    }
+    expect(inv22(Array.from({ length: 512 }, () => good)).evidence[0]).toBe("open=0");
+    // A time after now is unknown, never ok, and nothing of the row is echoed.
+    expect(inv22([row("open", -10)])).toMatchObject(refused("future-run-timestamp"));
+    expect(inv22([row("acting", -10, -10)])).toMatchObject(refused("future-run-timestamp"));
+    // A moment past now is unknown too, with no clock slack.
+    expect(inv22([row("open", 0, null, -1)])).toMatchObject(refused("future-run-timestamp"));
+    expect(inv22([row("acting", 0, 0, -1)])).toMatchObject(refused("future-run-timestamp"));
+    // A future time beside a counted row is still unknown, never a failure.
+    expect(inv22([row("open", -10), row("open", 500)])).toMatchObject(refused("future-run-timestamp"));
+    expect(inv22([row("acting", 0, -10), row("open", 500)])).toMatchObject(refused("future-run-timestamp"));
+  });
+
+  it("accepts its thresholds at both bounds and refuses every check for a value outside them", () => {
+    expect(inv22([row("open", 2)], { advisoryOpenUnackedMinutes: 1 }).verdict).toBe("fail");
+    expect(inv22([row("open", 10_081)], { advisoryOpenUnackedMinutes: 10_080 }).verdict).toBe("fail");
+    expect(inv22([row("acting", 0, 2)], { advisoryActingMinutes: 1 }).verdict).toBe("fail");
+    expect(inv22([row("acting", 0, 43_201)], { advisoryActingMinutes: 43_200 }).verdict).toBe("fail");
+    for (const bad of [0, -1, 10_081, 1.5, "120", null]) {
+      const r = run({}, { advisoryOpenUnackedMinutes: bad });
+      expect(r.map((x) => x.id), String(bad)).toEqual([...INVARIANT_IDS]);
+      expect(r.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:invalid-thresholds"), String(bad)).toBe(true);
+    }
+    for (const bad of [0, -1, 43_201, 1.5, "1440", null]) {
+      const r = run({}, { advisoryActingMinutes: bad });
+      expect(r.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:invalid-thresholds"), String(bad)).toBe(true);
+    }
+  });
+
+  it("has a glossary entry that says when it fails", () => {
+    expect(INVARIANT_GLOSSARY.INV22).toContain("stuck too long in its state");
+  });
+
+  it("allows no doctor action", () => {
+    expect(INVARIANT_ALLOWED_ACTIONS.INV22).toEqual(["none"]);
+  });
+
+  it("keeps one condition when only the ages change", () => {
+    const first = signatureFor([row("open", 121), row("acting", 0, 1441)]);
+    const older = signatureFor([row("open", 500), row("acting", 0, 9000)]);
+    expect(first.projectedTokens).toEqual(["open#1-4", "acting#1-4"]);
+    expect(older.projectedTokens).toEqual(first.projectedTokens);
+    expect(older.signature).toBe(first.signature);
+  });
+
+  it("starts a new condition when a count bucket changes", () => {
+    const base = signatureFor([row("open", 121)]).signature;
+    expect(signatureFor([row("acting", 0, 1441)]).signature).not.toBe(base);
+    expect(signatureFor(Array.from({ length: 5 }, () => row("open", 121))).signature).not.toBe(base);
+  });
+
+  it("refuses a hostile live probe value as hostile input and runs no getter and no trap", () => {
+    let getterRuns = 0;
+    let trapRuns = 0;
+    const count = () => {
+      trapRuns += 1;
+      return undefined;
+    };
+    const trap = { get: count, ownKeys: () => [String(count())], getOwnPropertyDescriptor: count, getPrototypeOf: () => count() ?? null };
+    const getterRow = {
+      state: "open",
+      actingAtIso: null,
+      get openedAtIso(): string {
+        getterRuns += 1;
+        throw new Error("boom");
+      },
+    };
+    const holey = new Array(2);
+    holey[1] = row("open", 90);
+    class Rows extends Array<unknown> {}
+    const cases: [string, unknown][] = [
+      ["getter in a row", [getterRow]],
+      ["proxy list", new Proxy([row("open", 90)], trap)],
+      ["proxy row", [new Proxy(row("open", 90), trap)]],
+      ["array hole", holey],
+      ["symbol key", [{ ...row("open", 90), [Symbol("k")]: 1 }]],
+      ["enormous length", new Array(2 ** 31)],
+      ["class instance", new Rows()],
+      ["513 rows", Array.from({ length: 513 }, () => row("open", 90))],
+      ["present but undefined", undefined],
+    ];
+    for (const [label, probe] of cases) {
+      const r = run({ advisoryAge: probe });
+      expect(r.map((x) => x.id), label).toEqual([...INVARIANT_IDS]);
+      expect(r.find((x) => x.id === "INV22"), label).toMatchObject(refused("hostile-input"));
       expect(r.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:hostile-input"), label).toBe(true);
     }
     expect(getterRuns).toBe(0);

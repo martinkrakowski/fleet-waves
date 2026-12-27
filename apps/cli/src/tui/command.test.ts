@@ -7,11 +7,12 @@ import { describe, expect, it } from 'vitest';
 import { isValidElement } from 'react';
 import type { ReactElement } from 'react';
 
-import type { OwnerTodoList } from '@fleet/work-execution';
+import { WATCH_BUFFER_LIMITS, type OwnerTodoList } from '@fleet/work-execution';
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import type { CliIo } from '../index.js';
 import { tuiCommand, type TuiRendered } from './command.js';
+import type { TuiWatchRun } from './data.js';
 
 const NOW = '2026-11-03T10:04:00.000Z';
 
@@ -109,6 +110,18 @@ describe('tuiCommand', () => {
       const code = await tuiCommand(argv, io, makeRuntime(), { interactive: true });
       expect(code).toBe(2);
       expect(io.errLines.join('')).toContain('--thread-id needs a value');
+    }
+  });
+
+  it('refuses missing --run-id value with exit 2', async () => {
+    for (const argv of [
+      ['--run-id'], ['--run-id='], ['--run-id', ''], ['--run-id', '   '], ['--run-id', '--x'],
+      ['--thread-id', 'th-1', '--run-id'], ['--run-id', '--thread-id=th-1'],
+    ]) {
+      const io = captureIo();
+      const code = await tuiCommand(argv, io, makeRuntime(), { interactive: true });
+      expect(code).toBe(2);
+      expect(io.errLines.join('')).toContain('--run-id needs a value');
     }
   });
 });
@@ -261,6 +274,8 @@ describe('tuiCommand interactive screens', () => {
       interactive: true, render: h.render, nowIso: () => NOW,
       apiUrl: 'http://api.test', sessionSecret: 'session-secret', threadId: 'ignored', fetchImpl: fetchScript(calls),
     });
+    await flush();
+    (h.latest() as unknown as Props).onAction('prev');
     await flush();
     (h.latest() as unknown as Props).onAction('prev');
     await flush();
@@ -780,6 +795,7 @@ describe('tuiCommand offline display', () => {
     expect(shell.props().onRawInput).toBeUndefined();
     await shell.act('prev');
     await shell.act('prev');
+    await shell.act('prev');
     shell.route.permissions = 'fail';
     await shell.act('reload');
     expect(shell.props().rows[0]).toMatch(/^offline, last known just now: .+ \(actions disabled\)$/);
@@ -822,6 +838,8 @@ describe('tuiCommand to-do screen', () => {
     expect(shell.props().title).toBe('Runs');
     expect(shell.todoReads()).toBe(0);
     await shell.act('prev');
+    expect(shell.props().title).toBe('Watch');
+    await shell.act('prev');
     expect(shell.props().title).toBe('To-do');
     expect(shell.props().rows).toEqual(TODO_ROWS);
     expect(shell.props().inputLines).toBeUndefined();
@@ -832,6 +850,8 @@ describe('tuiCommand to-do screen', () => {
     expect(shell.props().rows).toEqual(TODO_ROWS);
     expect(shell.todoReads()).toBe(2);
     expect(shell.calls).toEqual([]);
+    await shell.act('next');
+    expect(shell.props().title).toBe('Watch');
     await shell.act('next');
     expect(shell.props().title).toBe('Runs');
     expect(shell.props().rows).toEqual(runs);
@@ -855,6 +875,8 @@ describe('tuiCommand to-do screen', () => {
       await flush();
       (h.latest() as unknown as Props).onAction('prev');
       await flush();
+      (h.latest() as unknown as Props).onAction('prev');
+      await flush();
       const screen = (h.latest() as unknown as Props).rows.join('\n');
       expect(screen).toContain('total 0');
       expect(screen).not.toContain('API not configured');
@@ -874,12 +896,15 @@ describe('tuiCommand to-do screen', () => {
       const shell = await offlineShell();
       shell.route.todo = mode;
       await shell.act('prev');
+      await shell.act('prev');
       expect(shell.props().title).toBe('To-do');
       expect(shell.props().rows).toEqual(['to-do not read']);
       expect(shell.props().stale).toBeUndefined();
       expect(shell.props().onRawInput).toBeUndefined();
       expect(shell.timers.length).toBeGreaterThan(0);
       expect(shell.calls).toEqual([]);
+      await shell.act('next');
+      expect(shell.props().title).toBe('Watch');
       await shell.act('next');
       expect(shell.props().title).toBe('Runs');
       await shell.finish();
@@ -888,6 +913,7 @@ describe('tuiCommand to-do screen', () => {
 
   it('keeps the last to-do rows with an offline line when a later read fails', async () => {
     const shell = await offlineShell();
+    await shell.act('prev');
     await shell.act('prev');
     expect(shell.props().rows).toEqual(TODO_ROWS);
     shell.clock.now = LATER;
@@ -1096,7 +1122,7 @@ async function writeShell(status: number, actions: readonly string[]) {
 describe('tuiCommand after a write that failed', () => {
   const writes = [
     { name: 'answer', actions: ['next'], key: 'a', suffix: '/answers', read: '/v1/questions?state=open' },
-    { name: 'verdict', actions: ['prev', 'prev'], key: 'd', suffix: '/verdict', read: '/permissions?state=pending' },
+    { name: 'verdict', actions: ['prev', 'prev', 'prev'], key: 'd', suffix: '/verdict', read: '/permissions?state=pending' },
   ] as const;
 
   describe.each(writes)('for one $name', ({ actions, key, suffix, read }) => {
@@ -1115,5 +1141,277 @@ describe('tuiCommand after a write that failed', () => {
       expect(after[0].url.endsWith(read)).toBe(true);
       await shell.finish();
     });
+  });
+});
+
+const WATCH_RUN_ID = 'run-01JB0000000000000000000000';
+
+interface WatchCall {
+  readonly url: string;
+  readonly method: string;
+}
+
+function watchFetch(
+  reply: (url: string) => { readonly status: number; readonly body: unknown },
+  calls: WatchCall[],
+): typeof fetch {
+  return (async (url: string, init: RequestInit) => {
+    calls.push({ url: String(url), method: String(init.method) });
+    const answer = reply(String(url));
+    return { status: answer.status, text: async () => JSON.stringify(answer.body) } as unknown as Response;
+  }) as unknown as typeof fetch;
+}
+
+function watchOk(lines: readonly string[], nextCursor: number, eof: boolean): object {
+  return {
+    operationId: 'op-1',
+    code: 'OK',
+    result: { outcome: 'ok', exitCode: 0, lines, nextCursor, eof, redactedCount: 0 },
+  };
+}
+
+describe('tuiCommand watch screen', () => {
+  it('tui Watch screen requires --run-id and stays strictly read-only with zero writes or onRawInput', async () => {
+    const calls: WatchCall[] = [];
+    const watchRuns: Array<{ runId: string; cursor?: number }> = [];
+    const fetchImpl = watchFetch(() => {
+      throw new Error('unexpected HTTP');
+    }, calls);
+    const watchRun: TuiWatchRun = async (runId, cursor) => {
+      watchRuns.push({ runId, cursor });
+      return { ok: true, lines: ['should not appear'], nextCursor: 1, eof: true, redactedCount: 0 };
+    };
+    const h = recordingRender();
+    const run = tuiCommand([], captureIo(), makeRuntime(), {
+      interactive: true, render: h.render, nowIso: () => NOW,
+      apiUrl: 'http://api.test', token: 'tok', fetchImpl, watchRun,
+    });
+    await flush();
+    const props = () => h.latest() as unknown as Props & { title: string };
+    expect(props().title).toBe('Runs');
+    props().onAction('prev');
+    await flush();
+    expect(props().title).toBe('Watch');
+    expect(props().rows).toEqual(['run id not set (pass --run-id <id>)']);
+    expect(props().onRawInput).toBeUndefined();
+    expect(props().capturing).toBeUndefined();
+    expect(props().inputLines).toBeUndefined();
+    props().onAction('reload');
+    await flush();
+    expect(props().rows).toEqual(['run id not set (pass --run-id <id>)']);
+    expect(calls).toEqual([]);
+    expect(watchRuns).toEqual([]);
+    h.finish();
+    await run;
+
+    const apiCalls: WatchCall[] = [];
+    const h2 = recordingRender();
+    const run2 = tuiCommand(['--run-id', WATCH_RUN_ID], captureIo(), makeRuntime(), {
+      interactive: true, render: h2.render, nowIso: () => NOW,
+      apiUrl: 'http://api.test', token: 'tok',
+      fetchImpl: watchFetch(() => ({ status: 200, body: watchOk(['line one'], 1, true) }), apiCalls),
+    });
+    await flush();
+    const props2 = () => h2.latest() as unknown as Props & { title: string };
+    props2().onAction('prev');
+    await flush();
+    expect(props2().title).toBe('Watch');
+    expect(props2().rows).toEqual(['line one', '[eof]']);
+    expect(props2().onRawInput).toBeUndefined();
+    expect(props2().capturing).toBeUndefined();
+    expect(props2().inputLines).toBeUndefined();
+    props2().onAction('reload');
+    await flush();
+    expect(apiCalls.map((call) => call.method)).toEqual(['GET', 'GET']);
+    expect(apiCalls.map((call) => call.url)).toEqual([
+      `http://api.test/v1/runs/${WATCH_RUN_ID}/watch`,
+      `http://api.test/v1/runs/${WATCH_RUN_ID}/watch?cursor=1`,
+    ]);
+    h2.finish();
+    await run2;
+
+    // Even with only a session secret configured, Watch sends no POST to exchange it.
+    const secretCalls: WatchCall[] = [];
+    const h3 = recordingRender();
+    const run3 = tuiCommand(['--run-id', WATCH_RUN_ID], captureIo(), makeRuntime(), {
+      interactive: true, render: h3.render, nowIso: () => NOW,
+      apiUrl: 'http://api.test', sessionSecret: 'session-secret',
+      fetchImpl: watchFetch(() => {
+        throw new Error('unexpected HTTP');
+      }, secretCalls),
+    });
+    await flush();
+    (h3.latest() as unknown as Props).onAction('prev');
+    await flush();
+    expect((h3.latest() as unknown as Props).rows).toEqual(['watch unavailable: missing-token']);
+    expect(secretCalls).toEqual([]);
+    h3.finish();
+    await run3;
+  });
+
+  it('tui Watch screen renders incremental lines on reload via API or in-process and handles cursor-expired and unavailable', async () => {
+    const calls: WatchCall[] = [];
+    const fetchImpl = watchFetch((url) => {
+      if (url.endsWith('/watch')) {
+        return { status: 200, body: watchOk(['first \u001b[31mred\u0007'], 2, false) };
+      }
+      if (url.includes('?cursor=2')) {
+        return { status: 200, body: watchOk(['second line'], 5, true) };
+      }
+      if (url.includes('?cursor=5')) {
+        return {
+          status: 410,
+          body: { operationId: 'op-1', code: 'EXPIRED', result: { outcome: 'cursor-expired', exitCode: 1, earliestCursor: 3 } },
+        };
+      }
+      if (url.includes('?cursor=3')) {
+        return { status: 503, body: { operationId: 'op-1', code: 'UNAVAILABLE', result: {} } };
+      }
+      throw new Error(`unexpected url ${url}`);
+    }, calls);
+    const h = recordingRender();
+    const run = tuiCommand([`--run-id=${WATCH_RUN_ID}`], captureIo(), makeRuntime(), {
+      interactive: true, render: h.render, nowIso: () => NOW,
+      apiUrl: 'http://api.test', token: 'tok', fetchImpl,
+    });
+    await flush();
+    const props = () => h.latest() as unknown as Props & { title: string };
+    props().onAction('prev');
+    await flush();
+    expect(props().rows).toEqual(['first  [31mred ', '[cursor 2]']);
+    props().onAction('reload');
+    await flush();
+    expect(props().rows).toEqual(['first  [31mred ', 'second line', '[eof]']);
+    props().onAction('reload');
+    await flush();
+    expect(props().rows.join('\n')).toContain('cursor expired');
+    expect(props().rows.join('\n')).toContain('3');
+    props().onAction('reload');
+    await flush();
+    expect(props().rows).toEqual(['first  [31mred ', 'second line', 'watch unavailable: unavailable']);
+    expect(calls.map((call) => call.url)).toEqual([
+      `http://api.test/v1/runs/${WATCH_RUN_ID}/watch`,
+      `http://api.test/v1/runs/${WATCH_RUN_ID}/watch?cursor=2`,
+      `http://api.test/v1/runs/${WATCH_RUN_ID}/watch?cursor=5`,
+      `http://api.test/v1/runs/${WATCH_RUN_ID}/watch?cursor=3`,
+    ]);
+    expect(calls.every((call) => call.method === 'GET')).toBe(true);
+    h.finish();
+    await run;
+
+    const hostileCalls: WatchCall[] = [];
+    const hHostile = recordingRender();
+    const runHostile = tuiCommand(['--run-id=__proto__'], captureIo(), makeRuntime(), {
+      interactive: true, render: hHostile.render, nowIso: () => NOW,
+      apiUrl: 'http://api.test', token: 'tok',
+      fetchImpl: watchFetch(() => {
+        throw new Error('unexpected HTTP');
+      }, hostileCalls),
+    });
+    await flush();
+    (hHostile.latest() as unknown as Props).onAction('prev');
+    await flush();
+    expect((hHostile.latest() as unknown as Props).rows).toEqual(['watch unavailable: invalid-run-id']);
+    expect(hostileCalls).toEqual([]);
+    hHostile.finish();
+    await runHostile;
+
+    const saved = process.env.FLEET_API_URL;
+    delete process.env.FLEET_API_URL;
+    try {
+      const hEmpty = recordingRender();
+      const runEmpty = tuiCommand(['--run-id', WATCH_RUN_ID], captureIo(), makeRuntime(), {
+        interactive: true, render: hEmpty.render, nowIso: () => NOW,
+        watchRun: async () => ({ ok: true, lines: [], nextCursor: 0, eof: false, redactedCount: 0 }),
+      });
+      await flush();
+      (hEmpty.latest() as unknown as Props).onAction('prev');
+      await flush();
+      expect((hEmpty.latest() as unknown as Props).rows).toEqual(['[no output yet]']);
+      hEmpty.finish();
+      await runEmpty;
+
+      const seen: Array<{ runId: string; cursor?: number }> = [];
+      const watchRun: TuiWatchRun = async (runId, cursor) => {
+        seen.push({ runId, cursor });
+        if (cursor === undefined) {
+          return { ok: true, lines: ['in \u001b[32mgreen\u0007'], nextCursor: 4, eof: false, redactedCount: 0 };
+        }
+        if (cursor === 4) {
+          return { ok: false, reason: 'cursor-expired', earliestCursor: 1 };
+        }
+        return { ok: false, reason: 'not-found' };
+      };
+      const h2 = recordingRender();
+      const run2 = tuiCommand(['--run-id', WATCH_RUN_ID], captureIo(), makeRuntime(), {
+        interactive: true, render: h2.render, nowIso: () => NOW, watchRun,
+      });
+      await flush();
+      const props2 = () => h2.latest() as unknown as Props & { title: string };
+      props2().onAction('prev');
+      await flush();
+      expect(props2().rows).toEqual(['in  [32mgreen ', '[cursor 4]']);
+      props2().onAction('reload');
+      await flush();
+      expect(props2().rows.join('\n')).toContain('cursor expired');
+      expect(seen[1]).toEqual({ runId: WATCH_RUN_ID, cursor: 4 });
+      props2().onAction('reload');
+      await flush();
+      expect(props2().rows).toEqual(['in  [32mgreen ', 'watch unavailable: not-found']);
+      expect(seen[2]).toEqual({ runId: WATCH_RUN_ID, cursor: 1 });
+      h2.finish();
+      await run2;
+
+      const base = makeRuntime();
+      const unwired: FleetCliRuntime = {
+        ...base,
+        conductor: {
+          ...base.conductor,
+          watchLaneRun: undefined as unknown as FleetCliRuntime['conductor']['watchLaneRun'],
+        },
+      };
+      const h3 = recordingRender();
+      const run3 = tuiCommand(['--run-id', WATCH_RUN_ID], captureIo(), unwired, {
+        interactive: true, render: h3.render, nowIso: () => NOW,
+      });
+      await flush();
+      (h3.latest() as unknown as Props).onAction('prev');
+      await flush();
+      expect((h3.latest() as unknown as Props).rows).toEqual(['watch unavailable: source-not-wired']);
+      h3.finish();
+      await run3;
+    } finally {
+      if (saved !== undefined) {
+        process.env.FLEET_API_URL = saved;
+      }
+    }
+  });
+
+  it('bounds the Watch display buffer to WATCH_BUFFER_LIMITS.maxLines rows', async () => {
+    const saved = process.env.FLEET_API_URL;
+    delete process.env.FLEET_API_URL;
+    try {
+      const lines = Array.from({ length: WATCH_BUFFER_LIMITS.maxLines + 5 }, (_, index) => `line-${index}`);
+      const watchRun: TuiWatchRun = async () => ({
+        ok: true, lines, nextCursor: lines.length, eof: true, redactedCount: 0,
+      });
+      const h = recordingRender();
+      const run = tuiCommand(['--run-id', WATCH_RUN_ID], captureIo(), makeRuntime(), {
+        interactive: true, render: h.render, nowIso: () => NOW, watchRun,
+      });
+      await flush();
+      (h.latest() as unknown as Props).onAction('prev');
+      await flush();
+      const rows = (h.latest() as unknown as Props).rows;
+      expect(rows).toHaveLength(WATCH_BUFFER_LIMITS.maxLines + 1);
+      expect(rows[0]).toBe('line-5');
+      expect(rows.at(-1)).toBe('[eof]');
+      h.finish();
+      await run;
+    } finally {
+      if (saved !== undefined) {
+        process.env.FLEET_API_URL = saved;
+      }
+    }
   });
 });

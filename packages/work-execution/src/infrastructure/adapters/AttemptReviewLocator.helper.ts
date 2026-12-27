@@ -19,6 +19,7 @@ import type { AttemptRecord, AttemptRunnerRecord } from '../../domain/execution-
 import { ReviewTransportError } from '@fleet/evidence-and-acceptance';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import { ExecutorForHost } from './ExecutorForHost.helper.js';
+import { createBaseTestReader, type BaseTestRunAnswer } from './BaseTestRun.helper.js';
 import {
   confirmRecordedHost,
   hasRecordedHostName,
@@ -55,6 +56,12 @@ export interface AttemptReviewLocation {
   verifyBase(baseCommit: string, headSha: string): Promise<boolean | null>;
   /** CRI C6: a fresh read of the run's recorded base sha; never derives or adopts another base. Null when unreadable. */
   reprepare(): Promise<string | null>;
+  /**
+   * Optional proof of which changed tests pass on the base product files. Present
+   * only when the locator was built with `baseTests` and the host that holds the
+   * worktree declares a gate slot. Never throws.
+   */
+  readonly testsPassingOnBase?: (headSha: string) => Promise<BaseTestRunAnswer>;
 }
 
 export interface AttemptReviewLocatorOptions {
@@ -65,6 +72,8 @@ export interface AttemptReviewLocatorOptions {
   /** Legacy routing (v1 or no installation), already resolved by the root. */
   readonly legacyRoute?: { readonly remotePort?: number; readonly remoteHost?: string };
   readonly gitTimeoutMs?: number; // default 30_000
+  /** Opt in to the background base-code test run; no caller sets this yet. */
+  readonly baseTests?: boolean;
 }
 
 const GIT_TIMEOUT_MS_DEFAULT = 30_000;
@@ -103,6 +112,17 @@ export class AttemptReviewLocator {
       verifyBase: (baseCommit: string, headSha: string) =>
         this.verifyBase(executor, worktreePath, timeoutMs, baseCommit, headSha),
       reprepare: () => this.reprepare(attemptId),
+      ...(this.options.baseTests === true && resolved.hostSpec?.runner?.gateSlot !== undefined
+        ? {
+            testsPassingOnBase: createBaseTestReader({
+              executor,
+              worktreePath,
+              baseCommit,
+              gitHardening: REVIEW_GIT_HARDENING,
+              gateSlot: resolved.hostSpec.runner.gateSlot,
+            }),
+          }
+        : {}),
     };
   }
 
