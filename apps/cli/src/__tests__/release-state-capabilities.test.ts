@@ -1,9 +1,11 @@
 import type * as NodeFs from 'node:fs';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { ensureWorkExecutionSchema, openStateDatabase } from '@fleet/work-execution';
 
 import { readsMovedAttempts } from '../release-state-capabilities.js';
 
@@ -102,17 +104,18 @@ describe('readsMovedAttempts', () => {
     symlinkSync('nowhere', capabilitiesFile(dir));
     expect(readsMovedAttempts(dir, 1)).toBe(false);
     rmSync(capabilitiesFile(dir));
-    symlinkSync(VALID, join(dir, 'linked.json'));
-    symlinkSync('linked.json', capabilitiesFile(dir));
+    // The link's target is a valid file, so only the link itself is the reason.
+    const target = join(dir, 'target.json');
+    writeFileSync(target, VALID);
+    symlinkSync(target, capabilitiesFile(dir));
     expect(readsMovedAttempts(dir, 1)).toBe(false);
     rmSync(capabilitiesFile(dir));
 
-    // More than the byte limit are refused before parsing.
-    writeCapabilities(
-      dir,
-      `{"version":1,"databaseStores":["attempts"],"schema":{"work-execution.db":1}}${' '.repeat(BYTE_LIMIT)}`,
-    );
+    // One byte over the limit is refused; the same text at the limit is read.
+    writeCapabilities(dir, VALID.padEnd(BYTE_LIMIT + 1));
     expect(readsMovedAttempts(dir, 1)).toBe(false);
+    writeCapabilities(dir, VALID.padEnd(BYTE_LIMIT));
+    expect(readsMovedAttempts(dir, 1)).toBe(true);
 
     const refusals: string[] = [
       '{',
@@ -126,7 +129,10 @@ describe('readsMovedAttempts', () => {
       '{"version":null,"databaseStores":["attempts"],"schema":{"work-execution.db":1}}',
       '{"version":"1","databaseStores":["attempts"],"schema":{"work-execution.db":1}}',
       '{"version":1,"databaseStores":"attempts","schema":{"work-execution.db":1}}',
-      '{"version":1,"databaseStores":[1],"schema":{"work-execution.db":1}}',
+      '{"version":1,"databaseStores":["attempts",1],"schema":{"work-execution.db":1}}',
+      '{"version":1,"databaseStores":null,"schema":{"work-execution.db":1}}',
+      '{"version":1,"databaseStores":["attempts"],"schema":null}',
+      '{"version":1,"databaseStores":["attempts"],"schema":{}}',
       '{"version":1,"databaseStores":{"0":"attempts","length":1},"schema":{"work-execution.db":1}}',
       '{"version":1,"databaseStores":["attempts"],"schema":[1]}',
       '{"version":1,"databaseStores":["attempts"],"schema":{"work-execution.db":"1"}}',
@@ -136,19 +142,23 @@ describe('readsMovedAttempts', () => {
       '{"version":1,"databaseStores":["attempts"],"schema":{"work-execution.db":1,"runs.db":1}}',
       '{"version":1,"databaseStores":["attempts"],"schema":{"work-execution.db":1},"extra":true}',
       '{"version":1,"databaseStores":["attempts"],"runs":["x"],"schema":{"work-execution.db":1}}',
-      '{"__proto__":{},"version":1,"databaseStores":["attempts"],"schema":{"work-execution.db":1}}',
-      '{"constructor":1,"version":1,"databaseStores":["attempts"],"schema":{"work-execution.db":1}}',
-      '{"version":1,"databaseStores":["attempts"],"schema":{"__proto__":1,"work-execution.db":1}}',
     ];
     for (const text of refusals) {
       writeCapabilities(dir, text);
-      expect(readsMovedAttempts(dir, 1)).toBe(false);
+      expect(readsMovedAttempts(dir, 1), text).toBe(false);
     }
 
-    // The two reserved keys inside `schema` alone.
-    for (const key of ['constructor', 'prototype']) {
-      writeCapabilities(dir, `{"version":1,"databaseStores":["attempts"],"schema":{"${key}":1,"work-execution.db":1}}`);
-      expect(readsMovedAttempts(dir, 1)).toBe(false);
+    // Every reserved key, beside the declared keys and in the place of one.
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      for (const text of [
+        `{"${key}":1,"version":1,"databaseStores":["attempts"],"schema":{"work-execution.db":1}}`,
+        `{"${key}":{"version":1},"databaseStores":["attempts"],"schema":{"work-execution.db":1}}`,
+        `{"version":1,"databaseStores":["attempts"],"schema":{"${key}":1,"work-execution.db":1}}`,
+        `{"version":1,"databaseStores":["attempts"],"schema":{"${key}":{"work-execution.db":1}}}`,
+      ]) {
+        writeCapabilities(dir, text);
+        expect(readsMovedAttempts(dir, 1), text).toBe(false);
+      }
     }
   });
 
@@ -170,26 +180,45 @@ describe('readsMovedAttempts', () => {
     expect(fsHook.afterCheck).toBeNull();
   });
 
-  it('answers false for an oversized capability file and reads no more than the byte limit', () => {
+  it('answers false for an oversized capability file without reading any of it', () => {
     const dir = buildDir();
     writeCapabilities(dir, 'x'.repeat(1_048_576));
 
     fsHook.bytesRead = 0;
     expect(readsMovedAttempts(dir, 1)).toBe(false);
+    expect(fsHook.bytesRead).toBe(0);
+  });
+
+  it('answers false for a capability file that grows past the limit after its size was checked', () => {
+    const dir = buildDir();
+    writeCapabilities(dir, VALID);
+    fsHook.afterCheck = () => appendFileSync(capabilitiesFile(dir), ' '.repeat(1_048_576));
+
+    fsHook.bytesRead = 0;
+    expect(readsMovedAttempts(dir, 1)).toBe(false);
+    expect(fsHook.afterCheck).toBeNull();
     // The limit plus the one byte that tells an over-limit file from one at it.
-    expect(fsHook.bytesRead).toBeLessThanOrEqual(BYTE_LIMIT + 1);
+    expect(fsHook.bytesRead).toBe(BYTE_LIMIT + 1);
   });
 
   it('the tracked capability file names the schema version the code creates', () => {
-    // src/__tests__/ -> apps/cli
-    const tracked = JSON.parse(
-      readFileSync(join(import.meta.dirname, '..', '..', 'state-capabilities.json'), 'utf8'),
-    ) as unknown;
-    expect(tracked).toEqual({ version: 1, databaseStores: ['attempts'], schema: { 'work-execution.db': 1 } });
+    const stateDir = mkdtempSync(join(tmpdir(), 'state-capabilities-db-'));
+    dirs.push(stateDir);
+    const database = openStateDatabase({ filePath: join(stateDir, 'work-execution.db'), create: true });
+    let created: number;
+    try {
+      ensureWorkExecutionSchema(database);
+      const row = database.read((statements) => statements.get('PRAGMA user_version'));
+      created = (row as { user_version: number }).user_version;
+    } finally {
+      database.close();
+    }
 
-    const dir = buildDir();
-    writeCapabilities(dir, JSON.stringify(tracked));
-    expect(readsMovedAttempts(dir, 1)).toBe(true);
-    expect(readsMovedAttempts(dir, 2)).toBe(false);
+    // src/__tests__/ -> the root that holds apps/cli
+    const root = join(import.meta.dirname, '..', '..', '..', '..');
+    const tracked = JSON.parse(readFileSync(capabilitiesFile(root), 'utf8')) as unknown;
+    expect(tracked).toEqual({ version: 1, databaseStores: ['attempts'], schema: { 'work-execution.db': created } });
+    expect(readsMovedAttempts(root, created)).toBe(true);
+    expect(readsMovedAttempts(root, created + 1)).toBe(false);
   });
 });

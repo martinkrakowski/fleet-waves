@@ -94,11 +94,11 @@ async function assertDriverStopped(
   const lease = await new ConductorDriverLeaseAdapter({ stateDir, readOnly: true }).read().catch(() => {
     throw new Refused('lease-unreadable');
   });
-  if (lease === null) return;
-  if (!isLeaseLapsed(lease, nowIso)) {
-    const held = heldByHolderId !== undefined && lease.holderId === heldByHolderId;
-    if (!held) throw new Refused('driver-live');
-  }
+  if (isLeaseLapsed(lease, nowIso)) return;
+  // A malformed time also reads as not lapsed, even without a lease; no holder makes it acceptable.
+  const isTimeValid = isLeaseLapsed(null, nowIso);
+  const isHeld = heldByHolderId !== undefined && lease?.holderId === heldByHolderId;
+  if (!isTimeValid || !isHeld) throw new Refused('driver-live');
 }
 
 /** The generation the marker in `attempts.json` names. */
