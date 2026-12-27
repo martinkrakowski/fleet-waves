@@ -81,6 +81,7 @@ import {
   withStopAuthorityEvents,
   parkCausesOf,
   worktreeHostNameOf,
+  WorktreeRecreateAdapter,
 } from '@fleet/work-execution';
 import type { CoordinationRequestRepositoryAdapter } from '@fleet/operator-coordination';
 import { snapshotPlainData, type PlainDataRefusalReason } from '@fleet/shared';
@@ -662,6 +663,8 @@ export function composeConductor(input: ComposeConductorInput) {
         executorForRecordedHost,
       }),
     }),
+    // The hand takeover of a parked run makes its worktree through the same host resolver.
+    takeoverWorkspace: new WorktreeRecreateAdapter({ executorForRecordedHost }),
     // EX-2b: the operator-opt-in worktree reap, built beside the lane-run
     // stores it scans and the execution stores it journals to. C2': the
     // removal is gated on the sealed artifact manifest, and `--force-unsealed`
