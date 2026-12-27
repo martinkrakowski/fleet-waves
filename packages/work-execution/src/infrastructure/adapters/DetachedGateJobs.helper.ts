@@ -875,22 +875,45 @@ function verbPollClass(outcome: GatePollVerbOutcome): string {
   return state;
 }
 
+/** The answer of one tail read. `overran`: the executor cut it off, and a second read would be cut off again. */
+interface TailOutput {
+  readonly text: string;
+  readonly readable: boolean;
+  readonly overran?: boolean;
+}
+
 /**
  * The tail of one output file: its text, and whether the read itself worked. It worked only when the tail ran to
  * its own end: exit code zero, no signal, and no error of the executor (a spawn failure, a timeout, an overrun).
  * After any other answer (also a missing file or a refused read) the job's output is unknown, never empty.
  */
-function decodeTailOutput(out: unknown): { text: string; readable: boolean } {
+function decodeTailOutput(out: unknown): TailOutput {
   if (typeof out !== 'object' || out === null) {
     return { text: '', readable: false };
   }
   const result = out as Partial<CommandRunResult>;
+  if (result.errorCode === 'max-buffer') {
+    return { text: '', readable: false, overran: true };
+  }
   if (result.exitCode !== 0 || typeof result.stdout !== 'string') {
     return { text: '', readable: false };
   }
   const failure = result.error ?? result.errorCode ?? result.signal ?? null;
   return { text: result.stdout, readable: failure === null };
 }
+
+/** What an executor counts for one byte that is not UTF-8: it is decoded to U+FFFD, three bytes long. */
+const DECODED_BYTES_PER_BYTE = 3;
+/** Room beside the tail itself, for what the transport prints. */
+const TAIL_RESERVE_BYTES = 4096;
+
+/** Prints the sizes in bytes of a job's two output files. Arguments: state root (empty: default), job ref. */
+const OUTPUT_SIZES_SCRIPT = String.raw`r=$1
+if [ -z "$r" ]; then
+  if [ -n "$XDG_STATE_HOME" ]; then b=$XDG_STATE_HOME; else b=$HOME/.local/state; fi
+  r=$b/fleet-v2/gate-jobs
+fi
+wc -c < "$r/$2/stdout" && wc -c < "$r/$2/stderr"`;
 
 export class DetachedGateJobs {
   private shadowInFlight = 0;
@@ -1407,21 +1430,50 @@ export class DetachedGateJobs {
         elapsedMs: parsed.elapsedMs,
       };
     }
-    if (!tails.readable) {
+    const overrun = await this.outputOverran(request, tails);
+    if (overrun === null) {
       return { state: 'unreachable', run: failedRun('gate job output could not be read', 'spawn-error') };
     }
-    if (tails.overrun) {
+    if (overrun) {
       return { state: 'done', run: { ...tails.run, exitCode: null, error: 'gate job output exceeded its cap', errorCode: 'max-buffer' }, elapsedMs: parsed.elapsedMs };
     }
     return { state: 'done', run: { ...tails.run, exitCode: parsed.exitCode }, elapsedMs: parsed.elapsedMs };
   }
 
+  /**
+   * Whether the job wrote more than its cap, or null when its output could not be read. The cap is on the bytes the
+   * job wrote. Decoded text is never shorter than those, and longer only where bytes were not UTF-8, so the sizes of
+   * the files are asked for only when the text is over the cap and holds a replacement character.
+   */
+  private async outputOverran(
+    request: DetachedPollRequest,
+    tails: { readonly stdout: TailOutput; readonly stderr: TailOutput },
+  ): Promise<boolean | null> {
+    const { stdout, stderr } = tails;
+    if (stdout.overran === true || stderr.overran === true) return true;
+    if (!stdout.readable || !stderr.readable) return null;
+    if (Buffer.byteLength(stdout.text) + Buffer.byteLength(stderr.text) <= request.maxOutputBytes) return false;
+    if (!stdout.text.includes('\uFFFD') && !stderr.text.includes('\uFFFD')) return true;
+    try {
+      const sizes = decodeTailOutput(
+        await this.executor.run(
+          ['sh', '-c', OUTPUT_SIZES_SCRIPT, 'fleet-gate-sizes', this.options.root ?? '', request.jobRef],
+          { timeoutMs: 60_000, maxBufferBytes: TAIL_RESERVE_BYTES },
+        ),
+      );
+      const match = sizes.readable ? /^\s*(\d{1,15})\s+(\d{1,15})\s*$/.exec(sizes.text) : null;
+      return match === null ? null : Number(match[1]) + Number(match[2]) > request.maxOutputBytes;
+    } catch {
+      return null;
+    }
+  }
+
   private async readTails(
     request: DetachedPollRequest,
-  ): Promise<{ run: CommandRunResult; overrun: boolean; readable: boolean }> {
+  ): Promise<{ run: CommandRunResult; stdout: TailOutput; stderr: TailOutput }> {
     const cap = request.maxOutputBytes;
     const root = this.options.root;
-    const read = async (name: string): Promise<{ text: string; readable: boolean }> => {
+    const read = async (name: string): Promise<TailOutput> => {
       try {
         const out = await this.executor.run(
           root !== undefined
@@ -1431,7 +1483,7 @@ export class DetachedGateJobs {
                 'if [ -n "$XDG_STATE_HOME" ]; then b=$XDG_STATE_HOME; else b=$HOME/.local/state; fi; exec tail -c "$1" -- "$b/fleet-v2/gate-jobs/$2/$3"',
                 'fleet-gate-tail', String(cap + 1), request.jobRef, name,
               ],
-          { timeoutMs: 60_000, maxBufferBytes: cap + 4096 },
+          { timeoutMs: 60_000, maxBufferBytes: DECODED_BYTES_PER_BYTE * (cap + 1) + TAIL_RESERVE_BYTES },
         );
         return decodeTailOutput(out);
       } catch {
@@ -1439,11 +1491,10 @@ export class DetachedGateJobs {
       }
     };
     const [stdout, stderr] = await Promise.all([read('stdout'), read('stderr')]);
-    const overrun = Buffer.byteLength(stdout.text) + Buffer.byteLength(stderr.text) > cap;
     return {
       run: { exitCode: null, signal: null, stdout: stdout.text.slice(-cap), stderr: stderr.text.slice(-cap) },
-      overrun,
-      readable: stdout.readable && stderr.readable,
+      stdout,
+      stderr,
     };
   }
 }

@@ -421,11 +421,19 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
   };
 
   /** A fake executor whose poll answers `status` and whose two tail reads answer `tailOf(name)`. */
-  const withTails = (status: CommandRunResult, tailOf: (name: string) => CommandRunResult | Error) => {
+  const withTails = (
+    status: CommandRunResult,
+    tailOf: (name: string) => CommandRunResult | Error,
+    sizes: CommandRunResult | Error = new Error('sizes not expected'),
+  ) => {
     const tailReads: string[] = [];
     const executor: CommandExecutorPort = {
       run: async (argv) => {
         if (argv[3] === 'fleet-gate-poll') return status;
+        if (argv[3] === 'fleet-gate-sizes') {
+          if (sizes instanceof Error) throw sizes;
+          return sizes;
+        }
         const name = argv[argv.length - 1]!.split('/').pop()!;
         tailReads.push(name);
         const tail = tailOf(name);
@@ -452,6 +460,24 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
       const { jobs } = withTails(finishedStatus(3, 1500), (name) => (name === broken ? failure : ok('part\n')));
       const answer = await jobs.poll(request(['true'], { mode: 'read' }));
       expect(answer, `${broken}: ${JSON.stringify(failure)}`).toEqual({ state: 'unreachable', run: unreadableOutput });
+    }
+  };
+  /** A finished job, with `failure` as the answer of either tail read, is decided at once and is no pass. */
+  const expectOverrun = async (failure: CommandRunResult): Promise<void> => {
+    for (const broken of ['stdout', 'stderr'] as const) {
+      const { jobs } = withTails(finishedStatus(0, 1500), (name) => (name === broken ? failure : ok('part\n')));
+      expect(await jobs.poll(request(['true'], { mode: 'read' })), broken).toEqual({
+        state: 'done',
+        run: {
+          exitCode: null,
+          signal: null,
+          stdout: broken === 'stdout' ? '' : 'part\n',
+          stderr: broken === 'stderr' ? '' : 'part\n',
+          error: 'gate job output exceeded its cap',
+          errorCode: 'max-buffer',
+        },
+        elapsedMs: 500_000,
+      });
     }
   };
   /** The answer of a tail read of an output file that is not there: the command exits 1 and says so. */
@@ -493,7 +519,7 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
     expect(await both.jobs.poll(request(['true'], { mode: 'read' }))).toEqual({ state: 'unreachable', run: unreadableOutput });
   });
 
-  it('answers unreachable for every failure the local executor reports for a tail', async () => {
+  it('answers unreachable for a failed tail of the local executor, and max-buffer for an overrun', async () => {
     const local = new LocalExecutor();
     const none = { exitCode: null, signal: null, stdout: '', stderr: '' };
     const failures: readonly (readonly [CommandRunResult, object])[] = [
@@ -505,10 +531,6 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
         await local.run(['tail', '-f', '/dev/null'], { timeoutMs: 1, killProcessTree: false }),
         { ...none, signal: expect.any(String), error: expect.any(String), errorCode: 'timeout' },
       ],
-      [
-        await local.run(['sh', '-c', 'echo more than the cap'], { maxBufferBytes: 4 }),
-        { ...none, signal: 'SIGKILL', error: expect.any(String), errorCode: 'max-buffer' },
-      ],
       // A tail killed from outside, and one that fails: no error is set, only the signal or the exit code tells.
       [await local.run(['sh', '-c', 'echo part; kill -s KILL $$']), { ...none, signal: 'SIGKILL', stdout: 'part\n' }],
       [await local.run(['tail', '--', join(base, 'missing')]), { ...none, exitCode: 1, stderr: expect.any(String) }],
@@ -517,9 +539,13 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
       expect(failure).toEqual(shape);
       await expectUnreachable(failure);
     }
+    // An overrun would only repeat, so it is final.
+    const overrun = await local.run(['sh', '-c', 'echo more than the cap'], { maxBufferBytes: 4 });
+    expect(overrun).toEqual({ ...none, signal: 'SIGKILL', error: expect.any(String), errorCode: 'max-buffer' });
+    await expectOverrun(overrun);
   });
 
-  it('answers unreachable for every failure the ssh executor reports for a tail', async () => {
+  it('answers unreachable for a failed tail of the ssh executor, and max-buffer for an overrun', async () => {
     // A stand-in for the ssh client, so nothing leaves this host.
     const bin = join(base, 'bin');
     mkdirSync(bin);
@@ -544,15 +570,15 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
         await ssh('exec tail -f /dev/null', { timeoutMs: 1 }),
         { ...none, signal: expect.any(String), error: expect.any(String), errorCode: 'timeout' },
       ],
-      [
-        await ssh('echo more than the cap', { maxBufferBytes: 4 }),
-        { ...none, signal: 'SIGKILL', error: expect.any(String), errorCode: 'max-buffer' },
-      ],
     ];
     for (const [failure, shape] of failures) {
       expect(failure).toEqual(shape);
       await expectUnreachable(failure);
     }
+    // An overrun would only repeat, so it is final.
+    const overrun = await ssh('echo more than the cap', { maxBufferBytes: 4 });
+    expect(overrun).toEqual({ ...none, signal: 'SIGKILL', error: expect.any(String), errorCode: 'max-buffer' });
+    await expectOverrun(overrun);
   });
 
   it('answers unreachable when a tail exits zero but its result carries an error, an error code or a signal', async () => {
@@ -561,12 +587,63 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
       { error: '' },
       { errorCode: 'spawn-error' },
       { errorCode: 'timeout' },
-      { errorCode: 'max-buffer' },
       { signal: 'SIGTERM' },
     ];
     for (const failure of failures) {
       for (const stdout of ['', 'part\n']) await expectUnreachable({ ...ok(stdout), ...failure });
     }
+  });
+
+  it('answers max-buffer at once when a tail read overran, also when the other tail cannot be read', async () => {
+    for (const exitCode of [null, 0]) await expectOverrun({ ...ok('part\n'), exitCode, errorCode: 'max-buffer' });
+    const { jobs } = withTails(finishedStatus(3, 1500), (name) =>
+      name === 'stdout' ? { ...ok(''), exitCode: null, errorCode: 'max-buffer' } : new Error('gone'),
+    );
+    expect(await jobs.poll(request(['true'], { mode: 'read' }))).toMatchObject({ state: 'done', run: { exitCode: null, errorCode: 'max-buffer' } });
+  });
+
+  /** Bytes of which none is part of valid UTF-8, so each one is decoded to a replacement character. */
+  const invalidBytes = (count: number): Buffer => randomBytes(count).map((byte) => 0x80 | (byte & 0x3f)) as Buffer;
+  /** Runs a passing job that writes `out` and `err`, and reads it once it has ended. */
+  const pollOutputOf = async (out: Buffer, err: Buffer, maxOutputBytes: number) => {
+    writeFileSync(join(base, 'out'), out);
+    writeFileSync(join(base, 'err'), err);
+    const argv = ['sh', '-c', `cat "${base}/out"; cat "${base}/err" >&2`];
+    expect((await jobs.poll(request(argv, { maxOutputBytes }))).state).toBe('running');
+    await ended();
+    return jobs.poll(request(argv, { mode: 'read', maxOutputBytes }));
+  };
+
+  it('settles a passing job with exit 0 when its output ends in 3000 bytes that are not UTF-8', async () => {
+    const out = Buffer.concat([Buffer.from('passed\n'), invalidBytes(3000)]);
+    // The output is exactly at the cap, and three times as long once decoded.
+    expect(await pollOutputOf(out, Buffer.alloc(0), out.length)).toMatchObject({
+      state: 'done',
+      run: { exitCode: 0, signal: null, stdout: out.toString('utf8').slice(-out.length), stderr: '' },
+    });
+  });
+
+  it('counts the bytes both output files hold, not the decoded text, against the cap', async () => {
+    const [out, err] = [invalidBytes(3000), invalidBytes(500)];
+    const over = await pollOutputOf(out, err, 3499);
+    expect(over).toMatchObject({
+      state: 'done',
+      run: { exitCode: null, error: 'gate job output exceeded its cap', errorCode: 'max-buffer' },
+    });
+    const read = await jobs.poll(request(['true'], { mode: 'read', maxOutputBytes: 3500 }));
+    expect(read).toMatchObject({ state: 'done', run: { exitCode: 0 } });
+    expect(read.state === 'done' && read.run.error).toBeUndefined();
+  });
+
+  it('answers unreachable when the sizes it needs cannot be read', async () => {
+    const text = '\uFFFD'.repeat(4);
+    const poll = (sizes: CommandRunResult | Error) =>
+      withTails(finishedStatus(0, 1500), (name) => ok(name === 'stdout' ? text : ''), sizes).jobs.poll(
+        request(['true'], { mode: 'read', maxOutputBytes: 10 }),
+      );
+    expect(await poll(ok('4\n0\n'))).toMatchObject({ state: 'done', run: { exitCode: 0, stdout: text } });
+    const unread = [new Error('gone'), ok(''), ok('4\n'), ok('four 0\n'), { ...ok('4\n0\n'), exitCode: 1 }, { ...ok('4\n0\n'), error: 'x' }];
+    for (const sizes of unread) expect(await poll(sizes)).toEqual({ state: 'unreachable', run: unreadableOutput });
   });
 
   it('answers unreachable when a tail exits zero without any output text', async () => {
