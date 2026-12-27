@@ -351,6 +351,18 @@ export const CI_UNKNOWN_MAX_READS = 10;
  */
 export const CI_UNKNOWN_MIN_WINDOW_MS = 20 * 60 * 1000;
 
+/** How long a run waits for the checks of its head in CI: a slow gate for CI's `gate`, or `watching-ci` for the checks beside a quality failure. */
+export const CI_SUITE_WAIT_LIMIT_MINUTES = 45;
+
+/**
+ * Whether the wait for CI that began at `sinceIso` has reached `CI_SUITE_WAIT_LIMIT_MINUTES` at `nowMs`. A start
+ * or a time that cannot be read ends the wait instead of extending it for ever. Pure; never throws.
+ */
+export function ciWaitLimitReached(sinceIso: string | null | undefined, nowMs: number): boolean {
+  const waitedMs = nowMs - Date.parse(sinceIso ?? '');
+  return Number.isNaN(waitedMs) || waitedMs >= CI_SUITE_WAIT_LIMIT_MINUTES * 60_000;
+}
+
 /**
  * Whether this `unknown` read at `head12` exhausts the allowance: the reads recorded before it plus
  * this one reach `CI_UNKNOWN_MAX_READS` AND the streak began at least `CI_UNKNOWN_MIN_WINDOW_MS`
@@ -481,6 +493,11 @@ export interface LaneRunRecord {
    * `started` through `resolveLaneRunProvenance`; an adopted run entered `collecting` without a dispatch.
    */
   readonly provenance?: LaneRunProvenance;
+  /**
+   * The earlier run whose branch this run resumed from, when it was started as
+   * a salvage of that run. Absent for every run not started from an existing branch.
+   */
+  readonly resumedFromRunId?: string;
   /**
    * How many fix rounds this run may take, fixed at its start from the brief or
    * `policy.conductor.reviewFixRounds`; absent reads as `LANE_RUN_MAX_ROUND` (`laneRunFixRoundLimitOf`).

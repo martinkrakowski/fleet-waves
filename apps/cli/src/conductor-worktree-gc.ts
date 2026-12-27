@@ -439,7 +439,7 @@ export function clampRefusedMemo(memo: Readonly<Record<string, number>> | undefi
 }
 
 /** The call's answer, or a rejection when it runs past `ms` (the call itself is not cancelled). */
-async function withTimeout<T>(
+export async function withTimeout<T>(
   promise: Promise<T>,
   ms: number,
   hold?: (underlying: Promise<unknown>) => void,
@@ -1499,6 +1499,26 @@ export class WorktreeGcGate {
 
   due(nowMs: number, terminal: boolean): boolean {
     return this.notDueReason(nowMs, terminal) === null;
+  }
+
+  /**
+   * Read-only: true while a sweep of this process runs or the stored lease has
+   * not ended yet (so a `worktrees gc` of another process counts too). A
+   * schedule that cannot be read may hold a lease, so it counts as busy.
+   */
+  isBusy(nowMs: number): boolean {
+    if (this.inFlight) {
+      return true;
+    }
+    let runningUntilMs = this.runningUntilMs;
+    if (this.store !== undefined) {
+      try {
+        runningUntilMs = this.store.load()?.runningUntilMs ?? 0;
+      } catch {
+        return true;
+      }
+    }
+    return nowMs < runningUntilMs;
   }
 
   /** Write this gate's schedule, unless another owner holds the lease (compare-and-swap on the token). */

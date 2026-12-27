@@ -58,6 +58,8 @@ export type AcceptanceAssessmentResult =
        * no kind: treat it as one `other` blocker, never as pending and never as a pass.
        */
       readonly blockerDetails?: readonly AssessmentBlocker[];
+      /** The fixed code naming the refusal; journalled only when it is a known one. */
+      readonly blockerCode?: string;
     }
   | {
       readonly outcome: 'unknown';
@@ -67,6 +69,8 @@ export type AcceptanceAssessmentResult =
        * no kind: treat it as one `other` blocker, never as pending and never as a pass.
        */
       readonly blockerDetails?: readonly AssessmentBlocker[];
+      /** The fixed code naming the refusal; journalled only when it is a known one. */
+      readonly blockerCode?: string;
     };
 
 /**
@@ -81,11 +85,15 @@ export type AcceptanceReceiptsResult =
       readonly outcome: 'rejected';
       readonly reason: string;
       readonly blockerDetails?: readonly AssessmentBlocker[];
+      /** The fixed code naming the refusal; journalled only when it is a known one. */
+      readonly blockerCode?: string;
     }
   | {
       readonly outcome: 'unknown';
       readonly reason: string;
       readonly blockerDetails?: readonly AssessmentBlocker[];
+      /** The fixed code naming the refusal; journalled only when it is a known one. */
+      readonly blockerCode?: string;
     };
 
 export interface AcceptanceAssessmentPort {

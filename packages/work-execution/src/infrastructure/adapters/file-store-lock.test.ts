@@ -207,8 +207,15 @@ describe('withFileLock takeover of a gone holder (copy-parity suite)', () => {
     await fs.writeFile(lockPath, json(), 'utf8');
     const newHolder = JSON.stringify({ pid: process.pid, nonce: 'new', time: Date.now(), host: HOST, bootId: BOOT });
     const onTakeover = vi.fn();
+    // The time limit passes only once the new holder has been judged, however slow the takeover before it was.
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
     const error = await withFileLock(lockPath, vi.fn(), {
       ...probes,
+      isPidAlive: (pid) => {
+        if (pid === process.pid) now += probes.timeoutMs;
+        return probes.isPidAlive(pid);
+      },
       onTakeover,
       beforeTakeoverRecheck: async () => {
         await fs.rm(lockPath);

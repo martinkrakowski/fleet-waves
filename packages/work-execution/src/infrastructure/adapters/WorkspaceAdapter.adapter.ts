@@ -378,18 +378,43 @@ function removalActivityExecutor(executor: CommandExecutorPort): CommandExecutor
   };
 }
 
-// `Permission denied` on a cwd link, or a process that exited during the scan: `/proc/<pid>` or its cwd gone, or any
-// entry of `/proc/<pid>` answering `No such process`, which the kernel says only once the process has ended.
-const CWD_PERMISSION_DENIED_LINE =
-  /^find: [\u2018'`"]?\/proc\/[0-9]+(?:\/cwd[\u2019'`"]?: Permission denied|(?:\/cwd)?[\u2019'`"]?: No such file or directory|(?:\/[a-z_]+)?[\u2019'`"]?: No such process)$/;
+const CWD_PERMISSION_DENIED_LINE = /^find: [\u2018'`"]?\/proc\/\d+\/cwd[\u2019'`"]?: Permission denied$/;
+// An entry directly in `/proc/<pid>` (often `net` or `cwd`), or the folder itself, that is gone. Either the process
+// has ended, or only its main thread has: its other threads can still work in a folder, which only their own `cwd`
+// links under `/proc/<pid>/task` show.
+const ENDED_PROCESS_LINE =
+  /^find: [\u2018'`"]?\/proc\/(\d+)(?:\/[a-z_]+)?[\u2019'`"]?: No such (?:file or directory|process)$/;
+// The same for the thread folders of such a process, where nothing is left once the process has ended.
+const ENDED_THREAD_LINE =
+  /^find: [\u2018'`"]?\/proc\/\d+\/task(?:\/\d+(?:\/[a-z_]+)?)?[\u2019'`"]?: No such (?:file or directory|process)$/;
+/** The most processes whose threads one probe reads; more give no answer. */
+const MAX_ENDED_PROCESSES = 1000;
 
-/** True when every non-empty stderr line is a `Permission denied` on a `/proc/<pid>/cwd` link or names a process that ended. */
-export function onlyCwdPermissionDenied(stderr: string): boolean {
-  const lines = stderr
+const messageLines = (stderr: string): string[] =>
+  stderr
     .split('\n')
     .map((line) => line.trim())
     .filter((line) => line !== '');
-  return lines.length > 0 && lines.every((line) => CWD_PERMISSION_DENIED_LINE.test(line));
+
+/**
+ * The processes a `/proc` scan found ended, wholly or in their main thread, when every message is one of those or a
+ * `Permission denied` on a `/proc/<pid>/cwd` link; `null` for any other message, and for none.
+ */
+function endedProcesses(stderr: string): string[] | null {
+  const lines = messageLines(stderr);
+  const pids = new Set<string>();
+  for (const line of lines) {
+    const pid = ENDED_PROCESS_LINE.exec(line)?.[1];
+    if (pid !== undefined) pids.add(pid);
+    else if (!CWD_PERMISSION_DENIED_LINE.test(line)) return null;
+  }
+  return lines.length > 0 ? [...pids] : null;
+}
+
+/** True when every message names a thread that ended, and there is one. */
+function onlyEndedThreads(stderr: string): boolean {
+  const lines = messageLines(stderr);
+  return lines.length > 0 && lines.every((line) => ENDED_THREAD_LINE.test(line));
 }
 
 /** One entry of `git worktree list --porcelain`, as far as this adapter reads it. */
@@ -3591,26 +3616,36 @@ export class WorkspaceAdapter implements WorkspacePort {
 
   /**
    * Whether any process on the executor's host has its working directory at or below `worktreePath`
-   * (a `find` over `/proc/<pid>/cwd` symlinks). Over-matching is the safe direction; no answer is null.
+   * (a `find` over `/proc/<pid>/cwd` symlinks, then over the threads of the processes whose entries were gone).
+   * Over-matching is the safe direction; no answer is null.
    */
   private async readProcessInside(executor: CommandExecutorPort, worktreePath: string): Promise<boolean | null> {
     const glob = worktreePath.replace(/[\\*?[\]]/g, (ch) => `\\${ch}`);
-    try {
-      const run = await removalActivityExecutor(executor).run(
-        ['find', '/proc', '-maxdepth', '2', '-name', 'cwd', '(', '-lname', glob, '-o', '-lname', `${glob}/*`, ')', '-print'],
+    const scan = (roots: readonly string[]) =>
+      removalActivityExecutor(executor).run(
+        ['find', ...roots, '-maxdepth', '2', '-name', 'cwd', '(', '-lname', glob, '-o', '-lname', `${glob}/*`, ')', '-print'],
         { timeoutMs: GIT_TIMEOUT_MS },
       );
+    try {
+      const run = await scan(['/proc']);
       if (run.exitCode === null || run.error !== undefined) return null;
       if (typeof run.stdout === 'string' && run.stdout.trim() !== '') return true;
       // Fail closed. "No process" is a clean scan (exit 0), or exit 1 with nothing printed where every stderr
-      // line is a `Permission denied` on a `/proc/<pid>/cwd` link (or a pid that exited mid-scan; both seen on solstice). Any other stderr line, a missing /proc, an
-      // ssh error or a timeout is unknown (null), and callers refuse on unknown.
+      // line is a `Permission denied` on a `/proc/<pid>/cwd` link or names a process whose threads are read below.
+      // Any other stderr line, a missing /proc, an ssh error or a timeout is unknown (null), and callers refuse on
+      // unknown.
       // LIMIT: processes of other users (including LXD lane containers, whose host-side cwd links this user
       // cannot read) are NOT visible to this probe; those worktrees stay protected by the run/attempt liveness
       // checks and the retention-window mtime guard.
       if (run.exitCode === 0) return false;
-      if (run.exitCode === 1 && typeof run.stderr === 'string' && onlyCwdPermissionDenied(run.stderr)) return false;
-      return null;
+      const ended = run.exitCode === 1 && typeof run.stderr === 'string' ? endedProcesses(run.stderr) : null;
+      if (ended === null || ended.length > MAX_ENDED_PROCESSES) return null;
+      if (ended.length === 0) return false;
+      const threads = await scan(ended.map((pid) => `/proc/${pid}/task`));
+      if (threads.exitCode === null || threads.error !== undefined) return null;
+      if (typeof threads.stdout === 'string' && threads.stdout.trim() !== '') return true;
+      if (threads.exitCode === 0) return false;
+      return threads.exitCode === 1 && typeof threads.stderr === 'string' && onlyEndedThreads(threads.stderr) ? false : null;
     } catch {
       return null;
     }

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { types } from 'node:util';
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import type { WorkOrderRecord } from '../../../domain/execution-records.js';
 import { ConductorDriverLeaseAdapter } from '../../../infrastructure/adapters/ConductorDriverLeaseAdapter.adapter.js';
@@ -119,7 +119,12 @@ function promotion(enabled: boolean, startLaneRun: () => Promise<StartLaneRunRes
 
 describe('the waiting start step of the conductor pass', () => {
   it('does not begin a second start while the step is still running', async () => {
-    const { store, start, step } = promotion(true, () => new Promise<never>(() => undefined));
+    let started: () => void = () => undefined;
+    const reachedStart = new Promise<void>((resolve) => { started = resolve; });
+    const { store, start, step } = promotion(true, () => {
+      started();
+      return new Promise<never>(() => undefined);
+    });
     await seed(store, 'wo-a', RUN_A);
     const answers: unknown[] = [];
     const pass = passWith({
@@ -131,11 +136,18 @@ describe('the waiting start step of the conductor pass', () => {
       },
     });
 
-    expect((await pass()).outcome).toBe('completed');
+    // The first pass stops waiting at its deadline. A pass that is over allows no start, so the deadline comes only
+    // once the step has reached its start, however slow the host.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    onTestFinished(() => void vi.useRealTimers());
+    const first = pass();
+    await reachedStart;
+    vi.advanceTimersByTime(500);
+    expect((await first).outcome).toBe('completed');
     expect((await pass()).outcome).toBe('completed');
 
-    expect(start.startLaneRun).toHaveBeenCalledTimes(1);
     await expect(answers[1]).resolves.toEqual({ outcome: 'busy' });
+    expect(start.startLaneRun).toHaveBeenCalledTimes(1);
   });
 
   it('calls the step with a false mayStart when the pass is halted', async () => {
