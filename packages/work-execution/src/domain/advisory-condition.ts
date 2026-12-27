@@ -484,6 +484,12 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
   },
   // `state=<state>`: the pending count and the age are jitter.
   INV19: (evidence) => evidence.filter((line) => /^state=[a-z-]+$/.test(line)),
+  // `class=<path class>`: the classes of the writes seen under a retired root; the counts and the
+  // times are jitter, so only the distinct class names are material.
+  INV21: (evidence) => {
+    const tokens = evidence.flatMap((line) => line.match(/^class=[a-z][a-z0-9-]{0,31}(?=\s|$)/) ?? []);
+    return [...new Set(tokens)].sort((a, b) => Number(a > b) - Number(a < b));
+  },
   // The finding lines `<code> <host>/<unit>`; the counts are jitter.
   INV23: (evidence) => evidence.filter((line) => /^[a-z-]+ [a-z0-9-]+\//.test(line)),
   // `stranded=<n>` and `<order id>=<code>`: the count bucket and the distinct codes; never an order id.
@@ -503,11 +509,11 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
  * collapses `branch=release-1` and `branch=release-2` (INV17) and the distinct p50
  * buckets `121-300s` and `301-600s` (INV11) onto the same digest text, so a material
  * change between those labels would be missed. The same holds for the line numbers in
- * the signatures of INV18 and the unit names of INV23. For those invariants each digit is
- * therefore escaped as `~` + a letter before digesting. The escape character itself is
- * doubled (`~` → `~~`) so a literal `~` in a label can never read as an escaped digit:
- * the mapping is decodable left to right, hence injective, and label digits keep being
- * compared exactly. The projected tokens themselves stay readable.
+ * the signatures of INV18, the unit names of INV23 and the path classes of INV21. For those
+ * invariants each digit is therefore escaped as `~` + a letter before digesting. The escape
+ * character itself is doubled (`~` → `~~`) so a literal `~` in a label can never read as an
+ * escaped digit: the mapping is decodable left to right, hence injective, and label digits
+ * keep being compared exactly. The projected tokens themselves stay readable.
  */
 function escapeDigestLabelDigits(tokens: readonly string[]): readonly string[] {
   return tokens.map((token) =>
@@ -539,11 +545,15 @@ export function computeMaterialSignature(input: unknown, isProxy: IsProxy): Mate
   const projectedTokens: readonly string[] = isBlindDrivenEvidence(lines)
     ? ['blind', invariantId]
     : SIGNATURE_PROJECTIONS[invariantId](lines);
-  // INV11, INV17, INV18 and INV23 tokens carry label digits, not magnitudes, so they are escaped
+  // INV11, INV17, INV18, INV21 and INV23 tokens carry label digits, not magnitudes, so they are escaped
   // before digesting (see `escapeDigestLabelDigits`); every other invariant keeps the
   // magnitude bucketing of its count tokens.
   const digestTokens =
-    invariantId === 'INV11' || invariantId === 'INV17' || invariantId === 'INV18' || invariantId === 'INV23'
+    invariantId === 'INV11' ||
+    invariantId === 'INV17' ||
+    invariantId === 'INV18' ||
+    invariantId === 'INV21' ||
+    invariantId === 'INV23'
       ? escapeDigestLabelDigits(projectedTokens)
       : projectedTokens;
   const signature = computeEvidenceDigest(invariantId, digestTokens);

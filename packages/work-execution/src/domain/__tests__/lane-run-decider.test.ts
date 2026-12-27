@@ -3608,13 +3608,13 @@ describe('G3f (R4b): a merged PR with the lane head leaves branch-behind and amb
     assertDecision(facts, rec, decide(rec, facts), { kind: 'enter', to: 'merged' });
   });
 
-  it('G3f: a parked run with an open owner question is not decided by the merged-PR rule', () => {
+  it('G3f: a parked run with a saved question id ends merged once its PR carries the lane head', () => {
     const rec = record({ parked: { reason: 'seat-plan-exhausted', qualifier: null, parkedFrom: 'running', questionId: 'question-example-1' }, parkCount: 1 });
     const facts = baseFacts({ state: 'parked', head12: HEAD, acceptedHead12: HEAD, pr: mergedAtHead });
-    expect(decide(rec, facts)).not.toEqual({ kind: 'enter', to: 'merged' });
+    assertDecision(facts, rec, decide(rec, facts), { kind: 'enter', to: 'merged' });
   });
 
-  it('R4c: eligible parks without questions leave once their merged PR carries the lane head', () => {
+  it('R4c: eligible parks leave once their merged PR carries the lane head', () => {
     for (const parked of [
       { reason: 'ambiguous', qualifier: 'merge', parkedFrom: 'merging', questionId: null },
       { reason: 'halted', qualifier: null, parkedFrom: 'running', questionId: null },
@@ -3725,13 +3725,13 @@ describe('G3f (R4c): a merged PR carrying the lane head ends the run from any wa
     expect(decide(rec, facts)).toEqual({ kind: 'reconcile', step: 'open-pr', key: openPrIntent.key });
   });
 
-  it('a park with a non-null questionId returns null and stays parked', () => {
+  it('a park with a non-null questionId enters merged', () => {
     const rec = record({
       parked: { reason: 'ambiguous', qualifier: 'gate', parkedFrom: 'gating', questionId: 'question-1' },
       parkCount: 1,
     });
     const facts = baseFacts({ state: 'parked', head12: HEAD, acceptedHead12: HEAD, pr: mergedAtHead });
-    expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'parked' });
+    assertDecision(facts, rec, decide(rec, facts), { kind: 'enter', to: 'merged' });
   });
 
   it('a one-way-door park with a merged PR at the lane head enters merged', () => {
@@ -3743,13 +3743,13 @@ describe('G3f (R4c): a merged PR carrying the lane head ends the run from any wa
     assertDecision(facts, rec, decide(rec, facts), { kind: 'enter', to: 'merged' });
   });
 
-  it('a one-way-door park with an owner question returns null and stays parked', () => {
+  it('a one-way-door park with an owner question enters merged', () => {
     const rec = record({
       parked: { reason: 'one-way-door', qualifier: null, parkedFrom: 'merging', questionId: 'question-example-1' },
       parkCount: 1,
     });
     const facts = baseFacts({ state: 'parked', head12: HEAD, acceptedHead12: HEAD, pr: mergedAtHead });
-    expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'parked' });
+    assertDecision(facts, rec, decide(rec, facts), { kind: 'enter', to: 'merged' });
   });
 
   it('a parked run whose latest attempt is still live returns null and stays parked', () => {
@@ -3852,6 +3852,69 @@ describe('G3f (R4c): a merged PR carrying the lane head ends the run from any wa
       pr: { state: 'merged', head12: HEAD, containsLaneHead: false },
     });
     expect(decide(rec, facts)).toEqual({ kind: 'wait', reason: 'parked' });
+  });
+});
+
+describe('G3f / REM-MERGEDRUN: a parked run with a saved question id', () => {
+  const mergedAtHead: NonNullable<LaneRunFacts['pr']> = {
+    state: 'merged', head12: HEAD, containsLaneHead: true, mergedConfirmed: true, carry: 'carried',
+  };
+  const withQuestion = (reason: NonNullable<LaneRunRecord['parked']>['reason']): LaneRunRecord =>
+    record({ parked: { reason, qualifier: null, parkedFrom: 'fixing', questionId: 'question-example-1' }, parkCount: 1 });
+  const parkedFacts = (overrides: Partial<LaneRunFacts> = {}): LaneRunFacts =>
+    baseFacts({ state: 'parked', head12: HEAD, acceptedHead12: HEAD, pr: mergedAtHead, ...overrides });
+
+  it('a parked run with a saved question id ends merged when its PR merges carrying the lane head', () => {
+    for (const reason of ['blocker-after-round-2', 'fix-seats-exhausted', 'fix-no-progress'] as const) {
+      const rec = withQuestion(reason);
+      const facts = parkedFacts();
+      assertDecision(facts, rec, decide(rec, facts), { kind: 'enter', to: 'merged' });
+    }
+    const rec = withQuestion('blocker-after-round-2');
+    const confirmedCarry = parkedFacts({
+      head12: null,
+      pr: { state: 'merged', head12: 'ffffffffffff', containsLaneHead: false, mergedConfirmed: true, carry: 'carried' },
+    });
+    assertDecision(confirmedCarry, rec, decide(rec, confirmedCarry), { kind: 'enter', to: 'merged' });
+  });
+
+  it('a parked run with a saved question id stays parked while halted even when the PR merged', () => {
+    expect(decide(withQuestion('blocker-after-round-2'), parkedFacts({ halted: true }))).toEqual({ kind: 'wait', reason: 'parked' });
+  });
+
+  it('a parked run with a saved question id stays parked when the merge does not show the head', () => {
+    const rec = withQuestion('fix-seats-exhausted');
+    const prs: LaneRunFacts['pr'][] = [
+      { state: 'merged', head12: 'ffffffffffff', containsLaneHead: false, mergedConfirmed: true, carry: 'answered-false' },
+      { state: 'merged', head12: 'ffffffffffff', containsLaneHead: false, mergedConfirmed: true, carry: 'unavailable' },
+      { state: 'closed', head12: HEAD, containsLaneHead: false },
+      null,
+    ];
+    for (const pr of prs) {
+      expect(decide(rec, parkedFacts({ pr }))).toEqual({ kind: 'wait', reason: 'parked' });
+    }
+  });
+
+  it('a parked run with a saved question id and a live attempt is not ended while live', () => {
+    const rec = withQuestion('fix-no-progress');
+    for (const phase of ['dispatching', 'running', 'blocked'] as const) {
+      const attempt = attemptFact({ phase });
+      expect(decide(rec, parkedFacts({ attempt, pr: { state: 'merged', head12: HEAD, containsLaneHead: true } }))).toEqual({
+        kind: 'wait', reason: 'parked',
+      });
+      expect(decide(rec, parkedFacts({ attempt }))).toMatchObject({ kind: 'act', step: 'stop' });
+    }
+  });
+
+  it('an unread foreign intent keeps a parked run with a question id parked', () => {
+    const intent = { key: `${RUN_ID}/r0/gate/0@${HEAD}`, step: 'gate' as const, reconciliation: 'unread' as const };
+    expect(decide(withQuestion('blocker-after-round-2'), parkedFacts({ pendingIntent: intent }))).toEqual({
+      kind: 'reconcile', step: 'gate', key: intent.key,
+    });
+  });
+
+  it('an inconsistent parked state fails closed even when the PR merged', () => {
+    expect(decide(record({}), parkedFacts())).toEqual({ kind: 'wait', reason: 'facts-inconsistent' });
   });
 });
 
