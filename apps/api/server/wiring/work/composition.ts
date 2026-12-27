@@ -960,6 +960,9 @@ export function createConfiguredWorkComposition(
       journal,
       runner,
       runnerForAttempt,
+      usage: opencodeUsage,
+      spendLedger,
+      isProxy: types.isProxy,
     }),
     stopAttempt: withRunOwnedStopRefusal(
       auditedStopAttemptUseCase(
