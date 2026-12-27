@@ -18,10 +18,20 @@ export interface ChangedModule {
 /** At most this many modules are searched for, and this many tests named. */
 export const BRIEF_TEST_MODULES_MAX = 32;
 export const BRIEF_TEST_WARNINGS_MAX = 20;
+/** Bounds on the brief text and the facts read from it. */
+export const BRIEF_TEXT_MAX_CHARS = 65536;
+export const REQUIRED_TEST_TITLES_MAX = 64;
+export const TEST_TITLE_MAX_CHARS = 300;
+export const UNIT_ID_MAX_CHARS = 128;
 
 const SOURCE_FILE = /^(?:.*\/)?([A-Za-z0-9_][A-Za-z0-9_.-]*)\.(?:ts|tsx)$/;
-/** TypeScript only: named `.test.` or `.spec.`, or anywhere under `__tests__/`. */
-const TEST_FILE = /(?:\.(?:test|spec)|(?:^|\/)__tests__\/.*)\.tsx?$/;
+/** TypeScript only: named `.test.` or `.spec.`, or anywhere under `__tests__/`. In each, `*` stands for any text, `/` included. */
+export const TEST_FILE_PATTERNS: readonly string[] = ['*.test', '*.spec', '__tests__/*', '*/__tests__/*']
+  .flatMap((pattern) => [`${pattern}.ts`, `${pattern}.tsx`]);
+const TEST_FILE = new RegExp(
+  `^(?:${TEST_FILE_PATTERNS.map((pattern) => pattern.replaceAll('.', String.raw`\.`).replaceAll('*', '.*')).join('|')})$`,
+  's',
+);
 
 export function isTestFile(path: string): boolean {
   return TEST_FILE.test(path);
@@ -83,4 +93,102 @@ export function unlistedTestWarnings(
   const named = unlisted.slice(0, BRIEF_TEST_WARNINGS_MAX).map((test) => `test-not-listed: ${test}`);
   const more = unlisted.length - named.length;
   return more > 0 ? [...named, `test-not-listed: ${more} more`] : named;
+}
+
+const REQUIRED_TITLES_HEADING = /^## Required Test Titles\s*$/;
+const ANY_HEADING = /^#{1,6}\s/;
+const LIST_ITEM = /^\s*[-*+]\s+(.*)$/;
+const CODE_FENCE = /^\s*(`{3,}|~{3,})(.*)$/;
+const UNIT_ID = /^[A-Z][A-Za-z0-9-]*[0-9][A-Za-z0-9-]*$/;
+
+function hasControlCharacter(value: string): boolean {
+  return [...value].some((character) => {
+    const code = character.codePointAt(0) ?? 0;
+    return code < 0x20 || (code >= 0x7f && code <= 0x9f);
+  });
+}
+
+/** The brief's lines, read once at the boundary; null for non-text or overlong input. */
+function boundedLinesOf(brief: unknown): readonly string[] | null {
+  if (typeof brief !== 'string' || brief.length > BRIEF_TEXT_MAX_CHARS) {
+    return null;
+  }
+  return brief.split(/\r?\n/);
+}
+
+/** The marker that opens a fence on this line; a backtick fence has no backtick after its marker. */
+function openedFence(line: string): string | null {
+  const [, marker = '', rest = ''] = CODE_FENCE.exec(line) ?? [];
+  return marker === '' || (marker.startsWith('`') && rest.includes('`')) ? null : marker;
+}
+
+/** Whether the line ends the open fence: the same kind of marker, at least as long, and nothing after it. */
+function closesFence(line: string, open: string): boolean {
+  const [, marker = '', rest = ''] = CODE_FENCE.exec(line) ?? [];
+  return marker.startsWith(open) && rest.trim() === '';
+}
+
+/** The lines with every fenced one, markers included, emptied. */
+function withoutFencedLines(lines: readonly string[]): readonly string[] {
+  let open: string | null = null;
+  return lines.map((line) => {
+    if (open !== null) {
+      if (closesFence(line, open)) open = null;
+      return '';
+    }
+    open = openedFence(line);
+    return open === null ? line : '';
+  });
+}
+
+/** The first code span as markdown reads it: a run of backticks closes at the next run of the same length. */
+const CODE_SPAN = /(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)/;
+
+/** The text of the first code span; null when none is closed. One space on each side goes, as markdown drops it. */
+function firstCodeSpan(text: string): string | null {
+  const content = CODE_SPAN.exec(text)?.[2];
+  if (content === undefined) return null;
+  return content.trim() !== '' && content.startsWith(' ') && content.endsWith(' ') ? content.slice(1, -1) : content;
+}
+
+/** The titles of one section's list items, each the item's first code span; null when any title is malformed or too many. */
+function titlesInSection(lines: readonly string[], start: number): readonly string[] | null {
+  const titles: string[] = [];
+  for (const line of lines.slice(start + 1)) {
+    if (ANY_HEADING.test(line)) break;
+    const item = LIST_ITEM.exec(line)?.[1];
+    if (item === undefined) continue;
+    const title = firstCodeSpan(item);
+    if (title === null || title.length > TEST_TITLE_MAX_CHARS || hasControlCharacter(title)) return null;
+    titles.push(title);
+    if (titles.length > REQUIRED_TEST_TITLES_MAX) return null;
+  }
+  return [...new Set(titles)];
+}
+
+/**
+ * The quoted titles listed under `## Required Test Titles`, deduplicated in order. An empty list when that section is
+ * missing or stands more than once; null when the brief is not bounded text or a title is malformed or too many. Pure.
+ */
+export function requiredTestTitlesOf(brief: unknown): readonly string[] | null {
+  const bounded = boundedLinesOf(brief);
+  if (bounded === null) return null;
+  const lines = withoutFencedLines(bounded);
+  const sections = lines.flatMap((line, index) => (REQUIRED_TITLES_HEADING.test(line) ? [index] : []));
+  return sections.length === 1 ? titlesInSection(lines, sections[0]!) : [];
+}
+
+/** The unit id after `# ` up to the colon of the first line; null when malformed or not bounded text. Pure. */
+export function unitIdOf(brief: unknown): string | null {
+  const lines = boundedLinesOf(brief);
+  if (lines === null) return null;
+  const first = lines[0];
+  if (first === undefined || !first.startsWith('# ')) return null;
+  const colon = first.indexOf(':', 2);
+  if (colon < 0) return null;
+  const id = first.slice(2, colon).trim();
+  if (id.length === 0 || id.length > UNIT_ID_MAX_CHARS || !UNIT_ID.test(id)) {
+    return null;
+  }
+  return id;
 }

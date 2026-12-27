@@ -136,6 +136,9 @@ async function mergeStepOver(stored: readonly MergeQueueEntryRecord[], facts: Re
       },
       forgeRepository: CURRENT,
       newUlid: () => '01JB00000000000000000000ZZ',
+      runRepo: {
+        save: async (record: unknown) => ({ outcome: 'saved', record }),
+      },
       runJournal: {
         append: async (entry: unknown) => {
           appended.push(entry);
@@ -154,7 +157,7 @@ async function mergeStepOver(stored: readonly MergeQueueEntryRecord[], facts: Re
     attemptRecords: [],
   } as unknown as GatheredLaneRunFacts;
   const record = { runId: RUN_ID, prNumber: 7, tier: 2, round: 0 } as unknown as LaneRunRecord;
-  const request = { runId: RUN_ID, nowIso: '2026-12-15T12:00:00.000Z' } as AdvanceLaneRunRequest;
+  const request = { runId: RUN_ID, lease: { holderId: 'driver', fence: 1 }, nowIso: '2026-12-15T12:00:00.000Z' } as AdvanceLaneRunRequest;
   const reconciled = await reconcileMergeEnqueue(ctx, record, gathered, { kind: 'reconcile', step: 'merge-enqueue', key }, request);
   const heldStop = await dropHeldMergeEntryForForceStop(ctx, record, gathered, request);
   return { did: { reconciled, heldStop, appended, enqueued, dropped }, listed };
@@ -331,6 +334,8 @@ describe('merge queue repository names', () => {
   });
 
   const MERGED = { state: 'merged', mergeCommitOid: HEAD_B, mergedAtIso: '2026-11-01T10:00:00.000Z' };
+  const OTHER_PARK = { outcome: 'parked', reason: 'ambiguous', qualifier: 'merge-enqueue' };
+  const situations: readonly Record<string, unknown>[] = [{}, { ci: 'failed' }, { stopMode: 'force' }];
   it.each<[string, StoredFields]>([
     ['queued', { state: 'queued' }],
     ['merging', { state: 'merging' }],
@@ -338,17 +343,15 @@ describe('merge queue repository names', () => {
     ['dropped', { state: 'dropped', reason: 'operator-dropped' }],
     ['superseded', { state: 'superseded' }],
     ['merged', MERGED],
-  ])('the merge step of a run does the same with and without a %s entry under the earlier name', async (_name, fields) => {
+  ])('with an own entry a %s entry under the earlier name changes nothing; without one it decides', async (_name, fields) => {
     const own: MergeQueueEntryRecord[][] = [
-      [],
       ...[{ state: 'queued' }, { state: 'merging' }, { state: 'parked', reason: 'veto-hold' }, MERGED].map((ownFields) => [
         runEntry(CURRENT, { ...ownFields, entryId: MINTED, runId: RUN_ID }),
       ]),
     ];
-    const situations = [{}, { ci: 'failed' }, { stopMode: 'force' }];
     for (const ownEntries of own) {
-      // The earlier entry is the run's own, minted id included where that id is free.
-      const entryId = ownEntries.length === 0 ? MINTED : nextEntryId();
+      // The earlier entry is beside the run's own, minted id included where that id is taken.
+      const entryId = nextEntryId();
       const other = runEntry(EARLIER, { ...fields, entryId, runId: RUN_ID });
       for (const facts of situations) {
         const without = await mergeStepOver(ownEntries, facts);
@@ -356,6 +359,39 @@ describe('merge queue repository names', () => {
         expect(withOther.listed).toBe(without.listed + 1);
         expect(withOther.did).toEqual(without.did);
       }
+    }
+    // Without an own entry the earlier-name entry alone decides the hand-off, and never invisibly.
+    const other = runEntry(EARLIER, { ...fields, entryId: MINTED, runId: RUN_ID });
+    const live = fields.state !== 'merged' && fields.state !== 'dropped' && fields.state !== 'superseded';
+    for (const facts of situations) {
+      const without = await mergeStepOver([], facts);
+      const withOther = await mergeStepOver([other], facts);
+      expect(withOther.listed).toBe(without.listed + 1);
+      expect(withOther.did.heldStop).toEqual(without.did.heldStop);
+      if (facts.stopMode === 'force') {
+        // A force stop settles own-name entries only; the earlier-name entry is left entirely alone.
+        expect(withOther.did).toEqual(without.did);
+        continue;
+      }
+      if (fields.state === 'merged') {
+        // The queue's merged answer of the same pull request and head ends the run merged.
+        expect(withOther.did.reconciled).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'merged' });
+        expect(withOther.did.enqueued).toEqual([]);
+        continue;
+      }
+      if (!live) {
+        // Terminal without a merged answer: the hand-off is the run's own again.
+        expect(withOther.did).toEqual(without.did);
+        continue;
+      }
+      if (facts.ci === 'failed') {
+        // Red checks journal the run's own checks drop; the earlier-name entry is never touched.
+        expect(withOther.did).toEqual(without.did);
+        expect(withOther.did.dropped).toEqual([]);
+        continue;
+      }
+      expect(withOther.did.reconciled).toEqual(OTHER_PARK);
+      expect(withOther.did.enqueued).toEqual([]);
     }
   });
 

@@ -39,6 +39,7 @@ function healthySnapshot(): Record<string, unknown> {
     gateRepeatFailures: [],
     scheduledJobs: { jobs: 2, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] },
     strandedWorkOrders: [],
+    advisoryAge: [],
     legacyRootWrites: { armed: true, markerIso: '2026-12-01T00:00:00.000Z', checkedRoots: 2, violations: [] },
   };
 }
@@ -94,8 +95,11 @@ describe('RunInvariantChecksUseCase', () => {
     ]);
     expect(INVARIANT_IDS).toContain('INV19');
     expect(INVARIANT_IDS).toContain('INV21');
+    expect(INVARIANT_IDS).toContain('INV22');
     expect(INVARIANT_IDS).toContain('INV23');
     expect(INVARIANT_IDS.indexOf('INV21')).toBe(INVARIANT_IDS.indexOf('INV19') + 1);
+    expect(INVARIANT_IDS.indexOf('INV22')).toBe(INVARIANT_IDS.indexOf('INV21') + 1);
+    expect(INVARIANT_IDS.indexOf('INV23')).toBe(INVARIANT_IDS.indexOf('INV22') + 1);
     expect(new Set(INVARIANT_IDS).size).toBe(INVARIANT_IDS.length);
   });
 

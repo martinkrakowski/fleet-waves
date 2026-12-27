@@ -1,4 +1,5 @@
 /** The shared step context and the shared act helpers of AdvanceLaneRunUseCase (AL-1). */
+import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunRefusal, AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import { readAgyGuardChecks } from '../../../domain/agy-guard-check.js';
@@ -8,7 +9,8 @@ import type { PremergeCarry } from '../../../domain/receipt-carry.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import { fenceTokenOf } from '../../../domain/fence-token.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
-import type { LaneRunGateFailure, LaneRunJournalOutcome, LaneRunJournalRefusal } from '../../../domain/lane-run-journal.js';
+import type { LaneRunGateFailure, LaneRunJournalEntryRecord, LaneRunJournalOutcome, LaneRunJournalRefusal } from '../../../domain/lane-run-journal.js';
+import { LANE_RUN_STOP_INTENT_SCAN_MAX, pendingStopIntentKeys } from '../../../domain/lane-run-journal.js';
 import type { LaneRunParkReason, LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
 import type { FindLatestReceiptOfKindResult } from '../../ports/out/ReviewRequestPort.out-port.js';
@@ -82,6 +84,86 @@ export interface GatheredLaneRunFacts {
   readonly turnedOffReviewSeats?: readonly string[];
 }
 
+/**
+ * The plain-data bounds of the stop-intent scan: the same bounds the domain's
+ * `pendingStopIntentKeys` snapshots its input with (the domain exports only
+ * the scan bound itself). They must not be wider — a snapshot this gate
+ * accepts has to be one the domain reads too, or the domain's empty key list
+ * would read as "no stop intent" again — and they must not be narrower
+ * either, or a readable journal would be refused.
+ */
+const STOP_INTENT_SNAPSHOT_LIMITS = {
+  maxDepth: 4,
+  maxKeys: 32,
+  maxArrayLength: LANE_RUN_STOP_INTENT_SCAN_MAX,
+  maxNodes: LANE_RUN_STOP_INTENT_SCAN_MAX * 20,
+  maxStringLength: 4096,
+} as const;
+
+/**
+ * G4k: the pending stop intents of a parked run entering `stopped` are closed
+ * before anything terminal happens: each unclosed stop intent key of the run
+ * gets one final `completed` `stopped-by-intent` result. A repeat after a
+ * refusal finds the keys already closed and returns null, so no key is ever
+ * given a second result. A journal that cannot be read, a snapshot whose stop
+ * keys cannot be enumerated, or a refused or throwing result append, is a
+ * typed refusal the caller reports before it releases the work order or
+ * appends the terminal conduct entry. Capacity reservations are never touched
+ * here.
+ */
+async function completeParkedStopIntents(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceStepRefusal | null> {
+  const isProxy: IsProxy = ctx.deps.isProxy ?? (() => false);
+  let entries: readonly LaneRunJournalEntryRecord[];
+  try {
+    entries = await ctx.deps.runJournal.listForRun(record.runId);
+  } catch {
+    return { reason: 'journal-refused' };
+  }
+  // The snapshot is read ONCE through the plain-data kernel, with the bounds
+  // the domain's own scan uses. A snapshot the kernel refuses (a sparse
+  // array, a hostile entry, an over-bound list) is one the domain cannot
+  // enumerate either, and its empty key list is indistinguishable from "no
+  // stop intent": the run would end `stopped` with its stop key still open.
+  // So the completion refuses here, before it releases the work order or
+  // appends the terminal conduct entry.
+  const snapshot = snapshotPlainData(entries, isProxy, STOP_INTENT_SNAPSHOT_LIMITS);
+  if (!snapshot.ok || !Array.isArray(snapshot.value)) {
+    return { reason: 'journal-refused' };
+  }
+  const keys = pendingStopIntentKeys(snapshot.value, record.runId, isProxy);
+  for (const key of keys) {
+    try {
+      const refusal = await appendRunResult(ctx, request, key, 'completed', 'stopped-by-intent');
+      if (refusal !== null) {
+        return refusal;
+      }
+    } catch {
+      return { reason: 'journal-refused' };
+    }
+  }
+  return null;
+}
+
+/** A terminal write of a parked stop: a throwing store is the typed refusal `reason`; any other enter keeps its throw. */
+async function writeOrRefuse(
+  parkedStop: boolean,
+  reason: 'journal-refused' | 'save-refused',
+  write: () => Promise<WriteOutcome>,
+): Promise<WriteOutcome> {
+  try {
+    return await write();
+  } catch (error) {
+    if (!parkedStop) {
+      throw error;
+    }
+    return { ok: false, reason };
+  }
+}
+
 export async function performEnter(ctx: AdvanceStepContext,
   record: LaneRunRecord,
   from: LaneRunStateValue,
@@ -96,12 +178,22 @@ export async function performEnter(ctx: AdvanceStepContext,
   if (!canEnterLaneRunState(from, to, record.parked?.parkedFrom ?? null, settledOpenPr, resolveLaneRunProvenance(record))) {
     return { outcome: 'refused', reason: 'illegal-transition' };
   }
+  // G4k: a parked run entering `stopped` closes its pending stop intents
+  // first, so a crash before the terminal entries leaves a repeat that still
+  // finds them unclosed (the writes are idempotent per key).
+  const parkedStop = to === 'stopped' && record.parked !== null;
+  if (parkedStop) {
+    const stopRefusal = await completeParkedStopIntents(ctx, record, request);
+    if (stopRefusal !== null) {
+      return refusedResult(stopRefusal);
+    }
+  }
   if (to === 'merged' || to === 'stopped') {
     // Before the terminal conduct entry: a crash between the two leaves a
     // non-terminal run the next pass re-ends (the release is idempotent).
     await releaseWorkOrderAtEnd(ctx, record, to, request);
   }
-  const appended = await appendConduct(ctx, request, to);
+  const appended = await writeOrRefuse(parkedStop, 'journal-refused', () => appendConduct(ctx, request, to));
   if (!appended.ok) {
     return refusedResult(appended);
   }
@@ -113,12 +205,12 @@ export async function performEnter(ctx: AdvanceStepContext,
     record.reviewTransportRetry !== null &&
     record.reviewTransportRetry.step !== to;
   if (record.parked !== null || staleRetry) {
-    const saved = await saveOrRefuse(ctx,
+    const saved = await writeOrRefuse(parkedStop, 'save-refused', () => saveOrRefuse(ctx,
       // AB-TP4A/AB-TP4B: leaving a park clears it; so does a state exit with
       // an outstanding review-transport retry for a different step.
       { ...record, parked: null, reviewTransportRetry: staleRetry ? null : (record.reviewTransportRetry ?? null), revision: record.revision + 1 },
       request,
-    );
+    ));
     if (!saved.ok) {
       return { outcome: 'refused', reason: saved.reason };
     }

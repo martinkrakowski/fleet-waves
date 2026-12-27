@@ -57,7 +57,7 @@ import type {
 } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { OpenReviewAssessmentRequest, OpenReviewAssessmentResult } from '../../ports/out/ReviewAssessmentPort.out-port.js';
 import type { AcceptanceAssessmentRequest, AcceptanceReceiptsResult } from '../../ports/out/AcceptanceAssessmentPort.out-port.js';
-import { reviewFactsOf, performFixPrepare } from '../advance-lane-run/review-fix.js';
+import { MAX_READ_RECEIPT_FINDINGS, reviewFactsOf, performFixPrepare } from '../advance-lane-run/review-fix.js';
 import { PreviewSeatSelectionUseCase } from '../PreviewSeatSelectionUseCase.use-case.js';
 import { CommitSeatSelectionUseCase } from '../CommitSeatSelectionUseCase.use-case.js';
 import { laneReviewSeatOf, latestSeatPlanOf } from '../gather-seat-selection-facts.js';
@@ -1460,6 +1460,17 @@ describe('AdvanceLaneRunUseCase review acts scope dispositions (KF-33b2)', () =>
     { findingId: 'rcpt-1:f-2', severity: 'major', summary: 'blocks another file too', filePath: 'src/other-2.ts', line: 6 },
   ];
 
+  /** `count` blocking findings, every one of them out of scope. */
+  function blockingFindings(count: number): readonly ReviewRequestFinding[] {
+    return Array.from({ length: count }, (_unused, index) => ({
+      findingId: `rcpt-1:f-${index}`,
+      severity: 'major' as const,
+      summary: 'blocks another file',
+      filePath: 'src/other-1.ts',
+      line: 4,
+    }));
+  }
+
   it('an all-out-of-scope failed review records the dispositions and journals review-passed with the fixed detail', async () => {
     const harness = await makeHarness(runRecord(), [collectedAttempt()]);
     await conduct(harness, 'brief-check', NOW);
@@ -1552,7 +1563,52 @@ describe('AdvanceLaneRunUseCase review acts scope dispositions (KF-33b2)', () =>
     expect(calls).toHaveLength(1);
   });
 
-  it('a reconciled failed review is unchanged: no dispositions are recorded', async () => {
+  it('dispositions a failed receipt at the findings bound and keeps the verdict of one past it', async () => {
+    const key = reviewKey('brief-check', 0, HEAD12_A);
+    // At the bound the disposition runs: every finding is out of scope, so the
+    // receipt passes and the dispositions are recorded.
+    const atBound = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(atBound, 'brief-check', NOW);
+    atBound.setReviewAnswer(async (request) => ({
+      outcome: 'receipt',
+      receipt: receiptFor(request, 'failed', blockingFindings(MAX_READ_RECEIPT_FINDINGS)),
+    }));
+    const atBoundCalls = wireScope(atBound, ['src/a.ts'], { outcome: 'recorded' });
+    expect(await advance(atBound)).toEqual({
+      outcome: 'acted',
+      step: 'brief-check',
+      key,
+      result: 'completed',
+      reasonCode: 'review-passed',
+      detail: 'out-of-scope-findings',
+    });
+    expect(atBoundCalls).toHaveLength(1);
+    expect(atBoundCalls[0]!.findingIds).toHaveLength(MAX_READ_RECEIPT_FINDINGS);
+
+    // One finding past the bound: the receipt is not dispositioned at all, so
+    // the failure stands and nothing is recorded.
+    const pastBound = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(pastBound, 'brief-check', NOW);
+    pastBound.setReviewAnswer(async (request) => ({
+      outcome: 'receipt',
+      receipt: receiptFor(request, 'failed', blockingFindings(MAX_READ_RECEIPT_FINDINGS + 1)),
+    }));
+    const pastBoundCalls = wireScope(pastBound, ['src/a.ts'], { outcome: 'recorded' });
+    expect(await advance(pastBound)).toEqual({
+      outcome: 'acted',
+      step: 'brief-check',
+      key,
+      result: 'completed',
+      reasonCode: 'review-failed',
+      detail: 'too-many-findings',
+    });
+    expect(pastBoundCalls).toEqual([]);
+    const results = (await pastBound.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'result' && entry.key === key);
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ outcome: 'completed', reasonCode: 'review-failed', detail: 'too-many-findings' });
+  });
+
+  it('a reconciled failed review with only out-of-scope findings passes and records them', async () => {
     const harness = await makeHarness(runRecord(), [collectedAttempt()]);
     await conduct(harness, 'brief-check', NOW);
     harness.setReviewAnswer(async () => ({ outcome: 'unknown', reason: 'delegate-failed' }));
@@ -1583,9 +1639,148 @@ describe('AdvanceLaneRunUseCase review acts scope dispositions (KF-33b2)', () =>
       step: 'brief-check',
       key,
       result: 'reconciled',
-      reasonCode: 'review-failed',
+      reasonCode: 'review-passed',
+      detail: 'out-of-scope-findings',
     });
-    expect(calls).toHaveLength(0);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toEqual({
+      attemptId: 'attempt-example-1',
+      candidateHeadSha: COMMIT_A,
+      findingIds: ['rcpt-1:f-1', 'rcpt-1:f-2'],
+    });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    const results = entries.filter((entry) => entry.kind === 'result' && entry.key === key);
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ outcome: 'completed', reasonCode: 'review-passed', detail: 'out-of-scope-findings' });
+  });
+
+  it('keeps a reconciled failure when the disposition cannot be recorded', async () => {
+    const refusals: readonly {
+      readonly changed: readonly string[] | null;
+      readonly answer: RecordOutOfScopeResult | 'throw';
+      readonly expectedCalls: number;
+    }[] = [
+      { changed: ['src/a.ts'], answer: { outcome: 'refused' }, expectedCalls: 1 },
+      { changed: ['src/a.ts'], answer: 'throw', expectedCalls: 1 },
+      { changed: null, answer: { outcome: 'recorded' }, expectedCalls: 0 },
+    ];
+    for (const { changed, answer, expectedCalls } of refusals) {
+      const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+      await conduct(harness, 'brief-check', NOW);
+      harness.setReviewAnswer(async () => ({ outcome: 'unknown', reason: 'delegate-failed' }));
+      harness.setFindReceiptAnswer(async (request) => ({
+        outcome: 'found',
+        receipt: {
+          receiptId: 'rcpt-1',
+          requestId: request.requestId,
+          kind: 'brief-check',
+          reviewerModel: 'review-model-1',
+          candidateHeadSha: COMMIT_A,
+          verdict: 'failed',
+          findings: OUT_FINDINGS,
+        },
+      }));
+      const calls = wireScope(harness, changed, answer);
+      const key = reviewKey('brief-check', 0, HEAD12_A);
+      expect(await advance(harness)).toMatchObject({ result: 'ambiguous', reasonCode: 'review-unknown' });
+      expect(await advance(harness)).toEqual({
+        outcome: 'acted',
+        step: 'brief-check',
+        key,
+        result: 'reconciled',
+        reasonCode: 'review-failed',
+      });
+      expect(calls).toHaveLength(expectedCalls);
+      const results = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'result' && entry.key === key);
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({ outcome: 'completed', reasonCode: 'review-failed', detail: null });
+    }
+  });
+
+  it('reconciles a failed receipt past the findings bound to the same verdict the live path keeps', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'brief-check', NOW);
+    harness.setReviewAnswer(async () => ({ outcome: 'unknown', reason: 'delegate-failed' }));
+    harness.setFindReceiptAnswer(async (request) => ({
+      outcome: 'found',
+      receipt: {
+        receiptId: 'rcpt-1',
+        requestId: request.requestId,
+        kind: 'brief-check',
+        reviewerModel: 'review-model-1',
+        candidateHeadSha: COMMIT_A,
+        verdict: 'failed',
+        findings: blockingFindings(MAX_READ_RECEIPT_FINDINGS + 1),
+      },
+    }));
+    const calls = wireScope(harness, ['src/a.ts'], { outcome: 'recorded' });
+    const key = reviewKey('brief-check', 0, HEAD12_A);
+    expect(await advance(harness)).toMatchObject({ result: 'ambiguous', reasonCode: 'review-unknown' });
+    // The receipt is not dispositioned, so the failure stands and nothing is
+    // recorded — as the live path does with the same receipt.
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'brief-check',
+      key,
+      result: 'reconciled',
+      reasonCode: 'review-failed',
+      detail: 'too-many-findings',
+    });
+    expect(calls).toEqual([]);
+    const results = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'result' && entry.key === key);
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ outcome: 'completed', reasonCode: 'review-failed', detail: 'too-many-findings' });
+  });
+
+  it('reconciles to the same pass after a stop between the recording and the result', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'brief-check', NOW);
+    harness.setReviewAnswer(async (request) => ({
+      outcome: 'receipt',
+      receipt: receiptFor(request, 'failed', OUT_FINDINGS),
+    }));
+    harness.setFindReceiptAnswer(async (request) => ({
+      outcome: 'found',
+      receipt: {
+        receiptId: 'rcpt-1',
+        requestId: request.requestId,
+        kind: 'brief-check',
+        reviewerModel: 'review-model-1',
+        candidateHeadSha: COMMIT_A,
+        verdict: 'failed',
+        findings: OUT_FINDINGS,
+      },
+    }));
+    const calls = wireScope(harness, ['src/a.ts'], { outcome: 'recorded' });
+    const key = reviewKey('brief-check', 0, HEAD12_A);
+    const append = harness.deps.runJournal.append.bind(harness.deps.runJournal);
+    let stopped = false;
+    harness.deps.runJournal.append = async (entry, fence, options) => {
+      if (entry.kind === 'result' && !stopped) {
+        stopped = true;
+        return { outcome: 'refused', reason: 'stale-fence', detail: 'simulated-stop' };
+      }
+      return append(entry, fence, options);
+    };
+    expect(await advance(harness)).toMatchObject({ outcome: 'refused', reason: 'journal-refused' });
+    expect(stopped).toBe(true);
+    expect(calls.flatMap((call) => call.findingIds)).toEqual(['rcpt-1:f-1', 'rcpt-1:f-2']);
+    expect((await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'result' && entry.key === key)).toHaveLength(0);
+
+    harness.deps.runJournal.append = append;
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'brief-check',
+      key,
+      result: 'reconciled',
+      reasonCode: 'review-passed',
+      detail: 'out-of-scope-findings',
+    });
+    const results = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'result' && entry.key === key);
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ outcome: 'completed', reasonCode: 'review-passed', detail: 'out-of-scope-findings' });
+    // A repeat recording is stored once, as the preceding change guarantees.
+    expect([...new Set(calls.flatMap((call) => call.findingIds))]).toEqual(['rcpt-1:f-1', 'rcpt-1:f-2']);
   });
 
   it('a throwing out-of-scope recording stays review-failed (fail closed)', async () => {
@@ -4474,6 +4669,24 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
         expect(recorded).toHaveLength(entry.name === 'a missing prior verdict' ? 1 : 0);
       });
     }
+
+    it('a live strict outcome without a receipt keeps the strict reason when its detail is null', async () => {
+      for (const answer of [
+        { outcome: 'no-receipt' as const, reason: 'review-unavailable' as const, detail: null },
+        { outcome: 'refused' as const, reason: 'not-configured' as const, detail: null },
+      ]) {
+        const { harness } = await roundOneHarness();
+        withPrior(harness, async () => ({ outcome: 'unavailable', reason: 'unreadable' }));
+        harness.setReviewAnswer(async () => answer);
+        const result = await advance(harness);
+        expect(result).toMatchObject({
+          outcome: 'acted',
+          result: answer.outcome === 'no-receipt' ? 'completed' : 'refused',
+          reasonCode: answer.outcome === 'no-receipt' ? 'review-no-receipt' : 'review-refused',
+          detail: 'prior-receipt-unreadable',
+        });
+      }
+    });
 
     it('a crash-recovered reconcile gets the scoped disposition: an omitted prior verdict is unknown, not the unscoped failure', async () => {
       const { harness, recorded } = await roundOneHarness();

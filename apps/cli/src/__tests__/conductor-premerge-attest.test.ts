@@ -19,7 +19,7 @@ import {
   readOwnDataProperty,
   type ReviewReceiptRecord,
 } from '@fleet/evidence-and-acceptance';
-import { CiStateAdapter } from '@fleet/work-execution';
+import { CiStateAdapter, laneRunIntentEntry, laneRunResultEntry } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from '../composition.js';
 import { premergeAttestCommand, readPremergeAttestFlags } from '../conductor-premerge-attest.js';
@@ -125,6 +125,7 @@ interface PortAnswers {
   readonly inspection?: unknown;
   /** The review receipt read the pass gate reads before the attestation. */
   readonly preMergeReceipt?: Record<string, unknown>;
+  readonly journal?: () => Promise<unknown>;
 }
 
 interface SpiedCalls {
@@ -138,6 +139,7 @@ function makeRuntime(answers: PortAnswers): { runtime: FleetCliRuntime; calls: S
       laneRunRepository: {
         get: async () => answers.run ?? runRecord(),
       },
+      laneRunJournal: { listForRun: answers.journal ?? (async () => []) },
       reviewRequest: {
         findLatestReceiptOfKind: async () =>
           'review' in answers ? answers.review : { outcome: 'found', receipt: answers.preMergeReceipt ?? passedReceipt() },
@@ -309,6 +311,37 @@ describe('conductor premerge attest records the Tier 2 owner receipt', () => {
     expect(code).toBe(0);
     expect(calls.recordedReceipts).toHaveLength(1);
     expect(calls.recordedReceipts[0]!.reviewerModel).toBe('example-provider/grok-4.7');
+  });
+});
+
+describe('conductor premerge attest over a failed review whose findings are all out of scope', () => {
+  const REQUEST = 'review-01JB0000000000000000000A01';
+  const KEY = `${RUN_ID}/r0/pre-merge/0@${HEAD.slice(0, 12)}`;
+  const major = { findingId: 'f-1', severity: 'major', summary: 'x', filePath: 'src/other.ts', line: null };
+  const cleared = { verdict: 'failed', findings: [major], requestId: REQUEST, clearedByScope: true };
+  const journalOf = (result: 'review-passed' | 'review-failed') => async () => [
+    laneRunIntentEntry('01JB0000000000000000000011', RUN_ID, KEY, REQUEST, NOW),
+    laneRunResultEntry('01JB0000000000000000000012', RUN_ID, KEY, 'completed', result, NOW),
+  ];
+  const attestOver = async (receipt: Record<string, unknown>, journal: () => Promise<unknown>, args: readonly string[] = ['--yes']) => {
+    const { runtime, calls } = makeRuntime({ run: runRecord({ round: 0 }), preMergeReceipt: passedReceipt(receipt), journal });
+    const { io } = await runAttest(runtime, ['--run', RUN_ID, ...args]);
+    return { reason: lastOut(io).reason, recorded: calls.recordedReceipts.length };
+  };
+
+  it('can be attested, and only with --yes', async () => {
+    expect(await attestOver(cleared, journalOf('review-passed'))).toEqual({ reason: 'attested', recorded: 1 });
+    expect(await attestOver(cleared, journalOf('review-passed'), [])).toEqual({ reason: 'no---yes', recorded: 0 });
+  });
+
+  it.each<[string, Record<string, unknown>, () => Promise<unknown>]>([
+    ['the store did not clear it', { clearedByScope: undefined }, journalOf('review-passed')],
+    ['one finding is a blocker', { findings: [{ ...major, severity: 'blocker' }] }, journalOf('review-passed')],
+    ['its step failed it', {}, journalOf('review-failed')],
+    ['the journal is empty', {}, async () => []],
+    ['the journal cannot be read', {}, async () => { throw new Error('unreadable'); }],
+  ])('is refused when %s', async (_name, change, journal) => {
+    expect(await attestOver({ ...cleared, ...change }, journal)).toEqual({ reason: 'review-not-passed', recorded: 0 });
   });
 });
 

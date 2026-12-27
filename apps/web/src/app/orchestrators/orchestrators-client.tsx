@@ -101,10 +101,15 @@ export function OrchestratorsClient({ data }: { data: OrchestratorsData }) {
         description="Orchestrator sessions registered on this station. Read-only: nothing here attaches, retires or grants anything."
         actions={actions}
       />
-      <p className={styles.meta} aria-live="polite">
-        {data.view === "listed"
-          ? `${counts.attached} attached · ${counts.active} active · ${counts.retired} retired · recorded, read ${data.observedAtIso}`
-          : ""}
+      <p className={styles.meta}>
+        {data.view === "listed" ? (
+          <>
+            <span aria-live="polite">
+              {`${counts.attached} attached · ${counts.active} active · ${counts.retired} retired`}
+            </span>
+            {` · recorded, read ${data.observedAtIso}`}
+          </>
+        ) : null}
       </p>
       {data.view === "listed" ? (
         <div className={styles.tools}>
