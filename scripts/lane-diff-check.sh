@@ -26,6 +26,8 @@
 #      Beside the worktree copy, the staged version and the version in each commit from the base to
 #      HEAD are scanned where they differ from it; such a finding names "(staged)" or "(commit <id>)".
 #      A lint suppression counts there only when it is staged or still in HEAD.
+#      The protected check reads the net change only: a path that one commit adds and a later one
+#      removes is not listed, because only the last commit is built, installed or run.
 #      A file containing a NUL byte is still scanned, a file over 5 MiB is reported as
 #      unscanned-large-file, and symlinks are resolved up to 40 hops without ever reading their
 #      targets (reporting symlink-escape or symlink-unresolved; a link that stays inside the
@@ -199,7 +201,8 @@ trap 'rm -rf "$T"' EXIT
 # Print $1 as one line, each control character in it as a backslash and three octal digits.
 shown() {
   case "$1" in *[[:cntrl:]]*) ;; *) printf '%s\n' "$1"; return ;; esac
-  printf '%s' "$1" | od -An -v -to1 | awk '
+  octets=$(printf '%s' "$1" | od -An -v -to1) && [ -n "$octets" ] || return 1
+  printf '%s\n' "$octets" | awk '
     { for (i = 1; i <= NF; i++) {
         c = substr($i, 1, 1) * 64 + substr($i, 2, 1) * 8 + substr($i, 3, 1)
         if (c < 32 || c == 127) printf "\\%s", $i; else printf "%c", c
@@ -294,7 +297,7 @@ if [ -d "$hooks_dir" ]; then
   for h in "$hooks_dir"/* "$hooks_dir"/.[!.]*; do
     [ -e "$h" ] || [ -L "$h" ] || continue
     case "$h" in *.sample) continue ;; esac
-    shown "${h##*/}" >> "$T/hooks"
+    shown "${h##*/}" >> "$T/hooks" || { echo "lane-diff-check: could not list the hooks" >&2; exit 2; }
   done
 fi
 
@@ -506,7 +509,13 @@ token-assignment|[Tt]oken[[:space:]]*[:=][[:space:]]*["'][A-Za-z0-9_./+=-]{16,}[
 basic-auth-url|https?://[^/:@[:space:]]+:[^/@[:space:]]{6,}@
 lint-suppression|eslint-disable|eslint[[:space:]]+[@a-zA-Z0-9_./-]+[[:space:]]*:[[:space:]]*(off|0|"off"|'off'|\["off"\]|\['off'\])|@ts-(ignore|expect-error|nocheck)
 PAT
-sed 's/^[^|]*|//' "$T/patterns" > "$T/regexes"
+# "$1" and "$2" hold the same number of lines; false also when a count could not be taken.
+same_count() {
+  count=$(wc -l < "$1" | tr -d ' ')
+  [ -n "$count" ] && [ "$count" = "$(wc -l < "$2" | tr -d ' ')" ]
+}
+sed 's/^[^|]*|//' "$T/patterns" > "$T/regexes" && same_count "$T/patterns" "$T/regexes" ||
+  { echo "lane-diff-check: the patterns could not be read" >&2; exit 2; }
 
 # Resolve symbolic link $1 up to 40 hops against the physical worktree root $2.
 # Returns 0 = symlink-escape (leaves worktree), 1 = inside worktree, 2 = symlink-unresolved.
@@ -635,7 +644,11 @@ while IFS= read -r f <&3; do
         esac
         # In a commit it counts only while HEAD still holds that version.
         case "$where" in
-          commit:*) [ "$(g rev-parse -q --verify "HEAD:$f" 2>/dev/null)" = "$version" ] || continue ;;
+          commit:*)
+            held=$(GIT_LITERAL_PATHSPECS=1 g ls-tree HEAD -- "$f" 2>/dev/null) || no_versions
+            held=${held%%	*}
+            [ "${held##* }" = "$version" ] || continue
+            ;;
         esac
         ;;
     esac
@@ -694,22 +707,31 @@ fi
 scan_list worktree "$T/files"
 
 # The other versions: staged, and in each commit from the base to HEAD. Git prints the changed
-# entries with their blob ids; a version scanned above, by path and id, is left out. Any git
-# failure refuses.
-# Raw diff records in $1 as lines "<blob id> <where> <path>"; $2 is the place until a commit id
-# comes. A merge prints one colon, mode and id per parent, and the result last. Deletions and
-# submodules hold no blob.
+# entries with their blob ids; a version scanned above, by path and id, is left out. Each tool
+# writes to a file and is checked on its own, and the lists must keep their length: any failure
+# refuses.
+# Raw diff records in $1 become lines "<blob id> <where> <path>" in $T/all-versions; $2 is the
+# place until a commit id comes. A merge prints one colon, mode and id per parent, and the result
+# last. Deletions and submodules hold no blob.
 raw_versions() {
-  tr '\0' '\n' < "$1" | awk -v place="$2" '
+  tr -cd '\n' < "$1" > "$T/breaks" || no_versions
+  if [ -s "$T/breaks" ]; then
+    echo "lane-diff-check: a changed file name contains a newline; refusing" >&2
+    exit 2
+  fi
+  tr '\0' '\n' < "$1" > "$T/records" || no_versions
+  awk -v place="$2" '
     named { if (id !~ /^0+$/ && mode != "160000") print id, place, $0; named = 0; next }
     /^:/ {
       split($0, part, " ")
       parents = 0; while (substr($0, parents + 1, 1) == ":") parents++
       mode = part[parents + 1]; id = part[2 * parents + 2]; named = 1; next
     }
-    { place = "commit:" substr($0, 1, 12) }'
+    { place = "commit:" substr($0, 1, 12) }
+    END { exit named }' "$T/records" >> "$T/all-versions" || no_versions
 }
 : > "$T/raw-commits"
+: > "$T/all-versions"
 if git rev-parse --verify -q HEAD >/dev/null; then
   against=HEAD
   if [ -n "$base" ]; then
@@ -717,35 +739,52 @@ if git rev-parse --verify -q HEAD >/dev/null; then
     g diff-tree --stdin --root -c -r --raw --no-renames --no-abbrev -z < "$T/commits" > "$T/raw-commits" || no_versions
   fi
 else
+  # No commit yet: HEAD names a branch that does not exist. Anything else is a failed lookup.
+  branch=$(g symbolic-ref -q HEAD) && ! g show-ref --verify --quiet "$branch" || no_versions
   against=$(g hash-object -t tree /dev/null) || no_versions
 fi
 g diff-index --cached --raw --no-renames --no-abbrev -z "$against" > "$T/raw-staged" || no_versions
-if [ "$(cat "$T/raw-staged" "$T/raw-commits" | tr -cd '\n' | wc -c | tr -d ' ')" != 0 ]; then
-  echo "lane-diff-check: a changed file name contains a newline; refusing" >&2
-  exit 2
-fi
+raw_versions "$T/raw-staged" staged
+raw_versions "$T/raw-commits" ''
 # Git drops a carriage return at the end of a name it reads, so such a file is scanned twice instead.
 grep -av "$CR\$" "$T/scanned" > "$T/hashable"
-sed 's|^|./|' "$T/hashable" | g hash-object --no-filters --stdin-paths > "$T/hashes" || no_versions
-paste -d ' ' "$T/hashes" "$T/hashable" >> "$T/known"
-{ raw_versions "$T/raw-staged" staged; raw_versions "$T/raw-commits" ''; } | awk '
+[ "$?" -le 1 ] || no_versions
+sed 's|^|./|' "$T/hashable" > "$T/hash-names" || no_versions
+g hash-object --no-filters --stdin-paths < "$T/hash-names" > "$T/hashes" || no_versions
+same_count "$T/hashes" "$T/hashable" || no_versions
+paste -d ' ' "$T/hashes" "$T/hashable" >> "$T/known" || no_versions
+# Every line is either kept or known already.
+: > "$T/repeated"
+awk -v repeated="$T/repeated" '
   FILENAME == ARGV[1] { seen[$0] = 1; next }
   { key = $1 " " substr($0, length($1) + length($2) + 3) }
-  !(key in seen) { seen[key] = 1; print }
-' "$T/known" - > "$T/versions" || no_versions
-cut -d ' ' -f 1 "$T/versions" > "$T/version-ids"
+  key in seen { print > repeated; next }
+  { seen[key] = 1; print }
+' "$T/known" "$T/all-versions" > "$T/versions" || no_versions
+cat "$T/versions" "$T/repeated" > "$T/sorted-out" || no_versions
+same_count "$T/sorted-out" "$T/all-versions" || no_versions
+cut -d ' ' -f 1 "$T/versions" > "$T/version-ids" || no_versions
 g cat-file --batch-check='%(objecttype) %(objectsize)' < "$T/version-ids" > "$T/version-sizes" || no_versions
-[ "$(grep -c '^blob [0-9]*$' "$T/version-sizes")" = "$(wc -l < "$T/versions" | tr -d ' ')" ] || no_versions
-paste -d ' ' "$T/version-sizes" "$T/versions" | cut -d ' ' -f 2- > "$T/sized"
+same_count "$T/version-sizes" "$T/versions" || no_versions
+grep -v '^blob [0-9][0-9]*$' "$T/version-sizes" > /dev/null
+[ "$?" = 1 ] || no_versions
+paste -d ' ' "$T/version-sizes" "$T/versions" > "$T/sized" || no_versions
+same_count "$T/sized" "$T/versions" || no_versions
 # All versions of a normal size are read and searched at once; one by one only after a match.
-awk '$1 <= 5242880 { print $2 }' "$T/sized" | sort -u > "$T/version-ids"
+awk '$2 <= 5242880 { print $3 }' "$T/sized" > "$T/normal-ids" || no_versions
+sort -u "$T/normal-ids" > "$T/version-ids" || no_versions
 g cat-file --batch < "$T/version-ids" > "$T/version-text" || no_versions
 grep -aqE -f "$T/regexes" "$T/version-text"
 case "$?" in
-  0) cut -d ' ' -f 2- "$T/sized" > "$T/versions" ;;
-  1) awk '$1 > 5242880' "$T/sized" | cut -d ' ' -f 2- > "$T/versions" ;;
+  0) ;;
+  1)
+    awk '$2 > 5242880' "$T/sized" > "$T/large" || no_versions
+    mv "$T/large" "$T/sized" || no_versions
+    ;;
   *) no_versions ;;
 esac
+cut -d ' ' -f 3- "$T/sized" > "$T/versions" || no_versions
+same_count "$T/versions" "$T/sized" || no_versions
 scan_list versions "$T/versions"
 
 # outside-owned-paths (OWN2): the shell twin of the TypeScript owned-scope rule. Each list is read once;

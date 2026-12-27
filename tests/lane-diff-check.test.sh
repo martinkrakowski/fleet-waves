@@ -862,6 +862,50 @@ echo 'line lost' > a.ts; git add a.ts; lost=$(git rev-parse :a.ts); echo 'line o
 rm -f ".git/objects/$(printf '%s' "$lost" | cut -c 1-2)/$(printf '%s' "$lost" | cut -c 3-)"
 run "$V" --base "$vbase"
 check 'a version that git cannot read refuses (2)' '[ "$(rc)" = 2 ] && grep -q "could not read the staged or committed versions" "$T/e"'
+git reset -q --hard "$vbase"
+
+echo '# a tool that fails while the versions are listed'
+echo "$nt" > new.ts; git add . && git commit -q -m six; git rm -q new.ts; echo 'line big' > a.ts; git add . && git commit -q -m seven
+# Each stand-in fails on one call, counted from the first list of versions to the first version read.
+mkdir -p "$T/stubs" "$T/tmp"
+tools='awk cat cut git grep mv paste sed sort tr wc'
+for tool in $(echo "$tools"); do
+  cat > "$T/stubs/$tool" <<STUB
+#!/bin/sh
+for d in "$T"/tmp/lane-diff-check.*; do
+  if [ -e "\$d/raw-commits" ] && [ ! -e "\$d/blob" ] && [ "$tool" = "\$FAIL_TOOL" ]; then
+    echo x >> "$T/calls"
+    calls=0; while read -r _; do calls=\$((calls + 1)); done < "$T/calls"
+    [ "\$calls" != "\$FAIL_CALL" ] || exit 2
+  fi
+done
+exec $(command -v "$tool") "\$@"
+STUB
+  chmod +x "$T/stubs/$tool"
+done
+missed=''; failed_calls=0
+for tool in $(echo "$tools"); do
+  n=1
+  while :; do
+    : > "$T/calls"
+    FAIL_TOOL=$tool FAIL_CALL=$n TMPDIR=$T/tmp PATH=$T/stubs:$PATH "$RUNSH" "$SCRIPT" "$V" --base "$vbase" > "$T/o" 2> "$T/e"; rc=$?
+    [ "$(wc -l < "$T/calls" | tr -d ' ')" -ge "$n" ] || break
+    failed_calls=$((failed_calls + 1))
+    [ "$rc" != 0 ] || missed="$missed $tool:$n"
+    n=$((n + 1))
+  done
+done
+[ -z "$missed" ] || echo "ended clean:$missed"
+check 'every failed call while versions are listed is noticed' '[ -z "$missed" ] && [ "$failed_calls" -ge 20 ]'
+git reset -q --hard "$vbase"
+echo "$rule" > a.ts; git add . && git commit -q -m eight; echo 'line one' > a.ts
+cat > "$T/stubs/git" <<STUB
+#!/bin/sh
+case " \$* " in *" HEAD:a.ts "* | *" ls-tree "*) exit 128 ;; esac
+exec $(command -v git) "\$@"
+STUB
+rm -f "$T/calls"; PATH=$T/stubs:$PATH run "$V" --base "$vbase"
+check 'a lint suppression stays reported or refused when HEAD cannot be read' '[ "$(rc)" != 0 ]'
 cd "$R" || exit 1
 
 echo
