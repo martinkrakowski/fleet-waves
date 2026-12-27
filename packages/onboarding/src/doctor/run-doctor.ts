@@ -16,6 +16,7 @@ import type {
   SeatModel,
 } from '@fleet/installation';
 import { assessConfigHealth, configHealthMessages, isNotificationsExplicitlyDisabled, isSafeSshHost, resolveNotificationsEnabled, resolveRunnerAvailability, resolveRunnerRank } from '@fleet/installation';
+import { LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 import type { ToolId } from '@fleet/tooling';
 
 import { renderAutoMergeStatus, summariseAutoMerge } from '../policy/auto-merge.js';
@@ -98,41 +99,135 @@ const MAX_DETAIL_CHARS = 200;
 
 const REDACTED = '[redacted]';
 
+const ESC = String.fromCharCode(0x1b);
+const BEL = String.fromCharCode(0x07);
+
+/** ANSI CSI and OSC sequences, as escaped source so that no control character stands in a literal. */
+const TERMINAL_SEQUENCES =
+  String.raw`${ESC}\[[0-?]*[ -/]*[@-~]|${ESC}\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\)`;
+
+/** A regex character-class range built from code points, without a lint suppression. */
+function charRange(from: number, to: number): string {
+  return `${String.fromCharCode(from)}-${String.fromCharCode(to)}`;
+}
+
+/** The other control and invisible characters; tab to carriage return is white space and is folded instead. */
+const INVISIBLE_CHARACTERS =
+  `[${charRange(0x00, 0x08)}${charRange(0x0e, 0x1f)}${charRange(0x7f, 0x9f)}` +
+  `${charRange(0x00ad, 0x00ad)}${charRange(0x061c, 0x061c)}` +
+  `${charRange(0x200b, 0x200f)}${charRange(0x2028, 0x202e)}` +
+  `${charRange(0x2060, 0x2064)}${charRange(0x2066, 0x2069)}` +
+  `${charRange(0xfeff, 0xfeff)}]`;
+
+/** What a doctor line never shows: terminal sequences, invisible characters and repeated white space. */
+const UNSEEN = new RegExp(String.raw`${TERMINAL_SEQUENCES}|${INVISIBLE_CHARACTERS}|(?<=\s)\s`, 'g');
+
+/** The same, and each run of carriage returns, form feeds or vertical tabs that alone parts two characters. */
+const UNSEEN_OR_LONE_BREAK = new RegExp(String.raw`(?<!\s)[\r\f\v]+(?!\s)|${UNSEEN.source}`, 'g');
+
 /**
- * Secret shapes a probe output must never carry into a doctor line. Order
- * matters: the vendor-prefixed and header shapes are named explicitly, then
- * the generic token-like shape catches everything else of standing length.
- * The generic shape does not eat the expected-vs-actual `sha256 <hex>` pair
- * the runner-binary check reports, so it refuses a match directly behind
- * either label.
+ * The shared key-block rule burns the whole detail: once an embedded private
+ * key header appears, no surrounding words may reach a doctor line.
  */
-const SECRET_SHAPES: readonly (readonly [RegExp, string])[] = [
-  [/\bsk-[A-Za-z0-9_-]{8,}\b/g, REDACTED],
-  [/gh[pousr]_[A-Za-z0-9_]{8,}\b/g, REDACTED],
-  [/\bBearer\s+\S+/gi, REDACTED],
-  [/(?<!sha256 )(?<!expected )\b[A-Za-z0-9_-]{24,}\b/g, REDACTED],
+const PRIVATE_KEY_RULE = LANE_DIFF_SECRET_PATTERNS.find(
+  (entry) => entry.name === 'private-key-block',
+);
+
+/** Global copies of the other shared rules, then the doctor's own vendor-prefixed and header shapes. */
+const NAMED_SHAPES: readonly RegExp[] = [
+  ...LANE_DIFF_SECRET_PATTERNS
+    .filter((entry) => entry !== PRIVATE_KEY_RULE)
+    .map(({ regex }) => new RegExp(regex.source, `${regex.flags.replace('g', '')}g`)),
+  /\bsk-[A-Za-z0-9_-]{8,}\b/g,
+  /gh[pousr]_[A-Za-z0-9_]{8,}\b/g,
+  /\bBearer\s+\S+/gi,
 ];
 
-/** Replace every secret-shaped substring with `[redacted]`. */
-export function redactSecretShapes(text: string): string {
-  let redacted = text;
-  for (const [pattern, replacement] of SECRET_SHAPES) {
-    redacted = redacted.replace(new RegExp(pattern.source, pattern.flags), replacement);
+/** Stand for one hidden and for one dropped character until the text is shown. */
+const HIDDEN = '\ue000';
+const DROPPED = '\u0000';
+
+/**
+ * The generic token-like shape catches everything else of standing length.
+ * It does not eat the expected-vs-actual `sha256 <hex>` pair the runner-binary
+ * check reports, so it refuses a match directly behind either label, when the
+ * label is a whole word and no part of it is hidden.
+ */
+const GENERIC_SHAPE = /(?<!(?<![A-Za-z0-9_\ue000-])(?:sha256|expected) )\b[A-Za-z0-9_-]{24,}\b/g;
+
+/** The model ids that the generic shape would hide: the dated ids of the models the Claude Code tool lists. */
+const LONG_MODEL_IDS: ReadonlySet<string> = new Set([
+  'claude-haiku-4-5-20251001',
+  'claude-opus-4-5-20251101',
+  'claude-sonnet-4-5-20250929',
+]);
+
+/** A word with something hidden in it, whole: no rest of it is shown. */
+const WORD_WITH_HIDDEN = /(?<![A-Za-z0-9_\ue000-])[A-Za-z0-9_-]*\ue000[A-Za-z0-9_\ue000-]*/g;
+
+/** `text`, at its own length, with every match of `shapes` hidden; each shape reads the text as it came. */
+function hideMatches(text: string, shapes: readonly RegExp[]): string {
+  const characters = text.split('');
+  for (const match of shapes.flatMap((shape) => [...text.matchAll(shape)])) {
+    if (!LONG_MODEL_IDS.has(match[0])) {
+      characters.fill(HIDDEN, match.index, match.index + match[0].length);
+    }
   }
-  return redacted;
+  return characters.join('');
+}
+
+/** `text`, at its own length, with every secret shape hidden; the generic shape sees what the named ones hid. */
+function hideShapes(text: string): string {
+  return PRIVATE_KEY_RULE?.regex.test(text)
+    ? HIDDEN.repeat(text.length)
+    : hideMatches(hideMatches(text, NAMED_SHAPES), [GENERIC_SHAPE]);
+}
+
+/** The same for `text` read without the matches of `leftOut`, each put back as blanks or, inside a shape, hidden. */
+function hideShapesWithout(text: string, leftOut: RegExp): string {
+  const hidden = hideShapes(text.replace(leftOut, '').replace(/\s/g, ' '));
+  const pieces: string[] = [];
+  let from = 0;
+  let removed = 0;
+  for (const match of text.matchAll(leftOut)) {
+    const to = match.index - removed;
+    const inside = hidden[to - 1] === HIDDEN && hidden[to] === HIDDEN;
+    pieces.push(hidden.slice(from, to), (inside ? HIDDEN : ' ').repeat(match[0].length));
+    from = to;
+    removed += match[0].length;
+  }
+  return pieces.join('') + hidden.slice(from);
 }
 
 /**
- * Bound a probe-produced detail before it reaches a doctor line: one line
- * (newlines and tabs folded to single spaces), every secret-shaped string
- * replaced by `[redacted]`, and at most 200 characters.
+ * Replace every secret-shaped substring, and the word around it, with `[redacted]`. The text is read as it came,
+ * with what is never shown as a separator, without it, and without lone breaks too; what any reading finds is hidden.
+ */
+export function redactSecretShapes(text: string): string {
+  const bare = text.replace(UNSEEN, (unseen) => DROPPED.repeat(unseen.length));
+  const readings = [
+    hideShapes(text),
+    hideShapes(bare),
+    hideShapesWithout(text, UNSEEN),
+    hideShapesWithout(text, UNSEEN_OR_LONE_BREAK),
+  ];
+  return bare
+    .split('')
+    .map((character, index) => (readings.some((reading) => reading[index] === HIDDEN) ? HIDDEN : character))
+    .filter((character) => character !== DROPPED)
+    .join('')
+    .replace(WORD_WITH_HIDDEN, REDACTED);
+}
+
+/**
+ * Bound a probe-produced detail before it reaches a doctor line: fold it to
+ * one line, replace every secret-shaped string by `[redacted]`, drop terminal
+ * sequences and invisible characters, and keep at most 200 characters. Every
+ * pass takes time in line with the length, so the text is not cut before the end.
  */
 export function boundDoctorDetail(detail: string): string {
-  let bounded = detail.replace(/\s*\r?\n\s*/g, ' ').replace(/[\t ]+/g, ' ').trim();
-  bounded = redactSecretShapes(bounded);
-  return bounded.length > MAX_DETAIL_CHARS
-    ? bounded.slice(0, MAX_DETAIL_CHARS)
-    : bounded;
+  const folded = detail.replace(/\s+/g, (gap) => (gap.includes('\n') ? ' ' : gap.replace(/[\t ]+/g, ' ')));
+  return redactSecretShapes(folded).replace(/\s+/g, ' ').trim().slice(0, MAX_DETAIL_CHARS);
 }
 
 /** Format a stat mode as the conventional octal literal, e.g. `0644`. */
