@@ -15,7 +15,7 @@ import {
   type TailRow,
 } from "../console/console-view";
 import {
-  MAX_TAIL_LINES,
+  MAX_TAIL_EVENTS,
   SILENT_AFTER_MS,
   deriveTailPaneState,
   tailAgeText,
@@ -244,14 +244,29 @@ describe("tail pane lines", () => {
     ]);
   });
 
-  it("shows at most the last two hundred lines", () => {
+  it("shows at most the last two hundred events", () => {
     const rows = Array.from({ length: 250 }, (_unused, index) =>
       eventFrame({ seq: index, text: `line ${index}` }),
     );
     const lines = tailPaneLines(rows);
-    expect(lines).toHaveLength(MAX_TAIL_LINES);
+    expect(lines).toHaveLength(MAX_TAIL_EVENTS);
     expect(lines[0]).toBe("line 50");
-    expect(lines[MAX_TAIL_LINES - 1]).toBe("line 249");
+    expect(lines[MAX_TAIL_EVENTS - 1]).toBe("line 249");
+  });
+
+  it("keeps every line of a multi-line event and the earlier events", () => {
+    const text = Array.from({ length: 201 }, (_unused, index) =>
+      `multi ${index}`,
+    ).join("\n");
+    const rows = [
+      eventFrame({ seq: 1, text: "earlier" }),
+      eventFrame({ seq: 2, text }),
+    ];
+    const lines = tailPaneLines(rows);
+    expect(lines[0]).toBe("earlier");
+    expect(lines).toHaveLength(202);
+    expect(lines[1]).toBe("multi 0");
+    expect(lines[lines.length - 1]).toBe("multi 200");
   });
 
   it("never shows a withheld text", () => {

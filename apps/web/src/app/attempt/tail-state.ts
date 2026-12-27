@@ -22,8 +22,8 @@ export type TailPanePhase =
 /** An event older than this reads as silence rather than as running. */
 export const SILENT_AFTER_MS = 120_000;
 
-/** The most lines the pane shows; the older ones are dropped. */
-export const MAX_TAIL_LINES = 200;
+/** The most tail events the pane shows; the older ones are dropped. */
+export const MAX_TAIL_EVENTS = 200;
 
 /** What the pane says when the record holds no state of the runner. */
 export const UNKNOWN_RUNNER_STATE = "unknown";
@@ -202,19 +202,10 @@ function rowLines(row: TailRow): readonly string[] {
 }
 
 /**
- * The lines the pane shows: the newest ones, at most `MAX_TAIL_LINES` of them.
+ * The lines the pane shows: every line of the newest `MAX_TAIL_EVENTS` rows.
  */
 export function tailPaneLines(rows: readonly TailRow[]): readonly string[] {
-  const lines: string[] = [];
-  for (const row of rows) {
-    for (const line of rowLines(row)) {
-      lines.push(line);
-      if (lines.length > MAX_TAIL_LINES) {
-        lines.shift();
-      }
-    }
-  }
-  return lines;
+  return rows.slice(-MAX_TAIL_EVENTS).flatMap((row) => rowLines(row));
 }
 
 /** The clock as an ISO time, or null when it cannot be one. */
