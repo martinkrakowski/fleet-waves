@@ -122,6 +122,71 @@ describe('boundDoctorDetail', () => {
       '/repo/bin/ocm-run writable',
     );
   });
+
+  it('redacts every shared pattern shape from a detail', () => {
+    const cases: readonly (readonly [string, string])[] = [
+      [['AK', 'IA', 'Q'.repeat(16)].join(''), '[redacted]'],
+      [['gh', 'p_', 'a'.repeat(24)].join(''), '[redacted]'],
+      [['github', '_pat_', 'b'.repeat(24)].join(''), '[redacted]'],
+      [
+        ['note ', '-----BEGIN ', 'RSA ', 'PRIVATE KEY-----', ' tail'].join(''),
+        '[redacted]',
+      ],
+      [['ya29', '.', 'c'.repeat(24)].join(''), '[redacted]'],
+      [['AI', 'za', 'd'.repeat(34)].join(''), '[redacted]'],
+      [['sk', '-', 'e'.repeat(24)].join(''), '[redacted]'],
+      [['sk', '-or-v1-', 'f'.repeat(24)].join(''), '[redacted]'],
+      [['xox', 'b-', '1'.repeat(16)].join(''), '[redacted]'],
+      [
+        ['ey', 'J', 'A'.repeat(24), '.', 'B'.repeat(12), '.', 'C'.repeat(12)].join(''),
+        '[redacted]',
+      ],
+      [['ssh', '-rsa AAAA', 'Q'.repeat(28)].join(''), '[redacted]'],
+      [['OPENCODE_SERVER_', 'PASSWORD=somevalue123'].join(''), '[redacted]'],
+      [['antigravity', '-oauth-token'].join(''), '[redacted]'],
+      [['/home/', 'alice', '/.ssh'].join(''), '[redacted]'],
+      [['pass', 'word', '="', 'abcdefgh', '"'].join(''), '[redacted]'],
+      [['to', 'ken', '="', 'A'.repeat(20), '"'].join(''), '[redacted]'],
+      [
+        ['https', '://', 'user:passphrase123', '@example.invalid/path'].join(''),
+        '[redacted]example.invalid/path',
+      ],
+    ];
+    for (const [detail, expected] of cases) {
+      expect(boundDoctorDetail(detail)).toBe(expected);
+    }
+  });
+
+  it('redacts a shape split by terminal control characters', () => {
+    const splitToken = [
+      'github',
+      '\u001b[31m',
+      '_pat_',
+      '\u202e',
+      'b'.repeat(12),
+      '\u001b]0;x\u0007',
+      '\u200b',
+      'b'.repeat(12),
+    ].join('');
+    expect(boundDoctorDetail(`key ${splitToken} done`)).toBe('key [redacted] done');
+  });
+
+  it('keeps a long model id', () => {
+    const modelId = ['meta', '-llama', '-3', '-70b', '-instruct'].join('');
+    const secret = ['AK', 'IA', 'Q'.repeat(16)].join('');
+    expect(modelId.length).toBeGreaterThanOrEqual(24);
+    expect(boundDoctorDetail(`model ${modelId} ok`)).toBe(`model ${modelId} ok`);
+    expect(boundDoctorDetail(`model ${modelId} detail ${secret}`)).toBe(
+      `model ${modelId} detail [redacted]`,
+    );
+  });
+
+  it('still redacts a long identifier that is not model-like', () => {
+    const uuid = ['550e8400', '-e29b', '-41d4', '-a716', '-446655440000'].join('');
+    const hex = 'a'.repeat(64);
+    expect(boundDoctorDetail(`id ${uuid} end`)).toBe('id [redacted] end');
+    expect(boundDoctorDetail(`hex ${hex} end`)).toBe('hex [redacted] end');
+  });
 });
 
 describe('runDoctor bounding', () => {

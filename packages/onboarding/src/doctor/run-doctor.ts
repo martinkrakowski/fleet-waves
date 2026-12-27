@@ -16,6 +16,7 @@ import type {
   SeatModel,
 } from '@fleet/installation';
 import { assessConfigHealth, configHealthMessages, isNotificationsExplicitlyDisabled, isSafeSshHost, resolveNotificationsEnabled, resolveRunnerAvailability, resolveRunnerRank } from '@fleet/installation';
+import { LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 import type { ToolId } from '@fleet/tooling';
 
 import { renderAutoMergeStatus, summariseAutoMerge } from '../policy/auto-merge.js';
@@ -98,37 +99,115 @@ const MAX_DETAIL_CHARS = 200;
 
 const REDACTED = '[redacted]';
 
+const ESC = String.fromCharCode(0x1b);
+const BEL = String.fromCharCode(0x07);
+
 /**
- * Secret shapes a probe output must never carry into a doctor line. Order
- * matters: the vendor-prefixed and header shapes are named explicitly, then
- * the generic token-like shape catches everything else of standing length.
- * The generic shape does not eat the expected-vs-actual `sha256 <hex>` pair
- * the runner-binary check reports, so it refuses a match directly behind
- * either label.
+ * ANSI CSI and OSC sequences that can split a secret-shaped word. Built from
+ * escaped source so the control characters are stripped without a lint
+ * suppression.
  */
-const SECRET_SHAPES: readonly (readonly [RegExp, string])[] = [
+const TERMINAL_SEQUENCES = new RegExp(
+  String.raw`${ESC}\[[0-?]*[ -/]*[@-~]|${ESC}\][^${BEL}${ESC}]*(${BEL}|${ESC}\\)`,
+  'g',
+);
+
+/** A regex character-class range built from code points, without a lint suppression. */
+function charRange(from: number, to: number): string {
+  return `${String.fromCharCode(from)}-${String.fromCharCode(to)}`;
+}
+
+/** Remaining control and invisible formatting characters. */
+const CONTROL_CHARACTERS = new RegExp(
+  `[${charRange(0x00, 0x1f)}${charRange(0x7f, 0x9f)}` +
+    `${charRange(0x200b, 0x200f)}${charRange(0x202a, 0x202e)}${charRange(0x2066, 0x2069)}]`,
+  'g',
+);
+
+/**
+ * The shared key-block rule burns the whole detail: once an embedded private
+ * key header appears, no surrounding words may reach a doctor line.
+ */
+const PRIVATE_KEY_RULE = LANE_DIFF_SECRET_PATTERNS.find(
+  (entry) => entry.name === 'private-key-block',
+);
+
+/** Global copies of the other shared rules; the shared expressions stay untouched. */
+const SHARED_REDACTION_RULES: readonly RegExp[] = LANE_DIFF_SECRET_PATTERNS
+  .filter((entry) => entry.name !== 'private-key-block')
+  .map((entry) => new RegExp(
+    entry.regex.source,
+    entry.regex.flags.includes('g') ? entry.regex.flags : `${entry.regex.flags}g`,
+  ));
+
+/**
+ * Local vendor-prefixed and header shapes, applied after the shared list.
+ */
+const VENDOR_SECRET_SHAPES: readonly (readonly [RegExp, string])[] = [
   [/\bsk-[A-Za-z0-9_-]{8,}\b/g, REDACTED],
   [/gh[pousr]_[A-Za-z0-9_]{8,}\b/g, REDACTED],
   [/\bBearer\s+\S+/gi, REDACTED],
-  [/(?<!sha256 )(?<!expected )\b[A-Za-z0-9_-]{24,}\b/g, REDACTED],
 ];
+
+/**
+ * The generic token-like shape catches everything else of standing length.
+ * It does not eat the expected-vs-actual `sha256 <hex>` pair the runner-binary
+ * check reports, so it refuses a match directly behind either label.
+ */
+const GENERIC_SECRET_SHAPE = /(?<!sha256 )(?<!expected )\b[A-Za-z0-9_-]{24,}\b/g;
+
+/**
+ * True for a model-id-like word: at least three dash-separated parts, each
+ * 1 to 12 lowercase alphanumeric characters, with a letter from g to z in at
+ * least one part. Lowercase UUIDs and hex runs have no such letter and stay
+ * redacted.
+ */
+function isModelIdLike(word: string): boolean {
+  const parts = word.split('-');
+  if (parts.length < 3) {
+    return false;
+  }
+  let hasLateLetter = false;
+  for (const part of parts) {
+    if (!/^[a-z0-9]{1,12}$/.test(part)) {
+      return false;
+    }
+    if (/[g-z]/.test(part)) {
+      hasLateLetter = true;
+    }
+  }
+  return hasLateLetter;
+}
 
 /** Replace every secret-shaped substring with `[redacted]`. */
 export function redactSecretShapes(text: string): string {
+  if (PRIVATE_KEY_RULE?.regex.test(text)) {
+    return REDACTED;
+  }
   let redacted = text;
-  for (const [pattern, replacement] of SECRET_SHAPES) {
+  for (const pattern of SHARED_REDACTION_RULES) {
+    redacted = redacted.replace(pattern, REDACTED);
+  }
+  for (const [pattern, replacement] of VENDOR_SECRET_SHAPES) {
     redacted = redacted.replace(new RegExp(pattern.source, pattern.flags), replacement);
   }
-  return redacted;
+  return redacted.replace(GENERIC_SECRET_SHAPE, (match) =>
+    isModelIdLike(match) ? match : REDACTED,
+  );
 }
 
 /**
- * Bound a probe-produced detail before it reaches a doctor line: one line
- * (newlines and tabs folded to single spaces), every secret-shaped string
- * replaced by `[redacted]`, and at most 200 characters.
+ * Bound a probe-produced detail before it reaches a doctor line: strip terminal
+ * sequences and invisible characters, fold to one line, replace every
+ * secret-shaped string by `[redacted]`, and keep at most 200 characters.
  */
 export function boundDoctorDetail(detail: string): string {
-  let bounded = detail.replace(/\s*\r?\n\s*/g, ' ').replace(/[\t ]+/g, ' ').trim();
+  let bounded = detail
+    .replace(TERMINAL_SEQUENCES, '')
+    .replace(/\s*\r?\n\s*/g, ' ')
+    .replace(/[\t ]+/g, ' ')
+    .trim()
+    .replace(CONTROL_CHARACTERS, '');
   bounded = redactSecretShapes(bounded);
   return bounded.length > MAX_DETAIL_CHARS
     ? bounded.slice(0, MAX_DETAIL_CHARS)
