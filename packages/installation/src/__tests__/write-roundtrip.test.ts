@@ -248,6 +248,7 @@ const fullV2File = {
       waitAttentionHours: 24,
       gateSequence: true,
       detachedReviews: true,
+      reviewQueueCap: true,
       orchestratorTick: {
         mode: 'shadow',
         actEnabled: false,

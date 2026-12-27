@@ -10,7 +10,8 @@
  *
  * The owned ticket is the counter the CAS read: the store's saved record
  * carries `ticket + 1`, so a commit that crashes after the CAS leaves the
- * next commit on the following ticket and never rewinds. A taken ticket is
+ * next commit on the following ticket and never rewinds. A caller that has to
+ * check the seat first passes `beforeTicket`; it runs before the CAS. A taken ticket is
  * consumed even when the selection is exhausted. Every failure path — a
  * malformed request, an absent catalogue, an unreadable store, a corrupt
  * ticket store, a persistent CAS conflict — is a typed result, never a
@@ -31,6 +32,7 @@ import {
 import { SeatPlan, type SeatPlanSeat } from '../../domain/value-objects/SeatPlan.vo.js';
 import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import type {
+  BeforeSeatTicket,
   CommitSeatRefusalCode,
   CommitSeatSelectionPort,
   CommitSeatSelectionRequest,
@@ -179,7 +181,10 @@ function availableCountOf(input: {
 export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
   constructor(private readonly deps?: CommitSeatSelectionDependencies) {}
 
-  async commitSeatSelection(request: CommitSeatSelectionRequest): Promise<CommitSeatSelectionResult> {
+  async commitSeatSelection(
+    request: CommitSeatSelectionRequest,
+    beforeTicket?: BeforeSeatTicket,
+  ): Promise<CommitSeatSelectionResult> {
     // The request is validated, never thrown on; a non-plain object is a refusal.
     if (!isPlainRecordObject(request)) {
       return refused('invalid-request', 'request must be a plain object');
@@ -342,6 +347,111 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
       }
     }
 
+    // The answer for a ticket: pure over the facts gathered above, so asking before the ticket is taken and after it
+    // agree.
+    const selectWith = (ticket: number): CommitSeatSelectionResult => {
+      const seats = facts.plan.getSeats(gatherRole);
+      if (seats.length === 0) {
+        return {
+          outcome: 'exhausted',
+          role,
+          ticket,
+          availableCount: 0,
+          reason: 'Seat plan has no ' + gatherRole + ' seats',
+        };
+      }
+      const rotateForRole = policy.rotate.includes(ticketRole);
+      const rotationStart = rotateForRole ? ticket : undefined;
+      const reviewKind = gatherRole === 'review';
+      const sameFamily = deps.sameModelFamily;
+      if (reviewKind && sameFamily === undefined) {
+        return {
+          outcome: 'exhausted',
+          role,
+          ticket,
+          availableCount: 0,
+          reason: 'same-model-family-required',
+        };
+      }
+      const availableCount = availableCountOf({ seats, facts, reviewKind, sameFamily });
+      if (availableCount === 0) {
+        return {
+          outcome: 'exhausted',
+          role,
+          ticket,
+          availableCount: 0,
+          reason:
+            !reviewKind && seats.every((seat) => facts.ineligibleSeatIds.includes(seat.id))
+              ? FREE_SEATS_NOT_ALLOWED_REASON
+              : 'no available ' + gatherRole + ' seat',
+        };
+      }
+      // The journal's seat state, as the preview reads it: a spent (RM2) or
+      // unavailable (PF7) review seat is skipped while another remains, and a
+      // seat that answered `seat-none` (RSF1) is never selected again.
+      const spentSeatIndexes = gathered.exhaustedSeatIndexes;
+      const unavailableSeatIndexes = gathered.unavailableSeatIndexes;
+      const seatNoneSeatIndexes = gathered.seatNoneSeatIndexes;
+      const selectReview = (excluded: ReadonlySet<number>) =>
+        gatherKind === 'pre-merge'
+          ? selectPreMergeSeat({
+              seats,
+              attempts: projectAttempts,
+              sameFamily: sameFamily!,
+              unhealthySeatIds: facts.unhealthySeatIds,
+              unavailable: facts.unavailable,
+              excludedSeatIndexes: excluded,
+              ...(rotationStart !== undefined ? { rotationStart } : {}),
+            })
+          : selectReviewSeat({
+              plan: facts.plan,
+              round: request.round ?? 0,
+              implementerModels: facts.implementerModels,
+              sameFamily: sameFamily!,
+              unhealthySeatIds: facts.unhealthySeatIds,
+              unavailable: facts.unavailable,
+              excludedSeatIndexes: excluded,
+              ...(rotationStart !== undefined ? { rotationStart } : {}),
+            });
+      let selected;
+      if (gatherRole === 'review') {
+        selected = selectReview(new Set([...spentSeatIndexes, ...unavailableSeatIndexes]));
+        if (!selected.ok && unavailableSeatIndexes.size > 0) {
+          selected = selectReview(new Set([...spentSeatIndexes, ...seatNoneSeatIndexes]));
+        }
+      } else {
+        selected = selectSeat({
+          plan: facts.plan,
+          role: gatherRole as 'first-pass' | 'fix',
+          // The gathered lane history advances the cursor past the seat this
+          // role used last, rotation on or off; an empty history would
+          // re-select the first seat every commit.
+          history: facts.history,
+          unhealthySeatIds: facts.unhealthySeatIds,
+          ineligibleSeatIds: facts.ineligibleSeatIds,
+          unavailable: facts.unavailable,
+          ...(rotationStart !== undefined ? { rotationStart } : {}),
+        });
+      }
+      if (!selected.ok) {
+        return {
+          outcome: 'exhausted',
+          role,
+          ticket,
+          availableCount: 0,
+          reason: selected.reason,
+        };
+      }
+      return {
+        outcome: 'selected',
+        role,
+        seatIndex: selected.seatIndex,
+        seat: selected.seat,
+        ticket,
+        availableCount,
+      };
+    };
+
     // One CAS per commit: the owned ticket is the counter the CAS read, and
     // the saved record carries ticket + 1 with the next revision. A conflict
     // re-reads and retries; past the bounded retries the commit refuses.
@@ -354,6 +464,18 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
         return raiseCorruption('seat ticket store is unreadable');
       }
       const ticket = current?.ticket ?? 0;
+      if (beforeTicket !== undefined) {
+        const chosen = selectWith(ticket);
+        let accepted = true;
+        try {
+          accepted = chosen.outcome !== 'selected' || (await beforeTicket(chosen));
+        } catch {
+          accepted = false;
+        }
+        if (!accepted) {
+          return refused('seat-declined', 'the chosen seat was turned down before its ticket was taken');
+        }
+      }
       const nextRevision = (current?.revision ?? 0) + 1;
       let outcome: 'saved' | 'conflict' | null = null;
       try {
@@ -376,108 +498,7 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
     if (ownedTicket === undefined) {
       return refused('ticket-conflict', 'seat ticket compare-and-swap kept conflicting past the retry bound');
     }
-    const ticket = ownedTicket;
-
-    const seats = facts.plan.getSeats(gatherRole);
-    if (seats.length === 0) {
-      return {
-        outcome: 'exhausted',
-        role,
-        ticket,
-        availableCount: 0,
-        reason: 'Seat plan has no ' + gatherRole + ' seats',
-      };
-    }
-    const rotateForRole = policy.rotate.includes(ticketRole);
-    const rotationStart = rotateForRole ? ticket : undefined;
-    const reviewKind = gatherRole === 'review';
-    const sameFamily = deps.sameModelFamily;
-    if (reviewKind && sameFamily === undefined) {
-      return {
-        outcome: 'exhausted',
-        role,
-        ticket,
-        availableCount: 0,
-        reason: 'same-model-family-required',
-      };
-    }
-    const availableCount = availableCountOf({ seats, facts, reviewKind, sameFamily });
-    if (availableCount === 0) {
-      return {
-        outcome: 'exhausted',
-        role,
-        ticket,
-        availableCount: 0,
-        reason:
-          !reviewKind && seats.every((seat) => facts.ineligibleSeatIds.includes(seat.id))
-            ? FREE_SEATS_NOT_ALLOWED_REASON
-            : 'no available ' + gatherRole + ' seat',
-      };
-    }
-    // The journal's seat state, as the preview reads it: a spent (RM2) or
-    // unavailable (PF7) review seat is skipped while another remains, and a
-    // seat that answered `seat-none` (RSF1) is never selected again.
-    const spentSeatIndexes = gathered.exhaustedSeatIndexes;
-    const unavailableSeatIndexes = gathered.unavailableSeatIndexes;
-    const seatNoneSeatIndexes = gathered.seatNoneSeatIndexes;
-    const selectReview = (excluded: ReadonlySet<number>) =>
-      gatherKind === 'pre-merge'
-        ? selectPreMergeSeat({
-            seats,
-            attempts: projectAttempts,
-            sameFamily: sameFamily!,
-            unhealthySeatIds: facts.unhealthySeatIds,
-            unavailable: facts.unavailable,
-            excludedSeatIndexes: excluded,
-            ...(rotationStart !== undefined ? { rotationStart } : {}),
-          })
-        : selectReviewSeat({
-            plan: facts.plan,
-            round: request.round ?? 0,
-            implementerModels: facts.implementerModels,
-            sameFamily: sameFamily!,
-            unhealthySeatIds: facts.unhealthySeatIds,
-            unavailable: facts.unavailable,
-            excludedSeatIndexes: excluded,
-            ...(rotationStart !== undefined ? { rotationStart } : {}),
-          });
-    let selected;
-    if (gatherRole === 'review') {
-      selected = selectReview(new Set([...spentSeatIndexes, ...unavailableSeatIndexes]));
-      if (!selected.ok && unavailableSeatIndexes.size > 0) {
-        selected = selectReview(new Set([...spentSeatIndexes, ...seatNoneSeatIndexes]));
-      }
-    } else {
-      selected = selectSeat({
-        plan: facts.plan,
-        role: gatherRole as 'first-pass' | 'fix',
-        // The gathered lane history advances the cursor past the seat this
-        // role used last, rotation on or off; an empty history would
-        // re-select the first seat every commit.
-        history: facts.history,
-        unhealthySeatIds: facts.unhealthySeatIds,
-        ineligibleSeatIds: facts.ineligibleSeatIds,
-        unavailable: facts.unavailable,
-        ...(rotationStart !== undefined ? { rotationStart } : {}),
-      });
-    }
-    if (!selected.ok) {
-      return {
-        outcome: 'exhausted',
-        role,
-        ticket,
-        availableCount: 0,
-        reason: selected.reason,
-      };
-    }
-    return {
-      outcome: 'selected',
-      role,
-      seatIndex: selected.seatIndex,
-      seat: selected.seat,
-      ticket,
-      availableCount,
-    };
+    return selectWith(ownedTicket);
   }
 }
 
