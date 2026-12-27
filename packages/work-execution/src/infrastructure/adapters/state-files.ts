@@ -7,6 +7,8 @@ import { join, resolve } from 'node:path';
 import { types } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 
+import { checkJsonDuplicateKeys } from '@fleet/evidence-and-acceptance';
+
 import { stateDatabaseOver, type StateStatements } from '../state-database/state-database.js';
 import { installSqliteWarningFilter, loadNodeSqlite } from '../state-database/node-sqlite.js';
 import { StateDatabaseRefusedError, stateDatabaseReasonOf } from '../state-database/open-state-connection.js';
@@ -26,6 +28,7 @@ import {
   describeVersionedRecordListStore,
   readBoundedStoreBytes,
   restoreRecordListStore,
+  type BoundedStoreReadResult,
   StateFileUnknownVersionError,
   StateFileUnreadableReadOnlyError,
   UNKNOWN_SCHEMA_VERSION_REASON,
@@ -432,6 +435,86 @@ export async function readAttemptStoreMarker(stateDir: string): Promise<string |
   } catch {
     return undefined;
   }
+}
+
+/** What `attempts.json` holds with respect to a moved attempt store. */
+export type AttemptStoreMarkerInspection =
+  | { readonly kind: 'marker'; readonly generation: string }
+  | { readonly kind: 'none' }
+  | { readonly kind: 'unreadable' };
+
+const ATTEMPT_STORE_NONE: AttemptStoreMarkerInspection = { kind: 'none' };
+const ATTEMPT_STORE_UNREADABLE: AttemptStoreMarkerInspection = { kind: 'unreadable' };
+
+/** The parsed value, or `undefined` when the text is not JSON. */
+function parseJsonText(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The bytes as text, or `undefined` for invalid UTF-8. A byte order mark stays in, where the parse refuses it. */
+function decodeUtf8(bytes: Buffer): string | undefined {
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
+
+/** True for an entry whose own `schemaVersion` is `database`; no other key and no other value claims it. */
+function claimsDatabase(entry: unknown): boolean {
+  return (
+    typeof entry === 'object' &&
+    entry !== null &&
+    Object.hasOwn(entry, 'schemaVersion') &&
+    (entry as Record<string, unknown>)['schemaVersion'] === 'database'
+  );
+}
+
+/**
+ * The one rule for a file within the marker byte limit:
+ *
+ * | the bytes hold                                              | answer       |
+ * | ----------------------------------------------------------- | ------------ |
+ * | no JSON list                                                | `unreadable` |
+ * | a list in which no entry claims `database`                  | `none`       |
+ * | the exact marker, alone in its list, with no key repeated   | `marker`     |
+ * | any other list in which an entry claims `database`          | `unreadable` |
+ *
+ * `none` cannot hide a moved store: `readStoreMarker`, which every reader of the store asks, takes only an
+ * entry that claims `database`. The value of a repeated key is the last one, for that reader as for this one.
+ */
+function inspectAttemptStoreBytes(bytes: Buffer): AttemptStoreMarkerInspection {
+  const text = decodeUtf8(bytes);
+  if (text === undefined) return ATTEMPT_STORE_UNREADABLE;
+  const list = parseJsonText(text);
+  if (!Array.isArray(list)) return ATTEMPT_STORE_UNREADABLE;
+  if (!list.some(claimsDatabase)) return ATTEMPT_STORE_NONE;
+  if (!checkJsonDuplicateKeys(text, STORE_MARKER_MAX_BYTES).ok) return ATTEMPT_STORE_UNREADABLE;
+  const marker = readStoreMarker(bytes, 'attempts');
+  return marker.kind === 'marker' ? marker : ATTEMPT_STORE_UNREADABLE;
+}
+
+/**
+ * Tells an exact marker apart from an ordinary record list and from a file that
+ * can be neither. A missing file or a regular file above the marker byte limit
+ * is a record list (`none`); a link, a non-regular file or a read failure is
+ * `unreadable` and never read as "no marker". It never throws.
+ */
+export async function inspectAttemptStoreMarker(stateDir: string): Promise<AttemptStoreMarkerInspection> {
+  let read: BoundedStoreReadResult;
+  try {
+    read = await readBoundedStoreBytes(join(stateDir, 'attempts.json'), STORE_MARKER_MAX_BYTES);
+  } catch {
+    return ATTEMPT_STORE_UNREADABLE;
+  }
+  if (read.status === 'missing') return ATTEMPT_STORE_NONE;
+  if (read.status === 'not-regular-file') return ATTEMPT_STORE_UNREADABLE;
+  if (read.status === 'too-large') return ATTEMPT_STORE_NONE;
+  return inspectAttemptStoreBytes(read.bytes);
 }
 
 const MOVED_CHECK_BUSY_TIMEOUT_MS = 5_000;
