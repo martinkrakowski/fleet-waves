@@ -56,11 +56,12 @@ const OWNER = 'fleet-org';
 const REPO_A = 'alpha';
 
 /**
- * The base instant every clock read in a test answers. It is re-taken from the
- * wall clock before each test: the forge read adapter measures its remaining
- * budget against the real clock (`deadlineMs - Date.now()`), so a base fixed at
- * file load would let real time elapsed over earlier tests exhaust a later
- * test's 5 s tick budget before it ran.
+ * The base instant every clock read in a test answers, re-taken from the wall
+ * clock before each test. The forge read adapter and the merge queue measure
+ * what is left of a budget with `Date.now()`, so that answers the injected
+ * clock too: a 5 s tick budget is then never used up by a slow host. For the
+ * same reason no `setTimeout` fires in this file: the tick gives the release of
+ * a lease two real seconds, which a slow disk could otherwise use up.
  */
 let T0 = new Date().toISOString();
 
@@ -88,6 +89,8 @@ afterAll(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
   vi.unstubAllEnvs();
 });
 
@@ -96,6 +99,8 @@ afterEach(() => {
 beforeEach(() => {
   T0 = new Date().toISOString();
   clockOffsetMs = 0;
+  vi.spyOn(Date, 'now').mockImplementation(() => Date.parse(T0) + clockOffsetMs);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   vi.stubEnv('FLEET_AUDIBLE_ALERT', '');
 });
 

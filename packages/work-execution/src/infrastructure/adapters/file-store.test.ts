@@ -1709,7 +1709,23 @@ describe('readBoundedStoreBytes and readOrQuarantineVersionedRecordList', () => 
       : { status: 'invalid' };
   };
   const sha12 = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex').slice(0, 12);
-  const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+  /** Holds the store lock, surely entered, until `until`; `wanted` settles once another caller has asked for it. */
+  const holdStoreLock = async (until: Promise<void>): Promise<{ done: Promise<void>; wanted: Promise<void> }> => {
+    const lockPath = `${filePath}.lock`;
+    const entered = createLatch();
+    const done = withFileLock(lockPath, () => {
+      entered.resolve();
+      return until;
+    });
+    await entered.promise;
+    const wanted = createLatch();
+    const open = fs.open.bind(fs);
+    vi.spyOn(fs, 'open').mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+      if (args[0] === lockPath && args[1] === 'wx') wanted.resolve();
+      return open(...args);
+    });
+    return { done, wanted: wanted.promise };
+  };
 
   beforeEach(async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-bounded-store-'));
@@ -1775,13 +1791,12 @@ describe('readBoundedStoreBytes and readOrQuarantineVersionedRecordList', () => 
   it('re-reads under the store lock and skips quarantine when a concurrent writer repairs the file before lock acquisition', async () => {
     await fs.writeFile(filePath, '{ not json');
     const release = createLatch();
-    const held = withFileLock(`${filePath}.lock`, () => release.promise);
-    await sleep(50);
+    const held = await holdStoreLock(release.promise);
     const reading = readOrQuarantineVersionedRecordList({ filePath, parseRecord, lockTimeoutMs: 5_000 });
-    await sleep(100);
+    await held.wanted;
     await fs.writeFile(filePath, JSON.stringify([{ id: 'repaired', schemaVersion: 1 }]));
     release.resolve();
-    await held;
+    await held.done;
     expect(await reading).toEqual([{ id: 'repaired' }]);
     await expect(fs.stat(path.join(tempDir, 'quarantine'))).rejects.toThrow();
   });
@@ -1791,14 +1806,13 @@ describe('readBoundedStoreBytes and readOrQuarantineVersionedRecordList', () => 
     const bytesB = Buffer.from('{ corrupt B, different');
     await fs.writeFile(filePath, bytesA);
     const release = createLatch();
-    const held = withFileLock(`${filePath}.lock`, () => release.promise);
-    await sleep(50);
+    const held = await holdStoreLock(release.promise);
     const reading = readOrQuarantineVersionedRecordList({ filePath, parseRecord, lockTimeoutMs: 5_000 });
     const settled = reading.catch((error: unknown) => error);
-    await sleep(100);
+    await held.wanted;
     await fs.writeFile(filePath, bytesB);
     release.resolve();
-    await held;
+    await held.done;
     const error = await settled;
     expect(error).toBeInstanceOf(StateFileUnreadableError);
     const quarantinePath = (error as StateFileUnreadableError).quarantinePath;
@@ -1815,15 +1829,14 @@ describe('readBoundedStoreBytes and readOrQuarantineVersionedRecordList', () => 
     const outside = path.join(tempDir, 'outside.txt');
     await fs.writeFile(outside, '{ not json');
     const release = createLatch();
-    const held = withFileLock(`${filePath}.lock`, () => release.promise);
-    await sleep(50);
+    const held = await holdStoreLock(release.promise);
     const reading = readOrQuarantineVersionedRecordList({ filePath, parseRecord, lockTimeoutMs: 5_000 });
     const settled = reading.catch((error: unknown) => error);
-    await sleep(100);
+    await held.wanted;
     await fs.unlink(filePath);
     await fs.symlink(outside, filePath);
     release.resolve();
-    await held;
+    await held.done;
     const error = await settled;
     expect(error).toBeInstanceOf(StateFileUnreadableError);
     const unreadable = error as StateFileUnreadableError;
@@ -1849,8 +1862,7 @@ describe('readBoundedStoreBytes and readOrQuarantineVersionedRecordList', () => 
     const bytes = Buffer.from('{ not json');
     await fs.writeFile(filePath, bytes);
     const release = createLatch();
-    const held = withFileLock(`${filePath}.lock`, () => release.promise);
-    await sleep(50);
+    const held = await holdStoreLock(release.promise);
     const started = Date.now();
     const error = await readOrQuarantineVersionedRecordList({
       filePath,
@@ -1870,7 +1882,7 @@ describe('readBoundedStoreBytes and readOrQuarantineVersionedRecordList', () => 
     expect(await fs.readFile(filePath)).toEqual(bytes);
     await expect(fs.stat(path.join(tempDir, 'quarantine'))).rejects.toThrow();
     release.resolve();
-    await held;
+    await held.done;
   });
 
   it('maps an unwritable state directory to StateFileUnreadableError with quarantinePath null and the original errno as cause', async () => {

@@ -8,7 +8,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
@@ -20,6 +20,7 @@ import { InspectLaneRunsUseCase } from '../InspectLaneRunsUseCase.use-case.js';
 
 const NOW = '2026-10-27T10:00:00.000Z';
 const LATER = '2026-10-27T10:02:00.000Z';
+const WRITERS = 16;
 
 function runRecord(index: number): LaneRunRecord {
   const result = LaneRun.create({
@@ -105,9 +106,14 @@ describe('conductor status and the lane-run store lock', () => {
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const held = withFileLock(lockPath, () => gate);
+    let held: Promise<void> = Promise.resolve();
+    await new Promise<void>((entered) => {
+      held = withFileLock(lockPath, () => {
+        entered();
+        return gate;
+      });
+    });
     try {
-      await new Promise((resolve) => setTimeout(resolve, 50));
       const started = Date.now();
       const result = await statusUseCase(async () => {}).inspectLaneRuns({ nowIso: NOW });
       expect(result.outcome).toBe('listed');
@@ -183,10 +189,17 @@ describe('LaneRunRepositoryAdapter parsed-store reuse', () => {
   });
 
   it('serialises many concurrent writers without losing one', async () => {
+    // Every write flushes to the disk under the lock, and the last writer waits for all the others within the lock's
+    // ten seconds. What is proven is the order of the writers, not the flush, so the flush is left out here.
+    const handle = await fs.open(path.join(stateDir, 'probe'), 'w');
+    const flush = vi.spyOn(Object.getPrototypeOf(handle) as typeof handle, 'sync').mockResolvedValue(undefined);
+    onTestFinished(() => flush.mockRestore());
+    await handle.close();
     const adapter = new LaneRunRepositoryAdapter({ stateDir });
-    const records = Array.from({ length: 40 }, (_, i) => runRecord(i + 1));
+    const records = Array.from({ length: WRITERS }, (_, i) => runRecord(i + 1));
     const results = await Promise.all(records.map((r) => adapter.create(r)));
     expect(results.every((r) => r.outcome === 'saved')).toBe(true);
-    expect(await new LaneRunRepositoryAdapter({ stateDir }).list()).toHaveLength(40);
+    expect(await new LaneRunRepositoryAdapter({ stateDir }).list()).toHaveLength(WRITERS);
+    expect(flush).toHaveBeenCalled();
   });
 });
