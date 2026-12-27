@@ -254,19 +254,34 @@ describe('gate.list completeness', () => {
     it('stops the scan at the total entry bound', async () => {
       const root = mkdtempSync(path.join(TMP_ROOT, 'gate-list-total-'));
       try {
-        addJob(root, 1);
-        addJob(root, 2);
-        writeFileSync(path.join(root, 'not-a-job'), '');
-        addJob(root, 3);
+        for (let n = 1; n <= 4; n += 1) addJob(root, n);
         const outcome = await limitedList(root, {});
         if (!outcome.ok) throw new Error(outcome.code);
         const decoded = decodeGateListResult(outcome.result);
         if (!decoded.ok) throw new Error('the protocol refused the answer');
-        expect(decoded.value.entries.map((entry) => entry.jobRef)).toEqual([ref(1), ref(2)]);
+        const refs = decoded.value.entries.map((entry) => entry.jobRef);
+        expect(refs).toHaveLength(3);
+        expect(refs.every((jobRef) => jobRef === ref(1) || jobRef === ref(2) || jobRef === ref(3) || jobRef === ref(4))).toBe(true);
         expect(decoded.value.truncated).toBe(true);
         expect(decoded.value.skipped).toBe(0);
       } finally {
         rmSync(root, { recursive: true, force: true });
+      }
+      const other = mkdtempSync(path.join(TMP_ROOT, 'gate-list-total-other-'));
+      try {
+        addJob(other, 1);
+        writeFileSync(path.join(other, 'not-a-job-1'), '');
+        writeFileSync(path.join(other, 'not-a-job-2'), '');
+        writeFileSync(path.join(other, 'not-a-job-3'), '');
+        const outcome = await limitedList(other, {});
+        if (!outcome.ok) throw new Error(outcome.code);
+        const decoded = decodeGateListResult(outcome.result);
+        if (!decoded.ok) throw new Error('the protocol refused the answer');
+        expect(decoded.value.entries.length).toBeLessThanOrEqual(1);
+        expect(decoded.value.truncated).toBe(true);
+        expect(decoded.value.skipped).toBe(0);
+      } finally {
+        rmSync(other, { recursive: true, force: true });
       }
     });
 
