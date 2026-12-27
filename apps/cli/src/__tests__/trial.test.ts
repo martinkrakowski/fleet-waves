@@ -116,6 +116,60 @@ describe('trial command', () => {
     expect(after.json?.['arm']).toBe('b');
   });
 
+  it('refuses a write past the assignment and byte limits and keeps the record readable', async () => {
+    await mkdir(join(dir, 'trials'), { recursive: true });
+    const path = trialFile(dir, 'full');
+    const full = {
+      schemaVersion: 1,
+      arms: ['a', 'b'],
+      assignments: Array.from({ length: TRIAL_MAX_ASSIGNMENTS }, (_, i) => ({
+        workOrder: `w${String(i)}`,
+        arm: i % 2 === 0 ? 'a' : 'b',
+      })),
+    };
+    await writeFile(path, JSON.stringify(full));
+    const beforeFull = await readFile(path, 'utf8');
+    const overflow = await run(['assign', '--trial', 'full', '--arms', 'a,b', '--work-order', 'extra'], dir);
+    expect(overflow.code).toBe(1);
+    expect(overflow.json).toMatchObject({ outcome: 'refused', reason: 'out-of-bounds' });
+    expect(await readFile(path, 'utf8')).toBe(beforeFull);
+    const listedFull = await run(['list', '--trial', 'full'], dir);
+    expect(listedFull.code).toBe(0);
+    expect((listedFull.json?.['assignments'] as unknown[]).length).toBe(TRIAL_MAX_ASSIGNMENTS);
+
+    const longArm = 'a'.repeat(128);
+    const longName = 'w'.repeat(128);
+    const rows: { workOrder: string; arm: string }[] = [];
+    const build = (items: readonly { workOrder: string; arm: string }[]): string => JSON.stringify({
+      schemaVersion: 1,
+      arms: [longArm],
+      assignments: items,
+    });
+    for (;;) {
+      const nextRow = {
+        workOrder: `${String(rows.length).padStart(6, '0')}${longName}`.slice(0, 128),
+        arm: longArm,
+      };
+      const candidate = [...rows, nextRow];
+      if (rows.length >= TRIAL_MAX_ASSIGNMENTS || Buffer.byteLength(build(candidate), 'utf8') > TRIAL_MAX_BYTES) break;
+      rows.push(nextRow);
+    }
+    const bigPath = trialFile(dir, 'big');
+    const beforeBig = build(rows);
+    expect(Buffer.byteLength(beforeBig, 'utf8')).toBeLessThanOrEqual(TRIAL_MAX_BYTES);
+    expect(rows.length).toBeLessThan(TRIAL_MAX_ASSIGNMENTS);
+    await writeFile(bigPath, beforeBig);
+    const bigOverflow = await run(
+      ['assign', '--trial', 'big', '--arms', longArm, '--work-order', `${'z'.repeat(128)}`],
+      dir,
+    );
+    expect(bigOverflow.code).toBe(1);
+    expect(bigOverflow.json).toMatchObject({ outcome: 'refused', reason: 'too-large' });
+    expect(await readFile(bigPath, 'utf8')).toBe(beforeBig);
+    const listedBig = await run(['list', '--trial', 'big'], dir);
+    expect(listedBig.code).toBe(0);
+  });
+
   it('refuses a malformed trial file and leaves it unchanged', async () => {
     await mkdir(join(dir, 'trials'), { recursive: true });
     const path = trialFile(dir, 'alpha');

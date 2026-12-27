@@ -304,12 +304,15 @@ async function readTrialRecord(filePath: string): Promise<TrialBoundaryResult<Tr
 
 /** Install one record through a private temporary file and an atomic rename. */
 async function writeTrialRecord(filePath: string, record: TrialRecord): Promise<TrialRefusalReason | null> {
+  if (record.assignments.length > TRIAL_MAX_ASSIGNMENTS) return 'out-of-bounds';
+  const text = `${JSON.stringify(record)}\n`;
+  if (Buffer.byteLength(text, 'utf8') > TRIAL_MAX_BYTES) return 'too-large';
   const temp = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   let handle: FileHandle | undefined;
   try {
     await mkdir(dirname(filePath), { recursive: true });
     handle = await open(temp, 'wx', 0o600);
-    await handle.writeFile(`${JSON.stringify(record)}\n`, 'utf8');
+    await handle.writeFile(text, 'utf8');
     await handle.sync();
     await handle.close();
     handle = undefined;
