@@ -1,4 +1,5 @@
 // Screening of every keeper text value before publication.
+import { constants } from 'node:buffer';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +12,12 @@ import type { KeeperPublicationCallback } from '../KeeperPublicationAdapter.adap
 const REFUSAL = {
   outcome: 'failed',
   reason: 'keeper text matches a secret pattern; not published',
+  retryable: false,
+} as const;
+
+const TOO_LARGE = {
+  outcome: 'failed',
+  reason: 'keeper entry is too large or too deeply nested to check; not published',
   retryable: false,
 } as const;
 
@@ -63,6 +70,18 @@ function makeEntry(overrides: Partial<KnowledgeEntryRecord> = {}): KnowledgeEntr
   };
 }
 
+function makeReuses(count: number): KnowledgeEntryRecord['reuses'] {
+  return Array.from({ length: count }, (_, index) => ({
+    id: `reuse-${index}`,
+    entryId: 'entry-1',
+    version: '1.0.0',
+    attemptId: `attempt-${index}`,
+    outcome: 'helped',
+    evidenceRef: `channel log line ${index}`,
+    recordedAtIso: '2026-10-15T00:00:00.000Z',
+  }));
+}
+
 async function makeHarness() {
   const stateDir = await makeTempStateDir();
   const publish = vi.fn<KeeperPublicationCallback>(async () => ({
@@ -74,8 +93,11 @@ async function makeHarness() {
     stateDir,
     publish,
     adapter,
-    async expectRefused(entry: KnowledgeEntryRecord): Promise<void> {
-      expect(await adapter.publishKeeperToShelf({ entry })).toEqual(REFUSAL);
+    async expectRefused(
+      entry: KnowledgeEntryRecord,
+      refusal: typeof REFUSAL | typeof TOO_LARGE = REFUSAL,
+    ): Promise<void> {
+      expect(await adapter.publishKeeperToShelf({ entry })).toEqual(refusal);
       expect(publish).not.toHaveBeenCalled();
       await expect(readFile(join(stateDir, 'keepers-shelf.json'))).rejects.toThrow();
     },
@@ -113,22 +135,53 @@ describe('KeeperPublicationAdapter text screening', () => {
     } as unknown as KnowledgeEntryRecord);
   });
 
-  it('refuses a deeply nested or oversized entry without throwing', async () => {
+  it('refuses a deeply nested entry with its own reason', async () => {
     const h = await makeHarness();
     let nested: unknown = { note: 'leaf' };
     for (let depth = 0; depth < 50_000; depth += 1) {
       nested = { child: nested };
     }
 
-    await h.expectRefused({ ...makeEntry(), extra: nested } as KnowledgeEntryRecord);
-    await h.expectRefused({
-      ...makeEntry(),
-      extra: new Array<string>(20_000).fill('plain'),
-    } as unknown as KnowledgeEntryRecord);
-    await h.expectRefused({
-      ...makeEntry(),
-      extra: 'a'.repeat(1_100_000),
-    } as unknown as KnowledgeEntryRecord);
+    await h.expectRefused({ ...makeEntry(), extra: nested } as KnowledgeEntryRecord, TOO_LARGE);
+  });
+
+  it('refuses an entry longer than one stored string can be with its own reason', async () => {
+    const h = await makeHarness();
+    // One shared chunk, so the entry is over the bound without taking that much memory.
+    const chunk = 'a'.repeat(2 ** 26);
+    const chunks = new Array<string>(Math.ceil(constants.MAX_STRING_LENGTH / chunk.length)).fill(chunk);
+
+    await h.expectRefused(
+      { ...makeEntry(), extra: chunks } as unknown as KnowledgeEntryRecord,
+      TOO_LARGE,
+    );
+  });
+
+  it('publishes an entry with several thousand reuse records to the callback and to the shelf', async () => {
+    const h = await makeHarness();
+    const entry = makeEntry({ reuses: makeReuses(12_000) });
+
+    expect(await h.adapter.publishKeeperToShelf({ entry })).toEqual({
+      outcome: 'published',
+      externalRef: 'shelf#entry-1',
+    });
+    expect(h.publish).toHaveBeenCalledWith({ entry });
+
+    const shelfOnly = new KeeperPublicationAdapter({ stateDir: h.stateDir });
+    expect(await shelfOnly.publishKeeperToShelf({ entry })).toEqual({
+      outcome: 'published',
+      externalRef: 'keepers-shelf.json#entry-1',
+    });
+    expect(JSON.parse(await readFile(join(h.stateDir, 'keepers-shelf.json'), 'utf8'))).toEqual([entry]);
+  });
+
+  it('refuses a shape in the last of several thousand reuse records', async () => {
+    const h = await makeHarness();
+    const reuses = makeReuses(12_000).map((reuse, index) =>
+      index === 11_999 ? { ...reuse, evidenceRef: fineGrainedToken() } : reuse,
+    );
+
+    await h.expectRefused(makeEntry({ reuses }));
   });
 
   it('publishes an ordinary entry', async () => {

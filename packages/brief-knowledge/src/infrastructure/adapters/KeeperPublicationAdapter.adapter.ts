@@ -7,13 +7,15 @@
  * runs, every string value of the entry (path prefixes, checker id and all
  * other fields included) is scanned raw and whitespace-folded against
  * `containsSecretShape` and `LANE_DIFF_SECRET_PATTERNS`; a matching entry is
- * refused with `retryable: false` and written nowhere.
+ * refused with `retryable: false` and written nowhere. An entry too large or
+ * too deeply nested to check is refused the same way, with its own reason.
  * When an injected publish callback fails or throws and fallbackToShelfFile
  * is enabled, entries are also appended to stateDir/keepers-shelf.json for
  * reconciliation. Failed delivery is returned for reconciliation —
  * publication never throws and never rejects otherwise acceptable work.
  */
 
+import { constants } from 'node:buffer';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -61,12 +63,9 @@ export class KeeperPublicationAdapter implements KeeperPublicationPort {
     }
 
     // Refusal runs before any provider: a refused keeper is written nowhere.
-    if (entryMatchesSecretPattern(request.entry)) {
-      return {
-        outcome: 'failed',
-        reason: 'keeper text matches a secret pattern; not published',
-        retryable: false,
-      };
+    const refusal = screenEntry(request.entry);
+    if (refusal !== null) {
+      return { outcome: 'failed', reason: refusal, retryable: false };
     }
 
     if (this.deps?.publish) {
@@ -126,11 +125,9 @@ export class KeeperPublicationAdapter implements KeeperPublicationPort {
   ): Promise<{ ok: true } | { ok: false; reason: string }> {
     // Defense in depth: a refused keeper is written nowhere, even if a future
     // call path reaches the shelf append directly.
-    if (entryMatchesSecretPattern(entry)) {
-      return {
-        ok: false,
-        reason: 'keeper text matches a secret pattern; not published',
-      };
+    const refusal = screenEntry(entry);
+    if (refusal !== null) {
+      return { ok: false, reason: refusal };
     }
     const shelfPath = join(stateDir, SHELF_FILE);
     try {
@@ -161,43 +158,54 @@ export class KeeperPublicationAdapter implements KeeperPublicationPort {
   }
 }
 
-// Bounds on the walk, so an oversized or deeply nested entry is refused instead of hanging.
-const MAX_SCREEN_DEPTH = 64;
-const MAX_SCREEN_NODES = 10_000;
-const MAX_SCREEN_CHARS = 1_000_000;
+const SECRET_REASON = 'keeper text matches a secret pattern; not published';
+const TOO_LARGE_REASON = 'keeper entry is too large or too deeply nested to check; not published';
 
-/** True when any string value of the entry matches a secret pattern, raw or folded, or the walk exceeds its bounds. */
-function entryMatchesSecretPattern(entry: KnowledgeEntryRecord): boolean {
-  const stack: Array<{ readonly value: unknown; readonly depth: number }> = [
-    { value: entry, depth: 0 },
-  ];
-  let nodes = 0;
-  let characters = 0;
-  while (stack.length > 0) {
-    const { value, depth } = stack.pop()!;
-    if (depth > MAX_SCREEN_DEPTH) return true;
-    nodes += 1;
-    if (nodes > MAX_SCREEN_NODES) return true;
-    if (typeof value === 'string') {
-      characters += value.length;
-      if (characters > MAX_SCREEN_CHARS) return true;
-      if (matchesSecretText(value)) return true;
-      continue;
-    }
-    if (value === null || typeof value !== 'object') continue;
-    if (Array.isArray(value) && value.length > MAX_SCREEN_NODES) return true;
-    const children = Object.values(value);
-    if (nodes + stack.length + children.length > MAX_SCREEN_NODES) return true;
-    const childDepth = depth + 1;
-    for (const child of children) {
-      stack.push({ value: child, depth: childDepth });
-    }
-  }
-  return false;
+/** An entry nests three levels; the margin leaves room for new fields while keeping the walk's recursion small. */
+const MAX_SCREEN_DEPTH = 64;
+
+/**
+ * The entry store reads its file as one string, so no stored entry can be
+ * longer than this. `measure` counts at most the entry's JSON length, so every
+ * entry the store can hold is within the bound.
+ */
+const MAX_SCREEN_SIZE = constants.MAX_STRING_LENGTH;
+
+/** The reason the entry must not be published, or null. The size is settled before any text is scanned. */
+function screenEntry(entry: KnowledgeEntryRecord): string | null {
+  if (measure(entry, 0) > MAX_SCREEN_SIZE) return TOO_LARGE_REASON;
+  return hasSecretText(entry) ? SECRET_REASON : null;
 }
 
+/** One per value plus the length of every string; Infinity once a bound is passed. */
+function measure(value: unknown, depth: number): number {
+  if (depth > MAX_SCREEN_DEPTH) return Infinity;
+  if (typeof value === 'string') return 1 + value.length;
+  let size = 1;
+  for (const child of childrenOf(value)) {
+    size += measure(child, depth + 1);
+    if (size > MAX_SCREEN_SIZE) return Infinity;
+  }
+  return size;
+}
+
+/** True when any string value matches, raw or folded. Call only on a measured value: the depth is not checked here. */
+function hasSecretText(value: unknown): boolean {
+  if (typeof value === 'string') return matchesSecretText(value);
+  return childrenOf(value).some(hasSecretText);
+}
+
+function childrenOf(value: unknown): readonly unknown[] {
+  if (value === null || typeof value !== 'object') return [];
+  return Array.isArray(value) ? value : Object.values(value);
+}
+
+/** Whitespace that folding would change: anything but single plain spaces. */
+const FOLDABLE = /\s\s|[^\S ]/;
+
 function matchesSecretText(text: string): boolean {
-  return matchesSecretShape(text) || matchesSecretShape(normaliseForScreen(text));
+  if (matchesSecretShape(text)) return true;
+  return FOLDABLE.test(text) && matchesSecretShape(normaliseForScreen(text));
 }
 
 function matchesSecretShape(text: string): boolean {
