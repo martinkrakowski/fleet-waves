@@ -29,7 +29,7 @@ const rollup = (nodes: readonly Node[]): { exitCode: number; stdout: string } =>
 
 const GATE_RUNS_JQ =
   '{runs: [.workflow_runs[] | {id, run_attempt, status, conclusion, head_sha, event, path, repository: .head_repository.full_name}]}';
-const GATE_JOBS_JQ = '{total, jobs: [.jobs[] | {name, conclusion, head_sha}]}';
+const GATE_JOBS_JQ = '{total: .total_count, jobs: [.jobs[] | {name, conclusion, head_sha}]}';
 
 const gateRun = (over: Node = {}): Node => ({
   id: 30,

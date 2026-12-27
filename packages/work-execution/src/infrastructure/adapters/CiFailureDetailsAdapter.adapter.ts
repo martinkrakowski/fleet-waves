@@ -72,7 +72,7 @@ const RERUNNABLE_JOB_CONCLUSIONS: ReadonlySet<string> = new Set(['failure', 'can
 const GATE_RUNS_JQ =
   '{runs: [.workflow_runs[] | {id, run_attempt, status, conclusion, head_sha, event, path, repository: .head_repository.full_name}]}';
 /** The jobs of a gate run's latest attempt, projected to exactly the fields the rerun reads. */
-const GATE_JOBS_JQ = '{total, jobs: [.jobs[] | {name, conclusion, head_sha}]}';
+const GATE_JOBS_JQ = '{total: .total_count, jobs: [.jobs[] | {name, conclusion, head_sha}]}';
 
 const RERUN_GATE_RUNS = createCodec(
   'ci-failure-rerun-gate-runs',
