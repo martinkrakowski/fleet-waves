@@ -48,8 +48,10 @@ export interface ExecuteAuthorizedForgeActionRequest {
    */
   readonly branchName?: string;
   /**
-   * The PR base branch, forwarded to the forge only for `push-and-open-pr`
-   * (CB-D2); absent keeps the forge's default base.
+   * The PR base branch, forwarded to the forge only for the branch-pushing
+   * kinds. `push-and-open-pr` opens against it (CB-D2); absent keeps the
+   * forge's default base. `push-to-pr` pushes only to a pull request on it;
+   * absent leaves the base unchecked.
    */
   readonly baseBranch?: string;
   /**

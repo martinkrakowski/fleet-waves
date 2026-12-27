@@ -395,6 +395,22 @@ describe('ReadLaneHistoryUseCase', () => {
     expect(calls.listAttempts).toBe(2);
   });
 
+  it.each([
+    ['there is no plan', null],
+    ['the plan names other lanes only', makePlan([{ laneId: 'lane-2', aliases: [] }])],
+  ])('answers found for a plan lane with a matching work order when %s', async (_name, plan) => {
+    const { useCase, calls } = setUp({
+      workOrders: [ofLane('wo-1', 'lane-1'), ofLane('wo-2', 'lane-2')],
+      attemptsByWorkOrder: new Map([['wo-1', [makeAttempt()]]]),
+      plan,
+    });
+    expect(await useCase.readLaneHistory(planLane())).toMatchObject({
+      outcome: 'found',
+      history: { attempts: [{ attemptId: 'attempt-1' }] },
+    });
+    expect(calls.listAttempts).toBe(1);
+  });
+
   it('answers not-found for an unknown lane', async () => {
     // An unknown work order.
     const unknown = setUp({ workOrders: [], withPlanRepo: false });

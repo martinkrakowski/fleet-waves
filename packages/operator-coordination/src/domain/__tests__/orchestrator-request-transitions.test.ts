@@ -626,3 +626,70 @@ describe('OrchestratorRequest transitions', () => {
     expect(reconciledStalled.toRecord().reason).toEqual(REASON);
   });
 });
+
+describe('OrchestratorRequest transition id text', () => {
+  const NOW = '2026-10-27T10:00:20Z';
+  const OLDER_ID = 'orch\n1';
+  const OLDER_HOLDER = { orchestratorId: OLDER_ID, fence: 1, expectedRevision: 2 };
+
+  function claimedUnderOlderId(state = 'claimed'): OrchestratorRequest {
+    return succeed(
+      OrchestratorRequest.create(
+        validWith({
+          revision: 2,
+          state,
+          fence: 1,
+          claim: { orchestratorId: OLDER_ID, fence: 1, leaseUntilIso: '2026-10-27T10:02:00.000Z' },
+        }),
+      ),
+    );
+  }
+
+  it('claim refuses an orchestrator id holding a control character', () => {
+    const request = succeed(OrchestratorRequest.create(VALID));
+    for (const orchestratorId of ['a\u0000b', 'a\nb', 'a\u001bb']) {
+      expect(request.claim({ orchestratorId, expectedRevision: 1 }, NOW)).toMatchObject({
+        success: false,
+        code: 'invalid',
+        error: { message: 'OrchestratorRequest claim must not contain control characters' },
+      });
+    }
+  });
+
+  it('complete refuses a link id holding a control character', () => {
+    const claimed = succeed(succeed(OrchestratorRequest.create(VALID)).claim(A, '2026-10-27T10:00:10Z'));
+    for (const attemptId of ['a\u0000b', 'a\nb', 'a\u001bb']) {
+      expect(
+        claimed.complete({ ...A, fence: 1, expectedRevision: 2 }, { ...LINKED, attemptId }, NOW),
+      ).toMatchObject({
+        success: false,
+        code: 'invalid',
+        error: { message: 'OrchestratorRequest linked must not contain control characters' },
+      });
+    }
+  });
+
+  it('a request already claimed under such an id can still be renewed, finished and released', () => {
+    const claimed = claimedUnderOlderId();
+    expect(succeed(claimed.renewClaim(OLDER_HOLDER, NOW)).getState()).toBe('claimed');
+    expect(succeed(claimed.complete(OLDER_HOLDER, LINKED, NOW)).getState()).toBe('dispatched');
+    expect(succeed(claimed.refuse(OLDER_HOLDER, REASON, NOW)).getState()).toBe('refused');
+    expect(succeed(claimed.defer(OLDER_HOLDER, '2026-10-27T10:10:00Z', REASON, NOW)).getState()).toBe('deferred');
+    expect(succeed(claimed.requestCancel(2, NOW)).getState()).toBe('cancel-requested');
+    expect(succeed(claimed.expireLapsedClaim('2026-10-27T10:03:00Z')).getState()).toBe('queued');
+    expect(
+      succeed(claimedUnderOlderId('cancel-requested').confirmCancel(OLDER_HOLDER, NOW)).getState(),
+    ).toBe('cancelled');
+  });
+
+  it('a stored dispatched record with such a claim and link id is still read', () => {
+    const stored = validWith({
+      revision: 3,
+      state: 'dispatched',
+      fence: 1,
+      claim: { orchestratorId: OLDER_ID, fence: 1, leaseUntilIso: '2026-10-27T10:02:00.000Z' },
+      linked: { attemptId: 'a\nb', journalKey: `request/${ID}` },
+    });
+    expect(succeed(OrchestratorRequest.create(stored)).toRecord()).toEqual(stored);
+  });
+});

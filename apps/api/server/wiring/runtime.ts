@@ -265,6 +265,8 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
     ...(options?.env !== undefined ? { env: options.env } : {}),
     ...(changeFeed !== null ? { changeSignal: changeFeed } : {}),
   });
+  const env = options?.env ?? process.env;
+  const claimCheckRoot = env['FLEET_CLAIM_CHECK_ROOT'];
   const knowledge = createConfiguredKnowledgeComposition({
     stateDir,
     // The installation's v2 decisions block only (D3); v1 files never carry
@@ -272,6 +274,7 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
     ...(installation?.decisions !== undefined
       ? { decisions: installation.decisions }
       : {}),
+    ...(claimCheckRoot !== undefined ? { claimCheckRoot } : {}),
   });
   // The attempt lookup below is filled in once the work composition exists;
   // the evidence delegates only run at assessment time.

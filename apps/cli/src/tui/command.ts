@@ -1,8 +1,8 @@
 /**
  * The `fleet-v2 tui` CLI boundary: help/usage handling, interactive-terminal
- * refusal, and the shell loop. The Runs screen reads in-process from the local
- * state stores; Questions and Permissions read and submit over /v1 only with an
- * explicit confirmation before each write. A token lives in memory only.
+ * refusal, and the shell loop. The Runs and To-do screens read in-process from
+ * the local state stores; Questions and Permissions read and submit over /v1
+ * only with an explicit confirmation before each write. A token lives in memory only.
  */
 import { createElement } from 'react';
 import type { ReactElement } from 'react';
@@ -35,14 +35,14 @@ import { nextScreenId, type TuiAction, type TuiScreen } from './shell.js';
 
 export const TUI_HELP = `Usage: fleet-v2 tui [--thread-id <id>]
 
-Open the shared fleet-v2 terminal shell. The Runs screen is read in-process
-from the local state stores. The Questions and Permissions screens read and
-submit over /v1 HTTP when FLEET_API_URL is configured, with an explicit
+Open the shared fleet-v2 terminal shell. The Runs and To-do screens are read
+in-process from the local state stores. The Questions and Permissions screens
+read and submit over /v1 HTTP when FLEET_API_URL is configured, with an explicit
 confirmation before every write; one-way questions stay read-only.
 A screen whose read fails keeps its last known rows, dimmed, with their age and
 no actions, and is read again after a delay.
 
-  n   next screen
+  n   next screen (Runs, Questions, Permissions, To-do)
   p   previous screen
   r   re-read the current screen's data
   q   quit
@@ -204,13 +204,15 @@ export async function tuiCommand(
   const threadId = parsed.threadId ?? nonEmpty(options?.threadId);
   const sessionSecret = nonEmpty(options?.sessionSecret);
   let token = nonEmpty(options?.token);
-  const dataSource = createTuiDataSource((readIso) =>
-    runtime.conductor.listLaneRuns.listLaneRuns({ nowIso: readIso }),
+  const dataSource = createTuiDataSource(
+    (readIso) => runtime.conductor.listLaneRuns.listLaneRuns({ nowIso: readIso }),
+    (readIso) => runtime.execution.readOwnerTodo.readOwnerTodo({ nowIso: readIso }),
   );
   const screens: readonly TuiScreen[] = [
     { id: 'runs', title: 'Runs', rows: [] },
     { id: 'questions', title: 'Questions', rows: [] },
     { id: 'permissions', title: 'Permissions', rows: [] },
+    { id: 'todo', title: 'To-do', rows: [] },
   ];
 
   let currentId = 'runs';
@@ -273,6 +275,12 @@ export async function tuiCommand(
       const runs = await dataSource.listRuns(readIso);
       // The runs listing words its own failure, so that line is also the reason.
       return runs.ok ? { kind: 'rows', rows: runs.rows } : { kind: 'failed', reason: runs.rows.join(' '), line: runs.rows.join(' ') };
+    }
+    if (screenId === 'todo') {
+      const todo = await dataSource.listTodo(readIso);
+      return todo.ok
+        ? { kind: 'rows', rows: todo.rows }
+        : { kind: 'failed', reason: todo.rows.join(' '), line: todo.rows.join(' ') };
     }
     if (apiUrl === null) {
       return { kind: 'notice', rows: NOT_CONFIGURED_ROWS };

@@ -195,6 +195,7 @@ describe('release operation record', () => {
         sha: SHA,
         // CO14b fix round 10: every fresh intent starts unrepointed.
         repointed: false,
+        openedAtIso: T0,
       });
       // A different action for the same root is a different lookup entirely.
       expect(await store.peekAnyOpenOperation({ root, action: 'swap' })).toEqual({ outcome: 'none' });

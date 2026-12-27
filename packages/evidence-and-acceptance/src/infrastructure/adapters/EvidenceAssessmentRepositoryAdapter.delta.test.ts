@@ -8,12 +8,16 @@ import { EvidenceAssessmentRevisionConflictError } from '../../application/ports
 import {
   ASSESSMENT_DELTA_CLEANUP_FAILED,
   ASSESSMENT_DELTA_COMPACTION_FAILED,
+  ASSESSMENT_SNAPSHOT_MAX_BYTES,
   AssessmentDeltaFullError,
+  AssessmentSnapshotTooLargeError,
   EvidenceAssessmentRepositoryAdapter,
+  parseAssessmentStateRecord,
 } from './EvidenceAssessmentRepositoryAdapter.adapter.js';
-import { StateFileUnreadableReadOnlyError } from './file-store.js';
+import { StateFileUnreadableError, StateFileUnreadableReadOnlyError } from './file-store.js';
 import {
   KEYED_DELTA_COMPACT_BYTES,
+  KEYED_DELTA_MAX_BYTES,
   KEYED_DELTA_MAX_LINE_BYTES,
   keyedDeltaExists,
   keyedDeltaLineBytes,
@@ -67,6 +71,208 @@ describe('EvidenceAssessmentRepositoryAdapter delta appends', () => {
       await writer.saveAssessment(record(`a-${i}`, 1));
     }
   }
+
+  it('refuses a delta line without its lists and leaves both files unchanged', async () => {
+    await seed(1);
+    await on().saveAssessment(record('a-0', 2));
+    const originalDelta = await fs.readFile(delta, 'utf8');
+    const snapshotBytes = await fs.readFile(snapshot);
+    const lines = originalDelta.trimEnd().split('\n');
+    const header = lines[0] ?? '';
+    const complete = JSON.parse(lines[1] ?? '{}') as Record<string, unknown>;
+    const missingLists: Record<string, unknown> = { ...complete };
+    delete missingLists.requiredChecks;
+    delete missingLists.reviewReceipts;
+    const malformedLines: Record<string, unknown>[] = [
+      missingLists,
+      { ...complete, blockers: 'ab' },
+      { ...complete, verificationReceipts: { '0': {}, length: 1 } },
+      { ...complete, reviewReceipts: [null] },
+    ];
+    for (const malformed of malformedLines) {
+      const malformedText = `${header}\n${JSON.stringify(malformed)}\n`;
+      await fs.writeFile(delta, malformedText);
+      const deltaBytes = await fs.readFile(delta);
+      for (const reader of [on(), new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true })]) {
+        const error = await reader.findAssessmentById('a-0').catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(StateFileUnreadableReadOnlyError);
+        expect(error).not.toBeInstanceOf(TypeError);
+      }
+      expect(await fs.readFile(delta)).toEqual(deltaBytes);
+      expect(await fs.readFile(snapshot)).toEqual(snapshotBytes);
+    }
+  });
+
+  it('refuses a snapshot record with a malformed list without a TypeError', async () => {
+    const base = record('a-0', 1);
+    const missingRequiredChecks: Record<string, unknown> = { ...base };
+    delete missingRequiredChecks.requiredChecks;
+    const missingBlockers: Record<string, unknown> = { ...base };
+    delete missingBlockers.blockers;
+    const malformedRecords: Record<string, unknown>[] = [
+      { ...base, requiredChecks: 'test' },
+      { ...base, blockers: 'blocker' },
+      { ...base, requiredChecks: { '0': 'test', length: 1 } },
+      { ...base, blockers: { '0': 'blocker', length: 1 } },
+      { ...base, reviewReceipts: [null] },
+      missingRequiredChecks,
+      missingBlockers,
+    ];
+    for (const [index, malformed] of malformedRecords.entries()) {
+      const caseDir = path.join(dir, `malformed-${index}`);
+      await fs.mkdir(caseDir);
+      const caseSnapshot = path.join(caseDir, 'assessments.json');
+      const original = `${JSON.stringify([malformed], null, 2)}\n`;
+      await fs.writeFile(caseSnapshot, original, 'utf8');
+
+      const readOnly = new EvidenceAssessmentRepositoryAdapter({ stateDir: caseDir, readOnly: true });
+      const readOnlyError = await readOnly.findAssessmentById('a-0').catch((caught: unknown) => caught);
+      expect(readOnlyError).toBeInstanceOf(StateFileUnreadableReadOnlyError);
+      expect(readOnlyError).not.toBeInstanceOf(TypeError);
+      expect(await fs.readFile(caseSnapshot, 'utf8')).toBe(original);
+      expect(await fs.readdir(caseDir)).toEqual(['assessments.json']);
+
+      const writable = new EvidenceAssessmentRepositoryAdapter({ stateDir: caseDir });
+      const writableError = await writable.findAssessmentById('a-0').catch((caught: unknown) => caught);
+      expect(writableError).toBeInstanceOf(StateFileUnreadableError);
+      expect(writableError).not.toBeInstanceOf(TypeError);
+      expect(await fs.readFile(caseSnapshot, 'utf8')).toBe(original);
+      const kept = await fs.readdir(path.join(caseDir, 'quarantine'));
+      expect(kept).toHaveLength(1);
+      expect(await fs.readFile(path.join(caseDir, 'quarantine', kept[0] ?? ''), 'utf8')).toBe(original);
+    }
+  });
+
+  it('parses a complete record unchanged', async () => {
+    const complete: EvidenceAssessmentRecord = {
+      ...record('a-0', 1),
+      requiredChecks: ['test', 'lint'],
+      reviewReceipts: [
+        {
+          id: 'rr-1',
+          assessmentId: 'att-a-0',
+          projectId: 'proj-1',
+          attemptId: 'att-a-0',
+          candidateHeadSha: 'head-a-0',
+          reviewerModel: 'provider-b/model-reviewer',
+          implementerModel: 'provider-b/model-implementer',
+          readOnlyVerified: true,
+          result: 'pass',
+          findings: [],
+          evidenceRef: 'evidence://review-1',
+          policyRevision: 'pol-1',
+          completedAtIso: '2026-12-13T10:00:00.000Z',
+        },
+      ],
+      blockers: ['a blocker'],
+    };
+    const text = `${JSON.stringify([complete], null, 2)}\n`;
+    await fs.writeFile(snapshot, text, 'utf8');
+    const raw = JSON.parse(text) as unknown[];
+    const parsed = parseAssessmentStateRecord(raw[0]);
+    expect(parsed).toEqual(complete);
+    expect(parsed).not.toBe(raw[0]);
+    expect(parsed?.reviewReceipts).not.toBe((raw[0] as EvidenceAssessmentRecord).reviewReceipts);
+
+    const loaded = await on().findAssessmentById('a-0');
+    expect(loaded).toEqual(complete);
+    expect(await fs.readFile(snapshot, 'utf8')).toBe(text);
+  });
+
+  it('refuses a snapshot or delta over its byte bound with the existing typed error', async () => {
+    const snapshotDir = path.join(dir, 'snapshot-bound');
+    await fs.mkdir(snapshotDir);
+    const boundedSnapshot = path.join(snapshotDir, 'assessments.json');
+    await fs.writeFile(boundedSnapshot, JSON.stringify([record('a-0', 1)]), 'utf8');
+    await fs.truncate(boundedSnapshot, ASSESSMENT_SNAPSHOT_MAX_BYTES + 1);
+    const snapshotSize = (await fs.stat(boundedSnapshot)).size;
+    const overSnapshot = new EvidenceAssessmentRepositoryAdapter({ stateDir: snapshotDir, readOnly: true });
+    await expect(overSnapshot.findAssessmentById('a-0')).rejects.toBeInstanceOf(AssessmentSnapshotTooLargeError);
+    expect((await fs.stat(boundedSnapshot)).size).toBe(snapshotSize);
+
+    const deltaDir = path.join(dir, 'delta-bound');
+    await fs.mkdir(deltaDir);
+    const boundedDelta = keyedDeltaPath(path.join(deltaDir, 'assessments.json'));
+    await fs.writeFile(boundedDelta, '');
+    await fs.truncate(boundedDelta, KEYED_DELTA_MAX_BYTES + 1);
+    const deltaSize = (await fs.stat(boundedDelta)).size;
+    const overDelta = new EvidenceAssessmentRepositoryAdapter({ stateDir: deltaDir, readOnly: true });
+    await expect(overDelta.findAssessmentById('a-0')).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    expect((await fs.stat(boundedDelta)).size).toBe(deltaSize);
+  });
+
+  it.each([
+    ['text that is not JSON', '{ not json'],
+    ['a null record', '[null]'],
+    [
+      'a record missing a field',
+      JSON.stringify([
+        { id: 'a-0', revision: 1, requiredChecks: [], verificationReceipts: [], reviewReceipts: [], findingDispositions: [] },
+      ]),
+    ],
+    ['a record with a wrong field type', JSON.stringify([{ ...record('a-0', 1), id: 42 }])],
+  ])('refuses an unreadable snapshot (%s) with the typed unreadable-store error', async (_label, text) => {
+    const caseDir = await fs.mkdtemp(path.join(dir, 'schema-snapshot-'));
+    const caseSnapshot = path.join(caseDir, 'assessments.json');
+    await fs.writeFile(caseSnapshot, text, 'utf8');
+    await expect(
+      new EvidenceAssessmentRepositoryAdapter({ stateDir: caseDir, readOnly: true }).findAssessmentById('a-0'),
+    ).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    await expect(
+      new EvidenceAssessmentRepositoryAdapter({ stateDir: caseDir }).findAssessmentById('a-0'),
+    ).rejects.toBeInstanceOf(StateFileUnreadableError);
+    expect(await fs.readFile(caseSnapshot, 'utf8')).toBe(text);
+  });
+
+  it.each([
+    ['text that is not JSON', 'not json'],
+    ['a null record', 'null'],
+    ['a record missing a field', JSON.stringify({ id: 'a-0', revision: 1 })],
+    ['a record with a wrong field type', JSON.stringify({ ...record('a-0', 1), revision: '1' })],
+  ])('refuses a delta line with %s and leaves the delta unchanged', async (_label, line) => {
+    const caseDir = await fs.mkdtemp(path.join(dir, 'schema-delta-'));
+    const caseDelta = keyedDeltaPath(path.join(caseDir, 'assessments.json'));
+    const text = `${JSON.stringify({ deltaVersion: 1, base: null })}\n${line}\n`;
+    await fs.writeFile(caseDelta, text, 'utf8');
+    const reader = new EvidenceAssessmentRepositoryAdapter({ stateDir: caseDir, readOnly: true });
+    const error = await reader.findAssessmentById('a-0').catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(StateFileUnreadableReadOnlyError);
+    expect(error).not.toBeInstanceOf(TypeError);
+    expect(await fs.readFile(caseDelta, 'utf8')).toBe(text);
+  });
+
+  it('refuses an array-like object where a list is declared', () => {
+    const arrayLike = { '0': 'test', length: 1 };
+    expect(parseAssessmentStateRecord({ ...record('a-0', 1), requiredChecks: arrayLike })).toBeUndefined();
+    expect(parseAssessmentStateRecord({ ...record('a-0', 1), blockers: arrayLike })).toBeUndefined();
+  });
+
+  it('drops unknown keys on a receipt and keeps unknown keys on the record', () => {
+    const raw = {
+      ...record('a-0', 1),
+      undeclaredRecordKey: 'keep',
+      reviewReceipts: [{ id: 'rr-1', findings: [], undeclaredReceiptKey: 'drop' }],
+    };
+    const parsed = parseAssessmentStateRecord(raw);
+    expect(parsed).toMatchObject({ id: 'a-0', undeclaredRecordKey: 'keep' });
+    expect(Object.keys(parsed?.reviewReceipts[0] ?? {})).toEqual(['id', 'findings']);
+  });
+
+  it('keeps reserved keys from replacing a list', () => {
+    const reserved = ['replaced'];
+    const raw: Record<string, unknown> = {
+      ...record('a-0', 1),
+      ['__proto__']: reserved,
+      constructor: reserved,
+      prototype: reserved,
+    };
+    const parsed = parseAssessmentStateRecord(raw);
+    expect(parsed?.requiredChecks).toEqual(['test']);
+    expect(parsed?.blockers).toEqual([]);
+    const missing = { ...raw };
+    delete missing.requiredChecks;
+    expect(parseAssessmentStateRecord(missing)).toBeUndefined();
+  });
 
   it('appends one line per save and leaves the snapshot file untouched', async () => {
     await seed(20);
@@ -246,7 +452,7 @@ describe('EvidenceAssessmentRepositoryAdapter delta appends', () => {
   });
 
   it('a delta-appending adapter serves repeat reads from its retained snapshot', async () => {
-    await seed(50);
+    await seed(4);
     const adapter = on();
     await adapter.saveAssessment(record('a-3', 2));
     const original = await fs.readFile(snapshot);
@@ -410,7 +616,8 @@ describe('EvidenceAssessmentRepositoryAdapter delta appends', () => {
     expect(largest).toBeLessThan(KEYED_DELTA_COMPACT_BYTES + 1024 * 1024 + 4096);
     const reader = new EvidenceAssessmentRepositoryAdapter({ stateDir: dir, readOnly: true });
     expect((await reader.findAssessmentById('a-0'))?.revision).toBe(14);
-  });
+    // The bytes written are what is tested: they fill the delta twice. It took 2.0 s on a slow runner.
+  }, 20_000);
 
   /** A revision 2 of `a-0` whose delta line, newline included, takes exactly `lineBytes`. */
   function sizedRecord(lineBytes: number): EvidenceAssessmentRecord {

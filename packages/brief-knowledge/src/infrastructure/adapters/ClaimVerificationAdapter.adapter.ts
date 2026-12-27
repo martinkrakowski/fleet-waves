@@ -34,7 +34,7 @@ export interface ClaimVerificationAdapterDependencies {
   readonly verify?: ClaimVerificationCallback;
   /** Restrict the procedures accepted without an injected callback. */
   readonly allowedProcedures?: readonly string[];
-  /** Root directory that bounds path inspection; absent or host means the whole host. */
+  /** Root directory that bounds path inspection; absent checks nothing. */
   readonly targetScope?: ClaimTargetScope;
 }
 
@@ -85,8 +85,8 @@ export class ClaimVerificationAdapter implements ClaimVerificationPort {
       }
       return checkScopedTarget(evidenceRef, targetPath, root);
     }
-    if (scope !== undefined && scope?.kind !== 'host') {
-      // A scope this adapter does not know never widens to the whole host.
+    if (scope?.kind !== 'host') {
+      // A missing or unknown scope never widens to the whole host.
       return { verification: 'unverified', evidenceRef: `${evidenceRef}:no-root` };
     }
 
@@ -97,8 +97,8 @@ export class ClaimVerificationAdapter implements ClaimVerificationPort {
   }
 }
 
-async function resolveClaimRoot(root: string): Promise<string | null> {
-  if (root.trim().length === 0 || !isAbsolute(root)) {
+async function resolveClaimRoot(root: unknown): Promise<string | null> {
+  if (typeof root !== 'string' || root.trim().length === 0 || !isAbsolute(root)) {
     return null;
   }
   const resolved = resolve(root);
