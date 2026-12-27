@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
-  existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync,
-  writeFileSync,
+  existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync,
+  symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
@@ -14,7 +14,8 @@ import type { CanaryRunResult } from '../release-canary.js';
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
-  return { ...actual, openSync: vi.fn(actual.openSync), rmSync: vi.fn(actual.rmSync) };
+  const { openSync, readFileSync, readSync, rmSync } = actual;
+  return { ...actual, openSync: vi.fn(openSync), readFileSync: vi.fn(readFileSync), readSync: vi.fn(readSync), rmSync: vi.fn(rmSync) };
 });
 
 const SHA = 'abcdef0123456789abcdef0123456789abcdef01';
@@ -33,6 +34,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.mocked(rmSync).mockRestore();
+  vi.mocked(readFileSync).mockRestore();
   rmSync(workDir, { recursive: true, force: true });
 });
 
@@ -190,7 +192,8 @@ describe('the stored result of a release', () => {
       'null as the root': 'null',
       'an array as the root': `[${text}]`,
       'an unknown key': changed({ extra: 1 }),
-      '__proto__': text.replace('{', '{"__proto__":{},'),
+      // A computed key: a plain one would set the prototype of this table instead of adding a case to it.
+      ['__proto__']: text.replace('{', '{"__proto__":{},'),
       'constructor': changed({ constructor: 1 }),
       'prototype': changed({ prototype: 1 }),
       'an array-like object': changed({ ...failed, leftBehind: { 0: 'api', length: 1 } }),
@@ -216,7 +219,9 @@ describe('the stored result of a release', () => {
     for (const key of Object.keys(good).filter((name) => name !== 'reason' && name !== 'laneCostUsd')) {
       broken[`null as ${key}`] = changed({ [key]: null });
     }
-    for (const [name, content] of Object.entries(broken)) expect(readAs(content), name).toBeNull();
+    expect(Object.keys(broken)).toContain('__proto__');
+    const accepted = Object.entries(broken).filter(([, content]) => readAs(content) !== null);
+    expect(accepted.map(([name]) => name)).toEqual([]);
 
     const elsewhere = join(workDir, 'elsewhere.json');
     writeFileSync(elsewhere, text);
@@ -232,6 +237,10 @@ describe('the stored result of a release', () => {
     settle(runResult());
     writeFileSync(temporaryPath(), 'in the way');
     expect(settle(fail())).toMatchObject({ outcome: 'rejected', reason: 'gate-failed', stored: false, unables: 0 });
+    expect(readdirSync(workDir)).toEqual([basename(runFolder)]);
+    // Neither is one that would read as none: it is not said to be stored.
+    settle(runResult());
+    expect(settle(fail({ leftBehind: Array.from({ length: 129 }, () => 'api') }))).toMatchObject({ stored: false });
     expect(readdirSync(workDir)).toEqual([basename(runFolder)]);
     // What was in the way is gone, so the next result is stored again.
     expect(settle(runResult())).toMatchObject({ stored: true });
@@ -285,7 +294,6 @@ describe('the token files of earlier runs', () => {
       'an unknown role': canary.ended + api.ended.replace('api', 'other'),
       'a line that is cut off': gone.slice(0, -1),
       'a field too many': gone.replace('\n', ' 1\n'),
-      'too large': gone + '\n'.repeat(4096),
     };
     const folders = Object.values(doubts).map((processes, index) => leftFolder(`20261226t1200${String(index + 10)}`, processes));
     const started = leftFolder('20261226t130000', gone);
@@ -302,8 +310,33 @@ describe('the token files of earlier runs', () => {
       expect(tokenFilesIn(all[index] ?? ''), name).toEqual(TOKEN_FILES);
     });
 
+    // One byte over the limit is refused before anything is read; the limit itself is read.
+    for (const [size, reads] of [[4096, true], [4097, false]] as const) {
+      const folder = leftFolder(`20261224t12${String(size)}`, gone.padEnd(size));
+      vi.mocked(readSync).mockClear();
+      expect(settleResult(runResult({ leftovers: [folder] }), null).tokensKept).toEqual([basename(folder)]);
+      expect(vi.mocked(readSync).mock.calls.length > 0, String(size)).toBe(reads);
+    }
+
     const many = Array.from({ length: 25 }, (_, index) => leftFolder(`20261225t1200${String(index + 10)}`, null));
     expect(settle(runResult({ leftovers: many })).tokensKept).toEqual(many.slice(0, 20).map((folder) => basename(folder)));
+  });
+
+  it('keeps the token files when the host does not say whether the processes are gone', async () => {
+    const gone = (await recordedLine('canary', 'ended')) + (await recordedLine('api', 'ended'));
+    const folder = leftFolder('20261226t120000', gone);
+    const read = vi.mocked(readFileSync).getMockImplementation();
+    // An entry that cannot be read, one that went away while it was read, and a host without `/proc`.
+    for (const [path, code] of [[/^\/proc\/\d+\/stat$/, 'EACCES'], [/^\/proc\/\d+\/stat$/, 'ESRCH'], [/^\/proc\//, 'ENOENT']] as const) {
+      vi.mocked(readFileSync).mockImplementation(((...args: Parameters<typeof readFileSync>) => {
+        if (path.test(String(args[0]))) throw Object.assign(new Error('refused'), { code });
+        return read?.(...args);
+      }) as typeof readFileSync);
+      expect(settle(runResult({ leftovers: [folder] })).tokensKept, code).toEqual([basename(folder)]);
+      expect(tokenFilesIn(folder), code).toEqual(TOKEN_FILES);
+    }
+    vi.mocked(readFileSync).mockRestore();
+    expect(settle(runResult({ leftovers: [folder] })).tokensKept).toEqual([]);
   });
 
   it('never follows or removes a link and leaves a folder with another name alone', async () => {
