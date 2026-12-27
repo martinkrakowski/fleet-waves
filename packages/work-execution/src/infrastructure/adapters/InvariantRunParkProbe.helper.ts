@@ -15,7 +15,7 @@
 
 import { types } from 'node:util';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
-import { gateJobKey, runnerHasHostName } from '../../domain/execution-records.js';
+import { gateJobKey, isSecondRunMarkerEntryId, runnerHasHostName } from '../../domain/execution-records.js';
 import { LANE_RUN_TERMINAL_STATES } from '../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunRepositoryPort } from '../../application/ports/out/LaneRunRepositoryPort.out-port.js';
 import type { LaneRunJournalPort } from '../../application/ports/out/LaneRunJournalPort.out-port.js';
@@ -239,6 +239,7 @@ const ACCEPT_ENTRY_ID = /^(.+?):accept:([0-9a-f]{40}|[0-9a-f]{64})(?:\/g(\d{1,2}
 /**
  * The gate job key of an attempt's latest gate evaluation, from its action-journal entries: the accept entry
  * with the newest `recordedAtIso` names the head and the gate run (`<attemptId>:accept:<head>[/g<N>]:<step>`).
+ * The second-run markers name no gate job and are passed over.
  * `null`: the attempt has stored no accept entry, so it has started no gate job. `'malformed'`: an entry that
  * claims to be an accept entry has no readable time, so the key cannot be trusted. Own data properties only.
  */
@@ -247,6 +248,7 @@ export function latestGateJobKey(entries: readonly unknown[], attemptId: string)
   for (const entry of entries) {
     const id = ownValue(entry, 'id');
     if (typeof id !== 'string' || !id.startsWith(attemptId + ':accept:')) continue;
+    if (isSecondRunMarkerEntryId(id, attemptId)) continue;
     const match = ACCEPT_ENTRY_ID.exec(id);
     const at = ownValue(entry, 'recordedAtIso');
     if (match === null || match[1] !== attemptId || !isZonedIsoDateTime(at)) return 'malformed';
