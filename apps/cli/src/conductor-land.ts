@@ -13,7 +13,7 @@
 
 import { types } from 'node:util';
 
-import { underlyingModelFamily } from '@fleet/installation';
+import { findMergeRepository, underlyingModelFamily } from '@fleet/installation';
 import type { IsProxy } from '@fleet/shared';
 import {
   AdoptLandingUseCase,
@@ -207,7 +207,7 @@ async function readLandAdoptionMode(
   try {
     const answer = await runtime.daemon.mergePolicy.readMergePolicy();
     if (answer.outcome !== 'known') return null;
-    const entry = answer.repositories.find((candidate) => candidate.owner === repository.owner && candidate.repo === repository.repo);
+    const entry = findMergeRepository(answer.repositories, `${repository.owner}/${repository.repo}`);
     if (entry === undefined) return null;
     return entry.landAdoption ?? 'off';
   } catch {

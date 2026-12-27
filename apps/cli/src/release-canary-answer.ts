@@ -57,7 +57,7 @@ export function textField(record: Rec, key: string): string | null {
   return typeof value === 'string' ? value : null;
 }
 
-function hasReservedKey(value: unknown): boolean {
+export function hasReservedKey(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(hasReservedKey);
   const record = asRec(value);
   if (record === null) return false;
