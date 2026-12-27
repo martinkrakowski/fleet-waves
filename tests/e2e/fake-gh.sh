@@ -11,7 +11,8 @@
 #   gh api graphql         graphql.fail      -> stderr text, exit 1
 #                          graphql.empty     -> no output, exit 0
 #                          graphql.malformed -> non-JSON on stdout, exit 0
-#                          graphql.delay     -> seconds to sleep before answering
+#                          graphql.hang      -> never answers; ends when it is stopped
+#                          graphql.hold      -> answers once graphql.go exists (at most 100 s)
 #                          contextsAfter=<c> -> graphql.contexts-<c>.json
 #                          threadsAfter=<t>  -> graphql.threads-<t>.json
 #                          number=<n>        -> graphql.<n>.json
@@ -108,9 +109,15 @@ graphql_fixture() {
 }
 
 answer_graphql() {
-  if [ -f "$dir/graphql.delay" ]; then
-    sleep "$(cat "$dir/graphql.delay")"
+  if [ -f "$dir/graphql.hang" ]; then
+    exec sleep 300
   fi
+  held=0
+  while [ -f "$dir/graphql.hold" ] && [ ! -e "$dir/graphql.go" ]; do
+    [ "$held" -lt 1000 ] || { echo 'fake-gh: graphql was held for 100 s and never released' >&2; exit 1; }
+    sleep 0.1
+    held=$((held + 1))
+  done
   if [ -f "$dir/graphql.fail" ]; then
     echo 'fake-gh: graphql failed' >&2
     exit 1
