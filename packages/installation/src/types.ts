@@ -537,7 +537,7 @@ export interface ConductorPolicy {
   readonly codeReviewBesideBriefCheck?: boolean;
   /**
    * Whether a review after a fix round may keep some new findings on earlier lines as follow-ups; default false.
-   * Nothing reads it yet. Remove the key before rolling back to a build that does not know it: that
+   * No review uses it yet. Remove the key before rolling back to a build that does not know it: that
    * build refuses the whole installation as invalid because of the unknown key.
    */
   readonly convergingReviews?: boolean;
