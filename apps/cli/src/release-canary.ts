@@ -4,10 +4,10 @@
  * gets only the named variables; no value of them is read, printed or stored. The output of a child is kept within
  * its limit while it streams, and every child is ended with its whole process group. Before the answer, and also when
  * a signal ends the canary, every run in its own state folder is stopped and the API of the build is closed. The run
- * folder is removed after a pass and kept otherwise, for someone to read. The worktree of the run always stays.
+ * folder and the worktree of the run always stay: a later clean-up of the run needs the state in the folder.
  */
 
-import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { types } from 'node:util';
 
@@ -150,7 +150,7 @@ export interface CanaryRunResult {
   readonly seconds: number;
   /** The cost of the lane; `null` when it is not known, never 0. */
   readonly laneCostUsd: number | null;
-  /** The folder of this run, kept for someone to read; `null` when it is gone after a pass or was never made. */
+  /** The folder of this run, which always stays; `null` when none was made. */
   readonly runFolder: string | null;
   /** What the canary started and did not see end: `run:<id>`, `runs-unknown` when the runs cannot be read, `api`. */
   readonly leftBehind: readonly string[];
@@ -719,16 +719,6 @@ interface Outcome {
 
 const withoutCost = (parts: RunParts): Outcome => ({ parts, laneCostUsd: null });
 
-/** Removes the run folder that this run made; the folder when something of it is left. */
-function removeRunFolder(runFolder: string): string | null {
-  try {
-    rmSync(runFolder, { recursive: true, force: true });
-    return hasEntry(runFolder) ? runFolder : null;
-  } catch {
-    return runFolder;
-  }
-}
-
 /** Registers the project and the work order of the test and probes the dispatcher host. */
 async function register(api: CanaryApi, prepared: Prepared, requests: CanaryRequests): Promise<RunParts> {
   const project = await api.registerProject(requests.project);
@@ -813,9 +803,7 @@ async function runUntil(input: CanaryRunInput, signal: AbortSignal): Promise<Can
   const { parts, laneCostUsd, leftBehind } = await runInFolder(input, prepared, signal);
   const { result, reason, review } = canaryVerdict({ guard: 'ok', ...parts, leftRunning: leftBehind.length > 0 });
   const seconds = Math.max(0, Math.round((deps.clock.now() - startedAt) / 1000));
-  // A pass has seen the end of everything that wrote to the folder.
-  const kept = result === 'pass' ? removeRunFolder(prepared.runFolder) : prepared.runFolder;
-  return { result, reason, review, sha, seconds, laneCostUsd, runFolder: kept, leftBehind, leftovers };
+  return { result, reason, review, sha, seconds, laneCostUsd, runFolder: prepared.runFolder, leftBehind, leftovers };
 }
 
 /**

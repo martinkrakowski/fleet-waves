@@ -400,11 +400,12 @@ describe("the release canary against the built command line and API", () => {
         { kind: "code-review", result: "pass" },
       ],
     });
-    expect(result).toMatchObject({ result: "pass", reason: null, review: "pass", runFolder: null, leftBehind: [], leftovers: [] });
+    expect(result).toMatchObject({ result: "pass", reason: null, review: "pass", leftBehind: [], leftovers: [] });
     expect(new Set(children.map((child) => child.exitCode))).toEqual(new Set([0]));
-    // The gate ran as a job of its own, and its folder was inside the run folder, which is gone after the pass.
+    // The gate ran as a job of its own, and its folder was inside the run folder, which stays with its state.
     expect(gateJobs).not.toEqual([]);
-    expect(readdirSync(at("work"))).toEqual([]);
+    expect(readdirSync(at("work")).map((name) => at("work", name))).toEqual([result.runFolder]);
+    expect(readdirSync(path.join(result.runFolder ?? "", "state"))).not.toEqual([]);
     expectNothingOutside();
     expect(readdirSync(root).filter((name) => !before.includes(name))).toEqual(["clients.log", "pass-ended", "reviewed", "sessions.log"]);
   }, 300_000);
