@@ -11,6 +11,7 @@ import { closeWorkOrderCommand } from './conductor-close-work-order.js';
 import { drainCheckCommand } from './conductor-drain-check.js';
 import { haltLiftIfCommand } from './conductor-halt-lift.js';
 import { parkLabelCommand } from './conductor-park-label.js';
+import { parkedHoldsCommand } from './conductor-parked-holds.js';
 import { passHealthCommand } from './conductor-pass-health.js';
 import { readyUnitsCommand } from './conductor-ready-units.js';
 import { refreshSeatPlanCommand } from './conductor-refresh-seat-plan.js';
@@ -162,16 +163,28 @@ was recorded, 1 when refused or not recorded and 2 on a usage error.`,
   },
   {
     name: 'status',
-    usage: ['fleet-v2 conductor status --summary'],
+    usage: ['fleet-v2 conductor status --summary', 'fleet-v2 conductor status --parked-holds'],
     help: `conductor status --summary is read-only: it counts what the unfinished runs are doing now,
 in total and per host: coding (a model session is started), checking (collect, gate, review,
 acceptance, CI), waiting (queued for a slot or for the merge) and parked, with the slots
 held and the configured lane limits. An unfinished run is not a busy lane: only coding
 counts as one. The field line holds the same numbers as one sentence. It takes no other argument,
 prints one JSON document and exits 0, or 2 on a usage error. conductor status --live lists the
-unfinished runs themselves.`,
-    claims: (argv) => argv.includes('--summary'),
-    run: (argv, io, runtime, options) => statusSummaryCommand(argv, io, runtime, options),
+unfinished runs themselves.
+
+conductor status --parked-holds is read-only: it lists the parked runs that others wait for, with
+the waiting work orders, the files, the minutes and the command that closes the run. A run gives
+its files back when it is closed; a stop ends its order as stopped, and an order that waits for the
+merge needs close-work-order instead, which takes only the run's own pull request or branch.
+Both are refused while a driver lease is live.
+landed is yes when the run's own head is on its base branch, no when it is not (the work may have
+landed as another commit) and unknown when that cannot be read. It exits 0, 1 when a store cannot
+be read and 2 on a usage error. A live pass names the same runs as parkedHolds, without landed.`,
+    claims: (argv) => argv.includes('--summary') || argv.includes('--parked-holds'),
+    run: (argv, io, runtime, options) =>
+      argv.includes('--summary')
+        ? statusSummaryCommand(argv, io, runtime, options)
+        : parkedHoldsCommand(argv, io, runtime, options),
   },
   {
     name: 'waiting-starts',

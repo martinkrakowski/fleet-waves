@@ -39,6 +39,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor release-start --drop <workOrderId>
        fleet-v2 conductor review-job run --job <abs dir> --request-id <id> --attempt <id> --head <sha> --kind <kind> --digest <sha256>
        fleet-v2 conductor status --summary
+       fleet-v2 conductor status --parked-holds
        fleet-v2 conductor waiting-starts
        fleet-v2 conductor watch <runId> [--once] [--json] [--cursor <n>] [--poll-ms <n>]
 
@@ -120,6 +121,15 @@ held and the configured lane limits. An unfinished run is not a busy lane: only 
 counts as one. The field line holds the same numbers as one sentence. It takes no other argument,
 prints one JSON document and exits 0, or 2 on a usage error. conductor status --live lists the
 unfinished runs themselves.
+
+conductor status --parked-holds is read-only: it lists the parked runs that others wait for, with
+the waiting work orders, the files, the minutes and the command that closes the run. A run gives
+its files back when it is closed; a stop ends its order as stopped, and an order that waits for the
+merge needs close-work-order instead, which takes only the run's own pull request or branch.
+Both are refused while a driver lease is live.
+landed is yes when the run's own head is on its base branch, no when it is not (the work may have
+landed as another commit) and unknown when that cannot be read. It exits 0, 1 when a store cannot
+be read and 2 on a usage error. A live pass names the same runs as parkedHolds, without landed.
 
 conductor waiting-starts is read-only: it prints every waiting start record (ids, tier,
 status, codes and times) as one JSON document, exits 0, 1 when the store cannot be read and
