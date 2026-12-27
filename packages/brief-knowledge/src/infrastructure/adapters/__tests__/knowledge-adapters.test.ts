@@ -2,7 +2,7 @@
 import * as fsPromises from 'node:fs/promises';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { VerifyClaimRequest } from '../../../application/ports/out/ClaimVerificationPort.out-port.js';
 import type { KnowledgeEntryRecord } from '../../../domain/knowledge-records.js';
@@ -306,7 +306,7 @@ describe('ClaimVerificationAdapter', () => {
     const stateDir = await makeTempStateDir();
     const targetPath = join(stateDir, 'cache.ts');
     await writeFile(targetPath, 'export const cache = new Map();\n', 'utf8');
-    const adapter = new ClaimVerificationAdapter();
+    const adapter = new ClaimVerificationAdapter({ targetScope: { kind: 'host' } });
 
     const result = await adapter.verifyClaim({
       entryId: 'entry-1',
@@ -321,7 +321,7 @@ describe('ClaimVerificationAdapter', () => {
 
   it('contradicts when the inspected path is missing', async () => {
     const stateDir = await makeTempStateDir();
-    const adapter = new ClaimVerificationAdapter();
+    const adapter = new ClaimVerificationAdapter({ targetScope: { kind: 'host' } });
 
     const result = await adapter.verifyClaim({
       entryId: 'entry-1',
@@ -395,11 +395,27 @@ describe('ClaimVerificationAdapter with a target scope', () => {
     return new ClaimVerificationAdapter({ targetScope: { kind: 'root', root } });
   }
 
+  it('answers no-root alike for an existing and a missing path without a scope', async () => {
+    const dir = await makeTempStateDir();
+    const existingPath = join(dir, 'file.txt');
+    await writeFile(existingPath, 'data', 'utf8');
+    const missingPath = join(dir, 'missing.txt');
+    const adapter = new ClaimVerificationAdapter();
+
+    for (const targetPath of [existingPath, missingPath]) {
+      vi.clearAllMocks();
+      const result = await adapter.verifyClaim(makeRequest({ targetPath }));
+      expect(result).toEqual({ verification: 'unverified', evidenceRef: `${base}:no-root` });
+      expect(vi.mocked(fsPromises.stat)).not.toHaveBeenCalled();
+      expect(vi.mocked(fsPromises.lstat)).not.toHaveBeenCalled();
+    }
+  });
+
   it('answers no-root for an unusable root', async () => {
     const rootDir = await makeTempStateDir();
     const filePath = join(rootDir, 'file.txt');
     await writeFile(filePath, 'data', 'utf8');
-    const resolvesToHostRoot = resolve(tmpdir(), ...Array.from({ length: 8 }, () => '..'));
+    const resolvesToHostRoot = `${tmpdir()}/${'../'.repeat(8)}`;
 
     const cases: readonly { readonly root: string; readonly readsRoot: boolean }[] = [
       { root: '   ', readsRoot: false },
@@ -442,10 +458,17 @@ describe('ClaimVerificationAdapter with a target scope', () => {
       join(rootDir, 'a'.repeat(4097)),
     ];
 
-    for (const targetPath of targets) {
-      const result = await adapter.verifyClaim(makeRequest({ targetPath }));
-      expect(result).toEqual({ verification: 'unverified', evidenceRef: `${base}:refused-target` });
-      expect(result.evidenceRef).not.toContain(basename(targetPath));
+    // A relative target whose resolution would pass the prefix check.
+    const originalCwd = process.cwd();
+    process.chdir(rootDir);
+    try {
+      for (const targetPath of targets) {
+        const result = await adapter.verifyClaim(makeRequest({ targetPath }));
+        expect(result).toEqual({ verification: 'unverified', evidenceRef: `${base}:refused-target` });
+        expect(result.evidenceRef).not.toContain(basename(targetPath));
+      }
+    } finally {
+      process.chdir(originalCwd);
     }
     expect(vi.mocked(fsPromises.lstat)).not.toHaveBeenCalled();
   });
@@ -464,17 +487,14 @@ describe('ClaimVerificationAdapter with a target scope', () => {
     expect(vi.mocked(fsPromises.lstat)).not.toHaveBeenCalled();
   });
 
-  it('inspects any path of the host under the host scope, as it does without a scope', async () => {
+  it('inspects any path of the host under the host scope', async () => {
     const dir = await makeTempStateDir();
     const filePath = join(dir, 'file.txt');
     const linkPath = join(dir, 'link.txt');
     const missingPath = join(dir, 'missing.txt');
     await writeFile(filePath, 'data', 'utf8');
     await symlink(filePath, linkPath, 'file');
-    const adapters = [
-      new ClaimVerificationAdapter({ targetScope: { kind: 'host' } }),
-      new ClaimVerificationAdapter(),
-    ];
+    const adapters = [new ClaimVerificationAdapter({ targetScope: { kind: 'host' } })];
 
     for (const adapter of adapters) {
       for (const targetPath of [filePath, linkPath, `${dir}/../${basename(dir)}/file.txt`, '/', '.']) {
@@ -486,6 +506,22 @@ describe('ClaimVerificationAdapter with a target scope', () => {
       const none = await adapter.verifyClaim(makeRequest());
       expect(none).toEqual({ verification: 'unverified', evidenceRef: `${base}:no-target` });
     }
+  });
+
+  it('answers no-root for a root scope whose root is not a string', async () => {
+    const dir = await makeTempStateDir();
+    const targetPath = join(dir, 'file.txt');
+    await writeFile(targetPath, 'data', 'utf8');
+
+    for (const root of [undefined, null, 123, {}]) {
+      const adapter = new ClaimVerificationAdapter({
+        targetScope: { kind: 'root', root } as unknown as ClaimTargetScope,
+      });
+      const result = await adapter.verifyClaim(makeRequest({ targetPath }));
+      expect(result).toEqual({ verification: 'unverified', evidenceRef: `${base}:no-root` });
+    }
+    expect(vi.mocked(fsPromises.stat)).not.toHaveBeenCalled();
+    expect(vi.mocked(fsPromises.lstat)).not.toHaveBeenCalled();
   });
 
   it('answers no-root and reads nothing for a scope of an unknown kind', async () => {

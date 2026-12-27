@@ -564,7 +564,10 @@ describe("configured compositions execute real operations", () => {
 
   it("knowledge composition captures, checks, accepts, publishes and supersedes keepers", async () => {
     const stateDir = await makeTempDir();
-    const knowledge = createConfiguredKnowledgeComposition({ stateDir });
+    const knowledge = createConfiguredKnowledgeComposition({
+      stateDir,
+      claimCheckRoot: process.cwd(),
+    });
 
     const captured = await knowledge.captureCompletedAttemptNotes.execute(NOTES_REQUEST);
     expect(captured.outcome).toBe("captured");
@@ -578,7 +581,7 @@ describe("configured compositions execute real operations", () => {
       checkId: "check-1",
       checkerId: "checker-1",
       procedureName: "confirm-path-exists",
-      targetPath: process.cwd(),
+      targetPath: path.join(process.cwd(), "package.json"),
     });
     expect(checked.outcome).toBe("checked");
 
@@ -624,7 +627,7 @@ describe("configured compositions execute real operations", () => {
       checkId: "check-2",
       checkerId: "checker-1",
       procedureName: "confirm-path-exists",
-      targetPath: process.cwd(),
+      targetPath: path.join(process.cwd(), "package.json"),
     });
     await knowledge.decideKnowledgeDisposition.execute({
       entryId: newerEntryId,
@@ -987,7 +990,7 @@ describe("configured compositions execute real operations", () => {
 
   it("runtime wiring delegates work-context decisions to the knowledge context", async () => {
     const stateDir = await makeTempDir();
-    configureFleetApiRuntime({ stateDir });
+    configureFleetApiRuntime({ stateDir, env: { FLEET_CLAIM_CHECK_ROOT: process.cwd() } });
 
     // The work-order guard needs a profile; register one through the runtime's
     // operator context first.
@@ -1006,7 +1009,7 @@ describe("configured compositions execute real operations", () => {
       checkId: "check-brief-1",
       checkerId: "checker-1",
       procedureName: "confirm-path-exists",
-      targetPath: process.cwd(),
+      targetPath: path.join(process.cwd(), "package.json"),
     });
     expect(checked.outcome).toBe("checked");
 
@@ -1080,6 +1083,84 @@ describe("configured compositions execute real operations", () => {
           selection.decisionBecause === "accepted by the orchestrator",
       ),
     ).toBe(true);
+  });
+
+  it("checks claims under the root named by the environment", async () => {
+    const stateDir = await makeTempDir();
+    configureFleetApiRuntime({ stateDir, env: { FLEET_CLAIM_CHECK_ROOT: process.cwd() } });
+
+    const captured = await getKnowledgeComposition().captureCompletedAttemptNotes.execute(
+      NOTES_REQUEST,
+    );
+    expect(captured.outcome).toBe("captured");
+    if (captured.outcome !== "captured") return;
+    const entryId = captured.candidateEntries[0]?.id ?? "";
+    const insidePath = path.join(process.cwd(), "package.json");
+    const outsidePath = path.join(tmpdir(), "outside-root.txt");
+
+    const inside = await getKnowledgeComposition().checkKnowledgeClaim.execute({
+      entryId,
+      checkId: "check-root-inside",
+      checkerId: "checker-1",
+      procedureName: "confirm-path-exists",
+      targetPath: insidePath,
+    });
+    expect(inside.outcome).toBe("checked");
+    if (inside.outcome !== "checked") return;
+    expect(inside.check).toEqual({
+      id: "check-root-inside",
+      entryId,
+      checkerId: "checker-1",
+      procedureName: "confirm-path-exists",
+      verification: "supported",
+      evidenceRef: `claim-check:${entryId}:confirm-path-exists:${insidePath}`,
+      checkedAtIso: expect.any(String),
+    });
+
+    const outside = await getKnowledgeComposition().checkKnowledgeClaim.execute({
+      entryId,
+      checkId: "check-root-outside",
+      checkerId: "checker-1",
+      procedureName: "confirm-path-exists",
+      targetPath: outsidePath,
+    });
+    expect(outside.outcome).toBe("checked");
+    if (outside.outcome !== "checked") return;
+    expect(outside.check.verification).toBe("unverified");
+    expect(outside.check.evidenceRef).toBe(
+      `claim-check:${entryId}:confirm-path-exists:refused-target`,
+    );
+  });
+
+  it("checks nothing when the environment names no root", async () => {
+    const stateDir = await makeTempDir();
+    configureFleetApiRuntime({ stateDir, env: {} });
+
+    const captured = await getKnowledgeComposition().captureCompletedAttemptNotes.execute(
+      NOTES_REQUEST,
+    );
+    expect(captured.outcome).toBe("captured");
+    if (captured.outcome !== "captured") return;
+    const entryId = captured.candidateEntries[0]?.id ?? "";
+
+    for (const [checkId, targetPath] of [
+      ["check-no-root-existing", path.join(process.cwd(), "package.json")],
+      ["check-no-root-missing", path.join(stateDir, "missing.txt")],
+    ] as const) {
+      const checked = await getKnowledgeComposition().checkKnowledgeClaim.execute({
+        entryId,
+        checkId,
+        checkerId: "checker-1",
+        procedureName: "confirm-path-exists",
+        targetPath,
+      });
+      expect(checked.outcome).toBe("checked");
+      if (checked.outcome !== "checked") return;
+      expect(checked.check.verification).toBe("unverified");
+      expect(checked.check.evidenceRef).toBe(
+        `claim-check:${entryId}:confirm-path-exists:no-root`,
+      );
+    }
   });
 });
 
