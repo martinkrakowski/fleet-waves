@@ -7,9 +7,13 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
+  appendTailEvent,
+  emptyTailBuffer,
+  initialConsoleState,
   MAX_FRAME_BYTES,
   parseTailFrame,
   readConsoleTargets,
+  reduceConsoleState,
 } from "./console-view";
 
 const CONSOLE_DIR = join(import.meta.dirname);
@@ -74,6 +78,32 @@ describe("Console page wiring", () => {
     expect(client).toContain("malformed frame");
     expect(client.match(/aria-live=/g)).toHaveLength(1);
     expect(client).toContain('aria-live="polite"');
+  });
+
+  it("makes an incoming row available in a new snapshot while following", () => {
+    const target = "attempt-1";
+    const connecting = reduceConsoleState(initialConsoleState, { type: "connect" }, [target]);
+    const open = reduceConsoleState(connecting, { type: "open" }, [target]);
+    const afterRow = reduceConsoleState(open, { type: "tail-row" }, [target]);
+
+    expect(afterRow).not.toBe(open);
+    expect(afterRow).toMatchObject({ phase: "open", following: true, newLines: 0 });
+
+    const parsed = parseTailFrame("tail", tailData());
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) {
+      throw new Error("expected the row to decode");
+    }
+    const buffer = appendTailEvent(emptyTailBuffer, parsed.frame, [target]);
+    expect(buffer.rows).toEqual([parsed.frame]);
+
+    const snapshot = client.indexOf("const buffer = rows.kind");
+    const visibleRowsAt = client.indexOf("const visible = buffer === null");
+    const renderRowsAt = client.indexOf("{visible.map(({ row, index }) => {");
+    expect(snapshot).toBeGreaterThan(-1);
+    expect(visibleRowsAt).toBeGreaterThan(snapshot);
+    expect(renderRowsAt).toBeGreaterThan(visibleRowsAt);
+    expect(client.slice(renderRowsAt)).toContain("<RowBody row={row}");
   });
 
   it("renders row text in pre with named state and absolute times", () => {
