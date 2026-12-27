@@ -14,6 +14,8 @@
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 
+import { repositorySpellings } from '@fleet/shared';
+
 import type {
   MergeQueueDropCommand,
   MergeQueueEnqueueCommand,
@@ -220,6 +222,26 @@ type MergeMutationDecision =
   | MergeRetryDecision
   | MergeTransitionDecision;
 
+/**
+ * The digests a scoped list filters by: the digest of the repository as given,
+ * then the digest of every other spelling of its slug (the renamed repository
+ * and its earlier name are one). A look-alike slug stands alone, so its set
+ * holds only its own digest.
+ */
+function listTargetDigests(repository: { readonly owner: string; readonly repo: string }): ReadonlySet<string> {
+  const digests = new Set<string>([mergeQueueRepositoryDigest(repository)]);
+  for (const spelling of repositorySpellings(`${repository.owner}/${repository.repo}`)) {
+    const separator = spelling.indexOf('/');
+    if (separator === -1) {
+      continue;
+    }
+    digests.add(
+      mergeQueueRepositoryDigest({ owner: spelling.slice(0, separator), repo: spelling.slice(separator + 1) }),
+    );
+  }
+  return digests;
+}
+
 export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
   private inMemoryEntries: readonly MergeQueueEntryRecord[] = [];
 
@@ -310,25 +332,25 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
    * `LIST_QUERY_REPOSITORY_ALLOWED_KEYS.length` on `repository`).
    */
   async listMergeEntries(query: MergeQueueListQuery): Promise<readonly MergeQueueEntryRecord[]> {
-    const targetDigest = this.readListTargetDigest(query);
+    const targetDigests = this.readListTargetDigests(query);
     const target = this.statePath;
     const entries = target === null ? this.inMemoryEntries : await this.readRecordsFromDisk(target);
-    if (targetDigest === undefined) {
+    if (targetDigests === undefined) {
       return target === null ? [...entries] : entries;
     }
-    return entries.filter((entry) => entry.repoDigest === targetDigest);
+    return entries.filter((entry) => targetDigests.has(entry.repoDigest));
   }
 
   /**
-   * The digest to filter by, or `undefined` when the list is unscoped.
+   * The digests to filter by, or `undefined` when the list is unscoped.
    * Reflective reads sit inside the try so a throwing Proxy trap becomes
    * `MergeQueueDeadlineError` and never reaches the store. `instanceof` walks
    * the caught value's prototype, so it sits in its own try: a Proxy whose
    * `getPrototypeOf` trap throws is not a `MergeQueueDeadlineError`.
    */
-  private readListTargetDigest(query: MergeQueueListQuery): string | undefined {
+  private readListTargetDigests(query: MergeQueueListQuery): ReadonlySet<string> | undefined {
     try {
-      return this.readListTargetDigestUnchecked(query);
+      return this.readListTargetDigestsUnchecked(query);
     } catch (error: unknown) {
       let isDeadlineError = false;
       try {
@@ -343,7 +365,7 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
     }
   }
 
-  private readListTargetDigestUnchecked(query: unknown): string | undefined {
+  private readListTargetDigestsUnchecked(query: unknown): ReadonlySet<string> | undefined {
     if (!isPlainQueryObject(query)) {
       throw new MergeQueueDeadlineError();
     }
@@ -367,8 +389,7 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
       return undefined;
     }
     const repository = readQueryRepository(repositoryDescriptor.value);
-    const targetDigest = mergeQueueRepositoryDigest(repository);
-    return targetDigest;
+    return listTargetDigests(repository);
   }
 
   /**

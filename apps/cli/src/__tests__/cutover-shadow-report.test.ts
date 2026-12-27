@@ -634,4 +634,69 @@ describe('cutover shadow report (CO32)', () => {
     expect(body.shell.batchesEnabledLines).toBeNull();
     expect(result.out).not.toContain(stateDir);
   });
+
+  it('the enqueue set counts a pull request held under both names once', async () => {
+    const stateDir = mkdtempSync(path.join(tmpdir(), 'fleet-cli-cutover-'));
+    tempStateDirs.push(stateDir);
+    const runtime = createFleetCliRuntime({ stateDir });
+    // One pull request and head live under both names of the repository, as
+    // two separate state directories put in one list would hold. The store is
+    // seeded directly (never enqueued twice in one store). The shell holds the
+    // pull request once, so both sides must count it once and compare equal.
+    const names = ['fleet-v2', 'fleet-waves'] as const;
+    const entries = names.map((repo, index) => ({
+      version: 1,
+      entryId: ulid(index + 1),
+      repository: { owner: 'martinkrakowski', repo },
+      repoDigest: createHash('sha256').update(`martinkrakowski/${repo}`, 'utf8').digest('hex').slice(0, 12),
+      pullRequest: 7,
+      headOid: HEAD_A,
+      state: 'queued',
+      reason: null,
+      attempt: 0,
+      notBeforeIso: null,
+      enqueuedAtIso: '2026-11-01T10:00:00.000Z',
+      enqueuedBy: 'cli',
+      supersedes: null,
+      runId: null,
+      attemptId: null,
+      workOrderId: null,
+      tier: 2,
+      verifiedHeadOid: null,
+      verifiedBy: null,
+      policyRevision: null,
+      premergeReceiptHeadOid: null,
+      veto: null,
+      mergeCommitOid: null,
+      mergedAtIso: null,
+      revision: 1,
+    }));
+    await fs.writeFile(path.join(stateDir, 'merge-queue.json'), JSON.stringify(entries));
+    await fs.writeFile(path.join(stateDir, 'queue'), `7 ${HEAD_A} main\n`);
+
+    const result = await cli(runtime, [
+      'cutover',
+      'shadow',
+      'report',
+      '--repository',
+      'martinkrakowski/fleet-waves',
+      '--legacy-state-dir',
+      stateDir,
+    ]);
+    expect(result.code).toBe(0);
+    const body = JSON.parse(result.out) as {
+      outcome: string;
+      equal: boolean;
+      compared: number;
+      fleetCount: number;
+      shellCount: number;
+      divergences: Array<{ key: string; code: string }>;
+    };
+    expect(body.outcome).toBe('completed');
+    expect(body.equal).toBe(true);
+    expect(body.compared).toBe(1);
+    expect(body.fleetCount).toBe(1);
+    expect(body.shellCount).toBe(1);
+    expect(body.divergences).toEqual([]);
+  });
 });
