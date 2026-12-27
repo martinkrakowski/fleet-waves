@@ -1193,6 +1193,8 @@ export async function performReview(
     ...(briefText !== undefined ? { briefText, briefManifestRaw, briefPackageDigest } : {}),
     ...(reReview !== undefined ? { reReview: reReview.context } : {}),
     ...(reservedScope !== undefined ? { reservedScope } : {}),
+    // A brief check reads a brief, not a change, so only the other two kinds carry the tier.
+    ...(decision.step !== 'brief-check' ? { tier: record.tier } : {}),
     nowIso: request.nowIso,
   };
   if (reviewJobs !== null) {
