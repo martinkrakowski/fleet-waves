@@ -9,6 +9,8 @@
  * so the owner resolves them. Application-level: it depends on ports only.
  */
 
+import { sameRepositoryRef } from '@fleet/shared';
+
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { ForgeReadPort, PullRequestRef } from '../../ports/out/ForgeReadPort.out-port.js';
 import { classifyInterruptedIntent } from '../../../domain/lane-run-uncertain.js';
@@ -20,6 +22,8 @@ import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunResult, refusedResult } from './step-context.js';
+import { chooseRunEntry } from './merge-enqueue.js';
+import type { QueueEntryView } from './merge-enqueue.js';
 
 type ReconcileDecision = Extract<LaneRunDecision, { kind: 'reconcile' }>;
 
@@ -284,7 +288,7 @@ async function observePush(
 }
 
 /** What one merge-queue read established about the run's head. */
-type QueueHeadObservation =
+export type QueueHeadObservation =
   | { readonly kind: 'done' }      // an entry merged or still live at the head
   | { readonly kind: 'absent' }    // read cleanly; nothing merged or live at the head
   | { readonly kind: 'unavailable' }
@@ -312,7 +316,7 @@ async function observeMergeEnqueue(
   if (typeof headSha !== 'string' || !HEX_40_PATTERN.test(headSha)) {
     return 'unavailable';
   }
-  const queue = await queueEntryAtHead(ctx, request, headSha);
+  const queue = await queueEntryAtHead(ctx, request, headSha, record.prNumber, record.runId);
   if (queue.kind === 'done') {
     return 'proves-done';
   }
@@ -333,11 +337,84 @@ async function observeMergeEnqueue(
   return queue.kind === 'absent' ? 'proves-not-done' : 'unavailable';
 }
 
-/** One `listMergeEntries` read, walked bounded: what the queue holds at `headSha`. */
-async function queueEntryAtHead(
+/** One validated queue entry at the run's head, decoded from a snapshot. */
+interface QueueEntryAtHead {
+  readonly entryId: string;
+  readonly state: string;
+  readonly reason: string | null;
+  readonly supersedes: string | null;
+  readonly headOid: string;
+  readonly pullRequest: number;
+  readonly repository: { readonly owner: string; readonly repo: string };
+  readonly runId: string | null;
+}
+
+/** A repository pair from a snapshotted field: both parts strings, else null. */
+function readEntryRepository(value: unknown): { readonly owner: string; readonly repo: string } | null {
+  const snapshot = snapshotEntry(value);
+  if (snapshot === null) {
+    return null;
+  }
+  const owner = snapshot['owner'];
+  const repo = snapshot['repo'];
+  if (typeof owner !== 'string' || typeof repo !== 'string') {
+    return null;
+  }
+  return { owner, repo };
+}
+
+/** One snapshotted entry at the run's head, or null when any required field is malformed. */
+function readQueueEntryAtHead(entry: Record<string, unknown>): QueueEntryAtHead | null {
+  const headOid = entry['headOid'];
+  const state = entry['state'];
+  const pullRequest = entry['pullRequest'];
+  const entryId = entry['entryId'];
+  const supersedes = entry['supersedes'];
+  const runId = entry['runId'];
+  const reason = entry['reason'];
+  const repository = readEntryRepository(entry['repository']);
+  if (
+    typeof headOid !== 'string' ||
+    typeof state !== 'string' ||
+    !MERGE_QUEUE_ENTRY_STATES.includes(state as (typeof MERGE_QUEUE_ENTRY_STATES)[number]) ||
+    typeof pullRequest !== 'number' ||
+    !Number.isFinite(pullRequest) ||
+    repository === null ||
+    typeof entryId !== 'string' ||
+    (supersedes !== null && typeof supersedes !== 'string') ||
+    (runId !== null && typeof runId !== 'string') ||
+    (reason !== null && typeof reason !== 'string')
+  ) {
+    return null;
+  }
+  return { entryId, state, reason, supersedes, headOid, pullRequest, repository, runId };
+}
+
+function queueEntryViewOf(entry: QueueEntryAtHead, repository: { readonly owner: string; readonly repo: string }): QueueEntryView {
+  return {
+    entryId: entry.entryId,
+    state: entry.state,
+    reason: entry.reason,
+    supersedes: entry.supersedes,
+    headOid: entry.headOid,
+    runId: entry.runId,
+    underRunName: repository.owner === entry.repository.owner && repository.repo === entry.repository.repo,
+  };
+}
+
+/**
+ * One `listMergeEntries` read, walked bounded: what the queue holds at `headSha`
+ * for the run's pull request. Own-name merged or live entries prove done; an
+ * other-name merged entry proves done; an other-name live entry is unobservable
+ * (never done); only terminal other-name entries, absent rows, or another pull
+ * request at the head read as absent.
+ */
+export async function queueEntryAtHead(
   ctx: AdvanceStepContext,
   request: AdvanceLaneRunRequest,
   headSha: string,
+  prNumber: number | null,
+  runId: string,
 ): Promise<QueueHeadObservation> {
   const mergeQueue = ctx.deps.mergeQueue;
   const repository = ctx.deps.forgeRepository;
@@ -358,6 +435,10 @@ async function queueEntryAtHead(
   if (listing === null) {
     return { kind: 'unavailable' };
   }
+  if (listing.array.length === 0) {
+    return { kind: 'absent' };
+  }
+  const atHead: QueueEntryAtHead[] = [];
   for (const rawEntry of listing.array) {
     const entry = snapshotEntry(rawEntry);
     if (entry === null) {
@@ -376,20 +457,28 @@ async function queueEntryAtHead(
     if (entryHead !== headSha) {
       continue;
     }
-    const state: unknown = entry['state'];
-    if (typeof state !== 'string') {
-      // An entry at this head whose state cannot be read is unobservable.
+    const parsed = readQueueEntryAtHead(entry);
+    if (parsed === null) {
       return { kind: 'unavailable' };
     }
-    // Merged or still live at the head proves the enqueue; dropped and
-    // superseded entries at the head do not (the head moved past them). An
-    // unrecognized state string is not proof of either: it is unobservable.
-    if (state === 'dropped' || state === 'superseded') {
-      continue;
-    }
-    if (MERGE_QUEUE_ENTRY_STATES.includes(state as (typeof MERGE_QUEUE_ENTRY_STATES)[number])) {
-      return { kind: 'done' };
-    }
+    atHead.push(parsed);
+  }
+  if (prNumber === null) {
+    return atHead.some((entry) => sameRepositoryRef(entry.repository, repository))
+      ? { kind: 'unavailable' }
+      : { kind: 'absent' };
+  }
+  const views = atHead
+    .filter((entry) => sameRepositoryRef(entry.repository, repository) && entry.pullRequest === prNumber)
+    .map((entry) => queueEntryViewOf(entry, repository));
+  if (views.some((view) => view.underRunName && view.headOid === headSha && view.state === 'merged')) {
+    return { kind: 'done' };
+  }
+  const choice = chooseRunEntry(views, null, headSha, runId, false);
+  if (choice.kind === 'own' || choice.kind === 'other-merged') {
+    return { kind: 'done' };
+  }
+  if (choice.kind === 'other-live') {
     return { kind: 'unavailable' };
   }
   return { kind: 'absent' };

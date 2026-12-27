@@ -28,7 +28,7 @@ import type { AdvanceLaneRunRequest } from '../../../application/ports/in/Advanc
 import type { AdvanceStepContext, GatheredLaneRunFacts } from '../advance-lane-run/step-context.js';
 import { DispatchAttemptUseCase } from '../DispatchAttemptUseCase.use-case.js';
 import { ReconcileAttemptUseCase } from '../ReconcileAttemptUseCase.use-case.js';
-import { reconcileInterruptedForgeIntent } from '../advance-lane-run/reconcile-uncertain-intent.js';
+import { queueEntryAtHead, reconcileInterruptedForgeIntent } from '../advance-lane-run/reconcile-uncertain-intent.js';
 import { latestKeyResultIsUncertain } from '../advance-lane-run/uncertain-guard.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 
@@ -778,6 +778,250 @@ describe('UN2 interrupted-intent reconcile', () => {
       outcome: 'acted', step: 'merge-enqueue', key: mergeEnqueueKey(), result: 'uncertain', reasonCode: 'unobservable',
     });
     expect(journal.entries.at(-1)?.reasonCode).toBe('unobservable');
+  });
+
+  it('queueEntryAtHead matches pull request and uses the same decision rule', async () => {
+    const CURRENT = { owner: 'martinkrakowski', repo: 'fleet-waves' };
+    const EARLIER = { owner: 'martinkrakowski', repo: 'fleet-v2' };
+    const baseEntry = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+      repository: CURRENT,
+      pullRequest: 7,
+      entryId: 'entry-1',
+      state: 'queued',
+      reason: null,
+      supersedes: null,
+      headOid: COMMIT,
+      runId: RUN_ID,
+      ...overrides,
+    });
+    const withoutField = (field: string): Record<string, unknown> => {
+      const entry = baseEntry();
+      delete entry[field];
+      return entry;
+    };
+    const scenarios: ReadonlyArray<{
+      readonly name: string;
+      readonly listing: readonly unknown[];
+      readonly prNumber: number | null;
+      readonly expectedQueue: 'done' | 'absent' | 'unavailable';
+      readonly expectedResult: 'reconciled' | 'uncertain';
+      readonly expectedReason: 'observed-done' | 'observed-not-done' | 'unobservable';
+    }> = [
+      {
+        name: 'empty listing with null prNumber',
+        listing: [],
+        prNumber: null,
+        expectedQueue: 'absent',
+        expectedResult: 'uncertain',
+        expectedReason: 'observed-not-done',
+      },
+      {
+        name: 'own merged entry',
+        listing: [baseEntry({ state: 'merged' })],
+        prNumber: 7,
+        expectedQueue: 'done',
+        expectedResult: 'reconciled',
+        expectedReason: 'observed-done',
+      },
+      {
+        name: 'own live entry',
+        listing: [baseEntry({ state: 'queued' })],
+        prNumber: 7,
+        expectedQueue: 'done',
+        expectedResult: 'reconciled',
+        expectedReason: 'observed-done',
+      },
+      {
+        name: 'other-name merged entry',
+        listing: [baseEntry({ repository: EARLIER, state: 'merged' })],
+        prNumber: 7,
+        expectedQueue: 'done',
+        expectedResult: 'reconciled',
+        expectedReason: 'observed-done',
+      },
+      ...['queued', 'merging'].map((state) => ({
+        name: `other-name ${state} entry`,
+        listing: [baseEntry({ repository: EARLIER, state })],
+        prNumber: 7,
+        expectedQueue: 'unavailable' as const,
+        expectedResult: 'uncertain' as const,
+        expectedReason: 'unobservable' as const,
+      })),
+      {
+        name: 'other-name parked veto-hold entry',
+        listing: [baseEntry({ repository: EARLIER, state: 'parked', reason: 'veto-hold' })],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'other-name dropped entry',
+        listing: [baseEntry({ repository: EARLIER, state: 'dropped', reason: 'closed' })],
+        prNumber: 7,
+        expectedQueue: 'absent',
+        expectedResult: 'uncertain',
+        expectedReason: 'observed-not-done',
+      },
+      {
+        name: 'other-name superseded entry',
+        listing: [baseEntry({ repository: EARLIER, state: 'superseded' })],
+        prNumber: 7,
+        expectedQueue: 'absent',
+        expectedResult: 'uncertain',
+        expectedReason: 'observed-not-done',
+      },
+      {
+        name: 'different pull request at the same head',
+        listing: [baseEntry({ pullRequest: 8, state: 'merged' })],
+        prNumber: 7,
+        expectedQueue: 'absent',
+        expectedResult: 'uncertain',
+        expectedReason: 'observed-not-done',
+      },
+      {
+        name: 'non-empty listing with null prNumber matching repository and head',
+        listing: [baseEntry()],
+        prNumber: null,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'non-string headOid on an entry at the head',
+        listing: [baseEntry({ headOid: 7 })],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'non-string headOid on a foreign entry',
+        listing: [baseEntry({ repository: EARLIER, pullRequest: 8, headOid: null })],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'missing repository at the head',
+        listing: [withoutField('repository')],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'missing entry id at the head',
+        listing: [withoutField('entryId')],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'missing pull request at the head',
+        listing: [withoutField('pullRequest')],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'missing supersedes at the head',
+        listing: [withoutField('supersedes')],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'missing run id at the head',
+        listing: [withoutField('runId')],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'missing state at the head',
+        listing: [withoutField('state')],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'non-numeric pull request at the head',
+        listing: [baseEntry({ pullRequest: '7' })],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'malformed repository at the head',
+        listing: [baseEntry({ repository: { owner: 'martinkrakowski', repo: 7 } })],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'malformed supersedes at the head',
+        listing: [baseEntry({ supersedes: 5 })],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'malformed run id at the head',
+        listing: [baseEntry({ runId: 5 })],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+      {
+        name: 'unrecognised state at the head',
+        listing: [baseEntry({ state: 'bogus' })],
+        prNumber: 7,
+        expectedQueue: 'unavailable',
+        expectedResult: 'uncertain',
+        expectedReason: 'unobservable',
+      },
+    ];
+    for (const scenario of scenarios) {
+      const directCtx = ctxWith(new FakeRunJournal(), {
+        mergeQueue: { listMergeEntries: async () => scenario.listing },
+        forgeRepository: CURRENT,
+      });
+      const queue = await queueEntryAtHead(directCtx, advanceRequest(), COMMIT, scenario.prNumber, RUN_ID);
+      expect(queue.kind, scenario.name).toBe(scenario.expectedQueue);
+
+      const journal = new FakeRunJournal();
+      journal.entries.push(laneRunIntentEntry(nextUlid(), RUN_ID, mergeEnqueueKey(), 'entry-1', NOW));
+      const ctx = ctxWith(journal, {
+        mergeQueue: { listMergeEntries: async () => scenario.listing },
+        forgeRepository: CURRENT,
+        forgeRead: forgeReadReading({ outcome: 'not-found' }),
+      });
+      const outcome = await reconcileInterruptedForgeIntent(
+        ctx,
+        runRecord({ prNumber: scenario.prNumber }),
+        gathered('merge-enqueue', mergeEnqueueKey()),
+        reconcileDecision('merge-enqueue', mergeEnqueueKey()),
+        advanceRequest(),
+      );
+      expect(outcome, scenario.name).toMatchObject({
+        outcome: 'acted',
+        step: 'merge-enqueue',
+        key: mergeEnqueueKey(),
+        result: scenario.expectedResult,
+        reasonCode: scenario.expectedReason,
+      });
+    }
   });
 
   it('a failed journal append during uncertain reconciliation refuses and issues nothing', async () => {
