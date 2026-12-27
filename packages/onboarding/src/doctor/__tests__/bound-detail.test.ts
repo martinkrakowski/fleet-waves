@@ -322,18 +322,48 @@ describe('boundDoctorDetail', () => {
     expect(boundDoctorDetail(`before ${header} after`)).toBe('[redacted]');
   });
 
-  it('bounds each of six repetitive details of 256 KiB, all within five seconds', () => {
-    const size = 256 * 1024;
-    const fill = (unit: string): string => unit.repeat(Math.ceil(size / unit.length));
-    const started = performance.now();
-    expect(boundDoctorDetail(`a${fill(' ')}b`)).toBe('a b');
-    expect(boundDoctorDetail(`a${fill('\t \r')}b`)).toBe('a b');
-    expect(boundDoctorDetail(`a${fill('-')}`)).toMatch(/^a-{199}$/);
-    expect(boundDoctorDetail(fill('a-'))).toBe('[redacted]');
-    expect(boundDoctorDetail(fill('x\r'))).toBe('[redacted]');
-    expect(boundDoctorDetail(fill('w.\r')).startsWith('w. w. w.')).toBe(true);
-    expect(performance.now() - started).toBeLessThan(5_000);
-  }, 60_000);
+  const KIB = 1024;
+  /** Below this a timing is mostly noise and is not compared. */
+  const FLOOR_MS = 25;
+  /** Over this no second measurement is worth the wait: a linear pass takes about 150 ms. */
+  const HOPELESS_MS = 3_000;
+
+  /** The processor time of one call. Time a busy machine makes the call wait is not in it. */
+  function costMs(text: string): number {
+    const started = process.cpuUsage();
+    boundDoctorDetail(text);
+    const { user, system } = process.cpuUsage(started);
+    return (user + system) / 1_000;
+  }
+
+  /** Four times the text costs a linear pass 4 times as much and a quadratic one 16 times. Each size keeps its least cost. */
+  function growsWithLength(short: string, long: string): boolean {
+    let [least, most] = [Infinity, Infinity];
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      least = Math.min(least, costMs(short));
+      most = Math.min(most, costMs(long));
+      if (most < 9 * Math.max(least, FLOOR_MS)) {
+        return true;
+      }
+      if (most > HOPELESS_MS) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  it.each([
+    ['spaces', 'a', ' ', 'b', /^a b$/],
+    ['mixed gaps', 'a', '\t \r', 'b', /^a b$/],
+    ['dashes', 'a', '-', '', /^a-{199}$/],
+    ['letters and dashes', '', 'a-', '', /^\[redacted\]$/],
+    ['letters at lone breaks', '', 'x\r', '', /^\[redacted\]$/],
+    ['short words at lone breaks', '', 'w.\r', '', /^w\. w\. w\./],
+  ])('bounds a detail of 256 KiB of %s at a cost in line with its length', (_name, head, unit, tail, shown) => {
+    const detail = (size: number): string => `${head}${unit.repeat(Math.ceil(size / unit.length))}${tail}`;
+    expect(growsWithLength(detail(32 * KIB), detail(128 * KIB))).toBe(true);
+    expect(boundDoctorDetail(detail(256 * KIB))).toMatch(shown);
+  }, 120_000);
 
   it('hides a shape only the shared list knows where it crosses the last kept character', () => {
     const keyId = ['AK', 'IA', 'Q'.repeat(16)].join('');
