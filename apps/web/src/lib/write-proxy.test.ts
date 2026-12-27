@@ -1610,6 +1610,15 @@ describe("proxyWriteOperation upstream answer status and body", () => {
         answer: textResponse(503, `{"__proto__":{"marker":"${SERVER_MARKER}"},"unknown":true}`),
       },
       { status: 504, answer: jsonResponse(504, SERVER_MARKER) },
+      {
+        status: 505,
+        answer: textResponse(505, `{"constructor":{"marker":"${SERVER_MARKER}"}}`),
+      },
+      {
+        status: 506,
+        answer: textResponse(506, `{"prototype":{"marker":"${SERVER_MARKER}"}}`),
+      },
+      { status: 507, answer: jsonResponse(507, [SERVER_MARKER]) },
       { status: 599, answer: jsonResponse(599, { "0": "a", length: 1 }) },
     ];
     for (const { status, answer } of serverCases) {
@@ -1672,6 +1681,8 @@ describe("proxyWriteOperation upstream answer status and body", () => {
         "<html>upstream-marker</html>",
         "",
         '{"__proto__":{"marker":1}}',
+        '{"constructor":{"marker":1}}',
+        '{"prototype":{"marker":1}}',
         `${"[".repeat(9)}${"]".repeat(9)}`,
       ]) {
         expect((await writeWith(textResponse(status, text))).result).toStrictEqual({

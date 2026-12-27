@@ -65,6 +65,12 @@ export const WRITE_CALL_LIMIT_MS = 130_000;
 
 const SESSION_NOT_ESTABLISHED_ERROR = "Unauthorized: the web session is not established";
 
+/**
+ * The one answer for an upstream server error. The upstream's own text is never
+ * relayed: it may carry diagnostics the browser has no business seeing.
+ */
+const UPSTREAM_SERVER_ERROR = "the api boundary failed the request";
+
 const LATE_LOGIN_ERROR =
   "the api boundary did not answer the web login in time; the login code may be spent";
 const LATE_EXCHANGE_ERROR = "the api boundary did not answer the token exchange in time";
@@ -988,12 +994,10 @@ export async function proxyWriteOperation(input: ProxyWriteInput): Promise<Proxy
   }
 
   if (upstream.status >= 500) {
+    // The body is discarded unread: a server error may carry diagnostics, and
+    // the write may have been carried out, so no `sent` mark is added.
     discard(upstream.body);
-    // The write may have been carried out, so never claim it was not sent.
-    return {
-      status: upstream.status,
-      body: { error: "the api boundary failed the request" },
-    };
+    return { status: upstream.status, body: { error: UPSTREAM_SERVER_ERROR } };
   }
 
   const answer = await readBoundedUpstreamJson(endedBy(upstream, signal), MAX_WRITE_ANSWER_BYTES);
