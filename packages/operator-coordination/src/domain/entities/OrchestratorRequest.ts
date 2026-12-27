@@ -335,6 +335,10 @@ export class OrchestratorRequest {
     if (idError !== null) {
       return invalid(idError);
     }
+    // Only a new claim: the holder of a stored one is matched by equality and can still finish.
+    if (CONTROL_CHARACTER.test(claimantSnapshot.orchestratorId as string)) {
+      return invalid('OrchestratorRequest claim must not contain control characters');
+    }
     if (
       !Number.isInteger(leaseSeconds) ||
       leaseSeconds < 1 ||
@@ -426,6 +430,10 @@ export class OrchestratorRequest {
     const linkedError = completeLinkedSnapshotError(this.record.kind, this.record.requestId, linkedSnapshot);
     if (linkedError !== null) {
       return invalid(linkedError);
+    }
+    // Not in applyRecordedResult: a link id the journal already holds must stay recoverable.
+    if (CONTROL_CHARACTER.test(linkedSnapshot[linkKey] as string)) {
+      return invalid('OrchestratorRequest linked must not contain control characters');
     }
     return this.recreate(nowIso, { state: 'dispatched', linked: linkedSnapshot });
   }
