@@ -419,4 +419,32 @@ describe.skipIf(!toolsAvailable)('ExecutionRunnerAdapter runs the real bin/ocm-r
       await ctx.cleanup();
     }
   });
+
+  it.each([
+    ['agent', '--abort'],
+    ['model', '--abort'],
+    ['variant', '--continue'],
+    ['agent', '-c'],
+  ] as const)(
+    'refuses a %s of "%s" without calling the runner, so no session is stopped',
+    { timeout: 60000 },
+    async (field, value) => {
+      const ctx = await setup(true);
+      try {
+        ctx.server.sessions.set('ses_live', { state: 'busy', directory: ctx.worktreePath });
+        const result = await ctx.adapter.startSession(
+          makeStartRequest({ worktreePath: ctx.worktreePath, [field]: value }),
+        );
+        expect(result).toEqual({
+          outcome: 'refused',
+          reason: `Runner ${field} must not start with '-'`,
+        });
+        expect(ctx.server.interrupts).toEqual([]);
+        expect(ctx.server.createdIds).toEqual([]);
+        expect(ctx.server.sessions.get('ses_live')?.state).toBe('busy');
+      } finally {
+        await ctx.cleanup();
+      }
+    },
+  );
 });

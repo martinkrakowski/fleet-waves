@@ -2,6 +2,7 @@
  * `fleet-v2 conductor release-start` records a unit as a waiting start (or drops one) and
  * `conductor waiting-starts` lists them. Neither starts anything. Each prints one JSON document that carries ids,
  * codes, digests and times only: exit 0 done, 1 refused, 2 usage error or no state directory.
+ * `createWaitingStartStep` builds the step the conductor pass runs over the same records.
  */
 
 import { createHash } from 'node:crypto';
@@ -11,11 +12,17 @@ import { isAbsolute } from 'node:path';
 import { types } from 'node:util';
 
 import {
+  PromoteWaitingStartsUseCase,
   ReleaseWaitingStartUseCase,
+  WaitingStartPassAdapter,
   WaitingStartStoreAdapter,
   WORK_ORDER_ID,
+  type PromoteWaitingStartsDependencies,
   type ReadBriefFileResult,
   type ReleaseWaitingStartInput,
+  type WaitingStartPassPort,
+  type WaitingStartPassReport,
+  type WaitingStartRecord,
   type WaitingStartStorePort,
 } from '@fleet/work-execution';
 
@@ -257,7 +264,105 @@ export async function waitingStartsCommand(
     return usage(io, 'conductor waiting-starts needs a durable state directory (--state-dir or FLEET_STATE_DIR)');
   }
   const listed = await store.list();
-  return listed.outcome === 'ok'
-    ? print(io, { outcome: 'ok', records: listed.records }, 0)
-    : refuse(io, 'store-unavailable');
+  if (listed.outcome !== 'ok') return refuse(io, 'store-unavailable');
+  return print(io, { outcome: 'ok', records: listed.records, lastPass: await lastPassOf(options.stateDir!) }, 0);
+}
+
+/** The stored report of the last pass, null when there is none, or `unreadable`. */
+async function lastPassOf(stateDir: string): Promise<WaitingStartPassReport | 'unreadable' | null> {
+  const read = await new WaitingStartPassAdapter({ stateDir }).readReport();
+  if (read.outcome === 'ok') return read.report;
+  return read.outcome === 'none' ? null : 'unreadable';
+}
+
+/** The step the conductor pass runs: `mayStart` decides starts only. */
+export type WaitingStartStep = (nowIso: string, mayStart: () => Promise<boolean>) => Promise<void>;
+
+export interface WaitingStartStepDependencies extends Omit<PromoteWaitingStartsDependencies, 'store' | 'pass'> {
+  readonly stateDir: string;
+  readonly recordAttentionItem: (body: unknown, actor: string) => Promise<unknown>;
+  readonly attentionProjectId: () => Promise<string | null>;
+}
+
+type Attention = Pick<WaitingStartStepDependencies, 'recordAttentionItem' | 'attentionProjectId'>;
+
+/** The codes that need an operator when they stay: the start lock is not free, or a slot is not released. */
+const STUCK: ReadonlySet<string> = new Set(['start-lock-busy', 'start-lock-stale-guard', 'abandon-capacity-held']);
+
+const ATTENTION_ACTOR = 'fleet-v2-conductor';
+
+/** Advisory: a refused or failed raise never fails the step. */
+async function raise(attention: Attention, body: unknown): Promise<void> {
+  await attention.recordAttentionItem(body, ATTENTION_ACTOR).catch(() => undefined);
+}
+
+/** One item per work order whose entry has the same stuck code as in the last stored report. */
+async function raiseStuck(
+  attention: Attention,
+  records: readonly WaitingStartRecord[],
+  previous: WaitingStartPassReport,
+  report: WaitingStartPassReport,
+): Promise<void> {
+  const before = new Map(previous.entries.map((entry) => [entry.workOrderId, entry.code]));
+  for (const { workOrderId, code } of report.entries) {
+    const record = records.find((other) => other.workOrderId === workOrderId);
+    if (record === undefined || !STUCK.has(code) || before.get(workOrderId) !== code) continue;
+    await raise(attention, {
+      projectId: record.projectId,
+      kind: 'waiting-start-stuck',
+      subject: { kind: 'work-order', ref: workOrderId },
+      workOrderId,
+      summary: `The waiting start has stayed at ${code} across passes.`,
+    });
+  }
+}
+
+/** A report that was not saved leaves the stored one stale, so the returned one is raised. */
+async function raiseUnsaved(attention: Attention, report: WaitingStartPassReport): Promise<void> {
+  const projectId = await attention.attentionProjectId().catch(() => null);
+  if (projectId === null) return;
+  const codes = new Set(report.entries.map((entry) => entry.code));
+  if (report.reason !== null) codes.add(report.reason);
+  await raise(attention, {
+    projectId,
+    kind: 'waiting-start-report-unsaved',
+    subject: { kind: 'project', ref: projectId },
+    workOrderId: null,
+    summary: `The waiting start report of ${report.atIso} could not be saved. Codes: ${[...codes].join(', ').slice(0, 500)}`,
+  });
+}
+
+/**
+ * Builds the pass step once: the use case instance is what answers `busy` while a call outruns the pass's wait.
+ * With no waiting record the step is one store read.
+ */
+export function createWaitingStartStep(dependencies: WaitingStartStepDependencies): WaitingStartStep {
+  const { stateDir, recordAttentionItem, attentionProjectId, ...promotion } = dependencies;
+  const attention = { recordAttentionItem, attentionProjectId };
+  const store = new WaitingStartStoreAdapter({ stateDir });
+  const reports = new WaitingStartPassAdapter({ stateDir });
+  const unsaved = new WeakSet<WaitingStartPassReport>();
+  // The use case does not say whether its report was saved, so the save is observed here.
+  const pass: WaitingStartPassPort = {
+    withStartLock: (fn) => reports.withStartLock(fn),
+    readReport: () => reports.readReport(),
+    saveReport: async (report) => {
+      unsaved.add(report);
+      const saved = await reports.saveReport(report);
+      if (saved.outcome === 'saved') unsaved.delete(report);
+      return saved;
+    },
+  };
+  const useCase = new PromoteWaitingStartsUseCase({ ...promotion, store, pass });
+  return async (nowIso, mayStart) => {
+    const listed = await store.list();
+    if (listed.outcome === 'ok' && listed.records.length === 0) return;
+    const previous = await reports.readReport();
+    const report = await useCase.execute(nowIso, mayStart);
+    if (report.outcome === 'busy') return;
+    if (listed.outcome === 'ok' && previous.outcome === 'ok') {
+      await raiseStuck(attention, listed.records, previous.report, report);
+    }
+    if (unsaved.has(report)) await raiseUnsaved(attention, report);
+  };
 }

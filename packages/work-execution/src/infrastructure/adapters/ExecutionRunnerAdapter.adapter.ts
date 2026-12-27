@@ -1166,6 +1166,13 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
       return { outcome: 'refused', reason: 'No model specified for runner session' };
     }
 
+    // Each of these is passed as the value of an `ocm-run` option, never as an option.
+    for (const [name, value] of Object.entries({ agent, model, variant })) {
+      if (value?.startsWith('-')) {
+        return { outcome: 'refused', reason: `Runner ${name} must not start with '-'` };
+      }
+    }
+
     this.worktreeByAttemptId.set(request.attemptId, request.worktreePath);
 
     const args: string[] = ['--detach', '--dir', request.worktreePath];

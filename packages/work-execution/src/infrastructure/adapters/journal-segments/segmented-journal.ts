@@ -30,6 +30,7 @@ import { StateFileUnknownVersionError, type VersionedRecordParseResult } from '.
 import {
   appendLine,
   JournalSegmentError,
+  readSegment,
   readSegmentRanges,
   truncateTornTail,
   type JournalSegmentOptions,
@@ -256,4 +257,43 @@ export async function listSegmentedEntriesForAttempt<T>(options: {
     entries.push(parsed.record);
   }
   return entries;
+}
+
+/**
+ * Visit every entry of the given attempts, in journal order, reading each segment ONCE: the sealed segments first,
+ * then the active one. Lock-free like the per-attempt listing, and as strict: a sealed segment that differs in size
+ * or entry count from its manifest reference, an entry without an `attemptId`, or an invalid or unknown-version
+ * record of a wanted attempt refuses the whole scan. The torn tail of the active segment is ignored.
+ */
+export async function scanSegmentedEntries<T>(options: {
+  readonly journalDir: string;
+  readonly manifest: JournalManifest;
+  readonly attemptIds: ReadonlySet<string>;
+  readonly parseRecord: (raw: unknown) => VersionedRecordParseResult<T>;
+  readonly visit: (entry: T) => void;
+  readonly segmentOptions?: JournalSegmentOptions;
+}): Promise<void> {
+  const segments = [...options.manifest.sealed, { file: options.manifest.active, entryCount: null, byteLength: null }];
+  for (const segment of segments) {
+    const path = join(options.journalDir, segment.file);
+    const read = await readSegment(path, 0, options.segmentOptions);
+    if (
+      segment.byteLength !== null &&
+      (read.tornTailBytes > 0 || read.scannedBytes !== segment.byteLength || read.entries.length !== segment.entryCount)
+    ) {
+      throw new JournalSegmentError('io-error', { path, message: 'sealed journal segment differs from its manifest reference' });
+    }
+    read.entries.forEach((raw, position) => {
+      const attemptId =
+        typeof raw === 'object' && raw !== null ? (Object.getOwnPropertyDescriptor(raw, 'attemptId')?.value as unknown) : undefined;
+      if (typeof attemptId !== 'string' || attemptId.length === 0) {
+        throw new JournalSegmentError('invalid-entry', { path });
+      }
+      if (!options.attemptIds.has(attemptId)) return;
+      const parsed = options.parseRecord(raw);
+      if (parsed.status === 'unknown-version') throw new StateFileUnknownVersionError(path, position);
+      if (parsed.status === 'invalid') throw new JournalSegmentError('invalid-entry', { path });
+      options.visit(parsed.record);
+    });
+  }
 }

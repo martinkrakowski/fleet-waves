@@ -2,9 +2,10 @@
 // in-process cross-context adapters. The composition root is the only place
 // where supplier-side use cases are bound to consumer-side ports; the use
 // cases themselves never import across contexts.
+import { promises as fs } from "node:fs";
 import { join, resolve } from "node:path";
 
-import { ChangeFeed } from "./changes/change-feed";
+import { ChangeFeed, type FileStamp } from "./changes/change-feed";
 import { StateWriteWatcher } from "./changes/state-write-watcher";
 import { SnapshotProjectionStore } from "./snapshots/snapshot-projection";
 
@@ -20,6 +21,7 @@ import {
 import {
   AttemptRepositoryAdapter,
   AttemptReviewLocator,
+  attemptStoreStamp,
   ExecutorForHost,
   consumptionId,
   defaultOcmRunPath,
@@ -114,6 +116,25 @@ const WATCHED = [
   "owner-items.json",
   "orchestrators.json",
 ];
+
+async function statWatchedFile(
+  file: string,
+  attemptsPath: string,
+  stateDir: string,
+): Promise<FileStamp | null> {
+  if (file === attemptsPath) {
+    const stamp = await attemptStoreStamp(stateDir);
+    if (stamp !== undefined) {
+      return stamp;
+    }
+  }
+  try {
+    const stats = await fs.stat(file);
+    return { mtimeMs: stats.mtimeMs, size: stats.size, ino: stats.ino };
+  } catch {
+    return null;
+  }
+}
 
 export function isFleetApiRuntimeConfigured(): boolean {
   return runtimeConfigured;
@@ -578,9 +599,11 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
 
   if (stateDir !== undefined && changeFeed !== null) {
     // Each watched file key must match the stores' path.resolve form.
+    const attemptsPath = resolve(join(stateDir, "attempts.json"));
     watcher = new StateWriteWatcher({
       feed: changeFeed,
       files: WATCHED.map((name) => resolve(join(stateDir, name))),
+      stat: (file) => statWatchedFile(file, attemptsPath, stateDir),
     });
     watcher.start();
   }
