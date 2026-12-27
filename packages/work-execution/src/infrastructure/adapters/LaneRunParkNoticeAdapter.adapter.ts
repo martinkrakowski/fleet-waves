@@ -24,6 +24,7 @@ import { agyGuardCheckText, readAgyGuardChecks } from '../../domain/agy-guard-ch
 import { LANE_RUN_PARK_REASONS } from '../../domain/lane-run-records.js';
 import { boundedParkCauses, PARK_CAUSE_ESCALATION_TOKENS, PARK_CAUSES_STATES, parkCauseLine, parkCausesStateText, parkCauseText, parkReasonHasCauses } from '../../domain/park-causes.js';
 import type { ParkCause, ParkCausesState } from '../../domain/park-causes.js';
+import { CHECKS_DID_NOT_FINISH } from '../../domain/park-label.js';
 import { boundedFindingsView, PARK_FINDINGS_MAX_COUNT } from '../../domain/park-findings-view.js';
 import type { LaneRunParkFindingView } from '../../domain/park-findings-view.js';
 
@@ -376,8 +377,11 @@ function causesBodyBlock(request: LaneRunParkRequest, hasFindings: boolean): str
   return `\n${lead}last refusals:\n` + lines.join('\n');
 }
 
-/** What to do next when a run ended at its fix-round limit; empty for every other reason. */
-function smallerUnitPart(reason: LaneRunParkRequest['reason']): string {
+/** What to do next when a run ended at its fix-round limit; empty for every other reason, and when checks did not finish. */
+function smallerUnitPart({ reason, qualifier }: Pick<LaneRunParkRequest, 'reason' | 'qualifier'>): string {
+  if (qualifier === CHECKS_DID_NOT_FINISH) {
+    return '; CI checks did not finish';
+  }
   return reason === 'blocker-after-round-2' || reason === 'ci-failed-no-rounds'
     ? '; no fix round left, cut the unit smaller'
     : '';
@@ -586,7 +590,7 @@ export class LaneRunParkNoticeAdapter implements LaneRunParkNoticePort {
       kind: PARK_ATTENTION_KIND,
       subject: { kind: 'run', ref: request.runId },
       workOrderId: request.workOrderId,
-      summary: `The conductor parked ${request.runId} with reason ${request.reason}${qualifier}${smallerUnitPart(request.reason)}${causesSummaryPart(request)}${guardSummaryPart(request)}${occurrence}.`,
+      summary: `The conductor parked ${request.runId} with reason ${request.reason}${qualifier}${smallerUnitPart(request)}${causesSummaryPart(request)}${guardSummaryPart(request)}${occurrence}.`,
     };
     try {
       const answer = await recordAttentionItem(body, PARK_ACTOR);
