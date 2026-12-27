@@ -244,4 +244,65 @@ describe('gate.list completeness', () => {
     }
     // The size is what is tested; it took 2.8 s on a slow runner.
   }, 20_000);
+
+  describe('total entry bound', () => {
+    function limitedList(gateStateDir: string, limits: { maxEntries?: number; maxTotalEntries?: number }) {
+      const config: ConfigLoadResult = { ok: true, config: { worktreeRoots: [], auditLogPath: '/state/audit.jsonl', gateStateDir } };
+      return createGateListHandler({ config, listLimits: { maxTotalEntries: 3, ...limits } }).handle({ prefixes: [] });
+    }
+
+    it('stops the scan at the total entry bound', async () => {
+      const root = mkdtempSync(path.join(TMP_ROOT, 'gate-list-total-'));
+      try {
+        addJob(root, 1);
+        addJob(root, 2);
+        writeFileSync(path.join(root, 'not-a-job'), '');
+        addJob(root, 3);
+        const outcome = await limitedList(root, {});
+        if (!outcome.ok) throw new Error(outcome.code);
+        const decoded = decodeGateListResult(outcome.result);
+        if (!decoded.ok) throw new Error('the protocol refused the answer');
+        expect(decoded.value.entries.map((entry) => entry.jobRef)).toEqual([ref(1), ref(2)]);
+        expect(decoded.value.truncated).toBe(true);
+        expect(decoded.value.skipped).toBe(0);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('exactly as many entries of any kind as the bound is still complete', async () => {
+      const root = mkdtempSync(path.join(TMP_ROOT, 'gate-list-exact-'));
+      try {
+        addJob(root, 1);
+        addJob(root, 2);
+        writeFileSync(path.join(root, 'not-a-job'), '');
+        const outcome = await limitedList(root, {});
+        if (!outcome.ok) throw new Error(outcome.code);
+        const decoded = decodeGateListResult(outcome.result);
+        if (!decoded.ok) throw new Error('the protocol refused the answer');
+        expect(decoded.value.entries.map((entry) => entry.jobRef)).toEqual([ref(1), ref(2)]);
+        expect(decoded.value.truncated).toBe(false);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('lists a folder under the bounds as before', async () => {
+      const root = mkdtempSync(path.join(TMP_ROOT, 'gate-list-under-'));
+      try {
+        addJob(root, 1);
+        addJob(root, 2);
+        writeFileSync(path.join(root, 'not-a-job'), '');
+        const outcome = await limitedList(root, { maxTotalEntries: 8 });
+        if (!outcome.ok) throw new Error(outcome.code);
+        const decoded = decodeGateListResult(outcome.result);
+        if (!decoded.ok) throw new Error('the protocol refused the answer');
+        expect(decoded.value.entries.map((entry) => entry.jobRef)).toEqual([ref(1), ref(2)]);
+        expect(decoded.value.truncated).toBe(false);
+        expect(decoded.value.skipped).toBe(0);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  });
 });
