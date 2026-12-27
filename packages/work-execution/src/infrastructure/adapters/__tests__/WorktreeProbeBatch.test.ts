@@ -529,6 +529,9 @@ describe('batched receipt inputs over a real worktree (PF1)', () => {
     }
   });
 
+  /** A read of a pipe nobody writes to never ends, so any limit finds it; this one leaves a busy host time for the round. */
+  const PIPE_ROUND_LIMIT_MS = 20_000;
+
   /** One worktree round with both parts; `headSizes` holds the byte count of every `head` it ran. */
   async function round(wt: string, manifest?: string, timeoutMs = 30_000) {
     const shim = mkdtempSync(join(root, 'shim-'));
@@ -591,10 +594,10 @@ describe('batched receipt inputs over a real worktree (PF1)', () => {
     const wt = makeWorktree();
     rmSync(join(wt, 'yarn.lock'));
     execFileSync('mkfifo', [join(wt, 'yarn.lock')]);
-    const { one } = await round(wt, undefined, 5_000);
+    const { one } = await round(wt, undefined, PIPE_ROUND_LIMIT_MS);
     expect(one('LK')?.rc).toBe(1);
     expect(one('LK')?.text).toBe('');
-  });
+  }, 30_000);
 
   it('reads no declared names from a linked turbo.json', async () => {
     const wt = makeWorktree();
@@ -614,8 +617,8 @@ describe('batched receipt inputs over a real worktree (PF1)', () => {
       const wt = makeWorktree();
       const pipe = join(wt, name);
       rmSync(pipe);
-      execFileSync('mkfifo', [pipe], { timeout: 5_000 });
-      const { one, headSizes } = await round(wt, undefined, 5_000);
+      execFileSync('mkfifo', [pipe]);
+      const { one, headSizes } = await round(wt, undefined, PIPE_ROUND_LIMIT_MS);
       const tag = name === 'turbo.json' ? 'TJ' : 'LK';
       expect(one(tag)).toBeDefined();
       expect(one(tag)?.rc).not.toBe(0);
@@ -629,7 +632,7 @@ describe('batched receipt inputs over a real worktree (PF1)', () => {
         'turbo.json': [size('yarn.lock'), size('package.json'), ...versionOutputs],
       }[name]);
     }
-  }, 30_000);
+  }, 80_000);
 
   it('answers the oversize code for a turbo.json over its limit', async () => {
     const wt = makeWorktree();

@@ -116,6 +116,7 @@ import {
   findConductorSubcommand,
 } from './conductor-subcommands.js';
 import { ArchiveBundleGate, runArchiveBundle } from './conductor-archive-bundle.js';
+import { maybeRunReaperRepairs } from './conductor-reaper-pass.js';
 import {
   WORKTREE_GC_DEADLINE_MS,
   WORKTREE_GC_CALL_TIMEOUT_MS,
@@ -1581,14 +1582,32 @@ async function runCommand(
           markAdvancedRunsQuietly(runtime.telemetry.mark, result.runs);
           reportNewAttention(io, seenAttention, result.attention);
           reportInstallationTrust(io, options);
+          const mode = flags.dryRun ? 'dry-run' : 'live';
           if (!flags.dryRun) {
             await maybeCleanUpMerged(io, runtime, options, driver.policy.reaper, worktreeGate, result);
           }
+          // The repairs may take as long as their budget, past the session lease: keep renewing it meanwhile.
+          let beat: Promise<void> = Promise.resolve();
+          await awaitWithHeartbeat(
+            maybeRunReaperRepairs({
+              io,
+              runtime,
+              reaper: driver.policy.reaper,
+              stateDir: options.stateDir,
+              gateBusy: () => worktreeGate.isBusy(Date.parse(nowIso)),
+              mode,
+              nowIso,
+              result,
+            }),
+            { heartbeatDuringPass: () => (beat = beatNow()), nextBeatDelayMs, stopSignal: signal },
+          );
+          // A beat still running would meet the session this process retires on exit.
+          await beat.catch(() => undefined);
           // A `--once` process ends with its pass and could only end after the sweep: `conductor worktrees gc` on a timer does it.
           if (!flags.once) {
-            await maybeSweepWorktrees(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
+            await maybeSweepWorktrees(mode, io, runtime, options, driver.policy.reaper, worktreeGate, result);
           }
-          maybeBundleArchive(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, archiveGate);
+          maybeBundleArchive(mode, io, runtime, options, driver.policy.reaper, archiveGate);
           return { stop: false };
         },
       });
@@ -1988,10 +2007,21 @@ export async function runPassWithHeartbeat(
   },
   passRequest: { readonly holderId: string; readonly nowIso: string },
 ): Promise<RunConductorPassResult> {
+  return await awaitWithHeartbeat(options.driver.pass.runPass(passRequest), options);
+}
+
+/** Wait for `work` while heartbeating the registered session; the answer is always the work's own. */
+async function awaitWithHeartbeat<T>(
+  work: Promise<T>,
+  options: {
+    readonly stopSignal?: AbortSignal;
+    readonly heartbeatDuringPass?: () => Promise<void>;
+    readonly nextBeatDelayMs?: () => number;
+  },
+): Promise<T> {
   const heartbeat = options.heartbeatDuringPass;
-  const passPromise = options.driver.pass.runPass(passRequest);
   if (heartbeat === undefined) {
-    return await passPromise;
+    return await work;
   }
   const iteration = new AbortController();
   const onStop = (): void => iteration.abort();
@@ -2004,7 +2034,7 @@ export async function runPassWithHeartbeat(
   }
   try {
     return await Promise.race([
-      passPromise,
+      work,
       (async () => {
         while (!iteration.signal.aborted) {
           // The beat interval uses the raw real-timer sleep, never the
@@ -2024,14 +2054,14 @@ export async function runPassWithHeartbeat(
             break;
           }
         }
-        return await passPromise;
+        return await work;
       })(),
     ]);
   } finally {
     if (signal !== undefined) {
       signal.removeEventListener('abort', onStop);
     }
-    iteration.abort(); // ends a pending beat sleep; the pass promise always settles
+    iteration.abort(); // ends a pending beat sleep; the work always settles
   }
 }
 

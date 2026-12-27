@@ -689,7 +689,11 @@ interface PassFacts {
 export class ReapZombiesUseCase implements ReapZombiesPort {
   private readonly deps: ReapZombiesDependencies;
 
-  constructor(deps: ReapZombiesDependencies) {
+  constructor(
+    deps: ReapZombiesDependencies,
+    /** One pass's own answer to "does the caller still wait"; asked right before each write that starts something. */
+    private readonly keepGoing: () => boolean = () => true,
+  ) {
     this.deps = deps;
   }
 
@@ -702,7 +706,30 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     }
   }
 
+  /**
+   * With `keepGoing`, the pass runs on its own instance, so its answer never reaches a concurrent pass. A repair whose
+   * intent is journalled, and the attention item of a finding just closed, are still finished: stopping between the two
+   * would leave an intent no later pass acts on.
+   */
   async reapZombies(request: ReapZombiesRequest): Promise<ReapZombiesResult> {
+    const keepGoing = readField(request, 'keepGoing');
+    if (keepGoing === undefined) {
+      return await this.runPass(request);
+    }
+    if (typeof keepGoing !== 'function') {
+      return refused('request-invalid');
+    }
+    const waiting = (): boolean => {
+      try {
+        return keepGoing() === true;
+      } catch {
+        return false;
+      }
+    };
+    return await new ReapZombiesUseCase(this.deps, waiting).runPass(request);
+  }
+
+  private async runPass(request: ReapZombiesRequest): Promise<ReapZombiesResult> {
     // 1. Validate. Never throw on runtime input.
     const parsed = parseRequest(request);
     if (parsed === null) {
@@ -733,6 +760,9 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         worktrees: [],
         unknown: [...unknown, { subject: '', reason: 'findings-unreadable' }],
       };
+    }
+    if (!this.keepGoing()) {
+      return refused('abandoned');
     }
 
     // 3-4. Observe and classify. When the attempts read failed, no
@@ -1744,6 +1774,9 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     unknown: ReaperUnknownView[],
   ): Promise<void> {
     for (const subject of gather.busySubjects) {
+      if (!this.keepGoing()) {
+        return;
+      }
       if (attention.length >= MAX_ATTENTION_PER_PASS) {
         pushBounded(unknown, { subject, kind: 'worktree-busy', reason: 'pass-cap' });
         continue;
@@ -1777,6 +1810,9 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       }
       if (!this.isAttentionItemOpen(subject, 'worktree-busy', ctx.attentionItems)) {
         continue;
+      }
+      if (!this.keepGoing()) {
+        return;
       }
       try {
         await this.deps.attention.clearAttentionItem(
@@ -1854,6 +1890,9 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
 
   /** The stored record's id is authoritative: concurrent passes share one finding id and one repair key. */
   private async upsertOne(finding: ReaperFinding, candidateId: string, unknown: ReaperUnknownView[]): Promise<string | null> {
+    if (!this.keepGoing()) {
+      return null;
+    }
     try {
       const upsert = await this.deps.reaperFindings.upsertFinding(finding, candidateId);
       if (upsert.outcome === 'stored') {
@@ -2368,7 +2407,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     unknown: ReaperUnknownView[],
   ): Promise<'reserved' | 'busy' | 'unwritable'> {
     const reserve = this.deps.executionJournal.reserveCapacityAtomically;
-    if (reserve === undefined) {
+    if (reserve === undefined || !this.keepGoing()) {
       return 'unwritable';
     }
     const holdAttemptId = 'reaper-' + findingId;
@@ -2708,6 +2747,9 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     const summary = truncate(
       `Reaper finding ${finding.kind} for ${subjectKind} ${finding.subject}; action ${finding.action}; sightings ${finding.sightings}`,
     );
+    if (!this.keepGoing()) {
+      return 'refused';
+    }
     try {
       const result = await this.deps.attention.recordAttentionItem(
         {
@@ -2955,6 +2997,9 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     subject: string,
     kind: string,
   ): Promise<'appended' | 'duplicate-key' | 'refused' | 'unwritable'> {
+    if (!this.keepGoing()) {
+      return 'refused';
+    }
     const entryId = mintedUlid(this.deps.newId);
     if (entryId === null) {
       unknown.push({ subject, kind, reason: 'id-source-invalid' });
@@ -3227,6 +3272,9 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
 
   /** Close one finding by CAS and clear its attention item. */
   private async closeAndClear(record: ReaperFindingStoreRecord, ctx: SettleContext): Promise<void> {
+    if (!this.keepGoing()) {
+      return;
+    }
     try {
       const closed = await this.deps.reaperFindings.closeFinding(record.findingId, record.revision);
       if (closed.outcome === 'conflict') {

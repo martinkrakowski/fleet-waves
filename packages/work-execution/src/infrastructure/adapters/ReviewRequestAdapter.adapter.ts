@@ -15,6 +15,9 @@ import {
   type EvidenceResultValue,
   type FindingDispositionRecord,
   type InspectAcceptanceEvidencePort,
+  EvidenceAssessment,
+  decideReviewReceiptOutcome,
+  effectiveReviewReceipts,
   type InspectAcceptanceEvidenceResult,
   REVIEW_KINDS,
   REVIEW_REQUEST_ID_PATTERN,
@@ -45,6 +48,8 @@ import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
 import type {
   FindLatestReceiptOfKindRequest,
   FindLatestReceiptOfKindResult,
+  ReviewStandingRequest,
+  ReviewStandingResult,
   FindReviewReceiptRequest,
   FindReviewReceiptResult,
   RecordOutOfScopeRequest,
@@ -1993,6 +1998,36 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
       return { outcome: 'not-found' };
     }
     return summarizeLatestBriefReceipts(collected.receipts, brief);
+  }
+
+  /**
+   * Whether any receipt of the attempt's assessment at the head still fails it, judged as acceptance judges one: an
+   * unresolved blocking finding, or a `fail` with no finding. A later passing receipt does not clear an earlier one.
+   * An attempt with no assessment has no receipt; one that cannot be read or judged is `unreadable`.
+   */
+  async readReviewStandingAt(request: ReviewStandingRequest): Promise<ReviewStandingResult> {
+    try {
+      const read = await this.readAssessmentOf(request.attemptId);
+      if (read.outcome !== 'assessment') {
+        return { outcome: read.outcome === 'not-found' ? 'missing' : 'unreadable' };
+      }
+      const assessment = EvidenceAssessment.fromRecord(read.assessment);
+      const unresolved = new Set(assessment.unresolvedFindingIds());
+      const outOfScope = new Set(
+        read.assessment.findingDispositions
+          .filter((disposition) => disposition.state === 'out-of-scope')
+          .map((disposition) => disposition.findingId),
+      );
+      const failed = effectiveReviewReceipts(read.assessment).some(
+        (receipt) =>
+          receipt.candidateHeadSha === request.candidateHeadSha &&
+          ((receipt.result === 'fail' && receipt.findings.length === 0) ||
+            decideReviewReceiptOutcome(receipt, outOfScope, unresolved).outcome === 'fail'),
+      );
+      return { outcome: failed ? 'failed' : 'clear' };
+    } catch {
+      return { outcome: 'unreadable' };
+    }
   }
 
   async findLatestReceiptOfKind(

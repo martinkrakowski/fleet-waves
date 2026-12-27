@@ -51,6 +51,7 @@ const UNREGISTERED_STORE_FILE_NAMES = [
   'cutover-journal.json',
   'cutover-retirement-ledger.json',
   'relaunch-plans.json',
+  'reaper-pass.json',
   'shadow-intake-journal.json',
   'shadow-park-journal.json',
   'worktree-gc-state.json',

@@ -11,7 +11,7 @@
  * Blockers carry a kind (`AcceptanceBlockerKind`); the text is for display only.
  */
 
-import type { AcceptanceBlocker } from '../../../domain/acceptance-blockers.js';
+import type { AcceptanceBlocker, AcceptanceBlockerCode } from '../../../domain/acceptance-blockers.js';
 import type { EvidenceAssessmentRecord, ReviewFindingRecord } from '../../../domain/evidence-records.js';
 import type { ReviewTally } from '../../../domain/review-selection.js';
 
@@ -39,6 +39,8 @@ export type AssessHeadAcceptanceResult =
       readonly blockers: readonly string[];
       /** The same blockers with their kinds (A11), in the same order. Decide on `kind`, never on text. */
       readonly blockerDetails: readonly AcceptanceBlocker[];
+      /** The fixed code that names this refusal. Optional so external test stubs stay compatible. */
+      readonly blockerCode?: AcceptanceBlockerCode;
       readonly assessment?: EvidenceAssessmentRecord;
       readonly reviewTally?: ReviewTally;
     }
