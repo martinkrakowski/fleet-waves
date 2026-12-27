@@ -80,9 +80,14 @@ export function unquotePorcelainPath(porcelainPath: string): string {
   const segments: PathSegment[] = [];
   let bytes: number[] = [];
   const end = porcelainPath.length - 1;
-  for (let i = 1; i < end; ) {
+  let closed = false;
+  for (let i = 1; i <= end; ) {
     const ch = porcelainPath[i];
-    if (ch === '"') return porcelainPath;
+    if (ch === '"') {
+      if (i !== end) return porcelainPath;
+      closed = true;
+      break;
+    }
     if (ch !== '\\') {
       pushByteRun(segments, bytes);
       segments.push(ch);
@@ -105,6 +110,7 @@ export function unquotePorcelainPath(porcelainPath: string): string {
     bytes.push(octal.value);
     i = octal.next;
   }
+  if (!closed) return porcelainPath;
   pushByteRun(segments, bytes);
   const decoded = decodeSegments(segments);
   return decoded === null ? porcelainPath : decoded;
