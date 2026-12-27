@@ -44,7 +44,7 @@ export function Sidebar({
           <ProjectNav data={nav} />
         </Suspense>
         <div className="sidebar-footer">
-          Brief and Knowledge show sample data · Lanes, Projects, Attempt, Questions, Conductor, Seats and Tokens read the API when configured
+          Knowledge shows sample data · other views read the API when configured
         </div>
       </aside>
       <div

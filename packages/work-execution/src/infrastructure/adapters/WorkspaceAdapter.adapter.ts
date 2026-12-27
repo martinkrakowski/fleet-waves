@@ -43,6 +43,7 @@ import type {
   VerifyArtifactManifestRequest,
 } from '../../application/ports/out/AttemptArtifactPort.out-port.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
+import { INSPECTION_STATUS_GIT_ARGS } from '@fleet/hostd-protocol';
 import { isSafeSshHost } from '@fleet/shared';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
@@ -56,6 +57,7 @@ import { readCommittedPathCover } from './CommittedPathCover.helper.js';
 import {
   checkCloneConfigTrusted,
   pinnedLocalGitArgv,
+  readGitlinkPaths,
   CLONE_GIT_CONFIG_PINS,
   CLONE_LOCAL_GIT_ENV_VARS,
   pinnedRemoteGitArgv,
@@ -1333,6 +1335,18 @@ export class WorkspaceAdapter implements WorkspacePort {
   ): Promise<WorktreeInspection> {
     const { worktreePath, baseCommit } = request;
 
+    // A nested repository has a configuration of its own, and its changes are
+    // not part of the status below: with one checked out the state is unknown.
+    const gitlinks = await readGitlinkPaths(executor, worktreePath, GIT_TIMEOUT_MS);
+    if (gitlinks === null) {
+      throw new Error('Unable to inspect: the index of the worktree could not be read');
+    }
+    for (const gitlink of gitlinks) {
+      if (await this.pathExists(worktreePath, path.posix.join(worktreePath, gitlink, '.git'), executor)) {
+        throw new Error('Unable to inspect: a nested repository is checked out in the worktree');
+      }
+    }
+
     let checkedOutCommit: string;
     try {
       checkedOutCommit = (await this.runGit(worktreePath, ['rev-parse', 'HEAD'], executor)).trim();
@@ -1346,7 +1360,7 @@ export class WorkspaceAdapter implements WorkspacePort {
     try {
       statusOutput = await this.runGit(
         worktreePath,
-        ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '-uall'],
+        INSPECTION_STATUS_GIT_ARGS,
         executor,
       );
     } catch (error) {

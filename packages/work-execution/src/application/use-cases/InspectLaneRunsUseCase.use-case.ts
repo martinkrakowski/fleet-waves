@@ -38,7 +38,7 @@ import type { LaneRunParkFindingView } from '../../domain/park-findings-view.js'
 import { boundedFindingsView, causingParkFindingsView } from '../../domain/park-findings-view.js';
 import { gatingViewOf } from './gate-progress.js';
 import { ambiguousGateParkDetail } from './run-journal-reads.js';
-import { decideConductorReviewOutcome } from '../../domain/lane-run-decider.js';
+import { decideStoredReviewOutcome } from '../../domain/stored-review-outcome.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import { isTerminalLaneRunState } from '../../domain/value-objects/LaneRunState.vo.js';
 import { laneRunJournalPendingIntent, laneRunJournalState, laneRunJournalStopFacts } from '../../domain/lane-run-journal.js';
@@ -147,6 +147,7 @@ function leaseView(lease: LaneRunLeaseRecord | null, nowIso: string): LaneRunSta
 async function fallbackReviewFindings(
   deps: InspectLaneRunsDependencies,
   record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
 ): Promise<readonly LaneRunParkFindingView[]> {
   const attemptRepo = deps.attemptRepo;
   const reviewReceipts = deps.reviewReceipts;
@@ -164,8 +165,7 @@ async function fallbackReviewFindings(
       return [];
     }
     // RV3: the kinds are ordered by the park's `parkedFrom`, and a receipt
-    // counts only when its severity outcome is `failed` (an unresolved
-    // blocking finding); its causing findings are bounded through
+    // counts only when it still blocks (`decideStoredReviewOutcome`); its causing findings are bounded through
     // `causingParkFindingsView`, so colon-scoped ids project as stored.
     const parkedFrom = record.parked?.parkedFrom;
     const kinds: readonly ('code-review' | 'brief-check' | 'pre-merge')[] =
@@ -179,7 +179,7 @@ async function fallbackReviewFindings(
       if (found.outcome === 'unavailable') {
         return [];
       }
-      if (found.outcome === 'found' && decideConductorReviewOutcome(found.receipt).outcome === 'failed') {
+      if (found.outcome === 'found' && decideStoredReviewOutcome(found.receipt, { runId: record.runId, round: record.round, entries }) === 'failed') {
         return causingParkFindingsView(found.receipt.findings);
       }
     }
@@ -198,13 +198,14 @@ async function fallbackReviewFindings(
 async function blockedReviewFindings(
   deps: InspectLaneRunsDependencies,
   record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
 ): Promise<readonly LaneRunParkFindingView[] | null> {
   const parked = record.parked;
   if (parked === null || parked.reason !== 'blocker-after-round-2') {
     return null;
   }
   if (parked.findings === undefined || parked.findings === null || parked.findings.length === 0) {
-    return fallbackReviewFindings(deps, record);
+    return fallbackReviewFindings(deps, record, entries);
   }
   return boundedFindingsView(parked.findings);
 }
@@ -353,7 +354,7 @@ async function statusViewOf(
 ): Promise<LaneRunStatusView> {
   const stopFacts = laneRunJournalStopFacts(entries, record.runId);
   const pendingIntent = laneRunJournalPendingIntent(entries, record.runId);
-  const reviewFindings = await blockedReviewFindings(deps, record);
+  const reviewFindings = await blockedReviewFindings(deps, record, entries);
   const parkDetail = parkRefusalDetailOf(record, entries);
   const parkCauses = parkCausesViewOf(deps, record, entries);
   const state = laneRunJournalState(entries, record.runId);

@@ -40,6 +40,7 @@ import {
   attemptIdForChain,
   isAttemptReceiptSubject,
   isReceiptAboutAssessment,
+  isReviewClearedByScope,
   isValidBriefPackageDigest,
   isValidBriefProjectId,
   receiptSubjectOf,
@@ -1282,6 +1283,11 @@ function summaryOf(
   return ofKind === null ? null : { ...ofKind, requestId };
 }
 
+/** The scope mark of a stored receipt; the key is absent unless the receipt is cleared. */
+function scopeMarkOf(receipt: ReviewReceiptRecord, assessment: EvidenceAssessmentRecord): { readonly clearedByScope?: true } {
+  return isReviewClearedByScope(receipt, assessment) ? { clearedByScope: true } : {};
+}
+
 function mapRejection(
   rejection: ReviewRejection | undefined,
   code?: ReviewUnavailableCode | 'not-read-only' | 'invalid-receipt',
@@ -1887,7 +1893,7 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     const summary = summaryOf(only, only.kind, request.requestId);
     return summary === null
       ? { outcome: 'unavailable', reason: 'receipt-mismatch' }
-      : { outcome: 'found', receipt: summary };
+      : { outcome: 'found', receipt: { ...summary, ...scopeMarkOf(only, read.assessment) } };
   }
   /** The chain's receipt for one request id, from the chain's own assessment; another kind, head or subject is a mismatch. */
   private async findChainReceipt(request: FindReviewReceiptRequest, chain: ChainSubject): Promise<FindReviewReceiptResult> {
@@ -2079,7 +2085,7 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
       ? { outcome: 'unavailable', reason: 'receipt-mismatch' }
       : {
       outcome: 'found',
-      receipt: finalSummary,
+      receipt: { ...finalSummary, ...scopeMarkOf(latest, read.assessment) },
     };
   }
 

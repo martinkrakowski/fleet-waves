@@ -600,6 +600,23 @@ export interface ResolvedConductorWorkOrdersPolicy {
   readonly approvedTtlMinutes: number;
 }
 
+/**
+ * The v2 `policy.conductor.autoStart` block as written (AUTOSTART-3a); absent fields default.
+ * The installation file does not accept the key yet, so every resolved policy carries the default.
+ */
+export interface ConductorAutoStartPolicy {
+  readonly enabled?: boolean;
+  readonly maxPerPass?: number;
+  readonly staleAfterDays?: number;
+}
+
+/** The effective `policy.conductor.autoStart` block: every field present. */
+export interface ResolvedConductorAutoStartPolicy {
+  readonly enabled: boolean;
+  readonly maxPerPass: number;
+  readonly staleAfterDays: number;
+}
+
 /** Where an exported span went (telemetry plan §3.9): recorded in each `exported@<route>` disposition. */
 export type TelemetryRoute = 'collector' | 'phoenix';
 
@@ -724,6 +741,8 @@ export interface ResolvedConductorPolicy {
   readonly orchestratorTick: ResolvedConductorOrchestratorTickPolicy;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
+  /** Whether new starts open automatically for approved work orders (default off); not read yet. */
+  readonly autoStart: ResolvedConductorAutoStartPolicy;
 }
 
 /** A seat role whose starting seat may rotate across a project's lanes (MCP tooling plan §3.5.2, D4). */
