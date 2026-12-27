@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { repositoryKey, sameRepository } from '../repository-alias.js';
+import { repositoryKey, repositorySpellings, sameRepository, sameRepositoryRef } from '../repository-alias.js';
 
 const EARLIER = [
   'martinkrakowski/fleet-v2',
@@ -67,5 +67,99 @@ describe('sameRepository', () => {
     const started = performance.now();
     expect(sameRepository(long, 'martinkrakowski/fleet-v2')).toBe(false);
     expect(performance.now() - started).toBeLessThan(20_000);
+  });
+});
+
+describe('sameRepositoryRef', () => {
+  it('the two names of the repository match as pairs', () => {
+    expect(
+      sameRepositoryRef({ owner: 'martinkrakowski', repo: 'fleet-v2' }, { owner: 'martinkrakowski', repo: 'fleet-waves' }),
+    ).toBe(true);
+    expect(
+      sameRepositoryRef({ owner: 'MartinKrakowski', repo: 'Fleet-V2' }, { owner: 'martinkrakowski', repo: 'fleet-waves' }),
+    ).toBe(true);
+    expect(
+      sameRepositoryRef({ owner: 'martinkrakowski', repo: 'fleet-v2' }, { owner: 'martinkrakowski', repo: 'fleet-v2' }),
+    ).toBe(true);
+    expect(sameRepositoryRef({ owner: 'other', repo: 'app' }, { owner: 'other', repo: 'app' })).toBe(true);
+  });
+
+  it('a look-alike name stays a different repository', () => {
+    expect(
+      sameRepositoryRef(
+        { owner: 'martinkrakowski', repo: 'fleet-v2' },
+        { owner: 'martinkrakowski', repo: 'fleet-v2-extra' },
+      ),
+    ).toBe(false);
+    expect(sameRepositoryRef({ owner: 'other', repo: 'fleet-v2' }, { owner: 'other', repo: 'fleet-waves' })).toBe(false);
+    expect(
+      sameRepositoryRef({ owner: 'martinkrakowski2', repo: 'fleet-v2' }, { owner: 'martinkrakowski', repo: 'fleet-waves' }),
+    ).toBe(false);
+  });
+
+  it('a part holding a slash or a host never matches another pair', () => {
+    expect(sameRepositoryRef({ owner: 'a/b', repo: 'c' }, { owner: 'a', repo: 'b/c' })).toBe(false);
+    expect(sameRepositoryRef({ owner: 'a:b', repo: 'c' }, { owner: 'a', repo: 'c' })).toBe(false);
+    expect(sameRepositoryRef({ owner: 'git@github.com', repo: 'y' }, { owner: 'github.com', repo: 'y' })).toBe(false);
+    expect(sameRepositoryRef({ owner: 'a/b', repo: 'c' }, { owner: 'a/b', repo: 'c' })).toBe(true);
+  });
+
+  it('a value that is not a pair of texts never matches', () => {
+    const pair = { owner: 'martinkrakowski', repo: 'fleet-waves' };
+    const badValues: unknown[] = [
+      undefined,
+      null,
+      7,
+      'martinkrakowski/fleet-v2',
+      [],
+      ['a', 'b'],
+      { 0: 'a', 1: 'b', length: 2 },
+      { owner: 'martinkrakowski' },
+      { repo: 'fleet-waves' },
+      { owner: null, repo: 'fleet-waves' },
+      { owner: 7, repo: 'fleet-waves' },
+      {},
+    ];
+    for (const bad of badValues) {
+      expect(sameRepositoryRef(bad, pair), JSON.stringify(bad) ?? String(bad)).toBe(false);
+      expect(sameRepositoryRef(pair, bad)).toBe(false);
+      expect(sameRepositoryRef(bad, bad)).toBe(false);
+    }
+  });
+
+  it('an unknown key changes nothing, and a reserved key never matches another pair', () => {
+    expect(
+      sameRepositoryRef(
+        { owner: 'martinkrakowski', repo: 'fleet-v2', extra: 'x' },
+        { owner: 'martinkrakowski', repo: 'fleet-waves' },
+      ),
+    ).toBe(true);
+    expect(sameRepositoryRef({ owner: '__proto__', repo: 'x' }, { owner: 'constructor', repo: 'x' })).toBe(false);
+    expect(sameRepositoryRef({ owner: 'prototype', repo: 'x' }, { owner: '__proto__', repo: 'x' })).toBe(false);
+    expect(sameRepositoryRef({ owner: '__proto__', repo: 'x' }, { owner: '__proto__', repo: 'x' })).toBe(true);
+  });
+});
+
+describe('repositorySpellings', () => {
+  it('the spellings start with the given text and never repeat', () => {
+    expect(repositorySpellings('martinkrakowski/fleet-v2')).toEqual([
+      'martinkrakowski/fleet-v2',
+      'martinkrakowski/fleet-waves',
+    ]);
+    expect(repositorySpellings('martinkrakowski/fleet-waves')).toEqual([
+      'martinkrakowski/fleet-waves',
+      'martinkrakowski/fleet-v2',
+    ]);
+    expect(repositorySpellings('MartinKrakowski/Fleet-V2')).toEqual([
+      'MartinKrakowski/Fleet-V2',
+      'martinkrakowski/fleet-waves',
+    ]);
+    expect(repositorySpellings('other/app')).toEqual(['other/app']);
+    expect(repositorySpellings('https://github.com/martinkrakowski/fleet-v2.git')).toEqual([
+      'https://github.com/martinkrakowski/fleet-v2.git',
+    ]);
+    expect(repositorySpellings('martinkrakowski/fleet-v2-extra')).toEqual(['martinkrakowski/fleet-v2-extra']);
+    expect(repositorySpellings('martinkrakowski/fleet-v2/')).toEqual(['martinkrakowski/fleet-v2/']);
+    expect(repositorySpellings('')).toEqual(['']);
   });
 });
