@@ -20,7 +20,7 @@ import {
 import { WRITE_OPERATIONS } from "../../lib/write-operations";
 import type { PostWriteOperationResult } from "../../lib/web-session";
 import type { AttemptPageData } from "./live";
-import { elapsedText, ignoreSecondClick, isSlow, runningLine, startTicking, WAITING_REASON } from "./attempt-running";
+import { elapsedText, ignoreSecondClick, isSlow, runningLine, startTicking, stopBesideText, waitingReason } from "./attempt-running";
 
 function pageData(
   overrides: Partial<AttemptPageData> & { view: AttemptPageData["view"] },
@@ -277,13 +277,13 @@ describe("parseActionResponse", () => {
     expect(bare.status).toBe("unknown");
   });
 
-  it("reads BUSY 409 and 429 as errors naming the busy reason", () => {
+  it("reads BUSY 409 as a refusal and 429 as an error, both naming the busy reason", () => {
     const conflict = parseActionResponse("reconcile", 409, {
       code: "BUSY",
       result: { reason: "a reconcile of attempt-1 is already running" },
     });
     expect(conflict).toEqual({
-      status: "error",
+      status: "refused",
       reason: "Busy: a reconcile of attempt-1 is already running",
     });
     const throttled = parseActionResponse("stop", 429, {
@@ -805,7 +805,18 @@ const LONG_REST =
 
 describe("running line", () => {
   it("describes the dimmed buttons by what they wait for", () => {
-    expect(WAITING_REASON).toBe("Other actions on this attempt wait until the answer arrives.");
+    expect(waitingReason("stop")).toBe("Other actions on this attempt wait until the answer arrives.");
+    for (const write of ["reconcile", "collect", "acceptance"]) {
+      expect(waitingReason(write)).toBe(
+        "Other actions on this attempt, except Stop, wait until the answer arrives.",
+      );
+    }
+  });
+
+  it("tells who confirms a stop about the action that is still waiting", () => {
+    expect(stopBesideText("Reconcile")).toBe(
+      "Reconcile is still waiting for its answer: this stop does not cancel it, and the API may refuse the stop while it runs.",
+    );
   });
 
   it("writes seconds below a minute, then minutes and seconds", () => {

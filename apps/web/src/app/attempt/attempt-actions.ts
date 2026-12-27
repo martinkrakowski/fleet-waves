@@ -363,7 +363,11 @@ export function parseActionResponse(
       reason: reason ?? "the API boundary could not reach its store",
     };
   }
-  if (code === "BUSY" || status === 429 || (status === 409 && code === "BUSY")) {
+  if (code === "BUSY" && status === 409) {
+    // Another action holds this attempt, so the server did not start this one.
+    return { status: "refused", reason: busyReason(result) };
+  }
+  if (code === "BUSY" || status === 429) {
     return { status: "error", reason: busyReason(result) };
   }
   if (code === "NOT_IMPLEMENTED" || status === 501) {
