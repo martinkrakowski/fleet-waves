@@ -553,13 +553,30 @@ describe('conductor takeover', () => {
     }
   });
 
-  it('refuses a stored path that one printed line cannot carry unchanged', async () => {
+  it.each([
+    '/runs/two\nlines', '/runs/two  spaces', '/runs/zero\u200bwidth', '/runs/end ',
+    '/runs/./one', '/runs/../one', '/runs//one', '/runs/one/', 'runs/one',
+  ])('prints no plan for a stored path that is altered on one line or not absolute and normal: %j', async (path) => {
     for (const field of ['briefPackagePath', 'worktreePath'] as const) {
-      for (const path of ['/runs/two\nlines', '/runs/two  spaces', '/runs/zero\u200bwidth', '/runs/end ']) {
-        const answer = await takeover(setup(attemptsWith({ [field]: path })).runtime);
-        expect(answer.code).toBe(1);
-        expect(answer.document).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
-      }
+      const answer = await takeover(setup(attemptsWith({ [field]: path })).runtime);
+      expect(answer.code).toBe(1);
+      expect(answer.document).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+    }
+    for (const field of ['path', 'worktreeRoot'] as const) {
+      const clones = { 'lane-host': { ...PROFILE.clones['lane-host'], [field]: path } };
+      const answer = await takeover(setup({ profile: { ...PROFILE, clones } as ProjectProfileView }).runtime);
+      expect(answer.code).toBe(1);
+      // The profile reader itself refuses a relative clone path.
+      expect(answer.document.reason).toBe(path.startsWith('/') ? 'clone-unknown' : 'store-unreadable');
+    }
+  });
+
+  it('answers unknown when any attempt of the run belongs to another work order', async () => {
+    const other = { workOrderId: 'wo-other' };
+    for (const attempts of [attemptsWith(other), attemptsWith(other, {}), attemptsWith({}, { ...other, artifacts: null })]) {
+      const answer = await takeover(setup(attempts).runtime);
+      expect(answer.code).toBe(1);
+      expect(answer.document).toEqual({ outcome: 'unknown', reason: 'attempt-mismatch' });
     }
   });
 
@@ -660,7 +677,7 @@ describe('conductor takeover', () => {
   it('shows at most twenty commits per attempt, says how many were left out and bounds the handover', async () => {
     const commits = Array.from({ length: 25 }, (_, index) => index.toString(16).padStart(40, 'a'));
     const answer = await takeover(setup(attemptsWith({
-      briefPackagePath: 'x'.repeat(9000),
+      briefPackagePath: `/${'x'.repeat(9000)}`,
       artifacts: { ...SECOND_ATTEMPT.artifacts, headCommit: commits.at(-1), commitsSinceBase: commits },
     })).runtime);
     expect(answer.document.outcome).toBe('planned');

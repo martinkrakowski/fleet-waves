@@ -9,7 +9,7 @@
  * this boundary: anything other than exactly `--run <id>` is a usage error.
  */
 
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { types } from 'node:util';
 
 import { createCodec } from '@fleet/shared';
@@ -122,7 +122,7 @@ export interface TakeoverPlan {
 export type TakeoverPlanResult =
   | ({ readonly outcome: 'planned' } & TakeoverPlan)
   | { readonly outcome: 'refused'; readonly reason: TakeoverRefusalReason }
-  | { readonly outcome: 'unknown'; readonly reason: 'store-unreadable' };
+  | { readonly outcome: 'unknown'; readonly reason: 'store-unreadable' | 'attempt-mismatch' };
 
 type ReadFact<T> =
   | { readonly outcome: 'read'; readonly value: T }
@@ -159,6 +159,11 @@ export interface TakeoverFacts {
 /** One line of plain text, with control and format characters removed. */
 function oneLine(value: string): string {
   return value.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, ' ').replace(/ +/g, ' ').trim();
+}
+
+/** Whether a stored path is absolute, in its normal form and carried unchanged by one printed line. */
+function isPlainPath(path: string): boolean {
+  return resolve(path) === path && oneLine(path) === path;
 }
 
 /** Quote a command argument without letting shell punctuation become syntax. */
@@ -211,11 +216,9 @@ function cloneOf(profile: ProjectProfileView, host: string): { readonly path: st
   const worktreeRoot = (clone as { readonly worktreeRoot?: unknown }).worktreeRoot;
   if (
     typeof path !== 'string'
-    || path === ''
-    || oneLine(path) !== path
+    || !isPlainPath(path)
     || typeof worktreeRoot !== 'string'
-    || worktreeRoot === ''
-    || oneLine(worktreeRoot) !== worktreeRoot
+    || !isPlainPath(worktreeRoot)
   ) {
     return null;
   }
@@ -413,9 +416,12 @@ function workOrderDecision(facts: TakeoverFacts): TakeoverDecision<TakeoverWorkO
   return accept(facts.workOrder.value);
 }
 
-function attemptsDecision(facts: TakeoverFacts): TakeoverDecision<readonly AttemptRecord[]> {
+function attemptsDecision(facts: TakeoverFacts, run: TakeoverRunFacts): TakeoverDecision<readonly AttemptRecord[]> {
   if (facts.attempts.outcome !== 'read') {
     return reject(unknownStore());
+  }
+  if (facts.attempts.value.some((attempt) => attempt.workOrderId !== run.workOrderId)) {
+    return reject({ outcome: 'unknown', reason: 'attempt-mismatch' });
   }
   return accept(facts.attempts.value);
 }
@@ -447,19 +453,23 @@ function cloneDecision(profile: ProjectProfileView, host: string): TakeoverDecis
 }
 
 /**
- * The two stored paths the plan prints. One that a printed line cannot carry unchanged is a record
- * this command cannot show: a silently altered path would send a person to the wrong place.
+ * The stored attempt paths the plan prints, and the planned worktree directly under the stored root.
+ * A path that is not plain is a record this command cannot show: it would send a person elsewhere.
  */
 function pathsDecision(
   collected: AttemptRecord,
   latest: AttemptRecord,
-): TakeoverDecision<{ readonly briefPath: string | null; readonly runWorktreePath: string }> {
+  worktreeRoot: string,
+  branchName: string,
+): TakeoverDecision<{ readonly briefPath: string | null; readonly runWorktreePath: string; readonly worktreePath: string }> {
   const briefPath = collected.briefPackagePath;
   const runWorktreePath = latest.worktreePath;
-  if ([briefPath ?? '', runWorktreePath].some((path) => oneLine(path) !== path)) {
+  const worktreePath = join(worktreeRoot, branchName.replaceAll('/', '-'));
+  const plain = (briefPath === null || isPlainPath(briefPath)) && isPlainPath(runWorktreePath);
+  if (!plain || dirname(worktreePath) !== worktreeRoot) {
     return reject(unknownStore());
   }
-  return accept({ briefPath, runWorktreePath });
+  return accept({ briefPath, runWorktreePath, worktreePath });
 }
 
 /**
@@ -479,7 +489,7 @@ export function planTakeover(facts: TakeoverFacts): TakeoverPlanResult {
   if (!order.ok) {
     return order.result;
   }
-  const attempts = attemptsDecision(facts);
+  const attempts = attemptsDecision(facts, run.value);
   if (!attempts.ok) {
     return attempts.result;
   }
@@ -508,12 +518,11 @@ export function planTakeover(facts: TakeoverFacts): TakeoverPlanResult {
   if (!isSafeParkBranchName(branchName)) {
     return refuse('branch-unsafe');
   }
-  const paths = pathsDecision(collected, attempts.value.at(-1) ?? collected);
+  const paths = pathsDecision(collected, attempts.value.at(-1) ?? collected, clone.value.worktreeRoot, branchName);
   if (!paths.ok) {
     return paths.result;
   }
-  const { briefPath, runWorktreePath } = paths.value;
-  const worktreePath = join(clone.value.worktreeRoot, branchName.replaceAll('/', '-'));
+  const { briefPath, runWorktreePath, worktreePath } = paths.value;
   const findings = findingPlans(run.value);
   const handover = boundedHandover(handoverLines(order.value.id, briefPath, findings, attemptPlan.value));
   const baseBranch = resolveWorkOrderBaseBranch(order.value);
