@@ -6,6 +6,9 @@
  * every wire value is read through own-property descriptors, so a getter is
  * refused without running.
  */
+import { types } from 'node:util';
+
+import { createCodec } from '@fleet/shared';
 import { LANE_RUN_ID_PATTERN, WATCH_BUFFER_LIMITS } from '@fleet/work-execution';
 
 export const MAX_QUESTIONS = 128;
@@ -378,42 +381,6 @@ function parsePermission(value: unknown): TuiPermissionRequest | null {
   return { requestId, toolCode, deadlineAt };
 }
 
-/**
- * The schema of a watch answer, read once at the boundary: the standard
- * `{ operationId, code, result }` envelope and the exact key set of the result
- * of the outcome it carries. The shared codec is not used here: it caps an
- * array at 1024 items, below the 2000 lines the watch window holds, so a
- * codec-decoded body would refuse an answer the server is allowed to send.
- * Every value is read through its own data property, so no getter ever runs.
- */
-
-/** The exact keys of the standard `{ operationId, code, result }` envelope of a watch answer. */
-const WATCH_ENVELOPE_KEYS: readonly string[] = ['operationId', 'code', 'result'];
-
-/**
- * The exact keys of the watch result of the outcomes this client reads. The
- * route projects its answer onto only the known keys of its outcome, so a
- * result that carries more is not an answer this client can read.
- */
-const WATCH_RESULT_KEYS: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  ok: ['outcome', 'exitCode', 'lines', 'nextCursor', 'eof', 'redactedCount'],
-  'cursor-expired': ['outcome', 'exitCode', 'earliestCursor'],
-});
-
-/** Whether the value's own keys are exactly `keys`: no unknown key and no missing key. */
-function hasExactKeys(value: object, keys: readonly string[]): boolean {
-  const ownKeys = Object.keys(value);
-  if (ownKeys.length !== keys.length) {
-    return false;
-  }
-  for (const key of ownKeys) {
-    if (!keys.includes(key)) {
-      return false;
-    }
-  }
-  return true;
-}
-
 /** A non-negative safe integer that is not `-0`: a counter or a cursor. */
 function isCounter(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
@@ -421,77 +388,142 @@ function isCounter(value: unknown): value is number {
 
 const watchFail = (reason: string): TuiWatchFailure => ({ ok: false, reason });
 
-/** The watch envelope: the standard triple and nothing else; `null` for any other body. */
-function readWatchEnvelope(json: unknown): { readonly code: string; readonly result: unknown } | null {
-  if (!isRecord(json) || !hasExactKeys(json, WATCH_ENVELOPE_KEYS)) {
-    return null;
-  }
-  const code = own(json, 'code');
-  const result = own(json, 'result');
-  if (typeof code !== 'string' || code.length === 0) {
-    return null;
-  }
-  if (result !== null && !isRecord(result)) {
-    return null;
-  }
-  return { code, result };
-}
+/**
+ * The schema of a watch answer, decoded once at the boundary through the
+ * shared hostile-input codec: the standard `{ operationId, code, result }`
+ * envelope with exact keys and types, and the exact key set of the result.
+ * The codec bounds one array at 1024 items while the watch window holds 2000
+ * lines, so the boundary hands the codec the lines in chunks of at most 1000
+ * strings; the schema still validates every line and the total line count.
+ */
+const WATCH_LINES_PER_CHUNK = 1_000;
+const WATCH_LINE_CHUNKS = Math.ceil(WATCH_BUFFER_LIMITS.maxLines / WATCH_LINES_PER_CHUNK);
+const WATCH_COUNTER_SCHEMA = {
+  kind: 'integer',
+  min: 0,
+  max: Number.MAX_SAFE_INTEGER,
+} as const;
+const WATCH_LINE_CHUNK_SCHEMA = {
+  kind: 'array',
+  items: { kind: 'string', maxLength: WATCH_BUFFER_LIMITS.maxLineChars },
+  maxItems: WATCH_LINES_PER_CHUNK,
+} as const;
+const WATCH_ENVELOPE_CODEC = createCodec('cli.tui.watch', {
+  kind: 'object',
+  exact: true,
+  fields: {
+    operationId: { kind: 'string', maxLength: 256 },
+    code: { kind: 'string', maxLength: 256 },
+    result: {
+      kind: 'object',
+      exact: true,
+      fields: {
+        outcome: { kind: 'enum', values: ['ok', 'cursor-expired'] },
+        exitCode: { kind: 'integer', min: 0, max: 1 },
+        lines: {
+          optional: {
+            kind: 'array',
+            items: WATCH_LINE_CHUNK_SCHEMA,
+            maxItems: WATCH_LINE_CHUNKS,
+          },
+        },
+        nextCursor: { optional: WATCH_COUNTER_SCHEMA },
+        eof: { optional: { kind: 'boolean' } },
+        redactedCount: { optional: WATCH_COUNTER_SCHEMA },
+        earliestCursor: { optional: WATCH_COUNTER_SCHEMA },
+      },
+    },
+  },
+}, { isProxy: types.isProxy });
 
 /**
- * The lines of a watch answer: a dense array of at most
- * `WATCH_BUFFER_LIMITS.maxLines` strings. An array-like, a hole, a line that
- * is not a string and a longer batch are all `null`.
+ * The parsed JSON body with each `result.lines` array folded into chunks the
+ * codec's 1024-item array cap can hold. A non-array `lines` is left untouched
+ * so the codec refuses it as the wrong type.
  */
-function readWatchLines(value: unknown): readonly string[] | null {
-  if (!Array.isArray(value) || value.length > WATCH_BUFFER_LIMITS.maxLines) {
+function withWatchLineChunks(json: unknown): unknown {
+  if (typeof json !== 'object' || json === null || Array.isArray(json)) {
+    return json;
+  }
+  const result = Object.getOwnPropertyDescriptor(json, 'result')?.value;
+  if (typeof result !== 'object' || result === null || Array.isArray(result)) {
+    return json;
+  }
+  const lines = Object.getOwnPropertyDescriptor(result, 'lines')?.value;
+  if (!Array.isArray(lines)) {
+    return json;
+  }
+  const chunks: unknown[][] = [];
+  for (let start = 0; start < lines.length; start += WATCH_LINES_PER_CHUNK) {
+    chunks.push(lines.slice(start, start + WATCH_LINES_PER_CHUNK));
+  }
+  Object.defineProperty(result, 'lines', {
+    value: chunks,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  return json;
+}
+
+function decodeWatchEnvelope(json: unknown) {
+  const decoded = WATCH_ENVELOPE_CODEC.decode(withWatchLineChunks(json));
+  return decoded.ok ? decoded.value : null;
+}
+
+/** The `ok` payload of a decoded watch answer; anything else is `null`. */
+function readWatchOkPayload(json: unknown): TuiWatchRead | null {
+  const envelope = decodeWatchEnvelope(json);
+  if (envelope === null || envelope.operationId.length === 0 || envelope.code !== 'OK') {
+    return null;
+  }
+  const result = envelope.result;
+  if (
+    result.outcome !== 'ok' ||
+    result.exitCode !== 0 ||
+    result.lines === undefined ||
+    result.nextCursor === undefined ||
+    result.eof === undefined ||
+    result.redactedCount === undefined ||
+    result.earliestCursor !== undefined
+  ) {
     return null;
   }
   const lines: string[] = [];
-  for (let index = 0; index < value.length; index += 1) {
-    if (!Object.hasOwn(value, index)) {
-      return null;
+  for (const chunk of result.lines) {
+    for (const line of chunk) {
+      lines.push(line);
     }
-    const line = value[index];
-    if (typeof line !== 'string') {
-      return null;
-    }
-    lines.push(line);
   }
-  return lines;
+  if (lines.length > WATCH_BUFFER_LIMITS.maxLines) {
+    return null;
+  }
+  return {
+    ok: true,
+    lines,
+    nextCursor: result.nextCursor,
+    eof: result.eof,
+    redactedCount: result.redactedCount,
+  };
 }
 
-/**
- * The `ok` payload of a watch answer: the exact key set the route answers for
- * that outcome, the bounded lines and the counters the cursor arithmetic needs.
- * Anything else is `null`, never a guess.
- */
-function readWatchOkPayload(result: unknown): TuiWatchRead | null {
-  if (!isRecord(result) || !hasExactKeys(result, WATCH_RESULT_KEYS['ok'])) {
+/** The earliest cursor a decoded cursor-expired answer carries, when it carries a usable one. */
+function readEarliestCursor(json: unknown): number | null {
+  const envelope = decodeWatchEnvelope(json);
+  if (
+    envelope === null ||
+    envelope.operationId.length === 0 ||
+    envelope.code.length === 0 ||
+    envelope.result.outcome !== 'cursor-expired' ||
+    envelope.result.exitCode !== 1 ||
+    envelope.result.lines !== undefined ||
+    envelope.result.nextCursor !== undefined ||
+    envelope.result.eof !== undefined ||
+    envelope.result.redactedCount !== undefined
+  ) {
     return null;
   }
-  if (own(result, 'outcome') !== 'ok' || own(result, 'exitCode') !== 0) {
-    return null;
-  }
-  const lines = readWatchLines(own(result, 'lines'));
-  if (lines === null) {
-    return null;
-  }
-  const nextCursor = own(result, 'nextCursor');
-  const eof = own(result, 'eof');
-  const redactedCount = own(result, 'redactedCount');
-  if (!isCounter(nextCursor) || typeof eof !== 'boolean' || !isCounter(redactedCount)) {
-    return null;
-  }
-  return { ok: true, lines, nextCursor, eof, redactedCount };
-}
-
-/** The earliest cursor a cursor-expired answer carries, when it carries a usable one. */
-function readEarliestCursor(result: unknown): number | null {
-  if (!isRecord(result) || !hasExactKeys(result, WATCH_RESULT_KEYS['cursor-expired'])) {
-    return null;
-  }
-  const earliest = own(result, 'earliestCursor');
-  return isCounter(earliest) ? earliest : null;
+  return envelope.result.earliestCursor ?? null;
 }
 
 /**
@@ -512,8 +544,7 @@ function watchStatusFailure(status: number, json: unknown): TuiWatchFailure {
     case 409:
       return watchFail('conflict');
     case 410: {
-      const answer = readWatchEnvelope(json);
-      const earliest = answer === null ? null : readEarliestCursor(answer.result);
+      const earliest = readEarliestCursor(json);
       return earliest === null
         ? watchFail('cursor-expired')
         : { ok: false, reason: 'cursor-expired', earliestCursor: earliest };
@@ -761,11 +792,7 @@ export function createTuiApiClient(options: TuiApiClientOptions): TuiApiClient {
       if (raw.response.status !== 200) {
         return watchStatusFailure(raw.response.status, raw.response.json);
       }
-      const answer = readWatchEnvelope(raw.response.json);
-      if (answer === null || answer.code !== 'OK') {
-        return watchFail('malformed-envelope');
-      }
-      const payload = readWatchOkPayload(answer.result);
+      const payload = readWatchOkPayload(raw.response.json);
       return payload === null ? watchFail('malformed-envelope') : payload;
     },
   };

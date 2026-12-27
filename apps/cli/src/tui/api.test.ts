@@ -500,6 +500,15 @@ describe('the TUI watch client', () => {
     // A body that is JSON but not the watch envelope is refused, whatever it holds.
     const malformed: ReadonlyArray<readonly [string, string]> = [
       ['a body that is not an object', '[]'],
+      ['a missing operationId', '{"code":"OK","result":{"outcome":"ok","exitCode":0,"lines":[],"nextCursor":1,"eof":false,"redactedCount":0}}'],
+      [
+        'a null operationId',
+        '{"operationId":null,"code":"OK","result":{"outcome":"ok","exitCode":0,"lines":[],"nextCursor":1,"eof":false,"redactedCount":0}}',
+      ],
+      [
+        'a wrong type for operationId',
+        '{"operationId":7,"code":"OK","result":{"outcome":"ok","exitCode":0,"lines":[],"nextCursor":1,"eof":false,"redactedCount":0}}',
+      ],
       ['a missing result', '{"operationId":"op-watch","code":"OK"}'],
       ['a null result', '{"operationId":"op-watch","code":"OK","result":null}'],
       [
