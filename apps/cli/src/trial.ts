@@ -7,9 +7,11 @@
  *
  * Hostile input is decoded once, at the boundary (`decodeTrialText` for the
  * file and `parseTrialArgs` for the command line), through one `createCodec`
- * schema. Every hostile case returns a typed refusal (`{ ok: false, reason,
- * path }`) and exits 1; only usage errors (a missing state directory or an
- * unknown subcommand) throw `CliUsageError` and exit 2.
+ * schema. The byte and assignment bounds are read from the raw text before it
+ * is parsed, so hostile bulk never reaches `JSON.parse`. Every hostile case
+ * returns a typed refusal (`{ ok: false, reason, path }`) and exits 1; only
+ * usage errors (a missing state directory or an unknown subcommand) throw
+ * `CliUsageError` and exit 2.
  */
 
 import { randomBytes } from 'node:crypto';
@@ -144,10 +146,261 @@ function decodeTrialValue(value: unknown, kind: TrialBoundaryKind): TrialBoundar
   return decoded;
 }
 
+/** One JSON string read from raw text: its decoded value and the index after it. */
+interface RawJsonString {
+  readonly value: string;
+  readonly next: number;
+}
+
+/** One open container while raw JSON text is scanned. */
+type RawJsonFrame =
+  | {
+      readonly kind: 'object';
+      expect: 'key-or-close' | 'colon' | 'value' | 'comma-or-close';
+      key: string | null;
+    }
+  | {
+      readonly kind: 'array';
+      expect: 'value-or-close' | 'comma-or-close';
+      elements: number;
+      readonly assignments: boolean;
+    };
+
+/** The array bounds a raw text carries before it is parsed. */
+interface RawJsonBounds {
+  /** Elements of the top-level `assignments` array; null when the text holds none. */
+  readonly assignments: number | null;
+  /** Elements of the largest array anywhere in the text. */
+  readonly maxElements: number;
+}
+
+/** The open containers of a scan and what the closed ones held. */
+interface RawJsonScan {
+  readonly stack: RawJsonFrame[];
+  assignments: number | null;
+  maxElements: number;
+}
+
+/** The innermost open container, or undefined when none is open. */
+function topJsonFrame(scan: RawJsonScan): RawJsonFrame | undefined {
+  return scan.stack[scan.stack.length - 1];
+}
+
+/** Read one JSON escape sequence; the index after it, or null when the text holds none. */
+function readJsonEscape(text: string, index: number): RawJsonString | null {
+  const ch = text[index];
+  switch (ch) {
+    case '"': return { value: '"', next: index + 1 };
+    case '\\': return { value: '\\', next: index + 1 };
+    case '/': return { value: '/', next: index + 1 };
+    case 'b': return { value: '\b', next: index + 1 };
+    case 'f': return { value: '\f', next: index + 1 };
+    case 'n': return { value: '\n', next: index + 1 };
+    case 'r': return { value: '\r', next: index + 1 };
+    case 't': return { value: '\t', next: index + 1 };
+    case 'u': {
+      const hex = text.slice(index + 1, index + 5);
+      if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+      return { value: String.fromCharCode(Number.parseInt(hex, 16)), next: index + 5 };
+    }
+    default: return null;
+  }
+}
+
+/** Read one JSON string; the index after it, or null when the text holds none. */
+function readJsonString(text: string, start: number): RawJsonString | null {
+  let index = start + 1;
+  let value = '';
+  while (index < text.length) {
+    const ch = text[index];
+    if (ch === '"') return { value, next: index + 1 };
+    if (ch === '\\') {
+      const escape = readJsonEscape(text, index + 1);
+      if (escape === null) return null;
+      value += escape.value;
+      index = escape.next;
+      continue;
+    }
+    if (ch < ' ') return null;
+    value += ch;
+    index += 1;
+  }
+  return null;
+}
+
+/** True for one ASCII digit. */
+function isJsonDigit(ch: string): boolean {
+  return ch >= '0' && ch <= '9';
+}
+
+/** Read one JSON number; the index after it, or null when the text holds none. */
+function readJsonNumber(text: string, start: number): number | null {
+  let index = start;
+  if (text[index] === '-') index += 1;
+  const integer = index;
+  while (isJsonDigit(text[index])) index += 1;
+  if (index === integer) return null;
+  if (text[index] === '.') {
+    index += 1;
+    const fraction = index;
+    while (isJsonDigit(text[index])) index += 1;
+    if (index === fraction) return null;
+  }
+  if (text[index] === 'e' || text[index] === 'E') {
+    index += 1;
+    if (text[index] === '+' || text[index] === '-') index += 1;
+    const exponent = index;
+    while (isJsonDigit(text[index])) index += 1;
+    if (index === exponent) return null;
+  }
+  return index;
+}
+
+/** Start one JSON value: a container is opened, a scalar is read; the index after it. */
+function startJsonValue(text: string, index: number, scan: RawJsonScan, assignments: boolean): number | null {
+  const ch = text[index];
+  if (ch === '{') {
+    scan.stack.push({ kind: 'object', expect: 'key-or-close', key: null });
+    return index + 1;
+  }
+  if (ch === '[') {
+    scan.stack.push({ kind: 'array', expect: 'value-or-close', elements: 0, assignments });
+    return index + 1;
+  }
+  if (ch === '"') {
+    const value = readJsonString(text, index);
+    return value === null ? null : value.next;
+  }
+  if (ch === 't') return text.startsWith('true', index) ? index + 4 : null;
+  if (ch === 'f') return text.startsWith('false', index) ? index + 5 : null;
+  if (ch === 'n') return text.startsWith('null', index) ? index + 4 : null;
+  return readJsonNumber(text, index);
+}
+
+/** Close the innermost container and record what it held. */
+function closeJsonFrame(scan: RawJsonScan): void {
+  const frame = scan.stack.pop();
+  if (frame === undefined || frame.kind !== 'array') return;
+  if (frame.elements > scan.maxElements) scan.maxElements = frame.elements;
+  if (frame.assignments) scan.assignments = frame.elements;
+}
+
+/** Advance one object container: its key, its colon, its value or its closing brace. */
+function stepJsonObject(text: string, index: number, scan: RawJsonScan): number | null {
+  const frame = topJsonFrame(scan);
+  if (frame === undefined || frame.kind !== 'object') return null;
+  const ch = text[index];
+  if (frame.expect === 'key-or-close') {
+    if (ch === '}') {
+      closeJsonFrame(scan);
+      return index + 1;
+    }
+    if (ch !== '"') return null;
+    const key = readJsonString(text, index);
+    if (key === null) return null;
+    frame.expect = 'colon';
+    frame.key = key.value;
+    return key.next;
+  }
+  if (frame.expect === 'colon') {
+    if (ch !== ':') return null;
+    frame.expect = 'value';
+    return index + 1;
+  }
+  if (frame.expect === 'value') {
+    frame.expect = 'comma-or-close';
+    const assignments = scan.stack.length === 1 && frame.key === 'assignments';
+    return startJsonValue(text, index, scan, assignments);
+  }
+  if (ch === ',') {
+    frame.expect = 'key-or-close';
+    return index + 1;
+  }
+  if (ch === '}') {
+    closeJsonFrame(scan);
+    return index + 1;
+  }
+  return null;
+}
+
+/** Advance one array container: its element, its separator or its closing bracket. */
+function stepJsonArray(text: string, index: number, scan: RawJsonScan): number | null {
+  const frame = topJsonFrame(scan);
+  if (frame === undefined || frame.kind !== 'array') return null;
+  const ch = text[index];
+  if (ch === ']') {
+    closeJsonFrame(scan);
+    return index + 1;
+  }
+  if (frame.expect === 'value-or-close') {
+    frame.elements += 1;
+    frame.expect = 'comma-or-close';
+    return startJsonValue(text, index, scan, false);
+  }
+  if (ch === ',') {
+    frame.expect = 'value-or-close';
+    return index + 1;
+  }
+  return null;
+}
+
 /**
- * Decode one bounded JSON text through the single boundary schema: bytes are
- * checked before `JSON.parse`, and the 1000-assignment ceiling is enforced by
- * the schema before any assignment item is decoded. Typed refusal on failure.
+ * Scan raw JSON text for the array bounds the schema declares, without
+ * building the document: the elements of the top-level `assignments` array
+ * and the elements of the largest array in the text. The scan reads the text
+ * only, so an over-long assignment list is known before it is parsed. `null`
+ * means the text is not a JSON document this scan reads; the caller then
+ * parses it and lets the codec refuse it.
+ */
+function scanJsonBounds(text: string): RawJsonBounds | null {
+  const scan: RawJsonScan = { stack: [], assignments: null, maxElements: 0 };
+  let index = 0;
+  let rootDone = false;
+  while (index < text.length) {
+    const ch = text[index];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      index += 1;
+      continue;
+    }
+    const frame = topJsonFrame(scan);
+    if (frame === undefined) {
+      if (rootDone) return null;
+      const next = startJsonValue(text, index, scan, false);
+      if (next === null) return null;
+      index = next;
+      rootDone = scan.stack.length === 0;
+      continue;
+    }
+    const next = frame.kind === 'object'
+      ? stepJsonObject(text, index, scan)
+      : stepJsonArray(text, index, scan);
+    if (next === null) return null;
+    index = next;
+    rootDone = scan.stack.length === 0;
+  }
+  if (scan.stack.length !== 0) return null;
+  return { assignments: scan.assignments, maxElements: scan.maxElements };
+}
+
+/**
+ * The bound the raw text carries before it is parsed: the `assignments` array
+ * of the document and the largest array in it. Over the assignment ceiling is
+ * a typed refusal, reached before any parse work.
+ */
+function preParseBound(text: string): { readonly reason: TrialRefusalReason; readonly path: string | null } | null {
+  const bounds = scanJsonBounds(text);
+  if (bounds === null) return null;
+  if (bounds.assignments !== null && bounds.assignments > TRIAL_MAX_ASSIGNMENTS) {
+    return { reason: 'out-of-bounds', path: 'assignments' };
+  }
+  if (bounds.maxElements > TRIAL_MAX_ASSIGNMENTS) return { reason: 'out-of-bounds', path: null };
+  return null;
+}
+
+/**
+ * Decode one bounded JSON text through the single boundary schema: the bytes
+ * and the assignment count are read from the raw text before `JSON.parse`,
+ * and the schema refuses every other shape. Typed refusal on failure.
  */
 export function decodeTrialText(
   text: string,
@@ -156,6 +409,8 @@ export function decodeTrialText(
   if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > TRIAL_MAX_BYTES) {
     return refuse('too-large', null);
   }
+  const bound = preParseBound(text);
+  if (bound !== null) return refuse(bound.reason, bound.path);
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -176,6 +431,10 @@ function defineOwn(target: Record<string, unknown>, key: string, value: unknown)
 
 function applyJsonCandidate(candidate: Record<string, unknown>, raw: string): TrialRefusalReason | null {
   if (Buffer.byteLength(raw, 'utf8') > TRIAL_MAX_BYTES) return 'too-large';
+  // The assignment bound is read from the raw text, so an over-long list is
+  // refused before the text is parsed.
+  const bound = preParseBound(raw);
+  if (bound !== null) return bound.reason;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);

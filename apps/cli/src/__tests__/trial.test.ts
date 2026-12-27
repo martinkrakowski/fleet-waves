@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CliUsageError } from '../commands/payload.js';
 import type { CliIo } from '../index.js';
@@ -168,6 +168,71 @@ describe('trial command', () => {
     expect(await readFile(bigPath, 'utf8')).toBe(beforeBig);
     const listedBig = await run(['list', '--trial', 'big'], dir);
     expect(listedBig.code).toBe(0);
+  });
+
+  it('refuses an over-long assignment list before the text is parsed', () => {
+    const record = (count: number): string => JSON.stringify({
+      schemaVersion: 1,
+      arms: ['a', 'b'],
+      assignments: Array.from({ length: count }, (_, index) => ({
+        workOrder: `w${String(index)}`,
+        arm: 'a',
+      })),
+    });
+    const over = record(TRIAL_MAX_ASSIGNMENTS + 1);
+    const at = record(TRIAL_MAX_ASSIGNMENTS);
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      expect(decodeTrialText(over)).toMatchObject({ ok: false, reason: 'out-of-bounds', path: 'assignments' });
+      expect(parse).not.toHaveBeenCalled();
+      // At the ceiling the text is parsed and the record is accepted, so the
+      // refusal above is the bound and not a blanket one.
+      expect(decodeTrialText(at)).toMatchObject({ ok: true });
+      expect(parse).toHaveBeenCalledTimes(1);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
+  it('reads the assignment bound from the raw text under any key spelling', () => {
+    const items = Array.from({ length: TRIAL_MAX_ASSIGNMENTS + 1 }, (_, index) => (
+      `{"workOrder":"w${String(index)}","arm":"a"}`
+    )).join(',');
+    const escaped = `{"schemaVersion":1,"arms":["a"],"\\u0061ssignments":[${items}]}`;
+    const nested = `{"schemaVersion":1,"arms":["a"],"junk":[${items}]}`;
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      expect(decodeTrialText(escaped)).toMatchObject({ ok: false, reason: 'out-of-bounds', path: 'assignments' });
+      expect(parse).not.toHaveBeenCalled();
+      // An array over the ceiling under any other name is refused before the
+      // text is parsed as well.
+      expect(decodeTrialText(nested)).toMatchObject({ ok: false, reason: 'out-of-bounds' });
+      expect(parse).not.toHaveBeenCalled();
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
+  it('refuses an over-long assignment list in a --json argument before the text is parsed', async () => {
+    const over = JSON.stringify({
+      assignments: Array.from({ length: TRIAL_MAX_ASSIGNMENTS + 1 }, (_, index) => ({
+        workOrder: `w${String(index)}`,
+        arm: 'a',
+      })),
+    });
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      const result = await run(
+        ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1', '--json', over],
+        dir,
+      );
+      expect(result.code).toBe(1);
+      expect(result.json).toMatchObject({ outcome: 'refused', reason: 'out-of-bounds' });
+      expect(parse.mock.calls.map(([text]) => text)).not.toContain(over);
+    } finally {
+      parse.mockRestore();
+    }
+    expect(await listFiles(dir)).toEqual([]);
   });
 
   it('refuses a malformed trial file and leaves it unchanged', async () => {
