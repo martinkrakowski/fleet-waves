@@ -692,6 +692,7 @@ function seatAdvanceDetail(
   failed: AttemptRecord,
   storedStopReason: unknown,
   freeSeatBar: readonly string[],
+  restingSeatIds: readonly string[],
   triedSeatIndexes: readonly number[] = [],
 ): string | null {
   const selection = failed.seatSelection ?? null;
@@ -726,11 +727,21 @@ function seatAdvanceDetail(
     ? (selection.model ?? '').trim()
     : null;
   const reviewerModels = plan.getSeats('review').map((seat) => seat.model);
-  const chosen = pickNextSeat(plan, role, selection.seatIndex, outcome, (seat) =>
+  const barredWithoutBudget = (seat: { readonly id: string; readonly model: string }): boolean =>
     freeSeatBar.includes(seat.id) ||
     (refusedModel !== null && seat.model.trim() === refusedModel) ||
-    reviewerModels.some((model) => sameFamily(seat.model, model)),
-  triedSeatIndexes);
+    reviewerModels.some((model) => sameFamily(seat.model, model));
+  const preferred = pickNextSeat(
+    plan,
+    role,
+    selection.seatIndex,
+    outcome,
+    (seat) => restingSeatIds.includes(seat.id) || barredWithoutBudget(seat),
+    triedSeatIndexes,
+  );
+  const chosen = preferred.ok
+    ? preferred
+    : pickNextSeat(plan, role, selection.seatIndex, outcome, barredWithoutBudget, triedSeatIndexes);
   return seatAdvanceTokenOf(chosen, outcome);
 }
 
@@ -1630,7 +1641,14 @@ async function rollOverRefusedSeat(
     return null;
   }
   const tried = latest.seatSelection?.role === 'fix' ? await triedFixSeatsOf(ctx, record, latest) : [];
-  const detail = seatAdvanceDetail(ctx, latest, 'runner-unavailable', await nextSeatBar(ctx, latest, record), tried);
+  const detail = seatAdvanceDetail(
+    ctx,
+    latest,
+    'runner-unavailable',
+    await nextSeatBar(ctx, latest, record),
+    await restingSeatIdsOf(ctx),
+    tried,
+  );
   if (detail === null || detail.endsWith('-none') || !(await handOverDirtyWorktree(ctx, latest, request))) {
     return null;
   }
@@ -1675,7 +1693,21 @@ async function refusedAdvanceDetailOf(
       );
       tried = fixRoundSpentOf(attempts, entries, record.runId, round).triedSeatIndexes;
     }
-    return seatAdvanceDetail(ctx, latest, stored?.stopReason, freeSeatBar, tried);
+    return seatAdvanceDetail(ctx, latest, stored?.stopReason, freeSeatBar, await restingSeatIdsOf(ctx), tried);
   }
   return null;
+}
+
+/** The seats over their daily request budget; absent or failing reads rest none. */
+async function restingSeatIdsOf(ctx: AdvanceStepContext): Promise<readonly string[]> {
+  const resolver = ctx.deps.budgetResting;
+  if (resolver === undefined) {
+    return [];
+  }
+  try {
+    const resting = await resolver();
+    return Array.isArray(resting) ? resting : [];
+  } catch {
+    return [];
+  }
 }
