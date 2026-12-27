@@ -875,17 +875,11 @@ function verbPollClass(outcome: GatePollVerbOutcome): string {
   return state;
 }
 
-/** A missing output file reads as an empty tail instead of a failed read. */
-function tailReadsEmptyMissingFile(result: Partial<CommandRunResult>): boolean {
-  return (
-    result.exitCode === 1 &&
-    result.stdout === '' &&
-    typeof result.stderr === 'string' &&
-    result.stderr.includes('tail: cannot open') &&
-    result.stderr.includes('No such file or directory')
-  );
-}
-
+/**
+ * The tail of one output file: its text, and whether the read itself worked. Only a tail that ran and
+ * exited zero holds output the caller may trust. A tail that exits non-zero (a missing file, a refused
+ * read, a killed command) holds no output at all: the job's output is then unknown, never empty.
+ */
 function decodeTailOutput(out: unknown): { text: string; readable: boolean } {
   if (typeof out !== 'object' || out === null) {
     return { text: '', readable: false };
@@ -893,9 +887,6 @@ function decodeTailOutput(out: unknown): { text: string; readable: boolean } {
   const result = out as Partial<CommandRunResult>;
   if (result.exitCode === 0 && typeof result.stdout === 'string') {
     return { text: result.stdout, readable: true };
-  }
-  if (tailReadsEmptyMissingFile(result)) {
-    return { text: '', readable: true };
   }
   return { text: '', readable: false };
 }

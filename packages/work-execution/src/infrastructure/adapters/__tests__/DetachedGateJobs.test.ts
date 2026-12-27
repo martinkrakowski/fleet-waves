@@ -349,6 +349,13 @@ describe('DetachedGateJobs', () => {
     null as unknown as CommandRunResult,
     'not a result' as unknown as CommandRunResult,
   ];
+  /** The answer of a tail read of an output file that is not there: the command exits 1 and says so. */
+  const missingFile = (name: string): CommandRunResult => ({
+    exitCode: 1,
+    signal: null,
+    stdout: '',
+    stderr: `tail: cannot open '/gate-jobs/${REF}/${name}' for reading: No such file or directory`,
+  });
 
   it('answers unreachable when a tail of a finished job cannot be read', async () => {
     const status = finishedStatus(3, 1500);
@@ -360,6 +367,24 @@ describe('DetachedGateJobs', () => {
       }
     }
     const both = withTails(status, () => new Error('host down'));
+    expect(await both.jobs.poll(request(['true'], { mode: 'read' }))).toEqual({ state: 'unreachable', run: unreadableOutput });
+  });
+
+  it('answers unreachable when an output file of a finished job is missing', async () => {
+    const status = finishedStatus(3, 1500);
+    // The same finished job, with both output files there, answers its exit code.
+    const present = withTails(status, (name) => ok(`${name}: done\n`));
+    expect(await present.jobs.poll(request(['true'], { mode: 'read' }))).toEqual({
+      state: 'done',
+      run: { exitCode: 3, signal: null, stdout: 'stdout: done\n', stderr: 'stderr: done\n' },
+      elapsedMs: 500_000,
+    });
+    for (const broken of ['stdout', 'stderr'] as const) {
+      const { jobs, tailReads } = withTails(status, (name) => (name === broken ? missingFile(name) : ok('part\n')));
+      expect(await jobs.poll(request(['true'], { mode: 'read' }))).toEqual({ state: 'unreachable', run: unreadableOutput });
+      expect(tailReads.sort()).toEqual(['stderr', 'stdout']);
+    }
+    const both = withTails(status, (name) => missingFile(name));
     expect(await both.jobs.poll(request(['true'], { mode: 'read' }))).toEqual({ state: 'unreachable', run: unreadableOutput });
   });
 
@@ -388,19 +413,31 @@ describe('DetachedGateJobs', () => {
     expect(tailReads.sort()).toEqual(['stderr', 'stdout']);
   });
 
-  it('keeps the died and unauthenticated answers when a tail cannot be read', async () => {
-    const died = withTails(ok('DIED 1000 2000'), () => new Error('tail gone'));
-    expect(await died.jobs.poll(request(['true'], { mode: 'read' }))).toEqual({
+  it('keeps the timeout answer when the output files are missing', async () => {
+    const { jobs, tailReads } = withTails(ok('TIMEOUT 1000 2000'), (name) => missingFile(name));
+    expect(await jobs.poll(request(['true'], { mode: 'read' }))).toEqual({
       state: 'done',
-      run: { exitCode: null, signal: null, stdout: '', stderr: '', error: 'gate job ended without an exit code', errorCode: 'spawn-error' },
+      run: { exitCode: null, signal: null, stdout: '', stderr: '', error: 'gate job exceeded its deadline', errorCode: 'timeout' },
       elapsedMs: 1_000_000,
     });
-    const forged = withTails(ok(`FINISHED 1000 2000 0 1500 ${'0'.repeat(64)}`), () => new Error('tail gone'));
-    expect(await forged.jobs.poll(request(['true'], { mode: 'read' }))).toEqual({
-      state: 'done',
-      run: { exitCode: null, signal: null, stdout: '', stderr: '', error: 'gate job result is not authenticated', errorCode: 'spawn-error' },
-      elapsedMs: 500_000,
-    });
+    expect(tailReads.sort()).toEqual(['stderr', 'stdout']);
+  });
+
+  it('keeps the died and unauthenticated answers when a tail cannot be read', async () => {
+    for (const tail of [() => new Error('tail gone'), (name: string) => missingFile(name)]) {
+      const died = withTails(ok('DIED 1000 2000'), tail);
+      expect(await died.jobs.poll(request(['true'], { mode: 'read' }))).toEqual({
+        state: 'done',
+        run: { exitCode: null, signal: null, stdout: '', stderr: '', error: 'gate job ended without an exit code', errorCode: 'spawn-error' },
+        elapsedMs: 1_000_000,
+      });
+      const forged = withTails(ok(`FINISHED 1000 2000 0 1500 ${'0'.repeat(64)}`), tail);
+      expect(await forged.jobs.poll(request(['true'], { mode: 'read' }))).toEqual({
+        state: 'done',
+        run: { exitCode: null, signal: null, stdout: '', stderr: '', error: 'gate job result is not authenticated', errorCode: 'spawn-error' },
+        elapsedMs: 500_000,
+      });
+    }
   });
 
   it('checks unreadable tails before the output cap', async () => {

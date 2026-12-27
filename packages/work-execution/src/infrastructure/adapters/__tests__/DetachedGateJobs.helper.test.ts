@@ -261,7 +261,13 @@ describe('refused reads', () => {
   });
 
   it('answers unreachable when a tail read fails or throws', async () => {
-    for (const tail of [new Error('gone'), { exitCode: 1, signal: null, stdout: 'partial', stderr: '' }]) {
+    const tails: readonly Answer[] = [
+      new Error('gone'),
+      { exitCode: 1, signal: null, stdout: 'partial', stderr: '' },
+      // A tail of an output file that is not there: the command exits 1 and says so.
+      { exitCode: 1, signal: null, stdout: '', stderr: `tail: cannot open '/gate-jobs/${REF}/stdout' for reading: No such file or directory` },
+    ];
+    for (const tail of tails) {
       expect(await scripted([finished()], tail).jobs.poll(request)).toEqual({
         state: 'unreachable',
         run: {
