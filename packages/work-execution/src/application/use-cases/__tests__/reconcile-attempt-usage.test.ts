@@ -387,23 +387,39 @@ describe('reconcile attempt usage', () => {
     });
   });
 
-  it('records usage when the reservation release fails', async () => {
+  it('keeps the attempt retryable when the reservation release fails', async () => {
     const repo = attemptRepo(attempt());
     const journal = actionJournal();
+    let releaseCalls = 0;
     journal.releaseCapacityReservation = async () => {
-      throw new Error('release failed');
+      releaseCalls += 1;
+      if (releaseCalls === 1) {
+        throw new Error('release failed');
+      }
+      return true;
     };
     const spendLedger = new SpendLedgerFake();
-
-    const result = await new ReconcileAttemptUseCase({
+    const useCase = new ReconcileAttemptUseCase({
       attemptRepo: repo,
       journal,
       runner: endingRunner(),
       usage: measuringUsage(),
       spendLedger,
       isProxy: types.isProxy,
-    }).reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW_ISO });
+    });
 
+    await expect(
+      useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW_ISO }),
+    ).rejects.toThrow('release failed');
+    expect(repo.attempts.get(ATTEMPT_ID)?.state).toBe('running');
+    expect(repo.attempts.get(ATTEMPT_ID)?.usage).toBeUndefined();
+    expect(spendLedger.rows).toHaveLength(0);
+    expect(journal.entries).toHaveLength(0);
+
+    const result = await useCase.reconcileAttempt({
+      attemptId: ATTEMPT_ID,
+      nowIso: NOW_ISO,
+    });
     expect(result.outcome).toBe('ended');
     if (result.outcome !== 'ended') {
       throw new Error('expected an ended attempt');

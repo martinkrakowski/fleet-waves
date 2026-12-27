@@ -519,8 +519,11 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
         completionReceipt: receipt,
         updatedAtIso: nowIso,
       };
+      // Release before saving the terminal record. A failed release must leave
+      // the attempt retryable: the conductor reconciles running attempts, but
+      // skips an attempt already recorded as ended.
+      await deps.journal.releaseCapacityReservation(attempt.id, nowIso);
       await deps.attemptRepo.saveAttempt(ended);
-      await releaseCapacityForEndedAttempt(deps.journal, attempt.id, nowIso);
       const { attempt: recorded, gap } = await recordAttemptUsageBestEffort({
         attempt: ended,
         nowIso,
@@ -626,22 +629,5 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       throw new Error('Not implemented: ReconcileAttemptUseCase');
     }
     return this.reconcileAttempt(input as ReconcileAttemptRequest);
-  }
-}
-
-/**
- * Release the reservation of an attempt already saved as `ended`. A failed
- * release is left for a later reconcile of a terminal attempt and never skips
- * the usage recording of this end.
- */
-async function releaseCapacityForEndedAttempt(
-  journal: ExecutionJournalPort,
-  attemptId: string,
-  nowIso: string,
-): Promise<void> {
-  try {
-    await journal.releaseCapacityReservation(attemptId, nowIso);
-  } catch {
-    // Best effort: the ended record stays authoritative for collection.
   }
 }
