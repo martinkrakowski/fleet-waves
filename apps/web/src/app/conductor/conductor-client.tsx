@@ -16,6 +16,7 @@ import { CapGauge } from "./components/cap-gauge";
 import { ConcurrencyStrip } from "./components/concurrency-strip";
 import { HaltControl } from "./components/halt-control";
 import { PassList } from "./components/pass-list";
+import { ReaperFindingsPanel } from "./components/reaper-findings-panel";
 import { RunBoard } from "./components/run-board";
 import { ScheduleBoard } from "./components/schedule-board";
 import { SessionStrip } from "./components/session-strip";
@@ -211,6 +212,7 @@ export function ConductorClient({ data }: { data: ConductorData }) {
           dispatchStaggerMs={schedule.caps?.dispatchStaggerMs ?? null}
         />
         <PassList passes={data.passes} />
+        <ReaperFindingsPanel findings={data.findings} />
       </>
     );
   }
