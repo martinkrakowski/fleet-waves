@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { RegisterProjectProfileRequest } from '@fleet/operator-coordination';
+import type { RegisterWorkOrderRequest } from '@fleet/work-execution';
+
 import { MAX_CANARY_ANSWER_BYTES, type CanaryResponse } from '../release-canary-answer.js';
 import type { CanaryApi } from '../release-canary-api.js';
 
@@ -16,12 +19,30 @@ import {
 
 const HEAD = 'a'.repeat(40);
 
+const project: RegisterProjectProfileRequest = {
+  projectId: 'proj-1',
+  displayName: 'Sample',
+  repository: 'sample-org/sample',
+  designatedDispatcherHost: 'sample-host',
+  policyRevision: 'policy-1',
+  maxConcurrentLanes: 1,
+  runnerCapabilities: {},
+};
+const order: RegisterWorkOrderRequest = {
+  workOrderId: 'wo-1',
+  projectId: 'proj-1',
+  taskId: 'task-1',
+  laneId: 'lane-1',
+  repository: 'sample-org/sample',
+  baseCommit: HEAD,
+  ownedPaths: ['scripts/sample.mjs'],
+  policyRevision: 'policy-1',
+  prerequisiteWorkOrderIds: [],
+};
+
 useRunFolder();
 
 describe('release canary API calls', () => {
-  const project = { projectId: 'proj-1' };
-  const order = { workOrderId: 'wo-1' };
-
   it('reads a refused registration as refused although the status is 200', async () => {
     const fake = makeFake();
     const api = await ready(fake);
@@ -138,7 +159,7 @@ describe('release canary API calls', () => {
     fake.routes.set('/v1/runs/run-7', () => json({ operationId: 'o', code: 'OTHER', result: null }, 404));
     expect(await api.readRun('run-7')).toEqual({ ok: false, reason: 'refused' });
     fake.routes.set('/v1/projects', () => json({ operationId: 'o', code: 'NOT_FOUND', result: null }, 404));
-    expect(await api.registerProject({ projectId: 'proj-1' })).toEqual({ ok: false, reason: 'refused' });
+    expect(await api.registerProject(project)).toEqual({ ok: false, reason: 'refused' });
     await api.close();
   });
 
@@ -181,8 +202,8 @@ describe('release canary API calls', () => {
       expect(await api.readRun(bad)).toEqual({ ok: false, reason: 'refused' });
       expect(await api.readAttempt(bad)).toEqual({ ok: false, reason: 'refused' });
       expect(await api.probeProject(bad)).toEqual({ ok: false, reason: 'refused' });
-      expect(await api.registerProject({ projectId: bad })).toEqual({ ok: false, reason: 'refused' });
-      expect(await api.registerWorkOrder({ workOrderId: bad })).toEqual({ ok: false, reason: 'refused' });
+      expect(await api.registerProject({ ...project, projectId: bad })).toEqual({ ok: false, reason: 'refused' });
+      expect(await api.registerWorkOrder({ ...order, workOrderId: bad })).toEqual({ ok: false, reason: 'refused' });
     }
     for (const bad of ['A'.repeat(40), 'a'.repeat(39), 'a'.repeat(41), `${'a'.repeat(39)}/`]) {
       expect(await api.readEvidence(bad)).toEqual({ ok: false, reason: 'refused' });
@@ -386,9 +407,9 @@ describe('release canary API calls', () => {
 describe('release canary API calls after the end', () => {
   const sendAll = (api: CanaryApi) =>
     Promise.all([
-      api.registerProject({ projectId: 'proj-1' }),
+      api.registerProject(project),
       api.probeProject('proj-1'),
-      api.registerWorkOrder({ workOrderId: 'wo-1' }),
+      api.registerWorkOrder(order),
       api.readRun('run-1'),
       api.readAttempt('att-1'),
       api.readEvidence('a'.repeat(40)),
