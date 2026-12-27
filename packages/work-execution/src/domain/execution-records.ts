@@ -926,3 +926,20 @@ export function readJournalPullRequestRef(
 export function gateJobKey(attemptId: string, candidateHeadSha: string, gateRun: number): string {
   return gateRun === 0 ? `${attemptId}:${candidateHeadSha}` : `${attemptId}:${candidateHeadSha}/g${gateRun}`;
 }
+
+/** The accept entry recording that the one re-run of a head's slow gate was started. It names no gate job. */
+export function secondRunClaimEntryId(attemptId: string, headSha: string): string {
+  return `${attemptId}:accept:second-run:${headSha}`;
+}
+
+/** The accept entry recording that a head passed only on that re-run. It names no gate job. */
+export function secondRunPassEntryId(attemptId: string, headSha: string): string {
+  return `${attemptId}:accept:second-run-pass:${headSha}`;
+}
+
+/** True only for exactly one of the two second-run markers of this attempt, with a whole commit id. */
+export function isSecondRunMarkerEntryId(id: string, attemptId: string): boolean {
+  const head = id.slice(id.lastIndexOf(':') + 1);
+  return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head)
+    && (id === secondRunClaimEntryId(attemptId, head) || id === secondRunPassEntryId(attemptId, head));
+}

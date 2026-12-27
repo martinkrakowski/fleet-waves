@@ -132,7 +132,44 @@ describe('GateJobSweeper', () => {
       runs: { r: { attempts: ['att-1'], state: 'gating' } },
       journals: { 'att-1': [{ id: 'att-1:accept:nonsense', recordedAtIso: 'not-a-time' }] },
     }).sweep(request);
-    expect(out).toEqual({ outcome: 'unknown', reason: 'live-set-unreadable' });
+    expect(out).toEqual({ outcome: 'unknown', reason: 'live-entry-malformed' });
+    expect(existsSync(dir)).toBe(true);
+  });
+
+  it('passes over the second-run markers of a live attempt and keeps the folders of both runs', async () => {
+    const marker = (id: string, at: string): unknown => ({ id, recordedAtIso: at });
+    const first = makeDir(`${gateJobKeyHash(gateJobKey('att-first', HEAD, 10))}-c1`);
+    const second = makeDir(`${gateJobKeyHash(gateJobKey('att-second', HEAD, 10))}-c1`);
+    const dead = makeDir(`${gateJobKeyHash(gateJobKey('att-dead', HEAD, 0))}-c1`);
+    const out = await sweeper({
+      runs: { r: { attempts: ['att-first', 'att-second'], state: 'gating' }, t: { attempts: ['att-dead'], state: 'merged' } },
+      journals: {
+        'att-first': [acceptEntry('att-first', 10)],
+        'att-second': [
+          acceptEntry('att-second', 10),
+          // Both markers are newer than the job entry: neither may take its place as the latest gate run.
+          marker(`att-second:accept:second-run:${HEAD}`, '2026-12-02T11:00:00-05:00'),
+          marker(`att-second:accept:second-run-pass:${HEAD}`, '2026-12-02T12:00:00-05:00'),
+        ],
+        'att-dead': [acceptEntry('att-dead', 0)],
+      },
+    }).sweep(request);
+    expect(out).toMatchObject({ outcome: 'swept', removed: 1, keptLive: 2 });
+    expect([first, second, dead].map((dir) => existsSync(dir))).toEqual([true, true, false]);
+  });
+
+  it.each([
+    `att-1:accept:second-run:${HEAD.slice(1)}`,
+    `att-1:accept:second-run:${HEAD}:extra`,
+    `att-1:accept:second-runs:${HEAD}`,
+    `att-1:accept:third-run:${HEAD}`,
+  ])('refuses the sweep for an accept entry that is not exactly a marker: %s', async (id) => {
+    const dir = makeDir(`${gateJobKeyHash('x')}-c1`);
+    const out = await sweeper({
+      runs: { r: { attempts: ['att-1'], state: 'gating' } },
+      journals: { 'att-1': [acceptEntry('att-1', 0), { id, recordedAtIso: '2026-12-02T11:00:00-05:00' }] },
+    }).sweep(request);
+    expect(out).toEqual({ outcome: 'unknown', reason: 'live-entry-malformed' });
     expect(existsSync(dir)).toBe(true);
   });
 

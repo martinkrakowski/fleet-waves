@@ -15,6 +15,7 @@ import {
   projectProjectList,
   projectQuestion,
   projectQuestionResult,
+  projectReaperFindingList,
   projectSeatAssignments,
   projectSeatCatalog,
   projectSeatNext,
@@ -1490,5 +1491,240 @@ describe("projectOutstandingCoordination", () => {
         payloadSummary: null,
       },
     ]);
+  });
+});
+
+const FULL_REAPER_FINDING = {
+  findingId: "finding-1",
+  kind: "merged-worktree",
+  subject: "worktree-example-1",
+  action: "report",
+  state: "open",
+  sightings: 3,
+  firstSightingIso: "2026-12-20T00:00:00.000Z",
+  lastSightingIso: "2026-12-21T00:00:00.000Z",
+  revision: 4,
+  extraField: "MARKER-EXTRA",
+  internalPath: "/MARKER-PATH",
+};
+
+const PROJECTED_REAPER_FINDING = {
+  findingId: "finding-1",
+  kind: "merged-worktree",
+  subject: "worktree-example-1",
+  action: "report",
+  state: "open",
+  sightings: 3,
+  firstSightingIso: "2026-12-20T00:00:00.000Z",
+  lastSightingIso: "2026-12-21T00:00:00.000Z",
+  revision: 4,
+};
+
+describe("projectReaperFindingList", () => {
+  it("drops fields that are not listed", () => {
+    const projected = projectReaperFindingList({
+      outcome: "listed",
+      store: "readable",
+      findings: [FULL_REAPER_FINDING],
+      total: 1,
+      truncated: false,
+      extraField: "MARKER-TOP",
+      marker: "MARKER-TOP",
+    });
+    expect(projected).toEqual({
+      outcome: "listed",
+      store: "readable",
+      reason: null,
+      total: 1,
+      truncated: false,
+      findings: [PROJECTED_REAPER_FINDING],
+    });
+    expect(JSON.stringify(projected)).not.toContain("MARKER");
+    const firstFinding = "findings" in projected ? projected.findings[0] : undefined;
+    expect(Object.keys(firstFinding ?? {})).toEqual([
+      "findingId",
+      "kind",
+      "subject",
+      "action",
+      "state",
+      "sightings",
+      "firstSightingIso",
+      "lastSightingIso",
+      "revision",
+    ]);
+  });
+
+  it("reads a malformed result as unknown", () => {
+    const unknown = { outcome: "unknown", store: null, reason: null };
+    for (const input of [
+      null,
+      undefined,
+      "text",
+      7,
+      [],
+      { findings: [FULL_REAPER_FINDING] },
+      { outcome: 7 },
+      { outcome: null, store: 7, reason: 9 },
+    ]) {
+      expect(projectReaperFindingList(input)).toEqual(unknown);
+    }
+    expect(
+      projectReaperFindingList({
+        outcome: null,
+        store: "readable",
+        reason: "kept",
+      }),
+    ).toEqual({
+      outcome: "unknown",
+      store: "readable",
+      reason: "kept",
+    });
+  });
+
+  it("keeps a rejected outcome with its store and reason", () => {
+    expect(
+      projectReaperFindingList({
+        outcome: "rejected",
+        reason: "invalid-limit",
+        store: "readable",
+        extraField: "MARKER",
+      }),
+    ).toEqual({
+      outcome: "rejected",
+      store: "readable",
+      reason: "invalid-limit",
+    });
+  });
+
+  it("keeps an unreadable store visible", () => {
+    const projected = projectReaperFindingList({
+      outcome: "listed",
+      store: "unreadable",
+      reason: "oversized",
+      findings: [],
+      total: 0,
+      truncated: false,
+    });
+    expect(projected).toEqual({
+      outcome: "listed",
+      store: "unreadable",
+      reason: "oversized",
+      total: 0,
+      truncated: false,
+      findings: [],
+    });
+  });
+
+  it("turns a missing, null or wrong-typed field into null", () => {
+    const projected = projectReaperFindingList({
+      outcome: "listed",
+      store: 5,
+      reason: null,
+      total: "1",
+      truncated: "false",
+      findings: [
+        {
+          findingId: "finding-1",
+          kind: null,
+          action: false,
+          state: {},
+          sightings: "3",
+          firstSightingIso: 1,
+          lastSightingIso: null,
+          revision: "2",
+        },
+      ],
+    });
+    expect(projected).toEqual({
+      outcome: "listed",
+      store: null,
+      reason: null,
+      total: null,
+      truncated: null,
+      findings: [
+        {
+          findingId: "finding-1",
+          kind: null,
+          subject: null,
+          action: null,
+          state: null,
+          sightings: null,
+          firstSightingIso: null,
+          lastSightingIso: null,
+          revision: null,
+        },
+      ],
+    });
+  });
+
+  it("drops reserved keys like any unknown key", () => {
+    const input: Record<string, unknown> = {
+      outcome: "listed",
+      store: "readable",
+      total: 1,
+      truncated: false,
+      findings: [
+        {
+          ...FULL_REAPER_FINDING,
+          constructor: "MARKER-CONSTRUCTOR",
+          prototype: "MARKER-PROTOTYPE",
+        },
+      ],
+      constructor: "MARKER-CONSTRUCTOR",
+      prototype: "MARKER-PROTOTYPE",
+    };
+    Object.defineProperty(input, "__proto__", {
+      value: "MARKER-PROTO",
+      enumerable: true,
+    });
+    const projected = projectReaperFindingList(input);
+    expect(projected).toEqual({
+      outcome: "listed",
+      store: "readable",
+      reason: null,
+      total: 1,
+      truncated: false,
+      findings: [PROJECTED_REAPER_FINDING],
+    });
+    expect(Object.hasOwn(projected, "__proto__")).toBe(false);
+    expect(Object.hasOwn(projected, "constructor")).toBe(false);
+    expect(Object.hasOwn(projected, "prototype")).toBe(false);
+    const finding = "findings" in projected ? (projected.findings[0] ?? {}) : {};
+    expect(Object.hasOwn(finding, "__proto__")).toBe(false);
+    expect(Object.hasOwn(finding, "constructor")).toBe(false);
+    expect(Object.hasOwn(finding, "prototype")).toBe(false);
+  });
+
+  it("treats an array-like findings value as empty and leaves out non-record entries", () => {
+    const arrayLike = projectReaperFindingList({
+      outcome: "listed",
+      store: "readable",
+      findings: { length: 1, 0: FULL_REAPER_FINDING },
+      total: 1,
+      truncated: false,
+    });
+    expect(arrayLike).toEqual({
+      outcome: "listed",
+      store: "readable",
+      reason: null,
+      total: 1,
+      truncated: false,
+      findings: [],
+    });
+    const mixed = projectReaperFindingList({
+      outcome: "listed",
+      store: "readable",
+      findings: [null, "text", 5, [], FULL_REAPER_FINDING],
+      total: 5,
+      truncated: true,
+    });
+    expect(mixed).toEqual({
+      outcome: "listed",
+      store: "readable",
+      reason: null,
+      total: 5,
+      truncated: true,
+      findings: [PROJECTED_REAPER_FINDING],
+    });
   });
 });
