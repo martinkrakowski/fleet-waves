@@ -264,19 +264,39 @@ describe('growth of the pattern cost', () => {
   const separators = ['', '.', '-', '_', ' ', '/', '\t'];
   const all = [...LANE_DIFF_SECRET_PATTERNS, ...namedSecretPatterns()];
 
-  /** The lesser of two timings, so that a busy moment does not count. */
-  function leastMs(regex: RegExp, text: string): number {
-    let least = Infinity;
-    for (let run = 0; run < 2; run += 1) {
-      const started = performance.now();
-      regex.test(text);
-      least = Math.min(least, performance.now() - started);
+  function timeMs(regex: RegExp, text: string): number {
+    const started = performance.now();
+    regex.test(text);
+    return performance.now() - started;
+  }
+
+  /** Below this a timing is mostly noise. A quadratic scan of these texts takes seconds. */
+  const FLOOR_MS = 50;
+  /** Over this no second measurement is worth the wait: a linear scan takes under 100 ms. */
+  const HOPELESS_MS = 3_000;
+
+  /**
+   * True when the longer texts cost in line with their length. A busy machine only adds time, so
+   * each text keeps its least timing, and a result over the limit is measured again.
+   */
+  function growsWithLength(regex: RegExp, texts: readonly string[]): boolean {
+    const least = texts.map(() => Infinity);
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      texts.forEach((text, index) => {
+        least[index] = Math.min(least[index]!, timeMs(regex, text));
+      });
+      const base = Math.max(least[0]!, FLOOR_MS);
+      if (least[1]! < 5 * base && least[2]! < 10 * base) {
+        return true;
+      }
+      if (Math.max(...least) > HOPELESS_MS) {
+        return false;
+      }
     }
-    return least;
+    return false;
   }
 
   // Doubling the text twice makes a linear scan 4 times as long and a quadratic one 16 times.
-  // Below the floor a timing is mostly noise and is not compared.
   it.each(separators.map((separator) => [JSON.stringify(separator), separator] as const))(
     'repeated starts with %s between them cost time in line with the length',
     (_label, separator) => {
@@ -286,10 +306,7 @@ describe('growth of the pattern cost', () => {
         // The two rules with open runs read every text; the others read their own kinds of start.
         const read = all.filter(({ name }) => name === 'jwt' || name === 'private-key-block' || !/eyJ|BEGIN/.test(start));
         for (const { name, regex } of read) {
-          const [small, middle, large] = texts.map((text) => leastMs(regex, text)) as [number, number, number];
-          const floorMs = 10;
-          expect(middle, `${name} ${unit} 128 KiB`).toBeLessThan(5 * Math.max(small, floorMs));
-          expect(large, `${name} ${unit} 256 KiB`).toBeLessThan(10 * Math.max(small, floorMs));
+          expect(growsWithLength(regex, texts), `${name} ${unit}`).toBe(true);
         }
       }
     },
