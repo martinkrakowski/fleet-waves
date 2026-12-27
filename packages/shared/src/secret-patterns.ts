@@ -74,10 +74,10 @@ function eitherOf(narrow: RegExp, wide: string): RegExp {
  * An `sk-` key at a boundary: anywhere but right after a letter, or after a letter that belongs to
  * an escape in JSON text (`\n`, `\r`, `\t`) or ends a terminal colour sequence (`[32m`).
  */
-const SK_KEY = /(?:(?<![A-Za-z])|(?<=\\[nrt])|(?<=[0-9;\[]m))sk-[A-Za-z0-9_-]{20,}/;
+const SK_KEY = /(?:(?<![A-Za-z])|(?<=\\[nrt])|(?<=[0-9;[]m))sk-[A-Za-z0-9_-]{20,}/;
 
 /** One word of an ordinary name and its hyphen, where no `sk-` key of its own starts. */
-const PLAIN_WORD = String.raw`(?!sk-[A-Za-z0-9_-]{20})[a-z]{0,19}-`;
+const PLAIN_WORD = '(?!sk-[A-Za-z0-9_-]{20})[a-z]{0,19}-';
 
 /**
  * An `sk-` key right after a letter. Names such as `task-board-adapters` hold the same letters, so
@@ -87,9 +87,9 @@ const PLAIN_WORD = String.raw`(?!sk-[A-Za-z0-9_-]{20})[a-z]{0,19}-`;
  * form keep time linear and short.
  */
 const SK_KEY_AFTER_LETTER = [
-  String.raw`(?<=[A-Za-z])sk-`,
+  '(?<=[A-Za-z])sk-',
   `(?!(?:${PLAIN_WORD}){17}|(?:${PLAIN_WORD}){0,16}[a-z]{0,19}(?![A-Za-z0-9_-]))`,
-  String.raw`[A-Za-z0-9_-]{20,}`,
+  '[A-Za-z0-9_-]{20,}',
 ].join('');
 
 /**

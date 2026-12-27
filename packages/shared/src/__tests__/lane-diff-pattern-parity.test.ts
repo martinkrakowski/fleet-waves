@@ -81,7 +81,7 @@ function normalizeSource(source: string): string {
     .replace(/\|BEGIN \(\?:.*$/, '')
     .replace(/\|\(\?<=\[_-\]\)eyJ.*$/, '')
     .replace(/\|\(\?<=\[A-Za-z\]\)sk-.*$/, '')
-    .replace('(?:(?<![A-Za-z])|(?<=\\\\[nrt])|(?<=[0-9;\\[]m))sk-', 'sk-')
+    .replace('(?:(?<![A-Za-z])|(?<=\\\\[nrt])|(?<=[0-9;[]m))sk-', 'sk-')
     .replace('(?!\\d{1,5}\\n[^/:@ \\t\\v\\f\\r]*@)', '')
     .replace('BEGIN [A-Z ]{0,40}PRIVATE KEY', 'BEGIN [A-Z ]*PRIVATE KEY')
     .replace('(?<![A-Za-z0-9_-])eyJ', 'eyJ');
