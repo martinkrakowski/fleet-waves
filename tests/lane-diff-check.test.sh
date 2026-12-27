@@ -920,6 +920,50 @@ exec $(command -v git) "\$@"
 STUB
 rm -f "$T/calls"; PATH=$T/stubs:$PATH run "$V" --base "$vbase"
 check 'a lint suppression stays reported or refused when HEAD cannot be read' '[ "$(rc)" != 0 ]'
+
+echo '# the git config, the hooks and HEAD must be readable'
+git reset -q --hard "$vbase"
+# A stand-in git that fails only on the call that $FAIL_ARGS names, as a killed or broken git would.
+cat > "$T/stubs/git" <<STUB
+#!/bin/sh
+case "\$* " in *"\$FAIL_ARGS "*) exit 128 ;; esac
+exec $(command -v git) "\$@"
+STUB
+run "$V" --base "$vbase"; check 'the fixture is clean (0)' '[ "$(rc)" = 0 ]'
+check 'a failed listing of the local config refuses (2)' 'refused "--local --includes --name-only --list"'
+check 'a failed read of the worktree extension refuses (2)' 'refused "--get extensions.worktreeConfig"'
+git config submodule.x.update checkout
+check 'a failed read of a submodule update refuses (2)' 'refused "--get submodule.x.update"'
+git config --unset submodule.x.update
+git worktree add -q --detach "$T/second" "$vbase"
+run "$V" --base "$vbase"; check 'a second worktree without its own config stays clean (0)' '[ "$(rc)" = 0 ]'
+git config extensions.worktreeConfig true
+run "$V" --base "$vbase"; check 'the worktree extension without a worktree config stays clean (0)' '[ "$(rc)" = 0 ]'
+git config --worktree user.name t
+run "$V" --base "$vbase"; check 'a harmless worktree config stays clean (0)' '[ "$(rc)" = 0 ]'
+check 'a failed listing of the worktree config refuses (2)' 'refused "--worktree --includes --name-only --list"'
+git config --worktree core.pager x
+run "$V" --base "$vbase"; check 'a helper key in the worktree config is a finding (1)' '[ "$(rc)" = 1 ] && grep -q "^git-config-helper: core.pager$" "$T/o"'
+git config --worktree --unset core.pager
+git config --unset extensions.worktreeConfig
+git worktree remove --force "$T/second"
+
+mkdir -p .git/hooks && echo x > .git/hooks/pre-commit
+if [ "$(id -u)" != 0 ]; then
+  for mode in 000 100 400; do
+    chmod "$mode" .git/hooks; run "$V" --base "$vbase"; chmod 700 .git/hooks
+    check "a hooks folder with mode $mode refuses (2)" '[ "$(rc)" = 2 ] && grep -q "could not list the hooks" "$T/e"'
+  done
+fi
+rm -rf .git/hooks; ln -s "$T/nowhere" .git/hooks
+run "$V" --base "$vbase"; check 'a hooks link that leads nowhere refuses (2)' '[ "$(rc)" = 2 ]'
+rm -f .git/hooks
+run "$V" --base "$vbase"; check 'no hooks folder is clean (0)' '[ "$(rc)" = 0 ]'
+
+git checkout -q --orphan unborn; git rm -q -f had.ts
+run "$V"; check 'an unborn branch is still reviewed (0)' '[ "$(rc)" = 0 ]'
+FAIL_ARGS="show-ref --verify --quiet refs/heads/unborn" PATH=$T/stubs:$PATH run "$V"
+check 'a failed lookup of the branch is not an unborn branch (2)' '[ "$(rc)" = 2 ] && grep -q "could not read HEAD" "$T/e"'
 cd "$R" || exit 1
 
 echo
