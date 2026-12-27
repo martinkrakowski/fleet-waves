@@ -188,6 +188,32 @@ describe('WorkspaceAdapter.verifySavedPatch', () => {
     expect(rec.commands.some((argv) => argv.includes('apply') && argv.includes('--check'))).toBe(true);
   });
 
+  it('is false when the worktree path ends with a space and the patch folder resolves into it', async () => {
+    const parent = await temp('fleet-exact-space-');
+    const repo = path.join(parent, 'work ');
+    await fs.mkdir(repo);
+    dirs.add(repo);
+    await git(repo, ['init', '-q']);
+    await fs.writeFile(path.join(repo, 'a.txt'), 'one\n');
+    await git(repo, ['add', '.']);
+    await git(repo, ['commit', '-q', '-m', 'init']);
+    await fs.writeFile(path.join(repo, 'a.txt'), 'one\ntwo\n');
+    const patchesDir = await temp('fleet-exact-space-patches-');
+    const rec = new Recording(new LocalExecutor());
+    const adapter = new WorkspaceAdapter({ executor: rec });
+    const saved = path.join(patchesDir, 'saved.park.patch');
+    expect((await adapter.preserveWorktreeEdits({ worktreePath: repo, patchPath: saved })).outcome).toBe('preserved');
+    const inside = path.join(repo, 'sub');
+    await fs.mkdir(inside);
+    const patch = path.join(inside, 'saved.park.patch');
+    await fs.writeFile(patch, await fs.readFile(saved));
+    const alias = path.join(patchesDir, 'alias');
+    await fs.symlink(inside, alias);
+    rec.commands.length = 0;
+    expect(await adapter.verifySavedPatch({ worktreePath: repo, patchPath: path.join(alias, 'saved.park.patch') })).toBe(false);
+    expect(rec.commands.some((argv) => argv.includes('apply'))).toBe(false);
+  });
+
   it('is false when the patch file check throws', async () => {
     const { repo, patch } = await dirtyRepo();
     const commands: string[][] = [];

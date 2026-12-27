@@ -741,7 +741,33 @@ async function regularPatchOutsideWorktree(
   ) {
     return null;
   }
+  if (!(await physicalParentOutsideWorktree(executor, worktreePath, physicalParent))) {
+    return null;
+  }
   return physicalParent;
+}
+
+/**
+ * Compare the physical parent with the worktree's physical root on the host,
+ * where trailing spaces in a directory name survive the command boundary.
+ */
+async function physicalParentOutsideWorktree(
+  executor: CommandExecutorPort,
+  worktreePath: string,
+  physicalParent: string,
+): Promise<boolean> {
+  const containment = await executor.run(
+    [
+      'sh',
+      '-c',
+      'root=$(cd -- "$1" && pwd -P) || exit 1; case "$2" in "$root"|"$root"/*) exit 1;; esac',
+      'fleet-patch-outside',
+      worktreePath,
+      physicalParent,
+    ],
+    { timeoutMs: GIT_TIMEOUT_MS },
+  );
+  return containment.exitCode === 0 && containment.error === undefined;
 }
 
 /**
