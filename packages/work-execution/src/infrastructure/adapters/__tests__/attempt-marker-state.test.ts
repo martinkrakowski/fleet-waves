@@ -79,8 +79,6 @@ describe('inspectAttemptStoreMarker', () => {
       JSON.stringify([markerEntry({ generation: 42 })]),
       JSON.stringify([markerEntry({ database: null })]),
       JSON.stringify([markerEntry({ store: 'runs' })]),
-      JSON.stringify([markerEntry({ schemaVersion: 1 })]),
-      JSON.stringify([markerEntry({ schemaVersion: null })]),
       JSON.stringify([markerEntry({ generation: 'A'.repeat(32) })]),
       JSON.stringify([markerEntry({ generation: 'a'.repeat(31) })]),
       JSON.stringify([markerEntry({ extra: 1 })]),
@@ -129,6 +127,16 @@ describe('inspectAttemptStoreMarker', () => {
     const stringVersion = stateDir();
     await writeAttempts(stringVersion, '[{"schemaVersion":"records","id":"a-1"}]\n');
     expect(await inspectAttemptStoreMarker(stringVersion)).toEqual({ kind: 'none' });
+
+    // A record that carries a marker's own keys is still a record: only the schema version makes a marker.
+    const markerKeys = stateDir();
+    await writeAttempts(markerKeys, `${JSON.stringify([markerEntry({ schemaVersion: 1 })])}\n`);
+    expect(await inspectAttemptStoreMarker(markerKeys)).toEqual({ kind: 'none' });
+    expect(await readAttemptStoreMarker(markerKeys)).toBeUndefined();
+
+    const nullVersion = stateDir();
+    await writeAttempts(nullVersion, `${JSON.stringify([markerEntry({ schemaVersion: null })])}\n`);
+    expect(await inspectAttemptStoreMarker(nullVersion)).toEqual({ kind: 'none' });
 
     const empty = stateDir();
     await writeAttempts(empty, '[]\n');

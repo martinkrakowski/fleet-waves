@@ -472,12 +472,13 @@ const ATTEMPT_MARKER_CODEC = createCodec(
   { isProxy: types.isProxy },
 );
 
-/** Keys unique to a marker; their presence (or the marker schema version) marks a damaged marker. */
-const MARKER_ONLY_KEYS: readonly string[] = ['database', 'store', 'generation'];
-
+/**
+ * A marker is an entry whose own `schemaVersion` is `database`; no other key makes an entry a marker.
+ * A record that names a database, a store or a generation under another schema version is a record,
+ * so the file that holds it is a record list (`none`) and not a damaged marker (`unreadable`).
+ */
 function isMarkerLike(record: Record<string, unknown>): boolean {
-  if (record['schemaVersion'] === 'database') return true;
-  return MARKER_ONLY_KEYS.some((key) => Object.hasOwn(record, key));
+  return Object.hasOwn(record, 'schemaVersion') && record['schemaVersion'] === 'database';
 }
 
 interface AttemptEntryScan {
