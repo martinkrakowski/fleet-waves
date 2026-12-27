@@ -411,7 +411,7 @@ describe('mapAgyRunFiles', () => {
   });
 
   it('drops a text that matches only after the cut', () => {
-    const token = ['xo', 'xs-', 'a'.repeat(MAX_ERR_CHARS - 5)].join('');
+    const token = ['eyJ' + 'a'.repeat(20), 'a'.repeat(10), 'a'.repeat(MAX_ERR_CHARS - 35)].join('.');
     expect(token).toHaveLength(MAX_ERR_CHARS);
     const text = `x${token}`;
     expect(matchesAnySecretShape(text)).toBe(false);
