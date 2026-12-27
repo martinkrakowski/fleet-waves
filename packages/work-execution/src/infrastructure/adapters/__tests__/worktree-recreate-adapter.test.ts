@@ -198,13 +198,15 @@ describe('createWorktreeFromRef', () => {
 
 describe('createWorktreeOnNewBranch', () => {
   const NEW_BRANCH = 'fleet/run-new-01ARZ3NDEKTSV4RRFFQ69G5FAV';
+  const FULL_HOST = { kind: 'opencode', remotePort: null, host: null, hostName: 'h', agent: null, model: null, variant: null };
+  const ABSENT = 'f'.repeat(40);
   const request = (env: Env, over: Record<string, unknown> = {}) => ({
     clonePath: env.clone,
     worktreeRoot: env.root,
     worktreePath: env.worktree,
     branchName: NEW_BRANCH,
     startCommit: env.head,
-    recordedHost: HOST,
+    recordedHost: FULL_HOST,
     ...over,
   });
 
@@ -361,7 +363,7 @@ describe('createWorktreeOnNewBranch', () => {
     expect(rec.calls).toHaveLength(0);
   });
 
-  it('refuses a recorded host with a non-string host name before host resolution or git', async () => {
+  it('refuses a malformed recorded host before host resolution, so no host runs a command in its place', async () => {
     const env = setup();
     const rec = local();
     let resolutions = 0;
@@ -371,12 +373,162 @@ describe('createWorktreeOnNewBranch', () => {
         return { ok: true, executor: rec };
       },
     });
-
-    expect(
-      await ws.createWorktreeOnNewBranch(request(env, { recordedHost: { hostName: 7 } })),
-    ).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    const malformed: unknown[] = [
+      { length: 1, 0: 'x' },
+      ['x'],
+      {},
+      { hostName: 7 },
+      { ...FULL_HOST, hostName: 7 },
+      { ...FULL_HOST, hostName: ['h'] },
+      { ...FULL_HOST, hostName: '' },
+      { ...FULL_HOST, host: 7 },
+      { ...FULL_HOST, length: 1 },
+    ];
+    for (const recordedHost of malformed) {
+      expect(await ws.createWorktreeOnNewBranch(request(env, { recordedHost }))).toEqual({
+        outcome: 'refused',
+        reason: 'invalid-request',
+      });
+    }
     expect(resolutions).toBe(0);
     expect(rec.calls).toHaveLength(0);
+    expect(existsSync(env.worktree)).toBe(false);
+  });
+
+  /** Moves every object of the clone into one pack and returns the pack's path without its extension. */
+  function packed(env: Env): string {
+    git(env.clone, 'repack', '-adq');
+    const folder = path.join(env.clone, '.git', 'objects', 'pack');
+    const index = readdirSync(folder).find((name) => name.endsWith('.idx'));
+    return path.join(folder, path.basename(index!, '.idx'));
+  }
+
+  it('refuses commit-missing for a clone whose objects are packed and readable', async () => {
+    const env = setup();
+    packed(env);
+    expect(await workspaceOver(local()).createWorktreeOnNewBranch(request(env, { startCommit: ABSENT }))).toEqual({
+      outcome: 'refused',
+      reason: 'commit-missing',
+    });
+  });
+
+  it('answers unknown, not commit-missing, when the clone cannot be read in full', async () => {
+    const loose = (env: Env): string => path.join(env.clone, '.git', 'objects', env.head.slice(0, 2), env.head.slice(2));
+    const damages: Record<string, (env: Env) => void> = {
+      'an empty object file': (env) => {
+        chmodSync(loose(env), 0o644);
+        writeFileSync(loose(env), '');
+      },
+      'a damaged object file': (env) => {
+        chmodSync(loose(env), 0o644);
+        writeFileSync(loose(env), 'junk');
+      },
+      'a pack without its index': (env) => rmSync(packed(env) + '.idx'),
+      'an index without its pack': (env) => rmSync(packed(env) + '.pack'),
+      'a damaged pack index': (env) => {
+        const index = packed(env) + '.idx';
+        chmodSync(index, 0o644);
+        writeFileSync(index, 'junk');
+      },
+      'objects borrowed from a folder that is gone': (env) =>
+        writeFileSync(path.join(env.clone, '.git', 'objects', 'info', 'alternates'), path.join(env.base, 'gone') + '\n'),
+    };
+    for (const [name, damage] of Object.entries(damages)) {
+      const env = setup();
+      damage(env);
+      const rec = local();
+      const startCommit = name.startsWith('objects borrowed') ? ABSENT : env.head;
+      expect(await workspaceOver(rec).createWorktreeOnNewBranch(request(env, { startCommit })), name).toEqual({
+        outcome: 'unknown',
+        reason: 'commit-unread',
+      });
+      expect(rec.calls.some((argv) => argv.includes('add')), name).toBe(false);
+    }
+  });
+
+  it.skipIf(process.getuid?.() === 0)('answers unknown, not commit-missing, for a pack it has no permission to read', async () => {
+    for (const extension of ['.idx', '.pack']) {
+      const env = setup();
+      chmodSync(packed(env) + extension, 0o000);
+      expect(await workspaceOver(local()).createWorktreeOnNewBranch(request(env)), extension).toEqual({
+        outcome: 'unknown',
+        reason: 'commit-unread',
+      });
+    }
+  });
+
+  it('answers unknown when the commit read fails with any exit code or an answer it cannot read', async () => {
+    const ran = (exitCode: number, stdout = ''): CommandRunResult => ({ exitCode, signal: null, stdout, stderr: '' });
+    const answers = [
+      ran(1),
+      ran(127),
+      ran(128),
+      ran(255),
+      ran(255, `${ABSENT} missing\n`),
+      ran(0),
+      ran(0, 'missing\n'),
+      ran(0, `${'e'.repeat(40)} missing\n`),
+      ran(0, `${ABSENT} ambiguous\n`),
+    ];
+    for (const answer of answers) {
+      const env = setup();
+      const rec = new Recording(new LocalExecutor(), (argv) => (argv.includes('cat-file') ? answer : null));
+      const got = await workspaceOver(rec).createWorktreeOnNewBranch(request(env, { startCommit: ABSENT }));
+      expect(got.outcome, JSON.stringify(answer)).toBe('unknown');
+      expect(rec.calls.some((argv) => argv.includes('add'))).toBe(false);
+    }
+  });
+
+  it('refuses an object that is not itself a commit and adds nothing', async () => {
+    const env = setup();
+    git(env.clone, 'tag', '-a', 'v1', '-m', 'v1');
+    for (const name of ['HEAD:a.txt', 'HEAD^{tree}', 'refs/tags/v1']) {
+      const startCommit = git(env.clone, 'rev-parse', name);
+      expect(await workspaceOver(local()).createWorktreeOnNewBranch(request(env, { startCommit })), name).toEqual({
+        outcome: 'refused',
+        reason: 'not-a-commit',
+      });
+    }
+    expect(existsSync(env.worktree)).toBe(false);
+    expect(git(env.clone, 'branch', '--list', NEW_BRANCH)).toBe('');
+  });
+
+  it('answers unknown when git fails after it made the branch, and refuses when it made nothing', async () => {
+    const half = setup();
+    // The commit is there but its tree is not: git makes the branch and then cannot fill the folder.
+    const tree = git(half.clone, 'rev-parse', 'HEAD^{tree}');
+    rmSync(path.join(half.clone, '.git', 'objects', tree.slice(0, 2), tree.slice(2)));
+    expect(await workspaceOver(local()).createWorktreeOnNewBranch(request(half))).toEqual({
+      outcome: 'unknown',
+      reason: 'worktree-add-incomplete',
+    });
+    expect(git(half.clone, 'rev-parse', 'refs/heads/' + NEW_BRANCH)).toBe(half.head);
+
+    const none = setup();
+    const refusing = new Recording(new LocalExecutor(), (argv) =>
+      argv.includes('add') ? { exitCode: 128, signal: null, stdout: '', stderr: '' } : null,
+    );
+    expect(await workspaceOver(refusing).createWorktreeOnNewBranch(request(none))).toEqual({
+      outcome: 'refused',
+      reason: 'git-refused',
+    });
+  });
+
+  it('answers unknown when the connection is lost at any command after the physical paths are read', async () => {
+    const lost: CommandRunResult = { exitCode: 255, signal: null, stdout: '', stderr: '' };
+    const steps: readonly ((argv: readonly string[]) => boolean)[] = [
+      (argv) => argv.includes('fleet-free'),
+      (argv) => argv.includes('cat-file'),
+      (argv) => argv.includes('--quiet'),
+      (argv) => argv.includes('add'),
+      (argv) => argv.includes('--verify') && argv.includes('HEAD'),
+      (argv) => argv.includes('symbolic-ref'),
+    ];
+    for (const [index, step] of steps.entries()) {
+      const rec = new Recording(new LocalExecutor(), (argv) => (step(argv) ? lost : null));
+      const answer = await workspaceOver(rec).createWorktreeOnNewBranch(request(setup()));
+      expect(answer.outcome, String(index)).toBe('unknown');
+    }
   });
 
   it('refuses array and array-like values in request fields with invalid-request', async () => {
