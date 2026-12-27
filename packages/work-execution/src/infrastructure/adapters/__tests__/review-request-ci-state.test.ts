@@ -209,6 +209,15 @@ describe('ReviewRequestAdapter.requestReview', () => {
       expect(Object.keys(request.reservedScope ?? {})).toEqual(['reservedParts', 'ownedPaths', 'inputBoundary']);
     });
 
+    it('copies a bounded goal, and drops a malformed one without the rest of the scope', async () => {
+      const withGoal = { ...WITH_BOUNDARY, goal: 'g'.repeat(2000) };
+      expect((await forwarded('code-review', withGoal)).reservedScope).toEqual(withGoal);
+      expect((await forwarded('pre-merge', withGoal)).reservedScope).toEqual(withGoal);
+      for (const goal of [null, 7, ['a'], 'g'.repeat(2001), 'a\nb']) {
+        expect((await forwarded('code-review', { ...WITH_BOUNDARY, goal })).reservedScope).toEqual(WITH_BOUNDARY);
+      }
+    });
+
     it('drops a malformed input boundary and keeps the rest of the scope', async () => {
       const dropped: readonly (readonly [string, unknown])[] = [
         ['null', { ...WITH_BOUNDARY, inputBoundary: null }],

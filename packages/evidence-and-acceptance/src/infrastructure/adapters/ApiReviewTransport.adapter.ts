@@ -45,7 +45,7 @@ import {
   containsReviewSecretShape,
   isSafeRelativeFilePath,
 } from '../../domain/review-answer-schema.js';
-import { BRIEF_INPUT_RULE, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { BRIEF_INPUT_RULE, briefScopeRuleFor, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
 import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
@@ -827,6 +827,10 @@ function buildPrompt(
     sections.push(kindPlan.kindLine);
     if (kind === 'brief-check') {
       sections.push(INPUT_BOUNDARY_RULE);
+    }
+    const scopeRule = briefScopeRuleFor(kind, request.briefText);
+    if (scopeRule !== null) {
+      sections.push(scopeRule);
     }
   }
   if (request.diffSummary !== undefined && request.diffSummary.trim() !== '') {

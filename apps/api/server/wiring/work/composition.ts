@@ -45,6 +45,7 @@ import {
   WorkspaceAdapter,
   ExecutorForHost,
   executorForInstallationHost,
+  FileOrchestratorTickJournalAdapter,
   resolveExecutionRunnerHost,
   resolveInstallationForgeMode,
   resolveRoleExecutors,
@@ -102,6 +103,7 @@ import {
   PrepareFixAttemptUseCase,
   PreparePullRequestFeedbackFixUseCase,
   PreviewSeatSelectionUseCase,
+  ReadOrchestratorTicksUseCase,
   ReadOwnerTodoUseCase,
   ReadSeatAssignmentsUseCase,
   ReadSeatCatalogUseCase,
@@ -231,6 +233,8 @@ export interface WorkComposition {
   recordSeatObservation: Pick<RecordSeatObservationUseCase, "execute">;
   // GET /v1/work-orders/:id/seats: the read-only seat assignments; never raises attention
   readSeatAssignments: Pick<ReadSeatAssignmentsUseCase, "execute">;
+  // GET /v1/orchestrator/ticks: the read-only tick journal view; absent without a durable journal
+  readOrchestratorTicks: Pick<ReadOrchestratorTicksUseCase, "execute">;
 }
 
 export interface WorkCompositionOptions {
@@ -451,6 +455,7 @@ function unconfiguredWorkComposition(): WorkComposition {
       },
     },
     readSeatAssignments: new ReadSeatAssignmentsUseCase(),
+    readOrchestratorTicks: new ReadOrchestratorTicksUseCase({ journal: null, isProxy: types.isProxy }),
   };
 }
 
@@ -908,6 +913,12 @@ export function createConfiguredWorkComposition(
       nowIso: () => new Date().toISOString(),
       ...(seatHosts !== undefined ? { hosts: seatHosts } : {}),
       ...(seatCostClasses !== undefined ? { seatCostClasses } : {}),
+    }),
+    readOrchestratorTicks: new ReadOrchestratorTicksUseCase({
+      isProxy: types.isProxy,
+      journal: hasDurableStateDir
+        ? new FileOrchestratorTickJournalAdapter({ stateDir: stateDir as string })
+        : null,
     }),
     prepareBriefPackage: new PrepareBriefPackageUseCase({
       briefAuthoring,

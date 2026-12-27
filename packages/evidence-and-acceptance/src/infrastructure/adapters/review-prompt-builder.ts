@@ -1,4 +1,4 @@
-import { BRIEF_INPUT_RULE, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { BRIEF_INPUT_RULE, briefScopeRuleFor, INPUT_BOUNDARY_RULE, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { renderReReviewSection } from '../../domain/review-rereview.js';
 import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
@@ -221,11 +221,12 @@ export function buildReviewPrompt(
   embeddedDiff?: string | null,
   diffUnavailable?: boolean,
   fixDiff: string | null = null,
+  withScopeRule = true,
 ): string {
   if (request.kind === undefined) {
     return buildManualReviewPrompt(request, nonce);
   }
-  return buildKindReviewPrompt(request, nonce, embeddedDiff, diffUnavailable, fixDiff);
+  return buildKindReviewPrompt(request, nonce, embeddedDiff, diffUnavailable, fixDiff, withScopeRule);
 }
 
 /** The prompt a manual review (no kind) receives; byte-for-byte the pre-kind text. */
@@ -260,6 +261,29 @@ export function briefInstructions(request: RunIndependentReviewRequest, nonce: s
 }
 
 /**
+ * What one kind review is asked, for the opencode and the CLI prompt alike: the
+ * kind's instructions with its brief, the left-out-work rule of a handover, the
+ * re-review scope and the reserved scope.
+ */
+export function kindInstructionSections(
+  request: RunIndependentReviewRequest,
+  nonce: string,
+  plan: KindPromptPlan,
+  fixDiff: string | null,
+  withScopeRule: boolean,
+): readonly string[] {
+  const scopeRule = withScopeRule ? briefScopeRuleFor(request.kind, request.briefText) : null;
+  return [
+    plan.brief ? briefInstructions(request, nonce, plan.instructions) : plan.instructions,
+    ...(scopeRule !== null ? [scopeRule] : []),
+    ...(request.kind === 'code-review' && request.reReview !== undefined
+      ? [renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff })]
+      : []),
+    ...reservedScopeSections(request, nonce),
+  ];
+}
+
+/**
  * The prompt a conductor review (a request with `kind`) receives: the header
  * names the kind, the instructions come from the kind's plan, and a kind with
  * no plan is refused. `brief-check` and `brief-verify` carry the frozen brief
@@ -273,6 +297,7 @@ function buildKindReviewPrompt(
   embeddedDiff?: string | null,
   diffUnavailable?: boolean,
   fixDiff: string | null = null,
+  withScopeRule = true,
 ): string {
   const plan = requireKindPromptPlan(request.kind);
   const sections: string[] = [
@@ -291,11 +316,7 @@ function buildKindReviewPrompt(
     sections.push(`Diff summary:\n${wrappedDiffSummary}`);
   }
 
-  sections.push(plan.brief ? briefInstructions(request, nonce, plan.instructions) : plan.instructions);
-  if (request.kind === 'code-review' && request.reReview !== undefined) {
-    sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
-  }
-  sections.push(...reservedScopeSections(request, nonce));
+  sections.push(...kindInstructionSections(request, nonce, plan, fixDiff, withScopeRule));
   const offeredDiff = plan.diff ? embeddedDiff : null;
 
   let diffEmbedded = false;
