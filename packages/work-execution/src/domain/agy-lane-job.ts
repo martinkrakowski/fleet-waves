@@ -27,6 +27,7 @@ import {
   type AgyGuardCheckRecord,
 } from './agy-guard-check.js';
 import { STOP_REASONS, type StopReasonValue } from './value-objects/StopReason.vo.js';
+import { isCalendarDateTime } from './plain-record-reads.js';
 import type { RunnerKind } from './execution-records.js';
 
 /** The longest attempt id a job id may carry. */
@@ -37,6 +38,18 @@ export const AGY_LANE_JOB_TEXT_MAX_BYTES = 65_536;
 export const AGY_LANE_JOB_REASON_MAX = 2000;
 /** Longest instant text either codec accepts. */
 const ISO_TEXT_MAX_LENGTH = 40;
+const ISO_INSTANT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/** A bounded, zoned ISO-8601 text that names a real calendar instant. */
+function isIsoInstant(value: unknown): boolean {
+  return (
+    typeof value === 'string'
+    && value.length <= ISO_TEXT_MAX_LENGTH
+    && ISO_INSTANT_PATTERN.test(value)
+    && isCalendarDateTime(value)
+    && !Number.isNaN(Date.parse(value))
+  );
+}
 
 const ID_PREFIX = 'agy-job-';
 const REVISION_MARKER = '-r';
@@ -419,7 +432,15 @@ export function decodeAgyLaneJobRequest(text: unknown, isProxy: IsProxy): AgyLan
     createAgyLaneJobRequestCodec(isProxy),
     { maxBytes: AGY_LANE_JOB_TEXT_MAX_BYTES },
   );
-  return decoded.ok ? (decoded.value as unknown as AgyLaneJobRequest) : null;
+  if (!decoded.ok) {
+    return null;
+  }
+  const request = decoded.value as unknown as AgyLaneJobRequest;
+  const expiresAtIso = request.start.seatOverride?.expiresAtIso;
+  if (expiresAtIso !== undefined && !isIsoInstant(expiresAtIso)) {
+    return null;
+  }
+  return request;
 }
 
 // ---------------------------------------------------------------------------
@@ -495,8 +516,16 @@ export function decodeAgyLaneJobResult(text: unknown, isProxy: IsProxy): AgyLane
     createAgyLaneJobResultCodec(isProxy),
     { maxBytes: AGY_LANE_JOB_TEXT_MAX_BYTES },
   );
-  if (!decoded.ok || !startResultWellFormed((decoded.value as unknown as AgyLaneJobResult).start)) {
+  if (!decoded.ok) {
     return null;
   }
-  return decoded.value as unknown as AgyLaneJobResult;
+  const result = decoded.value as unknown as AgyLaneJobResult;
+  if (
+    !startResultWellFormed(result.start)
+    || !isIsoInstant(result.endedAtIso)
+    || !result.guardChecks.every((check) => isIsoInstant(check.checkedAtIso))
+  ) {
+    return null;
+  }
+  return result;
 }

@@ -212,6 +212,26 @@ describe('the job codecs', () => {
     expect(decodeAgyLaneJobResult(JSON.stringify(noOutcome), notProxy)).toBeNull();
   });
 
+  it('refuses request and result instants that are not calendar-valid ISO times', () => {
+    const badRequest = JSON.parse(encodeAgyLaneJobRequest(SAMPLE_REQUEST) ?? '{}') as {
+      start: { seatOverride: { expiresAtIso: string } };
+    };
+    badRequest.start.seatOverride.expiresAtIso = '2026-02-30T00:00:00Z';
+    expect(decodeAgyLaneJobRequest(JSON.stringify(badRequest), notProxy)).toBeNull();
+
+    const badResult = JSON.parse(encodeAgyLaneJobResult(SAMPLE_RESULT) ?? '{}') as { endedAtIso: string };
+    for (const endedAtIso of ['x', '2026-12-27', '2026-13-01T00:00:00Z', '2026-12-27T11:00:00']) {
+      badResult.endedAtIso = endedAtIso;
+      expect(decodeAgyLaneJobResult(JSON.stringify(badResult), notProxy)).toBeNull();
+    }
+
+    const badCheck = JSON.parse(encodeAgyLaneJobResult(SAMPLE_RESULT) ?? '{}') as {
+      guardChecks: { checkedAtIso: string }[];
+    };
+    badCheck.guardChecks[0]!.checkedAtIso = 'not a time';
+    expect(decodeAgyLaneJobResult(JSON.stringify(badCheck), notProxy)).toBeNull();
+  });
+
   it('refuses a start result whose fields do not match its outcome', () => {
     const base = {
       version: 1,
