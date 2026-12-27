@@ -300,7 +300,7 @@ describe('merge-enqueue and the base branch of the pull request', () => {
     const act = () => performMergeEnqueue(ctx, record, gathered, { kind: 'act', step: 'merge-enqueue', key, round: 0, seatIndex: 0, head12: HEAD12, retry: null }, request);
     const reconcile = () => {
       // The run stopped between its intent and the enqueue: the queue holds no entry.
-      journal.push({ kind: 'intent', key, mintedId: '01JB00000000000000000000AA' });
+      journal.push({ kind: 'intent', key, mintedId: '01JB00000000000000000000AA', recordedAtIso: '2026-12-15T11:59:00.000Z' });
       return reconcileMergeEnqueue(ctx, record, gathered, { kind: 'reconcile', step: 'merge-enqueue', key }, request);
     };
     return { steps: { act, reconcile }, journal, enqueued };

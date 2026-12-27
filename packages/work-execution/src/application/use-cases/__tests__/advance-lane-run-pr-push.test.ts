@@ -1181,6 +1181,19 @@ describe('AdvanceLaneRunUseCase push act (K6-6)', () => {
     expect(harness.forgeRequests).toHaveLength(1);
   });
 
+  it('a push that landed before its pull request changed base is recorded as neither refused nor missing, and parks', async () => {
+    const harness = await pushingHarness();
+    harness.setForgeReadAnswer(pullRequestAtHead({ headSha: MOVED_COMMIT }));
+    harness.setForgeAnswer({ outcome: 'refused', reason: FORGE_REASON, forgeAmbiguous: true });
+    expect(await advance(harness)).toMatchObject({ step: 'push', result: 'ambiguous' });
+    harness.setForgeReadAnswer(pullRequestAtHead({ baseRef: 'chain/example' }));
+    expect(await advance(harness)).toMatchObject({ step: 'push', result: 'uncertain', reasonCode: 'unobservable' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous', qualifier: 'push' });
+    const results = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'result' && entry.key === pushKey());
+    expect(results.map((entry) => entry.outcome)).toEqual(['uncertain']);
+    expect(harness.forgeRequests).toHaveLength(1);
+  });
+
   it('test 11: a push whose head moved since the grant is refused by the forge and journals forge-refused, then parks step-refused push', async () => {
     const harness = await pushingHarness();
     harness.setForgeReadAnswer({
