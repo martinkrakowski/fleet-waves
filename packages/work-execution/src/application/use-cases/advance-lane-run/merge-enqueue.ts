@@ -45,6 +45,8 @@ interface QueueEntryView {
   readonly supersedes: string | null;
   readonly headOid: string;
   readonly runId: string | null;
+  /** Stored under exactly the run's repository name: the merge pass serves an entry by that name's digest. */
+  readonly underRunName: boolean;
 }
 
 const TERMINAL_STATES: readonly string[] = ['merged', 'dropped', 'superseded'];
@@ -76,6 +78,7 @@ function viewOfEntry(raw: unknown, repository: { readonly owner: string; readonl
       supersedes: entry.supersedes as string | null,
       headOid: entry.headOid,
       runId: entry.runId as string | null,
+      underRunName: repo.owner === repository.owner && repo.repo === repository.repo,
     };
   } catch {
     return null;
@@ -110,15 +113,17 @@ function isForeignEntry(raw: unknown, repository: { readonly owner: string; read
 
 /**
  * The run's entry: the one the intent minted (at this head, enqueued by this run), else the live entry at the run's head (a
- * duplicate someone else enqueued), then followed along its `supersedes` successors to the
+ * duplicate someone else enqueued, first one under the run's repository name), then followed along its `supersedes` successors to the
  * tip. Null when the queue holds neither. Total; the walk is bounded and cycle-safe.
  */
 function tipOfRunEntry(views: readonly QueueEntryView[], mintedId: string, headSha: string, runId: string): QueueEntryView | null {
   // The minted entry counts only when it is this run's own at this head: a row that carries the id but
   // another head or run is stale or foreign and is never followed.
+  const liveAtHead = views.filter((view) => view.headOid === headSha && !TERMINAL_STATES.includes(view.state));
   let current: QueueEntryView | undefined =
     views.find((view) => view.entryId === mintedId && view.headOid === headSha && view.runId === runId) ??
-    views.find((view) => view.headOid === headSha && !TERMINAL_STATES.includes(view.state));
+    liveAtHead.find((view) => view.underRunName) ??
+    liveAtHead[0];
   if (current === undefined) {
     return null;
   }
@@ -162,7 +167,7 @@ function finalAnswerOf(tip: QueueEntryView): {
  * left live behind a journalled drop); then the checks drop is journalled. A crash or journal
  * refusal between the two leaves an `operator-dropped` entry, which the next reconcile reads under
  * red CI as this same checks drop, so recovery still gets the fix round. A merging entry is the
- * queue's: it waits.
+ * queue's: it waits, unless it is under the repository's other name.
  */
 async function settleRedChecks(
   ctx: AdvanceStepContext,
@@ -172,7 +177,7 @@ async function settleRedChecks(
   deadlineIso: string,
 ): Promise<AdvanceLaneRunResult> {
   if (tip !== null && tip.state === 'merging') {
-    return WAIT;
+    return waitOrStopForOtherName(ctx, request, decision, tip);
   }
   if (tip !== null && !TERMINAL_STATES.includes(tip.state)) {
     const mergeQueue = ctx.deps.mergeQueue;
@@ -204,6 +209,23 @@ async function appendFinal(
     return refusedResult(refusal);
   }
   return { outcome: 'acted', step: decision.step, key: decision.key, result: outcome, reasonCode, detail };
+}
+
+/**
+ * A tip without a final answer is waited on only under the run's repository name. The merge pass serves entries by the
+ * digest of their stored name, so one under the other name may never be served: the run stops with a
+ * refusal instead of waiting without end, and enqueues no second live entry for the same head.
+ */
+async function waitOrStopForOtherName(
+  ctx: AdvanceStepContext,
+  request: AdvanceLaneRunRequest,
+  decision: ReconcileDecision,
+  tip: QueueEntryView,
+): Promise<AdvanceLaneRunResult> {
+  if (tip.underRunName) {
+    return WAIT;
+  }
+  return appendFinal(ctx, request, decision, 'refused', 'merge-enqueue-refused', 'queued-under-other-name');
 }
 
 /** The deadline of a queue call, from the advance clock; null when that clock does not parse. */
@@ -442,7 +464,8 @@ export async function dropHeldMergeEntryForForceStop(
  * The merge-enqueue reconcile: an open intent is settled by reading the queue, never by
  * starting over. A moved head or round is `overtaken`. The entry is found by the minted id (or
  * by the live entry at the head) and followed to its tip: merged, dropped and veto-hold are
- * journalled as the final answer; every other state, an unreadable queue and an unrecognised
+ * journalled as the final answer; a live entry under the repository's other name stops the run
+ * (`waitOrStopForOtherName`); every other state, an unreadable queue and an unrecognised
  * answer wait. An entry the queue does not hold is enqueued again under the same id. Under a force
  * stop without a halt, `settleForceStop` decides instead, and an entry that cannot be read waits.
  */
@@ -510,7 +533,7 @@ export async function reconcileMergeEnqueue(
     return settleRedChecks(ctx, decision, request, tip, inputs.deadlineIso);
   }
   if (final === null) {
-    return WAIT;
+    return waitOrStopForOtherName(ctx, request, decision, tip);
   }
   // CB25: an operator drop may be this run's own red-checks drop whose journal write did not land; while
   // CI or the PR cannot be read right now, wait rather than journal it as a stuck operator drop.

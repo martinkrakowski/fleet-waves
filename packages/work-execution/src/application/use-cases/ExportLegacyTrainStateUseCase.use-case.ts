@@ -1,7 +1,7 @@
 // Lane CO5b: read-only rollback export of the fleet-v2 merge queue as two
 // legacy shell documents that `parseLegacyTrainQueue` accepts. Nothing is
 // written, mutated or logged; the documents travel in the command payload.
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, sameRepositoryRef } from '@fleet/shared';
 
 import { DEFAULT_BASE_BRANCH, parseBaseBranch, type BaseBranchValue } from '../../domain/base-branch.js';
 import { parseLegacyTrainQueue } from '../../domain/legacy-train-queue.js';
@@ -54,16 +54,12 @@ function ownValue(record: Record<string, unknown>, name: string): unknown {
   return descriptor !== undefined && 'value' in descriptor ? descriptor.value : undefined;
 }
 
+/** The list holds entries stored under either name of the repository; all of them are exported. */
 function isPlainDataRepository(
   value: unknown,
   repository: ExportLegacyTrainStateRequest['repository'],
 ): boolean {
-  if (!isDataRecord(value)) return false;
-  const record = value;
-  return (
-    record['owner'] === repository.owner &&
-    record['repo'] === repository.repo
-  );
+  return isDataRecord(value) && sameRepositoryRef(value, repository);
 }
 
 const ENTRY_BASE_KEYS = ['baseBranch', 'base', 'baseRef', 'targetRef', 'targetBranch'] as const;

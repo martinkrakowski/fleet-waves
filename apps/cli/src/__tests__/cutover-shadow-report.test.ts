@@ -639,17 +639,17 @@ describe('cutover shadow report (CO32)', () => {
     const stateDir = mkdtempSync(path.join(tmpdir(), 'fleet-cli-cutover-'));
     tempStateDirs.push(stateDir);
     const runtime = createFleetCliRuntime({ stateDir });
-    // One pull request and head live under both names of the repository, as
-    // two separate state directories put in one list would hold. The store is
-    // seeded directly (never enqueued twice in one store). The shell holds the
-    // pull request once, so both sides must count it once and compare equal.
-    const names = ['fleet-v2', 'fleet-waves'] as const;
-    const entries = names.map((repo, index) => ({
+    // Pull request 7 is live under both names of the repository, pull request
+    // 8 under the earlier name only. The store is seeded directly (never
+    // enqueued twice in one store). The shell holds each once, so the report
+    // must find the second and count the first once.
+    const held = [['fleet-v2', 7], ['fleet-waves', 7], ['fleet-v2', 8]] as const;
+    const entries = held.map(([repo, pullRequest], index) => ({
       version: 1,
       entryId: ulid(index + 1),
       repository: { owner: 'martinkrakowski', repo },
       repoDigest: createHash('sha256').update(`martinkrakowski/${repo}`, 'utf8').digest('hex').slice(0, 12),
-      pullRequest: 7,
+      pullRequest,
       headOid: HEAD_A,
       state: 'queued',
       reason: null,
@@ -672,7 +672,7 @@ describe('cutover shadow report (CO32)', () => {
       revision: 1,
     }));
     await fs.writeFile(path.join(stateDir, 'merge-queue.json'), JSON.stringify(entries));
-    await fs.writeFile(path.join(stateDir, 'queue'), `7 ${HEAD_A} main\n`);
+    await fs.writeFile(path.join(stateDir, 'queue'), `7 ${HEAD_A} main\n8 ${HEAD_A} main\n`);
 
     const result = await cli(runtime, [
       'cutover',
@@ -694,9 +694,9 @@ describe('cutover shadow report (CO32)', () => {
     };
     expect(body.outcome).toBe('completed');
     expect(body.equal).toBe(true);
-    expect(body.compared).toBe(1);
-    expect(body.fleetCount).toBe(1);
-    expect(body.shellCount).toBe(1);
+    expect(body.compared).toBe(2);
+    expect(body.fleetCount).toBe(2);
+    expect(body.shellCount).toBe(2);
     expect(body.divergences).toEqual([]);
   });
 });
