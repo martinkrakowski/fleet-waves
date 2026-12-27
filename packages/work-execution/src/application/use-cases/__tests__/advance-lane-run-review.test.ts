@@ -3961,7 +3961,7 @@ describe('RSF1: a review seat that answers seat-none falls through', () => {
         reviewerModel: 'review-model-1',
         candidateHeadSha: COMMIT_B,
         verdict: 'failed' as const,
-        findings: [],
+        findings: [{ findingId: 'finding-1', severity: 'major' as const, summary: 'A finding.', filePath: null, line: null }],
       },
     };
     const reviewRequest = {
