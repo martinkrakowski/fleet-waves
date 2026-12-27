@@ -8,8 +8,9 @@
  * one run, with its transient <root>/.staging-<sha>-<16 hex>.tar archive and
  * the empty .home directory its build children get as HOME) and
  * reaches <root>/<sha> only by one rename after its marker is written, so a
- * staging directory a failed cleanup left is never reused, and prune removes
- * only orphan archives and homes. A missing root is
+ * staging directory a failed cleanup left is never reused. Prune removes
+ * orphan archives, homes, trash and repoint temp links, and staged driver
+ * binding files older than ten minutes. A missing root is
  * an empty store (a first install starts there); any other read failure, an
  * unparseable marker or a `current` that is not a link into the root is
  * `unreadable`, never an empty or shorter store. A partial prune is
@@ -76,6 +77,11 @@ const CURRENT_TEMP_PATTERN = /^\.current\..+\.tmp$/;
 
 const OPS_DIR = '.release-ops';
 const DRIVER_BINDING_NAME = '.release-driver';
+const STAGED_BINDING_PATTERN = /^\.release-driver\.[0-9a-f]{16}\.tmp$/;
+/** A younger staged binding file may belong to a write in progress. */
+const STAGED_BINDING_STALE_MS = 10 * 60 * 1000;
+/** Directory sync errors that mean the platform does not offer it. */
+const DIRECTORY_SYNC_UNSUPPORTED: ReadonlySet<string> = new Set(['EINVAL', 'ENOTSUP', 'EISDIR', 'EPERM']);
 /**
  * CO14b #4c: the store-level marker of which operation last wrote `current`
  * on a repoint, written ahead of the fence and the rename so a crash can
@@ -99,14 +105,21 @@ type BuildsRead = { readonly ok: true; readonly builds: readonly ReleaseBuildRec
  */
 export type ReleaseStoreFs = Pick<
   typeof fs,
-  'lstat' | 'readdir' | 'readlink' | 'readFile' | 'writeFile' | 'mkdir' | 'symlink' | 'rename' | 'rm'
+  'lstat' | 'readdir' | 'readlink' | 'readFile' | 'writeFile' | 'mkdir' | 'symlink' | 'rename' | 'rm' | 'open' | 'link'
 >;
 
 export class ReleaseStoreAdapter implements ReleaseStorePort {
   private readonly fsOps: ReleaseStoreFs;
+  private readonly fsOverrides: Partial<ReleaseStoreFs> | undefined;
 
   constructor(fsOps?: Partial<ReleaseStoreFs>) {
     this.fsOps = { ...fs, ...fsOps } as ReleaseStoreFs;
+    this.fsOverrides = fsOps;
+  }
+
+  /** The surface for one staged write, read from `node:fs/promises` at the time of the call. */
+  private stagedWriteOps(): ReleaseStoreFs {
+    return { ...fs, ...this.fsOverrides } as ReleaseStoreFs;
   }
 
   async prepare(input: { readonly root: string; readonly sha: string }): Promise<ReleaseStagingResult> {
@@ -347,7 +360,7 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
     }
     const doomed = shasToPrune(listing.builds, listing.current, input.keep);
     const removal = await removeDoomed(input.root, doomed, listing.current, input.fence);
-    const orphansClean = await removeOrphans(input.root);
+    const orphansClean = await removeOrphans(input.root, this.fsOps);
     return removal.complete && orphansClean
       ? { outcome: 'pruned', removed: removal.removed }
       : { outcome: 'unreadable', removed: removal.removed };
@@ -410,6 +423,7 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
             // mutation this intent stands for has actually landed.
             repointed: false,
           }),
+          this.stagedWriteOps(),
         );
       } catch (error) {
         if (errorCode(error) !== 'EEXIST') {
@@ -613,7 +627,7 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
     try {
       await fs.mkdir(input.root, { recursive: true });
       try {
-        await createWhole(path.join(input.root, DRIVER_BINDING_NAME), input.stateDir);
+        await createWhole(path.join(input.root, DRIVER_BINDING_NAME), input.stateDir, this.stagedWriteOps());
         return { outcome: 'bound', stateDir: input.stateDir };
       } catch (error) {
         if (errorCode(error) !== 'EEXIST') {
@@ -796,16 +810,44 @@ function parseIntentRecord(
 
 /**
  * Create `file` exclusively with its whole content: the bytes are staged in a
- * unique temp file and linked into place, so `file` is never seen empty or
- * partial. An existing `file` throws `EEXIST` and is left as it is.
+ * unique temp file, synced and linked into place, then the directory is synced,
+ * so `file` is never seen empty or partial. An existing `file` throws `EEXIST`
+ * and is left as it is; a failed sync throws and leaves no `file`.
  */
-async function createWhole(file: string, content: string): Promise<void> {
+async function createWhole(file: string, content: string, ops: ReleaseStoreFs): Promise<void> {
   const staged = `${file}.${randomBytes(8).toString('hex')}.tmp`;
   try {
-    await fs.writeFile(staged, content, { flag: 'wx' });
-    await fs.link(staged, file);
+    await ops.writeFile(staged, content, { flag: 'wx' });
+    await syncPath(staged, 'r+', ops);
+    await ops.link(staged, file);
   } finally {
-    await fs.rm(staged, { force: true }).catch(() => undefined);
+    await ops.rm(staged, { force: true }).catch(() => undefined);
+  }
+  try {
+    await syncDirectory(path.dirname(file), ops);
+  } catch (error) {
+    await ops.rm(file, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function syncPath(target: string, flags: 'r' | 'r+', ops: ReleaseStoreFs): Promise<void> {
+  const handle = await ops.open(target, flags);
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Sync a directory's entries; a platform that cannot sync a directory is not a failure. */
+async function syncDirectory(dir: string, ops: ReleaseStoreFs): Promise<void> {
+  try {
+    await syncPath(dir, 'r', ops);
+  } catch (error) {
+    if (!DIRECTORY_SYNC_UNSUPPORTED.has(errorCode(error) ?? '')) {
+      throw error;
+    }
   }
 }
 
@@ -931,21 +973,24 @@ async function trashBuild(buildDir: string, trash: string): Promise<boolean> {
   return true;
 }
 
-/** Orphan archives, homes and trash: never a staging directory an install still uses. */
-async function removeOrphans(root: string): Promise<boolean> {
+/**
+ * Orphan archives, homes, trash and old staged binding files: never a staging
+ * directory an install still uses.
+ */
+async function removeOrphans(root: string, ops: ReleaseStoreFs): Promise<boolean> {
   try {
-    const entries = await fs.readdir(root, { withFileTypes: true });
+    const entries = await ops.readdir(root, { withFileTypes: true });
     const dirs = new Set(entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
     // One delete after another, stopping at the first failure. An orphaned
     // `.current.<...>.tmp` link an interrupted repoint left is removed too;
     // a temp-named entry that is not a link is left in place, never removed.
-    await entries
+    const orphans = entries
       .filter((entry) => isOrphan(entry, dirs) || (entry.isSymbolicLink() && CURRENT_TEMP_PATTERN.test(entry.name)))
-      .reduce(
-        (previous, entry) =>
-          previous.then(() => fs.rm(path.join(root, entry.name), { recursive: true, force: true })),
-        Promise.resolve(),
-      );
+      .map((entry) => entry.name);
+    await [...orphans, ...(await staleStagedBindings(root, entries, ops))].reduce(
+      (previous, name) => previous.then(() => ops.rm(path.join(root, name), { recursive: true, force: true })),
+      Promise.resolve(),
+    );
     return true;
   } catch {
     return false;
@@ -960,6 +1005,19 @@ function isOrphan(entry: Dirent, dirs: ReadonlySet<string>): boolean {
     return !dirs.has(entry.name.slice(0, -'.home'.length));
   }
   return entry.isDirectory() && TRASH_PATTERN.test(entry.name);
+}
+
+/** Staged binding files (regular files only) that no write in progress can own. */
+async function staleStagedBindings(root: string, entries: readonly Dirent[], ops: ReleaseStoreFs): Promise<string[]> {
+  const staged = entries.filter((entry) => entry.isFile() && STAGED_BINDING_PATTERN.test(entry.name));
+  const stale: string[] = [];
+  for (const { name } of staged) {
+    const stat = await lstatOrNull(path.join(root, name), ops);
+    if (stat !== null && Date.now() - stat.mtimeMs > STAGED_BINDING_STALE_MS) {
+      stale.push(name);
+    }
+  }
+  return stale;
 }
 
 async function currentStill(root: string, expected: string | null): Promise<boolean> {
