@@ -25,6 +25,7 @@ import type {
 } from "./console-view";
 
 const AT = "2026-12-22T12:00:00.000Z";
+const MALFORMED = { ok: false, reason: "malformed" };
 const TARGETS = ["attempt-1", "attempt-2"];
 
 function append(buffer: TailBuffer, row: TailRow): TailBuffer {
@@ -99,30 +100,9 @@ describe("console targets", () => {
   });
 
   it("refuses ids the route would refuse", () => {
-    expect(readConsoleTargets("")).toEqual({
-      ok: false,
-      reason: "invalid-target",
-    });
-    expect(readConsoleTargets("../escape")).toEqual({
-      ok: false,
-      reason: "invalid-target",
-    });
-    expect(readConsoleTargets(".")).toEqual({
-      ok: false,
-      reason: "invalid-target",
-    });
-    expect(readConsoleTargets("..")).toEqual({
-      ok: false,
-      reason: "invalid-target",
-    });
-    expect(readConsoleTargets("has space")).toEqual({
-      ok: false,
-      reason: "invalid-target",
-    });
-    expect(readConsoleTargets("a".repeat(129))).toEqual({
-      ok: false,
-      reason: "invalid-target",
-    });
+    for (const value of ["", "../escape", ".", "..", "has space", "a".repeat(129)]) {
+      expect(readConsoleTargets(value), value).toEqual({ ok: false, reason: "invalid-target" });
+    }
     expect(readConsoleTargets(["a", "a"])).toEqual({
       ok: false,
       reason: "repeated-target",
@@ -202,7 +182,7 @@ describe("frame decoding", () => {
     let state = initialConsoleState;
     for (const [event, data] of frames) {
       // The refusal carries no frame, so there is nothing to show.
-      expect(parseTailFrame(event, data)).toEqual({ ok: false, reason: "malformed" });
+      expect(parseTailFrame(event, data)).toEqual(MALFORMED);
       state = reduceConsoleState(state, { type: "malformed-frame" }, TARGETS);
     }
     expect(state).toEqual({ ...initialConsoleState, malformedFrames: frames.length });
@@ -238,89 +218,47 @@ describe("frame decoding", () => {
 
   it("refuses each reserved key in a tail frame at any depth", () => {
     for (const key of ["__proto__", "constructor", "prototype"]) {
-      expect(parseTailFrame("tail", withRawKey(tailData(), key))).toEqual({
-        ok: false,
-        reason: "malformed",
-      });
-      expect(
-        parseTailFrame("tail", withNestedKey(tailData(), "source", key)),
-      ).toEqual({ ok: false, reason: "malformed" });
-      expect(
-        parseTailFrame("tail", withNestedKey(tailData(), "summary", key)),
-      ).toEqual({ ok: false, reason: "malformed" });
+      const frames = [
+        withRawKey(tailData(), key),
+        withNestedKey(tailData(), "source", key),
+        withNestedKey(tailData(), "summary", key),
+      ];
+      for (const data of frames) {
+        expect(parseTailFrame("tail", data), data).toEqual(MALFORMED);
+      }
     }
   });
 
   it("refuses unknown and reserved keys in a control frame", () => {
-    expect(parseTailFrame("control", withRawKey(controlData(), "extra"))).toEqual({
-      ok: false,
-      reason: "malformed",
-    });
-    for (const key of ["__proto__", "constructor", "prototype"]) {
-      expect(
-        parseTailFrame("control", withRawKey(controlData(), key)),
-      ).toEqual({ ok: false, reason: "malformed" });
-      expect(
-        parseTailFrame(
-          "control",
-          withNestedKey(controlData(), "target", key),
-        ),
-      ).toEqual({ ok: false, reason: "malformed" });
+    for (const key of ["extra", "__proto__", "constructor", "prototype"]) {
+      const frames = [withRawKey(controlData(), key), withNestedKey(controlData(), "target", key)];
+      for (const data of frames) {
+        expect(parseTailFrame("control", data), data).toEqual(MALFORMED);
+      }
     }
   });
 
   it("refuses null fields, wrong types and a long id in a control frame", () => {
-    expect(parseTailFrame("control", controlData({ control: null }))).toEqual({
-      ok: false,
-      reason: "malformed",
-    });
-    expect(parseTailFrame("control", controlData({ reason: null }))).toEqual({
-      ok: false,
-      reason: "malformed",
-    });
-    expect(parseTailFrame("control", controlData({ target: null }))).toEqual({
-      ok: true,
-      frame: {
-        type: "control",
-        control: "ended",
-        reason: "ended",
-        target: null,
-      },
-    });
-    expect(
-      parseTailFrame("control", controlData({ target: { type: "attempt", id: null } })),
-    ).toEqual({ ok: false, reason: "malformed" });
-    expect(parseTailFrame("control", controlData({ target: "attempt-1" }))).toEqual({
-      ok: false,
-      reason: "malformed",
-    });
-    expect(parseTailFrame("control", controlData({ target: [] }))).toEqual({
-      ok: false,
-      reason: "malformed",
-    });
-    expect(
-      parseTailFrame("control", controlData({ target: { type: "attempt", id: 7 } })),
-    ).toEqual({ ok: false, reason: "malformed" });
-    expect(
-      parseTailFrame(
-        "control",
-        controlData({ target: { type: "attempt", id: "a".repeat(128) } }),
-      ).ok,
-    ).toBe(true);
-    expect(
-      parseTailFrame(
-        "control",
-        controlData({ target: { type: "attempt", id: "a".repeat(129) } }),
-      ),
-    ).toEqual({ ok: false, reason: "malformed" });
+    const refused: readonly Record<string, unknown>[] = [
+      { control: null },
+      { reason: null },
+      { target: "attempt-1" },
+      { target: [] },
+      { target: { type: "attempt", id: null } },
+      { target: { type: "attempt", id: 7 } },
+      { target: { type: "attempt", id: "a".repeat(129) } },
+    ];
+    for (const overrides of refused) {
+      expect(parseTailFrame("control", controlData(overrides)), JSON.stringify(overrides)).toEqual(MALFORMED);
+    }
+    const longest = { type: "attempt", id: "a".repeat(128) };
+    expect(parseTailFrame("control", controlData({ target: longest })).ok).toBe(true);
   });
 
   it("refuses a frame past its byte bound with a typed result", () => {
     // The bound is on bytes, so multi-byte characters count for more.
     const filler = "\u00e9".repeat(MAX_FRAME_BYTES / 2);
-    expect(
-      parseTailFrame("tail", tailData({ text: filler })),
-    ).toEqual({ ok: false, reason: "malformed" });
+    expect(parseTailFrame("tail", tailData({ text: filler }))).toEqual(MALFORMED);
     // A frame of exactly the bound still decodes; one byte more does not.
     const room = MAX_FRAME_BYTES - tailData({ text: "" }).length;
     expect(parseTailFrame("tail", tailData({ text: "x".repeat(room) })).ok).toBe(true);
@@ -336,16 +274,16 @@ describe("frame decoding", () => {
     ).toBe(longest);
     expect(
       parseTailFrame("tail", tailData({ source: { attemptId: "", kind: "runner" } })),
-    ).toEqual({ ok: false, reason: "malformed" });
+    ).toEqual(MALFORMED);
     expect(
       parseTailFrame(
         "tail",
         tailData({ source: { attemptId: "a".repeat(129), kind: "runner" } }),
       ),
-    ).toEqual({ ok: false, reason: "malformed" });
+    ).toEqual(MALFORMED);
     expect(
       parseTailFrame("tail", tailData({ source: { attemptId: 1, kind: "runner" } })),
-    ).toEqual({ ok: false, reason: "malformed" });
+    ).toEqual(MALFORMED);
   });
 
   it("accepts text longer than the codec ceiling when the frame allows it", () => {
@@ -356,10 +294,7 @@ describe("frame decoding", () => {
     }
     expect(result.frame.text).toBe(long);
     // Text carrying a NUL is refused by hand.
-    expect(parseTailFrame("tail", tailData({ text: "a\u0000b" }))).toEqual({
-      ok: false,
-      reason: "malformed",
-    });
+    expect(parseTailFrame("tail", tailData({ text: "a\u0000b" }))).toEqual(MALFORMED);
   });
 });
 
@@ -392,6 +327,42 @@ describe("the row buffer", () => {
     expect(isNewSequence(buffer, expectEvent(eventRow(2)))).toBe(true);
   });
 
+  function gapRow(kind: "runner" | "conductor", seq: number, missing: number) {
+    const source = { attemptId: "attempt-1", kind };
+    const data = tailData({ source, seq, kind: "gap", summary: { missing }, text: undefined });
+    return expectEvent(parseTailFrame("tail", data));
+  }
+
+  it("shows a gap at the resume position once", () => {
+    let buffer = append(emptyTailBuffer, expectEvent(eventRow(5)));
+    const gap = gapRow("runner", 5, 3);
+    buffer = append(buffer, gap);
+    expect(buffer.rows).toEqual([expectEvent(eventRow(5)), gap]);
+    // Sent again after another resume, it adds nothing; nor does an older gap.
+    expect(append(buffer, gap)).toBe(buffer);
+    expect(append(buffer, gapRow("runner", 4, 1))).toBe(buffer);
+    // The rows after it follow, and a gap that was new when it came is not repeated.
+    buffer = append(buffer, expectEvent(eventRow(6)));
+    buffer = append(buffer, gapRow("runner", 8, 2));
+    expect(buffer.rows).toHaveLength(4);
+    expect(append(buffer, gapRow("runner", 8, 2))).toBe(buffer);
+  });
+
+  it("shows the gap of a journal shorter than the resume position once, then its new entries", () => {
+    const entry = (seq: number) =>
+      expectEvent(
+        parseTailFrame("tail", tailData({ seq, source: { attemptId: "attempt-1", kind: "conductor" } })),
+      );
+    let buffer = append(emptyTailBuffer, entry(5));
+    // The journal holds two entries; the three up to the position do not exist.
+    const gap = gapRow("conductor", 2, 3);
+    buffer = append(buffer, gap);
+    expect(buffer.rows).toEqual([entry(5), gap]);
+    expect(append(buffer, gap)).toBe(buffer);
+    expect(append(buffer, entry(2))).toBe(buffer);
+    expect(append(buffer, entry(3)).rows).toHaveLength(3);
+  });
+
   it("ignores frames of a target the page does not follow", () => {
     const first = append(emptyTailBuffer, expectEvent(eventRow(0)));
     let buffer = first;
@@ -415,7 +386,7 @@ describe("the row buffer", () => {
     for (let seq = 0; seq < 2001; seq += 1) {
       buffer = append(buffer, expectEvent(eventRow(seq)));
     }
-    expect(buffer.rows.length).toBe(2000);
+    expect(buffer.rows).toHaveLength(2000);
     // The oldest rows are gone and one gap row stands for them.
     expect(buffer.rows[0]).toEqual({ type: "dropped" });
     expect(
@@ -576,6 +547,46 @@ describe("the stream state", () => {
     expect(state.phase).toBe(phase);
   });
 
+  it.each<[TailControlName, TailControlName, ConsolePhase]>([
+    ["ended", "ended", "ended"],
+    ["ended", "unavailable", "ended"],
+    ["unavailable", "ended", "ended"],
+    ["unavailable", "unavailable", "unavailable"],
+  ])("reads %s then %s of the same target as %s", (first, second, phase) => {
+    const ids = ["attempt-1"];
+    const state = reduceConsoleState(opened(ids), control(first, "attempt-1"), ids);
+    expect(reduceConsoleState(state, control(second, "attempt-1"), ids).phase).toBe(phase);
+  });
+
+  it("keeps an ended target ended until the stream is reopened", () => {
+    let state = reduceConsoleState(opened(targets), control("ended", "attempt-1"), targets);
+    const late = control("unavailable", "attempt-1");
+    expect(reduceConsoleState(state, late, targets).runs).toEqual({ "attempt-1": "ended" });
+    // Reopened while the other target runs, it may become unavailable again.
+    const reopened = reduceConsoleState(state, { type: "reopened" }, targets);
+    expect(reduceConsoleState(reopened, late, targets).runs).toEqual({
+      "attempt-1": "unavailable",
+    });
+    // Once every target has ended, a late control of either changes nothing.
+    state = reduceConsoleState(state, control("ended", "attempt-2"), targets);
+    for (const id of targets) {
+      expect(reduceConsoleState(state, control("unavailable", id), targets)).toEqual(state);
+    }
+  });
+
+  it("stays not configured whatever the connection reports", () => {
+    const off = reduceConsoleState(
+      initialConsoleState,
+      { type: "configure", configured: false },
+      targets,
+    );
+    for (const type of ["connect", "open", "stream-dropped", "reopened"] as const) {
+      expect(reduceConsoleState(off, { type }, targets), type).toEqual(off);
+    }
+    const on = reduceConsoleState(off, { type: "configure", configured: true }, targets);
+    expect(reduceConsoleState(on, { type: "connect" }, targets).phase).toBe("connecting");
+  });
+
   it.each([1, 2, 3])("reads the same phase in every order of the final states of %i target(s)", (count) => {
     const ids = ["a", "b", "c"].slice(0, count);
     for (const finals of assignments(count)) {
@@ -654,11 +665,7 @@ describe("the stream state", () => {
   });
 
   it("stays open until every target has ended", () => {
-    let state = reduceConsoleState(
-      reduceConsoleState(initialConsoleState, { type: "connect" }, targets),
-      { type: "open" },
-      targets,
-    );
+    let state = opened(targets);
     state = reduceConsoleState(state, control("ended", "attempt-1"), targets);
     // The other target is still running, so the state stays open.
     expect(state.phase).toBe("open");
@@ -670,53 +677,21 @@ describe("the stream state", () => {
     state = reduceConsoleState(state, control("ended", "attempt-2"), targets);
     expect(state.phase).toBe("ended");
     // An ended control for a target the page does not follow changes nothing.
-    let other = reduceConsoleState(
-      reduceConsoleState(initialConsoleState, { type: "connect" }, targets),
-      { type: "open" },
-      targets,
-    );
-    other = reduceConsoleState(
-      other,
-      control("ended", "attempt-3"),
-      targets,
-    );
+    let other = opened(targets);
+    other = reduceConsoleState(other, control("ended", "attempt-3"), targets);
     expect(other.phase).toBe("open");
   });
 
   it("reads unavailable only when no target is left running", () => {
-    let state = reduceConsoleState(
-      reduceConsoleState(initialConsoleState, { type: "connect" }, targets),
-      { type: "open" },
-      targets,
-    );
-    state = reduceConsoleState(
-      state,
-      control("unavailable", "attempt-1", "open-failed"),
-      targets,
-    );
+    let state = opened(targets);
+    state = reduceConsoleState(state, control("unavailable", "attempt-1", "open-failed"), targets);
     expect(state.phase).toBe("open");
-    state = reduceConsoleState(
-      state,
-      control("unavailable", "attempt-2", "stream-failed"),
-      targets,
-    );
+    state = reduceConsoleState(state, control("unavailable", "attempt-2", "stream-failed"), targets);
     expect(state.phase).toBe("unavailable");
     // A session outage changes no state; the stream goes on.
-    let outage = reduceConsoleState(
-      reduceConsoleState(initialConsoleState, { type: "connect" }, targets),
-      { type: "open" },
-      targets,
-    );
-    outage = reduceConsoleState(
-      outage,
-      control("unavailable", "attempt-1", "session-events-unavailable"),
-      targets,
-    );
-    outage = reduceConsoleState(
-      outage,
-      control("unavailable", "attempt-2", "session-events-unavailable"),
-      targets,
-    );
+    let outage = opened(targets);
+    outage = reduceConsoleState(outage, control("unavailable", "attempt-1", "session-events-unavailable"), targets);
+    outage = reduceConsoleState(outage, control("unavailable", "attempt-2", "session-events-unavailable"), targets);
     expect(outage.phase).toBe("open");
     // A gap control changes nothing, not even the target's run state.
     const before = reduceConsoleState(outage, control("gap", "attempt-1"), targets);
@@ -726,31 +701,15 @@ describe("the stream state", () => {
 
   it("keeps an unrecorded target running when its id names an inherited property", () => {
     const inheritedTargets = ["toString", "active"];
-    let state = reduceConsoleState(
-      reduceConsoleState(initialConsoleState, { type: "connect" }, inheritedTargets),
-      { type: "open" },
-      inheritedTargets,
-    );
-    state = reduceConsoleState(
-      state,
-      control("unavailable", "active", "open-failed"),
-      inheritedTargets,
-    );
+    let state = opened(inheritedTargets);
+    state = reduceConsoleState(state, control("unavailable", "active", "open-failed"), inheritedTargets);
     expect(state.phase).toBe("open");
     expect(state.runs).toEqual({ active: "unavailable" });
   });
 
   it("starts the targets afresh when the stream is reopened", () => {
-    let state = reduceConsoleState(
-      reduceConsoleState(initialConsoleState, { type: "connect" }, targets),
-      { type: "open" },
-      targets,
-    );
-    state = reduceConsoleState(
-      state,
-      control("unavailable", "attempt-1", "open-failed"),
-      targets,
-    );
+    let state = opened(targets);
+    state = reduceConsoleState(state, control("unavailable", "attempt-1", "open-failed"), targets);
     expect(state.phase).toBe("open");
     state = reduceConsoleState(
       { ...state, newLines: 4, following: false },
@@ -762,11 +721,7 @@ describe("the stream state", () => {
     // The unavailable target counts as running again.
     state = reduceConsoleState(state, { type: "open" }, targets);
     expect(state.phase).toBe("open");
-    state = reduceConsoleState(
-      state,
-      control("unavailable", "attempt-2", "idle"),
-      targets,
-    );
+    state = reduceConsoleState(state, control("unavailable", "attempt-2", "idle"), targets);
     expect(state.phase).toBe("open");
     // The count grows while not following and clears when following resumes.
     state = reduceConsoleState(state, { type: "tail-row" }, targets);
@@ -776,11 +731,7 @@ describe("the stream state", () => {
   });
 
   it("stays ended when a reopen arrives late", () => {
-    let state = reduceConsoleState(
-      reduceConsoleState(initialConsoleState, { type: "connect" }, targets),
-      { type: "open" },
-      targets,
-    );
+    let state = opened(targets);
     state = reduceConsoleState(state, control("ended", "attempt-1"), targets);
     state = reduceConsoleState(state, control("ended", "attempt-2"), targets);
     expect(state.phase).toBe("ended");

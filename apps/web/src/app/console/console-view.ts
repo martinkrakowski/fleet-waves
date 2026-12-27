@@ -342,11 +342,13 @@ const DROPPED_ROW: TailRow = { type: "dropped" };
 export interface TailBuffer {
   readonly rows: readonly TailRow[];
   readonly textBytes: number;
-  /** The highest sequence number seen, per attempt id and source. */
+  /** The sequence number of the last row taken, per attempt id and source. */
   readonly lastSeq: Readonly<Record<string, number>>;
+  /** The sequence number of the last gap taken, per attempt id and source. */
+  readonly lastGap: Readonly<Record<string, number>>;
 }
 
-export const emptyTailBuffer: TailBuffer = { rows: [], textBytes: 0, lastSeq: {} };
+export const emptyTailBuffer: TailBuffer = { rows: [], textBytes: 0, lastSeq: {}, lastGap: {} };
 
 function rowTextBytes(row: TailRow): number {
   return row.type === "tail" && row.text !== null
@@ -375,9 +377,9 @@ function seqKey(attemptId: string, source: TailSource): string {
  * Adds one decoded frame to the buffer. The buffer holds at most 2,000 rows
  * and 256 KiB of text; when a row no longer fits, the oldest rows are dropped
  * and one gap row stands in for them. A tail row whose sequence number is not
- * above the highest seen for its attempt and source is ignored, because a
- * resumed stream sends the other source and the other attempts again from
- * the start. A row of an attempt that is not one of `targets` is ignored too,
+ * above the last one of its attempt and source is ignored, because a resumed
+ * stream sends the other source and the other attempts again from the start;
+ * only a gap at the resume position is still taken, once. A row of an attempt that is not one of `targets` is ignored too,
  * so the sequence numbers kept are bounded by the targets.
  */
 export function appendTailEvent(
@@ -412,21 +414,44 @@ export function appendTailEvent(
   if (dropped) {
     rows = [DROPPED_ROW, ...rows];
   }
-  const lastSeq =
-    row.type === "tail"
-      ? { ...buffer.lastSeq, [seqKey(row.attemptId, row.source)]: row.seq }
-      : buffer.lastSeq;
+  const taken = { rows: [...rows, row], textBytes: textBytes + add };
+  if (row.type !== "tail") {
+    return { ...buffer, ...taken };
+  }
+  const seq = { [seqKey(row.attemptId, row.source)]: row.seq };
   return {
-    rows: [...rows, row],
-    textBytes: textBytes + add,
-    lastSeq,
+    ...taken,
+    lastSeq: { ...buffer.lastSeq, ...seq },
+    lastGap: row.kind === "gap" ? { ...buffer.lastGap, ...seq } : buffer.lastGap,
   };
 }
 
-/** Whether the frame's sequence number is one the buffer has not shown yet. */
+/**
+ * Whether a gap stands at the position a stream was resumed from: rows were
+ * lost there although its sequence number is not a new one. The runner's gap
+ * carries the position itself. The conductor's carries the length of a journal
+ * that ends before the position, and counts the entries missing up to it.
+ */
+function isGapAtPosition(buffer: TailBuffer, frame: TailEventFrame, position: number): boolean {
+  if (frame.kind !== "gap") {
+    return false;
+  }
+  if (frame.source === "conductor") {
+    return frame.seq + Number(frame.summary["missing"]) === position;
+  }
+  return (
+    frame.seq === position &&
+    buffer.lastGap[seqKey(frame.attemptId, frame.source)] !== frame.seq
+  );
+}
+
+/**
+ * Whether the buffer has not shown the frame yet. The targets are not checked
+ * here: a caller passes only frames of its own targets.
+ */
 export function isNewSequence(buffer: TailBuffer, frame: TailEventFrame): boolean {
   const seen = buffer.lastSeq[seqKey(frame.attemptId, frame.source)];
-  return seen === undefined || frame.seq > seen;
+  return seen === undefined || frame.seq > seen || isGapAtPosition(buffer, frame, seen);
 }
 
 export interface TailFilter {
@@ -609,10 +634,22 @@ function reduceControl(
   if (id === undefined || !targets.includes(id)) {
     return state;
   }
+  // A target that has ended stays ended until a reopened stream starts it afresh.
+  if (recordedRunState(state.runs, id) === "ended") {
+    return state;
+  }
   const runState: TargetRunState =
     action.control === "ended" ? "ended" : "unavailable";
   return { ...state, runs: { ...state.runs, [id]: runState } };
 }
+
+/** What a connection reports; without a configured API there is none. */
+const CONNECTION_ACTIONS: ReadonlySet<ConsoleAction["type"]> = new Set([
+  "connect",
+  "open",
+  "stream-dropped",
+  "reopened",
+] as const);
 
 /** Applies the action to everything but the phase. */
 function applyAction(
@@ -620,6 +657,9 @@ function applyAction(
   action: ConsoleAction,
   targets: readonly string[],
 ): ConsoleState {
+  if (state.connection === "not-configured" && CONNECTION_ACTIONS.has(action.type)) {
+    return state;
+  }
   switch (action.type) {
     case "configure":
       return {
