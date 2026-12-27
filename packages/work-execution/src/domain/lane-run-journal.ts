@@ -1073,7 +1073,7 @@ export interface LaneRunJournalPendingIntent {
 /**
  * §3.5: the run's last step-key intent with no final result: `unread` when it has no result,
  * `ambiguous` when its results are all `ambiguous`; null when every step intent has a final result.
- * Control keys (stop, resume, start-resume, request, reaper) are never pending: they are not external actions.
+ * Control keys (stop, resume, start-resume, request, reaper, claim, park-label) are never pending: they are not external actions.
  */
 export function laneRunJournalPendingIntent(entries: readonly LaneRunJournalEntryRecord[], runId: string): LaneRunJournalPendingIntent | null {
   if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
