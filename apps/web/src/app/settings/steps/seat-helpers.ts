@@ -4,13 +4,16 @@
  *
  * The stored draft text is decoded once here, at the boundary, with the decoder
  * of `setup-client.ts`. A key this module does not know is kept unchanged in the
- * candidate, for the loader to judge on validate. The recommendation answer is
- * already decoded by `callSetupOperation("recommend", body)` and refused there
- * when it carries an unknown key; it is accepted here as `SetupRecommendation`.
+ * candidate, for the loader to judge on validate. A chain that is not an array
+ * of steps with a seat id refuses the draft at that boundary, because the merge
+ * never writes over a chain it cannot read. The recommendation answer is already decoded by
+ * `callSetupOperation("recommend", body)` and refused there when it carries an
+ * unknown key; it is accepted here as `SetupRecommendation`.
  *
  * Every undecodable input is refused with the typed result
- * `{ ok: false, reason: "malformed" }`; no function in this module throws on
- * input.
+ * `{ ok: false, reason: "malformed" }`, and one nested deeper than
+ * `MAX_CANDIDATE_DEPTH` with the reason `"too-deep"`; no function in this module
+ * throws on input read that way.
  */
 
 import { MAX_SETUP_TEXT_BYTES, isRecord, parseJson, shape } from "../setup-client";
@@ -45,12 +48,17 @@ export type AgyMode = "edit-only" | "full";
 
 export type SeatsRead =
   | { readonly ok: true; readonly candidate: Candidate; readonly seats: readonly SetupSeat[] }
-  | { readonly ok: false; readonly reason: "malformed" };
+  | { readonly ok: false; readonly reason: "malformed" | "too-deep" };
+
+/** The most levels of lists and records in a candidate, itself included. A real draft needs fewer than ten. */
+export const MAX_CANDIDATE_DEPTH = 64;
 
 const MALFORMED = { ok: false, reason: "malformed" } as const;
+const TOO_DEEP = { ok: false, reason: "too-deep" } as const;
 
 const SEAT_ROLES: readonly SetupSeatRole[] = ["implementer", "reviewer", "high-risk-reviewer"];
 const SEAT_KEYS = ["id", "tool", "model", "variant", "roles", "costClass"] as const;
+const RESERVED_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
 const seatShape = shape("web.setup.candidate-seat", {
   id: { kind: "string" },
@@ -65,6 +73,35 @@ function pick(value: Candidate, keys: readonly string[]): Candidate {
   return Object.fromEntries(Object.entries(value).filter(([key]) => keys.includes(key)));
 }
 
+function keptEntries(value: Candidate, excluded: readonly string[]): Candidate {
+  return Object.fromEntries(
+    Object.entries(value).filter(([key]) => !excluded.includes(key) && !RESERVED_KEYS.has(key)),
+  );
+}
+
+/** UTF-16 code-unit order, the same on every machine. The keys of one record are never equal. */
+function byCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : 1;
+}
+
+/** One text for equal values, whatever the order of their keys. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonical).join(",")}]`;
+  }
+  if (isRecord(value)) {
+    const entries = Object.keys(value)
+      .sort(byCodeUnit)
+      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`);
+    return `{${entries.join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "undefined";
+}
+
+function recommendedKeys(seat: Candidate): Candidate {
+  return Object.fromEntries(SEAT_KEYS.filter((key) => seat[key] !== undefined).map((key) => [key, seat[key]]));
+}
+
 function decodeSeat(value: unknown): SetupSeat | null {
   if (!isRecord(value)) {
     return null;
@@ -74,6 +111,9 @@ function decodeSeat(value: unknown): SetupSeat | null {
 
 /** The typed seats of an already-decoded candidate, or `null` when malformed. */
 export function seatsOf(candidate: Candidate): readonly SetupSeat[] | null {
+  if (!Object.hasOwn(candidate, "seats")) {
+    return [];
+  }
   if (!Array.isArray(candidate.seats)) {
     return null;
   }
@@ -88,22 +128,108 @@ export function seatsOf(candidate: Candidate): readonly SetupSeat[] | null {
   return seats;
 }
 
+function isContainer(value: unknown): value is object {
+  return typeof value === "object" && value !== null;
+}
+
+/**
+ * Whether a value holds more levels than `MAX_CANDIDATE_DEPTH`. It goes level by
+ * level and never calls itself, so it runs before anything that does (the
+ * reviver of `parseJson`, `JSON.stringify`, `canonical`).
+ */
+function isTooDeep(value: unknown): boolean {
+  let level = [value].filter(isContainer);
+  for (let depth = 1; level.length > 0; depth++) {
+    if (depth > MAX_CANDIDATE_DEPTH) {
+      return true;
+    }
+    level = level.flatMap((entry) => Object.values(entry)).filter(isContainer);
+  }
+  return false;
+}
+
+/** The value of a JSON text, or `undefined` when it does not parse. Used only to count its levels. */
+function plainJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+/** The chains of a candidate, read once. */
+type ChainsOf = {
+  /** Whether the container of the chains is a record (or absent). */
+  readonly ok: boolean;
+  /** The role chains that can be read. */
+  readonly readable: Readonly<Record<string, readonly unknown[] | undefined>>;
+  /** The roles whose chain cannot be read. */
+  readonly unreadable: readonly string[];
+};
+
+/**
+ * The chains of a candidate. A role whose chain is not an array (an array-like
+ * object, a string, a null) cannot be read and is named; a container that is
+ * not a record holds no chain at all.
+ */
+function chainsOf(candidate: Candidate): ChainsOf {
+  if (!Object.hasOwn(candidate, "chains")) {
+    return { ok: true, readable: {}, unreadable: [] };
+  }
+  const chains = candidate.chains;
+  if (!isRecord(chains)) {
+    return { ok: false, readable: {}, unreadable: [] };
+  }
+  const readable: Record<string, readonly unknown[] | undefined> = {};
+  const unreadable: string[] = [];
+  for (const [role, value] of Object.entries(chains)) {
+    if (Array.isArray(value)) {
+      readable[role] = value;
+    } else {
+      unreadable.push(role);
+    }
+  }
+  return { ok: true, readable, unreadable };
+}
+
+function isChainStep(step: unknown): boolean {
+  return isRecord(step) && typeof step.seatId === "string";
+}
+
 /**
  * Decode draft text once at the boundary. Refuses with
  * `{ ok: false, reason: "malformed" }` when over `MAX_SETUP_TEXT_BYTES`,
  * unparseable, naming a reserved key, missing a required field, or carrying a
  * wrong type (including an array-like object where an array is declared).
+ * A chain that is not an array, or holds a step that is not a record with a
+ * seat id, refuses the draft as well: it cannot be read, so no merge may write
+ * over it. Text nested too deep is refused with the reason `"too-deep"`.
  */
 export function readSeats(text: string): SeatsRead {
   if (new TextEncoder().encode(text).byteLength > MAX_SETUP_TEXT_BYTES) {
     return MALFORMED;
+  }
+  if (isTooDeep(plainJson(text))) {
+    return TOO_DEEP;
   }
   const parsed = parseJson(text);
   if (parsed === null || !isRecord(parsed.value)) {
     return MALFORMED;
   }
   const seats = seatsOf(parsed.value);
-  return seats === null ? MALFORMED : { ok: true, candidate: parsed.value, seats };
+  const chains = chainsOf(parsed.value);
+  if (seats === null || !chains.ok || chains.unreadable.length > 0) {
+    return MALFORMED;
+  }
+  if (!Object.values(chains.readable).every((steps) => steps?.every(isChainStep))) {
+    return MALFORMED;
+  }
+  return { ok: true, candidate: parsed.value, seats };
+}
+
+/** `readSeats` for a candidate already in memory; its levels are counted before it is written as text. */
+export function readCandidateSeats(candidate: Candidate): SeatsRead {
+  return isTooDeep(candidate) ? TOO_DEEP : readSeats(JSON.stringify(candidate));
 }
 
 /** Whether a runner block declares the `agy` kind. */
@@ -138,16 +264,6 @@ export function buildAcknowledgement(typed: string, nowIso: string): AgyAcknowle
   return typed === "full" ? { textVersion: AGY_SECURITY_TEXT_VERSION, acceptedAt: nowIso } : null;
 }
 
-/** The `runner` block of one host in a candidate, or an empty record. */
-function runnerOf(candidate: Candidate, hostName: string): Candidate {
-  const hosts = isRecord(candidate.hosts) ? candidate.hosts : {};
-  const host = hosts[hostName];
-  if (!isRecord(host) || !isRecord(host.runner)) {
-    return {};
-  }
-  return host.runner;
-}
-
 function withRunner(candidate: Candidate, hostName: string, runner: Candidate): Candidate {
   const hosts = isRecord(candidate.hosts) ? candidate.hosts : {};
   const host = isRecord(hosts[hostName]) ? (hosts[hostName] as Candidate) : {};
@@ -166,7 +282,12 @@ export function setAgyRunnerMode(
   typed: string,
   nowIso: string,
 ): Candidate {
-  const runner = runnerOf(candidate, hostName);
+  const hosts = isRecord(candidate.hosts) ? candidate.hosts : {};
+  const host = hosts[hostName];
+  if (!isRecord(host) || !isRecord(host.runner) || !isAgyRunner(host.runner)) {
+    return candidate;
+  }
+  const runner = host.runner;
   if (mode === "full") {
     const acknowledgement = buildAcknowledgement(typed, nowIso);
     if (acknowledgement === null || !allowsFullMode(runner)) {
@@ -186,7 +307,20 @@ export function updateSeat(candidate: Candidate, index: number, patch: SeatPatch
   if (!Array.isArray(candidate.seats) || !isRecord(candidate.seats[index])) {
     return candidate;
   }
-  const seats = candidate.seats.map((entry, at) => (at === index ? { ...(entry as Candidate), ...patch } : entry));
+  const seats = candidate.seats.map((entry, at) => {
+    if (at !== index) {
+      return entry;
+    }
+    const next: Record<string, unknown> = { ...(entry as Candidate) };
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === undefined) {
+        delete next[key];
+      } else {
+        next[key] = value;
+      }
+    }
+    return next;
+  });
   return { ...candidate, seats };
 }
 
@@ -227,36 +361,213 @@ export function matchSeatViolations(violations: readonly string[], seats: readon
   return { byIndex, unmatched };
 }
 
-/** The difference between the current seats and a recommended catalogue. */
-export function recommendationDiff(
-  current: readonly SetupSeat[],
-  recommended: readonly SetupSeat[],
-): readonly string[] {
-  const before = new Map(current.map((seat) => [seat.id, seat]));
-  const after = new Map(recommended.map((seat) => [seat.id, seat]));
-  const lines: string[] = [];
-  for (const seat of recommended) {
-    const old = before.get(seat.id);
-    if (old === undefined) {
-      lines.push(`add seat ${seat.id} (${seat.tool} ${seat.model})`);
-    } else if (JSON.stringify(old) !== JSON.stringify(seat)) {
-      lines.push(`change seat ${seat.id}`);
+function mergeSeat(existing: unknown, recommended: SetupSeat): Candidate {
+  const kept = isRecord(existing) ? keptEntries(existing, [...SEAT_KEYS]) : {};
+  const merged: Record<string, unknown> = { ...kept };
+  for (const key of SEAT_KEYS) {
+    const value = (recommended as Candidate)[key];
+    if (value !== undefined) {
+      merged[key] = value;
     }
   }
-  for (const seat of current) {
-    if (!after.has(seat.id)) {
-      lines.push(`remove seat ${seat.id}`);
+  return merged;
+}
+
+function mergeChainStep(existing: Candidate | undefined, seatId: string): Candidate {
+  if (existing === undefined) {
+    return { seatId };
+  }
+  return { ...keptEntries(existing, ["seatId"]), seatId };
+}
+
+function mergeChain(current: readonly unknown[], recommended: readonly { readonly seatId: string }[]): Candidate[] {
+  const bySeat = new Map<string, Candidate>();
+  for (const step of current) {
+    if (isRecord(step) && typeof step.seatId === "string" && !bySeat.has(step.seatId)) {
+      bySeat.set(step.seatId, step);
+    }
+  }
+  return recommended.map((step) => mergeChainStep(bySeat.get(step.seatId), step.seatId));
+}
+
+/**
+ * Apply a recommended catalogue's seats and chains to a candidate.
+ *
+ * A role whose chain cannot be read keeps the value it has: the merge never
+ * writes over a chain it cannot read, so nothing of the draft is lost.
+ */
+export function applyRecommendation(candidate: Candidate, recommendation: SetupRecommendation): Candidate {
+  if (recommendation.outcome !== "catalogue") {
+    return candidate;
+  }
+  const currentSeats = Array.isArray(candidate.seats) ? candidate.seats : [];
+  const firstSeat = new Map<string, Candidate>();
+  for (const entry of currentSeats) {
+    if (isRecord(entry) && typeof entry.id === "string" && !firstSeat.has(entry.id)) {
+      firstSeat.set(entry.id, entry);
+    }
+  }
+  const seats = recommendation.seats.map((seat) => mergeSeat(firstSeat.get(seat.id), seat));
+  const current = chainsOf(candidate);
+  const chains: Record<string, unknown> = {
+    ...(isRecord(candidate.chains) ? keptEntries(candidate.chains, []) : {}),
+  };
+  for (const [role, steps] of Object.entries(recommendation.chains)) {
+    if (current.unreadable.includes(role)) {
+      continue;
+    }
+    chains[role] = mergeChain(current.readable[role] ?? [], steps ?? []);
+  }
+  return { ...candidate, seats, chains };
+}
+
+function duplicateSeatIds(...lists: (readonly unknown[])[]): readonly string[] {
+  const duplicates = new Set<string>();
+  for (const list of lists) {
+    const seen = new Set<string>();
+    for (const entry of list) {
+      if (isRecord(entry) && typeof entry.id === "string") {
+        if (seen.has(entry.id)) {
+          duplicates.add(entry.id);
+        }
+        seen.add(entry.id);
+      }
+    }
+  }
+  return [...duplicates];
+}
+
+function groupById(entries: readonly unknown[]): Map<string, unknown[]> {
+  const byId = new Map<string, unknown[]>();
+  for (const entry of entries) {
+    if (isRecord(entry) && typeof entry.id === "string") {
+      byId.set(entry.id, [...(byId.get(entry.id) ?? []), entry]);
+    }
+  }
+  return byId;
+}
+
+function keptSeatStates(id: string, matches: readonly unknown[], reported: Set<string>): readonly string[] {
+  const lines: string[] = [];
+  for (const old of matches) {
+    const state = isRecord(old) && typeof old.state === "string" ? old.state : null;
+    const key = `keep:${id}:${state}`;
+    if (state !== null && state !== "active" && !reported.has(key)) {
+      reported.add(key);
+      lines.push(`keep seat ${id} as ${state}`);
     }
   }
   return lines;
 }
 
-/** Apply a recommended catalogue's seats and chains to a candidate. */
-export function applyRecommendation(candidate: Candidate, recommendation: SetupRecommendation): Candidate {
-  if (recommendation.outcome !== "catalogue") {
-    return candidate;
+function seatDiffLines(currentSeats: readonly unknown[], recommended: readonly SetupSeat[]): readonly string[] {
+  const byId = groupById(currentSeats);
+  const reported = new Set<string>();
+  const lines: string[] = [];
+  for (const seat of recommended) {
+    const matches = byId.get(seat.id) ?? [];
+    if (matches.length === 0) {
+      lines.push(`add seat ${seat.id} (${seat.tool} ${seat.model})`);
+      continue;
+    }
+    const target = canonical(recommendedKeys(seat));
+    const changed = matches.some((old) => canonical(recommendedKeys(old as Candidate)) !== target);
+    if (changed && !reported.has(`change:${seat.id}`)) {
+      reported.add(`change:${seat.id}`);
+      lines.push(`change seat ${seat.id}`);
+    }
+    lines.push(...keptSeatStates(seat.id, matches, reported));
   }
-  return { ...candidate, seats: recommendation.seats, chains: recommendation.chains };
+  const recommendedIds = new Set(recommended.map((seat) => seat.id));
+  for (const entry of currentSeats) {
+    if (
+      isRecord(entry) &&
+      typeof entry.id === "string" &&
+      !recommendedIds.has(entry.id) &&
+      !reported.has(`remove:${entry.id}`)
+    ) {
+      reported.add(`remove:${entry.id}`);
+      lines.push(`remove seat ${entry.id}`);
+    }
+  }
+  return lines;
+}
+
+/** A kept priority as it is shown; the draft may hold any value there until the loader has judged it. */
+function priorityText(priority: unknown): string {
+  return typeof priority === "string" ? priority : canonical(priority);
+}
+
+function keptChainStepLines(merged: readonly Candidate[], current: readonly unknown[]): readonly string[] {
+  const bySeat = new Map<string, Candidate>();
+  for (const step of current) {
+    if (isRecord(step) && typeof step.seatId === "string" && !bySeat.has(step.seatId)) {
+      bySeat.set(step.seatId, step);
+    }
+  }
+  const lines: string[] = [];
+  for (const step of merged) {
+    const existing = bySeat.get(String(step.seatId));
+    if (existing === undefined) {
+      continue;
+    }
+    if (typeof existing.state === "string" && existing.state !== "active") {
+      lines.push(`keep chain step ${step.seatId} as ${existing.state}`);
+    }
+    if (existing.priority !== undefined) {
+      lines.push(`keep chain step ${step.seatId} with priority ${priorityText(existing.priority)}`);
+    }
+  }
+  return lines;
+}
+
+function chainDiffLines(
+  role: string,
+  current: readonly unknown[] | undefined,
+  recommended: readonly { readonly seatId: string }[],
+): readonly string[] {
+  if (current === undefined) {
+    return [`add chain ${role}`];
+  }
+  const merged = mergeChain(current, recommended);
+  const lines: string[] = [];
+  if (canonical(current) !== canonical(merged)) {
+    const before = current
+      .map((step) => (isRecord(step) && typeof step.seatId === "string" ? step.seatId : "?"))
+      .join(", ");
+    const after = recommended.map((step) => step.seatId).join(", ");
+    lines.push(`change chain ${role}: ${before} -> ${after}`);
+  }
+  lines.push(...keptChainStepLines(merged, current));
+  return lines;
+}
+
+/**
+ * The difference between the candidate's seats and chains and a recommended
+ * catalogue. A role whose chain cannot be read is named as malformed: it is
+ * not an added chain, and the recommendation does not replace it.
+ */
+export function recommendationDiff(
+  candidate: Candidate,
+  recommendation: SetupRecommendation,
+): readonly string[] {
+  if (recommendation.outcome !== "catalogue") {
+    return [];
+  }
+  const currentSeats = Array.isArray(candidate.seats) ? candidate.seats : [];
+  const lines: string[] = duplicateSeatIds(currentSeats, recommendation.seats).map(
+    (id) => `duplicate seat id ${id}`,
+  );
+  lines.push(...seatDiffLines(currentSeats, recommendation.seats));
+  const current = chainsOf(candidate);
+  for (const [role, steps] of Object.entries(recommendation.chains)) {
+    if (current.unreadable.includes(role)) {
+      lines.push(`malformed chain ${role}`);
+      continue;
+    }
+    lines.push(...chainDiffLines(role, current.readable[role], steps ?? []));
+  }
+  return lines;
 }
 
 export type RecommendationView =
@@ -274,7 +585,7 @@ export type RecommendationView =
 export function recommendationView(
   recommendation: SetupRecommendation | null,
   recommendError: string | null,
-  current: readonly SetupSeat[],
+  candidate: Candidate,
 ): RecommendationView {
   if (recommendError !== null) {
     return { kind: "unavailable", reason: recommendError };
@@ -290,6 +601,6 @@ export function recommendationView(
     seats: recommendation.seats,
     reasons: recommendation.reasons,
     skipped: recommendation.skipped,
-    changes: recommendationDiff(current, recommendation.seats),
+    changes: recommendationDiff(candidate, recommendation),
   };
 }

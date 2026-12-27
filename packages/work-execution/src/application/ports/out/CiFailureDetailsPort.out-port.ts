@@ -1,7 +1,10 @@
 // CiFailureDetailsPort: why the CI of one exact head failed, as a class plus a bounded issue list (CB41). Unknown is never a quality failure.
 
-/** `quality-only`: every failing check is a non-test quality check; `other`: a test or build check failed too. */
-export type CiFailureClass = 'quality-only' | 'other' | 'unknown';
+/**
+ * `quality-only`: every failing check is a non-test quality check; `other`: a test or build check failed too;
+ * `pending`: so far `quality-only`, but other checks of the head still run, so a later read decides.
+ */
+export type CiFailureClass = 'quality-only' | 'other' | 'pending' | 'unknown';
 
 /** One quality issue as the forge reported it: bounded text, never an instruction. */
 export interface CiQualityIssue {
