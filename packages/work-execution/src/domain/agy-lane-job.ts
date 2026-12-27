@@ -21,9 +21,10 @@ import {
 
 import {
   AGY_GUARD_CALL_POINTS,
+  AGY_GUARD_CHECKS_MAX,
   AGY_GUARD_CHECK_CODES,
-  AGY_GUARD_DURATION_MS_MAX,
   AGY_GUARD_OUTCOMES,
+  readEveryAgyGuardCheck,
   type AgyGuardCheckRecord,
 } from './agy-guard-check.js';
 import { STOP_REASONS, type StopReasonValue } from './value-objects/StopReason.vo.js';
@@ -259,8 +260,6 @@ const RUNNER_TOOLS: readonly string[] = ['opencode', 'agy'];
 const CAPABILITY_SCOPES: readonly string[] = ['scoped-worktree', 'inherited-directory', 'unknown'];
 const CAPABILITY_SOURCES: readonly string[] = ['declared', 'undeclared', 'legacy-asserted'];
 const START_OUTCOMES: readonly string[] = ['started', 'refused', 'runner-unavailable', 'blocked'];
-/** The most guard checks one result may carry; each record holds at most one per code. */
-const GUARD_CHECKS_MAX_ITEMS = AGY_GUARD_CHECK_CODES.length;
 
 const CAPABILITIES_SCHEMA = exact({
   filesystemScope: enumeration(CAPABILITY_SCOPES),
@@ -316,9 +315,10 @@ const REQUEST_SCHEMA = exact({
   start: START_REQUEST_SCHEMA,
 }) satisfies RootCodecSchema;
 
+/** Finite numbers of 0 or more, as the attempt record keeps them: a wall time may be a fraction. */
 const USAGE_SCHEMA = exact({
-  tokensTotal: nullable(int(0)),
-  wallSeconds: nullable(int(0)),
+  tokensTotal: nullable({ kind: 'number', min: 0 }),
+  wallSeconds: nullable({ kind: 'number', min: 0 }),
 });
 
 const RUNNER_SCHEMA = exact({
@@ -341,11 +341,12 @@ const START_RESULT_SCHEMA = exact({
   reasonClass: optional(enumeration(STOP_REASONS)),
 });
 
+/** Only the shape of a guard check: `readEveryAgyGuardCheck` holds the rules for its values. */
 const GUARD_CHECK_SCHEMA = exact({
   checkedAtIso: str(ISO_TEXT_MAX_LENGTH),
-  durationMs: int(0, AGY_GUARD_DURATION_MS_MAX),
+  durationMs: int(0),
   exitCode: nullable(int(0)),
-  checks: { kind: 'array', items: enumeration(AGY_GUARD_CHECK_CODES), maxItems: GUARD_CHECKS_MAX_ITEMS },
+  checks: { kind: 'array', items: enumeration(AGY_GUARD_CHECK_CODES), maxItems: AGY_GUARD_CHECK_CODES.length },
   callPoint: enumeration(AGY_GUARD_CALL_POINTS),
   outcome: enumeration(AGY_GUARD_OUTCOMES),
   hostName: nullable(str(128)),
@@ -355,7 +356,7 @@ const RESULT_SCHEMA = exact({
   version: { kind: 'literal', value: 1 },
   endedAtIso: str(ISO_TEXT_MAX_LENGTH),
   start: START_RESULT_SCHEMA,
-  guardChecks: { kind: 'array', items: GUARD_CHECK_SCHEMA, maxItems: 1024 },
+  guardChecks: { kind: 'array', items: GUARD_CHECK_SCHEMA, maxItems: AGY_GUARD_CHECKS_MAX },
 }) satisfies RootCodecSchema;
 
 // ---------------------------------------------------------------------------
@@ -404,7 +405,7 @@ function stringifyJobText(value: unknown): string | null {
  * declared interface it was written to match, and the round-trip tests pin
  * that a decoded value equals the plain value it was written from.
  */
-export function createAgyLaneJobRequestCodec(isProxy: IsProxy): Codec<AgyLaneJobRequest> {
+function createAgyLaneJobRequestCodec(isProxy: IsProxy): Codec<AgyLaneJobRequest> {
   return createCodec('work-execution.agy-lane-job.request', REQUEST_SCHEMA, { isProxy }) as unknown as Codec<AgyLaneJobRequest>;
 }
 
@@ -448,7 +449,7 @@ export function decodeAgyLaneJobRequest(text: unknown, isProxy: IsProxy): AgyLan
 // ---------------------------------------------------------------------------
 
 /** The result codec; the cast names the interface the schema matches (see the request codec). */
-export function createAgyLaneJobResultCodec(isProxy: IsProxy): Codec<AgyLaneJobResult> {
+function createAgyLaneJobResultCodec(isProxy: IsProxy): Codec<AgyLaneJobResult> {
   return createCodec('work-execution.agy-lane-job.result', RESULT_SCHEMA, { isProxy }) as unknown as Codec<AgyLaneJobResult>;
 }
 
@@ -503,8 +504,9 @@ function startResultWellFormed(start: unknown): boolean {
  * The result of a job, decoded once through one schema by the bounded JSON
  * reader: null — a typed result, never a named error — for text that is not
  * text, is over 64 KiB before it is parsed, does not parse, does not match
- * the schema, or whose start result carries fields its outcome does not
- * declare. `isProxy` is the trusted detector (in production `types.isProxy`);
+ * the schema, whose start result carries fields its outcome does not
+ * declare, or that holds a guard check the guard record's own reader does
+ * not accept. `isProxy` is the trusted detector (in production `types.isProxy`);
  * there is no default.
  */
 export function decodeAgyLaneJobResult(text: unknown, isProxy: IsProxy): AgyLaneJobResult | null {
@@ -520,12 +522,9 @@ export function decodeAgyLaneJobResult(text: unknown, isProxy: IsProxy): AgyLane
     return null;
   }
   const result = decoded.value as unknown as AgyLaneJobResult;
-  if (
-    !startResultWellFormed(result.start)
-    || !isIsoInstant(result.endedAtIso)
-    || !result.guardChecks.every((check) => isIsoInstant(check.checkedAtIso))
-  ) {
+  const guardChecks = readEveryAgyGuardCheck(result.guardChecks);
+  if (guardChecks === null || !startResultWellFormed(result.start) || !isIsoInstant(result.endedAtIso)) {
     return null;
   }
-  return result;
+  return { ...result, guardChecks };
 }

@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { IsProxy } from '@fleet/shared';
 
-import type { AgyGuardCheckRecord } from '../agy-guard-check.js';
+import { AGY_GUARD_CHECK_CODES, readAgyGuardChecks, type AgyGuardCheckRecord } from '../agy-guard-check.js';
 import {
   AGY_LANE_JOB_REASON_MAX,
   AGY_LANE_JOB_TEXT_MAX_BYTES,
@@ -88,7 +88,7 @@ const SAMPLE_RESULT: AgyLaneJobResultInput = {
   guardChecks: [SAMPLE_CHECK],
 };
 
-/** A valid guard check with a long host name, so a few hundred of them make a text over 64 KiB. */
+/** A valid guard check with the longest host name, so a few hundred of them make a text over 64 KiB. */
 function paddedCheck(): AgyGuardCheckRecord {
   return {
     checkedAtIso: '2026-12-27T10:00:00.000Z',
@@ -97,7 +97,7 @@ function paddedCheck(): AgyGuardCheckRecord {
     checks: [],
     callPoint: 'before-run',
     outcome: 'clean',
-    hostName: 'h'.repeat(128),
+    hostName: 'h'.repeat(64),
   };
 }
 
@@ -353,24 +353,76 @@ describe('the job codecs', () => {
     expect(decodeAgyLaneJobResult(text, notProxy)).toBeNull();
   });
 
+  /** A result text that holds exactly these guard checks. */
+  const textWithChecks = (guardChecks: readonly unknown[]): string => JSON.stringify({
+    version: 1,
+    endedAtIso: '2026-12-27T11:00:00.000Z',
+    start: { outcome: 'blocked', reason: 'guard' },
+    guardChecks,
+  });
+
+  it.each<[string, Record<string, unknown>, boolean]>([
+    ['the longest list of codes', { checks: [...AGY_GUARD_CHECK_CODES] }, true],
+    ['a code named twice', { checks: ['pins-changed', 'pins-changed'] }, false],
+    ['an unknown code', { checks: ['other'] }, false],
+    ['exit code 255', { exitCode: 255 }, true],
+    ['exit code 256', { exitCode: 256 }, false],
+    ['a negative exit code', { exitCode: -1 }, false],
+    ['no exit code', { exitCode: null }, true],
+    ['a duration of one day', { durationMs: 86_400_000 }, true],
+    ['a duration past one day', { durationMs: 86_400_001 }, false],
+    ['a host name of 64 characters', { hostName: 'h'.repeat(64) }, true],
+    ['a host name of 65 characters', { hostName: 'h'.repeat(65) }, false],
+    ['a host that is no plain name', { hostName: 'user@host:/path' }, false],
+    ['no host name', { hostName: null }, true],
+    ['a time without milliseconds', { checkedAtIso: '2026-12-27T10:00:00Z' }, false],
+    ['a time with an offset', { checkedAtIso: '2026-12-27T10:00:00.000+01:00' }, false],
+    ['a day that does not exist', { checkedAtIso: '2026-02-30T10:00:00.000Z' }, false],
+    ['an unknown call point', { callPoint: 'later' }, false],
+    ['an unknown outcome', { outcome: 'ok' }, false],
+  ])('decodes a guard check exactly when the guard record reader accepts it: %s', (_name, change, accepted) => {
+    const check = { ...SAMPLE_CHECK, ...change };
+    expect(readAgyGuardChecks([check])).toEqual(accepted ? [check] : undefined);
+    const decoded = decodeAgyLaneJobResult(textWithChecks([check]), notProxy);
+    expect(decoded?.guardChecks).toEqual(accepted ? [check] : undefined);
+  });
+
+  it('refuses the whole result when one of several guard checks is not a valid record', () => {
+    expect(decodeAgyLaneJobResult(textWithChecks([SAMPLE_CHECK, { ...SAMPLE_CHECK, exitCode: 256 }]), notProxy)).toBeNull();
+  });
+
+  it('decodes no guard checks and as many as a stored list may hold, and refuses one more', () => {
+    for (const length of [0, 8]) {
+      const checks = Array.from({ length }, () => SAMPLE_CHECK);
+      expect(decodeAgyLaneJobResult(textWithChecks(checks), notProxy)?.guardChecks).toEqual(checks);
+    }
+    expect(decodeAgyLaneJobResult(textWithChecks(Array.from({ length: 9 }, () => SAMPLE_CHECK)), notProxy)).toBeNull();
+  });
+
+  it('decodes a fractional usage number and refuses a negative one', () => {
+    const withUsage = (wallSeconds: number): string => JSON.stringify({
+      version: 1,
+      ...SAMPLE_RESULT,
+      start: { outcome: 'started', sessionId: 'ses-1', usage: { tokensTotal: null, wallSeconds } },
+    });
+    expect(decodeAgyLaneJobResult(withUsage(12.5), notProxy)?.start).toEqual({
+      outcome: 'started',
+      sessionId: 'ses-1',
+      usage: { tokensTotal: null, wallSeconds: 12.5 },
+    });
+    expect(decodeAgyLaneJobResult(withUsage(-0.5), notProxy)).toBeNull();
+  });
+
   it('refuses a text over 64 KiB before it is parsed', () => {
     expect(decodeAgyLaneJobRequest('x'.repeat(AGY_LANE_JOB_TEXT_MAX_BYTES + 1), notProxy)).toBeNull();
     expect(decodeAgyLaneJobResult('x'.repeat(AGY_LANE_JOB_TEXT_MAX_BYTES + 1), notProxy)).toBeNull();
 
-    // A schema-valid result whose text alone is over the bound: the smaller
-    // sibling decodes, so the refusal is the size, not the content.
-    const huge = {
-      version: 1,
-      endedAtIso: '2026-12-27T11:00:00.000Z',
-      start: { outcome: 'blocked', reason: 'done' },
-      guardChecks: Array.from({ length: 300 }, paddedCheck),
-    };
-    const hugeText = JSON.stringify(huge);
-    expect(hugeText.length).toBeGreaterThan(AGY_LANE_JOB_TEXT_MAX_BYTES);
-    expect(decodeAgyLaneJobResult(hugeText, notProxy)).toBeNull();
-
-    const small = { ...huge, guardChecks: huge.guardChecks.slice(0, 100) };
-    expect(decodeAgyLaneJobResult(JSON.stringify(small), notProxy)).not.toBeNull();
+    // A valid result padded with blanks JSON allows: it decodes at the bound
+    // and not one byte past it, so the refusal is the size, not the content.
+    const text = encodeAgyLaneJobResult(SAMPLE_RESULT) ?? '';
+    const atBound = text.padEnd(AGY_LANE_JOB_TEXT_MAX_BYTES, ' ');
+    expect(decodeAgyLaneJobResult(atBound, notProxy)).toEqual({ version: 1, ...SAMPLE_RESULT });
+    expect(decodeAgyLaneJobResult(`${atBound} `, notProxy)).toBeNull();
   });
 
   it('refuses to write a request or a result whose text is over the byte bound', () => {
