@@ -1,6 +1,6 @@
 /**
  * RunConductorPassUseCase: one driver pass of the conductor (plan §3.1), with
- * no timer and no I/O of its own. A pass takes or renews the state directory's
+ * no I/O of its own. A pass takes or renews the state directory's
  * driver lease through a serialised `ConductorDriverLeaseKeeper`, reads the
  * halt marker, and for each non-terminal run takes or renews its run lease,
  * applies a recorded resume (K7-3), then calls `advanceLaneRun` until the run
@@ -10,10 +10,12 @@
  * the stop, and the pass returns the same refusal as before. Before each step
  * the keeper renews the driver lease with a fresh time, so a pass never
  * outlives its lease window and a renewal never shortens the lease; the run's
- * lease renewal stays per run. The CLI loops over passes with back-off;
- * `releaseLeases` releases every lease the holder holds on shutdown. Time
- * enters through the `now` clock (real time in production, a fake in tests);
- * ids come from the caller.
+ * lease renewal stays per run. While steps run, a timer renews the driver
+ * lease once a minute through the same keeper, so a step longer than the lease
+ * window keeps it; it stops when the pass ends. The CLI loops over passes with
+ * back-off; `releaseLeases` releases every lease the holder holds on shutdown.
+ * Time enters through the `now` clock and the injectable timers (real time in
+ * production, a fake in tests); ids come from the caller.
  */
 
 import { isConductorHalted, isZonedIsoDateTime, type ConductorHaltState } from '../../domain/conductor-halt.js';
@@ -75,6 +77,7 @@ import {
 } from '../../domain/stall-attention.js';
 import { DEFAULT_STALL_THRESHOLDS } from '../../domain/stall-rules.js';
 import { ConductorDriverLeaseKeeper, holdConductorLease } from './conductor-driver-lease-keeper.js';
+import { ConductorDriverLeaseRenewal, type ConductorLeaseTimers } from './conductor-driver-lease-renewal.js';
 import { isKillallHalted, isRequiredPassHalted } from './chain-pass-halt.js';
 import type { IsProxy } from '@fleet/shared';
 import type { KillallHaltMarkerPort } from '../ports/out/KillallHaltMarkerPort.out-port.js';
@@ -317,6 +320,11 @@ export interface RunConductorPassDependencies {
    * When absent a `setTimeout` promise supplies the wait.
    */
   readonly sleep?: (ms: number) => Promise<void>;
+  /**
+   * The timers of the driver lease renewal while steps run. When absent system
+   * timers are used that never keep the process alive.
+   */
+  readonly leaseTimers?: ConductorLeaseTimers;
   /** How long to space lane session starts through the start gate, in ms. */
   readonly dispatchStaggerMs?: number;
   /**
@@ -837,8 +845,20 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       holderId: request.holderId,
       now: () => this.nowIso(),
     });
+    const renewal = new ConductorDriverLeaseRenewal({
+      keeper: driverKeeper,
+      timers: this.deps.leaseTimers,
+      // A renewal the pass gave up on may still write: the store then extends only this driver's own lease,
+      // to five minutes from that renewal's start, and refuses it once another driver took the lease. It would
+      // also extend a lease released meanwhile, so no lease is released before the renewal settled.
+      track: (work) => void this.trackStep(work),
+    });
     try {
-      const result = await this.runPassHolding(request, driverKeeper);
+      const held = await this.runPassHolding(request, driverKeeper, renewal);
+      await renewal.stop();
+      const loss = driverKeeper.lost();
+      const result: RunConductorPassResultWithDecideCalls =
+        held.outcome === 'completed' && loss !== null ? { outcome: 'refused', reason: loss.reason } : held;
       if (result.outcome === 'refused') {
         // A refusal after a step was started (a worker stopped, a lease was lost) returns
         // without throwing; bounded steps that outran their deadline are awaited before the
@@ -848,6 +868,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       }
       return result;
     } catch (error) {
+      await renewal.stop();
       // CB51: a pass that throws (a store lock timeout, an aborted step) frees the driver lease
       // it took, so it does not stay live until its window lapses. A pass that returns, completed
       // or refused, keeps the lease held across the pause before the next pass, so a second
@@ -930,6 +951,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
   private async runPassHolding(
     request: RunConductorPassRequest,
     driverKeeper: ConductorDriverLeaseKeeper,
+    renewal: ConductorDriverLeaseRenewal,
   ): Promise<RunConductorPassResultWithDecideCalls> {
     // PASSDECIDE-1: this pass's record of the calls it awaits inside `decide`.
     // Its own clock keeps the measurement reads out of the decision clock.
@@ -942,6 +964,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       return { outcome: 'refused', reason: initial.reason };
     }
     const passNowIso = initial.nowIso;
+    renewal.start();
 
     // LCY4: the killall halt marker is read at pass start; an absent port
     // reads as not halted, everything else fails closed.
@@ -1032,7 +1055,8 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       stop: (): void => {
         stopped = true;
       },
-      isStopped: (): boolean => stopped,
+      // A loss the renewal timer found stops the pass like one found before a step.
+      isStopped: (): boolean => stopped || driverKeeper.lost() !== null,
       noteHalt: (stepHalted: boolean): void => {
         if (stepHalted) {
           haltedSeen = true;
@@ -1143,17 +1167,30 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     if (beforeMaintenance !== null) {
       return beforeMaintenance;
     }
-    await this.reconcileStallAttention(sharedRunRead, timings);
-    await this.reconcileReservationStalls(timings);
-    await this.resolveTerminalRunAttention(sharedRunRead, timings);
-    await this.reconcileOrphanPullRequests(timings);
-    await this.reapOrphanReservations(this.nowIso(), timings);
-    if (!control.sawHalted()) {
-      await this.runReleaseHeldWorkOrders(this.nowIso(), timings);
-    }
-    await this.runStartWaitingUnits(this.nowIso(), control, timings);
-    if (!control.sawHalted()) {
-      await this.runExpireApprovedWorkOrders(this.nowIso(), timings);
+    const maintenance: readonly (() => Promise<void>)[] = [
+      () => this.reconcileStallAttention(sharedRunRead, timings),
+      () => this.reconcileReservationStalls(timings),
+      () => this.resolveTerminalRunAttention(sharedRunRead, timings),
+      () => this.reconcileOrphanPullRequests(timings),
+      () => this.reapOrphanReservations(this.nowIso(), timings),
+      async () => {
+        if (!control.sawHalted()) {
+          await this.runReleaseHeldWorkOrders(this.nowIso(), timings);
+        }
+      },
+      () => this.runStartWaitingUnits(this.nowIso(), control, timings),
+      async () => {
+        if (!control.sawHalted()) {
+          await this.runExpireApprovedWorkOrders(this.nowIso(), timings);
+        }
+      },
+    ];
+    for (const step of maintenance) {
+      const loss = driverKeeper.lost();
+      if (loss !== null) {
+        return { outcome: 'refused', reason: loss.reason };
+      }
+      await step();
     }
     const result: RunConductorPassResult = {
       outcome: 'completed',
@@ -1530,12 +1567,12 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     // False once the pass has stopped waiting: a step that outlives its bound starts nothing more.
     let waiting = true;
     const mayStart = async (): Promise<boolean> => {
-      if (!waiting || control.sawHalted()) return false;
+      if (!waiting || control.isStopped() || control.sawHalted()) return false;
       const halted =
         (await isRequiredPassHalted(this.deps.halt, this.proxyDetector())) ||
         (await isKillallHalted(this.deps.killallHalt, this.proxyDetector()));
       // Read again: the bound may have passed while the markers were read.
-      return waiting && !halted;
+      return waiting && !control.isStopped() && !halted;
     };
     try {
       await this.runBoundedStep('waiting-start', timings, start && ((now) => start(now, mayStart)), nowIso);
