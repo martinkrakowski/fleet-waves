@@ -19,6 +19,7 @@ import { DAEMON_DEFAULT_INTERVAL_SECONDS, DAEMON_STARVED_CONSECUTIVE_TICKS } fro
 import { LANE_RUN_JOURNAL_OUTCOMES } from './lane-run-journal.js';
 import type { LaneRunJournalOutcome } from './lane-run-journal.js';
 import { parseLaneRunKey } from './lane-run-keys.js';
+import type { ParsedLaneRunKey } from './lane-run-keys.js';
 import type { ShadowCriterionEvaluation } from './shadow-evidence-ledger.js';
 import { readBoundedDenseArray, readExactPlainRecord, readPlainRecordWithOptionalKeys } from './plain-record-reads.js';
 
@@ -745,20 +746,36 @@ function isCount(value: unknown): value is number {
 }
 
 /**
- * Whether `key` is one of the control kinds the real journal writer treats
- * as never pending (`lane-run-journal.ts`'s `pendingStepIntent` /
- * `laneRunJournalPendingIntent`, and its comment: "Control keys (stop,
- * resume, start-resume, request, reaper) are never pending: they are not
- * external actions."). A key of one of these kinds may legitimately carry an intent
- * that never gets any result at all — most commonly an operator stop — so
- * the open-intent grace check below must never flag one as
- * `unreconciled-intent` regardless of its age. A key that is not even a
- * recognized lane-run key (for example a synthetic test key) is not a
- * control key by this rule and stays subject to the grace check as before.
+ * For every kind of lane-run key, whether its intent may stay without a result
+ * for good. Those are the control kinds: they are no external action, and the
+ * journal never reads one as pending (`lane-run-journal.ts`'s
+ * `pendingStepIntent`), so nothing settles one whose result was not written.
+ * A stop never expects a result, and a park label's result is best effort. The
+ * type names every kind, so a new kind does not compile until it is decided here.
+ */
+const MAY_STAY_WITHOUT_RESULT: Readonly<Record<ParsedLaneRunKey['kind'], boolean>> = {
+  stop: true,
+  resume: true,
+  'start-resume': true,
+  request: true,
+  reaper: true,
+  claim: true,
+  'park-label': true,
+  step: false,
+  premerge: false,
+  'merge-enqueue': false,
+  merge: false,
+};
+
+/**
+ * Whether `key` is of a control kind, whose open intent the grace check below
+ * must never flag as `unreconciled-intent`, whatever its age. A key that is
+ * not a recognized lane-run key (for example a synthetic test key) is not a
+ * control key and stays subject to the grace check.
  */
 function isControlKeyKind(key: string): boolean {
-  const kind = parseLaneRunKey(key)?.kind;
-  return kind === 'stop' || kind === 'resume' || kind === 'start-resume' || kind === 'request' || kind === 'reaper';
+  const parsed = parseLaneRunKey(key);
+  return parsed !== null && MAY_STAY_WITHOUT_RESULT[parsed.kind];
 }
 
 /** A key recorded more than one intent. */
@@ -913,7 +930,7 @@ function isPastOpenIntentGrace(sampledAtIso: string, intentIso: string): boolean
 
 /**
  * Whether this key is an open intent older than the grace window.
- * Control-kind keys (stop, resume, request, reaper) are exempt: see
+ * Control-kind keys are exempt: see
  * `isControlKeyKind`. This also covers a request-channel key whose only
  * result is `not-started` — that result does not close the key
  * (`isFinalResultEntry`, matching the real writer's `isClosedByFinalResult`),
