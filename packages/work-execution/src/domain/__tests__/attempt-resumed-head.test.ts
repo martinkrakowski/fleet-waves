@@ -5,7 +5,12 @@ import { types } from 'node:util';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import type { AttemptRecord } from '../execution-records.js';
+import {
+  resumedHeadOf,
+  type AttemptRecord,
+  type AttemptRecordBase,
+  type ResumedAttemptRecord,
+} from '../execution-records.js';
 import { Attempt } from '../entities/Attempt.js';
 import { readAttemptRecord } from '../execution-record-readers.js';
 import {
@@ -22,8 +27,8 @@ const BAD_HEX = 'g'.repeat(40);
 
 const MALFORMED = { ok: false, reason: 'malformed' } as const;
 
-/** A valid fix attempt carrying a resumed head, with every required field present. */
-function resumedFix(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
+/** A valid fix attempt with every required field present and no resumed head. */
+function fixAttempt(overrides: Partial<AttemptRecordBase> = {}): AttemptRecordBase {
   return {
     schemaVersion: 1,
     id: 'att-resumed-1',
@@ -31,7 +36,6 @@ function resumedFix(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
     kind: 'fix',
     fixNumber: 1,
     priorAttemptId: null,
-    resumedFromHead: HEAD_A,
     worktreePath: '.lane/worktrees/abc',
     baseCommit: 'deadbeef',
     state: 'dispatching',
@@ -49,10 +53,9 @@ function resumedFix(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
   };
 }
 
-function withoutResumedHead(record: AttemptRecord): AttemptRecord {
-  const copy = { ...record };
-  delete copy.resumedFromHead;
-  return copy;
+/** The same attempt, resuming from a head instead of from a prior attempt. */
+function resumedFix(overrides: Partial<ResumedAttemptRecord> = {}): ResumedAttemptRecord {
+  return { ...fixAttempt(), resumedFromHead: HEAD_A, ...overrides };
 }
 
 function withOwnKey(record: AttemptRecord, key: string): unknown {
@@ -79,7 +82,7 @@ describe('attempt resumed head', () => {
     const record = resumedFix();
     const entityRecord = Attempt.fromRecord(record).toRecord();
     expect(entityRecord).toEqual(record);
-    expect(entityRecord.resumedFromHead).toBe(HEAD_A);
+    expect(resumedHeadOf(entityRecord)).toBe(HEAD_A);
 
     const plainRead = readAttemptRecord(record);
     const guardedRead = readAttemptRecord(record, { isProxy: types.isProxy });
@@ -89,14 +92,14 @@ describe('attempt resumed head', () => {
       return;
     }
     expect(guardedRead.record.priorAttemptId).toBeNull();
-    expect(guardedRead.record.resumedFromHead).toBe(HEAD_A);
+    expect(resumedHeadOf(guardedRead.record)).toBe(HEAD_A);
     expect(Object.isFrozen(guardedRead.record)).toBe(true);
 
     const distinct = readAttemptRecord(resumedFix({ resumedFromHead: HEAD_B }), { isProxy: types.isProxy });
     expect(distinct.ok).toBe(true);
     if (distinct.ok) {
-      expect(distinct.record.resumedFromHead).toBe(HEAD_B);
-      expect(distinct.record.resumedFromHead).not.toBe(guardedRead.record.resumedFromHead);
+      expect(resumedHeadOf(distinct.record)).toBe(HEAD_B);
+      expect(resumedHeadOf(distinct.record)).not.toBe(resumedHeadOf(guardedRead.record));
     }
 
     expect(parseVersionedAttemptStateRecord(JSON.parse(JSON.stringify(record)))).toEqual({
@@ -119,9 +122,7 @@ describe('attempt resumed head', () => {
     );
 
     // An ordinary fix attempt with a prior id still reads without the new field.
-    const ordinary = withoutResumedHead(
-      resumedFix({ id: 'att-ordinary', priorAttemptId: 'att-prior' }),
-    );
+    const ordinary = fixAttempt({ id: 'att-ordinary', priorAttemptId: 'att-prior' });
     expect(readAttemptRecord(ordinary)).toEqual({ ok: true, record: ordinary });
     expect(parseVersionedAttemptStateRecord(JSON.parse(JSON.stringify(ordinary))).status).toBe('ok');
   });
@@ -137,12 +138,11 @@ describe('attempt resumed head', () => {
       resumedFix({ resumedFromHead: 7 as unknown as string }),
     ];
     for (const record of invalid) {
-      expect(() => Attempt.fromRecord(record), String(record.resumedFromHead)).toThrow();
-      expect(readAttemptRecord(record), String(record.resumedFromHead)).toEqual(MALFORMED);
-      expect(readAttemptRecord(record, { isProxy: types.isProxy }), String(record.resumedFromHead)).toEqual(
-        MALFORMED,
-      );
-      expect(parseVersionedAttemptStateRecord(JSON.parse(JSON.stringify(record))), String(record.resumedFromHead)).toEqual({
+      const head = String(resumedHeadOf(record));
+      expect(() => Attempt.fromRecord(record), head).toThrow();
+      expect(readAttemptRecord(record), head).toEqual(MALFORMED);
+      expect(readAttemptRecord(record, { isProxy: types.isProxy }), head).toEqual(MALFORMED);
+      expect(parseVersionedAttemptStateRecord(JSON.parse(JSON.stringify(record))), head).toEqual({
         status: 'invalid',
       });
     }
@@ -155,7 +155,7 @@ describe('attempt resumed head', () => {
 
   it('refuses fix attempt with null priorAttemptId when resumedFromHead is absent', async () => {
     for (const record of [
-      withoutResumedHead(resumedFix()),
+      fixAttempt(),
       resumedFix({ resumedFromHead: undefined }),
     ]) {
       expect(() => Attempt.fromRecord(record)).toThrow();
@@ -164,7 +164,7 @@ describe('attempt resumed head', () => {
       expect(parseVersionedAttemptStateRecord(JSON.parse(JSON.stringify(record)))).toEqual({ status: 'invalid' });
     }
     const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
-    await expect(adapter.saveAttempt(withoutResumedHead(resumedFix()))).rejects.toThrow(/priorAttemptId/);
+    await expect(adapter.saveAttempt(fixAttempt())).rejects.toThrow(/priorAttemptId/);
   });
 
   it('refuses mutating resumedFromHead on an existing attempt', async () => {
@@ -176,8 +176,7 @@ describe('attempt resumed head', () => {
     await expect(adapter.saveAttempt(changed)).rejects.toThrow(/Immutable attempt identity changed.*resumedFromHead/);
 
     const removed = {
-      ...withoutResumedHead(original),
-      priorAttemptId: 'att-prior',
+      ...fixAttempt({ priorAttemptId: 'att-prior' }),
       revision: 1,
     };
     await expect(adapter.saveAttempt(removed)).rejects.toThrow(/Immutable attempt identity changed.*resumedFromHead/);

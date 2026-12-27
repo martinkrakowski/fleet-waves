@@ -6,10 +6,11 @@
  * fix rounds never resume the prior conversation.
  */
 
-import type {
-  AttemptRecord,
-  AttemptRunnerRecord,
-  AttemptSeatOverrideRecord,
+import {
+  resumedHeadOf,
+  type AttemptRecord,
+  type AttemptRunnerRecord,
+  type AttemptSeatOverrideRecord,
 } from '../execution-records.js';
 import type { AttemptStateValue } from '../value-objects/AttemptState.vo.js';
 import { CAPACITY_RELEASE_STATES, AttemptState, describeRejectedValue } from '../value-objects/AttemptState.vo.js';
@@ -38,9 +39,10 @@ export class Attempt {
     if (Number.isInteger(record.fixNumber) === false || record.fixNumber < 0) {
       throw new Error('Attempt requires a non-negative integer fixNumber');
     }
+    const resumedFromHead = resumedHeadOf(record);
     const hasResumedFromHead =
-      typeof record.resumedFromHead === 'string' && /^[0-9a-f]{40}$/.test(record.resumedFromHead);
-    if (record.resumedFromHead !== undefined && (!hasResumedFromHead || record.kind !== 'fix')) {
+      typeof resumedFromHead === 'string' && /^[0-9a-f]{40}$/.test(resumedFromHead);
+    if (resumedFromHead !== undefined && (!hasResumedFromHead || record.kind !== 'fix')) {
       throw new Error('Attempt has an invalid resumedFromHead');
     }
     if (record.kind === 'fix' && record.priorAttemptId === null && !hasResumedFromHead) {

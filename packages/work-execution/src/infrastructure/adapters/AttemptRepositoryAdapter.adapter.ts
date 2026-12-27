@@ -20,7 +20,7 @@ import { promises as fs, lstatSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 
 import type { AttemptKind, AttemptRecord, AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
-import { ATTEMPT_RECORD_SCHEMA_VERSION, readAttemptHandoff } from '../../domain/execution-records.js';
+import { ATTEMPT_RECORD_SCHEMA_VERSION, readAttemptHandoff, resumedHeadOf } from '../../domain/execution-records.js';
 import { readStoredAgyRunFields, readStoredSeatSelection } from '../../domain/execution-record-readers.js';
 import {
   AttemptRevisionConflictError,
@@ -108,6 +108,19 @@ const immutableAttemptIdentityFields = [
   'worktreePath',
   'baseCommit',
 ] as const;
+
+type AttemptIdentityField = (typeof immutableAttemptIdentityFields)[number];
+
+/**
+ * The value of one identity field, read as the record carries it. The resumed
+ * head is an own key of the record: a record without one carries no head.
+ */
+function identityValue(record: AttemptRecord, field: AttemptIdentityField): unknown {
+  if (field === 'resumedFromHead') {
+    return resumedHeadOf(record);
+  }
+  return record[field];
+}
 
 type AttemptDatabase = NonNullable<AttemptRepositoryAdapterOptions['database']> & {
   /** Runs first in every transaction and refuses it by throwing. */
@@ -631,7 +644,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       // Immutable identity fields are guarded first: a stale revision must
       // never mask an identity mutation.
       const changed = immutableAttemptIdentityFields.filter(
-        (field) => existing[field] !== record[field],
+        (field) => identityValue(existing, field) !== identityValue(record, field),
       );
       if (changed.length > 0) {
         throw new Error(
