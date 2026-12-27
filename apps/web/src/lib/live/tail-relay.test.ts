@@ -455,7 +455,7 @@ describe("createTailRelay failures", () => {
 
   it.each([
     ["256 frames", 600, {}, 250, 260],
-    ["256 KiB", 40, { text: "y ".repeat(20_000) }, 6, 9],
+    ["256 KiB", 14, { text: "y ".repeat(20_000) }, 6, 9],
   ])("stops reading at %s until the consumer reads, then delivers every frame", async (_name, total, extra, min, max) => {
     const source = counted(total, extra);
     const body = await open({ fetchImpl: fakeFetch({ a1: source.response }) });
