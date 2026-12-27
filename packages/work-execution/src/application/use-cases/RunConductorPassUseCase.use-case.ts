@@ -1139,6 +1139,10 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         ),
     );
     const sharedRunRead = this.makeSharedRunRead(timings);
+    const beforeMaintenance = await this.renewBeforeMaintenance(driverKeeper, timings);
+    if (beforeMaintenance !== null) {
+      return beforeMaintenance;
+    }
     await this.reconcileStallAttention(sharedRunRead, timings);
     await this.reconcileReservationStalls(timings);
     await this.resolveTerminalRunAttention(sharedRunRead, timings);
@@ -1161,6 +1165,21 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
     };
     // PASSDECIDE-1: the timings travel beside the decision facts, not in them.
     return withDecideCalls(result, timings.entries());
+  }
+
+  /** Renew the driver lease once before the maintenance steps; a refusal ends the pass. */
+  private async renewBeforeMaintenance(
+    driverKeeper: ConductorDriverLeaseKeeper,
+    timings: DecideCallTimer,
+  ): Promise<Extract<RunConductorPassResult, { readonly outcome: 'refused' }> | null> {
+    const renewal = await timings.measure('driver-lease', async () => await driverKeeper.renew());
+    if (renewal.outcome === 'invalid-clock') {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    if (renewal.outcome === 'lost') {
+      return { outcome: 'refused', reason: renewal.reason };
+    }
+    return null;
   }
 
   /**
