@@ -387,9 +387,9 @@ describe('mapAgyRunFiles', () => {
     }
   });
 
-  it('drops a text whose match spans a line feed', () => {
+  it('drops a text whose match spans a line feed, and keeps a port at the end of a line', () => {
     // Assembled at run time so no URL with embedded credentials appears in this file.
-    const across = ['http://localhost:8090', 'yarn@4'].join(String.fromCharCode(10));
+    const across = ['http://localhost:port-8090', 'yarn@4'].join(String.fromCharCode(10));
     const cutInside = 'a'.repeat(100) + across + 'b'.repeat(MAX_ERR_CHARS - 7);
     for (const row of TEXT_ROWS) {
       for (const text of [across, cutInside]) {
@@ -402,6 +402,9 @@ describe('mapAgyRunFiles', () => {
         expect(events[0]?.kind).toBe('status');
         expect(events[events.length - 1]).toMatchObject({ kind: 'status', summary: { exit: 0 } });
       }
+      const port = ['http://localhost:8090', 'yarn@4'].join(String.fromCharCode(10));
+      const kept = mapAgyRunFiles(input({ contentPolicy: 'full' }, fullFilesFor(row.field, port)));
+      expect(textEvent(kept, row.kind)?.text).toBe(port);
       // No single line of the sample matches on its own.
       for (const line of across.split('\n')) {
         const single = mapAgyRunFiles(input({ contentPolicy: 'full' }, fullFilesFor(row.field, line)));
