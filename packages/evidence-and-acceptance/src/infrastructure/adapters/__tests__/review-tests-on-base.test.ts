@@ -5,16 +5,17 @@
  * refusal is the typed not-judged result and the review always runs; a
  * location without the method changes no prompt and reads no extra diff.
  */
+import { readFileSync } from 'node:fs';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { RunIndependentReviewRequest } from '../../../application/ports/out/IndependentReviewPort.out-port.js';
 import { MUTATION_DIFF_MAX_LENGTH } from '../../../domain/mutation-proof.js';
-import { TESTS_ON_BASE_RULE } from '../../../domain/review-reserved-scope.js';
+import { TESTS_ON_BASE_REASONS, TESTS_ON_BASE_RULE } from '../../../domain/review-reserved-scope.js';
 import type { IndependentReviewTransportResult } from '../IndependentReviewAdapter.adapter.js';
 import { createOcmReviewTransport, type OcmReviewTransportSpawn } from '../OcmReviewTransport.adapter.js';
 import {
   createReviewTransportRouter,
-  MAX_TESTS_ON_BASE_ANSWER_BYTES,
   TESTS_ON_BASE_TIMEOUT_MS,
   type ReviewLocation,
   type ReviewTransportChains,
@@ -75,6 +76,8 @@ interface FixtureOptions {
   readonly answer?: (headSha: string) => Promise<unknown>;
   /** The diff read; absent returns `DIFF`. */
   readonly readDiff?: (fromSha: string, toSha: string) => Promise<string | null>;
+  /** The head of the worktree; absent is the candidate head of `BASE_REQUEST`. */
+  readonly head?: string;
 }
 
 interface Fixture {
@@ -90,7 +93,7 @@ function makeFixture(options: FixtureOptions = {}): Fixture {
     worktreePath: '/srv/fleet/worktrees/att-1',
     baseCommit: 'base-sha',
     route: { kind: 'installation', remotePort: 46000, remoteHost: '' },
-    readHead: async () => BASE_REQUEST.candidateHeadSha,
+    readHead: async () => options.head ?? BASE_REQUEST.candidateHeadSha,
     readStatus: async () => '',
     readDiff: async (fromSha, toSha) => {
       diffCalls.push([fromSha, toSha] as const);
@@ -155,7 +158,75 @@ async function runTransportDirectly(fixture: Fixture, request: RunIndependentRev
 }
 
 const judged = (passing: readonly string[]): ((headSha: string) => Promise<unknown>) => async () =>
-  JSON.stringify({ state: 'judged', passing });
+  ({ state: 'judged', passing });
+
+/** The module of the real location method; the package that owns it is no dependency of this one. */
+const PRODUCER_URL = new URL(
+  '../../../../../work-execution/src/infrastructure/adapters/BaseTestRun.helper.ts',
+  import.meta.url,
+);
+
+interface CommandAnswer {
+  readonly exitCode: number;
+  readonly signal: null;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+interface Producer {
+  createBaseTestReader(options: {
+    readonly executor: { run(argv: readonly string[]): Promise<CommandAnswer> };
+    readonly worktreePath: string;
+    readonly baseCommit: string;
+    readonly gitHardening: readonly string[];
+    readonly gateSlot: { readonly path: string; readonly slots: number };
+  }): (headSha: string) => Promise<unknown>;
+}
+
+/** The real location method; its host prints the given texts, one for each command, and then fails. */
+async function realAnswer(...stdout: readonly string[]): Promise<(headSha: string) => Promise<unknown>> {
+  const { createBaseTestReader } = (await import(PRODUCER_URL.href)) as Producer;
+  let calls = 0;
+  return createBaseTestReader({
+    executor: {
+      run: async () => {
+        const text = stdout[calls];
+        calls += 1;
+        return { exitCode: text === undefined ? 255 : 0, signal: null, stdout: text ?? '', stderr: '' };
+      },
+    },
+    worktreePath: '/srv/fleet/worktrees/att-1',
+    baseCommit: 'b'.repeat(40),
+    gitHardening: [],
+    gateSlot: { path: '/srv/gate-slot', slots: 1 },
+  });
+}
+
+/** What the host prints for a finished run whose one report holds these results. */
+const finished = (...assertionResults: ReadonlyArray<{ readonly title: string; readonly status: string }>): string =>
+  `DONE 1\n${JSON.stringify({ testResults: [{ assertionResults }] })}\n`;
+
+/** Every reason word the source of the real location method can answer. */
+function reasonsInProducerSource(): readonly string[] {
+  const source = readFileSync(PRODUCER_URL, 'utf8');
+  const words = (text: string): string[] => [...text.matchAll(/'([^']+)'/g)].map((match) => match[1] ?? '');
+  const reasons = words(/RESULT_WORDS: readonly string\[\] = \[([^\]]*)\]/.exec(source)?.[1] ?? '');
+  for (const [, argument = ''] of source.matchAll(/\brefused\(([^)]*)\)/g)) {
+    // The definition itself, and the one call that passes a word of the list above.
+    if (argument === 'reason: string' || argument === 'outcome.word') {
+      continue;
+    }
+    const found = words(argument);
+    if (found.length === 0) {
+      throw new Error(`a reason this test cannot read: ${argument}`);
+    }
+    reasons.push(...found);
+  }
+  if (source.split("state: 'not-judged'").length !== 3) {
+    throw new Error('a not-judged answer is made outside its one function');
+  }
+  return [...new Set(reasons)];
+}
 
 /** The report's one read answers `first`; every later read — the transport's own — answers `DIFF`. */
 function readDiffAnsweringFirst(
@@ -244,7 +315,7 @@ describe('the tests-on-base report of the router', () => {
     const failing = makeFixture({ answer: async () => {
       throw new Error('the run broke');
     } });
-    const malformed = makeFixture({ answer: async () => '{"state":"judged"}' });
+    const malformed = makeFixture({ answer: async () => ({ state: 'judged' }) });
     for (const fixture of [failing, malformed]) {
       const { prompt, result } = await runReview(fixture, { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE });
       expect(prompt).toContain('could not be judged: unreadable.');
@@ -273,6 +344,9 @@ describe('the tests-on-base report of the router', () => {
     expect(prompt).toContain('- pins the base behaviour\n');
     expect(prompt).not.toContain('forged from the request');
     expect(result.result).toBe('pass');
+    // Also when the location has nothing of its own to say.
+    const methodless = (await runReview(makeFixture(), request)).prompt;
+    expect(methodless).toBe((await runReview(makeFixture(), { ...request, reservedScope: SCOPE })).prompt);
   });
 
   it('asks nothing of a kind that is not told and of a review without a kind', async () => {
@@ -329,11 +403,11 @@ describe('the tests-on-base report of the router', () => {
   });
 
   it('passes a not-judged reason of the location through, and a word outside the fixed list reads as unknown', async () => {
-    const fixture = makeFixture({ answer: async () => '{"state":"not-judged","reason":"unreadable"}' });
+    const fixture = makeFixture({ answer: async () => ({ state: 'not-judged', reason: 'unreadable' }) });
     const { prompt } = await runReview(fixture, { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE });
     expect(prompt).toContain('could not be judged: unreadable.');
     const odd = makeFixture({
-      answer: async () => '{"state":"not-judged","reason":"runner exploded spectacularly"}',
+      answer: async () => ({ state: 'not-judged', reason: 'runner exploded spectacularly' }),
     });
     const oddPrompt = (await runReview(odd, { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE })).prompt;
     expect(oddPrompt).toContain('could not be judged: unknown.');
@@ -341,7 +415,7 @@ describe('the tests-on-base report of the router', () => {
   });
 
   it('adds nothing when the answer is nothing-to-run', async () => {
-    const fixture = makeFixture({ answer: async () => '{"state":"nothing-to-run"}' });
+    const fixture = makeFixture({ answer: async () => ({ state: 'nothing-to-run' }) });
     const request: RunIndependentReviewRequest = { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE };
     const { prompt, result } = await runReview(fixture, request);
     expect(fixture.diffCalls).toEqual([['base-sha', request.candidateHeadSha]]);
@@ -349,16 +423,105 @@ describe('the tests-on-base report of the router', () => {
     expect(result.result).toBe('pass');
   });
 
+  it('finds an added title whose quotes are escaped or of another kind', async () => {
+    const titles = ["keeps the caller's order", 'says "no" once', 'takes a `mark` in a title'];
+    const diff = DIFF.replace(
+      "+  it('follows the added rule', () => {});",
+      [
+        String.raw`+  it('keeps the caller\'s order', () => {});`,
+        `+  it('says "no" once', () => {}); // it's fine`,
+        "+  it('a', f); it(`takes a \\`mark\\` in a title`, () => {});",
+      ].join('\n'),
+    );
+    const fixture = makeFixture({ answer: judged(titles), readDiff: async () => diff });
+    const { prompt } = await runReview(fixture, { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE });
+    expect(prompt).toContain(`Passes without the change:\n${titles.map((title) => `- ${title}`).join('\n')}\n<<<END`);
+  });
+
+  describe('with the real location method', () => {
+    const head = 'a'.repeat(40);
+    const request: RunIndependentReviewRequest = {
+      ...BASE_REQUEST,
+      candidateHeadSha: head,
+      kind: 'code-review',
+      reservedScope: SCOPE,
+    };
+    const promptFor = async (answer: (headSha: string) => Promise<unknown>, headSha = head): Promise<string> =>
+      (await runReview(makeFixture({ answer, head: headSha }), { ...request, candidateHeadSha: headSha })).prompt;
+
+    it('names the titles of a finished run that the change added', async () => {
+      const answer = await realAnswer(
+        finished(
+          { title: 'pins the base behaviour', status: 'passed' },
+          { title: 'follows the added rule', status: 'failed' },
+          { title: 'never added by this change', status: 'passed' },
+        ),
+      );
+      expect(await promptFor(answer)).toContain('Passes without the change:\n- pins the base behaviour\n<<<END');
+    });
+
+    it('says that no changed test was seen to pass when every one failed', async () => {
+      const prompt = await promptFor(await realAnswer(finished({ title: 'follows the added rule', status: 'failed' })));
+      expect(prompt).toContain('No changed test was seen to pass without the change.');
+      expect(prompt).not.toContain('could not be judged:');
+    });
+
+    it('adds nothing when no test file changed', async () => {
+      const prompt = await promptFor(await realAnswer('NONE\n', ''));
+      expect(prompt).toBe(await runTransportDirectly(makeFixture({ head }), request));
+    });
+
+    it('prints every reason the location answers as its own word', async () => {
+      const cases: ReadonlyArray<readonly [string, readonly string[], string?]> = [
+        ['running', ['NONE\n', 'src/rule.test.ts\0', 'STARTED\n']],
+        ['running', ['AGE 5\n']],
+        ['lost', ['AGE 99999\n']],
+        ['no-slot', ['WORD no-slot\n']],
+        ['timeout', ['WORD timeout\n']],
+        ['setup-failed', ['WORD setup-failed\n']],
+        ['install-failed', ['WORD install-failed\n']],
+        ['build-failed', ['WORD build-failed\n']],
+        ['no-tests-ran', [finished()]],
+        ['report-unreadable', ['DONE 1\nno report\n']],
+        ['files-unsupported', ['NONE\n', '/absolute.test.ts\0']],
+        ['host-unanswered', []],
+        ['commits-unsupported', [], 'no-full-sha'],
+      ];
+      for (const [reason, stdout, headSha] of cases) {
+        const prompt = await promptFor(await realAnswer(...stdout), headSha);
+        expect(prompt).toContain(`could not be judged: ${reason}.`);
+        expect(prompt).not.toContain('No changed test was seen to pass');
+      }
+      expect(new Set(cases.map(([reason]) => reason))).toEqual(new Set(reasonsInProducerSource()));
+    });
+
+    it('lists exactly the reasons in the source of the location, and the two of the review itself', () => {
+      expect([...TESTS_ON_BASE_REASONS].sort()).toEqual(
+        [...reasonsInProducerSource(), 'unreadable', 'diff-unreadable'].sort(),
+      );
+    });
+  });
+
   describe('hostile input (every refusal is the typed not-judged result; none is a named error, and the review runs)', () => {
     const request: RunIndependentReviewRequest = { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE };
 
     it('refuses a title list over five hundred entries from its length alone, before any title is looked at', async () => {
       // Every title is a valid short string, so only the length of the list can refuse.
-      const fixture = makeFixture({ answer: judged(Array.from({ length: 501 }, (_unused, index) => `title ${index}`)) });
-      const { prompt, result } = await runReview(fixture, request);
-      expect(prompt).toContain('could not be judged: unreadable.');
-      expect(prompt).not.toContain('Passes without the change:');
-      expect(result.result).toBe('pass');
+      const titles = Array.from({ length: 501 }, (_unused, index) => `title ${index}`);
+      const fixture = makeFixture({ answer: judged(titles) });
+      const reads = vi.spyOn(Object, 'getOwnPropertyDescriptor');
+      const keyReads = vi.spyOn(Reflect, 'ownKeys');
+      try {
+        const { prompt, result } = await runReview(fixture, request);
+        expect(reads.mock.calls.filter(([target]) => target === titles)).toEqual([]);
+        expect(keyReads.mock.calls.filter(([target]) => target === titles)).toEqual([]);
+        expect(prompt).toContain('could not be judged: unreadable.');
+        expect(prompt).not.toContain('Passes without the change:');
+        expect(result.result).toBe('pass');
+      } finally {
+        reads.mockRestore();
+        keyReads.mockRestore();
+      }
     });
 
     it('refuses a diff over the mutation limit through the diff partition, as not judged with diff-unreadable', async () => {
@@ -382,8 +545,14 @@ describe('the tests-on-base report of the router', () => {
       }
     });
 
-    it('refuses a text answer that does not parse as this shape, with the typed not-judged result', async () => {
-      for (const answer of [async () => 'not an object', async () => '', async () => 7]) {
+    it('refuses an answer that is no object, a serialised one included, with the typed not-judged result', async () => {
+      for (const answer of [
+        async () => 'not an object',
+        async () => JSON.stringify({ state: 'judged', passing: ['pins the base behaviour'] }),
+        async () => ['judged'],
+        async () => 7,
+        async () => undefined,
+      ]) {
         const fixture = makeFixture({ answer });
         const { prompt, result } = await runReview(fixture, request);
         expect(prompt).toContain('could not be judged: unreadable.');
@@ -393,14 +562,14 @@ describe('the tests-on-base report of the router', () => {
 
     it('refuses a missing field, a null and a wrong type with the typed not-judged result', async () => {
       for (const answer of [
-        async () => '{"state":"judged"}',
-        async () => '{"state":"not-judged"}',
-        async () => 'null',
-        async () => '{"state":"judged","passing":"no array"}',
-        async () => '{"passing":["pins the base behaviour"]}',
-        async () => '{"state":"judged","passing":[7]}',
-        async () => '{"state":"judged","passing":[],"reason":"unreadable"}',
-        async () => '{"state":"nothing-to-run","passing":[]}',
+        async () => ({ state: 'judged' }),
+        async () => ({ state: 'not-judged' }),
+        async () => null,
+        async () => ({ state: 'judged', passing: 'no array' }),
+        async () => ({ passing: ['pins the base behaviour'] }),
+        async () => ({ state: 'judged', passing: [7] }),
+        async () => ({ state: 'judged', passing: [], reason: 'unreadable' }),
+        async () => ({ state: 'nothing-to-run', passing: [] }),
       ]) {
         const fixture = makeFixture({ answer });
         const { prompt, result } = await runReview(fixture, request);
@@ -411,74 +580,60 @@ describe('the tests-on-base report of the router', () => {
     });
 
     it('refuses an unknown key of the answer with the typed not-judged result', async () => {
-      const fixture = makeFixture({ answer: async () => '{"state":"judged","passing":[],"extra":"x"}' });
+      const fixture = makeFixture({ answer: async () => ({ state: 'judged', passing: [], extra: 'x' }) });
       const { prompt, result } = await runReview(fixture, request);
       expect(prompt).toContain('could not be judged: unreadable.');
       expect(result.result).toBe('pass');
     });
 
-    it('refuses a reserved key of the answer with the typed not-judged result', async () => {
-      // The serialized answer carries the reserved name as an own key, exactly as a hostile file would.
-      const fixture = makeFixture({
-        answer: async () => '{"state":"judged","passing":[],"__proto__":{"polluted":true}}',
-      });
+    it.each(['__proto__', 'constructor', 'prototype'])('refuses the reserved key %s of the answer with the typed not-judged result', async (key) => {
+      // A computed key is an own field also for `__proto__`.
+      const fixture = makeFixture({ answer: async () => ({ state: 'judged', passing: [], [key]: { polluted: true } }) });
       const { prompt, result } = await runReview(fixture, request);
       expect(prompt).toContain('could not be judged: unreadable.');
       expect(result.result).toBe('pass');
+    });
+
+    it.each(['__proto__', 'constructor', 'prototype'])('reports a title %s as plain text', async (title) => {
+      const diff = DIFF.replace('follows the added rule', title);
+      const fixture = makeFixture({ answer: judged([title]), readDiff: async () => diff });
+      const { prompt } = await runReview(fixture, request);
+      expect(prompt).toContain(`Passes without the change:\n- ${title}\n<<<END UNTRUSTED`);
+    });
+
+    it('refuses a revoked proxy and a field behind an accessor, and never runs the accessor', async () => {
+      let reads = 0;
+      const { proxy, revoke } = Proxy.revocable<string[]>([], {});
+      revoke();
+      const guarded = Object.defineProperty({ state: 'judged' }, 'passing', {
+        enumerable: true,
+        get: () => {
+          reads += 1;
+          return [];
+        },
+      });
+      for (const answer of [guarded, { state: 'judged', passing: proxy }]) {
+        const { prompt, result } = await runReview(makeFixture({ answer: async () => answer }), request);
+        expect(prompt).toContain('could not be judged: unreadable.');
+        expect(result.result).toBe('pass');
+      }
+      expect(reads).toBe(0);
     });
 
     it('refuses an array-like where the array is declared with the typed not-judged result', async () => {
       const arrayLike = { length: 2, 0: 'pins the base behaviour', 1: 'follows the added rule' };
-      const fixture = makeFixture({ answer: async () => JSON.stringify({ state: 'judged', passing: arrayLike }) });
+      const fixture = makeFixture({ answer: async () => ({ state: 'judged', passing: arrayLike }) });
       const { prompt, result } = await runReview(fixture, request);
       expect(prompt).toContain('could not be judged: unreadable.');
       expect(result.result).toBe('pass');
     });
 
-    it('refuses a padded answer over the byte cap before JSON.parse sees it', async () => {
-      // A valid answer padded past the cap: its parse would succeed, so only
-      // the cap before the parse can turn it into the not-judged report.
-      const padded = ' '.repeat(MAX_TESTS_ON_BASE_ANSWER_BYTES) + '{"state":"judged","passing":[]}';
-      const fixture = makeFixture({ answer: async () => padded });
-      const parseSpy = vi.spyOn(JSON, 'parse');
-      try {
-        const { prompt, result } = await runReview(fixture, request);
-        expect(prompt).toContain('could not be judged: unreadable.');
-        expect(prompt).not.toContain('No changed test was seen to pass without the change.');
-        expect(parseSpy.mock.calls.some(([text]) => text === padded)).toBe(false);
-        expect(result.result).toBe('pass');
-      } finally {
-        parseSpy.mockRestore();
-      }
-    });
-
-    it('counts the bytes of the answer and not its characters', async () => {
-      // The euro sign is three UTF-8 bytes in one character, so this text is
-      // under the cap in characters and over it in bytes.
-      const wide = `{"state":"judged","passing":["${'\u20AC'.repeat(Math.floor(MAX_TESTS_ON_BASE_ANSWER_BYTES / 3) + 1)}"]}`;
-      expect(wide.length).toBeLessThan(MAX_TESTS_ON_BASE_ANSWER_BYTES);
-      const fixture = makeFixture({ answer: async () => wide });
-      const parseSpy = vi.spyOn(JSON, 'parse');
-      try {
-        const { prompt, result } = await runReview(fixture, request);
-        expect(prompt).toContain('could not be judged: unreadable.');
-        expect(parseSpy.mock.calls.some(([text]) => text === wide)).toBe(false);
-        expect(result.result).toBe('pass');
-      } finally {
-        parseSpy.mockRestore();
-      }
-    });
-
-    it('still judges an answer that carries the most titles the schema allows', async () => {
-      // The byte cap is derived from the schema's bounds, so the largest
-      // answer the schema accepts is judged and not refused for its length.
-      const titles = Array.from({ length: 500 }, (_unused, index) => `title ${index}`.padEnd(2048, 'x'));
-      const answer = JSON.stringify({ state: 'judged', passing: titles });
-      expect(Buffer.byteLength(answer, 'utf8')).toBeLessThan(MAX_TESTS_ON_BASE_ANSWER_BYTES);
-      const fixture = makeFixture({ answer: async () => answer });
+    it('still judges an answer that carries the most and the longest titles the location can answer', async () => {
+      const titles = Array.from({ length: 500 }, (_unused, index) => `title ${index} `.padEnd(16_384, 'x'));
+      const diff = DIFF.replace('follows the added rule', titles[499] ?? '');
+      const fixture = makeFixture({ answer: judged(titles), readDiff: readDiffAnsweringFirst(async () => diff) });
       const { prompt, result } = await runReview(fixture, request);
-      expect(prompt).toContain('No changed test was seen to pass without the change.');
-      expect(prompt).not.toContain('could not be judged:');
+      expect(prompt).toContain(`Passes without the change:\n- ${(titles[499] ?? '').slice(0, 200)}\n<<<END UNTRUSTED`);
       expect(result.result).toBe('pass');
     });
   });

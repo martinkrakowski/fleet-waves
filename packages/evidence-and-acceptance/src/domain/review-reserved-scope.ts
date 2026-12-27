@@ -79,8 +79,27 @@ export const TIER_TWO_QUESTIONS = [
   'For each question, report a defect found through it as a finding with its true severity and a concrete failure scenario; when nothing is wrong for a question, report nothing for it.',
 ].join('\n');
 
-/** The fixed reason words a not-judged report may carry; any other word reads as `unknown`. */
-export const TESTS_ON_BASE_REASONS: readonly string[] = ['unreadable', 'diff-unreadable'];
+/**
+ * The fixed reason words a not-judged report may carry; any other word reads
+ * as `unknown`. The first two are the review's own, the others are the words
+ * a location answers.
+ */
+export const TESTS_ON_BASE_REASONS: readonly string[] = [
+  'unreadable',
+  'diff-unreadable',
+  'running',
+  'no-slot',
+  'timeout',
+  'setup-failed',
+  'install-failed',
+  'build-failed',
+  'lost',
+  'no-tests-ran',
+  'files-unsupported',
+  'commits-unsupported',
+  'report-unreadable',
+  'host-unanswered',
+];
 
 /**
  * What a change review makes of the report of tests that pass without the

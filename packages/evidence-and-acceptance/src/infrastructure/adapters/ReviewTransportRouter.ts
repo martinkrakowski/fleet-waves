@@ -87,7 +87,7 @@ export interface ReviewLocation {
   /**
    * Which changed tests were seen to pass on the recorded base, without the
    * change; absent when the location cannot answer, which is every location
-   * today. The answer is decoded once at this boundary, as one of
+   * today. The answer is an object, decoded once at this boundary, one of
    * `{ state: 'judged', passing: string[] }`, `{ state: 'not-judged', reason: string }`
    * or `{ state: 'nothing-to-run' }`; anything else reads as not judged.
    */
@@ -671,42 +671,18 @@ const MAX_TESTS_ON_BASE_REPORT_TITLES = 20;
 /** One title of the report is cut at this many characters. */
 const MAX_TESTS_ON_BASE_TITLE_LENGTH = 200;
 
-/** A title or quoted span longer than this is never matched; no real title reaches it. */
-const MAX_TESTS_ON_BASE_MATCH_LENGTH = 2_048;
+/** The length bound of one title; the location reads its own titles with the same bound. */
+const MAX_TESTS_ON_BASE_ANSWER_TITLE_LENGTH = 16_384;
 
 /** The length bound of one reason word. */
 const MAX_TESTS_ON_BASE_REASON_LENGTH = 64;
-
-/**
- * The most bytes one title of the serialized answer can take: its two quotes
- * and, at worst, six bytes per character (a control character is written as
- * `\u00XX`).
- */
-const MAX_TESTS_ON_BASE_ANSWER_TITLE_BYTES = 2 + MAX_TESTS_ON_BASE_MATCH_LENGTH * 6;
-
-/**
- * The bytes the serialized answer's own envelope may take: its keys, its
- * brackets and the separators between its titles.
- */
-const MAX_TESTS_ON_BASE_ANSWER_ENVELOPE_BYTES = 4_096;
-
-/**
- * The most bytes the serialized answer may carry before it is parsed. The cap
- * is derived from the schema's own bounds, so an answer the schema could
- * accept is never refused for its length: the most titles it may carry, at
- * the most bytes one of them can take, plus the envelope. A longer text is
- * refused before `JSON.parse` sees it, so a padded or hostile answer cannot
- * spend unbounded parsing time and memory on the fields the caps do bound.
- */
-export const MAX_TESTS_ON_BASE_ANSWER_BYTES =
-  MAX_TESTS_ON_BASE_ANSWER_TITLES * MAX_TESTS_ON_BASE_ANSWER_TITLE_BYTES + MAX_TESTS_ON_BASE_ANSWER_ENVELOPE_BYTES;
 
 type TestsOnBaseAnswer =
   | { readonly state: 'judged'; readonly passing: readonly string[] }
   | { readonly state: 'not-judged'; readonly reason: string }
   | { readonly state: 'nothing-to-run' };
 
-/** The one schema the serialized answer is decoded through at this boundary. */
+/** The one schema the answer is decoded through at this boundary. */
 const TESTS_ON_BASE_ANSWER_CODEC = createCodec(
   'evidence-and-acceptance.tests-on-base-answer',
   {
@@ -718,7 +694,7 @@ const TESTS_ON_BASE_ANSWER_CODEC = createCodec(
         optional: {
           kind: 'array',
           maxItems: MAX_TESTS_ON_BASE_ANSWER_TITLES,
-          items: { kind: 'string', maxLength: MAX_TESTS_ON_BASE_MATCH_LENGTH },
+          items: { kind: 'string', maxLength: MAX_TESTS_ON_BASE_ANSWER_TITLE_LENGTH },
         },
       },
       reason: { optional: { kind: 'string', maxLength: MAX_TESTS_ON_BASE_REASON_LENGTH } },
@@ -728,45 +704,32 @@ const TESTS_ON_BASE_ANSWER_CODEC = createCodec(
 );
 
 /**
- * Whether the serialized answer is within its byte cap. The length in
- * characters is checked first, because every character is at least one byte:
- * a text longer than the cap in characters cannot fit under it in bytes, and
- * is refused without being measured. The byte count is then exact, so an
- * answer of few characters but many bytes is refused as well.
+ * Whether the answer names more titles than one answer may carry, from the
+ * length of its list alone. The codec copies a list before it checks the
+ * bound of the schema, so this check stands before it. It reads one own data
+ * field and never a proxy or an accessor; every other shape is left to the codec.
  */
-function withinAnswerBytes(answer: string): boolean {
-  if (answer.length > MAX_TESTS_ON_BASE_ANSWER_BYTES) {
+function hasTooManyTitles(answer: unknown): boolean {
+  if (typeof answer !== 'object' || answer === null || isProxy(answer)) {
     return false;
   }
-  return Buffer.byteLength(answer, 'utf8') <= MAX_TESTS_ON_BASE_ANSWER_BYTES;
+  const passing: unknown = Object.getOwnPropertyDescriptor(answer, 'passing')?.value;
+  return !isProxy(passing) && Array.isArray(passing) && passing.length > MAX_TESTS_ON_BASE_ANSWER_TITLES;
 }
 
 /**
- * The location's serialized answer, parsed once and decoded once at this
- * boundary through the shared codec: a plain object whose exact keys are the
- * ones its state needs. A text over `MAX_TESTS_ON_BASE_ANSWER_BYTES` is
- * refused before `JSON.parse` runs. Every refusal is the typed result null —
- * the caller reports not judged with `unreadable` — never a thrown error: a
- * non-string, a text over the byte cap, a string that does not parse, a null,
- * a wrong type, a missing field, an unknown or reserved key, an array-like
- * where the array is declared, a title list over 500 entries (refused by
- * length before any title is read), a title or reason over its bound, and a
- * key that belongs to another state.
+ * The location's answer, an object, decoded once at this boundary through the
+ * shared codec; only the decoded copy is used afterwards. Every refusal is the
+ * typed result null, which the caller reports as not judged with `unreadable`,
+ * and never a thrown error: a value that is no plain object, a missing field,
+ * a wrong type, an unknown or reserved key, a list over 500 titles, a title or
+ * reason over its bound, and a key that belongs to another state.
  */
 function decodeTestsOnBaseAnswer(answer: unknown): TestsOnBaseAnswer | null {
-  if (typeof answer !== 'string') {
+  if (hasTooManyTitles(answer)) {
     return null;
   }
-  if (!withinAnswerBytes(answer)) {
-    return null;
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(answer);
-  } catch {
-    return null;
-  }
-  const decoded = TESTS_ON_BASE_ANSWER_CODEC.decode(parsed);
+  const decoded = TESTS_ON_BASE_ANSWER_CODEC.decode(answer);
   if (!decoded.ok) {
     return null;
   }
@@ -785,65 +748,57 @@ function decodeTestsOnBaseAnswer(answer: unknown): TestsOnBaseAnswer | null {
 }
 
 /**
- * The location's answer within the bound: a method that throws, answers late
+ * The answer of the call within the bound: a call that throws, answers late
  * or never answers gives null, and the timer never outlives the call.
  */
-function boundedTestsOnBaseAnswer(method: (headSha: string) => Promise<unknown>, headSha: string): Promise<unknown> {
+function boundedTestsOnBaseAnswer(call: () => Promise<unknown>): Promise<unknown> {
   return new Promise((resolve) => {
+    const settle = (value: unknown): void => {
+      clearTimeout(timer);
+      resolve(value);
+    };
     const timer = setTimeout(() => resolve(null), TESTS_ON_BASE_TIMEOUT_MS);
     Promise.resolve()
-      .then(() => method(headSha))
-      .then(
-        (value) => {
-          clearTimeout(timer);
-          resolve(value);
-        },
-        () => {
-          clearTimeout(timer);
-          resolve(null);
-        },
-      );
+      .then(call)
+      .then(settle, () => settle(null));
   });
+}
+
+/** The index of the quote that closes the one at `open`, past every escaped character; -1 when none does. */
+function closingQuote(line: string, open: number): number {
+  for (let index = open + 1; index < line.length; index += 1) {
+    if (line[index] === '\\') {
+      index += 1;
+    } else if (line[index] === line[open]) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+/** Adds the text of every closed quote of one line, an escaped quote or backslash read as itself. */
+function addQuotedSpans(line: string, spans: Set<string>): void {
+  const quote = /['"`]/g;
+  for (let found = quote.exec(line); found !== null; found = quote.exec(line)) {
+    const close = closingQuote(line, found.index);
+    if (close === -1) {
+      return;
+    }
+    spans.add(line.slice(found.index + 1, close).replace(/\\(['"`\\])/g, '$1'));
+    quote.lastIndex = close + 1;
+  }
 }
 
 /**
  * The spans that stand in quotes in the added lines of the test patch. Only a
  * passing title that equals one of them is reported, so a title the change
- * did not add is left out. A span over the match bound is skipped, and the
- * walk stays linear in the diff.
+ * did not add is left out.
  */
 function quotedSpansInAddedLines(testPatch: string): ReadonlySet<string> {
   const spans = new Set<string>();
   for (const line of testPatch.split('\n')) {
-    if (!line.startsWith('+') || line.startsWith('+++')) {
-      continue;
-    }
-    let open = '';
-    let span = '';
-    let overlong = false;
-    for (const character of line) {
-      const quote = character === "'" || character === '"' || character === '`';
-      if (!quote) {
-        if (open !== '' && !overlong) {
-          span += character;
-          overlong = span.length > MAX_TESTS_ON_BASE_MATCH_LENGTH;
-        }
-        continue;
-      }
-      if (open === '') {
-        open = character;
-        span = '';
-        overlong = false;
-      } else if (character === open) {
-        if (!overlong) {
-          spans.add(span);
-        }
-        open = '';
-        span = '';
-        overlong = false;
-      } else {
-        span += character;
-      }
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      addQuotedSpans(line, spans);
     }
   }
   return spans;
@@ -888,45 +843,50 @@ async function titlesAddedByChange(
 }
 
 /**
- * The request the transports receive, with the tests-on-base report added to
- * its reserved scope — or to an empty scope when it has none. The location's
- * optional answer is called once, bounded, and decoded once; every failure is
- * swallowed as not judged and the review always runs. A brief check only
- * starts the run early and its request gains nothing but the strip of a
- * report the request itself carried; a location without the method, a kind
- * that is not told and `nothing-to-run` add nothing at all — never an extra
- * diff read — and a report the request itself carries is removed for every
- * told kind, so nothing but the location's own answer reaches the prompt.
+ * What the location's own answer adds to the prompt of a change review:
+ * undefined when it cannot answer, when nothing had to run, and for a brief
+ * check, whose call only starts the run early.
+ */
+async function testsOnBaseFor(
+  location: ReviewLocation,
+  request: RunIndependentReviewRequest,
+): Promise<ReviewReservedScope['testsOnBase']> {
+  if (location.testsPassingOnBase === undefined || !TESTS_ON_BASE_KINDS.includes(request.kind ?? '')) {
+    return undefined;
+  }
+  const raw = await boundedTestsOnBaseAnswer(async () => location.testsPassingOnBase?.(request.candidateHeadSha));
+  if (request.kind === 'brief-check') {
+    return undefined;
+  }
+  const answer = decodeTestsOnBaseAnswer(raw);
+  if (answer === null) {
+    return { notJudged: 'unreadable' };
+  }
+  if (answer.state === 'nothing-to-run') {
+    return undefined;
+  }
+  if (answer.state === 'not-judged') {
+    return { notJudged: answer.reason };
+  }
+  const titles = await titlesAddedByChange(location, request, answer.passing);
+  return titles === null ? { notJudged: 'diff-unreadable' } : { passing: titles };
+}
+
+/**
+ * The request the transports receive: the same one, or a copy whose reserved
+ * scope (an empty one when it has none) carries the location's own report. A
+ * report that arrives in the request itself is always removed.
  */
 async function requestWithTestsOnBase(
   location: ReviewLocation,
   request: RunIndependentReviewRequest,
 ): Promise<RunIndependentReviewRequest> {
-  if (typeof request.kind !== 'string' || !TESTS_ON_BASE_KINDS.includes(request.kind)) {
+  const testsOnBase = await testsOnBaseFor(location, request);
+  if (testsOnBase === undefined && request.reservedScope?.testsOnBase === undefined) {
     return request;
   }
-  const carried = request.reservedScope;
-  const scope = carried !== undefined && 'testsOnBase' in carried ? { ...carried, testsOnBase: undefined } : carried;
-  const method = location.testsPassingOnBase;
-  let addition: ReviewReservedScope['testsOnBase'] | undefined;
-  if (method !== undefined) {
-    const answer = decodeTestsOnBaseAnswer(await boundedTestsOnBaseAnswer(method, request.candidateHeadSha));
-    if (request.kind !== 'brief-check') {
-      if (answer === null) {
-        addition = { notJudged: 'unreadable' };
-      } else if (answer.state === 'not-judged') {
-        addition = { notJudged: answer.reason };
-      } else if (answer.state === 'judged') {
-        const titles = await titlesAddedByChange(location, request, answer.passing);
-        addition = titles === null ? { notJudged: 'diff-unreadable' } : { passing: titles };
-      }
-    }
-  }
-  if (addition === undefined && scope === carried) {
-    return request;
-  }
-  const base: ReviewReservedScope = scope === undefined ? { reservedParts: [], ownedPaths: [] } : scope;
-  return { ...request, reservedScope: { ...base, ...(addition !== undefined ? { testsOnBase: addition } : {}) } };
+  const scope: ReviewReservedScope = request.reservedScope ?? { reservedParts: [], ownedPaths: [] };
+  return { ...request, reservedScope: { ...scope, testsOnBase } };
 }
 
 export function createReviewTransportRouter(
