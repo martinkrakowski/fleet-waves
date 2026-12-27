@@ -252,6 +252,40 @@ export function escalationRefusalOf(entries: readonly LaneRunJournalEntryRecord[
   return refusal;
 }
 
+/** A park detail: CI checks of the head did not finish within the wait limit. */
+export const CHECKS_DID_NOT_FINISH = 'checks-did-not-finish';
+export type ParkDetailCode = typeof CHECKS_DID_NOT_FINISH;
+
+/**
+ * The detail code of the run's current park, or null. It is the detail of a `park-labelled` result on a park-label
+ * key after the latest `parked` conduct entry; it is no label, so `parkLabelOf` skips it. Pure: never throws.
+ */
+export function parkDetailCodeOf(entries: readonly LaneRunJournalEntryRecord[], runId: string): ParkDetailCode | null {
+  let parked = false;
+  let found: ParkDetailCode | null = null;
+  for (const entry of entries) {
+    if (entry.runId !== runId) {
+      continue;
+    }
+    if (entry.kind === 'conduct') {
+      parked = entry.state === 'parked';
+      found = null;
+    } else if (parked && isChecksDetail(entry)) {
+      found = CHECKS_DID_NOT_FINISH;
+    }
+  }
+  return found;
+}
+
+function isChecksDetail(entry: LaneRunJournalEntryRecord): boolean {
+  return (
+    entry.kind === 'result' &&
+    entry.reasonCode === 'park-labelled' &&
+    entry.detail === CHECKS_DID_NOT_FINISH &&
+    parseLaneRunKey(entry.key)?.kind === 'park-label'
+  );
+}
+
 /** The entry id of the run's latest conduct entry when it is a `parked` one, else null: the park's identity. */
 export function latestParkedConductId(entries: readonly LaneRunJournalEntryRecord[], runId: string): string | null {
   for (let index = entries.length - 1; index >= 0; index -= 1) {

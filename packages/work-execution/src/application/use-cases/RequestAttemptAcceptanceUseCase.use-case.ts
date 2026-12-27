@@ -49,6 +49,7 @@ import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.o
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import { gateJobKey } from '../../domain/execution-records.js';
 import type { AttemptRecord, WorkOrderRecord, ActionJournalEntryRecord } from '../../domain/execution-records.js';
+import { CI_SUITE_WAIT_LIMIT_MINUTES } from '../../domain/lane-run-records.js';
 import { WorkOrder } from '../../domain/entities/WorkOrder.js';
 import {
   isCheckCoverage,
@@ -790,9 +791,6 @@ export function firstNonPassingGatePredicateOf(
   }
   return null;
 }
-
-/** How long one slow run waits for CI's `gate` at its head before it ends without a verdict. */
-export const CI_SUITE_WAIT_LIMIT_MINUTES = 45;
 
 /**
  * The slow phase taken from CI, in the shape a local run answers. The commit and diff checks are those of the
