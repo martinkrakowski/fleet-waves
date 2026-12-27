@@ -243,8 +243,9 @@ async function observePullRequest(
 /**
  * `push`: the remote PR's head is the proof. A found same-repository PR on the
  * run's base branch whose 40-hex head matches the run's head proves the push
- * landed; a clean not-found, another head or another base does not; everything
- * else (see `observePullRequest`) is unobservable.
+ * landed; a clean not-found or another head does not. The run's head on another
+ * base is unobservable: the push landed, but not on the run's own pull request.
+ * So is everything else (see `observePullRequest`).
  */
 async function observePush(
   ctx: AdvanceStepContext,
@@ -276,7 +277,10 @@ async function observePush(
   if (typeof collectedHead !== 'string' || !HEX_40_PATTERN.test(collectedHead)) {
     return 'unavailable';
   }
-  return pullRequest.onRunBase && pullRequest.headSha === collectedHead ? 'proves-done' : 'proves-not-done';
+  if (pullRequest.headSha !== collectedHead) {
+    return 'proves-not-done';
+  }
+  return pullRequest.onRunBase ? 'proves-done' : 'unavailable';
 }
 
 /** What one merge-queue read established about the run's head. */

@@ -317,6 +317,70 @@ describe('ForgeActionAdapter push-to-pr', () => {
     expect(calls).toHaveLength(0);
   });
 
+  /** The read of an open pull request on the given base. */
+  function openOn(baseRef: unknown, headSha: string): ReadPullRequestResult {
+    const read = pr(42, 'open', headSha);
+    return read.outcome === 'found' ? { ...read, pullRequest: { ...read.pullRequest, baseRef: baseRef as string } } : read;
+  }
+
+  async function pushWithBase(baseBranch: string | undefined, reads: ReadPullRequestResult[]) {
+    const reader = new FakeReader(reads);
+    const verifier = makeVerifier(HEAD_SHA);
+    const adapter = new ForgeActionAdapter({
+      runGh: makeRunGh({ exitCode: 0, stdout: '', stderr: '' }).runGh,
+      verifyCurrentHeadSha: verifier.verify,
+      pullRequestRead: reader,
+    });
+    const result = await adapter.performForgeAction(forgeActionRequest(baseBranch === undefined ? {} : { baseBranch }));
+    return { result, pushes: verifier.state.calls, reads: reader.calls.length };
+  }
+
+  it.each([
+    ['main', 'chain/example', OTHER_SHA],
+    ['chain/example', 'main', OTHER_SHA],
+    ['chain/example', 'chain/other', OTHER_SHA],
+    ['main', 'chain/example', HEAD_SHA],
+  ])('refuses before pushing when the request names %s and the pull request is on %s', async (baseBranch, baseRef, headSha) => {
+    expect(await pushWithBase(baseBranch, [openOn(baseRef, headSha)])).toEqual({
+      result: {
+        outcome: 'refused',
+        reason: `Pull request #42 for branch feat/${LANE_ID} is on another base branch`,
+        refusalKind: 'other',
+      },
+      pushes: 0,
+      reads: 1,
+    });
+  });
+
+  it.each([[''], [undefined], [null], [7]])('is ambiguous before pushing when the pull request names the base %j', async (baseRef) => {
+    expect(await pushWithBase('main', [openOn(baseRef, OTHER_SHA)])).toMatchObject({
+      result: { outcome: 'ambiguous' },
+      pushes: 0,
+      reads: 1,
+    });
+  });
+
+  it.each([['main'], ['chain/example']])('pushes with the same two reads when the pull request is on the named base %s', async (base) => {
+    expect(await pushWithBase(base, [openOn(base, OTHER_SHA), openOn(base, HEAD_SHA)])).toEqual({
+      result: { outcome: 'executed', pullRequestNumber: 42, headSha: HEAD_SHA },
+      pushes: 1,
+      reads: 2,
+    });
+  });
+
+  it('leaves the base unchecked when the request names none', async () => {
+    const answer = await pushWithBase(undefined, [openOn('chain/example', OTHER_SHA), openOn('chain/example', HEAD_SHA)]);
+    expect(answer).toMatchObject({ result: { outcome: 'executed' }, pushes: 1 });
+  });
+
+  it('is ambiguous when the base changed during the push', async () => {
+    const { result } = await pushWithBase('main', [openOn('main', OTHER_SHA), openOn('chain/example', HEAD_SHA)]);
+    expect(result).toEqual({
+      outcome: 'ambiguous',
+      reason: `After the push step for branch feat/${LANE_ID}, pull request #42 does not show head ${HEAD_SHA}: #42 open at ${HEAD_SHA} on another base branch`,
+    });
+  });
+
   it('leaves push-and-open-pr and merge-pr gh arguments unchanged and never reads', async () => {
     const { calls, runGh } = makeRunGh({
       exitCode: 0,

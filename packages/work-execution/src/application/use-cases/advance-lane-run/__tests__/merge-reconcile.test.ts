@@ -218,14 +218,23 @@ describe('reconcileInterruptedForgeIntent', () => {
     expect(run.outcome).toEqual(acted('push', 'reconciled', 'observed-done'));
   });
 
-  it.each([['push', 'open'], ['merge-enqueue', 'merged']] as const)(
+  it.each([
+    // The head is on the pull request, so the journal does not say that the push is not done.
+    ['push', 'open', 'unobservable'],
+    ['merge-enqueue', 'merged', 'observed-not-done'],
+  ] as const)(
     'reconcileInterruptedForgeIntent does not take a PR on another base as proof of %s',
-    async (step, state) => {
+    async (step, state, reasonCode) => {
       const run = await interrupted(step, { state, baseRef: 'chain/other' });
-      expect(run.outcome).toEqual(acted(step, 'uncertain', 'observed-not-done'));
+      expect(run.outcome).toEqual(acted(step, 'uncertain', reasonCode));
       expect(run.appended.map((entry) => entry.outcome)).toEqual(['uncertain']);
     },
   );
+
+  it('reconcileInterruptedForgeIntent records a push as not done when a PR on another base is at another head', async () => {
+    const run = await interrupted('push', { prHead: 'f'.repeat(40), baseRef: 'chain/other' });
+    expect(run.outcome).toEqual(acted('push', 'uncertain', 'observed-not-done'));
+  });
 
   it.each(UNREADABLE_BASE)(
     'reconcileInterruptedForgeIntent keeps push and merge-enqueue uncertain when the PR base is %s',
