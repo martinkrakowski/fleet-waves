@@ -464,10 +464,12 @@ export function composeExecution(input: ComposeExecutionInput) {
           kind: blocker.kind,
           text: blocker.text,
         })),
+        ...(result.blockerCode === undefined ? {} : { blockerCode: result.blockerCode }),
       };
     }
     return {
       outcome: 'rejected' as const,
+      blockerCode: result.outcome === 'stale' ? 'stale' : 'assessment-refused',
       reason: result.reason,
       blockerDetails: [{ kind: result.outcome === 'stale' ? ('stale' as const) : ('other' as const), text: result.reason }],
     };

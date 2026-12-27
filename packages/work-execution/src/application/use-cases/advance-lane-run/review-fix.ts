@@ -232,12 +232,19 @@ function secondReviewSeatOf(
     }
   }
   const usedModels: string[] = [];
+  // Each attempt has its own assessment: after a fix round that changed nothing, an earlier round's review of the
+  // head is not in this one, so it uses up no seat.
+  const head = attemptRecords.at(-1)?.artifacts?.headCommit;
+  const unchangedHead = head !== undefined && attemptRecords.slice(0, -1).some((attempt) => attempt?.artifacts?.headCommit === head);
   for (const entry of entries) {
     if (entry.kind !== 'intent' || entry.runId !== record.runId || entry.key === null) {
       continue;
     }
     const parsed = parseLaneRunKey(entry.key);
     if (parsed === null || parsed.kind !== 'step' || parsed.step !== 'code-review' || parsed.head12 !== head12) {
+      continue;
+    }
+    if (unchangedHead && parsed.round < record.round) {
       continue;
     }
     const final = finalReasonByKey.get(entry.key);
