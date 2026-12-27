@@ -470,10 +470,20 @@ async function callChild(deps: CanaryRunDeps, command: CanaryChildCommand, limit
   return { exitCode: end.exitCode, text: output.text() };
 }
 
-/** The starter of the steps of the run: once `signal` aborts, their children are ended and no other one starts. */
-function untilAborted(deps: CanaryRunDeps, signal: AbortSignal): CanaryRunDeps {
+/**
+ * The starter of the steps of the run: once `signal` aborts, their children are ended and no other one starts.
+ * `aborted` settles when the end of those children is seen, or its limit has passed.
+ */
+function untilAborted(deps: CanaryRunDeps, signal: AbortSignal): { readonly deps: CanaryRunDeps; readonly aborted: Promise<void> } {
   const live = new Set<CanaryChildHandle>();
-  signal.addEventListener('abort', () => live.forEach((handle) => endGroup(deps, handle.pid)), { once: true });
+  const endLive = async (): Promise<void> => {
+    const handles = [...live];
+    for (const handle of handles) endGroup(deps, handle.pid);
+    await Promise.all(handles.map((handle) => endWithin(deps, handle, END_LIMIT_MS)));
+  };
+  const aborted = new Promise<void>((resolveAborted, reject) => {
+    signal.addEventListener('abort', () => void endLive().then(resolveAborted, reject), { once: true });
+  });
   const start = (spec: CanaryChildSpec): CanaryChildHandle => {
     if (signal.aborted) return { pid: undefined, done: Promise.resolve({ exitCode: null, signal: null }) };
     const handle = deps.start(spec);
@@ -482,7 +492,7 @@ function untilAborted(deps: CanaryRunDeps, signal: AbortSignal): CanaryRunDeps {
     handle.done.then(forget, forget);
     return handle;
   };
-  return { ...deps, start };
+  return { deps: { ...deps, start }, aborted };
 }
 
 function cliEntry(build: string): string {
@@ -760,14 +770,6 @@ async function carryOut({ deps }: CanaryRunInput, prepared: Prepared, api: Canar
   return { parts: { ...parts, ...driven, timedOut, passBroken }, laneCostUsd: costUsd };
 }
 
-/** Settles when the signal has come. */
-function abortOf(signal: AbortSignal): Promise<void> {
-  return new Promise((resolveAbort) => {
-    if (signal.aborted) resolveAbort();
-    else signal.addEventListener('abort', () => resolveAbort(), { once: true });
-  });
-}
-
 /** Opens the API of the build, carries the order out, closes the API and stops the runs, in this order. */
 async function runInFolder(
   input: CanaryRunInput,
@@ -786,9 +788,9 @@ async function runInFolder(
   let outcome: Outcome = withoutCost(partsWithout('ready'));
   try {
     mkdirSync(ghDir, { recursive: true, mode: 0o700 });
-    const steps = { ...input, deps: untilAborted(deps, signal) };
-    const interrupted = abortOf(signal).then(() => outcome);
-    if (!signal.aborted) outcome = await Promise.race([carryOut(steps, prepared, opened.api), interrupted]);
+    const steps = untilAborted(deps, signal);
+    const interrupted = steps.aborted.then(() => outcome);
+    if (!signal.aborted) outcome = await Promise.race([carryOut({ ...input, deps: steps.deps }, prepared, opened.api), interrupted]);
   } finally {
     // The stop needs no API. Should the canary be killed while it stops the runs, the API has ended already.
     if ((await opened.api.close()) !== 'done') leftBehind.push('api');

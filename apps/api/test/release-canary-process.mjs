@@ -23,7 +23,10 @@ function start({ command, args, cwd, env, onOutput }, name) {
   const child = spawn(command, [...args], { cwd, env, stdio: ["ignore", "pipe", "ignore"], detached: name === "child" });
   const done = new Promise((resolve) => {
     child.once("error", () => resolve({ exitCode: null, signal: null }));
-    child.once("close", (exitCode, signal) => resolve({ exitCode, signal }));
+    child.once("close", (exitCode, signal) => {
+      log(`ended ${String(child.pid)} ${String(signal)}`);
+      resolve({ exitCode, signal });
+    });
   });
   child.stdout.setEncoding("utf8").on("data", onOutput);
   log(`${name} ${String(child.pid)}`);

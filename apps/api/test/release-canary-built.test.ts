@@ -441,6 +441,11 @@ describe("the release canary against the built command line and API", () => {
     await vi.waitFor(() => expect(existsSync(at("git.log"))).toBe(true), WAIT);
     child.kill("SIGINT");
     expect(await ended).toEqual({ code: 130, signal: null });
+    // The start did not end by a limit of its own, and its end was seen before the state folder was asked.
+    const [first = "", next = ""] = log().filter((line) => line.startsWith("child "));
+    const end = log().indexOf(`${first.replace("child", "ended")} SIGKILL`);
+    expect(end).toBeGreaterThan(-1);
+    expect(end).toBeLessThan(log().indexOf(next));
     await expectAllGone(log());
   }, 300_000);
 });
