@@ -88,7 +88,7 @@ const SAMPLE_RESULT: AgyLaneJobResultInput = {
   guardChecks: [SAMPLE_CHECK],
 };
 
-/** A valid guard check with the longest host name, so a few hundred of them make a text over 64 KiB. */
+/** A valid guard check with the longest host name. */
 function paddedCheck(): AgyGuardCheckRecord {
   return {
     checkedAtIso: '2026-12-27T10:00:00.000Z',
@@ -99,6 +99,19 @@ function paddedCheck(): AgyGuardCheckRecord {
     outcome: 'clean',
     hostName: 'h'.repeat(64),
   };
+}
+
+/** The most characters one free text field of a job may hold. */
+const FIELD_MAX = 16_384;
+
+/** A copy of `sample` with the field at the dotted `path` set to `value`. */
+function withField<T extends object>(sample: T, path: string, value: unknown): T {
+  const copy = structuredClone(sample);
+  const keys = path.split('.');
+  const last = keys.pop() ?? '';
+  const holder = keys.reduce((at, key) => at[key] as Record<string, unknown>, copy as Record<string, unknown>);
+  holder[last] = value;
+  return copy;
 }
 
 describe('agyLaneJobId', () => {
@@ -210,12 +223,9 @@ describe('the job codecs', () => {
     // One rule in both places: an attempt id the id builder refuses is refused
     // by the request codec too, and one it accepts is accepted there.
     for (const attemptId of ['.hidden', '-x', '_x', 'a b', 'a/b', 'a'.repeat(129)]) {
-      const text = encodeAgyLaneJobRequest({
-        ...SAMPLE_REQUEST,
-        start: { ...SAMPLE_REQUEST.start, attemptId },
-      });
-      expect(text).not.toBeNull();
-      expect(decodeAgyLaneJobRequest(text, notProxy)).toBeNull();
+      const request = { ...SAMPLE_REQUEST, start: { ...SAMPLE_REQUEST.start, attemptId } };
+      expect(encodeAgyLaneJobRequest(request)).toBeNull();
+      expect(decodeAgyLaneJobRequest(JSON.stringify({ version: 1, ...request }), notProxy)).toBeNull();
     }
     const accepted = encodeAgyLaneJobRequest({
       ...SAMPLE_REQUEST,
@@ -426,15 +436,109 @@ describe('the job codecs', () => {
   });
 
   it('refuses to write a request or a result whose text is over the byte bound', () => {
-    // A path longer than the bound makes the request text too long to read back.
-    const longPath = 'w'.repeat(AGY_LANE_JOB_TEXT_MAX_BYTES);
-    expect(
-      encodeAgyLaneJobRequest({ ...SAMPLE_REQUEST, start: { ...SAMPLE_REQUEST.start, worktreePath: longPath } }),
-    ).toBeNull();
+    // Each field alone is within its own bound; only the whole text is too long.
+    const long = 'w'.repeat(FIELD_MAX);
+    const request = { ...SAMPLE_REQUEST, start: { ...SAMPLE_REQUEST.start, worktreePath: long, briefPackagePath: long } };
+    expect(encodeAgyLaneJobRequest(request)).not.toBeNull();
+    expect(encodeAgyLaneJobRequest({ ...request, start: { ...request.start, baseCommit: long, model: long } })).toBeNull();
 
-    // The same for a result: enough guard checks make the text too long.
-    const manyChecks = Array.from({ length: 400 }, paddedCheck);
-    expect(encodeAgyLaneJobResult({ ...SAMPLE_RESULT, guardChecks: manyChecks })).toBeNull();
+    const runner = { kind: 'agy', remotePort: null, host: long, agent: long, model: null, variant: null } as const;
+    const start = { outcome: 'started', sessionId: 'ses-1', runner } as const;
+    expect(encodeAgyLaneJobResult({ ...SAMPLE_RESULT, start })).not.toBeNull();
+    expect(encodeAgyLaneJobResult({
+      ...SAMPLE_RESULT,
+      start: { ...start, runner: { ...runner, model: long, variant: long } },
+    })).toBeNull();
+  });
+
+  describe.each<[string, (value: unknown) => string | null, (text: string) => unknown, object, readonly string[], readonly string[]]>([
+    [
+      'request',
+      (value) => encodeAgyLaneJobRequest(value as AgyLaneJobRequestInput),
+      (text) => decodeAgyLaneJobRequest(text, notProxy),
+      SAMPLE_REQUEST,
+      [
+        'start.runId', 'start.worktreePath', 'start.briefPackagePath', 'start.baseCommit', 'start.model',
+        'start.seatOverride.model', 'start.seatOverride.agent', 'start.seatOverride.variant',
+        'start.seatOverride.reason', 'start.seatOverride.setBy',
+        'start.modelAssignment.model', 'start.modelAssignment.variant', 'start.modelAssignment.fallbackModel',
+      ],
+      ['start.agent', 'start.variant', 'start.modelAssignment.agent'],
+    ],
+    [
+      'result',
+      (value) => encodeAgyLaneJobResult(value as AgyLaneJobResultInput),
+      (text) => decodeAgyLaneJobResult(text, notProxy),
+      SAMPLE_RESULT,
+      ['start.sessionId'],
+      ['start.runner.host', 'start.runner.hostName', 'start.runner.agent', 'start.runner.model', 'start.runner.variant'],
+    ],
+  ])('the text fields of a %s', (_kind, encode, decode, sample, required, free) => {
+    it.each([...required])('refuses a blank %s, written or read', (path) => {
+      for (const blank of ['', ' \t']) {
+        const value = withField(sample, path, blank);
+        expect(encode(value)).toBeNull();
+        expect(decode(JSON.stringify({ version: 1, ...value }))).toBeNull();
+      }
+    });
+
+    it.each([...free])('reads back an empty %s, which the record allows', (path) => {
+      const value = withField(sample, path, '');
+      expect(decode(encode(value) ?? '')).toEqual({ version: 1, ...value });
+    });
+
+    it.each([...required, ...free])('reads back the longest %s and refuses a longer one, written or read', (path) => {
+      const longest = withField(sample, path, 'x'.repeat(FIELD_MAX));
+      expect(decode(encode(longest) ?? '')).toEqual({ version: 1, ...longest });
+      const longer = withField(sample, path, 'x'.repeat(FIELD_MAX + 1));
+      expect(encode(longer)).toBeNull();
+      expect(decode(JSON.stringify({ version: 1, ...longer }))).toBeNull();
+    });
+  });
+
+  it('reads back the longest installation host name in a request and refuses any other kind of name', () => {
+    const longest = { ...SAMPLE_REQUEST, hostName: 'h'.repeat(128) };
+    expect(decodeAgyLaneJobRequest(encodeAgyLaneJobRequest(longest), notProxy)).toEqual({ version: 1, ...longest });
+    for (const hostName of ['', ' ', 'h'.repeat(129), '-host', 'a..b', 'user@host']) {
+      const request = { ...SAMPLE_REQUEST, hostName };
+      expect(encodeAgyLaneJobRequest(request)).toBeNull();
+      expect(decodeAgyLaneJobRequest(JSON.stringify({ version: 1, ...request }), notProxy)).toBeNull();
+    }
+  });
+
+  it('reads back every whole number a runner port may hold in the record', () => {
+    for (const remotePort of [4096, 70_000, Number.MAX_SAFE_INTEGER]) {
+      const value = withField(SAMPLE_RESULT, 'start.runner.remotePort', remotePort);
+      expect(decodeAgyLaneJobResult(encodeAgyLaneJobResult(value), notProxy)).toEqual({ version: 1, ...value });
+    }
+  });
+
+  it('writes nothing for a value whose text would read back as another value or not at all', () => {
+    // NaN becomes null in JSON: the text would decode, but to a different value.
+    expect(encodeAgyLaneJobResult(withField(SAMPLE_RESULT, 'start.usage.wallSeconds', Number.NaN))).toBeNull();
+    expect(encodeAgyLaneJobResult({ ...SAMPLE_RESULT, endedAtIso: 'later' })).toBeNull();
+    expect(encodeAgyLaneJobResult({ ...SAMPLE_RESULT, guardChecks: [{ ...SAMPLE_CHECK, exitCode: 256 }] })).toBeNull();
+    expect(encodeAgyLaneJobRequest(withField(SAMPLE_REQUEST, 'start.extra', 1))).toBeNull();
+    expect(encodeAgyLaneJobRequest(withField(SAMPLE_REQUEST, 'start.seatOverride.expiresAtIso', '2026-02-30T00:00:00Z'))).toBeNull();
+  });
+
+  it('writes an optional field that is present but undefined as absent', () => {
+    const { model: _model, ...start } = SAMPLE_REQUEST.start;
+    const value = { ...SAMPLE_REQUEST, start: { ...start, model: undefined } } as unknown as AgyLaneJobRequestInput;
+    const decoded = decodeAgyLaneJobRequest(encodeAgyLaneJobRequest(value), notProxy);
+    expect(decoded).toEqual({ version: 1, ...SAMPLE_REQUEST, start });
+    expect(Object.hasOwn(decoded?.start ?? {}, 'model')).toBe(false);
+  });
+
+  it('cuts a long reason before a character that would be split', () => {
+    const text = encodeAgyLaneJobResult({
+      ...SAMPLE_RESULT,
+      start: { outcome: 'blocked', reason: `${'r'.repeat(AGY_LANE_JOB_REASON_MAX - 1)}\u{1F600}` },
+    });
+    expect(decodeAgyLaneJobResult(text, notProxy)?.start).toEqual({
+      outcome: 'blocked',
+      reason: 'r'.repeat(AGY_LANE_JOB_REASON_MAX - 1),
+    });
   });
 
   it('cuts a long reason when a result is written', () => {
