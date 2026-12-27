@@ -5,9 +5,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { conductorPassTimingOf } from '../../../domain/conductor-pass-timing.js';
+import { CONDUCTOR_PASS_PHASES, conductorPassTimingOf, readConductorPassTiming } from '../../../domain/conductor-pass-timing.js';
 import { PassMetrics, PASS_METRICS_FILE_NAME } from '../PassMetrics.helper.js';
-import { PassPhaseRecorder, inCurrentPhase, inGatePollSource, instrumentPort, noteLockWait, noteRemoteCall, noteShadowMismatch, noteStateRead, noteStateWrite, noteVerbCall, noteVerbFallback, timeLockWait, timeStateWrite } from '../PassPhaseRecorder.adapter.js';
+import { PassPhaseRecorder, inCurrentPhase, inGatePollSource, instrumentPort, noteForgeCall, noteLockWait, noteRemoteCall, noteShadowMismatch, noteStateRead, noteStateWrite, noteVerbCall, noteVerbFallback, timeLockWait, timeStateWrite } from '../PassPhaseRecorder.adapter.js';
 
 function fakeClock(): { now: () => number; advance: (ms: number) => void } {
   let t = 0;
@@ -829,5 +829,179 @@ describe('verb transport counters', () => {
     }
     const collect = (counted as ReturnType<typeof recorder.timing>)?.phases.find((p) => p.phase === 'collect');
     expect(collect).toMatchObject({ verbCalls: 1, verbFallbacks: 0, shadowMismatches: 0 });
+  });
+});
+
+describe('the GitHub command count of a pass', () => {
+  /** The stored shape of a timing record, as the JSON reader sees it. */
+  type StoredTiming = { durationMs: number; phases: Array<Record<string, unknown>> };
+
+  const storedOf = (timing: unknown): StoredTiming => JSON.parse(JSON.stringify(timing)) as StoredTiming;
+
+  const storedPhase = (stored: StoredTiming, phase: string): Record<string, unknown> =>
+    stored.phases.find((p) => p.phase === phase) as Record<string, unknown>;
+
+  const readPhase = (timing: ReturnType<typeof readConductorPassTiming>, phase: string): Record<string, unknown> =>
+    (timing?.phases.find((p) => p.phase === phase) ?? {}) as unknown as Record<string, unknown>;
+
+  it('counts a GitHub command in the active phase and nothing outside a pass', async () => {
+    const clock = fakeClock();
+    const recorder = new PassPhaseRecorder(clock.now);
+    // Outside a pass: the call records nothing and never throws.
+    expect(() => noteForgeCall()).not.toThrow();
+    const { timing } = await recorder.measure(async () => {
+      noteForgeCall();
+      await recorder.inPhase('pr-ops', async () => {
+        noteForgeCall();
+        noteForgeCall();
+      });
+    });
+    const by = Object.fromEntries((timing?.phases ?? []).map((p) => [p.phase, p]));
+    expect(by['pr-ops']?.forgeCalls).toBe(2);
+    expect(by['decide']?.forgeCalls).toBe(1);
+    // A phase that started no GitHub command carries no count at all.
+    expect('forgeCalls' in (by['collect'] ?? {})).toBe(false);
+    // A command started after the pass counts nothing either.
+    expect(() => noteForgeCall()).not.toThrow();
+    const after = recorder.timing();
+    expect(after?.phases.find((p) => p.phase === 'pr-ops')?.forgeCalls).toBe(2);
+    expect(after?.phases.find((p) => p.phase === 'decide')?.forgeCalls).toBe(1);
+  });
+
+  it('leaves a timing without GitHub commands as it was', async () => {
+    const timing = conductorPassTimingOf(1000, { 'gate-poll': { ms: 400, remoteCalls: 2 } })!;
+    // Byte for byte the record of a pass without GitHub commands: no phase
+    // carries the new field.
+    expect(JSON.stringify(timing)).toBe(
+      '{"durationMs":1000,"phases":[' +
+        '{"phase":"decide","ms":600,"remoteCalls":0,"verbCalls":0,"verbFallbacks":0,"shadowMismatches":0},' +
+        '{"phase":"gate-poll","ms":400,"remoteCalls":2,"verbCalls":0,"verbFallbacks":0,"shadowMismatches":0},' +
+        '{"phase":"diff-check","ms":0,"remoteCalls":0,"verbCalls":0,"verbFallbacks":0,"shadowMismatches":0},' +
+        '{"phase":"pr-ops","ms":0,"remoteCalls":0,"verbCalls":0,"verbFallbacks":0,"shadowMismatches":0},' +
+        '{"phase":"collect","ms":0,"remoteCalls":0,"verbCalls":0,"verbFallbacks":0,"shadowMismatches":0},' +
+        '{"phase":"remote-probe","ms":0,"remoteCalls":0,"verbCalls":0,"verbFallbacks":0,"shadowMismatches":0}' +
+        ']}',
+    );
+    // The stored read of that record adds nothing to it either.
+    expect(JSON.stringify(readConductorPassTiming(JSON.parse(JSON.stringify(timing))))).toBe(JSON.stringify(timing));
+    // A live reading that carries the count as 0 leaves the field out too.
+    const withZero = conductorPassTimingOf(1000, { 'gate-poll': { ms: 400, remoteCalls: 2, forgeCalls: 0 } })!;
+    expect(JSON.stringify(withZero)).toBe(JSON.stringify(timing));
+    // A pass that did start a GitHub command differs from that record in the
+    // count alone, so the counter is neither a constant nor an identity.
+    const withCommand = conductorPassTimingOf(1000, { 'gate-poll': { ms: 400, remoteCalls: 2, forgeCalls: 1 } })!;
+    const gatePoll = withCommand.phases.find((p) => p.phase === 'gate-poll');
+    expect(gatePoll?.forgeCalls).toBe(1);
+    expect({ ...gatePoll, forgeCalls: undefined }).toEqual(timing.phases.find((p) => p.phase === 'gate-poll'));
+    // A recorded pass that started no GitHub command carries the count nowhere.
+    const recorder = new PassPhaseRecorder(fakeClock().now);
+    const { timing: recorded } = await recorder.measure(async () => {
+      await recorder.inPhase('pr-ops', async () => {
+        noteRemoteCall();
+      });
+    });
+    expect(JSON.stringify(recorded)).not.toContain('forgeCalls');
+  });
+
+  it('round-trips the GitHub command count and drops an unreadable one alone', () => {
+    const timing = conductorPassTimingOf(2000, { 'gate-poll': { ms: 500, remoteCalls: 2, forgeCalls: 3 } })!;
+    const read = readConductorPassTiming(JSON.parse(JSON.stringify(timing)));
+    expect(read).toEqual(timing);
+    expect(read?.phases.find((p) => p.phase === 'gate-poll')?.forgeCalls).toBe(3);
+    // A phase that started no GitHub command keeps the field absent.
+    expect('forgeCalls' in readPhase(read, 'decide')).toBe(false);
+    // An unreadable count costs only itself: the timing and the record stay.
+    const stored = storedOf(timing);
+    storedPhase(stored, 'gate-poll').forgeCalls = null;
+    const afterNull = readConductorPassTiming(stored);
+    expect(afterNull).not.toBeNull();
+    expect('forgeCalls' in readPhase(afterNull, 'gate-poll')).toBe(false);
+    expect(afterNull?.phases.find((p) => p.phase === 'gate-poll')).toMatchObject({ ms: 500, remoteCalls: 2 });
+    expect(afterNull?.durationMs).toBe(2000);
+  });
+
+  it('renders the GitHub command counter for every phase', () => {
+    const metrics = new PassMetrics();
+    metrics.observe(conductorPassTimingOf(1000, { 'gate-poll': { ms: 100, remoteCalls: 1, forgeCalls: 4 } })!);
+    metrics.observe(conductorPassTimingOf(1000, { 'gate-poll': { ms: 100, remoteCalls: 1, forgeCalls: 3 } })!);
+    metrics.observe(conductorPassTimingOf(1000, { 'pr-ops': { ms: 100, remoteCalls: 1, forgeCalls: 2 } })!);
+    const text = metrics.render();
+    for (const phase of CONDUCTOR_PASS_PHASES) {
+      expect(text).toContain(`forge_calls_total{phase="${phase}"} `);
+    }
+    // The counter sums the passes, as a counter from process start does.
+    expect(text).toContain('forge_calls_total{phase="gate-poll"} 7');
+    expect(text).toContain('forge_calls_total{phase="pr-ops"} 2');
+    // A phase that started no GitHub command reads 0, never a missing line.
+    expect(text).toContain('forge_calls_total{phase="collect"} 0');
+  });
+
+  it('keeps the timing when a count is over the cap and drops the count alone', () => {
+    // Typed result: the timing, never a named error.
+    const stored = storedOf(conductorPassTimingOf(2000, { 'gate-poll': { ms: 500, remoteCalls: 2 } })!);
+    storedPhase(stored, 'gate-poll').forgeCalls = 1_000_000_001;
+    const overCap = readConductorPassTiming(stored);
+    expect(overCap).not.toBeNull();
+    expect('forgeCalls' in readPhase(overCap, 'gate-poll')).toBe(false);
+    expect(overCap?.phases.find((p) => p.phase === 'gate-poll')).toMatchObject({ ms: 500, remoteCalls: 2 });
+    // The cap itself is a count and is kept.
+    storedPhase(stored, 'gate-poll').forgeCalls = 1_000_000_000;
+    expect(readConductorPassTiming(stored)?.phases.find((p) => p.phase === 'gate-poll')?.forgeCalls).toBe(1_000_000_000);
+  });
+
+  const unreadableCounts: [string, unknown][] = [
+    ['a null count', null],
+    ['a negative count', -1],
+    ['a fractional count', 1.5],
+    ['a string count', '3'],
+    ['a boolean count', true],
+    ['an array count', [1, 2]],
+    ['an array-like count', { length: 1, 0: 1 }],
+  ];
+
+  it.each(unreadableCounts)('drops %s and keeps the timing', (_name, badForgeCalls) => {
+    // Typed result: the timing, never a named error.
+    const stored = storedOf(conductorPassTimingOf(2000, { 'gate-poll': { ms: 500, remoteCalls: 2, forgeCalls: 3 } })!);
+    storedPhase(stored, 'gate-poll').forgeCalls = badForgeCalls;
+    const read = readConductorPassTiming(stored);
+    expect(read).not.toBeNull();
+    expect('forgeCalls' in readPhase(read, 'gate-poll')).toBe(false);
+    expect(read?.phases.find((p) => p.phase === 'gate-poll')).toMatchObject({ ms: 500, remoteCalls: 2 });
+    expect(read?.durationMs).toBe(2000);
+  });
+
+  it('ignores an unknown key of a phase', () => {
+    // Typed result: the timing without the unknown key, never a named error.
+    const timing = conductorPassTimingOf(2000, { 'gate-poll': { ms: 500, remoteCalls: 2 } })!;
+    const stored = storedOf(timing);
+    storedPhase(stored, 'gate-poll').unknownKey = 'ignored';
+    const read = readConductorPassTiming(stored);
+    expect(read).toEqual(timing);
+    expect('unknownKey' in readPhase(read, 'gate-poll')).toBe(false);
+  });
+
+  it('never uses the reserved keys and reads the same timing', () => {
+    // Typed result: the same timing, never a named error.
+    const timing = conductorPassTimingOf(2000, { 'gate-poll': { ms: 500, remoteCalls: 2 } })!;
+    const stored = storedOf(timing);
+    const phase = storedPhase(stored, 'gate-poll');
+    // `__proto__` is defined, never assigned: an assignment would change the
+    // prototype instead of adding a key.
+    Object.defineProperty(phase, '__proto__', {
+      value: { polluted: true },
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    phase['constructor'] = { polluted: true };
+    phase['prototype'] = { polluted: true };
+    const read = readConductorPassTiming(stored);
+    expect(read).toEqual(timing);
+    const readGatePoll = readPhase(read, 'gate-poll');
+    expect(Object.hasOwn(readGatePoll, '__proto__')).toBe(false);
+    expect(Object.hasOwn(readGatePoll, 'constructor')).toBe(false);
+    expect(Object.hasOwn(readGatePoll, 'prototype')).toBe(false);
+    expect(Object.getPrototypeOf(readGatePoll)).toBe(Object.prototype);
+    expect((Object.prototype as unknown as Record<string, unknown>).polluted).toBeUndefined();
   });
 });
