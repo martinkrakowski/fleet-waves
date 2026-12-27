@@ -1,5 +1,5 @@
 /**
- * Tests for PB1: peer message record, validators, depth cap, routing, and
+ * Tests for PB1: peer message record, validators, depth cap, and
  * idempotency digest.
  *
  * Like `secret-patterns.test.ts`, every secret-shaped summary here is
@@ -21,8 +21,6 @@ import {
   decidePeerIdempotency,
   parsePeerMessageRecord,
   peerMessageContentDigest,
-  raisePeerReplyDepth,
-  routePeerMessage,
   type PeerMessagePostResult,
   type PeerMessageRecordResult,
 } from './peer-message-records.js';
@@ -137,28 +135,6 @@ describe('peer-message-records', () => {
       isProxy,
     );
     expect(consultReplyAtZero).toEqual({ ok: false, code: 'peer-depth-exceeded' });
-  });
-
-  it('raisePeerReplyDepth stops after 2', () => {
-    const first = acceptedMessage(acceptPeerMessagePost(orchestratorNotePost(), isProxy));
-    expect(first.depth).toBe(0);
-    const step1 = raisePeerReplyDepth(first);
-    expect(step1.ok).toBe(true);
-    if (step1.ok !== true) throw new Error('expected acceptance');
-    expect(step1.message.depth).toBe(1);
-    const step2 = raisePeerReplyDepth(step1.message);
-    expect(step2.ok).toBe(true);
-    if (step2.ok !== true) throw new Error('expected acceptance');
-    expect(step2.message.depth).toBe(2);
-    expect(first.depth).toBe(0);
-    const step3 = raisePeerReplyDepth(step2.message);
-    expect(step3).toEqual({ ok: false, code: 'peer-depth-exceeded' });
-    const ownerRaised = raisePeerReplyDepth(acceptedMessage(acceptPeerMessagePost(ownerNotePost(), isProxy)));
-    expect(ownerRaised).toEqual({ ok: false, code: 'peer-depth-exceeded' });
-    const systemRaised = raisePeerReplyDepth(
-      acceptedMessage(acceptPeerMessagePost(systemTriggerPost('gate-failed'), isProxy)),
-    );
-    expect(systemRaised).toEqual({ ok: false, code: 'peer-depth-exceeded' });
   });
 
   it('system-trigger is accepted only from a system sender with an empty summary and a closed trigger', () => {
@@ -373,49 +349,6 @@ describe('peer-message-records', () => {
     expect(refusedCode(parsePeerMessageRecord({ ...ownerNotePost(), seq: 1, summary: secret }, isProxy))).toBe(
       'secret-shape',
     );
-  });
-
-  it('routing is by role or one session id and an unknown audience is refused', () => {
-    const audience = { orchestratorId: 'm1', role: 'primary' };
-    const toAll = acceptedMessage(
-      acceptPeerMessagePost(orchestratorNotePost({ target: { kind: 'role', role: 'all' } }), isProxy),
-    );
-    const observer = { orchestratorId: 'm2', role: 'observer' };
-    const shadow = { orchestratorId: 'm3', role: 'shadow' };
-    expect(routePeerMessage(toAll, audience, isProxy)).toEqual({ ok: true, reaches: true });
-    expect(routePeerMessage(toAll, shadow, isProxy)).toEqual({ ok: true, reaches: true });
-    expect(routePeerMessage(toAll, observer, isProxy)).toEqual({ ok: true, reaches: true });
-    const toPrimary = acceptedMessage(acceptPeerMessagePost(orchestratorNotePost(), isProxy));
-    expect(routePeerMessage(toPrimary, audience, isProxy)).toEqual({ ok: true, reaches: true });
-    expect(routePeerMessage(toPrimary, shadow, isProxy)).toEqual({ ok: true, reaches: false });
-    expect(routePeerMessage(toPrimary, observer, isProxy)).toEqual({ ok: true, reaches: false });
-    const toSession = acceptedMessage(
-      acceptPeerMessagePost(
-        orchestratorNotePost({ target: { kind: 'session', orchestratorId: 'peer9' } }),
-        isProxy,
-      ),
-    );
-    expect(routePeerMessage(toSession, { orchestratorId: 'peer9', role: 'shadow' }, isProxy)).toEqual({
-      ok: true,
-      reaches: true,
-    });
-    expect(routePeerMessage(toSession, audience, isProxy)).toEqual({ ok: true, reaches: false });
-    expect(refusedCode(routePeerMessage(toPrimary, null, isProxy))).toBe('invalid-target');
-    expect(refusedCode(routePeerMessage(toPrimary, { role: 'primary' }, isProxy))).toBe('invalid-target');
-    expect(
-      refusedCode(routePeerMessage(toPrimary, { orchestratorId: 'm1', role: 'nobody' }, isProxy)),
-    ).toBe('invalid-target');
-    let audienceReads = 0;
-    const throwingAudience: Record<string, unknown> = { orchestratorId: 'm1' };
-    Object.defineProperty(throwingAudience, 'role', {
-      enumerable: true,
-      get() {
-        audienceReads += 1;
-        throw new Error('audience getter');
-      },
-    });
-    expect(refusedCode(routePeerMessage(toPrimary, throwingAudience, isProxy))).toBe('invalid-target');
-    expect(audienceReads).toBe(0);
   });
 
   it('null undefined and wrong primitives are refused', () => {
@@ -639,10 +572,6 @@ describe('peer-message-records', () => {
     for (const foreign of [handBuilt, null, new Proxy({}, {})]) {
       expect(refusedCode(peerMessageContentDigest(foreign))).toBe('invalid-record');
       expect(refusedCode(decidePeerIdempotency(foreign, foreign))).toBe('invalid-record');
-      expect(
-        refusedCode(routePeerMessage(foreign, { orchestratorId: 'm1', role: 'primary' }, isProxy)),
-      ).toBe('invalid-record');
-      expect(refusedCode(raisePeerReplyDepth(foreign))).toBe('invalid-record');
     }
   });
 });
