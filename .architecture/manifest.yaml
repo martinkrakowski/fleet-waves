@@ -97,8 +97,9 @@ monorepo:
             rules: {
               'no-restricted-syntax': [
                 'error',
-                { selector: "CallExpression:matches([callee.name=/^mk(dir|dtemp)(Sync)?$/], [callee.property.name=/^mk(dir|dtemp)(Sync)?$/]) :matches(Literal[value=/^\\u002Ftmp/], TemplateElement[value.raw=/^\\u002Ftmp/])", message: 'Create test folders with mkdtemp(join(tmpdir(), ...)); a fixed folder under /tmp is missing on other machines.' },
-                { selector: "VariableDeclarator > Literal[value='/tmp/opencode']", message: 'Use tmpdir() from node:os as the root of test folders; this folder is missing on other machines.' },
+                { selector: "Program:has(ImportDeclaration[source.value=/^(node:)?fs/] ImportSpecifier[local.name=/^mk(dir|dtemp)(Sync)?$/]) CallExpression[callee.name=/^mk(dir|dtemp)(Sync)?$/] :matches(Literal[value=/^\\u002Ftmp/], TemplateElement[value.raw=/^\\u002Ftmp/])", message: 'Create test folders with mkdtemp(join(tmpdir(), ...)); a fixed folder under /tmp is missing on other machines. This reads names only: disable it for one line where nothing is created.' },
+                { selector: "CallExpression[callee.property.name=/^mk(dir|dtemp)(Sync)?$/]:matches([callee.object.name=/^(fs|fsp|fsPromises|promises)$/], [callee.object.property.name='promises']) :matches(Literal[value=/^\\u002Ftmp/], TemplateElement[value.raw=/^\\u002Ftmp/])", message: 'Create test folders with mkdtemp(join(tmpdir(), ...)); a fixed folder under /tmp is missing on other machines. This reads names only: disable it for one line where nothing is created.' },
+                { selector: "VariableDeclarator[id.name=/^(tmp|temp)/i] > Literal[value=/^\\u002Ftmp/]", message: 'Use tmpdir() from node:os as the root of test folders; a fixed folder under /tmp is missing on other machines. This reads names only: disable it for one line where nothing is created.' },
               ],
             },
           },
