@@ -17,6 +17,7 @@ import { types } from 'node:util';
 import {
   containsSecretShape,
   foldWildcardCase,
+  sameRepository,
   wildcardMatcher,
   wildcardWorkWithinLimit,
 } from '@fleet/shared';
@@ -1926,6 +1927,31 @@ export function parseMergeRepositoryKey(
     }
   }
   return { owner, repo };
+}
+
+/**
+ * The entry of `policy.merge.repos` that names the repository the `target`
+ * text (`owner/repo`) names. The entry whose `owner/repo` equals the target
+ * exactly wins; otherwise the first entry of the list that `sameRepository`
+ * matches counts, treating the one declared pair of repository names as one.
+ * A target the key parser does not accept names no repository.
+ */
+export function findMergeRepository<T extends { readonly owner: string; readonly repo: string }>(
+  repositories: readonly T[],
+  target: string,
+): T | undefined {
+  const parts = parseMergeRepositoryKey(target);
+  if (parts === undefined) {
+    return undefined;
+  }
+  for (const repository of repositories) {
+    if (repository.owner === parts.owner && repository.repo === parts.repo) {
+      return repository;
+    }
+  }
+  return repositories.find(
+    (repository) => sameRepository(`${repository.owner}/${repository.repo}`, `${parts.owner}/${parts.repo}`),
+  );
 }
 
 type MergeReadFailure = { readonly ok: false; readonly reason: string };
