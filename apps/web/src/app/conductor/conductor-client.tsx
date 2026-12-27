@@ -227,10 +227,13 @@ export function ConductorClient({ data }: { data: ConductorData }) {
         description="Live picture of the conductor's runs: who holds a host slot, which package keys they own and how full admission is. Halting the conductor and stopping a run are offered here and each requires an explicit confirmation before it writes anything."
         actions={actions(data, liveCount)}
       />
-      <p className={styles.meta} aria-live="polite">
-        {schedule === null
-          ? ""
-          : `read ${data.observedAtIso} · ${capNote(schedule)}`}
+      <p className={styles.meta}>
+        {schedule === null ? null : (
+          <>
+            {`read ${data.observedAtIso} · `}
+            <span aria-live="polite">{capNote(schedule)}</span>
+          </>
+        )}
       </p>
       {body}
       {data.view === "listed"
