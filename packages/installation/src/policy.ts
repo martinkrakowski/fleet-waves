@@ -1763,6 +1763,7 @@ export const BOARD_BOUNDS: Readonly<
   declarationTtlMinutes: Object.freeze({ min: 1, max: 10080 }),
   doneWindowDays: Object.freeze({ min: 1, max: 3650 }),
   forgeSyncMinutes: Object.freeze({ min: 1, max: 1440 }),
+  stallMultiplier: Object.freeze({ min: 2, max: 20 }),
 });
 
 /** The board policy for an installation without `policy.board` (WB6p):
@@ -1772,6 +1773,7 @@ export const DEFAULT_BOARD_POLICY: ResolvedBoardPolicy = Object.freeze({
   declarationTtlMinutes: 90,
   doneWindowDays: 14,
   forgeSyncMinutes: 10,
+  stallMultiplier: 3,
 });
 
 export interface ResolvedBoardPolicy {
@@ -1779,6 +1781,7 @@ export interface ResolvedBoardPolicy {
   readonly declarationTtlMinutes: number;
   readonly doneWindowDays: number;
   readonly forgeSyncMinutes: number;
+  readonly stallMultiplier: number;
 }
 
 function freshDefaultBoardPolicy(): ResolvedBoardPolicy {
@@ -1815,6 +1818,7 @@ export function resolveBoardPolicy(policy: PolicySection | undefined): ResolvedB
     declarationTtlMinutes: values.declarationTtlMinutes ?? DEFAULT_BOARD_POLICY.declarationTtlMinutes,
     doneWindowDays: values.doneWindowDays ?? DEFAULT_BOARD_POLICY.doneWindowDays,
     forgeSyncMinutes: values.forgeSyncMinutes ?? DEFAULT_BOARD_POLICY.forgeSyncMinutes,
+    stallMultiplier: values.stallMultiplier ?? DEFAULT_BOARD_POLICY.stallMultiplier,
   });
 }
 
