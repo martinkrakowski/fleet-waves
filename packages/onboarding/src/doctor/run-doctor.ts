@@ -117,9 +117,9 @@ function charRange(from: number, to: number): string {
   return `${String.fromCharCode(from)}-${String.fromCharCode(to)}`;
 }
 
-/** Remaining control and invisible formatting characters. */
+/** Remaining control and invisible formatting characters; tab to carriage return is white space and is folded instead. */
 const CONTROL_CHARACTERS = new RegExp(
-  `[${charRange(0x00, 0x1f)}${charRange(0x7f, 0x9f)}` +
+  `[${charRange(0x00, 0x08)}${charRange(0x0e, 0x1f)}${charRange(0x7f, 0x9f)}` +
     `${charRange(0x00ad, 0x00ad)}${charRange(0x061c, 0x061c)}` +
     `${charRange(0x200b, 0x200f)}${charRange(0x2028, 0x202e)}` +
     `${charRange(0x2060, 0x2064)}${charRange(0x2066, 0x2069)}` +
@@ -175,12 +175,13 @@ const MODEL_ID_NUMBER = /^[0-9]+$/;
  * True for a model-id-like word: at least three dash-separated parts, each
  * 1 to 12 lowercase alphanumeric characters with at most one letter/digit
  * change. It must also contain a standalone word, a standalone number and a
- * letter from g to z. Lowercase UUIDs, hex runs and groups of mixed random
- * blocks stay redacted.
+ * letter from g to z, and its parts must not all have one length, as the
+ * groups of a generated key do. Lowercase UUIDs, hex runs and groups of mixed
+ * random blocks stay redacted. When in doubt a word is hidden.
  */
 function isModelIdLike(word: string): boolean {
   const parts = word.split('-');
-  if (parts.length < 3) {
+  if (parts.length < 3 || parts.every((part) => part.length === parts[0]?.length)) {
     return false;
   }
   let hasLateLetter = false;
@@ -220,19 +221,84 @@ export function redactSecretShapes(text: string): string {
   );
 }
 
+/** A lone carriage return, form feed or vertical tab, after folding: it may part two words or split one shape. */
+const LONE_BREAK = '\r';
+
+/** One stretch of a text, end excluded. */
+type Span = readonly [start: number, end: number];
+
+/** Where any rule finds a secret shape in `text`. */
+function secretSpans(text: string): Span[] {
+  const spans: Span[] = [];
+  const patterns = [...SHARED_REDACTION_RULES, ...VENDOR_SECRET_SHAPES.map(([pattern]) => pattern), GENERIC_SECRET_SHAPE];
+  for (const pattern of patterns) {
+    for (const match of text.matchAll(pattern)) {
+      if (pattern !== GENERIC_SECRET_SHAPE || !isModelIdLike(match[0])) {
+        spans.push([match.index, match.index + match[0].length]);
+      }
+    }
+  }
+  return spans;
+}
+
+/** Replace each run of overlapping spans of `text` with one `[redacted]`. */
+function redactSpans(text: string, spans: readonly Span[]): string {
+  const pieces: string[] = [];
+  let shownTo = 0;
+  let hiddenTo = 0;
+  for (const [start, end] of [...spans].sort((a, b) => a[0] - b[0])) {
+    if (start >= hiddenTo) {
+      pieces.push(text.slice(shownTo, start), REDACTED);
+    }
+    hiddenTo = Math.max(hiddenTo, end);
+    shownTo = hiddenTo;
+  }
+  pieces.push(text.slice(shownTo));
+  return pieces.join('');
+}
+
+/**
+ * Turn each lone break into a space, unless it stands inside a secret shape. The text is read twice, with the breaks
+ * as spaces and without them, and what either reading finds is hidden.
+ */
+function resolveLoneBreaks(text: string): string {
+  if (!text.includes(LONE_BREAK)) {
+    return text;
+  }
+  const joined = text.replaceAll(LONE_BREAK, '');
+  if (PRIVATE_KEY_RULE?.regex.test(joined)) {
+    return REDACTED;
+  }
+  const positions: number[] = [];
+  for (let index = 0; index < text.length; index += 1) {
+    if (text[index] !== LONE_BREAK) {
+      positions.push(index);
+    }
+  }
+  const spaced = text.replaceAll(LONE_BREAK, ' ');
+  if (PRIVATE_KEY_RULE?.regex.test(spaced)) {
+    return REDACTED;
+  }
+  const joinedSpans = secretSpans(joined).map(([start, end]): Span => [
+    positions[start] ?? 0,
+    (positions[end - 1] ?? text.length - 1) + 1,
+  ]);
+  return redactSpans(spaced, [...secretSpans(spaced), ...joinedSpans]);
+}
+
 /**
  * Bound a probe-produced detail before it reaches a doctor line: strip terminal
  * sequences and invisible characters, fold to one line, replace every
- * secret-shaped string by `[redacted]`, and keep at most 200 characters.
+ * secret-shaped string by `[redacted]`, and keep at most 200 characters. Every
+ * pass takes time in line with the length, so the text is not cut before the end.
  */
 export function boundDoctorDetail(detail: string): string {
-  let bounded = detail
+  const folded = detail
     .replace(TERMINAL_SEQUENCES, '')
-    .replace(/\s*\r?\n\s*/g, ' ')
-    .replace(/[\t ]+/g, ' ')
-    .trim()
-    .replace(CONTROL_CHARACTERS, '');
-  bounded = redactSecretShapes(bounded);
+    .replace(CONTROL_CHARACTERS, '')
+    .replace(/\s+/g, (gap) => (/^[\r\f\v]+$/.test(gap) ? LONE_BREAK : ' '))
+    .trim();
+  const bounded = redactSecretShapes(resolveLoneBreaks(folded));
   return bounded.length > MAX_DETAIL_CHARS
     ? bounded.slice(0, MAX_DETAIL_CHARS)
     : bounded;

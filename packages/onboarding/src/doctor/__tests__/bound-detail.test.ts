@@ -14,6 +14,7 @@ import type { DoctorProbes, SeatProbeResult } from '../probes.js';
 import type { DoctorLine } from '../types.js';
 import { boundDoctorDetail, doctorExitCode, runDoctor } from '../run-doctor.js';
 import { redactSecretShapes } from '../run-doctor.js';
+import { LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 
 const ABSENT_MODEL = {
   schemaVersion: 2 as const,
@@ -205,6 +206,78 @@ describe('boundDoctorDetail', () => {
     expect(boundDoctorDetail(`hex ${hex} end`)).toBe('hex [redacted] end');
     expect(boundDoctorDetail(`token ${mixedToken} end`)).toBe('token [redacted] end');
     expect(boundDoctorDetail(`token ${dashGroupedToken} end`)).toBe('token [redacted] end');
+  });
+
+  it('keeps the model ids of standing length that the seats use, and hides words in even groups', () => {
+    const kept = [
+      'claude-3-5-sonnet-20241022',
+      'claude-sonnet-4-5-20250929-v1',
+      'claude-haiku-4-5-20251001',
+      'meta-llama-3-1-70b-instruct',
+    ];
+    for (const id of kept) {
+      expect(id.length).toBeGreaterThanOrEqual(24);
+      expect(boundDoctorDetail(`model ${id} ok`)).toBe(`model ${id} ok`);
+    }
+    expect(boundDoctorDetail('model gpt-4o-mini ok')).toBe('model gpt-4o-mini ok');
+    const evenGroups = [
+      ['wxyz', '1234', 'ab12', 'qrst', '9876'],
+      ['kmnpq', '40718', 'rstuv', 'ab123', 'wxyzk'],
+      ['qwertyui', '90817263', 'zxcvbnmk'],
+    ];
+    for (const groups of evenGroups) {
+      expect(boundDoctorDetail(`id ${groups.join('-')} end`)).toBe('id [redacted] end');
+    }
+  });
+
+  it('leaves no space at either end when control characters surround the text', () => {
+    for (const edge of ['\u0000', '\u200b', '\u001b', '\r', '\f', '\u001b[0m']) {
+      expect(boundDoctorDetail(`${edge} ready ${edge}`)).toBe('ready');
+      expect(boundDoctorDetail(`one ${edge} two`)).toBe('one two');
+    }
+  });
+
+  it.each(['\r', '\f', '\v', '\r\r', '\v\f'])('keeps two words apart at a lone break %j', (gap) => {
+    expect(boundDoctorDetail(`disk full${gap}retry later`)).toBe('disk full retry later');
+    expect(boundDoctorDetail(`Bearer${gap}abc.def`)).toBe('[redacted]');
+  });
+
+  it.each(['\r', '\f', '\v', '\r\r', '\v\f'])('rejoins and redacts a shape split by a lone break %j', (gap) => {
+    const vendor = ['gh', 'p_', 'c'.repeat(12), gap, 'c'.repeat(12)].join('');
+    expect(boundDoctorDetail(`key ${vendor} done${gap}next step`)).toBe('key [redacted] done next step');
+    const generic = ['Ab3'.repeat(4), gap, 'Cd4'.repeat(3), gap, 'Ef5'.repeat(3)].join('');
+    expect(boundDoctorDetail(`key ${generic} done`)).toBe('key [redacted] done');
+    const bearer = ['Bearer', gap, 'q'.repeat(22), '.', 'rest'].join('');
+    expect(boundDoctorDetail(`${bearer} done`)).toBe('[redacted] done');
+    const header = ['a ', 'BEGIN ', 'RSA PRI', gap, 'VATE KEY', ' b'].join('');
+    expect(boundDoctorDetail(header)).toBe('[redacted]');
+  });
+
+  it('hides the whole text around a key header, under the name the shared list gives that rule', () => {
+    const named = LANE_DIFF_SECRET_PATTERNS.filter((entry) => entry.name === 'private-key-block');
+    expect(named).toHaveLength(1);
+    const header = ['BEGIN ', 'EC ', 'PRIVATE KEY'].join('');
+    expect(named[0]?.regex.test(header)).toBe(true);
+    expect(boundDoctorDetail(`before ${header} after`)).toBe('[redacted]');
+  });
+
+  it('bounds each of six repetitive details of 256 KiB, all within five seconds', () => {
+    const size = 256 * 1024;
+    const fill = (unit: string): string => unit.repeat(Math.ceil(size / unit.length));
+    const started = performance.now();
+    expect(boundDoctorDetail(`a${fill(' ')}b`)).toBe('a b');
+    expect(boundDoctorDetail(`a${fill('\t \r')}b`)).toBe('a b');
+    expect(boundDoctorDetail(`a${fill('-')}`)).toMatch(/^a-{199}$/);
+    expect(boundDoctorDetail(fill('a-'))).toBe('[redacted]-');
+    expect(boundDoctorDetail(fill('x\r'))).toBe('[redacted]');
+    expect(boundDoctorDetail(fill('w.\r')).startsWith('w. w. w.')).toBe(true);
+    expect(performance.now() - started).toBeLessThan(5_000);
+  }, 60_000);
+
+  it('hides a token that crosses the last kept character', () => {
+    const token = ['gh', 'p_', 'd'.repeat(30)].join('');
+    const words = 'word '.repeat(39);
+    expect(boundDoctorDetail(`${words}${token}`)).toBe(`${words}[reda`);
   });
 });
 
