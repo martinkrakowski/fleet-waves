@@ -1,0 +1,62 @@
+/**
+ * Seat health store: the seat keys a provider keeps refusing, and when a key was
+ * last cleared. A store that cannot be read is never an empty one, and no method
+ * throws.
+ */
+
+import type { ProviderRefusalCode } from '../../../domain/park-causes.js';
+
+export const SEAT_HEALTH_MAX_MARKS = 128;
+export const SEAT_HEALTH_MAX_CLEARED = 64;
+
+/** One unhealthy seat key; a key has at most one mark. */
+export interface SeatHealthMark {
+  readonly key: string;
+  readonly markedAtIso: string;
+  readonly code: ProviderRefusalCode;
+  readonly lastProbeAtIso: string | null;
+}
+
+/** When a key was last cleared: refusals up to then no longer count. */
+export interface SeatHealthClearedKey {
+  readonly key: string;
+  readonly clearedAtIso: string;
+}
+
+export interface SeatHealthState {
+  readonly version: 1;
+  /** Raised by one on every save; 0 while nothing was ever saved. */
+  readonly revision: number;
+  readonly marks: readonly SeatHealthMark[];
+  readonly cleared: readonly SeatHealthClearedKey[];
+}
+
+export type SeatHealthLoadResult =
+  | { readonly outcome: 'ok'; readonly state: SeatHealthState }
+  | { readonly outcome: 'unreadable' }
+  | { readonly outcome: 'unknown-version' };
+
+/**
+ * `stale`: another writer saved first, so load again. `invalid`: the given lists
+ * cannot be stored. `unreadable`: the stored file cannot be read or has another
+ * version, and was left as it is. `write-failed`: the lock or the write failed;
+ * the new state may still show when only the directory sync failed, so load
+ * again before deciding.
+ */
+export type SeatHealthSaveResult =
+  | { readonly outcome: 'saved' }
+  | { readonly outcome: 'refused'; readonly reason: 'stale' | 'invalid' | 'unreadable' | 'write-failed' };
+
+export interface SeatHealthStorePort {
+  /** A missing file is `ok` with revision 0 and empty lists. */
+  load(): Promise<SeatHealthLoadResult>;
+  /**
+   * Replaces both lists when the stored revision is `expectedRevision`; the store
+   * sets the version and the new revision itself. Of `cleared` it keeps the newest
+   * entry of each key, and drops the oldest keys above the limit.
+   */
+  save(
+    expectedRevision: number,
+    next: Pick<SeatHealthState, 'marks' | 'cleared'>,
+  ): Promise<SeatHealthSaveResult>;
+}
