@@ -15,6 +15,7 @@ import type {
   AttemptRunnerRecord,
   RunnerKind,
 } from '../../domain/execution-records.js';
+import { readAgyRunUsage } from '../../domain/execution-record-readers.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { classifyRunnerRefusal } from '../../domain/seat-selection.js';
 import { STOP_REASONS, type StopReasonValue } from '../../domain/value-objects/StopReason.vo.js';
@@ -35,6 +36,7 @@ import type {
   WorktreeRunState,
 } from '../ports/out/ExecutionRunnerPort.out-port.js';
 import type { RunnerForAttemptPort } from '../ports/out/RunnerForAttemptPort.out-port.js';
+import { withStartUsage } from './DispatchAttemptUseCase.use-case.js';
 import {
   recordAttemptUsageBestEffort,
   type AttemptUsageRecordingDeps,
@@ -230,10 +232,13 @@ function lateStartRunner(value: unknown): AttemptRunnerRecord | null {
 
 /**
  * The reader's answer as a typed start result, or `null` when the answer is
- * not one: a missing or wrong-typed field, a start without a session id, or a
- * runner block that is not a runner record. The reader decodes and bounds the
- * answer at its own boundary, so it is plain data here. Further fields are
- * ignored, and a refusal is always a typed `null`, never a named error.
+ * not one: a missing or wrong-typed field, a start without a session id, a
+ * runner block that is not a runner record, or a stop reason that is not one.
+ * Malformed usage alone never costs the start: it is read as a stored attempt's
+ * is, so a bad number is `null` and a block that is no record is absent. The
+ * reader decodes and bounds the answer at its own boundary, so it is plain data
+ * here. Further fields are ignored, and a refusal is always a typed `null`,
+ * never a named error.
  */
 function lateStartAnswer(value: unknown): StartRunnerSessionResult | null {
   if (typeof value !== 'object' || value === null) {
@@ -245,32 +250,34 @@ function lateStartAnswer(value: unknown): StartRunnerSessionResult | null {
     readonly reason?: unknown;
     readonly reasonClass?: unknown;
     readonly runner?: unknown;
+    readonly usage?: unknown;
   };
   if (answer.outcome === 'started') {
     const sessionId = answer.sessionId;
     if (typeof sessionId !== 'string' || sessionId.length === 0) {
       return null;
     }
+    const usage = readAgyRunUsage(answer.usage);
+    const started = { outcome: 'started' as const, sessionId, ...(usage === undefined ? {} : { usage }) };
     if (answer.runner === undefined) {
-      return { outcome: 'started', sessionId };
+      return started;
     }
     const runner = lateStartRunner(answer.runner);
     if (runner === null) {
       return null;
     }
-    return { outcome: 'started', sessionId, runner };
+    return { ...started, runner };
   }
   if (answer.outcome === 'refused') {
     if (typeof answer.reason !== 'string') {
       return null;
     }
     const reasonClass = answer.reasonClass;
-    const declared = typeof reasonClass === 'string' && (STOP_REASONS as readonly string[]).includes(reasonClass);
-    return {
-      outcome: 'refused',
-      reason: answer.reason,
-      ...(declared ? { reasonClass: reasonClass as StopReasonValue } : {}),
-    };
+    if (reasonClass === undefined) {
+      return { outcome: 'refused', reason: answer.reason };
+    }
+    const declared = STOP_REASONS.find((stopReason) => stopReason === reasonClass);
+    return declared === undefined ? null : { outcome: 'refused', reason: answer.reason, reasonClass: declared };
   }
   const outcome = answer.outcome;
   if (outcome === 'unknown' || outcome === 'runner-unavailable' || outcome === 'blocked') {
@@ -899,14 +906,17 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       return { kind: 'answered', result: { outcome: 'unknown', attempt, reason } };
     }
     const deps = this.deps!;
-    const running: AttemptRecord = {
-      ...attempt,
-      revision: nextAttemptRevision(attempt),
-      state: 'running',
-      sessionId: late.sessionId,
-      runner: settledRunner(late.runner, attempt.runner),
-      updatedAtIso: nowIso,
-    };
+    const running = withStartUsage(
+      {
+        ...attempt,
+        revision: nextAttemptRevision(attempt),
+        state: 'running',
+        sessionId: late.sessionId,
+        runner: settledRunner(late.runner, attempt.runner),
+        updatedAtIso: nowIso,
+      },
+      late.usage,
+    );
     await deps.attemptRepo.saveAttempt(running);
     await appendJournalEntry(deps.journal, {
       attemptId: attempt.id,
@@ -956,7 +966,8 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       recordedAtIso: nowIso,
       status: 'completed',
       sessionId: null,
-      detail: reason,
+      detail: `${reason}: ${late.reason}`,
+      stopReason,
     });
     return { outcome: 'cancelled', attempt: cancelled, reason };
   }

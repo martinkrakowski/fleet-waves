@@ -40,6 +40,9 @@ const NOW = '2026-12-27T09:00:00.000Z';
 const ATTEMPT_ID = 'attempt-late';
 const WORK_ORDER_ID = 'wo-late';
 const BASE_COMMIT = 'c'.repeat(40);
+const REQUEST = { attemptId: ATTEMPT_ID, nowIso: NOW };
+/** The late answer of a start that happened. */
+const LATE_START = { outcome: 'started', sessionId: 'ses-late' };
 
 const CAPABILITIES: RunnerIsolationCapabilities = {
   filesystemScope: 'scoped-worktree',
@@ -300,18 +303,42 @@ async function scenario(options: {
   return { attempts, journal, runner, reader, useCase };
 }
 
+/** One scenario, reconciled once. */
+async function reconciled(options: Parameters<typeof scenario>[0]) {
+  const made = await scenario(options);
+  return { ...made, result: await made.useCase.reconcileAttempt(REQUEST) };
+}
+
+/** Each named answer leaves an idle worktree's attempt open, exactly as a reconcile without a reader does. */
+async function expectAsWithoutReader(
+  answers: ReadonlyArray<readonly [string, unknown]>,
+  attempt: Partial<AttemptRecord> = {},
+): Promise<void> {
+  const plain = await reconciled({ reader: false, attempt });
+  expect(plain.result).toMatchObject({ outcome: 'unknown', attempt: lateAttempt(attempt) });
+  expect(plain.attempts.saves).toHaveLength(0);
+  for (const [name, answer] of answers) {
+    const { attempts, journal, reader, result } = await reconciled({ attempt, answer: () => answer });
+
+    expect(reader.asked, name).toHaveLength(1);
+    expect(result, name).toEqual(plain.result);
+    expect(attempts.saves, name).toHaveLength(0);
+    expect(attempts.records.get(ATTEMPT_ID), name).toEqual(lateAttempt(attempt));
+    expect(journal.entries, name).toEqual([uncertainDispatchEntry()]);
+    expect(journal.released, name).toHaveLength(0);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The late start
 // ---------------------------------------------------------------------------
 
 describe('the late start of an uncertain dispatch', () => {
   it('writes nothing when the worktree runs another session than the late start names', async () => {
-    const { attempts, journal, useCase } = await scenario({
-      answer: () => ({ outcome: 'started', sessionId: 'ses-late' }),
+    const { attempts, journal, result } = await reconciled({
+      answer: () => LATE_START,
       worktree: { state: 'running', sessionId: 'ses-other' },
     });
-
-    const result = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
 
     expect(result.outcome).toBe('unknown');
     // Nothing was written: no record was saved, no entry was journalled and
@@ -324,12 +351,10 @@ describe('the late start of an uncertain dispatch', () => {
   });
 
   it('does not cancel after a late refusal while a session runs in the worktree', async () => {
-    const { attempts, journal, useCase } = await scenario({
+    const { attempts, journal, result } = await reconciled({
       answer: () => ({ outcome: 'refused', reason: 'the runner refused the lane' }),
       worktree: { state: 'running', sessionId: 'ses-observed' },
     });
-
-    const result = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
 
     // The session running in the worktree is adopted; the attempt is not
     // cancelled and its slot stays held.
@@ -342,12 +367,10 @@ describe('the late start of an uncertain dispatch', () => {
   });
 
   it('writes nothing after a late refusal while the worktree cannot be read', async () => {
-    const { attempts, journal, useCase } = await scenario({
+    const { attempts, journal, result } = await reconciled({
       answer: () => ({ outcome: 'refused', reason: 'the runner refused the lane' }),
       worktree: { state: 'unknown', reason: 'the worktree could not be read' },
     });
-
-    const result = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
 
     expect(result.outcome).toBe('unknown');
     expect(attempts.saves).toHaveLength(0);
@@ -357,41 +380,26 @@ describe('the late start of an uncertain dispatch', () => {
   });
 
   it('answers as without a reader when the reader throws or has no result', async () => {
-    const plain = await scenario({ reader: false });
-    const withoutReader = await plain.useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
-
-    const readers: ReadonlyArray<readonly [string, () => unknown]> = [
-      ['a reader that throws', () => new Error('the reader failed')],
-      ['a reader with no result', () => null],
-      ['a reader with a start without a session id', () => ({ outcome: 'started' })],
-      ['a reader with a null session id', () => ({ outcome: 'started', sessionId: null })],
-      ['a reader with a reason of another type', () => ({ outcome: 'refused', reason: 7 })],
-      ['a reader with an outcome of another type', () => ({ outcome: 'not-an-outcome' })],
-      ['a reader with an array-like answer', () => ({ length: 0 })],
-    ];
-
-    for (const [name, answer] of readers) {
-      const withReader = await scenario({ answer });
-      const result = await withReader.useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
-
-      expect(result.outcome, name).toBe(withoutReader.outcome);
-      expect(result.outcome === 'unknown' ? result.reason : '', name).toBe(
-        withoutReader.outcome === 'unknown' ? withoutReader.reason : '',
-      );
-      expect(withReader.attempts.saves.length, name).toBe(plain.attempts.saves.length);
-      expect(withReader.journal.entries.length, name).toBe(plain.journal.entries.length);
-      expect(withReader.journal.released, name).toEqual(plain.journal.released);
-      expect(withReader.attempts.records.get(ATTEMPT_ID), name).toEqual(
-        plain.attempts.records.get(ATTEMPT_ID),
-      );
-    }
+    await expectAsWithoutReader([
+      ['a reader that throws', new Error('the reader failed')],
+      ['a reader with no result', null],
+      ['an unknown answer', { outcome: 'unknown', reason: 'the start did not answer in time' }],
+      ['a blocked answer', { outcome: 'blocked', reason: 'the worktree holds a lane' }],
+      ['a blocked answer with a runner', { outcome: 'blocked', reason: 'a lane runs', runner: LATE_RUNNER }],
+      ['a start without a session id', { outcome: 'started' }],
+      ['a null session id', { outcome: 'started', sessionId: null }],
+      ['a reason of another type', { outcome: 'refused', reason: 7 }],
+      ['a stop reason that is not one', { outcome: 'refused', reason: 'no', reasonClass: 'not-a-class' }],
+      ['a stop reason of another type', { outcome: 'refused', reason: 'no', reasonClass: 7 }],
+      ['a null stop reason', { outcome: 'refused', reason: 'no', reasonClass: null }],
+      ['an outcome of another type', { outcome: 'not-an-outcome' }],
+      ['an array-like answer', { length: 0 }],
+    ]);
   });
 
   it('answers as without a reader when the late start carries a runner record that is not one', async () => {
-    const plain = await scenario({ reader: false });
-    const withoutReader = await plain.useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
-
     const malformed: ReadonlyArray<readonly [string, unknown]> = [
+      ['null', null],
       ['an array', []],
       ['an unknown kind', { kind: 'invalid' }],
       ['a missing kind', { remotePort: null, host: null, agent: null, model: null, variant: null }],
@@ -404,39 +412,54 @@ describe('the late start of an uncertain dispatch', () => {
       ['a host name that is not one', { ...LATE_RUNNER, hostName: 'not a host name' }],
       ['a free-seat flag of another type', { ...LATE_RUNNER, useFreeSeats: 'yes' }],
     ];
+    await expectAsWithoutReader(malformed.map(([name, runner]) => [name, { ...LATE_START, runner }]));
+  });
 
-    for (const [name, runner] of malformed) {
-      const withReader = await scenario({
-        answer: () => ({ outcome: 'started', sessionId: 'ses-late', runner }),
-        worktree: { state: 'idle' },
+  it('keeps the numbers of a late start as a start that answers in time does', async () => {
+    const earlier = { tokensTotal: 1, wallSeconds: 1 };
+    const cases: ReadonlyArray<readonly [unknown, AttemptRecord['agyRunUsage']]> = [
+      [{ tokensTotal: 1200, wallSeconds: 34.5 }, { tokensTotal: 1200, wallSeconds: 34.5 }],
+      [{ tokensTotal: 0, wallSeconds: null }, { tokensTotal: 0, wallSeconds: null }],
+      // One malformed number never costs the other one, nor the start.
+      [{ tokensTotal: '1200', wallSeconds: 34.5 }, { tokensTotal: null, wallSeconds: 34.5 }],
+      [{ tokensTotal: 1200, wallSeconds: -1, more: 1 }, { tokensTotal: 1200, wallSeconds: null }],
+      ['1200', undefined],
+      [[], undefined],
+      [null, undefined],
+      [undefined, undefined],
+    ];
+    for (const [usage, expected] of cases) {
+      const name = JSON.stringify(usage);
+      const { attempts, result } = await reconciled({
+        attempt: { agyRunUsage: earlier },
+        answer: () => ({ ...LATE_START, usage }),
       });
 
-      const result = await withReader.useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
-
-      // The malformed answer counts as no result: the attempt stays open and
-      // no runner record is ever written on it.
-      expect(result.outcome, name).toBe(withoutReader.outcome);
-      expect(result.outcome === 'unknown' ? result.reason : '', name).toBe(
-        withoutReader.outcome === 'unknown' ? withoutReader.reason : '',
-      );
-      expect(withReader.attempts.saves, name).toHaveLength(0);
-      expect(withReader.journal.entries.length, name).toBe(plain.journal.entries.length);
-      expect(withReader.journal.released, name).toEqual(plain.journal.released);
-      const stored = withReader.attempts.records.get(ATTEMPT_ID);
-      expect(stored?.state, name).toBe('reconciling');
-      expect(stored?.sessionId, name).toBeNull();
-      expect(stored?.runner, name).toBeUndefined();
+      expect(result.outcome, name).toBe('active');
+      const stored = attempts.records.get(ATTEMPT_ID);
+      expect(stored?.sessionId, name).toBe('ses-late');
+      expect(stored?.agyRunUsage, name).toEqual(expected);
+      expect(Object.hasOwn(stored ?? {}, 'agyRunUsage'), name).toBe(expected !== undefined);
     }
+  });
+
+  it('cancels with the declared stop reason and journals it with the reason of the late refusal', async () => {
+    const { attempts, journal, result } = await reconciled({
+      // The text alone would be classified as a missing model.
+      answer: () => ({ outcome: 'refused', reason: 'model provider/model-1 not found', reasonClass: 'timeout' }),
+    });
+
+    expect(result.outcome).toBe('cancelled');
+    expect(attempts.records.get(ATTEMPT_ID)?.stopReason).toBe('timeout');
+    expect(journal.entries.at(-1)).toMatchObject({ action: 'reconcile', stopReason: 'timeout' });
+    expect(journal.entries.at(-1)?.detail).toContain('model provider/model-1 not found');
   });
 
   it('keeps the runner record of a late start that names the lane host', async () => {
     const laneRunner = { ...LATE_RUNNER, host: 'lanehost', hostName: 'lane-host', agent: 'lane', useFreeSeats: true };
-    const { attempts, useCase } = await scenario({
-      answer: () => ({ outcome: 'started', sessionId: 'ses-late', runner: laneRunner }),
-      worktree: { state: 'idle' },
+    const { attempts, result } = await reconciled({
+      answer: () => ({ ...LATE_START, runner: laneRunner }),
     });
-
-    const result = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
 
     expect(result.outcome).toBe('active');
     const stored = attempts.records.get(ATTEMPT_ID);
@@ -447,12 +470,9 @@ describe('the late start of an uncertain dispatch', () => {
   });
 
   it('records the session of a late start and goes on with it as running', async () => {
-    const { attempts, journal, runner, useCase } = await scenario({
-      answer: () => ({ outcome: 'started', sessionId: 'ses-late', runner: LATE_RUNNER }),
-      worktree: { state: 'idle' },
+    const { attempts, journal, runner, result } = await reconciled({
+      answer: () => ({ ...LATE_START, runner: LATE_RUNNER }),
     });
-
-    const result = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
 
     expect(result.outcome).toBe('active');
     const stored = attempts.records.get(ATTEMPT_ID);
@@ -477,13 +497,10 @@ describe('the late start of an uncertain dispatch', () => {
       exitStatus: 0,
       stoppedByRequest: false,
     };
-    const { attempts, journal, useCase } = await scenario({
-      answer: () => ({ outcome: 'started', sessionId: 'ses-late' }),
-      worktree: { state: 'idle' },
+    const { attempts, journal, result } = await reconciled({
+      answer: () => LATE_START,
       session: { ...ACTIVE_STATUS, workerCommand: 'ended', completionReceipt: receipt },
     });
-
-    const result = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
 
     expect(result.outcome).toBe('ended');
     const stored = attempts.records.get(ATTEMPT_ID);
@@ -495,12 +512,9 @@ describe('the late start of an uncertain dispatch', () => {
   });
 
   it('cancels after a late refusal on an idle worktree and frees the slot', async () => {
-    const { attempts, journal, useCase } = await scenario({
+    const { attempts, journal, result } = await reconciled({
       answer: () => ({ outcome: 'refused', reason: 'model provider/model-1 not found' }),
-      worktree: { state: 'idle' },
     });
-
-    const result = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
 
     expect(result.outcome).toBe('cancelled');
     const stored = attempts.records.get(ATTEMPT_ID);
@@ -514,16 +528,13 @@ describe('the late start of an uncertain dispatch', () => {
   });
 
   it('settles a dispatching attempt from its late result', async () => {
-    const { attempts, reader, useCase } = await scenario({
+    const { attempts, reader, result } = await reconciled({
       attempt: { state: 'dispatching' },
       // A dispatching attempt holds no uncertain dispatch entry; the reader is
       // asked for it all the same.
       uncertainDispatch: false,
-      answer: () => ({ outcome: 'started', sessionId: 'ses-late' }),
-      worktree: { state: 'idle' },
+      answer: () => LATE_START,
     });
-
-    const result = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
 
     expect(reader.asked).toHaveLength(1);
     expect(reader.asked[0]?.state).toBe('dispatching');
@@ -535,9 +546,6 @@ describe('the late start of an uncertain dispatch', () => {
 
   it('answers as without a reader when the late start names another host than the recorded one', async () => {
     const recorded: AttemptRunnerRecord = { ...LATE_RUNNER, host: 'lanehost', hostName: 'lane-host' };
-    const plain = await scenario({ reader: false, attempt: { runner: recorded } });
-    const withoutReader = await plain.useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
-
     const others: ReadonlyArray<Partial<AttemptRunnerRecord>> = [
       { kind: 'agy' },
       { remotePort: 4167 },
@@ -545,31 +553,18 @@ describe('the late start of an uncertain dispatch', () => {
       { hostName: 'other-host' },
       { hostName: null },
     ];
-    for (const other of others) {
-      const name = JSON.stringify(other);
-      const { attempts, journal, reader, useCase } = await scenario({
-        attempt: { runner: recorded },
-        answer: () => ({ outcome: 'started', sessionId: 'ses-late', runner: { ...recorded, ...other } }),
-      });
-
-      const result = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
-
-      expect(reader.asked, name).toHaveLength(1);
-      expect(result, name).toEqual(withoutReader);
-      expect(attempts.saves, name).toHaveLength(0);
-      expect(journal.entries, name).toHaveLength(1);
-      expect(journal.released, name).toHaveLength(0);
-    }
+    await expectAsWithoutReader(
+      others.map((other) => [JSON.stringify(other), { ...LATE_START, runner: { ...recorded, ...other } }]),
+      { runner: recorded },
+    );
   });
 
   it('takes the seat of the late start and keeps the free-seat policy of the dispatch', async () => {
     const recorded: AttemptRunnerRecord = { ...LATE_RUNNER, hostName: null, useFreeSeats: false };
-    const { attempts, useCase } = await scenario({
+    const { attempts } = await reconciled({
       attempt: { runner: recorded },
-      answer: () => ({ outcome: 'started', sessionId: 'ses-late', runner: { ...LATE_RUNNER, agent: 'lane' } }),
+      answer: () => ({ ...LATE_START, runner: { ...LATE_RUNNER, agent: 'lane' } }),
     });
-
-    await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
 
     expect(attempts.records.get(ATTEMPT_ID)?.runner).toEqual({
       ...LATE_RUNNER,
@@ -579,12 +574,10 @@ describe('the late start of an uncertain dispatch', () => {
   });
 
   it('writes nothing after a late start while the worktree cannot be read', async () => {
-    const { attempts, journal, useCase } = await scenario({
-      answer: () => ({ outcome: 'started', sessionId: 'ses-late' }),
+    const { attempts, journal, result } = await reconciled({
+      answer: () => LATE_START,
       worktree: { state: 'unknown', reason: 'the worktree could not be read' },
     });
-
-    const result = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
 
     expect(result).toEqual({
       outcome: 'unknown',
@@ -597,14 +590,13 @@ describe('the late start of an uncertain dispatch', () => {
   });
 
   it('cancels with the stop reason of an unavailable runner, once, also when asked again', async () => {
-    const { attempts, journal, reader, useCase } = await scenario({
+    const { attempts, journal, reader, useCase, result: first } = await reconciled({
       answer: () => ({ outcome: 'runner-unavailable', reason: 'model provider/model-1 not found' }),
     });
 
-    const first = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
     const settled = attempts.records.get(ATTEMPT_ID);
     const entries = journal.entries.length;
-    const second = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
+    const second = await useCase.reconcileAttempt(REQUEST);
 
     expect(first.outcome).toBe('cancelled');
     expect(settled?.stopReason).toBe('runner-unavailable');
@@ -618,12 +610,10 @@ describe('the late start of an uncertain dispatch', () => {
 
   it('leaves an attempt alone that was cancelled while its late start was read', async () => {
     const store = new CancelledMeanwhileStore(lateAttempt());
-    const { journal, reader, runner, useCase } = await scenario({
+    const { journal, reader, runner, result } = await reconciled({
       store,
-      answer: () => ({ outcome: 'started', sessionId: 'ses-late' }),
+      answer: () => LATE_START,
     });
-
-    const result = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
 
     expect(result.outcome).toBe('refused');
     expect(reader.asked).toHaveLength(1);
@@ -635,13 +625,11 @@ describe('the late start of an uncertain dispatch', () => {
 
   it('never asks for an attempt that is over or whose dispatch did not end uncertain', async () => {
     for (const state of ['cancelled', 'ended', 'collected', 'reconciling'] as const) {
-      const { reader, attempts, useCase } = await scenario({
+      const { reader, attempts } = await reconciled({
         attempt: { state },
         uncertainDispatch: false,
-        answer: () => ({ outcome: 'started', sessionId: 'ses-late' }),
+        answer: () => LATE_START,
       });
-
-      await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
 
       expect(reader.asked, state).toHaveLength(0);
       expect(attempts.records.get(ATTEMPT_ID)?.sessionId, state).toBeNull();
@@ -650,14 +638,10 @@ describe('the late start of an uncertain dispatch', () => {
 
   it('never uses a result on a newer dispatch after a conflict', async () => {
     const store = new ConflictingAttemptStore(lateAttempt());
-    const { attempts, journal, reader, useCase } = await scenario({
+    const { attempts, journal, reader, result } = await reconciled({
       store,
-      answer: (attempt) =>
-        attempt.dispatchRevision === 1 ? { outcome: 'started', sessionId: 'ses-late' } : null,
-      worktree: { state: 'idle' },
+      answer: (attempt) => (attempt.dispatchRevision === 1 ? LATE_START : null),
     });
-
-    const result = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
 
     // The reader was asked again for the fresh record, so the answer of the
     // older dispatch never lands on the newer one.
@@ -672,18 +656,16 @@ describe('the late start of an uncertain dispatch', () => {
   });
 
   it('never asks for a blocked attempt or one with a session', async () => {
-    const blocked = await scenario({
+    const blocked = await reconciled({
       attempt: { state: 'blocked' },
-      answer: () => ({ outcome: 'started', sessionId: 'ses-late' }),
+      answer: () => LATE_START,
     });
-    await blocked.useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
     expect(blocked.reader.asked).toHaveLength(0);
 
-    const withSession = await scenario({
+    const withSession = await reconciled({
       attempt: { state: 'running', sessionId: 'ses-known' },
-      answer: () => ({ outcome: 'started', sessionId: 'ses-late' }),
+      answer: () => LATE_START,
     });
-    await withSession.useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
     expect(withSession.reader.asked).toHaveLength(0);
   });
 });
