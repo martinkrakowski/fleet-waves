@@ -97,6 +97,25 @@ function resolvedControlPath(settings: Map<string, string>): string {
 /** A private `ssh -G` answer with a known baseline value. */
 const PRIVATE_ANSWER = 'controlmaster false\n';
 
+/** Folder spellings that are not the normal form of an absolute folder. */
+const NON_NORMAL_DIRECTORIES: readonly string[] = [
+  '',
+  'relative/job',
+  './job',
+  '../job',
+  '/',
+  '//',
+  '/..',
+  '/.',
+  '/var/tmp/../job',
+  '/var/tmp/job/..',
+  '/var/tmp/./job',
+  '/var/tmp/job/.',
+  '//var/tmp/job',
+  '/var//tmp/job',
+  '/var/tmp/job/',
+];
+
 describe('per-job ssh config and wrapper', () => {
   it('gives every connection of a job its own ssh connection, the jump included', async () => {
     const directory = await jobFolder();
@@ -176,12 +195,41 @@ describe('per-job ssh config and wrapper', () => {
       '/var/tmp/a"b',
       '/var/tmp/a\\b',
       '/var/tmp/a\nb',
+      '',
+      '/var/tmp/a\tb',
+      '~/job',
+      '/var/tmp/~job',
+      '/var/tmp/%h',
+      '/var/tmp/a#b',
+      '/var/tmp/a<b',
+      '/var/tmp/a>b',
+      '/var/tmp/a(b',
+      '/var/tmp/a)b',
+      '/var/tmp/a{b',
+      '/var/tmp/a}b',
     ];
     for (const path of hostile) {
       expect(agyJobSshFiles({ directory: path, sshBin: '/usr/bin/ssh', userConfig: '/etc/fleet/user_ssh_config', systemConfig: '/etc/ssh/ssh_config' })).toBeNull();
       expect(agyJobSshFiles({ directory, sshBin: path, userConfig: '/etc/fleet/user_ssh_config', systemConfig: '/etc/ssh/ssh_config' })).toBeNull();
       expect(agyJobSshFiles({ directory, sshBin: '/usr/bin/ssh', userConfig: path, systemConfig: '/etc/ssh/ssh_config' })).toBeNull();
       expect(agyJobSshFiles({ directory, sshBin: '/usr/bin/ssh', userConfig: '/etc/fleet/user_ssh_config', systemConfig: path })).toBeNull();
+    }
+  });
+
+  it('gives no files for a job folder that is not in normal form', () => {
+    const render = (directory: string) => agyJobSshFiles({
+      directory,
+      sshBin: '/usr/bin/ssh',
+      userConfig: '/etc/fleet/user_ssh_config',
+      systemConfig: '/etc/ssh/ssh_config',
+    });
+    for (const directory of NON_NORMAL_DIRECTORIES) {
+      expect(render(directory), JSON.stringify(directory)).toBeNull();
+    }
+    // Dots inside a name are ordinary characters.
+    for (const directory of ['/job', '/var/tmp/.job', '/var/tmp/..job', '/var/tmp/job..1']) {
+      expect(render(directory)?.config.path).toBe(`${directory}/ssh_config`);
+      expect(render(directory)?.wrapper.path).toBe(`${directory}/bin/ssh`);
     }
   });
 
@@ -221,8 +269,15 @@ describe('per-job ssh config and wrapper', () => {
       },
     };
     expect(await agyJobSshIsPrivate(throwing, directory)).toBe(false);
-    expect(await agyJobSshIsPrivate(executor, 'relative/job')).toBe(false);
   }, 15_000);
+
+  it('is not private and asks no client for a job folder that is unsafe or not in normal form', async () => {
+    for (const directory of [...NON_NORMAL_DIRECTORIES, '/var/tmp/my job', '/var/tmp/$HOME']) {
+      const { executor, calls } = answeringExecutor(PRIVATE_ANSWER);
+      expect(await agyJobSshIsPrivate(executor, directory), JSON.stringify(directory)).toBe(false);
+      expect(calls.length).toBe(0);
+    }
+  });
 
   it('is private when the client names no control path or says that the path is disabled', async () => {
     const directory = await jobFolder();
@@ -262,13 +317,19 @@ describe('hostile input at the ssh -G boundary', () => {
   const directory = '/var/tmp/job';
 
   it('bounded bytes: an answer over 64 KiB is false, a typed result', async () => {
-    const over = PRIVATE_ANSWER + 'unknownkey ' + 'x'.repeat(64 * 1024) + '\n';
+    // Many short lines, each of which is an ignored setting: only the size of
+    // the whole answer tells the two apart.
+    const line = 'unknown value\n';
+    const fitting = Math.floor((64 * 1024 - PRIVATE_ANSWER.length) / line.length);
+    const under = PRIVATE_ANSWER + line.repeat(fitting);
+    const over = under + line;
+    expect(Buffer.byteLength(under)).toBeLessThanOrEqual(64 * 1024);
+    expect(Buffer.byteLength(over)).toBeGreaterThan(64 * 1024);
+
     const { executor, calls } = answeringExecutor(over);
     expect(await agyJobSshIsPrivate(executor, directory)).toBe(false);
-    // The capture itself is bounded too; the safe case still returns true.
+    // The capture itself is bounded too.
     expect(calls[0].options?.maxBufferBytes).toBe(64 * 1024 + 1);
-    const under = PRIVATE_ANSWER
-      + Array.from({ length: 120 }, (_, i) => `unknown${i} ${'x'.repeat(500)}\n`).join('');
     expect(await agyJobSshIsPrivate(answeringExecutor(under).executor, directory)).toBe(true);
   });
 
@@ -281,7 +342,7 @@ describe('hostile input at the ssh -G boundary', () => {
       'controlmaster \n',
       'controlmaster 999\n',
       'controlmaster ' + 'a'.repeat(64) + '\n',
-      PRIVATE_ANSWER + Array.from({ length: 150 }, (_, i) => `unknown${i} value\n`).join(''),
+      'controlmaster false\ncontrolpath \n',
     ]) {
       expect(await agyJobSshIsPrivate(answeringExecutor(stdout).executor, directory)).toBe(false);
     }
@@ -294,18 +355,29 @@ describe('hostile input at the ssh -G boundary', () => {
     expect(await agyJobSshIsPrivate(answeringExecutor(withUnknown + 'controlpath /tmp/shared\n').executor, directory)).toBe(false);
   });
 
+  it('exact keys: neither the number nor the length of unknown keys changes the result', async () => {
+    const many = Array.from({ length: 150 }, (_, i) => `unknown${i} value\n`).join('');
+    const long = `unknown ${'x'.repeat(20_000)}\n`;
+    for (const unknown of [many, long, many + long]) {
+      expect(await agyJobSshIsPrivate(answeringExecutor(PRIVATE_ANSWER + unknown).executor, directory)).toBe(true);
+      expect(await agyJobSshIsPrivate(answeringExecutor(unknown + PRIVATE_ANSWER).executor, directory)).toBe(true);
+      expect(await agyJobSshIsPrivate(answeringExecutor(`controlmaster auto\n${unknown}`).executor, directory)).toBe(false);
+      expect(await agyJobSshIsPrivate(answeringExecutor(unknown).executor, directory)).toBe(false);
+    }
+  });
+
   it('reserved keys: __proto__, constructor and prototype are never used as keys and give the same typed result', async () => {
     expect(await agyJobSshIsPrivate(answeringExecutor(PRIVATE_ANSWER).executor, directory)).toBe(true);
     for (const key of ['__proto__', 'constructor', 'prototype']) {
       expect(await agyJobSshIsPrivate(answeringExecutor(`${PRIVATE_ANSWER}${key} ignored\n`).executor, directory)).toBe(true);
       expect(await agyJobSshIsPrivate(answeringExecutor(`controlmaster auto\n${key} ignored\n`).executor, directory)).toBe(false);
     }
-    expect(Object.hasOwn({}, '__proto__')).toBe(false);
   });
 
-  it('reads no array and refuses a repeated controlmaster line with a typed false', async () => {
+  it('reads no array and refuses a repeated controlmaster or controlpath line with a typed false', async () => {
     expect(await agyJobSshIsPrivate(answeringExecutor(PRIVATE_ANSWER).executor, directory)).toBe(true);
     expect(await agyJobSshIsPrivate(answeringExecutor('controlmaster false\ncontrolmaster false\n').executor, directory)).toBe(false);
     expect(await agyJobSshIsPrivate(answeringExecutor('controlmaster false\ncontrolmaster auto\n').executor, directory)).toBe(false);
+    expect(await agyJobSshIsPrivate(answeringExecutor('controlmaster false\ncontrolpath none\ncontrolpath none\n').executor, directory)).toBe(false);
   });
 });

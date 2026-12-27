@@ -10,9 +10,10 @@
  * config from the implicit `ProxyCommand`, not command-line options.
  *
  * Paths are restricted to `A-Za-z0-9._/-` and must be absolute because ssh runs
- * the jump through a shell. Settings printed by `ssh -G` are parsed once into
- * plain fields and decoded once through one `createCodec` schema before any
- * decision is made.
+ * the jump through a shell. The job folder must also be spelled in its normal
+ * form, so every rendered path stays inside it. The two settings read from
+ * `ssh -G` are parsed once into plain fields and decoded once through one
+ * `createCodec` schema before any decision is made.
  */
 
 import { types } from 'node:util';
@@ -24,6 +25,9 @@ import type { CommandExecutorPort } from '../../application/ports/out/CommandExe
 /** Absolute path whose characters a POSIX shell never splits or expands. */
 const SAFE_PATH = /^\/[A-Za-z0-9._/-]*$/;
 
+/** Path components that a normalised path never holds. */
+const NON_NORMAL_COMPONENTS: readonly string[] = ['', '.', '..'];
+
 /** Ceiling on captured `ssh -G` answer bytes, and on the executor's buffer. */
 const SSH_G_MAX_BYTES = 64 * 1024;
 
@@ -34,22 +38,15 @@ const SSH_G_TIMEOUT_MS = 10_000;
 const SETTING_LINE = /^([A-Za-z0-9_]+)[ \t]+(.*)$/;
 
 /**
- * What a client prints for a control path that is turned off. A client that
- * names no path at all leaves the line out; both spellings say that no
- * connection is shared.
+ * OpenSSH reads `ControlPath none` as "off". A client either prints it that way
+ * or leaves the line out; both are accepted.
  */
 const CONTROL_PATH_DISABLED = 'none';
 
-/** The only line names the decision reads. */
+/** The only line names the decision reads; every other name is ignored. */
 const READ_KEYS: readonly string[] = ['controlmaster', 'controlpath'];
 
-/** Never used as an object key; ignored like any other name we do not read. */
-const RESERVED_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
-
-/**
- * Only the two line names this check reads; `open-object` leaves any other
- * name out, and every field is a string, so no array is ever read.
- */
+/** The two settings this check reads. Both are strings, so no array is read. */
 const SSH_G_SETTINGS = createCodec(
   'agy-job-ssh-g-settings',
   {
@@ -85,19 +82,25 @@ function isSafePath(value: unknown): value is string {
   return typeof value === 'string' && SAFE_PATH.test(value);
 }
 
-/** Join one relative file name onto an already-validated absolute directory. */
+/** A safe path in normal form: not `/`, no empty, `.` or `..` component. */
+function isJobDirectory(value: unknown): value is string {
+  return isSafePath(value)
+    && value.slice(1).split('/').every((component) => !NON_NORMAL_COMPONENTS.includes(component));
+}
+
+/** Join one relative file name onto an already-validated job folder. */
 function jobPath(directory: string, relative: string): string {
-  const base = directory.replace(/\/+$/, '');
-  return `${base}/${relative}`;
+  return `${directory}/${relative}`;
 }
 
 /**
  * The config and wrapper for one job folder, or null when any path is not
- * absolute or contains a character a shell would read.
+ * absolute or contains a character a shell would read, or the job folder is not
+ * in normal form.
  */
 export function agyJobSshFiles(input: AgyJobSshFilesInput): AgyJobSshFiles | null {
   if (
-    !isSafePath(input.directory)
+    !isJobDirectory(input.directory)
     || !isSafePath(input.sshBin)
     || !isSafePath(input.userConfig)
     || !isSafePath(input.systemConfig)
@@ -127,10 +130,11 @@ export function agyJobSshFiles(input: AgyJobSshFilesInput): AgyJobSshFiles | nul
 }
 
 /**
- * Reads the `key value` lines of `ssh -G` into a plain candidate object for the
- * codec. Reserved names are ignored and never used as keys; repeated unknown
- * names (real `ssh -G` repeats `identityfile`) are overwritten; a repeated read
- * name or a line that is not a setting refuses the whole answer.
+ * Reads the two settings of an `ssh -G` answer into a plain candidate object for
+ * the codec. Any other name is dropped here, so neither the number nor the
+ * length of unknown settings reaches the codec and no reserved name becomes a
+ * key. A repeated read name or a line that is not a setting refuses the whole
+ * answer.
  */
 function readSshGSettings(text: string): Record<string, string | null> | null {
   const settings: Record<string, string | null> = Object.create(null) as Record<string, string | null>;
@@ -140,23 +144,16 @@ function readSshGSettings(text: string): Record<string, string | null> | null {
     const match = SETTING_LINE.exec(line);
     if (match === null) return null;
     const key = match[1];
-    if (RESERVED_KEYS.includes(key)) continue;
-    if (READ_KEYS.includes(key) && Object.hasOwn(settings, key)) return null;
-    Object.defineProperty(settings, key, {
-      value: match[2].length === 0 ? null : match[2],
-      enumerable: true,
-      writable: false,
-      configurable: true,
-    });
+    if (!READ_KEYS.includes(key)) continue;
+    if (Object.hasOwn(settings, key)) return null;
+    settings[key] = match[2].length === 0 ? null : match[2];
   }
   return settings;
 }
 
 /**
  * True only when the decoded answer says `controlmaster false` and names no
- * control path. A client prints `controlpath none` for a path that is turned
- * off and leaves the line out when it names none, so both spellings of "no
- * path" are private; a path that is named is not.
+ * control path: the line is absent or says `none`.
  */
 function decodedSshGIsPrivate(stdout: string): boolean {
   if (Buffer.byteLength(stdout, 'utf8') > SSH_G_MAX_BYTES) return false;
@@ -180,7 +177,7 @@ export async function agyJobSshIsPrivate(
   executor: CommandExecutorPort,
   directory: string,
 ): Promise<boolean> {
-  if (!isSafePath(directory)) return false;
+  if (!isJobDirectory(directory)) return false;
   try {
     const result = await executor.run([jobPath(directory, 'bin/ssh'), '-G', 'fleet-check'], {
       maxBufferBytes: SSH_G_MAX_BYTES + 1,
