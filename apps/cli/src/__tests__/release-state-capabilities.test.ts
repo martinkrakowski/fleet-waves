@@ -187,6 +187,26 @@ describe('readsMovedAttempts', () => {
     }
   });
 
+  it('answers false for bytes that are not strict UTF-8 and for a leading byte order mark', () => {
+    const dir = buildDir();
+    const [head, tail] = VALID.split('"attempts"') as [string, string];
+    const withStore = (...bytes: number[]): Buffer =>
+      Buffer.concat([Buffer.from(`${head}"attempts","x`), Buffer.from(bytes), Buffer.from(`"${tail}`)]);
+
+    // The same text with a valid two-byte character is read, so only the bytes are the reason below.
+    writeFileSync(capabilitiesFile(dir), withStore(0xc3, 0xa9));
+    expect(readsMovedAttempts(dir, 1)).toBe(true);
+
+    // A stray byte, a cut character, an overlong form and an encoded surrogate.
+    for (const bytes of [[0xff], [0xc3], [0xc0, 0xaf], [0xed, 0xa0, 0x80]]) {
+      writeFileSync(capabilitiesFile(dir), withStore(...bytes));
+      expect(readsMovedAttempts(dir, 1), bytes.join(' ')).toBe(false);
+    }
+
+    writeFileSync(capabilitiesFile(dir), Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(VALID)]));
+    expect(readsMovedAttempts(dir, 1)).toBe(false);
+  });
+
   it('answers false for a schema version below 1 or not a safe integer, in the file or as the argument', () => {
     const dir = buildDir();
     writeCapabilities(dir, VALID);

@@ -53,9 +53,19 @@ function isRecordWithKeys(value: unknown, keys: ReadonlySet<string>): value is R
   return true;
 }
 
+/** The bytes as text, or `null` for invalid UTF-8. A byte order mark stays in the text, where the parse refuses it. */
+function decodeText(bytes: Buffer): string | null {
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
 /** Decodes the file's bytes or returns `null` for every unreadable or unknown shape. */
 function decodeCapabilities(bytes: Buffer): StateCapabilities | null {
-  const text = bytes.toString('utf8');
+  const text = decodeText(bytes);
+  if (text === null) return null;
   // `JSON.parse` keeps the last value of a repeated key, so a repeat is refused before it.
   if (!checkJsonDuplicateKeys(text, MAX_BYTES).ok) return null;
   let parsed: unknown;
