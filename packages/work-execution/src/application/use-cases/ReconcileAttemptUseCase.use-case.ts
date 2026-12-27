@@ -320,6 +320,41 @@ type SettledLateStart =
   | Extract<StartRunnerSessionResult, { outcome: 'started' }>
   | Extract<StartRunnerSessionResult, { outcome: 'refused' | 'runner-unavailable' }>;
 
+/**
+ * True when a late start names another host than the attempt recorded at its
+ * dispatch. The recorded host is the truth after dispatch, so such a start is
+ * not this attempt's own. The seat may differ: the runner states what it ran.
+ */
+function namesAnotherHost(
+  late: StartRunnerSessionResult | null,
+  recorded: AttemptRunnerRecord | null | undefined,
+): boolean {
+  if (late?.outcome !== 'started' || !late.runner || !recorded) {
+    return false;
+  }
+  return (
+    late.runner.kind !== recorded.kind ||
+    late.runner.remotePort !== recorded.remotePort ||
+    late.runner.host !== recorded.host ||
+    (late.runner.hostName ?? null) !== (recorded.hostName ?? null)
+  );
+}
+
+/**
+ * The runner record of an attempt settled as started: the one of the answer,
+ * else the recorded one. The free-seat policy is the dispatch's own, as it is
+ * for a start that answers in time.
+ */
+function settledRunner(
+  late: AttemptRunnerRecord | undefined,
+  recorded: AttemptRunnerRecord | null | undefined,
+): AttemptRunnerRecord | null {
+  if (late === undefined) {
+    return recorded ?? null;
+  }
+  return recorded?.useFreeSeats === undefined ? late : { ...late, useFreeSeats: recorded.useFreeSeats };
+}
+
 /** Whether the reader's answer settles the start. */
 function isSettledLateStart(result: StartRunnerSessionResult | null): result is SettledLateStart {
   return (
@@ -807,7 +842,8 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
    * none. The reader is asked only for an attempt without a session that is
    * `dispatching`, or `reconciling` with an uncertain dispatch; never for a
    * `blocked` attempt, whose worktree may still hold a live lane and whose
-   * start was never certain. A reader that throws counts as no result.
+   * start was never certain. A reader that throws, and a start on another host
+   * than the recorded one, count as no result.
    */
   private async readLateStart(
     attempt: AttemptRecord,
@@ -826,7 +862,8 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     } catch {
       return null;
     }
-    return lateStartAnswer(answer);
+    const late = lateStartAnswer(answer);
+    return namesAnotherHost(late, attempt.runner) ? null : late;
   }
 
   /**
@@ -901,7 +938,7 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       revision: nextAttemptRevision(attempt),
       state: 'running',
       sessionId: late.sessionId,
-      runner: late.runner ?? attempt.runner ?? null,
+      runner: settledRunner(late.runner, attempt.runner),
       updatedAtIso: nowIso,
     };
     await deps.attemptRepo.saveAttempt(running);
