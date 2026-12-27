@@ -4,9 +4,11 @@
  *
  * The stored draft text is decoded once here, at the boundary, with the decoder
  * of `setup-client.ts`. A key this module does not know is kept unchanged in the
- * candidate, for the loader to judge on validate. The recommendation answer is
- * already decoded by `callSetupOperation("recommend", body)` and refused there
- * when it carries an unknown key; it is accepted here as `SetupRecommendation`.
+ * candidate, for the loader to judge on validate. A chain that is not an array
+ * refuses the draft at that boundary, because the merge never writes over a
+ * chain it cannot read. The recommendation answer is already decoded by
+ * `callSetupOperation("recommend", body)` and refused there when it carries an
+ * unknown key; it is accepted here as `SetupRecommendation`.
  *
  * Every undecodable input is refused with the typed result
  * `{ ok: false, reason: "malformed" }`; no function in this module throws on
@@ -115,11 +117,48 @@ export function seatsOf(candidate: Candidate): readonly SetupSeat[] | null {
   return seats;
 }
 
+/** The chains of a candidate, read once. */
+type ChainsOf = {
+  /** Whether the container of the chains is a record (or absent). */
+  readonly ok: boolean;
+  /** The role chains that can be read. */
+  readonly readable: Readonly<Record<string, readonly unknown[] | undefined>>;
+  /** The roles whose chain cannot be read. */
+  readonly unreadable: readonly string[];
+};
+
+/**
+ * The chains of a candidate. A role whose chain is not an array (an array-like
+ * object, a string, a null) cannot be read and is named; a container that is
+ * not a record holds no chain at all.
+ */
+function chainsOf(candidate: Candidate): ChainsOf {
+  if (!Object.hasOwn(candidate, "chains")) {
+    return { ok: true, readable: {}, unreadable: [] };
+  }
+  const chains = candidate.chains;
+  if (!isRecord(chains)) {
+    return { ok: false, readable: {}, unreadable: [] };
+  }
+  const readable: Record<string, readonly unknown[] | undefined> = {};
+  const unreadable: string[] = [];
+  for (const [role, value] of Object.entries(chains)) {
+    if (Array.isArray(value)) {
+      readable[role] = value;
+    } else {
+      unreadable.push(role);
+    }
+  }
+  return { ok: true, readable, unreadable };
+}
+
 /**
  * Decode draft text once at the boundary. Refuses with
  * `{ ok: false, reason: "malformed" }` when over `MAX_SETUP_TEXT_BYTES`,
  * unparseable, naming a reserved key, missing a required field, or carrying a
  * wrong type (including an array-like object where an array is declared).
+ * A chain that is not an array refuses the draft as well: it cannot be read,
+ * so no merge may write over it.
  */
 export function readSeats(text: string): SeatsRead {
   if (new TextEncoder().encode(text).byteLength > MAX_SETUP_TEXT_BYTES) {
@@ -130,7 +169,11 @@ export function readSeats(text: string): SeatsRead {
     return MALFORMED;
   }
   const seats = seatsOf(parsed.value);
-  return seats === null ? MALFORMED : { ok: true, candidate: parsed.value, seats };
+  const chains = chainsOf(parsed.value);
+  if (seats === null || !chains.ok || chains.unreadable.length > 0) {
+    return MALFORMED;
+  }
+  return { ok: true, candidate: parsed.value, seats };
 }
 
 /** Whether a runner block declares the `agy` kind. */
@@ -281,19 +324,22 @@ function mergeChainStep(existing: Candidate | undefined, seatId: string): Candid
   return { ...keptEntries(existing, ["seatId"]), seatId };
 }
 
-function mergeChain(current: unknown, recommended: readonly { readonly seatId: string }[]): Candidate[] {
+function mergeChain(current: readonly unknown[], recommended: readonly { readonly seatId: string }[]): Candidate[] {
   const bySeat = new Map<string, Candidate>();
-  if (Array.isArray(current)) {
-    for (const step of current) {
-      if (isRecord(step) && typeof step.seatId === "string" && !bySeat.has(step.seatId)) {
-        bySeat.set(step.seatId, step);
-      }
+  for (const step of current) {
+    if (isRecord(step) && typeof step.seatId === "string" && !bySeat.has(step.seatId)) {
+      bySeat.set(step.seatId, step);
     }
   }
   return recommended.map((step) => mergeChainStep(bySeat.get(step.seatId), step.seatId));
 }
 
-/** Apply a recommended catalogue's seats and chains to a candidate. */
+/**
+ * Apply a recommended catalogue's seats and chains to a candidate.
+ *
+ * A role whose chain cannot be read keeps the value it has: the merge never
+ * writes over a chain it cannot read, so nothing of the draft is lost.
+ */
 export function applyRecommendation(candidate: Candidate, recommendation: SetupRecommendation): Candidate {
   if (recommendation.outcome !== "catalogue") {
     return candidate;
@@ -306,10 +352,15 @@ export function applyRecommendation(candidate: Candidate, recommendation: SetupR
     }
   }
   const seats = recommendation.seats.map((seat) => mergeSeat(firstSeat.get(seat.id), seat));
-  const currentChains = isRecord(candidate.chains) ? keptEntries(candidate.chains, []) : {};
-  const chains: Record<string, unknown> = { ...currentChains };
+  const current = chainsOf(candidate);
+  const chains: Record<string, unknown> = {
+    ...(isRecord(candidate.chains) ? keptEntries(candidate.chains, []) : {}),
+  };
   for (const [role, steps] of Object.entries(recommendation.chains)) {
-    chains[role] = mergeChain(currentChains[role], steps ?? []);
+    if (current.unreadable.includes(role)) {
+      continue;
+    }
+    chains[role] = mergeChain(current.readable[role] ?? [], steps ?? []);
   }
   return { ...candidate, seats, chains };
 }
@@ -411,10 +462,10 @@ function keptChainStepLines(merged: readonly Candidate[], current: readonly unkn
 
 function chainDiffLines(
   role: string,
-  current: unknown,
+  current: readonly unknown[] | undefined,
   recommended: readonly { readonly seatId: string }[],
 ): readonly string[] {
-  if (!Array.isArray(current)) {
+  if (current === undefined) {
     return [`add chain ${role}`];
   }
   const merged = mergeChain(current, recommended);
@@ -430,7 +481,11 @@ function chainDiffLines(
   return lines;
 }
 
-/** The difference between the candidate's seats and chains and a recommended catalogue. */
+/**
+ * The difference between the candidate's seats and chains and a recommended
+ * catalogue. A role whose chain cannot be read is named as malformed: it is
+ * not an added chain, and the recommendation does not replace it.
+ */
 export function recommendationDiff(
   candidate: Candidate,
   recommendation: SetupRecommendation,
@@ -443,9 +498,13 @@ export function recommendationDiff(
     (id) => `duplicate seat id ${id}`,
   );
   lines.push(...seatDiffLines(currentSeats, recommendation.seats));
-  const currentChains = isRecord(candidate.chains) ? candidate.chains : {};
+  const current = chainsOf(candidate);
   for (const [role, steps] of Object.entries(recommendation.chains)) {
-    lines.push(...chainDiffLines(role, currentChains[role], steps ?? []));
+    if (current.unreadable.includes(role)) {
+      lines.push(`malformed chain ${role}`);
+      continue;
+    }
+    lines.push(...chainDiffLines(role, current.readable[role], steps ?? []));
   }
   return lines;
 }

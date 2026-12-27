@@ -242,6 +242,25 @@ describe("candidate decoding (all refusals are typed { ok: false, reason: 'malfo
     );
   });
 
+  it("refuses a draft whose chain is not an array", () => {
+    const texts = [
+      JSON.stringify({ seats: [SEAT_A], chains: { implementer: { 0: { seatId: "alpha" }, length: 1 } } }),
+      JSON.stringify({ seats: [SEAT_A], chains: { implementer: "not-an-array" } }),
+      JSON.stringify({ seats: [SEAT_A], chains: { implementer: null } }),
+      JSON.stringify({ seats: [SEAT_A], chains: { implementer: { seatId: "alpha" } } }),
+      JSON.stringify({ seats: [SEAT_A], chains: null }),
+      JSON.stringify({ seats: [SEAT_A], chains: [] }),
+    ];
+    for (const text of texts) {
+      expect(readSeats(text), text).toEqual(MALFORMED);
+    }
+    const readable = readSeats(
+      JSON.stringify({ seats: [SEAT_A], chains: { implementer: [{ seatId: "alpha" }], fix: [] } }),
+    );
+    expect(readable.ok).toBe(true);
+    expect(readSeats(JSON.stringify({ seats: [SEAT_A], chains: {} })).ok).toBe(true);
+  });
+
   it("an absent seats key reads as no seats", () => {
     expect(readSeats(JSON.stringify({ policy: { useFreeSeats: false } }))).toEqual({
       ok: true,
@@ -617,26 +636,30 @@ describe("recommendation", () => {
     expect(edited.policy).toEqual({ useFreeSeats: false });
   });
 
-  it("malformed chain values hold no steps to keep and unnamed roles stay as they are", () => {
-    const fixChain = [{ seatId: "alpha", state: "trial" }];
-    const candidate = { seats: [SEAT_A], chains: { implementer: "not-an-array", fix: fixChain }, extra: 1 };
+  it("a chain that cannot be read is not overwritten and is named as malformed", () => {
+    const arrayLike = { 0: { seatId: "alpha" }, length: 1 };
+    const candidate = { seats: [SEAT_A], chains: { implementer: arrayLike } };
+    const recommended: SetupRecommendation = {
+      ...catalogue,
+      seats: [SEAT_A],
+      chains: { implementer: [{ seatId: "beta" }] },
+    };
+    const applied = applyRecommendation(candidate, recommended);
+    expect((applied.chains as Record<string, unknown>).implementer).toBe(arrayLike);
+    expect(applied.seats).toStrictEqual([SEAT_A]);
+    expect(recommendationDiff(candidate, recommended)).toEqual(["malformed chain implementer"]);
+  });
+
+  it("a candidate whose chains container cannot be read holds no steps to keep", () => {
     const recommended: SetupRecommendation = {
       ...catalogue,
       seats: [SEAT_A],
       chains: { implementer: [{ seatId: "alpha" }] },
     };
-    const applied = applyRecommendation(candidate, recommended);
-    expect(applied.chains).toStrictEqual({
-      implementer: [{ seatId: "alpha" }],
-      fix: fixChain,
-    });
-    expect((applied.chains as Record<string, unknown>).fix).toBe(fixChain);
-    expect((applied.chains as Record<string, unknown>).extra).toBeUndefined();
-    expect(applied.extra).toBe(1);
-    expect(recommendationDiff(candidate, recommended)).toEqual(["add chain implementer"]);
-    expect((applyRecommendation({ seats: [SEAT_A], chains: null }, recommended).chains as Record<string, unknown>).implementer).toStrictEqual([
-      { seatId: "alpha" },
-    ]);
+    const applied = applyRecommendation({ seats: [SEAT_A], chains: null }, recommended);
+    expect(applied.chains).toStrictEqual({ implementer: [{ seatId: "alpha" }] });
+    expect(applied.seats).toStrictEqual([SEAT_A]);
+    expect(recommendationDiff({ seats: [SEAT_A], chains: null }, recommended)).toEqual(["add chain implementer"]);
   });
 
   it("the merge never copies reserved keys from an existing seat or chain step", () => {
@@ -681,13 +704,18 @@ describe("step components", () => {
     return { draft, onChange, tree, card };
   }
 
-  function seatsStep(overrides: Partial<StepSeatsProps> & { readonly currentSeats?: readonly SetupSeat[] } = {}) {
-    const { currentSeats = [SEAT_A, SEAT_B], ...stepOverrides } = overrides;
+  function seatsStep(
+    overrides: Partial<StepSeatsProps> & {
+      readonly currentSeats?: readonly SetupSeat[];
+      readonly candidate?: Record<string, unknown>;
+    } = {},
+  ) {
+    const { currentSeats = [SEAT_A, SEAT_B], candidate, ...stepOverrides } = overrides;
     const onChange = vi.fn();
     const onRecommend = vi.fn();
     const slots: unknown[] = [];
     const props: StepSeatsProps = {
-      draft: draftOf({ seats: currentSeats }),
+      draft: draftOf(candidate ?? { seats: currentSeats }),
       onChange,
       recommendation: null,
       recommendError: null,
@@ -812,6 +840,27 @@ describe("step components", () => {
     call(dialog, "onConfirm");
     expect(step.onChange.mock.lastCall?.[0].candidate.seats).toEqual([SEAT_A, SEAT_B]);
     expect(step.onChange.mock.lastCall?.[0].candidate.chains).toEqual(recommendation.chains);
+  });
+
+  it("refuses a draft whose chain cannot be read and offers no recommendation to apply", () => {
+    const recommendation: SetupRecommendation = {
+      version: "1",
+      outcome: "catalogue",
+      seats: [SEAT_A, SEAT_B],
+      chains: { implementer: [{ seatId: "alpha" }] },
+      reasons: { alpha: "free plan seat" },
+      skipped: [],
+    };
+    const step = seatsStep({
+      recommendation,
+      candidate: { seats: [SEAT_A], chains: { implementer: { 0: { seatId: "alpha" }, length: 1 } } },
+    });
+    const banners = find(step.tree(), Banner);
+    expect(banners).toHaveLength(1);
+    expect(banners[0]?.props.tone).toBe("danger");
+    expect(find(step.tree(), "li")).toHaveLength(0);
+    expect(find(step.tree(), Button).some((button) => button.props.children === "Apply recommendation")).toBe(false);
+    expect(step.onChange).not.toHaveBeenCalled();
   });
 
   it("confirms a recommend-again request before calling the parent", () => {
