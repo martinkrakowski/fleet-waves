@@ -483,7 +483,7 @@ describe('SshExecutor argv construction', () => {
 describe('WorkspaceAdapter with a fake executor', () => {
   it('runs git through the executor and reads the status porcelain output', async () => {
     const { executor, calls } = fakeExecutor((call) => {
-      if (call.argv.includes('config')) return { stdout: '' };
+      if (call.argv.includes('config') || call.argv.includes('ls-files')) return { stdout: '' };
       return call.argv.includes('rev-parse')
         ? { stdout: 'commit1234567\n' }
         : { stdout: ' M src/a.ts\n?? notes.md\n' };
@@ -1130,7 +1130,7 @@ describe('default run timeout (spawn-run)', () => {
 describe('explicit per-command budgets through the adapters', () => {
   it('WorkspaceAdapter gives every git command and test probe a 60s budget', async () => {
     const { executor, calls } = fakeExecutor((call) => {
-      if (call.argv.includes('config')) return { stdout: '' };
+      if (call.argv.includes('config') || call.argv.includes('ls-files')) return { stdout: '' };
       if (call.argv.includes('rev-parse')) return { stdout: 'base0000\n' };
       if (call.argv.includes('status')) return { stdout: '' };
       return { exitCode: 1 };
@@ -1192,10 +1192,10 @@ describe('explicit per-command budgets through the adapters', () => {
 });
 
 describe('a hung command through an adapter is killed at its budget', () => {
-  it('WorkspaceAdapter: a hung rev-parse dies at the 60s budget after the configuration check and the inspection fails, never succeeds', async () => {
+  it('WorkspaceAdapter: a hung rev-parse dies at the 60s budget after the configuration and index reads and the inspection fails, never succeeds', async () => {
     const child = hungChild(42_428);
     const spawnMock = vi.fn((_file: string, args: readonly string[]) =>
-      args.includes('config') ? quickChild(42_430) : child,
+      args.includes('config') ? quickChild(42_430) : args.includes('ls-files') ? quickChild(42_431) : child,
     );
     vi.doMock('node:child_process', () => ({ spawn: spawnMock }));
     vi.useFakeTimers();
@@ -1218,10 +1218,11 @@ describe('a hung command through an adapter is killed at its budget', () => {
       await vi.advanceTimersByTimeAsync(1);
       expect(child.kill).toHaveBeenCalledWith('SIGTERM');
       await expectation;
-      expect(spawnMock).toHaveBeenCalledTimes(2);
+      expect(spawnMock).toHaveBeenCalledTimes(3);
       const spawned = spawnMock.mock.calls.map((call) => call[1] as readonly string[]);
       expect(spawned[0]).toContain('config');
-      expect(spawned[1]).toContain('rev-parse');
+      expect(spawned[1]).toContain('ls-files');
+      expect(spawned[2]).toContain('rev-parse');
     } finally {
       vi.useRealTimers();
       vi.doUnmock('node:child_process');
