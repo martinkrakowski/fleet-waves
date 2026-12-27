@@ -16,7 +16,7 @@ function stamp(overrides: Partial<FileStamp> = {}): FileStamp {
 
 const FILE = '/example/store.json';
 
-const STORE_KINDS = ['owner-item', 'plan', 'merge', 'forge-observation'];
+const STORE_KINDS = ['owner-item', 'plan', 'merge', 'forge-observation', 'request'];
 
 describe('feed kinds', () => {
   it.each(STORE_KINDS)('a %s signal appends one entry', (kind) => {

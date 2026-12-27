@@ -454,7 +454,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     : await ctx.deps.freeSeatBar(record.workOrderId, record.round > 0 || state === 'fixing' ? 'fix' : 'implementer');
   const inexpressibleSeatIds = await inexpressibleSeatIdsOf(ctx, record, state, entries, attemptRecords);
   // Turned-off review seats only: a seat that is merely unreachable is the review's own backoff to handle.
-  const turnedOffReviewSeats = ctx.deps.turnedOffSeats?.('reviewer', new Date().toISOString()).off ?? [];
+  const turnedOffReviewSeats = ctx.deps.turnedOffSeats?.('reviewer', request.nowIso).off ?? [];
   const review = reviewFactsOf(ctx, record, state, entries, head12, attemptRecords, turnedOffReviewSeats);
 
   // GD1: the gate facts a re-gate of a clean gate-driven fix round reads.

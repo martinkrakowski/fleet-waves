@@ -42,6 +42,8 @@ import {
 import type {
   OrchestratorJournalWrite,
   OrchestratorTickJournalPort,
+  OrchestratorTickListRead,
+  OrchestratorTickRead,
   OrchestratorTickRecord,
 } from '../../application/ports/out/OrchestratorTickJournalPort.out-port.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
@@ -161,10 +163,7 @@ export function supportsPersistentOrchestratorTickJournal(): boolean {
   return DESCRIPTOR_PATHS_SUPPORTED;
 }
 
-export interface OrchestratorTickListDiagnostics {
-  readonly records: readonly OrchestratorTickRecord[];
-  /** Unterminated final lines skipped (unconfirmed appends). */
-  readonly skippedMalformedLines: number;
+export interface OrchestratorTickListDiagnostics extends OrchestratorTickListRead {
   /** Returned records that had a credential-shaped text replaced by the marker. */
   readonly redactedRecords: number;
 }
@@ -758,12 +757,16 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
   }
 
   async get(tickId: string): Promise<OrchestratorTickRecord | null> {
+    return (await this.getWithDiagnostics(tickId)).record;
+  }
+
+  async getWithDiagnostics(tickId: string): Promise<OrchestratorTickRead> {
     if (!isTickId(tickId)) {
-      return null;
+      return { record: null, skippedMalformedLines: 0 };
     }
     try {
       const found: { value: JournalEntry | null } = { value: null };
-      await this.scanJournal({
+      const skippedMalformedLines = await this.scanJournal({
         // Newest day file first: the first file that holds the id holds its newest record.
         skipsDay: () => found.value !== null,
         entry: (entry) => {
@@ -780,7 +783,8 @@ export class FileOrchestratorTickJournalAdapter implements OrchestratorTickJourn
         },
         fileEnd: () => undefined,
       });
-      return found.value === null ? null : frozenCopy(found.value.record);
+      const record = found.value === null ? null : frozenCopy(found.value.record);
+      return { record, skippedMalformedLines };
     } catch (error: unknown) {
       if (
         error instanceof OrchestratorTickJournalUnreadableError ||
