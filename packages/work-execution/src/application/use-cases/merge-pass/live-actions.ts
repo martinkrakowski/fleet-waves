@@ -19,6 +19,7 @@ import {
   LANE_RUN_JOURNAL_ENTRY_VERSION,
   LANE_RUN_JOURNAL_REFUSALS,
   readLaneRunJournalEntry,
+  snapshotLiveJournalEntry,
 } from '../../../domain/lane-run-journal.js';
 import type { MergeKeyRetryProof } from '../../../domain/lane-run-keys.js';
 import { buildMergeKey, head12Of } from '../../../domain/lane-run-keys.js';
@@ -419,7 +420,7 @@ async function appendEntry(
     const outcome = isRecord(appended) ? appended['outcome'] : null;
     if (isRecord(appended) && outcome === 'appended') {
       // Only an answer that carries back the very entry we submitted proves it is durable.
-      const stored = readLaneRunJournalEntry(appended['entry']);
+      const stored = readLaneRunJournalEntry(snapshotLiveJournalEntry(appended['entry'], deps.isProxy));
       return stored.ok && isSameEntry(stored.entry, entry) ? { ok: true } : { ok: false, refusal: null };
     }
     const reason = isRecord(appended) && outcome === 'refused' ? appended['reason'] : null;
@@ -471,7 +472,7 @@ async function listKey(
     // A record that does not read cannot prove the key unused: fail closed, never act on it.
     const records: LaneRunJournalEntryRecord[] = [];
     for (const item of entries as readonly unknown[]) {
-      const read = readLaneRunJournalEntry(item);
+      const read = readLaneRunJournalEntry(snapshotLiveJournalEntry(item, deps.isProxy));
       if (!read.ok || read.entry.key !== key) {
         return null;
       }

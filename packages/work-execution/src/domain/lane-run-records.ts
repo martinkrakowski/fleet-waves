@@ -15,7 +15,7 @@ import type { LaneRunParkFindingView } from './park-findings-view.js';
 import { copyParkFinding, copyParkFindings } from './park-findings-view.js';
 import type { LaneRunParkClass } from './park-class.js';
 import { snapshotPlainDataRecord } from './plain-record-reads.js';
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS } from '@fleet/shared';
 
 export const LANE_RUN_RECORD_VERSION = 1 as const;
 
@@ -91,6 +91,49 @@ export function parseLaneRunFanOutMode(value: unknown): LaneRunFanOutMode | unde
 
 /** `run-` followed by a ULID: no `/` or `@`, so it can never break a key. */
 export const LANE_RUN_ID_PATTERN = /^run-[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
+
+/** The prefix of every branch a conducted run works on. */
+export const CONDUCTOR_BRANCH_PREFIX = 'fleet/';
+
+/** A conducted branch named after the run it was created for. */
+export const LANE_RUN_BRANCH_PATTERN = /^fleet\/(run-[0-7][0-9A-HJKMNP-TV-Z]{25})$/;
+
+const CONDUCTOR_BRANCH_MIN_LENGTH = 7;
+const CONDUCTOR_BRANCH_MAX_LENGTH = 200;
+
+/**
+ * An existing `fleet/` branch a run may be started from: 7 to 200 characters,
+ * a name `isSafeLaneBranchName` accepts (its character list already leaves out
+ * whitespace, control characters, `\` and `@{`), no `//`, a remainder that
+ * does not start with `.` and is not all digits, and no secret-shaped value.
+ * A value that is not a string is `false`; never throws. The length is checked
+ * before any pattern runs.
+ */
+export function isSafeConductorBranch(branch: unknown): branch is string {
+  if (
+    typeof branch !== 'string' ||
+    branch.length < CONDUCTOR_BRANCH_MIN_LENGTH ||
+    branch.length > CONDUCTOR_BRANCH_MAX_LENGTH ||
+    !branch.startsWith(CONDUCTOR_BRANCH_PREFIX) ||
+    !isSafeLaneBranchName(branch) ||
+    branch.includes('//')
+  ) {
+    return false;
+  }
+  const remainder = branch.slice(CONDUCTOR_BRANCH_PREFIX.length);
+  return (
+    !remainder.startsWith('.') &&
+    !/^\d+$/.test(remainder) &&
+    !LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(branch))
+  );
+}
+
+/** The run id a `fleet/<runId>` branch names, else `undefined`. Never throws. */
+export function resumedRunIdFromBranch(branch: unknown): string | undefined {
+  return typeof branch === 'string' && LANE_RUN_BRANCH_PATTERN.test(branch)
+    ? branch.slice(CONDUCTOR_BRANCH_PREFIX.length)
+    : undefined;
+}
 
 /**
  * The action steps that carry a step key (plan §3.2, §3.3). `prepare` mints a fresh attempt for
