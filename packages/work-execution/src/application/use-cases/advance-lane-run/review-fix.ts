@@ -30,7 +30,7 @@ import { isOwnedPath } from '../../../domain/park-class.js';
 import { failingTestReportsOf, failingTestReportText } from '../../../domain/gate-failure-report.js';
 import type { FailingTestReport } from '../../../domain/gate-failure-report.js';
 import { outsideOwnedBriefText, outsideOwnedGateOf, parkFailingOutsideOwned } from './outside-owned.js';
-import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
+import { isNonFinalLaneRunOutcome, type LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { LaneRunReviewKind } from '../../../domain/lane-run-review-facts.js';
 import {
   isLaneRunReviewUnreachableDetail,
@@ -957,8 +957,9 @@ export async function performReview(
   // retry key; when every key is taken, park `review-seat-unavailable` (CB43;
   // a wait with no timer would never end).
   let key = decision.key;
+  let entries: readonly LaneRunJournalEntryRecord[] = [];
   try {
-    const entries = await ctx.deps.runJournal.listForRun(record.runId);
+    entries = await ctx.deps.runJournal.listForRun(record.runId);
     // CB43: one generation (since the latest review-retry resume) spends at most a fixed key
     // budget across every seat and key, checked before any dispatch (a seat moved by the
     // fall-through gets no fresh budget), so a resume always starts with keys left.
@@ -1059,7 +1060,10 @@ export async function performReview(
   }
 
   const reviewDecision = key === decision.key ? decision : { ...decision, key };
-  const requestId = reviewJobs === null ? 'review-' + ctx.deps.newUlid() : detachedRequestIdOf(ctx, reviewDecision.key);
+  const requestId =
+    reviewJobs === null
+      ? inlineReviewRequestIdOf(ctx, record, reviewDecision, latest.id, head, reviewerModel, entries)
+      : detachedRequestIdOf(ctx, reviewDecision.key);
   if (reviewJobs !== null) {
     const wait = await detachedReviewWaitOf(reviewJobs, reviewerSeatId, requestId, staggered);
     if (wait !== null) {
@@ -1320,6 +1324,75 @@ function detachedReviewJobsOf(ctx: AdvanceStepContext): ReviewJobPort | null {
 function detachedRequestIdOf(ctx: AdvanceStepContext, key: string): string {
   const digest = ctx.deps.computeDigest?.(key) ?? '';
   return 'review-' + (/^[0-9a-f]{64}$/.test(digest) ? digest.slice(0, 26).toUpperCase() : ctx.deps.newUlid());
+}
+
+const INLINE_REVIEW_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+
+/**
+ * True when `id` is already spent: an intent carries it, and its key has no
+ * final result or its latest final result is anything but `review-passed`.
+ */
+function inlineReviewRequestIdSpent(entries: readonly LaneRunJournalEntryRecord[], id: string): boolean {
+  for (const intent of entries) {
+    if (intent.kind !== 'intent' || intent.mintedId !== id) {
+      continue;
+    }
+    let latestFinal: LaneRunJournalEntryRecord | null = null;
+    for (const entry of entries) {
+      if (entry.kind === 'result' && entry.key === intent.key && !isNonFinalLaneRunOutcome(entry.outcome)) {
+        latestFinal = entry;
+      }
+    }
+    if (latestFinal === null || latestFinal.reasonCode !== 'review-passed') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The deterministic inline review id: `review-` plus 26 upper-case hex of the
+ * digest over the reviewed identity and the lowest `n` whose id is not spent.
+ * Without a usable digest, the random id as before.
+ */
+function inlineReviewRequestIdOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  reviewDecision: ActDecision,
+  attemptId: string,
+  head: string,
+  reviewerModel: string,
+  entries: readonly LaneRunJournalEntryRecord[],
+): string {
+  const digest = ctx.deps.computeDigest;
+  const head12 = head12Of(head);
+  if (digest === undefined || head12 === null) {
+    return 'review-' + ctx.deps.newUlid();
+  }
+  const intentCount = entries.filter((entry) => entry.kind === 'intent').length;
+  for (let n = 0; n <= intentCount; n += 1) {
+    const content = [
+      'lane-review',
+      record.runId,
+      attemptId,
+      String(reviewDecision.round),
+      reviewDecision.step,
+      String(reviewDecision.seatIndex),
+      head12,
+      reviewerModel,
+      record.runPolicyRevision,
+      String(n),
+    ].join('|');
+    const computed = digest(content);
+    if (!INLINE_REVIEW_DIGEST_PATTERN.test(computed)) {
+      return 'review-' + ctx.deps.newUlid();
+    }
+    const id = 'review-' + computed.slice(0, 26).toUpperCase();
+    if (!inlineReviewRequestIdSpent(entries, id)) {
+      return id;
+    }
+  }
+  return 'review-' + ctx.deps.newUlid();
 }
 
 /** Null when the review holds a slot and may open its session now; else the wait. A throwing port is a full one. */
