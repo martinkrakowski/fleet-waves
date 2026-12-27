@@ -14,9 +14,10 @@
  * Every port answer is untrusted too: it is shown to `isProxy` and copied once
  * through the shared plain-data readers before a field is used. A repository
  * that throws is `unavailable`; an answer, row or nested record that is not
- * plain data, or that names another record than the one asked for, is
- * `unreadable-input`; a field value the derivation rejects keeps the
- * derivation's own reason. A receipt port that is absent, `unavailable`,
+ * plain data, that lacks a field its type requires and this read uses, or that
+ * names another record than the one asked for, is `unreadable-input`; a list
+ * over its declared limit is `too-large`; a field value the derivation rejects
+ * keeps the derivation's own reason. A receipt port that is absent, `unavailable`,
  * throwing or malformed in any way records the head as unavailable (read as
  * `unknown`), never `none`.
  */
@@ -29,6 +30,7 @@ import type {
   ReadLaneHistoryRequest,
   ReadLaneHistoryResult,
 } from '../ports/in/ReadLaneHistoryPort.in-port.js';
+import { LIST_WORK_ORDERS_MAX_RECORDS } from '../ports/in/ListWorkOrdersPort.in-port.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { AcceptanceReceiptReadPort } from '../ports/out/AcceptanceReceiptReadPort.out-port.js';
 import type { LanePlanRepositoryPort } from '../ports/out/LanePlanRepositoryPort.out-port.js';
@@ -39,8 +41,10 @@ import {
   deriveLaneHistory,
 } from '../../domain/lane-history.js';
 import {
+  LANE_PLAN_LIMITS,
   PLAN_ID_PATTERN,
   PLAN_PROJECT_ID_PATTERN,
+  PLANNED_LANE_MAX_ALIASES,
   PLANNED_LANE_ID_PATTERN,
 } from '../../domain/lane-plan-records.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
@@ -70,7 +74,7 @@ const REQUEST_LIMITS = {
 export interface ReadLaneHistoryDependencies {
   readonly workOrderRepo: Pick<WorkOrderRepositoryPort, 'findWorkOrderById' | 'listWorkOrdersByProject'>;
   readonly attemptRepo: Pick<AttemptRepositoryPort, 'listAttemptsByWorkOrder'>;
-  /** Absent means no plan entry lookup: a plan lane is then resolved by `planRef` alone. */
+  /** Absent means a plan lane is `unavailable`: its former ids, and so its whole history, are not known. */
   readonly lanePlanRepo?: Pick<LanePlanRepositoryPort, 'findLanePlan'>;
   /** Absent means every head is recorded unavailable and reads `unknown`. */
   readonly receipts?: Pick<AcceptanceReceiptReadPort, 'readReceiptsForHead'>;
@@ -183,13 +187,22 @@ function recordOf(value: unknown, isProxy: IsProxy): Record<string, unknown> | n
   }
 }
 
-/** `recordOf` for an optional field: an absent value is `null`, a malformed one is a refusal. */
-function optionalRecordOf(value: unknown, isProxy: IsProxy): Read<Record<string, unknown> | null> {
+/** Whether a record has every field its type requires; `null` counts as present, `undefined` does not. */
+function hasFields(record: Record<string, unknown>, required: readonly string[]): boolean {
+  return required.every((key) => record[key] !== undefined);
+}
+
+/** `recordOf` for an optional field: an absent value is `null`; a malformed one, or one without a required field, is a refusal. */
+function optionalRecordOf(
+  value: unknown,
+  isProxy: IsProxy,
+  required: readonly string[],
+): Read<Record<string, unknown> | null> {
   if (value === undefined || value === null) {
     return { ok: true, value: null };
   }
   const record = recordOf(value, isProxy);
-  return record === null ? UNREADABLE : { ok: true, value: record };
+  return record === null || !hasFields(record, required) ? UNREADABLE : { ok: true, value: record };
 }
 
 /** The elements of a dense array of a port answer; more than `cap` is `too-large`. */
@@ -222,7 +235,7 @@ function workOrderRowOf(value: unknown, isProxy: IsProxy): WorkOrderRow | null {
   if (record === null || typeof record.id !== 'string' || typeof record.projectId !== 'string') {
     return null;
   }
-  const planRef = optionalRecordOf(record.planRef, isProxy);
+  const planRef = optionalRecordOf(record.planRef, isProxy, []);
   if (!planRef.ok) {
     return null;
   }
@@ -233,30 +246,60 @@ function workOrderRowOf(value: unknown, isProxy: IsProxy): WorkOrderRow | null {
   return { id: record.id, projectId: record.projectId, planRef: ref };
 }
 
-/** One planned lane of a stored plan: its id and its former ids; null when it is malformed. */
-function plannedLaneOf(
-  value: unknown,
-  isProxy: IsProxy,
-): { readonly laneId: string; readonly aliases: readonly string[] } | null {
+/** Every id of one planned lane of a stored plan: its own, then its former ones. */
+function plannedLaneIdsOf(value: unknown, isProxy: IsProxy): Read<readonly unknown[]> {
   const record = recordOf(value, isProxy);
-  if (record === null || typeof record.laneId !== 'string') {
-    return null;
+  if (record === null) {
+    return UNREADABLE;
   }
-  const aliases = rowsOf(record.aliases, isProxy, Number.MAX_SAFE_INTEGER);
-  if (!aliases.ok || !aliases.value.every((alias) => typeof alias === 'string')) {
-    return null;
+  const aliases = rowsOf(record.aliases, isProxy, PLANNED_LANE_MAX_ALIASES);
+  if (!aliases.ok) {
+    return aliases;
   }
-  return { laneId: record.laneId, aliases: aliases.value as readonly string[] };
+  const ids = [record.laneId, ...aliases.value];
+  return ids.every((id) => typeof id === 'string') ? { ok: true, value: ids } : UNREADABLE;
 }
 
-/** The usage fields the derivation reads; an absent number stays `null`, which reads as not known. */
+/**
+ * Every id of the planned lane that has `laneId` now or had it before; null when
+ * there is none. An id that occurs twice names no single lane and is refused.
+ */
+function laneIdsIn(lanes: readonly unknown[], laneId: string, isProxy: IsProxy): Read<readonly unknown[] | null> {
+  const seen = new Set<unknown>();
+  let found: readonly unknown[] | null = null;
+  for (const value of lanes) {
+    const ids = plannedLaneIdsOf(value, isProxy);
+    if (!ids.ok) {
+      return ids;
+    }
+    for (const id of ids.value) {
+      if (seen.has(id)) {
+        return UNREADABLE;
+      }
+      seen.add(id);
+    }
+    if (ids.value.includes(laneId)) {
+      found = ids.value;
+    }
+  }
+  return { ok: true, value: found };
+}
+
+/** The attempt fields this read uses whose type requires them; `runner`, `seatSelection`, `usage` and `stopReason` are optional. */
+const ATTEMPT_FIELDS: readonly string[] = [
+  'id', 'kind', 'fixNumber', 'priorAttemptId', 'state', 'createdAtIso', 'artifacts',
+];
+const USAGE_FIELDS: readonly string[] = ['source', 'costUsd', 'steps', 'tokensInput', 'tokensOutput'];
+
+/** The usage fields the derivation reads; a number that is not known stays `null`. */
 function usageInputOf(usage: Record<string, unknown>): Record<string, unknown> {
   return {
     source: usage.source,
-    costUsd: usage.costUsd ?? null,
-    steps: usage.steps ?? null,
-    tokensInput: usage.tokensInput ?? null,
-    tokensOutput: usage.tokensOutput ?? null,
+    costUsd: usage.costUsd,
+    steps: usage.steps,
+    tokensInput: usage.tokensInput,
+    tokensOutput: usage.tokensOutput,
+    // Not on records written before the field existed.
     runnerMinutes: usage.runnerMinutes ?? null,
   };
 }
@@ -265,18 +308,18 @@ function usageInputOf(usage: Record<string, unknown>): Record<string, unknown> {
  * One attempt as `deriveLaneHistory` reads it, built field by field: exactly
  * the fields the derivation parses, so no worktree path, brief digest or other
  * stored text is copied over. The values stay unjudged here, the derivation
- * validates them. Null when the row is no plain record, belongs to another
- * work order, or holds a malformed nested record.
+ * validates them. Null when the row is no plain record, lacks a required
+ * field, belongs to another work order, or holds a malformed nested record.
  */
 function attemptInputOf(value: unknown, workOrderId: string, isProxy: IsProxy): Record<string, unknown> | null {
   const record = recordOf(value, isProxy);
-  if (record?.workOrderId !== workOrderId) {
+  if (record?.workOrderId !== workOrderId || !hasFields(record, ATTEMPT_FIELDS)) {
     return null;
   }
-  const artifacts = optionalRecordOf(record.artifacts, isProxy);
-  const seat = optionalRecordOf(record.seatSelection, isProxy);
-  const runner = optionalRecordOf(record.runner, isProxy);
-  const usage = optionalRecordOf(record.usage, isProxy);
+  const artifacts = optionalRecordOf(record.artifacts, isProxy, ['headCommit']);
+  const seat = optionalRecordOf(record.seatSelection, isProxy, ['role', 'model']);
+  const runner = optionalRecordOf(record.runner, isProxy, ['model']);
+  const usage = optionalRecordOf(record.usage, isProxy, USAGE_FIELDS);
   if (!artifacts.ok || !seat.ok || !runner.ok || !usage.ok) {
     return null;
   }
@@ -284,13 +327,12 @@ function attemptInputOf(value: unknown, workOrderId: string, isProxy: IsProxy): 
     id: record.id,
     kind: record.kind,
     fixNumber: record.fixNumber,
-    priorAttemptId: record.priorAttemptId ?? null,
+    priorAttemptId: record.priorAttemptId,
     state: record.state,
     createdAtIso: record.createdAtIso,
     stopReason: parseStopReason(record.stopReason),
-    seatSelection: seat.value && { role: seat.value.role ?? null, model: seat.value.model ?? null },
-    runner: runner.value && { model: runner.value.model ?? null },
-    // A record of artifacts without a head stays malformed; it never reads as "no head".
+    seatSelection: seat.value && { role: seat.value.role, model: seat.value.model },
+    runner: runner.value && { model: runner.value.model },
     artifacts: artifacts.value && { headCommit: artifacts.value.headCommit },
     usage: usage.value && usageInputOf(usage.value),
   };
@@ -422,10 +464,11 @@ export class ReadLaneHistoryUseCase implements ReadLaneHistoryPort {
   }
 
   /**
-   * The work orders of a plan lane, by `planRef` and the lane's own id and
-   * aliases; null when there is neither a plan entry nor a work order. The
-   * store's narrowing to the project is checked again on every row. A malformed
-   * row refuses the read: it could be a work order of this very lane.
+   * The work orders of a plan lane, by `planRef` and every id of the lane; null
+   * when there is neither a plan entry nor a work order. The store's narrowing
+   * to the project is checked again on every row. A malformed or repeated row
+   * refuses the read: it could be a work order of this very lane. A lane with
+   * more work orders than a history may hold attempts is `too-large`.
    */
   private async resolvePlanLane(
     deps: ReadLaneHistoryDependencies,
@@ -439,17 +482,19 @@ export class ReadLaneHistoryUseCase implements ReadLaneHistoryPort {
     if (!answer.ok) {
       return answer;
     }
-    const rows = rowsOf(answer.value, deps.isProxy, Number.MAX_SAFE_INTEGER);
+    const rows = rowsOf(answer.value, deps.isProxy, LIST_WORK_ORDERS_MAX_RECORDS);
     if (!rows.ok) {
       return rows;
     }
-    const laneIds = new Set<unknown>([lane.laneId, ...(entry.value ?? [])]);
+    const laneIds = new Set<unknown>(entry.value ?? [lane.laneId]);
+    const seen = new Set<string>();
     const workOrderIds: string[] = [];
     for (const value of rows.value) {
       const row = workOrderRowOf(value, deps.isProxy);
-      if (row === null) {
+      if (row === null || seen.has(row.id)) {
         return UNREADABLE;
       }
+      seen.add(row.id);
       const ref = row.planRef;
       if (
         ref !== null &&
@@ -461,21 +506,24 @@ export class ReadLaneHistoryUseCase implements ReadLaneHistoryPort {
         workOrderIds.push(row.id);
       }
     }
+    if (workOrderIds.length > LANE_HISTORY_MAX_ATTEMPTS) {
+      return TOO_LARGE;
+    }
     const unknownLane = workOrderIds.length === 0 && entry.value === null;
     return { ok: true, value: unknownLane ? null : workOrderIds };
   }
 
   /**
-   * The former ids of the planned lane, or null when the plan has no entry for
-   * it. An absent plan repository means no entry lookup and no entry.
+   * Every id of the planned lane the request names, or null when there is no
+   * such plan or the plan has no such lane.
    */
   private async readPlanEntry(
     deps: ReadLaneHistoryDependencies,
     lane: ValidatedLane & { kind: 'plan' },
-  ): Promise<Read<readonly string[] | null>> {
+  ): Promise<Read<readonly unknown[] | null>> {
     const lanePlanRepo = deps.lanePlanRepo;
     if (lanePlanRepo === undefined) {
-      return { ok: true, value: null };
+      return UNAVAILABLE;
     }
     const answer = await ask(() => lanePlanRepo.findLanePlan(lane.projectId, lane.planId));
     if (!answer.ok) {
@@ -488,21 +536,8 @@ export class ReadLaneHistoryUseCase implements ReadLaneHistoryPort {
     if (plan?.projectId !== lane.projectId || plan.planId !== lane.planId) {
       return UNREADABLE;
     }
-    const lanes = rowsOf(plan.lanes, deps.isProxy, Number.MAX_SAFE_INTEGER);
-    if (!lanes.ok) {
-      return lanes;
-    }
-    let aliases: readonly string[] | null = null;
-    for (const value of lanes.value) {
-      const planned = plannedLaneOf(value, deps.isProxy);
-      if (planned === null) {
-        return UNREADABLE;
-      }
-      if (planned.laneId === lane.laneId) {
-        aliases = planned.aliases;
-      }
-    }
-    return { ok: true, value: aliases };
+    const lanes = rowsOf(plan.lanes, deps.isProxy, LANE_PLAN_LIMITS.lanes);
+    return lanes.ok ? laneIdsIn(lanes.value, lane.laneId, deps.isProxy) : lanes;
   }
 
   /** The attempts of every work order; the cap counts all of them together. */

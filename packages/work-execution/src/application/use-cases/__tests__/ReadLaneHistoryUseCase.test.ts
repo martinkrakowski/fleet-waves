@@ -22,6 +22,8 @@ import {
   LANE_HISTORY_MAX_ATTEMPTS,
   LANE_HISTORY_MAX_RECEIPTS_PER_ATTEMPT,
 } from '../../../domain/lane-history.js';
+import { LANE_PLAN_LIMITS, PLANNED_LANE_MAX_ALIASES } from '../../../domain/lane-plan-records.js';
+import { LIST_WORK_ORDERS_MAX_RECORDS } from '../../ports/in/ListWorkOrdersPort.in-port.js';
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 
 const BASE_COMMIT = 'b'.repeat(40);
@@ -202,6 +204,11 @@ function makeDeps(config: {
   return { ...deps, calls };
 }
 
+/** A work order registered under one lane id of the plan. */
+function ofLane(id: string, laneId: string): WorkOrderRecord {
+  return makeWorkOrder({ id, laneId, planRef: { projectId: PROJECT, planId: PLAN_ID, laneId } });
+}
+
 /** A plain, valid work-order lane request. */
 function workOrderLane(): { lane: { kind: 'work-order'; projectId: string; workOrderId: string } } {
   return { lane: { kind: 'work-order', projectId: PROJECT, workOrderId: 'wo-1' } };
@@ -231,9 +238,7 @@ describe('ReadLaneHistoryUseCase', () => {
   });
 
   it('reads one lane through both entry points', async () => {
-    const attempt = makeAttempt({
-      artifacts: ARTIFACTS,
-    });
+    const attempt = makeAttempt({ artifacts: ARTIFACTS });
     const { useCase, calls } = setUp({
       workOrders: [makeWorkOrder()],
       attemptsByWorkOrder: new Map([['wo-1', [attempt]]]),
@@ -368,30 +373,26 @@ describe('ReadLaneHistoryUseCase', () => {
     expect(calls.readReceipts).toBe(0);
   });
 
-  it('resolves a plan lane by planRef and the planned lane aliases', async () => {
-    const aliasOrder = makeWorkOrder({
-      id: 'wo-old',
-      laneId: 'lane-old',
-      planRef: { projectId: PROJECT, planId: PLAN_ID, laneId: 'lane-old' },
-    });
-    const aliasAttempt = makeAttempt({
-      id: 'a-old',
-      workOrderId: 'wo-old',
-      artifacts: { ...ARTIFACTS, headCommit: HEAD_B },
-    });
+  it.each(['lane-1', 'lane-old'])('resolves a plan lane by planRef and the planned lane aliases, asked for as %s', async (laneId) => {
+    const attemptOf = (id: string, workOrderId: string, headCommit: string): AttemptRecord =>
+      makeAttempt({ id, workOrderId, artifacts: { ...ARTIFACTS, headCommit } });
     const { useCase, calls } = setUp({
-      workOrders: [aliasOrder],
-      attemptsByWorkOrder: new Map([['wo-old', [aliasAttempt]]]),
+      workOrders: [ofLane('wo-old', 'lane-old'), ofLane('wo-new', 'lane-1'), ofLane('wo-other', 'lane-2')],
+      attemptsByWorkOrder: new Map([
+        ['wo-old', [attemptOf('a-old', 'wo-old', HEAD_B)]],
+        ['wo-new', [attemptOf('b-new', 'wo-new', HEAD_A)]],
+      ]),
       plan: makePlan([{ laneId: 'lane-1', aliases: ['lane-old'] }, { laneId: 'lane-2', aliases: [] }]),
     });
-    const result = await useCase.readLaneHistory(planLane());
-    expect(result).toMatchObject({ outcome: 'found' });
-    if (result.outcome !== 'found') {
-      throw new Error('unreachable');
-    }
-    expect(result.history.attempts.map((attempt) => attempt.attemptId)).toEqual(['a-old']);
-    expect(result.history.heads[0]?.headCommit).toBe(HEAD_B);
-    expect(calls.listAttempts).toBe(1);
+    // A former id names the same lane, so the whole history is the answer to both.
+    expect(await useCase.readLaneHistory(planLane(laneId))).toMatchObject({
+      outcome: 'found',
+      history: {
+        attempts: [{ attemptId: 'a-old' }, { attemptId: 'b-new' }],
+        heads: [{ headCommit: HEAD_B }, { headCommit: HEAD_A }],
+      },
+    });
+    expect(calls.listAttempts).toBe(2);
   });
 
   it('answers not-found for an unknown lane', async () => {
@@ -419,48 +420,21 @@ describe('ReadLaneHistoryUseCase', () => {
   });
 
   it('keeps a failed read apart from an empty lane', async () => {
-    // A throwing work-order read is `unavailable`, not `not-found`.
-    const findThrows = setUp({ findWorkOrderThrows: true, withPlanRepo: false });
-    expect(await findThrows.useCase.readLaneHistory(workOrderLane())).toEqual({
-      outcome: 'refused',
-      reason: 'unavailable',
-    });
-    // A non-array work-order list answer is `unreadable-input`.
-    const badList = setUp({ workOrdersAnswer: { notAnArray: true }, plan: null });
-    expect(await badList.useCase.readLaneHistory(planLane())).toEqual({
-      outcome: 'refused',
-      reason: 'unreadable-input',
-    });
-    // A throwing attempt read is `unavailable`, not an empty history.
-    const attemptsThrow = setUp({
-      workOrders: [makeWorkOrder()],
-      listAttemptsThrows: true,
-      withPlanRepo: false,
-    });
-    expect(await attemptsThrow.useCase.readLaneHistory(workOrderLane())).toEqual({
-      outcome: 'refused',
-      reason: 'unavailable',
-    });
-    // A throwing plan read is `unavailable`.
-    const planThrows = setUp({ findLanePlanThrows: true });
-    expect(await planThrows.useCase.readLaneHistory(planLane())).toEqual({
-      outcome: 'refused',
-      reason: 'unavailable',
-    });
-    // A non-array attempt answer is `unreadable-input`, never an empty lane.
-    const attemptsNotArray = setUp({
-      workOrders: [makeWorkOrder()],
-      attemptsAnswer: { nope: true },
-      withPlanRepo: false,
-    });
-    expect(await attemptsNotArray.useCase.readLaneHistory(workOrderLane())).toEqual({
-      outcome: 'refused',
-      reason: 'unreadable-input',
-    });
-    // Contrast: a genuinely empty lane is found with an empty history.
-    const empty = setUp({ workOrders: [makeWorkOrder()], withPlanRepo: false });
-    const found = await empty.useCase.readLaneHistory(workOrderLane());
-    expect(found).toMatchObject({ outcome: 'found', history: { attempts: [], heads: [] } });
+    const lanes = { 'work-order': workOrderLane(), plan: planLane() };
+    const reads: readonly (readonly [keyof typeof lanes, Parameters<typeof makeDeps>[0], unknown])[] = [
+      ['work-order', { findWorkOrderThrows: true }, refusedAs('unavailable')],
+      ['work-order', { workOrders: [makeWorkOrder()], listAttemptsThrows: true }, refusedAs('unavailable')],
+      ['plan', { findLanePlanThrows: true }, refusedAs('unavailable')],
+      ['plan', { plan: null, listWorkOrdersThrows: true }, refusedAs('unavailable')],
+      // Without the plan store the former ids of the lane are not known.
+      ['plan', { workOrders: [ofLane('wo-1', 'lane-1')], withPlanRepo: false }, refusedAs('unavailable')],
+      ['plan', { plan: null, workOrdersAnswer: { notAnArray: true } }, refusedAs('unreadable-input')],
+      // Contrast: a genuinely empty lane is found with an empty history.
+      ['work-order', { workOrders: [makeWorkOrder()] }, { outcome: 'found', history: { schemaVersion: 1, attempts: [], heads: [] } }],
+    ];
+    for (const [kind, config, expected] of reads) {
+      expect(await setUp(config).useCase.readLaneHistory(lanes[kind])).toEqual(expected);
+    }
   });
 
   it('refuses too many attempts', async () => {
@@ -471,9 +445,7 @@ describe('ReadLaneHistoryUseCase', () => {
       );
     const half = Math.floor(LANE_HISTORY_MAX_ATTEMPTS / 2);
     const twoOrders = (secondCount: number): Parameters<typeof makeDeps>[0] => ({
-      workOrders: ['lane-1', 'lane-2', 'lane-3'].map((laneId, index) =>
-        makeWorkOrder({ id: `wo-${index + 1}`, laneId, planRef: { projectId: PROJECT, planId: PLAN_ID, laneId } }),
-      ),
+      workOrders: ['lane-1', 'lane-2', 'lane-3'].map((laneId, index) => ofLane(`wo-${index + 1}`, laneId)),
       attemptsByWorkOrder: new Map([
         ['wo-1', attemptsOf('wo-1', half)],
         ['wo-2', attemptsOf('wo-2', secondCount)],
@@ -501,44 +473,21 @@ describe('ReadLaneHistoryUseCase', () => {
   });
 
   it('never reads a failed receipt read as none', async () => {
-    const attempt = makeAttempt({
-      artifacts: ARTIFACTS,
-    });
-    const config = {
-      workOrders: [makeWorkOrder()],
-      attemptsByWorkOrder: new Map([['wo-1', [attempt]]]),
-      withPlanRepo: false,
-    };
-    // A throwing receipt read.
-    const throwing = setUp({ ...config, receiptOutcome: 'throw' });
-    const thrown = await throwing.useCase.readLaneHistory(workOrderLane());
-    expect(thrown).toMatchObject({ outcome: 'found' });
-    if (thrown.outcome !== 'found') {
-      throw new Error('unreachable');
+    const readings = [
+      [{ receiptOutcome: 'throw' }, 'unknown'],
+      [{ receiptOutcome: 'unavailable' }, 'unknown'],
+      [{ withReceipts: false }, 'unknown'],
+      // Contrast: a `none` answer reads `none`, which is not `unknown`.
+      [{ receiptOutcome: 'none' }, 'none'],
+    ] as const;
+    for (const [config, reviewStatus] of readings) {
+      const attemptsAnswer = [makeAttempt({ artifacts: ARTIFACTS })];
+      const { useCase } = setUp({ workOrders: [makeWorkOrder()], attemptsAnswer, ...config });
+      expect(await useCase.readLaneHistory(workOrderLane())).toMatchObject({
+        outcome: 'found',
+        history: { heads: [{ headCommit: HEAD_A, reviewStatus, rounds: [] }] },
+      });
     }
-    expect(thrown.history.heads[0]?.reviewStatus).toBe('unknown');
-    expect(thrown.history.heads[0]?.rounds).toEqual([]);
-    // An `unavailable` receipt answer.
-    const unavailable = setUp({ ...config, receiptOutcome: 'unavailable' });
-    const unreadable = await unavailable.useCase.readLaneHistory(workOrderLane());
-    if (unreadable.outcome !== 'found') {
-      throw new Error('unreachable');
-    }
-    expect(unreadable.history.heads[0]?.reviewStatus).toBe('unknown');
-    // Contrast: a `none` answer reads `none`, which is not `unknown`.
-    const none = setUp({ ...config, receiptOutcome: 'none' });
-    const empty = await none.useCase.readLaneHistory(workOrderLane());
-    if (empty.outcome !== 'found') {
-      throw new Error('unreachable');
-    }
-    expect(empty.history.heads[0]?.reviewStatus).toBe('none');
-    // An absent receipt port reads unknown, never none.
-    const noPort = setUp({ ...config, withReceipts: false });
-    const absent = await noPort.useCase.readLaneHistory(workOrderLane());
-    if (absent.outcome !== 'found') {
-      throw new Error('unreachable');
-    }
-    expect(absent.history.heads[0]?.reviewStatus).toBe('unknown');
   });
 
   it('refuses a malformed request before reading', async () => {
@@ -568,10 +517,7 @@ describe('ReadLaneHistoryUseCase', () => {
       { lane: { kind: 'work-order', projectId: 'p/1', workOrderId: 'wo-1' } }, // a bad project id
     ];
     for (const request of refusals) {
-      expect(await useCase.readLaneHistory(request as never)).toEqual({
-        outcome: 'refused',
-        reason: 'invalid-request',
-      });
+      expect(await useCase.readLaneHistory(request as never)).toEqual(refusedAs('invalid-request'));
     }
     expect(calls.findWorkOrder).toBe(0);
     expect(calls.listWorkOrders).toBe(0);
@@ -603,10 +549,7 @@ describe('ReadLaneHistoryUseCase', () => {
       { length: -1 },
     ];
     for (const request of refused) {
-      expect(await useCase.readLaneHistory(request as never)).toEqual({
-        outcome: 'refused',
-        reason: 'invalid-request',
-      });
+      expect(await useCase.readLaneHistory(request as never)).toEqual(refusedAs('invalid-request'));
     }
     // An accessor on the lane record is refused, and the getter never runs.
     let getterRan = false;
@@ -624,10 +567,7 @@ describe('ReadLaneHistoryUseCase', () => {
         },
       ),
     };
-    expect(await useCase.readLaneHistory(accessorLane as never)).toEqual({
-      outcome: 'refused',
-      reason: 'invalid-request',
-    });
+    expect(await useCase.readLaneHistory(accessorLane as never)).toEqual(refusedAs('invalid-request'));
     expect(getterRan).toBe(false);
     // A plain accessor property, on the request and on the lane.
     const readWorkOrderId = (): string => {
@@ -646,28 +586,19 @@ describe('ReadLaneHistoryUseCase', () => {
     // array there is refused before a hole could even be reached).
     const holed = new Array(3);
     holed[2] = workOrderLane()['lane'];
-    expect(await useCase.readLaneHistory({ lane: holed } as never)).toEqual({
-      outcome: 'refused',
-      reason: 'invalid-request',
-    });
+    expect(await useCase.readLaneHistory({ lane: holed } as never)).toEqual(refusedAs('invalid-request'));
     // Prototype-polluting keys on the lane record.
     for (const key of ['__proto__', 'constructor', 'prototype']) {
       const polluted = { kind: 'work-order', projectId: PROJECT, workOrderId: 'wo-1' };
       Object.defineProperty(polluted, key, { value: 'x', enumerable: true, writable: true, configurable: true });
-      expect(await useCase.readLaneHistory({ lane: polluted } as never)).toEqual({
-        outcome: 'refused',
-        reason: 'invalid-request',
-      });
+      expect(await useCase.readLaneHistory({ lane: polluted } as never)).toEqual(refusedAs('invalid-request'));
     }
     // A request wide enough to matter is bounded by its own key count.
     const wide: Record<string, unknown> = workOrderLane();
     for (let index = 0; index < 64; index += 1) {
       wide[`extra-${index}`] = index;
     }
-    expect(await useCase.readLaneHistory(wide as never)).toEqual({
-      outcome: 'refused',
-      reason: 'invalid-request',
-    });
+    expect(await useCase.readLaneHistory(wide as never)).toEqual(refusedAs('invalid-request'));
     expect(calls.findWorkOrder).toBe(0);
     expect(calls.listAttempts).toBe(0);
   });
@@ -695,7 +626,11 @@ describe('ReadLaneHistoryUseCase', () => {
     ['a class instance', new Date(0)],
     ['a function', () => ({})],
   ];
+  const ids = (count: number): string[] => Array.from({ length: count }, (_unused, index) => `x-${index}`);
   const refusedAs = (reason: string): unknown => ({ outcome: 'refused', reason });
+  /** One case per key: `record` with that required field missing. */
+  const lacking = (what: string, record: object, keys: readonly string[], wrap: (value: object) => unknown = (value) => value): Case[] =>
+    keys.map((key) => [`${what} without ${key}`, wrap(Object.fromEntries(Object.entries(record).filter(([name]) => name !== key)))]);
   /** `record` with `key` behind a getter that throws when it runs. */
   const withAccessor = (record: object, key: string): unknown =>
     Object.defineProperty({ ...record }, key, {
@@ -706,6 +641,9 @@ describe('ReadLaneHistoryUseCase', () => {
     });
   /** A Proxy that answers exactly like `record`, so only the detector tells them apart. */
   const proxied = (record: object): unknown => new Proxy(record, {});
+
+  /** The usage fields a stored record must have. */
+  const USAGE = { source: 'agy-run', costUsd: 0, steps: null, tokensInput: null, tokensOutput: null };
 
   describe('malformed attempt answers', () => {
     const good = makeAttempt({ id: 'good', artifacts: ARTIFACTS });
@@ -726,6 +664,11 @@ describe('ReadLaneHistoryUseCase', () => {
       ['a runner that is no record', { ...makeAttempt(), runner: [] }],
       ['a seat selection that is no record', { ...makeAttempt(), seatSelection: 'seat' }],
       ['usage that is no record', { ...makeAttempt(), usage: 0 }],
+      ...lacking('an attempt', good, ['id', 'workOrderId', 'kind', 'fixNumber', 'priorAttemptId', 'state', 'createdAtIso', 'artifacts']),
+      ...lacking('artifacts', ARTIFACTS, ['headCommit'], (artifacts) => ({ ...makeAttempt(), artifacts })),
+      ...lacking('a runner', { model: null }, ['model'], (runner) => ({ ...makeAttempt(), runner })),
+      ...lacking('a seat selection', { role: 'fix', model: 'm' }, ['role', 'model'], (seatSelection) => ({ ...makeAttempt(), seatSelection })),
+      ...lacking('usage', USAGE, Object.keys(USAGE), (usage) => ({ ...makeAttempt(), usage })),
       ['a Proxy as artifacts', { ...makeAttempt(), artifacts: proxied(ARTIFACTS) }],
     ])('refuses a row that is %s as unreadable-input', async (_name, row) => {
       expect(await refusal([good, row])).toEqual(refusedAs('unreadable-input'));
@@ -745,7 +688,6 @@ describe('ReadLaneHistoryUseCase', () => {
     it.each<Case>([
       ['an id that is no string', { ...makeAttempt(), id: 42 }],
       ['a head that is no commit', { ...makeAttempt(), artifacts: { ...ARTIFACTS, headCommit: 'main' } }],
-      ['artifacts without a head', { ...makeAttempt(), artifacts: { notes: 'present' } }],
       ['an unknown state', { ...makeAttempt(), state: 'nope' }],
       ['a repeated id', good],
     ])('refuses %s before a receipt is read', async (_name, row) => {
@@ -757,7 +699,7 @@ describe('ReadLaneHistoryUseCase', () => {
     ...NOT_RECORDS.filter(([name]) => name !== 'null'),
     ['a Proxy', proxied(makeWorkOrder())],
     ['an accessor', withAccessor(makeWorkOrder(), 'projectId')],
-    ['a work order without a project', { id: 'wo-1' }],
+    ...lacking('a work order', makeWorkOrder(), ['id', 'projectId']),
     ['another work order', makeWorkOrder({ id: 'wo-9' })],
     ['a work order with a malformed planRef', { ...makeWorkOrder(), planRef: 42 }],
   ])('refuses a work order answer that is %s', async (_name, answer) => {
@@ -769,11 +711,11 @@ describe('ReadLaneHistoryUseCase', () => {
   it.each<Case>([
     ...NOT_RECORDS,
     ['a Proxy', proxied(makeWorkOrder())],
-    ['a work order without an id', { ...makeWorkOrder(), id: undefined }],
-    ['a work order with a partial planRef', { ...makeWorkOrder(), planRef: { projectId: PROJECT, planId: PLAN_ID } }],
+    ['the same work order again', ofLane('wo-1', 'lane-2')],
+    ...lacking('a work order', makeWorkOrder(), ['id', 'projectId']),
+    ...lacking('a planRef', ofLane('wo-2', 'lane-1').planRef ?? {}, ['projectId', 'planId', 'laneId'], (planRef) => ({ ...makeWorkOrder({ id: 'wo-2' }), planRef })),
   ])('refuses a work order list with a row that is %s', async (_name, row) => {
-    const lane = makeWorkOrder({ planRef: { projectId: PROJECT, planId: PLAN_ID, laneId: 'lane-1' } });
-    const { useCase, calls } = setUp({ workOrdersAnswer: [lane, row] });
+    const { useCase, calls } = setUp({ workOrdersAnswer: [ofLane('wo-1', 'lane-1'), row], plan: null });
     expect(await useCase.readLaneHistory(planLane())).toEqual(refusedAs('unreadable-input'));
     expect(calls.listAttempts).toBe(0);
   });
@@ -783,15 +725,31 @@ describe('ReadLaneHistoryUseCase', () => {
     ['a Proxy', proxied(makePlan([]))],
     ['another plan', makePlan([], { planId: 'plan-9' })],
     ['a plan of another project', makePlan([], { projectId: 'proj-b' })],
-    ['a plan without lanes', makePlan(undefined)],
+    ...lacking('a plan', makePlan([]), ['projectId', 'planId', 'lanes']),
     ['a plan with a null lane', makePlan([null])],
-    ['a plan with an unnamed lane', makePlan([{ aliases: [] }])],
-    ['a lane without aliases', makePlan([{ laneId: 'lane-1' }])],
+    ...lacking('a planned lane', { laneId: 'lane-1', aliases: [] }, ['laneId', 'aliases'], (lane) => makePlan([lane])),
+    ['a plan with a lane id twice', makePlan([{ laneId: 'lane-1', aliases: ['lane-old'] }, { laneId: 'lane-1', aliases: [] }])],
+    ['a plan with a former id twice', makePlan([{ laneId: 'lane-1', aliases: ['lane-old'] }, { laneId: 'lane-2', aliases: ['lane-old'] }])],
+    ['a plan with a former id in use', makePlan([{ laneId: 'lane-1', aliases: [] }, { laneId: 'lane-2', aliases: ['lane-1'] }])],
     ['a lane with a malformed alias', makePlan([{ laneId: 'lane-1', aliases: [42] }])],
   ])('refuses a plan answer that is %s, never as not-found', async (_name, plan) => {
     const { useCase, calls } = setUp({ workOrders: [], plan });
     expect(await useCase.readLaneHistory(planLane())).toEqual(refusedAs('unreadable-input'));
     expect(calls.listWorkOrders).toBe(0);
+  });
+
+  it.each<readonly [string, number, (count: number) => Parameters<typeof makeDeps>[0], keyof ReturnType<typeof makeDeps>['calls']]>([
+    ['planned lanes', LANE_PLAN_LIMITS.lanes, (count) => ({ plan: makePlan(ids(count).map((id) => ({ laneId: id, aliases: [] }))) }), 'listWorkOrders'],
+    ['former ids of a lane', PLANNED_LANE_MAX_ALIASES, (count) => ({ plan: makePlan([{ laneId: 'lane-1', aliases: ids(count) }]) }), 'listWorkOrders'],
+    ['work orders in the project', LIST_WORK_ORDERS_MAX_RECORDS, (count) => ({ workOrders: ids(count).map((id) => ofLane(id, id === 'x-0' ? 'lane-1' : 'lane-9')) }), 'listAttempts'],
+    ['work orders of the lane', LANE_HISTORY_MAX_ATTEMPTS, (count) => ({ workOrders: ids(count).map((id) => ofLane(id, 'lane-1')) }), 'listAttempts'],
+  ])('refuses too many %s before the next read', async (_name, limit, config, nextRead) => {
+    const over = setUp(config(limit + 1));
+    expect(await over.useCase.readLaneHistory(planLane())).toEqual(refusedAs('too-large'));
+    expect(over.calls[nextRead]).toBe(0);
+    const atLimit = setUp(config(limit));
+    expect(await atLimit.useCase.readLaneHistory(planLane())).not.toMatchObject({ outcome: 'refused' });
+    expect(atLimit.calls[nextRead]).toBeGreaterThan(0);
   });
 
   it('leaves out work orders of another project, plan or lane', async () => {
@@ -835,7 +793,8 @@ describe('ReadLaneHistoryUseCase', () => {
       ['a Proxy as a review row', found([proxied(reviewReceipt())])],
       ['a review row with an accessor', found([withAccessor(reviewReceipt(), 'kind')])],
       ['null findings', found([{ ...reviewReceipt(), findings: null }])],
-      ['a missing finding count', found([{ ...reviewReceipt(), findings: { blocker: 0, major: 0, minor: 0 } }])],
+      ...lacking('a review row', reviewReceipt(), ['kind', 'result', 'findings', 'completedAtIso'], (row) => found([row])),
+      ...lacking('findings', reviewReceipt().findings, ['blocker', 'major', 'minor', 'nit'], (findings) => found([{ ...reviewReceipt(), findings }])),
       ['a negative finding count', found([{ ...reviewReceipt(), findings: { blocker: -1, major: 0, minor: 0, nit: 0 } }])],
       ['an unknown review kind', found([{ ...reviewReceipt(), kind: 'nope' }])],
       ['an unknown review result', found([{ ...reviewReceipt(), result: 'nope' }])],
@@ -859,13 +818,14 @@ describe('ReadLaneHistoryUseCase', () => {
   });
 
   it('shows usage that is not known as not known, never as zero', async () => {
-    const usage = { source: 'agy-run', steps: null, costUsd: 0, reason: 'x'.repeat(5000) };
+    const usage = { ...USAGE, reason: 'x'.repeat(5000) };
     const { useCase } = setUp({
       workOrders: [makeWorkOrder()],
       attemptsAnswer: [
-        makeAttempt({ id: 'a-absent' }),
+        // None of the optional fields is there.
+        makeAttempt({ id: 'a-absent', runner: undefined }),
         { ...makeAttempt({ id: 'b-partial' }), usage },
-        { ...makeAttempt({ id: 'c-unavailable' }), usage: { source: 'unavailable' } },
+        { ...makeAttempt({ id: 'c-unavailable' }), usage: { ...USAGE, source: 'unavailable' } },
       ],
     });
     const result = await useCase.readLaneHistory(workOrderLane());
