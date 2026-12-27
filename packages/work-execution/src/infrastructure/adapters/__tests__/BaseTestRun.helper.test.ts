@@ -120,6 +120,8 @@ interface HarnessOptions {
   readonly vitestSleep?: string;
   readonly badFileName?: string;
   readonly secondHead?: boolean;
+  readonly bracketedTest?: boolean;
+  readonly rootTest?: boolean;
 }
 
 interface Harness {
@@ -172,10 +174,16 @@ function makeHarness(options: HarnessOptions = {}): Harness {
 
   sh(repo, 'git init -q -b main . && git config user.email t@example.invalid && git config user.name test');
   writeRepoFile(repo, 'package.json', '{"private":true,"workspaces":["packages/*"]}\n');
+  writeRepoFile(repo, 'src/prod.ts', BASE_PROD);
+  writeRepoFile(repo, 'packages/demo/package.json', '{"name":"demo","private":true}\n');
+  writeRepoFile(repo, 'packages/other/package.json', '{"name":"other","private":true}\n');
   writeRepoFile(repo, 'packages/demo/src/prod.ts', BASE_PROD);
   writeRepoFile(repo, 'packages/other/src/prod.ts', BASE_PROD);
   writeTestFile(repo, 'packages/demo/src/prod.test.ts', 'base test follows base product', 'value = 1');
   writeTestFile(repo, 'packages/demo/src/steady.test.ts', 'steady base test', 'value = 1');
+  if (options.bracketedTest === true) {
+    writeTestFile(repo, 'packages/demo/src/a.test.ts', 'unselected sibling test', 'value = 1');
+  }
   sh(repo, 'git add . && git commit -qm base');
   const base = sh(repo, 'git rev-parse HEAD');
 
@@ -187,6 +195,12 @@ function makeHarness(options: HarnessOptions = {}): Harness {
   writeTestFile(repo, 'packages/demo/src/compile.test.ts', 'new test that does not compile on base', 'missingSymbol', 'missingSymbol');
   if (options.badFileName !== undefined) {
     writeTestFile(repo, `packages/demo/src/${options.badFileName}`, 'unsupported test', 'value = 1');
+  }
+  if (options.bracketedTest === true) {
+    writeTestFile(repo, 'packages/demo/src/[a].test.ts', 'bracketed test passes on base', 'value = 1');
+  }
+  if (options.rootTest === true) {
+    writeTestFile(repo, 'tests/root-check.test.sh', 'root test passes on base', 'value = 1');
   }
   sh(repo, 'git add . && git commit -qm head');
   const head = sh(repo, 'git rev-parse HEAD');
@@ -301,6 +315,36 @@ describe('BaseTestRun.helper', () => {
       expect(readFileSync(join(h.root, 'install.marker'), 'utf8')).toBe('installed');
       expect(readFileSync(join(h.root, 'build.marker'), 'utf8')).toBe('built');
       expect(readFileSync(join(h.resultDir(h.head), 'word'), 'utf8')).toBe('done\n');
+    } finally {
+      h.stop();
+    }
+  }, 20_000);
+
+  it('runs a bracketed changed test literally instead of the sibling it would glob to', async () => {
+    const h = makeHarness({ bracketedTest: true });
+    try {
+      await h.reader(h.head);
+      const answer = await until(() => h.reader(h.head), (a) => a.state === 'judged');
+      expect(answer.state).toBe('judged');
+      if (answer.state === 'judged') {
+        expect(answer.passing).toContain('bracketed test passes on base');
+        expect(answer.passing).not.toContain('unselected sibling test');
+      }
+    } finally {
+      h.stop();
+    }
+  }, 20_000);
+
+  it('runs a changed test under tests at the repository root without failing setup', async () => {
+    const h = makeHarness({ rootTest: true });
+    try {
+      await h.reader(h.head);
+      const answer = await until(() => h.reader(h.head), (a) => a.state === 'judged');
+      expect(answer.state).toBe('judged');
+      if (answer.state === 'judged') {
+        expect(answer.passing).toContain('root test passes on base');
+        expect(answer.passing).toContain('head test that passes on base');
+      }
     } finally {
       h.stop();
     }
@@ -512,6 +556,23 @@ describe('BaseTestRun.helper hostile input', () => {
     const { reader, calls } = readerWith([done(big)]);
     await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'not-judged', reason: 'report-unreadable' });
     expect(calls).toHaveLength(1);
+  });
+
+  it('refuses a host max-buffer read overflow as unreadable reports', async () => {
+    const { reader, calls } = readerWith([
+      { exitCode: null, error: 'max buffer exceeded', errorCode: 'max-buffer' },
+    ]);
+    await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'not-judged', reason: 'report-unreadable' });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('refuses a host max-buffer file list overflow as unsupported files', async () => {
+    const { reader, calls } = readerWith([
+      ['NONE'],
+      { exitCode: null, error: 'max buffer exceeded', errorCode: 'max-buffer' },
+    ]);
+    await expect(reader('b'.repeat(40))).resolves.toEqual({ state: 'not-judged', reason: 'files-unsupported' });
+    expect(calls).toHaveLength(2);
   });
 
   it.each([

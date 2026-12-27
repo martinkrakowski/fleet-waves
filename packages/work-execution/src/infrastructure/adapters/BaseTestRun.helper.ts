@@ -174,6 +174,9 @@ exit 0
  * PATH, HOME, LANG and TMPDIR.
  */
 export const BASE_TEST_INNER_SCRIPT = String.raw`exec 9>&-
+set -f
+GIT_LITERAL_PATHSPECS=1
+export GIT_LITERAL_PATHSPECS
 tmp=$4
 res=$6
 cd -- "$tmp" || exit 3
@@ -185,6 +188,15 @@ if [ -n "$LANG" ]; then
 else
   clean() { env -i PATH="$PATH" HOME="$HOME" TMPDIR="$tmp" "$@"; }
 fi
+ws_of() {
+  first=$(printf '%s\n' "$1" | cut -d/ -f1)
+  second=$(printf '%s\n' "$1" | cut -d/ -f2)
+  if [ "$1" != "$first/$second" ] && [ -f "$tmp/$first/$second/package.json" ]; then
+    printf '%s\n' "$first/$second"
+  else
+    printf '.\n'
+  fi
+}
 git --git-dir="$1" archive "$2" > "$tmp/base.tar" || exit 3
 tar -xf "$tmp/base.tar" || exit 3
 rm -f -- "$tmp/base.tar"
@@ -197,15 +209,25 @@ if [ -n "$5" ]; then
 fi
 wss=
 for f in $5; do
-  ws=$(printf '%s\n' "$f" | cut -d/ -f1,2)
+  ws=$(ws_of "$f")
   case " $wss " in *" $ws "*) ;; *) wss="$wss $ws";; esac
 done
 i=0
 for ws in $wss; do
-  [ -d "$tmp/$ws" ] || exit 3
+  if [ "$ws" = . ]; then
+    [ -d "$tmp" ] || exit 3
+  else
+    [ -d "$tmp/$ws" ] || exit 3
+  fi
   files=
   for f in $5; do
-    case $f in "$ws"/*) files="$files $(printf '%s\n' "$f" | sed "s|^$ws/||")";; esac
+    fw=$(ws_of "$f")
+    [ "$fw" = "$ws" ] || continue
+    if [ "$ws" = . ]; then
+      files="$files $f"
+    else
+      files="$files $(printf '%s\n' "$f" | cut -d/ -f3-)"
+    fi
   done
   i=$((i + 1))
   (cd -- "$tmp/$ws" && clean yarn vitest run --reporter=json --maxWorkers=2 $files) > "$tmp/report-$i.json" 2>"$tmp/vitest-$i.log"
@@ -410,11 +432,14 @@ async function readRecorded(
     ['sh', '-c', BASE_TEST_READ_SCRIPT, 'fleet-base-tests-read', base, head],
     MAX_REPORT_BYTES + MAX_PROTOCOL_SLACK,
   );
-  if (read === null || !isTransportOk(read)) {
+  if (read === null) {
     return { kind: 'answer', answer: refused('host-unanswered') };
   }
   if (read.errorCode === 'max-buffer') {
     return { kind: 'answer', answer: refused('report-unreadable') };
+  }
+  if (!isTransportOk(read)) {
+    return { kind: 'answer', answer: refused('host-unanswered') };
   }
   const outcome = parseReadOutcome(read.stdout);
   if (outcome.kind === 'none') {
@@ -450,11 +475,14 @@ async function listAndStart(
     ],
     MAX_FILE_NAMES_BYTES + 1,
   );
-  if (names === null || !isTransportOk(names)) {
+  if (names === null) {
     return refused('host-unanswered');
   }
   if (names.errorCode === 'max-buffer') {
     return refused('files-unsupported');
+  }
+  if (!isTransportOk(names)) {
+    return refused('host-unanswered');
   }
   const files = changedTestFiles(names.stdout);
   if (files === null) {
