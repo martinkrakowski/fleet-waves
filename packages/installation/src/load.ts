@@ -524,19 +524,36 @@ function hasOwnOwnerKey(parsed: unknown): boolean {
 /**
  * A shallow copy of the parsed JSON without its `owner` key, used as the
  * trust-check context before the `owner` section may be parsed. The copy is
- * made with `Object.assign`, whose semantics define own enumerable keys as
- * data properties, so a hostile `__proto__` key from `JSON.parse` stays an
- * own key and is never applied as a prototype.
+ * built on a null-prototype object and every own enumerable key is copied by
+ * descriptor: an own `__proto__` key from `JSON.parse` stays an own data
+ * property instead of setting the copy's prototype, and no getter runs.
+ *
+ * Exported so the loader's own tests can prove the copy's shape.
  */
-function withoutOwnerKey(parsed: unknown): unknown {
+export function withoutOwnerKey(parsed: unknown): unknown {
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     return parsed;
   }
-  const copy: Record<string, unknown> = Object.assign(
-    {} as Record<string, unknown>,
-    parsed as Record<string, unknown>,
-  );
-  delete copy.owner;
+  const copy: Record<string, unknown> = Object.create(null);
+  for (const key of Object.keys(parsed)) {
+    if (key === 'owner') {
+      continue;
+    }
+    const descriptor = Object.getOwnPropertyDescriptor(parsed, key);
+    if (
+      descriptor === undefined ||
+      descriptor.get !== undefined ||
+      descriptor.set !== undefined
+    ) {
+      continue;
+    }
+    Object.defineProperty(copy, key, {
+      value: descriptor.value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
   return copy;
 }
 
