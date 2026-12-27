@@ -6,7 +6,6 @@ export * from "./AskOwnerQuestionPort.in-port.js";
 export * from "./CancelPolicyGrantsPort.in-port.js";
 export * from "./CheckOwnerDecisionPort.in-port.js";
 export * from "./ClearAttentionItemPort.in-port.js";
-export * from "./ConsultPeerPort.in-port.js";
 export * from "./ExpireOwnerQuestionsPort.in-port.js";
 export * from "./FindOwnerQuestionByKeyPort.in-port.js";
 export * from "./GiveToolPermissionVerdictPort.in-port.js";

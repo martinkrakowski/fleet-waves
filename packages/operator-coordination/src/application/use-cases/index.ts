@@ -6,7 +6,6 @@ export * from "./AskOwnerQuestionUseCase.use-case.js";
 export * from "./CancelPolicyGrantsUseCase.use-case.js";
 export * from "./CheckOwnerDecisionUseCase.use-case.js";
 export * from "./ClearAttentionItemUseCase.use-case.js";
-export * from "./ConsultPeerUseCase.use-case.js";
 export * from "./ExpireOwnerQuestionsUseCase.use-case.js";
 export * from "./FindOwnerQuestionByKeyUseCase.use-case.js";
 export * from "./GiveToolPermissionVerdictUseCase.use-case.js";
