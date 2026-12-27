@@ -2448,4 +2448,47 @@ describe('run journal fold held across the repoint (CB4)', () => {
     );
     expect(calls).toBe(0);
   });
+
+  it('passes the target and the lease holder to the hold for a swap and for a rollback', async () => {
+    const contexts: unknown[] = [];
+    const hold: ManageReleaseDependencies['withRunJournalFolded'] = async (work, context) => {
+      contexts.push(context);
+      return { ok: true, value: await work() };
+    };
+    const swap = granted(SWAP, A, { store: new FakeStore([build('a', 1), build('b', 2), build('c', 3)], C), withRunJournalFolded: hold });
+    let swapHolder: string | undefined;
+    const swapAcquire = swap.lease.acquire.bind(swap.lease);
+    swap.lease.acquire = async (req) => {
+      swapHolder = req.holderId;
+      return swapAcquire(req);
+    };
+    expect(await manage(swap.useCase, applyRequest({ action: 'swap', sha: A, source: null }))).toMatchObject({
+      outcome: 'applied',
+      target: A,
+      current: A,
+    });
+
+    const rollback = granted(ROLLBACK, B, {
+      store: new FakeStore([build('a', 1), build('b', 2), build('c', 3)], C),
+      withRunJournalFolded: hold,
+    });
+    let rollbackHolder: string | undefined;
+    const rollbackAcquire = rollback.lease.acquire.bind(rollback.lease);
+    rollback.lease.acquire = async (req) => {
+      rollbackHolder = req.holderId;
+      return rollbackAcquire(req);
+    };
+    expect(await manage(rollback.useCase, applyRequest({ action: 'rollback', sha: null, source: null }))).toMatchObject({
+      outcome: 'applied',
+      target: B,
+      current: B,
+    });
+
+    expect(contexts).toEqual([
+      { targetSha: A, leaseHolderId: `release-swap-${A}` },
+      { targetSha: B, leaseHolderId: `release-rollback-${B}` },
+    ]);
+    expect(swapHolder).toBe(`release-swap-${A}`);
+    expect(rollbackHolder).toBe(`release-rollback-${B}`);
+  });
 });

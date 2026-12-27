@@ -7,6 +7,9 @@ import { join, resolve } from 'node:path';
 import { types } from 'node:util';
 import type { DatabaseSync } from 'node:sqlite';
 
+import { checkJsonDuplicateKeys } from '@fleet/evidence-and-acceptance';
+import { createCodec } from '@fleet/shared';
+
 import { stateDatabaseOver, type StateStatements } from '../state-database/state-database.js';
 import { installSqliteWarningFilter, loadNodeSqlite } from '../state-database/node-sqlite.js';
 import { StateDatabaseRefusedError, stateDatabaseReasonOf } from '../state-database/open-state-connection.js';
@@ -24,8 +27,11 @@ import {
   describeRecordListStore,
   describeSingleRecordStore,
   describeVersionedRecordListStore,
+  inspectVersionedRecordListBytes,
   readBoundedStoreBytes,
   restoreRecordListStore,
+  type BoundedStoreReadResult,
+  type VersionedRecordParseResult,
   StateFileUnknownVersionError,
   StateFileUnreadableReadOnlyError,
   UNKNOWN_SCHEMA_VERSION_REASON,
@@ -432,6 +438,113 @@ export async function readAttemptStoreMarker(stateDir: string): Promise<string |
   } catch {
     return undefined;
   }
+}
+
+/** What `attempts.json` holds with respect to a moved attempt store. */
+export type AttemptStoreMarkerInspection =
+  | { readonly kind: 'marker'; readonly generation: string }
+  | { readonly kind: 'none' }
+  | { readonly kind: 'unreadable' };
+
+const ATTEMPT_STORE_NONE: AttemptStoreMarkerInspection = { kind: 'none' };
+const ATTEMPT_STORE_UNREADABLE: AttemptStoreMarkerInspection = { kind: 'unreadable' };
+
+/** Rejects reserved keys in any record-list element before its `schemaVersion` is looked at. */
+const ATTEMPT_ENTRY_CODEC = createCodec(
+  'attempt-store-entry',
+  { kind: 'open-object', fields: {} },
+  { isProxy: types.isProxy },
+);
+
+/** The exact one-element marker shape written by `formatStoreMarker`. */
+const ATTEMPT_MARKER_CODEC = createCodec(
+  'attempt-store-marker-entry',
+  {
+    kind: 'object',
+    exact: true,
+    fields: {
+      schemaVersion: { kind: 'literal', value: 'database' },
+      database: { kind: 'literal', value: STATE_DATABASE_FILE_NAME },
+      store: { kind: 'literal', value: 'attempts' },
+      generation: { kind: 'string', maxLength: 32, pattern: '^[0-9a-f]{32}$' },
+    },
+  },
+  { isProxy: types.isProxy },
+);
+
+/** Keys unique to a marker; their presence (or a string schemaVersion) marks a damaged marker. */
+const MARKER_ONLY_KEYS: readonly string[] = ['database', 'store', 'generation'];
+
+function isMarkerLike(record: Record<string, unknown>): boolean {
+  if (typeof record['schemaVersion'] === 'string') return true;
+  return MARKER_ONLY_KEYS.some((key) => Object.hasOwn(record, key));
+}
+
+interface AttemptEntryScan {
+  entries: number;
+  sawMarkerLike: boolean;
+  damaged: boolean;
+  generation: string | undefined;
+}
+
+function scanAttemptEntry(raw: unknown, scan: AttemptEntryScan): VersionedRecordParseResult<unknown> {
+  scan.entries += 1;
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { status: 'ok', record: raw, schemaVersion: 1 };
+  }
+  const entry = ATTEMPT_ENTRY_CODEC.decode(raw);
+  if (!entry.ok) {
+    scan.damaged = true;
+    return { status: 'invalid' };
+  }
+  if (!isMarkerLike(raw as Record<string, unknown>)) {
+    return { status: 'ok', record: entry.value, schemaVersion: 1 };
+  }
+  scan.sawMarkerLike = true;
+  const marker = ATTEMPT_MARKER_CODEC.decode(raw);
+  if (!marker.ok) {
+    scan.damaged = true;
+    return { status: 'invalid' };
+  }
+  scan.generation = marker.value.generation;
+  return { status: 'ok', record: marker.value, schemaVersion: 1 };
+}
+
+function inspectAttemptStoreBytes(bytes: Buffer): AttemptStoreMarkerInspection {
+  if (bytes.length === 0) return ATTEMPT_STORE_UNREADABLE;
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return ATTEMPT_STORE_UNREADABLE;
+  }
+  if (!checkJsonDuplicateKeys(text, STORE_MARKER_MAX_BYTES).ok) return ATTEMPT_STORE_UNREADABLE;
+  // The store's record-list parser decodes the bytes once; each element is then checked by the codecs above.
+  const scan: AttemptEntryScan = { entries: 0, sawMarkerLike: false, damaged: false, generation: undefined };
+  const list = inspectVersionedRecordListBytes(bytes, (raw) => scanAttemptEntry(raw, scan));
+  if (list.status !== 'ok' || scan.damaged) return ATTEMPT_STORE_UNREADABLE;
+  if (!scan.sawMarkerLike) return ATTEMPT_STORE_NONE;
+  if (scan.entries !== 1 || scan.generation === undefined) return ATTEMPT_STORE_UNREADABLE;
+  return { kind: 'marker', generation: scan.generation };
+}
+
+/**
+ * Tells an exact marker apart from an ordinary record list and from a file that
+ * can be neither. A missing file or a regular file above the marker byte limit
+ * is a record list (`none`); a link, a non-regular file, a read failure or any
+ * damaged marker-like file is `unreadable` and never read as "no marker".
+ */
+export async function inspectAttemptStoreMarker(stateDir: string): Promise<AttemptStoreMarkerInspection> {
+  let read: BoundedStoreReadResult;
+  try {
+    read = await readBoundedStoreBytes(join(stateDir, 'attempts.json'), STORE_MARKER_MAX_BYTES);
+  } catch {
+    return ATTEMPT_STORE_UNREADABLE;
+  }
+  if (read.status === 'missing') return ATTEMPT_STORE_NONE;
+  if (read.status === 'not-regular-file') return ATTEMPT_STORE_UNREADABLE;
+  if (read.status === 'too-large') return ATTEMPT_STORE_NONE;
+  return inspectAttemptStoreBytes(read.bytes);
 }
 
 const MOVED_CHECK_BUSY_TIMEOUT_MS = 5_000;
