@@ -1166,6 +1166,8 @@ describe('GC1: one claim across concurrent processes', () => {
       const summary = await sweepInBatches({ runtime: fakeRuntime({ reap, gateSweep }), reaper: REAPER, nowIso: () => NOW, gate });
       expect(reap).toHaveBeenCalledTimes(2);
       expect(gateSweep).toHaveBeenCalledTimes(1);
+      // The command removes far more than a driver pass (200), so a backlog larger than a day's new folders clears.
+      expect(gateSweep).toHaveBeenCalledWith(expect.objectContaining({ maxRemovals: 5_000, dryRun: false }));
       expect(summary.gateJobs).toMatchObject({ outcome: 'swept', removed: 200, capped: true });
       expect(summary.retrySoon).toBe(true);
     } finally {
