@@ -1127,38 +1127,65 @@ function foldStatReading(
   return { ...readings, anyFractional };
 }
 
+const GNU_STAT_MTIME_PATTERN =
+  /^(\d+)[ \t]+\d{4}-\d{2}-\d{2}[ \t]+\d{2}:\d{2}:\d{2}(?:\.(\d+))?[ \t]+[+-]\d{4}$/;
+const BSD_STAT_MTIME_PATTERN = /^(\d+)[ \t]+(\d+)\.(\d+)$/;
+const WHOLE_SECOND_STAT_MTIME_PATTERN = /^(\d+)(?:[ \t]+(\d+))?$/;
+
+/** One complete `stat` answer as milliseconds and its timestamp resolution. */
+function statMtimeFromSeconds(
+  secondsToken: string,
+  fraction: string | undefined,
+): { readonly ms: number; readonly fractional: boolean } | null {
+  const seconds = Number.parseInt(secondsToken, 10);
+  if (!Number.isSafeInteger(seconds)) {
+    return null;
+  }
+  const fractionMillis =
+    fraction === undefined
+      ? 0
+      : Number.parseInt(fraction.padEnd(3, '0').slice(0, 3), 10);
+  const ms = seconds * 1000 + fractionMillis;
+  if (!Number.isSafeInteger(ms)) {
+    return null;
+  }
+  // An all-zero fraction is a filesystem that stores whole seconds.
+  return { ms, fractional: fraction !== undefined && /[1-9]/.test(fraction) };
+}
+
 /**
  * One `stat` answer as milliseconds. The first token is the whole-second epoch
  * (`%Y` / `%m`); the sub-second part comes from the same line when the host
  * prints it (GNU `%y`: `2026-01-01 00:00:00.123456789 +0000`, BSD `%Fm`:
- * `1767225600.123456`). A host that prints only whole seconds yields whole
- * seconds and `fractional: false`; the removal re-check judges resolution by
- * the newest reading rather than by every reading. Whole-second readings alone
- * cannot tell a write made in the same second as the caller's inspection from
- * the inspected state, so the removal re-check compares at millisecond precision.
+ * `1767225600.123456`). Only the complete GNU, BSD and whole-second layouts
+ * are accepted, so a corrupt extra field cannot masquerade as a fine reading.
+ * A host that prints only whole seconds yields whole seconds and
+ * `fractional: false`; the removal re-check judges resolution by the newest
+ * reading rather than by every reading. Whole-second readings alone cannot
+ * tell a write made in the same second as the caller's inspection from the
+ * inspected state, so the removal re-check compares at millisecond precision.
  */
 function parseStatMtime(line: string): { readonly ms: number; readonly fractional: boolean } | null {
-  const tokens = line.trim().split(/\s+/);
-  const first = tokens[0];
-  if (first === undefined || !/^\d+$/.test(first)) {
-    return null;
+  const trimmed = line.trim();
+  const gnu = GNU_STAT_MTIME_PATTERN.exec(trimmed);
+  if (gnu !== null) {
+    return statMtimeFromSeconds(gnu[1]!, gnu[2]);
   }
-  const seconds = Number.parseInt(first, 10);
-  if (!Number.isSafeInteger(seconds)) {
-    return null;
-  }
-  let millis = 0;
-  let fractional = false;
-  for (const token of tokens.slice(1)) {
-    const fraction = /^(?:\d{2}:\d{2}:\d{2}|\d+)\.(\d+)$/.exec(token);
-    if (fraction !== null) {
-      millis = Number.parseInt(fraction[1]!.padEnd(3, '0').slice(0, 3), 10);
-      // An all-zero fraction is a filesystem that stores whole seconds.
-      fractional = /[1-9]/.test(fraction[1]!);
-      break;
+  const bsd = BSD_STAT_MTIME_PATTERN.exec(trimmed);
+  if (bsd !== null) {
+    if (bsd[1] !== bsd[2]) {
+      return null;
     }
+    return statMtimeFromSeconds(bsd[1]!, bsd[3]);
   }
-  return { ms: seconds * 1000 + millis, fractional };
+  const wholeSecond = WHOLE_SECOND_STAT_MTIME_PATTERN.exec(trimmed);
+  if (wholeSecond !== null) {
+    if (wholeSecond[2] !== undefined && wholeSecond[1] !== wholeSecond[2]) {
+      return null;
+    }
+    return statMtimeFromSeconds(wholeSecond[1]!, undefined);
+  }
+  return null;
 }
 
 async function readReflogActivityMs(

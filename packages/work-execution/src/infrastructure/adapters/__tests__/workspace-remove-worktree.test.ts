@@ -695,6 +695,16 @@ describe('removeWorktree over a fake executor', () => {
     expect(none.calls.some((call) => call.argv.includes('remove'))).toBe(false);
   });
 
+  it('refuses busy when a walk line carries malformed stat fields', async () => {
+    const malformed = await removeWith({
+      ...quietPreActivityCanned(),
+      ...quietActivityCanned(),
+      [FIND_MARKER]: { stdout: '1700000000 garbage 22:13:20.123 +0000\n' },
+    });
+    expect(malformed.result).toEqual({ outcome: 'refused', reason: 'busy' });
+    expect(malformed.calls.some((call) => call.argv.includes('remove'))).toBe(false);
+  });
+
   it('refuses busy when the activity readings carry no sub-second part', async () => {
     const { result, calls } = await removeWith({
       [LIST_MARKER]: { stdout: worktreeList() },
