@@ -198,7 +198,7 @@ describe('createWorktreeFromRef', () => {
 
 describe('createWorktreeOnNewBranch', () => {
   const NEW_BRANCH = 'fleet/run-new-01ARZ3NDEKTSV4RRFFQ69G5FAV';
-  const FULL_HOST = { kind: 'opencode', remotePort: null, host: null, hostName: 'h', agent: null, model: null, variant: null };
+  const FULL_HOST: AttemptRunnerRecord = { kind: 'opencode', remotePort: null, host: null, hostName: 'h', agent: null, model: null, variant: null };
   const ABSENT = 'f'.repeat(40);
   const request = (env: Env, over: Record<string, unknown> = {}) => ({
     clonePath: env.clone,
