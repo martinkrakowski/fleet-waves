@@ -1516,7 +1516,7 @@ describe('ManageCutoverUseCase switch shadow parks', () => {
     const h = await harness({ seed: null, daemonPaused: true });
     await parkedEntry(h, 'octo', 'repo', 1);
     await parkedEntry(h, 'octo', 'repo', 2);
-    const callerDeadlineIso = new Date(Date.now() + 300_000).toISOString();
+    const callerDeadlineIso = new Date(Math.max(Date.now(), Date.parse(NOW)) + 300_000).toISOString();
     const useCase = useCaseWithReaders(h, { mergePolicy: shadowPolicy('octo/repo') });
     resetSpies(h);
 
@@ -1557,7 +1557,7 @@ describe('ManageCutoverUseCase switch shadow parks', () => {
     const h = await harness({ seed: null, daemonPaused: true });
     await parkedEntry(h, 'octo', 'repo', 1);
     await parkedEntry(h, 'octo', 'repo', 2);
-    const callerDeadlineIso = new Date(Date.now() + 300_000).toISOString();
+    const callerDeadlineIso = new Date(Math.max(Date.now(), Date.parse(NOW)) + 300_000).toISOString();
     h.spies.applyMergeTransition.mockResolvedValueOnce({ outcome: 'refused', reason: 'invalid-deadline' });
     const useCase = useCaseWithReaders(h, { mergePolicy: shadowPolicy('octo/repo') });
     resetSpies(h);
@@ -1578,7 +1578,8 @@ describe('ManageCutoverUseCase switch shadow parks', () => {
     // against the queue clock returns merge-queue-unreadable with zero writes.
     const listed = await harness({ seed: null, daemonPaused: true });
     await parkedEntry(listed, 'octo', 'repo', 1);
-    const expiredAtQueue = new Date(Date.parse(NOW) + 30_000).toISOString();
+    const expiredAtQueue = new Date(Date.now() - 10_000).toISOString();
+    listed.clock.now = new Date(Date.now() - 60_000).toISOString();
     const listedUseCase = useCaseWithReaders(listed, { mergePolicy: shadowPolicy('octo/repo') });
     resetSpies(listed);
 
