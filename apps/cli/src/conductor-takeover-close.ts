@@ -5,23 +5,28 @@
  * Every call reads the run, its work order and the forge, and names the next step. Without `--yes`
  * it changes nothing. With `--yes` it does that one step: it records a graceful stop under the
  * driver lease guard, or closes the work order through `close-work-order --bind-external`, which
- * proves the merge again. The pull request of the run is never closed here; the command to do so is
- * printed. The arguments are decoded once at this boundary; the stores and the forge read adapter
- * own the decoding of their records. A value that cannot be read is a named refusal, never an error.
+ * proves the merge again. What that close demands of the branch and the changed files is decided
+ * with its own rules before the stop, so a pull request it would refuse for them stops no run. The
+ * pull request of the run is never closed here; the command to do so is printed. The arguments are
+ * decoded once at this boundary; the stores and the forge read adapter own the decoding of their
+ * records. A value that cannot be read is a named refusal, never an error.
  */
 
 import { isDeepStrictEqual, types } from 'node:util';
 
 import { createCodec } from '@fleet/shared';
 import {
+  changedFilesBinding,
   isTerminalLaneRunState,
   LANE_RUN_ID_PATTERN,
   laneRunJournalState,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
+  laneTokenMatches,
   parseForgeRepositoryCoordinates,
   pendingStopIntentKeys,
   resolveWorkOrderBaseBranch,
+  workOrderBodyRefusal,
   type LaneRunJournalEntryRecord,
   type LaneRunRecord,
   type LaneRunStateValue,
@@ -51,11 +56,6 @@ const VALUE_OPTIONS: ReadonlySet<unknown> = new Set(['--run', '--pr', '--merge-s
 const PULL_REQUEST_NUMBER_PATTERN = /^[1-9]\d{0,15}$/;
 const MERGE_SHA_PATTERN = /^[0-9a-fA-F]{40}$/;
 
-/** The most changed files outside the owned paths that a document lists. */
-export const TAKEOVER_CLOSE_MAX_EXTRA_FILES = 20;
-
-const BODY_LINE_PREFIX = 'Work order:';
-
 export type TakeoverCloseStep =
   | 'close-replaced-pull-request'
   | 'record-stop'
@@ -71,6 +71,9 @@ export type TakeoverCloseRefusal =
   | 'same-pull-request'
   | 'replacement-not-merged'
   | 'replacement-not-bound'
+  | 'replacement-branch-not-bound'
+  | 'replacement-files-not-owned'
+  | 'replacement-extra-files'
   | 'replaced-pull-request-open'
   | 'driver-lease-live'
   | 'run-changed'
@@ -92,7 +95,7 @@ export interface TakeoverCloseReference {
 }
 
 type CloseRunFacts = Pick<LaneRunRecord, 'runId' | 'workOrderId' | 'branchName'>;
-type CloseOrderFacts = Pick<WorkOrderRecord, 'id' | 'state' | 'repository' | 'baseBranch' | 'ownedPaths'>;
+type CloseOrderFacts = Pick<WorkOrderRecord, 'id' | 'laneId' | 'state' | 'repository' | 'baseBranch' | 'ownedPaths'>;
 
 /** The answers of the forge; null for a body or a file list that could not be read. */
 export interface TakeoverCloseForgeFacts {
@@ -135,13 +138,6 @@ function isParkedOrEnded(state: LaneRunStateValue): boolean {
   return state === 'parked' || isTerminalLaneRunState(state);
 }
 
-/** Exactly one `Work order:` line, and it names this work order. */
-function bodyNamesOrder(body: string, workOrderId: string): boolean {
-  const lines = body.split('\n').map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
-  const bindings = lines.filter((line) => line.startsWith(BODY_LINE_PREFIX));
-  return bindings.length === 1 && bindings[0] === `${BODY_LINE_PREFIX} ${workOrderId}`;
-}
-
 /** Same repository, no fork, and the base branch of the work order. */
 function isOnOrderBase(pullRequest: PullRequestSnapshot, order: CloseOrderFacts): boolean {
   const owner = parseForgeRepositoryCoordinates(order.repository)?.owner.toLowerCase();
@@ -178,7 +174,44 @@ function replacementRefusal(
   if (forge.body === null || forge.files === null) {
     return 'forge-unreadable';
   }
-  return bodyNamesOrder(forge.body, order.id) ? null : 'replacement-not-bound';
+  return workOrderBodyRefusal(forge.body, order.id) === null ? null : 'replacement-not-bound';
+}
+
+/**
+ * What the close of a stopped work order demands of the branch and the changed files, decided by
+ * the rules of that close; null when it would accept them.
+ */
+function closeRefusal(order: CloseOrderFacts, forge: TakeoverCloseForgeFacts): TakeoverCloseRefusal | null {
+  if (forge.replacement.outcome !== 'found' || forge.files === null) {
+    return 'forge-unreadable';
+  }
+  if (!laneTokenMatches(order, forge.replacement.pullRequest.headRef)) {
+    return 'replacement-branch-not-bound';
+  }
+  const { verdict } = changedFilesBinding(order, forge.files);
+  if (verdict === 'no-owned-file') {
+    return 'replacement-files-not-owned';
+  }
+  return verdict === 'extra-files' ? 'replacement-extra-files' : null;
+}
+
+/** Whether the step leads to the close of a stopped work order: ending the run stops the order, too. */
+function needsStoppedClose(step: TakeoverCloseStep, order: CloseOrderFacts): boolean {
+  return step === 'record-stop' || (step === 'close-work-order' && order.state === 'stopped');
+}
+
+/** Whether the work order has ended; `close-work-order` without an external binding refuses it then. */
+function hasOrderEnded(order: CloseOrderFacts): boolean {
+  return order.state === 'stopped' || order.state === 'merged';
+}
+
+/** The refusal of the run's own pull request, with the command that closes the work order. */
+function samePullRequest(order: CloseOrderFacts, reference: TakeoverCloseReference): TakeoverCloseDecision {
+  return {
+    outcome: 'refused',
+    reason: 'same-pull-request',
+    command: `fleet-v2 conductor close-work-order --work-order-id ${shellQuote(order.id)} --pr ${reference.pullRequestNumber} --merge-sha ${reference.mergeSha} --yes`,
+  };
 }
 
 /** The next step of a run whose replacing pull request is proved and whose own one is not open. */
@@ -202,16 +235,17 @@ export function decideTakeoverClose(
     return refuse('forge-unreadable');
   }
   const own = forge.own.outcome === 'found' ? forge.own.pullRequest : null;
-  if (own?.number === reference.pullRequestNumber) {
-    return {
-      outcome: 'refused',
-      reason: 'same-pull-request',
-      command: `fleet-v2 conductor close-work-order --work-order-id ${shellQuote(order.id)} --pr ${reference.pullRequestNumber} --merge-sha ${reference.mergeSha} --yes`,
-    };
+  const isOwn = own?.number === reference.pullRequestNumber;
+  if (isOwn && stateOf(facts) === 'parked') {
+    return samePullRequest(order, reference);
   }
   const refusal = replacementRefusal(order, forge, reference);
   if (refusal !== null) {
     return refuse(refusal);
+  }
+  // An ended run is told what is still open for its work order, which may be nothing.
+  if (isOwn && !hasOrderEnded(order)) {
+    return samePullRequest(order, reference);
   }
   if (own?.state === 'open') {
     const repository = parseForgeRepositoryCoordinates(order.repository);
@@ -222,27 +256,15 @@ export function decideTakeoverClose(
       command: `gh pr close ${own.number} -R ${shellQuote(`${repository?.owner}/${repository?.repo}`)}`,
     };
   }
-  return { outcome: 'next-step', step: stepOf(facts) };
-}
-
-function hasPathTraversal(path: string): boolean {
-  return path.includes('\\') || path.split('/').includes('..');
-}
-
-/** The rule of the close: a changed file is inside when it is an owned path or lies under one. */
-function isOwnedFile(file: string, ownedPaths: readonly string[]): boolean {
-  return !hasPathTraversal(file)
-    && ownedPaths.some((owned) => !hasPathTraversal(owned) && (file === owned || file.startsWith(`${owned}/`)));
+  const step = stepOf(facts);
+  const closing = needsStoppedClose(step, order) ? closeRefusal(order, forge) : null;
+  return closing === null ? { outcome: 'next-step', step } : refuse(closing);
 }
 
 /** The changed files outside the owned paths, bounded; null when the files were not read. */
 function extraFilesOf(facts: TakeoverCloseFacts): readonly string[] | null {
   const files = facts.forge?.files ?? null;
-  if (files === null) {
-    return null;
-  }
-  const outside = files.filter((file) => !isOwnedFile(file, facts.order.ownedPaths));
-  return [...new Set(outside)].slice(0, TAKEOVER_CLOSE_MAX_EXTRA_FILES);
+  return files === null ? null : changedFilesBinding(facts.order, files).extraFiles;
 }
 
 /** Read-only instances of the durable stores, which never move a damaged file; a fake runtime keeps its own ports. */

@@ -3,13 +3,16 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { types } from 'node:util';
 
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  CloseWorkOrderUseCase,
   laneRunConductEntry,
   laneRunResultEntry,
   laneRunStopKey,
+  type CloseWorkOrderDependencies,
   type LaneRunJournalEntryRecord,
   type LaneRunRecord,
   type LaneRunStateValue,
@@ -19,7 +22,6 @@ import {
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { conductorCommand, type ConductorCliOptions } from '../conductor.js';
-import { TAKEOVER_CLOSE_MAX_EXTRA_FILES } from '../conductor-takeover-close.js';
 import type { CliIo } from '../index.js';
 
 const NOW = '2026-12-27T12:00:00.000Z';
@@ -173,6 +175,13 @@ async function withFolder(use: (stateDir: string) => Promise<void>): Promise<voi
   }
 }
 
+/** Stores one parked run and its approved work order. */
+async function writeStores(stateDir: string): Promise<void> {
+  await writeFile(join(stateDir, 'lane-runs.json'), JSON.stringify([RUN_RECORD]));
+  await writeFile(join(stateDir, 'run-journal.json'), JSON.stringify([conductEntry('parked')]));
+  await writeFile(join(stateDir, 'work-orders.json'), JSON.stringify([ORDER]));
+}
+
 /** Runs the command with `--yes` on a fresh state folder. */
 async function closeYes(current: Current) {
   let answer: Awaited<ReturnType<typeof close>> | undefined;
@@ -286,6 +295,28 @@ describe('conductor takeover-close', () => {
     }
   });
 
+  it('refuses before the stop what the close of a stopped work order would refuse', async () => {
+    const cases: readonly [SetupOptions, string, readonly string[]][] = [
+      [{ replacement: { headRef: 'takeover/other' } }, 'replacement-branch-not-bound', []],
+      [{ replacement: { headRef: 'takeover/feature-xy' } }, 'replacement-branch-not-bound', []],
+      [{ files: [] }, 'replacement-files-not-owned', []],
+      [{ files: ['docs/a.md'] }, 'replacement-files-not-owned', ['docs/a.md']],
+      [{ files: ['src/owned/a.ts', 'docs/a.md'] }, 'replacement-extra-files', ['docs/a.md']],
+    ];
+    for (const [options, reason, extraFiles] of cases) {
+      for (const ended of [{}, { state: 'stopped', orderState: 'stopped' }] as const) {
+        const current = setup({ ...options, ...ended });
+        const document = await expectRefused(current, reason);
+        expect(document.extraFiles).toEqual(extraFiles);
+        await withFolder(async (stateDir) => {
+          const dryRun = await close(current.runtime, ARGV, { stateDir, now: () => NOW });
+          expect(dryRun.document).toEqual(document);
+          expect(dryRun.code).toBe(1);
+        });
+      }
+    }
+  });
+
   it('goes on when the pull request of the run was marked as merged with the replacing one', async () => {
     const current = setup({ own: { state: 'merged', mergedAtIso: NOW, mergeCommitSha: SHA } });
     expect((await closeYes(current)).document.outcome).toBe('stop-recorded');
@@ -303,11 +334,24 @@ describe('conductor takeover-close', () => {
     );
   });
 
+  it('tells an ended run named with its own pull request what is still open', async () => {
+    const own = { number: 12, state: 'merged', headRef: 'fleet/recorded-branch' } as const;
+    for (const state of ['stopped', 'merged'] as const) {
+      const done = await closeYes(setup({ state, orderState: 'merged', own, replacement: own }));
+      expect(done.document).toMatchObject({ outcome: 'next-step', step: 'nothing-left' });
+      expect(done.code).toBe(0);
+      const document = await expectRefused(setup({ state, own, replacement: own }), 'same-pull-request');
+      expect(document.command).toContain(`--pr 12 --merge-sha ${SHA} --yes`);
+      await expectRefused(setup({ state, own, replacement: { ...own, state: 'open' } }), 'replacement-not-merged');
+    }
+    // The other command refuses a stopped work order, so it is not named for one.
+    const stopped = await expectRefused(setup({ state: 'stopped', orderState: 'stopped', own, replacement: own }), 'replacement-branch-not-bound');
+    expect(stopped).not.toHaveProperty('command');
+  });
+
   it('records one graceful stop for a parked run and none on a second call', async () => {
     await withFolder(async (stateDir) => {
-      await writeFile(join(stateDir, 'lane-runs.json'), JSON.stringify([RUN_RECORD]));
-      await writeFile(join(stateDir, 'run-journal.json'), JSON.stringify([conductEntry('parked')]));
-      await writeFile(join(stateDir, 'work-orders.json'), JSON.stringify([ORDER]));
+      await writeStores(stateDir);
       // The real stores and the real stop; only the forge is a fake.
       const composed = createFleetCliRuntime({ stateDir });
       const runtime = {
@@ -373,6 +417,45 @@ describe('conductor takeover-close', () => {
     expect(answer.code).toBe(1);
   });
 
+  it('closes through the real close after a real stop once the run has ended', async () => {
+    await withFolder(async (stateDir) => {
+      await writeStores(stateDir);
+      // The real stores, the real stop and the real close; only the forge is a fake.
+      const composed = createFleetCliRuntime({ stateDir });
+      const { conductor, execution } = composed;
+      const forgeRead = {
+        ...setup().forge,
+        readBaseBranchCiState: async () => ({ outcome: 'found', baseBranch: 'main', headSha: 'f'.repeat(40), state: 'green' }),
+        containsCommit: async () => ({ outcome: 'answered', contains: true }),
+      } as unknown as NonNullable<CloseWorkOrderDependencies['forgeRead']>;
+      const closeWorkOrder = new CloseWorkOrderUseCase({
+        workOrderRepo: execution.workOrderRepository,
+        attemptRepo: execution.attemptRepository,
+        executionJournal: execution.executionJournal,
+        attemptJournal: execution.executionJournal,
+        runRepo: conductor.laneRunRepository,
+        runJournal: conductor.laneRunJournal,
+        isProxy: types.isProxy,
+        forgeRead,
+      });
+      const runtime = { ...composed, execution: { ...execution, forgeRead, closeWorkOrder } } as unknown as FleetCliRuntime;
+      const options = { stateDir, now: () => NOW };
+      expect((await close(runtime, [...ARGV, '--yes'], options)).document.outcome).toBe('stop-recorded');
+      // The next pass of the conductor ends the run and stops its work order.
+      await conductor.laneRunJournal.append(laneRunResultEntry('00000000000000000000000006', RUN, STOP_KEY, 'completed', null, NOW));
+      await conductor.laneRunJournal.append(conductEntry('stopped', 7));
+      await execution.workOrderRepository.saveWorkOrder({ ...ORDER, state: 'stopped', revision: 2 });
+      const closed = await close(runtime, [...ARGV, '--yes'], options);
+      expect(closed.document).toMatchObject({ outcome: 'closed', workOrderId: ORDER_ID, state: 'merged', revision: 3 });
+      expect(closed.code).toBe(0);
+      expect(await execution.workOrderRepository.findWorkOrderById(ORDER_ID)).toMatchObject({
+        state: 'merged', mergeEvidence: { pullRequestNumber: 12, mergeCommitSha: SHA },
+      });
+      const repeated = await close(runtime, [...ARGV, '--yes'], options);
+      expect(repeated.document).toMatchObject({ outcome: 'next-step', step: 'nothing-left' });
+    });
+  });
+
   it('does nothing more once the run has ended and the work order is merged', async () => {
     for (const state of ['stopped', 'merged'] as const) {
       const current = setup({ state, orderState: 'merged' });
@@ -427,15 +510,23 @@ describe('conductor takeover-close', () => {
     }
   });
 
-  it('lists the changed files outside the owned paths, at most twenty, in plans and refusals', async () => {
+  it('lists the changed files outside the owned paths, at most twenty, in a named step and in refusals', async () => {
     const outside = Array.from({ length: 25 }, (_, index) => `docs/${index}.md`);
     const files = ['src/owned', 'src/owned/a.ts', 'src/ownedness.ts', 'src/owned/../b.ts', ...outside];
-    const expected = ['src/ownedness.ts', 'src/owned/../b.ts', ...outside].slice(0, TAKEOVER_CLOSE_MAX_EXTRA_FILES);
-    for (const options of [{ files }, { files, own: { state: 'open' } }] as const) {
-      const answer = await closeYes(setup(options));
-      expect(answer.document.extraFiles).toEqual(expected);
-      expect(answer.document.extraFiles).toHaveLength(20);
-    }
+    const expected = ['src/ownedness.ts', 'src/owned/../b.ts', ...outside].slice(0, 20);
+    const cases = [
+      [setup({ files, state: 'stopped' }), { outcome: 'next-step', step: 'close-work-order' }, 0],
+      [setup({ files }), { outcome: 'refused', reason: 'replacement-extra-files' }, 1],
+      [setup({ files, own: { state: 'open' } }), { outcome: 'refused', reason: 'replaced-pull-request-open' }, 1],
+    ] as const;
+    await withFolder(async (stateDir) => {
+      for (const [current, answered, code] of cases) {
+        const answer = await close(current.runtime, ARGV, { stateDir, now: () => NOW });
+        expect(answer.document).toMatchObject({ ...answered, extraFiles: expected });
+        expect(answer.code).toBe(code);
+        expect(current.requestLaneRunStop).not.toHaveBeenCalled();
+      }
+    });
   });
 
   it('rejects missing, malformed, unknown, repeated and reserved arguments as usage errors', async () => {
@@ -472,14 +563,34 @@ describe('conductor takeover-close', () => {
     expect(current.getRun).not.toHaveBeenCalled();
   });
 
+  /** Starts the real built command with `--yes` over a throwaway state folder. */
+  function runBuilt(stateDir: string) {
+    const env = { PATH: process.env['PATH'] ?? '', HOME: stateDir, TMPDIR: tmpdir() };
+    const argv = [CLI_ENTRY, '--state-dir', stateDir, 'conductor', 'takeover-close', ...ARGV, '--yes'];
+    const result = spawnSync(process.execPath, argv, { cwd: stateDir, encoding: 'utf8', env, timeout: 60_000 });
+    return { document: JSON.parse(result.stdout), status: result.status };
+  }
+
   it('the real built command refuses an unknown run', async () => {
     await withFolder(async (stateDir) => {
-      const env = { PATH: process.env['PATH'] ?? '', HOME: stateDir, TMPDIR: tmpdir() };
-      const argv = [CLI_ENTRY, '--state-dir', stateDir, 'conductor', 'takeover-close', ...ARGV, '--yes'];
-      const result = spawnSync(process.execPath, argv, { cwd: stateDir, encoding: 'utf8', env, timeout: 60_000 });
-      expect(JSON.parse(result.stdout)).toEqual({ outcome: 'refused', reason: 'not-found', runId: RUN, extraFiles: null });
-      expect(result.status).toBe(1);
+      const answer = runBuilt(stateDir);
+      expect(answer.document).toEqual({ outcome: 'refused', reason: 'not-found', runId: RUN, extraFiles: null });
+      expect(answer.status).toBe(1);
       expect(await readdir(stateDir)).toEqual([]);
+    });
+  }, 60_000);
+
+  it('the real built command reads a stored run and refuses without a readable forge', async () => {
+    await withFolder(async (stateDir) => {
+      await writeStores(stateDir);
+      const journal = await readFile(join(stateDir, 'run-journal.json'), 'utf8');
+      const answer = runBuilt(stateDir);
+      expect(answer.document).toEqual({
+        outcome: 'refused', reason: 'forge-unreadable', runId: RUN, workOrderId: ORDER_ID,
+        runState: 'parked', workOrderState: 'approved', extraFiles: null,
+      });
+      expect(answer.status).toBe(1);
+      expect(await readFile(join(stateDir, 'run-journal.json'), 'utf8')).toBe(journal);
     });
   }, 60_000);
 });
