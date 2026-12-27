@@ -66,7 +66,7 @@ function fakeExecutor(
         const joined = argv.join(' ');
         const marker = Object.keys(canned).find((key) => joined.includes(key));
         if (marker === undefined) {
-          return { signal: null, stdout: '', stderr: '', exitCode: 2 };
+          return { signal: null, stdout: '', stderr: '', exitCode: argv.includes('ls-files') ? 0 : 2 }; // An index without nested repositories.
         }
         const callIndex = markerCounts.get(marker) ?? 0;
         markerCounts.set(marker, callIndex + 1);
@@ -281,7 +281,8 @@ describe('removeWorktree over a fake executor', () => {
       ['sh', '-c', 'cd -- "$1" && pwd -P', 'sh', WORKTREE],
       ['sh', '-c', 'cd -- "$1" && pwd -P', 'sh', CLONE],
       hardenedRead(WORKTREE, 'rev-parse', 'HEAD'),
-      hardenedRead(WORKTREE, 'status', '--porcelain', '--untracked-files=all'),
+      hardenedRead(WORKTREE, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=dirty'),
+      hardenedRead(WORKTREE, 'ls-files', '-z', '--stage'),
       hardenedRead(WORKTREE, 'rev-parse', '--git-dir'),
       ['test', '-e', `${WORKTREE}/.git/rebase-merge`],
       ['test', '-e', `${WORKTREE}/.git/rebase-apply`],
@@ -324,8 +325,8 @@ describe('removeWorktree over a fake executor', () => {
     });
     const gitCalls = calls.map((call) => call.argv).filter((argv) => argv.includes('git'));
     const reads = gitCalls.filter((argv) => !argv.includes('remove'));
-    // list, HEAD, status, git-dir, reflog, index path, re-list.
-    expect(reads).toHaveLength(7);
+    // list, HEAD, status, index entries, git-dir, reflog, index path, re-list.
+    expect(reads).toHaveLength(8);
     for (const argv of reads) {
       expect(argv.slice(0, GIT_READ_PREFIX.length)).toEqual(GIT_READ_PREFIX);
     }

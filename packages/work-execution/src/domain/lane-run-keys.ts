@@ -100,6 +100,7 @@ export type MergeKeyRetryableOutcome = (typeof MERGE_KEY_RETRYABLE_OUTCOMES)[num
 export const MERGE_KEY_TRANSIENT_REFUSAL_REASON = 'forge-error' as const;
 
 const HEAD12_PATTERN = /^[0-9a-f]{12}$/;
+const START_RESUME_MAX_ORDINAL = 15;
 const COMMIT_HEX_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const ROUND_SEGMENT_PATTERN = /^r[0-2]$/;
 const SEAT_INDEX_TEXT_PATTERN = /^(?:0|[1-9][0-9]{0,2})$/;
@@ -149,6 +150,14 @@ export interface ParsedMergeKeyParts {
   readonly retry: number | null;
 }
 
+/** The parts of a key that records a run started from an existing branch. */
+export interface ParsedStartResumeKey {
+  readonly kind: 'start-resume';
+  readonly branchDigest12: string;        // 12 lowercase hex
+  readonly head12: string;                // 12 lowercase hex
+  readonly ordinal: number;               // 0..15, written without leading zeros
+}
+
 export type ParsedLaneRunKey =
   | ({ readonly kind: 'step' } & LaneRunStepKeyParts)
   | {
@@ -174,6 +183,7 @@ export type ParsedLaneRunKey =
       readonly head12: string;
     }
   | ({ readonly kind: 'merge' } & ParsedMergeKeyParts)
+  | ParsedStartResumeKey
   | {
       readonly kind: 'reaper';
       readonly subjectId: string;
@@ -437,6 +447,25 @@ export function laneRunMergeEnqueueKey(runId: string, round: number, head12: str
     return { ok: false, error: 'LaneRun key head12 must be 12 lowercase hex characters' };
   }
   return { ok: true, key: runId + '/r' + round + '/merge-enqueue@' + head12 };
+}
+
+/**
+ * `start-resume/<branchDigest12>@<head12>/<ordinal>`: a run started from an
+ * existing branch. Both digests are 12 lowercase hex characters, the ordinal
+ * an integer from 0 to 15 (`-0` is refused: it would share the key of 0).
+ * Wrong types are typed refusals; never throws.
+ */
+export function laneRunStartResumeKey(branchDigest12: string, head12: string, ordinal: number): LaneRunKeyResult {
+  if (typeof branchDigest12 !== 'string' || !HEAD12_PATTERN.test(branchDigest12)) {
+    return { ok: false, error: 'LaneRun start-resume key branch digest must be 12 lowercase hex characters' };
+  }
+  if (typeof head12 !== 'string' || !HEAD12_PATTERN.test(head12)) {
+    return { ok: false, error: 'LaneRun start-resume key head must be 12 lowercase hex characters' };
+  }
+  if (!Number.isSafeInteger(ordinal) || ordinal < 0 || ordinal > START_RESUME_MAX_ORDINAL || Object.is(ordinal, -0)) {
+    return { ok: false, error: 'LaneRun start-resume key ordinal must be an integer from 0 to 15' };
+  }
+  return { ok: true, key: 'start-resume/' + branchDigest12 + '@' + head12 + '/' + ordinal };
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -897,6 +926,17 @@ function parseResumeKeySegments(segments: string[], key: string): ParsedLaneRunK
   return { kind: 'resume', runId: segments[0], parkOrdinal, via: via as LaneRunKeyVia };
 }
 
+function parseStartResumeKeySegments(segments: string[], key: string): ParsedLaneRunKey | null {
+  const digests = segments[1]!;
+  const atIndex = digests.indexOf('@');
+  const branchDigest12 = digests.slice(0, atIndex);
+  const head12 = digests.slice(atIndex + 1);
+  const ordinal = Number(segments[2]);
+  // Only the exact text the builder writes is a key: no leading zero, sign, exponent or second `@`.
+  const built = laneRunStartResumeKey(branchDigest12, head12, ordinal);
+  return built.ok && built.key === key ? { kind: 'start-resume', branchDigest12, head12, ordinal } : null;
+}
+
 export function parseLaneRunKey(key: unknown): ParsedLaneRunKey | null {
   if (typeof key !== 'string' || key.length > LANE_RUN_KEY_MAX_LENGTH) {
     return null;
@@ -915,6 +955,9 @@ export function parseLaneRunKey(key: unknown): ParsedLaneRunKey | null {
     return parseStopKeySegments(segments, key);
   }
   if (segments.length === 3) {
+    if (segments[0] === 'start-resume') {
+      return parseStartResumeKeySegments(segments, key);
+    }
     const premerge = parsePremergeKeySegments(segments, key);
     if (premerge !== null) {
       return premerge;

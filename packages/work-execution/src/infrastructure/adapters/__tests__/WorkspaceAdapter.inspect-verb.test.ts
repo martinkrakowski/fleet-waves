@@ -1,3 +1,4 @@
+import { INSPECTION_RULES_VERSION } from '@fleet/hostd-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type {
@@ -123,6 +124,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     expect(verb).toHaveBeenCalledWith('worktree.inspect', {
       worktree: ROOT,
       existsPaths: [...RESIDUE, 'out/result.json', 'out/other.json'],
+      rules: INSPECTION_RULES_VERSION,
     });
   });
 
@@ -142,6 +144,16 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     expect(sshCalls).toHaveLength(9);
     expect(verbFallbacks).toBe(1);
     expect(shadowMismatches).toBe(0);
+  });
+
+  it('in mode on, an agent with other inspection rules is not used and the ssh answer is', async () => {
+    const { adapter, verb, sshCalls } = setup('on', { ok: false, kind: 'refusal', code: 'invalid-args' });
+    const { verbFallbacks } = await counted(async () => {
+      expect((await adapter.inspectWorktree(request)).checkedOutCommit).toBe(HEAD);
+    });
+    expect(verb).toHaveBeenCalledTimes(1);
+    expect(sshCalls).toHaveLength(9);
+    expect(verbFallbacks).toBe(1);
   });
 
   it('in mode on, a typed refusal after the configuration check throws and makes no fallback call', async () => {
@@ -257,6 +269,7 @@ describe('WorkspaceAdapter.inspectWorktree over the worktree.inspect verb', () =
     expect(dotted.verb).toHaveBeenCalledWith('worktree.inspect', {
       worktree: ROOT,
       existsPaths: [...RESIDUE, 'out/result.json', 'out/other.json'],
+      rules: INSPECTION_RULES_VERSION,
     });
   });
 

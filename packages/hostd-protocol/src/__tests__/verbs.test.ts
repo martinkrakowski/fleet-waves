@@ -19,6 +19,7 @@ import {
   decodeGateStartResult,
   decodeHostProbeArgs,
   decodeHostProbeResult,
+  INSPECTION_RULES_VERSION,
   decodeWorktreeInspectArgs,
   decodeWorktreeInspectResult,
   encodeBytes,
@@ -131,6 +132,14 @@ describe('worktree.inspect', () => {
     expect(new TextDecoder().decode(result.value.status)).toBe(' M a.ts\0?? b.ts\0');
     expect(result.value.head).toBe('abc123');
     expect(result.value.exists).toEqual([true, false]);
+  });
+
+  it('worktree.inspect args carry the inspection rules, and refuse any other number', () => {
+    const args = { ...inspectArgs(), rules: INSPECTION_RULES_VERSION };
+    expect(decodeWorktreeInspectArgs(args)).toEqual({ ok: true, value: args });
+    for (const rules of [INSPECTION_RULES_VERSION - 1, INSPECTION_RULES_VERSION + 1, String(INSPECTION_RULES_VERSION), null]) {
+      refused(decodeWorktreeInspectArgs({ ...inspectArgs(), rules }), 'invalid-field');
+    }
   });
 
   it('worktree.inspect args refuse a relative worktree path', () => {
