@@ -98,6 +98,8 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     ...(policy.gateSequence ? { gateSequence: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.detachedReviews ? { detachedReviews: true } : {}),
+    // Hashed only when it is on, so existing installations keep their revision.
+    ...(policy.ciRerunFailedOnce ? { ciRerunFailedOnce: true } : {}),
     // C2: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.workOrders.approvedTtlMinutes === 120 ? {} : { workOrders: { approvedTtlMinutes: policy.workOrders.approvedTtlMinutes } }),
     // Hashed only when it is on, so existing installations keep their revision.
