@@ -26,8 +26,7 @@
 #      Beside the worktree copy, the staged version and the version in each commit from the base to
 #      HEAD are scanned where they differ from it; such a finding names "(staged)" or "(commit <id>)".
 #      A lint suppression counts there only when it is staged or still in HEAD.
-#      The protected check reads the net change only: a path that one commit adds and a later one
-#      removes is not listed, because only the last commit is built, installed or run.
+#      The protected check covers the net change against the base.
 #      A file containing a NUL byte is still scanned, a file over 5 MiB is reported as
 #      unscanned-large-file, and symlinks are resolved up to 40 hops without ever reading their
 #      targets (reporting symlink-escape or symlink-unresolved; a link that stays inside the
@@ -198,6 +197,15 @@ fi
 T=$(mktemp -d "${TMPDIR:-/tmp}/lane-diff-check.XXXXXX") || exit 2
 trap 'rm -rf "$T"' EXIT
 
+refuse() { echo "lane-diff-check: $1" >&2; exit 2; }
+# grep into file $1 with the arguments that follow. No match is fine; any other failure refuses.
+find_lines() {
+  found=$1; shift
+  grep "$@" > "$found" 2>/dev/null
+  [ "$?" -le 1 ] || refuse "a search failed"
+}
+# File $1 holds no NUL byte; false also when it could not be read.
+no_nul() { tr -cd '\000' < "$1" > "$T/nul" && [ ! -s "$T/nul" ]; }
 # Print $1 as one line, each control character in it as a backslash and three octal digits.
 shown() {
   case "$1" in *[[:cntrl:]]*) ;; *) printf '%s\n' "$1"; return ;; esac
@@ -244,8 +252,8 @@ g() {
 # "EOF" ended the old heredoc early). A driver name outside [A-Za-z0-9_.-] cannot be neutralised
 # safely, because FILTER_ARGS is word-split into git's argv, where a name with spaces would inject
 # its own -c option. So the gate fails closed on it before running any diff.
-g config -z --includes --name-only --get-regexp '^filter\..*\.(clean|smudge|process)$' 2>/dev/null |
-  tr '\0' '\n' > "$T/filter-keys" || true
+g config -z --includes --name-only --get-regexp '^filter\..*\.(clean|smudge|process)$' 2>/dev/null > "$T/filter-raw"
+[ "$?" -le 1 ] && tr '\0' '\n' < "$T/filter-raw" > "$T/filter-keys" || refuse "the git config could not be read"
 FILTER_LIST=''
 while IFS= read -r key; do
   [ -n "$key" ] || continue
@@ -259,10 +267,9 @@ while IFS= read -r key; do
       exit 1
       ;;
   esac
-  case "$FILTER_LIST" in *"|$driver|"*) ;; *) FILTER_LIST="$FILTER_LIST|$driver|" ;; esac
+  case "$FILTER_LIST" in *" $driver "*) ;; *) FILTER_LIST="$FILTER_LIST $driver " ;; esac
 done < "$T/filter-keys"
-for d in $(printf '%s' "$FILTER_LIST" | tr '|' ' '); do
-  [ -n "$d" ] || continue
+for d in $FILTER_LIST; do
   FILTER_ARGS="$FILTER_ARGS -c filter.$d.clean= -c filter.$d.smudge= -c filter.$d.process= -c filter.$d.required=false"
 done
 # Helper keys in the repository's own config (local and worktree scope: what a lane can write),
@@ -272,32 +279,39 @@ HELPER_KEYS='^core\.(fsmonitor|hookspath|sshcommand|pager|editor|askpass|gitprox
 {
   g config -z --local --includes --name-only --list 2>/dev/null || true
   g config -z --worktree --includes --name-only --list 2>/dev/null || true
-} | tr '\0' '\n' > "$T/config-keys"
+} > "$T/config-raw"
+tr '\0' '\n' < "$T/config-raw" > "$T/config-keys" || refuse "the git config could not be read"
 # submodule.<name>.update runs a command only when its value starts with '!'. The value is tested
 # here and never printed.
-grep -aEi -- '^submodule\..+\.update$' "$T/config-keys" | sort -u | while IFS= read -r key; do
+find_lines "$T/update-keys" -aEi -- '^submodule\..+\.update$' "$T/config-keys"
+while IFS= read -r key; do
   for scope in --local --worktree; do
     v=$(g config "$scope" --includes --get "$key" 2>/dev/null) || continue
     case "$v" in '!'*) printf '%s\n' "$key"; break ;; esac
   done
-done > "$T/command-updates"
-{ grep -aEi -- "$HELPER_KEYS" "$T/config-keys"; cat "$T/command-updates"; } | while IFS= read -r key; do
+done < "$T/update-keys" > "$T/command-updates"
+find_lines "$T/helper-raw" -aEi -- "$HELPER_KEYS" "$T/config-keys"
+cat "$T/command-updates" >> "$T/helper-raw" || refuse "the git config could not be read"
+while IFS= read -r key; do
   case "$key" in
     # pager.<cmd>: the command name is lane-chosen text, so it is masked too.
     [Pp][Aa][Gg][Ee][Rr].*) printf 'pager.<cmd>\n' ;;
     *.*.*) printf '%s.<sub>.%s\n' "${key%%.*}" "${key##*.}" ;;
     *) printf '%s\n' "$key" ;;
   esac
-done | tr 'A-Z' 'a-z' | sort -u > "$T/helper-keys"
+done < "$T/helper-raw" > "$T/helper-masked"
+tr 'A-Z' 'a-z' < "$T/helper-masked" > "$T/helper-lower" && sort -u "$T/helper-lower" > "$T/helper-keys" ||
+  refuse "the git config could not be read"
 # Hooks in the clone's hooks directory: the gate's own calls pin core.hooksPath=/dev/null, but the
 # orchestrator's later git commit or push would run them. Names only.
-hooks_dir=$(g rev-parse --git-common-dir 2>/dev/null)/hooks
+hooks_dir=$(g rev-parse --git-common-dir 2>/dev/null) || refuse "could not list the hooks"
+hooks_dir=$hooks_dir/hooks
 : > "$T/hooks"
 if [ -d "$hooks_dir" ]; then
   for h in "$hooks_dir"/* "$hooks_dir"/.[!.]*; do
     [ -e "$h" ] || [ -L "$h" ] || continue
     case "$h" in *.sample) continue ;; esac
-    shown "${h##*/}" >> "$T/hooks" || { echo "lane-diff-check: could not list the hooks" >&2; exit 2; }
+    shown "${h##*/}" >> "$T/hooks" || refuse "could not list the hooks"
   done
 fi
 
@@ -377,8 +391,15 @@ verified_base_blob() {
   done
 }
 
+# HEAD is a commit. False when HEAD names a branch that does not exist yet; anything else is a
+# failed lookup and refuses.
+has_head() {
+  git rev-parse --verify -q HEAD >/dev/null && return 0
+  branch=$(g symbolic-ref -q HEAD) && ! g show-ref --verify --quiet "$branch" || refuse "could not read HEAD"
+  return 1
+}
 collect() {
-  if git rev-parse --verify -q HEAD >/dev/null; then
+  if has_head; then
     if [ -n "$base" ]; then
       g diff --no-renames --name-only -z "$base...HEAD" 2>/dev/null || g diff --no-renames --name-only -z "$base" HEAD || return 1
     fi
@@ -394,29 +415,30 @@ collect() {
 }
 collect > "$T/files-base0" || { echo "lane-diff-check: could not list changed files" >&2; exit 2; }
 # A file name containing a newline cannot be reviewed line by line: refuse.
-if [ "$(tr -cd '\n' < "$T/files-base0" | wc -c | tr -d ' ')" != 0 ] ||
-   [ "$(tr -cd '\n' < "$T/ignored0" | wc -c | tr -d ' ')" != 0 ]; then
-  echo "lane-diff-check: a changed file name contains a newline; refusing" >&2
-  exit 2
-fi
-tr '\0' '\n' < "$T/ignored0" | grep -av '^$' > "$T/ignored"
+for list in files-base0 ignored0; do
+  tr -cd '\n' < "$T/$list" > "$T/breaks" || refuse "could not list changed files"
+  [ ! -s "$T/breaks" ] || refuse "a changed file name contains a newline; refusing"
+  tr '\0' '\n' < "$T/$list" > "$T/$list-lines" || refuse "could not list changed files"
+done
+find_lines "$T/changed" -av '^$' "$T/files-base0-lines"
+find_lines "$T/ignored" -av '^$' "$T/ignored0-lines"
+# The changed paths and the ignored paths that do not match $1, sorted, in file $2.
+with_ignored() {
+  find_lines "$T/ignored-kept" -avE "$1" "$T/ignored"
+  cat "$T/changed" "$T/ignored-kept" > "$T/unsorted" && sort -u "$T/unsorted" > "$2" ||
+    refuse "could not list changed files"
+}
 
 # The protected check runs over every reviewed candidate BEFORE the ignored-file keep-list
 # (L1b item 3): committed/changed/untracked paths plus all ignored files except the worktree's own
 # ignored .lane/ (the brief lives there in every worktree). The dependency/build keep-list is
 # applied only to the ignored files of the secret- and brief-scan list below, so .agents/node_modules/x or
 # .claude/dist/x is still a protected finding while ignored node_modules/dist output is not scanned.
-{
-  tr '\0' '\n' < "$T/files-base0" | grep -av '^$'
-  grep -avE '^\.lane(/|$)' "$T/ignored"
-} | sort -u > "$T/protected-candidates"
+with_ignored '^\.lane(/|$)' "$T/protected-candidates"
 
 # The secret- and brief-scan list: every committed, changed and untracked path, plus the ignored
 # files outside the keep-list. The keep-list is matched against ignored files only.
-{
-  tr '\0' '\n' < "$T/files-base0" | grep -av '^$'
-  grep -avE "$IGNORED_SKIP" "$T/ignored"
-} | sort -u > "$T/files"
+with_ignored "$IGNORED_SKIP" "$T/files"
 
 say() { [ "$quiet" = 1 ] || shown "$*"; }
 findings=0
@@ -472,8 +494,7 @@ done < "$T/protected-hits"
 
 # Report non-lfs filter drivers found in the shared git config; their neutralisation was applied to
 # every git call above, before any diff ran them.
-for d in $(printf '%s' "$FILTER_LIST" | tr '|' ' '); do
-  [ -n "$d" ] || continue
+for d in $FILTER_LIST; do
   say "git-config-filter: $d"
   findings=$((findings + 1))
 done
@@ -514,7 +535,7 @@ same_count() {
   count=$(wc -l < "$1" | tr -d ' ')
   [ -n "$count" ] && [ "$count" = "$(wc -l < "$2" | tr -d ' ')" ]
 }
-sed 's/^[^|]*|//' "$T/patterns" > "$T/regexes" && same_count "$T/patterns" "$T/regexes" ||
+[ -s "$T/patterns" ] && sed 's/^[^|]*|//' "$T/patterns" > "$T/regexes" && same_count "$T/patterns" "$T/regexes" ||
   { echo "lane-diff-check: the patterns could not be read" >&2; exit 2; }
 
 # Resolve symbolic link $1 up to 40 hops against the physical worktree root $2.
@@ -658,21 +679,25 @@ while IFS= read -r f <&3; do
     # not alphanumeric and not _), is not a credential: for the aws-access-key row ONLY it is blanked
     # (line for line, so numbers hold) before the scan. Every other row scans the unmodified file.
     # The TypeScript twin carries the same exemption.
+    # Each stage is checked: a search that fails must not read as "no match".
+    search=$scan_target
     if [ "$name" = aws-access-key ]; then
       sed -E -e 's/(^|[^A-Za-z0-9_])AKIAIOSFODNN7EXAMPLE([^A-Za-z0-9_]|$)/\1 \2/g' \
-          -e 's/(^|[^A-Za-z0-9_])AKIAIOSFODNN7EXAMPLE([^A-Za-z0-9_]|$)/\1 \2/g' -- "$scan_target" 2>/dev/null |
-        grep -naE -e "$re" 2>/dev/null | cut -d: -f1 | sed "s/\$/ $name/" >> "$T/hits"
-    else
-      grep -naE -e "$re" -- "$scan_target" 2>/dev/null | cut -d: -f1 | sed "s/\$/ $name/" >> "$T/hits"
+          -e 's/(^|[^A-Za-z0-9_])AKIAIOSFODNN7EXAMPLE([^A-Za-z0-9_]|$)/\1 \2/g' -- "$scan_target" > "$T/blanked" 2>/dev/null ||
+        refuse "a file could not be scanned"
+      search=$T/blanked
     fi
+    find_lines "$T/matches" -naE -e "$re" -- "$search"
+    [ -s "$T/matches" ] || continue
+    cut -d: -f1 "$T/matches" > "$T/numbers" && sed "s/\$/ $name/" "$T/numbers" >> "$T/hits" ||
+      refuse "a file could not be scanned"
   done 4< "$T/patterns"
   [ -s "$T/hits" ] || continue
   : > "$T/excused"
   # Some awks cut a line at a NUL byte, so two different lines could compare equal: a NUL on
   # either side excuses nothing.
   if verified_base_blob "$f" &&
-     [ "$(tr -cd '\000' < "$T/base-blob" | wc -c | tr -d ' ')" = 0 ] &&
-     [ "$(tr -cd '\000' < "$scan_target" | wc -c | tr -d ' ')" = 0 ]; then
+     no_nul "$T/base-blob" && no_nul "$scan_target"; then
     cut -d' ' -f1 "$T/hits" | sort -un > "$T/hit-lines"
     # Excuse a hit line when the base holds the same exact line, consuming one base occurrence per
     # excused line (in line order), so a duplicated fixture line beyond the base count still fails.
@@ -686,8 +711,11 @@ while IFS= read -r f <&3; do
   fi
   while IFS='|' read -r name re <&4; do
     [ -n "$name" ] || continue
-    lines=$(awk -v n="$name" '$2 == n { print $1 }' "$T/hits" | grep -vxFf "$T/excused" | tr '\n' ',' | sed 's/,$//')
-    gone=$(awk -v n="$name" '$2 == n { print $1 }' "$T/hits" | grep -xFf "$T/excused" | tr '\n' ',' | sed 's/,$//')
+    awk -v n="$name" '$2 == n { print $1 }' "$T/hits" > "$T/numbers" || refuse "a file could not be scanned"
+    [ -s "$T/numbers" ] || continue
+    find_lines "$T/lines" -vxFf "$T/excused" "$T/numbers"
+    find_lines "$T/gone" -xFf "$T/excused" "$T/numbers"
+    lines=$(paste -s -d , "$T/lines") && gone=$(paste -s -d , "$T/gone") || refuse "a file could not be scanned"
     [ -z "$gone" ] || say "baseline-excused: $label:$gone ($name)"
     [ -n "$lines" ] || continue
     # The kind is named from the pattern, not from the scan it shares: a lint suppression is not a secret,
@@ -732,15 +760,13 @@ raw_versions() {
 }
 : > "$T/raw-commits"
 : > "$T/all-versions"
-if git rev-parse --verify -q HEAD >/dev/null; then
+if has_head; then
   against=HEAD
   if [ -n "$base" ]; then
     g rev-list "$base..HEAD" -- > "$T/commits" || no_versions
     g diff-tree --stdin --root -c -r --raw --no-renames --no-abbrev -z < "$T/commits" > "$T/raw-commits" || no_versions
   fi
 else
-  # No commit yet: HEAD names a branch that does not exist. Anything else is a failed lookup.
-  branch=$(g symbolic-ref -q HEAD) && ! g show-ref --verify --quiet "$branch" || no_versions
   against=$(g hash-object -t tree /dev/null) || no_versions
 fi
 g diff-index --cached --raw --no-renames --no-abbrev -z "$against" > "$T/raw-staged" || no_versions
@@ -798,7 +824,7 @@ owned_malformed=0
 read_owned_list() {
   : > "$3"
   [ -f "$1" ] && [ -r "$1" ] || return 1
-  [ "$(tr -cd '\000' < "$1" | wc -c | tr -d ' ')" = 0 ] || return 1
+  no_nul "$1" || return 1
   awk -v mode="$2" '
     {
       if (index($0, "\r") > 0 || $0 ~ /^[[:space:]]*$/ || $0 == "__proto__" || $0 == "constructor" || $0 == "prototype") bad = 1
@@ -818,7 +844,7 @@ read_owned_list() {
 is_generated_barrel() {
   case "$1" in index.ts | */index.ts) ;; *) return 1 ;; esac
   [ -f "$1" ] && [ ! -L "$1" ] || return 1
-  [ "$(tr -cd '\000' < "$1" | wc -c | tr -d ' ')" = 0 ] || return 1
+  no_nul "$1" || return 1
   awk '
     NR == 1 { if ($0 != "// @generated by @hexagen/sync") bad = 1; next }
     $0 ~ /^[[:space:]]*$/ { next }

@@ -896,6 +896,20 @@ for tool in $(echo "$tools"); do
   done
 done
 [ -z "$missed" ] || echo "ended clean:$missed"
+# A stand-in that fails only on the call that $FAIL_ARGS names, for a version in a commit.
+for tool in git grep; do
+  cat > "$T/stubs/$tool" <<STUB
+#!/bin/sh
+case "\$* " in *"\$FAIL_ARGS "*) exit 2 ;; esac
+exec $(command -v "$tool") "\$@"
+STUB
+done
+refused() { FAIL_ARGS=$1 PATH=$T/stubs:$PATH run "$V" --base "$vbase"; [ "$(rc)" = 2 ]; }
+export FAIL_ARGS FAIL_TOOL FAIL_CALL; FAIL_TOOL=''; FAIL_CALL=0
+check 'a failed batch read refuses (2)' 'refused "cat-file --batch"'
+check 'a failed search by line refuses (2)' 'refused "-naE -e"'
+check 'a failed search for the excused lines refuses (2)' 'refused "-vxFf"'
+check 'a failed search over the file list refuses (2)' 'refused "-av ^\$"'
 check 'every failed call while versions are listed is noticed' '[ -z "$missed" ] && [ "$failed_calls" -ge 20 ]'
 git reset -q --hard "$vbase"
 echo "$rule" > a.ts; git add . && git commit -q -m eight; echo 'line one' > a.ts
