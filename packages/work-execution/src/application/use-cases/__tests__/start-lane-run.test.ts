@@ -1,4 +1,5 @@
 import { SeatBarUnreadableError } from '../free-seat-eligibility.js';
+import { budgetRestingResolver } from '../budget-preference.js';
 /**
  * Unit tests for K7-5b: `StartLaneRunUseCase` (reserve → worktree → brief →
  * attempt → run, in the owner's order) and its crash-and-refusal table. A
@@ -169,6 +170,7 @@ interface HarnessOptions {
   readonly firstPassRotation?: StartLaneRunDependencies['firstPassRotation'];
   /** CB17: the free seat ids the project may not use. */
   readonly freeSeatBar?: StartLaneRunDependencies['freeSeatBar'];
+  readonly budgetResting?: StartLaneRunDependencies['budgetResting'];
   readonly turnedOffSeats?: StartLaneRunDependencies['turnedOffSeats'];
   readonly seatCatalog?: StartLaneRunDependencies['seatCatalog'];
   readonly baseBranchCi?: StartLaneRunDependencies['baseBranchCi'];
@@ -371,6 +373,7 @@ function makeHarness(options: HarnessOptions = {}) {
     ...(options.reviewFixRounds === undefined ? {} : { reviewFixRounds: options.reviewFixRounds }),
     ...(options.firstPassRotation === undefined ? {} : { firstPassRotation: options.firstPassRotation }),
     ...(options.freeSeatBar === undefined ? {} : { freeSeatBar: options.freeSeatBar }),
+    ...(options.budgetResting === undefined ? {} : { budgetResting: options.budgetResting }),
     ...(options.turnedOffSeats === undefined ? {} : { turnedOffSeats: options.turnedOffSeats }),
     ...(options.seatCatalog === undefined ? {} : { seatCatalog: options.seatCatalog }),
     ...(options.baseBranchCi === undefined ? {} : { baseBranchCi: options.baseBranchCi }),
@@ -3140,6 +3143,129 @@ describe('free seats and the first pass (CB17)', () => {
       requestFixture({ tier: 1, brief: briefFixture({ seatPlan: mixed }) }),
     );
     expect(result).toMatchObject({ outcome: 'refused', reason: 'free-seats-not-allowed-for-project' });
+  });
+});
+
+describe('the daily request budget at a start', () => {
+  const budgetPlan = {
+    version: 1 as const,
+    'first-pass': [
+      { id: 'fp-1', model: 'model-example-1', tool: 'opencode' },
+      { id: 'fp-2', model: 'model-example-2', tool: 'opencode' },
+    ],
+    fix: [{ id: 'fx-1', model: 'model-example-1', tool: 'opencode' }],
+    review: [],
+  };
+  const budgetRequest = (tier: 1 | 2 = 2) =>
+    requestFixture({ tier, brief: briefFixture({ seatPlan: budgetPlan }) });
+  const okCatalog = {
+    readSeatCatalog: () => ({
+      outcome: 'ok' as const,
+      catalog: {
+        seats: [
+          { id: 'fp-1', tool: 'opencode', model: 'model-example-1', dailyRequestBudget: 1 },
+          { id: 'fp-2', tool: 'opencode', model: 'model-example-2' },
+        ],
+      },
+    }),
+  };
+
+  it('an unreadable store rests no seat', async () => {
+    const resolvers = [
+      budgetRestingResolver({
+        seatCatalog: { readSeatCatalog: () => ({ outcome: 'unknown' as const, reason: 'unreadable' }) },
+        attempts: { listAllAttempts: async () => [] },
+        nowIso: () => NOW,
+      }),
+      budgetRestingResolver({
+        seatCatalog: okCatalog,
+        attempts: {
+          listAllAttempts: async () => {
+            throw new Error('example attempt read failure');
+          },
+        },
+        nowIso: () => NOW,
+      }),
+    ];
+    for (const budgetResting of resolvers) {
+      const harness = makeHarness({ budgetResting });
+      expect((await harness.useCase.startLaneRun(budgetRequest())).outcome).toBe('started');
+      const [attempt] = await harness.attemptRepoStore.listAllAttempts();
+      expect(attempt?.seatSelection?.seatId).toBe('fp-1');
+    }
+  });
+
+  it('a spent budget never lifts a barred seat', async () => {
+    const harness = makeHarness({
+      freeSeatBar: async () => ['fp-1'],
+      budgetResting: async () => ['fp-2'],
+    });
+    const result = await harness.useCase.startLaneRun(budgetRequest());
+    expect(result.outcome).toBe('started');
+    const [attempt] = await harness.attemptRepoStore.listAllAttempts();
+    expect(attempt?.seatSelection?.seatId).toBe('fp-2');
+  });
+
+  it('an unrotated start passes over a seat that spent its budget', async () => {
+    const harness = makeHarness({ budgetResting: async () => ['fp-1'] });
+    const result = await harness.useCase.startLaneRun(budgetRequest(1));
+    expect(result.outcome).toBe('started');
+    expect(harness.briefCalls[0]?.modelAssignment.model).toBe('model-example-2');
+    const [attempt] = await harness.attemptRepoStore.listAllAttempts();
+    expect(attempt?.seatSelection?.seatId).toBe('fp-2');
+  });
+
+  it('a start with every seat over budget uses the seat it would have used', async () => {
+    const baseline = makeHarness();
+    await baseline.useCase.startLaneRun(budgetRequest());
+    const harness = makeHarness({ budgetResting: async () => ['fp-1', 'fp-2'] });
+    await harness.useCase.startLaneRun(budgetRequest());
+    const [expected] = await baseline.attemptRepoStore.listAllAttempts();
+    const [attempt] = await harness.attemptRepoStore.listAllAttempts();
+    expect(expected?.seatSelection?.seatId).toBe('fp-1');
+    expect(attempt?.seatSelection?.seatId).toBe(expected?.seatSelection?.seatId);
+  });
+
+  it('a retried start keeps its recorded seat over budget', async () => {
+    let resting: readonly string[] = [];
+    const budgetResting = vi.fn(async () => resting);
+    const harness = makeHarness({ budgetResting });
+    harness.failNextRunCreate();
+    expect((await harness.useCase.startLaneRun(budgetRequest())).outcome).toBe('incomplete');
+    const [first] = await harness.attemptRepoStore.listAllAttempts();
+    expect(first?.seatSelection?.seatId).toBe('fp-1');
+    resting = ['fp-1'];
+    expect((await harness.useCase.startLaneRun(budgetRequest())).outcome).toBe('started');
+    expect(harness.briefCalls.at(-1)?.modelAssignment.model).toBe('model-example-1');
+    expect(budgetResting).toHaveBeenCalledTimes(1);
+    const [after] = await harness.attemptRepoStore.listAllAttempts();
+    expect(after?.seatSelection?.seatId).toBe('fp-1');
+  });
+
+  it('a rotated start does not read the budget resolver', async () => {
+    const commit = {
+      commitSeatSelection: vi.fn(async () => ({
+        outcome: 'selected' as const,
+        role: 'first-pass' as const,
+        seatIndex: 0,
+        seat: { id: 'fp-1', model: 'model-example-1', tool: 'opencode' },
+        ticket: 0,
+        availableCount: 2,
+      })),
+    };
+    const budgetResting = vi.fn(async () => ['fp-1']);
+    const harness = makeHarness({
+      firstPassRotation: {
+        enabled: true,
+        commit: commit as unknown as NonNullable<StartLaneRunDependencies['firstPassRotation']>['commit'],
+      },
+      budgetResting,
+    });
+    const result = await harness.useCase.startLaneRun(budgetRequest(1));
+    expect(result.outcome).toBe('started');
+    expect(budgetResting).not.toHaveBeenCalled();
+    const [attempt] = await harness.attemptRepoStore.listAllAttempts();
+    expect(attempt?.seatSelection?.seatId).toBe('fp-1');
   });
 });
 
