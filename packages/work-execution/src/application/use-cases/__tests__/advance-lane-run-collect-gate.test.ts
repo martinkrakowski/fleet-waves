@@ -3032,8 +3032,11 @@ describe('AdvanceLaneRunUseCase abandons an ambiguous pending intent on a record
 
     expect(result).toEqual({ outcome: 'entered', state: 'stopped' });
     expect(keyReads).toEqual([]);
-    expect(appended).toHaveLength(1);
-    expect(appended[0]).toMatchObject({ kind: 'conduct', state: 'stopped' });
+    // G4k: the parked stop first closes its pending stop intent key with one
+    // `stopped-by-intent` result, then appends the terminal conduct entry.
+    expect(appended).toHaveLength(2);
+    expect(appended[0]).toMatchObject({ kind: 'result', outcome: 'completed', reasonCode: 'stopped-by-intent' });
+    expect(appended[1]).toMatchObject({ kind: 'conduct', state: 'stopped' });
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(entries.some((entry) => entry.reasonCode === 'intent-abandoned-by-operator')).toBe(false);
   });

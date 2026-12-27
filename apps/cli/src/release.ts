@@ -16,6 +16,9 @@ import { EvidenceAssessmentRepositoryAdapter } from '@fleet/evidence-and-accepta
 import {
   LaneRunJournalAdapter,
   ActionAuthorizationAdapter,
+  backupStateDatabase,
+  inspectAttemptStoreMarker,
+  rollbackAttemptStoreToFile,
   ConductorDriverLeaseAdapter,
   LocalExecutor,
   ManageReleaseUseCase,
@@ -33,36 +36,77 @@ import {
 } from '@fleet/work-execution';
 
 import { realpath } from 'node:fs/promises';
+import { join } from 'node:path';
 
 import { CliUsageError } from './commands/payload.js';
 import type { CommandHandler, Payload } from './commands/payload.js';
 import type { FleetCliRuntime } from './composition.js';
+import { readsMovedAttempts } from './release-state-capabilities.js';
+
+/** The only version `ensureWorkExecutionSchema` creates or accepts; the package exports no constant for it. */
+const MOVED_ATTEMPTS_SCHEMA_VERSION = 1;
+
+/**
+ * Brings a moved attempt store back to `attempts.json` before a build that cannot
+ * read it takes over, after making a checked backup. Answering `false` refuses
+ * the swap; nothing here throws.
+ */
+async function foldAttemptStoreAroundSwap(
+  stateDir: string,
+  root: string,
+  targetSha: string,
+  leaseHolderId: string,
+): Promise<boolean> {
+  try {
+    const marker = await inspectAttemptStoreMarker(stateDir);
+    if (marker.kind === 'none') return true;
+    if (marker.kind === 'unreadable') return false;
+    const backup = await backupStateDatabase({ stateDir, nowIso: new Date().toISOString() });
+    if (backup.outcome !== 'backed-up') return false;
+    const readable =
+      SHA_PATTERN.test(targetSha) && readsMovedAttempts(join(root, targetSha), MOVED_ATTEMPTS_SCHEMA_VERSION);
+    if (readable) return true;
+    const rolledBack = await rollbackAttemptStoreToFile(stateDir, { heldByHolderId: leaseHolderId });
+    return rolledBack.ok;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * The release swap's store hold: folds the run journal's pending tail, then the assessments store's pending
  * delta, and runs `work` with BOTH locks held (nested, always in this order: run journal, then assessments).
- * `{ ok: false }` when either fold fails: `work` never ran and the swap is refused.
+ * Before `work`, a moved attempt store is backed up and written back to JSON when the target build cannot
+ * read it. `{ ok: false }` when either fold or the switch back fails: `work` never ran and the swap is refused.
  */
-export function foldStoresAroundSwap(stateDir: string): NonNullable<ReleaseCommandDependencies['withRunJournalFolded']> {
-  return (work) =>
+export function foldStoresAroundSwap(
+  stateDir: string,
+  root: string,
+): NonNullable<ReleaseCommandDependencies['withRunJournalFolded']> {
+  return (work, { targetSha, leaseHolderId }) =>
     new LaneRunJournalAdapter({ stateDir })
       .withTailFolded(async () => {
-        const folded = await new EvidenceAssessmentRepositoryAdapter({ stateDir }).withDeltaFolded(work);
+        const folded = await new EvidenceAssessmentRepositoryAdapter({ stateDir }).withDeltaFolded(async () => {
+          if (!(await foldAttemptStoreAroundSwap(stateDir, root, targetSha, leaseHolderId))) {
+            throw new StoreFoldFailed();
+          }
+          return work();
+        });
         if (!folded.ok) {
-          throw new PendingDeltaFoldFailed();
+          throw new StoreFoldFailed();
         }
         return folded.value;
       })
       .catch((error: unknown) => {
-        if (error instanceof PendingDeltaFoldFailed) {
+        if (error instanceof StoreFoldFailed) {
           return { ok: false as const };
         }
         throw error;
       });
 }
 
-/** Internal: a keyed store's delta could not be folded inside the held run journal lock; the swap is refused. */
-class PendingDeltaFoldFailed extends Error {}
+/** Internal: a keyed store's fold or the attempt store's switch back failed; the swap is refused. */
+class StoreFoldFailed extends Error {}
 
 const FLAGS: ReadonlySet<string> = new Set(['action', 'root', 'sha', 'source', 'keep', 'apply', 'project']);
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
@@ -279,7 +323,7 @@ function releaseHandler(action: ReleaseAction): CommandHandler {
         store,
         stateDir,
         // The outgoing build folds the pending tails and deltas before the served build changes.
-        withRunJournalFolded: foldStoresAroundSwap(stateDir),
+        withRunJournalFolded: foldStoresAroundSwap(stateDir, realRoot),
       },
     );
   };

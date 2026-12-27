@@ -1,9 +1,10 @@
 /**
  * PF3: the pass timing record. One conductor pass's wall time and a
- * per-phase breakdown (milliseconds spent and remote executor calls made),
- * stored beside the pass trace. Pure: no clock, no I/O, never throws. A stored
- * timing that does not read cleanly is dropped by the trace reader, never
- * guessed. Only fixed tokens and non-negative integers are carried.
+ * per-phase breakdown (milliseconds spent, remote executor calls and GitHub
+ * commands made), stored beside the pass trace. Pure: no clock, no I/O, never
+ * throws. A stored timing that does not read cleanly is dropped by the trace
+ * reader, never guessed. Only fixed tokens and non-negative integers are
+ * carried.
  */
 
 export const CONDUCTOR_PASS_PHASES = [
@@ -49,6 +50,12 @@ export interface ConductorPassPhaseTiming {
   readonly verbFallbacks?: number;
   /** Verb answers that differed from the older command path's; absent reads as 0. */
   readonly shadowMismatches?: number;
+  /**
+   * GitHub commands started while this phase was active; absent when the phase
+   * started none, so a timing without GitHub commands reads exactly as it did
+   * before the counter existed.
+   */
+  readonly forgeCalls?: number;
   /** Wall-time summary of those calls; sums per-call wall time (overlapping calls can exceed the phase ms); absent when none recorded. */
   readonly remoteCallMs?: RemoteCallDurationSummary;
   /**
@@ -244,6 +251,7 @@ interface PhaseReading {
   readonly verbCalls?: number;
   readonly verbFallbacks?: number;
   readonly shadowMismatches?: number;
+  readonly forgeCalls?: number;
   readonly remoteCallMs?: RemoteCallDurationSummary;
   readonly stateReadMs?: number;
   readonly stateWriteMs?: number;
@@ -276,6 +284,26 @@ interface VerbCounts {
   readonly verbCalls: number;
   readonly verbFallbacks: number;
   readonly shadowMismatches: number;
+}
+
+/**
+ * The GitHub command count of one phase reading: absent when the reading
+ * carries none, when the count is 0 (the count is left out entirely, so a
+ * timing without GitHub commands reads exactly as it did before the counter
+ * existed) or when the value is not a count. A live reading rounds a
+ * fraction first; a stored one is taken as it is, so a `null`, a negative
+ * number, a fraction or a wrong type costs only the count and never the
+ * timing.
+ */
+function forgeCallsOf(value: unknown, round: boolean): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const count = round && typeof value === 'number' ? Math.round(value) : value;
+  if (!isCount(count)) {
+    return undefined;
+  }
+  return count === 0 ? undefined : count;
 }
 
 /** Live verb counts of one reading: absent is 0, fractions round, anything negative, non-numeric or over the cap is undefined. */
@@ -327,6 +355,7 @@ function passStartOf(
 interface PhaseFields extends VerbCounts, StateCostFields {
   readonly ms: number;
   readonly remoteCalls: number;
+  readonly forgeCalls?: number;
   readonly remoteCallMs?: RemoteCallDurationSummary;
 }
 
@@ -345,11 +374,13 @@ function livePhaseFieldsOf(reading: PhaseReading | undefined): PhaseFields | nul
   if (verbs === undefined) {
     return null;
   }
+  const forgeCalls = forgeCallsOf(reading?.forgeCalls, true);
   const remoteCallMs = reading?.remoteCallMs === undefined ? undefined : roundedRemoteCallMs(reading.remoteCallMs);
   return {
     ms,
     remoteCalls: calls,
     ...verbs,
+    ...(forgeCalls === undefined ? {} : { forgeCalls }),
     ...(remoteCallMs === undefined ? {} : { remoteCallMs }),
     ...stateCostFieldsOf(reading, true),
   };
@@ -369,11 +400,13 @@ function decidePhaseTimingOf(
   if (verbs === undefined) {
     return null;
   }
+  const forgeCalls = forgeCallsOf(reading?.forgeCalls, true);
   return {
     phase: 'decide',
     ms: Math.max(0, total - accounted),
     remoteCalls: reading === undefined ? 0 : Math.max(0, Math.round(reading.remoteCalls)),
     ...verbs,
+    ...(forgeCalls === undefined ? {} : { forgeCalls }),
     ...(remoteCallMs === undefined ? {} : { remoteCallMs }),
     ...stateCostFieldsOf(reading, true),
   };
@@ -549,8 +582,11 @@ function readStoredTiming(record: Record<string, unknown>): ConductorPassTiming 
       storedVerbs.push(value ?? 0);
     }
     const [verbCalls = 0, verbFallbacks = 0, shadowMismatches = 0] = storedVerbs;
+    // A GitHub command count that is not a count costs only itself: the phase
+    // timing and the whole record stay valid, and the count reads as absent.
+    const forgeCalls = forgeCallsOf(phase.forgeCalls, false);
     const remoteCallMs = readRemoteCallMs(phase.remoteCallMs);
-    phases.push({ phase: phase.phase, ms: phase.ms, remoteCalls: phase.remoteCalls, verbCalls, verbFallbacks, shadowMismatches, ...(remoteCallMs === undefined ? {} : { remoteCallMs }), ...stateCostFieldsOf(phase, false) });
+    phases.push({ phase: phase.phase, ms: phase.ms, remoteCalls: phase.remoteCalls, verbCalls, verbFallbacks, shadowMismatches, ...(forgeCalls === undefined ? {} : { forgeCalls }), ...(remoteCallMs === undefined ? {} : { remoteCallMs }), ...stateCostFieldsOf(phase, false) });
   }
   // An unreadable stateReads costs only itself: the phase timing is still valid.
   const stateReads = record.stateReads === undefined ? undefined : readStateReads(record.stateReads, false);
