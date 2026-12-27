@@ -526,3 +526,69 @@ describe('OrchestratorRequest', () => {
     }
   });
 });
+
+describe('OrchestratorRequest id text', () => {
+  const NOW = '2026-10-27T10:00:00.000Z';
+  const REQUESTED_BY = { via: 'web', sessionId: 'web-session-example' };
+  const CONTROL_CHARACTERS: Array<[string, string]> = [
+    ['NUL', '\u0000'],
+    ['tab', '\t'],
+    ['newline', '\n'],
+    ['escape', '\u001b'],
+    ['delete', '\u007f'],
+    ['next line', '\u0085'],
+    ['right-to-left override', '\u202e'],
+  ];
+  const TARGETS: Array<[string, string]> = ORCHESTRATOR_REQUEST_KINDS.map((kind) => [
+    kind,
+    ORCHESTRATOR_REQUEST_TARGET_KEY[kind],
+  ]);
+
+  it.each(CONTROL_CHARACTERS)('open refuses a projectId holding %s', (_name, character) => {
+    const result = OrchestratorRequest.open(
+      { requestId: ID, kind: 'dispatch-attempt', projectId: `a${character}b`, target: { attemptId: 'attempt-1' } },
+      REQUESTED_BY,
+      NOW,
+    );
+    expect(result).toMatchObject({
+      success: false,
+      code: 'invalid',
+      error: { message: 'OrchestratorRequest projectId must not contain control characters' },
+    });
+  });
+
+  it.each(TARGETS)('open refuses a %s target %s holding a control character', (kind, key) => {
+    for (const [, character] of CONTROL_CHARACTERS) {
+      const result = OrchestratorRequest.open(
+        { requestId: ID, kind, projectId: 'example-project', target: { [key]: `a${character}b` } },
+        REQUESTED_BY,
+        NOW,
+      );
+      expect(result).toMatchObject({
+        success: false,
+        code: 'invalid',
+        error: { message: 'OrchestratorRequest target must not contain control characters' },
+      });
+    }
+  });
+
+  it('open still accepts spaces and letters outside ASCII in both ids', () => {
+    const result = OrchestratorRequest.open(
+      { requestId: ID, kind: 'dispatch-attempt', projectId: 'Projekt Å 1', target: { attemptId: 'próba 1' } },
+      REQUESTED_BY,
+      NOW,
+    );
+    expect(result.success).toBe(true);
+  });
+
+  it('create still reads a stored record whose ids hold control characters, and it can still be cancelled', () => {
+    const stored = validWith({ projectId: 'a\nb', target: { attemptId: 'a\u0000b' } });
+    const result = OrchestratorRequest.create(stored);
+    expect(result.success).toBe(true);
+    if (!result.success) {
+      return;
+    }
+    expect(result.value.toRecord()).toEqual(stored);
+    expect(result.value.requestCancel(1, NOW).success).toBe(true);
+  });
+});

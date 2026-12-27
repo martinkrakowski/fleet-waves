@@ -256,23 +256,9 @@ export class OrchestratorRequestsUseCase implements OrchestratorRequestsPort {
     }
     const record = opened.value.toRecord();
 
-    let stored: GetOrchestratorRequestResult;
-    try {
-      stored = await this.deps.requestRepo.get(record.requestId);
-    } catch {
-      return unknownResult('io-error', STORE_FAULT);
-    }
-    if (stored.outcome === 'found') {
-      if (hasSameImmutableFields(stored.request, record)) {
-        return { outcome: 'exists', request: stored.request };
-      }
-      return refusedResult('immutable-field-changed', IMMUTABLE_CHANGED);
-    }
-    if (stored.outcome === 'refused') {
-      return refusedResult(stored.code, STORE_REFUSED);
-    }
-    if (stored.outcome === 'unknown') {
-      return unknownResult(stored.code, STORE_UNAVAILABLE);
+    const existing = await this.answerFromStored(record);
+    if (existing !== null) {
+      return existing;
     }
 
     let saved: SaveOrchestratorRequestResult;
@@ -286,10 +272,35 @@ export class OrchestratorRequestsUseCase implements OrchestratorRequestsPort {
         return { outcome: 'created', request: saved.request };
       case 'unchanged':
         return { outcome: 'exists', request: saved.request };
-      case 'refused':
-        return refusedResult(saved.code, STORE_REFUSED);
+      case 'refused': {
+        // The id was free a moment ago, so a conflict means another create stored it first.
+        const winner = saved.code === 'revision-conflict' ? await this.answerFromStored(record) : null;
+        return winner ?? refusedResult(saved.code, STORE_REFUSED);
+      }
       case 'unknown':
         return unknownResult(saved.code, STORE_UNAVAILABLE);
+    }
+  }
+
+  /** What the store already answers for a new request's id, or null while the id is free. */
+  private async answerFromStored(record: OrchestratorRequestRecord): Promise<OrchestratorRequestsCreateResult | null> {
+    let stored: GetOrchestratorRequestResult;
+    try {
+      stored = await this.deps.requestRepo.get(record.requestId);
+    } catch {
+      return unknownResult('io-error', STORE_FAULT);
+    }
+    switch (stored.outcome) {
+      case 'found':
+        return hasSameImmutableFields(stored.request, record)
+          ? { outcome: 'exists', request: stored.request }
+          : refusedResult('immutable-field-changed', IMMUTABLE_CHANGED);
+      case 'missing':
+        return null;
+      case 'refused':
+        return refusedResult(stored.code, STORE_REFUSED);
+      case 'unknown':
+        return unknownResult(stored.code, STORE_UNAVAILABLE);
     }
   }
 
