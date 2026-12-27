@@ -175,9 +175,10 @@ export function createEndpointReader(
   const check = parseApiBaseUrl(baseUrl);
 
   /**
-   * Reads one endpoint and degrades to `fallback` on every failure mode. The
-   * JSON body is cast to `T` at this boundary: it comes from our own API, and
-   * the fixture stays the authority whenever the body cannot be trusted.
+   * Reads one endpoint and degrades to `fallback` on every failure mode. A
+   * redirect is refused rather than followed. The JSON body is cast to `T` at
+   * this boundary: it comes from our own API, and the fixture stays the
+   * authority whenever the body cannot be trusted.
    */
   return async function read<T>(
     path: string,
@@ -215,6 +216,9 @@ export function createEndpointReader(
         headers,
         // Every API read is live state: a server render must never reuse a cached answer.
         cache: "no-store",
+        // A redirect is refused, never followed: the configured origin is the
+        // only authority, and a redirected read degrades to the fixture.
+        redirect: "error",
         signal,
       });
     } catch (error) {
