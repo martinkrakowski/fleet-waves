@@ -88,7 +88,7 @@ describe('CiFailureDetailsAdapter', () => {
   });
 
   it('a running check beside a settled one that already rules out quality-only gives unknown', async () => {
-    for (const settled of [run('ci', 'FAILURE'), run('ci', 'CANCELLED'), run('ci', 'SKIPPED'), { __typename: 'StatusContext', context: 'legacy/ci', state: 'ERROR' }]) {
+    for (const settled of [run('ci', 'FAILURE'), run('ci', 'CANCELLED'), run('ci', 'NEUTRAL'), { __typename: 'StatusContext', context: 'legacy/ci', state: 'ERROR' }]) {
       expect(await adapterOver(rollup([run('e2e', null), settled, sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
     }
     expect(await adapterOver(rollup([run('e2e', null), run('ci', 'SUCCESS')])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
@@ -96,17 +96,43 @@ describe('CiFailureDetailsAdapter', () => {
 
   it('a failing status context or a cancelled test job gives unknown', async () => {
     expect(await adapterOver(rollup([{ __typename: 'StatusContext', context: 'legacy/ci', state: 'FAILURE' }, sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
-    for (const conclusion of ['CANCELLED', 'STALE', 'TIMED_OUT', 'ACTION_REQUIRED']) {
-      expect(await adapterOver(rollup([run('ci', conclusion), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    for (const conclusion of ['CANCELLED', 'STALE', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE', 'SOMETHING_NEW', null]) {
+      expect(await adapterOver(rollup([run('ci', conclusion, { status: 'COMPLETED' }), sonar()])).readHeadCiFailureDetails({ headSha: HEAD }), String(conclusion)).toEqual(unknown());
     }
   });
 
-  it('a skipped or neutral check is not a pass: Sonar failing beside it is not quality-only', async () => {
-    for (const conclusion of ['SKIPPED', 'NEUTRAL']) {
-      const details = await adapterOver(rollup([run('tests', conclusion), sonar()])).readHeadCiFailureDetails({ headSha: HEAD });
-      expect(details.failureClass).not.toBe('quality-only');
-      expect(details.issues).toEqual([]);
+  it('a neutral check beside a failing quality check gives unknown', async () => {
+    expect(await adapterOver(rollup([run('tests', 'NEUTRAL'), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+  });
+
+  it('a completed skipped check beside a failing quality check is quality-only, and only the failing check is listed', async () => {
+    const calls: Call[] = [];
+    const skippedQuality = run('Quality gate', 'SKIPPED', { databaseId: 9, checkSuite: { app: { slug: 'sonarcloud' } } });
+    const adapter = adapterOver(rollup([run('optional', 'SKIPPED'), skippedQuality, run('ci', 'SUCCESS'), sonar({ title: 'Gate failed' })]), undefined, calls);
+    expect(await adapter.readHeadCiFailureDetails({ headSha: HEAD })).toEqual({
+      headSha: HEAD,
+      failureClass: 'quality-only',
+      issues: [{ rule: SONAR, filePath: null, line: null, message: 'Gate failed' }],
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]?.join(' ')).toContain('/check-runs/2/annotations');
+  });
+
+  it('skipped checks without a failing quality check give unknown, even when a quality check is the skipped one', async () => {
+    for (const nodes of [[run('ci', 'SKIPPED')], [run('ci', 'SUCCESS'), run('optional', 'SKIPPED')], [run('ci', 'SUCCESS'), run(SONAR, 'SKIPPED')]]) {
+      expect(await adapterOver(rollup(nodes)).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
     }
+  });
+
+  it('a skipped check does not hide another blocking check', async () => {
+    const classOf = async (other: Node) => (await adapterOver(rollup([run('optional', 'SKIPPED'), other, sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).failureClass;
+    expect(await classOf(run('ci', 'FAILURE'))).toBe('other');
+    expect(await classOf(run('ci', 'CANCELLED'))).toBe('unknown');
+    expect(await classOf(run('e2e', null))).toBe('pending');
+  });
+
+  it('a skipped conclusion on a check that is not completed gives unknown', async () => {
+    expect(await adapterOver(rollup([run('ci', 'SKIPPED', { status: 'UNRECOGNISED' }), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
   });
 
   it('parses mixed status contexts and check runs, reading only the failing quality run', async () => {

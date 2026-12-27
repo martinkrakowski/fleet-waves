@@ -11,6 +11,7 @@
 import {
   declaredFindingDisposition,
   type EvidenceAssessmentRecord,
+  type FindingDispositionRecord,
   type ReviewFindingRecord,
 } from '../../domain/evidence-records.js';
 import { EvidenceAssessment } from '../../domain/entities/EvidenceAssessment.js';
@@ -32,6 +33,42 @@ const NOT_IMPLEMENTED = 'Not implemented: RecordFindingDispositionUseCase';
 
 function isNonEmptyTrimmedString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
+}
+
+/** Every declared field of a disposition except `recordedAtIso`. */
+const REPEAT_COMPARISON_FIELDS: readonly (keyof FindingDispositionRecord)[] = [
+  'id', 'assessmentId', 'findingId', 'candidateHeadSha', 'state', 'reason', 'evidenceRef', 'recordedBy',
+];
+
+/** True when every stored disposition passes the same validation as a new one. */
+function hasOnlyValidStoredDispositions(dispositions: readonly FindingDispositionRecord[]): boolean {
+  return dispositions.every(
+    (entry) => FindingDisposition.create(declaredFindingDisposition(entry)).success,
+  );
+}
+
+/**
+ * True when the latest stored disposition of the incoming finding equals it in
+ * every declared field except `recordedAtIso`. Both sides are reduced to their
+ * declared fields first, so unknown and reserved keys never make them differ.
+ */
+function isRepeatOfLatestDisposition(
+  dispositions: readonly FindingDispositionRecord[],
+  incoming: FindingDispositionRecord,
+): boolean {
+  const next = declaredFindingDisposition(incoming);
+  for (let index = dispositions.length - 1; index >= 0; index -= 1) {
+    const candidate = dispositions[index];
+    if (candidate === undefined) {
+      continue;
+    }
+    const latest = declaredFindingDisposition(candidate);
+    if (latest.findingId !== next.findingId) {
+      continue;
+    }
+    return REPEAT_COMPARISON_FIELDS.every((field) => latest[field] === next[field]);
+  }
+  return false;
 }
 
 /** Apply the disposition to the named finding only; other findings are kept. */
@@ -163,6 +200,15 @@ export class RecordFindingDispositionUseCase implements RecordFindingDisposition
         outcome: 'rejected',
         reason: `Assessment '${assessment.id}' is in terminal state '${assessment.state}'`,
       };
+    }
+    // A malformed stored disposition must not pass as a repeat of a valid one.
+    if (!hasOnlyValidStoredDispositions(assessment.findingDispositions)) {
+      return { outcome: 'rejected', reason: 'EvidenceAssessment contains an invalid finding disposition' };
+    }
+    // A stopped process can record the same disposition again before seeing its
+    // own result: the latest stored one already carries this fact, so save nothing.
+    if (isRepeatOfLatestDisposition(assessment.findingDispositions, disposition)) {
+      return { outcome: 'recorded', assessment };
     }
 
     const updated: EvidenceAssessmentRecord = {

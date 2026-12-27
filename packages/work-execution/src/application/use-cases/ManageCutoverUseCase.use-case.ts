@@ -209,6 +209,11 @@ function normalizeIso(iso: string): string {
   return new Date(Date.parse(iso)).toISOString();
 }
 
+/** The deadline handed to a switch's merge-queue calls: the caller's when present, else a fresh 60s default. */
+function switchQueueDeadline(deadlineIso: string | undefined): string {
+  return deadlineIso ?? new Date(Date.now() + DEFAULT_SWITCH_DEADLINE_MS).toISOString();
+}
+
 function parseRequest(input: unknown): ParsedRequest {
   const snapshot = snapshotPlainDataRecord(input);
   if (snapshot === null || Object.keys(snapshot).length > MAX_REQUEST_KEYS) {
@@ -952,9 +957,9 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
   private async planShadowParks(
     deadlineIso: string | undefined,
   ): Promise<ManageCutoverResult | { readonly planned: readonly PlannedShadowPark[]; readonly vetoHoldParks: number }> {
-    // A request without a deadline still bounds every queue call: the default
-    // is computed fresh on every pass, never cached.
-    const effectiveDeadlineIso = new Date(Date.now() + DEFAULT_SWITCH_DEADLINE_MS).toISOString();
+    // Hand the caller's deadline to the queue when present; otherwise compute a
+    // fresh default on every pass so the queue call stays bounded.
+    const effectiveDeadlineIso = switchQueueDeadline(deadlineIso);
 
     if (this.deps.mergeQueue === undefined && this.deps.mergeQueueRead === undefined) {
       return refuse('merge-queue-absent');
@@ -1093,7 +1098,7 @@ export class ManageCutoverUseCase implements ManageCutoverPort {
     normalizedNowIso: string,
     deadlineIso: string | undefined,
   ): Promise<ManageCutoverResult | { readonly releasedParks: number }> {
-    const effectiveDeadlineIso = new Date(Date.now() + DEFAULT_SWITCH_DEADLINE_MS).toISOString();
+    const effectiveDeadlineIso = switchQueueDeadline(deadlineIso);
     let releasedParks = 0;
     for (const park of planned) {
       if (!park.recordedIntent) {

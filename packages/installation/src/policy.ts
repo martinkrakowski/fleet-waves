@@ -17,6 +17,7 @@ import { types } from 'node:util';
 import {
   containsSecretShape,
   foldWildcardCase,
+  sameRepository,
   wildcardMatcher,
   wildcardWorkWithinLimit,
 } from '@fleet/shared';
@@ -1763,6 +1764,7 @@ export const BOARD_BOUNDS: Readonly<
   declarationTtlMinutes: Object.freeze({ min: 1, max: 10080 }),
   doneWindowDays: Object.freeze({ min: 1, max: 3650 }),
   forgeSyncMinutes: Object.freeze({ min: 1, max: 1440 }),
+  stallMultiplier: Object.freeze({ min: 2, max: 20 }),
 });
 
 /** The board policy for an installation without `policy.board` (WB6p):
@@ -1772,6 +1774,7 @@ export const DEFAULT_BOARD_POLICY: ResolvedBoardPolicy = Object.freeze({
   declarationTtlMinutes: 90,
   doneWindowDays: 14,
   forgeSyncMinutes: 10,
+  stallMultiplier: 3,
 });
 
 export interface ResolvedBoardPolicy {
@@ -1779,6 +1782,7 @@ export interface ResolvedBoardPolicy {
   readonly declarationTtlMinutes: number;
   readonly doneWindowDays: number;
   readonly forgeSyncMinutes: number;
+  readonly stallMultiplier: number;
 }
 
 function freshDefaultBoardPolicy(): ResolvedBoardPolicy {
@@ -1815,6 +1819,7 @@ export function resolveBoardPolicy(policy: PolicySection | undefined): ResolvedB
     declarationTtlMinutes: values.declarationTtlMinutes ?? DEFAULT_BOARD_POLICY.declarationTtlMinutes,
     doneWindowDays: values.doneWindowDays ?? DEFAULT_BOARD_POLICY.doneWindowDays,
     forgeSyncMinutes: values.forgeSyncMinutes ?? DEFAULT_BOARD_POLICY.forgeSyncMinutes,
+    stallMultiplier: values.stallMultiplier ?? DEFAULT_BOARD_POLICY.stallMultiplier,
   });
 }
 
@@ -1922,6 +1927,31 @@ export function parseMergeRepositoryKey(
     }
   }
   return { owner, repo };
+}
+
+/**
+ * The entry of `policy.merge.repos` that names the repository the `target`
+ * text (`owner/repo`) names. The entry whose `owner/repo` equals the target
+ * exactly wins; otherwise the first entry of the list that `sameRepository`
+ * matches counts, treating the one declared pair of repository names as one.
+ * A target the key parser does not accept names no repository.
+ */
+export function findMergeRepository<T extends { readonly owner: string; readonly repo: string }>(
+  repositories: readonly T[],
+  target: string,
+): T | undefined {
+  const parts = parseMergeRepositoryKey(target);
+  if (parts === undefined) {
+    return undefined;
+  }
+  for (const repository of repositories) {
+    if (repository.owner === parts.owner && repository.repo === parts.repo) {
+      return repository;
+    }
+  }
+  return repositories.find(
+    (repository) => sameRepository(`${repository.owner}/${repository.repo}`, `${parts.owner}/${parts.repo}`),
+  );
 }
 
 type MergeReadFailure = { readonly ok: false; readonly reason: string };

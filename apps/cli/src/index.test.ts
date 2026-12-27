@@ -88,6 +88,46 @@ describe('CLI installation wiring', () => {
       }
     });
 
+    it('prints group help on standard output and exits 0 for each help token', async () => {
+      const stateDir = useUnloadableInstallation();
+      const groupSubcommands = {
+        'work-order': ['close', 'drop-held', 'held', 'inspect', 'register', 'rerun', 'size', 'stale'],
+        coordination: [
+          'ack-relay',
+          'attention',
+          'attention-dismiss',
+          'attention-items',
+          'capabilities',
+          'capabilities-grant',
+          'consume-auth',
+          'outstanding',
+          'publish-observation',
+          'register-profile',
+          'request-decision',
+          'resolve-auth',
+          'revoke-grant',
+          'send-relay',
+          'sign-decision',
+        ],
+        scorecard: ['append', 'compare', 'seats'],
+      } as const;
+
+      for (const [group, subcommands] of Object.entries(groupSubcommands)) {
+        for (const token of ['help', '--help', '-h']) {
+          const { io, stdout, stderr } = createMockIo();
+
+          expect(await runCli([group, token, '--state-dir', stateDir], io)).toBe(0);
+          expect(stdout.join('')).toBe(
+            `Usage: fleet-v2 ${group} <subcommand> [--json '<payload>'] [--flag value ...]\n` +
+              `Subcommands: ${subcommands.join(', ')}\n` +
+              'See: fleet-v2 --help\n',
+          );
+          expect(stderr).toEqual([]);
+        }
+      }
+      expect(readdirSync(stateDir)).toEqual([]);
+    });
+
     it('refuses a subcommand named like an object property before it composes anything', async () => {
       const stateDir = useUnloadableInstallation();
 
@@ -111,14 +151,39 @@ describe('CLI installation wiring', () => {
       expect(stdout).toEqual([]);
     });
 
-    it('reports a missing subcommand with an installation file that does not load', async () => {
+    it('keeps a missing or unknown subcommand a usage error', async () => {
       const stateDir = useUnloadableInstallation();
 
-      for (const argv of [['work-order'], ['work-order', '--id', 'x']]) {
-        const { io, stderr } = createMockIo();
+      for (const argv of [
+        ['work-order'],
+        ['work-order', '--id', 'x'],
+        ['work-order', 'not-a-subcommand'],
+      ]) {
+        const { io, stdout, stderr } = createMockIo();
 
         expect(await runCli([...argv, '--state-dir', stateDir], io)).toBe(2);
-        expect(stderr.join('')).toMatch(/^Usage: fleet-v2 work-order <subcommand>/);
+        expect(stderr.join('')).toContain('Usage: fleet-v2 work-order <subcommand>');
+        expect(stderr.join('')).not.toContain('installation invalid');
+        expect(stdout).toEqual([]);
+      }
+      expect(readdirSync(stateDir)).toEqual([]);
+    });
+
+    it('keeps a help token with extra arguments a usage error', async () => {
+      const stateDir = useUnloadableInstallation();
+      const expectedPrefix = {
+        help: 'Unknown work-order subcommand: help\n',
+        '--help': 'Usage: fleet-v2 work-order <subcommand>',
+        '-h': 'Usage: fleet-v2 work-order <subcommand>',
+      } as const;
+
+      for (const token of ['help', '--help', '-h'] as const) {
+        const { io, stdout, stderr } = createMockIo();
+
+        expect(await runCli(['work-order', token, 'extra', '--state-dir', stateDir], io)).toBe(2);
+        expect(stderr.join('')).toContain(expectedPrefix[token]);
+        expect(stderr.join('')).not.toContain('installation invalid');
+        expect(stdout).toEqual([]);
       }
       expect(readdirSync(stateDir)).toEqual([]);
     });

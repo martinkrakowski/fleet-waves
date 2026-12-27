@@ -235,6 +235,7 @@ describe('WorkspaceAdapter verifySavedPatch', () => {
   it('returns true when git apply --check -R succeeds', async () => {
     const executor: CommandExecutorPort = {
       run: vi.fn().mockImplementation(async (argv: readonly string[]) => {
+        if (argv.join(' ').includes('pwd -P')) return { exitCode: 0, stdout: `${argv[4] ?? ''}\n`, stderr: '' };
         if (isGit(argv) && argv.includes('apply') && argv.includes('--check') && argv.includes('-R')) {
           return { exitCode: 0, stdout: '', stderr: '' };
         }
@@ -450,6 +451,7 @@ describe('WorkspaceAdapter recovery configuration check', () => {
     const executor: CommandExecutorPort = {
       run: vi.fn().mockImplementation(async (argv: readonly string[]) => {
         argvs.push([...argv]);
+        if (argv.join(' ').includes('pwd -P')) return { exitCode: 0, stdout: `${argv[4] ?? ''}\n`, stderr: '' };
         return { exitCode: 0, stdout: '', stderr: '' };
       }),
     };

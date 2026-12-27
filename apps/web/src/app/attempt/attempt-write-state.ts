@@ -13,21 +13,38 @@ export interface AttemptBanner {
   readonly runId?: string;
 }
 
-export interface AttemptWriteState {
+export interface AttemptWriteSlot {
   readonly running: AttemptWriteName | null;
   /** When the running or last write was started; null before the first. */
   readonly startedAtMs: number | null;
   readonly banner: AttemptBanner | null;
+}
+
+/** A stop has its own slot, so it can run beside another write and each keeps its own result. */
+export interface AttemptWriteState {
+  readonly action: AttemptWriteSlot;
+  readonly stop: AttemptWriteSlot;
   /** The record may have changed and is not loaded again yet. */
   readonly reload: boolean;
 }
 
+const IDLE_SLOT = Object.freeze<AttemptWriteSlot>({ running: null, startedAtMs: null, banner: null });
+
 export const IDLE_ATTEMPT_WRITE = Object.freeze<AttemptWriteState>({
-  running: null,
-  startedAtMs: null,
-  banner: null,
+  action: IDLE_SLOT,
+  stop: IDLE_SLOT,
   reload: false,
 });
+
+const slotOf = (write: AttemptWriteName): "action" | "stop" => (write === "stop" ? "stop" : "action");
+
+const isIdle = (state: AttemptWriteState): boolean =>
+  state.action.running === null && state.stop.running === null;
+
+/** A stop waits only for another stop; every other write waits for any write. */
+export function mayStart(state: AttemptWriteState, write: AttemptWriteName): boolean {
+  return write === "stop" ? state.stop.running === null : isIdle(state);
+}
 
 export const FINISHED_ATTEMPT_LIMIT = 50;
 
@@ -44,8 +61,9 @@ export function createAttemptWriteStore() {
   const states = new Map<string, AttemptWriteState>();
   const listeners = new Set<() => void>();
   const resultListeners = new Set<(attemptId: string, announcement: string) => void>();
-  /** Attempts whose running write was already said to have no answer yet. */
+  /** Running writes, by slot and attempt, already said to have no answer yet. */
   const saidSlow = new Set<string>();
+  const slowKey = (id: string, write: AttemptWriteName): string => `${slotOf(write)}:${id}`;
 
   const get = (id: string): AttemptWriteState => states.get(id) ?? IDLE_ATTEMPT_WRITE;
 
@@ -54,36 +72,51 @@ export function createAttemptWriteStore() {
     const next = { ...get(id), ...change };
     if (last) states.delete(id);
     states.set(id, next);
-    const finished = [...states].filter(([, entry]) => entry.running === null);
+    const finished = [...states].filter(([, entry]) => isIdle(entry));
     for (const [oldId] of finished.slice(0, -FINISHED_ATTEMPT_LIMIT)) states.delete(oldId);
     for (const listener of listeners) listener();
   }
 
-  const setBanner = (id: string, banner: AttemptBanner): void => put(id, { banner });
+  /** Changes the slot of one write and leaves the other as it is. */
+  function putSlot(id: string, write: AttemptWriteName, change: Partial<AttemptWriteSlot>): void {
+    const slot = slotOf(write);
+    put(id, { [slot]: { ...get(id)[slot], ...change } });
+  }
+
+  const setBanner = (id: string, write: AttemptWriteName, banner: AttemptBanner): void =>
+    putSlot(id, write, { banner });
   function announce(id: string, text: string): void {
     for (const listener of resultListeners) listener(id, text);
   }
-  function finish(id: string, announcement: string, reload: boolean): void {
-    put(id, { running: null, reload }, true);
+  /** Ends this write alone; a reload that the other write asked for stays asked for. */
+  function finish(id: string, write: AttemptWriteName, announcement: string, reload: boolean): void {
+    const state = get(id);
+    const slot = slotOf(write);
+    put(id, { [slot]: { ...state[slot], running: null }, reload: state.reload || reload }, true);
     announce(id, announcement);
   }
 
   /** Waits for the write; one that returns or throws with no result is unknown. */
-  async function settle(id: string, label: string, perform: () => Promise<void>): Promise<void> {
+  async function settle(
+    id: string,
+    write: AttemptWriteName,
+    label: string,
+    perform: () => Promise<void>,
+  ): Promise<void> {
     try {
       await perform();
     } catch {
       // Ended below, like a write that returned without a result.
     }
-    if (get(id).running === null) return;
+    if (get(id)[slotOf(write)].running === null) return;
     const banner: AttemptBanner = {
       tone: "warn",
       title: `${label}: no answer`,
       detail: NO_ANSWER_REASON,
       followUp: UNKNOWN_OUTCOME_FOLLOW_UP,
     };
-    setBanner(id, banner);
-    finish(id, spokenResult(banner), true);
+    setBanner(id, write, banner);
+    finish(id, write, spokenResult(banner), true);
   }
 
   return {
@@ -102,7 +135,7 @@ export function createAttemptWriteStore() {
     /**
      * Starts one write of an attempt; `perform` ends it with `finish`. The check
      * and the start are one synchronous step: null, with nothing run, while
-     * another write of the attempt is running, else the promise of the write's end.
+     * `mayStart` says this write has to wait, else the promise of the write's end.
      */
     start(
       id: string,
@@ -111,19 +144,23 @@ export function createAttemptWriteStore() {
       perform: () => Promise<void>,
       nowMs: number,
     ): Promise<void> | null {
-      if (get(id).running !== null) return null;
-      put(id, { running: write, startedAtMs: nowMs, banner: null, reload: false }, true);
-      saidSlow.delete(id);
+      const state = get(id);
+      if (!mayStart(state, write)) return null;
+      // Earlier results go, but nothing of a write that is still to answer.
+      const before = isIdle(state) ? IDLE_ATTEMPT_WRITE : state;
+      put(id, { ...before, [slotOf(write)]: { running: write, startedAtMs: nowMs, banner: null } }, true);
+      saidSlow.delete(slowKey(id, write));
       // "Started": nothing has been sent yet, and without a session nothing is.
       announce(id, `${label} started for attempt ${id}`);
-      return settle(id, label, perform);
+      return settle(id, write, label, perform);
     },
     /** Says once per write that no answer has arrived, for a limit long enough. */
-    noteSlow(id: string, label: string, limitMs: number, nowMs: number): void {
-      const { running, startedAtMs } = get(id);
-      if (running === null || startedAtMs === null || saidSlow.has(id)) return;
+    noteSlow(id: string, write: AttemptWriteName, label: string, limitMs: number, nowMs: number): void {
+      const { running, startedAtMs } = get(id)[slotOf(write)];
+      const key = slowKey(id, write);
+      if (running === null || startedAtMs === null || saidSlow.has(key)) return;
       if (!isSlow(startedAtMs, nowMs, limitMs)) return;
-      saidSlow.add(id);
+      saidSlow.add(key);
       announce(id, `${label}: no answer after 10 seconds, still waiting`);
     },
     /** True once for a result that asks for a reload. */
