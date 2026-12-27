@@ -542,6 +542,7 @@ export const BOARD_KEYS: readonly string[] = freezeKeys<BoardPolicySection>()([
   'declarationTtlMinutes',
   'doneWindowDays',
   'forgeSyncMinutes',
+  'stallMultiplier',
 ]);
 
 export const TELEMETRY_POLICY_KEYS: readonly string[] = freezeKeys<TelemetryPolicy>()([

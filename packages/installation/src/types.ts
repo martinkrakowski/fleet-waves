@@ -848,13 +848,19 @@ export interface ResolvedSentinelPolicy {
   readonly invariants: ResolvedSentinelInvariantsPolicy;
 }
 
-/** The v2 `policy.board` section (WB6p). Every field optional; absent or
- * malformed anywhere is the whole default (work-board plan D3, D6, §3.4). */
+/**
+ * The v2 `policy.board` section (WB6p). Every field optional; absent or
+ * malformed anywhere is the whole default (work-board plan D3, D6, §3.4).
+ *
+ * An older release refuses a file that contains `stallMultiplier`. Remove
+ * that key from the file before returning to that release.
+ */
 export interface BoardPolicySection {
   readonly forgeStaleMinutes?: number;
   readonly declarationTtlMinutes?: number;
   readonly doneWindowDays?: number;
   readonly forgeSyncMinutes?: number;
+  readonly stallMultiplier?: number;
 }
 
 export type MergeVetoMode = 'off' | 'shadow' | 'live';
