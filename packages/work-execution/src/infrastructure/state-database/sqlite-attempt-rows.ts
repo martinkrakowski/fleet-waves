@@ -17,6 +17,39 @@ import type { StateDatabase, StateStatements } from './state-database.js';
 /** The most characters of one `body` that are loaded or written. */
 const ATTEMPT_ROW_MAX_CHARS = 8 * 1024 * 1024;
 
+/** A change token of the attempt table, shaped like a file's stat stamp. */
+export interface AttemptStoreStamp {
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly ino: number;
+}
+
+const SELECT_STORE_STAMP =
+  'SELECT count(*) AS size, coalesce(sum(revision), 0) AS mtimeMs, coalesce(max(rowid), 0) AS ino FROM attempt';
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** The stamp an answer carries, or null unless all three numbers are non-negative safe integers. */
+export function attemptStoreStampOf(answer: unknown): AttemptStoreStamp | null {
+  if (typeof answer !== 'object' || answer === null || Array.isArray(answer)) return null;
+  const row = answer as { readonly size?: unknown; readonly mtimeMs?: unknown; readonly ino?: unknown };
+  if (
+    !isNonNegativeSafeInteger(row.size) ||
+    !isNonNegativeSafeInteger(row.mtimeMs) ||
+    !isNonNegativeSafeInteger(row.ino)
+  ) {
+    return null;
+  }
+  return { mtimeMs: row.mtimeMs, size: row.size, ino: row.ino };
+}
+
+/** The attempt table's change token, read in the caller's transaction. */
+export function readAttemptStoreStamp(statements: StateStatements): AttemptStoreStamp | null {
+  return attemptStoreStampOf(statements.get(SELECT_STORE_STAMP));
+}
+
 /** The record parser of the attempt store, passed in by the caller. */
 export type AttemptRowParser = (raw: unknown) => VersionedRecordParseResult<AttemptRecord>;
 

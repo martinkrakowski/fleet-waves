@@ -27,6 +27,7 @@ import {
 import type {
   CapacityReservationClaim,
   ExecutionJournalPort,
+  JournalEntryRef,
   ListAllJournalEntriesResult,
   RefreshCapacityReservationIfHeldRequest,
   RefreshCapacityReservationIfHeldResult,
@@ -60,6 +61,7 @@ import {
   appendSegmentedEntry,
   detectJournalMode,
   listSegmentedEntriesForAttempt,
+  scanSegmentedEntries,
   SegmentIndex,
 } from './journal-segments/index.js';
 import {
@@ -528,6 +530,28 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
     const target = path.join(stateDir, 'journal.json');
     const entries = await this.readJournalFromDisk(target);
     return entries.filter((entry) => entry.attemptId === attemptId).map(normalizeJournalEntry);
+  }
+
+  async listJournalEntryRefs(attemptIds: ReadonlySet<string>): Promise<readonly JournalEntryRef[]> {
+    const stateDir = this.options?.stateDir;
+    const refOf = ({ id, attemptId }: ActionJournalEntryRecord): JournalEntryRef => ({ id, attemptId });
+    const wanted = (entry: { readonly attemptId: string }): boolean => attemptIds.has(entry.attemptId);
+    if (stateDir === undefined) {
+      return this.inMemoryJournalEntries.filter(wanted).map(refOf);
+    }
+    const mode = await detectJournalMode(stateDir);
+    if (mode.kind !== 'segmented') {
+      return (await this.readJournalFromDisk(path.join(stateDir, 'journal.json'))).filter(wanted).map(refOf);
+    }
+    const refs: JournalEntryRef[] = [];
+    await scanSegmentedEntries({
+      journalDir: mode.journalDir,
+      manifest: mode.manifest,
+      attemptIds,
+      parseRecord: parseSegmentedJournalEntryStateRecord,
+      visit: (entry) => refs.push(refOf(entry)),
+    });
+    return refs;
   }
 
   async listAllJournalEntries(): Promise<ListAllJournalEntriesResult> {

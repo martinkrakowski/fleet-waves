@@ -1410,5 +1410,28 @@ clear_all; rm -f "$T/v2"
 out=$(run -- --usage ses_U1 2>"$T/err"); rc=$?
 check "--usage on a v1 server is exit 3 and says so" '[ "$rc" = 3 ] && grep -q "needs a v2 server" "$T/err"'
 
+# --- the value of an option is a value, never another option
+live() { clear_all; touch "$T/v2"; printf 'busy\n%s\n' "$D" > "$T/sessions/ses_live"; }
+untouched() { [ ! -s "$T/http.log" ] && [ ! -s "$T/aborts" ] && [ ! -s "$T/interrupts" ] && [ ! -s "$T/args.log" ] && [ -f "$T/sessions/ses_live" ]; }
+for opt in --dir --agent -m --model --variant --format -s --session -f --file --title --log-level --completions --command --port -p --password -u --username; do
+  live
+  out=$(run -- --dir "$D" "$opt" --abort "p" 2>&1); rc=$?
+  check "a value starting with - after $opt is a usage error (2), with no request and no abort" '[ "$rc" = 2 ] && echo "$out" | grep -qxF -- "ocm-run: $opt needs a value; one starting with - is not accepted" && untouched'
+done
+for val in --continue -c --status --detach --help -h; do
+  live
+  out=$(run -- --dir "$D" -m p/m --variant "$val" "p" 2>&1); rc=$?
+  check "--variant $val is a usage error (2), not read as $val" '[ "$rc" = 2 ] && echo "$out" | grep -qF -- "--variant needs a value" && ! echo "$out" | grep -q "^Usage:" && untouched'
+done
+live
+out=$(run -- --dir "$D" --usage --abort 2>&1); rc=$?
+check "--usage --abort is a usage error (2) with no abort" '[ "$rc" = 2 ] && untouched'
+live
+out=$(run -- --dir "$D" --agent lane --help 2>&1); rc=$?
+check "--help after a complete option is still help" '[ "$rc" = 0 ] && echo "$out" | grep -q "^Usage:"'
+live
+out=$(run -- --abort --dir "$D" 2>&1); rc=$?
+check "--abort on its own still stops the running session" '[ "$rc" = 0 ] && [ ! -f "$T/sessions/ses_live" ]'
+
 printf '%s failed\n' "$fails"
 [ "$fails" = 0 ]

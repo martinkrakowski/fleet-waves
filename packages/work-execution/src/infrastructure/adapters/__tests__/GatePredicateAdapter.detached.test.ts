@@ -38,6 +38,88 @@ const expectCounterLines = async (counter: string, lines: number): Promise<void>
   expect(read()).toHaveLength(lines);
 };
 
+/** The folders of the detached jobs the current test started, and the processes it spawned itself. */
+const startedJobDirs = new Set<string>();
+const spawned: Array<ReturnType<typeof spawn>> = [];
+
+const spawnFakeJob = (dir: string): ReturnType<typeof spawn> => {
+  const child = spawn('sh', ['-c', 'sleep 30', 'fleet-gate-job', dir], { stdio: 'ignore', detached: true });
+  spawned.push(child);
+  return child;
+};
+
+/**
+ * The live processes of one session. A job starts under `setsid`, so the pid it records is its
+ * session id; `timeout` moves the command into its own process group but not out of the session.
+ */
+const sessionMembers = (session: number): number[] =>
+  readdirSync('/proc')
+    .filter((name) => /^\d+$/.test(name))
+    .flatMap((name) => {
+      try {
+        const stat = readFileSync(`/proc/${name}/stat`, 'utf8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        return fields[0] !== 'Z' && Number(fields[3]) === session ? [Number(name)] : [];
+      } catch {
+        return [];
+      }
+    });
+
+const killIfAlive = (pid: number): void => {
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // It ended on its own.
+  }
+};
+
+/** Ends every job and process this test started, and waits until none is left to write into its folders. */
+const endStartedJobs = async (): Promise<void> => {
+  const deadline = Date.now() + 10_000;
+  const waitFor = async (done: () => boolean, what: string): Promise<void> => {
+    // Past the shared deadline each later wait still gets a short one of its own.
+    const until = Math.max(deadline, Date.now() + 500);
+    while (!done()) {
+      if (Date.now() > until) throw new Error(`${what} at cleanup`);
+      await sleep(20);
+    }
+  };
+  // One failure does not leave the rest running: every entry is ended, then the first error is thrown.
+  let failure: { error: unknown } | undefined;
+  const attempt = async (end: () => Promise<void>): Promise<void> => {
+    try {
+      await end();
+    } catch (error) {
+      failure ??= { error };
+    }
+  };
+  const dirs = [...startedJobDirs];
+  startedJobDirs.clear();
+  for (const child of spawned.splice(0)) {
+    await attempt(async () => {
+      if (child.pid === undefined) return;
+      killIfAlive(-child.pid);
+      await waitFor(() => child.exitCode !== null || child.signalCode !== null, `spawned process ${child.pid} still running`);
+    });
+  }
+  for (const dir of dirs) {
+    await attempt(async () => {
+      const pidFile = join(dir, 'pid');
+      // The start answers before the job has recorded its pid. A folder the test removed has no writer to wait for.
+      await waitFor(() => !existsSync(dir) || existsSync(pidFile), `no pid recorded in ${dir}`);
+      if (!existsSync(dir)) return;
+      const session = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+      if (!Number.isInteger(session) || session <= 1) throw new Error(`unreadable pid in ${dir} at cleanup`);
+      await waitFor(() => {
+        const members = sessionMembers(session);
+        members.forEach(killIfAlive);
+        return members.length === 0;
+      }, `job ${dir} still running`);
+    });
+  }
+  if (failure !== undefined) throw failure.error;
+};
+
 /** Git and probe calls are answered by a fake; the job poll, status and tail calls reach a real shell. */
 class HybridExecutor implements CommandExecutorPort {
   private readonly local = new LocalExecutor();
@@ -56,7 +138,10 @@ class HybridExecutor implements CommandExecutorPort {
     }
     if ((argv[0] === 'sh' && argv[3] === 'fleet-gate-poll') || argv[0] === 'tail') {
       this.pollCalls += 1;
-      return this.local.run(argv, options);
+      const answer = await this.local.run(argv, options);
+      // Argv of the poll: state root at 4, job ref at 5, mode at 6.
+      if (argv[6] === 'start' && answer.stdout.startsWith('RUNNING')) startedJobDirs.add(join(argv[4]!, argv[5]!));
+      return answer;
     }
     if (argv[0] === 'test') return ok('');
     if (argv[0] === 'git') {
@@ -101,18 +186,34 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     executor = new HybridExecutor();
   });
   let drainFailed = false;
-  afterEach(() => {
+  // The hook bound outruns the drain bound, so a stuck job surfaces as the named error, not a hook timeout.
+  afterEach(async () => {
+    let drainError: { error: unknown } | undefined;
+    try {
+      await endStartedJobs();
+    } catch (error) {
+      drainFailed = true;
+      drainError = { error };
+    }
     const tolerant = drainFailed;
     drainFailed = false;
-    for (const dir of [worktree, stateRoot]) {
-      try {
-        rmSync(dir, { recursive: true, force: true, maxRetries: tolerant ? 5 : 0 });
-      } catch (error) {
-        // A job that finishes late may still be writing, but only after the test already failed; a passing test never hides this.
-        if (!tolerant) throw error;
+    let removalError: { error: unknown } | undefined;
+    try {
+      for (const dir of [worktree, stateRoot]) {
+        try {
+          rmSync(dir, { recursive: true, force: true, maxRetries: tolerant ? 5 : 0 });
+        } catch (error) {
+          // A job that finishes late may still be writing, but only after the test already failed; a passing test never hides this.
+          if (!tolerant) throw error;
+        }
       }
+    } catch (error) {
+      removalError = { error };
     }
-  });
+    // The drain error is the cause of a removal error, so it is reported first.
+    const failure = drainError ?? removalError;
+    if (failure !== undefined) throw failure.error;
+  }, 20_000);
 
   const adapter = (over: { commandTimeoutMs?: number; detached?: boolean } = {}) =>
     new GatePredicateAdapter({
@@ -606,52 +707,6 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
   });
 
   describe('static commands before tests', () => {
-    /**
-     * A detached job keeps writing into its directory for a moment after the gate has read its
-     * exit record. A job writer is alive when its recorded pid answers and its cmdline still
-     * names its job directory (an unreadable cmdline is never a positive match, as in the job
-     * script itself). Cleanup waits for every such writer, bounded, before the state tree is removed.
-     */
-    const drainJobWriters = async (): Promise<void> => {
-      const jobsRoot = join(stateRoot, 'jobs');
-      const writerRefs = (): string[] => {
-        const writers: string[] = [];
-        for (const name of existsSync(jobsRoot) ? readdirSync(jobsRoot) : []) {
-          const dir = join(jobsRoot, name);
-          const pidFile = join(dir, 'pid');
-          if (!existsSync(pidFile)) continue;
-          const pid = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
-          if (!Number.isInteger(pid) || pid <= 0) continue;
-          try {
-            process.kill(pid, 0);
-          } catch {
-            continue;
-          }
-          try {
-            if (!readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').includes(dir)) continue;
-          } catch {
-            continue;
-          }
-          writers.push(`${name} (pid ${pid})`);
-        }
-        return writers;
-      };
-      const deadline = Date.now() + 10_000;
-      for (;;) {
-        const writers = writerRefs();
-        if (writers.length === 0) return;
-        if (Date.now() > deadline) {
-          // The test already fails with the named error below; the removal stays tolerant so the
-          // original failure is reported, not an ENOTEMPTY from a still-writing job.
-          drainFailed = true;
-          throw new Error(`gate job writers still running at cleanup: ${writers.join(', ')}`);
-        }
-        await sleep(50);
-      }
-    };
-    // The hook bound outruns the drain bound, so a stuck writer surfaces as the named error, not a hook timeout.
-    afterEach(drainJobWriters, 20_000);
-
     const STATIC = ['node', 'scripts/check-turbo-env.mjs'];
     const fixture = (exitCode: number) => {
       const marker = join(worktree, 'test-ran');
@@ -728,28 +783,18 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       const test = record('c0');
       const dir = join(stateRoot, 'jobs', test.jobRef);
       mkdirSync(dir, { recursive: true });
-      const child = spawn('sh', ['-c', 'sleep 30', 'fleet-gate-job', dir], { stdio: 'ignore' });
-      try {
-        writeFileSync(join(dir, 'meta'), `${Math.floor(Date.now() / 1000)} ${Math.floor(Date.now() / 1000) + 300} run\n`);
-        writeFileSync(join(dir, 'pid'), `${child.pid}\n`);
-        await sleep(2800);
-        // The static job is gone from the host, so its result is unknown while the test job is still running.
-        rmSync(join(stateRoot, 'jobs', jobs[0]?.jobRef ?? 'missing'), { recursive: true, force: true });
-        const next = await subject.evaluateGatePredicates(request([...commands, STATIC], { jobKey, knownJobs: [...jobs, test] }));
-        expect(jobsOf(next).map((job) => job.jobRef)).toContain(test.jobRef);
-      } finally {
-        child.kill('SIGKILL');
-      }
+      const child = spawnFakeJob(dir);
+      writeFileSync(join(dir, 'meta'), `${Math.floor(Date.now() / 1000)} ${Math.floor(Date.now() / 1000) + 300} run\n`);
+      writeFileSync(join(dir, 'pid'), `${child.pid}\n`);
+      await sleep(2800);
+      // The static job is gone from the host, so its result is unknown while the test job is still running.
+      rmSync(join(stateRoot, 'jobs', jobs[0]?.jobRef ?? 'missing'), { recursive: true, force: true });
+      const next = await subject.evaluateGatePredicates(request([...commands, STATIC], { jobKey, knownJobs: [...jobs, test] }));
+      expect(jobsOf(next).map((job) => job.jobRef)).toContain(test.jobRef);
     }, 20_000);
   });
 
   describe('batched detached-job status reads (one readStatuses per pass)', () => {
-    const spawned: Array<ReturnType<typeof spawn>> = [];
-    afterEach(() => {
-      for (const child of spawned) child.kill('SIGKILL');
-      spawned.length = 0;
-    });
-
     const jobsDir = (): string => join(stateRoot, 'jobs');
 
     /** A finished job directory whose exit record authenticates against `key`, or forges it. */
@@ -782,8 +827,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       const start = Math.floor(Date.now() / 1000) - 5;
       const deadline = Math.floor(Date.now() / 1000) + 300;
       writeFileSync(join(dir, 'meta'), `${start} ${deadline} run\n`);
-      const child = spawn('sh', ['-c', 'sleep 30', 'fleet-gate-job', dir], { stdio: 'ignore' });
-      spawned.push(child);
+      const child = spawnFakeJob(dir);
       writeFileSync(join(dir, 'pid'), `${child.pid}\n`);
       return {
         record: {
