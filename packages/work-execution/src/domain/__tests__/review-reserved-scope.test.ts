@@ -4,6 +4,7 @@ import {
   MAX_RESERVED_LINE_LENGTH,
   MAX_RESERVED_OWNED_PATHS,
   MAX_RESERVED_PARTS,
+  MAX_REVIEW_BOUNDED_BYTES_LENGTH,
   MAX_REVIEW_GOAL_LENGTH,
   reviewReservedScopeOf,
 } from '../review-reserved-scope.js';
@@ -146,6 +147,53 @@ describe('the reserved scope of a brief', () => {
     ['under a longer heading', ['## Goals of later units', 'One.']],
   ])('carries no goal that is %s', (_name, lines) => {
     expect(reviewReservedScopeOf(brief(...lines), MANIFEST)).toBeUndefined();
+  });
+
+  describe('the bounded bytes line', () => {
+    const LINE = 'Bounded bytes: no new limit is wanted; the file is read whole today.';
+    const lineOf = (...lines: string[]) => reviewReservedScopeOf(brief('## Hostile input', '', ...lines), MANIFEST)?.boundedBytes;
+
+    it('is the one bullet of the Hostile input section, and nothing else of that section', () => {
+      const prose = brief('## Hostile input', '', 'The file is decoded once.', '', `- ${LINE}`, '- Exact keys: an unknown key is refused.', '', 'Every title matches.');
+      expect(reviewReservedScopeOf(prose, MANIFEST)).toEqual({
+        reservedParts: [],
+        ownedPaths: ['src/a.ts', 'src/a.test.ts'],
+        boundedBytes: LINE,
+      });
+    });
+
+    it('is read with CRLF line endings and before a paragraph or a heading that is not part of the bullet', () => {
+      expect(lineOf(`- ${LINE}\r`, '\r', 'Every title matches.\r')).toBe(LINE);
+      expect(lineOf(`* ${LINE}`, '### Notes', 'text')).toBe(LINE);
+    });
+
+    it('is put on one line, with control characters and runs of spaces made one space', () => {
+      expect(lineOf('- Bounded bytes: no\u0007new\u2028limit \t is wanted')).toBe('Bounded bytes: no new limit is wanted');
+    });
+
+    it('is carried at exactly the length limit and never cut above it', () => {
+      const text = `Bounded bytes: ${'x'.repeat(MAX_REVIEW_BOUNDED_BYTES_LENGTH - 'Bounded bytes: '.length)}`;
+      expect(lineOf(`- ${text}`)).toBe(text);
+      expect(lineOf(`- ${text}x`)).toBeUndefined();
+    });
+
+    it.each([
+      ['missing', ['- Exact keys: an unknown key is refused.']],
+      ['empty', ['- Bounded bytes:   ']],
+      ['repeated', [`- ${LINE}`, `- ${LINE}`]],
+      ['repeated with an empty one', [`- ${LINE}`, '- Bounded bytes:']],
+      ['repeated in a second section', [`- ${LINE}`, '', '## Hostile input', '', '- Bounded bytes: input over 1 MiB is refused.']],
+      ['inside a code fence', ['```text', `- ${LINE}`, '```']],
+      ['in another section', ['', '## Steps', '', `- ${LINE}`]],
+      ['a sentence and not a bullet', [LINE]],
+      ['continued on an indented line', [`- ${LINE}`, '  Except for the new read, which is limited.']],
+      ['continued on a line that is not indented', [`- ${LINE}`, 'Except for the new read, which is limited.']],
+      ['continued after an empty line', [`- ${LINE}`, '', '  Except for the new read, which is limited.']],
+      ['followed by a nested bullet', [`- ${LINE}`, '  - except for the new read']],
+      ['in a brief that was cut', [`- ${LINE}`, '', '[original brief truncated: 120 bytes omitted; read the brief file in the worktree]']],
+    ])('is not carried when it is %s', (_name, lines) => {
+      expect(reviewReservedScopeOf(brief('## Hostile input', '', ...lines), MANIFEST)).toBeUndefined();
+    });
   });
 
   it('keeps each entry on one line and takes no owned path that is not text', () => {

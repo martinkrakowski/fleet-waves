@@ -73,6 +73,7 @@ import {
   MAX_RESERVED_LINE_LENGTH,
   MAX_RESERVED_OWNED_PATHS,
   MAX_RESERVED_PARTS,
+  MAX_REVIEW_BOUNDED_BYTES_LENGTH,
   MAX_REVIEW_GOAL_LENGTH,
   type ReviewReservedScope,
 } from '../../domain/review-reserved-scope.js';
@@ -427,8 +428,9 @@ function readReservedText(source: unknown, key: string, max: number): string | u
 /**
  * The reserved scope of a request, copied. A malformed one is dropped, not
  * refused: the review then runs without it, which only makes it stricter. The
- * input boundary line and the goal are each copied only when they are an own
- * data property holding a string within its limit (`MAX_RESERVED_LINE_LENGTH`,
+ * input boundary line, the bounded bytes line and the goal are each copied only
+ * when they are an own data property holding a string within its limit
+ * (`MAX_RESERVED_LINE_LENGTH`, `MAX_REVIEW_BOUNDED_BYTES_LENGTH`,
  * `MAX_REVIEW_GOAL_LENGTH`) without control characters; anything else
  * drops that field and keeps the rest of the scope. Any other own key is
  * ignored, never copied.
@@ -445,11 +447,13 @@ function readReservedScope(value: unknown): ReviewReservedScope | undefined {
       return undefined;
     }
     const inputBoundary = readReservedText(value, 'inputBoundary', MAX_RESERVED_LINE_LENGTH);
+    const boundedBytes = readReservedText(value, 'boundedBytes', MAX_REVIEW_BOUNDED_BYTES_LENGTH);
     const goal = readReservedText(value, 'goal', MAX_REVIEW_GOAL_LENGTH);
     return {
       reservedParts,
       ownedPaths,
       ...(inputBoundary !== undefined ? { inputBoundary } : {}),
+      ...(boundedBytes !== undefined ? { boundedBytes } : {}),
       ...(goal !== undefined ? { goal } : {}),
     };
   } catch {
