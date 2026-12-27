@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +9,7 @@ import type { CanaryApi, OpenCanaryApiResult } from '../release-canary-api.js';
 import { buildCalls } from '../release-canary-api-calls.js';
 import type { CanaryFetch } from '../release-canary-answer.js';
 import {
+  MAX_CANARY_CHILD_BYTES,
   runReleaseCanary,
   type CanaryApiOpenInput,
   type CanaryChildHandle,
@@ -125,7 +126,8 @@ appendFileSync(join(__dirname, 'calls.log'), JSON.stringify({
 const answer = reply[sub];
 if (answer === undefined) { process.exit(0); }
 process.stdout.write(answer.out === undefined ? '' : answer.out);
-process.exit(answer.code === undefined ? 0 : answer.code);
+if (answer.holdMs === undefined) { process.exit(answer.code === undefined ? 0 : answer.code); }
+else { setTimeout(() => process.exit(answer.code === undefined ? 0 : answer.code), answer.holdMs); }
 `;
 
 interface CallRecord {
@@ -152,7 +154,9 @@ function calls(): CallRecord[] {
 }
 
 /** The answers the script of the build gives, by subcommand. */
-function writeReply(reply: Record<string, { readonly out?: string; readonly code?: number }>): void {
+function writeReply(
+  reply: Record<string, { readonly out?: string; readonly code?: number; readonly holdMs?: number }>,
+): void {
   writeFileSync(join(paths.dist, 'reply.json'), JSON.stringify(reply));
 }
 
@@ -281,6 +285,12 @@ interface Harness {
   readonly input: (overrides?: Partial<CanaryRunInput>) => CanaryRunInput;
   readonly deps: CanaryRunDeps;
   readonly opened: () => CanaryApiOpenInput[];
+  /** The process ids of the children the build started, in order. */
+  readonly spawned: () => number[];
+  /** The process ids of the children the run ended. */
+  readonly killed: () => number[];
+  /** Moves the clock when the build starts its pass, so that a pass can end after the deadline. */
+  readonly passDelay: (ms: number) => void;
   /** Moves the clock, so that the next run gets a folder of its own. */
   readonly advance: (ms: number) => void;
 }
@@ -292,21 +302,34 @@ let apiFixture: ApiFixture = makeApi(new Map());
 function makeDeps(): Harness {
   const { clock, advance } = makeClock();
   const opened: CanaryApiOpenInput[] = [];
+  const spawned: number[] = [];
+  const killed: number[] = [];
+  const children = new Map<number, ChildProcess>();
+  let passDelayMs = 0;
   const deps: CanaryRunDeps = {
     start: (spec: CanaryChildSpec): CanaryChildHandle => {
+      // The clock of the test moves only when the driver waits; the pass of the build may move it too.
+      if (spec.args.includes('run')) advance(passDelayMs);
       const child = spawn(spec.command, [...spec.args], { cwd: spec.cwd, env: { ...spec.env }, stdio: ['ignore', 'pipe', 'ignore'] });
+      if (child.pid !== undefined) {
+        spawned.push(child.pid);
+        children.set(child.pid, child);
+      }
       const done = new Promise<CanaryChildResult>((resolve) => {
-        let stdout = '';
         child.stdout.setEncoding('utf8');
+        // The output is handed over as it comes; the run keeps it within its own limit.
         child.stdout.on('data', (chunk: string) => {
-          stdout += chunk;
+          spec.onOutput(chunk);
         });
-        child.once('error', () => resolve({ exitCode: null, signal: null, stdout }));
-        child.once('close', (code, signal) => resolve({ exitCode: code, signal, stdout }));
+        child.once('error', () => resolve({ exitCode: null, signal: null }));
+        child.once('close', (code, signal) => resolve({ exitCode: code, signal }));
       });
       return { pid: child.pid, done };
     },
-    kill: () => undefined,
+    kill: (pid: number) => {
+      killed.push(pid);
+      children.get(pid)?.kill('SIGKILL');
+    },
     openApi: async (input: CanaryApiOpenInput): Promise<OpenCanaryApiResult> => {
       opened.push(input);
       return { ok: true, api: apiFixture.api };
@@ -316,6 +339,11 @@ function makeDeps(): Harness {
   return {
     deps,
     opened: () => opened,
+    spawned: () => spawned,
+    killed: () => killed,
+    passDelay: (ms: number) => {
+      passDelayMs = ms;
+    },
     advance,
     input: (overrides: Partial<CanaryRunInput> = {}): CanaryRunInput => ({
       build: paths.build,
@@ -498,23 +526,57 @@ describe('the release canary', () => {
     expect(ended.reason).toBe('time-limit');
   });
 
+  it('refuses a pass that ends after the deadline', async () => {
+    writeConfig({ timeLimitSeconds: 60 });
+    // The pass of the build ends after the deadline of the operator's file.
+    harness.passDelay(61_000);
+    const result = await runReleaseCanary(harness.input());
+    expect(result.result).toBe('fail');
+    expect(result.reason).toBe('time-limit');
+    // The review of the head passed; the deadline is what ended the run.
+    expect(result.review).toBe('pass');
+    expect(result.seconds).toBe(61);
+
+    harness.advance(1_000);
+    routes = passingRoutes({ attempt: { state: 'running', artifacts: null, usage: null } });
+    apiFixture = makeApi(routes);
+    const running = await runReleaseCanary(harness.input());
+    expect(running.result).toBe('unable');
+    expect(running.reason).toBe('time-limit-in-lane');
+  });
+
   it('never passes on output it cannot read', async () => {
-    const unreadable: readonly (readonly [string, string])[] = [
-      ['text that does not parse', 'not json at all'],
-      ['an answer without an outcome', JSON.stringify({ runId: RUN_ID, attemptId: ATTEMPT_ID })],
-      ['a null outcome', JSON.stringify({ outcome: null, runId: RUN_ID, attemptId: ATTEMPT_ID })],
-      ['an outcome of the wrong type', JSON.stringify({ outcome: 7, runId: RUN_ID, attemptId: ATTEMPT_ID })],
-      ['a reserved key', answerTextWith('__proto__', { x: 1 })],
-      ['more than a mebibyte', answerTextWith('extra', 'x'.repeat(1024 * 1024))],
+    const unreadable: readonly (readonly [string, string, number | undefined])[] = [
+      ['text that does not parse', 'not json at all', undefined],
+      ['an answer without an outcome', JSON.stringify({ runId: RUN_ID, attemptId: ATTEMPT_ID }), undefined],
+      ['a null outcome', JSON.stringify({ outcome: null, runId: RUN_ID, attemptId: ATTEMPT_ID }), undefined],
+      ['an outcome of the wrong type', JSON.stringify({ outcome: 7, runId: RUN_ID, attemptId: ATTEMPT_ID }), undefined],
+      ['a reserved key', answerTextWith('__proto__', { x: 1 }), undefined],
+      // The child holds the answer, so that the whole mebibyte reaches the run.
+      ['more than a mebibyte', answerTextWith('extra', 'x'.repeat(1024 * 1024)), 2_000],
     ];
-    for (const [name, out] of unreadable) {
-      writeReply({ start: { out }, run: { out: '' } });
+    for (const [name, out, holdMs] of unreadable) {
+      writeReply({ start: { out, holdMs }, run: { out: '' } });
       const result = await runReleaseCanary(harness.input());
       expect(result.result, name).not.toBe('pass');
       expect(result.reason, name).toBe('facts-missing');
       expect(calls().filter((call) => call.sub === 'run'), name).toEqual([]);
       harness.advance(1_000);
     }
+  });
+
+  it('ends a child that writes more than the limit and reads no answer of it', async () => {
+    // The start child of the build streams more than the limit of the output and ends by itself later.
+    writeReply({ start: { out: 'x'.repeat(MAX_CANARY_CHILD_BYTES + 4096), holdMs: 2_000 }, run: { out: '' } });
+    const result = await runReleaseCanary(harness.input());
+    expect(result.result).not.toBe('pass');
+    expect(result.reason).toBe('facts-missing');
+    // The child was ended by its process id while it streamed, before its answer was read.
+    const started = harness.spawned();
+    expect(started).toHaveLength(1);
+    expect(harness.killed()).toEqual([started[0]]);
+    // No pass of the build was started after an answer that could not be read.
+    expect(calls().filter((call) => call.sub === 'run')).toEqual([]);
   });
 
   it('gives the child only the named variables', async () => {

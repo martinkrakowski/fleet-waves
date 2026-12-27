@@ -1,8 +1,9 @@
 /**
  * Drives one fixed test order through a build under test: the build's own command line starts the order, the build's
  * own API says what happened, and every fact that cannot be read is a missing fact and never a good one. The child
- * gets only the named variables; no value of them is read, printed or stored. The API of the build is always closed
- * again; the run folder and the fix session a pass may have started belong to the next unit.
+ * gets only the named variables; no value of them is read, printed or stored. The output of a child is kept within
+ * its limit while it streams, and a child that writes more is ended by its process id. The API of the build is always
+ * closed again; the run folder and the fix session a pass may have started belong to the next unit.
  */
 
 import { chmodSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
@@ -31,7 +32,7 @@ import {
   type CanaryVerdict,
 } from './release-canary-plan.js';
 
-/** The bytes of a child's output that are read; more is refused before it is parsed. */
+/** The bytes of one child's output that are kept while it streams; more ends the child. */
 export const MAX_CANARY_CHILD_BYTES = 1024 * 1024;
 
 /** The limit of one child call that starts or abandons a run. */
@@ -63,17 +64,26 @@ export interface CanaryClock {
   readonly wait: (ms: number, signal: AbortSignal) => Promise<void>;
 }
 
-export interface CanaryChildSpec {
+export interface CanaryChildCommand {
   readonly command: string;
   readonly args: readonly string[];
   readonly env: Readonly<Record<string, string>>;
   readonly cwd: string;
 }
 
+export interface CanaryChildSpec extends CanaryChildCommand {
+  /** The bytes of the child's output that are kept; more of them end the child. */
+  readonly maxOutputBytes: number;
+  /**
+   * The output of the child, in pieces, as it comes. The starter keeps no copy of it: the run holds the pieces
+   * within the limit and ends the child that writes more.
+   */
+  readonly onOutput: (chunk: string) => void;
+}
+
 export interface CanaryChildResult {
   readonly exitCode: number | null;
   readonly signal: NodeJS.Signals | null;
-  readonly stdout: string;
 }
 
 export interface CanaryChildHandle {
@@ -92,8 +102,8 @@ export interface CanaryApiOpenInput {
 
 export interface CanaryRunDeps {
   /**
-   * Starts one child of the build under test. The starter ends only the child it started, by its process id, and
-   * never by a name.
+   * Starts one child of the build under test and hands its output over in pieces, as it comes; the starter keeps no
+   * copy of it. The starter ends only the child it started, by its process id, and never by a name.
    */
   readonly start: (spec: CanaryChildSpec) => CanaryChildHandle;
   /** Ends one child that this run started, by its process id. */
@@ -166,9 +176,11 @@ function lastLine(text: string): string | null {
 /**
  * The answer of the child, decoded once through the schema of the boundary. Everything that is not the expected
  * answer is `null`: a missing fact that the caller reads as a missing fact. Nothing here throws.
+ *
+ * The output that was cut at the limit is refused before it is parsed: it is not the answer of the child.
  */
-function readStartOutput(text: string): StartOutput | null {
-  if (Buffer.byteLength(text, 'utf8') > MAX_CANARY_CHILD_BYTES) return null;
+function readStartOutput(text: string, overLimit: boolean): StartOutput | null {
+  if (overLimit) return null;
   const line = lastLine(text);
   if (line === null) return null;
   let parsed: unknown;
@@ -356,8 +368,7 @@ function prepare(input: CanaryRunInput, paths: RunPaths, stamp: string, runFolde
 const TIMED_OUT = Symbol('timed-out');
 
 /** Ends one child that this run started, by its process id. */
-function endChild(deps: CanaryRunDeps, handle: CanaryChildHandle): void {
-  const pid = handle.pid;
+function endChild(deps: CanaryRunDeps, pid: number | undefined): void {
   if (pid === undefined) return;
   try {
     deps.kill(pid);
@@ -366,12 +377,66 @@ function endChild(deps: CanaryRunDeps, handle: CanaryChildHandle): void {
   }
 }
 
+/** The output of one child: at most the limit, and the child is ended as soon as it writes more. */
+interface BoundedOutput {
+  /** Takes one piece of the child's output. */
+  readonly add: (chunk: string) => void;
+  /** The output that was kept. */
+  readonly text: () => string;
+  /** Whether the child wrote more than the limit. */
+  readonly overLimit: () => boolean;
+}
+
 /**
- * Runs one child of the build and waits for it, at most `limitMs`. A child that does not end in time is ended by its
- * process id and leaves no answer behind.
+ * The output of one child, kept within `limitBytes` while it streams. A child that writes more is ended at once, so
+ * that a build that streams without an end cannot fill the host of the canary before anything is read.
  */
-async function callChild(deps: CanaryRunDeps, spec: CanaryChildSpec, limitMs: number): Promise<CanaryChildResult | null> {
-  const handle = deps.start(spec);
+function boundedOutput(limitBytes: number, onOverLimit: () => void): BoundedOutput {
+  const chunks: string[] = [];
+  let total = 0;
+  let over = false;
+  const add = (chunk: string): void => {
+    if (over) return;
+    const size = Buffer.byteLength(chunk, 'utf8');
+    if (total + size > limitBytes) {
+      over = true;
+      onOverLimit();
+      return;
+    }
+    total += size;
+    chunks.push(chunk);
+  };
+  return { add, text: () => chunks.join(''), overLimit: () => over };
+}
+
+interface ChildOutcome {
+  readonly exitCode: number | null;
+  readonly signal: NodeJS.Signals | null;
+  /** The output that was kept within the limit. */
+  readonly stdout: string;
+  /** Whether the child wrote more than the limit. */
+  readonly overLimit: boolean;
+}
+
+/**
+ * Runs one child of the build and waits for it, at most `limitMs`. The output of the child is kept within the limit
+ * while it streams: a child that writes more is ended by its process id and leaves no answer behind. A child that
+ * does not end in time is ended by its process id and leaves no answer behind.
+ */
+async function callChild(
+  deps: CanaryRunDeps,
+  command: CanaryChildCommand,
+  limitMs: number,
+): Promise<ChildOutcome | null> {
+  // The child is ended by its process id once it is known; until then the output is only refused.
+  const overLimit: { end: () => void } = { end: () => undefined };
+  const output = boundedOutput(MAX_CANARY_CHILD_BYTES, () => overLimit.end());
+  const handle = deps.start({ ...command, maxOutputBytes: MAX_CANARY_CHILD_BYTES, onOutput: output.add });
+  overLimit.end = () => {
+    endChild(deps, handle.pid);
+  };
+  // A child that wrote over the limit before its process id was known is ended now.
+  if (output.overLimit()) endChild(deps, handle.pid);
   let timer: NodeJS.Timeout | undefined;
   const limit = new Promise<typeof TIMED_OUT>((resolveLimit) => {
     timer = setTimeout(() => resolveLimit(TIMED_OUT), limitMs);
@@ -380,17 +445,22 @@ async function callChild(deps: CanaryRunDeps, spec: CanaryChildSpec, limitMs: nu
   try {
     const outcome = await Promise.race([handle.done, limit]);
     if (outcome === TIMED_OUT) {
-      endChild(deps, handle);
+      endChild(deps, handle.pid);
       return null;
     }
-    return outcome;
+    return {
+      exitCode: outcome.exitCode,
+      signal: outcome.signal,
+      stdout: output.text(),
+      overLimit: output.overLimit(),
+    };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
 }
 
 /** The command line of the build under test. */
-function cliSpec(prepared: Prepared, args: readonly string[]): CanaryChildSpec {
+function cliSpec(prepared: Prepared, args: readonly string[]): CanaryChildCommand {
   return {
     command: process.execPath,
     args: [join(prepared.build, 'apps', 'cli', 'dist', 'bin.js'), '--state-dir', prepared.stateDir, ...args],
@@ -578,7 +648,8 @@ async function runPass(deps: CanaryRunDeps, prepared: Prepared): Promise<void> {
 
 /**
  * Drives the run until it says enough or the deadline of the operator's file is near. The deadline counts from the
- * moment the start answered.
+ * moment the start answered. A pass that ends after the deadline is a pass that ran too long: its facts are read,
+ * but the deadline is checked again before they are taken for an answer.
  */
 async function drive(
   deps: CanaryRunDeps,
@@ -593,6 +664,7 @@ async function drive(
     if (deps.clock.now() >= deadlineAt) return { facts, timedOut: true };
     await runPass(deps, prepared);
     facts = await readFacts(api, runId, attemptId);
+    if (deps.clock.now() >= deadlineAt) return { facts, timedOut: true };
     if (shouldStop(facts)) return { facts, timedOut: false };
     await sleep(deps, POLL_MS);
   }
@@ -670,7 +742,7 @@ async function carryOut(
     cliSpec(prepared, ['conductor', 'start', '--brief-request', prepared.requestPath, '--tier', '1']),
     CHILD_LIMIT_MS,
   );
-  const answer = startAnswer(started === null ? null : readStartOutput(started.stdout));
+  const answer = startAnswer(started === null ? null : readStartOutput(started.stdout, started.overLimit));
   parts = { ...parts, start: answer.fact };
   if (answer.fact === null || answer.fact.outcome !== 'started') {
     if (answer.fact?.outcome === 'incomplete' && answer.runId !== null && answer.attemptId !== null) {
