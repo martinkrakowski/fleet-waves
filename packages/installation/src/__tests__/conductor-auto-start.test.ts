@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { PolicySection, ResolvedConductorPolicy } from '../types.js';
-import { conductorRevision } from '../conductor-revision.js';
+import { canonicalConductorJson, conductorRevision } from '../conductor-revision.js';
 import {
   CONDUCTOR_AUTO_START_BOUNDS,
   DEFAULT_CONDUCTOR_AUTO_START,
@@ -9,6 +8,8 @@ import {
   resolveConductorPolicy,
 } from '../policy.js';
 import { parseInstallation } from '../parse.js';
+import { positionedErrors } from '../positioned-errors.js';
+import { isFleetInstallationV2 } from '../write.js';
 
 /** A minimal valid v2 file: one host with both required roles and a runner. */
 const validV2 = {
@@ -48,7 +49,83 @@ const validV2 = {
   verification: { procedures: { gate: { command: 'yarn', args: ['test'] } } },
 };
 
-describe('policy.conductor.autoStart (AUTOSTART-3a-a1a)', () => {
+const AUTO_START = 'policy.conductor.autoStart';
+
+/** The minimal file with this `policy.conductor` section. */
+function fileWith(conductor: unknown): unknown {
+  return { ...validV2, policy: { ...validV2.policy, conductor } };
+}
+
+function parsedPolicy(file: unknown) {
+  const parsed = parseInstallation(file);
+  if (!parsed.ok || !isFleetInstallationV2(parsed.installation)) {
+    throw new Error(`expected a valid version 2 file: ${JSON.stringify(parsed)}`);
+  }
+  return parsed.installation.policy;
+}
+
+/**
+ * The loader names exactly these errors, and the resolver answers the whole default. The conductor
+ * around the block is on, so an answer that only dropped the block would still say `enabled: true`.
+ */
+function expectRefused(autoStart: unknown, errors: readonly string[]): void {
+  const conductor = { enabled: true, autoStart };
+  expect(parseInstallation(fileWith(conductor))).toEqual({ ok: false, errors });
+  expect(resolveConductorPolicy({ conductor } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+}
+
+/** What a file without `policy.conductor` resolves to, written out so that no default can move unseen. */
+const RESOLVED_WITHOUT_CONDUCTOR = {
+  enabled: false,
+  stopGraceMinutes: 45,
+  phantomRunGraceMinutes: 15,
+  fixNoProgressCapMinutes: 25,
+  reviewSeatUnavailableWindowMinutes: 120,
+  codeReviewBesideBriefCheck: false,
+  premergeMode: 'human-gate',
+  ciFixRounds: 1,
+  slowSuites: 'local',
+  reviewFixRounds: { tier1: 2, tier2: 2 },
+  maxSeatParks: 3,
+  waitAttentionHours: 24,
+  gateSequence: false,
+  detachedReviews: false,
+  reviewQueueCap: false,
+  orchestratorTick: {
+    mode: 'off',
+    actEnabled: false,
+    effectiveMode: 'off',
+    everyPasses: 10,
+    chain: [],
+    caps: { dispatch: 4, stop: 3, resume: 3, close: 3, ack: 20, escalate: 3 },
+    timeoutMinutes: 20,
+    keepDays: 7,
+    scratch: {},
+    operatorDir: null,
+  },
+  reaper: {
+    enabled: true,
+    intervalMinutes: 10,
+    graceMinutes: 5,
+    staleStopMinutes: 30,
+    repairs: {
+      'dead-attempt': false,
+      'leaked-slot': false,
+      'stale-stop': false,
+      'stale-attention': false,
+      'merged-worktree': false,
+      'park-release': false,
+      'orphan-session': false,
+    },
+    worktrees: { retentionHours: 24, maxRemovalsPerPass: 10, passBudgetSeconds: 120, gateJobRetentionDays: 3 },
+    disk: { minFreePercent: 15, clearFreePercent: 20 },
+    archive: { destination: null, retentionDays: 30, excludeProjects: [] },
+  },
+  workOrders: { approvedTtlMinutes: 120 },
+  autoStart: { enabled: false, maxPerPass: 3, staleAfterDays: 5 },
+};
+
+describe('policy.conductor.autoStart', () => {
   it('defaults autoStart to off', () => {
     const expected = { enabled: false, maxPerPass: 3, staleAfterDays: 5 };
     expect(DEFAULT_CONDUCTOR_AUTO_START).toEqual(expected);
@@ -60,48 +137,122 @@ describe('policy.conductor.autoStart (AUTOSTART-3a-a1a)', () => {
     expect(Object.isFrozen(DEFAULT_CONDUCTOR_POLICY.autoStart)).toBe(true);
     expect(Object.isFrozen(resolveConductorPolicy(undefined).autoStart)).toBe(true);
     expect(Object.isFrozen(resolveConductorPolicy({ conductor: { enabled: true } }).autoStart)).toBe(true);
-    // The declared bounds match the default.
-    expect(CONDUCTOR_AUTO_START_BOUNDS.maxPerPass).toEqual({ min: 1, max: 8 });
-    expect(CONDUCTOR_AUTO_START_BOUNDS.staleAfterDays).toEqual({ min: 1, max: 30 });
+  });
+
+  it('declares bounds that hold the two default numbers', () => {
+    expect(CONDUCTOR_AUTO_START_BOUNDS).toEqual({
+      maxPerPass: { min: 1, max: 8 },
+      staleAfterDays: { min: 1, max: 30 },
+    });
+    for (const field of ['maxPerPass', 'staleAfterDays'] as const) {
+      const { min, max } = CONDUCTOR_AUTO_START_BOUNDS[field];
+      expect(DEFAULT_CONDUCTOR_AUTO_START[field]).toBeGreaterThanOrEqual(min);
+      expect(DEFAULT_CONDUCTOR_AUTO_START[field]).toBeLessThanOrEqual(max);
+    }
+  });
+
+  it('keeps the resolved policy and the revision of an installation without the key', () => {
+    const absent = parsedPolicy(validV2);
+    expect(resolveConductorPolicy(absent)).toStrictEqual(RESOLVED_WITHOUT_CONDUCTOR);
+    expect(conductorRevision(resolveConductorPolicy(absent))).toBe('78cc1fdb1b30');
+
+    const on = parsedPolicy(fileWith({ enabled: true }));
+    expect(on?.conductor).toStrictEqual({ enabled: true });
+    expect(resolveConductorPolicy(on)).toStrictEqual({ ...RESOLVED_WITHOUT_CONDUCTOR, enabled: true });
+    expect(conductorRevision(resolveConductorPolicy(on))).toBe('ed656a35e15c');
   });
 
   it('keeps the revision with a default autoStart block', () => {
-    const policy: ResolvedConductorPolicy = resolveConductorPolicy({
-      conductor: {
-        enabled: true,
-        stopGraceMinutes: 30,
-        reaper: {
-          enabled: true,
-          intervalMinutes: 10,
-          graceMinutes: 5,
-          staleStopMinutes: 30,
-          repairs: { 'leaked-slot': true },
-        },
-      },
+    const without = resolveConductorPolicy({ conductor: { enabled: true } });
+    const withDefault = resolveConductorPolicy({
+      conductor: { enabled: true, autoStart: { enabled: false, maxPerPass: 3, staleAfterDays: 5 } },
     });
-    const withAutoStart: ResolvedConductorPolicy = {
-      ...policy,
-      autoStart: { enabled: true, maxPerPass: 8, staleAfterDays: 30 },
-    };
-    // The revision hashes named fields only, so the default block changes nothing
-    // and a non-default block would: it is not hashed yet.
-    expect(conductorRevision(policy)).toBe(conductorRevision(withAutoStart));
+    expect(withDefault).toEqual(without);
+    expect(conductorRevision(withDefault)).toBe(conductorRevision(without));
   });
 
-  it('still refuses an installation that carries autoStart', () => {
-    const carried = {
-      ...validV2,
-      policy: {
-        ...validV2.policy,
-        conductor: { enabled: false, autoStart: { enabled: true, maxPerPass: 3, staleAfterDays: 5 } },
-      },
-    };
-    const section = { conductor: { enabled: false, autoStart: { enabled: true } } } as unknown as PolicySection;
-    expect(parseInstallation(carried)).toEqual({ ok: false, errors: expect.any(Array) });
-    // The resolver answers the whole default policy for a file that carries the key (fails closed).
-    const resolved = resolveConductorPolicy(section);
-    expect(resolved.enabled).toBe(false);
-    expect(resolved.autoStart).toEqual({ enabled: false, maxPerPass: 3, staleAfterDays: 5 });
-    expect(resolved).toEqual(resolveConductorPolicy(undefined));
+  it('does not hash a changed autoStart block yet', () => {
+    const without = resolveConductorPolicy({ conductor: { enabled: true } });
+    const changed = resolveConductorPolicy({
+      conductor: { enabled: true, autoStart: { enabled: true, maxPerPass: 8, staleAfterDays: 30 } },
+    });
+    expect(changed.autoStart).toEqual({ enabled: true, maxPerPass: 8, staleAfterDays: 30 });
+    // The revision hashes named fields only and autoStart is not one of them, so even a block that
+    // differs from the default leaves the revision as it is. Nothing reads the setting either.
+    expect(canonicalConductorJson(changed)).toBe(canonicalConductorJson(without));
+    expect(conductorRevision(changed)).toBe(conductorRevision(without));
+  });
+
+  it('resolves a given autoStart block and fills the two default numbers', () => {
+    const cases = [
+      [{ enabled: true }, { enabled: true, maxPerPass: 3, staleAfterDays: 5 }],
+      [{ enabled: false }, { enabled: false, maxPerPass: 3, staleAfterDays: 5 }],
+      [{ enabled: true, maxPerPass: 1 }, { enabled: true, maxPerPass: 1, staleAfterDays: 5 }],
+      [{ enabled: true, staleAfterDays: 1 }, { enabled: true, maxPerPass: 3, staleAfterDays: 1 }],
+      [
+        { enabled: true, maxPerPass: 8, staleAfterDays: 30 },
+        { enabled: true, maxPerPass: 8, staleAfterDays: 30 },
+      ],
+    ] as const;
+    for (const [given, effective] of cases) {
+      const policy = parsedPolicy(fileWith({ enabled: true, autoStart: given }));
+      // The parsed section holds what the file says; only the resolver fills in defaults.
+      expect(policy?.conductor).toStrictEqual({ enabled: true, autoStart: given });
+      const resolved = resolveConductorPolicy(policy);
+      expect(resolved).toEqual({ ...DEFAULT_CONDUCTOR_POLICY, enabled: true, autoStart: effective });
+      expect(Object.isFrozen(resolved.autoStart)).toBe(true);
+    }
+  });
+
+  it('refuses a non boolean enabled', () => {
+    for (const enabled of ['true', 1, 0, null, [], {}]) {
+      expectRefused({ enabled }, [`${AUTO_START}.enabled: must be a boolean`]);
+    }
+    expectRefused({}, [`${AUTO_START}.enabled: required`]);
+    expectRefused({ maxPerPass: 3, staleAfterDays: 5 }, [`${AUTO_START}.enabled: required`]);
+  });
+
+  it('refuses an unknown autoStart key', () => {
+    for (const key of ['maxPerPas', 'Enabled', '__proto__', 'constructor', 'prototype']) {
+      // Parsed from text, so that `__proto__` is an own key as it is in a file.
+      const autoStart: unknown = JSON.parse(`{"enabled":true,"${key}":1}`);
+      expectRefused(autoStart, [`${AUTO_START}: unknown key`]);
+    }
+  });
+
+  it('refuses an autoStart number outside its range', () => {
+    for (const maxPerPass of [0, 9, -1, 1.5, '3', null, true, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expectRefused({ enabled: true, maxPerPass }, [`${AUTO_START}.maxPerPass: must be an integer 1..8`]);
+    }
+    for (const staleAfterDays of [0, 31, -1, 1.5, '5', null, true, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expectRefused({ enabled: true, staleAfterDays }, [`${AUTO_START}.staleAfterDays: must be an integer 1..30`]);
+    }
+  });
+
+  it('refuses an autoStart that is not a plain object', () => {
+    for (const autoStart of [null, [], [{ enabled: true }], 'on', 1, true]) {
+      expectRefused(autoStart, [`${AUTO_START}: must be an object`]);
+    }
+    // An array-like object is an object, so its index and its length are the unknown keys.
+    expectRefused({ 0: true, length: 1 }, [
+      `${AUTO_START}: unknown key`,
+      `${AUTO_START}: unknown key`,
+      `${AUTO_START}.enabled: required`,
+    ]);
+  });
+
+  it('places an autoStart error by position', () => {
+    const file = fileWith({
+      enabled: true,
+      autoStart: { enabled: 'yes', maxPerPass: 9, staleAfterDays: 0, 'name-from-the-file': 1 },
+    });
+    const parsed = parseInstallation(file);
+    expect(parsed.ok).toBe(false);
+    expect(positionedErrors(file, parsed.ok ? [] : parsed.errors)).toEqual([
+      `${AUTO_START}: unknown key`,
+      `${AUTO_START}.enabled: must be a boolean`,
+      `${AUTO_START}.maxPerPass: must be an integer 1..8`,
+      `${AUTO_START}.staleAfterDays: must be an integer 1..30`,
+    ]);
   });
 });
