@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { constants as fsConstants, promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { inspect, types } from 'node:util';
@@ -144,6 +144,13 @@ function mutateObservation(record: ForgeObservationRecord): void {
   const entry = record.pullRequests[0];
   if (entry !== undefined) {
     Reflect.set(entry, 'headSha', HEAD_B);
+  }
+}
+
+function expectDeepFrozen(value: ForgeObservationRecord): void {
+  expect(value.pullRequests.length).toBeGreaterThan(0);
+  for (const part of [value, value.pullRequests, ...value.pullRequests]) {
+    expect(Object.isFrozen(part)).toBe(true);
   }
 }
 
@@ -343,7 +350,7 @@ describe('ForgeObservationRepositoryAdapter', () => {
     expect(port.signals).toHaveLength(2);
   });
 
-  it('keeps the stored file unchanged when a caller mutates the record it got back', async () => {
+  it('hands out frozen records of the stored file, so a caller cannot change what it got back', async () => {
     const port = new RecordingChangeSignalPort();
     const store = new ForgeObservationRepositoryAdapter({ stateDir: tempDir, changeSignal: port });
     const first = observation();
@@ -352,7 +359,15 @@ describe('ForgeObservationRepositoryAdapter', () => {
     if (saved.outcome !== 'saved') {
       throw new Error('the first observation was not stored');
     }
+    expectDeepFrozen(saved.observation);
+    const again = await store.saveObservation({ observation: first });
+    expectDeepFrozen((again as typeof saved).observation);
+    expectDeepFrozen((await store.findObservation('fleet-v2', 'acme/app'))!);
+    const listed = await store.listObservations();
+    expect(Object.isFrozen(listed)).toBe(true);
+    expectDeepFrozen(listed[0]!);
     mutateObservation(saved.observation);
+    expect(saved.observation).toEqual(first.toRecord());
     // The stored observation and the file behind it are unchanged.
     expect(await store.findObservation('fleet-v2', 'acme/app')).toEqual(first.toRecord());
     expect(await store.listObservations()).toEqual([first.toRecord()]);
@@ -376,9 +391,8 @@ describe('ForgeObservationRepositoryAdapter', () => {
     await expectCorruptDiskRefusal(JSON.stringify([first, first]));
     // The key ignores letter case, so these two are one key as well.
     await expectCorruptDiskRefusal(JSON.stringify([first, record({ repository: 'ACME/App' })]));
-    // Oversized bytes are refused as well: the store cannot be read at all.
-    const oversized = Buffer.alloc(STORE_FILE_MAX_BYTES + 1, 0x20);
-    await expectCorruptDiskRefusal(oversized, 0);
+    // Valid JSON of one valid record, refused on its size alone; no copy is kept of it.
+    await expectCorruptDiskRefusal(`${JSON.stringify([first])}${' '.repeat(STORE_FILE_MAX_BYTES)}`, 0);
   });
 
   it('refuses a stored file over STORE_FILE_MAX_BYTES before parsing it', async () => {
@@ -394,8 +408,26 @@ describe('ForgeObservationRepositoryAdapter', () => {
     expect(await fs.readdir(tempDir)).toEqual(['forge-observations.json']);
   });
 
+  it('refuses a symlink as the store file and leaves the link and its target alone', async () => {
+    const elsewhere = path.join(tempDir, 'elsewhere.json');
+    const bytes = JSON.stringify([record()]);
+    await fs.writeFile(elsewhere, bytes);
+    await fs.symlink(elsewhere, target);
+    const store = new ForgeObservationRepositoryAdapter({ stateDir: tempDir });
+    await storeErrorOf(store.listObservations(), 'unreadable', target);
+    await storeErrorOf(
+      store.saveObservation({ observation: observation({ readAtIso: READ_AT_2 }) }),
+      'unreadable',
+      target,
+    );
+    expect(await fs.readlink(target)).toBe(elsewhere);
+    expect(await fs.readFile(elsewhere, 'utf8')).toBe(bytes);
+    expect((await fs.readdir(tempDir)).sort()).toEqual(['elsewhere.json', 'forge-observations.json']);
+  });
+
   it('reports an unknown schema version without moving the file', async () => {
-    const bytes = JSON.stringify([{ ...record(), schemaVersion: 2 }]);
+    // One valid record beside it does not make the file readable in part.
+    const bytes = JSON.stringify([record({ repository: 'acme/other' }), { ...record(), schemaVersion: 2 }]);
     await fs.writeFile(target, bytes);
     const writable = new ForgeObservationRepositoryAdapter({ stateDir: tempDir });
     const readOnly = new ForgeObservationRepositoryAdapter({ stateDir: tempDir, readOnly: true });
@@ -458,11 +490,13 @@ describe('ForgeObservationRepositoryAdapter', () => {
     const before = await readBytes();
     const statBefore = await fs.stat(target);
 
-    // An older observation never replaces a newer stored one.
-    expect(await store.saveObservation({ observation: observation(), expectedReadAtIso: READ_AT_1 })).toEqual({
-      outcome: 'conflict',
-      currentReadAtIso: READ_AT_2,
-    });
+    // An older observation never replaces a newer stored one, not even when the expectation matches.
+    for (const older of [
+      { observation: observation() },
+      { observation: observation(), expectedReadAtIso: READ_AT_2 },
+    ]) {
+      expect(await store.saveObservation(older)).toEqual({ outcome: 'conflict', currentReadAtIso: READ_AT_2 });
+    }
     // A stale expectation on a newer observation does not write either.
     expect(await store.saveObservation({ observation: observation({ readAtIso: READ_AT_3 }), expectedReadAtIso: READ_AT_1 })).toEqual({
       outcome: 'conflict',
@@ -544,6 +578,51 @@ describe('ForgeObservationRepositoryAdapter', () => {
       currentReadAtIso: READ_AT_1,
     });
     expect(memoryPort.signals).toHaveLength(1);
+  });
+
+  it('answers conflict when any one field differs at the same read time', async () => {
+    const entry = record().pullRequests[0]!;
+    const merged = { ...entry, state: 'merged' as const, mergedAtIso: READ_AT_1, closedAtIso: READ_AT_1 };
+    const withEntry = (value: typeof entry | typeof merged): Partial<ForgeObservationRecord> => ({
+      pullRequests: [value],
+    });
+    const unavailable = { outcome: 'unavailable' as const, reason: 'rate limited', pullRequests: [] };
+    const pairs: Array<[Partial<ForgeObservationRecord>, Partial<ForgeObservationRecord>]> = [
+      [{}, { repository: 'Acme/App' }],
+      [{}, { pullRequests: [] }],
+      [{}, withEntry({ ...entry, number: 8 })],
+      [{}, withEntry({ ...entry, state: 'closed' })],
+      [{}, withEntry({ ...entry, headRef: 'feature/two' })],
+      [{}, withEntry({ ...entry, baseRef: 'next' })],
+      [{}, withEntry({ ...entry, title: 'Two' })],
+      [{}, withEntry({ ...entry, title: null })],
+      [{}, withEntry({ ...entry, closedAtIso: READ_AT_1 })],
+      [{}, withEntry({ ...entry, ciState: 'failed' })],
+      [withEntry(merged), withEntry({ ...merged, mergedAtIso: READ_AT_2 })],
+      [unavailable, { ...unavailable, reason: 'timed out' }],
+      [{}, unavailable],
+    ];
+    for (const [stored, offered] of pairs) {
+      const store = new ForgeObservationRepositoryAdapter();
+      const first = observation(stored);
+      expect((await store.saveObservation({ observation: first })).outcome).toBe('saved');
+      expect(await store.saveObservation({ observation: observation(offered) }), JSON.stringify(offered)).toEqual({
+        outcome: 'conflict',
+        currentReadAtIso: READ_AT_1,
+      });
+      expect(await store.listObservations()).toEqual([first.toRecord()]);
+    }
+  });
+
+  it('stores an unavailable observation with its reason and reads it back', async () => {
+    const store = new ForgeObservationRepositoryAdapter({ stateDir: tempDir });
+    const unavailable = observation({ outcome: 'unavailable', reason: 'rate limited', pullRequests: [] });
+    expect((await store.saveObservation({ observation: unavailable })).outcome).toBe('saved');
+
+    const fresh = new ForgeObservationRepositoryAdapter({ stateDir: tempDir });
+    const found = await fresh.findObservation('fleet-v2', 'acme/app');
+    expect(found).toEqual(unavailable.toRecord());
+    expect(found?.reason).toBe('rate limited');
   });
 
   it('keeps the save when the change signal throws', async () => {
@@ -633,7 +712,7 @@ describe('ForgeObservationRepositoryAdapter', () => {
     expect(port.signals).toEqual([]);
   });
 
-  it('reports a failed write or rename as the typed store error and keeps the file without a signal', async () => {
+  it('reports a failed write or rename as the typed store error and keeps the file', async () => {
     const port = new RecordingChangeSignalPort();
     const store = new ForgeObservationRepositoryAdapter({ stateDir: tempDir, changeSignal: port });
     await store.saveObservation({ observation: observation() });
@@ -658,10 +737,50 @@ describe('ForgeObservationRepositoryAdapter', () => {
     expect(await readBytes()).toBe(before);
     // Neither a temporary file nor the lock is left behind.
     expect(await fs.readdir(tempDir)).toEqual(['forge-observations.json']);
-    expect(port.signals).toHaveLength(1);
+    // Each attempted write is signalled as a possible change, with the file as it now is.
+    expect(port.signals).toHaveLength(3);
+    for (const sig of port.signals.slice(1)) {
+      expect(sig.before).not.toBeNull();
+      expect(sig.written).toEqual(sig.before);
+    }
     // Once the disk works again the same save goes through.
     expect((await store.saveObservation(newer)).outcome).toBe('saved');
-    expect(port.signals).toHaveLength(2);
+    expect(port.signals).toHaveLength(4);
+  });
+
+  it('signals once when the directory sync fails after the rename, and still reports the error', async () => {
+    const port = new RecordingChangeSignalPort();
+    const store = new ForgeObservationRepositoryAdapter({ stateDir: tempDir, changeSignal: port });
+    const first = observation();
+    const realOpen = fs.open.bind(fs);
+    const open = vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
+      if (typeof flags === 'number' && (flags & fsConstants.O_DIRECTORY) !== 0) {
+        throw errno('EIO', String(file));
+      }
+      return realOpen(file, flags, mode);
+    });
+    await storeErrorOf(store.saveObservation({ observation: first }), 'unreadable', target);
+    open.mockRestore();
+
+    // The new bytes are in place, so the change is announced although the save failed.
+    expect(await diskEntries()).toEqual([first.toRecord()]);
+    const stat = await fs.stat(target);
+    expect(port.signals).toEqual([
+      {
+        kind: 'forge-observation',
+        id: 'fleet-v2:acme/app',
+        stateFile: path.resolve(target),
+        before: null,
+        written: { mtimeMs: stat.mtimeMs, size: stat.size, ino: stat.ino },
+      },
+    ]);
+    // The retry finds identical content: saved, without a second write or signal.
+    expect(await store.saveObservation({ observation: first })).toEqual({
+      outcome: 'saved',
+      observation: first.toRecord(),
+    });
+    expect((await fs.stat(target)).ino).toBe(stat.ino);
+    expect(port.signals).toHaveLength(1);
   });
 
   it('keeps every observation of concurrent savers and lets one of them create a key', async () => {

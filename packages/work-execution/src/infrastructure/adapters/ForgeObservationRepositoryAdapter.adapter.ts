@@ -6,7 +6,7 @@
  * read once through the shared versioned reader and decoded by
  * `ForgeObservation.fromStored`; every later read uses that decoded value.
  * Writes are atomic under an exclusive lock, carry `schemaVersion`, and emit a
- * `forge-observation` change signal after a written save. With `readOnly` every
+ * `forge-observation` change signal after every attempted write. With `readOnly` every
  * save is refused before any filesystem access and reads never quarantine.
  *
  * Every record the port hands out is deep-frozen, so a caller that mutates
@@ -16,9 +16,11 @@
  * error, an absent observation or an empty list. Only a lock held past the
  * timeout keeps its own type, `FileLockTimeoutError`. Neither names a path.
  *
- * As in the neighbouring stores the signal is emitted after the lock is
- * released and is not stored: a process that ends between the write and the
- * signal leaves a saved observation that nobody was told about.
+ * A write can fail after the new bytes are in place, so an attempted write is
+ * signalled even when it rejects: the signal then means "may have changed". It
+ * is emitted after the lock is released and is not stored: a process that ends
+ * between the write and the signal leaves a saved observation that nobody was
+ * told about.
  */
 
 import { promises as fs } from 'node:fs';
@@ -324,40 +326,44 @@ export class ForgeObservationRepositoryAdapter implements ForgeObservationReposi
     const lockPath = path.join(stateDir, FORGE_OBSERVATION_LOCK_FILE);
     let before: ChangeSignal['before'] = null;
     let written: ChangeSignal['written'] = null;
-    let didWrite = false;
+    let writeAttempted = false;
 
-    const outcome = await withFileLock(
-      lockPath,
-      async (): Promise<ForgeObservationSaveOutcome> => {
-        before = await this.stamp(target);
-        const records = await this.readRecordsFromDisk(target, true);
-        const decision = decide(records.get(key), incoming, expectedReadAtIso);
-        if (decision.kind === 'conflict') {
-          return { outcome: 'conflict', currentReadAtIso: decision.currentReadAtIso };
-        }
-        if (!decision.write) {
+    try {
+      return await withFileLock(
+        lockPath,
+        async (): Promise<ForgeObservationSaveOutcome> => {
+          before = await this.stamp(target);
+          const records = await this.readRecordsFromDisk(target, true);
+          const decision = decide(records.get(key), incoming, expectedReadAtIso);
+          if (decision.kind === 'conflict') {
+            return { outcome: 'conflict', currentReadAtIso: decision.currentReadAtIso };
+          }
+          if (!decision.write) {
+            return { outcome: 'saved', observation: decision.record };
+          }
+          records.set(key, decision.record);
+          const bytes = forgeObservationStoreBytes(records.values());
+          if (bytes === null) {
+            return INVALID;
+          }
+          writeAttempted = true;
+          try {
+            await writeBytesAtomically(target, bytes);
+          } finally {
+            written = await this.stamp(target);
+          }
           return { outcome: 'saved', observation: decision.record };
-        }
-        records.set(key, decision.record);
-        const bytes = forgeObservationStoreBytes(records.values());
-        if (bytes === null) {
-          return INVALID;
-        }
-        await writeBytesAtomically(target, bytes);
-        written = await this.stamp(target);
-        didWrite = true;
-        return { outcome: 'saved', observation: decision.record };
-      },
-      { timeoutMs: this.lockTimeoutMs },
-    ).catch((error: unknown): never => {
+        },
+        { timeoutMs: this.lockTimeoutMs },
+      );
+    } catch (error: unknown) {
       // Lock, write and rename failures carry absolute paths in their messages.
       throw forgeObservationStoreError(error);
-    });
-
-    if (didWrite) {
-      this.emit({ kind: 'forge-observation', id: key, stateFile: path.resolve(target), before, written });
+    } finally {
+      if (writeAttempted) {
+        this.emit({ kind: 'forge-observation', id: key, stateFile: path.resolve(target), before, written });
+      }
     }
-    return outcome;
   }
 
   async findObservation(projectId: string, repository: string): Promise<ForgeObservationRecord | null> {
