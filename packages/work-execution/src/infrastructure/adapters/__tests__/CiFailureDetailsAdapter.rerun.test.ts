@@ -56,6 +56,8 @@ interface Forge {
   /** The answers by kind: contexts graphql, runs, jobs, the rerun POST. */
   contexts: { exitCode: number; stdout: string };
   runs: { exitCode: number; stdout: string } | null;
+  /** Successive run answers, when the state changes between the first read and the read after a POST. */
+  runAnswers?: readonly ({ exitCode: number; stdout: string } | null)[];
   jobs: { exitCode: number; stdout: string } | null;
   post: { exitCode: number } | null;
   readonly calls: Call[];
@@ -70,6 +72,7 @@ function forge(over: Partial<Forge> = {}): { adapter: CiFailureDetailsAdapter; f
     calls: [],
     ...over,
   };
+  let runReadCount = 0;
   const adapter = new CiFailureDetailsAdapter({
     owner: 'o',
     repo: 'r',
@@ -84,6 +87,12 @@ function forge(over: Partial<Forge> = {}): { adapter: CiFailureDetailsAdapter; f
       }
       if (args.some((arg) => arg.includes('/jobs?'))) {
         return state.jobs === null ? { ...answer, exitCode: 1 } : { ...answer, ...state.jobs };
+      }
+      const sequence = state.runAnswers;
+      if (sequence !== undefined) {
+        const selected = sequence[runReadCount];
+        runReadCount += 1;
+        return selected === undefined || selected === null ? { ...answer, exitCode: 1 } : { ...answer, ...selected };
       }
       return state.runs === null ? { ...answer, exitCode: 1 } : { ...answer, ...state.runs };
     },
@@ -183,12 +192,32 @@ describe('CiFailureDetailsAdapter rerunFailedJobsOnce', () => {
 
     const refusedPostRerunning = forge({
       post: { exitCode: 1 },
-      runs: runsAnswer([gateRun({ run_attempt: 2, status: 'in_progress' })]),
+      runAnswers: [
+        runsAnswer([gateRun()]),
+        runsAnswer([gateRun({ run_attempt: 2, status: 'in_progress' })]),
+      ],
     });
     expect(await refusedPostRerunning.adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'rerunning' });
 
     const refusedPostUnreadable = forge({ post: { exitCode: 1 }, runs: null });
     expect(await refusedPostUnreadable.adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'unknown' });
+  });
+
+  it('does not mistake another run for the target rerun after a refused POST', async () => {
+    const { adapter, forge: state } = forge({
+      post: { exitCode: 1 },
+      runAnswers: [
+        runsAnswer([gateRun()]),
+        runsAnswer([gateRun(), gateRun({ id: 31, run_attempt: 2, status: 'in_progress' })]),
+      ],
+    });
+    expect(await adapter.rerunFailedJobsOnce({ headSha: HEAD })).toEqual({ outcome: 'unknown' });
+    expect(reruns(state.calls)).toEqual([
+      'api',
+      '--method',
+      'POST',
+      `repos/${REPOSITORY}/actions/runs/30/rerun-failed-jobs`,
+    ]);
   });
 
   it('decodes nothing but the projected answers of the runs and the jobs', async () => {

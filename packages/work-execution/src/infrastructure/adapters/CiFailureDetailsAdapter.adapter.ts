@@ -521,8 +521,8 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
         return { outcome: 'rerunning' };
       }
       const after = await readRuns();
-      const afterNewest = after === null ? null : after.reduce<RerunRunFact | null>((best, run) => (best === null || run.id > best.id ? run : best), null);
-      return afterNewest !== null && afterNewest.attempt > 1 ? { outcome: 'rerunning' } : unreadable;
+      const afterTarget = after?.find((run) => run.id === newest.id);
+      return afterTarget !== undefined && afterTarget.attempt > 1 ? { outcome: 'rerunning' } : unreadable;
     } catch {
       return unreadable;
     }
