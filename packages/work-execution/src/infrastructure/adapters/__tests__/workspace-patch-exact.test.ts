@@ -13,6 +13,7 @@ import { afterAll, describe, expect, it } from 'vitest';
 
 import type { CommandExecutorPort, CommandRunOptions, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { physicalPathArgv } from '../ResolvePhysicalPath.helper.js';
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 
 const execFileAsync = promisify(execFile);
@@ -135,5 +136,152 @@ describe('WorkspaceAdapter.verifySavedPatchExact', () => {
     });
     expect(await throwingCmp.verifySavedPatchExact({ worktreePath: repo, patchPath: patch })).toBe(false);
     expect((await fs.readdir(patchesDir)).sort()).toEqual(['saved.park.patch']);
+  });
+});
+
+describe('WorkspaceAdapter.verifySavedPatch', () => {
+  const FILE_CHECK = '[ -f "$1" ] && [ ! -L "$1" ]';
+
+  it('is true for a regular saved patch outside the worktree', async () => {
+    const { repo, patch, adapter, rec } = await dirtyRepo();
+    rec.commands.length = 0;
+    expect(await adapter.verifySavedPatch({ worktreePath: repo, patchPath: patch })).toBe(true);
+    expect(rec.commands.some((argv) => argv[2] === FILE_CHECK && argv[4] === patch)).toBe(true);
+    expect(rec.commands.some((argv) => argv.join(' ') === physicalPathArgv(path.dirname(patch)).join(' '))).toBe(true);
+    expect(
+      rec.commands.some((argv) => argv.includes('apply') && argv.includes('--check') && argv.includes('-R') && argv.includes(patch)),
+    ).toBe(true);
+  });
+
+  it('is false for a symlinked patch file', async () => {
+    const { repo, patch, patchesDir, adapter, rec } = await dirtyRepo();
+    const link = path.join(patchesDir, 'link.park.patch');
+    await fs.symlink(patch, link);
+    rec.commands.length = 0;
+    expect(await adapter.verifySavedPatch({ worktreePath: repo, patchPath: link })).toBe(false);
+    expect(rec.commands.some((argv) => argv.includes('apply'))).toBe(false);
+    rec.commands.length = 0;
+    expect(await adapter.verifySavedPatch({ worktreePath: repo, patchPath: patch })).toBe(true);
+    expect(
+      rec.commands.some((argv) => argv.includes('apply') && argv.includes('--check') && argv.includes('-R')),
+    ).toBe(true);
+  });
+
+  it('is false when the patch folder resolves into the worktree', async () => {
+    const { repo, patch, patchesDir, adapter, rec } = await dirtyRepo();
+    const bytes = await fs.readFile(patch);
+    const inside = path.join(repo, 'saved');
+    await fs.mkdir(inside);
+    await fs.writeFile(path.join(inside, 'saved.park.patch'), bytes);
+    const alias = path.join(patchesDir, 'alias');
+    await fs.symlink(inside, alias);
+    rec.commands.length = 0;
+    expect(await adapter.verifySavedPatch({ worktreePath: repo, patchPath: path.join(alias, 'saved.park.patch') })).toBe(false);
+    expect(rec.commands.some((argv) => argv.includes('apply'))).toBe(false);
+    await fs.writeFile(path.join(repo, 'root.park.patch'), bytes);
+    const rootAlias = path.join(patchesDir, 'root-alias');
+    await fs.symlink(repo, rootAlias);
+    expect(await adapter.verifySavedPatch({ worktreePath: repo, patchPath: path.join(rootAlias, 'root.park.patch') })).toBe(false);
+    expect(rec.commands.some((argv) => argv.includes('apply'))).toBe(false);
+    rec.commands.length = 0;
+    expect(await adapter.verifySavedPatch({ worktreePath: repo, patchPath: patch })).toBe(true);
+    expect(rec.commands.some((argv) => argv.includes('apply') && argv.includes('--check'))).toBe(true);
+  });
+
+  it('is false when the patch file check throws', async () => {
+    const { repo, patch } = await dirtyRepo();
+    const commands: string[][] = [];
+    const adapter = new WorkspaceAdapter({
+      executor: {
+        run: (argv, options) => {
+          commands.push([...argv]);
+          return argv[2] === FILE_CHECK
+            ? Promise.reject(new Error('boom'))
+            : new LocalExecutor().run(argv, options);
+        },
+      },
+    });
+    expect(await adapter.verifySavedPatch({ worktreePath: repo, patchPath: patch })).toBe(false);
+    expect(commands.some((argv) => argv.includes('apply'))).toBe(false);
+    expect(commands.some((argv) => argv[2] === FILE_CHECK)).toBe(true);
+  });
+
+  it('is false when the physical path check throws', async () => {
+    const { repo, patch } = await dirtyRepo();
+    const commands: string[][] = [];
+    const adapter = new WorkspaceAdapter({
+      executor: {
+        run: (argv, options) => {
+          commands.push([...argv]);
+          return argv.join(' ') === physicalPathArgv(path.dirname(patch)).join(' ')
+            ? Promise.reject(new Error('boom'))
+            : new LocalExecutor().run(argv, options);
+        },
+      },
+    });
+    expect(await adapter.verifySavedPatch({ worktreePath: repo, patchPath: patch })).toBe(false);
+    expect(commands.some((argv) => argv.includes('apply'))).toBe(false);
+    expect(commands.some((argv) => argv.join(' ') === physicalPathArgv(path.dirname(patch)).join(' '))).toBe(true);
+  });
+
+  it('is false when a physical path answer is empty, relative, null, an object, or has extra lines', async () => {
+    const { repo, patch } = await dirtyRepo();
+    const asked = physicalPathArgv(path.dirname(patch)).join(' ');
+    for (const stdout of ['', 'relative/path\n', 'null\n', '{"path":"/patch"}\n', '/patch\n/extra\n']) {
+      const commands: string[][] = [];
+      const adapter = new WorkspaceAdapter({
+        executor: {
+          run: (argv, options) => {
+            commands.push([...argv]);
+            return argv.join(' ') === asked
+              ? Promise.resolve({ exitCode: 0, signal: null, stdout, stderr: '' })
+              : new LocalExecutor().run(argv, options);
+          },
+        },
+      });
+      expect(await adapter.verifySavedPatch({ worktreePath: repo, patchPath: patch })).toBe(false);
+      expect(commands.some((argv) => argv.includes('apply'))).toBe(false);
+      expect(commands.some((argv) => argv.join(' ') === asked)).toBe(true);
+    }
+  });
+
+  it('is false when the physical path command overruns the executor output bound', async () => {
+    const { repo, patch } = await dirtyRepo();
+    const asked = physicalPathArgv(path.dirname(patch)).join(' ');
+    const calls: { argv: string[]; maxBufferBytes?: number }[] = [];
+    const adapter = new WorkspaceAdapter({
+      executor: {
+        run: (argv, options) => {
+          calls.push({ argv: [...argv], maxBufferBytes: options?.maxBufferBytes });
+          return argv.join(' ') === asked
+            ? Promise.resolve({
+              exitCode: null,
+              signal: null,
+              stdout: '',
+              stderr: '',
+              error: 'output exceeded maxBufferBytes',
+              errorCode: 'max-buffer' as const,
+            })
+            : new LocalExecutor().run(argv, options);
+        },
+      },
+    });
+    expect(await adapter.verifySavedPatch({ worktreePath: repo, patchPath: patch })).toBe(false);
+    expect(calls.some((call) => call.argv.includes('apply'))).toBe(false);
+    expect(calls.filter((call) => call.argv.join(' ') === asked)).toHaveLength(1);
+    expect(calls.find((call) => call.argv.join(' ') === asked)?.maxBufferBytes).toBeUndefined();
+  });
+
+  it('treats reserved names in the patch folder as ordinary path text', async () => {
+    const { repo, patch, patchesDir } = await dirtyRepo();
+    const bytes = await fs.readFile(patch);
+    const adapter = new WorkspaceAdapter({ executor: new LocalExecutor() });
+    for (const reserved of ['__proto__', 'constructor', 'prototype']) {
+      const folder = path.join(patchesDir, reserved);
+      await fs.mkdir(folder);
+      const reservedPatch = path.join(folder, 'saved.park.patch');
+      await fs.writeFile(reservedPatch, bytes);
+      expect(await adapter.verifySavedPatch({ worktreePath: repo, patchPath: reservedPatch })).toBe(true);
+    }
   });
 });
