@@ -1,7 +1,7 @@
 // TUI data-layer tests — P9.
 import { describe, expect, it } from 'vitest';
 
-import type { ListLaneRunsResult, OwnerTodoList } from '@fleet/work-execution';
+import type { ListLaneRunsResult, OwnerTodoList, WatchLaneRunResult } from '@fleet/work-execution';
 
 import { createTuiDataSource, type TuiListRuns, type TuiListTodo } from './data.js';
 import { todoText } from './todo.js';
@@ -141,5 +141,72 @@ describe('listTodo', () => {
     const runs = await source.listRuns(NOW);
     expect(runs.ok).toBe(true);
     expect(runs.rows).toHaveLength(3);
+  });
+});
+
+type TuiWatchFailure = { readonly ok: false; readonly reason: string; readonly earliestCursor?: number };
+
+describe('createTuiDataSource watchRun', () => {
+  it('createTuiDataSource watchRun strips control characters and maps non-ok outcomes to typed failures', async () => {
+    const source = createTuiDataSource(listRuns, undefined, async () => ({
+      outcome: 'ok',
+      exitCode: 0,
+      lines: ['plain line', 'colour \u001b[31mred\u001b[0m', 'bell\u0007 end'],
+      nextCursor: 12,
+      eof: false,
+      redactedCount: 1,
+    }));
+    const ok = await source.watchRun(RUN_ID, 3);
+    expect(ok).toStrictEqual({
+      ok: true,
+      lines: ['plain line', 'colour  [31mred [0m', 'bell  end'],
+      nextCursor: 12,
+      eof: false,
+      redactedCount: 1,
+    });
+
+    // The request names the run and the cursor the caller asked for.
+    const seen: unknown[] = [];
+    const recording = createTuiDataSource(listRuns, undefined, async (request) => {
+      seen.push(request);
+      return { outcome: 'ok', exitCode: 0, lines: [], nextCursor: 0, eof: true, redactedCount: 0 };
+    });
+    await recording.watchRun(RUN_ID, 7);
+    expect(seen).toEqual([{ runId: RUN_ID, cursor: 7 }]);
+    await recording.watchRun(RUN_ID);
+    expect(seen[1]).toEqual({ runId: RUN_ID });
+
+    // Every other outcome is its own refusal, never an empty line list as success.
+    const refusals: ReadonlyArray<readonly [WatchLaneRunResult, TuiWatchFailure]> = [
+      [
+        { outcome: 'refused', exitCode: 1, reasonCode: 'invalid-run-id' },
+        { ok: false, reason: 'refused' },
+      ],
+      [{ outcome: 'not-found', exitCode: 1 }, { ok: false, reason: 'not-found' }],
+      [
+        { outcome: 'cursor-expired', exitCode: 1, earliestCursor: 4 },
+        { ok: false, reason: 'cursor-expired', earliestCursor: 4 },
+      ],
+      [{ outcome: 'unavailable', exitCode: 1, reason: 'unreadable' }, { ok: false, reason: 'unavailable' }],
+      [{ outcome: 'budget-exhausted', exitCode: 1 }, { ok: false, reason: 'budget-exhausted' }],
+    ];
+    for (const [outcome, expected] of refusals) {
+      const failing = createTuiDataSource(listRuns, undefined, async () => outcome);
+      const result = await failing.watchRun(RUN_ID);
+      expect(result, outcome.outcome).toStrictEqual(expected);
+      expect(result.ok).toBe(false);
+    }
+
+    // A read that throws is a failed read, never a thrown error.
+    const throwing = createTuiDataSource(listRuns, undefined, async () => {
+      throw new Error('stream unreadable');
+    });
+    await expect(throwing.watchRun(RUN_ID)).resolves.toStrictEqual({ ok: false, reason: 'unavailable' });
+
+    // A source that is not wired says so instead of pretending the run is empty.
+    await expect(createTuiDataSource(listRuns).watchRun(RUN_ID)).resolves.toStrictEqual({
+      ok: false,
+      reason: 'source-not-wired',
+    });
   });
 });

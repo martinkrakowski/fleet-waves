@@ -56,11 +56,12 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * How long one upstream call may take, its answer body included. A write gets
- * longer than the longest limit in the browser, so the browser's comes first.
+ * How long one upstream call may take, its answer body included. For attempt
+ * actions the browser's limit is longer, so the proxy answers first; a session
+ * call stays shorter.
  */
-const SESSION_CALL_LIMIT_MS = 10_000;
-const WRITE_CALL_LIMIT_MS = 130_000;
+export const SESSION_CALL_LIMIT_MS = 10_000;
+export const WRITE_CALL_LIMIT_MS = 130_000;
 
 const SESSION_NOT_ESTABLISHED_ERROR = "Unauthorized: the web session is not established";
 

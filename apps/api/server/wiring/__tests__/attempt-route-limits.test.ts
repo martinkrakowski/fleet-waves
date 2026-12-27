@@ -221,7 +221,7 @@ describe("attempt route limits", () => {
     expect(second.status).toBe(409);
     expect(second.body.code).toBe("BUSY");
     expect(second.body.result!.reason).toBe(
-      "a stop of att-held is already running",
+      "another action on att-held is already running",
     );
     expect(execute).toHaveBeenCalledTimes(1);
 
@@ -230,6 +230,30 @@ describe("attempt route limits", () => {
     // A-C: the stop route maps a refused outcome to 409 CONFLICT.
     expect(first.status).toBe(409);
     expect(first.body.code).toBe("CONFLICT");
+  });
+
+  it("answers a stop during a running reconcile with 409 BUSY and does not run it", async () => {
+    const composition = createConfiguredWorkComposition({ stateDir: tempDir });
+    type Reconciled = Awaited<ReturnType<typeof composition.reconcileAttempt.execute>>;
+    let release: (result: Reconciled) => void = () => undefined;
+    const held = new Promise<Reconciled>((resolve) => (release = resolve));
+    let notifyStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => (notifyStarted = resolve));
+    vi.spyOn(composition.reconcileAttempt, "execute").mockImplementation(() => {
+      notifyStarted();
+      return held;
+    });
+    const stop = vi.spyOn(composition.stopAttempt, "execute");
+    configureWorkComposition(composition);
+
+    const reconcile = call("POST", "/v1/attempts/att-held/reconcile", {});
+    await started;
+    const answer = await call("POST", "/v1/attempts/att-held/stop", {});
+    expect([answer.status, answer.body.code]).toEqual([409, "BUSY"]);
+    expect(answer.body.result!.reason).toBe("another action on att-held is already running");
+    expect(stop).not.toHaveBeenCalled();
+    release({ outcome: "not-found", attemptId: "att-held" });
+    expect((await reconcile).status).toBe(200);
   });
 
   it("caps attempt actions globally: a fifth call with four in flight answers 429 BUSY", async () => {
