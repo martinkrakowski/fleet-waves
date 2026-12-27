@@ -116,9 +116,14 @@ function snapshot(dir: string): unknown {
 }
 
 /** Rolls back, expects the reason, and expects the file and the store row to be untouched. */
-async function expectRefusal(dir: string, reason: string, nowIso: string = LATER): Promise<void> {
+async function expectRefusal(
+  dir: string,
+  reason: string,
+  nowIso: string = LATER,
+  options: Partial<RollbackAttemptStoreOptions> = {},
+): Promise<void> {
   const before = snapshot(dir);
-  expect(await rollbackAttemptStoreToFile(dir, { nowIso })).toEqual({ ok: false, reason });
+  expect(await rollbackAttemptStoreToFile(dir, { nowIso, ...options })).toEqual({ ok: false, reason });
   expect(snapshot(dir)).toEqual(before);
 }
 
@@ -203,7 +208,7 @@ describe('rollbackAttemptStoreToFile', () => {
     const dir = await switchedDir();
     for (const text of ['{', '[null]', '{"0":1,"length":1}']) {
       writeFileSync(leaseFile(dir), text);
-      await expectRefusal(dir, 'lease-unreadable', LATER);
+      await expectRefusal(dir, 'lease-unreadable', LATER, { heldByHolderId: 'release-rollback' });
     }
   });
 

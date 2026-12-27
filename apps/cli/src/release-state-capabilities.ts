@@ -70,7 +70,7 @@ export function readsMovedAttempts(buildDir: string, schemaVersion: number): boo
   let bytes: Buffer;
   try {
     const status = lstatSync(capabilitiesPath(buildDir), { throwIfNoEntry: false });
-    if (status === undefined) return true;
+    if (status === undefined) return false;
     if (!status.isFile()) return false;
     bytes = readFileSync(capabilitiesPath(buildDir));
   } catch {
