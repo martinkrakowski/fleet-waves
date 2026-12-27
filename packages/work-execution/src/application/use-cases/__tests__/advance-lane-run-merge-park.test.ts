@@ -563,7 +563,7 @@ async function makeHarness(
               if (duplicate !== undefined) {
                 return { outcome: 'duplicate', entries: [...queue], record: duplicate };
               }
-              const record = queueEntry({ entryId: request.entryId, headOid: request.headOid, runId: request.runId });
+              const record = queueEntry({ repository: request.repository, entryId: request.entryId, headOid: request.headOid, runId: request.runId });
               queue.push(record);
               return { outcome: 'created', entries: [...queue], record };
             },
@@ -992,12 +992,12 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
   });
 
   /** The operator resumes the parked run; the lease is still the harness's own. */
-  async function resumeParked(harness: Harness): Promise<void> {
+  async function resumeParked(harness: Harness, entryId = '01JB0000000000000000000091'): Promise<void> {
     const resume = new ResumeLaneRunUseCase({
       runRepo: harness.runRepo, runJournal: harness.runJournal, newUlid: harness.deps.newUlid,
       forgeRead: harness.deps.forgeRead, attemptRepo: harness.attemptRepo,
     });
-    expect((await resume.requestResume({ runId: RUN_ID, via: 'cli', entryId: '01JB0000000000000000000091', nowIso: LATER })).outcome).toBe('resume-recorded');
+    expect((await resume.requestResume({ runId: RUN_ID, via: 'cli', entryId, nowIso: LATER })).outcome).toBe('resume-recorded');
     expect((await resume.applyPendingResume({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, nowIso: LATER })).outcome).toBe('resumed');
   }
 
@@ -1017,6 +1017,49 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
     harness.setForgeReadAnswer(openPullRequestAtHead(7));
     expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'merge-train' });
     expect(harness.enqueueRequests.map((request) => request.entryId)).toEqual(['MINTED00000000000000000001']);
+  });
+
+  describe('a head live only under the other name of the repository', () => {
+    const CURRENT = { owner: 'martinkrakowski', repo: 'fleet-waves' };
+    const EARLIER = { owner: 'martinkrakowski', repo: 'fleet-v2' };
+    const MINTED = 'MINTED00000000000000000001';
+    const PARKED = { outcome: 'parked', reason: 'ambiguous', qualifier: 'merge-enqueue' };
+    const WAITS = { outcome: 'waiting', reason: 'merge-train' };
+
+    /** A run that stopped between its intent and the enqueue, over another actor's entry in the given state. */
+    async function interruptedHarness(state: MergeQueueEntryRecord['state']): Promise<Harness> {
+      const harness = await queueHarness();
+      Object.assign(harness.deps, { forgeRepository: CURRENT });
+      harness.queue.push(queueEntry({ repository: EARLIER, runId: null, state }));
+      await appendIntent(harness, enqueueKey(), MINTED, NOW);
+      return harness;
+    }
+
+    it('parks on every resume while that entry lives, and enqueues once under its own name after it ended', async () => {
+      const harness = await interruptedHarness('queued');
+      expect(await advance(harness)).toEqual(PARKED);
+      // While parked nothing parks a second time.
+      expect(await advance(harness)).toEqual(WAITS);
+      await resumeParked(harness);
+      expect(await advance(harness)).toEqual(PARKED);
+      expect(harness.enqueueRequests).toHaveLength(0);
+      expect(await resultsOf(harness, enqueueKey())).toEqual([]);
+
+      harness.queue[0] = { ...harness.queue[0]!, state: 'dropped', reason: 'operator-dropped' };
+      await resumeParked(harness, '01JB0000000000000000000092');
+      expect(await advance(harness)).toEqual(WAITS);
+      expect(await advance(harness)).toEqual(WAITS);
+      expect(harness.enqueueRequests).toHaveLength(1);
+      expect(harness.enqueueRequests[0]).toMatchObject({ entryId: MINTED, repository: CURRENT, headOid: COMMIT });
+    });
+
+    it.each(['passed', 'failed'] as const)('parks while that entry is merging and the checks have %s', async (ci) => {
+      const harness = await interruptedHarness('merging');
+      harness.setCiAnswer(ci);
+      expect(await advance(harness)).toEqual(PARKED);
+      expect(harness.enqueueRequests).toHaveLength(0);
+      expect(harness.queue[0]!.state).toBe('merging');
+    });
   });
 
   it('a resumed hand-off whose key an operator abandoned parks instead of waiting for the queue', async () => {

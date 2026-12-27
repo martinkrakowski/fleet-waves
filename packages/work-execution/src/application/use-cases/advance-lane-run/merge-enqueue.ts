@@ -18,6 +18,7 @@ import { head12Of, laneRunMergeEnqueueKey, parseLaneRunKey } from '../../../doma
 import { matchLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { ciWaitLimitReached } from '../../../domain/lane-run-records.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import { MERGE_DROP_REASONS } from '../../../domain/merge-queue-records.js';
@@ -173,13 +174,14 @@ function finalAnswerOf(tip: QueueEntryView): {
  */
 async function settleRedChecks(
   ctx: AdvanceStepContext,
+  record: LaneRunRecord,
   decision: ReconcileDecision,
   request: AdvanceLaneRunRequest,
   tip: QueueEntryView | null,
   deadlineIso: string,
 ): Promise<AdvanceLaneRunResult> {
   if (tip !== null && tip.state === 'merging') {
-    return waitOrStopForOtherName(ctx, request, decision, tip);
+    return waitOrParkForOtherName(ctx, record, request, tip, 'merging');
   }
   if (tip !== null && !TERMINAL_STATES.includes(tip.state)) {
     const mergeQueue = ctx.deps.mergeQueue;
@@ -215,19 +217,20 @@ async function appendFinal(
 
 /**
  * A tip without a final answer is waited on only under the run's repository name. The merge pass serves entries by the
- * digest of their stored name, so one under the other name may never be served: the run stops with a
- * refusal instead of waiting without end, and enqueues no second live entry for the same head.
+ * digest of their stored name, so one under the other name may never be served: a merging run
+ * parks instead of waiting without end, and enqueues no second live entry for the same head. The intent
+ * stays open, so a run resumed after that entry ended enqueues under its own name.
  */
-async function waitOrStopForOtherName(
+async function waitOrParkForOtherName(
   ctx: AdvanceStepContext,
+  record: LaneRunRecord,
   request: AdvanceLaneRunRequest,
-  decision: ReconcileDecision,
   tip: QueueEntryView,
+  state: LaneRunStateValue,
 ): Promise<AdvanceLaneRunResult> {
-  if (tip.underRunName) {
-    return WAIT;
-  }
-  return appendFinal(ctx, request, decision, 'refused', 'merge-enqueue-refused', 'queued-under-other-name');
+  return tip.underRunName || state !== 'merging'
+    ? WAIT
+    : performPark(ctx, record, 'ambiguous', 'merge-enqueue', state, request);
 }
 
 /** The deadline of a queue call, from the advance clock; null when that clock does not parse. */
@@ -484,8 +487,8 @@ export async function dropHeldMergeEntryForForceStop(
  * The merge-enqueue reconcile: an open intent is settled by reading the queue, never by
  * starting over. A moved head or round is `overtaken`. The entry is found by the minted id (or
  * by the live entry at the head) and followed to its tip: merged, dropped and veto-hold are
- * journalled as the final answer; a live entry under the repository's other name stops the run
- * (`waitOrStopForOtherName`); every other state, an unreadable queue and an unrecognised
+ * journalled as the final answer; a live entry under the repository's other name parks the run
+ * (`waitOrParkForOtherName`); every other state, an unreadable queue and an unrecognised
  * answer wait. An entry the queue does not hold is enqueued again under the same id. Under a force
  * stop without a halt, `settleForceStop` decides instead, and an entry that cannot be read waits.
  */
@@ -544,16 +547,16 @@ export async function reconcileMergeEnqueue(
     prHead !== undefined && prHead === inputs.headSha;
   if (tip === null) {
     if (redChecks) {
-      return settleRedChecks(ctx, decision, request, null, inputs.deadlineIso);
+      return settleRedChecks(ctx, record, decision, request, null, inputs.deadlineIso);
     }
     return enqueueEntry(ctx, record, decision, request, inputs, mintedId, gathered.facts);
   }
   const final = finalAnswerOf(tip);
   if (redChecks && (final === null || (final.reasonCode === 'merge-dropped' && final.detail === 'operator-dropped'))) {
-    return settleRedChecks(ctx, decision, request, tip, inputs.deadlineIso);
+    return settleRedChecks(ctx, record, decision, request, tip, inputs.deadlineIso);
   }
   if (final === null) {
-    return waitOrStopForOtherName(ctx, request, decision, tip);
+    return waitOrParkForOtherName(ctx, record, request, tip, gathered.facts.state);
   }
   // CB25: an operator drop may be this run's own red-checks drop whose journal write did not land; while
   // CI or the PR cannot be read right now, wait rather than journal it as a stuck operator drop.
