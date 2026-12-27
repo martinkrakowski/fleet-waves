@@ -25,9 +25,12 @@ import {
   proxyWriteOperation,
   readBoundedJsonBody,
   resetWebSessionStoreForTests,
+  SESSION_CALL_LIMIT_MS,
   verifySameOriginRequest,
+  WRITE_CALL_LIMIT_MS,
 } from "./write-proxy";
 import { WRITE_OPERATIONS, type WriteOperationSpec } from "./write-operations";
+import { WRITE_LIMIT_MS } from "../app/attempt/attempt-actions";
 
 const API_BASE = "http://127.0.0.1:8090";
 const WEB_ORIGIN = "http://localhost:3000";
@@ -2265,5 +2268,13 @@ describe("upstream time limits", () => {
     await write(session, API_BASE, { fetchImpl: mintingFetch().fetchImpl });
     expect(asked.mock.calls).toEqual([[10_000], [10_000], [130_000]]);
     asked.mockRestore();
+  });
+});
+
+describe("the browser's limit against the proxy's", () => {
+  it("waits longer than the proxy for every attempt write", () => {
+    for (const limit of Object.values(WRITE_LIMIT_MS)) {
+      expect(limit).toBeGreaterThan(SESSION_CALL_LIMIT_MS + WRITE_CALL_LIMIT_MS);
+    }
   });
 });

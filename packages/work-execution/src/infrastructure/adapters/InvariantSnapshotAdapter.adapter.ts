@@ -26,6 +26,7 @@
  */
 
 import { types } from 'node:util';
+import { snapshotPlainData } from '@fleet/shared';
 import type { InvariantSnapshot } from '../../domain/invariant-checks.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
@@ -37,6 +38,29 @@ import { DetachedGateJobs, type BatchJobStatus, type DetachedGateJobsOptions } f
 
 const UNAVAILABLE = Object.freeze({ unavailable: true as const });
 type Unavailable = typeof UNAVAILABLE;
+
+type AdvisoryAgeState = 'open' | 'acknowledged' | 'acting' | 'recovered' | 'stale';
+type AdvisoryAgeRow = {
+  readonly state: AdvisoryAgeState;
+  readonly openedAtIso: string;
+  readonly actingAtIso: string | null;
+};
+const ADVISORY_AGE_STATES: ReadonlySet<string> = new Set([
+  'open',
+  'acknowledged',
+  'acting',
+  'recovered',
+  'stale',
+]);
+const ADVISORY_AGE_KEYS = ['state', 'openedAtIso', 'actingAtIso'] as const;
+const MAX_ADVISORY_AGE_ROWS = 512;
+const ADVISORY_AGE_LIMITS = {
+  maxDepth: 3,
+  maxKeys: 4,
+  maxArrayLength: MAX_ADVISORY_AGE_ROWS,
+  maxNodes: 1 + MAX_ADVISORY_AGE_ROWS * 4,
+  maxStringLength: 64,
+} as const;
 
 /** The live jobs one gate host lists: their run ids (`null` when a job carries none) and job references. */
 interface GateHostJobs {
@@ -142,6 +166,8 @@ export interface InvariantSnapshotAdapterOptions {
     readonly telemetryExport?: InvariantProbeReader;
     /** INV23: the scheduled jobs against the operator's list; an absent reader is unavailable. */
     readonly scheduledJobs?: InvariantProbeReader;
+    /** The stored advisories' state and times; an absent reader is unavailable. */
+    readonly advisoryAge?: InvariantProbeReader;
   };
 }
 
@@ -367,7 +393,7 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
     const readersRaw = own(raw, 'readers');
     if (readersRaw !== undefined) {
       if (!isPlain(readersRaw)) return null;
-      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc', 'activeRunsBacklog', 'strandedWorkOrders', 'gateRepeatFailures', 'premergePendingRuns', 'parkedRuns', 'defaultBranchCi', 'telemetryExport', 'scheduledJobs']) {
+      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc', 'activeRunsBacklog', 'strandedWorkOrders', 'gateRepeatFailures', 'premergePendingRuns', 'parkedRuns', 'defaultBranchCi', 'telemetryExport', 'scheduledJobs', 'advisoryAge']) {
         const reader = own(readersRaw, key);
         if (reader !== undefined && typeof reader !== 'function') return null;
         readers[key] = reader as InvariantProbeReader | undefined;
@@ -456,6 +482,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         defaultBranchCi,
         telemetryExport,
         scheduledJobs,
+        advisoryAge,
       ] = await Promise.all([
         budgeted((ms) => this.gatingStalls(o, ms, injected)),
         budgeted((ms) => this.worktrees(o, ms)),
@@ -478,6 +505,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         injected('defaultBranchCi'),
         injected('telemetryExport'),
         injected('scheduledJobs'),
+        budgeted(async () => parseAdvisoryAge(await injected('advisoryAge')) ?? UNAVAILABLE),
       ]);
       const snapshot = {
         gatingStalls: gatingRuns,
@@ -501,6 +529,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         defaultBranchCi,
         telemetryExport,
         scheduledJobs,
+        advisoryAge,
       };
       return { ok: true, snapshot: snapshot as unknown as InvariantSnapshot };
     } catch {
@@ -765,6 +794,7 @@ function allUnavailable(): InvariantSnapshot {
     defaultBranchCi: UNAVAILABLE,
     telemetryExport: UNAVAILABLE,
     scheduledJobs: UNAVAILABLE,
+    advisoryAge: UNAVAILABLE,
   };
   return snapshot;
 }
@@ -779,6 +809,29 @@ function withDeadline(pending: Promise<unknown>, ms: number): Promise<unknown> {
   return Promise.race([pending, timeout]).finally(() => {
     if (timer !== undefined) clearTimeout(timer);
   });
+}
+
+/** The advisory-age reading, validated; null when unavailable or malformed. */
+function parseAdvisoryAge(reading: unknown): readonly AdvisoryAgeRow[] | null {
+  const snapshot = snapshotPlainData(reading, types.isProxy, ADVISORY_AGE_LIMITS);
+  if (!snapshot.ok || !Array.isArray(snapshot.value)) return null;
+  const rows: AdvisoryAgeRow[] = [];
+  for (const raw of snapshot.value) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
+    const entry = raw as Record<string, unknown>;
+    const keys = Object.keys(entry);
+    if (keys.length !== ADVISORY_AGE_KEYS.length || !ADVISORY_AGE_KEYS.every((key) => keys.includes(key))) {
+      return null;
+    }
+    const state = entry.state;
+    const openedAtIso = entry.openedAtIso;
+    const actingAtIso = entry.actingAtIso;
+    if (typeof state !== 'string' || !ADVISORY_AGE_STATES.has(state)) return null;
+    if (!isZonedIsoDateTime(openedAtIso)) return null;
+    if (actingAtIso !== null && !isZonedIsoDateTime(actingAtIso)) return null;
+    rows.push({ state: state as AdvisoryAgeState, openedAtIso, actingAtIso });
+  }
+  return rows;
 }
 
 /** The gating-run reading, validated; null when unavailable or malformed. */
