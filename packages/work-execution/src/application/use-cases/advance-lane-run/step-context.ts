@@ -74,6 +74,8 @@ export interface GatheredLaneRunFacts {
   readonly attemptRecords: readonly (AttemptRecord | null)[];
   /** CB17: the free seat ids this run's project may not use, read once with the facts. */
   readonly freeSeatBar?: readonly string[];
+  /** The seat ids over their daily request budget, read once with the facts; absent or unreadable means none. */
+  readonly restingSeatIds?: readonly string[];
   /** The fix seat ids the run's frozen tool and agent rule out, read once with the facts. */
   readonly inexpressibleSeatIds?: readonly string[];
   /** The review seats the installation has turned off (or that rest), read once with the facts. */
