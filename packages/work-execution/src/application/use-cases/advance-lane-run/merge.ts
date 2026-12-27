@@ -30,7 +30,7 @@ import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refuse
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
 import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, PHASED_RERUN_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
 import { isCiCoveredSuite } from '../../../domain/gate-phases.js';
-import { CI_OWED_DETAIL } from '../../../domain/park-causes.js';
+import { ACCEPTANCE_REFUSAL_DETAILS, CI_OWED_DETAIL } from '../../../domain/park-causes.js';
 import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import { normalizeWorkOrderRepository, recordPullRequestLink } from '../ExecuteAuthorizedForgeActionUseCase.use-case.js';
@@ -68,7 +68,7 @@ export interface AcceptanceFacts {
   /** KF-23: the accept retry ordinal at `head12`, or null when no retry is due. */
   readonly acceptanceRetry: number | null;
   /** AR1: why the head's acceptance was rejected; `review-findings` only for the review-blocked rejection. */
-  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'other';
+  readonly acceptanceRejection: 'review-findings' | 'second-review-required' | 'review-owed' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'other';
   /** The accept retry ordinal of a `ci-owed` head that is on its pull request; null until then and otherwise. */
   readonly ciOwedAccept: number | null;
   /**
@@ -301,7 +301,7 @@ function acceptanceRejectionOf(
   entries: readonly LaneRunJournalEntryRecord[],
   runId: string,
   head12: string | null,
-): 'none' | 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'unclassified' {
+): 'none' | 'review-findings' | 'second-review-required' | 'review-missing' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'unclassified' {
   if (head12 === null) {
     return 'none';
   }
@@ -325,6 +325,9 @@ function acceptanceRejectionOf(
   }
   if (final.detail === 'second-review-required') {
     return 'second-review-required';
+  }
+  if (final.detail === 'review-missing') {
+    return 'review-missing';
   }
   if (final.detail === CI_OWED_DETAIL) {
     return 'ci-owed';
@@ -386,6 +389,129 @@ function blockersAllowReviewRouting(
 }
 
 /**
+ * Whether the head's assessment, refused only for having no review, is owed one: a fix round that changed nothing.
+ * The head's passed reviews are then filed under an earlier attempt, and the decider reads them as done. They are
+ * never counted for this attempt (its brief and implementer differ); the review is asked for again. A failed
+ * review of the head in an earlier round, a failing receipt on an earlier attempt's assessment (one recorded from
+ * outside is in no journal), a missing assessment the journal does not explain, a passed review whose receipt no
+ * earlier assessment holds, or anything unreadable, owes nothing: the run parks. This round's
+ * reviews are not read here: the one asked for stays owed until the head is assessed again, whatever it said.
+ */
+async function reviewOwedAt(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
+  latest: AttemptRecord | null,
+): Promise<boolean> {
+  const head = latest?.artifacts?.headCommit;
+  if (latest === null || head === undefined) {
+    return false;
+  }
+  const head12 = head12Of(head);
+  let passed = false;
+  const passedKeys: string[] = [];
+  for (const entry of entries) {
+    if (entry.kind !== 'result' || entry.runId !== record.runId || entry.key === null) {
+      continue;
+    }
+    const parsed = parseLaneRunKey(entry.key);
+    if (parsed === null || parsed.kind !== 'step' || parsed.head12 !== head12 || parsed.round >= record.round) {
+      continue;
+    }
+    if (parsed.step !== 'brief-check' && parsed.step !== 'code-review') {
+      continue;
+    }
+    if (entry.reasonCode === 'review-failed') {
+      return false;
+    }
+    if (entry.reasonCode === 'review-passed') {
+      passedKeys.push(entry.key);
+      passed ||= parsed.step === 'code-review';
+    }
+  }
+  if (!passed) {
+    return false;
+  }
+  try {
+    let unchanged = false;
+    for (const attemptId of record.attemptIds) {
+      if (attemptId === latest.id) {
+        continue;
+      }
+      const standing = await ctx.deps.reviewRequest?.readReviewStandingAt?.({ attemptId, candidateHeadSha: head });
+      if (standing?.outcome !== 'clear' && !(standing?.outcome === 'missing' && neverAssessed(record, entries, attemptId))) {
+        return false;
+      }
+      unchanged ||= (await ctx.deps.attemptRepo.findAttemptById(attemptId))?.artifacts?.headCommit === head;
+    }
+    const earlier = record.attemptIds.filter((attemptId) => attemptId !== latest.id);
+    return unchanged && (await passedReviewsOnFile(ctx, passedKeys, earlier, head));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether every passed review step still has its receipt, by the request id its intent recorded, on one of these
+ * attempts' assessments. One that is gone means the evidence is incomplete, so what else is missing is unknown.
+ */
+async function passedReviewsOnFile(
+  ctx: AdvanceStepContext,
+  keys: readonly string[],
+  attemptIds: readonly string[],
+  head: string,
+): Promise<boolean> {
+  for (const key of keys) {
+    const requestId = await intentMintedIdOf(ctx, key);
+    if (requestId === null) {
+      return false;
+    }
+    let found = false;
+    for (const attemptId of attemptIds) {
+      const read = await ctx.deps.reviewRequest?.findReviewReceipt({ attemptId, requestId, candidateHeadSha: head });
+      found ||= read?.outcome === 'found';
+    }
+    if (!found) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Whether the journal shows that the attempt never came as far as an assessment: its own prepare entry and the next
+ * attempt's are there, exactly once and in this order, and no gate, review or accept entry lies before the second
+ * one (for a later attempt: between the two). A missing or repeated prepare entry, or an entry that cannot be read,
+ * proves nothing.
+ */
+function neverAssessed(
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
+  attemptId: string,
+): boolean {
+  const own = entries.filter((entry) => entry.runId === record.runId);
+  const preparedAt = (id: string | undefined): number => {
+    const found = own.flatMap((entry, at) => {
+      const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
+      return id !== undefined && entry.mintedId === id && parsed?.kind === 'step' && parsed.step === 'prepare' ? [at] : [];
+    });
+    return found.length === 1 ? (found[0] ?? -1) : -1;
+  };
+  const index = record.attemptIds.indexOf(attemptId);
+  const from = preparedAt(attemptId);
+  const to = preparedAt(record.attemptIds[index + 1]);
+  if (index < 0 || from < 0 || to < from) {
+    return false;
+  }
+  return own.slice(index === 0 ? 0 : from, to).every((entry) => {
+    const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
+    return parsed !== null && !(parsed.kind === 'step' && ASSESSED_STEPS.has(parsed.step));
+  });
+}
+
+const ASSESSED_STEPS: ReadonlySet<string> = new Set(['gate', 'brief-check', 'code-review', 'accept']);
+
+/**
  * F61: classify a pre-AR1 (null-detail) acceptance rejection from the
  * assessment at the head. The receipts-only assessment is read again at the
  * exact head (it never stores acceptance and never reads the forge); every
@@ -399,6 +525,7 @@ async function classifyRejectionFromAssessment(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
   latest: AttemptRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
 ): Promise<AcceptanceFacts['acceptanceRejection']> {
   const assessment = ctx.deps.acceptanceAssessment;
   if (assessment === undefined || latest.artifacts === null) {
@@ -421,6 +548,10 @@ async function classifyRejectionFromAssessment(
   const blockers = outcome.blockerDetails;
   if (blockers === undefined || blockers.length === 0) {
     return 'other';
+  }
+  // `review-missing` names a refusal only when it holds no other blocker.
+  if (outcome.blockerCode === 'review-missing' && (await reviewOwedAt(ctx, record, entries, latest))) {
+    return 'review-owed';
   }
   // CB21: a second-review blocker never hides a failed review; the fix round
   // wins when one exists, else the second-review classification is kept.
@@ -911,10 +1042,13 @@ export async function acceptanceFactsOf(
     latest !== null &&
     latest.artifacts !== null
   ) {
-    acceptanceRejection = await classifyRejectionFromAssessment(ctx, record, latest);
+    acceptanceRejection = await classifyRejectionFromAssessment(ctx, record, latest, entries);
+  } else if (rejectionRead === 'review-missing' && state === 'accepting' && !halted && (await reviewOwedAt(ctx, record, entries, latest))) {
+    acceptanceRejection = 'review-owed';
   }
   const secondReviewReassess =
-    acceptanceRejection === 'second-review-required' && acceptance === 'rejected' && state === 'accepting' && !halted
+    (acceptanceRejection === 'second-review-required' || acceptanceRejection === 'review-owed') &&
+    acceptance === 'rejected' && state === 'accepting' && !halted
       ? secondReviewReassessOf(entries, record.runId, head12)
       : null;
   const slowGateRetry =
@@ -1127,7 +1261,10 @@ async function runAcceptBody(
     } else if (outcome.outcome === 'rejected') {
       result = 'completed';
       reasonCode = 'acceptance-rejected';
-      detail = await reviewFindingsDetailOf(ctx, latest.id, headSha, outcome.blockerDetails);
+      const code = outcome.blockerCode;
+      detail =
+        (await reviewFindingsDetailOf(ctx, latest.id, headSha, outcome.blockerDetails)) ??
+        (code !== undefined && ACCEPTANCE_REFUSAL_DETAILS.includes(code) ? code : null);
     } else {
       result = 'ambiguous';
       reasonCode = 'acceptance-unknown';

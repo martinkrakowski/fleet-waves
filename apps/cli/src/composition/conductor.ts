@@ -9,7 +9,7 @@ import { types } from 'node:util';
 import { newUlid } from '../ulid.js';
 import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
 import { buildWorktreeRecreate } from './worktree-recreate.js';
-import { buildLaneArchive, buildWorktreeRelease } from './worktree-release.js';
+import { buildLaneArchive, buildRemoteBranchHeadRead, buildWorktreeRelease } from './worktree-release.js';
 
 import {
   ActionAuthorizationAdapter,
@@ -693,6 +693,7 @@ export function composeConductor(input: ComposeConductorInput) {
           },
         }
       : {}),
+    readRemoteBranchHead: buildRemoteBranchHeadRead({ executorForRecordedHost, profileRead }),
     // GCPARK1d: the operator-opt-in release of parked worktrees (conductor worktrees release --yes).
     releaseParkedWorktrees: buildWorktreeRelease({
       runRepo: laneRunRepository,

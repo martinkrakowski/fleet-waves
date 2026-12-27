@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { LaneRun } from '../entities/LaneRun.js';
+import { CI_SUITE_WAIT_LIMIT_MINUTES } from '../lane-run-records.js';
 import type { LaneRunRecord } from '../lane-run-records.js';
 import { nextLaneRunAction } from '../lane-run-decider.js';
 import type { LaneRunAttemptFact, LaneRunFacts } from '../lane-run-decider.js';
@@ -62,6 +63,32 @@ describe('CB41 CI-fix round in the decider', () => {
     const parked = { kind: 'park', reason: 'ci-failed-no-rounds', qualifier: null, parkedFrom: 'watching-ci' };
     expect(nextLaneRunAction(record(2), facts(), NOW)).toEqual(parked);
     expect(nextLaneRunAction(record(2), facts({ ciFixAvailable: false }), NOW)).toEqual(parked);
+  });
+
+  describe('while the checks beside a quality failure still run', () => {
+    const LIMIT_MS = CI_SUITE_WAIT_LIMIT_MINUTES * 60_000;
+    const watchedFor = (ms: number) => ({ ciFixPending: true, ciWatchedSinceIso: new Date(Date.parse(NOW) - ms).toISOString() });
+    const unfinished = {
+      kind: 'park', reason: 'ci-failed-no-rounds', qualifier: null, parkedFrom: 'watching-ci', detail: 'checks-did-not-finish',
+    };
+
+    it('waits until the limit and parks from it on, naming the checks', () => {
+      expect(nextLaneRunAction(record(2), facts(watchedFor(0)), NOW)).toEqual({ kind: 'wait', reason: 'ci-pending' });
+      expect(nextLaneRunAction(record(2), facts(watchedFor(LIMIT_MS - 1)), NOW)).toEqual({ kind: 'wait', reason: 'ci-pending' });
+      expect(nextLaneRunAction(record(2), facts(watchedFor(LIMIT_MS)), NOW)).toEqual(unfinished);
+      expect(nextLaneRunAction(record(2), facts(watchedFor(LIMIT_MS + 1)), NOW)).toEqual(unfinished);
+    });
+
+    it('a start that is not known ends the wait instead of extending it for ever', () => {
+      for (const ciWatchedSinceIso of [undefined, null, 'not a time']) {
+        expect(nextLaneRunAction(record(2), facts({ ciFixPending: true, ciWatchedSinceIso }), NOW)).toEqual(unfinished);
+      }
+    });
+
+    it('with a review round left takes that round at once, and with no such checks left the CI-fix round', () => {
+      expect(nextLaneRunAction(record(1), facts({ attempt: attemptFact({ round: 1 }), ...watchedFor(0) }), NOW)).toMatchObject({ kind: 'act', step: 'ci', round: 1 });
+      expect(nextLaneRunAction(record(2), facts({ ...watchedFor(LIMIT_MS), ciFixPending: false, ciFixAvailable: true }), NOW)).toMatchObject({ kind: 'act', step: 'ci', round: 2 });
+    });
   });
 
   it('a round left keeps today\'s ordinary fix round, flag or not', () => {

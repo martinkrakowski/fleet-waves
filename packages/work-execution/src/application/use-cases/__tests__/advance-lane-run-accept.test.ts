@@ -1260,6 +1260,29 @@ describe('AdvanceLaneRunUseCase read-only facts (K6-5)', () => {
   });
 });
 
+describe('AdvanceLaneRunUseCase accept act: a refusal names its blocker', () => {
+  it('journals the blocker code, and the park cause shows it', async () => {
+    const harness = await acceptingHarness();
+    harness.setReceiptsAnswer({
+      outcome: 'rejected', reason: BLOCKER_TEXT, blockerDetails: [{ kind: 'other', text: BLOCKER_TEXT }], blockerCode: 'check-failed',
+    });
+    expect(await advance(harness)).toMatchObject({ reasonCode: 'acceptance-rejected', detail: 'check-failed' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'acceptance-rejected' });
+    const causes = parkCausesOf(await harness.runJournal.listForRun(RUN_ID), RUN_ID, 0, types.isProxy).causes;
+    expect(causes[0]).toMatchObject({ step: 'accept', detail: 'check-failed' });
+  });
+
+  it('journals no detail for a code outside the fixed list', async () => {
+    const harness = await acceptingHarness();
+    harness.setReceiptsAnswer({
+      outcome: 'rejected', reason: BLOCKER_TEXT, blockerDetails: [{ kind: 'other', text: BLOCKER_TEXT }], blockerCode: BLOCKER_TEXT,
+    });
+    const result = await advance(harness);
+    expect(result).toMatchObject({ reasonCode: 'acceptance-rejected' });
+    expect(result).not.toHaveProperty('detail');
+  });
+});
+
 describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', () => {
   type GateAnswer = Awaited<ReturnType<NonNullable<AdvanceLaneRunDependencies['evaluateAttemptGate']>['evaluateAttemptGate']>>;
 
