@@ -3,7 +3,7 @@
 // conductor's per-job MAC is accepted: a forged or unsigned result is never a pass.
 
 import { createHmac, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -58,8 +58,11 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
   const fileThere = (path: string): Promise<true> => until(path, () => (existsSync(path) ? true : null));
   /** The wrapper's last act is to move its exit file into place, so the job is over once that is there. */
   const ended = (ref = REF): Promise<true> => fileThere(join(dirOf(ref), 'exit'));
-  /** Shell text that holds a job until the test calls `release()`, or removes the job's base directory. */
-  const untilReleased = (): string => `while [ ! -e "${base}/release" ] && [ -d "${base}" ]; do sleep 0.05; done`;
+  /**
+   * Shell text that holds a job until the test calls `release()`. It also ends by itself: once the cleanup has removed
+   * the base directory, after a failed assertion too, the command exits here and runs nothing that follows.
+   */
+  const untilReleased = (): string => `while [ ! -e "${base}/release" ]; do [ -d "${base}" ] || exit 1; sleep 0.05; done`;
   const release = (): void => writeFileSync(join(base, 'release'), '');
   /** Whether a process can still act: one that has ended but is not yet collected by its parent cannot. */
   const canAct = (pid: number): boolean => {
@@ -93,7 +96,10 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
     const counter = join(base, 'starts');
     const argv = ['sh', '-c', `echo x >> "${counter}"; ${untilReleased()}; echo out; echo err >&2; exit 3`];
     // The job cannot end before `release()`, so an answer here is one that did not wait for it.
+    const startedAt = Date.now();
     expect((await jobs.poll(request(argv))).state).toBe('running');
+    // Not tight on purpose: a busy host takes seconds to run a shell, a start that waits for the held job never answers.
+    expect(Date.now() - startedAt).toBeLessThan(20_000);
     // A second start is refused (the directory exists), never a second run.
     const again = await jobs.poll(request(argv));
     expect(again.state).toBe('done');
@@ -113,6 +119,7 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
   it('keeps job state outside any worktree, in a 0700 directory', async () => {
     await jobs.poll(request(['true']));
     expect(readdirSync(root)).toEqual([REF]);
+    for (const dir of [root, dirOf()]) expect(statSync(dir).mode & 0o777, dir).toBe(0o700);
     await ended();
   });
 
