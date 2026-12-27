@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { types } from 'node:util';
+import { inspect, types } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -68,6 +68,52 @@ function observation(overrides: Partial<ForgeObservationRecord> = {}): ForgeObse
   return created.value;
 }
 
+/** An observation close to the entity's own limits, about 480 KB once stored. */
+function bigRecord(repository: string): ForgeObservationRecord {
+  return record({
+    repository,
+    pullRequests: Array.from({ length: 500 }, (_, index) => ({
+      number: index + 1,
+      state: 'open' as const,
+      headSha: HEAD_A,
+      headRef: 'r'.repeat(256),
+      baseRef: 'r'.repeat(256),
+      title: 't'.repeat(200),
+      mergedAtIso: null,
+      closedAtIso: null,
+      ciState: 'passed' as const,
+    })),
+  });
+}
+
+/** The most big records whose stored bytes still fit, and the first one that no longer does. */
+function fillToTheCap(): { rows: ForgeObservationRecord[]; stored: string; overflow: ForgeObservationRecord } {
+  const rows: ForgeObservationRecord[] = [];
+  let stored = '';
+  for (let index = 0; ; index += 1) {
+    const candidate = bigRecord(`acme/big-${index}`);
+    const text = `${JSON.stringify([...rows, candidate], null, 2)}\n`;
+    if (Buffer.byteLength(text, 'utf8') > STORE_FILE_MAX_BYTES) {
+      return { rows, stored, overflow: candidate };
+    }
+    rows.push(candidate);
+    stored = text;
+  }
+}
+
+function errno(code: string, failedPath: string): Error {
+  return Object.assign(new Error(`${code}: operation failed, '${failedPath}'`), { code, path: failedPath });
+}
+
+async function rejectionOf(operation: Promise<unknown>): Promise<unknown> {
+  try {
+    await operation;
+  } catch (error: unknown) {
+    return error;
+  }
+  throw new Error('the operation did not reject');
+}
+
 function asRequest(value: unknown): ForgeObservationSaveRequest {
   return value as ForgeObservationSaveRequest;
 }
@@ -81,17 +127,14 @@ async function storeErrorOf(
   reason: ForgeObservationStoreErrorReason,
   storePath: string,
 ): Promise<ForgeObservationStoreError> {
-  let caught: unknown;
-  try {
-    await operation;
-  } catch (error: unknown) {
-    caught = error;
-  }
+  const caught = await rejectionOf(operation);
   expect(caught).toBeInstanceOf(ForgeObservationStoreError);
   const error = caught as ForgeObservationStoreError;
   expect(error.reason).toBe(reason);
   expect(error.message).not.toContain(storePath);
   expect(error.message).not.toContain('forge-observations.json');
+  // Nothing printed with the error (its stack, properties or cause) names the state directory.
+  expect(inspect(error)).not.toContain(path.dirname(storePath));
   return error;
 }
 
@@ -128,16 +171,35 @@ describe('ForgeObservationRepositoryAdapter', () => {
     return JSON.parse(await readBytes()) as Array<Record<string, unknown>>;
   }
 
-  /** A corrupt store is the port's typed error and never moves the file when read-only. */
-  async function expectCorruptDiskRefusal(bytes: string | Buffer): Promise<void> {
+  /**
+   * A corrupt store is the port's typed error for reads and saves. The writable
+   * store leaves the file in place and keeps one exact copy (none of a file too
+   * large to read); the read-only store leaves the file and writes nothing.
+   */
+  async function expectCorruptDiskRefusal(bytes: string | Buffer, copies = 1): Promise<void> {
+    const hash = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
     const writableDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-observation-corrupt-'));
     const readOnlyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-observation-readonly-'));
     try {
       const writableTarget = path.join(writableDir, 'forge-observations.json');
       await fs.writeFile(writableTarget, bytes);
-      const writable = new ForgeObservationRepositoryAdapter({ stateDir: writableDir });
+      const port = new RecordingChangeSignalPort();
+      const writable = new ForgeObservationRepositoryAdapter({ stateDir: writableDir, changeSignal: port });
+      const save = writable.saveObservation({ observation: observation({ readAtIso: READ_AT_2 }) });
+      await storeErrorOf(save, 'unreadable', writableTarget);
       await storeErrorOf(writable.listObservations(), 'unreadable', writableTarget);
       await storeErrorOf(writable.findObservation('fleet-v2', 'acme/app'), 'unreadable', writableTarget);
+      expect(port.signals).toEqual([]);
+      expect(hash(await fs.readFile(writableTarget))).toBe(hash(bytes));
+      const quarantineDir = path.join(writableDir, 'quarantine');
+      const kept = copies === 0 ? [] : await fs.readdir(quarantineDir);
+      expect(kept).toHaveLength(copies);
+      for (const name of kept) {
+        expect(hash(await fs.readFile(path.join(quarantineDir, name)))).toBe(hash(bytes));
+      }
+      expect((await fs.readdir(writableDir)).sort()).toEqual(
+        copies === 0 ? ['forge-observations.json'] : ['forge-observations.json', 'quarantine'],
+      );
 
       const readOnlyTarget = path.join(readOnlyDir, 'forge-observations.json');
       await fs.writeFile(readOnlyTarget, bytes);
@@ -148,7 +210,6 @@ describe('ForgeObservationRepositoryAdapter', () => {
         outcome: 'refused',
         code: 'read-only',
       });
-      const hash = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex');
       expect(hash(await fs.readFile(readOnlyTarget))).toBe(hash(bytes));
       expect(await fs.readdir(readOnlyDir)).toEqual(['forge-observations.json']);
     } finally {
@@ -313,9 +374,11 @@ describe('ForgeObservationRepositoryAdapter', () => {
     await expectCorruptDiskRefusal('{ not json');
     await expectCorruptDiskRefusal(JSON.stringify({ not: 'an array' }));
     await expectCorruptDiskRefusal(JSON.stringify([first, first]));
+    // The key ignores letter case, so these two are one key as well.
+    await expectCorruptDiskRefusal(JSON.stringify([first, record({ repository: 'ACME/App' })]));
     // Oversized bytes are refused as well: the store cannot be read at all.
     const oversized = Buffer.alloc(STORE_FILE_MAX_BYTES + 1, 0x20);
-    await expectCorruptDiskRefusal(oversized);
+    await expectCorruptDiskRefusal(oversized, 0);
   });
 
   it('refuses a stored file over STORE_FILE_MAX_BYTES before parsing it', async () => {
@@ -355,6 +418,7 @@ describe('ForgeObservationRepositoryAdapter', () => {
   });
 
   it('refuses a save on a read-only store without touching the disk', async () => {
+    const calls = [vi.spyOn(fs, 'mkdir'), vi.spyOn(fs, 'open'), vi.spyOn(fs, 'lstat')];
     const port = new RecordingChangeSignalPort();
     const store = new ForgeObservationRepositoryAdapter({ stateDir: tempDir, readOnly: true, changeSignal: port });
     expect(await store.saveObservation({ observation: observation() })).toEqual({
@@ -365,8 +429,22 @@ describe('ForgeObservationRepositoryAdapter', () => {
       outcome: 'refused',
       code: 'read-only',
     });
+    for (const call of calls) {
+      expect(call).not.toHaveBeenCalled();
+    }
     expect(port.signals).toEqual([]);
     expect(await fs.readdir(tempDir)).toEqual([]);
+  });
+
+  it('refuses a save on a read-only in-memory store', async () => {
+    const port = new RecordingChangeSignalPort();
+    const store = new ForgeObservationRepositoryAdapter({ readOnly: true, changeSignal: port });
+    expect(await store.saveObservation({ observation: observation() })).toEqual({
+      outcome: 'refused',
+      code: 'read-only',
+    });
+    expect(await store.listObservations()).toEqual([]);
+    expect(port.signals).toEqual([]);
   });
 
   it('answers conflict for a stale or older observation and writes nothing', async () => {
@@ -469,68 +547,53 @@ describe('ForgeObservationRepositoryAdapter', () => {
   });
 
   it('keeps the save when the change signal throws', async () => {
-    const store = new ForgeObservationRepositoryAdapter({
-      stateDir: tempDir,
-      changeSignal: {
-        emit() {
-          throw new Error('observer down');
-        },
+    const changeSignal: ChangeSignalPort = {
+      emit() {
+        throw new Error('observer down');
       },
-    });
-    const first = observation();
-    expect(await store.saveObservation({ observation: first })).toEqual({
-      outcome: 'saved',
-      observation: first.toRecord(),
-    });
-    expect(store.signalEmitFailures).toBe(1);
-    expect(await store.listObservations()).toEqual([first.toRecord()]);
+    };
+    for (const options of [{ stateDir: tempDir, changeSignal }, { changeSignal }]) {
+      const store = new ForgeObservationRepositoryAdapter(options);
+      const first = observation();
+      expect(await store.saveObservation({ observation: first })).toEqual({
+        outcome: 'saved',
+        observation: first.toRecord(),
+      });
+      expect(store.signalEmitFailures).toBe(1);
+      expect(await store.listObservations()).toEqual([first.toRecord()]);
+    }
   });
 
   it('refuses a save that would push the store over STORE_FILE_MAX_BYTES and keeps it readable', async () => {
-    const bigRecord = (repository: string): ForgeObservationRecord =>
-      record({
-        repository,
-        pullRequests: Array.from({ length: 500 }, (_, index) => ({
-          number: index + 1,
-          state: 'open' as const,
-          headSha: HEAD_A,
-          headRef: 'r'.repeat(256),
-          baseRef: 'r'.repeat(256),
-          title: 't'.repeat(200),
-          mergedAtIso: null,
-          closedAtIso: null,
-          ciState: 'passed' as const,
-        })),
-      });
-    const rows: ForgeObservationRecord[] = [];
-    let overflow: ForgeObservationRecord | null = null;
-    for (let index = 0; overflow === null; index += 1) {
-      const candidate = bigRecord(`acme/big-${index}`);
-      const bytes = Buffer.byteLength(`${JSON.stringify([...rows, candidate], null, 2)}\n`, 'utf8');
-      if (rows.length > 0 && bytes > STORE_FILE_MAX_BYTES) {
-        overflow = candidate;
-        break;
-      }
-      rows.push(candidate);
-    }
-    const stored = `${JSON.stringify(rows, null, 2)}\n`;
-    expect(Buffer.byteLength(stored, 'utf8')).toBeLessThanOrEqual(STORE_FILE_MAX_BYTES);
+    const { rows, stored, overflow } = fillToTheCap();
     await fs.writeFile(target, stored, 'utf8');
-    const loaded = ForgeObservation.create(overflow, types.isProxy);
-    if (!loaded.success) {
-      throw loaded.error;
-    }
     const port = new RecordingChangeSignalPort();
     const store = new ForgeObservationRepositoryAdapter({ stateDir: tempDir, changeSignal: port });
 
-    expect(await store.saveObservation({ observation: loaded.value })).toEqual({
+    expect(await store.saveObservation({ observation: observation(overflow) })).toEqual({
       outcome: 'refused',
       code: 'invalid',
     });
     expect(port.signals).toEqual([]);
     expect(await readBytes()).toBe(stored);
-    const listed = await store.listObservations();
-    expect(listed).toHaveLength(rows.length);
+    expect(await store.listObservations()).toHaveLength(rows.length);
+    expect(await store.findObservation(overflow.projectId, overflow.repository)).toBeNull();
+  });
+
+  it('refuses the same oversized save in memory and keeps what it held', async () => {
+    const { rows, overflow } = fillToTheCap();
+    const port = new RecordingChangeSignalPort();
+    const store = new ForgeObservationRepositoryAdapter({ changeSignal: port });
+    for (const row of rows) {
+      expect((await store.saveObservation({ observation: observation(row) })).outcome).toBe('saved');
+    }
+
+    expect(await store.saveObservation({ observation: observation(overflow) })).toEqual({
+      outcome: 'refused',
+      code: 'invalid',
+    });
+    expect(port.signals).toHaveLength(rows.length);
+    expect(await store.listObservations()).toHaveLength(rows.length);
     expect(await store.findObservation(overflow.projectId, overflow.repository)).toBeNull();
   });
 
@@ -543,15 +606,96 @@ describe('ForgeObservationRepositoryAdapter', () => {
     });
     await fs.writeFile(lockPath, 'other-holder-token');
 
-    await expect(store.saveObservation({ observation: observation() })).rejects.toBeInstanceOf(
-      FileLockTimeoutError,
-    );
+    const error = await rejectionOf(store.saveObservation({ observation: observation() }));
+    expect(error).toBeInstanceOf(FileLockTimeoutError);
+    // The lock is named by its bare file name: no part of the error shows the state directory.
+    expect((error as FileLockTimeoutError).lockPath).toBe('forge-observations.json.lock');
+    expect(inspect(error)).not.toContain(tempDir);
     expect(port.signals).toEqual([]);
     await expect(fs.stat(target)).rejects.toThrow();
 
     await fs.unlink(lockPath);
     expect((await store.saveObservation({ observation: observation() })).outcome).toBe('saved');
     expect(port.signals).toHaveLength(1);
+  });
+
+  it('reports a state directory that cannot be created as the typed store error', async () => {
+    const file = path.join(tempDir, 'plain-file');
+    await fs.writeFile(file, '');
+    const stateDir = path.join(file, 'state');
+    const port = new RecordingChangeSignalPort();
+    const store = new ForgeObservationRepositoryAdapter({ stateDir, changeSignal: port });
+    await storeErrorOf(
+      store.saveObservation({ observation: observation() }),
+      'unreadable',
+      path.join(stateDir, 'forge-observations.json'),
+    );
+    expect(port.signals).toEqual([]);
+  });
+
+  it('reports a failed write or rename as the typed store error and keeps the file without a signal', async () => {
+    const port = new RecordingChangeSignalPort();
+    const store = new ForgeObservationRepositoryAdapter({ stateDir: tempDir, changeSignal: port });
+    await store.saveObservation({ observation: observation() });
+    const before = await readBytes();
+    const newer = { observation: observation({ readAtIso: READ_AT_2 }) };
+
+    const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(errno('EIO', target));
+    await storeErrorOf(store.saveObservation(newer), 'unreadable', target);
+    expect(rename).toHaveBeenCalledTimes(1);
+
+    const realOpen = fs.open.bind(fs);
+    const open = vi.spyOn(fs, 'open').mockImplementation(async (file, ...rest) => {
+      if (String(file).endsWith('.tmp')) {
+        throw errno('ENOSPC', String(file));
+      }
+      return realOpen(file, ...rest);
+    });
+    await storeErrorOf(store.saveObservation(newer), 'unreadable', target);
+    open.mockRestore();
+    expect(rename).toHaveBeenCalledTimes(1);
+
+    expect(await readBytes()).toBe(before);
+    // Neither a temporary file nor the lock is left behind.
+    expect(await fs.readdir(tempDir)).toEqual(['forge-observations.json']);
+    expect(port.signals).toHaveLength(1);
+    // Once the disk works again the same save goes through.
+    expect((await store.saveObservation(newer)).outcome).toBe('saved');
+    expect(port.signals).toHaveLength(2);
+  });
+
+  it('keeps every observation of concurrent savers and lets one of them create a key', async () => {
+    const port = new RecordingChangeSignalPort();
+    const savers = Array.from(
+      { length: 6 },
+      () => new ForgeObservationRepositoryAdapter({ stateDir: tempDir, changeSignal: port }),
+    );
+    const distinct = await Promise.all(
+      savers.map((store, index) =>
+        store.saveObservation({ observation: observation({ repository: `acme/app-${index}` }) }),
+      ),
+    );
+    expect(distinct.map((result) => result.outcome)).toEqual(savers.map(() => 'saved'));
+    expect(await savers[0]!.listObservations()).toHaveLength(savers.length);
+
+    const contended = await Promise.all(
+      savers.map((store, index) =>
+        store.saveObservation({
+          observation: observation({ pullRequests: [{ ...record().pullRequests[0]!, number: index + 1 }] }),
+          expectedReadAtIso: null,
+        }),
+      ),
+    );
+    const winners = contended.filter((result) => result.outcome === 'saved');
+    expect(winners).toHaveLength(1);
+    expect(contended.filter((result) => result.outcome === 'conflict')).toEqual(
+      savers.slice(1).map(() => ({ outcome: 'conflict', currentReadAtIso: READ_AT_1 })),
+    );
+    expect(winners[0]).toEqual({
+      outcome: 'saved',
+      observation: await savers[0]!.findObservation('fleet-v2', 'acme/app'),
+    });
+    expect(port.signals).toHaveLength(savers.length + 1);
   });
 
   describe('boundary decoding of the stored file', () => {
@@ -587,10 +731,28 @@ describe('ForgeObservationRepositoryAdapter', () => {
       await expectCorruptDiskRefusal(JSON.stringify([{ ...record(), extra: 'unexpected' }]));
     });
 
+    /** `value` as JSON text with one more own key, which an object literal cannot express for `__proto__`. */
+    function withOwnKey(value: object, key: string): string {
+      const text = `${JSON.stringify(value).slice(0, -1)},"${key}":{}}`;
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      // Valid JSON whose only fault is the added own key.
+      expect(Object.keys(parsed)).toEqual([...Object.keys(value), key]);
+      return text;
+    }
+
     it('refuses a stored record with a reserved key', async () => {
-      const json = JSON.stringify(record());
       for (const key of ['__proto__', 'constructor', 'prototype']) {
-        await expectCorruptDiskRefusal(`[${json.slice(0, -1)},"${key}":{}]`);
+        await expectCorruptDiskRefusal(`[${withOwnKey(record(), key)}]`);
+      }
+    });
+
+    it('refuses a stored pull request with an unknown or a reserved key', async () => {
+      const entry = record().pullRequests[0]!;
+      for (const key of ['extra', '__proto__', 'constructor', 'prototype']) {
+        const plain = JSON.stringify([record()]);
+        const bytes = plain.replace(JSON.stringify(entry), () => withOwnKey(entry, key));
+        expect(bytes).not.toBe(plain);
+        await expectCorruptDiskRefusal(bytes);
       }
     });
 
@@ -604,17 +766,51 @@ describe('ForgeObservationRepositoryAdapter', () => {
 
     it('refuses an invalid save request without writing or signalling', async () => {
       const port = new RecordingChangeSignalPort();
-      const store = new ForgeObservationRepositoryAdapter({ stateDir: tempDir, changeSignal: port });
-      for (const input of [
-        { observation: record() },
-        { observation: observation(), expectedReadAtIso: 7 },
-        { observation: observation(), expectedReadAtIso: 'not-an-iso' },
-      ]) {
-        expect(await store.saveObservation(asRequest(input))).toEqual({ outcome: 'refused', code: 'invalid' });
+      const stores = [
+        new ForgeObservationRepositoryAdapter({ stateDir: tempDir, changeSignal: port }),
+        new ForgeObservationRepositoryAdapter({ changeSignal: port }),
+      ];
+      for (const store of stores) {
+        for (const input of [
+          null,
+          undefined,
+          {},
+          { observation: null },
+          { observation: record() },
+          { observation: observation(), expectedReadAtIso: 7 },
+          { observation: observation(), expectedReadAtIso: 'not-an-iso' },
+          // The same instants as valid times, but not in the canonical form.
+          { observation: observation(), expectedReadAtIso: '2026-12-01T10:00:00Z' },
+          { observation: observation(), expectedReadAtIso: '2026-12-01T11:00:00.000+01:00' },
+        ]) {
+          expect(await store.saveObservation(asRequest(input))).toEqual({ outcome: 'refused', code: 'invalid' });
+        }
+        expect(await store.listObservations()).toEqual([]);
       }
       expect(port.signals).toEqual([]);
-      await expect(fs.stat(target)).rejects.toThrow();
-      await expect(fs.stat(lockPath)).rejects.toThrow();
+      expect(await fs.readdir(tempDir)).toEqual([]);
+    });
+
+    it('reads each request field once, so a value that changes later is never used', async () => {
+      for (const options of [{ stateDir: tempDir }, {}]) {
+        const store = new ForgeObservationRepositoryAdapter(options);
+        await store.saveObservation({ observation: observation() });
+        const reads = { observation: 0, expected: 0 };
+        const newer = observation({ readAtIso: READ_AT_2 });
+        const request = {
+          get observation(): ForgeObservation {
+            reads.observation += 1;
+            return newer;
+          },
+          // Stale when first read; a second read would match the stored time.
+          get expectedReadAtIso(): string {
+            reads.expected += 1;
+            return reads.expected === 1 ? READ_AT_3 : READ_AT_1;
+          },
+        };
+        expect(await store.saveObservation(request)).toEqual({ outcome: 'conflict', currentReadAtIso: READ_AT_1 });
+        expect(reads).toEqual({ observation: 1, expected: 1 });
+      }
     });
   });
 });

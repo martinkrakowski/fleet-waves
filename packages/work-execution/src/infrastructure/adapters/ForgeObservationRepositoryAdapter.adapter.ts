@@ -11,9 +11,14 @@
  *
  * Every record the port hands out is deep-frozen, so a caller that mutates
  * what it received cannot change the stored state behind the compare-and-set
- * and the change signals. A store that cannot be read rejects with the port's
- * `ForgeObservationStoreError`, never with a shared file-store error, an
- * absent observation or an empty list.
+ * and the change signals. A store that cannot be read or written rejects with
+ * the port's `ForgeObservationStoreError`, never with a shared file-store
+ * error, an absent observation or an empty list. Only a lock held past the
+ * timeout keeps its own type, `FileLockTimeoutError`. Neither names a path.
+ *
+ * As in the neighbouring stores the signal is emitted after the lock is
+ * released and is not stored: a process that ends between the write and the
+ * signal leaves a saved observation that nobody was told about.
  */
 
 import { promises as fs } from 'node:fs';
@@ -36,6 +41,7 @@ import type { ChangeSignal, ChangeSignalPort } from '../../application/ports/out
 import { NoopChangeSignalAdapter } from './NoopChangeSignalAdapter.adapter.js';
 import {
   assertValidSchemaVersionPolicy,
+  FileLockTimeoutError,
   readOrQuarantineVersionedRecordList,
   readStoreRecordSchemaVersion,
   STORE_FILE_MAX_BYTES,
@@ -46,6 +52,7 @@ import {
 } from './file-store.js';
 
 const FORGE_OBSERVATION_STORE_FILE = 'forge-observations.json';
+const FORGE_OBSERVATION_LOCK_FILE = `${FORGE_OBSERVATION_STORE_FILE}.lock`;
 const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
 
 /** The schema-version policy of `forge-observations.json`. */
@@ -71,15 +78,35 @@ function frozenForgeObservationRecord(record: ForgeObservationRecord): ForgeObse
 }
 
 /**
- * The port's typed failure: a store that cannot be read rejects with
- * `ForgeObservationStoreError`, never with a shared file-store error, an
- * absent observation or an empty list.
+ * The failure a caller of the port sees: `ForgeObservationStoreError` with a
+ * fixed reason. A lock timeout stays a `FileLockTimeoutError`, rebuilt with the
+ * bare lock file name. The original error is dropped, not attached as a cause,
+ * because its message may carry an absolute path.
  */
-function forgeObservationStoreError(error: unknown): ForgeObservationStoreError {
-  if (error instanceof StateFileUnknownVersionError) {
-    return new ForgeObservationStoreError('unknown-version');
+function forgeObservationStoreError(error: unknown): ForgeObservationStoreError | FileLockTimeoutError {
+  if (error instanceof ForgeObservationStoreError) {
+    return error;
   }
-  return new ForgeObservationStoreError('unreadable');
+  if (error instanceof FileLockTimeoutError) {
+    return new FileLockTimeoutError(FORGE_OBSERVATION_LOCK_FILE, error.holderPid, error.ageMs, error.reason);
+  }
+  return new ForgeObservationStoreError(
+    error instanceof StateFileUnknownVersionError ? 'unknown-version' : 'unreadable',
+  );
+}
+
+/**
+ * The exact bytes that store `records`, or null when they exceed
+ * `STORE_FILE_MAX_BYTES`: the reader refuses such a file, so it is never
+ * written. The in-memory store applies the same bound.
+ */
+function forgeObservationStoreBytes(records: Iterable<ForgeObservationRecord>): Buffer | null {
+  const payload = Array.from(records, (stored) => ({
+    ...stored,
+    schemaVersion: FORGE_OBSERVATION_STORE_VERSION_POLICY.writerVersion,
+  }));
+  const bytes = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  return bytes.length > STORE_FILE_MAX_BYTES ? null : bytes;
 }
 
 /**
@@ -182,19 +209,27 @@ function decide(
   return { kind: 'saved', record: incoming, write: true };
 }
 
-function readSaveRequest(request: ForgeObservationSaveRequest): ForgeObservationRecord | null {
+interface CheckedSaveRequest {
+  readonly incoming: ForgeObservationRecord;
+  readonly expectedReadAtIso: string | null | undefined;
+}
+
+/** Reads each request field once; callers use this copy and never the request again. Never throws. */
+function readSaveRequest(request: ForgeObservationSaveRequest): CheckedSaveRequest | null {
   try {
-    if (!(request.observation instanceof ForgeObservation)) {
+    const { observation, expectedReadAtIso } = request;
+    if (!(observation instanceof ForgeObservation)) {
       return null;
     }
-    const expected = request.expectedReadAtIso;
-    if (expected !== undefined && expected !== null) {
-      if (typeof expected !== 'string' || new Date(expected).toISOString() !== expected) {
+    if (expectedReadAtIso !== undefined && expectedReadAtIso !== null) {
+      if (typeof expectedReadAtIso !== 'string' || new Date(expectedReadAtIso).toISOString() !== expectedReadAtIso) {
         return null;
       }
     }
-    const loaded = ForgeObservation.fromStored(request.observation.toRecord(), types.isProxy);
-    return loaded.success ? frozenForgeObservationRecord(loaded.value.toRecord()) : null;
+    const loaded = ForgeObservation.fromStored(observation.toRecord(), types.isProxy);
+    return loaded.success
+      ? { incoming: frozenForgeObservationRecord(loaded.value.toRecord()), expectedReadAtIso }
+      : null;
   } catch {
     return null;
   }
@@ -246,16 +281,17 @@ export class ForgeObservationRepositoryAdapter implements ForgeObservationReposi
     if (this.options?.readOnly === true) {
       return READ_ONLY;
     }
-    const incoming = readSaveRequest(request);
-    if (incoming === null) {
+    const checked = readSaveRequest(request);
+    if (checked === null) {
       return INVALID;
     }
+    const { incoming, expectedReadAtIso } = checked;
     const key = forgeObservationKey(incoming.projectId, incoming.repository);
     const stateDir = this.options?.stateDir;
     if (stateDir === undefined) {
-      return this.saveInMemory(key, incoming, request.expectedReadAtIso);
+      return this.saveInMemory(key, incoming, expectedReadAtIso);
     }
-    return this.saveFile(key, stateDir, incoming, request.expectedReadAtIso);
+    return this.saveFile(key, stateDir, incoming, expectedReadAtIso);
   }
 
   private saveInMemory(
@@ -268,7 +304,11 @@ export class ForgeObservationRepositoryAdapter implements ForgeObservationReposi
       return { outcome: 'conflict', currentReadAtIso: decision.currentReadAtIso };
     }
     if (decision.write) {
-      this.inMemoryRecords.set(key, frozenForgeObservationRecord(decision.record));
+      const next = new Map(this.inMemoryRecords).set(key, decision.record);
+      if (forgeObservationStoreBytes(next.values()) === null) {
+        return INVALID;
+      }
+      this.inMemoryRecords.set(key, decision.record);
       this.emit({ kind: 'forge-observation', id: key, stateFile: null, before: null, written: null });
     }
     return { outcome: 'saved', observation: decision.record };
@@ -281,7 +321,7 @@ export class ForgeObservationRepositoryAdapter implements ForgeObservationReposi
     expectedReadAtIso: string | null | undefined,
   ): Promise<ForgeObservationSaveOutcome> {
     const target = path.join(stateDir, FORGE_OBSERVATION_STORE_FILE);
-    const lockPath = path.join(stateDir, `${FORGE_OBSERVATION_STORE_FILE}.lock`);
+    const lockPath = path.join(stateDir, FORGE_OBSERVATION_LOCK_FILE);
     let before: ChangeSignal['before'] = null;
     let written: ChangeSignal['written'] = null;
     let didWrite = false;
@@ -299,15 +339,8 @@ export class ForgeObservationRepositoryAdapter implements ForgeObservationReposi
           return { outcome: 'saved', observation: decision.record };
         }
         records.set(key, decision.record);
-        const payload = [...records.values()].map((stored) => ({
-          ...stored,
-          schemaVersion: FORGE_OBSERVATION_STORE_VERSION_POLICY.writerVersion,
-        }));
-        // `writeJsonAtomically` writes indented JSON plus a trailing newline; the
-        // reader refuses any file above `STORE_FILE_MAX_BYTES`, so measure those
-        // exact bytes and refuse before writing a store later reads would reject.
-        const bytes = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-        if (bytes.length > STORE_FILE_MAX_BYTES) {
+        const bytes = forgeObservationStoreBytes(records.values());
+        if (bytes === null) {
           return INVALID;
         }
         await writeBytesAtomically(target, bytes);
@@ -316,7 +349,10 @@ export class ForgeObservationRepositoryAdapter implements ForgeObservationReposi
         return { outcome: 'saved', observation: decision.record };
       },
       { timeoutMs: this.lockTimeoutMs },
-    );
+    ).catch((error: unknown): never => {
+      // Lock, write and rename failures carry absolute paths in their messages.
+      throw forgeObservationStoreError(error);
+    });
 
     if (didWrite) {
       this.emit({ kind: 'forge-observation', id: key, stateFile: path.resolve(target), before, written });
