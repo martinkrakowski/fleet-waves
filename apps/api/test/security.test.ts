@@ -54,6 +54,8 @@ describe("API Security and Hardening", () => {
   let stopPostHandler: EventHandler;
   let assessmentPostHandler: EventHandler;
   let healthGetHandler: EventHandler;
+  let changesGetHandlerInvoked: boolean;
+  let tailGetHandlerInvoked: boolean;
 
   beforeAll(async () => {
     for (const [key, value] of Object.entries(h3)) {
@@ -86,6 +88,8 @@ describe("API Security and Hardening", () => {
   beforeEach(async () => {
     tempDir = mkdtempSync(join(tmpdir(), "fleet-api-test-"));
     stopHandlerInvoked = false;
+    changesGetHandlerInvoked = false;
+    tailGetHandlerInvoked = false;
     configureFleetApiRuntime(null);
     setActiveApiToken(null);
     configureWorkComposition(null);
@@ -93,6 +97,7 @@ describe("API Security and Hardening", () => {
     delete process.env.FLEET_STATE_DIR;
     delete process.env.FLEET_API_TOKEN_FILE;
     delete process.env.FLEET_API_ALLOWED_ORIGINS;
+    delete process.env.FLEET_API_LIVE_SCOPED_ONLY;
 
     const app = createApp();
     app.use(securityMiddleware);
@@ -115,6 +120,20 @@ describe("API Security and Hardening", () => {
     router.post("/v1/attempts/:id/reconcile", reconcilePostHandler);
     router.post("/v1/heads/:sha/assessment", assessmentPostHandler);
     router.get("/v1/attempts/:id", attemptGetHandler);
+    router.get(
+      "/v1/changes",
+      eventHandler(() => {
+        changesGetHandlerInvoked = true;
+        return { ok: true, route: "changes" };
+      }),
+    );
+    router.get(
+      "/v1/attempts/:id/tail",
+      eventHandler(() => {
+        tailGetHandlerInvoked = true;
+        return { ok: true, route: "tail" };
+      }),
+    );
     router.post(
       "/v1/attempts/:id/stop",
       eventHandler(async (event) => {
@@ -147,6 +166,7 @@ describe("API Security and Hardening", () => {
     delete process.env.FLEET_STATE_DIR;
     delete process.env.FLEET_API_TOKEN_FILE;
     delete process.env.FLEET_API_ALLOWED_ORIGINS;
+    delete process.env.FLEET_API_LIVE_SCOPED_ONLY;
   });
 
   describe("readApiTokenFromFile", () => {
@@ -653,6 +673,182 @@ describe("API Security and Hardening", () => {
 
       expect(res.statusCode).toBe(403);
       expect(stopHandlerInvoked).toBe(false);
+    });
+
+    describe("live scoped-only switch", () => {
+      const livePaths = ["/v1/changes", "/v1/attempts/att-missing/tail"];
+      const sharedHeaders = { authorization: `Bearer ${VALID_TOKEN}` };
+
+      it("refuses the shared bearer on live routes when the switch is on", async () => {
+        process.env.FLEET_API_LIVE_SCOPED_ONLY = "1";
+        setActiveApiToken(VALID_TOKEN);
+        configureFleetApiRuntime({ stateDir: tempDir });
+
+        for (const path of livePaths) {
+          const res = await fetch(`${baseUrl}${path}`, { headers: sharedHeaders });
+          expect(res.status).toBe(403);
+          expect(await res.json()).toEqual({ error: "Forbidden: scope required" });
+        }
+        expect(changesGetHandlerInvoked).toBe(false);
+        expect(tailGetHandlerInvoked).toBe(false);
+      });
+
+      it("refuses a token lacking the scope", async () => {
+        process.env.FLEET_API_LIVE_SCOPED_ONLY = "1";
+        setActiveApiToken(VALID_TOKEN);
+        configureFleetApiRuntime({ stateDir: tempDir });
+
+        configurePresentedTokenResolver(() => ({ tokenId: "test-session", scopes: ["read"] }));
+        const tailRes = await fetch(`${baseUrl}/v1/attempts/att-missing/tail`, {
+          headers: sharedHeaders,
+        });
+        expect(tailRes.status).toBe(403);
+        expect(await tailRes.json()).toEqual({ error: "Forbidden: scope required" });
+
+        configurePresentedTokenResolver(() => ({ tokenId: "test-session", scopes: ["orchestrate"] }));
+        const changesRes = await fetch(`${baseUrl}/v1/changes`, { headers: sharedHeaders });
+        expect(changesRes.status).toBe(403);
+        expect(await changesRes.json()).toEqual({ error: "Forbidden: scope required" });
+        expect(changesGetHandlerInvoked).toBe(false);
+        expect(tailGetHandlerInvoked).toBe(false);
+
+        configurePresentedTokenResolver(() => ({ tokenId: "test-session", scopes: ["tail"] }));
+        const tailOk = await fetch(`${baseUrl}/v1/attempts/att-missing/tail`, {
+          headers: sharedHeaders,
+        });
+        expect(tailOk.status).toBe(200);
+        expect(tailGetHandlerInvoked).toBe(true);
+
+        configurePresentedTokenResolver(() => ({ tokenId: "test-session", scopes: ["read"] }));
+        const changesOk = await fetch(`${baseUrl}/v1/changes`, { headers: sharedHeaders });
+        expect(changesOk.status).toBe(200);
+        expect(changesGetHandlerInvoked).toBe(true);
+      });
+
+      it("applies the rule to an encoded path and to HEAD", async () => {
+        process.env.FLEET_API_LIVE_SCOPED_ONLY = "1";
+        setActiveApiToken(VALID_TOKEN);
+        configureFleetApiRuntime({ stateDir: tempDir });
+
+        for (const path of [
+          "/%76%31/changes",
+          "/v1/ch%61nges",
+          "/v1/changes/",
+          "/v1/attempts/att-missing/tail/",
+          "/v1/attempts/__proto__/tail",
+          "/v1/attempts/constructor/tail",
+          "/v1/attempts/prototype/tail",
+        ]) {
+          const res = await fetch(`${baseUrl}${path}`, { headers: sharedHeaders });
+          expect(res.status).toBe(403);
+          expect(await res.json()).toEqual({ error: "Forbidden: scope required" });
+        }
+        for (const path of livePaths) {
+          const headRes = await fetch(`${baseUrl}${path}`, {
+            method: "HEAD",
+            headers: sharedHeaders,
+          });
+          expect(headRes.status).toBe(403);
+        }
+        expect(changesGetHandlerInvoked).toBe(false);
+        expect(tailGetHandlerInvoked).toBe(false);
+
+        // A scoped token still reaches an encoded live path; HEAD stays unmapped for other tokens.
+        configurePresentedTokenResolver(() => ({ tokenId: "test-session", scopes: ["read"] }));
+        const encodedOk = await fetch(`${baseUrl}/v1/ch%61nges`, { headers: sharedHeaders });
+        expect(encodedOk.status).toBe(200);
+        expect(changesGetHandlerInvoked).toBe(true);
+
+        const headOther = await fetch(`${baseUrl}/v1/changes`, {
+          method: "HEAD",
+          headers: sharedHeaders,
+        });
+        expect(headOther.status).toBe(403);
+        expect(headOther.headers.get("content-type")).toBe("application/json");
+      });
+
+      it("keeps the shared bearer on live routes when the switch is off", async () => {
+        setActiveApiToken(VALID_TOKEN);
+        configureFleetApiRuntime({ stateDir: tempDir });
+
+        for (const value of [undefined, "0", "true", "", " 1", "1 "]) {
+          if (value === undefined) {
+            delete process.env.FLEET_API_LIVE_SCOPED_ONLY;
+          } else {
+            process.env.FLEET_API_LIVE_SCOPED_ONLY = value;
+          }
+          changesGetHandlerInvoked = false;
+          tailGetHandlerInvoked = false;
+          for (const path of livePaths) {
+            const res = await fetch(`${baseUrl}${path}`, { headers: sharedHeaders });
+            expect(res.status).toBe(200);
+          }
+          expect(changesGetHandlerInvoked).toBe(true);
+          expect(tailGetHandlerInvoked).toBe(true);
+        }
+        process.env.FLEET_API_LIVE_SCOPED_ONLY = "1";
+        const onRes = await fetch(`${baseUrl}/v1/changes`, { headers: sharedHeaders });
+        expect(onRes.status).toBe(403);
+      });
+
+      it("keeps the shared bearer on other routes", async () => {
+        process.env.FLEET_API_LIVE_SCOPED_ONLY = "1";
+        setActiveApiToken(VALID_TOKEN);
+        configureFleetApiRuntime({ stateDir: tempDir });
+
+        const getRes = await fetch(`${baseUrl}/v1/test`, { headers: sharedHeaders });
+        expect(getRes.status).toBe(200);
+        expect((await getRes.json()).ok).toBe(true);
+
+        const postRes = await fetch(`${baseUrl}/v1/test`, {
+          method: "POST",
+          headers: { ...sharedHeaders, "content-type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        expect(postRes.status).toBe(200);
+
+        const otherGet = await fetch(`${baseUrl}/v1/attempts/att-missing`, {
+          headers: sharedHeaders,
+        });
+        expect(otherGet.status).toBe(200);
+        expect(changesGetHandlerInvoked).toBe(false);
+        expect(tailGetHandlerInvoked).toBe(false);
+
+        const liveRes = await fetch(`${baseUrl}/v1/changes`, { headers: sharedHeaders });
+        expect(liveRes.status).toBe(403);
+      });
+
+      it("keeps hostile input on the existing boundary decisions", async () => {
+        process.env.FLEET_API_LIVE_SCOPED_ONLY = "1";
+        setActiveApiToken(VALID_TOKEN);
+        configureFleetApiRuntime({ stateDir: tempDir });
+
+        // Overlong authorization text is refused by authentication before scope evaluation.
+        const longHeader = await fetch(`${baseUrl}/v1/changes`, {
+          headers: { authorization: `Bearer ${"x".repeat(8192)}` },
+        });
+        expect(longHeader.status).toBe(401);
+
+        // A repeated authorization header is judged as today, without object access.
+        const repeated = new Headers();
+        repeated.append("authorization", `Bearer ${VALID_TOKEN}`);
+        repeated.append("authorization", `Bearer ${VALID_TOKEN}`);
+        const repeatedRes = await fetch(`${baseUrl}/v1/changes`, { headers: repeated });
+        expect(repeatedRes.status).toBe(401);
+        expect(changesGetHandlerInvoked).toBe(false);
+
+        // An unmapped or unparsable path keeps the ordinary typed refusal for a scoped token.
+        configurePresentedTokenResolver(() => ({ tokenId: "test-session", scopes: ["read"] }));
+        const badEscape = await fetch(`${baseUrl}/v1/ch%ZZanges`, { headers: sharedHeaders });
+        expect(badEscape.status).toBe(403);
+        expect(await badEscape.json()).toEqual({ error: "Forbidden: unmapped route" });
+        expect(changesGetHandlerInvoked).toBe(false);
+
+        configurePresentedTokenResolver(null);
+        const sharedLive = await fetch(`${baseUrl}/v1/changes`, { headers: sharedHeaders });
+        expect(sharedLive.status).toBe(403);
+        expect(changesGetHandlerInvoked).toBe(false);
+      });
     });
   });
 
