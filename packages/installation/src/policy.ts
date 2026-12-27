@@ -1485,6 +1485,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     waitAttentionHours: DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
     gateSequence: false,
     detachedReviews: false,
+    reviewQueueCap: false,
     orchestratorTick: freshDefaultConductorOrchestratorTick(),
     reaper: freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
@@ -1591,6 +1592,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   if (Object.hasOwn(block, 'detachedReviews') && typeof detachedReviews !== 'boolean') {
     return freshDefaultConductorPolicy();
   }
+  const reviewQueueCap = readOwnDataProperty(block, 'reviewQueueCap');
+  if (Object.hasOwn(block, 'reviewQueueCap') && typeof reviewQueueCap !== 'boolean') {
+    return freshDefaultConductorPolicy();
+  }
   const orchestratorTick = readResolvedConductorOrchestratorTick(block);
   if (orchestratorTick === undefined) {
     return freshDefaultConductorPolicy();
@@ -1694,6 +1699,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     waitAttentionHours: waitAttentionHours ?? DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
     gateSequence: gateSequence === true,
     detachedReviews: detachedReviews === true,
+    reviewQueueCap: reviewQueueCap === true,
     orchestratorTick,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
