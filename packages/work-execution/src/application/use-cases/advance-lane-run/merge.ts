@@ -18,7 +18,6 @@ import type { LaneRunPrBodyFrozen, LaneRunCarriedMinor, RenderPrBodyResult } fro
 import { renderPrBody } from '../../../domain/lane-run-pr-body.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
-import { decideConductorReviewOutcome } from '../../../domain/lane-run-decider.js';
 import { decideStoredReviewOutcome } from '../../../domain/stored-review-outcome.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
@@ -1599,7 +1598,7 @@ function carriedMinorsOfReceipt(receipt: {
  * GB1/RV3: the minors the open-PR body carries from the passing review
  * receipts at the accepted head — the minor-only override receipts of
  * `brief-check` and `code-review`, plus the latest `pre-merge` receipt when
- * its severity outcome is `passed` at the head. Display only and bounded at
+ * it reads as `passed` at the head (`decideStoredReviewOutcome`). Display only and bounded at
  * `CARRIED_MINORS_MAX` items: a missing read, no intent, no override result,
  * no request id, an absent dep, a non-found or throwing receipt read
  * contributes no lines — the PR still opens.
@@ -1657,8 +1656,8 @@ async function carriedMinorsOf(
       carried.push(...carriedMinorsOfReceipt(found.receipt));
     }
   }
-  // The pre-merge receipt at the exact head: when its severity outcome is
-  // `passed`, its minors join the Challenge section too.
+  // The pre-merge receipt at the exact head: when it reads as `passed`, its
+  // own step's scope included, its minors join the Challenge section too.
   if (carried.length < CARRIED_MINORS_MAX) {
     try {
       const preMerge = await port.findLatestReceiptOfKind({
@@ -1669,7 +1668,7 @@ async function carriedMinorsOf(
       if (
         preMerge.outcome === 'found' &&
         preMerge.receipt.candidateHeadSha === headSha &&
-        decideConductorReviewOutcome(preMerge.receipt).outcome === 'passed'
+        decideStoredReviewOutcome(preMerge.receipt, { runId: record.runId, round: record.round, entries }) === 'passed'
       ) {
         carried.push(...carriedMinorsOfReceipt(preMerge.receipt));
       }
