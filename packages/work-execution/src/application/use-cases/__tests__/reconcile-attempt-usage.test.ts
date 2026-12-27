@@ -387,6 +387,35 @@ describe('reconcile attempt usage', () => {
     });
   });
 
+  it('records usage when the reservation release fails', async () => {
+    const repo = attemptRepo(attempt());
+    const journal = actionJournal();
+    journal.releaseCapacityReservation = async () => {
+      throw new Error('release failed');
+    };
+    const spendLedger = new SpendLedgerFake();
+
+    const result = await new ReconcileAttemptUseCase({
+      attemptRepo: repo,
+      journal,
+      runner: endingRunner(),
+      usage: measuringUsage(),
+      spendLedger,
+      isProxy: types.isProxy,
+    }).reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW_ISO });
+
+    expect(result.outcome).toBe('ended');
+    if (result.outcome !== 'ended') {
+      throw new Error('expected an ended attempt');
+    }
+    expect(result.attempt.usage).toEqual(meteredUsage());
+    expect(repo.attempts.get(ATTEMPT_ID)?.usage).toEqual(meteredUsage());
+    expect(spendLedger.rows).toHaveLength(1);
+    expect(journal.entries.at(-1)?.detail).toBe(
+      'Authoritative completion receipt matched',
+    );
+  });
+
   it('reconcile without usage ports behaves as before', async () => {
     const repo = attemptRepo(attempt());
     const journal = actionJournal();
