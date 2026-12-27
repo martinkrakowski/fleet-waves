@@ -7,6 +7,8 @@ import { describe, expect, it } from 'vitest';
 import { isValidElement } from 'react';
 import type { ReactElement } from 'react';
 
+import type { OwnerTodoList } from '@fleet/work-execution';
+
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import type { CliIo } from '../index.js';
 import { tuiCommand, type TuiRendered } from './command.js';
@@ -262,6 +264,8 @@ describe('tuiCommand interactive screens', () => {
     await flush();
     (h.latest() as unknown as Props).onAction('prev');
     await flush();
+    (h.latest() as unknown as Props).onAction('prev');
+    await flush();
     const key = async (k: { input: string; return?: boolean }) => {
       (h.latest() as unknown as Props).onRawInput?.(k);
       await flush();
@@ -321,16 +325,63 @@ interface OfflineShell {
   readonly calls: Array<{ url: string; method: string }>;
   readonly timers: Timer[];
   readonly held: Array<(reply: Release) => void>;
-  readonly route: { questions: Reply; permissions: Reply; runs: 'good' | 'fail'; write: 'good' | 'held' };
+  readonly route: {
+    questions: Reply;
+    permissions: Reply;
+    runs: 'good' | 'fail';
+    todo: 'good' | 'refused' | 'thrown' | 'rejected';
+    write: 'good' | 'held';
+  };
   readonly clock: { now: string };
-  readonly props: () => Props & { stale?: boolean; readAtIso: string };
+  readonly props: () => Props & { title: string; stale?: boolean; readAtIso: string };
   readonly screen: () => string;
   readonly draws: () => number;
+  readonly todoReads: () => number;
   readonly act: (action: string) => Promise<void>;
   readonly key: (input: string, pressed?: { return?: boolean }) => Promise<void>;
   readonly fire: (index: number) => Promise<void>;
   readonly finish: () => Promise<number>;
 }
+
+/** An invented to-do list: one gating entry with a plain subject. */
+const TODO_LIST: OwnerTodoList = {
+  schemaVersion: 1,
+  readAtIso: NOW,
+  sources: [
+    { source: 'owner-items', repository: null, readAtIso: NOW, status: 'read' },
+    { source: 'questions', repository: null, readAtIso: NOW, status: 'read' },
+  ],
+  complete: true,
+  counts: { total: 1, gating: 1, yours: 1, clearsItself: 0 },
+  parksWithoutItem: null,
+  entries: [
+    {
+      origin: 'owner-item',
+      id: 'item-1',
+      projectId: 'proj-1',
+      kind: 'decision',
+      subject: 'Review the pending change',
+      sinceIso: '2026-11-01T10:04:00.000Z',
+      ageDays: 2,
+      gating: true,
+      gatesLanes: [],
+      namesLanes: [],
+      questionIds: [],
+      closedBy: 'owner',
+      commands: [],
+    },
+  ],
+};
+
+const TODO_ROWS = [
+  'total 1 · gating 1 · yours 1 · clears on its own 0',
+  'Blocking lanes (1)',
+  '  [decision] Review the pending change · proj-1 · 2d · owner',
+  'Yours to do (0)',
+  '  (none)',
+  'Clears on its own (0)',
+  '  (none)',
+] as const;
 
 async function offlineShell(
   runsAtStart: 'good' | 'fail' = 'good',
@@ -339,7 +390,10 @@ async function offlineShell(
   const calls: OfflineShell['calls'] = [];
   const timers: Timer[] = [];
   const held: OfflineShell['held'] = [];
-  const route: OfflineShell['route'] = { questions: 'good', permissions: 'good', runs: runsAtStart, write: 'good' };
+  let todoReads = 0;
+  const route: OfflineShell['route'] = {
+    questions: 'good', permissions: 'good', runs: runsAtStart, todo: 'good', write: 'good',
+  };
   const clock = { now: NOW };
   let draws = 0;
   const good = fetchScript([]);
@@ -374,6 +428,24 @@ async function offlineShell(
   const listReal = base.conductor.listLaneRuns;
   const runtime: FleetCliRuntime = {
     ...base,
+    execution: {
+      ...base.execution,
+      readOwnerTodo: {
+        readOwnerTodo: async () => {
+          todoReads += 1;
+          if (route.todo === 'refused') {
+            return { outcome: 'refused', reason: 'invalid-request' };
+          }
+          if (route.todo === 'thrown') {
+            throw new Error('unreadable');
+          }
+          if (route.todo === 'rejected') {
+            return Promise.reject(new Error('unreadable'));
+          }
+          return { outcome: 'read', todo: TODO_LIST };
+        },
+      } as FleetCliRuntime['execution']['readOwnerTodo'],
+    },
     conductor: {
       ...base.conductor,
       listLaneRuns: {
@@ -415,7 +487,7 @@ async function offlineShell(
     },
   });
   await flush();
-  const props = () => h.latest() as unknown as Props & { stale?: boolean; readAtIso: string };
+  const props = () => h.latest() as unknown as Props & { title: string; stale?: boolean; readAtIso: string };
   return {
     calls,
     timers,
@@ -425,6 +497,7 @@ async function offlineShell(
     props,
     screen: () => (props().inputLines ?? props().rows).join('\n'),
     draws: () => draws,
+    todoReads: () => todoReads,
     act: async (action) => {
       props().onAction(action);
       await flush();
@@ -706,6 +779,7 @@ describe('tuiCommand offline display', () => {
     expect(shell.props().stale).toBe(true);
     expect(shell.props().onRawInput).toBeUndefined();
     await shell.act('prev');
+    await shell.act('prev');
     shell.route.permissions = 'fail';
     await shell.act('reload');
     expect(shell.props().rows[0]).toMatch(/^offline, last known just now: .+ \(actions disabled\)$/);
@@ -737,6 +811,99 @@ describe('tuiCommand offline display', () => {
     expect(shell.props().stale).toBeUndefined();
     expect(shell.props().onRawInput).toBeUndefined();
     expect(shell.timers.map((timer) => timer.cleared)).toEqual([true, false]);
+    await shell.finish();
+  });
+});
+
+describe('tuiCommand to-do screen', () => {
+  it('reaches To-do with p, reloads it in process, and wraps to Runs with n', async () => {
+    const shell = await offlineShell();
+    const runs = [...shell.props().rows];
+    expect(shell.props().title).toBe('Runs');
+    expect(shell.todoReads()).toBe(0);
+    await shell.act('prev');
+    expect(shell.props().title).toBe('To-do');
+    expect(shell.props().rows).toEqual(TODO_ROWS);
+    expect(shell.props().inputLines).toBeUndefined();
+    expect(shell.props().onRawInput).toBeUndefined();
+    expect(shell.todoReads()).toBe(1);
+    expect(shell.calls).toEqual([]);
+    await shell.act('reload');
+    expect(shell.props().rows).toEqual(TODO_ROWS);
+    expect(shell.todoReads()).toBe(2);
+    expect(shell.calls).toEqual([]);
+    await shell.act('next');
+    expect(shell.props().title).toBe('Runs');
+    expect(shell.props().rows).toEqual(runs);
+    await shell.act('reload');
+    expect(shell.props().rows).toEqual(runs);
+    expect(shell.todoReads()).toBe(2);
+    await shell.finish();
+  });
+
+  it('reads To-do in process when no API URL is configured', async () => {
+    const saved = process.env.FLEET_API_URL;
+    delete process.env.FLEET_API_URL;
+    try {
+      const h = recordingRender();
+      const fetchImpl = (() => {
+        throw new Error('unexpected HTTP');
+      }) as unknown as typeof fetch;
+      const run = tuiCommand([], captureIo(), makeRuntime(), {
+        interactive: true, render: h.render, nowIso: () => NOW, fetchImpl,
+      });
+      await flush();
+      (h.latest() as unknown as Props).onAction('prev');
+      await flush();
+      const screen = (h.latest() as unknown as Props).rows.join('\n');
+      expect(screen).toContain('total 0');
+      expect(screen).not.toContain('API not configured');
+      expect(screen).not.toContain('to-do not read');
+      h.finish();
+      await run;
+    } finally {
+      if (saved !== undefined) {
+        process.env.FLEET_API_URL = saved;
+      }
+    }
+  });
+
+  it.each(['refused', 'thrown', 'rejected'] as const)(
+    'shows to-do not read and keeps the shell open after a %s read',
+    async (mode) => {
+      const shell = await offlineShell();
+      shell.route.todo = mode;
+      await shell.act('prev');
+      expect(shell.props().title).toBe('To-do');
+      expect(shell.props().rows).toEqual(['to-do not read']);
+      expect(shell.props().stale).toBeUndefined();
+      expect(shell.props().onRawInput).toBeUndefined();
+      expect(shell.timers.length).toBeGreaterThan(0);
+      expect(shell.calls).toEqual([]);
+      await shell.act('next');
+      expect(shell.props().title).toBe('Runs');
+      await shell.finish();
+    },
+  );
+
+  it('keeps the last to-do rows with an offline line when a later read fails', async () => {
+    const shell = await offlineShell();
+    await shell.act('prev');
+    expect(shell.props().rows).toEqual(TODO_ROWS);
+    shell.clock.now = LATER;
+    shell.route.todo = 'refused';
+    await shell.act('reload');
+    expect(shell.props().rows).toEqual([
+      'offline, last known 5m ago: to-do not read (actions disabled)',
+      ...TODO_ROWS,
+    ]);
+    expect(shell.props().stale).toBe(true);
+    expect(shell.props().onRawInput).toBeUndefined();
+    expect(shell.timers.length).toBeGreaterThan(0);
+    shell.route.todo = 'good';
+    await shell.fire(0);
+    expect(shell.props().rows).toEqual(TODO_ROWS);
+    expect(shell.props().stale).toBeUndefined();
     await shell.finish();
   });
 });
@@ -889,7 +1056,7 @@ describe('tuiCommand sign-in after an offline start', () => {
 });
 
 /** A shell whose reads succeed and whose writes get the given status. */
-async function writeShell(status: number, screen: 'next' | 'prev') {
+async function writeShell(status: number, actions: readonly string[]) {
   const calls: Array<{ url: string; method: string; body: unknown }> = [];
   const good = fetchScript(calls);
   const fetchImpl = (async (url: string, init: RequestInit) => {
@@ -905,8 +1072,10 @@ async function writeShell(status: number, screen: 'next' | 'prev') {
   });
   await flush();
   const props = () => h.latest() as unknown as Props;
-  props().onAction(screen);
-  await flush();
+  for (const action of actions) {
+    props().onAction(action);
+    await flush();
+  }
   const press = async (keys: ReadonlyArray<{ input: string; return?: boolean }>) => {
     for (const key of keys) {
       props().onRawInput?.(key);
@@ -926,16 +1095,16 @@ async function writeShell(status: number, screen: 'next' | 'prev') {
 
 describe('tuiCommand after a write that failed', () => {
   const writes = [
-    { name: 'answer', screen: 'next', key: 'a', suffix: '/answers', read: '/v1/questions?state=open' },
-    { name: 'verdict', screen: 'prev', key: 'd', suffix: '/verdict', read: '/permissions?state=pending' },
+    { name: 'answer', actions: ['next'], key: 'a', suffix: '/answers', read: '/v1/questions?state=open' },
+    { name: 'verdict', actions: ['prev', 'prev'], key: 'd', suffix: '/verdict', read: '/permissions?state=pending' },
   ] as const;
 
-  describe.each(writes)('for one $name', ({ screen, key, suffix, read }) => {
+  describe.each(writes)('for one $name', ({ actions, key, suffix, read }) => {
     it.each([
       [500, 'outcome unknown: server-error; check the list before you try again'],
       [403, 'refused: forbidden'],
     ])('shows the text for status %i, posts once and reads the list again', async (status, text) => {
-      const shell = await writeShell(status, screen);
+      const shell = await writeShell(status, actions);
       await shell.press([{ input: '', return: true }, { input: key }, { input: 'y' }]);
       expect(shell.text().split('\n')).toContain(text);
       const writesSent = shell.calls.filter((c) => c.method === 'POST');
