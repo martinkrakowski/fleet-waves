@@ -16,6 +16,7 @@ export type {
 } from './envelope.js';
 export * from './job-protocol.js';
 export * from './framing.js';
+export { laneStartPrompt } from './lane-start-prompt.js';
 export { decodeHostProbeArgs, decodeHostProbeResult } from './verbs/host-probe.js';
 export type { HostProbeArgs, HostProbeResult } from './verbs/host-probe.js';
 export * from './verbs/worktree-inspect.js';

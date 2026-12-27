@@ -401,6 +401,18 @@ function buildAgyWrap(
 }
 
 /**
+ * Whether a seat of this tool may run shell commands: the declared agyMode of the one agy host agy seats are dispatched
+ * on. No such host reads edit-only. Not the same question as `editOnlyModeOf` (who commits): a `full` host with a
+ * `worktreeHost` runs commands.
+ */
+export function runnerCommandModeOf(
+  seatTool: 'opencode' | 'agy',
+  agyHost: ComposeExecutionHostsInput['agyHost'],
+): 'edit-only' | 'commands-allowed' {
+  return seatTool === 'agy' && agyHost?.mode !== 'full' ? 'edit-only' : 'commands-allowed';
+}
+
+/**
  * AG-5: the agy runner of the installation's agy lane-runner host. Its
  * executor runs `bin/agy-run` on that host; its mode is the host's declared
  * agyMode (D7). Absent host or executor: no agy runner, and an agy

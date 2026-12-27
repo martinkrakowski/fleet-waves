@@ -36,7 +36,9 @@ export type CommitSeatRefusalCode =
   | 'no-seat-plan'
   | 'corrupt-ticket-store'
   | 'ticket-conflict'
-  | 'free-seats-not-allowed';
+  | 'free-seats-not-allowed'
+  /** The caller's own check turned the chosen seat down; no ticket was taken. */
+  | 'seat-declined';
 
 export type CommitSeatSelectionResult =
   | {
@@ -63,7 +65,18 @@ export type CommitSeatSelectionResult =
       readonly reason: string;
     };
 
+export type SelectedSeat = Extract<CommitSeatSelectionResult, { readonly outcome: 'selected' }>;
+
+/**
+ * The caller's last check of the chosen seat, before its ticket is taken. `false` ends the commit as `seat-declined`
+ * with the counter unchanged. When another commit takes the ticket first, the seat is chosen and checked again.
+ */
+export type BeforeSeatTicket = (selected: SelectedSeat) => Promise<boolean>;
+
 export interface CommitSeatSelectionPort {
   /** `request` is untrusted and validated inside; every answer is typed. */
-  commitSeatSelection(request: CommitSeatSelectionRequest): Promise<CommitSeatSelectionResult>;
+  commitSeatSelection(
+    request: CommitSeatSelectionRequest,
+    beforeTicket?: BeforeSeatTicket,
+  ): Promise<CommitSeatSelectionResult>;
 }
