@@ -269,7 +269,10 @@ const FIX_BRIEF_DIGEST = createHash('sha256').update(DRY_RUN_BRIEF_PROSE + '\n' 
  * collected round-0 attempt and the gate intent/result/conduct journal entries,
  * so the dry-run driver's first advance is the fix-round `act prepare`.
  */
-async function seedFixRoundStart(runtime: FleetCliRuntime): Promise<void> {
+async function seedFixRoundStart(
+  runtime: FleetCliRuntime,
+  runOverrides: { readonly round?: number; readonly attemptIds?: readonly string[] } = {},
+): Promise<void> {
   await runtime.execution.workOrderRepository.saveWorkOrder({
     id: 'wo-example-1',
     projectId: 'project-example-1',
@@ -345,6 +348,7 @@ async function seedFixRoundStart(runtime: FleetCliRuntime): Promise<void> {
     lease: null,
     revision: 1,
     runPolicyRevision: 'policy-example-1',
+    ...runOverrides,
   });
   expect(run.outcome).toBe('saved');
   const gateKey = buildLaneRunStepKey({
@@ -991,6 +995,42 @@ describe('conductor run --dry-run (K7-8)', () => {
     expect(briefCalls[0]?.attemptId).toMatch(/^attempt-/);
     // KF-9: the brief request was addressed to the seed attempt's reserved host.
     expect(briefCalls[0]?.recordedHostName).toBe('lane-example');
+  });
+
+  it('collects a fix round of a run that has already published', async () => {
+    const dir = tempStateDir();
+    const runtime = runtimeOf(dir);
+    const fixAttemptId = 'attempt-example-2';
+    await seedFixRoundStart(runtime, { round: 1, attemptIds: [ATTEMPT_ID, fixAttemptId] });
+    const attempts = runtime.execution.attemptRepository;
+    const prior = (await attempts.findAttemptById(ATTEMPT_ID))!;
+    await attempts.saveAttempt({
+      ...prior,
+      id: fixAttemptId, kind: 'fix', fixNumber: 1, priorAttemptId: ATTEMPT_ID, state: 'ended', revision: 1, artifacts: null,
+      completionReceipt: { ...prior.completionReceipt!, attemptId: fixAttemptId },
+    });
+    const { laneRunJournal: journal, newUlid } = runtime.conductor;
+    for (const [key, mintedId, reasonCode] of [
+      [`${RUN_ID}/r0/open-pr/0@${FIX_HEAD12}`, null, 'pr-opened'],
+      [`${RUN_ID}/r1/dispatch/0/a2`, fixAttemptId, 'dispatch-started'],
+    ] as const) {
+      await journal.append(laneRunIntentEntry(newUlid(), RUN_ID, key, mintedId, NOW));
+      await journal.append(laneRunResultEntry(newUlid(), RUN_ID, key, 'completed', reasonCode, NOW));
+    }
+    await journal.append(laneRunConductEntry(newUlid(), RUN_ID, 'collecting', NOW));
+
+    const controller = new AbortController();
+    const result = await runConductor(runtime, ['run', '--dry-run', '--once'], {
+      stateDir: dir,
+      stopSignal: controller.signal,
+      sleep: async () => undefined,
+    });
+
+    expect(wouldLines(result.stdout).find((line) => line.would === 'collect')).toMatchObject({
+      result: 'completed', reasonCode: 'collected',
+    });
+    const calls = (capturedFakes.current as DryRunFakes).recorder.calls;
+    expect(calls.filter((call) => call.port === 'publishedHead')).toHaveLength(1);
   });
 });
 

@@ -4,8 +4,9 @@ import { AlertBox, Banner, Button, Card, Select, Switch, TextInput } from "@flee
 import type { ReactElement, ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 
-import { MAX_SETUP_TEXT_BYTES, isRecord } from "../setup-client";
+import { MAX_SETUP_TEXT_BYTES, isRecord, parseJson } from "../setup-client";
 import type { SetupRecommendation, SetupSeat } from "../setup-types";
+import { readHostEntries } from "./host-helpers";
 import {
   AGY_SECURITY_TEXT,
   AGY_SECURITY_TEXT_VERSION,
@@ -399,7 +400,7 @@ describe("recommendation", () => {
       kind: "unavailable",
       reason: "malformed",
     });
-    expect(recommendationView(null, null, { seats: [SEAT_A] })).toMatchObject({ kind: "unavailable" });
+    expect(recommendationView(null, null, { seats: [SEAT_A] })).toEqual({ kind: "none" });
     expect(applyRecommendation({ seats: [SEAT_A] }, { ...catalogue, outcome: "no-valid-catalogue", reasons: ["none"], skipped: [] })).toEqual({
       seats: [SEAT_A],
     });
@@ -797,6 +798,25 @@ describe("recommendation", () => {
 describe("step components", () => {
   const source = (name: string) => readFileSync(new URL(name, import.meta.url), "utf8");
 
+  const stepCatalogue: SetupRecommendation = {
+    version: "1",
+    outcome: "catalogue",
+    seats: [SEAT_A, SEAT_B],
+    chains: { implementer: [{ seatId: "alpha" }], reviewer: [{ seatId: "beta" }] },
+    reasons: { alpha: "free plan seat", beta: "different family" },
+    skipped: ["tool grok skipped: signed out"],
+  };
+
+  const dangerTitle = (node: ReactNode) =>
+    find(node, Banner)
+      .filter((banner) => banner.props.tone === "danger")
+      .map((banner) => banner.props.title);
+
+  const alertText = (node: ReactNode) =>
+    find(node, "p")
+      .map((p) => String(p.props.children))
+      .join(" ");
+
   function agyStep(candidate: Record<string, unknown>) {
     const onChange = vi.fn();
     const slots: unknown[] = [];
@@ -993,5 +1013,243 @@ describe("step components", () => {
     const model = find(step.seatCard(0), TextInput).find((input) => input.props.label === "Model");
     call(model, "onChange", { target: { value: "glm-4.6" } });
     expect(step.onChange.mock.lastCall?.[0].candidate.seats[0].model).toBe("glm-4.6");
+  });
+
+  it("shows no banner before a recommendation is requested", () => {
+    const step = seatsStep();
+    expect(recommendationView(null, null, { seats: [SEAT_A] })).toEqual({ kind: "none" });
+    expect(find(step.panel(), Banner)).toHaveLength(0);
+    expect(find(step.panel(), "li")).toHaveLength(0);
+    expect(find(step.panel(), Button).some((button) => button.props.children === "Recommend again")).toBe(true);
+    expect(find(step.panel(), Button).some((button) => button.props.children === "Apply recommendation")).toBe(false);
+    step.press("Recommend again", step.panel());
+    expect(step.onRecommend).not.toHaveBeenCalled();
+    call(find(step.panel(), AlertBox)[0], "onConfirm");
+    expect(step.onRecommend).toHaveBeenCalledTimes(1);
+    expect(recommendationView(stepCatalogue, null, { seats: [SEAT_A] })).toMatchObject({ kind: "catalogue" });
+  });
+
+  it("shows no banner while a recommendation is requested", () => {
+    const stale = seatsStep({ recommendation: stepCatalogue, recommendError: "stale error", recommending: true });
+    const panel = stale.panel();
+    expect(find(panel, Banner)).toHaveLength(0);
+    expect(find(panel, "li")).toHaveLength(0);
+    expect(find(panel, "p").some((p) => p.props.children === "Requesting a recommendation…")).toBe(true);
+    expect(alertText(panel)).not.toContain("stale error");
+    expect(alertText(panel)).not.toContain("free plan seat");
+    expect(find(panel, Button).find((button) => button.props.children === "Recommend again")?.props.disabled).toBe(true);
+    expect(find(panel, Button).some((button) => button.props.children === "Apply recommendation")).toBe(false);
+    const errorOnly = seatsStep({ recommendError: "stale error", recommending: true });
+    expect(find(errorOnly.panel(), Banner)).toHaveLength(0);
+    const finished = seatsStep({ recommendError: "stale error", recommending: false });
+    expect(find(finished.panel(), Banner)[0]?.props.children).toBe("stale error");
+  });
+
+  it("shows the banner when the recommendation could not be read", () => {
+    const step = seatsStep({ recommendError: "malformed" });
+    const banners = find(step.panel(), Banner);
+    expect(banners).toHaveLength(1);
+    expect(banners[0]?.props.tone).toBe("danger");
+    expect(banners[0]?.props.title).toBe("The recommendation could not be read");
+    expect(banners[0]?.props.children).toBe("malformed");
+    expect(find(step.panel(), "li")).toHaveLength(0);
+    expect(recommendationView(null, "malformed", { seats: [SEAT_A] })).toEqual({
+      kind: "unavailable",
+      reason: "malformed",
+    });
+    expect(recommendationView(stepCatalogue, "malformed", { seats: [SEAT_A] })).toEqual({
+      kind: "unavailable",
+      reason: "malformed",
+    });
+  });
+
+  it("a draft without seats still offers the recommendation", () => {
+    const step = seatsStep({ candidate: { policy: { useFreeSeats: true } } });
+    expect(find(step.tree(), Banner)).toHaveLength(0);
+    expect(find(step.tree(), TextInput)).toHaveLength(0);
+    expect(find(step.panel(), Button).some((button) => button.props.children === "Recommend again")).toBe(true);
+    expect(find(step.panel(), Button).some((button) => button.props.children === "Apply recommendation")).toBe(false);
+    step.press("Recommend again", step.panel());
+    expect(step.onRecommend).not.toHaveBeenCalled();
+    call(find(step.panel(), AlertBox)[0], "onConfirm");
+    expect(step.onRecommend).toHaveBeenCalledTimes(1);
+  });
+
+  it("a malformed seats value shows the notice", () => {
+    for (const seats of [null, "alpha", 7, { 0: SEAT_A, length: 1 }, [SEAT_A, null]]) {
+      const step = seatsStep({ candidate: { seats } });
+      expect(dangerTitle(step.tree()), JSON.stringify(seats)).toEqual(["This step cannot show the seats of the draft."]);
+      expect(find(step.tree(), Button)).toHaveLength(0);
+      expect(step.onChange).not.toHaveBeenCalled();
+    }
+    expect(dangerTitle(seatsStep({ candidate: { seats: [SEAT_A] } }).tree())).toEqual([]);
+  });
+
+  it("a reason is shown only for an own key of the reasons", () => {
+    const inheritedIds = ["__proto__", "constructor", "prototype", "toString"];
+    const seats = [...inheritedIds.map((id) => ({ ...SEAT_A, id })), SEAT_A];
+    const recommendation: SetupRecommendation = {
+      ...stepCatalogue,
+      seats,
+      reasons: { alpha: "free plan seat" },
+      chains: {},
+    };
+    const step = seatsStep({ recommendation, candidate: { seats } });
+    const lines = find(step.panel(), "p").map((p) => String(p.props.children));
+    for (const id of inheritedIds) {
+      expect(lines, id).toContain(`${id} (opencode claude-sonnet): `);
+    }
+    expect(lines).toContain("alpha (opencode claude-sonnet): free plan seat");
+    for (const at of [0, 1, 2, 3]) {
+      expect(
+        find(step.seatCard(at), "p").some(
+          (p) => typeof p.props.children === "string" && p.props.children.startsWith("Recommendation:"),
+        ),
+        inheritedIds[at],
+      ).toBe(false);
+    }
+    expect(find(step.seatCard(4), "p").some((p) => p.props.children === "Recommendation: free plan seat")).toBe(true);
+  });
+
+  it("the apply confirmation says that unnamed seats are removed and kept settings stay", () => {
+    const recommendation: SetupRecommendation = {
+      ...stepCatalogue,
+      seats: [SEAT_A],
+      chains: { implementer: [{ seatId: "alpha" }] },
+      reasons: { alpha: "free plan seat" },
+    };
+    const step = seatsStep({ recommendation, currentSeats: [SEAT_A, SEAT_B] });
+    step.press("Apply recommendation", step.panel());
+    const dialog = find(step.panel(), AlertBox)[0];
+    const body = alertText(dialog?.props.children);
+    expect(body).toContain("seats of the unsaved draft");
+    expect(body).toContain("A seat the recommendation does not name is removed from the draft");
+    expect(body).toContain("chains the recommendation names take its order");
+    expect(body).toContain("Settings the draft already holds on seats and chain steps that stay");
+    expect(body).toContain("such as a pause");
+    expect(body).toContain("writes no installation file");
+    expect(body).toContain("creates no credential");
+    expect(body).toContain("starts no lane");
+    expect(body).toContain("No live route runs from this control");
+    expect(step.onChange).not.toHaveBeenCalled();
+    call(dialog, "onConfirm");
+    expect(step.onChange.mock.lastCall?.[0].candidate.seats).toEqual([SEAT_A]);
+  });
+
+  it("a malformed hosts value shows the notice and an absent one shows nothing", () => {
+    expect(agyStep({}).tree()).toBeNull();
+    expect(find(agyStep({ hosts: { box: AGY_HOST } }).tree(), Banner)).toHaveLength(0);
+    expect(
+      find(agyStep({ hosts: { box: { ...AGY_HOST, runner: { kind: "opencode", port: 46000 } } } }).tree(), Banner),
+    ).toHaveLength(0);
+    for (const hosts of [null, undefined, [], "box", 7, { box: null }, { box: { ...AGY_HOST, runner: null } }]) {
+      const step = agyStep({ hosts });
+      expect(dangerTitle(step.tree()), JSON.stringify(hosts)).toEqual([
+        "This step cannot show the agy runners of the draft.",
+      ]);
+      expect(step.onChange).not.toHaveBeenCalled();
+    }
+  });
+
+  it("the mode held in the draft is shown, not the pending choice", () => {
+    const line = (node: ReactNode) =>
+      find(node, "p")
+        .map((p) => String(p.props.children))
+        .find((text) => text.startsWith("Mode in the draft:"));
+    const step = agyStep({ hosts: { box: AGY_HOST } });
+    expect(line(step.card())).toBe("Mode in the draft: edit-only");
+    call(find(step.card(), Select)[0], "onChange", { target: { value: "full" } });
+    expect(find(step.card(), Select)[0]?.props.value).toBe("full");
+    expect(line(step.card())).toBe("Mode in the draft: edit-only");
+    call(find(step.card(), TextInput)[0], "onChange", { target: { value: "full" } });
+    call(find(step.card(), Button).find((b) => b.props.children === "Enable full mode"), "onClick");
+    expect(line(step.card())).toBe("Mode in the draft: edit-only");
+    call(find(step.card(), AlertBox)[0], "onConfirm");
+    expect(step.onChange).toHaveBeenCalledTimes(1);
+    expect(line(agyStep(step.onChange.mock.lastCall?.[0].candidate).card())).toBe("Mode in the draft: full");
+    const full = agyStep({ hosts: { box: { ...AGY_HOST, runner: { ...AGY_HOST.runner, agyMode: "full" } } } });
+    expect(line(full.card())).toBe("Mode in the draft: full");
+    call(find(full.card(), Select)[0], "onChange", { target: { value: "edit-only" } });
+    expect(find(full.card(), Select)[0]?.props.value).toBe("edit-only");
+    expect(line(full.card())).toBe("Mode in the draft: full");
+  });
+
+  it("a missing agy mode reads as not set", () => {
+    const noMode = agyStep({ hosts: { box: { ...AGY_HOST, runner: { kind: "agy", port: 46000, capabilities: FLOOR } } } });
+    const otherMode = agyStep({
+      hosts: { box: { ...AGY_HOST, runner: { ...AGY_HOST.runner, agyMode: "other" } } },
+    });
+    const editOnly = agyStep({ hosts: { box: AGY_HOST } });
+    const lines = (node: ReactNode) => find(node, "p").map((p) => String(p.props.children));
+    expect(lines(noMode.card())).toContain("Mode in the draft: not set");
+    expect(lines(otherMode.card())).toContain("Mode in the draft: not set");
+    expect(lines(editOnly.card())).toContain("Mode in the draft: edit-only");
+  });
+
+  it("the typed word is cleared after the confirmation and when the choice returns to edit-only", () => {
+    const step = agyStep({ hosts: { box: AGY_HOST } });
+    const choose = (value: string) => call(find(step.card(), Select)[0], "onChange", { target: { value } });
+    const typed = () => find(step.card(), TextInput)[0]?.props.value;
+    const button = (label: string) => find(step.card(), Button).find((b) => b.props.children === label);
+    choose("full");
+    call(find(step.card(), TextInput)[0], "onChange", { target: { value: "full" } });
+    expect(typed()).toBe("full");
+    expect(button("Enable full mode")?.props.disabled).toBe(false);
+    call(button("Enable full mode"), "onClick");
+    call(find(step.card(), AlertBox)[0], "onConfirm");
+    expect(step.onChange).toHaveBeenCalledTimes(1);
+    expect(typed()).toBe("");
+    expect(button("Enable full mode")?.props.disabled).toBe(true);
+    call(find(step.card(), TextInput)[0], "onChange", { target: { value: "full" } });
+    expect(button("Enable full mode")?.props.disabled).toBe(false);
+    choose("edit-only");
+    expect(find(step.card(), TextInput)).toHaveLength(0);
+    choose("full");
+    expect(typed()).toBe("");
+    expect(button("Enable full mode")?.props.disabled).toBe(true);
+  });
+
+  it("refuses hostile draft text with a typed result or a danger notice, and keeps unknown keys", () => {
+    const base = JSON.stringify({ seats: [SEAT_A], hosts: { box: AGY_HOST }, extra: 7 });
+    const atLimit = base + " ".repeat(MAX_SETUP_TEXT_BYTES - base.length);
+    expect(readSeats(atLimit).ok).toBe(true);
+    expect(readSeats(`${atLimit} `)).toEqual(MALFORMED);
+    const huge = JSON.stringify({ seats: [SEAT_A], hosts: { box: AGY_HOST }, extra: "x".repeat(MAX_SETUP_TEXT_BYTES) });
+    expect(new TextEncoder().encode(huge).byteLength).toBeGreaterThan(MAX_SETUP_TEXT_BYTES);
+    expect(readSeats(huge)).toEqual(MALFORMED);
+    expect(readHostEntries(huge)).toEqual(MALFORMED);
+    expect(dangerTitle(seatsStep({ candidate: JSON.parse(huge) }).tree())).toEqual([
+      "This step cannot show the seats of the draft.",
+    ]);
+    expect(dangerTitle(agyStep(JSON.parse(huge)).tree())).toEqual([
+      "This step cannot show the agy runners of the draft.",
+    ]);
+    for (const text of ["{", "null", "[]", candidateText(null), candidateText([SEAT_A, null]), candidateText({ 0: SEAT_A, length: 1 })]) {
+      expect(readSeats(text), text).toEqual(MALFORMED);
+    }
+    expect(dangerTitle(seatsStep({ candidate: { seats: { 0: SEAT_A, length: 1 } } }).tree())).toEqual([
+      "This step cannot show the seats of the draft.",
+    ]);
+    expect(dangerTitle(agyStep({ hosts: { 0: AGY_HOST, length: 1 } }).tree())).toEqual([
+      "This step cannot show the agy runners of the draft.",
+    ]);
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      expect(parseJson(`{"reasons":{"${key}":"bad"}}`), key).toBeNull();
+      expect(readSeats(`{"seats":[${JSON.stringify(SEAT_A)}],"${key}":1}`), key).toEqual(MALFORMED);
+      expect(readHostEntries(`{"hosts":{"${key}":${JSON.stringify(AGY_HOST)}}}`), key).toEqual(MALFORMED);
+      expect(dangerTitle(seatsStep({ candidate: JSON.parse(`{"seats":[],"${key}":1}`) }).tree()), key).toEqual([
+        "This step cannot show the seats of the draft.",
+      ]);
+      expect(dangerTitle(agyStep(JSON.parse(`{"hosts":{"${key}":${JSON.stringify(AGY_HOST)}}}`)).tree()), key).toEqual([
+        "This step cannot show the agy runners of the draft.",
+      ]);
+    }
+    const candidate = {
+      schemaVersion: 2,
+      seats: [{ ...SEAT_A, reviewApiModel: "wire" }],
+      hosts: { box: { ...AGY_HOST, note: "keep" } },
+    };
+    expect(readSeats(JSON.stringify(candidate))).toEqual({ ok: true, candidate, seats: [SEAT_A] });
+    expect(readHostEntries(JSON.stringify(candidate))?.ok).toBe(true);
   });
 });

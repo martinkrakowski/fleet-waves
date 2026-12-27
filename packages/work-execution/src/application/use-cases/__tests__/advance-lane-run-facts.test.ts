@@ -1110,6 +1110,73 @@ describe('SR4a2 — implementerSeatOf over the shared seat gathering', () => {
     // Same instant, same seat: the preview's seat index is the fact's.
     expect(result.outcome === 'selected' && result.seatIndex).toBe(seatFact.ok ? seatFact.seatIndex : -1);
   });
+
+  it('the derived seat passes over a spent budget and keeps a recorded advance', () => {
+    const attempt = attemptFixture({ state: 'collected', stopReason: 'none' });
+    const record = runRecord();
+    const dispatchKey = stepKey({ round: 0, step: 'dispatch', seatIndex: 0, attemptOrdinal: 1, head12: null });
+    const historyEntries = [
+      laneRunIntentEntry(ENTRY_MINT(), RUN_ID, dispatchKey, attempt.id, NOW),
+      laneRunResultEntry(ENTRY_MINT(), RUN_ID, dispatchKey, 'completed', 'dispatch-started', NOW),
+    ];
+    expect(implementerSeatOf(record, 'running', historyEntries, [attempt], (l, r) => l === r, [], [], ['fp-2'])).toEqual({
+      ok: true,
+      seatIndex: 0,
+    });
+    const advanceKey = stepKey({ round: 0, step: 'dispatch', seatIndex: 0, attemptOrdinal: 1, head12: null });
+    const advanceEntries = [
+      laneRunIntentEntry(ENTRY_MINT(), RUN_ID, advanceKey, attempt.id, NOW),
+      laneRunResultEntry(ENTRY_MINT(), RUN_ID, advanceKey, 'refused', 'runner-refused', NOW, 'next-seat-rate-limited-1'),
+    ];
+    expect(implementerSeatOf(record, 'seat-failed', advanceEntries, [attempt], (l, r) => l === r, [], [], ['fp-2'])).toEqual({
+      ok: true,
+      seatIndex: 1,
+    });
+  });
+
+  it('the derived seat is used when every seat is over budget', () => {
+    const attempt = attemptFixture({ state: 'collected', stopReason: 'none' });
+    const dispatchKey = stepKey({ round: 0, step: 'dispatch', seatIndex: 0, attemptOrdinal: 1, head12: null });
+    const entries = [
+      laneRunIntentEntry(ENTRY_MINT(), RUN_ID, dispatchKey, attempt.id, NOW),
+      laneRunResultEntry(ENTRY_MINT(), RUN_ID, dispatchKey, 'completed', 'dispatch-started', NOW),
+    ];
+    const withoutBudget = implementerSeatOf(runRecord(), 'running', entries, [attempt], (l, r) => l === r);
+    expect(withoutBudget).toEqual({ ok: true, seatIndex: 1 });
+    expect(implementerSeatOf(runRecord(), 'running', entries, [attempt], (l, r) => l === r, [], [], ['fp-1', 'fp-2'])).toEqual(
+      withoutBudget,
+    );
+  });
+
+  it('an unreadable budget leaves the derived seat as it was', async () => {
+    const running = attemptFixture({ state: 'running', sessionId: 'session-example-1' });
+    const harness = await makeHarness(runRecord(), [running]);
+    await conduct(harness, 'running', NOW);
+    await dispatchIntentAndResult(harness, 0, 0, 1, NOW);
+    harness.setReconcileAnswer(
+      cancelledAnswer(attemptFixture({ state: 'cancelled', sessionId: null, stopReason: 'rate-limited' }), 'rate-limited'),
+    );
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'seat-failed' });
+    const useCase = new AdvanceLaneRunUseCase({
+      ...harness.deps,
+      budgetResting: async () => {
+        throw new Error('example budget read failure');
+      },
+    });
+    const prepared = await useCase.advanceLaneRun({
+      runId: RUN_ID,
+      lease: { holderId: HOLDER, fence: 1 },
+      halted: false,
+      nowIso: LATER,
+    });
+    expect(prepared).toEqual({
+      outcome: 'acted',
+      step: 'prepare',
+      key: stepKey({ round: 0, step: 'prepare', seatIndex: 1, attemptOrdinal: 2, head12: null }),
+      result: 'completed',
+      reasonCode: 'prepared',
+    });
+  });
 });
 
 describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)', () => {
