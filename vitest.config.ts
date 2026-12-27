@@ -18,6 +18,7 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { defineConfig } from 'vitest/config';
 
+import { watchesE2eScenarios } from './vitest.config.e2e-watch.ts';
 import { resolveTestTimeoutMs } from './vitest.timeout.ts';
 import { resolveTestWorkers } from './vitest.workers.ts';
 
@@ -31,7 +32,19 @@ const maxWorkers = resolveTestWorkers(process.env);
 const timeoutMs = resolveTestTimeoutMs(process.env);
 const timeoutConfig = timeoutMs === undefined ? {} : { testTimeout: timeoutMs, hookTimeout: timeoutMs };
 
+// Next.js compiles JSX itself, so the web workspace's tsconfig preserves it; its tests need it compiled.
+const compiledJsx = { oxc: { jsx: { runtime: 'automatic' as const } } };
+
 const globalTmpSetup = resolve(import.meta.dirname, 'vitest.global-tmp.ts');
+
+// The e2e scenarios also get time limits kept outside their workers. After the temp root, which
+// holds the records.
+const e2eWatch = watchesE2eScenarios(process.env, process.argv)
+  ? {
+      globalSetup: [globalTmpSetup, resolve(import.meta.dirname, 'vitest.config.e2e-watch.ts')],
+      setupFiles: [resolve(import.meta.dirname, 'vitest.config.e2e-record.ts')],
+    }
+  : {};
 
 export default defineConfig(
   runsFromRepositoryRoot()
@@ -57,7 +70,7 @@ export default defineConfig(
             { root: 'apps/cli', test: { name: '@fleet/cli', exclude: ['**/node_modules/**', '**/dist/**', '**/.next/**', '**/.output/**'] } },
             { root: 'apps/hostd', test: { name: '@fleet/hostd', exclude: ['**/node_modules/**', '**/dist/**', '**/.next/**', '**/.output/**'] } },
             { root: 'apps/mcp', test: { name: '@fleet/mcp', exclude: ['**/node_modules/**', '**/dist/**', '**/.next/**', '**/.output/**'] } },
-            { root: 'apps/web', test: { name: '@fleet/web', exclude: ['**/node_modules/**', '**/dist/**', '**/.next/**', '**/.output/**'] } },
+            { ...compiledJsx, root: 'apps/web', test: { name: '@fleet/web', exclude: ['**/node_modules/**', '**/dist/**', '**/.next/**', '**/.output/**'] } },
           ],
           coverage: {
             enabled: true,
@@ -70,8 +83,9 @@ export default defineConfig(
         },
       }
     : {
+        ...compiledJsx,
         // Vitest 4's default exclude no longer lists dist, so a bare `vitest run` in a
         // workspace would also run the compiled `dist/**/*.test.js` copies.
-        test: { globalSetup: [globalTmpSetup], maxWorkers, exclude: ['**/node_modules/**', '**/dist/**', '**/.git/**'], ...timeoutConfig },
+        test: { globalSetup: [globalTmpSetup], maxWorkers, exclude: ['**/node_modules/**', '**/dist/**', '**/.git/**'], ...timeoutConfig, ...e2eWatch },
       },
 );

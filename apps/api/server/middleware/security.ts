@@ -123,10 +123,19 @@ function scopeFailure(
   requestPath: string,
 ): { error: string } | undefined {
   const token = presentedToken(event);
-  if (token.tokenId === SHARED_BEARER_TOKEN_ID) {
+  const sharedBearer = token.tokenId === SHARED_BEARER_TOKEN_ID;
+  // The router serves HEAD with the GET handler, while requiredScope knows no HEAD rule.
+  // Only a shared-bearer request reads HEAD as GET; every other token keeps the
+  // unmapped-route refusal for HEAD.
+  const scopeMethod = sharedBearer && method === "HEAD" ? "GET" : method;
+  const scope = requiredScope(scopeMethod, requestPath);
+  if (
+    sharedBearer &&
+    (process.env.FLEET_API_LIVE_SCOPED_ONLY !== "1" ||
+      (scope !== "tail" && requestPath !== "/v1/changes"))
+  ) {
     return undefined;
   }
-  const scope = requiredScope(method, requestPath);
   if (scope === null) {
     return forbid(event, "Forbidden: unmapped route");
   }
