@@ -389,7 +389,7 @@ describe('mapAgyRunFiles', () => {
 
   it('drops a text whose match spans a line feed', () => {
     // Assembled at run time so no URL with embedded credentials appears in this file.
-    const across = ['http://localhost:8090', 'yarn@4'].join(String.fromCharCode(10));
+    const across = ['http://localhost:port-8090', 'yarn@4'].join(String.fromCharCode(10));
     const cutInside = 'a'.repeat(100) + across + 'b'.repeat(MAX_ERR_CHARS - 7);
     for (const row of TEXT_ROWS) {
       for (const text of [across, cutInside]) {
