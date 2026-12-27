@@ -80,30 +80,51 @@ function writeProgram(name: string, ...lines: string[]): void {
 /**
  * A loopback server and a client in the place of the lane, which makes one commit, and of the reviewer. The first
  * `ending` sessions of the lane end by themselves; every later one stays busy until it is interrupted.
- * `check` is what the check of the order does first.
+ * The brief check always passes; `codeReview` is the answer of the code review. The build keeps 20 seconds between two
+ * starts of a session: with `spaced` the lane, the check of the order and the code review all take longer than that, so
+ * that no start ever has to wait for it, however fast the host is.
  */
-async function makeLane(review: object, ending: number, check: readonly string[] = []): Promise<void> {
+async function makeLane(codeReview: object, ending: number, spaced = false): Promise<void> {
   // The real two only ever ask the loopback address here: no host is configured.
   for (const name of ["curl", "nc"]) rmSync(at("bin", name));
+  const pause = spaced ? ["sleep 21"] : [];
+  const check = [
+    "import { existsSync, rmSync } from 'node:fs';",
+    "import { setTimeout as sleep } from 'node:timers/promises';",
+    `rmSync('${at("pass-ended")}', { force: true });`,
+    // The brief check runs beside this one, within the same pass.
+    `while (!existsSync('${at("pass-ended")}')) await sleep(50);`,
+    "await sleep(21_000);",
+  ];
   const lane = [
+    ...pause,
     `mkdir -p ${OWNED}`,
     `echo 'export const sum = (a, b) => a + b;' > ${OWNED}/sum.mjs`,
     `cat > ${OWNED}/sum.test.mjs <<'EOF'`,
     "import assert from 'node:assert';",
     "import test from 'node:test';",
     "import { sum } from './sum.mjs';",
-    ...check,
+    ...(spaced ? check : []),
     "test('adds', () => assert.equal(sum(1, 2), 3));",
     "EOF",
     `git add ${OWNED}`,
     "git -c user.name=sample -c user.email=sample@example.invalid commit -q -m 'add a sum'",
   ];
   writeFileSync(at("lane.sh"), lane.join("\n"));
-  const events = [{ type: "step_start", part: { type: "step-start" } }, { type: "text", part: { type: "text", text: "```json\n" + JSON.stringify(review) + "\n```" } }, { type: "step_finish" }];
-  writeFileSync(at("review.jsonl"), events.map((event) => JSON.stringify(event)).join("\n"));
+  for (const [name, answer] of Object.entries({ "brief-check": REVIEW_PASS, "code-review": codeReview })) {
+    const text = "```json\n" + JSON.stringify(answer) + "\n```";
+    const events = [{ type: "step_start", part: { type: "step-start" } }, { type: "text", part: { type: "text", text } }, { type: "step_finish" }];
+    writeFileSync(at(`${name}.jsonl`), events.map((event) => JSON.stringify(event)).join("\n"));
+  }
+  const reviewer = [
+    `if [ ! -e '${at("reviewed")}' ]; then touch '${at("reviewed")}'; exec cat '${at("brief-check.jsonl")}'; fi`,
+    ...pause,
+    `exec cat '${at("code-review.jsonl")}'`,
+  ];
+  writeFileSync(at("reviewer.sh"), reviewer.join("\n"));
   writeProgram(
     "opencode",
-    `case " $* " in *" --agent reviewer "*) exec cat '${at("review.jsonl")}' ;; esac`,
+    `case " $* " in *" --agent reviewer "*) exec sh '${at("reviewer.sh")}' ;; esac`,
     `export FAKE_OPENCODE_PIDS_FILE='${at("clients.log")}' FAKE_OPENCODE_FLIP=1`,
     `echo client >> '${at("sessions.log")}'`,
     `if [ "$(wc -l < '${at("sessions.log")}')" -le ${String(ending)} ]; then`,
@@ -385,7 +406,7 @@ describe("the release canary against the built command line and API", () => {
     expect(gateJobs).not.toEqual([]);
     expect(readdirSync(at("work"))).toEqual([]);
     expectNothingOutside();
-    expect(readdirSync(root).filter((name) => !before.includes(name))).toEqual(["clients.log", "pass-ended", "sessions.log"]);
+    expect(readdirSync(root).filter((name) => !before.includes(name))).toEqual(["clients.log", "pass-ended", "reviewed", "sessions.log"]);
   }, 300_000);
 
   it("abandons a start that the real build could not finish", async () => {
@@ -403,18 +424,12 @@ describe("the release canary against the built command line and API", () => {
   }, 180_000);
 
   it("interrupts the fix session that a pass started, before it answers", async () => {
-    // The check goes on until the pass that began it has ended, so the next pass has the steps left to start a session.
-    rmSync(at("pass-ended"), { force: true });
-    await makeLane(REVIEW_FAIL, 1, [
-      "import { existsSync, rmSync } from 'node:fs';",
-      "import { setTimeout as sleep } from 'node:timers/promises';",
-      `rmSync('${at("pass-ended")}', { force: true });`,
-      `while (!existsSync('${at("pass-ended")}')) await sleep(50);`,
-    ]);
+    await makeLane(REVIEW_FAIL, 1, true);
     writeInstallation();
     const { result, children } = await runCanary();
     expect(result).toMatchObject({ result: "fail", reason: "review-failed", review: "fail", leftBehind: [] });
-    // The second session of the lane is the one of the fix round.
+    // One pass went from the gate over the failed review to the second session of the lane, the one of the fix round.
+    // These are all the eight steps that a pass has.
     expect(readFileSync(at("sessions.log"), "utf8").trim().split("\n")).toHaveLength(2);
     await expectNoSession();
     expect(JSON.parse(children.at(-1)?.output ?? "")).toMatchObject({ outcome: "listed", runs: [] });
