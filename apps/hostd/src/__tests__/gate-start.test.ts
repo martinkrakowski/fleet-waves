@@ -524,7 +524,8 @@ describe('gate.start handler', () => {
     for (const [index, jobRef] of refs.entries()) {
       const handler = handlerFor(fx, argv, { metaWaitMs: 400 });
       expect(resultOf(await handler.handle(startArgs(fx, { jobRef, runId: `run-${index}` })))).toMatchObject({ state: 'RUNNING' });
-      await until(() => existsSync(path.join(fx.stateDir, jobRef, 'tmpval')));
+      // `tmpval` exists from the redirection on, before its content: the exit record says the command is done.
+      await until(() => existsSync(path.join(fx.stateDir, jobRef, 'exit')));
     }
     const values = refs.map((ref) => readFileSync(path.join(fx.stateDir, ref, 'tmpval'), 'utf8'));
     expect(values[0]).toBe(path.join(fx.stateDir, refs[0]!, 'tmp'));
@@ -853,7 +854,7 @@ describe('gate.start handler', () => {
     let grandchild: number | undefined;
     try {
       expect(resultOf(await handler.handle(startArgs(fx, { timeoutSeconds: 1 })))).toMatchObject({ state: 'RUNNING' });
-      await until(() => existsSync(grandchildFile));
+      await until(() => existsSync(grandchildFile) && readFileSync(grandchildFile, 'utf8').trim() !== '');
       grandchild = pidFrom(grandchildFile);
       expect(alive(grandchild)).toBe(true);
       // timeoutSeconds + 3: the backup kill at timeoutSeconds + 5 must not be what ends the job.
@@ -910,7 +911,7 @@ describe('gate.start handler', () => {
     let job: number | undefined;
     try {
       expect(resultOf(await handler.handle(startArgs(fx)))).toMatchObject({ state: 'RUNNING' });
-      await until(() => existsSync(jobPidFile));
+      await until(() => existsSync(jobPidFile) && readFileSync(jobPidFile, 'utf8').trim() !== '');
       job = pidFrom(jobPidFile);
       const supervisor = pidFrom(path.join(jobDir, 'pid'));
       process.kill(supervisor, 'SIGKILL');
