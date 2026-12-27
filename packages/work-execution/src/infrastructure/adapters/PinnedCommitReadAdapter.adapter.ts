@@ -17,6 +17,7 @@ import {
   isTestFile,
   REQUIRED_TEST_TITLES_MAX,
   TEST_TITLE_MAX_CHARS,
+  UNIT_ID_MAX_CHARS,
 } from '../../domain/brief-test-references.js';
 
 import type {
@@ -119,6 +120,17 @@ function isSearchToken(token: unknown): token is string {
     TOKEN_CHARACTERS.test(token) &&
     TOKEN_START.test(token)
   );
+}
+
+/** `[A-Z][A-Za-z0-9-]*[0-9][A-Za-z0-9-]*`, written as two linear tests. */
+const UNIT_ID_CHARACTERS = /^[A-Za-z0-9-]+$/;
+const UNIT_ID_START = /^[A-Z][A-Za-z0-9-]*[0-9]/;
+
+function isUnitId(id: unknown): id is string {
+  return typeof id === 'string'
+    && id.length <= UNIT_ID_MAX_CHARS
+    && UNIT_ID_CHARACTERS.test(id)
+    && UNIT_ID_START.test(id);
 }
 
 function escapePattern(value: string): string {
@@ -380,7 +392,7 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
 
   public async mergedUnitOrder(request: PinnedCommitUnitRequest): Promise<PinnedMergedOrderRead> {
     const { repositoryPath, commit, id } = request;
-    if (!isSearchToken(id) || !isPinnedCheckout(repositoryPath, commit) || !(await this.isCommit(request))) {
+    if (!isUnitId(id) || !isPinnedCheckout(repositoryPath, commit) || !(await this.isCommit(request))) {
       return { status: 'unreadable' };
     }
     const matcher = orderMatcher(id);

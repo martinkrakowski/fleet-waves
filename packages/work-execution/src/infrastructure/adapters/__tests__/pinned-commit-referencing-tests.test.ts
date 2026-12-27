@@ -75,6 +75,14 @@ beforeAll(() => {
     '-m',
     'feat: other unit\n\nFleet work order wo-fleet-v2-ui-e7-2026-12-27\nDiscussed with wo-fleet-v2-qa-3-2026-12-27\n',
   );
+  git(
+    ...author,
+    'commit',
+    '-q',
+    '--allow-empty',
+    '-m',
+    'feat: lowercase id\n\nFleet work order wo-fleet-v2-ab3-2026-12-27\n',
+  );
   commit = git('rev-parse', 'HEAD').trim();
 });
 
@@ -196,6 +204,7 @@ describe('PinnedCommitReadAdapter.findTestTitles and mergedUnitOrder', () => {
     expect(await orderOf('QA-3')).toEqual({ status: 'read', order: null });
     expect(await orderOf('QA-3-B')).toEqual({ status: 'read', order: 'wo-fleet-v2-qa-3-b-2026-12-27' });
     expect(await orderOf('E7')).toEqual({ status: 'read', order: 'wo-fleet-v2-ui-e7-2026-12-27' });
+    expect(await orderOf('Ab3')).toEqual({ status: 'read', order: 'wo-fleet-v2-ab3-2026-12-27' });
     expect(await orderOf('ZZ-9')).toEqual({ status: 'read', order: null });
   });
 
