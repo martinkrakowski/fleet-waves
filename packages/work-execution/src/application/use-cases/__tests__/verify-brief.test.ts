@@ -242,7 +242,7 @@ async function verifyWith(
 }
 
 /** A passing receipt bound to the fixture's digest. */
-function receiptFor(briefDigest: string, verdict: string, findings: readonly unknown[] = []): Record<string, unknown> {
+function receiptFor(briefDigest: string, verdict: string, findings: readonly unknown[] = []): unknown {
   return {
     requestId: `brief-verify:${WORK_ORDER_ID}:${briefDigest.slice(0, 12)}`,
     kind: 'brief-verify',
@@ -833,11 +833,11 @@ describe('VerifyBriefUseCase', () => {
     ];
     const unreadable = { outcome: 'unverified', reason: 'review-unverified', detail: 'receipt-mismatch' };
     for (const [name, findings] of cases) {
-      const result = await verifyReviewedWith((digest) => ({ ...receiptFor(digest, 'passed'), findings }));
+      const result = await verifyReviewedWith((digest) => ({ ...(receiptFor(digest, 'passed') as object), findings }));
       expect(result, name).toEqual(unreadable);
     }
     const missing = await verifyReviewedWith((digest) => {
-      const { findings: _findings, ...rest } = receiptFor(digest, 'passed');
+      const { findings: _findings, ...rest } = receiptFor(digest, 'passed') as Record<string, unknown>;
       return rest;
     });
     expect(missing, 'no findings at all').toEqual(unreadable);
