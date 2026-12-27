@@ -152,6 +152,12 @@ describe('repositorySpellings', () => {
     ]);
     expect(repositorySpellings('MartinKrakowski/Fleet-V2')).toEqual([
       'MartinKrakowski/Fleet-V2',
+      'martinkrakowski/fleet-v2',
+      'martinkrakowski/fleet-waves',
+    ]);
+    expect(repositorySpellings('MartinKrakowski/Fleet-Waves')).toEqual([
+      'MartinKrakowski/Fleet-Waves',
+      'martinkrakowski/fleet-v2',
       'martinkrakowski/fleet-waves',
     ]);
     expect(repositorySpellings('other/app')).toEqual(['other/app']);

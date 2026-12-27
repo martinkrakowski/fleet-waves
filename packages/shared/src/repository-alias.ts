@@ -84,10 +84,10 @@ export function repositorySpellings(slug: string): readonly string[] {
     return [slug];
   }
   const spellings = [slug];
-  if (asciiLower(slug) !== EARLIER_REPOSITORY) {
+  if (slug !== EARLIER_REPOSITORY) {
     spellings.push(EARLIER_REPOSITORY);
   }
-  if (asciiLower(slug) !== CURRENT_REPOSITORY) {
+  if (slug !== CURRENT_REPOSITORY) {
     spellings.push(CURRENT_REPOSITORY);
   }
   return spellings;
