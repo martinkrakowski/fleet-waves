@@ -16,14 +16,21 @@
  * - a name before `=` that only has a closing quote (`NAME"=v`);
  * - bare and quoted secret, api key, access key, private key and signing key
  *   names before `:`, in camel, kebab, snake or spaced spelling;
- * - `Basic` credentials after an `Authorization` name, quoted or not.
+ * - `Basic` credentials after an `Authorization` name, quoted or not;
+ * - an authorization header value of any scheme, replacing the value only, with
+ *   a value on the next line and folded continuation lines;
+ * - password names spelled with `passwd`, `passphrase`, `pwd` or `pass`, bare,
+ *   quoted or escaped; a bare value after `passphrase:` is the rest of its line.
+ * Control and invisible characters are removed before any rule runs. The place
+ * where one stood between two word characters still counts as a word boundary.
+ * Input past one megabyte of UTF-16 units is refused.
  * A double quote, a single quote and a backtick all count as quotes. The
  * assignment rules read a backtick value up to the first blank; the rest of it,
  * up to its closing backtick, is removed right after them.
  * A `case 'name':` label followed by a line end, a brace or a bare statement
  * keyword stays. Other forms are not read: a list or an object as the value, a
- * value on the next line, a name with other punctuation in it, or a name spelled
- * with character escapes.
+ * value on the next line after another name than an authorization header, a name
+ * with other punctuation in it, or a name spelled with character escapes.
  */
 
 /** One named redaction rule. The pattern is cloned before use, so its state is never shared. */
@@ -40,10 +47,14 @@ export interface OrchestratorRedactionRule {
   readonly assignmentName?: RegExp;
   /** Whether an overlong assignment name makes this rule fail the whole text closed. */
   readonly failOnLongName?: boolean;
+  /** An operator-sensitive check for an assignment name, when the name depends on the operator. */
+  readonly assignmentNameCheck?: (name: string, operator: string) => boolean;
   /** The match is an operator after a quoted, bracketed or colon-separated name. */
   readonly namedValue?: boolean;
   /** The match starts a URL whose credential fields are consumed by the bounded URL scanner. */
   readonly credentialUrl?: boolean;
+  /** The match is an authorization header name whose value is consumed by the bounded header scanner. */
+  readonly authorizationHeader?: boolean;
 }
 
 /** The result of redacting one bounded piece of text. */
@@ -90,6 +101,57 @@ function frozenCredentialUrlRule(name: string, pattern: RegExp): OrchestratorRed
   return Object.freeze({ name, pattern: Object.freeze(pattern), credentialUrl: true });
 }
 
+/** The password words that count anywhere in a name. */
+const CREDENTIAL_WORD = /passwd|passphrase|pwd/i;
+/** A name whose last part is "pass": after a separator, or as a capitalised part (`dbPass`, `DBPass`, not `COMPASS`). */
+const COMPOUND_PASS = /[^A-Za-z0-9][Pp][Aa][Ss][Ss]$|[a-z0-9]P[Aa][Ss][Ss]$|[A-Z]Pass$/;
+/** The word before a last part "pass" that is set off by a hyphen or a blank. */
+const PASS_QUALIFIER = /(?:^|[^a-z0-9])([a-z0-9]{1,16})[- \t]pass$/i;
+/** Words that count or order a pass over some work (`first-pass`), which is a phase and no credential name. */
+const COUNTING_WORDS: ReadonlySet<string> = new Set([
+  'first', 'second', 'third', 'fourth', 'fifth', 'sixth', 'seventh', 'eighth', 'ninth', 'tenth',
+  'one', 'two', 'three', 'single', 'multi', 'previous', 'next', 'last', 'final',
+]);
+
+/** Whether a name is a counted pass, such as `second-pass` or `11th pass`. */
+function isCountedPass(name: string): boolean {
+  const word = PASS_QUALIFIER.exec(name)?.[1]?.toLowerCase() ?? '';
+  return COUNTING_WORDS.has(word) || /^\d{1,3}(?:st|nd|rd|th)$/.test(word);
+}
+
+/**
+ * Whether an assignment name is one of the password words. Before an equals
+ * sign every name that ends in "pass" counts (`dbpass=`). A colon also follows
+ * ordinary words, so there "pass" must be a visible part of a compound name.
+ */
+function isCredentialAssignmentName(name: string, operator: string): boolean {
+  if (CREDENTIAL_WORD.test(name)) {
+    return true;
+  }
+  if (operator === '=') {
+    return /pass$/i.test(name);
+  }
+  return COMPOUND_PASS.test(name) && !isCountedPass(name);
+}
+
+function frozenCredentialAssignmentRule(name: string): OrchestratorRedactionRule {
+  return Object.freeze({
+    name,
+    pattern: Object.freeze(/(?=[=:])/),
+    assignment: true,
+    failOnLongName: true,
+    assignmentNameCheck: isCredentialAssignmentName,
+  });
+}
+
+function frozenAuthorizationHeaderRule(name: string): OrchestratorRedactionRule {
+  return Object.freeze({
+    name,
+    pattern: Object.freeze(/\b(?:Proxy-)?Authorization/i),
+    authorizationHeader: true,
+  });
+}
+
 /**
  * The complete rule set. Names shared with `scripts/lane-diff-check.sh` keep
  * the same spelling there; `home-path` is the broader rule required for an
@@ -99,6 +161,7 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   frozenRule('bearer-token', /\bBearer[ \t]{1,64}[A-Za-z0-9._~+/=-]{8,512}/i, /[A-Za-z0-9._~+/=-]/),
   frozenRule('github-token', /\bgh[pousr]_[A-Za-z0-9]{20,512}/, /[A-Za-z0-9]/),
   frozenRule('github-fine-grained-token', /\bgithub_pat_[A-Za-z0-9_]{20,1024}/, /[A-Za-z0-9_]/),
+  frozenRule('gitlab-token', /\bglpat-[A-Za-z0-9_-]{20,512}/, /[A-Za-z0-9_-]/),
   frozenRule('aws-access-key', /\bAKIA[0-9A-Z]{16}/, /[0-9A-Z]/),
   frozenRule(
     'private-key-block',
@@ -109,8 +172,8 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   frozenRule('google-oauth-access-token', /\bya29\.[A-Za-z0-9_-]{20,512}/, /[A-Za-z0-9_-]/),
   frozenRule('google-api-key', /\bAIza[0-9A-Za-z_-]{30,512}/, /[0-9A-Za-z_-]/),
   frozenRule('openrouter-key', /\bsk-or-v1-[0-9a-f]{20,512}/, /[0-9a-f]/),
-  frozenRule('openai-style-key', /\bsk-[A-Za-z0-9_-]{20,512}/, /[A-Za-z0-9_-]/),
-  frozenRule('slack-token', /\bxox[abpr]-[A-Za-z0-9-]{10,512}/, /[A-Za-z0-9-]/),
+  frozenRule('openai-style-key', /\b(?:sk|pk|rk)-[A-Za-z0-9_-]{20,512}/, /[A-Za-z0-9_-]/),
+  frozenRule('slack-token', /\bxox[abprs]-[A-Za-z0-9-]{10,512}/, /[A-Za-z0-9-]/),
   frozenRule('jwt', /\beyJ[A-Za-z0-9_-]{20,512}(?:\.[A-Za-z0-9_-]{10,512}){0,2}/, /[A-Za-z0-9_-]/),
   frozenRule(
     'ssh-public-key-material',
@@ -122,6 +185,7 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   frozenAssignmentRule('secret-env-assignment', /(?:TOKEN|SECRET|PASSWORD|KEY)/i),
   frozenAssignmentRule('password-assignment', /PASSWORD/i, true, /(?=[=:])/),
   frozenAssignmentRule('token-assignment', /TOKEN/i, true, /(?=[=:])/),
+  frozenCredentialAssignmentRule('credential-assignment'),
   frozenCredentialUrlRule('basic-auth-url', /:\/\//),
   // The user name keeps its dots (`lane.tester`), so a dotted home path is
   // one match and not a match that stops at the dot.
@@ -134,6 +198,7 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
     /\bBasic(?<=\bAuthorization[\\"'`\]]{0,64}[ \t]{0,64}[:=][ \t]{0,64}[\\"'`]{0,64}Basic)[ \t]{1,64}[A-Za-z0-9+/=_-]{4,512}/i,
     /[A-Za-z0-9+/=_-]/,
   ),
+  frozenAuthorizationHeaderRule('authorization-header'),
   frozenNamedValueRule('named-value'),
 ]);
 
@@ -143,17 +208,164 @@ const INVALID_REDACTION_RESULT: OrchestratorRedactionResult = Object.freeze({
   truncated: true,
 });
 
+/** The largest input scanned in one pass, in UTF-16 code units. */
+const MAX_REDACTION_INPUT_LENGTH = 1024 * 1024;
+
+/**
+ * A run of control and invisible characters: the control characters except tab,
+ * line feed and carriage return, every code point that Unicode lists as ignorable
+ * in display (soft hyphen, zero-width characters, direction marks, overrides and
+ * isolates, invisible operators, tags) and the interlinear annotation marks.
+ */
+const INVISIBLE_RUN = /(?:(?![\t\n\r])[\p{Cc}\p{Default_Ignorable_Code_Point}\uFFF9-\uFFFB])+/gu;
+/** Marks a joint in the scanned text. It is itself removed from every input, so it is never ambiguous. */
+const JOINT_MARK = '\u2060';
+
+/**
+ * Text without invisible characters. A joint is an index at which one was
+ * removed between two word characters: a rule may start or end a word there.
+ */
+interface ScanText {
+  readonly text: string;
+  readonly joints: readonly number[];
+  /** The text with a mark at every joint. */
+  readonly marked: string;
+}
+
+/** One span of the scanned text and what replaces it. */
+interface Edit {
+  readonly start: number;
+  readonly end: number;
+  readonly replacement: string;
+}
+
+function scanText(text: string, joints: readonly number[]): ScanText {
+  if (joints.length === 0) {
+    return { text, joints, marked: text };
+  }
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const joint of joints) {
+    parts.push(text.slice(cursor, joint), JOINT_MARK);
+    cursor = joint;
+  }
+  return { text, joints, marked: `${parts.join('')}${text.slice(cursor)}` };
+}
+
+/** Removes control and invisible characters and records the joints; tab, line feed and carriage return stay. */
+function removeInvisibleCharacters(text: string): ScanText {
+  const parts: string[] = [];
+  const joints: number[] = [];
+  let cursor = 0;
+  let length = 0;
+  for (const match of text.matchAll(INVISIBLE_RUN)) {
+    const end = match.index + match[0].length;
+    parts.push(text.slice(cursor, match.index));
+    length += match.index - cursor;
+    if (/\w/.test(text.charAt(match.index - 1)) && /\w/.test(text.charAt(end))) {
+      joints.push(length);
+    }
+    cursor = end;
+  }
+  return cursor === 0 ? scanText(text, []) : scanText(`${parts.join('')}${text.slice(cursor)}`, joints);
+}
+
+/** Applies edits that are in order and do not overlap, and moves the joints outside them along. */
+function applyEdits(source: ScanText, edits: readonly Edit[]): ScanText {
+  if (edits.length === 0) {
+    return source;
+  }
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const edit of edits) {
+    parts.push(source.text.slice(cursor, edit.start), edit.replacement);
+    cursor = edit.end;
+  }
+  const joints: number[] = [];
+  let passed = 0;
+  let shift = 0;
+  for (const joint of source.joints) {
+    let edit = edits[passed];
+    while (edit !== undefined && edit.end < joint) {
+      shift += edit.replacement.length - (edit.end - edit.start);
+      passed += 1;
+      edit = edits[passed];
+    }
+    if (edit === undefined || edit.start > joint) {
+      joints.push(joint + shift);
+    }
+  }
+  return scanText(`${parts.join('')}${source.text.slice(cursor)}`, joints);
+}
+
+/** How many of the first `length` ascending values are below `limit`. */
+function countBelow(length: number, limit: number, valueAt: (index: number) => number): number {
+  let low = 0;
+  let high = length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (valueAt(middle) < limit) {
+      low = middle + 1;
+    } else {
+      high = middle;
+    }
+  }
+  return low;
+}
+
+/** One part of a pattern source: a boundary, an escape, a class, a group mark, a quantifier or a character. */
+const PATTERN_PART = /\\.|\[(?:\\.|[^\]\\])*\]|\(\?<?[:=!]|\{\d+(?:,\d*)?\}|[^]/g;
+/** The parts that match no character themselves. */
+const PATTERN_STRUCTURE = /^(?:\\b|\(.*|[)|?*+]|\{.+)$/;
+
+/** The same pattern for marked text: a joint mark may follow every character of a match. */
+function jointPattern(pattern: RegExp): RegExp {
+  const source = pattern.source.replace(PATTERN_PART, (part) =>
+    PATTERN_STRUCTURE.test(part) ? part : `(?:${part}${JOINT_MARK}?)`,
+  );
+  return new RegExp(source, `${pattern.flags}g`);
+}
+
+/** One match of a rule pattern, as a span of the text without joint marks. */
+interface RuleMatch {
+  readonly start: number;
+  readonly end: number;
+}
+
+/**
+ * A search for a rule pattern from a given index on. Only a pattern with a word
+ * boundary reads the marked text; every index outside refers to the plain text.
+ */
+function ruleSearch(source: ScanText, rule: OrchestratorRedactionRule): (from: number) => RuleMatch | undefined {
+  const { text, joints, marked } = source;
+  if (joints.length === 0 || !rule.pattern.source.includes(String.raw`\b`)) {
+    const pattern = new RegExp(rule.pattern.source, `${rule.pattern.flags}g`);
+    return (from) => {
+      pattern.lastIndex = from;
+      const match = pattern.exec(text);
+      return match === null ? undefined : { start: match.index, end: match.index + match[0].length };
+    };
+  }
+  const pattern = jointPattern(rule.pattern);
+  const plain = (index: number): number =>
+    index - countBelow(joints.length, index, (joint) => (joints[joint] ?? 0) + joint);
+  return (from) => {
+    pattern.lastIndex = from + countBelow(joints.length, from, (joint) => joints[joint] ?? 0);
+    const match = pattern.exec(marked);
+    return match === null ? undefined : { start: plain(match.index), end: plain(match.index + match[0].length) };
+  };
+}
+
 /** Whether a bounded match stopped while the credential shape could continue. */
-function isOverlongMatch(rule: OrchestratorRedactionRule, text: string, match: RegExpExecArray): boolean {
+function isOverlongMatch(rule: OrchestratorRedactionRule, text: string, match: RuleMatch): boolean {
   const continuation = rule.continuation;
   if (continuation === undefined) {
     return false;
   }
-  const end = match.index + match[0].length;
-  if (end >= text.length || !continuation.test(text.charAt(end))) {
+  if (match.end >= text.length || !continuation.test(text.charAt(match.end))) {
     return false;
   }
-  return rule.complete === undefined || !rule.complete.test(match[0]);
+  return rule.complete === undefined || !rule.complete.test(text.slice(match.start, match.end));
 }
 
 const MAX_ASSIGNMENT_NAME_LENGTH = 1024;
@@ -305,6 +517,27 @@ function consumeAssignmentValue(text: string, start: number): AssignmentValue {
   return consumeUnquotedAssignmentValue(text, start);
 }
 
+/** Whether an unquoted value after this name is the whole rest of its line, blanks included. */
+function readsWholeLine(name: string, operator: string): boolean {
+  return operator === ':' && /passphrase/i.test(name);
+}
+
+function isLineBreak(character: string): boolean {
+  return character === '\r' || character === '\n';
+}
+
+/** Consumes the rest of a line, from `start` on. */
+function consumeLine(text: string, start: number): AssignmentValue {
+  let index = start;
+  while (index < text.length && !isLineBreak(text.charAt(index))) {
+    if (index - start >= MAX_ASSIGNMENT_VALUE_LENGTH) {
+      return { end: index, overlong: true };
+    }
+    index += 1;
+  }
+  return { end: index, overlong: false };
+}
+
 /** The names that count before an equals sign. */
 const EQUALS_NAME = /TOKEN|SECRET|PASSWORD|KEY/i;
 /** The names that count before a colon; a plain `key: value` in prose stays. */
@@ -344,6 +577,9 @@ function skipBack(text: string, index: number, accepts: (character: string) => b
 
 /** Whether a name counts before this operator. */
 function isSensitiveName(name: string, operator: string): boolean {
+  if (isCredentialAssignmentName(name, operator)) {
+    return true;
+  }
   return operator === ':' ? COLON_NAME.test(name) || SECRET_WORD.test(name) : EQUALS_NAME.test(name);
 }
 
@@ -437,50 +673,75 @@ function isCaseLabel(text: string, header: NamedHeader, value: string): boolean 
   return header.quoted && CASE_BODY.test(value) && /\bcase[ \t]{1,8}$/.test(text.slice(Math.max(0, header.start - 16), header.start));
 }
 
+/** The value after a named operator, and where the search for further names goes on. */
+interface NamedValue extends AssignmentValue {
+  readonly next: number;
+  /** The end of the unquoted run that this value belongs to. */
+  readonly unquotedEnd: number;
+}
+
 /**
- * Replaces every named value. An unquoted value is searched again for further
- * names, because a quoted value with blanks may begin inside it; spans that
- * touch become one marker, and the end of the unquoted run is read only once.
+ * Consumes the value that starts at `start`. An unquoted value is searched again
+ * for further names, because a quoted value with blanks may begin inside it; the
+ * end of the unquoted run is read only once.
  */
-function applyNamedValueRule(text: string, rule: OrchestratorRedactionRule): { readonly text: string; readonly count: number } {
-  const pattern = new RegExp(rule.pattern.source, 'g');
-  const parts: string[] = [];
-  let cursor = 0;
-  let count = 0;
+function consumeNamedValue(text: string, start: number, wholeLine: boolean, unquotedEnd: number): NamedValue {
+  const slashes = openingSlashes(text, start);
+  if (slashes >= 0) {
+    const value =
+      slashes === 0
+        ? consumeQuotedAssignmentValue(text, start, text.charAt(start))
+        : consumeEscapedQuotedValue(text, start + slashes + 1, text.charAt(start + slashes), slashes);
+    return { ...value, next: value.end, unquotedEnd };
+  }
+  if (start < unquotedEnd && !wholeLine) {
+    return { end: unquotedEnd, overlong: false, next: start, unquotedEnd };
+  }
+  const value = wholeLine ? consumeLine(text, start) : consumeAssignmentValue(text, start);
+  const end = Math.max(value.end, unquotedEnd);
+  return { end, overlong: value.overlong, next: start, unquotedEnd: end };
+}
+
+/** What a scan over the whole text decides: its edits in order, and whether the text fails closed after them. */
+interface ScanEdits {
+  readonly edits: readonly Edit[];
+  readonly failed: boolean;
+}
+
+/** Finds every named value; spans that touch become one edit. */
+function namedValueEdits(text: string): ScanEdits {
+  const pattern = /[=:]/g;
+  const edits: Edit[] = [];
   let unquotedEnd = 0;
+  let lineEnd = 0;
   for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
     const header = readNamedHeader(text, match.index);
     if (header?.overlong === true) {
-      return { text: `[redacted:${rule.name}]`, count: count + 1 };
+      return { edits, failed: true };
     }
     if (header === undefined || !isSensitiveName(header.name, match[0])) {
       continue;
     }
     const start = namedValueStart(text, match.index);
-    const slashes = openingSlashes(text, start);
-    let value: AssignmentValue = { end: unquotedEnd, overlong: false };
-    if (slashes > 0) {
-      value = consumeEscapedQuotedValue(text, start + slashes + 1, text.charAt(start + slashes), slashes);
-    } else if (slashes === 0) {
-      value = consumeQuotedAssignmentValue(text, start, text.charAt(start));
-    } else if (start >= unquotedEnd) {
-      value = consumeAssignmentValue(text, start);
-    }
+    const wholeLine = readsWholeLine(header.name, match[0]);
+    const value = consumeNamedValue(text, start, wholeLine && start >= lineEnd, unquotedEnd);
     if (value.overlong) {
-      return { text: `[redacted:${rule.name}]`, count: count + 1 };
+      return { edits, failed: true };
     }
     if (isCaseLabel(text, header, text.slice(start, value.end))) {
       continue;
     }
-    if (count === 0 || header.start >= cursor) {
-      parts.push(text.slice(cursor, header.start), `[redacted:${rule.name}]`);
-      count += 1;
+    const last = edits.at(-1);
+    if (last === undefined || header.start >= last.end) {
+      edits.push({ start: header.start, end: value.end, replacement: '[redacted:named-value]' });
+    } else {
+      edits[edits.length - 1] = { ...last, end: Math.max(last.end, value.end) };
     }
-    cursor = Math.max(cursor, value.end);
-    unquotedEnd = slashes < 0 ? value.end : unquotedEnd;
-    pattern.lastIndex = slashes < 0 ? start : value.end;
+    unquotedEnd = value.unquotedEnd;
+    lineEnd = wholeLine ? unquotedEnd : lineEnd;
+    pattern.lastIndex = value.next;
   }
-  return { text: count === 0 ? text : `${parts.join('')}${text.slice(cursor)}`, count };
+  return { edits, failed: false };
 }
 
 /**
@@ -509,14 +770,10 @@ function carriedMark(span: string): string {
   return span.includes(OPEN_VALUE) ? ([...span.matchAll(OPEN_VALUE_PATTERN)].at(-1)?.[0] ?? '') : '';
 }
 
-/** Removes the rest of every open backtick value with its mark; an overlong one fails closed. */
-function closeOpenValues(text: string): string {
-  if (!text.includes(OPEN_VALUE)) {
-    return text;
-  }
+/** Finds the rest of every open backtick value, with its mark. */
+function openValueEdits(text: string): ScanEdits {
   const pattern = new RegExp(OPEN_VALUE_PATTERN.source, 'g');
-  const parts: string[] = [];
-  let cursor = 0;
+  const edits: Edit[] = [];
   for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
     const slashes = match[1]?.length ?? 0;
     const start = match.index + match[0].length;
@@ -525,13 +782,12 @@ function closeOpenValues(text: string): string {
         ? consumeQuotedAssignmentValue(text, start - 1, '`')
         : consumeEscapedQuotedValue(text, start, '`', slashes);
     if (value.overlong) {
-      return '[redacted:named-value]';
+      return { edits, failed: true };
     }
-    parts.push(text.slice(cursor, match.index));
-    cursor = value.end;
+    edits.push({ start: match.index, end: value.end, replacement: '' });
     pattern.lastIndex = value.end;
   }
-  return `${parts.join('')}${text.slice(cursor)}`;
+  return { edits, failed: false };
 }
 
 const MAX_URL_SCHEME_LENGTH = 64;
@@ -567,9 +823,9 @@ function readUrlScheme(text: string, markerIndex: number): UrlScheme {
       return { start: index + 1, valid: false, overlong: true };
     }
   }
-  const start = index + 1;
-  const valid = length > 0 && /[A-Za-z]/.test(text.charAt(start));
-  return { start, valid, overlong: false };
+  // A scheme starts with a letter; what stands before the first one belongs to the text around the URL.
+  const letter = text.slice(index + 1, markerIndex).search(/[A-Za-z]/);
+  return { start: index + 1 + Math.max(letter, 0), valid: letter >= 0, overlong: false };
 }
 
 /** One URL segment, read up to its delimiter. */
@@ -651,23 +907,175 @@ function consumeCredentialUrl(text: string, start: number): CredentialUrl {
   return { end: remainder.end, matched: true, overlong: remainder.overlong };
 }
 
+const MAX_AUTHORIZATION_VALUE_LENGTH = 4096;
+
+interface AuthorizationValue {
+  readonly start: number;
+  readonly end: number;
+  readonly overlong: boolean;
+}
+
+const REDACTION_MARKER_PATTERN = /\[redacted:(?:bearer-token|basic-credential)\]/;
+/** What ends a quoted value whose name is quoted too: the next part of the same structure. */
+const NEXT_STRUCTURE_PART = /(?:\s|\\+[nrt])*[,;)}\]]/y;
+/** The rest of a line that holds nothing but closing punctuation. */
+const ONLY_CLOSERS = /^[\s,;)}\]\\"'`]*$/;
+
+/** Whether a character may stand between an authorization name and its operator. */
+function isAuthorizationNameTail(character: string): boolean {
+  return isBlank(character) || isBackslash(character) || isQuote(character) || character === ']';
+}
+
+/** The index after the line break at `index`. */
+function afterLineBreak(text: string, index: number): number {
+  return text.startsWith('\r\n', index) ? index + 2 : index + 1;
+}
+
+/** The first index from `start` on that holds no blank. */
+function skipBlanks(text: string, start: number): number {
+  let index = start;
+  while (index < text.length && isBlank(text.charAt(index))) {
+    index += 1;
+  }
+  return index;
+}
+
+/**
+ * The index of the operator after an authorization name, or -1 when none follows.
+ */
+function authorizationOperator(text: string, afterName: number): number {
+  let index = afterName;
+  while (index < text.length && isAuthorizationNameTail(text.charAt(index))) {
+    index += 1;
+  }
+  return text.charAt(index) === ':' || text.charAt(index) === '=' ? index : -1;
+}
+
+/** The index where the value after an operator starts, on the same line or on the next one. */
+function authorizationValueStart(text: string, operator: number): number {
+  const index = skipBlanks(text, operator + 1);
+  return isLineBreak(text.charAt(index)) ? skipBlanks(text, afterLineBreak(text, index)) : index;
+}
+
+/**
+ * Consumes a bare header value from `from` on, up to the end of its line and over
+ * every folded line, which starts with a blank. The bound counts from `start`.
+ */
+function consumeBareAuthorizationValue(text: string, start: number, from = start): AuthorizationValue {
+  let index = from;
+  while (index < text.length) {
+    if (isLineBreak(text.charAt(index)) && !isBlank(text.charAt(afterLineBreak(text, index)))) {
+      break;
+    }
+    if (index - start >= MAX_AUTHORIZATION_VALUE_LENGTH) {
+      return { start, end: index, overlong: true };
+    }
+    index += 1;
+  }
+  return { start, end: index, overlong: false };
+}
+
+/** Whether a quoted header value is complete at `end`, so that nothing after it belongs to it. */
+function endsAfterQuote(text: string, end: number, quotedName: boolean): boolean {
+  NEXT_STRUCTURE_PART.lastIndex = end;
+  return quotedName && NEXT_STRUCTURE_PART.test(text);
+}
+
+/**
+ * Consumes a quoted header value up to its closing quote. Further text after the
+ * quote belongs to the value too, unless it is closing punctuation or, after a
+ * quoted name, the next part of the structure.
+ */
+function consumeQuotedAuthorizationValue(
+  text: string,
+  start: number,
+  quote: string,
+  opened: number,
+  quotedName: boolean,
+): AuthorizationValue {
+  let index = start;
+  let slashes = 0;
+  while (index < text.length) {
+    const character = text.charAt(index);
+    if (character === quote && closesEscapedValue(slashes, opened)) {
+      const content = { start, end: index - slashes, overlong: false };
+      if (endsAfterQuote(text, index + 1, quotedName)) {
+        return content;
+      }
+      const line = consumeBareAuthorizationValue(text, start, index + 1);
+      return ONLY_CLOSERS.test(text.slice(index + 1, line.end)) ? content : line;
+    }
+    if (index - start >= MAX_AUTHORIZATION_VALUE_LENGTH) {
+      return { start, end: index, overlong: true };
+    }
+    slashes = isBackslash(character) ? slashes + 1 : 0;
+    index += 1;
+  }
+  return { start, end: index, overlong: false };
+}
+
+/**
+ * Decides what one authorization header match does. Only the value is
+ * replaced. A value that is exactly one bearer or basic marker stays, also with
+ * a closing quote behind it. A larger value that holds such a marker is replaced
+ * by it as a whole, so those rules keep their own marks; an overlong value fails
+ * the whole text closed. The scan goes on after the value, so each character is
+ * read for one header only.
+ */
+function authorizationHeaderStep(text: string, match: RuleMatch): RuleStep {
+  const operator = authorizationOperator(text, match.end);
+  if (operator < 0) {
+    return skipStep(match);
+  }
+  const start = authorizationValueStart(text, operator);
+  const slashes = openingSlashes(text, start);
+  const quotedName = /["'`]/.test(text.slice(match.end, operator));
+  const value =
+    slashes < 0
+      ? consumeBareAuthorizationValue(text, start)
+      : consumeQuotedAuthorizationValue(text, start + slashes + 1, text.charAt(start + slashes), slashes, quotedName);
+  if (value.overlong) {
+    return { kind: 'fail-closed' };
+  }
+  const content = text.slice(value.start, value.end).trim();
+  const marker = REDACTION_MARKER_PATTERN.exec(content)?.[0];
+  const rest = marker !== undefined && content.startsWith(marker) ? content.slice(marker.length) : content;
+  if (content === '' || (rest !== content && /^\\*["'`]?$/.test(rest))) {
+    return { kind: 'skip', next: Math.max(value.end, match.end) };
+  }
+  return redactStep(value.start, value.end, value.end, marker);
+}
+
 /**
  * What one rule step decides about the text: replace one span, leave the
  * text alone and move the scan on, or fail the whole text closed.
  */
 type RuleStep =
-  | { readonly kind: 'redact'; readonly start: number; readonly end: number; readonly next: number; readonly mark?: string }
+  | {
+      readonly kind: 'redact';
+      readonly start: number;
+      readonly end: number;
+      readonly next: number;
+      readonly mark?: string;
+      readonly replacement?: string;
+    }
   | { readonly kind: 'skip'; readonly next: number }
   | { readonly kind: 'fail-closed' };
 
 /** A step that leaves the text untouched and moves the scan one character on. */
-function skipStep(match: RegExpExecArray): RuleStep {
-  return { kind: 'skip', next: match.index + 1 };
+function skipStep(match: RuleMatch): RuleStep {
+  return { kind: 'skip', next: match.start + 1 };
 }
 
-/** A step that replaces one span with the rule's marker. */
-function redactStep(start: number, end: number, next: number): RuleStep {
-  return { kind: 'redact', start, end, next };
+/** A step that replaces one span with the rule's marker or a supplied marker. */
+function redactStep(start: number, end: number, next: number, replacement?: string): RuleStep {
+  return {
+    kind: 'redact',
+    start,
+    end,
+    next,
+    ...(replacement === undefined ? {} : { replacement }),
+  };
 }
 
 /**
@@ -675,9 +1083,9 @@ function redactStep(start: number, end: number, next: number): RuleStep {
  * credentials is skipped; an overlong scheme or credential fails the whole
  * text closed.
  */
-function credentialUrlStep(text: string, match: RegExpExecArray): RuleStep {
-  const scheme = readUrlScheme(text, match.index);
-  const url = consumeCredentialUrl(text, match.index + match[0].length);
+function credentialUrlStep(text: string, match: RuleMatch): RuleStep {
+  const scheme = readUrlScheme(text, match.start);
+  const url = consumeCredentialUrl(text, match.end);
   if (!url.matched) {
     return skipStep(match);
   }
@@ -693,88 +1101,142 @@ function credentialUrlStep(text: string, match: RegExpExecArray): RuleStep {
   return redactStep(scheme.start, url.end, url.end);
 }
 
+/** Whether one assignment rule reads this name before this operator. */
+function matchesAssignmentName(rule: OrchestratorRedactionRule, name: string, operator: string): boolean {
+  const check = rule.assignmentNameCheck;
+  if (check !== undefined) {
+    return check(name, operator);
+  }
+  const pattern = rule.assignmentName;
+  return pattern !== undefined && pattern.test(name);
+}
+
 /**
  * Decides what one assignment match does. An assignment whose name does not
  * match the rule is skipped; an overlong name fails the text closed only
  * when the rule asks for it, and an overlong value always fails it closed.
  */
-function assignmentStep(rule: OrchestratorRedactionRule, text: string, match: RegExpExecArray): RuleStep {
-  const header = readAssignmentHeader(text, match.index);
+function assignmentStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatch): RuleStep {
+  const header = readAssignmentHeader(text, match.start);
   if (header.overlong) {
     if (rule.failOnLongName === true) {
       return { kind: 'fail-closed' };
     }
     return skipStep(match);
   }
-  const namePattern = rule.assignmentName;
-  if (namePattern === undefined || !namePattern.test(header.name)) {
+  const operator = text.charAt(match.start);
+  if (!matchesAssignmentName(rule, header.name, operator)) {
     return skipStep(match);
   }
   const value = consumeAssignmentValue(text, header.valueStart);
-  if (value.overlong) {
+  const line = readsWholeLine(header.name, operator) ? consumeLine(text, header.valueStart) : value;
+  if (value.overlong || line.overlong) {
     return { kind: 'fail-closed' };
   }
-  const mark = openValueMark(text, header.valueStart, value.end);
-  return { kind: 'redact', start: header.nameStart, end: value.end, next: value.end, mark };
+  const end = Math.max(value.end, line.end);
+  const mark = openValueMark(text, header.valueStart, end);
+  return { kind: 'redact', start: header.nameStart, end, next: end, mark };
 }
 
 /**
  * Decides what one plain match does. A match that stopped while the
  * credential shape could continue fails the whole text closed.
  */
-function plainStep(rule: OrchestratorRedactionRule, text: string, match: RegExpExecArray): RuleStep {
-  const end = match.index + match[0].length;
+function plainStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatch): RuleStep {
   if (isOverlongMatch(rule, text, match)) {
     return { kind: 'fail-closed' };
   }
-  if (match[0].length === 0) {
-    return redactStep(match.index, end, match.index + 1);
-  }
-  return redactStep(match.index, end, end);
+  return redactStep(match.start, match.end, Math.max(match.end, match.start + 1));
 }
 
 /** Dispatches one match to the rule shape that owns it. */
-function ruleStep(rule: OrchestratorRedactionRule, text: string, match: RegExpExecArray): RuleStep {
+function ruleStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatch): RuleStep {
   if (rule.credentialUrl === true) {
     return credentialUrlStep(text, match);
   }
   if (rule.assignment === true) {
     return assignmentStep(rule, text, match);
   }
+  if (rule.authorizationHeader === true) {
+    return authorizationHeaderStep(text, match);
+  }
   return plainStep(rule, text, match);
 }
 
-/** Applies one rule and returns the rewritten text plus its match count. */
-function applyRule(text: string, rule: OrchestratorRedactionRule): { readonly text: string; readonly count: number } {
-  if (rule.namedValue === true) {
-    return applyNamedValueRule(text, rule);
-  }
-  const flags = rule.pattern.flags.replace(/g/g, '');
-  const pattern = new RegExp(rule.pattern.source, `${flags}g`);
-  const parts: string[] = [];
-  let cursor = 0;
-  let count = 0;
-
-  while (true) {
-    const match = pattern.exec(text);
-    if (match === null) {
-      break;
-    }
-    const step = ruleStep(rule, text, match);
+/** Finds every authorization header from its name to the end of its value. */
+function authorizationHeaderEdits(text: string): ScanEdits {
+  const pattern = /authorization/gi;
+  const edits: Edit[] = [];
+  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+    const step = authorizationHeaderStep(text, { start: match.index, end: match.index + match[0].length });
     if (step.kind === 'fail-closed') {
-      return { text: `[redacted:${rule.name}]`, count: count + 1 };
+      return { edits, failed: true };
     }
     pattern.lastIndex = step.next;
+    if (step.kind === 'redact') {
+      edits.push({ start: match.index, end: step.end, replacement: '' });
+    }
+  }
+  return { edits, failed: false };
+}
+
+/**
+ * The scans whose spans one rule must take to their end when it takes their
+ * beginning into its own span: a password value may begin with a named value or
+ * with an authorization header, and a header value with a named value.
+ */
+function coveredScans(rule: OrchestratorRedactionRule, text: string): readonly ScanEdits[] {
+  if (rule.assignmentNameCheck !== undefined) {
+    return [namedValueEdits(text), authorizationHeaderEdits(text)];
+  }
+  return rule.authorizationHeader === true ? [namedValueEdits(text)] : [];
+}
+
+/** The end of a span, moved to the end of the last covered span that begins inside it. */
+function coveringEnd(scans: readonly ScanEdits[], end: number): number {
+  let covered = end;
+  for (const { edits } of scans) {
+    const last = edits[countBelow(edits.length, end, (index) => edits[index]?.start ?? 0) - 1];
+    covered = Math.max(covered, last?.end ?? 0);
+  }
+  return covered;
+}
+
+/** Finds every edit of one rule. */
+function ruleEdits(source: ScanText, rule: OrchestratorRedactionRule): ScanEdits {
+  const { text } = source;
+  if (rule.namedValue === true) {
+    return namedValueEdits(text);
+  }
+  const search = ruleSearch(source, rule);
+  let covered: readonly ScanEdits[] | undefined;
+  const edits: Edit[] = [];
+  let next = 0;
+  for (let match = search(next); match !== undefined; match = search(next)) {
+    const step = ruleStep(rule, text, match);
+    if (step.kind === 'fail-closed') {
+      return { edits, failed: true };
+    }
+    next = step.next;
     if (step.kind === 'skip') {
       continue;
     }
-    parts.push(text.slice(cursor, step.start));
-    parts.push(`[redacted:${rule.name}]${step.mark || carriedMark(text.slice(step.start, step.end))}`);
-    cursor = step.end;
-    count += 1;
+    covered ??= coveredScans(rule, text);
+    if (covered.some((scan) => scan.failed)) {
+      return { edits, failed: true };
+    }
+    const end = coveringEnd(covered, step.end);
+    next = Math.max(next, end);
+    const marker = step.replacement ?? `[redacted:${rule.name}]`;
+    const mark = step.mark || carriedMark(text.slice(step.start, end));
+    edits.push({ start: step.start, end, replacement: `${marker}${mark}` });
   }
+  return { edits, failed: false };
+}
 
-  return { text: count === 0 ? text : `${parts.join('')}${text.slice(cursor)}`, count };
+/** Applies the edits of one scan; a scan that failed closed leaves only the marker of its rule. */
+function applyScan(source: ScanText, scan: ScanEdits, name: string): ScanText {
+  return scan.failed ? scanText(`[redacted:${name}]`, []) : applyEdits(source, scan.edits);
 }
 
 /** The UTF-8 byte length of the code point beginning at `index`. */
@@ -817,28 +1279,35 @@ function truncateUtf8(text: string, maxBytes: number): { readonly text: string; 
 
 /**
  * Redacts every rule match in `text`, then cuts the result at `maxBytes` on a
- * code-point boundary. A non-string or a cap that is not a positive safe
- * integer returns the fixed empty/truncated refusal. The function is total and
- * never throws.
+ * code-point boundary. Control and invisible characters are removed before
+ * any rule runs, without counting as a redaction. A non-string, an input past
+ * the scan bound or a cap that is not a positive safe integer returns the fixed
+ * empty/truncated refusal. The function is total and never throws.
  */
 export function redactOrchestratorText(text: unknown, maxBytes: unknown): OrchestratorRedactionResult {
   try {
-    if (typeof text !== 'string' || !Number.isSafeInteger(maxBytes) || (maxBytes as number) <= 0) {
+    if (
+      typeof text !== 'string' ||
+      text.length > MAX_REDACTION_INPUT_LENGTH ||
+      !Number.isSafeInteger(maxBytes) ||
+      (maxBytes as number) <= 0
+    ) {
       return INVALID_REDACTION_RESULT;
     }
 
-    let redacted = text;
+    let redacted = removeInvisibleCharacters(text);
     let redactions = 0;
     for (const rule of ORCHESTRATOR_REDACTION_RULES) {
       if (rule.name === 'basic-credential') {
-        redacted = closeOpenValues(redacted);
+        const open = openValueEdits(redacted.text);
+        redacted = applyScan(redacted, open, 'named-value');
       }
-      const applied = applyRule(redacted, rule);
-      redacted = applied.text;
-      redactions += applied.count;
+      const scan = ruleEdits(redacted, rule);
+      redacted = applyScan(redacted, scan, rule.name);
+      redactions += scan.edits.length + (scan.failed ? 1 : 0);
     }
 
-    const bounded = truncateUtf8(redacted, maxBytes as number);
+    const bounded = truncateUtf8(redacted.text, maxBytes as number);
     return {
       text: bounded.text,
       redactions,
