@@ -108,13 +108,23 @@ describe("Console page wiring", () => {
     expect(client).toContain("filterTailEvents(buffer,");
     expect(client).toContain("<Switch");
     expect(client).toContain("onChange={setFollowing}");
-    expect(client).toContain("findNextError(buffer,");
-    expect(client).toContain("findPreviousError(buffer,");
     expect(client).toContain("formatPlainTextCopy(row)");
     expect(client).toContain("setAttemptFilter(event.target.value)");
     expect(client).toContain("setKindFilter(event.target.value)");
     expect(client).toContain("scrollIntoView");
     expect(client).not.toContain("onConfirm");
+  });
+
+  it("jumps only to error rows that the active filters show", () => {
+    const start = client.indexOf("function jumpError(");
+    expect(start).toBeGreaterThan(-1);
+    const end = client.indexOf("\n  function pauseOnScrollUp", start);
+    expect(end).toBeGreaterThan(start);
+    const jumpBody = client.slice(start, end);
+    expect(jumpBody).toContain("visible.filter(({ row }) => isErrorRow(row))");
+    expect(jumpBody).not.toContain("findNextError(buffer");
+    expect(jumpBody).not.toContain("findPreviousError(buffer");
+    expect(jumpBody).toContain("document.getElementById(rowDomId(found.index))");
   });
 
   it("handles a refused clipboard", () => {

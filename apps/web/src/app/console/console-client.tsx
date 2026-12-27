@@ -15,8 +15,6 @@ import {
 } from "@fleet/ui";
 import {
   filterTailEvents,
-  findNextError,
-  findPreviousError,
   formatPlainTextCopy,
   isErrorRow,
   type ConsolePhase,
@@ -258,14 +256,15 @@ export function ConsoleClient({
     if (buffer === null) {
       return;
     }
+    const errorRows = visible.filter(({ row }) => isErrorRow(row));
     const found = forward
-      ? findNextError(buffer, errorIndex === null ? 0 : errorIndex + 1)
-      : findPreviousError(buffer, errorIndex === null ? buffer.rows.length : errorIndex);
-    if (found === null) {
+      ? errorRows.find(({ index }) => errorIndex === null || index > errorIndex)
+      : [...errorRows].reverse().find(({ index }) => errorIndex === null || index < errorIndex);
+    if (found === undefined) {
       return;
     }
-    setErrorIndex(found);
-    document.getElementById(rowDomId(found))?.scrollIntoView({ block: "center" });
+    setErrorIndex(found.index);
+    document.getElementById(rowDomId(found.index))?.scrollIntoView({ block: "center" });
   }
 
   function pauseOnScrollUp(): void {
