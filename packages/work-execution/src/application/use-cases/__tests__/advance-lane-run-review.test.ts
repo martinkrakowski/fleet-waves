@@ -4290,6 +4290,7 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
   async function roundOneHarness(
     priorVerdict: 'failed' | 'passed' | 'none' = 'failed',
     recordAnswer: RecordOutOfScopeResult | 'throw' = { outcome: 'recorded' },
+    priorFindings: readonly ReviewRequestFinding[] = PRIOR_FINDINGS,
   ): Promise<{ harness: Harness; recorded: RecordOutOfScopeRequest[] }> {
     const harness = await makeHarness(
       runRecord({ round: 1, attemptIds: ['attempt-example-1', FIX_ATTEMPT_ID] }),
@@ -4313,7 +4314,7 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
                   reviewerModel: 'review-model-1',
                   candidateHeadSha: COMMIT_A,
                   verdict: priorVerdict,
-                  findings: PRIOR_FINDINGS,
+                  findings: priorFindings,
                 },
               }
             : { outcome: 'not-found' as const },
@@ -4362,6 +4363,29 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
         { findingId: 'rcpt-prior:f-1', severity: 'major', filePath: 'src/a.ts', line: 3, summary: 'old defect in the parser' },
       ],
     });
+  });
+
+  it('lists the major of an earlier review whose verdict word was passed', async () => {
+    const { harness } = await roundOneHarness('passed');
+    answerWith(harness, [RESOLVED]);
+    await advance(harness);
+    expect(harness.reviewRequests).toHaveLength(1);
+    expect(harness.reviewRequests[0]?.reReview).toEqual({
+      fixBaseSha: COMMIT_A,
+      priorFindings: [
+        { findingId: 'rcpt-prior:f-1', severity: 'major', filePath: 'src/a.ts', line: 3, summary: 'old defect in the parser' },
+      ],
+    });
+  });
+
+  it('an earlier passed review with minors only asks for no scoped review', async () => {
+    const minors = PRIOR_FINDINGS.filter((finding) => finding.severity === 'minor');
+    expect(minors).toHaveLength(1);
+    const { harness } = await roundOneHarness('passed', { outcome: 'recorded' }, minors);
+    answerWith(harness, [], 'passed');
+    await advance(harness);
+    expect(harness.reviewRequests).toHaveLength(1);
+    expect(harness.reviewRequests[0]).not.toHaveProperty('reReview');
   });
 
   it('takes the reserved scope of a fix round from the original brief, never from the handover around it', async () => {
