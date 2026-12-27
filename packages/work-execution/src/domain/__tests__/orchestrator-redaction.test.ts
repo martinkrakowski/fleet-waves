@@ -232,6 +232,7 @@ describe('orchestrator redaction', () => {
   });
 
   it('refuses a byte cap that is not a positive safe integer', () => {
+    expect(redactOrchestratorText('value', 64)).toEqual({ text: 'value', redactions: 0, truncated: false });
     for (const cap of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
       expect(() => redactOrchestratorText('value', cap)).not.toThrow();
       expect(redactOrchestratorText('value', cap)).toEqual({
@@ -243,6 +244,7 @@ describe('orchestrator redaction', () => {
   });
 
   it('refuses text that is not a string without throwing', () => {
+    expect(redactOrchestratorText('value', 64)).toEqual({ text: 'value', redactions: 0, truncated: false });
     for (const value of [null, undefined, 7, {}, [], { length: 4, 0: 'a', 1: 'b', 2: 'c', 3: 'd' }]) {
       expect(() => redactOrchestratorText(value as never, 64)).not.toThrow();
       expect(redactOrchestratorText(value as never, 64)).toEqual({
@@ -686,6 +688,11 @@ describe('orchestrator redaction', () => {
   });
 
   it('returns the fixed typed refusal for null, missing fields, wrong types and array-like objects without throwing', () => {
+    expect(redactOrchestratorText(`db_pass: ${hidden}`, 4096)).toEqual({
+      text: '[redacted:credential-assignment]',
+      redactions: 1,
+      truncated: false,
+    });
     const reserved = Object.assign(Object.create(null) as Record<string, unknown>, {
       ['__proto__']: 'value',
       constructor: 'value',
@@ -710,26 +717,45 @@ describe('orchestrator redaction', () => {
 
   it('stays linear on many near misses of the new rules', () => {
     const short = 'A'.repeat(19);
-    const units = [
-      `pk${'-'}${short} `,
-      `rk${'-'}${short} `,
-      `xox${'s-'}${'A'.repeat(9)} `,
-      `gl${'pat-'}${short} `,
-      'Authorization: ',
-      'Proxy-Authorization=',
-      `Authorization: ${['Di', 'gest'].join('')} short `,
-      'pass: 3 findings ',
-      'first-pass: 3 findings ',
+    type Expected = { readonly text: string; readonly redactions: number; readonly truncated: boolean };
+    const unchanged = (text: string): Expected => ({ text, redactions: 0, truncated: false });
+    const overlongHeader = (): Expected => ({
+      text: '[redacted:authorization-header]',
+      redactions: 1,
+      truncated: false,
+    });
+    const cases: ReadonlyArray<{ readonly unit: string; readonly expected: (text: string) => Expected }> = [
+      { unit: `pk${'-'}${short} `, expected: unchanged },
+      { unit: `rk${'-'}${short} `, expected: unchanged },
+      { unit: `xox${'s-'}${'A'.repeat(9)} `, expected: unchanged },
+      { unit: `gl${'pat-'}${short} `, expected: unchanged },
+      { unit: 'Authorization: ', expected: overlongHeader },
+      { unit: 'Proxy-Authorization=', expected: overlongHeader },
+      { unit: `Authorization: ${['Di', 'gest'].join('')} short `, expected: overlongHeader },
+      { unit: 'pass: 3 findings ', expected: unchanged },
+      { unit: 'first-pass: 3 findings ', expected: unchanged },
     ];
-    const elapsed = (unit: string, length: number): number => {
+    const elapsed = (
+      unit: string,
+      length: number,
+      expected: (text: string) => Expected,
+    ): number => {
       const text = unit.repeat(Math.ceil(length / unit.length));
       const started = performance.now();
-      redactOrchestratorText(text, 65_536);
-      return performance.now() - started;
+      const result = redactOrchestratorText(text, 1_048_576);
+      const measured = performance.now() - started;
+      expect(result, JSON.stringify(unit.slice(0, 40))).toEqual(expected(text));
+      return measured;
     };
-    for (const unit of units) {
-      const shortElapsed = Math.min(elapsed(unit, 65_536), elapsed(unit, 65_536));
-      const long = Math.min(elapsed(unit, 524_288), elapsed(unit, 524_288));
+    for (const { unit, expected } of cases) {
+      const shortElapsed = Math.min(
+        elapsed(unit, 65_536, expected),
+        elapsed(unit, 65_536, expected),
+      );
+      const long = Math.min(
+        elapsed(unit, 524_288, expected),
+        elapsed(unit, 524_288, expected),
+      );
       expect(long, JSON.stringify(unit.slice(0, 40))).toBeLessThan(Math.max(shortElapsed, 10) * 30);
     }
   }, 60_000);
