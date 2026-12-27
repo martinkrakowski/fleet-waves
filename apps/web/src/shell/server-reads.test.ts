@@ -5,6 +5,9 @@
  * the sidebar, layout and lanes page share one read of each resource, and
  * every labelled fallback stays intact when a shared read fails.
  */
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createServerReads } from "./server-reads";
 import { loadProjectNav } from "./project-nav-data";
@@ -15,9 +18,10 @@ import {
   getProjectAttemptCounts,
   totalAttemptsCount,
 } from "../fixtures/station-fixture";
-import type {
-  FleetWebApiClient,
-  LiveEndpointResult,
+import {
+  createFleetWebApiClient,
+  type FleetWebApiClient,
+  type LiveEndpointResult,
 } from "../lib/api-client";
 
 const NOW = "2026-10-25T09:00:00Z";
@@ -242,6 +246,79 @@ describe("server reads shared by one render", () => {
     expect(lanes.source).toBe("api");
     expect(lanes.total).toBe(1);
     expect(questions).toMatchObject({ status: "read", open: 1 });
+  });
+
+  it("uses the current request's client after credentials rotate", async () => {
+    const tokenDirectory = mkdtempSync(
+      join(tmpdir(), "fleet-server-reads-"),
+    );
+    const tokenFile = join(tokenDirectory, "api-token");
+    const previousTokenFile = process.env.FLEET_API_TOKEN_FILE;
+    const firstToken = "A".repeat(48);
+    const secondToken = "B".repeat(48);
+    const authorizationHeaders: Array<string | null> = [];
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      authorizationHeaders.push(
+        new Headers(init?.headers).get("authorization"),
+      );
+      return new Response(
+        JSON.stringify({
+          code: "OK",
+          result: { outcome: "listed", profiles: [] },
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        },
+      );
+    };
+
+    try {
+      writeFileSync(tokenFile, firstToken, { mode: 0o600 });
+      chmodSync(tokenFile, 0o600);
+      process.env.FLEET_API_TOKEN_FILE = tokenFile;
+
+      let requestId = 0;
+      const requestMemo = <T>(fn: () => T): (() => T) => {
+        const values = new Map<number, { readonly value: T }>();
+        return () => {
+          const cached = values.get(requestId);
+          if (cached !== undefined) {
+            return cached.value;
+          }
+          const value = fn();
+          values.set(requestId, { value });
+          return value;
+        };
+      };
+      const reads = createServerReads(requestMemo, () =>
+        createFleetWebApiClient({
+          baseUrl: "https://api.example.test",
+          fetchImpl,
+        }),
+      );
+
+      const first = await reads.fetchProjectList({ status: "active" }, null);
+      expect(first.source).toBe("api");
+
+      writeFileSync(tokenFile, secondToken, { mode: 0o600 });
+      chmodSync(tokenFile, 0o600);
+      requestId = 1;
+
+      const second = await reads.fetchProjectList({ status: "active" }, null);
+      expect(second.source).toBe("api");
+      expect(authorizationHeaders).toHaveLength(2);
+      expect(
+        authorizationHeaders.map((header) => header?.slice(-1)),
+      ).toEqual(["A", "B"]);
+    } finally {
+      if (previousTokenFile === undefined) {
+        delete process.env.FLEET_API_TOKEN_FILE;
+      } else {
+        process.env.FLEET_API_TOKEN_FILE = previousTokenFile;
+      }
+      rmSync(tokenDirectory, { recursive: true, force: true });
+    }
   });
 
   it("keeps the fallback behaviour when the shared read fails", async () => {

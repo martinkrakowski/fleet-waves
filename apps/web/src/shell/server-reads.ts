@@ -21,6 +21,8 @@ import {
 
 export type ServerMemo = <T>(fn: () => T) => () => T;
 
+type ClientMethod = (...args: unknown[]) => unknown;
+
 type AttemptListQuery = Parameters<FleetWebApiClient["fetchAttemptList"]>[0];
 type QuestionListQuery = Parameters<FleetWebApiClient["fetchQuestionList"]>[0];
 
@@ -51,6 +53,15 @@ export function createServerReads(
   memo: ServerMemo = cache,
   createClient: () => FleetWebApiClient = createFleetWebApiClient,
 ): FleetWebApiClient {
+  const initialClient = createClient();
+  if (!isFleetWebApiClient(initialClient)) {
+    throw new TypeError("createServerReads requires a FleetWebApiClient");
+  }
+  const initialMethods = initialClient as unknown as Record<string, unknown>;
+  const methodNames = Object.keys(initialMethods).filter(
+    (name) => typeof initialMethods[name] === "function",
+  );
+
   const base = memo(() => {
     const client = createClient();
     if (!isFleetWebApiClient(client)) {
@@ -61,8 +72,34 @@ export function createServerReads(
   const attempts = memo(() => base().fetchAttemptList({ limit: 200 }, null));
   const questions = memo(() => base().fetchQuestionList({ state: "open" }, null));
 
-  return memo(() => ({
-    ...base(),
+  // Do not spread `base()` here. At module initialization React's cache has no
+  // request scope, so a spread would retain that first client forever. Each
+  // delegated method resolves the client again when called in a request.
+  const delegatedMethods = Object.fromEntries(
+    methodNames
+      .filter(
+        (name) =>
+          name !== "fetchAttemptList" && name !== "fetchQuestionList",
+      )
+      .map((name) => [
+        name,
+        (...args: unknown[]) => {
+          const client = base();
+          const methods = client as unknown as Record<
+            string,
+            ClientMethod | undefined
+          >;
+          const method = methods[name];
+          if (typeof method !== "function") {
+            throw new TypeError("createServerReads requires a FleetWebApiClient");
+          }
+          return method.apply(client, args);
+        },
+      ]),
+  );
+
+  return {
+    ...delegatedMethods,
     fetchAttemptList: async <T>(
       query: AttemptListQuery,
       fallback: T,
@@ -90,10 +127,10 @@ export function createServerReads(
       }
       return base().fetchQuestionList(query, fallback);
     },
-  }))();
+  } as unknown as FleetWebApiClient;
 }
 
-/** Stable across one request, scoped by React `cache`; never holds cross-request state. */
+/** Request-aware facade; React `cache` scopes every underlying client to one request. */
 export const serverReads: FleetWebApiClient = createServerReads();
 
 /** Open-question summary backed by the shared reads unless a client is passed. */
