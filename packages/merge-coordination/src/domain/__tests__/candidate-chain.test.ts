@@ -238,6 +238,16 @@ describe('assessChainAgainstBase', () => {
     expect(validateCandidateChain(remaining, landed.resultSha)).toEqual({ ok: true, value: remaining });
   });
 
+  it('returns a remaining chain that is still refused when its first record names another parent', () => {
+    const stray = { ...c2, parentCandidateId: 'other' };
+    const { landed, remaining } = advanced([c1, stray, c3], sha(2));
+    expect(remaining).toEqual([stray, c3]);
+    expect(validateCandidateChain(remaining, landed.resultSha)).toEqual({
+      ok: false,
+      reason: 'head candidate c2 must have a null parentCandidateId',
+    });
+  });
+
   it('does not change the input chain on advance', () => {
     const input = [{ ...c1 }, { ...c2 }, { ...c3 }];
     const { remaining } = advanced(input, sha(2));

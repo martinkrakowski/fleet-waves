@@ -167,13 +167,15 @@ export type ChainBaseAssessment =
 
 /**
  * The chain once its head has landed: the next record becomes the head, so it
- * is copied without its parent. The input is never changed, and a next entry
+ * is copied without its parent. Only a parent that is the landed head is
+ * cleared: a record that names another candidate is passed on unchanged, so
+ * validation still refuses it. The input is never changed, and a next entry
  * that is not an object is passed on as it is.
  */
-function remainingAfterHead(chain: CandidateChain): CandidateChain {
+function remainingAfterHead(chain: CandidateChain, landed: CandidateRecord): CandidateChain {
   const remaining = chain.slice(1);
   const next = remaining[0];
-  if (typeof next === 'object' && next !== null) {
+  if (typeof next === 'object' && next !== null && next.parentCandidateId === landed.id) {
     remaining[0] = { ...next, parentCandidateId: null };
   }
   return remaining;
@@ -202,7 +204,7 @@ export function assessChainAgainstBase(chain: CandidateChain, observedBaseSha: s
     return accepted({ action: 'intact' });
   }
   if (observedBaseSha === head.resultSha) {
-    return accepted({ action: 'advance', landed: head, remaining: remainingAfterHead(chain) });
+    return accepted({ action: 'advance', landed: head, remaining: remainingAfterHead(chain, head) });
   }
   return accepted({ action: 'rebuild', voided: [...chain], rebuildFromSha: observedBaseSha });
 }
