@@ -513,7 +513,7 @@ function secretShapeFingerprint(rules: readonly Readonly<{ name: string; source:
 }
 
 /** The fingerprint of the canonical rule set this module was written against. */
-const SECRET_SHAPE_RULES_FINGERPRINT = '1023052be2721ad9';
+const SECRET_SHAPE_RULES_FINGERPRINT = 'baccfa1a57c09c58';
 
 /**
  * False when the registry, as it stood when this module loaded, differs in any

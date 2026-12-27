@@ -144,6 +144,65 @@ describe('jwt with a long first segment', () => {
   });
 });
 
+describe('jwt and private-key-block in both registries', () => {
+  const regexes = (name: string): RegExp[] =>
+    [...LANE_DIFF_SECRET_PATTERNS, ...namedSecretPatterns()].filter((p) => p.name === name).map((p) => p.regex);
+  const tail = ['.', 'b'.repeat(12), '.', 'c'.repeat(12)].join('');
+  const token = ['ey', 'J', 'a'.repeat(24), tail].join('');
+
+  it('a token is matched to its end behind any other character', () => {
+    for (const before of ['', '-', '--', '_', 'x', '9', 'a-', 'name_', '.', '=', 'eyJ', 'eyJ-']) {
+      for (const regex of regexes('jwt')) {
+        const match = regex.exec(before + token);
+        expect(match, before).not.toBeNull();
+        expect(match!.index + match![0].length, before).toBe(before.length + token.length);
+      }
+      expect(containsSecretShape(before + token), before).toBe(true);
+    }
+  });
+
+  it('a token at the start of a run is matched whole, also with a second start inside', () => {
+    const nested = ['ey', 'J', 'a'.repeat(24), 'ey', 'J', 'a'.repeat(24), tail].join('');
+    for (const regex of regexes('jwt')) {
+      expect(regex.exec(nested)![0]).toBe(nested);
+    }
+  });
+
+  it('too short parts do not match', () => {
+    const short = 'b'.repeat(9);
+    for (const text of [
+      ['x-ey', 'J', short, tail].join(''),
+      ['x-ey', 'J', 'a'.repeat(24), '.', short, '.', 'c'.repeat(12)].join(''),
+      ['x-ey', 'J', 'a'.repeat(24), '.', 'b'.repeat(12), '.', short].join(''),
+    ]) {
+      expect(regexes('jwt').some((regex) => regex.test(text)), text).toBe(false);
+    }
+  });
+
+  it('a header is matched with any number of words', () => {
+    for (const words of ['', 'RSA ', 'A'.repeat(41) + ' ', 'BIG WORD '.repeat(20), 'BEGIN ' + 'B'.repeat(60) + ' ']) {
+      const header = ['-----BEGIN ', words, 'PRIVATE KEY-----'].join('');
+      expect(regexes('private-key-block').every((regex) => regex.test(header)), header).toBe(true);
+      expect(containsSecretShape(header), header).toBe(true);
+    }
+    const other = ['-----BEGIN ', 'A'.repeat(60), ' PUBLIC KEY-----'].join('');
+    expect(regexes('private-key-block').some((regex) => regex.test(other))).toBe(false);
+  });
+
+  it('repeated starts are read in time that grows with the length', () => {
+    // At 512 KiB a scan from every start takes minutes; one pass takes a fraction of a second.
+    const starts = ['eyJ', '-eyJ', 'x-eyJ', 'eyJa.', ['ey', 'J', 'a'.repeat(21)].join(''), 'BEGIN ', 'BEGIN B', '-----BEGIN '];
+    for (const start of starts) {
+      const text = start.repeat(Math.ceil((512 * 1024) / start.length));
+      for (const regex of [...regexes('jwt'), ...regexes('private-key-block')]) {
+        const started = performance.now();
+        expect(regex.test(text), start).toBe(false);
+        expect(performance.now() - started, start).toBeLessThan(10_000);
+      }
+    }
+  }, 60_000);
+});
+
 describe('bounded pattern cost', () => {
   const MIB = 1024 * 1024;
   const prefixFor = (name: string): string =>
