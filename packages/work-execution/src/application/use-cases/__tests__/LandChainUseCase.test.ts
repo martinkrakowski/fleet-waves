@@ -13,6 +13,7 @@ import {
   canonicalLandChainPayload,
   type LandChainDependencies,
 } from '../LandChainUseCase.use-case.js';
+import { CURRENT_NAME, listedUnderCurrentName } from './merge-queue-two-names-fixture.js';
 
 const OWNER = 'own';
 const REPO = 'rep';
@@ -746,6 +747,18 @@ describe('LandChainUseCase read phase', () => {
   it('a link merged into another base is link-unsettled', async () => {
     const { result } = await run({}, { linkPullRequest: pullRequestSnapshot({ number: LINK_PR, state: 'merged', baseRef: 'main' }) });
     expect(result).toEqual({ outcome: 'refused', reason: 'link-unsettled' });
+  });
+
+  it('a link still live under the earlier repository name is link-unsettled until that entry ends', async () => {
+    const landWith = async (earlierState: 'queued' | 'dropped') => {
+      const world = makeWorld({ chainRecord: { repository: CURRENT_NAME } });
+      const entries = await listedUnderCurrentName(LINK_PR, earlierState);
+      world.deps.mergeQueue.listMergeEntries = async () => entries;
+      const useCase = new LandChainUseCase(world.deps);
+      return useCase.execute({ ...BASE_COMMAND, repository: CURRENT_NAME, dryRun: true });
+    };
+    expect(await landWith('queued')).toEqual({ outcome: 'refused', reason: 'link-unsettled' });
+    expect(await landWith('dropped')).toMatchObject({ outcome: 'dry-run' });
   });
 
   it('a link whose head is not an ancestor of the chain tip is link-unsettled', async () => {

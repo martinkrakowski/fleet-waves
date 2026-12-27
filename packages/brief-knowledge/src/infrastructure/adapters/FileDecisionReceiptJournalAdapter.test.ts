@@ -10,7 +10,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   FileDecisionReceiptJournalAdapter,
@@ -18,6 +18,10 @@ import {
 } from './FileDecisionReceiptJournalAdapter.adapter.js';
 import { FileLockTimeoutError } from './file-store.js';
 import { NotConfiguredReceiptJournal } from './NotConfiguredReceiptJournal.adapter.js';
+import {
+  CLAIM_TRIAGE_CONSUMER,
+  KNOWLEDGE_RANKING_CONSUMER,
+} from '../../application/ports/out/DecisionReceiptJournalPort.out-port.js';
 import type { RankingDecisionCallReceipt } from '../../application/ports/out/DecisionReceiptJournalPort.out-port.js';
 
 /** A reserved line's stateSha256 must be a lowercase hex SHA-256 digest. */
@@ -49,6 +53,23 @@ function rankingReceipt(
 /** chmod 0o000 cannot stop a root process from reading, so skip there. */
 const itAsNonRoot = process.getuid?.() === 0 ? it.skip : it;
 
+/**
+ * A clock that answers the given readings in order and then holds the last
+ * one, so a case states every reading its writer makes.
+ */
+function scriptedClock(readings: readonly Date[]): () => Date {
+  const last = readings[readings.length - 1];
+  if (last === undefined) {
+    throw new Error('a scripted clock needs at least one reading');
+  }
+  let index = 0;
+  return () => {
+    const reading = readings[index] ?? last;
+    index += 1;
+    return new Date(reading.getTime());
+  };
+}
+
 /** The JSONL line shapes, as written by the adapter. */
 interface ReservedLine {
   kind: 'reserved';
@@ -79,6 +100,120 @@ interface SettledLine {
 }
 
 type JournalLine = ReservedLine | SettledLine;
+
+/**
+ * Serialized journal lines that the parser refuses: a required field is
+ * missing, null or the wrong type, an optional field has the wrong type, or a
+ * declared array is given an array-like object. Each line parses as JSON and
+ * fails the strict field validation with MalformedReceiptLineError.
+ */
+const REFUSED_JOURNAL_LINES: readonly (readonly [string, string])[] = [
+  [
+    'a missing required field',
+    JSON.stringify({
+      kind: 'reserved',
+      assumedCostUsd: 0.25,
+      stateSha256: SHA_A,
+      at: '2026-01-15T10:00:00.000Z',
+    }),
+  ],
+  [
+    'a null field',
+    JSON.stringify({
+      kind: 'reserved',
+      id: null,
+      assumedCostUsd: 0.25,
+      stateSha256: SHA_A,
+      at: '2026-01-15T10:00:00.000Z',
+    }),
+  ],
+  [
+    'a wrong-type field',
+    JSON.stringify({
+      kind: 'reserved',
+      id: 'bad-reservation',
+      assumedCostUsd: '0.25',
+      stateSha256: SHA_A,
+      at: '2026-01-15T10:00:00.000Z',
+    }),
+  ],
+  [
+    'a wrong-type optional field',
+    JSON.stringify({
+      kind: 'settled',
+      reservationId: 'other',
+      consumer: 'knowledge-ranking',
+      contextRef: CONTEXT_REF,
+      provider: 'jev',
+      model: 'typesafe/jev-1.14',
+      costUsd: 0.25,
+      estimated: false,
+      latencyMs: '12',
+      lexicalOrder: ['bk-1'],
+      decidedOrder: ['bk-1'],
+      at: '2026-01-15T10:00:00.000Z',
+    }),
+  ],
+  [
+    'an array-like value for a declared array',
+    JSON.stringify({
+      kind: 'settled',
+      reservationId: 'other',
+      consumer: 'knowledge-ranking',
+      contextRef: CONTEXT_REF,
+      provider: 'jev',
+      model: 'typesafe/jev-1.14',
+      costUsd: 0.25,
+      estimated: false,
+      lexicalOrder: { '0': 'bk-1', length: 1 },
+      decidedOrder: ['bk-1'],
+      at: '2026-01-15T10:00:00.000Z',
+    }),
+  ],
+  [
+    'an array-like optional array value',
+    JSON.stringify({
+      kind: 'settled',
+      reservationId: 'other',
+      consumer: 'knowledge-ranking',
+      contextRef: CONTEXT_REF,
+      provider: 'jev',
+      model: 'typesafe/jev-1.14',
+      costUsd: 0.25,
+      estimated: false,
+      questionKinds: { '0': 'score', length: 1 },
+      lexicalOrder: ['bk-1'],
+      decidedOrder: ['bk-1'],
+      at: '2026-01-15T10:00:00.000Z',
+    }),
+  ],
+];
+
+/** An adapter whose clock always answers one instant. */
+function adapterAt(
+  stateDir: string,
+  iso: string,
+  options: { readonly lockTimeoutMs?: number } = {},
+): FileDecisionReceiptJournalAdapter {
+  return new FileDecisionReceiptJournalAdapter(stateDir, () => new Date(iso), options);
+}
+
+/** Reserve once at the given instant and return the reservation's id. */
+async function reserveAt(stateDir: string, iso: string): Promise<string> {
+  const reserved = await adapterAt(stateDir, iso).reserve({
+    assumedCostUsd: 0.25,
+    monthlyBudgetUsd: 1,
+    stateSha256: SHA_A,
+  });
+  if (!reserved.ok) throw new Error('reserve must succeed');
+  return reserved.reservationId;
+}
+
+/** Every file in the receipts directory, lock files included. */
+async function receiptFileNames(stateDir: string): Promise<string[]> {
+  const names = await fs.readdir(path.join(stateDir, 'decision-receipts'));
+  return names.sort((a, b) => a.localeCompare(b));
+}
 
 async function readJournalLines(stateDir: string, month: string): Promise<JournalLine[]> {
   const raw = await fs.readFile(path.join(stateDir, 'decision-receipts', `${month}.jsonl`), 'utf8');
@@ -518,6 +653,141 @@ describe('FileDecisionReceiptJournalAdapter', () => {
     expect(await fs.readFile(filePath, 'utf8')).toBe(corrupted);
   });
 
+  it('refuses to settle a reservation of a malformed previous month file and appends nothing', async () => {
+    const reservationId = await reserveAt(tempDir, '2026-01-31T23:30:00.000Z');
+    const previousPath = path.join(tempDir, 'decision-receipts', '2026-01.jsonl');
+    await fs.appendFile(previousPath, '{"kind":"settl\n');
+    const corrupted = await fs.readFile(previousPath, 'utf8');
+
+    await expect(
+      adapterAt(tempDir, '2026-02-01T00:30:00.000Z').settle(
+        reservationId,
+        rankingReceipt({ costUsd: 0.125 }),
+      ),
+    ).rejects.toThrow(MalformedReceiptLineError);
+
+    expect(await fs.readFile(previousPath, 'utf8')).toBe(corrupted);
+    expect(await receiptFileNames(tempDir)).toEqual(['2026-01.jsonl']);
+  });
+
+  it('settles a reservation of the current month whatever the previous month file holds', async () => {
+    const reservationId = await reserveAt(tempDir, '2026-02-01T00:10:00.000Z');
+    const previousPath = path.join(tempDir, 'decision-receipts', '2026-01.jsonl');
+    await fs.writeFile(previousPath, '{"kind":"settl\n');
+
+    await adapterAt(tempDir, '2026-02-01T00:30:00.000Z').settle(
+      reservationId,
+      rankingReceipt({ costUsd: 0.125 }),
+    );
+
+    const lines = await readJournalLines(tempDir, '2026-02');
+    expect(lines.map((line) => line.kind)).toEqual(['reserved', 'settled']);
+  });
+
+  it.each(REFUSED_JOURNAL_LINES)(
+    'refuses a journal line with %s and appends nothing on settle',
+    async (_caseName, line) => {
+      const adapter = new FileDecisionReceiptJournalAdapter(
+        tempDir,
+        () => new Date('2026-01-15T10:00:00.000Z'),
+      );
+      const reserved = await adapter.reserve({
+        assumedCostUsd: 0.25,
+        monthlyBudgetUsd: 1,
+        stateSha256: SHA_A,
+      });
+      if (!reserved.ok) throw new Error('reserve below budget must succeed');
+      const filePath = path.join(tempDir, 'decision-receipts', '2026-01.jsonl');
+      await fs.appendFile(filePath, `${line}\n`, 'utf8');
+      const before = await fs.readFile(filePath, 'utf8');
+
+      await expect(
+        adapter.settle(reserved.reservationId, rankingReceipt({ costUsd: 0.125 })),
+      ).rejects.toThrow(MalformedReceiptLineError);
+
+      expect(await fs.readFile(filePath, 'utf8')).toBe(before);
+      const lines = await readJournalLines(tempDir, '2026-01');
+      expect(lines).toHaveLength(2);
+      expect(lines[0]?.kind).toBe('reserved');
+      expect(lines[1]).toBeDefined();
+    },
+  );
+
+  it('ignores an unknown key on a serialized line and parses its declared fields', async () => {
+    const filePath = path.join(tempDir, 'decision-receipts', '2026-01.jsonl');
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(
+      filePath,
+      `${JSON.stringify({
+        kind: 'settled',
+        reservationId: 'orphan',
+        consumer: KNOWLEDGE_RANKING_CONSUMER,
+        contextRef: CONTEXT_REF,
+        provider: 'jev',
+        model: 'typesafe/jev-1.14',
+        costUsd: 0.25,
+        estimated: false,
+        lexicalOrder: ['bk-1'],
+        decidedOrder: ['bk-1'],
+        at: '2026-01-02T00:00:00.000Z',
+        unexpectedKey: { nested: true },
+      })}\n`,
+      'utf8',
+    );
+    const adapter = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      () => new Date('2026-01-15T10:00:00.000Z'),
+    );
+
+    expect(await adapter.monthSpendUsd(new Date('2026-01-20T00:00:00.000Z'))).toBe(0.25);
+    const snapshot = await adapter.readJournal({ consumer: KNOWLEDGE_RANKING_CONSUMER });
+    expect(snapshot.skippedLines).toBe(0);
+    expect(snapshot.receipts).toHaveLength(1);
+    expect(snapshot.receipts[0]).toMatchObject({
+      consumer: KNOWLEDGE_RANKING_CONSUMER,
+      contextRef: CONTEXT_REF,
+      provider: 'jev',
+      model: 'typesafe/jev-1.14',
+      costUsd: 0.25,
+      estimated: false,
+      lexicalOrder: ['bk-1'],
+      decidedOrder: ['bk-1'],
+    });
+    expect(Object.hasOwn(snapshot.receipts[0] ?? {}, 'unexpectedKey')).toBe(false);
+  });
+
+  it('ignores reserved keys on a serialized line without prototype pollution', async () => {
+    const filePath = path.join(tempDir, 'decision-receipts', '2026-01.jsonl');
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(
+      filePath,
+      `${[
+        '{"kind":"settled","reservationId":"orphan","consumer":"knowledge-ranking",',
+        `"contextRef":${JSON.stringify(CONTEXT_REF)},"provider":"jev",`,
+        '"model":"typesafe/jev-1.14","costUsd":0.25,"estimated":false,',
+        '"lexicalOrder":["bk-1"],"decidedOrder":["bk-1"],',
+        '"at":"2026-01-02T00:00:00.000Z",',
+        '"__proto__":{"polluted":true},"constructor":"ignored","prototype":"ignored"}\n',
+      ].join('')}`,
+      'utf8',
+    );
+    const adapter = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      () => new Date('2026-01-15T10:00:00.000Z'),
+    );
+
+    expect(await adapter.monthSpendUsd(new Date('2026-01-20T00:00:00.000Z'))).toBe(0.25);
+    const snapshot = await adapter.readJournal({ consumer: KNOWLEDGE_RANKING_CONSUMER });
+    expect(snapshot.skippedLines).toBe(0);
+    expect(snapshot.receipts).toHaveLength(1);
+    expect(snapshot.receipts[0]?.costUsd).toBe(0.25);
+    expect(snapshot.receipts[0]?.contextRef).toBe(CONTEXT_REF);
+    expect(Reflect.get({}, 'polluted')).toBeUndefined();
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      expect(Object.hasOwn(snapshot.receipts[0] ?? {}, key)).toBe(false);
+    }
+  });
+
   it('writes exactly the declared key sets for a reserved and a settled line', async () => {
     const adapter = new FileDecisionReceiptJournalAdapter(
       tempDir,
@@ -584,6 +854,346 @@ describe('FileDecisionReceiptJournalAdapter', () => {
     await expect(
       adapter.reserve({ assumedCostUsd: 0.25, monthlyBudgetUsd: 1, stateSha256: 'a'.repeat(63) }),
     ).rejects.toThrow(/stateSha256/);
+  });
+
+  it('settles once when the month changes between two writers', async () => {
+    const january = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      () => new Date('2026-01-15T10:00:00.000Z'),
+    );
+    const february = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      () => new Date('2026-02-01T00:30:00.000Z'),
+    );
+    const reserved = await january.reserve({
+      assumedCostUsd: 0.25,
+      monthlyBudgetUsd: 1,
+      stateSha256: SHA_A,
+    });
+    if (!reserved.ok) throw new Error('reserve must succeed');
+
+    // The writer on the far side of the month boundary settles first, so the
+    // settled line lands in February's file.
+    await february.settle(reserved.reservationId, rankingReceipt({ costUsd: 0.125 }));
+
+    // The first writer's clock still reads January on its first reading and
+    // February on every reading after it: the settle must notice the change,
+    // hold February's lock as well and find the line the other writer settled.
+    const drifting = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      scriptedClock([
+        new Date('2026-01-31T23:59:00.000Z'),
+        new Date('2026-02-01T00:01:00.000Z'),
+      ]),
+    );
+
+    await expect(
+      drifting.settle(reserved.reservationId, rankingReceipt({ costUsd: 0.25 })),
+    ).rejects.toThrow(/already settled/);
+
+    // One settled line in total: February holds it, January holds only the
+    // reservation it made.
+    const januaryLines = await readJournalLines(tempDir, '2026-01');
+    const februaryLines = await readJournalLines(tempDir, '2026-02');
+    expect(januaryLines.filter((line) => line.kind === 'settled')).toHaveLength(0);
+    expect(februaryLines.filter((line) => line.kind === 'settled')).toHaveLength(1);
+    // The month's spend still counts the one settled cost.
+    expect(await january.monthSpendUsd(new Date('2026-02-20T00:00:00.000Z'))).toBe(0.125);
+  });
+
+  it('refuses to settle when the month will not hold', async () => {
+    const january = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      () => new Date('2026-01-15T10:00:00.000Z'),
+    );
+    const reserved = await january.reserve({
+      assumedCostUsd: 0.25,
+      monthlyBudgetUsd: 1,
+      stateSha256: SHA_A,
+    });
+    if (!reserved.ok) throw new Error('reserve must succeed');
+
+    // Every reading of the settle crosses the month boundary, so no pair of
+    // locks ever covers one month.
+    const drifting = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      scriptedClock([
+        new Date('2026-01-15T10:00:00.000Z'),
+        new Date('2026-02-01T00:30:00.000Z'),
+        new Date('2026-01-15T10:00:00.000Z'),
+        new Date('2026-02-01T00:30:00.000Z'),
+      ]),
+    );
+
+    await expect(
+      drifting.settle(reserved.reservationId, rankingReceipt({ costUsd: 0.125 })),
+    ).rejects.toThrow(
+      /^FileDecisionReceiptJournalAdapter could not settle: the month changed while the locks were taken$/,
+    );
+
+    // Nothing was appended: the reservation is still the only line.
+    const lines = await readJournalLines(tempDir, '2026-01');
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.kind).toBe('reserved');
+    await expect(
+      fs.access(path.join(tempDir, 'decision-receipts', '2026-02.jsonl')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('waits for the lock of the previous month before it settles', async () => {
+    const january = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      () => new Date('2026-01-15T10:00:00.000Z'),
+    );
+    const reserved = await january.reserve({
+      assumedCostUsd: 0.25,
+      monthlyBudgetUsd: 1,
+      stateSha256: SHA_A,
+    });
+    if (!reserved.ok) throw new Error('reserve must succeed');
+
+    // Another writer holds January's lock: a settle on the far side of the
+    // month boundary waits for it and refuses when the wait runs out.
+    const receiptsDir = path.join(tempDir, 'decision-receipts');
+    await fs.writeFile(
+      path.join(receiptsDir, '2026-01.jsonl.lock'),
+      `${process.pid + 1}-notourtoken-${Date.now()}`,
+      'utf8',
+    );
+    const february = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      () => new Date('2026-02-01T00:30:00.000Z'),
+      { lockTimeoutMs: 200 },
+    );
+
+    await expect(
+      february.settle(reserved.reservationId, rankingReceipt({ costUsd: 0.125 })),
+    ).rejects.toThrow(FileLockTimeoutError);
+
+    // Nothing was appended: the reservation is still the only line, and no
+    // settled line was written to February's file.
+    const lines = await readJournalLines(tempDir, '2026-01');
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.kind).toBe('reserved');
+    await expect(
+      fs.access(path.join(receiptsDir, '2026-02.jsonl')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('starts over once and settles in the new month when the month changes under the locks', async () => {
+    const reservationId = await reserveAt(tempDir, '2025-12-31T23:50:00.000Z');
+    const drifting = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      scriptedClock([
+        new Date('2025-12-31T23:59:59.000Z'),
+        new Date('2026-01-01T00:00:01.000Z'),
+        new Date('2026-01-01T00:00:02.000Z'),
+        new Date('2026-01-01T00:00:03.000Z'),
+      ]),
+    );
+
+    await drifting.settle(reservationId, rankingReceipt({ costUsd: 0.125 }));
+
+    // Both files, and no lock file of either attempt.
+    expect(await receiptFileNames(tempDir)).toEqual(['2025-12.jsonl', '2026-01.jsonl']);
+    expect(await readJournalLines(tempDir, '2025-12')).toHaveLength(1);
+    const lines = await readJournalLines(tempDir, '2026-01');
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatchObject({
+      kind: 'settled',
+      reservationId,
+      at: '2026-01-01T00:00:03.000Z',
+    });
+  });
+
+  it('takes the lock of the current month before the previous one across a year change', async () => {
+    const reservationId = await reserveAt(tempDir, '2025-12-31T23:50:00.000Z');
+    const receiptsDir = path.join(tempDir, 'decision-receipts');
+    const previousLock = path.join(receiptsDir, '2025-12.jsonl.lock');
+    await fs.writeFile(previousLock, `${process.pid + 1}-notourtoken-${Date.now()}`, 'utf8');
+
+    const settling = adapterAt(tempDir, '2026-01-01T00:10:00.000Z').settle(
+      reservationId,
+      rankingReceipt({ costUsd: 0.125 }),
+    );
+    // While the previous month's lock is held elsewhere, the settle already
+    // holds the current month's: the order an outcome append uses too.
+    try {
+      await vi.waitFor(async () => {
+        expect(await receiptFileNames(tempDir)).toContain('2026-01.jsonl.lock');
+      });
+      expect(await receiptFileNames(tempDir)).not.toContain('2026-01.jsonl');
+    } finally {
+      await fs.unlink(previousLock);
+      await settling;
+    }
+
+    expect(await receiptFileNames(tempDir)).toEqual(['2025-12.jsonl', '2026-01.jsonl']);
+  });
+
+  it('releases the lock of the current month when the previous one is not available', async () => {
+    const reservationId = await reserveAt(tempDir, '2026-01-31T23:50:00.000Z');
+    const foreignLock = path.join(tempDir, 'decision-receipts', '2026-01.jsonl.lock');
+    await fs.writeFile(foreignLock, `${process.pid + 1}-notourtoken-${Date.now()}`, 'utf8');
+
+    await expect(
+      adapterAt(tempDir, '2026-02-01T00:10:00.000Z', { lockTimeoutMs: 100 }).settle(
+        reservationId,
+        rankingReceipt({ costUsd: 0.125 }),
+      ),
+    ).rejects.toThrow(FileLockTimeoutError);
+
+    // Only the other holder's lock is left.
+    expect(await receiptFileNames(tempDir)).toEqual(['2026-01.jsonl', '2026-01.jsonl.lock']);
+  });
+
+  it('refuses a reservation older than the previous month and releases both locks', async () => {
+    const reservationId = await reserveAt(tempDir, '2026-01-15T10:00:00.000Z');
+
+    await expect(
+      adapterAt(tempDir, '2026-03-01T00:10:00.000Z').settle(
+        reservationId,
+        rankingReceipt({ costUsd: 0.125 }),
+      ),
+    ).rejects.toThrow(/cannot settle unknown reservation/);
+
+    expect(await receiptFileNames(tempDir)).toEqual(['2026-01.jsonl']);
+    expect(await readJournalLines(tempDir, '2026-01')).toHaveLength(1);
+  });
+
+  it('joins an outcome to a stored receipt of the previous month by its consumer', async () => {
+    // A settled line in the stored format, not written by the code under test.
+    const receiptsDir = path.join(tempDir, 'decision-receipts');
+    await fs.mkdir(receiptsDir, { recursive: true });
+    await fs.writeFile(
+      path.join(receiptsDir, '2026-01.jsonl'),
+      '{"kind":"settled","reservationId":"r-1","consumer":"claim-triage","contextRef":"ref-stored",' +
+        '"provider":"jev","model":"typesafe/jev-1.14","costUsd":0.25,"estimated":false,' +
+        '"questionKinds":["choice"],"latencyMs":12,"lexicalOrder":[],"decidedOrder":[],' +
+        '"at":"2026-01-31T23:00:00.000Z"}\n',
+      'utf8',
+    );
+    const adapter = adapterAt(tempDir, '2026-02-01T00:10:00.000Z');
+    const outcome = {
+      contextRef: 'ref-stored',
+      kind: 'triage-disposition',
+      value: ['promote'],
+      at: '2026-02-01T00:10:00.000Z',
+    } as const;
+
+    await adapter.appendOutcome({ ...outcome, consumer: KNOWLEDGE_RANKING_CONSUMER });
+    await adapter.appendOutcome({ ...outcome, consumer: CLAIM_TRIAGE_CONSUMER });
+
+    const raw = await fs.readFile(path.join(receiptsDir, 'outcomes-2026-02.jsonl'), 'utf8');
+    expect(raw.trimEnd().split('\n').map((line) => JSON.parse(line) as unknown)).toEqual([
+      { ...outcome, consumer: CLAIM_TRIAGE_CONSUMER },
+    ]);
+  });
+
+  it('stamps the settled line from the reading taken under both locks', async () => {
+    // The reserve reads the clock once; the settle reads it before the locks
+    // and again while both are held.
+    const adapter = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      scriptedClock([
+        new Date('2026-04-10T10:00:00.000Z'),
+        new Date('2026-04-10T10:00:05.000Z'),
+        new Date('2026-04-10T10:00:07.000Z'),
+      ]),
+    );
+    const reserved = await adapter.reserve({
+      assumedCostUsd: 0.25,
+      monthlyBudgetUsd: 1,
+      stateSha256: SHA_A,
+    });
+    if (!reserved.ok) throw new Error('reserve must succeed');
+
+    await adapter.settle(reserved.reservationId, rankingReceipt({ costUsd: 0.125 }));
+
+    const lines = await readJournalLines(tempDir, '2026-04');
+    expect(lines).toHaveLength(2);
+    const settled = lines[1] as SettledLine;
+    expect(settled.at).toBe('2026-04-10T10:00:07.000Z');
+    expect(settled.costUsd).toBe(0.125);
+  });
+
+  it('skips an outcome that only another consumer settled', async () => {
+    const adapter = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      () => new Date('2026-01-15T10:00:00.000Z'),
+    );
+    const reserved = await adapter.reserve({
+      assumedCostUsd: 0.25,
+      monthlyBudgetUsd: 1,
+      stateSha256: SHA_A,
+    });
+    if (!reserved.ok) throw new Error('reserve must succeed');
+    await adapter.settle(reserved.reservationId, rankingReceipt({ costUsd: 0.125 }));
+
+    // The outcome belongs to another consumer: it joins no receipt of its own
+    // and is skipped, exactly as a reference with no receipt is.
+    await adapter.appendOutcome({
+      consumer: CLAIM_TRIAGE_CONSUMER,
+      contextRef: CONTEXT_REF,
+      kind: 'triage-disposition',
+      value: ['bk-1'],
+      at: '2026-01-15T10:05:00.000Z',
+    });
+
+    // No outcome line was written.
+    await expect(
+      fs.access(path.join(tempDir, 'decision-receipts', 'outcomes-2026-01.jsonl')),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+    const snapshot = await adapter.readJournal({ consumer: CLAIM_TRIAGE_CONSUMER });
+    expect(snapshot.receipts).toHaveLength(0);
+    expect(snapshot.outcomes).toHaveLength(0);
+  });
+
+  it('joins an outcome to a receipt of its own consumer', async () => {
+    const adapter = new FileDecisionReceiptJournalAdapter(
+      tempDir,
+      () => new Date('2026-01-15T10:00:00.000Z'),
+    );
+    const reserved = await adapter.reserve({
+      assumedCostUsd: 0.25,
+      monthlyBudgetUsd: 1,
+      stateSha256: SHA_A,
+    });
+    if (!reserved.ok) throw new Error('reserve must succeed');
+    await adapter.settle(reserved.reservationId, rankingReceipt({ costUsd: 0.125 }));
+
+    await adapter.appendOutcome({
+      consumer: KNOWLEDGE_RANKING_CONSUMER,
+      contextRef: CONTEXT_REF,
+      kind: 'ranking-selection',
+      value: ['bk-1'],
+      at: '2026-01-15T10:05:00.000Z',
+    });
+
+    // The outcome is recorded in its own file, with exactly its declared keys.
+    const outcomesRaw = await fs.readFile(
+      path.join(tempDir, 'decision-receipts', 'outcomes-2026-01.jsonl'),
+      'utf8',
+    );
+    const outcomes = outcomesRaw
+      .split('\n')
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(outcomes).toEqual([
+      {
+        consumer: KNOWLEDGE_RANKING_CONSUMER,
+        contextRef: CONTEXT_REF,
+        kind: 'ranking-selection',
+        value: ['bk-1'],
+        at: '2026-01-15T10:05:00.000Z',
+      },
+    ]);
+
+    // The report reads the receipt and the outcome under the same consumer.
+    const snapshot = await adapter.readJournal({ consumer: KNOWLEDGE_RANKING_CONSUMER });
+    expect(snapshot.receipts).toHaveLength(1);
+    expect(snapshot.outcomes).toHaveLength(1);
+    expect(snapshot.outcomes[0]?.contextRef).toBe(snapshot.receipts[0]?.contextRef);
   });
 });
 
