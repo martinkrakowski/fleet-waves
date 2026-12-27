@@ -273,6 +273,14 @@ export interface InvariantSnapshot {
     readonly pending: number;
     readonly lastExportAtIso: string | null;
   }>;
+  /** The stored advisory conditions' state and times, for the advisory-age check. No check reads it yet. */
+  readonly advisoryAge?: InvariantProbe<
+    readonly {
+      readonly state: "open" | "acknowledged" | "acting" | "recovered" | "stale";
+      readonly openedAtIso: string;
+      readonly actingAtIso: string | null;
+    }[]
+  >;
   /** INV23: the scheduled jobs against the operator's list; each finding is `<code> <host>/<unit>`. */
   readonly scheduledJobs: InvariantProbe<{
     readonly jobs: number;

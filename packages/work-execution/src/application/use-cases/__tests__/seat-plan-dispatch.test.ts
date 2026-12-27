@@ -37,6 +37,15 @@ import type {
 } from '../../ports/out/ExecutionRunnerPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type { WorkspacePort, WorktreeInspection } from '../../ports/out/WorkspacePort.out-port.js';
+import { LaneRun } from '../../../domain/entities/LaneRun.js';
+import { laneRunConductEntry } from '../../../domain/lane-run-step-facts.js';
+import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
+import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
+import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
+import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
+import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
+import type { DispatchAttemptRequest, DispatchAttemptResult } from '../../ports/in/DispatchAttemptPort.in-port.js';
 import { DispatchAttemptUseCase } from '../DispatchAttemptUseCase.use-case.js';
 import {
   PrepareBriefPackageUseCase,
@@ -851,5 +860,210 @@ describe('DispatchAttemptUseCase stopped stop reason (S1b)', () => {
     expect(result.outcome).toBe('refused');
     const stored = await setup.attemptRepo.findAttemptById('attempt-1');
     expect(stored?.stopReason).toBe('runner-refused');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// AdvanceLaneRunUseCase: daily request budget as a soft next-seat preference
+// ---------------------------------------------------------------------------
+
+describe('AdvanceLaneRunUseCase next-seat budget preference', () => {
+  const RUN_ID = 'run-01JB0000000000000000000000';
+  const NOW = '2026-10-27T10:00:00.000Z';
+  const LATER = '2026-10-27T10:01:00.000Z';
+  const LEASE_UNTIL = '2026-10-27T10:05:00.000Z';
+  const HOLDER = 'driver';
+  const COMMIT = 'a'.repeat(40);
+  const PROSE = '# Task\n\nFail on the first-pass seat.\n';
+  const MANIFEST = JSON.stringify({ stepLimit: 100, timeLimitSeconds: 2700, expectedArtifacts: [] });
+  const BUDGET_PLAN = {
+    version: 1 as const,
+    'first-pass': [
+      { id: 'fp-1', model: 'model-example-1', tool: 'opencode' },
+      { id: 'fp-2', model: 'model-example-2', tool: 'opencode' },
+      { id: 'fp-3', model: 'model-example-3', tool: 'opencode' },
+    ],
+    fix: [{ id: 'fx-1', model: 'model-example-1', tool: 'opencode' }],
+    review: [],
+  };
+
+  function runRecord(): LaneRunRecord {
+    const result = LaneRun.create({
+      version: 1,
+      runId: RUN_ID,
+      workOrderId: 'wo-example-1',
+      tier: 2,
+      seatPlanRef: 'a'.repeat(64),
+      cursors: { 'first-pass': 0, fix: null, review: null },
+      round: 0,
+      attemptIds: ['attempt-example-1'],
+      prNumber: null,
+      parked: null,
+      parkCount: 0,
+      lease: null,
+      revision: 1,
+      runPolicyRevision: 'policy-example-1',
+    });
+    expect(result.success).toBe(true);
+    if (!result.success) {
+      throw new Error('fixture must be a valid LaneRun record');
+    }
+    return result.value.toRecord();
+  }
+
+  function budgetAttempt(plan: typeof BUDGET_PLAN, overrides: Partial<AttemptRecord> = {}): AttemptRecord {
+    return storedAttempt({
+      id: 'attempt-example-1',
+      workOrderId: 'wo-example-1',
+      worktreePath: '/tmp/opencode/wo-example-1/wt-example-1',
+      baseCommit: COMMIT,
+      briefDigest: simpleDeterministicHexDigest(PROSE + '\n' + MANIFEST),
+      state: 'intent-recorded',
+      sessionId: null,
+      runner: {
+        kind: 'opencode',
+        remotePort: 4166,
+        host: 'lane-alias-example',
+        hostName: 'lane-host-example',
+        agent: null,
+        model: null,
+        variant: null,
+      },
+      seatPlan: plan,
+      seatSelection: seatSelectionRecord('first-pass', 0, plan['first-pass'][0]),
+      stopReason: 'none',
+      ...overrides,
+    });
+  }
+
+  async function makeBudgetHarness(options: {
+    readonly plan: typeof BUDGET_PLAN;
+    readonly budgetResting?: NonNullable<AdvanceLaneRunDependencies['budgetResting']>;
+    readonly freeSeatBar?: NonNullable<AdvanceLaneRunDependencies['freeSeatBar']>;
+  }) {
+    const runRepo = new LaneRunRepositoryAdapter();
+    const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
+    const attemptRepo = new AttemptRepositoryAdapter();
+    const dispatchRequests: DispatchAttemptRequest[] = [];
+    let nextId = 0;
+    const run = runRecord();
+    expect((await runRepo.create(run)).outcome).toBe('saved');
+    expect(
+      (
+        await runRepo.acquireLease(run.runId, {
+          holderId: HOLDER,
+          observedFence: 0,
+          leaseUntilIso: LEASE_UNTIL,
+          nowIso: NOW,
+        })
+      ).outcome,
+    ).toBe('saved');
+    await attemptRepo.saveAttempt(budgetAttempt(options.plan));
+    const deps: AdvanceLaneRunDependencies = {
+      runRepo,
+      runJournal,
+      attemptRepo,
+      executionJournal: {
+        listActiveReservations: async () => [
+          {
+            id: 'res-attempt-example-1',
+            attemptId: 'attempt-example-1',
+            hostId: 'lane-host-example',
+            slotIndex: 0,
+            held: true,
+            seatTool: 'opencode' as const,
+            reservedAtIso: NOW,
+            releasedAtIso: null,
+          },
+        ],
+        listJournalEntriesForAttempt: async () => [],
+      },
+      artifactPort: {
+        readBriefFile: async () => PROSE,
+        readBriefManifest: async () => MANIFEST,
+        verifyArtifactManifest: async () => ({ outcome: 'missing' }),
+      },
+      reconcileAttempt: {
+        reconcileAttempt: async () => {
+          throw new Error('reconcile must not run here');
+        },
+      },
+      admission: { admit: async () => ({ outcome: 'admitted' }) },
+      sameModelFamily: (left, right) => left === right,
+      ...(options.freeSeatBar === undefined ? {} : { freeSeatBar: options.freeSeatBar }),
+      ...(options.budgetResting === undefined ? {} : { budgetResting: options.budgetResting }),
+      dispatchAttempt: {
+        dispatchAttempt: async (request): Promise<DispatchAttemptResult> => {
+          dispatchRequests.push(request);
+          const existing = await attemptRepo.findAttemptById(request.attemptId);
+          if (existing !== null) {
+            await attemptRepo.saveAttempt({
+              ...existing,
+              state: 'cancelled',
+              outcome: 'stopped',
+              stopReason: 'rate-limited',
+              revision: (existing.revision ?? 0) + 1,
+              updatedAtIso: LATER,
+            });
+          }
+          return { outcome: 'refused', reason: 'HTTP 429 Too Many Requests' };
+        },
+      },
+      newUlid: () => {
+        const id = '01JB00000000000000000000' + String(nextId).padStart(2, '0');
+        nextId += 1;
+        return id;
+      },
+    };
+    const useCase = new AdvanceLaneRunUseCase(deps);
+    const conduct = laneRunConductEntry(deps.newUlid(), RUN_ID, 'seat-failed', NOW);
+    expect((await runJournal.append(conduct)).outcome).toBe('appended');
+    const result = await useCase.advanceLaneRun({
+      runId: RUN_ID,
+      lease: { holderId: HOLDER, fence: 1 },
+      halted: false,
+      nowIso: LATER,
+    });
+    expect(result).toMatchObject({ outcome: 'acted', step: 'dispatch', result: 'refused', reasonCode: 'runner-refused' });
+    const entries = await runJournal.listForRun(RUN_ID);
+    return entries
+      .filter((entry) => entry.kind === 'result' && entry.detail?.startsWith('next-seat-'))
+      .map((entry) => entry.detail as string);
+  }
+
+  it('the next seat walk prefers a seat within budget', async () => {
+    const tokens = await makeBudgetHarness({
+      plan: BUDGET_PLAN,
+      budgetResting: async () => ['fp-2'],
+    });
+
+    expect(tokens).toEqual(['next-seat-rate-limited-2']);
+  });
+
+  it('a spent budget never records that there is no next seat', async () => {
+    const twoSeats = {
+      ...BUDGET_PLAN,
+      'first-pass': BUDGET_PLAN['first-pass'].slice(0, 2),
+    };
+    const tokens = await makeBudgetHarness({
+      plan: twoSeats,
+      budgetResting: async () => ['fp-2'],
+    });
+
+    expect(tokens).toEqual(['next-seat-rate-limited-1']);
+  });
+
+  it('a barred seat still records that there is no next seat', async () => {
+    const twoSeats = {
+      ...BUDGET_PLAN,
+      'first-pass': BUDGET_PLAN['first-pass'].slice(0, 2),
+    };
+    const tokens = await makeBudgetHarness({
+      plan: twoSeats,
+      budgetResting: async () => [],
+      freeSeatBar: async () => ['fp-2'],
+    });
+
+    expect(tokens).toEqual(['next-seat-rate-limited-none']);
   });
 });
