@@ -49,7 +49,7 @@ import {
   isPlanSecretShaped,
   pullRequestRefError,
 } from "../../domain/lane-plan-sidecar.js";
-import { FORGE_ACTION_KINDS } from "../../domain/coordination-keys.js";
+import { FORGE_ACTION_KINDS, forgeActionPushesBranch } from "../../domain/coordination-keys.js";
 import type { LanePlanRepositoryPort } from "../ports/out/LanePlanRepositoryPort.out-port.js";
 import type { MergeRecordRepositoryPort } from "../ports/out/MergeRecordRepositoryPort.out-port.js";
 import { AUTHORIZED_BY_PATTERN } from "../../domain/auto-merge.js";
@@ -680,11 +680,11 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
       };
     }
 
-    // A requested base branch is only meaningful for push-and-open-pr, and
-    // must parse as `main` or `chain/<lowercase-dashes>` before a grant is
+    // A requested base branch is only meaningful for the branch-pushing kinds,
+    // and must parse as `main` or `chain/<lowercase-dashes>` before a grant is
     // consumed (CB-D2).
     if (
-      request.kind === "push-and-open-pr" &&
+      forgeActionPushesBranch(request.kind) &&
       request.baseBranch !== undefined &&
       parseBaseBranch(request.baseBranch) === undefined
     ) {
@@ -979,15 +979,16 @@ export class ExecuteAuthorizedForgeActionUseCase implements ExecuteAuthorizedFor
         // applies to it.
         branchName: request.branchName ?? `feat/${workOrder.laneId}`,
         // Title/body are forwarded only when opening a PR; push-to-pr and
-        // merge never carry them (K6-2). The PR base branch (CB-D2) is
-        // forwarded the same way.
+        // merge never carry them (K6-2). The PR base branch is forwarded for
+        // both pushing kinds: one opens against it (CB-D2), one checks it.
+        ...(forgeActionPushesBranch(request.kind) &&
+        request.baseBranch !== undefined
+          ? { baseBranch: request.baseBranch }
+          : {}),
         ...(request.kind === "push-and-open-pr"
           ? {
               ...(request.title !== undefined ? { title: request.title } : {}),
               ...(request.body !== undefined ? { body: request.body } : {}),
-              ...(request.baseBranch !== undefined
-                ? { baseBranch: request.baseBranch }
-                : {}),
               ...(request.tierLabel !== undefined
                 ? { tierLabel: request.tierLabel }
                 : {}),

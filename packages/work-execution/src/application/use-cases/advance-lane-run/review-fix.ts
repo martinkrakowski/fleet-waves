@@ -1572,7 +1572,7 @@ async function startReviewInFlight(
   }
   try {
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
-    const seat = reviewSeatOf(ctx, record, kind, entries, gathered.attemptRecords, null, gathered.turnedOffReviewSeats);
+    const seat = reviewSeatOf(ctx, record, kind, entries, gathered.attemptRecords, head12, gathered.turnedOffReviewSeats);
     if (!seat.ok) {
       return null;
     }
