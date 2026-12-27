@@ -288,6 +288,40 @@ describe("LeaseStore late start results", () => {
     expect(aged.outcomeOf("attempt-1.p1")).toEqual({ state: "absent" });
   });
 
+  it("refuses the old claim after a higher epoch was queued and then cancelled or aged out", () => {
+    const cancelled = make();
+    expire(grant(cancelled, A, { leaseId: "lease-1", epoch: 1 }));
+    expect(cancelled.acceptLateResult(A, claim({ leaseId: "lease-1", epoch: 1 }))).toBe("ok");
+    expect(cancelled.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 })).ok).toBe(true);
+    expect(cancelled.cancel("attempt-1.p1", "operator")).toBe(true);
+    // The newer epoch replaced the grant, so the dropped result must not come back.
+    expect(cancelled.acceptLateResult(A, claim({ leaseId: "lease-1", epoch: 1 }))).toBe("stale");
+    expect(cancelled.acceptLateResult(A, claim({ leaseId: "lease-1", epoch: 1, result: REFUSED }))).toBe("stale");
+    expect(cancelled.outcomeOf("attempt-1.p1")).toEqual({ state: "absent" });
+
+    const aged = make();
+    expire(grant(aged, A, { leaseId: "lease-1", epoch: 1 }));
+    expect(aged.acceptLateResult(A, claim({ leaseId: "lease-1", epoch: 1 }))).toBe("ok");
+    expect(aged.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 })).ok).toBe(true);
+    clock += 900_000;
+    expect(aged.acceptLateResult(A, claim({ leaseId: "lease-1", epoch: 1 }))).toBe("stale");
+    expect(aged.acceptLateResult(A, claim({ leaseId: "lease-1", epoch: 1, result: REFUSED }))).toBe("stale");
+    expect(aged.outcomeOf("attempt-1.p1")).toEqual({ state: "absent" });
+  });
+
+  it("accepts the result of the newer grant that superseded the older one", () => {
+    const store = make();
+    expire(grant(store, A, { leaseId: "lease-1", epoch: 1 }));
+    expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 })).ok).toBe(true);
+    const frames = store.take(A);
+    const granted = frames?.find((frame) => frame.type === "lease.grant");
+    if (granted?.type !== "lease.grant") throw new Error("no grant");
+    expire(granted);
+    expect(store.acceptLateResult(A, claim({ leaseId: "lease-1", epoch: 1 }))).toBe("stale");
+    expect(store.acceptLateResult(A, claim({ leaseId: "lease-2", epoch: 2 }))).toBe("ok");
+    expect(outcomeText(store, "attempt-1.p1")).toEqual({ ok: true, result: START });
+  });
+
   it("answers ok to the same result twice", () => {
     const store = make();
     expire(grant(store, A));

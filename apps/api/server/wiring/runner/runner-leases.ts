@@ -113,6 +113,8 @@ interface EpochMark extends RunnerTarget {
   readonly epoch: number;
   readonly leaseId: string;
   readonly at: number;
+  /** A newer epoch of the job was accepted: this grant is superseded and its late result is stale. */
+  superseded: boolean;
 }
 
 interface LateResult extends RunnerTarget {
@@ -231,9 +233,11 @@ function frameOf(lease: Live, frame: TrailingFrame): JobProtocolFrame {
  * An epoch at or below the last granted one is `stale-epoch`. A superseded lease is told to stop with a `superseded`
  * cancel frame. The later epoch is granted, to any runner, only once that frame was taken or the lease has expired. Up to
  * that grant the older lease's posts are answered as before, but its outcome is not recorded, unless a cancel closes the
- * job while it is live: no later epoch can follow then, so the job's outcome is that lease's. Epochs and cancels are
- * remembered for JOB_MEMORY_MS and never dropped earlier: a full memory refuses new jobs until entries age out. All of
- * it is lost with the process.
+ * job while it is live: no later epoch can follow then, so the job's outcome is that lease's. A newer accepted epoch
+ * supersedes the older grant with it: the older grant keeps its mark, but its late result is dropped with it and every
+ * later claim for that grant is stale, so a dropped result cannot come back. Epochs and cancels are remembered for
+ * JOB_MEMORY_MS and never dropped earlier: a full memory refuses new jobs until entries age out. All of it is lost with
+ * the process.
  */
 export class LeaseStore {
   private readonly now: () => number;
@@ -296,9 +300,11 @@ export class LeaseStore {
     }
     // A re-enqueue at a higher epoch is a new attempt: drop the previous epoch's captured outcome and
     // late result so a retry that never completes reports absent or pending, never the result it was
-    // submitted to replace.
+    // submitted to replace. The older grant is superseded with it: its late result is stale from here
+    // on, so a dropped result cannot come back when the queued epoch is cancelled or ages out.
     this.outcomes.delete(spec.jobId);
     this.lateResults.delete(spec.jobId);
+    this.supersedeMark(spec.jobId);
     if (live !== undefined) {
       live.superseded = true;
       live.pending.push({ type: "cancel", reason: "superseded" });
@@ -561,6 +567,7 @@ export class LeaseStore {
   /**
    * Record the result of a lane start for the exact grant its epoch mark remembers, after the lease ended.
    * Never touches a live lease, never replaces a start that is already known, and never evicts another result.
+   * A grant that a newer accepted epoch superseded is stale: its late result was dropped with it and cannot come back.
    */
   acceptLateResult(identity: RunnerTarget, claim: LateResultClaim): LateResultAnswer {
     this.sweep();
@@ -569,7 +576,8 @@ export class LeaseStore {
     const { jobId, leaseId, epoch, bytes } = decoded;
     if (!LANE_START_SUFFIX.test(jobId) || !this.markIdentityMatches(jobId, identity)) return "unknown";
     const mark = this.epochMarks.get(jobId)!;
-    if (mark.leaseId !== leaseId || mark.epoch !== epoch || this.queue.some((entry) => entry.spec.jobId === jobId)) return "stale";
+    const sameGrant = mark.leaseId === leaseId && mark.epoch === epoch;
+    if (mark.superseded || !sameGrant || this.queue.some((entry) => entry.spec.jobId === jobId)) return "stale";
     if (this.live.has(jobId)) return "busy";
     const known = this.knownStartOf(jobId, bytes);
     if (known !== null) return known;
@@ -738,9 +746,18 @@ export class LeaseStore {
     this.epochMarks.delete(jobId);
     this.epochMarks.set(jobId, {
       epoch: lease.epoch, leaseId: lease.leaseId, runnerId: lease.runnerId, hostScope: lease.hostScope, at: this.now(),
+      superseded: false,
     });
     // The late result of a job belongs to the grant that this new epoch replaces.
     this.lateResults.delete(jobId);
+  }
+
+  /** The job's last grant is superseded by a newer accepted epoch: a late result for it is stale. */
+  private supersedeMark(jobId: string): void {
+    const mark = this.epochMarks.get(jobId);
+    if (mark !== undefined) {
+      mark.superseded = true;
+    }
   }
 
   private dropQueued(index: number): void {
