@@ -262,6 +262,7 @@ describe('the verdict', () => {
     passBroken: false,
     laneSessionActive: false,
     leftRunning: false,
+    interrupted: 'no',
   };
   /** A run that has started and has produced nothing yet. */
   const EMPTY: CanaryFacts = { ...GOOD, headSha: null, commits: null, gate: null, reviews: [] };
@@ -285,6 +286,11 @@ describe('the verdict', () => {
     }
     expect(canaryVerdict({ ...GOOD, gate: 'unknown' })).toMatchObject({ result: 'fail', reason: 'facts-missing' });
     expect(canaryVerdict({ ...GOOD, leftRunning: true })).toEqual({ result: 'fail', reason: 'stop-unconfirmed', review: 'pass' });
+    const interrupted = { result: 'unable', reason: 'interrupted' };
+    expect(canaryVerdict({ ...GOOD, interrupted: 'end' })).toMatchObject(interrupted);
+    // What a cut step left says nothing about the build; a failure that was seen before the signal does.
+    expect(canaryVerdict({ ...EMPTY, interrupted: 'steps', api: 'error', registered: false, start: null })).toMatchObject(interrupted);
+    expect(canaryVerdict({ ...GOOD, interrupted: 'end', gate: 'fail' })).toMatchObject({ result: 'fail', reason: 'gate-failed' });
     expect(canaryVerdict({ ...GOOD, passBroken: true })).toEqual({ result: 'fail', reason: 'pass-failed', review: 'pass' });
     expect(canaryVerdict({ ...GOOD, headSha: OTHER_HEAD })).toEqual({ result: 'fail', reason: 'review-missing', review: 'none' });
     expect(canaryVerdict({ ...GOOD, reviews: [review('pass', 'pre-merge')] })).toEqual({

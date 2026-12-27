@@ -5,8 +5,9 @@
  * holds stand-ins that only record their call and fail. Where a run is to reach its gate, a script takes the place of
  * the lane and of the reviewer, behind a server on the loopback address. A missing build fails; it never skips.
  */
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -80,11 +81,11 @@ function writeProgram(name: string, ...lines: string[]): void {
 /**
  * A loopback server and a client in the place of the lane, which makes one commit, and of the reviewer. The first
  * `ending` sessions of the lane end by themselves; every later one stays busy until it is interrupted.
- * The brief check always passes; `codeReview` is the answer of the code review. The build keeps 20 seconds between two
+ * Gives the server. The brief check always passes; `codeReview` is the answer of the code review. The build keeps 20 seconds between two
  * starts of a session: with `spaced` the lane, the check of the order and the code review all take longer than that, so
  * that no start ever has to wait for it, however fast the host is.
  */
-async function makeLane(codeReview: object, ending: number, spaced = false): Promise<void> {
+async function makeLane(codeReview: object, ending: number, spaced = false): Promise<ChildProcess> {
   // The real two only ever ask the loopback address here: no host is configured.
   for (const name of ["curl", "nc"]) rmSync(at("bin", name));
   const pause = spaced ? ["sleep 21"] : [];
@@ -135,11 +136,12 @@ async function makeLane(codeReview: object, ending: number, spaced = false): Pro
   // The gate asks the package manager for its version. The real one could load itself from the network into a cache of its
   // own under HOME, which no variable of the canary reaches; this one leaves a scratch file.
   writeProgram("yarn", 'touch "$TMPDIR/scratch"', "echo 4.0.0");
-  const server = track(spawn(process.execPath, [path.join(E2E, "fake-opencode-server.mjs")], { stdio: ["ignore", "pipe", "ignore"] }));
+  const server = track(spawn(process.execPath, [path.join(E2E, "fake-opencode-server.mjs")], { stdio: ["ignore", "pipe", "ignore"], detached: true }));
   port = await new Promise<number>((resolve, reject) => {
     server.once("close", () => reject(new Error("the loopback server ended")));
     server.stdout?.setEncoding("utf8").once("data", (line: string) => resolve(Number(line.trim().replace("port=", ""))));
   });
+  return server;
 }
 
 function writeInstallation(): void {
@@ -264,7 +266,7 @@ async function runCanary(): Promise<{ result: CanaryRunResult; children: ChildRe
         deps: {
           fetch: (url, init) => fetch(url, init),
           start: (spec) => {
-            const child = track(spawn(spec.command, [...spec.args], { cwd: spec.cwd, env: { ...spec.env }, stdio: "ignore" }));
+            const child = track(spawn(spec.command, [...spec.args], { cwd: spec.cwd, env: { ...spec.env }, stdio: "ignore", detached: true }));
             const exited = new Promise<void>((resolve) => {
               child.once("error", () => resolve());
               child.once("exit", () => resolve());
@@ -300,8 +302,33 @@ beforeEach(() => {
   writeInstallation();
 });
 
+/** Ends a process group; everything in it may have ended on its own. */
+function endGroup(pid: number): void {
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+}
+
+const linesOf = (name: string): string[] => (existsSync(at(name)) ? readFileSync(at(name), "utf8").trim().split("\n") : []);
+
+/**
+ * The groups that a process of this test started for itself: the clients of the lane, and the children of the canary
+ * as a process of its own. An id counts only while its command names the folder or the server of this test, so that an
+ * id that something else has got since is left alone.
+ */
+function groupsLeft(): number[] {
+  const ids = [...linesOf("clients.log"), ...linesOf("process.log").flatMap((line) => /^child (\d+)$/.exec(line)?.[1] ?? [])];
+  return ids.map(Number).filter((pid) => {
+    const command = spawnSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }).stdout;
+    return command.includes(root) || command.includes(`127.0.0.1:${String(port)}`);
+  });
+}
+
 afterEach(() => {
-  for (const child of running) child.kill("SIGKILL");
+  for (const child of running) if (child.pid !== undefined) endGroup(child.pid);
+  for (const pid of groupsLeft()) endGroup(pid);
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -324,14 +351,17 @@ async function expectNoSession(): Promise<void> {
   expect(Object.values(sessions)).not.toContain("busy");
 }
 
-/** The canary as a process of its own; `log` gives the lines it wrote. */
-function startProcess(): { child: ChildProcess; log: () => string[]; ended: Promise<{ code: number | null; signal: string | null }> } {
+/** The canary as a process of its own; `log` gives the lines it wrote. With `isHeld` its clean-up waits for `release`. */
+function startProcess(isHeld = false): { child: ChildProcess; log: () => string[]; ended: Promise<{ code: number | null; signal: string | null }> } {
   const script = fileURLToPath(new URL("release-canary-process.mjs", import.meta.url));
-  const child = track(spawn(process.execPath, [script, JSON.stringify(canaryInput()), at("process.log")], { stdio: "ignore" }));
+  const child = track(spawn(process.execPath, [script, JSON.stringify(canaryInput()), at("process.log"), ...(isHeld ? [at("release")] : [])], {
+    stdio: "ignore",
+    detached: true,
+  }));
   const ended = new Promise<{ code: number | null; signal: string | null }>((resolve) => {
     child.once("close", (code, signal) => resolve({ code, signal }));
   });
-  const log = (): string[] => (existsSync(at("process.log")) ? readFileSync(at("process.log"), "utf8").trim().split("\n") : []);
+  const log = (): string[] => linesOf("process.log");
   return { child, log, ended };
 }
 
@@ -344,7 +374,14 @@ function isGone(target: number): boolean {
   }
 }
 
-/** Neither the API nor anything in the process group of a child of the canary is left, and no result was written. */
+/** The one result that the process wrote. */
+function resultOf(log: string[]): CanaryRunResult {
+  const results = log.filter((line) => line.startsWith("result "));
+  expect(results).toHaveLength(1);
+  return JSON.parse(results[0]?.slice("result ".length) ?? "") as CanaryRunResult;
+}
+
+/** Neither the API nor anything in the process group of a child of the canary is left. */
 async function expectAllGone(log: string[]): Promise<void> {
   const targets = log.flatMap((line) => {
     const [name, pid] = line.split(" ");
@@ -354,7 +391,6 @@ async function expectAllGone(log: string[]): Promise<void> {
   expect(log.filter((line) => line.startsWith("api "))).toHaveLength(1);
   expect(log.filter((line) => line.startsWith("child ")).length).toBeGreaterThan(1);
   await vi.waitFor(() => expect(targets.filter((target) => !isGone(target))).toEqual([]), WAIT);
-  expect(log.filter((line) => line.startsWith("result "))).toEqual([]);
 }
 
 describe("the release canary against the built command line and API", () => {
@@ -436,27 +472,55 @@ describe("the release canary against the built command line and API", () => {
     expect(JSON.parse(children.at(-1)?.output ?? "")).toMatchObject({ outcome: "listed", runs: [] });
   }, 300_000);
 
-  it("ends its children, its API and its session on SIGTERM and exits with 143", async () => {
+  it("ends its children, its API and its session on SIGTERM, and a second signal does not cut that short", async () => {
     await makeLane(REVIEW_PASS, 0);
     writeInstallation();
-    const { child, log, ended } = startProcess();
+    const { child, log, ended } = startProcess(true);
     // The lane works and the canary waits for the next pass.
     await vi.waitFor(() => expect(log()).toContain("waiting"), WAIT);
     expect(Object.values((await serverState()).sessions)).toContain("busy");
     child.kill("SIGTERM");
+    await vi.waitFor(() => expect(log()).toContain("cleaning"), WAIT);
+    child.kill("SIGTERM");
+    child.kill("SIGINT");
+    writeFileSync(at("release"), "");
+    // The code is the one of the first signal.
     expect(await ended).toEqual({ code: 143, signal: null });
+    expect(resultOf(log())).toMatchObject({ result: "unable", reason: "interrupted", leftBehind: [], signalExitCode: 143 });
     await expectNoSession();
     await expectAllGone(log());
   }, 300_000);
 
-  it("ends a start that hangs, with its process group, on SIGINT and exits with 130", async () => {
+  it("gives a result that names the run when a signal ends it and its stop cannot be confirmed", async () => {
+    const server = await makeLane(REVIEW_PASS, 0);
+    writeInstallation();
+    const { child, log, ended } = startProcess();
+    await vi.waitFor(() => expect(log()).toContain("waiting"), WAIT);
+    // Without its server nobody can say whether the session of the lane has ended.
+    const closed = once(server, "close");
+    server.kill("SIGKILL");
+    await closed;
+    child.kill("SIGTERM");
+    expect(await ended).toEqual({ code: 143, signal: null });
+    const result = resultOf(log());
+    expect(result).toMatchObject({ result: "unable", reason: "interrupted", signalExitCode: 143 });
+    expect(result.leftBehind).toEqual([expect.stringMatching(/^run:run-[0-9A-Z]+$/)]);
+    expect(existsSync(path.join(result.runFolder ?? "", "state"))).toBe(true);
+    await expectAllGone(log());
+  }, 300_000);
+
+  it.each([
+    ["SIGINT", 130],
+    ["SIGHUP", 129],
+  ] as const)("ends a start that hangs, with its process group, on %s and exits with %i", async (name, code) => {
     const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
     const hangs = `*" worktree add "*) echo hangs >> '${at("git.log")}'; exec sleep 600 ;;`;
     writeProgram("git", `case " $* " in ${hangs} esac`, `exec '${real}' "$@"`);
     const { child, log, ended } = startProcess();
     await vi.waitFor(() => expect(existsSync(at("git.log"))).toBe(true), WAIT);
-    child.kill("SIGINT");
-    expect(await ended).toEqual({ code: 130, signal: null });
+    child.kill(name);
+    expect(await ended).toEqual({ code, signal: null });
+    expect(resultOf(log())).toMatchObject({ result: "unable", reason: "interrupted", leftBehind: [], signalExitCode: code });
     // The start did not end by a limit of its own, and its end was seen before the state folder was asked.
     const [first = "", next = ""] = log().filter((line) => line.startsWith("child "));
     const end = log().indexOf(`${first.replace("child", "ended")} SIGKILL`);

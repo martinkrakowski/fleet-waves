@@ -45,7 +45,7 @@ const PASS_LIMIT_MS = 300_000;
 const END_LIMIT_MS = 10_000;
 /** The limit of the whole stop at the end. It is longer than the five minutes for which a killed pass holds its lease. */
 const STOP_LIMIT_MS = 480_000;
-/** The signals that end the canary, with its exit codes. */
+/** The signals that end the canary, with the exit codes for its caller. */
 const SIGNAL_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 } as const;
 /** One pass of the build over the one run of the test. */
 const PASS_ARGS = ['conductor', 'run', '--live', '--once', '--max-active-runs', '1'] as const;
@@ -154,6 +154,11 @@ export interface CanaryRunResult {
   readonly runFolder: string | null;
   /** What the canary started and did not see end: `run:<id>`, `runs-unknown` when the runs cannot be read, `api`. */
   readonly leftBehind: readonly string[];
+  /**
+   * The code to exit with after the result is written, when a signal ended the run: 129, 130 or 143; else `null`. Such
+   * a result is never `pass`.
+   */
+  readonly signalExitCode: number | null;
   /** The folders of earlier runs in the work folder. They are reported and never removed. */
   readonly leftovers: readonly string[];
 }
@@ -543,6 +548,7 @@ function partsWithout(api: CanaryFacts['api']): RunParts {
     timedOut: false,
     passBroken: false,
     leftRunning: false,
+    interrupted: 'no',
     laneSessionActive: null,
   };
 }
@@ -770,17 +776,23 @@ async function runInFolder(
   const { build, runFolder, installationFile, env, ghDir, tmpDir } = prepared;
   if (!isFile(cliEntry(build))) return { ...withoutCost(partsWithout('build-incomplete')), leftBehind: [] };
   mkdirSync(tmpDir, { mode: 0o700 });
+  const cut = withoutCost({ ...partsWithout('ready'), interrupted: 'steps' });
   const opened = await deps.openApi({ build, runDir: runFolder, installationFile, baseEnv: env });
   if (!opened.ok) {
-    return { ...withoutCost(partsWithout(opened.reason)), leftBehind: opened.cleanup === 'done' ? [] : ['api'] };
+    const outcome = signal.aborted ? cut : withoutCost(partsWithout(opened.reason));
+    return { ...outcome, leftBehind: opened.cleanup === 'done' ? [] : ['api'] };
   }
   const leftBehind: string[] = [];
-  let outcome: Outcome = withoutCost(partsWithout('ready'));
+  let outcome = cut;
   try {
     mkdirSync(ghDir, { recursive: true, mode: 0o700 });
     const steps = untilAborted(deps, signal);
-    const interrupted = steps.aborted.then(() => outcome);
-    if (!signal.aborted) outcome = await Promise.race([carryOut({ ...input, deps: steps.deps }, prepared, opened.api), interrupted]);
+    if (!signal.aborted) {
+      const carried = carryOut({ ...input, deps: steps.deps }, prepared, opened.api);
+      const answer = await Promise.race([carried, steps.aborted.then(() => cut)]);
+      // A step whose child was ended by the signal can answer first, and its answer says nothing about the build.
+      outcome = signal.aborted ? cut : answer;
+    }
   } finally {
     // The stop needs no API. Should the canary be killed while it stops the runs, the API has ended already.
     if ((await opened.api.close()) !== 'done') leftBehind.push('api');
@@ -789,7 +801,7 @@ async function runInFolder(
   return { ...outcome, leftBehind };
 }
 
-async function runUntil(input: CanaryRunInput, signal: AbortSignal): Promise<CanaryRunResult> {
+async function runUntil(input: CanaryRunInput, signal: AbortSignal): Promise<Omit<CanaryRunResult, 'signalExitCode'>> {
   const { deps, sha } = input;
   const startedAt = deps.clock.now();
   const stamp = stampOf(startedAt);
@@ -801,7 +813,9 @@ async function runUntil(input: CanaryRunInput, signal: AbortSignal): Promise<Can
   }
   const { prepared } = preparation;
   const { parts, laneCostUsd, leftBehind } = await runInFolder(input, prepared, signal);
-  const { result, reason, review } = canaryVerdict({ guard: 'ok', ...parts, leftRunning: leftBehind.length > 0 });
+  const interrupted = parts.interrupted === 'no' && signal.aborted ? 'end' : parts.interrupted;
+  const facts = { ...parts, leftRunning: leftBehind.length > 0, interrupted };
+  const { result, reason, review } = canaryVerdict({ guard: 'ok', ...facts });
   const seconds = Math.max(0, Math.round((deps.clock.now() - startedAt) / 1000));
   return { result, reason, review, sha, seconds, laneCostUsd, runFolder: prepared.runFolder, leftBehind, leftovers };
 }
@@ -809,7 +823,8 @@ async function runUntil(input: CanaryRunInput, signal: AbortSignal): Promise<Can
 /**
  * Runs the fixed test order through the build under test and says what it saw. A guard that refuses answers `unable`
  * with its reason and starts no child; a build without a command line answers `fail` with `build-incomplete`. SIGHUP,
- * SIGINT and SIGTERM end the children, the run and the API, and then the process with a nonzero exit code.
+ * SIGINT and SIGTERM end the children, the API and the run. The result comes after that all the same and says what may
+ * still run: the caller writes it and then exits with `signalExitCode`. Further signals do not cut the clean-up short.
  */
 export async function runReleaseCanary(input: CanaryRunInput): Promise<CanaryRunResult> {
   const interrupt = new AbortController();
@@ -823,9 +838,9 @@ export async function runReleaseCanary(input: CanaryRunInput): Promise<CanaryRun
     return { name, handler };
   });
   try {
-    return await runUntil(input, interrupt.signal);
+    const answer = await runUntil(input, interrupt.signal);
+    return { ...answer, signalExitCode: received.code };
   } finally {
     for (const { name, handler } of handlers) process.off(name, handler);
-    if (received.code !== null) process.exit(received.code);
   }
 }

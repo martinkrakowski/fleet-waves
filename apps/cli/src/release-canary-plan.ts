@@ -309,6 +309,8 @@ export interface CanaryFacts {
   readonly laneSessionActive: boolean | null;
   /** Something that the test started was not seen to end: a run, or the API. */
   readonly leftRunning: boolean;
+  /** Where a signal came: during the `steps`, whose facts then count for nothing, or later, at the `end`. */
+  readonly interrupted: 'no' | 'steps' | 'end';
 }
 
 /** Causes outside the build. The list is closed: every other cause is a failure. */
@@ -319,7 +321,8 @@ export type CanaryUnableReason =
   | 'no-free-slot'
   | 'seat-refused'
   | 'lane-output-wrong'
-  | 'time-limit-in-lane';
+  | 'time-limit-in-lane'
+  | 'interrupted';
 
 export type CanaryFailReason =
   | 'build-incomplete'
@@ -353,6 +356,7 @@ const UNABLE_REASONS: ReadonlySet<string> = new Set<CanaryUnableReason>([
   'seat-refused',
   'lane-output-wrong',
   'time-limit-in-lane',
+  'interrupted',
 ]);
 
 /** Start refusals that say a seat is turned off, not allowed or without a route. A plan the build cannot read is its own fault. */
@@ -389,6 +393,7 @@ function reviewSummary(reviews: CanaryFacts['reviews']): CanaryVerdict['review']
 function setupFinding(facts: CanaryFacts): Finding {
   // The fallbacks keep a missing value from reading as "nothing found".
   if (facts.guard !== 'ok') return facts.guard ?? 'facts-missing';
+  if (facts.interrupted === 'steps') return 'interrupted';
   if (facts.api !== 'ready') return API_FINDINGS[facts.api] ?? 'facts-missing';
   if (facts.hostReachable === false) return 'host-unreachable';
   if (facts.registered !== true) return 'registration-refused';
@@ -442,7 +447,9 @@ function passFinding(facts: CanaryFacts, review: CanaryVerdict['review']): Findi
   if (commits !== 1) return 'lane-output-wrong';
   if (!headReviews(facts).some((entry) => entry.kind === 'code-review')) return 'review-missing';
   if (review !== 'pass') return 'facts-missing';
-  return facts.leftRunning === false ? null : 'stop-unconfirmed';
+  if (facts.leftRunning !== false) return 'stop-unconfirmed';
+  if (facts.interrupted === 'no') return null;
+  return facts.interrupted === 'end' ? 'interrupted' : 'facts-missing';
 }
 
 export function canaryVerdict(facts: CanaryFacts): CanaryVerdict {

@@ -282,6 +282,8 @@ interface Harness {
   steps: number;
   closed: number;
   cleanup: Cleanup;
+  /** What happens while the API is closed. */
+  onClose: () => void;
   /** The limits of a child of the order, in milliseconds, that pass at once; every other one never passes. */
   expired: readonly number[];
   /** What a limit that passes waits for. */
@@ -338,6 +340,7 @@ async function run(overrides: Partial<CanaryRunInput> = {}): Promise<CanaryRunRe
   const onClose = (): Cleanup => {
     harness.closed += 1;
     harness.order.push('closed');
+    harness.onClose();
     return harness.cleanup;
   };
   harness.isStopping = false;
@@ -373,6 +376,7 @@ beforeEach(() => {
     steps: 0,
     closed: 0,
     cleanup: 'done',
+    onClose: () => {},
     expired: [],
     untilExpired: async () => {},
     endless: false,
@@ -473,7 +477,7 @@ describe('the release canary', () => {
 
   it('passes when the new build carries the order to a passing review', async () => {
     const runFolder = join(paths.work, `${SHA}-${STAMP}`);
-    expect(await run()).toEqual({ result: 'pass', reason: null, review: 'pass', sha: SHA, seconds: 0, laneCostUsd: 0.25, runFolder, leftBehind: [], leftovers: [] });
+    expect(await run()).toEqual({ result: 'pass', reason: null, review: 'pass', sha: SHA, seconds: 0, laneCostUsd: 0.25, runFolder, leftBehind: [], signalExitCode: null, leftovers: [] });
     const recorded = calls();
     const conductor = ['--state-dir', join(runFolder, 'state'), 'conductor'];
     expect(recorded.map((call) => call.argv)).toEqual([
@@ -691,6 +695,14 @@ describe('the release canary', () => {
     expect(subs()).toEqual(['start', 'run', 'status', 'stop', 'last-pass', 'status']);
     // The API has ended before the stop begins, which does not need it.
     expect(harness.order.indexOf('closed')).toBe(2);
+  });
+
+  it('does not pass when a signal comes during the clean-up of a good run, and takes its handlers off again', async () => {
+    const names = ['SIGHUP', 'SIGINT', 'SIGTERM'] as const;
+    const before = names.map((name) => process.listenerCount(name));
+    harness.onClose = () => void process.emit('SIGHUP');
+    expect(await run()).toMatchObject({ result: 'unable', reason: 'interrupted', review: 'pass', leftBehind: [], signalExitCode: 129 });
+    expect(names.map((name) => process.listenerCount(name))).toEqual(before);
   });
 
   it('orders a refused stop again and lets no pass run before the order is taken', async () => {
