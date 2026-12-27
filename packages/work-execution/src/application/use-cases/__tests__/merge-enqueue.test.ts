@@ -4,7 +4,8 @@
 // refusal tokens and never appends a final result.
 import { describe, expect, it } from 'vitest';
 
-import { performMergeEnqueue, reconcileMergeEnqueue } from '../advance-lane-run/merge-enqueue.js';
+import { chooseRunEntry, performMergeEnqueue, reconcileMergeEnqueue } from '../advance-lane-run/merge-enqueue.js';
+import type { MergeEntryChoice, QueueEntryView } from '../advance-lane-run/merge-enqueue.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from '../advance-lane-run/step-context.js';
 import type { AdvanceLaneRunRequest } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { EnqueueMergePort } from '../../ports/in/EnqueueMergePort.in-port.js';
@@ -340,5 +341,222 @@ describe('merge-enqueue and the base branch of the pull request', () => {
       expect(t.enqueued).toHaveLength(1);
       expect(t.journal.map((e) => e.kind)).toEqual(['intent']);
     }
+  });
+});
+
+// The queue returns entries of the run's pull request under both names of the renamed repository
+// (#3199). The chooser decides which entry counts: the run's own name always wins, an
+// other-name entry is never followed or written beside, and a force stop counts own names only.
+const CURRENT = { owner: 'martinkrakowski', repo: 'fleet-waves' };
+const EARLIER = { owner: 'martinkrakowski', repo: 'fleet-v2' };
+const OTHER_MINTED = '01JB00000000000000000000AA';
+const WAITING = { outcome: 'waiting', reason: 'merge-train' };
+
+/** A chooser view of one queue entry of the run's pull request at the run's head. */
+function view(fields: Partial<QueueEntryView> = {}): QueueEntryView {
+  return {
+    entryId: 'OTHER0000000000000000000001',
+    state: 'queued',
+    reason: null,
+    supersedes: null,
+    headOid: HEAD_SHA,
+    runId: RUN_ID,
+    underRunName: true,
+    ...fields,
+  };
+}
+
+describe('chooseRunEntry, the entry the hand-off counts', () => {
+  const choose = (views: readonly QueueEntryView[], ownNameOnly = false): MergeEntryChoice =>
+    chooseRunEntry(views, OTHER_MINTED, HEAD_SHA, RUN_ID, ownNameOnly);
+
+  it('the own minted entry wins over a live other-name entry', () => {
+    const own = view({ entryId: OTHER_MINTED });
+    expect(choose([view({ underRunName: false, entryId: OTHER_MINTED }), own])).toEqual({ kind: 'own', tip: own });
+  });
+
+  it('a live own-name entry wins over a merged other-name entry', () => {
+    const own = view({ entryId: 'OWNLIVE00000000000000000001' });
+    const other = view({ underRunName: false, state: 'merged' });
+    expect(choose([other, own])).toEqual({ kind: 'own', tip: own });
+  });
+
+  it('a merged other-name entry beats a live one', () => {
+    const merged = view({ underRunName: false, entryId: 'A', state: 'merged' });
+    const live = view({ underRunName: false, entryId: 'B' });
+    expect(choose([live, merged])).toEqual({ kind: 'other-merged' });
+  });
+
+  it.each(['dropped', 'superseded'] as const)('terminal other-name entries alone leave the choice none: %s', (state) => {
+    expect(choose([view({ underRunName: false, entryId: 'A', state })])).toEqual({ kind: 'none' });
+  });
+
+  it('an own-name chain never follows a successor under the other name', () => {
+    const own = view({ entryId: OTHER_MINTED, state: 'superseded' });
+    const successor = view({ underRunName: false, entryId: 'S', supersedes: OTHER_MINTED, state: 'merged' });
+    expect(choose([own, successor])).toEqual({ kind: 'own', tip: own });
+  });
+
+  it('an other-name entry is other even when it carries the minted id or the run id', () => {
+    expect(choose([view({ underRunName: false, entryId: OTHER_MINTED, runId: RUN_ID })])).toEqual({ kind: 'other-live' });
+  });
+
+  it('an other-name entry at another head never counts', () => {
+    expect(choose([view({ underRunName: false, headOid: 'f'.repeat(40) })])).toEqual({ kind: 'none' });
+  });
+
+  it('under ownNameOnly an other-name entry reads as none, live or merged', () => {
+    expect(choose([view({ underRunName: false, state: 'queued' })], true)).toEqual({ kind: 'none' });
+    expect(choose([view({ underRunName: false, state: 'merged' })], true)).toEqual({ kind: 'none' });
+  });
+
+  it('under ownNameOnly an own entry still counts', () => {
+    const own = view({ entryId: OTHER_MINTED });
+    expect(choose([own], true)).toEqual({ kind: 'own', tip: own });
+  });
+});
+
+/** One raw queue entry of the run's pull request at the run's head, under the given name. */
+function namedEntry(repository: { readonly owner: string; readonly repo: string }, fields: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    repository,
+    pullRequest: 7,
+    entryId: 'OTHER0000000000000000000001',
+    state: 'queued',
+    reason: null,
+    supersedes: null,
+    headOid: HEAD_SHA,
+    runId: null,
+    ...fields,
+  };
+}
+
+interface OtherNameHarness {
+  readonly key: string;
+  readonly run: (kind: 'act' | 'reconcile', facts?: Record<string, unknown>) => Promise<unknown>;
+  readonly journal: Record<string, unknown>[];
+  readonly enqueued: string[];
+  readonly dropped: string[];
+}
+
+/** A `merging` run of PR 7 under the current name, whose queue is a plain fake over the given entries. */
+function otherNameHarness(entries: readonly Record<string, unknown>[]): OtherNameHarness {
+  const journal: Record<string, unknown>[] = [];
+  const enqueued: string[] = [];
+  const dropped: string[] = [];
+  const keyResult = laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12);
+  const key = keyResult.ok ? keyResult.key : '';
+  const ctx = {
+    deps: {
+      enqueueMerge: { enqueue: async (c: { entryId: string }) => { enqueued.push(c.entryId); return { outcome: 'created' }; } },
+      mergeQueue: {
+        listMergeEntries: async () => entries,
+        dropMergeEntry: async (c: { entryId: string }) => { dropped.push(c.entryId); return { outcome: 'dropped' }; },
+      },
+      forgeRepository: CURRENT,
+      newUlid: () => '01JB00000000000000000000ZZ',
+      runRepo: { save: async (record: unknown) => ({ outcome: 'saved', record }) },
+      runJournal: {
+        append: async (e: Record<string, unknown>) => { journal.push(e); return { outcome: 'appended', entry: e }; },
+        listForRun: async () => journal,
+        listForKey: async (k: string) => journal.filter((e) => e.kind === 'intent' && e.key === k),
+      },
+    },
+  } as unknown as AdvanceStepContext;
+  const record = { runId: RUN_ID, prNumber: 7, tier: 2, round: 0 } as unknown as LaneRunRecord;
+  const request = { runId: RUN_ID, lease: { holderId: 'driver', fence: 1 }, nowIso: '2026-12-15T12:00:00.000Z' } as AdvanceLaneRunRequest;
+  const gatheredBase = { head12: HEAD12, ci: 'passed', state: 'merging', stopMode: null, halted: false, pr: { state: 'open', headSha: HEAD_SHA, baseRef: 'main' } };
+  const gatheredFor = (facts: Record<string, unknown>) => ({
+    facts: { ...gatheredBase, ...facts },
+    deadlineUnknown: false,
+    latestAttempt: { artifacts: { headCommit: HEAD_SHA } },
+    attemptRecords: [],
+  } as unknown as GatheredLaneRunFacts);
+  const run = (kind: 'act' | 'reconcile', facts: Record<string, unknown> = {}) => {
+    // The reconcile settles an open intent: the crash between the intent and the enqueue.
+    if (kind === 'reconcile' && !journal.some((e) => e.kind === 'intent' && e.key === key)) {
+      journal.push({ kind: 'intent', key, mintedId: OTHER_MINTED, recordedAtIso: '2026-12-15T11:59:00.000Z' });
+    }
+    return kind === 'act'
+      ? performMergeEnqueue(
+          ctx, record, gatheredFor(facts),
+          { kind: 'act', step: 'merge-enqueue', key, round: 0, seatIndex: 0, head12: HEAD12, retry: null },
+          request,
+        )
+      : reconcileMergeEnqueue(
+          ctx, record, gatheredFor(facts),
+          { kind: 'reconcile', step: 'merge-enqueue', key },
+          request,
+        );
+  };
+  return { key, run, journal, enqueued, dropped };
+}
+
+describe('merge-enqueue beside an entry under the other name of the repository', () => {
+  const PARKED = { outcome: 'parked', reason: 'ambiguous', qualifier: 'merge-enqueue' };
+
+  it.each(['queued', 'merging', 'parked'] as const)('the first enqueue parks visibly while the other-name entry is %s and writes nothing beside it', async (state) => {
+    const t = otherNameHarness([namedEntry(EARLIER, { state, reason: state === 'parked' ? 'veto-hold' : null })]);
+    expect(await t.run('act')).toEqual(PARKED);
+    expect(t.enqueued).toEqual([]);
+    expect(t.dropped).toEqual([]);
+    expect(t.journal.filter((e) => e.kind === 'intent' && e.key === t.key)).toHaveLength(1);
+    expect(t.journal.filter((e) => e.kind === 'result' && e.key === t.key)).toEqual([]);
+  });
+
+  it('the first enqueue ends the run merged when the other-name entry is merged, and enqueues nothing', async () => {
+    const t = otherNameHarness([namedEntry(EARLIER, { state: 'merged' })]);
+    expect(await t.run('act')).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'merged' });
+    expect(t.enqueued).toEqual([]);
+  });
+
+  it.each(['dropped', 'superseded'] as const)('the first enqueue enqueues once under its own name once the other-name entry is %s', async (state) => {
+    const t = otherNameHarness([namedEntry(EARLIER, { state })]);
+    expect(await t.run('act')).toEqual(WAITING);
+    expect(t.enqueued).toEqual(['01JB00000000000000000000ZZ']);
+  });
+
+  it('the first enqueue enqueues once as today when a live own-name entry sits beside a live other-name one', async () => {
+    const t = otherNameHarness([
+      namedEntry(CURRENT, { entryId: 'OWNLIVE00000000000000000001', runId: RUN_ID }),
+      namedEntry(EARLIER, { entryId: 'OTHER0000000000000000000002' }),
+    ]);
+    expect(await t.run('act')).toEqual(WAITING);
+    expect(t.enqueued).toEqual(['01JB00000000000000000000ZZ']);
+  });
+
+  it.each(['queued', 'merging', 'parked'] as const)('the reconcile parks visibly while the other-name entry is %s and writes nothing beside it', async (state) => {
+    const t = otherNameHarness([namedEntry(EARLIER, { state, reason: state === 'parked' ? 'veto-hold' : null })]);
+    expect(await t.run('reconcile')).toEqual(PARKED);
+    expect(t.enqueued).toEqual([]);
+    expect(t.dropped).toEqual([]);
+    expect(t.journal.filter((e) => e.kind === 'result')).toEqual([]);
+  });
+
+  it('the reconcile of an already parked run waits beside a live other-name entry', async () => {
+    const t = otherNameHarness([namedEntry(EARLIER, { state: 'queued' })]);
+    expect(await t.run('reconcile', { state: 'parked' })).toEqual(WAITING);
+    expect(t.enqueued).toEqual([]);
+    expect(t.journal.filter((e) => e.kind === 'result')).toEqual([]);
+  });
+
+  it('red checks journal the run\'s own checks drop without touching the other-name entry', async () => {
+    const t = otherNameHarness([namedEntry(EARLIER, { state: 'queued' })]);
+    expect(await t.run('reconcile', { ci: 'failed' })).toMatchObject({ outcome: 'acted', reasonCode: 'merge-dropped', detail: 'checks' });
+    expect(t.dropped).toEqual([]);
+    expect(t.enqueued).toEqual([]);
+  });
+
+  it('the reconcile ends the run merged when the other-name entry is merged', async () => {
+    const t = otherNameHarness([namedEntry(EARLIER, { state: 'merged' })]);
+    expect(await t.run('reconcile')).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'merged' });
+    expect(t.enqueued).toEqual([]);
+    expect(t.dropped).toEqual([]);
+  });
+
+  it.each(['dropped', 'superseded'] as const)('the reconcile enqueues once under its own name once the other-name entry is %s', async (state) => {
+    const t = otherNameHarness([namedEntry(EARLIER, { state })]);
+    expect(await t.run('reconcile')).toEqual(WAITING);
+    expect(t.enqueued).toEqual([OTHER_MINTED]);
   });
 });
