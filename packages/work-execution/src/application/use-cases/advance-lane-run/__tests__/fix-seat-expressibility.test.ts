@@ -24,7 +24,9 @@ import { LaneRunRepositoryAdapter } from '../../../../infrastructure/adapters/La
 import { AdvanceLaneRunUseCase } from '../../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../../AdvanceLaneRunUseCase.use-case.js';
 import { PrepareFixAttemptUseCase } from '../../PrepareFixAttemptUseCase.use-case.js';
-import { simpleDeterministicHexDigest } from '../../PrepareBriefPackageUseCase.use-case.js';
+import { PrepareBriefPackageUseCase, simpleDeterministicHexDigest } from '../../PrepareBriefPackageUseCase.use-case.js';
+import { EDIT_ONLY_INSTRUCTION, EDIT_ONLY_MANIFEST_FIELD, withEditOnlyInstruction } from '../../../../domain/edit-only-instruction.js';
+import { originalBriefOf } from '../../../../domain/lane-run-handover.js';
 import type { PrepareFixAttemptRequest } from '../../../ports/in/PrepareFixAttemptPort.in-port.js';
 import type { ExecutionRunnerPort } from '../../../ports/out/ExecutionRunnerPort.out-port.js';
 import { gatherFacts, implementerSeatOf } from '../facts.js';
@@ -158,6 +160,10 @@ interface HarnessOptions {
   readonly escalated?: boolean;
   readonly firstPass?: readonly Seat[];
   readonly review?: readonly Seat[];
+  /** The first attempt ran on an agy seat, on a brief that opened with the edit-only instruction. */
+  readonly agyFirst?: boolean;
+  /** Freeze with the real brief use case, where agy seats run edit-only. */
+  readonly realBrief?: boolean;
 }
 
 function laterAttempts(first: AttemptRecord): AttemptRecord[] {
@@ -169,9 +175,17 @@ function laterAttempts(first: AttemptRecord): AttemptRecord[] {
 }
 
 async function makeHarness(options: HarnessOptions) {
-  const manifest = manifestText(options.assignment ?? ASSIGNMENT);
+  const agyFirst = options.agyFirst === true;
+  const authored = manifestText(options.assignment ?? (agyFirst ? { ...ASSIGNMENT, seatTool: 'agy' } : ASSIGNMENT));
+  const manifest = agyFirst ? JSON.stringify({ ...JSON.parse(authored), ...EDIT_ONLY_MANIFEST_FIELD }) : authored;
+  const firstProse = agyFirst ? withEditOnlyInstruction(PROSE) : PROSE;
+  const base = firstAttempt(options.fix, manifest, options.agent ?? null);
   const first: AttemptRecord = {
-    ...firstAttempt(options.fix, manifest, options.agent ?? null),
+    ...base,
+    briefDigest: simpleDeterministicHexDigest(firstProse + '\n' + manifest),
+    ...(agyFirst
+      ? { runner: { ...base.runner!, kind: 'agy' as const }, seatSelection: { ...base.seatSelection!, tool: 'agy' } }
+      : {}),
     seatPlan: seatPlan(options.fix, options.firstPass, options.review),
   };
   // An escalated run is at round 2, so it lists three attempts.
@@ -232,9 +246,22 @@ async function makeHarness(options: HarnessOptions) {
   const fixRequests: PrepareFixAttemptRequest[] = [];
   const briefRequests: Parameters<NonNullable<AdvanceLaneRunDependencies['prepareBrief']>['prepareBriefPackage']>[0][] = [];
   const manifestReads = { count: 0 };
-  const prose = { text: PROSE };
+  const prose = { text: firstProse };
   const stored = { manifest };
   const prepareFix = new PrepareFixAttemptUseCase({ attemptRepo });
+  const realBrief = new PrepareBriefPackageUseCase({
+    briefAuthoring: { authorBrief: async () => ({ outcome: 'unavailable', reason: 'unused' }) },
+    artifactPort: {
+      verifyIgnoredPaths: async ({ candidatePaths }) => ({ outcome: 'ignored', checkedPaths: candidatePaths }),
+      placeFrozenBrief: async (brief) => {
+        prose.text = brief.proseMarkdown;
+        stored.manifest = brief.manifestJson;
+        return { outcome: 'placed', prosePath: '.lane/brief.md', manifestPath: '.lane/brief-manifest.json' };
+      },
+      collectCompletedAttemptArtifacts: async () => { throw new Error('unused'); },
+    },
+    runnerCommandModeOf: (seatTool) => (seatTool === 'agy' ? 'edit-only' : 'commands-allowed'),
+  });
 
   const deps: AdvanceLaneRunDependencies = {
     runRepo,
@@ -281,12 +308,12 @@ async function makeHarness(options: HarnessOptions) {
       findLatestReceiptOfKind: async () => ({ outcome: 'not-found' }),
     },
     prepareFixAttempt: {
-      prepareFixAttempt: async (request) => {
+      prepareFixAttempt: async (request, freezeBrief) => {
         fixRequests.push(request);
-        return prepareFix.prepareFixAttempt(request);
+        return prepareFix.prepareFixAttempt(request, freezeBrief);
       },
     },
-    prepareBrief: {
+    prepareBrief: options.realBrief === true ? realBrief : {
       prepareBriefPackage: async (request) => {
         briefRequests.push(request);
         prose.text = request.proseMarkdown ?? PROSE;
@@ -337,7 +364,7 @@ async function makeHarness(options: HarnessOptions) {
   const preparedAttempt = async () =>
     (await attemptRepo.findAttemptById(fixRequests[0]?.fixAttemptId ?? '')) as AttemptRecord;
   /** Prepare, then let the runner refuse the start; answers the recorded dispatch detail. */
-  const refusedStartDetail = async (): Promise<string | null | undefined> => {
+  const refusedStartDetail = async (seatTool: 'opencode' | 'agy' = 'opencode'): Promise<string | null | undefined> => {
     await advance();
     await executionJournal.saveCapacityReservation({
       id: newUlid(),
@@ -345,7 +372,7 @@ async function makeHarness(options: HarnessOptions) {
       hostId: 'host-example-1',
       slotIndex: 0,
       held: true,
-      seatTool: 'opencode',
+      seatTool,
       reservedAtIso: NOW,
       releasedAtIso: null,
     });
@@ -358,7 +385,7 @@ async function makeHarness(options: HarnessOptions) {
   };
 
   return {
-    deps, first, fixRequests, briefRequests, manifestReads, stored, advance, facts, preparedAttempt, refusedStartDetail,
+    deps, first, fixRequests, briefRequests, manifestReads, stored, prose, advance, facts, preparedAttempt, refusedStartDetail,
     runRepo, runJournal,
   };
 }
@@ -637,5 +664,68 @@ describe('fix seats the run cannot express', () => {
     expect(runAssignmentOfManifest({ modelAssignment: placed?.modelAssignment })).toEqual(runAssignmentOf([harness.first]));
     // The seat without an agent is skipped, as the run names one.
     expect((await harness.preparedAttempt()).seatSelection?.seatId).toBe(OPEN_B.id);
+  });
+});
+
+describe('the edit-only instruction follows the seat that runs the fix round', () => {
+  type Harness = Awaited<ReturnType<typeof makeHarness>>;
+  const countOf = (text: string) => text.split(EDIT_ONLY_INSTRUCTION).length - 1;
+
+  /** The brief on disk is the one the latest fix attempt was saved with, for that attempt's seat. */
+  async function expectFrozenFor(harness: Harness, seat: Seat, ordinal = 0): Promise<void> {
+    const attempt = await harness.deps.attemptRepo.findAttemptById(harness.fixRequests[ordinal]!.fixAttemptId);
+    expect(attempt?.seatSelection?.seatId).toBe(seat.id);
+    const { text } = harness.prose;
+    expect(attempt?.briefDigest).toBe(simpleDeterministicHexDigest(text + '\n' + harness.stored.manifest));
+    expect(countOf(text)).toBe(seat.tool === 'agy' ? 1 : 0);
+    expect(text.startsWith(EDIT_ONLY_INSTRUCTION)).toBe(seat.tool === 'agy');
+    expect(JSON.parse(harness.stored.manifest).openingInstruction).toBe(seat.tool === 'agy' ? 'edit-only' : undefined);
+    expect(originalBriefOf(text)).toBe(PROSE);
+  }
+
+  it.each([
+    ['opencode first pass, agy fix seat', false, AGY_PLAIN],
+    ['agy first pass, opencode fix seat', true, OPEN_A],
+    ['agy first pass, agy fix seat', true, AGY_PLAIN],
+    ['opencode first pass, opencode fix seat', false, OPEN_A],
+  ] as const)('%s', async (_name, agyFirst, seat) => {
+    const harness = await makeHarness({ fix: [seat], agyFirst, realBrief: true });
+    expect(await harness.advance()).toMatchObject({ step: 'prepare', result: 'completed' });
+    await expectFrozenFor(harness, seat);
+  });
+
+  it.each([
+    ['agy, then opencode', AGY_PLAIN, OPEN_A],
+    ['opencode, then agy', OPEN_A, AGY_PLAIN],
+  ] as const)('a refused fix seat hands over to a seat of the other tool: %s', async (_name, refused, next) => {
+    const harness = await makeHarness({ fix: [refused, next], realBrief: true });
+    expect(await harness.refusedStartDetail(refused.tool as 'opencode' | 'agy')).toBe('next-seat-rate-limited-1');
+    await expectFrozenFor(harness, refused);
+    for (let pass = 0; pass < 3 && harness.fixRequests.length < 2; pass += 1) {
+      await harness.advance();
+    }
+    await expectFrozenFor(harness, next, 1);
+  });
+
+  it('a stop between the freeze and the save leaves no attempt that could run the brief', async () => {
+    const harness = await makeHarness({ fix: [AGY_PLAIN], realBrief: true });
+    const save = harness.deps.attemptRepo.saveAttempt.bind(harness.deps.attemptRepo);
+    harness.deps.attemptRepo.saveAttempt = async () => { throw new Error('stopped'); };
+    expect(await harness.advance()).toMatchObject({ result: 'refused', detail: 'prepare-fix-refused' });
+    harness.deps.attemptRepo.saveAttempt = save;
+    expect(await harness.preparedAttempt()).toBeNull();
+    // The unclaimed brief matches no recorded digest, so no later pass can take it for this run's.
+    const digest = simpleDeterministicHexDigest(harness.prose.text + '\n' + harness.stored.manifest);
+    expect(harness.first.briefDigest).not.toBe(digest);
+    expect(await harness.advance()).toMatchObject({ outcome: 'parked' });
+  });
+
+  it('a refused brief keeps its own refusal detail and saves no attempt', async () => {
+    const harness = await makeHarness({ fix: [AGY_PLAIN] });
+    harness.deps.prepareBrief!.prepareBriefPackage = async () => ({
+      outcome: 'rejected', reason: 'proseMarkdown must be at most 64 KiB',
+    });
+    expect(await harness.advance()).toMatchObject({ result: 'refused', detail: 'prepare-brief-rejected-too-large' });
+    expect(await harness.preparedAttempt()).toBeNull();
   });
 });

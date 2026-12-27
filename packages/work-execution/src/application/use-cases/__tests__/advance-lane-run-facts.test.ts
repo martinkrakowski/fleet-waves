@@ -42,6 +42,7 @@ import type { PrepareFixAttemptRequest } from '../../ports/in/PrepareFixAttemptP
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
 import { PrepareFixAttemptUseCase } from '../PrepareFixAttemptUseCase.use-case.js';
+import { freezingFixPort } from './frozen-fix-request.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -1376,21 +1377,19 @@ describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)',
           findReviewReceipt: (async () => ({ outcome: 'not-found' })) as never,
           findLatestReceiptOfKind: (async () => ({ outcome: 'not-found' })) as never,
         },
-        prepareFixAttempt: {
-          prepareFixAttempt: async (request) => {
-            fixRequests.push(request);
-            const attempt = attemptFixture({
-              id: request.fixAttemptId,
-              kind: 'fix',
-              fixNumber: 2,
-              priorAttemptId: request.priorAttemptId,
-              briefDigest: request.briefDigest ?? null,
-              briefPackagePath: request.briefPackagePath ?? null,
-            });
-            await harness.attemptRepo.saveAttempt(attempt);
-            return { outcome: 'prepared', attempt };
-          },
-        },
+        prepareFixAttempt: freezingFixPort(async (request) => {
+          fixRequests.push(request);
+          const attempt = attemptFixture({
+            id: request.fixAttemptId,
+            kind: 'fix',
+            fixNumber: 2,
+            priorAttemptId: request.priorAttemptId,
+            briefDigest: request.briefDigest ?? null,
+            briefPackagePath: request.briefPackagePath ?? null,
+          });
+          await harness.attemptRepo.saveAttempt(attempt);
+          return { outcome: 'prepared', attempt };
+        }),
         prepareBrief: {
           prepareBriefPackage: async (request) => {
             briefRequests.push(request);
@@ -1461,12 +1460,10 @@ describe('normalized fix-round collect refusal and refused fix prepare (CDR1a)',
       });
       const deps: AdvanceLaneRunDependencies = {
         ...wiring.deps,
-        prepareFixAttempt: {
-          prepareFixAttempt: async (request) => {
-            wiring.fixRequests.push(request);
-            return useCase.prepareFixAttempt(request);
-          },
-        },
+        prepareFixAttempt: freezingFixPort(async (request) => {
+          wiring.fixRequests.push(request);
+          return useCase.prepareFixAttempt(request);
+        }),
       };
       expect(await advanceWith(deps)).toEqual({ outcome: 'entered', state: 'fixing' });
       const result = await advanceWith(deps);

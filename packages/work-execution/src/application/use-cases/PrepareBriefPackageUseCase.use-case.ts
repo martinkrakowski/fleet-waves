@@ -18,7 +18,7 @@
  */
 
 import { parseSeatTool } from '../../domain/execution-records.js';
-import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
+import type { AttemptRunnerRecord, RunnerKind } from '../../domain/execution-records.js';
 import { validateAllowedPathPrefix } from '../../domain/lane-diff-check.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import { isPlanSecretShaped } from '../../domain/lane-plan-sidecar.js';
@@ -57,6 +57,7 @@ import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-p
 import type { CommitSeatSelectionPort } from '../ports/in/CommitSeatSelectionPort.in-port.js';
 import type { AuthoredBriefResult, BriefAuthoringPort } from '../ports/out/BriefAuthoringPort.out-port.js';
 import { readBriefFixRounds } from '../../domain/brief-header.js';
+import { EDIT_ONLY_MANIFEST_FIELD, withEditOnlyInstruction, type RunnerCommandMode } from '../../domain/edit-only-instruction.js';
 import type { LaneRunFixRoundLimit } from '../../domain/lane-run-records.js';
 import type { BriefKnowledgePort } from '../ports/out/BriefKnowledgePort.out-port.js';
 import { isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
@@ -81,6 +82,12 @@ export interface PrepareBriefPackageDependencies {
   readonly handWrittenBriefPath?: string | null;
   /** Resolves the project's `shellTestRunner` gate opt-in; absent means never opted in. */
   readonly profileRead?: Pick<ProjectProfileReadPort, 'readProjectProfile'>;
+  /**
+   * Whether the runner a seat of this tool is dispatched on lets it run shell commands. For `edit-only` the frozen
+   * prose opens with the fixed edit-only instruction, before the digest is computed. Absent, the prose is frozen as
+   * it was authored.
+   */
+  readonly runnerCommandModeOf?: (seatTool: RunnerKind) => RunnerCommandMode;
 }
 
 /** The request may carry placement details the composition root knows. */
@@ -88,6 +95,8 @@ export type PrepareBriefPackageUseCaseRequest = PrepareBriefPackageRequest & {
   readonly attemptId?: string;
   readonly worktreePath?: string;
   readonly handWrittenBriefPath?: string | null;
+  /** The tool of the seat that runs the attempt, when it is not the one `modelAssignment` names (a fix seat). */
+  readonly runnerTool?: RunnerKind;
   /** KF-8: the recorded host of the worktree; the placement writes there. */
   readonly recordedHost?: AttemptRunnerRecord | null;
   /**
@@ -182,6 +191,26 @@ export function prepareBriefRejectionDetail(reason: unknown): string {
       return 'prepare-brief-rejected';
   }
 }
+
+/** The tool of the seat that runs the attempt this request freezes a brief for. */
+function runnerToolOf(request: PrepareBriefPackageUseCaseRequest): RunnerKind {
+  return parseSeatTool(request.runnerTool ?? request.modelAssignment?.seatTool) ?? 'opencode';
+}
+
+/** The prose to freeze for a seat of this tool, and what the manifest records of it. The frozen text itself is held to the size limit and the secret screen. */
+function instructedProse(
+  proseMarkdown: string,
+  seatTool: RunnerKind,
+  deps: PrepareBriefPackageDependencies,
+): { readonly proseMarkdown: string; readonly manifestFields: Readonly<Record<string, string>> } | { readonly reason: string } {
+  if (deps.runnerCommandModeOf?.(seatTool) !== 'edit-only') {
+    return { proseMarkdown, manifestFields: {} };
+  }
+  const instructed = withEditOnlyInstruction(proseMarkdown);
+  const reason = proseMarkdownError(instructed);
+  return reason === null ? { proseMarkdown: instructed, manifestFields: EDIT_ONLY_MANIFEST_FIELD } : { reason };
+}
+
 /** The runner agent pattern (KF-7): alphanumeric start, then letters, digits, dot, underscore, hyphen. */
 const AGENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
@@ -690,6 +719,8 @@ type BuiltBriefPackage =
       readonly fixRoundLimit: LaneRunFixRoundLimit | undefined;
       readonly attemptId: string;
       readonly worktreePath: string;
+      /** The prose as it is frozen: the authored text, with the edit-only instruction where the seat's runner needs it. */
+      readonly frozenProse: string;
       readonly manifestJson: string;
       /** The manifest as data, so a post-commit freeze can fill the seat fields. */
       readonly manifestObject: Record<string, unknown>;
@@ -838,6 +869,15 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
       return { reason: fixRounds.reason };
     }
 
+    // Everything after this point (digest, placement, review) reads the prose with the instruction in it. A seat
+    // that is still to be chosen decides for itself: only the authored prose is held to the limit here.
+    const instructed = request.firstPassSeat === 'auto'
+      ? { proseMarkdown: authored.brief.proseMarkdown, manifestFields: {} }
+      : instructedProse(authored.brief.proseMarkdown, runnerToolOf(request), deps);
+    if ('reason' in instructed) {
+      return { reason: instructed.reason };
+    }
+
     const attemptId = request.attemptId ?? deps.attemptId ?? `${request.workOrderId}-attempt-1`;
 
     const verified = await deps.artifactPort.verifyIgnoredPaths({
@@ -898,9 +938,9 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
           : {}),
         selectedKnowledgeVersions,
     };
-    const manifestJson = JSON.stringify(manifestObject, null, 2);
+    const manifestJson = JSON.stringify({ ...manifestObject, ...instructed.manifestFields }, null, 2);
 
-    const briefContent = authored.brief.proseMarkdown + '\n' + manifestJson;
+    const briefContent = instructed.proseMarkdown + '\n' + manifestJson;
     const briefDigest = deps.computeDigest
       ? deps.computeDigest(briefContent)
       : simpleDeterministicHexDigest(briefContent);
@@ -942,6 +982,7 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
       fixRoundLimit: fixRounds.limit,
       attemptId,
       worktreePath: placementCheck.worktreePath,
+      frozenProse: instructed.proseMarkdown,
       manifestJson,
       manifestObject,
       briefDigest,
@@ -994,25 +1035,40 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
     // nothing to the worktree.
     let manifestJson = built.manifestJson;
     let briefDigest = built.briefDigest;
+    let frozenProse = built.frozenProse;
     if (built.request.firstPassSeat === 'auto') {
       const commitSeatSelection = this.deps.commitSeatSelection;
       if (commitSeatSelection === undefined) {
         return { outcome: 'rejected', reason: 'firstPassSeat auto requires a wired seat commit' };
       }
-      const committed = await commitSeatSelection.commitSeatSelection({
-        projectId: built.request.projectId,
-        role: 'first-pass',
-        ...(built.request.workOrderId !== undefined ? { workOrderId: built.request.workOrderId } : {}),
-        ...(built.attemptId !== undefined ? { attemptId: built.attemptId } : {}),
-        // The manifest freezes the request's seat plan, so the commit must
-        // select from that same plan; with a custom --seatPlan the catalogue's
-        // plan could name a different first-pass seat.
-        ...(built.request.seatPlan !== undefined ? { seatPlan: built.request.seatPlan } : {}),
-      });
+      // The line for the chosen seat's runner may take the prose over the limit: refused before the ticket is taken.
+      const { proseMarkdown } = built.authored.brief;
+      const deps = this.deps;
+      let declinedReason: string | null = null;
+      const committed = await commitSeatSelection.commitSeatSelection(
+        {
+          projectId: built.request.projectId,
+          role: 'first-pass',
+          ...(built.request.workOrderId !== undefined ? { workOrderId: built.request.workOrderId } : {}),
+          ...(built.attemptId !== undefined ? { attemptId: built.attemptId } : {}),
+          // The manifest freezes the request's seat plan, so the commit must
+          // select from that same plan; with a custom --seatPlan the catalogue's
+          // plan could name a different first-pass seat.
+          ...(built.request.seatPlan !== undefined ? { seatPlan: built.request.seatPlan } : {}),
+        },
+        async (selected) => {
+          const checked = instructedProse(proseMarkdown, parseSeatTool(selected.seat.tool) ?? 'opencode', deps);
+          declinedReason = 'reason' in checked ? checked.reason : null;
+          return declinedReason === null;
+        },
+      );
       // The port's runtime answer is untrusted: a null, non-object or array
       // reply is malformed and rejects the prepare; it is never read.
       if (typeof committed !== 'object' || committed === null || Array.isArray(committed)) {
         return { outcome: 'rejected', reason: 'seat commit returned a malformed answer' };
+      }
+      if (committed.outcome === 'refused' && committed.code === 'seat-declined' && declinedReason !== null) {
+        return { outcome: 'rejected', reason: declinedReason };
       }
       if (committed.outcome === 'refused') {
         return {
@@ -1084,6 +1140,11 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
       if (seatTool === undefined) {
         return { outcome: 'rejected', reason: 'committed first-pass seat declares no runner tool' };
       }
+      const instructed = instructedProse(built.authored.brief.proseMarkdown, seatTool, this.deps);
+      if ('reason' in instructed) {
+        return { outcome: 'rejected', reason: instructed.reason };
+      }
+      frozenProse = instructed.proseMarkdown;
       const committedAssignment = {
         model: committed.seat.model,
         variant: committed.seat.variant ?? 'default',
@@ -1097,18 +1158,18 @@ export class PrepareBriefPackageUseCase implements PrepareBriefPackagePort {
         availableCount: committed.availableCount,
       };
       manifestJson = JSON.stringify(
-        { ...built.manifestObject, modelAssignment: committedAssignment, seatSelection },
+        { ...built.manifestObject, ...instructed.manifestFields, modelAssignment: committedAssignment, seatSelection },
         null,
         2,
       );
       const compute = this.deps.computeDigest ?? simpleDeterministicHexDigest;
-      briefDigest = compute(built.authored.brief.proseMarkdown + '\n' + manifestJson);
+      briefDigest = compute(frozenProse + '\n' + manifestJson);
     }
 
     const placed = await this.deps.artifactPort.placeFrozenBrief({
       attemptId: built.attemptId,
       worktreePath: built.worktreePath,
-      proseMarkdown: built.authored.brief.proseMarkdown,
+      proseMarkdown: frozenProse,
       manifestJson,
       ...(built.request.recordedHost !== undefined ? { recordedHost: built.request.recordedHost } : {}),
     });
