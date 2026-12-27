@@ -16,12 +16,15 @@ import type { AdvanceLaneRunPort } from '../../ports/in/AdvanceLaneRunPort.in-po
 import type {
   ClearStallAttentionCommand,
   ClearStallAttentionResult,
+  ListOpenRunAttentionResult,
   ListOpenStallAttentionResult,
+  OpenRunAttentionItem,
   RaiseStallAttentionCommand,
   RaiseStallAttentionResult,
   StallAttentionPort,
 } from '../../ports/out/StallAttentionPort.out-port.js';
 import { RunConductorPassUseCase } from '../RunConductorPassUseCase.use-case.js';
+import type { ConductorDecideCallKind, RunConductorPassResultWithDecideCalls } from '../RunConductorPassUseCase.use-case.js';
 
 /** Ids shaped like `.fleet/state/lane-runs.json`: a run ULID, a work order id, a project id. */
 const RUN_ID = 'run-01M63WPH4GMF2CA3NQ7JAM4HS1';
@@ -77,6 +80,7 @@ class FakeStallAttention implements StallAttentionPort {
   readonly open = new Map<string, ClearStallAttentionCommand>();
   refuseRaises = false;
   listUnavailable = false;
+  openStallLists = 0;
 
   async raiseStallAttention(command: RaiseStallAttentionCommand): Promise<RaiseStallAttentionResult> {
     this.raises.push(command);
@@ -95,6 +99,7 @@ class FakeStallAttention implements StallAttentionPort {
   }
 
   async listOpenStallAttention(): Promise<ListOpenStallAttentionResult> {
+    this.openStallLists += 1;
     return this.listUnavailable ? { outcome: 'unavailable' } : { outcome: 'found', items: [...this.open.values()] };
   }
 }
@@ -103,6 +108,44 @@ const idleAdvance: AdvanceLaneRunPort = {
   advanceLaneRun: async () => ({ outcome: 'waiting', reason: 'parked' }),
 };
 
+/**
+ * Extends the stall-attention fake with the run-subject reads and resolves the
+ * terminal resolver uses (U7), backed by the same one-item-per-run store.
+ */
+class FakeRunAttention extends FakeStallAttention {
+  readonly resolved: OpenRunAttentionItem[] = [];
+  openRunLists = 0;
+
+  seedRunItem(runId: string): void {
+    this.open.set(runId, { projectId: PROJECT_ID, runId });
+  }
+
+  async listOpenRunAttention(): Promise<ListOpenRunAttentionResult> {
+    this.openRunLists += 1;
+    return {
+      outcome: 'found',
+      items: [...this.open.values()].map((item) => ({
+        projectId: item.projectId,
+        kind: 'conductor-park',
+        runId: item.runId,
+      })),
+    };
+  }
+
+  async resolveRunAttention(command: OpenRunAttentionItem): Promise<ClearStallAttentionResult> {
+    this.resolved.push(command);
+    const had = this.open.delete(command.runId);
+    return { outcome: had ? 'cleared' : 'not-found', reasonCode: null };
+  }
+}
+
+/** The count one pass's `decide` timings carry for one call kind. */
+function decideCount(result: unknown, kind: ConductorDecideCallKind): number {
+  const calls = (result as RunConductorPassResultWithDecideCalls).decideCalls ?? [];
+  const entry = calls.find((call) => call.kind === kind);
+  return entry === undefined ? 0 : entry.count;
+}
+
 interface Fixture {
   readonly repo: LaneRunRepositoryAdapter;
   readonly journal: LaneRunJournalAdapter;
@@ -110,12 +153,14 @@ interface Fixture {
   readonly pass: (nowIso: string, options?: { stallAfterMinutes?: number; wired?: boolean }) => Promise<unknown>;
 }
 
-async function fixture(overrides: Partial<LaneRunRecord> = {}): Promise<Fixture> {
+async function fixture(
+  overrides: Partial<LaneRunRecord> = {},
+  attention: FakeStallAttention = new FakeStallAttention(),
+): Promise<Fixture> {
   const repo = new LaneRunRepositoryAdapter();
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const driverLease = new ConductorDriverLeaseAdapter();
   const halt = new ConductorHaltAdapter();
-  const attention = new FakeStallAttention();
   await repo.create(record(overrides));
   await journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_ID, 'parked', PARKED_AT));
   return {
@@ -333,6 +378,120 @@ describe('RunConductorPassUseCase stall attention (PT1a)', () => {
       }).runPass({ holderId: HOLDER, nowIso });
     await pass('2026-11-06T21:00:00.000Z');
     expect(attention.raises).toEqual([]);
+  });
+
+  it('a pass with open items reads the runs once for stall and terminal attention', async () => {
+    const attention = new FakeRunAttention();
+    attention.seedRunItem(RUN_ID);
+    const fx = await fixture({}, attention);
+    const result = await fx.pass(at(31));
+    expect(result).toMatchObject({ outcome: 'completed' });
+    expect(decideCount(result, 'run-list')).toBe(2);
+    expect(decideCount(result, 'run-journal-read')).toBe(2);
+    expect(attention.raises).toHaveLength(1);
+    // The run is parked, not terminal, so nothing is resolved.
+    expect(attention.resolved).toEqual([]);
+    expect(attention.clears).toEqual([]);
+  });
+
+  it('a failed shared read leaves attention untouched', async () => {
+    const repo = new LaneRunRepositoryAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
+    const attention = new FakeRunAttention();
+    attention.seedRunItem(RUN_ID);
+    await repo.create(record());
+    await journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_ID, 'parked', PARKED_AT));
+    // The pre-advance read succeeds; the shared read after the advances fails.
+    let lists = 0;
+    const pass = (nowIso: string) =>
+      new RunConductorPassUseCase({
+        isProxy: () => false,
+        driverLease: new ConductorDriverLeaseAdapter(),
+        runRepo: {
+          list: async () => {
+            lists += 1;
+            if (lists > 1) {
+              throw new Error('run-store-unreadable');
+            }
+            return repo.list();
+          },
+          acquireLease: (runId, request) => repo.acquireLease(runId, request),
+          renewLease: (runId, request) => repo.renewLease(runId, request),
+          releaseLease: (runId, request) => repo.releaseLease(runId, request),
+        },
+        runJournal: journal,
+        halt: new ConductorHaltAdapter(),
+        resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+        advance: idleAdvance,
+        now: () => nowIso,
+        stallAttention: attention,
+        workOrderRepo: { findWorkOrderById: async () => WORK_ORDER },
+      }).runPass({ holderId: HOLDER, nowIso });
+    expect(await pass(at(31))).toMatchObject({ outcome: 'completed' });
+    expect(attention.raises).toEqual([]);
+    expect(attention.clears).toEqual([]);
+    expect(attention.resolved).toEqual([]);
+    // The failure is not an empty run list: neither user got past the read.
+    expect(attention.openStallLists).toBe(0);
+    expect(attention.openRunLists).toBe(1);
+  });
+
+  it('terminal attention without open items reads nothing by itself', async () => {
+    const repo = new LaneRunRepositoryAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
+    const attention = new FakeRunAttention();
+    await repo.create(record());
+    await journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_ID, 'parked', PARKED_AT));
+    const pass = (nowIso: string) =>
+      new RunConductorPassUseCase({
+        isProxy: () => false,
+        driverLease: new ConductorDriverLeaseAdapter(),
+        runRepo: repo,
+        runJournal: journal,
+        halt: new ConductorHaltAdapter(),
+        resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+        advance: idleAdvance,
+        now: () => nowIso,
+        stallAttention: attention,
+      }).runPass({ holderId: HOLDER, nowIso });
+    const result = await pass(at(31));
+    expect(result).toMatchObject({ outcome: 'completed' });
+    // Only the pre-advance read: the terminal method returns before it.
+    expect(decideCount(result, 'run-list')).toBe(1);
+    expect(decideCount(result, 'run-journal-read')).toBe(1);
+  });
+
+  it('the next pass reads the runs again', async () => {
+    const repo = new LaneRunRepositoryAdapter();
+    const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
+    const attention = new FakeRunAttention();
+    attention.seedRunItem(RUN_ID);
+    await repo.create(record());
+    await journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7WN1', RUN_ID, 'parked', PARKED_AT));
+    // One use case over both passes: nothing of the shared read survives between them.
+    let nowIso = at(31);
+    const useCase = new RunConductorPassUseCase({
+      isProxy: () => false,
+      driverLease: new ConductorDriverLeaseAdapter(),
+      runRepo: repo,
+      runJournal: journal,
+      halt: new ConductorHaltAdapter(),
+      resume: { applyPendingResume: async () => ({ outcome: 'none' }) },
+      advance: idleAdvance,
+      now: () => nowIso,
+      stallAttention: attention,
+      workOrderRepo: { findWorkOrderById: async () => WORK_ORDER },
+    });
+    const first = await useCase.runPass({ holderId: HOLDER, nowIso: at(31) });
+    expect(first).toMatchObject({ outcome: 'completed' });
+    expect(decideCount(first, 'run-list')).toBe(2);
+    expect(decideCount(first, 'run-journal-read')).toBe(2);
+    nowIso = at(40);
+    const second = await useCase.runPass({ holderId: HOLDER, nowIso: at(40) });
+    expect(second).toMatchObject({ outcome: 'completed' });
+    expect(decideCount(second, 'run-list')).toBe(2);
+    expect(decideCount(second, 'run-journal-read')).toBe(2);
+    expect(attention.raises.map((raise) => raise.ageMinutes)).toEqual([31, 40]);
   });
 });
 

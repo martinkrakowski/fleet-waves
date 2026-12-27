@@ -226,6 +226,20 @@ function withDecideCalls(
   return result as RunConductorPassResultWithDecideCalls;
 }
 
+/**
+ * SB6: the shared per-pass read handed to `reconcileStallAttention` and
+ * `resolveTerminalRunAttention`. One `get()` starts the run list and the
+ * journals of all listed runs on first use and returns the same promise
+ * afterwards; a failed read rejects both users (each swallows it), and a new
+ * holder is made in every pass so nothing is reused across passes.
+ */
+interface SharedRunRead {
+  get(): Promise<{
+    records: readonly LaneRunRecord[];
+    journals: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]>;
+  }>;
+}
+
 export interface RunConductorPassDependencies {
   readonly driverLease: ConductorDriverLeasePort;
   readonly runRepo: Pick<LaneRunRepositoryPort, 'list' | 'acquireLease' | 'renewLease' | 'releaseLease'>;
@@ -1124,9 +1138,10 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
           (step) => step.outcome === 'entered' || step.outcome === 'repaired' || step.outcome === 'acted',
         ),
     );
-    await this.reconcileStallAttention(timings);
+    const sharedRunRead = this.makeSharedRunRead(timings);
+    await this.reconcileStallAttention(sharedRunRead, timings);
     await this.reconcileReservationStalls(timings);
-    await this.resolveTerminalRunAttention(timings);
+    await this.resolveTerminalRunAttention(sharedRunRead, timings);
     await this.reconcileOrphanPullRequests(timings);
     await this.reapOrphanReservations(this.nowIso(), timings);
     if (!control.sawHalted()) {
@@ -1226,6 +1241,37 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
   }
 
   /**
+   * SB6: the one shared per-pass read of the runs and their journals, handed
+   * to both attention reconciliations after the advances. `get()` starts the
+   * read on first use and returns the same promise afterwards, so the runs are
+   * listed and the journals read once per pass. A failed read rejects every
+   * user; nothing is kept on the use case between passes.
+   */
+  private makeSharedRunRead(timings: DecideCallTimer): SharedRunRead {
+    let read: Promise<{
+      records: readonly LaneRunRecord[];
+      journals: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]>;
+    }> | null = null;
+    return {
+      get: () => {
+        if (read === null) {
+          read = (async () => {
+            const records = await timings.measure('run-list', async () => await this.deps.runRepo.list());
+            const journals = await timings.measure('run-journal-read', async () =>
+              await journalsForRuns(
+                this.deps.runJournal,
+                records.map((record) => record.runId),
+              ),
+            );
+            return { records, journals };
+          })();
+        }
+        return read;
+      },
+    };
+  }
+
+  /**
    * PT1a: one attention item per stalled run, refreshed every pass and cleared
    * when the run no longer stalls (resumed, ended or its park reset). Reads the
    * runs again after the advances, so a run this pass resumed clears at once.
@@ -1234,20 +1280,14 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
    * or a throw never changes the pass, and the next pass converges. A run
    * whose project cannot be read raises nothing and keeps any open item.
    */
-  private async reconcileStallAttention(timings: DecideCallTimer): Promise<void> {
+  private async reconcileStallAttention(read: SharedRunRead, timings: DecideCallTimer): Promise<void> {
     const port = this.deps.stallAttention;
     const workOrderRepo = this.deps.workOrderRepo;
     if (port === undefined || workOrderRepo === undefined) {
       return;
     }
     try {
-      const records = await timings.measure('run-list', async () => await this.deps.runRepo.list());
-      const journals = await timings.measure('run-journal-read', async () =>
-        await journalsForRuns(
-          this.deps.runJournal,
-          records.map((record) => record.runId),
-        ),
-      );
+      const { records, journals } = await read.get();
       const stalled = stalledRunsOf({
         records,
         journals,
@@ -1562,7 +1602,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
    * stall reconciliation: a refused call, an unreadable store or a throw never
    * changes the pass, and the next pass converges.
    */
-  private async resolveTerminalRunAttention(timings: DecideCallTimer): Promise<void> {
+  private async resolveTerminalRunAttention(read: SharedRunRead, timings: DecideCallTimer): Promise<void> {
     const port = this.deps.stallAttention;
     // Open items already carry their `projectId`, so the work-order repo is not needed here.
     if (port?.listOpenRunAttention === undefined || port.resolveRunAttention === undefined) {
@@ -1577,7 +1617,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       if (open.outcome !== 'found' || open.items.length === 0) {
         return;
       }
-      const records = await timings.measure('run-list', async () => await this.deps.runRepo.list());
+      const { records, journals } = await read.get();
       const knownRunIds = new Set(records.map((record) => record.runId));
       const candidateRunIds: string[] = [];
       for (const item of open.items) {
@@ -1588,9 +1628,6 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
       if (candidateRunIds.length === 0) {
         return;
       }
-      const journals = await timings.measure('run-journal-read', async () =>
-        await journalsForRuns(this.deps.runJournal, candidateRunIds),
-      );
       const terminalRunIds = new Set<string>();
       for (const runId of candidateRunIds) {
         const state = laneRunJournalState(journals.get(runId) ?? [], runId);
