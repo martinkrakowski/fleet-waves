@@ -160,6 +160,18 @@ async function appendJournalEntry(
   return entry;
 }
 
+/** The journal text of an ended attempt; it names a recording gap, or usage that could not be read. */
+function endedDetail(recorded: AttemptRecord, gap: string | undefined): string {
+  const usage = recorded.usage ?? null;
+  const unavailable =
+    usage?.source === 'unavailable' ? `usage unavailable: ${usage.reason}` : undefined;
+  const missing = gap ?? unavailable;
+  return (
+    'Authoritative completion receipt matched' +
+    (missing !== undefined ? `; ${missing}` : '')
+  );
+}
+
 export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
   constructor(private readonly deps?: ReconcileAttemptDependencies) {}
 
@@ -542,9 +554,7 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
         recordedAtIso: nowIso,
         status: 'completed',
         sessionId: attempt.sessionId,
-        detail:
-          'Authoritative completion receipt matched' +
-          (gap !== undefined ? `; ${gap}` : ''),
+        detail: endedDetail(recorded, gap),
       });
       return { outcome: 'ended', attempt: recorded, receipt };
     }

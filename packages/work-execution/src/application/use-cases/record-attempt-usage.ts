@@ -8,6 +8,7 @@
 
 import type { IsProxy } from '@fleet/shared';
 
+import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import type {
   AttemptRecord,
   AttemptUsageRecord,
@@ -163,14 +164,14 @@ async function appendUsageLogBestEffort(
  * The instant a spend row is booked at. The ledger refuses a second row of an
  * attempt within one month only, so every writer books an attempt into the
  * month it was created, a time no later revision changes. Within that month it
- * is the time of recording.
+ * is the time of recording. `null` when the stored creation time is no valid
+ * instant: the store takes any string, and a month is never guessed.
  */
-function spendBookingIso(attempt: AttemptRecord, nowIso: string): string {
-  const createdMs = Date.parse(attempt.createdAtIso);
-  if (Number.isNaN(createdMs)) {
-    return nowIso;
+function spendBookingIso(attempt: AttemptRecord, nowIso: string): string | null {
+  if (!isZonedIsoDateTime(attempt.createdAtIso)) {
+    return null;
   }
-  const createdIso = new Date(createdMs).toISOString();
+  const createdIso = new Date(attempt.createdAtIso).toISOString();
   return monthKeyOf(createdIso) === monthKeyOf(nowIso) ? nowIso : createdIso;
 }
 
@@ -187,13 +188,17 @@ async function appendSpendLedgerBestEffort(
     return undefined;
   }
   try {
+    const bookingIso = spendBookingIso(attempt, nowIso);
     const row = buildSpendLedgerRow({
       attempt,
-      nowIso: spendBookingIso(attempt, nowIso),
+      nowIso: bookingIso ?? nowIso,
       isProxy,
     });
     if (row === null) {
       return undefined;
+    }
+    if (bookingIso === null) {
+      return 'spend ledger gap: attempt creation time is invalid';
     }
     const result = await spendLedger.append(row);
     return result.outcome === 'refused'

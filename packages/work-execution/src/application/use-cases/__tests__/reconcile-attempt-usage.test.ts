@@ -1,9 +1,14 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { types } from 'node:util';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CollectAttemptArtifactsUseCase } from '../CollectAttemptArtifactsUseCase.use-case.js';
 import { ReconcileAttemptUseCase } from '../ReconcileAttemptUseCase.use-case.js';
+import { StopAttemptUseCase } from '../StopAttemptUseCase.use-case.js';
+import { recordAttemptUsageBestEffort } from '../record-attempt-usage.js';
 import type {
   ActionJournalEntryRecord,
   AttemptRecord,
@@ -19,6 +24,7 @@ import type { ExecutionRunnerPort } from '../../ports/out/ExecutionRunnerPort.ou
 import type { LaneUsageLogAppendResult } from '../../ports/out/LaneUsageLogPort.out-port.js';
 import type { SpendLedgerAppendResult } from '../../ports/out/SpendLedgerPort.out-port.js';
 import type { UsagePort } from '../../ports/out/UsagePort.out-port.js';
+import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
 import { SpendLedgerFileAdapter } from '../../../infrastructure/adapters/SpendLedgerFileAdapter.adapter.js';
 
 const NOW_ISO = '2026-12-27T10:00:00.000Z';
@@ -185,6 +191,9 @@ function endingRunner(): ExecutionRunnerPort {
         artifactsCollected: false,
       };
     },
+    async stopSession() {
+      return { outcome: 'terminated', receipt: completionReceipt() };
+    },
   } as unknown as ExecutionRunnerPort;
 }
 
@@ -279,11 +288,12 @@ describe('reconcile attempt usage', () => {
 
   it('a failed usage read keeps the ended outcome', async () => {
     const repo = attemptRepo(attempt());
+    const journal = actionJournal();
     const spendLedger = new SpendLedgerFake();
 
     const result = await new ReconcileAttemptUseCase({
       attemptRepo: repo,
-      journal: actionJournal(),
+      journal,
       runner: endingRunner(),
       usage: throwingUsage(),
       spendLedger,
@@ -300,6 +310,9 @@ describe('reconcile attempt usage', () => {
       reason: 'usage read failed',
     });
     expect(spendLedger.rows).toHaveLength(0);
+    expect(journal.entries.at(-1)?.detail).toBe(
+      'Authoritative completion receipt matched; usage unavailable: usage read failed',
+    );
   });
 
   it('a failed usage save keeps the ended outcome and names the gap', async () => {
@@ -314,13 +327,14 @@ describe('reconcile attempt usage', () => {
       },
     };
     const journal = actionJournal();
+    const spendLedger = new SpendLedgerFake();
 
     const result = await new ReconcileAttemptUseCase({
       attemptRepo: repo,
       journal,
       runner: endingRunner(),
       usage: measuringUsage(),
-      spendLedger: new SpendLedgerFake(),
+      spendLedger,
       isProxy: types.isProxy,
     }).reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW_ISO });
 
@@ -330,6 +344,7 @@ describe('reconcile attempt usage', () => {
     }
     expect(result.attempt.usage).toBeUndefined();
     expect(repo.attempts.get(ATTEMPT_ID)?.usage).toBeUndefined();
+    expect(spendLedger.rows).toHaveLength(1);
     expect(journal.entries.at(-1)?.detail).toBe(
       'Authoritative completion receipt matched; usage not saved on the attempt record',
     );
@@ -490,17 +505,168 @@ describe('reconcile attempt usage', () => {
     });
   });
 
+  it('a stop that books first and a later collection leave one row in the month of creation', async () => {
+    vi.useFakeTimers({
+      toFake: ['Date'],
+      now: new Date('2027-01-01T00:00:00.000Z'),
+    });
+    const spendLedger = new SpendLedgerFileAdapter();
+    const deps = {
+      attemptRepo: attemptRepo(
+        attempt({ createdAtIso: '2026-12-31T22:00:00.000Z' }),
+      ),
+      journal: actionJournal(),
+      runner: endingRunner(),
+      usage: measuringUsage(),
+      spendLedger,
+      isProxy: types.isProxy,
+    };
+
+    const stopped = await new StopAttemptUseCase(deps).stopAttempt({
+      attemptId: ATTEMPT_ID,
+      nowIso: '2026-12-31T23:59:59.999Z',
+    });
+    expect(stopped.outcome).toBe('terminated');
+    expect(await bookedIn(spendLedger, '2026-12')).toEqual([ATTEMPT_ID]);
+
+    const collected = await new CollectAttemptArtifactsUseCase({
+      ...deps,
+      artifactPort: collectingArtifactPort(),
+    }).collectStoppedAttemptArtifacts({
+      ...collectionRequest(),
+      expectedHeadCommit: 'head-1',
+    });
+
+    expect(collected.outcome).toBe('collected');
+    expect(await bookedIn(spendLedger, '2026-12')).toEqual([ATTEMPT_ID]);
+    expect(await bookedIn(spendLedger, '2027-01')).toEqual([]);
+  });
+
+  it('a refused collection and a later one leave one row in the month of creation', async () => {
+    vi.useFakeTimers({
+      toFake: ['Date'],
+      now: new Date('2026-12-31T23:59:59.999Z'),
+    });
+    const spendLedger = new SpendLedgerFileAdapter();
+    const deps = {
+      attemptRepo: attemptRepo(
+        attempt({
+          state: 'ended',
+          createdAtIso: '2026-12-31T22:00:00.000Z',
+          completionReceipt: completionReceipt(),
+        }),
+      ),
+      journal: actionJournal(),
+      usage: measuringUsage(),
+      spendLedger,
+      isProxy: types.isProxy,
+    };
+
+    const refused = await new CollectAttemptArtifactsUseCase({
+      ...deps,
+      artifactPort: {
+        async collectCompletedAttemptArtifacts() {
+          return { outcome: 'refused', reason: 'worktree is busy' };
+        },
+      } as unknown as AttemptArtifactPort,
+    }).collectAttemptArtifacts(collectionRequest());
+    expect(refused.outcome).toBe('refused');
+    expect(await bookedIn(spendLedger, '2026-12')).toEqual([ATTEMPT_ID]);
+
+    vi.setSystemTime(new Date('2027-01-01T00:00:00.000Z'));
+    const collected = await new CollectAttemptArtifactsUseCase({
+      ...deps,
+      artifactPort: collectingArtifactPort(),
+    }).collectAttemptArtifacts(collectionRequest());
+
+    expect(collected.outcome).toBe('collected');
+    expect(await bookedIn(spendLedger, '2026-12')).toEqual([ATTEMPT_ID]);
+    expect(await bookedIn(spendLedger, '2027-01')).toEqual([]);
+  });
+
+  it('two concurrent writers on both sides of a month boundary store one row', async () => {
+    const stateDir = await mkdtemp(join(tmpdir(), 'spend-booking-'));
+    try {
+      const seed = attempt({
+        state: 'ended',
+        createdAtIso: '2026-12-31T22:00:00.000Z',
+        usage: meteredUsage(),
+      });
+      const results = await Promise.all(
+        ['2026-12-31T23:59:59.999Z', '2027-01-01T00:00:00.000Z'].map(
+          (nowIso) =>
+            recordAttemptUsageBestEffort({
+              attempt: seed,
+              nowIso,
+              attemptRepo: attemptRepo(seed),
+              deps: {
+                spendLedger: new SpendLedgerFileAdapter({
+                  stateDir,
+                  lockTimeoutMs: 10_000,
+                }),
+                isProxy: types.isProxy,
+              },
+            }),
+        ),
+      );
+
+      expect(results.map((result) => result.gap)).toEqual([
+        undefined,
+        undefined,
+      ]);
+      const ledger = new SpendLedgerFileAdapter({ stateDir });
+      expect(await bookedIn(ledger, '2026-12')).toEqual([ATTEMPT_ID]);
+      expect(await bookedIn(ledger, '2027-01')).toEqual([]);
+    } finally {
+      await rm(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['', 'yesterday', '2026-12', '2026-02-31T10:00:00.000Z', '2026-12-27T08:00:00.000'])(
+    'books no row and names the gap when the stored creation time is %j',
+    async (createdAtIso) => {
+      const journal = actionJournal();
+      const spendLedger = new SpendLedgerFake();
+
+      const result = await new ReconcileAttemptUseCase({
+        attemptRepo: attemptRepo(attempt({ createdAtIso })),
+        journal,
+        runner: endingRunner(),
+        usage: measuringUsage(),
+        spendLedger,
+        isProxy: types.isProxy,
+      }).reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW_ISO });
+
+      expect(result.outcome).toBe('ended');
+      expect(spendLedger.rows).toHaveLength(0);
+      expect(journal.entries.at(-1)?.detail).toBe(
+        'Authoritative completion receipt matched; spend ledger gap: attempt creation time is invalid',
+      );
+    },
+  );
+
   it('keeps the attempt retryable when the reservation release fails', async () => {
     const repo = attemptRepo(attempt());
-    const journal = actionJournal();
-    let releaseCalls = 0;
-    journal.releaseCapacityReservation = async () => {
-      releaseCalls += 1;
-      if (releaseCalls === 1) {
-        throw new Error('release failed');
-      }
-      return true;
-    };
+    const journal = new ExecutionJournalAdapter();
+    await journal.saveCapacityReservation({
+      id: 'reservation-1',
+      attemptId: ATTEMPT_ID,
+      hostId: 'host-1',
+      slotIndex: 0,
+      held: true,
+      seatTool: 'opencode',
+      reservedAtIso: '2026-12-27T08:00:00.000Z',
+      releasedAtIso: null,
+    });
+    const release = journal.releaseCapacityReservation.bind(journal);
+    const released: boolean[] = [];
+    vi.spyOn(journal, 'releaseCapacityReservation')
+      .mockRejectedValueOnce(new Error('release failed'))
+      .mockImplementation(async (attemptId, releasedAtIso) => {
+        const isReleased = await release(attemptId, releasedAtIso);
+        released.push(isReleased);
+        return isReleased;
+      });
     const spendLedger = new SpendLedgerFake();
     const useCase = new ReconcileAttemptUseCase({
       attemptRepo: repo,
@@ -517,7 +683,8 @@ describe('reconcile attempt usage', () => {
     expect(repo.attempts.get(ATTEMPT_ID)?.state).toBe('running');
     expect(repo.attempts.get(ATTEMPT_ID)?.usage).toBeUndefined();
     expect(spendLedger.rows).toHaveLength(0);
-    expect(journal.entries).toHaveLength(0);
+    expect(await journal.listJournalEntriesForAttempt(ATTEMPT_ID)).toHaveLength(0);
+    expect(await journal.listActiveReservations()).toHaveLength(1);
 
     const result = await useCase.reconcileAttempt({
       attemptId: ATTEMPT_ID,
@@ -530,7 +697,11 @@ describe('reconcile attempt usage', () => {
     expect(result.attempt.usage).toEqual(meteredUsage());
     expect(repo.attempts.get(ATTEMPT_ID)?.usage).toEqual(meteredUsage());
     expect(spendLedger.rows).toHaveLength(1);
-    expect(journal.entries.at(-1)?.detail).toBe(
+    expect(released).toEqual([true]);
+    expect(await journal.listActiveReservations()).toHaveLength(0);
+    const entries = await journal.listJournalEntriesForAttempt(ATTEMPT_ID);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.detail).toBe(
       'Authoritative completion receipt matched',
     );
   });
