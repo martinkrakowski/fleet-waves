@@ -57,7 +57,7 @@ import type {
 } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { OpenReviewAssessmentRequest, OpenReviewAssessmentResult } from '../../ports/out/ReviewAssessmentPort.out-port.js';
 import type { AcceptanceAssessmentRequest, AcceptanceReceiptsResult } from '../../ports/out/AcceptanceAssessmentPort.out-port.js';
-import { MAX_DISPOSED_RECEIPT_FINDINGS, reviewFactsOf, performFixPrepare } from '../advance-lane-run/review-fix.js';
+import { MAX_READ_RECEIPT_FINDINGS, reviewFactsOf, performFixPrepare } from '../advance-lane-run/review-fix.js';
 import { PreviewSeatSelectionUseCase } from '../PreviewSeatSelectionUseCase.use-case.js';
 import { CommitSeatSelectionUseCase } from '../CommitSeatSelectionUseCase.use-case.js';
 import { laneReviewSeatOf, latestSeatPlanOf } from '../gather-seat-selection-facts.js';
@@ -1571,7 +1571,7 @@ describe('AdvanceLaneRunUseCase review acts scope dispositions (KF-33b2)', () =>
     await conduct(atBound, 'brief-check', NOW);
     atBound.setReviewAnswer(async (request) => ({
       outcome: 'receipt',
-      receipt: receiptFor(request, 'failed', blockingFindings(MAX_DISPOSED_RECEIPT_FINDINGS)),
+      receipt: receiptFor(request, 'failed', blockingFindings(MAX_READ_RECEIPT_FINDINGS)),
     }));
     const atBoundCalls = wireScope(atBound, ['src/a.ts'], { outcome: 'recorded' });
     expect(await advance(atBound)).toEqual({
@@ -1583,7 +1583,7 @@ describe('AdvanceLaneRunUseCase review acts scope dispositions (KF-33b2)', () =>
       detail: 'out-of-scope-findings',
     });
     expect(atBoundCalls).toHaveLength(1);
-    expect(atBoundCalls[0]!.findingIds).toHaveLength(MAX_DISPOSED_RECEIPT_FINDINGS);
+    expect(atBoundCalls[0]!.findingIds).toHaveLength(MAX_READ_RECEIPT_FINDINGS);
 
     // One finding past the bound: the receipt is not dispositioned at all, so
     // the failure stands and nothing is recorded.
@@ -1591,7 +1591,7 @@ describe('AdvanceLaneRunUseCase review acts scope dispositions (KF-33b2)', () =>
     await conduct(pastBound, 'brief-check', NOW);
     pastBound.setReviewAnswer(async (request) => ({
       outcome: 'receipt',
-      receipt: receiptFor(request, 'failed', blockingFindings(MAX_DISPOSED_RECEIPT_FINDINGS + 1)),
+      receipt: receiptFor(request, 'failed', blockingFindings(MAX_READ_RECEIPT_FINDINGS + 1)),
     }));
     const pastBoundCalls = wireScope(pastBound, ['src/a.ts'], { outcome: 'recorded' });
     expect(await advance(pastBound)).toEqual({
@@ -1600,11 +1600,12 @@ describe('AdvanceLaneRunUseCase review acts scope dispositions (KF-33b2)', () =>
       key,
       result: 'completed',
       reasonCode: 'review-failed',
+      detail: 'too-many-findings',
     });
     expect(pastBoundCalls).toEqual([]);
     const results = (await pastBound.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'result' && entry.key === key);
     expect(results).toHaveLength(1);
-    expect(results[0]).toMatchObject({ outcome: 'completed', reasonCode: 'review-failed', detail: null });
+    expect(results[0]).toMatchObject({ outcome: 'completed', reasonCode: 'review-failed', detail: 'too-many-findings' });
   });
 
   it('a reconciled failed review with only out-of-scope findings passes and records them', async () => {
@@ -1709,7 +1710,7 @@ describe('AdvanceLaneRunUseCase review acts scope dispositions (KF-33b2)', () =>
         reviewerModel: 'review-model-1',
         candidateHeadSha: COMMIT_A,
         verdict: 'failed',
-        findings: blockingFindings(MAX_DISPOSED_RECEIPT_FINDINGS + 1),
+        findings: blockingFindings(MAX_READ_RECEIPT_FINDINGS + 1),
       },
     }));
     const calls = wireScope(harness, ['src/a.ts'], { outcome: 'recorded' });
@@ -1723,11 +1724,12 @@ describe('AdvanceLaneRunUseCase review acts scope dispositions (KF-33b2)', () =>
       key,
       result: 'reconciled',
       reasonCode: 'review-failed',
+      detail: 'too-many-findings',
     });
     expect(calls).toEqual([]);
     const results = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'result' && entry.key === key);
     expect(results).toHaveLength(1);
-    expect(results[0]).toMatchObject({ outcome: 'completed', reasonCode: 'review-failed', detail: null });
+    expect(results[0]).toMatchObject({ outcome: 'completed', reasonCode: 'review-failed', detail: 'too-many-findings' });
   });
 
   it('reconciles to the same pass after a stop between the recording and the result', async () => {

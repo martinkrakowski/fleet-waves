@@ -389,6 +389,28 @@ function reviewResultOfReceiptDecision(receipt: {
 }
 
 /**
+ * At most this many findings of one receipt are read. It is the bound of `decideStoredReviewOutcome`: a stored
+ * receipt past it is never lifted there, so the review step must not pass it by its scope either.
+ */
+export const MAX_READ_RECEIPT_FINDINGS = 999;
+
+/**
+ * The journal result of a receipt with more findings than `MAX_READ_RECEIPT_FINDINGS`, or null for any other. Its
+ * findings are not read at all: no severity mapping, no citation check, no disposition. The verdict word alone
+ * decides, fail closed: `failed` stays a failure, and any other word is unknown, never a pass.
+ */
+function overBoundReceiptResultOf(receipt: {
+  readonly verdict: ReviewVerdict;
+  readonly findings: readonly ReviewRequestFinding[];
+}): MappedReceipt | null {
+  if (receipt.findings.length <= MAX_READ_RECEIPT_FINDINGS) {
+    return null;
+  }
+  const reasonCode = receipt.verdict === 'failed' ? 'review-failed' : 'review-unknown';
+  return { result: 'completed', reasonCode, detail: 'too-many-findings' };
+}
+
+/**
  * KF-33a: the lane's changed-path set between the run's original base (the
  * FIRST non-null attempt record's baseCommit; a fix attempt's own base is not
  * the lane base) and `prior`'s collected head, read through the prior's
@@ -705,7 +727,12 @@ async function reReviewContextOf(
       return { kind: 'none' };
     }
     // A superseded receipt raises and resolves nothing here, as it does not count at acceptance.
-    const priorFindings = await openFindingsOf(ctx, gathered, receipts.filter((entry) => entry.receipt.superseded !== true));
+    const counted = receipts.filter((entry) => entry.receipt.superseded !== true);
+    // A receipt past the read bound is not walked; like the cap below, that is a fixed fact of the earlier heads.
+    if (counted.some((entry) => entry.receipt.findings.length > MAX_READ_RECEIPT_FINDINGS)) {
+      return STRICT('prior-findings-over-cap');
+    }
+    const priorFindings = await openFindingsOf(ctx, gathered, counted);
     // Never truncate: more open findings than the cap means no scoping at all.
     if (priorFindings.length > MAX_RE_REVIEW_PRIOR_FINDINGS) {
       return STRICT('prior-findings-over-cap');
@@ -1215,6 +1242,11 @@ export async function performReview(
     | { readonly result: 'completed' | 'refused'; readonly reasonCode: LaneRunResultReasonCode; readonly detail: string | null }
     | null = null;
   if (outcome.outcome === 'receipt') {
+    // The bound comes before the first read of the findings.
+    const overBound = overBoundReceiptResultOf(outcome.receipt);
+    if (overBound !== null) {
+      return finishReviewCleared(reviewDecision, overBound.result, overBound.reasonCode, overBound.detail);
+    }
     mapped = reviewResultOfReceiptDecision(outcome.receipt);
   } else if (outcome.outcome === 'no-receipt') {
     // RV4 / U3: a seat-busy or transport no-receipt proves the reviewer seat
@@ -1678,29 +1710,6 @@ export async function startReviewsInFlight(
 type MappedReceipt = Awaited<ReturnType<typeof reviewScopeDispositionOf>>;
 
 /**
- * At most this many findings of one receipt are dispositioned. A disposition
- * copies the receipt's findings — the blocking ones, their paths, the
- * out-of-scope ids — and an unbounded copy of a hostile receipt can exhaust
- * the memory of the pass that reads it: a reconcile would then leave its
- * intent without a journal result. A receipt with more findings than this is
- * not dispositioned at all.
- */
-export const MAX_DISPOSED_RECEIPT_FINDINGS = 1024;
-
-/**
- * The answer of a receipt whose findings exceed `MAX_DISPOSED_RECEIPT_FINDINGS`:
- * the receipt is not dispositioned. A failure stands (the receipt's own
- * verdict), and a pass under a scoped re-review does not stand — the scoped
- * disposition is what establishes that every prior finding was answered — so
- * the review is unknown.
- */
-function overCapReceiptOutcome(mapped: MappedReceipt): MappedReceipt {
-  return mapped.reasonCode === 'review-passed'
-    ? { result: 'completed', reasonCode: 'review-unknown', detail: 'too-many-findings' }
-    : mapped;
-}
-
-/**
  * The journal result of one receipt, shared by `performReview` and
  * `reconcileReview`. Only an outcome with a receipt reaches this function; a
  * live `no-receipt` or `refused` keeps its own mapping. `passMayStand` is always
@@ -1708,8 +1717,7 @@ function overCapReceiptOutcome(mapped: MappedReceipt): MappedReceipt {
  * fact of earlier heads, so the review was asked without a scope); any other
  * strict reason may be new since the request, so its pass is no pass. Out-of-path
  * dispositions run under `none` and `full` whether or not detached reviews are on.
- * A receipt with more findings than `MAX_DISPOSED_RECEIPT_FINDINGS` is not
- * dispositioned at all, on either path.
+ * A receipt past `MAX_READ_RECEIPT_FINDINGS` never reaches this function.
  */
 async function receiptDispositionOf(
   ctx: AdvanceStepContext,
@@ -1725,17 +1733,11 @@ async function receiptDispositionOf(
     if (mapped.reasonCode !== 'review-failed' && mapped.reasonCode !== 'review-passed') {
       return mapped;
     }
-    if (receipt.findings.length > MAX_DISPOSED_RECEIPT_FINDINGS) {
-      return overCapReceiptOutcome(mapped);
-    }
     return await reReviewDispositionOf(ctx, latest, head, receipt, mapped, scope);
   }
   if (scope.kind === 'none' || scope.kind === 'full') {
     if (mapped.reasonCode !== 'review-failed') {
       return mapped;
-    }
-    if (receipt.findings.length > MAX_DISPOSED_RECEIPT_FINDINGS) {
-      return overCapReceiptOutcome(mapped);
     }
     return await unscopedDispositionOf(ctx, gathered, latest, head, receipt, mapped, scope);
   }
@@ -1872,6 +1874,45 @@ async function finishDetachedReviewExit(
     : finishReview(ctx, request, decision, 'completed', 'review-no-receipt', exit.detail);
 }
 
+/**
+ * The reconciled result of a receipt within the read bound, or null when the citation check finds its store
+ * unreadable. RV3: the receipt's severity outcome decides, identically to `performReview`'s mapping.
+ */
+async function reconciledReceiptResultOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  latest: AttemptRecord,
+  headCommit: string,
+  decision: Extract<LaneRunDecision, { kind: 'reconcile' }>,
+  round: number,
+  receipt: Extract<FindReviewReceiptResult, { outcome: 'found' }>['receipt'],
+): Promise<MappedReceipt | null> {
+  const mapped = reviewResultOfReceiptDecision(receipt);
+  // CRI C7: the same citation check as the live path, so a crash between the receipt and its journal
+  // result never skips the once-per-head re-review.
+  const citation = await citationDecisionOf(
+    ctx, record.runId, decision.step, latest, headCommit, receipt, mapped.reasonCode, decision.key,
+  );
+  if (citation.storeUnavailable === true) {
+    return null;
+  }
+  if (citation.reReview) {
+    return { result: 'completed', reasonCode: 'review-unknown', detail: REVIEW_CITATION_INVALID_DETAIL };
+  }
+  // A reconciled code-review at round >= 1 gets the SAME scoped disposition as
+  // the live path; a context that cannot be built never lets a pass through.
+  const scope: ReReviewDecision =
+    decision.step === 'code-review'
+      ? await reReviewContextOf(ctx, record.runId, gathered, latest, headCommit, round)
+      : { kind: 'none' };
+  const passMayStand = scope.kind === 'strict' && scope.reason === 'prior-findings-over-cap';
+  const resolved = await receiptDispositionOf(ctx, gathered, latest, headCommit, receipt, mapped, scope, passMayStand);
+  return citation.stands && resolved.reasonCode === 'review-failed' && resolved.detail === null
+    ? { ...resolved, detail: REVIEW_CITATION_STANDS_DETAIL }
+    : resolved;
+}
+
 /** Journals the reconciled intent `ambiguous` / `review-unknown`, leaving the run record as it is. */
 async function ambiguousReview(
   ctx: AdvanceStepContext,
@@ -1936,41 +1977,12 @@ export async function reconcileReview(
     }
   }
   if (found.outcome === 'found') {
-    // RV3: the receipt's severity outcome decides the reconciled result,
-    // identically to `performReview`'s mapping (keyed idempotence).
-    const mappedReceipt = reviewResultOfReceiptDecision(found.receipt);
-    // A reconciled code-review at round >= 1 gets the SAME scoped disposition as
-    // the live path; a context that cannot be built never lets a pass through.
-    let resolved: { readonly result: 'completed' | 'refused'; readonly reasonCode: LaneRunResultReasonCode; readonly detail: string | null } = mappedReceipt;
-    // CRI C7: the same citation check as the live path, so a crash between the receipt and its journal
-    // result never skips the once-per-head re-review.
-    const citationDecision = await citationDecisionOf(
-      ctx, record.runId, decision.step, latest, latest.artifacts.headCommit, found.receipt, mappedReceipt.reasonCode, decision.key,
-    );
-    if (citationDecision.storeUnavailable === true) {
+    const resolved =
+      overBoundReceiptResultOf(found.receipt) ??
+      (await reconciledReceiptResultOf(ctx, record, gathered, latest, headCommit, decision, parsed.round, found.receipt));
+    if (resolved === null) {
       // An unreadable store never turns the receipt into a standing failure.
       return ambiguousReview(ctx, request, decision);
-    }
-    if (citationDecision.reReview) {
-      resolved = { result: 'completed', reasonCode: 'review-unknown', detail: REVIEW_CITATION_INVALID_DETAIL };
-    } else {
-      const scope: ReReviewDecision =
-        decision.step === 'code-review'
-          ? await reReviewContextOf(ctx, record.runId, gathered, latest, headCommit, parsed.round)
-          : { kind: 'none' };
-      resolved = await receiptDispositionOf(
-        ctx,
-        gathered,
-        latest,
-        headCommit,
-        found.receipt,
-        mappedReceipt,
-        scope,
-        scope.kind === 'strict' && scope.reason === 'prior-findings-over-cap',
-      );
-    }
-    if (citationDecision.stands && resolved.reasonCode === 'review-failed' && resolved.detail === null) {
-      resolved = { ...resolved, detail: REVIEW_CITATION_STANDS_DETAIL };
     }
     // AB-TP4B: a reconciled receipt is a final (non-busy) review result, so
     // any outstanding review-transport retry state ends with it. It is cleared before the result is journalled, so a refused
