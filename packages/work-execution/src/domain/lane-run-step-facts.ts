@@ -182,7 +182,7 @@ function finalResultOf(entries: readonly LaneRunJournalEntryRecord[], key: strin
 }
 
 /** The results of an `open-pr` or `push` key that prove its head is on the remote branch. */
-const PUBLISHED_REASON_CODES: readonly (string | null)[] = ['pr-opened', 'pushed', 'observed-done'];
+const PUBLISHED_REASON_CODES: ReadonlySet<string | null> = new Set(['pr-opened', 'pushed', 'observed-done']);
 
 /**
  * The head the run last published (`open-pr` or `push`), or null when no publication is proven. `settled` is false
@@ -199,7 +199,7 @@ export function laneRunPublishedHead(
     const result = finalResultOf(entries, entry.key);
     if (
       result !== null && (result.outcome === 'completed' || result.outcome === 'reconciled') &&
-      PUBLISHED_REASON_CODES.includes(result.reasonCode)
+      PUBLISHED_REASON_CODES.has(result.reasonCode)
     ) {
       published = { head12: parsed.head12, settled: true };
     } else if (published !== null) {
@@ -1455,7 +1455,7 @@ const COLLECT_MANIFEST_UNREADABLE_DETAIL = 'manifest-unreadable';
 export const PUBLISHED_HEAD_REPLACED_DETAIL = 'published-head-replaced';
 
 /** The collect refusals another collection can cure: the manifest is readable again, or the branch was put right. */
-const COLLECT_RETRY_DETAILS: readonly unknown[] = [COLLECT_MANIFEST_UNREADABLE_DETAIL, PUBLISHED_HEAD_REPLACED_DETAIL];
+const COLLECT_RETRY_DETAILS: ReadonlySet<unknown> = new Set([COLLECT_MANIFEST_UNREADABLE_DETAIL, PUBLISHED_HEAD_REPLACED_DETAIL]);
 
 const COLLECT_RETRY_SNAPSHOT_LIMITS = {
   maxDepth: 8,
@@ -1566,5 +1566,5 @@ function collectResultAllowsRetry(list: readonly unknown[], runId: string, key: 
   }
   return snapshotField(result, 'outcome') === 'refused' &&
     snapshotField(result, 'reasonCode') === 'collect-refused' &&
-    COLLECT_RETRY_DETAILS.includes(snapshotField(result, 'detail'));
+    COLLECT_RETRY_DETAILS.has(snapshotField(result, 'detail'));
 }

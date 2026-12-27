@@ -250,7 +250,7 @@ describe('collecting a round of a run that has published', () => {
     ['a later push has no proven result', (lane) => lane.publish(['push', 2, 'e'.repeat(40), 'refused', 'forge-refused'])],
     ['another branch is checked out', (lane) => { git(lane.worktree, 'checkout', '--quiet', '-b', 'other'); }],
     ['no branch is checked out', (lane) => { git(lane.worktree, 'checkout', '--quiet', '--detach'); }],
-    ['a merge is in progress', (lane) => { git(lane.worktree, 'update-ref', 'MERGE_HEAD', lane.base); }],
+    ['a merge is in progress', (lane) => { writeFileSync(join(lane.worktree, '.git', 'MERGE_HEAD'), lane.base + '\n'); }],
   ];
   it.each(refusals)('parks with the cause and moves nothing when %s', async (_name, change) => {
     const lane = await setup();
@@ -289,7 +289,6 @@ describe('collecting a round of a run that has published', () => {
         },
       });
     }],
-    ['the clone has a setting that is not trusted', (lane) => { git(lane.worktree, 'config', 'filter.example.smudge', 'cat'); }],
   ];
   it.each(unknowns)('parks as unknown and moves nothing when %s', async (_name, change) => {
     const lane = await setup();
@@ -315,6 +314,16 @@ describe('WorkspaceAdapter keepPublishedHead', () => {
     }
     expect(commands).toEqual([]);
   });
+
+  it('writes nothing in a clone with a setting that is not trusted', async () => {
+    const lane = await setup();
+    const amended = commit(lane.worktree, 'third\n', '--amend');
+    git(lane.worktree, 'config', 'filter.example.smudge', 'cat');
+    expect(await new WorkspaceAdapter({ executor }).keepPublishedHead({
+      worktreePath: lane.worktree, publishedHead: lane.second, attemptId: 'attempt-3', rebuildOnBranch: BRANCH,
+    })).toMatchObject({ outcome: 'error' });
+    expect(lane.headOf()).toBe(amended);
+  }, 30_000);
 
   it('moves nothing when the branch moved during the rebuild', async () => {
     const lane = await setup();
