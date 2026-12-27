@@ -38,6 +38,8 @@ export interface SetupChild {
   readonly exited: Promise<SetupChildExit>;
   readonly report?: NodeJS.ReadableStream | undefined;
   kill(signal: 'SIGTERM' | 'SIGKILL'): void;
+  /** Drop the pipe and the process handle, so neither keeps this process alive. */
+  release?(): void;
 }
 
 export type SetupSpawn = (spec: SetupChildSpec) => SetupChild;
@@ -74,6 +76,11 @@ export function defaultSpawn(spec: SetupChildSpec): SetupChild {
       } catch {
         // The child is already gone.
       }
+    },
+    release() {
+      // A process started by the child can still hold the other end of the pipe.
+      (report as { destroy?: () => void } | undefined)?.destroy?.();
+      child.unref();
     },
   };
 }
