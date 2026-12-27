@@ -91,6 +91,7 @@ import { runGhSubprocess } from './composition/subprocess.js';
 import { creditTransportFrom } from './credit-proxy.js';
 import { GH_BINARY_CANDIDATES } from './gh-binary.js';
 import { denseList, ownData, readGateRepeatFailures } from './sentinel-gate-failures.js';
+import { ADVISORIES_HELP_LINES, advisoriesCommand, advisoriesHelpRequested, advisoryCommand } from './sentinel-advisories.js';
 import type { CliIo } from './index.js';
 
 export const SENTINEL_HELP = `Usage: fleet-v2 sentinel invariants [--json] [--doctor] (state: --state-dir <dir> or FLEET_STATE_DIR)
@@ -98,6 +99,7 @@ export const SENTINEL_HELP = `Usage: fleet-v2 sentinel invariants [--json] [--do
   sentinel invariants --doctor [--json]   also ask the Lane Doctor about failed checks (suggest only: it records a finding and an attention item and changes nothing)
                                           and records one attention item for each finding about a scheduled job (INV23)
   sentinel findings [--json]              list the doctor findings of the last 24 hours (newest 200), claim rows that were answered hidden; runs no check
+${ADVISORIES_HELP_LINES.join('\n')}
 Exit codes: 0 all checks ok, 1 any check failed or unknown (or the pass was refused), 2 usage error. The doctor never changes the exit code.`;
 
 /** The overall deadline of one pass, in milliseconds. */
@@ -156,14 +158,15 @@ function isValidArgv(argv: unknown): argv is readonly string[] {
   }
 }
 
-/** True when argv asks for help: `help`, `--help`, `-h`, or `invariants --help|-h` and nothing else. Never throws. */
+/** True when argv asks for help: `help`, `--help`, `-h`, `invariants --help|-h`, or the advisory help forms. Never throws. */
 export function sentinelHelpRequested(argv: readonly string[]): boolean {
   try {
     if (!Array.isArray(argv) || argv.length === 0) return false;
     const first: unknown = argv[0];
     if (typeof first !== 'string') return false;
     if (HELP_TOKENS.includes(first)) return true;
-    return first === 'invariants' && argv.length === 2 && (argv[1] === '--help' || argv[1] === '-h');
+    if (first === 'invariants' && argv.length === 2 && (argv[1] === '--help' || argv[1] === '-h')) return true;
+    return advisoriesHelpRequested(argv);
   } catch {
     return false;
   }
@@ -1597,6 +1600,8 @@ export async function sentinelCommand(
       return 0;
     }
     if (argv[0] === 'findings') return await findingsCommand(argv.slice(1), io, options);
+    if (argv[0] === 'advisories') return await advisoriesCommand(argv.slice(1), io, options, usage);
+    if (argv[0] === 'advisory') return await advisoryCommand(argv.slice(1), io, options, usage);
     if (argv[0] !== 'invariants') return usage(io);
     const rest = argv.slice(1);
     if (rest.length > 2 || rest.some((arg) => arg !== '--json' && arg !== '--doctor') || new Set(rest).size !== rest.length) {
