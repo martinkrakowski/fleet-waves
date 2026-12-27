@@ -442,6 +442,7 @@ export const CONDUCTOR_KEYS: readonly string[] = freezeKeys<ConductorPolicy>()([
   'orchestratorTick',
   'reaper',
   'workOrders',
+  'autoStart',
 ]);
 
 export const CONDUCTOR_ORCHESTRATOR_TICK_KEYS: readonly string[] =
@@ -482,7 +483,6 @@ export const CONDUCTOR_WORK_ORDERS_KEYS: readonly string[] = freezeKeys<Conducto
   'approvedTtlMinutes',
 ]);
 
-/** AUTOSTART-3a: the block is declared but the parser does not accept the key yet. */
 export const CONDUCTOR_AUTO_START_KEYS: readonly string[] = freezeKeys<ConductorAutoStartPolicy>()([
   'enabled',
   'maxPerPass',
