@@ -1,10 +1,13 @@
 import { decodeBytes } from '../envelope.js';
 import type { DecodeResult } from '../errors.js';
+import { INSPECTION_RULES_VERSION } from '../git-clone-pins.js';
 import { fail, isPosixAbsolutePath, readClosedFields, readList } from './host-probe.js';
 
 export interface WorktreeInspectArgs {
   readonly worktree: string;
   readonly existsPaths: readonly string[];
+  /** The inspection rules the caller relies on; an agent with other rules refuses. */
+  readonly rules?: number;
 }
 
 export interface WorktreeInspectResult {
@@ -13,7 +16,7 @@ export interface WorktreeInspectResult {
   readonly exists: readonly boolean[];
 }
 
-const ARGS_KEYS = ['worktree', 'existsPaths'] as const;
+const ARGS_KEYS = ['worktree', 'existsPaths', 'rules'] as const;
 const RESULT_KEYS = ['head', 'status', 'exists'] as const;
 const MAX_EXISTS_PATHS = 256;
 const WINDOWS_DRIVE_PREFIX = /^[A-Za-z]:/;
@@ -37,7 +40,11 @@ export function decodeWorktreeInspectArgs(input: unknown): DecodeResult<Worktree
     if (!isRelativeProbePath(path)) return fail('invalid-field');
     existsPaths.push(path);
   }
-  return { ok: true, value: { worktree, existsPaths } };
+  // Absent from a caller older than the rules version.
+  const rules = shape.value.get('rules');
+  if (rules === undefined) return { ok: true, value: { worktree, existsPaths } };
+  if (rules !== INSPECTION_RULES_VERSION) return fail('invalid-field');
+  return { ok: true, value: { worktree, existsPaths, rules } };
 }
 
 export function decodeWorktreeInspectResult(input: unknown): DecodeResult<WorktreeInspectResult> {

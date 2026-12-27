@@ -95,12 +95,25 @@ export const INDEX_ENTRIES_GIT_ARGS = ['ls-files', '-z', '--stage'] as const;
 export const INDEX_ENTRIES_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 
 /**
+ * Status option of every status that decides whether a worktree is clean: git
+ * starts no second status inside a nested repository.
+ */
+export const STATUS_NESTED_GIT_ARG = '--ignore-submodules=dirty';
+
+/**
+ * Number of the rules `worktree.inspect` answers under. A request names it, so
+ * an agent with other rules refuses the request instead of answering it. Raise
+ * it when an inspection rule of this file changes.
+ */
+export const INSPECTION_RULES_VERSION = 2;
+
+/**
  * Arguments of the status an inspection reads. Git never starts a second
  * status inside a nested repository, which has a configuration of its own; an
  * inspection refuses a worktree that has one checked out (`gitlinkPaths`).
  */
 export const INSPECTION_STATUS_GIT_ARGS = [
-  '--no-optional-locks', 'status', '--porcelain=v1', '-uall', '--ignore-submodules=dirty',
+  '--no-optional-locks', 'status', '--porcelain=v1', '-uall', STATUS_NESTED_GIT_ARG,
 ] as const;
 
 /**
