@@ -31,16 +31,25 @@ function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
+/** Whether a value is an object that is not an array. */
+function isObject(value: unknown): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 /**
- * Classify one gate result. Refuses empty member lists, malformed members,
- * unknown results and bad retry numbers; otherwise answers with the failure
- * kind. The retry budget is a required input — no default is invented.
+ * Classify one gate result. Refuses non-object input, missing or empty member
+ * lists, malformed members, unknown results and bad retry numbers; otherwise
+ * answers with the failure kind. The retry budget is a required input — no default is invented.
  */
 export function classifyGateOutcome(input: GateOutcomeInput): ValidationResult<FailureClassification> {
-  if (input.members.length < 1) {
+  if (!isObject(input)) {
+    return refused('gate outcome input must be an object');
+  }
+  const { members } = input;
+  if (!Array.isArray(members) || members.length < 1) {
     return refused('gate outcome needs at least one batch member');
   }
-  for (const member of input.members) {
+  for (const member of members) {
     const validated = validateBatchMemberRecord(member);
     if (!validated.ok) {
       return validated;
@@ -60,9 +69,8 @@ export function classifyGateOutcome(input: GateOutcomeInput): ValidationResult<F
       input.infrastructureRetriesUsed < input.maxInfrastructureRetries ? 'retry-same-candidate' : 'retries-exhausted';
     return accepted({ kind: 'infrastructure', action });
   }
-  if (input.members.length === 1) {
-    const only = input.members[0];
-    return accepted({ kind: 'member-failure', prNumber: only.prNumber });
+  if (members.length === 1) {
+    return accepted({ kind: 'member-failure', prNumber: members[0].prNumber });
   }
   return accepted({ kind: 'batch-failure' });
 }
