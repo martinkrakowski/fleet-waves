@@ -902,8 +902,14 @@ function utf8Bytes(text: string): number {
   return new TextEncoder().encode(text).byteLength;
 }
 
-function isForbiddenTextCodePoint(codePoint: number): boolean {
-  if (codePoint < 0x20 || (codePoint >= 0x7f && codePoint <= 0x9f)) {
+/** True for a C0 or C1 control character or DEL. */
+export function isControlCodePoint(codePoint: number): boolean {
+  return codePoint < 0x20 || (codePoint >= 0x7f && codePoint <= 0x9f);
+}
+
+/** True for a control character, a line or paragraph separator, or a direction mark. */
+export function isForbiddenTextCodePoint(codePoint: number): boolean {
+  if (isControlCodePoint(codePoint)) {
     return true;
   }
   if (codePoint === 0x2028 || codePoint === 0x2029) {
