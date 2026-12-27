@@ -143,8 +143,8 @@ describe('start result outbox', () => {
 
   it('reports an entry that was removed for a newer one', async () => {
     let clock = 1000;
-    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => clock });
-    for (let i = 1; i <= 256; i += 1) {
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => clock, maxEntries: 5 });
+    for (let i = 1; i <= 5; i += 1) {
       clock += 1;
       await expect(outbox.put(input(`job-${String(i).padStart(3, '0')}`))).resolves.toEqual({
         state: 'stored',
@@ -154,16 +154,16 @@ describe('start result outbox', () => {
     clock += 1;
     await expect(outbox.put(input('job-new'))).resolves.toEqual({ state: 'stored', dropped: 1 });
     const listed = await outbox.list();
-    expect(listed).toHaveLength(256);
+    expect(listed).toHaveLength(5);
     expect(listed.some((entry) => entry.jobId === 'job-001')).toBe(false);
     expect(listed.some((entry) => entry.jobId === 'job-new')).toBe(true);
     await expect(lstat(entryPath('job-001'))).rejects.toMatchObject({ code: 'ENOENT' });
-  }, 30000);
+  });
 
   it('reports a quarantined entry that was removed for a newer one', async () => {
     let clock = 2000;
-    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => clock });
-    for (let i = 1; i <= 64; i += 1) {
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => clock, maxQuarantined: 4 });
+    for (let i = 1; i <= 4; i += 1) {
       clock += 1;
       await outbox.put(input(`job-${String(i).padStart(3, '0')}`));
       await expect(outbox.quarantine(`job-${String(i).padStart(3, '0')}`)).resolves.toEqual({
@@ -176,7 +176,7 @@ describe('start result outbox', () => {
     await expect(outbox.quarantine('job-new')).resolves.toEqual({ ok: true, dropped: 1 });
     await expect(lstat(conflictPath('job-001'))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(lstat(conflictPath('job-new'))).resolves.toBeDefined();
-  }, 30000);
+  });
 
   it('writes the entry before the answer is returned', async () => {
     const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
@@ -276,26 +276,26 @@ describe('start result outbox', () => {
     expect(settledDone).toBe(true);
   });
 
-  it('keeps at most the newest 256 entries', async () => {
+  it('keeps at most the newest entries', async () => {
     let clock = 1000;
-    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => clock });
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => clock, maxEntries: 5 });
     let dropped = 0;
-    for (let i = 1; i <= 300; i += 1) {
+    for (let i = 1; i <= 8; i += 1) {
       clock += 1;
       const answer = await outbox.put(input(`job-${String(i).padStart(3, '0')}`));
       expect(answer.state).toBe('stored');
       dropped += answer.dropped;
     }
     const listed = await outbox.list();
-    expect(listed).toHaveLength(256);
-    expect(listed[0]?.jobId).toBe('job-045');
-    expect(listed.at(-1)?.jobId).toBe('job-300');
-    expect(dropped).toBe(44);
-  }, 30000);
+    expect(listed).toHaveLength(5);
+    expect(listed[0]?.jobId).toBe('job-004');
+    expect(listed.at(-1)?.jobId).toBe('job-008');
+    expect(dropped).toBe(3);
+  });
 
-  it('keeps a quarantined entry on disk, does not list it and keeps at most 64', async () => {
+  it('keeps a quarantined entry on disk, does not list it and keeps no more than the bound', async () => {
     let clock = 1000;
-    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => clock });
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => clock, maxQuarantined: 4 });
     await outbox.put(input('job-old'));
     await expect(outbox.quarantine('job-old')).resolves.toEqual({ ok: true, dropped: 0 });
     await expect(lstat(entryPath('job-old'))).rejects.toMatchObject({ code: 'ENOENT' });
@@ -303,7 +303,7 @@ describe('start result outbox', () => {
     clock += DAY + 1000;
     await expect(outbox.list()).resolves.toEqual([]);
     await expect(lstat(conflictPath('job-old'))).resolves.toBeDefined();
-    for (let i = 1; i <= 69; i += 1) {
+    for (let i = 1; i <= 6; i += 1) {
       clock += 1;
       const jobId = `job-q-${String(i).padStart(3, '0')}`;
       await outbox.put(input(jobId));
@@ -311,10 +311,10 @@ describe('start result outbox', () => {
     }
     await expect(outbox.list()).resolves.toEqual([]);
     const conflicts = (await readdir(outboxDir())).filter((name) => name.endsWith('.conflict'));
-    expect(conflicts).toHaveLength(64);
+    expect(conflicts).toHaveLength(4);
     await expect(lstat(conflictPath('job-old'))).rejects.toMatchObject({ code: 'ENOENT' });
-    await expect(lstat(conflictPath('job-q-069'))).resolves.toBeDefined();
-  }, 30000);
+    await expect(lstat(conflictPath('job-q-006'))).resolves.toBeDefined();
+  });
 
   it('removes a confirmed entry and answers whether it removed one', async () => {
     const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
@@ -326,6 +326,20 @@ describe('start result outbox', () => {
 });
 
 describe('start result outbox under pressure', () => {
+  // The files are written without the flushes of a put, so the real bounds are checked without many of them.
+  it('keeps 256 entries and 64 entries set aside when no bound is given', async () => {
+    await fillOutbox(256);
+    for (let i = 1; i <= 64; i += 1) {
+      const jobId = `job-aside-${i}`;
+      await writeRaw(`${entryName(jobId)}.conflict`, JSON.stringify(entryOf(jobId, 5000 + i)));
+    }
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 9000 });
+    await expect(outbox.put(input('job-new'))).resolves.toEqual({ state: 'stored', dropped: 1 });
+    expect(await outbox.list()).toHaveLength(256);
+    await expect(outbox.quarantine('job-new')).resolves.toEqual({ ok: true, dropped: 1 });
+    expect((await filesIn()).filter((name) => name.endsWith('.conflict'))).toHaveLength(64);
+  });
+
   it('keeps the bound when several results are stored at once', async () => {
     await fillOutbox(255);
     const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 9000 });

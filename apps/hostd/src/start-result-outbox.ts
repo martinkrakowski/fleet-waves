@@ -79,6 +79,10 @@ export interface StartResultOutbox {
 export interface StartResultOutboxOptions {
   readonly directory: string;
   readonly now?: () => number;
+  /** The bound of the stored entries, 256 unless a test gives a smaller one. */
+  readonly maxEntries?: number;
+  /** The bound of the entries set aside, 64 unless a test gives a smaller one. */
+  readonly maxQuarantined?: number;
 }
 
 export interface RecordingLauncher extends LaneRunnerLauncher {
@@ -165,7 +169,12 @@ function createSerial(): <T>(task: () => Promise<T>) => Promise<T> {
   };
 }
 
-export function createStartResultOutbox({ directory, now = Date.now }: StartResultOutboxOptions): StartResultOutbox {
+export function createStartResultOutbox({
+  directory,
+  now = Date.now,
+  maxEntries = MAX_ENTRIES,
+  maxQuarantined = MAX_QUARANTINED,
+}: StartResultOutboxOptions): StartResultOutbox {
   const serial = createSerial();
   const entryName = (jobId: string): string => createHash('sha256').update(jobId).digest('hex');
   const entryPath = (jobId: string): string => path.join(directory, entryName(jobId));
@@ -275,10 +284,10 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
 
   /** Keeps the bound. The entry just stored is never the one that goes, also when the clock was set back. */
   const pruneEntries = async (storedJobId: string): Promise<number> => {
-    if ((await readNames()).filter((name) => ENTRY_NAME.test(name)).length <= MAX_ENTRIES) return 0;
+    if ((await readNames()).filter((name) => ENTRY_NAME.test(name)).length <= maxEntries) return 0;
     const entries = await loadEntries();
     const older = entries.filter((entry) => entry.jobId !== storedJobId).map((entry) => entryPath(entry.jobId));
-    return removeOldest(older, entries.length - MAX_ENTRIES);
+    return removeOldest(older, entries.length - maxEntries);
   };
 
   const conflictAge = async (filePath: string): Promise<number> => {
@@ -294,7 +303,7 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
   /** Keeps the bound of the entries set aside. The one just set aside is never the one that goes. */
   const pruneConflicts = async (keptPath: string): Promise<number> => {
     const names = (await readNames()).filter((name) => CONFLICT_NAME.test(name));
-    if (names.length <= MAX_QUARANTINED) return 0;
+    if (names.length <= maxQuarantined) return 0;
     const conflicts: Array<{ age: number; filePath: string }> = [];
     for (const name of names) {
       const filePath = path.join(directory, name);
@@ -302,7 +311,7 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
     }
     conflicts.sort((left, right) => left.age - right.age || left.filePath.localeCompare(right.filePath));
     const older = conflicts.map((conflict) => conflict.filePath).filter((filePath) => filePath !== keptPath);
-    return removeOldest(older, conflicts.length - MAX_QUARANTINED);
+    return removeOldest(older, conflicts.length - maxQuarantined);
   };
 
   /** The text of an entry. An answer that could not be read back later is an error now, not a silent gap. */
