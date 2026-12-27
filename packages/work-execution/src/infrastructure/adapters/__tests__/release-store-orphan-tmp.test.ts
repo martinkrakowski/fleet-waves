@@ -7,7 +7,7 @@
  * root is reported as unknown, never as empty.
  */
 
-import { link, lstat, mkdir, mkdtemp, open, readdir, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, mkdtemp, open, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -186,10 +186,20 @@ describe('staged driver binding files', () => {
     expect(await readdir(root)).toEqual([]);
   });
 
-  it('a failed sync of the directory leaves no binding and no staged file', async () => {
+  it('a failed sync of the directory reports a failure and keeps the whole binding', async () => {
     const failing = recordingStore([], (file) => file === root);
     expect(await failing.bindDriver({ root, stateDir: STATE_DIR })).toEqual({ outcome: 'unreadable' });
-    expect(await readdir(root)).toEqual([]);
+    expect(await readdir(root)).toEqual(['.release-driver']);
+    expect(await readFile(join(root, '.release-driver'), 'utf8')).toBe(STATE_DIR);
+    const bound = { outcome: 'bound', stateDir: STATE_DIR };
+    expect(await store.bindDriver({ root, stateDir: STATE_DIR })).toEqual(bound);
+    expect(await store.bindDriver({ root, stateDir: '/srv/fleet/other' })).toEqual(bound);
+    expect(await readFile(join(root, '.release-driver'), 'utf8')).toBe(STATE_DIR);
+  });
+
+  it('a refused directory sync is reported as a failure', async () => {
+    const refused = recordingStore([], (file) => file === root, 'EPERM');
+    expect(await refused.bindDriver({ root, stateDir: STATE_DIR })).toEqual({ outcome: 'unreadable' });
   });
 
   it('a platform that cannot sync a directory still binds', async () => {

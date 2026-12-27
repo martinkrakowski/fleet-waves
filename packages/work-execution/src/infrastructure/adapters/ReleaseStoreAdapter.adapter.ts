@@ -81,7 +81,7 @@ const STAGED_BINDING_PATTERN = /^\.release-driver\.[0-9a-f]{16}\.tmp$/;
 /** A younger staged binding file may belong to a write in progress. */
 const STAGED_BINDING_STALE_MS = 10 * 60 * 1000;
 /** Directory sync errors that mean the platform does not offer it. */
-const DIRECTORY_SYNC_UNSUPPORTED: ReadonlySet<string> = new Set(['EINVAL', 'ENOTSUP', 'EISDIR', 'EPERM']);
+const DIRECTORY_SYNC_UNSUPPORTED: ReadonlySet<string> = new Set(['EINVAL', 'ENOTSUP', 'EISDIR']);
 /**
  * CO14b #4c: the store-level marker of which operation last wrote `current`
  * on a repoint, written ahead of the fence and the rename so a crash can
@@ -812,7 +812,9 @@ function parseIntentRecord(
  * Create `file` exclusively with its whole content: the bytes are staged in a
  * unique temp file, synced and linked into place, then the directory is synced,
  * so `file` is never seen empty or partial. An existing `file` throws `EEXIST`
- * and is left as it is; a failed sync throws and leaves no `file`.
+ * and is left as it is. A failed sync of the staged file throws and leaves no
+ * `file`. A failed sync of the directory throws and leaves the complete `file`
+ * in place: once linked it may have been read, so it is never removed here.
  */
 async function createWhole(file: string, content: string, ops: ReleaseStoreFs): Promise<void> {
   const staged = `${file}.${randomBytes(8).toString('hex')}.tmp`;
@@ -823,12 +825,7 @@ async function createWhole(file: string, content: string, ops: ReleaseStoreFs): 
   } finally {
     await ops.rm(staged, { force: true }).catch(() => undefined);
   }
-  try {
-    await syncDirectory(path.dirname(file), ops);
-  } catch (error) {
-    await ops.rm(file, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await syncDirectory(path.dirname(file), ops);
 }
 
 async function syncPath(target: string, flags: 'r' | 'r+', ops: ReleaseStoreFs): Promise<void> {
