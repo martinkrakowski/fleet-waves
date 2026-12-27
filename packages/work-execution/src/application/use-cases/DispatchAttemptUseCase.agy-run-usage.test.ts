@@ -396,15 +396,20 @@ describe('DispatchAttemptUseCase agy-run usage', () => {
     const updated: StoreChange = (stored) => ({ ...stored, revision: (stored.revision ?? 0) + 1 });
     const moved: StoreChange = (stored) => ({ ...stored, state: 'cancelled', sessionId: null, revision: 9 });
 
-    for (const [conflicts, revision] of [
-      [[adopted, { thenUnreadable: moved }], 7],
-      [[adopted, updated, { thenUnreadable: moved }], 8],
+    for (const conflicts of [
+      [adopted, { thenUnreadable: moved }],
+      [adopted, updated, { thenUnreadable: moved }],
     ] as const) {
       const { result, saved, journal, stopped, terminated } = await dispatch({
         start: () => started(USAGE),
         conflicts,
       });
-      expect(result).toMatchObject({ outcome: 'unknown', attempt: { sessionId: 'session-1', revision } });
+      // The record that cannot be read is stale, so the pre-start record is
+      // reported instead of one that claims a running session.
+      expect(result).toMatchObject({
+        outcome: 'unknown',
+        attempt: { state: 'dispatching', sessionId: null, revision: 0 },
+      });
       expect(saved.map((attempt) => attempt.state)).toEqual(['dispatching']);
       expect(stopped).toEqual([]);
       expect(terminated).toEqual([]);
@@ -412,14 +417,16 @@ describe('DispatchAttemptUseCase agy-run usage', () => {
     }
   });
 
-  it('a store error while the session is recorded is still thrown', async () => {
+  it('a store error while the session is recorded stops it and answers unknown', async () => {
     const sameDispatch: StoreChange = (stored) => ({ ...stored, revision: 5 });
     const blocked: StoreChange = (stored) => ({ ...stored, state: 'blocked' });
     const failure = new Error('the store is full');
 
     // The first save, the rebuilt one, and the one that records the session on a moved record.
     for (const conflicts of [[failure], [sameDispatch, failure], [blocked, failure]]) {
-      await expect(dispatch({ start: () => started(USAGE), conflicts })).rejects.toBe(failure);
+      const { result, stopped } = await dispatch({ start: () => started(USAGE), conflicts });
+      expect(result.outcome).toBe('unknown');
+      expect(stopped).toEqual(['session-1']);
     }
   });
 

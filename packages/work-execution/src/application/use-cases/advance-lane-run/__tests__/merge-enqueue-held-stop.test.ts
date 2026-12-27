@@ -414,6 +414,15 @@ describe('AdvanceLaneRunUseCase force stop of a held run', () => {
     expect(wired.drops).toEqual([]);
   });
 
+  it.each(['queued', 'merging'])('enters stopped without a drop when the only entry is under the other repository name and %s', async (state) => {
+    const wired = await heldRun();
+    Object.assign(wired.deps, { forgeRepository: { owner: 'martinkrakowski', repo: 'fleet-waves' } });
+    wired.queue[0] = heldEntry({ repository: { owner: 'martinkrakowski', repo: 'fleet-v2' }, state, reason: null });
+    expect(await advance(wired)).toEqual({ outcome: 'entered', state: 'stopped' });
+    expect(wired.drops).toEqual([]);
+    expect(wired.queue[0]).toMatchObject({ state });
+  });
+
   it('waits without stopping when the drop is not wired', async () => {
     const wired = await heldRun({ dropWired: false });
     expect(await advance(wired)).toEqual(WAITING);

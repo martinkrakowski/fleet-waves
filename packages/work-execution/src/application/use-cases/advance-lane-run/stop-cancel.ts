@@ -108,8 +108,13 @@ export type AbandonAmbiguousStopOutcome =
  * decider applies the stop rules. FS: the same applies to an unread `premerge`
  * intent (a `wait` hold with no result) under a force stop with no halt — the
  * decider no longer reconciles it (G3a), so it would block the stop forever on
- * `premerge-pending`. Nothing is read or written unless a stop is recorded over
- * an ambiguous non-reconcile intent or over an unread premerge intent under a
+ * `premerge-pending`. G4k: the same applies to an ambiguous `reconcile` intent
+ * on a parked run with a pending stop, once its attempt is settled (a `prepared`
+ * attempt keeps its intent, so G4j does not loop on a spent key). A missing
+ * attempt record is not a settled one: only a force stop abandons over it.
+ * Nothing is read or written unless a stop is recorded over
+ * an ambiguous non-reconcile intent, over such a parked `reconcile` intent, or
+ * over an unread premerge intent under a
  * force stop; a merged PR (G3f) still ends the run `merged`, and a key that
  * already has a final result is not written twice.
  */
@@ -131,18 +136,58 @@ export async function abandonAmbiguousIntentForStop(ctx: AdvanceStepContext,
     (gathered.facts.stopMode === 'force' ||
       (gathered.facts.stopMode === 'graceful' && gathered.facts.state === 'parked')) &&
     !gathered.facts.halted;
+  // G4k: a parked run with a pending stop and no live or prepared attempt ends
+  // `stopped`, and the ambiguous `reconcile` intent a started prepared attempt
+  // minted through G4j would keep it waiting forever (G3b runs ahead of the
+  // stop rules). It is abandoned like any other ambiguous intent — but only
+  // once the attempt is settled: a `prepared` attempt with
+  // `dispatchResult === 'started'` still owns its reconcile key (G4j returns
+  // the same key again and the journal refuses a second final result with
+  // `result-after-final`), so the run waits parked instead. The intent proves
+  // an attempt existed, so with no attempt record a graceful stop waits too;
+  // a force stop is the operator's decision and abandons it.
+  const parkedStopOverAmbiguousReconcile =
+    pending !== null &&
+    pending.reconciliation === 'ambiguous' &&
+    pending.step === 'reconcile' &&
+    gathered.facts.state === 'parked' &&
+    gathered.facts.stopMode !== null &&
+    (() => {
+      // The facts read a missing record as `cancelled`, so the record itself is asked.
+      if (gathered.latestAttempt === null && gathered.facts.stopMode !== 'force') {
+        return false;
+      }
+      const phase = gathered.facts.attempt?.phase ?? null;
+      return phase === null || phase === 'ended' || phase === 'collected' || phase === 'cancelled';
+    })();
   if (
     gathered.facts.stopMode === null ||
     pending === null ||
-    (!ambiguousNonReconcile && !forceStopOverUnreadPremerge) ||
+    (!ambiguousNonReconcile && !forceStopOverUnreadPremerge && !parkedStopOverAmbiguousReconcile) ||
     decision.kind === 'done' ||
     (decision.kind === 'enter' && decision.to === 'merged')
   ) {
     return { kind: 'unchanged' };
   }
-  const keyEntries = await ctx.deps.runJournal.listForKey(pending.key);
+  try {
+    return await closeAbandonedIntent(ctx, record, gathered, pending.key, request);
+  } catch {
+    // A journal that cannot be read or written refuses this step only: the run
+    // keeps its state, the pass goes on, and the next pass tries again.
+    return { kind: 'refused', result: refusedResult({ reason: 'journal-refused' }) };
+  }
+}
+
+/** Write the one final `overtaken` result of an abandoned intent (unless its key has one), then refresh the journal facts. */
+async function closeAbandonedIntent(ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  key: string,
+  request: AdvanceLaneRunRequest,
+): Promise<AbandonAmbiguousStopOutcome> {
+  const keyEntries = await ctx.deps.runJournal.listForKey(key);
   if (!keyEntries.some((entry) => entry.kind === 'result' && !isNonFinalLaneRunOutcome(entry.outcome))) {
-    const resultRefusal = await appendRunResult(ctx, request, pending.key, 'overtaken', LANE_RUN_INTENT_ABANDONED_REASON_CODE);
+    const resultRefusal = await appendRunResult(ctx, request, key, 'overtaken', LANE_RUN_INTENT_ABANDONED_REASON_CODE);
     if (resultRefusal !== null) {
       return { kind: 'refused', result: refusedResult(resultRefusal) };
     }

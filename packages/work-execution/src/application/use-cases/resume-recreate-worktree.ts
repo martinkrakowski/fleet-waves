@@ -64,6 +64,15 @@ export interface ResumeRecreateWorkspace {
     readonly expectedHead: string;
     readonly recordedHost: AttemptRunnerRecord;
   }): Promise<{ readonly outcome: 'recreated' } | { readonly outcome: 'refused'; readonly reason: string } | { readonly outcome: 'unknown'; readonly reason: string }>;
+  /** Create a new worktree on a new branch starting at `startCommit`, leaving an existing branch untouched. */
+  createWorktreeOnNewBranch?(request: {
+    readonly clonePath: string;
+    readonly worktreeRoot: string;
+    readonly worktreePath: string;
+    readonly branchName: string;
+    readonly startCommit: string;
+    readonly recordedHost: AttemptRunnerRecord;
+  }): Promise<{ readonly outcome: 'created' } | { readonly outcome: 'refused'; readonly reason: string } | { readonly outcome: 'unknown'; readonly reason: string }>;
   /** Apply the saved patch of uncommitted edits to the recreated worktree. */
   applySavedPatch?(request: {
     readonly worktreePath: string;
