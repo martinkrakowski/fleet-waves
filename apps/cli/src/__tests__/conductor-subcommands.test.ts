@@ -40,6 +40,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor review-job run --job <abs dir> --request-id <id> --attempt <id> --head <sha> --kind <kind> --digest <sha256>
        fleet-v2 conductor status --summary
        fleet-v2 conductor status --parked-holds
+       fleet-v2 conductor takeover --run <runId>
        fleet-v2 conductor waiting-starts
        fleet-v2 conductor watch <runId> [--once] [--json] [--cursor <n>] [--poll-ms <n>]
 
@@ -132,6 +133,14 @@ order as stopped; an order that waits for the merge needs close-work-order inste
 the run's own pull request or branch. Both are refused while a driver lease is live. The first 20 runs
 are checked, the others are unknown. At most 200 journals are read and 50 rows with 20 waiting
 orders each are shown; more and unread say how many are left out. It exits 0, 1 when a store cannot be read and 2 on a usage error.
+
+conductor takeover is read-only: for a parked run it prints one JSON document with the
+host, clone, last collected commit, takeover branch and worktree path, frozen brief path,
+bounded park findings, collected commits per attempt, the run's open pull request, a short
+Markdown handover and the next steps. It creates nothing, records nothing and takes no lock.
+A run that is not parked, has no collected commit, host or clone, or needs an unsafe branch is
+refused by name; a store that cannot be read is unknown. It needs a durable state directory,
+exits 0 for a plan, 1 for a refusal or unknown and 2 on a usage error. --yes is not accepted.
 
 conductor waiting-starts is read-only: it prints every waiting start record (ids, tier,
 status, codes and times) as one JSON document, exits 0, 1 when the store cannot be read and
@@ -249,6 +258,10 @@ describe('conductor subcommand table', () => {
   it('looks up release-due and nothing for an unknown name', () => {
     expect(findConductorSubcommand('release-due')?.name).toBe('release-due');
     expect(findConductorSubcommand('status')).toBeUndefined();
+  });
+
+  it('looks up takeover in the subcommand table', () => {
+    expect(findConductorSubcommand('takeover')?.name).toBe('takeover');
   });
 
   it('lists the two new subcommands in the help', () => {

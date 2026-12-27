@@ -3,6 +3,9 @@
  * a reader; an answer that lacks one of them is `unreadable`.
  */
 
+import type { RegisterProjectProfileRequest } from '@fleet/operator-coordination';
+import type { RegisterWorkOrderRequest } from '@fleet/work-execution';
+
 import { asRec, call, field, textField, type CallContext, type CallSpec, type CanaryCallResult, type Rec } from './release-canary-answer.js';
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -43,9 +46,9 @@ export interface CanaryEvidenceView {
 }
 
 export interface CanaryCalls {
-  registerProject(project: { readonly projectId: string }): Promise<CanaryCallResult<{ readonly outcome: 'registered' }>>;
+  registerProject(project: RegisterProjectProfileRequest): Promise<CanaryCallResult<{ readonly outcome: 'registered' }>>;
   probeProject(projectId: string): Promise<CanaryCallResult<{ readonly checks: readonly CanaryProbeCheck[] }>>;
-  registerWorkOrder(workOrder: { readonly workOrderId: string }): Promise<CanaryCallResult<{ readonly workOrderId: string }>>;
+  registerWorkOrder(workOrder: RegisterWorkOrderRequest): Promise<CanaryCallResult<{ readonly workOrderId: string }>>;
   readRun(runId: string): Promise<CanaryCallResult<CanaryRunView>>;
   readAttempt(attemptId: string): Promise<CanaryCallResult<CanaryAttemptView>>;
   readEvidence(headSha: string): Promise<CanaryCallResult<CanaryEvidenceView>>;
