@@ -514,12 +514,11 @@ function hostReachableOf(
   return null;
 }
 
-/** The gate at the collected head: any failure is one, and only the check of the test order itself can pass it. */
+/** The gate at the collected head: every receipt of it has passed, and the check of the test order is among them. */
 function gateOf(receipts: readonly { readonly procedureName: string; readonly result: string }[]): CanaryFacts['gate'] {
   if (receipts.some((receipt) => receipt.result === 'fail')) return 'fail';
-  const own = receipts.filter((receipt) => receipt.procedureName === CANARY_CHECK);
-  if (own.length === 0) return null;
-  return own.every((receipt) => receipt.result === 'pass') ? 'pass' : 'unknown';
+  if (!receipts.some((receipt) => receipt.procedureName === CANARY_CHECK)) return null;
+  return receipts.every((receipt) => receipt.result === 'pass') ? 'pass' : 'unknown';
 }
 
 /** Whether the session of the attempt still runs; `null` when the state says nothing about it. */

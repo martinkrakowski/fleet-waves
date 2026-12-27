@@ -634,6 +634,9 @@ describe('the release canary', () => {
       ['another head', [{ ...OWN_RECEIPT, candidateHeadSha: CONFIG.baseCommit }], 'facts-missing'],
       ['no receipt', [], 'facts-missing'],
       ['an unknown result of its own beside a pass', [{ ...OWN_RECEIPT, result: 'unknown' }, { ...OWN_RECEIPT, procedureName: 'x' }], 'facts-missing'],
+      ...['skipped', 'unknown', 'a word of a newer build'].map(
+        (result): [string, object[], string] => [result, [OWN_RECEIPT, { ...OWN_RECEIPT, procedureName: 'x', result }], 'facts-missing'],
+      ),
       ['a failure of another check', [OWN_RECEIPT, { ...OWN_RECEIPT, procedureName: 'x', result: 'fail' }], 'gate-failed'],
     ];
     for (const [name, receipts, reason] of cases) {
