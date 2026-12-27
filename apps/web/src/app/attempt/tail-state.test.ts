@@ -137,6 +137,48 @@ describe("tail pane state", () => {
     );
   });
 
+  it("reads old rows of a dropped stream as unavailable and not as silent", () => {
+    const dropped = streamOf({ type: "stream-dropped" });
+    const state = deriveTailPaneState(
+      paneInput({
+        rows: [eventFrame()],
+        stream: dropped,
+        nowMs: NOW_MS + SILENT_AFTER_MS,
+      }),
+    );
+    expect(state.phase).toBe("unavailable");
+    expect(state.phase).not.toBe("silent");
+    const refused = streamOf({
+      type: "control",
+      control: "unavailable",
+      reason: "runner-unreachable",
+      target: { type: "attempt", id: ATTEMPT },
+    });
+    expect(
+      deriveTailPaneState(
+        paneInput({
+          rows: [eventFrame()],
+          stream: refused,
+          nowMs: NOW_MS + SILENT_AFTER_MS,
+        }),
+      ).phase,
+    ).toBe("unavailable");
+  });
+
+  it("takes the runner state from the record while the tail is unavailable", () => {
+    const dropped = streamOf({ type: "stream-dropped" });
+    const state = deriveTailPaneState(
+      paneInput({
+        rows: [eventFrame()],
+        stream: dropped,
+        recordedState: "running",
+        nowMs: NOW_MS + SILENT_AFTER_MS,
+      }),
+    );
+    expect(state.phase).toBe("unavailable");
+    expect(state.runnerState).toBe("running");
+  });
+
   it("does not guess the runner state", () => {
     const state = deriveTailPaneState(
       paneInput({ rows: [eventFrame()], nowMs: NOW_MS + SILENT_AFTER_MS }),
@@ -232,6 +274,22 @@ describe("tail pane commands", () => {
   it("offers no command while the tail is unavailable", () => {
     const failed = streamOf({ type: "stream-dropped" });
     const state = deriveTailPaneState(paneInput({ stream: failed }));
+    expect(tailPaneCommands(state, ATTEMPT)).toEqual([]);
+  });
+
+  it("offers no reconcile while the pane cannot observe the tail", () => {
+    const dropped = streamOf({ type: "stream-dropped" });
+    const state = deriveTailPaneState(
+      paneInput({
+        rows: [eventFrame()],
+        stream: dropped,
+        nowMs: NOW_MS + SILENT_AFTER_MS,
+      }),
+    );
+    expect(state.phase).toBe("unavailable");
+    expect(tailPaneCommands(state, ATTEMPT).map((c) => c.op)).not.toContain(
+      "reconcile",
+    );
     expect(tailPaneCommands(state, ATTEMPT)).toEqual([]);
   });
 });
@@ -343,6 +401,10 @@ describe("tail pane wiring", () => {
       "href={`/console?attempt=${encodeURIComponent(attemptId)}`}",
     );
     expect(pane).toContain("Open in console");
+  });
+
+  it("says when the pane cannot observe new events", () => {
+    expect(pane).toContain("the pane cannot observe new events");
   });
 
   it("changes nothing and runs no command", () => {

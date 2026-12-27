@@ -229,8 +229,11 @@ export function LiveTailPane({
         <p className={styles.tailStatus}>
           <span>{PHASE_WORDS[state.phase]}</span>
           {ageText === "" ? null : <span>last event {ageText}</span>}
-          {state.phase === "silent" ? (
+          {state.phase === "silent" || state.phase === "unavailable" ? (
             <span>recorded state: {state.runnerState}</span>
+          ) : null}
+          {state.phase === "unavailable" ? (
+            <span>the pane cannot observe new events</span>
           ) : null}
         </p>
         <p className={styles.muted}>

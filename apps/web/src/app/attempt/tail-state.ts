@@ -3,9 +3,12 @@
  * the tail, the commands it offers and the lines it shows.
  *
  * The pane reads the tail events and the record, never the connection: an open
- * or a dropped stream says nothing about what the runner is doing. Only an
- * `ended` control ends the pane, and only the record says what the runner is
- * recorded as doing. Nothing here throws on input and nothing logs.
+ * or a dropped stream says nothing about what the runner is doing. The
+ * connection does say what the pane can see: a stream that cannot answer
+ * leaves the pane unable to observe, and the pane says that instead of reading
+ * the age of a last event it can no longer follow. Only an `ended` control
+ * ends the pane, and only the record says what the runner is recorded as
+ * doing. Nothing here throws on input and nothing logs.
  */
 
 import type { ConsoleState, TailEventFrame, TailRow } from "../console/console-view";
@@ -94,8 +97,10 @@ function streamIsUnavailable(stream: ConsoleState): boolean {
 
 /**
  * The pane's reading of the tail. An `ended` control ends the pane and nothing
- * else does. Without an event there is nothing to read: the pane is not
- * started, or the stream cannot answer and the pane is unavailable. With an
+ * else does. A stream that cannot answer leaves the pane unable to observe
+ * new events, so the pane reads that and not the age of a last event it can
+ * no longer follow: the rows it holds are older news, not a quiet tail.
+ * Without an event there is nothing to read: the pane is not started. With an
  * event the pane reads the age of the newest one: under two minutes old it
  * runs, older it is silent and the record says what the runner is doing.
  */
@@ -107,8 +112,11 @@ function panePhase(
   if (stream.phase === "ended") {
     return "ended";
   }
+  if (streamIsUnavailable(stream)) {
+    return "unavailable";
+  }
   if (!hasEvent) {
-    return streamIsUnavailable(stream) ? "unavailable" : "not-started";
+    return "not-started";
   }
   if (ageMs !== null && ageMs < SILENT_AFTER_MS) {
     return "running";
@@ -118,7 +126,8 @@ function panePhase(
 
 /**
  * The pane's own state. The connection never decides what the runner is
- * doing: only the events and the record do.
+ * doing: only the events and the record do. It decides what the pane can
+ * observe, and the pane says so when it cannot.
  */
 export function deriveTailPaneState(input: TailPaneInput): TailPaneState {
   const event = lastEvent(input.rows, input.attemptId);
@@ -145,8 +154,8 @@ function isAlreadyCollected(runnerState: string): boolean {
 
 /**
  * The commands the pane offers. Collect is offered for an ended attempt whose
- * artifacts are not collected yet, reconcile for a silent tail. Both are text
- * to copy; the pane runs neither.
+ * artifacts are not collected yet, reconcile for a silent tail the pane can
+ * still observe. Both are text to copy; the pane runs neither.
  */
 export function tailPaneCommands(
   state: TailPaneState,
