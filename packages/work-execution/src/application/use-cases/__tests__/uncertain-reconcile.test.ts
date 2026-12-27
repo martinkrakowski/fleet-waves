@@ -17,6 +17,7 @@ import type {
 } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { MERGE_QUEUE_ENTRY_VERSION, MERGE_QUEUE_ENTRY_V2_VERSION } from '../../../domain/merge-queue-records.js';
 import { buildLaneRunStepKey, laneRunMergeEnqueueKey, laneRunPremergeKey } from '../../../domain/lane-run-keys.js';
 import { laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
@@ -783,17 +784,39 @@ describe('UN2 interrupted-intent reconcile', () => {
   it('queueEntryAtHead matches pull request and uses the same decision rule', async () => {
     const CURRENT = { owner: 'martinkrakowski', repo: 'fleet-waves' };
     const EARLIER = { owner: 'martinkrakowski', repo: 'fleet-v2' };
-    const baseEntry = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
-      repository: CURRENT,
-      pullRequest: 7,
-      entryId: 'entry-1',
-      state: 'queued',
-      reason: null,
-      supersedes: null,
-      headOid: COMMIT,
-      runId: RUN_ID,
-      ...overrides,
-    });
+    /** A complete v1 queue record, including every field the reconcile does not read. */
+    const baseEntry = (overrides: Record<string, unknown> = {}): Record<string, unknown> => {
+      const state = typeof overrides['state'] === 'string' ? overrides['state'] : 'queued';
+      const merged = state === 'merged';
+      return {
+        version: MERGE_QUEUE_ENTRY_VERSION,
+        repository: CURRENT,
+        repoDigest: '0123456789ab',
+        pullRequest: 7,
+        headOid: COMMIT,
+        entryId: '01JB0000000000000000000000',
+        state,
+        reason: null,
+        attempt: 0,
+        notBeforeIso: null,
+        enqueuedAtIso: NOW,
+        enqueuedBy: 'conductor',
+        supersedes: null,
+        runId: RUN_ID,
+        attemptId: null,
+        workOrderId: null,
+        tier: 2,
+        verifiedHeadOid: null,
+        verifiedBy: null,
+        policyRevision: null,
+        premergeReceiptHeadOid: null,
+        veto: null,
+        mergeCommitOid: merged ? COMMIT : null,
+        mergedAtIso: merged ? NOW : null,
+        revision: 1,
+        ...overrides,
+      };
+    };
     const withoutField = (field: string): Record<string, unknown> => {
       const entry = baseEntry();
       delete entry[field];
@@ -818,6 +841,18 @@ describe('UN2 interrupted-intent reconcile', () => {
       {
         name: 'own merged entry',
         listing: [baseEntry({ state: 'merged' })],
+        prNumber: 7,
+        expectedQueue: 'done',
+        expectedResult: 'reconciled',
+        expectedReason: 'observed-done',
+      },
+      {
+        name: 'complete v2 merge queue record at the head',
+        listing: [baseEntry({
+          version: MERGE_QUEUE_ENTRY_V2_VERSION,
+          baseBranch: 'main',
+          state: 'merged',
+        })],
         prNumber: 7,
         expectedQueue: 'done',
         expectedResult: 'reconciled',

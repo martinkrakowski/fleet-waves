@@ -15,11 +15,12 @@ import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in
 import type { ForgeReadPort, PullRequestRef } from '../../ports/out/ForgeReadPort.out-port.js';
 import { classifyInterruptedIntent } from '../../../domain/lane-run-uncertain.js';
 import type { InterruptedIntentObservation } from '../../../domain/lane-run-uncertain.js';
-import { MERGE_QUEUE_ENTRY_STATES } from '../../../domain/merge-queue-records.js';
+import { readMergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
+import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
 import { matchLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
-import { readBoundedDenseArray, readExactPlainRecord, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
+import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunResult, refusedResult } from './step-context.js';
 import { chooseRunEntry } from './merge-enqueue.js';
@@ -115,7 +116,7 @@ function pullRequestRefOf(record: LaneRunRecord, latest: NonNullable<GatheredLan
  *
  * Cost bound: the idempotency read is one `listForKey` call; the observation
  * is exactly one port call (the queue listing's walk is bounded by
- * `QUEUE_LISTING_MAX` entries, each snapshotted in O(K) over its own keys).
+ * `QUEUE_LISTING_MAX` entries, each decoded by the bounded queue-record reader).
  */
 export async function reconcileInterruptedForgeIntent(
   ctx: AdvanceStepContext,
@@ -337,79 +338,10 @@ async function observeMergeEnqueue(
   return queue.kind === 'absent' ? 'proves-not-done' : 'unavailable';
 }
 
-/** One validated queue entry at the run's head, decoded from a snapshot. */
-interface QueueEntryAtHead {
-  readonly entryId: string;
-  readonly state: string;
-  readonly reason: string | null;
-  readonly supersedes: string | null;
-  readonly headOid: string;
-  readonly pullRequest: number;
-  readonly repository: { readonly owner: string; readonly repo: string };
-  readonly runId: string | null;
-}
-
-const QUEUE_ENTRY_KEYS: readonly string[] = [
-  'entryId', 'state', 'reason', 'supersedes', 'headOid', 'pullRequest', 'repository', 'runId',
-];
-
-const ENTRY_REPOSITORY_KEYS: readonly string[] = ['owner', 'repo'];
-
-/** The exact-key record read, wrapped so a hostile Proxy's throw is a refusal. */
-function readExactEntry(value: unknown, keys: readonly string[]): Record<string, unknown> | null {
-  try {
-    return readExactPlainRecord(value, keys);
-  } catch {
-    return null;
-  }
-}
-
-/** A repository pair from an exact-key record: both parts strings, else null. */
-function readEntryRepository(value: unknown): { readonly owner: string; readonly repo: string } | null {
-  const snapshot = readExactEntry(value, ENTRY_REPOSITORY_KEYS);
-  if (snapshot === null) {
-    return null;
-  }
-  const owner = snapshot['owner'];
-  const repo = snapshot['repo'];
-  if (typeof owner !== 'string' || typeof repo !== 'string') {
-    return null;
-  }
-  return { owner, repo };
-}
-
-/** One snapshotted entry at the run's head, or null when any required field is malformed. */
-function readQueueEntryAtHead(entry: Record<string, unknown>): QueueEntryAtHead | null {
-  const exact = readExactEntry(entry, QUEUE_ENTRY_KEYS);
-  if (exact === null) {
-    return null;
-  }
-  const headOid = exact['headOid'];
-  const state = exact['state'];
-  const pullRequest = exact['pullRequest'];
-  const entryId = exact['entryId'];
-  const supersedes = exact['supersedes'];
-  const runId = exact['runId'];
-  const reason = exact['reason'];
-  const repository = readEntryRepository(exact['repository']);
-  if (
-    typeof headOid !== 'string' ||
-    typeof state !== 'string' ||
-    !MERGE_QUEUE_ENTRY_STATES.includes(state as (typeof MERGE_QUEUE_ENTRY_STATES)[number]) ||
-    typeof pullRequest !== 'number' ||
-    !Number.isFinite(pullRequest) ||
-    repository === null ||
-    typeof entryId !== 'string' ||
-    (supersedes !== null && typeof supersedes !== 'string') ||
-    (runId !== null && typeof runId !== 'string') ||
-    (reason !== null && typeof reason !== 'string')
-  ) {
-    return null;
-  }
-  return { entryId, state, reason, supersedes, headOid, pullRequest, repository, runId };
-}
-
-function queueEntryViewOf(entry: QueueEntryAtHead, repository: { readonly owner: string; readonly repo: string }): QueueEntryView {
+function queueEntryViewOf(
+  entry: MergeQueueEntryRecord,
+  repository: { readonly owner: string; readonly repo: string },
+): QueueEntryView {
   return {
     entryId: entry.entryId,
     state: entry.state,
@@ -457,30 +389,19 @@ export async function queueEntryAtHead(
   if (listing.array.length === 0) {
     return { kind: 'absent' };
   }
-  const atHead: QueueEntryAtHead[] = [];
+  const atHead: MergeQueueEntryRecord[] = [];
   for (const rawEntry of listing.array) {
-    const entry = snapshotEntry(rawEntry);
-    if (entry === null) {
-      // A hole, Proxy or getter-backed entry means the listing was never read
-      // cleanly: the queue's state at this head is unobservable, not absent.
+    const parsed = readMergeQueueEntryRecord(rawEntry);
+    if (!parsed.ok) {
+      // A malformed row, an unknown key or a hostile record means the listing
+      // was not read cleanly: the queue's state at this head is unobservable,
+      // not absent.
       return { kind: 'unavailable' };
     }
-    const entryHead: unknown = entry['headOid'];
-    if (typeof entryHead !== 'string') {
-      // An entry without a readable head is malformed, not absent: the queue's
-      // state at this head cannot be established cleanly, so the read is
-      // unobservable rather than a silent skip that could classify a hostile
-      // listing as a clean not-done.
-      return { kind: 'unavailable' };
-    }
-    if (entryHead !== headSha) {
+    if (parsed.record.headOid !== headSha) {
       continue;
     }
-    const parsed = readQueueEntryAtHead(entry);
-    if (parsed === null) {
-      return { kind: 'unavailable' };
-    }
-    atHead.push(parsed);
+    atHead.push(parsed.record);
   }
   if (prNumber === null) {
     return atHead.some((entry) => sameRepositoryRef(entry.repository, repository))
