@@ -90,6 +90,7 @@ export * from "./ReadReaperSummaryUseCase.use-case.js";
 export * from "./ReadSeatAssignmentsUseCase.use-case.js";
 export * from "./ReadSeatCatalogUseCase.use-case.js";
 export * from "./ReadWorkBoardUseCase.use-case.js";
+export * from "./reap-zombies/index.js";
 export * from "./ReapLaneWorktreesUseCase.use-case.js";
 export * from "./ReapOrphanReservationsUseCase.use-case.js";
 export * from "./ReapOrphanSessionsUseCase.use-case.js";
