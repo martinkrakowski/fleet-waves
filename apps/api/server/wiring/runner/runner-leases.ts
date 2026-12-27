@@ -12,6 +12,7 @@ import {
   type LaneDispatchResult,
   type LeaseRenewFrame,
 } from "@fleet/hostd-protocol";
+import { pullStartJobId } from "@fleet/work-execution";
 
 import { MAX_COMPLETED_OUTCOMES, MAX_OUTCOME_BYTES } from "./runner-limits.js";
 
@@ -115,6 +116,8 @@ interface EpochMark extends RunnerTarget {
   readonly at: number;
   /** A newer epoch of the job was accepted: this grant is superseded and its late result is stale. */
   superseded: boolean;
+  /** Digest of the start this grant's lease reported, kept when the captured outcome itself is pushed out. */
+  knownStart: Buffer | null;
 }
 
 interface LateResult extends RunnerTarget {
@@ -153,8 +156,17 @@ const DUMMY_DIGEST = digestOf("runner-job-token-dummy");
 const clamp = (value: number, low: number, high: number): number => Math.min(high, Math.max(low, value));
 const isId = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
 const isSafeNonNegative = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-const LANE_START_SUFFIX = /\.p[1-9][0-9]*$/;
-const LATE_CLAIM_KEYS = "epoch,jobId,leaseId,result";
+const LATE_CLAIM_KEYS = ["jobId", "leaseId", "epoch", "result"];
+const KNOWN_START_KEYS = ["ok", "result"];
+const hasExactKeys = (value: object, keys: readonly string[]): boolean =>
+  Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
+
+/** Whether the pull runner names a lane start like this: the id must be the one it builds for some dispatch, 0 included. */
+function isLaneStartJob(jobId: string): boolean {
+  const at = jobId.lastIndexOf(".p");
+  const dispatch = Number(jobId.slice(at + 2));
+  return at > 0 && Number.isSafeInteger(dispatch) && dispatch >= 0 && pullStartJobId(jobId.slice(0, at), dispatch) === jobId;
+}
 
 interface DecodedLateClaim {
   readonly jobId: string;
@@ -168,15 +180,13 @@ function canonicalStartBytes(result: LaneDispatchResult): Uint8Array {
   return new TextEncoder().encode(JSON.stringify({ ok: true, result }));
 }
 
-function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
-  return a.byteLength === b.byteLength && Buffer.compare(Buffer.from(a), Buffer.from(b)) === 0;
-}
+const startDigest = (bytes: Uint8Array): Buffer => createHash("sha256").update(bytes).digest();
 
 /** Decode the claim once, at the boundary; every later read uses only these values. */
 function decodeLateClaim(claim: LateResultClaim): DecodedLateClaim | null {
   try {
     if (typeof claim !== "object" || claim === null || Array.isArray(claim)) return null;
-    if (Object.keys(claim).sort().join(",") !== LATE_CLAIM_KEYS) return null;
+    if (!hasExactKeys(claim, LATE_CLAIM_KEYS)) return null;
     const { jobId, leaseId, epoch, result } = claim;
     if (!isId(jobId) || !isId(leaseId) || !isSafeNonNegative(epoch)) return null;
     const decoded = decodeLaneDispatchResult(result);
@@ -193,7 +203,7 @@ function knownStartBytes(bytes: Uint8Array): Uint8Array | null {
   try {
     const parsed: unknown = JSON.parse(Buffer.from(bytes).toString("utf8"));
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-    if (Object.keys(parsed).sort().join(",") !== "ok,result") return null;
+    if (!hasExactKeys(parsed, KNOWN_START_KEYS)) return null;
     const { ok, result } = parsed as { ok?: unknown; result?: unknown };
     if (ok !== true) return null;
     const decoded = decodeLaneDispatchResult(result);
@@ -574,13 +584,16 @@ export class LeaseStore {
     const decoded = decodeLateClaim(claim);
     if (decoded === null) return "invalid";
     const { jobId, leaseId, epoch, bytes } = decoded;
-    if (!LANE_START_SUFFIX.test(jobId) || !this.markIdentityMatches(jobId, identity)) return "unknown";
+    if (!isLaneStartJob(jobId) || !this.markIdentityMatches(jobId, identity)) return "unknown";
     const mark = this.epochMarks.get(jobId)!;
     const sameGrant = mark.leaseId === leaseId && mark.epoch === epoch;
     if (mark.superseded || !sameGrant || this.queue.some((entry) => entry.spec.jobId === jobId)) return "stale";
     if (this.live.has(jobId)) return "busy";
-    const known = this.knownStartOf(jobId, bytes);
-    if (known !== null) return known;
+    const held = this.lateResults.get(jobId)?.bytes;
+    const known = held === undefined ? mark.knownStart : startDigest(held);
+    if (known !== null && !known.equals(startDigest(bytes))) return "stale";
+    // A known start whose captured outcome was pushed out is taken again, so that it can be read.
+    if (held !== undefined || (known !== null && this.outcomes.has(jobId))) return "ok";
     if (!this.lateRoomFor(identity)) return "full";
     this.lateResults.set(jobId, { bytes, runnerId: identity.runnerId, hostScope: identity.hostScope });
     return "ok";
@@ -595,19 +608,6 @@ export class LeaseStore {
     );
   }
 
-  /** A start already known from the late or captured result: the same content is `ok`, anything else `stale`. */
-  private knownStartOf(jobId: string, candidate: Uint8Array): "ok" | "stale" | null {
-    let known = this.lateResults.get(jobId)?.bytes;
-    if (known === undefined) {
-      const captured = this.outcomes.get(jobId);
-      if (captured?.state === "complete") {
-        known = knownStartBytes(captured.bytes) ?? undefined;
-      }
-    }
-    if (known === undefined) return null;
-    return sameBytes(known, candidate) ? "ok" : "stale";
-  }
-
   /** Whether this identity has room for another late result under both the global and per-identity caps. */
   private lateRoomFor(identity: RunnerTarget): boolean {
     if (this.lateResults.size >= MAX_LATE_RESULTS) return false;
@@ -619,9 +619,14 @@ export class LeaseStore {
   }
 
   /** Record a captured outcome for the lease's job, evicting the oldest past the entry cap. A superseded lease records nothing. */
-  private storeOutcome({ jobId, superseded }: Live, entry: { readonly state: "complete"; readonly bytes: Uint8Array } | { readonly state: "too-large" }): void {
+  private storeOutcome({ jobId, leaseId, epoch, superseded }: Live, entry: { readonly state: "complete"; readonly bytes: Uint8Array } | { readonly state: "too-large" }): void {
     if (superseded) {
       return;
+    }
+    const start = entry.state === "complete" ? knownStartBytes(entry.bytes) : null;
+    const mark = this.epochMarks.get(jobId);
+    if (start !== null && mark?.leaseId === leaseId && mark.epoch === epoch) {
+      mark.knownStart = startDigest(start);
     }
     this.outcomes.delete(jobId);
     this.outcomes.set(jobId, entry);
@@ -746,7 +751,7 @@ export class LeaseStore {
     this.epochMarks.delete(jobId);
     this.epochMarks.set(jobId, {
       epoch: lease.epoch, leaseId: lease.leaseId, runnerId: lease.runnerId, hostScope: lease.hostScope, at: this.now(),
-      superseded: false,
+      superseded: false, knownStart: null,
     });
     // The late result of a job belongs to the grant that this new epoch replaces.
     this.lateResults.delete(jobId);

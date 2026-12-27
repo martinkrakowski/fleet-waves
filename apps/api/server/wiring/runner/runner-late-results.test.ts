@@ -1,4 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { decodeLaneDispatchResult } from "@fleet/hostd-protocol";
+import { PullRunnerAdapter, ShadowLedgerFileAdapter, type PullRunnerAdapterOptions } from "@fleet/work-execution";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   JOB_MEMORY_MS,
@@ -13,6 +19,12 @@ import {
   type RunnerTarget,
 } from "./runner-leases.js";
 import { MAX_COMPLETED_OUTCOMES, MAX_OUTCOME_BYTES } from "./runner-limits.js";
+
+// The real decoder, wrapped so that one test can let a result past its field limits.
+vi.mock("@fleet/hostd-protocol", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@fleet/hostd-protocol")>();
+  return { ...actual, decodeLaneDispatchResult: vi.fn(actual.decodeLaneDispatchResult) };
+});
 
 const A: RunnerTarget = { runnerId: "runner-a", hostScope: "host-1" };
 const B: RunnerTarget = { runnerId: "runner-b", hostScope: "host-1" };
@@ -68,7 +80,77 @@ const postOutcome = (store: LeaseStore, jobId: string, token: string, payload: u
   expect(store.applyBatch(jobId, token, [frame])).toBe("ok");
 };
 
+/** The job and lease the real pull runner submits for one dispatch of an attempt. */
+const submittedStart = async (attemptId: string, dispatchRevision: number): Promise<Pick<LeaseSpec, "jobId" | "leaseId" | "epoch">> => {
+  const submitted: Pick<LeaseSpec, "jobId" | "leaseId" | "epoch">[] = [];
+  const unused = async (): Promise<never> => Promise.reject(new Error("not used"));
+  const runner = new PullRunnerAdapter({
+    inner: { startSession: unused, stopSession: unused, inspectSession: unused, describeCapabilities: unused } as unknown as PullRunnerAdapterOptions["inner"],
+    client: {
+      admitStart: async () => ({ admitted: true }),
+      submitStart: async ({ jobId, leaseId, epoch }) => {
+        submitted.push({ jobId, leaseId, epoch });
+        return { outcome: "submitted" };
+      },
+      readStart: async () => ({ state: "ended", outcome: "started", sessionId: "session-1", reason: null }),
+      cancelStart: async () => undefined,
+    },
+    ledger: { recordIntent: async () => "recorded", recordOutcome: async () => undefined } as unknown as PullRunnerAdapterOptions["ledger"],
+    runnerId: A.runnerId,
+    repository: async () => "org/repo",
+  });
+  await runner.startSession({
+    attemptId, dispatchRevision, worktreePath: "/worktrees/a", briefPackagePath: "/worktrees/a/.lane/brief.md", baseCommit: "a".repeat(40),
+    stepLimit: 1, timeLimitSeconds: 600, model: "provider/model-1", agent: "lane",
+    requiredCapabilities: {
+      filesystemScope: "unknown", networkEgressRestricted: false, cpuAndMemoryLimited: false,
+      processTreeTermination: false, authoritativeCompletion: false, artifactPersistence: false,
+    },
+  });
+  const [job] = submitted;
+  if (job === undefined) throw new Error("the pull runner submitted nothing");
+  return job;
+};
+
+/** The job id the real ledger gives the first shadow job of an attempt. */
+const shadowJobId = async (attemptId: string): Promise<string> => {
+  const stateDir = mkdtempSync(join(tmpdir(), "late-results-"));
+  try {
+    const appended = await new ShadowLedgerFileAdapter({ stateDir }).appendPending({
+      attemptId, runId: "run-1", runnerId: A.runnerId, baseCommit: "a".repeat(40), sshSessionId: "session-1",
+      at: "2026-12-19T10:00:00.000Z", repository: "https://example.test/owner/repository.git", worktree: "/worktrees/a",
+      briefRef: "/worktrees/a/.lane/brief.md", seat: { agent: "lane", model: "provider/model-1", variant: null }, timeoutSeconds: 600,
+    });
+    if (!appended.ok) throw new Error("the ledger recorded nothing");
+    return appended.entry.jobId;
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+};
+
 describe("LeaseStore late start results", () => {
+  it("accepts the result of every start the pull runner names, the first dispatch included", async () => {
+    for (const dispatchRevision of [0, 1, 10, Number.MAX_SAFE_INTEGER]) {
+      const store = make();
+      const job = await submittedStart("attempt-1", dispatchRevision);
+      expect(job.jobId.endsWith(`${dispatchRevision}`)).toBe(true);
+      expire(grant(store, A, job));
+      expect(store.acceptLateResult(A, { ...job, result: START }), job.jobId).toBe("ok");
+      expect(outcomeText(store, job.jobId), job.jobId).toEqual({ ok: true, result: START });
+    }
+  });
+
+  it("answers unknown for the shadow job the ledger names, also when its attempt id looks like a start", async () => {
+    for (const attemptId of ["attempt-1", "attempt-1.p1"]) {
+      const store = make();
+      const jobId = await shadowJobId(attemptId);
+      expect(jobId.startsWith(attemptId)).toBe(true);
+      expire(grant(store, A, { jobId }));
+      expect(store.acceptLateResult(A, claim({ jobId })), jobId).toBe("unknown");
+      expect(store.outcomeOf(jobId), jobId).toEqual({ state: "absent" });
+    }
+  });
+
   it("records the result of a start whose lease has expired", () => {
     const store = make();
     const g = grant(store);
@@ -116,14 +198,12 @@ describe("LeaseStore late start results", () => {
 
   it("answers unknown for a job that is not a lane start", () => {
     const store = make();
-    expire(grant(store, A, { jobId: "job-plain" }));
-    expire(grant(store, A, { jobId: "attempt-1.p0" }));
-    expire(grant(store, A, { jobId: "attempt-1.p01" }));
-    for (const jobId of ["job-plain", "attempt-1.p0", "attempt-1.p01", "attempt-1.p", "attempt-1.p1.extra"]) {
+    const unsafe = `attempt-1.p${2 ** 53}`;
+    for (const jobId of ["job-plain", "attempt-1.p", "attempt-1.p00", "attempt-1.p01", "attempt-1.p-1", "attempt-1.p1e3", "attempt-1.p1.extra", unsafe]) {
+      expire(grant(store, A, { jobId }));
       expect(store.acceptLateResult(A, claim({ jobId })), jobId).toBe("unknown");
+      expect(store.outcomeOf(jobId), jobId).toEqual({ state: "absent" });
     }
-    expect(store.outcomeOf("job-plain")).toEqual({ state: "absent" });
-    expect(store.outcomeOf("attempt-1.p01")).toEqual({ state: "absent" });
     expire(grant(store, A, { jobId: "attempt-9.p12" }));
     expect(store.acceptLateResult(A, claim({ jobId: "attempt-9.p12" }))).toBe("ok");
   });
@@ -163,6 +243,12 @@ describe("LeaseStore late start results", () => {
     expire(grant(store, A, { jobId: over }));
     expect(store.acceptLateResult(A, claim({ jobId: over }))).toBe("full");
     expect(store.outcomeOf(over)).toEqual({ state: "absent" });
+    // At the limit a known result still answers for itself, and a known captured start takes no entry.
+    expect(store.acceptLateResult(A, claim({ jobId: "attempt-a0.p1" }))).toBe("ok");
+    expect(store.acceptLateResult(A, claim({ jobId: "attempt-a0.p1", result: REFUSED }))).toBe("stale");
+    const captured = "attempt-a65.p1";
+    postOutcome(store, captured, grant(store, A, { jobId: captured }).jobToken, { ok: true, result: START });
+    expect(store.acceptLateResult(A, claim({ jobId: captured }))).toBe("ok");
     expect(outcomeText(store, "attempt-a0.p1")).toEqual({ ok: true, result: START });
     expect(outcomeText(store, `attempt-a${MAX_LATE_RESULTS_PER_RUNNER - 1}.p1`)).toEqual({ ok: true, result: START });
 
@@ -309,6 +395,58 @@ describe("LeaseStore late start results", () => {
     expect(aged.outcomeOf("attempt-1.p1")).toEqual({ state: "absent" });
   });
 
+  it("keeps the older claim stale when the retry of a live lease is cancelled or ages out", () => {
+    for (const end of ["cancel", "age"] as const) {
+      const store = make();
+      expect(store.enqueue(A, spec({ ttlMs: 900_000 })).ok).toBe(true);
+      const g = store.take(A)?.find((frame) => frame.type === "lease.grant");
+      if (g?.type !== "lease.grant") throw new Error("no grant");
+      expect(store.enqueue(B, spec({ leaseId: "lease-2", epoch: 2, maxQueueAgeMs: 1_000 })).ok).toBe(true);
+      if (end === "cancel") expect(store.cancel("attempt-1.p1", "operator")).toBe(true);
+      else clock += 1_000;
+      expect(store.isLive("attempt-1.p1", "lease-1", 1), end).toBe(true);
+      expect(store.acceptLateResult(A, claim()), end).toBe("stale");
+      expire(g);
+      expect(store.acceptLateResult(A, claim()), end).toBe("stale");
+      expect(store.acceptLateResult(B, claim({ leaseId: "lease-2", epoch: 2 })), end).toBe("unknown");
+      expect(store.outcomeOf("attempt-1.p1"), end).toEqual({ state: "absent" });
+    }
+  });
+
+  it("leaves the late result as it is when a later submit is refused", () => {
+    const store = make();
+    expire(grant(store));
+    expect(store.acceptLateResult(A, claim())).toBe("ok");
+    expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 1 }))).toEqual({ ok: false, reason: "stale-epoch" });
+    expect(store.enqueue(A, spec({ leaseId: "lease-2", epoch: 2, ttlMs: Number.NaN }))).toEqual({ ok: false, reason: "invalid" });
+    expect(outcomeText(store, "attempt-1.p1")).toEqual({ ok: true, result: START });
+    expect(store.acceptLateResult(A, claim())).toBe("ok");
+  });
+
+  it("never lets a late result contradict a known start whose captured outcome was pushed out", () => {
+    const store = make();
+    const g = grant(store);
+    postOutcome(store, "attempt-1.p1", g.jobToken, { ok: true, result: START });
+    for (let i = 0; i < MAX_COMPLETED_OUTCOMES; i += 1) {
+      const jobId = `attempt-end${i}.p1`;
+      postOutcome(store, jobId, grant(store, B, { jobId }).jobToken, FAILURE);
+    }
+    expect(store.outcomeOf("attempt-1.p1")).toEqual({ state: "absent" });
+    expect(store.acceptLateResult(A, claim({ result: REFUSED }))).toBe("stale");
+    expect(store.outcomeOf("attempt-1.p1")).toEqual({ state: "absent" });
+    expect(store.acceptLateResult(A, claim())).toBe("ok");
+    expect(outcomeText(store, "attempt-1.p1")).toEqual({ ok: true, result: START });
+  });
+
+  it("answers unknown for every grant after the store was cleared", () => {
+    const store = make();
+    expire(grant(store));
+    expect(store.acceptLateResult(A, claim())).toBe("ok");
+    store.clear();
+    expect(store.outcomeOf("attempt-1.p1")).toEqual({ state: "absent" });
+    expect(store.acceptLateResult(A, claim())).toBe("unknown");
+  });
+
   it("accepts the result of the newer grant that superseded the older one", () => {
     const store = make();
     expire(grant(store, A, { leaseId: "lease-1", epoch: 1 }));
@@ -361,17 +499,31 @@ describe("LeaseStore late start results", () => {
 });
 
 describe("LeaseStore late result hostile input", () => {
-  it("pins the 8 KiB canonical byte ceiling and refuses an oversized result with invalid", () => {
+  it("accepts a canonical result of exactly 8 KiB and refuses one byte more with invalid", () => {
     expect(MAX_LATE_RESULT_BYTES).toBe(8 * 1024);
     const store = make();
-    const maxResult = { outcome: "refused", sessionId: "s".repeat(128), reason: "r".repeat(512) };
-    expect(bytesOf({ ok: true, result: maxResult }).byteLength).toBeLessThan(MAX_LATE_RESULT_BYTES);
-    expire(grant(store, A, { jobId: "attempt-ok.p1" }));
-    expect(store.acceptLateResult(A, claim({ jobId: "attempt-ok.p1", result: maxResult }))).toBe("ok");
-    expect(store.acceptLateResult(A, claim({
-      jobId: "attempt-ok.p1", result: { ...maxResult, reason: "r".repeat(MAX_LATE_RESULT_BYTES) },
-    }))).toBe("invalid");
-    expect(outcomeText(store, "attempt-ok.p1")).toEqual({ ok: true, result: maxResult });
+    expire(grant(store));
+    const overhead = bytesOf({ ok: true, result: { ...REFUSED, reason: "" } }).byteLength;
+    // Two-byte characters: the limit counts bytes, not characters.
+    const room = MAX_LATE_RESULT_BYTES - overhead;
+    const fitting = { outcome: "refused" as const, sessionId: null, reason: "\u00e9".repeat(Math.floor(room / 2)) + "r".repeat(room % 2) };
+    const tooLong = { ...fitting, reason: `${fitting.reason}r` };
+    expect(bytesOf({ ok: true, result: fitting }).byteLength).toBe(MAX_LATE_RESULT_BYTES);
+    // The decoder's own field limits are far below 8 KiB, so it is made to accept both results here.
+    vi.mocked(decodeLaneDispatchResult).mockReturnValueOnce({ ok: true, value: tooLong });
+    expect(store.acceptLateResult(A, claim({ result: tooLong }))).toBe("invalid");
+    expect(store.outcomeOf("attempt-1.p1")).toEqual({ state: "absent" });
+    vi.mocked(decodeLaneDispatchResult).mockReturnValueOnce({ ok: true, value: fitting });
+    expect(store.acceptLateResult(A, claim({ result: fitting }))).toBe("ok");
+    expect(outcomeText(store, "attempt-1.p1")).toEqual({ ok: true, result: fitting });
+  });
+
+  it("accepts the longest result the protocol allows", () => {
+    const store = make();
+    expire(grant(store));
+    const longest = { outcome: "refused", sessionId: "s".repeat(128), reason: "r".repeat(512) };
+    expect(store.acceptLateResult(A, claim({ result: longest }))).toBe("ok");
+    expect(outcomeText(store, "attempt-1.p1")).toEqual({ ok: true, result: longest });
   });
 
   it("refuses a missing field, null and wrong claim types with invalid, never throwing", () => {
