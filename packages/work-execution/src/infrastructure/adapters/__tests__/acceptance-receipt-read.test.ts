@@ -114,6 +114,21 @@ class RecordingInspector {
   }
 }
 
+const UNAVAILABLE = { outcome: 'unavailable', reason: 'evidence-unreadable' };
+
+/** Reads the example attempt from a real store on disk that holds the assessment. */
+async function readStored(overrides: Partial<EvidenceAssessmentRecord>) {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-receipt-read-test-'));
+  try {
+    await new EvidenceAssessmentRepositoryAdapter({ stateDir }).saveAssessment(makeAssessment(overrides));
+    const repo = new EvidenceAssessmentRepositoryAdapter({ stateDir, readOnly: true });
+    const inspector = new InspectAcceptanceEvidenceUseCase({ repo });
+    return await new AcceptanceReceiptReadAdapter({ inspector }).readReceiptsForHead(EXAMPLE_ATTEMPT, EXAMPLE_HEAD);
+  } finally {
+    await fs.rm(stateDir, { recursive: true, force: true });
+  }
+}
+
 async function entryOf(dir: string, name: string): Promise<[string, string]> {
   const full = path.join(dir, name);
   const stat = await fs.lstat(full);
@@ -231,43 +246,77 @@ describe('AcceptanceReceiptReadAdapter', () => {
     expect(JSON.stringify(result)).not.toContain('CANARY');
   });
 
-  it('skips receipts whose id is not a valid hash input and keeps the others', async () => {
-    const assessment = makeAssessment({
-      verificationReceipts: [
-        makeVerificationReceipt({ id: '' }),
-        makeVerificationReceipt({ id: 'example-receipt-v-keep', exitCode: 7, completedAtIso: '2026-10-16T00:00:00.000Z' }),
-      ],
+  it.each([
+    ['empty', ''],
+    ['longer than a hash input', 'r'.repeat(1025)],
+    ['not well-formed text', 'example-\ud800'],
+  ])('answers unavailable when the last review or verification receipt has an id that is %s', async (_name, id) => {
+    const reviewReceipts = [makeReviewReceipt(), makeReviewReceipt({ id, result: 'fail', findings: [makeReviewFinding()] })];
+    const verificationReceipts = [makeVerificationReceipt(), makeVerificationReceipt({ id, result: 'fail', exitCode: 1 })];
+
+    expect(await readStored({ reviewReceipts })).toEqual(UNAVAILABLE);
+    expect(await readStored({ verificationReceipts })).toEqual(UNAVAILABLE);
+  });
+
+  it.each([['pass'], ['fail'], ['unknown']] as const)(
+    'answers unavailable when a review with the result %s has a finding of an unrecognised severity',
+    async (result) => {
+      const findings = [makeReviewFinding({ severity: 'minor' }), makeReviewFinding({ findingId: 'f-2', severity: 'mystery' as never })];
+
+      expect(await readStored({ reviewReceipts: [makeReviewReceipt({ result, findings })] })).toEqual(UNAVAILABLE);
+    },
+  );
+
+  it.each([
+    ['false', false],
+    ['missing', undefined],
+  ])('lists a review whose readOnlyVerified is %s with the result unknown and its counts', async (_name, value) => {
+    const unverified = makeReviewReceipt({ id: 'example-receipt-r-2', readOnlyVerified: value as never, findings: [makeReviewFinding()] });
+
+    expect(await readStored({ reviewReceipts: [makeReviewReceipt(), unverified] })).toMatchObject({
+      outcome: 'found',
+      review: [{ result: 'pass' }, { result: 'unknown', findings: { blocker: 0, major: 1, minor: 0, nit: 0 } }],
+    });
+  });
+
+  it('reads verified receipts with recognised severities with their own results and counts', async () => {
+    const read = await readStored({
+      verificationReceipts: [makeVerificationReceipt(), makeVerificationReceipt({ id: 'v-2', result: 'fail', exitCode: 7 })],
       reviewReceipts: [
-        makeReviewReceipt({ id: '' }),
-        makeReviewReceipt({ id: 'example-receipt-r-keep', completedAtIso: '2026-10-16T01:00:00.000Z' }),
+        makeReviewReceipt({
+          kind: 'pre-merge',
+          result: 'fail',
+          findings: (['blocker', 'major', 'major', 'minor', 'nit'] as const).map((severity, index) =>
+            makeReviewFinding({ findingId: `f-${index}`, severity }),
+          ),
+        }),
+        makeReviewReceipt({ id: 'r'.repeat(1024), kind: 'pre-merge' }),
       ],
     });
-    const adapter = new AcceptanceReceiptReadAdapter({
-      inspector: new RecordingInspector([{ outcome: 'found', assessment }]),
+
+    expect(read).toEqual({
+      outcome: 'found',
+      verification: [
+        { receiptId: expect.any(Object), result: 'pass', exitCode: 0, completedAtIso: '2026-10-15T10:01:00.000Z' },
+        { receiptId: expect.any(Object), result: 'fail', exitCode: 7, completedAtIso: '2026-10-15T10:01:00.000Z' },
+      ],
+      review: [
+        {
+          receiptId: expect.any(Object),
+          kind: 'pre-merge',
+          result: 'fail',
+          findings: { blocker: 1, major: 2, minor: 1, nit: 1 },
+          completedAtIso: '2026-10-15T10:02:00.000Z',
+        },
+        {
+          receiptId: expect.any(Object),
+          kind: 'pre-merge',
+          result: 'pass',
+          findings: { blocker: 0, major: 0, minor: 0, nit: 0 },
+          completedAtIso: '2026-10-15T10:02:00.000Z',
+        },
+      ],
     });
-
-    const result = await adapter.readReceiptsForHead(EXAMPLE_ATTEMPT, EXAMPLE_HEAD);
-
-    if (result.outcome !== 'found') {
-      throw new Error('expected found');
-    }
-    expect(result.verification).toEqual([
-      {
-        receiptId: expect.any(Object),
-        result: 'pass',
-        exitCode: 7,
-        completedAtIso: '2026-10-16T00:00:00.000Z',
-      },
-    ]);
-    expect(result.review).toEqual([
-      {
-        receiptId: expect.any(Object),
-        kind: 'code-review',
-        result: 'pass',
-        findings: { blocker: 0, major: 0, minor: 0, nit: 0 },
-        completedAtIso: '2026-10-16T01:00:00.000Z',
-      },
-    ]);
   });
 
   it('normalises out-of-range values: exitCode, result, kind and finding counts', async () => {
@@ -289,7 +338,6 @@ describe('AcceptanceReceiptReadAdapter', () => {
             makeReviewFinding({ severity: 'major' }),
             makeReviewFinding({ severity: 'minor' }),
             makeReviewFinding({ severity: 'nit' }),
-            makeReviewFinding({ severity: 'mystery' as never }),
           ],
         }),
       ],
