@@ -9,6 +9,7 @@
  * Pure: no I/O. Every input is read once into plain values, nothing is changed and nothing is thrown.
  */
 
+import { AUTO_MERGE_HEAD_PATTERN as FULL_COMMIT_ID } from './auto-merge.js';
 import { reopenedPriorIdsOf, resolvedPriorIdsOf } from './re-review-scope.js';
 import type { ReReviewPartition, ReReviewPriorRef, ReReviewScopedFinding } from './re-review-scope.js';
 import { normalisedRepoPathOf } from './review-finding-scope.js';
@@ -57,8 +58,9 @@ export const EARLIER_TAGS = ['[earlier:robustness] ', '[earlier:test] ', '[earli
 const EARLIER_TAG_START = '[earlier:';
 
 /**
- * Word starts that speak of harm no tag may set aside. The match is coarse on purpose: a false hit ("landscape",
- * "dropdown") only makes the review stricter.
+ * Word stems that speak of harm no tag may set aside. They match anywhere in the lower-case text, so inside a word or
+ * an identifier too ("insecure", `dataLoss`). The match is coarse on purpose: a false hit ("dropdown", "island",
+ * "close" for "lose") only makes the review stricter.
  */
 export const GUARD_WORDS = [
   'lost', 'lose', 'loss', 'drop', 'corrupt', 'overwrit', 'delet', 'silent', 'wrong', 'incorrect', 'secur', 'secret',
@@ -91,19 +93,21 @@ function textOf(element: unknown): string | null {
   return typeof element === 'string' ? element : null;
 }
 
-/** The head of one complete review, or '' when the review is not complete. */
-function completeHeadOf(element: unknown): string {
+/** The head of one complete review, '' when it is not complete, null when it names no full commit id. */
+function completeHeadOf(element: unknown): string | null {
   return readOr(() => {
     const { headSha, verdict, superseded, findingCount } = element as RoundZeroReview;
+    if (typeof headSha !== 'string' || !FULL_COMMIT_ID.test(headSha)) {
+      return null;
+    }
     const complete =
-      typeof headSha === 'string' &&
       (verdict === 'passed' || verdict === 'failed') &&
       superseded === false &&
       Number.isSafeInteger(findingCount) &&
       findingCount >= 0 &&
       findingCount <= MAX_COMPLETE_REVIEW_FINDINGS;
     return complete ? headSha : '';
-  }, '');
+  }, null);
 }
 
 /** Whether a review of a head after a fix round may use the converging rule. */
@@ -175,7 +179,7 @@ interface LineRange {
   readonly last: number;
 }
 
-/** The ranges of one file; null when they are not known, which counts as changed on every line. */
+/** The ranges of one file; null when they are not known or none is given, which counts as changed on every line. */
 interface FileLines {
   readonly path: string;
   readonly ranges: readonly LineRange[] | null;
@@ -189,7 +193,12 @@ function rangeOf(element: unknown): LineRange | null {
 
 function fileLinesOf(element: unknown): FileLines | null {
   const { path, ranges } = element as ChangedFileLines;
-  return typeof path === 'string' && path !== '' ? { path, ranges: listOf(() => ranges, rangeOf) } : null;
+  if (typeof path !== 'string' || path === '') {
+    return null;
+  }
+  // The file is in the change, so an entry that names no line of it does not say that its lines are the old ones.
+  const known = listOf(() => ranges, rangeOf);
+  return { path, ranges: known === null || known.length === 0 ? null : known };
 }
 
 /** The spellings under which a finding may name a path that git reported. */
@@ -281,9 +290,17 @@ function taggedTextOf(summary: string): string | null {
   return text.trim() === '' || text.toLowerCase().includes(EARLIER_TAG_START) ? null : text;
 }
 
+/** The guard words of a kind of review; null for a kind the rule does not know, which sets nothing aside. */
+function guardWordsOf(kind: unknown): readonly string[] | null {
+  if (kind === 'code-review') {
+    return GUARD_WORDS;
+  }
+  return kind === 'brief-check' ? BRIEF_CHECK_GUARD_WORDS : null;
+}
+
 function holdsGuardWord(text: string, guards: readonly string[]): boolean {
-  const words = text.toLowerCase().split(/[^\p{L}\p{N}]+/u);
-  return words.some((word) => guards.some((guard) => word.startsWith(guard)));
+  const lowerCase = text.toLowerCase();
+  return guards.some((guard) => lowerCase.includes(guard));
 }
 
 /**
@@ -305,8 +322,7 @@ export function partitionConvergingReview<T extends ConvergingReviewFinding>(inp
   readonly trackedPaths: readonly string[] | null;
 }): ReReviewPartition<T> {
   const worktreePath = readOr(() => textOf(input.worktreePath), null);
-  // Only a code review is spared the additional words, so a kind that cannot be read gets the longer list.
-  const guards = readOr(() => input.kind === 'code-review', false) ? GUARD_WORDS : BRIEF_CHECK_GUARD_WORDS;
+  const guards = guardWordsOf(readOr(() => input.kind, null));
   const views = listOf(() => input.findings, (element) => findingViewOf(element as T));
   const prior = listOf(() => input.prior, priorRefOf) ?? [{ findingId: '', filePath: UNUSABLE_PATH }];
   if (views === null) {
@@ -321,8 +337,13 @@ export function partitionConvergingReview<T extends ConvergingReviewFinding>(inp
   );
   const facts = answered ? changeFactsOf(input, worktreePath) : null;
 
+  // Only an id that some finding reopens can be repeated by one, so usually there is nothing to compare with.
+  const reopenedPrior = prior.filter((ref) => reopened.has(ref.findingId));
   const canWait = ({ fields: finding }: FindingView<T>): boolean => {
-    if (facts === null || finding.severity !== 'major' || reopenedPriorIdsOf([finding], prior).size > 0) {
+    if (facts === null || guards === null || finding.severity !== 'major') {
+      return false;
+    }
+    if (reopenedPriorIdsOf([finding], reopenedPrior).size > 0) {
       return false;
     }
     const text = taggedTextOf(finding.summary);

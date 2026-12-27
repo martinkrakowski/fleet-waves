@@ -43,7 +43,6 @@ describe('isConvergingReviewEligible', () => {
     const incomplete = [
       [],
       [review({ headSha: OTHER_HEAD })],
-      [review({ headSha: '' })],
       [review({ verdict: 'unknown' })],
       [review({ superseded: true })],
       [review({ superseded: undefined })],
@@ -58,10 +57,20 @@ describe('isConvergingReviewEligible', () => {
       expect(eligible({ roundZero: { ...ELIGIBLE.roundZero, 'brief-check': list } })).toBe(false);
       expect(eligible({ roundZero: { ...ELIGIBLE.roundZero, 'code-review': list } })).toBe(false);
     }
-    const headless = [review({ headSha: '' })];
-    expect(eligible({ roundZero: { 'brief-check': headless, 'code-review': headless } })).toBe(false);
     expect(eligible({ roundZero: undefined })).toBe(false);
     expect(isConvergingReviewEligible(null as unknown as ConvergingReviewEligibility)).toBe(false);
+  });
+
+  it('is not eligible when a review of the first round names no full commit id', () => {
+    const heads = ['', ' ', 'main', 'a'.repeat(39), 'a'.repeat(41), 'A'.repeat(40), ` ${HEAD}`, `${HEAD}\n`, null, undefined, 7];
+    for (const headSha of heads) {
+      const both = [review({ headSha })];
+      expect(eligible({ roundZero: { 'brief-check': both, 'code-review': both } })).toBe(false);
+      // Beside a good review it leaves a doubt about the round, so it still refuses.
+      expect(eligible({ roundZero: { ...ELIGIBLE.roundZero, 'code-review': [review(), ...both] } })).toBe(false);
+    }
+    const long = [review({ headSha: 'a'.repeat(64) })];
+    expect(eligible({ roundZero: { 'brief-check': long, 'code-review': long } })).toBe(true);
   });
 
   it('is not eligible for a reviewer that did not judge the earlier head', () => {
@@ -155,12 +164,12 @@ describe('partitionConvergingReview', () => {
 
   it('a tagged major in a changed file without known lines blocks', () => {
     expectBlocks(major({ filePath: 'src/bare.ts' }));
-    const badRanges = [null, [null], [{ first: 0, last: 2 }], [{ first: 9, last: 2 }], [{ first: 1.5, last: 2 }], [{ first: 1 }]];
+    // An entry without ranges says that the file changed, not where.
+    const badRanges = [[], null, [null], [{ first: 0, last: 2 }], [{ first: 9, last: 2 }], [{ first: 1.5, last: 2 }], [{ first: 1 }]];
     for (const ranges of badRanges) {
       expectBlocks(major({ filePath: 'src/fix.ts' }), { changedLines: [{ path: 'src/fix.ts', ranges }] });
     }
-    // A file whose lines are known to be untouched, such as a change of its mode, has an entry without ranges.
-    expectWaits(major({ filePath: 'src/fix.ts' }), { changedLines: [{ path: 'src/fix.ts', ranges: [] }] });
+    expectBlocks(major({ filePath: 'src/old.ts' }), { changedLines: [{ path: 'src/old.ts', ranges: [] }] });
   });
 
   it('a tagged major without a usable line or a tracked path blocks', () => {
@@ -178,8 +187,11 @@ describe('partitionConvergingReview', () => {
     for (const guard of GUARD_WORDS) {
       expectBlocks(major({ summary: `[earlier:robustness] this may "${guard.toUpperCase()}ed" a value` }));
     }
-    // Only the start of a word counts.
-    expectWaits(major({ summary: '[earlier:robustness] an island of helpers' }));
+    for (const text of ['`dataLoss` has no test', 'isSecure has no test', 'an insecure default', 'overWrite is untested', 'data_loss is untested']) {
+      expectBlocks(major({ summary: `[earlier:robustness] ${text}` }));
+    }
+    // A coarse match blocks some harmless words as well.
+    expectBlocks(major({ summary: '[earlier:clarity] close the handle earlier' }));
   });
 
   it('a tagged major about the goal, a step or a required test blocks a brief check only', () => {
@@ -187,11 +199,16 @@ describe('partitionConvergingReview', () => {
     for (const word of ['goal', 'steps', 'refusals', 'required', 'missing']) {
       const finding = major({ summary: `[earlier:test] the ${word} of the brief` });
       expectBlocks(finding, { kind: 'brief-check' });
-      expectBlocks(finding, { kind: undefined });
       expectWaits(finding);
     }
     expectBlocks(major({ summary: '[earlier:test] a silent answer' }), { kind: 'brief-check' });
     expectWaits(major(), { kind: 'brief-check' });
+  });
+
+  it('a review of an unknown kind sets nothing aside', () => {
+    for (const kind of [undefined, null, '', 'pre-merge', 'Code-Review', 7]) {
+      expectBlocks(major(), { kind });
+    }
   });
 
   it('unreadable lines or tracked paths make every major block', () => {
