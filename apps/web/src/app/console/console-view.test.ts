@@ -48,6 +48,24 @@ function eventRow(seq: number, text = "line"): ReturnType<typeof parseTailFrame>
   return parseTailFrame("tail", tailData({ seq, text }));
 }
 
+function withRawKey(data: string, key: string): string {
+  return `${data.slice(0, -1)},"${key}":{}}`;
+}
+
+function withNestedKey(
+  data: string,
+  path: string,
+  key: string,
+): string {
+  const object = JSON.parse(data) as Record<string, unknown>;
+  let cursor = object;
+  for (const part of path.split(".")) {
+    cursor = cursor[part] as Record<string, unknown>;
+  }
+  Object.defineProperty(cursor, key, { value: {}, enumerable: true });
+  return JSON.stringify(object);
+}
+
 function expectEvent(result: ReturnType<typeof parseTailFrame>) {
   if (!result.ok || result.frame.type !== "tail") {
     throw new Error("expected a decoded tail frame");
@@ -222,6 +240,85 @@ describe("frame decoding", () => {
     ).toEqual({ ok: false, reason: "malformed" });
     expect(
       parseTailFrame("tail", tailData({ summary: { missing: 0 } })),
+    ).toEqual({ ok: false, reason: "malformed" });
+  });
+
+  it("refuses each reserved key in a tail frame at any depth", () => {
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      expect(parseTailFrame("tail", withRawKey(tailData(), key))).toEqual({
+        ok: false,
+        reason: "malformed",
+      });
+      expect(
+        parseTailFrame("tail", withNestedKey(tailData(), "source", key)),
+      ).toEqual({ ok: false, reason: "malformed" });
+      expect(
+        parseTailFrame("tail", withNestedKey(tailData(), "summary", key)),
+      ).toEqual({ ok: false, reason: "malformed" });
+    }
+  });
+
+  it("refuses unknown and reserved keys in a control frame", () => {
+    expect(parseTailFrame("control", withRawKey(controlData(), "extra"))).toEqual({
+      ok: false,
+      reason: "malformed",
+    });
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      expect(
+        parseTailFrame("control", withRawKey(controlData(), key)),
+      ).toEqual({ ok: false, reason: "malformed" });
+      expect(
+        parseTailFrame(
+          "control",
+          withNestedKey(controlData(), "target", key),
+        ),
+      ).toEqual({ ok: false, reason: "malformed" });
+    }
+  });
+
+  it("refuses null fields, wrong types and a long id in a control frame", () => {
+    expect(parseTailFrame("control", controlData({ control: null }))).toEqual({
+      ok: false,
+      reason: "malformed",
+    });
+    expect(parseTailFrame("control", controlData({ reason: null }))).toEqual({
+      ok: false,
+      reason: "malformed",
+    });
+    expect(parseTailFrame("control", controlData({ target: null }))).toEqual({
+      ok: true,
+      frame: {
+        type: "control",
+        control: "ended",
+        reason: "ended",
+        target: null,
+      },
+    });
+    expect(
+      parseTailFrame("control", controlData({ target: { type: "attempt", id: null } })),
+    ).toEqual({ ok: false, reason: "malformed" });
+    expect(parseTailFrame("control", controlData({ target: "attempt-1" }))).toEqual({
+      ok: false,
+      reason: "malformed",
+    });
+    expect(parseTailFrame("control", controlData({ target: [] }))).toEqual({
+      ok: false,
+      reason: "malformed",
+    });
+    expect(
+      parseTailFrame("control", controlData({ target: { type: "attempt", id: 7 } })),
+    ).toEqual({ ok: false, reason: "malformed" });
+    expect(
+      parseTailFrame(
+        "control",
+        controlData({ target: { type: "attempt", id: "a".repeat(128) } }),
+      ).ok,
+    ).toBe(true);
+    expect(
+      parseTailFrame(
+        "control",
+        controlData({ target: { type: "attempt", id: "a".repeat(129) } }),
+      ),
     ).toEqual({ ok: false, reason: "malformed" });
   });
 
