@@ -1729,8 +1729,8 @@ async function runPrPushBody(
   const gate = beforeSuites ? 'fast-passed' : 'passed';
 
   // CB-D2 (CB2): open-pr opens against the run's recorded base branch; the
-  // same string names the base on the result's detail. Push-to-pr carries no
-  // base and keeps a null detail.
+  // same string names the base on the result's detail. Push-to-pr keeps a null
+  // detail; its forge request names the base the pull request must be on.
   const baseBranch = kind === 'push-and-open-pr' ? resolveLaneRunBaseBranch(record) : null;
 
   // The work order carries the project id; a null one is facts-inconsistent.
@@ -1882,6 +1882,7 @@ async function runPrPushBody(
       authorizationGrantId: grant.grantId,
       authorizedBy: grant.decisionRevision,
       ...recordedBranch,
+      baseBranch: resolveLaneRunBaseBranch(record),
     };
   }
   let forged: ExecuteAuthorizedForgeActionResult;
