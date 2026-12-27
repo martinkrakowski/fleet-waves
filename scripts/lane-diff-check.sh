@@ -276,17 +276,26 @@ done
 # includes resolved. Names only, NUL-separated, so no value is ever read or printed. A subsection
 # is masked in the report because it is lane-chosen text.
 HELPER_KEYS='^core\.(fsmonitor|hookspath|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)$|^diff\.external$|^diff\..+\.(command|textconv)$|^merge\..+\.driver$|^credential\.helper$|^credential\..+\.helper$|^gpg\.program$|^gpg\..+\.program$|^sequence\.editor$|^uploadpack\.packobjectshook$|^remote\..+\.(uploadpack|receivepack)$|^pager\..+$|^url\..+\.(insteadof|pushinsteadof)$|^include\.path$|^includeif\..+\.path$'
-{
-  g config -z --local --includes --name-only --list 2>/dev/null || true
-  g config -z --worktree --includes --name-only --list 2>/dev/null || true
-} > "$T/config-raw"
+# The worktree scope is a file of its own only with the extension on and that file present; git
+# refuses to list it otherwise. A listing that fails for any other reason refuses.
+SCOPES=--local
+own=$(g config --local --type=bool --get extensions.worktreeConfig 2>/dev/null)
+[ "$?" -le 1 ] || refuse "the git config could not be read"
+if [ "$own" = true ]; then
+  own=$(g rev-parse --git-path config.worktree 2>/dev/null) && [ -n "$own" ] || refuse "the git config could not be read"
+  if [ -e "$own" ] || [ -L "$own" ]; then SCOPES='--local --worktree'; fi
+fi
+for scope in $SCOPES; do
+  g config -z "$scope" --includes --name-only --list 2>/dev/null || refuse "the git config could not be read"
+done > "$T/config-raw"
 tr '\0' '\n' < "$T/config-raw" > "$T/config-keys" || refuse "the git config could not be read"
 # submodule.<name>.update runs a command only when its value starts with '!'. The value is tested
 # here and never printed.
 find_lines "$T/update-keys" -aEi -- '^submodule\..+\.update$' "$T/config-keys"
 while IFS= read -r key; do
-  for scope in --local --worktree; do
-    v=$(g config "$scope" --includes --get "$key" 2>/dev/null) || continue
+  for scope in $SCOPES; do
+    v=$(g config "$scope" --includes --get "$key" 2>/dev/null)
+    [ "$?" -le 1 ] || refuse "the git config could not be read"
     case "$v" in '!'*) printf '%s\n' "$key"; break ;; esac
   done
 done < "$T/update-keys" > "$T/command-updates"
@@ -307,7 +316,10 @@ tr 'A-Z' 'a-z' < "$T/helper-masked" > "$T/helper-lower" && sort -u "$T/helper-lo
 hooks_dir=$(g rev-parse --git-common-dir 2>/dev/null) || refuse "could not list the hooks"
 hooks_dir=$hooks_dir/hooks
 : > "$T/hooks"
+# A folder that cannot be listed or entered, or a link that leads nowhere readable, may hold hooks.
+if [ -L "$hooks_dir" ] && [ ! -e "$hooks_dir" ]; then refuse "could not list the hooks"; fi
 if [ -d "$hooks_dir" ]; then
+  [ -r "$hooks_dir" ] && [ -x "$hooks_dir" ] || refuse "could not list the hooks"
   for h in "$hooks_dir"/* "$hooks_dir"/.[!.]*; do
     [ -e "$h" ] || [ -L "$h" ] || continue
     case "$h" in *.sample) continue ;; esac
@@ -395,7 +407,9 @@ verified_base_blob() {
 # failed lookup and refuses.
 has_head() {
   git rev-parse --verify -q HEAD >/dev/null && return 0
-  branch=$(g symbolic-ref -q HEAD) && ! g show-ref --verify --quiet "$branch" || refuse "could not read HEAD"
+  branch=$(g symbolic-ref -q HEAD) || refuse "could not read HEAD"
+  g show-ref --verify --quiet "$branch"
+  [ "$?" = 1 ] || refuse "could not read HEAD"
   return 1
 }
 collect() {
