@@ -227,6 +227,11 @@ describe("candidate decoding (all refusals are typed { ok: false, reason: 'malfo
     for (const key of ["__proto__", "constructor", "prototype"]) {
       expect(readSeats(`{"seats":[],"${key}":1}`), key).toEqual(MALFORMED);
       expect(readSeats(`{"seats":[{"${key}":1}]}`), key).toEqual(MALFORMED);
+      expect(readSeats(`{"seats":[${JSON.stringify(SEAT_A)}],"chains":{"${key}":[]}}`), key).toEqual(MALFORMED);
+      expect(
+        readSeats(`{"seats":[${JSON.stringify(SEAT_A)}],"chains":{"implementer":[{"seatId":"alpha","${key}":1}]}}`),
+        key,
+      ).toEqual(MALFORMED);
     }
   });
 
