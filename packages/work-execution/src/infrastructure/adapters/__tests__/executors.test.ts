@@ -35,6 +35,38 @@ function fakeExecutor(respond: (call: RunCall, index: number) => Partial<Command
   };
 }
 
+/**
+ * Runs a script that writes a grandchild's pid to the file named by its first argument, and lets it run into the time
+ * limit. On a slow host the limit can end the script before the pid is written; that run shows nothing, so it is
+ * repeated with twice the limit. An empty file is never taken for a pid: `Number('')` is 0, and signalling 0 ends this
+ * test run's own process group.
+ */
+async function timedOutAfterRecording(
+  script: string,
+  options: Pick<CommandRunOptions, 'killProcessTree'> = {},
+): Promise<{ result: CommandRunResult; pid: number }> {
+  const dir = await mkdtemp(join(tmpdir(), 'executors-pid-'));
+  try {
+    for (let timeoutMs = 300; timeoutMs < 20_000; timeoutMs *= 2) {
+      const pidFile = join(dir, String(timeoutMs));
+      const result = await new LocalExecutor().run(['sh', '-c', script, 'sh', pidFile], { ...options, timeoutMs });
+      const recorded = await readFile(pidFile, 'utf8').catch(() => '');
+      if (/^[1-9]\d*\n$/.test(recorded)) return { result, pid: Number(recorded) };
+    }
+    throw new Error('the script never recorded a pid before its time limit');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+function killIfAlive(pid: number): void {
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // ESRCH: already gone.
+  }
+}
+
 describe('LocalExecutor', () => {
   it('runs a real /bin/echo and reports its stdout and exit code', async () => {
     const result = await new LocalExecutor().run(['/bin/echo', 'hello', 'fleet']);
@@ -172,7 +204,7 @@ describe.skipIf(process.platform === 'win32')('commandEnded after a timeout', ()
   ) {
     vi.resetModules();
     const child = Object.assign(new EventEmitter(), {
-      pid: 42_431,
+      pid: 2_000_042_431,
       exitCode: null as number | null,
       signalCode: null as NodeJS.Signals | null,
       stdin: { write: () => true, end: () => {}, on: () => undefined },
@@ -264,7 +296,7 @@ describe('SshExecutor argv construction', () => {
     // re-evaluates with the mock applied (the first caller needs this too).
     vi.resetModules();
     const child = Object.assign(new EventEmitter(), {
-      pid: 42_430,
+      pid: 2_000_042_430,
       stdin: { write: () => true, end: () => {}, on: () => child },
       stdout: new EventEmitter(),
       stderr: new EventEmitter(),
@@ -412,7 +444,7 @@ describe('SshExecutor argv construction', () => {
     let written = '';
     let ended = false;
     const child = Object.assign(new EventEmitter(), {
-      pid: 42_424,
+      pid: 2_000_042_424,
       stdin: {
         write: (chunk: string) => {
           written += chunk;
@@ -454,7 +486,7 @@ describe('SshExecutor argv construction', () => {
 
   it('kills a hung remote command at the timeout instead of leaving stdin open', async () => {
     const child = Object.assign(new EventEmitter(), {
-      pid: 42_425,
+      pid: 2_000_042_425,
       exitCode: null,
       signalCode: null,
       stdin: { write: () => true, end: () => {}, on: () => child },
@@ -954,7 +986,10 @@ describe('executorForInstallationHost', () => {
   });
 });
 
-/** A never-exiting child: only the process-tree kill can end it. */
+/**
+ * A never-exiting child: only the process-tree kill can end it. That kill really signals the group named by `pid`,
+ * so every made-up pid in this file lies above the largest one a system hands out.
+ */
 function hungChild(pid: number) {
   const child = Object.assign(new EventEmitter(), {
     pid,
@@ -1044,7 +1079,7 @@ describe('default child environment (spawn-run allow-list)', () => {
     const restoreToken = setProcessEnv('GH_TOKEN', 'gh-secret-token');
     const restoreSock = setProcessEnv('SSH_AUTH_SOCK', '/tmp/planted-agent.sock');
     const child = Object.assign(new EventEmitter(), {
-      pid: 42_426,
+      pid: 2_000_042_426,
       stdin: { write: () => true, end: () => {}, on: () => child },
       stdout: new EventEmitter(),
       stderr: new EventEmitter(),
@@ -1077,7 +1112,7 @@ describe('default child environment (spawn-run allow-list)', () => {
 
 describe('default run timeout (spawn-run)', () => {
   it('kills a hung command at the 60s default and reports the failure, never success', async () => {
-    const child = hungChild(42_427);
+    const child = hungChild(2_000_042_427);
     const spawnMock = vi.fn(() => child);
     vi.doMock('node:child_process', () => ({ spawn: spawnMock }));
     vi.useFakeTimers();
@@ -1193,9 +1228,9 @@ describe('explicit per-command budgets through the adapters', () => {
 
 describe('a hung command through an adapter is killed at its budget', () => {
   it('WorkspaceAdapter: a hung rev-parse dies at the 60s budget after the configuration and index reads and the inspection fails, never succeeds', async () => {
-    const child = hungChild(42_428);
+    const child = hungChild(2_000_042_428);
     const spawnMock = vi.fn((_file: string, args: readonly string[]) =>
-      args.includes('config') ? quickChild(42_430) : args.includes('ls-files') ? quickChild(42_431) : child,
+      args.includes('config') ? quickChild(2_000_042_430) : args.includes('ls-files') ? quickChild(2_000_042_431) : child,
     );
     vi.doMock('node:child_process', () => ({ spawn: spawnMock }));
     vi.useFakeTimers();
@@ -1231,8 +1266,8 @@ describe('a hung command through an adapter is killed at its budget', () => {
   });
 
   it('AttemptArtifactAdapter: a hung brief write dies at the 120s budget and the brief is refused, never placed', async () => {
-    let nextPid = 43_000;
-    const hung = hungChild(42_429);
+    let nextPid = 2_000_043_000;
+    const hung = hungChild(2_000_042_429);
     const spawnMock = vi.fn((_file: string, args: readonly string[]) =>
       args.includes('brief.md') ? hung : quickChild(nextPid++),
     );
@@ -1360,85 +1395,44 @@ describe('killed runs keep their output', () => {
   });
 
   it('settles when a surviving grandchild holds the pipes open (killProcessTree false)', async () => {
-    const pidfile = `/tmp/fleet-executors-test-${String(process.pid)}-pipe.pid`;
-    const started = Date.now();
+    const { result, pid } = await timedOutAfterRecording(
+      'echo before; sleep 60 & echo $! > "$1"; exec sleep 60',
+      { killProcessTree: false },
+    );
     try {
-      const result = await new LocalExecutor().run(
-        ['sh', '-c', 'echo before; sleep 30 & echo $! > "$1"; exec sleep 5', 'sh', pidfile],
-        { timeoutMs: 300, killProcessTree: false },
-      );
       expect(result.exitCode).toBeNull();
       expect(result.stdout).toContain('before');
-      expect(Date.now() - started).toBeLessThan(4000);
+      // It still holds the pipes, so the run did not wait for it.
+      expect(() => process.kill(pid, 0)).not.toThrow();
     } finally {
-      try {
-        process.kill(Number(await readFile(pidfile, 'utf8')), 'SIGKILL');
-      } catch {
-        // The grandchild already exited.
-      }
-      await rm(pidfile, { force: true });
+      killIfAlive(pid);
     }
-  });
+  }, 60_000);
 });
 
 describe('LocalExecutor killProcessTree option', () => {
   // The grandchild's own output goes to /dev/null so it never holds the
   // child's stdio pipes open; the child keeps running until the timeout.
-  const grandchildScript = 'sleep 30 >/dev/null 2>&1 & echo $! > "$1"; exec sleep 5';
+  const grandchildScript = 'sleep 60 >/dev/null 2>&1 & echo $! > "$1"; exec sleep 60';
 
   it('leaves the detached grandchild alive when killProcessTree is false', async () => {
-    const pidfile = `/tmp/fleet-executors-test-${String(process.pid)}-keep.pid`;
+    const { pid } = await timedOutAfterRecording(grandchildScript, { killProcessTree: false });
     try {
-      await new LocalExecutor().run(['sh', '-c', grandchildScript, 'sh', pidfile], {
-        timeoutMs: 300,
-        killProcessTree: false,
-      });
-      const pid = Number(await readFile(pidfile, 'utf8'));
-      expect(Number.isFinite(pid)).toBe(true);
       expect(() => process.kill(pid, 0)).not.toThrow();
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch {
-        // The grandchild already exited.
-      }
     } finally {
-      await rm(pidfile, { force: true });
+      killIfAlive(pid);
     }
-  });
+  }, 60_000);
 
   it('kills the whole tree when the option is omitted', async () => {
-    const pidfile = `/tmp/fleet-executors-test-${String(process.pid)}-kill.pid`;
-    let pid: number | undefined;
+    const { pid } = await timedOutAfterRecording(grandchildScript);
     try {
-      await new LocalExecutor().run(['sh', '-c', grandchildScript, 'sh', pidfile], {
-        timeoutMs: 300,
-      });
-      const killedPid = Number(await readFile(pidfile, 'utf8'));
-      expect(Number.isFinite(killedPid)).toBe(true);
-      pid = killedPid;
-      // Poll up to 2 s for the group kill to reach the grandchild.
-      for (let waited = 0; waited < 2000; waited += 50) {
-        let alive = true;
-        try {
-          process.kill(pid, 0);
-        } catch {
-          alive = false;
-        }
-        if (!alive) break;
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      expect(() => process.kill(killedPid, 0)).toThrow();
+      // The group kill is asynchronous and the orphan is reaped by init.
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow('ESRCH'), { timeout: 5000 });
     } finally {
-      if (pid !== undefined && Number.isFinite(pid)) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          // Already dead.
-        }
-      }
-      await rm(pidfile, { force: true });
+      killIfAlive(pid);
     }
-  });
+  }, 60_000);
 });
 
 describe('ExecutionRunnerAdapter: executor timeout on the start path', () => {
