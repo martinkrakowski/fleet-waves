@@ -485,12 +485,70 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
     for (const other of ['/proc', '/proc/self/cwd', '/proc/41/task/41', '/srv/41/cwd']) {
       expect((await probe({ stdout: '', exitCode: 1, stderr: `${denied}find: '${other}': No such process\n` })).value, other).toBeNull();
     }
-    expect((await probe({ stdout: '', exitCode: 1, stderr: `${denied}find: '/proc/41/fd': No such file or directory\n` })).value).toBeNull();
     expect((await probe({ stdout: '', exitCode: 1, stderr: denied + "find: '/proc/9/fd': Permission denied\n" })).value).toBeNull();
     expect((await probe({ stdout: '', exitCode: 1, stderr: 'find: /proc: No such file or directory\n' })).value).toBeNull();
     expect((await probe({ stdout: '', exitCode: 2, stderr: denied })).value).toBeNull();
     expect((await probe({ stdout: '/proc/5/cwd\n', exitCode: 1, stderr: denied })).value).toBe(true);
     expect((await probe(null)).value).toBeNull();
+  });
+
+  describe('the messages of a process scan that met processes ending', () => {
+    const DENIED = 'find: \u2018/proc/77/cwd\u2019: Permission denied\n';
+    const gone = (entry: string) => `find: \u2018/proc/${entry}\u2019: No such file or directory\n`;
+    const inside = async (stderr: string, more: Partial<CommandRunResult> = {}) => {
+      const { executor } = fakeExecutor({
+        '/proc': { stdout: '', exitCode: 1, stderr, ...more },
+        [LIST_MARKER]: { stdout: worktreeListWith() },
+        [PWD_MARKER]: { stdout: `${CLONE}\n` },
+        [MERGE_BASE_MARKER]: { exitCode: 0 },
+        [STATUS_MARKER]: { stdout: '' },
+        [GIT_DIR_MARKER]: { stdout: `${WORKTREE}/.git\n` },
+        [TEST_E_MARKER]: { exitCode: 1 },
+        [REFLOG_MARKER]: { stdout: '2026-01-01T00:00:00+00:00\n' },
+        [INDEX_PATH_MARKER]: { stdout: `${WORKTREE}/.git/index\n` },
+        [FIND_MARKER]: { stdout: '1767225600\n' },
+        [STAT_GNU_MARKER]: { stdout: '1767225600\n' },
+        [DU_MARKER]: { stdout: `8\t${WORKTREE}\n` },
+      });
+      const adapter = new WorkspaceAdapter({ executorForRecordedHost: executorForRecordedHost(executor) });
+      const result = await adapter.inspectWorktreeForRemoval(inspectRequest());
+      if (result.outcome !== 'inspected') throw new Error('not inspected');
+      return result.facts.processInside;
+    };
+
+    it.each([
+      ['one entry that is gone', gone('41/net')],
+      ['several, of several processes', gone('41/net') + gone('42/task') + gone('43') + gone('44/cwd') + gone('45/map_files')],
+      ['mixed with permission lines', DENIED + gone('41/net') + DENIED],
+      ['mixed with entries that answer `No such process`', gone('41/net') + 'find: \u2018/proc/41/attr\u2019: No such process\n'],
+      ['with plain quotes', "find: '/proc/41/net': No such file or directory\n"],
+    ])('finds no process inside: %s', async (_title, stderr) => {
+      expect(await inside(stderr)).toBe(false);
+    });
+
+    it.each([
+      ['a real error beside a gone entry', `${gone('41/net')}find: \u2018/proc/42/cwd\u2019: Input/output error\n`],
+      ['an entry that may not be read', `${gone('41/net')}find: \u2018/proc/42/net\u2019: Permission denied\n`],
+      ['an unknown message', `${gone('41/net')}find: something else\n`],
+      ['no process number', gone('self/net')],
+      ['an entry of /proc itself', gone('net')],
+      ['a deeper entry', gone('41/net/tcp')],
+      ['a parent step in the path', gone('41/..')],
+      ['a path outside /proc', 'find: \u2018/srv/41/net\u2019: No such file or directory\n'],
+      ['no /proc at all', 'find: \u2018/proc\u2019: No such file or directory\n'],
+      ['a line cut in its path', `${gone('41/net')}find: \u2018/proc/42/ne`],
+      ['a line cut in its message', `${gone('41/net')}find: \u2018/proc/42/net\u2019: No such file or dir`],
+      ['a line cut at its start', `/proc/42/net\u2019: No such file or directory\n${gone('41/net')}`],
+      ['two messages in one line', `${gone('41/net').trimEnd()} ${gone('42/net')}`],
+    ])('gives no answer: %s', async (_title, stderr) => {
+      expect(await inside(stderr)).toBeNull();
+    });
+
+    it('gives no answer when the scan failed in another way, and reports a process it did find', async () => {
+      expect(await inside(gone('41/net'), { exitCode: 2 })).toBeNull();
+      expect(await inside(gone('41/net'), { exitCode: null })).toBeNull();
+      expect(await inside(gone('41/net'), { stdout: '/proc/5/cwd\n' })).toBe(true);
+    });
   });
 
   it('inspectWorktreeForRemoval never runs a mutating command', async () => {
