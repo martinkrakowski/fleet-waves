@@ -327,22 +327,25 @@ describe('merge queue repository names', () => {
     expect(step.appended.map((entry) => entry.kind)).toEqual(['result']);
   });
 
-  it('a head live under both names waits on the entry under the name of the run', async () => {
-    const step = mergeStep([mergeStepEntry(EARLIER, {}), mergeStepEntry(CURRENT, {})]);
+  it('a head live under both names is settled by the entry under the name of the run', async () => {
+    // Only the entry under the run's name is held, so the answer shows which one was read.
+    const step = mergeStep([
+      mergeStepEntry(EARLIER, { state: 'queued' }),
+      mergeStepEntry(CURRENT, { state: 'parked', reason: 'veto-hold' }),
+    ]);
 
-    expect(await step.reconcile()).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(await step.reconcile()).toMatchObject({ outcome: 'acted', reasonCode: 'merge-held' });
     expect(step.enqueued).toEqual([]);
-    expect(step.appended).toEqual([]);
   });
 
-  it('a force stop waits on an unreadable entry under the earlier name and passes one of a look-alike', async () => {
+  it('a force stop waits on an unreadable entry under the name of the run and passes one under the earlier name', async () => {
     const unreadable = { state: 7 };
-    const earlier = mergeStep([mergeStepEntry(EARLIER, unreadable)], { stopMode: 'force' });
-    expect(await earlier.reconcile()).toEqual({ outcome: 'waiting', reason: 'merge-train' });
-    expect(earlier.appended).toEqual([]);
+    const own = mergeStep([mergeStepEntry(CURRENT, unreadable)], { stopMode: 'force' });
+    expect(await own.reconcile()).toEqual({ outcome: 'waiting', reason: 'merge-train' });
+    expect(own.appended).toEqual([]);
 
-    const lookAlike = mergeStep([mergeStepEntry({ owner: 'other', repo: 'fleet-v2' }, unreadable)], { stopMode: 'force' });
-    expect(await lookAlike.reconcile()).toMatchObject({ outcome: 'acted', reasonCode: 'merge-overtaken' });
+    const earlier = mergeStep([mergeStepEntry(EARLIER, unreadable)], { stopMode: 'force' });
+    expect(await earlier.reconcile()).toMatchObject({ outcome: 'acted', reasonCode: 'merge-overtaken' });
   });
 
   it('the export renders the entries stored under either name', async () => {

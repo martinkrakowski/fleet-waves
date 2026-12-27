@@ -17,7 +17,7 @@ import type { AttemptRecord, CollectedAttemptArtifacts, WorkOrderRecord } from '
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
-import { buildLaneRunStepKey, laneRunMergeEnqueueKey, laneRunPremergeKey } from '../../../domain/lane-run-keys.js';
+import { buildLaneRunStepKey, laneRunMergeEnqueueKey, laneRunPremergeKey, laneRunStopForceKey } from '../../../domain/lane-run-keys.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import type { MergeQueueEnqueueCommand, MergeQueueListQuery } from '../../ports/out/MergeQueueRepositoryPort.out-port.js';
 import type { MergeEnqueueDecision } from '../../../domain/merge-queue-operations.js';
@@ -1059,6 +1059,30 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
       expect(await advance(harness)).toEqual(PARKED);
       expect(harness.enqueueRequests).toHaveLength(0);
       expect(harness.queue[0]!.state).toBe('merging');
+    });
+
+    async function requestForceStop(harness: Harness): Promise<void> {
+      const key = laneRunStopForceKey(RUN_ID, 'cli');
+      const entry = { ...laneRunIntentEntry(harness.deps.newUlid(), RUN_ID, key.ok ? key.key : '', null, NOW), mode: 'force' as const, expectedRevision: 1 };
+      expect((await harness.runJournal.append(entry)).outcome).toBe('appended');
+    }
+
+    it.each(['queued', 'merging'] as const)('a force stop ends the run and leaves that entry %s', async (state) => {
+      const harness = await interruptedHarness(state);
+      await requestForceStop(harness);
+      expect(await advance(harness)).toMatchObject({ outcome: 'acted', result: 'overtaken', reasonCode: 'merge-overtaken' });
+      expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'stopped' });
+      expect(harness.queue.map((entry) => entry.state)).toEqual([state]);
+      expect(harness.portCalls).not.toContain('queue-drop');
+      expect(harness.enqueueRequests).toHaveLength(0);
+    });
+
+    it('a force stop still waits on a merging entry under the name of the run', async () => {
+      const harness = await interruptedHarness('queued');
+      harness.queue.push(queueEntry({ repository: CURRENT, entryId: MINTED, state: 'merging' }));
+      await requestForceStop(harness);
+      expect(await advance(harness)).toEqual(WAITS);
+      expect(harness.queue.map((entry) => entry.state)).toEqual(['queued', 'merging']);
     });
   });
 

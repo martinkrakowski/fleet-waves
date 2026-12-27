@@ -89,7 +89,7 @@ function viewOfEntry(raw: unknown, repository: { readonly owner: string; readonl
 }
 
 /**
- * True when a raw entry is readably for another repository or pull request. An entry that cannot
+ * True when a raw entry is readably for another repository name or pull request. An entry that cannot
  * be read far enough to tell is not. Never throws.
  */
 function isForeignEntry(raw: unknown, repository: { readonly owner: string; readonly repo: string }, pullRequest: number): boolean {
@@ -108,7 +108,7 @@ function isForeignEntry(raw: unknown, repository: { readonly owner: string; read
     if (typeof owner !== 'string' || typeof name !== 'string' || typeof number !== 'number') {
       return false;
     }
-    return !sameRepositoryRef({ owner, repo: name }, repository) || number !== pullRequest;
+    return owner !== repository.owner || name !== repository.repo || number !== pullRequest;
   } catch {
     return false;
   }
@@ -536,10 +536,12 @@ export async function reconcileMergeEnqueue(
       return WAIT;
     }
   }
-  const tip = tipOfRunEntry(views, mintedId, inputs.headSha, record.runId);
   if (forceStop) {
-    return settleForceStop(ctx, decision, request, tip, inputs.deadlineIso);
+    // An entry under the other name neither holds up the stop nor is dropped by it.
+    const ownTip = tipOfRunEntry(views.filter((view) => view.underRunName), mintedId, inputs.headSha, record.runId);
+    return settleForceStop(ctx, decision, request, ownTip, inputs.deadlineIso);
   }
+  const tip = tipOfRunEntry(views, mintedId, inputs.headSha, record.runId);
   // The CI fact is read at the lane head; it counts as red only while the PR's current head is that head.
   const prHead = gathered.facts.pr?.headSha;
   const redChecks =
