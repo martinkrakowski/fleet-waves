@@ -15,7 +15,6 @@ import type { AttemptRecord, RunnerKind } from '../../domain/execution-records.j
 import { parseSeatTool, runnerHasHostName } from '../../domain/execution-records.js';
 import { historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
 import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
-import { withinBudget } from './budget-preference.js';
 import type { BudgetRestingResolver } from './budget-preference.js';
 import { SeatPlan } from '../../domain/value-objects/SeatPlan.vo.js';
 import {
@@ -169,17 +168,38 @@ export async function checkFixPriorSettled(
   return { prior, refusal: null };
 }
 
-/** The seats over their daily budget; an absent or failing resolver rests no seat. */
+/** The seats over their daily budget; an absent, failing or malformed answer rests no seat. */
 async function restingSeatIdsOf(resolver: BudgetRestingResolver | undefined): Promise<readonly string[]> {
   if (resolver === undefined) {
     return [];
   }
   try {
     const resting = await resolver();
-    return Array.isArray(resting) ? resting : [];
+    return Array.isArray(resting) && resting.every((id) => typeof id === 'string') ? resting : [];
   } catch {
     return [];
   }
+}
+
+type PerLaneSelection = (ineligibleSeatIds: readonly string[]) => ReturnType<typeof selectSeat>;
+
+/** The per-lane seat that is under budget, or null when the selection yields none. */
+function underBudgetSeat(
+  perLane: PerLaneSelection,
+  barred: readonly string[],
+  resting: readonly string[],
+): Extract<ReturnType<typeof selectSeat>, { readonly ok: true }> | null {
+  const selection = perLane([...barred, ...resting]);
+  return selection.ok ? selection : null;
+}
+
+/** The per-lane seat, under budget when the selection yields one; otherwise the hard bars alone decide. */
+function preferUnderBudget(
+  perLane: PerLaneSelection,
+  barred: readonly string[],
+  resting: readonly string[],
+): ReturnType<typeof selectSeat> {
+  return underBudgetSeat(perLane, barred, resting) ?? perLane(barred);
 }
 
 const MALFORMED_FIX_NUMBER_REASON = 'Malformed fixNumber on existing attempt';
@@ -279,7 +299,7 @@ interface FixTicket {
   /** The seats over their daily request budget when the ticket was prepared. */
   readonly budgetResting: readonly string[];
   /** The per-lane selection, run again when the committed seat may not be used. */
-  readonly perLane: (ineligibleSeatIds: readonly string[]) => ReturnType<typeof selectSeat>;
+  readonly perLane: PerLaneSelection;
 }
 
 type FixTicketSeat =
@@ -420,7 +440,7 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       }
       const lane = [...(await this.deps.attemptRepo.listAttemptsByWorkOrder(request.workOrderId))].sort(byCreatedAt);
       const plan = created.value;
-      const perLane: FixTicket['perLane'] = (ineligibleSeatIds) =>
+      const perLane: PerLaneSelection = (ineligibleSeatIds) =>
         selectSeat({
           plan,
           role: 'fix',
@@ -432,8 +452,7 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       const barred =
         this.deps.freeSeatBar !== undefined ? await this.deps.freeSeatBar(request.workOrderId, 'fix') : [];
       const resting = await restingSeatIdsOf(this.deps.budgetResting);
-      const withBudget = perLane(withinBudget(barred, resting, plan.getSeats('fix')));
-      const selection = withBudget.ok || resting.length === 0 ? withBudget : perLane(barred);
+      const selection = preferUnderBudget(perLane, barred, resting);
       if (!selection.ok) {
         return { outcome: 'refused', reason: 'No fix seat available: ' + selection.reason };
       }
@@ -616,8 +635,8 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
 
   /**
    * The seat to record for a chosen one. The commit does not know the seats turned off or resting, so the bar is read
-   * again here: a chosen seat that is barred, unhealthy or over budget while another fix seat is under budget gives
-   * way to the per-lane seat, with no ticket recorded.
+   * again here: a chosen seat that is barred or unhealthy gives way to the per-lane seat, with no ticket recorded. One
+   * that is only over budget gives way when the per-lane selection yields a seat under budget, and is kept otherwise.
    */
   private async settleFixSeat(ticket: FixTicket, workOrderId: string, selected: SelectedSeat): Promise<FixTicketSeat> {
     const planned = ticket.plan.getSeats('fix')[selected.seatIndex];
@@ -631,33 +650,26 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       return { ok: false, reason: 'the seat bar cannot be read' };
     }
     const hardBarred = barred.includes(planned.id) || ticket.unhealthySeatIds.includes(planned.id);
-    const budgetBarred = withinBudget(barred, ticket.budgetResting, ticket.plan.getSeats('fix'));
-    if (!hardBarred && !budgetBarred.includes(planned.id)) {
-      return {
-        ok: true,
-        seatSelection: {
-          ...seatSelectionRecord('fix', selected.seatIndex, planned),
-          ticket: selected.ticket,
-          availableCount: selected.availableCount,
-        },
-      };
+    if (hardBarred) {
+      const fallback = preferUnderBudget(ticket.perLane, barred, ticket.budgetResting);
+      return fallback.ok
+        ? { ok: true, seatSelection: seatSelectionRecord('fix', fallback.seatIndex, fallback.seat) }
+        : { ok: false, reason: fallback.reason };
     }
-    const fallback = this.fallbackFixSeat(ticket, barred, budgetBarred);
-    return fallback.ok
-      ? { ok: true, seatSelection: seatSelectionRecord('fix', fallback.seatIndex, fallback.seat) }
-      : { ok: false, reason: fallback.reason };
-  }
-
-  private fallbackFixSeat(
-    ticket: FixTicket,
-    barred: readonly string[],
-    budgetBarred: readonly string[],
-  ): ReturnType<FixTicket['perLane']> {
-    const withBudget = ticket.perLane(budgetBarred);
-    if (withBudget.ok || ticket.budgetResting.length === 0) {
-      return withBudget;
+    const underBudget = ticket.budgetResting.includes(planned.id)
+      ? underBudgetSeat(ticket.perLane, barred, ticket.budgetResting)
+      : null;
+    if (underBudget !== null) {
+      return { ok: true, seatSelection: seatSelectionRecord('fix', underBudget.seatIndex, underBudget.seat) };
     }
-    return ticket.perLane(barred);
+    return {
+      ok: true,
+      seatSelection: {
+        ...seatSelectionRecord('fix', selected.seatIndex, planned),
+        ticket: selected.ticket,
+        availableCount: selected.availableCount,
+      },
+    };
   }
 
   /**
