@@ -181,6 +181,23 @@ async function setup() {
   };
 }
 
+/** The real adapter, keeping every command that writes a commit or moves a ref. */
+function recordingAdapter() {
+  const commands: (readonly string[])[] = [];
+  const adapter = new WorkspaceAdapter({
+    executor: { run: (argv, options) => { commands.push(argv); return executor.run(argv, options); } },
+  });
+  return {
+    adapter,
+    writes: () => commands.filter((argv) => argv.includes('commit-tree') || argv.includes('update-ref')),
+  };
+}
+
+/** The checked-out branch and every ref with its commit. */
+function refsOf(dir: string): string {
+  return git(dir, 'symbolic-ref', 'HEAD') + '\n' + git(dir, 'for-each-ref', '--format=%(refname) %(objectname)');
+}
+
 type Lane = Awaited<ReturnType<typeof setup>>;
 const COLLECTED = { outcome: 'acted', step: 'collect', result: 'completed', reasonCode: 'collected' };
 const REFUSED = { outcome: 'acted', step: 'collect', result: 'refused', reasonCode: 'collect-refused' };
@@ -216,6 +233,33 @@ describe('collecting a round of a run that has published', () => {
     expect([lane.headOf(), await lane.collectedHead()]).toEqual([added, added]);
     expect(await lane.collectDetail()).toBeNull();
     expect(lane.reads).toEqual([]);
+  }, 30_000);
+
+  it('keeps the rebuilt commit when the collection is repeated after a crash', async () => {
+    const lane = await setup();
+    commit(lane.worktree, 'third\n', '--amend');
+    const collector = lane.deps.collectAttemptArtifacts;
+    lane.deps.collectAttemptArtifacts = { collectAttemptArtifacts: async () => { throw new Error('crash'); } } as never;
+    await expect(lane.advance()).rejects.toThrow('crash');
+    const rebuilt = lane.headOf();
+    expect(git(lane.worktree, 'rev-parse', `${rebuilt}^`)).toBe(lane.second);
+
+    const recorded = recordingAdapter();
+    const answers: unknown[] = [];
+    lane.deps.publishedHead = {
+      keepPublishedHead: async (request) => {
+        const answer = await recorded.adapter.keepPublishedHead(request);
+        answers.push(answer);
+        return answer;
+      },
+    };
+    lane.deps.collectAttemptArtifacts = collector;
+    const refs = refsOf(lane.worktree);
+    expect(await lane.advance()).toMatchObject({ outcome: 'acted', step: 'collect', reasonCode: 'collected' });
+    expect(answers).toEqual([{ outcome: 'contained' }]);
+    expect(recorded.writes()).toEqual([]);
+    expect(refsOf(lane.worktree)).toBe(refs);
+    expect(await lane.collectedHead()).toBe(rebuilt);
   }, 30_000);
 
   it('collects an amended commit that was never published', async () => {
@@ -314,6 +358,45 @@ describe('WorkspaceAdapter keepPublishedHead', () => {
     }
     expect(commands).toEqual([]);
   });
+
+  /** Merge a new commit of main into the checked-out lane branch. */
+  function mergeMain(lane: Lane): string {
+    git(lane.worktree, 'checkout', '--quiet', 'main');
+    writeFileSync(join(lane.worktree, 'main.txt'), 'main\n');
+    git(lane.worktree, 'add', '-A');
+    git(lane.worktree, 'commit', '--quiet', '-m', 'main moves');
+    git(lane.worktree, 'checkout', '--quiet', BRANCH);
+    git(lane.worktree, 'merge', '--quiet', '--no-ff', '--no-edit', 'main');
+    return git(lane.worktree, 'rev-parse', 'HEAD');
+  }
+
+  const merges: readonly (readonly [string, (lane: Lane) => string])[] = [
+    ['the published head is a merge and the round is one commit on its lane parent', (lane) => {
+      const published = mergeMain(lane);
+      git(lane.worktree, 'reset', '--quiet', '--hard', lane.second);
+      commit(lane.worktree, 'third\n');
+      return published;
+    }],
+    ['the round is a merge on the parent of the published commit', (lane) => {
+      const published = commit(lane.worktree, 'third\n');
+      git(lane.worktree, 'reset', '--quiet', '--hard', lane.second);
+      mergeMain(lane);
+      return published;
+    }],
+  ];
+  it.each(merges)('writes nothing when %s', async (_name, build) => {
+    const lane = await setup();
+    const publishedHead = build(lane);
+    // Both heads have the same first parent; only the number of parents tells them apart.
+    expect(git(lane.worktree, 'rev-parse', `${publishedHead}^1`, 'HEAD^1')).toBe(`${lane.second}\n${lane.second}`);
+    const refs = refsOf(lane.worktree);
+    const { adapter, writes } = recordingAdapter();
+    expect(await adapter.keepPublishedHead({
+      worktreePath: lane.worktree, publishedHead, attemptId: 'attempt-3', rebuildOnBranch: BRANCH,
+    })).toEqual({ outcome: 'replaced' });
+    expect(writes()).toEqual([]);
+    expect(refsOf(lane.worktree)).toBe(refs);
+  }, 30_000);
 
   it('writes nothing in a clone with a setting that is not trusted', async () => {
     const lane = await setup();
