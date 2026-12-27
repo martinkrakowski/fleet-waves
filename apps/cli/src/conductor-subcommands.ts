@@ -11,6 +11,7 @@ import { closeWorkOrderCommand } from './conductor-close-work-order.js';
 import { drainCheckCommand } from './conductor-drain-check.js';
 import { haltLiftIfCommand } from './conductor-halt-lift.js';
 import { parkLabelCommand } from './conductor-park-label.js';
+import { parkedHoldsCommand } from './conductor-parked-holds.js';
 import { passHealthCommand } from './conductor-pass-health.js';
 import { readyUnitsCommand } from './conductor-ready-units.js';
 import { refreshSeatPlanCommand } from './conductor-refresh-seat-plan.js';
@@ -162,16 +163,30 @@ was recorded, 1 when refused or not recorded and 2 on a usage error.`,
   },
   {
     name: 'status',
-    usage: ['fleet-v2 conductor status --summary'],
+    usage: ['fleet-v2 conductor status --summary', 'fleet-v2 conductor status --parked-holds'],
     help: `conductor status --summary is read-only: it counts what the unfinished runs are doing now,
 in total and per host: coding (a model session is started), checking (collect, gate, review,
 acceptance, CI), waiting (queued for a slot or for the merge) and parked, with the slots
 held and the configured lane limits. An unfinished run is not a busy lane: only coding
 counts as one. The field line holds the same numbers as one sentence. It takes no other argument,
 prints one JSON document and exits 0, or 2 on a usage error. conductor status --live lists the
-unfinished runs themselves.`,
-    claims: (argv) => argv.includes('--summary'),
-    run: (argv, io, runtime, options) => statusSummaryCommand(argv, io, runtime, options),
+unfinished runs themselves.
+
+conductor status --parked-holds is read-only: it lists the parked runs that others wait for, with
+the waiting work orders, the files and the minutes. landed is yes only when a merged pull request
+carried exactly the run's last commit, that commit is on the base branch and is still the tip of the
+run's branch, locally and on the remote, and the run's worktree has no edits; it is no when the
+commit is not on the base branch or the worktree has edits, and unknown when that
+cannot be told. Only a yes names the command that closes the run: a stop frees its files and ends its
+order as stopped; an order that waits for the merge needs close-work-order instead, which takes only
+the run's own pull request or branch. Both are refused while a driver lease is live. The first 20 runs
+are checked, the others are unknown. At most 200 journals are read and 50 rows with 20 waiting
+orders each are shown; more and unread say how many are left out. It exits 0, 1 when a store cannot be read and 2 on a usage error.`,
+    claims: (argv) => argv.includes('--summary') || argv.includes('--parked-holds'),
+    run: (argv, io, runtime, options) =>
+      argv.includes('--summary')
+        ? statusSummaryCommand(argv, io, runtime, options)
+        : parkedHoldsCommand(argv, io, runtime, options),
   },
   {
     name: 'waiting-starts',
