@@ -23,6 +23,9 @@
 #      an inline `// eslint-disable-next-line no-console` to get debug output past the gate. It was caught only
 #      because a failing test printed that output. With --base, a suppression the base file already had is
 #      baseline-excused, so only a NEW one is a finding; the ten existing suppressions in the tree stay quiet.
+#      Beside the worktree copy, the staged version and the version in each commit from the base to
+#      HEAD are scanned where they differ from it; such a finding names "(staged)" or "(commit <id>)".
+#      A lint suppression counts there only when it is staged or still in HEAD.
 #      A file containing a NUL byte is still scanned, a file over 5 MiB is reported as
 #      unscanned-large-file, and symlinks are resolved up to 40 hops without ever reading their
 #      targets (reporting symlink-escape or symlink-unresolved; a link that stays inside the
@@ -193,6 +196,17 @@ fi
 T=$(mktemp -d "${TMPDIR:-/tmp}/lane-diff-check.XXXXXX") || exit 2
 trap 'rm -rf "$T"' EXIT
 
+# Print $1 as one line, each control character in it as a backslash and three octal digits.
+shown() {
+  case "$1" in *[[:cntrl:]]*) ;; *) printf '%s\n' "$1"; return ;; esac
+  printf '%s' "$1" | od -An -v -to1 | awk '
+    { for (i = 1; i <= NF; i++) {
+        c = substr($i, 1, 1) * 64 + substr($i, 2, 1) * 8 + substr($i, 3, 1)
+        if (c < 32 || c == 127) printf "\\%s", $i; else printf "%c", c
+    } }
+    END { print "" }'
+}
+
 # The files under review: committed since base, changed in the working tree or index, untracked (not
 # ignored), and every ignored, untracked file outside the skip list below. Renames are split into
 # delete + add so a protected source path is seen; names are taken NUL-delimited and unquoted so
@@ -280,7 +294,7 @@ if [ -d "$hooks_dir" ]; then
   for h in "$hooks_dir"/* "$hooks_dir"/.[!.]*; do
     [ -e "$h" ] || [ -L "$h" ] || continue
     case "$h" in *.sample) continue ;; esac
-    printf '%s\n' "${h##*/}" >> "$T/hooks"
+    shown "${h##*/}" >> "$T/hooks"
   done
 fi
 
@@ -401,7 +415,7 @@ tr '\0' '\n' < "$T/ignored0" | grep -av '^$' > "$T/ignored"
   grep -avE "$IGNORED_SKIP" "$T/ignored"
 } | sort -u > "$T/files"
 
-say() { [ "$quiet" = 1 ] || echo "$@"; }
+say() { [ "$quiet" = 1 ] || shown "$*"; }
 findings=0
 warnings=0
 
@@ -492,6 +506,7 @@ token-assignment|[Tt]oken[[:space:]]*[:=][[:space:]]*["'][A-Za-z0-9_./+=-]{16,}[
 basic-auth-url|https?://[^/:@[:space:]]+:[^/@[:space:]]{6,}@
 lint-suppression|eslint-disable|eslint[[:space:]]+[@a-zA-Z0-9_./-]+[[:space:]]*:[[:space:]]*(off|0|"off"|'off'|\["off"\]|\['off'\])|@ts-(ignore|expect-error|nocheck)
 PAT
+sed 's/^[^|]*|//' "$T/patterns" > "$T/regexes"
 
 # Resolve symbolic link $1 up to 40 hops against the physical worktree root $2.
 # Returns 0 = symlink-escape (leaves worktree), 1 = inside worktree, 2 = symlink-unresolved.
@@ -540,11 +555,21 @@ symlink_leaves_worktree() {
 top_phys=$(CDPATH= cd -P "$top" 2>/dev/null && pwd -P) || exit 2
 # The file list is read from descriptor 3 and the pattern list from descriptor 4, so no command in
 # the loop can take names or patterns from them. The names visited are counted against the list.
-listed=$(wc -l < "$T/files" | tr -d ' ')
+no_versions() { echo "lane-diff-check: could not read the staged or committed versions" >&2; exit 2; }
+: > "$T/known"
+: > "$T/scanned"
+scan_list() { # $1: worktree (paths) or versions ("<blob id> <where> <path>"); $2: the list
+listed=$(wc -l < "$2" | tr -d ' ')
 visited=0
+version=''; where=''
 while IFS= read -r f <&3; do
   visited=$((visited + 1))
-  if [ -L "$f" ]; then
+  if [ "$1" = versions ]; then
+    version=${f%% *}; f=${f#* }; where=${f%% *}; f=${f#* }
+    case "$where" in commit:*) label="$f (commit ${where#commit:})" ;; *) label="$f ($where)" ;; esac
+    g cat-file blob "$version" > "$T/blob" || no_versions
+    scan_target="$T/blob"
+  elif [ -L "$f" ]; then
     symlink_leaves_worktree "$f" "$top"
     rc=$?
     if [ "$rc" = 0 ]; then
@@ -564,10 +589,13 @@ while IFS= read -r f <&3; do
   # Not in the worktree: a real deletion is fine, but a path that exists in HEAD was committed and
   # then removed or hidden from the worktree, so its committed content is what gets pushed: scan
   # that blob (Fable review of L1). Never read through a missing parent.
-  if [ ! -e "$f" ]; then
+  if [ -n "$version" ]; then
+    :
+  elif [ ! -e "$f" ]; then
     if g cat-file -e "HEAD:$f" 2>/dev/null; then
       g cat-file blob "HEAD:$f" > "$T/blob" 2>/dev/null || { say "unreadable: $f"; findings=$((findings + 1)); continue; }
       scan_target="$T/blob"; label="$f (committed)"
+      printf '%s %s\n' "$(g rev-parse -q --verify "HEAD:$f")" "$f" >> "$T/known"
     else
       continue
     fi
@@ -581,10 +609,11 @@ while IFS= read -r f <&3; do
     [ -r "$f" ] || { say "unreadable: $f"; findings=$((findings + 1)); continue; }
     # With ./ in front, no tool can read the name as an option, standard input or an assignment.
     scan_target="./$f"; label="$f"
+    printf '%s\n' "$f" >> "$T/scanned"
   fi
   sz=$(wc -c < "$scan_target" 2>/dev/null | tr -d '[:space:]')
   if [ -z "$sz" ] || [ "$sz" -gt 5242880 ]; then
-    say "unscanned-large-file: $f"
+    say "unscanned-large-file: $label"
     findings=$((findings + 1))
     continue
   fi
@@ -603,6 +632,10 @@ while IFS= read -r f <&3; do
         # NAME a new file into the exemption and hide a suppression in it.
         scripts/lane-diff-check.sh | scripts/lane-diff-check.protected | \
         tests/lane-diff-check.test.sh | tests/lane-diff-check-lint-suppression.test.sh) continue ;;
+        esac
+        # In a commit it counts only while HEAD still holds that version.
+        case "$where" in
+          commit:*) [ "$(g rev-parse -q --verify "HEAD:$f" 2>/dev/null)" = "$version" ] || continue ;;
         esac
         ;;
     esac
@@ -652,11 +685,68 @@ while IFS= read -r f <&3; do
     esac
     findings=$((findings + 1))
   done 4< "$T/patterns"
-done 3< "$T/files"
+done 3< "$2"
 if [ "$visited" != "$listed" ]; then
   say "unscanned-files: $visited of $listed"
   findings=$((findings + 1))
 fi
+}
+scan_list worktree "$T/files"
+
+# The other versions: staged, and in each commit from the base to HEAD. Git prints the changed
+# entries with their blob ids; a version scanned above, by path and id, is left out. Any git
+# failure refuses.
+# Raw diff records in $1 as lines "<blob id> <where> <path>"; $2 is the place until a commit id
+# comes. A merge prints one colon, mode and id per parent, and the result last. Deletions and
+# submodules hold no blob.
+raw_versions() {
+  tr '\0' '\n' < "$1" | awk -v place="$2" '
+    named { if (id !~ /^0+$/ && mode != "160000") print id, place, $0; named = 0; next }
+    /^:/ {
+      split($0, part, " ")
+      parents = 0; while (substr($0, parents + 1, 1) == ":") parents++
+      mode = part[parents + 1]; id = part[2 * parents + 2]; named = 1; next
+    }
+    { place = "commit:" substr($0, 1, 12) }'
+}
+: > "$T/raw-commits"
+if git rev-parse --verify -q HEAD >/dev/null; then
+  against=HEAD
+  if [ -n "$base" ]; then
+    g rev-list "$base..HEAD" -- > "$T/commits" || no_versions
+    g diff-tree --stdin --root -c -r --raw --no-renames --no-abbrev -z < "$T/commits" > "$T/raw-commits" || no_versions
+  fi
+else
+  against=$(g hash-object -t tree /dev/null) || no_versions
+fi
+g diff-index --cached --raw --no-renames --no-abbrev -z "$against" > "$T/raw-staged" || no_versions
+if [ "$(cat "$T/raw-staged" "$T/raw-commits" | tr -cd '\n' | wc -c | tr -d ' ')" != 0 ]; then
+  echo "lane-diff-check: a changed file name contains a newline; refusing" >&2
+  exit 2
+fi
+# Git drops a carriage return at the end of a name it reads, so such a file is scanned twice instead.
+grep -av "$CR\$" "$T/scanned" > "$T/hashable"
+sed 's|^|./|' "$T/hashable" | g hash-object --no-filters --stdin-paths > "$T/hashes" || no_versions
+paste -d ' ' "$T/hashes" "$T/hashable" >> "$T/known"
+{ raw_versions "$T/raw-staged" staged; raw_versions "$T/raw-commits" ''; } | awk '
+  FILENAME == ARGV[1] { seen[$0] = 1; next }
+  { key = $1 " " substr($0, length($1) + length($2) + 3) }
+  !(key in seen) { seen[key] = 1; print }
+' "$T/known" - > "$T/versions" || no_versions
+cut -d ' ' -f 1 "$T/versions" > "$T/version-ids"
+g cat-file --batch-check='%(objecttype) %(objectsize)' < "$T/version-ids" > "$T/version-sizes" || no_versions
+[ "$(grep -c '^blob [0-9]*$' "$T/version-sizes")" = "$(wc -l < "$T/versions" | tr -d ' ')" ] || no_versions
+paste -d ' ' "$T/version-sizes" "$T/versions" | cut -d ' ' -f 2- > "$T/sized"
+# All versions of a normal size are read and searched at once; one by one only after a match.
+awk '$1 <= 5242880 { print $2 }' "$T/sized" | sort -u > "$T/version-ids"
+g cat-file --batch < "$T/version-ids" > "$T/version-text" || no_versions
+grep -aqE -f "$T/regexes" "$T/version-text"
+case "$?" in
+  0) cut -d ' ' -f 2- "$T/sized" > "$T/versions" ;;
+  1) awk '$1 > 5242880' "$T/sized" | cut -d ' ' -f 2- > "$T/versions" ;;
+  *) no_versions ;;
+esac
+scan_list versions "$T/versions"
 
 # outside-owned-paths (OWN2): the shell twin of the TypeScript owned-scope rule. Each list is read once;
 # every comparison is a literal string comparison in awk or a quoted case pattern, so * ? [ ] in an

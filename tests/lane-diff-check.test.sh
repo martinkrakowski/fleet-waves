@@ -490,7 +490,7 @@ check 'a new copy of the same fixture line beyond the base count fails (KF-27)' 
 git checkout -q -- packages/x/src/fixture.ts
 sed 's/hunter2hunter2/hunter3hunter3/' packages/x/src/fixture.ts > "$T/fx" && cat "$T/fx" > packages/x/src/fixture.ts
 run "$R" --base "$(git rev-parse kf27base)"
-check 'a modified fixture line fails (KF-27)' '[ "$(rc)" = 1 ] && grep -q "^secret-pattern: packages/x/src/fixture.ts:2 (password-assignment)$" "$T/o" && ! grep -q "^baseline-excused:" "$T/o"'
+check 'a modified fixture line fails (KF-27)' '[ "$(rc)" = 1 ] && grep -q "^secret-pattern: packages/x/src/fixture.ts:2 (password-assignment)$" "$T/o" && ! grep -q "^baseline-excused: packages/x/src/fixture.ts:" "$T/o"'
 check 'the modified value is never printed (KF-27)' '! grep -q "hunter3" "$T/o"'
 git checkout -q -- packages/x/src/fixture.ts
 { echo "$fx"; } > packages/x/src/fixture2.ts
@@ -799,6 +799,69 @@ run "$N" --base "$nbase"
 SCRIPT=$whole
 check 'a list that was not read to its end is a finding' '[ "$(rc)" = 1 ] && grep -Fxq "unscanned-files: 1 of 2" "$T/o"'
 rm -f y.ts z.ts
+
+echo '# control characters in names are printed as octal'
+esc=$(printf 'a\033[2K.ts'); slash='b\c\n.ts'
+printf '%s\n' "$nt" > "$esc"; printf '%s\n' "$nt" > "$slash"
+run "$N" --base "$nbase"
+check 'an escape character in a name is shown as octal' '[ "$(rc)" = 1 ] && grep -Fxq "secret-pattern: a\033[2K.ts:1 (github-token)" "$T/o"'
+check 'a backslash in a name is printed as it is' 'grep -Fxq "secret-pattern: b\c\n.ts:1 (github-token)" "$T/o" && grep -q " 2 finding(s)" "$T/o"'
+rm -f "$esc" "$slash"
+hook=$(printf 'post-commit\nx'); mkdir -p .git/hooks; echo x > ".git/hooks/$hook"
+run "$N" --base "$nbase"
+check 'a hook name with a line break is one line' 'grep -Fxq "git-hook: post-commit\012x" "$T/o" && grep -q " 1 finding(s)" "$T/o"'
+rm -f ".git/hooks/$hook"
+
+echo '# the staged version and the version in each commit'
+V=$T/versions; mkdir -p "$V" && cd "$V" || exit 1
+git init -q . && git config user.email t@example.invalid && git config user.name t && git config commit.gpgsign false
+old='const password = "'; old="${old}hunter2hunter2\";"
+echo "$old" > had.ts; echo 'line one' > a.ts; echo 'line one' > 'two  words .ts'
+git add . && git commit -q -m init
+vbase=$(git rev-parse HEAD)
+said() { grep -Fxq -- "$1" "$T/o"; }
+clean() { [ "$(rc)" = 0 ] && grep -q ' 0 finding(s)' "$T/o"; }
+echo "$nt" > a.ts; git add a.ts; echo 'line two' > a.ts
+run "$V" --base "$vbase"
+check 'a staged version that differs from the worktree copy is scanned' '[ "$(rc)" = 1 ] && said "secret-pattern: a.ts (staged):1 (github-token)" && grep -q " 1 finding(s)" "$T/o" && ! grep -q abcdefghij "$T/o" "$T/e"'
+rm -f a.ts
+run "$V" --base "$vbase"; check 'a staged version is scanned when the file is gone' 'said "secret-pattern: a.ts (staged):1 (github-token)"'
+echo "$nt" > a.ts
+run "$V" --base "$vbase"; check 'a staged version equal to the worktree copy is reported once' 'said "secret-pattern: a.ts:1 (github-token)" && grep -q " 1 finding(s)" "$T/o"'
+git reset -q --hard; echo "$nt" > new.ts; echo "$nt" >> 'two  words .ts'; git add . && git commit -q -m one
+one=$(git rev-parse HEAD | cut -c 1-12)
+git rm -q new.ts; echo 'line one' > 'two  words .ts'; git add . && git commit -q -m two
+run "$V" --base "$vbase"
+check 'a version in an earlier commit is scanned' '[ "$(rc)" = 1 ] && said "secret-pattern: new.ts (commit $one):1 (github-token)" && said "secret-pattern: two  words .ts (commit $one):2 (github-token)" && grep -q " 2 finding(s)" "$T/o"'
+run "$V" --base "$(git rev-parse HEAD)"; check 'a commit before the base is not scanned' clean
+git reset -q --hard "$vbase"
+echo 'line two' >> had.ts; git add . && git commit -q -m three; three=$(git rev-parse HEAD | cut -c 1-12)
+echo 'line three' >> had.ts; git add had.ts; echo 'line four' >> had.ts
+run "$V" --base "$vbase"
+check 'a line that the base had is excused in every version' 'clean && said "baseline-excused: had.ts (staged):1 (password-assignment)" && said "baseline-excused: had.ts (commit $three):1 (password-assignment)"'
+git reset -q --hard "$vbase"
+rule='// eslint-'; rule="${rule}disable"
+echo "$rule" > a.ts; git add . && git commit -q -m four; four=$(git rev-parse HEAD | cut -c 1-12); echo 'line one' > a.ts
+run "$V" --base "$vbase"; check 'a lint suppression in HEAD is reported' 'grep -Fq "lint-suppression: a.ts (commit $four):1 (" "$T/o"'
+git add . && git commit -q -m five
+run "$V" --base "$vbase"; check 'a lint suppression that HEAD no longer holds is not' clean
+echo "$rule" > 'x (commit y).ts'
+run "$V" --base "$vbase"; check 'a name that looks like a place is scanned as a name' 'grep -Fq "lint-suppression: x (commit y).ts:1 (" "$T/o"'
+rm -f 'x (commit y).ts'; git reset -q --hard "$vbase"
+main=$(git symbolic-ref --short HEAD)
+git checkout -q -b side; echo 'line side' > a.ts; git commit -q -am side
+git checkout -q "$main"; echo 'line main' > a.ts; git commit -q -am main
+git merge -q side > /dev/null 2>&1; echo "$nt" > a.ts; git add . && git commit -q -m merge; merge=$(git rev-parse HEAD | cut -c 1-12)
+echo 'line both' > a.ts; git commit -q -am after
+run "$V" --base "$vbase"
+check 'a version made by a merge commit is scanned' 'said "secret-pattern: a.ts (commit $merge):1 (github-token)" && grep -q " 1 finding(s)" "$T/o"'
+dd if=/dev/zero of=big.bin bs=1024 count=5121 2>/dev/null; git add big.bin; rm -f big.bin
+run "$V" --base "$vbase"; check 'a staged version over 5 MiB is reported' 'said "unscanned-large-file: big.bin (staged)"'
+git reset -q --hard "$vbase"
+echo 'line lost' > a.ts; git add a.ts; lost=$(git rev-parse :a.ts); echo 'line one' > a.ts
+rm -f ".git/objects/$(printf '%s' "$lost" | cut -c 1-2)/$(printf '%s' "$lost" | cut -c 3-)"
+run "$V" --base "$vbase"
+check 'a version that git cannot read refuses (2)' '[ "$(rc)" = 2 ] && grep -q "could not read the staged or committed versions" "$T/e"'
 cd "$R" || exit 1
 
 echo
