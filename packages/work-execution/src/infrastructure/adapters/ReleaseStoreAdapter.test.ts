@@ -352,6 +352,7 @@ describe('ReleaseStoreAdapter', () => {
       opId,
       sha: B,
       repointed: false,
+      openedAtIso: at(1),
     });
 
     // A missing intent is `not-found`, never a write.
@@ -366,6 +367,7 @@ describe('ReleaseStoreAdapter', () => {
       opId,
       sha: B,
       repointed: false,
+      openedAtIso: at(1),
     });
 
     expect(await adapter.markRepointed({ root, action: 'rollback', sha: B, opId })).toEqual({ outcome: 'ok' });
@@ -374,6 +376,7 @@ describe('ReleaseStoreAdapter', () => {
       opId,
       sha: B,
       repointed: true,
+      openedAtIso: at(1),
     });
 
     // A genuine resume (same opId, EEXIST branch) never loses the flag or
@@ -385,6 +388,8 @@ describe('ReleaseStoreAdapter', () => {
       opId,
       sha: B,
       repointed: true,
+      // A resumed intent keeps its first time, not the resume's clock.
+      openedAtIso: at(1),
     });
 
     expect(await adapter.completeOperation({ root, action: 'rollback', sha: B, opId })).toEqual({ outcome: 'ok' });
