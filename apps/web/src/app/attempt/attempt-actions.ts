@@ -25,10 +25,10 @@ export type AttemptActionTone = "ok" | "neutral" | "warn";
 
 /** How long this page waits for the answer of each write; its texts name these seconds. */
 export const WRITE_LIMIT_MS: Readonly<Record<AttemptWriteOp | "acceptance", number>> = Object.freeze({
-  reconcile: 10_000,
-  stop: 10_000,
-  collect: 10_000,
-  acceptance: 5_000,
+  reconcile: 150_000,
+  stop: 150_000,
+  collect: 150_000,
+  acceptance: 150_000,
 });
 
 export type AttemptActionOutcome =
