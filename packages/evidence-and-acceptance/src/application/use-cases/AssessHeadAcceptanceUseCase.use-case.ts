@@ -16,8 +16,10 @@
 
 import {
   acceptanceBlocker,
-  type AcceptanceBlocker,
+  codedBlocker,
+  namingBlockerCode,
   type AcceptanceBlockerKind,
+  type CodedAcceptanceBlocker,
 } from '../../domain/acceptance-blockers.js';
 import type { EvidenceAssessmentRecord, ReviewReceiptRecord } from '../../domain/evidence-records.js';
 import type { ReviewDiffFacts, ReviewTally } from '../../domain/review-selection.js';
@@ -154,8 +156,8 @@ function ciBlockerKind(ciState: EvidenceResultValue): AcceptanceBlockerKind {
 function collectCheckBlockers(
   assessment: EvidenceAssessmentRecord,
   deferred: readonly string[] = [],
-): readonly AcceptanceBlocker[] {
-  const blockers: AcceptanceBlocker[] = [];
+): readonly CodedAcceptanceBlocker[] {
+  const blockers: CodedAcceptanceBlocker[] = [];
   for (const check of assessment.requiredChecks) {
     const receipt = assessment.verificationReceipts.find(
       (candidate) =>
@@ -166,11 +168,11 @@ function collectCheckBlockers(
       if (deferred.includes(check)) {
         continue;
       }
-      blockers.push(acceptanceBlocker('other', `required check '${check}' has no completed verification receipt`));
+      blockers.push(codedBlocker('check-missing', 'other', `required check '${check}' has no completed verification receipt`));
       continue;
     }
     if (!PASSING_RESULTS.includes(receipt.result)) {
-      blockers.push(acceptanceBlocker('other', `required check '${check}' completed as '${receipt.result}'`));
+      blockers.push(codedBlocker('check-failed', 'other', `required check '${check}' completed as '${receipt.result}'`));
     }
   }
   return blockers;
@@ -269,13 +271,13 @@ function selectReviewEvidence(assessment: EvidenceAssessmentRecord): {
 function collectReviewBlockers(
   assessment: EvidenceAssessmentRecord,
   diffFacts?: ReviewDiffFacts | typeof REVIEW_DIFF_FACTS_UNREADABLE,
-): readonly AcceptanceBlocker[] {
+): readonly CodedAcceptanceBlocker[] {
   const selection = selectReviewEvidence(assessment);
   if (selection.reviews.length === 0) {
-    return [acceptanceBlocker('review-missing', 'no independent review was recorded for this candidate head')];
+    return [codedBlocker('review-missing', 'review-missing', 'no independent review was recorded for this candidate head')];
   }
-  const blockers: AcceptanceBlocker[] = selection.blockers.map((text) =>
-    acceptanceBlocker('review-missing', text),
+  const blockers: CodedAcceptanceBlocker[] = selection.blockers.map((text) =>
+    codedBlocker('review-not-independent', 'review-missing', text),
   );
   // KF-33b3: compute the unresolved and the out-of-scope-resolved finding-id
   // sets once per assessment (the aggregate derives the unresolved set).
@@ -292,7 +294,8 @@ function collectReviewBlockers(
     const decision = decideReviewReceiptOutcome(receipt, outOfScopeResolvedFindingIds, unresolvedFindingIds, diffFacts);
     if (decision.outcome === 'fail') {
       blockers.push(
-        acceptanceBlocker(
+        codedBlocker(
+          'review-failed',
           'other',
           `review by '${receipt.reviewerModel}' failed for this head (receipt '${receipt.id}')`,
         ),
@@ -304,7 +307,7 @@ function collectReviewBlockers(
       // unparseable verdict, never a pass and never a fixable fail.
       if (receipt.result === 'fail' && receipt.findings.length === 0) {
         blockers.push(
-          acceptanceBlocker(
+          codedBlocker('review-unparseable',
             'review-missing',
             `review by '${receipt.reviewerModel}' failed for this head with no findings (unparseable-verdict, receipt '${receipt.id}')`,
           ),
@@ -314,7 +317,7 @@ function collectReviewBlockers(
       // be read it is unknown, and the blocker names that (fixed text only).
       if (diffFacts === REVIEW_DIFF_FACTS_UNREADABLE && receipt.result === 'pass' && receipt.findings.length === 0) {
         blockers.push(
-          acceptanceBlocker(
+          codedBlocker('review-diff-unreadable',
             'review-missing',
             'the candidate diff could not be read, so a review pass with no findings cannot be accepted',
           ),
@@ -344,7 +347,7 @@ function collectReviewBlockers(
         receipt.findings.length === 0
       ) {
         blockers.push(
-          acceptanceBlocker(
+          codedBlocker('review-diff-empty',
             'review-missing',
             'the candidate diff is empty, so a review pass with no findings cannot be accepted',
           ),
@@ -378,7 +381,7 @@ function collectReviewBlockers(
     passing = confirmed;
     if (!confirmed) {
       blockers.push(
-        acceptanceBlocker(
+        codedBlocker('second-review-required',
           'second-review-required',
           'a review pass with no findings on a large domain or protected diff needs a second review on a different reviewer seat',
         ),
@@ -386,7 +389,7 @@ function collectReviewBlockers(
     }
   }
   if (!passing && blockers.length === 0) {
-    return [acceptanceBlocker('review-missing', 'no read-only independent review passed for this candidate head')];
+    return [codedBlocker('review-not-passed', 'review-missing', 'no read-only independent review passed for this candidate head')];
   }
   return blockers;
 }
@@ -402,10 +405,10 @@ export function reviewTallyFor(assessment: EvidenceAssessmentRecord): ReviewTall
  * recorded disposition whose state is not blocking resolves it. The aggregate
  * already derives exactly this set, so it is reused.
  */
-function collectFindingBlockers(assessment: EvidenceAssessmentRecord): readonly AcceptanceBlocker[] {
+function collectFindingBlockers(assessment: EvidenceAssessmentRecord): readonly CodedAcceptanceBlocker[] {
   return EvidenceAssessment.fromRecord(assessment)
     .unresolvedFindingIds()
-    .map((findingId) => acceptanceBlocker('other', `finding '${findingId}' is unresolved`));
+    .map((findingId) => codedBlocker('finding-unresolved', 'other', `finding '${findingId}' is unresolved`));
 }
 
 const INVALID_RECORD_PREFIX = 'Assessment record is invalid and cannot be assessed: ';
@@ -602,7 +605,7 @@ export class AssessHeadAcceptanceUseCase implements AssessHeadAcceptancePort {
     // idempotent "already accepted" read is not a way past a door that is now
     // undecided, unknown or unreadable.
     const doorBlockers = (await this.collectOwnerDecisionBlockers(assessment)).map((text) =>
-      acceptanceBlocker('door', text),
+      codedBlocker('door', 'door', text),
     );
 
     if (assessment.state === 'accepted') {
@@ -617,7 +620,7 @@ export class AssessHeadAcceptanceUseCase implements AssessHeadAcceptancePort {
             deps,
             assessment,
             [
-              acceptanceBlocker(
+              codedBlocker('ci-required',
                 'other',
                 "forge mode is 'none': the brief requires CI state, and forge evidence is 'not-configured'",
               ),
@@ -643,7 +646,7 @@ export class AssessHeadAcceptanceUseCase implements AssessHeadAcceptancePort {
       };
     }
 
-    const blockers: AcceptanceBlocker[] = [
+    const blockers: CodedAcceptanceBlocker[] = [
       ...doorBlockers,
       ...collectCheckBlockers(assessment, deferredChecks),
       ...collectReviewBlockers(assessment, await readDiffFactsFor(deps.attemptDiffFacts, assessment)),
@@ -655,7 +658,7 @@ export class AssessHeadAcceptanceUseCase implements AssessHeadAcceptancePort {
       // that names one is blocked, never receipt-only accepted past it.
       if (namesCiRequirement(assessment.requiredChecks)) {
         blockers.push(
-          acceptanceBlocker(
+          codedBlocker('ci-required',
             'other',
             "forge mode is 'none': the brief requires CI state, and forge evidence is 'not-configured'",
           ),
@@ -672,7 +675,7 @@ export class AssessHeadAcceptanceUseCase implements AssessHeadAcceptancePort {
         // re-read the head after reading CI state). This blocker is never
         // `ci-pending`, so the list is never read as CI pending only.
         blockers.push(
-          acceptanceBlocker(
+          codedBlocker('forge-head-unconfirmed',
             'other',
             status.observedHeadSha === null
               ? 'forge could not confirm the pull request head after reading CI state'
@@ -682,7 +685,8 @@ export class AssessHeadAcceptanceUseCase implements AssessHeadAcceptancePort {
       }
       if (!PASSING_RESULTS.includes(status.ciState)) {
         blockers.push(
-          acceptanceBlocker(
+          codedBlocker(
+            status.ciState === 'pending' ? 'ci-pending' : status.ciState === 'fail' ? 'ci-failed' : 'ci-unproven',
             ciBlockerKind(status.ciState),
             `forge reports CI state '${status.ciState}' for this candidate head`,
           ),
@@ -690,11 +694,11 @@ export class AssessHeadAcceptanceUseCase implements AssessHeadAcceptancePort {
       }
       if (status.unresolvedThreadCount === null) {
         blockers.push(
-          acceptanceBlocker('threads-unreadable', 'forge could not read review threads for this candidate head'),
+          codedBlocker('threads-unreadable', 'threads-unreadable', 'forge could not read review threads for this candidate head'),
         );
       } else if (status.unresolvedThreadCount > 0) {
         blockers.push(
-          acceptanceBlocker(
+          codedBlocker('threads-unresolved',
             'threads-unresolved',
             `forge reports ${status.unresolvedThreadCount} unresolved review thread(s) for this candidate head`,
           ),
@@ -802,7 +806,7 @@ export class AssessHeadAcceptanceUseCase implements AssessHeadAcceptancePort {
   private async block(
     deps: AssessHeadAcceptanceDependencies,
     assessment: EvidenceAssessmentRecord,
-    details: readonly AcceptanceBlocker[],
+    details: readonly CodedAcceptanceBlocker[],
     nowIso: string,
   ): Promise<AssessHeadAcceptanceResult> {
     const blockers = details.map((detail) => detail.text);
@@ -814,6 +818,7 @@ export class AssessHeadAcceptanceUseCase implements AssessHeadAcceptancePort {
       outcome: 'blocked',
       blockers,
       blockerDetails: details.map((detail) => acceptanceBlocker(detail.kind, detail.text)),
+      blockerCode: namingBlockerCode(details),
       assessment: updated,
       reviewTally: reviewTallyFor(updated),
     };

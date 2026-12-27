@@ -244,14 +244,36 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     return result.outcome === 'pending' ? result.jobs : [];
   };
 
+  /** Waits until each job has written its exit record, however long the host takes to run it. */
+  const ended = async (jobs: readonly GateJobRecord[]): Promise<void> => {
+    const deadline = Date.now() + 15_000;
+    for (const job of jobs) {
+      while (!existsSync(join(stateRoot, 'jobs', job.jobRef, 'exit'))) {
+        if (Date.now() > deadline) throw new Error(`job ${job.jobRef} did not end`);
+        await sleep(20);
+      }
+    }
+  };
+
+  /** A gate command that runs until the test ends it, so no answer about a running job depends on the host's speed. */
+  const heldCommand = (counter?: string) => {
+    const release = join(worktree, 'release');
+    const count = counter === undefined ? '' : `echo x >> "${counter}"; `;
+    return {
+      command: ['sh', '-c', `${count}while [ ! -e "${release}" ]; do sleep 0.05; done; exit 0`],
+      end: async (jobs: readonly GateJobRecord[]): Promise<void> => {
+        writeFileSync(release, '');
+        await ended(jobs);
+      },
+    };
+  };
+
   it('a long gate command does not extend the call: pending at once, started once, then decided from its exit code', async () => {
     const counter = join(worktree, 'starts');
-    const command = ['sh', '-c', `echo x >> "${counter}"; sleep 2; exit 0`];
+    const { command, end } = heldCommand(counter);
     const subject = adapter();
 
-    const t0 = Date.now();
     const first = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-1' }));
-    expect(Date.now() - t0).toBeLessThan(1800);
     const jobs = jobsOf(first);
     expect(jobs).toHaveLength(1);
     expect(jobs[0]?.jobRef).toMatch(/^[0-9a-f]{24}-c0$/);
@@ -259,7 +281,8 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     const second = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-1', knownJobs: jobs }));
     expect(jobsOf(second)).toHaveLength(1);
 
-    await sleep(2500);
+    await sleep(2000);
+    await end(jobs);
     const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-1', knownJobs: jobs }));
     expect(done.outcome).toBe('evaluated');
     if (done.outcome === 'evaluated') {
@@ -288,14 +311,14 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
 
   it('an unjournalled restart of the same run re-attaches its own job as pending, and its unauthenticated result is unknown (H30)', async () => {
     const counter = join(worktree, 'starts');
-    const command = ['sh', '-c', `echo x >> "${counter}"; sleep 1; exit 0`];
+    const { command, end } = heldCommand(counter);
     const subject = adapter();
     const first = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
-    expect(first.outcome).toBe('pending');
+    const jobs = jobsOf(first);
     // The journal record was lost: the next call carries no knownJobs.
     const second = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
     expect(second.outcome).toBe('pending');
-    await sleep(1800);
+    await end(jobs);
     const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-restart' }));
     expect(done.outcome).toBe('evaluated');
     if (done.outcome === 'evaluated') {
@@ -306,7 +329,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
 
   it('a job whose record cannot be journalled is not started; the next call from a NEW adapter journals it first and its result authenticates', async () => {
     const counter = join(worktree, 'starts');
-    const command = ['sh', '-c', `echo x >> "${counter}"; sleep 1; exit 0`];
+    const { command, end } = heldCommand(counter);
     const failing = await adapter().evaluateGatePredicates(
       request([command], {
         jobKey: 'run-prejournal',
@@ -332,7 +355,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     );
     expect(jobsOf(second)).toEqual(journalled);
     expect(journalled).toHaveLength(1);
-    await sleep(1800);
+    await end(journalled);
     const done = await adapter().evaluateGatePredicates(
       request([command], { jobKey: 'run-prejournal', knownJobs: journalled }),
     );
@@ -361,7 +384,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     const command = ['sh', '-c', 'echo boom >&2; exit 2'];
     const first = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-2' }));
     const jobs = first.outcome === 'pending' ? first.jobs : [];
-    await sleep(800);
+    await ended(jobs);
     const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-2', knownJobs: jobs }));
     expect(done.outcome).toBe('evaluated');
     if (done.outcome === 'evaluated') {
@@ -395,11 +418,11 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     // The key hashes to a different job ref, so give the adapter the ref its own key produces.
     const probe = await subject.evaluateGatePredicates(request([['sh', '-c', 'sleep 1']], { jobKey: 'run-4' }));
     const real = jobsOf(probe)[0] as GateJobRecord;
-    await sleep(1500);
+    await ended([real]);
     expect(lost.jobRef).not.toBe(real.jobRef);
     const key = 'run-5';
     const first = jobsOf(await subject.evaluateGatePredicates(request([['sh', '-c', 'sleep 1']], { jobKey: key })));
-    await sleep(1500);
+    await ended(first);
     // Remove the job record from the host, then ask again with the journalled record.
     rmSync(join(stateRoot, 'jobs', first[0]!.jobRef), { recursive: true, force: true });
     const done = await subject.evaluateGatePredicates(request([command], { jobKey: key, knownJobs: first }));
@@ -428,7 +451,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     const subject = adapter();
     const jobs = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-8' })));
     expect(jobs).toHaveLength(1);
-    await sleep(1500);
+    await ended(jobs);
     const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-8', knownJobs: jobs }));
     expect(done.outcome).toBe('evaluated');
     await expectCounterLines(counter, 1);
@@ -466,13 +489,13 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       },
     });
     const subject = adapter();
-    const command = ['sh', '-c', 'sleep 2; exit 0'];
+    const { command, end } = heldCommand();
     const jobs = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-10' })));
     failGit = true;
     const during = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-10', knownJobs: jobs }));
     expect(during.outcome).toBe('pending');
     failGit = false;
-    await sleep(2500);
+    await end(jobs);
     const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-10', knownJobs: jobs }));
     expect(done.outcome).toBe('evaluated');
   }, 20_000);
@@ -488,15 +511,16 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
 
   it('runs a sequence one job at a time: the second command starts only after the first ended', async () => {
     const subject = adapter();
-    const commands = [['sh', '-c', 'sleep 1; exit 0'], ['sh', '-c', 'exit 0']];
+    const { command, end } = heldCommand();
+    const commands = [command, ['sh', '-c', 'exit 0']];
     let known: readonly GateJobRecord[] = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-7' })));
     expect(known).toHaveLength(1);
-    await sleep(1500);
+    await end(known);
     const next = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-7', knownJobs: known }));
     // The first command ended; the second started in the same call and may already be done.
     if (next.outcome === 'pending') {
       known = [...known, ...next.jobs.filter((job) => !known.some((k) => k.jobRef === job.jobRef))];
-      await sleep(800);
+      await ended(known);
       const last = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-7', knownJobs: known }));
       expect(last.outcome).toBe('evaluated');
     } else {
@@ -518,7 +542,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       gateSettleMs: 0,
       detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
     });
-    const command = ['sh', '-c', 'sleep 2; exit 0'];
+    const { command, end } = heldCommand();
     const first = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-h51' }));
     const jobs = jobsOf(first);
     expect(diffCalls).toBe(1);
@@ -529,11 +553,11 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     expect(diffCalls).toBe(1);
     expect(executor.gitCalls).toBe(gitCallsBefore);
 
-    await sleep(2500);
+    await end(jobs);
     const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-h51', knownJobs: jobs }));
     expect(done.outcome).toBe('evaluated');
     expect(diffCalls).toBe(2);
-  });
+  }, 20_000);
 
   describe('H52: sequential set, reused predicates', () => {
     const sequentialSubject = (counting: LaneDiffCheckPort) =>
@@ -555,10 +579,14 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       };
       return { state, port };
     };
-    const commands = [['sh', '-c', 'sleep 2; exit 0'], ['sh', '-c', 'exit 0']];
+    const heldThenShort = () => {
+      const { command, end } = heldCommand();
+      return { commands: [command, ['sh', '-c', 'exit 0']], end };
+    };
 
     it('a poll with the first job running and the second unstarted answers pending without commit or diff work', async () => {
       const { state, port } = counter();
+      const { commands } = heldThenShort();
       const subject = sequentialSubject(port);
       const jobs = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52a' })));
       expect(state.calls).toBe(1);
@@ -567,29 +595,31 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       expect(jobsOf(second)).toHaveLength(1);
       expect(state.calls).toBe(1);
       expect(executor.gitCalls).toBe(before);
-    });
+    }, 20_000);
 
     it('a cache hit between jobs skips the diff walk and re-reads HEAD once; the deciding call always re-checks', async () => {
       const { state, port } = counter();
+      const { commands, end } = heldThenShort();
       const subject = sequentialSubject(port);
       const known = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52b' })));
-      await sleep(2500);
+      await end(known);
       const before = executor.gitCalls;
       const next = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52b', knownJobs: known }));
       expect(state.calls).toBe(1);
       expect(executor.gitCalls - before).toBe(1);
       const all = next.outcome === 'pending' ? [...known, ...next.jobs] : known;
-      await sleep(800);
+      await ended(all);
       const last = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52b', knownJobs: all }));
       expect(last.outcome).toBe('evaluated');
       expect(state.calls).toBe(2);
-    });
+    }, 30_000);
 
     it('HEAD moved mid-gate: the cache misses, a fresh check runs and no pass is produced', async () => {
       const { state, port } = counter();
+      const { commands, end } = heldThenShort();
       const subject = sequentialSubject(port);
       const known = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52c' })));
-      await sleep(2500);
+      await end(known);
       executor.head = 'c'.repeat(40);
       const next = await subject.evaluateGatePredicates(request(commands, { jobKey: 'run-h52c', knownJobs: known }));
       expect(state.calls).toBe(1);
@@ -600,7 +630,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       const last = next;
       expect(last.outcome).toBe('evaluated');
       expect(last.outcome === 'evaluated' && last.results[0]?.verdict).toBe('fail');
-    });
+    }, 20_000);
 
     it('an unjournalled same-run job read as done decides with a fresh diff check, never the cached one', async () => {
       const { state, port } = counter();
@@ -609,13 +639,13 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       const first = await subject.evaluateGatePredicates(request(one, { jobKey: 'run-h52d' }));
       expect(state.calls).toBe(1);
       if (first.outcome === 'pending') {
-        await sleep(800);
+        await ended(first.jobs);
       }
       const again = await subject.evaluateGatePredicates(request(one, { jobKey: 'run-h52d' }));
       if (again.outcome === 'evaluated') {
         expect(state.calls).toBe(2);
       }
-    });
+    }, 20_000);
 
     it('a different gate run never reuses another run\'s cached pass', async () => {
       const { state, port } = counter();
@@ -673,8 +703,9 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
         const subject = receiptSubject(port);
         const first = await subject.evaluateGatePredicates(request(two, { jobKey }));
         expect(state.calls).toBe(1);
-        await sleep(1000);
-        return { state, subject, known: first.outcome === 'pending' ? first.jobs : [] };
+        const known = first.outcome === 'pending' ? first.jobs : [];
+        await ended(known);
+        return { state, subject, known };
       };
 
       it('the evaluated call runs commit and diff fresh before a pass', async () => {
@@ -710,8 +741,13 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     const STATIC = ['node', 'scripts/check-turbo-env.mjs'];
     const fixture = (exitCode: number) => {
       const marker = join(worktree, 'test-ran');
+      const release = join(worktree, 'static-release');
+      const end = async (jobs: readonly GateJobRecord[]): Promise<void> => {
+        writeFileSync(release, '');
+        await ended(jobs);
+      };
       mkdirSync(join(worktree, 'scripts'), { recursive: true });
-      writeFileSync(join(worktree, 'scripts', 'check-turbo-env.mjs'), `await new Promise((r) => setTimeout(r, 2000)); process.exit(${exitCode});\n`);
+      writeFileSync(join(worktree, 'scripts', 'check-turbo-env.mjs'), `import { existsSync } from 'node:fs';\nwhile (!existsSync(${JSON.stringify(release)})) await new Promise((r) => setTimeout(r, 50));\nprocess.exit(${exitCode});\n`);
       const slot = join(stateRoot, 'gate-slot');
       writeFileSync(slot, '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
       const state = { diffCalls: 0 };
@@ -731,11 +767,11 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
         gateSettleMs: 0,
         detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
       });
-      return { subject, state, marker, commands: [['sh', '-c', `touch "${marker}"`], STATIC] };
+      return { subject, state, marker, end, commands: [['sh', '-c', `touch "${marker}"`], STATIC] };
     };
 
     it('a static job still running answers pending with the tests unstarted, and never a final skipped', async () => {
-      const { subject, state, marker, commands } = fixture(0);
+      const { subject, state, marker, end, commands } = fixture(0);
       const jobKey = 'run-static-pass';
       const jobs = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey })));
       expect(jobs.map((job) => job.jobRef.slice(-3))).toEqual(['-c1']);
@@ -747,30 +783,30 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       expect(executor.gitCalls).toBe(gitCalls);
       expect(existsSync(marker)).toBe(false);
 
-      await sleep(2800);
+      await end(jobs);
       let known = jobs;
       let result = await subject.evaluateGatePredicates(request(commands, { jobKey, knownJobs: known }));
-      for (let pass = 0; pass < 20 && result.outcome === 'pending'; pass += 1) {
+      for (let pass = 0; pass < 60 && result.outcome === 'pending'; pass += 1) {
         known = [...known, ...result.jobs.filter((job) => known.every((entry) => entry.jobRef !== job.jobRef))];
         await sleep(200);
         result = await subject.evaluateGatePredicates(request(commands, { jobKey, knownJobs: known }));
       }
       expect(result.outcome === 'evaluated' && result.results.map((entry) => entry.verdict)).toEqual(['pass', 'pass', 'pass', 'pass']);
       expect(existsSync(marker)).toBe(true);
-    }, 20_000);
+    }, 30_000);
 
     it('a static job that ends failing decides the gate with the tests skipped and never started', async () => {
-      const { subject, marker, commands } = fixture(1);
+      const { subject, marker, end, commands } = fixture(1);
       const jobKey = 'run-static-fail';
       const jobs = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey })));
-      await sleep(2800);
+      await end(jobs);
       const done = await subject.evaluateGatePredicates(request(commands, { jobKey, knownJobs: jobs }));
       expect(done.outcome === 'evaluated' && done.results.map((entry) => entry.verdict)).toEqual(['pass', 'pass', 'skipped', 'fail']);
       expect(existsSync(marker)).toBe(false);
     }, 20_000);
 
     it('a test job already journalled is still polled while a static command is undecided', async () => {
-      const { subject, commands } = fixture(0);
+      const { subject, end, commands } = fixture(0);
       const jobKey = 'run-static-known-test';
       const record = (role: string): GateJobRecord => ({
         jobRef: `${gateJobKeyHash(jobKey)}-${role}`,
@@ -786,7 +822,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       const child = spawnFakeJob(dir);
       writeFileSync(join(dir, 'meta'), `${Math.floor(Date.now() / 1000)} ${Math.floor(Date.now() / 1000) + 300} run\n`);
       writeFileSync(join(dir, 'pid'), `${child.pid}\n`);
-      await sleep(2800);
+      await end(jobs);
       // The static job is gone from the host, so its result is unknown while the test job is still running.
       rmSync(join(stateRoot, 'jobs', jobs[0]?.jobRef ?? 'missing'), { recursive: true, force: true });
       const next = await subject.evaluateGatePredicates(request([...commands, STATIC], { jobKey, knownJobs: [...jobs, test] }));
@@ -1048,7 +1084,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
 
     it('a malformed, truncated, overflow-sentinel or failed batch never yields a pass and starts no job', async () => {
       const counter = join(worktree, 'starts-badbatch');
-      const command = ['sh', '-c', `echo x >> "${counter}"; sleep 4; exit 0`];
+      const { command } = heldCommand(counter);
       const real = new HybridExecutor();
       executor = real;
       const jobs = jobsOf(await adapter().evaluateGatePredicates(request([command], { jobKey: 'run-badbatch' })));
@@ -1078,7 +1114,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
 
     it('a job missing from an otherwise valid batch falls through to the per-job poll', async () => {
       const counter = join(worktree, 'starts-missing');
-      const command = ['sh', '-c', `echo x >> "${counter}"; sleep 4; exit 0`];
+      const { command } = heldCommand(counter);
       const real = new HybridExecutor();
       executor = real;
       const subject = adapter();
@@ -1108,7 +1144,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
 
     it('a batch claiming FINISHED while the per-job poll finds the job still running stays pending', async () => {
       const counter = join(worktree, 'starts-claim');
-      const command = ['sh', '-c', `echo x >> "${counter}"; sleep 2; exit 0`];
+      const { command, end } = heldCommand(counter);
       const real = new HybridExecutor();
       executor = real;
       const subject = adapter();
@@ -1120,7 +1156,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       const during = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-claim', knownJobs: jobs }));
       expect(during.outcome).toBe('pending');
       await expectCounterLines(counter, 1);
-      await sleep(2500);
+      await end(jobs);
       const done = await subject.evaluateGatePredicates(request([command], { jobKey: 'run-claim', knownJobs: jobs }));
       expect(done.outcome).toBe('evaluated');
       if (done.outcome === 'evaluated') {
@@ -1177,7 +1213,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
 
     it('batches status reads when optional recordJob and receiptReuse are omitted', async () => {
       const counter = join(worktree, 'starts-opt');
-      const command = ['sh', '-c', `echo x >> "${counter}"; sleep 2; exit 0`];
+      const { command } = heldCommand(counter);
       const subject = adapter();
       const jobs = jobsOf(await subject.evaluateGatePredicates(request([command], { jobKey: 'run-opt' })));
       expect(executor.statusCalls).toBe(0);
