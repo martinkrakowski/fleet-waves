@@ -1097,15 +1097,45 @@ function parseReflogTimestamp(stdout: string): number | null {
   return Number.isNaN(ms) ? null : ms;
 }
 
+/** The resolution summary of the index and file `stat` readings. */
+type StatReadings = {
+  readonly newestMs: number | null;
+  /** True when any reading at `newestMs` has no sub-second part. */
+  readonly newestCoarse: boolean;
+  /** True when any reading has a sub-second part. */
+  readonly anyFractional: boolean;
+};
+
+const EMPTY_STAT_READINGS: StatReadings = {
+  newestMs: null,
+  newestCoarse: false,
+  anyFractional: false,
+};
+
+/** Fold one decoded `stat` reading into the resolution summary. */
+function foldStatReading(
+  readings: StatReadings,
+  reading: { readonly ms: number; readonly fractional: boolean },
+): StatReadings {
+  const anyFractional = readings.anyFractional || reading.fractional;
+  if (readings.newestMs === null || reading.ms > readings.newestMs) {
+    return { newestMs: reading.ms, newestCoarse: !reading.fractional, anyFractional };
+  }
+  if (reading.ms === readings.newestMs && !reading.fractional) {
+    return { newestMs: readings.newestMs, newestCoarse: true, anyFractional };
+  }
+  return { ...readings, anyFractional };
+}
+
 /**
  * One `stat` answer as milliseconds. The first token is the whole-second epoch
  * (`%Y` / `%m`); the sub-second part comes from the same line when the host
  * prints it (GNU `%y`: `2026-01-01 00:00:00.123456789 +0000`, BSD `%Fm`:
  * `1767225600.123456`). A host that prints only whole seconds yields whole
- * seconds and `fractional: false`; the removal re-check treats such a reading
- * as too coarse to prove quiet. Whole-second readings alone cannot tell a write made in the same
- * second as the caller's inspection from the inspected state, so the removal
- * re-check compares at millisecond precision.
+ * seconds and `fractional: false`; the removal re-check judges resolution by
+ * the newest reading rather than by every reading. Whole-second readings alone
+ * cannot tell a write made in the same second as the caller's inspection from
+ * the inspected state, so the removal re-check compares at millisecond precision.
  */
 function parseStatMtime(line: string): { readonly ms: number; readonly fractional: boolean } | null {
   const tokens = line.trim().split(/\s+/);
@@ -1198,7 +1228,7 @@ async function walkTreeActivity(
   executor: CommandExecutorPort,
   worktreePath: string,
   flavour: 'gnu' | 'bsd',
-): Promise<{ newestMs: number | null; unknown: boolean; coarse: boolean }> {
+): Promise<StatReadings & { readonly unknown: boolean }> {
   const walkArgv =
     flavour === 'gnu'
       ? ['find', worktreePath, '-name', '.git', '-prune', '-o', '-type', 'f', '-exec', 'stat', '-c', '%Y %y', '{}', '+']
@@ -1207,20 +1237,16 @@ async function walkTreeActivity(
     timeoutMs: GIT_TIMEOUT_MS,
     maxBufferBytes: REMOVAL_WALK_MAX_BUFFER_BYTES,
   });
-  let newestMs: number | null = null;
-  let coarse = false;
+  let readings: StatReadings = EMPTY_STAT_READINGS;
   for (const line of walkRun.stdout.split('\n')) {
     const trimmed = line.trim();
     if (trimmed === '') continue;
     const lineMtime = parseStatMtime(trimmed);
     if (lineMtime === null) continue;
-    if (!lineMtime.fractional) coarse = true;
-    if (newestMs === null || lineMtime.ms > newestMs) {
-      newestMs = lineMtime.ms;
-    }
+    readings = foldStatReading(readings, lineMtime);
   }
   const unknown = walkRun.exitCode === null || walkRun.error !== undefined || walkRun.exitCode !== 0;
-  return { newestMs, unknown, coarse };
+  return { ...readings, unknown };
 }
 
 export class WorkspaceAdapter implements WorkspacePort {
@@ -3134,7 +3160,7 @@ export class WorkspaceAdapter implements WorkspacePort {
     //    hold, or when no baseline was read, or when the walk cannot answer
     //    (conductor plan §3.10.3).
     //    Instants are compared as parsed times, never as strings, and a
-    //    reading without a sub-second part is too coarse to prove quiet.
+    //    newest reading without a sub-second part is too coarse to prove quiet.
     const activity = await this.readLastActivityDetailed(
       removalActivityExecutor(executor),
       worktreePath,
@@ -3963,9 +3989,10 @@ export class WorkspaceAdapter implements WorkspacePort {
   }
 
   /**
-   * `readLastActivity` plus `coarse`: true when any file or index reading
-   * carried no sub-second part, so an equal-to-baseline answer cannot prove
-   * that nothing was written later in the same second.
+   * `readLastActivity` plus `coarse`: true when the reflog or index cannot be
+   * read, when no index or file reading carries a sub-second part, or when the
+   * newest of those readings (including a millisecond tie) has none. The reflog
+   * time still counts towards the newest instant but never towards resolution.
    */
   private async readLastActivityDetailed(
     executor: CommandExecutorPort,
@@ -3985,6 +4012,7 @@ export class WorkspaceAdapter implements WorkspacePort {
     const flavour = await detectStatFlavour(executor, worktreePath);
 
     let unknown = false;
+    let readings: StatReadings = EMPTY_STAT_READINGS;
     if (flavour === null) {
       // Neither stat answered: the index mtime and the walk are unknown.
       unknown = true;
@@ -3995,25 +4023,29 @@ export class WorkspaceAdapter implements WorkspacePort {
         // An unreadable index is an unreadable activity source: too coarse to prove quiet.
         coarse = true;
       } else {
-        if (!indexMtime.fractional) coarse = true;
-        if (newestMs === null || indexMtime.ms > newestMs) {
-          newestMs = indexMtime.ms;
-        }
+        readings = foldStatReading(readings, indexMtime);
       }
 
       // Bounded tree walk: newest file mtime under the worktree, skipping .git.
       const walk = await walkTreeActivity(executor, worktreePath, flavour);
-      if (walk.newestMs !== null && (newestMs === null || walk.newestMs > newestMs)) {
-        newestMs = walk.newestMs;
+      if (walk.newestMs !== null) {
+        readings = foldStatReading(readings, {
+          ms: walk.newestMs,
+          fractional: !walk.newestCoarse,
+        });
       }
-      if (walk.coarse) {
-        coarse = true;
-      }
+      readings = { ...readings, anyFractional: readings.anyFractional || walk.anyFractional };
       if (walk.unknown) {
         unknown = true;
       }
     }
 
+    if (!readings.anyFractional || readings.newestCoarse) {
+      coarse = true;
+    }
+    if (readings.newestMs !== null && (newestMs === null || readings.newestMs > newestMs)) {
+      newestMs = readings.newestMs;
+    }
     if (newestMs === null) {
       return { iso: null, unknown: true, coarse };
     }
