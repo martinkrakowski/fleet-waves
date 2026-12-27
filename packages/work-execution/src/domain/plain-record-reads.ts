@@ -232,11 +232,18 @@ export function readBoundedDenseArray(value: unknown, cap: number): BoundedDense
 }
 
 /**
- * True when the date and time fields of an ISO-8601 string name a real calendar instant.
- * Date.parse rolls an impossible date such as 02-31 over into the next month instead of
- * refusing it, so the fields are checked here.
+ * True when a string has the exact `YYYY-MM-DDTHH:MM:SS[.fraction](Z|±HH:MM)` shape
+ * and names a real proleptic Gregorian date and time. Date.parse rolls an impossible
+ * date such as 02-31 over into the next month instead of refusing it, so the fields
+ * are checked here.
  */
-export function isCalendarDateTime(iso: string): boolean {
+export function isCalendarDateTime(iso: unknown): boolean {
+  if (
+    typeof iso !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.test(iso)
+  ) {
+    return false;
+  }
   const year = Number(iso.slice(0, 4));
   const month = Number(iso.slice(5, 7));
   const day = Number(iso.slice(8, 10));
@@ -246,7 +253,9 @@ export function isCalendarDateTime(iso: string): boolean {
   if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) {
     return false;
   }
-  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const endOfMonth = new Date(0);
+  endOfMonth.setUTCFullYear(year, month, 0);
+  const daysInMonth = endOfMonth.getUTCDate();
   return day >= 1 && day <= daysInMonth;
 }
 
