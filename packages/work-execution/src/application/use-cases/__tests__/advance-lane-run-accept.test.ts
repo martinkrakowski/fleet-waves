@@ -1867,7 +1867,7 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
   it('parks a slow-gate failure at round 2 instead of starting another fix round', async () => {
     const harness = await makeHarness(
       runRecord({ round: 2, attemptIds: ['attempt-example-1', 'attempt-example-2', 'attempt-example-3'], cursors: { 'first-pass': 0, fix: 0, review: null } }),
-      [collectedAttempt({ id: 'attempt-example-3', kind: 'fix', fixNumber: 2, priorAttemptId: 'attempt-example-1' })],
+      [collectedAttempt({ id: 'attempt-example-3', kind: 'fix', fixNumber: 2 })],
     );
     await conduct(harness, 'accepting', NOW);
     wireGate(harness, { verdict: 'failed', reason: 'slow failed', results: [], commandIndexes: [1] });

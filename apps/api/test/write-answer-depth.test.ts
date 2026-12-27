@@ -67,7 +67,6 @@ const attempt: Filled<AttemptRecord> = {
   kind: "initial",
   fixNumber: 1,
   priorAttemptId: "att-0",
-  resumedFromHead: HEAD,
   worktreePath: "/worktrees/att-1",
   baseCommit: HEAD,
   state: "collected",
