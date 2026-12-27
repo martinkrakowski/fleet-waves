@@ -31,8 +31,9 @@ import {
   assertValidSchemaVersionPolicy,
   readOrQuarantineVersionedRecordList,
   readStoreRecordSchemaVersion,
+  STORE_FILE_MAX_BYTES,
   withFileLock,
-  writeJsonAtomically,
+  writeBytesAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
 
@@ -271,7 +272,14 @@ export class ForgeObservationRepositoryAdapter implements ForgeObservationReposi
           ...stored,
           schemaVersion: FORGE_OBSERVATION_STORE_VERSION_POLICY.writerVersion,
         }));
-        await writeJsonAtomically(target, payload);
+        // `writeJsonAtomically` writes indented JSON plus a trailing newline; the
+        // reader refuses any file above `STORE_FILE_MAX_BYTES`, so measure those
+        // exact bytes and refuse before writing a store later reads would reject.
+        const bytes = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+        if (bytes.length > STORE_FILE_MAX_BYTES) {
+          return INVALID;
+        }
+        await writeBytesAtomically(target, bytes);
         written = await this.stamp(target);
         didWrite = true;
         return { outcome: 'saved', observation: decision.record };

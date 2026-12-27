@@ -397,6 +397,54 @@ describe('ForgeObservationRepositoryAdapter', () => {
     expect(await store.listObservations()).toEqual([first.toRecord()]);
   });
 
+  it('refuses a save that would push the store over STORE_FILE_MAX_BYTES and keeps it readable', async () => {
+    const bigRecord = (repository: string): ForgeObservationRecord =>
+      record({
+        repository,
+        pullRequests: Array.from({ length: 500 }, (_, index) => ({
+          number: index + 1,
+          state: 'open' as const,
+          headSha: HEAD_A,
+          headRef: 'r'.repeat(256),
+          baseRef: 'r'.repeat(256),
+          title: 't'.repeat(200),
+          mergedAtIso: null,
+          closedAtIso: null,
+          ciState: 'passed' as const,
+        })),
+      });
+    const rows: ForgeObservationRecord[] = [];
+    let overflow: ForgeObservationRecord | null = null;
+    for (let index = 0; overflow === null; index += 1) {
+      const candidate = bigRecord(`acme/big-${index}`);
+      const bytes = Buffer.byteLength(`${JSON.stringify([...rows, candidate], null, 2)}\n`, 'utf8');
+      if (rows.length > 0 && bytes > STORE_FILE_MAX_BYTES) {
+        overflow = candidate;
+        break;
+      }
+      rows.push(candidate);
+    }
+    const stored = `${JSON.stringify(rows, null, 2)}\n`;
+    expect(Buffer.byteLength(stored, 'utf8')).toBeLessThanOrEqual(STORE_FILE_MAX_BYTES);
+    await fs.writeFile(target, stored, 'utf8');
+    const loaded = ForgeObservation.create(overflow, types.isProxy);
+    if (!loaded.success) {
+      throw loaded.error;
+    }
+    const port = new RecordingChangeSignalPort();
+    const store = new ForgeObservationRepositoryAdapter({ stateDir: tempDir, changeSignal: port });
+
+    expect(await store.saveObservation({ observation: loaded.value })).toEqual({
+      outcome: 'refused',
+      code: 'invalid',
+    });
+    expect(port.signals).toEqual([]);
+    expect(await readBytes()).toBe(stored);
+    const listed = await store.listObservations();
+    expect(listed).toHaveLength(rows.length);
+    expect(await store.findObservation(overflow.projectId, overflow.repository)).toBeNull();
+  });
+
   it('fails a save when the lock cannot be taken', async () => {
     const port = new RecordingChangeSignalPort();
     const store = new ForgeObservationRepositoryAdapter({
