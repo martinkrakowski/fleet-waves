@@ -11,6 +11,13 @@
  * is printed as `unknown`, never as a smaller number, and a store it cannot
  * read is refused whole.
  *
+ * Every input of the report arrives at a boundary: the command line and the
+ * trial file through the codec below, the stored records through the
+ * work-execution ports. The attempt records are read again through
+ * `readAttemptRecord`, the versioned reader that owns their type, before a
+ * figure is computed; a record that does not read is an unreadable store, and
+ * the whole report is refused.
+ *
  * Hostile input is decoded once, at the boundary (`decodeTrialText` for the
  * file and `parseTrialArgs` for the command line), through one `createCodec`
  * schema. The byte and assignment bounds are read from the raw text before it
@@ -30,6 +37,7 @@ import {
   AttemptRepositoryAdapter,
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
+  readAttemptRecord,
   type AttemptRecord,
   type LaneRunJournalEntryRecord,
   type LaneRunRecord,
@@ -834,11 +842,20 @@ function costPerMergedUnit(total: number | 'unknown', merged: number): number | 
   return roundTo(total / merged, 6);
 }
 
-/** The mean minutes from the first attempt to the merge, over the spans that exist. */
-function meanMinutesToMerge(samples: readonly number[]): number | 'unknown' {
-  if (samples.length === 0) return UNKNOWN;
-  const mean = samples.reduce((sum, value) => sum + value, 0) / samples.length;
-  return roundTo(mean, 2);
+/**
+ * The mean minutes from the first attempt to the merge, over the merged units
+ * of the arm. A merged unit whose span cannot be measured makes the mean
+ * unknown: a mean over the units that happen to have one is never the arm's
+ * mean.
+ */
+function meanMinutesToMerge(spans: readonly (number | null)[]): number | 'unknown' {
+  if (spans.length === 0) return UNKNOWN;
+  let total = 0;
+  for (const span of spans) {
+    if (span === null) return UNKNOWN;
+    total += span;
+  }
+  return roundTo(total / spans.length, 2);
 }
 
 /** The last conduct entry of one run in journal append order, and the state it names. */
@@ -917,9 +934,7 @@ function summariseArm(arm: string, rows: readonly TrialWorkOrderRows[]): TrialAr
   const merged = mergedFacts.length;
   const total = totalMeasuredCost(rows.flatMap((row) => row.attempts));
   const fixAttempts = mergedFacts.reduce((sum, fact) => sum + fact.fixAttempts, 0);
-  const samples = mergedFacts
-    .map((fact) => minutesToMerge(fact))
-    .filter((value): value is number => value !== null);
+  const spans = mergedFacts.map((fact) => minutesToMerge(fact));
   return {
     arm,
     units: rows.length,
@@ -928,7 +943,7 @@ function summariseArm(arm: string, rows: readonly TrialWorkOrderRows[]): TrialAr
     fixAttemptsPerMergedUnit: fixAttemptsPerMergedUnit(fixAttempts, merged),
     totalMeasuredCostUsd: total,
     costPerMergedUnitUsd: costPerMergedUnit(total, merged),
-    meanMinutesToMerge: meanMinutesToMerge(samples),
+    meanMinutesToMerge: meanMinutesToMerge(spans),
     parks: facts.reduce((sum, fact) => sum + fact.parks, 0),
   };
 }
@@ -944,7 +959,37 @@ export function summariseTrialArms(
   return arms.map((arm) => summariseArm(arm, rows.filter((row) => row.arm === arm)));
 }
 
-/** The rows of every assigned work order, read from the state directory's own stores. */
+/**
+ * A store the report cannot use: the whole report is refused, never a part of
+ * it. The reason is one word; the value that failed is never echoed.
+ */
+class TrialStoreUnreadableError extends Error {
+  constructor() {
+    super('a store the trial report reads could not be read');
+    this.name = 'TrialStoreUnreadableError';
+  }
+}
+
+/**
+ * The attempt records of one work order, each read again through
+ * `readAttemptRecord`, the versioned reader that owns the type. A record that
+ * does not read is not a figure: the store is unreadable, and the report is
+ * refused whole.
+ */
+function validatedAttempts(attempts: readonly AttemptRecord[]): readonly AttemptRecord[] {
+  return attempts.map((attempt) => {
+    const read = readAttemptRecord(attempt);
+    if (!read.ok) throw new TrialStoreUnreadableError();
+    return read.record;
+  });
+}
+
+/**
+ * The rows of every assigned work order, read from the state directory's own
+ * stores. The command line and the trial file reach this point through the
+ * boundary the command already owns; the records arrive through the
+ * work-execution ports, and the attempt records through their own reader.
+ */
 async function readTrialRows(stateDir: string, record: TrialRecord): Promise<TrialWorkOrderRows[]> {
   const attempts = new AttemptRepositoryAdapter({ stateDir, readOnly: true });
   const runs = new LaneRunRepositoryAdapter({ stateDir, readOnly: true });
@@ -965,7 +1010,7 @@ async function readTrialRows(stateDir: string, record: TrialRecord): Promise<Tri
     const ownRuns = runsByWorkOrder.get(assignment.workOrder) ?? [];
     rows.push({
       arm: assignment.arm,
-      attempts: await attempts.listAttemptsByWorkOrder(assignment.workOrder),
+      attempts: validatedAttempts(await attempts.listAttemptsByWorkOrder(assignment.workOrder)),
       runs: ownRuns,
       journalEntries: ownRuns.flatMap((run) => entriesByRun.get(run.runId) ?? []),
     });
@@ -984,7 +1029,8 @@ async function reportTrial(trial: string, io: CliIo, stateDir: string): Promise<
   try {
     rows = await readTrialRows(stateDir, record.value);
   } catch {
-    // A store that cannot be read is refused whole: no arm is printed.
+    // A store that cannot be read is refused whole: no arm is printed. A
+    // record that does not read is such a store.
     return emitRefusal(io, 'stores-unreadable');
   }
   io.stdout(`${JSON.stringify({
@@ -1044,6 +1090,8 @@ export async function trialCommand(
     return 0;
   }
   if (parsed.value.subcommand === 'report') {
+    // The command line arrives decoded: the report names one trial and reads
+    // nothing else from the arguments.
     const input = readNamedTrialInput(parsed.value.boundary);
     if (!input.ok) return emitRefusal(io, input.reason);
     return await reportTrial(input.value.trial, io, stateDir);

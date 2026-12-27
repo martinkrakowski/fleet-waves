@@ -323,6 +323,45 @@ describe('trial report', () => {
     });
   });
 
+  it('a merged unit without a measurable span makes the mean unknown', async () => {
+    await assignWorkOrder(dir, 'zeta', 'a', 'wo-8');
+    await assignWorkOrder(dir, 'zeta', 'a', 'wo-9');
+    await seedStores(dir, {
+      attempts: [attempt('attempt-10', 'wo-8', { usage: usage(0.5) })],
+      runs: [laneRun(runId(8), 'wo-8'), laneRun(runId(9), 'wo-9')],
+      conduct: [
+        conduct(runId(8), 'merged', '2026-12-01T11:00:00.000Z', ulid(21)),
+        conduct(runId(9), 'merged', '2026-12-01T12:00:00.000Z', ulid(22)),
+      ],
+    });
+
+    const result = await run(['report', '--trial', 'zeta'], dir);
+
+    expect(result.code).toBe(0);
+    expect(armsOf(result)[0]).toMatchObject({
+      arm: 'a',
+      units: 2,
+      merged: 2,
+      mergeRate: 1,
+      meanMinutesToMerge: 'unknown',
+    });
+  });
+
+  it('refuses when a stored attempt record does not read', async () => {
+    await assignWorkOrder(dir, 'eta', 'a', 'wo-10');
+    await seedStores(dir, {
+      attempts: [attempt('attempt-11', 'wo-10', { usage: usage(1), worktreePath: '' })],
+      runs: [laneRun(runId(10), 'wo-10')],
+      conduct: [conduct(runId(10), 'merged', '2026-12-01T11:00:00.000Z', ulid(23))],
+    });
+
+    const result = await run(['report', '--trial', 'eta'], dir);
+
+    expect(result.code).toBe(1);
+    expect(result.json).toEqual({ outcome: 'refused', reason: 'stores-unreadable' });
+    expect(result.json).not.toHaveProperty('arms');
+  });
+
   it('refuses when a store cannot be read', async () => {
     await assignWorkOrder(dir, 'delta', 'a', 'wo-6');
     await seedStores(dir, {
