@@ -535,25 +535,33 @@ export type ConsoleAction =
   | { readonly type: "tail-row" }
   | { readonly type: "follow"; readonly following: boolean };
 
+/** A target's own recorded state; a target with no entry of its own is running. */
+function recordedRunState(
+  runs: Readonly<Record<string, TargetRunState>>,
+  id: string,
+): TargetRunState {
+  return Object.hasOwn(runs, id) ? runs[id] : "running";
+}
+
 function everyTargetEnded(
   targets: readonly string[],
   runs: Readonly<Record<string, TargetRunState>>,
 ): boolean {
-  return targets.every((id) => runs[id] === "ended");
+  return targets.every((id) => recordedRunState(runs, id) === "ended");
 }
 
 function noTargetRunning(
   targets: readonly string[],
   runs: Readonly<Record<string, TargetRunState>>,
 ): boolean {
-  return targets.every((id) => runs[id] !== "running" && runs[id] !== undefined);
+  return targets.every((id) => recordedRunState(runs, id) !== "running");
 }
 
 function anyTargetUnavailable(
   targets: readonly string[],
   runs: Readonly<Record<string, TargetRunState>>,
 ): boolean {
-  return targets.some((id) => runs[id] === "unavailable");
+  return targets.some((id) => recordedRunState(runs, id) === "unavailable");
 }
 
 function reduceControl(

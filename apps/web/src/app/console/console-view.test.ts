@@ -620,6 +620,22 @@ describe("the stream state", () => {
     expect(before.runs).toEqual(outage.runs);
   });
 
+  it("keeps an unrecorded target running when its id names an inherited property", () => {
+    const inheritedTargets = ["toString", "active"];
+    let state = reduceConsoleState(
+      reduceConsoleState(initialConsoleState, { type: "connect" }, inheritedTargets),
+      { type: "open" },
+      inheritedTargets,
+    );
+    state = reduceConsoleState(
+      state,
+      control("unavailable", "active", "open-failed"),
+      inheritedTargets,
+    );
+    expect(state.phase).toBe("open");
+    expect(state.runs).toEqual({ active: "unavailable" });
+  });
+
   it("starts the targets afresh when the stream is reopened", () => {
     let state = reduceConsoleState(
       reduceConsoleState(initialConsoleState, { type: "connect" }, targets),
