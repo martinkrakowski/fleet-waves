@@ -40,6 +40,8 @@ import type {
   ReleaseStorePruneResult,
   ReleaseStoreWriteResult,
 } from '../../application/ports/out/ReleaseStorePort.out-port.js';
+import { parseIsoInstantMs } from '@fleet/shared';
+
 import { isCalendarDateTime, readExactPlainRecord } from '../../domain/plain-record-reads.js';
 import { FileLockTimeoutError, withFileLock } from './file-store.js';
 
@@ -558,10 +560,10 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
     }
     try {
       const text = await readSmall(path.join(opsDir, matches[0].name));
-      const parsed = parseOpIdAndSha(text);
+      const parsed = parseOpIdAndSha(text, input.action);
       return parsed === null
         ? { outcome: 'unreadable' }
-        : { outcome: 'open', opId: parsed.opId, sha: parsed.sha, repointed: parsed.repointed };
+        : { outcome: 'open', opId: parsed.opId, sha: parsed.sha, repointed: parsed.repointed, openedAtIso: parsed.openedAtIso };
     } catch {
       return { outcome: 'unreadable' };
     }
@@ -799,11 +801,14 @@ function parseOpId(text: string | null): string | null {
 
 /**
  * Like `parseOpId`, but also recovers the intent's own recorded sha (CO14b
- * round 8) and whether its repoint has already landed (CO14b round 10).
+ * round 8), whether its repoint has already landed (CO14b round 10) and the
+ * zoned time the intent was begun with, as `openedAtIso`, absent when
+ * `createdAtIso` is missing or not a valid instant.
  */
 function parseOpIdAndSha(
   text: string | null,
-): { readonly opId: string; readonly sha: string; readonly repointed: boolean } | null {
+  action: 'install' | 'swap' | 'rollback',
+): { readonly opId: string; readonly sha: string; readonly repointed: boolean; readonly openedAtIso?: string } | null {
   if (text === null) {
     return null;
   }
@@ -812,14 +817,24 @@ function parseOpIdAndSha(
     if (typeof parsed !== 'object' || parsed === null) {
       return null;
     }
-    const record = parsed as { opId?: unknown; sha?: unknown; repointed?: unknown };
-    const { opId, sha, repointed } = record;
-    return typeof opId === 'string' &&
+    const record = parsed as {
+      version?: unknown;
+      opId?: unknown;
+      action?: unknown;
+      sha?: unknown;
+      repointed?: unknown;
+      createdAtIso?: unknown;
+    };
+    const { version, opId, sha, repointed, createdAtIso } = record;
+    const openedAtIso = parseIsoInstantMs(createdAtIso) === null ? undefined : (createdAtIso as string);
+    return version === 1 &&
+      record.action === action &&
+      typeof opId === 'string' &&
       OP_ID_PATTERN.test(opId) &&
       typeof sha === 'string' &&
       SHA_PATTERN.test(sha) &&
       typeof repointed === 'boolean'
-      ? { opId, sha, repointed }
+      ? { opId, sha, repointed, openedAtIso }
       : null;
   } catch {
     return null;

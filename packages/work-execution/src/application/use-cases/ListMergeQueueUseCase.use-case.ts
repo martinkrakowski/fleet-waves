@@ -7,6 +7,7 @@ import {
   orderMergeQueue,
 } from '../../domain/merge-queue-records.js';
 import type { MergeQueueRepositoryRef } from '../../domain/merge-queue-records.js';
+import { sameRepositoryRef } from '@fleet/shared';
 
 /** List merge-queue entries live-first in queue order with a head per repository. */
 export class ListMergeQueueUseCase implements ListMergeQueuePort {
@@ -17,35 +18,34 @@ export class ListMergeQueueUseCase implements ListMergeQueuePort {
     const filtered =
       query.repository === undefined
         ? [...all]
-        : all.filter(
-            (entry) =>
-              entry.repository.owner === query.repository!.owner &&
-              entry.repository.repo === query.repository!.repo,
-          );
+        : all.filter((entry) => sameRepositoryRef(entry.repository, query.repository));
     const live = filtered.filter(isMergeQueueEntryLive);
     const ordered = orderMergeQueue(live);
     const heads: { readonly repository: MergeQueueRepositoryRef; readonly headEntryId: string | null }[] = [];
-    const seen = new Set<string>();
+    // One group per repository: the renamed repository and its earlier name are
+    // one, so entries stored under either name share a group and a head. The
+    // group's repository is that of its first entry, as today.
+    const grouped: MergeQueueRepositoryRef[] = [];
+    let queryRepositoryListed = query.repository === undefined;
     for (const entry of ordered) {
-      const key = `${entry.repository.owner}\u0000${entry.repository.repo}`;
-      if (seen.has(key)) {
+      if (grouped.some((ref) => sameRepositoryRef(ref, entry.repository))) {
         continue;
       }
-      seen.add(key);
-      const group = ordered.filter(
-        (candidate) =>
-          candidate.repository.owner === entry.repository.owner &&
-          candidate.repository.repo === entry.repository.repo,
-      );
+      grouped.push(entry.repository);
+      if (query.repository !== undefined && sameRepositoryRef(entry.repository, query.repository)) {
+        queryRepositoryListed = true;
+      }
+      const group = ordered.filter((candidate) => sameRepositoryRef(candidate.repository, entry.repository));
       const head = findMergeQueueHead(group);
       heads.push({
         repository: { owner: entry.repository.owner, repo: entry.repository.repo },
         headEntryId: head === null ? null : head.entryId,
       });
     }
-    if (query.repository !== undefined && !seen.has(`${query.repository.owner}\u0000${query.repository.repo}`)) {
+    if (!queryRepositoryListed) {
+      const repository = query.repository as { readonly owner: string; readonly repo: string };
       heads.push({
-        repository: { owner: query.repository.owner, repo: query.repository.repo },
+        repository: { owner: repository.owner, repo: repository.repo },
         headEntryId: null,
       });
     }
