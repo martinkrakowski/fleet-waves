@@ -17,7 +17,7 @@ const RECEIPT = {
 };
 
 function run(options: {
-  round?: number; head?: string; step?: 'brief-check' | 'code-review'; requestId?: string;
+  round?: number; head?: string; step?: 'brief-check' | 'code-review' | 'pre-merge'; requestId?: string;
   results?: readonly LaneRunResultReasonCode[]; asked?: number; presentRound?: number;
 } = {}): StoredReviewRun {
   const built = buildLaneRunStepKey({
@@ -50,6 +50,7 @@ describe('decideStoredReviewOutcome', () => {
   it('reads a failed review as passed when the store cleared it and its step passed it', () => {
     expect(decideStoredReviewOutcome(RECEIPT, run())).toBe('passed');
     expect(decideStoredReviewOutcome({ ...RECEIPT, kind: 'code-review' }, run({ step: 'code-review' }))).toBe('passed');
+    expect(decideStoredReviewOutcome({ ...RECEIPT, kind: 'pre-merge' }, run({ step: 'pre-merge' }))).toBe('passed');
   });
 
   it.each<[string, object, StoredReviewRun]>([
@@ -69,7 +70,10 @@ describe('decideStoredReviewOutcome', () => {
     ['the run is another one', {}, { ...run(), runId: 'run-01JB0000000000000000000001' }],
     ['the intent is of another run', {}, foreign('intent')],
     ['the result is of another run', {}, foreign('result')],
-    ['it is a pre-merge receipt', { kind: 'pre-merge' }, run()],
+    ['a pre-merge receipt was passed by a step of another kind', { kind: 'pre-merge' }, run()],
+    ['a pre-merge receipt has no request id', { kind: 'pre-merge', requestId: null }, run({ step: 'pre-merge' })],
+    ['a pre-merge receipt holds a blocker', { kind: 'pre-merge', findings: [{ ...MAJOR, severity: 'blocker' }] }, run({ step: 'pre-merge' })],
+    ['its kind has no scope step', { kind: 'brief-verify' }, run()],
     ['the journal is empty', {}, { ...run(), entries: [] }],
   ])('keeps it failed when %s', (_name, change, journal) => {
     expect(decideStoredReviewOutcome({ ...RECEIPT, ...change }, journal)).toBe('failed');

@@ -58,6 +58,7 @@ import {
   type ReaperProjectProfileView,
   type ReaperProjectProfilesPort,
 } from '../ReapZombiesUseCase.use-case.js';
+import { ReconcileAttemptUseCase } from '../ReconcileAttemptUseCase.use-case.js';
 import { ReserveExecutionCapacityUseCase } from '../ReserveExecutionCapacityUseCase.use-case.js';
 import { InMemoryReaperFindingRepositoryAdapter } from '../../../infrastructure/adapters/InMemoryReaperFindingRepositoryAdapter.adapter.js';
 import { REAPER_FINDING_SCHEMA_VERSION } from '../../../domain/reaper-findings.js';
@@ -657,6 +658,44 @@ describe('reap zombies', () => {
     expect(harness.reconcile.calls).toEqual(['att-1']);
     const repair = result.repairs[0];
     expect(repair).toMatchObject({ key, kind: 'dead-attempt', subject: 'att-1', outcome: 'completed' });
+  });
+
+  it('a dead attempt whose capacity cannot be released is journalled as ambiguous and saved as nothing', async () => {
+    const store = new InMemoryReaperFindingRepositoryAdapter();
+    await seedOpenFinding(store, 'att-1');
+    const saved: AttemptRecord[] = [];
+    const attemptRepo: AttemptRepositoryPort = {
+      ...makeAttemptRepo([attemptFixture('att-1')]),
+      saveAttempt: async (record) => {
+        saved.push(record);
+      },
+    };
+    const reconcile = new ReconcileAttemptUseCase({
+      attemptRepo,
+      journal: {
+        ...JOURNAL,
+        appendJournalEntry: () => Promise.resolve(),
+        releaseCapacityReservation: () => Promise.reject(new Error('release failed')),
+      } as unknown as ExecutionJournalPort,
+      runner: {
+        ...makeRunner(),
+        inspectSession: () => Promise.resolve({ ...SESSION_GONE, completionReceipt: receiptFor('att-1') }),
+      },
+    });
+    const harness = baseHarness({
+      attempts: [attemptFixture('att-1')],
+      store,
+      attemptRepo,
+      reconcile: Object.assign(makeReconcile(), {
+        reconcileAttempt: (input: { attemptId: string; nowIso?: string }) => reconcile.reconcileAttempt(input),
+      }),
+    });
+
+    const result = await runPass(harness);
+
+    expect(result.repairs[0]).toMatchObject({ subject: 'att-1', outcome: 'ambiguous' });
+    expect(harness.journal.state.appendCalls.map((entry) => entry.outcome)).toEqual([null, 'ambiguous']);
+    expect(saved).toEqual([]);
   });
 
   it('one finding id is reused across passes so the repair key is stable', async () => {

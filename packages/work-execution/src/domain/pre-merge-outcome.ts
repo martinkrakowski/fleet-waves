@@ -4,6 +4,7 @@ import { parseLaneRunKey } from './lane-run-keys.js';
 import { laneRunFixRoundLimitOf, type LaneRunRecord } from './lane-run-records.js';
 import { afterLaneRunFailure } from './lane-run-transitions.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
+import { decideStoredReviewOutcome } from './stored-review-outcome.js';
 
 /** A receipt with more findings than this is never read as an outside fail. */
 const FINDINGS_MAX = 999;
@@ -59,7 +60,8 @@ export function isOutsideMinorPreMergeFail(
 }
 
 /**
- * The pre-merge receipt's outcome for one run: the severity-derived outcome,
+ * The pre-merge receipt's outcome for one run: the stored-review rule
+ * (`decideStoredReviewOutcome`: severities, and the scope its step passed it by),
  * except that an outside minor-only fail reads `failed` while a Tier 2 run
  * still has a fix round and no `premerge` success was posted in this round for
  * the receipt's own head. A success keyed at any other head releases nothing.
@@ -69,7 +71,7 @@ export function preMergeOutcomeOf(
   record: Pick<LaneRunRecord, 'runId' | 'tier' | 'round' | 'fixRoundLimit'>,
   entries: readonly LaneRunJournalEntryRecord[],
 ): 'passed' | 'failed' | 'unknown' {
-  const outcome = decideConductorReviewOutcome(receipt).outcome;
+  const outcome = decideStoredReviewOutcome(receipt, { runId: record.runId, round: record.round, entries });
   if (
     outcome !== 'passed' ||
     record.tier !== 2 ||

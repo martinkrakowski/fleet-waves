@@ -8,6 +8,7 @@ import type { OrchestratorProposal } from '../orchestrator-proposal.js';
 import {
   ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES,
   ORCHESTRATOR_SNAPSHOT_FINDINGS_RENDER_MAX,
+  ORCHESTRATOR_SNAPSHOT_MINUTES_MAX,
   ORCHESTRATOR_STOPPABLE_STATES,
   buildOrchestratorSnapshot,
 } from '../orchestrator-snapshot.js';
@@ -74,6 +75,11 @@ function run(overrides: Partial<OrchestratorSnapshotRun> = {}): OrchestratorSnap
     parkReason: null,
     ownerHold: false,
     prNumber: null,
+    minutesInState: 100,
+    minutesSinceActivity: 20,
+    stageLimitMinutes: 60,
+    pendingIntent: 'none',
+    stopMode: 'none',
     ...overrides,
   };
 }
@@ -1394,6 +1400,49 @@ describe('orchestrator proposal policy', () => {
       refuse('a Proxy wrapping a valid-looking record', new Proxy(plain, {}));
     });
 
+    it('refuses a hostile stop fact as a typed result without running any getter', () => {
+      expect(codes(evaluate([stop(RUN_ID)], { snapshot: snapshot({ runs: [run()] }) }))).toEqual(['accepted']);
+      let getterRuns = 0;
+      const withGetter = run();
+      Object.defineProperty(withGetter, 'minutesInState', {
+        get(): never {
+          getterRuns += 1;
+          throw new Error('hostile getter');
+        },
+        enumerable: true,
+        configurable: true,
+      });
+      refuse('a throwing getter in a stop fact', {
+        proposals: [stop(RUN_ID)],
+        snapshot: snapshot({ runs: [withGetter] }),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      });
+      expect(getterRuns).toBe(0);
+      refuse('a Proxy as a pending intent record', {
+        proposals: [stop(RUN_ID)],
+        snapshot: snapshot({
+          runs: [run({ pendingIntent: new Proxy({ step: 'stop', reconciliation: 'unread' } as const, {}) })],
+        }),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      });
+      const polluted = Object.defineProperty({ step: 'stop', reconciliation: 'unread' }, '__proto__', {
+        value: 'polluted',
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      refuse('a prototype-polluting key in a pending intent record', {
+        proposals: [stop(RUN_ID)],
+        snapshot: snapshot({
+          runs: [run({ pendingIntent: polluted as unknown as OrchestratorSnapshotRun['pendingIntent'] })],
+        }),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      });
+    });
+
     /** The same plain data with every object wrapped so that any operation on it calls `touched`. */
     function watched(value: unknown, touched: () => void): unknown {
       if (typeof value !== 'object' || value === null) {
@@ -1492,6 +1541,11 @@ describe('orchestrator proposal policy', () => {
             parkReason: null,
             ownerHold: false,
             prNumber: null,
+            minutesInState: 100,
+            minutesSinceActivity: 20,
+            stageLimitMinutes: 60,
+            pendingIntent: 'none',
+            stopMode: 'none',
           })),
           crashedStarts: 0,
           openPrs: [],
@@ -1597,6 +1651,200 @@ describe('orchestrator proposal policy', () => {
           stoppable.has(state) || terminal ? 'accepted' : 'run-not-stoppable',
         ]);
       }
+    });
+  });
+
+  describe('a stop is accepted only for a stuck run', () => {
+    /** One stop proposal against one run built from the well-over fixture plus overrides. */
+    function stopOn(overrides: Record<string, unknown> = {}): OrchestratorPolicyResult {
+      return evaluate([stop(RUN_ID)], {
+        snapshot: snapshot({ runs: [run(overrides as Partial<OrchestratorSnapshotRun>)] }),
+      });
+    }
+
+    /** One stop proposal against two rows of the same run. */
+    function stopOnRows(first: OrchestratorSnapshotRun, second: OrchestratorSnapshotRun): OrchestratorPolicyResult {
+      return evaluate([stop(RUN_ID)], { snapshot: snapshot({ runs: [first, second] }) });
+    }
+
+    /** The fixture with one key deleted rather than set to null. */
+    function withoutFact(base: OrchestratorSnapshotRun, key: string): OrchestratorSnapshotRun {
+      const copy = { ...base } as Record<string, unknown>;
+      delete copy[key];
+      return copy as unknown as OrchestratorSnapshotRun;
+    }
+
+    it('refuses to stop a run whose timing, pending intent or stop mode is unknown', () => {
+      expect(codes(stopOn())).toEqual(['accepted']);
+      for (const key of ['minutesInState', 'minutesSinceActivity', 'stageLimitMinutes', 'pendingIntent', 'stopMode'] as const) {
+        expect(codes(stopOn({ [key]: null })), `${key} null`).toEqual(['facts-unknown']);
+        expect(codes(evaluate([stop(RUN_ID)], {
+          snapshot: snapshot({ runs: [withoutFact(run(), key)] }),
+        })), `${key} absent`).toEqual(['facts-unknown']);
+      }
+      // A minute count above the snapshot's bound is well typed but unknown to the stuck rule.
+      for (const key of ['minutesInState', 'minutesSinceActivity', 'stageLimitMinutes'] as const) {
+        expect(codes(stopOn({ [key]: ORCHESTRATOR_SNAPSHOT_MINUTES_MAX + 1 })), `${key} above bound`).toEqual([
+          'facts-unknown',
+        ]);
+      }
+      // The text 'none' is a known value in both facts.
+      expect(codes(stopOn({ pendingIntent: 'none', stopMode: 'none' }))).toEqual(['accepted']);
+    });
+
+    it('stops only a run that is well over its limit and idle', () => {
+      const cases: readonly [number, number, number, string][] = [
+        [60, 60, 20, 'not-stuck'],
+        [80, 60, 20, 'not-stuck'],
+        [90, 60, 20, 'not-stuck'],
+        [100, 60, 14, 'run-active'],
+        [100, 60, 0, 'run-active'],
+        [100, 60, 15, 'accepted'],
+        [100, 60, 20, 'accepted'],
+        [91, 60, 15, 'accepted'],
+      ];
+      for (const [minutesInState, stageLimitMinutes, minutesSinceActivity, expected] of cases) {
+        expect(
+          codes(stopOn({ minutesInState, stageLimitMinutes, minutesSinceActivity })),
+          JSON.stringify([minutesInState, stageLimitMinutes, minutesSinceActivity]),
+        ).toEqual([expected]);
+      }
+    });
+
+    it('refuses a second stop of a run that is already stopping', () => {
+      for (const stopMode of ['graceful', 'force'] as const) {
+        expect(codes(stopOn({ stopMode })), stopMode).toEqual(['run-not-stoppable']);
+        // A known stop mode wins over unknown run facts.
+        expect(codes(stopOn({ stopMode, minutesInState: null, pendingIntent: null })), `${stopMode} with unknown facts`).toEqual([
+          'run-not-stoppable',
+        ]);
+      }
+      // A known pending intent other than 'none' refuses nothing by itself.
+      for (const reconciliation of ['unread', 'ambiguous'] as const) {
+        expect(codes(stopOn({ pendingIntent: { step: 'stop', reconciliation } })), reconciliation).toEqual(['accepted']);
+      }
+    });
+
+    it('lets a stop of a terminal run with a pull request skip the stuck check', () => {
+      for (const state of ['stopped', 'merged'] as const) {
+        expect(codes(stopOn({ state, prNumber: 9 })), `${state} with pr`).toEqual(['accepted']);
+        expect(codes(stopOn({ state, prNumber: null })), `${state} without pr`).toEqual(['run-not-stoppable']);
+        expect(codes(stopOn({
+          state,
+          prNumber: 9,
+          minutesInState: null,
+          minutesSinceActivity: null,
+          stageLimitMinutes: null,
+          pendingIntent: null,
+          stopMode: 'force',
+        })), `${state} with unknown stop facts`).toEqual(['accepted']);
+      }
+      const terminal = run({ state: 'stopped', prNumber: 9, stopMode: 'force', minutesInState: null });
+      const sequence = evaluate([stop(RUN_ID), close(WORK_ORDER_ID)], { snapshot: snapshot({ runs: [terminal] }) });
+      expect(codes(sequence)).toEqual(['accepted', 'accepted']);
+    });
+
+    it('reads two rows of one run that differ only in a stop fact as a conflict', () => {
+      const facts: readonly [string, unknown][] = [
+        ['minutesInState', 101],
+        ['minutesSinceActivity', 21],
+        ['stageLimitMinutes', 61],
+        ['pendingIntent', { step: 'stop', reconciliation: 'unread' }],
+        ['stopMode', 'graceful'],
+      ];
+      for (const [key, changed] of facts) {
+        expect(codes(stopOnRows(run(), run({ [key]: changed } as Partial<OrchestratorSnapshotRun>))), key).toEqual([
+          'snapshot-conflict',
+        ]);
+      }
+      // Equal rows collapse even when the pending-intent record is a distinct object.
+      expect(codes(stopOnRows(
+        run({ pendingIntent: { step: 'stop', reconciliation: 'ambiguous' } }),
+        run({ pendingIntent: { step: 'stop', reconciliation: 'ambiguous' } }),
+      ))).toEqual(['accepted']);
+      expect(codes(stopOnRows(
+        run({ pendingIntent: { step: 'stop', reconciliation: 'ambiguous' } }),
+        run({ pendingIntent: { step: 'stop', reconciliation: 'unread' } }),
+      ))).toEqual(['snapshot-conflict']);
+    });
+
+    it('reports the stop refusals at their place in the fixed order', () => {
+      const unknownFacts = { minutesInState: null };
+      const notStuck = { minutesInState: 60 };
+      const active = { minutesSinceActivity: 14 };
+      const stopping = { stopMode: 'force' as const };
+      expect(codes(evaluate([stop(RUN_ID)], {
+        mode: INVALID_MODE,
+        snapshot: snapshot({ runs: [run(unknownFacts)] }),
+      }))).toEqual(['mode-invalid']);
+      expect(codes(evaluate([stop(RUN_ID)], {
+        snapshot: snapshot({ runs: [run(unknownFacts)], sourcesUnavailable: ['runs'] }),
+      }))).toEqual(['source-unavailable']);
+      expect(codes(evaluate([stop('run-ZZZ')], {
+        snapshot: snapshot({ runs: [run({ ownerHold: true, state: 'accepting', ...stopping })], ops: null }),
+      }))).toEqual(['facts-unknown']);
+      expect(codes(evaluate([stop('run-ZZZ')], {
+        snapshot: snapshot({ runs: [run({ ownerHold: true, state: 'accepting', ...stopping })] }),
+      }))).toEqual(['unknown-id']);
+      expect(codes(stopOn({ ownerHold: true, state: 'accepting', ...stopping, ...unknownFacts }))).toEqual(['owner-hold']);
+      expect(codes(stopOn({ state: 'accepting', ...stopping, ...unknownFacts }))).toEqual(['run-not-stoppable']);
+      expect(codes(stopOn({ ...stopping, ...unknownFacts }))).toEqual(['run-not-stoppable']);
+      expect(codes(stopOn({ ...notStuck, ...unknownFacts }))).toEqual(['facts-unknown']);
+      expect(codes(stopOn({ ...active, ...unknownFacts }))).toEqual(['facts-unknown']);
+      const caps = { ...DEFAULT_ORCHESTRATOR_TICK_CAPS, stop: 1 };
+      expect(codes(evaluate(
+        [stop(RUN_ID), stop(RUN_ID), stop(SECOND_RUN_ID)],
+        {
+          snapshot: snapshot({
+            runs: [
+              run(notStuck),
+              run({ runId: SECOND_RUN_ID, workOrderId: 'wo-fleet-v2-lane-z-n1', ...active }),
+            ],
+          }),
+          caps,
+        },
+      ))).toEqual(['not-stuck', 'not-stuck', 'run-active']);
+      expect(codes(evaluate(
+        [stop(RUN_ID), stop(RUN_ID), stop(SECOND_RUN_ID)],
+        {
+          snapshot: snapshot({
+            runs: [run(), run({ runId: SECOND_RUN_ID, workOrderId: 'wo-fleet-v2-lane-z-n1' })],
+          }),
+          caps,
+        },
+      ))).toEqual(['accepted', 'duplicate-proposal', 'cap-exceeded']);
+    });
+
+    it('refuses a stop fact of a wrong type as malformed', () => {
+      const badMinutes: unknown[] = ['100', 100.5, -1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, true, {}, []];
+      for (const key of ['minutesInState', 'minutesSinceActivity', 'stageLimitMinutes'] as const) {
+        for (const bad of badMinutes) {
+          expect(stopOn({ [key]: bad }), `${key} ${String(bad)}`).toEqual({ ok: false, reason: 'malformed-input' });
+        }
+      }
+      for (const bad of ['none ', 'forced', 0, false, {}, []]) {
+        expect(stopOn({ stopMode: bad }), `stopMode ${String(bad)}`).toEqual({ ok: false, reason: 'malformed-input' });
+      }
+      for (const bad of [
+        7,
+        'unread',
+        true,
+        [],
+        {},
+        { step: 7, reconciliation: 'unread' },
+        { step: 'stop', reconciliation: 'done' },
+        { step: 'stop' },
+        { reconciliation: 'unread' },
+      ]) {
+        expect(stopOn({ pendingIntent: bad }), `pendingIntent ${JSON.stringify(bad)}`).toEqual({
+          ok: false,
+          reason: 'malformed-input',
+        });
+      }
+      // A malformed stop fact refuses the input even for a proposal that never stops the run.
+      expect(evaluate([escalate('the owner must decide')], {
+        snapshot: snapshot({ runs: [run({ stopMode: 'forced' } as unknown as Partial<OrchestratorSnapshotRun>)] }),
+      })).toEqual({ ok: false, reason: 'malformed-input' });
     });
   });
 

@@ -72,6 +72,7 @@ import {
   type DiagnoseInvariantFailureRequest,
   type DiagnoseInvariantFailureResult,
   type BlindCheck,
+  type AdvisoryCondition,
   type ForgeReadPort,
   type InvariantProbeReader,
   type InvariantThresholds,
@@ -126,6 +127,13 @@ const SAFE_ISO = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]{8,16}(?:Z|[+-][0-9]{2}:[0-
 const FINDINGS_WINDOW_MS = 24 * 60 * 60_000;
 const FINDINGS_MAX_ITEMS = 200;
 const SAFE_EVIDENCE = /^[A-Za-z0-9=:._\- /@]{0,200}$/;
+
+/** The state and times of one stored advisory, without its ids or other text. */
+function advisoryAgeRow(
+  record: Pick<AdvisoryCondition, 'state' | 'openedAtIso' | 'actingAtIso'>,
+): Pick<AdvisoryCondition, 'state' | 'openedAtIso' | 'actingAtIso'> {
+  return { state: record.state, openedAtIso: record.openedAtIso, actingAtIso: record.actingAtIso };
+}
 
 export interface SentinelCliOptions {
   readonly stateDir?: string;
@@ -889,6 +897,10 @@ export function composeSentinelRun(
   const actionJournal = stateDir === undefined ? undefined : new ExecutionJournalAdapter({ stateDir, readOnly: true });
   const halt = stateDir === undefined ? undefined : new ConductorHaltAdapter({ stateDir, readOnly: true });
   const lease = stateDir === undefined ? undefined : new ConductorDriverLeaseAdapter({ stateDir, readOnly: true });
+  const advisoryStore =
+    stateDir === undefined || stateDir.trim() === ''
+      ? undefined
+      : new AdvisoryStoreAdapter({ stateDir, readOnly: true });
   const nowMs = (): number => Date.now();
   const passNowMs = (): number => (options.now === undefined ? Date.now() : Date.parse(options.now()));
   const unavailable = { unavailable: true } as const;
@@ -991,6 +1003,19 @@ export function composeSentinelRun(
         });
       }
       return rows;
+    },
+    advisoryAge: async () => {
+      if (advisoryStore === undefined) return unavailable;
+      try {
+        const loaded = await advisoryStore.load();
+        if (loaded.outcome !== 'loaded') return unavailable;
+        return [
+          ...loaded.records.map(advisoryAgeRow),
+          ...(loaded.unknownCheckRecords ?? []).map(advisoryAgeRow),
+        ];
+      } catch {
+        return unavailable;
+      }
     },
   };
 
