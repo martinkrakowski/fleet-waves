@@ -26,6 +26,8 @@ import {
   WorktreePathRefusedError,
   type IsStrictDescendantRequest,
   type IsStrictDescendantResult,
+  type KeepPublishedHeadRequest,
+  type KeepPublishedHeadResult,
   type RemoveUntrackedFilesRequest,
   type RemoveUntrackedFilesResult,
   type ResolveBaseTipRequest,
@@ -613,6 +615,11 @@ export function editOnlyCommitMessage(attemptId: string, implementerModel: strin
   return 'fleet: edit-only lane output for ' + attemptId + '\n\n' +
     'Implemented-By: agy ' + implementerModel + '\n' +
     'Fleet-Attempt: ' + attemptId + '\n';
+}
+
+/** The commit message of an amended round's content rebuilt on the published head. */
+export function rebuiltCommitMessage(attemptId: string): string {
+  return 'fleet: lane output for ' + attemptId + ' on the published head\n\nFleet-Attempt: ' + attemptId + '\n';
 }
 
 export { isSafeSshHost };
@@ -1486,6 +1493,111 @@ export class WorkspaceAdapter implements WorkspacePort {
       };
     }
     return merges.stdout.trim() === '' ? { outcome: 'strict-descendant' } : { outcome: 'not-descendant' };
+  }
+
+  async keepPublishedHead(request: KeepPublishedHeadRequest): Promise<KeepPublishedHeadResult> {
+    const { worktreePath, publishedHead, attemptId, rebuildOnBranch } = request;
+    if (
+      worktreeRootRefusal(worktreePath) !== null || !COMMIT_HEAD_PATTERN.test(publishedHead) ||
+      !COMMIT_ATTEMPT_ID_PATTERN.test(attemptId) || rebuildOnBranch === ''
+    ) {
+      return { outcome: 'error', reason: 'invalid request' };
+    }
+    try {
+      const executor = this.executorFor(request.recordedHost);
+      const compared = await this.comparePublishedHead(executor, worktreePath, publishedHead);
+      if (compared.outcome !== 'amended') {
+        return compared;
+      }
+      if (rebuildOnBranch === null) {
+        return { outcome: 'amended' };
+      }
+      return await this.rebuildOnPublishedHead(executor, request, compared, 'refs/heads/' + rebuildOnBranch);
+    } catch {
+      return { outcome: 'error', reason: 'the published head could not be compared' };
+    }
+  }
+
+  /** The read half of `keepPublishedHead`; an amended head comes with its id and tree. */
+  private async comparePublishedHead(
+    executor: CommandExecutorPort,
+    worktreePath: string,
+    publishedHead: string,
+  ): Promise<
+    | Extract<KeepPublishedHeadResult, { outcome: 'contained' | 'replaced' | 'error' }>
+    | { readonly outcome: 'amended'; readonly head: string; readonly tree: string }
+  > {
+    const git = (args: readonly string[]): Promise<CommandRunResult> =>
+      executor.run(ancestryGitArgv(worktreePath, args), { timeoutMs: GIT_TIMEOUT_MS });
+    const read = async (args: readonly string[]): Promise<string> => {
+      const run = await git(args);
+      if (run.exitCode !== 0 || run.error !== undefined || run.stdout.trim() === '') {
+        throw new Error('git ' + args[0] + ' failed');
+      }
+      return run.stdout.trim();
+    };
+    const head = await read(['rev-parse', '--verify', 'HEAD^{commit}']);
+    if (!COMMIT_HEAD_PATTERN.test(head)) {
+      return { outcome: 'error', reason: 'HEAD is unreadable' };
+    }
+    const ancestry = await git(['merge-base', '--is-ancestor', publishedHead, head]);
+    if (ancestry.error !== undefined || (ancestry.exitCode !== 0 && ancestry.exitCode !== 1)) {
+      return { outcome: 'error', reason: 'git merge-base failed' };
+    }
+    if (ancestry.exitCode === 0) {
+      return { outcome: 'contained' };
+    }
+    // `<commit> <parent>...`: an amended commit has the published commit's one parent.
+    const parentsOf = async (commit: string): Promise<readonly string[]> =>
+      (await read(['rev-list', '--parents', '--max-count=1', commit])).split(' ').slice(1);
+    const parents = await parentsOf(head);
+    const publishedParents = await parentsOf(publishedHead);
+    if (parents.length !== 1 || publishedParents.length !== 1 || parents[0] !== publishedParents[0]) {
+      return { outcome: 'replaced' };
+    }
+    const tree = await read(['rev-parse', '--verify', head + '^{tree}']);
+    // The same content under another message: a rebuilt commit would be empty.
+    if (tree === (await read(['rev-parse', '--verify', publishedHead + '^{tree}']))) {
+      return { outcome: 'replaced' };
+    }
+    return { outcome: 'amended', head, tree };
+  }
+
+  /** The write half of `keepPublishedHead`: one commit and one compare-and-swap of the checked-out branch. */
+  private async rebuildOnPublishedHead(
+    executor: CommandExecutorPort,
+    request: KeepPublishedHeadRequest,
+    amended: { readonly head: string; readonly tree: string },
+    expectedBranchRef: string,
+  ): Promise<KeepPublishedHeadResult> {
+    const { worktreePath, publishedHead, attemptId } = request;
+    const configCheck = await checkCloneConfigTrusted(executor, worktreePath, GIT_TIMEOUT_MS);
+    if (configCheck.outcome === 'refused' || configCheck.outcome === 'unknown') {
+      return { outcome: 'error', reason: 'worktree configuration is untrusted or could not be read' };
+    }
+    const checkedOut = await this.laneCommitHeadAndBranch(executor, worktreePath);
+    if ('failure' in checkedOut) {
+      return checkedOut.failure.outcome === 'error' ? checkedOut.failure : { outcome: 'replaced' };
+    }
+    if (checkedOut.data.head !== amended.head || checkedOut.data.branchRef !== expectedBranchRef) {
+      return { outcome: 'replaced' };
+    }
+    const mergeState = await this.laneCommitMergeState(executor, worktreePath);
+    if (mergeState !== null) {
+      return mergeState.outcome === 'error' ? mergeState : { outcome: 'replaced' };
+    }
+    const written = await this.laneCommitWrite(
+      executor, worktreePath, amended.tree, publishedHead, rebuiltCommitMessage(attemptId),
+    );
+    if ('failure' in written) {
+      return { outcome: 'error', reason: 'git commit-tree failed' };
+    }
+    const swapped = await this.laneCommitRefSwap(
+      executor, worktreePath, expectedBranchRef, written.data, amended.head, attemptId,
+    );
+    return swapped.outcome === 'committed'
+      ? { outcome: 'rebuilt', headCommit: swapped.headCommit }
+      : { outcome: 'replaced' };
   }
 
   /** Existence of one absolute path in the worktree's filesystem. */
