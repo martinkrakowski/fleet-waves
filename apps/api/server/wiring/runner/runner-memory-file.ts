@@ -8,6 +8,7 @@ import {
   constants,
   fsyncSync,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -365,6 +366,9 @@ export function createRunnerMemoryFile(options: RunnerMemoryFileOptions): Runner
         return false;
       }
       let tempPath: string | null = null;
+      let backupPath: string | null = null;
+      let renamed = false;
+      let restoreFailed = false;
       let fd: number | null = null;
       try {
         prepareDirectory(dir);
@@ -374,10 +378,46 @@ export function createRunnerMemoryFile(options: RunnerMemoryFileOptions): Runner
         fsyncSync(fd);
         closeQuietly(fd);
         fd = null;
+        backupPath = `${filePath}.${process.pid}-${randomBytes(8).toString("hex")}.bak`;
+        try {
+          linkSync(filePath, backupPath);
+        } catch (error: unknown) {
+          if (!isMissing(error)) {
+            throw error;
+          }
+          backupPath = null;
+        }
         renameSync(tempPath, filePath);
+        tempPath = null;
+        renamed = true;
         flushDirectory(dir);
+        if (backupPath !== null) {
+          rmSync(backupPath, { force: true });
+          backupPath = null;
+        }
         return true;
       } catch {
+        if (renamed) {
+          if (backupPath !== null) {
+            try {
+              renameSync(backupPath, filePath);
+              backupPath = null;
+            } catch {
+              restoreFailed = true;
+            }
+          } else {
+            try {
+              rmSync(filePath, { force: true });
+            } catch {
+              // the old file was absent, so there is none to keep
+            }
+          }
+          try {
+            flushDirectory(dir);
+          } catch {
+            // the result is already decided
+          }
+        }
         return false;
       } finally {
         if (fd !== null) {
@@ -386,6 +426,13 @@ export function createRunnerMemoryFile(options: RunnerMemoryFileOptions): Runner
         if (tempPath !== null) {
           try {
             rmSync(tempPath, { force: true });
+          } catch {
+            // the result is already decided
+          }
+        }
+        if (backupPath !== null && !(renamed && restoreFailed)) {
+          try {
+            rmSync(backupPath, { force: true });
           } catch {
             // the result is already decided
           }

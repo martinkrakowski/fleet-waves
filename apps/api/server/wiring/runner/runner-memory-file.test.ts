@@ -31,13 +31,14 @@ import {
 } from "./runner-memory-file.js";
 
 // Seams for simulated interruptions: a failing flush during save and a failing recovery rename.
-const seam = vi.hoisted(() => ({ failNextFsync: false, fsyncCalls: 0, failNextRename: false }));
+const seam = vi.hoisted(() => ({ failNextFsync: false, failFsyncAt: 0, fsyncCalls: 0, failNextRename: false }));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   const fsyncSync = ((fd: Parameters<typeof actual.fsyncSync>[0]) => {
     seam.fsyncCalls += 1;
-    if (seam.failNextFsync) {
+    if (seam.failNextFsync || seam.fsyncCalls === seam.failFsyncAt) {
       seam.failNextFsync = false;
+      seam.failFsyncAt = 0;
       throw new Error("simulated flush interruption");
     }
     return actual.fsyncSync(fd);
@@ -104,6 +105,7 @@ function validFile(): RunnerMemory {
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "runner-memory-"));
   seam.failNextFsync = false;
+  seam.failFsyncAt = 0;
   seam.failNextRename = false;
   seam.fsyncCalls = 0;
 });
@@ -177,6 +179,20 @@ describe("createRunnerMemoryFile", () => {
     seam.failNextFsync = true;
     expect(file.save({ ...emptyRunnerMemory(), outcomes: [outcomeTooLarge("new-job", CLOCK)] })).toBe(false);
     expect(seam.fsyncCalls).toBeGreaterThan(0);
+    expect(rawFile()).toBe(before);
+    expect(readdirSync(memoryDir())).toEqual(["memory.json"]);
+    expect(file.load()).toEqual({ ok: true, memory: initial, recovered: false });
+  });
+
+  it("keeps the old file when the directory flush fails after the rename", () => {
+    const file = adapter();
+    const initial = validFile();
+    expect(file.save(initial)).toBe(true);
+    const before = rawFile();
+
+    // The temporary file flush is the next call; the directory flush after the rename is the one after it.
+    seam.failFsyncAt = seam.fsyncCalls + 2;
+    expect(file.save({ ...emptyRunnerMemory(), outcomes: [outcomeTooLarge("new-job", CLOCK)] })).toBe(false);
     expect(rawFile()).toBe(before);
     expect(readdirSync(memoryDir())).toEqual(["memory.json"]);
     expect(file.load()).toEqual({ ok: true, memory: initial, recovered: false });
