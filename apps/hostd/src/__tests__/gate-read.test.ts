@@ -242,5 +242,6 @@ describe('gate.list completeness', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+    // The size is what is tested; it took 2.8 s on a slow runner.
+  }, 20_000);
 });
