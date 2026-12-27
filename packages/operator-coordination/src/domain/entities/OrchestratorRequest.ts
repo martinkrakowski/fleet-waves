@@ -34,6 +34,7 @@ import type {
   OrchestratorRequestVia,
 } from '../orchestrator-request-records.js';
 import { readPlainObject } from '../record-input.js';
+import { CONTROL_CHARACTER } from './CoordinationRequest.js';
 
 export const ORCHESTRATOR_REQUEST_TTL_SECONDS = 30 * 60;        // D6 default and maximum
 export const ORCHESTRATOR_REQUEST_CLAIM_LEASE_SECONDS = 120;    // D6 claim lease (used by O1b-2)
@@ -218,7 +219,7 @@ export class OrchestratorRequest {
     const target = snapshotOpenTarget(payloadObj);
     const now = new Date(nowIso).toISOString();
     const expiresAtIso = new Date(Date.parse(now) + ttlSeconds * 1000).toISOString();
-    return OrchestratorRequest.create({
+    const opened = OrchestratorRequest.create({
       ...payloadObj,
       target,
       revision: 1,
@@ -234,6 +235,11 @@ export class OrchestratorRequest {
       reason: null,
       linked: null,
     });
+    if (!opened.success) {
+      return opened;
+    }
+    const idError = newRequestIdTextError(opened.value.record);
+    return idError === null ? opened : invalid(idError);
   }
 
   /** Fresh plain record; nested objects are fresh copies. */
@@ -838,6 +844,21 @@ function idFieldError(field: string, value: unknown): string | null {
   }
   if (containsSecretShape(value)) {
     return `OrchestratorRequest ${field} contains a secret-shaped value and was refused`;
+  }
+  return null;
+}
+
+/**
+ * The text rule for the ids a new request names. It belongs to `open` and not
+ * to `create`: `create` also reads stored records, and one written before this
+ * rule must stay readable.
+ */
+function newRequestIdTextError(record: OrchestratorRequestRecord): string | null {
+  if (CONTROL_CHARACTER.test(record.projectId)) {
+    return 'OrchestratorRequest projectId must not contain control characters';
+  }
+  if (Object.values(record.target).some((id) => CONTROL_CHARACTER.test(id))) {
+    return 'OrchestratorRequest target must not contain control characters';
   }
   return null;
 }
