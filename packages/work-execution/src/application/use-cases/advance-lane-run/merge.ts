@@ -393,8 +393,8 @@ function blockersAllowReviewRouting(
  * The head's passed reviews are then filed under an earlier attempt, and the decider reads them as done. They are
  * never counted for this attempt (its brief and implementer differ); the review is asked for again. A failed
  * review of the head in an earlier round, a failing receipt on an earlier attempt's assessment (one recorded from
- * outside is in no journal), a missing assessment the journal does not explain, or anything unreadable, owes
- * nothing: the run parks. This round's
+ * outside is in no journal), a missing assessment the journal does not explain, a passed review whose receipt no
+ * earlier assessment holds, or anything unreadable, owes nothing: the run parks. This round's
  * reviews are not read here: the one asked for stays owed until the head is assessed again, whatever it said.
  */
 async function reviewOwedAt(
@@ -409,6 +409,7 @@ async function reviewOwedAt(
   }
   const head12 = head12Of(head);
   let passed = false;
+  const passedKeys: string[] = [];
   for (const entry of entries) {
     if (entry.kind !== 'result' || entry.runId !== record.runId || entry.key === null) {
       continue;
@@ -423,7 +424,10 @@ async function reviewOwedAt(
     if (entry.reasonCode === 'review-failed') {
       return false;
     }
-    passed ||= parsed.step === 'code-review' && entry.reasonCode === 'review-passed';
+    if (entry.reasonCode === 'review-passed') {
+      passedKeys.push(entry.key);
+      passed ||= parsed.step === 'code-review';
+    }
   }
   if (!passed) {
     return false;
@@ -440,10 +444,38 @@ async function reviewOwedAt(
       }
       unchanged ||= (await ctx.deps.attemptRepo.findAttemptById(attemptId))?.artifacts?.headCommit === head;
     }
-    return unchanged;
+    const earlier = record.attemptIds.filter((attemptId) => attemptId !== latest.id);
+    return unchanged && (await passedReviewsOnFile(ctx, passedKeys, earlier, head));
   } catch {
     return false;
   }
+}
+
+/**
+ * Whether every passed review step still has its receipt, by the request id its intent recorded, on one of these
+ * attempts' assessments. One that is gone means the evidence is incomplete, so what else is missing is unknown.
+ */
+async function passedReviewsOnFile(
+  ctx: AdvanceStepContext,
+  keys: readonly string[],
+  attemptIds: readonly string[],
+  head: string,
+): Promise<boolean> {
+  for (const key of keys) {
+    const requestId = await intentMintedIdOf(ctx, key);
+    if (requestId === null) {
+      return false;
+    }
+    let found = false;
+    for (const attemptId of attemptIds) {
+      const read = await ctx.deps.reviewRequest?.findReviewReceipt({ attemptId, requestId, candidateHeadSha: head });
+      found ||= read?.outcome === 'found';
+    }
+    if (!found) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**

@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { buildLaneRunStepKey, laneRunParkLabelKey, parseLaneRunKey } from '../lane-run-keys.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../lane-run-step-facts.js';
 import type { LaneRunJournalEntryRecord } from '../lane-run-journal.js';
-import { autoParkLabel, citationClearedAtLatestReviewHead, isSeatParkCapLabel, OPERATOR_PARK_LABELS, parkLabelOf, parseOperatorParkLabel, parseParkLabel, seatParkCountOf, seatParkStateOf } from '../park-label.js';
+import { autoParkLabel, citationClearedAtLatestReviewHead, isSeatParkCapLabel, OPERATOR_PARK_LABELS, parkDetailCodeOf, parkLabelOf, parseOperatorParkLabel, parseParkLabel, seatParkCountOf, seatParkStateOf } from '../park-label.js';
 
 const RUN = 'run-01JB0000000000000000000000';
 const NOW = '2026-12-16T10:00:00.000Z';
@@ -67,6 +67,24 @@ describe('parkLabelOf', () => {
     expect(['true-blocker', 'false-positive', 'stale-base', 'no-op', 'valid-unfixed'].map(parseParkLabel)).not.toContain(null);
     expect(parseParkLabel('unlabelled')).toBeNull();
     expect(parseParkLabel('x')).toBeNull();
+  });
+});
+
+describe('parkDetailCodeOf', () => {
+  const parked = () => laneRunConductEntry(id(), RUN, 'parked', NOW);
+
+  it('reads the detail of the current park only, and is no label', () => {
+    const entries = [parked(), ...label('checks-did-not-finish')];
+    expect(parkDetailCodeOf(entries, RUN)).toBe('checks-did-not-finish');
+    expect(parkLabelOf(entries, RUN)).toBe('unlabelled');
+    expect(parkLabelOf([...entries, ...label('true-blocker', true)], RUN)).toBe('true-blocker');
+    expect(parkDetailCodeOf([...entries, laneRunConductEntry(id(), RUN, 'watching-ci', NOW), parked()], RUN)).toBeNull();
+  });
+
+  it('is null without a park, for another run and for any other label', () => {
+    expect(parkDetailCodeOf(label('checks-did-not-finish'), RUN)).toBeNull();
+    expect(parkDetailCodeOf([parked(), ...label('checks-did-not-finish')], 'run-01JB0000000000000000000001')).toBeNull();
+    expect(parkDetailCodeOf([parked(), ...label('no-op'), ...label('checks-did-not-finish', true)], RUN)).toBeNull();
   });
 });
 

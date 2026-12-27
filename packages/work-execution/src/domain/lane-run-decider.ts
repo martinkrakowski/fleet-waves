@@ -16,7 +16,9 @@ import {
   LANE_RUN_MAX_RETRY,
   parseLaneRunKey,
 } from './lane-run-keys.js';
-import { ciUnreadableExhausted, LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND, laneRunFixRoundLimitOf } from './lane-run-records.js';
+import { CHECKS_DID_NOT_FINISH } from './park-label.js';
+import type { ParkDetailCode } from './park-label.js';
+import { ciUnreadableExhausted, ciWaitLimitReached, LANE_RUN_KEY_HEAD_RULE, LANE_RUN_MAX_ROUND, laneRunFixRoundLimitOf } from './lane-run-records.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from './plain-record-reads.js';
 import type { IsProxy } from '@fleet/shared';
 import type {
@@ -698,6 +700,10 @@ export interface LaneRunFacts {
    * absent reads as false, so a test failure or an unreadable failure keeps the park.
    */
   readonly ciFixAvailable?: boolean;
+  /** CB41: as `ciFixAvailable`, but other checks of the head still run, so the choice waits for them; absent reads as false. */
+  readonly ciFixPending?: boolean;
+  /** When the run last entered `watching-ci` (the journal's time): the start of the `ciFixPending` wait; absent or null reads as unknown. */
+  readonly ciWatchedSinceIso?: string | null;
   /**
    * CB49: the retry ordinal of the next `push` at `head12` when the previous push intent was abandoned by an
    * operator resume while the PR still shows another head; absent or null keeps the plain, once-only push key.
@@ -777,7 +783,9 @@ export type LaneRunDecision =
       readonly seatIndex: number; readonly retry: number | null }
   | { readonly kind: 'enter'; readonly to: LaneRunStateValue }
   | { readonly kind: 'park'; readonly reason: LaneRunParkReason; readonly qualifier: string | null;
-      readonly parkedFrom: LaneRunStateValue; readonly reasonCode?: 'uncertain' }
+      readonly parkedFrom: LaneRunStateValue; readonly reasonCode?: 'uncertain';
+      /** A fixed code that says more than the reason; journalled beside the park, never on the run record. */
+      readonly detail?: ParkDetailCode }
   | { readonly kind: 'abandon-gate'; readonly key: string; readonly cause?: 'review-failed' }
   | { readonly kind: 'wait'; readonly reason: LaneRunWaitReason }
   | { readonly kind: 'done' };
@@ -1892,6 +1900,12 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     // CB41: a quality-only CI failure after the review rounds are spent gets its own bounded CI-fix round
     // before the park; the `ci` result below is recorded at the last round and sends the run to `fixing`.
     if (outcome.kind === 'park' && facts.ciFixAvailable !== true) {
+      if (facts.ciFixPending === true) {
+        // The other checks may never finish: the wait ends at the limit with the same park, and says why.
+        return ciWaitLimitReached(facts.ciWatchedSinceIso, now)
+          ? { kind: 'park', reason: outcome.reason, qualifier: null, parkedFrom: facts.state, detail: CHECKS_DID_NOT_FINISH }
+          : wait('ci-pending');
+      }
       return park(outcome.reason, null);
     }
     const attempt = facts.attempt;
