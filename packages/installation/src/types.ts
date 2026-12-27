@@ -761,7 +761,12 @@ export interface ResolvedConductorPolicy {
   readonly orchestratorTick: ResolvedConductorOrchestratorTickPolicy;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
-  /** Whether the conductor keeps the watch logs of its runs (default off); not read yet. */
+  /**
+   * Whether the conductor keeps the watch logs of its runs (default off); not read yet. Every
+   * resolved policy answers the block, but it is not one of the data fields of the policy: the
+   * installation file does not accept the key yet, and the data of a resolved policy is pinned
+   * field by field by the fixtures that state it.
+   */
   readonly watchLogs: ResolvedConductorWatchLogsPolicy;
   /** Whether new starts open automatically for approved work orders (default off); not read yet. */
   readonly autoStart: ResolvedConductorAutoStartPolicy;

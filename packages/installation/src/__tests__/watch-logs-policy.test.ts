@@ -59,6 +59,22 @@ describe('policy.conductor.watchLogs', () => {
     expect(Object.isFrozen(resolveConductorPolicy({ conductor: { enabled: true } } as never).watchLogs)).toBe(true);
   });
 
+  it('answers the block without adding a data field to the policy', () => {
+    // The file does not accept the key yet and the block is not hashed, so it is not one of the
+    // data fields of a resolved policy: the data stays the shape the pinned fixtures state.
+    for (const policy of [
+      DEFAULT_CONDUCTOR_POLICY,
+      resolveConductorPolicy(undefined),
+      resolveConductorPolicy({ conductor: { enabled: true } } as never),
+    ]) {
+      expect(policy.watchLogs).toEqual({ enabled: false });
+      expect(Object.keys(policy)).not.toContain('watchLogs');
+      expect(Object.keys({ ...policy })).not.toContain('watchLogs');
+      expect(JSON.parse(JSON.stringify(policy))).not.toHaveProperty('watchLogs');
+      expect(Object.isFrozen(policy)).toBe(true);
+    }
+  });
+
   it('keeps the revision with a default watchLogs block', () => {
     // Every resolved policy carries the default block, so a policy without the setting and one
     // with only the default block hash the same canonical JSON.
