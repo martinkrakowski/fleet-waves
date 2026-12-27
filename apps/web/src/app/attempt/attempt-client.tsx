@@ -31,6 +31,7 @@ import { isAttemptOffline } from "./attempt-actions";
 import { announcementOn, attemptWrites, useAttemptWrite } from "./attempt-write-state";
 import { LiveAttemptRecord } from "./components/live-attempt-record";
 import { LiveOperationsCard } from "./components/live-operations-card";
+import { LiveTailPane } from "./components/live-tail-pane";
 import { AttemptHeader } from "./components/attempt-header";
 import { RunnerFactsGrid } from "./components/runner-facts-grid";
 import { AttemptLifecycleStepper } from "./components/attempt-lifecycle-stepper";
@@ -199,6 +200,12 @@ function renderRecord(
             attemptId={data.attemptId}
             observedAtIso={data.observedAtIso}
           />
+          <LiveTailPane
+            key={data.attemptId}
+            attemptId={data.attemptId}
+            recordedState={data.attempt.state}
+            onCopied={onCopied}
+          />
         </>
       );
     case "unknown":
@@ -224,6 +231,12 @@ function renderRecord(
             panel={context.journal}
             attemptId={data.attemptId}
             observedAtIso={data.observedAtIso}
+          />
+          <LiveTailPane
+            key={data.attemptId}
+            attemptId={data.attemptId}
+            recordedState={null}
+            onCopied={onCopied}
           />
         </>
       );
