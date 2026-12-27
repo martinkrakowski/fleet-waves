@@ -200,7 +200,7 @@ describe('SeatHealthStoreAdapter', () => {
 
   it('keeps the newest time of a cleared key and drops the oldest keys above 64', async () => {
     const entries = range(66).map((n) => clearedAt(n, later(n)));
-    const cleared = [...entries.toReversed(), clearedAt(0, later(100)), clearedAt(65, later(1))];
+    const cleared = [...[...entries].reverse(), clearedAt(0, later(100)), clearedAt(65, later(1))];
     expect(await store.save(0, { marks: [], cleared })).toEqual({ outcome: 'saved' });
     const expected = [...entries.slice(3), clearedAt(0, later(100))];
     expect(await store.load()).toMatchObject({ outcome: 'ok', state: { cleared: expected } });
