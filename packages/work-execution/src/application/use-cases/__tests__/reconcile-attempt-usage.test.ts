@@ -1,6 +1,6 @@
 import { types } from 'node:util';
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { CollectAttemptArtifactsUseCase } from '../CollectAttemptArtifactsUseCase.use-case.js';
 import { ReconcileAttemptUseCase } from '../ReconcileAttemptUseCase.use-case.js';
@@ -19,6 +19,7 @@ import type { ExecutionRunnerPort } from '../../ports/out/ExecutionRunnerPort.ou
 import type { LaneUsageLogAppendResult } from '../../ports/out/LaneUsageLogPort.out-port.js';
 import type { SpendLedgerAppendResult } from '../../ports/out/SpendLedgerPort.out-port.js';
 import type { UsagePort } from '../../ports/out/UsagePort.out-port.js';
+import { SpendLedgerFileAdapter } from '../../../infrastructure/adapters/SpendLedgerFileAdapter.adapter.js';
 
 const NOW_ISO = '2026-12-27T10:00:00.000Z';
 const ATTEMPT_ID = 'attempt-1';
@@ -111,7 +112,13 @@ class SpendLedgerFake {
     if (this.mode === 'refuse') {
       return { outcome: 'refused', reason: 'store-unreadable' };
     }
-    if (this.rows.some((stored) => stored.attemptId === row.attemptId)) {
+    // One file per month, as the real ledger: only the row's own month is searched.
+    if (
+      this.rows.some(
+        (stored) =>
+          stored.attemptId === row.attemptId && stored.month === row.month,
+      )
+    ) {
       return { outcome: 'duplicate' };
     }
     this.rows.push(row);
@@ -222,7 +229,23 @@ function collectionRequest() {
   };
 }
 
+/** The attempt ids the real ledger holds for one month. */
+async function bookedIn(
+  ledger: SpendLedgerFileAdapter,
+  month: string,
+): Promise<string[]> {
+  const read = await ledger.readMonth(month);
+  if (read.outcome !== 'read') {
+    throw new Error(`expected a readable month, got ${read.reason}`);
+  }
+  return read.rows.map((row) => row.attemptId);
+}
+
 describe('reconcile attempt usage', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('records usage when an attempt ends', async () => {
     const repo = attemptRepo(attempt());
     const journal = actionJournal();
@@ -347,6 +370,8 @@ describe('reconcile attempt usage', () => {
       attemptId: ATTEMPT_ID,
       nowIso: NOW_ISO,
     });
+    expect(spendLedger.rows.map((row) => row.attemptId)).toEqual([ATTEMPT_ID]);
+
     const collected = await new CollectAttemptArtifactsUseCase({
       ...deps,
       artifactPort: collectingArtifactPort(),
@@ -354,6 +379,84 @@ describe('reconcile attempt usage', () => {
 
     expect(collected.outcome).toBe('collected');
     expect(spendLedger.rows).toHaveLength(1);
+  });
+
+  it.each([
+    {
+      name: 'ended before and collected after the month boundary',
+      createdAtIso: '2026-12-31T22:00:00.000Z',
+      reconciledAtIso: '2026-12-31T23:59:59.999Z',
+      collectedAtIso: '2027-01-01T00:00:00.000Z',
+    },
+    {
+      name: 'created before and ended after the month boundary',
+      createdAtIso: '2026-12-31T23:59:59.999Z',
+      reconciledAtIso: '2027-01-01T00:00:00.000Z',
+      collectedAtIso: '2027-01-01T00:10:00.000Z',
+    },
+    {
+      name: 'created at an instant written without milliseconds',
+      createdAtIso: '2026-12-31T22:00:00Z',
+      reconciledAtIso: '2026-12-31T23:59:59.999Z',
+      collectedAtIso: '2027-01-01T00:00:00.000Z',
+    },
+  ])(
+    'books an attempt once, in the month it was created: $name',
+    async ({ createdAtIso, reconciledAtIso, collectedAtIso }) => {
+      vi.useFakeTimers({ toFake: ['Date'], now: new Date(collectedAtIso) });
+      const spendLedger = new SpendLedgerFileAdapter();
+      const deps = {
+        attemptRepo: attemptRepo(attempt({ createdAtIso })),
+        journal: actionJournal(),
+        runner: endingRunner(),
+        usage: measuringUsage(),
+        spendLedger,
+        isProxy: types.isProxy,
+      };
+
+      await new ReconcileAttemptUseCase(deps).reconcileAttempt({
+        attemptId: ATTEMPT_ID,
+        nowIso: reconciledAtIso,
+      });
+      expect(await bookedIn(spendLedger, '2026-12')).toEqual([ATTEMPT_ID]);
+      expect(await bookedIn(spendLedger, '2027-01')).toEqual([]);
+
+      const collected = await new CollectAttemptArtifactsUseCase({
+        ...deps,
+        artifactPort: collectingArtifactPort(),
+      }).collectAttemptArtifacts(collectionRequest());
+
+      expect(collected.outcome).toBe('collected');
+      expect(await bookedIn(spendLedger, '2026-12')).toEqual([ATTEMPT_ID]);
+      expect(await bookedIn(spendLedger, '2027-01')).toEqual([]);
+    },
+  );
+
+  it('a collection that books first uses the month the attempt was created', async () => {
+    vi.useFakeTimers({
+      toFake: ['Date'],
+      now: new Date('2027-01-01T00:00:00.000Z'),
+    });
+    const spendLedger = new SpendLedgerFileAdapter();
+
+    const collected = await new CollectAttemptArtifactsUseCase({
+      attemptRepo: attemptRepo(
+        attempt({
+          state: 'ended',
+          createdAtIso: '2026-12-31T22:00:00.000Z',
+          completionReceipt: completionReceipt(),
+        }),
+      ),
+      journal: actionJournal(),
+      artifactPort: collectingArtifactPort(),
+      usage: measuringUsage(),
+      spendLedger,
+      isProxy: types.isProxy,
+    }).collectAttemptArtifacts(collectionRequest());
+
+    expect(collected.outcome).toBe('collected');
+    expect(await bookedIn(spendLedger, '2026-12')).toEqual([ATTEMPT_ID]);
+    expect(await bookedIn(spendLedger, '2027-01')).toEqual([]);
   });
 
   it('a later collection still writes the usage row with its outcome', async () => {
