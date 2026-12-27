@@ -8,8 +8,9 @@ import { isRecord } from "../setup-client";
 import type { SetupRecommendation, SetupSeat, SetupSeatRole } from "../setup-types";
 import {
   applyRecommendation,
+  MAX_CANDIDATE_DEPTH,
   matchSeatViolations,
-  readSeats,
+  readCandidateSeats,
   recommendationView,
   setUseFreeSeats,
   updateSeat,
@@ -176,13 +177,17 @@ export function StepSeats({
   recommending,
   violations,
 }: StepSeatsProps) {
-  const read = readSeats(JSON.stringify(draft.candidate));
+  const read = readCandidateSeats(draft.candidate);
   if (!read.ok) {
-    return createElement(Banner, { tone: "danger", title: "This step cannot show the seats of the draft." });
+    return createElement(
+      Banner,
+      { tone: "danger", title: "This step cannot show the seats of the draft." },
+      read.reason === "too-deep" ? `The draft is nested deeper than ${MAX_CANDIDATE_DEPTH} levels.` : undefined,
+    );
   }
   const { candidate, seats } = read;
   const matched = matchSeatViolations(violations, seats);
-  const view = recommendationView(recommendation, recommendError, seats);
+  const view = recommendationView(recommendation, recommendError, candidate);
   const reasons = view.kind === "catalogue" ? view.reasons : {};
   const useFreeSeats = !isRecord(candidate.policy) || candidate.policy.useFreeSeats !== false;
   const apply = (next: Candidate) =>
