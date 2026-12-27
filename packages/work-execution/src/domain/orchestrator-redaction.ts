@@ -17,6 +17,9 @@
  * - bare and quoted secret, api key, access key, private key and signing key
  *   names before `:`, in camel, kebab, snake or spaced spelling;
  * - `Basic` credentials after an `Authorization` name, quoted or not.
+ * A double quote, a single quote and a backtick all count as quotes. The
+ * assignment rules read a backtick value up to the first blank; the rest of it,
+ * up to its closing backtick, is removed right after them.
  * A `case 'name':` label followed by a line end, a brace or a bare statement
  * keyword stays. Other forms are not read: a list or an object as the value, a
  * value on the next line, a name with other punctuation in it, or a name spelled
@@ -128,7 +131,7 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   // Only after an authorization name, so the plain word "basic" stays.
   frozenRule(
     'basic-credential',
-    /\bBasic(?<=\bAuthorization[\\"'\]]{0,64}[ \t]{0,64}[:=][ \t]{0,64}[\\"']{0,64}Basic)[ \t]{1,64}[A-Za-z0-9+/=_-]{4,512}/i,
+    /\bBasic(?<=\bAuthorization[\\"'`\]]{0,64}[ \t]{0,64}[:=][ \t]{0,64}[\\"'`]{0,64}Basic)[ \t]{1,64}[A-Za-z0-9+/=_-]{4,512}/i,
     /[A-Za-z0-9+/=_-]/,
   ),
   frozenNamedValueRule('named-value'),
@@ -325,7 +328,7 @@ function isBackslash(character: string): boolean {
 }
 
 function isQuote(character: string): boolean {
-  return character === '"' || character === "'";
+  return character === '"' || character === "'" || character === '`';
 }
 
 /** The last index at or before `index` whose character does not satisfy `accepts`. */
@@ -452,7 +455,9 @@ function applyNamedValueRule(text: string, rule: OrchestratorRedactionRule): { r
     let value: AssignmentValue = { end: unquotedEnd, overlong: false };
     if (slashes > 0) {
       value = consumeEscapedQuotedValue(text, start + slashes + 1, text.charAt(start + slashes), slashes);
-    } else if (slashes === 0 || start >= unquotedEnd) {
+    } else if (slashes === 0) {
+      value = consumeQuotedAssignmentValue(text, start, text.charAt(start));
+    } else if (start >= unquotedEnd) {
       value = consumeAssignmentValue(text, start);
     }
     if (value.overlong) {
@@ -470,6 +475,57 @@ function applyNamedValueRule(text: string, rule: OrchestratorRedactionRule): { r
     pattern.lastIndex = slashes < 0 ? start : value.end;
   }
   return { text: count === 0 ? text : `${parts.join('')}${text.slice(cursor)}`, count };
+}
+
+/**
+ * Stands after a marker, with the opening backtick behind it, while the rest of
+ * a backtick value is still in the text. The assignment rules treat it as an
+ * ordinary character, so they match exactly what they match without it.
+ */
+const OPEN_VALUE = '\uE000';
+const OPEN_VALUE_PATTERN = /\uE000(\\{0,64})`/g;
+
+/** The open-value mark for an assignment value that ends at `end`, or nothing when it is complete. */
+function openValueMark(text: string, start: number, end: number): string {
+  const slashes = openingSlashes(text, start);
+  if (slashes < 0 || slashes > 64 || text.charAt(start + slashes) !== '`') {
+    return '';
+  }
+  const value =
+    slashes === 0
+      ? consumeQuotedAssignmentValue(text, start, '`')
+      : consumeEscapedQuotedValue(text, start + slashes + 1, '`', slashes);
+  return value.end > end ? `${OPEN_VALUE}${text.slice(start, start + slashes + 1)}` : '';
+}
+
+/** The last open-value mark inside a span that a later rule replaces. */
+function carriedMark(span: string): string {
+  return span.includes(OPEN_VALUE) ? ([...span.matchAll(OPEN_VALUE_PATTERN)].at(-1)?.[0] ?? '') : '';
+}
+
+/** Removes the rest of every open backtick value with its mark; an overlong one fails closed. */
+function closeOpenValues(text: string): string {
+  if (!text.includes(OPEN_VALUE)) {
+    return text;
+  }
+  const pattern = new RegExp(OPEN_VALUE_PATTERN.source, 'g');
+  const parts: string[] = [];
+  let cursor = 0;
+  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+    const slashes = match[1]?.length ?? 0;
+    const start = match.index + match[0].length;
+    const value =
+      slashes === 0
+        ? consumeQuotedAssignmentValue(text, start - 1, '`')
+        : consumeEscapedQuotedValue(text, start, '`', slashes);
+    if (value.overlong) {
+      return '[redacted:named-value]';
+    }
+    parts.push(text.slice(cursor, match.index));
+    cursor = value.end;
+    pattern.lastIndex = value.end;
+  }
+  return `${parts.join('')}${text.slice(cursor)}`;
 }
 
 const MAX_URL_SCHEME_LENGTH = 64;
@@ -594,7 +650,7 @@ function consumeCredentialUrl(text: string, start: number): CredentialUrl {
  * text alone and move the scan on, or fail the whole text closed.
  */
 type RuleStep =
-  | { readonly kind: 'redact'; readonly start: number; readonly end: number; readonly next: number }
+  | { readonly kind: 'redact'; readonly start: number; readonly end: number; readonly next: number; readonly mark?: string }
   | { readonly kind: 'skip'; readonly next: number }
   | { readonly kind: 'fail-closed' };
 
@@ -652,7 +708,8 @@ function assignmentStep(rule: OrchestratorRedactionRule, text: string, match: Re
   if (value.overlong) {
     return { kind: 'fail-closed' };
   }
-  return redactStep(header.nameStart, value.end, value.end);
+  const mark = openValueMark(text, header.valueStart, value.end);
+  return { kind: 'redact', start: header.nameStart, end: value.end, next: value.end, mark };
 }
 
 /**
@@ -706,7 +763,7 @@ function applyRule(text: string, rule: OrchestratorRedactionRule): { readonly te
       continue;
     }
     parts.push(text.slice(cursor, step.start));
-    parts.push(`[redacted:${rule.name}]`);
+    parts.push(`[redacted:${rule.name}]${step.mark || carriedMark(text.slice(step.start, step.end))}`);
     cursor = step.end;
     count += 1;
   }
@@ -767,6 +824,9 @@ export function redactOrchestratorText(text: unknown, maxBytes: unknown): Orches
     let redacted = text;
     let redactions = 0;
     for (const rule of ORCHESTRATOR_REDACTION_RULES) {
+      if (rule.name === 'basic-credential') {
+        redacted = closeOpenValues(redacted);
+      }
       const applied = applyRule(redacted, rule);
       redacted = applied.text;
       redactions += applied.count;

@@ -396,6 +396,7 @@ describe('orchestrator redaction', () => {
   it('reads long input in time that grows with its length', () => {
     const units = [
       '":', '\\', '\\":', `"${token}":`, `"${token}":a`, `${token}:\\`, `"${token}":\\"`, `x["${token}"] = `, ' ', "a '", '"a ',
+      '`:', '\\`', `\`${token}\`:`, `${token}=\`a `, `${token}=\\\`a `, `${`${token}=\`a\\ `.repeat(200)} `,
       `case '${token}': `, 'Authorization:', `Authorization:${' '.repeat(60)}`, `Authorization\\\\": `, 'Basic ', `"${token}"=a `, ']=', '[ "',
       `${`"${token}":a`.repeat(300)} `, `${`${secret}:\\`.repeat(400)} `,
     ];
@@ -412,4 +413,56 @@ describe('orchestrator redaction', () => {
       expect(long, JSON.stringify(unit.slice(0, 40))).toBeLessThan(Math.max(short, 10) * 30);
     }
   }, 60_000);
+
+  it('treats a backtick like the other quotes for names and values', () => {
+    const quotes = ['"', "'", '`'];
+    for (const left of quotes) {
+      for (const right of quotes) {
+        for (const levels of [0, 1, 2, 3]) {
+          const slashes = '\\'.repeat(2 ** levels - 1);
+          const [open, close] = [`${slashes}${left}`, `${slashes}${right}`];
+          for (const name of [password, `db ${password}`, `${apiKey}`]) {
+            const text = `see ${open}${name}${open}: ${close}two ${hidden}${close} kept`;
+            expect(redactOrchestratorText(text, 4096).text).toBe(`see ${marker} kept`);
+          }
+          const unended = `see ${open}${password}${open}: ${close}two ${hidden} x`;
+          expect(redactOrchestratorText(unended, 4096).text).toBe(`see ${marker}`);
+        }
+      }
+    }
+    expect(redactOrchestratorText(`x[\`${token}\`] = \`two ${hidden}\`; kept`, 4096).text).toBe(`x${marker}; kept`);
+    expect(redactOrchestratorText(`\`Authorization\`: \`Basic ${encoded}\``, 4096).text).toBe(
+      '`Authorization`: `[redacted:basic-credential]`',
+    );
+  });
+
+  it('redacts a backtick value with blanks after a bare name', () => {
+    for (const [name, rule] of [
+      [`${password}: `, 'password-assignment'],
+      [`SERVICE_${token.toUpperCase()}=`, 'secret-env-assignment'],
+      [`${token}: ${password}=`, 'token-assignment'],
+      [`${apiKey}: `, 'named-value'],
+    ] as const) {
+      for (const slashes of ['', '\\', '\\\\\\']) {
+        const value = `${slashes}\`two ${hidden}${slashes}\``;
+        expect(redactOrchestratorText(`${name}${value} kept`, 4096).text).toBe(`[redacted:${rule}] kept`);
+      }
+      expect(redactOrchestratorText(`${name}\`two ${hidden}`, 4096).text).toBe(`[redacted:${rule}]`);
+      const overlong = `before ${name}\`two ${'x '.repeat(2100)}${hidden}`;
+      expect(redactOrchestratorText(overlong, 4096).text).toBe(marker);
+    }
+  });
+
+  it('keeps Markdown prose around code spans', () => {
+    for (const value of [
+      'Run `yarn build`: it writes `dist`, then `yarn test` reads it.',
+      `Set the \`${token}\` field, see \`docs/a.md\`: the \`key\`: one of \`a b\`.`,
+      '`note`: `two words` and `more words`',
+    ]) {
+      expect(redactOrchestratorText(value, 4096)).toEqual({ text: value, redactions: 0, truncated: false });
+    }
+    expect(redactOrchestratorText(`Use \`${password}\`: \`a b\`, then \`c d\` and \`e\`.`, 4096).text).toBe(
+      `Use ${marker}, then \`c d\` and \`e\`.`,
+    );
+  });
 });
