@@ -300,6 +300,9 @@ while [ ! -s "$REPLAY_WORK/tick-a.out.rc" ] && [ ! -s "$REPLAY_WORK/tick-b.out.r
   sleep 0.1
   waited=$((waited + 1))
 done
+ended=0
+for stem in a b; do [ ! -s "$REPLAY_WORK/tick-$stem.out.rc" ] || ended=$((ended + 1)); done
+expect 'concurrent ticks: one tick has ended while the other still waits for the forge (within 90 s)' "$ended" 1
 : >"$GH_DIR/graphql.go"
 wait "$pid_a"
 wait "$pid_b"

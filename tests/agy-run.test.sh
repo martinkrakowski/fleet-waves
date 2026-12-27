@@ -413,6 +413,7 @@ rm -f "$T/ign.ready"
 IGNPID=$(sh -c '( trap "" TERM; : > "$1"; exec sleep 60 ) >/dev/null 2>&1 & echo $!' - "$T/ign.ready")
 echo "$IGNPID" >> "$T/pids"
 n=0; while [ ! -f "$T/ign.ready" ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
+[ -f "$T/ign.ready" ] || bad 'the process that ignores TERM was not ready within 30 s'
 mk_lock "$IGNPID" 'Thu Jan  1 00:00:00 2026'
 erun AGY_RUN_ABORT_WAIT=1 "$RUNSH" "$SCRIPT" --abort --dir "$WT"
 check 'abort escalates to SIGKILL when a matching process ignores TERM (0)' '[ "$(rc)" = 0 ] && ! kill -0 "$IGNPID" 2>/dev/null && grep -q "did not stop in 1 s; killed" "$T/e" && [ ! -f "$LK" ]'
@@ -482,6 +483,7 @@ check 'abort issued exactly one rm of the lock, not a redundant second' '[ "$(gr
 IGN2PID=$(sh -c '( trap "" TERM; : > "$1"; exec sleep 60 ) >/dev/null 2>&1 & echo $!' - "$T/ign2.ready")
 echo "$IGN2PID" >> "$T/pids"
 n=0; while [ ! -f "$T/ign2.ready" ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
+[ -f "$T/ign2.ready" ] || bad 'the second process that ignores TERM was not ready within 30 s'
 : > "$T/rm.log"
 mk_lock "$IGN2PID" 'Thu Jan  1 00:00:00 2026'
 erun AGY_RUN_ABORT_WAIT=1 "$RUNSH" "$SCRIPT" --abort --dir "$WT"

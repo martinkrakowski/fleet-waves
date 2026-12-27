@@ -20,8 +20,9 @@ fails=0
 ok() { printf 'ok   %s\n' "$1"; }
 bad() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
 # wait_for <command>: until it succeeds, at most 120 s. Nothing here depends on how fast the host is:
-# a test waits for the state it needs, and the limit only ends a run in which it never comes.
-wait_for() { w=0; until eval "$1"; do [ "$w" -lt 1200 ] || return 1; w=$((w + 1)); sleep 0.1; done; }
+# a test waits for the state it needs, and the limit only ends a run in which it never comes. That is
+# a failure of its own. The fakes write a wait of theirs that ran out to "$T/late", checked at the end.
+wait_for() { w=0; until eval "$1"; do [ "$w" -lt 1200 ] || { bad "waited 120 s in vain for: $1"; return 1; }; w=$((w + 1)); sleep 0.1; done; }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 finish() {
   [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null
@@ -81,12 +82,15 @@ cat > "$T/server.py" <<'PY'
 import base64, http.server, json, os, sys, time, urllib.parse
 T, port = sys.argv[1], int(sys.argv[2])
 # A session file as (kind, directory); None when it is gone. The fake client writes and removes these
-# files while requests are answered, so a file that is only half written is read again.
+# files while requests are answered, so a file that is only half written is read again, for at most 30 s.
+def late(what): open(os.path.join(T, "late"), "a").write(what + "\n")
 def session(name):
+    end = time.monotonic() + 30
     while True:
         try: lines = open(os.path.join(T, "sessions", name)).read().split("\n")
         except FileNotFoundError: return None
         if len(lines) > 2: return lines[:2]
+        if time.monotonic() > end: late("the server read a half-written session file for 30 s: " + name); return None
         time.sleep(0.01)
 def sessions():
     found = ((n, session(n)) for n in sorted(os.listdir(os.path.join(T, "sessions"))))
@@ -184,8 +188,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 if do == "html": return self.send(200, "<html></html>", "text/html")
                 if do == "slow": time.sleep(4)
                 if do == "hold":  # no answer until "$T/usage/page-release" exists
-                    end = time.time() + 60
-                    while time.time() < end and not os.path.exists(os.path.join(T, "usage", "page-release")): time.sleep(0.05)
+                    end = time.monotonic() + 60
+                    while os.path.exists(sw) and not os.path.exists(os.path.join(T, "usage", "page-release")):
+                        if time.monotonic() > end: late("the server held a page for 60 s and nobody released it"); break
+                        time.sleep(0.05)
                 if do in ("chunked", "dropped"):  # no declared length: 200 MB ("chunks-sent" counts the MB taken), or 1 MB and a lost connection
                     self.protocol_version = "HTTP/1.1"; self.close_connection = True
                     self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
@@ -252,8 +258,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.send(500, '{"error":"session create failed"}')
             # "slow-create": no answer until "$T/create-go" exists.
             if os.path.exists(os.path.join(T, "slow-create")):
-                end = time.time() + 60
-                while time.time() < end and not os.path.exists(os.path.join(T, "create-go")): time.sleep(0.05)
+                end = time.monotonic() + 60
+                while os.path.exists(os.path.join(T, "slow-create")) and not os.path.exists(os.path.join(T, "create-go")):
+                    if time.monotonic() > end: late("the server held a create for 60 s and nobody released it"); break
+                    time.sleep(0.05)
             length = int(self.headers.get("Content-Length", 0))
             data = self.rfile.read(length).decode()
             try:
@@ -301,6 +309,8 @@ wait_for 'nc -z 127.0.0.1 "$P" 2>/dev/null' || { echo "fake server did not start
 cat > "$T/bin/opencode" <<'OC'
 #!/bin/sh
 [ "$1" = run ] || exit 9
+# gate <command>: until it succeeds or the test is over, at most 3 minutes
+gate() { i=0; while [ -d "$T" ] && ! eval "$1"; do [ "$i" -lt 1800 ] || { echo "the client waited 3 minutes for: $1" >> "$T/late"; return 1; }; sleep 0.1; i=$((i + 1)); done; }
 echo "$$" >> "$T/fakepids"
 n=$(( $(cat "$T/count" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$T/count"
 printf '%s\n' "$*" >> "$T/args.log"
@@ -310,12 +320,12 @@ if [ -e "$T/locked-hang" ]; then
   rm -f "$T/locked-hang"
   echo "Error: database is locked" >&2
   trap 'exit 143' TERM
-  while :; do sleep 0.1; done
+  gate false; exit 1
 fi
 # FAKE_START_TICKS: the client's start-up, during which the server knows no session yet
 i=0; while [ "$i" -lt "${FAKE_START_TICKS:-0}" ]; do sleep 0.1; i=$((i + 1)); done
 # FAKE_START_GATE: the start-up lasts until the test makes "$T/start-gate" (at most 3 minutes)
-i=0; while [ -n "${FAKE_START_GATE:-}" ] && [ -d "$T" ] && [ ! -e "$T/start-gate" ] && [ "$i" -lt 1800 ]; do sleep 0.1; i=$((i + 1)); done
+[ -z "${FAKE_START_GATE:-}" ] || gate '[ -e "$T/start-gate" ]'
 d=''; sid=''; prev=''
 for a in "$@"; do
   case "$a" in
@@ -356,18 +366,18 @@ if [ -n "${FAKE_ERROR:-}" ] && [ "$FAKE_ERROR" != none ]; then
   [ -z "${FAKE_ERROR_BUSY:-}" ] || printf 'busy\n%s\n' "$d" > "$T/sessions/$id"
   : > "$T/event-written"
   trap 'exit 143' TERM
-  while :; do sleep 0.1; done
+  gate false; exit 1
 fi
 # The readiness handshake: the server created this session as "created" (POST); the
 # client's start is exactly the moment it flips the session to "busy", which makes it
 # visible in /api/session/active. FAKE_START_TICKS delays this flip.
 printf 'busy\n%s\n' "$d" > "$T/sessions/$id"
-if [ -n "${FAKE_DEAF:-}" ]; then trap '' TERM; else trap 'exit 143' TERM; fi
+if [ -n "${FAKE_DEAF:-}" ]; then trap ': > "$T/term-seen"' TERM; else trap 'exit 143' TERM; fi
 printf '{"type":"step_start","sessionID":"%s"}\n\tline with a tab and  two spaces\n' "$id" | tee "$T/expected"
 echo "a line on stderr" >&2
 i=0; while [ "$i" -lt "${FAKE_TICKS:-0}" ]; do sleep 0.1; i=$((i + 1)); done
 # FAKE_END_GATE: the session runs until the test makes "$T/end-gate" or stops the client (at most 3 minutes)
-i=0; while [ -n "${FAKE_END_GATE:-}" ] && [ -d "$T" ] && [ ! -e "$T/end-gate" ] && [ "$i" -lt 1800 ]; do sleep 0.1; i=$((i + 1)); done
+[ -z "${FAKE_END_GATE:-}" ] || gate '[ -e "$T/end-gate" ]'
 : > "$T/ended-$id"
 rm -f "$T/sessions/$id"
 exit "${FAKE_RC:-0}"
@@ -470,9 +480,11 @@ fi
 exec "$(command -v date)" "\$@"
 DATE
 # A test that needs something to happen during one of the launcher's pauses puts "$T/hooks" first on
-# PATH and writes "$T/on-sleep-<seconds>": that pause then runs the file instead of sleeping.
+# PATH and writes "$T/on-sleep-<seconds>": that pause then runs the file instead of sleeping. In the
+# file, `until_ok <command>` waits until the command succeeds, at most 120 s.
 cat > "$T/hooks/sleep" <<HOOK
 #!/bin/sh
+until_ok() { w=0; until eval "\$1"; do [ "\$w" -lt 1200 ] || { echo "a pause waited 120 s for: \$1" >> "\$T/late"; return 1; }; w=\$((w + 1)); sleep 0.1; done; }
 if [ -e "\$T/on-sleep-\$1" ]; then . "\$T/on-sleep-\$1"; exit 0; fi
 exec "$(command -v sleep)" "\$@"
 HOOK
@@ -623,14 +635,17 @@ echo \$! > "\$T/racepid"
 echo \$! >> "\$T/pids"
 if [ -e "\$T/lsof-pid.static" ]; then cp "\$T/lsof-pid.static" "\$T/lsof-pid"; else echo \$! > "\$T/lsof-pid"; fi
 i=0
-while [ "\$i" -lt 600 ] && ! nc -z 127.0.0.1 "$((Q + 1))" 2>/dev/null; do sleep 0.1; i=\$((i + 1)); done
+until nc -z 127.0.0.1 "$((Q + 1))" 2>/dev/null; do
+  [ "\$i" -lt 600 ] || { echo "the other forward did not listen within 60 s" >> "\$T/late"; break; }
+  sleep 0.1; i=\$((i + 1))
+done
 exit 255
 SSH
 chmod +x "$T/bin/ssh"
 # The next case starts with the port free again, or it would never reach the fake ssh.
 race_over() {
   [ -s "$T/racepid" ] && kill "$(cat "$T/racepid")" 2>/dev/null
-  wait_for '! nc -z 127.0.0.1 "$((Q + 1))" 2>/dev/null' || bad "tunnel race: the port is still held after a case"
+  wait_for '! nc -z 127.0.0.1 "$((Q + 1))" 2>/dev/null'
 }
 # The port's holder must be an ssh forward of this port to OCM_HOST (Grok review of L3).
 printf 'ssh -f -N -o ExitOnForwardFailure=yes -o BatchMode=yes -L 127.0.0.1:%s:127.0.0.1:%s ocm-test-host-that-does-not-exist\n' "$((Q + 1))" "$Q" > "$T/ps-cmd"
@@ -868,11 +883,13 @@ started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pi
 kill -TERM "$pid"; wait "$bg"
 check "a session that ran before this dispatch is not aborted with it" 'grep -q "^$id " "$T/aborts" && ! grep -q "ses_OLD" "$T/aborts" && [ -e "$T/sessions/ses_OLD" ]'
 
-clear_all; c0=$(cat "$T/count")
-runbg FAKE_END_GATE=1 FAKE_DEAF=1 -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
-started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"; t0=$(date +%s)
-kill -TERM "$pid"; wait "$bg"; rc=$?; took=$(( $(date +%s) - t0 ))
-check "a client that ignores TERM does not hang the stop: killed after 10 s, exit 143" '[ "$rc" = 143 ] && [ "$took" -ge 8 ] && [ ! -e "$T/ended-$id" ]'
+# The stop's 10 s pause is where the test looks: the client has had the TERM by then and still runs.
+clear_all; rm -f "$T/term-seen" "$T/outlived"; c0=$(cat "$T/count")
+printf '%s\n' "until_ok '[ -e \"\$T/term-seen\" ]'" 'kill -0 "$(tail -n 1 "$T/fakepids")" && : > "$T/outlived"' > "$T/on-sleep-10"
+runbg PATH="$T/hooks:$T/bin:$PATH" FAKE_END_GATE=1 FAKE_DEAF=1 -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
+started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"
+kill -TERM "$pid"; wait "$bg"; rc=$?
+check "a client that ignores TERM does not hang the stop: it runs on through a pause of 10 s, then it is killed, exit 143" '[ "$rc" = 143 ] && [ -e "$T/outlived" ] && ! kill -0 "$(tail -n 1 "$T/fakepids")" 2>/dev/null && [ ! -e "$T/ended-$id" ]'
 
 # --- 6. --wait and --abort
 clear_all; busy ses_A "$D"
@@ -913,8 +930,14 @@ runbg FAKE_START_GATE=1 FAKE_END_GATE=1 -- --detach --dir "$D" "p" > /dev/null 2
 # The client has started (its count moved) and makes no session before the wait's first pause, which
 # comes after a first read that saw nothing. The second pause, after a read that saw the session, ends it.
 wait_for '[ "$(cat "$T/count")" != "$c0" ]'
-printf '%s\n' ': > "$T/start-gate"' 'until [ -e "$T/end-gate" ] || [ -n "$(ls "$T/sessions")" ]; do sleep 0.1; done' > "$T/on-sleep-8"
-printf '%s\n' ': > "$T/end-gate"' 'while [ -n "$(ls "$T/sessions")" ]; do sleep 0.1; done' > "$T/on-sleep-1"
+cat > "$T/on-sleep-8" <<'PAUSE'
+: > "$T/start-gate"
+until_ok '[ -e "$T/end-gate" ] || [ -n "$(ls "$T/sessions")" ]'
+PAUSE
+cat > "$T/on-sleep-1" <<'PAUSE'
+: > "$T/end-gate"
+until_ok '[ -z "$(ls "$T/sessions")" ]'
+PAUSE
 out=$(run PATH="$T/hooks:$T/bin:$PATH" OCM_WAIT_INTERVAL=1 OCM_WAIT_CONFIRM=8 -- --wait --dir "$D" 2>&1); rc=$?
 check "--wait started just after a dispatch, before its session exists, waits for that session to end" '[ "$rc" = 0 ] && [ "$(cat "$T/count")" != "$c0" ] && [ -e "$T/ended-ses_fake$(cat "$T/count")" ]'
 # waited >= 9 only when the first read saw nothing (8 s confirm pause) and a later one saw the session
@@ -1257,7 +1280,7 @@ swap_log() { # <ln option or nothing>
   : > "$T/swapped"
 }
 retry_run() {
-  : > "$T/locked-once"; echo 'while [ -d "$T" ] && [ ! -e "$T/swapped" ]; do sleep 0.1; done' > "$T/on-sleep-4"
+  : > "$T/locked-once"; printf '%s\n' "until_ok '[ ! -d \"\$T\" ] || [ -e \"\$T/swapped\" ]'" > "$T/on-sleep-4"
   runbg PATH="$T/hooks:$T/bin:$PATH" OCM_RETRY_SLEEP=4 -- --detach --dir "$L3" "p" > "$T/out" 2>&1; bg=$!
 }
 linked; retry_run
@@ -1481,6 +1504,8 @@ check "--help after a complete option is still help" '[ "$rc" = 0 ] && echo "$ou
 live
 out=$(run -- --abort --dir "$D" 2>&1); rc=$?
 check "--abort on its own still stops the running session" '[ "$rc" = 0 ] && [ ! -f "$T/sessions/ses_live" ]'
+
+check "no fake server, client or pause waited in vain" '[ ! -s "$T/late" ] || { cat "$T/late"; false; }'
 
 printf '%s failed\n' "$fails"
 [ "$fails" = 0 ]

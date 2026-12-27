@@ -113,7 +113,8 @@ answer_graphql() {
     exec sleep 300
   fi
   held=0
-  while [ -f "$dir/graphql.hold" ] && [ ! -e "$dir/graphql.go" ] && [ "$held" -lt 1000 ]; do
+  while [ -f "$dir/graphql.hold" ] && [ ! -e "$dir/graphql.go" ]; do
+    [ "$held" -lt 1000 ] || { echo 'fake-gh: graphql was held for 100 s and never released' >&2; exit 1; }
     sleep 0.1
     held=$((held + 1))
   done

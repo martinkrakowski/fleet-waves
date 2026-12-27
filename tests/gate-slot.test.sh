@@ -21,11 +21,11 @@ finish() {
 }
 trap finish EXIT
 # No check below depends on how fast the host is: a test waits for the state it needs, and the
-# limit only ends a run in which that state never comes.
+# limit only ends a run in which that state never comes. That is a failure of its own.
 wait_for() { # <command>: until it succeeds, at most 120 s
   n=0
   until eval "$1"; do
-    [ "$n" -lt 1200 ] || return 1
+    [ "$n" -lt 1200 ] || { bad "waited 120 s in vain for: $1"; return 1; }
     n=$((n + 1))
     sleep 0.1 2>/dev/null || sleep 1
   done

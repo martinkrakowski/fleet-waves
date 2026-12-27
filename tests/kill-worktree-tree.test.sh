@@ -55,6 +55,15 @@ wait_scan_gone() {
   done
   [ -z "$(scan_pids "$1")" ]
 }
+# Wait until the given sleep runs inside the temp root (a pid exists before its cwd is there), at most 30 s.
+wait_up() {
+  i=0
+  while [ -z "$(scan_pids "$1")" ]; do
+    [ "$i" -lt 300 ] || { bad "'$1' did not start within 30 s"; return 1; }
+    sleep 0.1 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+}
 finish() {
   # Tracked pids first, then any sleeper this test may have left (the probe's
   # grandchildren are not tracked), so a failing case never leaves orphans.
@@ -87,17 +96,8 @@ track "$sibling"
 (cd "$T/wtx" && exec sleep 1213) &
 prefix_sibling=$!
 track "$prefix_sibling"
-i=0
-while [ ! -d "/proc/$probe" ] && [ "$i" -lt 300 ]; do
-  sleep 0.1 2>/dev/null || sleep 1
-  i=$((i + 1))
-done
 # Both sleeps must exist before the kill run, or the count is not 3.
-i=0
-while { [ -z "$(scan_pids 'sleep 1207')" ] || [ -z "$(scan_pids 'sleep 1208')" ]; } && [ "$i" -lt 300 ]; do
-  sleep 0.1 2>/dev/null || sleep 1
-  i=$((i + 1))
-done
+for n in 1207 1208 1209 1213; do wait_up "sleep $n"; done
 out=$(sh "$SCRIPT" "$T/wt" 1)
 rc=$?
 if [ "$rc" -eq 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = 'killed=3' ]; then
@@ -119,11 +119,7 @@ wait_gone "$prefix_sibling" || true
 (cd "$T/wt/sub" && exec sh -c 'trap "" TERM; sleep 1210') &
 stubborn=$!
 track "$stubborn"
-i=0
-while [ ! -d "/proc/$stubborn" ] && [ "$i" -lt 300 ]; do
-  sleep 0.1 2>/dev/null || sleep 1
-  i=$((i + 1))
-done
+wait_up 'sleep 1210'
 out=$(sh "$SCRIPT" "$T/wt" 1)
 if [ "$?" -eq 0 ] && wait_gone "$stubborn" && wait_scan_gone 'sleep 1210'; then
   ok 'a TERM-ignoring process is gone after the grace'
@@ -136,11 +132,7 @@ fi
 sym_sleeper=$!
 track "$sym_sleeper"
 ln -s "$T/wt" "$T/wt-link"
-i=0
-while [ ! -d "/proc/$sym_sleeper" ] && [ "$i" -lt 300 ]; do
-  sleep 0.1 2>/dev/null || sleep 1
-  i=$((i + 1))
-done
+wait_up 'sleep 1211'
 out=$(sh "$SCRIPT" "$T/wt-link" 1)
 if [ "$?" -eq 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = 'killed=1' ] && wait_gone "$sym_sleeper"; then
   ok 'a symlinked worktree path still kills'
@@ -152,11 +144,7 @@ fi
 (cd "$T/wt space" && exec sleep 1212) &
 spaced_sleeper=$!
 track "$spaced_sleeper"
-i=0
-while [ ! -d "/proc/$spaced_sleeper" ] && [ "$i" -lt 300 ]; do
-  sleep 0.1 2>/dev/null || sleep 1
-  i=$((i + 1))
-done
+wait_up 'sleep 1212'
 out=$(sh "$SCRIPT" "$T/wt space" 1)
 if [ "$?" -eq 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = 'killed=1' ] && wait_gone "$spaced_sleeper"; then
   ok 'a worktree path containing a space kills'
@@ -169,11 +157,7 @@ fi
 (cd "$T/wt[1]" && exec sleep 1214) &
 glob_sleeper=$!
 track "$glob_sleeper"
-i=0
-while [ ! -d "/proc/$glob_sleeper" ] && [ "$i" -lt 300 ]; do
-  sleep 0.1 2>/dev/null || sleep 1
-  i=$((i + 1))
-done
+wait_up 'sleep 1214'
 out=$(sh -c "$(cat "$SCRIPT")" kill-worktree-tree "$T/wt[1]" 1)
 if [ "$?" -eq 0 ] && [ "$(printf '%s\n' "$out" | tail -n 1)" = 'killed=1' ] && wait_gone "$glob_sleeper"; then
   ok 'a glob-character path through sh -c <text> kills exactly one'
