@@ -4001,6 +4001,12 @@ function parseBoardPolicy(
     BOARD_BOUNDS.forgeSyncMinutes,
     errors,
   );
+  const stallMultiplier = readBoardMinutes(
+    value,
+    'stallMultiplier',
+    BOARD_BOUNDS.stallMultiplier,
+    errors,
+  );
   if (errors.length !== before) {
     return undefined;
   }
@@ -4009,6 +4015,7 @@ function parseBoardPolicy(
     ...(declarationTtlMinutes !== undefined ? { declarationTtlMinutes } : {}),
     ...(doneWindowDays !== undefined ? { doneWindowDays } : {}),
     ...(forgeSyncMinutes !== undefined ? { forgeSyncMinutes } : {}),
+    ...(stallMultiplier !== undefined ? { stallMultiplier } : {}),
   };
 }
 
