@@ -318,7 +318,7 @@ function renderHead(): ReactElement {
 }
 
 function renderShell(content: ReactNode): ReactElement {
-  return createElement("main", { className: styles.page }, renderHead(), content);
+  return createElement("div", { className: styles.page }, renderHead(), content);
 }
 
 function renderUnready(load: Unready): ReactElement {
@@ -382,7 +382,7 @@ type EditorProps = {
 function renderEditor(props: EditorProps): ReactElement {
   const { load, draft, draftNotKept, view, seats, onChange, onMove } = props;
   return createElement(
-    "main",
+    "div",
     { className: styles.page },
     renderHead(),
     createElement(
