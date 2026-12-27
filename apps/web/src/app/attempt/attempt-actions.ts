@@ -436,7 +436,7 @@ export function actionDisabledReason(
 /**
  * W5b: the acceptance write sender, injectable for tests. The default sends
  * through `postWriteOperation` (the same-origin `/api/write` proxy) with a
- * five-second request timeout — the browser never calls `/v1` directly.
+ * 150-second request timeout — the browser never calls `/v1` directly.
  */
 export type AcceptanceSend = (input: {
   operationId: string;

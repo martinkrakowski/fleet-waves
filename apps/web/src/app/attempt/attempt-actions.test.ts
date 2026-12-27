@@ -347,11 +347,11 @@ describe("parseActionResponse", () => {
     }
   });
 
-  it("treats a null-status timeout payload as unknown, never error or completed", () => {
+  it("reads an action with no answer within its limit as unknown", () => {
     const reason = "The operation was aborted due to timeout";
     expect(parseActionResponse("stop", null, { error: reason })).toEqual({
       status: "unknown",
-      reason: timeLimitReason(150_000),
+      reason: timeLimitReason(WRITE_LIMIT_MS.stop),
     });
   });
 
