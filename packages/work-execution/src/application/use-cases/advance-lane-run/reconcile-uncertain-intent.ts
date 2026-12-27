@@ -10,10 +10,11 @@
  */
 
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
-import type { PullRequestRef } from '../../ports/out/ForgeReadPort.out-port.js';
+import type { ForgeReadPort, PullRequestRef } from '../../ports/out/ForgeReadPort.out-port.js';
 import { classifyInterruptedIntent } from '../../../domain/lane-run-uncertain.js';
 import type { InterruptedIntentObservation } from '../../../domain/lane-run-uncertain.js';
 import { MERGE_QUEUE_ENTRY_STATES } from '../../../domain/merge-queue-records.js';
+import { matchLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
@@ -201,12 +202,49 @@ async function observeInterruptedStep(
   return 'unavailable';
 }
 
+/** What one pull request read established: the pull request with its full head, none, or nothing. */
+type PullRequestObservation =
+  | { readonly kind: 'found'; readonly headSha: string; readonly state: unknown; readonly onRunBase: boolean }
+  | { readonly kind: 'not-found' }
+  | { readonly kind: 'unavailable' };
+
 /**
- * `push`: the remote PR's head is the proof. A found same-repository PR whose
- * 40-hex head matches the run's head proves the push landed; a clean not-found
- * or another head proves it did not; everything else (absent reader, throw,
- * timeout, `unavailable`, null, malformed or getter-backed answer, a
- * cross-repository PR) is unobservable.
+ * One bounded `readPullRequest` read. Only a same-repository pull request with
+ * a 40-hex head and a named base is `found`; a throw, a timeout and a
+ * malformed, getter-backed or cross-repository answer are `unavailable`.
+ */
+async function observePullRequest(
+  forgeRead: ForgeReadPort,
+  record: LaneRunRecord,
+  ref: PullRequestRef,
+): Promise<PullRequestObservation> {
+  let raw: unknown;
+  try {
+    raw = await boundedRead(() => forgeRead.readPullRequest({ ref }));
+  } catch {
+    return { kind: 'unavailable' };
+  }
+  const snapshot = snapshotEntry(raw);
+  if (snapshot?.['outcome'] === 'not-found') {
+    return { kind: 'not-found' };
+  }
+  const pullRequest = snapshot?.['outcome'] === 'found' ? snapshotEntry(snapshot['pullRequest']) : null;
+  if (pullRequest === null || pullRequest['isCrossRepository'] !== false) {
+    return { kind: 'unavailable' };
+  }
+  const headSha = pullRequest['headSha'];
+  const base = matchLaneRunBaseBranch(record, pullRequest['baseRef']);
+  if (typeof headSha !== 'string' || !HEX_40_PATTERN.test(headSha) || base === 'unreadable') {
+    return { kind: 'unavailable' };
+  }
+  return { kind: 'found', headSha, state: pullRequest['state'], onRunBase: base === 'run-base' };
+}
+
+/**
+ * `push`: the remote PR's head is the proof. A found same-repository PR on the
+ * run's base branch whose 40-hex head matches the run's head proves the push
+ * landed; a clean not-found, another head or another base does not; everything
+ * else (see `observePullRequest`) is unobservable.
  */
 async function observePush(
   ctx: AdvanceStepContext,
@@ -222,33 +260,12 @@ async function observePush(
   if (ref.kind === 'branch' && ref.branchName === '') {
     return 'unavailable';
   }
-  let raw: unknown;
-  try {
-    raw = await boundedRead(() => forgeRead.readPullRequest({ ref }));
-  } catch {
+  const pullRequest = await observePullRequest(forgeRead, record, ref);
+  if (pullRequest.kind === 'unavailable') {
     return 'unavailable';
   }
-  const snapshot = snapshotEntry(raw);
-  if (snapshot === null) {
-    return 'unavailable';
-  }
-  if (snapshot['outcome'] === 'not-found') {
+  if (pullRequest.kind === 'not-found') {
     return 'proves-not-done';
-  }
-  if (snapshot['outcome'] !== 'found') {
-    return 'unavailable';
-  }
-  const pullRequest = snapshotEntry(snapshot['pullRequest']);
-  if (pullRequest === null) {
-    return 'unavailable';
-  }
-  const isCrossRepository = pullRequest['isCrossRepository'];
-  if (isCrossRepository !== false) {
-    return 'unavailable';
-  }
-  const headSha = pullRequest['headSha'];
-  if (typeof headSha !== 'string' || !HEX_40_PATTERN.test(headSha)) {
-    return 'unavailable';
   }
   // The full collected head decides: a remote SHA sharing only the key's
   // 12-hex prefix is a different commit, never proof of done. Without a
@@ -259,7 +276,7 @@ async function observePush(
   if (typeof collectedHead !== 'string' || !HEX_40_PATTERN.test(collectedHead)) {
     return 'unavailable';
   }
-  return headSha === collectedHead ? 'proves-done' : 'proves-not-done';
+  return pullRequest.onRunBase && pullRequest.headSha === collectedHead ? 'proves-done' : 'proves-not-done';
 }
 
 /** What one merge-queue read established about the run's head. */
@@ -374,7 +391,7 @@ async function queueEntryAtHead(
   return { kind: 'absent' };
 }
 
-/** One `readPullRequest` read: whether the same-repository PR is merged at exactly `headSha`. */
+/** One `readPullRequest` read: whether the same-repository PR is merged into the run's base branch at exactly `headSha`. */
 async function pullRequestMergedAtHead(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
@@ -389,38 +406,14 @@ async function pullRequestMergedAtHead(
   if (ref.kind === 'branch' && ref.branchName === '') {
     return 'not-wired';
   }
-  let raw: unknown;
-  try {
-    raw = await boundedRead(() => forgeRead.readPullRequest({ ref }));
-  } catch {
+  const pullRequest = await observePullRequest(forgeRead, record, ref);
+  if (pullRequest.kind === 'unavailable') {
     return 'unavailable';
   }
-  const snapshot = snapshotEntry(raw);
-  if (snapshot === null) {
-    return 'unavailable';
-  }
-  if (snapshot['outcome'] === 'not-found') {
+  if (pullRequest.kind === 'not-found') {
     return 'not-done';
   }
-  if (snapshot['outcome'] !== 'found') {
-    return 'unavailable';
-  }
-  const pullRequest = snapshotEntry(snapshot['pullRequest']);
-  if (pullRequest === null) {
-    return 'unavailable';
-  }
-  const isCrossRepository = pullRequest['isCrossRepository'];
-  if (isCrossRepository !== false) {
-    return 'unavailable';
-  }
-  const prHead = pullRequest['headSha'];
-  if (typeof prHead !== 'string' || !HEX_40_PATTERN.test(prHead)) {
-    return 'unavailable';
-  }
-  if (pullRequest['state'] === 'merged' && prHead === headSha) {
-    return 'done';
-  }
-  return 'not-done';
+  return pullRequest.onRunBase && pullRequest.state === 'merged' && pullRequest.headSha === headSha ? 'done' : 'not-done';
 }
 
 /**
