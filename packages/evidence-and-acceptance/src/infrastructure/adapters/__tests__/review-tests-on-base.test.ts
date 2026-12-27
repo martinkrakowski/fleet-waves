@@ -153,10 +153,8 @@ async function runTransportDirectly(fixture: Fixture, request: RunIndependentRev
   return prompts[0] ?? '';
 }
 
-const judged = (passing: readonly string[]): ((headSha: string) => Promise<unknown>) => async () => ({
-  state: 'judged',
-  passing,
-});
+const judged = (passing: readonly string[]): ((headSha: string) => Promise<unknown>) => async () =>
+  JSON.stringify({ state: 'judged', passing });
 
 /** The report's one read answers `first`; every later read — the transport's own — answers `DIFF`. */
 function readDiffAnsweringFirst(
@@ -245,7 +243,7 @@ describe('the tests-on-base report of the router', () => {
     const failing = makeFixture({ answer: async () => {
       throw new Error('the run broke');
     } });
-    const malformed = makeFixture({ answer: async () => ({ state: 'judged' }) });
+    const malformed = makeFixture({ answer: async () => '{"state":"judged"}' });
     for (const fixture of [failing, malformed]) {
       const { prompt, result } = await runReview(fixture, { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE });
       expect(prompt).toContain('could not be judged: unreadable.');
@@ -330,17 +328,19 @@ describe('the tests-on-base report of the router', () => {
   });
 
   it('passes a not-judged reason of the location through, and a word outside the fixed list reads as unknown', async () => {
-    const fixture = makeFixture({ answer: async () => ({ state: 'not-judged', reason: 'unreadable' }) });
+    const fixture = makeFixture({ answer: async () => '{"state":"not-judged","reason":"unreadable"}' });
     const { prompt } = await runReview(fixture, { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE });
     expect(prompt).toContain('could not be judged: unreadable.');
-    const odd = makeFixture({ answer: async () => ({ state: 'not-judged', reason: 'runner exploded spectacularly' }) });
+    const odd = makeFixture({
+      answer: async () => '{"state":"not-judged","reason":"runner exploded spectacularly"}',
+    });
     const oddPrompt = (await runReview(odd, { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE })).prompt;
     expect(oddPrompt).toContain('could not be judged: unknown.');
     expect(oddPrompt).not.toContain('runner exploded');
   });
 
   it('adds nothing when the answer is nothing-to-run', async () => {
-    const fixture = makeFixture({ answer: async () => ({ state: 'nothing-to-run' }) });
+    const fixture = makeFixture({ answer: async () => '{"state":"nothing-to-run"}' });
     const request: RunIndependentReviewRequest = { ...BASE_REQUEST, kind: 'code-review', reservedScope: SCOPE };
     const { prompt, result } = await runReview(fixture, request);
     expect(fixture.diffCalls).toEqual([['base-sha', request.candidateHeadSha]]);
@@ -392,12 +392,14 @@ describe('the tests-on-base report of the router', () => {
 
     it('refuses a missing field, a null and a wrong type with the typed not-judged result', async () => {
       for (const answer of [
-        async () => ({ state: 'judged' }),
-        async () => ({ state: 'not-judged' }),
-        async () => null,
-        async () => ({ state: 'judged', passing: 'no array' }),
-        async () => ({ passing: ['pins the base behaviour'] }),
-        async () => ({ state: 'judged', passing: [7] }),
+        async () => '{"state":"judged"}',
+        async () => '{"state":"not-judged"}',
+        async () => 'null',
+        async () => '{"state":"judged","passing":"no array"}',
+        async () => '{"passing":["pins the base behaviour"]}',
+        async () => '{"state":"judged","passing":[7]}',
+        async () => '{"state":"judged","passing":[],"reason":"unreadable"}',
+        async () => '{"state":"nothing-to-run","passing":[]}',
       ]) {
         const fixture = makeFixture({ answer });
         const { prompt, result } = await runReview(fixture, request);
@@ -408,16 +410,16 @@ describe('the tests-on-base report of the router', () => {
     });
 
     it('refuses an unknown key of the answer with the typed not-judged result', async () => {
-      const fixture = makeFixture({ answer: async () => ({ state: 'judged', passing: [], extra: 'x' }) });
+      const fixture = makeFixture({ answer: async () => '{"state":"judged","passing":[],"extra":"x"}' });
       const { prompt, result } = await runReview(fixture, request);
       expect(prompt).toContain('could not be judged: unreadable.');
       expect(result.result).toBe('pass');
     });
 
     it('refuses a reserved key of the answer with the typed not-judged result', async () => {
-      // JSON.parse gives the reserved name as an own data key, exactly as a hostile file would.
+      // The serialized answer carries the reserved name as an own key, exactly as a hostile file would.
       const fixture = makeFixture({
-        answer: async () => JSON.parse('{"state":"judged","passing":[],"__proto__":{"polluted":true}}'),
+        answer: async () => '{"state":"judged","passing":[],"__proto__":{"polluted":true}}',
       });
       const { prompt, result } = await runReview(fixture, request);
       expect(prompt).toContain('could not be judged: unreadable.');
@@ -426,7 +428,7 @@ describe('the tests-on-base report of the router', () => {
 
     it('refuses an array-like where the array is declared with the typed not-judged result', async () => {
       const arrayLike = { length: 2, 0: 'pins the base behaviour', 1: 'follows the added rule' };
-      const fixture = makeFixture({ answer: async () => ({ state: 'judged', passing: arrayLike }) });
+      const fixture = makeFixture({ answer: async () => JSON.stringify({ state: 'judged', passing: arrayLike }) });
       const { prompt, result } = await runReview(fixture, request);
       expect(prompt).toContain('could not be judged: unreadable.');
       expect(result.result).toBe('pass');

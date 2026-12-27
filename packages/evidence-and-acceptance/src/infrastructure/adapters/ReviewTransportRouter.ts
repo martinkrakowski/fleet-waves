@@ -35,6 +35,7 @@ import type { ReviewFallbackCode } from '../../domain/evidence-records.js';
 import { isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
 import { partitionDiff } from '../../domain/mutation-proof.js';
 import type { ReviewReservedScope } from '../../domain/review-reserved-scope.js';
+import { createCodec } from '@fleet/shared';
 import { isProxy } from 'node:util/types';
 import type { OcmReviewTransportOptions, OcmReviewTransportSpawn } from './OcmReviewTransport.adapter.js';
 import { describeApiReviewConfigProblem, isApiReviewConfigProblemCode } from './ApiReviewSettings.js';
@@ -676,61 +677,68 @@ const MAX_TESTS_ON_BASE_MATCH_LENGTH = 2_048;
 /** The length bound of one reason word. */
 const MAX_TESTS_ON_BASE_REASON_LENGTH = 64;
 
-/** Keys that must never appear as a key of the answer, whatever produced it. */
-const TESTS_ON_BASE_RESERVED_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
-
 type TestsOnBaseAnswer =
   | { readonly state: 'judged'; readonly passing: readonly string[] }
   | { readonly state: 'not-judged'; readonly reason: string }
   | { readonly state: 'nothing-to-run' };
 
+/** The one schema the serialized answer is decoded through at this boundary. */
+const TESTS_ON_BASE_ANSWER_CODEC = createCodec(
+  'evidence-and-acceptance.tests-on-base-answer',
+  {
+    kind: 'object',
+    exact: true,
+    fields: {
+      state: { kind: 'enum', values: ['judged', 'not-judged', 'nothing-to-run'] },
+      passing: {
+        optional: {
+          kind: 'array',
+          maxItems: MAX_TESTS_ON_BASE_ANSWER_TITLES,
+          items: { kind: 'string', maxLength: MAX_TESTS_ON_BASE_MATCH_LENGTH },
+        },
+      },
+      reason: { optional: { kind: 'string', maxLength: MAX_TESTS_ON_BASE_REASON_LENGTH } },
+    },
+  },
+  { isProxy },
+);
+
 /**
- * The location's answer, decoded once at this boundary by the rules of the
- * shared codec: a plain object whose exact keys are the ones its state needs.
- * Every refusal is the typed result null — the caller reports not judged with
- * `unreadable` — never a thrown error: a non-object, a string that does not
- * parse as this shape, a null, a wrong type, a missing field, an unknown key,
- * a reserved key, an array-like where the array is declared, a title list over
- * 500 entries (refused by length before any title is read) and a title or
- * reason over its bound.
+ * The location's serialized answer, parsed once and decoded once at this
+ * boundary through the shared codec: a plain object whose exact keys are the
+ * ones its state needs. Every refusal is the typed result null — the caller
+ * reports not judged with `unreadable` — never a thrown error: a non-string, a
+ * string that does not parse, a null, a wrong type, a missing field, an
+ * unknown or reserved key, an array-like where the array is declared, a title
+ * list over 500 entries (refused by length before any title is read), a title
+ * or reason over its bound, and a key that belongs to another state.
  */
 function decodeTestsOnBaseAnswer(answer: unknown): TestsOnBaseAnswer | null {
-  if (typeof answer !== 'object' || answer === null || Array.isArray(answer) || isProxy(answer)) {
+  if (typeof answer !== 'string') {
     return null;
   }
-  const record = answer as Readonly<Record<string, unknown>>;
-  const keys = Object.keys(record);
-  for (const key of keys) {
-    if (TESTS_ON_BASE_RESERVED_KEYS.has(key) || (key !== 'state' && key !== 'passing' && key !== 'reason')) {
-      return null;
-    }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(answer);
+  } catch {
+    return null;
   }
-  const state = record['state'];
-  if (state === 'nothing-to-run') {
-    return keys.includes('passing') || keys.includes('reason') ? null : { state: 'nothing-to-run' };
+  const decoded = TESTS_ON_BASE_ANSWER_CODEC.decode(parsed);
+  if (!decoded.ok) {
+    return null;
   }
-  if (state === 'not-judged') {
-    if (keys.includes('passing')) {
-      return null;
-    }
-    const reason = record['reason'];
-    return typeof reason === 'string' && reason.length <= MAX_TESTS_ON_BASE_REASON_LENGTH
-      ? { state: 'not-judged', reason }
+  const value = decoded.value;
+  if (value.state === 'nothing-to-run') {
+    return value.passing === undefined && value.reason === undefined ? { state: 'nothing-to-run' } : null;
+  }
+  if (value.state === 'not-judged') {
+    return value.passing === undefined && value.reason !== undefined
+      ? { state: 'not-judged', reason: value.reason }
       : null;
   }
-  if (state !== 'judged' || keys.includes('reason') || !keys.includes('passing')) {
-    return null;
-  }
-  const passing = record['passing'];
-  if (!Array.isArray(passing) || isProxy(passing) || passing.length > MAX_TESTS_ON_BASE_ANSWER_TITLES) {
-    return null;
-  }
-  for (const title of passing) {
-    if (typeof title !== 'string' || title.length > MAX_TESTS_ON_BASE_MATCH_LENGTH) {
-      return null;
-    }
-  }
-  return { state: 'judged', passing };
+  return value.reason === undefined && value.passing !== undefined
+    ? { state: 'judged', passing: value.passing }
+    : null;
 }
 
 /**
