@@ -1,14 +1,17 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
+import { WATCH_BUFFER_LIMITS } from '@fleet/work-execution';
 import { describe, expect, it } from 'vitest';
 
 import {
   MAX_PERMISSIONS,
   MAX_QUESTIONS,
   MAX_RESPONSE_BYTES,
+  MAX_WATCH_RESPONSE_BYTES,
   createTuiApiClient,
   exchangeSessionToken,
+  type TuiWatchResult,
 } from './api.js';
 
 const BASE = 'http://api.test';
@@ -421,6 +424,218 @@ describe('exchangeSessionToken', () => {
     expect(await exchangeSessionToken(BASE, 's', ['read'], { fetchImpl: stalled, timeoutMs: 5 })).toEqual({
       ok: false,
       reason: 'session-exchange-refused',
+    });
+  });
+});
+
+const RUN_ID = 'run-01JB0000000000000000000000';
+
+/** The standard `{ operationId, code, result }` envelope of a watch answer, as the route sends it. */
+const watchBody = (code: string, result: unknown): string =>
+  JSON.stringify({ operationId: 'op-watch', code, result });
+
+/** A watch answer that carries the `ok` outcome. */
+const okWatch = (lines: readonly string[], over: Record<string, unknown> = {}): string =>
+  watchBody('OK', { outcome: 'ok', exitCode: 0, lines, nextCursor: 7, eof: false, redactedCount: 0, ...over });
+
+type TuiWatchFailure = Extract<TuiWatchResult, { readonly ok: false }>;
+
+describe('the TUI watch client', () => {
+  it('watchRun decodes ok lines, cursor, eof, and redactedCount over GET /v1/runs/:id/watch', async () => {
+    const calls: Call[] = [];
+    const api = client(
+      fakeFetch(200, okWatch(['first line', 'second line'], { nextCursor: 12, eof: true, redactedCount: 2 }), calls),
+    );
+    const result = await api.watchRun(RUN_ID, 5);
+    expect(result).toStrictEqual({
+      ok: true,
+      lines: ['first line', 'second line'],
+      nextCursor: 12,
+      eof: true,
+      redactedCount: 2,
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(`${BASE}/v1/runs/${RUN_ID}/watch?cursor=5`);
+    expect(calls[0].init.method).toBe('GET');
+    expect(calls[0].init.body).toBeUndefined();
+    expect(calls[0].url).not.toContain(TOKEN);
+    expect((calls[0].init.headers as Record<string, string>).authorization).toBe(`Bearer ${TOKEN}`);
+    // Without a cursor the read asks for the whole retained window.
+    const whole = await client(fakeFetch(200, okWatch([]), calls)).watchRun(RUN_ID);
+    expect(whole).toStrictEqual({ ok: true, lines: [], nextCursor: 7, eof: false, redactedCount: 0 });
+    expect(calls[1].url).toBe(`${BASE}/v1/runs/${RUN_ID}/watch`);
+  });
+
+  it('watchRun refuses invalid runId, invalid cursor, missing token, oversize body, malformed body, and error statuses without throwing', async () => {
+    let called = false;
+    const spy = (async () => {
+      called = true;
+      return {} as Response;
+    }) as unknown as typeof fetch;
+    const api = client(spy);
+    expect(await api.watchRun('not-a-run-id')).toStrictEqual({ ok: false, reason: 'invalid-run-id' });
+    expect(await api.watchRun(`${RUN_ID}/../other`)).toStrictEqual({ ok: false, reason: 'invalid-run-id' });
+    expect(await api.watchRun(RUN_ID, -1)).toStrictEqual({ ok: false, reason: 'invalid-cursor' });
+    expect(await api.watchRun(RUN_ID, 1.5)).toStrictEqual({ ok: false, reason: 'invalid-cursor' });
+    expect(await api.watchRun(RUN_ID, Number.NaN)).toStrictEqual({ ok: false, reason: 'invalid-cursor' });
+    expect(await client(spy, null).watchRun(RUN_ID)).toStrictEqual({ ok: false, reason: 'missing-token' });
+    expect(await createTuiApiClient({ baseUrl: '  ', token: TOKEN, fetchImpl: spy }).watchRun(RUN_ID)).toStrictEqual({
+      ok: false,
+      reason: 'api-not-configured',
+    });
+    // Nothing was sent for a refusal the client can name by itself.
+    expect(called).toBe(false);
+
+    // A body over the watch cap is refused before it is read.
+    expect(await client(fakeFetch(200, 'x'.repeat(MAX_WATCH_RESPONSE_BYTES + 1))).watchRun(RUN_ID)).toStrictEqual({
+      ok: false,
+      reason: 'response-too-large',
+    });
+    // A body that is not JSON at all is an unreadable answer, not a watch answer.
+    expect(await client(fakeFetch(200, '<html>')).watchRun(RUN_ID)).toStrictEqual({
+      ok: false,
+      reason: 'invalid-response',
+    });
+
+    // A body that is JSON but not the watch envelope is refused, whatever it holds.
+    const malformed: ReadonlyArray<readonly [string, string]> = [
+      ['a body that is not an object', '[]'],
+      ['a missing result', '{"operationId":"op-watch","code":"OK"}'],
+      ['a null result', '{"operationId":"op-watch","code":"OK","result":null}'],
+      [
+        'a missing lines field',
+        '{"operationId":"op-watch","code":"OK","result":{"outcome":"ok","exitCode":0,"nextCursor":1,"eof":false,"redactedCount":0}}',
+      ],
+      [
+        'a null nextCursor',
+        '{"operationId":"op-watch","code":"OK","result":{"outcome":"ok","exitCode":0,"lines":[],"nextCursor":null,"eof":false,"redactedCount":0}}',
+      ],
+      [
+        'a wrong type for eof',
+        '{"operationId":"op-watch","code":"OK","result":{"outcome":"ok","exitCode":0,"lines":[],"nextCursor":1,"eof":"no","redactedCount":0}}',
+      ],
+      [
+        'a negative redactedCount',
+        '{"operationId":"op-watch","code":"OK","result":{"outcome":"ok","exitCode":0,"lines":[],"nextCursor":1,"eof":false,"redactedCount":-1}}',
+      ],
+      [
+        'an unknown key in the result',
+        '{"operationId":"op-watch","code":"OK","result":{"outcome":"ok","exitCode":0,"lines":[],"nextCursor":1,"eof":false,"redactedCount":0,"extra":1}}',
+      ],
+      [
+        'a reserved __proto__ key in the result',
+        '{"operationId":"op-watch","code":"OK","result":{"outcome":"ok","exitCode":0,"lines":[],"nextCursor":1,"eof":false,"redactedCount":0,"__proto__":{"x":1}}}',
+      ],
+      [
+        'a reserved constructor key in the result',
+        '{"operationId":"op-watch","code":"OK","result":{"outcome":"ok","exitCode":0,"lines":[],"nextCursor":1,"eof":false,"redactedCount":0,"constructor":1}}',
+      ],
+      [
+        'a reserved prototype key in the result',
+        '{"operationId":"op-watch","code":"OK","result":{"outcome":"ok","exitCode":0,"lines":[],"nextCursor":1,"eof":false,"redactedCount":0,"prototype":1}}',
+      ],
+      [
+        'an unknown key in the envelope',
+        '{"operationId":"op-watch","code":"OK","result":{"outcome":"ok","exitCode":0,"lines":[],"nextCursor":1,"eof":false,"redactedCount":0},"extra":1}',
+      ],
+      [
+        'an array-like where the lines array is declared',
+        '{"operationId":"op-watch","code":"OK","result":{"outcome":"ok","exitCode":0,"lines":{"0":"a","length":1},"nextCursor":1,"eof":false,"redactedCount":0}}',
+      ],
+      [
+        'a line that is not a string',
+        '{"operationId":"op-watch","code":"OK","result":{"outcome":"ok","exitCode":0,"lines":[1],"nextCursor":1,"eof":false,"redactedCount":0}}',
+      ],
+      [
+        'a code that is not OK',
+        '{"operationId":"op-watch","code":"INVALID_REQUEST","result":{"outcome":"ok","exitCode":0,"lines":[],"nextCursor":1,"eof":false,"redactedCount":0}}',
+      ],
+    ];
+    for (const [label, body] of malformed) {
+      expect(await client(fakeFetch(200, body)).watchRun(RUN_ID), label).toStrictEqual({
+        ok: false,
+        reason: 'malformed-envelope',
+      });
+    }
+
+    // Every status the route can answer names its own refusal.
+    const statuses: ReadonlyArray<readonly [number, string, TuiWatchFailure]> = [
+      [
+        400,
+        watchBody('INVALID_REQUEST', { outcome: 'refused', exitCode: 1, reasonCode: 'invalid-run-id' }),
+        { ok: false, reason: 'refused' },
+      ],
+      [401, JSON.stringify({ error: 'Unauthorized' }), { ok: false, reason: 'unauthorized' }],
+      [403, JSON.stringify({ error: 'Forbidden' }), { ok: false, reason: 'forbidden' }],
+      [404, watchBody('NOT_FOUND', { outcome: 'not-found', exitCode: 1 }), { ok: false, reason: 'not-found' }],
+      [409, JSON.stringify({ error: 'Conflict' }), { ok: false, reason: 'conflict' }],
+      [
+        410,
+        watchBody('CURSOR_EXPIRED', { outcome: 'cursor-expired', exitCode: 1, earliestCursor: 4 }),
+        { ok: false, reason: 'cursor-expired', earliestCursor: 4 },
+      ],
+      [
+        410,
+        watchBody('CURSOR_EXPIRED', { outcome: 'cursor-expired', exitCode: 1 }),
+        { ok: false, reason: 'cursor-expired' },
+      ],
+      [
+        429,
+        watchBody('RATE_LIMITED', { outcome: 'budget-exhausted', exitCode: 1 }),
+        { ok: false, reason: 'budget-exhausted' },
+      ],
+      [500, watchBody('INTERNAL_ERROR', null), { ok: false, reason: 'server-error' }],
+      [501, watchBody('NOT_IMPLEMENTED', null), { ok: false, reason: 'not-implemented' }],
+      [
+        503,
+        watchBody('UNAVAILABLE', { outcome: 'unavailable', exitCode: 1, reason: 'transport-error' }),
+        { ok: false, reason: 'unavailable' },
+      ],
+      [
+        503,
+        watchBody('UNAVAILABLE', { outcome: 'unavailable', exitCode: 1, reason: 'timeout' }),
+        { ok: false, reason: 'unavailable' },
+      ],
+      [418, watchBody('TEAPOT', null), { ok: false, reason: 'unexpected-status' }],
+    ];
+    for (const [status, body, expected] of statuses) {
+      expect(await client(fakeFetch(status, body)).watchRun(RUN_ID), `status ${status}`).toStrictEqual(expected);
+    }
+  });
+
+  it('watchRun reads an answer larger than the cap of the other calls', async () => {
+    const line = 'x'.repeat(1024);
+    const body = okWatch(Array.from({ length: 400 }, () => line));
+    const bytes = new TextEncoder().encode(body).length;
+    expect(bytes).toBeGreaterThan(MAX_RESPONSE_BYTES);
+    expect(bytes).toBeLessThan(MAX_WATCH_RESPONSE_BYTES);
+    const result = await client(fakeFetch(200, body)).watchRun(RUN_ID);
+    expect(result.ok).toBe(true);
+    expect(result.ok && result.lines).toHaveLength(400);
+    expect(result.ok && result.lines[0]).toBe(line);
+    // The same answer is refused by every other call, which keeps the smaller cap.
+    expect(await client(fakeFetch(200, body)).listOpenQuestions()).toStrictEqual({
+      ok: false,
+      reason: 'response-too-large',
+    });
+  });
+
+  it('watchRun reads a whole watch window of lines', async () => {
+    const lines = Array.from({ length: WATCH_BUFFER_LIMITS.maxLines }, (_value, index) => `line ${index}`);
+    const result = await client(fakeFetch(200, okWatch(lines))).watchRun(RUN_ID);
+    expect(result.ok).toBe(true);
+    expect(result.ok && result.lines).toHaveLength(WATCH_BUFFER_LIMITS.maxLines);
+    expect(result.ok && result.lines[0]).toBe('line 0');
+    expect(result.ok && result.lines[WATCH_BUFFER_LIMITS.maxLines - 1]).toBe(
+      `line ${WATCH_BUFFER_LIMITS.maxLines - 1}`,
+    );
+  });
+
+  it('watchRun refuses an answer with more lines than the watch window holds', async () => {
+    const lines = Array.from({ length: WATCH_BUFFER_LIMITS.maxLines + 1 }, (_value, index) => `line ${index}`);
+    expect(await client(fakeFetch(200, okWatch(lines))).watchRun(RUN_ID)).toStrictEqual({
+      ok: false,
+      reason: 'malformed-envelope',
     });
   });
 });

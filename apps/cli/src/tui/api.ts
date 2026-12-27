@@ -6,11 +6,18 @@
  * every wire value is read through own-property descriptors, so a getter is
  * refused without running.
  */
+import { LANE_RUN_ID_PATTERN, WATCH_BUFFER_LIMITS } from '@fleet/work-execution';
 
 export const MAX_QUESTIONS = 128;
 export const MAX_PERMISSIONS = 128;
 export const MAX_INPUT_TEXT_CHARS = 1024;
 export const MAX_RESPONSE_BYTES = 262_144;
+/**
+ * The byte cap of one watch answer: the watch buffer holds 524288 bytes of
+ * lines, so one answer can hold twice that with its envelope and the JSON
+ * around it. Every other call keeps `MAX_RESPONSE_BYTES`.
+ */
+export const MAX_WATCH_RESPONSE_BYTES = 2 * WATCH_BUFFER_LIMITS.maxBytes + 65_536;
 const DEFAULT_TIMEOUT_MS = 5000;
 const MAX_FIELD_CHARS = 4096;
 const MAX_OPTIONS = 32;
@@ -80,6 +87,25 @@ export type VerdictResult =
   | { readonly ok: true; readonly decision: TuiVerdictDecision; readonly conflict: boolean }
   | TuiApiFailure;
 
+/** A refused watch read: the reason it failed, and the earliest usable cursor when the cursor expired. */
+export interface TuiWatchFailure {
+  readonly ok: false;
+  readonly reason: string;
+  /** Set for a cursor-expired refusal: the earliest cursor the server can still read. */
+  readonly earliestCursor?: number;
+}
+
+/** One bounded read of a lane run's output: its lines and its place in the stream. */
+export interface TuiWatchRead {
+  readonly ok: true;
+  readonly lines: readonly string[];
+  readonly nextCursor: number;
+  readonly eof: boolean;
+  readonly redactedCount: number;
+}
+
+export type TuiWatchResult = TuiWatchRead | TuiWatchFailure;
+
 export interface TuiApiClient {
   readonly listOpenQuestions: () => Promise<ListQuestionsResult>;
   readonly answerQuestion: (input: TuiAnswerInput) => Promise<AnswerQuestionResult>;
@@ -89,6 +115,8 @@ export interface TuiApiClient {
     requestId: string,
     decision: TuiVerdictDecision,
   ) => Promise<VerdictResult>;
+  /** A read-only read of a lane run's output: it never writes and never throws. */
+  readonly watchRun: (runId: string, cursor?: number) => Promise<TuiWatchResult>;
 }
 
 const fail = (reason: string): TuiApiFailure => ({ ok: false, reason });
@@ -149,12 +177,12 @@ interface BoundedText {
   readonly tooLarge: boolean;
 }
 
-/** Reads the body at most `MAX_RESPONSE_BYTES` deep: a larger body is cancelled, never buffered whole. */
-async function readBoundedText(response: Response): Promise<BoundedText> {
+/** Reads the body at most `maxBytes` deep: a larger body is cancelled, never buffered whole. */
+async function readBoundedText(response: Response, maxBytes: number): Promise<BoundedText> {
   const reader = response.body?.getReader?.();
   if (reader === undefined) {
     const text = await response.text();
-    return typeof text === 'string' && new TextEncoder().encode(text).length <= MAX_RESPONSE_BYTES
+    return typeof text === 'string' && new TextEncoder().encode(text).length <= maxBytes
       ? { text, tooLarge: false }
       : { text: '', tooLarge: typeof text === 'string' };
   }
@@ -166,7 +194,7 @@ async function readBoundedText(response: Response): Promise<BoundedText> {
       break;
     }
     total += value.byteLength;
-    if (total > MAX_RESPONSE_BYTES) {
+    if (total > maxBytes) {
       await reader.cancel().catch(() => undefined);
       return { text: '', tooLarge: true };
     }
@@ -191,6 +219,7 @@ async function send(
   path: string,
   headers: Record<string, string>,
   body: unknown,
+  maxBytes: number = MAX_RESPONSE_BYTES,
 ): Promise<RawResult> {
   const base = baseOf(options);
   if (base.length === 0) {
@@ -226,7 +255,7 @@ async function send(
   }
   let read: BoundedText;
   try {
-    read = await readBoundedText(response);
+    read = await readBoundedText(response, maxBytes);
   } catch (error) {
     const failure = fail(isAbort(error) || controller.signal.aborted ? 'request-timeout' : 'network-error');
     return typeof status === 'number' ? { ...failure, status, cutOff: true } : failure;
@@ -347,6 +376,159 @@ function parsePermission(value: unknown): TuiPermissionRequest | null {
     return null;
   }
   return { requestId, toolCode, deadlineAt };
+}
+
+/**
+ * The schema of a watch answer, read once at the boundary: the standard
+ * `{ operationId, code, result }` envelope and the exact key set of the result
+ * of the outcome it carries. The shared codec is not used here: it caps an
+ * array at 1024 items, below the 2000 lines the watch window holds, so a
+ * codec-decoded body would refuse an answer the server is allowed to send.
+ * Every value is read through its own data property, so no getter ever runs.
+ */
+
+/** The exact keys of the standard `{ operationId, code, result }` envelope of a watch answer. */
+const WATCH_ENVELOPE_KEYS: readonly string[] = ['operationId', 'code', 'result'];
+
+/**
+ * The exact keys of the watch result of the outcomes this client reads. The
+ * route projects its answer onto only the known keys of its outcome, so a
+ * result that carries more is not an answer this client can read.
+ */
+const WATCH_RESULT_KEYS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  ok: ['outcome', 'exitCode', 'lines', 'nextCursor', 'eof', 'redactedCount'],
+  'cursor-expired': ['outcome', 'exitCode', 'earliestCursor'],
+});
+
+/** Whether the value's own keys are exactly `keys`: no unknown key and no missing key. */
+function hasExactKeys(value: object, keys: readonly string[]): boolean {
+  const ownKeys = Object.keys(value);
+  if (ownKeys.length !== keys.length) {
+    return false;
+  }
+  for (const key of ownKeys) {
+    if (!keys.includes(key)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** A non-negative safe integer that is not `-0`: a counter or a cursor. */
+function isCounter(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
+}
+
+const watchFail = (reason: string): TuiWatchFailure => ({ ok: false, reason });
+
+/** The watch envelope: the standard triple and nothing else; `null` for any other body. */
+function readWatchEnvelope(json: unknown): { readonly code: string; readonly result: unknown } | null {
+  if (!isRecord(json) || !hasExactKeys(json, WATCH_ENVELOPE_KEYS)) {
+    return null;
+  }
+  const code = own(json, 'code');
+  const result = own(json, 'result');
+  if (typeof code !== 'string' || code.length === 0) {
+    return null;
+  }
+  if (result !== null && !isRecord(result)) {
+    return null;
+  }
+  return { code, result };
+}
+
+/**
+ * The lines of a watch answer: a dense array of at most
+ * `WATCH_BUFFER_LIMITS.maxLines` strings. An array-like, a hole, a line that
+ * is not a string and a longer batch are all `null`.
+ */
+function readWatchLines(value: unknown): readonly string[] | null {
+  if (!Array.isArray(value) || value.length > WATCH_BUFFER_LIMITS.maxLines) {
+    return null;
+  }
+  const lines: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    if (!Object.hasOwn(value, index)) {
+      return null;
+    }
+    const line = value[index];
+    if (typeof line !== 'string') {
+      return null;
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+
+/**
+ * The `ok` payload of a watch answer: the exact key set the route answers for
+ * that outcome, the bounded lines and the counters the cursor arithmetic needs.
+ * Anything else is `null`, never a guess.
+ */
+function readWatchOkPayload(result: unknown): TuiWatchRead | null {
+  if (!isRecord(result) || !hasExactKeys(result, WATCH_RESULT_KEYS['ok'])) {
+    return null;
+  }
+  if (own(result, 'outcome') !== 'ok' || own(result, 'exitCode') !== 0) {
+    return null;
+  }
+  const lines = readWatchLines(own(result, 'lines'));
+  if (lines === null) {
+    return null;
+  }
+  const nextCursor = own(result, 'nextCursor');
+  const eof = own(result, 'eof');
+  const redactedCount = own(result, 'redactedCount');
+  if (!isCounter(nextCursor) || typeof eof !== 'boolean' || !isCounter(redactedCount)) {
+    return null;
+  }
+  return { ok: true, lines, nextCursor, eof, redactedCount };
+}
+
+/** The earliest cursor a cursor-expired answer carries, when it carries a usable one. */
+function readEarliestCursor(result: unknown): number | null {
+  if (!isRecord(result) || !hasExactKeys(result, WATCH_RESULT_KEYS['cursor-expired'])) {
+    return null;
+  }
+  const earliest = own(result, 'earliestCursor');
+  return isCounter(earliest) ? earliest : null;
+}
+
+/**
+ * The refusal a watch status names. The status is the refusal: `503
+ * UNAVAILABLE` is an unavailable stream, `429 RATE_LIMITED` is an exhausted
+ * budget, and only a cursor-expired answer carries the earliest cursor.
+ */
+function watchStatusFailure(status: number, json: unknown): TuiWatchFailure {
+  switch (status) {
+    case 400:
+      return watchFail('refused');
+    case 401:
+      return watchFail('unauthorized');
+    case 403:
+      return watchFail('forbidden');
+    case 404:
+      return watchFail('not-found');
+    case 409:
+      return watchFail('conflict');
+    case 410: {
+      const answer = readWatchEnvelope(json);
+      const earliest = answer === null ? null : readEarliestCursor(answer.result);
+      return earliest === null
+        ? watchFail('cursor-expired')
+        : { ok: false, reason: 'cursor-expired', earliestCursor: earliest };
+    }
+    case 429:
+      return watchFail('budget-exhausted');
+    case 500:
+      return watchFail('server-error');
+    case 501:
+      return watchFail('not-implemented');
+    case 503:
+      return watchFail('unavailable');
+    default:
+      return watchFail('unexpected-status');
+  }
 }
 
 function readList<T>(
@@ -552,6 +734,39 @@ export function createTuiApiClient(options: TuiApiClientOptions): TuiApiClient {
       } catch {
         return unread;
       }
+    },
+    watchRun: async (runId: string, cursor?: number): Promise<TuiWatchResult> => {
+      // The request is checked before anything is sent: an id that names no
+      // run and a cursor that is not a counter never reach the network.
+      if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {
+        return watchFail('invalid-run-id');
+      }
+      if (cursor !== undefined && !isCounter(cursor)) {
+        return watchFail('invalid-cursor');
+      }
+      if (baseOf(options).length === 0) {
+        return watchFail('api-not-configured');
+      }
+      const headers = authHeaders(options.token, false);
+      if (headers === null) {
+        return watchFail('missing-token');
+      }
+      const path = `/v1/runs/${encodeURIComponent(runId)}/watch${cursor === undefined ? '' : `?cursor=${cursor}`}`;
+      // One watch answer can hold the whole watch window, so it gets its own
+      // byte cap; every other call keeps the smaller one.
+      const raw = await send(options, 'GET', path, headers, undefined, MAX_WATCH_RESPONSE_BYTES);
+      if (!raw.ok) {
+        return watchFail(raw.reason);
+      }
+      if (raw.response.status !== 200) {
+        return watchStatusFailure(raw.response.status, raw.response.json);
+      }
+      const answer = readWatchEnvelope(raw.response.json);
+      if (answer === null || answer.code !== 'OK') {
+        return watchFail('malformed-envelope');
+      }
+      const payload = readWatchOkPayload(answer.result);
+      return payload === null ? watchFail('malformed-envelope') : payload;
     },
   };
 }
