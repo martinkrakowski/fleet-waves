@@ -6,9 +6,9 @@ export const dynamic = "force-dynamic";
 
 export default async function ConsolePage({
   searchParams,
-}: {
+}: Readonly<{
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}>) {
   const params = await searchParams;
   const targets = readConsoleTargets(params.attempt);
   const configured = configuredApiOrigin().status === "valid";

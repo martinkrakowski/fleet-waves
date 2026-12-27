@@ -84,11 +84,11 @@ describe("error jumps when old rows are dropped", () => {
     expect(findErrorJump(later.rows, later.rows, first, false)).toBeNull();
   });
 
-  it("goes to the oldest held error when the marked row was dropped itself", () => {
+  it("goes to the oldest or the newest held error when the marked row was dropped itself", () => {
     const { later } = heldAndDropped(250);
     expect(later.rows).not.toContain(first);
     expect(findErrorJump(later.rows, later.rows, first, true)).toBe(outage);
-    expect(findErrorJump(later.rows, later.rows, first, false)).toBeNull();
+    expect(findErrorJump(later.rows, later.rows, first, false)).toBe(last);
   });
 
   it("starts at the oldest or the newest error when no row is marked", () => {

@@ -24,6 +24,13 @@
   font-size: 0.72rem;
 }
 
+.announced {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin: 0;
+}
+
 .note {
   margin: var(--space-2) 0 0;
   color: var(--text-muted);

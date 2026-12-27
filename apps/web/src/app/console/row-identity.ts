@@ -27,7 +27,8 @@ export function createRowKeys(): (row: TailRow) => string {
 /**
  * The next or previous shown error row, seen from the `marked` one. `held` is
  * every row of the buffer and `shown` those the filters leave, in the same
- * order. A marked row that is no longer held was older than every held one.
+ * order. Without a mark, or once the marked row is no longer held, a jump goes to
+ * the oldest or the newest error.
  */
 export function findErrorJump(
   held: readonly TailRow[],
@@ -36,10 +37,10 @@ export function findErrorJump(
   forward: boolean,
 ): TailRow | null {
   const errors = shown.filter((row) => isErrorRow(row));
-  if (marked === null) {
+  const from = marked === null ? -1 : held.indexOf(marked);
+  if (from === -1) {
     return (forward ? errors[0] : errors.at(-1)) ?? null;
   }
-  const from = held.indexOf(marked);
   const position = new Map(held.map((row, index) => [row, index]));
   const at = (row: TailRow): number => position.get(row) ?? -1;
   const found = forward

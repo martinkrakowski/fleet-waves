@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import {
   Button,
@@ -14,18 +14,18 @@ import {
   Switch,
 } from "@fleet/ui";
 import {
-  filterTailEvents,
   formatPlainTextCopy,
   isErrorRow,
   type ConsolePhase,
+  type ConsoleState,
   type ConsoleTargetsResult,
-  type TailBuffer,
   type TailControlFrame,
   type TailEventFrame,
   type TailEventKind,
   type TailRow,
 } from "./console-view";
 import { createRowKeys, findErrorJump } from "./row-identity";
+import { describeMissingRows, leavesEnd, visibleRows } from "./stream-view";
 import { useConsoleStream } from "./use-console-stream";
 import styles from "./console.module.css";
 
@@ -43,7 +43,7 @@ const PHASE_WORDS: Readonly<Record<ConsolePhase, string>> = {
   idle: "Idle",
   connecting: "Connecting",
   open: "Streaming",
-  offline: "Offline, retrying",
+  offline: "Offline",
   ended: "Ended",
   unavailable: "Unavailable",
 };
@@ -92,23 +92,6 @@ function emptyContent(
   );
 }
 
-function visibleRows(
-  buffer: TailBuffer,
-  attemptFilter: string,
-  kindFilter: string,
-): readonly TailRow[] {
-  const active = attemptFilter !== "" || kindFilter !== "";
-  const matched = active
-    ? new Set<TailRow>(
-        filterTailEvents(buffer, {
-          attemptId: attemptFilter === "" ? undefined : attemptFilter,
-          kind: kindFilter === "" ? undefined : (kindFilter as TailEventKind),
-        }),
-      )
-    : null;
-  return matched === null ? buffer.rows : buffer.rows.filter((row) => matched.has(row));
-}
-
 function summaryLine(row: TailEventFrame): ReactNode {
   const entries = Object.entries(row.summary);
   if (entries.length === 0) {
@@ -136,10 +119,10 @@ function eventText(row: TailEventFrame): ReactNode {
 function TailRowBody({
   row,
   onCopy,
-}: {
+}: Readonly<{
   row: TailEventFrame;
   onCopy: (row: TailRow) => void;
-}): ReactNode {
+}>): ReactNode {
   const copyable = formatPlainTextCopy(row) !== null;
   return (
     <>
@@ -162,7 +145,7 @@ function TailRowBody({
   );
 }
 
-function ControlRowBody({ row }: { row: TailControlFrame }): ReactNode {
+function ControlRowBody({ row }: Readonly<{ row: TailControlFrame }>): ReactNode {
   return (
     <div className={styles.rowMeta}>
       <span>control</span>
@@ -176,10 +159,10 @@ function ControlRowBody({ row }: { row: TailControlFrame }): ReactNode {
 function RowBody({
   row,
   onCopy,
-}: {
+}: Readonly<{
   row: TailRow;
   onCopy: (row: TailRow) => void;
-}): ReactNode {
+}>): ReactNode {
   if (row.type === "tail") {
     return <TailRowBody row={row} onCopy={onCopy} />;
   }
@@ -189,31 +172,92 @@ function RowBody({
   return <p className={styles.withheld}>Some earlier rows were dropped from the view buffer.</p>;
 }
 
+function rowClass(row: TailRow, marked: boolean): string {
+  if (marked) {
+    return `${styles.row} ${styles.activeRow}`;
+  }
+  return isErrorRow(row) ? `${styles.row} ${styles.errorRow}` : styles.row;
+}
+
+function RowList({
+  rows,
+  marked,
+  rowKey,
+  onCopy,
+}: Readonly<{
+  rows: readonly TailRow[];
+  marked: TailRow | null;
+  rowKey: (row: TailRow) => string;
+  onCopy: (row: TailRow) => void;
+}>): ReactNode {
+  return (
+    <ol className={styles.rows}>
+      {rows.map((row) => {
+        const key = rowKey(row);
+        return (
+          <li key={key} id={rowDomId(key)} className={rowClass(row, row === marked)}>
+            <RowBody row={row} onCopy={onCopy} />
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+/** Only what changes seldom is announced; the row counts change with every row. */
+function StreamCounts({
+  state,
+  held,
+  shown,
+}: Readonly<{
+  state: ConsoleState;
+  held: number | null;
+  shown: number;
+}>): ReactNode {
+  return (
+    <div className={styles.counts}>
+      <p className={styles.announced} aria-live="polite">
+        <span>{PHASE_WORDS[state.phase]}</span>
+        <span>{state.following ? "Following" : "Paused"}</span>
+        {state.malformedFrames !== 0 ? (
+          <span>{plural(state.malformedFrames, "malformed frame")}</span>
+        ) : null}
+      </p>
+      {state.newLines > 0 ? <span>{plural(state.newLines, "new line")}</span> : null}
+      {held === null ? null : <span>{plural(held, "held row")}</span>}
+      {held !== null && shown !== held ? <span>{plural(shown, "shown row")}</span> : null}
+    </div>
+  );
+}
+
 export function ConsoleClient({
   configured,
   targets: targetResult,
-}: {
+}: Readonly<{
   configured: boolean;
   targets: ConsoleTargetsResult;
-}) {
+}>) {
   const targets = targetResult.ok ? targetResult.targets : [];
   const { state, rows, setFollowing } = useConsoleStream({ targets, configured });
   const [attemptFilter, setAttemptFilter] = useState("");
-  const [kindFilter, setKindFilter] = useState("");
+  const [kindFilter, setKindFilter] = useState<TailEventKind | "">("");
   const [copyNote, setCopyNote] = useState("");
   const [errorRow, setErrorRow] = useState<TailRow | null>(null);
   const [rowKey] = useState(createRowKeys);
-  const streamRef = useRef<HTMLDivElement>(null);
+  const streamRef = useRef<HTMLElement>(null);
+  const lastTop = useRef(0);
 
-  useEffect(() => {
+  // Before the next paint, so no scroll event sees new rows below the view.
+  useLayoutEffect(() => {
     if (!state.following || rows.kind === "unknown") {
       return;
     }
     const node = streamRef.current;
     if (node !== null) {
       node.scrollTop = node.scrollHeight;
+      lastTop.current = node.scrollTop;
     }
-  }, [rows, state.following]);
+  }, [rows, state.following, attemptFilter, kindFilter]);
 
   async function copyRow(row: TailRow): Promise<void> {
     const text = formatPlainTextCopy(row);
@@ -223,7 +267,7 @@ export function ConsoleClient({
     }
     try {
       if (typeof navigator.clipboard?.writeText !== "function") {
-        throw new Error("clipboard unavailable");
+        throw new TypeError("clipboard unavailable");
       }
       await navigator.clipboard.writeText(text);
       setCopyNote("Copied row text.");
@@ -244,8 +288,10 @@ export function ConsoleClient({
     );
   }
 
+  const filter = { attemptId: attemptFilter, kind: kindFilter };
   const buffer = rows.kind === "unknown" ? null : rows.buffer;
-  const visible = buffer === null ? [] : visibleRows(buffer, attemptFilter, kindFilter);
+  const visible = buffer === null ? [] : visibleRows(buffer, filter);
+  const notice = describeMissingRows(state.phase, buffer, filter);
 
   function jumpError(forward: boolean): void {
     if (buffer === null) {
@@ -261,12 +307,15 @@ export function ConsoleClient({
 
   function pauseOnScrollUp(): void {
     const node = streamRef.current;
-    if (node === null || !state.following) {
+    if (node === null) {
       return;
     }
-    if (node.scrollHeight - node.scrollTop - node.clientHeight > 24) {
+    const top = node.scrollTop;
+    const gap = node.scrollHeight - top - node.clientHeight;
+    if (state.following && leavesEnd(lastTop.current, top, gap)) {
       setFollowing(false);
     }
+    lastTop.current = top;
   }
 
   return (
@@ -298,7 +347,7 @@ export function ConsoleClient({
               label="Kind"
               inline
               value={kindFilter}
-              onChange={(event) => setKindFilter(event.target.value)}
+              onChange={(event) => setKindFilter(event.target.value as TailEventKind | "")}
             >
               <option value="">All kinds</option>
               {KINDS.map((kind) => (
@@ -329,18 +378,7 @@ export function ConsoleClient({
               Next error
             </Button>
           </div>
-          <p className={styles.counts} aria-live="polite">
-            <span>{PHASE_WORDS[state.phase]}</span>
-            <span>{state.following ? "Following" : "Paused"}</span>
-            {state.newLines > 0 ? <span>{plural(state.newLines, "new line")}</span> : null}
-            {buffer === null ? null : <span>{plural(buffer.rows.length, "held row")}</span>}
-            {buffer !== null && visible.length !== buffer.rows.length ? (
-              <span>{plural(visible.length, "shown row")}</span>
-            ) : null}
-            {state.malformedFrames !== 0 ? (
-              <span>{plural(state.malformedFrames, "malformed frame")}</span>
-            ) : null}
-          </p>
+          <StreamCounts state={state} held={buffer?.rows.length ?? null} shown={visible.length} />
           {copyNote === "" ? null : <p className={styles.note}>{copyNote}</p>}
         </CardBody>
       </Card>
@@ -348,43 +386,25 @@ export function ConsoleClient({
       <Card>
         <CardHeader title="Live tail" />
         <CardBody>
-          <div
+          <section
             ref={streamRef}
             className={styles.stream}
             tabIndex={0}
-            role="region"
             aria-label="Live tail rows"
             onScroll={pauseOnScrollUp}
           >
-            {buffer === null ? (
-              <EmptyState
-                title="No rows held"
-                description="The stream has not reported rows yet."
-              />
-            ) : visible.length === 0 ? (
-              <EmptyState
-                title={buffer.rows.length === 0 ? "No rows yet." : "No rows match these filters."}
-                description="Rows appear here as the stream delivers them."
-              />
-            ) : (
-              <ol className={styles.rows}>
-                {visible.map((row) => {
-                  const key = rowKey(row);
-                  const classes =
-                    row === errorRow
-                      ? `${styles.row} ${styles.activeRow}`
-                      : isErrorRow(row)
-                        ? `${styles.row} ${styles.errorRow}`
-                        : styles.row;
-                  return (
-                    <li key={key} id={rowDomId(key)} className={classes}>
-                      <RowBody row={row} onCopy={(picked) => void copyRow(picked)} />
-                    </li>
-                  );
-                })}
-              </ol>
+            {notice === null ? null : (
+              <EmptyState title={notice.title} description={notice.description} />
             )}
-          </div>
+            {visible.length === 0 ? null : (
+              <RowList
+                rows={visible}
+                marked={errorRow}
+                rowKey={rowKey}
+                onCopy={(row) => void copyRow(row)}
+              />
+            )}
+          </section>
         </CardBody>
       </Card>
     </div>

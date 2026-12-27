@@ -7,13 +7,9 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
 import {
-  appendTailEvent,
-  emptyTailBuffer,
-  initialConsoleState,
   MAX_FRAME_BYTES,
   parseTailFrame,
   readConsoleTargets,
-  reduceConsoleState,
 } from "./console-view";
 
 const CONSOLE_DIR = join(import.meta.dirname);
@@ -80,30 +76,44 @@ describe("Console page wiring", () => {
     expect(client).toContain('aria-live="polite"');
   });
 
-  it("makes an incoming row available in a new snapshot while following", () => {
-    const target = "attempt-1";
-    const connecting = reduceConsoleState(initialConsoleState, { type: "connect" }, [target]);
-    const open = reduceConsoleState(connecting, { type: "open" }, [target]);
-    const afterRow = reduceConsoleState(open, { type: "tail-row" }, [target]);
+  it("renders the rows of the reported buffer that the filters leave", () => {
+    expect(client).toContain('const buffer = rows.kind === "unknown" ? null : rows.buffer;');
+    expect(client).toContain("const visible = buffer === null ? [] : visibleRows(buffer, filter);");
+    expect(client).toMatch(/<RowList\s+rows=\{visible\}/);
+    expect(client).toContain("{rows.map((row) => {");
+    expect(client).toContain("<RowBody row={row} onCopy={onCopy} />");
+    expect(client).toContain("describeMissingRows(state.phase, buffer, filter)");
+  });
 
-    expect(afterRow).not.toBe(open);
-    expect(afterRow).toMatchObject({ phase: "open", following: true, newLines: 0 });
+  it("scrolls to the end before the paint and pauses only by the reader's own scroll", () => {
+    const start = client.indexOf("useLayoutEffect(() => {");
+    expect(start).toBeGreaterThan(-1);
+    const effect = client.slice(start, client.indexOf("async function copyRow(", start));
+    expect(effect).toContain('if (!state.following || rows.kind === "unknown")');
+    expect(effect).toContain("node.scrollTop = node.scrollHeight;\n      lastTop.current = node.scrollTop;");
+    expect(effect).toContain("[rows, state.following, attemptFilter, kindFilter]");
+    const pause = client.slice(client.indexOf("function pauseOnScrollUp("));
+    expect(pause).toContain("const gap = node.scrollHeight - top - node.clientHeight;");
+    expect(pause).toContain(
+      "if (state.following && leavesEnd(lastTop.current, top, gap)) {\n      setFollowing(false);",
+    );
+    expect(pause).toContain("lastTop.current = top;");
+    expect(client.match(/setFollowing\(/g)).toHaveLength(1);
+  });
 
-    const parsed = parseTailFrame("tail", tailData());
-    expect(parsed.ok).toBe(true);
-    if (!parsed.ok) {
-      throw new Error("expected the row to decode");
-    }
-    const buffer = appendTailEvent(emptyTailBuffer, parsed.frame, [target]);
-    expect(buffer.rows).toEqual([parsed.frame]);
+  it("announces the state but not the counts that change with every row", () => {
+    const start = client.indexOf('aria-live="polite"');
+    const announced = client.slice(start, client.indexOf("</p>", start));
+    expect(announced).toContain("PHASE_WORDS[state.phase]");
+    expect(announced).toContain("malformed frame");
+    expect(announced).not.toMatch(/held|shown|newLines/);
+    expect(client).toContain('plural(held, "held row")');
+    expect(client).toContain('plural(state.newLines, "new line")');
+  });
 
-    const snapshot = client.indexOf("const buffer = rows.kind");
-    const visibleRowsAt = client.indexOf("const visible = buffer === null");
-    const renderRowsAt = client.indexOf("{visible.map((row) => {");
-    expect(snapshot).toBeGreaterThan(-1);
-    expect(visibleRowsAt).toBeGreaterThan(snapshot);
-    expect(renderRowsAt).toBeGreaterThan(visibleRowsAt);
-    expect(client.slice(renderRowsAt)).toContain("<RowBody row={row}");
+  it("does not promise a retry that may not happen", () => {
+    expect(client).toContain('offline: "Offline",');
+    expect(client).not.toMatch(/retrying/i);
   });
 
   it("renders row text in pre with named state and absolute times", () => {
@@ -135,12 +145,11 @@ describe("Console page wiring", () => {
   });
 
   it("offers filters, follow, error jumps and copy as view controls", () => {
-    expect(client).toContain("filterTailEvents(buffer,");
     expect(client).toContain("<Switch");
     expect(client).toContain("onChange={setFollowing}");
     expect(client).toContain("formatPlainTextCopy(row)");
     expect(client).toContain("setAttemptFilter(event.target.value)");
-    expect(client).toContain("setKindFilter(event.target.value)");
+    expect(client).toContain("setKindFilter(event.target.value as TailEventKind");
     expect(client).toContain("scrollIntoView");
     expect(client).not.toContain("onConfirm");
   });
@@ -159,9 +168,9 @@ describe("Console page wiring", () => {
 
   it("marks and keys a row by the row itself, not by its position", () => {
     expect(client).toContain("setErrorRow(found)");
-    expect(client).toContain("row === errorRow");
+    expect(client).toContain("marked={errorRow}");
     expect(client).toContain("const [rowKey] = useState(createRowKeys);");
-    expect(client).toContain("<li key={key} id={rowDomId(key)}");
+    expect(client).toContain("<li key={key} id={rowDomId(key)} className={rowClass(row, row === marked)}>");
     expect(client).not.toMatch(/\bindex\b/);
   });
 
@@ -179,7 +188,7 @@ describe("Console page wiring", () => {
   });
 
   it("keeps the stream keyboard reachable and reduced motion respected", () => {
-    expect(client).toContain('role="region"');
+    expect(client).toMatch(/<section\s+ref=\{streamRef\}/);
     expect(client).toContain('aria-label="Live tail rows"');
     expect(client).toContain("tabIndex={0}");
     expect(client).toContain("onScroll={pauseOnScrollUp}");
