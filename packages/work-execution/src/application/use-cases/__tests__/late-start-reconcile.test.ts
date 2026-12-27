@@ -378,6 +378,74 @@ describe('the late start of an uncertain dispatch', () => {
     }
   });
 
+  it('answers as without a reader when the late start carries a runner record that is not one', async () => {
+    const plain = await scenario({ reader: false });
+    const withoutReader = await plain.useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
+
+    const malformed: ReadonlyArray<readonly [string, unknown]> = [
+      ['an array', []],
+      ['an unknown kind', { kind: 'invalid' }],
+      ['a missing kind', { remotePort: null, host: null, agent: null, model: null, variant: null }],
+      ['a port of another type', { ...LATE_RUNNER, remotePort: '4166' }],
+      ['a port out of range', { ...LATE_RUNNER, remotePort: 70000 }],
+      ['a host of another type', { ...LATE_RUNNER, host: 7 }],
+      ['a host that is no ssh destination', { ...LATE_RUNNER, host: 'host with spaces' }],
+      ['a model of another type', { ...LATE_RUNNER, model: {} }],
+      ['a host name of another type', { ...LATE_RUNNER, hostName: 7 }],
+      ['a host name that is not one', { ...LATE_RUNNER, hostName: 'not a host name' }],
+      ['a free-seat flag of another type', { ...LATE_RUNNER, useFreeSeats: 'yes' }],
+    ];
+
+    for (const [name, runner] of malformed) {
+      const withReader = await scenario({
+        answer: () => ({ outcome: 'started', sessionId: 'ses-late', runner }),
+        worktree: { state: 'idle' },
+      });
+
+      const result = await withReader.useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
+
+      // The malformed answer counts as no result: the attempt stays open and
+      // no runner record is ever written on it.
+      expect(result.outcome, name).toBe(withoutReader.outcome);
+      expect(result.outcome === 'unknown' ? result.reason : '', name).toBe(
+        withoutReader.outcome === 'unknown' ? withoutReader.reason : '',
+      );
+      expect(withReader.attempts.saves, name).toHaveLength(0);
+      expect(withReader.journal.entries.length, name).toBe(plain.journal.entries.length);
+      expect(withReader.journal.released, name).toEqual(plain.journal.released);
+      const stored = withReader.attempts.records.get(ATTEMPT_ID);
+      expect(stored?.state, name).toBe('reconciling');
+      expect(stored?.sessionId, name).toBeNull();
+      expect(stored?.runner, name).toBeUndefined();
+    }
+  });
+
+  it('keeps the runner record of a late start that names the lane host', async () => {
+    const laneRunner: AttemptRunnerRecord = {
+      kind: 'opencode',
+      remotePort: 4166,
+      host: 'lanehost',
+      hostName: 'lane-host',
+      agent: 'lane',
+      model: 'provider/model-1',
+      variant: null,
+      useFreeSeats: true,
+    };
+    const { attempts, useCase } = await scenario({
+      answer: () => ({ outcome: 'started', sessionId: 'ses-late', runner: laneRunner }),
+      worktree: { state: 'idle' },
+    });
+
+    const result = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
+
+    expect(result.outcome).toBe('active');
+    const stored = attempts.records.get(ATTEMPT_ID);
+    expect(stored?.state).toBe('running');
+    expect(stored?.sessionId).toBe('ses-late');
+    // The runner record of the answer is the one the attempt carries.
+    expect(stored?.runner).toEqual(laneRunner);
+  });
+
   it('records the session of a late start and goes on with it as running', async () => {
     const { attempts, journal, runner, useCase } = await scenario({
       answer: () => ({ outcome: 'started', sessionId: 'ses-late', runner: LATE_RUNNER }),

@@ -7,10 +7,13 @@
  * frees capacity.
  */
 
+import { isSafeSshHost, isValidHostName } from '@fleet/shared';
+
 import type {
   ActionJournalEntryRecord,
   AttemptRecord,
   AttemptRunnerRecord,
+  RunnerKind,
 } from '../../domain/execution-records.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { classifyRunnerRefusal } from '../../domain/seat-selection.js';
@@ -129,6 +132,118 @@ async function journalHasUncertainSessionlessDispatch(
   );
 }
 
+/** A control code unit: no runner record carries one in its text fields. */
+const CONTROL_CODE_UNIT = /\p{Cc}/u;
+
+/** True when the value names one of the two declared runner kinds. */
+function isRunnerKind(value: unknown): value is RunnerKind {
+  return value === 'opencode' || value === 'agy';
+}
+
+/** True when the value is text of 1..`max` code units with no control code unit. */
+function isRunnerText(value: unknown, max: number): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= max &&
+    !CONTROL_CODE_UNIT.test(value)
+  );
+}
+
+/** True when the value is such text or explicitly null. */
+function isNullableRunnerText(value: unknown, max: number): value is string | null {
+  return value === null || isRunnerText(value, max);
+}
+
+/** True when the value is a null port or an integer port in 1..65535. */
+function isRunnerRemotePort(value: unknown): value is number | null {
+  if (value === null) {
+    return true;
+  }
+  return (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 1 &&
+    value <= 65535 &&
+    !Object.is(value, -0)
+  );
+}
+
+/** True when the value is an ssh destination a runner may be dialled at. */
+function isRunnerSshHost(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length >= 1 &&
+    value.length <= 128 &&
+    isSafeSshHost(value)
+  );
+}
+
+/** True when the value is an installation host name. */
+function isRunnerHostName(value: unknown): value is string {
+  return typeof value === 'string' && isValidHostName(value);
+}
+
+/**
+ * The runner record of a late answer, or `null` when the block is not one.
+ *
+ * The block is read through its own property descriptors, so no getter ever
+ * runs and no trap is consulted. Only the declared shape is a runner record:
+ * an array, a missing or wrong-typed field, an unknown kind, a port outside
+ * 1..65535 or a host that is no ssh destination is refused, so a malformed
+ * answer can never be persisted as the runner of an attempt. The fields are
+ * checked with the platform's own rules for a runner record, so a record the
+ * platform itself would refuse is refused here too. A further field is
+ * ignored and a reserved key is never used as a key. The refusal is a typed
+ * `null`, never a named error: the whole answer then counts as no result.
+ */
+function lateStartRunner(value: unknown): AttemptRunnerRecord | null {
+  const snap = snapshotPlainDataRecord(value);
+  if (snap === null) {
+    return null;
+  }
+  const kind = snap['kind'];
+  if (!isRunnerKind(kind)) {
+    return null;
+  }
+  const remotePort = snap['remotePort'];
+  if (!isRunnerRemotePort(remotePort)) {
+    return null;
+  }
+  const host = snap['host'];
+  if (host !== null && !isRunnerSshHost(host)) {
+    return null;
+  }
+  const agent = snap['agent'];
+  const model = snap['model'];
+  const variant = snap['variant'];
+  if (
+    !isNullableRunnerText(agent, 200) ||
+    !isNullableRunnerText(model, 200) ||
+    !isNullableRunnerText(variant, 200)
+  ) {
+    return null;
+  }
+  const hostName = snap['hostName'];
+  if (hostName !== undefined && hostName !== null && !isRunnerHostName(hostName)) {
+    return null;
+  }
+  const useFreeSeats = snap['useFreeSeats'];
+  if (useFreeSeats !== undefined && typeof useFreeSeats !== 'boolean') {
+    return null;
+  }
+  return {
+    kind,
+    remotePort,
+    host,
+    ...(hostName === undefined ? {} : { hostName }),
+    agent,
+    model,
+    variant,
+    ...(useFreeSeats === undefined ? {} : { useFreeSeats }),
+  };
+}
+
 /**
  * The reader's answer as a typed start result, or `null` when the answer is
  * not one. The answer is decoded once at the reader's own boundary, so it
@@ -138,8 +253,9 @@ async function journalHasUncertainSessionlessDispatch(
  * - bounded bytes are settled by the reader's client; no new limit is added
  *   here, on purpose;
  * - an answer with a missing field, a `null` session id for a started
- *   outcome, or an outcome of a wrong type counts as `null`; text that does
- *   not parse never gets past the client;
+ *   outcome, an outcome of a wrong type or a runner block that is not a
+ *   runner record counts as `null`; text that does not parse never gets past
+ *   the client;
  * - a further field is ignored;
  * - a reserved key is never used as a key;
  * - an array-like object has no known outcome and counts as `null`.
@@ -160,15 +276,14 @@ function lateStartAnswer(value: unknown): StartRunnerSessionResult | null {
     if (typeof sessionId !== 'string' || sessionId.length === 0) {
       return null;
     }
-    const runner = answer.runner;
-    if (runner !== undefined && (typeof runner !== 'object' || runner === null)) {
+    if (answer.runner === undefined) {
+      return { outcome: 'started', sessionId };
+    }
+    const runner = lateStartRunner(answer.runner);
+    if (runner === null) {
       return null;
     }
-    return {
-      outcome: 'started',
-      sessionId,
-      ...(runner === undefined ? {} : { runner: runner as AttemptRunnerRecord }),
-    };
+    return { outcome: 'started', sessionId, runner };
   }
   if (answer.outcome === 'refused') {
     if (typeof answer.reason !== 'string') {
