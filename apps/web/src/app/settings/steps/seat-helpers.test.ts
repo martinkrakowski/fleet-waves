@@ -4,12 +4,7 @@ import { AlertBox, Banner, Button, Card, Select, Switch, TextInput } from "@flee
 import type { ReactElement, ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 
-import {
-  MAX_SETUP_TEXT_BYTES,
-  SETUP_SESSION_STORAGE_KEY,
-  callSetupOperation,
-  isRecord,
-} from "../setup-client";
+import { MAX_SETUP_TEXT_BYTES, isRecord } from "../setup-client";
 import type { SetupRecommendation, SetupSeat } from "../setup-types";
 import {
   AGY_SECURITY_TEXT,
@@ -21,6 +16,7 @@ import {
   readSeats,
   recommendationDiff,
   recommendationView,
+  seatsOf,
   setAgyRunnerMode,
   setUseFreeSeats,
   updateSeat,
@@ -76,6 +72,8 @@ function runnerOf(candidate: Candidate, name: string): Candidate {
   const host = isRecord(hosts) ? hosts[name] : undefined;
   return isRecord(host) && isRecord(host.runner) ? host.runner : {};
 }
+
+const seatsIn = (candidate: Candidate): readonly unknown[] => candidate.seats as readonly unknown[];
 
 const SEAT_A: SetupSeat = {
   id: "alpha",
@@ -197,7 +195,6 @@ describe("candidate decoding (all refusals are typed { ok: false, reason: 'malfo
       "{",
       "null",
       "[]",
-      "{}",
       candidateText(null),
       candidateText([SEAT_A, null]),
       candidateText([{ ...SEAT_A, costClass: undefined }]),
@@ -240,27 +237,21 @@ describe("candidate decoding (all refusals are typed { ok: false, reason: 'malfo
     );
   });
 
-  it("refuses unknown keys in a recommend answer at the setup-client boundary", async () => {
-    const storage = {
-      getItem: (key: string) => (key === SETUP_SESSION_STORAGE_KEY ? "session-id" : null),
-      setItem: () => {},
-    };
-    const catalogue: SetupRecommendation = {
-      version: "1",
-      outcome: "catalogue",
-      seats: [SEAT_A, SEAT_B],
-      chains: { implementer: [{ seatId: "alpha" }] },
-      reasons: { alpha: "chosen", beta: "reviewer" },
-      skipped: [],
-    };
-    const fetchAnswer = (value: unknown) =>
-      (async () => new Response(JSON.stringify(value), { status: 200 })) as typeof fetch;
-    expect(
-      await callSetupOperation("recommend", {}, { storage, fetchImpl: fetchAnswer(catalogue) }),
-    ).toEqual({ ok: true, value: catalogue });
-    expect(
-      await callSetupOperation("recommend", {}, { storage, fetchImpl: fetchAnswer({ ...catalogue, extra: 1 }) }),
-    ).toEqual(MALFORMED);
+  it("an absent seats key reads as no seats", () => {
+    expect(readSeats(JSON.stringify({ policy: { useFreeSeats: false } }))).toEqual({
+      ok: true,
+      candidate: { policy: { useFreeSeats: false } },
+      seats: [],
+    });
+    expect(seatsOf({})).toEqual([]);
+    expect(seatsOf({ seats: [SEAT_A] })).toEqual([SEAT_A]);
+  });
+
+  it("a present seats value that is not an array is malformed", () => {
+    expect(readSeats(JSON.stringify({ seats: null }))).toEqual(MALFORMED);
+    expect(readSeats(JSON.stringify({ seats: "alpha" }))).toEqual(MALFORMED);
+    expect(readSeats(JSON.stringify({ seats: { 0: SEAT_A, length: 1 } }))).toEqual(MALFORMED);
+    expect(seatsOf({ seats: undefined })).toBeNull();
   });
 });
 
@@ -294,11 +285,11 @@ describe("recommendation", () => {
   };
 
   it("keeps seats when a recommendation cannot be read", () => {
-    expect(recommendationView(null, "malformed", [SEAT_A])).toEqual({
+    expect(recommendationView(null, "malformed", { seats: [SEAT_A] })).toEqual({
       kind: "unavailable",
       reason: "malformed",
     });
-    expect(recommendationView(null, null, [SEAT_A])).toMatchObject({ kind: "unavailable" });
+    expect(recommendationView(null, null, { seats: [SEAT_A] })).toMatchObject({ kind: "unavailable" });
     expect(applyRecommendation({ seats: [SEAT_A] }, { ...catalogue, outcome: "no-valid-catalogue", reasons: ["none"], skipped: [] })).toEqual({
       seats: [SEAT_A],
     });
@@ -332,22 +323,336 @@ describe("recommendation", () => {
   });
 
   it("shows recommendation reasons and a difference before it is applied", () => {
-    const current = [SEAT_A];
-    const view = recommendationView(catalogue, null, current);
+    const candidate = { seats: [SEAT_A] };
+    const view = recommendationView(catalogue, null, candidate);
     expect(view).toMatchObject({
       kind: "catalogue",
       reasons: { alpha: "free plan seat", beta: "different model family" },
       skipped: ["tool grok skipped: signed out"],
-      changes: ["add seat beta (agy glm)"],
+      changes: ["add seat beta (agy glm)", "add chain implementer", "add chain reviewer"],
     });
-    expect(recommendationDiff([SEAT_A, { ...SEAT_B, model: "glm-4" }], catalogue.seats)).toContain("change seat beta");
-    expect(recommendationDiff([SEAT_A, SEAT_B], [SEAT_A])).toEqual(["remove seat beta"]);
-    expect(applyRecommendation({ seats: current, policy: { useFreeSeats: true } }, catalogue)).toEqual({
+    expect(recommendationDiff({ seats: [SEAT_A, { ...SEAT_B, model: "glm-4" }], chains: catalogue.chains }, catalogue)).toEqual([
+      "change seat beta",
+    ]);
+    expect(recommendationDiff({ seats: [SEAT_A, SEAT_B], chains: {} }, { ...catalogue, seats: [SEAT_A], chains: {} })).toEqual([
+      "remove seat beta",
+    ]);
+    expect(applyRecommendation({ seats: candidate.seats, policy: { useFreeSeats: true } }, catalogue)).toEqual({
       seats: [SEAT_A, SEAT_B],
       chains: catalogue.chains,
       policy: { useFreeSeats: true },
     });
     expect(setUseFreeSeats({ policy: { useFreeSeats: true } }, false)).toEqual({ policy: { useFreeSeats: false } });
+  });
+
+  it("applying a recommendation keeps state, reason, until, agent and unknown keys of a seat with the same id", () => {
+    const existing = {
+      ...SEAT_A,
+      model: "old-model",
+      state: "inactive",
+      reason: "paused by operator",
+      until: "2026-12-31T00:00:00.000Z",
+      agent: "manual",
+      extraNote: "operator note",
+    };
+    const recommended: SetupRecommendation = {
+      ...catalogue,
+      seats: [{ ...SEAT_A, tool: "agy", model: "glm", variant: "4.6", costClass: "paid" }],
+      chains: {},
+    };
+    const applied = applyRecommendation({ seats: [existing], policy: { useFreeSeats: false } }, recommended);
+    expect(applied.seats).toStrictEqual([
+      {
+        id: "alpha",
+        tool: "agy",
+        model: "glm",
+        variant: "4.6",
+        roles: ["implementer"],
+        costClass: "paid",
+        state: "inactive",
+        reason: "paused by operator",
+        until: "2026-12-31T00:00:00.000Z",
+        agent: "manual",
+        extraNote: "operator note",
+      },
+    ]);
+    expect(applied.policy).toEqual({ useFreeSeats: false });
+    const added = applyRecommendation({ seats: [existing] }, catalogue);
+    expect(added.seats).toHaveLength(2);
+    expect(seatsIn(added)[1]).toStrictEqual(SEAT_B);
+    const noVariant: SetupSeat = {
+      id: "beta",
+      tool: "agy",
+      model: "glm",
+      roles: ["reviewer", "high-risk-reviewer"],
+      costClass: "paid",
+    };
+    const removedVariant = applyRecommendation(
+      { seats: [{ ...SEAT_B, state: "inactive", custom: 1 }] },
+      { ...catalogue, seats: [noVariant], chains: {} },
+    );
+    expect(Object.hasOwn(seatsIn(removedVariant)[0] as object, "variant")).toBe(false);
+    expect(seatsIn(removedVariant)[0]).toStrictEqual({ ...noVariant, state: "inactive", custom: 1 });
+  });
+
+  it("applying a recommendation never activates an inactive seat", () => {
+    const inactive = { ...SEAT_A, state: "inactive", reason: "paused", until: "later" };
+    const active = { ...SEAT_B, state: "active" };
+    const applied = applyRecommendation(
+      { seats: [inactive, active] },
+      { ...catalogue, seats: [{ ...SEAT_A, model: "new-a" }, { ...SEAT_B, model: "new-b" }], chains: {} },
+    );
+    expect(seatsIn(applied)[0]).toStrictEqual({ ...SEAT_A, model: "new-a", state: "inactive", reason: "paused", until: "later" });
+    expect(seatsIn(applied)[1]).toStrictEqual({ ...SEAT_B, model: "new-b", state: "active" });
+    const noState = applyRecommendation({ seats: [SEAT_A] }, catalogue);
+    expect(Object.hasOwn(seatsIn(noState)[0] as object, "state")).toBe(false);
+  });
+
+  it("applying a recommendation keeps the state of a chain step with the same seat id", () => {
+    const existingStep = {
+      seatId: "alpha",
+      state: "inactive",
+      reason: "paused",
+      until: "later",
+      priority: 2,
+      weight: 3,
+      triggers: ["on-failure"],
+      custom: "keep",
+    };
+    const candidate = {
+      seats: [SEAT_A],
+      chains: {
+        implementer: [existingStep, { seatId: "obsolete" }, "not-a-record"],
+      },
+    };
+    const applied = applyRecommendation(candidate, {
+      ...catalogue,
+      chains: { implementer: [{ seatId: "beta" }, { seatId: "alpha" }] },
+    });
+    expect(applied.chains).toStrictEqual({
+      implementer: [{ seatId: "beta" }, existingStep],
+    });
+  });
+
+  it("a role the recommendation does not name keeps its chain", () => {
+    const fixChain = [{ seatId: "alpha", state: "trial", priority: 1 }];
+    const candidate = {
+      seats: [SEAT_A],
+      chains: { implementer: [{ seatId: "alpha" }], fix: fixChain, extra: 7 },
+    };
+    const applied = applyRecommendation(candidate, {
+      ...catalogue,
+      chains: { implementer: [{ seatId: "beta" }] },
+    });
+    expect((applied.chains as Record<string, unknown>).fix).toBe(fixChain);
+    expect(applied.chains).toStrictEqual({
+      implementer: [{ seatId: "beta" }],
+      fix: fixChain,
+      extra: 7,
+    });
+  });
+
+  it("the difference lists a kept non-active seat and chain step", () => {
+    const candidate = {
+      seats: [
+        { ...SEAT_A, state: "inactive", reason: "paused" },
+        { ...SEAT_B, state: "active" },
+      ],
+      chains: {
+        implementer: [
+          { seatId: "alpha", state: "inactive", reason: "paused" },
+          { seatId: "beta", state: "active" },
+        ],
+      },
+    };
+    const recommended: SetupRecommendation = {
+      ...catalogue,
+      seats: [SEAT_A, SEAT_B],
+      chains: { implementer: [{ seatId: "alpha" }, { seatId: "beta" }] },
+    };
+    expect(recommendationDiff(candidate, recommended)).toEqual([
+      "keep seat alpha as inactive",
+      "keep chain step alpha as inactive",
+    ]);
+  });
+
+  it("the difference lists a chain that differs only in order", () => {
+    const candidate = {
+      seats: [SEAT_A, SEAT_B],
+      chains: { implementer: [{ seatId: "alpha" }, { seatId: "beta" }] },
+    };
+    const recommended: SetupRecommendation = {
+      ...catalogue,
+      seats: [SEAT_A, SEAT_B],
+      chains: { implementer: [{ seatId: "beta" }, { seatId: "alpha" }] },
+    };
+    expect(recommendationDiff(candidate, recommended)).toEqual([
+      "change chain implementer: alpha, beta -> beta, alpha",
+    ]);
+  });
+
+  it("the difference names the priority of a kept chain step", () => {
+    const candidate = {
+      seats: [SEAT_A, SEAT_B],
+      chains: { implementer: [{ seatId: "alpha", priority: 1 }, { seatId: "beta", priority: 0 }] },
+    };
+    const recommended: SetupRecommendation = {
+      ...catalogue,
+      seats: [SEAT_A, SEAT_B],
+      chains: { implementer: [{ seatId: "alpha" }, { seatId: "beta" }] },
+    };
+    expect(recommendationDiff(candidate, recommended)).toEqual([
+      "keep chain step alpha with priority 1",
+      "keep chain step beta with priority 0",
+    ]);
+  });
+
+  it("the difference does not depend on key order", () => {
+    const reordered = {
+      costClass: "plan-quota",
+      state: "inactive",
+      roles: ["implementer"],
+      model: "claude-sonnet",
+      tool: "opencode",
+      id: "alpha",
+    };
+    const candidate = {
+      seats: [reordered],
+      chains: { implementer: [{ priority: 2, seatId: "alpha", state: "inactive" }] },
+    };
+    const recommended: SetupRecommendation = {
+      ...catalogue,
+      seats: [SEAT_A],
+      chains: { implementer: [{ seatId: "alpha" }] },
+    };
+    expect(recommendationDiff(candidate, recommended)).toEqual([
+      "keep seat alpha as inactive",
+      "keep chain step alpha as inactive",
+      "keep chain step alpha with priority 2",
+    ]);
+  });
+
+  it("a duplicate seat id is reported and hides no change", () => {
+    const candidate = {
+      seats: [
+        { ...SEAT_A, model: "older" },
+        { ...SEAT_A, model: "older-still" },
+      ],
+      chains: {},
+    };
+    const recommended: SetupRecommendation = { ...catalogue, seats: [SEAT_A, SEAT_B], chains: {} };
+    const lines = recommendationDiff(candidate, recommended);
+    expect(lines).toContain("duplicate seat id alpha");
+    expect(lines).toContain("change seat alpha");
+    expect(lines).toContain("add seat beta (agy glm)");
+    const duplicatedRecommended: SetupRecommendation = {
+      ...catalogue,
+      seats: [SEAT_A, { ...SEAT_B, model: "new-model" }, { ...SEAT_B, model: "another" }],
+      chains: {},
+    };
+    const dupLines = recommendationDiff({ seats: [SEAT_A, SEAT_B], chains: {} }, duplicatedRecommended);
+    expect(dupLines).toContain("duplicate seat id beta");
+    expect(dupLines).toContain("change seat beta");
+  });
+
+  it("a no-catalogue answer leaves the candidate unchanged", () => {
+    const candidate = { seats: [SEAT_A], policy: { useFreeSeats: false } };
+    const noCatalogue: SetupRecommendation = {
+      ...catalogue,
+      outcome: "no-valid-catalogue",
+      reasons: ["none"],
+      skipped: [],
+    };
+    expect(applyRecommendation(candidate, noCatalogue)).toBe(candidate);
+    const changed = applyRecommendation(candidate, catalogue);
+    expect(changed).not.toBe(candidate);
+    expect(changed.seats).toEqual([SEAT_A, SEAT_B]);
+    expect(changed.chains).toEqual(catalogue.chains);
+  });
+
+  it("edit-only changes nothing when the host is missing or the runner is not agy", () => {
+    const missing = { hosts: { other: AGY_HOST } };
+    expect(setAgyRunnerMode(missing, "box", "edit-only", "", ISO)).toBe(missing);
+    const noRunner = { hosts: { box: { transport: "local" } } };
+    expect(setAgyRunnerMode(noRunner, "box", "edit-only", "", ISO)).toBe(noRunner);
+    const nonAgy = { hosts: { box: { ...AGY_HOST, runner: { kind: "opencode", agyMode: "full" } } } };
+    expect(setAgyRunnerMode(nonAgy, "box", "edit-only", "", ISO)).toBe(nonAgy);
+    const agy = {
+      hosts: {
+        box: {
+          ...AGY_HOST,
+          runner: {
+            ...AGY_HOST.runner,
+            agyMode: "full",
+            agyAcknowledgement: { textVersion: AGY_SECURITY_TEXT_VERSION, acceptedAt: ISO },
+          },
+        },
+      },
+    };
+    const edited = setAgyRunnerMode(agy, "box", "edit-only", "", ISO);
+    expect(runnerOf(edited, "box")).toStrictEqual({ ...AGY_HOST.runner, agyMode: "edit-only" });
+  });
+
+  it("a patch value of undefined removes the key from the seat", () => {
+    const candidate = {
+      seats: [{ ...SEAT_B, state: "inactive", custom: "keep" }],
+      policy: { useFreeSeats: false },
+    };
+    const edited = updateSeat(candidate, 0, { variant: undefined, model: "glm-4.6" });
+    expect(Object.hasOwn(seatsIn(edited)[0] as object, "variant")).toBe(false);
+    expect(seatsIn(edited)[0]).toStrictEqual({
+      id: "beta",
+      tool: "agy",
+      model: "glm-4.6",
+      roles: ["reviewer", "high-risk-reviewer"],
+      costClass: "paid",
+      state: "inactive",
+      custom: "keep",
+    });
+    expect(edited.policy).toEqual({ useFreeSeats: false });
+  });
+
+  it("malformed chain values hold no steps to keep and unnamed roles stay as they are", () => {
+    const fixChain = [{ seatId: "alpha", state: "trial" }];
+    const candidate = { seats: [SEAT_A], chains: { implementer: "not-an-array", fix: fixChain }, extra: 1 };
+    const recommended: SetupRecommendation = {
+      ...catalogue,
+      seats: [SEAT_A],
+      chains: { implementer: [{ seatId: "alpha" }] },
+    };
+    const applied = applyRecommendation(candidate, recommended);
+    expect(applied.chains).toStrictEqual({
+      implementer: [{ seatId: "alpha" }],
+      fix: fixChain,
+    });
+    expect((applied.chains as Record<string, unknown>).fix).toBe(fixChain);
+    expect((applied.chains as Record<string, unknown>).extra).toBeUndefined();
+    expect(applied.extra).toBe(1);
+    expect(recommendationDiff(candidate, recommended)).toEqual(["add chain implementer"]);
+    expect((applyRecommendation({ seats: [SEAT_A], chains: null }, recommended).chains as Record<string, unknown>).implementer).toStrictEqual([
+      { seatId: "alpha" },
+    ]);
+  });
+
+  it("the merge never copies reserved keys from an existing seat or chain step", () => {
+    const seat = JSON.parse(
+      '{"id":"alpha","tool":"opencode","model":"claude-sonnet","roles":["implementer"],"costClass":"plan-quota","state":"inactive","__proto__":1,"constructor":2,"prototype":3}',
+    );
+    const step = JSON.parse('{"seatId":"alpha","state":"inactive","__proto__":1,"constructor":2,"prototype":3}');
+    const recommended: SetupRecommendation = {
+      ...catalogue,
+      seats: [SEAT_A],
+      chains: { implementer: [{ seatId: "alpha" }] },
+    };
+    const applied = applyRecommendation({ seats: [seat], chains: { implementer: [step] } }, recommended);
+    const appliedSeat = seatsIn(applied)[0] as Record<string, unknown>;
+    expect(appliedSeat.state).toBe("inactive");
+    expect(Object.keys(appliedSeat)).not.toContain("__proto__");
+    expect(Object.keys(appliedSeat)).not.toContain("constructor");
+    expect(Object.keys(appliedSeat)).not.toContain("prototype");
+    const appliedStep = (applied.chains as Record<string, unknown>).implementer as Record<string, unknown>[];
+    expect(appliedStep).toStrictEqual([{ seatId: "alpha", state: "inactive" }]);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });
 
@@ -488,7 +793,10 @@ describe("step components", () => {
       skipped: [],
     };
     const step = seatsStep({ recommendation, currentSeats: [SEAT_A] });
-    expect(find(step.panel(), "li").map((li) => li.props.children)).toEqual(["add seat beta (agy glm)"]);
+    expect(find(step.panel(), "li").map((li) => li.props.children)).toEqual([
+      "add seat beta (agy glm)",
+      "add chain implementer",
+    ]);
     expect(find(step.panel(), "p").some((p) => p.props.children === "beta (agy glm): different family")).toBe(true);
     expect(find(step.seatCard(0), "p").some((p) => p.props.children === "Recommendation: free plan seat")).toBe(true);
     step.press("Apply recommendation", step.panel());

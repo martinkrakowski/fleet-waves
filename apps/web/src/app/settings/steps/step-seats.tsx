@@ -182,7 +182,7 @@ export function StepSeats({
   }
   const { candidate, seats } = read;
   const matched = matchSeatViolations(violations, seats);
-  const view = recommendationView(recommendation, recommendError, seats);
+  const view = recommendationView(recommendation, recommendError, candidate);
   const reasons = view.kind === "catalogue" ? view.reasons : {};
   const useFreeSeats = !isRecord(candidate.policy) || candidate.policy.useFreeSeats !== false;
   const apply = (next: Candidate) =>

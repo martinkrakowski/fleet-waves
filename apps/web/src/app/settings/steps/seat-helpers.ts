@@ -51,6 +51,7 @@ const MALFORMED = { ok: false, reason: "malformed" } as const;
 
 const SEAT_ROLES: readonly SetupSeatRole[] = ["implementer", "reviewer", "high-risk-reviewer"];
 const SEAT_KEYS = ["id", "tool", "model", "variant", "roles", "costClass"] as const;
+const RESERVED_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
 
 const seatShape = shape("web.setup.candidate-seat", {
   id: { kind: "string" },
@@ -65,6 +66,29 @@ function pick(value: Candidate, keys: readonly string[]): Candidate {
   return Object.fromEntries(Object.entries(value).filter(([key]) => keys.includes(key)));
 }
 
+function keptEntries(value: Candidate, excluded: readonly string[]): Candidate {
+  return Object.fromEntries(
+    Object.entries(value).filter(([key]) => !excluded.includes(key) && !RESERVED_KEYS.includes(key)),
+  );
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonical).join(",")}]`;
+  }
+  if (isRecord(value)) {
+    const entries = Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`);
+    return `{${entries.join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "undefined";
+}
+
+function recommendedKeys(seat: Candidate): Candidate {
+  return Object.fromEntries(SEAT_KEYS.filter((key) => seat[key] !== undefined).map((key) => [key, seat[key]]));
+}
+
 function decodeSeat(value: unknown): SetupSeat | null {
   if (!isRecord(value)) {
     return null;
@@ -74,6 +98,9 @@ function decodeSeat(value: unknown): SetupSeat | null {
 
 /** The typed seats of an already-decoded candidate, or `null` when malformed. */
 export function seatsOf(candidate: Candidate): readonly SetupSeat[] | null {
+  if (!Object.hasOwn(candidate, "seats")) {
+    return [];
+  }
   if (!Array.isArray(candidate.seats)) {
     return null;
   }
@@ -138,16 +165,6 @@ export function buildAcknowledgement(typed: string, nowIso: string): AgyAcknowle
   return typed === "full" ? { textVersion: AGY_SECURITY_TEXT_VERSION, acceptedAt: nowIso } : null;
 }
 
-/** The `runner` block of one host in a candidate, or an empty record. */
-function runnerOf(candidate: Candidate, hostName: string): Candidate {
-  const hosts = isRecord(candidate.hosts) ? candidate.hosts : {};
-  const host = hosts[hostName];
-  if (!isRecord(host) || !isRecord(host.runner)) {
-    return {};
-  }
-  return host.runner;
-}
-
 function withRunner(candidate: Candidate, hostName: string, runner: Candidate): Candidate {
   const hosts = isRecord(candidate.hosts) ? candidate.hosts : {};
   const host = isRecord(hosts[hostName]) ? (hosts[hostName] as Candidate) : {};
@@ -166,7 +183,12 @@ export function setAgyRunnerMode(
   typed: string,
   nowIso: string,
 ): Candidate {
-  const runner = runnerOf(candidate, hostName);
+  const hosts = isRecord(candidate.hosts) ? candidate.hosts : {};
+  const host = hosts[hostName];
+  if (!isRecord(host) || !isRecord(host.runner) || !isAgyRunner(host.runner)) {
+    return candidate;
+  }
+  const runner = host.runner;
   if (mode === "full") {
     const acknowledgement = buildAcknowledgement(typed, nowIso);
     if (acknowledgement === null || !allowsFullMode(runner)) {
@@ -186,7 +208,20 @@ export function updateSeat(candidate: Candidate, index: number, patch: SeatPatch
   if (!Array.isArray(candidate.seats) || !isRecord(candidate.seats[index])) {
     return candidate;
   }
-  const seats = candidate.seats.map((entry, at) => (at === index ? { ...(entry as Candidate), ...patch } : entry));
+  const seats = candidate.seats.map((entry, at) => {
+    if (at !== index) {
+      return entry;
+    }
+    const next: Record<string, unknown> = { ...(entry as Candidate) };
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === undefined) {
+        delete next[key];
+      } else {
+        next[key] = value;
+      }
+    }
+    return next;
+  });
   return { ...candidate, seats };
 }
 
@@ -227,28 +262,35 @@ export function matchSeatViolations(violations: readonly string[], seats: readon
   return { byIndex, unmatched };
 }
 
-/** The difference between the current seats and a recommended catalogue. */
-export function recommendationDiff(
-  current: readonly SetupSeat[],
-  recommended: readonly SetupSeat[],
-): readonly string[] {
-  const before = new Map(current.map((seat) => [seat.id, seat]));
-  const after = new Map(recommended.map((seat) => [seat.id, seat]));
-  const lines: string[] = [];
-  for (const seat of recommended) {
-    const old = before.get(seat.id);
-    if (old === undefined) {
-      lines.push(`add seat ${seat.id} (${seat.tool} ${seat.model})`);
-    } else if (JSON.stringify(old) !== JSON.stringify(seat)) {
-      lines.push(`change seat ${seat.id}`);
+function mergeSeat(existing: unknown, recommended: SetupSeat): Candidate {
+  const kept = isRecord(existing) ? keptEntries(existing, [...SEAT_KEYS]) : {};
+  const merged: Record<string, unknown> = { ...kept };
+  for (const key of SEAT_KEYS) {
+    const value = (recommended as Candidate)[key];
+    if (value !== undefined) {
+      merged[key] = value;
     }
   }
-  for (const seat of current) {
-    if (!after.has(seat.id)) {
-      lines.push(`remove seat ${seat.id}`);
+  return merged;
+}
+
+function mergeChainStep(existing: Candidate | undefined, seatId: string): Candidate {
+  if (existing === undefined) {
+    return { seatId };
+  }
+  return { ...keptEntries(existing, ["seatId"]), seatId };
+}
+
+function mergeChain(current: unknown, recommended: readonly { readonly seatId: string }[]): Candidate[] {
+  const bySeat = new Map<string, Candidate>();
+  if (Array.isArray(current)) {
+    for (const step of current) {
+      if (isRecord(step) && typeof step.seatId === "string" && !bySeat.has(step.seatId)) {
+        bySeat.set(step.seatId, step);
+      }
     }
   }
-  return lines;
+  return recommended.map((step) => mergeChainStep(bySeat.get(step.seatId), step.seatId));
 }
 
 /** Apply a recommended catalogue's seats and chains to a candidate. */
@@ -256,7 +298,156 @@ export function applyRecommendation(candidate: Candidate, recommendation: SetupR
   if (recommendation.outcome !== "catalogue") {
     return candidate;
   }
-  return { ...candidate, seats: recommendation.seats, chains: recommendation.chains };
+  const currentSeats = Array.isArray(candidate.seats) ? candidate.seats : [];
+  const firstSeat = new Map<string, Candidate>();
+  for (const entry of currentSeats) {
+    if (isRecord(entry) && typeof entry.id === "string" && !firstSeat.has(entry.id)) {
+      firstSeat.set(entry.id, entry);
+    }
+  }
+  const seats = recommendation.seats.map((seat) => mergeSeat(firstSeat.get(seat.id), seat));
+  const currentChains = isRecord(candidate.chains) ? keptEntries(candidate.chains, []) : {};
+  const chains: Record<string, unknown> = { ...currentChains };
+  for (const [role, steps] of Object.entries(recommendation.chains)) {
+    chains[role] = mergeChain(currentChains[role], steps ?? []);
+  }
+  return { ...candidate, seats, chains };
+}
+
+function duplicateSeatIds(...lists: (readonly unknown[])[]): readonly string[] {
+  const duplicates = new Set<string>();
+  for (const list of lists) {
+    const seen = new Set<string>();
+    for (const entry of list) {
+      if (isRecord(entry) && typeof entry.id === "string") {
+        if (seen.has(entry.id)) {
+          duplicates.add(entry.id);
+        }
+        seen.add(entry.id);
+      }
+    }
+  }
+  return [...duplicates];
+}
+
+function groupById(entries: readonly unknown[]): Map<string, unknown[]> {
+  const byId = new Map<string, unknown[]>();
+  for (const entry of entries) {
+    if (isRecord(entry) && typeof entry.id === "string") {
+      byId.set(entry.id, [...(byId.get(entry.id) ?? []), entry]);
+    }
+  }
+  return byId;
+}
+
+function keptSeatStates(id: string, matches: readonly unknown[], reported: Set<string>): readonly string[] {
+  const lines: string[] = [];
+  for (const old of matches) {
+    const state = isRecord(old) && typeof old.state === "string" ? old.state : null;
+    const key = `keep:${id}:${state}`;
+    if (state !== null && state !== "active" && !reported.has(key)) {
+      reported.add(key);
+      lines.push(`keep seat ${id} as ${state}`);
+    }
+  }
+  return lines;
+}
+
+function seatDiffLines(currentSeats: readonly unknown[], recommended: readonly SetupSeat[]): readonly string[] {
+  const byId = groupById(currentSeats);
+  const reported = new Set<string>();
+  const lines: string[] = [];
+  for (const seat of recommended) {
+    const matches = byId.get(seat.id) ?? [];
+    if (matches.length === 0) {
+      lines.push(`add seat ${seat.id} (${seat.tool} ${seat.model})`);
+      continue;
+    }
+    const target = canonical(recommendedKeys(seat));
+    const changed = matches.some((old) => canonical(recommendedKeys(old as Candidate)) !== target);
+    if (changed && !reported.has(`change:${seat.id}`)) {
+      reported.add(`change:${seat.id}`);
+      lines.push(`change seat ${seat.id}`);
+    }
+    lines.push(...keptSeatStates(seat.id, matches, reported));
+  }
+  const recommendedIds = new Set(recommended.map((seat) => seat.id));
+  for (const entry of currentSeats) {
+    if (
+      isRecord(entry) &&
+      typeof entry.id === "string" &&
+      !recommendedIds.has(entry.id) &&
+      !reported.has(`remove:${entry.id}`)
+    ) {
+      reported.add(`remove:${entry.id}`);
+      lines.push(`remove seat ${entry.id}`);
+    }
+  }
+  return lines;
+}
+
+function keptChainStepLines(merged: readonly Candidate[], current: readonly unknown[]): readonly string[] {
+  const bySeat = new Map<string, Candidate>();
+  for (const step of current) {
+    if (isRecord(step) && typeof step.seatId === "string" && !bySeat.has(step.seatId)) {
+      bySeat.set(step.seatId, step);
+    }
+  }
+  const lines: string[] = [];
+  for (const step of merged) {
+    const existing = bySeat.get(String(step.seatId));
+    if (existing === undefined) {
+      continue;
+    }
+    if (typeof existing.state === "string" && existing.state !== "active") {
+      lines.push(`keep chain step ${step.seatId} as ${existing.state}`);
+    }
+    if (existing.priority !== undefined) {
+      lines.push(`keep chain step ${step.seatId} with priority ${String(existing.priority)}`);
+    }
+  }
+  return lines;
+}
+
+function chainDiffLines(
+  role: string,
+  current: unknown,
+  recommended: readonly { readonly seatId: string }[],
+): readonly string[] {
+  if (!Array.isArray(current)) {
+    return [`add chain ${role}`];
+  }
+  const merged = mergeChain(current, recommended);
+  const lines: string[] = [];
+  if (canonical(current) !== canonical(merged)) {
+    const before = current
+      .map((step) => (isRecord(step) && typeof step.seatId === "string" ? step.seatId : "?"))
+      .join(", ");
+    const after = recommended.map((step) => step.seatId).join(", ");
+    lines.push(`change chain ${role}: ${before} -> ${after}`);
+  }
+  lines.push(...keptChainStepLines(merged, current));
+  return lines;
+}
+
+/** The difference between the candidate's seats and chains and a recommended catalogue. */
+export function recommendationDiff(
+  candidate: Candidate,
+  recommendation: SetupRecommendation,
+): readonly string[] {
+  if (recommendation.outcome !== "catalogue") {
+    return [];
+  }
+  const currentSeats = Array.isArray(candidate.seats) ? candidate.seats : [];
+  const lines: string[] = duplicateSeatIds(currentSeats, recommendation.seats).map(
+    (id) => `duplicate seat id ${id}`,
+  );
+  lines.push(...seatDiffLines(currentSeats, recommendation.seats));
+  const currentChains = isRecord(candidate.chains) ? candidate.chains : {};
+  for (const [role, steps] of Object.entries(recommendation.chains)) {
+    lines.push(...chainDiffLines(role, currentChains[role], steps ?? []));
+  }
+  return lines;
 }
 
 export type RecommendationView =
@@ -274,7 +465,7 @@ export type RecommendationView =
 export function recommendationView(
   recommendation: SetupRecommendation | null,
   recommendError: string | null,
-  current: readonly SetupSeat[],
+  candidate: Candidate,
 ): RecommendationView {
   if (recommendError !== null) {
     return { kind: "unavailable", reason: recommendError };
@@ -290,6 +481,6 @@ export function recommendationView(
     seats: recommendation.seats,
     reasons: recommendation.reasons,
     skipped: recommendation.skipped,
-    changes: recommendationDiff(current, recommendation.seats),
+    changes: recommendationDiff(candidate, recommendation),
   };
 }
