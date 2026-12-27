@@ -1902,14 +1902,14 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         const preserved = withStartUsage(
           withDispatchOwnedFields(
             {
-              ...dropDispatchOwnedFields(fresh, false),
+              ...dropDispatchOwnedFields(fresh, true),
               sessionId,
               runner: runnerValue,
               revision: nextAttemptRevision(fresh),
               updatedAtIso: nowIso,
             },
             runningAttempt,
-            false,
+            true,
           ),
           runningAttempt.agyRunUsage,
         );

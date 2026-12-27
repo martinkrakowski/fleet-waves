@@ -413,6 +413,75 @@ describe('DispatchAttemptUseCase stops an unrecorded session on store and journa
     });
   });
 
+  it('keeps this dispatch seat fields on a preserved record', async () => {
+    const stalePlan: NonNullable<AttemptRecord['seatPlan']> = {
+      version: 1,
+      'first-pass': [{ id: 'stale-fp', model: 'stale/model', tool: 'opencode' }],
+      fix: [],
+      review: [],
+    };
+    const staleSelection: NonNullable<AttemptRecord['seatSelection']> = {
+      role: 'first-pass',
+      seatIndex: 0,
+      seatId: 'stale-fp',
+      model: 'stale/model',
+      tool: 'opencode',
+      variant: null,
+      agent: null,
+    };
+    const staleOverride: NonNullable<AttemptRecord['seatOverride']> = {
+      model: 'stale/model',
+      setBy: 'stale',
+      reason: 'stale',
+      expiresAtIso: '2027-01-01T00:00:00.000Z',
+    };
+    const moved: StoredChange = (stored) => ({
+      ...stored,
+      state: 'blocked',
+      seatPlan: stalePlan,
+      seatSelection: staleSelection,
+      seatOverride: staleOverride,
+    });
+    const setup = makeSetup({ conflicts: [moved] });
+
+    const result = await setup.useCase.dispatchAttempt(
+      validDispatchRequest({
+        seatOverride: {
+          model: 'other/override-model',
+          setBy: 'operator',
+          reason: 'benchmark',
+          expiresAtIso: '2027-01-01T00:00:00.000Z',
+        },
+      }),
+    );
+
+    expect(result).toMatchObject({
+      outcome: 'unknown',
+      attempt: {
+        state: 'blocked',
+        sessionId: 'session-1',
+        seatPlan: {
+          version: 1,
+          'first-pass': [expect.objectContaining({ id: 'fp-1', model: MODEL, tool: 'opencode' })],
+        },
+        seatSelection: expect.objectContaining({
+          role: 'first-pass',
+          seatIndex: 0,
+          seatId: 'fp-1',
+          model: MODEL,
+          tool: 'opencode',
+          agent: 'lane',
+        }),
+        seatOverride: expect.objectContaining({
+          model: 'other/override-model',
+          setBy: 'operator',
+          reason: 'benchmark',
+        }),
+      },
+    });
+    expect(setup.stopped).toEqual([]);
+  });
+
   it('keeps the time limit, adopted head and seat fields when rebuilding a record', async () => {
     const stalePlan: NonNullable<AttemptRecord['seatPlan']> = {
       version: 1,
