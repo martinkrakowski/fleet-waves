@@ -145,7 +145,7 @@ describe('per-job ssh config and wrapper', () => {
     const valid = agyJobSshFiles({
       directory,
       sshBin: '/usr/bin/ssh',
-      userConfig: '/home/user/.ssh/config',
+      userConfig: '/etc/fleet/user_ssh_config',
       systemConfig: '/etc/ssh/ssh_config',
     });
     expect(valid?.config.path).toBe('/var/tmp/job/ssh_config');
@@ -169,10 +169,10 @@ describe('per-job ssh config and wrapper', () => {
       '/var/tmp/a\nb',
     ];
     for (const path of hostile) {
-      expect(agyJobSshFiles({ directory: path, sshBin: '/usr/bin/ssh', userConfig: '/home/u/.ssh/config', systemConfig: '/etc/ssh/ssh_config' })).toBeNull();
-      expect(agyJobSshFiles({ directory, sshBin: path, userConfig: '/home/u/.ssh/config', systemConfig: '/etc/ssh/ssh_config' })).toBeNull();
+      expect(agyJobSshFiles({ directory: path, sshBin: '/usr/bin/ssh', userConfig: '/etc/fleet/user_ssh_config', systemConfig: '/etc/ssh/ssh_config' })).toBeNull();
+      expect(agyJobSshFiles({ directory, sshBin: path, userConfig: '/etc/fleet/user_ssh_config', systemConfig: '/etc/ssh/ssh_config' })).toBeNull();
       expect(agyJobSshFiles({ directory, sshBin: '/usr/bin/ssh', userConfig: path, systemConfig: '/etc/ssh/ssh_config' })).toBeNull();
-      expect(agyJobSshFiles({ directory, sshBin: '/usr/bin/ssh', userConfig: '/home/u/.ssh/config', systemConfig: path })).toBeNull();
+      expect(agyJobSshFiles({ directory, sshBin: '/usr/bin/ssh', userConfig: '/etc/fleet/user_ssh_config', systemConfig: path })).toBeNull();
     }
   });
 
