@@ -191,14 +191,17 @@ orders each are shown; more and unread say how many are left out. It exits 0, 1 
   },
   {
     name: 'takeover',
-    usage: ['fleet-v2 conductor takeover --run <runId>'],
-    help: `conductor takeover is read-only: for a parked run it prints one JSON document with the
+    usage: ['fleet-v2 conductor takeover --run <runId> [--yes --handover <abs file>]'],
+    help: `conductor takeover prints, for a parked run, one JSON document with the
 host, clone, last collected commit, takeover branch and worktree path, frozen brief path,
 bounded park findings, collected commits per attempt, the run's open pull request, a short
-Markdown handover and the next steps. It creates nothing, records nothing and takes no lock.
-A run that is not parked, has no collected commit, host or clone, or needs an unsafe branch is
-refused by name; a store that cannot be read is unknown. It needs a durable state directory,
-exits 0 for a plan, 1 for a refusal or unknown and 2 on a usage error. --yes is not accepted.`,
+Markdown handover and the next steps. Alone it creates nothing, records nothing and takes no lock.
+With --yes and --handover it reads again under the driver lease guard (a live driver lease refuses
+it), creates the worktree on the new branch at that commit and writes the handover to the named new
+file. The run stays parked and nothing of it changes; dependencies are not installed. A run that
+is not parked or changed meanwhile, has no collected commit, host or clone, or needs an unsafe
+branch is refused by name; a store that cannot be read is unknown. It needs a durable state directory,
+exits 0 for a plan or a prepared takeover, 1 for a refusal, unknown or an unwritten handover and 2 on a usage error.`,
     run: (argv, io, runtime, options) => takeoverCommand(argv, io, runtime, options),
   },
   {

@@ -32,6 +32,7 @@ import { isRequiredPassHalted } from './chain-pass-halt.js';
 import type { IsProxy } from '@fleet/shared';
 import type { AttemptRecord } from '../../domain/execution-records.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
+import { decideConductorReviewOutcome } from '../../domain/lane-run-decider.js';
 import { MERGE_QUEUE_TERMINAL_STATES } from '../../domain/merge-queue-records.js';
 import type { MergeQueueEntryRecord } from '../../domain/merge-queue-records.js';
 import type { LandChainHaltProgress, LandChainPort, LandChainRefusal, LandChainResult, LandChainUnknown } from '../ports/in/LandChainPort.in-port.js';
@@ -651,11 +652,14 @@ export class LandChainUseCase implements LandChainPort {
     if (receipt.candidateHeadSha !== pin.headSha || receipt.kind !== 'pre-merge') {
       return refused('receipt-wrong-head');
     }
-    if (receipt.verdict === 'failed') {
+    // The severities decide beside the word: a blocker or major refuses a review that says `passed`. The word
+    // `failed` refuses on its own, with minors only too. A chain has no run journal, so no scope lifts a receipt.
+    const { outcome } = decideConductorReviewOutcome(receipt);
+    if (receipt.verdict === 'failed' || outcome === 'failed') {
       return refused('verdict-failed');
     }
-    // Allow-list: only `passed` lands; `unknown` and any malformed verdict is unknown.
-    if (receipt.verdict !== 'passed') {
+    // Allow-list: only the outcome `passed` lands; an unknown or malformed verdict or finding is unknown.
+    if (outcome !== 'passed') {
       return unknown('verdict-unknown');
     }
     return null;
@@ -696,7 +700,8 @@ export class LandChainUseCase implements LandChainPort {
         fail: aggregate.reason === 'verdict-unknown' ? unknown('verdict-unknown') : refused('link-receipt-missing'),
       };
     }
-    if (aggregate.links.some((link) => link.result === 'fail')) {
+    // A counted blocker or major refuses whatever the result word says.
+    if (aggregate.links.some((link) => link.result === 'fail' || link.findings.blocker > 0 || link.findings.major > 0)) {
       return { ok: false, fail: refused('link-receipt-failed') };
     }
     // Allow-list: only `pass` lands; pending, unknown, not-applicable and anything else is unknown.

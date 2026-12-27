@@ -8,6 +8,10 @@ export interface IconButtonProps {
   disabled?: boolean;
   className?: string;
   style?: CSSProperties;
+  /** `aria-expanded` for toggles; omitted renders no attribute. */
+  ariaExpanded?: boolean;
+  /** `aria-controls` target id for toggles; omitted renders no attribute. */
+  ariaControls?: string;
   children: ReactNode;
 }
 
@@ -18,6 +22,8 @@ export function IconButton({
   disabled = false,
   className,
   style,
+  ariaExpanded,
+  ariaControls,
   children,
 }: IconButtonProps) {
   return (
@@ -25,6 +31,8 @@ export function IconButton({
       type="button"
       title={title ?? label}
       aria-label={label}
+      aria-expanded={ariaExpanded}
+      aria-controls={ariaControls}
       onClick={onClick}
       disabled={disabled}
       className={[classes.button, className].filter(Boolean).join(' ') || undefined}

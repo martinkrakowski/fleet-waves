@@ -157,6 +157,7 @@ export * from "./RunnerSelectorPort.out-port.js";
 export * from "./RunTelemetryMarkPort.out-port.js";
 export * from "./RunTelemetryPort.out-port.js";
 export * from "./SeatCatalogPort.out-port.js";
+export * from "./SeatHealthStorePort.out-port.js";
 export * from "./SeatObservationRepositoryPort.out-port.js";
 export * from "./SeatProbePort.out-port.js";
 export * from "./SeatTicketRepositoryPort.out-port.js";
