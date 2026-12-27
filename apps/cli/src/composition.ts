@@ -330,8 +330,8 @@ import {
   OPERATOR_COORDINATION_STATE_FILES,
 } from '@fleet/operator-coordination';
 import {
+  findMergeRepository,
   loadInstallation,
-  parseMergeRepositoryKey,
   requireValidInstallationModel,
   resolveMergePolicy,
   resolveSeatsPolicy,
@@ -1410,6 +1410,20 @@ export function validateGateSettleMs(options: FleetCliRuntimeOptions | undefined
   return value;
 }
 
+/**
+ * The shadow repository entry the day-coverage reader uses for one repository:
+ * the shadow entries only, and either of the declared repository names — the
+ * entry whose name equals the target exactly wins.
+ */
+export function findShadowGrantRepositoryEntry<
+  T extends { readonly owner: string; readonly repo: string; readonly shadow: boolean },
+>(repositories: readonly T[], repository: { readonly owner: string; readonly repo: string }): T | undefined {
+  return findMergeRepository(
+    repositories.filter((candidate) => candidate.shadow === true),
+    `${repository.owner}/${repository.repo}`,
+  );
+}
+
 export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCliRuntime {
   const gateSettleMs = validateGateSettleMs(options);
   const gateJobsFromEnv = resolveGateJobsOptions(options?.env ?? process.env);
@@ -2402,17 +2416,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
           const policy = resolveMergePolicy(options?.installation?.policy ?? {});
           const entry =
             policy.outcome === 'resolved'
-              ? policy.repositories.find((candidate) => {
-                  if (candidate.shadow !== true) {
-                    return false;
-                  }
-                  const parsed = parseMergeRepositoryKey(candidate.repositoryKey);
-                  return (
-                    parsed !== undefined &&
-                    parsed.owner === input.repository.owner &&
-                    parsed.repo === input.repository.repo
-                  );
-                })
+              ? findShadowGrantRepositoryEntry(policy.repositories, input.repository)
               : undefined;
           const projectId = entry?.projectId?.trim() ?? '';
           if (projectId === '') {

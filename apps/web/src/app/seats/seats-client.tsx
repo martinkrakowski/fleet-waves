@@ -172,7 +172,7 @@ export function SeatsClient({ data }: { data: SeatsData }) {
   const [roleFilter, setRoleFilter] = useState<RoleFilter>("all");
 
   let body: ReactNode;
-  let metaText = "";
+  let metaText: string | null = null;
   if (data.view === "listed") {
     const catalog = data.catalog;
     const unhealthyIds = new Set(catalog.unhealthySeatIds);
@@ -261,7 +261,7 @@ export function SeatsClient({ data }: { data: SeatsData }) {
       catalog.policy.rotate.length === 0
         ? "fixed order"
         : catalog.policy.rotate.join(", ")
-    } · cooldown ${catalog.policy.cooldownMinutes} min · read ${data.observedAtIso}`;
+    } · cooldown ${catalog.policy.cooldownMinutes} min`;
   } else if (data.view === "absent") {
     body = (
       <EmptyState
@@ -307,8 +307,13 @@ export function SeatsClient({ data }: { data: SeatsData }) {
         description="The installation's seat catalog and the advisory next-seat preview. Strictly read-only: seat writes (seats free-tier, seats observe) stay in the CLI."
         actions={actions}
       />
-      <p className={styles.meta} aria-live="polite">
-        {metaText}
+      <p className={styles.meta}>
+        {metaText === null ? null : (
+          <>
+            <span aria-live="polite">{metaText}</span>
+            {` · read ${data.observedAtIso}`}
+          </>
+        )}
       </p>
       {data.view === "listed" && data.catalog.seats.length > 0 ? (
         <div className={styles.tools}>

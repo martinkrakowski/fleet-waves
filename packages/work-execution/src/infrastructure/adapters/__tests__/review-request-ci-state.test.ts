@@ -10,7 +10,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { assessmentIdForChain, attemptIdForChain } from '@fleet/evidence-and-acceptance';
+import { assessmentIdForChain, attemptIdForBrief, attemptIdForChain } from '@fleet/evidence-and-acceptance';
 import type {
   EvidenceAssessmentRecord,
   InspectAcceptanceEvidenceRequest,
@@ -176,10 +176,14 @@ describe('ReviewRequestAdapter.requestReview', () => {
     const SCOPE = { reservedParts: ['the command registration -> UNIT-2'], ownedPaths: ['src/a.ts'] };
     const BOUNDARY = 'Input-boundary: yes live, the reservedScope object read by the adapter';
     const WITH_BOUNDARY = { ...SCOPE, inputBoundary: BOUNDARY };
-    async function forwarded(kind: 'brief-check' | 'code-review' | 'pre-merge', reservedScope: unknown) {
+    async function forwarded(
+      kind: 'brief-check' | 'code-review' | 'pre-merge',
+      reservedScope: unknown,
+      further: Partial<ReviewRequest> = {},
+    ) {
       const { calls, requestIndependentReview } = makeRequestReviewFake({ outcome: 'reviewed', receipt: makeReceipt() });
       await new ReviewRequestAdapter({ requestIndependentReview }).requestReview(
-        makeReviewRequest({ kind, reservedScope: reservedScope as never }),
+        makeReviewRequest({ ...further, kind, reservedScope: reservedScope as never }),
       );
       expect(calls).toHaveLength(1);
       return calls[0]!;
@@ -270,6 +274,60 @@ describe('ReviewRequestAdapter.requestReview', () => {
       const pollutedRequest = await forwarded('code-review', polluted);
       expect(pollutedRequest.reservedScope).toEqual(WITH_BOUNDARY);
       expect(Object.keys(pollutedRequest.reservedScope ?? {})).toEqual(['reservedParts', 'ownedPaths', 'inputBoundary']);
+    });
+
+    describe('the run tier of the request', () => {
+      it('hands a tier 2 code review and pre-merge review a scope that names the tier', async () => {
+        expect((await forwarded('code-review', SCOPE, { tier: 2 })).reservedScope).toEqual({ ...SCOPE, tier: 2 });
+        expect((await forwarded('pre-merge', SCOPE, { tier: 2 })).reservedScope).toEqual({ ...SCOPE, tier: 2 });
+      });
+
+      it('hands over a scope with only the tier when the brief yields no extract', async () => {
+        const onlyTier = { reservedParts: [], ownedPaths: [], tier: 2 };
+        // The request carries no extract at all.
+        expect((await forwarded('code-review', undefined, { tier: 2 })).reservedScope).toEqual(onlyTier);
+        // An extract that is dropped as malformed yields no extract either.
+        expect((await forwarded('code-review', { reservedParts: ['a'] }, { tier: 2 })).reservedScope).toEqual(onlyTier);
+      });
+
+      it('hands a brief check and a tier 1 review what they got before', async () => {
+        expect(await forwarded('brief-check', SCOPE, { tier: 2 })).not.toHaveProperty('reservedScope');
+        const tierOne = await forwarded('code-review', SCOPE, { tier: 1 });
+        expect(tierOne.reservedScope).toEqual(SCOPE);
+        expect(Object.keys(tierOne.reservedScope ?? {})).toEqual(['reservedParts', 'ownedPaths']);
+        const merge = await forwarded('pre-merge', SCOPE, { tier: 1 });
+        expect(merge.reservedScope).toEqual(SCOPE);
+        expect(Object.keys(merge.reservedScope ?? {})).toEqual(['reservedParts', 'ownedPaths']);
+      });
+
+      it('ignores a tier inside the reserved scope', async () => {
+        const request = await forwarded('code-review', { ...SCOPE, tier: 2 });
+        expect(request.reservedScope).toEqual(SCOPE);
+        expect(Object.keys(request.reservedScope ?? {})).toEqual(['reservedParts', 'ownedPaths']);
+      });
+
+      it('refuses a tier that is not 1 or 2 and calls no reviewer', async () => {
+        const { calls, requestIndependentReview } = makeRequestReviewFake({ outcome: 'reviewed', receipt: makeReceipt() });
+        const adapter = new ReviewRequestAdapter({ requestIndependentReview });
+        for (const bad of [0, 3, -1, 1.5, '2', null, true, [], [2], { 0: 2, length: 1 }, Number.NaN]) {
+          const result = await adapter.requestReview(makeReviewRequest({ tier: bad as never }));
+          expect(result).toEqual({ outcome: 'refused', reason: 'invalid-request', detail: null });
+        }
+        expect(calls).toHaveLength(0);
+      });
+
+      it('refuses a request that misses a required field, and takes a request without a tier', async () => {
+        const { calls, requestIndependentReview } = makeRequestReviewFake({ outcome: 'reviewed', receipt: makeReceipt() });
+        const adapter = new ReviewRequestAdapter({ requestIndependentReview });
+        const missing = await adapter.requestReview(makeReviewRequest({ projectId: undefined }));
+        expect(missing).toEqual({ outcome: 'refused', reason: 'invalid-request', detail: null });
+        expect(calls).toHaveLength(0);
+        // A request without a tier is valid and asks no tier question.
+        const withoutTier = await adapter.requestReview(makeReviewRequest());
+        expect(withoutTier.outcome).toBe('receipt');
+        expect(calls).toHaveLength(1);
+        expect(calls[0]).not.toHaveProperty('reservedScope');
+      });
     });
   });
 
@@ -1310,6 +1368,40 @@ describe('ReviewRequestAdapter with a chain subject', () => {
       expect(await adapter.requestReview(chainRequest(overrides))).toEqual({ outcome: 'refused', reason: 'invalid-request', detail: null });
     }
     expect(calls).toHaveLength(0);
+  });
+
+  it('refuses an invalid tier on a chain or brief subject as invalid-request and calls no delegate', async () => {
+    const { calls, requestIndependentReview } = makeRequestReviewFake({ outcome: 'reviewed', receipt: chainReceipt() });
+    const adapter = new ReviewRequestAdapter({ requestIndependentReview });
+    const briefText = '1. Add the review seat.';
+    const manifestRaw = '# manifest\n';
+    const computed = computeBriefPackageDigest({ prose: briefText, manifestRaw }, sha256HexDigest);
+    if (!computed.ok) {
+      throw new Error('fixture digest must compute');
+    }
+    const briefSubject = { ...BRIEF_SUBJECT, briefPackageDigest: computed.briefDigest };
+    const briefRequest = (tier: unknown) => makeReviewRequest({
+      kind: 'brief-verify',
+      attemptId: attemptIdForBrief(PROJECT, computed.briefDigest),
+      projectId: PROJECT,
+      subject: briefSubject,
+      briefText,
+      briefManifestRaw: manifestRaw,
+      tier: tier as 1 | 2,
+    });
+    // A valid tier on each subject path reaches its handler.
+    expect((await adapter.requestReview(chainRequest({ tier: 2 }))).outcome).toBe('receipt');
+    expect(await adapter.requestReview(briefRequest(2))).toEqual({ outcome: 'unknown', reason: 'receipt-mismatch' });
+    const callsBeforeBadTier = calls.length;
+    for (const bad of [null, 0, 3, '2', [2], { 0: 2, length: 1 }]) {
+      expect(await adapter.requestReview(chainRequest({ tier: bad as never }))).toEqual({
+        outcome: 'refused', reason: 'invalid-request', detail: null,
+      });
+      expect(await adapter.requestReview(briefRequest(bad))).toEqual({
+        outcome: 'refused', reason: 'invalid-request', detail: null,
+      });
+    }
+    expect(calls).toHaveLength(callsBeforeBadTier);
   });
 
   it('refuses a request whose subject is an accessor, even one returning a chain subject, and calls no delegate', async () => {

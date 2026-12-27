@@ -259,7 +259,10 @@ describe('the verdict', () => {
     gate: 'pass',
     reviews: [review('pass')],
     timedOut: false,
+    passBroken: false,
     laneSessionActive: false,
+    leftRunning: false,
+    interrupted: 'no',
   };
   /** A run that has started and has produced nothing yet. */
   const EMPTY: CanaryFacts = { ...GOOD, headSha: null, commits: null, gate: null, reviews: [] };
@@ -268,7 +271,6 @@ describe('the verdict', () => {
   it('passes only when every fact is present and belongs to one head', () => {
     const pass = { result: 'pass', reason: null, review: 'pass' };
     expect(canaryVerdict(GOOD)).toEqual(pass);
-    expect(canaryVerdict({ ...GOOD, commits: 2 })).toEqual(pass);
     // The caller reads the facts before it stops the run, so any state of an unmerged first round will do.
     for (const state of LANE_RUN_STATES.filter((name) => !['merged', 'fixing', 'parked'].includes(name))) {
       expect(canaryVerdict({ ...GOOD, ...run(state) }), state).toEqual(pass);
@@ -276,10 +278,20 @@ describe('the verdict', () => {
     expect(canaryVerdict({ ...GOOD, ...run('parked', 'step-refused') })).toEqual(pass);
     expect(canaryVerdict({ ...GOOD, reviews: [review('pass'), review('fail', 'code-review', OTHER_HEAD)] })).toEqual(pass);
 
+    // One commit was asked for; a second one is the lane's doing and not the build's.
+    expect(canaryVerdict({ ...GOOD, commits: 2 })).toEqual({ result: 'unable', reason: 'lane-output-wrong', review: 'pass' });
+
     for (const name of Object.keys(GOOD)) {
       expect(canaryVerdict({ ...GOOD, [name]: name === 'reviews' ? [] : null }).result, name).toBe('fail');
     }
     expect(canaryVerdict({ ...GOOD, gate: 'unknown' })).toMatchObject({ result: 'fail', reason: 'facts-missing' });
+    expect(canaryVerdict({ ...GOOD, leftRunning: true })).toEqual({ result: 'fail', reason: 'stop-unconfirmed', review: 'pass' });
+    const interrupted = { result: 'unable', reason: 'interrupted' };
+    expect(canaryVerdict({ ...GOOD, interrupted: 'end' })).toMatchObject(interrupted);
+    // What a cut step left says nothing about the build; a failure that was seen before the signal does.
+    expect(canaryVerdict({ ...EMPTY, interrupted: 'steps', api: 'error', registered: false, start: null })).toMatchObject(interrupted);
+    expect(canaryVerdict({ ...GOOD, interrupted: 'end', gate: 'fail' })).toMatchObject({ result: 'fail', reason: 'gate-failed' });
+    expect(canaryVerdict({ ...GOOD, passBroken: true })).toEqual({ result: 'fail', reason: 'pass-failed', review: 'pass' });
     expect(canaryVerdict({ ...GOOD, headSha: OTHER_HEAD })).toEqual({ result: 'fail', reason: 'review-missing', review: 'none' });
     expect(canaryVerdict({ ...GOOD, reviews: [review('pass', 'pre-merge')] })).toEqual({
       result: 'fail',
@@ -301,7 +313,7 @@ describe('the verdict', () => {
       expect(canaryVerdict({ ...GOOD, reviews })).toEqual({ result: 'fail', reason: 'facts-missing', review: 'unknown' });
     }
     // An outside cause seen at the same time does not hide a failure of the change.
-    const late = { timedOut: true, laneSessionActive: true } as const;
+    const late = { timedOut: true, passBroken: true, laneSessionActive: true } as const;
     expect(canaryVerdict({ ...GOOD, ...late, reviews: [review('fail')] })).toMatchObject({ result: 'fail', reason: 'review-failed' });
     expect(canaryVerdict({ ...GOOD, ...late, reviews: [], gate: 'fail' })).toMatchObject({ result: 'fail', reason: 'gate-failed' });
     expect(canaryVerdict({ ...GOOD, ...run('parked', 'review-seat-unavailable'), reviews: [], gate: 'fail' })).toMatchObject({
@@ -335,6 +347,9 @@ describe('the verdict', () => {
       ['fail', 'start-refused', refusedStart('refused', 'no-seat-plan')],
       ['fail', 'start-refused', refusedStart('refused')],
       ['fail', 'start-refused', refusedStart('incomplete', 'brief')],
+      ['fail', 'pass-failed', { passBroken: true }],
+      ['fail', 'pass-failed', { passBroken: true, timedOut: true, laneSessionActive: true }],
+      ['fail', 'pass-failed', { ...run('parked', 'seat-plan-exhausted'), passBroken: true }],
       ['fail', 'time-limit', { timedOut: true }],
       ['fail', 'time-limit', { timedOut: true, laneSessionActive: null }],
 
@@ -377,6 +392,7 @@ describe('the verdict', () => {
       { commits: 0 },
       { laneSessionActive: true },
       { headSha: 'short', reviews: [review('pass', 'code-review', 'short')] },
+      { commits: 2, ...run('merged') },
       run('merged'),
       run('fixing'),
       run('surprise'),

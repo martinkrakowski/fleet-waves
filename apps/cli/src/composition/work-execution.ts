@@ -1276,6 +1276,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     }),
     prepareFixAttempt: new PrepareFixAttemptUseCase({
       freeSeatBar,
+      budgetResting,
       attemptRepo: attemptRepository,
       // The first fix attempt takes a rotation ticket only when the fix role rotates.
       ...(conductedSeats.rotate.includes('fix')
