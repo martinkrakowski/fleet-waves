@@ -145,7 +145,7 @@ describe('a confirmed merged pull request in any acting state', () => {
     expect(run(mergedPr('carried'))).toEqual({ kind: 'enter', to: 'merged' });
     expect(run(mergedPr('answered-false'))).not.toMatchObject({ kind: 'park' });
     expect(run(mergedPr('unavailable'))).not.toMatchObject({ kind: 'park' });
-    const asked = record({ parked: { ...parked, questionId: 'q-1' }, parkCount: 1 });
-    expect(isMergedEnter(nextLaneRunAction(asked, facts('parked', { pr: mergedPr('carried') }), NOW))).toBe(false);
+    const withQuestion = record({ parked: { ...parked, questionId: 'q-1' }, parkCount: 1 });
+    expect(nextLaneRunAction(withQuestion, facts('parked', { pr: mergedPr('carried') }), NOW)).toEqual({ kind: 'enter', to: 'merged' });
   });
 });

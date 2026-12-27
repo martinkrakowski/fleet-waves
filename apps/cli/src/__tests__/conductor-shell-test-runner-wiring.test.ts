@@ -44,7 +44,12 @@ beforeEach(() => {
   advanceDeps.length = 0;
 });
 
-function liveDeps(): { profileRead?: { readProjectProfile?: unknown } } {
+interface LiveDeps {
+  profileRead?: { readProjectProfile?: unknown };
+  publishedHead?: { keepPublishedHead?: unknown };
+}
+
+function liveDeps(): LiveDeps {
   const installation = { schemaVersion: 2, hosts: HOSTS, forge: { mode: 'none' } } as unknown as FleetInstallation;
   const runtime = createFleetCliRuntime({
     installation,
@@ -52,12 +57,18 @@ function liveDeps(): { profileRead?: { readProjectProfile?: unknown } } {
   });
   buildLiveConductorDriver(runtime, { maxActiveRuns: 1 });
   expect(advanceDeps).toHaveLength(1);
-  return advanceDeps[0] as { profileRead?: { readProjectProfile?: unknown } };
+  return advanceDeps[0] as LiveDeps;
 }
 
 describe('live conductor profile read wiring (fix-round shell test opt-in)', () => {
   it('hands the stored-profile reader to the advance use case, so a fix round can resolve the project opt-in', () => {
     const deps = liveDeps();
     expect(typeof deps.profileRead?.readProjectProfile).toBe('function');
+  });
+});
+
+describe('live conductor published head wiring', () => {
+  it('hands the workspace comparison to the advance use case, so a round of a published run can be collected', () => {
+    expect(typeof liveDeps().publishedHead?.keepPublishedHead).toBe('function');
   });
 });

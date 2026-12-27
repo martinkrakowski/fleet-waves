@@ -121,6 +121,11 @@ export interface ReviewReceiptSummary {
    * and the findings stay the reviewer's; `decideStoredReviewOutcome` says what this means for a run.
    */
   readonly clearedByScope?: true;
+  /**
+   * Only on a receipt read back from the store: it was discarded and a later review of its head and kind passed, so
+   * acceptance no longer counts it (`effectiveReviewReceipts`).
+   */
+  readonly superseded?: true;
 }
 
 export const REVIEW_REQUEST_REFUSALS = [

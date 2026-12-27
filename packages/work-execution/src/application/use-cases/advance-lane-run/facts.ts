@@ -46,6 +46,8 @@ import { laneRunAttemptPhaseOf } from '../../../domain/lane-run-decider.js';
 import { implementerRoleFor } from '../../../domain/lane-run-transitions.js';
 import { stopReasonOf, type SameModelFamily } from '../../../domain/seat-selection.js';
 import { fixRoundSpentOf, noOpFixSeatIndexesOf, runSeatPlanOf, selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js';
+import { withinBudget } from '../budget-preference.js';
+import type { BudgetRestingResolver } from '../budget-preference.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, performPark } from './step-context.js';
@@ -453,6 +455,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
   const freeSeatBar = ctx.deps.freeSeatBar === undefined
     ? []
     : await ctx.deps.freeSeatBar(record.workOrderId, record.round > 0 || state === 'fixing' ? 'fix' : 'implementer');
+  const restingSeatIds = await restingSeatIdsOf(ctx.deps.budgetResting);
   const inexpressibleSeatIds = await inexpressibleSeatIdsOf(ctx, record, state, entries, attemptRecords);
   // Turned-off review seats only: a seat that is merely unreachable is the review's own backoff to handle.
   const turnedOffReviewSeats = ctx.deps.turnedOffSeats?.('reviewer', request.nowIso).off ?? [];
@@ -502,7 +505,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     pendingIntent: laneRunJournalPendingIntent(entries, record.runId),
     admission: admitted ? 'admitted' : 'no-capacity',
     costCeilingReached,
-    implementerSeat: implementerSeatOf(record, state, entries, attemptRecords, ctx.deps.sameModelFamily, freeSeatBar, inexpressibleSeatIds),
+    implementerSeat: implementerSeatOf(record, state, entries, attemptRecords, ctx.deps.sameModelFamily, freeSeatBar, inexpressibleSeatIds, restingSeatIds),
     ...(state === 'fixing' && laneRunSeatEscalated(entries, record.runId) ? { seatEscalated: true } : {}),
     reviewSeat: review.reviewSeat,
     secondReviewSeat: review.secondReviewSeat,
@@ -553,8 +556,21 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     merge: acceptance.merge,
   };
   return {
-    facts, deadlineUnknown, latestAttempt: latest, attemptRecords, freeSeatBar, inexpressibleSeatIds, turnedOffReviewSeats,
+    facts, deadlineUnknown, latestAttempt: latest, attemptRecords, freeSeatBar, restingSeatIds, inexpressibleSeatIds, turnedOffReviewSeats,
   };
+}
+
+/** The seats over their daily budget, read once; an absent or failing resolver rests no seat. */
+async function restingSeatIdsOf(resolver: BudgetRestingResolver | undefined): Promise<readonly string[]> {
+  if (resolver === undefined) {
+    return [];
+  }
+  try {
+    const resting = await resolver();
+    return Array.isArray(resting) ? resting : [];
+  } catch {
+    return [];
+  }
 }
 
 /** CB49: the push retry ordinal, read only in `pushing` (see `laneRunPushRetry`); absent otherwise. */
@@ -731,7 +747,7 @@ export function refreshGatheredJournalFacts(
       stopMode: stopFacts.stopMode,
       stopRequestedAtIso: stopFacts.stopRequestedAtIso,
       pendingIntent: laneRunJournalPendingIntent(entries, record.runId),
-      implementerSeat: implementerSeatOf(record, state, entries, gathered.attemptRecords, ctx.deps.sameModelFamily, gathered.freeSeatBar ?? [], gathered.inexpressibleSeatIds ?? []),
+      implementerSeat: implementerSeatOf(record, state, entries, gathered.attemptRecords, ctx.deps.sameModelFamily, gathered.freeSeatBar ?? [], gathered.inexpressibleSeatIds ?? [], gathered.restingSeatIds ?? []),
       ...(state === 'fixing' && laneRunSeatEscalated(entries, record.runId) ? { seatEscalated: true } : {}),
       reviewSeat: review.reviewSeat,
       secondReviewSeat: review.secondReviewSeat,
@@ -857,6 +873,7 @@ export function implementerSeatOf(
   sameFamily?: SameModelFamily,
   freeSeatBar: readonly string[] = [],
   inexpressibleSeatIds: readonly string[] = [],
+  restingSeatIds: readonly string[] = [],
 ): LaneRunSeatFact {
   const runPlan = runSeatPlanOf(attemptRecords);
   if (runPlan === null) {
@@ -909,13 +926,28 @@ export function implementerSeatOf(
   }
   // The history assembly and the pure selection are the shared gathering's
   // (SR4a2): the preview derives the same seat from the same records.
+  const hardBar = [...freeSeatBar, ...inexpressibleSeatIds];
+  if (restingSeatIds.length > 0) {
+    const preferred = selectImplementerSeatFromLane({
+      plan: runPlan,
+      role,
+      attemptRecords,
+      entries,
+      runId: record.runId,
+      ineligibleSeatIds: withinBudget(hardBar, restingSeatIds, runPlan.getSeats(role)),
+      round: selectionRound,
+    });
+    if (preferred.ok) {
+      return { ok: true, seatIndex: preferred.seatIndex };
+    }
+  }
   const selected = selectImplementerSeatFromLane({
     plan: runPlan,
     role,
     attemptRecords,
     entries,
     runId: record.runId,
-    ineligibleSeatIds: [...freeSeatBar, ...inexpressibleSeatIds],
+    ineligibleSeatIds: hardBar,
     round: selectionRound,
   });
   if (selected.ok) {

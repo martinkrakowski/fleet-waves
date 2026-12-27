@@ -51,7 +51,8 @@ const ADD_ARGV = localGit(CLONE, 'worktree', 'add', '-b', BRANCH, WORKTREE, BASE
 const PATH_PROBE_ARGV = ['test', '-e', WORKTREE];
 const BRANCH_PROBE_ARGV = localGit(CLONE, 'rev-parse', '--verify', '--quiet', `refs/heads/${BRANCH}`);
 const HEAD_ARGV = localGit(WORKTREE, 'rev-parse', '--show-toplevel', 'HEAD', '--abbrev-ref', 'HEAD');
-const STATUS_ARGV = localGit(WORKTREE, 'status', '--porcelain', '--untracked-files=all');
+const STATUS_ARGV = localGit(WORKTREE, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=dirty');
+const INDEX_ARGV = localGit(WORKTREE, 'ls-files', '-z', '--stage');
 const LIST_ARGV = localGit(CLONE, 'worktree', 'list', '--porcelain');
 const CAT_FILE_ARGV = localGit(CLONE, 'cat-file', '-e', BASE + '^{commit}');
 const FETCH_ARGV = remoteGit(CLONE, 'fetch', '--no-auto-maintenance', '--no-recurse-submodules', '--quiet', 'origin');
@@ -123,6 +124,7 @@ function preparedAnswers(branch: string, statusStdout: string): Record<string, C
     // The order real git prints for HEAD_ARGV (checked against git 2.x): toplevel, commit, branch.
     [HEAD_ARGV.join(' ')]: ok(WORKTREE + '\n' + BASE + '\n' + branch + '\n'),
     [STATUS_ARGV.join(' ')]: ok(statusStdout),
+    [INDEX_ARGV.join(' ')]: ok(),
     [LIST_ARGV.join(' ')]: ok('worktree ' + CLONE + '\n\nworktree ' + WORKTREE + '\n'),
   };
 }

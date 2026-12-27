@@ -194,6 +194,14 @@ describe('CiSuiteResultsAdapter', () => {
     expect(await read(built, [BIN, E2E])).toMatchObject({ results: [{ verdict: 'fail' }, { verdict: 'pass' }] });
   });
 
+  it('places the files of the end-to-end job in the cli, whose log names no workspace, and leaves other jobs as printed', async () => {
+    const log = [' FAIL  src/__tests__/e2e/z.e2e.test.ts > z', '##[error]Process completed with exit code 1.'].map((line) => STAMP + line).join('\n');
+    const e2e = await read(forge({ jobs: red(job(5, 'e2e', 'failure')), logs: { 5: log } }));
+    expect(e2e).toMatchObject({ results: [{}, {}, { verdict: 'fail', failingFiles: ['apps/cli/src/__tests__/e2e/z.e2e.test.ts'] }] });
+    const other = await read(forge({ jobs: red(job(3, 'tests (cli)', 'failure')), logs: { 3: log } }));
+    expect(other).toMatchObject({ results: [{ verdict: 'fail', failingFiles: ['src/__tests__/e2e/z.e2e.test.ts'] }, {}, {}] });
+  });
+
   it('screens and bounds log text', async () => {
     const secret = 'ghp_' + 'a1B2'.repeat(9);
     const f = forge({

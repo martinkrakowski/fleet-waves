@@ -30,7 +30,7 @@ import { isOwnedPath } from '../../../domain/park-class.js';
 import { failingTestReportsOf, failingTestReportText } from '../../../domain/gate-failure-report.js';
 import type { FailingTestReport } from '../../../domain/gate-failure-report.js';
 import { outsideOwnedBriefText, outsideOwnedGateOf, parkFailingOutsideOwned } from './outside-owned.js';
-import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
+import { isNonFinalLaneRunOutcome, LANE_RUN_JOURNAL_OUTCOMES, type LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { LaneRunReviewKind } from '../../../domain/lane-run-review-facts.js';
 import {
   isLaneRunReviewUnreachableDetail,
@@ -514,15 +514,25 @@ interface ReReviewScope {
   readonly fixFiles: readonly string[];
 }
 
+/** An unscoped review after a fix round, with the fix-diff files the conductor read from git. */
+interface FullReview {
+  readonly kind: 'full';
+  readonly fixFiles: readonly string[];
+}
+
 /**
  * The closed answer of the re-review scope decision. `none`: round 0, or a
  * first review with no failed code-review before it (the pre-existing path,
- * out-of-path disposition included). `scoped`: the re-review. `strict`: any
+ * out-of-path disposition included). `full`: an earlier receipt
+ * failed but no finding is open, so there is nothing to re-check and the
+ * review is asked for unscoped; its findings are waived by
+ * `unscopedDispositionOf`. `scoped`: the re-review, never without a prior finding. `strict`: any
  * error, unknown or unreadable fact; the receipt's own verdict stands and no
  * disposition runs. The reason is a fixed kebab token, journalled as the detail.
  */
 type ReReviewDecision =
   | { readonly kind: 'none' }
+  | FullReview
   | ReReviewScope
   | { readonly kind: 'strict'; readonly reason: 'prior-findings-over-cap' | 'fix-files-unreadable' | 'prior-receipt-unreadable' | 're-review-context-error' };
 
@@ -535,6 +545,7 @@ type EarlierReceipt = {
   readonly receiptId: string;
   readonly verdict: string;
   readonly findings: readonly ReviewRequestFinding[];
+  readonly superseded?: true;
 };
 type EarlierReceiptAt = { readonly segment: AttemptRecord; readonly receipt: EarlierReceipt };
 
@@ -693,7 +704,8 @@ async function reReviewContextOf(
     if (!receipts.some((entry) => entry.receipt.verdict === 'failed')) {
       return { kind: 'none' };
     }
-    const priorFindings = await openFindingsOf(ctx, gathered, receipts);
+    // A superseded receipt raises and resolves nothing here, as it does not count at acceptance.
+    const priorFindings = await openFindingsOf(ctx, gathered, receipts.filter((entry) => entry.receipt.superseded !== true));
     // Never truncate: more open findings than the cap means no scoping at all.
     if (priorFindings.length > MAX_RE_REVIEW_PRIOR_FINDINGS) {
       return STRICT('prior-findings-over-cap');
@@ -714,10 +726,42 @@ async function reReviewContextOf(
     if (fixFiles === null) {
       return STRICT('fix-files-unreadable');
     }
+    if (priorFindings.length === 0) {
+      return { kind: 'full', fixFiles };
+    }
     return { kind: 'scoped', context: { fixBaseSha: baseHead, priorFindings }, fixFiles };
   } catch {
     return STRICT('re-review-context-error');
   }
+}
+
+/**
+ * The disposition of a failed receipt whose review was asked for without a scope. After a fix round (`full`)
+ * the out-of-path disposition runs only when a re-review of the fix would block on none of the findings either:
+ * a blocker, or a finding in a file the fix touched, stays a failure.
+ */
+async function unscopedDispositionOf(
+  ctx: AdvanceStepContext,
+  gathered: GatheredLaneRunFacts,
+  latest: AttemptRecord,
+  head: string,
+  receipt: { readonly findings: readonly ReviewRequestFinding[] },
+  mapped: MappedReceipt,
+  scope: Extract<ReReviewDecision, { kind: 'none' | 'full' }>,
+): Promise<MappedReceipt> {
+  if (scope.kind === 'full') {
+    const { blocking } = partitionReReview({
+      findings: receipt.findings,
+      prior: [],
+      fixFiles: scope.fixFiles,
+      worktreePath: latest.worktreePath,
+      trackedPaths: await trackedPathsOf(ctx, latest, head),
+    });
+    if (blocking.length > 0) {
+      return mapped;
+    }
+  }
+  return reviewScopeDispositionOf(ctx, gathered, latest, head, receipt, mapped);
 }
 
 /** One follow-up recording through the port; false on any refusal or throw. */
@@ -957,8 +1001,9 @@ export async function performReview(
   // retry key; when every key is taken, park `review-seat-unavailable` (CB43;
   // a wait with no timer would never end).
   let key = decision.key;
+  let entries: readonly LaneRunJournalEntryRecord[] = [];
   try {
-    const entries = await ctx.deps.runJournal.listForRun(record.runId);
+    entries = await ctx.deps.runJournal.listForRun(record.runId);
     // CB43: one generation (since the latest review-retry resume) spends at most a fixed key
     // budget across every seat and key, checked before any dispatch (a seat moved by the
     // fall-through gets no fresh budget), so a resume always starts with keys left.
@@ -1059,7 +1104,10 @@ export async function performReview(
   }
 
   const reviewDecision = key === decision.key ? decision : { ...decision, key };
-  const requestId = reviewJobs === null ? 'review-' + ctx.deps.newUlid() : detachedRequestIdOf(ctx, reviewDecision.key);
+  const requestId =
+    reviewJobs === null
+      ? inlineReviewRequestIdOf(ctx, record, reviewDecision, latest.id, head, reviewerModel, entries)
+      : detachedRequestIdOf(ctx, reviewDecision.key);
   if (reviewJobs !== null) {
     const wait = await detachedReviewWaitOf(reviewJobs, reviewerSeatId, requestId, staggered);
     if (wait !== null) {
@@ -1130,7 +1178,7 @@ export async function performReview(
       ? await reReviewContextOf(ctx, record.runId, gathered, latest, head, decision.round)
       : { kind: 'none' };
   // Under `strict` the receipt's own verdict stands: no out-of-path disposition may
-  // turn a failure into a pass. The out-of-path disposition runs only under `none`.
+  // turn a failure into a pass. The out-of-path disposition runs only under `none` and `full`.
   const strictReason = scopeDecision.kind === 'strict' ? scopeDecision.reason : null;
   const reReview: ReReviewScope | undefined = scopeDecision.kind === 'scoped' ? scopeDecision : undefined;
   const reviewRequest: ReviewRequest = {
@@ -1203,8 +1251,9 @@ export async function performReview(
     reReview !== undefined &&
     (mapped.reasonCode === 'review-failed' || mapped.reasonCode === 'review-passed')
       ? await reReviewDispositionOf(ctx, latest, head, outcome.receipt, mapped, reReview)
-      : outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed' && scopeDecision.kind === 'none'
-        ? await reviewScopeDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped)
+      : outcome.outcome === 'receipt' && mapped.reasonCode === 'review-failed' &&
+          (scopeDecision.kind === 'none' || scopeDecision.kind === 'full')
+        ? await unscopedDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped, scopeDecision)
         : mapped;
   // An unscoped (strict) verdict because the prior findings exceeded the cap says so.
   const detail =
@@ -1320,6 +1369,101 @@ function detachedReviewJobsOf(ctx: AdvanceStepContext): ReviewJobPort | null {
 function detachedRequestIdOf(ctx: AdvanceStepContext, key: string): string {
   const digest = ctx.deps.computeDigest?.(key) ?? '';
   return 'review-' + (/^[0-9a-f]{64}$/.test(digest) ? digest.slice(0, 26).toUpperCase() : ctx.deps.newUlid());
+}
+
+const INLINE_REVIEW_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
+
+/** True only for a stored outcome value this release knows and treats as final. */
+function isKnownFinalJournalOutcome(outcome: unknown): boolean {
+  return (
+    typeof outcome === 'string' &&
+    (LANE_RUN_JOURNAL_OUTCOMES as readonly string[]).includes(outcome) &&
+    !isNonFinalLaneRunOutcome(outcome)
+  );
+}
+
+/**
+ * True when `id` is already spent: an intent carries it, and its key has no
+ * final result or its latest final result is anything but `review-passed`.
+ * Journal data is checked before it is trusted: keys parse, outcomes are known
+ * final tokens, and the passing reason is a string.
+ */
+function inlineReviewRequestIdSpent(entries: readonly LaneRunJournalEntryRecord[], id: string): boolean {
+  for (const intent of entries) {
+    if (
+      intent.kind !== 'intent' ||
+      typeof intent.mintedId !== 'string' ||
+      intent.mintedId !== id ||
+      parseLaneRunKey(intent.key) === null
+    ) {
+      continue;
+    }
+    let latestFinal: LaneRunJournalEntryRecord | null = null;
+    for (const entry of entries) {
+      if (
+        entry.kind !== 'result' ||
+        entry.key !== intent.key ||
+        parseLaneRunKey(entry.key) === null ||
+        !isKnownFinalJournalOutcome(entry.outcome)
+      ) {
+        continue;
+      }
+      latestFinal = entry;
+    }
+    if (
+      latestFinal === null ||
+      typeof latestFinal.reasonCode !== 'string' ||
+      latestFinal.reasonCode !== 'review-passed'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The deterministic inline review id: `review-` plus 26 upper-case hex of the
+ * digest over the reviewed identity and the lowest `n` whose id is not spent.
+ * Without a usable digest, the random id as before.
+ */
+function inlineReviewRequestIdOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  reviewDecision: ActDecision,
+  attemptId: string,
+  head: string,
+  reviewerModel: string,
+  entries: readonly LaneRunJournalEntryRecord[],
+): string {
+  const digest = ctx.deps.computeDigest;
+  const head12 = head12Of(head);
+  if (digest === undefined || head12 === null) {
+    return 'review-' + ctx.deps.newUlid();
+  }
+  const intentCount = entries.filter((entry) => entry.kind === 'intent').length;
+  for (let n = 0; n <= intentCount; n += 1) {
+    const content = [
+      'lane-review',
+      record.runId,
+      attemptId,
+      String(reviewDecision.round),
+      reviewDecision.step,
+      String(reviewDecision.seatIndex),
+      head12,
+      reviewerModel,
+      record.runPolicyRevision,
+      String(n),
+    ].join('|');
+    const computed = digest(content);
+    if (!INLINE_REVIEW_DIGEST_PATTERN.test(computed)) {
+      return 'review-' + ctx.deps.newUlid();
+    }
+    const id = 'review-' + computed.slice(0, 26).toUpperCase();
+    if (!inlineReviewRequestIdSpent(entries, id)) {
+      return id;
+    }
+  }
+  return 'review-' + ctx.deps.newUlid();
 }
 
 /** Null when the review holds a slot and may open its session now; else the wait. A throwing port is a full one. */
@@ -1560,8 +1704,11 @@ async function reconciledDispositionOf(
   if (scope.kind === 'scoped') {
     return failed || passed ? reReviewDispositionOf(ctx, latest, head, receipt, mapped, scope) : mapped;
   }
-  if (scope.kind === 'none') {
-    return detached && failed ? reviewScopeDispositionOf(ctx, gathered, latest, head, receipt, mapped) : mapped;
+  if (scope.kind === 'none' || scope.kind === 'full') {
+    // After a fix round an inline review gets its disposition here too, as a scoped re-review does.
+    return failed && (detached || scope.kind === 'full')
+      ? unscopedDispositionOf(ctx, gathered, latest, head, receipt, mapped, scope)
+      : mapped;
   }
   const passStands = detached && scope.reason === 'prior-findings-over-cap';
   if (passed && !passStands) {

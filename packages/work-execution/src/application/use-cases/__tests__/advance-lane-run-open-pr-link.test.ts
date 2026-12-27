@@ -241,10 +241,17 @@ describe('lane link on the open-pr reconcile', () => {
     }
   });
 
-  it('records no link unless the pull request is open at the head', async () => {
+  it('records the link of a pull request that was merged at the head', async () => {
+    const harness = await makeHarness({ read: found({ state: 'merged', mergedAtIso: NOW, mergeCommitSha: 'd'.repeat(40) }) });
+    expect(await harness.advance()).toEqual(reconciled());
+    expect(await harness.links()).toEqual([LINK]);
+  });
+
+  it('records no link unless the pull request is open or merged at the head and on the base of the run', async () => {
     const reads: readonly (ReadPullRequestResult | 'throw')[] = [
       found({ headSha: 'b'.repeat(40) }),
       found({ state: 'closed' }),
+      found({ baseRef: 'chain/other' }),
       found({ isCrossRepository: true }),
       { outcome: 'not-found' },
       { outcome: 'unavailable', reason: 'not readable' },

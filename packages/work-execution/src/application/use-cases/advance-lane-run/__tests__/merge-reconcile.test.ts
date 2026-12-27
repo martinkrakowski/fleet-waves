@@ -1,6 +1,6 @@
 /**
  * The reconcile paths that read a pull request back from the forge accept it
- * only at the full 40-hex head and from this repository. In-memory fakes only.
+ * only at the full 40-hex head, from this repository and on the run's base branch. In-memory fakes only.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -31,11 +31,19 @@ const NOT_FULL_SHA: readonly (readonly [string, unknown])[] = [
   ['non-hex', 'z'.repeat(40)],
 ];
 
+const UNREADABLE_BASE: readonly (readonly [string, unknown])[] = [
+  ['absent', undefined],
+  ['null', null],
+  ['empty', ''],
+  ['a number', 7],
+];
+
 interface Scenario {
   readonly state?: 'open' | 'merged';
   readonly prHead?: unknown;
   readonly collectedHead?: unknown;
   readonly isCrossRepository?: unknown;
+  readonly baseRef?: unknown;
 }
 
 function setup(scenario: Scenario) {
@@ -48,6 +56,7 @@ function setup(scenario: Scenario) {
     state: scenario.state ?? 'open',
     headSha: pick('prHead', HEAD),
     isCrossRepository: pick('isCrossRepository', false),
+    baseRef: pick('baseRef', 'main'),
   };
   const ctx = {
     deps: {
@@ -148,6 +157,14 @@ describe('reconcilePrPush', () => {
       expect(run.saved).toEqual([]);
     },
   );
+
+  it.each(UNREADABLE_BASE)('reconcilePrPush marks ambiguous when the PR base is %s', async (_name, baseRef) => {
+    for (const state of ['open', 'merged'] as const) {
+      const run = await openPr({ state, baseRef });
+      expect(run.outcome).toEqual(acted('open-pr', 'ambiguous', 'forge-ambiguous'));
+      expect(run.saved).toEqual([]);
+    }
+  });
 });
 
 describe('reconcileMerge', () => {
@@ -183,9 +200,44 @@ describe('reconcileMerge', () => {
       }
     },
   );
+
+  it.each([['another branch', 'chain/other'] as const, ...UNREADABLE_BASE])(
+    'reconcileMerge marks ambiguous when the PR base is %s',
+    async (_name, baseRef) => {
+      for (const state of ['merged', 'open'] as const) {
+        const run = await merge({ state, baseRef });
+        expect(run.outcome).toEqual(acted('merge', 'ambiguous', 'forge-ambiguous'));
+      }
+    },
+  );
 });
 
 describe('reconcileInterruptedForgeIntent', () => {
+  it('reconcileInterruptedForgeIntent reconciles push for a same-repository PR at the head', async () => {
+    const run = await interrupted('push', {});
+    expect(run.outcome).toEqual(acted('push', 'reconciled', 'observed-done'));
+  });
+
+  it.each([['push', 'open'], ['merge-enqueue', 'merged']] as const)(
+    'reconcileInterruptedForgeIntent does not take a PR on another base as proof of %s',
+    async (step, state) => {
+      const run = await interrupted(step, { state, baseRef: 'chain/other' });
+      expect(run.outcome).toEqual(acted(step, 'uncertain', 'observed-not-done'));
+      expect(run.appended.map((entry) => entry.outcome)).toEqual(['uncertain']);
+    },
+  );
+
+  it.each(UNREADABLE_BASE)(
+    'reconcileInterruptedForgeIntent keeps push and merge-enqueue uncertain when the PR base is %s',
+    async (_name, baseRef) => {
+      for (const [step, state] of [['push', 'open'], ['merge-enqueue', 'merged']] as const) {
+        const run = await interrupted(step, { state, baseRef });
+        expect(run.outcome).toEqual(acted(step, 'uncertain', 'unobservable'));
+        expect(run.appended.map((entry) => entry.outcome)).toEqual(['uncertain']);
+      }
+    },
+  );
+
   it.each(NOT_SAME_REPOSITORY)(
     'reconcileInterruptedForgeIntent keeps push uncertain for a cross-repository or malformed-flag PR: flag %s',
     async (_name, isCrossRepository) => {

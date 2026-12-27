@@ -72,6 +72,17 @@ export function resolveLaneRunBaseBranch(record: { readonly baseBranch?: unknown
   return resolveBaseBranchOf(record);
 }
 
+/** How the base branch a pull request names relates to the run's own: `unreadable` when it names none. */
+export type PullRequestBaseMatch = 'run-base' | 'other-base' | 'unreadable';
+
+/** The one check of a read pull request's base before a run takes that pull request for its own. */
+export function matchLaneRunBaseBranch(record: { readonly baseBranch?: unknown }, baseRef: unknown): PullRequestBaseMatch {
+  if (typeof baseRef !== 'string' || baseRef === '') {
+    return 'unreadable';
+  }
+  return baseRef === resolveLaneRunBaseBranch(record) ? 'run-base' : 'other-base';
+}
+
 /**
  * A branch name safe to use as a work order base branch. Bounded to 200 code
  * units, plain git-ref characters only, no leading `-` or `/`, no trailing

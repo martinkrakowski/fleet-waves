@@ -564,6 +564,15 @@ async function writeBufferAtomically(filePath: string, bytes: Buffer): Promise<v
     throw error;
   }
   // The rename is durable only once the directory entry is synced; a failure here is a failed write.
+  await syncDirectory(dirPath);
+}
+
+/**
+ * Sync a directory entry so a rename that just happened in it is durable. The
+ * caller owns the failure: a directory that cannot be synced means the write
+ * that renamed into it is not yet durable.
+ */
+async function syncDirectory(dirPath: string): Promise<void> {
   const dirHandle = await fs.open(dirPath, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
   try {
     await dirHandle.sync();
@@ -1644,6 +1653,39 @@ export async function restoreRecordListStore(
 }
 
 /**
+ * Put the previous store bytes back after the post-rename directory sync failed, and report
+ * which of the two outcomes the operator is left with. The restore attempt's own error is
+ * ignored on purpose: the bytes read back from the store decide the answer.
+ */
+async function restoreAfterFailedDirectorySync(
+  filePath: string,
+  current: Buffer,
+  code: string,
+): Promise<StateFileCompactionOutcome> {
+  try {
+    await writeBytesAtomically(filePath, current);
+  } catch {
+    // The read-back decides whether the previous bytes are in place after all.
+  }
+  let restored = false;
+  try {
+    restored = (await fs.readFile(filePath)).equals(current);
+  } catch {
+    restored = false;
+  }
+  if (restored) {
+    return {
+      status: 'refused',
+      reason: `the compacted file could not be made durable; the previous bytes were restored (${code})`,
+    };
+  }
+  return {
+    status: 'refused',
+    reason: `the compacted file could not be made durable and the previous bytes could not be restored (${code})`,
+  };
+}
+
+/**
  * Compact a record-list store under its lock: keep exactly the records whose
  * id is in `request.keepIds`, write the compacted file beside the original,
  * verify it with the store's own `inspect`, keep the pre-compaction bytes as
@@ -1746,8 +1788,19 @@ async function compactRecordListStore(
         // A pre-existing <store>.compacted entry is removed first (rm deletes a symlink without following it), and the
         // temp file is created exclusively, so compaction never writes through a link planted in the state directory.
         await fs.rm(tempPath, { force: true });
-        await fs.writeFile(tempPath, compactedBytes, { flag: 'wx' });
+        const tempHandle = await fs.open(tempPath, 'wx', 0o600);
+        try {
+          await tempHandle.writeFile(compactedBytes);
+          await tempHandle.sync();
+        } finally {
+          await tempHandle.close();
+        }
         await fs.rename(tempPath, filePath);
+        try {
+          await syncDirectory(path.dirname(filePath));
+        } catch (error: unknown) {
+          return restoreAfterFailedDirectorySync(filePath, current, errorCodeOf(error));
+        }
 
         let swapped: Buffer;
         try {

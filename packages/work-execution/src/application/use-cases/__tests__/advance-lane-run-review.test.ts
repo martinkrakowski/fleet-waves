@@ -4691,6 +4691,13 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
       expect(result).toMatchObject({ reasonCode: 'review-passed' });
     });
 
+    it('a head whose review resolved every finding leaves nothing to re-check: the next review is full', async () => {
+      const harness = await roundTwoHarness([RES_A], { verdictAtB: 'passed' });
+      answerWith(harness, [], 'passed');
+      expect(await advance(harness)).toMatchObject({ reasonCode: 'review-passed' });
+      expect(harness.reviewRequests[0]?.reReview).toBeUndefined();
+    });
+
     it('a later receipt that passed without resolving an id does not clear it', async () => {
       const harness = await roundTwoHarness([], { verdictAtB: 'passed' });
       answerWith(harness, []);
