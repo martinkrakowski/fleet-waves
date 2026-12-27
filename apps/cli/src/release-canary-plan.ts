@@ -307,6 +307,10 @@ export interface CanaryFacts {
   /** A pass of the build did not end by itself with exit code 0. */
   readonly passBroken: boolean;
   readonly laneSessionActive: boolean | null;
+  /** Something that the test started was not seen to end: a run, or the API. */
+  readonly leftRunning: boolean;
+  /** Where a signal came: during the `steps`, whose facts then count for nothing, or later, at the `end`. */
+  readonly interrupted: 'no' | 'steps' | 'end';
 }
 
 /** Causes outside the build. The list is closed: every other cause is a failure. */
@@ -317,7 +321,8 @@ export type CanaryUnableReason =
   | 'no-free-slot'
   | 'seat-refused'
   | 'lane-output-wrong'
-  | 'time-limit-in-lane';
+  | 'time-limit-in-lane'
+  | 'interrupted';
 
 export type CanaryFailReason =
   | 'build-incomplete'
@@ -329,6 +334,7 @@ export type CanaryFailReason =
   | 'gate-failed'
   | 'review-failed'
   | 'review-missing'
+  | 'stop-unconfirmed'
   | 'time-limit'
   | 'facts-contradict'
   | 'facts-missing';
@@ -350,6 +356,7 @@ const UNABLE_REASONS: ReadonlySet<string> = new Set<CanaryUnableReason>([
   'seat-refused',
   'lane-output-wrong',
   'time-limit-in-lane',
+  'interrupted',
 ]);
 
 /** Start refusals that say a seat is turned off, not allowed or without a route. A plan the build cannot read is its own fault. */
@@ -386,6 +393,7 @@ function reviewSummary(reviews: CanaryFacts['reviews']): CanaryVerdict['review']
 function setupFinding(facts: CanaryFacts): Finding {
   // The fallbacks keep a missing value from reading as "nothing found".
   if (facts.guard !== 'ok') return facts.guard ?? 'facts-missing';
+  if (facts.interrupted === 'steps') return 'interrupted';
   if (facts.api !== 'ready') return API_FINDINGS[facts.api] ?? 'facts-missing';
   if (facts.hostReachable === false) return 'host-unreachable';
   if (facts.registered !== true) return 'registration-refused';
@@ -438,7 +446,10 @@ function passFinding(facts: CanaryFacts, review: CanaryVerdict['review']): Findi
   // The order asks for one commit, and a lane that made more did not do what it was asked.
   if (commits !== 1) return 'lane-output-wrong';
   if (!headReviews(facts).some((entry) => entry.kind === 'code-review')) return 'review-missing';
-  return review === 'pass' ? null : 'facts-missing';
+  if (review !== 'pass') return 'facts-missing';
+  if (facts.leftRunning !== false) return 'stop-unconfirmed';
+  if (facts.interrupted === 'no') return null;
+  return facts.interrupted === 'end' ? 'interrupted' : 'facts-missing';
 }
 
 export function canaryVerdict(facts: CanaryFacts): CanaryVerdict {
