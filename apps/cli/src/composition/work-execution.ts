@@ -32,6 +32,7 @@ import {
   ConductorHaltAdapter,
   CutoverJournalAdapter,
   DispatchAttemptUseCase,
+  budgetRestingResolver,
   freeSeatBarResolver,
   seatBarResolver,
   turnedOffSeatsOf,
@@ -971,6 +972,11 @@ export function composeExecution(input: ComposeExecutionInput) {
     restMinutes: conductedSeats.restRefusedSeats === true ? conductedSeats.cooldownMinutes : 0,
     nowIso: () => new Date().toISOString(),
   });
+  const budgetResting = budgetRestingResolver({
+    seatCatalog: seatCatalogForFreeSeats,
+    attempts: attemptRepository,
+    nowIso: () => new Date().toISOString(),
+  });
   const turnedOffSeats = (role: 'implementer' | 'fix' | 'reviewer', nowIso: string) =>
     turnedOffSeatsOf(seatCatalogForFreeSeats, role, nowIso);
   const commitSeatSelection = new CommitSeatSelectionUseCase({
@@ -1052,6 +1058,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     /** C4: the command executor of a named lane-runner host; the runner preflight's CLI check runs through it. */
     executorForHostName,
     freeSeatBar,
+    budgetResting,
     turnedOffSeats,
     seatCatalog: seatCatalogForFreeSeats,
     readSeatCatalog,
