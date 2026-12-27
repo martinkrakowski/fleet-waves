@@ -20,7 +20,7 @@ import {
 import { WRITE_OPERATIONS } from "../../lib/write-operations";
 import type { PostWriteOperationResult } from "../../lib/web-session";
 import type { AttemptPageData } from "./live";
-import { elapsedText, ignoreSecondClick, isSlow, runningLine, startTicking, WAITING_REASON } from "./attempt-running";
+import { elapsedText, ignoreSecondClick, isSlow, runningLine, startTicking, stopBesideText, waitingReason } from "./attempt-running";
 
 function pageData(
   overrides: Partial<AttemptPageData> & { view: AttemptPageData["view"] },
@@ -277,15 +277,17 @@ describe("parseActionResponse", () => {
     expect(bare.status).toBe("unknown");
   });
 
-  it("reads BUSY 409 and 429 as errors naming the busy reason", () => {
-    const conflict = parseActionResponse("reconcile", 409, {
-      code: "BUSY",
-      result: { reason: "a reconcile of attempt-1 is already running" },
-    });
-    expect(conflict).toEqual({
-      status: "error",
-      reason: "Busy: a reconcile of attempt-1 is already running",
-    });
+  it("reads BUSY 409 as a refusal and 429 as an error, both naming the busy reason", () => {
+    for (const op of ["reconcile", "stop", "collect"] as const) {
+      const conflict = parseActionResponse(op, 409, {
+        code: "BUSY",
+        result: { reason: "a reconcile of attempt-1 is already running" },
+      });
+      expect(conflict).toEqual({
+        status: "refused",
+        reason: "Busy: a reconcile of attempt-1 is already running",
+      });
+    }
     const throttled = parseActionResponse("stop", 429, {
       code: "BUSY",
       result: { reason: "attempt capacity is busy; retry shortly" },
@@ -347,16 +349,16 @@ describe("parseActionResponse", () => {
     }
   });
 
-  it("treats a null-status timeout payload as unknown, never error or completed", () => {
+  it("reads an action with no answer within its limit as unknown", () => {
     const reason = "The operation was aborted due to timeout";
     expect(parseActionResponse("stop", null, { error: reason })).toEqual({
       status: "unknown",
-      reason: timeLimitReason(10_000),
+      reason: timeLimitReason(WRITE_LIMIT_MS.stop),
     });
   });
 
   it("names the seconds of the limit the action has, and no other", () => {
-    expect(WRITE_LIMIT_MS).toEqual({ reconcile: 10_000, stop: 10_000, collect: 10_000, acceptance: 5_000 });
+    expect(WRITE_LIMIT_MS).toEqual({ reconcile: 150_000, stop: 150_000, collect: 150_000, acceptance: 150_000 });
     expect(timeLimitReason(150_000)).toBe(
       "No answer arrived within 150 seconds. The action may have been carried out or may still be going on.",
     );
@@ -407,7 +409,7 @@ describe("parseActionResponse", () => {
     { name: "unsent without a status", status: null, payload: { error: "no web session", sent: false }, expected: failed("no web session") },
     { name: "unsent 503", status: 503, payload: { error: "not configured", sent: false }, expected: failed("not configured") },
     { name: "no status", status: null, payload: { error: "request failed" }, expected: noAnswer },
-    { name: "browser abort", status: null, payload: { error: "signal is aborted without reason" }, expected: unsure(timeLimitReason(10_000)) },
+    { name: "browser abort", status: null, payload: { error: "signal is aborted without reason" }, expected: unsure(timeLimitReason(150_000)) },
     { name: "200 not-found", status: 200, payload: { code: "OK", result: { outcome: "not-found" } }, expected: unsure("No record of the attempt was found.") },
     { name: "200 other code, completed outcome", status: 200, payload: { code: "CONFLICT", result: { outcome: "stopped" } }, expected: unreadable },
     { name: "200 without a body", status: 200, payload: null, expected: unreadable },
@@ -715,7 +717,7 @@ describe("requestAttemptAcceptance", () => {
     expect(outcome).toEqual({
       ok: false,
       kind: "timeout",
-      reason: timeLimitReason(5_000),
+      reason: timeLimitReason(150_000),
       noAnswer: true,
     });
   });
@@ -763,7 +765,7 @@ describe("requestAttemptAcceptance", () => {
     { name: "no stored session", status: null, error: "no web session", sent: false, kind: "http-error", reason: "no web session" },
     { name: "unsent 503", status: 503, body: { error: "not configured", sent: false }, kind: "http-error", reason: "not configured" },
     { name: "no status", status: null, error: "request failed", kind: "unknown", reason: unsureText },
-    { name: "browser abort", status: null, error: "signal is aborted without reason", kind: "timeout", reason: timeLimitReason(5_000) },
+    { name: "browser abort", status: null, error: "signal is aborted without reason", kind: "timeout", reason: timeLimitReason(150_000) },
     { name: "429 without a code", status: 429, body: { error: "slow down" }, kind: "http-error", reason: "slow down" },
     { name: "200 other code, accepted outcome", status: 200, body: { code: "CONFLICT", result: { outcome: "accepted", candidateHeadSha: "abc123", receiptId: "r" } }, kind: "unknown", reason: unreadableText },
     { name: "result unknown on 409", status: 409, body: { code: "CONFLICT", result: { outcome: "unknown", reason: "no store" } }, kind: "unknown", reason: "no store" },
@@ -805,7 +807,18 @@ const LONG_REST =
 
 describe("running line", () => {
   it("describes the dimmed buttons by what they wait for", () => {
-    expect(WAITING_REASON).toBe("Other actions on this attempt wait until the answer arrives.");
+    expect(waitingReason("stop")).toBe("Other actions on this attempt wait until the answer arrives.");
+    for (const write of ["reconcile", "collect", "acceptance"]) {
+      expect(waitingReason(write)).toBe(
+        "Other actions on this attempt, except Stop, wait until the answer arrives.",
+      );
+    }
+  });
+
+  it("tells who confirms a stop about the action that is still waiting", () => {
+    expect(stopBesideText("Reconcile")).toBe(
+      "Reconcile is still waiting for its answer: this stop does not cancel it, and the API may refuse the stop while it runs.",
+    );
   });
 
   it("writes seconds below a minute, then minutes and seconds", () => {
@@ -910,9 +923,9 @@ describe("the limit of an acceptance", () => {
     let settled: unknown = null;
     const input = { attemptId: "a1", candidateHeadSha: "abc123", reviewerModel: "m" };
     void requestAttemptAcceptance(input).then((outcome) => (settled = outcome));
-    await vi.advanceTimersByTimeAsync(4_999);
+    await vi.advanceTimersByTimeAsync(149_999);
     expect(settled).toBeNull();
     await vi.advanceTimersByTimeAsync(1);
-    expect(settled).toMatchObject({ kind: "timeout", reason: timeLimitReason(5_000), noAnswer: true });
+    expect(settled).toMatchObject({ kind: "timeout", reason: timeLimitReason(150_000), noAnswer: true });
   });
 });

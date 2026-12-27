@@ -8,7 +8,9 @@ import {
   refuseTokenQuery,
   revokeConfirmCopy,
   rotateConfirmCopy,
+  tokenTargetCopy,
   validateCreateDraft,
+  type TokenListItem,
 } from "./tokens-view";
 
 const validListItem = {
@@ -19,6 +21,16 @@ const validListItem = {
   scopes: ["read", "operate"],
   lastUsedAt: null,
   revokedAt: null,
+};
+
+const activeToken: TokenListItem = {
+  ...validListItem,
+  scopes: ["read", "operate"],
+};
+
+const revokedToken: TokenListItem = {
+  ...activeToken,
+  revokedAt: "2027-01-01T00:00:00.000Z",
 };
 
 describe("token view boundary", () => {
@@ -219,6 +231,41 @@ describe("token view boundary", () => {
       outcome: "ok",
       id: "tok-1",
       revokedAt: "2027-01-01T00:00:00.000Z",
+    });
+  });
+});
+
+describe("token target copy", () => {
+  it("describes no target for a missing or unknown id", () => {
+    expect(tokenTargetCopy([], null)).toEqual({
+      found: false,
+      line: "no active token is selected",
+    });
+    expect(tokenTargetCopy([activeToken], null)).toEqual({
+      found: false,
+      line: "no active token is selected",
+    });
+    expect(tokenTargetCopy([activeToken], "tok-unknown")).toEqual({
+      found: false,
+      line: "no active token is selected",
+    });
+  });
+
+  it("describes no target for a revoked token", () => {
+    expect(tokenTargetCopy([revokedToken], "tok-1")).toEqual({
+      found: false,
+      line: "no active token is selected",
+    });
+    expect(tokenTargetCopy([activeToken, revokedToken], "tok-1")).toEqual({
+      found: true,
+      line: "token tok-1 · scopes read, operate · expires 2027-01-01T00:00:00.000Z",
+    });
+  });
+
+  it("describes the selected token by id, scopes and expiry", () => {
+    expect(tokenTargetCopy([activeToken], "tok-1")).toEqual({
+      found: true,
+      line: "token tok-1 · scopes read, operate · expires 2027-01-01T00:00:00.000Z",
     });
   });
 });
