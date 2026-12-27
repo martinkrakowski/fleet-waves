@@ -201,7 +201,7 @@ describe('jwt and private-key-block', () => {
       jwt: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
       'private-key-block': /BEGIN [A-Z ]{0,40}PRIVATE KEY/g,
     };
-    const count = Number(process.env['SHAPE_TEXTS'] ?? 3_000);
+    const count = 3_000;
     const next = sequence(7);
     const seen: Record<string, number> = { jwt: 0, 'private-key-block': 0 };
     for (let round = 0; round < count; round += 1) {
@@ -217,7 +217,7 @@ describe('jwt and private-key-block', () => {
       }
     }
     expect(Math.min(...Object.values(seen))).toBeGreaterThan(count / 20);
-  }, 300_000);
+  }, 60_000);
 
   it('dotted parts before a token leave the whole token hidden', () => {
     const jwt = new RegExp(canonical('jwt').source, 'g');
