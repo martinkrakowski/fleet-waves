@@ -2,6 +2,8 @@
 
 import { statSync, readFileSync } from 'node:fs';
 
+import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, normaliseForScreen } from '@fleet/shared';
+
 import { firstPositional, CliUsageError } from './payload.js';
 import type { CommandHandler, Payload } from './payload.js';
 
@@ -80,6 +82,20 @@ function threadIdOf(payload: Payload): string {
   return value;
 }
 
+const CREDENTIAL_BODY_REFUSAL =
+  'forge threads reply: the body file holds text that looks like a credential; nothing was posted';
+
+function matchesCredentialShape(text: string): boolean {
+  return containsSecretShape(text) || LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(text));
+}
+
+/** Refuse credential-shaped text before it can reach the forge. */
+function screenReplyBody(body: string): void {
+  if (matchesCredentialShape(body) || matchesCredentialShape(normaliseForScreen(body))) {
+    throw new CliUsageError(CREDENTIAL_BODY_REFUSAL);
+  }
+}
+
 /**
  * Read and sanitize the reply body: a regular file of at most 32000 bytes,
  * tabs become spaces and control characters are removed before the text is
@@ -105,6 +121,7 @@ function readReplyBody(path: string): string {
       'forge threads reply: the body must be 1 to 8000 characters after control characters are removed',
     );
   }
+  screenReplyBody(stripped);
   return stripped;
 }
 
