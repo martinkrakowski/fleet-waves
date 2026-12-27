@@ -980,7 +980,7 @@ export class StateFileUnknownVersionError extends Error {
   constructor(filePath: string, recordIndex: number) {
     const detail = `record ${recordIndex} has an unsupported schemaVersion (${UNKNOWN_SCHEMA_VERSION_REASON})`;
     super(
-      `State file ${filePath} refused (${detail}); nothing was quarantined — upgrade fleet-v2 to a reader that accepts this schemaVersion`,
+      `State file refused (${detail}); nothing was quarantined — upgrade fleet-v2 to a reader that accepts this schemaVersion`,
     );
     this.name = 'StateFileUnknownVersionError';
     this.filePath = filePath;
