@@ -44,6 +44,7 @@ const HOST = obj(K.HOST_KEYS, {
 });
 
 const CONDUCTOR = obj(K.CONDUCTOR_KEYS, {
+  autoStart: obj(K.CONDUCTOR_AUTO_START_KEYS),
   reviewFixRounds: obj(K.CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS),
   workOrders: obj(K.CONDUCTOR_WORK_ORDERS_KEYS),
   orchestratorTick: obj(K.CONDUCTOR_ORCHESTRATOR_TICK_KEYS, {
