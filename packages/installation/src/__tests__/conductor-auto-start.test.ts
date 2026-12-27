@@ -122,7 +122,6 @@ const RESOLVED_WITHOUT_CONDUCTOR = {
     archive: { destination: null, retentionDays: 30, excludeProjects: [] },
   },
   workOrders: { approvedTtlMinutes: 120 },
-  watchLogs: { enabled: false },
   autoStart: { enabled: false, maxPerPass: 3, staleAfterDays: 5 },
 };
 
