@@ -312,6 +312,61 @@ function withStartUsage(
   return usage ? { ...rest, agyRunUsage: usage } : rest;
 }
 
+/** Drop the dispatch-owned fields from a base record before re-applying this start's. */
+function dropDispatchOwnedFields(record: AttemptRecord, includeSeat: boolean): AttemptRecord {
+  const {
+    dispatchedTimeLimitSeconds: _staleLimit,
+    adoptedHeadCommit: _staleHead,
+    ...withoutDispatchOwned
+  } = record;
+  void _staleLimit;
+  void _staleHead;
+  if (!includeSeat) {
+    return withoutDispatchOwned;
+  }
+  const {
+    seatPlan: _stalePlan,
+    seatSelection: _staleSelection,
+    seatOverride: _staleOverride,
+    ...withoutSeat
+  } = withoutDispatchOwned;
+  void _stalePlan;
+  void _staleSelection;
+  void _staleOverride;
+  return withoutSeat;
+}
+
+/** Re-apply this start's optional dispatch fields from the running record. */
+function withDispatchOwnedFields(
+  base: AttemptRecord,
+  runningAttempt: AttemptRecord,
+  includeSeat: boolean,
+): AttemptRecord {
+  return {
+    ...base,
+    ...(runningAttempt.dispatchedTimeLimitSeconds !== undefined
+      ? { dispatchedTimeLimitSeconds: runningAttempt.dispatchedTimeLimitSeconds }
+      : {}),
+    ...(runningAttempt.adoptedHeadCommit !== undefined
+      ? { adoptedHeadCommit: runningAttempt.adoptedHeadCommit }
+      : {}),
+    ...(includeSeat ? seatFieldsOf(runningAttempt) : {}),
+  };
+}
+
+/** The seat fields of one start, each only when defined. */
+function seatFieldsOf(runningAttempt: AttemptRecord): Partial<AttemptRecord> {
+  return {
+    ...(runningAttempt.seatPlan !== undefined ? { seatPlan: runningAttempt.seatPlan } : {}),
+    ...(runningAttempt.seatSelection !== undefined
+      ? { seatSelection: runningAttempt.seatSelection }
+      : {}),
+    ...(runningAttempt.seatOverride !== undefined
+      ? { seatOverride: runningAttempt.seatOverride }
+      : {}),
+  };
+}
+
 /** The guard checks the runner made for this start; reporting them never changes what the start answered. */
 function startGuardChecks(
   runner: ExecutionRunnerPort,
@@ -1218,7 +1273,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         runnerValue,
         nowIso,
         runner,
-        request.timeLimitSeconds,
+        dispatchingAttempt,
       );
       if (runningSave.kind === 'conflict') {
         return runningSave.result;
@@ -1648,7 +1703,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     runnerValue: AttemptRecord['runner'],
     nowIso: string,
     runner: ExecutionRunnerPort,
-    timeLimitSeconds: number,
+    dispatchingAttempt: AttemptRecord,
   ): Promise<RunningSaveOutcome> {
     const deps = this.deps!;
     // A stop that throws is an unknown stop: what follows it still runs.
@@ -1676,28 +1731,36 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       // The worktree's process tree is killed only when the winning record
       // holds no other live session: a foreign session there is not ours.
       if (winner === null || winner?.sessionId === null) {
-        await terminateAttemptProcessTree(
-          deps.processTreeTermination,
-          deps.journal,
-          runningAttempt,
-          'dispatch',
-          10,
-          nowIso,
-        );
+        try {
+          await terminateAttemptProcessTree(
+            deps.processTreeTermination,
+            deps.journal,
+            runningAttempt,
+            'dispatch',
+            10,
+            nowIso,
+          );
+        } catch {
+          // The session is already stopped; a journal failure never escapes.
+        }
       }
       const reason = describe(stopOutcome);
       // UN2: the session ran before it was stopped, so what it did is unknown:
       // the post-start conflict entry is `uncertain`, never retried blindly.
-      await appendJournalEntry(deps.journal, {
-        attemptId: runningAttempt.id,
-        workOrderId: runningAttempt.workOrderId,
-        action: 'dispatch',
-        baseCommit: runningAttempt.baseCommit,
-        recordedAtIso: nowIso,
-        status: 'uncertain',
-        sessionId,
-        detail: reason,
-      });
+      try {
+        await appendJournalEntry(deps.journal, {
+          attemptId: runningAttempt.id,
+          workOrderId: runningAttempt.workOrderId,
+          action: 'dispatch',
+          baseCommit: runningAttempt.baseCommit,
+          recordedAtIso: nowIso,
+          status: 'uncertain',
+          sessionId,
+          detail: reason,
+        });
+      } catch {
+        // The stop already happened; its journal failure never escapes.
+      }
       return reason;
     };
     // The stored record, or `undefined` when the store cannot be read.
@@ -1716,12 +1779,33 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         (outcome) => `second revision conflict; started session ${sessionId} stopped (${outcome})`,
       );
       const freshAgain = await readStored();
-      return { kind: 'conflict', result: { outcome: 'unknown', attempt: freshAgain ?? runningAttempt, reason } };
+      return { kind: 'conflict', result: { outcome: 'unknown', attempt: freshAgain ?? dispatchingAttempt, reason } };
     };
     const alreadyRecorded = async (record: AttemptRecord): Promise<RunningSaveOutcome> => {
-      const added = await this.saveUsageOnRecordedSession(record, sessionId, runningAttempt.agyRunUsage, nowIso);
+      const added = await this.saveUsageOnRecordedSession(
+        record,
+        sessionId,
+        runningAttempt.agyRunUsage,
+        nowIso,
+        dispatchingAttempt,
+      );
       // The record may have moved off this session while the numbers were added.
       return added.kind === 'moved' ? stopAfterSecondConflict(added.record) : added;
+    };
+    const stopUnrecordedSession = async (): Promise<RunningSaveOutcome> => {
+      const stored = await readStored();
+      if (stored && stored.sessionId === sessionId) {
+        return alreadyRecorded(stored);
+      }
+      const reason = await stopUnrecorded(
+        stored,
+        (outcome) => `the started session could not be recorded; session ${sessionId} stopped (${outcome})`,
+      );
+      const freshAgain = await readStored();
+      return {
+        kind: 'conflict',
+        result: { outcome: 'unknown', attempt: freshAgain ?? dispatchingAttempt, reason },
+      };
     };
     const handleSecondConflict = async (): Promise<RunningSaveOutcome> => {
       // A second revision conflict while a started session is live must not
@@ -1739,7 +1823,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         return { kind: 'saved', stored: rebuilt };
       } catch (error) {
         if (!(error instanceof AttemptRevisionConflictError)) {
-          throw error;
+          return stopUnrecordedSession();
         }
         return handleSecondConflict();
       }
@@ -1755,7 +1839,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         return { kind: 'conflict', result: { outcome: 'unknown', attempt: preserved, reason } };
       } catch (error) {
         if (!(error instanceof AttemptRevisionConflictError)) {
-          throw error;
+          return stopUnrecordedSession();
         }
         return handleSecondConflict();
       }
@@ -1765,9 +1849,12 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       return { kind: 'saved', stored: runningAttempt };
     } catch (error) {
       if (!(error instanceof AttemptRevisionConflictError)) {
-        throw error;
+        return stopUnrecordedSession();
       }
-      const fresh = await deps.attemptRepo.findAttemptById(runningAttempt.id);
+      const fresh = await readStored();
+      if (fresh === undefined) {
+        return stopUnrecordedSession();
+      }
       if (
         fresh === null ||
         canOverwriteAfterConflict(fresh, ['dispatching'], runningAttempt) ||
@@ -1775,14 +1862,18 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       ) {
         const base = fresh ?? runningAttempt;
         const rebuilt = withStartUsage(
-          {
-            ...base,
-            revision: nextAttemptRevision(base),
-            state: 'running',
-            sessionId,
-            runner: runnerValue,
-            updatedAtIso: nowIso,
-          },
+          withDispatchOwnedFields(
+            {
+              ...dropDispatchOwnedFields(base, true),
+              revision: nextAttemptRevision(base),
+              state: 'running',
+              sessionId,
+              runner: runnerValue,
+              updatedAtIso: nowIso,
+            },
+            runningAttempt,
+            true,
+          ),
           runningAttempt.agyRunUsage,
         );
         return saveRebuiltOrHandleConflict(rebuilt);
@@ -1814,32 +1905,35 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         // `fresh` is dropped, and the new one is added only when it is a
         // positive safe integer — so the recorded session and the recorded
         // limit cannot disagree on this save.
-        const { dispatchedTimeLimitSeconds: _staleDispatchedTimeLimitSeconds, ...freshBase } = fresh;
-        void _staleDispatchedTimeLimitSeconds;
         const preserved = withStartUsage(
-          {
-            ...freshBase,
-            sessionId,
-            runner: runnerValue,
-            ...(Number.isSafeInteger(timeLimitSeconds) && timeLimitSeconds > 0
-              ? { dispatchedTimeLimitSeconds: timeLimitSeconds }
-              : {}),
-            revision: nextAttemptRevision(fresh),
-            updatedAtIso: nowIso,
-          },
+          withDispatchOwnedFields(
+            {
+              ...dropDispatchOwnedFields(fresh, true),
+              sessionId,
+              runner: runnerValue,
+              revision: nextAttemptRevision(fresh),
+              updatedAtIso: nowIso,
+            },
+            runningAttempt,
+            true,
+          ),
           runningAttempt.agyRunUsage,
         );
         const reason = `Attempt ${runningAttempt.id} is in state ${fresh.state} while dispatching; session ${sessionId} recorded on it`;
-        await appendJournalEntry(deps.journal, {
-          attemptId: runningAttempt.id,
-          workOrderId: runningAttempt.workOrderId,
-          action: 'dispatch',
-          baseCommit: runningAttempt.baseCommit,
-          recordedAtIso: nowIso,
-          status: 'ambiguous',
-          sessionId,
-          detail: reason,
-        });
+        try {
+          await appendJournalEntry(deps.journal, {
+            attemptId: runningAttempt.id,
+            workOrderId: runningAttempt.workOrderId,
+            action: 'dispatch',
+            baseCommit: runningAttempt.baseCommit,
+            recordedAtIso: nowIso,
+            status: 'ambiguous',
+            sessionId,
+            detail: reason,
+          });
+        } catch {
+          // The preserved save still records the session when the journal fails.
+        }
         return savePreservedOrHandleConflict(preserved, reason);
       }
     }
@@ -1853,7 +1947,9 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
    * The numbers never cost the start: a conflict while adding them is retried
    * once on the fresh record, a second one leaves that record as it is, and any
    * other store error answers with the record as it is stored. A record that
-   * cannot be read after a conflict is stale and is reported as unknown.
+   * cannot be read after a conflict is stale — the store moved on — so the
+   * answer carries the pre-start record instead of the stale one, and it is
+   * reported as unknown.
    * `moved` means a conflict showed that the record no longer holds this
    * session, so the caller must not report it as started.
    */
@@ -1862,6 +1958,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     sessionId: string,
     usage: AttemptRecord['agyRunUsage'],
     nowIso: string,
+    dispatchingAttempt: AttemptRecord,
     retryOnConflict = true,
   ): Promise<RunningSaveOutcome | MovedRecord> {
     if (record.state === 'cancelled' || record.state === 'collected' || record.state === 'ended') {
@@ -1897,7 +1994,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           kind: 'conflict',
           result: {
             outcome: 'unknown',
-            attempt: record,
+            attempt: dispatchingAttempt,
             reason: `Attempt ${record.id} could not be read after a conflict; session ${sessionId} was not stopped`,
           },
         };
@@ -1906,7 +2003,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         return { kind: 'moved', record: latest };
       }
       const usageToRetry = retryOnConflict ? usage : undefined;
-      return this.saveUsageOnRecordedSession(latest, sessionId, usageToRetry, nowIso, false);
+      return this.saveUsageOnRecordedSession(latest, sessionId, usageToRetry, nowIso, dispatchingAttempt, false);
     }
   }
 

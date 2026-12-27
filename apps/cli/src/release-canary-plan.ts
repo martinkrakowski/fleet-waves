@@ -20,6 +20,8 @@ import {
 } from '@fleet/work-execution';
 
 export const MAX_CANARY_CONFIG_BYTES = 16 * 1024;
+/** The one check of the test order; its receipt carries this name. */
+export const CANARY_CHECK = 'release canary test';
 
 export interface CanaryConfig {
   readonly version: 1;
@@ -267,7 +269,7 @@ export function buildCanaryRequests(input: {
         diffCheck: true,
         commands: [{ argv: ['node', '--test', OWNED_PATHS[1]] }],
       },
-      acceptanceChecks: ['release canary test'],
+      acceptanceChecks: [CANARY_CHECK],
       prNotes: {
         hardToUndo: 'None: this change is never merged.',
         assumptions: 'Every run starts from the same recorded base commit.',
@@ -302,6 +304,8 @@ export interface CanaryFacts {
   readonly gate: 'pass' | 'fail' | 'unknown' | null;
   readonly reviews: readonly { readonly kind: string; readonly result: string; readonly headSha: string }[];
   readonly timedOut: boolean;
+  /** A pass of the build did not end by itself with exit code 0. */
+  readonly passBroken: boolean;
   readonly laneSessionActive: boolean | null;
 }
 
@@ -321,6 +325,7 @@ export type CanaryFailReason =
   | 'api-error'
   | 'registration-refused'
   | 'start-refused'
+  | 'pass-failed'
   | 'gate-failed'
   | 'review-failed'
   | 'review-missing'
@@ -400,6 +405,7 @@ function startFinding(start: CanaryFacts['start']): Finding {
 function endFinding(facts: CanaryFacts, review: CanaryVerdict['review']): Finding {
   if (review === 'fail') return 'review-failed';
   if (facts.gate === 'fail') return 'gate-failed';
+  if (facts.passBroken !== false) return 'pass-failed';
   if (facts.run?.state === 'parked' && SEAT_PARKS.has(facts.run.parkReason)) return 'seat-refused';
   if (facts.timedOut !== false) return facts.laneSessionActive === true ? 'time-limit-in-lane' : 'time-limit';
   if (facts.commits !== 0) return null;
@@ -429,6 +435,8 @@ function passFinding(facts: CanaryFacts, review: CanaryVerdict['review']): Findi
   if (run === null) return 'facts-missing';
   if (isContradictory(facts, run)) return 'facts-contradict';
   if ([headSha, commits, laneSessionActive].includes(null) || gate !== 'pass') return 'facts-missing';
+  // The order asks for one commit, and a lane that made more did not do what it was asked.
+  if (commits !== 1) return 'lane-output-wrong';
   if (!headReviews(facts).some((entry) => entry.kind === 'code-review')) return 'review-missing';
   return review === 'pass' ? null : 'facts-missing';
 }

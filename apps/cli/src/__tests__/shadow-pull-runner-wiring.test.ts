@@ -39,7 +39,10 @@ describe('shadow pull runner wiring', () => {
     startSession.mockReset().mockResolvedValue(started);
     registerRunner('shadow');
   });
-  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  afterEach(() => {
+    vi.useRealTimers();
+    rmSync(dir, { recursive: true, force: true });
+  });
 
   function registerRunner(dispatchMode: string | undefined): void {
     const runner = { runnerId: 'runner-1', host: 'host-1', leaseScope: 'scope-1', credentialFile: '/runner/credential', dispatchMode };
@@ -164,18 +167,43 @@ describe('shadow pull runner wiring', () => {
   });
 
   it('waits long enough for a slow run store, and no longer than its bound', async () => {
-    const slow = (ms: number): Partial<PullRunnerWiring> => ({
-      listRuns: async () => {
-        await new Promise((resolve) => setTimeout(resolve, ms));
-        return [{ runId: 'run-1', workOrderId: 'wo-1', attemptIds: ['attempt-1'] }];
-      },
-    });
-    await compose(slow(300)).startSession(REQUEST);
-    expect(await entries()).toHaveLength(1);
-    const before = performance.now();
+    // Only the timers are fake: the bound and the store's delay pass when the test says so, however slow the host is.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const codes: string[] = [];
-    await expect(compose({ ...slow(10_000), onProblem: (code) => void codes.push(code) }).startSession(REQUEST)).resolves.toBe(started);
-    expect(performance.now() - before).toBeLessThan(3_000);
+    const startWithStoreAfter = async (ms: number): Promise<{ ended: () => boolean; result: Promise<unknown> }> => {
+      let ended = false;
+      let ask = (): void => undefined;
+      const asked = new Promise<void>((resolve) => (ask = resolve));
+      const listRuns: PullRunnerWiring['listRuns'] = async () => {
+        const answer = new Promise((resolve) => setTimeout(resolve, ms));
+        ask();
+        await answer;
+        return [{ runId: 'run-1', workOrderId: 'wo-1', attemptIds: ['attempt-1'] }];
+      };
+      const result = compose({ listRuns, onProblem: (code) => void codes.push(code) }).startSession({ ...REQUEST });
+      const over = result.then(() => {
+        ended = true;
+        throw new Error('the start ended before it asked the run store');
+      });
+      // A start that fails or ends without asking the store ends the test here; later the race is settled.
+      await Promise.race([asked, over]);
+      return { ended: () => ended, result };
+    };
+
+    const slow = await startWithStoreAfter(300);
+    await vi.advanceTimersByTimeAsync(299);
+    expect(slow.ended()).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(slow.result).resolves.toBe(started);
+    expect(codes).toEqual([]);
+    expect(await entries()).toHaveLength(1);
+
+    const tooSlow = await startWithStoreAfter(10_000);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(tooSlow.ended()).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_699);
+    expect(tooSlow.ended()).toBe(true);
+    await expect(tooSlow.result).resolves.toBe(started);
     expect(codes).toEqual(['start-record-timeout']);
     expect(await entries()).toHaveLength(1);
   });

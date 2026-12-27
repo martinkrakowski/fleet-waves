@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { CommandRunOptions, CommandRunResult, CommandExecutorPort } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
@@ -551,5 +551,80 @@ describe('AttemptReviewLocator with a worktreeHost', () => {
     const spec: RunnerForAttemptHostSpec = { ...copyHost, runner: { kind: 'agy', worktreeHost: 'gone' } };
     const locator = makeLocator({ attempt, hosts: { ...hosts, copy: spec } });
     expect(locator.routeFor(attempt.runner)).toMatchObject({ kind: 'none', code: 'route-host-changed' });
+  });
+});
+
+describe('AttemptReviewLocator baseTests', () => {
+  const recordedAttempt = makeAttempt({
+    runner: {
+      kind: 'opencode',
+      remotePort: 46000,
+      host: null,
+      hostName: 'this-machine',
+      agent: null,
+      model: 'example-provider/glm-5.3',
+      variant: null,
+    },
+  });
+  const gateSlot = { path: '/opt/fleet/bin/gate-slot', slots: 4 };
+
+  function locatorWith(
+    executor: CommandExecutorPort,
+    options: { baseTests?: boolean; hostSpec?: RunnerForAttemptHostSpec; attempt?: AttemptRecord } = {},
+  ): AttemptReviewLocator {
+    const efh = new ExecutorForHost({ hosts, legacyExecutor: executor });
+    vi.spyOn(efh, 'executorForRecordedHost').mockReturnValue(
+      options.hostSpec === undefined
+        ? { ok: true, executor }
+        : { ok: true, executor, hostSpec: options.hostSpec },
+    );
+    return new AttemptReviewLocator({
+      findAttempt: async () => options.attempt ?? recordedAttempt,
+      executorForHost: efh,
+      hosts,
+      ...(options.baseTests === undefined ? {} : { baseTests: options.baseTests }),
+    });
+  }
+
+  it('has no such method and runs no command without the option or without a gate slot', async () => {
+    const calls: string[][] = [];
+    const executor: CommandExecutorPort = {
+      run: async (argv: readonly string[]) => {
+        calls.push([...argv]);
+        throw new Error('unexpected command');
+      },
+    };
+    const hostSpec: RunnerForAttemptHostSpec = {
+      transport: 'local',
+      roles: ['lane-runner'],
+      runner: { kind: 'opencode', port: 46000, authFile: '/home/developer/.config/fleet/auth.json' },
+    };
+    const withoutOption = await locatorWith(executor, { hostSpec }).locate('att-1');
+    expect(withoutOption.testsPassingOnBase).toBeUndefined();
+    const withoutGateSlot = await locatorWith(executor, { baseTests: true, hostSpec }).locate('att-1');
+    expect(withoutGateSlot.testsPassingOnBase).toBeUndefined();
+    const legacy = await locatorWith(executor, { baseTests: true }).locate('att-1');
+    expect(legacy.testsPassingOnBase).toBeUndefined();
+    expect(calls).toHaveLength(0);
+  });
+
+  it('answers not-judged when the host does not answer', async () => {
+    const executor: CommandExecutorPort = {
+      run: async () => {
+        throw new Error('host unreachable');
+      },
+    };
+    const location = await locatorWith(executor, {
+      baseTests: true,
+      hostSpec: { ...hosts['this-machine'], runner: { ...hosts['this-machine'].runner, gateSlot } },
+    }).locate('att-1');
+    expect(typeof location.testsPassingOnBase).toBe('function');
+    await expect(location.testsPassingOnBase?.(A40)).resolves.toEqual({
+      state: 'not-judged',
+      reason: 'host-unanswered',
+    });
+    await expect(location.testsPassingOnBase?.(location.baseCommit)).resolves.toEqual({
+      state: 'nothing-to-run',
+    });
   });
 });
