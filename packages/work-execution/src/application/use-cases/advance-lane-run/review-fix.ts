@@ -1179,6 +1179,7 @@ export async function performReview(
       : { kind: 'none' };
   // Under `strict` the receipt's own verdict stands: no out-of-path disposition may
   // turn a failure into a pass. The out-of-path disposition runs only under `none` and `full`.
+  const strictReason = scopeDecision.kind === 'strict' ? scopeDecision.reason : null;
   const reReview: ReReviewScope | undefined = scopeDecision.kind === 'scoped' ? scopeDecision : undefined;
   const reviewRequest: ReviewRequest = {
     requestId,
@@ -1250,9 +1251,11 @@ export async function performReview(
     resolved = await receiptDispositionOf(ctx, gathered, latest, head, outcome.receipt, mapped, scopeDecision, true);
   }
   const detail =
-    citationStands && resolved.reasonCode === 'review-failed' && resolved.detail === null
-      ? REVIEW_CITATION_STANDS_DETAIL
-      : resolved.detail;
+    strictReason !== null && resolved.detail === null
+      ? strictReason
+      : citationStands && resolved.reasonCode === 'review-failed' && resolved.detail === null
+        ? REVIEW_CITATION_STANDS_DETAIL
+        : resolved.detail;
   return finishReviewCleared(reviewDecision, resolved.result, resolved.reasonCode, detail);
 }
 

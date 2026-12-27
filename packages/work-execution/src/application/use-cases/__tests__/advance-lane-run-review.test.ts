@@ -4579,6 +4579,24 @@ describe('AdvanceLaneRunUseCase code-review at round >= 1 is scoped to the fix (
       });
     }
 
+    it('a live strict outcome without a receipt keeps the strict reason when its detail is null', async () => {
+      for (const answer of [
+        { outcome: 'no-receipt' as const, reason: 'review-unavailable' as const, detail: null },
+        { outcome: 'refused' as const, reason: 'not-configured' as const, detail: null },
+      ]) {
+        const { harness } = await roundOneHarness();
+        withPrior(harness, async () => ({ outcome: 'unavailable', reason: 'unreadable' }));
+        harness.setReviewAnswer(async () => answer);
+        const result = await advance(harness);
+        expect(result).toMatchObject({
+          outcome: 'acted',
+          result: answer.outcome === 'no-receipt' ? 'completed' : 'refused',
+          reasonCode: answer.outcome === 'no-receipt' ? 'review-no-receipt' : 'review-refused',
+          detail: 'prior-receipt-unreadable',
+        });
+      }
+    });
+
     it('a crash-recovered reconcile gets the scoped disposition: an omitted prior verdict is unknown, not the unscoped failure', async () => {
       const { harness, recorded } = await roundOneHarness();
       await appendIntent(harness, roundKey(1, HEAD12_B), 'review-minted-2', NOW);
