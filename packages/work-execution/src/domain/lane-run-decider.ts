@@ -2369,7 +2369,9 @@ export function evaluateGlobalLaneRunGuards(
         () => false,
       ) === 'stopped'
     ) {
-      return enter('stopped');
+      // As under G4a: the queue merged the head but the pull request read does not say so
+      // yet, so the run is not stopped. Once the read says merged, G3f ends it `merged`.
+      return facts.mergeEnqueue === 'merged' ? WAIT_FACTS_INCONSISTENT : enter('stopped');
     }
 
     // G4f / G4g: outside a park, a graceful stop parks a started prepared attempt as an

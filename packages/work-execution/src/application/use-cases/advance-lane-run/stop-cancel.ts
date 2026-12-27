@@ -109,8 +109,9 @@ export type AbandonAmbiguousStopOutcome =
  * intent (a `wait` hold with no result) under a force stop with no halt — the
  * decider no longer reconciles it (G3a), so it would block the stop forever on
  * `premerge-pending`. G4k: the same applies to an ambiguous `reconcile` intent
- * on a parked run with a pending stop, once its attempt is absent or settled
- * (a `prepared` attempt keeps its intent, so G4j does not loop on a spent key).
+ * on a parked run with a pending stop, once its attempt is settled (a `prepared`
+ * attempt keeps its intent, so G4j does not loop on a spent key). A missing
+ * attempt record is not a settled one: only a force stop abandons over it.
  * Nothing is read or written unless a stop is recorded over
  * an ambiguous non-reconcile intent, over such a parked `reconcile` intent, or
  * over an unread premerge intent under a
@@ -139,10 +140,12 @@ export async function abandonAmbiguousIntentForStop(ctx: AdvanceStepContext,
   // `stopped`, and the ambiguous `reconcile` intent a started prepared attempt
   // minted through G4j would keep it waiting forever (G3b runs ahead of the
   // stop rules). It is abandoned like any other ambiguous intent — but only
-  // once the attempt is absent or settled: a `prepared` attempt with
+  // once the attempt is settled: a `prepared` attempt with
   // `dispatchResult === 'started'` still owns its reconcile key (G4j returns
   // the same key again and the journal refuses a second final result with
-  // `result-after-final`), so the run waits parked instead.
+  // `result-after-final`), so the run waits parked instead. The intent proves
+  // an attempt existed, so with no attempt record a graceful stop waits too;
+  // a force stop is the operator's decision and abandons it.
   const parkedStopOverAmbiguousReconcile =
     pending !== null &&
     pending.reconciliation === 'ambiguous' &&
@@ -150,6 +153,10 @@ export async function abandonAmbiguousIntentForStop(ctx: AdvanceStepContext,
     gathered.facts.state === 'parked' &&
     gathered.facts.stopMode !== null &&
     (() => {
+      // The facts read a missing record as `cancelled`, so the record itself is asked.
+      if (gathered.latestAttempt === null && gathered.facts.stopMode !== 'force') {
+        return false;
+      }
       const phase = gathered.facts.attempt?.phase ?? null;
       return phase === null || phase === 'ended' || phase === 'collected' || phase === 'cancelled';
     })();

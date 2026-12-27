@@ -22,7 +22,13 @@ import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord, LaneRunParkReason } from '../../../domain/lane-run-records.js';
 import { LANE_RUN_PARK_QUALIFIER, LANE_RUN_PARK_REASONS } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
-import { buildLaneRunStepKey, laneRunStopForceKey, laneRunStopKey } from '../../../domain/lane-run-keys.js';
+import {
+  buildLaneRunStepKey,
+  laneRunMergeEnqueueKey,
+  laneRunPremergeKey,
+  laneRunStopForceKey,
+  laneRunStopKey,
+} from '../../../domain/lane-run-keys.js';
 import {
   LANE_RUN_STOP_INTENT_SCAN_MAX,
   laneRunJournalPendingIntent,
@@ -616,6 +622,23 @@ describe('the decider ends a parked stop without a live attempt (G4k)', () => {
       kind: 'act', step: 'stop', key: `${RUN_ID}/r0/stop/0`, round: 0, seatIndex: 0, head12: null, retry: null,
     });
   });
+
+  it('a graceful stop on a parked run the queue merged waits for the pull request read and then ends merged', () => {
+    const rec = deciderRecord({
+      parked: { reason: 'step-refused', qualifier: 'merge-enqueue', parkedFrom: 'merging', questionId: null },
+      parkCount: 1,
+    });
+    const head12 = COMMIT.slice(0, 12);
+    for (const attempt of [attemptFact({ phase: 'collected' }), null]) {
+      const merged = baseFacts({ state: 'parked', stopMode: 'graceful', attempt, head12, mergeEnqueue: 'merged' });
+      for (const halted of [false, true]) {
+        expect(decide(rec, { ...merged, halted }), JSON.stringify({ halted })).toEqual({ kind: 'wait', reason: 'facts-inconsistent' });
+      }
+      const pr = { state: 'merged', head12, containsLaneHead: true } as const;
+      expect(decide(rec, { ...merged, pr })).toEqual({ kind: 'enter', to: 'merged' });
+      expect(decide(rec, { ...merged, mergeEnqueue: 'none' })).toEqual({ kind: 'enter', to: 'stopped' });
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -922,8 +945,9 @@ describe('AdvanceLaneRunUseCase completes a pending stop for a parked run (G4k)'
       nowIso: LATER,
     });
     expect(refused).toEqual({ outcome: 'refused', reason: 'journal-refused' });
-    expect(laneRunJournalState(entries, RUN_ID)).toBe('parked');
-    expect(resultsOf(entries, gracefulStopKey())).toHaveLength(0);
+    const after = await harness.runJournal.listForRun(RUN_ID);
+    expect(laneRunJournalState(after, RUN_ID)).toBe('parked');
+    expect(resultsOf(after, gracefulStopKey())).toHaveLength(0);
     expect((await harness.runRepo.get(RUN_ID))?.parked).not.toBeNull();
     expect(harness.workOrders.get('wo-example-1')).toMatchObject({ state: 'approved', revision: 1 });
   });
@@ -1113,7 +1137,7 @@ describe('AdvanceLaneRunUseCase completes a pending stop for a parked run (G4k)'
     expect(resultsOf(await harness.runJournal.listForRun(RUN_ID), gracefulStopKey())).toHaveLength(1);
   });
 
-  it('a throwing park-clearing save refuses the step and the repeat clears the park', async () => {
+  it('a throwing park-clearing save refuses the step and a direct repeat advance clears the park', async () => {
     const harness = await parkedStopHarness({ wireWorkOrderRelease: true });
     await appendStopIntent(harness, 'graceful', NOW);
     const broken = withStores(harness, {}, { save: async () => storeFailure() });
@@ -1124,5 +1148,112 @@ describe('AdvanceLaneRunUseCase completes a pending stop for a parked run (G4k)'
     expect(await advance(harness)).toEqual({ outcome: 'repaired', state: 'stopped' });
     expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
     expect(resultsOf(await harness.runJournal.listForRun(RUN_ID), gracefulStopKey())).toHaveLength(1);
+  });
+
+  it.each([
+    ['gate', 'ambiguous'],
+    ['premerge', 'unread'],
+  ] as const)('a throwing key read while a parked %s intent (%s) is abandoned refuses the step and the repeat completes', async (step, read) => {
+    const harness = await parkedStopHarness({ wireWorkOrderRelease: true });
+    const head12 = COMMIT.slice(0, 12);
+    const key = mustBuild(
+      step === 'gate'
+        ? buildLaneRunStepKey({ runId: RUN_ID, round: 0, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12, retry: null })
+        : laneRunPremergeKey(RUN_ID, 0, head12),
+    );
+    await appendIntent(harness, key, null, NOW);
+    if (read === 'ambiguous') {
+      await appendResult(harness, key, 'ambiguous', 'gate-unknown', NOW);
+    }
+    await appendStopIntent(harness, 'graceful', NOW);
+    const broken = withStores(harness, { listForKey: async () => storeFailure() });
+
+    expect(await advance(broken)).toEqual({ outcome: 'refused', reason: 'journal-refused' });
+    expect(laneRunJournalState(await harness.runJournal.listForRun(RUN_ID), RUN_ID)).toBe('parked');
+    expect((await harness.runRepo.get(RUN_ID))?.parked).not.toBeNull();
+    expect(harness.workOrders.get('wo-example-1')).toMatchObject({ state: 'approved', revision: 1 });
+
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'stopped' });
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(resultsOf(entries, key).filter((entry) => entry.outcome === 'overtaken')).toHaveLength(1);
+  });
+
+  it.each([
+    ['graceful', 'a missing attempt record', 'keeps the intent and waits', ['attempt-example-1']],
+    ['graceful', 'no attempt id', 'keeps the intent and waits', []],
+    ['force', 'a missing attempt record', 'abandons the intent and ends stopped', ['attempt-example-1']],
+    ['force', 'no attempt id', 'abandons the intent and ends stopped', []],
+  ] as const)('a %s stop over an ambiguous reconcile intent with %s %s', async (mode, _shape, _effect, attemptIds) => {
+    const harness = await makeHarness(
+      runRecord({
+        attemptIds: [...attemptIds],
+        parked: { reason: 'ambiguous', qualifier: 'dispatch', parkedFrom: 'running', questionId: null },
+        parkCount: 1,
+      }),
+      [],
+    );
+    await conduct(harness, 'parked', NOW);
+    await appendIntent(harness, reconcileKey(), 'attempt-example-1', NOW);
+    await appendResult(harness, reconcileKey(), 'ambiguous', 'dispatch-unknown', NOW);
+    await appendStopIntent(harness, mode, NOW);
+
+    expect(await advance(harness)).toEqual(
+      mode === 'force' ? { outcome: 'entered', state: 'stopped' } : { outcome: 'waiting', reason: 'parked' },
+    );
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(resultsOf(entries, reconcileKey()).filter((entry) => entry.outcome === 'overtaken')).toHaveLength(mode === 'force' ? 1 : 0);
+  });
+
+  it('a graceful stop on a parked run the queue merged waits while the forge reads open and ends merged once it reads merged', async () => {
+    const collected = attemptFixture({ state: 'collected', artifacts: COLLECTED_ARTIFACTS });
+    const harness = await makeHarness(
+      runRecord({
+        prNumber: 9,
+        parked: { reason: 'step-refused', qualifier: 'merge-enqueue', parkedFrom: 'merging', questionId: null },
+        parkCount: 1,
+      }),
+      [collected],
+      { wireWorkOrderRelease: true },
+    );
+    await conduct(harness, 'parked', NOW);
+    const key = mustBuild(laneRunMergeEnqueueKey(RUN_ID, 0, COMMIT.slice(0, 12)));
+    await appendIntent(harness, key, null, NOW);
+    await appendResult(harness, key, 'completed', 'merged', NOW);
+    await appendStopIntent(harness, 'graceful', NOW);
+    let state: 'open' | 'merged' = 'open';
+    const reading: Harness = {
+      ...harness,
+      deps: {
+        ...harness.deps,
+        forgeRead: {
+          isConfigured: () => true,
+          listOpenPullRequestsByBase: async () => ({ outcome: 'unavailable', reason: 'not-used' }),
+          readPullRequest: async () => ({
+            outcome: 'found',
+            pullRequest: {
+              number: 9,
+              state,
+              mergeState: 'clean',
+              headSha: COMMIT,
+              headRef: 'wt-example-1',
+              isCrossRepository: false,
+              headRepositoryOwner: 'example-owner',
+              baseRef: 'main',
+              mergedAtIso: state === 'merged' ? LATER : null,
+              closedAtIso: null,
+              mergeCommitSha: null,
+            },
+          }),
+        },
+      },
+    };
+
+    expect(await advance(reading)).toEqual({ outcome: 'waiting', reason: 'facts-inconsistent' });
+    expect((await harness.runRepo.get(RUN_ID))?.parked).not.toBeNull();
+    expect(harness.workOrders.get('wo-example-1')).toMatchObject({ state: 'approved', revision: 1 });
+
+    state = 'merged';
+    expect(await advance(reading)).toEqual({ outcome: 'entered', state: 'merged' });
+    expect(laneRunJournalState(await harness.runJournal.listForRun(RUN_ID), RUN_ID)).toBe('merged');
   });
 });
