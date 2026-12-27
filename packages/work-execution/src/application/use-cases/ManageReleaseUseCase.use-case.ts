@@ -232,6 +232,7 @@ import type {
 /** Folds the run journal's tail, then runs `work` with its lock held; `{ ok: false }` when the fold failed. */
 export type HoldRunJournal = <T>(
   work: () => Promise<T>,
+  context: { readonly targetSha: string; readonly leaseHolderId: string },
 ) => Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }>;
 
 export interface ManageReleaseDependencies {
@@ -257,8 +258,9 @@ export interface ManageReleaseDependencies {
    * Runs `work` while the run journal's lock is held, after folding its pending tail into the snapshot.
    * A swap or a rollback runs its repoint inside it, so no append can recreate a tail between the fold and
    * the repoint, and the build that takes over reads the single-file layout. `{ ok: false }` means the fold
-   * failed and `work` never ran (the operation is refused); a throw from `work` propagates. Absent only
-   * where no run journal is wired (tests).
+   * failed and `work` never ran (the operation is refused); a throw from `work` propagates. The context
+   * carries the target sha and the holder id of the lease this repoint holds. Absent only where no run
+   * journal is wired (tests).
    */
   readonly withRunJournalFolded?: HoldRunJournal;
 }
@@ -887,7 +889,7 @@ export class ManageReleaseUseCase implements ManageReleasePort {
       };
       let mutateRefusal: ManageReleaseRefusal | null;
       if (holdJournal !== undefined && !alreadyAtTarget) {
-        const heldJournal = await holdJournal(mutate);
+        const heldJournal = await holdJournal(mutate, { targetSha: target, leaseHolderId: held.holderId });
         if (!heldJournal.ok) {
           return { refusal: 'run-journal-compaction-failed' };
         }
@@ -1028,7 +1030,8 @@ export class ManageReleaseUseCase implements ManageReleasePort {
     if (lease !== null && !isLeaseLapsed(lease, nowIso)) {
       return 'driver-lease-live';
     }
-    const holderId = `release-${request.action}-${target}`;
+    // Unique per run: a hold is accepted by holder id alone, so two runs for one target never share one.
+    const holderId = `release-${request.action}-${target}-${globalThis.crypto.randomUUID()}`;
     try {
       const acquired = await this.deps.lease.acquire({
         holderId,
