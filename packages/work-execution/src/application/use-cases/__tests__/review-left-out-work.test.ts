@@ -38,6 +38,15 @@ describe('work a brief leaves out', () => {
     expect(sections.join('\n')).toContain(LEFT_OUT);
   });
 
+  it('the bounded bytes line reaches the code review of the first round and of a fix round in the same words', () => {
+    const line = 'Bounded bytes: no new limit is wanted.';
+    const withLine = `${BRIEF}\n## Hostile input\n\n- ${line}\n`;
+    const first = reviewReservedScopeOf(withLine, MANIFEST);
+    expect(first?.boundedBytes).toBe(line);
+    expect(reviewReservedScopeOf(originalBriefOf(handoverOf(withLine)) ?? '', MANIFEST)).toEqual(first);
+    expect(reservedScopeSections({ kind: 'code-review', reservedScope: first }, 'a'.repeat(32)).join('\n')).toContain(line);
+  });
+
   it('the brief check of a rendered handover gets the left-out-work rule, and that of the original brief does not', () => {
     const handover = handoverOf(BRIEF);
     expect(briefScopeRuleFor('brief-check', handover)).toBe(BRIEF_SCOPE_RULE);
