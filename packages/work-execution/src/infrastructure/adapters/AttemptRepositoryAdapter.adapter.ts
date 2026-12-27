@@ -104,6 +104,7 @@ const immutableAttemptIdentityFields = [
   'kind',
   'fixNumber',
   'priorAttemptId',
+  'resumedFromHead',
   'worktreePath',
   'baseCommit',
 ] as const;
@@ -273,6 +274,7 @@ const ATTEMPT_KINDS: readonly AttemptKind[] = ['initial', 'fix'];
 
 const isString: FieldRule = (value) => typeof value === 'string';
 const isStringOrNull: FieldRule = (value) => value === null || isString(value);
+const isHex40: FieldRule = (value) => typeof value === 'string' && /^[0-9a-f]{40}$/.test(value);
 const isCount: FieldRule = (value) => Number.isSafeInteger(value) && (value as number) >= 0;
 const isObjectOrNull: FieldRule = (value) => typeof value === 'object' && !Array.isArray(value);
 const oneOf = (known: readonly unknown[]): FieldRule => (value) => known.includes(value);
@@ -288,6 +290,7 @@ const OPTIONAL_KEY_RULES: readonly (readonly [string, FieldRule])[] = [
   ['createdAtIso', isString],
   ['updatedAtIso', isString],
   ['priorAttemptId', isStringOrNull],
+  ['resumedFromHead', isHex40],
   ['sessionId', isStringOrNull],
   ['briefDigest', isStringOrNull],
   ['briefPackagePath', isStringOrNull],
@@ -299,6 +302,21 @@ const OPTIONAL_KEY_RULES: readonly (readonly [string, FieldRule])[] = [
   ['runner', isObjectOrNull],
 ];
 
+/** The identity rule coupling `resumedFromHead` to a fix attempt with a null prior. */
+function brokenAttemptIdentity(candidate: Record<string, unknown>): string | undefined {
+  if (Object.hasOwn(candidate, 'resumedFromHead') && candidate.kind !== 'fix') {
+    return 'resumedFromHead';
+  }
+  if (
+    candidate.kind === 'fix' &&
+    candidate.priorAttemptId === null &&
+    !Object.hasOwn(candidate, 'resumedFromHead')
+  ) {
+    return 'priorAttemptId';
+  }
+  return undefined;
+}
+
 /**
  * The first key of a parsed JSON object that breaks a rule, or `undefined` when none does. Only `id` and
  * `workOrderId` are required; an unknown key is kept, so that an older build can read what a newer one wrote.
@@ -307,6 +325,7 @@ function brokenField(candidate: Record<string, unknown>): string | undefined {
   return (
     RESERVED_KEYS.find((key) => Object.hasOwn(candidate, key)) ??
     REQUIRED_KEYS.find((key) => !Object.hasOwn(candidate, key) || !isString(candidate[key])) ??
+    brokenAttemptIdentity(candidate) ??
     OPTIONAL_KEY_RULES.find(([key, holds]) => Object.hasOwn(candidate, key) && !holds(candidate[key]))?.[0]
   );
 }

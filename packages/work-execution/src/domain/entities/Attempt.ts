@@ -38,8 +38,13 @@ export class Attempt {
     if (Number.isInteger(record.fixNumber) === false || record.fixNumber < 0) {
       throw new Error('Attempt requires a non-negative integer fixNumber');
     }
-    if (record.kind === 'fix' && record.priorAttemptId === null) {
-      throw new Error('A fix attempt requires a priorAttemptId');
+    const hasResumedFromHead =
+      typeof record.resumedFromHead === 'string' && /^[0-9a-f]{40}$/.test(record.resumedFromHead);
+    if (record.resumedFromHead !== undefined && (!hasResumedFromHead || record.kind !== 'fix')) {
+      throw new Error('Attempt has an invalid resumedFromHead');
+    }
+    if (record.kind === 'fix' && record.priorAttemptId === null && !hasResumedFromHead) {
+      throw new Error('A fix attempt requires a priorAttemptId or a resumedFromHead');
     }
     const state = AttemptState.create(record.state);
     if (!state.success || state.value === undefined) {

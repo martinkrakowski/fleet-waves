@@ -667,6 +667,8 @@ export interface AttemptRecord {
   readonly kind: AttemptKind;
   readonly fixNumber: number;
   readonly priorAttemptId: string | null;
+  /** The 40-hex commit head a resumed fix attempt starts from when `priorAttemptId` is `null`. */
+  readonly resumedFromHead?: string;
   readonly worktreePath: string;
   readonly baseCommit: string;
   readonly state: AttemptStateValue;
