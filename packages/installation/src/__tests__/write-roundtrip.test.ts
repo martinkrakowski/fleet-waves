@@ -290,6 +290,7 @@ const fullV2File = {
       declarationTtlMinutes: 120,
       doneWindowDays: 7,
       forgeSyncMinutes: 5,
+      stallMultiplier: 4,
     },
     telemetry: {
       enabled: true,
