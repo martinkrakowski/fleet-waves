@@ -1,6 +1,7 @@
 /**
  * The one rule that says whether a STORED brief-check or code-review receipt blocks its head, for every reader
- * after the review step: acceptance routing, the park's findings and the status view. The receipt keeps the
+ * after the review step: acceptance routing, the park's findings, the status view
+ * and the scope of the next code review. The receipt keeps the
  * reviewer's `fail`, so its severities alone would contradict a step that passed it by its scope. Fix
  * preparation takes its sources from the same step result (`review-failed`).
  *
@@ -24,6 +25,7 @@ const FINDINGS_MAX = 999;
 /** The run whose journal says how the review step counted the receipt. */
 export interface StoredReviewRun {
   readonly runId: string;
+  /** The run's present round; for a receipt of an earlier head, the round that asked for it. */
   readonly round: number;
   readonly entries: readonly LaneRunJournalEntryRecord[];
 }

@@ -89,6 +89,14 @@ interface Options {
   readonly missingCheck?: boolean;
   /** The latest brief check is not found by its kind, only by its request id. */
   readonly briefByRequestOnly?: boolean;
+  /** What the code review of each head finds, with the verdict `fail`. The first attempt's is then a real step too. */
+  readonly codeFindings?: Readonly<Record<string, readonly NewFinding[]>>;
+  /** What git answers for the change from the first head to the fixed one; the lane's changed file by default. */
+  readonly fixFiles?: readonly string[] | null;
+  /** The answer to a code review of the second attempt is lost after its receipt was stored. */
+  readonly answerLost?: boolean;
+  /** The lane's changed files at the first head cannot be read again once the second attempt is reviewed. */
+  readonly earlierScopeGone?: boolean;
 }
 
 type NewFinding = Pick<ReviewReceiptRecord['findings'][number], 'severity' | 'filePath'>;
@@ -96,6 +104,8 @@ type NewFinding = Pick<ReviewReceiptRecord['findings'][number], 'severity' | 'fi
 const CHANGED_FILE = 'packages/mine/src/domain/changed.ts';
 const BLOCKER: NewFinding = { severity: 'blocker', filePath: null };
 const UNCHANGED_FILE = 'packages/other/src/unchanged.ts';
+/** Changed by the fix, but equal to the lane's base again. */
+const RESTORED_FILE = 'packages/mine/src/domain/restored.ts';
 
 function attempt(id: string, options: { fix?: boolean; head?: string; model: string }): AttemptRecord {
   const head = options.head ?? HEAD;
@@ -269,8 +279,12 @@ async function scenario(options: Options = {}) {
           : { verdict: 'passed', results: [], commandIndexes: [] },
     },
     artifactPort: {
-      readChangedPaths: async () => (options.briefFindings === undefined ? null : [CHANGED_FILE]),
-      readTrackedPaths: async () => [CHANGED_FILE, UNCHANGED_FILE],
+      readChangedPaths: async (_worktree: string, base: string, at: string) => {
+        if (options.earlierScopeGone === true && at === HEAD && reviews.some((asked) => asked.attemptId === 'attempt-2')) return null;
+        if (base === HEAD && options.fixFiles !== undefined) return options.fixFiles;
+        return options.briefFindings === undefined && options.codeFindings === undefined ? null : [CHANGED_FILE];
+      },
+      readTrackedPaths: async () => [CHANGED_FILE, UNCHANGED_FILE, RESTORED_FILE],
       readBriefManifest: async () => MANIFEST,
       readBriefFile: async () => PROSE,
       verifyArtifactManifest: async () => ({ outcome: 'sealed' }),
@@ -284,10 +298,14 @@ async function scenario(options: Options = {}) {
     reviewRequest: {
       requestReview: async (request: ReviewRequest) => {
         reviews.push(request);
+        const found = request.kind === 'brief-check' ? options.briefFindings : options.codeFindings?.[request.candidateHeadSha];
         const stored = await recordReview(
           request.attemptId, request.requestId, request.kind as 'code-review', request.reviewerModel,
-          options.newBlocker === true ? [BLOCKER] : request.kind === 'brief-check' ? options.briefFindings : [],
+          options.newBlocker === true ? [BLOCKER] : found,
         );
+        if (options.answerLost === true && request.kind === 'code-review' && request.attemptId === 'attempt-2') {
+          throw new Error('answer lost');
+        }
         return { outcome: 'receipt', receipt: answerOf(stored) };
       },
       findReviewReceipt: (request: Parameters<typeof receipts.findReviewReceipt>[0]) => receipts.findReviewReceipt(request),
@@ -335,18 +353,18 @@ async function scenario(options: Options = {}) {
   if (options.blocker === true) {
     await step(stepKey(0, 'code-review'), 'review-failed', null, CODE_REQUEST);
     await step(stepKey(0, 'code-review') + '/retry1', 'review-passed');
-  } else {
+  } else if (options.codeFindings === undefined) {
     await step(stepKey(0, 'code-review'), 'review-passed', null, CODE_REQUEST);
   }
   if (options.lostReceipt !== 'brief-check') await recordReview('attempt-1', BRIEF_REQUEST, 'brief-check', 'qwen-4');
-  if (options.lostReceipt !== 'code-review') {
+  if (options.lostReceipt !== 'code-review' && options.codeFindings === undefined) {
     await recordReview('attempt-1', CODE_REQUEST, 'code-review', 'qwen-4', options.blocker === true ? [BLOCKER] : []);
   }
   if (options.outsideReceipt !== undefined) {
     await recordReview('attempt-1', 'review-outside', 'code-review', 'mistral-9', options.outsideReceipt === 'fail' ? [BLOCKER] : []);
     await recordReview('attempt-1', 'review-later', 'code-review', 'qwen-4');
   }
-  await conduct('accepting');
+  await conduct(options.codeFindings === undefined ? 'accepting' : 'code-review');
 
   // The failing slow test is in the lane's package but in no owned path.
   await executionJournal.appendJournalEntry({
@@ -383,7 +401,7 @@ async function scenario(options: Options = {}) {
   }
 
   return {
-    advance, toEnd, fixRound, reviews, receipts, runJournal, runRepo, assessments, conduct,
+    advance, toEnd, fixRound, reviews, receipts, runJournal, runRepo, assessments, conduct, recordReview,
     accepts: async () =>
       (await runJournal.listForRun(RUN_ID))
         .filter((entry) => entry.kind === 'result' && entry.key?.includes('/accept/') === true)
@@ -515,6 +533,15 @@ describe('a fix round that changed nothing (unchanged head)', () => {
   });
 });
 
+/** Advances until the first attempt goes to its fix round, its code review included. */
+async function toFixing(run: Awaited<ReturnType<typeof scenario>>): Promise<void> {
+  let result = await run.advance();
+  for (let i = 0; i < 6 && !(result.outcome === 'entered' && result.state === 'fixing'); i += 1) {
+    result = await run.advance();
+  }
+  expect(result).toEqual({ outcome: 'entered', state: 'fixing' });
+}
+
 describe('a failed review whose findings are all out of scope', () => {
   const twoSeats = { fixHead: OTHER_HEAD, largeDiff: true, reviewSeats: ['qwen-4', 'mistral-9'] };
 
@@ -561,6 +588,18 @@ describe('a failed review whose findings are all out of scope', () => {
     expect(parked?.findings).toBeUndefined();
   });
 
+  it.each([false, true])('reads a code review the same way at acceptance (rejected for another reason: %s)', async (missingCheck) => {
+    const run = await scenario({
+      fixHead: OTHER_HEAD, missingCheck, codeFindings: { [OTHER_HEAD]: [{ severity: 'major', filePath: UNCHANGED_FILE }] },
+    });
+    await toFixing(run);
+    await run.fixRound();
+    expect(await run.toEnd()).toMatchObject(missingCheck ? REFUSED : OPENED);
+    expect(await run.reviewResults()).toEqual([['review-passed', null], ['review-passed', 'out-of-scope-findings']]);
+    expect(await run.accepts()).not.toContain('review-findings');
+    expect((await run.runRepo.get(RUN_ID))?.parked?.findings).toBeUndefined();
+  });
+
   it('carries the store\'s scope mark on both receipt reads, and only then', async () => {
     for (const [filePath, mark] of [[UNCHANGED_FILE, true], [CHANGED_FILE, undefined]] as const) {
       const run = await scenario({ ...twoSeats, briefFindings: [{ severity: 'major', filePath }] });
@@ -575,5 +614,68 @@ describe('a failed review whose findings are all out of scope', () => {
         expect(read.outcome === 'found' ? read.receipt.clearedByScope : null).toBe(mark);
       }
     }
+  });
+});
+
+describe('the code review after a fix round, when the earlier one passed by its scope', () => {
+  const OUTSIDE: NewFinding = { severity: 'major', filePath: UNCHANGED_FILE };
+
+  /** Runs to the end of the second attempt's code review; answers that request and its journalled result. */
+  async function secondReview(options: Options, firstFindings: readonly NewFinding[] = [OUTSIDE], outside?: NewFinding) {
+    const run = await scenario({
+      fixHead: OTHER_HEAD, fixFiles: [CHANGED_FILE], ...options, codeFindings: { [HEAD]: firstFindings, ...options.codeFindings },
+    });
+    await toFixing(run);
+    if (outside !== undefined) await run.recordReview('attempt-1', 'review-outside', 'code-review', 'mistral-9', [outside]);
+    await run.fixRound();
+    for (let i = 0; i < 8 && (await run.reviewResults()).length < 2; i += 1) await run.advance();
+    const request = run.reviews.find((asked) => asked.kind === 'code-review' && asked.candidateHeadSha === OTHER_HEAD);
+    expect(request).toBeDefined();
+    return { reReview: request!.reReview, result: (await run.reviewResults())[1] };
+  }
+  const finds = (...found: readonly NewFinding[]): Options => ({ codeFindings: { [OTHER_HEAD]: found } });
+
+  it('is a full review: the request carries no earlier findings and no fix-only scope', async () => {
+    expect(await secondReview({})).toEqual({ reReview: undefined, result: ['review-passed', null] });
+  });
+
+  // `answerLost`: the receipt is read back by the reconcile instead, which must decide the same.
+  describe.each([false, true])('answer lost: %s', (answerLost) => {
+    it.each<[string, NewFinding, readonly string[]]>([
+      ['a major in a file the lane changed, outside the fix', { severity: 'major', filePath: CHANGED_FILE }, []],
+      ['a major in a file only the fix touched', { severity: 'major', filePath: RESTORED_FILE }, [RESTORED_FILE]],
+      ['a blocker in a file the lane never changed', { severity: 'blocker', filePath: UNCHANGED_FILE }, [CHANGED_FILE]],
+      ['a major without a file', { severity: 'major', filePath: null }, [CHANGED_FILE]],
+    ])('fails on %s', async (_name, finding, fixFiles) => {
+      const { reReview, result } = await secondReview({ ...finds(finding), fixFiles, answerLost });
+      expect(result?.[0]).toBe('review-failed');
+      expect(reReview).toBeUndefined();
+    });
+
+    it('still passes a major outside both the lane and the fix', async () => {
+      const { result } = await secondReview({ ...finds(OUTSIDE), answerLost });
+      expect(result).toEqual(['review-passed', 'out-of-scope-findings']);
+    });
+
+    it('keeps the strict verdict when the files of the fix cannot be read', async () => {
+      const { reReview, result } = await secondReview({ ...finds(OUTSIDE), fixFiles: null, answerLost });
+      expect(reReview).toBeUndefined();
+      expect(result).toEqual(['review-failed', 'fix-files-unreadable']);
+    });
+  });
+
+  it('stays a re-review of the fix when the earlier receipt held a blocker, which the shared rule never lifts', async () => {
+    const { reReview } = await secondReview({}, [{ severity: 'blocker', filePath: UNCHANGED_FILE }]);
+    expect(reReview).toEqual({ fixBaseSha: HEAD, priorFindings: [] });
+  });
+
+  it('stays a re-review when a failed receipt at the earlier head was asked for by no step', async () => {
+    const { reReview } = await secondReview({}, [OUTSIDE], { severity: 'minor', filePath: UNCHANGED_FILE });
+    expect(reReview).toEqual({ fixBaseSha: HEAD, priorFindings: [] });
+  });
+
+  it('still lists an earlier finding whose scope cannot be read again', async () => {
+    const { reReview } = await secondReview({ earlierScopeGone: true });
+    expect(reReview).toMatchObject({ fixBaseSha: HEAD, priorFindings: [{ severity: 'major', filePath: UNCHANGED_FILE }] });
   });
 });
