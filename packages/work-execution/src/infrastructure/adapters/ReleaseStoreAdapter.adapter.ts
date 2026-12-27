@@ -108,6 +108,13 @@ export type ReleaseStoreFs = Pick<
   'lstat' | 'readdir' | 'readlink' | 'readFile' | 'writeFile' | 'mkdir' | 'symlink' | 'rename' | 'rm' | 'open' | 'link'
 >;
 
+/** What a repoint set out to link, and what `current` held before it. */
+interface UndoTarget {
+  readonly link: string;
+  readonly sha: string;
+  readonly linkedBefore: string | null;
+}
+
 export class ReleaseStoreAdapter implements ReleaseStorePort {
   private readonly fsOps: ReleaseStoreFs;
   private readonly fsOverrides: Partial<ReleaseStoreFs> | undefined;
@@ -223,90 +230,125 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
     const opsDir = path.join(input.root, OPS_DIR);
     const markerPath = path.join(opsDir, CURRENT_OP_NAME);
     let previousMarker: string | null = null;
-    let markerWritten = false;
+    // The exact marker text this repoint wrote; null until it is in place.
+    let ownMarker: string | null = null;
+    let undo: UndoTarget = { link: path.join(input.root, CURRENT_NAME), sha: input.sha, linkedBefore: null };
     try {
       const existing = await lstatOrNull(path.join(input.root, CURRENT_NAME), this.fsOps);
       if (existing !== null && !existing.isSymbolicLink()) {
         return { outcome: 'unreadable' };
       }
-      // CO14b #4c: the store-level marker is written BEFORE the fence, so the
-      // fence is the LAST awaited step before the atomic rename: the lease can
-      // be lost during any await between the fence and the rename, so nothing
-      // may be awaited there. A marker write that fails refuses the whole
-      // repoint WITHOUT renaming, so a repoint that landed always has its
-      // marker: writing after the rename would leave a crash gap where
+      // CO14b #4c: the store-level marker is written BEFORE the second fence,
+      // so that one is the LAST awaited step before the atomic rename: the
+      // lease can be lost during any await between it and the rename, so
+      // nothing may be awaited there. A marker write that fails refuses the
+      // whole repoint WITHOUT renaming, so a repoint that landed always has
+      // its marker: writing after the rename would leave a crash gap where
       // `readLastCurrentOp` answers `unreadable` for a repoint that already
-      // landed. A fenced repoint restores the previous marker (or removes it
-      // when none existed), so a refused or throwing fence never leaves the
-      // marker claiming a repoint that did not land (fail-closed: a failed
-      // repoint must not appear to be the operation that last wrote
-      // `current`).
+      // landed. A repoint that does not land puts the previous marker back
+      // (or removes its own when none existed).
+      const link = path.join(input.root, CURRENT_NAME);
+      const linkedBefore = existing === null ? null : await this.fsOps.readlink(link);
       previousMarker = await readSmall(markerPath, this.fsOps);
       await this.fsOps.symlink(input.sha, temp);
       await this.fsOps.mkdir(opsDir, { recursive: true });
-      await writeAtomically(
-        opsDir,
-        CURRENT_OP_NAME,
-        JSON.stringify({ version: 1, sha: input.sha, opId: input.opId ?? null }),
-        this.fsOps,
-      );
-      markerWritten = true;
+      // The fence is asked twice. First here, after the preparation and as the
+      // last awaited step before the marker is written: an operation without
+      // the lease leaves the marker and `current` as they are.
       if (input.fence !== undefined && !(await passesFence(input.fence))) {
         await this.fsOps.rm(temp, { force: true }).catch(() => undefined);
-        if (previousMarker === null) {
-          // BL02ct fix round: the marker written before the fence must not
-          // survive a refused fence, and its removal failing is not a swallowed
-          // cleanup detail -- a marker left behind claims a repoint that did
-          // not land, so this is a distinct typed failure the caller refuses
-          // on (ManageReleaseUseCase maps it to `store-restore-failed`).
-          try {
-            await this.fsOps.rm(markerPath, { force: true });
-          } catch {
-            return { outcome: 'restore-failed' };
-          }
-        } else {
-          await writeAtomically(opsDir, CURRENT_OP_NAME, previousMarker, this.fsOps);
-        }
         return { outcome: 'fenced' };
+      }
+      undo = { link, sha: input.sha, linkedBefore };
+      const marker = JSON.stringify({ version: 1, sha: input.sha, opId: input.opId ?? null });
+      await writeAtomically(opsDir, CURRENT_OP_NAME, marker, this.fsOps);
+      ownMarker = marker;
+      if (input.fence !== undefined && !(await passesFence(input.fence))) {
+        await this.fsOps.rm(temp, { force: true }).catch(() => undefined);
+        const restored = await this.putMarkerBack(opsDir, previousMarker, ownMarker, undo);
+        return { outcome: restored ? 'fenced' : 'restore-failed' };
       }
       // Nothing is awaited between the fence and this one atomic rename.
       await this.fsOps.rename(temp, path.join(input.root, CURRENT_NAME));
       return { outcome: 'ok' };
     } catch {
       await this.fsOps.rm(temp, { force: true }).catch(() => undefined);
-      if (markerWritten) {
-        if (previousMarker === null) {
-          // BL02ct fix round: same rule as the fenced path -- when there was no
-          // previous marker, the failed repoint's own marker must be removed,
-          // and a failed removal means the store may claim an operation that
-          // never landed, so it is a distinct typed failure, never smoothed
-          // into `unreadable`.
-          try {
-            await this.fsOps.rm(markerPath, { force: true });
-            return { outcome: 'unreadable' };
-          } catch {
-            return { outcome: 'restore-failed' };
-          }
-        }
-        try {
-          await writeAtomically(opsDir, CURRENT_OP_NAME, previousMarker, this.fsOps);
-          return { outcome: 'unreadable' };
-        } catch {
-          // BL02c fix round: the restore of the previous marker failed too, so
-          // this must never be read as success, and the NEW marker (which was
-          // already written before the rename) must not keep claiming a
-          // repoint that did not land. Best-effort removal of whatever sits at
-          // the marker path -- the failed write leaves the new marker there,
-          // and a concurrent or corrupt state may have left anything -- then a
-          // distinct named reason the caller refuses on (ManageReleaseUseCase
-          // maps it to `store-restore-failed`). When even the removal fails
-          // the typed failure still stands; only the marker's absence cannot
-          // be guaranteed.
-          await this.fsOps.rm(markerPath, { force: true, recursive: true }).catch(() => undefined);
-          return { outcome: 'restore-failed' };
-        }
+      if (ownMarker === null) {
+        return { outcome: 'unreadable' };
       }
-      return { outcome: 'unreadable' };
+      try {
+        const restored = await this.putMarkerBack(opsDir, previousMarker, ownMarker, undo);
+        return { outcome: restored ? 'unreadable' : 'restore-failed' };
+      } catch {
+        // The restore of the previous marker failed too, so this must never
+        // be read as success, and the new marker must not keep claiming a
+        // repoint that did not land. Best-effort removal of whatever sits at
+        // the marker path, then a distinct named reason the caller refuses on
+        // (ManageReleaseUseCase maps it to `store-restore-failed`).
+        await this.fsOps.rm(markerPath, { force: true, recursive: true }).catch(() => undefined);
+        return { outcome: 'restore-failed' };
+      }
+    }
+  }
+
+  /**
+   * Undoes this repoint's marker, only while the marker still holds exactly the
+   * text this repoint wrote (its sha and its opId, or null without one) and
+   * `current` has not moved to that sha since this repoint began. Any other
+   * marker is left as it is, and so is a marker file that cannot be read (a
+   * directory at that path is no marker and is removed). `false` means the
+   * marker could not be read or its removal failed; a failed write of the
+   * previous marker throws.
+   */
+  private async putMarkerBack(
+    opsDir: string,
+    previous: string | null,
+    own: string,
+    undo: UndoTarget,
+  ): Promise<boolean> {
+    const markerPath = path.join(opsDir, CURRENT_OP_NAME);
+    let held: string | null;
+    try {
+      held = await readSmall(markerPath, this.fsOps);
+    } catch {
+      await this.removeDirectoryAt(markerPath);
+      return false;
+    }
+    if (held !== own || (await this.movedSince(undo))) {
+      return true;
+    }
+    if (previous !== null) {
+      await writeAtomically(opsDir, CURRENT_OP_NAME, previous, this.fsOps);
+      return true;
+    }
+    try {
+      await this.fsOps.rm(markerPath, { force: true });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Best effort: clears a directory found where the marker file belongs. */
+  private async removeDirectoryAt(target: string): Promise<void> {
+    try {
+      if ((await lstatOrNull(target, this.fsOps))?.isDirectory() === true) {
+        await this.fsOps.rm(target, { force: true, recursive: true });
+      }
+    } catch {
+      // The caller already answers with a failure.
+    }
+  }
+
+  /** Whether `current` points at the sha now and did not when the repoint began. */
+  private async movedSince({ link, sha, linkedBefore }: UndoTarget): Promise<boolean> {
+    if (linkedBefore === sha) {
+      return false;
+    }
+    try {
+      return (await this.fsOps.readlink(link)) === sha;
+    } catch {
+      return false;
     }
   }
 
