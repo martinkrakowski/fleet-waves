@@ -191,7 +191,16 @@ describe('partitionConvergingReview', () => {
       expectBlocks(major({ summary: `[earlier:robustness] ${text}` }));
     }
     // A coarse match blocks some harmless words as well.
-    expectBlocks(major({ summary: '[earlier:clarity] close the handle earlier' }));
+    expectBlocks(major({ summary: '[earlier:clarity] an island of helpers' }));
+  });
+
+  it('the guard word "lose" counts only at the start of a word', () => {
+    for (const text of ['the handle is closed late', 'Close, CLOSED and disclose']) {
+      expectWaits(major({ summary: `[earlier:robustness] ${text}` }));
+    }
+    for (const text of ['a retry loses data', 'LOSES data', 'may_lose data', 'mayLoseData is untested', 'closed twice, data loss']) {
+      expectBlocks(major({ summary: `[earlier:robustness] ${text}` }));
+    }
   });
 
   it('a tagged major about the goal, a step or a required test blocks a brief check only', () => {

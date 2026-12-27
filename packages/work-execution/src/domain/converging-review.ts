@@ -59,8 +59,8 @@ const EARLIER_TAG_START = '[earlier:';
 
 /**
  * Word stems that speak of harm no tag may set aside. They match anywhere in the lower-case text, so inside a word or
- * an identifier too ("insecure", `dataLoss`). The match is coarse on purpose: a false hit ("dropdown", "island",
- * "close" for "lose") only makes the review stricter.
+ * an identifier too ("insecure", `dataLoss`). The match is coarse on purpose: a false hit ("dropdown", "island") only
+ * makes the review stricter. The one exception is "lose", see `LOSE_AT_WORD_START`.
  */
 export const GUARD_WORDS = [
   'lost', 'lose', 'loss', 'drop', 'corrupt', 'overwrit', 'delet', 'silent', 'wrong', 'incorrect', 'secur', 'secret',
@@ -298,9 +298,12 @@ function guardWordsOf(kind: unknown): readonly string[] | null {
   return kind === 'brief-check' ? BRIEF_CHECK_GUARD_WORDS : null;
 }
 
+/** "lose" counts only where a word starts, also inside an identifier (`mayLoseData`), so "close" is no hit. */
+const LOSE_AT_WORD_START = /(?<!\p{L})[Ll][Oo][Ss][Ee]|Lose/u;
+
 function holdsGuardWord(text: string, guards: readonly string[]): boolean {
   const lowerCase = text.toLowerCase();
-  return guards.some((guard) => lowerCase.includes(guard));
+  return guards.some((guard) => (guard === 'lose' ? LOSE_AT_WORD_START.test(text) : lowerCase.includes(guard)));
 }
 
 /**
