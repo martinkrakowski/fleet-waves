@@ -134,7 +134,9 @@ function readEnvironmentValue(env: EnvRecord, name: string): string | undefined 
 
 /**
  * The installation file path the loader reads: an explicit file, then the
- * `FLEET_INSTALLATION_FILE` environment value, then `<cwd>/installation/fleet.json`.
+ * `FLEET_INSTALLATION_FILE` environment value, then
+ * `<FLEET_CONFIG_ROOT>/fleet.json` when that variable is set (a set but
+ * unusable root throws), then `<cwd>/installation/fleet.json`.
  * Exported so the hosts commands write the file the loader reads; a second
  * copy of the rule in a surface would drift from the loader's resolution.
  */
@@ -146,7 +148,39 @@ export function resolveInstallationFile(file: string | undefined, env: EnvRecord
   if (fromEnvironment !== undefined) {
     return resolve(cwd, fromEnvironment);
   }
+  const configRoot = readEnvironmentValue(env, 'FLEET_CONFIG_ROOT');
+  if (configRoot !== undefined) {
+    if (!isUsableConfigRoot(configRoot)) {
+      throw new Error(CONFIG_ROOT_ERROR);
+    }
+    return join(configRoot, 'fleet.json');
+  }
   return join(cwd, 'installation', 'fleet.json');
+}
+
+/** The fixed refusal for a set but unusable config root; names no value. */
+const CONFIG_ROOT_ERROR =
+  'FLEET_CONFIG_ROOT: must be an absolute path no longer than 4096 characters';
+
+/** The most characters a config root may hold. */
+const MAX_CONFIG_ROOT_CHARACTERS = 4096;
+
+/**
+ * A usable config root: absolute, at most 4096 characters, no NUL or control
+ * character and no `..` segment. The value is already trimmed by
+ * `readEnvironmentValue`, so only its shape is checked here.
+ */
+function isUsableConfigRoot(root: string): boolean {
+  if (!root.startsWith('/') || root.length > MAX_CONFIG_ROOT_CHARACTERS) {
+    return false;
+  }
+  for (const character of root) {
+    const code = character.codePointAt(0);
+    if (code === undefined || code < 0x20 || code === 0x7f) {
+      return false;
+    }
+  }
+  return !root.split('/').includes('..');
 }
 
 /** The remedy named by every `owner-key-installation-untrusted` refusal. */
@@ -745,7 +779,18 @@ function applyEnvironmentOverrides(
 export function loadInstallation(options: LoadOptions = {}): LoadResult {
   const cwd = options.cwd ?? process.cwd();
   const env: EnvRecord = options.env ?? process.env;
-  const file = resolveInstallationFile(options.file, env, cwd);
+  let file: string;
+  try {
+    file = resolveInstallationFile(options.file, env, cwd);
+  } catch (error) {
+    // A set but unusable config root is refused before any file is read; the
+    // message names the variable, never the value, and never falls back.
+    return {
+      status: 'invalid',
+      file: 'FLEET_CONFIG_ROOT',
+      errors: [error instanceof Error ? error.message : CONFIG_ROOT_ERROR],
+    };
+  }
   const seam = resolveSeam(options.seam);
 
   let installation: FleetInstallation;

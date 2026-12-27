@@ -111,6 +111,9 @@ const RUNTIME_ONLY = new Set([
   // Operator checkout path read once by the conductor release-due command (apps/cli/src/conductor-release-due.ts); no build or test output depends on it.
   "FLEET_RELEASE_CHECKOUT",
   "FLEET_INSTALLATION_FILE",
+  // Optional config root for the installation file, read by the installation
+  // loader at runtime; never a build or test input.
+  "FLEET_CONFIG_ROOT",
   "FLEET_API_URL",
   // The api review transport's endpoint and declared schema enforcement: read by the API and CLI
   // composition roots at runtime, and set by the wiring tests for the code under test. No task's
