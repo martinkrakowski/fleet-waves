@@ -142,12 +142,7 @@ function isRunnerKind(value: unknown): value is RunnerKind {
 
 /** True when the value is text of 1..`max` code units with no control code unit. */
 function isRunnerText(value: unknown, max: number): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length > 0 &&
-    value.length <= max &&
-    !CONTROL_CODE_UNIT.test(value)
-  );
+  return typeof value === 'string' && value.length > 0 && value.length <= max && !CONTROL_CODE_UNIT.test(value);
 }
 
 /** True when the value is such text or explicitly null. */
@@ -171,12 +166,7 @@ function isRunnerRemotePort(value: unknown): value is number | null {
 
 /** True when the value is an ssh destination a runner may be dialled at. */
 function isRunnerSshHost(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length >= 1 &&
-    value.length <= 128 &&
-    isSafeSshHost(value)
-  );
+  return typeof value === 'string' && value.length >= 1 && value.length <= 128 && isSafeSshHost(value);
 }
 
 /** True when the value is an installation host name. */
@@ -185,17 +175,11 @@ function isRunnerHostName(value: unknown): value is string {
 }
 
 /**
- * The runner record of a late answer, or `null` when the block is not one.
- *
- * The block is read through its own property descriptors, so no getter ever
- * runs and no trap is consulted. Only the declared shape is a runner record:
- * an array, a missing or wrong-typed field, an unknown kind, a port outside
- * 1..65535 or a host that is no ssh destination is refused, so a malformed
- * answer can never be persisted as the runner of an attempt. The fields are
- * checked with the platform's own rules for a runner record, so a record the
- * platform itself would refuse is refused here too. A further field is
- * ignored and a reserved key is never used as a key. The refusal is a typed
- * `null`, never a named error: the whole answer then counts as no result.
+ * The runner record of a late answer, or `null` when the block is not one: an
+ * array, a missing or wrong-typed field, an unknown kind, a port outside
+ * 1..65535 or a host that is no ssh destination. A malformed block is never
+ * stored on an attempt; the whole answer then counts as no result. A further
+ * field is ignored.
  */
 function lateStartRunner(value: unknown): AttemptRunnerRecord | null {
   const snap = snapshotPlainDataRecord(value);
@@ -246,19 +230,10 @@ function lateStartRunner(value: unknown): AttemptRunnerRecord | null {
 
 /**
  * The reader's answer as a typed start result, or `null` when the answer is
- * not one. The answer is decoded once at the reader's own boundary, so it
- * holds plain data: it can hold no accessor and no trap. Every refusal here
- * is a typed `null`, never a named error:
- *
- * - bounded bytes are settled by the reader's client; no new limit is added
- *   here, on purpose;
- * - an answer with a missing field, a `null` session id for a started
- *   outcome, an outcome of a wrong type or a runner block that is not a
- *   runner record counts as `null`; text that does not parse never gets past
- *   the client;
- * - a further field is ignored;
- * - a reserved key is never used as a key;
- * - an array-like object has no known outcome and counts as `null`.
+ * not one: a missing or wrong-typed field, a start without a session id, or a
+ * runner block that is not a runner record. The reader decodes and bounds the
+ * answer at its own boundary, so it is plain data here. Further fields are
+ * ignored, and a refusal is always a typed `null`, never a named error.
  */
 function lateStartAnswer(value: unknown): StartRunnerSessionResult | null {
   if (typeof value !== 'object' || value === null) {
@@ -563,11 +538,8 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       attempt.state === 'reconciling' &&
       (await journalHasUncertainSessionlessDispatch(deps.journal, attempt.id));
 
-    // The result of this attempt's own dispatch, when it arrives late. A start
-    // that happened is recorded with its session and the attempt goes on as a
-    // normal running one; a start that certainly did not happen cancels the
-    // attempt and frees its slot. Without a reader every answer, record and
-    // journal entry stays as it is.
+    // The result of this attempt's own dispatch, when it arrives late. Without
+    // a reader every answer, record and journal entry stays as it is.
     if (claimingAttempt) {
       const late = await this.readLateStart(attempt, uncertainDispatchPending);
       if (isSettledLateStart(late)) {
@@ -881,14 +853,8 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     runner: ExecutionRunnerPort,
   ): Promise<LateStartSettlement> {
     if (!runner.inspectWorktreeRun) {
-      return {
-        kind: 'answered',
-        result: {
-          outcome: 'unknown',
-          attempt,
-          reason: 'Runner cannot inspect a worktree without a session',
-        },
-      };
+      const reason = 'Runner cannot inspect a worktree without a session';
+      return { kind: 'answered', result: { outcome: 'unknown', attempt, reason } };
     }
     const worktreeState = await runner.inspectWorktreeRun({
       attemptId: attempt.id,

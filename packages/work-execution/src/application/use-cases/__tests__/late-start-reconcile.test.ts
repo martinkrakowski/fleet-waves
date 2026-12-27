@@ -430,16 +430,7 @@ describe('the late start of an uncertain dispatch', () => {
   });
 
   it('keeps the runner record of a late start that names the lane host', async () => {
-    const laneRunner: AttemptRunnerRecord = {
-      kind: 'opencode',
-      remotePort: 4166,
-      host: 'lanehost',
-      hostName: 'lane-host',
-      agent: 'lane',
-      model: 'provider/model-1',
-      variant: null,
-      useFreeSeats: true,
-    };
+    const laneRunner = { ...LATE_RUNNER, host: 'lanehost', hostName: 'lane-host', agent: 'lane', useFreeSeats: true };
     const { attempts, useCase } = await scenario({
       answer: () => ({ outcome: 'started', sessionId: 'ses-late', runner: laneRunner }),
       worktree: { state: 'idle' },
@@ -489,13 +480,7 @@ describe('the late start of an uncertain dispatch', () => {
     const { attempts, journal, useCase } = await scenario({
       answer: () => ({ outcome: 'started', sessionId: 'ses-late' }),
       worktree: { state: 'idle' },
-      session: {
-        runnerReachable: 'reachable',
-        workspacePreparation: 'prepared',
-        workerCommand: 'ended',
-        completionReceipt: receipt,
-        artifactsCollected: false,
-      },
+      session: { ...ACTIVE_STATUS, workerCommand: 'ended', completionReceipt: receipt },
     });
 
     const result = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
@@ -798,14 +783,7 @@ describe('the pull runner answers', () => {
       };
       const inner = {
         describeCapabilities: () => CAPABILITIES,
-        describeRunner: () => ({
-          kind: 'opencode',
-          remotePort: 4166,
-          host: null,
-          agent: null,
-          model: null,
-          variant: null,
-        }),
+        describeRunner: () => ({ ...LATE_RUNNER, model: null }),
         startSession: async () => {
           throw new Error('the pull runner must not fall back to ssh');
         },
