@@ -873,12 +873,11 @@ describe("private key block single-line and mixed-content lines", () => {
     expect(readAll([hyphenated, SECRET, "after"])).toEqual(redacted);
   });
 
-  it("a header with 41 to 64 marker characters before PRIVATE KEY opens the block and redacts body lines", () => {
+  it("a header with more than 40 marker characters before PRIVATE KEY opens the block and redacts body lines", () => {
     const header = (filler: number): string => "-----" + "BEGIN " + "A".repeat(filler) + " PRIVATE KEY-----";
-    for (const filler of [45, 57]) {
+    for (const filler of [45, 57, 58, 200]) {
       expect(readAll([header(filler), SECRET, FOOT])).toEqual([CANON_HEADER, "[REDACTED:private-key-body]", FOOT]);
     }
-    expect(readAll([header(58), SECRET])).toEqual([header(58), SECRET]);
   });
 
   it("SSH2 ENCRYPTED key-block headers with digits open and close the block", () => {

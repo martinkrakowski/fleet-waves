@@ -4,12 +4,12 @@
 // real-git describe proves the reads against actual git in a temporary
 // repository.
 
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 import type {
   CommandExecutorPort,
@@ -117,6 +117,8 @@ const DU_MARKER = 'du -sk';
 const MERGE_BASE_MARKER = 'merge-base';
 const TEST_E_MARKER = 'test -e';
 const PWD_MARKER = 'pwd -P';
+/** The scan of the threads of processes that seemed ended. */
+const THREADS_MARKER = '/task -maxdepth';
 
 /** The porcelain list of a main checkout plus one clean linked worktree at WORKTREE. */
 function worktreeListWith(head: string = HEAD, extra: string = ''): string {
@@ -462,7 +464,8 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
       [DU_MARKER]: { stdout: `8\t${WORKTREE}\n` },
     };
     const probe = async (proc: Partial<CommandRunResult> | null) => {
-      const { executor, calls } = fakeExecutor(proc === null ? base : { '/proc': proc, ...base });
+      const threads = { exitCode: 1, stderr: 'find: \u2018/proc/41/task\u2019: No such file or directory\n' };
+      const { executor, calls } = fakeExecutor(proc === null ? base : { [THREADS_MARKER]: threads, '/proc': proc, ...base });
       const adapter = new WorkspaceAdapter({ executorForRecordedHost: executorForRecordedHost(executor) });
       const result = await adapter.inspectWorktreeForRemoval(inspectRequest());
       if (result.outcome !== 'inspected') throw new Error('not inspected');
@@ -485,12 +488,110 @@ describe('worktree listing and removal-fact reads over a fake executor', () => {
     for (const other of ['/proc', '/proc/self/cwd', '/proc/41/task/41', '/srv/41/cwd']) {
       expect((await probe({ stdout: '', exitCode: 1, stderr: `${denied}find: '${other}': No such process\n` })).value, other).toBeNull();
     }
-    expect((await probe({ stdout: '', exitCode: 1, stderr: `${denied}find: '/proc/41/fd': No such file or directory\n` })).value).toBeNull();
     expect((await probe({ stdout: '', exitCode: 1, stderr: denied + "find: '/proc/9/fd': Permission denied\n" })).value).toBeNull();
     expect((await probe({ stdout: '', exitCode: 1, stderr: 'find: /proc: No such file or directory\n' })).value).toBeNull();
     expect((await probe({ stdout: '', exitCode: 2, stderr: denied })).value).toBeNull();
     expect((await probe({ stdout: '/proc/5/cwd\n', exitCode: 1, stderr: denied })).value).toBe(true);
     expect((await probe(null)).value).toBeNull();
+  });
+
+  describe('the messages of a process scan that met processes ending', () => {
+    const DENIED = 'find: \u2018/proc/77/cwd\u2019: Permission denied\n';
+    const gone = (entry: string) => `find: \u2018/proc/${entry}\u2019: No such file or directory\n`;
+    const THREADS_GONE = { exitCode: 1, stderr: gone('41/task') };
+    const probe = async (
+      stderr: string,
+      more: Partial<CommandRunResult> = {},
+      threads: Partial<CommandRunResult> = THREADS_GONE,
+    ) => {
+      const { executor, calls } = fakeExecutor({
+        [THREADS_MARKER]: threads,
+        '/proc': { stdout: '', exitCode: 1, stderr, ...more },
+        [LIST_MARKER]: { stdout: worktreeListWith() },
+        [PWD_MARKER]: { stdout: `${CLONE}\n` },
+        [MERGE_BASE_MARKER]: { exitCode: 0 },
+        [STATUS_MARKER]: { stdout: '' },
+        [GIT_DIR_MARKER]: { stdout: `${WORKTREE}/.git\n` },
+        [TEST_E_MARKER]: { exitCode: 1 },
+        [REFLOG_MARKER]: { stdout: '2026-01-01T00:00:00+00:00\n' },
+        [INDEX_PATH_MARKER]: { stdout: `${WORKTREE}/.git/index\n` },
+        [FIND_MARKER]: { stdout: '1767225600\n' },
+        [STAT_GNU_MARKER]: { stdout: '1767225600\n' },
+        [DU_MARKER]: { stdout: `8\t${WORKTREE}\n` },
+      });
+      const adapter = new WorkspaceAdapter({ executorForRecordedHost: executorForRecordedHost(executor) });
+      const result = await adapter.inspectWorktreeForRemoval(inspectRequest());
+      if (result.outcome !== 'inspected') throw new Error('not inspected');
+      const scans = calls.map((call) => call.argv).filter((argv) => argv.some((part) => part.startsWith('/proc')));
+      return { value: result.facts.processInside, scans };
+    };
+    const inside = async (...args: Parameters<typeof probe>) => (await probe(...args)).value;
+
+    it.each([
+      ['one entry that is gone', gone('41/net')],
+      ['several, of several processes', gone('41/net') + gone('42/task') + gone('43') + gone('44/cwd') + gone('45/map_files')],
+      ['mixed with permission lines', DENIED + gone('41/net') + DENIED],
+      ['mixed with entries that answer `No such process`', gone('41/net') + 'find: \u2018/proc/41/attr\u2019: No such process\n'],
+      ['with plain quotes', "find: '/proc/41/net': No such file or directory\n"],
+    ])('finds no process inside: %s', async (_title, stderr) => {
+      expect(await inside(stderr)).toBe(false);
+    });
+
+    it.each([
+      ['a real error beside a gone entry', `${gone('41/net')}find: \u2018/proc/42/cwd\u2019: Input/output error\n`],
+      ['an entry that may not be read', `${gone('41/net')}find: \u2018/proc/42/net\u2019: Permission denied\n`],
+      ['an unknown message', `${gone('41/net')}find: something else\n`],
+      ['no process number', gone('self/net')],
+      ['an entry of /proc itself', gone('net')],
+      ['a deeper entry', gone('41/net/tcp')],
+      ['a parent step in the path', gone('41/..')],
+      ['a path outside /proc', 'find: \u2018/srv/41/net\u2019: No such file or directory\n'],
+      ['no /proc at all', 'find: \u2018/proc\u2019: No such file or directory\n'],
+      ['a line cut in its path', `${gone('41/net')}find: \u2018/proc/42/ne`],
+      ['a line cut in its message', `${gone('41/net')}find: \u2018/proc/42/net\u2019: No such file or dir`],
+      ['a line cut at its start', `/proc/42/net\u2019: No such file or directory\n${gone('41/net')}`],
+      ['two messages in one line', `${gone('41/net').trimEnd()} ${gone('42/net')}`],
+    ])('gives no answer: %s', async (_title, stderr) => {
+      expect(await inside(stderr)).toBeNull();
+    });
+
+    it('gives no answer when the scan failed in another way, and reports a process it did find', async () => {
+      expect(await inside(gone('41/net'), { exitCode: 2 })).toBeNull();
+      expect(await inside(gone('41/net'), { exitCode: null })).toBeNull();
+      expect(await inside(gone('41/net'), { stdout: '/proc/5/cwd\n' })).toBe(true);
+    });
+
+    it('reads the threads of exactly the processes whose entries were gone, once each', async () => {
+      const { value, scans } = await probe(DENIED + gone('41/net') + gone('41/cwd') + gone('43'));
+      expect(value).toBe(false);
+      expect(scans).toHaveLength(2);
+      expect(scans[1]).toEqual(scans[0]?.flatMap((part) => (part === '/proc' ? ['/proc/41/task', '/proc/43/task'] : [part])));
+      expect((await probe(DENIED)).scans).toHaveLength(1);
+    });
+
+    it.each<[string, Partial<CommandRunResult>, boolean | null]>([
+      ['a thread inside', { stdout: '/proc/41/task/42/cwd\n' }, true],
+      ['a thread inside beside threads that are gone', { exitCode: 1, stdout: '/proc/41/task/42/cwd\n', stderr: gone('41/task/41/cwd') }, true],
+      ['threads elsewhere', {}, false],
+      ['only the main thread gone, the others elsewhere', { exitCode: 1, stderr: gone('41/task/41/cwd') + gone('41/task/41/net') }, false],
+      ['a thread that may not be read', { exitCode: 1, stderr: gone('41/task/41/cwd') + 'find: \u2018/proc/41/task/42/cwd\u2019: Permission denied\n' }, null],
+      ['an unknown message', { exitCode: 1, stderr: `${gone('41/task')}find: something else\n` }, null],
+      ['a cut line', { exitCode: 1, stderr: 'find: \u2018/proc/41/task/42/cw' }, null],
+      ['no message', { exitCode: 1 }, null],
+      ['another exit code', { exitCode: 2, stderr: gone('41/task') }, null],
+      ['no exit code', { exitCode: null }, null],
+      ['a failed run', { error: 'timeout' }, null],
+    ])('answers by the threads of a process whose main thread is gone: %s', async (_title, threads, expected) => {
+      expect(await inside(gone('41/cwd'), {}, threads)).toBe(expected);
+    });
+
+    it('gives no answer when too many processes ended to read their threads', async () => {
+      const many = (count: number) => Array.from({ length: count }, (_, i) => gone(`${i + 1}/cwd`)).join('');
+      expect(await inside(many(1000))).toBe(false);
+      const over = await probe(many(1001));
+      expect(over.value).toBeNull();
+      expect(over.scans).toHaveLength(1);
+    });
   });
 
   it('inspectWorktreeForRemoval never runs a mutating command', async () => {
@@ -801,6 +902,30 @@ describe('worktree listing and removal-fact reads against real git', () => {
     if (result.outcome !== 'inspected') return;
     expect(result.facts.locked).toBe(true);
   });
+
+  // Only Linux has the /proc that the probe reads.
+  it.skipIf(process.platform !== 'linux')('inspectWorktreeForRemoval sees a process whose main thread has ended while another works in the worktree', async () => {
+    const s = await setup();
+    const program = [
+      'import ctypes, threading, time',
+      'threading.Thread(target=time.sleep, args=(120,)).start()',
+      'ctypes.CDLL(None).pthread_exit(None)',
+    ].join('\n');
+    const child = spawn('python3', ['-c', program], { cwd: s.worktreePath, stdio: 'ignore' });
+    const ended = new Promise<void>((resolve) => void child.once('close', () => resolve()));
+    try {
+      await vi.waitFor(async () => {
+        expect(await fs.readFile(`/proc/${child.pid}/status`, 'utf8')).toMatch(/^State:\s+Z/m);
+      }, { timeout: 15_000 });
+      const during = await s.adapter.inspectWorktreeForRemoval(inspectedRequest(s));
+      expect(during).toMatchObject({ outcome: 'inspected', facts: { processInside: true } });
+    } finally {
+      child.kill('SIGKILL');
+      await ended;
+    }
+    const after = await s.adapter.inspectWorktreeForRemoval(inspectedRequest(s));
+    expect(after).not.toMatchObject({ facts: { processInside: true } });
+  }, 30_000);
 
   it('inspectWorktreeForRemoval refuses the main checkout itself', async () => {
     const s = await setup();
