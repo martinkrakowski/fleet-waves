@@ -150,7 +150,9 @@ describe('conductor review-job run', () => {
     expect(accepted.requestReview.mock.calls[0]?.[0]).toEqual(requestOf({ tier: 2 }));
     rmSync(join(job, 'exit'));
     for (const key of ['extra', '__proto__', 'constructor', 'prototype']) {
-      const stdin = `${withTier.slice(0, -1)},"${key}":1`;
+      const stdin = `${withTier.slice(0, -1)},"${key}":1}`;
+      // The input must be readable JSON that holds the key, or the key check is never reached.
+      expect(Object.keys(JSON.parse(stdin) as object)).toContain(key);
       const refused = await run({ outcome: 'receipt' } as never, { stdin });
       expect(refused.code).toBe(1);
       expect(refused.requestReview).not.toHaveBeenCalled();
