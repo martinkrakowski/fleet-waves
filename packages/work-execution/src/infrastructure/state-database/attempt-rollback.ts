@@ -42,6 +42,11 @@ export interface RollbackAttemptStoreOptions {
   readonly nowIso?: string;
   /** The most bytes of `attempts.json` to write; at most, and by default, `ATTEMPT_STORE_MAX_BYTES`. */
   readonly maxBytes?: number;
+  /**
+   * The holder whose live driver lease is accepted: when set, a live lease held
+   * by exactly this holder does not refuse the rollback. Any other live lease does.
+   */
+  readonly heldByHolderId?: string;
   /** Test seam: runs last inside the transaction. A throw from any seam stands for a crash there. */
   readonly beforeDatabaseCommit?: () => void;
   /** Test seam: runs between the database update and the write of the file. */
@@ -81,11 +86,19 @@ interface Exported {
 const attemptsPath = (stateDir: string): string => path.join(stateDir, 'attempts.json');
 const databasePath = (stateDir: string): string => path.resolve(stateDir, STATE_DATABASE_FILE_NAME);
 
-async function assertDriverStopped(stateDir: string, nowIso: string): Promise<void> {
+async function assertDriverStopped(
+  stateDir: string,
+  nowIso: string,
+  heldByHolderId?: string,
+): Promise<void> {
   const lease = await new ConductorDriverLeaseAdapter({ stateDir, readOnly: true }).read().catch(() => {
     throw new Refused('lease-unreadable');
   });
-  if (!isLeaseLapsed(lease, nowIso)) throw new Refused('driver-live');
+  if (lease === null) return;
+  if (!isLeaseLapsed(lease, nowIso)) {
+    const held = heldByHolderId !== undefined && lease.holderId === heldByHolderId;
+    if (!held) throw new Refused('driver-live');
+  }
 }
 
 /** The generation the marker in `attempts.json` names. */
@@ -198,7 +211,7 @@ async function writeFile(
 
 /** The whole rollback, while the caller holds the lock of `attempts.json`. */
 async function rollbackUnderLock(rollback: Rollback): Promise<AttemptRollbackResult> {
-  await assertDriverStopped(rollback.stateDir, rollback.nowIso);
+  await assertDriverStopped(rollback.stateDir, rollback.nowIso, rollback.options.heldByHolderId);
   const generation = await markerGeneration(rollback.stateDir);
   const database = openSwitchedDatabase(rollback.stateDir);
   try {
@@ -238,7 +251,7 @@ export async function rollbackAttemptStoreToFile(
   }
   try {
     // Both are asked before the lock is taken, because taking it would create a missing directory.
-    await assertDriverStopped(stateDir, nowIso);
+    await assertDriverStopped(stateDir, nowIso, options.heldByHolderId);
     if (lstatSync(attemptsPath(stateDir), { throwIfNoEntry: false }) === undefined) {
       return { ok: false, reason: 'not-switched' };
     }

@@ -171,6 +171,42 @@ describe('rollbackAttemptStoreToFile', () => {
     await expectRefusal(dir, 'driver-live');
   });
 
+  it('rollback accepts a live lease held by the named holder', async () => {
+    const dir = await switchedDir();
+    writeLease(dir, '2026-03-01T00:00:00.000Z', { holderId: 'release-rollback' });
+    const before = snapshot(dir);
+
+    expect(await rollbackAttemptStoreToFile(dir, { nowIso: LATER, heldByHolderId: 'release-rollback' })).toEqual({
+      ok: true,
+      records: 2,
+    });
+    expect(snapshot(dir)).not.toEqual(before);
+    expect(fileIds(dir)).toEqual(['a-1', 'a-2']);
+  });
+
+  it('rollback still refuses a lease held by someone else', async () => {
+    const dir = await switchedDir();
+    writeLease(dir, '2026-03-01T00:00:00.000Z', { holderId: 'release-rollback' });
+
+    // The option names this same holder's twin only by exact string: another
+    // holder is refused with the option set, and the store is untouched.
+    const before = snapshot(dir);
+    expect(await rollbackAttemptStoreToFile(dir, { nowIso: LATER, heldByHolderId: 'someone-else' })).toEqual({
+      ok: false,
+      reason: 'driver-live',
+    });
+    expect(snapshot(dir)).toEqual(before);
+    expect(existsSync(leaseFile(dir))).toBe(true);
+  });
+
+  it('rollback refuses an unreadable lease even for a named holder', async () => {
+    const dir = await switchedDir();
+    for (const text of ['{', '[null]', '{"0":1,"length":1}']) {
+      writeFileSync(leaseFile(dir), text);
+      await expectRefusal(dir, 'lease-unreadable', LATER);
+    }
+  });
+
   it('refuses rollback when marker generation differs or store is not switched', async () => {
     const absent = join(emptyDir(), 'absent');
     expect(await rollbackAttemptStoreToFile(absent)).toEqual({ ok: false, reason: 'not-switched' });
