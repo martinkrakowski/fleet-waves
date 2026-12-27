@@ -33,6 +33,9 @@ import {
 } from './OcmReviewTransport.adapter.js';
 import type { ReviewFallbackCode } from '../../domain/evidence-records.js';
 import { isSameModelFamily, underlyingModelFamily } from '../../domain/entities/ReviewReceipt.js';
+import { partitionDiff } from '../../domain/mutation-proof.js';
+import type { ReviewReservedScope } from '../../domain/review-reserved-scope.js';
+import { isProxy } from 'node:util/types';
 import type { OcmReviewTransportOptions, OcmReviewTransportSpawn } from './OcmReviewTransport.adapter.js';
 import { describeApiReviewConfigProblem, isApiReviewConfigProblemCode } from './ApiReviewSettings.js';
 import type { ApiReviewConfigProblemCode } from './ApiReviewSettings.js';
@@ -80,6 +83,14 @@ export interface ReviewLocation {
   verifyBase?(baseCommit: string, headSha: string): Promise<boolean | null>;
   /** CRI C6: re-prepares the workspace after a base mismatch; returns the run's recorded base sha, or null. */
   reprepare?(headSha: string): Promise<string | null>;
+  /**
+   * Which changed tests were seen to pass on the recorded base, without the
+   * change; absent when the location cannot answer, which is every location
+   * today. The answer is an object, decoded once at this boundary, one of
+   * `{ state: 'judged', passing: string[] }`, `{ state: 'not-judged', reason: string }`
+   * or `{ state: 'nothing-to-run' }`; anything else reads as not judged.
+   */
+  testsPassingOnBase?(headSha: string): Promise<unknown>;
 }
 
 /**
@@ -637,6 +648,220 @@ export interface ReviewTransportRouterOptions {
 
 export const DEFAULT_REVIEW_AGENT = 'reviewer';
 
+/**
+ * The report of which changed tests pass without the change. The kinds whose
+ * review the location is asked at all: a brief check only starts the run
+ * early, and neither a manual review nor a brief-verify is told anything.
+ */
+const TESTS_ON_BASE_KINDS: readonly string[] = ['brief-check', 'code-review', 'pre-merge'];
+
+/** How long the location may take to answer; past it the report is not judged. */
+export const TESTS_ON_BASE_TIMEOUT_MS = 30_000;
+
+/**
+ * The most titles one answer may carry: a longer list is refused from its
+ * length alone, before any title is looked at.
+ */
+const MAX_TESTS_ON_BASE_ANSWER_TITLES = 500;
+
+/** The most titles the report carries into the prompt. */
+const MAX_TESTS_ON_BASE_REPORT_TITLES = 20;
+
+/** One title of the report is cut at this many characters. */
+const MAX_TESTS_ON_BASE_TITLE_LENGTH = 200;
+
+/** The length bound of one title; the location reads its own titles with the same bound. */
+const MAX_TESTS_ON_BASE_ANSWER_TITLE_LENGTH = 16_384;
+
+/** The length bound of one reason word. */
+const MAX_TESTS_ON_BASE_REASON_LENGTH = 64;
+
+type TestsOnBaseAnswer =
+  | { readonly state: 'judged'; readonly passing: readonly string[] }
+  | { readonly state: 'not-judged'; readonly reason: string }
+  | { readonly state: 'nothing-to-run' };
+
+/** The titles of a judged answer: a true array of bounded strings, refused from its length before a title is read. */
+function decodePassingTitles(value: unknown): readonly string[] | null {
+  const items = isProxy(value) ? null : ownArrayItems(value, MAX_TESTS_ON_BASE_ANSWER_TITLES);
+  const isTitle = (item: unknown): item is string =>
+    typeof item === 'string' && item.length <= MAX_TESTS_ON_BASE_ANSWER_TITLE_LENGTH;
+  return items?.every(isTitle) === true ? items : null;
+}
+
+/**
+ * The location's answer, an object, decoded once at this boundary from its own
+ * data fields; only the decoded copy is used afterwards, and no accessor and
+ * no proxy ever runs. Every refusal is the typed result null, which the caller
+ * reports as not judged with `unreadable`, and never a thrown error: a value
+ * that is no plain object, a missing field, a wrong type, an unknown or
+ * reserved key, a key that belongs to another state, a list over 500 titles,
+ * and a title or reason over its bound.
+ */
+function decodeTestsOnBaseAnswer(answer: unknown): TestsOnBaseAnswer | null {
+  if (isProxy(answer) || !isPlainObject(answer)) {
+    return null;
+  }
+  const state = ownString(answer, 'state');
+  // Each state has its own fields and no other, so the count makes the keys exact.
+  const fields = Reflect.ownKeys(answer).length;
+  if (state === 'nothing-to-run') {
+    return fields === 1 ? { state } : null;
+  }
+  if (fields !== 2) {
+    return null;
+  }
+  if (state === 'not-judged') {
+    const reason = ownString(answer, 'reason');
+    return reason !== null && reason.length <= MAX_TESTS_ON_BASE_REASON_LENGTH ? { state, reason } : null;
+  }
+  const list = readOwn(answer, 'passing');
+  const passing = state === 'judged' && list.kind === 'value' ? decodePassingTitles(list.value) : null;
+  return passing === null ? null : { state: 'judged', passing };
+}
+
+/**
+ * The answer of the call within the bound: a call that throws, answers late
+ * or never answers gives null, and the timer never outlives the call.
+ */
+function boundedTestsOnBaseAnswer(call: () => Promise<unknown>): Promise<unknown> {
+  return new Promise((resolve) => {
+    const settle = (value: unknown): void => {
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => resolve(null), TESTS_ON_BASE_TIMEOUT_MS);
+    Promise.resolve()
+      .then(call)
+      .then(settle, () => settle(null));
+  });
+}
+
+/** The index of the quote that closes the one at `open`, past every escaped character; -1 when none does. */
+function closingQuote(line: string, open: number): number {
+  for (let index = open + 1; index < line.length; index += 1) {
+    if (line[index] === '\\') {
+      index += 1;
+    } else if (line[index] === line[open]) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+/** Adds the text of every closed quote of one line, an escaped quote or backslash read as itself. */
+function addQuotedSpans(line: string, spans: Set<string>): void {
+  const quote = /['"`]/g;
+  for (let found = quote.exec(line); found !== null; found = quote.exec(line)) {
+    const close = closingQuote(line, found.index);
+    if (close === -1) {
+      return;
+    }
+    spans.add(line.slice(found.index + 1, close).replace(/\\(['"`\\])/g, '$1'));
+    quote.lastIndex = close + 1;
+  }
+}
+
+/**
+ * The spans that stand in quotes in the added lines of the test patch. Only a
+ * passing title that equals one of them is reported, so a title the change
+ * did not add is left out.
+ */
+function quotedSpansInAddedLines(testPatch: string): ReadonlySet<string> {
+  const spans = new Set<string>();
+  for (const line of testPatch.split('\n')) {
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      addQuotedSpans(line, spans);
+    }
+  }
+  return spans;
+}
+
+/** One title on one line: no line break survives the cut. */
+function oneReportLine(title: string): string {
+  return title.slice(0, MAX_TESTS_ON_BASE_TITLE_LENGTH).replace(/[\r\n\u2028\u2029]/g, ' ');
+}
+
+/**
+ * The passing titles the change itself added, from the one read of the diff
+ * against the recorded base: at most 20, each cut at 200 characters. A diff
+ * that cannot be read or split is null — not judged with `diff-unreadable`.
+ */
+async function titlesAddedByChange(
+  location: ReviewLocation,
+  request: RunIndependentReviewRequest,
+  passing: readonly string[],
+): Promise<readonly string[] | null> {
+  let diff: unknown = null;
+  try {
+    diff = await location.readDiff(location.baseCommit, request.candidateHeadSha);
+  } catch {
+    diff = null;
+  }
+  const partition = partitionDiff(diff);
+  if (!partition.ok) {
+    return null;
+  }
+  const spans = quotedSpansInAddedLines(partition.testPatch);
+  const titles: string[] = [];
+  for (const title of passing) {
+    if (spans.has(title)) {
+      titles.push(oneReportLine(title));
+      if (titles.length === MAX_TESTS_ON_BASE_REPORT_TITLES) {
+        break;
+      }
+    }
+  }
+  return titles;
+}
+
+/**
+ * What the location's own answer adds to the prompt of a change review:
+ * undefined when it cannot answer, when nothing had to run, and for a brief
+ * check, whose call only starts the run early.
+ */
+async function testsOnBaseFor(
+  location: ReviewLocation,
+  request: RunIndependentReviewRequest,
+): Promise<ReviewReservedScope['testsOnBase']> {
+  if (location.testsPassingOnBase === undefined || !TESTS_ON_BASE_KINDS.includes(request.kind ?? '')) {
+    return undefined;
+  }
+  const raw = await boundedTestsOnBaseAnswer(async () => location.testsPassingOnBase?.(request.candidateHeadSha));
+  if (request.kind === 'brief-check') {
+    return undefined;
+  }
+  const answer = decodeTestsOnBaseAnswer(raw);
+  if (answer === null) {
+    return { notJudged: 'unreadable' };
+  }
+  if (answer.state === 'nothing-to-run') {
+    return undefined;
+  }
+  if (answer.state === 'not-judged') {
+    return { notJudged: answer.reason };
+  }
+  const titles = await titlesAddedByChange(location, request, answer.passing);
+  return titles === null ? { notJudged: 'diff-unreadable' } : { passing: titles };
+}
+
+/**
+ * The request the transports receive: the same one, or a copy whose reserved
+ * scope (an empty one when it has none) carries the location's own report. A
+ * report that arrives in the request itself is always removed.
+ */
+async function requestWithTestsOnBase(
+  location: ReviewLocation,
+  request: RunIndependentReviewRequest,
+): Promise<RunIndependentReviewRequest> {
+  const testsOnBase = await testsOnBaseFor(location, request);
+  if (testsOnBase === undefined && request.reservedScope?.testsOnBase === undefined) {
+    return request;
+  }
+  const scope: ReviewReservedScope = request.reservedScope ?? { reservedParts: [], ownedPaths: [] };
+  return { ...request, reservedScope: { ...scope, testsOnBase } };
+}
+
 export function createReviewTransportRouter(
   options: ReviewTransportRouterOptions,
 ): (request: RunIndependentReviewRequest) => Promise<IndependentReviewTransportResult> {
@@ -648,6 +873,7 @@ export function createReviewTransportRouter(
 
     const seat = selected.seat;
     const location = await options.locate(request.attemptId);
+    const reviewRequest = await requestWithTestsOnBase(location, request);
 
     if (Object.hasOwn(CLI_REVIEW_ARGV_TEMPLATES, seat.tool)) {
       if (seat.variant !== undefined) {
@@ -656,14 +882,14 @@ export function createReviewTransportRouter(
           'seat-variant-unsupported',
         );
       }
-      return runCli(options, seat, location, request);
+      return runCli(options, seat, location, reviewRequest);
     }
 
     switch (seat.tool) {
       case 'opencode':
-        return runOpencodeOrApiFirst(options, seat, location, request);
+        return runOpencodeOrApiFirst(options, seat, location, reviewRequest);
       case 'api':
-        return runApi(options, seat, location, request);
+        return runApi(options, seat, location, reviewRequest);
       default:
         throw new ReviewTransportError(
           `Reviewer seat '${seat.id}' uses tool '${seat.tool}', which has no review transport`,

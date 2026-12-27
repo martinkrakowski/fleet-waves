@@ -490,6 +490,17 @@ const SIGNATURE_PROJECTIONS: Readonly<Record<InvariantId, (evidence: readonly st
     const tokens = evidence.flatMap((line) => line.match(/^class=[a-z][a-z0-9-]{0,31}(?=\s|$)/) ?? []);
     return [...new Set(tokens)].sort((a, b) => Number(a > b) - Number(a < b));
   },
+  // `open=<n>` and `acting=<n>`: the two count buckets; the oldest age and the thresholds are jitter.
+  INV22: (evidence) => {
+    const tokens: string[] = [];
+    for (const line of evidence) {
+      const open = line.match(/^open=(\d+)$/);
+      if (open) tokens.push(`open${bucketDigitRun(open[1] ?? '0')}`);
+      const acting = line.match(/^acting=(\d+)$/);
+      if (acting) tokens.push(`acting${bucketDigitRun(acting[1] ?? '0')}`);
+    }
+    return tokens;
+  },
   // The finding lines `<code> <host>/<unit>`; the counts are jitter.
   INV23: (evidence) => evidence.filter((line) => /^[a-z-]+ [a-z0-9-]+\//.test(line)),
   // `stranded=<n>` and `<order id>=<code>`: the count bucket and the distinct codes; never an order id.

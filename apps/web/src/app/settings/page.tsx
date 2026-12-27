@@ -34,7 +34,7 @@ function setupModeEnabled(): boolean {
 export default function SettingsPage() {
   if (!setupModeEnabled()) {
     return createElement(
-      "main",
+      "div",
       { className: styles.page },
       createElement("h1", null, "Settings"),
       createElement(
