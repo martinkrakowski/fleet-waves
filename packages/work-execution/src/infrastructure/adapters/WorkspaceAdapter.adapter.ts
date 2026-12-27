@@ -1277,6 +1277,19 @@ export class WorkspaceAdapter implements WorkspacePort {
     const expectedRelativePaths = request.expectedArtifactPaths.map((expectedPath) =>
       path.posix.relative(trimmedRoot, resolveWorktreeTarget(worktreePath, expectedPath)),
     );
+
+    // Before any git call, including the host verb, the worktree's own
+    // configuration is read by key name only; a configuration that could make
+    // git run a helper is refused, and an unreadable one is unknown. No key
+    // name, value or worktree path is ever carried into the refusal message.
+    const configCheck = await checkCloneConfigTrusted(executor, worktreePath, GIT_TIMEOUT_MS);
+    if (configCheck.outcome === 'refused') {
+      throw new Error('Unable to inspect: the clone configuration holds settings that are not trusted');
+    }
+    if (configCheck.outcome !== 'trusted') {
+      throw new Error('Unable to inspect: the clone configuration could not be read');
+    }
+
     const verbs = hostVerbsOf(executor);
     if (verbs === undefined) {
       return this.inspectWorktreeSsh(request, executor);
@@ -1365,7 +1378,7 @@ export class WorkspaceAdapter implements WorkspacePort {
     args: readonly string[],
     executor: CommandExecutorPort,
   ): Promise<string> {
-    const result = await executor.run(['git', '-C', worktreePath, ...args], {
+    const result = await executor.run(pinnedLocalGitArgv(worktreePath, args), {
       timeoutMs: GIT_TIMEOUT_MS,
     });
     if (result.exitCode !== 0) {

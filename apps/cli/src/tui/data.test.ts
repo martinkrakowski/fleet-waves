@@ -1,9 +1,10 @@
 // TUI data-layer tests — P9.
 import { describe, expect, it } from 'vitest';
 
-import type { ListLaneRunsResult } from '@fleet/work-execution';
+import type { ListLaneRunsResult, OwnerTodoList } from '@fleet/work-execution';
 
-import { createTuiDataSource, type TuiListRuns } from './data.js';
+import { createTuiDataSource, type TuiListRuns, type TuiListTodo } from './data.js';
+import { todoText } from './todo.js';
 
 const NOW = '2026-11-03T10:04:00.000Z';
 const RUN_ID = 'run-01JB0000000000000000000000';
@@ -84,5 +85,61 @@ describe('createTuiDataSource', () => {
     expect(listed.rows).toHaveLength(3);
     expect(rejected).toEqual({ ok: false, rows: ['lane runs not read: invalid-request'] });
     expect(thrown).toEqual({ ok: false, rows: ['lane runs not read'] });
+  });
+});
+
+const TODO_LIST: OwnerTodoList = {
+  schemaVersion: 1,
+  readAtIso: NOW,
+  sources: [],
+  complete: true,
+  counts: { total: 0, gating: 0, yours: 0, clearsItself: 0 },
+  parksWithoutItem: 0,
+  entries: [],
+};
+
+const listRuns: TuiListRuns = async () => LISTED_RESULT;
+
+describe('listTodo', () => {
+  it('maps a read to-do list to the todoText lines', async () => {
+    const readTodo: TuiListTodo = async () => ({ outcome: 'read', todo: TODO_LIST });
+    const source = createTuiDataSource(listRuns, readTodo);
+    await expect(source.listTodo(NOW)).resolves.toEqual({
+      ok: true,
+      rows: todoText(TODO_LIST).split('\n'),
+    });
+  });
+
+  it('answers to-do not read for a refused or rejected read', async () => {
+    const refused = await createTuiDataSource(listRuns, async () => ({
+      outcome: 'refused',
+      reason: 'invalid-request',
+    })).listTodo(NOW);
+    expect(refused).toEqual({ ok: false, rows: ['to-do not read'] });
+
+    const rejected = await createTuiDataSource(listRuns, async () => {
+      throw new Error('store unreadable');
+    }).listTodo(NOW);
+    expect(rejected).toEqual({ ok: false, rows: ['to-do not read'] });
+
+    const throwing = createTuiDataSource(listRuns, (() => {
+      throw new Error('store unreadable');
+    }) as unknown as TuiListTodo);
+    await expect(throwing.listTodo(NOW)).resolves.toEqual({ ok: false, rows: ['to-do not read'] });
+  });
+
+  it('says the source is not wired', async () => {
+    const source = createTuiDataSource(listRuns);
+    await expect(source.listTodo(NOW)).resolves.toEqual({
+      ok: false,
+      rows: ['to-do not read: source not wired'],
+    });
+  });
+
+  it('still lists runs when only the one-argument form is used', async () => {
+    const source = createTuiDataSource(listRuns);
+    const runs = await source.listRuns(NOW);
+    expect(runs.ok).toBe(true);
+    expect(runs.rows).toHaveLength(3);
   });
 });

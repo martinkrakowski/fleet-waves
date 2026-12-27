@@ -71,6 +71,28 @@ function eitherOf(narrow: RegExp, wide: string): RegExp {
 }
 
 /**
+ * An `sk-` key at a boundary: anywhere but right after a letter, or after a letter that belongs to
+ * an escape in JSON text (`\n`, `\r`, `\t`) or ends a terminal colour sequence (`[32m`).
+ */
+const SK_KEY = /(?:(?<![A-Za-z])|(?<=\\[nrt])|(?<=[0-9;[]m))sk-[A-Za-z0-9_-]{20,}/;
+
+/** One word of an ordinary name and its hyphen, where no `sk-` key of its own starts. */
+const PLAIN_WORD = '(?!sk-[A-Za-z0-9_-]{20})[a-z]{0,19}-';
+
+/**
+ * An `sk-` key right after a letter. Names such as `task-board-adapters` hold the same letters, so
+ * text that is only words of at most 19 lower-case letters with hyphens between them is left out,
+ * read to its end or for 17 words. Anything else (a digit, a capital, `_`, 20 letters in a row, or
+ * another `sk-` key) makes it a key, hidden from this first `sk-` on. The bounds and the negative
+ * form keep time linear and short.
+ */
+const SK_KEY_AFTER_LETTER = [
+  '(?<=[A-Za-z])sk-',
+  `(?!(?:${PLAIN_WORD}){17}|(?:${PLAIN_WORD}){0,16}[a-z]{0,19}(?![A-Za-z0-9_-]))`,
+  '[A-Za-z0-9_-]{20,}',
+].join('');
+
+/**
  * The one canonical secret-pattern registry. All 17 named rules live here, in
  * the shell table's order, each POSIX ERE translated to an equivalent JS
  * RegExp, except in two rules, so that no rule costs quadratic time on a long
@@ -79,8 +101,12 @@ function eitherOf(narrow: RegExp, wide: string): RegExp {
  * or `_` in one.
  * A start after a letter or digit is left out, as names of code
  * such as `keyJournal.entry.reader` hold those letters. Both rules use only what
- * `grep -P` reads too, as the lane archive joins these sources. The parity test
- * rewrites those two differences.
+ * `grep -P` reads too, as the lane archive joins these sources. Two more rules
+ * differ so that ordinary text is not read as a key: `openai-style-key` needs
+ * more than short lower-case words when it starts right after a letter, and in
+ * `basic-auth-url` a port at the end of a line is not a password, unless a
+ * colon follows before the `@`. The parity
+ * test rewrites these four differences.
  * The exported name is historical — this list began as the lane-diff
  * check's rule set and the barrel keeps the old name. The shell twin's table
  * is the `PAT` heredoc in `scripts/lane-diff-check.sh` (its non-secret rows are declared in the parity test); the parity test that pins this
@@ -95,7 +121,7 @@ export const LANE_DIFF_SECRET_PATTERNS: readonly NamedSecretPattern[] = [
   { name: 'private-key-block', regex: eitherOf(KEY_HEADER, LONG_KEY_HEADER.source) },
   { name: 'google-oauth-access-token', regex: /ya29\.[A-Za-z0-9_-]{20,}/ },
   { name: 'google-api-key', regex: /AIza[0-9A-Za-z_-]{30,}/ },
-  { name: 'openai-style-key', regex: /sk-[A-Za-z0-9_-]{20,}/ },
+  { name: 'openai-style-key', regex: eitherOf(SK_KEY, SK_KEY_AFTER_LETTER) },
   { name: 'openrouter-key', regex: /sk-or-v1-[0-9a-f]{20,}/ },
   { name: 'slack-token', regex: /xox[abpr]-[A-Za-z0-9-]{10,}/ },
   { name: 'jwt', regex: eitherOf(JWT_AT_RUN_START, JWT_AFTER_SEPARATOR) },
@@ -105,7 +131,7 @@ export const LANE_DIFF_SECRET_PATTERNS: readonly NamedSecretPattern[] = [
   { name: 'home-credential-path', regex: /\/home\/[a-z]+\/\.(ssh|config\/gh|gemini|aws|docker\/config\.json)/ },
   { name: 'password-assignment', regex: /[Pp]assword[ \t\v\f\r]*[:=][ \t\v\f\r]*["'][^"']{6,}["']/ },
   { name: 'token-assignment', regex: /[Tt]oken[ \t\v\f\r]*[:=][ \t\v\f\r]*["'][A-Za-z0-9_./+=-]{16,}["']/ },
-  { name: 'basic-auth-url', regex: /https?:\/\/[^/:@ \t\v\f\r]+:[^/@ \t\v\f\r]{6,}@/ },
+  { name: 'basic-auth-url', regex: /https?:\/\/[^/:@ \t\v\f\r]+:(?!\d{1,5}\n[^/:@ \t\v\f\r]*@)[^/@ \t\v\f\r]{6,}@/ },
 ];
 
 /**

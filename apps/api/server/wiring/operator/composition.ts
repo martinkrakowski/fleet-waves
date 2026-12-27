@@ -113,6 +113,8 @@ export interface OperatorComposition {
   orchestratorRequestRepository: OrchestratorRequestRepositoryAdapter;
   // GET /v1/requests*: the request reads
   orchestratorRequests: OrchestratorRequestsPort;
+  // the request writes: a create or a cancel over the writable store
+  orchestratorRequestWrites: OrchestratorRequestsPort;
   reconcileOrchestratorRequest: ReconcileOrchestratorRequestUseCase;
 }
 
@@ -181,6 +183,7 @@ function unconfiguredOperatorComposition(): OperatorComposition {
     }),
     orchestratorRequestRepository: new OrchestratorRequestRepositoryAdapter(),
     orchestratorRequests: unconfiguredOrchestratorRequests(),
+    orchestratorRequestWrites: unconfiguredOrchestratorRequests(),
     reconcileOrchestratorRequest: new ReconcileOrchestratorRequestUseCase(),
   };
 }
@@ -274,6 +277,14 @@ export function createConfiguredOperatorComposition(
   // file, so a damaged store stays unreadable instead of reading as empty.
   const orchestratorRequests = new OrchestratorRequestsUseCase({
     requestRepo: new OrchestratorRequestRepositoryAdapter({ stateDir, readOnly: true }),
+    clock: reconcileClock,
+  });
+
+  // The request writes open the writable store the composition already owns:
+  // a create or a cancel saves there, so the file the reads open is the same
+  // file the writes move.
+  const orchestratorRequestWrites = new OrchestratorRequestsUseCase({
+    requestRepo: orchestratorRequestRepository,
     clock: reconcileClock,
   });
 
@@ -426,6 +437,7 @@ export function createConfiguredOperatorComposition(
     }),
     orchestratorRequestRepository,
     orchestratorRequests,
+    orchestratorRequestWrites,
     reconcileOrchestratorRequest,
   };
 }
