@@ -61,7 +61,6 @@ import type {
   PrepareBriefPackageResult,
 } from '../../ports/in/PrepareBriefPackagePort.in-port.js';
 import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
-import { withEditOnlyInstruction } from '../../../domain/edit-only-instruction.js';
 import { ORIGINAL_BRIEF_MARKER, originalBriefOf, renderHandoverBrief, SUITES_LEFT_TO_GATE_NOTE } from '../../../domain/lane-run-handover.js';
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
 import type {
@@ -86,6 +85,7 @@ import type {
   RecordGateReceiptsResult,
 } from '../../ports/out/GateReceiptPort.out-port.js';
 import type { ReadGateFailingFileResult } from '../../ports/out/GateFailingFilePort.out-port.js';
+import { freezingFixPort } from './frozen-fix-request.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -621,23 +621,21 @@ async function makeHarness(
     ...(options.wirePrepareFix === false
       ? {}
       : {
-          prepareFixAttempt: {
-            prepareFixAttempt: async (request) => {
-              // The intent (with the minted fix attempt id) must already be
-              // journalled before any port call: the journal held
-              // `journalLengthBeforeAdvance` entries and the act appended
-              // exactly one (the intent) before reaching this fake.
-              fixRequests.push(request);
-              journalLengthWhenPrepared = (await runJournal.listForRun(RUN_ID)).length;
-              expect(journalLengthWhenPrepared).toBe(journalLengthBeforeAdvance + 1);
-              const prepared = await prepareAnswer(request);
-              if (prepared.outcome === 'prepared') {
-                // The port saves the attempt itself; the conductor appends its id to the run record.
-                await attemptRepo.saveAttempt(prepared.attempt);
-              }
-              return prepared;
-            },
-          },
+          prepareFixAttempt: freezingFixPort(async (request) => {
+            // The intent (with the minted fix attempt id) must already be
+            // journalled before any port call: the journal held
+            // `journalLengthBeforeAdvance` entries and the act appended
+            // exactly one (the intent) before reaching this fake.
+            fixRequests.push(request);
+            journalLengthWhenPrepared = (await runJournal.listForRun(RUN_ID)).length;
+            expect(journalLengthWhenPrepared).toBe(journalLengthBeforeAdvance + 1);
+            const prepared = await prepareAnswer(request);
+            if (prepared.outcome === 'prepared') {
+              // The port saves the attempt itself; the conductor appends its id to the run record.
+              await attemptRepo.saveAttempt(prepared.attempt);
+            }
+            return prepared;
+          }),
         }),
     // KF-6: the recording `prepareBrief` fake; a fix round places its brief
     // package before preparing the fix attempt.
@@ -2284,22 +2282,6 @@ describe('AdvanceLaneRunUseCase fix-round prepare (K5-5)', () => {
     expect(a3Prose.indexOf(ORIGINAL_BRIEF_MARKER)).toBeGreaterThan(-1);
     expect(originalBriefOf(a3Prose)).toBe(DEFAULT_PROSE);
     expect(a3Prose).toContain('[blocker] src/ex.ts:4 — blocks the acceptance check');
-  });
-
-  it('o2b) the edit-only instruction of the prior brief is left out of the next brief, which the prepare then freezes for its own runner', async () => {
-    const requestFrom = async (disk: string) => {
-      const briefDigest = simpleDeterministicHexDigest(disk + '\n' + FULL_MANIFEST_JSON);
-      const harness = await makeHarness(runRecord(), [{ ...collectedAttempt(), briefDigest }]);
-      harness.setProse(disk);
-      await seedReviewFailure(harness, [blockerFinding()]);
-      expect(await advance(harness)).toMatchObject({ step: 'prepare', result: 'completed' });
-      return harness.briefRequests[0]!.proseMarkdown!;
-    };
-    const plain = await requestFrom(DEFAULT_PROSE);
-    const afterEditOnly = await requestFrom(withEditOnlyInstruction(DEFAULT_PROSE));
-    expect(afterEditOnly).toBe(plain);
-    // Round 2 reads round 1's frozen handover, which opens with the instruction again.
-    expect(originalBriefOf(withEditOnlyInstruction(afterEditOnly))).toBe(DEFAULT_PROSE);
   });
 
   it('o3) a disk prose matching neither the prior\'s nor a cancelled attempt\'s digest still refuses (KF-28)', async () => {

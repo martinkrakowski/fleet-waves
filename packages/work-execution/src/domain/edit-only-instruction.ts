@@ -1,6 +1,6 @@
 // The fixed instruction a frozen brief opens with when its attempt runs where every shell command is refused.
 
-/** Whether the runner of a host lets a seat run shell commands. */
+/** Whether the runner a seat is dispatched on lets it run shell commands. */
 export type RunnerCommandMode = 'edit-only' | 'commands-allowed';
 
 export const EDIT_ONLY_INSTRUCTION =
@@ -13,12 +13,17 @@ const EDIT_ONLY_BLOCK =
   'This comes before every other instruction in this brief. Where a step below asks for a command ' +
   '(yarn, git, grep, a test run, a commit), do not run it: the gate does that step after your edits.\n\n';
 
-/** The brief without the block it opens with; any other text is returned unchanged. */
-export function withoutEditOnlyInstruction(proseMarkdown: string): string {
-  return proseMarkdown.startsWith(EDIT_ONLY_BLOCK) ? proseMarkdown.slice(EDIT_ONLY_BLOCK.length) : proseMarkdown;
+/** The manifest field that records the block. Only a brief the platform opened with it carries the field. */
+export const EDIT_ONLY_MANIFEST_FIELD = { openingInstruction: 'edit-only' } as const;
+
+/** The brief opening with the block. The brief's own text is never changed, also where it quotes the instruction. */
+export function withEditOnlyInstruction(proseMarkdown: string): string {
+  return EDIT_ONLY_BLOCK + proseMarkdown;
 }
 
-/** The brief opening with the block. A copy of the instruction in the brief's own text is taken out, so it is there once. */
-export function withEditOnlyInstruction(proseMarkdown: string): string {
-  return EDIT_ONLY_BLOCK + withoutEditOnlyInstruction(proseMarkdown).replaceAll(EDIT_ONLY_INSTRUCTION, '');
+/** The authored brief of a frozen one: the block comes off only when the frozen manifest records it. */
+export function withoutEditOnlyInstruction(proseMarkdown: string, manifest: Readonly<Record<string, unknown>>): string {
+  return manifest['openingInstruction'] === EDIT_ONLY_MANIFEST_FIELD.openingInstruction && proseMarkdown.startsWith(EDIT_ONLY_BLOCK)
+    ? proseMarkdown.slice(EDIT_ONLY_BLOCK.length)
+    : proseMarkdown;
 }

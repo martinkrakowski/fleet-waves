@@ -284,18 +284,15 @@ describe('AG-5: agy runner wiring in the CLI root', () => {
     ).not.toThrow();
   });
 
-  it('the command mode of a recorded host is its declared agyMode, and an unnamed agy host reads edit-only', () => {
-    const runner = (kind: 'agy' | 'opencode', hostName: string) => ({ ...storedAttempt().runner!, kind, hostName });
-    const editOnly = makeInstallationWithAgy('edit-only').hosts as Parameters<typeof runnerCommandModeOf>[1];
-    const full = makeInstallationWithAgy('full').hosts as Parameters<typeof runnerCommandModeOf>[1];
-    expect(runnerCommandModeOf(runner('agy', 'agy-example'), editOnly)).toBe('edit-only');
-    expect(runnerCommandModeOf(runner('agy', 'agy-example'), full)).toBe('commands-allowed');
-    expect(runnerCommandModeOf(runner('opencode', 'local'), editOnly)).toBe('commands-allowed');
-    expect(runnerCommandModeOf(runner('agy', 'missing'), full)).toBe('edit-only');
-    expect(runnerCommandModeOf(runner('agy', 'agy-example'), undefined)).toBe('edit-only');
+  it('the command mode follows the seat tool and the declared agyMode of the agy host', () => {
+    const agyHost = (mode: 'edit-only' | 'full') => ({ name: 'agy-example', mode });
+    expect(runnerCommandModeOf('agy', agyHost('edit-only'))).toBe('edit-only');
+    expect(runnerCommandModeOf('agy', agyHost('full'))).toBe('commands-allowed');
+    expect(runnerCommandModeOf('agy', undefined)).toBe('edit-only');
+    expect(runnerCommandModeOf('opencode', agyHost('edit-only'))).toBe('commands-allowed');
   });
 
-  it.each(['edit-only', 'full'] as const)('the wired prepare freezes the instruction for an edit-only host only (%s)', async (mode) => {
+  it.each(['edit-only', 'full'] as const)('the wired prepare freezes the instruction for an agy seat on an edit-only host only (%s)', async (mode) => {
     const root = mkdtempSync(join(tmpdir(), 'fleet-edit-only-'));
     try {
       execFileSync('git', ['init', '-q', root]);

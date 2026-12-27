@@ -49,6 +49,7 @@ const HOLDER = 'driver';
 const COMMIT_A = 'a'.repeat(40);
 const HEAD12_A = 'a'.repeat(12);
 import { simpleDeterministicHexDigest } from '../PrepareBriefPackageUseCase.use-case.js';
+import { freezingFixPort } from './frozen-fix-request.js';
 
 /** The frozen prose the harness reads for an attempt's `.lane/brief.md`; its digest seals the prior (KF-21b). */
 const DEFAULT_PROSE = '# Task\n\nFix the acceptance problem.\n';
@@ -419,16 +420,14 @@ async function makeHarness(record: LaneRunRecord, attempts: readonly AttemptReco
     workOrderRepo: {
       findWorkOrderById: async () => WORK_ORDER,
     },
-    prepareFixAttempt: {
-      prepareFixAttempt: async (request) => {
-        fixRequests.push(request);
-        const prepared = await fixAnswer(request);
-        if (prepared.outcome === 'prepared') {
-          await attemptRepo.saveAttempt(prepared.attempt);
-        }
-        return prepared;
-      },
-    },
+    prepareFixAttempt: freezingFixPort(async (request) => {
+      fixRequests.push(request);
+      const prepared = await fixAnswer(request);
+      if (prepared.outcome === 'prepared') {
+        await attemptRepo.saveAttempt(prepared.attempt);
+      }
+      return prepared;
+    }),
     prepareBrief: {
       prepareBriefPackage: async (request) => {
         briefRequests.push(request);

@@ -12,7 +12,7 @@
  */
 
 import type { AttemptRecord } from '../../domain/execution-records.js';
-import { runnerHasHostName } from '../../domain/execution-records.js';
+import { parseSeatTool, runnerHasHostName } from '../../domain/execution-records.js';
 import { historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
 import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
 import { SeatPlan } from '../../domain/value-objects/SeatPlan.vo.js';
@@ -23,6 +23,7 @@ import {
 } from '../../domain/value-objects/AttemptState.vo.js';
 import type { CommitSeatSelectionPort, CommitSeatSelectionResult } from '../ports/in/CommitSeatSelectionPort.in-port.js';
 import type {
+  FreezeFixBrief,
   PrepareFixAttemptPort,
   PrepareFixAttemptRequest,
   PrepareFixAttemptResult,
@@ -278,7 +279,10 @@ async function readProjectId(
 export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
   constructor(private readonly deps?: PrepareFixAttemptDependencies) {}
 
-  async prepareFixAttempt(request: PrepareFixAttemptRequest): Promise<PrepareFixAttemptResult> {
+  async prepareFixAttempt(
+    request: PrepareFixAttemptRequest,
+    freezeBrief?: FreezeFixBrief,
+  ): Promise<PrepareFixAttemptResult> {
     if (!this.deps) {
       throw new Error('Not implemented: PrepareFixAttemptUseCase');
     }
@@ -309,6 +313,9 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
     const hasBriefPackagePath = request.briefPackagePath !== undefined;
     if (hasBriefDigest !== hasBriefPackagePath) {
       return { outcome: 'refused', reason: 'briefDigest and briefPackagePath must be given together' };
+    }
+    if (hasBriefDigest && freezeBrief !== undefined) {
+      return { outcome: 'refused', reason: 'a brief that is frozen here must not be named in the request' };
     }
     if (hasBriefDigest && (!isNonEmpty(request.briefDigest) || !isNonEmpty(request.briefPackagePath))) {
       return { outcome: 'refused', reason: 'briefDigest and briefPackagePath must be non-empty strings' };
@@ -471,12 +478,20 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
     }
     let prepared = record;
     if (fixTicket !== null) {
-      // Last before the save, so no ordinary refusal consumes a ticket.
+      // After every ordinary refusal, so none consumes a ticket. Only the brief below needs the seat first.
       const seat = await this.takeFixTicket(fixTicket, request);
       if (!seat.ok) {
         return { outcome: 'refused', reason: 'No fix seat available: ' + seat.reason };
       }
       prepared = { ...record, seatSelection: seat.seatSelection };
+    }
+    if (freezeBrief !== undefined) {
+      const selection = prepared.seatSelection ?? null;
+      const frozen = await freezeBrief(selection === null ? null : (parseSeatTool(selection.tool) ?? 'opencode'));
+      if (frozen.outcome !== 'frozen') {
+        return { outcome: 'refused', reason: frozen.reason };
+      }
+      prepared = { ...prepared, briefDigest: frozen.briefDigest, briefPackagePath: frozen.briefPackagePath };
     }
     await this.deps.attemptRepo.saveAttempt(prepared);
     return { outcome: 'prepared', attempt: prepared };

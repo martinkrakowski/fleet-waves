@@ -401,17 +401,15 @@ function buildAgyWrap(
 }
 
 /**
- * Whether a seat on the recorded host may run shell commands: the host's declared agyMode, never a seat or model
- * name. An agy host the installation does not name reads edit-only, the mode its runner falls back to. Not the same
- * question as `editOnlyModeOf` (who commits): a `full` host with a `worktreeHost` runs commands.
+ * Whether a seat of this tool may run shell commands: the declared agyMode of the one agy host agy seats are dispatched
+ * on. No such host reads edit-only. Not the same question as `editOnlyModeOf` (who commits): a `full` host with a
+ * `worktreeHost` runs commands.
  */
 export function runnerCommandModeOf(
-  recordedHost: AttemptRunnerRecord,
-  hosts: FleetInstallationModel['hosts'] | undefined,
+  seatTool: 'opencode' | 'agy',
+  agyHost: ComposeExecutionHostsInput['agyHost'],
 ): 'edit-only' | 'commands-allowed' {
-  if (recordedHost.kind !== 'agy') return 'commands-allowed';
-  const runner = hosts?.[recordedHost.hostName?.trim() ?? '']?.runner;
-  return runner?.kind === 'agy' && runner.agyMode === 'full' ? 'commands-allowed' : 'edit-only';
+  return seatTool === 'agy' && agyHost?.mode !== 'full' ? 'edit-only' : 'commands-allowed';
 }
 
 /**
