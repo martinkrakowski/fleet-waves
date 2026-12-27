@@ -169,6 +169,20 @@ describe('boundDoctorDetail', () => {
       'b'.repeat(12),
     ].join('');
     expect(boundDoctorDetail(`key ${splitToken} done`)).toBe('key [redacted] done');
+    const invisibleSeparators = [
+      '\u00ad',
+      '\u061c',
+      '\u2028',
+      '\u2029',
+      '\u2060',
+      '\u2061',
+      '\u2064',
+      '\ufeff',
+    ];
+    for (const separator of invisibleSeparators) {
+      const token = ['gh', 'p_', 'c'.repeat(12), separator, 'c'.repeat(12)].join('');
+      expect(boundDoctorDetail(`key ${token} done`)).toBe('key [redacted] done');
+    }
   });
 
   it('keeps a long model id', () => {
@@ -184,8 +198,10 @@ describe('boundDoctorDetail', () => {
   it('still redacts a long identifier that is not model-like', () => {
     const uuid = ['550e8400', '-e29b', '-41d4', '-a716', '-446655440000'].join('');
     const hex = 'a'.repeat(64);
+    const mixedToken = ['x7k2m9p4', '-q8w3r5t1', '-z6v0b2n4'].join('');
     expect(boundDoctorDetail(`id ${uuid} end`)).toBe('id [redacted] end');
     expect(boundDoctorDetail(`hex ${hex} end`)).toBe('hex [redacted] end');
+    expect(boundDoctorDetail(`token ${mixedToken} end`)).toBe('token [redacted] end');
   });
 });
 

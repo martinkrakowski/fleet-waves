@@ -120,7 +120,10 @@ function charRange(from: number, to: number): string {
 /** Remaining control and invisible formatting characters. */
 const CONTROL_CHARACTERS = new RegExp(
   `[${charRange(0x00, 0x1f)}${charRange(0x7f, 0x9f)}` +
-    `${charRange(0x200b, 0x200f)}${charRange(0x202a, 0x202e)}${charRange(0x2066, 0x2069)}]`,
+    `${charRange(0x00ad, 0x00ad)}${charRange(0x061c, 0x061c)}` +
+    `${charRange(0x200b, 0x200f)}${charRange(0x2028, 0x202e)}` +
+    `${charRange(0x2060, 0x2064)}${charRange(0x2066, 0x2069)}` +
+    `${charRange(0xfeff, 0xfeff)}]`,
   'g',
 );
 
@@ -157,10 +160,16 @@ const VENDOR_SECRET_SHAPES: readonly (readonly [RegExp, string])[] = [
 const GENERIC_SECRET_SHAPE = /(?<!sha256 )(?<!expected )\b[A-Za-z0-9_-]{24,}\b/g;
 
 /**
+ * One part of a model-id-like word: lowercase letters and digits with at
+ * most one change between them, so random mixed tokens are not exempt.
+ */
+const MODEL_ID_PART = /^(?:[a-z]+|[0-9]+|[a-z]+[0-9]+|[0-9]+[a-z]+)$/;
+
+/**
  * True for a model-id-like word: at least three dash-separated parts, each
- * 1 to 12 lowercase alphanumeric characters, with a letter from g to z in at
- * least one part. Lowercase UUIDs and hex runs have no such letter and stay
- * redacted.
+ * 1 to 12 lowercase alphanumeric characters with at most one letter/digit
+ * change, with a letter from g to z in at least one part. Lowercase UUIDs,
+ * hex runs and mixed random tokens stay redacted.
  */
 function isModelIdLike(word: string): boolean {
   const parts = word.split('-');
@@ -169,7 +178,7 @@ function isModelIdLike(word: string): boolean {
   }
   let hasLateLetter = false;
   for (const part of parts) {
-    if (!/^[a-z0-9]{1,12}$/.test(part)) {
+    if (part.length > 12 || !MODEL_ID_PART.test(part)) {
       return false;
     }
     if (/[g-z]/.test(part)) {
