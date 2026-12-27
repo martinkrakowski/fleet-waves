@@ -1378,6 +1378,17 @@ export function laneRunCiFixRoundsUsed(
   return keys.size;
 }
 
+/** When the run entered `watching-ci`, if that is the state its latest conduct entry names; else null. */
+export function laneRunCiWatchedSinceIso(entries: readonly LaneRunJournalEntryRecord[], runId: string): string | null {
+  let since: string | null = null;
+  for (const entry of entries) {
+    if (entry.kind === 'conduct' && entry.runId === runId) {
+      since = entry.state === 'watching-ci' ? entry.recordedAtIso : null;
+    }
+  }
+  return since;
+}
+
 /** The dispatch intent time of an attempt (its recordedAtIso), or null. */
 export function laneRunDispatchedAtIso(entries: readonly LaneRunJournalEntryRecord[], runId: string, attemptId: string): string | null {
   for (const { entry, parsed } of stepIntentsOf(entries, runId)) {

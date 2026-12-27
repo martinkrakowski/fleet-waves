@@ -717,7 +717,7 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
         return parkFailingOutsideOwned(this.ctx, record, outside.spent, decision.parkedFrom, request);
       }
     }
-    return performPark(this.ctx, record, decision.reason, decision.qualifier, decision.parkedFrom, request);
+    return performPark(this.ctx, record, decision.reason, decision.qualifier, decision.parkedFrom, request, decision.detail);
   }
 
 }
