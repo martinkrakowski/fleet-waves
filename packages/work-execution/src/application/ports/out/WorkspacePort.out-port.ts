@@ -4,8 +4,8 @@
  * records without resetting user work. Worktree inspection belongs here, not
  * on the runner port; the first adapter uses reviewed Git subprocesses. The
  * edit-only commit (stage the change set, commit it on the checked-out
- * branch, move the branch by compare-and-swap) is the one write this port
- * makes.
+ * branch, move the branch by compare-and-swap) and the rebuild of an amended
+ * commit on the published head are the commits this port makes.
  */
 
 import type { AttemptRunnerRecord } from '../../../domain/execution-records.js';
@@ -605,6 +605,31 @@ export type IsStrictDescendantResult =
   | { readonly outcome: 'refused'; readonly reason: 'invalid-request' }
   | { readonly outcome: 'unknown'; readonly reason: string };
 
+/** The request to compare one round's head with the head its run has published. */
+export interface KeepPublishedHeadRequest {
+  readonly worktreePath: string;
+  /** The full id of the run's published head (lowercase hex). */
+  readonly publishedHead: string;
+  /** The attempt id, written as the `Fleet-Attempt` trailer of a rebuilt commit. */
+  readonly attemptId: string;
+  /** Null: only compare. A branch name: rebuild an amended commit on it; the worktree must have it checked out. */
+  readonly rebuildOnBranch: string | null;
+  /** The attempt's recorded runner block: the commands run on that host's executor. */
+  readonly recordedHost?: AttemptRunnerRecord | null;
+}
+
+export type KeepPublishedHeadResult =
+  /** The checked-out head is the published head or a descendant of it. */
+  | { readonly outcome: 'contained' }
+  /** The head replaced the published commit: both have the same single parent and different content. */
+  | { readonly outcome: 'amended' }
+  /** The branch now holds a new commit with the amended content and the published head as its only parent. */
+  | { readonly outcome: 'rebuilt'; readonly headCommit: string }
+  /** The head does not contain the published one and is not (or no longer safely) an amended commit; nothing moved. */
+  | { readonly outcome: 'replaced' }
+  /** A malformed request, or a git command without a usable answer. */
+  | { readonly outcome: 'error'; readonly reason: string };
+
 /**
  * GCU3: the request to list the entries directly under one worktree root, so
  * the orphan sweep can report directories and files git does not know. A
@@ -714,6 +739,13 @@ export interface WorkspacePort {
    * parent, moving the branch by compare-and-swap. Never pushes.
    */
   commitLaneOutput?(request: CommitLaneOutputRequest): Promise<CommitLaneOutputResult>;
+
+  /**
+   * Compare the worktree's head with the head its run has published. With `rebuildOnBranch`, an amended commit
+   * is written again with the same tree on top of the published head, and the local branch moves to it by
+   * compare-and-swap; index and files stay as they are. Never pushes, never fetches.
+   */
+  keepPublishedHead?(request: KeepPublishedHeadRequest): Promise<KeepPublishedHeadResult>;
 
   /**
    * K7-5a (K7-D7): create the run's worktree at the reserved path on a new

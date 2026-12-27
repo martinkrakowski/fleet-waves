@@ -940,6 +940,7 @@ describe('renderHandoverBrief', () => {
         '',
         'A failing test in a file you do not own is not yours: report it in your final message and do not edit it, not even its timeout.',
         'Never edit vitest.config.ts, package.json or another package.',
+        'When you commit, add a new commit on top of the branch; never amend, rebase, squash or reset a commit that is already there.',
         '',
         "Run the brief's proof commands. Not done until the commit exists.",
       ].join('\n'),
@@ -1737,11 +1738,12 @@ describe('renderHandoverBrief edit boundaries and path lists', () => {
     ];
   };
 
-  it('states both edit boundary rules before the original brief', () => {
+  it('states the edit boundary and commit rules before the original brief', () => {
     const text = rendered({ originalBrief: '# Task' });
     const rules = [
       'A failing test in a file you do not own is not yours: report it in your final message and do not edit it, not even its timeout.',
       'Never edit vitest.config.ts, package.json or another package.',
+      'When you commit, add a new commit on top of the branch; never amend, rebase, squash or reset a commit that is already there.',
     ];
     for (const rule of rules) {
       expect(text.split('\n')).toContain(rule);
