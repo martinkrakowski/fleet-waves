@@ -58,6 +58,7 @@ import { ProjectProfileRepositoryAdapter } from '@fleet/operator-coordination';
 import { hostsCommand, type HostsCliOptions } from './hosts.js';
 import { seatsCommand, seatsSelectionNeedsRuntime, type SeatsCliOptions } from './seats.js';
 import { policyCommand, type PolicyCliOptions } from './policy.js';
+import { setupCommand, type SetupCliOptions } from './setup.js';
 import { initCommand, type InitCliOptions } from './init.js';
 import { projectsCommand, type ProjectsCliOptions } from './projects.js';
 import { planCommand, planHelpOnly, type PlanCliOptions } from './plan.js';
@@ -1261,6 +1262,7 @@ Commands:
   work-order register|inspect|close|stale|rerun|held|drop-held
   work-order size --tier 1|2 [--model <id>] [--owned-paths <a,b>] [--changed-lines <n>] [--brief <file>] [--read-tokens <n>]
   doctor [--probe-seats] [--host <name>] [--json]
+  setup --ui [--web-port <n>]
   hosts list|add|edit|remove|rename|daemon|show
   seats list|check|free-tier [status|on|off] [--yes] | observe --seat <seatId> --outcome <outcome> (--attempt <id> | --review-request <id>) [--dry-run]
   seats show [--json] | next --projectId <id> --role <first-pass|fix|review> [--kind <kind>] [--workOrderId <id>] [--attemptId <id>] [--round <n>] [--json]
@@ -1445,6 +1447,7 @@ export async function runCli(
   optimizerOptions?: OptimizerCliOptions,
   lifecycleOptions?: LifecycleCliOptions,
   todoOptions?: TodoCliOptions,
+  setupOptions?: SetupCliOptions,
 ): Promise<number> {
   try {
     const { stateDir, restArgv } = extractStateDirOption(
@@ -1463,6 +1466,14 @@ export async function runCli(
     if (isHelpToken(group)) {
       io.stdout(`${HELP_TEXT}\n`);
       return 0;
+    }
+    // `setup` checks the production builds and runs the local setup children
+    // itself; it never reads or composes the installation.
+    if (group === 'setup') {
+      return await setupCommand(restArgv.slice(1), io, {
+        ...setupOptions,
+        stateDir: setupOptions?.stateDir ?? stateDir,
+      });
     }
     if (group === 'doctor') {
       return await doctorCommand(restArgv.slice(1), io, { ...doctorOptions, stateDir: doctorOptions?.stateDir ?? stateDir });

@@ -600,20 +600,25 @@ export function composeConductor(input: ComposeConductorInput) {
       runRepo: laneRunRepository,
       runJournal: laneRunJournal,
       stallAfterMinutes,
+      executionJournal,
+      isProxy: types.isProxy,
     }),
     // C2: the approved work-order expiry raises its keyed attention item through the same store.
     recordAttentionItem: (body: unknown, actor: string) => coordination.recordAttentionItem.recordAttentionItem(body, actor),
     // PT1a (SN2): the pass raises, refreshes and clears one `stall:<runId>` item per stalled run.
-    stallAttention: new StallAttentionAdapter({
-      recordAttentionItem: (body, actor) => coordination.recordAttentionItem.recordAttentionItem(body, actor),
-      clearAttentionItem: (request, via, actor) =>
-        coordination.clearAttentionItem.clearAttentionItem(
-          request as Parameters<typeof coordination.clearAttentionItem.clearAttentionItem>[0],
-          via as 'cli' | 'web' | 'machine',
-          actor,
-        ),
-      listAttentionItems: (request) => coordination.listAttentionItems.listAttentionItems(request),
-    }),
+    stallAttention: new StallAttentionAdapter(
+      {
+        recordAttentionItem: (body, actor) => coordination.recordAttentionItem.recordAttentionItem(body, actor),
+        clearAttentionItem: (request, via, actor) =>
+          coordination.clearAttentionItem.clearAttentionItem(
+            request as Parameters<typeof coordination.clearAttentionItem.clearAttentionItem>[0],
+            via as 'cli' | 'web' | 'machine',
+            actor,
+          ),
+        listAttentionItems: (request) => coordination.listAttentionItems.listAttentionItems(request),
+      },
+      executionJournal,
+    ),
     // PT1a: the failing gate file a verification receipt recorded, read to class a gate park.
     gateFailingFile: new GateFailingFileAdapter({
       inspector: {
