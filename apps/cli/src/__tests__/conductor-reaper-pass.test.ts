@@ -666,7 +666,9 @@ describe('time limits of the repairs', () => {
 });
 
 describe('the repairs in the driver step', () => {
-  function installationWith(reaper: Record<string, unknown>): FleetInstallation {
+  type ReaperSetting = Pick<ResolvedConductorReaperPolicy, 'enabled'> & { readonly repairs: RepairFlags };
+
+  function installationWith(reaper: ReaperSetting): FleetInstallation {
     return {
       schemaVersion: 2,
       hosts: {
@@ -689,11 +691,11 @@ describe('the repairs in the driver step', () => {
       },
       forge: { mode: 'none' },
       policy: { conductor: { enabled: true, reaper } },
-    } as FleetInstallation;
+    };
   }
 
   async function drive(
-    reaper: Record<string, unknown>,
+    reaper: ReaperSetting,
     mode: '--live' | '--dry-run',
     reap: (runtime: FleetCliRuntime, request: ReapZombiesRequest) => Promise<ReapZombiesResult> = async () => completedResult(),
   ): Promise<{ readonly dir: string; readonly requests: ReapZombiesRequest[]; readonly stderr: string[]; readonly busyReads: number }> {
