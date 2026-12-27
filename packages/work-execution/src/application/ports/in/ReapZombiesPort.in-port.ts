@@ -16,6 +16,11 @@ export interface ReapZombiesRequest {
   readonly nowIso?: string;
   /** The already-resolved reaper policy; absent → `{}` (report-only). */
   readonly policy?: ReaperPolicy;
+  /**
+   * Whether the caller still waits for this pass; absent → it always does. Once false, the pass starts no further write;
+   * it only finishes a repair whose intent is already journalled, or clears the attention item of a finding it just closed.
+   */
+  readonly keepGoing?: () => boolean;
 }
 
 /** One stored finding as the pass now sees it. */

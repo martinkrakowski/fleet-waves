@@ -5,7 +5,8 @@
  * and at least one of the four repairs is on. The pass time is
  * `<stateDir>/reaper-pass.json`, read and written under its lock before the
  * repairs run. Every refusal is `'skipped'` with at most one stderr line; the
- * step never throws.
+ * step never throws. No call is waited for past the pass budget, and a repair
+ * pass that is no longer waited for is told so and starts no further write.
  */
 
 import { constants as fsConstants, promises as fs } from 'node:fs';
@@ -17,7 +18,7 @@ import { createCodec, decodeJsonDocument } from '@fleet/shared';
 import type { ReaperPolicy, RunConductorPassResult } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from './composition.js';
-import { reaperPolicyForSweep } from './conductor-worktree-gc.js';
+import { WORKTREE_GC_CALL_TIMEOUT_MS, reaperPolicyForSweep, withTimeout } from './conductor-worktree-gc.js';
 import { withFileLock, writeJsonAtomically } from './file-store.js';
 import type { CliIo } from './index.js';
 
@@ -48,7 +49,8 @@ export interface ReaperPassInput {
   readonly runtime: FleetCliRuntime;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly stateDir: string | undefined;
-  readonly gateBusy: boolean;
+  /** Asked only when a repair is configured and the pass allows one. */
+  readonly gateBusy: () => boolean;
   readonly mode: 'live' | 'dry-run';
   readonly nowIso: string;
   readonly result: RunConductorPassResult;
@@ -182,7 +184,10 @@ async function runReaperPass(
   const deadlineAtMs = Date.now() + budgetSeconds * 1_000;
   let profiles: readonly { readonly projectId: string }[] = [];
   try {
-    const listed = await runtime.coordination.listProjectProfiles.listProjectProfiles({ status: 'active' });
+    const listed = await withTimeout(
+      runtime.coordination.listProjectProfiles.listProjectProfiles({ status: 'active' }),
+      Math.min(WORKTREE_GC_CALL_TIMEOUT_MS, budgetSeconds * 1_000),
+    );
     if (listed.outcome === 'listed') {
       profiles = listed.profiles;
     } else {
@@ -201,12 +206,17 @@ async function runReaperPass(
       ? { ...policy, passBudgetSeconds: remainingSeconds }
       : policy;
     counts.projects += 1;
+    let waiting = true;
     try {
-      const result = await runtime.conductor.reapZombies.reapZombies({
-        projectId: profile.projectId,
-        nowIso,
-        policy: projectPolicy,
-      });
+      const result = await withTimeout(
+        runtime.conductor.reapZombies.reapZombies({
+          projectId: profile.projectId,
+          nowIso,
+          policy: projectPolicy,
+          keepGoing: () => waiting,
+        }),
+        remainingMs,
+      );
       if (result.outcome !== 'completed') {
         counts.unknown += 1;
         continue;
@@ -217,6 +227,8 @@ async function runReaperPass(
       counts.unknown += result.unknown.length;
     } catch {
       counts.unknown += 1;
+    } finally {
+      waiting = false;
     }
   }
   return counts;
@@ -235,13 +247,12 @@ export async function maybeRunReaperRepairs(input: ReaperPassInput): Promise<Rea
     result.halted ||
     stateDir === undefined ||
     stateDir.trim().length === 0 ||
-    gateBusy ||
     !reaper.enabled
   ) {
     return 'skipped';
   }
   const enabled = enabledRecordOnlyRepairs(reaper);
-  if (enabled.size === 0) {
+  if (enabled.size === 0 || gateBusy()) {
     return 'skipped';
   }
   const nowMs = Date.parse(nowIso);

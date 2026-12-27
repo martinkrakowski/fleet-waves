@@ -10,21 +10,22 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { ResolvedConductorReaperPolicy } from '@fleet/installation';
+import type { FleetInstallation, ResolvedConductorReaperPolicy } from '@fleet/installation';
 import type {
   ReapZombiesRequest,
   ReapZombiesResult,
   RunConductorPassResult,
 } from '@fleet/work-execution';
 
-import type { FleetCliRuntime } from '../composition.js';
+import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { maybeRunReaperRepairs, type ReaperPassInput } from '../conductor-reaper-pass.js';
-import { WorktreeGcGate, reaperPolicyForSweep } from '../conductor-worktree-gc.js';
-import { fileWorktreeGcScheduleStore } from '../conductor-worktree-gc-state.js';
+import { WORKTREE_GC_CALL_TIMEOUT_MS, WorktreeGcGate, reaperPolicyForSweep } from '../conductor-worktree-gc.js';
+import { WORKTREE_GC_STATE_FILE, fileWorktreeGcScheduleStore } from '../conductor-worktree-gc-state.js';
 import { withFileLock, writeJsonAtomically } from '../file-store.js';
-import type { CliIo } from '../index.js';
+import { runCli, type CliIo } from '../index.js';
+import { seedProfile } from './capability-grant-fixture.js';
 
 vi.mock('../file-store.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../file-store.js')>();
@@ -163,7 +164,7 @@ async function runPass(
     runtime,
     reaper: overrides.reaper ?? reaperOf({ repairs: { 'dead-attempt': true } }),
     stateDir,
-    gateBusy: overrides.gateBusy ?? false,
+    gateBusy: overrides.gateBusy ?? (() => false),
     mode: overrides.mode ?? 'live',
     nowIso: overrides.nowIso ?? NOW_ISO,
     result: overrides.result ?? COMPLETED_PASS,
@@ -207,7 +208,9 @@ describe('record-only reaper repairs', () => {
     for (const testCase of cases) {
       const dir = tempDir();
       const harness = runtimeOf();
-      const call = await runPass(harness.runtime, dir, testCase);
+      const gateBusy = vi.fn(() => false);
+      const call = await runPass(harness.runtime, dir, { ...testCase, gateBusy });
+      expect(gateBusy).not.toHaveBeenCalled();
       expect(call.outcome).toBe('skipped');
       expect(call.lines).toEqual([]);
       expect(harness.list).not.toHaveBeenCalled();
@@ -446,7 +449,7 @@ describe('record-only reaper repairs', () => {
       const dir = tempDir();
       const call = await runPass(harness.runtime, dir, {
         reaper: reaperOf({ repairs: { 'dead-attempt': true } }),
-        gateBusy: gate.isBusy(NOW_MS),
+        gateBusy: () => gate.isBusy(NOW_MS),
       });
       expect(call.outcome).toBe('skipped');
       expect(call.lines).toEqual([]);
@@ -471,7 +474,7 @@ describe('record-only reaper repairs', () => {
       const harness = runtimeOf();
       const call = await runPass(harness.runtime, sharedDir, {
         reaper: reaperOf({ repairs: { 'dead-attempt': true } }),
-        gateBusy: driverGate.isBusy(NOW_MS),
+        gateBusy: () => driverGate.isBusy(NOW_MS),
       });
       expect(call.outcome).toBe('skipped');
       expect(call.lines).toEqual([]);
@@ -486,10 +489,32 @@ describe('record-only reaper repairs', () => {
     const control = runtimeOf();
     const controlCall = await runPass(control.runtime, sharedDir, {
       reaper: reaperOf({ repairs: { 'dead-attempt': true } }),
-      gateBusy: driverGate.isBusy(NOW_MS),
+      gateBusy: () => driverGate.isBusy(NOW_MS),
     });
     expect(controlCall.outcome).toEqual({ projects: 2, repaired: 0, unknown: 0 });
     expect(control.requests).toHaveLength(2);
+  });
+
+  it('leaves the pass out when the sweep schedule cannot be read', async () => {
+    const dir = tempDir();
+    writeFileSync(join(dir, WORKTREE_GC_STATE_FILE), 'not a schedule');
+    const opened = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+    expect(opened.isBusy(NOW_MS)).toBe(true);
+    const harness = runtimeOf();
+    const call = await runPass(harness.runtime, dir, { gateBusy: () => opened.isBusy(NOW_MS) });
+    expect(call.outcome).toBe('skipped');
+    expect(harness.list).not.toHaveBeenCalled();
+    expect(harness.requests).toEqual([]);
+    expect(existsSync(join(dir, 'reaper-pass.json'))).toBe(false);
+
+    // Readable when the gate was made, unreadable now.
+    const later = tempDir();
+    const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(later));
+    expect(gate.isBusy(NOW_MS)).toBe(false);
+    writeFileSync(join(later, WORKTREE_GC_STATE_FILE), 'not a schedule');
+    expect(gate.isBusy(NOW_MS)).toBe(true);
+    rmSync(join(later, WORKTREE_GC_STATE_FILE));
+    expect(gate.isBusy(NOW_MS)).toBe(false);
   });
 
   it('counts a failing project and carries on', async () => {
@@ -552,6 +577,220 @@ describe('record-only reaper repairs', () => {
       expect(countsOf(call.lines)).toEqual({ projects: 1, repaired: 0, unknown: 0 });
     } finally {
       spy.mockRestore();
+    }
+  });
+});
+
+describe('time limits of the repairs', () => {
+  /**
+   * Wait in real time until the call that never answers was made (the step's own file work is real), then move the
+   * clock second by second. Answers the result and how long the step waited, or null when it still waits at the end.
+   */
+  async function waitedFor<T>(work: Promise<T>, called: () => boolean): Promise<{ readonly value: T; readonly ms: number } | null> {
+    let settled: { readonly value: T } | null = null;
+    void work.then((value) => {
+      settled = { value };
+    });
+    await expect.poll(called, { timeout: 5_000 }).toBe(true);
+    const startedAtMs = Date.now();
+    while (settled === null && Date.now() - startedAtMs < 300_000) {
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    return settled === null ? null : { value: (settled as { readonly value: T }).value, ms: Date.now() - startedAtMs };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], now: NOW_MS });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('stops waiting for a repair that never answers when the budget is spent', async () => {
+    const harness = runtimeOf({ reap: () => new Promise(() => undefined) });
+    const call = await waitedFor(
+      runPass(harness.runtime, tempDir(), {
+        reaper: reaperOf({ repairs: { 'dead-attempt': true }, passBudgetSeconds: 60 }),
+      }),
+      () => harness.requests.length === 1,
+    );
+    expect(call).toMatchObject({ value: { outcome: { projects: 1, repaired: 0, unknown: 1 } }, ms: 60_000 });
+  });
+
+  it('stops waiting for a project list that never answers', async () => {
+    const harness = runtimeOf({ list: () => new Promise(() => undefined) });
+    const call = await waitedFor(runPass(harness.runtime, tempDir()), () => harness.list.mock.calls.length === 1);
+    expect(call).toMatchObject({
+      value: { outcome: { projects: 0, repaired: 0, unknown: 1 } },
+      ms: WORKTREE_GC_CALL_TIMEOUT_MS,
+    });
+    expect(harness.requests).toEqual([]);
+  });
+
+  it('tells a repair not to go on once it is no longer waited for', async () => {
+    const whileCalled: (boolean | undefined)[] = [];
+    const harness = runtimeOf({
+      reap: async (request) => {
+        whileCalled.push(request.keepGoing?.());
+        return request.projectId === 'p1' ? completedResult() : await new Promise(() => undefined);
+      },
+    });
+    const work = runPass(harness.runtime, tempDir());
+    const call = await waitedFor(work, () => {
+      const second = harness.requests[1];
+      return second !== undefined && second.keepGoing?.() === true;
+    });
+    expect(call).toMatchObject({ value: { outcome: { projects: 2, repaired: 0, unknown: 1 } } });
+    expect(whileCalled).toEqual([true, true]);
+    expect(harness.requests[1]?.keepGoing?.()).toBe(false);
+  });
+
+  it('gives each project only what is left of the one budget', async () => {
+    const harness = runtimeOf({
+      projects: [{ projectId: 'p1' }, { projectId: 'p2' }, { projectId: 'p3' }, { projectId: 'p4' }],
+      reap: async (request) => {
+        vi.setSystemTime(Date.now() + (request.projectId === 'p2' ? 29_500 : 20_000));
+        return completedResult();
+      },
+    });
+    const call = await runPass(harness.runtime, tempDir(), {
+      reaper: reaperOf({ repairs: { 'dead-attempt': true }, passBudgetSeconds: 60 }),
+    });
+    expect(call.outcome).toEqual({ projects: 3, repaired: 0, unknown: 0 });
+    // 60 s, then 40 s, then 10.5 s rounded up; the fourth project starts after the end and is left out.
+    expect(harness.requests.map((request) => request.policy?.passBudgetSeconds)).toEqual([60, 40, 11]);
+    for (const request of harness.requests) {
+      expect(request.policy?.repairs).toEqual({ 'dead-attempt': true });
+    }
+  });
+});
+
+describe('the repairs in the driver step', () => {
+  function installationWith(reaper: Record<string, unknown>): FleetInstallation {
+    return {
+      schemaVersion: 2,
+      hosts: {
+        local: {
+          transport: 'local',
+          worktreeRoot: '/tmp/fleet-reaper-pass-worktrees',
+          roles: ['orchestrator', 'lane-runner'],
+          runner: {
+            kind: 'opencode',
+            port: 46000,
+            capabilities: {
+              networkEgressRestricted: true,
+              cpuAndMemoryLimited: true,
+              processTreeTermination: true,
+              filesystemScope: 'scoped-worktree',
+            },
+            maxLanes: 2,
+          },
+        },
+      },
+      forge: { mode: 'none' },
+      policy: { conductor: { enabled: true, reaper } },
+    } as FleetInstallation;
+  }
+
+  async function drive(
+    reaper: Record<string, unknown>,
+    mode: '--live' | '--dry-run',
+    reap: (runtime: FleetCliRuntime, request: ReapZombiesRequest) => Promise<ReapZombiesResult> = async () => completedResult(),
+  ): Promise<{ readonly dir: string; readonly requests: ReapZombiesRequest[]; readonly stderr: string[]; readonly busyReads: number }> {
+    const dir = tempDir();
+    const runtime = createFleetCliRuntime({
+      stateDir: dir,
+      installation: installationWith(reaper),
+      runSubprocess: () => {
+        throw new Error('no subprocess in this test');
+      },
+      env: {},
+    });
+    await seedProfile(runtime, {
+      projectId: 'project-example-1',
+      displayName: 'Example Project',
+      repository: 'repo-example-1',
+      designatedDispatcherHost: 'local',
+      policyRevision: 'policy-example-1',
+      maxConcurrentLanes: 2,
+      runnerCapabilities: {},
+      nowIso: NOW_ISO,
+    });
+    const requests: ReapZombiesRequest[] = [];
+    vi.spyOn(runtime.conductor.reapZombies, 'reapZombies').mockImplementation(async (request) => {
+      requests.push(request);
+      return await reap(runtime, request);
+    });
+    const busy = vi.spyOn(WorktreeGcGate.prototype, 'isBusy');
+    const stderr: string[] = [];
+    try {
+      const code = await runCli(
+        ['conductor', 'run', mode, '--once'],
+        { stdout: () => undefined, stderr: (text: string) => { stderr.push(text); } } as CliIo,
+        runtime,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        {
+          now: () => NOW_ISO,
+          stateDir: dir,
+          tunnel: { ensureTunnel: async () => 'not-applicable', stop: async () => {}, release: async () => {} },
+        },
+      );
+      expect(code).toBe(0);
+      return { dir, requests, stderr, busyReads: busy.mock.calls.length };
+    } finally {
+      busy.mockRestore();
+    }
+  }
+
+  it('runs the configured repairs once per due live pass, with the time of the pass', async () => {
+    const on = await drive({ enabled: true, repairs: { 'dead-attempt': true, 'merged-worktree': true } }, '--live');
+    expect(on.requests).toHaveLength(1);
+    expect(on.requests[0]).toMatchObject({ projectId: 'project-example-1', nowIso: NOW_ISO });
+    expect(on.requests[0]?.policy?.repairs).toEqual({ 'dead-attempt': true });
+    expect(on.busyReads).toBe(1);
+    expect(on.stderr.filter((line) => line.includes('reaperRepairs'))).toEqual([
+      '{"reaperRepairs":{"projects":1,"repaired":0,"unknown":0}}\n',
+    ]);
+    expect(JSON.parse(readFileSync(join(on.dir, 'reaper-pass.json'), 'utf8'))).toEqual({ lastRunMs: NOW_MS });
+  });
+
+  it('reads no sweep schedule and runs nothing without a configured repair or in a dry run', async () => {
+    for (const [reaper, mode] of [
+      [{ enabled: true, repairs: { 'merged-worktree': true } }, '--live'],
+      [{ enabled: false, repairs: { 'dead-attempt': true } }, '--live'],
+      [{ enabled: true, repairs: { 'dead-attempt': true } }, '--dry-run'],
+    ] as const) {
+      const off = await drive(reaper, mode);
+      expect(off.requests).toEqual([]);
+      expect(off.busyReads).toBe(0);
+      expect(off.stderr.join('')).not.toContain('reaperRepairs');
+      expect(existsSync(join(off.dir, 'reaper-pass.json'))).toBe(false);
+    }
+  });
+
+  it('keeps the orchestrator session renewed while the repairs run', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
+    try {
+      let renewals = 0;
+      const on = await drive({ enabled: true, repairs: { 'dead-attempt': true } }, '--live', async (runtime) => {
+        const save = vi.spyOn(runtime.coordination.orchestratorSessionRepository, 'save');
+        await vi.advanceTimersByTimeAsync(60_000);
+        for (let turn = 0; turn < 2_000 && save.mock.calls.length === 0; turn += 1) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        renewals = save.mock.calls.length;
+        save.mockRestore();
+        return completedResult();
+      });
+      expect(on.requests).toHaveLength(1);
+      expect(renewals).toBe(1);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });
