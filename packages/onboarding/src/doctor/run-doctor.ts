@@ -165,11 +165,18 @@ const GENERIC_SECRET_SHAPE = /(?<!sha256 )(?<!expected )\b[A-Za-z0-9_-]{24,}\b/g
  */
 const MODEL_ID_PART = /^(?:[a-z]+|[0-9]+|[a-z]+[0-9]+|[0-9]+[a-z]+)$/;
 
+/** A standalone model-name or unit-name part, rather than a mixed random block. */
+const MODEL_ID_WORD = /^[a-z]+$/;
+
+/** A standalone numeric version part. */
+const MODEL_ID_NUMBER = /^[0-9]+$/;
+
 /**
  * True for a model-id-like word: at least three dash-separated parts, each
  * 1 to 12 lowercase alphanumeric characters with at most one letter/digit
- * change, with a letter from g to z in at least one part. Lowercase UUIDs,
- * hex runs and mixed random tokens stay redacted.
+ * change. It must also contain a standalone word, a standalone number and a
+ * letter from g to z. Lowercase UUIDs, hex runs and groups of mixed random
+ * blocks stay redacted.
  */
 function isModelIdLike(word: string): boolean {
   const parts = word.split('-');
@@ -177,15 +184,23 @@ function isModelIdLike(word: string): boolean {
     return false;
   }
   let hasLateLetter = false;
+  let hasWord = false;
+  let hasNumber = false;
   for (const part of parts) {
     if (part.length > 12 || !MODEL_ID_PART.test(part)) {
       return false;
+    }
+    if (MODEL_ID_WORD.test(part)) {
+      hasWord = true;
+    }
+    if (MODEL_ID_NUMBER.test(part)) {
+      hasNumber = true;
     }
     if (/[g-z]/.test(part)) {
       hasLateLetter = true;
     }
   }
-  return hasLateLetter;
+  return hasLateLetter && hasWord && hasNumber;
 }
 
 /** Replace every secret-shaped substring with `[redacted]`. */

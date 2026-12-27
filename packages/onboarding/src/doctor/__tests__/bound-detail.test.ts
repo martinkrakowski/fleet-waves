@@ -199,9 +199,12 @@ describe('boundDoctorDetail', () => {
     const uuid = ['550e8400', '-e29b', '-41d4', '-a716', '-446655440000'].join('');
     const hex = 'a'.repeat(64);
     const mixedToken = ['x7k2m9p4', '-q8w3r5t1', '-z6v0b2n4'].join('');
+    const dashGroupedToken = ['abcd', '1234', '-efgh', '5678', '-ijkl', '9012'].join('');
+    expect(dashGroupedToken.length).toBeGreaterThanOrEqual(24);
     expect(boundDoctorDetail(`id ${uuid} end`)).toBe('id [redacted] end');
     expect(boundDoctorDetail(`hex ${hex} end`)).toBe('hex [redacted] end');
     expect(boundDoctorDetail(`token ${mixedToken} end`)).toBe('token [redacted] end');
+    expect(boundDoctorDetail(`token ${dashGroupedToken} end`)).toBe('token [redacted] end');
   });
 });
 
