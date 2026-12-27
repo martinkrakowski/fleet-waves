@@ -11,6 +11,8 @@ describe('porcelain C-quoted paths', () => {
     // An unescaped non-ASCII character beside escaped bytes is kept.
     expect(unquotePorcelainPath('"caf\\303\\251-é.txt"')).toBe('café-é.txt');
     expect(unquotePorcelainPath('"caf\\303\\251\\""')).toBe('café"');
+    // A leading escaped UTF-8 BOM is part of the name and is preserved.
+    expect(unquotePorcelainPath('"\\357\\273\\277name.txt"')).toBe('\uFEFFname.txt');
     expect(parsePorcelainStatus(' M "caf\\303\\251.txt"\n?? "\\342\\202\\254.txt"\n')).toEqual({
       uncommittedPaths: ['café.txt'],
       untrackedPaths: ['€.txt'],

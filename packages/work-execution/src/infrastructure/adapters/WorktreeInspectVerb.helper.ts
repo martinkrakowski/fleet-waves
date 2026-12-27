@@ -12,7 +12,7 @@ import type { WorktreeInspection } from '../../application/ports/out/WorkspacePo
 import type { HostVerbs } from './HostVerbs.helper.js';
 
 const OBJECT_ID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
-const UTF8 = new TextDecoder('utf-8', { fatal: true });
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const SINGLE_ESCAPES = new Map<string, number>([
   ['a', 0x07],
