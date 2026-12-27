@@ -1035,8 +1035,12 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
       return harness;
     }
 
-    it('parks on every resume while that entry lives, and enqueues once under its own name after it ended', async () => {
+    it.each([
+      ['queued', { state: 'queued' }],
+      ['held', { state: 'parked', reason: 'veto-hold' }],
+    ] as const)('parks on every resume while that entry is %s, and enqueues once under its own name after it ended', async (_name, fields) => {
       const harness = await interruptedHarness('queued');
+      harness.queue[0] = { ...harness.queue[0]!, ...fields };
       expect(await advance(harness)).toEqual(PARKED);
       // While parked nothing parks a second time.
       expect(await advance(harness)).toEqual(WAITS);
@@ -1053,12 +1057,19 @@ describe('AdvanceLaneRunUseCase merge-enqueue (KS7b)', () => {
       expect(harness.enqueueRequests[0]).toMatchObject({ entryId: MINTED, repository: CURRENT, headOid: COMMIT });
     });
 
-    it.each(['passed', 'failed'] as const)('parks while that entry is merging and the checks have %s', async (ci) => {
+    it('parks while that entry is merging', async () => {
       const harness = await interruptedHarness('merging');
-      harness.setCiAnswer(ci);
       expect(await advance(harness)).toEqual(PARKED);
       expect(harness.enqueueRequests).toHaveLength(0);
-      expect(harness.queue[0]!.state).toBe('merging');
+    });
+
+    it.each(['queued', 'merging'] as const)('failed checks journal the checks drop and leave that entry %s', async (state) => {
+      const harness = await interruptedHarness(state);
+      harness.setCiAnswer('failed');
+      expect(await advance(harness)).toMatchObject({ outcome: 'acted', reasonCode: 'merge-dropped', detail: 'checks' });
+      expect(harness.queue.map((entry) => entry.state)).toEqual([state]);
+      expect(harness.portCalls).not.toContain('queue-drop');
+      expect(harness.enqueueRequests).toHaveLength(0);
     });
 
     async function requestForceStop(harness: Harness): Promise<void> {

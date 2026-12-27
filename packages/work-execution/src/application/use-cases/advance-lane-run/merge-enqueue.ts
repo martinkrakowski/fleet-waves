@@ -170,18 +170,17 @@ function finalAnswerOf(tip: QueueEntryView): {
  * left live behind a journalled drop); then the checks drop is journalled. A crash or journal
  * refusal between the two leaves an `operator-dropped` entry, which the next reconcile reads under
  * red CI as this same checks drop, so recovery still gets the fix round. A merging entry is the
- * queue's: it waits, unless it is under the repository's other name.
+ * queue's: it waits.
  */
 async function settleRedChecks(
   ctx: AdvanceStepContext,
-  record: LaneRunRecord,
   decision: ReconcileDecision,
   request: AdvanceLaneRunRequest,
   tip: QueueEntryView | null,
   deadlineIso: string,
 ): Promise<AdvanceLaneRunResult> {
   if (tip !== null && tip.state === 'merging') {
-    return waitOrParkForOtherName(ctx, record, request, tip, 'merging');
+    return WAIT;
   }
   if (tip !== null && !TERMINAL_STATES.includes(tip.state)) {
     const mergeQueue = ctx.deps.mergeQueue;
@@ -215,22 +214,30 @@ async function appendFinal(
   return { outcome: 'acted', step: decision.step, key: decision.key, result: outcome, reasonCode, detail };
 }
 
+/** Whether the tip is stored under the repository's other name and has neither merged nor been dropped. */
+function isOpenUnderOtherName(tip: QueueEntryView | null): tip is QueueEntryView {
+  return tip !== null && !tip.underRunName && tip.state !== 'merged' && tip.state !== 'dropped';
+}
+
 /**
- * A tip without a final answer is waited on only under the run's repository name. The merge pass serves entries by the
- * digest of their stored name, so one under the other name may never be served: a merging run
- * parks instead of waiting without end, and enqueues no second live entry for the same head. The intent
- * stays open, so a run resumed after that entry ended enqueues under its own name.
+ * An open entry under the other name is only ever a reason to wait visibly: the run never drops it and
+ * journals nothing final because of its state. The merge pass serves entries by the digest of their stored
+ * name, so it may never be served: a merging run parks and enqueues no second live entry for the head. The
+ * intent stays open, so a run resumed after that entry ended enqueues under its own name. Red checks are
+ * the run's own and are journalled as for a run without an entry.
  */
-async function waitOrParkForOtherName(
+async function settleOtherName(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
+  decision: ReconcileDecision,
   request: AdvanceLaneRunRequest,
-  tip: QueueEntryView,
   state: LaneRunStateValue,
+  redChecks: boolean,
 ): Promise<AdvanceLaneRunResult> {
-  return tip.underRunName || state !== 'merging'
-    ? WAIT
-    : performPark(ctx, record, 'ambiguous', 'merge-enqueue', state, request);
+  if (redChecks) {
+    return appendFinal(ctx, request, decision, 'completed', 'merge-dropped', 'checks');
+  }
+  return state === 'merging' ? performPark(ctx, record, 'ambiguous', 'merge-enqueue', state, request) : WAIT;
 }
 
 /** The deadline of a queue call, from the advance clock; null when that clock does not parse. */
@@ -487,8 +494,8 @@ export async function dropHeldMergeEntryForForceStop(
  * The merge-enqueue reconcile: an open intent is settled by reading the queue, never by
  * starting over. A moved head or round is `overtaken`. The entry is found by the minted id (or
  * by the live entry at the head) and followed to its tip: merged, dropped and veto-hold are
- * journalled as the final answer; a live entry under the repository's other name parks the run
- * (`waitOrParkForOtherName`); every other state, an unreadable queue and an unrecognised
+ * journalled as the final answer; an open entry under the repository's other name parks the run
+ * (`settleOtherName`); every other state, an unreadable queue and an unrecognised
  * answer wait. An entry the queue does not hold is enqueued again under the same id. Under a force
  * stop without a halt, `settleForceStop` decides instead, and an entry that cannot be read waits.
  */
@@ -547,18 +554,21 @@ export async function reconcileMergeEnqueue(
   const redChecks =
     gathered.facts.state === 'merging' && gathered.facts.ci === 'failed' &&
     prHead !== undefined && prHead === inputs.headSha;
+  if (isOpenUnderOtherName(tip)) {
+    return settleOtherName(ctx, record, decision, request, gathered.facts.state, redChecks);
+  }
   if (tip === null) {
     if (redChecks) {
-      return settleRedChecks(ctx, record, decision, request, null, inputs.deadlineIso);
+      return settleRedChecks(ctx, decision, request, null, inputs.deadlineIso);
     }
     return enqueueEntry(ctx, record, decision, request, inputs, mintedId, gathered.facts);
   }
   const final = finalAnswerOf(tip);
   if (redChecks && (final === null || (final.reasonCode === 'merge-dropped' && final.detail === 'operator-dropped'))) {
-    return settleRedChecks(ctx, record, decision, request, tip, inputs.deadlineIso);
+    return settleRedChecks(ctx, decision, request, tip, inputs.deadlineIso);
   }
   if (final === null) {
-    return waitOrParkForOtherName(ctx, record, request, tip, gathered.facts.state);
+    return WAIT;
   }
   // CB25: an operator drop may be this run's own red-checks drop whose journal write did not land; while
   // CI or the PR cannot be read right now, wait rather than journal it as a stuck operator drop.
