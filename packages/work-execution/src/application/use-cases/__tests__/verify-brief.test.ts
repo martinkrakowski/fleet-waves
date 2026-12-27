@@ -242,15 +242,25 @@ async function verifyWith(
 }
 
 /** A passing receipt bound to the fixture's digest. */
-function receiptFor(briefDigest: string, verdict: string): unknown {
+function receiptFor(briefDigest: string, verdict: string, findings: readonly unknown[] = []): Record<string, unknown> {
   return {
     requestId: `brief-verify:${WORK_ORDER_ID}:${briefDigest.slice(0, 12)}`,
     kind: 'brief-verify',
     candidateHeadSha: COMMIT,
     reviewerModel: REVIEWER,
     verdict,
-    findings: [],
+    findings,
   };
+}
+
+/** Verifies the base fixture against a review that answers this receipt. */
+async function verifyReviewedWith(receipt: (briefDigest: string) => unknown): Promise<VerifyBriefResult> {
+  const base = fixture();
+  return new VerifyBriefUseCase(depsWith({
+    reviews: () => Promise.resolve({
+      outcome: 'receipt', receipt: receipt(base.briefDigest),
+    } as unknown as ReviewRequestResult),
+  })).verifyBrief(base.request);
 }
 
 describe('VerifyBriefUseCase', () => {
@@ -766,6 +776,73 @@ describe('VerifyBriefUseCase', () => {
       } as unknown as ReviewRequestResult),
     })).verifyBrief(base.request);
     expect(passing.outcome).toBe('verified');
+  });
+
+  it('refuses a brief whose review holds a major, whatever its verdict word', async () => {
+    for (const verdict of ['passed', 'failed']) {
+      for (const severity of ['major', 'blocker']) {
+        const result = await verifyReviewedWith(
+          (digest) => receiptFor(digest, verdict, [{ severity: 'minor' }, { severity }]),
+        );
+        expect(result, `${verdict} with a ${severity}`).toEqual({
+          outcome: 'refused', reason: 'review-failed', detail: null,
+        });
+      }
+    }
+  });
+
+  it('verifies a brief whose passed review holds minors only', async () => {
+    const few = await verifyReviewedWith(
+      (digest) => receiptFor(digest, 'passed', [{ severity: 'minor' }, { severity: 'nit' }]),
+    );
+    expect(few.outcome).toBe('verified');
+    const most = await verifyReviewedWith(
+      (digest) => receiptFor(digest, 'passed', Array.from({ length: 999 }, () => ({ severity: 'minor' }))),
+    );
+    expect(most.outcome).toBe('verified');
+  });
+
+  it('a failed brief review with minors only is still refused', async () => {
+    const result = await verifyReviewedWith((digest) => receiptFor(digest, 'failed', [{ severity: 'minor' }]));
+    expect(result).toEqual({ outcome: 'refused', reason: 'review-failed', detail: null });
+  });
+
+  it('a receipt whose findings cannot be read is unverified', async () => {
+    const minor = { severity: 'minor' };
+    const sparse: unknown[] = [minor];
+    sparse[2] = minor;
+    const throwing = (): never => { throw new Error('trap'); };
+    const cases: readonly (readonly [string, unknown])[] = [
+      ['null', null],
+      ['undefined', undefined],
+      ['a number', 42],
+      ['a non-iterable object', {}],
+      ['an array hole', sparse],
+      ['a null finding', [null]],
+      ['a number as severity', [{ severity: 1 }]],
+      ['an unknown severity word', [{ severity: 'critical' }]],
+      ['a finding without a severity', [{}]],
+      ['a throwing getter on severity', [Object.defineProperty({}, 'severity', { get: throwing, enumerable: true })]],
+      ['a Proxy whose traps throw', [new Proxy({ ...minor }, {
+        get: throwing, getPrototypeOf: throwing, getOwnPropertyDescriptor: throwing, ownKeys: throwing, has: throwing,
+      })]],
+      ['an array-like object with an enormous length', { 0: minor, length: Number.MAX_SAFE_INTEGER }],
+      ['an inherited severity', [Object.create({ severity: 'minor' })]],
+      ['a severity set through __proto__', [JSON.parse('{"__proto__":{"severity":"minor"}}')]],
+      ['more than 999 findings', Array.from({ length: 1000 }, () => minor)],
+    ];
+    const unreadable = { outcome: 'unverified', reason: 'review-unverified', detail: 'receipt-mismatch' };
+    for (const [name, findings] of cases) {
+      const result = await verifyReviewedWith((digest) => ({ ...receiptFor(digest, 'passed'), findings }));
+      expect(result, name).toEqual(unreadable);
+    }
+    const missing = await verifyReviewedWith((digest) => {
+      const { findings: _findings, ...rest } = receiptFor(digest, 'passed');
+      return rest;
+    });
+    expect(missing, 'no findings at all').toEqual(unreadable);
+    // The same receipt with one readable finding verifies, so the findings alone decided above.
+    expect((await verifyReviewedWith((digest) => receiptFor(digest, 'passed', [minor]))).outcome).toBe('verified');
   });
 
   it('fails closed with unverified review-unverified when the reviews dependency is omitted', async () => {
