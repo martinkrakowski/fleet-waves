@@ -128,6 +128,15 @@ const SEAT_PLAN_WITH_REVIEW = {
   review: [{ id: 'rv-1', model: 'reviewer-example-1', tool: 'opencode' }],
 };
 
+/** A seat plan with two review seats, so an unavailable seat can fall through to the next. */
+const SEAT_PLAN_WITH_TWO_REVIEWS = {
+  ...SEAT_PLAN,
+  review: [
+    { id: 'rv-1', model: 'reviewer-example-1', tool: 'opencode' },
+    { id: 'rv-2', model: 'reviewer-example-2', tool: 'opencode' },
+  ],
+};
+
 const SEAT_SELECTION = {
   role: 'first-pass' as const,
   seatIndex: 0,
@@ -306,7 +315,12 @@ function gateKey(): string {
 
 /** The brief-check key the in-flight start builds: the same shape the brief-check state uses. */
 function briefCheckKey(): string {
-  return stepKey({ round: 0, step: 'brief-check', seatIndex: 0, attemptOrdinal: null, head12: HEAD12 });
+  return briefCheckAt(0, HEAD12);
+}
+
+/** The brief-check key of one seat at one head. */
+function briefCheckAt(seatIndex: number, head12: string): string {
+  return stepKey({ round: 0, step: 'brief-check', seatIndex, attemptOrdinal: null, head12 });
 }
 
 /** The code-review key the in-flight start builds: the same shape the code-review state uses. */
@@ -2570,6 +2584,67 @@ describe('AdvanceLaneRunUseCase force stops release the work order (KF-36a-2)', 
     // No brief-check intent or result was appended: the review never started.
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(entries.some((entry) => entry.kind !== 'conduct' && entry.key === briefCheckKey())).toBe(false);
+  });
+});
+
+describe('the in-flight review seat for the collected head', () => {
+  /** A gating run with a brief-check seat already recorded `seat-busy` at `busyHead12`. */
+  async function gateWithBusySeat(busyHead12: string): Promise<Harness> {
+    const collected = attemptFixture({
+      state: 'collected',
+      artifacts: COLLECTED_ARTIFACTS,
+      seatPlan: SEAT_PLAN_WITH_TWO_REVIEWS,
+    });
+    const harness = await makeHarness(runRecord(), [collected], {
+      wireReviewRequest: true,
+      wireReviewAssessment: true,
+    });
+    await harness.setManifest(
+      JSON.stringify({ stepLimit: 100, timeLimitSeconds: 2700, expectedArtifacts: [], acceptanceChecks: ['command 1'] }),
+    );
+    harness.setManifestVerdict('sealed');
+    await conduct(harness, 'gating', NOW);
+    const busyKey = briefCheckAt(0, busyHead12);
+    await appendIntent(harness, busyKey, 'review-request-busy', NOW);
+    await appendResult(harness, busyKey, 'completed', 'seat-busy', LATER);
+    expect(await advance(harness)).toEqual({
+      outcome: 'acted',
+      step: 'gate',
+      key: gateKey(),
+      result: 'completed',
+      reasonCode: 'gate-passed',
+    });
+    return harness;
+  }
+
+  it('starts the in-flight review past a seat unavailable at this head', async () => {
+    const harness = await gateWithBusySeat(HEAD12);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries).toContainEqual(
+      expect.objectContaining({ kind: 'intent', key: briefCheckAt(1, HEAD12), mintedId: expect.stringMatching(/^review-/) }),
+    );
+    expect(harness.reviewRequests).toEqual([
+      expect.objectContaining({
+        kind: 'brief-check',
+        candidateHeadSha: COMMIT,
+        reviewerModel: 'reviewer-example-2',
+      }),
+    ]);
+  });
+
+  it('keeps the first seat when the record is for another head', async () => {
+    const harness = await gateWithBusySeat('b'.repeat(12));
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    expect(entries).toContainEqual(
+      expect.objectContaining({ kind: 'intent', key: briefCheckAt(0, HEAD12), mintedId: expect.stringMatching(/^review-/) }),
+    );
+    expect(harness.reviewRequests).toEqual([
+      expect.objectContaining({
+        kind: 'brief-check',
+        candidateHeadSha: COMMIT,
+        reviewerModel: 'reviewer-example-1',
+      }),
+    ]);
   });
 });
 
