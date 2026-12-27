@@ -163,6 +163,14 @@ runner environment allowlist to smuggle a setting through.
   malformed file, or one that lists the API's own token, stops the API from starting. Never passed to a runner.
   Owner OK 2026-12-22.
 
+- `FLEET_CLAIM_CHECK_ROOT` — API process only. Absolute path of an existing directory other than `/`, normally a
+  source tree of the repository the knowledge claims are about (it need not be a git checkout); it bounds the
+  knowledge claim check (`POST /v1/knowledge/checks`). The check only looks whether the request's `targetPath`, an absolute path below this
+  directory, exists: it reads no file content, runs nothing, and follows no link below the directory. A target outside
+  it, with a `..` part or behind a link answers `unverified`. The variable is read at start, the directory on every
+  check. Absent, or not such a directory, every check answers `unverified` and the API still starts. The CLI's own
+  claim check does not use it. Owner OK 2026-12-27.
+
 - `FLEET_SHADOW_PULL_RUNNERS`, `FLEET_SHADOW_PULL_OPERATE_TOKEN_FILE`, `FLEET_SHADOW_PULL_READ_TOKEN_FILE` — conductor host
   only. The absolute path of the runner registry, and of the two files (mode 0600, no link in the path) that hold the
   `operate` and `read` tokens. Without the first one, or without an entry for a host, every lane of that host starts over
