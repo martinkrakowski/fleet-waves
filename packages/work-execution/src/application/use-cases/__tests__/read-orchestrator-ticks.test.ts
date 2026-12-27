@@ -153,6 +153,7 @@ describe('ReadOrchestratorTicksUseCase', () => {
       outcome: 'ok',
       kind: 'tick',
       tick: { ...record, reasoning: `consider ${REDACTED} then act` },
+      complete: true,
     });
     expect(JSON.stringify(one)).not.toContain(SECRET);
 
@@ -161,7 +162,7 @@ describe('ReadOrchestratorTicksUseCase', () => {
     expect(gets).toEqual([ID_B, ID_C]);
   });
 
-  it('marks a list and a missing tick as not complete when journal lines were skipped', async () => {
+  it('marks a list, a found tick and a missing tick as not complete when journal lines were skipped', async () => {
     const useCase = new ReadOrchestratorTicksUseCase({
       isProxy,
       journal: fakeJournal({ records: [tick()], skippedMalformedLines: 1 }),
@@ -173,7 +174,12 @@ describe('ReadOrchestratorTicksUseCase', () => {
       complete: false,
     });
     expect(await useCase.execute({ id: ID_C })).toEqual({ outcome: 'not-found', complete: false });
-    expect(await useCase.execute({ id: ID_A })).toEqual({ outcome: 'ok', kind: 'tick', tick: tick() });
+    expect(await useCase.execute({ id: ID_A })).toEqual({
+      outcome: 'ok',
+      kind: 'tick',
+      tick: tick(),
+      complete: false,
+    });
   });
 
   it('refuses a malformed id, limit or unknown key without echoing input', async () => {

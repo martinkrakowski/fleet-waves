@@ -303,6 +303,7 @@ describe("GET /v1/orchestrator/ticks", () => {
     const found = await get(`/v1/orchestrator/ticks?id=${ID_A}`);
     expect(found.status).toBe(200);
     expect(found.body.result?.kind).toBe("tick");
+    expect(found.body.result?.complete).toBe(false);
 
     const missing = await get(`/v1/orchestrator/ticks?id=${ID_B}`);
     expect(missing.status).toBe(404);
@@ -310,6 +311,17 @@ describe("GET /v1/orchestrator/ticks", () => {
     expect(missing.body.result).toEqual({ outcome: "not-found", complete: false });
     expect(missing.text).not.toContain(ID_B);
     expect(snapshotDir(tempDir)).toEqual(before);
+  });
+
+  it("marks a found tick as not complete when an unfinished later line may replace it", async () => {
+    configureDurable();
+    const later = JSON.stringify(tick({ startedAt: "2026-12-19T11:00:00.000Z", outcome: "proposed" }));
+    writeDayFile(`${JSON.stringify(tick())}\n${later.slice(0, -1)}`);
+
+    const found = await get(`/v1/orchestrator/ticks?id=${ID_A}`);
+    expect(found.status).toBe(200);
+    expect((found.body.result?.tick as Record<string, unknown>).startedAt).toBe(START);
+    expect(found.body.result?.complete).toBe(false);
   });
 
   it("answers 503 for a malformed line between good records", async () => {
@@ -323,13 +335,17 @@ describe("GET /v1/orchestrator/ticks", () => {
     }
   });
 
-  it("marks a list as complete when every line was read", async () => {
+  it("marks a list and a found tick as complete when every line was read", async () => {
     configureDurable();
     writeDayFile(`${JSON.stringify(tick())}\n`);
     const res = await get("/v1/orchestrator/ticks");
     expect(res.status).toBe(200);
     expect(res.body.result?.complete).toBe(true);
     expect(res.body.result?.summaries).toHaveLength(1);
+
+    const found = await get(`/v1/orchestrator/ticks?id=${ID_A}`);
+    expect(found.status).toBe(200);
+    expect(found.body.result?.complete).toBe(true);
 
     const missing = await get(`/v1/orchestrator/ticks?id=${ID_MISSING}`);
     expect(missing.status).toBe(404);

@@ -103,11 +103,13 @@ export interface OrchestratorTickDetail {
 
 /**
  * `complete` is false when the journal read passed over an unfinished line, as
- * a stopped append leaves one: a record may then be missing from the answer.
+ * a stopped append leaves one: a record may then be missing from the answer, or
+ * a found tick may have a later record. `absent` and `unknown` read no journal
+ * to the end and make no statement.
  */
 export type ReadOrchestratorTicksResult =
   | { readonly outcome: 'ok'; readonly kind: 'list'; readonly summaries: readonly OrchestratorTickSummary[]; readonly complete: boolean }
-  | { readonly outcome: 'ok'; readonly kind: 'tick'; readonly tick: OrchestratorTickDetail }
+  | { readonly outcome: 'ok'; readonly kind: 'tick'; readonly tick: OrchestratorTickDetail; readonly complete: boolean }
   | { readonly outcome: 'not-found'; readonly complete: boolean }
   | { readonly outcome: 'absent' }
   | { readonly outcome: 'unknown'; readonly reason: 'invalid-request' | 'io' };
@@ -188,10 +190,11 @@ export class ReadOrchestratorTicksUseCase {
     try {
       if (query.id !== undefined) {
         const { record, skippedMalformedLines } = await journal.getWithDiagnostics(query.id);
+        const complete = skippedMalformedLines === 0;
         if (record === null) {
-          return { outcome: 'not-found', complete: skippedMalformedLines === 0 };
+          return { outcome: 'not-found', complete };
         }
-        return { outcome: 'ok', kind: 'tick', tick: detailOf(record) };
+        return { outcome: 'ok', kind: 'tick', tick: detailOf(record), complete };
       }
       const limit = query.limit === undefined ? DEFAULT_TICK_LIMIT : Number(query.limit);
       const { records, skippedMalformedLines } = await journal.listWithDiagnostics({ limit });

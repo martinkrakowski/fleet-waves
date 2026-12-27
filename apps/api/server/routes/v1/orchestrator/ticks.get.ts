@@ -63,8 +63,8 @@ function rawQueryRefused(url: string | undefined): boolean {
 // query lists the newest summaries; ?id=tick-<ULID> returns one tick with its
 // redacted reasoning. An invalid query is 400 without echoing input, a missing
 // tick is 404, and an absent journal or an ok read is 200. A read that passed
-// over an unfinished journal line says `complete: false`, in the list and in
-// the 404. There is no mutation route.
+// over an unfinished journal line says `complete: false`, in the list, in the
+// single tick and in the 404. There is no mutation route.
 export default defineEventHandler(async (event) => {
   const operationId = newOperationId();
   try {
