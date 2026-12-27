@@ -27,7 +27,7 @@ export interface ReviewReservedScope {
   /**
    * The one `- Bounded bytes: …` bullet of the `## Hostile input` section, on
    * one line and without its list marker, outside code fences. Absent when the
-   * brief has no such bullet, more than one in any list form, an empty one, one
+   * brief has no such bullet, more than one in any markup, an empty one, one
    * that goes on below its first line, one with an invisible character, or one
    * over `MAX_REVIEW_BOUNDED_BYTES_LENGTH` characters; it is never truncated, and like the goal it is absent when a
    * fix-round handover cut the brief.
@@ -68,11 +68,8 @@ const NO_PART = /^(?:nothing|none|n\/a)\.?$/i;
 /** The line of a brief that declares what hostile input the change handles. */
 const INPUT_BOUNDARY_LINE = /^(?:Input-boundary|Hostile-input-override):/;
 
-const EVERY_INVISIBLE = new RegExp(INVISIBLE_CHARACTER, 'gu');
 const BOUNDED_BYTES_LABEL = 'Bounded bytes:';
 const BOUNDED_BYTES_ITEM = /^[-*] +(Bounded bytes:[^]*)$/;
-/** The label in any list form (bullet, number, nested, bold, other letter case): each one counts as a repeat. */
-const ANY_BOUNDED_BYTES_ITEM = /^\s*(?:(?:[-*+]|\d{1,9}[.)])\s+)+[*_]*bounded\s+bytes/i;
 const ANY_ITEM_OR_HEADING = /^(?:[-*] |#{1,6} )/;
 
 /** At most `max` one-line entries of at most `MAX_RESERVED_LINE_LENGTH` characters; a last entry counts the rest. */
@@ -163,6 +160,12 @@ function continuesItem(line: string, previous: string): boolean {
   return line.trim() !== '' && (/^\s/.test(line) || previous.trim() !== '');
 }
 
+/** Whether the letters of `line` up to its first colon end with the label: true for any markup, spacing or numbering. */
+function namesBoundedBytes(line: string): boolean {
+  const [label = ''] = line.split(':', 1);
+  return label.toLowerCase().replace(/[^a-z]/g, '').endsWith('boundedbytes');
+}
+
 /**
  * The one bounded bytes bullet of the brief, or undefined (see
  * `ReviewReservedScope.boundedBytes`). A bullet that goes on below its first
@@ -182,7 +185,7 @@ function boundedBytesOf(prose: string): string | undefined {
     if (SECTION_HEADING.test(line)) {
       inSection = line.trimEnd() === HOSTILE_INPUT_HEADING;
     }
-    if (inSection && ANY_BOUNDED_BYTES_ITEM.test(line.replace(EVERY_INVISIBLE, ''))) {
+    if (inSection && namesBoundedBytes(line)) {
       count += 1;
     }
     if (ANY_ITEM_OR_HEADING.test(line)) {

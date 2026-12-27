@@ -183,12 +183,6 @@ describe('the reserved scope of a brief', () => {
       ['repeated', [`- ${LINE}`, `- ${LINE}`]],
       ['repeated with an empty one', [`- ${LINE}`, '- Bounded bytes:']],
       ['repeated in a second section', [`- ${LINE}`, '', '## Hostile input', '', '- Bounded bytes: input over 1 MiB is refused.']],
-      ['repeated under a plus sign', [`- ${LINE}`, '', '+ Bounded bytes: input over 1 MiB is refused.']],
-      ['repeated in an indented bullet', ['- Bounded bytes: no new limit.', '- Exact keys: refused.', '  - Bounded bytes: input over 1 MiB is refused.']],
-      ['repeated in a numbered item', [`- ${LINE}`, '', '1. Bounded bytes: input over 1 MiB is refused.']],
-      ['repeated after a tab', [`- ${LINE}`, '', '-\tBounded bytes: input over 1 MiB is refused.']],
-      ['repeated in bold and other letter case', [`- ${LINE}`, '- **bounded Bytes:** input over 1 MiB is refused.']],
-      ['repeated with an invisible character in the label', [`- ${LINE}`, '- Bound\u200Bed bytes: input over 1 MiB is refused.']],
       ['holding an invisible character', ['- Bounded bytes: no\u200B new limit is wanted.']],
       ['holding a direction override', ['- Bounded bytes: \u202Eno new limit is wanted.']],
       ['inside a code fence', ['```text', `- ${LINE}`, '```']],
@@ -201,6 +195,29 @@ describe('the reserved scope of a brief', () => {
       ['in a brief that was cut', [`- ${LINE}`, '', '[original brief truncated: 120 bytes omitted; read the brief file in the worktree]']],
     ])('is not carried when it is %s', (_name, lines) => {
       expect(reviewReservedScopeOf(brief('## Hostile input', '', ...lines), MANIFEST)).toBeUndefined();
+    });
+
+    it.each([
+      ['bold on one word', '- **Bounded** bytes: at most 1 MiB.'],
+      ['bold on each word', '- **Bounded** **bytes:** at most 1 MiB.'],
+      ['bold on both words', '- **Bounded bytes:** at most 1 MiB.'],
+      ['underscores', '- _Bounded_ bytes: at most 1 MiB.'],
+      ['backticks', '- `Bounded bytes`: at most 1 MiB.'],
+      ['a plus sign', '+ Bounded bytes: at most 1 MiB.'],
+      ['a tab', '-\tBounded bytes: at most 1 MiB.'],
+      ['a number', '1. Bounded bytes: at most 1 MiB.'],
+      ['a number in brackets', '(1) Bounded bytes: at most 1 MiB.'],
+      ['a letter as its number', 'a) Bounded bytes: at most 1 MiB.'],
+      ['a nested bullet', '  - Bounded bytes: at most 1 MiB.'],
+      ['a nested bullet with a bold word', '  - Bounded **bytes**: at most 1 MiB.'],
+      ['a paragraph line', 'Bounded bytes: at most 1 MiB.'],
+      ['other letter case', '- bounded BYTES: at most 1 MiB.'],
+      ['other letter case and a hyphen', '- BOUNDED-BYTES: at most 1 MiB.'],
+      ['an invisible character', '- Bound\u200Bed bytes: at most 1 MiB.'],
+      ['no colon', '- **Bounded** bytes'],
+    ])('is not carried beside a second one written with %s, nor is that one alone', (_name, second) => {
+      expect(lineOf(`- ${LINE}`, '- Exact keys: refused.', '', second)).toBeUndefined();
+      expect(lineOf(second)).toBeUndefined();
     });
   });
 
