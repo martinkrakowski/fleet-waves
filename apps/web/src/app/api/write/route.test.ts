@@ -221,7 +221,8 @@ describe("POST /api/write", () => {
   const badExchange = "the api boundary token exchange answer was unreadable";
   const tooLarge = "the api boundary answer exceeded the allowed size";
   const badAnswer = "the api boundary answer was unreadable";
-  const after500 = unsure("The API answered 500; the action may have been carried out.");
+  const serverError = "the api boundary failed the request";
+  const after500 = unsure(serverError);
 
   // name, exchange answer, write answer, status, body, outcome
   it.each([
@@ -230,8 +231,8 @@ describe("POST /api/write", () => {
     ["the write fetch rejects", exchanged, rejected, 502, { error: "Failed to fetch" }, unsure("Failed to fetch")],
     ["the write answer is too large", exchanged, () => json(200, { pad: "x".repeat(1_048_576) }), 502, { error: tooLarge }, unsure(tooLarge)],
     ["a 200 answer is unreadable", exchanged, () => new Response("no"), 200, { error: badAnswer }, unsure(badAnswer)],
-    ["a 500 answer carries a code", exchanged, () => json(500, { code: "INTERNAL" }), 500, { code: "INTERNAL" }, after500],
-    ["a 500 answer claims nothing was sent", exchanged, () => json(500, { sent: false }), 500, {}, after500],
+    ["a 500 answer carries a code", exchanged, () => json(500, { code: "INTERNAL" }), 500, { error: serverError }, after500],
+    ["a 500 answer claims nothing was sent", exchanged, () => json(500, { sent: false }), 500, { error: serverError }, after500],
   ])("answers body and outcome when %s", async (_name, exchange, write, status, body, outcome) => {
     mockFetch.mockResolvedValueOnce(
       json(200, { sessionId: "s-1", secret: "s-2", scopes: ["operate"], actor: "owner" }),

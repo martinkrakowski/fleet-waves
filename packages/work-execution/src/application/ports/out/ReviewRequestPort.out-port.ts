@@ -91,6 +91,13 @@ export interface ReviewRequest {
   readonly reReview?: ReReviewContext;
   /** Only forwarded for a `code-review` or a `pre-merge` of an attempt: the parts the frozen brief leaves to other units, and the files it owns. */
   readonly reservedScope?: ReviewReservedScope;
+  /**
+   * The tier of the run the review belongs to: 1 or 2. Only a `code-review` or
+   * a `pre-merge` of an attempt uses it — a tier 2 one asks the tier 2
+   * questions. A brief check, a chain review and a request without a tier are
+   * handed what they were before. Absent means no tier.
+   */
+  readonly tier?: 1 | 2;
   readonly nowIso?: string;
 }
 
