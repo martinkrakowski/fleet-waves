@@ -484,7 +484,7 @@ export interface ListPullRequestsRequest {
   readonly mergedSince: string;
   /** Bound on the whole result, in `1..MAX_MERGED_PULL_REQUESTS`; absent means that maximum. */
   readonly limit?: number;
-  /** Optional cap (ms) on the whole read, both queries together. */
+  /** Optional cap (ms) on the whole read, every query together. */
   readonly timeoutMs?: number;
 }
 
@@ -550,7 +550,8 @@ export interface ForgeReadPort {
    * List every open pull request whatever its age, plus those merged or closed
    * at or after `mergedSince`, each with title and CI state, ordered by number;
    * mutates nothing. A partial, oversized or unreadable answer is unavailable,
-   * never a shorter list. Optional so a caller without it refuses.
+   * never a shorter list, and so is one that a change during the read left
+   * incomplete. Optional so a caller without it refuses.
    */
   listPullRequests?(request: ListPullRequestsRequest): Promise<ListPullRequestsResult>;
   /**

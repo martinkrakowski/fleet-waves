@@ -2441,7 +2441,21 @@ export const LIST_OPEN_PULL_REQUESTS_QUERY = listPullRequestsQuery('OPEN', 'CREA
 /** Ordered by last update, so the read can stop at the first page wholly older than the cutoff. */
 export const LIST_CLOSED_PULL_REQUESTS_QUERY = listPullRequestsQuery('[MERGED, CLOSED]', 'UPDATED_AT');
 
-/** Pages above this are never read, per query: a query still paginated after them is partial. */
+/**
+ * The most recently updated pull requests of every state, read once before and
+ * once after the two listing queries. A pull request updated during the listing
+ * can move past a cursor or between the two queries; it is then in the second read.
+ */
+export const LIST_RECENTLY_UPDATED_QUERY = `query($owner: String!, $repo: String!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequests(states: [OPEN, MERGED, CLOSED], first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes { number state mergedAt closedAt updatedAt }
+    }
+  }
+}`;
+
+/** Pages above this are never read, per listing query: a query still paginated after them is partial. */
 export const MAX_LIST_PULL_REQUESTS_PAGES = 5;
 
 const LISTED_PULL_REQUEST_KEYS: readonly string[] = [
@@ -2648,6 +2662,71 @@ export function parseListPullRequestsPage(stdout: unknown): ListPullRequestsPage
   return { kind: 'page', pullRequests, maxUpdatedAtMs, hasMore: cursor.hasMore, endCursor: cursor.endCursor };
 }
 
+const RECENTLY_UPDATED_KEYS: readonly string[] = ['number', 'state', 'mergedAt', 'closedAt', 'updatedAt'];
+
+type ListedTimes = Pick<ForgeListedPullRequest, 'mergedAtIso' | 'closedAtIso'>;
+
+interface RecentlyUpdatedPullRequest extends ListedTimes {
+  readonly number: number;
+  readonly updatedAtMs: number;
+}
+
+interface RecentlyUpdatedPage {
+  readonly pullRequests: readonly RecentlyUpdatedPullRequest[];
+  readonly hasMore: boolean;
+}
+
+function parseRecentlyUpdatedNode(node: unknown): RecentlyUpdatedPullRequest | null {
+  const record = readExactPlainRecord(node, RECENTLY_UPDATED_KEYS);
+  if (record === null) {
+    return null;
+  }
+  const number = parseSafeInteger(record.number);
+  const times = listedStateAndTimes(record);
+  const updatedAtIso = listedTime(record.updatedAt);
+  if (number === null || number > MAX_PULL_REQUEST_NUMBER || times === null || typeof updatedAtIso !== 'string') {
+    return null;
+  }
+  const { mergedAtIso, closedAtIso } = times;
+  return { number, mergedAtIso, closedAtIso, updatedAtMs: Date.parse(updatedAtIso) };
+}
+
+/** Null when any part of the page is unreadable. */
+function parseRecentlyUpdatedPage(stdout: string): RecentlyUpdatedPage | null {
+  const connection = mergedPullRequestsConnection(stdout);
+  const cursor = connection === null ? null : pageCursor(connection.pageInfo);
+  if (connection === null || cursor === null) {
+    return null;
+  }
+  const pullRequests: RecentlyUpdatedPullRequest[] = [];
+  for (const node of connection.nodes as readonly unknown[]) {
+    const parsed = parseRecentlyUpdatedNode(node);
+    if (parsed === null) {
+      return null;
+    }
+    pullRequests.push(parsed);
+  }
+  return { pullRequests, hasMore: cursor.hasMore };
+}
+
+/**
+ * True when the listing missed nothing that changed while it ran. `after` must
+ * reach back past the newest update in `before` (strictly, since update times
+ * are whole seconds), and each entry in it that belongs in the list must be there.
+ */
+function coversChangesDuringRead(
+  before: RecentlyUpdatedPage,
+  after: RecentlyUpdatedPage,
+  sinceMs: number,
+  combined: ReadonlyMap<number, ForgeListedPullRequest>,
+): boolean {
+  const newestBeforeMs = Math.max(...before.pullRequests.map((entry) => entry.updatedAtMs));
+  if (after.hasMore && !after.pullRequests.some((entry) => entry.updatedAtMs < newestBeforeMs)) {
+    return false;
+  }
+  return after.pullRequests.every((entry) => !isWithinListWindow(entry, sinceMs) || combined.has(entry.number));
+}
+
 interface ListPullRequestsPlan {
   readonly repository: { readonly owner: string; readonly repo: string };
   readonly sinceMs: number;
@@ -2683,7 +2762,7 @@ function readListPullRequestsRequest(request: unknown): {
   if (limit === null || limit > MAX_MERGED_PULL_REQUESTS) {
     return null;
   }
-  if (timeoutMs !== undefined && typeof timeoutMs !== 'number') {
+  if (timeoutMs !== undefined && (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs))) {
     return null;
   }
   let repository: Record<string, unknown> | null = null;
@@ -2697,7 +2776,7 @@ function readListPullRequestsRequest(request: unknown): {
 }
 
 /** Listed when open; otherwise only when merged or closed at or after the cutoff. */
-function isWithinListWindow(entry: ForgeListedPullRequest, sinceMs: number): boolean {
+function isWithinListWindow(entry: ListedTimes, sinceMs: number): boolean {
   const endedAtIso = entry.mergedAtIso ?? entry.closedAtIso;
   return endedAtIso === null || Date.parse(endedAtIso) >= sinceMs;
 }
@@ -3248,6 +3327,10 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       }
       const { plan } = screened;
       const deadlineMs = this.readDeadlineMs(plan.timeoutMs);
+      const before = await this.readRecentlyUpdated(plan, deadlineMs);
+      if (typeof before === 'string') {
+        return { outcome: 'unavailable', reason: before };
+      }
       const combined = new Map<number, ForgeListedPullRequest>();
       // Open first: a pull request that ends between the two reads is then kept as merged or closed.
       for (const openQuery of [true, false]) {
@@ -3255,6 +3338,13 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
         if (failed !== null) {
           return { outcome: 'unavailable', reason: failed };
         }
+      }
+      const after = await this.readRecentlyUpdated(plan, deadlineMs);
+      if (typeof after === 'string') {
+        return { outcome: 'unavailable', reason: after };
+      }
+      if (!coversChangesDuringRead(before, after, plan.sinceMs, combined)) {
+        return { outcome: 'unavailable', reason: 'partial-pull-requests' };
       }
       return {
         outcome: 'listed',
@@ -3279,6 +3369,19 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       return { ok: false, reason: 'invalid-repository' };
     }
     return { ok: true, plan: { repository, sinceMs, limit, timeoutMs } };
+  }
+
+  /** One page of the most recently updated pull requests, or the failure reason. */
+  private async readRecentlyUpdated(
+    plan: ListPullRequestsPlan,
+    deadlineMs: number,
+  ): Promise<RecentlyUpdatedPage | MergedPullRequestUnavailableReason> {
+    const args = graphqlPageArgs(LIST_RECENTLY_UPDATED_QUERY, plan.repository.owner, plan.repository.repo, [], null);
+    const fetched = await this.readGraphqlStdout(args, deadlineMs - Date.now());
+    if (fetched.kind !== 'stdout') {
+      return MERGED_TRANSPORT[fetched.kind];
+    }
+    return parseRecentlyUpdatedPage(fetched.stdout) ?? 'unreadable-pull-requests';
   }
 
   /** Reads one of the two queries into `combined`; the answer is the failure reason, or null when complete. */

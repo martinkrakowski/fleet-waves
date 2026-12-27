@@ -1,5 +1,6 @@
 // ForgeReadAdapter.listPullRequests: two read-only paginated graphql queries, one
-// for every open pull request and one for those merged or closed since a cutoff.
+// for every open pull request and one for those merged or closed since a cutoff,
+// between two one-page reads of the most recently updated pull requests.
 // Anything partial, oversized, failed or malformed is unavailable with a fixed
 // reason code, never a shorter list.
 
@@ -10,6 +11,7 @@ import {
   ForgeReadAdapter,
   LIST_CLOSED_PULL_REQUESTS_QUERY,
   LIST_OPEN_PULL_REQUESTS_QUERY,
+  LIST_RECENTLY_UPDATED_QUERY,
   MAX_LIST_PULL_REQUESTS_PAGES,
   parseListPullRequestsPage,
   WITHHELD_TITLE,
@@ -85,26 +87,46 @@ function pageJson(nodes: unknown, next: string | null = null): string {
   return JSON.stringify({ data: { repository: { pullRequests: { pageInfo, nodes } } } });
 }
 
-/** A fake forge: page `i` of each query is answered by the `i`th string. */
+/** The fields the recently-updated query asks for, taken from a full node. */
+function recent(node: Node): Node {
+  const { number, state, mergedAt, closedAt, updatedAt } = node;
+  return { number, state, mergedAt, closedAt, updatedAt };
+}
+
+function isRecentQuery(args: readonly string[]): boolean {
+  return args.includes(`query=${LIST_RECENTLY_UPDATED_QUERY}`);
+}
+
+/**
+ * A fake forge: page `i` of each query is answered by the `i`th string. `recents`
+ * answers the recently-updated reads before and after the listing; `calls` holds
+ * the listing requests only, `recentCalls` the others.
+ */
 function forge(
   open: readonly string[] = [pageJson([])],
   closed: readonly string[] = [pageJson([])],
   options: Partial<ForgeReadAdapterOptions> = {},
-): { adapter: ForgeReadAdapter; calls: (readonly string[])[] } {
+  recents: readonly string[] = [pageJson([]), pageJson([])],
+): { adapter: ForgeReadAdapter; calls: (readonly string[])[]; recentCalls: (readonly string[])[] } {
   const calls: (readonly string[])[] = [];
+  const recentCalls: (readonly string[])[] = [];
   let openIndex = 0;
   let closedIndex = 0;
   const adapter = new ForgeReadAdapter({
     owner: 'fleet',
     repo: 'sample',
     runGh: async (args) => {
+      if (isRecentQuery(args)) {
+        recentCalls.push(args);
+        return ok(recents[recentCalls.length - 1] ?? '');
+      }
       calls.push(args);
       const isOpen = args.includes(`query=${LIST_OPEN_PULL_REQUESTS_QUERY}`);
       return ok((isOpen ? open[openIndex++] : closed[closedIndex++]) ?? '');
     },
     ...options,
   });
-  return { adapter, calls };
+  return { adapter, calls, recentCalls };
 }
 
 function read(adapter: ForgeReadAdapter, request: unknown = { mergedSince: SINCE_ISO }): Promise<ListPullRequestsResult> {
@@ -225,13 +247,90 @@ describe('listPullRequests: listed answers', () => {
     expect(entries.map((entry) => [entry.number, entry.state])).toEqual([[5, 'merged']]);
   });
 
-  it('withholds a secret-shaped title and cuts a long one to at most 200 bytes', async () => {
-    const { adapter } = forge([
-      pageJson([openNode(1, { title: `rotate ${GH_SAMPLE}` }), openNode(2, { title: 'é'.repeat(150) })]),
-    ]);
-    const entries = await listed(adapter);
-    expect(entries[0]?.title).toBe(WITHHELD_TITLE);
-    expect(Buffer.byteLength(entries[1]!.title, 'utf8')).toBeLessThanOrEqual(200);
+  it('withholds a secret-shaped title', async () => {
+    const { adapter } = forge([pageJson([openNode(1, { title: `rotate ${GH_SAMPLE}` })])]);
+    expect((await listed(adapter))[0]?.title).toBe(WITHHELD_TITLE);
+  });
+
+  it.each([
+    ['keeps a title of exactly 200 bytes', 'é'.repeat(100), 'é'.repeat(100)],
+    // Byte 200 falls inside the 66th three-byte sign, which is dropped whole.
+    ['cuts before a character that crosses the bound', `ab ${'€'.repeat(80)}`, `ab ${'€'.repeat(65)}`],
+    ['drops the word the bound falls in', `${'é'.repeat(95)} ${'ü'.repeat(20)}`, `${'é'.repeat(95)} `],
+    ['leaves nothing of a single word over the bound', 'é'.repeat(150), ''],
+  ])('%s', async (_name, title, expected) => {
+    expect((await listed(forge([pageJson([openNode(1, { title })])]).adapter))[0]?.title).toBe(expected);
+  });
+});
+
+describe('listPullRequests: changes during the read', () => {
+  const before = recent(mergedNode(1, { updatedAt: isoAt(2 * HOUR_MS) }));
+  const during = isoAt(3 * HOUR_MS);
+  const old = isoAt(-HOUR_MS);
+
+  /** Lists open 3 and merged 1, 2 on two closed pages, with `after` as the final recently-updated page. */
+  function changed(after: readonly Node[], next: string | null = null): ReturnType<typeof forge> {
+    return forge(
+      [pageJson([openNode(3)])],
+      [pageJson([mergedNode(1)], 'next'), pageJson([mergedNode(2)])],
+      {},
+      [pageJson([before], 'older'), pageJson(after, next)],
+    );
+  }
+
+  it('reads the recently updated pull requests of every state once before and once after the listing', async () => {
+    const { adapter, calls, recentCalls } = changed([before]);
+    expect(await numbers(adapter)).toEqual([1, 2, 3]);
+    expect(calls).toHaveLength(3);
+    expect(recentCalls).toHaveLength(2);
+    expect(recentCalls[1]?.join(' ')).not.toContain('after=');
+    expect(LIST_RECENTLY_UPDATED_QUERY).toContain('states: [OPEN, MERGED, CLOSED], first: 100');
+    expect(LIST_RECENTLY_UPDATED_QUERY).toContain('orderBy: {field: UPDATED_AT, direction: DESC}');
+  });
+
+  it.each([
+    ['a merged one updated on an unread page', mergedNode(7, { updatedAt: during })],
+    ['a closed one updated on an unread page', closedNode(7, { updatedAt: during })],
+    ['an old one closed, then reopened between the two queries', openNode(7, { updatedAt: during })],
+    ['one updated in the same second as the newest before the read', mergedNode(7, { updatedAt: isoAt(2 * HOUR_MS) })],
+  ])('is partial when the listing missed %s', async (_name, node) => {
+    expect(await read(changed([recent(node), before]).adapter)).toEqual(PARTIAL);
+  });
+
+  it('still lists when the changed pull requests are all listed or ended before the cutoff', async () => {
+    const after = [
+      recent(mergedNode(2, { updatedAt: during })),
+      recent(openNode(3, { updatedAt: during })),
+      recent(closedNode(8, { closedAt: old, updatedAt: during })),
+      recent(mergedNode(9, { mergedAt: old, closedAt: old, updatedAt: during })),
+    ];
+    expect(await numbers(changed([...after, before]).adapter)).toEqual([1, 2, 3]);
+  });
+
+  it('is partial when more changed than one page shows, up to a tie with the newest before the read', async () => {
+    const newer = recent(mergedNode(2, { updatedAt: during }));
+    expect(await read(changed([newer], 'more').adapter)).toEqual(PARTIAL);
+    expect(await read(changed([newer, before], 'more').adapter)).toEqual(PARTIAL);
+    const older = recent(mergedNode(2, { updatedAt: isoAt(2 * HOUR_MS - 1_000) }));
+    expect(await numbers(changed([before, older], 'more').adapter)).toEqual([1, 2, 3]);
+  });
+
+  it('is partial when a repository empty before the read has more than one page after it', async () => {
+    const after = pageJson([recent(openNode(1))], 'more');
+    const { adapter } = forge([pageJson([openNode(1)])], undefined, {}, [pageJson([]), after]);
+    expect(await read(adapter)).toEqual(PARTIAL);
+  });
+
+  it.each<[string, unknown]>([
+    ['an unknown key', { ...before, extra: 1 }],
+    ['a zero number', { ...before, number: 0 }],
+    ['a null update time', { ...before, updatedAt: null }],
+    ['a state that disagrees with its times', { ...before, state: 'OPEN' }],
+    ['a null node', null],
+  ])('is unavailable for a recently updated pull request with %s, before or after the listing', async (_name, node) => {
+    const bad = pageJson([before, node]);
+    expect(await read(forge(undefined, undefined, {}, [bad, pageJson([])]).adapter)).toEqual(UNREADABLE);
+    expect(await read(forge(undefined, undefined, {}, [pageJson([]), bad]).adapter)).toEqual(UNREADABLE);
   });
 });
 
@@ -435,7 +534,8 @@ describe('listPullRequests: budgets and transport', () => {
   it('is unavailable when a later query fails, never the open half alone', async () => {
     let calls = 0;
     const { adapter } = forge([], [], {
-      runGh: async () => {
+      runGh: async (args) => {
+        if (isRecentQuery(args)) return ok(pageJson([]));
         calls += 1;
         return calls === 1 ? ok(pageJson([openNode(1)])) : { exitCode: 1, stdout: '', stderr: GH_SAMPLE };
       },
@@ -457,7 +557,7 @@ describe('listPullRequests: budgets and transport', () => {
     expect(await read(forge([text]).adapter)).toEqual(unavailable('too-large'));
   });
 
-  it('covers both queries with one deadline', async () => {
+  it('covers every query with one deadline', async () => {
     let calls = 0;
     const { adapter } = forge([], [], {
       runGh: async () => {
@@ -466,14 +566,15 @@ describe('listPullRequests: budgets and transport', () => {
         return ok(pageJson([]));
       },
     });
-    expect(await read(adapter, { mergedSince: SINCE_ISO, timeoutMs: 1_000 })).toEqual(unavailable('timed-out'));
-    expect(calls).toBe(1);
+    expect(await read(adapter, { mergedSince: SINCE_ISO, timeoutMs: 3_000 })).toEqual(unavailable('timed-out'));
+    expect(calls).toBe(3);
+    expect(await read(adapter, { mergedSince: SINCE_ISO, timeoutMs: 4_000 })).toEqual({ outcome: 'listed', pullRequests: [] });
   });
 
   it('is timed-out for a non-positive timeout, without a request', async () => {
-    const { adapter, calls } = forge();
+    const { adapter, calls, recentCalls } = forge();
     expect(await read(adapter, { mergedSince: SINCE_ISO, timeoutMs: 0 })).toEqual(unavailable('timed-out'));
-    expect(calls).toHaveLength(0);
+    expect([...calls, ...recentCalls]).toHaveLength(0);
   });
 
   it('is forge-not-configured without a runner', async () => {
@@ -484,10 +585,10 @@ describe('listPullRequests: budgets and transport', () => {
 
 describe('listPullRequests: the request', () => {
   async function refused(request: unknown, expected: ListPullRequestsResult = INVALID): Promise<void> {
-    const { adapter, calls } = forge();
+    const { adapter, calls, recentCalls } = forge();
     // Called directly: the helper's default would replace an `undefined` request.
     expect(await adapter.listPullRequests(request as Parameters<typeof adapter.listPullRequests>[0])).toEqual(expected);
-    expect(calls).toHaveLength(0);
+    expect([...calls, ...recentCalls]).toHaveLength(0);
   }
 
   it.each<[string, unknown]>([
@@ -510,6 +611,9 @@ describe('listPullRequests: the request', () => {
     ['a fractional limit', { mergedSince: SINCE_ISO, limit: 1.5 }],
     ['a limit over the maximum', { mergedSince: SINCE_ISO, limit: MAX_MERGED_PULL_REQUESTS + 1 }],
     ['a string timeout', { mergedSince: SINCE_ISO, timeoutMs: '5' }],
+    ['a NaN timeout', { mergedSince: SINCE_ISO, timeoutMs: Number.NaN }],
+    ['an infinite timeout', { mergedSince: SINCE_ISO, timeoutMs: Number.POSITIVE_INFINITY }],
+    ['a negative infinite timeout', { mergedSince: SINCE_ISO, timeoutMs: Number.NEGATIVE_INFINITY }],
     ['a null repository', { mergedSince: SINCE_ISO, repository: null }],
     ['a repository with an extra key', { mergedSince: SINCE_ISO, repository: { owner: 'a', repo: 'b', extra: 1 } }],
     ['a non-iterable record as mergedSince', { mergedSince: {} }],
