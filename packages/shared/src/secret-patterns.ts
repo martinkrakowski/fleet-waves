@@ -36,6 +36,16 @@ export function namedSecretPatterns(): readonly NamedSecretPattern[] {
   return LEGACY_SECRET_SHAPES;
 }
 
+/** A `jwt` whose first part begins a run of token characters. */
+const JWT_AT_RUN_START = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/;
+
+/** A `jwt` that starts after a `-` or `_`: its first part up to the next such start, then two or more later parts. */
+const JWT_AFTER_SEPARATOR = [
+  String.raw`(?<=[_-])eyJ[A-Za-z0-9_-]{20}`,
+  String.raw`[A-Za-z0-9]{0,512}(?:[_-](?!eyJ)[A-Za-z0-9]{0,512}){0,64}`,
+  String.raw`(?:\.[A-Za-z0-9_-]{10,16384}){2,101}`,
+].join('');
+
 /**
  * The one canonical secret-pattern registry. All 17 named rules live here, in
  * the shell table's order, each POSIX ERE translated to an equivalent JS
@@ -64,11 +74,7 @@ export const LANE_DIFF_SECRET_PATTERNS: readonly NamedSecretPattern[] = [
   { name: 'openai-style-key', regex: /sk-[A-Za-z0-9_-]{20,}/ },
   { name: 'openrouter-key', regex: /sk-or-v1-[0-9a-f]{20,}/ },
   { name: 'slack-token', regex: /xox[abpr]-[A-Za-z0-9-]{10,}/ },
-  {
-    name: 'jwt',
-    regex:
-      /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|(?<=[_-])eyJ[A-Za-z0-9_-]{20}[A-Za-z0-9]{0,512}(?:[_-](?!eyJ)[A-Za-z0-9]{0,512}){0,64}\.[A-Za-z0-9_-]{10,16384}(?:\.[A-Za-z0-9_-]{10,16384}){1,100}/,
-  },
+  { name: 'jwt', regex: new RegExp(`${JWT_AT_RUN_START.source}|${JWT_AFTER_SEPARATOR}`) },
   { name: 'ssh-public-key-material', regex: /ssh-(rsa|ed25519|dss|ecdsa) AAAA[A-Za-z0-9+/]{20,}/ },
   { name: 'opencode-server-password', regex: /OPENCODE_SERVER_PASSWORD[ \t\v\f\r]*=[ \t\v\f\r]*[^ \t\v\f\r]+/ },
   { name: 'agy-oauth-file', regex: /antigravity-oauth-token/ },
