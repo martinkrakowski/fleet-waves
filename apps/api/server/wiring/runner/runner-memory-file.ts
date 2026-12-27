@@ -15,6 +15,7 @@ import { randomBytes } from "node:crypto";
 import {
   closeSync,
   constants,
+  fchmodSync,
   fsyncSync,
   fstatSync,
   mkdirSync,
@@ -387,6 +388,8 @@ function writeTemporary(tempPath: string, bytes: Buffer): void {
   const fd = openSync(tempPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   let open = true;
   try {
+    // The umask of the process can take rights away from the mode given to open.
+    fchmodSync(fd, 0o600);
     writeAll(fd, bytes);
     fsyncSync(fd);
     open = false;

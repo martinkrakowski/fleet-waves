@@ -34,7 +34,7 @@ import {
 
 // The calls a save makes that change or flush something, in order. `failAt` makes the call at that
 // position fail; `before` runs ahead of each call, to look at the directory as a crash would leave it.
-type Step = "write" | "flush" | "close" | "rename";
+type Step = "mode" | "write" | "flush" | "close" | "rename";
 const seam = vi.hoisted(() => ({
   steps: [] as string[],
   failAt: 0,
@@ -54,6 +54,10 @@ vi.mock("node:fs", async (importOriginal) => {
       throw new Error(`simulated failure of ${name}`);
     }
   };
+  const fchmodSync = (fd: number, mode: number): void => {
+    step("mode");
+    actual.fchmodSync(fd, mode);
+  };
   const writeSync = ((fd: number, bytes: Buffer, offset: number, length: number) => {
     step("write");
     return actual.writeSync(fd, bytes, offset, length);
@@ -71,13 +75,13 @@ vi.mock("node:fs", async (importOriginal) => {
     step("rename");
     actual.renameSync(from, to);
   };
-  return { ...actual, writeSync, fsyncSync, closeSync, renameSync };
+  return { ...actual, fchmodSync, writeSync, fsyncSync, closeSync, renameSync };
 });
 
 /** What a save does once its directory is prepared. */
-const SAVE_STEPS: readonly Step[] = ["write", "flush", "close", "rename", "flush", "close"];
-const RENAME_AT = 4;
-const LAST_FLUSH_AT = 5;
+const SAVE_STEPS: readonly Step[] = ["mode", "write", "flush", "close", "rename", "flush", "close"];
+const RENAME_AT = 5;
+const LAST_FLUSH_AT = 6;
 
 const CLOCK = 1_700_000_000_000;
 const clock = (): number => CLOCK;
@@ -183,6 +187,20 @@ describe("createRunnerMemoryFile", () => {
     expect(lstatSync(memoryPath()).uid).toBe(uid);
     expect(readdirSync(memoryDir())).toEqual(["memory.json"]);
     expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+  });
+
+  it("writes a file the owner can read under a umask that takes that right away", () => {
+    const file = adapter();
+    expect(file.save(emptyRunnerMemory())).toBe(true);
+    const umask = process.umask(0o477);
+    try {
+      expect(file.save(validFile())).toBe(true);
+    } finally {
+      process.umask(umask);
+    }
+    expect(lstatSync(memoryPath()).mode & 0o777).toBe(0o600);
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+    expect(asides()).toEqual([]);
   });
 
   it("keeps the old file when a save fails", () => {
@@ -293,7 +311,7 @@ describe("createRunnerMemoryFile", () => {
 
     const old = { ok: true, memory: initial, recovered: false };
     const fresh = { ok: true, memory: next, recovered: false };
-    expect(seen).toEqual([old, old, old, old, fresh, fresh]);
+    expect(seen).toEqual([old, old, old, old, old, fresh, fresh]);
   });
 
   it("removes only its own leftover temporary files", () => {
@@ -402,7 +420,7 @@ describe("createRunnerMemoryFile", () => {
     const fresh = old + 1;
     put({
       v: MEMORY_VERSION,
-      grants: [grant("expired", old), grant("keep", fresh, 2), grant("future", now + 5_000, 3), grant("keep", now - 1, 4)],
+      grants: [grant("expired", old), grant("fresh", fresh, 5), grant("keep", now - 2, 2), grant("future", now + 5_000, 3), grant("keep", now - 1, 4)],
       cancels: [cancel("expired-c", old), cancel("future-c", now + 9_000)],
       outcomes: [outcomeTooLarge("expired-o", old), outcomeBody("future-o", now + 7_000, '{"z":1}')],
       lateResults: [lateResult("expired-l", old), lateResult("future-l", now + 6_000, '{"z":2}')],
@@ -411,7 +429,7 @@ describe("createRunnerMemoryFile", () => {
       ok: true,
       recovered: false,
       memory: {
-        grants: [grant("future", now, 3), grant("keep", now - 1, 4)],
+        grants: [grant("fresh", fresh, 5), grant("future", now, 3), grant("keep", now - 1, 4)],
         cancels: [cancel("future-c", now)],
         outcomes: [outcomeBody("future-o", now, '{"z":1}')],
         lateResults: [lateResult("future-l", now, '{"z":2}')],
@@ -439,9 +457,9 @@ describe("createRunnerMemoryFile", () => {
     expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
   });
 
-  it("saves and loads a memory that is at every limit", () => {
+  it("saves and loads a memory that is at every limit, with bodies of quotes that take twice their size in the file", () => {
     const file = adapter();
-    // Ids of the full length, and bodies in which every character is escaped in the file.
+    // Ids of the full length, and bodies of quotes: each is written as two bytes, the most JSON text needs.
     const id = (prefix: string, index: number): string => `${prefix}-${index}-`.padEnd(128, "x");
     const memory: RunnerMemory = {
       grants: Array.from({ length: MAX_EPOCH_MARKS }, (_, i) => ({
