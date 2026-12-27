@@ -87,10 +87,7 @@ export function QuestionsClient({ data }: { data: QuestionsData }) {
     actions = <RouteChip variant="gap">not configured · not read</RouteChip>;
   }
 
-  const metaText =
-    data.view === "listed"
-      ? `${summaryText(questions)} · recorded, read ${data.observedAtIso}`
-      : "";
+  const metaText = data.view === "listed" ? summaryText(questions) : null;
 
   return (
     <div className={styles.page}>
@@ -99,8 +96,13 @@ export function QuestionsClient({ data }: { data: QuestionsData }) {
         description="Questions the orchestrator asked the owner. Read-only: nothing here answers, approves or grants anything. A one-way question is answered only by the owner's signed decision for its linked request."
         actions={actions}
       />
-      <p className={styles.meta} aria-live="polite">
-        {metaText}
+      <p className={styles.meta}>
+        {metaText === null ? null : (
+          <>
+            <span aria-live="polite">{metaText}</span>
+            {` · recorded, read ${data.observedAtIso}`}
+          </>
+        )}
       </p>
       {data.view === "listed" ? (
         <div className={styles.tools}>
