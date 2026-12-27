@@ -72,4 +72,47 @@ describe('work a brief leaves out', () => {
     const quoted = /line that starts "([^"]+)"/.exec(BRIEF_SCOPE_RULE)?.[1] ?? 'no cut line in the rule';
     expect(first.split('\n').some((line) => line.startsWith(quoted))).toBe(true);
   });
+
+  const CUT_LINE = '[original brief truncated: 120 bytes omitted; read the brief file in the worktree]';
+  const GOAL = `# UNIT-1\n\n## Goal\n\n${LEFT_OUT}\n`;
+
+  it.each([
+    ['directly after the goal', `${GOAL}${CUT_LINE}\n\n## Steps\n\n1. Add the key.\n`],
+    ['at the very end', `${GOAL}\n## Steps\n\n1. Add the key.\n${CUT_LINE}`],
+    ['at the very end, before a line end', `${GOAL}\n## Steps\n\n1. Add the key.\n${CUT_LINE}\n`],
+    ['with CRLF line ends', `${GOAL}\n## Steps\n\n1. Add the key.\n${CUT_LINE}\n`.replaceAll('\n', '\r\n')],
+    // A cut inside a code block leaves the fence open, so the mark counts there too.
+    ['inside a code block the cut left open', `${GOAL}\n## Commands\n\n\`\`\`text\nyarn build\n${CUT_LINE}`],
+    ['inside a closed code block', `${GOAL}\n## Notes\n\n\`\`\`text\n${CUT_LINE}\n\`\`\`\n`],
+  ])('carries no goal when the cut mark stands %s', (_name, prose) => {
+    expect(reviewReservedScopeOf(prose, MANIFEST)).toBeUndefined();
+  });
+
+  it.each([
+    ['quoted in the middle of a line', `The handover writes "${CUT_LINE}" when it cuts.`],
+    ['followed by other words', `${CUT_LINE} is what a cut looks like.`],
+  ])('still carries the goal when the words of the mark are only %s', (_name, line) => {
+    expect(reviewReservedScopeOf(`${GOAL}\n## Notes\n\n${line}\n`, MANIFEST)?.goal).toBe(LEFT_OUT);
+  });
+
+  it('a goal ahead of a real cut excuses nothing in a code, pre-merge or handover review of either round', () => {
+    const long = `Input-boundary: no, a flag\n${BRIEF}${'padding line\n'.repeat(MAX_HANDOVER_BRIEF_BYTES / 10)}`;
+    let original = long;
+    for (const round of [1, 2] as const) {
+      const handover = handoverOf(original, round);
+      original = originalBriefOf(handover) ?? '';
+      expect(original.indexOf(LEFT_OUT)).toBeGreaterThan(-1);
+      expect(original.indexOf('[original brief truncated:')).toBeGreaterThan(original.indexOf(LEFT_OUT));
+      const reservedScope = reviewReservedScopeOf(original, MANIFEST);
+      expect(reservedScope?.inputBoundary).toBe('Input-boundary: no, a flag');
+      for (const kind of ['code-review', 'pre-merge'] as const) {
+        const sections = reservedScopeSections({ kind, reservedScope }, 'a'.repeat(32));
+        expect(sections).toHaveLength(1);
+        expect(sections.join('\n')).not.toContain(LEFT_OUT);
+      }
+      // The brief check reads the handover itself: the line is there, and the rule says what it means.
+      expect(handover).toMatch(/^\[original brief truncated: /m);
+      expect(briefScopeRuleFor('brief-check', handover)).toContain('a line that starts "[original brief truncated:", no item is left out');
+    }
+  });
 });
