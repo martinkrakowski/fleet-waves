@@ -347,6 +347,128 @@ describe('trial report', () => {
     });
   });
 
+  it('a merged unit without any attempt makes the cost and the fix attempts unknown', async () => {
+    await assignWorkOrder(dir, 'theta', 'a', 'wo-11');
+    await assignWorkOrder(dir, 'theta', 'a', 'wo-12');
+    await seedStores(dir, {
+      attempts: [attempt('attempt-12', 'wo-11', { usage: usage(0.5) })],
+      runs: [laneRun(runId(11), 'wo-11'), laneRun(runId(12), 'wo-12')],
+      conduct: [
+        conduct(runId(11), 'merged', '2026-12-01T11:00:00.000Z', ulid(24)),
+        conduct(runId(12), 'merged', '2026-12-01T12:00:00.000Z', ulid(25)),
+      ],
+    });
+
+    const result = await run(['report', '--trial', 'theta'], dir);
+
+    expect(result.code).toBe(0);
+    expect(armsOf(result)[0]).toEqual({
+      arm: 'a',
+      units: 2,
+      merged: 2,
+      mergeRate: 1,
+      fixAttemptsPerMergedUnit: 'unknown',
+      totalMeasuredCostUsd: 'unknown',
+      costPerMergedUnitUsd: 'unknown',
+      meanMinutesToMerge: 'unknown',
+      parks: 0,
+    });
+  });
+
+  it('a unit that has not started adds a cost of 0', async () => {
+    await assignWorkOrder(dir, 'iota', 'a,b', 'wo-13');
+    await assignWorkOrder(dir, 'iota', 'a,b', 'wo-14');
+    await assignWorkOrder(dir, 'iota', 'a,b', 'wo-15');
+    await seedStores(dir, {
+      attempts: [attempt('attempt-13', 'wo-13', { usage: usage(0.5) })],
+      runs: [laneRun(runId(13), 'wo-13')],
+      conduct: [conduct(runId(13), 'merged', '2026-12-01T11:00:00.000Z', ulid(26))],
+    });
+
+    const result = await run(['report', '--trial', 'iota'], dir);
+
+    expect(result.code).toBe(0);
+    expect(armsOf(result)[0]).toMatchObject({
+      arm: 'a',
+      units: 2,
+      merged: 1,
+      fixAttemptsPerMergedUnit: 0,
+      totalMeasuredCostUsd: 0.5,
+      costPerMergedUnitUsd: 0.5,
+      meanMinutesToMerge: 60,
+    });
+    expect(armsOf(result)[1]).toMatchObject({
+      arm: 'b',
+      units: 1,
+      merged: 0,
+      totalMeasuredCostUsd: 0,
+      costPerMergedUnitUsd: 'unknown',
+    });
+  });
+
+  it('an attempt time that does not parse makes the mean unknown', async () => {
+    await assignWorkOrder(dir, 'kappa', 'a', 'wo-16');
+    await assignWorkOrder(dir, 'kappa', 'a', 'wo-17');
+    await seedStores(dir, {
+      attempts: [
+        attempt('attempt-14', 'wo-16', { createdAtIso: 'not-a-time', usage: usage(0.5) }),
+        attempt('attempt-15', 'wo-16', {
+          kind: 'fix',
+          fixNumber: 1,
+          priorAttemptId: 'attempt-14',
+          createdAtIso: '2026-12-01T10:30:00.000Z',
+          usage: usage(0.25),
+        }),
+        attempt('attempt-16', 'wo-17', { usage: usage(1) }),
+      ],
+      runs: [laneRun(runId(16), 'wo-16'), laneRun(runId(17), 'wo-17')],
+      conduct: [
+        conduct(runId(16), 'merged', '2026-12-01T11:00:00.000Z', ulid(27)),
+        conduct(runId(17), 'merged', '2026-12-01T11:00:00.000Z', ulid(28)),
+      ],
+    });
+
+    const result = await run(['report', '--trial', 'kappa'], dir);
+
+    expect(result.code).toBe(0);
+    expect(armsOf(result)[0]).toMatchObject({
+      merged: 2,
+      fixAttemptsPerMergedUnit: 0.5,
+      totalMeasuredCostUsd: 1.75,
+      meanMinutesToMerge: 'unknown',
+    });
+  });
+
+  it('a unit with several runs uses the merge time of the merged run and the parks of all runs', async () => {
+    await assignWorkOrder(dir, 'lambda', 'a', 'wo-18');
+    await seedStores(dir, {
+      attempts: [
+        attempt('attempt-17', 'wo-18', { usage: usage(0.5) }),
+        attempt('attempt-18', 'wo-18', { createdAtIso: '2026-12-01T11:30:00.000Z', usage: usage(1) }),
+      ],
+      runs: [
+        laneRun(runId(18), 'wo-18', { parkCount: 2 }),
+        laneRun(runId(19), 'wo-18', { parkCount: 1 }),
+      ],
+      conduct: [
+        conduct(runId(18), 'stopped', '2026-12-01T11:00:00.000Z', ulid(29)),
+        conduct(runId(19), 'merged', '2026-12-01T12:00:00.000Z', ulid(30)),
+      ],
+    });
+
+    const result = await run(['report', '--trial', 'lambda'], dir);
+
+    expect(result.code).toBe(0);
+    expect(armsOf(result)[0]).toMatchObject({
+      units: 1,
+      merged: 1,
+      totalMeasuredCostUsd: 1.5,
+      costPerMergedUnitUsd: 1.5,
+      meanMinutesToMerge: 120,
+      parks: 3,
+    });
+  });
+
   it('refuses when a stored attempt record does not read', async () => {
     await assignWorkOrder(dir, 'eta', 'a', 'wo-10');
     await seedStores(dir, {

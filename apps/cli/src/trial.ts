@@ -786,7 +786,8 @@ export interface TrialWorkOrderRows {
 /**
  * One arm's row of the report. A figure that cannot be measured is the word
  * `unknown`, never a smaller number: an unmeasured cost, an arm without a
- * merged unit and a merge without a first attempt are all unknown.
+ * merged unit, a merged unit without an attempt and an attempt time that does
+ * not parse are all unknown.
  */
 export interface TrialArmSummary {
   readonly arm: string;
@@ -815,8 +816,12 @@ function measuredCostUsd(attempt: AttemptRecord): number | null {
   return typeof cost === 'number' ? cost : null;
 }
 
-/** The arm's measured cost: the sum of its attempts' costs, or unknown when one of them was not measured. */
-function totalMeasuredCost(attempts: readonly AttemptRecord[]): number | 'unknown' {
+/**
+ * The arm's measured cost: the sum of its attempts' costs, or unknown when one
+ * of them was not measured or a merged unit has no attempt on record.
+ */
+function totalMeasuredCost(attempts: readonly AttemptRecord[], attemptsMissing: boolean): number | 'unknown' {
+  if (attemptsMissing) return UNKNOWN;
   let total = 0;
   for (const attempt of attempts) {
     const cost = measuredCostUsd(attempt);
@@ -831,9 +836,11 @@ function mergeRateOf(merged: number, units: number): number {
   return units === 0 ? 0 : roundTo(merged / units, 4);
 }
 
-/** The fix attempts the arm's merged units took, per merged unit. */
-function fixAttemptsPerMergedUnit(fixAttempts: number, merged: number): number | 'unknown' {
-  return merged === 0 ? UNKNOWN : roundTo(fixAttempts / merged, 4);
+/** The fix attempts the arm's merged units took, per merged unit; unknown when one of them has no attempt on record. */
+function fixAttemptsPerMergedUnit(mergedFacts: readonly WorkOrderFacts[], attemptsMissing: boolean): number | 'unknown' {
+  if (mergedFacts.length === 0 || attemptsMissing) return UNKNOWN;
+  const fixAttempts = mergedFacts.reduce((sum, fact) => sum + fact.fixAttempts, 0);
+  return roundTo(fixAttempts / mergedFacts.length, 4);
 }
 
 /** The arm's measured cost per merged unit. */
@@ -893,21 +900,29 @@ interface WorkOrderFacts {
   readonly merged: boolean;
   readonly mergedAtIso: string | null;
   readonly firstAttemptAtIso: string | null;
+  readonly attempts: number;
   readonly fixAttempts: number;
   readonly parks: number;
 }
 
-/** The time of the earliest attempt of a work order, or null when it has none that can be read. */
+/**
+ * The time of the earliest attempt of a work order, or null when it has none or
+ * one of the times does not parse: that attempt may be the earliest.
+ */
 function firstAttemptAtIso(attempts: readonly AttemptRecord[]): string | null {
   let earliest: { readonly at: string; readonly ms: number } | null = null;
   for (const attempt of attempts) {
     const ms = Date.parse(attempt.createdAtIso);
-    if (!Number.isFinite(ms)) continue;
+    if (!Number.isFinite(ms)) return null;
     if (earliest === null || ms < earliest.ms) earliest = { at: attempt.createdAtIso, ms };
   }
   return earliest?.at ?? null;
 }
 
+/**
+ * A work order's runs follow each other and arrive oldest first, so the first
+ * merged run is the unit's first merge. The attempts and parks of all its runs count.
+ */
 function workOrderFacts(row: TrialWorkOrderRows): WorkOrderFacts {
   const runs = row.runs.map((run) => runFacts(run, row.journalEntries));
   const mergedRun = runs.find((facts) => facts.merged) ?? null;
@@ -915,6 +930,7 @@ function workOrderFacts(row: TrialWorkOrderRows): WorkOrderFacts {
     merged: mergedRun !== null,
     mergedAtIso: mergedRun?.mergedAtIso ?? null,
     firstAttemptAtIso: firstAttemptAtIso(row.attempts),
+    attempts: row.attempts.length,
     fixAttempts: row.attempts.filter((attempt) => attempt.kind === 'fix').length,
     parks: runs.reduce((sum, facts) => sum + facts.parks, 0),
   };
@@ -932,15 +948,16 @@ function summariseArm(arm: string, rows: readonly TrialWorkOrderRows[]): TrialAr
   const facts = rows.map(workOrderFacts);
   const mergedFacts = facts.filter((fact) => fact.merged);
   const merged = mergedFacts.length;
-  const total = totalMeasuredCost(rows.flatMap((row) => row.attempts));
-  const fixAttempts = mergedFacts.reduce((sum, fact) => sum + fact.fixAttempts, 0);
+  // A merged unit took at least one attempt: none on record is a gap, not a 0.
+  const attemptsMissing = mergedFacts.some((fact) => fact.attempts === 0);
+  const total = totalMeasuredCost(rows.flatMap((row) => row.attempts), attemptsMissing);
   const spans = mergedFacts.map((fact) => minutesToMerge(fact));
   return {
     arm,
     units: rows.length,
     merged,
     mergeRate: mergeRateOf(merged, rows.length),
-    fixAttemptsPerMergedUnit: fixAttemptsPerMergedUnit(fixAttempts, merged),
+    fixAttemptsPerMergedUnit: fixAttemptsPerMergedUnit(mergedFacts, attemptsMissing),
     totalMeasuredCostUsd: total,
     costPerMergedUnitUsd: costPerMergedUnit(total, merged),
     meanMinutesToMerge: meanMinutesToMerge(spans),
