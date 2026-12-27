@@ -87,10 +87,11 @@ function pageJson(nodes: unknown, next: string | null = null): string {
   return JSON.stringify({ data: { repository: { pullRequests: { pageInfo, nodes } } } });
 }
 
-/** The fields the recently-updated query asks for, taken from a full node. */
+/** The fields the recently-updated query asks for: a full node without its CI state. */
 function recent(node: Node): Node {
-  const { number, state, mergedAt, closedAt, updatedAt } = node;
-  return { number, state, mergedAt, closedAt, updatedAt };
+  const fields = { ...node };
+  delete fields.statusCheckRollup;
+  return fields;
 }
 
 function isRecentQuery(args: readonly string[]): boolean {
@@ -264,7 +265,8 @@ describe('listPullRequests: listed answers', () => {
 });
 
 describe('listPullRequests: changes during the read', () => {
-  const before = recent(mergedNode(1, { updatedAt: isoAt(2 * HOUR_MS) }));
+  const newest = mergedNode(1, { updatedAt: isoAt(2 * HOUR_MS) });
+  const before = recent(newest);
   const during = isoAt(3 * HOUR_MS);
   const old = isoAt(-HOUR_MS);
 
@@ -272,7 +274,7 @@ describe('listPullRequests: changes during the read', () => {
   function changed(after: readonly Node[], next: string | null = null): ReturnType<typeof forge> {
     return forge(
       [pageJson([openNode(3)])],
-      [pageJson([mergedNode(1)], 'next'), pageJson([mergedNode(2)])],
+      [pageJson([newest], 'next'), pageJson([mergedNode(2)])],
       {},
       [pageJson([before], 'older'), pageJson(after, next)],
     );
@@ -297,22 +299,48 @@ describe('listPullRequests: changes during the read', () => {
     expect(await read(changed([recent(node), before]).adapter)).toEqual(PARTIAL);
   });
 
-  it('still lists when the changed pull requests are all listed or ended before the cutoff', async () => {
+  it.each([
+    ['merged', mergedNode(3, { updatedAt: during })],
+    ['closed', closedNode(3, { updatedAt: during })],
+    ['reopened', openNode(2, { updatedAt: during })],
+    ['given a new head', openNode(3, { headRefOid: oid(99), updatedAt: during })],
+    ['only updated', openNode(3, { updatedAt: during })],
+    ['merged within the second of its last update', mergedNode(3)],
+    ['closed within the second of its last update', closedNode(3)],
+    ['reopened within the second of its last update', openNode(2)],
+    ['given a new head within the second of its last update', openNode(3, { headRefOid: oid(99) })],
+    ['given a new head ref within the second of its last update', openNode(3, { headRefName: 'other' })],
+    ['given a new base within the second of its last update', openNode(3, { baseRefName: 'release' })],
+    ['given a new title within the second of its last update', openNode(3, { title: 'Other' })],
+    ['given another merge time', mergedNode(2, { mergedAt: isoAt(2 * HOUR_MS) })],
+    ['given another close time', mergedNode(2, { closedAt: isoAt(2 * HOUR_MS) })],
+  ])('is partial when a listed pull request was %s before the final read', async (_name, node) => {
+    expect(await read(changed([recent(node), before]).adapter)).toEqual(PARTIAL);
+  });
+
+  it('is partial when a listed open pull request ended before a cutoff slightly in the future', async () => {
+    const ended = Date.parse(NOW_ISO) + 1_000;
+    const times = { closedAt: new Date(ended).toISOString(), updatedAt: new Date(ended).toISOString() };
+    const { adapter } = forge([pageJson([openNode(3)])], undefined, {}, [pageJson([]), pageJson([recent(closedNode(3, times))])]);
+    expect(await read(adapter, { mergedSince: new Date(ended + 30_000).toISOString() })).toEqual(PARTIAL);
+  });
+
+  it('still lists when every listed pull request is unchanged and the others ended before the cutoff', async () => {
     const after = [
-      recent(mergedNode(2, { updatedAt: during })),
-      recent(openNode(3, { updatedAt: during })),
       recent(closedNode(8, { closedAt: old, updatedAt: during })),
       recent(mergedNode(9, { mergedAt: old, closedAt: old, updatedAt: during })),
+      before,
+      recent(mergedNode(2)),
+      recent(openNode(3)),
     ];
-    expect(await numbers(changed([...after, before]).adapter)).toEqual([1, 2, 3]);
+    expect(await numbers(changed(after).adapter)).toEqual([1, 2, 3]);
   });
 
   it('is partial when more changed than one page shows, up to a tie with the newest before the read', async () => {
-    const newer = recent(mergedNode(2, { updatedAt: during }));
+    const newer = recent(closedNode(8, { closedAt: old, updatedAt: during }));
     expect(await read(changed([newer], 'more').adapter)).toEqual(PARTIAL);
     expect(await read(changed([newer, before], 'more').adapter)).toEqual(PARTIAL);
-    const older = recent(mergedNode(2, { updatedAt: isoAt(2 * HOUR_MS - 1_000) }));
-    expect(await numbers(changed([before, older], 'more').adapter)).toEqual([1, 2, 3]);
+    expect(await numbers(changed([newer, before, recent(mergedNode(2))], 'more').adapter)).toEqual([1, 2, 3]);
   });
 
   it('is partial when a repository empty before the read has more than one page after it', async () => {
@@ -325,6 +353,7 @@ describe('listPullRequests: changes during the read', () => {
     ['an unknown key', { ...before, extra: 1 }],
     ['a zero number', { ...before, number: 0 }],
     ['a null update time', { ...before, updatedAt: null }],
+    ['a short head commit', { ...before, headRefOid: 'abc' }],
     ['a state that disagrees with its times', { ...before, state: 'OPEN' }],
     ['a null node', null],
   ])('is unavailable for a recently updated pull request with %s, before or after the listing', async (_name, node) => {

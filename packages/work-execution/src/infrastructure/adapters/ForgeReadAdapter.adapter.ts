@@ -2414,7 +2414,9 @@ export function parseMergedPullRequestsSincePage(stdout: unknown): MergedPullReq
 
 // --- WB5c1b: open, plus recently merged or closed, pull requests --------------
 
-const LISTED_PULL_REQUEST_FIELDS = `number state headRefOid headRefName baseRefName title mergedAt closedAt updatedAt
+const LISTED_PULL_REQUEST_FACTS = 'number state headRefOid headRefName baseRefName title mergedAt closedAt updatedAt';
+
+const LISTED_PULL_REQUEST_FIELDS = `${LISTED_PULL_REQUEST_FACTS}
         statusCheckRollup {
           contexts(first: 100) {
             pageInfo { hasNextPage endCursor }
@@ -2444,13 +2446,14 @@ export const LIST_CLOSED_PULL_REQUESTS_QUERY = listPullRequestsQuery('[MERGED, C
 /**
  * The most recently updated pull requests of every state, read once before and
  * once after the two listing queries. A pull request updated during the listing
- * can move past a cursor or between the two queries; it is then in the second read.
+ * can move past a cursor or between the two queries, or differ from its listed
+ * entry; it is then in the second read.
  */
 export const LIST_RECENTLY_UPDATED_QUERY = `query($owner: String!, $repo: String!) {
   repository(owner: $owner, name: $repo) {
     pullRequests(states: [OPEN, MERGED, CLOSED], first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
-      nodes { number state mergedAt closedAt updatedAt }
+      nodes { ${LISTED_PULL_REQUEST_FACTS} }
     }
   }
 }`;
@@ -2458,7 +2461,7 @@ export const LIST_RECENTLY_UPDATED_QUERY = `query($owner: String!, $repo: String
 /** Pages above this are never read, per listing query: a query still paginated after them is partial. */
 export const MAX_LIST_PULL_REQUESTS_PAGES = 5;
 
-const LISTED_PULL_REQUEST_KEYS: readonly string[] = [
+const LISTED_PULL_REQUEST_FACT_KEYS: readonly string[] = [
   'number',
   'state',
   'headRefOid',
@@ -2468,8 +2471,9 @@ const LISTED_PULL_REQUEST_KEYS: readonly string[] = [
   'mergedAt',
   'closedAt',
   'updatedAt',
-  'statusCheckRollup',
 ];
+
+const LISTED_PULL_REQUEST_KEYS: readonly string[] = [...LISTED_PULL_REQUEST_FACT_KEYS, 'statusCheckRollup'];
 
 const PASSED_CHECK_CONCLUSIONS: ReadonlySet<string> = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
 const FAILED_CHECK_CONCLUSIONS: ReadonlySet<string> = new Set([
@@ -2585,16 +2589,17 @@ function listedStateAndTimes(
   return { state, mergedAtIso, closedAtIso };
 }
 
-interface ListedPullRequestNode {
-  readonly pullRequest: ForgeListedPullRequest;
+/** Everything one read answers about a pull request except its CI state. */
+interface ListedPullRequestFacts {
+  readonly pullRequest: Omit<ForgeListedPullRequest, 'ciState'>;
   readonly updatedAtMs: number;
 }
 
-function parseListedPullRequestNode(node: unknown): ListedPullRequestNode | null {
-  const record = readExactPlainRecord(node, LISTED_PULL_REQUEST_KEYS);
-  if (record === null) {
-    return null;
-  }
+interface ListedPullRequestNode extends ListedPullRequestFacts {
+  readonly pullRequest: ForgeListedPullRequest;
+}
+
+function parseListedPullRequestFacts(record: Record<string, unknown>): ListedPullRequestFacts | null {
   const number = parseSafeInteger(record.number);
   const headSha = parseHex40(record.headRefOid);
   const headRef = record.headRefName;
@@ -2602,8 +2607,7 @@ function parseListedPullRequestNode(node: unknown): ListedPullRequestNode | null
   const title = record.title;
   const updatedAtIso = listedTime(record.updatedAt);
   const times = listedStateAndTimes(record);
-  const ciState = listedCiState(record.statusCheckRollup);
-  if (number === null || number > MAX_PULL_REQUEST_NUMBER || headSha === null || times === null || ciState === null) {
+  if (number === null || number > MAX_PULL_REQUEST_NUMBER || headSha === null || times === null) {
     return null;
   }
   if (!isScreenedRefName(headRef) || !isScreenedRefName(baseRef) || typeof updatedAtIso !== 'string') {
@@ -2620,17 +2624,29 @@ function parseListedPullRequestNode(node: unknown): ListedPullRequestNode | null
       baseRef,
       title: isSecretShapedText(title) ? WITHHELD_TITLE : capTitleAtTokenBoundary(title),
       ...times,
-      ciState,
     },
     updatedAtMs: Date.parse(updatedAtIso),
   };
+}
+
+function parseListedPullRequestNode(node: unknown): ListedPullRequestNode | null {
+  const record = readExactPlainRecord(node, LISTED_PULL_REQUEST_KEYS);
+  if (record === null) {
+    return null;
+  }
+  const facts = parseListedPullRequestFacts(record);
+  const ciState = listedCiState(record.statusCheckRollup);
+  if (facts === null || ciState === null) {
+    return null;
+  }
+  return { pullRequest: { ...facts.pullRequest, ciState }, updatedAtMs: facts.updatedAtMs };
 }
 
 /** The pure parse of one page of either pull-request query. */
 export type ListPullRequestsPageParse =
   | {
       readonly kind: 'page';
-      readonly pullRequests: readonly ForgeListedPullRequest[];
+      readonly pullRequests: readonly ListedPullRequestNode[];
       /** The newest `updatedAt` on the page; null when the page is empty. */
       readonly maxUpdatedAtMs: number | null;
       readonly hasMore: boolean;
@@ -2645,14 +2661,14 @@ export function parseListPullRequestsPage(stdout: unknown): ListPullRequestsPage
   if (connection === null) {
     return unreadable;
   }
-  const pullRequests: ForgeListedPullRequest[] = [];
+  const pullRequests: ListedPullRequestNode[] = [];
   let maxUpdatedAtMs: number | null = null;
   for (const node of connection.nodes as readonly unknown[]) {
     const parsed = parseListedPullRequestNode(node);
     if (parsed === null) {
       return unreadable;
     }
-    pullRequests.push(parsed.pullRequest);
+    pullRequests.push(parsed);
     maxUpdatedAtMs = Math.max(maxUpdatedAtMs ?? parsed.updatedAtMs, parsed.updatedAtMs);
   }
   const cursor = pageCursor(connection.pageInfo);
@@ -2662,33 +2678,9 @@ export function parseListPullRequestsPage(stdout: unknown): ListPullRequestsPage
   return { kind: 'page', pullRequests, maxUpdatedAtMs, hasMore: cursor.hasMore, endCursor: cursor.endCursor };
 }
 
-const RECENTLY_UPDATED_KEYS: readonly string[] = ['number', 'state', 'mergedAt', 'closedAt', 'updatedAt'];
-
-type ListedTimes = Pick<ForgeListedPullRequest, 'mergedAtIso' | 'closedAtIso'>;
-
-interface RecentlyUpdatedPullRequest extends ListedTimes {
-  readonly number: number;
-  readonly updatedAtMs: number;
-}
-
 interface RecentlyUpdatedPage {
-  readonly pullRequests: readonly RecentlyUpdatedPullRequest[];
+  readonly pullRequests: readonly ListedPullRequestFacts[];
   readonly hasMore: boolean;
-}
-
-function parseRecentlyUpdatedNode(node: unknown): RecentlyUpdatedPullRequest | null {
-  const record = readExactPlainRecord(node, RECENTLY_UPDATED_KEYS);
-  if (record === null) {
-    return null;
-  }
-  const number = parseSafeInteger(record.number);
-  const times = listedStateAndTimes(record);
-  const updatedAtIso = listedTime(record.updatedAt);
-  if (number === null || number > MAX_PULL_REQUEST_NUMBER || times === null || typeof updatedAtIso !== 'string') {
-    return null;
-  }
-  const { mergedAtIso, closedAtIso } = times;
-  return { number, mergedAtIso, closedAtIso, updatedAtMs: Date.parse(updatedAtIso) };
 }
 
 /** Null when any part of the page is unreadable. */
@@ -2698,9 +2690,10 @@ function parseRecentlyUpdatedPage(stdout: string): RecentlyUpdatedPage | null {
   if (connection === null || cursor === null) {
     return null;
   }
-  const pullRequests: RecentlyUpdatedPullRequest[] = [];
+  const pullRequests: ListedPullRequestFacts[] = [];
   for (const node of connection.nodes as readonly unknown[]) {
-    const parsed = parseRecentlyUpdatedNode(node);
+    const record = readExactPlainRecord(node, LISTED_PULL_REQUEST_FACT_KEYS);
+    const parsed = record === null ? null : parseListedPullRequestFacts(record);
     if (parsed === null) {
       return null;
     }
@@ -2709,22 +2702,43 @@ function parseRecentlyUpdatedPage(stdout: string): RecentlyUpdatedPage | null {
   return { pullRequests, hasMore: cursor.hasMore };
 }
 
+function sameListedFacts(listed: ListedPullRequestFacts, latest: ListedPullRequestFacts): boolean {
+  const left = listed.pullRequest;
+  const right = latest.pullRequest;
+  return (
+    listed.updatedAtMs === latest.updatedAtMs &&
+    left.state === right.state &&
+    left.headSha === right.headSha &&
+    left.headRef === right.headRef &&
+    left.baseRef === right.baseRef &&
+    left.title === right.title &&
+    left.mergedAtIso === right.mergedAtIso &&
+    left.closedAtIso === right.closedAtIso
+  );
+}
+
 /**
- * True when the listing missed nothing that changed while it ran. `after` must
- * reach back past the newest update in `before` (strictly, since update times
- * are whole seconds), and each entry in it that belongs in the list must be there.
+ * True when nothing that changed while the listing ran is missing from it or
+ * differs from its listed entry. `after` must reach back past the newest update
+ * in `before` (strictly, since update times are whole seconds). An entry that is
+ * not listed must be one that ended before the cutoff.
  */
 function coversChangesDuringRead(
   before: RecentlyUpdatedPage,
   after: RecentlyUpdatedPage,
   sinceMs: number,
-  combined: ReadonlyMap<number, ForgeListedPullRequest>,
+  combined: ReadonlyMap<number, ListedPullRequestNode>,
 ): boolean {
   const newestBeforeMs = Math.max(...before.pullRequests.map((entry) => entry.updatedAtMs));
   if (after.hasMore && !after.pullRequests.some((entry) => entry.updatedAtMs < newestBeforeMs)) {
     return false;
   }
-  return after.pullRequests.every((entry) => !isWithinListWindow(entry, sinceMs) || combined.has(entry.number));
+  return after.pullRequests.every((entry) => {
+    const listed = combined.get(entry.pullRequest.number);
+    return listed === undefined
+      ? !isWithinListWindow(entry.pullRequest, sinceMs)
+      : sameListedFacts(listed, entry);
+  });
 }
 
 interface ListPullRequestsPlan {
@@ -2776,7 +2790,7 @@ function readListPullRequestsRequest(request: unknown): {
 }
 
 /** Listed when open; otherwise only when merged or closed at or after the cutoff. */
-function isWithinListWindow(entry: ListedTimes, sinceMs: number): boolean {
+function isWithinListWindow(entry: Pick<ForgeListedPullRequest, 'mergedAtIso' | 'closedAtIso'>, sinceMs: number): boolean {
   const endedAtIso = entry.mergedAtIso ?? entry.closedAtIso;
   return endedAtIso === null || Date.parse(endedAtIso) >= sinceMs;
 }
@@ -2787,19 +2801,20 @@ function isWithinListWindow(entry: ListedTimes, sinceMs: number): boolean {
  * replaces an earlier one for the same number.
  */
 function collectListedPage(
-  pullRequests: readonly ForgeListedPullRequest[],
+  pullRequests: readonly ListedPullRequestNode[],
   openQuery: boolean,
   sinceMs: number,
   seen: Set<number>,
-  combined: Map<number, ForgeListedPullRequest>,
+  combined: Map<number, ListedPullRequestNode>,
 ): boolean {
-  for (const entry of pullRequests) {
+  for (const node of pullRequests) {
+    const entry = node.pullRequest;
     if (seen.has(entry.number) || (entry.state === 'open') !== openQuery) {
       return false;
     }
     seen.add(entry.number);
     if (isWithinListWindow(entry, sinceMs)) {
-      combined.set(entry.number, entry);
+      combined.set(entry.number, node);
     }
   }
   return true;
@@ -3331,7 +3346,7 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       if (typeof before === 'string') {
         return { outcome: 'unavailable', reason: before };
       }
-      const combined = new Map<number, ForgeListedPullRequest>();
+      const combined = new Map<number, ListedPullRequestNode>();
       // Open first: a pull request that ends between the two reads is then kept as merged or closed.
       for (const openQuery of [true, false]) {
         const failed = await this.readListedPages(plan, openQuery, deadlineMs, combined);
@@ -3348,7 +3363,7 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
       }
       return {
         outcome: 'listed',
-        pullRequests: [...combined.values()].sort((left, right) => left.number - right.number),
+        pullRequests: [...combined.values()].map((node) => node.pullRequest).sort((left, right) => left.number - right.number),
       };
     } catch {
       return { outcome: 'unavailable', reason: 'invalid-request' };
@@ -3389,7 +3404,7 @@ export class ForgeReadAdapter implements ForgeReadPort, ForgeAncestryPort {
     plan: ListPullRequestsPlan,
     openQuery: boolean,
     deadlineMs: number,
-    combined: Map<number, ForgeListedPullRequest>,
+    combined: Map<number, ListedPullRequestNode>,
   ): Promise<MergedPullRequestUnavailableReason | null> {
     const query = openQuery ? LIST_OPEN_PULL_REQUESTS_QUERY : LIST_CLOSED_PULL_REQUESTS_QUERY;
     const seen = new Set<number>();

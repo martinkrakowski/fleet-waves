@@ -551,7 +551,7 @@ export interface ForgeReadPort {
    * at or after `mergedSince`, each with title and CI state, ordered by number;
    * mutates nothing. A partial, oversized or unreadable answer is unavailable,
    * never a shorter list, and so is one that a change during the read left
-   * incomplete. Optional so a caller without it refuses.
+   * incomplete or out of date. Optional so a caller without it refuses.
    */
   listPullRequests?(request: ListPullRequestsRequest): Promise<ListPullRequestsResult>;
   /**
