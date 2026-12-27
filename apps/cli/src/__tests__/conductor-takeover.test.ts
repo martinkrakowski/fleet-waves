@@ -473,6 +473,28 @@ describe('conductor takeover', () => {
     ]);
   });
 
+  it('points the run worktree path at the latest attempt even when it has no artifacts', async () => {
+    const third = {
+      ...SECOND_ATTEMPT,
+      id: 'attempt-3',
+      worktreePath: '/runs/third',
+      artifacts: null,
+    } as unknown as AttemptRecord;
+    const attempts = new Map<string, AttemptRecord | null>([
+      ['attempt-1', FIRST_ATTEMPT],
+      ['attempt-2', SECOND_ATTEMPT],
+      ['attempt-3', third],
+    ]);
+    const answer = await takeover(setup({
+      attemptIds: ['attempt-1', 'attempt-2', 'attempt-3'],
+      attempts,
+    }).runtime);
+    expect(answer.code).toBe(0);
+    expect(answer.document.lastCommit).toBe(SECOND_HEAD);
+    expect(answer.document.runWorktreePath).toBe('/runs/third');
+    expect(answer.document.nextSteps.join('\n')).toContain("git -C '/runs/third' status --short");
+  });
+
   it('prints record values on one line and quotes them in displayed commands', async () => {
     const order = { ...ORDER, id: "wo\nbad's" } as unknown as WorkOrderRecord;
     const answer = await takeover(setup({ order }).runtime);

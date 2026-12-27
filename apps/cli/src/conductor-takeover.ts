@@ -474,6 +474,8 @@ export function planTakeover(facts: TakeoverFacts): TakeoverPlanResult {
   const handover = boundedHandover(handoverLines(order.value.id, briefPath, findings, attemptPlan));
   const baseBranch = resolveWorkOrderBaseBranch(order.value);
   const workOrderId = oneLine(order.value.id);
+  const latestAttempt = attempts.value[attempts.value.length - 1] ?? collected;
+  const runWorktreePath = oneLine(latestAttempt.worktreePath);
   return {
     outcome: 'planned',
     runId: run.value.runId,
@@ -484,7 +486,7 @@ export function planTakeover(facts: TakeoverFacts): TakeoverPlanResult {
     branchName,
     worktreePath,
     briefPath,
-    runWorktreePath: oneLine(collected.worktreePath),
+    runWorktreePath,
     findings,
     attempts: attemptPlan,
     pullRequest: pullRequestPlan(facts.pullRequest),
@@ -496,7 +498,7 @@ export function planTakeover(facts: TakeoverFacts): TakeoverPlanResult {
       oneLine(clone.value.path),
       branchName,
       worktreePath,
-      oneLine(collected.worktreePath),
+      runWorktreePath,
       oneLine(lastCommit),
     ),
   };
