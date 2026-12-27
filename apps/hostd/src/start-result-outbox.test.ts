@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -72,13 +72,16 @@ async function writeRaw(name: string, contents: string, mode = 0o600): Promise<s
   return filePath;
 }
 
-/** Fills the outbox with stored answers, without writing them one answer at a time. */
+/** Fills the outbox with stored answers, written one millisecond apart from 5001 on. */
 async function fillOutbox(count: number): Promise<void> {
   for (let i = 1; i <= count; i += 1) {
-    const jobId = `job-fill-${String(i).padStart(3, '0')}`;
-    await writeRaw(entryName(jobId), JSON.stringify(entryOf(jobId, 5000)));
+    const jobId = fillId(i);
+    await writeRaw(entryName(jobId), JSON.stringify(entryOf(jobId, 5000 + i)));
   }
 }
+
+const fillId = (index: number): string => `job-fill-${String(index).padStart(3, '0')}`;
+const filesIn = async (): Promise<string[]> => (await readdir(outboxDir())).sort();
 
 describe('start result outbox', () => {
   it('returns the answer of the start when the entry cannot be written', async () => {
@@ -89,20 +92,17 @@ describe('start result outbox', () => {
     const putAttempts = vi.fn((value: StartResultInput) => realPut(value));
     const answer: LaneDispatchLaunchOutcome = { outcome: 'started', sessionId: 'ses_kept', reason: null };
     const inner = { launch: vi.fn(async () => answer) };
-    const onDropped = vi.fn();
-    const wrapped = recordingLauncher(inner, { ...outbox, put: putAttempts }, onDropped);
+    const wrapped = recordingLauncher(inner, { ...outbox, put: putAttempts }, vi.fn());
     await expect(wrapped.launch(request())).resolves.toEqual(answer);
     expect(inner.launch).toHaveBeenCalledTimes(1);
     expect(putAttempts).toHaveBeenCalledTimes(1);
-    await expect(outbox.put(input('attempt-1.p1'))).resolves.toEqual({ state: 'failed', dropped: 1 });
-    expect(onDropped).toHaveBeenCalledTimes(1);
-    expect(onDropped).toHaveBeenCalledWith();
+    await expect(outbox.put(input('attempt-1.p1'))).resolves.toEqual({ state: 'failed', dropped: 0 });
   });
 
   it('does not list a link, an oversized file or a file others can read', async () => {
     const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
     await outbox.put(input('job-good'));
-    const validText = JSON.stringify(entryOf('job-target', 5000));
+    const validText = JSON.stringify(entryOf('job-link', 5000));
     const target = await writeRaw('plain-target.json', validText);
     await symlink(target, entryPath('job-link'));
     const oversized = `${JSON.stringify(entryOf('job-big', 5000))}${' '.repeat(33 * 1024)}`;
@@ -141,12 +141,24 @@ describe('start result outbox', () => {
     expect((await stat(entryPath('attempt-1.p1'))).mode & 0o777).toBe(0o600);
   });
 
-  it('reports a result that was not kept when the outbox is full', async () => {
-    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
-    await fillOutbox(256);
-    await expect(outbox.put(input('job-new'))).resolves.toEqual({ state: 'failed', dropped: 1 });
-    await expect(lstat(entryPath('job-new'))).rejects.toMatchObject({ code: 'ENOENT' });
-  });
+  it('reports an entry that was removed for a newer one', async () => {
+    let clock = 1000;
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => clock });
+    for (let i = 1; i <= 256; i += 1) {
+      clock += 1;
+      await expect(outbox.put(input(`job-${String(i).padStart(3, '0')}`))).resolves.toEqual({
+        state: 'stored',
+        dropped: 0,
+      });
+    }
+    clock += 1;
+    await expect(outbox.put(input('job-new'))).resolves.toEqual({ state: 'stored', dropped: 1 });
+    const listed = await outbox.list();
+    expect(listed).toHaveLength(256);
+    expect(listed.some((entry) => entry.jobId === 'job-001')).toBe(false);
+    expect(listed.some((entry) => entry.jobId === 'job-new')).toBe(true);
+    await expect(lstat(entryPath('job-001'))).rejects.toMatchObject({ code: 'ENOENT' });
+  }, 30000);
 
   it('reports a quarantined entry that was removed for a newer one', async () => {
     let clock = 2000;
@@ -200,33 +212,6 @@ describe('start result outbox', () => {
     ]);
   });
 
-  it('keeps an unconfirmed result until the reader confirms it', async () => {
-    let clock = 1000;
-    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => clock });
-    await outbox.put(input('job-late'));
-    clock += 2 * DAY;
-    const listed = await outbox.list();
-    expect(listed.map((entry) => entry.jobId)).toEqual(['job-late']);
-    expect(listed[0]?.result.sessionId).toBe('ses_abc123');
-    await expect(lstat(entryPath('job-late'))).resolves.toBeDefined();
-    await expect(outbox.remove('job-late')).resolves.toBe(true);
-    await expect(outbox.list()).resolves.toEqual([]);
-    await expect(lstat(entryPath('job-late'))).rejects.toMatchObject({ code: 'ENOENT' });
-  });
-
-  it('calls the notification once when the outbox refuses a result', async () => {
-    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
-    await fillOutbox(256);
-    const onDropped = vi.fn();
-    const inner = { launch: vi.fn(async () => STARTED) };
-    const wrapped = recordingLauncher(inner, outbox, onDropped);
-    await expect(wrapped.launch(request())).resolves.toEqual(STARTED);
-    expect(inner.launch).toHaveBeenCalledTimes(1);
-    expect(onDropped).toHaveBeenCalledTimes(1);
-    expect(onDropped).toHaveBeenCalledWith();
-    await expect(lstat(entryPath('attempt-1.p1'))).rejects.toMatchObject({ code: 'ENOENT' });
-  });
-
   it('stores nothing for a shadow job', async () => {
     const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
     const putSpy = vi.fn(outbox.put);
@@ -240,7 +225,7 @@ describe('start result outbox', () => {
     await expect(outbox.list()).resolves.toEqual([]);
   });
 
-  it('lists entries oldest first and keeps an entry older than a day', async () => {
+  it('lists entries oldest first and drops those older than a day', async () => {
     let clock = 10 * DAY;
     const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => clock });
     clock = 10 * DAY - 5000;
@@ -255,8 +240,8 @@ describe('start result outbox', () => {
     await outbox.put(input('job-old'));
     clock = 10 * DAY;
     const listed = await outbox.list();
-    expect(listed.map((entry) => entry.jobId)).toEqual(['job-old', 'job-boundary', 'job-a', 'job-c', 'job-b']);
-    await expect(lstat(entryPath('job-old'))).resolves.toBeDefined();
+    expect(listed.map((entry) => entry.jobId)).toEqual(['job-boundary', 'job-a', 'job-c', 'job-b']);
+    await expect(lstat(entryPath('job-old'))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(lstat(entryPath('job-boundary'))).resolves.toBeDefined();
   });
 
@@ -291,24 +276,21 @@ describe('start result outbox', () => {
     expect(settledDone).toBe(true);
   });
 
-  it('keeps every result and refuses a new one when the outbox is full', async () => {
+  it('keeps at most the newest 256 entries', async () => {
     let clock = 1000;
     const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => clock });
+    let dropped = 0;
     for (let i = 1; i <= 300; i += 1) {
       clock += 1;
       const answer = await outbox.put(input(`job-${String(i).padStart(3, '0')}`));
-      if (i <= 256) {
-        expect(answer).toEqual({ state: 'stored', dropped: 0 });
-      } else {
-        expect(answer).toEqual({ state: 'failed', dropped: 1 });
-      }
+      expect(answer.state).toBe('stored');
+      dropped += answer.dropped;
     }
     const listed = await outbox.list();
     expect(listed).toHaveLength(256);
-    expect(listed[0]?.jobId).toBe('job-001');
-    expect(listed.at(-1)?.jobId).toBe('job-256');
-    await expect(lstat(entryPath('job-001'))).resolves.toBeDefined();
-    await expect(lstat(entryPath('job-300'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(listed[0]?.jobId).toBe('job-045');
+    expect(listed.at(-1)?.jobId).toBe('job-300');
+    expect(dropped).toBe(44);
   }, 30000);
 
   it('keeps a quarantined entry on disk, does not list it and keeps at most 64', async () => {
@@ -340,6 +322,128 @@ describe('start result outbox', () => {
     await expect(outbox.remove('job-remove')).resolves.toBe(true);
     await expect(outbox.remove('job-remove')).resolves.toBe(false);
     await expect(outbox.list()).resolves.toEqual([]);
+  });
+});
+
+describe('start result outbox under pressure', () => {
+  it('keeps the bound when several results are stored at once', async () => {
+    await fillOutbox(255);
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 9000 });
+    const answers = await Promise.all(['a', 'b', 'c', 'd'].map((name) => outbox.put(input(`job-${name}`))));
+    expect(answers.map((answer) => answer.state)).toEqual(['stored', 'stored', 'stored', 'stored']);
+    expect(answers.map((answer) => answer.dropped)).toEqual([0, 1, 1, 1]);
+    const listed = (await outbox.list()).map((entry) => entry.jobId);
+    expect(listed).toHaveLength(256);
+    expect(listed[0]).toBe(fillId(4));
+    expect(listed.slice(-4)).toEqual(['job-a', 'job-b', 'job-c', 'job-d']);
+  });
+
+  it('keeps the bound when two outboxes store into one directory at once', async () => {
+    await fillOutbox(255);
+    const outboxes = [1, 2].map(() => createStartResultOutbox({ directory: outboxDir(), now: () => 9000 }));
+    const answers = await Promise.all(
+      Array.from({ length: 10 }, (_, index) => outboxes[index % 2]!.put(input(`job-${index}`))),
+    );
+    expect(answers.every((answer) => answer.state === 'stored')).toBe(true);
+    expect(answers.reduce((sum, answer) => sum + answer.dropped, 0)).toBe(9);
+    expect(await outboxes[0]!.list()).toHaveLength(256);
+  });
+
+  it('answers exists for a stored job when the outbox is full and removes nothing', async () => {
+    await fillOutbox(256);
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 9000 });
+    const before = await filesIn();
+    await expect(outbox.put(input(fillId(1), { result: REFUSED }))).resolves.toEqual({ state: 'exists', dropped: 0 });
+    expect(await filesIn()).toEqual(before);
+    expect((await outbox.list())[0]).toEqual(entryOf(fillId(1), 5001));
+  });
+
+  it('keeps the entry it just stored when the clock was set back', async () => {
+    await fillOutbox(256);
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 100 });
+    await expect(outbox.put(input('job-new'))).resolves.toEqual({ state: 'stored', dropped: 1 });
+    const listed = (await outbox.list()).map((entry) => entry.jobId);
+    expect(listed).toHaveLength(256);
+    expect(listed.slice(0, 2)).toEqual(['job-new', fillId(2)]);
+  });
+
+  it('calls the notification once when several entries were removed for a new one', async () => {
+    await fillOutbox(258);
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 9000 });
+    const onDropped = vi.fn(() => {
+      throw new Error('ignored');
+    });
+    const wrapped = recordingLauncher({ launch: async () => STARTED }, outbox, onDropped);
+    await expect(wrapped.launch(request())).resolves.toEqual(STARTED);
+    expect(onDropped.mock.calls).toEqual([[]]);
+    expect(await outbox.list()).toHaveLength(256);
+  });
+
+  it('answers exists for a job that is set aside at the same moment', async () => {
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
+    await outbox.put(input('job-1'));
+    const [aside, second] = await Promise.all([outbox.quarantine('job-1'), outbox.put(input('job-1'))]);
+    expect(aside).toEqual({ ok: true, dropped: 0 });
+    expect(second).toEqual({ state: 'exists', dropped: 0 });
+    expect(await filesIn()).toEqual([`${entryName('job-1')}.conflict`]);
+  });
+
+  it('does not remove an entry that was set aside', async () => {
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
+    await outbox.put(input('job-1'));
+    await outbox.quarantine('job-1');
+    await expect(outbox.remove('job-1')).resolves.toBe(false);
+    await expect(outbox.quarantine('job-1')).resolves.toEqual({ ok: false, dropped: 0 });
+    expect(await filesIn()).toEqual([`${entryName('job-1')}.conflict`]);
+  });
+
+  it('removes a temporary file only when it is older than a day', async () => {
+    const clock = 10 * DAY;
+    const stale = await writeRaw(`.tmp-${'a'.repeat(24)}`, '{');
+    const fresh = await writeRaw(`.tmp-${'b'.repeat(24)}`, '{');
+    await utimes(stale, 0, (clock - DAY - 1000) / 1000);
+    await utimes(fresh, 0, (clock - DAY + 1000) / 1000);
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => clock });
+    await expect(outbox.list()).resolves.toEqual([]);
+    expect(await filesIn()).toEqual([path.basename(fresh)]);
+  });
+
+  it('leaves no temporary file behind', async () => {
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
+    await outbox.put(input('job-1'));
+    await outbox.put(input('job-1'));
+    expect(await filesIn()).toEqual([entryName('job-1')]);
+  });
+
+  it('refuses a link in the place of its directory and does not read through it', async () => {
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
+    await outbox.put(input('job-1'));
+    const target = path.join(dir, 'elsewhere');
+    await rename(outboxDir(), target);
+    await chmod(target, 0o755);
+    await symlink(target, outboxDir());
+    await expect(outbox.list()).resolves.toEqual([]);
+    await expect(outbox.put(input('job-2'))).resolves.toEqual({ state: 'failed', dropped: 0 });
+    expect(await readdir(target)).toEqual([entryName('job-1')]);
+    expect((await stat(target)).mode & 0o777).toBe(0o755);
+  });
+
+  it('answers failed for a result that could not be read back', async () => {
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
+    const unusable = { outcome: 'started', sessionId: null, reason: null } as const;
+    await expect(outbox.put(input('job-1', { result: unusable }))).resolves.toEqual({ state: 'failed', dropped: 0 });
+    expect(await filesIn()).toEqual([]);
+  });
+
+  it('does not count a shadow job as a start in progress', async () => {
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
+    let finish!: (value: LaneDispatchLaunchOutcome) => void;
+    const inner = { launch: () => new Promise<LaneDispatchLaunchOutcome>((resolve) => (finish = resolve)) };
+    const wrapped = recordingLauncher(inner, outbox);
+    const shadow = wrapped.launch(request({ jobId: 'attempt-1.s1' }));
+    await expect(wrapped.settled()).resolves.toBeUndefined();
+    finish(REFUSED);
+    await expect(shadow).resolves.toEqual(REFUSED);
   });
 });
 

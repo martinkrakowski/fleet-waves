@@ -1,9 +1,9 @@
 // Keeps the answer of a lane start on disk until it is confirmed, and remembers which starts are still in progress.
 //
-// The outbox never removes a result the reader has not taken: neither the age of an entry nor the number of
-// stored entries removes one. A reader that comes back after a day still finds the session id of the start it
-// asks about. The bound on the number of entries is kept by refusing a new result while the outbox is full,
-// and that refusal is reported, so a result never goes missing unnoticed.
+// An entry leaves the outbox when the reader confirms it, a day after it was written (nobody takes it after that) or,
+// above the bound, to make room for a newer one; only the last is reported, as `dropped`. The calls of one outbox run
+// one after another. A second process on the same directory cannot break the bound either: every `put` counts after
+// its own entry is on disk, so the last one to count sees them all.
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { chmod, link, lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
@@ -50,7 +50,7 @@ export type PutState = 'stored' | 'exists' | 'failed';
 export interface PutAnswer {
   /** `stored` when the entry is on disk, `exists` when the job already has one, `failed` when it was not stored. */
   readonly state: PutState;
-  /** The number of results this call did not keep: one when the entry was not stored. */
+  /** The number of older entries removed to make room for this one. */
   readonly dropped: number;
 }
 
@@ -63,9 +63,9 @@ export interface QuarantineAnswer {
 export interface StartResultOutbox {
   /** Stores the answer of a start; the first answer of a job stays and a second one is refused as `exists`. */
   put(input: StartResultInput): Promise<PutAnswer>;
-  /** Every stored answer, oldest first. Nothing is removed: an answer stays until the reader confirms it. */
+  /** The stored answers, oldest first; those older than a day are removed and not listed. */
   list(): Promise<readonly StartResultEntry[]>;
-  /** The confirmation of the reader: the answer is taken and its file goes. */
+  /** The confirmation of the reader: the answer is taken and its file goes. An answer that was set aside stays. */
   remove(jobId: string): Promise<boolean>;
   /** Sets an answer aside: it stays on disk, is never listed and does not count towards the bound of the entries. */
   quarantine(jobId: string): Promise<QuarantineAnswer>;
@@ -84,12 +84,13 @@ export interface RecordingLauncher extends LaneRunnerLauncher {
 const ENTRY_KEYS: readonly string[] = ['v', 'jobId', 'leaseId', 'epoch', 'at', 'result'];
 const RESERVED_NAMES: readonly string[] = ['__proto__', 'constructor', 'prototype'];
 const MAX_ENTRY_BYTES = 32 * 1024;
-/** The number of answers the outbox keeps; a further answer is refused, never traded for an older one. */
 const MAX_ENTRIES = 256;
 const MAX_QUARANTINED = 64;
+const ENTRY_TTL_MS = 24 * 60 * 60 * 1000;
 const CONFLICT_SUFFIX = '.conflict';
 const ENTRY_NAME = /^[0-9a-f]{64}$/;
 const CONFLICT_NAME = /^[0-9a-f]{64}\.conflict$/;
+const TEMP_NAME = /^\.tmp-[0-9a-f]{24}$/;
 const OPEN_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const START_INDEX = /^(?:0|[1-9][0-9]{0,15})$/;
 
@@ -118,7 +119,8 @@ function decodeId(value: unknown): string | null {
   return value;
 }
 
-function decodeEntryText(text: string): StartResultDecode {
+/** Decodes text the way a stored file is decoded: a typed refusal, never an error. */
+export function decodeStartResultText(text: string): StartResultDecode {
   if (Buffer.byteLength(text, 'utf8') > MAX_ENTRY_BYTES) return refuse('too-large');
   let parsed: unknown;
   try {
@@ -148,18 +150,25 @@ function decodeStartResultEntry(input: unknown): StartResultDecode {
   return { ok: true, value: { v: 1, jobId, leaseId, epoch, at, result: result.value } };
 }
 
-/** Decodes text the way a stored file is decoded: a typed refusal, never an error. */
-export function decodeStartResultText(text: string): StartResultDecode {
-  return decodeEntryText(text);
+/** Runs the given tasks one after another, whatever the ones before them did. */
+function createSerial(): <T>(task: () => Promise<T>) => Promise<T> {
+  let tail: Promise<unknown> = Promise.resolve();
+  return (task) => {
+    const next = tail.then(task);
+    tail = next.catch(() => undefined);
+    return next;
+  };
 }
 
 export function createStartResultOutbox({ directory, now = Date.now }: StartResultOutboxOptions): StartResultOutbox {
-  const entryPath = (jobId: string): string =>
-    path.join(directory, createHash('sha256').update(jobId).digest('hex'));
+  const serial = createSerial();
+  const entryName = (jobId: string): string => createHash('sha256').update(jobId).digest('hex');
+  const entryPath = (jobId: string): string => path.join(directory, entryName(jobId));
 
   const readNames = async (): Promise<readonly string[]> => {
     try {
-      return await readdir(directory);
+      // A link in the place of the directory is not followed.
+      return (await lstat(directory)).isDirectory() ? await readdir(directory) : [];
     } catch {
       return [];
     }
@@ -180,7 +189,7 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
         total += bytesRead;
       }
       if (total > MAX_ENTRY_BYTES) return refuse('too-large');
-      return decodeEntryText(buffer.subarray(0, total).toString('utf8'));
+      return decodeStartResultText(buffer.subarray(0, total).toString('utf8'));
     } catch {
       return refuse('unreadable');
     } finally {
@@ -192,8 +201,8 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
     }
   };
 
-  const syncDirectory = async (): Promise<void> => {
-    const handle = await open(directory, 'r');
+  const syncDirectory = async (target = directory): Promise<void> => {
+    const handle = await open(target, 'r');
     try {
       await handle.sync();
     } finally {
@@ -204,6 +213,24 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
   const pathExists = async (filePath: string): Promise<boolean> => {
     try {
       await lstat(filePath);
+      return true;
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') return false;
+      throw error;
+    }
+  };
+
+  /** The private directory, its own name flushed as well. A link in its place is an error. */
+  const ensureDirectory = async (): Promise<void> => {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    if (!(await lstat(directory)).isDirectory()) throw new Error('not a directory');
+    await chmod(directory, 0o700);
+    await syncDirectory(path.dirname(directory));
+  };
+
+  const removeFile = async (filePath: string): Promise<boolean> => {
+    try {
+      await unlink(filePath);
       return true;
     } catch {
       return false;
@@ -216,34 +243,29 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
       if (!ENTRY_NAME.test(name)) continue;
       const decoded = await readEntryFile(path.join(directory, name));
       if (!decoded.ok) continue;
-      const expectedName = createHash('sha256').update(decoded.value.jobId).digest('hex');
-      if (name !== expectedName) continue;
+      if (name !== entryName(decoded.value.jobId)) continue;
       loaded.push(decoded.value);
     }
     loaded.sort((left, right) => left.at - right.at || left.jobId.localeCompare(right.jobId));
     return loaded;
   };
 
-  const removeOldest = async (items: ReadonlyArray<{ filePath: string }>, excess: number): Promise<number> => {
+  /** Removes the first `excess` files and answers how many went; one that cannot be removed is not counted. */
+  const removeOldest = async (filePaths: readonly string[], excess: number): Promise<number> => {
     let removed = 0;
-    for (const item of items.slice(0, excess)) {
-      try {
-        await unlink(item.filePath);
-        removed += 1;
-      } catch (error) {
-        if (errorCode(error) !== 'ENOENT') throw error;
-      }
+    for (const filePath of filePaths.slice(0, Math.max(0, excess))) {
+      if (await removeFile(filePath)) removed += 1;
     }
-    if (removed > 0) await syncDirectory();
+    if (removed > 0) await syncDirectory().catch(() => undefined);
     return removed;
   };
 
-  /** The number of answers the outbox holds; every one of them waits for the reader. */
-  const storedCount = async (): Promise<number> => {
-    const names = await readNames();
-    // A file that does not hold a readable answer counts too: the bound is on the directory, and a file
-    // that is not an answer never takes the place of an answer.
-    return names.filter((name) => ENTRY_NAME.test(name)).length;
+  /** Keeps the bound. The entry just stored is never the one that goes, also when the clock was set back. */
+  const pruneEntries = async (storedJobId: string): Promise<number> => {
+    if ((await readNames()).filter((name) => ENTRY_NAME.test(name)).length <= MAX_ENTRIES) return 0;
+    const entries = await loadEntries();
+    const older = entries.filter((entry) => entry.jobId !== storedJobId).map((entry) => entryPath(entry.jobId));
+    return removeOldest(older, entries.length - MAX_ENTRIES);
   };
 
   const conflictAge = async (filePath: string): Promise<number> => {
@@ -259,115 +281,103 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
   const pruneConflicts = async (): Promise<number> => {
     const names = (await readNames()).filter((name) => CONFLICT_NAME.test(name));
     if (names.length <= MAX_QUARANTINED) return 0;
-    // The set aside entries are the reader's own: it asked for them to be kept apart, and the ones that
-    // do not fit are reported as dropped.
     const conflicts: Array<{ age: number; filePath: string }> = [];
     for (const name of names) {
       const filePath = path.join(directory, name);
       conflicts.push({ age: await conflictAge(filePath), filePath });
     }
     conflicts.sort((left, right) => left.age - right.age || left.filePath.localeCompare(right.filePath));
-    return removeOldest(conflicts, conflicts.length - MAX_QUARANTINED);
+    return removeOldest(conflicts.map((conflict) => conflict.filePath), conflicts.length - MAX_QUARANTINED);
   };
 
-  const makeEntry = (input: StartResultInput): StartResultEntry => ({
-    v: 1,
-    jobId: input.jobId,
-    leaseId: input.leaseId,
-    epoch: input.epoch,
-    at: now(),
-    result: { outcome: input.result.outcome, sessionId: input.result.sessionId, reason: input.result.reason },
-  });
+  /** The text of an entry. An answer that could not be read back later is an error now, not a silent gap. */
+  const entryText = (input: StartResultInput): string => {
+    const { outcome, sessionId, reason } = input.result;
+    const { jobId, leaseId, epoch } = input;
+    const text = `${JSON.stringify({ v: 1, jobId, leaseId, epoch, at: now(), result: { outcome, sessionId, reason } })}\n`;
+    if (!decodeStartResultText(text).ok) throw new Error('unusable entry');
+    return text;
+  };
 
-  const writeTemp = async (tempPath: string, entry: StartResultEntry): Promise<void> => {
+  /** Removes what a process that ended in the middle of a write left behind. */
+  const removeStaleTemps = async (current: number): Promise<void> => {
+    for (const name of (await readNames()).filter((candidate) => TEMP_NAME.test(candidate))) {
+      const filePath = path.join(directory, name);
+      const info = await lstat(filePath).catch(() => undefined);
+      if (info !== undefined && current - info.mtimeMs > ENTRY_TTL_MS) await removeFile(filePath);
+    }
+  };
+
+  const writeTemp = async (tempPath: string, text: string): Promise<void> => {
     const handle = await open(tempPath, 'wx', 0o600);
     try {
-      await handle.writeFile(`${JSON.stringify(entry)}\n`);
+      await handle.writeFile(text);
       await handle.sync();
     } finally {
       await handle.close();
     }
   };
 
-  const put = async (input: StartResultInput): Promise<PutAnswer> => {
-    let tempPath: string | undefined;
+  /** Writes, flushes and links the entry; the link never replaces a file, so the first answer of a job stays. */
+  const store = async (input: StartResultInput): Promise<'stored' | 'exists'> => {
+    await ensureDirectory();
+    const finalPath = entryPath(input.jobId);
+    if (await pathExists(`${finalPath}${CONFLICT_SUFFIX}`)) return 'exists';
+    const tempPath = path.join(directory, `.tmp-${randomBytes(12).toString('hex')}`);
     try {
-      await mkdir(directory, { recursive: true, mode: 0o700 });
-      await chmod(directory, 0o700);
-      const finalPath = entryPath(input.jobId);
-      if (await pathExists(`${finalPath}${CONFLICT_SUFFIX}`)) return { state: 'exists', dropped: 0 };
-      // The outbox is full: the new answer is refused, because an answer the reader has not taken is never removed.
-      if ((await storedCount()) >= MAX_ENTRIES) return { state: 'failed', dropped: 1 };
-      tempPath = path.join(directory, `.tmp-${randomBytes(12).toString('hex')}`);
-      await writeTemp(tempPath, makeEntry(input));
-      try {
-        await link(tempPath, finalPath);
-      } catch (error) {
-        if (errorCode(error) === 'EEXIST') return { state: 'exists', dropped: 0 };
-        throw error;
-      }
-      await syncDirectory();
-      return { state: 'stored', dropped: 0 };
-    } catch {
-      return { state: 'failed', dropped: 1 };
+      await writeTemp(tempPath, entryText(input));
+      await link(tempPath, finalPath);
+    } catch (error) {
+      if (errorCode(error) === 'EEXIST') return 'exists';
+      throw error;
     } finally {
-      if (tempPath !== undefined) {
-        try {
-          await unlink(tempPath);
-        } catch {
-          // The temporary file is already gone or could not be removed; the answer stands.
-        }
-      }
+      await removeFile(tempPath);
+    }
+    await syncDirectory();
+    return 'stored';
+  };
+
+  const put = async (input: StartResultInput): Promise<PutAnswer> => {
+    try {
+      const state = await store(input);
+      return { state, dropped: state === 'stored' ? await pruneEntries(input.jobId) : 0 };
+    } catch {
+      return { state: 'failed', dropped: 0 };
     }
   };
 
   const list = async (): Promise<readonly StartResultEntry[]> => {
-    try {
-      // Nothing is removed here: an answer stays on disk until the reader confirms it, so a reader that
-      // comes back late still finds the session id of the start it asks about.
-      return await loadEntries();
-    } catch {
-      return [];
+    const current = now();
+    await removeStaleTemps(current);
+    const kept: StartResultEntry[] = [];
+    for (const entry of await loadEntries()) {
+      // An expired entry that cannot be removed is still not listed.
+      if (current - entry.at > ENTRY_TTL_MS) await removeFile(entryPath(entry.jobId));
+      else kept.push(entry);
     }
+    return kept;
   };
 
-  const remove = async (jobId: string): Promise<boolean> => {
-    const finalPath = entryPath(jobId);
-    let removed = false;
-    for (const filePath of [finalPath, `${finalPath}${CONFLICT_SUFFIX}`]) {
-      try {
-        await unlink(filePath);
-        removed = true;
-      } catch {
-        // Missing or unremovable: the boolean reports it.
-      }
-    }
-    if (removed) {
-      try {
-        await syncDirectory();
-      } catch {
-        // The file is already removed.
-      }
-    }
-    return removed;
-  };
+  const remove = async (jobId: string): Promise<boolean> => (await removeOldest([entryPath(jobId)], 1)) === 1;
 
   const quarantine = async (jobId: string): Promise<QuarantineAnswer> => {
+    const finalPath = entryPath(jobId);
     try {
-      const finalPath = entryPath(jobId);
-      try {
-        await rename(finalPath, `${finalPath}${CONFLICT_SUFFIX}`);
-      } catch {
-        return { ok: false, dropped: 0 };
-      }
-      await syncDirectory();
-      return { ok: true, dropped: await pruneConflicts() };
+      await rename(finalPath, `${finalPath}${CONFLICT_SUFFIX}`);
     } catch {
       return { ok: false, dropped: 0 };
     }
+    // The entry is set aside from here on. If the flush fails, at worst a crash brings it back to be set aside again.
+    await syncDirectory().catch(() => undefined);
+    return { ok: true, dropped: await pruneConflicts() };
   };
 
-  return { put, list, remove, quarantine };
+  return {
+    put: (input) => serial(() => put(input)),
+    list: () => serial(list),
+    remove: (jobId) => serial(() => remove(jobId)),
+    quarantine: (jobId) => serial(() => quarantine(jobId)),
+  };
 }
 
 function isStartJob(request: LaneDispatchLaunchRequest): boolean {
@@ -387,7 +397,8 @@ function notifyDropped(onDropped: (() => unknown) | undefined): void {
 
 /**
  * Wraps a launcher: every real start's answer is put in the outbox before the answer is returned, and `settled`
- * waits until no start is in progress. `onDropped` is called once, without a value, when an answer was not kept.
+ * waits until no start is in progress. `onDropped` is called once, without a value, when older entries had
+ * to go to make room.
  */
 export function recordingLauncher(
   inner: LaneRunnerLauncher,
@@ -401,21 +412,16 @@ export function recordingLauncher(
     active === 0 ? Promise.resolve() : new Promise<void>((resolve) => waiters.push(resolve));
 
   const launch = async (request: LaneDispatchLaunchRequest): Promise<LaneDispatchLaunchOutcome> => {
+    if (!isStartJob(request)) return inner.launch(request);
     active += 1;
     try {
       const answer = await inner.launch(request);
-      if (isStartJob(request)) {
-        try {
-          const stored = await outbox.put({
-            jobId: request.jobId,
-            leaseId: request.leaseId,
-            epoch: request.epoch,
-            result: answer,
-          });
-          if (stored.dropped > 0) notifyDropped(onDropped);
-        } catch {
-          // A write that fails changes nothing for the start.
-        }
+      try {
+        const { jobId, leaseId, epoch } = request;
+        const stored = await outbox.put({ jobId, leaseId, epoch, result: answer });
+        if (stored.dropped > 0) notifyDropped(onDropped);
+      } catch {
+        // A write that fails changes nothing for the start.
       }
       return answer;
     } finally {
