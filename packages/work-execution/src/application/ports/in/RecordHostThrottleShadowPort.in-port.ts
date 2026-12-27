@@ -34,8 +34,12 @@ export type RecordHostThrottleShadowResult =
       readonly appended: number;
       /** Hosts with an unavailable or late probe; a late probe gets no row and is counted only here. */
       readonly unavailable: number;
-      /** Host rows whose append was refused, threw or ran past the deadline; never retried. */
+      /** Hosts whose probe never started because the time had run out; says nothing about the host. */
+      readonly notSampled: number;
+      /** Host rows whose append was refused, threw or never started; never retried. */
       readonly appendRefused: number;
+      /** Host rows whose append was unanswered at the deadline: the row may still be stored. */
+      readonly appendUnknown: number;
     }
   | { readonly outcome: 'refused'; readonly reasonCode: RecordHostThrottleShadowRefusalCode };
 

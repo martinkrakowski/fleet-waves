@@ -3,10 +3,12 @@
  *
  * The pass is observational. It reads each host's pressure through the host-pressure port and
  * derives three counts from the conductor's own facts, then appends one row per host to the shadow
- * journal within one shared deadline. A probe that is unavailable before the deadline is recorded
- * as `sample-unavailable` with every signal null. A probe that misses the deadline is counted as
- * unavailable and gets no row. Nothing here reads a row to admit, refuse, stop or delay a run,
- * and nothing is written to a run, its journal, a reservation or an attempt.
+ * journal within one shared deadline, of which the fact reads may use at most half. A probe that is
+ * unavailable is recorded with every signal null; facts that could not be completed are recorded as
+ * `facts-unavailable`, whatever the probe answered. A probe that misses the deadline is counted as
+ * unavailable, and a host whose probe never started is counted as not sampled; neither gets a row.
+ * Nothing here reads a row to admit, refuse, stop or delay a run, and nothing is written to a run,
+ * its journal, a reservation or an attempt.
  *
  * The request and every dependency answer are decoded once at the boundary: runs and run-journal
  * entries by the domain readers that own those records, everything else through an exact schema.
@@ -19,7 +21,6 @@ import {
   createCodec,
   decodeJsonDocument,
   isValidHostName,
-  snapshotPlainData,
   type Codec,
   type CodecEnv,
   type CodecFields,
@@ -32,10 +33,10 @@ import {
 
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import { readLaneRunRecord } from '../../domain/entities/LaneRun.js';
-import type { CapacityReservationRecord } from '../../domain/execution-records.js';
+import type { CapacityReservationRecord, RunnerKind } from '../../domain/execution-records.js';
 import type { HostPressureReading, PressureValue } from '../../domain/host-pressure-reading.js';
-import { laneRunJournalState, readLaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
+import { laneRunJournalState, readLaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import { MAX_ORPHAN_RESERVATION_SCAN, MAX_RUN_SCAN } from '../../domain/orphan-reservations.js';
 import { readBoundedDenseArray } from '../../domain/plain-record-reads.js';
 import { INITIAL_RECORD_SCHEMA_VERSION, type VersionedRecordRead } from '../../domain/record-schema-version.js';
@@ -103,7 +104,7 @@ const NULL_SIGNALS: HostThrottleShadowSignals = Object.freeze({
 const ZERO_COUNTS = Object.freeze({ activeRuns: 0, continuingPending: 0, lookAheadGateDemand: 0 });
 
 type CountField = keyof typeof ZERO_COUNTS;
-type HostCounts = Readonly<Record<CountField, number>>;
+type HostCounts = Record<CountField, number>;
 
 interface Facts {
   readonly byHost: ReadonlyMap<string, HostCounts>;
@@ -115,27 +116,17 @@ type ValidRequest = RecordHostThrottleShadowRequest & { readonly deadlineMs: num
 interface Deadline {
   readonly durationMs: number;
   readonly expiresAt: number;
-  readonly timeout: Promise<{ readonly kind: 'timeout' }>;
+  readonly timeout: Promise<{ readonly kind: 'late' }>;
   expired: boolean;
   timer: unknown;
 }
 
+/** `not-started`: no time was left to start; `late`: started, and unanswered when the time ran out. */
 type Bounded<T> =
   | { readonly kind: 'value'; readonly value: T }
-  | { readonly kind: 'failed' }
-  | { readonly kind: 'timeout' }
-  | { readonly kind: 'expired' };
+  | { readonly kind: 'failed' | 'late' | 'not-started' };
 
-type Sample =
-  | { readonly kind: 'reading'; readonly reading: HostPressureReading }
-  | { readonly kind: 'unavailable' }
-  | { readonly kind: 'late' };
-
-interface HostOutcome {
-  readonly unavailable: boolean;
-  readonly appended: boolean;
-  readonly refused: boolean;
-}
+type Tally = Exclude<keyof Extract<RecordHostThrottleShadowResult, { outcome: 'recorded' }>, 'outcome'>;
 
 const str = (maxLength: number): CodecSchema => ({ kind: 'string', maxLength });
 const num = (): CodecSchema => ({ kind: 'number', min: 0 });
@@ -188,6 +179,7 @@ const GATE_SCHEMA = exact({
  * The reservation's exact stored keys; legacy optional fields remain optional. The shared
  * reservation reader drops unknown keys and this pass refuses them, so it keeps its own schema.
  */
+const RUNNER_KINDS = ['opencode', 'agy'] as const satisfies readonly RunnerKind[];
 const RESERVATION_SCHEMA = exact({
   schemaVersion: optional({ kind: 'literal', value: INITIAL_RECORD_SCHEMA_VERSION }),
   id: str(256),
@@ -195,9 +187,9 @@ const RESERVATION_SCHEMA = exact({
   hostId: str(128),
   slotIndex: int(0),
   held: bool,
-  seatTool: nullable(str(64)),
+  seatTool: nullable(enumeration(RUNNER_KINDS)),
   hostName: optional(nullable(str(128))),
-  hostKind: optional(nullable(str(64))),
+  hostKind: optional(nullable(enumeration(RUNNER_KINDS))),
   transport: optional(nullable(enumeration(['local', 'ssh']))),
   sshAlias: optional(nullable(str(128))),
   port: optional(nullable(int(0))),
@@ -244,9 +236,9 @@ function listCodec<T>(decodeItem: (item: unknown) => DecodeResult<T>, cap: numbe
   return { schemaId: 'host-throttle-shadow.list', decode } as unknown as Codec<readonly T[]>;
 }
 
-/** Replace the reading's `'unknown'` signal marker with `null` inside the boundary decode. */
-function normalizeUnknown(value: unknown, depth: number): unknown {
-  if (value === 'unknown') {
+/** Replace each unread marker, `'unknown'` or a number no row can hold (-0, not finite), with `null`. */
+function normalizeUnread(value: unknown, depth: number): unknown {
+  if (value === 'unknown' || Object.is(value, -0) || (typeof value === 'number' && !Number.isFinite(value))) {
     return null;
   }
   if (depth <= 0 || typeof value !== 'object' || value === null || Array.isArray(value)) {
@@ -255,23 +247,9 @@ function normalizeUnknown(value: unknown, depth: number): unknown {
   // A null-prototype object keeps every key as an own data property, including `__proto__`.
   const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const [key, item] of Object.entries(value)) {
-    out[key] = normalizeUnknown(item, depth - 1);
+    out[key] = normalizeUnread(item, depth - 1);
   }
   return out;
-}
-
-/** Normalize inside one codec boundary; `snapshotPlainData` runs before any property walk. */
-function normalizedCodec(inner: Codec<unknown>): Codec<unknown> {
-  return {
-    schemaId: inner.schemaId,
-    decode(input: unknown): DecodeResult<unknown> {
-      const snap = snapshotPlainData(input, () => false);
-      if (!snap.ok) {
-        return snap;
-      }
-      return inner.decode(normalizeUnknown(snap.value, NORMALIZE_DEPTH));
-    },
-  } as unknown as Codec<unknown>;
 }
 
 /** Decode serialized text once at the boundary; every later read uses the decoded value. */
@@ -326,7 +304,7 @@ function probeCodec(paths: readonly string[]): Codec<unknown> {
   for (const path of paths) {
     pathFields[path] = nullable(num());
   }
-  return normalizedCodec(compiled('host-throttle-shadow.probe', exact({
+  const codec = compiled('host-throttle-shadow.probe', exact({
     outcome: enumeration(['ok', 'unavailable']),
     reading: optional(exact({
       psi: exact({ cpu: PSI_SCHEMA, memory: PSI_SCHEMA, io: PSI_SCHEMA }),
@@ -336,36 +314,26 @@ function probeCodec(paths: readonly string[]): Codec<unknown> {
       gateSlot: GATE_SCHEMA,
     })),
     reason: optional(enumeration(PROBE_REASONS)),
-  })));
+  }));
+  return { schemaId: codec.schemaId, decode: (input) => codec.decode(normalizeUnread(input, NORMALIZE_DEPTH)) };
 }
 
-function numericOrNull(value: PressureValue<number>): number | null {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+/** A signal in the range its row accepts; anything outside is unread, not capped. */
+function signalOrNull(value: PressureValue<number>, max = Number.MAX_SAFE_INTEGER): number | null {
+  return typeof value === 'number' && value >= 0 && value <= max ? value : null;
 }
 
-/** A PSI average is a percent from 0 to 100; an out-of-range reading is unread, not capped. */
-function psiOrNull(value: PressureValue<number>): number | null {
-  const number = numericOrNull(value);
-  return number === null || number > 100 ? null : number;
-}
-
-function waitMsOrNull(seconds: PressureValue<number>): number | null {
-  const number = numericOrNull(seconds);
-  if (number === null) {
-    return null;
-  }
-  const milliseconds = number * 1000;
-  return Number.isFinite(milliseconds) ? milliseconds : null;
-}
+/** A PSI average is a percent from 0 to 100. */
+const psiOrNull = (value: PressureValue<number>): number | null => signalOrNull(value, 100);
 
 /** Pure mapping from one reading to the journal's signal shape; every unread field is null. */
 function signalsOf(reading: HostPressureReading, paths: readonly string[]): HostThrottleShadowSignals {
-  const freeBytes = (path: string): number | null => numericOrNull(reading.freeBytesByPath[path]);
+  const freeBytes = (path: string): number | null => signalOrNull(reading.freeBytesByPath[path]);
   const worktreePath = paths.find((path) => path !== '/');
   const btrfs = reading.btrfsCommitStats;
   const gate = reading.gateSlot;
   return {
-    memAvailableBytes: numericOrNull(reading.memAvailableBytes),
+    memAvailableBytes: signalOrNull(reading.memAvailableBytes),
     psiCpuSome10: psiOrNull(reading.psi.cpu.someAvg10),
     psiCpuSome300: psiOrNull(reading.psi.cpu.someAvg300),
     psiCpuFull10: psiOrNull(reading.psi.cpu.fullAvg10),
@@ -381,10 +349,10 @@ function signalsOf(reading: HostPressureReading, paths: readonly string[]): Host
     worktreeFreeBytes: worktreePath === undefined ? null : freeBytes(worktreePath),
     rootFreeBytes: freeBytes('/'),
     // The last commit, never the since-mount maximum: one old slow commit must not latch a host.
-    btrfsCommitMs: btrfs === 'unknown' || btrfs === null ? null : numericOrNull(btrfs.lastCommitMs),
-    gateQueueDepth: numericOrNull(gate.queueDepth),
-    gateWaitMs: waitMsOrNull(gate.oldestWaitSeconds),
-    gateHeldSlots: numericOrNull(gate.heldSlots),
+    btrfsCommitMs: btrfs === 'unknown' || btrfs === null ? null : signalOrNull(btrfs.lastCommitMs),
+    gateQueueDepth: signalOrNull(gate.queueDepth),
+    gateWaitMs: typeof gate.oldestWaitSeconds === 'number' ? signalOrNull(gate.oldestWaitSeconds * 1000) : null,
+    gateHeldSlots: signalOrNull(gate.heldSlots),
   };
 }
 
@@ -392,32 +360,37 @@ function hasAnySignal(signals: HostThrottleShadowSignals): boolean {
   return Object.values(signals).some((signal) => signal !== null);
 }
 
-function reasonCodeOf(unavailable: boolean, factsOk: boolean): 'sample-unavailable' | 'ok' | 'facts-unavailable' {
-  if (unavailable) {
-    return 'sample-unavailable';
+/** Unknown counts come first: a row must never show zeros that only mean the facts were not read. */
+function reasonCodeOf(sampled: boolean, factsOk: boolean): HostThrottleShadowRow['reasonCode'] {
+  if (!factsOk) {
+    return 'facts-unavailable';
   }
-  return factsOk ? 'ok' : 'facts-unavailable';
+  return sampled ? 'ok' : 'sample-unavailable';
 }
 
-function addCount(counts: Map<string, HostCounts>, hostName: string, field: CountField): void {
-  const current = counts.get(hostName) ?? ZERO_COUNTS;
-  counts.set(hostName, { ...current, [field]: current[field] + 1 });
+/** Add one to `fields` for each host; false, and counts not to be used, when a host is not known. */
+function addCounts(counts: Map<string, HostCounts>, hosts: Iterable<string | null>, fields: readonly CountField[]): boolean {
+  for (const hostName of hosts) {
+    if (hostName === null) return false;
+    const next = { ...(counts.get(hostName) ?? ZERO_COUNTS) };
+    for (const field of fields) next[field] += 1;
+    counts.set(hostName, next);
+  }
+  return true;
 }
 
-/** Hosts of each held reservation's attempt, from `domain/execution-records.ts` (`CapacityReservationRecord`). */
-function hostsByAttemptOf(reservations: readonly CapacityReservationRecord[]): Map<string, Set<string>> {
-  const byAttempt = new Map<string, Set<string>>();
-  for (const { held, attemptId, hostName } of reservations) {
-    if (held && typeof hostName === 'string' && isValidHostName(hostName)) {
-      byAttempt.set(attemptId, (byAttempt.get(attemptId) ?? new Set<string>()).add(hostName));
-    }
+/** The reservation's host, or null when the record names none (the older shape) or an invalid one. */
+function hostOf({ hostName }: CapacityReservationRecord): string | null {
+  return typeof hostName === 'string' && isValidHostName(hostName) ? hostName : null;
+}
+
+/** Hosts of each held reservation's attempt, null for an unknown one (`CapacityReservationRecord`). */
+function hostsByAttemptOf(held: readonly CapacityReservationRecord[]): Map<string, Set<string | null>> {
+  const byAttempt = new Map<string, Set<string | null>>();
+  for (const record of held) {
+    byAttempt.set(record.attemptId, (byAttempt.get(record.attemptId) ?? new Set()).add(hostOf(record)));
   }
   return byAttempt;
-}
-
-/** Every host on which one of the run's attempts still holds a reservation. */
-function hostsOfRun(run: LaneRunRecord, byAttempt: ReadonlyMap<string, ReadonlySet<string>>): ReadonlySet<string> {
-  return new Set(run.attemptIds.flatMap((attemptId) => [...(byAttempt.get(attemptId) ?? [])]));
 }
 
 /**
@@ -457,16 +430,16 @@ export class RecordHostThrottleShadowUseCase implements RecordHostThrottleShadow
     }
     const deadline = this.startDeadline(valid.deadlineMs);
     try {
-      return await this.recordWithinDeadline(valid.hosts, valid.nowIso, deadline);
+      return await this.recordWithinDeadline(valid, deadline);
     } finally {
       this.clear(deadline.timer);
     }
   }
 
-  /** Start the one timer and absolute deadline shared by every read, probe and append. */
+  /** Start a timer and absolute deadline: one for the pass, and a shorter one for its fact reads. */
   private startDeadline(durationMs: number): Deadline {
-    let resolveTimeout: (value: { readonly kind: 'timeout' }) => void = () => undefined;
-    const timeout = new Promise<{ readonly kind: 'timeout' }>((resolve) => {
+    let resolveTimeout: (value: { readonly kind: 'late' }) => void = () => undefined;
+    const timeout = new Promise<{ readonly kind: 'late' }>((resolve) => {
       resolveTimeout = resolve;
     });
     const deadline: Deadline = {
@@ -478,53 +451,44 @@ export class RecordHostThrottleShadowUseCase implements RecordHostThrottleShadow
     };
     deadline.timer = this.setTimer(() => {
       deadline.expired = true;
-      resolveTimeout({ kind: 'timeout' });
+      resolveTimeout({ kind: 'late' });
     }, durationMs);
     return deadline;
   }
 
-  /** The complete pass, bounded by the one shared deadline. */
+  /** The complete pass; slow fact reads leave the probes and appends at least half of its time. */
   private async recordWithinDeadline(
-    hosts: readonly RecordHostThrottleShadowHost[],
-    nowIso: string,
+    { hosts, nowIso, deadlineMs }: ValidRequest,
     deadline: Deadline,
   ): Promise<RecordHostThrottleShadowResult> {
-    const facts = await this.readFacts(deadline);
-    const outcomes = await Promise.all(hosts.map(async (host): Promise<HostOutcome> => {
+    const factsDeadline = this.startDeadline(Math.ceil(deadlineMs / 2));
+    const facts = await this.readFacts(factsDeadline).finally(() => this.clear(factsDeadline.timer));
+    const tallies = await Promise.all(hosts.map(async (host): Promise<readonly Tally[]> => {
       const sample = await this.sample(host.pressure, deadline);
-      if (sample.kind === 'late') {
-        return { unavailable: true, appended: false, refused: false };
-      }
+      if (sample === 'not-started') return ['notSampled'];
+      if (sample === 'late') return ['unavailable'];
       const row = this.rowOf(host, sample, facts, nowIso);
       const appended = await this.append(row, deadline);
-      return {
-        unavailable: sample.kind === 'unavailable' || !hasAnySignal(row.signals),
-        appended: appended === 'appended',
-        refused: appended === 'refused',
-      };
+      return hasAnySignal(row.signals) ? [appended] : ['unavailable', appended];
     }));
-
-    let appended = 0;
-    let unavailable = 0;
-    let appendRefused = 0;
-    for (const outcome of outcomes) {
-      if (outcome.unavailable) unavailable += 1;
-      if (outcome.appended) appended += 1;
-      if (outcome.refused) appendRefused += 1;
-    }
-    return { outcome: 'recorded', appended, unavailable, appendRefused };
+    const count = (tally: Tally): number => tallies.flat().filter((entry) => entry === tally).length;
+    return {
+      outcome: 'recorded',
+      appended: count('appended'),
+      unavailable: count('unavailable'),
+      notSampled: count('notSampled'),
+      appendRefused: count('appendRefused'),
+      appendUnknown: count('appendUnknown'),
+    };
   }
 
   private rowOf(
     host: RecordHostThrottleShadowHost,
-    sample: Sample,
+    reading: HostPressureReading | null,
     facts: Facts,
     nowIso: string,
   ): HostThrottleShadowRow {
-    const reading = sample.kind === 'reading' ? sample.reading : null;
     const signals = reading === null ? NULL_SIGNALS : signalsOf(reading, host.pressure.paths);
-    const unavailable = reading === null || !hasAnySignal(signals);
-    const reasonCode = reasonCodeOf(unavailable, facts.ok);
     const counts = facts.ok ? (facts.byHost.get(host.hostName) ?? ZERO_COUNTS) : ZERO_COUNTS;
     return {
       kind: 'host-throttle-shadow',
@@ -534,7 +498,7 @@ export class RecordHostThrottleShadowUseCase implements RecordHostThrottleShadow
       activeRuns: counts.activeRuns,
       continuingPending: counts.continuingPending,
       lookAheadGateDemand: counts.lookAheadGateDemand,
-      reasonCode,
+      reasonCode: reasonCodeOf(hasAnySignal(signals), facts.ok),
       signals,
     };
   }
@@ -555,26 +519,19 @@ export class RecordHostThrottleShadowUseCase implements RecordHostThrottleShadow
   /** One dependency call bounded by the shared deadline; a late answer is ignored. */
   private async bounded<T>(deadline: Deadline, operation: () => Promise<T>): Promise<Bounded<T>> {
     if (this.remainingMs(deadline) <= 0) {
-      return { kind: 'expired' };
+      return { kind: 'not-started' };
     }
     // Starts at once, and a synchronous throw becomes a rejection like any other failure.
     const pending = (async (): Promise<T> => operation())();
     pending.catch(() => undefined);
     try {
       const answer: Bounded<T> = await Promise.race([
-        pending.then((value): { readonly kind: 'value'; readonly value: T } => ({ kind: 'value', value })),
+        pending.then((value): Bounded<T> => ({ kind: 'value', value })),
         deadline.timeout,
       ]);
-      if (answer.kind === 'timeout') {
-        deadline.expired = true;
-        return answer;
-      }
-      if (this.remainingMs(deadline) <= 0) {
-        return { kind: 'expired' };
-      }
-      return answer;
+      return this.remainingMs(deadline) <= 0 ? { kind: 'late' } : answer;
     } catch {
-      return { kind: 'failed' };
+      return { kind: this.remainingMs(deadline) <= 0 ? 'late' : 'failed' };
     }
   }
 
@@ -587,33 +544,31 @@ export class RecordHostThrottleShadowUseCase implements RecordHostThrottleShadow
     }
   }
 
-  /** One probe bounded by the shared deadline. A late probe never causes an append. */
-  private async sample(request: HostPressureRequest, deadline: Deadline): Promise<Sample> {
+  /** One probe bounded by the shared deadline: its reading, or null for an unavailable one. */
+  private async sample(
+    request: HostPressureRequest,
+    deadline: Deadline,
+  ): Promise<HostPressureReading | null | 'late' | 'not-started'> {
     const answer = await this.bounded(deadline, () => this.deps.hostPressure.readHostPressure({ ...request }));
-    if (answer.kind === 'expired' || answer.kind === 'timeout') {
-      return { kind: 'late' };
+    if (answer.kind === 'value') {
+      return readingOf(decodeBoundary(answer.value, probeCodec(request.paths), PROBE_MAX_BYTES));
     }
-    if (answer.kind === 'failed') {
-      return { kind: 'unavailable' };
-    }
-    const reading = readingOf(decodeBoundary(answer.value, probeCodec(request.paths), PROBE_MAX_BYTES));
-    return reading === null ? { kind: 'unavailable' } : { kind: 'reading', reading };
+    return answer.kind === 'failed' ? null : answer.kind;
   }
 
-  /** A refused, throwing or timed-out journal append is counted; it is never retried. */
-  private async append(row: HostThrottleShadowRow, deadline: Deadline): Promise<'appended' | 'refused'> {
+  /** One append, never retried. One that is late may still commit, so it is unknown and not refused. */
+  private async append(row: HostThrottleShadowRow, deadline: Deadline): Promise<Tally> {
     const answer = await this.bounded(deadline, () => this.deps.journal.append(row));
-    if (answer.kind !== 'value') {
-      return 'refused';
-    }
-    const result: { readonly outcome?: unknown } | null | undefined = answer.value;
-    return result?.outcome === 'appended' ? 'appended' : 'refused';
+    if (answer.kind === 'late') return 'appendUnknown';
+    const result: { readonly outcome?: unknown } | null = answer.kind === 'value' ? answer.value : null;
+    return result?.outcome === 'appended' ? 'appended' : 'appendRefused';
   }
 
   /**
    * Derive the three counts from the conductor's own read-only facts, bounded by
    * `MAX_RUN_SCAN` and `MAX_ORPHAN_RESERVATION_SCAN` from `domain/orphan-reservations.ts`.
-   * Any unreadable or over-bound list makes the counts unusable for the whole pass.
+   * Any unreadable or over-bound list makes the counts unusable for the whole pass, and so does a
+   * held reservation without a known host, unless every run that names its attempt has ended.
    *
    * - `activeRuns`: non-terminal runs holding a reservation on the host; terminal states from
    *   `domain/value-objects/LaneRunState.vo.ts` (`LANE_RUN_TERMINAL_STATES`).
@@ -636,45 +591,34 @@ export class RecordHostThrottleShadowUseCase implements RecordHostThrottleShadow
     const runs = decodeBoundary(runsRaw.value, RUN_LIST_CODEC, FACTS_MAX_BYTES);
     if (reservations === null || runs === null) return unavailable;
 
-    const byAttempt = hostsByAttemptOf(reservations);
-    const counts = this.continuingPendingOf(reservations, new Set(runs.flatMap((run) => run.attemptIds)));
-    return this.countRuns(runs, byAttempt, counts, deadline);
-  }
-
-  private continuingPendingOf(
-    reservations: readonly CapacityReservationRecord[],
-    runAttemptIds: ReadonlySet<string>,
-  ): Map<string, HostCounts> {
+    const held = reservations.filter((record) => record.held);
+    const runAttemptIds = new Set(runs.flatMap((run) => run.attemptIds));
+    const pendingHosts = held.filter((record) => !runAttemptIds.has(record.attemptId)).map(hostOf);
     const counts = new Map<string, HostCounts>();
-    for (const { held, attemptId, hostName } of reservations) {
-      if (!held || runAttemptIds.has(attemptId)) continue;
-      if (typeof hostName !== 'string' || !isValidHostName(hostName)) continue;
-      addCount(counts, hostName, 'continuingPending');
-    }
-    return counts;
+    const known = addCounts(counts, pendingHosts, ['continuingPending'])
+      && await this.countRuns(runs, hostsByAttemptOf(held), counts, deadline);
+    return known ? { byHost: counts, ok: true } : unavailable;
   }
 
-  /** Add each host-bound run to its host's active and look-ahead counts from its journal state. */
+  /** Add each run that has not ended to the counts of its hosts; false when a fact is not known. */
   private async countRuns(
     runs: readonly LaneRunRecord[],
-    byAttempt: ReadonlyMap<string, ReadonlySet<string>>,
+    byAttempt: ReadonlyMap<string, ReadonlySet<string | null>>,
     counts: Map<string, HostCounts>,
     deadline: Deadline,
-  ): Promise<Facts> {
+  ): Promise<boolean> {
     for (const run of runs) {
-      const hostNames = hostsOfRun(run, byAttempt);
+      const hostNames = new Set(run.attemptIds.flatMap((attemptId) => [...(byAttempt.get(attemptId) ?? [])]));
       if (hostNames.size === 0) continue;
-      const { runId } = run;
-      const entriesRaw = await this.bounded(deadline, () => this.deps.runJournal.listForRun(runId));
-      if (entriesRaw.kind !== 'value') return { byHost: new Map(), ok: false };
+      const entriesRaw = await this.bounded(deadline, () => this.deps.runJournal.listForRun(run.runId));
+      if (entriesRaw.kind !== 'value') return false;
       const entries = decodeBoundary(entriesRaw.value, JOURNAL_LIST_CODEC, FACTS_MAX_BYTES);
-      if (entries === null) return { byHost: new Map(), ok: false };
-      const state = laneRunJournalState(entries, runId);
-      for (const hostName of hostNames) {
-        if (!isTerminalLaneRunState(state)) addCount(counts, hostName, 'activeRuns');
-        if (isBeforeGating(state)) addCount(counts, hostName, 'lookAheadGateDemand');
-      }
+      if (entries === null) return false;
+      const state = laneRunJournalState(entries, run.runId);
+      if (isTerminalLaneRunState(state)) continue;
+      const fields: readonly CountField[] = isBeforeGating(state) ? ['activeRuns', 'lookAheadGateDemand'] : ['activeRuns'];
+      if (!addCounts(counts, hostNames, fields)) return false;
     }
-    return { byHost: counts, ok: true };
+    return true;
   }
 }

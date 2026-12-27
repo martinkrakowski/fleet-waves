@@ -254,15 +254,20 @@ const nullSignals: HostThrottleShadowSignals = Object.fromEntries(
   Object.keys(exactSignals).map((key) => [key, null]),
 ) as unknown as HostThrottleShadowSignals;
 
-/** Start one pass, let it reach the hanging call, then move the clock to the deadline and fire the timer. */
-async function runToDeadline(h: ReturnType<typeof harness>, hostNames: readonly string[]) {
+/** Start one pass, let it reach the hanging call, then move the clock to `atMs` and fire the due timers. */
+async function runUntil(h: ReturnType<typeof harness>, hostNames: readonly string[], atMs = 5_000) {
   const pending = h.useCase.recordHostThrottleShadow(request(hostNames, 5_000));
   await flush();
-  expect(h.timers.pending()).toBe(1);
-  h.timers.now = 5_000;
+  expect(h.timers.pending()).toBeGreaterThan(0);
+  h.timers.now = atMs;
   h.timers.fire();
   return pending;
 }
+
+/** The recorded result, naming only the counts that are not zero. */
+const recorded = (counts: object) => ({
+  outcome: 'recorded', appended: 0, unavailable: 0, notSampled: 0, appendRefused: 0, appendUnknown: 0, ...counts,
+});
 
 const never = <T>(): Promise<T> => new Promise<T>(() => undefined);
 
@@ -274,7 +279,7 @@ describe('RecordHostThrottleShadowUseCase', () => {
 
     const result = await h.useCase.recordHostThrottleShadow(request(['host-a']));
 
-    expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 0, appendRefused: 0 });
+    expect(result).toEqual(recorded({ appended: 1 }));
     expect(h.rows).toHaveLength(1);
     expect(h.rows[0]).toMatchObject({
       kind: 'host-throttle-shadow',
@@ -294,10 +299,9 @@ describe('RecordHostThrottleShadowUseCase', () => {
 
     const result = await h.useCase.recordHostThrottleShadow(request(['host-a']));
 
-    expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 1, appendRefused: 0 });
+    expect(result).toEqual(recorded({ appended: 1, unavailable: 1 }));
     expect(h.rows).toHaveLength(1);
-    expect(h.rows[0].reasonCode).toBe('sample-unavailable');
-    expect(h.rows[0].signals).toEqual(nullSignals);
+    expect(h.rows[0]).toMatchObject({ reasonCode: 'sample-unavailable', signals: nullSignals });
   });
 
   it('maps every unread field of an ok reading to null, never zero', async () => {
@@ -306,8 +310,27 @@ describe('RecordHostThrottleShadowUseCase', () => {
     await h.useCase.recordHostThrottleShadow(request(['host-a']));
 
     expect(h.rows).toHaveLength(1);
-    expect(h.rows[0].reasonCode).toBe('sample-unavailable');
-    expect(h.rows[0].signals).toEqual(nullSignals);
+    expect(h.rows[0]).toMatchObject({ reasonCode: 'sample-unavailable', signals: nullSignals });
+  });
+
+  it.each([
+    ['memAvailableBytes', '"memAvailableBytes":1000000000', '"memAvailableBytes":'],
+    ['worktreeFreeBytes', '"/wt-host-a":3000000000', '"/wt-host-a":'],
+    ['btrfsCommitMs', '"lastCommitMs":14', '"lastCommitMs":'],
+    ['gateQueueDepth', '"queueDepth":3', '"queueDepth":'],
+    ['gateWaitMs', '"oldestWaitSeconds":4', '"oldestWaitSeconds":'],
+    ['psiCpuSome10', '"someAvg10":1,', '"someAvg10":'],
+  ])('makes only %s null when its value cannot be stored', async (signal, stored, key) => {
+    for (const value of ['-0', '9007199254740992', '1e400']) {
+      const raw = okProbe().replace(stored, `${key}${value}${stored.endsWith(',') ? ',' : ''}`);
+      expect(raw).not.toBe(okProbe());
+      const h = harness({ readImpl: async () => raw });
+
+      await h.useCase.recordHostThrottleShadow(request(['host-a']));
+
+      expect(h.rows[0].signals, value).toEqual({ ...exactSignals, [signal]: null });
+      expect(h.rows[0].reasonCode).toBe('ok');
+    }
   });
 
   it('appends nothing after the deadline', async () => {
@@ -326,9 +349,9 @@ describe('RecordHostThrottleShadowUseCase', () => {
       },
     });
 
-    const result = await runToDeadline(h, ['host-a', 'host-b']);
+    const result = await runUntil(h, ['host-a', 'host-b']);
 
-    expect(result).toEqual({ outcome: 'recorded', appended: 0, unavailable: 2, appendRefused: 0 });
+    expect(result).toEqual(recorded({ unavailable: 2 }));
     expect(h.attemptedRows).toHaveLength(0);
     expect(h.rows).toHaveLength(0);
 
@@ -339,19 +362,29 @@ describe('RecordHostThrottleShadowUseCase', () => {
     expect(h.rows).toHaveLength(0);
   });
 
-  it.each<readonly [string, HarnessOptions]>([
+  const hangingFacts: readonly (readonly [string, HarnessOptions])[] = [
     ['reservation read', { reservationsImpl: never }],
     ['run read', { runsImpl: never }],
     [
       'run-journal read',
       { reservations: [reservation('d1', 'host-a')], runs: [run(runIdOf(7), ['d1'])], entriesImpl: never },
     ],
-  ])('bounds an unanswered %s by the deadline and appends nothing afterwards', async (_label, options) => {
+  ];
+
+  it.each(hangingFacts)('records a facts-unavailable row when a %s uses up its half of the time', async (_l, options) => {
     const h = harness(options);
 
-    const result = await runToDeadline(h, ['host-a']);
+    expect(await runUntil(h, ['host-a'], 2_500)).toEqual(recorded({ appended: 1 }));
+    expect(h.rows[0]).toMatchObject({ reasonCode: 'facts-unavailable', signals: exactSignals });
+    expect(h.timers.pending()).toBe(0);
+  });
 
-    expect(result).toEqual({ outcome: 'recorded', appended: 0, unavailable: 1, appendRefused: 0 });
+  it.each(hangingFacts)('counts a host as not sampled when a %s uses up all of the time', async (_l, options) => {
+    let probes = 0;
+    const h = harness({ ...options, readImpl: async () => { probes += 1; return okProbe(); } });
+
+    expect(await runUntil(h, ['host-a'])).toEqual(recorded({ notSampled: 1 }));
+    expect(probes).toBe(0);
     expect(h.attemptedRows).toHaveLength(0);
   });
 
@@ -360,20 +393,23 @@ describe('RecordHostThrottleShadowUseCase', () => {
       readImpl: async (probe) => (probe.paths[0] === '/wt-host-b' ? never<string>() : okProbe()),
     });
 
-    const result = await runToDeadline(h, ['host-a', 'host-b']);
+    const result = await runUntil(h, ['host-a', 'host-b']);
 
-    expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 1, appendRefused: 0 });
+    expect(result).toEqual(recorded({ appended: 1, unavailable: 1 }));
     expect(h.attemptedRows.map((row) => row.hostName)).toEqual(['host-a']);
   });
 
-  it('counts an append started before the deadline that does not answer in time as appendRefused', async () => {
-    const h = harness({ appendImpl: () => never() });
+  it('counts an append that commits after the deadline as unknown, never as refused', async () => {
+    let commit: (result: HostThrottleShadowAppendResult) => void = () => undefined;
+    const h = harness({ appendImpl: () => new Promise((resolve) => { commit = resolve; }) });
 
-    const result = await runToDeadline(h, ['host-a']);
+    const result = await runUntil(h, ['host-a']);
 
-    expect(result).toEqual({ outcome: 'recorded', appended: 0, unavailable: 0, appendRefused: 1 });
-    expect(h.attemptedRows).toHaveLength(1);
     expect(h.rows).toHaveLength(0);
+    commit({ outcome: 'appended' });
+    await flush();
+    expect(h.rows).toHaveLength(1);
+    expect(result).toEqual(recorded({ appendUnknown: 1 }));
   });
 
   it('starts no further append once one append has used up the deadline', async () => {
@@ -388,37 +424,23 @@ describe('RecordHostThrottleShadowUseCase', () => {
 
     const result = await h.useCase.recordHostThrottleShadow(request(['host-a', 'host-b'], 5_000));
 
-    expect(result).toEqual({ outcome: 'recorded', appended: 0, unavailable: 0, appendRefused: 2 });
+    expect(result).toEqual(recorded({ appendRefused: 1, appendUnknown: 1 }));
     expect(h.attemptedRows.map((row) => row.hostName)).toEqual(['host-a']);
   });
 
-  it('counts a refused append without retrying it or stopping other hosts', async () => {
-    const h = harness({
-      appendImpl: async (row) =>
-        row.hostName === 'host-a'
-          ? { outcome: 'refused', reasonCode: 'store-unreadable' }
-          : { outcome: 'appended' },
-    });
-
-    const result = await h.useCase.recordHostThrottleShadow(request(['host-a', 'host-b']));
-
-    expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 0, appendRefused: 1 });
-    expect(h.attemptedRows.map((row) => row.hostName)).toEqual(['host-a', 'host-b']);
-    expect(h.rows.map((row) => row.hostName)).toEqual(['host-b']);
-  });
-
   it.each<readonly [string, () => Promise<HostThrottleShadowAppendResult>]>([
-    ['throws', async () => { throw new Error('journal broke'); }],
-    ['answers null', async () => null as unknown as HostThrottleShadowAppendResult],
-  ])('counts an append that %s as appendRefused without stopping the other hosts', async (_label, answer) => {
+    ['refused', async () => ({ outcome: 'refused', reasonCode: 'store-unreadable' })],
+    ['throwing', async () => { throw new Error('journal broke'); }],
+    ['null-answering', async () => null as unknown as HostThrottleShadowAppendResult],
+  ])('counts a %s append without retrying it or stopping other hosts', async (_label, answer) => {
     const h = harness({
       appendImpl: async (row) => (row.hostName === 'host-a' ? answer() : { outcome: 'appended' }),
     });
 
     const result = await h.useCase.recordHostThrottleShadow(request(['host-a', 'host-b']));
 
-    expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 0, appendRefused: 1 });
-    expect(h.attemptedRows).toHaveLength(2);
+    expect(result).toEqual(recorded({ appended: 1, appendRefused: 1 }));
+    expect(h.attemptedRows.map((row) => row.hostName)).toEqual(['host-a', 'host-b']);
     expect(h.rows.map((row) => row.hostName)).toEqual(['host-b']);
   });
 
@@ -463,6 +485,35 @@ describe('RecordHostThrottleShadowUseCase', () => {
     expect(h.journalReads).toEqual([r1]);
   });
 
+  it.each<readonly [string, object, readonly string[], string, string]>([
+    ['a null host and an active run', { hostName: null }, ['u1'], 'running', 'facts-unavailable'],
+    ['no host field and an active run', { hostName: undefined }, ['u1'], 'running', 'facts-unavailable'],
+    ['an invalid host and an active run', { hostName: '../etc' }, ['u1'], 'running', 'facts-unavailable'],
+    ['a null host and no run', { hostName: null }, [], 'running', 'facts-unavailable'],
+    ['a null host and a finished run', { hostName: null }, ['u1'], 'merged', 'ok'],
+    ['an undeclared seat tool', { seatTool: 'other' }, ['u1'], 'running', 'facts-unavailable'],
+    ['an undeclared host kind', { hostKind: 'other' }, ['u1'], 'running', 'facts-unavailable'],
+    ['declared kinds', { seatTool: 'agy', hostKind: 'opencode' }, ['u1'], 'running', 'ok'],
+  ])('reads a held reservation with %s as known or unknown facts', async (_label, fields, attempts, state, reason) => {
+    const r1 = runIdOf(10);
+    const h = harness({
+      reservations: [{ ...reservation('u1', 'host-a'), ...fields }],
+      runs: [run(r1, attempts)],
+      statesByRun: new Map([[r1, state]]),
+    });
+
+    await h.useCase.recordHostThrottleShadow(request(['host-a']));
+
+    expect(h.rows[0].reasonCode).toBe(reason);
+  });
+
+  it('reports the facts failure when the probe failed as well', async () => {
+    const h = harness({ readImpl: async () => 'null', runsImpl: async () => 'null' });
+
+    expect(await h.useCase.recordHostThrottleShadow(request(['host-a']))).toEqual(recorded({ appended: 1, unavailable: 1 }));
+    expect(h.rows[0]).toMatchObject({ reasonCode: 'facts-unavailable', signals: nullSignals });
+  });
+
   it('excludes terminal runs and runs at or after gating from the counts', async () => {
     const r1 = runIdOf(3);
     const r2 = runIdOf(4);
@@ -501,7 +552,7 @@ describe('RecordHostThrottleShadowUseCase', () => {
 
     const result = await h.useCase.recordHostThrottleShadow(request(['host-a']));
 
-    expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 0, appendRefused: 0 });
+    expect(result).toEqual(recorded({ appended: 1 }));
     expect(h.rows[0]).toMatchObject({ activeRuns: 2_000, continuingPending: 0, lookAheadGateDemand: 1_999 });
     expect(h.journalReads).toHaveLength(count);
   });
@@ -513,9 +564,8 @@ describe('RecordHostThrottleShadowUseCase', () => {
 
     const result = await h.useCase.recordHostThrottleShadow(request(['host-a']));
 
-    expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 0, appendRefused: 0 });
-    expect(h.rows[0].reasonCode).toBe('facts-unavailable');
-    expect(h.rows[0].signals).toEqual(exactSignals);
+    expect(result).toEqual(recorded({ appended: 1 }));
+    expect(h.rows[0]).toMatchObject({ reasonCode: 'facts-unavailable', signals: exactSignals });
     expect(h.rows[0]).toMatchObject({ activeRuns: 0, continuingPending: 0, lookAheadGateDemand: 0 });
     expect(h.journalReads).toHaveLength(0);
   });
@@ -549,9 +599,8 @@ describe('RecordHostThrottleShadowUseCase', () => {
 
     const result = await h.useCase.recordHostThrottleShadow(request(['host-a']));
 
-    expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 0, appendRefused: 0 });
-    expect(h.rows[0].reasonCode).toBe('facts-unavailable');
-    expect(h.rows[0].signals).toEqual(exactSignals);
+    expect(result).toEqual(recorded({ appended: 1 }));
+    expect(h.rows[0]).toMatchObject({ reasonCode: 'facts-unavailable', signals: exactSignals });
     expect(h.rows[0]).toMatchObject({ activeRuns: 0, continuingPending: 0, lookAheadGateDemand: 0 });
   });
 
@@ -650,9 +699,8 @@ describe('RecordHostThrottleShadowUseCase', () => {
 
       const result = await h.useCase.recordHostThrottleShadow(request(['host-a']));
 
-      expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 1, appendRefused: 0 });
-      expect(h.rows[0].reasonCode).toBe('sample-unavailable');
-      expect(h.rows[0].signals).toEqual(nullSignals);
+      expect(result).toEqual(recorded({ appended: 1, unavailable: 1 }));
+      expect(h.rows[0]).toMatchObject({ reasonCode: 'sample-unavailable', signals: nullSignals });
     });
 
     const storeCases: readonly (readonly [string, string])[] = [
@@ -668,9 +716,8 @@ describe('RecordHostThrottleShadowUseCase', () => {
 
       const result = await h.useCase.recordHostThrottleShadow(request(['host-a']));
 
-      expect(result).toEqual({ outcome: 'recorded', appended: 1, unavailable: 0, appendRefused: 0 });
-      expect(h.rows[0].reasonCode).toBe('facts-unavailable');
-      expect(h.rows[0].signals).toEqual(exactSignals);
+      expect(result).toEqual(recorded({ appended: 1 }));
+      expect(h.rows[0]).toMatchObject({ reasonCode: 'facts-unavailable', signals: exactSignals });
     });
 
     const heldRun = runIdOf(12);
@@ -755,12 +802,19 @@ describe('RecordHostThrottleShadowUseCase', () => {
       expect(await reasonOf(build({ surprise: 1 }))).toBe('facts-unavailable');
     });
 
-    it('records facts-unavailable for bytes above the bound', async () => {
-      const h = harness({ runsImpl: async () => '[' + '"' + 'x'.repeat(12 * 1024 * 1024) + '"]' });
+    /** The same valid document, padded with white space to exactly `bytes`. */
+    const padded = (json: string, bytes: number): string => json.padEnd(bytes, ' ');
 
-      await h.useCase.recordHostThrottleShadow(request(['host-a']));
+    it.each(stores)('reads a stored %s answer of 8 MiB and refuses one byte more', async (_label, field, item) => {
+      const limit = 8 * 1024 * 1024;
 
-      expect(h.rows[0].reasonCode).toBe('facts-unavailable');
+      expect(await reasonOf(storesWith(field, padded(serialize([item]), limit)))).toBe('ok');
+      expect(await reasonOf(storesWith(field, padded(serialize([item]), limit + 1)))).toBe('facts-unavailable');
+    });
+
+    it('reads a probe answer of 64 KiB and refuses one byte more', async () => {
+      expect(await reasonOf({ readImpl: async () => padded(okProbe(), 65_536) })).toBe('ok');
+      expect(await reasonOf({ readImpl: async () => padded(okProbe(), 65_537) })).toBe('sample-unavailable');
     });
   });
 });
