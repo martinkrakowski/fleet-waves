@@ -3,7 +3,7 @@
  * parked runs with a park class, non-parked runs with a state and a last
  * advanced time — for `fleet-v2 conductor status --stalled`. Read-only: it
  * writes nothing and takes no lease. Rows are ids, an age and a work order,
- * oldest first.
+ * oldest first. A held capacity reservation no run lists has its own row.
  */
 
 import type { LaneRunParkClass } from '../../../domain/park-class.js';
@@ -22,13 +22,23 @@ export interface ParkedStallRow {
 
 export interface IdleStallRow {
   readonly runId: string;
-  readonly state: LaneRunStateValue;
-  readonly ageMinutes: number;
+  /** `unknown` when the journal or the clock of a wait cannot be read. */
+  readonly state: LaneRunStateValue | 'unknown';
+  /** Null when the state is `unknown`: no age can be claimed. */
+  readonly ageMinutes: number | null;
   readonly workOrderId: string;
   readonly lastAdvancedAtIso: string;
 }
 
-export type StalledRunRow = ParkedStallRow | IdleStallRow;
+export interface BlockedReservationStallRow {
+  readonly reservationId: string;
+  readonly slotIndex: number;
+  readonly attemptId: string;
+  readonly blockedMinutes: number;
+  readonly workOrderId: string | null;
+}
+
+export type StalledRunRow = ParkedStallRow | IdleStallRow | BlockedReservationStallRow;
 
 export type ListStalledRunsResult =
   | { readonly outcome: 'listed'; readonly stallAfterMinutes: number; readonly stalled: readonly StalledRunRow[] }

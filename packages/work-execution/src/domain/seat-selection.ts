@@ -58,6 +58,19 @@ export interface SeatUnavailability {
   readonly observationId?: string;
 }
 
+/** A seat's full identity: two seats may share an id and differ in tool or model. */
+export function seatUnavailabilityKey(seat: Pick<SeatPlanSeat, 'id' | 'tool' | 'model'>): string {
+  return `${seat.id}\u0000${(seat.tool ?? '').trim()}\u0000${seat.model.trim()}`;
+}
+
+/** The entry for a seat: by full identity, else by id alone (an entry that covers every seat of the id). */
+export function lookupSeatUnavailability(
+  unavailable: ReadonlyMap<string, SeatUnavailability>,
+  seat: Pick<SeatPlanSeat, 'id' | 'tool' | 'model'>,
+): SeatUnavailability | undefined {
+  return unavailable.get(seatUnavailabilityKey(seat)) ?? unavailable.get(seat.id);
+}
+
 /** A spend budget port's answer as data; anything but its two declared shapes is `budget-unknown`. */
 export function readSpendBudgetVerdict(verdict: unknown): ProviderBudgetDecision {
   const record: { readonly allowed?: unknown; readonly reason?: unknown } =
@@ -153,7 +166,7 @@ function implementerSeatBlock(
   if (unhealthy.has(seat.id)) {
     return seat.id + ': unhealthy';
   }
-  const availability = unavailable.get(seat.id);
+  const availability = lookupSeatUnavailability(unavailable, seat);
   if (availability !== undefined) {
     return seat.id + ': ' + availability.reason;
   }
@@ -385,7 +398,7 @@ export function selectReviewSeat(input: {
     const seatIndex = (start + step) % seats.length;
     const seat = seats[seatIndex];
     const sharedWith = input.implementerModels.find((model) => input.sameFamily(seat.model, model));
-    const availability = unavailable.get(seat.id);
+    const availability = lookupSeatUnavailability(unavailable, seat);
     if (excluded.has(seatIndex)) {
       blocks.push(seat.id + ': exhausted');
     } else if (unhealthy.has(seat.id)) {
@@ -495,7 +508,7 @@ function preMergeSeatBlock(
   if (unhealthy.has(seat.id)) {
     return seat.id + ': unhealthy';
   }
-  const availability = unavailable.get(seat.id);
+  const availability = lookupSeatUnavailability(unavailable, seat);
   if (availability !== undefined) {
     return seat.id + ': ' + availability.reason;
   }
@@ -555,7 +568,7 @@ function isImplementerSeatBlocked(
     ineligible.has(seat.id) ||
     unhealthy.has(seat.id) ||
     refusedModels.has(seat.model.trim()) ||
-    unavailable.has(seat.id)
+    lookupSeatUnavailability(unavailable, seat) !== undefined
   );
 }
 
@@ -566,7 +579,7 @@ function isReviewSeatBlocked(
   implementerModels: readonly string[],
   sameFamily: SameModelFamily,
 ): boolean {
-  if (unhealthy.has(seat.id) || unavailable.has(seat.id)) {
+  if (unhealthy.has(seat.id) || lookupSeatUnavailability(unavailable, seat) !== undefined) {
     return true;
   }
   return implementerModels.some((model) => sameFamily(seat.model, model));
@@ -663,12 +676,24 @@ function windowAt(windows: readonly ObservationWindow[], nowMs: number): Observa
 }
 
 /**
+ * True when the attempt ran a model other than its bound seat's: its seat override's model, else its
+ * runner's. A refusal then says nothing about the seat.
+ */
+function ranAnotherModel(attempt: AttemptRecord): boolean {
+  // Stored records are not schema-checked on read: a non-string or blank model is treated as absent.
+  const textOf = (value: unknown): string => (typeof value === 'string' ? value.trim() : '');
+  const bound = textOf(attempt.seatSelection?.model);
+  const ran = textOf(attempt.seatOverride?.model) || textOf(attempt.runner?.model);
+  return bound.length > 0 && ran.length > 0 && ran !== bound;
+}
+
+/**
  * Which seats are cooling now (plan §3.5.3, pure). An attempt refusal cools a
  * seat for `cooldownMinutes` from the attempt's `updatedAtIso`; an observation
  * cools it for `observationCooldownMinutes` from its window's first
  * observation. An attempt's cooling wins over an observation's for the same
- * seat. Unparseable times and off policies are skipped; the result never
- * throws.
+ * seat. An attempt that ran another model than the seat's cools nothing.
+ * Unparseable times and off policies are skipped; the result never throws.
  */
 export function coolingSeatIds(input: {
   readonly attempts: readonly AttemptRecord[];
@@ -692,7 +717,7 @@ export function coolingSeatIds(input: {
       continue;
     }
     const updatedAt = parseIso(attempt.updatedAtIso);
-    if (updatedAt === null) {
+    if (updatedAt === null || ranAnotherModel(attempt)) {
       continue;
     }
     // A refusal stamped in the future (another host's skewed clock) cools from now, never from that future instant.

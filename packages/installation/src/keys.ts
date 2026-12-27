@@ -215,8 +215,12 @@ export const HOST_RUNNER_KEYS: readonly string[] = freezeKeys<OpencodeHostRunner
 ]);
 
 /** The agy-only runner fields; unknown keys on an opencode runner (D7). */
-export const AGY_ONLY_RUNNER_KEYS: readonly ['agyMode', 'agyAcknowledgement', 'guard'] =
-  Object.freeze(['agyMode', 'agyAcknowledgement', 'guard']);
+export const AGY_ONLY_RUNNER_KEYS: readonly [
+  'agyMode',
+  'agyAcknowledgement',
+  'guard',
+  'worktreeHost',
+] = Object.freeze(['agyMode', 'agyAcknowledgement', 'guard', 'worktreeHost']);
 
 export const AGY_HOST_RUNNER_KEYS: readonly string[] = freezeKeys<AgyHostRunnerSection>()([
   'kind',
@@ -232,6 +236,7 @@ export const AGY_HOST_RUNNER_KEYS: readonly string[] = freezeKeys<AgyHostRunnerS
   'agyMode',
   'agyAcknowledgement',
   'guard',
+  'worktreeHost',
 ]);
 
 export const AGY_GUARD_KEYS: readonly string[] = freezeKeys<AgyGuardSection>()([
@@ -546,6 +551,7 @@ export const SEATS_POLICY_KEYS: readonly string[] = freezeKeys<SeatsPolicy>()([
   'cooldownMinutes',
   'observationCooldownMinutes',
   'restRefusedSeats',
+  'skipUnhealthySeatKeys',
 ]);
 
 export const SENTINEL_POLICY_KEYS: readonly string[] = freezeKeys<SentinelPolicy>()(['invariants']);

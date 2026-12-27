@@ -34,7 +34,12 @@ export class RecordReviewSupersessionUseCase implements RecordReviewSupersession
     ) {
       return { outcome: 'rejected', reason: 'A review supersession needs an assessment, a receipt, a head and a superseding review key' };
     }
-    const found = await this.deps.repo.findAssessmentById(request.assessmentId);
+    let found: EvidenceAssessmentRecord | null;
+    try {
+      found = await this.deps.repo.findAssessmentById(request.assessmentId);
+    } catch {
+      return { outcome: 'unavailable', reason: 'assessment-store-unreadable' };
+    }
     if (found === null || found === undefined) {
       return { outcome: 'rejected', reason: `No assessment '${request.assessmentId}'` };
     }
@@ -66,7 +71,11 @@ export class RecordReviewSupersessionUseCase implements RecordReviewSupersession
       state: blockers.length > 0 ? 'blocked' : 'pending',
       blockers: [...blockers],
     };
-    await this.deps.repo.saveAssessment(saved);
+    try {
+      await this.deps.repo.saveAssessment(saved);
+    } catch {
+      return { outcome: 'unavailable', reason: 'assessment-store-write-failed' };
+    }
     return { outcome: 'recorded', assessment: saved };
   }
 }

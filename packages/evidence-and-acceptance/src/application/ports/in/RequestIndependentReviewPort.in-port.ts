@@ -34,6 +34,11 @@ export interface RequestIndependentReviewRequest {
    * `candidateHeadSha`); a `chain` subject is a combined pre-merge review.
    */
   readonly subject?: ReceiptSubject;
+  /**
+   * Index of the candidate diff (`DiffCitationIndex`) that each structured finding's citation is checked
+   * against. Unvalidated input; absent leaves every finding's citation class `unknown`.
+   */
+  readonly citationDiff?: unknown;
 }
 
 export const REVIEW_REJECTIONS = [

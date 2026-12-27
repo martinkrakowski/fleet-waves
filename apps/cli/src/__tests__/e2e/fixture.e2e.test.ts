@@ -9,6 +9,7 @@
 import { execFile, spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { existsSync, promises as fs } from 'node:fs';
+import { connect } from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -19,13 +20,26 @@ import { ExecutorForHost, SshExecutor } from '@fleet/work-execution';
 import type { CommandExecutorPort } from '@fleet/work-execution';
 
 import { findProcessesWithArgument, resolveE2eDir, startE2eFixture } from './fixture.js';
-import { pickDialablePortPair } from './port-pair.js';
+import { claimPortPair, releasePortPair } from './port-pair.js';
 
 /** The legacy executor must never be used: the record confirms an ssh host. */
 class ThrowingExecutor implements CommandExecutorPort {
   async run(): Promise<never> {
     throw new Error('legacy executor used despite a recorded host');
   }
+}
+
+/** Whether a TCP connection to the loopback port is accepted right now. */
+function loopbackPortAccepts(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect(port, '127.0.0.1');
+    const done = (accepted: boolean): void => {
+      socket.destroy();
+      resolve(accepted);
+    };
+    socket.once('connect', () => done(true));
+    socket.once('error', () => done(false));
+  });
 }
 
 describe.skipIf(process.env.FLEET_E2E_SSH !== '1')(
@@ -116,8 +130,9 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')(
       const fixture = await startE2eFixture();
       const config = path.join(fixture.home, '.ssh', 'config');
       seen.config = config;
+      let port: number | undefined;
       try {
-        const port = await pickDialablePortPair();
+        port = await claimPortPair();
         const child = spawn(
           path.join(fixture.bin, 'ssh'),
           ['-N', '-L', `127.0.0.1:${port + 1}:127.0.0.1:${port}`, '--', fixture.alias],
@@ -127,22 +142,33 @@ describe.skipIf(process.env.FLEET_E2E_SSH !== '1')(
         child.once('error', (error) => {
           early.failure = `ssh forwarder failed to spawn: ${error.message}`;
         });
+        // The fixture config multiplexes (ControlPersist): the process spawned
+        // here hands the forward to a background master and exits 0, possibly
+        // before the first scan. So only a signal or a non-zero exit is a
+        // failure, and readiness is the forwarded port accepting.
         child.once('exit', (code, signal) => {
+          if (code === 0) return;
           early.failure ??= `ssh forwarder exited before it was observed (code ${code}, signal ${signal})`;
         });
         const deadline = Date.now() + 20_000;
+        let listening = false;
         let pids: number[] = [];
         while (pids.length === 0 && early.failure === undefined && Date.now() < deadline) {
-          pids = await findProcessesWithArgument(config);
-          if (pids.length === 0 && early.failure === undefined) {
+          listening = await loopbackPortAccepts(port + 1);
+          // Scan only once the port answers: its owner exists by then. A scan
+          // that straddles the hand-over can miss both, so it is repeated.
+          if (listening) pids = await findProcessesWithArgument(config);
+          if (pids.length === 0) {
             await new Promise((resolve) => setTimeout(resolve, 50));
           }
         }
         if (pids.length === 0 && early.failure !== undefined) throw new Error(early.failure);
         // The forwarder is really running before the teardown is judged.
+        expect(listening).toBe(true);
         expect(pids.length).toBeGreaterThan(0);
         body();
       } finally {
+        if (port !== undefined) releasePortPair(port);
         await fixture.stop();
       }
     }
@@ -229,6 +255,7 @@ describe.skipIf(!hasProc)('ssh-fixture.sh stop and the ssh -N forwarders', () =>
     const dir = path.join(root, name);
     await fs.mkdir(path.join(dir, 'home', '.ssh'), { recursive: true });
     await fs.writeFile(path.join(dir, 'home', '.ssh', 'config'), 'Host fleet-e2e\n');
+    const readyFile = path.join(dir, 'ready');
     const bin = path.join(root, `${name}-bin`);
     await fs.mkdir(bin, { recursive: true });
     const ssh = path.join(bin, 'ssh');
@@ -247,7 +274,7 @@ describe.skipIf(!hasProc)('ssh-fixture.sh stop and the ssh -N forwarders', () =>
         '--',
         'fleet-e2e',
       ],
-      { detached: true, stdio: 'ignore' },
+      { detached: true, stdio: 'ignore', env: { ...process.env, READY_FILE: readyFile } },
     );
     const exited = new Promise<void>((resolve) => {
       child.once('exit', () => resolve());
@@ -261,14 +288,22 @@ describe.skipIf(!hasProc)('ssh-fixture.sh stop and the ssh -N forwarders', () =>
     if (pid === undefined) throw new Error('forwarder did not start');
     const made = { dir, child, pid, exited };
     forwarders.push(made);
-    // Wait until the script has exec'd its interpreter so ps shows the argv.
-    for (let i = 0; i < 50; i += 1) {
+    // Wait until the script has exec'd its interpreter so ps shows the argv,
+    // and until it has installed its traps and touched its readiness file.
+    const deadline = Date.now() + 5_000;
+    let ready = false;
+    while (Date.now() < deadline) {
       const out = spawnSync('ps', ['-ww', '-p', String(pid), '-o', 'args='], {
         encoding: 'utf8',
       }).stdout;
-      if (out.includes(`${dir}/home/.ssh/config`)) break;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      const exitedNow = child.exitCode !== null || child.signalCode !== null;
+      if (existsSync(readyFile) && (out.includes(`${dir}/home/.ssh/config`) || exitedNow)) {
+        ready = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
     }
+    if (!ready) throw new Error(`forwarder ${name} did not become ready`);
     return made;
   }
 
@@ -291,8 +326,8 @@ describe.skipIf(!hasProc)('ssh-fixture.sh stop and the ssh -N forwarders', () =>
     'terminates ssh -N forwarders for the stopped fixture without touching another fixture\'s forwarder',
     { timeout: 30000 },
     async () => {
-      const a = await forwarder('dirA', 'sleep 30');
-      const b = await forwarder('dirB', 'sleep 30');
+      const a = await forwarder('dirA', ': > "$READY_FILE"\nsleep 30');
+      const b = await forwarder('dirB', ': > "$READY_FILE"\nsleep 30');
       const result = await runStop(['stop', a.dir]);
       expect(result.code).toBe(0);
       await expect(fs.stat(a.dir)).rejects.toThrow();
@@ -313,8 +348,8 @@ describe.skipIf(!hasProc)('ssh-fixture.sh stop and the ssh -N forwarders', () =>
       // restricted to this user, never signaling from a pid list saved
       // earlier). It cannot reach the shell-level gap between one pid's argv
       // check and its signal; that one is not testable.
-      const a = await forwarder('dirA', "trap 'exec sleep 30' TERM\nwhile :; do sleep 1; done");
-      const b = await forwarder('dirB', 'sleep 30');
+      const a = await forwarder('dirA', "trap 'exec sleep 30' TERM\n: > \"$READY_FILE\"\nwhile :; do sleep 1; done");
+      const b = await forwarder('dirB', ': > "$READY_FILE"\nsleep 30');
       const result = await runStop(['stop', a.dir]);
       expect(result.code).toBe(0);
       await expect(fs.stat(a.dir)).rejects.toThrow();
@@ -335,8 +370,8 @@ describe.skipIf(!hasProc)('ssh-fixture.sh stop and the ssh -N forwarders', () =>
     'continues cleanly when a forwarder exits before cleanup',
     { timeout: 30000 },
     async () => {
-      const a = await forwarder('dirA', 'exit 0');
-      const b = await forwarder('dirB', 'sleep 30');
+      const a = await forwarder('dirA', ': > "$READY_FILE"\nexit 0');
+      const b = await forwarder('dirB', ': > "$READY_FILE"\nsleep 30');
       await a.exited;
       const result = await runStop(['stop', a.dir]);
       expect(result.code).toBe(0);
@@ -349,8 +384,8 @@ describe.skipIf(!hasProc)('ssh-fixture.sh stop and the ssh -N forwarders', () =>
     'treats regex metacharacters in the fixture directory literally',
     { timeout: 30000 },
     async () => {
-      const a = await forwarder('fx.A', 'sleep 30');
-      const b = await forwarder('fxxA', 'sleep 30');
+      const a = await forwarder('fx.A', ': > "$READY_FILE"\nsleep 30');
+      const b = await forwarder('fxxA', ': > "$READY_FILE"\nsleep 30');
       const result = await runStop(['stop', a.dir]);
       expect(result.code).toBe(0);
       await a.exited;
@@ -363,8 +398,8 @@ describe.skipIf(!hasProc)('ssh-fixture.sh stop and the ssh -N forwarders', () =>
     'falls back to KILL for a forwarder that ignores TERM and still spares the other fixture',
     { timeout: 30000 },
     async () => {
-      const a = await forwarder('dirA', "trap '' TERM\nwhile :; do sleep 1; done");
-      const b = await forwarder('dirB', "trap '' TERM\nwhile :; do sleep 1; done");
+      const a = await forwarder('dirA', "trap '' TERM\n: > \"$READY_FILE\"\nwhile :; do sleep 1; done");
+      const b = await forwarder('dirB', "trap '' TERM\n: > \"$READY_FILE\"\nwhile :; do sleep 1; done");
       const result = await runStop(['stop', a.dir]);
       expect(result.code).toBe(0);
       await expect(fs.stat(a.dir)).rejects.toThrow();

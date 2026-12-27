@@ -300,6 +300,15 @@ describe('parkCausesOf', () => {
     }
   });
 
+  it.each(['premerge', 'merge-enqueue'] as const)('a later %s success clears a refusal at its own head only', (kind) => {
+    const refusal = result(mergeKey(kind, 2, 'aaaaaaaaaaaa'), 'refused', 'forge-refused');
+    const stepsAfter = (round: number, head12: string) =>
+      parkCausesOf([...refusal, ...result(mergeKey(kind, round, head12), 'completed', 'gate-passed')], RUN, 2, isProxy)
+        .causes.map((cause) => cause.step);
+    expect(stepsAfter(1, 'aaaaaaaaaaaa')).toEqual([]);
+    expect(stepsAfter(2, 'bbbbbbbbbbbb')).toEqual([kind]);
+  });
+
   it('keeps an unknown code and detail of a merge step out of the causes text', () => {
     const entries = [
       ...result(mergeKey('premerge'), 'refused', 'carried-text-code' as LaneRunResultReasonCode, 'a path /etc/x'),
@@ -363,6 +372,21 @@ describe('parkCausesOf', () => {
     // A success that came BEFORE the failure cures nothing.
     const before = [...result(stepKey(2, 'collect', 2), 'completed', 'collected'), ...result(stepKey(2, 'collect', 3), 'refused', 'collect-refused')];
     expect(parkCausesOf(before, RUN, 2, isProxy).causes).toHaveLength(1);
+  });
+
+  it('a success on another head does not cure a failure', () => {
+    const keyAt = (head12: string) => {
+      const built = buildLaneRunStepKey({ runId: RUN, round: 2, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12, retry: null });
+      if (!built.ok) throw new Error('fixture key');
+      return built.key;
+    };
+    const entries = [
+      ...result(keyAt('aaaaaaaaaaaa'), 'completed', 'gate-failed'),
+      ...result(keyAt('bbbbbbbbbbbb'), 'completed', 'gate-passed'),
+    ];
+    const causes = parkCausesOf(entries, RUN, 2, isProxy).causes;
+    expect(causes).toHaveLength(1);
+    expect(causes[0]).toMatchObject({ step: 'gate', reasonCode: 'gate-failed' });
   });
 
   it('refuses a hostile journal list without throwing and without inventing a cause', () => {

@@ -27,6 +27,7 @@ import {
 import type {
   CapacityReservationClaim,
   ExecutionJournalPort,
+  JournalEntryRef,
   ListAllJournalEntriesResult,
   RefreshCapacityReservationIfHeldRequest,
   RefreshCapacityReservationIfHeldResult,
@@ -52,6 +53,7 @@ import {
   writeJsonAtomically,
   type VersionedRecordParseResult,
 } from './file-store.js';
+import { readAgyGuardChecks } from '../../domain/agy-guard-check.js';
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
 import { containsSecretShape, snapshotPlainData, type PlainDataLimits } from '@fleet/shared';
 import { INITIAL_RECORD_SCHEMA_VERSION } from '../../domain/record-schema-version.js';
@@ -59,6 +61,7 @@ import {
   appendSegmentedEntry,
   detectJournalMode,
   listSegmentedEntriesForAttempt,
+  scanSegmentedEntries,
   SegmentIndex,
 } from './journal-segments/index.js';
 import {
@@ -270,7 +273,11 @@ function parseJournalEntrySnapshot(
     && !(Array.isArray(observedSessionIds) && observedSessionIds.every((id) => typeof id === 'string'))) {
     return { status: 'invalid' };
   }
-  return { status: 'ok', record: normalizeJournalEntry(value as ActionJournalEntryRecord), schemaVersion: versionCheck.schemaVersion };
+  // Guard checks only describe the entry, so malformed ones are dropped and never make it unreadable.
+  const { agyGuardChecks: storedChecks, ...entry } = value as ActionJournalEntryRecord;
+  const agyGuardChecks = readAgyGuardChecks(storedChecks);
+  const record = agyGuardChecks === undefined ? entry : { ...entry, agyGuardChecks };
+  return { status: 'ok', record: normalizeJournalEntry(record), schemaVersion: versionCheck.schemaVersion };
 }
 
 /** The versioned journal reader's record parser, shared with `fleet-v2 state check`. */
@@ -523,6 +530,28 @@ export class ExecutionJournalAdapter implements ExecutionJournalPort {
     const target = path.join(stateDir, 'journal.json');
     const entries = await this.readJournalFromDisk(target);
     return entries.filter((entry) => entry.attemptId === attemptId).map(normalizeJournalEntry);
+  }
+
+  async listJournalEntryRefs(attemptIds: ReadonlySet<string>): Promise<readonly JournalEntryRef[]> {
+    const stateDir = this.options?.stateDir;
+    const refOf = ({ id, attemptId }: ActionJournalEntryRecord): JournalEntryRef => ({ id, attemptId });
+    const wanted = (entry: { readonly attemptId: string }): boolean => attemptIds.has(entry.attemptId);
+    if (stateDir === undefined) {
+      return this.inMemoryJournalEntries.filter(wanted).map(refOf);
+    }
+    const mode = await detectJournalMode(stateDir);
+    if (mode.kind !== 'segmented') {
+      return (await this.readJournalFromDisk(path.join(stateDir, 'journal.json'))).filter(wanted).map(refOf);
+    }
+    const refs: JournalEntryRef[] = [];
+    await scanSegmentedEntries({
+      journalDir: mode.journalDir,
+      manifest: mode.manifest,
+      attemptIds,
+      parseRecord: parseSegmentedJournalEntryStateRecord,
+      visit: (entry) => refs.push(refOf(entry)),
+    });
+    return refs;
   }
 
   async listAllJournalEntries(): Promise<ListAllJournalEntriesResult> {

@@ -26,6 +26,9 @@ import { fixProofCommandsOf } from '../../../domain/fix-proof-commands.js';
 import type { FixProofCommands } from '../../../domain/fix-proof-commands.js';
 import { isOutsideMinorPreMergeFail } from '../../../domain/pre-merge-outcome.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
+import { failingTestReportsOf, failingTestReportText } from '../../../domain/gate-failure-report.js';
+import type { FailingTestReport } from '../../../domain/gate-failure-report.js';
+import { outsideOwnedBriefText, outsideOwnedGateOf, parkFailingOutsideOwned } from './outside-owned.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { LaneRunReviewKind } from '../../../domain/lane-run-review-facts.js';
 import {
@@ -1179,6 +1182,10 @@ export async function performReview(
     outcome.outcome === 'receipt'
       ? await citationDecisionOf(ctx, record.runId, decision.step, latest, head, outcome.receipt, mapped.reasonCode, key)
       : { reReview: false, stands: false };
+  if (citationDecision.storeUnavailable === true) {
+    // Nothing is established about the discarded receipt: the reconcile runs the check again.
+    return pendingReview(reviewDecision);
+  }
   if (citationDecision.reReview) {
     return finishReviewCleared(reviewDecision, 'completed', 'review-unknown', REVIEW_CITATION_INVALID_DETAIL);
   }
@@ -1682,6 +1689,19 @@ async function finishDetachedReviewExit(
     : finishReview(ctx, request, decision, 'completed', 'review-no-receipt', exit.detail);
 }
 
+/** Journals the reconciled intent `ambiguous` / `review-unknown`, leaving the run record as it is. */
+async function ambiguousReview(
+  ctx: AdvanceStepContext,
+  request: AdvanceLaneRunRequest,
+  decision: Extract<LaneRunDecision, { kind: 'reconcile' }>,
+): Promise<AdvanceLaneRunResult> {
+  const resultRefusal = await appendRunResult(ctx, request, decision.key, 'ambiguous', 'review-unknown');
+  if (resultRefusal !== null) {
+    return refusedResult(resultRefusal);
+  }
+  return { outcome: 'acted', step: decision.step, key: decision.key, result: 'ambiguous', reasonCode: 'review-unknown' };
+}
+
 /**
  * The review reconcile (§3.5): an intent without a final result — after a
  * crash, or a review whose `requestReview` left nothing established — is
@@ -1713,11 +1733,7 @@ export async function reconcileReview(
   }
   const requestId = await intentMintedIdOf(ctx, decision.key);
   if (requestId === null) {
-    const resultRefusal = await appendRunResult(ctx, request, decision.key, 'ambiguous', 'review-unknown');
-    if (resultRefusal !== null) {
-      return refusedResult(resultRefusal);
-    }
-    return { outcome: 'acted', step: decision.step, key: decision.key, result: 'ambiguous', reasonCode: 'review-unknown' };
+    return ambiguousReview(ctx, request, decision);
   }
   const headCommit = latest.artifacts.headCommit;
   const readReceipt = (): Promise<FindReviewReceiptResult> => reviewReceiptOf(ctx, latest.id, requestId, headCommit);
@@ -1748,6 +1764,10 @@ export async function reconcileReview(
     const citationDecision = await citationDecisionOf(
       ctx, record.runId, decision.step, latest, latest.artifacts.headCommit, found.receipt, mappedReceipt.reasonCode, decision.key,
     );
+    if (citationDecision.storeUnavailable === true) {
+      // An unreadable store never turns the receipt into a standing failure.
+      return ambiguousReview(ctx, request, decision);
+    }
     if (citationDecision.reReview) {
       resolved = { result: 'completed', reasonCode: 'review-unknown', detail: REVIEW_CITATION_INVALID_DETAIL };
     } else {
@@ -2650,6 +2670,9 @@ async function fixVerifyManifestStep(
   }
 }
 
+/** The handover renderer's cap on one output tail. */
+const MAX_TAIL_CHARS = 32768;
+
 /** The most unowned failing files one handover names, so the list stays well inside the brief's size cap. */
 const MAX_HANDOVER_UNOWNED_FILES = 100;
 
@@ -2689,6 +2712,29 @@ function unownedFailingFilesOf(
     }
   }
   return [...files].slice(0, MAX_HANDOVER_UNOWNED_FILES);
+}
+
+/**
+ * The failing test files and names, put at the end of the first failed check's
+ * tail (the end survives the handover's trimming), within the tail's size cap. When
+ * the list fills the cap, the check's own output is left out.
+ */
+export function withFailingTests(
+  predicates: readonly FixGatePredicate[],
+  reports: readonly FailingTestReport[],
+): readonly FixGatePredicate[] {
+  const target = predicates.findIndex((predicate) => predicate.verdict === 'fail');
+  if (target === -1 || reports.length === 0) {
+    return predicates;
+  }
+  const text = failingTestReportText(reports);
+  // A budget of 0 must omit the tail: `slice(-0)` would keep all of it.
+  const budget = Math.max(0, MAX_TAIL_CHARS - text.length - 1);
+  return predicates.map((predicate, index) =>
+    index === target
+      ? { ...predicate, outputTail: budget === 0 ? text : `${(predicate.outputTail ?? '').slice(-budget)}\n${text}` }
+      : predicate,
+  );
 }
 
 /** The paths the stored diff check refused; none without a Proxy detector or a parseable refusal. */
@@ -2758,11 +2804,16 @@ async function fixPrepareGatePredicatesStep(
   if (failure.reasonCode === 'gate-failed' && resolved.length === 0) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-gate-checks') };
   }
+  const failingFiles = nonPassing.flatMap((predicate) => predicate.failingFiles ?? []);
+  const reports = failingTestReportsOf(
+    failingFiles.filter(isRenderableHandoverPath),
+    resolved.flatMap((predicate) => (predicate.outputTail === undefined ? [] : [predicate.outputTail])),
+  );
   return {
     status: 'ok',
     value: {
-      predicates: resolved,
-      failingFiles: nonPassing.flatMap((predicate) => predicate.failingFiles ?? []),
+      predicates: withFailingTests(resolved, reports),
+      failingFiles,
       unownedFailingFiles: unownedFailingFilesOf(nonPassing, manifest),
       diffRefusalPaths: diffRefusalPathsOf(nonPassing, shared.ctx.deps.isProxy),
     },
@@ -3155,6 +3206,13 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     return gateFindings.result;
   }
   const ciIssues = await fixPrepareCiIssuesStep(wired, context);
+  // A gate failing only in unowned tests gets one round; a second such failure parks.
+  const outside = context.failure.source === 'gate' && context.failure.reasonCode !== 'ci-failed'
+    ? await outsideOwnedGateOf(wired.ctx, wired.record, context.prior, wired.gathered.attemptRecords)
+    : null;
+  if (outside !== null && outside.spent !== null) {
+    return parkFailingOutsideOwned(wired.ctx, wired.record, outside.spent, wired.gathered.facts.state, wired.request);
+  }
   const findings = relativeWorktreeFindingsOf(
     [...review.value, ...gateFindings.value, ...ciIssues],
     context.prior.worktreePath,
@@ -3187,7 +3245,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
     round: context.round,
     manifest: verified.value.manifest,
     recordedHost: briefRead.value.recordedHost,
-    briefText: rendered.value.briefText,
+    briefText: outside?.onlyOutside === true ? outsideOwnedBriefText(rendered.value.briefText) : rendered.value.briefText,
     numberedFixes: rendered.value.numberedFixes,
   });
 }

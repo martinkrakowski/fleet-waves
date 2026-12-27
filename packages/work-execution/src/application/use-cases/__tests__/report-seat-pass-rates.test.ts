@@ -109,6 +109,7 @@ describe('ReportSeatPassRatesUseCase', () => {
     ['the slow phase failed', [fastPass, verdict('accept', 'acceptance-rejected', 'slow-gate')], [[0, 1]]],
     ['the head was accepted', [fastPass, verdict('accept', 'accepted')], [[1, 1]]],
     ['the slow phase is still owed', [fastPass], [[0, 0]]],
+    ['the slow phase is owed after a second try', [verdict('gate', 'gate-passed', 'phased-after-targeted-rerun')], [[0, 0]]],
     ['the slow phase gave no verdict', [fastPass, verdict('accept', 'acceptance-rejected', 'slow-gate-infra')], [[0, 0]]],
     ['a full pass was rejected for another reason', [verdict('gate', 'gate-passed'), verdict('accept', 'acceptance-rejected', 'review-findings')], [[1, 1]]],
     ['a retry after the slow phase passed in full', [fastPass, verdict('accept', 'acceptance-rejected', 'slow-gate'), verdict('gate', 'gate-passed')], [[1, 1]]],

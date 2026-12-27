@@ -184,11 +184,12 @@ function refusedPause(reasonCode: 'invalid-request' | 'invalid-clock' | 'pause-w
 /**
  * The chain-refresh mode at composition time, mirroring the merge-policy seam the
  * adapter reads (CO8a): an invalid written mode (`live` or unknown) resolves to
- * `invalid`; `shadow` (written or absent) is `shadow`; an unreadable or invalid
- * source answers `shadow` (nothing runs anyway). Never `live`.
+ * `invalid`; `off` is `off` (no chain-refresh job); `shadow` (written or absent)
+ * is `shadow`; an unreadable or invalid source answers `shadow` (nothing runs
+ * anyway). Never `live`.
  */
-function resolveChainRefreshMode(source: MergePolicySource): 'shadow' | 'invalid' {
-  return source.outcome === 'resolved' && source.daemon.chainRefresh === 'invalid' ? 'invalid' : 'shadow';
+function resolveChainRefreshMode(source: MergePolicySource): 'shadow' | 'off' | 'invalid' {
+  return source.outcome === 'resolved' ? source.daemon.chainRefresh : 'shadow';
 }
 
 /**
@@ -328,7 +329,7 @@ export function composeDaemon(input: ComposeDaemonInput): ComposedDaemon {
     nowIso: now,
   });
   // CO8/CO8a: the chain-refresh job runs in shadow mode only (an invalid written
-  // mode resolves to `invalid`, never `live`). The forge facade exposes the
+  // mode resolves to `invalid`, never `live`; `off` registers no job). The forge facade exposes the
   // branch-head read and refuses every action, so no code path here can merge,
   // push or write to the forge; chain-refresh.sh stays the only merger.
   const shadowForge: MergeForgeActionPort = {

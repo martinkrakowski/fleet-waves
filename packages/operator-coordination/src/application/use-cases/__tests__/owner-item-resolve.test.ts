@@ -267,6 +267,41 @@ class AlwaysConflictItemRepo extends ConflictOnceItemRepo {
 }
 
 describe('ResolveOwnerItemUseCase', () => {
+  it('returns every text field without marks, both when it resolves and when nothing changes', async () => {
+    const opened = OwnerItem.open(
+      {
+        itemId: 'oi-marked',
+        projectId: 'example-project',
+        kind: 'merge',
+        subject: null,
+        refs: [{ kind: 'pr', repository: MERGE_REPO, number: MERGE_NUMBER }],
+        blocks: [],
+        createdBy: 'orch-example-1',
+      },
+      OPEN_ISO,
+    );
+    if (!opened.success) {
+      throw new Error('fixture open failed');
+    }
+    const marked = {
+      subject: 'rotate\u200e it',
+      finding: 'two\u200f doors',
+      options: ['free\u061cze', 'roll'],
+      recommendation: 'free\ufeffze',
+    };
+    const shown = { subject: 'rotate it', finding: 'two doors', options: ['freeze', 'roll'], recommendation: 'freeze' };
+    const repo = new OwnerItemRepositoryAdapter();
+    await repo.save({ ...opened.value.toRecord(), ...marked }, 0);
+    const useCase = uc(repo);
+
+    const resolved = await useCase.resolveOwnerItem(observePrRequest(), ACTOR);
+    const again = await useCase.resolveOwnerItem(observePrRequest(), ACTOR);
+
+    expect(resolved).toMatchObject({ outcome: 'resolved', item: shown });
+    expect(again).toMatchObject({ outcome: 'unchanged', item: shown });
+    expect((await repo.get('oi-marked'))?.item).toMatchObject(marked);
+  });
+
   it('observes a merge record and resolves a merge item, writing nothing on repeat', async () => {
     const repo = new OwnerItemRepositoryAdapter();
     await seed(repo, mergeBody(), 'oi-example-1');

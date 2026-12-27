@@ -31,6 +31,11 @@ export interface ReapOrphanWorktreesRequest {
 export interface ReapOrphanWorktreesCounts {
   /** Clones scanned. */
   readonly clones: number;
+  /**
+   * Hosts left unscanned because their clone entry differs from, or is missing under, the host that holds their
+   * worktrees. Absent when there are none.
+   */
+  readonly hostsFailed?: number;
   /** Registered worktrees directly under a worktree root. */
   readonly registered: number;
   /** Names starting with a helper prefix: never touched. */

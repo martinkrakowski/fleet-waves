@@ -1067,7 +1067,7 @@ describe('LandChainUseCase halt gate', () => {
       open: 1,
       post: 1,
       enqueue: 0,
-      journalled: ['premerge:intent', 'enqueue:intent'],
+      journalled: ['premerge:intent', 'premerge:result', 'enqueue:intent'],
       progress: { integrationPullRequestNumber: 77, premergeStatus: 'posted', landingMark: 'landing' },
       mark: { mark: { state: 'landing', pullRequestNumber: 77, headSha: TIP, key: LAND_KEY } },
     },
@@ -1149,8 +1149,8 @@ describe('LandChainUseCase halt gate', () => {
     // No second PR is opened: the first run opened, the second adopted.
     expect(modes).toEqual(['open', 'adopt']);
     expect(world.calls.enqueueMergeEntry).toBe(1);
-    // The premerge status is posted again on the resume (its intent is present, its post left no result): once per run.
-    expect(world.calls.performMergeForgeAction).toBe(2);
+    // The resume found the journalled premerge result and did not post again.
+    expect(world.calls.performMergeForgeAction).toBe(1);
   });
 
   it('a trip before adopting an already open integration pull request names that pull request', async () => {
@@ -1194,7 +1194,31 @@ describe('LandChainUseCase halt gate', () => {
     expect(first).toEqual({ outcome: 'refused', reason: 'halted', progress: { integrationPullRequestNumber: 77, premergeStatus: 'posted', landingMark: 'landing' } });
     openPullRequests = [{ number: 77, headSha: TIP }];
     const second = await new LandChainUseCase(world.deps).execute({ ...BASE_COMMAND });
-    expect(second).toEqual({ outcome: 'refused', reason: 'halted', progress: { integrationPullRequestNumber: 77, premergeStatus: 'not-recorded', landingMark: 'landing' } });
+    expect(second).toEqual({ outcome: 'refused', reason: 'halted', progress: { integrationPullRequestNumber: 77, premergeStatus: 'posted', landingMark: 'landing' } });
+  });
+
+  it('a second run halted before the enqueue did not post again and reports the premerge status as posted', async () => {
+    let reads = 0;
+    const halt = {
+      read: async () => {
+        reads += 1;
+        return reads === 6 || reads >= 11
+          ? { state: 'halted', record: { version: 1, halted: true, changedAtIso: NOW } }
+          : { state: 'clear', record: null };
+      },
+    } as unknown as LandChainDependencies['halt'];
+    const world = makeWorld({ halt });
+    let openPullRequests: { number: number; headSha: string }[] = [];
+    (world.deps.forge as { findOpenPullRequestsByHead: unknown }).findOpenPullRequestsByHead = async () => ({ outcome: 'read', pullRequests: openPullRequests });
+    const expected = { outcome: 'refused', reason: 'halted', progress: { integrationPullRequestNumber: 77, premergeStatus: 'posted', landingMark: 'landing' } };
+    const first = await new LandChainUseCase(world.deps).execute({ ...BASE_COMMAND });
+    expect(first).toEqual(expected);
+    openPullRequests = [{ number: 77, headSha: TIP }];
+    const second = await new LandChainUseCase(world.deps).execute({ ...BASE_COMMAND });
+    expect(second).toEqual(expected);
+    expect(world.calls.performMergeForgeAction).toBe(1);
+    expect(world.calls.enqueueMergeEntry).toBe(0);
+    expect(reads).toBe(11);
   });
 
   it('a refusal before the apply phase and a non-halt refusal carry no progress', async () => {
@@ -1209,6 +1233,94 @@ describe('LandChainUseCase halt gate', () => {
 // ---------- the apply phase ----------
 
 describe('LandChainUseCase apply', () => {
+  const PREMERGE_KEY = `chain-land/${CHAIN}/premerge@${TIP.slice(0, 12)}`;
+
+  function premergeKinds(world: World): string[] {
+    return (world.landing.journal.get(PREMERGE_KEY) ?? []).map((entry) => entry.kind);
+  }
+
+  it('a clean landing journals the premerge intent and its result with the same digest', async () => {
+    const { world } = await run();
+    const entries = world.landing.journal.get(PREMERGE_KEY) ?? [];
+    expect(entries.map((entry) => entry.kind)).toEqual(['intent', 'result']);
+    expect(entries[1].digest).toBe(entries[0].digest);
+  });
+
+  it('a refused premerge post journals no premerge result', async () => {
+    const { result, world } = await run({}, { postStatusOutcome: { outcome: 'refused' } });
+    expect(result).toEqual({ outcome: 'refused', reason: 'forge-refused' });
+    expect(world.calls.enqueueMergeEntry).toBe(0);
+    expect(premergeKinds(world)).toEqual(['intent']);
+  });
+
+  it('an ambiguous premerge post journals no premerge result and is forge-unavailable', async () => {
+    const { result, world } = await run({}, { postStatusOutcome: { outcome: 'ambiguous' } });
+    expect(result).toEqual({ outcome: 'unknown', reason: 'forge-unavailable' });
+    expect(world.calls.enqueueMergeEntry).toBe(0);
+    expect(premergeKinds(world)).toEqual(['intent']);
+  });
+
+  it('a premerge result that cannot be journalled stops the landing as journal-unreadable and the next run posts again and lands', async () => {
+    const world = makeWorld();
+    const append = world.landing.append.bind(world.landing);
+    let failing = true;
+    world.landing.append = async (entry) => {
+      if (failing && entry.kind === 'result' && entry.key.includes('/premerge@')) {
+        failing = false;
+        return { outcome: 'refused', reason: 'invalid-entry' };
+      }
+      return append(entry);
+    };
+    let openPullRequests: { number: number; headSha: string }[] = [];
+    (world.deps.forge as { findOpenPullRequestsByHead: unknown }).findOpenPullRequestsByHead = async () => ({ outcome: 'read', pullRequests: openPullRequests });
+    const first = await new LandChainUseCase(world.deps).execute({ ...BASE_COMMAND });
+    expect(first).toEqual({ outcome: 'unknown', reason: 'journal-unreadable' });
+    expect(world.calls.enqueueMergeEntry).toBe(0);
+    expect(world.landing.marks.get(MARK_ID)).toBeUndefined();
+    openPullRequests = [{ number: 77, headSha: TIP }];
+    const second = await new LandChainUseCase(world.deps).execute({ ...BASE_COMMAND });
+    expect(second).toMatchObject({ outcome: 'landed' });
+    expect(world.calls.performMergeForgeAction).toBe(2);
+    expect(world.calls.enqueueMergeEntry).toBe(1);
+  });
+
+  it('a journalled premerge result with another digest is intent-digest-mismatch and nothing is posted', async () => {
+    const world = makeWorld();
+    const entry = { key: PREMERGE_KEY, recordedAtIso: NOW, deadlineIso: FUTURE };
+    world.landing.journal.set(PREMERGE_KEY, [
+      {
+        ...entry,
+        kind: 'intent',
+        entryId: '0AAAAAAAAAAAAAAAAAAAAAAAA',
+        digest: digest(canonicalLandChainPayload({ chainName: CHAIN, headSha: TIP, dryRun: false, step: 'premerge' })),
+      },
+      { ...entry, kind: 'result', entryId: '0BBBBBBBBBBBBBBBBBBBBBBBB', digest: 'other' },
+    ]);
+    const result = await new LandChainUseCase(world.deps).execute({ ...BASE_COMMAND });
+    expect(result).toEqual({ outcome: 'refused', reason: 'intent-digest-mismatch' });
+    expect(world.calls.performMergeForgeAction).toBe(0);
+    expect(world.calls.enqueueMergeEntry).toBe(0);
+  });
+
+  it('an unreadable journal at the premerge result check is journal-unreadable and nothing is posted', async () => {
+    const world = makeWorld();
+    const listByKey = world.landing.listByKey.bind(world.landing);
+    let premergeLists = 0;
+    world.landing.listByKey = async (key) => {
+      if (key.includes('/premerge@')) {
+        premergeLists += 1;
+        if (premergeLists === 2) {
+          return { outcome: 'unreadable' };
+        }
+      }
+      return listByKey(key);
+    };
+    const result = await new LandChainUseCase(world.deps).execute({ ...BASE_COMMAND });
+    expect(result).toEqual({ outcome: 'unknown', reason: 'journal-unreadable' });
+    expect(world.calls.performMergeForgeAction).toBe(0);
+    expect(world.calls.enqueueMergeEntry).toBe(0);
+  });
+
   it('a clean landing journals the intent, opens, marks, and enqueues', async () => {
     const { result, world } = await run();
     expect(result).toMatchObject({ outcome: 'landed', pullRequestNumber: 77, headSha: TIP });
@@ -1672,7 +1784,7 @@ describe('LandChainUseCase apply', () => {
     const append = world.landing.append.bind(world.landing);
     let dying = true;
     world.landing.append = async (entry) => {
-      if (entry.kind === 'result' && dying) {
+      if (entry.kind === 'result' && entry.key === LAND_KEY && dying) {
         dying = false;
         throw new Error('process died after the queue accepted the entry');
       }

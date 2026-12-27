@@ -824,6 +824,59 @@ describe('WB3a-3-2 required regression: record after a domain close', () => {
   });
 });
 
+describe('owner item texts carrying a direction mark', () => {
+  const MARKED = {
+    subject: 'which\u200e door?',
+    finding: 'two\u200f doors',
+    options: ['free\u061cze', 'roll'],
+    recommendation: 'free\ufeffze',
+  };
+  const SHOWN = { subject: 'which door?', finding: 'two doors', options: ['freeze', 'roll'], recommendation: 'freeze' };
+
+  /** A repository holding a decision item whose texts carry marks, saved past the write refusal. */
+  async function markedRepo(): Promise<OwnerItemRepositoryAdapter> {
+    const opened = OwnerItem.open(
+      { ...DECISION_BODY, itemId: 'oi-marked', createdBy: 'orch-example-1' },
+      NOW_ISO,
+    );
+    if (!opened.success) {
+      throw new Error('fixture open failed');
+    }
+    const repo = new OwnerItemRepositoryAdapter();
+    await repo.save({ ...opened.value.toRecord(), ...MARKED }, 0);
+    return repo;
+  }
+
+  it('answers exists, shown without marks, when the body of a stored marked decision is recorded again', async () => {
+    const repo = await markedRepo();
+    const uc = new RecordOwnerItemUseCase({ itemRepo: repo, clock: clock(), ids: ids() });
+
+    const result = await uc.recordOwnerItem({ ...DECISION_BODY, subject: MARKED.subject }, 'orch-example-1');
+
+    expect(result).toMatchObject({ outcome: 'exists', item: { itemId: 'oi-marked', ...SHOWN }, revision: 1 });
+    expect((await repo.get('oi-marked'))?.item).toMatchObject(MARKED);
+  });
+
+  it('refuses a new item carrying a mark and saves nothing', async () => {
+    const repo = new OwnerItemRepositoryAdapter();
+    const uc = new RecordOwnerItemUseCase({ itemRepo: repo, clock: clock(), ids: ids() });
+
+    const result = await uc.recordOwnerItem({ ...DECISION_BODY, subject: MARKED.subject }, 'orch-example-1');
+
+    expect(result).toMatchObject({ outcome: 'refused', code: 'invalid' });
+    expect(await repo.list()).toEqual([]);
+  });
+
+  it('lists every text field without marks and leaves the stored texts', async () => {
+    const repo = await markedRepo();
+
+    const result = await new ListOwnerItemsUseCase({ itemRepo: repo }).listOwnerItems();
+
+    expect(result).toMatchObject({ outcome: 'listed', items: [{ item: SHOWN }] });
+    expect((await repo.get('oi-marked'))?.item).toMatchObject(MARKED);
+  });
+});
+
 describe('ListOwnerItemsUseCase leftSinceIso', () => {
   const SINCE = '2026-10-13T10:00:00.000Z';
   const OLD = '2026-09-01T10:00:00.000Z';

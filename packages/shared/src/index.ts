@@ -116,6 +116,13 @@ export type {
   Validated,
 } from './codec.js';
 
+export { decodeJsonDocument, DEFAULT_MAX_JSON_BYTES } from './decoded-json-read.js';
+export type {
+  DecodedJsonResult,
+  DecodedJsonRefusalReason,
+  DecodeJsonDocumentOptions,
+} from './decoded-json-read.js';
+
 export { repositoryKey, sameRepository } from './repository-alias.js';
 
 export {

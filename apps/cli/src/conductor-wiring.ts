@@ -41,6 +41,7 @@ import {
   PreflightRunnerPairsUseCase,
   RunnerPreflightAdapter,
   isPlatformRepository,
+  isSeatInactive,
   RUN_JOURNAL_LOCK_WAIT_MS,
   type LaneRunRepositoryAdapter,
   type KillallHaltMarkerPort,
@@ -53,12 +54,14 @@ import {
   proxyCreditTransport,
   readInvariantCredit,
   creditFloorUnusableCount,
+  createWaitingStartOpenPrCheck,
 } from '@fleet/work-execution';
 
 import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from '@fleet/evidence-and-acceptance';
 
 import { baseBranchCiQuestion } from './base-branch-ci.js';
 import { createDryRunFakes } from './conductor-dry-run.js';
+import { createWaitingStartStep } from './conductor-waiting-starts.js';
 import { isSafeCreditProxyUrl } from './credit-proxy.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-outcomes.js';
 import { types } from 'node:util';
@@ -123,6 +126,8 @@ async function resolveCreditFloorItems(runtime: FleetCliRuntime): Promise<void> 
  * (H9a2). Only hosts carrying the lane-runner role with a runner block are
  * offered; `maxLanes` defaults to 1 inside the use case when absent. A v1 or
  * absent installation yields `undefined` and keeps the legacy request path.
+ * An agy host that names a `worktreeHost` takes its worktree root and review
+ * route from that host; everything else is its own.
  */
 export function laneRunnerCandidateHosts(
   installation?: FleetInstallation,
@@ -134,12 +139,15 @@ export function laneRunnerCandidateHosts(
   for (const name of Object.keys(installation.hosts)) {
     const host = installation.hosts[name];
     if (!host.roles?.includes('lane-runner') || host.runner === undefined) continue;
+    const worktreeHostName = host.runner.kind === 'agy' ? host.runner.worktreeHost : undefined;
+    const home = worktreeHostName === undefined ? host : installation.hosts[worktreeHostName];
+    if (home?.runner === undefined) continue;
     // KF-14b: a remote review route needs `runner.authFile` over ssh (a
     // deliberate rule of `AttemptReviewLocator.routeFor`); an ssh host
     // without one is marked so the start refuses it before any run.
     const transport = host.transport === 'ssh' ? 'ssh' : 'local';
-    const authFile = host.runner.authFile?.trim() ?? '';
-    const reviewRoute = transport === 'ssh' && authFile === '' ? 'no-auth-file' : 'available';
+    const authFile = home.runner.authFile?.trim() ?? '';
+    const reviewRoute = home.transport === 'ssh' && authFile === '' ? 'no-auth-file' : 'available';
     candidates.push({
       name,
       kind: host.runner.kind,
@@ -150,7 +158,7 @@ export function laneRunnerCandidateHosts(
           : null,
       port: typeof host.runner.port === 'number' ? host.runner.port : null,
       maxLanes: host.runner.maxLanes,
-      worktreeRoot: host.worktreeRoot,
+      worktreeRoot: home.worktreeRoot,
       reviewRoute,
       // AB-TP3B: rank and availability pass through only when present, so an
       // unranked installation keeps the exact candidate shape it had before.
@@ -164,6 +172,19 @@ export function laneRunnerCandidateHosts(
     });
   }
   return candidates;
+}
+
+/**
+ * Whether an implementer or fix chain holds a turned-on step for a seat that runs on the agy lane host. An
+ * installation that declares no chain for either role says nothing, so it answers true.
+ */
+export function agyLaneSeatActive(installation: FleetInstallation | undefined, nowIso: string): boolean {
+  const steps = [...(installation?.chains?.implementer ?? []), ...(installation?.chains?.fix ?? [])];
+  if (steps.length === 0) return true;
+  return steps.some((step) => {
+    const seat = installation?.seats?.find((candidate) => candidate.id === step.seatId);
+    return seat?.tool === 'agy' && !isSeatInactive(step, nowIso) && !isSeatInactive(seat, nowIso);
+  });
 }
 
 /**
@@ -259,6 +280,8 @@ function buildConductorDriver(parts: {
   readonly orphanReservationsDeadlineMs?: number;
   /** HLD1b3: the held work-order release run on each non-halted pass; absent in the dry-run driver, which releases nothing. */
   readonly releaseHeldWorkOrders?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['releaseHeldWorkOrders'];
+  /** The waiting start step run on each completed pass; absent in the dry-run driver. */
+  readonly startWaitingUnits?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['startWaitingUnits'];
   /** C2: the approved work-order expiry run on each non-halted pass; absent in the dry-run driver. */
   readonly expireApprovedWorkOrders?: ConstructorParameters<typeof RunConductorPassUseCase>[0]['expireApprovedWorkOrders'];
   /** C4: the per-(host, runner) preflight run at the start of each non-halted pass; absent in the dry-run driver. */
@@ -289,6 +312,7 @@ function buildConductorDriver(parts: {
       ? {}
       : { orphanReservationsDeadlineMs: parts.orphanReservationsDeadlineMs }),
     ...(parts.releaseHeldWorkOrders === undefined ? {} : { releaseHeldWorkOrders: parts.releaseHeldWorkOrders }),
+    ...(parts.startWaitingUnits === undefined ? {} : { startWaitingUnits: parts.startWaitingUnits }),
     ...(parts.expireApprovedWorkOrders === undefined ? {} : { expireApprovedWorkOrders: parts.expireApprovedWorkOrders }),
     ...(parts.preflightRunnerPairs === undefined ? {} : { preflightRunnerPairs: parts.preflightRunnerPairs }),
     ...(parts.creditFloor === undefined ? {} : { creditFloor: parts.creditFloor }),
@@ -492,6 +516,7 @@ export function buildLiveConductorDriver(
     preflight: new RunnerPreflightAdapter({
       hosts: () => candidateHosts ?? [],
       endpointUp: tunnelUp,
+      agySeatActive: () => agyLaneSeatActive(runtime.installation, new Date().toISOString()),
       executionJournal: execution.executionJournal,
       executorForHost: (hostName) => {
         const resolved = execution.executorForHostName(hostName);
@@ -552,6 +577,7 @@ export function buildLiveConductorDriver(
     dispatchAttempt: execution.dispatchAttempt,
     cancelPreparedAttempt,
     worktreeRecovery: instrumentPort(execution.workspace, passRecorder, { '*': 'remote-probe' }),
+    savedEdits: instrumentPort(execution.savedEdits, passRecorder, { '*': 'remote-probe' }),
     // GD1: the same workspace port reads a fix attempt's worktree clean state.
     worktreeInspect: instrumentPort(execution.workspace, passRecorder, { '*': 'remote-probe' }),
     installationSchemaVersion: runtime.installation?.schemaVersion,
@@ -665,6 +691,23 @@ export function buildLiveConductorDriver(
     recordHeldRelease: createHeldReleaseRecorder(execution.executionJournal),
   });
   const creditFloor = buildCreditFloorOption();
+  // The waiting start step, built once per driver. It starts nothing (`enabled: false`); record cleanup still runs.
+  const startWaitingUnits =
+    options.stateDir === undefined || options.stateDir.trim().length === 0
+      ? undefined
+      : createWaitingStartStep({
+          stateDir: options.stateDir,
+          enabled: false,
+          maxPerPass: 3,
+          runs: conductor.laneRunRepository,
+          start,
+          workOrders: execution.workOrderRepository,
+          openPrOverlap: createWaitingStartOpenPrCheck(execution.forgeRead),
+          runPolicyRevision: 'policy:conductor@' + conductorRevision(policy),
+          isProxy: types.isProxy,
+          recordAttentionItem: (body, actor) => conductor.recordAttentionItem(body, actor),
+          attentionProjectId,
+        });
   return {
     ...buildConductorDriver({
       driverLease: conductor.driverLease,
@@ -695,6 +738,7 @@ export function buildLiveConductorDriver(
       orphanReservations: conductor.reapOrphanReservations,
       // HLD1b3: held work orders whose blocker has ended are released once per pass.
       releaseHeldWorkOrders: (nowIso) => heldRelease.releaseHeldWorkOrders(nowIso),
+      ...(startWaitingUnits === undefined ? {} : { startWaitingUnits }),
       // C4: the per-pair preflight runs once at the start of each non-halted pass.
       // Once per pass, before the preflight: a role with no active seat raises its one attention item.
       preflightRunnerPairs: async (nowIso) => {
@@ -832,7 +876,7 @@ export function buildDryRunConductorDriver(
     forgeRepository: fakes.forgeRepository,
     parkNotice: fakes.parkNotice,
     autoMergeEnabled: true,
-    // Dry-run exercises the full merging -> merged path on the fake driver:
+    // The fakes' pre-merge scenario decides whether a dry run waits or merges:
     premergeMode: 'auto-attest',
     // GD2: a real (disposable) archive so the dry run reads failed gate tails.
     evidenceArchive: new EvidenceArchiveAdapter(),

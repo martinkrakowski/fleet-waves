@@ -1,4 +1,4 @@
-// Setup-mode proxy (onboarding settings UI plan, U3, second part): six fixed
+// Setup-mode proxy (onboarding settings UI plan, U3, second part): seven fixed
 // operations forwarded over a local Unix socket with the bearer token added
 // server-side. Bodies are bounded bytes forwarded and read without parsing;
 // no path passthrough, no redirect, no credential in any answer.
@@ -13,7 +13,7 @@ export const MAX_SETUP_PROXY_REQUEST_BYTES = 256 * 1024;
 /** A non-streamed answer and a doctor stream may not exceed 1 MiB. */
 export const MAX_SETUP_PROXY_RESPONSE_BYTES = 1024 * 1024;
 
-/** The socket timeout for the five non-streamed operations. */
+/** The socket timeout for the six non-streamed operations. */
 export const SETUP_PROXY_TIMEOUT_MS = 15_000;
 
 /** The socket timeout for the streamed doctor operation. */
@@ -25,7 +25,8 @@ export type SetupOperationName =
   | "recommend"
   | "validate"
   | "write"
-  | "doctor";
+  | "doctor"
+  | "draft";
 
 export type SetupOperation = {
   readonly method: "GET" | "POST";
@@ -34,7 +35,7 @@ export type SetupOperation = {
   readonly stream: boolean;
 };
 
-/** The only six paths the web server may ever forward, each entry frozen too. */
+/** The only seven paths the web server may ever forward, each entry frozen too. */
 const SETUP_OPERATION_ENTRIES: Record<SetupOperationName, SetupOperation> = {
   state: { method: "GET", path: "/setup/state", timeoutMs: SETUP_PROXY_TIMEOUT_MS, stream: false },
   detect: { method: "POST", path: "/setup/detect", timeoutMs: SETUP_PROXY_TIMEOUT_MS, stream: false },
@@ -57,6 +58,7 @@ const SETUP_OPERATION_ENTRIES: Record<SetupOperationName, SetupOperation> = {
     timeoutMs: SETUP_DOCTOR_TIMEOUT_MS,
     stream: true,
   },
+  draft: { method: "GET", path: "/setup/draft", timeoutMs: SETUP_PROXY_TIMEOUT_MS, stream: false },
 };
 for (const operation of Object.values(SETUP_OPERATION_ENTRIES)) {
   Object.freeze(operation);
@@ -306,7 +308,7 @@ function callSetupApi(
   });
 }
 
-/** Forward one of the six fixed operations to the setup API on its socket. */
+/** Forward one of the seven fixed operations to the setup API on its socket. */
 export async function proxySetupRequest(options: ProxySetupOptions): Promise<Response> {
   const operation = lookupSetupOperation(options.operation);
   if (operation === null) {

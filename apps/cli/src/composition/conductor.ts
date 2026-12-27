@@ -3,7 +3,7 @@
  * root inputs; called by the CLI composition root.
  */
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { types } from 'node:util';
 import { newUlid } from '../ulid.js';
@@ -33,6 +33,7 @@ import {
   ListConductorPassesUseCase,
   LocalExecutor,
   LabelLaneRunParkUseCase,
+  LaneStreamTailAdapter,
   ListLaneRunsUseCase,
   ListStalledRunsUseCase,
   StallAttentionAdapter,
@@ -56,6 +57,9 @@ import {
   ReviewRequestAdapter,
   WorkspaceAdapter,
   WorkOrderRepositoryAdapter,
+  WatchLaneRunUseCase,
+  parseWatchLaneRunRequest,
+  type WatchLaneRunPort,
   sha256HexDigest,
   isCalendarDateTime,
   snapshotPlainDataRecord,
@@ -75,8 +79,10 @@ import {
   type RunnerForAttemptPort,
   withStopAuthorityEvents,
   parkCausesOf,
+  worktreeHostNameOf,
 } from '@fleet/work-execution';
 import type { CoordinationRequestRepositoryAdapter } from '@fleet/operator-coordination';
+import { snapshotPlainData, type PlainDataRefusalReason } from '@fleet/shared';
 
 import {
   DEFAULT_MERGE_DAEMON_POLICY,
@@ -255,6 +261,27 @@ export function resolveGraceReapConfig(
     ...(rawDir !== undefined ? { bundleDir: rawDir } : {}),
     ...(protectedRoots.length > 0 ? { protectedRoots } : {}),
   };
+}
+
+/**
+ * The read-only lane stream view over `<stateDir>/watch-logs`. Without a state directory there is no stream
+ * to read, so a valid request is `unavailable`, never an empty `ok`.
+ */
+function composeWatchLaneRun(stateDir: string | undefined): WatchLaneRunPort {
+  if (stateDir === undefined || stateDir.trim() === '') {
+    return {
+      watchLaneRun: async (request) => {
+        const parsed = parseWatchLaneRunRequest(request, types.isProxy);
+        return parsed.ok
+          ? { outcome: 'unavailable', exitCode: 1, reason: 'unreadable' }
+          : { outcome: 'refused', exitCode: 1, reasonCode: parsed.reason };
+      },
+    };
+  }
+  return new WatchLaneRunUseCase({
+    streamTail: new LaneStreamTailAdapter({ rootDir: resolve(stateDir, 'watch-logs') }),
+    isProxy: types.isProxy,
+  });
 }
 
 export function composeConductor(input: ComposeConductorInput) {
@@ -567,25 +594,31 @@ export function composeConductor(input: ComposeConductorInput) {
       executionJournal,
       workOrderRepo: workOrderRepository,
     }),
+    watchLaneRun: composeWatchLaneRun(stateDir),
     // PT1a (SN3): `conductor status --stalled`, over the same stores and threshold as the pass.
     listStalledRuns: new ListStalledRunsUseCase({
       runRepo: laneRunRepository,
       runJournal: laneRunJournal,
       stallAfterMinutes,
+      executionJournal,
+      isProxy: types.isProxy,
     }),
     // C2: the approved work-order expiry raises its keyed attention item through the same store.
     recordAttentionItem: (body: unknown, actor: string) => coordination.recordAttentionItem.recordAttentionItem(body, actor),
     // PT1a (SN2): the pass raises, refreshes and clears one `stall:<runId>` item per stalled run.
-    stallAttention: new StallAttentionAdapter({
-      recordAttentionItem: (body, actor) => coordination.recordAttentionItem.recordAttentionItem(body, actor),
-      clearAttentionItem: (request, via, actor) =>
-        coordination.clearAttentionItem.clearAttentionItem(
-          request as Parameters<typeof coordination.clearAttentionItem.clearAttentionItem>[0],
-          via as 'cli' | 'web' | 'machine',
-          actor,
-        ),
-      listAttentionItems: (request) => coordination.listAttentionItems.listAttentionItems(request),
-    }),
+    stallAttention: new StallAttentionAdapter(
+      {
+        recordAttentionItem: (body, actor) => coordination.recordAttentionItem.recordAttentionItem(body, actor),
+        clearAttentionItem: (request, via, actor) =>
+          coordination.clearAttentionItem.clearAttentionItem(
+            request as Parameters<typeof coordination.clearAttentionItem.clearAttentionItem>[0],
+            via as 'cli' | 'web' | 'machine',
+            actor,
+          ),
+        listAttentionItems: (request) => coordination.listAttentionItems.listAttentionItems(request),
+      },
+      executionJournal,
+    ),
     // PT1a: the failing gate file a verification receipt recorded, read to class a gate park.
     gateFailingFile: new GateFailingFileAdapter({
       inspector: {
@@ -689,6 +722,8 @@ export function composeConductor(input: ComposeConductorInput) {
       workspace,
       // The recorded-host resolver confirms the alias and runner port against the installation.
       recordedHostFor: (hostName) => recordedHostRecord(installation, hostName),
+      worktreeHostOf: (hostName) =>
+        worktreeHostNameOf(installation?.schemaVersion === 2 ? installation.hosts : undefined, hostName),
     }),
     // EX-4: the operator-opt-in orphan-session reap, built beside the worktree
     // reap from the execution stores it scans and the per-host runner resolver.
@@ -718,6 +753,8 @@ export function composeConductor(input: ComposeConductorInput) {
     // KW4b': the zombie reaper pass. The merged-worktree removal is opt-in
     // behind `policy.conductor.reaper.repairs['merged-worktree']` (D-R6).
     reapZombies: new ReapZombiesUseCase({
+      worktreeHostOf: (hostName) =>
+        worktreeHostNameOf(installation?.schemaVersion === 2 ? installation.hosts : undefined, hostName),
       attemptRepo: attemptRepository,
       executionJournal,
       runJournal: laneRunJournal,
@@ -905,15 +942,22 @@ function readUnsealedRemovalScope(
 
 /**
  * The owner-approval scan for one removal request: sync the one-way owner
- * questions, select the candidates bound to this exact scope, and authorize
- * the first candidate that yields a verified approval.
+ * questions, narrow the candidates to the coordination requests bound to this
+ * exact scope, and authorize the first candidate that yields a verified
+ * approval.
  */
 async function authorizeUnsealedRemovalWithScope(
   coordination: UnsealedRemovalAuthorizerDeps['coordination'],
   scope: UnsealedRemovalScope,
   coordinationRequestRepository: CoordinationRequestRepositoryAdapter,
 ): Promise<AuthorizeUnsealedWorktreeRemovalResult> {
-  const synced = await syncOwnerQuestions(coordination);
+  await coordination.syncOneWayOwnerQuestions.syncOneWayOwnerQuestions();
+  const scoped = await loadScopedRequestIds(coordinationRequestRepository, scope);
+  if (scoped.kind === 'failed') {
+    return { outcome: 'unknown', reason: scoped.reason };
+  }
+  const matchingRequestIds = scoped.kind === 'matched' ? scoped.ids : null;
+  const synced = await syncOwnerQuestions(coordination, matchingRequestIds);
   if (!synced.ok) {
     return { outcome: 'unknown', reason: synced.reason };
   }
@@ -926,6 +970,138 @@ async function authorizeUnsealedRemovalWithScope(
     return { outcome: 'blocked', reason: 'no-scoped-owner-approval' };
   }
   return result;
+}
+
+/**
+ * The coordination request ids bound to one removal scope: the ids of the
+ * requests that name this exact project, action scope and head and carry no
+ * policy grant. A repository without `listRequests` (an older stub) leaves
+ * the scan unfiltered; a refused, oversized or malformed listing is a typed
+ * failure, never a throw.
+ */
+type ScopedRequestIds =
+  | { readonly kind: 'matched'; readonly ids: ReadonlySet<string> }
+  | { readonly kind: 'unfiltered' }
+  | {
+      readonly kind: 'failed';
+      readonly reason: 'owner-question-sync-failed' | 'owner-question-list-too-large';
+    };
+
+/** The scoped fields one coordination request record is matched by. */
+interface ScopedRequestRecord {
+  readonly id: string;
+  readonly projectId: string;
+  readonly actionScope: string;
+  readonly expectedHeadSha: string | null;
+  /** The record carries its own `policyGrant` key, so it is not an owner grant. */
+  readonly hasPolicyGrant: boolean;
+}
+
+/**
+ * The coordination request ids bound to this exact removal scope, read once
+ * through the plain-data snapshot. The listing is bounded by
+ * `MAX_OWNER_QUESTIONS_LIST` items and `MAX_SCOPED_REQUEST_SNAPSHOT_NODES`
+ * nodes; an over-large listing is `owner-question-list-too-large` and every
+ * other refusal is `owner-question-sync-failed`.
+ */
+async function loadScopedRequestIds(
+  coordinationRequestRepository: CoordinationRequestRepositoryAdapter,
+  scope: UnsealedRemovalScope,
+): Promise<ScopedRequestIds> {
+  const listRequests: unknown = coordinationRequestRepository.listRequests;
+  if (typeof listRequests !== 'function') {
+    return { kind: 'unfiltered' };
+  }
+  const raw = await (
+    listRequests as (projectId: string) => Promise<unknown>
+  ).call(coordinationRequestRepository, scope.projectId);
+  const snapped = snapshotPlainData(raw, types.isProxy, {
+    maxArrayLength: MAX_OWNER_QUESTIONS_LIST,
+    maxNodes: MAX_SCOPED_REQUEST_SNAPSHOT_NODES,
+  });
+  if (!snapped.ok) {
+    return { kind: 'failed', reason: scopedSnapshotFailure(snapped.reason) };
+  }
+  if (!Array.isArray(snapped.value)) {
+    return { kind: 'failed', reason: 'owner-question-sync-failed' };
+  }
+  const listed: readonly unknown[] = snapped.value;
+  const ids = new Set<string>();
+  for (const element of listed) {
+    const record = readScopedRequestRecord(element);
+    if (record === null) {
+      return { kind: 'failed', reason: 'owner-question-sync-failed' };
+    }
+    if (isScopedRequestFor(record, scope)) {
+      ids.add(record.id);
+    }
+  }
+  return { kind: 'matched', ids };
+}
+
+/** The typed failure a refused request listing maps to. */
+function scopedSnapshotFailure(
+  reason: PlainDataRefusalReason,
+): 'owner-question-sync-failed' | 'owner-question-list-too-large' {
+  if (reason === 'too-many-items' || reason === 'too-many-nodes') {
+    return 'owner-question-list-too-large';
+  }
+  return 'owner-question-sync-failed';
+}
+
+/**
+ * One coordination request record's scoped fields; null for a record that is
+ * not a plain object, carries a prototype-polluting own key or has a wrong
+ * primitive type on a scoped field.
+ */
+function readScopedRequestRecord(value: unknown): ScopedRequestRecord | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  if (hasReservedOwnKey(record)) {
+    return null;
+  }
+  const { id, projectId, actionScope, expectedHeadSha } = record;
+  if (
+    typeof id !== 'string' ||
+    typeof projectId !== 'string' ||
+    typeof actionScope !== 'string' ||
+    !(typeof expectedHeadSha === 'string' || expectedHeadSha === null)
+  ) {
+    return null;
+  }
+  return {
+    id,
+    projectId,
+    actionScope,
+    expectedHeadSha,
+    hasPolicyGrant: Object.hasOwn(record, 'policyGrant'),
+  };
+}
+
+/**
+ * True when the record is bound to this exact removal scope and is not a
+ * policy grant: the same scope equality the candidate lookup verifies.
+ */
+function isScopedRequestFor(
+  record: ScopedRequestRecord,
+  scope: UnsealedRemovalScope,
+): boolean {
+  return (
+    record.projectId === scope.projectId &&
+    record.actionScope === scope.actionScope &&
+    record.expectedHeadSha === scope.expectedHeadSha &&
+    record.hasPolicyGrant === false
+  );
+}
+
+/** The own keys that would pollute a prototype; a record carrying one is refused. */
+const RESERVED_OWN_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
+
+/** True when the record owns a prototype-polluting key. */
+function hasReservedOwnKey(record: Record<string, unknown>): boolean {
+  return RESERVED_OWN_KEYS.some((key) => Object.hasOwn(record, key));
 }
 
 /** The ids one approval candidate is looked up and authorized by. */
@@ -943,20 +1119,23 @@ type SyncedOwnerQuestions =
     };
 
 /**
- * Sync the one-way owner questions and return the approval candidates among
- * the answered ones; `ok: false` when the listing is not an array or either
- * bound is passed (the caller answers `unknown` with the same reason).
+ * The approval candidates among the answered one-way owner questions; `ok:
+ * false` when the listing is not an array or either bound is passed (the
+ * caller answers `unknown` with the same reason). `matchingRequestIds` is
+ * null when the scan is unfiltered; otherwise only the questions linked to a
+ * matching coordination request are candidates, so the scan bound counts the
+ * candidates of this scope alone.
  */
 async function syncOwnerQuestions(
   coordination: UnsealedRemovalAuthorizerDeps['coordination'],
+  matchingRequestIds: ReadonlySet<string> | null,
 ): Promise<SyncedOwnerQuestions> {
-  await coordination.syncOneWayOwnerQuestions.syncOneWayOwnerQuestions();
   const listed = await coordination.listOwnerQuestions.listOwnerQuestions({ state: 'answered' });
   const questions: unknown = isRecordObject(listed) ? listed['questions'] : undefined;
   if (!Array.isArray(questions)) {
     return { ok: false, reason: 'owner-question-sync-failed' };
   }
-  const approved = readApprovedQuestions(questions);
+  const approved = readApprovedQuestions(questions, matchingRequestIds);
   if (approved === null) {
     return { ok: false, reason: 'owner-question-list-too-large' };
   }
@@ -967,9 +1146,14 @@ async function syncOwnerQuestions(
  * The approval candidates in list order, each record read once; null when the
  * list or the candidates pass their bound. The list length is checked before
  * any element is read. A hole or a malformed record is skipped; a throwing
- * element accessor throws, so the whole scan is unknown.
+ * element accessor throws, so the whole scan is unknown. A question linked to
+ * a request outside the scope is skipped before the candidate bound is
+ * counted, so the bound covers this scope's candidates alone.
  */
-function readApprovedQuestions(listed: readonly unknown[]): readonly ApprovedQuestion[] | null {
+function readApprovedQuestions(
+  listed: readonly unknown[],
+  matchingRequestIds: ReadonlySet<string> | null,
+): readonly ApprovedQuestion[] | null {
   const total = listed.length;
   if (total > MAX_OWNER_QUESTIONS_LIST) {
     return null;
@@ -981,6 +1165,9 @@ function readApprovedQuestions(listed: readonly unknown[]): readonly ApprovedQue
     }
     const question = readApprovedOneWayQuestion(listed[index]);
     if (question === null) {
+      continue;
+    }
+    if (matchingRequestIds !== null && !matchingRequestIds.has(question.linkedRequestId)) {
       continue;
     }
     if (approved.length === MAX_OWNER_QUESTIONS_SCAN) {
@@ -1145,6 +1332,9 @@ const MAX_OWNER_QUESTIONS_SCAN = 4_096;
 /** The longest answered-question list one scan reads; more is unknown. */
 const MAX_OWNER_QUESTIONS_LIST = 100_000;
 
+/** The most nodes one coordination-request listing snapshot walks; more is unknown. */
+const MAX_SCOPED_REQUEST_SNAPSHOT_NODES = 1_000_000;
+
 function isRecordObject(value: unknown): value is Record<string, unknown> {
   return snapshotPlainDataRecordOrNull(value) !== null;
 }
@@ -1161,15 +1351,26 @@ function snapshotPlainDataRecordOrNull(value: unknown): Record<string, unknown> 
 /**
  * The validated approval request: every field present, of the right type and
  * within bounds, or null (the caller answers `blocked` without any store call).
+ * The request is read once through the plain-data snapshot, so a Proxy, an
+ * accessor and a prototype-polluting own key are refused without running a
+ * trap or a getter.
  */
 function readAuthorizerRequest(
   request: unknown,
 ): AuthorizeUnsealedWorktreeRemovalRequest | null {
-  const snap = snapshotPlainDataRecordOrNull(request);
-  if (snap === null) {
+  const snap = snapshotPlainData(request, types.isProxy);
+  if (!snap.ok) {
     return null;
   }
-  const { projectId, runId, attemptId, worktreePath, expectedHeadSha, nowIso } = snap;
+  const snapshot = snap.value;
+  if (typeof snapshot !== 'object' || snapshot === null || Array.isArray(snapshot)) {
+    return null;
+  }
+  const fields = snapshot as Record<string, unknown>;
+  if (hasReservedOwnKey(fields)) {
+    return null;
+  }
+  const { projectId, runId, attemptId, worktreePath, expectedHeadSha, nowIso } = fields;
   if (
     typeof projectId !== 'string' ||
     typeof runId !== 'string' ||

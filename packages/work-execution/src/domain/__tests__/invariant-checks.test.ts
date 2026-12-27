@@ -1690,13 +1690,24 @@ describe("INV15 premerge-pending stall and INV16 parked-runs threshold", () => {
     expect(Object.prototype).not.toHaveProperty("parkedSinceIso");
   });
 
-  it("is unknown with refusal:future-run-timestamp when sinceIso or parkedSinceIso is after now", () => {
-    const after = new Date(NOW_MS + 1).toISOString();
-    expect(inv15([{ sinceIso: after }])).toMatchObject({
+  it("is unknown with refusal:future-run-timestamp when sinceIso or parkedSinceIso exceeds clock slack", () => {
+    for (const offset of [1, 60_000]) {
+      const withinSlack = new Date(NOW_MS + offset).toISOString();
+      expect(inv15([{ sinceIso: withinSlack }])).toMatchObject({
+        verdict: "ok",
+        evidence: ["premergePending=1", "thresholdMin=30"],
+      });
+      expect(inv16([{ parkedSinceIso: withinSlack }])).toMatchObject({
+        verdict: "ok",
+        evidence: ["parked=0", "maxCount=3", "thresholdMin=30"],
+      });
+    }
+    const beyond = new Date(NOW_MS + 60_001).toISOString();
+    expect(inv15([{ sinceIso: beyond }])).toMatchObject({
       verdict: "unknown",
       evidence: ["refusal:future-run-timestamp"],
     });
-    expect(inv16([{ parkedSinceIso: after }])).toMatchObject({
+    expect(inv16([{ parkedSinceIso: beyond }])).toMatchObject({
       verdict: "unknown",
       evidence: ["refusal:future-run-timestamp"],
     });

@@ -96,6 +96,14 @@ export type ObjectSchema = {
   readonly fields: CodecFields;
 };
 
+/** An object whose unknown keys are left out of the value instead of refused. */
+export type OpenObjectSchema = {
+  readonly kind: 'open-object';
+  readonly fields: CodecFields;
+};
+/** `null`, or a value of the inner schema. */
+export type NullableSchema = { readonly kind: 'nullable'; readonly of: CodecSchema };
+
 export type CodecSchema =
   | StringSchema
   | NumberSchema
@@ -103,9 +111,11 @@ export type CodecSchema =
   | LiteralSchema
   | EnumSchema
   | ArraySchema
-  | ObjectSchema;
+  | ObjectSchema
+  | OpenObjectSchema
+  | NullableSchema;
 
-export type RootCodecSchema = ObjectSchema | ArraySchema;
+export type RootCodecSchema = ObjectSchema | OpenObjectSchema | ArraySchema;
 
 type Simplify<T> = { [K in keyof T]: T[K] } & {};
 
@@ -137,9 +147,11 @@ type InferNode<S> = S extends { readonly kind: 'string' }
           ? V
           : S extends { readonly kind: 'array'; readonly items: infer I }
             ? InferSchema<I>[]
-            : S extends { readonly kind: 'object'; readonly fields: infer F }
+            : S extends { readonly kind: 'object' | 'open-object'; readonly fields: infer F }
               ? InferFields<F>
-              : never;
+              : S extends { readonly kind: 'nullable'; readonly of: infer O }
+                ? InferSchema<O> | null
+                : never;
 
 /** The decoded type of a schema; a schema typed only as `CodecSchema` is `unknown`. */
 export type InferSchema<S> = CodecSchema extends S ? unknown : InferNode<S>;
@@ -183,8 +195,10 @@ type PlanNode =
   | { readonly kind: 'literal'; readonly value: string | number | boolean | null }
   | { readonly kind: 'enum'; readonly values: readonly string[] }
   | { readonly kind: 'array'; readonly items: PlanNode; readonly maxItems: number }
+  | { readonly kind: 'nullable'; readonly of: PlanNode }
   | {
       readonly kind: 'object';
+      readonly open: boolean;
       readonly fieldNames: readonly string[];
       readonly fields: Readonly<Record<string, PlanField>>;
     };
@@ -209,7 +223,11 @@ const ALLOWED_KEYS: Readonly<Record<string, readonly string[]>> = Object.freeze(
   enum: ['kind', 'values'],
   array: ['kind', 'items', 'maxItems'],
   object: ['kind', 'exact', 'fields'],
+  'open-object': ['kind', 'fields'],
+  nullable: ['kind', 'of'],
 });
+
+const ROOT_KINDS: readonly string[] = ['object', 'open-object', 'array'];
 
 function invalid(reason: CodecSchemaRefusalReason): InvalidCodecSchemaError {
   return new InvalidCodecSchemaError(reason);
@@ -954,7 +972,12 @@ function compileEnumValues(raw: unknown, ctx: SchemaContext): readonly string[] 
   return Object.freeze(values);
 }
 
-function compileFields(raw: unknown, depth: number, ctx: SchemaContext): PlanNode {
+function compileFields(
+  raw: unknown,
+  depth: number,
+  ctx: SchemaContext,
+  open: boolean,
+): PlanNode {
   const fieldsObject = inspectPlain(raw, ctx, 'node-shape');
   const names = Reflect.ownKeys(fieldsObject);
   if (names.length > MAX_SCHEMA_FIELDS) {
@@ -978,7 +1001,7 @@ function compileFields(raw: unknown, depth: number, ctx: SchemaContext): PlanNod
     fieldNames.push(name);
   }
   Object.freeze(fields);
-  return Object.freeze({ kind: 'object', fieldNames: Object.freeze(fieldNames), fields });
+  return Object.freeze({ kind: 'object', open, fieldNames: Object.freeze(fieldNames), fields });
 }
 
 /**
@@ -1014,7 +1037,7 @@ function compileChecked(node: object, depth: number, ctx: SchemaContext, root: b
   if (typeof kind !== 'string' || !Object.hasOwn(ALLOWED_KEYS, kind)) {
     throw invalid(root ? 'root-schema' : 'node-shape');
   }
-  if (root && kind !== 'object' && kind !== 'array') {
+  if (root && !ROOT_KINDS.includes(kind)) {
     throw invalid('root-schema');
   }
   const props = readProps(node, ALLOWED_KEYS[kind] ?? []);
@@ -1068,14 +1091,22 @@ function compileChecked(node: object, depth: number, ctx: SchemaContext, root: b
       const items = compileNode(props['items'], depth + 1, ctx, false);
       return Object.freeze({ kind: 'array', items, maxItems });
     }
+    case 'nullable': {
+      if (!Object.hasOwn(props, 'of')) {
+        throw invalid('node-shape');
+      }
+      const of = compileNode(props['of'], depth + 1, ctx, false);
+      return Object.freeze({ kind: 'nullable', of });
+    }
     default: {
-      if (props['exact'] !== true) {
+      const open = kind === 'open-object';
+      if (!open && props['exact'] !== true) {
         throw invalid('root-schema');
       }
       if (!Object.hasOwn(props, 'fields')) {
         throw invalid('node-shape');
       }
-      return compileFields(props['fields'], depth, ctx);
+      return compileFields(props['fields'], depth, ctx, open);
     }
   }
 }
@@ -1147,6 +1178,8 @@ function decodeNode(plan: PlanNode, value: unknown, path: string | null): NodeRe
       }
       return { ok: true, value: Object.freeze(out) };
     }
+    case 'nullable':
+      return value === null ? { ok: true, value } : decodeNode(plan.of, value, path);
     default:
       return decodeObject(plan, value, path);
   }
@@ -1170,7 +1203,7 @@ function decodeObject(
       unknownKey = true;
     }
   }
-  if (unknownKey) {
+  if (unknownKey && !plan.open) {
     return refuse('unknown-key', path);
   }
   const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;

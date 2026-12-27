@@ -1,6 +1,6 @@
 /**
- * DX1 tests for the suggest-only Lane Doctor pass: only failures are diagnosed, the debounce
- * skips repeats, every unusable answer is an escalation with action none, and no port call is
+ * DX1 tests for the suggest-only Lane Doctor pass: only failures are diagnosed, the advisory gate
+ * holds back repeats, every unusable answer is an escalation with action none, and no port call is
  * made past the deadline. Every refusal is typed and nothing echoes a rejected value.
  */
 
@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 
 import { computeMaterialSignature } from '../../../domain/advisory-condition.js';
 import { INSPECT_HOST_CHECKLIST, PROBE_UNAVAILABLE_MARKER, computeEvidenceDigest } from '../../../domain/invariant-doctor.js';
+import type { IsProxy } from '@fleet/shared';
 import type { AdvisoryStorePort } from '../../ports/out/AdvisoryStorePort.out-port.js';
 import type { DoctorAttentionBody, DoctorClearAttentionBody } from '../../ports/out/AttentionRecordPort.out-port.js';
 import type { DoctorDiagnosisPortResult } from '../../ports/out/DoctorDiagnosisPort.out-port.js';
@@ -40,6 +41,8 @@ interface Options {
   readonly notifier?: 'ok' | 'refused' | 'throws' | 'none' | 'no-method';
   readonly clock?: () => string;
   readonly identity?: { readonly model: string; readonly promptVersion: string };
+  /** Dependencies replaced or removed to stand in for a miswired runtime caller. */
+  readonly deps?: { readonly isProxy?: IsProxy; readonly advisoryStore?: AdvisoryStorePort };
 }
 
 function harness(options: Options = {}): Harness {
@@ -54,6 +57,7 @@ function harness(options: Options = {}): Harness {
   const useCase = new DiagnoseInvariantFailureUseCase({
     now: options.clock ?? (() => NOW),
     isProxy: types.isProxy,
+    advisoryStore: new AdvisoryStoreAdapter(),
     diagnosis: {
       ...(options.identity === undefined ? {} : { identity: options.identity }),
       async diagnose(bundle) {
@@ -96,6 +100,7 @@ function harness(options: Options = {}): Harness {
               },
             },
           }),
+    ...options.deps,
   });
   return { useCase, calls, bundles, attention, appended, notified };
 }
@@ -104,8 +109,25 @@ function result(id: string, verdict: string, evidence: readonly string[] = ['6 r
   return { id, verdict, evidence, observedAt };
 }
 
+/** Every check already failing, so one more failed verdict opens its advisory. */
+const OPENING_HISTORY = Object.fromEntries(INVARIANT_IDS.map((id) => [id, ['fail', 'fail', 'fail']]));
+
 function request(results: readonly unknown[], over: Record<string, unknown> = {}) {
-  return { projectId: 'fleet-v2', results, deadlineIso: DEADLINE, ...over };
+  return { projectId: 'fleet-v2', results, deadlineIso: DEADLINE, verdictHistoryByInvariant: OPENING_HISTORY, ...over };
+}
+
+/** A settable clock and the request for one INV1 failure at that time. */
+function movingClock() {
+  const startMs = Date.parse(NOW);
+  let ms = startMs;
+  return {
+    clock: () => new Date(ms).toISOString(),
+    at: (minutes: number) => {
+      ms = startMs + minutes * 60_000;
+    },
+    failure: (evidence = '6 runs gating') =>
+      request([result('INV1', 'fail', [evidence], new Date(ms).toISOString())], { deadlineIso: new Date(ms + 300_000).toISOString() }),
+  };
 }
 
 describe('DiagnoseInvariantFailureUseCase', () => {
@@ -113,7 +135,7 @@ describe('DiagnoseInvariantFailureUseCase', () => {
     const h = harness({ notifier: 'ok' });
     const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
     expect(out).toMatchObject({ outcome: 'completed', exitCode: 0, diagnosed: 1, escalated: 0, debounced: 0 });
-    expect(h.calls).toEqual(['list', 'append', 'diagnose', 'append', 'attention', 'notify']);
+    expect(h.calls).toEqual(['list', 'append', 'diagnose', 'attention', 'append', 'notify']);
     expect(h.appended[0]).toMatchObject({ invariantId: 'INV1', reasonCode: 'diagnosis-pending' });
     expect(h.appended[1]).toMatchObject({ invariantId: 'INV1', action: 'DA-resume', escalated: false, reasonCode: null });
     expect(h.attention[0]).toMatchObject({ kind: 'invariant-doctor-inv1', workOrderId: null, subject: { kind: 'project', ref: 'fleet-v2' } });
@@ -158,67 +180,13 @@ describe('DiagnoseInvariantFailureUseCase', () => {
   });
 
   it('skips a failure recorded with the same evidence inside the window and counts it debounced', async () => {
-    const digest = computeEvidenceDigest('INV1', ['6 runs gating']);
-    const h = harness({
-      list: {
-        outcome: 'listed',
-        findings: [
-          {
-            invariantId: 'INV1',
-            evidenceDigest: digest,
-            recordedAtIso: '2026-12-02T11:50:00.000Z',
-            category: 'c',
-            confidence: 1,
-            action: 'none',
-            summary: 's',
-            escalated: false,
-            reasonCode: null,
-            model: null,
-            promptVersion: null,
-          },
-        ],
-      },
-    });
+    const h = harness();
+    await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', ['6 runs gating'])]));
+    expect(h.calls).toContain('diagnose');
+    h.calls.length = 0;
     const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', ['9 runs gating'])]));
     expect(out).toMatchObject({ outcome: 'completed', debounced: 1, diagnosed: 0 });
     expect(h.calls).toEqual(['list']);
-  });
-
-  it('treats a pending claim older than the lease as a crashed pass and diagnoses again, but honours a fresh one', async () => {
-    const digest = computeEvidenceDigest('INV1', ['6 runs gating']);
-    const claim = (recordedAtIso: string) => ({
-      invariantId: 'INV1' as const,
-      evidenceDigest: digest,
-      recordedAtIso,
-      category: 'pending',
-      confidence: 0,
-      action: 'none' as const,
-      summary: 'Diagnosis requested.',
-      escalated: false,
-      reasonCode: 'diagnosis-pending',
-      model: null,
-      promptVersion: null,
-    });
-    const stale = harness({ list: { outcome: 'listed', findings: [claim('2026-12-02T11:58:00.000Z')] } });
-    expect(await stale.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ diagnosed: 1, debounced: 0 });
-    expect(stale.calls).toContain('diagnose');
-    const fresh = harness({ list: { outcome: 'listed', findings: [claim('2026-12-02T11:59:30.000Z')] } });
-    expect(await fresh.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ diagnosed: 0, debounced: 1 });
-    expect(fresh.calls).not.toContain('diagnose');
-  });
-
-  it('diagnoses again when the recorded finding is outside the window', async () => {
-    const digest = computeEvidenceDigest('INV1', ['6 runs gating']);
-    const h = harness({
-      list: {
-        outcome: 'listed',
-        findings: [
-          { invariantId: 'INV1', evidenceDigest: digest, recordedAtIso: '2026-12-02T04:00:00.000Z', category: 'c', confidence: 1, action: 'none', summary: 's', escalated: false, reasonCode: null, model: null, promptVersion: null },
-        ],
-      },
-    });
-    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
-    expect(out).toMatchObject({ diagnosed: 1, debounced: 0 });
   });
 
   it('escalates with action none on an out-of-menu action, bad confidence and a malformed answer', async () => {
@@ -281,9 +249,22 @@ describe('DiagnoseInvariantFailureUseCase', () => {
   });
 
   it('counts a failed attention raise and a thrown notice without failing the pass', async () => {
-    const h = harness({ attentionOutcome: 'refused', notifier: 'throws' });
-    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
-    expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, diagnosed: 1, attentionFailures: 1, notifyFailures: 1 });
+    const refused = harness({ attentionOutcome: 'refused', notifier: 'throws' });
+    expect(await refused.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({
+      outcome: 'completed',
+      exitCode: 1,
+      diagnosed: 1,
+      attentionFailures: 1,
+      notifyFailures: 0,
+    });
+    const thrown = harness({ notifier: 'throws' });
+    expect(await thrown.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({
+      outcome: 'completed',
+      exitCode: 1,
+      diagnosed: 1,
+      attentionFailures: 0,
+      notifyFailures: 1,
+    });
   });
 
   it('keeps one attention item per failed invariant so a second failure never replaces the first', async () => {
@@ -465,17 +446,6 @@ describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and proven
     expect(inv4.appended.at(-1)).toMatchObject({ action: 'none', escalated: true, reasonCode: 'answer-disallowed-action' });
   });
 
-  it('a DA-inspect-host suggestion shows the checklist and runs nothing', async () => {
-    const answer = { ...GOOD_ANSWER, action: 'DA-inspect-host', nextCheck: 'check-ssh-latency', category: 'slow-pass', summary: 'Slow pass on the lane host.' };
-    const h = harness({ answer: { outcome: 'answered', answer }, notifier: 'ok' });
-    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV11', 'fail')]));
-    expect(out).toMatchObject({ outcome: 'completed', exitCode: 0, diagnosed: 1, escalated: 0 });
-    expect(h.attention[0].summary).toBe(
-      `Lane Doctor suggestion for INV11: DA-inspect-host. Next check: check-ssh-latency. ${INSPECT_HOST_CHECKLIST} Slow pass on the lane host.`,
-    );
-    expect(h.calls).toEqual(['list', 'append', 'diagnose', 'append', 'attention', 'notify']);
-  });
-
   it('an escalated finding carries no checklist', async () => {
     const inspectHost = { ...GOOD_ANSWER, action: 'DA-inspect-host', nextCheck: 'check-ssh-latency', category: 'slow-pass' };
     const cases: Options[] = [
@@ -525,16 +495,6 @@ describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and proven
     }
   });
 
-  it('the checklist survives a long diagnosis text within 600 characters', async () => {
-    const h = harness({
-      answer: { outcome: 'answered', answer: { ...GOOD_ANSWER, action: 'DA-inspect-host', nextCheck: 'check-ssh-latency', category: 'slow-pass', summary: 'y'.repeat(280) } },
-    });
-    await h.useCase.diagnoseInvariantFailures(request([result('INV11', 'fail')]));
-    expect(h.attention[0].summary).toBe(`Lane Doctor suggestion for INV11: DA-inspect-host. Next check: check-ssh-latency. ${INSPECT_HOST_CHECKLIST} ${'y'.repeat(280)}`.slice(0, 600));
-    expect(h.attention[0].summary).toContain(INSPECT_HOST_CHECKLIST);
-    expect(h.attention[0].summary.length).toBeLessThanOrEqual(600);
-  });
-
   it('allows only none for a blind-driven failure', async () => {
     const blindEvidence = ['kind:probe-unavailable', 'sentinel-blind', 'consecutive-unknown=6'];
     const resume = harness();
@@ -556,8 +516,8 @@ describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and proven
 
   it('passes the check recent verdicts, codes only, into the bundle', async () => {
     const h = harness();
-    await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')], { verdictHistoryByInvariant: { INV1: ['ok', 'fail', 'fail'] } }));
-    expect(h.bundles[0]).toMatchObject({ verdictHistory: ['ok', 'fail', 'fail'] });
+    await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')], { verdictHistoryByInvariant: { INV1: ['ok', 'fail', 'fail', 'fail'] } }));
+    expect(h.bundles[0]).toMatchObject({ verdictHistory: ['ok', 'fail', 'fail', 'fail'] });
   });
 
   it('refuses a verdict history that is not verdict codes, is too long or names an unknown check', async () => {
@@ -570,16 +530,23 @@ describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and proven
     }
   });
 
-  it('keeps an unchanged digest quiet for 6 hours by default and diagnoses again after it', async () => {
-    const inside = harness({ list: { outcome: 'listed', findings: [finding({ recordedAtIso: '2026-12-02T08:00:00.000Z' })] } });
-    expect(await inside.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 1, diagnosed: 0 });
-    const outside = harness({ list: { outcome: 'listed', findings: [finding({ recordedAtIso: '2026-12-02T05:59:00.000Z' })] } });
-    expect(await outside.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 0, diagnosed: 1 });
+  it('holds an unchanged advisory until the first backoff elapses and then asks again', async () => {
+    const time = movingClock();
+    const h = harness({ clock: time.clock });
+    await h.useCase.diagnoseInvariantFailures(time.failure());
+    time.at(59);
+    expect(await h.useCase.diagnoseInvariantFailures(time.failure())).toMatchObject({ debounced: 1, diagnosed: 0 });
+    time.at(60);
+    expect(await h.useCase.diagnoseInvariantFailures(time.failure())).toMatchObject({ debounced: 0, diagnosed: 1 });
   });
 
   it('honours a configured unchanged window and refuses one outside 30 minutes to 24 hours', async () => {
-    const h = harness({ list: { outcome: 'listed', findings: [finding({ recordedAtIso: '2026-12-02T08:00:00.000Z' })] } });
-    expect(await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')], { unchangedDebounceMinutes: 120 }))).toMatchObject({ diagnosed: 1 });
+    let since = '';
+    const probe = harnessWithSince((value) => {
+      since = value;
+    });
+    await probe.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')], { unchangedDebounceMinutes: 120 }));
+    expect(Date.parse(NOW) - Date.parse(since)).toBe(120 * 60_000);
     for (const bad of [29, 1441, 1.5, '360']) {
       expect(await harness().useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')], { unchangedDebounceMinutes: bad }))).toMatchObject({
         reasonCode: 'invalid-request',
@@ -587,36 +554,27 @@ describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and proven
     }
   });
 
-  it('triggers a changed digest at once, even within 30 minutes of another finding', async () => {
-    const other = '0000000000000000';
-    const recent = harness({ list: { outcome: 'listed', findings: [finding({ evidenceDigest: other, recordedAtIso: '2026-12-02T11:55:00.000Z' })] } });
-    expect(await recent.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 0, diagnosed: 1 });
+  it('asks again at once when the material signature of an active advisory changes', async () => {
+    const h = harness();
+    await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', ['stalled=5'])]));
+    expect(await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', ['stalled=500'])]))).toMatchObject({
+      debounced: 0,
+      diagnosed: 1,
+    });
   });
 
-  it('keeps the NEWEST rows when the log lists more than the bound, in any order', async () => {
-    const other = '0000000000000000';
-    const noise = Array.from({ length: 70 }, (_, i) => finding({ evidenceDigest: other, recordedAtIso: `2026-12-02T0${i % 6}:00:00.000Z` }));
-    const hit = finding({ recordedAtIso: '2026-12-02T11:30:00.000Z' });
-    // The relevant row is last, newest and behind more than 64 rows of other evidence: it must still debounce.
-    const h = harness({ list: { outcome: 'listed', findings: [...noise, hit] } });
-    expect(await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 1, diagnosed: 0 });
-    const reversed = harness({ list: { outcome: 'listed', findings: [hit, ...noise] } });
-    expect(await reversed.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 1, diagnosed: 0 });
-    // More than 64 rows of the SAME evidence, the newest last and in the window: still debounced.
-    const many = Array.from({ length: 70 }, (_, i) => finding({ recordedAtIso: i === 69 ? '2026-12-02T11:30:00.000Z' : '2026-12-01T00:00:00.000Z' }));
-    const same = harness({ list: { outcome: 'listed', findings: many } });
-    expect(await same.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 1, diagnosed: 0 });
-  });
-
-  it('an escalation row holds re-diagnosis only for the short window, a real finding for the long one', async () => {
-    const escalation = (recordedAtIso: string) => finding({ recordedAtIso, escalated: true, reasonCode: 'diagnosis-timeout', action: 'none' });
-    // 90 minutes old: past the 30 minute short window, inside the 6 hour long one.
-    const retried = harness({ list: { outcome: 'listed', findings: [escalation('2026-12-02T10:30:00.000Z')] } });
-    expect(await retried.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 0, diagnosed: 1 });
-    const recent = harness({ list: { outcome: 'listed', findings: [escalation('2026-12-02T11:45:00.000Z')] } });
-    expect(await recent.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 1, diagnosed: 0 });
-    const real = harness({ list: { outcome: 'listed', findings: [finding({ recordedAtIso: '2026-12-02T10:30:00.000Z' })] } });
-    expect(await real.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]))).toMatchObject({ debounced: 1, diagnosed: 0 });
+  it('steps the advisory backoff through 1h, 4h and 24h across asks on an unchanged signature', async () => {
+    const time = movingClock();
+    const h = harness({ clock: time.clock });
+    const asked: number[] = [];
+    // Failing passes less than 24h apart keep the advisory from going stale between asks.
+    for (const minutes of [0, 59, 60, 299, 300, 1739, 1740]) {
+      time.at(minutes);
+      const before = h.bundles.length;
+      await h.useCase.diagnoseInvariantFailures(time.failure());
+      if (h.bundles.length > before) asked.push(minutes);
+    }
+    expect(asked).toEqual([0, 60, 300, 1740]);
   });
 
   it('looks back far enough to see the long window when listing findings', async () => {
@@ -676,31 +634,100 @@ describe('DiagnoseInvariantFailureUseCase: doctor knowledge, debounce and proven
     expect(prior.length).toBeLessThanOrEqual(280);
   });
 
-  it('sends no second notice for an unchanged none repeat, but notifies a changed bucket, a non-none action or a prior non-none', async () => {
-    const old = '2026-12-02T04:00:00.000Z';
-    const unknownNone = { category: 'unknown', confidence: 0.5, action: 'none', nextCheck: 'none', summary: 'Nothing to act on.' };
-    const priorNone = [finding({ recordedAtIso: old })];
-    const repeat = harness({ notifier: 'ok', answer: { outcome: 'answered', answer: unknownNone }, list: { outcome: 'listed', findings: priorNone } });
-    await repeat.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', ['9 runs gating'])]));
-    expect(repeat.appended.at(-1)).toMatchObject({ action: 'none', escalated: false });
-    expect(repeat.calls).not.toContain('notify');
-    expect(repeat.calls).toContain('attention');
-
-    const changedBucket = harness({ notifier: 'ok', answer: { outcome: 'answered', answer: unknownNone }, list: { outcome: 'listed', findings: priorNone } });
-    await changedBucket.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', ['767 runs gating'])]));
-    expect(changedBucket.calls).toContain('notify');
-
-    const nonNone = harness({ notifier: 'ok', list: { outcome: 'listed', findings: priorNone } });
-    await nonNone.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', ['9 runs gating'])]));
-    expect(nonNone.calls).toContain('notify');
-
-    const priorAction = harness({
+  it('sends no second notice for a diagnosed re-ask of an open advisory, but notifies an escalated one', async () => {
+    const time = movingClock();
+    let down = false;
+    const h = harness({
+      clock: time.clock,
       notifier: 'ok',
-      answer: { outcome: 'answered', answer: unknownNone },
-      list: { outcome: 'listed', findings: [finding({ recordedAtIso: old, action: 'DA-resume' })] },
+      answer: async () => (down ? { outcome: 'timeout' } : { outcome: 'answered', answer: GOOD_ANSWER }),
     });
-    await priorAction.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail', ['9 runs gating'])]));
-    expect(priorAction.calls).toContain('notify');
+    await h.useCase.diagnoseInvariantFailures(time.failure());
+    expect(h.notified).toHaveLength(1);
+    time.at(60);
+    expect(await h.useCase.diagnoseInvariantFailures(time.failure())).toMatchObject({ diagnosed: 1 });
+    expect(h.notified).toHaveLength(1);
+    down = true;
+    time.at(300);
+    expect(await h.useCase.diagnoseInvariantFailures(time.failure())).toMatchObject({ escalated: 1 });
+    expect(h.notified).toHaveLength(2);
+    expect(h.notified[1]).toMatchObject({ escalated: true });
+  });
+
+  it('refuses a missing or non-function isProxy detector without inspecting the request', async () => {
+    for (const isProxy of [undefined, 'no', 42, {}]) {
+      const touched: string[] = [];
+      const watched = new Proxy(request([result('INV1', 'fail')]), {
+        get: (target, key) => (touched.push('get'), Reflect.get(target, key)),
+        ownKeys: (target) => (touched.push('ownKeys'), Reflect.ownKeys(target)),
+        getPrototypeOf: (target) => (touched.push('getPrototypeOf'), Reflect.getPrototypeOf(target)),
+        getOwnPropertyDescriptor: (target, key) => (touched.push('descriptor'), Reflect.getOwnPropertyDescriptor(target, key)),
+      });
+      const h = harness({ deps: { isProxy: isProxy as unknown as IsProxy } });
+      expect(await h.useCase.diagnoseInvariantFailures(watched)).toEqual({ outcome: 'refused', exitCode: 1, reasonCode: 'invalid-request' });
+      expect(touched).toEqual([]);
+      expect(h.calls).toEqual([]);
+    }
+  });
+
+  it('fails closed with advisoryStoreUnavailable when advisoryStore is omitted at runtime', async () => {
+    const real = new AdvisoryStoreAdapter();
+    const unusable = [undefined, { save: real.save.bind(real) }, { load: real.load.bind(real) }];
+    for (const advisoryStore of unusable) {
+      const h = harness({ notifier: 'ok', deps: { advisoryStore: advisoryStore as unknown as AdvisoryStorePort } });
+      const out = await h.useCase.diagnoseInvariantFailures(advisoryRequest([result('INV1', 'fail')]));
+      expect(out).toMatchObject({ outcome: 'completed', exitCode: 1, advisoryStoreUnavailable: true, escalated: 1, diagnosed: 0 });
+      expect(h.calls).toEqual(['attention']);
+      expect(h.attention[0].summary).toContain('advisory-store-unreadable');
+    }
+  });
+
+  it('three identical failures raise no repeated-diagnosis summary and stay gated by the advisory store', async () => {
+    const time = movingClock();
+    const rows: DoctorFindingRecord[] = [];
+    const h = harness({ clock: time.clock, list: async () => ({ outcome: 'listed', findings: [...rows] }) });
+    for (const minutes of [0, 60, 300]) {
+      time.at(minutes);
+      await h.useCase.diagnoseInvariantFailures(time.failure());
+      rows.splice(0, rows.length, ...h.appended);
+    }
+    expect(h.bundles).toHaveLength(3);
+    expect(h.attention.map((item) => item.summary.startsWith('Lane Doctor suggestion for INV1'))).toEqual([true, true, true]);
+    expect(await h.useCase.diagnoseInvariantFailures(time.failure())).toMatchObject({ debounced: 1, diagnosed: 0 });
+    expect(h.bundles).toHaveLength(3);
+  });
+
+  it('refuses hostile and malformed requests with invalid-request without throwing', async () => {
+    const good = request([result('INV1', 'fail')]);
+    const throwing = {
+      ...good,
+      get projectId(): string {
+        throw new Error('boom');
+      },
+    };
+    const hostile: unknown[] = [
+      null,
+      undefined,
+      { ...good, results: 7 },
+      // Index 0 is a hole.
+      { ...good, results: Object.assign(new Array(2), { 1: result('INV1', 'fail') }) },
+      { ...good, projectId: 7 },
+      { ...good, debounceMinutes: '30' },
+      throwing,
+      new Proxy(good, {}),
+      { ...good, results: { length: 2 ** 32, 0: result('INV1', 'fail') } },
+      { ...good, ['__proto__']: {} },
+      JSON.parse(`{"__proto__":{},${JSON.stringify(good).slice(1)}`),
+      { ...good, constructor: 'x' },
+      { ...good, prototype: 'x' },
+    ];
+    for (const bad of hostile) {
+      const h = harness();
+      expect(await h.useCase.diagnoseInvariantFailures(bad)).toEqual({ outcome: 'refused', exitCode: 1, reasonCode: 'invalid-request' });
+      expect(h.calls).toEqual([]);
+    }
+    // Control: the same request unaltered is accepted, so "always refuse" fails.
+    expect(await harness().useCase.diagnoseInvariantFailures(good)).toMatchObject({ outcome: 'completed', diagnosed: 1 });
   });
 });
 
@@ -709,6 +736,7 @@ function harnessWithSince(onSince: (sinceIso: string) => void) {
     useCase = new DiagnoseInvariantFailureUseCase({
       now: () => NOW,
       isProxy: types.isProxy,
+      advisoryStore: new AdvisoryStoreAdapter(),
       diagnosis: { diagnose: async () => ({ outcome: 'answered', answer: GOOD_ANSWER }) },
       attention: { recordAttention: async () => ({ outcome: 'raised' }) },
       findingsLog: {
@@ -819,7 +847,7 @@ function advisoryHarness(options: AdvisoryOptions = {}): AdvisoryHarness {
 }
 
 function advisoryRequest(results: readonly unknown[], over: Record<string, unknown> = {}) {
-  return request(results, over);
+  return { projectId: 'fleet-v2', results, deadlineIso: DEADLINE, ...over };
 }
 
 describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
@@ -939,6 +967,18 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
 
     nowMs += 25 * 60 * 60_000;
     answerMode = 'bad';
+    expect(await h.useCase.diagnoseInvariantFailures(atNow(['stalled=9999999']))).toMatchObject({
+      diagnosed: 0,
+      escalated: 0,
+      debounced: 1,
+    });
+    expect(h.notified).toHaveLength(1);
+    expect(await h.useCase.diagnoseInvariantFailures(atNow(['stalled=9999999']))).toMatchObject({
+      diagnosed: 0,
+      escalated: 0,
+      debounced: 1,
+    });
+    expect(h.notified).toHaveLength(1);
     expect(await h.useCase.diagnoseInvariantFailures(atNow(['stalled=9999999']))).toMatchObject({ diagnosed: 0, escalated: 1 });
     expect(h.notified).toHaveLength(2);
     expect(h.notified[1]).toEqual({ projectId: 'fleet-v2', invariantId: 'INV1', action: 'none', escalated: true });
@@ -1631,18 +1671,5 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
       );
     }
     expect(seen.calls).toContain('diagnose');
-  });
-
-  it('takes the existing flow unchanged when no advisoryStore is configured', async () => {
-    const h = harness({ notifier: 'ok' });
-
-    const out = await h.useCase.diagnoseInvariantFailures(request([result('INV1', 'fail')]));
-
-    expect(out).toMatchObject({ outcome: 'completed', exitCode: 0, diagnosed: 1, escalated: 0, debounced: 0 });
-    expect(out).not.toHaveProperty('recovered');
-    expect(out).not.toHaveProperty('advisoryStoreUnavailable');
-    expect(h.calls).toEqual(['list', 'append', 'diagnose', 'append', 'attention', 'notify']);
-    expect(h.appended[0]).toMatchObject({ invariantId: 'INV1', reasonCode: 'diagnosis-pending' });
-    expect(h.appended[1]).toMatchObject({ invariantId: 'INV1', action: 'DA-resume', escalated: false, reasonCode: null });
   });
 });

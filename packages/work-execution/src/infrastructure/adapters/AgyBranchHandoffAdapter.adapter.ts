@@ -21,18 +21,32 @@ import type {
   CommandExecutorPort,
   CommandRunResult,
 } from "../../application/ports/out/CommandExecutorPort.out-port.js";
+import {
+  BASE64_CHUNK_CHARS,
+  BASE64_MAX_BUFFER_BYTES,
+  PYTHON_BASE64_SCRIPT,
+  PYTHON_CREATE_EXCLUSIVE_SCRIPT,
+  PYTHON_DECODE_SCRIPT,
+  PYTHON_MKDIR_SCRIPT,
+  PYTHON_RENAME_SCRIPT,
+  PYTHON_RMTREE_SCRIPT,
+  PYTHON_STAT_SCRIPT,
+  PYTHON_WRITE_CHUNK_SCRIPT,
+  SMALL_MAX_BUFFER_BYTES,
+  bundleToBase64,
+  entryRefusal,
+  parseRawDiff,
+  stripOneNewline,
+  writeDecodedFile,
+  type TransferSteps,
+} from "./AgyTransfer.helper.js";
 import { hardenedGitArgv } from "./LaneDiffCheckAdapter.adapter.js";
 
 /** Default cap of the seed bundle; a full-history seed of fleet-v2 is about 38 MiB. */
 export const DEFAULT_SEED_MAX_BUNDLE_BYTES = 40 * 1024 * 1024;
 /** Cap of the fetch-back bundle (`<parent>..<ref>`). */
 export const MAX_FETCH_BUNDLE_BYTES = 4 * 1024 * 1024;
-/** Capture limit of the one `base64` call; above the base64 text of the largest allowed seed. */
-export const BASE64_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
-export const SMALL_MAX_BUFFER_BYTES = 64 * 1024;
 export const HANDOFF_TIMEOUT_MS = 120_000;
-/** The base64 text is written in chunks of this many characters (a multiple of 4). */
-export const BASE64_CHUNK_CHARS = 1024 * 1024;
 /** Most commits one fetch-back may carry. */
 export const MAX_FETCH_COMMITS = 50;
 
@@ -46,156 +60,22 @@ const SEED_BUNDLE_BYTES_LIMIT = Math.floor((BASE64_MAX_BUFFER_BYTES - 1) / 4) * 
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
 const TEMP_ID_PATTERN = /^[0-9a-f]{32}$/;
 const PATH_SEGMENT_PATTERN = /^[A-Za-z0-9._-]+$/;
-const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 const DECIMAL_PATTERN = /^[0-9]+$/;
-const RAW_ENTRY_PATTERN = /^:([0-7]{6}) ([0-7]{6}) [0-9a-f]{40,64} [0-9a-f]{40,64} [A-Z]$/;
 const BRANCH_NAME_PATTERN = /^[A-Za-z0-9._/-]{1,200}$/;
 
-/**
- * Every file the handoff writes is opened by these constant scripts, never by `dd` or a path-based
- * call. Each walks the path one component at a time with `O_NOFOLLOW` (directories) and opens the
- * last component with `O_NOFOLLOW`, so a symlink put in place after the earlier path check cannot
- * redirect the open: there is no gap between resolving and using. Paths reach them as argv.
- */
-const PYTHON_NOFOLLOW_PRELUDE = [
-  "import os, sys",
-  "def opn(path, flags):",
-  "    parts = [s for s in path.split('/') if s]",
-  "    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)",
-  "    try:",
-  "        for s in parts[:-1]:",
-  "            nxt = os.open(s, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)",
-  "            os.close(fd)",
-  "            fd = nxt",
-  "        return os.open(parts[-1], flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=fd)",
-  "    finally:",
-  "        os.close(fd)",
-].join("\n");
-
-/** The decoder reads and writes through descriptors opened without following links. */
-export const PYTHON_DECODE_SCRIPT = [
-  PYTHON_NOFOLLOW_PRELUDE,
-  "import base64",
-  "with os.fdopen(opn(sys.argv[1], os.O_RDONLY), 'rb') as src: raw = src.read()",
-  "with os.fdopen(opn(sys.argv[2], os.O_WRONLY | os.O_TRUNC), 'wb') as dst: dst.write(base64.b64decode(raw, validate=True))",
-].join("\n");
-
-/** Creates the file only when it does not exist (`O_EXCL`), without following links. */
-export const PYTHON_CREATE_EXCLUSIVE_SCRIPT = [
-  PYTHON_NOFOLLOW_PRELUDE,
-  "os.close(opn(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL))",
-].join("\n");
-
-/**
- * Makes a directory without following links: every existing component is opened with
- * `O_NOFOLLOW`; `parents` creates missing components, `exclusive` creates only the last one and
- * fails when it exists; the made directory must be ours (`private` also forces mode 0700).
- */
-export const PYTHON_MKDIR_SCRIPT = [
-  PYTHON_NOFOLLOW_PRELUDE,
-  "import stat",
-  "parts = [s for s in sys.argv[1].split('/') if s]",
-  "mode = 0o700 if sys.argv[2] == 'private' else 0o777",
-  "pfd = None",
-  "fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)",
-  "for i, s in enumerate(parts):",
-  "    last = i == len(parts) - 1",
-  "    if last and sys.argv[3] == 'exclusive':",
-  "        os.mkdir(s, mode, dir_fd=fd)",
-  "    else:",
-  "        try:",
-  "            os.mkdir(s, mode, dir_fd=fd)",
-  "        except FileExistsError:",
-  "            pass",
-  "    nxt = os.open(s, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)",
-  "    if pfd is not None:",
-  "        os.close(pfd)",
-  "    pfd = fd",
-  "    fd = nxt",
-  "st = os.fstat(fd)",
-  "if not stat.S_ISDIR(st.st_mode) or (sys.argv[2] == 'private' and (st.st_uid != os.geteuid() or st.st_mode & 0o077)):",
-  "    if sys.argv[3] == 'exclusive' and pfd is not None:",
-  "        try:",
-  "            os.rmdir(parts[-1], dir_fd=pfd)",
-  "        except OSError:",
-  "            pass",
-  "    sys.exit(3)",
-  "os.close(fd)",
-].join("\n");
-
-/**
- * Renames `argv[1]` to `argv[2]` through directory descriptors opened without following links.
- * The destination must already be an empty directory this call's caller created: a rename onto
- * anything else (a file, a non-empty directory) fails.
- */
-export const PYTHON_RENAME_SCRIPT = [
-  PYTHON_NOFOLLOW_PRELUDE,
-  "def parent(path):",
-  "    parts = [s for s in path.split('/') if s]",
-  "    fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)",
-  "    for s in parts[:-1]:",
-  "        nxt = os.open(s, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)",
-  "        os.close(fd)",
-  "        fd = nxt",
-  "    return fd, parts[-1]",
-  "sfd, sname = parent(sys.argv[1])",
-  "dfd, dname = parent(sys.argv[2])",
-  "os.rename(sname, dname, src_dir_fd=sfd, dst_dir_fd=dfd)",
-].join("\n");
-
-/** Removes a tree without following links (a link at the end is unlinked, never entered); a missing path is fine. */
-export const PYTHON_RMTREE_SCRIPT = [
-  PYTHON_NOFOLLOW_PRELUDE,
-  "import shutil, stat",
-  "parts = [s for s in sys.argv[1].split('/') if s]",
-  "fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)",
-  "try:",
-  "    for s in parts[:-1]:",
-  "        nxt = os.open(s, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)",
-  "        os.close(fd)",
-  "        fd = nxt",
-  "    name = parts[-1]",
-  "    try:",
-  "        st = os.lstat(name, dir_fd=fd)",
-  "    except FileNotFoundError:",
-  "        sys.exit(0)",
-  "    if stat.S_ISDIR(st.st_mode):",
-  "        shutil.rmtree(name, dir_fd=fd)",
-  "    else:",
-  "        os.unlink(name, dir_fd=fd)",
-  "finally:",
-  "    os.close(fd)",
-].join("\n");
-
-/** Prints the size of a regular file opened without following links. */
-export const PYTHON_STAT_SCRIPT = [
-  PYTHON_NOFOLLOW_PRELUDE,
-  "fd = opn(sys.argv[1], os.O_RDONLY)",
-  "print(os.fstat(fd).st_size)",
-].join("\n");
-
-/** Prints the file's base64 text on one line, reading a descriptor opened without following links. */
-export const PYTHON_BASE64_SCRIPT = [
-  PYTHON_NOFOLLOW_PRELUDE,
-  "import base64",
-  "with os.fdopen(opn(sys.argv[1], os.O_RDONLY), 'rb') as src: print(base64.b64encode(src.read()).decode('ascii'))",
-].join("\n");
-
-/** Writes stdin to an existing file: `first` truncates, `append` appends; synced before it exits. */
-export const PYTHON_WRITE_CHUNK_SCRIPT = [
-  PYTHON_NOFOLLOW_PRELUDE,
-  "fd = opn(sys.argv[1], os.O_WRONLY | (os.O_APPEND if sys.argv[2] == 'append' else os.O_TRUNC))",
-  "view = memoryview(sys.stdin.buffer.read())",
-  "while view:",
-  "    view = view[os.write(fd, view):]",
-  "os.fsync(fd)",
-  "os.close(fd)",
-].join("\n");
-
-const REGULAR_FILE_MODES: ReadonlySet<string> = new Set(["100644", "100755"]);
-const ABSENT_MODE = "000000";
-const FORBIDDEN_SEGMENTS: ReadonlySet<string> = new Set([".git", ".githooks", ".husky", ".lane"]);
-const FORBIDDEN_FILE_NAMES: ReadonlySet<string> = new Set([".gitattributes", ".gitmodules"]);
+export {
+  BASE64_CHUNK_CHARS,
+  BASE64_MAX_BUFFER_BYTES,
+  PYTHON_BASE64_SCRIPT,
+  PYTHON_CREATE_EXCLUSIVE_SCRIPT,
+  PYTHON_DECODE_SCRIPT,
+  PYTHON_MKDIR_SCRIPT,
+  PYTHON_RENAME_SCRIPT,
+  PYTHON_RMTREE_SCRIPT,
+  PYTHON_STAT_SCRIPT,
+  PYTHON_WRITE_CHUNK_SCRIPT,
+  SMALL_MAX_BUFFER_BYTES,
+};
 
 export interface AgyBranchHandoffAdapterDeps {
   /** Runs commands on the host holding the seed source repository. */
@@ -246,7 +126,7 @@ function isValidBranchName(value: unknown): value is string {
   );
 }
 
-function isSafeAbsolutePath(value: unknown): value is string {
+export function isSafeAbsolutePath(value: unknown): value is string {
   if (typeof value !== "string") return false;
   if (value.length < 2 || value.length > MAX_PATH_LENGTH) return false;
   if (!value.startsWith("/") || value.endsWith("/")) return false;
@@ -256,7 +136,7 @@ function isSafeAbsolutePath(value: unknown): value is string {
     .every((segment) => segment !== "." && segment !== ".." && PATH_SEGMENT_PATTERN.test(segment));
 }
 
-function parentOf(path: string): string {
+export function parentOf(path: string): string {
   const index = path.lastIndexOf("/");
   return index <= 0 ? "/" : path.slice(0, index);
 }
@@ -294,12 +174,6 @@ function decodeOwnedPaths(value: unknown): readonly string[] | undefined {
   return entries;
 }
 
-function isForbiddenPath(path: string): boolean {
-  const segments = path.toLowerCase().split("/");
-  const last = segments[segments.length - 1] ?? "";
-  return segments.some((segment) => FORBIDDEN_SEGMENTS.has(segment)) || FORBIDDEN_FILE_NAMES.has(last);
-}
-
 function isOwned(path: string, ownedPaths: readonly string[]): boolean {
   // A diff path with `.`/`..`/empty segments can traverse out of an owned
   // prefix (`docs/foo/../../outside.txt` starts with `docs/`), so it is never
@@ -311,10 +185,6 @@ function isOwned(path: string, ownedPaths: readonly string[]): boolean {
 
 function defaultTempId(): string {
   return randomBytes(16).toString("hex");
-}
-
-function stripOneNewline(text: string): string {
-  return text.endsWith("\n") ? text.slice(0, -1) : text;
 }
 
 /** Whether a cleanup command ran and exited 0. */
@@ -516,19 +386,17 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
   ): Promise<AgySeedCloneResult> {
     const { sourceRepoPath, sourceTempDir, agyClonePath, agyTempDir, branchName, expectedParentHead } = request;
     const sourceBundlePath = `${await this.privateDir(this.source, sourceTempDir, id, state)}/handoff.bundle`;
-    const base64 = await this.bundleToBase64(
-      this.source,
-      sourceRepoPath,
-      sourceBundlePath,
+    const base64 = await bundleToBase64(this.steps, this.source, {
+      git: (argv) => hardenedGitArgv(sourceRepoPath, argv),
+      path: sourceBundlePath,
+      revision: ref,
       ref,
-      ref,
-      expectedParentHead,
-      this.seedMaxBundleBytes,
-      state,
-    );
+      expectedSha: expectedParentHead,
+      maxBytes: this.seedMaxBundleBytes,
+    });
     const agyDir = await this.privateDir(this.agy, agyTempDir, id, state);
     const agyBundlePath = `${agyDir}/handoff.bundle`;
-    await this.materialize(this.agy, `${agyDir}/handoff.b64`, agyBundlePath, base64, state);
+    await writeDecodedFile(this.steps, this.agy, `${agyDir}/handoff.b64`, agyBundlePath, base64);
 
     // Claim the clone path only when this call creates it: `mkdir` fails on an existing path, so a
     // directory another process made after the absence check is never removed by this call.
@@ -613,19 +481,17 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     await this.requireRelayAt(relayBarePath, ref, parent);
 
     const agyBundlePath = `${await this.privateDir(this.agy, agyTempDir, id, state)}/handoff.bundle`;
-    const base64 = await this.bundleToBase64(
-      this.agy,
-      agyClonePath,
-      agyBundlePath,
-      `${parent}..${ref}`,
+    const base64 = await bundleToBase64(this.steps, this.agy, {
+      git: (argv) => hardenedGitArgv(agyClonePath, argv),
+      path: agyBundlePath,
+      revision: `${parent}..${ref}`,
       ref,
-      newHead,
-      MAX_FETCH_BUNDLE_BYTES,
-      state,
-    );
+      expectedSha: newHead,
+      maxBytes: MAX_FETCH_BUNDLE_BYTES,
+    });
     const relayDir = await this.privateDir(this.relay, relayTempDir, id, state);
     const relayBundlePath = `${relayDir}/handoff.bundle`;
-    await this.materialize(this.relay, `${relayDir}/handoff.b64`, relayBundlePath, base64, state);
+    await writeDecodedFile(this.steps, this.relay, `${relayDir}/handoff.b64`, relayBundlePath, base64);
 
     const unbundle = await this.exec(this.relay, hardenedGitArgv(relayBarePath, ["bundle", "unbundle", relayBundlePath]));
     if (unbundle.exitCode !== 0) return refuse("bundle-rejected");
@@ -682,15 +548,6 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
   }
 
   /**
-   * Creates `path` exclusively and only then records it for cleanup, so a file that already
-   * existed is never overwritten or removed by this call.
-   */
-  private async createExclusive(host: CommandExecutorPort, path: string, _state: CallState): Promise<void> {
-    const created = await this.exec(host, ["python3", "-c", PYTHON_CREATE_EXCLUSIVE_SCRIPT, path]);
-    if (created.exitCode !== 0) return refuse("bundle-rejected");
-  }
-
-  /**
    * Makes (once per host and temp directory) a fresh private directory, owner-only, named by the
    * call's id, without following links. Every bundle and base64 file of the call lives inside it,
    * and it is removed as one tree, so no later step opens a path anyone else can write to.
@@ -706,61 +563,6 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     state.track(host, dir);
     state.privateDirs.add(key);
     return dir;
-  }
-
-  /** Cuts one bundle on `host`, checks its size and heads, and returns its base64 text. */
-  private async bundleToBase64(
-    host: CommandExecutorPort,
-    repoPath: string,
-    bundlePath: string,
-    revision: string,
-    ref: string,
-    expectedSha: string,
-    maxBundleBytes: number,
-    state: CallState,
-  ): Promise<string> {
-    await this.createExclusive(host, bundlePath, state);
-    const create = await this.exec(host, hardenedGitArgv(repoPath, ["bundle", "create", bundlePath, revision]));
-    if (create.exitCode !== 0) return refuse("bundle-rejected");
-
-    const stat = await this.exec(host, ["python3", "-c", PYTHON_STAT_SCRIPT, bundlePath]);
-    const sizeText = stripOneNewline(stat.stdout);
-    if (stat.exitCode !== 0 || !DECIMAL_PATTERN.test(sizeText)) return unknown("transport");
-    const size = Number(sizeText);
-    if (size === 0) return refuse("bundle-empty");
-    if (size > maxBundleBytes) return refuse("bundle-too-large");
-
-    const heads = await this.exec(host, hardenedGitArgv(repoPath, ["bundle", "list-heads", bundlePath, ref]));
-    if (heads.exitCode !== 0 || heads.stdout.trim() !== `${expectedSha} ${ref}`) return refuse("bundle-rejected");
-
-    const encoded = await this.exec(host, ["python3", "-c", PYTHON_BASE64_SCRIPT, bundlePath], BASE64_MAX_BUFFER_BYTES);
-    if (encoded.exitCode !== 0) return unknown("transport");
-    const text = stripOneNewline(encoded.stdout);
-    if (!BASE64_PATTERN.test(text) || text.length % 4 !== 0) return unknown("transport");
-    const padding = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
-    const decodedBytes = (text.length / 4) * 3 - padding;
-    if (decodedBytes > maxBundleBytes) return refuse("bundle-too-large");
-    if (decodedBytes !== size) return unknown("transport");
-    return text;
-  }
-
-  /** Writes the base64 text in chunks on `host` and decodes it to `bundlePath`. */
-  private async materialize(
-    host: CommandExecutorPort,
-    b64Path: string,
-    bundlePath: string,
-    base64: string,
-    state: CallState,
-  ): Promise<void> {
-    await this.createExclusive(host, b64Path, state);
-    await this.createExclusive(host, bundlePath, state);
-    for (let offset = 0; offset < base64.length; offset += BASE64_CHUNK_CHARS) {
-      const argv = ["python3", "-c", PYTHON_WRITE_CHUNK_SCRIPT, b64Path, offset === 0 ? "first" : "append"];
-      const written = await this.exec(host, argv, SMALL_MAX_BUFFER_BYTES, base64.slice(offset, offset + BASE64_CHUNK_CHARS));
-      if (written.exitCode !== 0) return unknown("transport");
-    }
-    const decoded = await this.exec(host, ["python3", "-c", PYTHON_DECODE_SCRIPT, b64Path, bundlePath]);
-    if (decoded.exitCode !== 0) return unknown("transport");
   }
 
   /** Checks the fetched-back commits inside the relay; refuses before the ref moves. */
@@ -816,22 +618,22 @@ export class AgyBranchHandoffAdapter implements AgyBranchHandoffPort {
     }
   }
 
-  /** Walks `diff-tree --raw -z` output: one `:mode mode sha sha status` token, then one path token. */
   private checkRawDiff(raw: string, ownedPaths: readonly string[]): void {
-    const tokens = raw.split("\0");
-    if (tokens[tokens.length - 1] === "") tokens.pop();
-    if (tokens.length % 2 !== 0) return unknown("transport");
-    for (let index = 0; index < tokens.length; index += 2) {
-      const entry = RAW_ENTRY_PATTERN.exec(tokens[index] ?? "");
-      const path = tokens[index + 1];
-      if (entry === null || path === undefined || path === "") return unknown("transport");
-      if (isForbiddenPath(path)) return refuse("forbidden-path");
-      for (const mode of [entry[1], entry[2]]) {
-        if (mode !== undefined && mode !== ABSENT_MODE && !REGULAR_FILE_MODES.has(mode)) {
-          return refuse("forbidden-mode");
-        }
-      }
-      if (!isOwned(path, ownedPaths)) return refuse("outside-owned");
+    const entries = parseRawDiff(raw);
+    if (entries === undefined) return unknown("transport");
+    for (const entry of entries) {
+      const refusal = entryRefusal(entry);
+      if (refusal !== undefined) return refuse(refusal);
+      if (!isOwned(entry.path, ownedPaths)) return refuse("outside-owned");
     }
+  }
+
+  /** The shared transfer steps with this call's refusals. */
+  private get steps(): TransferSteps {
+    return {
+      exec: (host, argv, maxBufferBytes, input) => this.exec(host, argv, maxBufferBytes, input),
+      refuse,
+      fail: () => unknown("transport"),
+    };
   }
 }

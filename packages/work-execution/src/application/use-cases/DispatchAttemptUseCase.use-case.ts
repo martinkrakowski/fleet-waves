@@ -17,18 +17,23 @@ import type {
   ActionJournalEntryRecord,
   AttemptRecord,
   AttemptRunnerRecord,
+  AttemptSeatOverrideRecord,
+  RunnerKind,
 } from '../../domain/execution-records.js';
 import { parseSeatTool } from '../../domain/execution-records.js';
 import {
   readRequestedSeatOverride,
   readStoredSeatOverride,
 } from '../../domain/execution-record-readers.js';
+import { readAgyGuardChecks } from '../../domain/agy-guard-check.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import {
   classifyRunnerRefusal,
+  readSpendBudgetVerdict,
   seatMatchesAssignment,
   seatSelectionRecord,
 } from '../../domain/seat-selection.js';
+import { providerOfModel } from '../../domain/spend-ledger.js';
 import { SeatPlan } from '../../domain/value-objects/SeatPlan.vo.js';
 import type { StopReasonValue } from '../../domain/value-objects/StopReason.vo.js';
 import { isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
@@ -56,6 +61,7 @@ import type {
 import type { RunnerSelectorPort } from '../ports/out/RunnerSelectorPort.out-port.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { AllowedSeatPort } from '../ports/out/AllowedSeatPort.out-port.js';
+import type { SpendBudgetPort } from '../ports/out/SpendBudgetPort.out-port.js';
 import type { LaneDiffCheckPort, LaneDiffCommitRangeResult } from '../ports/out/LaneDiffCheckPort.out-port.js';
 import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
@@ -95,6 +101,11 @@ export interface DispatchAttemptDependencies {
   readonly runnerSelector?: RunnerSelectorPort;
   /** Free-seat check (plan F3): refuses a free or unknown seat when wired. */
   readonly allowedSeats?: AllowedSeatPort;
+  /**
+   * Provider spend cap: asked once for an attempt that is not a fix, before
+   * the dispatch intent. Unwired means no budget check.
+   */
+  readonly spendBudget?: SpendBudgetPort;
   /**
    * CB17: the project profile read for `allowFreeSeats`. With `allowedSeats` wired, a project whose
    * profile does not say true (or cannot be read) never dispatches on a free seat; unwired reads as
@@ -299,6 +310,57 @@ function withStartUsage(
   const { agyRunUsage: _earlierUsage, ...rest } = record;
   void _earlierUsage;
   return usage ? { ...rest, agyRunUsage: usage } : rest;
+}
+
+/** The guard checks the runner made for this start; reporting them never changes what the start answered. */
+function startGuardChecks(
+  runner: ExecutionRunnerPort,
+  attemptId: string,
+  hostName: string | null,
+): Pick<AttemptRecord, 'agyGuardChecks'> {
+  try {
+    const checks = readAgyGuardChecks(runner.takeAgyGuardChecks?.(attemptId));
+    const agyGuardChecks = readAgyGuardChecks(checks?.map((check) => ({ ...check, hostName }))) ?? checks;
+    return agyGuardChecks === undefined ? {} : { agyGuardChecks };
+  } catch {
+    return {};
+  }
+}
+
+/** agy takes no agent and no variant; `default` names no variant. */
+function agyOverrideRefusal(
+  effectiveSeatTool: RunnerKind,
+  override: AttemptSeatOverrideRecord | undefined,
+): string | null {
+  if (effectiveSeatTool !== 'agy' || override === undefined) {
+    return null;
+  }
+  if (override.agent !== undefined) {
+    return 'agy seat override must not specify an agent';
+  }
+  return override.variant !== undefined && override.variant !== 'default'
+    ? 'agy seat override must not specify a variant'
+    : null;
+}
+
+/**
+ * The agent and variant to run with. Without an override the brief's are used.
+ * With one, the brief's are inherited only between two opencode seats, and an
+ * agy seat takes none.
+ */
+function effectiveSeatFields(
+  override: AttemptSeatOverrideRecord | undefined,
+  assignment: { readonly agent?: string; readonly variant?: string },
+  tools: { readonly effective: RunnerKind; readonly brief: RunnerKind },
+): { readonly agent: string | undefined; readonly variant: string | undefined } {
+  if (override === undefined) {
+    return { agent: assignment.agent, variant: assignment.variant };
+  }
+  if (tools.effective === 'agy') {
+    return { agent: undefined, variant: undefined };
+  }
+  const inherited = tools.brief === 'opencode' ? assignment : {};
+  return { agent: override.agent ?? inherited.agent, variant: override.variant ?? inherited.variant };
 }
 
 export class DispatchAttemptUseCase implements DispatchAttemptPort {
@@ -739,6 +801,15 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
 
     const nowIso = request.nowIso ?? new Date().toISOString();
 
+    // The reservation alone chooses the runner, so an override naming another tool is refused
+    // before the selector is asked. A legacy reservation without a tool is opencode.
+    if (seatOverride?.seatTool !== undefined && seatOverride.seatTool !== reservedTool) {
+      return { outcome: 'refused', reason: 'Seat override tool does not match the reservation seat tool' };
+    }
+    // The override's tool, when it names one, replaces the brief's.
+    const briefSeatTool = parseSeatTool(manifestModelAssignment.seatTool);
+    const effectiveSeatTool = seatOverride?.seatTool ?? briefSeatTool ?? 'opencode';
+
     // O14c1: the seat's tool decides which runner kind runs the lane. The
     // frozen brief records the seat tool; a brief from before it did carries
     // an opencode seat. A selection without an implemented runner refuses
@@ -766,26 +837,29 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           reason: 'Frozen brief manifest model assignment declares no seat tool; a v2 installation never defaults to opencode',
         };
       }
-      const seatTool = manifestSeatTool ?? 'opencode';
-      const selection = this.deps.runnerSelector.selectRunner({ seatTool });
+      const selection = this.deps.runnerSelector.selectRunner({ seatTool: effectiveSeatTool });
       if (!selection.ok) {
         return { outcome: 'refused', reason: selection.reason };
       }
     }
 
-    // AG-3: the frozen brief's seat tool must match the seat tool the held
+    // AG-3: the seat tool that will run must match the seat tool the held
     // reservation was taken for; a mismatch refuses before anything is
     // written, whether or not a selector is wired. Any reservation that names
-    // a seat tool (agy or opencode) refuses a brief naming another tool; only
-    // a legacy reservation with no seat tool skips the check.
-    if (heldReservation.seatTool !== null && heldReservation.seatTool !== undefined) {
-      const briefTool = parseSeatTool(manifestModelAssignment.seatTool) ?? 'opencode';
-      if (briefTool !== heldReservation.seatTool) {
-        return {
-          outcome: 'refused',
-          reason: 'Frozen brief seat tool does not match the reservation seat tool',
-        };
-      }
+    // a seat tool (agy or opencode) refuses a dispatch running another tool.
+    if (
+      heldReservation.seatTool !== null &&
+      heldReservation.seatTool !== undefined &&
+      effectiveSeatTool !== heldReservation.seatTool
+    ) {
+      return {
+        outcome: 'refused',
+        reason: 'Frozen brief seat tool does not match the reservation seat tool',
+      };
+    }
+    const agyRefusal = agyOverrideRefusal(effectiveSeatTool, seatOverride);
+    if (agyRefusal !== null) {
+      return { outcome: 'refused', reason: agyRefusal };
     }
 
     const existingAttempt = await this.deps.attemptRepo.findAttemptById(request.attemptId);
@@ -869,6 +943,10 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         reason: 'The seat override stored with this attempt cannot be read; dispatch with a new seat override',
       };
     }
+    // The reservation alone chooses the runner, so an override naming another tool is refused.
+    if (carried.override?.seatTool !== undefined && carried.override.seatTool !== reservedTool) {
+      return { outcome: 'refused', reason: 'Seat override tool does not match the reservation seat tool' };
+    }
 
     const rawBindTool = manifestModelAssignment.seatTool;
     const seatBinding = this.bindSeat(
@@ -887,8 +965,10 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     }
 
     const effectiveModel = seatOverride?.model ?? manifestModelAssignment.model;
-    const effectiveAgent = seatOverride?.agent ?? manifestModelAssignment.agent;
-    const effectiveVariant = seatOverride?.variant ?? manifestModelAssignment.variant;
+    const { agent: effectiveAgent, variant: effectiveVariant } = effectiveSeatFields(seatOverride, manifestModelAssignment, {
+      effective: effectiveSeatTool,
+      brief: briefSeatTool ?? 'opencode',
+    });
 
     if (!effectiveModel || effectiveModel.trim() === '') {
       return { outcome: 'refused', reason: 'No model specified for dispatch' };
@@ -902,9 +982,8 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     if (this.deps.allowedSeats) {
       const rawCheckTool = manifestModelAssignment.seatTool;
       const checkTool =
-        typeof rawCheckTool === 'string' && rawCheckTool.trim() !== ''
-          ? rawCheckTool.trim()
-          : 'opencode';
+        seatOverride?.seatTool ??
+        (typeof rawCheckTool === 'string' && rawCheckTool.trim() !== '' ? rawCheckTool.trim() : 'opencode');
       let projectAllowsFreeSeats = false;
       try {
         projectAllowsFreeSeats =
@@ -932,6 +1011,13 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         return { outcome: 'refused', reason: verdict.reason };
       }
       seatPolicyFlag = verdict.useFreeSeats;
+    }
+
+    if (existingAttempt?.kind !== 'fix') {
+      const overBudget = await this.refuseOverBudget(request, effectiveModel.trim(), nowIso);
+      if (overBudget !== null) {
+        return overBudget;
+      }
     }
 
     // Durable intent first: the journal records the dispatch before the
@@ -997,13 +1083,15 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       dispatchedTimeLimitSeconds: _staleDispatchedTimeLimitSeconds,
       adoptedHeadCommit: _staleAdoptedHeadCommit,
       agyRunUsage: _staleAgyRunUsage,
+      agyGuardChecks: _staleAgyGuardChecks,
       ...previousAttemptBase
     } = existingAttempt ?? ({} as AttemptRecord);
     void _staleDispatchedTimeLimitSeconds;
     void _staleAdoptedHeadCommit;
-    // The agy-run numbers belong to one start, so an earlier start's never
-    // reach this one's record, whatever its outcome.
+    // The agy-run numbers and the guard checks belong to one start, so an
+    // earlier start's never reach this one's record, whatever its outcome.
     void _staleAgyRunUsage;
+    void _staleAgyGuardChecks;
     // SN2: the adopted head is recorded so collection treats it as the
     // expected head; a re-dispatch that adopts nothing leaves it absent.
     const adoptedHeadField = adoptedHead !== null ? { adoptedHeadCommit: adoptedHead } : {};
@@ -1083,8 +1171,10 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     } catch (error) {
       // A thrown start has an unknown outcome: a session may exist.
       const reason = `Runner startSession threw: ${error instanceof Error ? error.message : String(error)}`;
-      return this.enterReconcilingAfterUnknownStart(request, dispatchingAttempt, nowIso, reason);
+      const thrownGuardChecks = startGuardChecks(runner, request.attemptId, reservationHostName);
+      return this.enterReconcilingAfterUnknownStart(request, dispatchingAttempt, nowIso, reason, thrownGuardChecks);
     }
+    const guardChecks = startGuardChecks(runner, request.attemptId, reservationHostName);
 
     if (startResult.outcome === 'started') {
       const runnerValue = startResult.runner
@@ -1097,6 +1187,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           state: 'running',
           sessionId: startResult.sessionId,
           runner: runnerValue,
+          ...guardChecks,
           updatedAtIso: nowIso,
         },
         startResult.usage,
@@ -1116,6 +1207,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
           status: 'completed',
           sessionId: startResult.sessionId,
           detail: `Session started: ${startResult.sessionId}`,
+          ...guardChecks,
         });
       } catch {
         completedEntry = null;
@@ -1142,7 +1234,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     }
 
     if (startResult.outcome === 'unknown') {
-      return this.enterReconcilingAfterUnknownStart(request, dispatchingAttempt, nowIso, startResult.reason);
+      return this.enterReconcilingAfterUnknownStart(request, dispatchingAttempt, nowIso, startResult.reason, guardChecks);
     }
 
     if (startResult.outcome === 'blocked') {
@@ -1153,6 +1245,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         state: 'blocked',
         sessionId: null,
         runner: startResult.runner ?? dispatchingAttempt.runner ?? null,
+        ...guardChecks,
         updatedAtIso: nowIso,
       };
       // Record what ran at block time (brief-fix2 item 2a): session ids seen
@@ -1177,6 +1270,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         sessionId: null,
         detail: `Blocked: ${startResult.reason}; reservation kept until 'attempt reconcile' or 'attempt stop' resolves the worktree`,
         ...(observedSessionIds !== undefined ? { observedSessionIds } : {}),
+        ...guardChecks,
       });
       const blockedConflict = await this.saveAttemptOrConflict(blockedAttempt, true);
       if (blockedConflict) {
@@ -1194,6 +1288,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       revision: nextAttemptRevision(dispatchingAttempt),
       state: 'cancelled',
       stopReason,
+      ...guardChecks,
       updatedAtIso: nowIso,
     };
     const refusedSave = await this.saveRefusedCancelledOrSkip(cancelledAttempt, nowIso, dispatchingAttempt);
@@ -1212,6 +1307,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       sessionId: null,
       detail: startResult.reason,
       stopReason,
+      ...guardChecks,
     });
     await this.deps.journal.releaseCapacityReservation(request.attemptId, nowIso);
     return startResult.outcome === 'runner-unavailable'
@@ -1249,11 +1345,13 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     dispatchingAttempt: AttemptRecord,
     nowIso: string,
     reason: string,
+    guardChecks: Pick<AttemptRecord, 'agyGuardChecks'>,
   ): Promise<DispatchAttemptResult> {
     const reconcilingAttempt: AttemptRecord = {
       ...dispatchingAttempt,
       revision: nextAttemptRevision(dispatchingAttempt),
       state: 'reconciling',
+      ...guardChecks,
       updatedAtIso: nowIso,
     };
     // Journal the uncertain start first: a session may exist on the runner,
@@ -1272,6 +1370,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         status: 'uncertain',
         sessionId: null,
         detail: reason,
+        ...guardChecks,
       });
     } catch {
       return { outcome: 'unknown', attempt: dispatchingAttempt, reason };
@@ -1281,6 +1380,49 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       return reconcilingConflict;
     }
     return { outcome: 'unknown', attempt: reconcilingAttempt, reason };
+  }
+
+  /**
+   * The provider budget refusal of a first pass, or null when it may run. A
+   * check that throws or answers anything else is `budget-unknown`. A refusal
+   * is durable and saves no attempt, as the free-seat refusal does.
+   */
+  private async refuseOverBudget(
+    request: DispatchAttemptRequest,
+    model: string,
+    nowIso: string,
+  ): Promise<DispatchAttemptResult | null> {
+    const port = this.deps?.spendBudget;
+    const journal = this.deps?.journal;
+    if (port === undefined || journal === undefined) {
+      return null;
+    }
+    // The port reads the month from a canonical instant; a caller may give another spelling.
+    const instant = Date.parse(nowIso);
+    let answer: unknown;
+    try {
+      answer = await port.checkProvider({
+        provider: providerOfModel(model),
+        nowIso: Number.isNaN(instant) ? nowIso : new Date(instant).toISOString(),
+      });
+    } catch {
+      answer = undefined;
+    }
+    const verdict = readSpendBudgetVerdict(answer);
+    if (verdict.allowed) {
+      return null;
+    }
+    await appendJournalEntry(journal, {
+      attemptId: request.attemptId,
+      workOrderId: request.workOrderId,
+      action: 'dispatch',
+      baseCommit: request.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'refused',
+      sessionId: null,
+      detail: `Provider spend budget refused dispatch: model ${model}: ${verdict.reason}`,
+    });
+    return { outcome: 'refused', reason: verdict.reason };
   }
 
   /**
@@ -1791,6 +1933,9 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
       revision: nextAttemptRevision(base),
       state: 'cancelled',
       stopReason: cancelledAttempt.stopReason,
+      ...(cancelledAttempt.agyGuardChecks === undefined
+        ? {}
+        : { agyGuardChecks: cancelledAttempt.agyGuardChecks }),
       updatedAtIso: nowIso,
     });
     try {

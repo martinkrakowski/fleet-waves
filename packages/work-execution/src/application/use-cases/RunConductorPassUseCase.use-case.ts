@@ -58,12 +58,24 @@ import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { ReapOrphanReservationsPort } from '../ports/in/ReapOrphanReservationsPort.in-port.js';
 import type { ReconcileOrphanPullRequestsPort } from '../ports/in/ReconcileOrphanPullRequestsPort.in-port.js';
-import type { StallAttentionPort } from '../ports/out/StallAttentionPort.out-port.js';
+import type {
+  ClearReservationStallCommand,
+  ClearStallAttentionResult,
+  LoadHeldReservationsResult,
+  RaiseReservationStallCommand,
+  RaiseStallAttentionResult,
+  StallAttentionPort,
+} from '../ports/out/StallAttentionPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
-import { stalledRunsOf } from '../../domain/stall-attention.js';
+import {
+  blockedReservationStallsOf,
+  narrowRunsForReservations,
+  stalledRunsOf,
+  type BlockedReservationStall,
+} from '../../domain/stall-attention.js';
 import { DEFAULT_STALL_THRESHOLDS } from '../../domain/stall-rules.js';
 import { ConductorDriverLeaseKeeper, holdConductorLease } from './conductor-driver-lease-keeper.js';
-import { isKillallHalted } from './chain-pass-halt.js';
+import { isKillallHalted, isRequiredPassHalted } from './chain-pass-halt.js';
 import type { IsProxy } from '@fleet/shared';
 import type { KillallHaltMarkerPort } from '../ports/out/KillallHaltMarkerPort.out-port.js';
 
@@ -83,6 +95,7 @@ export const CONDUCTOR_DECIDE_CALL_KINDS = [
   'park-resume-request',
   'runner-preflight',
   'held-release',
+  'waiting-start',
   'approved-expiry',
   'attempt-read',
   'worktree-probe',
@@ -328,6 +341,12 @@ export interface RunConductorPassDependencies {
    * throw, a rejection or a timeout never fails the pass. Absent: the pass releases nothing.
    */
   readonly releaseHeldWorkOrders?: (nowIso: string) => Promise<unknown>;
+  /**
+   * The waiting start step, run once on every completed pass, halted or not (cleanup runs under a halt), after the held
+   * release and under the same deadline and swallow rules. `mayStart` answers false under any halt and when a halt
+   * marker cannot be read. Absent: the pass does nothing for waiting starts.
+   */
+  readonly startWaitingUnits?: (nowIso: string, mayStart: () => Promise<boolean>) => Promise<unknown>;
   /**
    * C2: the approved work-order expiry, run once on every completed pass that is not halted, under the
    * same deadline and swallow rules as the held release. Absent: the pass expires nothing.
@@ -1106,11 +1125,15 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
         ),
     );
     await this.reconcileStallAttention(timings);
+    await this.reconcileReservationStalls(timings);
     await this.resolveTerminalRunAttention(timings);
     await this.reconcileOrphanPullRequests(timings);
     await this.reapOrphanReservations(this.nowIso(), timings);
     if (!control.sawHalted()) {
       await this.runReleaseHeldWorkOrders(this.nowIso(), timings);
+    }
+    await this.runStartWaitingUnits(this.nowIso(), control, timings);
+    if (!control.sawHalted()) {
       await this.runExpireApprovedWorkOrders(this.nowIso(), timings);
     }
     const result: RunConductorPassResult = {
@@ -1281,6 +1304,131 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
   }
 
   /**
+   * Records one `reservation-stall` attention item per long-held empty
+   * reservation no run lists, and clears each open item whose reservation is
+   * no longer stalled (released or below threshold). Unknown reservations are
+   * left untouched. An unavailable reservation or open-list read returns
+   * without raising or clearing; every unexpected failure is swallowed.
+   */
+  private async reconcileReservationStalls(timings: DecideCallTimer): Promise<void> {
+    const port = this.deps.stallAttention;
+    if (
+      port === undefined ||
+      port.loadHeldReservations === undefined ||
+      port.listOpenReservationStalls === undefined ||
+      port.raiseReservationStall === undefined ||
+      port.clearReservationStall === undefined
+    ) {
+      return;
+    }
+    const loadHeldReservations = port.loadHeldReservations.bind(port);
+    const listOpenReservationStalls = port.listOpenReservationStalls.bind(port);
+    const raiseReservationStall = port.raiseReservationStall.bind(port);
+    const clearReservationStall = port.clearReservationStall.bind(port);
+    try {
+      const derived = await this.blockedReservationStalls(timings, loadHeldReservations);
+      if (derived === null) {
+        return;
+      }
+      const open = await timings.measure('stall-attention', async () => await listOpenReservationStalls());
+      if (open.outcome !== 'found') {
+        return;
+      }
+      await this.raiseReservationStalls(derived.stalls, open.items, timings, raiseReservationStall);
+      await this.clearReleasedReservationStalls(derived, open.items, timings, clearReservationStall);
+    } catch {
+      // Swallowed on purpose: reservation stall attention is advisory and the next pass repeats it.
+    }
+  }
+
+  private async blockedReservationStalls(
+    timings: DecideCallTimer,
+    loadHeldReservations: () => Promise<LoadHeldReservationsResult>,
+  ): Promise<{ readonly stalls: readonly BlockedReservationStall[]; readonly unknownIds: readonly string[] } | null> {
+    const loaded = await timings.measure('stall-attention', async () => await loadHeldReservations());
+    if (loaded.outcome !== 'read') {
+      return null;
+    }
+    const records = await timings.measure('run-list', async () => await this.deps.runRepo.list());
+    const narrowed = narrowRunsForReservations(loaded.reservations, records, this.proxyDetector());
+    if (narrowed.outcome !== 'narrowed') {
+      return null;
+    }
+    const derived = blockedReservationStallsOf(
+      narrowed.reservations,
+      narrowed.runs,
+      this.deps.stallAfterMinutes ?? DEFAULT_STALL_THRESHOLDS.parkedMinutes,
+      this.nowIso(),
+      this.proxyDetector(),
+    );
+    if (derived.outcome !== 'listed') {
+      return null;
+    }
+    return { stalls: derived.stalls, unknownIds: derived.unknownIds };
+  }
+
+  private async raiseReservationStalls(
+    stalls: readonly BlockedReservationStall[],
+    openItems: readonly ClearReservationStallCommand[],
+    timings: DecideCallTimer,
+    raiseReservationStall: (command: RaiseReservationStallCommand) => Promise<RaiseStallAttentionResult>,
+  ): Promise<void> {
+    const openIds = new Set(openItems.map((item) => item.reservationId));
+    const workOrderRepo = this.deps.workOrderRepo;
+    for (const stall of stalls) {
+      if (openIds.has(stall.reservationId)) {
+        continue;
+      }
+      await this.raiseReservationStallFor(stall, workOrderRepo, timings, raiseReservationStall);
+    }
+  }
+
+  private async raiseReservationStallFor(
+    stall: BlockedReservationStall,
+    workOrderRepo: Pick<WorkOrderRepositoryPort, 'findWorkOrderById'> | undefined,
+    timings: DecideCallTimer,
+    raiseReservationStall: (command: RaiseReservationStallCommand) => Promise<RaiseStallAttentionResult>,
+  ): Promise<void> {
+    const workOrderId = stall.workOrderId;
+    if (workOrderRepo === undefined || workOrderId === null) {
+      return;
+    }
+    try {
+      const workOrder = await timings.measure('work-order-read', async () =>
+        await workOrderRepo.findWorkOrderById(workOrderId),
+      );
+      if (workOrder !== null) {
+        await timings.measure('stall-attention', async () =>
+          await raiseReservationStall({
+            projectId: workOrder.projectId,
+            workOrderId,
+            reservationId: stall.reservationId,
+            slotIndex: stall.slotIndex,
+            attemptId: stall.attemptId,
+          }),
+        );
+      }
+    } catch {
+      // Unreadable work order: skip this reservation; the next pass repeats it.
+    }
+  }
+
+  private async clearReleasedReservationStalls(
+    derived: { readonly stalls: readonly BlockedReservationStall[]; readonly unknownIds: readonly string[] },
+    openItems: readonly ClearReservationStallCommand[],
+    timings: DecideCallTimer,
+    clearReservationStall: (command: ClearReservationStallCommand) => Promise<ClearStallAttentionResult>,
+  ): Promise<void> {
+    const stalledIds = new Set(derived.stalls.map((stall) => stall.reservationId));
+    const unknownIds = new Set(derived.unknownIds);
+    for (const item of openItems) {
+      if (!stalledIds.has(item.reservationId) && !unknownIds.has(item.reservationId)) {
+        await timings.measure('stall-attention', async () => await clearReservationStall(item));
+      }
+    }
+  }
+
+  /**
    * H21: flag (and label) the open conducted pull requests no live run
    * conducts. The reconciliation is interval-bound and one-at-a-time inside
    * the port; here the pass waits for it only up to the deadline, so a slow
@@ -1315,6 +1463,26 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
    */
   private async runReleaseHeldWorkOrders(nowIso: string, timings: DecideCallTimer): Promise<void> {
     await this.runBoundedStep('held-release', timings, this.deps.releaseHeldWorkOrders, nowIso);
+  }
+
+  /** The waiting start step, bounded and swallowed like the held release; both halt markers are read on each question. */
+  private async runStartWaitingUnits(nowIso: string, control: PassControl, timings: DecideCallTimer): Promise<void> {
+    const start = this.deps.startWaitingUnits;
+    // False once the pass has stopped waiting: a step that outlives its bound starts nothing more.
+    let waiting = true;
+    const mayStart = async (): Promise<boolean> => {
+      if (!waiting || control.sawHalted()) return false;
+      const halted =
+        (await isRequiredPassHalted(this.deps.halt, this.proxyDetector())) ||
+        (await isKillallHalted(this.deps.killallHalt, this.proxyDetector()));
+      // Read again: the bound may have passed while the markers were read.
+      return waiting && !halted;
+    };
+    try {
+      await this.runBoundedStep('waiting-start', timings, start && ((now) => start(now, mayStart)), nowIso);
+    } finally {
+      waiting = false;
+    }
   }
 
   /** C2: the approved work-order expiry, bounded and swallowed exactly like the held release. */

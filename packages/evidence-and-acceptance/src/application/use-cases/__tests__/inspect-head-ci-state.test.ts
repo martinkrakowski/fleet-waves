@@ -250,4 +250,32 @@ describe('InspectHeadCiStateUseCase', () => {
     expect(fake.calls[0]?.requiredContexts).toBe(UNREADABLE_REQUIRED_CONTEXTS);
     expect(fake.calls[1]).toEqual({ candidateHeadSha: HEAD });
   });
+
+  it('forwards a data attestation rule to the forge unchanged', async () => {
+    const fake = new FakeForgeEvidencePort(statusFor('pass'));
+    const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: fake, readOwnData: readOwnDataProperty });
+    const attestation = { mustPass: ['gate'] };
+    await useCase.inspectHeadCiState({ candidateHeadSha: HEAD, attestation });
+    expect(fake.calls).toEqual([{ candidateHeadSha: HEAD, attestation }]);
+  });
+
+  it('answers unreadable without calling the forge when the attestation rule is an accessor', async () => {
+    let ran = 0;
+    for (const readOwnData of [readOwnDataProperty, undefined]) {
+      const fake = new FakeForgeEvidencePort(statusFor('pass'));
+      const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: fake, ...(readOwnData ? { readOwnData } : {}) });
+      const request = { candidateHeadSha: HEAD };
+      Object.defineProperty(request, 'attestation', {
+        enumerable: true,
+        get() {
+          ran += 1;
+          throw new Error('hostile');
+        },
+      });
+      expect(await useCase.inspectHeadCiState(request)).toEqual({ candidateHeadSha: HEAD, state: 'unknown', reason: 'unreadable' });
+      expect(fake.calls).toEqual([]);
+    }
+    // Only the dependency-free read may run it, and it maps the throw.
+    expect(ran).toBe(1);
+  });
 });

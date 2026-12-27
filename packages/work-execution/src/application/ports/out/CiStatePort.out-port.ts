@@ -6,6 +6,14 @@ export type CiStateReason = 'read' | 'not-configured' | 'invalid-head' | 'unread
 export interface ReadHeadCiStateRequest {
   /** 40 lowercase hex. */
   readonly headSha: string;
+  /**
+   * Only `conductor premerge attest` sets this: every `mustPass` check must have passed, and the named
+   * commit status does not count while it is pending and was posted by `posterLogin`.
+   */
+  readonly attestation?: {
+    readonly mustPass: readonly string[];
+    readonly ignorePendingStatus?: { readonly context: string; readonly posterLogin: string };
+  };
 }
 
 export interface HeadCiStateRead {

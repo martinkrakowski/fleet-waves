@@ -408,14 +408,15 @@ describe('MergePolicyAdapter', () => {
     expect(lower.outcome).toBe('known');
   });
 
-  it('readMergePolicy accepts the resolved shadow/invalid chain-refresh modes and refuses any other value', async () => {
-    for (const mode of ['shadow', 'invalid']) {
+  it('readMergePolicy accepts the resolved shadow, invalid and off chain-refresh modes and refuses any other value', async () => {
+    for (const mode of ['shadow', 'invalid', 'off']) {
       const answer = await adapterFor(() =>
         resolved({ daemon: { intervalSeconds: 60, budgetSeconds: 45, settleSeconds: 20, chainRefresh: mode } }),
       ).readMergePolicy();
       expect([mode, answer.outcome]).toEqual([mode, 'known']);
+      expect(answer).toMatchObject({ outcome: 'known', daemon: { chainRefresh: mode } });
     }
-    for (const mode of ['live', 'SHADOW', 1, null]) {
+    for (const mode of ['live', 'SHADOW', 'OFF', 1, null]) {
       const answer = await adapterFor(() =>
         resolved({ daemon: { intervalSeconds: 60, budgetSeconds: 45, settleSeconds: 20, chainRefresh: mode } }),
       ).readMergePolicy();

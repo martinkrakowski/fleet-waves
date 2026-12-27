@@ -7,6 +7,7 @@ import "./nitro-globals.js";
 
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -220,6 +221,50 @@ describe("project probe and unregistered routes", () => {
     expect(read.status).toBe(200);
     expect(read.body.result!.outcome).toBe("found");
     expect(read.body.result!.profile!.lastProbe).not.toBeNull();
+  });
+
+  it("probes a homed host's clone on the host holding its worktrees", async () => {
+    const clone = join(tempDir, "clone");
+    execFileSync("git", ["init", "--quiet", "-b", "main", clone]);
+    const entry = { path: clone, worktreeRoot: tempDir };
+    const seedOperator = createConfiguredOperatorComposition({ stateDir: tempDir });
+    const seeded = await seedOperator.registerProjectProfile.execute(
+      registerBody("proj-homed", {
+        repository: clone,
+        clones: { "runner-1": entry, "agy-1": entry },
+      }),
+    );
+    expect(seeded.outcome).toBe("registered");
+    const base = v2Installation();
+    configureFleetApiRuntime({
+      stateDir: tempDir,
+      installation: {
+        ...base,
+        hosts: {
+          ...base.hosts,
+          "agy-1": {
+            transport: "ssh" as const,
+            sshAlias: "agy.invalid",
+            worktreeRoot: "/srv/fleet/agy-1",
+            roles: ["lane-runner"] as const,
+            runner: {
+              kind: "agy" as const,
+              agyMode: "edit-only" as const,
+              port: 46001,
+              worktreeHost: "runner-1",
+            },
+          },
+        },
+      },
+    });
+
+    const probed = await call("POST", "/v1/projects/proj-homed/probe");
+    expect(probed.status).toBe(200);
+    expect(
+      probed.body.result!.report!.checks!.find(
+        (check) => check.name === "clone-is-work-tree" && check.host === "agy-1",
+      ),
+    ).toMatchObject({ result: "pass" });
   });
 
   it("lists a project that has work orders but no profile", async () => {

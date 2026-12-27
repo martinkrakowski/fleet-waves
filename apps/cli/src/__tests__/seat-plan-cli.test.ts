@@ -494,6 +494,7 @@ describe('attempt next-seat', () => {
       id: 'att-elsewhere',
       workOrderId: 'wo-other',
       seatSelection: { ...makePrior().seatSelection!, role: 'fix', seatId: 'impl-b', model: 'acme/argon-4' },
+      runner: { ...priorOf(installation).runner!, model: 'acme/argon-4' },
       stopReason: 'rate-limited',
       createdAtIso: nowIso,
       updatedAtIso: nowIso,

@@ -91,6 +91,11 @@
   },
   {
     "method": "GET",
+    "path": "/v1/attempts/[id]/tail",
+    "envelope": "stream"
+  },
+  {
+    "method": "GET",
     "path": "/v1/attention",
     "envelope": [
       "operationId",

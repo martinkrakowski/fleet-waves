@@ -18,11 +18,15 @@ import type {
 /** The most owner items one read returns; the supplier truncates past this (ListOwnerItemsPort). */
 export const OWNER_ITEMS_READ_LIMIT = 200 as const;
 /**
- * The most owner questions one read takes, closed ones included, and so the most
- * it answers; the read never pages. A bound on untrusted input, not a limit on
- * how many questions may be asked.
+ * The most owner questions one read takes, closed ones included, and so the
+ * most it answers; the read pages the supplier in slices of
+ * `OWNER_QUESTIONS_PAGE_SIZE` up to this many total records, closed ones
+ * included. A bound on untrusted input, not a limit on how many questions may
+ * be asked.
  */
 export const OWNER_QUESTIONS_READ_LIMIT = 10_000 as const;
+/** The slice owner questions are paged in (the supplier's own page cap). */
+export const OWNER_QUESTIONS_PAGE_SIZE = 500 as const;
 /** The most refs one owner item may name (the supplier's own item limit). */
 export const OWNER_ITEM_REFS_READ_LIMIT = 16 as const;
 /** The most blocks one owner item may carry (the supplier's own item limit). */

@@ -682,8 +682,14 @@ export interface WorkspacePort {
    * GB3: discard the worktree's tracked modifications back to HEAD
    * (`git reset --hard`, no ref argument), leaving untracked files untouched.
    * Refuses before resetting when restoring a tracked path would overwrite or
-   * remove an untracked path; after resetting, verifies the untracked paths
-   * are unchanged.
+   * remove an untracked path. Also refuses with `untracked-obstructs`, changing
+   * nothing, when a folder stands at the path of a committed file or link
+   * (whatever it holds, staged files included), or a committed folder is now a
+   * link or anything else that is not a folder, holds a `.git` of its own, or
+   * is one entry in the index. Committed means in HEAD, also for a path the
+   * index no longer holds; submodules are not asked about. Without an answer to
+   * that question the result is `git-refused`. After resetting, verifies the
+   * untracked paths are unchanged.
    */
   resetWorktreeToHead?(request: ResetWorktreeToHeadRequest): Promise<ResetWorktreeToHeadResult>;
 

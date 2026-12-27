@@ -15,7 +15,17 @@ export interface RunnerPair {
 /** What a preflight checks: the runner endpoint, the runner CLI, the reserve capacity, or the probe's own time limit. */
 export type PreflightCheck = 'endpoint' | 'cli' | 'reserve' | 'timeout';
 
-export type PreflightVerdict = { readonly ok: true } | { readonly ok: false; readonly check: PreflightCheck };
+/** Why a probe was not made: a slot of the pair is reserved, or no seat that is turned on would use it. */
+export type PreflightSkip = 'reserved' | 'no-active-seat';
+
+/** Who asks: the periodic pass over every pair, or an admission that wants this pair now. */
+export type PreflightPurpose = 'pass' | 'admission';
+
+/** What a probe that was made found. */
+export type PreflightResult = { readonly ok: true } | { readonly ok: false; readonly check: PreflightCheck };
+
+/** A skipped probe is not `ok` and is no failure either: it says nothing about the pair. */
+export type PreflightVerdict = PreflightResult | { readonly ok: false; readonly skipped: PreflightSkip };
 
 /** A pair is re-admitted after this many consecutive passing preflights. */
 export const READMIT_AFTER_PASSES = 2;
@@ -47,7 +57,7 @@ export function pairKey(pair: RunnerPair): string {
 /** The next health of a pair after one preflight, and the transition (if any) to notify. */
 export function nextPairHealth(
   previous: PairHealth,
-  verdict: PreflightVerdict,
+  verdict: PreflightResult,
   nowIso: string,
 ): { readonly health: PairHealth; readonly transition: PairTransition } {
   if (previous.status === 'admitted') {

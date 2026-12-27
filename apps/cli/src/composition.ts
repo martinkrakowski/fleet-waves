@@ -59,7 +59,12 @@ import {
   AttemptArtifactAdapter,
   AttemptRepositoryAdapter,
   AttestShadowFactUseCase,
+  AdmitBriefUseCase,
+  ReportAdmissionBacklogUseCase,
   AuthorBriefUseCase,
+  BriefAdmissionStoreAdapter,
+  JudgeDoneEvidenceUseCase,
+  PinnedCommitReadAdapter,
   BriefAuthoringAdapter,
   BriefKnowledgeAdapter,
   BuildFactPackUseCase,
@@ -121,7 +126,7 @@ import {
   ReleaseStoreAdapter,
   LaneRunParkNoticeAdapter,
   ListUnregisteredProjectsUseCase,
-  OpencodeApiUsageAdapter,
+  type UsagePort,
   PrepareBriefPackageUseCase,
   PreparePullRequestFeedbackFixUseCase,
   PrepareFixAttemptUseCase,
@@ -147,6 +152,7 @@ import {
   RunnerForAttemptAdapter,
   WorkOrderRepositoryAdapter,
   WorkspaceAdapter,
+  type WorktreeRecreateAdapter,
   WorktreeExistenceAdapter,
   composeCutoverShadowEvidence,
   consumptionId,
@@ -210,6 +216,7 @@ import {
   LaneScorecardFileAdapter,
   type GateFailingFileAdapter,
   type ListStalledRunsUseCase,
+  type WatchLaneRunPort,
   type StallAttentionAdapter,
   type ReconcileOrphanPullRequestsUseCase as ReconcileOrphanPullRequestsUseCaseType,
   type ExportRunTelemetryUseCase,
@@ -227,6 +234,8 @@ import {
   type ExecutorForRecordedHostResult,
   OwnerItemsReadAdapter,
   ReadOwnerTodoUseCase,
+  listClonesOnce,
+  worktreeHostNameOf,
 } from '@fleet/work-execution';
 import { readCurrentReleaseSha } from './shadow-release-sha.js';
 
@@ -931,6 +940,8 @@ export interface FleetCliRuntime {
     readonly spendLedger: Pick<SpendLedgerPort, 'readMonth' | 'listPending' | 'clearPending'>;
     readonly mergeRecordRepository: MergeRecordRepositoryAdapter;
     readonly workspace: WorkspaceAdapter;
+    /** Reads and reverse-applies saved worktree patches on the attempt's recorded host. */
+    readonly savedEdits: WorktreeRecreateAdapter;
     /** PF2: the batched worktree existence probe the conductor pass's phantom-run guard uses. */
     readonly worktreeExistence: WorktreeExistenceAdapter;
     /** C4: the command executor of a named lane-runner host. */
@@ -947,7 +958,7 @@ export interface FleetCliRuntime {
     readonly runnerMaxLanes?: number;
     readonly attemptArtifact: AttemptArtifactAdapter;
     /** KF-15b: reads an attempt's opencode session usage from the server that ran it. */
-    readonly opencodeUsage: OpencodeApiUsageAdapter;
+    readonly opencodeUsage: UsagePort;
     readonly briefAuthoring: BriefAuthoringAdapter;
     readonly acceptanceAssessment: AcceptanceAssessmentAdapter;
     readonly acceptanceEvidence: AcceptanceEvidenceAdapter;
@@ -1008,6 +1019,10 @@ export interface FleetCliRuntime {
     readonly readSeatWorkOrder: (workOrderId: string) => ReturnType<WorkOrderRepositoryAdapter['findWorkOrderById']>;
     /** CO17c: one brief-author seat session per brief; the CLI never dispatches. */
     readonly authorBrief: AuthorBriefUseCase;
+    /** `brief admit`: one stored admission verdict per brief digest and base commit. */
+    readonly admitBrief: AdmitBriefUseCase;
+    /** `brief backlog`: the stored admission verdicts, counted; it writes nothing. */
+    readonly reportAdmissionBacklog: ReportAdmissionBacklogUseCase;
     readonly reserveExecutionCapacity: ReserveExecutionCapacityUseCase;
     readonly dispatchAttempt: DispatchAttemptUseCase;
     /** AG-5: the edit-only commit step for a recorded agy edit-only attempt. */
@@ -1086,6 +1101,8 @@ export interface FleetCliRuntime {
     /** FC12B: the audited stop port; its `auditGap` flags a missed sink write. */
     readonly requestLaneRunStop: AuditedRequestLaneRunStopPort;
     readonly inspectLaneRuns: InspectLaneRunsUseCase;
+    /** One read-only, redacted read of a lane run's output stream, for `conductor watch`. */
+    readonly watchLaneRun: WatchLaneRunPort;
     /** PT1a (SN3): the runs parked past `policy.daemon.stallAfterMinutes`, for `conductor status --stalled`. */
     readonly listStalledRuns: ListStalledRunsUseCase;
     /** PT1a (SN2): raises, refreshes and clears one `stall:<runId>` attention item per stalled run. */
@@ -1220,10 +1237,11 @@ function agyLaneRunnerHostOf(
 
 /**
  * The recorded host's agy mode (D7): edit-only commits here; full and opencode
- * lanes commit themselves. Unknown when the attempt is not recorded on a
- * current agy lane-runner host.
+ * lanes commit themselves. A host that names a `worktreeHost` is edit-only in
+ * either mode: the platform commits there. Unknown when the attempt is not
+ * recorded on a current agy lane-runner host.
  */
-function editOnlyModeOf(
+export function editOnlyModeOf(
   attempt: AttemptRecord,
   hosts: FleetInstallationModel['hosts'] | undefined,
 ): 'edit-only' | 'not-edit-only' | 'unknown' {
@@ -1232,6 +1250,7 @@ function editOnlyModeOf(
   if (hostName === undefined || hostName === '') return 'unknown';
   const host = hosts?.[hostName];
   if (host === undefined || host.runner?.kind !== 'agy') return 'unknown';
+  if (host.runner.worktreeHost !== undefined) return 'edit-only';
   return host.runner.agyMode === 'edit-only' ? 'edit-only' : 'not-edit-only';
 }
 
@@ -1621,6 +1640,23 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     prepareBriefPackage: execution.prepareBriefPackage,
   });
 
+  // The done check reads the forge, which is bound in forge mode `github` only; unbound it
+  // answers unavailable, so that check is unknown and no brief is admitted.
+  const briefAdmissionStore = new BriefAdmissionStoreAdapter({ stateDir });
+  const reportAdmissionBacklog = new ReportAdmissionBacklogUseCase({ isProxy: types.isProxy, store: briefAdmissionStore });
+  const admitBrief = new AdmitBriefUseCase({
+    isProxy: types.isProxy,
+    digestText: sha256HexDigest,
+    commitRead: new PinnedCommitReadAdapter({ executor: roleExecutors.orchestrator }),
+    doneEvidence: new JudgeDoneEvidenceUseCase({
+      workOrderRepo: workOrderRepository,
+      forgeRead,
+      laneRunRepo: laneRunRepository,
+      isProxy: types.isProxy,
+    }),
+    store: briefAdmissionStore,
+  });
+
   const reviewApiSettings = resolveApiReviewSettings(options?.env ?? process.env);
   const { conductor } = composeConductor({
     stateDir,
@@ -1706,6 +1742,11 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     heldWorkOrderRepo: execution.heldWorkOrderRepository,
     runRepo: conductor.laneRunRepository,
     runJournal: conductor.laneRunJournal,
+    // The stop port is audited and wraps its result; registration needs the result alone.
+    requestLaneRunStop: {
+      requestLaneRunStop: async (stop) => (await conductor.requestLaneRunStop.requestLaneRunStop(stop)).result,
+    },
+    newUlid: conductor.newUlid,
     attemptRepo: attemptRepository,
     executionJournal,
     computeDigest: sha256HexDigest,
@@ -1783,6 +1824,11 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     workspace,
     runnerForAttempt,
     computeDigest: sha256HexDigest,
+    worktreeHostOf: (name) =>
+      worktreeHostNameOf(
+        options?.installation?.schemaVersion === 2 ? options.installation.hosts : undefined,
+        name,
+      ),
   });
 
   const { telemetry } = composeTelemetry({
@@ -2042,7 +2088,14 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
             if (entries.length === 0) {
               return { status: 'unreadable' };
             }
-            for (const [cloneHost, clone] of entries) {
+            const installation = options?.installation;
+            const hosts = installation?.schemaVersion === 2 ? installation.hosts : undefined;
+            const listing = listClonesOnce(profile.clones, (name) => worktreeHostNameOf(hosts, name));
+            // A homed host's entry that matches nothing is a declared clone the inventory cannot read.
+            if (listing.unmatched.length > 0) {
+              return { status: 'unreadable' };
+            }
+            for (const [cloneHost, clone] of listing.listed) {
               const cloneKey = `${cloneHost}\u0000${clone.path}\u0000${clone.worktreeRoot}`;
               if (seenClones.has(cloneKey)) {
                 continue;
@@ -2414,6 +2467,8 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     execution: {
       ...execution,
       authorBrief,
+      admitBrief,
+      reportAdmissionBacklog,
       registerWorkOrder,
       closeWorkOrder,
       listStaleWorkOrders,

@@ -8,6 +8,7 @@ import {
   SETUP_SESSION_HEADER, SETUP_SESSION_STORAGE_KEY,
   callSetupOperation,
   openSetupSession,
+  readCurrentDraft,
   streamSetupDoctor,
 } from "./setup-client";
 import type { SetupStorage } from "./setup-client";
@@ -230,6 +231,7 @@ describe("calling an operation", () => {
       for (const operation of CALLS) {
         expect(await callSetupOperation(operation, {}, options)).toEqual(missing);
       }
+      expect(await readCurrentDraft(options)).toEqual(missing);
       expect(await streamSetupDoctor({}, options)).toEqual(missing);
     }
     expect(calls).toHaveLength(0);
@@ -252,7 +254,7 @@ describe("calling an operation", () => {
     }
   });
 
-  it("refuses an operation outside the five and a body that is not JSON, sending nothing", async () => {
+  it("refuses an unknown operation and a body that is not JSON, sending nothing", async () => {
     const { fetchImpl, calls } = answering(STATE);
     const options = signed(fetchImpl);
     const refused = { ok: false, reason: "refused" };
@@ -530,6 +532,98 @@ describe("what a request carries and leaves behind", () => {
   });
 });
 
+const CANDIDATE = { schemaVersion: 2, hosts: { local: { note: "candidate-value" } } };
+const SALT_SETTING = "policy.telemetry.salt";
+const CURRENT_DRAFT = { hash: "abc", kind: "current", candidate: CANDIDATE, withheld: [SALT_SETTING] };
+const CONVERTED_DRAFT = {
+  hash: "abc", kind: "converted", candidate: CANDIDATE, withheld: [],
+  isolationRequired: true, notCarried: ["shelf"],
+};
+const NO_DRAFT = { error: "no installation file" };
+
+function draft(body: string | object, status = 200) {
+  return readCurrentDraft(signed(answering(body, status).fetchImpl));
+}
+
+describe("reading the current draft", () => {
+  it("reads by GET with the session header and no body", async () => {
+    const { fetchImpl, calls } = answering(CURRENT_DRAFT);
+    await readCurrentDraft(signed(fetchImpl));
+    expect(calls.map((entry) => [entry.url, entry.init.method, entry.init.body])).toEqual([
+      ["/settings/proxy/draft", "GET", undefined],
+    ]);
+    expect(new Headers(calls[0].init.headers).get(SETUP_SESSION_HEADER)).toBe(SESSION);
+  });
+
+  it.each([CURRENT_DRAFT, CONVERTED_DRAFT])("decodes a $kind draft as the route sends it", async (answer) => {
+    expect(await draft(answer)).toEqual({ ok: true, value: answer });
+  });
+
+  it.each<[string, string | object]>([
+    ["text that does not parse", "{"], ["a null answer", "null"], ["an array answer", "[]"],
+    ["a missing hash", { ...CURRENT_DRAFT, hash: undefined }],
+    ["a null hash", { ...CURRENT_DRAFT, hash: null }],
+    ["an unknown kind", { ...CURRENT_DRAFT, kind: "refused" }],
+    ["a missing candidate", { ...CURRENT_DRAFT, candidate: undefined }],
+    ["a candidate that is an array", { ...CURRENT_DRAFT, candidate: [] }],
+    ["a null candidate", { ...CURRENT_DRAFT, candidate: null }],
+    ["a missing withheld list", { ...CURRENT_DRAFT, withheld: undefined }],
+    ["an array-like withheld list", { ...CURRENT_DRAFT, withheld: { 0: SALT_SETTING, length: 1 } }],
+    ["an unknown withheld name", { ...CURRENT_DRAFT, withheld: ["policy.other"] }],
+    ["a withheld name given twice", { ...CURRENT_DRAFT, withheld: [SALT_SETTING, SALT_SETTING] }],
+    ["an unknown key", { ...CURRENT_DRAFT, surplus: 1 }],
+    ["a conversion field on a current draft", { ...CURRENT_DRAFT, notCarried: [] }],
+    ["a conversion without its isolation mark", { ...CONVERTED_DRAFT, isolationRequired: undefined }],
+    ["an isolation mark that is false", { ...CONVERTED_DRAFT, isolationRequired: false }],
+    ["a conversion without its list", { ...CONVERTED_DRAFT, notCarried: undefined }],
+    ["a list entry that is not text", { ...CONVERTED_DRAFT, notCarried: [1] }],
+    ["a reserved key in the candidate", '{"hash":"a","kind":"current","withheld":[],"candidate":{"__proto__":{}}}'],
+    ["a nested constructor key", { ...CURRENT_DRAFT, candidate: { a: [{ constructor: 1 }] } }],
+    ["a prototype key", { ...CURRENT_DRAFT, prototype: 1 }],
+    ["a body over the byte limit", { ...CURRENT_DRAFT, hash: "a".repeat(MAX_SETUP_TEXT_BYTES) }],
+  ])("rejects a malformed draft answer: %s", async (_name, body) => {
+    expect(await draft(body)).toEqual(MALFORMED);
+  });
+
+  it.each([
+    [401, "session-expired"], [403, "refused"], [409, "conflict"], [422, "invalid"],
+    [500, "server-error"], [502, "unreachable"],
+  ])("maps a status %i answer as the state read does", async (status, reason) => {
+    expect(await draft(CURRENT_DRAFT, status)).toEqual({ ok: false, reason });
+  });
+
+  it("names a missing installation file apart from a page outside setup mode", async () => {
+    expect(await draft(NO_DRAFT, 404)).toEqual({ ok: false, reason: "no-installation-file" });
+    for (const body of [{ error: "not-found" }, { ...NO_DRAFT, surplus: 1 }, "{", "", CURRENT_DRAFT]) {
+      expect(await draft(body, 404)).toEqual({ ok: false, reason: "not-setup-mode" });
+    }
+    expect(await readCurrentDraft(signed(serving(null, 404)))).toEqual({ ok: false, reason: "not-setup-mode" });
+    expect(await call("state", NO_DRAFT, 404)).toEqual({ ok: false, reason: "not-setup-mode" });
+  });
+
+  it("sends no draft value in a request URL", async () => {
+    const { fetchImpl, calls } = answering(CURRENT_DRAFT);
+    const read = await readCurrentDraft(signed(fetchImpl));
+    if (!read.ok) {
+      throw new Error("the draft was not read");
+    }
+    const { candidate, hash, withheld } = read.value;
+    await callSetupOperation("validate", { candidate, keep: withheld }, signed(fetchImpl));
+    await callSetupOperation("write", { candidate, expectedHash: hash, keep: withheld }, signed(fetchImpl));
+    expect(calls.map((entry) => entry.url)).toEqual([
+      "/settings/proxy/draft", "/settings/proxy/validate", "/settings/proxy/write",
+    ]);
+  });
+
+  it("sends keep in the validate and write bodies", async () => {
+    const { fetchImpl, calls } = answering(VALIDATION);
+    const body = { candidate: CANDIDATE, keep: [SALT_SETTING] };
+    await callSetupOperation("validate", body, signed(fetchImpl));
+    await callSetupOperation("write", { ...body, expectedHash: "abc" }, signed(fetchImpl));
+    expect(calls.map((entry) => JSON.parse(String(entry.init.body)).keep)).toEqual([[SALT_SETTING], [SALT_SETTING]]);
+  });
+});
+
 describe("the fields the API declares", () => {
   const parse = (file: string) => {
     const url = new URL(`../../../../../${file}`, import.meta.url);
@@ -578,6 +672,12 @@ describe("the fields the API declares", () => {
     ["packages/onboarding/src/doctor/types.ts", "DoctorLine", [LINE]],
   ])("match the fixtures the client accepts: %s %s", (file, name, values) => {
     expect(declared(file, name)).toEqual([keys(...values)]);
+  });
+
+  it("match the fixtures for both draft kinds", () => {
+    const results = declared("packages/onboarding/src/current-draft.ts", "CurrentDraftResult");
+    const answered = ({ hash: _hash, withheld: _withheld, ...rest }: Record<string, unknown>) => keys(rest);
+    expect(results.slice(0, 2)).toEqual([answered(CURRENT_DRAFT), answered(CONVERTED_DRAFT)]);
   });
 
   it("match the fixtures for both write results", () => {

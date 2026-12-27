@@ -5,7 +5,7 @@
 
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -38,6 +38,88 @@ const expectCounterLines = async (counter: string, lines: number): Promise<void>
   expect(read()).toHaveLength(lines);
 };
 
+/** The folders of the detached jobs the current test started, and the processes it spawned itself. */
+const startedJobDirs = new Set<string>();
+const spawned: Array<ReturnType<typeof spawn>> = [];
+
+const spawnFakeJob = (dir: string): ReturnType<typeof spawn> => {
+  const child = spawn('sh', ['-c', 'sleep 30', 'fleet-gate-job', dir], { stdio: 'ignore', detached: true });
+  spawned.push(child);
+  return child;
+};
+
+/**
+ * The live processes of one session. A job starts under `setsid`, so the pid it records is its
+ * session id; `timeout` moves the command into its own process group but not out of the session.
+ */
+const sessionMembers = (session: number): number[] =>
+  readdirSync('/proc')
+    .filter((name) => /^\d+$/.test(name))
+    .flatMap((name) => {
+      try {
+        const stat = readFileSync(`/proc/${name}/stat`, 'utf8');
+        const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        return fields[0] !== 'Z' && Number(fields[3]) === session ? [Number(name)] : [];
+      } catch {
+        return [];
+      }
+    });
+
+const killIfAlive = (pid: number): void => {
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // It ended on its own.
+  }
+};
+
+/** Ends every job and process this test started, and waits until none is left to write into its folders. */
+const endStartedJobs = async (): Promise<void> => {
+  const deadline = Date.now() + 10_000;
+  const waitFor = async (done: () => boolean, what: string): Promise<void> => {
+    // Past the shared deadline each later wait still gets a short one of its own.
+    const until = Math.max(deadline, Date.now() + 500);
+    while (!done()) {
+      if (Date.now() > until) throw new Error(`${what} at cleanup`);
+      await sleep(20);
+    }
+  };
+  // One failure does not leave the rest running: every entry is ended, then the first error is thrown.
+  let failure: { error: unknown } | undefined;
+  const attempt = async (end: () => Promise<void>): Promise<void> => {
+    try {
+      await end();
+    } catch (error) {
+      failure ??= { error };
+    }
+  };
+  const dirs = [...startedJobDirs];
+  startedJobDirs.clear();
+  for (const child of spawned.splice(0)) {
+    await attempt(async () => {
+      if (child.pid === undefined) return;
+      killIfAlive(-child.pid);
+      await waitFor(() => child.exitCode !== null || child.signalCode !== null, `spawned process ${child.pid} still running`);
+    });
+  }
+  for (const dir of dirs) {
+    await attempt(async () => {
+      const pidFile = join(dir, 'pid');
+      // The start answers before the job has recorded its pid. A folder the test removed has no writer to wait for.
+      await waitFor(() => !existsSync(dir) || existsSync(pidFile), `no pid recorded in ${dir}`);
+      if (!existsSync(dir)) return;
+      const session = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+      if (!Number.isInteger(session) || session <= 1) throw new Error(`unreadable pid in ${dir} at cleanup`);
+      await waitFor(() => {
+        const members = sessionMembers(session);
+        members.forEach(killIfAlive);
+        return members.length === 0;
+      }, `job ${dir} still running`);
+    });
+  }
+  if (failure !== undefined) throw failure.error;
+};
+
 /** Git and probe calls are answered by a fake; the job poll, status and tail calls reach a real shell. */
 class HybridExecutor implements CommandExecutorPort {
   private readonly local = new LocalExecutor();
@@ -56,7 +138,10 @@ class HybridExecutor implements CommandExecutorPort {
     }
     if ((argv[0] === 'sh' && argv[3] === 'fleet-gate-poll') || argv[0] === 'tail') {
       this.pollCalls += 1;
-      return this.local.run(argv, options);
+      const answer = await this.local.run(argv, options);
+      // Argv of the poll: state root at 4, job ref at 5, mode at 6.
+      if (argv[6] === 'start' && answer.stdout.startsWith('RUNNING')) startedJobDirs.add(join(argv[4]!, argv[5]!));
+      return answer;
     }
     if (argv[0] === 'test') return ok('');
     if (argv[0] === 'git') {
@@ -101,18 +186,34 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     executor = new HybridExecutor();
   });
   let drainFailed = false;
-  afterEach(() => {
+  // The hook bound outruns the drain bound, so a stuck job surfaces as the named error, not a hook timeout.
+  afterEach(async () => {
+    let drainError: { error: unknown } | undefined;
+    try {
+      await endStartedJobs();
+    } catch (error) {
+      drainFailed = true;
+      drainError = { error };
+    }
     const tolerant = drainFailed;
     drainFailed = false;
-    for (const dir of [worktree, stateRoot]) {
-      try {
-        rmSync(dir, { recursive: true, force: true, maxRetries: tolerant ? 5 : 0 });
-      } catch (error) {
-        // A job that finishes late may still be writing, but only after the test already failed; a passing test never hides this.
-        if (!tolerant) throw error;
+    let removalError: { error: unknown } | undefined;
+    try {
+      for (const dir of [worktree, stateRoot]) {
+        try {
+          rmSync(dir, { recursive: true, force: true, maxRetries: tolerant ? 5 : 0 });
+        } catch (error) {
+          // A job that finishes late may still be writing, but only after the test already failed; a passing test never hides this.
+          if (!tolerant) throw error;
+        }
       }
+    } catch (error) {
+      removalError = { error };
     }
-  });
+    // The drain error is the cause of a removal error, so it is reported first.
+    const failure = drainError ?? removalError;
+    if (failure !== undefined) throw failure.error;
+  }, 20_000);
 
   const adapter = (over: { commandTimeoutMs?: number; detached?: boolean } = {}) =>
     new GatePredicateAdapter({
@@ -605,13 +706,95 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
     });
   });
 
-  describe('batched detached-job status reads (one readStatuses per pass)', () => {
-    const spawned: Array<ReturnType<typeof spawn>> = [];
-    afterEach(() => {
-      for (const child of spawned) child.kill('SIGKILL');
-      spawned.length = 0;
-    });
+  describe('static commands before tests', () => {
+    const STATIC = ['node', 'scripts/check-turbo-env.mjs'];
+    const fixture = (exitCode: number) => {
+      const marker = join(worktree, 'test-ran');
+      mkdirSync(join(worktree, 'scripts'), { recursive: true });
+      writeFileSync(join(worktree, 'scripts', 'check-turbo-env.mjs'), `await new Promise((r) => setTimeout(r, 2000)); process.exit(${exitCode});\n`);
+      const slot = join(stateRoot, 'gate-slot');
+      writeFileSync(slot, '#!/bin/sh\nexec "$@"\n', { mode: 0o755 });
+      const state = { diffCalls: 0 };
+      const subject = new GatePredicateAdapter({
+        executorForRecordedHost: () => ({
+          ok: true,
+          executor,
+          hostSpec: { transport: 'local', runner: { kind: 'opencode', port: 4096, gateSlot: { path: slot, slots: 4 } } },
+        }),
+        laneDiffCheckFor: () => ({
+          async checkLaneDiff(): Promise<LaneDiffCheckResult> {
+            state.diffCalls += 1;
+            return { outcome: 'clean' };
+          },
+        }),
+        detachedGateJobs: true,
+        gateSettleMs: 0,
+        detachedGateJobOptions: { root: join(stateRoot, 'jobs'), ptraceScopeFile: ptraceFile },
+      });
+      return { subject, state, marker, commands: [['sh', '-c', `touch "${marker}"`], STATIC] };
+    };
 
+    it('a static job still running answers pending with the tests unstarted, and never a final skipped', async () => {
+      const { subject, state, marker, commands } = fixture(0);
+      const jobKey = 'run-static-pass';
+      const jobs = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey })));
+      expect(jobs.map((job) => job.jobRef.slice(-3))).toEqual(['-c1']);
+      const gitCalls = executor.gitCalls;
+      const during = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey, knownJobs: jobs })));
+      expect(during).toHaveLength(1);
+      // The started static phase is polled alone: no commit or diff work again.
+      expect(state.diffCalls).toBe(1);
+      expect(executor.gitCalls).toBe(gitCalls);
+      expect(existsSync(marker)).toBe(false);
+
+      await sleep(2800);
+      let known = jobs;
+      let result = await subject.evaluateGatePredicates(request(commands, { jobKey, knownJobs: known }));
+      for (let pass = 0; pass < 20 && result.outcome === 'pending'; pass += 1) {
+        known = [...known, ...result.jobs.filter((job) => known.every((entry) => entry.jobRef !== job.jobRef))];
+        await sleep(200);
+        result = await subject.evaluateGatePredicates(request(commands, { jobKey, knownJobs: known }));
+      }
+      expect(result.outcome === 'evaluated' && result.results.map((entry) => entry.verdict)).toEqual(['pass', 'pass', 'pass', 'pass']);
+      expect(existsSync(marker)).toBe(true);
+    }, 20_000);
+
+    it('a static job that ends failing decides the gate with the tests skipped and never started', async () => {
+      const { subject, marker, commands } = fixture(1);
+      const jobKey = 'run-static-fail';
+      const jobs = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey })));
+      await sleep(2800);
+      const done = await subject.evaluateGatePredicates(request(commands, { jobKey, knownJobs: jobs }));
+      expect(done.outcome === 'evaluated' && done.results.map((entry) => entry.verdict)).toEqual(['pass', 'pass', 'skipped', 'fail']);
+      expect(existsSync(marker)).toBe(false);
+    }, 20_000);
+
+    it('a test job already journalled is still polled while a static command is undecided', async () => {
+      const { subject, commands } = fixture(0);
+      const jobKey = 'run-static-known-test';
+      const record = (role: string): GateJobRecord => ({
+        jobRef: `${gateJobKeyHash(jobKey)}-${role}`,
+        host: 'local',
+        startedAtIso: new Date().toISOString(),
+        deadlineIso: new Date(Date.now() + 300_000).toISOString(),
+        key: 'a'.repeat(64),
+      });
+      const jobs = jobsOf(await subject.evaluateGatePredicates(request(commands, { jobKey })));
+      const test = record('c0');
+      const dir = join(stateRoot, 'jobs', test.jobRef);
+      mkdirSync(dir, { recursive: true });
+      const child = spawnFakeJob(dir);
+      writeFileSync(join(dir, 'meta'), `${Math.floor(Date.now() / 1000)} ${Math.floor(Date.now() / 1000) + 300} run\n`);
+      writeFileSync(join(dir, 'pid'), `${child.pid}\n`);
+      await sleep(2800);
+      // The static job is gone from the host, so its result is unknown while the test job is still running.
+      rmSync(join(stateRoot, 'jobs', jobs[0]?.jobRef ?? 'missing'), { recursive: true, force: true });
+      const next = await subject.evaluateGatePredicates(request([...commands, STATIC], { jobKey, knownJobs: [...jobs, test] }));
+      expect(jobsOf(next).map((job) => job.jobRef)).toContain(test.jobRef);
+    }, 20_000);
+  });
+
+  describe('batched detached-job status reads (one readStatuses per pass)', () => {
     const jobsDir = (): string => join(stateRoot, 'jobs');
 
     /** A finished job directory whose exit record authenticates against `key`, or forges it. */
@@ -644,8 +827,7 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       const start = Math.floor(Date.now() / 1000) - 5;
       const deadline = Math.floor(Date.now() / 1000) + 300;
       writeFileSync(join(dir, 'meta'), `${start} ${deadline} run\n`);
-      const child = spawn('sh', ['-c', 'sleep 30', 'fleet-gate-job', dir], { stdio: 'ignore' });
-      spawned.push(child);
+      const child = spawnFakeJob(dir);
       writeFileSync(join(dir, 'pid'), `${child.pid}\n`);
       return {
         record: {

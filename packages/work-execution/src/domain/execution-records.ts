@@ -4,6 +4,7 @@
  * any single port module.
  */
 
+import type { AgyGuardCheckRecord } from './agy-guard-check.js';
 import type { WorkOrderStateValue } from './value-objects/WorkOrderState.vo.js';
 import type { AttemptStateValue } from './value-objects/AttemptState.vo.js';
 import type { AttemptOutcomeValue } from './value-objects/AttemptOutcome.vo.js';
@@ -474,6 +475,8 @@ export function laneWorktreeOf(attempt: {
 /** Scoped operator seat override accepted at dispatch. */
 export interface AttemptSeatOverrideRecord {
   readonly model: string;
+  /** The runner tool of the override's seat, when the override names one. Records without it stay valid. */
+  readonly seatTool?: RunnerKind;
   readonly agent?: string;
   readonly variant?: string;
   readonly reason: string;
@@ -691,6 +694,8 @@ export interface AttemptRecord {
    * so a later usage read does not need the runner. Absent means not recorded.
    */
   readonly agyRunUsage?: AgyRunUsageRecord | null;
+  /** The lane-host guard checks of the latest dispatch, in call order. Absent means none were reported. */
+  readonly agyGuardChecks?: readonly AgyGuardCheckRecord[];
   /**
    * Why the attempt stopped (S1). Absent on records written before the
    * field existed; `stopReasonOf` reads that as `unknown`.
@@ -818,6 +823,8 @@ export interface ActionJournalEntryRecord {
    * evidence only, never proof of ownership.
    */
   readonly observedSessionIds?: readonly string[];
+  /** The lane-host guard checks of the start this entry records, in call order; absent when none were reported. */
+  readonly agyGuardChecks?: readonly AgyGuardCheckRecord[];
   /**
    * Who authorised a forge action (auto-merge plan A8): `policy:autoMerge@<rev>` or
    * `policy:conductor@<rev>` for a policy grant. Absent means an owner grant.
@@ -918,4 +925,21 @@ export function readJournalPullRequestRef(
  */
 export function gateJobKey(attemptId: string, candidateHeadSha: string, gateRun: number): string {
   return gateRun === 0 ? `${attemptId}:${candidateHeadSha}` : `${attemptId}:${candidateHeadSha}/g${gateRun}`;
+}
+
+/** The accept entry recording that the one re-run of a head's slow gate was started. It names no gate job. */
+export function secondRunClaimEntryId(attemptId: string, headSha: string): string {
+  return `${attemptId}:accept:second-run:${headSha}`;
+}
+
+/** The accept entry recording that a head passed only on that re-run. It names no gate job. */
+export function secondRunPassEntryId(attemptId: string, headSha: string): string {
+  return `${attemptId}:accept:second-run-pass:${headSha}`;
+}
+
+/** True only for exactly one of the two second-run markers of this attempt, with a whole commit id. */
+export function isSecondRunMarkerEntryId(id: string, attemptId: string): boolean {
+  const head = id.slice(id.lastIndexOf(':') + 1);
+  return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(head)
+    && (id === secondRunClaimEntryId(attemptId, head) || id === secondRunPassEntryId(attemptId, head));
 }

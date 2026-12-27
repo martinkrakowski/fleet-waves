@@ -129,7 +129,6 @@ function purgeExpiredSessions(nowMs: number): void {
  * client presents to the exchange. Returns `{ sessionId, secret, scopes, actor }`,
  * or `null` when the actor or scopes fail (fail closed; the reason is never echoed).
  */
-// Seam that T6's login calls; nothing calls it yet, so no session can exist until then.
 export function registerInteractiveSession(input: {
   actor: string;
   scopes: readonly string[];

@@ -70,6 +70,8 @@ import {
   type SeatUnavailability,
   type SeatUnavailableReason,
   readSpendBudgetVerdict,
+  lookupSeatUnavailability,
+  seatUnavailabilityKey,
 } from '../../domain/seat-selection.js';
 import { providerOfModel } from '../../domain/spend-ledger.js';
 import type { SpendBudgetPort } from '../ports/out/SpendBudgetPort.out-port.js';
@@ -716,14 +718,14 @@ async function addBudgetUnavailable(
 ): Promise<void> {
   const verdicts = new Map<string, Awaited<ReturnType<typeof budgetVerdictOf>>>();
   for (const seat of input.seats) {
-    if (unavailable.has(seat.id) || input.unhealthySeatIds.includes(seat.id)) {
+    if (lookupSeatUnavailability(unavailable, seat) !== undefined || input.unhealthySeatIds.includes(seat.id)) {
       continue;
     }
     const provider = providerOfModel(seat.model);
     const verdict = verdicts.get(provider) ?? (await budgetVerdictOf(input.port, provider, input.nowIso));
     verdicts.set(provider, verdict);
     if (!verdict.allowed) {
-      unavailable.set(seat.id, { reason: verdict.reason });
+      unavailable.set(seatUnavailabilityKey(seat), { reason: verdict.reason });
     }
   }
 }
@@ -900,10 +902,10 @@ export async function gatherSeatSelectionFacts(
 
   // Busy (D6): every host of the seat's tool at its maxLanes, counting held reservations.
   const roleSeats = plan.getSeats(request.role);
-  const { busySeatIds, busyUnknown } = await busySeatIdsOf(deps, roleSeats);
-  for (const seatId of busySeatIds) {
-    if (!unavailable.has(seatId)) {
-      unavailable.set(seatId, { reason: 'busy' });
+  const { busySeats, busyUnknown } = await busySeatIdsOf(deps, [...roleSeats, ...(request.requestSeats ?? [])]);
+  for (const seat of busySeats) {
+    if (lookupSeatUnavailability(unavailable, seat) === undefined) {
+      unavailable.set(seatUnavailabilityKey(seat), { reason: 'busy' });
     }
   }
 
@@ -1071,7 +1073,7 @@ export async function gatherSeatSelectionFacts(
     }
   }
 
-  const skipped = skippedSeatsOf(roleSeats, unhealthySeatIds, unavailable);
+  const skipped = skippedSeatsOf(request.requestSeats ?? roleSeats, unhealthySeatIds, unavailable);
 
   return {
     outcome: 'ok',
@@ -1166,19 +1168,19 @@ async function raiseTicketCorruption(
 /** The busy seats (D6) of one role's seats, and whether the capacity facts were incomplete. */
 async function busySeatIdsOf(
   deps: GatherSeatSelectionDependencies,
-  roleSeats: readonly SeatPlanSeat[],
-): Promise<{ readonly busySeatIds: ReadonlySet<string>; readonly busyUnknown: boolean }> {
+  seats: readonly SeatPlanSeat[],
+): Promise<{ readonly busySeats: readonly SeatPlanSeat[]; readonly busyUnknown: boolean }> {
   const hosts = deps.hosts;
   if (hosts === undefined) {
-    return { busySeatIds: new Set(), busyUnknown: true };
+    return { busySeats: [], busyUnknown: true };
   }
   const journal = deps.executionJournal;
   if (journal === undefined) {
-    return { busySeatIds: new Set(), busyUnknown: true };
+    return { busySeats: [], busyUnknown: true };
   }
   const reservations = await readOrNull(() => journal.listActiveReservations());
   if (reservations === null) {
-    return { busySeatIds: new Set(), busyUnknown: true };
+    return { busySeats: [], busyUnknown: true };
   }
   const heldByHost = new Map<string, number>();
   for (const reservation of reservations) {
@@ -1187,9 +1189,9 @@ async function busySeatIdsOf(
     }
     heldByHost.set(reservation.hostName, (heldByHost.get(reservation.hostName) ?? 0) + 1);
   }
-  const busySeatIds = new Set<string>();
+  const busySeats = new Map<string, SeatPlanSeat>();
   let busyUnknown = false;
-  for (const seat of roleSeats) {
+  for (const seat of seats) {
     const matching = hosts.filter((host) => host.kind === seat.tool);
     if (matching.length === 0) {
       continue;
@@ -1202,10 +1204,10 @@ async function busySeatIdsOf(
       continue;
     }
     if (matching.every((host) => (heldByHost.get(host.name) ?? 0) >= (host.maxLanes ?? 0))) {
-      busySeatIds.add(seat.id);
+      busySeats.set(seatUnavailabilityKey(seat), seat);
     }
   }
-  return { busySeatIds, busyUnknown };
+  return { busySeats: [...busySeats.values()], busyUnknown };
 }
 
 /** The role's skipped seats, one entry each, cooling and observations carrying their window. */
@@ -1220,7 +1222,7 @@ function skippedSeatsOf(
       skipped.push({ id: seat.id, reason: 'unhealthy' });
       continue;
     }
-    const availability = unavailable.get(seat.id);
+    const availability = lookupSeatUnavailability(unavailable, seat);
     if (availability !== undefined) {
       skipped.push({
         id: seat.id,

@@ -21,6 +21,7 @@ import {
   selectPreMergeSeat,
   selectReviewSeat,
   selectSeat,
+  lookupSeatUnavailability,
   type SameModelFamily,
 } from '../../domain/seat-selection.js';
 import type { SeatPlanSeat } from '../../domain/value-objects/SeatPlan.vo.js';
@@ -321,7 +322,7 @@ export class PreviewSeatSelectionUseCase implements PreviewSeatSelectionPort {
       const unavailableNow =
         seat === undefined ||
         facts.unhealthySeatIds.includes(seat.id) ||
-        facts.unavailable.has(seat.id);
+        lookupSeatUnavailability(facts.unavailable, seat) !== undefined;
       if (request.kind === 'pre-merge') {
         // PMR1: the pinned pre-merge seat is re-checked against every
         // implementer attempt; a conflict, a fallback (`on`) seat, an

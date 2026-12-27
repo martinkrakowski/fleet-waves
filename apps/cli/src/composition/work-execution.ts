@@ -17,6 +17,7 @@ import { autoMergeSettingsFromLoad } from '../auto-merge-settings.js';
 import { buildWorktreeRecreate } from './worktree-recreate.js';
 
 import {
+  WorktreeRecreateAdapter,
   AcceptanceAssessmentAdapter,
   AcceptanceEvidenceAdapter,
   ActionAuthorizationAdapter,
@@ -94,6 +95,7 @@ import {
   pullStartJobId,
   PullStartLedgerFileAdapter,
   ShadowPullRunnerAdapter,
+  SpendBudgetAdapter,
   SpendLedgerFileAdapter,
   StopAttemptUseCase,
   consumptionId,
@@ -107,7 +109,6 @@ import {
   type GatherSeatSelectionRequest,
   type PreviewSeatSelectionDependencies,
   withStopAuthorityEvents,
-  type AgyRunnerAdapter,
   type AttemptArtifactAdapter,
   type AttemptRecord,
   AttemptRepositoryAdapter,
@@ -123,7 +124,7 @@ import {
   type ExecutorForRecordedHostResult,
   type ForgeActionAdapter,
   type ForgeReadAdapter,
-  type OpencodeApiUsageAdapter,
+  type UsagePort,
   type ProjectProfileReadPort,
   type ProjectProbeRecordAdapter,
   type RunnerForAttemptAdapter,
@@ -132,6 +133,7 @@ import {
   type WorkspaceAdapter,
   type resolveInstallationForgeMode,
   type resolveRunnerCapabilityProfile,
+  worktreeHostNameOf,
 } from '@fleet/work-execution';
 import { assessmentIdForAttempt } from '@fleet/evidence-and-acceptance';
 import {
@@ -320,10 +322,10 @@ export interface ComposeExecutionInput {
   readonly workspace: WorkspaceAdapter;
   readonly runner: ExecutionRunnerAdapter;
   readonly runnerForAttempt: RunnerForAttemptAdapter;
-  readonly agyRunner?: AgyRunnerAdapter;
+  readonly agyRunner?: ExecutionRunnerPort;
   readonly runnerSelector: RunnerSelectorAdapter;
   readonly attemptArtifact: AttemptArtifactAdapter;
-  readonly opencodeUsage: OpencodeApiUsageAdapter;
+  readonly opencodeUsage: UsagePort;
   readonly briefAuthoring: BriefAuthoringAdapter;
   readonly forgeAction: ForgeActionAdapter;
   readonly editOnlyModeOf: (
@@ -784,6 +786,11 @@ export function composeExecution(input: ComposeExecutionInput) {
 
   // CL2: one spend ledger instance records a row per collected attempt.
   const spendLedger = new SpendLedgerFileAdapter(stateDir === undefined ? {} : { stateDir });
+  // The provider caps over that ledger; with none configured every provider is allowed.
+  const spendBudget = new SpendBudgetAdapter({
+    ledger: spendLedger,
+    budgets: installationModel?.policy?.providerBudgets ?? [],
+  });
 
   // P0-5B: the lane usage telemetry log behind the read-only cost report.
   const laneUsageLog = new LaneUsageLogFileAdapter(stateDir === undefined ? {} : { stateDir });
@@ -962,6 +969,7 @@ export function composeExecution(input: ComposeExecutionInput) {
   const turnedOffSeats = (role: 'implementer' | 'fix' | 'reviewer', nowIso: string) =>
     turnedOffSeatsOf(seatCatalogForFreeSeats, role, nowIso);
   const commitSeatSelection = new CommitSeatSelectionUseCase({
+    spendBudget,
     profileRead,
     seatTicketRepo: seatTicketRepository,
     seatObservationRepo: commitSeatObservationRepository,
@@ -1065,6 +1073,9 @@ export function composeExecution(input: ComposeExecutionInput) {
     executionJournal,
     mergeRecordRepository,
     workspace,
+    savedEdits: new WorktreeRecreateAdapter({
+      executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
+    }),
     runner,
     runnerForAttempt,
     ...(runnerHost !== undefined ? { runnerHost } : {}),
@@ -1090,7 +1101,14 @@ export function composeExecution(input: ComposeExecutionInput) {
       profileRead,
       probe: new ProjectProbeAdapter({
         orchestrator: new LocalExecutor(),
-        executorForHost: executorForHostName,
+        // A homed host's clone is on the host holding its worktrees: probe it there.
+        executorForHost: (name) =>
+          executorForHostName(
+            worktreeHostNameOf(
+              options?.installation?.schemaVersion === 2 ? options.installation.hosts : undefined,
+              name,
+            ) ?? name,
+          ),
       }),
       probeRecord,
       verificationProcedureNames:
@@ -1167,6 +1185,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       artifactPort: attemptArtifact,
       computeDigest: sha256HexDigest,
       allowedSeats,
+      spendBudget,
       profileRead,
       processTreeTermination,
       runRepo: laneRunRepo,

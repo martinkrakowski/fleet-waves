@@ -6,6 +6,7 @@
  * repeat returns the existing notice.
  */
 
+import type { AgyGuardCheckRecord } from '../../../domain/agy-guard-check.js';
 import type { ParkCause, ParkCausesState } from '../../../domain/park-causes.js';
 import type { LaneRunParkFindingView } from '../../../domain/park-findings-view.js';
 
@@ -28,6 +29,8 @@ export interface LaneRunParkRequest {
   readonly causesState?: ParkCausesState;
   /** The closed code of a refused seat escalation journalled for this park (present on a re-raise); the adapter re-checks it. */
   readonly escalation?: string;
+  /** The last guard check of the run's newest attempt, when it was not clean; the adapter re-checks it. */
+  readonly agyGuardCheck?: AgyGuardCheckRecord;
 }
 
 /**

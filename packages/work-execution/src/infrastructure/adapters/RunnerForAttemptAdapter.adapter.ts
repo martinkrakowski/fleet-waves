@@ -46,7 +46,10 @@ import {
   type ExecutionRunnerHost,
   type SubprocessRunner,
 } from "./ExecutionRunnerAdapter.adapter.js";
-import { AgyRunnerAdapter } from "./AgyRunnerAdapter.adapter.js";
+import {
+  AgyRunnerAdapter,
+  type AgyRunnerAdapterOptions,
+} from "./AgyRunnerAdapter.adapter.js";
 
 export type { RunnerForAttemptHostSpec } from "./ConfirmRecordedHost.js";
 
@@ -120,6 +123,18 @@ export interface RunnerForAttemptAdapterOptions {
   readonly agyExecutorForHost?: (hostName: string) => CommandExecutorPort | null;
   /** AG-2: the agy-run script path for every agy host (the adapter's default when absent). */
   readonly agyRunBin?: string;
+  /** The pinned-hash guard of a named agy host's runner, for the hosts the root chooses. */
+  readonly agyGuardForHost?: (
+    hostName: string,
+  ) => Pick<AgyRunnerAdapterOptions, "guard" | "settleSeconds"> | undefined;
+  /**
+   * Lets the root put a runner around a named host's agy runner. Null refuses
+   * the host; absent keeps the agy runner as it is.
+   */
+  readonly wrapAgyRunner?: (
+    hostName: string,
+    inner: AgyRunnerAdapter,
+  ) => ExecutionRunnerPort | null;
 }
 
 /** The confirm-or-unknown refusal, naming the recorded host. */
@@ -542,8 +557,9 @@ export class RunnerForAttemptAdapter
   ): ExecutionRunnerPort | null {
     const executor = this.options.agyExecutorForHost!(name);
     if (executor === null) return null;
-    return new AgyRunnerAdapter({
+    const inner = new AgyRunnerAdapter({
       executor,
+      ...this.options.agyGuardForHost?.(name),
       hostName: name,
       ...(transport === "ssh" && spec.sshAlias !== undefined
         ? { sshAlias: spec.sshAlias }
@@ -558,5 +574,8 @@ export class RunnerForAttemptAdapter
         ? { capabilities: this.options.capabilities }
         : {}),
     });
+    return this.options.wrapAgyRunner === undefined
+      ? inner
+      : this.options.wrapAgyRunner(name, inner);
   }
 }

@@ -56,8 +56,9 @@ import {
 } from './composition.js';
 import { ProjectProfileRepositoryAdapter } from '@fleet/operator-coordination';
 import { hostsCommand, type HostsCliOptions } from './hosts.js';
-import { seatsCommand, type SeatsCliOptions } from './seats.js';
+import { seatsCommand, seatsSelectionNeedsRuntime, type SeatsCliOptions } from './seats.js';
 import { policyCommand, type PolicyCliOptions } from './policy.js';
+import { setupCommand, type SetupCliOptions } from './setup.js';
 import { initCommand, type InitCliOptions } from './init.js';
 import { projectsCommand, type ProjectsCliOptions } from './projects.js';
 import { planCommand, planHelpOnly, type PlanCliOptions } from './plan.js';
@@ -96,7 +97,7 @@ import { evidenceCommands } from './commands/evidence.js';
 import { knowledgeCommands } from './commands/knowledge.js';
 import { coordinationCommands } from './commands/coordination.js';
 import { ownerKeyCommand } from './commands/owner-key.js';
-import { questionsCommands } from './commands/questions.js';
+import { questionsCommands, MAX_LIST_JSON_BYTES } from './commands/questions.js';
 import { ownerItemsCommands, withdrawOwnerItem, type OwnerItemsCliOptions } from './commands/owner-items.js';
 import { mergeCommands } from './merge.js';
 import { relaunchCommands } from './relaunch.js';
@@ -180,6 +181,11 @@ interface ParseFlagsOptions {
    * both in `--json` and as a flag.
    */
   readonly singleSourceKeys?: ReadonlySet<string>;
+  /**
+   * The largest `--json` text this command accepts, in bytes. A larger text is
+   * refused before it is parsed.
+   */
+  readonly maxJsonBytes?: number;
 }
 
 /**
@@ -262,10 +268,13 @@ function setFlagValue(
  */
 const MAX_JSON_PAYLOAD_BYTES = 131_072;
 
-/** Refuse an oversized `--json` text before anything reads it; the message never echoes it. */
-function refuseOversizedJson(raw: string): void {
-  if (Buffer.byteLength(raw, 'utf8') > MAX_JSON_PAYLOAD_BYTES) {
-    throw new CliUsageError(`--json payload is larger than ${MAX_JSON_PAYLOAD_BYTES} bytes`);
+/**
+ * Refuse an oversized `--json` text before anything reads it; the message
+ * never echoes it.
+ */
+function refuseOversizedJson(raw: string, maxBytes: number): void {
+  if (Buffer.byteLength(raw, 'utf8') > maxBytes) {
+    throw new CliUsageError(`--json payload is larger than ${maxBytes} bytes`);
   }
 }
 
@@ -330,7 +339,7 @@ function parseFlags(tokens: readonly string[], options?: ParseFlagsOptions): Pay
       if (raw === undefined) {
         throw new CliUsageError('--json requires a JSON payload argument');
       }
-      refuseOversizedJson(raw);
+      refuseOversizedJson(raw, options?.maxJsonBytes ?? MAX_JSON_PAYLOAD_BYTES);
       if (singleJson && jsonPayload !== undefined) {
         throw new CliUsageError('Option --json must not be specified more than once.');
       }
@@ -1098,15 +1107,18 @@ fires no action and touches no coordination request.
                                  doorKind ('two-way' is the only door this
                                  CLI can answer), linkedRequestId, blocks
                                  and expiresAt
-  list [--state <s>] [--since <iso>] [--limit <n> [--before <id>]]
+  list [--state <s>] [--since <iso>] [--limit <n>] [--before <id>]
                                  list questions, optionally only one state
                                  (open, answered, rejected, expired,
                                  acknowledged) and/or asked at or after an
                                  ISO timestamp with an explicit zone
                                  (e.g. 2026-10-16T08:00:00Z or +02:00).
-                                 --limit (1 to 500) prints one page, newest
-                                 first; page.nextBefore is the --before value
-                                 of the next page, or null at the end
+                                 One page is printed, newest first: --limit
+                                 (1 to 500) sets its size and is 100 when
+                                 omitted. page.nextBefore is the --before
+                                 value of the next page, or null at the end;
+                                 --before alone reads the next page at the
+                                 default size
   digest                         print a short list of the open questions
                                  that still need the owner; takes no flags
   show <id>                      print one question's full record
@@ -1158,7 +1170,9 @@ section.
 The seats group lists the installation file's seats, checks them with the
 loader and the doctor's seat probes (seats list, seats check), and shows or
 changes policy.useFreeSeats: seats free-tier status|on|off, each change
-confirmed and compare-and-swapped.
+confirmed and compare-and-swapped. seats show prints the seat catalogue and
+seats next the seat the next selection would take, both without writing; seats
+take takes one rotation ticket and prints the seat for a review.
 
 The policy group shows or changes policy.autoMerge: policy auto-merge status|on|off,
 each change confirmed and compare-and-swapped.
@@ -1248,13 +1262,17 @@ Commands:
   work-order register|inspect|close|stale|rerun|held|drop-held
   work-order size --tier 1|2 [--model <id>] [--owned-paths <a,b>] [--changed-lines <n>] [--brief <file>] [--read-tokens <n>]
   doctor [--probe-seats] [--host <name>] [--json]
+  setup --ui [--web-port <n>]
   hosts list|add|edit|remove|rename|daemon|show
   seats list|check|free-tier [status|on|off] [--yes] | observe --seat <seatId> --outcome <outcome> (--attempt <id> | --review-request <id>) [--dry-run]
+  seats show [--json] | next --projectId <id> --role <first-pass|fix|review> [--kind <kind>] [--workOrderId <id>] [--attemptId <id>] [--round <n>] [--json]
+  seats take --role <review|pre-merge> --workOrder <id> --kind <kind> [--json]
   policy auto-merge [status|on|off] [--allow-high-risk true|false] [--on-blocked ask-owner|hold] [--yes]
   projects list|show|probe|add|adopt|edit|retire
   init [--profile single|multi] [--tools <a,b>] ... [--yes]
   state check|restore|compact
   conductor status|halt|stop|resume|start|run
+  conductor watch <runId>
   daemon tick|status|pause|resume
   sentinel invariants [--json] [--doctor]
   optimizer plan [--json]
@@ -1300,7 +1318,7 @@ Commands:
     (owner-key init --out <path> generates a 0600 Ed25519 owner key file; owner-key public --key <path> derives the public key)
   questions ask|list|show|digest|answer|sync|expire|acknowledge|wait
   owner-items add|list|resolve|withdraw
-  todo [--project <id>] [--kind <kind>] [--all] [--json]
+  todo [--project <id>] [--kind <kind>] [--all] [--json] [--digest [--since <iso>]]
   plan import|check|link-pr|declare|brief-check|list
   help | --help
 
@@ -1429,6 +1447,7 @@ export async function runCli(
   optimizerOptions?: OptimizerCliOptions,
   lifecycleOptions?: LifecycleCliOptions,
   todoOptions?: TodoCliOptions,
+  setupOptions?: SetupCliOptions,
 ): Promise<number> {
   try {
     const { stateDir, restArgv } = extractStateDirOption(
@@ -1448,6 +1467,14 @@ export async function runCli(
       io.stdout(`${HELP_TEXT}\n`);
       return 0;
     }
+    // `setup` checks the production builds and runs the local setup children
+    // itself; it never reads or composes the installation.
+    if (group === 'setup') {
+      return await setupCommand(restArgv.slice(1), io, {
+        ...setupOptions,
+        stateDir: setupOptions?.stateDir ?? stateDir,
+      });
+    }
     if (group === 'doctor') {
       return await doctorCommand(restArgv.slice(1), io, { ...doctorOptions, stateDir: doctorOptions?.stateDir ?? stateDir });
     }
@@ -1464,11 +1491,13 @@ export async function runCli(
       return await initCommand(restArgv.slice(1), io, initOptions ?? {});
     }
     // The seats group manages the free-tier flag on the shared onboarding
-    // engine; `seats observe` (SR6) alone records through the composed
-    // runtime's execution stack. A help request for it, and an
-    // already-provided recorder (tests), compose nothing.
+    // engine; `seats observe` (SR6) records through the composed runtime's
+    // execution stack, and `show`, `next` and `take` answer through it. A help
+    // request, a usage error of those three and already-provided ports (tests)
+    // compose nothing.
     if (
       group === "seats" &&
+      !seatsSelectionNeedsRuntime(restArgv.slice(1), seatsOptions) &&
       (restArgv[1] !== "observe" ||
         restArgv.length === 2 ||
         restArgv.slice(2).some(isHelpToken) ||
@@ -1649,12 +1678,12 @@ export async function runCli(
     if (group === 'projects') {
       return await projectsCommand(restArgv.slice(1), io, activeRuntime, projectsOptions ?? {});
     }
-    // `seats observe` (SR6): the only seats subcommand that records through
-    // the execution stack.
+    // The seats subcommands that need the execution stack.
     if (group === 'seats') {
       return await seatsCommand(restArgv.slice(1), io, {
         ...seatsOptions,
         recordSeatObservation: activeRuntime.execution.recordSeatObservation,
+        selection: seatsOptions?.selection ?? activeRuntime.execution,
       });
     }
     // The plan group manages imported lane plans through the composed runtime
@@ -1718,8 +1747,10 @@ export async function runCli(
         : {}),
       // A repeated page flag collects into an array, which the handler refuses.
       // A page input given by both a flag and `--json` is refused while parsing.
+      // The page payload is bounded: a larger `--json` text is refused before
+      // it is parsed.
       ...(group === 'questions' && subcommand === 'list'
-        ? { repeatableKeys: PAGE_KEYS, singleSourceKeys: PAGE_KEYS }
+        ? { repeatableKeys: PAGE_KEYS, singleSourceKeys: PAGE_KEYS, maxJsonBytes: MAX_LIST_JSON_BYTES }
         : {}),
     });
     refuseUnknownKeys(`${group} ${subcommand}`, payload);

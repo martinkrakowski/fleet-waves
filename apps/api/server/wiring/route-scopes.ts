@@ -77,6 +77,7 @@ export const MUTATION_ROUTE_RULES: ReadonlyArray<readonly [string, string, strin
   ["POST", "/v1/threads/:id/permissions", "hook"],
   ["GET", "/v1/threads/:id/permissions", "verdict"],
   ["POST", "/v1/threads/:id/permissions/:requestId/verdict", "verdict"],
+  ["GET", "/v1/attempts/:id/tail", "tail"],
   ["POST", "/v1/attempts/:id/stop", "operate"],
   // A-C: direct conductor run-control writes (operate scope)
   ["POST", "/v1/runs/halt", "operate"],

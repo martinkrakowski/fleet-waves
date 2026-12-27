@@ -7,8 +7,12 @@ import { existsSync } from 'node:fs';
 
 import { isValidBriefPackageDigest, isValidBriefProjectId } from '@fleet/evidence-and-acceptance';
 import {
+  AgyEditTransferAdapter,
   AgyGuardAdapter,
   AgyRunnerAdapter,
+  AgyRunUsageAdapter,
+  AgyWorktreeRunnerAdapter,
+  newAgyCopyState,
   AttemptArtifactAdapter,
   AttemptRepositoryAdapter,
   AttemptReviewLocator,
@@ -42,6 +46,8 @@ import {
   type UsageRoute,
   type UsageRouteRefusal,
   forgeActionPushesBranch,
+  isSafeAbsolutePath,
+  type ExecutionRunnerPort,
 } from '@fleet/work-execution';
 import type { FleetInstallationModel } from '@fleet/installation';
 import type {
@@ -340,6 +346,60 @@ export function buildAgyGuardOptions(
   };
 }
 
+/** Where the edit transfer keeps its temporary files on the host holding the worktree. */
+const AGY_TRANSFER_HOME_TEMP_DIR = '/tmp';
+
+/** Puts the runner a homed agy host needs around its agy runner; null refuses the host. */
+type WrapAgyRunner = (hostName: string, inner: AgyRunnerAdapter) => ExecutionRunnerPort | null;
+
+/**
+ * For an agy host that names a `worktreeHost`: its agy runner works on a copy
+ * of the worktree the named host holds. Every other host keeps the agy runner
+ * itself. A homed host whose named host does not resolve, or that declares no
+ * usable worktree root, gets no runner. What is known of the copies is shared
+ * by every runner this one function wraps.
+ */
+function buildAgyWrap(
+  hosts: FleetInstallationModel['hosts'] | undefined,
+  executorForHost: ExecutorForHost,
+  agyExecutorForHost: (name: string) => CommandExecutorPort | null,
+  resolvers: ReturnType<typeof buildAttemptResolvers>,
+): WrapAgyRunner {
+  const copies = newAgyCopyState();
+  return (name, inner) => {
+    const spec = hosts?.[name];
+    if (spec?.runner?.kind !== 'agy' || spec.runner.worktreeHost === undefined) {
+      return inner;
+    }
+    const home = executorForHost.executorForRecordedHost({
+      kind: 'agy',
+      remotePort: null,
+      host: spec.transport === 'ssh' ? (spec.sshAlias ?? null) : null,
+      hostName: name,
+      agent: null,
+      model: null,
+      variant: null,
+    });
+    const agy = agyExecutorForHost(name);
+    const agyRoot = spec.worktreeRoot;
+    if (!home.ok || agy === null || agyRoot === undefined || !isSafeAbsolutePath(agyRoot)) {
+      return null;
+    }
+    return new AgyWorktreeRunnerAdapter({
+      inner,
+      transfer: new AgyEditTransferAdapter({
+        home: home.executor,
+        agy,
+        homeTempDir: AGY_TRANSFER_HOME_TEMP_DIR,
+        agyRoot,
+      }),
+      agyRoot,
+      copies,
+      ...resolvers,
+    });
+  };
+}
+
 /**
  * AG-5: the agy runner of the installation's agy lane-runner host. Its
  * executor runs `bin/agy-run` on that host; its mode is the host's declared
@@ -351,7 +411,8 @@ function buildAgyRunner(
   executorForHostName: ComposeExecutionHostsInput['executorForHostName'],
   installationModel: FleetInstallationModel | undefined,
   resolvers: ReturnType<typeof buildAttemptResolvers>,
-): AgyRunnerAdapter | undefined {
+  wrapAgyRunner: WrapAgyRunner,
+): ExecutionRunnerPort | undefined {
   if (agyHost === undefined) {
     return undefined;
   }
@@ -366,7 +427,7 @@ function buildAgyRunner(
     installationModel?.hosts[agyHost.name]?.runner,
     new LocalExecutor(),
   );
-  return new AgyRunnerAdapter({
+  const inner = new AgyRunnerAdapter({
     executor: agyExecutor.executor,
     ...(guardOptions ?? {}),
     hostName: agyHost.name,
@@ -378,6 +439,7 @@ function buildAgyRunner(
     resolveWorktreePath: resolvers.resolveWorktreePath,
     resolveAttempt: resolvers.resolveAttempt,
   });
+  return wrapAgyRunner(agyHost.name, inner) ?? undefined;
 }
 
 /**
@@ -681,19 +743,22 @@ async function verifyAndPushAgyRelayHead(
 /**
  * The reviewed GitHub CLI subprocess verifies the live HEAD of the attempt's
  * own worktree before anything is pushed or merged, so a moved branch head is
- * never pushed or merged on stale readiness.
+ * never pushed or merged on stale readiness. An agy record is read from its
+ * relay instead, unless another host holds its worktree.
  */
 export function createVerifyCurrentHeadSha(deps: {
   readonly attemptRepository: BriefAttemptStore;
   readonly executorForHost: ExecutorForHost;
   readonly headRouteForExecutor: typeof headRouteForExecutor;
+  /** Whether another host holds this record's worktree; absent means none does. */
+  readonly isWorktreeHeldElsewhere?: (recorded: AttemptRunnerRecord) => boolean;
 } & VerifyHeadDeps): (branchName: string, request: ForgeActionRequest) => Promise<string> {
   return async (branchName, request) => {
     const attempt = await deps.attemptRepository.findAttemptById(request.attemptId);
     if (attempt === null) {
       throw new Error(`No attempt is recorded for ${request.attemptId}`);
     }
-    if (attempt.runner?.kind === 'agy') {
+    if (attempt.runner?.kind === 'agy' && deps.isWorktreeHeldElsewhere?.(attempt.runner) !== true) {
       return verifyAndPushAgyRelayHead(attempt, branchName, request, deps);
     }
     // H9b2: the recorded host is the truth. Every recorded runner block is
@@ -858,12 +923,26 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
     const resolved = executorForHostName(name);
     return resolved.ok ? resolved.executor : null;
   };
+  const wrapAgyRunner = buildAgyWrap(
+    installationModel?.hosts,
+    executorForHost,
+    agyExecutorForHost,
+    attemptResolvers,
+  );
   const runnerForAttempt = new RunnerForAttemptAdapter({
     hosts: options?.installation?.hosts,
     legacyRunner: runner,
     ocmRunBin,
     executor: roleExecutors.orchestrator,
     agyExecutorForHost,
+    wrapAgyRunner,
+    // Only a homed host's runner here takes its host's guard.
+    agyGuardForHost: (name) => {
+      const runnerSection = installationModel?.hosts[name]?.runner;
+      return runnerSection?.kind === 'agy' && runnerSection.worktreeHost !== undefined
+        ? buildAgyGuardOptions(runnerSection, new LocalExecutor())
+        : undefined;
+    },
     runSubprocess: options?.runSubprocess,
     ...buildRunnerProfileFields(runnerProfile),
     resolveWorktreePath: attemptResolvers.resolveWorktreePath,
@@ -872,7 +951,13 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
   // AG-5: the agy runner of the installation's agy lane-runner host. Absent
   // host or executor: no agy runner, and an agy reservation is refused as
   // runner-not-available.
-  const agyRunner = buildAgyRunner(agyHost, executorForHostName, installationModel, attemptResolvers);
+  const agyRunner = buildAgyRunner(
+    agyHost,
+    executorForHostName,
+    installationModel,
+    attemptResolvers,
+    wrapAgyRunner,
+  );
   // AG-5: the selector implements both runner kinds for dispatch. The single
   // agy runner is handed to dispatch; a second agy host is never dispatched to
   // (its recorded attempts still resolve through runnerForAttempt per host).
@@ -885,10 +970,13 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
   // installation host's alias, port and auth file, or the legacy environment
   // route. A route that cannot be built refuses, which the adapter reports as
   // `unavailable` without running anything.
-  const opencodeUsage = new OpencodeApiUsageAdapter({
-    ocmRunBin,
-    routeForAttempt: buildOpencodeRouteForAttempt(reviewLocatorRef),
-  });
+  // An agy attempt is answered from the measurement on its own record instead.
+  const opencodeUsage = new AgyRunUsageAdapter(
+    new OpencodeApiUsageAdapter({
+      ocmRunBin,
+      routeForAttempt: buildOpencodeRouteForAttempt(reviewLocatorRef),
+    }),
+  );
   // Hand-written brief files arrive per request; no default prose is assumed.
   const briefAuthoring = new BriefAuthoringAdapter();
   // The reviewed GitHub CLI subprocess behind a host-side delegate; every
@@ -910,6 +998,13 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
           timeoutMs,
         ),
       verifyCurrentHeadSha: createVerifyCurrentHeadSha({
+        isWorktreeHeldElsewhere: (recorded) => {
+          const resolved = executorForHost.executorForRecordedHost(recorded);
+          if (resolved.ok) return resolved.worktreeHostName !== undefined;
+          // A host that names a worktreeHost never reads a relay: the head check refuses with the reason.
+          const runner = options?.installation?.hosts?.[recorded.hostName?.trim() ?? '']?.runner;
+          return runner?.kind === 'agy' && runner.worktreeHost !== undefined;
+        },
         attemptRepository,
         executorForHost,
         headRouteForExecutor,

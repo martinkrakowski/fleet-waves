@@ -18,6 +18,7 @@
 
 import {
   LANE_DIFF_SECRET_PATTERNS,
+  namedSecretPatterns,
   snapshotPlainData,
   type IsProxy,
   type NamedSecretPattern,
@@ -33,17 +34,22 @@ export const WATCH_BUFFER_LIMITS = Object.freeze({
 } as const);
 
 /**
- * Global copies of the registry regexes, precompiled once at module load in
- * exact `LANE_DIFF_SECRET_PATTERNS` order so every match on a line is found
- * (the registry's own regexes carry no `g` flag). The order matters: where
- * two rules match the same span (an OpenRouter key is also an OpenAI-style
- * key) the FIRST registry rule names the redaction.
+ * Global copies of the shared regexes, precompiled once at module load so every
+ * match on a line is found (the shared regexes carry no `g` flag): all of
+ * `LANE_DIFF_SECRET_PATTERNS` first, then the list of `namedSecretPatterns()`,
+ * which accepts some forms the first one does not. Its `private-key-block` rule
+ * is left out: the first list accepts every such header, and the wider match
+ * would take the dashes into the marker. The order matters: where two
+ * rules match overlapping text (an OpenRouter key is also an OpenAI-style key)
+ * the FIRST rule in this order names the redaction.
  */
-const COMPILED_SECRET_PATTERNS: readonly NamedSecretPattern[] =
-  LANE_DIFF_SECRET_PATTERNS.map((entry) => ({
-    name: entry.name,
-    regex: new RegExp(entry.regex.source, 'g'),
-  }));
+const COMPILED_SECRET_PATTERNS: readonly NamedSecretPattern[] = [
+  ...LANE_DIFF_SECRET_PATTERNS,
+  ...namedSecretPatterns().filter((entry) => entry.name !== 'private-key-block'),
+].map((entry) => ({
+  name: entry.name,
+  regex: new RegExp(entry.regex.source, 'g'),
+}));
 
 /** One kept line of watch output: its position, redacted text and byte size. */
 export interface WatchEntry {
@@ -70,6 +76,19 @@ export type RedactWatchLineResult =
   | { readonly ok: false; readonly reason: 'non-string' };
 
 export type DetectorRefusal = { readonly ok: false; readonly reason: 'invalid-detector' };
+
+/**
+ * The result of redacting one line in the private key context of the lines
+ * before it: the redacted line and the context the next line is read in, or
+ * a refusal when the line is not a string.
+ */
+export type RedactInPemContextResult =
+  | {
+      readonly ok: true;
+      readonly line: string;
+      readonly inPem: boolean;
+    }
+  | { readonly ok: false };
 
 export type ReadWatchBufferResult =
   | { readonly ok: true; readonly buffer: WatchBuffer }
@@ -252,7 +271,7 @@ export function redactWatchLine(line: unknown): RedactWatchLineResult {
       break;
     }
     rebuilt += plain;
-    const marker = `[REDACTED:${LANE_DIFF_SECRET_PATTERNS[span.patternIndex]!.name}]`;
+    const marker = `[REDACTED:${COMPILED_SECRET_PATTERNS[span.patternIndex]!.name}]`;
     if (rebuilt.length + marker.length > budget) {
       stopped = true;
       break;
@@ -311,11 +330,15 @@ function markerBefore(line: string, anchor: number): 'begin' | 'end' | null {
  * the context, so a header evicted by the line or byte caps still leaves the retained body markers
  * that carry it. Cost: linear in the line length, each anchor a look-back of at most 64
  * characters, on top of `redactWatchLine`.
+ *
+ * Exported for the watch log planner (the writer half of the watch stream): a log append redacts
+ * its lines with the same context rule, so a private key header and the body lines that follow it
+ * are redacted as one block there too.
  */
-function redactInPemContext(
+export function redactInPemContext(
   line: unknown,
   inPem: boolean,
-): { readonly ok: true; readonly line: string; readonly inPem: boolean } | { readonly ok: false } {
+): RedactInPemContextResult {
   if (typeof line !== 'string') {
     return { ok: false };
   }

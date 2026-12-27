@@ -52,6 +52,7 @@ import {
   removeRunJournalTail,
   RUN_JOURNAL_TAIL_COMPACT_BYTES,
   RUN_JOURNAL_TAIL_COMPACT_ENTRIES,
+  RUN_JOURNAL_TAIL_MAX_LINE_BYTES,
   RUN_JOURNAL_TAIL_SUFFIX,
   type RunJournalTailRead,
 } from './run-journal-tail.js';
@@ -663,38 +664,54 @@ export class LaneRunJournalAdapter implements LaneRunJournalPort {
   /**
    * One accepted append, durable before it returns. With tail appends on, one line goes to the tail;
    * otherwise the snapshot is rewritten (folding any tail first, so the layout never drifts).
+   * A line the tail's own bound refuses goes to the snapshot instead: the append succeeds, the tail
+   * is folded away, and no entry is lost to a bound.
    * Compaction runs after the append is durable and can never change its outcome.
    */
   private async persistAppend(target: string, view: MergedView, stamped: LaneRunJournalEntryRecord): Promise<void> {
-    if (this.tailAppendEnabled) {
-      if (view.tailState === 'consumed') {
-        await removeRunJournalTail(target);
-      }
-      const existing = view.tailState === 'applied' ? view.tail : null;
-      const snapshotView = view.tailState === 'applied' ? view.entries.slice(0, view.snapshotCount) : view.entries;
-      // The snapshot file is untouched, so its cached validation stays valid.
-      await timeStateWrite('run-journal', () =>
-        appendRunJournalTailLine(target, existing, snapshotView, JSON.stringify(stamped)),
-      );
-    } else {
-      try {
-        await timeStateWrite('run-journal', () => writeSnapshot(target, [...view.entries, stamped]));
-        if (view.tail !== null) {
-          await removeRunJournalTail(target).catch(() => undefined);
-        }
-      } finally {
-        dropRunJournalReadSnapshot(target);
-      }
+    const line = JSON.stringify(stamped);
+    const fitsTailLine = Buffer.byteLength(line, 'utf8') <= RUN_JOURNAL_TAIL_MAX_LINE_BYTES;
+    if (this.tailAppendEnabled && fitsTailLine) {
+      await this.appendTailLine(target, view, line);
+      await this.compactWhenFull(target, view, stamped);
       return;
     }
-    const pending = (view.tailState === 'applied' && view.tail !== null ? view.tail.records.length : 0) + 1;
-    const pendingBytes = (view.tailState === 'applied' && view.tail !== null ? view.tail.size : 0);
-    if (pending >= RUN_JOURNAL_TAIL_COMPACT_ENTRIES || pendingBytes >= RUN_JOURNAL_TAIL_COMPACT_BYTES) {
-      try {
-        await this.compactLocked(target, [...view.entries, stamped]);
-      } catch {
-        // The append is durable and acknowledged; a failed compaction is retried by the next one.
+    await this.rewriteSnapshot(target, view, stamped);
+  }
+
+  /** One line into the tail. The snapshot file is untouched, so its cached validation stays valid. */
+  private async appendTailLine(target: string, view: MergedView, line: string): Promise<void> {
+    if (view.tailState === 'consumed') {
+      await removeRunJournalTail(target);
+    }
+    const existing = view.tailState === 'applied' ? view.tail : null;
+    const snapshotView = view.tailState === 'applied' ? view.entries.slice(0, view.snapshotCount) : view.entries;
+    await timeStateWrite('run-journal', () => appendRunJournalTailLine(target, existing, snapshotView, line));
+  }
+
+  /** The atomic snapshot rewrite: the entry lands in the snapshot and any tail is folded away. */
+  private async rewriteSnapshot(target: string, view: MergedView, stamped: LaneRunJournalEntryRecord): Promise<void> {
+    try {
+      await timeStateWrite('run-journal', () => writeSnapshot(target, [...view.entries, stamped]));
+      if (view.tail !== null) {
+        await removeRunJournalTail(target).catch(() => undefined);
       }
+    } finally {
+      dropRunJournalReadSnapshot(target);
+    }
+  }
+
+  /** Compaction once the tail is full. The append is already durable; a failed fold is retried later. */
+  private async compactWhenFull(target: string, view: MergedView, stamped: LaneRunJournalEntryRecord): Promise<void> {
+    const pending = view.tailState === 'applied' && view.tail !== null ? view.tail.records.length + 1 : 1;
+    const pendingBytes = view.tailState === 'applied' && view.tail !== null ? view.tail.size : 0;
+    if (pending < RUN_JOURNAL_TAIL_COMPACT_ENTRIES && pendingBytes < RUN_JOURNAL_TAIL_COMPACT_BYTES) {
+      return;
+    }
+    try {
+      await this.compactLocked(target, [...view.entries, stamped]);
+    } catch {
+      // The append is durable and acknowledged; a failed compaction is retried by the next one.
     }
   }
 

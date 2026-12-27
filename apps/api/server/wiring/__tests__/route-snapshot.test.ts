@@ -38,7 +38,7 @@ interface DerivedRouteSet {
 }
 
 /** Stream routes are exempt from the envelope check and must be declared here. */
-const STREAM_ROUTES: readonly string[] = ["v1/changes.get.ts"];
+const STREAM_ROUTES: readonly string[] = ["v1/changes.get.ts", "v1/attempts/[id]/tail.get.ts"];
 const STREAM_ROUTE_KEYS = new Set(STREAM_ROUTES);
 
 const METHOD_SUFFIXES = new Set(["get", "post", "patch"]);
@@ -320,12 +320,15 @@ describe("route contract snapshot (/v1)", () => {
     expect(compareSnapshots(derived.entries, snapshot)).toEqual([]);
   });
 
-  it("declares GET /v1/changes as the only streaming route", async () => {
+  it("declares GET /v1/attempts/[id]/tail and GET /v1/changes as the only streaming routes", async () => {
     const routeFiles = await collectRouteFiles(routeRoot);
     const derived = await deriveEntries(routeFiles, routeRoot);
     expect(derived.problems).toEqual([]);
     const streams = derived.entries.filter((entry) => entry.envelope === "stream");
-    expect(streams).toEqual([{ method: "GET", path: "/v1/changes", envelope: "stream" }]);
+    expect(sortEntries(streams)).toEqual([
+      { method: "GET", path: "/v1/attempts/[id]/tail", envelope: "stream" },
+      { method: "GET", path: "/v1/changes", envelope: "stream" },
+    ]);
   });
 
   it("derives a deterministic snapshot from filesystem reads alone", async () => {

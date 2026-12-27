@@ -7,6 +7,8 @@
  * reason code, and no transport or forge text reaches the caller.
  */
 
+import { types } from 'node:util';
+
 import {
   type EvidenceAssessmentRecord,
   type EvidenceArchivePort,
@@ -39,7 +41,7 @@ import {
   isValidBriefProjectId,
   receiptSubjectOf,
 } from '@fleet/evidence-and-acceptance';
-import { containsSecretShape } from '@fleet/shared';
+import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
 import type {
   FindLatestReceiptOfKindRequest,
   FindLatestReceiptOfKindResult,
@@ -47,6 +49,7 @@ import type {
   FindReviewReceiptResult,
   RecordOutOfScopeRequest,
   RecordSupersessionRequest,
+  RecordSupersessionResult,
   RecordOutOfScopeResult,
   ReReviewContext,
   ReReviewPriorFinding,
@@ -539,6 +542,31 @@ export interface ReviewRequestDelegates {
 
 function isNonEmptyTrimmed(value: unknown): boolean {
   return typeof value === 'string' && value.trim() !== '';
+}
+
+const SUPERSESSION_REQUEST_KEYS: readonly string[] = [
+  'attemptId',
+  'candidateHeadSha',
+  'receiptId',
+  'supersedingReviewKey',
+  'nowIso',
+];
+
+/** The request read once as plain data, or null when it is not exactly the declared record. */
+function supersessionRequestOf(request: unknown): RecordSupersessionRequest | null {
+  const snapshot = snapshotPlainData(request, types.isProxy);
+  if (!snapshot.ok || typeof snapshot.value !== 'object' || snapshot.value === null || Array.isArray(snapshot.value)) {
+    return null;
+  }
+  const record = snapshot.value as Readonly<Record<string, unknown>>;
+  const valid =
+    Object.keys(record).every((key) => SUPERSESSION_REQUEST_KEYS.includes(key)) &&
+    isNonEmptyTrimmed(record.attemptId) &&
+    typeof record.candidateHeadSha === 'string' && HEAD_PATTERN.test(record.candidateHeadSha) &&
+    isNonEmptyTrimmed(record.receiptId) &&
+    isNonEmptyTrimmed(record.supersedingReviewKey) &&
+    (!('nowIso' in record) || isNonEmptyTrimmed(record.nowIso));
+  return valid ? (record as unknown as RecordSupersessionRequest) : null;
 }
 
 function isReviewKind(value: unknown): boolean {
@@ -2065,30 +2093,31 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     return { outcome: 'recorded' };
   }
 
-  /** CRI C7: records the supersession fact through the delegate; any rejection, throw or missing delegate refuses. */
-  async recordSupersession(request: RecordSupersessionRequest): Promise<RecordOutOfScopeResult> {
+  /**
+   * CRI C7: records the supersession fact through the delegate. A missing delegate, a request that is not
+   * the declared plain record or a domain rejection is `refused`; a delegate that could not answer (its
+   * store unavailable, an unknown outcome or a throw) is `unavailable`.
+   */
+  async recordSupersession(request: RecordSupersessionRequest): Promise<RecordSupersessionResult> {
     const delegate = this.delegates.recordReviewSupersession;
-    try {
-      if (
-        delegate === undefined ||
-        typeof request !== 'object' || request === null ||
-        typeof request.attemptId !== 'string' || !isNonEmptyTrimmed(request.attemptId) ||
-        typeof request.candidateHeadSha !== 'string' || !HEAD_PATTERN.test(request.candidateHeadSha) ||
-        typeof request.receiptId !== 'string' || !isNonEmptyTrimmed(request.receiptId) ||
-        typeof request.supersedingReviewKey !== 'string' || !isNonEmptyTrimmed(request.supersedingReviewKey)
-      ) {
-        return { outcome: 'refused' };
-      }
-      const answered = await delegate({
-        assessmentId: assessmentIdForAttempt(request.attemptId),
-        receiptId: request.receiptId,
-        candidateHeadSha: request.candidateHeadSha,
-        supersedingReviewKey: request.supersedingReviewKey,
-        ...(request.nowIso === undefined ? {} : { nowIso: request.nowIso }),
-      });
-      return answered.outcome === 'recorded' ? { outcome: 'recorded' } : { outcome: 'refused' };
-    } catch {
+    const checked = delegate === undefined ? null : supersessionRequestOf(request);
+    if (checked === null) {
       return { outcome: 'refused' };
+    }
+    try {
+      const answered = await delegate!({
+        assessmentId: assessmentIdForAttempt(checked.attemptId),
+        receiptId: checked.receiptId,
+        candidateHeadSha: checked.candidateHeadSha,
+        supersedingReviewKey: checked.supersedingReviewKey,
+        ...(checked.nowIso === undefined ? {} : { nowIso: checked.nowIso }),
+      });
+      if (answered.outcome === 'recorded') {
+        return { outcome: 'recorded' };
+      }
+      return { outcome: answered.outcome === 'rejected' ? 'refused' : 'unavailable' };
+    } catch {
+      return { outcome: 'unavailable' };
     }
   }
 }

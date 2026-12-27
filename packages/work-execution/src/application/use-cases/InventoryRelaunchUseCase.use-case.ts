@@ -70,6 +70,8 @@ export interface InventoryRelaunchDependencies {
    * False refuses the inventory (a missing directory is not an empty installation).
    */
   readonly stateAvailable?: () => Promise<boolean>;
+  /** The host holding a homed host's worktrees: its recorded attempts own lanes listed on that host. */
+  readonly worktreeHostOf?: (hostName: string) => string | undefined;
   /** The digest used for an unrecorded worktree's lane id (12 hex of the path's digest). */
   readonly computeDigest: (text: string) => string;
 }
@@ -373,7 +375,7 @@ export class InventoryRelaunchUseCase implements InventoryRelaunchPort {
     runByAttemptId: ReadonlyMap<string, LaneRunRecord>,
   ): InternalLaneRow {
     const candidates = group.filter((attempt) => {
-      const host = recordedHostName(attempt);
+      const host = this.worktreeHostNameFor(attempt);
       return host === null || host === lane.hostName;
     });
     const conducted = candidates.filter((attempt) => runByAttemptId.has(attempt.id));
@@ -419,7 +421,7 @@ export class InventoryRelaunchUseCase implements InventoryRelaunchPort {
     // The attempt's own runner block routes the read only when it names the
     // host that listed the path; otherwise the clone's block does, so a
     // legacy record never falls back to the local executor.
-    const routing = recordedHostName(attempt) === lane.hostName && attempt.runner ? attempt.runner : lane.cloneHost;
+    const routing = this.worktreeHostNameFor(attempt) === lane.hostName && attempt.runner ? attempt.runner : lane.cloneHost;
     // A branch-proven run claims with all its attempts here; any other claim
     // is the latest attempt alone.
     const sessionOwners = ownership === 'proven' ? claims : [attempt];
@@ -439,6 +441,12 @@ export class InventoryRelaunchUseCase implements InventoryRelaunchPort {
       routing,
       branchDisproved: [],
     };
+  }
+
+  /** The host holding the attempt's worktree, or null when the record names no host. */
+  private worktreeHostNameFor(attempt: AttemptRecord): string | null {
+    const host = recordedHostName(attempt);
+    return host === null ? null : (this.deps?.worktreeHostOf?.(host) ?? host);
   }
 
   private unrecordedRow(lane: ListedLane): InternalLaneRow {

@@ -24,9 +24,11 @@ import { preMergeOutcomeOf } from '../../../domain/pre-merge-outcome.js';
 import { withMergeTrainCode } from '../../../domain/merge-train-candidate.js';
 import { mergeTrainPartnerInSight } from './merge-train-partner.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
+import { SECOND_RUN_PASS_DETAIL, recordSecondRunPass, slowRunKindOf, unownedSlowRerunOf } from './outside-owned.js';
+import type { SlowRunKind } from './outside-owned.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
-import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
+import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, PHASED_RERUN_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
 import { isCiCoveredSuite } from '../../../domain/gate-phases.js';
 import { CI_OWED_DETAIL } from '../../../domain/park-causes.js';
 import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun } from '../RequestAttemptAcceptanceUseCase.use-case.js';
@@ -854,6 +856,10 @@ async function slowGateRetryOf(
   if (await suitesInCiOf(ctx, record)) {
     return null;
   }
+  // A fix round that changed nothing at this head after failures only in unowned tests: run it once more.
+  if ((await unownedSlowRerunOf(ctx, record, entries, latest)) !== null) {
+    return acceptIntentsAtHead;
+  }
   try {
     const workOrder = await ctx.deps.workOrderRepo.findWorkOrderById(record.workOrderId);
     if (workOrder === null) {
@@ -1076,7 +1082,12 @@ async function runAcceptBody(
   }
   // GATEPHASE: the slow half of a two-phase gate runs here, after the reviews passed and before the
   // assessment. A gate that is not two-phase has nothing left to run and passes at once.
-  const slow = owed.length > 0 ? 'passed' : await runSlowGatePhase(ctx, record, latest, request, key, inCi);
+  // Read before the slow gate runs: a later failed read can then neither be lost nor leave a plain `accepted`.
+  const run: SlowRunKind = owed.length > 0 ? { kind: 'usual' } : await slowRunKindOf(ctx, record, latest, request.nowIso);
+  const slow = owed.length > 0 ? 'passed'
+    : run.kind === 'spent' ? 'failed'
+    : run.kind === 'unknown' ? 'unknown'
+    : await runSlowGatePhase(ctx, record, latest, request, key, inCi, run);
   if (slow === 'pending') {
     return { outcome: 'waiting', reason: 'gate-pending' };
   }
@@ -1133,9 +1144,16 @@ async function runAcceptBody(
   if (await haltBegan(request)) {
     return { outcome: 'waiting', reason: 'halted' };
   }
+  const secondPass = reasonCode === 'accepted' && run.kind === 'second' ? run.failedFirst : null;
+  if (secondPass !== null) {
+    detail = SECOND_RUN_PASS_DETAIL;
+  }
   const resultRefusal = await appendRunResult(ctx, request, key, result, reasonCode, detail);
   if (resultRefusal !== null) {
     return refusedResult(resultRefusal);
+  }
+  if (secondPass !== null) {
+    await recordSecondRunPass(ctx, record, latest, secondPass, request.nowIso);
   }
   return { outcome: 'acted', step: decision.step, key, result, reasonCode, ...(detail !== null ? { detail } : {}) };
 }
@@ -1163,13 +1181,14 @@ async function checksOwedToCi(ctx: AdvanceStepContext, latest: AttemptRecord): P
   });
 }
 
-/** Whether the run's gate at this head passed with only its fast phase (the `phased` gate-passed detail). */
+/** Whether the run's gate at this head passed with only its fast phase (a `phased` gate-passed detail). */
 async function gatePassedFastOnly(ctx: AdvanceStepContext, record: LaneRunRecord, headSha: string): Promise<boolean> {
   try {
     const head12 = head12Of(headSha);
     const entries = await ctx.deps.runJournal.listForRun(record.runId);
     return entries.some((entry) => {
-      if (entry.kind !== 'result' || entry.reasonCode !== 'gate-passed' || entry.detail !== PHASED_GATE_PASS_DETAIL) {
+      const fastOnly = entry.detail === PHASED_GATE_PASS_DETAIL || entry.detail === PHASED_RERUN_GATE_PASS_DETAIL;
+      if (entry.kind !== 'result' || entry.reasonCode !== 'gate-passed' || !fastOnly) {
         return false;
       }
       const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
@@ -1211,6 +1230,7 @@ async function runSlowGatePhase(
   request: AdvanceLaneRunRequest,
   key: string,
   inCi: boolean,
+  run: SlowRunKind,
 ): Promise<'passed' | 'failed' | 'pending' | 'infra' | 'unknown'> {
   const gate = ctx.deps.evaluateAttemptGate;
   if (latest.artifacts === null) {
@@ -1225,10 +1245,13 @@ async function runSlowGatePhase(
     return 'passed';
   }
   const parsedKey = parseLaneRunKey(key);
-  const gateRun = parsedKey !== null && parsedKey.kind === 'step' ? (parsedKey.retry ?? undefined) : undefined;
+  // The one re-run names no run number, so a retry or a restart reads or continues it and never starts another.
+  // One that already passed is read under the attempt that ran it; its receipts are recorded for this attempt.
+  const gatedAttemptId = run.kind === 'second' && run.storedIn !== undefined ? run.storedIn : latest.id;
+  const gateRun = run.kind !== 'second' && parsedKey !== null && parsedKey.kind === 'step' ? (parsedKey.retry ?? undefined) : undefined;
   try {
     const verdict = await gate.evaluateAttemptGate({
-      attemptId: latest.id,
+      attemptId: gatedAttemptId,
       candidateHeadSha: latest.artifacts.headCommit,
       ...(gateRun === undefined ? {} : { gateRun }),
       phase: 'slow',

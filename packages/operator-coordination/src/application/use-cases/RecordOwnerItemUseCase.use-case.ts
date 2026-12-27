@@ -4,11 +4,12 @@
  * the injected id source for the item id; createdBy is the caller's actor,
  * never the body. It is find-or-create by natural key: an item already holding
  * one of the keys with the same project and kind is returned unchanged, and a
- * key held by another kind or project is refused with the holder's id. A
- * recorded item grants nothing.
+ * key held by another kind or project is refused with the holder's id. Only a
+ * new item is refused for a direction mark in its text, and a returned item is
+ * given without marks. A recorded item grants nothing.
  */
 
-import { OwnerItem, ownerItemKeys } from '../../domain/entities/OwnerItem.js';
+import { newTextMarkError, OwnerItem, ownerItemKeys, shownOwnerItem } from '../../domain/entities/OwnerItem.js';
 import { readPlainObject } from '../../domain/record-input.js';
 import type { OwnerItemRecord } from '../../domain/owner-item-records.js';
 import {
@@ -68,7 +69,7 @@ export class RecordOwnerItemUseCase implements RecordOwnerItemPort {
     if (itemId === null) {
       return this.refuse('store', 'RecordOwnerItem the id source could not be read');
     }
-    const opened = OwnerItem.open(
+    const opened = OwnerItem.draft(
       {
         itemId,
         projectId: parsed.projectId,
@@ -89,6 +90,10 @@ export class RecordOwnerItemUseCase implements RecordOwnerItemPort {
     const existing = await this.holderOrStoreError(record);
     if (existing !== null) {
       return existing;
+    }
+    const markError = newTextMarkError(record);
+    if (markError !== null) {
+      return this.refuse('invalid', markError);
     }
 
     // 6. Save at revision 0. A held key means another writer took it between
@@ -149,7 +154,7 @@ export class RecordOwnerItemUseCase implements RecordOwnerItemPort {
   private async saveRecord(record: OwnerItemRecord): Promise<RecordOwnerItemResult> {
     try {
       const stored = await this.deps!.itemRepo.save(record, 0);
-      return { outcome: 'recorded', item: stored.item, revision: stored.revision };
+      return { outcome: 'recorded', item: shownOwnerItem(stored.item), revision: stored.revision };
     } catch (error) {
       if (error instanceof OwnerItemKeyConflictError) {
         return this.keyConflictOutcome(record, error);
@@ -191,7 +196,7 @@ export class RecordOwnerItemUseCase implements RecordOwnerItemPort {
       return null;
     }
     if (holder.item.projectId === record.projectId && holder.item.kind === record.kind) {
-      return { outcome: 'exists', item: holder.item, revision: holder.revision };
+      return { outcome: 'exists', item: shownOwnerItem(holder.item), revision: holder.revision };
     }
     return {
       outcome: 'key-held',

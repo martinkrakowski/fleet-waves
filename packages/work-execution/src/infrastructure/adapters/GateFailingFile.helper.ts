@@ -105,8 +105,12 @@ const FAILING_FILE_RULES: readonly FailingFileRule[] = [
   { pattern: ESLINT_HEADER, followedBy: ESLINT_ROW },
 ];
 
-/** Output order is the contract: each line is read once, and the first rule that names a file on it wins. */
-function collectScreened(found: string[], lines: readonly OutputLine[], worktreePath: string): void {
+/**
+ * Output order is the contract: each line is read once, and the first rule that names a file on it wins. Answers
+ * whether a line that reports a failure (any rule but a stack frame) named a file the screen refused.
+ */
+function collectScreened(found: string[], lines: readonly OutputLine[], worktreePath: string): boolean {
+  let unplaced = false;
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index] as OutputLine;
     for (const rule of FAILING_FILE_RULES) {
@@ -118,21 +122,30 @@ function collectScreened(found: string[], lines: readonly OutputLine[], worktree
         continue;
       }
       const screened = screenFailingFile(resolveCandidate(match[1], worktreePath, line.workspaceDir));
-      if (screened !== null && !isSecretShaped(screened) && !found.includes(screened)) {
+      if (screened === null || isSecretShaped(screened)) {
+        unplaced ||= rule.pattern !== VITEST_FRAME;
+      } else if (!found.includes(screened)) {
         found.push(screened);
       }
       break;
     }
   }
+  return unplaced;
 }
 
-/** Every distinct screened failing file named by `stdout` and `stderr` of the command `argv`, first-seen order; `[]` when none. */
-export function extractFailingFiles(
+export interface FailingFiles {
+  readonly files: readonly string[];
+  /** A reported failure named a file that could not be made a repo-relative path, so `files` is incomplete. */
+  readonly unplaced: boolean;
+}
+
+/** Every distinct screened failing file named by `stdout` and `stderr` of the command `argv`, first-seen order. */
+export function readFailingFiles(
   stdout: unknown,
   stderr: unknown,
   worktreePath: unknown,
   argv?: unknown,
-): readonly string[] {
+): FailingFiles {
   // Malformed inputs are refused, not tolerated: a non-string stream, a
   // non-string worktree path or a non-array argv stops extraction outright,
   // even when the remaining inputs look valid, so a partial call can never
@@ -143,17 +156,27 @@ export function extractFailingFiles(
     typeof worktreePath !== 'string' ||
     !Array.isArray(argv)
   ) {
-    return [];
+    return { files: [], unplaced: false };
   }
   try {
     const text = (stdout + '\n' + stderr).slice(0, SCAN_LIMIT_CHARS).replace(ANSI, '');
     const lines = linesOf(text, commandWorkspaceDir(argv));
     const found: string[] = [];
-    collectScreened(found, lines, worktreePath);
-    return found;
+    const unplaced = collectScreened(found, lines, worktreePath);
+    return { files: found, unplaced };
   } catch {
-    return [];
+    return { files: [], unplaced: false };
   }
+}
+
+/** The files of {@link readFailingFiles}; `[]` when none. */
+export function extractFailingFiles(
+  stdout: unknown,
+  stderr: unknown,
+  worktreePath: unknown,
+  argv?: unknown,
+): readonly string[] {
+  return readFailingFiles(stdout, stderr, worktreePath, argv).files;
 }
 
 /** The first screened failing file named by `stdout` and `stderr` of the command `argv`, or null. */

@@ -4,6 +4,7 @@ import {
   AcceptanceAssessmentAdapter,
   AcceptanceEvidenceAdapter,
   ActionAuthorizationAdapter,
+  AgySessionEventAdapter,
   AllowedSeatAdapter,
   AttemptArtifactAdapter,
   AttemptRepositoryAdapter,
@@ -21,6 +22,7 @@ import {
   ReaperFindingRepositoryAdapter,
   ForgeActionAdapter,
   OpencodeApiUsageAdapter,
+  OpencodeSessionEventAdapter,
   ConductorHaltAdapter,
   ConductorDriverLeaseAdapter,
   ConductorPassTraceAdapter,
@@ -62,6 +64,7 @@ import {
   type OwnerDecisionDelegate,
   type AttemptOwnerDecisionDelegate,
   type AttemptRecord,
+  type LaneSessionEventPort,
   type CommandExecutorPort,
   type OwnerItemsReadDelegate,
   type ConductorHaltPort,
@@ -69,10 +72,12 @@ import {
   type StopAttemptRequest,
   AuthorityEventJournalAdapter,
   type AuthorityEventSinkPort,
+  worktreeHostNameOf,
 } from "@fleet/work-execution";
 import { isSameModelFamily, underlyingModelFamily } from "@fleet/evidence-and-acceptance";
 import {
   requireValidInstallationModel,
+  resolveLiveTailContent,
   resolveSeatsPolicy,
   type FleetInstallation,
 } from "@fleet/installation";
@@ -116,6 +121,7 @@ import {
   type StopAuthorityEventContext,
 } from "@fleet/work-execution/use-cases";
 import { ProbeLimiter } from "./probe-limiter";
+import { composeSessionEvents } from "../tail/session-events";
 import { withPendingFixLimit } from "./pending-fix-guard";
 import { composePullRequestFeedbackFix } from "./pr-feedback-fix";
 import { withRunActiveRefusal, type GuardedCancelPreparedResult } from "./cancel-prepared-guard";
@@ -162,6 +168,8 @@ export interface WorkComposition {
   // GET /v1/reaper/findings: the bounded list of open findings
   listReaperFindings: ListReaperFindingsUseCase;
   listAttemptJournal: ListAttemptJournalUseCase;
+  // GET /v1/attempts/:id/tail: session events; without it only the journal is streamed
+  laneSessionEvents?: LaneSessionEventPort;
   probeProject: ProbeProjectUseCase;
   /**
    * Throttles HTTP probe requests: one in-flight probe per project and a
@@ -660,6 +668,21 @@ export function createConfiguredWorkComposition(
     ocmRunBin,
     routeForAttempt: (attempt) => usageRouteForAttempt(attemptReviewLocator, attempt),
   });
+  const liveTailContent = resolveLiveTailContent(installationModel?.policy);
+  const laneSessionEvents = composeSessionEvents({
+    opencode: new OpencodeSessionEventAdapter({
+      ocmRunBin,
+      liveTailContent,
+      routeForAttempt: (attempt) => usageRouteForAttempt(attemptReviewLocator, attempt),
+    }),
+    agy: new AgySessionEventAdapter({
+      liveTailContent,
+      executorForAttempt: (attempt) => {
+        const resolved = executorForHost.executorForRecordedHost(attempt.runner ?? null);
+        return resolved.ok ? resolved.executor : null;
+      },
+    }),
+  });
   const laneUsageLog = new LaneUsageLogFileAdapter({ stateDir });
   const spendLedger = new SpendLedgerFileAdapter({ stateDir });
   // Free-seat policy (plan F3/F5): the adapter reads the installation's seat
@@ -769,15 +792,17 @@ export function createConfiguredWorkComposition(
   return {
     installation: options?.installation,
     ...(runnerHost !== undefined ? { runnerHost } : {}),
+    laneSessionEvents,
     probeProject: new ProbeProjectUseCase({
       profileRead,
       probe: new ProjectProbeAdapter({
         orchestrator: new LocalExecutor(),
-        executorForHost: (name) =>
-          executorForInstallationHost(
-            options?.installation?.schemaVersion === 2 ? options.installation.hosts : undefined,
-            name,
-          ),
+        // A homed host's clone is on the host holding its worktrees: probe it there.
+        executorForHost: (name) => {
+          const hosts =
+            options?.installation?.schemaVersion === 2 ? options.installation.hosts : undefined;
+          return executorForInstallationHost(hosts, worktreeHostNameOf(hosts, name) ?? name);
+        },
       }),
       probeRecord,
       verificationProcedureNames:

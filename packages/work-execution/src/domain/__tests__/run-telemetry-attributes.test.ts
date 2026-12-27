@@ -85,10 +85,15 @@ const EXPECTED_KEYS = [
   'fleet.cost.basis',
   'fleet.pr.number',
   'fleet.head12',
+  'fleet.guard.call_point',
+  'fleet.guard.outcome',
+  'fleet.guard.exit_code',
+  'fleet.guard.duration_ms',
+  'fleet.guard.failed_checks',
 ] as const;
 
 describe('RUN_TELEMETRY_ATTRIBUTES', () => {
-  it('has exactly the 56 allow-listed keys in plan order', () => {
+  it('has exactly the 61 allow-listed keys in plan order', () => {
     expect(Object.keys(RUN_TELEMETRY_ATTRIBUTES)).toEqual([...EXPECTED_KEYS]);
   });
 
@@ -105,6 +110,18 @@ describe('RUN_TELEMETRY_ATTRIBUTES', () => {
 });
 
 describe('validators', () => {
+  it.each([
+    ['process-left', true],
+    ['pins-changed+process-left', true],
+    ['process-left+process-left', false],
+    ['', false],
+    ['process-left+', false],
+    ['/home/example', false],
+    [['process-left'], false],
+  ])('fleet.guard.failed_checks: %j -> %s', (value, expected) => {
+    expect(RUN_TELEMETRY_ATTRIBUTES['fleet.guard.failed_checks']?.check(value, { spanKind: 'GUARDRAIL', attributes: {} })).toBe(expected);
+  });
+
   it.each([
     ['fleet-lanes', true],
     ['Fleet', false],
@@ -211,6 +228,11 @@ function meteredLlmAttributes(): Record<string, unknown> {
 }
 
 describe('filterTelemetryAttributes', () => {
+  it('keeps the agy-run usage source on a plan-billed LLM span', () => {
+    const input = { ...meteredLlmAttributes(), 'fleet.seat.billing': 'plan', 'fleet.usage.source': 'agy-run' };
+    expect(filterTelemetryAttributes(input, 'LLM')['fleet.usage.source']).toBe('agy-run');
+  });
+
   it('keeps every key of a full metered LLM span', () => {
     const input = meteredLlmAttributes();
     const kept = filterTelemetryAttributes(input, 'LLM');

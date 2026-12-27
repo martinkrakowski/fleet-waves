@@ -1,5 +1,5 @@
 /**
- * The browser client of setup mode: the one-time session exchange and the six
+ * The browser client of setup mode: the one-time session exchange and the seven
  * proxied operations.
  *
  * Every answer and the URL fragment are read once, here, and checked before any
@@ -19,6 +19,7 @@ import type {
   SetupAnswers,
   SetupCallName,
   SetupChain,
+  SetupCurrentDraft,
   SetupDetection,
   SetupDoctorLine,
   SetupFailureReason,
@@ -28,6 +29,7 @@ import type {
   SetupState,
   SetupValidation,
   SetupWrite,
+  SetupWithheldSetting,
   SetupWriteRefusal,
 } from "./setup-types";
 
@@ -341,12 +343,62 @@ function decodeWriteRefusal(value: unknown): SetupWriteRefusal | null {
   return errors === null ? null : { reason: head.reason, currentHash: head.currentHash, errors };
 }
 
+const draftFields = { hash: { kind: "string" } } as const;
+
+const currentDraftShape = shape(
+  "web.setup.current-draft",
+  { ...draftFields, kind: { kind: "literal", value: "current" } },
+  ["candidate", "withheld"],
+);
+
+const convertedDraftShape = shape(
+  "web.setup.converted-draft",
+  {
+    ...draftFields,
+    kind: { kind: "literal", value: "converted" },
+    isolationRequired: { kind: "literal", value: true },
+  },
+  ["candidate", "withheld", "notCarried"],
+);
+
+/** The one known name, at most once; anything else refuses the list. */
+function decodeWithheld(value: unknown): readonly SetupWithheldSetting[] | null {
+  const names = listOf(value, (entry): SetupWithheldSetting | null =>
+    entry === "policy.telemetry.salt" ? entry : null,
+  );
+  return names === null || names.length > 1 ? null : names;
+}
+
+function decodeDraft(value: unknown): SetupCurrentDraft | null {
+  const head = currentDraftShape(value) ?? convertedDraftShape(value);
+  if (head === null || !isRecord(value) || !isRecord(value.candidate)) {
+    return null;
+  }
+  const { candidate } = value;
+  const withheld = decodeWithheld(value.withheld);
+  if (withheld === null) {
+    return null;
+  }
+  if (head.kind === "current") {
+    return { hash: head.hash, kind: head.kind, candidate, withheld };
+  }
+  const notCarried = textList(value.notCarried);
+  return notCarried === null
+    ? null
+    : { hash: head.hash, kind: head.kind, candidate, withheld, isolationRequired: true, notCarried };
+}
+
+const noDraftShape = shape("web.setup.no-draft", {
+  error: { kind: "literal", value: "no installation file" },
+});
+
 const DECODERS: { readonly [K in SetupCallName]: (value: unknown) => SetupAnswers[K] | null } = {
   state: decodeState,
   detect: decodeDetection,
   recommend: decodeRecommendation,
   validate: decodeValidation,
   write: (value): SetupWrite | null => writeShape(value),
+  draft: decodeDraft,
 };
 
 const doctorLineShape = shape("web.setup.doctor-line", {
@@ -561,6 +613,28 @@ async function explainWrite(response: Response, signal: AbortSignal, reason: Set
   }
 }
 
+/**
+ * A 404 of the draft read is either a missing installation file or a page
+ * outside setup mode; only the exact answer of the former is named as such.
+ */
+async function explainDraft(response: Response, signal: AbortSignal, reason: SetupFailureReason): Promise<Failure> {
+  if (response.status !== 404) {
+    return dropBody(response, signal, reason);
+  }
+  try {
+    const body = await readAnswer(response, signal, noDraftShape);
+    return fail(body.ok ? "no-installation-file" : reason);
+  } catch {
+    return fail(reason);
+  }
+}
+
+/** The operations that read more of a refused answer than its status. */
+const REFUSERS: Readonly<Partial<Record<SetupCallName, typeof dropBody>>> = {
+  write: explainWrite,
+  draft: explainDraft,
+};
+
 function decodeDoctorLine(bytes: Uint8Array): SetupDoctorLine | null {
   const text = decodeUtf8(bytes);
   const parsed = text === null ? null : parseJson(text);
@@ -693,8 +767,8 @@ export async function openSetupSession(
 // ---------------------------------------------------------------------------
 
 /**
- * One of the five operations that answer with one JSON document. `state` takes
- * no body. A `write` changes the installation file and this function asks for no
+ * One of the six operations that answer with one JSON document. `state` and
+ * `draft` take no body. A `write` changes the installation file and this function asks for no
  * confirmation: the page must open AlertBox and call it only after an explicit
  * confirm.
  */
@@ -715,10 +789,19 @@ export async function callSetupOperation<K extends SetupCallName>(
     return fail("refused");
   }
   const session = { [SETUP_SESSION_HEADER]: sessionId };
-  const init = operation === "state" ? { method: "GET", headers: session } : jsonPost(text, session);
+  const reads = operation === "state" || operation === "draft";
+  const init = reads ? { method: "GET", headers: session } : jsonPost(text, session);
   const read = (response: Response, signal: AbortSignal) => readAnswer(response, signal, DECODERS[operation]);
-  const refuse = operation === "write" ? explainWrite : dropBody;
+  const refuse = REFUSERS[operation] ?? dropBody;
   return send(options, SETUP_PROXY_PATH + operation, init, CALL_STATUS_REASONS, SETUP_CALL_TIMEOUT_MS, read, refuse);
+}
+
+/**
+ * The editable draft of the current installation file. `no-installation-file`
+ * means there is none to draft from.
+ */
+export async function readCurrentDraft(options: SetupClientOptions = {}): Promise<SetupResult<SetupCurrentDraft>> {
+  return callSetupOperation("draft", {}, options);
 }
 
 /**

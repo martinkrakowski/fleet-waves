@@ -25,6 +25,7 @@ import {
   selectReviewSeat,
   seatPlanNamesCatalogueSeats,
   selectSeat,
+  lookupSeatUnavailability,
   type SameModelFamily,
 } from '../../domain/seat-selection.js';
 import { SeatPlan, type SeatPlanSeat } from '../../domain/value-objects/SeatPlan.vo.js';
@@ -156,7 +157,7 @@ function availableCountOf(input: {
     if (
       input.facts.ineligibleSeatIds.includes(seat.id) ||
       input.facts.unhealthySeatIds.includes(seat.id) ||
-      input.facts.unavailable.has(seat.id)
+      lookupSeatUnavailability(input.facts.unavailable, seat) !== undefined
     ) {
       continue;
     }

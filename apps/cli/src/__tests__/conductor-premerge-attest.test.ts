@@ -12,7 +12,14 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { assessmentIdForAttempt, type ReviewReceiptRecord } from '@fleet/evidence-and-acceptance';
+import {
+  ForgeEvidenceAdapter,
+  InspectHeadCiStateUseCase,
+  assessmentIdForAttempt,
+  readOwnDataProperty,
+  type ReviewReceiptRecord,
+} from '@fleet/evidence-and-acceptance';
+import { CiStateAdapter } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from '../composition.js';
 import { premergeAttestCommand, readPremergeAttestFlags } from '../conductor-premerge-attest.js';
@@ -351,7 +358,8 @@ describe('conductor premerge attest refusals (exit 1)', () => {
   }[] = [
     { reason: 'not-tier-2', answers: notTier2 },
     { reason: 'head-mismatch', answers: headMismatch },
-    { reason: 'head-mismatch', answers: headNotFound },
+    { reason: 'pull-request-unreadable', answers: headNotFound },
+    { reason: 'pull-request-unreadable', answers: { pullRequest: { outcome: 'unavailable', code: 'forge-error' } } },
     { reason: 'review-not-passed', answers: reviewNotPassed },
     { reason: 'review-not-passed', answers: reviewMissing },
     { reason: 'ci-not-green', answers: ciNotGreen },
@@ -467,5 +475,111 @@ describe('conductor premerge attest refusals (exit 1)', () => {
       expect(lastOut(io)).toMatchObject({ outcome: 'refused' });
       expect(calls.recordedReceipts).toHaveLength(0);
     }
+  });
+});
+
+describe('conductor premerge attest and its own pending premerge status', () => {
+  const pass = (name: string) => ({ name, bucket: 'pass' });
+  const PENDING_PREMERGE = { name: 'premerge', bucket: 'pending' };
+  const ownStatus = { context: 'premerge', state: 'pending', creator: { login: 'example-poster' } };
+
+  interface Forge {
+    readonly checks: readonly { name: string; bucket: string }[];
+    readonly premergeCheckRuns?: number;
+    readonly statuses?: readonly unknown[];
+    /** `null` leaves the repository without a configured poster. */
+    readonly posterLogin?: string | null;
+  }
+
+  /** The attestation over the real CI read chain; only `gh` and the merge policy are fakes. */
+  async function attestOver(forge: Forge): Promise<{ reason: unknown; recorded: number }> {
+    const { runtime, calls } = makeRuntime({});
+    const pulls = [{ number: 7, state: 'open', head: { sha: HEAD } }];
+    const answer = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value) });
+    const adapter = new ForgeEvidenceAdapter({
+      owner: 'example-owner',
+      repo: 'example-repo',
+      runGh: async (args) => {
+        const path = args[1] ?? '';
+        if (args[0] === 'pr') return answer(forge.checks);
+        if (path === 'graphql') {
+          return answer({ data: { repository: { pullRequest: { reviewThreads: { totalCount: 0, nodes: [] } } } } });
+        }
+        if (path.endsWith('/pulls')) return answer(pulls);
+        if (path.includes('/check-runs?')) return answer({ total_count: forge.premergeCheckRuns ?? 0 });
+        if (path.includes('/statuses?')) return answer(forge.statuses ?? [ownStatus]);
+        return { exitCode: 1, stdout: '' };
+      },
+    });
+    const useCase = new InspectHeadCiStateUseCase({ forgeEvidence: adapter, readOwnData: readOwnDataProperty });
+    const posterLogin = forge.posterLogin === undefined ? 'example-poster' : forge.posterLogin;
+    Object.assign(runtime.conductor, {
+      ciState: new CiStateAdapter({ inspectHeadCiState: (request) => useCase.inspectHeadCiState(request) }),
+    });
+    Object.assign(runtime, {
+      installation: { forge: { mode: 'github', owner: 'example-owner', repo: 'example-repo' } },
+      daemon: {
+        mergePolicy: {
+          readMergePolicy: async () => ({
+            outcome: 'known',
+            repositories: [
+              {
+                owner: 'example-owner',
+                repo: 'example-repo',
+                requiredContexts: ['gate', 'premerge'],
+                premergePosterLogin: posterLogin,
+              },
+            ],
+          }),
+        },
+      },
+    });
+    const { io } = await runAttest(runtime, ['--run', RUN_ID, '--yes']);
+    return { reason: lastOut(io)['reason'], recorded: calls.recordedReceipts.length };
+  }
+
+  it('attests when only the own premerge status is pending', async () => {
+    expect(await attestOver({ checks: [pass('gate'), pass('build'), PENDING_PREMERGE] })).toEqual({
+      reason: 'attested',
+      recorded: 1,
+    });
+  });
+
+  const refused: readonly (readonly [string, Forge])[] = [
+    ['another check is also pending', { checks: [pass('gate'), { name: 'build', bucket: 'pending' }, PENDING_PREMERGE] }],
+    ['another check failed', { checks: [pass('gate'), { name: 'build', bucket: 'fail' }, PENDING_PREMERGE] }],
+    ['gate is missing', { checks: [pass('build'), PENDING_PREMERGE] }],
+    ['gate is missing and every listed check passed', { checks: [pass('build')] }],
+    ['gate was skipped', { checks: [{ name: 'gate', bucket: 'skipping' }, PENDING_PREMERGE] }],
+    ['gate was skipped and nothing is pending', { checks: [{ name: 'gate', bucket: 'skipping' }, pass('build')] }],
+    ['premerge is the only check', { checks: [PENDING_PREMERGE] }],
+    ['premerge failed', { checks: [pass('gate'), { name: 'premerge', bucket: 'fail' }] }],
+    ['premerge is a check run', { checks: [pass('gate'), PENDING_PREMERGE], premergeCheckRuns: 1 }],
+    ['a check run shares the name', { checks: [pass('gate'), pass('premerge'), PENDING_PREMERGE], premergeCheckRuns: 1 }],
+    [
+      'someone else posted the pending status',
+      { checks: [pass('gate'), PENDING_PREMERGE], statuses: [{ ...ownStatus, creator: { login: 'example-other' } }] },
+    ],
+    [
+      'the latest premerge status is no longer pending',
+      { checks: [pass('gate'), PENDING_PREMERGE], statuses: [{ ...ownStatus, state: 'failure' }, ownStatus] },
+    ],
+    ['no poster is configured', { checks: [pass('gate'), PENDING_PREMERGE], posterLogin: null }],
+  ];
+
+  it.each(refused)('refuses with ci-not-green when %s', async (_title, forge) => {
+    expect(await attestOver(forge)).toEqual({ reason: 'ci-not-green', recorded: 0 });
+  });
+
+  it('gives a rejected pull request read its own reason', async () => {
+    const { runtime, calls } = makeRuntime({});
+    Object.assign(runtime.execution.forgeRead, {
+      readPullRequest: async () => {
+        throw new Error('forge not configured');
+      },
+    });
+    const { io } = await runAttest(runtime, ['--run', RUN_ID, '--yes']);
+    expect(lastOut(io)).toEqual({ outcome: 'refused', reason: 'pull-request-unreadable', runId: RUN_ID });
+    expect(calls.recordedReceipts).toHaveLength(0);
   });
 });

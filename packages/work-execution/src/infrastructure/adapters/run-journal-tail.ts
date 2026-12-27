@@ -10,12 +10,17 @@
  *    the unlink and this read), so the tail adds nothing;
  *  - `mismatch`: neither; the caller retries and then fails closed.
  * One trailing unterminated line is a torn append that was never acknowledged and is ignored.
+ *
+ * Every line is bounded: the file as a whole, and each line (header or entry) on its own bytes. A
+ * line over the bound is refused before it is parsed.
  */
 
 import { constants as fsConstants, promises as fs } from 'node:fs';
+import { types } from 'node:util';
+
+import { createCodec } from '@fleet/shared';
 
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
-import { readExactPlainRecord } from '../../domain/plain-record-reads.js';
 import {
   StateFileUnknownVersionError,
   StateFileUnreadableReadOnlyError,
@@ -29,8 +34,32 @@ export const RUN_JOURNAL_TAIL_COMPACT_ENTRIES = 512;
 export const RUN_JOURNAL_TAIL_COMPACT_BYTES = 4 * 1024 * 1024;
 /** A tail beyond this is unreadable; compaction keeps it far below. */
 export const RUN_JOURNAL_TAIL_MAX_BYTES = 16 * 1024 * 1024;
-const TAIL_MAX_LINE_BYTES = 64 * 1024;
+/**
+ * The bound of one tail line, header or entry. It is measured on the line's own bytes, without its
+ * terminator: the writer and the reader take the same measure, so one exact-bound line is written
+ * and read alike.
+ */
+export const RUN_JOURNAL_TAIL_MAX_LINE_BYTES = 64 * 1024;
 const TAIL_VERSION = 1;
+
+/**
+ * The tail header's own schema. The header line is decoded once, here, at the boundary: the exact
+ * three keys, the known version, a non-negative safe integer count and a bounded last entry id.
+ * An unknown key, a reserved key, a missing field or a wrong type is refused by the schema.
+ */
+const TAIL_HEADER_CODEC = createCodec(
+  'work-execution.run-journal-tail-header',
+  {
+    kind: 'object',
+    exact: true,
+    fields: {
+      tailVersion: { kind: 'literal', value: TAIL_VERSION },
+      baseCount: { kind: 'integer', min: 0 },
+      baseLastEntryId: { kind: 'nullable', of: { kind: 'string', maxLength: 512 } },
+    },
+  },
+  { isProxy: types.isProxy },
+);
 
 export interface RunJournalTailHeader {
   readonly baseCount: number;
@@ -55,6 +84,12 @@ export function encodeRunJournalTailHeader(header: RunJournalTailHeader): string
   return `${JSON.stringify({ tailVersion: TAIL_VERSION, baseCount: header.baseCount, baseLastEntryId: header.baseLastEntryId })}\n`;
 }
 
+/**
+ * The header line, decoded through the tail header's schema. Null when the line is not a valid
+ * header: malformed JSON, a missing or mistyped field, an unknown or reserved key, a version this
+ * build does not know, or a base that disagrees with itself (an empty base has no last entry id, a
+ * non-empty one names it).
+ */
 function parseHeader(line: string): RunJournalTailHeader | null {
   let raw: unknown;
   try {
@@ -62,22 +97,18 @@ function parseHeader(line: string): RunJournalTailHeader | null {
   } catch {
     return null;
   }
-  const record = readExactPlainRecord(raw, ['tailVersion', 'baseCount', 'baseLastEntryId']);
-  if (record === null || record['tailVersion'] !== TAIL_VERSION) {
+  const decoded = TAIL_HEADER_CODEC.decode(raw);
+  if (!decoded.ok) {
     return null;
   }
-  const count = record['baseCount'];
-  const last = record['baseLastEntryId'];
-  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
+  const { baseCount, baseLastEntryId } = decoded.value;
+  if ((baseCount === 0) !== (baseLastEntryId === null)) {
     return null;
   }
-  if (last !== null && (typeof last !== 'string' || last.length === 0 || last.length > 512)) {
+  if (baseLastEntryId !== null && baseLastEntryId.length === 0) {
     return null;
   }
-  if ((count === 0) !== (last === null)) {
-    return null;
-  }
-  return { baseCount: count, baseLastEntryId: last };
+  return { baseCount, baseLastEntryId };
 }
 
 /** Pure: parse tail bytes. Throws the store's refusal errors; never returns a partial list. */
@@ -86,6 +117,9 @@ export function parseRunJournalTailBytes(
   bytes: Buffer,
   parseRecord: (raw: unknown) => VersionedRecordParseResult<LaneRunJournalEntryRecord>,
 ): RunJournalTailRead | null {
+  if (bytes.length > RUN_JOURNAL_TAIL_MAX_BYTES) {
+    throw new StateFileUnreadableReadOnlyError(tailPath, 'the tail is over the size bound');
+  }
   const lastNewline = bytes.lastIndexOf(0x0a);
   const offset = lastNewline + 1;
   if (offset === 0) {
@@ -93,14 +127,19 @@ export function parseRunJournalTailBytes(
     return null;
   }
   const lines = bytes.subarray(0, offset - 1).toString('utf8').split('\n');
-  const header = parseHeader(lines[0] ?? '');
+  const headerLine = lines[0] ?? '';
+  // The header line is bounded before it is parsed: an over-long line is refused unread, never decoded.
+  if (Buffer.byteLength(headerLine, 'utf8') > RUN_JOURNAL_TAIL_MAX_LINE_BYTES) {
+    throw new StateFileUnreadableReadOnlyError(tailPath, 'the tail header is over the line bound');
+  }
+  const header = parseHeader(headerLine);
   if (header === null) {
     throw new StateFileUnreadableReadOnlyError(tailPath, 'the tail header is not valid');
   }
   const records: LaneRunJournalEntryRecord[] = [];
   for (let index = 1; index < lines.length; index += 1) {
     const line = lines[index] as string;
-    if (Buffer.byteLength(line, 'utf8') > TAIL_MAX_LINE_BYTES) {
+    if (Buffer.byteLength(line, 'utf8') > RUN_JOURNAL_TAIL_MAX_LINE_BYTES) {
       throw new StateFileUnreadableReadOnlyError(tailPath, `tail line ${index} is over the line bound`);
     }
     let raw: unknown;
@@ -222,10 +261,12 @@ export async function appendRunJournalTailLine(
   entryLine: string,
 ): Promise<void> {
   const tailPath = runJournalTailPath(target);
-  const line = `${entryLine}\n`;
-  if (Buffer.byteLength(line, 'utf8') > TAIL_MAX_LINE_BYTES) {
+  // The bound is the entry line's own bytes, without its terminator: the same measure the reader
+  // takes, so an exact-bound line is written and read alike.
+  if (Buffer.byteLength(entryLine, 'utf8') > RUN_JOURNAL_TAIL_MAX_LINE_BYTES) {
     throw new Error('run journal entry is over the tail line bound');
   }
+  const line = `${entryLine}\n`;
   if (existing === null) {
     // An absent tail, or a creation torn before its header completed (read as absent): start clean.
     await fs.rm(tailPath, { force: true });

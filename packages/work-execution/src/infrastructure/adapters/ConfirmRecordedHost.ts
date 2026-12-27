@@ -33,6 +33,8 @@ export interface RunnerForAttemptHostSpec {
     readonly authFile?: string;
     /** The installation's declared agy mode (D7); absent for opencode hosts. */
     readonly agyMode?: 'edit-only' | 'full';
+    /** The lane host holding the worktrees of an agy host's runs; absent means its own. */
+    readonly worktreeHost?: string;
     /**
      * The host-wide gate-slot throttle for conducted acceptance commands
      * (KF-30b). Absent means the host runs its gates unthrottled.
@@ -137,4 +139,31 @@ export function confirmRecordedHost(
   }
 
   return { ok: true, name, spec, transport: currentTransport };
+}
+
+
+/**
+ * For an agy host that names a `worktreeHost`: that host, as the current
+ * installation declares it. Null for every other host. A named host that is
+ * gone or no longer fit to hold worktrees refuses naming it.
+ */
+export function resolveWorktreeHost(
+  spec: RunnerForAttemptHostSpec,
+  hosts?: Readonly<Record<string, RunnerForAttemptHostSpec>>,
+): RecordedHostConfirmation | null {
+  const name = spec.runner?.kind === "agy" ? spec.runner.worktreeHost : undefined;
+  if (name === undefined) {
+    return null;
+  }
+  const named = hosts !== undefined && Object.hasOwn(hosts, name) ? hosts[name] : undefined;
+  const transport = named?.transport === "ssh" ? "ssh" : "local";
+  if (
+    named === undefined ||
+    (named.roles !== undefined && !named.roles.includes("lane-runner")) ||
+    named.runner?.kind === "agy" ||
+    (transport === "ssh" && (named.sshAlias?.trim() ?? "") === "")
+  ) {
+    return { ok: false, reason: changedReason(name) };
+  }
+  return { ok: true, name, spec: named, transport };
 }

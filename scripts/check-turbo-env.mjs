@@ -157,6 +157,8 @@ const RUNTIME_ONLY = new Set([
   // The API's listen host (Nitro runtime).
   "NITRO_HOST",
   "HOST",
+  // The setup-mode web child's loopback bind hostname (apps/cli/src/setup.ts); runtime only.
+  "HOSTNAME",
   // Host variables copied into subprocess allow-lists at runtime.
   "LOGNAME",
   "LC_ALL",

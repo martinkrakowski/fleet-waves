@@ -29,6 +29,8 @@ export interface BundleArchiveRefsRequest {
   readonly excludeProjects?: readonly string[];
   /** Epoch ms after which no further project starts. */
   readonly deadlineAtMs?: number;
+  /** Declared clones the caller could not list: each is a failed outcome, journalled like any other. */
+  readonly unlisted?: readonly { readonly projectId: string; readonly hostName: string; readonly reason: string }[];
 }
 
 export type BundleArchiveProjectOutcome =

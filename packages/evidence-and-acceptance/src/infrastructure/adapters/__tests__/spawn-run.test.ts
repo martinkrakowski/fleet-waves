@@ -1,4 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import ts from 'typescript';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   DEFAULT_MAX_BUFFER_BYTES,
@@ -12,6 +19,133 @@ import {
   DEFAULT_REVIEW_TIMEOUT_MS,
   REVIEW_KILL_GRACE_MS,
 } from '../OcmReviewTransport.adapter.js';
+
+const PIPE_HOLDING = '';
+const REDIRECTED = '>/dev/null 2>&1';
+
+/**
+ * A shell that starts a TERM-ignoring grandchild in its own process group,
+ * writes the grandchild's pid to `$1` and waits. The shell itself exits on
+ * SIGTERM.
+ */
+function parentScript(redirect: string): string {
+  return `trap '' TERM; sleep 30 ${redirect} & trap - TERM\necho $! > "$1"; wait`;
+}
+
+function startParent(redirect: string, pidFile: string, options: SpawnRunOptions) {
+  return runSpawnOutcome('/bin/sh', ['-c', parentScript(redirect), 'sh', pidFile], {
+    killGraceMs: 100,
+    ...options,
+  });
+}
+
+async function readPid(pidFile: string): Promise<number> {
+  return vi.waitFor(
+    async () => {
+      const pid = Number((await readFile(pidFile, 'utf8')).trim());
+      expect(pid).toBeGreaterThan(1);
+      return pid;
+    },
+    { timeout: 5000 },
+  );
+}
+
+/** An orphan killed by SIGKILL can stay a zombie for a moment, so poll. */
+async function expectGone(pid: number): Promise<void> {
+  await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow('ESRCH'), { timeout: 5000 });
+}
+
+function killIfAlive(pid: number): void {
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // ESRCH: already gone.
+  }
+}
+
+/** Runs one `runSpawnOutcome` in its own node process that holds no other handle. */
+async function runStandalone(dir: string, args: readonly string[], options: SpawnRunOptions) {
+  const source = await readFile(new URL('../spawn-run.ts', import.meta.url), 'utf8');
+  const { outputText } = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  });
+  const modulePath = join(dir, 'spawn-run.mjs');
+  const mainPath = join(dir, 'main.mjs');
+  await writeFile(modulePath, outputText);
+  await writeFile(
+    mainPath,
+    `import { runSpawnOutcome } from ${JSON.stringify(pathToFileURL(modulePath).href)};
+const outcome = await runSpawnOutcome('/bin/sh', ${JSON.stringify(args)}, ${JSON.stringify(options)});
+process.stdout.write(JSON.stringify(outcome));
+`,
+  );
+  return promisify(execFile)(process.execPath, [mainPath], { timeout: 10_000 });
+}
+
+/** Runs `body` with a temp directory and kills every grandchild it recorded there. */
+async function withPidFiles(
+  names: readonly string[],
+  body: (pidFiles: string[]) => Promise<void>,
+): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), 'spawn-group-'));
+  const pidFiles = names.map((name) => join(dir, name));
+  try {
+    await body(pidFiles);
+  } finally {
+    for (const pidFile of pidFiles) {
+      const pid = Number((await readFile(pidFile, 'utf8').catch(() => '')).trim());
+      if (pid > 1) killIfAlive(pid);
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+describe.skipIf(process.platform === 'win32')('runSpawnOutcome process group termination', () => {
+  it.each([
+    ['pipe-holding', PIPE_HOLDING],
+    ['ignored-stdio', REDIRECTED],
+  ])(
+    'kills a TERM-ignoring %s grandchild in the detached process group when the direct child exits on timeout',
+    async (_kind, redirect) => {
+      await withPidFiles(['pid'], async ([pidFile]) => {
+        const outcome = await startParent(redirect, pidFile!, { timeoutMs: 500 });
+        await expectGone(await readPid(pidFile!));
+        expect(outcome).toMatchObject({ exitCode: null, signal: 'SIGKILL' });
+        expect(outcome.error).toContain('timeout');
+      });
+    },
+  );
+
+  it('expireOpenSpawnRuns kills TERM-ignoring inherited-stdio and ignored-stdio grandchildren after the direct child exits', async () => {
+    await withPidFiles(['piped', 'ignored'], async ([piped, ignored]) => {
+      const open = [
+        startParent(PIPE_HOLDING, piped!, { timeoutMs: 20_000 }),
+        startParent(REDIRECTED, ignored!, { timeoutMs: 20_000 }),
+      ];
+      const pids = [await readPid(piped!), await readPid(ignored!)];
+
+      expireOpenSpawnRuns();
+
+      for (const outcome of await Promise.all(open)) {
+        expect(outcome).toMatchObject({ exitCode: null, signal: 'SIGKILL' });
+        expect(outcome.error).toContain('ended before');
+      }
+      for (const pid of pids) await expectGone(pid);
+    });
+  });
+
+  it('settles a timed-out run in a standalone process when the drain timer is the only handle left', async () => {
+    await withPidFiles(['pid'], async ([pidFile]) => {
+      const { stdout } = await runStandalone(
+        dirname(pidFile!),
+        ['-c', parentScript(REDIRECTED), 'sh', pidFile!],
+        { timeoutMs: 500, killGraceMs: 100 },
+      );
+      expect(JSON.parse(stdout)).toMatchObject({ exitCode: null, signal: 'SIGKILL' });
+      await expectGone(await readPid(pidFile!));
+    });
+  });
+});
 
 describe('runSpawnOutcome kill grace', () => {
   it('honors an explicit killGraceMs between the SIGTERM and the SIGKILL', async () => {

@@ -754,8 +754,48 @@ describe("GatePredicateAdapter", () => {
       kind: 'command',
       verdict: 'unknown',
       exitCode: null,
-      detail: 'no exit code',
+      detail: 'no exit code: timed out',
     });
+  });
+
+  it('surfaces sanitised runner errors through GatePredicateAdapter detailForCommand and keeps bare no exit code when error is absent', async () => {
+    const detailOf = async (error: string | undefined): Promise<string> => {
+      const { adapter } = makeAdapter((argv) => {
+        if (argv[0] === 'sh') {
+          return { ...(error === undefined ? {} : { error }), exitCode: null };
+        }
+        return happyGit(argv);
+      });
+      const results = evaluatedResults(await adapter.evaluateGatePredicates(REQUEST));
+      expect(results[2]).toMatchObject({ verdict: 'unknown', exitCode: null });
+      return results[2]!.detail;
+    };
+
+    expect(await detailOf(`spawn failed in ${REQUEST.worktreePath}/src/a.ts and\n/home/u/x`)).toBe(
+      'no exit code: spawn failed in <worktree> and <path>',
+    );
+    const secret = ['ghp', 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'].join('_');
+    expect(await detailOf(`refused ${secret}`)).toBe('no exit code: detail withheld: secret-shaped text');
+    expect(await detailOf(undefined)).toBe('no exit code');
+  });
+
+  it('replaces the worktree path in the detail of a command with declared coverage', async () => {
+    const request: EvaluateGatePredicatesRequest = {
+      ...REQUEST,
+      spec: {
+        commitRequired: true,
+        diffCheck: true,
+        commands: [{ argv: ['vitest', 'run'], coverage: { reader: 'vitest-summary', unitKind: 'tests', minUnits: 1 } }],
+      },
+    };
+    const { adapter } = makeAdapter((argv) => {
+      if (argv[0] === 'sh') {
+        return { error: `cannot enter ${REQUEST.worktreePath}`, exitCode: null };
+      }
+      return happyGit(argv);
+    });
+    const results = evaluatedResults(await adapter.evaluateGatePredicates(request));
+    expect(results[2]!.detail).toContain('no exit code: cannot enter <worktree>, coverage');
   });
 
   it('treats exit 255 as a transport failure only when remote', async () => {
@@ -2188,7 +2228,7 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
     expect(fakeDiff.requests).toHaveLength(0);
   });
 
-  it("refuses agy attempt without a relay target before calling executorForRecordedHost", async () => {
+  it("refuses agy attempt without a relay target when its own host holds the worktree", async () => {
     const executor = new ScriptedExecutor(() => ({ exitCode: 0 }));
     let resolverCalls = 0;
     const adapter = new GatePredicateAdapter({
@@ -2206,7 +2246,7 @@ describe('GatePredicateAdapter owned paths and expected artifacts (OWN1b)', () =
       outcome: "unavailable",
       reason: "agy gate requires a relay target",
     });
-    expect(resolverCalls).toBe(0);
+    expect(resolverCalls).toBe(1);
     expect(executor.argvRecords).toHaveLength(0);
   });
 
@@ -2864,5 +2904,87 @@ describe('regression: already passing before this change', () => {
     expect(results[2]).toMatchObject({ kind: 'command', verdict: 'unknown' });
     expect(results[2]).not.toHaveProperty('cause');
     expect((results[2] as { detail?: string }).detail).not.toBe('lint:arch timed out before it finished');
+  });
+});
+
+describe("GatePredicateAdapter with a worktreeHost", () => {
+  const HOME: RunnerForAttemptHostSpec = {
+    transport: "ssh",
+    sshAlias: "home.example",
+    roles: ["lane-runner"],
+    runner: { kind: "opencode", port: 4096, gateSlot: { path: "/usr/local/bin/gate-slot", slots: 2 } },
+  };
+  function homedRequest(): EvaluateGatePredicatesRequest {
+    return {
+      ...REQUEST,
+      runner: { ...AGY_RUNNER, host: "copy.example", hostName: "copy" },
+    } as unknown as EvaluateGatePredicatesRequest;
+  }
+
+  it("evaluates a homed record on the named host with its gate slot", async () => {
+    const executor = new ScriptedExecutor((argv) => (argv[0] === "sh" ? { exitCode: 0 } : happyGit(argv)));
+    const adapter = new GatePredicateAdapter({
+      executorForRecordedHost: () => ({ ok: true, executor, hostSpec: HOME, worktreeHostName: "home" }),
+      laneDiffCheckFor: () => new FakeLaneDiffCheck({ outcome: "clean" }),
+      nowMs: () => 1,
+    });
+    const results = evaluatedResults(await adapter.evaluateGatePredicates(homedRequest()));
+    expect(results.map((result) => result.verdict)).toEqual(["pass", "pass", "pass"]);
+    expect(executor.argvRecords.find((argv) => argv[0] === "sh")).toContain("FLEET_V2_GATE_SLOTS=2");
+  });
+
+  it("refuses an agy record that names no worktree host, whatever host it resolves to", async () => {
+    const executor = new ScriptedExecutor(() => ({ exitCode: 0 }));
+    const resolved: unknown[] = [];
+    const adapter = new GatePredicateAdapter({
+      executorForRecordedHost: (runner) => {
+        resolved.push(runner);
+        return { ok: true, executor, hostSpec: HOME };
+      },
+    });
+    expect(await adapter.evaluateGatePredicates(homedRequest())).toEqual({
+      outcome: "unavailable",
+      reason: "agy gate requires a relay target",
+    });
+    expect(resolved).toHaveLength(1);
+    expect(executor.argvRecords).toHaveLength(0);
+  });
+
+  it("shares one slot budget between a homed record and the named host own records", async () => {
+    let running = 0;
+    let peak = 0;
+    class SlowExecutor extends ScriptedExecutor {
+      override async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
+        if (argv[0] !== "sh") {
+          return super.run(argv, options);
+        }
+        running += 1;
+        peak = Math.max(peak, running);
+        await new Promise((done) => setTimeout(done, 20));
+        running -= 1;
+        return super.run(argv, options);
+      }
+    }
+    const executor = new SlowExecutor((argv) => (argv[0] === "sh" ? { exitCode: 0 } : happyGit(argv)));
+    const adapter = new GatePredicateAdapter({
+      executorForRecordedHost: (runner) => ({
+        ok: true,
+        executor,
+        hostSpec: { ...HOME, runner: { ...HOME.runner, gateSlot: { path: "/usr/local/bin/gate-slot", slots: 1 } } },
+        ...(runner?.hostName === "copy" ? { worktreeHostName: "home" } : {}),
+      }),
+      laneDiffCheckFor: () => new FakeLaneDiffCheck({ outcome: "clean" }),
+      nowMs: () => 1,
+    });
+    const own = {
+      ...REQUEST,
+      runner: { ...AGY_RUNNER, kind: "opencode", remotePort: 4096, host: "home.example", hostName: "home" },
+    } as unknown as EvaluateGatePredicatesRequest;
+    const outcomes = await Promise.all([
+      adapter.evaluateGatePredicates(homedRequest()),
+      adapter.evaluateGatePredicates(own),
+    ]);
+    expect(outcomes.map((outcome) => outcome.outcome)).toEqual(["evaluated", "evaluated"]);
+    expect(peak).toBe(1);
   });
 });

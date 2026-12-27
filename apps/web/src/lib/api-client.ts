@@ -25,8 +25,14 @@ import { createCoordinationReaders, type CoordinationReaders } from "./api/coord
 import { createEvidenceReaders, type EvidenceReaders } from "./api/evidence";
 import { createOrchestratorReaders, type OrchestratorReaders } from "./api/orchestrators";
 import { createProjectReaders, type ProjectReaders } from "./api/projects";
+import { createReaperReaders, type ReaperReaders } from "./api/reaper";
 import { createRunReaders, type RunReaders } from "./api/runs";
 import { createSeatReaders, type SeatReaders } from "./api/seats";
+import {
+  asTextBodyFetch,
+  createSettingsReaders,
+  type SettingsReaders,
+} from "./api/settings";
 import { createTodoReaders, type TodoReaders } from "./api/todo";
 import { createWorkOrderReaders, type WorkOrderReaders } from "./api/work-orders";
 
@@ -53,9 +59,11 @@ export type FleetWebApiClient = WorkOrderReaders &
   CoordinationReaders &
   ConductorPassReaders &
   ProjectReaders &
+  ReaperReaders &
   RunReaders &
   OrchestratorReaders &
   SeatReaders &
+  SettingsReaders &
   TodoReaders;
 
 export function readWebClientApiToken(tokenFile?: string): string | null {
@@ -111,6 +119,12 @@ export function createFleetWebApiClient(
   const token = readWebClientApiToken(options.tokenFile);
 
   const read = createEndpointReader({ baseUrl, fetchImpl, timeoutMs, token });
+  const readText = createEndpointReader({
+    baseUrl,
+    fetchImpl: asTextBodyFetch(fetchImpl),
+    timeoutMs,
+    token,
+  });
   return {
     ...createWorkOrderReaders(read),
     ...createAttemptReaders(read),
@@ -118,9 +132,11 @@ export function createFleetWebApiClient(
     ...createCoordinationReaders(read),
     ...createConductorPassReaders(read),
     ...createProjectReaders(read),
+    ...createReaperReaders(read),
     ...createRunReaders(read),
     ...createOrchestratorReaders(read),
     ...createSeatReaders(read),
+    ...createSettingsReaders(readText),
     ...createTodoReaders(read),
   };
 }

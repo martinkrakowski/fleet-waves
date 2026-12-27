@@ -56,6 +56,7 @@ import {
   LaneRunRepositoryAdapter,
   WorkOrderRepositoryAdapter,
   isLeaseLapsed,
+  type WatchLaneRunPort,
   type LaneRunJournalEntryRecord,
   type ConductorDriverLeaseRecord,
   type RunConductorPassResult,
@@ -123,6 +124,8 @@ import {
   WORKTREE_GC_MAX_REMOVALS,
   WorktreeGcGate,
   decisionOfSummary,
+  gateJobSweepUnclean,
+  idleRan,
   type WorktreeGcDecision,
   cleanUpMergedRuns,
   mergedRunIdsOf,
@@ -146,6 +149,9 @@ export interface ConductorCliOptions {
   readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   /** The signal that ends the polling loop (SIGINT/SIGTERM in production). */
   readonly stopSignal?: AbortSignal;
+  /** Test seams for `conductor watch`; production reads the runtime's port and run status. */
+  readonly watch?: WatchLaneRunPort;
+  readonly isRunEnded?: (runId: string) => Promise<boolean>;
   /** Replaces the driver builder (tests only); production builds the live driver. */
   readonly buildDriver?: (
     runtime: FleetCliRuntime,
@@ -2873,14 +2879,16 @@ async function worktreesCommand(
   }
 }
 
-function printWorktreeSummary(summary: Awaited<ReturnType<typeof sweepWorktrees>>, io: CliIo): number {
+export function printWorktreeSummary(summary: Awaited<ReturnType<typeof sweepWorktrees>>, io: CliIo): number {
   io.stdout(`${JSON.stringify(summary)}\n`);
   return summary.runWorktrees.outcome === 'reaped' &&
     summary.runWorktrees.refused === 0 &&
     summary.runWorktrees.journalFailed === 0 &&
-    (summary.idleWorktrees === null || summary.idleWorktrees.unknown === 0) &&
+    !gateJobSweepUnclean(summary.gateJobs) &&
+    (idleRan(summary.idleWorktrees)?.unknown ?? 0) === 0 &&
     (summary.parkedRelease === undefined ||
       summary.parkedRelease === null ||
+      summary.parkedRelease.outcome === 'skipped' ||
       (summary.parkedRelease.outcome === 'completed' && summary.parkedRelease.journalFailed === 0))
     ? 0
     : 1;

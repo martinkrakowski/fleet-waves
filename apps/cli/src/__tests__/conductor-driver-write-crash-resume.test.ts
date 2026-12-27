@@ -286,6 +286,7 @@ async function startScenario(options?: { readonly dir?: string; readonly clock?:
   const fakes = createDryRunFakes(
     { attemptRepo: runtime.execution.attemptRepository, executionJournal: runtime.execution.executionJournal },
     clock.now,
+    'receipt',
   );
   const advance = buildAdvance(runtime, fakes);
   return { dir, runtime, fakes, clock, advance, runSubprocess };

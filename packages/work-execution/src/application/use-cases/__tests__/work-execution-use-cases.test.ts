@@ -5847,7 +5847,7 @@ describe('attempt revision compare-and-swap retry', () => {
 
 describe('DispatchAttemptUseCase seat override shape', () => {
   const base = { model: 'provider-b/other-1', reason: 'why', setBy: 'op', expiresAtIso: '2026-10-15T09:00:00.000Z' };
-  const undeclared = 'Seat override accepts only model, agent, variant, reason, setBy and expiresAtIso';
+  const undeclared = 'Seat override accepts only model, seatTool, agent, variant, reason, setBy and expiresAtIso';
   const notPlain = 'Seat override must be a plain object';
   const noModel = "Seat override requires a non-empty 'model'";
   const notText = (field: string) => `Seat override field '${field}' must be text`;
@@ -5943,5 +5943,15 @@ describe('DispatchAttemptUseCase seat override shape', () => {
     });
     expect([setup.journal.entries.length, setup.runner.startCalls.length]).toEqual([0, 0]);
     expect((await dispatch(setup, base)).outcome).toBe('started');
+  });
+
+  it('refuses a stored override whose seat tool differs from the reserved tool', async () => {
+    const setup = setupWithStored({ ...base, seatTool: 'agy' });
+    expect(await dispatch(setup, undefined)).toEqual({
+      outcome: 'refused',
+      reason: 'Seat override tool does not match the reservation seat tool',
+    });
+    expect([setup.journal.entries.length, setup.runner.startCalls.length]).toEqual([0, 0]);
+    expect((await dispatch(setup, { ...base, seatTool: 'opencode' })).outcome).toBe('started');
   });
 });

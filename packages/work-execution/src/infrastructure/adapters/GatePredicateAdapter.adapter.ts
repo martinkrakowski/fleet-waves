@@ -10,7 +10,8 @@
  * lane diff check; a command never runs after either did not pass (those
  * commands are reported skipped). The fixed argv commands then run
  * concurrently (KS3), bounded by the host's in-process slot budget (the
- * declared gate-slot count). With one slot, or none declared, the run is the
+ * declared gate-slot count), the static checks first and the other commands only
+ * once every static one passed. With one slot, or none declared, the run is the
  * sequential gate of old: the first non-pass stops it and later commands are
  * reported skipped, never executed. Results come back in declared order, each as that
  * predicate really ended: one predicate's failure or timeout never cancels,
@@ -52,7 +53,8 @@ import type {
 } from '../../application/ports/out/LaneDiffCheckPort.out-port.js';
 import { sshHostOf } from './HostdExecutor.adapter.js';
 import { GateSlotBudget, readGateSlotCapacity } from './GateSlotBudget.helper.js';
-import { extractFailingFiles } from './GateFailingFile.helper.js';
+import { readFailingFiles } from './GateFailingFile.helper.js';
+import type { FailingFiles } from './GateFailingFile.helper.js';
 import { acquireRelayGateLock } from './RelayGateLock.helper.js';
 import {
   DECLARED_VALUE_MAX_BYTES as BATCH_DECLARED_VALUE_MAX_BYTES,
@@ -178,11 +180,16 @@ export interface GateReceiptReuseWiring {
 
 /**
  * The key of the machine a request runs on. The ssh alias names the machine for both a v2 record and a legacy
- * one, so it wins; the host name is the key only for a host with no alias (a local one).
+ * one, so it wins; the host name is the key only for a host with no alias (a local one). A record whose
+ * worktrees another host holds is keyed by that host, as that host's own records are.
  */
-function hostKeyFor(request: EvaluateGatePredicatesRequest): string {
-  const hostName = request.runner?.hostName;
-  const alias = request.runner?.host;
+function hostKeyFor(
+  request: EvaluateGatePredicatesRequest,
+  resolved: Extract<ExecutorForRecordedHostResult, { readonly ok: true }>,
+): string {
+  const named = resolved.worktreeHostName;
+  const hostName = named ?? request.runner?.hostName;
+  const alias = named === undefined ? request.runner?.host : resolved.hostSpec?.sshAlias;
   return typeof alias === 'string' && alias.length > 0
     ? 'alias:' + alias
     : typeof hostName === 'string' && hostName.length > 0
@@ -830,11 +837,16 @@ function skipped(
   };
 }
 
-function failingFileFields(failingFiles: readonly string[]): {
+function failingFileFields({ files, unplaced }: FailingFiles): {
   failingFiles: readonly string[];
   failingFile: string | null;
+  failingFilesTruncated?: true;
 } {
-  return { failingFiles, failingFile: failingFiles[0] ?? null };
+  return {
+    failingFiles: files,
+    failingFile: files[0] ?? null,
+    ...(unplaced ? { failingFilesTruncated: true as const } : {}),
+  };
 }
 
 function commandName(command: GateCommand, index: number): string {
@@ -1005,6 +1017,17 @@ function isTypecheckCommand(command: GateCommand): boolean {
   return invokesScript(command, 'typecheck');
 }
 
+/** The package scripts that check sources without running tests. */
+const STATIC_GATE_SCRIPTS: readonly string[] = ['build', 'typecheck', 'lint', 'lint:arch', 'sync:check', 'check:turbo-env'];
+
+/** Whether one gate command is a static check: a concurrent gate runs these before any other command. */
+function isStaticGateCommand(command: GateCommand): boolean {
+  return (
+    STATIC_GATE_SCRIPTS.some((script) => invokesPackageScript(command.argv, script)) ||
+    (command.argv[0] === 'node' && command.argv[1] === 'scripts/check-turbo-env.mjs')
+  );
+}
+
 /**
  * The fixed command argv for running one argv inside the worktree through the
  * trusted wrapper, optionally prefixed with the host's gate-slot throttle.
@@ -1070,16 +1093,88 @@ export function fixedNoExitCause(run: CommandRunResult): string | null {
   return null;
 }
 
+/** The most of a runner error that is rewritten, far above the detail bound. */
+const MAX_SCANNED_ERROR_LENGTH = 2000;
+/** A name and its `=` or `:`; the value follows. */
+const NAMED_VALUE = /(?<![\w.-])([\w.-]+)["']? ?[=:] ?/g;
+const PRIVATE_NAME = /key|token|secret|pass|pwd|auth|credential|cookie|session/i;
+/** One value, quoted or not, with the scheme word that may stand before it. */
+const VALUE_TEXT = /(?:(?:bearer|basic|digest|token) )?(?:"(?:\\.|[^"\\])*"?|'[^']*'?|`[^`]*`?|\S*)/iy;
+const USER_AT_HOST = /(?<![^\s'"()<>,;=[\]{}/@])[^\s'"()<>,;=[\]{}/@]+@[^\s'"()<>,;=:[\]{}/@]+/g;
+const WINDOWS_PATH = /(?:(?<![A-Za-z0-9])[A-Za-z]:\\|\\\\)[^\s'"]*/g;
+/** A stretch that may be a path: everything up to a space, quote or closing mark. */
+const PATH_CANDIDATE = /[^\s'",;:)\]]+/g;
+const LONG_RUN = /[A-Za-z0-9+/_=-]{20,}/g;
+
+/** The text with the value behind every private-sounding name replaced. A cookie takes the rest of the line. */
+function withoutNamedValues(text: string): string {
+  let out = '';
+  let kept = 0;
+  for (const match of text.matchAll(NAMED_VALUE)) {
+    const name = match[1]!;
+    const start = match.index + match[0].length;
+    if (start < kept || !PRIVATE_NAME.test(name)) continue;
+    VALUE_TEXT.lastIndex = start;
+    const value = VALUE_TEXT.exec(text)?.[0] ?? '';
+    out += text.slice(kept, start) + '<withheld>';
+    kept = /cookie/i.test(name) ? text.length : start + value.length;
+  }
+  return out + text.slice(kept);
+}
+
+/** `<path>` for an absolute path or one of several segments, keeping any opening marks before it. */
+function hiddenPath(candidate: string): string {
+  const opening = /^[([{<]*/.exec(candidate)![0];
+  const rest = candidate.slice(opening.length);
+  return rest.includes('/') && !/^\/+$/.test(rest) ? opening + '<path>' : candidate;
+}
+
+function withoutWorktreePath(text: string, worktreePath: string): string {
+  const root = worktreePath.replace(/(?<!\/)\/+$/, '');
+  if (root === '' || root === '/') return text;
+  const escaped = root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // The root counts only where a path can begin, never in the middle of a longer one.
+  const before = `(?<![^\\s'"\`([{<=:])`;
+  return text.replace(new RegExp(before + escaped + `(?:/[^\\s'",;:)\\]]*)?(?=$|[\\s/:,;'")\\]])`, 'g'), '<worktree>');
+}
+
+/**
+ * A runner's error text as it may be shown: one line of printable ASCII, bounded, without private values, hosts or
+ * paths, and withheld whole when it has a known secret shape. Empty for anything that is not text.
+ */
+export function sanitiseRunnerError(error: unknown, worktreePath: string): string {
+  if (typeof error !== 'string') return '';
+  // eslint-disable-next-line no-control-regex
+  const line = error.replace(/[\x00-\x1f\x7f\s]+/g, ' ').trim();
+  // Seen whole before anything is rewritten, and once more with the characters that are dropped later removed.
+  const joined = line.replace(/[^\x20-\x7e]|[`@]/g, '');
+  if ([line, joined].some((text) => boundedDetail(text) === WITHHELD_DETAIL)) return WITHHELD_DETAIL;
+  const printable = line.replace(/[^\x20-\x7e]+/g, ' ').replace(/ +/g, ' ').trim();
+  const located = withoutWorktreePath(printable.slice(0, MAX_SCANNED_ERROR_LENGTH), worktreePath);
+  const shown = withoutNamedValues(located)
+    .replace(USER_AT_HOST, '<user-host>')
+    .replace(WINDOWS_PATH, '<path>')
+    .replace(PATH_CANDIDATE, hiddenPath)
+    .replace(/[`@]/g, '')
+    .replace(LONG_RUN, (run) => (/[A-Za-z]/.test(run) && /\d/.test(run) ? '<redacted>' : run));
+  return boundedDetail(shown);
+}
+
+function exitDetail(run: CommandRunResult, worktreePath: string): string {
+  if (run.exitCode !== null) return 'exit ' + String(run.exitCode);
+  const cause = fixedNoExitCause(run);
+  if (cause !== null) return 'no exit code (' + cause + ')';
+  const error = sanitiseRunnerError(run.error, worktreePath);
+  return error === '' ? 'no exit code' : 'no exit code: ' + error;
+}
+
 function detailForCommand(
   run: CommandRunResult,
   command: GateCommand,
   coverage: CheckCoverage | undefined,
+  worktreePath = '',
 ): string {
-  let exit = 'exit ' + String(run.exitCode);
-  if (run.exitCode === null) {
-    const cause = fixedNoExitCause(run);
-    exit = cause === null ? 'no exit code' : 'no exit code (' + cause + ')';
-  }
+  const exit = exitDetail(run, worktreePath);
   if (command.coverage === undefined) {
     return exit;
   }
@@ -1641,11 +1736,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
   }
 
   /** The budget of the request's host: the declared gate-slot count (one when none), cut by the adapter's own cap. */
-  private budgetFor(request: EvaluateGatePredicatesRequest, gateSlot: GateSlotConfiguration | undefined): GateSlotBudget {
+  private budgetFor(id: string, gateSlot: GateSlotConfiguration | undefined): GateSlotBudget {
     const declared = gateSlot === undefined ? 1 : readGateSlotCapacity(gateSlot.slots);
     const capacity =
       this.maxConcurrentPredicates === undefined ? declared : Math.min(declared, this.maxConcurrentPredicates);
-    const id = hostKeyFor(request);
     const existing = this.budgets.get(id);
     if (existing !== undefined) {
       existing.reconcile(capacity);
@@ -2071,13 +2165,14 @@ export class GatePredicateAdapter implements GatePredicatePort {
       }
       return await this.evaluateRelay(request, relay);
     }
-    if (requestRunner.kind === 'agy') {
-      return { outcome: 'unavailable', reason: 'agy gate requires a relay target' };
-    }
     const resolved =
       preResolved ?? this.executorForRecordedHost(requestRunner.record);
     if (!resolved.ok) {
       return { outcome: 'unavailable', reason: boundedDetail(resolved.reason) };
+    }
+    // An agy record is evaluated directly only when another host holds its worktree.
+    if (requestRunner.kind === 'agy' && resolved.worktreeHostName === undefined) {
+      return { outcome: 'unavailable', reason: 'agy gate requires a relay target' };
     }
     const executor = resolved.executor;
     // KF-30b: the host's declared gate-slot throttle. Absent means the
@@ -2089,7 +2184,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
             path: resolved.hostSpec.runner.gateSlot.path,
             slots: resolved.hostSpec.runner.gateSlot.slots,
           };
-    const budget = this.budgetFor(request, gateSlot);
+    const hostKey = hostKeyFor(request, resolved);
+    const budget = this.budgetFor(hostKey, gateSlot);
 
     // H51: a gate whose every command job is already journalled and still running decides nothing this
     // call, so poll the jobs and answer pending without re-running the commit and diff predicates (the
@@ -2108,14 +2204,23 @@ export class GatePredicateAdapter implements GatePredicatePort {
     if (early !== undefined && request.spec.commands.length > 0) {
       allStarted = true;
       let anyStarted = false;
-      for (let index = 0; index < request.spec.commands.length; index += 1) {
+      // A concurrent gate starts no other command before the static ones end, so a static phase whose
+      // jobs are all started (and no other job) blocks every later command, as a sequential set does.
+      let staticPhaseStarted = false;
+      let testStarted = false;
+      let staticUnstarted = false;
+      for (const [index, command] of request.spec.commands.entries()) {
+        const isStatic = isStaticGateCommand(command);
         if (early.known.has(early.keyHash + '-c' + String(index))) {
           anyStarted = true;
+          staticPhaseStarted ||= isStatic;
+          testStarted ||= !isStatic;
         } else {
           allStarted = false;
+          staticUnstarted ||= isStatic;
         }
       }
-      if (allStarted || (sequentialSet && anyStarted)) {
+      if (allStarted || (sequentialSet && anyStarted) || (staticPhaseStarted && !staticUnstarted && !testStarted)) {
         await this.holdWhileKnownJobsRun(early, true);
         if (early.running.length > 0) {
           return { outcome: 'pending', jobs: [...early.running] };
@@ -2176,7 +2281,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
       commit.verdict !== 'pass' ? 'commit' : diff.verdict !== 'pass' ? 'diff-check' : null;
     let receiptContext: Promise<ReceiptContext | null> | null = null;
     const contextOnce = (): Promise<ReceiptContext | null> => {
-      receiptContext ??= this.readReceiptContext(executor, request, budget);
+      receiptContext ??= this.readReceiptContext(executor, request, budget, hostKey);
       return receiptContext;
     };
     // Per-gate-run environment readiness, memoized: the worktree's dependency
@@ -2582,7 +2687,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     };
   }
 
-  /** The commands' results in declared order: sequential with one slot (first non-pass skips the rest), concurrent otherwise. */
+  /** The commands' results in declared order: sequential with one slot (first non-pass skips the rest); otherwise concurrent, static commands first. */
   private async runCommands(
     executor: CommandExecutorPort,
     request: EvaluateGatePredicatesRequest,
@@ -2624,16 +2729,37 @@ export class GatePredicateAdapter implements GatePredicatePort {
       return result;
     };
     if (!sequential) {
-      // Every command starts at once; the budget decides how many really run. Each
-      // predicateForCommand call settles on its own and never throws, so one
-      // command's failure or timeout cannot cancel or relabel another's result.
-      return Promise.all(
-        commands.map((command, index) =>
-          gateReason !== null
-            ? Promise.resolve(skipped(commandName(command, index), 'command', gateReason))
-            : runOne(command, index),
-        ),
-      );
+      if (gateReason !== null) {
+        return commands.map((command, index) => skipped(commandName(command, index), 'command', gateReason));
+      }
+      // Static commands start at once, then the rest once every static one passed; the budget decides how
+      // many really run. Each predicateForCommand call settles on its own and never throws, so one
+      // command's failure or timeout cannot cancel or relabel another's result within its phase.
+      const results: GatePredicateResult[] = new Array<GatePredicateResult>(commands.length);
+      const entries = commands.map((command, index) => ({ command, index, isStatic: isStaticGateCommand(command) }));
+      const runAll = async (selected: typeof entries): Promise<void> => {
+        await Promise.all(
+          selected.map(async ({ command, index }) => {
+            results[index] = await runOne(command, index);
+          }),
+        );
+      };
+      const staticEntries = entries.filter((entry) => entry.isStatic);
+      const testEntries = entries.filter((entry) => !entry.isStatic);
+      await runAll(staticEntries);
+      if (staticEntries.every(({ index }) => results[index]!.verdict === 'pass')) {
+        await runAll(testEntries);
+        return results;
+      }
+      // A job journalled by an earlier call is already started: it is still read (never started anew), so a
+      // gate with a running job stays pending.
+      const detached = ciRunState.detached;
+      const started = testEntries.filter(({ index }) => detached?.known.has(detached.keyHash + '-c' + String(index)));
+      for (const { command, index } of testEntries) {
+        results[index] = skipped(commandName(command, index), 'command', 'earlier-command');
+      }
+      await runAll(started);
+      return results;
     }
     if (
       gateReason === null &&
@@ -2736,6 +2862,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     executor: CommandExecutorPort,
     request: EvaluateGatePredicatesRequest,
     budget: GateSlotBudget,
+    hostKey: string,
   ): Promise<ReceiptContext | null> {
     const wiring = this.receiptReuse;
     if (wiring === undefined) {
@@ -2753,7 +2880,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
             executor,
             request.worktreePath,
             request.candidateHeadSha,
-            hostKeyFor(request),
+            hostKey,
             this.probeCache,
             this.nowMs,
           );
@@ -3556,7 +3683,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // PT1a: a failing command's output may name the file that failed; only the
     // screened, repo-relative path is carried, never the output.
     const failing = verdict === 'fail'
-      ? failingFileFields(extractFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
+      ? failingFileFields(readFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
       : {};
     // GD2: only a failing command carries the bounded, redacted output tail.
     const tail = verdict === 'fail' ? boundedRedactedOutputTail(run.stdout, run.stderr) : undefined;
@@ -3567,7 +3694,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
         verdict,
         exitCode: run.exitCode,
         durationMs: this.nowMs() - started,
-        detail: detailForCommand(run, command, undefined),
+        detail: detailForCommand(run, command, undefined, worktreePath),
         ...failing,
         ...(tail === undefined ? {} : { outputTail: tail }),
       };
@@ -3590,10 +3717,10 @@ export class GatePredicateAdapter implements GatePredicatePort {
       verdict: coverageVerdict,
       exitCode: run.exitCode,
       durationMs: this.nowMs() - started,
-      detail: detailForCommand(run, command, coverage),
+      detail: detailForCommand(run, command, coverage, worktreePath),
       coverage,
       ...(coverageVerdict === 'fail'
-        ? failingFileFields(extractFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
+        ? failingFileFields(readFailingFiles(run.stdout, run.stderr, worktreePath, command.argv))
         : {}),
       ...(coverageTail === undefined ? {} : { outputTail: coverageTail }),
     };

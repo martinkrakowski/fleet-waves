@@ -1,15 +1,28 @@
 /** The `brief` command group of the CLI driver; its entries moved verbatim from the command table. */
 
 import { resolve as resolvePath } from 'node:path';
+import { types } from 'node:util';
+
+import { createCodec } from '@fleet/shared';
 
 import { parseSeatTool, unhealthySeatIdsFromCatalog, type RunnerKind } from '@fleet/work-execution';
-import type { AuthorBriefRequest, BuildFactPackFact, AcceptanceSpecProps, BriefContextDecision, BriefModelAssignment } from '@fleet/work-execution';
+import type { AdmitBriefRequest, AuthorBriefRequest, BuildFactPackFact, AcceptanceSpecProps, BriefContextDecision, BriefModelAssignment } from '@fleet/work-execution';
 import { FACT_PACK_MAX_FACTS } from '@fleet/work-execution';
 import { str, optStr, strOrNull, num, strArr, nested, nestedArr, jsonStrArr, jsonObj, derivedV2Model, briefSeatPlan, safeJsonParse, CliUsageError } from './payload.js';
 import type { CommandHandler, Payload } from './payload.js';
 import type { FleetCliRuntime } from '../composition.js';
 
+/** `brief backlog` reads no field: any plain object is accepted and its keys are dropped. */
+const BACKLOG_PAYLOAD = createCodec('fleet.brief.backlog', { kind: 'open-object', fields: {} }, { isProxy: types.isProxy });
+
 export const briefCommands: Readonly<Record<string, CommandHandler>> = {
+    admit: (p, rt) => rt.execution.admitBrief.execute(readAdmitRequest(p)),
+    backlog: async (p, rt) => {
+      if (!BACKLOG_PAYLOAD.decode(p).ok) {
+        throw new CliUsageError('brief backlog requires a JSON object payload');
+      }
+      return rt.execution.reportAdmissionBacklog.execute();
+    },
     prepare: async (p, rt) => {
       const contextDecisions = nestedArr<BriefContextDecision>(p, 'contextDecisions') ?? [];
       for (const decision of contextDecisions) {
@@ -609,4 +622,50 @@ async function authorBriefCommand(p: Payload, rt: FleetCliRuntime): Promise<unkn
     checkoutPath: scalars.checkoutPath,
     briefsDir: scalars.briefsDir,
   });
+}
+
+const ADMIT_BASE_COMMIT = /^[0-9a-f]{40,64}$/;
+
+function requiredAdmitText(p: Payload, key: string): string {
+  const value = p[key];
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new CliUsageError(`brief admit requires --${key}`);
+  }
+  return value;
+}
+
+function readBatchIds(value: unknown): readonly string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every((id): id is string => typeof id === 'string')) {
+    throw new CliUsageError("brief admit requires an array of strings in '--batchIds'");
+  }
+  return value;
+}
+
+/**
+ * The `brief admit` request. Only the invocation shape is judged here (exit 2); lengths and
+ * contents are the use case's to refuse, so no field is shortened, trimmed or defaulted.
+ */
+function readAdmitRequest(p: Payload): AdmitBriefRequest {
+  const workOrderId = requiredAdmitText(p, 'workOrderId');
+  const repositoryPath = requiredAdmitText(p, 'repositoryPath');
+  const baseCommit = requiredAdmitText(p, 'baseCommit');
+  if (!ADMIT_BASE_COMMIT.test(baseCommit)) {
+    throw new CliUsageError("brief admit requires 40 to 64 lowercase hex characters in '--baseCommit'");
+  }
+  const dispatch = requiredAdmitText(p, 'dispatch');
+  const notes = requiredAdmitText(p, 'notes');
+  const { candidateNotes } = p;
+  if (candidateNotes !== undefined && typeof candidateNotes !== 'string') {
+    throw new CliUsageError("brief admit requires a string in '--candidateNotes'");
+  }
+  return {
+    workOrderId,
+    repositoryPath,
+    baseCommit,
+    dispatch,
+    notes,
+    ...(candidateNotes === undefined ? {} : { candidateNotes }),
+    batchIds: readBatchIds(p.batchIds),
+  };
 }

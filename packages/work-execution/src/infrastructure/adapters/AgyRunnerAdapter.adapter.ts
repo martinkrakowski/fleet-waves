@@ -20,7 +20,11 @@
  *    keeps the agy child alive when the dispatching ssh client dies, which is
  *    what makes the wall-clock budget below safe: an exceeded budget kills the
  *    dispatcher, not the lane, and the lane is still reachable through
- *    `agy-run --status` / `--abort`.
+ *    `agy-run --status` / `--abort`. A guarded host runs with
+ *    `--ephemeral-home` and without `--detach` (agy-run refuses the two
+ *    together), with agy-run's own `--timeout` set to the time limit and the
+ *    executor's budget 120 s longer. An exceeded budget there still returns
+ *    `blocked`, and `--status` / `--abort` still apply.
  *  - **The model is a value, never a flag.** The seat's model must match
  *    `^[A-Za-z0-9][A-Za-z0-9._/:#@-]{0,127}$` or the run is refused before
  *    anything is spawned: a model such as `--dangerously-skip-permissions`
@@ -74,7 +78,13 @@ import type {
   WorktreeRunRef,
   WorktreeRunState,
 } from '../../application/ports/out/ExecutionRunnerPort.out-port.js';
-import type { AgyGuardPort } from '../../application/ports/out/AgyGuardPort.out-port.js';
+import type { AgyGuardCheckResult, AgyGuardPort } from '../../application/ports/out/AgyGuardPort.out-port.js';
+import {
+  agyGuardCheckRecord,
+  agyGuardCheckText,
+  type AgyGuardCallPoint,
+  type AgyGuardCheckRecord,
+} from '../../domain/agy-guard-check.js';
 import type {
   AgyRunUsageRecord,
   AttemptRecord,
@@ -100,6 +110,9 @@ const AGY_RUN_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 
 /** Fallback wall-clock budget when a request carries no time limit. */
 const AGY_RUN_DEFAULT_TIMEOUT_MS = 45 * 60 * 1000;
+
+/** How much longer than agy-run's own `--timeout` the executor waits for a guarded run. */
+const AGY_RUN_TIMEOUT_MARGIN_SECONDS = 120;
 
 /**
  * The only host environment variables the lane's executor process may inherit
@@ -226,7 +239,7 @@ function snapshotPlain(value: unknown, depth = 0, softKey?: string): unknown {
 }
 
 /** A frozen plain-data copy of a request or ref, or null when it is hostile. */
-function readPlainRequest<T>(value: unknown, softKey?: string): T | null {
+export function readPlainRequest<T>(value: unknown, softKey?: string): T | null {
   try {
     if (value === null || typeof value !== 'object') return null;
     const copy = snapshotPlain(value, 0, softKey);
@@ -260,6 +273,10 @@ export function agyRunArgv(options: {
   readonly worktreePath: string;
   readonly model: string;
   readonly mode: AgyRunnerMode;
+  /** agy-run's own time limit; anything but a positive integer passes no flag. */
+  readonly timeoutSeconds?: number;
+  /** A throwaway HOME for the run. agy-run refuses it together with `--detach`. */
+  readonly ephemeralHome?: boolean;
 }): string[] {
   // The model is one value beside --model, never a flag of its own: refuse
   // anything that could be read as one before any argv is built.
@@ -280,7 +297,12 @@ export function agyRunArgv(options: {
     // agy-run refuses `full` without agy's sandbox: the agent runs as the same user as agy-run,
     // and only the sandbox keeps it out of agy-run's run directory (Fable review of #151).
     ...(options.mode === 'full' ? ['--sandbox'] : []),
-    '--detach',
+    ...(options.timeoutSeconds !== undefined &&
+    Number.isSafeInteger(options.timeoutSeconds) &&
+    options.timeoutSeconds > 0
+      ? ['--timeout', `${String(options.timeoutSeconds)}s`]
+      : []),
+    options.ephemeralHome === true ? '--ephemeral-home' : '--detach',
   ];
 }
 
@@ -435,6 +457,110 @@ function agyRefusalClass(stderr: unknown): StopReasonValue {
   return /resource[-_ ]exhausted/i.test(detail) ? 'rate-limited' : 'runner-refused';
 }
 
+/** How much of the end of stderr is read for the failure code. */
+const AGY_FAILURE_TAIL_LIMIT = 65_536;
+/** agy-run's `why` text for broken settings can be a multi-line traceback; how far back its first line is sought. */
+const AGY_SETTINGS_WHY_LIMIT = 40;
+/** The only action names a reason may carry, in the order it lists them; any other is `other`. */
+const AGY_DENIABLE_ACTIONS: ReadonlySet<string> = new Set([
+  'command', 'execute_url', 'mcp', 'other', 'read_file', 'read_url', 'unsandboxed', 'write_file',
+]);
+// The lines bin/agy-run itself writes, spelled as it writes them.
+export const AGY_LINE_ENDED = /^agy-run: ended after \d{1,9} s with exit (\d{1,3}) \(model /;
+export const AGY_LINE_EMPTY = 'agy-run: agy returned an EMPTY response; that is a failed run, never a clean result';
+export const AGY_LINE_NO_JSON = 'agy-run: agy returned no JSON result';
+export const AGY_LINE_AGENT_ERROR = 'agy-run: agy reported a model or agent error (its exit 3); see AGY_ERROR above';
+export const AGY_LINE_DENIED = 'agy-run: agy DENIED itself these actions (headless mode cannot ask):';
+export const AGY_LINE_ALLOW_RULE =
+  "agy-run: an allow rule for them belongs in agy's settings on this host, scoped to the worktree root; that is an owner change";
+export const AGY_LINE_TARGETS = "agy-run: denied targets, from agy's record of conversation ";
+export const AGY_LINE_TARGET = 'agy-run:   ';
+export const AGY_LINE_SETTINGS_WHY = "agy-run: the lane's own agy settings BREAK the rule after the run: ";
+export const AGY_LINE_SETTINGS =
+  'agy-run: a lane may not widen its own permissions (trustedWorkspaces empty, no read_url); this run is a failure and the owner looks';
+export const AGY_LINE_CLEANUP = /^agy-run: (?:refusing to remove .*: it is not under |.* is a symlink; leaving it alone$)/;
+
+/**
+ * A closed code for why an agy run left no result, for the recorded reason
+ * only. No text of stderr is returned.
+ *
+ * stderr is agy's own output followed by agy-run's lines, so a line counts only
+ * as written by agy-run (no cleaning or indent) and only in agy-run's closing
+ * block: read backwards from its `ended after` line, which must be last and
+ * name the same exit status. With no `ended` line at all, exit 1 or 2 with an
+ * agy-run line is a failure before agy started. Both writers share the stream,
+ * so the code is a diagnostic label and nothing may decide on it.
+ */
+function agyFailureCode(stderr: unknown, exitCode: number): string {
+  const lines = agyTailLines(stderr);
+  const ended = AGY_LINE_ENDED.exec(lines.at(-1) ?? '');
+  if (ended === null) return agyNoEndedCode(lines, exitCode);
+  if (Number(ended[1]) !== exitCode) return 'unclassified';
+  let at = lines.length - 2;
+  while (AGY_LINE_CLEANUP.test(lines[at] ?? '')) at -= 1;
+  if (lines[at] === AGY_LINE_SETTINGS) return agySettingsCode(lines, at);
+  const denied = agyDeniedBlock(lines, at);
+  return agyVerdictCode(lines[denied?.above ?? at], exitCode, denied?.actions ?? null);
+}
+
+/** The non-empty lines of the end of stderr, as written but for trailing space. */
+function agyTailLines(stderr: unknown): readonly string[] {
+  return (typeof stderr === 'string' ? stderr.slice(-AGY_FAILURE_TAIL_LIMIT) : '')
+    .split('\n')
+    .map((line) => line.trimEnd())
+    .filter((line) => line !== '');
+}
+
+/** The code of a stderr whose last line is not agy-run's `ended after` line. */
+function agyNoEndedCode(lines: readonly string[], exitCode: number): string {
+  const beforeStart =
+    (exitCode === 1 || exitCode === 2) &&
+    !lines.some((line) => line.includes('agy-run: ended after ')) &&
+    lines.some((line) => line.startsWith('agy-run: '));
+  return beforeStart ? 'setup-failed' : 'unclassified';
+}
+
+/** `at` holds the closing settings line; its opening line must sit within the limit above it. */
+function agySettingsCode(lines: readonly string[], at: number): string {
+  const opened = lines
+    .slice(Math.max(0, at - AGY_SETTINGS_WHY_LIMIT), at)
+    .some((line) => line.startsWith(AGY_LINE_SETTINGS_WHY));
+  return opened ? 'settings-broken' : 'unclassified';
+}
+
+/** The denied-actions block ending at `at`: its actions and the index above it; null when there is none. */
+function agyDeniedBlock(
+  lines: readonly string[],
+  at: number,
+): { readonly actions: string; readonly above: number } | null {
+  let top = at;
+  while ((lines[top] ?? '').startsWith(AGY_LINE_TARGET)) top -= 1;
+  if (top !== at && (lines[top] ?? '').startsWith(AGY_LINE_TARGETS)) top -= 1;
+  const names = lines[top - 1] ?? '';
+  if (lines[top] !== AGY_LINE_ALLOW_RULE || !names.startsWith(AGY_LINE_DENIED)) return null;
+  return { actions: agyDeniedActions(names.slice(AGY_LINE_DENIED.length)), above: top - 2 };
+}
+
+/** The code from agy-run's verdict line and the denied actions; a verdict counts only with its exit status. */
+function agyVerdictCode(verdict: string | undefined, exitCode: number, denied: string | null): string {
+  if (exitCode === 4 && verdict === AGY_LINE_AGENT_ERROR) return 'agent-error';
+  if (denied !== null) return `action-denied:${denied}`;
+  if (exitCode === 1 && verdict === AGY_LINE_EMPTY) return 'empty-response';
+  if (exitCode === 1 && verdict === AGY_LINE_NO_JSON) return 'no-json';
+  return 'unclassified';
+}
+
+function agyDeniedActions(names: string): string {
+  const found = new Set(
+    names
+      .split(' ')
+      .filter((name) => name !== '')
+      .map((name) => (AGY_DENIABLE_ACTIONS.has(name) ? name : 'other')),
+  );
+  if (found.size === 0) return 'other';
+  return [...AGY_DENIABLE_ACTIONS].filter((action) => found.has(action)).join(',');
+}
+
 export interface AgyRunnerAdapterOptions {
   /** Executor owning the lane-runner host's subprocesses. Never defaulted: the transport is a root's decision. */
   readonly executor: CommandExecutorPort;
@@ -468,16 +594,48 @@ export interface AgyRunnerAdapterOptions {
   readonly guard?: AgyGuardPort;
   /** Seconds to wait after a run before the post-check; integer 0 to 3600, default 0. */
   readonly settleSeconds?: number;
-  /** Injected wait between the run and the post-check. */
-  readonly sleep?: (milliseconds: number) => Promise<void>;
+  /** Injected wait, before a re-check and between the run and the post-check; `signal` ends it early. */
+  readonly sleep?: (milliseconds: number, signal?: AbortSignal) => Promise<void>;
+  /** Clock in epoch milliseconds, bounding the re-checks before a run; default the system's. */
+  readonly now?: () => number;
 }
 
 const GUARD_SETTLE_MAX_SECONDS = 3600;
 
-function defaultSleep(milliseconds: number): Promise<void> {
-  if (milliseconds <= 0) return Promise.resolve();
+/**
+ * The re-checks before a run, for a guard whose only failed check is a left lane process. A login's user
+ * manager stays 10 s after its last logout, so the limit is the settle setting held between 20 s (long
+ * enough to outlast it, also with no settle set) and 60 s.
+ */
+const GUARD_RECHECK_INTERVAL_MS = 3_000;
+const GUARD_RECHECK_MIN_SECONDS = 20;
+const GUARD_RECHECK_MAX_SECONDS = 60;
+
+/** True when a left lane process is the one and only thing the guard reported. */
+function onlyProcessLeft(answer: AgyGuardCheckResult): boolean {
+  const checks = answer.outcome === 'changed' ? answer.evidence?.checks : undefined;
+  return checks?.length === 1 && checks[0] === 'process-left';
+}
+
+/** A start waiting to re-check the guard; a stop or an abort ends the wait and no run follows. */
+interface GuardWait {
+  readonly attemptId: string;
+  readonly worktreePath: string;
+  readonly stop: AbortController;
+  /** True between two checks, with none in flight. */
+  sleeping: boolean;
+}
+
+function defaultSleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  if (milliseconds <= 0 || signal?.aborted === true) return Promise.resolve();
   return new Promise((resolve) => {
-    setTimeout(resolve, milliseconds);
+    const done = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, milliseconds);
+    signal?.addEventListener('abort', done, { once: true });
   });
 }
 
@@ -520,7 +678,7 @@ const LOOKUP_FAILED = Symbol('attempt lookup failed');
 const LOOKUP_FAILED_REASON = 'The recorded attempt could not be read';
 
 /** Nothing observed, nothing concluded: the fail-closed session status. */
-function unknownStatus(): RunnerSessionStatus {
+export function unknownStatus(): RunnerSessionStatus {
   return {
     runnerReachable: 'unknown',
     workspacePreparation: 'unprepared',
@@ -534,7 +692,7 @@ function unknownStatus(): RunnerSessionStatus {
  * A confirmed stop. It records exitStatus null and stoppedByRequest, never the 143 of the signal
  * the script may have had to escalate to.
  */
-function stoppedByRequestResult(request: StopRunnerSessionRequest): StopRunnerSessionResult {
+export function stoppedByRequestResult(request: StopRunnerSessionRequest): StopRunnerSessionResult {
   return {
     outcome: 'terminated',
     receipt: {
@@ -548,13 +706,31 @@ function stoppedByRequestResult(request: StopRunnerSessionRequest): StopRunnerSe
   };
 }
 
+/**
+ * The refusal reason of a guard answer that is not clean. `pins` is used only when the guard itself said a
+ * pin differs; the exit code and the failed checks follow when the answer has them.
+ */
+function guardReason(answer: AgyGuardCheckResult, pins: string, other: string): string {
+  const { evidence } = answer;
+  const text = evidence?.checks.includes('pins-changed') === true ? pins : other;
+  return `agy guard: ${text}${evidence === undefined ? '' : ` (${agyGuardCheckText(evidence)})`}`;
+}
+
+function postRunReason(answer: AgyGuardCheckResult): string {
+  return guardReason(answer, 'pinned hashes differ after the run', 'check failed after the run');
+}
+
 export class AgyRunnerAdapter implements ExecutionRunnerPort {
   /** Locator for status/abort calls: the attempt's worktree when known. */
   private readonly worktreeByAttemptId = new Map<string, string>();
   /** The session id of each attempt's latest run that this instance returned as started. */
   private readonly finishedSessionByAttemptId = new Map<string, string>();
-  /** True while a guarded start is running; one agy lane at a time. */
-  private guardedStartInFlight = false;
+  /** The guard checks of each attempt's latest guarded start, until they are taken. */
+  private readonly guardChecksByAttemptId = new Map<string, AgyGuardCheckRecord[]>();
+  /** Settles when the running guarded start ends; null when none runs. One agy lane at a time. */
+  private guardedStart: Promise<void> | null = null;
+  /** The guarded start that is waiting to re-check, if any. */
+  private guardWait: GuardWait | null = null;
 
   constructor(private readonly options: AgyRunnerAdapterOptions) {}
 
@@ -638,7 +814,8 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     if (agent !== undefined && agent.trim() !== '') {
       return { outcome: 'refused', reason: `agy has no agent flag; the seat's agent '${agent}' cannot be honoured` };
     }
-    if (variant !== undefined && variant.trim() !== '') {
+    // `default` names no variant, so it asks for nothing agy cannot do.
+    if (variant !== undefined && variant.trim() !== '' && variant.trim() !== 'default') {
       return { outcome: 'refused', reason: `agy has no variant flag; the seat's variant '${variant}' cannot be honoured` };
     }
 
@@ -653,14 +830,18 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     if (guard === undefined) {
       return this.rememberFinished(request.attemptId, await this.runAgy(request, model));
     }
-    if (this.guardedStartInFlight) {
+    if (this.guardedStart !== null) {
       return { outcome: 'runner-unavailable', reason: 'one agy lane at a time' };
     }
-    this.guardedStartInFlight = true;
+    let ended = (): void => undefined;
+    this.guardedStart = new Promise<void>((resolve) => {
+      ended = resolve;
+    });
     try {
       return this.rememberFinished(request.attemptId, await this.runGuarded(request, model, guard));
     } finally {
-      this.guardedStartInFlight = false;
+      this.guardedStart = null;
+      ended();
     }
   }
 
@@ -709,12 +890,34 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     }
   }
 
+  takeAgyGuardChecks(attemptId: string): readonly AgyGuardCheckRecord[] {
+    const checks = this.guardChecksByAttemptId.get(attemptId) ?? [];
+    this.guardChecksByAttemptId.delete(attemptId);
+    return checks;
+  }
+
+  /** Checks the guard once and keeps the evidence of the answer for the attempt. */
+  private async checkGuard(
+    guard: AgyGuardPort,
+    callPoint: AgyGuardCallPoint,
+    attemptId: string,
+  ): Promise<AgyGuardCheckResult> {
+    const answer = await guard.check();
+    const record = agyGuardCheckRecord(callPoint, answer);
+    if (record !== null) {
+      const earlier = this.guardChecksByAttemptId.get(attemptId) ?? [];
+      this.guardChecksByAttemptId.set(attemptId, [...earlier, record]);
+    }
+    return answer;
+  }
+
   /** The guarded start: pre-check, the run, then a post-check on every exit path. */
   private async runGuarded(
     request: StartRunnerSessionRequest,
     model: string,
     guard: AgyGuardPort,
   ): Promise<StartRunnerSessionResult> {
+    this.guardChecksByAttemptId.delete(request.attemptId);
     const settleSeconds = this.options.settleSeconds ?? 0;
     if (
       !Number.isInteger(settleSeconds) ||
@@ -723,58 +926,126 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     ) {
       return { outcome: 'runner-unavailable', reason: 'agy guard: unavailable' };
     }
-    const pre = await guard.check();
+    const first = await this.checkGuard(guard, 'before-run', request.attemptId);
+    const { answer: pre, waitedSeconds, stopped } = await this.recheckLeftProcess(guard, first, settleSeconds, request);
+    if (stopped) {
+      return { outcome: 'refused', reason: 'agy start was stopped before the run' };
+    }
     if (pre.outcome === 'busy') {
       return { outcome: 'runner-unavailable', reason: 'agy guard: busy, one agy lane at a time' };
     }
     if (pre.outcome === 'changed') {
       return {
         outcome: 'runner-unavailable',
-        reason: 'agy guard: pinned hashes changed; security stop, do not retry',
+        reason: guardReason(pre, 'pinned hashes changed; security stop, do not retry', 'check failed; security stop, do not retry'),
       };
     }
     if (pre.outcome !== 'clean') {
-      return { outcome: 'runner-unavailable', reason: 'agy guard: unavailable' };
+      return { outcome: 'runner-unavailable', reason: guardReason(pre, 'unavailable', 'unavailable') };
     }
+    // The wait comes out of the run's own time limit, so the attempt never takes longer than it allows.
+    const runRequest =
+      waitedSeconds > 0 && request.timeLimitSeconds > 0
+        ? { ...request, timeLimitSeconds: request.timeLimitSeconds - waitedSeconds }
+        : request;
     let result: StartRunnerSessionResult;
     try {
-      result = await this.runAgy(request, model);
+      result = await this.runAgy(runRequest, model);
     } catch (error) {
       // The run may have touched the pinned files before it threw: verify (best effort), then let
       // the throw propagate so the caller reconciles the unknown start.
-      await this.postRunCheck(guard, settleSeconds).catch(() => undefined);
+      await this.postRunCheck(guard, settleSeconds, request.attemptId).catch(() => undefined);
       throw error;
     }
     // The post-check runs on every exit path (started, blocked, refused, no exit status), not
     // only for a started run. A throw from the check or the settle wait propagates (reconciling).
-    const post = await this.postRunCheck(guard, settleSeconds);
-    if (post === 'clean') {
+    const post = await this.postRunCheck(guard, settleSeconds, request.attemptId);
+    if (post.outcome === 'clean') {
       return result;
     }
     if (result.outcome === 'started') {
       this.worktreeByAttemptId.delete(request.attemptId);
-      return { outcome: 'refused', reason: 'agy guard: pinned hashes differ after the run' };
+      return { outcome: 'refused', reason: postRunReason(post) };
     }
     // Blocked: the lane may still be live, so the result and its reservation stay, whatever the check says.
     if (result.outcome === 'blocked') {
       return result;
     }
-    // Any other non-started result: changed pins refuse; busy or unreadable keep the result.
-    return post === 'changed'
-      ? { outcome: 'refused', reason: 'agy guard: pinned hashes differ after the run' }
-      : result;
+    // Any other non-started result: a guard that did not pass refuses; busy or unreadable keep the result.
+    return post.outcome === 'changed' ? { outcome: 'refused', reason: postRunReason(post) } : result;
+  }
+
+  /**
+   * Re-checks the guard at short intervals while a left lane process is its only failure, up to the limit.
+   * The last answer stands, so a process that stays is refused under its own name and any other answer is
+   * taken at once. Of the re-checks only the latest is kept as evidence, after the first check.
+   */
+  private async recheckLeftProcess(
+    guard: AgyGuardPort,
+    first: AgyGuardCheckResult,
+    settleSeconds: number,
+    request: StartRunnerSessionRequest,
+  ): Promise<{ answer: AgyGuardCheckResult; waitedSeconds: number; stopped: boolean }> {
+    if (!onlyProcessLeft(first)) {
+      return { answer: first, waitedSeconds: 0, stopped: false };
+    }
+    const now = this.options.now ?? Date.now;
+    const sleep = this.options.sleep ?? defaultSleep;
+    const { attemptId, worktreePath, timeLimitSeconds } = request;
+    let limitMs =
+      Math.min(Math.max(settleSeconds, GUARD_RECHECK_MIN_SECONDS), GUARD_RECHECK_MAX_SECONDS) * 1000;
+    if (timeLimitSeconds > 0) {
+      // At least one second is left for the run itself.
+      limitMs = Math.min(limitMs, (timeLimitSeconds - 1) * 1000);
+    }
+    const wait: GuardWait = { attemptId, worktreePath, stop: new AbortController(), sleeping: false };
+    const { signal } = wait.stop;
+    // Raced against the sleep, so a stop ends the wait whatever the sleep does with the signal.
+    const stopped = new Promise<void>((resolve) => {
+      signal.addEventListener('abort', () => resolve(), { once: true });
+    });
+    this.guardWait = wait;
+    const startedAt = now();
+    const firstRecords = this.guardChecksByAttemptId.get(attemptId) ?? [];
+    let answer = first;
+    try {
+      let elapsedMs = 0;
+      while (onlyProcessLeft(answer) && elapsedMs < limitMs && !signal.aborted) {
+        wait.sleeping = true;
+        await Promise.race([sleep(Math.min(GUARD_RECHECK_INTERVAL_MS, limitMs - elapsedMs), signal), stopped]);
+        wait.sleeping = false;
+        if (signal.aborted) break;
+        this.guardChecksByAttemptId.set(attemptId, firstRecords);
+        answer = await this.checkGuard(guard, 'before-run', attemptId);
+        elapsedMs = now() - startedAt;
+      }
+    } finally {
+      this.guardWait = null;
+    }
+    const waitedSeconds = Math.ceil((now() - startedAt) / 1000);
+    // A check that answered clean only after the time limit leaves no time for a run.
+    const outOfTime = answer.outcome === 'clean' && timeLimitSeconds > 0 && waitedSeconds >= timeLimitSeconds;
+    return { answer: outOfTime ? first : answer, waitedSeconds, stopped: signal.aborted };
+  }
+
+  /**
+   * Ends a start's wait to re-check. A sleeping start ends at once and is waited for, so the next start
+   * does not find the lane busy; one with a check in flight ends when that check answers.
+   */
+  private async stopGuardWait(wait: GuardWait): Promise<void> {
+    const ending = wait.sleeping ? this.guardedStart : null;
+    wait.stop.abort();
+    await ending;
   }
 
   /** Settles, then re-checks the guard. Throws from the wait or the check propagate. */
   private async postRunCheck(
     guard: AgyGuardPort,
     settleSeconds: number,
-  ): Promise<'clean' | 'busy' | 'changed' | 'unavailable'> {
+    attemptId: string,
+  ): Promise<AgyGuardCheckResult> {
     await (this.options.sleep ?? defaultSleep)(settleSeconds * 1000);
-    const post = await guard.check();
-    return post.outcome === 'clean' || post.outcome === 'busy' || post.outcome === 'changed'
-      ? post.outcome
-      : 'unavailable';
+    return this.checkGuard(guard, 'after-run', attemptId);
   }
 
   private async runAgy(
@@ -787,23 +1058,27 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     this.worktreeByAttemptId.set(request.attemptId, request.worktreePath);
     this.finishedSessionByAttemptId.delete(request.attemptId);
     const mode = this.options.mode ?? 'edit-only';
+    const guarded = this.options.guard !== undefined;
     const argv = agyRunArgv({
       bin: this.binPath(),
       worktreePath: request.worktreePath,
       model,
       mode,
+      ...(guarded ? { timeoutSeconds: request.timeLimitSeconds, ephemeralHome: true } : {}),
     });
 
+    // A guarded run gets a margin so agy-run's own `--timeout` answers first.
     const timeoutMs =
       request.timeLimitSeconds > 0
-        ? request.timeLimitSeconds * 1000
+        ? (request.timeLimitSeconds + (guarded ? AGY_RUN_TIMEOUT_MARGIN_SECONDS : 0)) * 1000
         : AGY_RUN_DEFAULT_TIMEOUT_MS;
     const result = await this.run(argv, { timeoutMs });
 
     // No exit code at all: the budget expired, the process tree was signalled,
-    // or the script never started. `--detach` means the lane may still be
-    // running in the worktree, so the start is blocked: the reservation is
-    // kept and reconcile or stop resolve the worktree.
+    // or the script never started. The lane may still be running in the
+    // worktree (with `--detach` it outlives the dispatcher), so the start is
+    // blocked: the reservation is kept and reconcile or stop resolve the
+    // worktree.
     if (result.exitCode === null) {
       const recovery =
         '; the lane may still be running in the worktree, so inspect it with agy-run --status before retrying';
@@ -826,14 +1101,14 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
       };
     }
     if (result.exitCode !== 0) {
-      return this.agyRefusal(`agy run failed (exit ${String(result.exitCode)})`, result.stderr);
+      return this.agyRefusal('agy run failed', result.exitCode, result.stderr);
     }
 
     const agyResult = parseAgyRunResult(result.stdout);
     if (agyResult === null || agyResult.response === null || agyResult.response.trim() === '') {
       // agy-run already reports an empty response as exit 1; re-checked here so
       // no version of the script can turn one into a clean result.
-      return this.agyRefusal('agy run produced no response', result.stderr);
+      return this.agyRefusal('agy run produced no response', result.exitCode, result.stderr);
     }
 
     return {
@@ -891,6 +1166,11 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     const request = readPlainRequest<StopRunnerSessionRequest>(rawRequest);
     if (request === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy session abort' };
+    }
+    // Nothing runs while a start waits to re-check the guard, and after this none will.
+    if (this.guardWait?.attemptId === request.attemptId) {
+      await this.stopGuardWait(this.guardWait);
+      return stoppedByRequestResult(request);
     }
     const worktreePath = await this.readAgyWorktreePath(request);
     if (worktreePath === LOOKUP_FAILED) {
@@ -984,6 +1264,10 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
     if (worktreePath === null) {
       return { outcome: 'refused', reason: 'Worktree directory not resolved for agy worktree abort' };
     }
+    if (this.guardWait?.worktreePath === worktreePath) {
+      await this.stopGuardWait(this.guardWait);
+      return { outcome: 'aborted', endedAtIso: new Date().toISOString() };
+    }
     let result: {
       readonly exitCode: number | null;
       readonly signal: string | null;
@@ -1051,12 +1335,18 @@ export class AgyRunnerAdapter implements ExecutionRunnerPort {
   }
 
   /**
-   * A refused agy run: the fixed prefix, and the provider's class word only
-   * when the stderr text names one. No provider text is ever stored.
+   * A refused agy run: fixed words, then the provider's class word when the
+   * stderr text names one, else the exit status and a closed failure code. No
+   * provider text is ever stored.
    */
-  private agyRefusal(prefix: string, stderr: unknown): StartRunnerSessionResult {
+  private agyRefusal(what: string, exitCode: number, stderr: unknown): StartRunnerSessionResult {
     const reasonClass = agyRefusalClass(stderr);
-    if (reasonClass === 'runner-refused') return { outcome: 'refused', reason: prefix };
+    const exit = `exit ${String(exitCode)}`;
+    if (reasonClass === 'runner-refused') {
+      return { outcome: 'refused', reason: `${what} (${exit}; ${agyFailureCode(stderr, exitCode)})` };
+    }
+    // A failed exit keeps its status beside the class; a zero exit never named one.
+    const prefix = exitCode === 0 ? what : `${what} (${exit})`;
     return { outcome: 'refused', reason: `${prefix}: ${reasonClass}`, reasonClass };
   }
 

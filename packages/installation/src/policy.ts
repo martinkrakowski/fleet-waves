@@ -2297,11 +2297,13 @@ function readDaemonSection(
     return DAEMON_INVALID;
   }
   // The chain-refresh mode resolves, never refuses: `shadow` (written or
-  // absent) is valid, and `live` or any unknown value becomes `invalid` so a
-  // typo in this optional key can never stop the whole merge policy (CO8a).
-  let chainRefresh: 'shadow' | 'invalid' = 'shadow';
+  // absent) and `off` are valid, and `live` or any unknown value becomes
+  // `invalid` so a typo in this optional key can never stop the whole merge
+  // policy (CO8a).
+  let chainRefresh: ResolvedMergeDaemonPolicy['chainRefresh'] = 'shadow';
   if (Object.hasOwn(block, 'chainRefresh')) {
-    chainRefresh = readOwnDataProperty(block, 'chainRefresh') === 'shadow' ? 'shadow' : 'invalid';
+    const written = readOwnDataProperty(block, 'chainRefresh');
+    chainRefresh = written === 'shadow' || written === 'off' ? written : 'invalid';
   }
   if (budgetSeconds.value >= intervalSeconds.value) {
     return DAEMON_INVALID;
@@ -2342,8 +2344,9 @@ function compareRepositoryKeys(
  * configuration and an absent `policy.daemon` is the D-DT9 defaults; anything malformed anywhere
  * in either section (wrong type, unknown key or enum, out-of-range number, bad repository key,
  * missing `projectId`, empty or sparse `requiredContexts`, secret-shaped text, more than 256
- * repositories) refuses the whole section. `policy.daemon.chainRefresh` is never a refusal: only
- * `shadow` (or absent) is `shadow`; `live` and any unknown value resolve to `invalid` (CO8a).
+ * repositories) refuses the whole section. `policy.daemon.chainRefresh` is never a refusal:
+ * `shadow` (or absent) is `shadow`, `off` is `off`; `live` and any unknown value resolve to
+ * `invalid` (CO8a).
  * `policy.daemon.autoResumeMax` is likewise never a refusal, but an invalid written value
  * resolves fail-closed to `0` (never auto-resume), never to the permissive default.
  * Never salvages a field, never substitutes a default for a written value, never throws and never

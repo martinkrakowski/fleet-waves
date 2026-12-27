@@ -17,6 +17,39 @@ import type { StateDatabase, StateStatements } from './state-database.js';
 /** The most characters of one `body` that are loaded or written. */
 const ATTEMPT_ROW_MAX_CHARS = 8 * 1024 * 1024;
 
+/** A change token of the attempt table, shaped like a file's stat stamp. */
+export interface AttemptStoreStamp {
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly ino: number;
+}
+
+const SELECT_STORE_STAMP =
+  'SELECT count(*) AS size, coalesce(sum(revision), 0) AS mtimeMs, coalesce(max(rowid), 0) AS ino FROM attempt';
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+/** The stamp an answer carries, or null unless all three numbers are non-negative safe integers. */
+export function attemptStoreStampOf(answer: unknown): AttemptStoreStamp | null {
+  if (typeof answer !== 'object' || answer === null || Array.isArray(answer)) return null;
+  const row = answer as { readonly size?: unknown; readonly mtimeMs?: unknown; readonly ino?: unknown };
+  if (
+    !isNonNegativeSafeInteger(row.size) ||
+    !isNonNegativeSafeInteger(row.mtimeMs) ||
+    !isNonNegativeSafeInteger(row.ino)
+  ) {
+    return null;
+  }
+  return { mtimeMs: row.mtimeMs, size: row.size, ino: row.ino };
+}
+
+/** The attempt table's change token, read in the caller's transaction. */
+export function readAttemptStoreStamp(statements: StateStatements): AttemptStoreStamp | null {
+  return attemptStoreStampOf(statements.get(SELECT_STORE_STAMP));
+}
+
 /** The record parser of the attempt store, passed in by the caller. */
 export type AttemptRowParser = (raw: unknown) => VersionedRecordParseResult<AttemptRecord>;
 
@@ -108,13 +141,19 @@ const KEPT_LISTS = new WeakMap<StateDatabase, KeptList>();
 /**
  * Every record, as `readAllAttemptRows` gives them, but the rows are read only after a change: `data_version`
  * moves when another connection commits and `writeCount` when this handle writes. The version is asked in the
- * same transaction as the rows, so both belong to one snapshot. Every caller gets copies.
+ * same transaction as the rows, so both belong to one snapshot. Every caller gets copies. `check` runs first
+ * in that transaction, on every call, and refuses the read by throwing.
  */
-export function listAllAttemptRows(handle: StateDatabase, source: AttemptRowSource): AttemptRecord[] {
+export function listAllAttemptRows(
+  handle: StateDatabase,
+  source: AttemptRowSource,
+  check?: (statements: StateStatements) => void,
+): AttemptRecord[] {
   const kept = KEPT_LISTS.get(handle);
   // A read that fails must leave nothing behind.
   KEPT_LISTS.delete(handle);
   const read = handle.read((statements) => {
+    check?.(statements);
     const dataVersion = dataVersionOf(statements.get('PRAGMA data_version'));
     const writeCount = handle.writeCount();
     const unchanged = kept !== undefined && kept.dataVersion === dataVersion && kept.writeCount === writeCount;

@@ -18,7 +18,7 @@ import { types } from 'node:util';
 
 import { readSweepHaltStatus } from '@fleet/work-execution';
 
-import { conductorCommand, maybeCleanUpMerged, maybeSweepWorktrees } from '../conductor.js';
+import { conductorCommand, printWorktreeSummary, maybeCleanUpMerged, maybeSweepWorktrees } from '../conductor.js';
 import { FileLockTimeoutError, lockHostTag, withFileLock } from '../file-store.js';
 import {
   ORPHAN_SWEEP_HOST_NAMES,
@@ -76,7 +76,7 @@ function reaped(removed: string[], refused: string[] = []) {
 
 function swept(over: Record<string, unknown> = {}) {
   return {
-    outcome: 'swept' as const, dryRun: false, hosts: 1, hostsFailed: 0, examined: 0, removed: 0,
+    outcome: 'swept' as const, dryRun: false, hosts: 1, hostsFailed: 0, cursorUnsaved: 0, examined: 0, removed: 0,
     keptLive: 0, keptYoung: 0, keptNoExit: 0, refused: 0, capped: false, ...over,
   };
 }
@@ -294,7 +294,7 @@ describe('sweepWorktrees parked-run release (GCPARK1d)', () => {
       runtime: fakeRuntime({ release }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false, deadlineAtMs: Date.now() - 1,
     });
     expect(release).not.toHaveBeenCalled();
-    expect(summary.parkedRelease).toBeUndefined();
+    expect(summary.parkedRelease).toEqual({ outcome: 'skipped', reason: 'deadline' });
   });
 });
 
@@ -319,6 +319,80 @@ describe('sweepWorktrees gate-job directories', () => {
     expect(gateSweep).toHaveBeenCalledWith({ retentionDays: 9, maxRemovals: 200, dryRun: false, timeoutMs: 15_000 });
     expect(summary.gateJobs).toMatchObject({ outcome: 'swept', removed: 7, keptLive: 2, keptYoung: 5 });
     expect(decisionOfSummary(summary)).toMatchObject({ gateJobs: { removed: 7, keptLive: 2 } });
+  });
+
+  /** A reap that uses up the whole sweep: the clock ends past the deadline. */
+  const slowReap = (answer = reaped([])) => vi.fn(async () => {
+    vi.setSystemTime(Date.now() + 10 * 60_000);
+    return answer;
+  });
+
+  it('a skipped pass names its reason instead of a bare null, in the driver order', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const gateSweep = vi.fn(async () => swept());
+      const summary = await sweepWorktrees({
+        runtime: fakeRuntime({ reap: slowReap(), gateSweep }), reaper: RELEASE_ON, nowIso: NOW, dryRun: false,
+        maxRemovals: 20, deadlineAtMs: Date.now() + 60_000,
+      });
+      const skipped = { outcome: 'skipped', reason: 'deadline' };
+      expect(gateSweep).not.toHaveBeenCalled();
+      expect(summary).toMatchObject({ gateJobs: skipped, orphanWorktrees: skipped, parkedRelease: skipped });
+      expect(decisionOfSummary(summary)).toMatchObject({ gateJobs: { skipped: 'deadline' }, orphans: { skipped: 'deadline' } });
+      expect(summary.retrySoon).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('the gc command sweeps the gate jobs although the earlier passes use up the time', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const dir = mkdtempSync(join(tmpdir(), 'gategc-slow-'));
+    try {
+      const reap = slowReap();
+      const gateSweep = vi.fn(async () => swept({ removed: 3 }));
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await gate.claim(Date.parse(NOW), false, 135_000, true)).toBeNull();
+      const summary = await sweepInBatches({ runtime: fakeRuntime({ reap, gateSweep }), reaper: REAPER, nowIso: () => NOW, gate });
+      expect(gateSweep).toHaveBeenCalledTimes(1);
+      expect(gateSweep.mock.invocationCallOrder[0]).toBeLessThan(reap.mock.invocationCallOrder[0]!);
+      expect(summary.gateJobs).toMatchObject({ outcome: 'swept', removed: 3 });
+      expect(summary.orphanWorktrees).toEqual({ outcome: 'skipped', reason: 'deadline' });
+    } finally {
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a pass left without a removal bound says so', async () => {
+    const summary = await sweepWorktrees({
+      runtime: runtimeWithOrphans(vi.fn(async () => orphanResult()), vi.fn(async () => reaped(['a', 'b']))),
+      reaper: REAPER, nowIso: NOW, dryRun: false, maxRemovals: 2,
+    });
+    expect(summary.idleWorktrees).toEqual({ outcome: 'skipped', reason: 'bound' });
+    expect(summary.orphanWorktrees).toEqual({ outcome: 'skipped', reason: 'bound' });
+    expect(decisionOfSummary(summary)).toMatchObject({ idle: { skipped: 'bound' }, orphans: { skipped: 'bound' } });
+  });
+
+  it('a later batch with no time left keeps what an earlier batch did', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const dir = mkdtempSync(join(tmpdir(), 'gategc-merge-'));
+    try {
+      let page = 0;
+      const reap = vi.fn(async () => {
+        if (page++ === 0) return { ...reaped([]), nextCursor: 'more' };
+        vi.setSystemTime(Date.now() + 10 * 60_000);
+        return { ...reaped([]), nextCursor: null };
+      });
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await gate.claim(Date.parse(NOW), false, 135_000, true)).toBeNull();
+      const summary = await sweepInBatches({ runtime: runtimeWithOrphans(vi.fn(async () => orphanResult()), reap), reaper: REAPER, nowIso: () => NOW, gate });
+      expect(reap).toHaveBeenCalledTimes(2);
+      expect(summary.orphanWorktrees).toMatchObject({ outcome: 'completed' });
+    } finally {
+      vi.useRealTimers();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('a dry run passes dryRun through, so nothing is removed', async () => {
@@ -347,6 +421,19 @@ describe('sweepWorktrees gate-job directories', () => {
     });
     expect(summary.runWorktrees).toMatchObject({ outcome: 'reaped' });
     expect(summary.gateJobs).toEqual({ outcome: 'unknown', reason: 'sweep-threw:TypeError' });
+  });
+
+  it('a host that failed or kept no resume record is carried into the decision and is never clean', async () => {
+    const quiet = await sweepWorktrees({ runtime: fakeRuntime({}), reaper: REAPER, nowIso: NOW, dryRun: false });
+    expect(worktreeSweepIsNotable({ ...quiet, idleWorktrees: null, retrySoon: false, orphanWorktrees: null })).toBe(false);
+    for (const over of [{ hostsFailed: 2 }, { cursorUnsaved: 1 }]) {
+      const summary = await sweepWorktrees({ runtime: fakeRuntime({ gateSweep: vi.fn(async () => swept(over)) }), reaper: REAPER, nowIso: NOW, dryRun: false });
+      expect(decisionOfSummary(summary)).toMatchObject({ gateJobs: { removed: 0, capped: false, ...over } });
+      expect(worktreeSweepIsNotable({ ...summary, idleWorktrees: null, retrySoon: false, orphanWorktrees: null })).toBe(true);
+      const io = { stdout: vi.fn(), stderr: vi.fn() };
+      expect(printWorktreeSummary({ ...quiet, idleWorktrees: null }, io as never)).toBe(0);
+      expect(printWorktreeSummary({ ...summary, idleWorktrees: null }, io as never)).toBe(1);
+    }
   });
 
   it('hands the lease check to the gate-job sweep, so it can stop before it removes', async () => {
@@ -538,11 +625,9 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
     expect(onDone).not.toHaveBeenCalled();
     expect(gate.due(WORKTREE_GC_INTERVAL_MS * 2, false)).toBe(false);
     gate.start(1, 120_000, sweep, onDone);
-    await Promise.resolve();
-    expect(sweep).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(sweep).toHaveBeenCalledTimes(1));
     finish();
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    expect(onDone).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
     expect(gate.due(WORKTREE_GC_INTERVAL_MS * 2, false)).toBe(true);
   });
 
@@ -553,15 +638,16 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
       seen.push(skip);
       return done(['run-dirty']);
     };
-    gate.start(0, 1_000, sweep, () => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    gate.start(WORKTREE_GC_INTERVAL_MS, 1_000, sweep, () => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    gate.start(2 * WORKTREE_GC_INTERVAL_MS, 1_000, async (_d, skip) => {
+    const runAndWait = (nowMs: number, work: typeof sweep): Promise<void> =>
+      new Promise((resolve) => {
+        gate.start(nowMs, 1_000, work, () => resolve());
+      });
+    await runAndWait(0, sweep);
+    await runAndWait(WORKTREE_GC_INTERVAL_MS, sweep);
+    await runAndWait(2 * WORKTREE_GC_INTERVAL_MS, async (_d, skip) => {
       seen.push(skip);
       return done([]);
-    }, () => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    });
     expect(seen).toEqual([[], ['run-dirty'], ['run-dirty']]);
   });
 
@@ -596,7 +682,7 @@ describe('detached start, repairs scope, call timeout, refused memo', () => {
       await vi.advanceTimersByTimeAsync(20_000);
       const s = await pending;
       expect(s.runWorktrees).toEqual({ outcome: 'unknown', reason: expect.stringMatching(/^sweep-threw:/) });
-      expect(s.idleWorktrees).toBeNull(); // no idle pass beside a reap that may still run
+      expect(s.idleWorktrees).toEqual({ outcome: 'skipped', reason: 'reap-unfinished' }); // no idle pass beside a reap that may still run
     } finally {
       vi.useRealTimers();
     }
@@ -664,17 +750,19 @@ describe('maybeSweepWorktrees driver mode', () => {
     const zombies = vi.fn();
     const gate = new WorktreeGcGate();
     await maybeSweepWorktrees('dry-run', io, fakeRuntime({ reap, zombies }), {} as never, REAPER, gate, completed);
-    await new Promise((resolve) => setTimeout(resolve, 10));
     expect(reap).not.toHaveBeenCalled();
     expect(zombies).not.toHaveBeenCalled();
     expect(gate.due(0, false)).toBe(true); // the gate was never started
+    await Promise.resolve();
+    expect(reap).not.toHaveBeenCalled();
+    expect(zombies).not.toHaveBeenCalled();
+    expect(gate.due(0, false)).toBe(true);
   });
 
   it('a live driver starts the sweep detached after a terminal transition', async () => {
     const reap = vi.fn(async () => reaped([]));
     await maybeSweepWorktrees('live', io, fakeRuntime({ reap }), {} as never, { ...REAPER, enabled: false }, new WorktreeGcGate(), completed);
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(reap).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(reap).toHaveBeenCalledTimes(1), { timeout: 4_000 });
   });
 });
 
@@ -686,8 +774,9 @@ describe('automatic sweep halt gate', () => {
   async function liveSweep(runtime: FleetCliRuntime): Promise<string[]> {
     const lines: string[] = [];
     const io = { stdout: () => undefined, stderr: (text: string) => { lines.push(text); } };
-    await maybeSweepWorktrees('live', io, runtime, {} as never, REAPER, new WorktreeGcGate(), completed);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    const gate = new WorktreeGcGate();
+    await maybeSweepWorktrees('live', io, runtime, {} as never, REAPER, gate, completed);
+    await vi.waitFor(() => expect(lines.length).toBeGreaterThan(0), { timeout: 4_000 });
     return lines;
   }
 
@@ -751,12 +840,15 @@ describe('automatic sweep halt gate', () => {
     const runtime = fakeRuntime({ reap, halt });
     const lines: string[] = [];
     const io = { stdout: () => undefined, stderr: (text: string) => { lines.push(text); } };
-    const maybe = maybeSweepWorktrees('live', io, runtime, {} as never, REAPER, new WorktreeGcGate(), completed);
+    const gate = new WorktreeGcGate();
+    const maybe = maybeSweepWorktrees('live', io, runtime, {} as never, REAPER, gate, completed);
     halted = true; // set between scheduling and the sweep's own halt read
     await maybe;
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await vi.waitFor(
+      () => expect(lines.map((line) => JSON.parse(line))).toContainEqual({ worktreeGc: { decision: 'skipped', reason: 'halted' } }),
+      { timeout: 4_000 },
+    );
     expect(reap).not.toHaveBeenCalled();
-    expect(lines.map((line) => JSON.parse(line))).toContainEqual({ worktreeGc: { decision: 'skipped', reason: 'halted' } });
   });
 
   it('sweeps as before when both halts are clear', async () => {
@@ -815,8 +907,7 @@ describe('WorktreeGcGate', () => {
     expect(gate.due(WORKTREE_GC_INTERVAL_MS * 2, false)).toBe(false); // still in flight
     expect(await gate.run(1, 5, async () => summary(false))).toBeNull();
     release();
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    expect(gate.due(WORKTREE_GC_INTERVAL_MS * 2, false)).toBe(true);
+    await vi.waitFor(() => expect(gate.due(WORKTREE_GC_INTERVAL_MS * 2, false)).toBe(true));
   });
 
   it('a synchronously throwing sweep callback frees the gate', async () => {
@@ -1132,6 +1223,26 @@ describe('GC1: one claim across concurrent processes', () => {
         journalFailed: 1,
         journalFailedRuns: [{ runId: 'run-a', branchName: 'fleet/run-a', patchPath: '/srv/wt/a.park.patch' }],
       });
+      expect(summary.retrySoon).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('a manual sweep of several batches sweeps the gate-job directories once, and keeps its capped flag', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gategc-batches-'));
+    try {
+      let page = 0;
+      const reap = vi.fn(async () => ({ ...reaped([]), nextCursor: page++ === 0 ? 'more' : null }));
+      const gateSweep = vi.fn(async () => swept({ removed: 200, capped: true }));
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await gate.claim(Date.parse(NOW), false, 135_000, true)).toBeNull();
+      const summary = await sweepInBatches({ runtime: fakeRuntime({ reap, gateSweep }), reaper: REAPER, nowIso: () => NOW, gate });
+      expect(reap).toHaveBeenCalledTimes(2);
+      expect(gateSweep).toHaveBeenCalledTimes(1);
+      // The command removes far more than a driver pass (200), so a backlog larger than a day's new folders clears.
+      expect(gateSweep).toHaveBeenCalledWith(expect.objectContaining({ maxRemovals: 5_000, dryRun: false }));
+      expect(summary.gateJobs).toMatchObject({ outcome: 'swept', removed: 200, capped: true });
       expect(summary.retrySoon).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1804,7 +1915,7 @@ describe('GCW4: the gc lease is released on SIGTERM and SIGINT', () => {
     }
   });
 
-  it('SIGTERM during an in-flight reap starts no idle, orphan, or gate-job candidates after it settles', async () => {
+  it('SIGTERM during an in-flight reap starts no idle or orphan candidates after it settles, and no second gate-job sweep', async () => {
     const dir = tmpDir();
     try {
       // The lease stays held (nothing releases it), so only the stop flag can prevent later work.
@@ -1827,9 +1938,30 @@ describe('GCW4: the gc lease is released on SIGTERM and SIGINT', () => {
       const summary = await sweep; // the sweep's own promise: nothing after the reap can still be pending
       expect(zombies).not.toHaveBeenCalled();
       expect(reapOrphans).not.toHaveBeenCalled();
-      expect(gateSweep).not.toHaveBeenCalled();
+      // The command sweeps the gate jobs first, so that one call was made before the signal.
+      expect(gateSweep).toHaveBeenCalledTimes(1);
       expect(reap).toHaveBeenCalledTimes(1);
       expect(summary.retrySoon).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('SIGTERM during the gate-job sweep starts no worktree removal', async () => {
+    const dir = tmpDir();
+    try {
+      const gate = new WorktreeGcGate(undefined, undefined, undefined, fileWorktreeGcScheduleStore(dir));
+      expect(await gate.claim(Date.parse(NOW), false, 135_000, true)).toBeNull();
+      let stop = false;
+      const reap = vi.fn(async () => reaped([]));
+      const gateSweep = vi.fn(async () => {
+        stop = true;
+        return swept({ removed: 2 });
+      });
+      const summary = await sweepInBatches({ runtime: fakeRuntime({ reap, gateSweep }), reaper: REAPER, nowIso: () => NOW, gate, shouldStop: () => stop });
+      expect(reap).not.toHaveBeenCalled();
+      expect(summary.gateJobs).toMatchObject({ outcome: 'swept', removed: 2 });
+      expect(summary.runWorktrees).toEqual({ outcome: 'unknown', reason: 'lease-lost' });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -6,6 +6,7 @@ import type {
   LegacyTrainChainsRead,
   LegacyTrainEventsRead,
   LegacyTrainFileRead,
+  LegacyTrainPauseRead,
   LegacyTrainStateRead,
   LegacyTrainStateReadOptions,
   LegacyTrainStateReadPort,
@@ -24,6 +25,9 @@ export interface LegacyTrainStateReadAdapterOptions {
 
 /** The queue, parked, batch and chain files hold one short line per pull request; a larger one is `unreadable`. */
 const SOURCE_FILE_MAX_BYTES = 1_048_576;
+
+/** The shell merge train stops while this entry exists in its state directory. */
+const PAUSE_FILE_NAME = 'paused';
 
 /** A configured file name may not escape the state directory it belongs to. */
 const SAFE_FILE_NAME = /^[A-Za-z0-9._-]{1,128}$/;
@@ -126,6 +130,37 @@ export class LegacyTrainStateReadAdapter implements LegacyTrainStateReadPort {
         return { status: 'too-large' };
       }
       return { status: 'read', lines: Object.freeze(splitLines(buffer.toString('utf8'))) };
+    } catch {
+      return { status: 'unreadable' };
+    } finally {
+      await handle.close().catch(() => undefined);
+    }
+  }
+
+  /**
+   * Report the pause marker from the type of its directory entry alone. `clear`
+   * needs an existing state directory: a missing one is `unreadable`.
+   */
+  async readLegacyTrainPause(options: LegacyTrainStateReadOptions): Promise<LegacyTrainPauseRead> {
+    const stateDir: unknown = options.stateDir;
+    if (typeof stateDir !== 'string' || stateDir === '') {
+      return { status: 'unreadable' };
+    }
+    let handle: fs.FileHandle;
+    try {
+      handle = await fs.open(
+        join(stateDir, PAUSE_FILE_NAME),
+        fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+      );
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT' && (await isDirectory(stateDir))) {
+        return { status: 'clear' };
+      }
+      return { status: 'unreadable' };
+    }
+    try {
+      const stats = await handle.stat();
+      return { status: stats.isFile() ? 'paused' : 'unreadable' };
     } catch {
       return { status: 'unreadable' };
     } finally {
@@ -269,6 +304,14 @@ export class LegacyTrainStateReadAdapter implements LegacyTrainStateReadPort {
     }
     chains.sort((a, b) => a.name.localeCompare(b.name));
     return { status: 'read', chains: Object.freeze(chains) };
+  }
+}
+
+async function isDirectory(path: string): Promise<boolean> {
+  try {
+    return (await fs.stat(path)).isDirectory();
+  } catch {
+    return false;
   }
 }
 

@@ -194,6 +194,7 @@ function deriveHostRunner(runner: NonNullable<HostSection['runner']>): HostRunne
         ? { agyAcknowledgement: runner.agyAcknowledgement }
         : {}),
       ...(runner.guard !== undefined ? { guard: runner.guard } : {}),
+      ...(runner.worktreeHost !== undefined ? { worktreeHost: runner.worktreeHost } : {}),
     };
   }
   return {

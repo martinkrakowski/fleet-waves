@@ -1,4 +1,4 @@
-// DOCESC: a repeated identical Lane Doctor diagnosis raises one attention item (the third sighting), and a pending
+// The Lane Doctor opens one advisory per failing check and raises its attention item once, and a pending
 // claim row that a completed row answered is hidden from readers. The doctor stays suggest-only.
 import { types } from 'node:util';
 import { describe, expect, it } from 'vitest';
@@ -6,33 +6,30 @@ import { describe, expect, it } from 'vitest';
 import { PENDING_CLAIM_LEASE_MS, DiagnoseInvariantFailureUseCase, presentDoctorFindings } from '../application/use-cases/DiagnoseInvariantFailureUseCase.use-case.js';
 import type { DoctorAttentionBody } from '../application/ports/out/AttentionRecordPort.out-port.js';
 import type { DoctorFindingRecord } from '../application/ports/out/FindingsLogPort.out-port.js';
+import { AdvisoryStoreAdapter } from '../infrastructure/adapters/AdvisoryStoreAdapter.adapter.js';
 import { FindingsLogJsonlAdapter } from '../infrastructure/adapters/FindingsLogJsonlAdapter.adapter.js';
 
 const BASE_MS = Date.parse('2026-12-11T08:00:00.000Z');
 const STEP_MS = 5 * 60_000;
 const WORDS = ['alpha', 'bravo', 'charlie', 'delta', 'echo', 'foxtrot', 'golf', 'hotel'];
-const REPEAT_HEAD = 'Lane Doctor repeated diagnosis for INV1';
-
-type Answer = { readonly category: string; readonly action: string } | 'down';
-const A: Answer = { category: 'stalled-gate', action: 'DA-inspect-host' };
-const A_OTHER_ACTION: Answer = { category: 'stalled-gate', action: 'DA-resume' };
-const B: Answer = { category: 'worktree-capacity', action: 'DA-inspect-host' };
 
 function rig(options: { readonly failAttentionCall?: number } = {}) {
-  const state = { ms: BASE_MS, word: 0, next: A as Answer };
+  const state = { ms: BASE_MS, word: 0 };
   const attention: DoctorAttentionBody[] = [];
   const notified: unknown[] = [];
   const order: string[] = [];
+  const history: ('fail' | 'ok')[] = [];
   const log = new FindingsLogJsonlAdapter();
   const useCase = new DiagnoseInvariantFailureUseCase({
     now: () => new Date(state.ms).toISOString(),
     isProxy: types.isProxy,
+    advisoryStore: new AdvisoryStoreAdapter(),
     diagnosis: {
       async diagnose() {
-        if (state.next === 'down') return { outcome: 'unavailable', reasonCode: 'seat-down' };
+        order.push('diagnose');
         return {
           outcome: 'answered',
-          answer: { category: state.next.category, confidence: 0.7, action: state.next.action, nextCheck: 'none', summary: 'Gating runs have no job.' },
+          answer: { category: 'stalled-gate', confidence: 0.7, action: 'DA-inspect-host', nextCheck: 'none', summary: 'Gating runs have no job.' },
         };
       },
     },
@@ -56,131 +53,69 @@ function rig(options: { readonly failAttentionCall?: number } = {}) {
       },
     },
   });
-  /** One pass; the evidence text changes every pass so the digest changes and no pass is debounced. */
-  async function pass(answer: Answer, over: { readonly advanceMs?: number; readonly history?: readonly string[] } = {}) {
-    state.ms += over.advanceMs ?? STEP_MS;
-    state.next = answer;
+  /** One pass carrying the verdicts so far; the evidence text changes every pass but its material signature does not. */
+  async function pass(verdict: 'fail' | 'ok' = 'fail') {
+    state.ms += STEP_MS;
     const word = WORDS[state.word % WORDS.length];
     state.word += 1;
+    history.push(verdict);
     return useCase.diagnoseInvariantFailures({
       projectId: 'fleet-v2',
-      results: [{ id: 'INV1', verdict: 'fail', evidence: [`gating run ${word}`], observedAt: new Date(state.ms).toISOString() }],
+      results: [{ id: 'INV1', verdict, evidence: [`gating run ${word}`], observedAt: new Date(state.ms).toISOString() }],
       deadlineIso: new Date(state.ms + STEP_MS).toISOString(),
-      ...(over.history === undefined ? {} : { verdictHistoryByInvariant: { INV1: over.history } }),
+      verdictHistoryByInvariant: { INV1: [...history] },
     });
   }
-  const rows = async () => {
-    const listed = await log.listRecentFindings({ sinceIso: '2026-01-01T00:00:00.000Z' });
-    if (listed.outcome !== 'listed') throw new Error('log unreadable');
-    return listed.findings;
-  };
-  return { pass, attention, notified, order, rows, iso: (n: number) => new Date(BASE_MS + n * STEP_MS).toISOString() };
+  const diagnoses = () => order.filter((step) => step === 'diagnose').length;
+  return { pass, attention, notified, order, diagnoses };
 }
 
-const repeatItems = (r: ReturnType<typeof rig>) => r.attention.filter((item) => item.summary.startsWith(REPEAT_HEAD));
-
-describe('Lane Doctor repeated diagnosis escalation', () => {
-  it('three identical diagnoses raise exactly one repeated-diagnosis attention item', async () => {
+describe('Lane Doctor advisory escalation', () => {
+  it('three consecutive failures open one advisory and raise exactly one attention item', async () => {
     const r = rig();
-    for (let i = 0; i < 3; i += 1) await r.pass(A);
-    expect(r.attention).toHaveLength(2);
+    await r.pass();
+    await r.pass();
+    expect(r.attention).toHaveLength(0);
+    expect(r.diagnoses()).toBe(0);
+    await r.pass();
+    expect(r.attention).toHaveLength(1);
     expect(r.attention[0].summary.startsWith('Lane Doctor suggestion for INV1')).toBe(true);
-    expect(r.attention[1].summary.startsWith(REPEAT_HEAD)).toBe(true);
-    expect(r.attention[1].kind).toBe(r.attention[0].kind);
-    // The notice goes out for pass 1 only: a constant "always notify" implementation fails here.
     expect(r.notified).toHaveLength(1);
   });
 
-  it('the repeated-diagnosis summary names the count 3 and the first-seen time', async () => {
+  it('a fourth failing verdict raises no second attention item', async () => {
     const r = rig();
-    for (let i = 0; i < 3; i += 1) await r.pass(A);
-    expect(r.attention[1].summary).toContain(`3 times since ${r.iso(1)}`);
-    expect(r.attention[1].summary).not.toContain(`since ${r.iso(3)}`);
-    expect(r.attention[1].summary.length).toBeLessThanOrEqual(600);
+    for (let i = 0; i < 3; i += 1) await r.pass();
+    expect(await r.pass()).toMatchObject({ debounced: 1, diagnosed: 0 });
+    expect(r.attention).toHaveLength(1);
+    expect(r.diagnoses()).toBe(1);
+    expect(r.notified).toHaveLength(1);
   });
 
-  it('raises no second repeat item on the 4th identical diagnosis', async () => {
+  it('an ok verdict before the third failure resets the fail streak', async () => {
     const r = rig();
-    for (let i = 0; i < 4; i += 1) await r.pass(A);
+    for (const verdict of ['fail', 'fail', 'ok', 'fail', 'fail'] as const) await r.pass(verdict);
+    expect(r.attention).toHaveLength(0);
+    // Control: the third failure after the ok verdict does open.
+    await r.pass();
+    expect(r.attention).toHaveLength(1);
+  });
+
+  it('the claim row is written before the diagnosis that opens an advisory', async () => {
+    const r = rig();
+    for (let i = 0; i < 3; i += 1) await r.pass();
+    expect(r.order).toEqual(['claim', 'diagnose', 'completed']);
+  });
+
+  it('an attention failure on opening is counted and retried without a second model call on the next failing pass', async () => {
+    const r = rig({ failAttentionCall: 1 });
+    await r.pass();
+    await r.pass();
+    expect(await r.pass()).toMatchObject({ outcome: 'completed', exitCode: 1, attentionFailures: 1 });
+    expect(await r.pass()).toMatchObject({ outcome: 'completed', attentionFailures: 0 });
     expect(r.attention).toHaveLength(2);
-    expect(repeatItems(r)).toHaveLength(1);
-    expect((await r.rows()).filter((row) => row.reasonCode === null)).toHaveLength(4);
-  });
-
-  it('a changed category resets the streak', async () => {
-    const r = rig();
-    for (const answer of [A, A, A, B, B, B]) await r.pass(answer);
-    expect(r.attention.map((item) => (item.summary.startsWith(REPEAT_HEAD) ? 'repeat' : 'normal'))).toEqual(['normal', 'repeat', 'normal', 'repeat']);
-    expect(r.attention[2].summary).toContain('suggestion');
-    const mixed = rig();
-    for (const answer of [A, A, B, A, A]) await mixed.pass(answer);
-    expect(mixed.attention).toHaveLength(3);
-    expect(repeatItems(mixed)).toHaveLength(0);
-  });
-
-  it('a changed action with the same category resets the streak', async () => {
-    const r = rig();
-    for (const answer of [A, A, A_OTHER_ACTION, A, A]) await r.pass(answer);
-    expect(r.attention).toHaveLength(3);
-    expect(repeatItems(r)).toHaveLength(0);
-    const same = rig();
-    for (const answer of [A_OTHER_ACTION, A_OTHER_ACTION, A_OTHER_ACTION]) await same.pass(answer);
-    expect(repeatItems(same)).toHaveLength(1);
-  });
-
-  it('an invariant pass resets the streak', async () => {
-    const reset = rig();
-    await reset.pass(A, { history: ['fail'] });
-    await reset.pass(A, { history: ['fail', 'fail'] });
-    await reset.pass(A, { history: ['fail', 'fail', 'ok', 'fail'] });
-    expect(repeatItems(reset)).toHaveLength(0);
-    // The same sequence without the pass in the history raises exactly one: the history alone decides the difference.
-    const held = rig();
-    await held.pass(A, { history: ['fail'] });
-    await held.pass(A, { history: ['fail', 'fail'] });
-    await held.pass(A, { history: ['fail', 'fail', 'fail'] });
-    expect(repeatItems(held)).toHaveLength(1);
-  });
-
-  it('an escalated row between identical diagnoses resets the streak', async () => {
-    const r = rig();
-    for (const answer of [A, A, 'down', A] as const) await r.pass(answer);
-    expect(repeatItems(r)).toHaveLength(0);
-    expect(r.attention).toHaveLength(3);
-    const rows = await r.rows();
-    expect(rows.some((row) => row.escalated)).toBe(true);
-  });
-
-  it('rows older than the long debounce window do not count toward the streak', async () => {
-    const r = rig();
-    await r.pass(A);
-    await r.pass(A, { advanceMs: 7 * 60 * 60_000 });
-    await r.pass(A);
-    expect(repeatItems(r)).toHaveLength(0);
-    // Control: the same three passes inside the window do raise one.
-    const near = rig();
-    for (let i = 0; i < 3; i += 1) await near.pass(A);
-    expect(repeatItems(near)).toHaveLength(1);
-  });
-
-  it('a repeat is appended as a completed row and the claim row is still written first', async () => {
-    const r = rig();
-    for (let i = 0; i < 3; i += 1) await r.pass(A);
-    expect(r.order).toEqual(['claim', 'completed', 'claim', 'completed', 'claim', 'completed']);
-    const rows = await r.rows();
-    expect(rows.map((row) => row.reasonCode)).toEqual(['diagnosis-pending', null, 'diagnosis-pending', null, 'diagnosis-pending', null]);
-  });
-
-  it('an attention failure on the 3rd identical diagnosis is counted and not retried on the 4th', async () => {
-    const r = rig({ failAttentionCall: 2 });
-    await r.pass(A);
-    await r.pass(A);
-    const third = await r.pass(A);
-    expect(third).toMatchObject({ outcome: 'completed', exitCode: 1, attentionFailures: 1 });
-    expect(r.attention).toHaveLength(2);
-    const fourth = await r.pass(A);
-    expect(r.attention).toHaveLength(2);
-    expect(fourth).toMatchObject({ outcome: 'completed', exitCode: 0, attentionFailures: 0, diagnosed: 1 });
+    expect(r.attention[1].summary).toContain('diagnosis-interrupted');
+    expect(r.diagnoses()).toBe(1);
   });
 });
 

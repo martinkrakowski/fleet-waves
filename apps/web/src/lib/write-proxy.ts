@@ -890,10 +890,10 @@ export function logoutWebSessionOnServer(input: {
 
 /**
  * Forward one write operation to the API boundary on behalf of a web session.
- * The registry is injectable for tests and defaults to the (empty) production
- * map; a missing operation is refused with 403 and there is never a path
- * passthrough. Concurrent first writes for the same (session, scope) share one
- * in-flight token mint.
+ * The registry is injectable for tests and defaults to the fixed production
+ * registry `WRITE_OPERATIONS`; an unregistered operation is refused with 403
+ * and there is never a path passthrough. Concurrent first writes for the same
+ * (session, scope) share one in-flight token mint.
  */
 export async function proxyWriteOperation(input: ProxyWriteInput): Promise<ProxyResult> {
   const store = input.store ?? getDefaultWebSessionStore();

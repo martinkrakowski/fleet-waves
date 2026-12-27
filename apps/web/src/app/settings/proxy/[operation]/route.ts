@@ -1,5 +1,5 @@
-// Setup-mode six-operation proxy route (onboarding settings UI plan, U3,
-// second part): GET serves only `state` and POST only the other five. Every
+// Setup-mode seven-operation proxy route (onboarding settings UI plan, U3,
+// second part): GET serves only `state` and `draft`, POST only the other five. Every
 // refusal happens before any socket call; accepted requests are proxied over
 // the local Unix socket with the bearer token added server-side.
 import { Buffer } from "node:buffer";

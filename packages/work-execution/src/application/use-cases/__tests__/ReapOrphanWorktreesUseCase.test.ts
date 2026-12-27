@@ -33,6 +33,7 @@ type Facts = Partial<Omit<WorktreeRemovalFacts, 'status' | 'lastActivity'>> & {
 };
 
 interface Scenario {
+  readonly worktreeHostOf?: (hostName: string) => string | undefined;
   readonly worktrees?: readonly Partial<ListedWorktree>[];
   readonly entries?: readonly { readonly name: string; readonly kind: 'dir' | 'file' }[];
   readonly facts?: Readonly<Record<string, Facts>>;
@@ -152,6 +153,7 @@ function harness(scenario: Scenario = {}): Harness {
     },
     workspace,
     now: () => NOW,
+    ...(scenario.worktreeHostOf === undefined ? {} : { worktreeHostOf: scenario.worktreeHostOf }),
     ...(scenario.storeCallTimeoutMs === undefined ? {} : { storeCallTimeoutMs: scenario.storeCallTimeoutMs }),
   } as unknown as ReapOrphanWorktreesDependencies;
   return { useCase: new ReapOrphanWorktreesUseCase(deps), archiveCalls, removeCalls, inspectCalls, allCalls: () => calls };
@@ -633,5 +635,46 @@ describe('ReapOrphanWorktreesUseCase', () => {
     const throwing = harness({ worktrees });
     expect(await throwing.useCase.reapOrphanWorktrees({ dryRun: false, renew: async () => { throw new Error('x'); } })).toMatchObject({ outcome: 'unknown', reason: 'lease-lost' });
     expect(throwing.removeCalls).toEqual([]);
+  });
+});
+
+describe('ReapOrphanWorktreesUseCase with a homed host', () => {
+  const homed = (name: string): string | undefined => (name === 'agy-host' ? 'lane-host' : undefined);
+  const home = { path: CLONE, worktreeRoot: ROOT };
+  const sweep = (clones: Record<string, unknown>, hostNames?: readonly string[]) => {
+    const h = harness({
+      worktrees: [wt('xa1111')],
+      worktreeHostOf: homed,
+      profiles: [{ projectId: 'p1', status: 'active', repository: 'r', clones, gateProcedures: [], revision: 1 }],
+    });
+    return { h, result: h.useCase.reapOrphanWorktrees({ dryRun: false, ...(hostNames === undefined ? {} : { hostNames }) }) };
+  };
+
+  it('scans a clone listed with the same path and root once, under the worktree host', async () => {
+    const { h, result } = sweep({ 'agy-host': home, 'lane-host': home });
+    const done = completed(await result);
+    expect(done.counts.clones).toBe(1);
+    expect(done.counts.hostsFailed).toBeUndefined();
+    expect(h.removeCalls).toHaveLength(1);
+  });
+
+  it.each([
+    ['a different path', { 'lane-host': home, 'agy-host': { path: '/srv/elsewhere', worktreeRoot: ROOT } }],
+    ['a different root', { 'lane-host': home, 'agy-host': { path: CLONE, worktreeRoot: '/srv/elsewhere' } }],
+    ['no worktree-host entry', { 'agy-host': home }],
+  ])('counts a homed entry with %s as failed and scans nothing under its name', async (_what, clones) => {
+    const { h, result } = sweep(clones, ['agy-host']);
+    const done = completed(await result);
+    expect(done.counts).toMatchObject({ clones: 0, hostsFailed: 1 });
+    expect(h.removeCalls).toEqual([]);
+    expect(h.inspectCalls).toEqual([]);
+  });
+
+  it('a sweep limited to the homed host removes nothing', async () => {
+    const { h, result } = sweep({ 'lane-host': home, 'agy-host': home }, ['agy-host']);
+    const done = completed(await result);
+    expect(done.counts.clones).toBe(0);
+    expect(done.counts.hostsFailed).toBeUndefined();
+    expect(h.removeCalls).toEqual([]);
   });
 });

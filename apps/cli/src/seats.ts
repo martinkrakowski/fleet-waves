@@ -35,7 +35,22 @@ import {
   type InstallationState,
 } from "./hosts.js";
 import { formatDoctorLine, type CliIo } from "./index.js";
-import type { RecordSeatObservationPort } from "@fleet/work-execution";
+import {
+  PREVIEW_SEAT_REVIEW_KINDS,
+  type CommitSeatSelectionPort,
+  type PreviewSeatSelectionPort,
+  type ReadSeatCatalogPort,
+  type RecordSeatObservationPort,
+  type WorkOrderRepositoryPort,
+} from "@fleet/work-execution";
+
+/** What `seats show`, `next` and `take` answer through; the composed runtime supplies it. */
+export interface SeatSelectionPorts {
+  readonly readSeatCatalog: Pick<ReadSeatCatalogPort, "execute">;
+  readonly previewSeatSelection: Pick<PreviewSeatSelectionPort, "execute">;
+  readonly commitSeatSelection: CommitSeatSelectionPort;
+  readonly workOrderRepository: Pick<WorkOrderRepositoryPort, "findWorkOrderById">;
+}
 
 /** Options the driver and tests inject; every default composes the real thing. */
 export interface SeatsCliOptions {
@@ -54,6 +69,8 @@ export interface SeatsCliOptions {
    * runtime supplies it, and tests inject their own. Help needs none.
    */
   readonly recordSeatObservation?: RecordSeatObservationPort;
+  /** Behind `seats show`, `next` and `take`; a usage error or help needs none. */
+  readonly selection?: SeatSelectionPorts;
 }
 
 const SEATS_HELP = `Usage: fleet-v2 seats free-tier [status|on|off] [--yes]
@@ -91,12 +108,19 @@ const SEATS_GROUP_HELP = `Usage: fleet-v2 seats list | check | free-tier [status
                 | observe --seat <seatId> --outcome <outcome>
                           (--attempt <attemptId> | --review-request <reviewRequestId>)
                           [--observation-id <id>] [--observed-at <iso>] [--dry-run]
+                | show [--json]
+                | next --projectId <id> --role <first-pass|fix|review> [...]
+                | take --role <review|pre-merge> --workOrder <id> --kind <kind>
 
   list       print every seat declared in the installation file
   check      run the loader and the doctor's seat probes over each seat
   free-tier  show or change policy.useFreeSeats (see 'fleet-v2 seats free-tier --help')
   observe    record one seat observation from outside the runner (SR6; see
              'fleet-v2 seats observe --help')
+  show       print the seat catalogue and the seat plan; writes nothing
+  next       print the seat the next selection would take; writes nothing
+  take       take one rotation ticket and print the seat for a review (see
+             'fleet-v2 seats take --help')
 
 Exit codes: 0 shown, recorded or healthy, 1 refused or failing, 2 usage error.`;
 
@@ -673,6 +697,322 @@ async function freeTierCommand(
     : changeFreeTier(file, parsed.action, parsed.yes, io, options);
 }
 
+const SELECTION_HELP = `Usage: fleet-v2 seats show [--json]
+       fleet-v2 seats next --projectId <id> --role <first-pass|fix|review>
+                           [--kind <brief-check|code-review|pre-merge>]
+                           [--workOrderId <id>] [--attemptId <id>] [--round <n>] [--json]
+       fleet-v2 seats take --role <review|pre-merge> --workOrder <id>
+                           --kind <brief-check|code-review|pre-merge> [--json]
+
+show prints the seat catalogue and the seat plan. next prints the seat the next
+selection would take. Neither writes anything. take takes one rotation ticket
+for the project of the work order and prints the seat; the ticket stays taken
+when no seat is available. --role pre-merge takes --kind pre-merge only.
+
+Exit codes: 0 ok, selected or pinned, 1 absent, unknown, exhausted or refused,
+2 usage error.`;
+
+type SelectionCommand = "show" | "next" | "take";
+
+/** The flags of each selection subcommand, with whether each takes a value. */
+const SELECTION_FLAGS: ReadonlyMap<string, ReadonlyMap<string, boolean>> = new Map([
+  ["show", new Map([["json", false]])],
+  [
+    "next",
+    new Map([
+      ["projectId", true],
+      ["role", true],
+      ["kind", true],
+      ["workOrderId", true],
+      ["attemptId", true],
+      ["round", true],
+      ["json", false],
+    ]),
+  ],
+  [
+    "take",
+    new Map([
+      ["role", true],
+      ["workOrder", true],
+      ["kind", true],
+      ["json", false],
+    ]),
+  ],
+]);
+
+const REQUIRED_FLAGS: Readonly<Record<SelectionCommand, readonly string[]>> = {
+  show: [],
+  next: ["projectId", "role"],
+  take: ["role", "workOrder", "kind"],
+};
+
+const ROLES: Readonly<Record<"next" | "take", readonly string[]>> = {
+  next: ["first-pass", "fix", "review"],
+  take: ["review", "pre-merge"],
+};
+
+const RESERVED_VALUES: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
+type ParsedSelectionArgs =
+  | { readonly ok: true; readonly help: true }
+  | {
+      readonly ok: true;
+      readonly help: false;
+      readonly command: SelectionCommand;
+      readonly values: ReadonlyMap<string, string>;
+    }
+  | { readonly ok: false; readonly error: string };
+
+function isSelectionCommand(head: string | undefined): head is SelectionCommand {
+  return head === "show" || head === "next" || head === "take";
+}
+
+/** Read one flag into `values`; the index of the last token used, or why it is wrong. */
+function readSelectionFlag(
+  tokens: readonly string[],
+  index: number,
+  flags: ReadonlyMap<string, boolean>,
+  values: Map<string, string>,
+): number | string {
+  const token = tokens[index];
+  if (!token.startsWith("--") || token === "--") {
+    return `Unexpected argument: ${token}`;
+  }
+  const separator = token.indexOf("=");
+  const flag = token.slice(2, separator === -1 ? undefined : separator);
+  const takesValue = flags.get(flag);
+  if (takesValue === undefined) {
+    return `Unknown option: --${flag}`;
+  }
+  if (values.has(flag)) {
+    return `--${flag} was given twice`;
+  }
+  if (!takesValue) {
+    values.set(flag, "");
+    return separator === -1 ? index : `--${flag} takes no value`;
+  }
+  const last = separator === -1 ? index + 1 : index;
+  const value = separator === -1 ? tokens[last] : token.slice(separator + 1);
+  if (value === undefined || value === "" || value.startsWith("--")) {
+    return `--${flag} requires a value`;
+  }
+  if (RESERVED_VALUES.has(value)) {
+    return `Invalid value for --${flag}`;
+  }
+  values.set(flag, value);
+  return last;
+}
+
+/** Why a given `--round` or `--kind` value cannot be read, or null. */
+function optionValueError(values: ReadonlyMap<string, string>): string | null {
+  const round = values.get("round");
+  if (round !== undefined && !(/^\d+$/.test(round) && Number.isSafeInteger(Number(round)))) {
+    return "--round must be a non-negative integer";
+  }
+  const kind = values.get("kind");
+  const kinds: readonly string[] = PREVIEW_SEAT_REVIEW_KINDS;
+  if (kind !== undefined && !kinds.includes(kind)) {
+    return `--kind must be one of ${kinds.join(", ")}`;
+  }
+  return null;
+}
+
+/** The required flags and the value rules of one selection subcommand. */
+function selectionValueError(
+  command: SelectionCommand,
+  values: ReadonlyMap<string, string>,
+): string | null {
+  const missing = REQUIRED_FLAGS[command].find((flag) => !values.has(flag));
+  if (missing !== undefined) {
+    return `--${missing} is required`;
+  }
+  if (command === "show") {
+    return null;
+  }
+  const role = values.get("role") as string;
+  if (!ROLES[command].includes(role)) {
+    return `--role must be one of ${ROLES[command].join(", ")}`;
+  }
+  if (command === "take" && role === "pre-merge" && values.get("kind") !== "pre-merge") {
+    return "--role pre-merge takes --kind pre-merge only";
+  }
+  return optionValueError(values);
+}
+
+function parseSelectionArgs(
+  command: SelectionCommand,
+  tokens: readonly string[],
+): ParsedSelectionArgs {
+  const flags = SELECTION_FLAGS.get(command) as ReadonlyMap<string, boolean>;
+  const values = new Map<string, string>();
+  for (let index = 0; index < tokens.length; index += 1) {
+    if (isHelpToken(tokens[index])) {
+      return { ok: true, help: true };
+    }
+    const read = readSelectionFlag(tokens, index, flags, values);
+    if (typeof read === "string") {
+      return { ok: false, error: `${read}\n${SELECTION_HELP}` };
+    }
+    index = read;
+  }
+  const error = selectionValueError(command, values);
+  return error === null
+    ? { ok: true, help: false, command, values }
+    : { ok: false, error: `${error}\n${SELECTION_HELP}` };
+}
+
+/** True when the invocation is a `show`, `next` or `take` that will ask the runtime. */
+export function seatsSelectionNeedsRuntime(
+  argv: readonly string[],
+  options: SeatsCliOptions = {},
+): boolean {
+  const [head, ...rest] = argv;
+  if (!isSelectionCommand(head) || options.selection !== undefined) {
+    return false;
+  }
+  const parsed = parseSelectionArgs(head, rest);
+  return parsed.ok && !parsed.help;
+}
+
+/** The value as a record, or null when it is anything else. */
+function recordOf(value: unknown): Readonly<Record<string, unknown>> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Readonly<Record<string, unknown>>)
+    : null;
+}
+
+/** `id (model on tool)`, or null when the value is not a seat. */
+function seatText(value: unknown): string | null {
+  const seat = recordOf(value);
+  if (seat === null || typeof seat.id !== "string" || typeof seat.model !== "string") {
+    return null;
+  }
+  const tool = typeof seat.tool === "string" ? seat.tool : "opencode";
+  return `${seat.id} (${seat.model} on ${tool})`;
+}
+
+/** The text of an `ok`, `selected` or `pinned` answer, or null when it cannot be read. */
+function answerText(answer: Readonly<Record<string, unknown>>): string | null {
+  if (answer.outcome === "ok") {
+    const plan = recordOf(answer.plan);
+    if (plan === null) {
+      return null;
+    }
+    const lines: string[] = [];
+    for (const role of ROLES.next) {
+      const seats = plan[role];
+      for (const seat of Array.isArray(seats) ? seats : []) {
+        lines.push(`${role}: ${seatText(seat)}\n`);
+      }
+    }
+    return lines.join("");
+  }
+  const seat = seatText(answer.seat);
+  if (seat === null) {
+    return null;
+  }
+  const ticket = typeof answer.ticket === "number" ? ` ticket ${answer.ticket}` : "";
+  return `${String(answer.outcome)}: ${seat}${ticket}\n`;
+}
+
+const ANSWERED_OUTCOMES: ReadonlySet<unknown> = new Set(["ok", "selected", "pinned"]);
+const UNANSWERED_OUTCOMES: ReadonlySet<unknown> = new Set([
+  "absent",
+  "unknown",
+  "exhausted",
+  "refused",
+]);
+
+/** Print one use-case answer and give its exit code. */
+function printAnswer(result: unknown, json: boolean, io: CliIo): number {
+  const answer = recordOf(result);
+  const answered = answer !== null && ANSWERED_OUTCOMES.has(answer.outcome);
+  const text = answer !== null && answered ? answerText(answer) : null;
+  const known = answered ? text !== null : UNANSWERED_OUTCOMES.has(answer?.outcome);
+  if (answer === null || !known) {
+    io.stderr("refused: unreadable-answer\n");
+    return 1;
+  }
+  if (json) {
+    io.stdout(`${JSON.stringify(answer)}\n`);
+  } else if (text !== null) {
+    io.stdout(text);
+  } else {
+    io.stderr(`${String(answer.outcome)}: ${String(answer.reason)}\n`);
+  }
+  return answered ? 0 : 1;
+}
+
+/** `seats take`: the project comes from the work order; an unknown one takes no ticket. */
+async function takeSeat(
+  values: ReadonlyMap<string, string>,
+  ports: SeatSelectionPorts,
+): Promise<unknown> {
+  const workOrderId = values.get("workOrder") as string;
+  let projectId: string;
+  try {
+    const workOrder = await ports.workOrderRepository.findWorkOrderById(workOrderId);
+    if (workOrder === null) {
+      return { outcome: "refused", reason: "work-order-not-found" };
+    }
+    projectId = workOrder.projectId;
+  } catch {
+    return { outcome: "refused", reason: "store-unreadable" };
+  }
+  const role = values.get("role") as "review" | "pre-merge";
+  return ports.commitSeatSelection.commitSeatSelection({
+    projectId,
+    role,
+    workOrderId,
+    // Only the review role names a kind; the pre-merge role is its own.
+    ...(role === "review" ? { kind: values.get("kind") as "brief-check" } : {}),
+  });
+}
+
+/** The use case's answer to one parsed selection subcommand. */
+function askSelection(
+  command: SelectionCommand,
+  values: ReadonlyMap<string, string>,
+  ports: SeatSelectionPorts,
+): Promise<unknown> {
+  if (command === "show") {
+    return ports.readSeatCatalog.execute();
+  }
+  if (command === "take") {
+    return takeSeat(values, ports);
+  }
+  const request = new Map<string, unknown>(values);
+  request.delete("json");
+  if (values.has("round")) {
+    request.set("round", Number(values.get("round")));
+  }
+  return ports.previewSeatSelection.execute(Object.fromEntries(request));
+}
+
+/** `seats show | next | take`. */
+async function selectionCommand(
+  command: SelectionCommand,
+  argv: readonly string[],
+  io: CliIo,
+  options: SeatsCliOptions,
+): Promise<number> {
+  const parsed = parseSelectionArgs(command, argv);
+  if (!parsed.ok) {
+    io.stderr(`${parsed.error}\n`);
+    return 2;
+  }
+  if (parsed.help) {
+    io.stdout(`${SELECTION_HELP}\n`);
+    return 0;
+  }
+  if (options.selection === undefined) {
+    io.stderr("seat selection is not wired; this build composes no runtime\n");
+    return 1;
+  }
+  const result = await askSelection(parsed.command, parsed.values, options.selection);
+  return printAnswer(result, parsed.values.has("json"), io);
+}
+
 /** `fleet-v2 seats <subcommand>`; exit codes: 0 shown/written, 1 refused, 2 usage. */
 export async function seatsCommand(
   argv: readonly string[],
@@ -693,6 +1033,9 @@ export async function seatsCommand(
   }
   if (head === "observe") {
     return observeSeat(rest, io, options);
+  }
+  if (isSelectionCommand(head)) {
+    return selectionCommand(head, rest, io, options);
   }
   if (head !== "list" && head !== "check") {
     io.stderr(`Unknown seats subcommand: ${head}\n${SEATS_GROUP_HELP}\n`);

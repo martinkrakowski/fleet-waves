@@ -5,7 +5,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -622,5 +622,424 @@ describe('budget and path shape', () => {
     for (const bad of ['/', '', 'a', '/a//b', '/a/./b', '/a/../b', '/a\0b', '/a/', 7, null]) {
       expect(isCleanAbsolutePath(bad)).toBe(false);
     }
+  });
+});
+
+/** A worktree of a commit that ignores `*.log`, with the files given committed. */
+function committing(files: Record<string, string | Buffer> = {}): Env {
+  const env = setup();
+  writeFileSync(path.join(env.clone, '.gitignore'), '*.log\n');
+  for (const [name, content] of Object.entries(files)) {
+    mkdirSync(path.dirname(path.join(env.clone, name)), { recursive: true });
+    writeFileSync(path.join(env.clone, name), content);
+  }
+  git(env.clone, 'add', '-f', '.');
+  git(env.clone, 'commit', '-q', '-m', 'files');
+  git(env.clone, 'branch', '-f', BRANCH);
+  git(env.clone, 'worktree', 'add', '-q', env.worktree, BRANCH);
+  return env;
+}
+const put = (env: Env, name: string, content: string | Buffer) => {
+  mkdirSync(path.dirname(path.join(env.worktree, name)), { recursive: true });
+  writeFileSync(path.join(env.worktree, name), content);
+};
+const drop = (env: Env, name: string) => rmSync(path.join(env.worktree, name), { recursive: true, force: true });
+/** Every file, link and folder of the worktree with its mode and content, and the index. */
+function everything(env: Env): Record<string, string> {
+  const out: Record<string, string> = { index: git(env.worktree, 'ls-files', '-s') };
+  const walk = (folder: string): void => {
+    for (const name of readdirSync(folder)) {
+      const full = path.join(folder, name);
+      if (full === path.join(env.worktree, '.git')) continue;
+      const stat = lstatSync(full);
+      const key = path.relative(env.worktree, full);
+      if (stat.isDirectory()) {
+        out[key] = 'folder';
+        walk(full);
+      } else {
+        out[key] = stat.isSymbolicLink() ? `link ${readlinkSync(full)}` : `${String(stat.mode & 0o777)} ${readFileSync(full).toString('hex')}`;
+      }
+    }
+  };
+  walk(env.worktree);
+  return out;
+}
+const savedRequest = (env: Env) => ({ worktreePath: env.worktree, patchPath: `${env.worktree}.saved.park.patch`, recordedHost: HOST });
+const savePatchOf = async (env: Env) =>
+  expect((await new WorkspaceAdapter({ executor: new LocalExecutor() }).preserveWorktreeEdits(savedRequest(env))).outcome).toBe('preserved');
+const difference = (env: Env, executor: CommandExecutorPort = local()) =>
+  workspaceOver(executor).readStagedDifference({ worktreePath: env.worktree, recordedHost: HOST });
+
+describe('readStagedDifference', () => {
+  it.each<[string, (env: Env) => void]>([
+    ['changed again after it was staged', (env) => { put(env, 'a.txt', 'staged\n'); git(env.worktree, 'add', 'a.txt'); put(env, 'a.txt', 'later\n'); }],
+    ['changed back after it was staged', (env) => { put(env, 'a.txt', 'staged\n'); git(env.worktree, 'add', 'a.txt'); put(env, 'a.txt', 'one\n'); }],
+    ['new, staged and changed again', (env) => { put(env, 'n.txt', 'staged\n'); git(env.worktree, 'add', 'n.txt'); put(env, 'n.txt', 'later\n'); }],
+    ['staged and then deleted', (env) => { put(env, 'a.txt', 'staged\n'); git(env.worktree, 'add', 'a.txt'); drop(env, 'a.txt'); }],
+    ['new, staged and then deleted', (env) => { put(env, 'n.txt', 'staged\n'); git(env.worktree, 'add', 'n.txt'); drop(env, 'n.txt'); }],
+  ])('reports staged content that differs from the file: %s', async (_label, edit) => {
+    const env = committing();
+    edit(env);
+    expect(await difference(env)).toEqual({ outcome: 'present' });
+  });
+
+  it.each<[string, (env: Env) => void]>([
+    ['a file', (env) => git(env.worktree, 'rm', '-q', '--cached', 'a.txt')],
+    ['an ignored file', (env) => git(env.worktree, 'rm', '-q', '--cached', 'k.log')],
+    ['a link', (env) => { git(env.worktree, 'rm', '-q', '--cached', 'a.txt'); drop(env, 'a.txt'); symlinkSync('nowhere', path.join(env.worktree, 'a.txt')); }],
+    ['a file added again with intent to add', (env) => { git(env.worktree, 'rm', '-q', '--cached', 'a.txt'); git(env.worktree, 'add', '-N', 'a.txt'); }],
+  ])('reports a staged removal of a path where there is still %s', async (_label, edit) => {
+    const env = committing({ 'k.log': 'committed\n' });
+    edit(env);
+    expect(await difference(env)).toEqual({ outcome: 'present' });
+  });
+
+  it.each<[string, (env: Env) => void]>([
+    ['a clean tree', () => undefined],
+    ['a staged deletion of an ignored file', (env) => git(env.worktree, 'rm', '-q', 'k.log')],
+    ['a staged rename', (env) => git(env.worktree, 'mv', 'a.txt', 'renamed.txt')],
+    ['a staged change that matches the file', (env) => { put(env, 'a.txt', 'staged\n'); git(env.worktree, 'add', 'a.txt'); }],
+    ['an edit that is not staged', (env) => put(env, 'a.txt', 'later\n')],
+    ['a staged deletion', (env) => git(env.worktree, 'rm', '-q', 'a.txt')],
+    ['an entry with intent to add', (env) => { put(env, 'n.txt', 'new\n'); git(env.worktree, 'add', '-N', 'n.txt'); }],
+    ['a forced file with intent to add', (env) => { put(env, 'n.log', 'new\n'); git(env.worktree, 'add', '-f', '-N', 'n.log'); }],
+  ])('reports nothing for %s', async (_label, edit) => {
+    const env = committing({ 'k.log': 'committed\n' });
+    edit(env);
+    expect(await difference(env)).toEqual({ outcome: 'none' });
+  });
+
+  it.each<[string, (env: Env) => void]>([
+    ['new files only', (env) => put(env, 'kept.txt/new.txt', 'new\n')],
+    ['an ignored file', (env) => put(env, 'kept.txt/in.log', 'in\n')],
+    ['an ignored folder', (env) => put(env, 'kept.txt/dir.log/x', 'x\n')],
+    ['an ignored file and a new one', (env) => { put(env, 'kept.txt/in.log', 'in\n'); put(env, 'kept.txt/new.txt', 'new\n'); }],
+    ['nothing', (env) => mkdirSync(path.join(env.worktree, 'kept.txt'))],
+    ['only an empty folder', (env) => mkdirSync(path.join(env.worktree, 'kept.txt', 'empty'), { recursive: true })],
+    ['a nested repository', (env) => { execFileSync('git', ['init', '-q', path.join(env.worktree, 'kept.txt')]); }],
+  ])('reports a committed file that is now a folder with %s, also one assumed unchanged', async (_label, fill) => {
+    for (const assumed of [false, true]) {
+      const env = committing({ 'kept.txt': 'kept\n' });
+      if (assumed) git(env.worktree, 'update-index', '--assume-unchanged', 'kept.txt');
+      drop(env, 'kept.txt');
+      fill(env);
+      expect(await difference(env)).toEqual({ outcome: 'present' });
+    }
+  });
+
+  it.each<[string, (env: Env) => void]>([
+    ['an ignored file', (env) => put(env, 'dir.log', 'file\n')],
+    ['a new file', (env) => put(env, 'dir.log', 'file\n')],
+    ['a link to nothing', (env) => symlinkSync('nowhere', path.join(env.worktree, 'dir.log'))],
+    ['a link to a folder without the file', (env) => { mkdirSync(path.join(env.base, 'other')); symlinkSync(path.join(env.base, 'other'), path.join(env.worktree, 'dir.log')); }],
+  ])('reports a committed file below a path that is now %s', async (_label, replace) => {
+    const env = committing({ 'dir.log/deep/kept.txt': 'kept\n' });
+    drop(env, 'dir.log');
+    replace(env);
+    expect(await difference(env)).toEqual({ outcome: 'present' });
+  });
+
+  it('reports nothing for a deleted file, a deleted folder, a link in place of a file and a submodule', async () => {
+    const env = committing({ 'gone.txt': 'gone\n', 'dir/deep/kept.txt': 'kept\n', 'linked.txt': 'linked\n' });
+    const other = path.join(env.base, 'other');
+    execFileSync('git', ['init', '-q', '-b', 'main', other]);
+    git(other, 'commit', '-q', '--allow-empty', '-m', 'x');
+    git(env.worktree, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', other, 'sub');
+    git(env.worktree, 'commit', '-q', '-m', 'sub');
+    drop(env, 'gone.txt');
+    drop(env, 'dir');
+    drop(env, 'linked.txt');
+    symlinkSync('.', path.join(env.worktree, 'linked.txt'));
+    put(env, 'sub/inside.txt', 'inside\n');
+    expect(await difference(env)).toEqual({ outcome: 'none' });
+  });
+
+  it('gives the removed paths to the probe as data, never inside the script or in an answer', async () => {
+    const env = committing({ 'a b;$(touch pwned).txt': 'x\n', 'line\nfeed.txt': 'x\n', '-dash': 'x\n', 'a\tb.txt': 'x\n' });
+    const rec = local();
+    expect(await difference(env, rec)).toEqual({ outcome: 'none' });
+    git(env.worktree, 'rm', '-q', '--cached', '--', 'a b;$(touch pwned).txt');
+    expect(await difference(env, rec)).toEqual({ outcome: 'present' });
+    expect(rec.calls.filter((argv) => argv[0] === 'sh').every((argv) => !argv.join(' ').includes('pwned'))).toBe(true);
+    expect(existsSync(path.join(env.worktree, 'pwned'))).toBe(false);
+  });
+
+  it.each(['line\nfeed.txt', 'a\tb.txt', '-dash', ' leading space'])('reads the whole of a removed path: %j', async (name) => {
+    const env = committing({ [name]: 'x\n' });
+    git(env.worktree, 'rm', '-q', '--cached', '--', name);
+    expect(await difference(env)).toEqual({ outcome: 'present' });
+  });
+
+  it.each<[string, (env: Env) => void]>([
+    ['with a repository of its own', (env) => { execFileSync('git', ['init', '-q', path.join(env.worktree, 'dir.log')]); }],
+    ['replaced by a link to a folder with the same names', (env) => { drop(env, 'dir.log'); symlinkSync('twin', path.join(env.worktree, 'dir.log')); }],
+  ])('reports a committed folder %s', async (_label, change) => {
+    const env = committing({ 'dir.log/kept.txt': 'kept\n', 'twin/kept.txt': 'kept\n' });
+    change(env);
+    expect(await difference(env)).toEqual({ outcome: 'present' });
+  });
+
+  it('leaves the index byte for byte as it was, also when the times of files have changed', async () => {
+    const env = committing();
+    git(env.worktree, 'config', 'diff.autoRefreshIndex', 'false');
+    put(env, 'a.txt', 'staged\n');
+    git(env.worktree, 'add', 'a.txt');
+    const later = new Date(Date.now() + 100_000);
+    for (const name of ['a.txt', '.gitignore']) utimesSync(path.join(env.worktree, name), later, later);
+    const index = path.resolve(env.worktree, git(env.worktree, 'rev-parse', '--git-path', 'index'));
+    const before = readFileSync(index);
+    expect(await difference(env)).toEqual({ outcome: 'none' });
+    expect(readFileSync(index).equals(before)).toBe(true);
+  });
+
+  it('answers unknown for a worktree whose configuration is not trusted', async () => {
+    const env = committing();
+    git(env.clone, 'config', 'http.proxy', 'x');
+    expect((await difference(env)).outcome).toBe('unknown');
+  });
+
+  it('answers unknown for a folder that is not the top of a worktree', async () => {
+    const env = committing({ 'dir/kept.txt': 'kept\n' });
+    const answer = await workspaceOver(local()).readStagedDifference({ worktreePath: path.join(env.worktree, 'dir'), recordedHost: HOST });
+    expect(answer.outcome).toBe('unknown');
+  });
+
+  it('answers unknown with no command run when the host does not resolve', async () => {
+    const env = committing();
+    const none = new WorktreeRecreateAdapter({ executorForRecordedHost: () => ({ ok: false, reason: 'no host' }) as never });
+    expect((await none.readStagedDifference({ worktreePath: env.worktree, recordedHost: HOST })).outcome).toBe('unknown');
+  });
+
+  it.each(['--show-toplevel', 'status'])('answers unknown when running a command throws: %s', async (word) => {
+    const env = committing();
+    const executor = new Recording(new LocalExecutor(), (argv) => {
+      if (argv.includes(word)) throw new Error('boom');
+      return null;
+    });
+    expect((await difference(env, executor)).outcome).toBe('unknown');
+  });
+
+  const unanswered: [string, (argv: readonly string[]) => boolean][] = [
+    ['the status', (argv) => argv.includes('status')],
+    ['the files at removed paths', (argv) => argv.includes('fleet-present')],
+    ['the committed paths', (argv) => argv.includes('ls-tree')],
+    ['the index paths', (argv) => argv.includes('ls-files')],
+    ['the probe of the committed paths', (argv) => argv.includes('fleet-covered')],
+  ];
+
+  /** A staged deletion, so that every read of the question runs. */
+  const withDeletion = (): Env => {
+    const env = committing({ 'gone.txt': 'gone\n' });
+    git(env.worktree, 'rm', '-q', 'gone.txt');
+    return env;
+  };
+
+  it.each(unanswered)('answers unknown when a read is not answered or fails: %s', async (_label, chosen) => {
+    const env = withDeletion();
+    for (const result of [failed, { exitCode: 1, signal: null, stdout: '', stderr: '' }]) {
+      const executor = new Recording(new LocalExecutor(), (argv) => (chosen(argv) ? result : null));
+      expect((await difference(env, executor)).outcome).toBe('unknown');
+    }
+  });
+
+  it.each(unanswered)('changes nothing when the question before the reverse patch is not answered: %s', async (_label, chosen) => {
+    const env = withDeletion();
+    put(env, 'a.txt', 'two\n');
+    await savePatchOf(env);
+    const before = everything(env);
+    const executor = new Recording(new LocalExecutor(), (argv) => (chosen(argv) ? failed : null));
+    expect(await workspaceOver(executor).revertSavedPatch(savedRequest(env))).toEqual({ outcome: 'refused', reason: 'patch-does-not-apply' });
+    expect(everything(env)).toEqual(before);
+  });
+
+  it('answers unknown with no command run for a relative path', async () => {
+    const rec = local();
+    expect((await workspaceOver(rec).readStagedDifference({ worktreePath: 'rel', recordedHost: HOST })).outcome).toBe('unknown');
+    expect(rec.calls).toHaveLength(0);
+  });
+});
+
+describe('revertSavedPatch', () => {
+  const lines = (changed: Record<number, string> = {}) =>
+    Array.from({ length: 12 }, (_, at) => `${changed[at] ?? `line ${String(at)}`}\n`).join('');
+  const committed = { 'long.txt': lines(), 'other.txt': 'other\n', 'mode.sh': 'run\n' };
+  const revert = (env: Env) => workspaceOver(local()).revertSavedPatch(savedRequest(env));
+  const status = (env: Env) => git(env.worktree, 'status', '--porcelain');
+  const read = (env: Env, name: string) => readFileSync(path.join(env.worktree, name), 'utf8');
+
+  it.each<[string, (env: Env) => void]>([
+    ['trailing spaces', (env) => put(env, 'other.txt', 'spaces   \n')],
+    ['carriage returns', (env) => put(env, 'other.txt', 'a\r\nb\r\n')],
+    ['a mode alone', (env) => chmodSync(path.join(env.worktree, 'mode.sh'), 0o755)],
+    ['trailing spaces with whitespace fixing set', (env) => { git(env.clone, 'config', 'apply.whitespace', 'fix'); put(env, 'other.txt', 'spaces   \n'); }],
+    ['an ignored file added by force', (env) => { put(env, 'forced.log', 'on purpose\n'); git(env.worktree, 'add', '-f', 'forced.log'); }],
+    ['a deleted file', (env) => drop(env, 'other.txt')],
+    ['a link', (env) => symlinkSync('a.txt', path.join(env.worktree, 'link'))],
+    ['a binary file', (env) => put(env, 'image.bin', Buffer.from([0, 1, 255, 0]))],
+  ])('takes out only what the patch holds, leaving a clean tree: %s', async (_label, edit) => {
+    const env = committing(committed);
+    const before = everything(env);
+    edit(env);
+    await savePatchOf(env);
+    expect(await revert(env)).toEqual({ outcome: 'applied' });
+    expect(status(env)).toBe('');
+    expect(everything(env)).toEqual(before);
+  });
+
+  it('takes out only what the patch holds: an edit of the same line stops it, with nothing changed', async () => {
+    const env = committing(committed);
+    put(env, 'long.txt', lines({ 1: 'saved' }));
+    put(env, 'other.txt', 'saved\n');
+    await savePatchOf(env);
+    put(env, 'long.txt', lines({ 1: 'later' }));
+    const before = everything(env);
+    expect(await revert(env)).toEqual({ outcome: 'refused', reason: 'patch-does-not-apply' });
+    expect(everything(env)).toEqual(before);
+  });
+
+  it.each<[string, (env: Env) => void, string, string, string]>([
+    ['another line of the same file', (env) => put(env, 'long.txt', lines({ 1: 'saved', 10: 'later' })), 'long.txt', lines({ 10: 'later' }), 'M long.txt'],
+    ['another file', (env) => put(env, 'other.txt', 'later\n'), 'other.txt', 'later\n', 'M other.txt'],
+  ])('takes out only what the patch holds and keeps a later edit of %s', async (_label, later, name, kept, shown) => {
+    const env = committing(committed);
+    put(env, 'long.txt', lines({ 1: 'saved' }));
+    await savePatchOf(env);
+    later(env);
+    expect(await revert(env)).toEqual({ outcome: 'applied' });
+    expect(read(env, name)).toBe(kept);
+    expect(status(env)).toBe(shown);
+  });
+
+  it('takes out only what the patch holds and keeps a later edit of a file whose saved change is its mode', async () => {
+    const env = committing(committed);
+    chmodSync(path.join(env.worktree, 'mode.sh'), 0o755);
+    await savePatchOf(env);
+    put(env, 'mode.sh', 'later\n');
+    expect(await revert(env)).toEqual({ outcome: 'applied' });
+    expect(read(env, 'mode.sh')).toBe('later\n');
+    expect(lstatSync(path.join(env.worktree, 'mode.sh')).mode & 0o111).toBe(0);
+    expect(status(env)).toBe('M mode.sh');
+  });
+
+  it('refuses when the reverse patch does not check out as taken out, and leaves the index alone', async () => {
+    const env = committing(committed);
+    put(env, 'other.txt', 'saved\n');
+    await savePatchOf(env);
+    git(env.worktree, 'add', 'other.txt');
+    const rec = new Recording(new LocalExecutor(), (argv) =>
+      argv.includes('--check') && !argv.includes('-R') ? { exitCode: 1, signal: null, stdout: '', stderr: '' } : null,
+    );
+    expect(await workspaceOver(rec).revertSavedPatch(savedRequest(env))).toEqual({ outcome: 'refused', reason: 'patch-not-applied' });
+    expect(rec.calls.some((argv) => argv.includes('reset'))).toBe(false);
+  });
+
+  it('changes nothing when running the question before it throws', async () => {
+    const env = committing(committed);
+    put(env, 'other.txt', 'saved\n');
+    await savePatchOf(env);
+    const before = everything(env);
+    const executor = new Recording(new LocalExecutor(), (argv) => {
+      if (argv.includes('status')) throw new Error('boom');
+      return null;
+    });
+    expect(await workspaceOver(executor).revertSavedPatch(savedRequest(env))).toEqual({ outcome: 'refused', reason: 'patch-does-not-apply' });
+    expect(everything(env)).toEqual(before);
+  });
+
+  it('changes nothing when staged content differs from its file', async () => {
+    const env = committing(committed);
+    put(env, 'other.txt', 'saved\n');
+    await savePatchOf(env);
+    put(env, 'long.txt', 'staged\n');
+    git(env.worktree, 'add', 'long.txt');
+    put(env, 'long.txt', lines());
+    const before = everything(env);
+    expect(await revert(env)).toEqual({ outcome: 'refused', reason: 'patch-does-not-apply' });
+    expect(everything(env)).toEqual(before);
+  });
+
+  it.each<[string, (env: Env) => void]>([
+    ['an ignored file in the folder', (env) => put(env, 'kept.txt/in.log', 'in\n')],
+    ['an empty folder in the folder', (env) => mkdirSync(path.join(env.worktree, 'kept.txt', 'empty'), { recursive: true })],
+  ])('changes no file when a folder stands where the patch would put a file back: %s', async (_label, fill) => {
+    const env = committing({ 'kept.txt': 'kept\n', 'other.txt': 'other\n' });
+    drop(env, 'kept.txt');
+    put(env, 'other.txt', 'edited\n');
+    await savePatchOf(env);
+    fill(env);
+    const before = everything(env);
+    expect(await revert(env)).toEqual({ outcome: 'refused', reason: 'patch-does-not-apply' });
+    expect(everything(env)).toEqual(before);
+  });
+});
+
+describe('readStagedDifference and filter drivers', () => {
+  /** Run with a user configuration that defines the driver `big`, which changes no content. */
+  async function withDriver<T>(run: () => Promise<T>, driver = 'big'): Promise<T> {
+    const home = realpathSync(mkdtempSync(path.join(os.tmpdir(), 'filter-home-')));
+    roots.push(home);
+    writeFileSync(path.join(home, '.gitconfig'), `[filter "${driver}"]\n\tclean = cat\n\tsmudge = cat\n`);
+    const before = process.env['HOME'];
+    process.env['HOME'] = home;
+    try {
+      return await run();
+    } finally {
+      process.env['HOME'] = before;
+    }
+  }
+  const filtered = (): Env => {
+    const env = committing({ '.gitattributes': '*.big filter=big\n*.other filter=missing\n', 'x.big': 'x\n', 'x.other': 'x\n' });
+    put(env, 'a.txt', 'two\n');
+    return env;
+  };
+
+  it('reports a changed file that goes through a configured driver, and changes nothing on a reverse patch', async () => {
+    await withDriver(async () => {
+      const env = filtered();
+      put(env, 'x.big', 'later\n');
+      expect(await difference(env)).toEqual({ outcome: 'present' });
+      await savePatchOf(env);
+      const before = everything(env);
+      expect(await workspaceOver(local()).revertSavedPatch(savedRequest(env))).toEqual({ outcome: 'refused', reason: 'patch-does-not-apply' });
+      expect(everything(env)).toEqual(before);
+    });
+  });
+
+  it.each(['set', 'unset'])('reports a changed file that goes through a configured driver named %s', async (driver) => {
+    await withDriver(async () => {
+      const env = committing({ '.gitattributes': `*.big filter=${driver}\n`, 'x.big': 'x\n' });
+      put(env, 'x.big', 'later\n');
+      expect(await difference(env)).toEqual({ outcome: 'present' });
+    }, driver);
+  });
+
+  it('reports a new file that goes through a configured driver', async () => {
+    await withDriver(async () => {
+      const env = filtered();
+      put(env, 'new.big', 'new\n');
+      expect(await difference(env)).toEqual({ outcome: 'present' });
+    });
+  });
+
+  it('reports nothing for changed files outside a configured driver', async () => {
+    await withDriver(async () => {
+      const env = filtered();
+      put(env, 'x.other', 'later\n');
+      expect(await difference(env)).toEqual({ outcome: 'none' });
+    });
+  });
+
+  it.each([
+    ['the attributes', (argv: readonly string[]) => argv.includes('check-attr')],
+    ['the configured drivers', (argv: readonly string[]) => argv.includes('--get-regexp') && argv.some((word) => word.startsWith('^filter'))],
+  ])('answers unknown when a read is not answered or fails: %s', async (_label, chosen) => {
+    await withDriver(async () => {
+      const env = filtered();
+      put(env, 'x.big', 'later\n');
+      for (const result of [failed, { exitCode: 128, signal: null, stdout: '', stderr: '' }]) {
+        const executor = new Recording(new LocalExecutor(), (argv) => (chosen(argv) ? result : null));
+        expect((await difference(env, executor)).outcome).toBe('unknown');
+      }
+    });
   });
 });

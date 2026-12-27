@@ -25,6 +25,7 @@
  */
 
 import { containsSecretShape, readPlainRecord, snapshotPlainData } from '@fleet/shared';
+import { listClonesOnce } from '../../domain/homed-clones.js';
 import type { IsProxy, PlainFieldSchema, PlainRecordSchema } from '@fleet/shared';
 
 import type { ActionJournalEntryRecord, AttemptRecord, AttemptRunnerRecord, CapacityReservationRecord } from '../../domain/execution-records.js';
@@ -76,6 +77,7 @@ import {
   type ReaperPolicy,
 } from '../../domain/reaper-findings.js';
 import { REAPER_FINDING_KINDS, REAPER_SUBJECT_ID_PATTERN, REQUEST_ID_PATTERN, reaperRepairKey } from '../../domain/lane-run-keys.js';
+import { PassBudget } from './reap-zombies/pass-budget.js';
 
 /**
  * The attention surface the reaper needs, declared locally so application
@@ -164,6 +166,8 @@ export interface ReapZombiesDependencies {
     Partial<Pick<WorkspacePort, 'removeWorktree'>>;
   /** Absent: no enumeration of the active profiles' clones. */
   readonly profiles?: ReaperProjectProfilesPort;
+  /** The host holding a homed host's worktrees: a homed host's clone entry is never read under its own name. */
+  readonly worktreeHostOf?: (hostName: string) => string | undefined;
   /** Absent: the `evidence` fact is unknown, so no merged-worktree finding is reported. */
   readonly forgeRead?: Pick<ForgeReadPort, 'readPullRequest' | 'isConfigured'>;
   /** The digest behind a worktree subject; injected, never node:crypto here. */
@@ -200,6 +204,8 @@ const MAX_RUNS_PER_PASS = 4_096;
 
 /** The context the unseen-finding sweep needs to decide a close or a recovery. */
 interface SettleContext {
+  /** This pass's own budget; a concurrent pass has a different one. */
+  readonly budget: PassBudget;
   readonly projectId: string;
   readonly nowIso: string;
   readonly nowMs: number;
@@ -461,33 +467,6 @@ function effectivePassBudgetSeconds(policy: ReaperPolicy): number {
     : DEFAULT_PASS_BUDGET_SECONDS;
 }
 
-/** The deadline-guard error: the call ran past the remaining pass budget. */
-class BudgetExceededError extends Error {}
-
-/** Race one promise against a timer; a timeout rejects with `BudgetExceededError` when the budget bound it. */
-async function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, budgetOnTimeout: boolean): Promise<T> {
-  if (timeoutMs <= 0) {
-    return Promise.reject(new BudgetExceededError());
-  }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(budgetOnTimeout ? new BudgetExceededError() : new Error('store call exceeded its timeout')),
-      timeoutMs,
-    );
-  });
-  try {
-    // The `await` matters: without it the non-async function returns the race
-    // promise immediately and the `finally` would clear the timer before either
-    // promise settles, so no call would ever time out.
-    return await Promise.race([promise, deadline]);
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
-  }
-}
-
 /** `Date.parse` that never throws: an unparsable or absent time reads as null. */
 function msOfSafe(iso: unknown): number | null {
   if (typeof iso !== 'string') {
@@ -668,6 +647,8 @@ async function safeRead<T>(read: () => Promise<T>, reason: string, unknown: Reap
 
 /** Everything the observation builders fill in for one pass. */
 interface ObservationBuild {
+  /** This pass's own budget; a concurrent pass has a different one. */
+  readonly budget: PassBudget;
   readonly observations: ReaperObservation[];
   readonly attemptsById: Map<string, AttemptRecord>;
   readonly reservationById: Map<string, CapacityReservationRecord>;
@@ -707,12 +688,6 @@ interface PassFacts {
 
 export class ReapZombiesUseCase implements ReapZombiesPort {
   private readonly deps: ReapZombiesDependencies;
-  /** The pass deadline (clock ms) after which no outbound call starts. */
-  private deadlineMs = 0;
-  /** One outbound call's wall-clock budget. */
-  private storeCallTimeoutMs = DEFAULT_STORE_CALL_TIMEOUT_MS;
-  /** The clock behind the pass budget. */
-  private clockMs: () => number = () => Date.now();
 
   constructor(deps: ReapZombiesDependencies) {
     this.deps = deps;
@@ -736,9 +711,12 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     const { projectId, nowIso, nowMs, graceMs, policy } = parsed;
 
     // §3.10.4: the pass wall-clock budget — no outbound call starts past it.
-    this.clockMs = this.deps.clockMs ?? (() => Date.now());
-    this.storeCallTimeoutMs = this.deps.storeCallTimeoutMs ?? DEFAULT_STORE_CALL_TIMEOUT_MS;
-    this.deadlineMs = this.clockMs() + effectivePassBudgetSeconds(policy) * 1000;
+    // Each call builds its own budget so concurrent passes never share a deadline.
+    const budget = new PassBudget({
+      clockMs: this.deps.clockMs ?? (() => Date.now()),
+      budgetMs: effectivePassBudgetSeconds(policy) * 1000,
+      storeCallTimeoutMs: this.deps.storeCallTimeoutMs ?? DEFAULT_STORE_CALL_TIMEOUT_MS,
+    });
 
     // 2. Read the facts. A read that throws is an unknown; the affected part
     // of the pass is skipped, never substituted with an empty read, and an
@@ -760,7 +738,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     // 3-4. Observe and classify. When the attempts read failed, no
     // observation is built at all: a reservation whose attempt could not be
     // read is not classified as `absent`.
-    const built = this.newBuild(unknown);
+    const built = this.newBuild(unknown, budget);
     let findings: ReaperFinding[] = [];
     let gather: WorktreeBuild | null = null;
     if (facts.attempts !== null) {
@@ -770,12 +748,8 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       // rule, the grace, the precedence and the store all apply unchanged.
       // Report only (D6): no worktree is removed, no branch is touched.
       gather = await this.gatherWorktreeAndDisk(built, projectId, facts, nowMs, graceMs, policy);
-      findings = classifyZombies({ observations: built.observations, openFindings: openRecords.map((r) => r.finding) }, nowIso, policy).map(
-        // The reaper never releases capacity: a leaked slot is report-only whatever the policy says.
-        (finding) =>
-          finding.kind === 'leaked-slot'
-            ? (finding.action === 'repair' ? { ...finding, action: 'report' as const } : finding)
-            : finding,
+      findings = classifyZombies({ observations: built.observations, openFindings: priorSightings(openRecords) }, nowIso, policy).map(
+        (finding) => ofPass(finding, projectId),
       );
     }
     const gatherReadsComplete = gather === null || gather.readsComplete;
@@ -789,6 +763,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     }
 
     const ctx: SettleContext = {
+      budget,
       projectId,
       nowIso,
       nowMs,
@@ -835,34 +810,6 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     };
   }
 
-  /** The wall-clock ms left before the pass deadline; <= 0 means the budget is spent. */
-  private remainingMs(): number {
-    return this.deadlineMs - this.clockMs();
-  }
-
-  /**
-   * Run one outbound call under the pass deadline and the per-call store
-   * timeout. `{ ok: false, budget: true }` means the pass budget was spent
-   * (or the call ran past it); `budget: false` means the call itself threw or
-   * hit its store timeout.
-   */
-  private async boundedCall<T>(
-    call: () => Promise<T>,
-  ): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false; readonly budget: boolean }> {
-    const budget = this.remainingMs();
-    if (budget <= 0) {
-      return { ok: false, budget: true };
-    }
-    const timeoutMs = Math.min(this.storeCallTimeoutMs, budget);
-    const budgetOnTimeout = budget <= this.storeCallTimeoutMs;
-    try {
-      const value = await raceWithTimeout(call(), timeoutMs, budgetOnTimeout);
-      return { ok: true, value };
-    } catch (error) {
-      return { ok: false, budget: error instanceof BudgetExceededError };
-    }
-  }
-
   private async readFacts(projectId: string, unknown: ReaperUnknownView[]): Promise<PassFacts> {
     const attempts = await safeRead(() => this.deps.attemptRepo.listAllAttempts(), 'attempts-unreadable', unknown);
     const reservations = await safeRead(
@@ -890,8 +837,9 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     }
   }
 
-  private newBuild(unknown: ReaperUnknownView[]): ObservationBuild {
+  private newBuild(unknown: ReaperUnknownView[], budget: PassBudget): ObservationBuild {
     return {
+      budget,
       observations: [],
       attemptsById: new Map<string, AttemptRecord>(),
       reservationById: new Map<string, CapacityReservationRecord>(),
@@ -1146,7 +1094,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     if (runRepo === undefined || runRepo.list === undefined) {
       return { state: 'absent' };
     }
-    const attempted = await this.boundedCall(() => runRepo.list!());
+    const attempted = await build.budget.boundedCall(() => runRepo.list!());
     if (!attempted.ok) {
       onUnreadable();
       pushBounded(build.unknown, { subject: '', reason: attempted.budget ? 'pass-budget' : 'runs-unreadable' });
@@ -1196,7 +1144,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     profiles: ReaperProjectProfilesPort,
     requestProjectId: string,
   ): Promise<readonly CloneRef[] | null> {
-    const attempted = await this.boundedCall(() => profiles.listProjectProfiles({ status: 'active' }));
+    const attempted = await build.budget.boundedCall(() => profiles.listProjectProfiles({ status: 'active' }));
     if (!attempted.ok) {
       wk.readsComplete = false;
       pushBounded(build.unknown, { subject: '', reason: attempted.budget ? 'pass-budget' : 'profiles-unreadable' });
@@ -1229,11 +1177,8 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         ? defaultBranchValue
         : 'main';
       const defaultRef = 'origin/' + defaultBranch;
+      const entries: [string, { readonly path: string; readonly worktreeRoot: string }][] = [];
       for (const hostName of Object.keys(cloneRecord)) {
-        if (clones.length >= MAX_CLONES_PER_PASS) {
-          pushBounded(build.unknown, { subject: '', reason: 'pass-cap' });
-          return clones;
-        }
         const clone = readField(cloneRecord, hostName);
         if (!isPlainObject(clone)) {
           continue;
@@ -1244,11 +1189,24 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         if (typeof clonePath !== 'string' || clonePath === '' || typeof worktreeRoot !== 'string' || worktreeRoot === '') {
           continue;
         }
+        entries.push([hostName, { path: clonePath, worktreeRoot }]);
+      }
+      const listing = listClonesOnce(Object.fromEntries(entries), (name) => this.deps.worktreeHostOf?.(name));
+      if (listing.unmatched.length > 0) {
+        // A declared clone this pass does not read: nothing unseen is settled.
+        wk.readsComplete = false;
+        pushBounded(build.unknown, { subject: '', reason: 'homed-clone-mismatch' });
+      }
+      for (const [hostName, clone] of listing.listed) {
+        if (clones.length >= MAX_CLONES_PER_PASS) {
+          pushBounded(build.unknown, { subject: '', reason: 'pass-cap' });
+          return clones;
+        }
         clones.push({
           projectId,
           hostName,
-          clonePath,
-          worktreeRoot,
+          clonePath: clone.path,
+          worktreeRoot: clone.worktreeRoot,
           defaultRef,
           recordedHost: cloneHostBlock(hostName),
         });
@@ -1269,7 +1227,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       pushBounded(build.unknown, { subject: '', reason: 'worktree-read-unconfigured' });
       return null;
     }
-    const attempted = await this.boundedCall(() =>
+    const attempted = await build.budget.boundedCall(() =>
       workspace.listWorktrees!({ repositoryRoot: clone.clonePath, recordedHost: clone.recordedHost }),
     );
     if (!attempted.ok) {
@@ -1341,7 +1299,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       pushBounded(build.unknown, { subject: hostDigest, kind: 'disk-pressure', reason: 'disk-unreadable' });
       return false;
     }
-    const attempted = await this.boundedCall(() =>
+    const attempted = await build.budget.boundedCall(() =>
       workspace.readFilesystemSpace!({ path: clone.worktreeRoot, recordedHost: clone.recordedHost }),
     );
     if (!attempted.ok) {
@@ -1404,7 +1362,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       lastActivityMs: lastActivityMs ?? Number.POSITIVE_INFINITY,
     });
     const ten = await this.deriveWorktreeFacts(
-      build, clone, worktreePath, subject, facts0, facts, nowMs, graceMs, policy, journalCache, runJournalCache, wk.runs,
+      build, clone, worktreePath, subject, facts0, facts, nowMs, graceMs, policy, journalCache, runJournalCache, wk.runs, build.budget,
     );
 
     // A busy worktree is reported, not classified (D7).
@@ -1441,7 +1399,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     if (workspace.inspectWorktreeForRemoval === undefined) {
       return fail('worktree-read-unconfigured');
     }
-    const attempted = await this.boundedCall(() =>
+    const attempted = await build.budget.boundedCall(() =>
       workspace.inspectWorktreeForRemoval!({
         repositoryRoot: clone.clonePath,
         worktreePath,
@@ -1473,6 +1431,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     journalCache: Map<string, readonly ActionJournalEntryRecord[] | null>,
     runJournalCache: Map<string, readonly LaneRunJournalEntryRecord[] | null>,
     runs: RunsRead,
+    budget: PassBudget,
   ): Promise<Record<'headOnDefault' | 'clean' | 'unlocked' | 'onBranch' | 'notBusy' | 'notPrimary' | 'quiet' | 'noLiveRecord' | 'runnerIdle' | 'noYoungIntent', ReaperFact>> {
     const naming = this.attemptsNamingWorktree(facts, worktreePath);
     const held = this.heldReservationsNamingWorktree(facts, worktreePath, naming);
@@ -1482,18 +1441,18 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     const quiet: ReaperFact = facts0.lastActivity.unknown || activityMs === null
       ? 'unknown'
       : nowMs - activityMs >= retentionMs ? 'yes' : 'no';
-    const journal = await this.worktreeJournalFacts(naming, journalCache, build.unknown, subject, nowMs, graceMs);
+    const journal = await this.worktreeJournalFacts(naming, journalCache, build.unknown, subject, nowMs, graceMs, budget);
     const { noLiveRecord, noYoungIntent } = this.worktreeRecordFacts(naming, held, facts.reservations, nowMs, graceMs, journal.unreadable, journal.youngIntent);
     // KW4b': a run naming this worktree that is not terminal keeps the
     // `noLiveRecord` fact false; an unreadable run store keeps it unknown.
-    const runsFact = await this.worktreeRunsFact(runs, naming, runJournalCache, build.unknown, subject);
+    const runsFact = await this.worktreeRunsFact(runs, naming, runJournalCache, build.unknown, subject, budget);
     let noLiveRecordFinal = noLiveRecord;
     if (runsFact.state === 'unknown') {
       noLiveRecordFinal = 'unknown';
     } else if (runsFact.state === 'ok' && runsFact.nonTerminal) {
       noLiveRecordFinal = 'no';
     }
-    const runnerIdle = await this.worktreeRunnerIdle(naming, routing, worktreePath);
+    const runnerIdle = await this.worktreeRunnerIdle(naming, routing, worktreePath, budget);
     return {
       headOnDefault: facts0.headOnDefault === true ? 'yes' : facts0.headOnDefault === false ? 'no' : 'unknown',
       clean: facts0.status.tracked === 0 && facts0.status.untracked === 0 && facts0.status.unmerged === 0 ? 'yes' : 'no',
@@ -1520,6 +1479,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     runJournalCache: Map<string, readonly LaneRunJournalEntryRecord[] | null>,
     unknown: ReaperUnknownView[],
     subject: string,
+    budget: PassBudget,
   ): Promise<{ readonly state: 'absent' | 'unknown' | 'ok'; readonly nonTerminal: boolean }> {
     if (runs.state === 'absent') {
       return { state: 'absent', nonTerminal: false };
@@ -1538,7 +1498,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         // The read is deadline-guarded like its neighbours: a `listForRun` that
         // never resolves must end as an unknown within the pass budget, never
         // hang the gathering past it.
-        const attempted = await this.boundedCall(() =>
+        const attempted = await budget.boundedCall(() =>
           listForRun === undefined ? Promise.resolve(null) : listForRun.call(this.deps.runJournal, run.runId),
         );
         entries = attempted.ok ? attempted.value : null;
@@ -1613,13 +1573,14 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     subject: string,
     nowMs: number,
     graceMs: number,
+    budget: PassBudget,
   ): Promise<{ unreadable: boolean; youngIntent: boolean }> {
     let youngIntent = false;
     let unreadable = false;
     for (const attempt of naming) {
       let entries = journalCache.get(attempt.id);
       if (entries === undefined) {
-        const attempted = await this.boundedCall(() =>
+        const attempted = await budget.boundedCall(() =>
           this.deps.executionJournal.listJournalEntriesForAttempt(attempt.id),
         );
         entries = attempted.ok ? attempted.value : null;
@@ -1692,6 +1653,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     naming: readonly AttemptRecord[],
     routing: AttemptRunnerRecord,
     worktreePath: string,
+    budget: PassBudget,
   ): Promise<ReaperFact> {
     const attemptId = naming.length > 0 ? naming[0].id : '';
     const resolved = this.deps.runnerForAttempt.runnerForAttempt({ runner: routing });
@@ -1702,7 +1664,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     if (inspectWorktreeRun === undefined) {
       return 'unknown';
     }
-    const attempted = await this.boundedCall(() =>
+    const attempted = await budget.boundedCall(() =>
       inspectWorktreeRun({ attemptId, worktreePath, runner: routing }),
     );
     if (!attempted.ok) {
@@ -1735,7 +1697,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     const mergeRecordRepo = this.deps.mergeRecordRepo;
     const findByProjectAndBranch = mergeRecordRepo?.findByProjectAndBranch;
     if (findByProjectAndBranch !== undefined && inspected.branch !== null) {
-      const attempted = await this.boundedCall(() =>
+      const attempted = await build.budget.boundedCall(() =>
         findByProjectAndBranch(projectId, inspected.branch as string),
       );
       if (!attempted.ok) {
@@ -1752,7 +1714,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     if (inspected.branch === null) {
       return unreadable('forge-unreadable');
     }
-    const attempted = await this.boundedCall(() =>
+    const attempted = await build.budget.boundedCall(() =>
       forgeRead.readPullRequest({
         ref: { kind: 'branch', branchName: inspected.branch as string },
         timeoutMs: 5000,
@@ -2058,18 +2020,14 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         });
         return repairView(key, finding, 'refused', 'intent-digest-mismatch');
       }
-      // Crash recovery: release any leftover hold, inspect read-only and journal
+      // Crash recovery: release an abandoned hold, inspect read-only and journal
       // `reconciled`; a second removal never runs under this key.
-      const releaseState = await this.bestEffortReleaseHold(findingId, ctx.nowIso, ctx.unknown);
-      if (releaseState === 'failed') {
-        pushBounded(ctx.unknown, {
-          subject: finding.subject,
-          kind: 'merged-worktree',
-          reason: 'hold-release-failed',
-        });
-        return repairView(key, finding, 'skipped', 'hold-release-failed');
+      const refusal = await this.releaseAbandonedHold(findingId, target.worktreePath, ctx);
+      if (refusal !== null) {
+        pushBounded(ctx.unknown, { subject: finding.subject, kind: 'merged-worktree', reason: refusal });
+        return repairView(key, finding, 'refused', refusal);
       }
-      const inspected = await this.inspectWorktreeUnderHold(target);
+      const inspected = await this.inspectWorktreeUnderHold(ctx.budget, target);
       if (inspected !== null && inspected.outcome === 'refused' && inspected.reason === 'not-a-linked-worktree') {
         const journaled = await this.journalResult(
           key, ctx.nowIso, 'reconciled', null, ctx.unknown, finding.subject, finding.kind,
@@ -2092,7 +2050,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     }
 
     // Kill switch: halt stops removals (§3.9.2).
-    const haltState = await this.readHalt();
+    const haltState = await this.readHalt(ctx.budget);
     if (haltState === 'halted') {
       return repairView(key, finding, 'skipped', 'conductor-halted');
     }
@@ -2109,42 +2067,18 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     }
 
     // A crashed earlier pass may have left a hold before its intent; release it
-    // so the hold can be re-acquired fresh — but only while it is still the
-    // hold this pass read. The release is fenced on the record the check read
-    // (KW4ba fix round 3): a hold a concurrent pass acquires between the
-    // listing and the release fails the fence, is never released by this pass,
-    // and this pass proceeds toward no removal. An unreadable hold state
-    // releases nothing.
-    const ownership = await this.holdOwnership(findingId, target, ctx);
-    if (ownership.outcome !== 'free') {
-      const reason = ownership.outcome === 'live' ? 'hold-held-concurrent' : 'hold-state-unknown';
-      pushBounded(ctx.unknown, { subject: finding.subject, kind: 'merged-worktree', reason });
-      return repairView(key, finding, 'refused', reason);
-    }
-    if (ownership.staleHold !== null) {
-      const fenced = await this.fencedReleaseHold(findingId, ownership.staleHold, ctx.nowIso, ctx.unknown);
-      if (fenced === 'changed') {
-        // The fence failed: the held reservation is no longer the one this
-        // pass read, so a concurrent pass owns the hold now and this pass
-        // releases nothing and removes nothing.
-        pushBounded(ctx.unknown, { subject: finding.subject, kind: 'merged-worktree', reason: 'hold-held-concurrent' });
-        return repairView(key, finding, 'refused', 'hold-held-concurrent');
-      }
-      if (fenced !== 'released' && fenced !== 'not-held') {
-        // `unresolved`: the hold state cannot be established, so this pass
-        // releases nothing and removes nothing. The stale leftover stays
-        // recoverable: a later pass re-reads it and fence-releases it once
-        // the hold state reads again — no pass is blocked for ever.
-        pushBounded(ctx.unknown, { subject: finding.subject, kind: 'merged-worktree', reason: 'hold-state-unknown' });
-        return repairView(key, finding, 'refused', 'hold-state-unknown');
-      }
+    // so the hold can be re-acquired fresh.
+    const refusal = await this.releaseAbandonedHold(findingId, target.worktreePath, ctx);
+    if (refusal !== null) {
+      pushBounded(ctx.unknown, { subject: finding.subject, kind: 'merged-worktree', reason: refusal });
+      return repairView(key, finding, 'refused', refusal);
     }
 
     const holdId = mintedUlid(this.deps.newId);
     if (holdId === null) {
       return repairView(key, finding, 'skipped', 'id-source-invalid');
     }
-    const acquired = await this.acquireHold(target, findingId, holdId, ctx.nowIso, ctx.unknown);
+    const acquired = await this.acquireHold(ctx.budget, target, findingId, holdId, ctx.nowIso, ctx.unknown);
     if (acquired === 'busy') {
       return repairView(key, finding, 'skipped', 'worktree-busy');
     }
@@ -2168,7 +2102,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       if (appended !== 'appended') {
         return repairView(key, finding, 'skipped', appended === 'refused' ? 'journal-refused' : 'journal-unwritable');
       }
-      const removed = await this.removeWorktreeUnderHold(target, recheck, sealed);
+      const removed = await this.removeWorktreeUnderHold(ctx.budget, target, recheck, sealed);
       if (removed === 'removed') {
         const journaled = await this.journalResult(
           key, ctx.nowIso, 'completed', null, ctx.unknown, finding.subject, finding.kind,
@@ -2196,7 +2130,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       }
       return repairView(key, finding, 'ambiguous', 'remove-ambiguous');
     } finally {
-      await this.bestEffortReleaseHold(findingId, ctx.nowIso, ctx.unknown);
+      await this.bestEffortReleaseHold(ctx.budget, findingId, ctx.nowIso, ctx.unknown);
     }
   }
 
@@ -2239,7 +2173,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
   }
 
   /** The conductor halt state, deadline-guarded; absent halt reads clear. */
-  private async readHalt(): Promise<'clear' | 'halted' | 'unreadable'> {
+  private async readHalt(budget: PassBudget): Promise<'clear' | 'halted' | 'unreadable'> {
     const halt = this.deps.halt;
     if (halt === undefined) {
       return 'clear';
@@ -2247,7 +2181,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     if (halt === null || typeof halt !== 'object' || typeof halt.read !== 'function') {
       return 'unreadable';
     }
-    const attempted = await this.boundedCall(() => halt.read());
+    const attempted = await budget.boundedCall(() => halt.read());
     if (!attempted.ok) {
       return 'unreadable';
     }
@@ -2267,6 +2201,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
 
   /** Best-effort release of the `reaper-<findingId>` hold, deadline-guarded. */
   private async bestEffortReleaseHold(
+    budget: PassBudget,
     findingId: string,
     nowIso: string,
     unknown: ReaperUnknownView[],
@@ -2276,7 +2211,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       return 'skipped';
     }
     const holdAttemptId = 'reaper-' + findingId;
-    const attempted = await this.boundedCall(() => release.call(this.deps.executionJournal, holdAttemptId, nowIso));
+    const attempted = await budget.boundedCall(() => release.call(this.deps.executionJournal, holdAttemptId, nowIso));
     if (!attempted.ok) {
       if (attempted.budget) {
         return 'skipped';
@@ -2288,6 +2223,36 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
   }
 
   /**
+   * Release the `reaper-<findingId>` hold a crashed pass left behind, and no
+   * other. Null when no hold remains; otherwise the reason nothing was
+   * released. The release is fenced on the record the check read (KW4ba fix
+   * round 3): a hold a concurrent pass acquires between the listing and the
+   * release fails the fence. An unreadable hold state releases nothing, and a
+   * later pass reads it again.
+   */
+  private async releaseAbandonedHold(
+    findingId: string,
+    worktreePath: string | null,
+    ctx: SettleContext,
+  ): Promise<'hold-held-concurrent' | 'hold-state-unknown' | null> {
+    const ownership = await this.holdOwnership(findingId, worktreePath, ctx);
+    if (ownership.outcome === 'live') {
+      return 'hold-held-concurrent';
+    }
+    if (ownership.outcome === 'unknown') {
+      return 'hold-state-unknown';
+    }
+    if (ownership.staleHold === null) {
+      return null;
+    }
+    const fenced = await this.fencedReleaseHold(ctx.budget, findingId, ownership.staleHold, ctx.nowIso, ctx.unknown);
+    if (fenced === 'released' || fenced === 'not-held') {
+      return null;
+    }
+    return fenced === 'changed' ? 'hold-held-concurrent' : 'hold-state-unknown';
+  }
+
+  /**
    * Whether the `reaper-<findingId>` hold is free to release before this pass
    * acquires its own: `free` when no hold names it, or only a stale leftover
    * from a crashed pass (reserved longer ago than a whole pass budget plus the
@@ -2295,11 +2260,13 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
    * reservation id the check read; `live` when a fresh hold shows a concurrent
    * pass still owns it; `unknown` when the listing is unreadable, not an
    * array, or the holder's reservation time cannot be read. A hold this pass
-   * does not own is never released.
+   * does not own is never released. A null `worktreePath` (the worktree is no
+   * longer listed) matches the hold by its attempt id alone, which names this
+   * finding only.
    */
   private async holdOwnership(
     findingId: string,
-    target: MergedWorktreeTarget,
+    worktreePath: string | null,
     ctx: SettleContext,
   ): Promise<
     | { readonly outcome: 'free'; readonly staleHold: CapacityReservationRecord | null }
@@ -2307,7 +2274,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     | { readonly outcome: 'unknown' }
   > {
     const holdAttemptId = 'reaper-' + findingId;
-    const listing = await this.boundedCall(() => this.deps.executionJournal.listActiveReservations());
+    const listing = await ctx.budget.boundedCall(() => this.deps.executionJournal.listActiveReservations());
     if (!listing.ok) {
       return { outcome: 'unknown' };
     }
@@ -2319,7 +2286,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       (reservation): reservation is CapacityReservationRecord =>
         isPlainObject(reservation) &&
         (reservation as { attemptId?: unknown }).attemptId === holdAttemptId &&
-        (reservation as { worktreePath?: unknown }).worktreePath === target.worktreePath,
+        (worktreePath === null || (reservation as { worktreePath?: unknown }).worktreePath === worktreePath),
     );
     const holdReservedAtMs = holds.length === 0 ? undefined : msOfSafe(holds[0].reservedAtIso);
     if (holdReservedAtMs === undefined) {
@@ -2354,6 +2321,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
    * reports the hold unresolved, rather than race an unfenced release.
    */
   private async fencedReleaseHold(
+    budget: PassBudget,
     findingId: string,
     staleHold: CapacityReservationRecord,
     nowIso: string,
@@ -2364,7 +2332,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       return 'unresolved';
     }
     const holdAttemptId = 'reaper-' + findingId;
-    const attempted = await this.boundedCall(() =>
+    const attempted = await budget.boundedCall(() =>
       fenced.call(this.deps.executionJournal, {
         attemptId: holdAttemptId,
         reservationId: staleHold.id,
@@ -2392,6 +2360,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
 
   /** Acquire the worktree hold through `reserveCapacityAtomically`. */
   private async acquireHold(
+    budget: PassBudget,
     target: MergedWorktreeTarget,
     findingId: string,
     holdId: string,
@@ -2403,7 +2372,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       return 'unwritable';
     }
     const holdAttemptId = 'reaper-' + findingId;
-    const attempted = await this.boundedCall(() =>
+    const attempted = await budget.boundedCall(() =>
       reserve.call(this.deps.executionJournal, {
         attemptId: holdAttemptId,
         record: {
@@ -2463,13 +2432,14 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
 
   /** The read-only worktree inspection under the hold, deadline-guarded; null is unknown. */
   private async inspectWorktreeUnderHold(
+    budget: PassBudget,
     target: MergedWorktreeTarget,
   ): Promise<InspectWorktreeForRemovalResult | null> {
     const workspace = this.deps.workspace;
     if (workspace === undefined || workspace.inspectWorktreeForRemoval === undefined) {
       return null;
     }
-    const attempted = await this.boundedCall(() =>
+    const attempted = await budget.boundedCall(() =>
       workspace.inspectWorktreeForRemoval!({
         repositoryRoot: target.clone.clonePath,
         worktreePath: target.worktreePath,
@@ -2484,12 +2454,12 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
   }
 
   /** Read the run store fresh for the under-hold re-check. */
-  private async readRunsFresh(): Promise<RunsRead> {
+  private async readRunsFresh(budget: PassBudget): Promise<RunsRead> {
     const runRepo = this.deps.runRepo;
     if (runRepo === undefined || runRepo.list === undefined) {
       return { state: 'absent' };
     }
-    const attempted = await this.boundedCall(() => runRepo.list!());
+    const attempted = await budget.boundedCall(() => runRepo.list!());
     if (!attempted.ok) {
       return { state: 'unknown' };
     }
@@ -2539,7 +2509,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       return { outcome: 'skipped', reason };
     };
 
-    const haltState = await this.readHalt();
+    const haltState = await this.readHalt(ctx.budget);
     if (haltState === 'halted') {
       return fail('conductor-halted');
     }
@@ -2547,7 +2517,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       return fail('halt-unreadable');
     }
 
-    const attemptsAttempt = await this.boundedCall(() => this.deps.attemptRepo.listAllAttempts());
+    const attemptsAttempt = await ctx.budget.boundedCall(() => this.deps.attemptRepo.listAllAttempts());
     if (!attemptsAttempt.ok) {
       return fail('recheck-unknown');
     }
@@ -2562,7 +2532,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       }
     }
 
-    const reservationsAttempt = await this.boundedCall(() => this.deps.executionJournal.listActiveReservations());
+    const reservationsAttempt = await ctx.budget.boundedCall(() => this.deps.executionJournal.listActiveReservations());
     if (!reservationsAttempt.ok) {
       return fail('recheck-unknown');
     }
@@ -2585,7 +2555,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       attentionItems: [],
     };
 
-    const inspected = await this.inspectWorktreeUnderHold(target);
+    const inspected = await this.inspectWorktreeUnderHold(ctx.budget, target);
     if (inspected === null || inspected.outcome !== 'inspected') {
       return fail('recheck-unknown');
     }
@@ -2599,10 +2569,10 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       return fail('recheck-ineligible');
     }
 
-    const runsFresh = await this.readRunsFresh();
+    const runsFresh = await this.readRunsFresh(ctx.budget);
     const journalCache = new Map<string, readonly ActionJournalEntryRecord[] | null>();
     const runJournalCache = new Map<string, readonly LaneRunJournalEntryRecord[] | null>();
-    const recheckBuild = { unknown: ctx.unknown } as unknown as ObservationBuild;
+    const recheckBuild = { budget: ctx.budget, unknown: ctx.unknown } as unknown as ObservationBuild;
     const ten = await this.deriveWorktreeFacts(
       recheckBuild,
       target.clone,
@@ -2616,6 +2586,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
       journalCache,
       runJournalCache,
       runsFresh,
+      ctx.budget,
     );
     const evidence = await this.readMergeEvidence(
       recheckBuild,
@@ -2685,6 +2656,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
 
   /** Run `removeWorktree` under the hold and deadline; `partial`/`unknown` stay ambiguous. */
   private async removeWorktreeUnderHold(
+    budget: PassBudget,
     target: MergedWorktreeTarget,
     recheck: MergedRecheckProceed,
     sealed: { readonly attemptId: string; readonly manifestPath: string; readonly expectedManifestSha256: string },
@@ -2693,7 +2665,7 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
     if (workspace === undefined || workspace.removeWorktree === undefined) {
       return 'ambiguous';
     }
-    const attempted = await this.boundedCall(() =>
+    const attempted = await budget.boundedCall(() =>
       workspace.removeWorktree!({
         repositoryRoot: target.clone.clonePath,
         worktreeRoot: target.clone.worktreeRoot,
@@ -3100,7 +3072,11 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
 
   /** Decide and perform the close or recovery of one unseen open finding. */
   private async settleOne(record: ReaperFindingStoreRecord, ctx: SettleContext): Promise<void> {
-    const { kind, subject } = record.finding;
+    const { kind, subject, projectId } = record.finding;
+    // This pass listed one project's worktrees: it says nothing about another's, or about an unnamed one.
+    if (kind === 'merged-worktree' && projectId !== ctx.projectId) {
+      return;
+    }
     const reparables =
       kind === 'dead-attempt' ||
       kind === 'leaked-slot' ||
@@ -3189,7 +3165,12 @@ export class ReapZombiesUseCase implements ReapZombiesPort {
         ) {
           return false;
         }
-        await this.bestEffortReleaseHold(findingId, ctx.nowIso, ctx.unknown);
+        const worktreePath = ctx.targetsBySubject.get(subject)?.worktreePath ?? null;
+        const refusal = await this.releaseAbandonedHold(findingId, worktreePath, ctx);
+        if (refusal !== null) {
+          pushBounded(ctx.unknown, { subject, kind, reason: refusal });
+          return false;
+        }
         // The worktree is gone from the list: journal `reconciled` and close.
         if (ctx.gatherRan && !ctx.listedSubjects.has(subject)) {
           return await this.journalResult(key, ctx.nowIso, 'reconciled', null, ctx.unknown, subject, kind);
@@ -3312,6 +3293,30 @@ function attemptStateOf(state: string): 'ended' | 'collected' | 'cancelled' | 'a
     return state;
   }
   return 'live';
+}
+
+/**
+ * The findings whose sightings count towards this pass. A worktree finding
+ * without a project was kept unsettled, so its path may hold a new worktree by
+ * now: it is counted from its first sighting again.
+ */
+function priorSightings(openRecords: readonly ReaperFindingStoreRecord[]): ReaperFinding[] {
+  return openRecords
+    .map((record) => record.finding)
+    .filter((finding) => finding.kind !== 'merged-worktree' || finding.projectId !== undefined);
+}
+
+/** The finding as this pass stores and acts on it. */
+function ofPass(finding: ReaperFinding, projectId: string): ReaperFinding {
+  // Worktrees are listed for one project, so the finding names it.
+  if (finding.kind === 'merged-worktree') {
+    return { ...finding, projectId };
+  }
+  // The reaper never releases capacity: a leaked slot is report-only whatever the policy says.
+  if (finding.kind === 'leaked-slot' && finding.action === 'repair') {
+    return { ...finding, action: 'report' };
+  }
+  return finding;
 }
 
 function isReaperAttentionOutcome(value: unknown): value is ReaperAttentionOutcome {

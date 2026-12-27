@@ -504,6 +504,7 @@ interface Harness {
   /** KW4a: the optional gathering dependencies; absent means the gathering does not run. */
   workspace?: WorkspacePort;
   profiles?: ReaperProjectProfilesPort;
+  worktreeHostOf?: (hostName: string) => string | undefined;
   forgeRead?: ForgeReadPort & { requests: ReadPullRequestRequest[] };
   computeDigest?: (text: string) => string;
   /** KW4b': the optional merged-worktree repair dependencies. */
@@ -557,6 +558,7 @@ function build(harness: Harness): ReapZombiesUseCase {
     newId: harness.newIdOverride ?? newId,
     ...(harness.workspace === undefined ? {} : { workspace: harness.workspace }),
     ...(harness.profiles === undefined ? {} : { profiles: harness.profiles }),
+    ...(harness.worktreeHostOf === undefined ? {} : { worktreeHostOf: harness.worktreeHostOf }),
     ...(harness.forgeRead === undefined ? {} : { forgeRead: harness.forgeRead }),
     ...(harness.computeDigest === undefined ? {} : { computeDigest: harness.computeDigest }),
     ...(harness.runRepo === undefined ? {} : { runRepo: harness.runRepo }),
@@ -586,6 +588,7 @@ async function seedOpenFinding(
       firstSightingIso: BEFORE,
       lastSightingIso: BEFORE,
       sightings: 1,
+      ...(kind === 'merged-worktree' ? { projectId: PROJECT } : {}),
     },
     newId(),
   );
@@ -2081,22 +2084,125 @@ describe('reap zombies KW4b merged-worktree repair', () => {
     const events: string[] = [];
     const releasedHolds: string[] = [];
     const workspace = makeWorkspace({ removeAnswer: () => ({ outcome: 'removed', branchTip: COMMIT }) });
+    const fenced: string[] = [];
+    const staleHold = reservationFixture('res-stale', 'reaper-' + seeded.findingId, {
+      worktreePath: WT_PATH,
+      reservedAtIso: BEFORE,
+    });
+    const baseJournal = makeJournal([intent]);
+    let holdVisible = false;
+    const journal = {
+      ...baseJournal,
+      listForKey: (key: string) => {
+        holdVisible = true;
+        return baseJournal.listForKey(key);
+      },
+    };
     const harness = gatherHarness({
       store,
-      journal: makeJournal([intent]),
+      journal,
       attempts: [sealedCollectedAttempt('att-1')],
       workspace,
       reserveCapacity: makeReserve(events),
       releaseCapacity: makeRelease(events, releasedHolds),
+      listActiveReservations: () => Promise.resolve(holdVisible ? [staleHold] : []),
+      fencedRelease: async (fenceRequest) => {
+        fenced.push(fenceRequest.reservationId);
+        return { outcome: 'released', reservationId: fenceRequest.reservationId };
+      },
     });
     const result = await runPass(harness, { policy: MERGED_POLICY });
     const repair = result.repairs.find((entry) => entry.kind === 'merged-worktree');
     expect(repair).toMatchObject({ outcome: 'reconciled', reasonCode: 'not-removed' });
     expect(workspace.requests.some((entry) => entry.remove !== undefined)).toBe(false);
-    expect(releasedHolds).toEqual(['reaper-' + seeded.findingId]);
+    expect(fenced).toEqual(['res-stale']);
+    expect(releasedHolds).toEqual([]);
     const appends = harness.journal.state.appendCalls;
     expect(appends.map((entry) => entry.kind)).toEqual(['result']);
     expect(appends[0]).toMatchObject({ key, outcome: 'reconciled', reasonCode: 'not-removed' });
+  });
+
+  /**
+   * A pass over a crashed removal's intent. A listed worktree reaches the
+   * repair; a worktree that is gone reaches the settle sweep.
+   */
+  async function recoverOverHold(listed: boolean, reservedAtIso: string) {
+    const store = new InMemoryReaperFindingRepositoryAdapter();
+    const subject = subjectOfFixtureWorktree();
+    const seeded = await seedOpenFinding(store, subject, 'merged-worktree');
+    const intent: LaneRunJournalEntryRecord = {
+      version: 1,
+      entryId: newId(),
+      kind: 'intent',
+      key: `reaper/${subject}/merged-worktree@${seeded.findingId}`,
+      runId: null,
+      recordedAtIso: BEFORE,
+      mode: null,
+      expectedRevision: null,
+      mintedId: mergedIntentMintedId(seeded.findingId, subject),
+      outcome: null,
+      reasonCode: null,
+      detail: null,
+      grantId: null,
+      state: null,
+    };
+    const released: string[] = [];
+    const hold = reservationFixture('res-hold', 'reaper-' + seeded.findingId, { worktreePath: WT_PATH, reservedAtIso });
+    // The hold shows once the repair reads its key, after the gather: listed
+    // earlier it would read as a busy worktree and no repair would run.
+    const baseJournal = makeJournal([intent]);
+    let holdVisible = false;
+    const journal = {
+      ...baseJournal,
+      listForKey: (key: string) => {
+        holdVisible = true;
+        return baseJournal.listForKey(key);
+      },
+    };
+    const harness = gatherHarness({
+      store,
+      journal,
+      attempts: [sealedCollectedAttempt('att-1')],
+      workspace: makeWorkspace(listed ? {} : { entries: [] }),
+      releaseCapacity: makeRelease(released),
+      listActiveReservations: () => Promise.resolve(holdVisible ? [hold] : []),
+      fencedRelease: async (fenceRequest) => {
+        released.push('fence:' + fenceRequest.reservationId);
+        return { outcome: 'released', reservationId: fenceRequest.reservationId };
+      },
+    });
+    const result = await runPass(harness, { policy: MERGED_POLICY });
+    const open = (await store.listOpenFindings()).filter((record) => record.finding.kind === 'merged-worktree');
+    return { subject, released, result, open, appends: harness.journal.state.appendCalls };
+  }
+
+  it.each([
+    ['a listed worktree', true],
+    ['a worktree that is gone', false],
+  ])('recovery does not release a live hold: %s', async (_name, listed) => {
+    const { subject, released, result, open, appends } = await recoverOverHold(listed, NOW);
+    expect(released).toEqual([]);
+    expect(appends).toEqual([]);
+    expect(open.map((record) => record.finding.subject)).toEqual([subject]);
+    expect(result.unknown).toContainEqual({ subject, kind: 'merged-worktree', reason: 'hold-held-concurrent' });
+  });
+
+  it.each([
+    ['a listed worktree', true, 'not-removed', 1],
+    ['a worktree that is gone', false, null, 0],
+  ])('recovery releases a stale hold and reconciles: %s', async (_name, listed, reasonCode, stillOpen) => {
+    const { released, open, appends } = await recoverOverHold(listed, BEFORE);
+    expect(released).toEqual(['fence:res-hold']);
+    expect(appends).toMatchObject([{ kind: 'result', outcome: 'reconciled', reasonCode }]);
+    expect(open).toHaveLength(stillOpen);
+  });
+
+  it('recovery keeps the finding open when the hold cannot be read', async () => {
+    const { subject, released, result, open, appends } = await recoverOverHold(false, 'unreadable');
+    expect(released).toEqual([]);
+    expect(appends).toEqual([]);
+    expect(open).toHaveLength(1);
+    expect(result.unknown).toContainEqual({ subject, kind: 'merged-worktree', reason: 'hold-state-unknown' });
   });
 
   it('a NON-ARRAY reservation listing at the fresh recheck refuses with recheck-unknown and removes nothing (KW4ba fix 1)', async () => {
@@ -2650,5 +2756,32 @@ describe('reap zombies KW4b merged-worktree repair', () => {
       expect(containsSecretShape(summary)).toBe(false);
       expect(summary.length).toBeLessThanOrEqual(1024);
     }
+  });
+});
+
+describe('reap zombies with a homed host', () => {
+  const home = { path: CLONE, worktreeRoot: ROOT };
+  const pass = async (clones: Record<string, { path: string; worktreeRoot: string }>) => {
+    const workspace = makeWorkspace();
+    const result = await runPass(
+      {
+        ...gatherHarness({ workspace, profiles: makeProfiles([profileView({ clones })]) }),
+        worktreeHostOf: (name) => (name === 'agy-host' ? HOST_NAME : undefined),
+      },
+      { policy: DISK_POLICY },
+    );
+    return { result, listed: workspace.listWorktreesCount };
+  };
+
+  it('reads a clone listed with the same path and root once', async () => {
+    const { result, listed } = await pass({ [HOST_NAME]: home, 'agy-host': home });
+    expect(listed).toBe(1);
+    expect(result).toMatchObject({ outcome: 'completed', unknown: [] });
+  });
+
+  it('records a homed entry that matches nothing as unknown', async () => {
+    const { result, listed } = await pass({ [HOST_NAME]: home, 'agy-host': { ...home, path: '/srv/elsewhere' } });
+    expect(listed).toBe(1);
+    expect(result).toMatchObject({ outcome: 'completed', unknown: [{ subject: '', reason: 'homed-clone-mismatch' }] });
   });
 });

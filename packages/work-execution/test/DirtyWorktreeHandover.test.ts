@@ -318,6 +318,7 @@ interface Harness {
   readonly cancelRequests: CancelPreparedAttemptRequest[];
   readonly preserveRequests: PreserveWorktreeEditsRequest[];
   readonly resetRequests: ResetWorktreeToHeadRequest[];
+  readonly revertRequests: unknown[];
   readonly deps: AdvanceLaneRunDependencies;
   readonly journalLengthWhenPrepared: number;
   setManifest(json: string | null): void;
@@ -353,6 +354,7 @@ async function makeHarness(
   const cancelRequests: CancelPreparedAttemptRequest[] = [];
   const preserveRequests: PreserveWorktreeEditsRequest[] = [];
   const resetRequests: ResetWorktreeToHeadRequest[] = [];
+  const revertRequests: unknown[] = [];
   let manifestJson: string | null = FULL_MANIFEST_JSON;
   let prose: string | null = DEFAULT_PROSE;
   let journalLengthWhenPrepared = 0;
@@ -525,6 +527,14 @@ async function makeHarness(
               resetRequests.push(request);
               return resetAnswer(request);
             },
+            verifySavedPatchExact: async () => true,
+          },
+          savedEdits: {
+            readStagedDifference: async () => ({ outcome: 'none' as const }),
+            revertSavedPatch: async (request) => {
+              revertRequests.push(request);
+              return { outcome: 'applied' as const };
+            },
           },
         }
       : {}),
@@ -541,6 +551,7 @@ async function makeHarness(
     cancelRequests,
     preserveRequests,
     resetRequests,
+    revertRequests,
     deps,
     get journalLengthWhenPrepared() {
       return journalLengthWhenPrepared;
@@ -1042,9 +1053,10 @@ describe('GB3a: refused fix dispatch hands the dirty worktree to the next seat',
     });
     expect((await harness.attemptRepo.findAttemptById('attempt-example-1'))?.state).toBe('cancelled');
     expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
-    // The old path preserves and resets, and journals the patch path.
+    // The old path saves the edits, takes them out, and journals the patch path.
     expect(harness.preserveRequests).toHaveLength(1);
-    expect(harness.resetRequests).toHaveLength(1);
+    expect(harness.revertRequests).toHaveLength(1);
+    expect(harness.resetRequests).toEqual([]);
     const preserved = (await harness.executionJournal.listJournalEntriesForAttempt('attempt-example-1')).filter(
       (entry) => entry.action === 'dispatch' && entry.detail !== null && entry.detail.startsWith('preserved uncommitted edits:'),
     );

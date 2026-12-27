@@ -8,6 +8,7 @@
  */
 
 import { containsSecretShape } from '@fleet/shared';
+import { readAgyGuardChecks, type AgyGuardCheckRecord } from './agy-guard-check.js';
 import { findInheritedPropertyDescriptor, snapshotPlainDataRecord } from './plain-record-reads.js';
 import {
   readRecordSchemaVersion,
@@ -499,6 +500,12 @@ function readAgyRunUsage(value: unknown): AgyRunUsageRecord | undefined {
   };
 }
 
+/** `{ agyGuardChecks }` for a value that reads as a list of guard checks, else `{}`. */
+function agyGuardChecksField(value: unknown): Pick<AttemptRecord, 'agyGuardChecks'> {
+  const agyGuardChecks = readAgyGuardChecks(value);
+  return agyGuardChecks === undefined ? {} : { agyGuardChecks };
+}
+
 /** `record` with a stored `agyRunUsage` read as `readAttemptRecord` reads it. */
 function withStoredAgyRunUsage(record: AttemptRecord): AttemptRecord {
   if (record.agyRunUsage === undefined) {
@@ -507,6 +514,15 @@ function withStoredAgyRunUsage(record: AttemptRecord): AttemptRecord {
   const { agyRunUsage, ...rest } = record;
   const read = readAgyRunUsage(agyRunUsage);
   return read === undefined ? rest : { ...rest, agyRunUsage: read };
+}
+
+/** `record` with a stored `agyGuardChecks` read as `readAttemptRecord` reads it. */
+function withStoredAgyGuardChecks(record: AttemptRecord): AttemptRecord {
+  if (record.agyGuardChecks === undefined) {
+    return record;
+  }
+  const { agyGuardChecks, ...rest } = record;
+  return { ...rest, ...agyGuardChecksField(agyGuardChecks) };
 }
 
 /** `record` without a stored `usage.tokensTotal` that is not a finite, non-negative number. */
@@ -528,7 +544,7 @@ function withStoredTokensTotal(record: AttemptRecord): AttemptRecord {
  * malformed value is dropped, never a reason to refuse the record. Nothing else is checked.
  */
 export function readStoredAgyRunFields(record: AttemptRecord): AttemptRecord {
-  return withStoredTokensTotal(withStoredAgyRunUsage(record));
+  return withStoredTokensTotal(withStoredAgyGuardChecks(withStoredAgyRunUsage(record)));
 }
 
 /** The usage block: null, or a plain data record matching `AttemptUsageRecord`. */
@@ -669,11 +685,16 @@ function readAttemptSeatOverride(value: unknown): AttemptSeatOverrideRecord | nu
   }
   const agent = optionalNonEmptyString(snap, 'agent');
   const variant = optionalNonEmptyString(snap, 'variant');
+  const seatTool = parseSeatTool(snap.seatTool);
+  if (snap.seatTool !== undefined && seatTool === undefined) {
+    malformed();
+  }
   return {
     model: requiredString(snap, 'model'),
     reason: requiredString(snap, 'reason'),
     setBy: requiredString(snap, 'setBy'),
     expiresAtIso: requiredString(snap, 'expiresAtIso'),
+    ...(seatTool === undefined ? {} : { seatTool }),
     ...(agent === undefined ? {} : { agent }),
     ...(variant === undefined ? {} : { variant }),
   };
@@ -690,9 +711,17 @@ export function readStoredSeatOverride(
   }
 }
 
-const SEAT_OVERRIDE_FIELDS: readonly string[] = ['model', 'agent', 'variant', 'reason', 'setBy', 'expiresAtIso'];
+const SEAT_OVERRIDE_FIELDS: readonly string[] = [
+  'model',
+  'seatTool',
+  'agent',
+  'variant',
+  'reason',
+  'setBy',
+  'expiresAtIso',
+];
 const UNDECLARED_SEAT_OVERRIDE_FIELD =
-  'Seat override accepts only model, agent, variant, reason, setBy and expiresAtIso';
+  'Seat override accepts only model, seatTool, agent, variant, reason, setBy and expiresAtIso';
 
 /** A requested seat override as a new record (`undefined` for none), or a fixed refusal reason. */
 export type RequestedSeatOverrideRead =
@@ -732,7 +761,15 @@ function seatOverrideFromSnapshot(snap: Record<string, unknown>): RequestedSeatO
   if (blank !== undefined) {
     return { ok: false, reason: `Seat override field '${blank}' must not be empty when present` };
   }
-  const optional = { ...(agent === undefined ? {} : { agent }), ...(variant === undefined ? {} : { variant }) };
+  const seatTool = parseSeatTool(fields.seatTool);
+  if (fields.seatTool !== undefined && seatTool === undefined) {
+    return { ok: false, reason: 'Seat override declares an unknown seat tool' };
+  }
+  const optional = {
+    ...(seatTool === undefined ? {} : { seatTool }),
+    ...(agent === undefined ? {} : { agent }),
+    ...(variant === undefined ? {} : { variant }),
+  };
   return { ok: true, override: { model, reason, setBy, expiresAtIso, ...optional } };
 }
 
@@ -805,6 +842,7 @@ interface AttemptOptionalFields {
   seatOverride?: AttemptSeatOverrideRecord | null;
   usage?: AttemptUsageRecord | null;
   agyRunUsage?: AgyRunUsageRecord;
+  agyGuardChecks?: readonly AgyGuardCheckRecord[];
   seatPlan?: SeatPlanProps | null;
   seatPlanRefresh?: AttemptSeatPlanRefreshRecord | null;
   seatSelection?: AttemptSeatSelectionRecord | null;
@@ -863,6 +901,7 @@ function assignAttemptRecordFields(snap: Record<string, unknown>): AttemptOption
   if (agyRunUsage !== undefined) {
     out.agyRunUsage = agyRunUsage;
   }
+  Object.assign(out, agyGuardChecksField(snap.agyGuardChecks));
   if (snap.seatSelection !== undefined) {
     out.seatSelection = readAttemptSeatSelection(snap.seatSelection);
   }
@@ -1094,6 +1133,7 @@ function nullableNormalizedToNull(value: unknown): string | null {
 interface JournalOptionalFields {
   stopReason?: StopReasonValue;
   observedSessionIds?: readonly string[];
+  agyGuardChecks?: readonly AgyGuardCheckRecord[];
   authorizedBy?: string;
   pullRequest?: ActionJournalPullRequestRef;
 }
@@ -1107,6 +1147,7 @@ function applyJournalOptionalFields(snap: Record<string, unknown>): JournalOptio
   if (snap.observedSessionIds !== undefined) {
     out.observedSessionIds = copyStringArray(snap.observedSessionIds);
   }
+  Object.assign(out, agyGuardChecksField(snap.agyGuardChecks));
   if (snap.authorizedBy !== undefined) {
     out.authorizedBy = requiredString(snap, 'authorizedBy');
   }

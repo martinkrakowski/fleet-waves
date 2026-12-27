@@ -22,6 +22,7 @@ finish() {
   [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null
   # Only a pid that still belongs to this test run: a recorded pid may have ended and been reused.
   for p in $(cat "$T/pids" "$T/fakepids" 2>/dev/null); do
+    kill -0 "$p" 2>/dev/null || continue
     case "$(ps -o args= -p "$p" 2>/dev/null)" in
       *"$T"* | *ocm-run.test*) kill -9 "$p" 2>/dev/null ;;
     esac
@@ -454,7 +455,11 @@ busy() { printf '%s\n%s\n' "${3:-busy}" "$2" > "$T/sessions/$1"; }
 # A fake client outlives its test when only the session was aborted (--abort stops the
 # session, not the watching client): left running, it deletes its session file when it ends,
 # which can be the next test's id. Every test therefore starts with no fake client alive.
+# "$T/fakepids" only grows and nearly every pid in it has ended. "kill -0" is a shell builtin that
+# rules those out at no cost; one ps per ended pid makes the run take past 30 minutes on a host
+# with thousands of processes.
 fake_alive() {
+  kill -0 "$1" 2>/dev/null || return 1
   case "$(ps -o args= -p "$1" 2>/dev/null)" in
     *"$T/bin/opencode"*) return 0 ;;
   esac
@@ -1404,6 +1409,29 @@ rm -f "$T/auth-required" "$T/auth.env"
 clear_all; rm -f "$T/v2"
 out=$(run -- --usage ses_U1 2>"$T/err"); rc=$?
 check "--usage on a v1 server is exit 3 and says so" '[ "$rc" = 3 ] && grep -q "needs a v2 server" "$T/err"'
+
+# --- the value of an option is a value, never another option
+live() { clear_all; touch "$T/v2"; printf 'busy\n%s\n' "$D" > "$T/sessions/ses_live"; }
+untouched() { [ ! -s "$T/http.log" ] && [ ! -s "$T/aborts" ] && [ ! -s "$T/interrupts" ] && [ ! -s "$T/args.log" ] && [ -f "$T/sessions/ses_live" ]; }
+for opt in --dir --agent -m --model --variant --format -s --session -f --file --title --log-level --completions --command --port -p --password -u --username; do
+  live
+  out=$(run -- --dir "$D" "$opt" --abort "p" 2>&1); rc=$?
+  check "a value starting with - after $opt is a usage error (2), with no request and no abort" '[ "$rc" = 2 ] && echo "$out" | grep -qxF -- "ocm-run: $opt needs a value; one starting with - is not accepted" && untouched'
+done
+for val in --continue -c --status --detach --help -h; do
+  live
+  out=$(run -- --dir "$D" -m p/m --variant "$val" "p" 2>&1); rc=$?
+  check "--variant $val is a usage error (2), not read as $val" '[ "$rc" = 2 ] && echo "$out" | grep -qF -- "--variant needs a value" && ! echo "$out" | grep -q "^Usage:" && untouched'
+done
+live
+out=$(run -- --dir "$D" --usage --abort 2>&1); rc=$?
+check "--usage --abort is a usage error (2) with no abort" '[ "$rc" = 2 ] && untouched'
+live
+out=$(run -- --dir "$D" --agent lane --help 2>&1); rc=$?
+check "--help after a complete option is still help" '[ "$rc" = 0 ] && echo "$out" | grep -q "^Usage:"'
+live
+out=$(run -- --abort --dir "$D" 2>&1); rc=$?
+check "--abort on its own still stops the running session" '[ "$rc" = 0 ] && [ ! -f "$T/sessions/ses_live" ]'
 
 printf '%s failed\n' "$fails"
 [ "$fails" = 0 ]

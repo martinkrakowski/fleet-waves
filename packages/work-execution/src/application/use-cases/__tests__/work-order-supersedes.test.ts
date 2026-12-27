@@ -6,9 +6,18 @@ import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { WorkOrderRecord } from '../../../domain/execution-records.js';
+import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
+import { laneRunParkLabelKey } from '../../../domain/lane-run-keys.js';
+import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import { WorkOrder } from '../../../domain/entities/WorkOrder.js';
+import type {
+  RequestLaneRunStopRequest,
+  RequestLaneRunStopResult,
+} from '../../ports/in/RequestLaneRunStopPort.in-port.js';
+import type { ForgeReadPort } from '../../ports/out/ForgeReadPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../../ports/out/WorkOrderRepositoryPort.out-port.js';
-import { RegisterWorkOrderUseCase } from '../RegisterWorkOrderUseCase.use-case.js';
+import { RegisterWorkOrderUseCase, type RegisterWorkOrderDependencies } from '../RegisterWorkOrderUseCase.use-case.js';
 import { WorkOrderRepositoryAdapter } from '../../../infrastructure/adapters/WorkOrderRepositoryAdapter.adapter.js';
 
 const tempStateDirs: string[] = [];
@@ -309,5 +318,288 @@ describe('work order supersedes (WO-1)', () => {
       'wo-legacy-child',
     );
     expect(reread?.supersedesWorkOrderId).toBe('wo-legacy');
+  });
+});
+
+const NOW = '2026-10-31T08:00:00.000Z';
+const PARKED_RUN = 'run-01JB0000000000000000000001';
+const ACTIVE_RUN = 'run-01JB0000000000000000000002';
+const DONE_RUN = 'run-01JB0000000000000000000003';
+const ULID = (n: number) => '01JB00000000000000000000' + String(n).padStart(2, '0');
+const PREDECESSOR = 'wo-sup-old';
+
+function laneRun(runId: string, overrides: Partial<LaneRunRecord> = {}): LaneRunRecord {
+  return { runId, workOrderId: PREDECESSOR, prNumber: null, parked: null, ...overrides } as LaneRunRecord;
+}
+
+const PARK = { reason: 'halted', qualifier: null, parkedFrom: 'fixing', questionId: null } as const;
+
+function parkedJournal(labelled: boolean): LaneRunJournalEntryRecord[] {
+  const entries = [laneRunConductEntry(ULID(1), PARKED_RUN, 'parked', NOW)];
+  if (!labelled) return entries;
+  const key = laneRunParkLabelKey(PARKED_RUN, ULID(2));
+  if (!key.ok) throw new Error('fixture key');
+  entries.push(
+    laneRunIntentEntry(ULID(3), PARKED_RUN, key.key, null, NOW),
+    laneRunResultEntry(ULID(4), PARKED_RUN, key.key, 'completed', 'park-labelled', NOW, 'no-op'),
+  );
+  return entries;
+}
+
+interface RetireSetup {
+  readonly runs?: readonly LaneRunRecord[];
+  readonly journals?: Readonly<Record<string, readonly LaneRunJournalEntryRecord[]>>;
+  readonly stop?: (request: RequestLaneRunStopRequest) => RequestLaneRunStopResult;
+  readonly deps?: Partial<RegisterWorkOrderDependencies>;
+}
+
+function retireSetup({ runs = [], journals = {}, stop, deps = {} }: RetireSetup = {}) {
+  const repo = makeWorkOrderRepo();
+  repo.orders.set(PREDECESSOR, storedRecord(PREDECESSOR, 'approved'));
+  const stops: RequestLaneRunStopRequest[] = [];
+  let minted = 10;
+  const useCase = new RegisterWorkOrderUseCase({
+    workOrderRepo: repo,
+    runRepo: { list: async () => runs },
+    runJournal: { listForRun: async (runId) => journals[runId] ?? [] },
+    requestLaneRunStop: {
+      async requestLaneRunStop(request) {
+        stops.push(request);
+        return stop?.(request) ?? { outcome: 'stop-recorded', runId: request.runId, mode: request.mode, key: 'k' };
+      },
+    },
+    newUlid: () => ULID(minted++),
+    ...deps,
+  });
+  return { repo, useCase, stops };
+}
+
+function retireRequest(overrides: Record<string, unknown> = {}) {
+  return validWorkOrderRequest({
+    supersedesWorkOrderId: PREDECESSOR,
+    retirePredecessor: true,
+    ...overrides,
+  } as never);
+}
+
+/** The predecessor is byte-for-byte as seeded, no successor exists and no stop was requested. */
+function expectUntouched(setup: ReturnType<typeof retireSetup>): void {
+  expect([...setup.repo.orders.values()]).toEqual([storedRecord(PREDECESSOR, 'approved')]);
+  expect(setup.stops).toEqual([]);
+}
+
+function forge(files: readonly string[] | 'throw'): ForgeReadPort {
+  return {
+    isConfigured: () => true,
+    listOpenPullRequestsByBase: async () => {
+      if (files === 'throw') throw new Error('unreadable');
+      return {
+        outcome: 'listed',
+        pullRequests: [{ number: 7, headRef: 'h', headSha: 'a'.repeat(40), baseRef: 'main' }],
+      };
+    },
+    readPullRequestChangedFiles: async () => ({ outcome: 'found', files }),
+  } as unknown as ForgeReadPort;
+}
+
+describe('opt-in predecessor retirement on supersession', () => {
+  it.each([
+    ['omitted', undefined],
+    ['false', false],
+  ])('keeps rejecting a non-terminal predecessor when retirePredecessor is %s', async (_label, value) => {
+    const setup = retireSetup({ runs: [laneRun(ACTIVE_RUN)] });
+    expect(await setup.useCase.registerWorkOrder(retireRequest({ retirePredecessor: value }))).toEqual({
+      outcome: 'rejected',
+      reason: `Superseded work order is not terminal: ${PREDECESSOR} (approved)`,
+    });
+    expectUntouched(setup);
+  });
+
+  it('refuses non-boolean, getter, and standalone retirePredecessor inputs', async () => {
+    const setup = retireSetup({ runs: [laneRun(ACTIVE_RUN)] });
+    for (const bad of ['yes', 1, null]) {
+      expect(await setup.useCase.registerWorkOrder(retireRequest({ retirePredecessor: bad }))).toEqual({
+        outcome: 'refused',
+        reason: 'invalid-request',
+        field: 'retirePredecessor',
+      });
+    }
+    let invoked = 0;
+    const hostile = retireRequest();
+    Object.defineProperty(hostile, 'retirePredecessor', {
+      enumerable: true,
+      get: () => {
+        invoked += 1;
+        return true;
+      },
+    });
+    expect(await setup.useCase.registerWorkOrder(hostile)).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+      field: 'request',
+    });
+    expect(invoked).toBe(0);
+    expect(Object.hasOwn(Object.prototype, 'retirePredecessor')).toBe(false);
+    expect(
+      await setup.useCase.registerWorkOrder(validWorkOrderRequest({ retirePredecessor: true } as never)),
+    ).toEqual({ outcome: 'rejected', reason: 'retirePredecessor requires supersedesWorkOrderId' });
+    expectUntouched(setup);
+  });
+
+  it.each(['runRepo', 'runJournal', 'requestLaneRunStop', 'newUlid'] as const)(
+    'refuses with retire-predecessor-unavailable when %s is unwired',
+    async (missing) => {
+      const setup = retireSetup({ runs: [laneRun(ACTIVE_RUN)], deps: { [missing]: undefined } });
+      expect(await setup.useCase.registerWorkOrder(retireRequest())).toEqual({
+        outcome: 'rejected',
+        reason: 'retire-predecessor-unavailable',
+      });
+      expectUntouched(setup);
+    },
+  );
+
+  it('refuses an invalid nowIso before retiring a predecessor', async () => {
+    const setup = retireSetup({ runs: [laneRun(ACTIVE_RUN)] });
+    expect(await setup.useCase.registerWorkOrder(retireRequest({ nowIso: 'yesterday' }))).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+      field: 'nowIso',
+    });
+    expectUntouched(setup);
+  });
+
+  it('refuses open-pr-overlap or overlap-unknown before retiring the predecessor', async () => {
+    // The open pull request is bound to the predecessor through its run.
+    const bound = retireSetup({
+      runs: [laneRun(ACTIVE_RUN, { prNumber: 7 })],
+      deps: { forgeRead: forge(['packages/example/a.ts']) },
+    });
+    const request = retireRequest({ repository: 'acme/fleet', ownedPaths: ['packages/example'] });
+    expect(await bound.useCase.registerWorkOrder(request)).toMatchObject({
+      outcome: 'refused',
+      reason: 'open-pr-overlap',
+      pullRequestNumber: 7,
+    });
+    expectUntouched(bound);
+    const unreadable = retireSetup({ runs: [laneRun(ACTIVE_RUN)], deps: { forgeRead: forge('throw') } });
+    expect(await unreadable.useCase.registerWorkOrder(request)).toMatchObject({
+      outcome: 'refused',
+      reason: 'overlap-unknown',
+    });
+    expectUntouched(unreadable);
+  });
+
+  it('refuses an unlabelled parked predecessor run before retiring', async () => {
+    const setup = retireSetup({
+      runs: [laneRun(PARKED_RUN, { parked: PARK })],
+      journals: { [PARKED_RUN]: parkedJournal(false) },
+    });
+    expect(await setup.useCase.registerWorkOrder(retireRequest())).toMatchObject({
+      outcome: 'refused',
+      reason: 'unlabelled-park-redispatch',
+      runId: PARKED_RUN,
+    });
+    expectUntouched(setup);
+  });
+
+  it('retires a non-terminal predecessor with active and labelled parked runs via graceful cli stop and registers the successor', async () => {
+    const setup = retireSetup({
+      // Listed out of order, with another order's run that must be left alone.
+      runs: [
+        laneRun(DONE_RUN),
+        laneRun(ACTIVE_RUN),
+        laneRun('run-01JB0000000000000000000009', { workOrderId: 'wo-unrelated' }),
+        laneRun(PARKED_RUN, { parked: PARK }),
+      ],
+      journals: {
+        [PARKED_RUN]: parkedJournal(true),
+        [DONE_RUN]: [laneRunConductEntry(ULID(5), DONE_RUN, 'stopped', NOW)],
+      },
+    });
+    // Newest run is the finished one, so the park label gate is decided on it.
+    const result = await setup.useCase.registerWorkOrder(retireRequest());
+    expect(result.outcome).toBe('registered');
+    expect(setup.stops).toEqual([
+      { runId: PARKED_RUN, mode: 'graceful', via: 'cli', entryId: ULID(10), nowIso: NOW },
+      { runId: ACTIVE_RUN, mode: 'graceful', via: 'cli', entryId: ULID(11), nowIso: NOW },
+    ]);
+    expect(setup.repo.orders.get(PREDECESSOR)).toEqual({
+      ...storedRecord(PREDECESSOR, 'stopped'),
+      revision: 2,
+      updatedAtIso: NOW,
+    });
+    expect(setup.repo.orders.get('wo-sup-b')?.supersedesWorkOrderId).toBe(PREDECESSOR);
+  });
+
+  it.each([
+    ['already has a graceful stop', [laneRun(ACTIVE_RUN)], { outcome: 'already-requested' }, 1],
+    ['turned terminal meanwhile', [laneRun(ACTIVE_RUN)], { outcome: 'refused', reason: 'run-terminal' }, 1],
+    ['does not exist', [], { outcome: 'already-requested' }, 0],
+  ] as const)('retires a predecessor when its run %s', async (_label, runs, answer, stopCount) => {
+    const setup = retireSetup({
+      runs,
+      stop: (request) => ({ runId: request.runId, mode: request.mode, ...answer }) as RequestLaneRunStopResult,
+    });
+    expect((await setup.useCase.registerWorkOrder(retireRequest())).outcome).toBe('registered');
+    expect(setup.stops).toHaveLength(stopCount);
+    expect(setup.repo.orders.get(PREDECESSOR)?.state).toBe('stopped');
+  });
+
+  it.each([
+    [{ outcome: 'refused', reason: 'stop-already-forced' }],
+    [{ outcome: 'not-found', runId: ACTIVE_RUN }],
+  ] as const)('fails closed without registering when the run stop answers %o', async (answer) => {
+    const setup = retireSetup({ runs: [laneRun(ACTIVE_RUN)], stop: () => answer });
+    expect(await setup.useCase.registerWorkOrder(retireRequest())).toEqual({
+      outcome: 'rejected',
+      reason: 'retire-predecessor-stop-refused',
+    });
+    expect([...setup.repo.orders.values()]).toEqual([storedRecord(PREDECESSOR, 'approved')]);
+  });
+
+  it('answers store-unavailable without registering when the run stop throws', async () => {
+    const setup = retireSetup({
+      runs: [laneRun(ACTIVE_RUN)],
+      stop: () => {
+        throw new Error('unwritable');
+      },
+    });
+    expect(await setup.useCase.registerWorkOrder(retireRequest())).toMatchObject({
+      outcome: 'refused',
+      reason: 'store-unavailable',
+    });
+    expect([...setup.repo.orders.values()]).toEqual([storedRecord(PREDECESSOR, 'approved')]);
+  });
+
+  it('stops nothing when a successor already exists or a prerequisite is missing', async () => {
+    const missing = retireSetup({ runs: [laneRun(ACTIVE_RUN)] });
+    expect(
+      await missing.useCase.registerWorkOrder(retireRequest({ prerequisiteWorkOrderIds: ['wo-absent'] })),
+    ).toEqual({ outcome: 'rejected', reason: 'Missing prerequisite work order: wo-absent' });
+    expectUntouched(missing);
+
+    const taken = retireSetup({ runs: [laneRun(ACTIVE_RUN)] });
+    taken.repo.orders.set('wo-first', {
+      ...storedRecord('wo-first', 'stopped'),
+      supersedesWorkOrderId: PREDECESSOR,
+    });
+    expect(await taken.useCase.registerWorkOrder(retireRequest())).toEqual({
+      outcome: 'rejected',
+      reason: `Work order ${PREDECESSOR} is already superseded by wo-first`,
+    });
+    expect(taken.stops).toEqual([]);
+    expect(taken.repo.orders.get(PREDECESSOR)?.state).toBe('approved');
+  });
+
+  it('still refuses an overlap with another active order without retiring', async () => {
+    const setup = retireSetup({ runs: [laneRun(ACTIVE_RUN)] });
+    setup.repo.orders.set('wo-third', storedRecord('wo-third', 'approved'));
+    expect(await setup.useCase.registerWorkOrder(retireRequest())).toMatchObject({
+      outcome: 'refused',
+      reason: 'active-work-order-overlap',
+      blockerId: 'wo-third',
+    });
+    expect(setup.stops).toEqual([]);
+    expect(setup.repo.orders.get(PREDECESSOR)?.state).toBe('approved');
   });
 });

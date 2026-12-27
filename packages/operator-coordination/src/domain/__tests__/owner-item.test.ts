@@ -11,6 +11,7 @@ import {
   ownerItemPlanDecisionKey,
   ownerItemQuestionKey,
   OwnerItem,
+  shownOwnerItem,
 } from '../entities/OwnerItem.js';
 import type { OwnerItemResult } from '../entities/OwnerItem.js';
 import type { OwnerItemRecord } from '../owner-item-records.js';
@@ -467,6 +468,45 @@ describe('OwnerItem open and create', () => {
       expect(OwnerItem.open(input, NOW).success).toBe(false);
     }
     expect(OwnerItem.create({ ...baseRecord(), refs: 'refs' }).success).toBe(false);
+  });
+});
+
+describe('OwnerItem direction marks', () => {
+  const MARKS = [
+    ['U+061C', '\u061c'],
+    ['U+200E', '\u200e'],
+    ['U+200F', '\u200f'],
+    ['U+FEFF', '\ufeff'],
+  ];
+
+  it.each(MARKS)('refuses to open an item whose text carries %s, without echoing it', (_name, mark) => {
+    const text = `which${mark}base?`;
+    for (const overrides of [{ subject: text }, { finding: text }, { recommendation: text }, { options: ['ok', text] }]) {
+      const result = OwnerItem.open({ ...OPEN_MERGE, ...overrides }, NOW);
+      expect(result).toMatchObject({ success: false, code: 'invalid' });
+      expect(result.success ? '' : result.error.message).not.toContain(text);
+    }
+  });
+
+  it.each(MARKS)('reads a stored subject carrying %s as stored and shows it without the mark', (_name, mark) => {
+    const subject = `which${mark} base${mark}?`;
+    const result = OwnerItem.create({ ...baseRecord(), subject });
+    expect(result.success && result.value.toRecord().subject).toBe(subject);
+    const shown = shownOwnerItem({ ...baseRecord(), subject, finding: subject, options: [subject], recommendation: subject });
+    expect(shown).toMatchObject({
+      subject: 'which base?',
+      finding: 'which base?',
+      options: ['which base?'],
+      recommendation: 'which base?',
+    });
+  });
+
+  it('shows a fixed text for a text with nothing left to show, or a secret shape once unmarked', () => {
+    const split = `${fakeSecretShape().slice(0, 3)}\u200e${fakeSecretShape().slice(3)}`;
+    for (const subject of ['\u200e\u200f', split]) {
+      expect(OwnerItem.create({ ...baseRecord(), subject }).success).toBe(true);
+      expect(shownOwnerItem({ ...baseRecord(), subject }).subject).toBe('(text not shown)');
+    }
   });
 });
 

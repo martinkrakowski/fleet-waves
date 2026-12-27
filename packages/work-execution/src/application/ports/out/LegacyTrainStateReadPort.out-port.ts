@@ -35,6 +35,12 @@ export type LegacyTrainEventsRead =
   | { readonly status: 'too-large' }
   | { readonly status: 'read'; readonly lines: readonly string[] };
 
+/** Whether the legacy shell merge train's pause marker is present. Its content is never read. */
+export type LegacyTrainPauseRead =
+  | { readonly status: 'paused' }
+  | { readonly status: 'clear' }
+  | { readonly status: 'unreadable' };
+
 export interface LegacyTrainStateReadOptions {
   readonly stateDir: string;
 }
@@ -42,4 +48,5 @@ export interface LegacyTrainStateReadOptions {
 export interface LegacyTrainStateReadPort {
   readLegacyTrainState(options: LegacyTrainStateReadOptions): Promise<LegacyTrainStateRead>;
   readLegacyTrainEvents?(options: LegacyTrainStateReadOptions): Promise<LegacyTrainEventsRead>;
+  readLegacyTrainPause?(options: LegacyTrainStateReadOptions): Promise<LegacyTrainPauseRead>;
 }

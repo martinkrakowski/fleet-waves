@@ -250,6 +250,11 @@ export interface AgyHostRunnerSection extends HostRunnerCommon {
   readonly agyMode: 'edit-only' | 'full';
   readonly agyAcknowledgement?: AgyAcknowledgement;
   readonly guard?: AgyGuardSection;
+  /**
+   * The lane host that holds the worktrees of this runner's runs: their git,
+   * file, gate and review work runs there. Needs `guard`.
+   */
+  readonly worktreeHost?: string;
 }
 
 export type HostRunnerSection = OpencodeHostRunnerSection | AgyHostRunnerSection;
@@ -731,6 +736,14 @@ export interface SeatsPolicy {
    * unless that would leave a role with no seat. Absent or false: conducted runs do not rest seats.
    */
   readonly restRefusedSeats?: boolean;
+  /**
+   * Reserved switch for the separate runtime seat-health key rule: `true` asks a later seat-selection
+   * consumer to skip seats whose runtime health key is unhealthy; absent or false leaves that rule off.
+   *
+   * This is not the `seats[].health` filter: an operator-declared unhealthy seat remains ineligible.
+   * No consumer reads this field yet; this change only parses and resolves it.
+   */
+  readonly skipUnhealthySeatKeys?: boolean;
 }
 
 /** The effective seat policy: every field present (`resolveSeatsPolicy`). */
@@ -739,6 +752,7 @@ export interface ResolvedSeatsPolicy {
   readonly cooldownMinutes: number;
   readonly observationCooldownMinutes: number;
   readonly restRefusedSeats: boolean;
+  readonly skipUnhealthySeatKeys: boolean;
 }
 
 /**
@@ -859,11 +873,12 @@ export interface MergeDaemonSection {
   readonly budgetSeconds?: number;
   readonly settleSeconds?: number;
   /**
-   * Chain refresh mode as written. Only `shadow` is valid; `live` and any
-   * unknown value load with a `chain-refresh-mode-invalid` warning and are
-   * kept verbatim so a write round-trips the operator's own text.
+   * Chain refresh mode as written. The parser accepts `shadow` and `off` without a warning, and
+   * each resolves to itself. Any other value, `live` included, loads with a
+   * `chain-refresh-mode-invalid` warning and resolves to `invalid`. Every value is kept verbatim
+   * so a write round-trips the operator's own text.
    */
-  readonly chainRefresh?: 'shadow' | 'live' | (string & {});
+  readonly chainRefresh?: 'shadow' | 'off' | 'live' | (string & {});
   /**
    * PT1a: minutes a run may sit parked before the conductor raises its stall attention; 1..1440,
    * default 30. As written: a value outside that range or not an integer loads with a
@@ -920,9 +935,10 @@ export interface ResolvedMergeDaemonPolicy {
   readonly settleSeconds: number;
   /**
    * The effective chain-refresh mode: `shadow` when written `shadow` or absent,
-   * `invalid` when written `live` or anything unknown. Never `live`.
+   * `off` when written `off`, `invalid` when written `live` or anything unknown.
+   * Never `live`.
    */
-  readonly chainRefresh: 'shadow' | 'invalid';
+  readonly chainRefresh: 'shadow' | 'off' | 'invalid';
   /** PT1a: the stall threshold in minutes with the default (30) applied. */
   readonly stallAfterMinutes: number;
   /** PT1b1: the auto-resume budget with the default (2) applied. */
@@ -1246,6 +1262,7 @@ export interface AgyHostRunnerModel {
   readonly agyMode: 'edit-only' | 'full';
   readonly agyAcknowledgement?: AgyAcknowledgement;
   readonly guard?: AgyGuardSection;
+  readonly worktreeHost?: string;
 }
 
 /** The `runner` block of a model host; capabilities are always derived. */

@@ -88,6 +88,7 @@ const attempt: Filled<AttemptRecord> = {
   runner,
   seatOverride: {
     model: "vendor/model",
+    seatTool: "opencode",
     agent: "build",
     variant: "high",
     reason: "A sample reason",
@@ -116,6 +117,17 @@ const attempt: Filled<AttemptRecord> = {
     terminalStatusCode: 500,
   },
   agyRunUsage: { tokensTotal: 2, wallSeconds: 60 },
+  agyGuardChecks: [
+    {
+      callPoint: "before-run",
+      outcome: "failed",
+      hostName: "sample-host",
+      checkedAtIso: AT,
+      durationMs: 900,
+      exitCode: 1,
+      checks: ["process-left"],
+    },
+  ],
   stopReason: "timeout",
   seatPlan,
   seatPlanRefresh: { refreshedAtIso: AT, fromRef: DIGEST, toRef: DIGEST, from: seatPlan },

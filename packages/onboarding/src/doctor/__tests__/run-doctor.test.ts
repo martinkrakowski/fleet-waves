@@ -1421,6 +1421,81 @@ describe('runDoctor server probes (P1)', () => {
     );
   });
 
+  const twoServerModel = (wanted: readonly string[]): FleetInstallationModel => {
+    const base = sampleModel({
+      seats: wanted.map((model, index) => ({
+        id: `seat-${index}`,
+        tool: 'opencode' as const,
+        model,
+        roles: ['implementer' as const],
+        costClass: 'paid' as const,
+      })),
+    });
+    const runner = base.hosts['main']?.runner;
+    return {
+      ...base,
+      hosts: {
+        ...base.hosts,
+        second: {
+          transport: 'ssh',
+          sshAlias: 'second-alias',
+          roles: ['lane-runner'],
+          ...(runner !== undefined ? { runner } : {}),
+        },
+      },
+    };
+  };
+  type ServerAnswer = Awaited<ReturnType<DoctorProbes['serverProbe']>>;
+  const lists = (...models: string[]): ServerAnswer => ({ outcome: 'pass', reason: 'answered', models });
+  const modelListedLine = async (
+    wanted: readonly string[],
+    second: () => Promise<ServerAnswer>,
+  ) => {
+    const { probes } = fakeProbes({
+      serverProbe: async (host) => (host === 'second-alias' ? second() : lists('acme/here')),
+    });
+    const lines = await collect(loadedResult(twoServerModel(wanted)), probes);
+    return lines.find((doctorLine) => doctorLine.check === 'model-listed');
+  };
+  const unchecked = {
+    status: 'UNKNOWN',
+    detail: 'not every opencode server listed its models; these seats could not be checked: acme/gone',
+  };
+
+  it('reports UNKNOWN naming only the unlisted model when one server probe throws', async () => {
+    const result = await modelListedLine(['acme/here', 'acme/gone'], async () => {
+      throw new Error('boom');
+    });
+    expect(result).toMatchObject(unchecked);
+  });
+
+  it.each(['pass', 'fail', 'unknown'] as const)(
+    'reports UNKNOWN for an unlisted model when one server answers %s without a list',
+    async (outcome) => {
+      const result = await modelListedLine(['acme/gone'], async () => ({ outcome, reason: 'answered' }));
+      expect(result).toMatchObject(unchecked);
+    },
+  );
+
+  it.each([
+    ['another model', ['acme/other']],
+    ['no model', []],
+  ])('reports FAIL when both servers give a list and one lists %s', async (_label, models) => {
+    const result = await modelListedLine(['acme/gone'], async () => lists(...models));
+    expect(result).toMatchObject({
+      status: 'FAIL',
+      detail: 'the opencode server does not list acme/gone',
+    });
+  });
+
+  it('reports PASS when one server gives no list but the other lists every seat model', async () => {
+    const result = await modelListedLine(['acme/here'], async () => ({ outcome: 'unknown', reason: 'silent' }));
+    expect(result).toMatchObject({
+      status: 'PASS',
+      detail: 'the opencode server lists all 1 opencode seat(s)',
+    });
+  });
+
   it('emits no model-listed line when the installation names no opencode seat', async () => {
     const model = sampleModel({
       seats: [
@@ -2188,8 +2263,8 @@ describe('runDoctor login-shell canary (SHP1)', () => {
 
     expect((await modelLine(mangledFor('nobody')))?.status).toBe('PASS');
     expect(await modelLine(mangledFor('ci-alias'))).toMatchObject({
-      status: 'FAIL',
-      detail: 'the opencode server does not list acme/bad',
+      status: 'UNKNOWN',
+      detail: 'not every opencode server listed its models; these seats could not be checked: acme/bad',
     });
   });
 

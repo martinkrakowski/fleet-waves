@@ -416,9 +416,9 @@ describe('CloseWorkOrderUseCase', () => {
         reason: 'already-terminal',
       });
       expect(await h.workOrderRepo.findWorkOrderById(WORK_ORDER_ID)).toEqual(before);
-      // The early terminal check answers before any hold-facts read.
-      expect(attemptCalls).toBe(0);
-      expect(reservationCalls).toBe(0);
+      // The holds are read once each, so a live one can be named.
+      expect(attemptCalls).toBe(1);
+      expect(reservationCalls).toBe(1);
     });
 
     it('refuses an already stopped work order asked merged', async () => {
@@ -442,8 +442,8 @@ describe('CloseWorkOrderUseCase', () => {
         reason: 'already-terminal',
       });
       expect(await h.workOrderRepo.findWorkOrderById(WORK_ORDER_ID)).toEqual(before);
-      expect(attemptCalls).toBe(0);
-      expect(reservationCalls).toBe(0);
+      expect(attemptCalls).toBe(1);
+      expect(reservationCalls).toBe(1);
     });
 
     it('answers not-found for an unknown id', async () => {
@@ -498,6 +498,132 @@ describe('CloseWorkOrderUseCase', () => {
         reason: 'invalid-request',
       });
       expect(h.workOrderRepo.workOrders.get(WORK_ORDER_ID)).toEqual(before);
+    });
+  });
+
+  describe('holds on an already terminal work order', () => {
+    const PLAIN = { outcome: 'refused', workOrderId: WORK_ORDER_ID, reason: 'already-terminal' };
+
+    function liveHarness(state: 'merged' | 'stopped'): Harness {
+      return harness({
+        workOrders: [makeWorkOrder({ state })],
+        runs: [
+          runRecord({ runId: RUN_3, workOrderId: WORK_ORDER_ID }),
+          runRecord({ runId: RUN_2, workOrderId: WORK_ORDER_ID }),
+          runRecord({ runId: RUN_1, workOrderId: WORK_ORDER_ID }),
+          runRecord({ runId: RUN_4, workOrderId: OVERLAPPING_WORK_ORDER_ID }),
+        ],
+        journalStates: new Map([
+          [RUN_3, 'stopped'],
+          [RUN_2, 'parked'],
+          [RUN_1, 'dispatching'],
+          [RUN_4, 'dispatching'],
+        ]),
+        attempts: [
+          attemptFixture({ id: 'attempt-c', state: 'running' }),
+          attemptFixture({ id: 'attempt-b', state: 'ended' }),
+          attemptFixture({ id: 'attempt-a', state: 'blocked' }),
+          attemptFixture({ id: 'attempt-d', state: 'ended' }),
+        ],
+        reservations: [
+          reservation({ id: 'res-b', attemptId: 'attempt-b' }),
+          reservation({ id: 'res-c', attemptId: 'attempt-c' }),
+          reservation({ id: 'res-d', attemptId: 'attempt-d', held: false }),
+          reservation({ id: 'res-x', attemptId: 'attempt-of-another-order' }),
+        ],
+      });
+    }
+
+    const LIVE = { ...PLAIN, runIds: [RUN_1, RUN_2], attemptIds: ['attempt-a', 'attempt-b', 'attempt-c'] };
+
+    it.each(['merged', 'stopped'] as const)(
+      'names the sorted live runs and unfinished or held attempts of a %s work order, saving nothing',
+      async (state) => {
+        const h = liveHarness(state);
+        const before = structuredClone(h.workOrderRepo.workOrders.get(WORK_ORDER_ID)!);
+        expect(await close(h, 'stopped')).toEqual(LIVE);
+        expect(h.workOrderRepo.workOrders.get(WORK_ORDER_ID)).toEqual(before);
+      },
+    );
+
+    it('names the live holds on a pull-request close without taking the driver lease', async () => {
+      const h = liveHarness('stopped');
+      let leaseCalls = 0;
+      const useCase = h.useCase.withGuards({
+        leaseGuard: async (work) => {
+          leaseCalls += 1;
+          return { refused: false as const, result: await work() };
+        },
+      });
+      expect(await useCase.execute({
+        workOrderId: WORK_ORDER_ID,
+        state: 'merged',
+        pullRequestNumber: 7,
+        mergeCommitSha: COMMIT,
+      })).toEqual(LIVE);
+      expect(leaseCalls).toBe(0);
+    });
+
+    it('names the live holds on an external binding of a merged work order', async () => {
+      const h = liveHarness('merged');
+      expect(await close(h, 'merged', { pullRequestNumber: 7, mergeCommitSha: COMMIT, bindExternal: true }))
+        .toEqual(LIVE);
+    });
+
+    it('names only runIds when only a run is live', async () => {
+      const h = harness({
+        workOrders: [makeWorkOrder({ state: 'stopped' })],
+        runs: [runRecord({ runId: RUN_1, workOrderId: WORK_ORDER_ID })],
+        journalStates: new Map([[RUN_1, 'dispatching']]),
+      });
+      expect(await close(h, 'stopped')).toStrictEqual({ ...PLAIN, runIds: [RUN_1] });
+    });
+
+    it('names only attemptIds when only a slot is held', async () => {
+      const h = harness({
+        workOrders: [makeWorkOrder({ state: 'stopped' })],
+        attempts: [attemptFixture({ state: 'ended' })],
+        reservations: [reservation()],
+      });
+      expect(await close(h, 'stopped')).toStrictEqual({ ...PLAIN, attemptIds: ['attempt-example-1'] });
+    });
+
+    const failing = async (): Promise<never> => {
+      throw new Error('read failed');
+    };
+    const answering = (value: unknown) => async (): Promise<never> => value as never;
+
+    it.each<[string, (h: Harness) => void]>([
+      ['the attempt read throws', (h) => { h.attemptRepo.listAttemptsByWorkOrder = failing; }],
+      ['the run read throws', (h) => { h.runRepo.list = failing; }],
+      ['the run journal read throws', (h) => { h.runJournal.listForRun = failing; }],
+      ['the reservation read throws', (h) => { h.executionJournal.listActiveReservations = failing; }],
+      ['the attempt read is missing', (h) => { Reflect.deleteProperty(h.attemptRepo, 'listAttemptsByWorkOrder'); }],
+      ['the run list is not an array', (h) => { h.runRepo.list = answering({ length: 0 }); }],
+      ['the run list has a hole', (h) => { h.runRepo.list = answering(new Array(1)); }],
+      ['the run list is over the row limit', (h) => { h.runRepo.list = answering(new Array(20_001).fill(null)); }],
+      ['the run list is a Proxy', (h) => { h.runRepo.list = answering(new Proxy([], {})); }],
+      ['a reservation is malformed', (h) => { h.executionJournal.listActiveReservations = answering([{ held: true }]); }],
+    ])('answers a plain already-terminal when %s', async (_label, breakStore) => {
+      const h = liveHarness('stopped');
+      breakStore(h);
+      expect(await close(h, 'stopped')).toStrictEqual(PLAIN);
+    });
+
+    it('answers a plain already-terminal for an accessor on an attempt without running it', async () => {
+      const h = liveHarness('stopped');
+      let getterCalls = 0;
+      const attempt = { id: 'attempt-a' };
+      Object.defineProperty(attempt, 'state', {
+        enumerable: true,
+        get: () => {
+          getterCalls += 1;
+          return 'running';
+        },
+      });
+      h.attemptRepo.listAttemptsByWorkOrder = answering([attempt]);
+      expect(await close(h, 'stopped')).toStrictEqual(PLAIN);
+      expect(getterCalls).toBe(0);
     });
   });
 
