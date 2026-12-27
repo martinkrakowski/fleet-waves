@@ -42,7 +42,7 @@ export class Attempt {
     const resumedFromHead = resumedHeadOf(record);
     const hasResumedFromHead =
       typeof resumedFromHead === 'string' && /^[0-9a-f]{40}$/.test(resumedFromHead);
-    if (resumedFromHead !== undefined && (!hasResumedFromHead || record.kind !== 'fix')) {
+    if (Object.hasOwn(record, 'resumedFromHead') && (!hasResumedFromHead || record.kind !== 'fix')) {
       throw new Error('Attempt has an invalid resumedFromHead');
     }
     if (record.kind === 'fix' && record.priorAttemptId === null && !hasResumedFromHead) {

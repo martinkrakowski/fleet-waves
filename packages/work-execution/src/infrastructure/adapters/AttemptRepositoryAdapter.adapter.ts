@@ -377,6 +377,10 @@ function assertFieldsForSave(record: AttemptRecord): void {
   if (typeof workOrderId !== 'string' || !isStorableId(workOrderId)) {
     throw new AttemptRecordFieldError('workOrderId', id);
   }
+  // JSON drops an own `undefined`, so the written form no longer shows it; the readers refuse it as a head.
+  if (Object.hasOwn(record, 'resumedFromHead') && record.resumedFromHead === undefined) {
+    throw new AttemptRecordFieldError('resumedFromHead', id);
+  }
   const field = brokenField(written);
   if (field !== undefined) {
     throw new AttemptRecordFieldError(field, id);

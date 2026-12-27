@@ -976,9 +976,13 @@ describe('AttemptRepositoryAdapter stored field rules', () => {
     for (const key of nullable) {
       expect(statusOf({ ...complete, [key]: null }), `${key}: null`).toBe('ok');
     }
+    // Without a head and with a prior attempt, only the rule on `kind` itself can refuse a wrong kind.
+    const headless = { ...withoutResumedFromHead, priorAttemptId: 'att-0' };
+    expect(statusOf(headless), 'prior attempt, no head').toBe('ok');
     for (const [key, values] of Object.entries(wrong)) {
+      const base = key === 'kind' ? headless : complete;
       for (const value of values) {
-        expect(statusOf({ ...complete, [key]: value }), `${key}: ${JSON.stringify(value)}`).toBe('invalid');
+        expect(statusOf({ ...base, [key]: value }), `${key}: ${JSON.stringify(value)}`).toBe('invalid');
       }
     }
     expect(statusOf(null)).toBe('invalid');

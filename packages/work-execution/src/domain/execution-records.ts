@@ -658,14 +658,8 @@ export interface AttemptSeatPlanRefreshRecord {
   readonly from: SeatPlanProps;
 }
 
-/**
- * The fields of an attempt record, without the head a resumed fix attempt
- * starts from. The head belongs to the resumed shape below rather than to an
- * optional field here: a record then either carries a head or carries none,
- * and a caller that fills every declared field of a record never has to
- * declare a head for a record that has none.
- */
-export interface AttemptRecordBase {
+/** Serializable record of one dispatch or one fresh fix session. */
+export interface AttemptRecord {
   /** Record schema version on disk (Q5a, D6); absent reads as 1. */
   readonly schemaVersion?: number;
   readonly id: string;
@@ -673,6 +667,11 @@ export interface AttemptRecordBase {
   readonly kind: AttemptKind;
   readonly fixNumber: number;
   readonly priorAttemptId: string | null;
+  /**
+   * The 40-hex commit head a resumed fix attempt starts from; required when a fix attempt's
+   * `priorAttemptId` is `null`. Leave the key out when there is no head: an own `undefined` is refused.
+   */
+  readonly resumedFromHead?: string;
   readonly worktreePath: string;
   readonly baseCommit: string;
   readonly state: AttemptStateValue;
@@ -757,31 +756,11 @@ export interface AttemptRecordBase {
 }
 
 /**
- * The record of a fix attempt that starts from a head instead of from a prior
- * attempt. The head is part of the attempt's identity: it never changes.
- */
-export interface ResumedAttemptRecord extends AttemptRecordBase {
-  /** The 40-hex commit head a resumed fix attempt starts from when `priorAttemptId` is `null`. */
-  readonly resumedFromHead: string;
-}
-
-/**
- * Serializable record of one dispatch or one fresh fix session. A record
- * resumes from a head only when it is a fix attempt whose prior attempt is
- * gone; every other record carries no head at all.
- */
-export type AttemptRecord = AttemptRecordBase | ResumedAttemptRecord;
-
-/**
  * The record's own resumed head, whatever it holds, or undefined when the
- * record carries none. The head is an own key of the record: an inherited key
- * is not a head, and a value of another type is never a head.
+ * record carries none. An inherited key is not a head.
  */
 export function resumedHeadOf(record: AttemptRecord): unknown {
-  if (!Object.hasOwn(record, 'resumedFromHead')) {
-    return undefined;
-  }
-  return (record as ResumedAttemptRecord).resumedFromHead;
+  return Object.hasOwn(record, 'resumedFromHead') ? record.resumedFromHead : undefined;
 }
 
 /** One physical slot held for one attempt until the attempt ends. */

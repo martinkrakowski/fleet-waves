@@ -5,12 +5,7 @@ import { types } from 'node:util';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import {
-  resumedHeadOf,
-  type AttemptRecord,
-  type AttemptRecordBase,
-  type ResumedAttemptRecord,
-} from '../execution-records.js';
+import type { AttemptRecord } from '../execution-records.js';
 import { Attempt } from '../entities/Attempt.js';
 import { readAttemptRecord } from '../execution-record-readers.js';
 import {
@@ -28,7 +23,7 @@ const BAD_HEX = 'g'.repeat(40);
 const MALFORMED = { ok: false, reason: 'malformed' } as const;
 
 /** A valid fix attempt with every required field present and no resumed head. */
-function fixAttempt(overrides: Partial<AttemptRecordBase> = {}): AttemptRecordBase {
+function fixAttempt(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
   return {
     schemaVersion: 1,
     id: 'att-resumed-1',
@@ -54,7 +49,7 @@ function fixAttempt(overrides: Partial<AttemptRecordBase> = {}): AttemptRecordBa
 }
 
 /** The same attempt, resuming from a head instead of from a prior attempt. */
-function resumedFix(overrides: Partial<ResumedAttemptRecord> = {}): ResumedAttemptRecord {
+function resumedFix(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
   return { ...fixAttempt(), resumedFromHead: HEAD_A, ...overrides };
 }
 
@@ -96,7 +91,7 @@ describe('attempt resumed head', () => {
     const record = resumedFix();
     const entityRecord = Attempt.fromRecord(record).toRecord();
     expect(entityRecord).toEqual(record);
-    expect(resumedHeadOf(entityRecord)).toBe(HEAD_A);
+    expect(entityRecord.resumedFromHead).toBe(HEAD_A);
 
     const plainRead = readAttemptRecord(record);
     const guardedRead = readAttemptRecord(record, { isProxy: types.isProxy });
@@ -106,14 +101,14 @@ describe('attempt resumed head', () => {
       return;
     }
     expect(guardedRead.record.priorAttemptId).toBeNull();
-    expect(resumedHeadOf(guardedRead.record)).toBe(HEAD_A);
+    expect(guardedRead.record.resumedFromHead).toBe(HEAD_A);
     expect(Object.isFrozen(guardedRead.record)).toBe(true);
 
     const distinct = readAttemptRecord(resumedFix({ resumedFromHead: HEAD_B }), { isProxy: types.isProxy });
     expect(distinct.ok).toBe(true);
     if (distinct.ok) {
-      expect(resumedHeadOf(distinct.record)).toBe(HEAD_B);
-      expect(resumedHeadOf(distinct.record)).not.toBe(resumedHeadOf(guardedRead.record));
+      expect(distinct.record.resumedFromHead).toBe(HEAD_B);
+      expect(distinct.record.resumedFromHead).not.toBe(guardedRead.record.resumedFromHead);
     }
 
     expect(parseVersionedAttemptStateRecord(JSON.parse(JSON.stringify(record)))).toEqual({
@@ -149,7 +144,7 @@ describe('attempt resumed head', () => {
       resumedFix({ resumedFromHead: 7 as unknown as string }),
     ];
     for (const record of invalid) {
-      const head = String(resumedHeadOf(record));
+      const head = String(record.resumedFromHead);
       expect(() => Attempt.fromRecord(record), head).toThrow();
       expect(readAttemptRecord(record), head).toEqual(MALFORMED);
       expect(readAttemptRecord(record, { isProxy: types.isProxy }), head).toEqual(MALFORMED);
@@ -165,15 +160,11 @@ describe('attempt resumed head', () => {
   });
 
   it('refuses fix attempt with null priorAttemptId when resumedFromHead is absent', async () => {
-    for (const record of [
-      fixAttempt(),
-      resumedFix({ resumedFromHead: undefined }),
-    ]) {
-      expect(() => Attempt.fromRecord(record)).toThrow();
-      expect(readAttemptRecord(record)).toEqual(MALFORMED);
-      expect(readAttemptRecord(record, { isProxy: types.isProxy })).toEqual(MALFORMED);
-      expect(parseVersionedAttemptStateRecord(JSON.parse(JSON.stringify(record)))).toEqual({ status: 'invalid' });
-    }
+    const record = fixAttempt();
+    expect(() => Attempt.fromRecord(record)).toThrow('A fix attempt requires a priorAttemptId or a resumedFromHead');
+    expect(readAttemptRecord(record)).toEqual(MALFORMED);
+    expect(readAttemptRecord(record, { isProxy: types.isProxy })).toEqual(MALFORMED);
+    expect(parseVersionedAttemptStateRecord(JSON.parse(JSON.stringify(record)))).toEqual({ status: 'invalid' });
     // A head that is only inherited is absent.
     const inherited = Object.assign(Object.create({ resumedFromHead: HEAD_A }) as object, fixAttempt());
     expect(() => Attempt.fromRecord(inherited)).toThrow('A fix attempt requires a priorAttemptId or a resumedFromHead');
@@ -213,22 +204,20 @@ describe('attempt resumed head', () => {
     }
   });
 
-  it('reads an own null head as malformed everywhere and an own undefined head as absent only in the entity and on save', async () => {
-    const withNull = resumedFix({ priorAttemptId: 'att-prior', resumedFromHead: null as unknown as string });
+  it('refuses an own null or undefined head in the entity, both readers and the store', async () => {
     const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
-    expect(() => Attempt.fromRecord(withNull)).toThrow('Attempt has an invalid resumedFromHead');
-    expect(readAttemptRecord(withNull)).toEqual(MALFORMED);
-    expect(parseVersionedAttemptStateRecord(withNull)).toEqual({ status: 'invalid' });
-    await expect(adapter.saveAttempt(withNull)).rejects.toThrow(/resumedFromHead/);
-
-    const withUndefined = resumedFix({ priorAttemptId: 'att-prior', resumedFromHead: undefined });
-    expect(resumedHeadOf(Attempt.fromRecord(withUndefined).toRecord())).toBeUndefined();
-    expect(readAttemptRecord(withUndefined)).toEqual(MALFORMED);
-    expect(parseVersionedAttemptStateRecord(withUndefined)).toEqual({ status: 'invalid' });
-    await adapter.saveAttempt(withUndefined);
-    const stored = await adapter.findAttemptById(withUndefined.id);
-    expect(stored).not.toBeNull();
-    expect(Object.hasOwn(stored ?? {}, 'resumedFromHead')).toBe(false);
+    // The prior attempt makes the record valid without a head, so only the head's own value is refused.
+    expect(readAttemptRecord(fixAttempt({ priorAttemptId: 'att-prior' })).ok).toBe(true);
+    for (const head of [null, undefined]) {
+      const record = resumedFix({ priorAttemptId: 'att-prior', resumedFromHead: head as unknown as string });
+      const label = String(head);
+      expect(() => Attempt.fromRecord(record), label).toThrow('Attempt has an invalid resumedFromHead');
+      expect(readAttemptRecord(record), label).toEqual(MALFORMED);
+      expect(readAttemptRecord(record, { isProxy: types.isProxy }), label).toEqual(MALFORMED);
+      expect(parseVersionedAttemptStateRecord(record), label).toEqual({ status: 'invalid' });
+      await expect(adapter.saveAttempt(record), label).rejects.toThrow('Invalid field resumedFromHead');
+      expect(await adapter.findAttemptById(record.id), label).toBeNull();
+    }
   });
 
   it('reads the schema version from the one copy when a detector is supplied and from the input first when it is not', () => {
