@@ -453,6 +453,40 @@ function resultsOf(entries: readonly LaneRunJournalEntryRecord[], key: string): 
   return entries.filter((entry) => entry.kind === 'result' && entry.key === key);
 }
 
+/**
+ * A stored snapshot with a hole at its first index: the domain's
+ * `pendingStopIntentKeys` cannot enumerate it and answers an empty key list.
+ */
+function sparseSnapshot(entries: readonly LaneRunJournalEntryRecord[]): readonly LaneRunJournalEntryRecord[] {
+  const sparse: (LaneRunJournalEntryRecord | undefined)[] = [];
+  entries.forEach((entry, index) => {
+    if (index > 0) {
+      sparse[index] = entry;
+    }
+  });
+  return sparse as unknown as readonly LaneRunJournalEntryRecord[];
+}
+
+/**
+ * A stored snapshot whose last entry carries an accessor: the domain's
+ * `pendingStopIntentKeys` refuses it and answers an empty key list. The
+ * getter must never run.
+ */
+function hostileSnapshot(
+  entries: readonly LaneRunJournalEntryRecord[],
+  getterCalls: { count: number },
+): readonly LaneRunJournalEntryRecord[] {
+  const hostile: Record<string, unknown> = { kind: 'intent', runId: RUN_ID, key: gracefulStopKey() };
+  Object.defineProperty(hostile, 'outcome', {
+    enumerable: true,
+    get() {
+      getterCalls.count += 1;
+      throw new Error('getter boom');
+    },
+  });
+  return [...entries, hostile as unknown as LaneRunJournalEntryRecord];
+}
+
 // ---------------------------------------------------------------------------
 // The pure decider table.
 // ---------------------------------------------------------------------------
@@ -890,6 +924,75 @@ describe('AdvanceLaneRunUseCase completes a pending stop for a parked run (G4k)'
     expect(refused).toEqual({ outcome: 'refused', reason: 'journal-refused' });
     expect(laneRunJournalState(entries, RUN_ID)).toBe('parked');
     expect(resultsOf(entries, gracefulStopKey())).toHaveLength(0);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).not.toBeNull();
+    expect(harness.workOrders.get('wo-example-1')).toMatchObject({ state: 'approved', revision: 1 });
+  });
+
+  it('sparse run journal refuses parked stop completion instead of treating stop intents as closed', async () => {
+    const harness = await parkedStopHarness({ wireWorkOrderRelease: true });
+    await appendStopIntent(harness, 'graceful', NOW);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    const sparse = sparseSnapshot(entries);
+    let listCalls = 0;
+    const sparseDeps: AdvanceLaneRunDependencies = {
+      ...harness.deps,
+      runJournal: {
+        append: (entry: LaneRunJournalEntryRecord) => harness.runJournal.append(entry),
+        // The advance's own read is the first; the completion's read is the second.
+        listForRun: (runId: string) => {
+          listCalls += 1;
+          return listCalls >= 2 ? Promise.resolve(sparse) : harness.runJournal.listForRun(runId);
+        },
+        listForKey: (key: string) => harness.runJournal.listForKey(key),
+      },
+    };
+    const refused = await new AdvanceLaneRunUseCase(sparseDeps).advanceLaneRun({
+      runId: RUN_ID,
+      lease: { holderId: HOLDER, fence: 1 },
+      halted: false,
+      nowIso: LATER,
+    });
+    expect(refused).toEqual({ outcome: 'refused', reason: 'journal-refused' });
+    // The run stays parked, its stop key stays open and the work order stays claimed.
+    const after = await harness.runJournal.listForRun(RUN_ID);
+    expect(laneRunJournalState(after, RUN_ID)).toBe('parked');
+    expect(resultsOf(after, gracefulStopKey())).toHaveLength(0);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).not.toBeNull();
+    expect(harness.workOrders.get('wo-example-1')).toMatchObject({ state: 'approved', revision: 1 });
+  });
+
+  it('hostile run journal entry refuses parked stop completion instead of treating stop intents as closed', async () => {
+    const harness = await parkedStopHarness({ wireWorkOrderRelease: true });
+    await appendStopIntent(harness, 'graceful', NOW);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    const getterCalls = { count: 0 };
+    const hostile = hostileSnapshot(entries, getterCalls);
+    let listCalls = 0;
+    const hostileDeps: AdvanceLaneRunDependencies = {
+      ...harness.deps,
+      runJournal: {
+        append: (entry: LaneRunJournalEntryRecord) => harness.runJournal.append(entry),
+        // The advance's own read is the first; the completion's read is the second.
+        listForRun: (runId: string) => {
+          listCalls += 1;
+          return listCalls >= 2 ? Promise.resolve(hostile) : harness.runJournal.listForRun(runId);
+        },
+        listForKey: (key: string) => harness.runJournal.listForKey(key),
+      },
+    };
+    const refused = await new AdvanceLaneRunUseCase(hostileDeps).advanceLaneRun({
+      runId: RUN_ID,
+      lease: { holderId: HOLDER, fence: 1 },
+      halted: false,
+      nowIso: LATER,
+    });
+    expect(refused).toEqual({ outcome: 'refused', reason: 'journal-refused' });
+    // The accessor never ran: the snapshot was refused on its descriptor.
+    expect(getterCalls.count).toBe(0);
+    // The run stays parked, its stop key stays open and the work order stays claimed.
+    const after = await harness.runJournal.listForRun(RUN_ID);
+    expect(laneRunJournalState(after, RUN_ID)).toBe('parked');
+    expect(resultsOf(after, gracefulStopKey())).toHaveLength(0);
     expect((await harness.runRepo.get(RUN_ID))?.parked).not.toBeNull();
     expect(harness.workOrders.get('wo-example-1')).toMatchObject({ state: 'approved', revision: 1 });
   });

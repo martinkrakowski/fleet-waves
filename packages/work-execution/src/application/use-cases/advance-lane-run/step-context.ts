@@ -1,4 +1,5 @@
 /** The shared step context and the shared act helpers of AdvanceLaneRunUseCase (AL-1). */
+import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunRefusal, AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import { readAgyGuardChecks } from '../../../domain/agy-guard-check.js';
@@ -84,33 +85,56 @@ export interface GatheredLaneRunFacts {
 }
 
 /**
+ * The plain-data bounds of the stop-intent scan: the same bounds the domain's
+ * `pendingStopIntentKeys` snapshots its input with (the domain exports only
+ * the scan bound itself). They must not be wider — a snapshot this gate
+ * accepts has to be one the domain reads too, or the domain's empty key list
+ * would read as "no stop intent" again — and they must not be narrower
+ * either, or a readable journal would be refused.
+ */
+const STOP_INTENT_SNAPSHOT_LIMITS = {
+  maxDepth: 4,
+  maxKeys: 32,
+  maxArrayLength: LANE_RUN_STOP_INTENT_SCAN_MAX,
+  maxNodes: LANE_RUN_STOP_INTENT_SCAN_MAX * 20,
+  maxStringLength: 4096,
+} as const;
+
+/**
  * G4k: the pending stop intents of a parked run entering `stopped` are closed
  * before anything terminal happens: each unclosed stop intent key of the run
  * gets one final `completed` `stopped-by-intent` result. A repeat after a
  * refusal finds the keys already closed and returns null, so no key is ever
- * given a second result. A journal that cannot be read, or a refused or
- * throwing result append, is a typed refusal the caller reports before it
- * releases the work order or appends the terminal conduct entry. Capacity
- * reservations are never touched here.
+ * given a second result. A journal that cannot be read, a snapshot whose stop
+ * keys cannot be enumerated, or a refused or throwing result append, is a
+ * typed refusal the caller reports before it releases the work order or
+ * appends the terminal conduct entry. Capacity reservations are never touched
+ * here.
  */
 async function completeParkedStopIntents(
   ctx: AdvanceStepContext,
   record: LaneRunRecord,
   request: AdvanceLaneRunRequest,
 ): Promise<AdvanceStepRefusal | null> {
+  const isProxy: IsProxy = ctx.deps.isProxy ?? (() => false);
   let entries: readonly LaneRunJournalEntryRecord[];
   try {
     entries = await ctx.deps.runJournal.listForRun(record.runId);
   } catch {
     return { reason: 'journal-refused' };
   }
-  // The helper treats an over-bound or non-array journal as empty, which is
-  // indistinguishable from "no stop intent": refuse before releasing or
-  // terminating while a stop intent could still be open.
-  if (!Array.isArray(entries) || entries.length > LANE_RUN_STOP_INTENT_SCAN_MAX) {
+  // The snapshot is read ONCE through the plain-data kernel, with the bounds
+  // the domain's own scan uses. A snapshot the kernel refuses (a sparse
+  // array, a hostile entry, an over-bound list) is one the domain cannot
+  // enumerate either, and its empty key list is indistinguishable from "no
+  // stop intent": the run would end `stopped` with its stop key still open.
+  // So the completion refuses here, before it releases the work order or
+  // appends the terminal conduct entry.
+  const snapshot = snapshotPlainData(entries, isProxy, STOP_INTENT_SNAPSHOT_LIMITS);
+  if (!snapshot.ok || !Array.isArray(snapshot.value)) {
     return { reason: 'journal-refused' };
   }
-  const keys = pendingStopIntentKeys(entries, record.runId, ctx.deps.isProxy ?? (() => false));
+  const keys = pendingStopIntentKeys(snapshot.value, record.runId, isProxy);
   for (const key of keys) {
     try {
       const refusal = await appendRunResult(ctx, request, key, 'completed', 'stopped-by-intent');
