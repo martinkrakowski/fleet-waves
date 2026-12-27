@@ -48,7 +48,7 @@ import {
 import type { WorktreeRecreateRefusalReason } from '../../domain/park-release.js';
 import { call as boundedCall, recreateReleasedWorktree } from './resume-recreate-worktree.js';
 import type { ResumeRecreateDependencies } from './resume-recreate-worktree.js';
-import { resolveLaneRunBaseBranch } from '../../domain/base-branch.js';
+import { matchLaneRunBaseBranch } from '../../domain/base-branch.js';
 import type { AttemptRecord } from '../../domain/execution-records.js';
 import type { LaneRunStateValue } from '../../domain/value-objects/LaneRunState.vo.js';
 import type {
@@ -1337,7 +1337,7 @@ export class ResumeLaneRunUseCase implements ResumeLaneRunPort {
     const matches =
       snapshot.state === 'open' &&
       sameLaneHeadSha(snapshot.headSha, headSha) &&
-      snapshot.baseRef === resolveLaneRunBaseBranch(record) &&
+      matchLaneRunBaseBranch(record, snapshot.baseRef) === 'run-base' &&
       (record.prNumber === null || snapshot.number === record.prNumber);
     if (!matches) {
       return false;
