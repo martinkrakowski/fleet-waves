@@ -1030,7 +1030,8 @@ export class ManageReleaseUseCase implements ManageReleasePort {
     if (lease !== null && !isLeaseLapsed(lease, nowIso)) {
       return 'driver-lease-live';
     }
-    const holderId = `release-${request.action}-${target}`;
+    // Unique per run: a hold is accepted by holder id alone, so two runs for one target never share one.
+    const holderId = `release-${request.action}-${target}-${globalThis.crypto.randomUUID()}`;
     try {
       const acquired = await this.deps.lease.acquire({
         holderId,

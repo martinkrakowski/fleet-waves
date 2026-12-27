@@ -2485,10 +2485,27 @@ describe('run journal fold held across the repoint (CB4)', () => {
     });
 
     expect(contexts).toEqual([
-      { targetSha: A, leaseHolderId: `release-swap-${A}` },
-      { targetSha: B, leaseHolderId: `release-rollback-${B}` },
+      { targetSha: A, leaseHolderId: swapHolder },
+      { targetSha: B, leaseHolderId: rollbackHolder },
     ]);
-    expect(swapHolder).toBe(`release-swap-${A}`);
-    expect(rollbackHolder).toBe(`release-rollback-${B}`);
+    expect(swapHolder).toMatch(new RegExp(`^release-swap-${A}-`));
+    expect(rollbackHolder).toMatch(new RegExp(`^release-rollback-${B}-`));
+  });
+
+  it('gives two runs for the same target different lease holders', async () => {
+    const holders: string[] = [];
+    for (let run = 0; run < 2; run += 1) {
+      const made = granted(SWAP, A, {
+        store: new FakeStore([build('a', 1), build('b', 2), build('c', 3)], C),
+        withRunJournalFolded: async (work, context) => {
+          holders.push(context.leaseHolderId);
+          return { ok: true, value: await work() };
+        },
+      });
+      expect(await manage(made.useCase, applyRequest({ action: 'swap', sha: A, source: null }))).toMatchObject({
+        outcome: 'applied',
+      });
+    }
+    expect(new Set(holders).size).toBe(2);
   });
 });

@@ -91,7 +91,6 @@ describe('inspectAttemptStoreMarker', () => {
         '","generation":"' +
         GENERATION +
         '"}]',
-      '[{"schemaVersion":1,"__proto__":{"polluted":true}}]',
     ];
     for (const text of unreadableTexts) {
       const dir = stateDir();
@@ -102,11 +101,11 @@ describe('inspectAttemptStoreMarker', () => {
     const linkDir = stateDir();
     const target = stateDir();
     await writeAttempts(target, exact);
-    await symlinkSync(join(target, 'attempts.json'), join(linkDir, 'attempts.json'));
+    symlinkSync(join(target, 'attempts.json'), join(linkDir, 'attempts.json'));
     expect(await inspectAttemptStoreMarker(linkDir)).toEqual({ kind: 'unreadable' });
 
     const dangling = stateDir();
-    await symlinkSync('nowhere', join(dangling, 'attempts.json'));
+    symlinkSync('nowhere', join(dangling, 'attempts.json'));
     expect(await inspectAttemptStoreMarker(dangling)).toEqual({ kind: 'unreadable' });
 
     const folder = stateDir();
@@ -127,16 +126,6 @@ describe('inspectAttemptStoreMarker', () => {
     const stringVersion = stateDir();
     await writeAttempts(stringVersion, '[{"schemaVersion":"records","id":"a-1"}]\n');
     expect(await inspectAttemptStoreMarker(stringVersion)).toEqual({ kind: 'none' });
-
-    // A record that carries a marker's own keys is still a record: only the schema version makes a marker.
-    const markerKeys = stateDir();
-    await writeAttempts(markerKeys, `${JSON.stringify([markerEntry({ schemaVersion: 1 })])}\n`);
-    expect(await inspectAttemptStoreMarker(markerKeys)).toEqual({ kind: 'none' });
-    expect(await readAttemptStoreMarker(markerKeys)).toBeUndefined();
-
-    const nullVersion = stateDir();
-    await writeAttempts(nullVersion, `${JSON.stringify([markerEntry({ schemaVersion: null })])}\n`);
-    expect(await inspectAttemptStoreMarker(nullVersion)).toEqual({ kind: 'none' });
 
     const empty = stateDir();
     await writeAttempts(empty, '[]\n');
@@ -159,5 +148,68 @@ describe('inspectAttemptStoreMarker', () => {
     const overLimit = stateDir();
     await writeAttempts(overLimit, formatStoreMarker('attempts', GENERATION).toString('utf8') + ' '.repeat(STORE_MARKER_MAX_BYTES));
     expect(await inspectAttemptStoreMarker(overLimit)).toEqual({ kind: 'none' });
+  });
+
+  // One row per kind of list: only entries whose `schemaVersion` is `database` can make a list anything but `none`.
+  const exactEntry = JSON.stringify(markerEntry());
+  const LISTS: readonly (readonly [label: string, text: string, kind: 'marker' | 'none' | 'unreadable'])[] = [
+    ['no entry', '[]', 'none'],
+    ['a version 1 record', '[{"schemaVersion":1,"id":"a-1"}]', 'none'],
+    ['a record without a version', '[{"id":"a-1"}]', 'none'],
+    ['a null version', '[{"schemaVersion":null}]', 'none'],
+    ['another string version', '[{"schemaVersion":"records"}]', 'none'],
+    ['the word in another case', '[{"schemaVersion":"Database"}]', 'none'],
+    ['the word inside a list', '[{"schemaVersion":["database"]}]', 'none'],
+    ['the word under another key', '[{"schemaVersion":1,"kind":"database"}]', 'none'],
+    ['the word in a nested record', '[{"schemaVersion":1,"inner":{"schemaVersion":"database"}}]', 'none'],
+    ['the word on the prototype key', '[{"__proto__":{"schemaVersion":"database"}}]', 'none'],
+    ['marker keys under version 1', JSON.stringify([markerEntry({ schemaVersion: 1 })]), 'none'],
+    ['marker keys under another string version', JSON.stringify([markerEntry({ schemaVersion: 'records' })]), 'none'],
+    ['marker keys without a version', JSON.stringify([markerEntry({ schemaVersion: undefined })]), 'none'],
+    ['a version 1 record with a __proto__ key', '[{"schemaVersion":1,"__proto__":{"a":1}}]', 'none'],
+    ['a version 1 record with a constructor key', '[{"schemaVersion":1,"constructor":1}]', 'none'],
+    ['a version 1 record with a prototype key', '[{"schemaVersion":1,"prototype":1}]', 'none'],
+    ['a version 1 record with a repeated key', '[{"schemaVersion":1,"id":"a","id":"b"}]', 'none'],
+    ['a repeated version that ends as 1', `[${exactEntry.replace('}', ',"schemaVersion":1}')}]`, 'none'],
+    ['entries that are not records', '[1,"database",null,true,["database"]]', 'none'],
+    ['the exact marker', `[${exactEntry}]`, 'marker'],
+    ['a claim with no other key', '[{"schemaVersion":"database"}]', 'unreadable'],
+    ['a claim with a reserved key', markerTextWithExtraKey('__proto__'), 'unreadable'],
+    ['a claim with a repeated key', `[${exactEntry.replace('{', '{"store":"attempts",')}]`, 'unreadable'],
+    ['a claim for another store', JSON.stringify([markerEntry({ store: 'runs' })]), 'unreadable'],
+    ['two exact markers', `[${exactEntry},${exactEntry}]`, 'unreadable'],
+    ['an exact marker before a record', `[${exactEntry},{"schemaVersion":1}]`, 'unreadable'],
+    ['an exact marker after a record', `[{"schemaVersion":1},${exactEntry}]`, 'unreadable'],
+    ['an exact marker beside a non-record', `[null,${exactEntry}]`, 'unreadable'],
+    ['a half-written list', `[${exactEntry}`, 'unreadable'],
+    ['a record that is not in a list', exactEntry, 'unreadable'],
+  ];
+
+  it.each(LISTS)('answers for %s: %s -> %s', async (_label, text, kind) => {
+    const dir = stateDir();
+    await writeAttempts(dir, text);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(STORE_MARKER_MAX_BYTES);
+    expect(await inspectAttemptStoreMarker(dir)).toEqual(
+      kind === 'marker' ? { kind, generation: GENERATION } : { kind },
+    );
+  });
+
+  it('never answers none for a file that the marker reader takes as a marker', async () => {
+    const exact = formatStoreMarker('attempts', GENERATION).toString('utf8');
+    const accepted = [
+      exact,
+      exact.trim(),
+      `\n ${exact} `,
+      JSON.stringify([Object.fromEntries(Object.entries(markerEntry()).reverse())]),
+      exact.replace('"database"', String.raw`"d\u0061tabase"`),
+      exact.replace('{', '{"schemaVersion":1,'),
+      exact.replace('{', '{"generation":"","store":1,'),
+    ];
+    for (const text of accepted) {
+      const dir = stateDir();
+      await writeAttempts(dir, text);
+      expect(await readAttemptStoreMarker(dir), text).toBe(GENERATION);
+      expect((await inspectAttemptStoreMarker(dir)).kind, text).not.toBe('none');
+    }
   });
 });
