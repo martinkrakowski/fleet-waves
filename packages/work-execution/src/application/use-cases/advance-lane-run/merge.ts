@@ -18,6 +18,7 @@ import { renderPrBody } from '../../../domain/lane-run-pr-body.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import { decideConductorReviewOutcome } from '../../../domain/lane-run-decider.js';
+import { decideStoredReviewOutcome } from '../../../domain/stored-review-outcome.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { preMergeOutcomeOf } from '../../../domain/pre-merge-outcome.js';
@@ -343,14 +344,17 @@ function acceptanceRejectionOf(
 
 /**
  * F61: whether the review evidence at the exact head names review work — a
- * found `brief-check` or `code-review` receipt whose severity outcome is
- * `failed` (an unresolved blocking finding, RV3). A minor-only receipt is a
- * pass and never names review work. A missing port, a `not-found`/
+ * found `brief-check` or `code-review` receipt that still blocks
+ * (`decideStoredReviewOutcome`: an unresolved blocking finding, RV3). A
+ * minor-only receipt, or one the step passed by its scope, is a pass and
+ * never names review work. A missing port, a `not-found`/
  * `unavailable` receipt or a throwing lookup contributes nothing; a throwing
  * lookup skips that kind.
  */
 async function reviewFindingsAtHead(
   ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
   attemptId: string,
   headSha: string,
 ): Promise<boolean> {
@@ -361,7 +365,7 @@ async function reviewFindingsAtHead(
   for (const kind of ['brief-check', 'code-review'] as const) {
     try {
       const found = await reviewRequest.findLatestReceiptOfKind({ attemptId, candidateHeadSha: headSha, kind });
-      if (found.outcome === 'found' && decideConductorReviewOutcome(found.receipt).outcome === 'failed') {
+      if (found.outcome === 'found' && decideStoredReviewOutcome(found.receipt, { runId: record.runId, round: record.round, entries }) === 'failed') {
         return true;
       }
     } catch {
@@ -559,7 +563,7 @@ async function classifyRejectionFromAssessment(
   if (!blockersAllowReviewRouting(blockers, needsSecondReview)) {
     return 'other';
   }
-  const reviewFindings = await reviewFindingsAtHead(ctx, latest.id, latest.artifacts.headCommit);
+  const reviewFindings = await reviewFindingsAtHead(ctx, record, entries, latest.id, latest.artifacts.headCommit);
   if (reviewFindings) {
     return 'review-findings';
   }
@@ -1155,11 +1159,12 @@ function mergeFactsOf(acceptance: AcceptanceFacts['acceptance'], autoMergeEnable
 /**
  * AR1: the journalled accept result's detail token for a rejected assessment.
  * `'review-findings'` only when every blocker is kind `other` AND a
- * `brief-check` or `code-review` receipt at the exact head failed with at
- * least one finding. Never reads or journals any blocker or finding text.
+ * `brief-check` or `code-review` receipt at the exact head still blocks with
+ * at least one finding. Never reads or journals any blocker or finding text.
  */
 async function reviewFindingsDetailOf(
   ctx: AdvanceStepContext,
+  record: LaneRunRecord,
   attemptId: string,
   headSha: string,
   blockers: readonly { readonly kind: string }[] | undefined,
@@ -1173,7 +1178,8 @@ async function reviewFindingsDetailOf(
   if (!blockersAllowReviewRouting(blockers, needsSecondReview)) {
     return needsSecondReview ? 'second-review-required' : null;
   }
-  if (await reviewFindingsAtHead(ctx, attemptId, headSha)) {
+  const entries = await ctx.deps.runJournal.listForRun(record.runId);
+  if (await reviewFindingsAtHead(ctx, record, entries, attemptId, headSha)) {
     return 'review-findings';
   }
   return needsSecondReview ? 'second-review-required' : null;
@@ -1263,7 +1269,7 @@ async function runAcceptBody(
       reasonCode = 'acceptance-rejected';
       const code = outcome.blockerCode;
       detail =
-        (await reviewFindingsDetailOf(ctx, latest.id, headSha, outcome.blockerDetails)) ??
+        (await reviewFindingsDetailOf(ctx, record, latest.id, headSha, outcome.blockerDetails)) ??
         (code !== undefined && ACCEPTANCE_REFUSAL_DETAILS.includes(code) ? code : null);
     } else {
       result = 'ambiguous';

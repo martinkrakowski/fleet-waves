@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { FindingDispositionRecord, ReviewFindingRecord, ReviewReceiptRecord } from '../evidence-records.js';
-import { effectiveReviewReceipts } from '../review-selection.js';
+import { effectiveReviewReceipts, isReviewClearedByScope } from '../review-selection.js';
 
 const HEAD = '1111111111111111111111111111111111111111';
 const OTHER_HEAD = '2222222222222222222222222222222222222222';
@@ -174,5 +174,35 @@ describe('effectiveReviewReceipts', () => {
       completedAtIso: '2026-10-15T12:00:00.000Z',
     });
     expect(ids(effectiveReviewReceipts(assessment([laterButFirst, superseded])))).toEqual(['rr-2', 'rr-1']);
+  });
+});
+
+describe('isReviewClearedByScope', () => {
+  const failed = receipt({ result: 'fail', findings: [finding('rr-1:f-1'), finding('rr-1:f-2', { severity: 'minor' })] });
+  const cleared = (
+    subject: ReviewReceiptRecord,
+    findingDispositions: readonly FindingDispositionRecord[] = [disposition('rr-1:f-1')],
+    others: readonly ReviewReceiptRecord[] = [],
+  ) => isReviewClearedByScope(subject, assessment([subject, ...others], { findingDispositions }));
+
+  it('is true when every blocking finding is out of scope, whatever the verdict word', () => {
+    expect(cleared(failed)).toBe(true);
+    expect(cleared({ ...failed, result: 'pass' })).toBe(true);
+  });
+
+  it.each<[string, boolean]>([
+    ['a second blocking finding has no disposition', cleared({ ...failed, findings: [...failed.findings, finding('rr-1:f-3')] })],
+    ['there is no disposition', cleared(failed, [])],
+    ['the finding was fixed, not out of scope', cleared(failed, [disposition('rr-1:f-1', { state: 'fixed' })])],
+    ['the disposition is of another head', cleared(failed, [disposition('rr-1:f-1', { candidateHeadSha: OTHER_HEAD })])],
+    ['the disposition is of another assessment', cleared(failed, [disposition('rr-1:f-1', { assessmentId: 'asm-2' })])],
+    ['another receipt holds the same finding id', cleared(failed, undefined, [receipt({ id: 'rr-2', findings: [finding('rr-1:f-1')] })])],
+    ['the receipt has no findings', cleared(receipt({ result: 'fail' }))],
+    ['the receipt has only minor findings', cleared(receipt({ result: 'fail', findings: [finding('rr-1:f-1', { severity: 'minor' })] }))],
+    ['the receipt was not verified as read-only', cleared({ ...failed, readOnlyVerified: false })],
+    ['the verdict is unknown', cleared({ ...failed, result: 'unknown' })],
+    ['the findings cannot be read', cleared({ ...failed, findings: null as unknown as readonly ReviewFindingRecord[] }, [], [])],
+  ])('is false when %s', (_name, answer) => {
+    expect(answer).toBe(false);
   });
 });
