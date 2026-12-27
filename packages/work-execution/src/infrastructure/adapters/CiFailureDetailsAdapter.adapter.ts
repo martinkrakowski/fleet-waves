@@ -520,7 +520,7 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
     try {
       const listed = await gh(['graphql', '-f', `query=${CONTEXTS_QUERY}`, '-f', `owner=${owner}`, '-f', `repo=${repo}`, '-f', `oid=${headSha}`]);
       const read = listed === null ? null : contextsOf(listed);
-      if (read === null || !read.ok) {
+      if (read?.ok !== true) {
         return unreadable;
       }
       const red = this.rerunnableRedContexts(read.contexts);
