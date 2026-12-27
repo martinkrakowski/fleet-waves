@@ -55,6 +55,7 @@ fails=0
 ok() { printf 'ok   %s\n' "$1"; }
 bad() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
 expect() { # name actual expected
+  case "$1" in *tick\ exits\ [01]*) [ "$2" = "$3" ] || printf 'the last tick answered: %s\n' "${TICK_JSON:-}" ;; *) ;; esac
   if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: got [$2], want [$3]"; fi
 }
 
@@ -286,11 +287,23 @@ new_scenario concurrent
 write_installation true true false
 use_green_pr
 enqueue_pr 1 >/dev/null
-echo 3 >"$GH_DIR/graphql.delay"
-tick_exec "$REPLAY_WORK/tick-a.out" &
+# The tick that holds the lease gets its forge answer only after the other one has ended, however
+# long either takes to start.
+: >"$GH_DIR/graphql.hold"
+rm -f "$REPLAY_WORK/tick-a.out.rc" "$REPLAY_WORK/tick-b.out.rc"
+tick_exec "$REPLAY_WORK/tick-a.out" --budget-seconds 300 &
 pid_a=$!
-tick_exec "$REPLAY_WORK/tick-b.out" &
+tick_exec "$REPLAY_WORK/tick-b.out" --budget-seconds 300 &
 pid_b=$!
+waited=0
+while [ ! -s "$REPLAY_WORK/tick-a.out.rc" ] && [ ! -s "$REPLAY_WORK/tick-b.out.rc" ] && [ "$waited" -lt 900 ]; do
+  sleep 0.1
+  waited=$((waited + 1))
+done
+ended=0
+for stem in a b; do [ ! -s "$REPLAY_WORK/tick-$stem.out.rc" ] || ended=$((ended + 1)); done
+expect 'concurrent ticks: one tick has ended while the other still waits for the forge (within 90 s)' "$ended" 1
+: >"$GH_DIR/graphql.go"
 wait "$pid_a"
 wait "$pid_b"
 outcomes=$(for stem in a b; do
@@ -353,8 +366,10 @@ expect 'refusal_exhausted_budget_skips_call: the entry is untouched' "$(queue_fi
 start_tick_scenario slow-gh true true false
 enqueue_pr 1 >/dev/null
 unset FLEET_E2E_NOW
-echo 6 >"$GH_DIR/graphql.delay"
-run_tick --budget-seconds 4
+# The forge adapter reads the real clock. A call starts only with 2 s left, so the budget leaves a
+# slow host 13 s to get there; the call itself never answers.
+: >"$GH_DIR/graphql.hang"
+run_tick --budget-seconds 15
 expect 'slow_gh: tick exits 0' "$TICK_RC" 0
 expect 'slow_gh: a gh call that outlives the budget ends budget-exhausted' "$(tick_job_field outcome)" budget-exhausted
 expect 'slow_gh: the call was started' "$(gh_calls graphql)" 1
