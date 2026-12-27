@@ -48,6 +48,7 @@ export * from "./dispatch-stagger.js";
 export * from "./done-evidence.js";
 export * from "./drain-marker.js";
 export * from "./driver-lease.js";
+export * from "./edit-only-instruction.js";
 export * from "./entities/index.js";
 export * from "./execution-record-readers.js";
 export * from "./execution-records.js";

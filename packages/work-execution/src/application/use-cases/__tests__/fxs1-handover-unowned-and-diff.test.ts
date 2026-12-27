@@ -34,6 +34,7 @@ import { withFailingTests } from '../advance-lane-run/review-fix.js';
 import type { AdvanceStepContext } from '../advance-lane-run/step-context.js';
 import { failingTestReportText } from '../../../domain/gate-failure-report.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { freezingFixPort } from './frozen-fix-request.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -276,22 +277,20 @@ async function prepareAfterFailedGate(
         };
       },
     },
-    prepareFixAttempt: {
-      prepareFixAttempt: async (request: { fixAttemptId: string }) => {
-        const attempt: AttemptRecord = {
-          ...priorAttempt(manifest),
-          id: request.fixAttemptId,
-          kind: 'fix',
-          fixNumber: 1,
-          priorAttemptId: 'attempt-example-1',
-          state: 'intent-recorded',
-          completionReceipt: null,
-          artifacts: null,
-        };
-        await attemptRepo.saveAttempt(attempt);
-        return { outcome: 'prepared', attempt };
-      },
-    },
+    prepareFixAttempt: freezingFixPort(async (request: { fixAttemptId: string }) => {
+      const attempt: AttemptRecord = {
+        ...priorAttempt(manifest),
+        id: request.fixAttemptId,
+        kind: 'fix',
+        fixNumber: 1,
+        priorAttemptId: 'attempt-example-1',
+        state: 'intent-recorded',
+        completionReceipt: null,
+        artifacts: null,
+      };
+      await attemptRepo.saveAttempt(attempt);
+      return { outcome: 'prepared', attempt };
+    }),
   } as unknown as AdvanceLaneRunDependencies;
 
   const result = await new AdvanceLaneRunUseCase(deps).advanceLaneRun({

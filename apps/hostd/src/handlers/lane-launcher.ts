@@ -1,3 +1,4 @@
+import { laneStartPrompt } from '@fleet/hostd-protocol';
 import type { LaneDispatchLaunchOutcome, LaneDispatchLaunchRequest, LaneRunnerLauncher } from './lane-dispatch.js';
 import { createShadowLaneLauncher } from './shadow-launcher.js';
 
@@ -55,7 +56,7 @@ function runnerArgs(request: LaneDispatchLaunchRequest): readonly string[] {
     ...(agent === undefined ? [] : ['--agent', agent]),
     '-m', model,
     ...(variant === undefined ? [] : ['--variant', variant]),
-    '--format', 'json', `Read and execute ${request.briefRef}`,
+    '--format', 'json', laneStartPrompt(request.briefRef),
   ];
 }
 

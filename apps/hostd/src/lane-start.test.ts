@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { laneStartPrompt } from '@fleet/hostd-protocol';
 import { loadConfig, type LaneLauncherConfig } from './config.js';
 import { createLaneLauncher } from './handlers/lane-launcher.js';
 import { createLaneStartPorts } from './lane-start.js';
@@ -52,7 +53,7 @@ describe('a lane start on the host', () => {
       delete process.env.FLEET_TEST_CANARY;
     }
     const written = (name: string) => readFile(path.join(worktree, name), 'utf8');
-    expect(await written('args')).toBe(`--detach\n--dir\n${worktree}\n-m\nprovider/model-1\n--format\njson\nRead and execute .lane/brief.md\n`);
+    expect(await written('args')).toBe(`--detach\n--dir\n${worktree}\n-m\nprovider/model-1\n--format\njson\n${laneStartPrompt('.lane/brief.md')}\n`);
     expect(await written('cwd')).toBe(`${worktree}\n`);
     expect((await written('values')).trim().split('\n').filter((line) => !line.startsWith('OLDPWD')).sort()).toEqual(['OCM_REMOTE_PORT=4166', 'OCM_START_MAX=40', 'OPENCODE_AUTH_FILE=/etc/fleet/session-auth']);
     const allowed = new Set(['PATH', 'LANG', 'LC_ALL', 'TZ', 'HOME', 'OCM_REMOTE_PORT', 'OCM_START_MAX', 'OPENCODE_AUTH_FILE', 'PWD', 'OLDPWD', 'SHLVL', '_']);
