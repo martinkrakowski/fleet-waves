@@ -146,6 +146,8 @@ describe('a job read as died', () => {
       writeFileSync(join(dir, 'meta'), `${now} ${now + 600} \n`);
       // No process has this id: it is above the kernel's largest.
       writeFileSync(join(dir, 'pid'), '999999999\n');
+      writeFileSync(join(dir, 'stdout'), '');
+      writeFileSync(join(dir, 'stderr'), '');
       writeFileSync(join(dir, 'later'), `0 ${now} ${mac(0, now)}\n`);
       for (const mark of marks) writeFileSync(join(dir, mark), `0 ${now} ${mac(0, now)}\n`);
       const local = new LocalExecutor();
@@ -258,9 +260,25 @@ describe('refused reads', () => {
     }
   });
 
-  it('returns empty tails when tail read fails or throws', async () => {
-    for (const tail of [new Error('gone'), { exitCode: 1, signal: null, stdout: 'partial', stderr: '' }]) {
-      expect(await scripted([finished()], tail).jobs.poll(request)).toMatchObject({ run: { exitCode: 0, stdout: '', stderr: '' } });
+  it('answers unreachable when a tail read fails or throws', async () => {
+    const tails: readonly Answer[] = [
+      new Error('gone'),
+      { exitCode: 1, signal: null, stdout: 'partial', stderr: '' },
+      // A tail of an output file that is not there: the command exits 1 and says so.
+      { exitCode: 1, signal: null, stdout: '', stderr: `tail: cannot open '/gate-jobs/${REF}/stdout' for reading: No such file or directory` },
+    ];
+    for (const tail of tails) {
+      expect(await scripted([finished()], tail).jobs.poll(request)).toEqual({
+        state: 'unreachable',
+        run: {
+          exitCode: null,
+          signal: null,
+          stdout: '',
+          stderr: '',
+          error: 'gate job output could not be read',
+          errorCode: 'spawn-error',
+        },
+      });
     }
   });
 

@@ -3,9 +3,11 @@
  * `statusCheckRollup` the CI state reads (check runs and status contexts), through read-only `gh api`
  * calls, and lists the issues an allowlisted quality check annotated. `quality-only` only when every
  * context is complete, every non-success one is a failed check run whose exact name or app slug is on the
- * quality allowlist, and at least one such check failed. A pending, cancelled, stale, timed-out or
- * unreadable context, a failing status context, a truncated page or a context not on the allowlist reads
- * `unknown` (a complete failed non-allowlisted check run reads `other`), and either parks as before.
+ * quality allowlist, and at least one such check failed. A completed skipped check run is left out of that
+ * decision: it neither blocks the class nor counts as a failure, and it is never a pass. A neutral, pending,
+ * cancelled, stale, timed-out or unreadable context, a failing status context, a truncated page or a context
+ * not on the allowlist reads `unknown` (a complete failed non-allowlisted check run reads `other`), and either
+ * parks as before.
  * Output is bounded, control, bidi and zero-width characters are stripped, nothing is executed, and
  * credentials stay in the host-bound `runGh` delegate.
  */
@@ -86,6 +88,8 @@ interface ContextFact {
   readonly running: boolean;
   readonly passing: boolean;
   readonly failed: boolean;
+  /** A check run that completed as skipped: not a pass and not a failure. */
+  readonly skipped: boolean;
   readonly title: string;
   readonly summary: string;
 }
@@ -127,7 +131,7 @@ function parseStatusContext(raw: Record<string, unknown>): ContextFact | null {
     return null;
   }
   const ok = raw.state === 'SUCCESS';
-  return { kind: 'status', id: null, name: raw.context, appSlug: '', complete: ok, running: RUNNING_STATUS_STATES.has(raw.state), passing: ok, failed: false, title: '', summary: '' };
+  return { kind: 'status', id: null, name: raw.context, appSlug: '', complete: ok, running: RUNNING_STATUS_STATES.has(raw.state), passing: ok, failed: false, skipped: false, title: '', summary: '' };
 }
 
 function parseCheckRun(raw: Record<string, unknown>): ContextFact | null {
@@ -147,6 +151,7 @@ function parseCheckRun(raw: Record<string, unknown>): ContextFact | null {
     running: RUNNING_CHECK_STATUSES.has(raw.status),
     passing: complete && PASSING_CONCLUSIONS.has(conclusion),
     failed: complete && conclusion === 'FAILURE',
+    skipped: complete && conclusion === 'SKIPPED',
     title: cleanText(raw.title, MAX_TEXT_CHARS),
     summary: cleanText(raw.summary, MAX_TEXT_CHARS),
   };
@@ -214,7 +219,8 @@ function issuesOfAnnotations(stdout: string, room: number): readonly CiQualityIs
 }
 
 /**
- * Anything not complete, or not a plain success or failure of a check run, is not provable: `unknown`.
+ * Anything not complete, or not a plain success, failure or skip of a check run, is not provable: `unknown`.
+ * A skipped check run is ignored, so skipped checks alone are still `unknown`.
  * A failing non-quality context is `other`; failing quality checks only, `quality-only`. While checks still run
  * the answer is `pending` when the settled ones alone read `quality-only`, because only then can waiting help.
  */
@@ -226,7 +232,7 @@ function classifyContexts(contexts: readonly ContextFact[], isQuality: (context:
   if (contexts.some((context) => !context.complete)) {
     return 'unknown';
   }
-  const notPassing = contexts.filter((context) => !context.passing);
+  const notPassing = contexts.filter((context) => !context.passing && !context.skipped);
   if (notPassing.length === 0 || notPassing.some((context) => !context.failed)) {
     return 'unknown';
   }
@@ -235,14 +241,14 @@ function classifyContexts(contexts: readonly ContextFact[], isQuality: (context:
 
 /** Bounded issue list for the failing quality runs, falling back to the check's own headline. */
 async function collectQualityIssues(
-  notPassing: readonly ContextFact[],
+  failedRuns: readonly ContextFact[],
   runGh: (args: readonly string[], timeoutMs?: number) => Promise<GhInvocationResult>,
   owner: string,
   repo: string,
   timeoutMs: number,
 ): Promise<readonly CiQualityIssue[]> {
   const issues: CiQualityIssue[] = [];
-  for (const run of notPassing) {
+  for (const run of failedRuns) {
     if (issues.length >= MAX_CI_QUALITY_ISSUES) {
       break;
     }
@@ -291,7 +297,7 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
       if (classification !== 'quality-only') {
         return { headSha, failureClass: classification, issues: [] };
       }
-      const issues = await collectQualityIssues(read.contexts.filter((context) => !context.passing), runGh, owner, repo, timeoutMs);
+      const issues = await collectQualityIssues(read.contexts.filter((context) => context.failed), runGh, owner, repo, timeoutMs);
       return { headSha, failureClass: 'quality-only', issues };
     } catch {
       return unknown;
