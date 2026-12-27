@@ -1132,7 +1132,7 @@ function legacyViolation(raw: unknown): LegacyViolation | null {
   const count = own(raw, "count");
   const latestMtimeIso = own(raw, "latestMtimeIso");
   if (typeof pathClass !== "string" || !LEGACY_ROOT_CLASS_PATTERN.test(pathClass)) return null;
-  if (typeof count !== "number" || !Number.isInteger(count) || count < 1) return null;
+  if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 1) return null;
   if (!isZonedIsoDateTime(latestMtimeIso)) return null;
   return { pathClass, count, latestMtimeIso };
 }

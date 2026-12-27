@@ -2117,6 +2117,7 @@ describe("INV21 writes under a retired root", () => {
       ["a count of zero", withViolations([violation("state-dir", 0)])],
       ["a negative count", withViolations([violation("state-dir", -1)])],
       ["a fractional count", withViolations([violation("state-dir", 1.5)])],
+      ["a count above the safe integer range", withViolations([violation("state-dir", 1e21)])],
       ["a time without a zone", withViolations([violation("state-dir", 1, "2026-12-02T11:00:00")])],
       ["33 violations", withViolations(Array.from({ length: 33 }, (_, i) => violation(`class-${String(i).padStart(2, "0")}`)))],
       ["a polluted probe", JSON.parse('{"armed":false,"reason":"marker-absent","__proto__":{"x":1}}')],
