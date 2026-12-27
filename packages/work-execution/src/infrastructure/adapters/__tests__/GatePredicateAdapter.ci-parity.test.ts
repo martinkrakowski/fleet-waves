@@ -66,6 +66,7 @@ function commandLineOf(argv: readonly string[]): string {
 interface Behaviour {
   readonly delayMs?: number;
   readonly exitCode?: number;
+  readonly stdout?: string;
 }
 
 class RecordingExecutor implements CommandExecutorPort {
@@ -112,7 +113,7 @@ class RecordingExecutor implements CommandExecutorPort {
       return {
         exitCode: behaviour.exitCode ?? 0,
         signal: null,
-        stdout: '',
+        stdout: behaviour.stdout ?? '',
         stderr: '',
       };
     } finally {
@@ -229,6 +230,19 @@ describe('GatePredicateAdapter CI parity (GATE1)', () => {
     expect(buildLine).toBe('yarn build');
     const lintLine = executor.started.find((line) => line.endsWith('yarn lint'));
     expect(lintLine).toBe('yarn lint');
+  });
+
+  it.each([
+    [true, 'apps/cli/tests/e2e/x.test.ts'],
+    [undefined, 'tests/e2e/x.test.ts'],
+  ])('names a failing test:e2e file under apps/cli only for the platform repository (%s)', async (platformRepository, file) => {
+    const executor = new RecordingExecutor({ 'yarn test:e2e': { exitCode: 1, stdout: ' FAIL  tests/e2e/x.test.ts > a\n' } });
+    const results = commandResultsOf(await makeAdapter(executor, 1).evaluateGatePredicates({
+      ...parityRequest(),
+      ...(platformRepository === undefined ? {} : { platformRepository }),
+      spec: { commitRequired: true, diffCheck: true, commands: [{ argv: ['yarn', 'test:e2e'] }] },
+    }));
+    expect(results[0]).toMatchObject({ verdict: 'fail', failingFile: file, failingFiles: [file] });
   });
 
   it('bounds the test:e2e command to what the build left of the 15-minute combined budget', async () => {

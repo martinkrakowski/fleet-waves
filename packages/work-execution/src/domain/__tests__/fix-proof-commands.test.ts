@@ -63,6 +63,13 @@ describe('fixProofCommandsOf', () => {
     ]);
   });
 
+  it('names no end-to-end test of the cli, which would skip itself, and hands the suites over when nothing else is left', () => {
+    const e2e = 'apps/cli/src/__tests__/e2e/a.e2e.test.ts';
+    const own = ['yarn', '--cwd', 'packages/shared', 'test', 'src/a.test.ts'];
+    expect(fixProofCommandsOf(input({ failingFiles: [e2e], changedFiles: ['packages/shared/src/a.test.ts'] })).commands).toEqual([...FAST, own]);
+    expect(fixProofCommandsOf(input({ failingFiles: [e2e] }))).toEqual({ commands: CI_PARITY_GATE_ARGV, suitesLeftToGate: false });
+  });
+
   it('does not name a file twice when a frozen command already runs it, but does in another package', () => {
     const commands = [['yarn', 'workspace', '@fleet/shared', 'test', 'src/a.test.ts'], ['sh', 'tests/x.test.sh']];
     const result = fixProofCommandsOf(input({
