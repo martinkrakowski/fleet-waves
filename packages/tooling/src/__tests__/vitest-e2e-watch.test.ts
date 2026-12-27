@@ -41,11 +41,10 @@ afterEach(async () => {
 
 /** Blocks its worker for good, with one child in the process tree and one that has left it. */
 const blocks = `
-  const { execFileSync, spawn } = await import('node:child_process');
+  const { execFileSync } = await import('node:child_process');
   const { writeFileSync } = await import('node:fs');
-  const left = spawn('sleep', ['7001'], { detached: true, stdio: 'ignore' });
-  left.unref();
-  writeFileSync(${'`${import.meta.dirname}/pids`'}, process.pid + ' ' + left.pid);
+  const left = execFileSync('sh', ['-c', 'sleep 7001 > /dev/null 2>&1 & echo $!'], { encoding: 'utf8' });
+  writeFileSync(${'`${import.meta.dirname}/pids`'}, process.pid + ' ' + left.trim());
   console.log('the last thing it said');
   execFileSync('sleep', ['7002']);
 `;
