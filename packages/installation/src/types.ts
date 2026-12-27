@@ -736,6 +736,11 @@ export interface SeatsPolicy {
    * unless that would leave a role with no seat. Absent or false: conducted runs do not rest seats.
    */
   readonly restRefusedSeats?: boolean;
+  /**
+   * `true`: skip seats recorded as unhealthy when selecting a seat.
+   * Absent or false: unhealthy seats are not skipped by this switch.
+   */
+  readonly skipUnhealthySeatKeys?: boolean;
 }
 
 /** The effective seat policy: every field present (`resolveSeatsPolicy`). */
@@ -744,6 +749,7 @@ export interface ResolvedSeatsPolicy {
   readonly cooldownMinutes: number;
   readonly observationCooldownMinutes: number;
   readonly restRefusedSeats: boolean;
+  readonly skipUnhealthySeatKeys: boolean;
 }
 
 /**
