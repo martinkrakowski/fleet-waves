@@ -104,10 +104,8 @@ describe('readPlainObjectLoose', () => {
     const out = requireSnapshot(readPlainObjectLoose(input));
     expect(Object.getPrototypeOf(out) === null).toBe(true);
     expect(Reflect.ownKeys(out).length).toBe(10_000);
-    for (let index = 0; index < 10_000; index += 1) {
-      const key = 'key' + String(index);
-      expect(Object.hasOwn(out, key)).toBe(true);
-      expect(out[key]).toBe(index);
-    }
+    // One assertion over all keys: one per key costs far more than the copy it checks.
+    const wrong = Object.keys(input).filter((key) => !Object.hasOwn(out, key) || out[key] !== input[key]);
+    expect(wrong).toEqual([]);
   });
 });
