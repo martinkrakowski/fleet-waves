@@ -103,6 +103,24 @@ describe("createEndpointReader", () => {
     expect(requestedInits[0]?.cache).toBe("no-store");
   });
 
+  it("passes redirect error and returns the fixture fallback on redirect", async () => {
+    // A fetch with `redirect: "error"` rejects when the API answers with a
+    // redirect, so the read degrades to the fixture instead of following it.
+    const read = readerWith({
+      fetchImpl: stubFetch(() => Promise.reject(new TypeError("fetch failed"))),
+    });
+
+    const result = await read("/v1/projects", { id: "fixture" });
+
+    expect(requestedInits[0]?.redirect).toBe("error");
+    expect(result).toEqual({
+      source: "fixture-fallback",
+      status: null,
+      data: { id: "fixture" },
+      fallbackReason: "api boundary is unreachable: fetch failed",
+    });
+  });
+
   it.each([
     ["dot-dot", "/v1/attempts/../secret"],
     ["dot", "/v1/attempts/./x"],

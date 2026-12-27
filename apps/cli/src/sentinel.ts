@@ -88,6 +88,8 @@ import {
 import { assessConfigHealth, loadInstallation, resolveConductorPolicy, resolveMergePolicy, resolveSentinelPolicy, resolveTelemetryPolicy, type ConfigHealth, type LoadResult, type PolicySection } from '@fleet/installation';
 
 import { runGhSubprocess } from './composition/subprocess.js';
+import { CliUsageError } from './commands/payload.js';
+import { resolveGateJobsOptions } from './gate-jobs-root.js';
 import { creditTransportFrom } from './credit-proxy.js';
 import { GH_BINARY_CANDIDATES } from './gh-binary.js';
 import { denseList, ownData, readGateRepeatFailures } from './sentinel-gate-failures.js';
@@ -872,6 +874,7 @@ export function composeSentinelRun(
   options: SentinelCliOptions,
 ): (request: RunInvariantChecksRequest) => Promise<RunInvariantChecksResult> {
   const env = options.env ?? process.env;
+  const gateJobs = resolveGateJobsOptions(env);
   const stateDir = options.stateDir;
   const executor = new LocalExecutor();
   const gateHost = envValue(env, 'FLEET_SENTINEL_GATE_HOST');
@@ -1124,6 +1127,7 @@ export function composeSentinelRun(
   const restartWindow = sentinelThresholds(options).driverRestartWindow?.windowMinutes;
   const snapshotPort = new InvariantSnapshotAdapter({
     executor,
+    ...(gateJobs === undefined ? {} : { gateJobs }),
     ...(restartWindow === undefined ? {} : { restartWindowMinutes: restartWindow }),
     ...(gateName === undefined || gateExecutor === undefined ? {} : { hostExecutors: { [gateName]: gateExecutor } }),
     driverUnitName: unit as string,
@@ -1617,7 +1621,11 @@ export async function sentinelCommand(
     const jobItems = withDoctor && result.outcome === 'ok' ? await raiseJobItems(options, result.results, nowIso) : undefined;
     io.stdout(json ? formatJson(result, nowIso, doctor, jobItems) : formatText(result) + doctorText(doctor) + jobItemsText(jobItems));
     return result.exitCode === 0 ? 0 : 1;
-  } catch {
+  } catch (error) {
+    if (error instanceof CliUsageError) {
+      io.stderr(`${error.message}\n`);
+      return 2;
+    }
     io.stderr('sentinel invariants could not complete\n');
     return 1;
   }
