@@ -328,7 +328,7 @@ BG=$!; echo "$BG" >> "$T/pids"
 wait_lane
 cpid=$(head -n1 "$LK")
 kill -TERM "$BG"; wait "$BG" 2>/dev/null; bgrc=$?
-sleep 0.5
+n=0; while kill -0 "$cpid" 2>/dev/null && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
 check 'TERM to the dispatcher exits 143' '[ "$bgrc" = 143 ]'
 check 'TERM to the dispatcher stops its lane' '! kill -0 "$cpid" 2>/dev/null'
 check 'the stopped run is recorded in RUN_DIR/last' 'tail -n1 "$LAST" | grep -q "exit=143"'
@@ -412,7 +412,7 @@ check 'a leading-zero AGY_RUN_ABORT_WAIT (dash octal) is a usage error (2)' '[ "
 rm -f "$T/ign.ready"
 IGNPID=$(sh -c '( trap "" TERM; : > "$1"; exec sleep 60 ) >/dev/null 2>&1 & echo $!' - "$T/ign.ready")
 echo "$IGNPID" >> "$T/pids"
-n=0; while [ ! -f "$T/ign.ready" ] && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+n=0; while [ ! -f "$T/ign.ready" ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
 mk_lock "$IGNPID" 'Thu Jan  1 00:00:00 2026'
 erun AGY_RUN_ABORT_WAIT=1 "$RUNSH" "$SCRIPT" --abort --dir "$WT"
 check 'abort escalates to SIGKILL when a matching process ignores TERM (0)' '[ "$(rc)" = 0 ] && ! kill -0 "$IGNPID" 2>/dev/null && grep -q "did not stop in 1 s; killed" "$T/e" && [ ! -f "$LK" ]'
@@ -446,7 +446,7 @@ echo empty > "$T/ps-mode"
 echo sleep > "$T/fake-mode"
 "$RUNSH" "$SCRIPT" --detach --dir "$WT" --model m > "$T/bg.o" 2> "$T/bg.e" &
 BG=$!; echo "$BG" >> "$T/pids"
-n=0; while [ "$(sed -n 2p "$LK" 2>/dev/null)" != unknown ] && [ "$n" -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+n=0; while [ "$(sed -n 2p "$LK" 2>/dev/null)" != unknown ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
 unkpid=$(head -n 1 "$LK" 2>/dev/null)
 echo "$unkpid" >> "$T/pids"
 rm -f "$T/ps-mode"
@@ -479,8 +479,9 @@ mk_lock "$ABPID" 'Thu Jan  1 00:00:00 2026'
 run --abort --dir "$WT"
 check 'abort stops a matching pid (0)' '[ "$(rc)" = 0 ] && grep -q "the lane in .* stopped" "$T/o"'
 check 'abort issued exactly one rm of the lock, not a redundant second' '[ "$(grep -c -- "$LK" "$T/rm.log")" = 1 ]'
-IGN2PID=$(sh -c '( trap "" TERM; exec sleep 60 ) >/dev/null 2>&1 & echo $!')
+IGN2PID=$(sh -c '( trap "" TERM; : > "$1"; exec sleep 60 ) >/dev/null 2>&1 & echo $!' - "$T/ign2.ready")
 echo "$IGN2PID" >> "$T/pids"
+n=0; while [ ! -f "$T/ign2.ready" ] && [ "$n" -lt 300 ]; do sleep 0.1; n=$((n + 1)); done
 : > "$T/rm.log"
 mk_lock "$IGN2PID" 'Thu Jan  1 00:00:00 2026'
 erun AGY_RUN_ABORT_WAIT=1 "$RUNSH" "$SCRIPT" --abort --dir "$WT"

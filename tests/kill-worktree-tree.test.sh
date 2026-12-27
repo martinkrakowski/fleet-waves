@@ -22,7 +22,7 @@ alive() { kill -0 "$1" 2>/dev/null; }
 # Wait until a pid is gone (reaped), bounded.
 wait_gone() {
   i=0
-  while alive "$1" && [ "$i" -lt 50 ]; do
+  while alive "$1" && [ "$i" -lt 300 ]; do
     sleep 0.1 2>/dev/null || sleep 1
     i=$((i + 1))
   done
@@ -46,10 +46,10 @@ scan_pids() {
     fi
   done
 }
-# Wait until no pid matches the given cmdline any more, bounded to 5 s.
+# Wait until no pid matches the given cmdline any more, bounded to 30 s.
 wait_scan_gone() {
   i=0
-  while [ -n "$(scan_pids "$1")" ] && [ "$i" -lt 50 ]; do
+  while [ -n "$(scan_pids "$1")" ] && [ "$i" -lt 300 ]; do
     sleep 0.1 2>/dev/null || sleep 1
     i=$((i + 1))
   done
@@ -88,13 +88,13 @@ track "$sibling"
 prefix_sibling=$!
 track "$prefix_sibling"
 i=0
-while [ ! -d "/proc/$probe" ] && [ "$i" -lt 50 ]; do
+while [ ! -d "/proc/$probe" ] && [ "$i" -lt 300 ]; do
   sleep 0.1 2>/dev/null || sleep 1
   i=$((i + 1))
 done
 # Both sleeps must exist before the kill run, or the count is not 3.
 i=0
-while { [ -z "$(scan_pids 'sleep 1207')" ] || [ -z "$(scan_pids 'sleep 1208')" ]; } && [ "$i" -lt 50 ]; do
+while { [ -z "$(scan_pids 'sleep 1207')" ] || [ -z "$(scan_pids 'sleep 1208')" ]; } && [ "$i" -lt 300 ]; do
   sleep 0.1 2>/dev/null || sleep 1
   i=$((i + 1))
 done
@@ -120,7 +120,7 @@ wait_gone "$prefix_sibling" || true
 stubborn=$!
 track "$stubborn"
 i=0
-while [ ! -d "/proc/$stubborn" ] && [ "$i" -lt 50 ]; do
+while [ ! -d "/proc/$stubborn" ] && [ "$i" -lt 300 ]; do
   sleep 0.1 2>/dev/null || sleep 1
   i=$((i + 1))
 done
@@ -137,7 +137,7 @@ sym_sleeper=$!
 track "$sym_sleeper"
 ln -s "$T/wt" "$T/wt-link"
 i=0
-while [ ! -d "/proc/$sym_sleeper" ] && [ "$i" -lt 50 ]; do
+while [ ! -d "/proc/$sym_sleeper" ] && [ "$i" -lt 300 ]; do
   sleep 0.1 2>/dev/null || sleep 1
   i=$((i + 1))
 done
@@ -153,7 +153,7 @@ fi
 spaced_sleeper=$!
 track "$spaced_sleeper"
 i=0
-while [ ! -d "/proc/$spaced_sleeper" ] && [ "$i" -lt 50 ]; do
+while [ ! -d "/proc/$spaced_sleeper" ] && [ "$i" -lt 300 ]; do
   sleep 0.1 2>/dev/null || sleep 1
   i=$((i + 1))
 done
@@ -170,7 +170,7 @@ fi
 glob_sleeper=$!
 track "$glob_sleeper"
 i=0
-while [ ! -d "/proc/$glob_sleeper" ] && [ "$i" -lt 50 ]; do
+while [ ! -d "/proc/$glob_sleeper" ] && [ "$i" -lt 300 ]; do
   sleep 0.1 2>/dev/null || sleep 1
   i=$((i + 1))
 done

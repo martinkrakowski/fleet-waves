@@ -12,14 +12,20 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 SCRIPT=${OCM_TEST_SCRIPT:-$here/bin/ocm-run}
 RUNSH=${OCM_TEST_SH:-sh}
 T=$(mktemp -d "${TMPDIR:-/tmp}/ocm-run-test.XXXXXX") || exit 1
-mkdir -p "$T/bin" "$T/sessions" "$T/usage"
+mkdir -p "$T/bin" "$T/sessions" "$T/usage" "$T/tmp" "$T/hooks"
+# Detached logs land in TMPDIR under a session id every run of this file uses: keep them apart.
+TMPDIR=$T/tmp; export TMPDIR
 : > "$T/aborts"; : > "$T/args.log"
 fails=0
 ok() { printf 'ok   %s\n' "$1"; }
 bad() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
+# wait_for <command>: until it succeeds, at most 120 s. Nothing here depends on how fast the host is:
+# a test waits for the state it needs, and the limit only ends a run in which it never comes.
+wait_for() { w=0; until eval "$1"; do [ "$w" -lt 1200 ] || return 1; w=$((w + 1)); sleep 0.1; done; }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 finish() {
   [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null
+  [ -n "${PORTS:-}" ] && kill "$PORTS" 2>/dev/null
   # Only a pid that still belongs to this test run: a recorded pid may have ended and been reused.
   for p in $(cat "$T/pids" "$T/fakepids" 2>/dev/null); do
     kill -0 "$p" 2>/dev/null || continue
@@ -31,20 +37,60 @@ finish() {
 }
 trap finish EXIT
 
-# A free port pair: remote R (nothing listens there) and local R+1 (the fake server).
-R=''
-for try in 1 2 3 4 5 6 7 8; do
-  c=$(( ( $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 20000 ) + 20000 ))
-  nc -z 127.0.0.1 "$c" 2>/dev/null && continue
-  nc -z 127.0.0.1 "$((c + 1))" 2>/dev/null && continue
-  R=$c; break
-done
-[ -n "$R" ] || { echo "no free port pair"; exit 1; }
+# Two free port pairs: remote R (nothing listens there) and local R+1 (the fake server); nothing
+# listens on Q or Q+1 until a test starts a server there. They lie below the range the system takes
+# outgoing ports from: a closed outgoing connection blocks its port for a minute, and a probe that
+# connects does not see that. The helper stays and keeps the ports (Linux: bound, not listening, with
+# SO_REUSEADDR set afterwards, so the servers below can use them and another run cannot pick them).
+cat > "$T/ports.py" <<'PY'
+import os, random, socket, sys, time
+T = sys.argv[1]
+top = 32767
+try: top = min(top, int(open("/proc/sys/net/ipv4/ip_local_port_range").read().split()[0]) - 1)
+except OSError: pass
+low = 20000 if top > 21000 else 10000
+def take(port):
+    s = socket.socket(); s.bind(("127.0.0.1", port)); return s
+kept, found = [], []
+for _ in range(2000):
+    if len(found) == 2: break
+    c = random.randrange(low, top)
+    pair = []
+    try:
+        for port in (c, c + 1): pair.append(take(port))
+    except OSError:
+        for s in pair: s.close()
+        continue
+    kept += pair; found.append(str(c))
+if len(found) < 2: sys.exit("no free port pairs")
+for s in kept:
+    if sys.platform.startswith("linux"): s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    else: s.close()
+open(os.path.join(T, "ports.new"), "w").write(" ".join(found) + "\n")
+os.rename(os.path.join(T, "ports.new"), os.path.join(T, "ports"))
+while os.path.isdir(T): time.sleep(1)
+PY
+python3 "$T/ports.py" "$T" > /dev/null &
+PORTS=$!
+wait_for '[ -s "$T/ports" ] || ! kill -0 "$PORTS" 2>/dev/null'
+[ -s "$T/ports" ] || { echo "no free port pairs"; exit 1; }
+read -r R Q < "$T/ports"
 P=$((R + 1))
 
 cat > "$T/server.py" <<'PY'
-import base64, http.server, json, os, sys, urllib.parse
+import base64, http.server, json, os, sys, time, urllib.parse
 T, port = sys.argv[1], int(sys.argv[2])
+# A session file as (kind, directory); None when it is gone. The fake client writes and removes these
+# files while requests are answered, so a file that is only half written is read again.
+def session(name):
+    while True:
+        try: lines = open(os.path.join(T, "sessions", name)).read().split("\n")
+        except FileNotFoundError: return None
+        if len(lines) > 2: return lines[:2]
+        time.sleep(0.01)
+def sessions():
+    found = ((n, session(n)) for n in sorted(os.listdir(os.path.join(T, "sessions"))))
+    return [(n, s[0], s[1]) for n, s in found if s]
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def send(self, code, body, ctype="application/json"):
@@ -84,7 +130,6 @@ class H(http.server.BaseHTTPRequestHandler):
             # first look. "hide-n": that many reads, after the line, answer an empty list. "broken-after-
             # interrupt": once an interrupt was posted, every read is a 500.
             if os.path.exists(os.path.join(T, "wait-event")):
-                import time
                 for _ in range(40):
                     if os.path.exists(os.path.join(T, "event-written")): break
                     time.sleep(0.05)
@@ -112,8 +157,7 @@ class H(http.server.BaseHTTPRequestHandler):
             if os.path.exists(os.path.join(T, "broken-json")): return self.send(400, '{"error": "bad request"}')
             if os.path.exists(os.path.join(T, "v2-unknown-shape")): return self.send(200, '{"unexpected":123}')
             out = []
-            for n in sorted(os.listdir(os.path.join(T, "sessions"))):
-                kind, where = open(os.path.join(T, "sessions", n)).read().split("\n")[:2]
+            for n, kind, where in sessions():
                 # A created-but-not-yet-started session (POST, kind "created") is not
                 # listed: only a session whose client has started ("busy") counts, and an
                 # idle one never does. This is the readiness gap that proves D5's poll.
@@ -129,18 +173,18 @@ class H(http.server.BaseHTTPRequestHandler):
             # "$T/usage/endless": every cursor answers the first page again.
             pf = os.path.join(T, "usage", u.path.split("/")[-2] + ".paged")
             if os.path.exists(pf):
-                import time
                 q = {k: v[0] for k, v in q.items()}
                 nf = os.path.join(T, "usage", "page-reads")
                 n = (int(open(nf).read()) if os.path.exists(nf) else 0) + 1
                 open(nf, "w").write(str(n))
                 sw = os.path.join(T, "usage", "page-%d" % n)
                 do = open(sw).read().strip() if os.path.exists(sw) else ""
+                rows = json.load(open(pf))
                 if do == "fail": return self.send(500, "boom", "text/plain")
                 if do == "html": return self.send(200, "<html></html>", "text/html")
                 if do == "slow": time.sleep(4)
                 if do == "hold":  # no answer until "$T/usage/page-release" exists
-                    end = time.time() + 5
+                    end = time.time() + 60
                     while time.time() < end and not os.path.exists(os.path.join(T, "usage", "page-release")): time.sleep(0.05)
                 if do in ("chunked", "dropped"):  # no declared length: 200 MB ("chunks-sent" counts the MB taken), or 1 MB and a lost connection
                     self.protocol_version = "HTTP/1.1"; self.close_connection = True
@@ -154,7 +198,6 @@ class H(http.server.BaseHTTPRequestHandler):
                     open(os.path.join(T, "usage", "chunks-sent"), "w").write(str(sent)); return None
                 lim = int(q.get("limit", "50"))
                 if not 1 <= lim <= 200 or ("cursor" in q and "order" in q): return self.send(400, '{"_tag":"InvalidRequestError"}')
-                rows = json.load(open(pf))
                 if q.get("order", "desc") == "desc": rows.reverse()
                 if "cursor" in q and not os.path.exists(os.path.join(T, "usage", "endless")):
                     rows = rows[[m["id"] for m in rows].index(q["cursor"][4:]) + 1:]
@@ -164,7 +207,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 text = json.dumps(body, separators=(",", ":"))
                 if do == "split": text = text.replace(',"cursor":{"previous"', ',\r\n"cursor":{"previous"')
                 try: return self.send(200, text)
-                except BrokenPipeError: return None  # the client stopped at its size bound
+                except OSError: return None  # the client stopped at its size or time bound
             # --usage: "$T/usage/<id>.messages" is the message list; none means 404.
             mf = os.path.join(T, "usage", u.path.split("/")[-2] + ".messages")
             if not os.path.exists(mf): return self.send(404, '{"error":"not found"}')
@@ -175,9 +218,9 @@ class H(http.server.BaseHTTPRequestHandler):
             # --usage: "$T/usage/<id>" is the whole session body when present.
             uf = os.path.join(T, "usage", sid)
             if os.path.exists(uf): return self.send(200, open(uf).read())
-            sf = os.path.join(T, "sessions", sid)
-            if not os.path.exists(sf): return self.send(404, '{"error":"not found"}')
-            kind, where = open(sf).read().split("\n")[:2]
+            known = session(sid)
+            if not known: return self.send(404, '{"error":"not found"}')
+            where = known[1]
             return self.send(200, '{"data":{"id":"%s","location":{"directory":"%s"}}}' % (sid, where))
         if u.path == "/doc": return self.send(200, "{}")
         if u.path == "/session/status":
@@ -194,8 +237,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 if first == "empty": return self.send(200, "{}")
                 if first == "500": return self.send(500, "boom", "text/plain")
             d = q.get("directory", [""])[0]; out = []
-            for n in sorted(os.listdir(os.path.join(T, "sessions"))):
-                kind, where = open(os.path.join(T, "sessions", n)).read().split("\n")[:2]
+            for n, kind, where in sessions():
                 if where != d: continue
                 if kind == "retry": out.append('"%s": {"attempt": 2, "message": "rate limited", "action": {"x": 1}, "next": 5, "type": "retry"}' % n)
                 else: out.append('"%s": {"type": "%s"}' % (n, kind))
@@ -208,9 +250,10 @@ class H(http.server.BaseHTTPRequestHandler):
         if len(parts) == 2 and parts[0] == "api" and parts[1] == "session":
             if os.path.exists(os.path.join(T, "v2-session-fail")):
                 return self.send(500, '{"error":"session create failed"}')
+            # "slow-create": no answer until "$T/create-go" exists.
             if os.path.exists(os.path.join(T, "slow-create")):
-                import time
-                time.sleep(3)
+                end = time.time() + 60
+                while time.time() < end and not os.path.exists(os.path.join(T, "create-go")): time.sleep(0.05)
             length = int(self.headers.get("Content-Length", 0))
             data = self.rfile.read(length).decode()
             try:
@@ -252,7 +295,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
 PY
 python3 "$T/server.py" "$T" "$P" &
 SRV=$!
-i=0; while ! nc -z 127.0.0.1 "$P" 2>/dev/null; do i=$((i + 1)); [ "$i" -gt 50 ] && { echo "fake server did not start"; exit 1; }; sleep 0.1; done
+wait_for 'nc -z 127.0.0.1 "$P" 2>/dev/null' || { echo "fake server did not start"; exit 1; }
 
 # The fake client. Like the real one it only WATCHES: killed, it leaves its session running.
 cat > "$T/bin/opencode" <<'OC'
@@ -271,6 +314,8 @@ if [ -e "$T/locked-hang" ]; then
 fi
 # FAKE_START_TICKS: the client's start-up, during which the server knows no session yet
 i=0; while [ "$i" -lt "${FAKE_START_TICKS:-0}" ]; do sleep 0.1; i=$((i + 1)); done
+# FAKE_START_GATE: the start-up lasts until the test makes "$T/start-gate" (at most 3 minutes)
+i=0; while [ -n "${FAKE_START_GATE:-}" ] && [ -d "$T" ] && [ ! -e "$T/start-gate" ] && [ "$i" -lt 1800 ]; do sleep 0.1; i=$((i + 1)); done
 d=''; sid=''; prev=''
 for a in "$@"; do
   case "$a" in
@@ -308,8 +353,8 @@ if [ -n "${FAKE_ERROR:-}" ] && [ "$FAKE_ERROR" != none ]; then
   else
     printf '{"type":"error","timestamp":1,"sessionID":"%s","error":{"name":"APIError","data":{%s}}}\n' "$esid" "$body"
   fi
-  : > "$T/event-written"
   [ -z "${FAKE_ERROR_BUSY:-}" ] || printf 'busy\n%s\n' "$d" > "$T/sessions/$id"
+  : > "$T/event-written"
   trap 'exit 143' TERM
   while :; do sleep 0.1; done
 fi
@@ -321,6 +366,8 @@ if [ -n "${FAKE_DEAF:-}" ]; then trap '' TERM; else trap 'exit 143' TERM; fi
 printf '{"type":"step_start","sessionID":"%s"}\n\tline with a tab and  two spaces\n' "$id" | tee "$T/expected"
 echo "a line on stderr" >&2
 i=0; while [ "$i" -lt "${FAKE_TICKS:-0}" ]; do sleep 0.1; i=$((i + 1)); done
+# FAKE_END_GATE: the session runs until the test makes "$T/end-gate" or stops the client (at most 3 minutes)
+i=0; while [ -n "${FAKE_END_GATE:-}" ] && [ -d "$T" ] && [ ! -e "$T/end-gate" ] && [ "$i" -lt 1800 ]; do sleep 0.1; i=$((i + 1)); done
 : > "$T/ended-$id"
 rm -f "$T/sessions/$id"
 exit "${FAKE_RC:-0}"
@@ -411,6 +458,26 @@ exit 1
 PS
 chmod +x "$T/bin/ps"
 
+# `date +%s` answers from "$T/clock" when a test wrote one (a line per call, the last line stays), so
+# a limit in seconds is reached when the test says so. Without that file it is the real date.
+cat > "$T/bin/date" <<DATE
+#!/bin/sh
+if [ "\$*" = +%s ] && [ -s "\$T/clock" ]; then
+  sed -n 1p "\$T/clock"
+  if [ "\$(wc -l < "\$T/clock")" -gt 1 ]; then sed 1d "\$T/clock" > "\$T/clock.new"; mv "\$T/clock.new" "\$T/clock"; fi
+  exit 0
+fi
+exec "$(command -v date)" "\$@"
+DATE
+# A test that needs something to happen during one of the launcher's pauses puts "$T/hooks" first on
+# PATH and writes "$T/on-sleep-<seconds>": that pause then runs the file instead of sleeping.
+cat > "$T/hooks/sleep" <<HOOK
+#!/bin/sh
+if [ -e "\$T/on-sleep-\$1" ]; then . "\$T/on-sleep-\$1"; exit 0; fi
+exec "$(command -v sleep)" "\$@"
+HOOK
+chmod +x "$T/bin/date" "$T/hooks/sleep"
+
 # run [VAR=value ...] -- <arguments of ocm-run>: the script under test, in the fake world
 run() (
   OPENCODE_AUTH_FILE="$T/no-auth-file"
@@ -471,11 +538,11 @@ kill_fake_clients() {
   done
   for p in $(cat "$T/fakepids" 2>/dev/null); do
     j=0
-    while [ "$j" -lt 50 ] && fake_alive "$p"; do sleep 0.1; j=$((j + 1)); done
+    while [ "$j" -lt 100 ] && fake_alive "$p"; do sleep 0.1; j=$((j + 1)); done
     fake_alive "$p" && kill -9 "$p" 2>/dev/null
   done
 }
-clear_all() { kill_fake_clients; rm -rf "$T/proc"; rm -f "$T/sessions"/* "$T/usage"/* "$T/usage-broken" "$T/broken" "$T/broken-once" "$T/active-seq" "$T/broken-json" "$T/locked-once" "$T/seq" "$T/html-shell" "$T/v2-bad-info" "$T/v2-unknown-shape" "$T/v2-session-fail" "$T/auth-required" "$T/lsof-pid" "$T/ps-cmd" "$T/ps-cmd"-* "$T/client-dir" "$T/racepid" "$T/slow-create" "$T/locked-hang" "$T/wait-event" "$T/event-written" "$T/hide-n" "$T/interrupt-mode" "$T/broken-after-interrupt" "$T/second-read-busy" "$T/second-read-broken" "$T/post-reads" "$T/forged.log" "$T/tmp"/*; : > "$T/aborts"; : > "$T/interrupts"; : > "$T/args.log"; : > "$T/http.log"; : > "$T/ssh.log"; : > "$T/curl.args.log"; : > "$T/curl.stdin"; }
+clear_all() { kill_fake_clients; rm -rf "$T/proc"; rm -f "$T/sessions"/* "$T/usage"/* "$T/usage-broken" "$T/broken" "$T/broken-once" "$T/active-seq" "$T/broken-json" "$T/locked-once" "$T/seq" "$T/html-shell" "$T/v2-bad-info" "$T/v2-unknown-shape" "$T/v2-session-fail" "$T/auth-required" "$T/lsof-pid" "$T/ps-cmd" "$T/ps-cmd"-* "$T/client-dir" "$T/racepid" "$T/slow-create" "$T/create-go" "$T/start-gate" "$T/end-gate" "$T/clock" "$T/on-sleep"-* "$T/swapped" "$T/locked-hang" "$T/wait-event" "$T/event-written" "$T/hide-n" "$T/interrupt-mode" "$T/broken-after-interrupt" "$T/second-read-busy" "$T/second-read-broken" "$T/post-reads" "$T/forged.log" "$T/tmp"/*; : > "$T/aborts"; : > "$T/interrupts"; : > "$T/args.log"; : > "$T/http.log"; : > "$T/ssh.log"; : > "$T/curl.args.log"; : > "$T/curl.stdin"; }
 
 # --- 0. the guards
 check "guard: the server on the test port is the fake" '[ "$(curl -s -m 3 http://127.0.0.1:$P/__who)" = fake-opencode-server ]'
@@ -496,7 +563,7 @@ check "a run: stdout is passed through byte for byte" '[ -s "$T/out" ] && cmp -s
 check "a run: stderr is replayed" 'grep -q "a line on stderr" "$T/err"'
 out=$(run -- --dir "$D" --attach http://x "p" 2>&1); rc=$?
 check "--attach is refused (2)" '[ "$rc" = 2 ]'
-clear_all; : > "$T/locked-once"
+clear_all; : > "$T/locked-once"; echo 1000 > "$T/clock" # "early": within 10 s of the start
 run -- --dir "$D" "p" > /dev/null 2> "$T/err"; rc=$?
 check "an early 'database is locked' is retried once" '[ "$rc" = 0 ] && [ "$(wc -l < "$T/args.log" | tr -d " ")" = 2 ] && grep -q "retrying once" "$T/err"'
 
@@ -535,15 +602,7 @@ check "OCM_HOST starting with '-' is refused (2), never passed to ssh" '[ "$rc" 
 out=$(run OCM_HOST=-W -- --check 2>&1); rc=$?
 check "OCM_HOST='-' alone is refused too (2)" '[ "$rc" = 2 ]'
 
-# A second free pair: nothing listens on Q or Q + 1.
-Q=''
-for try in 1 2 3 4 5 6 7 8; do
-  c=$(( ( $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 20000 ) + 41000 ))
-  nc -z 127.0.0.1 "$c" 2>/dev/null && continue
-  nc -z 127.0.0.1 "$((c + 1))" 2>/dev/null && continue
-  Q=$c; break
-done
-[ -n "$Q" ] || { echo "no second free port pair"; exit 1; }
+# Nothing listens on Q or Q + 1.
 clear_all
 out=$(run OCM_REMOTE_PORT=$Q -- --check 2>&1); rc=$?
 check "--check with nothing on the dial port is exit 1, never a forward" '[ "$rc" = 1 ] && echo "$out" | grep -q "nothing is listening on the dial port" && [ ! -s "$T/ssh.log" ]'
@@ -554,76 +613,62 @@ check "the forward rule is unchanged: local Q + 1 forwards to the remote Q" 'gre
 # Tunnel race (minor 13): a failed ssh -L whose forward landed anyway (a simultaneous
 # dispatch won) must not fail the dispatch: the script re-checks nc -z once.
 clear_all
+# The fake ssh fails only once the other forward is really listening: the script's one nc -z re-check
+# must see it, however slowly python3 starts. "$T/lsof-pid.static", when present, is who holds the port.
 cat > "$T/bin/ssh" <<SSH
 #!/bin/sh
 echo "\$*" >> "\$T/ssh.log"
 python3 "\$T/server.py" "\$T" "$((Q + 1))" > /dev/null 2>&1 &
 echo \$! > "\$T/racepid"
-echo \$! > "\$T/lsof-pid"
-# Fail only once the forward is really listening (readiness, not a fixed sleep): the script's
-# one nc -z re-check must see it, however slowly python3 starts on a loaded host.
+echo \$! >> "\$T/pids"
+if [ -e "\$T/lsof-pid.static" ]; then cp "\$T/lsof-pid.static" "\$T/lsof-pid"; else echo \$! > "\$T/lsof-pid"; fi
 i=0
-while [ "\$i" -lt 100 ] && ! nc -z 127.0.0.1 "$((Q + 1))" 2>/dev/null; do sleep 0.1; i=\$((i + 1)); done
+while [ "\$i" -lt 600 ] && ! nc -z 127.0.0.1 "$((Q + 1))" 2>/dev/null; do sleep 0.1; i=\$((i + 1)); done
 exit 255
 SSH
 chmod +x "$T/bin/ssh"
+# The next case starts with the port free again, or it would never reach the fake ssh.
+race_over() {
+  [ -s "$T/racepid" ] && kill "$(cat "$T/racepid")" 2>/dev/null
+  wait_for '! nc -z 127.0.0.1 "$((Q + 1))" 2>/dev/null' || bad "tunnel race: the port is still held after a case"
+}
 # The port's holder must be an ssh forward of this port to OCM_HOST (Grok review of L3).
 printf 'ssh -f -N -o ExitOnForwardFailure=yes -o BatchMode=yes -L 127.0.0.1:%s:127.0.0.1:%s ocm-test-host-that-does-not-exist\n' "$((Q + 1))" "$Q" > "$T/ps-cmd"
 out=$(run OCM_REMOTE_PORT=$Q -- --dir "$D" "p" 2>&1); rc=$?
 check "tunnel race: after a failed ssh -L, a port held by our ssh forward still dispatches (0)" '[ "$rc" = 0 ] && grep -qF "run --attach http://127.0.0.1:$((Q + 1))" "$T/args.log" && ! echo "$out" | grep -q "could not open the tunnel"'
-[ -s "$T/racepid" ] && kill "$(cat "$T/racepid")" 2>/dev/null
+race_over
 # Any other holder is refused: the session POST and the credentials must not go to it.
 clear_all
 printf 'python3 server.py\n' > "$T/ps-cmd"
 out=$(run OCM_REMOTE_PORT=$Q -- --dir "$D" "p" 2>&1); rc=$?
 check "tunnel race: a port held by another process is refused (1), nothing dispatched" '[ "$rc" = 1 ] && echo "$out" | grep -q "could not open the tunnel" && ! grep -qF "run --attach" "$T/args.log" 2>/dev/null'
-[ -s "$T/racepid" ] && kill "$(cat "$T/racepid")" 2>/dev/null
+race_over
 clear_all
 printf 'ssh -f -N -L 127.0.0.1:%s:127.0.0.1:%s some-other-host\n' "$((Q + 1))" "$Q" > "$T/ps-cmd"
 out=$(run OCM_REMOTE_PORT=$Q -- --dir "$D" "p" 2>&1); rc=$?
 check "tunnel race: an ssh forward to a different host is refused (1)" '[ "$rc" = 1 ] && echo "$out" | grep -q "could not open the tunnel"'
-[ -s "$T/racepid" ] && kill "$(cat "$T/racepid")" 2>/dev/null
+race_over
 rm -f "$T/ps-cmd" "$T/lsof-pid"
 rm -f "$T/ps-comm"
 # Grok re-review of L3: the holder must be an ssh executable listening on exactly 127.0.0.1:<port>,
 # forwarding to 127.0.0.1:<remote>.
 clear_all
 printf 'p4242\nn[::1]:%s\n' "$((Q + 1))" > "$T/lsof-pid.static"
-cat > "$T/bin/ssh" <<SSH
-#!/bin/sh
-echo "\$*" >> "\$T/ssh.log"
-python3 "\$T/server.py" "\$T" "$((Q + 1))" > /dev/null 2>&1 &
-echo \$! > "\$T/racepid"
-cp "\$T/lsof-pid.static" "\$T/lsof-pid"
-sleep 0.3
-exit 255
-SSH
-chmod +x "$T/bin/ssh"
 printf 'ssh -f -N -L 127.0.0.1:%s:127.0.0.1:%s ocm-test-host-that-does-not-exist\n' "$((Q + 1))" "$Q" > "$T/ps-cmd-4242"
 out=$(run OCM_REMOTE_PORT=$Q -- --dir "$D" "p" 2>&1); rc=$?
 check "tunnel race: an ssh forward listening on [::1], not 127.0.0.1, does not vouch (1)" '[ "$rc" = 1 ] && echo "$out" | grep -q "could not open the tunnel"'
-[ -s "$T/racepid" ] && kill "$(cat "$T/racepid")" 2>/dev/null
+race_over
 clear_all; rm -f "$T/ps-cmd-4242" "$T/lsof-pid.static"
-cat > "$T/bin/ssh" <<SSH
-#!/bin/sh
-echo "\$*" >> "\$T/ssh.log"
-python3 "\$T/server.py" "\$T" "$((Q + 1))" > /dev/null 2>&1 &
-echo \$! > "\$T/racepid"
-echo \$! > "\$T/lsof-pid"
-sleep 0.3
-exit 255
-SSH
-chmod +x "$T/bin/ssh"
 printf 'ssh -f -N -L 127.0.0.1:%s:127.0.0.1:%s ocm-test-host-that-does-not-exist\n' "$((Q + 1))" "$Q" > "$T/ps-cmd"
 echo python3 > "$T/ps-comm"
 out=$(run OCM_REMOTE_PORT=$Q -- --dir "$D" "p" 2>&1); rc=$?
 check "tunnel race: a non-ssh executable whose argv claims ssh is refused (1)" '[ "$rc" = 1 ] && echo "$out" | grep -q "could not open the tunnel"'
-[ -s "$T/racepid" ] && kill "$(cat "$T/racepid")" 2>/dev/null
+race_over
 clear_all; rm -f "$T/ps-comm"
 printf 'ssh -f -N -L 127.0.0.1:%s:10.0.0.9:22 ocm-test-host-that-does-not-exist\n' "$((Q + 1))" > "$T/ps-cmd"
 out=$(run OCM_REMOTE_PORT=$Q -- --dir "$D" "p" 2>&1); rc=$?
 check "tunnel race: an ssh forward to a different target is refused (1)" '[ "$rc" = 1 ] && echo "$out" | grep -q "could not open the tunnel"'
-[ -s "$T/racepid" ] && kill "$(cat "$T/racepid")" 2>/dev/null
+race_over
 rm -f "$T/ps-cmd" "$T/lsof-pid"
 cat > "$T/bin/ssh" <<'SSH'
 #!/bin/sh
@@ -638,7 +683,7 @@ clear_all
 python3 "$T/server.py" "$T" "$R" &
 SRV2=$!
 echo "$SRV2" >> "$T/pids"
-i=0; while ! nc -z 127.0.0.1 "$R" 2>/dev/null; do i=$((i + 1)); [ "$i" -gt 50 ] && { echo "the second fake server did not start"; exit 1; }; sleep 0.1; done
+wait_for 'nc -z 127.0.0.1 "$R" 2>/dev/null' || { echo "the second fake server did not start"; exit 1; }
 out=$(run OCM_HOST= -- --check 2>&1); rc=$?
 check "OCM_HOST empty: --check dials the remote port directly (ok, no via, no ssh)" '[ "$rc" = 0 ] && echo "$out" | grep -q "http://127.0.0.1:$R," && ! echo "$out" | grep -q " via " && [ ! -s "$T/ssh.log" ]'
 run OCM_HOST= -- --dir "$D" --agent lane "hello local" > /dev/null 2>&1; rc=$?
@@ -646,7 +691,7 @@ check "OCM_HOST empty: a run dispatches to 127.0.0.1:<remote> directly" '[ "$rc"
 check "OCM_HOST empty: a run never touches ssh" '[ ! -s "$T/ssh.log" ]'
 out=$(run OCM_HOST= OCM_REMOTE_PORT=65535 -- --check 2>&1); rc=$?
 check "65535 with OCM_HOST empty is a legal dial port (exit 1 only because nothing listens there)" '[ "$rc" = 1 ] && echo "$out" | grep -q "127.0.0.1:65535" && [ ! -s "$T/ssh.log" ]'
-kill "$SRV2" 2>/dev/null
+kill "$SRV2" 2>/dev/null; wait "$SRV2" 2>/dev/null
 
 # --- 1c. --check names who holds the dial port; a forward to another host fails
 clear_all
@@ -697,18 +742,18 @@ clear_all
 python3 "$T/server.py" "$T" "$R" &
 SRV3=$!
 echo "$SRV3" >> "$T/pids"
-i=0; while ! nc -z 127.0.0.1 "$R" 2>/dev/null; do i=$((i + 1)); [ "$i" -gt 50 ] && { echo "the local server did not start"; exit 1; }; sleep 0.1; done
+wait_for 'nc -z 127.0.0.1 "$R" 2>/dev/null' || { echo "the local server did not start"; exit 1; }
 echo 4242 > "$T/lsof-pid"
 echo "ssh -f -N -L 127.0.0.1:$R:127.0.0.1:$R m" > "$T/ps-cmd"
 out=$(run OCM_HOST= -- --check 2>&1); rc=$?
 check "holder (j): local mode (OCM_HOST unset) skips the host comparison: exit 0" '[ "$rc" = 0 ] && echo "$out" | grep -q "held by pid 4242" && ! echo "$out" | grep -q "goes to"'
-kill "$SRV3" 2>/dev/null
+kill "$SRV3" 2>/dev/null; wait "$SRV3" 2>/dev/null
 clear_all
 printf 'p4241\nn10.0.0.5:%s\np4242\nn127.0.0.1:%s\n' "$P" "$P" > "$T/lsof-pid"
 echo "ssh -f -N -L 10.0.0.5:$P:127.0.0.1:$R m" > "$T/ps-cmd-4241"
 echo "ssh -f -N -L 127.0.0.1:$P:127.0.0.1:$R ocm-test-host-that-does-not-exist" > "$T/ps-cmd-4242"
 out=$(run -- --check 2>&1); rc=$?
-check "holder (k): listener on 10.0.0.5:$P to 'm' is ignored while 127.0.0.1:$P to OCM_HOST passes: exit 0" '[ "$rc" = 0 ] && echo "$out" | grep -q "held by pid 4242" && ! echo "$out" | grep -q "4241"'
+check "holder (k): listener on 10.0.0.5:$P to 'm' is ignored while 127.0.0.1:$P to OCM_HOST passes: exit 0" '[ "$rc" = 0 ] && echo "$out" | grep -q "held by pid 4242" && ! echo "$out" | grep -q "pid 4241"'
 clear_all
 echo 4242 > "$T/lsof-pid"
 mkdir -p "$T/proc/4242"
@@ -789,15 +834,15 @@ out=$(run -- --dir= --agent lane "p" 2>&1); rc=$?
 check "an empty --dir= is refused too" '[ "$rc" = 2 ] && [ ! -s "$T/args.log" ]'
 
 # --- 5. told to stop
-started() { j=0; while [ ! -e "$T/sessions/ses_fake$(cat "$T/count")" ] || [ "$(cat "$T/count")" = "$1" ]; do j=$((j + 1)); [ "$j" -gt 60 ] && return 1; sleep 0.1; done; }
+started() { c1=$1; wait_for '[ "$(cat "$T/count")" != "$c1" ] && [ -e "$T/sessions/ses_fake$(cat "$T/count")" ]'; }
 clear_all; c0=$(cat "$T/count")
-runbg FAKE_TICKS=300 -- --dir "$D" "p" > /dev/null 2> "$T/err"; bg=$!
+runbg FAKE_END_GATE=1 -- --dir "$D" "p" > /dev/null 2> "$T/err"; bg=$!
 started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"
 kill -TERM "$pid"; wait "$bg"; rc=$?
 check "TERM: exit 143 and the session it started is aborted on the server" '[ "$rc" = 143 ] && grep -q "^$id $D$" "$T/aborts" && [ ! -e "$T/sessions/$id" ]'
 check "TERM: it says what it aborted" 'grep -q "asked the server to abort $id" "$T/err"'
 clear_all; c0=$(cat "$T/count")
-runbg FAKE_TICKS=300 -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
+runbg FAKE_END_GATE=1 -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
 started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"
 kill -HUP "$pid"; wait "$bg"; rc=$?
 check "HUP (a closed terminal or ssh): exit 129 and the session is aborted" '[ "$rc" = 129 ] && grep -q "^$id " "$T/aborts"'
@@ -813,21 +858,21 @@ os.execvp(os.environ["INT_SH"], [os.environ["INT_SH"]] + sys.argv[1:])
 PY
 chmod +x "$T/bin/int-sh"
 clear_all; c0=$(cat "$T/count")
-runbg FAKE_TICKS=300 INT_SH="$RUNSH" RUNSH="$T/bin/int-sh" -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
+runbg FAKE_END_GATE=1 INT_SH="$RUNSH" RUNSH="$T/bin/int-sh" -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
 started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"
 kill -INT "$pid"; wait "$bg"; rc=$?
 check "INT (Ctrl-C): exit 130 and the session is aborted" '[ "$rc" = 130 ] && grep -q "^$id " "$T/aborts" && [ ! -e "$T/sessions/$id" ]'
 clear_all; busy ses_OLD "$D"; c0=$(cat "$T/count")
-runbg FAKE_TICKS=300 OCM_ALLOW_BUSY=1 -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
+runbg FAKE_END_GATE=1 OCM_ALLOW_BUSY=1 -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
 started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"
 kill -TERM "$pid"; wait "$bg"
 check "a session that ran before this dispatch is not aborted with it" 'grep -q "^$id " "$T/aborts" && ! grep -q "ses_OLD" "$T/aborts" && [ -e "$T/sessions/ses_OLD" ]'
 
 clear_all; c0=$(cat "$T/count")
-runbg FAKE_TICKS=300 FAKE_DEAF=1 -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
-started "$c0"; pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"; t0=$(date +%s)
+runbg FAKE_END_GATE=1 FAKE_DEAF=1 -- --dir "$D" "p" > /dev/null 2>&1; bg=$!
+started "$c0"; id="ses_fake$(cat "$T/count")"; pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"; t0=$(date +%s)
 kill -TERM "$pid"; wait "$bg"; rc=$?; took=$(( $(date +%s) - t0 ))
-check "a client that ignores TERM does not hang the stop: killed after 10 s, exit 143" '[ "$rc" = 143 ] && [ "$took" -ge 8 ] && [ "$took" -le 20 ]'
+check "a client that ignores TERM does not hang the stop: killed after 10 s, exit 143" '[ "$rc" = 143 ] && [ "$took" -ge 8 ] && [ ! -e "$T/ended-$id" ]'
 
 # --- 6. --wait and --abort
 clear_all; busy ses_A "$D"
@@ -859,16 +904,18 @@ clear_all; busy ses_A "$D"; printf 'true\n500\n' > "$T/seq"
 out=$(run OCM_WAIT_INTERVAL=1 OCM_WAIT_CONFIRM=1 -- --wait --dir "$D" 2>&1); rc=$?
 check "--wait: a status that becomes unreadable during the wait is exit 1" '[ "$rc" = 1 ] && ! echo "$out" | grep -q "nothing is running"'
 # A wait that keeps reading {} and busy in turn still ends at OCM_WAIT_MAX.
-clear_all; busy ses_A "$D"; printf 'empty\ntrue\nempty\ntrue\nempty\ntrue\nempty\ntrue\n' > "$T/seq"; t0=$(date +%s)
-out=$(run OCM_WAIT_INTERVAL=1 OCM_WAIT_CONFIRM=1 OCM_WAIT_MAX=3 -- --wait --dir "$D" 2>&1); rc=$?; took=$(( $(date +%s) - t0 ))
-check "--wait: answers that flap between idle and running end at OCM_WAIT_MAX with 75" '[ "$rc" = 75 ] && [ "$took" -le 12 ]'
+clear_all; busy ses_A "$D"; printf 'empty\ntrue\nempty\ntrue\nempty\ntrue\nempty\ntrue\n' > "$T/seq"
+out=$(run OCM_WAIT_INTERVAL=1 OCM_WAIT_CONFIRM=1 OCM_WAIT_MAX=3 -- --wait --dir "$D" 2>&1); rc=$?
+check "--wait: answers that flap between idle and running end at OCM_WAIT_MAX with 75" '[ "$rc" = 75 ] && echo "$out" | grep -q "after 3 s"'
 # The gap that does exist: a dispatch has been started and its client has not yet made its session.
 clear_all; c0=$(cat "$T/count")
-runbg FAKE_START_TICKS=30 FAKE_TICKS=80 -- --detach --dir "$D" "p" > /dev/null 2>&1; bg=$!
-# Wide margins, for a loaded machine: the client has started (its count moved) and makes its session
-# 3 s later; the wait's first read falls inside those 3 s, its second 8 s on, in the session's 8 s of life.
-j=0; while [ "$(cat "$T/count")" = "$c0" ]; do j=$((j + 1)); [ "$j" -gt 100 ] && break; sleep 0.1; done
-out=$(run OCM_WAIT_INTERVAL=1 OCM_WAIT_CONFIRM=8 -- --wait --dir "$D" 2>&1); rc=$?
+runbg FAKE_START_GATE=1 FAKE_END_GATE=1 -- --detach --dir "$D" "p" > /dev/null 2>&1; bg=$!
+# The client has started (its count moved) and makes no session before the wait's first pause, which
+# comes after a first read that saw nothing. The second pause, after a read that saw the session, ends it.
+wait_for '[ "$(cat "$T/count")" != "$c0" ]'
+printf '%s\n' ': > "$T/start-gate"' 'until [ -e "$T/end-gate" ] || [ -n "$(ls "$T/sessions")" ]; do sleep 0.1; done' > "$T/on-sleep-8"
+printf '%s\n' ': > "$T/end-gate"' 'while [ -n "$(ls "$T/sessions")" ]; do sleep 0.1; done' > "$T/on-sleep-1"
+out=$(run PATH="$T/hooks:$T/bin:$PATH" OCM_WAIT_INTERVAL=1 OCM_WAIT_CONFIRM=8 -- --wait --dir "$D" 2>&1); rc=$?
 check "--wait started just after a dispatch, before its session exists, waits for that session to end" '[ "$rc" = 0 ] && [ "$(cat "$T/count")" != "$c0" ] && [ -e "$T/ended-ses_fake$(cat "$T/count")" ]'
 # waited >= 9 only when the first read saw nothing (8 s confirm pause) and a later one saw the session
 w=$(echo "$out" | sed -n 's/.*waited \([0-9]*\) s.*/\1/p')
@@ -984,25 +1031,17 @@ clear_all
 # started (POST creates a "created" session; the client flips it to "busy"), so these
 # tests prove the readiness poll.
 
-# (b): with a start delay, --detach does not print before the id is listed. The run is
-# bounded by a watchdog: still running after 20 s, it is killed and the checks fail.
-clear_all; rm -f "$T/watchdog"
-runbg FAKE_START_TICKS=25 FAKE_TICKS=100 -- --detach --dir "$D" "p" > "$T/out" 2>&1; bg=$!
-# Watchdog: fires only if the run is still alive after 20 s, then kills it.
-( sleep 20; rp=$(cat "$T/runpid" 2>/dev/null); if kill -0 "$rp" 2>/dev/null; then touch "$T/watchdog"; kill "$rp" 2>/dev/null; fi ) &
-wd=$!
-sleep 1
+# (b): with a client that is still starting, --detach does not print before the id is listed.
+clear_all
+runbg FAKE_START_GATE=1 FAKE_END_GATE=1 -- --detach --dir "$D" "p" > "$T/out" 2>&1; bg=$!
+# One status read comes before the dispatch; once a third has begun, the poll has used an answer.
+polled() { wait_for '[ "$(grep -c "^GET /api/session/active$" "$T/http.log")" -ge 3 ]'; }
+polled
 check "D5(b): the id exists on the server but is not yet listed (still 'created')" '[ "$(head -n 1 "$T/sessions/ses_http1" 2>/dev/null)" = created ]'
 check "D5(b): no 'session started' before the id is listed" '! grep -q "session started" "$T/out"'
-j=0
-while ! grep -q "session started" "$T/out" 2>/dev/null; do
-  sleep 0.1; j=$((j + 1))
-  if [ "$j" -gt 200 ]; then touch "$T/watchdog"; break; fi
-done
-kill "$wd" 2>/dev/null; wait "$wd" 2>/dev/null
-[ -e "$T/watchdog" ] && kill "$(cat "$T/runpid" 2>/dev/null)" 2>/dev/null
+: > "$T/start-gate"
+wait_for 'grep -q "session started" "$T/out"' || kill "$(cat "$T/runpid")" 2>/dev/null
 wait "$bg"; rc=$?
-[ -e "$T/watchdog" ] && rc=1
 check "D5(b): once the id is listed it prints the line and exits 0" '[ "$rc" = 0 ] && grep -q "^session started: ses_http1 (detached)$" "$T/out"'
 
 # (a)+(g): --detach returns within the start budget, prints "session started: ses_…
@@ -1010,7 +1049,7 @@ check "D5(b): once the id is listed it prints the line and exits 0" '[ "$rc" = 0
 # it, --wait returns 0 after. (g) — "--detach: stopped, it aborts nothing and the
 # session runs on" — now sits beside the two TERM trap checks that follow.
 clear_all
-run FAKE_TICKS=600 -- --detach --dir "$D" --agent lane "p" > "$T/out" 2> "$T/err"; rc=$?
+run FAKE_END_GATE=1 -- --detach --dir "$D" --agent lane "p" > "$T/out" 2> "$T/err"; rc=$?
 check "D5(a/g): --detach returns by itself (exit 0) and prints the session line" '[ "$rc" = 0 ] && grep -q "^session started: ses_http1 (detached)$" "$T/out"'
 check "D5(g): the session is still running after it returned" '[ -e "$T/sessions/ses_http1" ]'
 out=$(run -- --status --dir "$D" 2>&1); rc=$?
@@ -1025,11 +1064,8 @@ check "D5(a): --wait returns 0 after the abort" '[ "$rc" = 0 ]'
 # lands; ocm_stop takes the id from the create answer (ocm_sresp) and aborts it.
 clear_all; : > "$T/slow-create"
 runbg -- --detach --dir "$D" "p" > /dev/null 2> "$T/err"; bg=$!
-j=0
-while ! grep -q "^POST /api/session$" "$T/http.log" 2>/dev/null; do
-  sleep 0.05; j=$((j + 1)); [ "$j" -ge 20 ] && break
-done
-kill -TERM "$(cat "$T/runpid")"
+wait_for 'grep -q "^POST /api/session$" "$T/http.log"'
+kill -TERM "$(cat "$T/runpid")"; : > "$T/create-go"
 wait "$bg"; rc=$?
 check "D5: a TERM between create and launch exits 143" '[ "$rc" = 143 ]'
 check "D5: a TERM between create and launch aborts the created id" 'grep -q "^ses_http1$" "$T/interrupts"'
@@ -1039,11 +1075,8 @@ rm -f "$T/slow-create"
 
 # A TERM after the launch leaves the session running: the handoff already happened.
 clear_all
-runbg FAKE_START_TICKS=100 FAKE_TICKS=300 -- --detach --dir "$D" "p" > /dev/null 2> "$T/err"; bg=$!
-j=0
-while [ ! -s "$T/args.log" ]; do
-  sleep 0.1; j=$((j + 1)); [ "$j" -ge 50 ] && break
-done
+runbg FAKE_START_GATE=1 -- --detach --dir "$D" "p" > /dev/null 2> "$T/err"; bg=$!
+wait_for '[ -s "$T/args.log" ]' && polled
 kill -TERM "$(cat "$T/runpid")"
 wait "$bg"; rc=$?
 check "D5: a TERM after the launch exits 143" '[ "$rc" = 143 ]'
@@ -1055,8 +1088,7 @@ run -- --abort --dir "$D" > /dev/null 2>&1
 # The abort removes the session but does not stop the detached client (it is still in its
 # start-up); stop it too so its later flip and exit cannot leak into the following tests.
 kill "$cpid" 2>/dev/null
-j=0
-while kill -0 "$cpid" 2>/dev/null && [ "$j" -lt 50 ]; do sleep 0.1; j=$((j + 1)); done
+wait_for '! kill -0 "$cpid" 2>/dev/null'
 
 # (c): a failed create exits 1 and starts nothing; a budget overrun exits 1 and aborts
 # the created id, leaving no session behind.
@@ -1065,7 +1097,12 @@ out=$(run -- --detach --dir "$D" --agent lane "p" 2>&1); rc=$?
 check "D5(c): a failed session create exits 1 and starts nothing" '[ "$rc" = 1 ] && echo "$out" | grep -q "could not create a session" && [ ! -s "$T/args.log" ]'
 clear_all
 p0=$(wc -l < "$T/fakepids")
-out=$(run FAKE_START_TICKS=10000 OCM_START_MAX=2 -- --detach --dir "$D" "p" 2>&1); rc=$?
+# The clock stands still until the client has started; then the 2 s are over.
+echo 1000 > "$T/clock"
+runbg FAKE_START_GATE=1 OCM_START_MAX=2 -- --detach --dir "$D" "p" > "$T/out" 2>&1; bg=$!
+wait_for '[ -s "$T/args.log" ]'
+echo 1002 > "$T/clock.next"; mv "$T/clock.next" "$T/clock"
+wait "$bg"; rc=$?; out=$(cat "$T/out")
 check "D5(c): a budget overrun exits 1" '[ "$rc" = 1 ] && echo "$out" | grep -q "did not appear within 2 s"'
 check "D5(c): the created id was aborted" 'grep -q "^ses_http1$" "$T/interrupts"'
 check "D5(c): no session is left behind" '[ ! -e "$T/sessions/ses_http1" ]'
@@ -1078,7 +1115,7 @@ check "D5(c): the detached client was killed on the overrun" '[ -z "$left" ]'
 # active-seq=1: the pre-dispatch busy read passes, the first poll read fails, the next ones
 # answer (the client flips its session to busy 0.3 s in, the poll sleeps 1 s between looks).
 clear_all; printf '1\n' > "$T/active-seq"
-out=$(run FAKE_START_TICKS=3 FAKE_TICKS=50 -- --detach --dir "$D" "p" > "$T/out" 2>&1); rc=$?
+out=$(run FAKE_START_TICKS=3 FAKE_END_GATE=1 -- --detach --dir "$D" "p" > "$T/out" 2>&1); rc=$?
 check "D5: one unreadable status read during the poll is 'not yet'; the poll goes on" '[ "$rc" = 0 ] && grep -q "^session started: ses_http1 (detached)$" "$T/out"'
 
 # -c/--continue is not a session id: --detach refuses it before anything is created.
@@ -1097,6 +1134,8 @@ clear_all
 out=$(run OCM_RETRY_SLEEP=x -- --detach --dir "$D" "p" 2>&1); rc=$?
 check "D5: OCM_RETRY_SLEEP that is not a whole number is a usage error (2)" '[ "$rc" = 2 ] && ! grep -q "^POST /api/session$" "$T/http.log"'
 clear_all; : > "$T/locked-once"
+# The clock stands still for 60 looks, far more than the client needs to report the lock.
+i=0; while [ "$i" -lt 60 ]; do echo 1000; i=$((i + 1)); done > "$T/clock"; echo 9000 >> "$T/clock"
 out=$(run OCM_RETRY_SLEEP=5 OCM_START_MAX=3 -- --detach --dir "$D" "p" 2>&1); rc=$?
 check "D5: a retry that would not fit in the budget is skipped (no relaunch); the id is aborted" '[ "$rc" = 1 ] && echo "$out" | grep -q "did not appear within 3 s" && [ "$(wc -l < "$T/args.log" | tr -d " ")" = 1 ] && grep -q "^ses_http1$" "$T/interrupts"'
 
@@ -1104,18 +1143,20 @@ check "D5: a retry that would not fit in the budget is skipped (no relaunch); th
 # TMPDIR in an unpredictable mktemp name; the local-directory branch logs in <dir>/.lane,
 # checked with D5(f)).
 clear_all; rm -f "${TMPDIR:-/tmp}"/ocm-run.ses_http1.*
-run FAKE_TICKS=50 -- --detach --dir "$D" "p" > /dev/null 2>&1; rc=$?
+run FAKE_END_GATE=1 -- --detach --dir "$D" "p" > /dev/null 2>&1; rc=$?
 tmplog=$(LC_ALL=C ls "${TMPDIR:-/tmp}"/ocm-run.ses_http1.* 2>/dev/null | head -n 1)
+# The fake client lists the session just before it writes the line: wait for the line.
+[ -z "$tmplog" ] || wait_for 'grep -q "a line on stderr" "$tmplog"'
 check "D5(d): the detached stderr lands in the tmp log" '[ "$rc" = 0 ] && [ -n "$tmplog" ] && grep -q "a line on stderr" "$tmplog"'
 rm -f "${TMPDIR:-/tmp}"/ocm-run.ses_http1.*
 
 # (e): "database is locked" on the first launch relaunches once, then succeeds. The first
 # client hangs (locked-hang), so only ocm_detach_kill_client can stop it. The retry reuses
 # the SAME session id: one session created, the first id printed, nothing aborted. The
-# second client lives (FAKE_TICKS) so the poll sees its session before it ends.
+# second client lives (FAKE_END_GATE) so the poll sees its session before it ends.
 clear_all; : > "$T/locked-hang"
 p1=$(wc -l < "$T/fakepids" 2>/dev/null || echo 0)
-out=$(run FAKE_TICKS=50 -- --detach --dir "$D" --agent lane "p" > "$T/out" 2> "$T/err"); rc=$?
+out=$(run FAKE_END_GATE=1 -- --detach --dir "$D" --agent lane "p" > "$T/out" 2> "$T/err"); rc=$?
 check "D5(e): database locked relaunches once, then success" '[ "$rc" = 0 ] && [ "$(wc -l < "$T/args.log" | tr -d " ")" = 2 ] && grep -q "retrying once" "$T/err" && grep -q "^session started: ses_http1 (detached)$" "$T/out"'
 check "D5(e): the retry reused the first id: only one session was created" '[ "$(grep -c "^POST /api/session$" "$T/http.log")" = 1 ]'
 check "D5(e): the first id was not aborted by the retry" '[ ! -s "$T/interrupts" ]'
@@ -1134,16 +1175,17 @@ check "D5: no session is left behind after the .lane failure" '[ ! -e "$T/sessio
 # (POST), passes -s, prints an id too, and logs the detached client's stderr in
 # <dir>/.lane/ocm-run.<id>.log.
 clear_all; L="$T/localwt"; mkdir -p "$L"
-run FAKE_TICKS=50 -- --detach --dir "$L" "p" > "$T/out" 2>&1; rc=$?
+run FAKE_END_GATE=1 -- --detach --dir "$L" "p" > "$T/out" 2>&1; rc=$?
 check "D5(f): the local-directory branch prints an id too" '[ "$rc" = 0 ] && grep -q "^session started: ses_http1 (detached)$" "$T/out"'
 check "D5(f): the client takes the local directory from the session" '[ "$(cat "$T/client-dir")" = "$L" ]'
+wait_for 'grep -q "a line on stderr" "$L/.lane/ocm-run.ses_http1.log"'
 check "D5(d): the detached stderr is in <dir>/.lane/ocm-run.<id>.log" 'grep -q "a line on stderr" "$L/.lane/ocm-run.ses_http1.log"'
 
 # A resumed session (-s <id> given by the caller) is the id polled and printed: the
 # script does not create a new session and returns the resumed one.
 clear_all
 printf 'created\n%s\n' "$D" > "$T/sessions/ses_http9"
-out=$(run FAKE_TICKS=50 -- --detach --dir "$D" -s ses_http9 "p" > "$T/out" 2>&1); rc=$?
+out=$(run FAKE_END_GATE=1 -- --detach --dir "$D" -s ses_http9 "p" > "$T/out" 2>&1); rc=$?
 check "D5(f): a resumed session (-s) is the one polled and printed" '[ "$rc" = 0 ] && grep -q "^session started: ses_http9 (detached)$" "$T/out"'
 check "D5(f): the resumed session created no new session (no POST /api/session)" '! grep -q "^POST /api/session$" "$T/http.log"'
 
@@ -1151,7 +1193,7 @@ check "D5(f): the resumed session created no new session (no POST /api/session)"
 # after the create must not abort an id the caller passed itself.
 clear_all
 printf 'created\n%s\n' "$D" > "$T/sessions/ses_http9"
-out=$(run FAKE_START_TICKS=10000 OCM_START_MAX=2 -- --detach --dir "$D" -s ses_http9 "p" 2>&1); rc=$?
+out=$(run FAKE_START_GATE=1 OCM_START_MAX=2 -- --detach --dir "$D" -s ses_http9 "p" 2>&1); rc=$?
 check "D5: a budget overrun with the caller's own -s id exits 1" '[ "$rc" = 1 ]'
 check "D5: the caller's own -s id is never interrupted" '! grep -q ses_http9 "$T/interrupts"'
 check "D5: the caller's own -s session still exists" '[ -e "$T/sessions/ses_http9" ]'
@@ -1202,26 +1244,29 @@ run PATH="$T/nofind.d:$T/bin:$PATH" -- --detach --dir "$L3" "p" > "$T/out" 2>&1;
 check "a log whose link count cannot be read is refused" 'refused "could not read the link count of .*"'
 
 linked; mkdir "$L3/.lane"; printf 'old content\n' > "$L3/.lane/ocm-run.ses_http1.log"
-run FAKE_TICKS=50 -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
+run FAKE_END_GATE=1 -- --detach --dir "$L3" "p" > "$T/out" 2>&1; rc=$?
 # The fake client lists the session just before it writes the line: wait for the line.
-j=0
-while ! grep -q "a line on stderr" "$L3/.lane/ocm-run.ses_http1.log" && [ "$j" -lt 50 ]; do sleep 0.1; j=$((j + 1)); done
+wait_for 'grep -q "a line on stderr" "$L3/.lane/ocm-run.ses_http1.log"'
 check "a plain log of an earlier run is written again" '[ "$rc" = 0 ] && grep -q "a line on stderr" "$L3/.lane/ocm-run.ses_http1.log" && ! grep -q "old content" "$L3/.lane/ocm-run.ses_http1.log"'
 
-# The retry launches a second time, so the log is checked again then.
-linked; : > "$T/locked-once"
-runbg OCM_RETRY_SLEEP=4 OCM_START_MAX=30 -- --detach --dir "$L3" "p" > "$T/out" 2>&1; bg=$!
-j=0
-while ! grep -q "retrying once" "$T/out" 2>/dev/null && [ "$j" -lt 100 ]; do sleep 0.1; j=$((j + 1)); done
-rm -f "$L3/.lane/ocm-run.ses_http1.log"; ln -s "$T/keep" "$L3/.lane/ocm-run.ses_http1.log"
+# The retry launches a second time, so the log is checked again then. The pause before it lasts until
+# the test has put the other file in place.
+swap_log() { # <ln option or nothing>
+  wait_for 'grep -q "retrying once" "$T/out" 2>/dev/null'
+  rm -f "$L3/.lane/ocm-run.ses_http1.log"; ln ${1:-} "$T/keep" "$L3/.lane/ocm-run.ses_http1.log"
+  : > "$T/swapped"
+}
+retry_run() {
+  : > "$T/locked-once"; echo 'while [ -d "$T" ] && [ ! -e "$T/swapped" ]; do sleep 0.1; done' > "$T/on-sleep-4"
+  runbg PATH="$T/hooks:$T/bin:$PATH" OCM_RETRY_SLEEP=4 -- --detach --dir "$L3" "p" > "$T/out" 2>&1; bg=$!
+}
+linked; retry_run
+swap_log -s
 wait "$bg"; rc=$?
 check "a log turned into a link before the retry is refused" '[ "$rc" = 1 ] && grep -q "is not a plain file" "$T/out" && [ "$(wc -l < "$T/args.log" | tr -d " ")" = 1 ] && grep -q "^ses_http1$" "$T/interrupts" && [ "$(cat "$T/keep")" = "keep me" ]'
 
-linked; : > "$T/locked-once"
-runbg OCM_RETRY_SLEEP=4 OCM_START_MAX=30 -- --detach --dir "$L3" "p" > "$T/out" 2>&1; bg=$!
-j=0
-while ! grep -q "retrying once" "$T/out" 2>/dev/null && [ "$j" -lt 100 ]; do sleep 0.1; j=$((j + 1)); done
-rm -f "$L3/.lane/ocm-run.ses_http1.log"; ln "$T/keep" "$L3/.lane/ocm-run.ses_http1.log"
+linked; retry_run
+swap_log
 wait "$bg"; rc=$?
 check "a log given a second name before the retry is refused and keeps its content" '[ "$rc" = 1 ] && grep -q "has another name" "$T/out" && [ "$(wc -l < "$T/args.log" | tr -d " ")" = 1 ] && grep -q "^ses_http1$" "$T/interrupts" && [ "$(cat "$T/keep")" = "keep me" ]'
 
@@ -1236,8 +1281,8 @@ check "OCM_RETRY_SLEEP is checked without --detach too" '[ "$rc" = 2 ] && grep -
 # an unreadable status is exit 1 with no such line; the caller's own -s id is never aborted.
 mkdir -p "$T/tmp"
 refuse_setup() { clear_all; mkdir -p "$T/tmp"; : > "$T/wait-event"; }
-refuse_run() { # env... -- args : runs --detach with a short budget, output in $T/out and $T/err
-  run TMPDIR="$T/tmp" OCM_START_MAX=6 "$@" > "$T/out" 2> "$T/err"; rc=$?
+refuse_run() { # env... -- args : runs --detach, output in $T/out and $T/err
+  run "$@" > "$T/out" 2> "$T/err"; rc=$?
 }
 only_line() { [ "$(wc -l < "$T/out" | tr -d ' ')" = 1 ] && [ "$(cat "$T/out")" = "$1" ]; }
 
@@ -1282,7 +1327,7 @@ check "a forged line in an unrelated file or in stderr never counts" '[ "$rc" = 
 
 # Unchanged: no error event, the session lists as before.
 refuse_setup
-run TMPDIR="$T/tmp" FAKE_TICKS=30 -- --detach --dir "$D" "p" > "$T/out" 2> "$T/err"; rc=$?
+run FAKE_END_GATE=1 -- --detach --dir "$D" "p" > "$T/out" 2> "$T/err"; rc=$?
 check "no error event keeps the existing poll and budget unchanged" '[ "$rc" = 0 ] && only_line "session started: ses_http1 (detached)" && [ ! -s "$T/interrupts" ]'
 
 # The worst fault would be a session that HAS started and is reported refused (two lanes in one
@@ -1340,6 +1385,9 @@ check "--usage with another mode is a usage error (2)" '[ "$rc" = 2 ] && [ ! -s 
 # --all-messages: every page of assistant messages, newest first, closed by an empty page.
 paged() { # $1: assistant messages; a prompt first and an idle last, and a cursor-shaped tool input
   rm -f "$T/usage"/page-* "$T/usage/endless"; : > "$T/http.log"
+  # The 6 s for all pages must not end a walk on a slow host: the end is set from a later time than
+  # any look at the clock after it. The test of the 6 s sets a clock of its own.
+  printf '100060\n100000\n' > "$T/clock"
   python3 -c '
 import json, sys
 n = int(sys.argv[1])
@@ -1371,8 +1419,9 @@ paged 388; echo no-cursor > "$T/usage/page-1"; out=$(run -- --usage ses_U1 --all
 check "--all-messages: a page with no cursor of its own leaves the list open; message content is never taken for the cursor" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "no next cursor" "$T/err" && [ "$(cat "$T/usage/page-reads")" = 1 ]'
 paged 3; touch "$T/usage/endless"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
 check "--all-messages: a list that never ends stops after 12 pages, open" '[ "$rc" = 0 ] && [ "$(cat "$T/usage/page-reads")" = 12 ] && [ "$(tally)" = "12 36 3 open stop" ] && grep -q "stopped at its limit" "$T/err"'
-paged 388; echo slow > "$T/usage/page-1"; echo slow > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
-check "--all-messages: two pages of 4 s each: the second is cut at 6 s in all, open" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ]'
+# On the clock page 1 takes 4 s; page 2 needs 4 s, within a limit of its own but not in the 2 s left.
+paged 388; printf '1000\n1000\n1004\n' > "$T/clock"; echo slow > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
+check "--all-messages: two pages of 4 s each: the second is cut at 6 s in all, open" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "could not read page 2" "$T/err"'
 paged 0; python3 -c 'import json; print(json.dumps([{"id":"a1","type":"assistant","text":"x"*34000000}]))' > "$T/usage/ses_U1.paged"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
 check "--all-messages: a page over 32 MiB is not printed" '[ "$rc" = 0 ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 1 ] && grep -q "could not read page 1" "$T/err"'
 paged 0; python3 -c 'import json; print(json.dumps([{"id":"a1","type":"assistant","text":"x"*(33554432-len(json.dumps({"data":[{"id":"a1","type":"assistant","text":""}],"cursor":{"previous":"cur_a1","next":"cur_a1"}},separators=(",",":")))+1)}]))' > "$T/usage/ses_U1.paged"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
@@ -1380,7 +1429,7 @@ check "--all-messages: a page one byte over 32 MiB is not printed, not even cut 
 paged 0; python3 -c 'import json; print(json.dumps([{"id":"a%d"%i,"type":"assistant","finish":"stop","text":"x"*100000} for i in range(400)]))' > "$T/usage/ses_U1.paged"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
 check "--all-messages: the 32 MiB are for all pages together: 20 MB is printed, the next 20 MB is not" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "could not read page 2" "$T/err"'
 paged 388; echo chunked > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
-for i in 1 2 3 4 5 6 7 8 9 10; do [ -s "$T/usage/chunks-sent" ] && break; sleep 0.3; done
+wait_for '[ -s "$T/usage/chunks-sent" ]'
 check "--all-messages: a chunked page of undeclared length is stopped while it downloads, and the list stays open" '[ "$rc" = 0 ] && [ "$(tally)" = "1 200 200 open stop" ] && grep -q "could not read page 2" "$T/err" && [ "$(cat "$T/usage/chunks-sent")" -lt 100 ]'
 paged 388; echo dropped > "$T/usage/page-2"; out=$(run -- --usage ses_U1 --all-messages 2>"$T/err"); rc=$?
 check "--all-messages: a page whose connection is lost half way is not printed, and the list stays open" '[ "$rc" = 0 ] && [ "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 2 ] && grep -q "could not read page 2" "$T/err"'
@@ -1388,12 +1437,12 @@ check "--all-messages: a page whose connection is lost half way is not printed, 
 for s in HUP:129 INT:130 PIPE:141 TERM:143; do
   paged 388; echo hold > "$T/usage/page-2"; rm -f "$T/runpid" "$T/usage-tmp"/*
   runbg TMPDIR="$T/usage-tmp" INT_SH="$RUNSH" RUNSH="$T/bin/int-sh" -- --usage ses_U1 --all-messages > "$T/out" 2> "$T/err"; bg=$!
-  i=0; while [ "$i" -lt 100 ] && [ "$(cat "$T/usage/page-reads" 2>/dev/null)" != 2 ]; do sleep 0.1; i=$((i + 1)); done
+  wait_for '[ "$(cat "$T/usage/page-reads" 2>/dev/null)" = 2 ]'
   pid=$(cat "$T/runpid"); echo "$pid" >> "$T/pids"; held=$(ls -A "$T/usage-tmp")
   kill -s "${s%:*}" "$pid"; touch "$T/usage/page-release"; wait "$bg" 2>/dev/null; rc=$?
   check "--all-messages stopped by ${s%:*}: no temp file is left behind, and the status is still ${s#*:}" '[ "$rc" = "${s#*:}" ] && [ -n "$held" ] && [ -z "$(ls -A "$T/usage-tmp")" ]'
 done
-rm -f "$T/usage"/*.paged "$T/usage"/page-* "$T/usage/endless"; : > "$T/http.log"
+rm -f "$T/usage"/*.paged "$T/usage"/page-* "$T/usage/endless" "$T/clock"; : > "$T/http.log"
 out=$(run -- --all-messages --dir "$D" 2>"$T/err"); rc=$?
 check "--all-messages without --usage is a usage error (2) before any request" '[ "$rc" = 2 ] && [ ! -s "$T/http.log" ]'
 touch "$T/usage-broken"
