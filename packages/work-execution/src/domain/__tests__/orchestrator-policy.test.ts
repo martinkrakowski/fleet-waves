@@ -900,19 +900,29 @@ describe('orchestrator proposal policy', () => {
       escalate('the owner must decide'),
     ];
 
+    /** The six actions, each acceptable but for the operations facts; `undefined` leaves the block out. */
     function againstOps(ops: unknown): OrchestratorPolicyResult {
-      return evaluate(everyAction, {
-        snapshot: snapshot({
+      const base: Record<string, unknown> = {
+        ...snapshot({
           units: readyUnits('lane-a'),
           runs: [
             run({ workOrderId: 'wo-fleet-v2-lane-z-cb10-n26a' }),
-            run({ runId: PARKED_RUN_ID, state: 'parked', parkReason: 'stale-base' }),
+            run({
+              runId: PARKED_RUN_ID,
+              workOrderId: 'wo-fleet-v2-lane-b-cb10-n26a',
+              state: 'parked',
+              parkReason: 'stale-base',
+            }),
             run({ runId: TERMINAL_RUN_ID, state: 'stopped' }),
           ],
           findings: [finding()],
-          ops: ops as OrchestratorSnapshot['ops'],
         }),
-      });
+        ops,
+      };
+      if (ops === undefined) {
+        delete base.ops;
+      }
+      return evaluate(everyAction, { snapshot: base as unknown as OrchestratorSnapshot });
     }
 
     it('refuses dispatch, stop, resume and close when the operations facts are absent or the release state is not known to be free', () => {
@@ -924,27 +934,18 @@ describe('orchestrator proposal policy', () => {
         'accepted',
         'accepted',
       ];
-      const withoutOpsKey = { ...readyOps() } as Record<string, unknown>;
-      delete withoutOpsKey.releaseRunning;
-      for (const ops of [null, { ...readyOps(), releaseRunning: true }, { ...readyOps(), releaseRunning: null }, withoutOpsKey]) {
-        const result = againstOps(ops);
-        expect(codes(result), 'the release not known to be free refuses the four actions only').toEqual(expected);
+      const withoutRelease = { capacity: [capacityRow()] };
+      for (const ops of [
+        undefined,
+        null,
+        { ...readyOps(), releaseRunning: true },
+        { ...readyOps(), releaseRunning: null },
+        withoutRelease,
+      ]) {
+        expect(codes(againstOps(ops)), JSON.stringify(ops)).toEqual(expected);
       }
-      // An absent operations block is unknown, never read as a free release or as malformed.
-      const absentBlock = snapshot({
-        units: readyUnits('lane-a'),
-        runs: [
-          run({ workOrderId: 'wo-fleet-v2-lane-z-cb10-n26a' }),
-          run({ runId: PARKED_RUN_ID, state: 'parked', parkReason: 'stale-base' }),
-          run({ runId: TERMINAL_RUN_ID, state: 'stopped' }),
-        ],
-        findings: [finding()],
-      }) as unknown as Record<string, unknown>;
-      delete absentBlock.ops;
-      const absentOps = evaluate(everyAction, {
-        snapshot: absentBlock as unknown as OrchestratorSnapshot,
-      });
-      expect(codes(absentOps), 'the operations block absent refuses the four actions only').toEqual(expected);
+      // The same six proposals pass once the release is known to be free.
+      expect(codes(againstOps(readyOps()))).toEqual(everyAction.map(() => 'accepted'));
     });
 
     it('refuses a dispatch when every host is full and when the capacity is unknown', () => {
@@ -965,12 +966,20 @@ describe('orchestrator proposal policy', () => {
         }),
       });
       expect(verdict(bothFull, 0)).toEqual({ index: 0, accepted: false, code: 'no-capacity' });
+      // Zero is a known count, and more lanes in use than the bound is full too.
+      for (const row of [capacityRow({ lanesInUse: 0, lanesMax: 0 }), capacityRow({ lanesInUse: 3, lanesMax: 2 })]) {
+        const result = evaluate([dispatch('lane-a')], {
+          snapshot: snapshot({ units: readyUnits('lane-a'), ops: { releaseRunning: false, capacity: [row] } }),
+        });
+        expect(codes(result), JSON.stringify(row)).toEqual(['no-capacity']);
+      }
       for (const capacity of [
         null,
         [],
         [capacityRow({ lanesInUse: null })],
         [capacityRow({ lanesMax: null })],
         [capacityRow({ lanesInUse: 2, lanesMax: 2 }), capacityRow({ host: 'host-b', lanesInUse: null, lanesMax: 2 })],
+        [capacityRow({ lanesInUse: null, lanesMax: 2 }), capacityRow({ host: 'host-b', lanesInUse: 2, lanesMax: 2 })],
       ]) {
         const unknown = evaluate([dispatch('lane-a')], {
           snapshot: snapshot({ units: readyUnits('lane-a'), ops: { releaseRunning: false, capacity } }),
@@ -990,28 +999,25 @@ describe('orchestrator proposal policy', () => {
     });
 
     it('accepts a dispatch when one host is free although another is unknown', () => {
-      const oneFree = evaluate([dispatch('lane-a'), dispatch('lane-b')], {
-        snapshot: snapshot({
-          units: readyUnits('lane-a', 'lane-b'),
-          ops: {
-            releaseRunning: false,
-            capacity: [
-              capacityRow({ lanesInUse: 0, lanesMax: 2 }),
-              capacityRow({ host: 'host-b', lanesInUse: null, lanesMax: 2 }),
-            ],
-          },
-        }),
-      });
-      expect(codes(oneFree)).toEqual(['accepted', 'accepted']);
-      // One free host is enough for every dispatch of the tick, up to the cap:
-      // the conductor's own admission decides each start.
-      const secondTick = evaluate([dispatch('lane-a')], {
-        snapshot: snapshot({
-          units: readyUnits('lane-a'),
-          ops: { releaseRunning: false, capacity: [capacityRow({ lanesInUse: 1, lanesMax: 4 })] },
-        }),
-      });
-      expect(codes(secondTick)).toEqual(['accepted']);
+      const free = capacityRow({ lanesInUse: 1, lanesMax: 2 });
+      const unknown = capacityRow({ host: 'host-b', lanesInUse: null, lanesMax: 2 });
+      const full = capacityRow({ host: 'host-c', lanesInUse: 2, lanesMax: 2 });
+      const lanes = ['lane-a', 'lane-b', 'lane-c', 'lane-d', 'lane-e'];
+      // The free host counts wherever it stands in the list. Its one free lane
+      // is enough for every dispatch of the tick, up to the cap: the
+      // conductor's own admission decides each start.
+      for (const capacity of [[free, unknown], [unknown, free], [full, unknown, free]]) {
+        const result = evaluate(lanes.map(dispatch), {
+          snapshot: snapshot({ units: readyUnits(...lanes), ops: { releaseRunning: false, capacity } }),
+        });
+        expect(codes(result), JSON.stringify(capacity)).toEqual([
+          'accepted',
+          'accepted',
+          'accepted',
+          'accepted',
+          'cap-exceeded',
+        ]);
+      }
     });
 
     it('reports the release and capacity refusals at their place in the fixed order', () => {
@@ -1029,6 +1035,28 @@ describe('orchestrator proposal policy', () => {
         snapshot: snapshot({ units: readyUnits('lane-a'), truncated: true, dropped: 1, ops: null }),
       });
       expect(codes(afterTruncated)).toEqual(['snapshot-truncated']);
+      const afterConflict = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({
+          units: [...readyUnits('lane-a'), unit({ lane: 'lane-a', ready: false })],
+          ops: null,
+        }),
+      });
+      expect(codes(afterConflict)).toEqual(['snapshot-conflict']);
+      const afterMode = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({ units: readyUnits('lane-a'), ops: null }),
+        mode: INVALID_MODE,
+      });
+      expect(codes(afterMode)).toEqual(['mode-invalid']);
+      // An unknown capacity stands at the same early place, before halted.
+      const unknownCapacity = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({ halt: 'halted', units: readyUnits('lane-a'), ops: { releaseRunning: false, capacity: null } }),
+      });
+      expect(codes(unknownCapacity)).toEqual(['facts-unknown']);
+      // facts-unknown before owner-hold.
+      const beforeOwnerHold = evaluate([stop(RUN_ID)], {
+        snapshot: snapshot({ runs: [run({ ownerHold: true })], ops: null }),
+      });
+      expect(codes(beforeOwnerHold)).toEqual(['facts-unknown']);
       // facts-unknown before unknown-id: an unknown lane with an unknown release.
       const beforeUnknownId = evaluate([dispatch('lane-z')], {
         snapshot: snapshot({ units: readyUnits('lane-a'), ops: { releaseRunning: true, capacity: [capacityRow()] } }),
@@ -1040,6 +1068,10 @@ describe('orchestrator proposal policy', () => {
         snapshot: snapshot({ halt: 'halted', units: readyUnits('lane-a'), ops: fullCapacity }),
       });
       expect(codes(haltedFirst)).toEqual(['halted']);
+      const unitRulesFirst = evaluate([dispatch('lane-z'), dispatch('lane-a')], {
+        snapshot: snapshot({ units: [unit({ lane: 'lane-a', ready: false })], ops: fullCapacity }),
+      });
+      expect(codes(unitRulesFirst)).toEqual(['unknown-id', 'lane-not-ready']);
       const busyFirst = evaluate([dispatch('lane-a')], {
         snapshot: snapshot({
           units: readyUnits('lane-a'),
@@ -1055,12 +1087,12 @@ describe('orchestrator proposal policy', () => {
         }),
       });
       expect(codes(tier2First)).toEqual(['tier2-needs-fable-brief']);
-      // no-capacity before cap-exceeded, and only a dispatch reads the capacity.
-      const capped = evaluate([dispatch('lane-a'), dispatch('lane-b')], {
-        snapshot: snapshot({ units: readyUnits('lane-a', 'lane-b'), ops: fullCapacity }),
-        caps: { ...DEFAULT_ORCHESTRATOR_TICK_CAPS, dispatch: 1 },
+      // no-capacity before cap-exceeded: the cap is spent from the start.
+      const capped = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({ units: readyUnits('lane-a'), ops: fullCapacity }),
+        caps: { ...DEFAULT_ORCHESTRATOR_TICK_CAPS, dispatch: 0 },
       });
-      expect(codes(capped)).toEqual(['no-capacity', 'no-capacity']);
+      expect(codes(capped)).toEqual(['no-capacity']);
       // A full capacity refuses nothing but a dispatch.
       const stopStill = evaluate([stop(RUN_ID), resume(PARKED_RUN_ID), close(WORK_ORDER_ID), ack('finding-1')], {
         snapshot: snapshot({
@@ -1077,7 +1109,7 @@ describe('orchestrator proposal policy', () => {
     });
 
     it('reads a release the builder dropped as a cut snapshot', () => {
-      const build = (ops: Record<string, unknown>): OrchestratorSnapshot => {
+      const build = (ops?: Record<string, unknown> | null): OrchestratorSnapshot => {
         const result = buildOrchestratorSnapshot(
           {
             takenAt: '2026-12-18T12:00:00.000Z',
@@ -1088,7 +1120,7 @@ describe('orchestrator proposal policy', () => {
             units: [{ lane: 'lane-a', ready: true, hold: false, tier2: false, fableReviewedBrief: false }],
             findings: [],
             sourcesUnavailable: [],
-            ops,
+            ...(ops === undefined ? {} : { ops }),
           },
           types.isProxy,
         );
@@ -1111,6 +1143,15 @@ describe('orchestrator proposal policy', () => {
       const garbled = build({ releaseRunning: 'yes' });
       expect(garbled.ops?.releaseRunning).toBeNull();
       expect(codes(evaluate([dispatch('lane-a')], { snapshot: garbled }))).toEqual(['snapshot-truncated']);
+      // A fact the builder never got drops nothing, so it answers facts-unknown.
+      for (const ops of [undefined, null, {}, { releaseRunning: null, capacity: null }]) {
+        const without = build(ops);
+        expect(without.dropped, JSON.stringify(ops)).toBe(0);
+        expect(codes(evaluate([dispatch('lane-a'), stop(RUN_ID)], { snapshot: without })), JSON.stringify(ops)).toEqual([
+          'facts-unknown',
+          'facts-unknown',
+        ]);
+      }
       // A well-formed block with a free release keeps the release and no drop.
       const kept = build({ releaseRunning: false, capacity: [capacityRow()] });
       expect(kept.dropped).toBe(0);
@@ -1140,7 +1181,9 @@ describe('orchestrator proposal policy', () => {
         malformedCapacity([capacityRow(overrides as Parameters<typeof capacityRow>[0])], label);
       malformedCapacity('two hosts', 'a string is not a list');
       malformedCapacity(7, 'a number is not a list');
-      malformedCapacity(Array.from({ length: 9 }, (_, index) => capacityRow({ host: `host-${index}` })), 'nine rows');
+      malformedCapacity({ 0: capacityRow(), length: 1 }, 'an array-like object is not a list');
+      malformedCapacity([null], 'a null row is not a record');
+      malformedCapacity([[0, 2]], 'a list is not a record');
       malformedCapacity(['host-a'], 'a bare host name is not a record');
       badCount({ lanesInUse: '3' }, 'a string lane count');
       badCount({ lanesInUse: -1 }, 'a negative lane count');
@@ -1149,11 +1192,28 @@ describe('orchestrator proposal policy', () => {
       badCount({ lanesMax: -2 }, 'a negative lane bound');
       badCount({ lanesMax: 2.5 }, 'a fractional lane bound');
       malformedCapacity([{}], 'a row without its lane counts');
+      malformedCapacity([{ host: 'host-a', lanesInUse: 0 }], 'a row without its lane bound');
+      malformedCapacity([{ host: 'host-a', lanesMax: 2 }], 'a row without its lanes in use');
+      malformedCapacity([capacityRow(), capacityRow({ lanesInUse: -1 })], 'a malformed row after a free one');
     });
   });
   describe('the untrusted input is read once through the plain-data snapshot', () => {
     function refuse(label: string, value: unknown): void {
       expect(evaluateProposals(asInput(value), types.isProxy), label).toEqual({ ok: false, reason: 'malformed-input' });
+    }
+
+    /** An input that is well formed apart from the operations facts it is given. */
+    function inputWithOps(ops: unknown): OrchestratorPolicyInput {
+      return asInput({
+        proposals: [dispatch('lane-a')],
+        snapshot: { ...snapshot({ units: readyUnits('lane-a') }), ops },
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      });
+    }
+
+    function capacityRows(count: number): ReturnType<typeof capacityRow>[] {
+      return Array.from({ length: count }, (_, index) => capacityRow({ host: `host-${index}` }));
     }
 
     it('refuses null and undefined input as a typed result, never a throw', () => {
@@ -1168,6 +1228,21 @@ describe('orchestrator proposal policy', () => {
         mode: 'shadow',
         caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
       });
+      refuse('a number where the proposals list is declared', {
+        proposals: 7,
+        snapshot: snapshot(),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      });
+      const holedRows = [capacityRow(), capacityRow({ host: 'host-b' })];
+      delete holedRows[0];
+      for (const [label, capacity] of [
+        ['a sparse capacity list', holedRows],
+        ['a capacity list of an enormous length', new Array(2 ** 32 - 1)],
+        ['an array-like capacity of an enormous length', { length: Number.MAX_SAFE_INTEGER, 0: capacityRow() }],
+      ] as const) {
+        refuse(label, inputWithOps({ releaseRunning: false, capacity }));
+      }
       const holed = [run(), run({ runId: SECOND_RUN_ID, workOrderId: 'wo-fleet-v2-lane-z-n1' })];
       delete holed[0];
       refuse('a sparse runs list', {
@@ -1208,6 +1283,15 @@ describe('orchestrator proposal policy', () => {
         mode: 'shadow',
         caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
       });
+      let getterRuns = 0;
+      refuse('a throwing getter in the operations facts', inputWithOps({
+        releaseRunning: false,
+        get capacity(): never {
+          getterRuns += 1;
+          throw new Error('hostile getter');
+        },
+      }));
+      expect(getterRuns).toBe(0);
     });
 
     it('refuses own prototype-polluting keys and a Proxy wrapping a valid-looking record', () => {
@@ -1240,7 +1324,12 @@ describe('orchestrator proposal policy', () => {
           mode: 'shadow',
           caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
         });
+        const pollutedOps = Object.defineProperty(readyOps(), key, { value: {}, enumerable: true });
+        refuse(`an own ${key} key in the operations facts`, inputWithOps(pollutedOps));
       }
+      expect(codes(evaluateProposals(inputWithOps(readyOps()), types.isProxy))).toEqual(['accepted']);
+      refuse('a Proxy as the operations facts', inputWithOps(new Proxy(readyOps(), {})));
+      refuse('a Proxy as the capacity list', inputWithOps({ releaseRunning: false, capacity: new Proxy([capacityRow()], {}) }));
       const plain = {
         proposals: [],
         snapshot: snapshot(),
@@ -1250,71 +1339,87 @@ describe('orchestrator proposal policy', () => {
       refuse('a Proxy wrapping a valid-looking record', new Proxy(plain, {}));
     });
 
-    it('snapshots the input once and reads each capacity row once through that snapshot', () => {
-      const rows = Array.from({ length: 8 }, (_, index) =>
-        capacityRow({ host: `host-${index}`, lanesInUse: 0, lanesMax: 1 }),
-      );
-      const input = {
-        proposals: [dispatch('lane-a'), stop(RUN_ID), ack('finding-1')],
-        snapshot: snapshot({
-          units: readyUnits('lane-a'),
-          runs: [run()],
-          findings: [finding()],
-          ops: { releaseRunning: false, capacity: rows },
-        }),
-        mode: 'shadow',
-        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
-      } as unknown as OrchestratorPolicyInput;
+    /** The same plain data with every object wrapped so that any operation on it calls `touched`. */
+    function watched(value: unknown, touched: () => void): unknown {
+      if (typeof value !== 'object' || value === null) {
+        return value;
+      }
+      const copy = Array.isArray(value)
+        ? value.map((item) => watched(item, touched))
+        : Object.fromEntries(Object.entries(value).map(([key, item]) => [key, watched(item, touched)]));
+      return new Proxy(copy, {
+        get: (target, key, receiver) => (touched(), Reflect.get(target, key, receiver)),
+        has: (target, key) => (touched(), Reflect.has(target, key)),
+        ownKeys: (target) => (touched(), Reflect.ownKeys(target)),
+        getPrototypeOf: (target) => (touched(), Reflect.getPrototypeOf(target)),
+        getOwnPropertyDescriptor: (target, key) => (touched(), Reflect.getOwnPropertyDescriptor(target, key)),
+      });
+    }
+
+    it('reads the raw input only inside the one plain-data snapshot, for an accepted and for a refused capacity list', async () => {
+      const shared = await vi.importActual<typeof import('@fleet/shared')>('@fleet/shared');
       const snapshotSpy = vi.mocked(snapshotPlainData);
-      snapshotSpy.mockClear();
-      const ownKeys = vi.spyOn(Reflect, 'ownKeys');
-      const descriptor = vi.spyOn(Object, 'getOwnPropertyDescriptor');
-      try {
-        const result = evaluateProposals(input, types.isProxy);
-        expect(codes(result)).toEqual(['accepted', 'accepted', 'accepted']);
+      for (const count of [8, 9]) {
+        let touches = 0;
+        let before = -1;
+        let after = -1;
+        // The detector below reports no Proxy, so the watched input is read
+        // like plain data and every read of it is counted.
+        const input = watched(inputWithOps({ releaseRunning: false, capacity: capacityRows(count) }), () => {
+          touches += 1;
+        });
+        snapshotSpy.mockClear();
+        snapshotSpy.mockImplementationOnce((...args) => {
+          before = touches;
+          const result = shared.snapshotPlainData(...args);
+          after = touches;
+          return result;
+        });
+        const result = evaluateProposals(asInput(input), () => false);
+        expect(result.ok, `${count} rows`).toBe(count === 8);
         expect(snapshotSpy).toHaveBeenCalledTimes(1);
         expect(snapshotSpy.mock.calls[0]?.[0]).toBe(input);
-        expect(snapshotSpy.mock.calls[0]?.[1]).toBe(types.isProxy);
-        for (const row of rows) {
-          expect(ownKeys.mock.calls.filter(([target]) => target === row)).toHaveLength(1);
-          for (const key of ['host', 'lanesInUse', 'lanesMax', 'gateSlots']) {
-            expect(
-              descriptor.mock.calls.filter(([target, property]) => target === row && property === key),
-              `${row.host}.${key}`,
-            ).toHaveLength(1);
-          }
-        }
-      } finally {
-        ownKeys.mockRestore();
-        descriptor.mockRestore();
+        expect(before, 'nothing is read before the snapshot').toBe(0);
+        expect(after, 'the snapshot reads the input').toBeGreaterThan(0);
+        expect(touches, 'nothing is read after the snapshot').toBe(after);
       }
     });
 
-    it('refuses an over-capacity list before reading a row beyond the eight-row bound', () => {
-      const rows = Array.from({ length: 200 }, (_, index) =>
-        capacityRow({ host: `host-${index}`, lanesInUse: 0, lanesMax: 1 }),
-      );
-      const input = {
-        proposals: [],
-        snapshot: snapshot({ ops: { releaseRunning: false, capacity: rows } }),
-        mode: 'shadow',
-        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
-      } as unknown as OrchestratorPolicyInput;
+    /** Evaluates `count` capacity rows and counts the key reads of the copied rows after the snapshot. */
+    function rowReads(count: number): { result: OrchestratorPolicyResult; copied: number; reads: number } {
       const snapshotSpy = vi.mocked(snapshotPlainData);
       snapshotSpy.mockClear();
-      const ownKeys = vi.spyOn(Reflect, 'ownKeys');
-      const descriptor = vi.spyOn(Object, 'getOwnPropertyDescriptor');
+      const keys = vi.spyOn(Object, 'keys');
+      const hasOwn = vi.spyOn(Object, 'hasOwn');
       try {
-        expect(evaluateProposals(input, types.isProxy)).toEqual({ ok: false, reason: 'malformed-input' });
-        expect(snapshotSpy).toHaveBeenCalledTimes(1);
-        for (const row of rows.slice(8)) {
-          expect(ownKeys.mock.calls.filter(([target]) => target === row)).toHaveLength(0);
-          expect(descriptor.mock.calls.filter(([target]) => target === row)).toHaveLength(0);
+        const result = evaluateProposals(
+          inputWithOps({ releaseRunning: false, capacity: capacityRows(count) }),
+          types.isProxy,
+        );
+        const taken = snapshotSpy.mock.results[0]?.value as ReturnType<typeof snapshotPlainData>;
+        if (!taken.ok) {
+          throw new Error('the snapshot refused the input');
         }
+        const copy = taken.value as { snapshot: { ops: { capacity: object[] } } };
+        const rows = new Set<unknown>(copy.snapshot.ops.capacity);
+        const reads = [...keys.mock.calls, ...hasOwn.mock.calls].filter(([target]) => rows.has(target)).length;
+        return { result, copied: rows.size, reads };
       } finally {
-        ownKeys.mockRestore();
-        descriptor.mockRestore();
+        keys.mockRestore();
+        hasOwn.mockRestore();
       }
+    }
+
+    it('accepts eight capacity rows and refuses nine from the length of the copy, before a row of it is read', () => {
+      const eight = rowReads(8);
+      expect(codes(eight.result)).toEqual(['accepted']);
+      expect(eight.copied).toBe(8);
+      // One key walk and two lane counts for each row.
+      expect(eight.reads).toBe(24);
+      const nine = rowReads(9);
+      expect(nine.result).toEqual({ ok: false, reason: 'malformed-input' });
+      expect(nine.copied).toBe(9);
+      expect(nine.reads).toBe(0);
     });
   });
   describe('a snapshot built by the real builder', () => {

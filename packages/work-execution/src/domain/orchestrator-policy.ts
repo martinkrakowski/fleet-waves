@@ -22,26 +22,27 @@
  * and unique. `ORCHESTRATOR_ACTION_FACTS` is the one table of those facts per
  * proposal kind and the check reads it: a fact whose source is unavailable
  * (`source-unavailable`), whose list was cut (`snapshot-truncated`) or whose
- * rows disagree under one id (`snapshot-conflict`) refuses every action that
+ * rows disagree under one id (`snapshot-conflict`) or whose state is not known
+ * (`facts-unknown`: the release and the capacity) refuses every action that
  * depends on it, and a snapshot that lacks a required field is
  * `malformed-input`.
  *
  * The untrusted parts of the input are read through ONE bounded plain-data
  * snapshot; only that frozen copy is read afterwards, so no getter runs and no
- * Proxy trap fires. A length-only preflight reads the capacity list's own
- * length before that snapshot, so an over-capacity list cannot make the
- * snapshot walk its rows. A hostile or malformed input is the typed refusal
- * `malformed-input`.
+ * Proxy trap fires. That snapshot is the first and only read of the raw input
+ * and its own limits bound it. A hostile or malformed input is the typed
+ * refusal `malformed-input`.
  *
- * Cost: one length-only capacity preflight and one plain-data snapshot (one
- * enumeration of every own key and every admitted list) plus O(runs x units)
- * to attribute each run to its lane and O(proposals) to decide them. Every
- * list is capped at its stated maximum: the proposals at
- * `ORCHESTRATOR_TICK_PROPOSALS_MAX`, the snapshot lists at the snapshot
- * builder's own caps and the capacity list at eight rows.
+ * Cost: one plain-data snapshot (one enumeration of every own key and every
+ * list) plus O(runs x units) to attribute each run to its lane and
+ * O(proposals) to decide them. Every list is capped at its stated maximum:
+ * the proposals at `ORCHESTRATOR_TICK_PROPOSALS_MAX`, the snapshot lists at
+ * the snapshot builder's own caps and the capacity list at eight rows; a
+ * longer capacity list is refused from the length of its copy, before any row
+ * of it is looked at.
  */
 
-import { readOwnStringDataProperties, snapshotPlainData, type IsProxy } from '@fleet/shared';
+import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 
 import type { OrchestratorProposal } from './orchestrator-proposal.js';
 import type { OrchestratorSnapshot, OrchestratorSource } from './orchestrator-snapshot.js';
@@ -155,7 +156,7 @@ const CAP_BY_KIND: Record<ProposalKind, CapKey> = {
 
 const SOURCES: readonly OrchestratorSource[] = ['runs', 'prs', 'units', 'findings'];
 
-/** A list of the snapshot an action can depend on. */
+/** A fact of the snapshot an action can depend on: one of its lists, or a fact of its operations block. */
 export type OrchestratorFact = 'runs' | 'units' | 'findings' | 'release' | 'capacity';
 
 /**
@@ -206,7 +207,7 @@ const POLICY_LIMITS = Object.freeze({
   maxStringLength: ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES,
 });
 
-/** The most host capacity rows one evaluation may read. */
+/** The most host capacity rows a snapshot may carry; a longer list is malformed. */
 const POLICY_CAPACITY_MAX = 8;
 
 interface PolicyRun {
@@ -296,63 +297,6 @@ interface TickState {
 /** Whether a frozen value is a plain record rather than an array. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/**
- * One own enumerable data property, read without running an accessor. The
- * injected detector runs first, so a Proxy is left for the plain-data
- * snapshot to refuse without touching a trap. A missing, accessor or
- * non-enumerable property has no value for this bounded preflight.
- */
-function ownEnumerableDataValue(
-  holder: unknown,
-  key: string,
-  isProxy: IsProxy,
-): unknown {
-  if (typeof holder !== 'object' || holder === null || isProxy(holder) !== false) {
-    return undefined;
-  }
-  const read = readOwnStringDataProperties(holder, [key]);
-  if (!read.ok) {
-    return undefined;
-  }
-  const property = read.properties[key];
-  return property?.enumerable === true ? property.value : undefined;
-}
-
-/**
- * The length of the input's capacity list, read through the array's own data
- * property. No row is read. A missing or malformed path has no known length;
- * the plain-data snapshot then decides the whole input as before.
- */
-function capacityLengthOf(input: unknown, isProxy: IsProxy): number | null {
-  try {
-    const snapshot = ownEnumerableDataValue(input, 'snapshot', isProxy);
-    if (snapshot === undefined) {
-      return null;
-    }
-    const operations = ownEnumerableDataValue(snapshot, 'ops', isProxy);
-    if (operations === undefined) {
-      return null;
-    }
-    const capacity = ownEnumerableDataValue(operations, 'capacity', isProxy);
-    if (
-      typeof capacity !== 'object'
-      || capacity === null
-      || isProxy(capacity) !== false
-      || !Array.isArray(capacity)
-    ) {
-      return null;
-    }
-    const read = readOwnStringDataProperties(capacity, ['length']);
-    if (!read.ok) {
-      return null;
-    }
-    const length = read.properties.length?.value;
-    return typeof length === 'number' && Number.isSafeInteger(length) && length >= 0 ? length : null;
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -624,6 +568,32 @@ function laneCount(record: Record<string, unknown>, key: string): number | null 
   return value;
 }
 
+/** Reads one host capacity row of the frozen snapshot. Only the two lane counts are read. */
+function parseCapacityRow(value: unknown): PolicyCapacity | null {
+  if (!isRecord(value)) {
+    return null;
+  }
+  const lanesInUse = laneCount(value, 'lanesInUse');
+  const lanesMax = laneCount(value, 'lanesMax');
+  if (lanesInUse === undefined || lanesMax === undefined) {
+    return null;
+  }
+  return { lanesInUse, lanesMax };
+}
+
+/**
+ * Whether the frozen copy carries a capacity list above its bound. Only the
+ * length is read, so this runs before anything walks the rows. A capacity of
+ * any other shape is left to `parseOperations`.
+ */
+function hasTooManyCapacityRows(snapshot: unknown): boolean {
+  if (!isRecord(snapshot) || !isRecord(snapshot.ops)) {
+    return false;
+  }
+  const { capacity } = snapshot.ops;
+  return Array.isArray(capacity) && capacity.length > POLICY_CAPACITY_MAX;
+}
+
 /** The operations facts of the frozen snapshot, reduced to release and capacity. */
 interface ParsedOperations {
   readonly releaseFree: boolean;
@@ -647,39 +617,17 @@ function parseOperations(value: unknown): ParsedOperations | null {
   if (!isRecord(value)) {
     return null;
   }
-  let releaseFree = false;
-  if (Object.hasOwn(value, 'releaseRunning')) {
-    const raw = value.releaseRunning;
-    if (raw !== null) {
-      if (typeof raw !== 'boolean') {
-        return null;
-      }
-      releaseFree = raw === false;
-    }
+  const releaseRunning = value.releaseRunning ?? null;
+  if (releaseRunning !== null && typeof releaseRunning !== 'boolean') {
+    return null;
   }
-  let capacity: readonly PolicyCapacity[] | null = null;
-  const rawCapacity = value.capacity;
-  if (rawCapacity !== undefined && rawCapacity !== null) {
-    // The length-only preflight is the cost guard. This check keeps the
-    // semantic rule in the parsed snapshot as well.
-    if (!Array.isArray(rawCapacity) || rawCapacity.length > POLICY_CAPACITY_MAX) {
-      return null;
-    }
-    const rows: PolicyCapacity[] = [];
-    for (const entry of rawCapacity) {
-      if (!isRecord(entry)) {
-        return null;
-      }
-      const lanesInUse = laneCount(entry, 'lanesInUse');
-      const lanesMax = laneCount(entry, 'lanesMax');
-      if (lanesInUse === undefined || lanesMax === undefined) {
-        return null;
-      }
-      rows.push({ lanesInUse, lanesMax });
-    }
-    capacity = rows;
+  const releaseFree = releaseRunning === false;
+  const rawCapacity = value.capacity ?? null;
+  if (rawCapacity === null) {
+    return { releaseFree, capacity: null };
   }
-  return { releaseFree, capacity };
+  const capacity = parseList(rawCapacity, POLICY_CAPACITY_MAX, parseCapacityRow);
+  return capacity === null ? null : { releaseFree, capacity };
 }
 
 /** Reads the snapshot of the frozen input. */
@@ -807,21 +755,13 @@ function parseProposal(value: unknown): ParsedProposal | null {
 
 /** Reads the whole frozen input. */
 function parseInput(input: unknown, isProxy: IsProxy): ParsedInput | null {
-  const capacityLength = capacityLengthOf(input, isProxy);
-  const overCapacity = capacityLength !== null && capacityLength > POLICY_CAPACITY_MAX;
-  // An over-capacity list is already malformed. Give the one snapshot the
-  // eight-item array bound so it refuses that list before enumerating any
-  // capacity row. On the ordinary path every other list keeps the wider
-  // proposal bound.
-  const limits = overCapacity
-    ? { ...POLICY_LIMITS, maxArrayLength: POLICY_CAPACITY_MAX }
-    : POLICY_LIMITS;
-  const snap = snapshotPlainData(input, isProxy, limits);
-  if (overCapacity || !snap.ok || !isRecord(snap.value)) {
+  const snap = snapshotPlainData(input, isProxy, POLICY_LIMITS);
+  if (!snap.ok || !isRecord(snap.value)) {
     return null;
   }
   const root = snap.value;
-  if (containsPollutingKey(root, 0)) {
+  // The length check comes first: the key walk below visits every row.
+  if (hasTooManyCapacityRows(root.snapshot) || containsPollutingKey(root, 0)) {
     return null;
   }
   if (!Array.isArray(root.proposals) || root.proposals.length > ORCHESTRATOR_TICK_PROPOSALS_MAX) {
