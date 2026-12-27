@@ -220,7 +220,9 @@ describe('KeeperPublicationAdapter text screening', () => {
     const shelfOnly = new KeeperPublicationAdapter({ stateDir: plain.stateDir });
     expect((await plain.adapter.publishKeeperToShelf({ entry })).outcome).toBe('published');
     expect((await shelfOnly.publishKeeperToShelf({ entry })).outcome).toBe('published');
-    expect(JSON.parse(await readFile(join(plain.stateDir, 'keepers-shelf.json'), 'utf8'))).toEqual([entry]);
+    // Compared as text: a deep comparison of this many records takes seconds on a busy machine.
+    const shelf = await readFile(join(plain.stateDir, 'keepers-shelf.json'), 'utf8');
+    expect(shelf === `${JSON.stringify([entry], null, 2)}\n`).toBe(true);
   });
 
   it('publishes an ordinary entry', async () => {
