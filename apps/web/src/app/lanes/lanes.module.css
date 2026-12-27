@@ -118,6 +118,18 @@
   flex-wrap: wrap;
 }
 
+/* Last known rows and capacity stay readable while offline, but dimmed. */
+.stale {
+  opacity: 0.55;
+}
+
+.staleNote {
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  margin: 0 0 var(--space-2);
+}
+
 /* Lane rows */
 
 .lanes {
@@ -141,7 +153,7 @@
 }
 
 .laneSel {
-  border-color: var(--primary);
+  border-color: var(--selected-ring);
   box-shadow: 0 0 0 3px var(--primary-lt);
 }
 

@@ -30,6 +30,29 @@ export interface HeadCiFailureDetails {
 
 export const MAX_CI_QUALITY_ISSUES = 20;
 
+/** The failed jobs of the head's required workflow are asked for once, at the exact head. */
+export interface RerunFailedJobsOnceRequest {
+  /** 40 lowercase hex. */
+  readonly headSha: string;
+}
+
+/**
+ * `rerunning`: the failed jobs were handed back to the forge (or a rerun is already in progress);
+ * `still-running`: the first attempt has not ended, so the forge would refuse a rerun;
+ * `not-eligible`: nothing was or will be rerun through this path; `unknown`: the forge could not be read.
+ */
+export type RerunFailedJobsOnceOutcome = 'rerunning' | 'still-running' | 'not-eligible' | 'unknown';
+
+export interface RerunFailedJobsOnceResult {
+  readonly outcome: RerunFailedJobsOnceOutcome;
+}
+
 export interface CiFailureDetailsPort {
   readHeadCiFailureDetails(request: ReadHeadCiFailureDetailsRequest): Promise<HeadCiFailureDetails>;
+  /**
+   * Optional: rerun the FAILED jobs of the head's required workflow once for that head. The attempt
+   * number at the forge is the once-per-head record; nothing is stored and no journal row is added.
+   * Absent → the caller keeps the failed fact as before.
+   */
+  rerunFailedJobsOnce?(request: RerunFailedJobsOnceRequest): Promise<RerunFailedJobsOnceResult>;
 }

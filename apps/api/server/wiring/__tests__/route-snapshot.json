@@ -524,6 +524,15 @@
   },
   {
     "method": "POST",
+    "path": "/v1/requests/[id]/cancel",
+    "envelope": [
+      "operationId",
+      "code",
+      "result"
+    ]
+  },
+  {
+    "method": "POST",
     "path": "/v1/reviews",
     "envelope": [
       "operationId",

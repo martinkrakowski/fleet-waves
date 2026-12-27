@@ -273,6 +273,12 @@ export type ReleaseOpenOperationPeek =
        * `current !== plannedCurrent` check downstream still gates it.
        */
       readonly repointed: boolean;
+      /**
+       * The time the intent was begun with (`createdAtIso`), when it is a
+       * valid zoned ISO instant; absent when the intent carries no readable
+       * time. Nothing reads it yet.
+       */
+      readonly openedAtIso?: string;
     }
   | { readonly outcome: 'none' }
   | { readonly outcome: 'unreadable' };

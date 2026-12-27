@@ -6,10 +6,11 @@
  * fix rounds never resume the prior conversation.
  */
 
-import type {
-  AttemptRecord,
-  AttemptRunnerRecord,
-  AttemptSeatOverrideRecord,
+import {
+  resumedHeadOf,
+  type AttemptRecord,
+  type AttemptRunnerRecord,
+  type AttemptSeatOverrideRecord,
 } from '../execution-records.js';
 import type { AttemptStateValue } from '../value-objects/AttemptState.vo.js';
 import { CAPACITY_RELEASE_STATES, AttemptState, describeRejectedValue } from '../value-objects/AttemptState.vo.js';
@@ -38,8 +39,14 @@ export class Attempt {
     if (Number.isInteger(record.fixNumber) === false || record.fixNumber < 0) {
       throw new Error('Attempt requires a non-negative integer fixNumber');
     }
-    if (record.kind === 'fix' && record.priorAttemptId === null) {
-      throw new Error('A fix attempt requires a priorAttemptId');
+    const resumedFromHead = resumedHeadOf(record);
+    const hasResumedFromHead =
+      typeof resumedFromHead === 'string' && /^[0-9a-f]{40}$/.test(resumedFromHead);
+    if (Object.hasOwn(record, 'resumedFromHead') && (!hasResumedFromHead || record.kind !== 'fix')) {
+      throw new Error('Attempt has an invalid resumedFromHead');
+    }
+    if (record.kind === 'fix' && record.priorAttemptId === null && !hasResumedFromHead) {
+      throw new Error('A fix attempt requires a priorAttemptId or a resumedFromHead');
     }
     const state = AttemptState.create(record.state);
     if (!state.success || state.value === undefined) {
