@@ -16,21 +16,26 @@
  * is unset and `origin` is reached over ssh or https.
  */
 
+import {
+  CLONE_CONFIG_NAMES_GIT_ARGS,
+  CLONE_GIT_CONFIG_PINS,
+  CLONE_LOCAL_GIT_ENV_VARS,
+  INDEX_ENTRIES_GIT_ARGS,
+  INDEX_ENTRIES_MAX_BUFFER_BYTES,
+  findUntrustedCloneConfigKeys,
+  gitlinkPaths,
+} from '@fleet/hostd-protocol';
+
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 
-/** Applied to every start-path git call. */
-export const CLONE_GIT_CONFIG_PINS = [
-  '-c', 'core.hooksPath=/dev/null',
-  '-c', 'core.fsmonitor=false',
-  '-c', 'core.sshCommand=ssh',
-] as const;
-
-/** Environment of the local calls: config, rev-parse, cat-file, status, worktree. */
-export const CLONE_LOCAL_GIT_ENV_VARS = [
-  'GIT_ALLOW_PROTOCOL=none',
-  'GIT_NO_LAZY_FETCH=1',
-  'GIT_TERMINAL_PROMPT=0',
-] as const;
+// The shared list lives with the host agent's protocol, so both sides use one.
+export {
+  CLONE_GIT_CONFIG_PINS,
+  CLONE_HELPER_KEYS_SOURCE,
+  CLONE_LOCAL_GIT_ENV_VARS,
+  CLONE_UNTRUSTED_CONFIG_KEY_PATTERNS,
+  findUntrustedCloneConfigKeys,
+} from '@fleet/hostd-protocol';
 
 /** Environment of the calls that reach the remote: fetch and ls-remote. */
 export const CLONE_REMOTE_GIT_ENV_VARS = [
@@ -79,73 +84,8 @@ export const CLONE_UNTRUSTED_PUSH_CONFIG_KEY_PATTERNS: readonly RegExp[] = [
   /^push\.pushoption$/is,
 ];
 
-/**
- * The helper-key set of `scripts/lane-diff-check.sh` (`HELPER_KEYS`), verbatim.
- * A test compares the two strings.
- */
-export const CLONE_HELPER_KEYS_SOURCE =
-  '^core\\.(fsmonitor|hookspath|sshcommand|pager|editor|askpass|gitproxy|alternaterefscommand)$|^diff\\.external$|^diff\\..+\\.(command|textconv)$|^merge\\..+\\.driver$|^credential\\.helper$|^credential\\..+\\.helper$|^gpg\\.program$|^gpg\\..+\\.program$|^sequence\\.editor$|^uploadpack\\.packobjectshook$|^remote\\..+\\.(uploadpack|receivepack)$|^pager\\..+$|^url\\..+\\.(insteadof|pushinsteadof)$|^include\\.path$|^includeif\\..+\\.path$';
-
-/**
- * Configuration keys (lowercased names, case-insensitive match, dot matches
- * every character including line breaks, each pattern anchored) a start-path clone must not carry: each can make git run a
- * command or reach somewhere other than the recorded remote.
- */
-export const CLONE_UNTRUSTED_CONFIG_KEY_PATTERNS: readonly RegExp[] = [
-  new RegExp(CLONE_HELPER_KEYS_SOURCE, 'is'),
-  /^extensions\.worktreeconfig$/is,
-  /^gc\.recentobjectshook$/is,
-  /^fetch\.bundleuri$/is,
-  /^http\..*$/is,
-  /^remote\..+\.promisor$/is,
-  /^filter\..*\.(clean|smudge|process)$/is,
-  /^submodule\..+\.update$/is,
-  /^remote\..+\.(proxy|vcs)$/is,
-  /^protocol\..*\.allow$/is,
-];
-
-/** Most keys one refusal reports. */
-const MAX_REPORTED_KEYS = 16;
-
 /** Cap on the captured configuration listing. */
 const CONFIG_READ_MAX_BUFFER_BYTES = 1_048_576;
-
-/** A key name masked for reporting: the middle of a three-part key is lane-chosen text. */
-function maskKey(key: string): string {
-  const lower = key.toLowerCase();
-  if (lower.startsWith('pager.')) {
-    return 'pager.<cmd>';
-  }
-  const first = lower.indexOf('.');
-  const last = lower.lastIndexOf('.');
-  if (first !== -1 && last !== first) {
-    return `${lower.slice(0, first)}.<sub>.${lower.slice(last + 1)}`;
-  }
-  return lower;
-}
-
-/**
- * Untrusted keys among NUL-delimited key names: masked, lowercased,
- * deduplicated, at most 16, never a value.
- */
-export function findUntrustedCloneConfigKeys(configNamesStdout: string, extraPatterns: readonly RegExp[] = []): string[] {
-  const found = new Set<string>();
-  for (const key of configNamesStdout.split('\0')) {
-    if (key === '') {
-      continue;
-    }
-    if (
-      CLONE_UNTRUSTED_CONFIG_KEY_PATTERNS.some((pattern) => pattern.test(key)) ||
-      extraPatterns.some((pattern) => pattern.test(key))
-    ) {
-      found.add(maskKey(key));
-      if (found.size >= MAX_REPORTED_KEYS) {
-        break;
-      }
-    }
-  }
-  return [...found];
-}
 
 export type CloneConfigCheck =
   | { readonly outcome: 'trusted' }
@@ -264,7 +204,7 @@ export async function checkCloneConfigTrusted(
 ): Promise<CloneConfigCheck> {
   try {
     const run = await executor.run(
-      pinnedLocalGitArgv(clonePath, ['config', '-z', '--local', '--includes', '--name-only', '--list']),
+      pinnedLocalGitArgv(clonePath, CLONE_CONFIG_NAMES_GIT_ARGS),
       { timeoutMs, maxBufferBytes: CONFIG_READ_MAX_BUFFER_BYTES },
     );
     if (run.errorCode === 'max-buffer') {
@@ -282,5 +222,25 @@ export async function checkCloneConfigTrusted(
       : await checkOriginUrl(executor, clonePath, timeoutMs, expectedRepository);
   } catch {
     return { outcome: 'unknown' };
+  }
+}
+
+/**
+ * Paths of the nested repositories recorded in the worktree's index, or null
+ * when the index could not be read in full.
+ */
+export async function readGitlinkPaths(
+  executor: CommandExecutorPort,
+  worktreePath: string,
+  timeoutMs: number,
+): Promise<string[] | null> {
+  try {
+    const run = await executor.run(pinnedLocalGitArgv(worktreePath, INDEX_ENTRIES_GIT_ARGS), {
+      timeoutMs,
+      maxBufferBytes: INDEX_ENTRIES_MAX_BUFFER_BYTES,
+    });
+    return run.exitCode === 0 && run.error === undefined ? gitlinkPaths(run.stdout) : null;
+  } catch {
+    return null;
   }
 }
