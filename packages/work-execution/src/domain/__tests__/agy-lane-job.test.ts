@@ -119,6 +119,28 @@ describe('agyLaneJobId', () => {
     expect(parseAgyLaneJobId(edge)).toEqual({ attemptId: 'Z9._-x', dispatchRevision: 0 });
   });
 
+  it('reads back a job id whose attempt id carries the revision marker', () => {
+    // The attempt id may end in the marker itself: the parser takes the LAST
+    // marker, so the attempt id and the dispatch number are read back whole.
+    for (const attemptId of ['a-r', 'x-r1', 'job-r', 'a-rr']) {
+      const id = agyLaneJobId(attemptId, 3);
+      expect(id).toBe(`agy-job-${attemptId}-r3`);
+      expect(parseAgyLaneJobId(id)).toEqual({ attemptId, dispatchRevision: 3 });
+    }
+  });
+
+  it('reads back an id at the length and number bounds and refuses the ones past them', () => {
+    const longest = 'a'.repeat(128);
+    expect(agyLaneJobId(longest, 0)).toBe(`agy-job-${longest}-r0`);
+    expect(parseAgyLaneJobId(`agy-job-${longest}-r0`)).toEqual({ attemptId: longest, dispatchRevision: 0 });
+    expect(parseAgyLaneJobId(`agy-job-${'a'.repeat(129)}-r0`)).toBeNull();
+
+    const biggest = Number.MAX_SAFE_INTEGER;
+    expect(agyLaneJobId('a', biggest)).toBe(`agy-job-a-r${biggest}`);
+    expect(parseAgyLaneJobId(`agy-job-a-r${biggest}`)).toEqual({ attemptId: 'a', dispatchRevision: biggest });
+    expect(parseAgyLaneJobId(`agy-job-a-r${biggest + 1}`)).toBeNull();
+  });
+
   it('refuses an id with a path separator, a space or a bad number', () => {
     // An id that could leave the job folder: separators, spaces, empty, too long, wrong first character.
     expect(agyLaneJobId('a/b', 0)).toBeNull();
@@ -184,6 +206,24 @@ describe('the job codecs', () => {
     expect(decodeAgyLaneJobResult(failedText, notProxy)).toEqual({ version: 1, ...failed });
   });
 
+  it('refuses a request whose attempt id the job id would refuse', () => {
+    // One rule in both places: an attempt id the id builder refuses is refused
+    // by the request codec too, and one it accepts is accepted there.
+    for (const attemptId of ['.hidden', '-x', '_x', 'a b', 'a/b', 'a'.repeat(129)]) {
+      const text = encodeAgyLaneJobRequest({
+        ...SAMPLE_REQUEST,
+        start: { ...SAMPLE_REQUEST.start, attemptId },
+      });
+      expect(text).not.toBeNull();
+      expect(decodeAgyLaneJobRequest(text, notProxy)).toBeNull();
+    }
+    const accepted = encodeAgyLaneJobRequest({
+      ...SAMPLE_REQUEST,
+      start: { ...SAMPLE_REQUEST.start, attemptId: 'a.b_1-c' },
+    });
+    expect(decodeAgyLaneJobRequest(accepted, notProxy)).not.toBeNull();
+  });
+
   it('refuses a request or a result with an unknown key, a wrong version or a missing field', () => {
     const goodRequest = JSON.parse(encodeAgyLaneJobRequest(SAMPLE_REQUEST) ?? '{}') as Record<string, unknown>;
     const goodResult = JSON.parse(encodeAgyLaneJobResult(SAMPLE_RESULT) ?? '{}') as Record<string, unknown>;
@@ -246,6 +286,23 @@ describe('the job codecs', () => {
     expect(decodeAgyLaneJobResult(JSON.stringify({ ...base, start: blockedSilent }), notProxy)).toBeNull();
     const unavailableWithRunner = { outcome: 'runner-unavailable', reason: 'ssh', runner: { kind: 'agy' } };
     expect(decodeAgyLaneJobResult(JSON.stringify({ ...base, start: unavailableWithRunner }), notProxy)).toBeNull();
+  });
+
+  it('refuses a start result that carries the fields of another outcome', () => {
+    const base = {
+      version: 1,
+      endedAtIso: '2026-12-27T11:00:00.000Z',
+      guardChecks: [],
+    } as const;
+    // Every field here is one the schema accepts on its own, so only the
+    // outcome's own shape can refuse these texts.
+    const usage = { tokensTotal: 1, wallSeconds: 1 };
+    expect(decodeAgyLaneJobResult(JSON.stringify({ ...base, start: { outcome: 'refused', reason: 'no seat', usage } }), notProxy)).toBeNull();
+    expect(decodeAgyLaneJobResult(JSON.stringify({ ...base, start: { outcome: 'blocked', reason: 'guard', usage } }), notProxy)).toBeNull();
+    expect(decodeAgyLaneJobResult(JSON.stringify({ ...base, start: { outcome: 'started', sessionId: 'ses-1', reasonClass: 'runner-unavailable' } }), notProxy)).toBeNull();
+    expect(decodeAgyLaneJobResult(JSON.stringify({ ...base, start: { outcome: 'runner-unavailable', reason: 'ssh', reasonClass: 'runner-unavailable' } }), notProxy)).toBeNull();
+    // The same fields on the outcome that declares them stay readable.
+    expect(decodeAgyLaneJobResult(JSON.stringify({ ...base, start: { outcome: 'started', sessionId: 'ses-1', usage } }), notProxy)).not.toBeNull();
   });
 
   it('refuses a result whose start outcome is unknown', () => {
@@ -314,6 +371,18 @@ describe('the job codecs', () => {
 
     const small = { ...huge, guardChecks: huge.guardChecks.slice(0, 100) };
     expect(decodeAgyLaneJobResult(JSON.stringify(small), notProxy)).not.toBeNull();
+  });
+
+  it('refuses to write a request or a result whose text is over the byte bound', () => {
+    // A path longer than the bound makes the request text too long to read back.
+    const longPath = 'w'.repeat(AGY_LANE_JOB_TEXT_MAX_BYTES);
+    expect(
+      encodeAgyLaneJobRequest({ ...SAMPLE_REQUEST, start: { ...SAMPLE_REQUEST.start, worktreePath: longPath } }),
+    ).toBeNull();
+
+    // The same for a result: enough guard checks make the text too long.
+    const manyChecks = Array.from({ length: 400 }, paddedCheck);
+    expect(encodeAgyLaneJobResult({ ...SAMPLE_RESULT, guardChecks: manyChecks })).toBeNull();
   });
 
   it('cuts a long reason when a result is written', () => {
