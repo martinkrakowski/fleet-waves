@@ -540,16 +540,20 @@ describe('GateSequence start', () => {
     };
     const inWorktree = (): string[] => readdirSync('/proc').filter((pid) => /^\d+$/.test(pid) && cwdOf(pid) === worktree);
     const two = (): SequenceCommand[] => [command(0, `touch "${base}/ran"; sleep 20`), command(1, `touch "${base}/ran"`)];
-    /** Starts with a supervisor that takes a second before its first statement. */
-    const slowStart = (): Promise<unknown> => {
+    const letGo = (): void => writeFileSync(join(base, 'go'), '');
+    /** Starts with a supervisor that does nothing until `letGo`, so whatever the test does first comes first on any host. */
+    const heldStart = (): Promise<unknown> => {
       const inner = new LocalExecutor();
       const run = (args: readonly string[], options?: object): Promise<unknown> =>
-        inner.run(args.map((arg, position) => (position === 11 ? 'sleep 1\n' + arg : arg)), options);
+        inner.run(args.map((arg, position) => (position === 11 ? `while [ ! -e "${base}/go" ]; do sleep 0.05; done\n${arg}` : arg)), options);
       return new DetachedGateJobs({ run } as never, { root, ptraceScopeFile: ptrace }).startSequence(request(two()));
     };
     const until = async (check: () => boolean): Promise<void> => {
-      for (let i = 0; i < 100 && !check(); i += 1) await sleep(20);
-      expect(check()).toBe(true);
+      const deadline = Date.now() + 10_000;
+      while (!check()) {
+        if (Date.now() > deadline) throw new Error('the state the test waits for did not come');
+        await sleep(20);
+      }
     };
 
     it('answers RUNNING only once the supervisor is in the worktree, so a stop right after it ends everything', async () => {
@@ -563,22 +567,24 @@ describe('GateSequence start', () => {
     }, 20_000);
 
     it('is ended by a stop that comes before the supervisor has done anything', async () => {
-      const start = slowStart();
+      const start = heldStart();
       await until(() => existsSync(join(supervisorDir(), 'plan')) && inWorktree().length >= 3);
       stop();
       await start;
+      letGo();
       await sleep(1500);
       expect(inWorktree()).toEqual([]);
       expect(readdirSync(root)).toEqual([sequenceSupervisorRef(HASH)]);
-    }, 20_000);
+    }, 40_000);
 
     it('runs no command when its start script was ended and the supervisor was not', async () => {
-      const start = slowStart();
+      const start = heldStart();
       const starter = (): string | undefined =>
         inWorktree().find((pid) => readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.split(' ')[1] === String(process.pid));
       await until(() => existsSync(join(supervisorDir(), 'plan')) && inWorktree().length >= 3);
       process.kill(Number(starter()), 'SIGTERM');
       await start;
+      letGo();
       expect(await waitEnded()).toMatch(/^refused \d+ 0$/);
       expect(readdirSync(root)).toEqual([sequenceSupervisorRef(HASH)]);
     }, 20_000);

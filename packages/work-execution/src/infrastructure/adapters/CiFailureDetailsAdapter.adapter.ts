@@ -14,6 +14,7 @@ import type { GhInvocationResult } from './ForgeActionAdapter.adapter.js';
 import { isValidRepositorySegment } from './gh-repository-ref.js';
 import {
   MAX_CI_QUALITY_ISSUES,
+  type CiFailureClass,
   type CiFailureDetailsPort,
   type CiQualityIssue,
   type HeadCiFailureDetails,
@@ -46,6 +47,9 @@ const CONTEXTS_QUERY =
   'query($owner:String!,$repo:String!,$oid:GitObjectID!){repository(owner:$owner,name:$repo){object(oid:$oid){... on Commit{oid statusCheckRollup{contexts(first:100){pageInfo{hasNextPage} nodes{__typename ... on CheckRun{databaseId name status conclusion title summary checkSuite{app{slug}}} ... on StatusContext{context state}}}}}}}}';
 /** The only completed check run conclusion that counts as passing; skipped and neutral prove nothing. */
 const PASSING_CONCLUSIONS: ReadonlySet<string> = new Set(['SUCCESS']);
+/** The check run statuses and status context states of a check that has not ended. */
+const RUNNING_CHECK_STATUSES: ReadonlySet<string> = new Set(['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED']);
+const RUNNING_STATUS_STATES: ReadonlySet<string> = new Set(['PENDING', 'EXPECTED']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -78,6 +82,8 @@ interface ContextFact {
   readonly name: string;
   readonly appSlug: string;
   readonly complete: boolean;
+  /** Not settled yet: a later read of the same head can answer differently. */
+  readonly running: boolean;
   readonly passing: boolean;
   readonly failed: boolean;
   readonly title: string;
@@ -121,7 +127,7 @@ function parseStatusContext(raw: Record<string, unknown>): ContextFact | null {
     return null;
   }
   const ok = raw.state === 'SUCCESS';
-  return { kind: 'status', id: null, name: raw.context, appSlug: '', complete: ok, passing: ok, failed: false, title: '', summary: '' };
+  return { kind: 'status', id: null, name: raw.context, appSlug: '', complete: ok, running: RUNNING_STATUS_STATES.has(raw.state), passing: ok, failed: false, title: '', summary: '' };
 }
 
 function parseCheckRun(raw: Record<string, unknown>): ContextFact | null {
@@ -138,6 +144,7 @@ function parseCheckRun(raw: Record<string, unknown>): ContextFact | null {
     name: raw.name,
     appSlug: typeof app.slug === 'string' ? app.slug : '',
     complete,
+    running: RUNNING_CHECK_STATUSES.has(raw.status),
     passing: complete && PASSING_CONCLUSIONS.has(conclusion),
     failed: complete && conclusion === 'FAILURE',
     title: cleanText(raw.title, MAX_TEXT_CHARS),
@@ -208,9 +215,14 @@ function issuesOfAnnotations(stdout: string, room: number): readonly CiQualityIs
 
 /**
  * Anything not complete, or not a plain success or failure of a check run, is not provable: `unknown`.
- * A failing non-quality context is `other`; failing quality checks only, `quality-only`.
+ * A failing non-quality context is `other`; failing quality checks only, `quality-only`. While checks still run
+ * the answer is `pending` when the settled ones alone read `quality-only`, because only then can waiting help.
  */
-function classifyContexts(contexts: readonly ContextFact[], isQuality: (context: ContextFact) => boolean): 'unknown' | 'other' | 'quality-only' {
+function classifyContexts(contexts: readonly ContextFact[], isQuality: (context: ContextFact) => boolean): CiFailureClass {
+  const settled = contexts.filter((context) => !context.running);
+  if (settled.length < contexts.length) {
+    return classifyContexts(settled, isQuality) === 'quality-only' ? 'pending' : 'unknown';
+  }
   if (contexts.some((context) => !context.complete)) {
     return 'unknown';
   }
@@ -277,7 +289,7 @@ export class CiFailureDetailsAdapter implements CiFailureDetailsPort {
       }
       const classification = classifyContexts(read.contexts, isQuality);
       if (classification !== 'quality-only') {
-        return classification === 'other' ? { headSha, failureClass: 'other', issues: [] } : unknown;
+        return { headSha, failureClass: classification, issues: [] };
       }
       const issues = await collectQualityIssues(read.contexts.filter((context) => !context.passing), runGh, owner, repo, timeoutMs);
       return { headSha, failureClass: 'quality-only', issues };

@@ -73,10 +73,29 @@ describe('CiFailureDetailsAdapter', () => {
     expect((await adapterOver(rollup([run('sonar-tests', 'FAILURE'), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).failureClass).toBe('other');
   });
 
-  it('an in-progress test check, a failing status context or a cancelled test job gives unknown', async () => {
-    expect(await adapterOver(rollup([run('ci', null), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+  it('a quality failure beside checks that still run is pending, with no annotation read', async () => {
+    const pending = { headSha: HEAD, failureClass: 'pending', issues: [] };
+    for (const status of ['QUEUED', 'IN_PROGRESS', 'WAITING', 'PENDING', 'REQUESTED']) {
+      const calls: Call[] = [];
+      const adapter = adapterOver(rollup([run('e2e', null, { status }), run('ci', 'SUCCESS'), sonar()]), undefined, calls);
+      expect(await adapter.readHeadCiFailureDetails({ headSha: HEAD }), status).toEqual(pending);
+      expect(calls).toHaveLength(1);
+    }
+    for (const state of ['PENDING', 'EXPECTED']) {
+      const waiting = { __typename: 'StatusContext', context: 'legacy/ci', state };
+      expect(await adapterOver(rollup([waiting, sonar()])).readHeadCiFailureDetails({ headSha: HEAD }), state).toEqual(pending);
+    }
+  });
+
+  it('a running check beside a settled one that already rules out quality-only gives unknown', async () => {
+    for (const settled of [run('ci', 'FAILURE'), run('ci', 'CANCELLED'), run('ci', 'SKIPPED'), { __typename: 'StatusContext', context: 'legacy/ci', state: 'ERROR' }]) {
+      expect(await adapterOver(rollup([run('e2e', null), settled, sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+    }
+    expect(await adapterOver(rollup([run('e2e', null), run('ci', 'SUCCESS')])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
+  });
+
+  it('a failing status context or a cancelled test job gives unknown', async () => {
     expect(await adapterOver(rollup([{ __typename: 'StatusContext', context: 'legacy/ci', state: 'FAILURE' }, sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
-    expect(await adapterOver(rollup([{ __typename: 'StatusContext', context: 'legacy/ci', state: 'PENDING' }, sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
     for (const conclusion of ['CANCELLED', 'STALE', 'TIMED_OUT', 'ACTION_REQUIRED']) {
       expect(await adapterOver(rollup([run('ci', conclusion), sonar()])).readHeadCiFailureDetails({ headSha: HEAD })).toEqual(unknown());
     }

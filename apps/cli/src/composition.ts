@@ -44,10 +44,11 @@ import { composeReadOnlyRelaunch } from './composition/relaunch.js';
 import { recordedHostOf } from './relaunch.js';
 import { composeKnowledge } from './composition/knowledge.js';
 import { composeEvidence } from './composition/evidence.js';
-import { composeExecutionHosts } from './composition/work-execution-hosts.js';
+import { composeExecutionHosts, runnerCommandModeOf } from './composition/work-execution-hosts.js';
 import { composeExecution } from './composition/work-execution.js';
 import type { createPullStartClient } from './shadow-pull-client.js';
 import { composeConductor, resolveGraceReapConfig } from './composition/conductor.js';
+import type { RemoteBranchHeadRead } from './composition/worktree-release.js';
 import { composeDaemon, type ComposedDaemon } from './composition/daemon.js';
 import { newUlid } from './ulid.js';
 import { composeTelemetry, type TelemetryConfiguredState, type TelemetryPolicyView } from './composition/telemetry.js';
@@ -1126,6 +1127,8 @@ export interface FleetCliRuntime {
     readonly reapLaneWorktrees: ReapLaneWorktreesUseCase;
     /** GCPARK1d: the operator-opt-in release of parked worktrees (conductor worktrees release --yes). */
     readonly releaseParkedWorktrees: ReleaseParkedWorktreesUseCase;
+    /** The remote tip of a run branch, read only (conductor status --parked-holds). */
+    readonly readRemoteBranchHead: RemoteBranchHeadRead;
     /** What the lane archives of each lane host hold; absent when `archive.lanes` is not set. */
     readonly laneArchiveUsage?: () => Promise<readonly LaneArchiveUsage[]>;
     /** GCU3: the operator-opt-in orphan-worktree sweep (conductor worktrees orphans). */
@@ -1630,6 +1633,7 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     briefAuthoring,
     forgeAction,
     editOnlyModeOf,
+    runnerCommandModeOf: (seatTool) => runnerCommandModeOf(seatTool, agyHost),
     readJsonRecord,
     ...(laneRunStoresShared ? { laneRunRepository, laneRunJournal } : {}),
   });

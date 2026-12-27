@@ -95,6 +95,17 @@ describe('LaneRunParkNoticeAdapter', () => {
       expect(recordAttentionItem.mock.calls[0]?.[0]).not.toHaveProperty('findings');
     });
 
+    it('names CI checks that did not finish instead of advising a smaller unit', async () => {
+      const recordAttentionItem = attentionDelegate();
+      const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });
+      await adapter.recordParkAttention({ ...BLOCKER_REQUEST, reason: 'ci-failed-no-rounds', qualifier: 'checks-did-not-finish' });
+      await adapter.recordParkAttention({ ...BLOCKER_REQUEST, reason: 'ci-failed-no-rounds' });
+      expect(recordAttentionItem.mock.calls.map((call) => (call as unknown as [{ summary: string }])[0].summary)).toEqual([
+        'The conductor parked run-42 with reason ci-failed-no-rounds, qualifier checks-did-not-finish; CI checks did not finish.',
+        'The conductor parked run-42 with reason ci-failed-no-rounds; no fix round left, cut the unit smaller.',
+      ]);
+    });
+
     it('records an attention item for a non-owner park reason such as step-refused (Q1c)', async () => {
       const recordAttentionItem = attentionDelegate();
       const adapter = new LaneRunParkNoticeAdapter({ recordAttentionItem });

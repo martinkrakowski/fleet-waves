@@ -6,7 +6,7 @@
  * attempt's.
  */
 
-import type { AttemptRecord } from '../../../domain/execution-records.js';
+import type { AttemptRecord, RunnerKind } from '../../../domain/execution-records.js';
 
 export interface PrepareFixAttemptRequest {
   readonly fixAttemptId: string;
@@ -40,7 +40,20 @@ export type PrepareFixAttemptResult =
   | { readonly outcome: 'prepared'; readonly attempt: AttemptRecord }
   | { readonly outcome: 'refused'; readonly reason: string };
 
+/**
+ * Freezes the fix round's brief for the seat that will run it. `seatTool` is the chosen fix seat's tool, or null when
+ * the attempt has no seat of its own and runs on the frozen assignment.
+ */
+export type FreezeFixBrief = (seatTool: RunnerKind | null) => Promise<
+  | { readonly outcome: 'frozen'; readonly briefDigest: string; readonly briefPackagePath: string }
+  | { readonly outcome: 'refused'; readonly reason: string }
+>;
+
 export interface PrepareFixAttemptPort {
-  /** Prepare a fresh fix attempt after the prior attempt is collected or cancelled. */
-  prepareFixAttempt(request: PrepareFixAttemptRequest): Promise<PrepareFixAttemptResult>;
+  /**
+   * Prepare a fresh fix attempt after the prior attempt is collected or cancelled. With `freezeBrief` the brief is
+   * frozen once, after the fix seat is final and before the attempt is saved, and the saved attempt carries its
+   * digest and path; the request then names neither.
+   */
+  prepareFixAttempt(request: PrepareFixAttemptRequest, freezeBrief?: FreezeFixBrief): Promise<PrepareFixAttemptResult>;
 }

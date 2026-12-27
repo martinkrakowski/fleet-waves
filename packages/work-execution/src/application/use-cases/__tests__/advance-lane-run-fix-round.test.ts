@@ -16,9 +16,13 @@ import { dispatchRefusalDetail, fixSeatForDispatch } from '../advance-lane-run/p
 import { performFixPrepare } from '../advance-lane-run/review-fix.js';
 import { keyRecordedSeat } from '../advance-lane-run/fix-seat-key.js';
 import { reconcilePrepare } from '../advance-lane-run/reconcile.js';
+import { InspectLaneRunsUseCase } from '../InspectLaneRunsUseCase.use-case.js';
+import { ConductorDriverLeaseAdapter } from '../../../infrastructure/adapters/ConductorDriverLeaseAdapter.adapter.js';
+import { ConductorHaltAdapter } from '../../../infrastructure/adapters/ConductorHaltAdapter.adapter.js';
 import { appendRunIntent, appendRunResult } from '../advance-lane-run/step-context.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from '../advance-lane-run/step-context.js';
 import type { AdvanceLaneRunRequest } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
+import { CI_SUITE_WAIT_LIMIT_MINUTES } from '../../../domain/lane-run-records.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { buildLaneRunStepKey, laneRunPremergeKey, laneRunResumeKey } from "../../../domain/lane-run-keys.js";
@@ -85,6 +89,7 @@ import type {
   RecordGateReceiptsResult,
 } from '../../ports/out/GateReceiptPort.out-port.js';
 import type { ReadGateFailingFileResult } from '../../ports/out/GateFailingFilePort.out-port.js';
+import { freezingFixPort } from './frozen-fix-request.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -620,23 +625,21 @@ async function makeHarness(
     ...(options.wirePrepareFix === false
       ? {}
       : {
-          prepareFixAttempt: {
-            prepareFixAttempt: async (request) => {
-              // The intent (with the minted fix attempt id) must already be
-              // journalled before any port call: the journal held
-              // `journalLengthBeforeAdvance` entries and the act appended
-              // exactly one (the intent) before reaching this fake.
-              fixRequests.push(request);
-              journalLengthWhenPrepared = (await runJournal.listForRun(RUN_ID)).length;
-              expect(journalLengthWhenPrepared).toBe(journalLengthBeforeAdvance + 1);
-              const prepared = await prepareAnswer(request);
-              if (prepared.outcome === 'prepared') {
-                // The port saves the attempt itself; the conductor appends its id to the run record.
-                await attemptRepo.saveAttempt(prepared.attempt);
-              }
-              return prepared;
-            },
-          },
+          prepareFixAttempt: freezingFixPort(async (request) => {
+            // The intent (with the minted fix attempt id) must already be
+            // journalled before any port call: the journal held
+            // `journalLengthBeforeAdvance` entries and the act appended
+            // exactly one (the intent) before reaching this fake.
+            fixRequests.push(request);
+            journalLengthWhenPrepared = (await runJournal.listForRun(RUN_ID)).length;
+            expect(journalLengthWhenPrepared).toBe(journalLengthBeforeAdvance + 1);
+            const prepared = await prepareAnswer(request);
+            if (prepared.outcome === 'prepared') {
+              // The port saves the attempt itself; the conductor appends its id to the run record.
+              await attemptRepo.saveAttempt(prepared.attempt);
+            }
+            return prepared;
+          }),
         }),
     // KF-6: the recording `prepareBrief` fake; a fix round places its brief
     // package before preparing the fix attempt.
@@ -4424,6 +4427,7 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     const harness = await makeHarness(
       runRecord({ prNumber: 7, ...run }),
       [first, { ...first, id: 'attempt-example-2' }, { ...first, id: 'attempt-example-3' }],
+      { wireParkNotice: true },
     );
     const accept = acceptKeyAt(HEAD12_A);
     await appendIntent(harness, accept, null, NOW);
@@ -4494,6 +4498,87 @@ describe('AdvanceLaneRunUseCase CI-fix round (CB41)', () => {
     expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
     expect(detailReads).toEqual([COMMIT_A]);
     expect(harness.fixRequests).toHaveLength(0);
+  });
+
+  it('a quality failure beside running checks waits, then takes its round or parks by how they end', async () => {
+    const running: HeadCiFailureDetails = { headSha: COMMIT_A, failureClass: 'pending', issues: [] };
+    for (const [ending, expected] of [
+      [SONAR_ISSUES, { outcome: 'acted', step: 'ci', reasonCode: 'ci-failed' }],
+      [{ headSha: COMMIT_A, failureClass: 'other', issues: [] }, { outcome: 'parked', reason: 'ci-failed-no-rounds' }],
+    ] as const) {
+      const { harness } = await spentRoundsHarness(null);
+      let answer: HeadCiFailureDetails = running;
+      Object.assign(harness.deps, { ciFailureDetails: { readHeadCiFailureDetails: async () => answer } });
+      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
+      expect(await advance(harness)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
+      answer = ending;
+      expect(await advance(harness)).toMatchObject(expected);
+    }
+  });
+
+  it('running checks hold a run only while it has a CI-fix budget', async () => {
+    const running: HeadCiFailureDetails = { headSha: COMMIT_A, failureClass: 'pending', issues: [] };
+    const held = await spentRoundsHarness(running, { ciFixRounds: 1 });
+    expect(await advance(held.harness)).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
+    expect(held.detailReads).toEqual([COMMIT_A]);
+    const { harness, detailReads } = await spentRoundsHarness(running, { ciFixRounds: 0 });
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ci-failed-no-rounds' });
+    expect(detailReads).toEqual([]);
+  });
+
+  /** Minutes after the run began to watch CI (`NOW`), as the pass clock. */
+  const minutesAfter = (minutes: number, ms = 0) => new Date(Date.parse(NOW) + minutes * 60_000 + ms).toISOString();
+
+  /** One step of a driver that started anew at `nowIso`: its own lease and use case, over the same stores. */
+  async function advanceRestarted(harness: Harness, nowIso: string) {
+    const observedFence = (await harness.runRepo.get(RUN_ID))?.lease?.fence ?? 0;
+    const holderId = `driver-restarted-${observedFence + 1}`;
+    const leaseUntilIso = new Date(Date.parse(nowIso) + 60_000).toISOString();
+    const leased = await harness.runRepo.acquireLease(RUN_ID, { holderId, observedFence, leaseUntilIso, nowIso });
+    expect(leased.outcome).toBe('saved');
+    const lease = { holderId, fence: observedFence + 1 };
+    const result = await advance(harness, { nowIso, lease });
+    expect((await harness.runRepo.releaseLease(RUN_ID, { ...lease, nowIso })).outcome).toBe('saved');
+    return result;
+  }
+
+  it('checks that never finish park the run at the limit, counted from the journal across restarts', async () => {
+    const running: HeadCiFailureDetails = { headSha: COMMIT_A, failureClass: 'pending', issues: [] };
+    const { harness } = await spentRoundsHarness(running);
+    for (const nowIso of [minutesAfter(6), minutesAfter(30), minutesAfter(CI_SUITE_WAIT_LIMIT_MINUTES, -1)]) {
+      expect(await advanceRestarted(harness, nowIso), nowIso).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
+    }
+    expect(harness.parkNoticeRequests).toEqual([]);
+    expect(await advanceRestarted(harness, minutesAfter(CI_SUITE_WAIT_LIMIT_MINUTES))).toEqual({
+      outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null,
+    });
+    expect((await harness.runRepo.get(RUN_ID))?.parked).toMatchObject({ reason: 'ci-failed-no-rounds', qualifier: null });
+
+    const inspected = await new InspectLaneRunsUseCase({
+      runRepo: harness.runRepo, runJournal: harness.runJournal, halt: new ConductorHaltAdapter(), driverLease: new ConductorDriverLeaseAdapter(),
+    }).inspectLaneRuns({ nowIso: LATER });
+    expect(inspected).toMatchObject({ outcome: 'listed', runs: [{ parkDetail: 'checks-did-not-finish', parkLabel: 'unlabelled' }] });
+
+    // The notice is raised again on every later advance and still names the checks.
+    await advanceRestarted(harness, minutesAfter(CI_SUITE_WAIT_LIMIT_MINUTES + 1));
+    const qualifiers = harness.parkNoticeRequests.map((request) => request.qualifier);
+    expect(qualifiers.length).toBeGreaterThan(1);
+    expect(new Set(qualifiers)).toEqual(new Set(['checks-did-not-finish']));
+  });
+
+  it('a new watch of CI starts the limit again', async () => {
+    const { harness } = await spentRoundsHarness({ headSha: COMMIT_A, failureClass: 'pending', issues: [] });
+    await conduct(harness, 'merging', minutesAfter(20));
+    await conduct(harness, 'watching-ci', minutesAfter(30));
+    expect(await advanceRestarted(harness, minutesAfter(CI_SUITE_WAIT_LIMIT_MINUTES + 1))).toEqual({ outcome: 'waiting', reason: 'ci-pending' });
+    expect(await advanceRestarted(harness, minutesAfter(30 + CI_SUITE_WAIT_LIMIT_MINUTES))).toMatchObject({ outcome: 'parked' });
+  });
+
+  it('running checks of another head never hold the run, and its park names no checks', async () => {
+    const { harness, detailReads } = await spentRoundsHarness({ headSha: 'f'.repeat(40), failureClass: 'pending', issues: [] });
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ci-failed-no-rounds', qualifier: null });
+    expect(detailReads).toEqual([COMMIT_A]);
+    expect(harness.parkNoticeRequests.map((request) => request.qualifier)).toEqual([undefined]);
   });
 
   it('an unwired or unreadable failure read never opens a CI-fix round', async () => {

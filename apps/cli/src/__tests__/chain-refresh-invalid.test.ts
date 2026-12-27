@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { FleetInstallation } from '@fleet/installation';
 import { sha256HexDigest } from '@fleet/work-execution';
@@ -23,6 +23,17 @@ const OWNER = 'fleet-org';
 const REPO_A = 'alpha';
 const NOW = new Date().toISOString();
 const DEADLINE = new Date(Date.parse(NOW) + 45_000).toISOString();
+
+// The tick's own limits (its budget, two seconds for the release of a lease) run on real time, so a slow disk could
+// decide its answer. Here time stands still at the tick's instant: only the work itself decides.
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse(NOW));
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
 
 const dirs: string[] = [];
 afterAll(() => {

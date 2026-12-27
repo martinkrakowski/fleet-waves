@@ -714,6 +714,7 @@ describe('conductor receipts-only acceptance wiring (KF-22b)', () => {
       });
       expect(stale).toEqual({
         outcome: 'rejected',
+        blockerCode: 'stale',
         reason: 'Candidate head or policy revision changed',
         blockerDetails: [{ kind: 'stale', text: 'Candidate head or policy revision changed' }],
       });
@@ -742,6 +743,7 @@ describe('conductor receipts-only acceptance wiring (KF-22b)', () => {
       });
       expect(rejected).toEqual({
         outcome: 'rejected',
+        blockerCode: 'assessment-refused',
         reason: "Assessment is already in terminal state 'rejected'",
         blockerDetails: [{ kind: 'other', text: "Assessment is already in terminal state 'rejected'" }],
       });

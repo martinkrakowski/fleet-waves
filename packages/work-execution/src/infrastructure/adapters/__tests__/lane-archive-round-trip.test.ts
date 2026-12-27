@@ -359,7 +359,8 @@ describe('a parked lane, archived, released and resumed', { timeout: 30_000 }, (
       expect((await l.git(l.wt, 'diff', '--cached', '--name-only', 'HEAD')).trim()).toBe('');
       expect((await l.git(l.wt, 'status', '--porcelain')).trim().split('\n').map((line) => line.trim())).toEqual(['D committed.txt', 'D k.log']);
     }
-  });
+    // Two whole rounds with a refusal in each: about two thousand processes, the longest case of this file by far.
+  }, 120_000);
 
   /** A lane with a committed file of twelve lines, its second line edited, and tracked edits of two other files. */
   async function editedLane(withArchive: boolean) {

@@ -20,7 +20,8 @@ import { preserveParkedWorktree } from './park-preserve.js';
 import { classifyPark } from '../../../domain/park-class.js';
 import { decideConductorReviewOutcome, } from '../../../domain/lane-run-decider.js';
 import { buildLaneRunStepKey, laneRunParkLabelKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
-import { autoParkLabel, citationClearedAtLatestReviewHead, escalationRefusalOf, parkLabelOf, seatParkCountOf } from '../../../domain/park-label.js';
+import type { ParkDetailCode } from '../../../domain/park-label.js';
+import { autoParkLabel, citationClearedAtLatestReviewHead, escalationRefusalOf, parkDetailCodeOf, parkLabelOf, seatParkCountOf } from '../../../domain/park-label.js';
 import { CI_UNREADABLE_COUNT_CAP, ciUnreadableCountOf, laneRunFixRoundLimitOf, resolveLaneRunProvenance } from '../../../domain/lane-run-records.js';
 import { readBoundedDenseArray } from '../../../domain/plain-record-reads.js';
 import { canEnterLaneRunState, checkParkEscalation, workOrderReleaseFor } from '../../../domain/lane-run-transitions.js';
@@ -253,6 +254,7 @@ export async function raiseParkNotice(
     }
     const parkedFindings = record.parked?.findings;
     const causes = await parkCausesFor(ctx, record, reason);
+    const noticeQualifier = await noticeQualifierOf(ctx, record.runId, reason, qualifier);
     const parkRequest: LaneRunParkRequest = {
       key,
       projectId: workOrder.projectId,
@@ -260,7 +262,7 @@ export async function raiseParkNotice(
       runId: record.runId,
       reason,
       parkCount: record.parkCount,
-      ...(qualifier === null ? {} : { qualifier }),
+      ...(noticeQualifier === null ? {} : { qualifier: noticeQualifier }),
       ...(reason === 'blocker-after-round-2' && parkedFindings !== undefined && parkedFindings !== null && parkedFindings.length > 0
         ? { findings: parkedFindings }
         : {}),
@@ -611,12 +613,35 @@ export async function recordProviderRefusal(
   }
 }
 
+/**
+ * Journal the detail code of a park on a park-label key of its own, so the notice and the status view can name it.
+ * Best effort: a refused or throwing write never fails the park.
+ */
+async function recordParkDetail(ctx: AdvanceStepContext, request: AdvanceLaneRunRequest, detail: ParkDetailCode): Promise<void> {
+  try {
+    const built = laneRunParkLabelKey(request.runId, ctx.deps.newUlid());
+    if (built.ok && (await appendRunIntent(ctx, request, built.key, null)) === null) {
+      await appendRunResult(ctx, request, built.key, 'completed', 'park-labelled', detail);
+    }
+  } catch {
+    // The record is advisory: the park stands without it.
+  }
+}
+
+/** The code the notice carries: the park's qualifier, else the detail journalled for a CI park. */
+async function noticeQualifierOf(ctx: AdvanceStepContext, runId: string, reason: LaneRunParkReason, qualifier: string | null): Promise<string | null> {
+  return qualifier === null && reason === 'ci-failed-no-rounds'
+    ? parkDetailCodeOf(await ctx.deps.runJournal.listForRun(runId), runId)
+    : qualifier;
+}
+
 export async function performPark(ctx: AdvanceStepContext,
   record: LaneRunRecord,
   reason: LaneRunParkReason,
   qualifier: string | null,
   parkedFrom: LaneRunStateValue,
   request: AdvanceLaneRunRequest,
+  detail?: ParkDetailCode,
 ): Promise<AdvanceLaneRunResult> {
   // RV3 (req d): a park caused by review findings carries the non-empty
   // bounded findings that caused it; `findings: []` is refused at the domain
@@ -669,6 +694,9 @@ export async function performPark(ctx: AdvanceStepContext,
     return refusedResult(appended);
   }
   await recordAutoParkLabel(ctx, request, reason);
+  if (detail !== undefined) {
+    await recordParkDetail(ctx, request, detail);
+  }
   if (reason === 'escalation-seat-unavailable') {
     await recordEscalationRefusal(ctx, request, 'escalation-seat-unconfigured');
   }

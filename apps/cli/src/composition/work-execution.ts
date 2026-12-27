@@ -332,6 +332,8 @@ export interface ComposeExecutionInput {
     attempt: AttemptRecord,
     hosts: FleetInstallationModel['hosts'] | undefined,
   ) => 'edit-only' | 'not-edit-only' | 'unknown';
+  /** Whether a seat of this tool may run shell commands on the host it is dispatched on. */
+  readonly runnerCommandModeOf: (seatTool: 'opencode' | 'agy') => 'edit-only' | 'commands-allowed';
   readonly readJsonRecord: typeof readJsonRecord;
 }
 
@@ -413,6 +415,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     briefAuthoring,
     forgeAction,
     editOnlyModeOf,
+    runnerCommandModeOf,
     readJsonRecord,
   } = input;
 
@@ -464,10 +467,12 @@ export function composeExecution(input: ComposeExecutionInput) {
           kind: blocker.kind,
           text: blocker.text,
         })),
+        ...(result.blockerCode === undefined ? {} : { blockerCode: result.blockerCode }),
       };
     }
     return {
       outcome: 'rejected' as const,
+      blockerCode: result.outcome === 'stale' ? 'stale' : 'assessment-refused',
       reason: result.reason,
       blockerDetails: [{ kind: result.outcome === 'stale' ? ('stale' as const) : ('other' as const), text: result.reason }],
     };
@@ -1161,6 +1166,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       // SR5a: `firstPassSeat auto` commits the first-pass seat and its ticket
       // through the installation's seat policy before the brief is placed.
       commitSeatSelection,
+      runnerCommandModeOf,
     }),
     reserveExecutionCapacity: new ReserveExecutionCapacityUseCase({
       journal: executionJournal,

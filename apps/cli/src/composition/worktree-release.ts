@@ -19,6 +19,7 @@ import {
   type AttemptRunnerRecord,
   type ExecutorForRecordedHostResult,
   type LaneArchivePort,
+  type ParkedWorktreeRemotePort,
   type ProjectProfileReadPort,
   type ReleaseParkedWorktreesDependencies,
 } from '@fleet/work-execution';
@@ -55,6 +56,16 @@ export function buildWorktreeRelease(input: WorktreeReleaseInput): ReleaseParked
     isProxy: types.isProxy,
     storeCallTimeoutMs: WORKTREE_RELEASE_CALL_TIMEOUT_MS,
   });
+}
+
+/** The remote tip of a run branch, read only: the adapter's push is not handed out. */
+export type RemoteBranchHeadRead = NonNullable<ParkedWorktreeRemotePort['readRemoteBranchHead']>;
+
+export function buildRemoteBranchHeadRead(
+  input: Pick<WorktreeReleaseInput, 'executorForRecordedHost' | 'profileRead'>,
+): RemoteBranchHeadRead {
+  const remote = new ParkedWorktreeRemoteAdapter(input);
+  return (request) => remote.readRemoteBranchHead(request);
 }
 
 /** The lane archive the policy switches on (`policy.conductor.reaper.archive.lanes`), or null when it is off. */

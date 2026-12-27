@@ -2,7 +2,7 @@
 
 import { resolveShellTestRunner } from '../shell-test-runner-opt-in.js';
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
-import type { PrepareFixAttemptRequest, PrepareFixAttemptResult } from '../../ports/in/PrepareFixAttemptPort.in-port.js';
+import type { FreezeFixBrief, PrepareFixAttemptRequest, PrepareFixAttemptResult } from '../../ports/in/PrepareFixAttemptPort.in-port.js';
 import type { PrepareBriefPackageResult } from '../../ports/in/PrepareBriefPackagePort.in-port.js';
 import type { PrepareBriefPackageUseCaseRequest } from '../PrepareBriefPackageUseCase.use-case.js';
 import type {
@@ -20,6 +20,7 @@ import { REVIEW_JOB_DEADLINE_MAX_SECONDS } from '../../ports/out/ReviewJobPort.o
 import type { ReviewJobExit, ReviewJobPort, ReviewJobStatusResult } from '../../ports/out/ReviewJobPort.out-port.js';
 import type { AttemptRecord, AttemptRunnerRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { HandoverFinding, RenderHandoverBriefInput } from '../../../domain/lane-run-handover.js';
+import { withoutEditOnlyInstruction } from '../../../domain/edit-only-instruction.js';
 import { ciIssueFindingsOf, isRenderableHandoverPath, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
 import { diffCheckRefusalOf } from '../../../domain/lane-diff-check.js';
 import { fixProofCommandsOf } from '../../../domain/fix-proof-commands.js';
@@ -232,12 +233,19 @@ function secondReviewSeatOf(
     }
   }
   const usedModels: string[] = [];
+  // Each attempt has its own assessment: after a fix round that changed nothing, an earlier round's review of the
+  // head is not in this one, so it uses up no seat.
+  const head = attemptRecords.at(-1)?.artifacts?.headCommit;
+  const unchangedHead = head !== undefined && attemptRecords.slice(0, -1).some((attempt) => attempt?.artifacts?.headCommit === head);
   for (const entry of entries) {
     if (entry.kind !== 'intent' || entry.runId !== record.runId || entry.key === null) {
       continue;
     }
     const parsed = parseLaneRunKey(entry.key);
     if (parsed === null || parsed.kind !== 'step' || parsed.step !== 'code-review' || parsed.head12 !== head12) {
+      continue;
+    }
+    if (unchangedHead && parsed.round < record.round) {
       continue;
     }
     const final = finalReasonByKey.get(entry.key);
@@ -1113,7 +1121,7 @@ export async function performReview(
   // handover without one yields no extract.
   let reservedScope: ReviewReservedScope | undefined;
   if (decision.step !== 'brief-check' && frozen.kind === 'verified') {
-    const original = latest.kind === 'fix' ? originalBriefOf(frozen.prose) : frozen.prose;
+    const original = latest.kind === 'fix' ? originalBriefOf(frozen.prose) : withoutEditOnlyInstruction(frozen.prose, frozen.manifest);
     reservedScope = original === null ? undefined : reviewReservedScopeOf(original, frozen.manifest);
   }
   // Owner decision 2026-12-15: a code-review at round >= 1 is scoped.
@@ -2923,15 +2931,17 @@ async function fixPrepareProofCommandsStep(
  * prose verbatim; round 2 extracts the previous handover's original
  * section. KF-28: when the verified prose is a cancelled fix attempt's
  * handover, it is a handover too — the original brief is extracted from it
- * even though the prior itself is not a fix attempt.
+ * even though the prior itself is not a fix attempt. The edit-only instruction
+ * of the prior's brief is left out: the prepare adds it for the seat of this attempt.
  */
 async function fixPrepareOriginalBriefStep(
   shared: FixPrepareWired,
   prior: AttemptRecord,
   prose: string,
+  manifest: Record<string, unknown>,
   trustedHandover: AttemptRecord | null,
 ): Promise<FixPrepareStepOutcome<string>> {
-  const originalBrief = trustedHandover === null && prior.kind !== 'fix' ? prose : originalBriefOf(prose);
+  const originalBrief = trustedHandover === null && prior.kind !== 'fix' ? withoutEditOnlyInstruction(prose, manifest) : originalBriefOf(prose);
   if (originalBrief === null) {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-original-brief') };
   }
@@ -3050,8 +3060,8 @@ function unexpressibleFixSeatsField(
 }
 
 /**
- * Steps 18–23: mint the fix attempt id and journal its intent, place the
- * brief package, prepare the fix attempt, save the record and append the
+ * Steps 18–23: mint the fix attempt id and journal its intent, prepare the
+ * fix attempt (which places the brief package for its seat), save the record and append the
  * completed result — in EXACTLY `performPrepare`'s order. This is the
  * terminal step: it always returns the step's result.
  */
@@ -3067,8 +3077,8 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
   if (intentRefusal !== null) {
     return refusedResult(intentRefusal);
   }
-  // KF-6: place the fix round's brief package from the prior attempt's
-  // frozen manifest before preparing the fix attempt. The handover text is
+  // KF-6: the fix round's brief package is built from the prior attempt's
+  // frozen manifest and placed before the fix attempt is saved. The handover text is
   // the prose; it is never journalled and never stored anywhere but the
   // brief package. KF-21b: built from the digest-verified manifest read
   // above.
@@ -3095,17 +3105,26 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
   if (shared.gathered.facts.seatEscalated === true) {
     return refusePrepared('prepare-fix-refused');
   }
-  let briefResult: PrepareBriefPackageResult;
-  try {
-    briefResult = await shared.ports.prepareBrief.prepareBriefPackage(briefRequest);
-  } catch {
-    briefResult = { outcome: 'rejected', reason: 'prepare-refused' };
-  }
-  if (briefResult.outcome !== 'prepared') {
-    // CB6: the journalled detail names the closed rejection category, so the
-    // journal never has to be parsed to learn why the brief was refused.
-    return refusePrepared(prepareBriefRejectionDetail(briefResult.reason));
-  }
+  // The fix seat decides what the brief says about shell commands, so the brief is frozen inside the prepare, once
+  // the seat is final and before the attempt is saved.
+  let briefRejection: string | null = null;
+  const freezeBrief: FreezeFixBrief = async (seatTool) => {
+    let briefResult: PrepareBriefPackageResult;
+    try {
+      const runnerTool = seatTool === null ? {} : { runnerTool: seatTool };
+      briefResult = await shared.ports.prepareBrief.prepareBriefPackage({ ...briefRequest, ...runnerTool });
+    } catch {
+      briefResult = { outcome: 'rejected', reason: 'prepare-refused' };
+    }
+    if (briefResult.outcome !== 'prepared') {
+      // CB6: the journalled detail names the closed rejection category, so the
+      // journal never has to be parsed to learn why the brief was refused.
+      briefRejection = prepareBriefRejectionDetail(briefResult.reason);
+      return { outcome: 'refused', reason: briefRejection };
+    }
+    const { briefDigest, prosePath } = briefResult.prepared;
+    return { outcome: 'frozen', briefDigest, briefPackagePath: prosePath };
+  };
   const noOpSeatIndexes = noOpFixSeatIndexesOf(
     shared.gathered.attemptRecords,
     input.entries,
@@ -3114,17 +3133,18 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
   );
   const fixRequest: PrepareFixAttemptRequest = {
     ...briefFixRequest,
-    briefDigest: briefResult.prepared.briefDigest,
-    briefPackagePath: briefResult.prepared.prosePath,
     ...(noOpSeatIndexes.length > 0 ? { noOpSeatIndexes } : {}),
     // The use case selects the seat again, so it has to skip the same seats.
     ...unexpressibleFixSeatsField(shared),
   };
   let prepared: PrepareFixAttemptResult;
   try {
-    prepared = await shared.ports.fixPort.prepareFixAttempt(fixRequest);
+    prepared = await shared.ports.fixPort.prepareFixAttempt(fixRequest, freezeBrief);
   } catch {
     prepared = { outcome: 'refused', reason: 'prepare-refused' };
+  }
+  if (briefRejection !== null) {
+    return refusePrepared(briefRejection);
   }
   if (prepared.outcome !== 'prepared' || prepared.attempt.id !== fixRequest.fixAttemptId) {
     return refusePrepared('prepare-fix-refused');
@@ -3154,7 +3174,7 @@ async function fixDispatchStep(shared: FixPrepareWired, input: FixDispatchInput)
  * handover brief from the failure that sent the run to `fixing` — numbered
  * findings from the review receipt, or the gate's reason code — then prepare
  * the fix attempt through `PrepareFixAttemptPort` in EXACTLY `performPrepare`'s
- * order (intent, brief, port call, record save, result). The rendered `text` is never
+ * order (intent, port call with the brief inside it, record save, result). The rendered `text` is never
  * journalled and never stored here beyond the brief package: the fix use case renders the brief it
  * dispatches from `numberedFixes`. `refuse` is `performPrepare`'s local
  * refusal, so a refusal journals its intent (null minted id) and result under
@@ -3221,7 +3241,7 @@ export async function performFixPrepare(ctx: AdvanceStepContext,
   if (proof.status === 'refused') {
     return proof.result;
   }
-  const original = await fixPrepareOriginalBriefStep(wired, context.prior, briefRead.value.prose, verified.value.trustedHandover);
+  const original = await fixPrepareOriginalBriefStep(wired, context.prior, briefRead.value.prose, verified.value.manifest, verified.value.trustedHandover);
   if (original.status === 'refused') {
     return original.result;
   }
