@@ -166,11 +166,28 @@ export type ChainBaseAssessment =
   | { readonly action: 'rebuild'; readonly voided: CandidateChain; readonly rebuildFromSha: string };
 
 /**
+ * The chain once its head has landed: the next record becomes the head, so it
+ * is copied without its parent. Only a parent that is the landed head is
+ * cleared: a record that names another candidate is passed on unchanged, so
+ * validation still refuses it. The input is never changed, and a next entry
+ * that is not an object is passed on as it is.
+ */
+function remainingAfterHead(chain: CandidateChain, landed: CandidateRecord): CandidateChain {
+  const remaining = chain.slice(1);
+  const next = remaining[0];
+  if (typeof next === 'object' && next !== null && next.parentCandidateId === landed.id) {
+    remaining[0] = { ...next, parentCandidateId: null };
+  }
+  return remaining;
+}
+
+/**
  * Assess a chain against the observed base sha. Refuses when the chain is not
  * a non-empty array or the observed base sha is malformed. When the observed
  * base is the head's base the chain is intact; when it is the head's result
- * the head has landed and the rest of the chain still holds; otherwise the
- * whole chain must be rebuilt from the observed base.
+ * the head has landed and the rest of the chain still holds, with the next
+ * record as its parentless head; otherwise the whole chain must be rebuilt
+ * from the observed base.
  */
 export function assessChainAgainstBase(chain: CandidateChain, observedBaseSha: string): ValidationResult<ChainBaseAssessment> {
   if (!Array.isArray(chain) || chain.length === 0) {
@@ -187,7 +204,7 @@ export function assessChainAgainstBase(chain: CandidateChain, observedBaseSha: s
     return accepted({ action: 'intact' });
   }
   if (observedBaseSha === head.resultSha) {
-    return accepted({ action: 'advance', landed: head, remaining: chain.slice(1) });
+    return accepted({ action: 'advance', landed: head, remaining: remainingAfterHead(chain, head) });
   }
   return accepted({ action: 'rebuild', voided: [...chain], rebuildFromSha: observedBaseSha });
 }

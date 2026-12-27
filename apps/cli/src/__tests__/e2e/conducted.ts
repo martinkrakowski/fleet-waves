@@ -246,8 +246,8 @@ export interface ConductedFixture extends E2eFixture {
    * `start` over the second brief request. Present only with `secondRun`.
    */
   readonly startSecond?: (tier: 1 | 2, extraArgs?: readonly string[]) => Promise<CliRunResult>;
-  /** One `conductor run --live --once` pass through the CLI (60 s abort). */
-  readonly runPass: (extraArgs?: readonly string[]) => Promise<CliRunResult>;
+  /** One `conductor run --live --once` pass through the CLI, aborted after `limitMs` (60 s at most, and by default). */
+  readonly runPass: (extraArgs?: readonly string[], limitMs?: number) => Promise<CliRunResult>;
   /**
    * Q1c: record one completed passing verification receipt per
    * `acceptanceChecks` name at the latest attempt's collected head through
@@ -1425,9 +1425,9 @@ export async function startConductedFixture(
       return { code, ...takeOutput() };
     };
 
-    const runPass = async (extraArgs: readonly string[] = []): Promise<CliRunResult> => {
+    const runPass = async (extraArgs: readonly string[] = [], limitMs = 60000): Promise<CliRunResult> => {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 60000);
+      const timer = setTimeout(() => controller.abort(), Math.min(60000, limitMs));
       try {
         const code = await runCli(
           ['conductor', 'run', '--live', '--once', ...extraArgs],
