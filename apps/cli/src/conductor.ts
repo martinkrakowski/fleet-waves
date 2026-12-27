@@ -116,6 +116,7 @@ import {
   findConductorSubcommand,
 } from './conductor-subcommands.js';
 import { ArchiveBundleGate, runArchiveBundle } from './conductor-archive-bundle.js';
+import { maybeRunReaperRepairs } from './conductor-reaper-pass.js';
 import {
   WORKTREE_GC_DEADLINE_MS,
   WORKTREE_GC_CALL_TIMEOUT_MS,
@@ -1581,14 +1582,25 @@ async function runCommand(
           markAdvancedRunsQuietly(runtime.telemetry.mark, result.runs);
           reportNewAttention(io, seenAttention, result.attention);
           reportInstallationTrust(io, options);
+          const mode = flags.dryRun ? 'dry-run' : 'live';
           if (!flags.dryRun) {
             await maybeCleanUpMerged(io, runtime, options, driver.policy.reaper, worktreeGate, result);
           }
+          await maybeRunReaperRepairs({
+            io,
+            runtime,
+            reaper: driver.policy.reaper,
+            stateDir: options.stateDir,
+            gateBusy: worktreeGate.isBusy(Date.parse(nowIso)),
+            mode,
+            nowIso,
+            result,
+          });
           // A `--once` process ends with its pass and could only end after the sweep: `conductor worktrees gc` on a timer does it.
           if (!flags.once) {
-            await maybeSweepWorktrees(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, worktreeGate, result);
+            await maybeSweepWorktrees(mode, io, runtime, options, driver.policy.reaper, worktreeGate, result);
           }
-          maybeBundleArchive(flags.dryRun ? 'dry-run' : 'live', io, runtime, options, driver.policy.reaper, archiveGate);
+          maybeBundleArchive(mode, io, runtime, options, driver.policy.reaper, archiveGate);
           return { stop: false };
         },
       });

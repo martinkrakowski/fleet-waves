@@ -1501,6 +1501,25 @@ export class WorktreeGcGate {
     return this.notDueReason(nowMs, terminal) === null;
   }
 
+  /**
+   * Read-only: true while a sweep of this process runs or the stored lease has
+   * not ended yet (so a `worktrees gc` of another process counts too).
+   */
+  isBusy(nowMs: number): boolean {
+    if (this.inFlight) {
+      return true;
+    }
+    let runningUntilMs = this.runningUntilMs;
+    if (this.store !== undefined) {
+      try {
+        runningUntilMs = this.store.load()?.runningUntilMs ?? 0;
+      } catch {
+        // Keep the last lease this gate read.
+      }
+    }
+    return nowMs < runningUntilMs;
+  }
+
   /** Write this gate's schedule, unless another owner holds the lease (compare-and-swap on the token). */
   private async persist(): Promise<void> {
     try {
