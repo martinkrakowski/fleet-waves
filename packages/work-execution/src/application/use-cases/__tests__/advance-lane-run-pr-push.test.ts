@@ -2059,7 +2059,7 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     });
   }
 
-  it('the matching override receipt carries its minor and nit lines into the Challenge section, and the PR opens', async () => {
+  it('the matching override receipt puts the number of its minors and nits into the Challenge section, and the PR opens', async () => {
     const harness = await openingPrHarness();
     await seedBriefCheckResult(harness, 'review-passed', 'minor-only-findings');
     wireReviewReceipt(harness, () => 'found');
@@ -2068,8 +2068,8 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     expect(harness.forgeRequests).toHaveLength(1);
     const body = harness.forgeRequests[0]!.body;
     expect(body).toContain(CHALLENGE_THIS);
-    expect(body).toContain('- [minor] src/ex.ts:4');
-    expect(body).toContain('- [nit] (no path)');
+    expect(body).toContain('- Minor findings not fixed here: 2\n');
+    expect(body).not.toContain('src/ex.ts');
     // The finding summary text never reaches the body.
     expect(body).not.toContain('a minor note');
   });
@@ -2083,6 +2083,7 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     const body = harness.forgeRequests[0]!.body;
     expect(body).toContain(CHALLENGE_THIS);
     expect(body).not.toContain('- [minor]');
+    expect(body).not.toContain('Minor findings not fixed here');
     expect(body).not.toContain('- [nit]');
   });
 
@@ -2095,6 +2096,7 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     const result = await advance(harness);
     expect(result).toEqual({ outcome: 'acted', step: 'open-pr', key: openPrKey(), result: 'completed', reasonCode: 'pr-opened' });
     expect(harness.forgeRequests[0]!.body).not.toContain('- [minor]');
+    expect(harness.forgeRequests[0]!.body).not.toContain('Minor findings not fixed here');
   });
 
   it('a throwing receipt read contributes no lines and does not prevent opening the PR', async () => {
@@ -2106,10 +2108,11 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     const body = harness.forgeRequests[0]!.body;
     expect(body).toContain(CHALLENGE_THIS);
     expect(body).not.toContain('- [minor]');
+    expect(body).not.toContain('Minor findings not fixed here');
     expect(body).not.toContain('- [nit]');
   });
 
-  it('a receipt mixing a blocker with a minor carries only the minor (display keeps to minor and nit)', async () => {
+  it('a receipt mixing a blocker with a minor counts only the minor (the number keeps to minor and nit)', async () => {
     const harness = await openingPrHarness();
     await seedBriefCheckResult(harness, 'review-passed', 'minor-only-findings');
     wireReviewReceipt(harness, () => 'found', [
@@ -2119,7 +2122,8 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     const result = await advance(harness);
     expect(result).toEqual({ outcome: 'acted', step: 'open-pr', key: openPrKey(), result: 'completed', reasonCode: 'pr-opened' });
     const body = harness.forgeRequests[0]!.body;
-    expect(body).toContain('- [minor] src/ex.ts:4');
+    expect(body).toContain('- Minor findings not fixed here: 1\n');
+    expect(body).not.toContain('src/ex.ts');
     expect(body).not.toContain('src/bad.ts');
   });
 
@@ -2136,9 +2140,10 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     expect(body).toContain(CHALLENGE_THIS);
     expect(body).not.toContain('app/[id]/page.tsx');
     expect(body).not.toContain('- [minor]');
+    expect(body).not.toContain('Minor findings not fixed here');
   });
 
-  it('lists the minor of a pre-merge review that its step passed by its scope', async () => {
+  it('counts the minor of a pre-merge review that its step passed by its scope', async () => {
     const harness = await openingPrHarness();
     const preMergeKey = reviewStepKey('pre-merge');
     await appendIntent(harness, preMergeKey, 'review-seeded-2', NOW);
@@ -2168,7 +2173,8 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     const result = await advance(harness);
     expect(result).toEqual({ outcome: 'acted', step: 'open-pr', key: openPrKey(), result: 'completed', reasonCode: 'pr-opened' });
     const body = harness.forgeRequests[0]!.body;
-    expect(body).toContain('- [minor] src/ex.ts:4');
+    expect(body).toContain('- Minor findings not fixed here: 1\n');
+    expect(body).not.toContain('src/ex.ts');
     expect(body).not.toContain('src/cleared.ts');
   });
 });

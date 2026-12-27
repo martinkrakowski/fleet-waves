@@ -34,9 +34,9 @@ export interface LaneRunPrBodyFrozen {
 }
 
 /**
- * GB1: one carried minor from a minors-only brief-check override receipt.
- * Severity, file path and line only — never a finding summary or reviewer
- * prose.
+ * GB1: one carried minor from a passing review receipt, as the caller hands it
+ * in. Every entry is checked, but the body states only how many there are; the
+ * full list stays in the run's stored receipts.
  */
 export interface LaneRunCarriedMinor {
   readonly severity: 'minor' | 'nit';
@@ -54,7 +54,7 @@ export interface RenderPrBodyInput {
   readonly gate: 'passed' | 'fast-passed';
   readonly reviews: readonly LaneRunPrBodyReview[];
   readonly frozen: LaneRunPrBodyFrozen;
-  /** GB1: the minors carried into the Challenge section; absent or empty renders the body unchanged. */
+  /** GB1: the minors whose number the Challenge section states; absent or empty renders the body unchanged. */
   readonly carriedMinors?: readonly LaneRunCarriedMinor[];
 }
 
@@ -119,7 +119,7 @@ function isCarriedLine(line: unknown): line is number | null {
   return line === null || (typeof line === 'number' && Number.isSafeInteger(line) && line >= 1);
 }
 
-/** A carried minor renders only when its severity, path and line are all in shape; anything else refuses. */
+/** A carried minor counts only when its severity, path and line are all in shape; anything else refuses. */
 function isCarriedMinor(entry: unknown): entry is LaneRunCarriedMinor {
   if (typeof entry !== 'object' || entry === null) {
     return false;
@@ -132,25 +132,21 @@ function isCarriedMinor(entry: unknown): entry is LaneRunCarriedMinor {
   );
 }
 
+/** The caller collects at most this many carried minors, so a full list may stand for more. */
+const CARRIED_MINORS_CALLER_LIMIT = 50;
+
 /**
- * GB1: one Challenge-section line per carried minor, in input order, using the
- * entry's actual severity. A null path renders `(no path)`; a null line omits
- * the `:<line>` suffix.
+ * GB1: one Challenge-section line with the number of carried minors and nits,
+ * and no line for an empty list. The caller stops collecting at its limit, so
+ * from there on the exact number is not known and the line says `50 or more`.
  */
 function carriedMinorLines(minors: readonly LaneRunCarriedMinor[]): string[] {
-  const lines: string[] = [];
-  for (const minor of minors) {
-    if (minor.filePath === null) {
-      lines.push(`- [${minor.severity}] (no path)`);
-      continue;
-    }
-    if (minor.line === null) {
-      lines.push(`- [${minor.severity}] ${minor.filePath}`);
-      continue;
-    }
-    lines.push(`- [${minor.severity}] ${minor.filePath}:${minor.line}`);
+  if (minors.length === 0) {
+    return [];
   }
-  return lines;
+  const count =
+    minors.length >= CARRIED_MINORS_CALLER_LIMIT ? `${CARRIED_MINORS_CALLER_LIMIT} or more` : String(minors.length);
+  return [`- Minor findings not fixed here: ${count}`];
 }
 
 function readFrozenSections(frozen: RenderPrBodyInput['frozen']): LaneRunPrBodyFrozen | null {
@@ -227,7 +223,7 @@ export function renderPrBody(input: RenderPrBodyInput): RenderPrBodyResult {
     return { ok: false, reason: 'secret-shaped' };
   }
 
-  // GB1: the carried minors join the Challenge section after its paragraph;
+  // GB1: the number of carried minors joins the Challenge section after its paragraph;
   // without them the body is byte-identical to the pre-GB1 rendering.
   const body = [
     '## What',

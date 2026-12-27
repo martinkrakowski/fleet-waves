@@ -163,7 +163,7 @@ describe('renderPrBody', () => {
 });
 
 describe('renderPrBody carried minors (GB1)', () => {
-  it('renders one line per carried minor under Challenge this, using its actual severity', () => {
+  it('states only the number of carried minors and never a severity, path or line', () => {
     const result = renderPrBody({
       ...baseInput(),
       carriedMinors: [
@@ -178,23 +178,76 @@ describe('renderPrBody carried minors (GB1)', () => {
       throw new Error('unreachable: expected ok');
     }
     const challenge = result.body.slice(result.body.indexOf('## Challenge this'));
-    expect(challenge).toContain('- [minor] src/ex.ts:4');
-    expect(challenge).toContain('- [nit] src/other.ts:9');
-    expect(challenge).toContain('- [nit] (no path)');
-    expect(challenge).toContain('- [minor] src/no-line.ts');
-    // The lines come after the frozen paragraph, in input order.
-    expect(challenge.indexOf('Revert with the lane rollback script')).toBeLessThan(challenge.indexOf('- [minor] src/ex.ts:4'));
-    expect(challenge.indexOf('- [minor] src/ex.ts:4')).toBeLessThan(challenge.indexOf('- [nit] src/other.ts:9'));
+    // The whole section: the frozen paragraph, then exactly one line.
+    expect(challenge).toBe(
+      '## Challenge this\n\nRevert with the lane rollback script if wrong.\n- Minor findings not fixed here: 4\n',
+    );
+    for (const absent of ['[minor]', '[nit]', 'src/', '(no path)', ':4', ':9']) {
+      expect(result.body).not.toContain(absent);
+    }
   });
 
-  it('without carriedMinors the body is byte-identical to the pre-GB1 rendering; an empty list too', () => {
+  it('says 50 or more at the limit of the caller', () => {
+    const bodyWith = (count: number): string => {
+      const carriedMinors = Array.from({ length: count }, (_value, index) => ({
+        severity: 'minor' as const,
+        filePath: 'src/ex.ts',
+        line: index + 1,
+      }));
+      const result = renderPrBody({ ...baseInput(), carriedMinors });
+      if (!result.ok) {
+        throw new Error('unreachable: expected ok');
+      }
+      return result.body;
+    };
+    expect(bodyWith(49).endsWith('\n- Minor findings not fixed here: 49\n')).toBe(true);
+    expect(bodyWith(50).endsWith('\n- Minor findings not fixed here: 50 or more\n')).toBe(true);
+    expect(bodyWith(51).endsWith('\n- Minor findings not fixed here: 50 or more\n')).toBe(true);
+  });
+
+  it('without carried minors the text is byte for byte the earlier one', () => {
     const plain = renderPrBody(baseInput());
     const withEmpty = renderPrBody({ ...baseInput(), carriedMinors: [] });
     expect(withEmpty).toEqual(plain);
     if (!plain.ok) {
       throw new Error('unreachable: expected ok');
     }
-    expect(plain.body.endsWith('Revert with the lane rollback script if wrong.\n')).toBe(true);
+    expect(plain.body).toBe(
+      [
+        '## What',
+        '',
+        TITLE,
+        '',
+        `Work order: ${WORK_ORDER_ID}`,
+        `Run: ${RUN_ID}`,
+        '',
+        '## Proof',
+        '',
+        'Tier 2; gate passed; rounds 2.',
+        '- code-review round 1: passed (minor 1) — review-model-a',
+        '',
+        '## Hard to undo',
+        '',
+        'Rewrites the lane table in place.',
+        '',
+        '## Assumptions',
+        '',
+        'The journal is the only source of truth.',
+        '',
+        '## Challenge this',
+        '',
+        'Revert with the lane rollback script if wrong.',
+        '',
+      ].join('\n'),
+    );
+  });
+
+  it('still refuses a malformed carried minor', () => {
+    const wellFormed = { severity: 'minor', filePath: 'src/ex.ts', line: 4 };
+    for (const malformed of [null, undefined, 'src/ex.ts', 4, {}, { ...wellFormed, severity: 'major' }]) {
+      expect(renderPrBody({ ...baseInput(), carriedMinors: [wellFormed, malformed] as never }))
+        .toEqual({ ok: false, reason: 'invalid-review' });
+    }
   });
 
   it.each([
@@ -220,13 +273,17 @@ describe('renderPrBody carried minors (GB1)', () => {
       .toEqual({ ok: false, reason: 'secret-shaped' });
   });
 
-  it('refuses too-long when the carried lines push the body past the cap', () => {
+  it('stays short however many carried minors with long paths it is given', () => {
     const carriedMinors = Array.from({ length: 220 }, (_value, index) => ({
       severity: 'minor' as const,
       filePath: 'src/' + String(index).padStart(3, '0') + '/' + 'a'.repeat(291),
       line: index + 1,
     }));
+    const plain = renderPrBody(baseInput());
+    if (!plain.ok) {
+      throw new Error('unreachable: expected ok');
+    }
     expect(renderPrBody({ ...baseInput(), carriedMinors }))
-      .toEqual({ ok: false, reason: 'too-long' });
+      .toEqual({ ...plain, body: plain.body + '- Minor findings not fixed here: 50 or more\n' });
   });
 });

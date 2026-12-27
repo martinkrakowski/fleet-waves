@@ -857,7 +857,9 @@ describe('RV3: the WB5a-store-c saved minor-only FAIL receipt end to end', () =>
     const forgeRequest = harness.forgeRequests[0] as unknown as { body?: string };
     const prBody = forgeRequest.body ?? '';
     expect(prBody).toContain('## Challenge this');
-    expect(prBody).toContain(`- [minor] ${WB5A_FILE_PATH}:840`);
+    // The code review and the pre-merge review each carry it, and each counts.
+    expect(prBody).toContain('- Minor findings not fixed here: 2\n');
+    expect(prBody).not.toContain(WB5A_FILE_PATH);
     expect(prBody).not.toContain('symlink or oversized file');
   });
 
@@ -1264,7 +1266,8 @@ describe('RV3: the WB5a-store-c saved minor-only FAIL receipt end to end', () =>
     const result = await advance(productionHarness);
     expect(result).toMatchObject({ step: 'open-pr', reasonCode: 'pr-opened' });
     const prBody = (productionHarness.forgeRequests[0] as unknown as { body?: string }).body ?? '';
-    expect(prBody).toContain(`- [minor] ${WB5A_FILE_PATH}:840`);
+    expect(prBody).toContain('- Minor findings not fixed here: 1\n');
+    expect(prBody).not.toContain(WB5A_FILE_PATH);
     expect(prBody).not.toContain('symlink or oversized file');
   });
 });
