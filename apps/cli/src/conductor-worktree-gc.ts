@@ -53,6 +53,11 @@ export const WORKTREE_GC_DEADLINE_MS = 45_000;
 /** Most gate-job directories one driver-scheduled sweep removes (they are small; the bound keeps the host call short). */
 export const GATE_JOB_GC_MAX_REMOVALS = 200;
 /**
+ * Most gate-job directories one `worktrees gc` command removes, over all hosts (the most a sweep takes). It is shared
+ * evenly between the hosts, and each host pass also ends by itself at half its call budget, whichever comes first.
+ */
+export const GATE_JOB_GC_COMMAND_MAX_REMOVALS = 5_000;
+/**
  * The hosts whose clones the automatic orphan pass scans: the lane host only. Runs recorded on the retired midnight
  * host are never judged here (only the manual `worktrees orphans` command reaches that clone).
  */
@@ -229,6 +234,8 @@ export interface WorktreeGcInput {
   readonly renewFor?: (leaseMs: number) => Promise<boolean>;
   /** How often the release pass renews its lease; tests only (production: 5 minutes). */
   readonly releaseHeartbeatMs?: number;
+  /** The gate-job removal bound of a bounded sweep; absent: the driver's `GATE_JOB_GC_MAX_REMOVALS`. */
+  readonly gateJobMaxRemovals?: number;
   /** Skip the gate-job directory sweep (a later batch of a command that has already run it). */
   readonly skipGateJobs?: boolean;
   /** True for every batch after the first of a manual sweep: the release and extra-root passes run once per command. */
@@ -615,7 +622,7 @@ export async function sweepWorktrees(input: WorktreeGcInput): Promise<WorktreeGc
     (input.deadlineAtMs === undefined || Date.now() < input.deadlineAtMs) &&
     (input.renew === undefined || (await input.renew()))
   ) {
-    gateJobs = await sweepGateJobDirs(runtime, reaper, dryRun, input.maxRemovals === undefined ? 1000 : GATE_JOB_GC_MAX_REMOVALS, input.hold, input.renew);
+    gateJobs = await sweepGateJobDirs(runtime, reaper, dryRun, input.maxRemovals === undefined ? 1000 : (input.gateJobMaxRemovals ?? GATE_JOB_GC_MAX_REMOVALS), input.hold, input.renew);
   }
   // Owner attention comes last, after every removal pass, and stops at the sweep's deadline.
   let alertedRefusals: readonly WorktreeGcRefusalOutcome[] | undefined;
@@ -1851,6 +1858,7 @@ export async function sweepInBatches(input: {
       skipParkedRelease: batch > 0,
       // One gate-job sweep per command, so what a command removes is bounded however many batches it runs.
       skipGateJobs: total !== null && total.gateJobs !== null,
+      gateJobMaxRemovals: GATE_JOB_GC_COMMAND_MAX_REMOVALS,
       renewFor: async (ms) => (input.shouldStop?.() === true ? false : input.gate.renew(Date.parse(input.nowIso()), ms)),
       deadlineAtMs: Date.now() + WORKTREE_GC_MANUAL_BATCH_MS - WORKTREE_GC_PRE_DEADLINE_MS,
       skipRunIds: [...new Set([...memoSkips, ...(total?.refusedRunIds ?? [])])].slice(0, 4096),
