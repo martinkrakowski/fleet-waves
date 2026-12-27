@@ -14,6 +14,10 @@ const samples: ReadonlyArray<{
     value: `Bearer ${'a'.repeat(24)}`,
   },
   {
+    rule: 'basic-credential',
+    value: `Authorization: ${'Basic'} ${'A'.repeat(24)}`,
+  },
+  {
     rule: 'github-token',
     value: `gh${'p_'}${'A'.repeat(30)}`,
   },
@@ -104,7 +108,7 @@ describe('orchestrator redaction', () => {
     for (const sample of samples) {
       const result = redactOrchestratorText(sample.value, 4096);
 
-      expect(result.text).not.toContain(sample.value);
+      expect(result.text).not.toContain(sample.value.replace('Authorization: ', ''));
       expect(result.text).toContain(`[redacted:${sample.rule}]`);
       expect(result.redactions).toBeGreaterThan(0);
       expect(result.truncated).toBe(false);
@@ -229,5 +233,84 @@ describe('orchestrator redaction', () => {
         truncated: true,
       });
     }
+  });
+
+  // Built from parts so that no credential shape is written in this file.
+  const hidden = ['opaque', 'value', '4821'].join('-');
+  const encoded = Buffer.from(['user', hidden].join(':')).toString('base64');
+  const password = ['pass', 'word'].join('');
+  const token = ['to', 'ken'].join('');
+  const secret = ['sec', 'ret'].join('');
+  const apiKey = ['api', 'key'].join('_');
+
+  it('redacts a quoted name and its quoted value', () => {
+    for (const [value, expected] of [
+      [`"${password}": "${hidden}"`, '[redacted:password-assignment]'],
+      [`{"${token}":"${hidden}"}`, '{[redacted:token-assignment]}'],
+      [`'${token}': '${hidden}'`, '[redacted:token-assignment]'],
+      [`"${password}" : "two ${hidden}" kept`, '[redacted:password-assignment] kept'],
+      [`"${apiKey}"="${hidden}"`, '[redacted:secret-env-assignment]'],
+    ] as const) {
+      expect(redactOrchestratorText(value, 4096)).toEqual({ text: expected, redactions: 1, truncated: false });
+    }
+  });
+
+  it('treats a quoted token count like the unquoted one', () => {
+    const count = ['input', 'Tokens'].join('');
+    for (const value of [`${count}: 1234`, `"${count}": 1234`]) {
+      expect(redactOrchestratorText(value, 4096).text).toBe('[redacted:token-assignment]');
+    }
+  });
+
+  it('redacts secret, client secret and api key names before a colon', () => {
+    const names = [
+      secret,
+      `client_${secret}`,
+      apiKey,
+      apiKey.replace('_', ''),
+      apiKey.replace('_', '-'),
+      ['access', 'key'].join('_'),
+      ['private', 'key'].join('_'),
+      [secret, 'key'].join('_'),
+    ];
+    for (const name of names) {
+      for (const value of [`${name}: ${hidden}`, `"${name}": "${hidden}"`, `'${name}': '${hidden}'`]) {
+        expect(redactOrchestratorText(value, 4096).text).toBe('[redacted:secret-env-assignment]');
+      }
+    }
+  });
+
+  it('redacts basic credentials', () => {
+    const scheme = 'Basic';
+    for (const [value, expected] of [
+      [`Authorization: ${scheme} ${encoded}`, 'Authorization: [redacted:basic-credential]'],
+      [`"Authorization": "${scheme} ${encoded}"`, '"Authorization": "[redacted:basic-credential]"'],
+      [`Proxy-Authorization=${scheme} ${encoded}`, 'Proxy-Authorization=[redacted:basic-credential]'],
+    ] as const) {
+      expect(redactOrchestratorText(value, 4096).text).toBe(expected);
+    }
+    const overlong = `Authorization: ${scheme} ${'A'.repeat(513)}`;
+    expect(redactOrchestratorText(overlong, 4096).text).toBe('[redacted:basic-credential]');
+  });
+
+  it('leaves ordinary prose with a colon as it is', () => {
+    for (const value of [
+      'key: value',
+      '"key": "value"',
+      'the primary key: the run id',
+      'monkey: banana',
+      'a Basic understanding of the layout',
+      'note "quoted": text',
+      `an unpaired quote ${secret}': kept`,
+    ]) {
+      expect(redactOrchestratorText(value, 4096)).toEqual({ text: value, redactions: 0, truncated: false });
+    }
+  });
+
+  it('an overlong quoted name fails closed', () => {
+    const name = `${'a'.repeat(1025)}${token}`;
+    const result = redactOrchestratorText(`before "${name}": "${hidden}" after`, 4096);
+
+    expect(result).toEqual({ text: '[redacted:secret-env-assignment]', redactions: 1, truncated: false });
   });
 });

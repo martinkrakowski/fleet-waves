@@ -21,6 +21,8 @@ export interface OrchestratorRedactionRule {
   readonly assignment?: boolean;
   /** The assignment name that this rule redacts. */
   readonly assignmentName?: RegExp;
+  /** The names that count before a colon; absent means `assignmentName` counts there too. */
+  readonly colonName?: RegExp;
   /** Whether an overlong assignment name makes this rule fail the whole text closed. */
   readonly failOnLongName?: boolean;
   /** The match starts a URL whose credential fields are consumed by the bounded URL scanner. */
@@ -53,6 +55,7 @@ function frozenAssignmentRule(
   namePattern: RegExp,
   failOnLongName = true,
   operatorPattern: RegExp = /(?==)/,
+  colonName?: RegExp,
 ): OrchestratorRedactionRule {
   return Object.freeze({
     name,
@@ -60,6 +63,7 @@ function frozenAssignmentRule(
     assignment: true,
     assignmentName: Object.freeze(namePattern),
     failOnLongName,
+    ...(colonName === undefined ? {} : { colonName: Object.freeze(colonName) }),
   });
 }
 
@@ -74,6 +78,12 @@ function frozenCredentialUrlRule(name: string, pattern: RegExp): OrchestratorRed
  */
 export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] = Object.freeze([
   frozenRule('bearer-token', /\bBearer[ \t]{1,64}[A-Za-z0-9._~+/=-]{8,512}/i, /[A-Za-z0-9._~+/=-]/),
+  // Only after an authorization header name, so the plain word "basic" stays.
+  frozenRule(
+    'basic-credential',
+    /(?<=\bAuthorization["']?[ \t]{0,8}[:=][ \t]{0,8}["']?)Basic[ \t]{1,64}[A-Za-z0-9+/=_-]{4,512}/i,
+    /[A-Za-z0-9+/=_-]/,
+  ),
   frozenRule('github-token', /\bgh[pousr]_[A-Za-z0-9]{20,512}/, /[A-Za-z0-9]/),
   frozenRule('github-fine-grained-token', /\bgithub_pat_[A-Za-z0-9_]{20,1024}/, /[A-Za-z0-9_]/),
   frozenRule('aws-access-key', /\bAKIA[0-9A-Z]{16}/, /[0-9A-Z]/),
@@ -96,7 +106,15 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   ),
   frozenRule('agy-oauth-file', new RegExp(`\\bantigravity-${'oauth'}-token\\b`, 'i')),
   frozenAssignmentRule('opencode-server-password', /^OPENCODE_SERVER_PASSWORD$/, false),
-  frozenAssignmentRule('secret-env-assignment', /(?:TOKEN|SECRET|PASSWORD|KEY)/i),
+  // Before a colon only compound key names count, so `key: value` in prose
+  // stays; password and token names before a colon have their own rules below.
+  frozenAssignmentRule(
+    'secret-env-assignment',
+    /(?:TOKEN|SECRET|PASSWORD|KEY)/i,
+    true,
+    /(?=[=:])/,
+    /(?:SECRET|api[_-]?key|access_key|private_key|secret_key)/i,
+  ),
   frozenAssignmentRule('password-assignment', /PASSWORD/i, true, /(?=[=:])/),
   frozenAssignmentRule('token-assignment', /TOKEN/i, true, /(?=[=:])/),
   frozenCredentialUrlRule('basic-auth-url', /:\/\//),
@@ -151,8 +169,14 @@ function isAssignmentNameCharacter(character: string): boolean {
   return /[A-Za-z0-9_.-]/.test(character);
 }
 
+/** Whether a character opens or closes a quoted assignment name. */
+function isQuote(character: string): boolean {
+  return character === '"' || character === "'";
+}
+
 /**
- * Reads the bounded name before one equals sign. A name longer than the bound
+ * Reads the bounded name before one operator, bare or in one pair of matching
+ * quotes; a quoted name starts at its opening quote. A name longer than the bound
  * is marked overlong so a sensitive-assignment rule can fail the text closed.
  */
 function readAssignmentHeader(text: string, equalsIndex: number): AssignmentHeader {
@@ -162,6 +186,8 @@ function readAssignmentHeader(text: string, equalsIndex: number): AssignmentHead
     index -= 1;
     spaces += 1;
   }
+  const closing = isQuote(text.charAt(index)) ? text.charAt(index) : '';
+  index -= closing.length;
   const nameEnd = index + 1;
   let nameLength = 0;
   while (index >= 0 && isAssignmentNameCharacter(text.charAt(index))) {
@@ -171,7 +197,9 @@ function readAssignmentHeader(text: string, equalsIndex: number): AssignmentHead
       return { name: '', nameStart: index + 1, valueStart: equalsIndex + 1, overlong: true };
     }
   }
-  const nameStart = index + 1;
+  const unmatched = closing !== '' && text.charAt(index) !== closing;
+  const name = unmatched ? '' : text.slice(index + 1, nameEnd);
+  const nameStart = index + 1 - closing.length;
   let valueStart = equalsIndex + 1;
   let valueSpaces = 0;
   while (valueStart < text.length && (text.charAt(valueStart) === ' ' || text.charAt(valueStart) === '\t')) {
@@ -179,7 +207,7 @@ function readAssignmentHeader(text: string, equalsIndex: number): AssignmentHead
     valueSpaces += 1;
   }
   return {
-    name: text.slice(nameStart, nameEnd),
+    name,
     nameStart,
     valueStart,
     overlong: spaces > MAX_ASSIGNMENT_SPACES || valueSpaces > MAX_ASSIGNMENT_SPACES,
@@ -446,7 +474,7 @@ function assignmentStep(rule: OrchestratorRedactionRule, text: string, match: Re
     }
     return skipStep(match);
   }
-  const namePattern = rule.assignmentName;
+  const namePattern = text.charAt(match.index) === ':' ? (rule.colonName ?? rule.assignmentName) : rule.assignmentName;
   if (namePattern === undefined || !namePattern.test(header.name)) {
     return skipStep(match);
   }
