@@ -753,6 +753,8 @@ export interface ResolvedConductorPolicy {
   readonly reviewSeatUnavailableWindowMinutes: number;
   /** Whether a head's code review runs in the same step as its brief check (default false). */
   readonly codeReviewBesideBriefCheck: boolean;
+  /** Whether a review after a fix round may keep some new findings on earlier lines as follow-ups (default false); not used yet. */
+  readonly convergingReviews: boolean;
   readonly premergeMode: ConductorPremergeMode;
   /** CB41: the CI-fix round budget (0..2, default 1). */
   readonly ciFixRounds: number;

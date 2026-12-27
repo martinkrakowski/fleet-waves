@@ -799,6 +799,25 @@ describe('policy.conductor.convergingReviews', () => {
     }
   });
 
+  it('is off by default and changes the conductor revision only when converging reviews are on', () => {
+    const resolved = (block: object) => resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never);
+    expect(DEFAULT_CONDUCTOR_POLICY.convergingReviews).toBe(false);
+    expect(resolved({}).convergingReviews).toBe(false);
+    expect(conductorRevision(resolved({ convergingReviews: false }))).toBe(conductorRevision(resolved({})));
+    expect(conductorRevision(resolved({ convergingReviews: true }))).not.toBe(conductorRevision(resolved({})));
+    for (const convergingReviews of [true, false]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, convergingReviews }));
+      expect(resolveConductorPolicy(parsed.policy)).toEqual({ ...DEFAULT_CONDUCTOR_POLICY, enabled: true, convergingReviews });
+    }
+  });
+
+  it('resolves a malformed converging reviews value to the default policy', () => {
+    for (const convergingReviews of ['true', 1, null, undefined, [], [true], {}, { 0: true, length: 1 }]) {
+      const conductor = { enabled: true, convergingReviews };
+      expect(resolveConductorPolicy({ conductor } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+  });
+
   it('refuses an unknown or reserved key beside the converging reviews key', () => {
     for (const key of ['convergingReview', '__proto__', 'constructor', 'prototype']) {
       const block: unknown = JSON.parse(`{"enabled":true,"convergingReviews":true,"${key}":true}`);
