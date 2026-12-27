@@ -15,6 +15,7 @@
  */
 
 import { constants as fsConstants, promises as fs } from 'node:fs';
+import { dirname } from 'node:path';
 
 import { StateFileUnreadableReadOnlyError } from './file-store.js';
 
@@ -147,7 +148,10 @@ export async function readKeyedDelta<R>(
   const deltaPath = keyedDeltaPath(target);
   let handle: Awaited<ReturnType<typeof fs.open>>;
   try {
-    handle = await fs.open(deltaPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+    handle = await fs.open(
+      deltaPath,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0),
+    );
   } catch (error: unknown) {
     if ((error as { code?: string } | null)?.code === 'ENOENT') {
       return null;
@@ -199,7 +203,7 @@ async function writeAll(handle: Awaited<ReturnType<typeof fs.open>>, bytes: Buff
 }
 
 async function syncDirectoryOf(filePath: string): Promise<void> {
-  const dir = await fs.open(filePath.slice(0, filePath.lastIndexOf('/')) || '/', fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
+  const dir = await fs.open(dirname(filePath), fsConstants.O_RDONLY | fsConstants.O_DIRECTORY);
   try {
     await dir.sync();
   } finally {

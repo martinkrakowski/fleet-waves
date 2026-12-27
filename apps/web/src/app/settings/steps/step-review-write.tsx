@@ -2,7 +2,7 @@
 
 // Built with createElement: the tsconfig keeps JSX for Next.js, so tests can only import it in this form.
 
-import { createElement, useState } from "react";
+import { createElement, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { AlertBox, Banner, Button, Card } from "@fleet/ui";
 
@@ -53,8 +53,16 @@ function DiffCard({ diff }: { readonly diff: SetupValidation["diff"] }) {
     padded: true,
     title: "Difference with the file on disk",
     children: [
-      createElement(DiffSide, { title: "Lines only in the file on disk:", lines: diff.removed }),
-      createElement(DiffSide, { title: "Lines only in the candidate:", lines: diff.added }),
+      createElement(DiffSide, {
+        key: "removed",
+        title: "Lines only in the file on disk:",
+        lines: diff.removed,
+      }),
+      createElement(DiffSide, {
+        key: "added",
+        title: "Lines only in the candidate:",
+        lines: diff.added,
+      }),
     ],
   });
 }
@@ -107,7 +115,7 @@ function writeNodes(result: SetupResult<SetupWrite> | null): readonly ReactNode[
     return [
       createElement(
         Banner,
-        { key: "written", tone: "ok", title: `The installation file was written: ${view.file}` },
+        { key: "written", tone: "ok", title: "The installation file was written." },
       ),
     ];
   }
@@ -151,18 +159,34 @@ export function StepReviewWrite({ draft, state, onWritten }: StepReviewWriteProp
   const [writeResult, setWriteResult] = useState<SetupResult<SetupWrite> | null>(null);
   const [doctorResult, setDoctorResult] = useState<SetupResult<readonly SetupDoctorLine[]> | null>(null);
   const [doctorRunning, setDoctorRunning] = useState(false);
+  const checkGuard = useRef(false);
+  const writeGuard = useRef(false);
 
   const busy = checking || writing || doctorRunning;
-  const readiness = { state, draft, checked, busy };
+  const written = writeResult?.ok === true;
+  const readiness = { state, draft, checked, busy, written };
   const blocker = writeBlocker(readiness);
   const confirmation = writeConfirmation(draft.candidate);
 
   /** The check reads the draft; it writes nothing, so it asks for no confirmation. */
   const check = async () => {
+    if (checkGuard.current) {
+      return;
+    }
+    checkGuard.current = true;
     setChecking(true);
-    const result = await callSetupOperation("validate", { candidate: draft.candidate, keep: [] });
-    setChecked({ fingerprint: draftFingerprint(draft), result });
-    setChecking(false);
+    try {
+      let result: SetupResult<SetupValidation>;
+      try {
+        result = await callSetupOperation("validate", { candidate: draft.candidate, keep: [] });
+      } catch {
+        result = { ok: false, reason: "unreachable" };
+      }
+      setChecked({ fingerprint: draftFingerprint(draft), result });
+    } finally {
+      checkGuard.current = false;
+      setChecking(false);
+    }
   };
 
   /** The one place a write is asked for, and it runs only after the confirm. */
@@ -170,23 +194,45 @@ export function StepReviewWrite({ draft, state, onWritten }: StepReviewWriteProp
     if (!canWrite(readiness)) {
       return;
     }
-    setConfirming(false);
-    setWriting(true);
-    const result = await callSetupOperation("write", {
-      candidate: draft.candidate,
-      keep: [],
-      expectedHash: "absent",
-    });
-    setWriteResult(result);
-    setWriting(false);
-    if (!result.ok) {
+    if (writeGuard.current) {
       return;
     }
-    onWritten?.(result.value);
-    setDoctorRunning(true);
-    const doctor = await streamSetupDoctor({});
-    setDoctorResult(doctor);
-    setDoctorRunning(false);
+    writeGuard.current = true;
+    setConfirming(false);
+    setWriting(true);
+    try {
+      let result: SetupResult<SetupWrite>;
+      try {
+        result = await callSetupOperation("write", {
+          candidate: draft.candidate,
+          keep: [],
+          expectedHash: "absent",
+        });
+      } catch {
+        result = { ok: false, reason: "unreachable" };
+      }
+      setWriteResult(result);
+      if (!result.ok) {
+        return;
+      }
+      try {
+        onWritten?.(result.value);
+      } catch {
+        // The file was written; a parent that fails to hear about it does not undo it.
+      }
+      setDoctorRunning(true);
+      let doctor: SetupResult<readonly SetupDoctorLine[]>;
+      try {
+        doctor = await streamSetupDoctor({});
+      } catch {
+        doctor = { ok: false, reason: "unreachable" };
+      }
+      setDoctorResult(doctor);
+    } finally {
+      writeGuard.current = false;
+      setWriting(false);
+      setDoctorRunning(false);
+    }
   };
 
   const children: ReactNode[] = [
@@ -198,7 +244,7 @@ export function StepReviewWrite({ draft, state, onWritten }: StepReviewWriteProp
     ),
   ];
 
-  if (state.exists) {
+  if (state.exists && !written) {
     // The edit of an existing file is a later work unit; this step writes a
     // first-run file only, so it offers no write at all.
     children.push(
@@ -212,7 +258,7 @@ export function StepReviewWrite({ draft, state, onWritten }: StepReviewWriteProp
         ),
       ),
     );
-  } else {
+  } else if (!state.exists) {
     children.push(
       createElement(Button, {
         key: "check",
@@ -225,15 +271,16 @@ export function StepReviewWrite({ draft, state, onWritten }: StepReviewWriteProp
       createElement(Button, {
         key: "write",
         onClick: () => setConfirming(true),
+        disabled: written,
         children: "Write the installation file",
       }),
       blocker === null
         ? null
         : createElement("p", { key: "blocker", role: "alert" }, blocker),
-      ...writeNodes(writeResult),
-      ...doctorNodes(doctorResult, doctorRunning),
     );
   }
+
+  children.push(...writeNodes(writeResult), ...doctorNodes(doctorResult, doctorRunning));
 
   children.push(
     createElement(AlertBox, {

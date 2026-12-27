@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { laneStartPrompt } from '@fleet/hostd-protocol';
 import type { LaneDispatchLaunchRequest } from './lane-dispatch.js';
 import { createLaneLauncher, type LaneLauncherPorts, type LaneRunnerExit } from './lane-launcher.js';
 
@@ -41,11 +42,11 @@ describe('lane launcher', () => {
     const { launcher, ports } = setup();
     await expect(launcher.launch(request())).resolves.toEqual({ outcome: 'started', sessionId: 'ses_abc123', reason: null });
     expect(vi.mocked(ports.startRunner).mock.calls).toEqual([[
-      ['--detach', '--dir', worktree, '--agent', 'lane', '-m', 'provider/model-1', '--variant', 'high', '--format', 'json', 'Read and execute .lane/brief.md'],
+      ['--detach', '--dir', worktree, '--agent', 'lane', '-m', 'provider/model-1', '--variant', 'high', '--format', 'json', laneStartPrompt('.lane/brief.md')],
       worktree,
     ]]);
     await launcher.launch(request({ jobId: 'attempt-1.p4', seat: { model: 'provider/model-1' } }));
-    expect(vi.mocked(ports.startRunner).mock.calls[1]?.[0]).toEqual(['--detach', '--dir', worktree, '-m', 'provider/model-1', '--format', 'json', 'Read and execute .lane/brief.md']);
+    expect(vi.mocked(ports.startRunner).mock.calls[1]?.[0]).toEqual(['--detach', '--dir', worktree, '-m', 'provider/model-1', '--format', 'json', laneStartPrompt('.lane/brief.md')]);
   });
 
   it('only a start job of the same attempt is launched; any other gets the shadow answer', async () => {

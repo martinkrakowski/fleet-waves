@@ -19,9 +19,6 @@ import type {
   SetupWrite,
 } from "../setup-types";
 
-/** The file the setup writes, as the onboarding plan names it. */
-export const SETUP_INSTALLATION_FILE = "installation/fleet.json";
-
 /** What every refused answer says, in words a page may show. */
 const FAILURE_TEXT: Readonly<Record<SetupFailureReason, string>> = {
   "already-open": "Setup is already open in another browser tab.",
@@ -117,13 +114,24 @@ export type WriteReadiness = {
   readonly checked: CheckedDraft | null;
   /** Whether a call of the step is in flight. */
   readonly busy: boolean;
+  /** Whether this step holds a successful write result. */
+  readonly written: boolean;
 };
 
 /**
  * Why a write may not be offered, or `null` when it may. The one place that
  * decides: the step shows the reason, and the confirm follows it.
  */
-export function writeBlocker({ state, draft, checked, busy }: WriteReadiness): string | null {
+export function writeBlocker({
+  state,
+  draft,
+  checked,
+  busy,
+  written,
+}: WriteReadiness): string | null {
+  if (written) {
+    return "The installation file was written by this step.";
+  }
   if (state.exists) {
     return "An installation file exists already; this step writes a first-run file only.";
   }
@@ -177,7 +185,11 @@ export function agyFullState(candidate: Readonly<Record<string, unknown>>): AgyF
     }
     turnsFullOn = true;
     const acknowledgement = runner.agyAcknowledgement;
-    if (isRecord(acknowledgement) && typeof acknowledgement.textVersion === "string") {
+    if (
+      isRecord(acknowledgement) &&
+      typeof acknowledgement.textVersion === "string" &&
+      acknowledgement.textVersion.trim() !== ""
+    ) {
       versions.add(acknowledgement.textVersion);
     } else {
       unacknowledged = true;
@@ -202,7 +214,7 @@ export function writeConfirmation(candidate: Readonly<Record<string, unknown>>):
   return {
     title: "Write the installation file",
     lines: [
-      `This writes a new installation file (${SETUP_INSTALLATION_FILE}) with the values of this draft. The difference between the file on disk and the draft is shown on this page.`,
+      "This writes a new installation file at the location the setup route uses, with the values of this draft. The difference between the file on disk and the draft is shown on this page.",
       "It runs no lane, no forge action, no publish and no network action, and it creates no credential.",
       "The live setup route of this installation does the write; no live route of the fleet runs from it, and the page writes no file itself.",
       ...fullModeLines(candidate),

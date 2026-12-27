@@ -550,7 +550,58 @@ function normalizeSeverity(word: string): FindingSeverity | null {
   return Object.prototype.hasOwnProperty.call(SEVERITY_SYNONYMS, key) ? (SEVERITY_SYNONYMS[key] as FindingSeverity) : null;
 }
 
-const FILE_REFERENCE = /[\w./-]+\.\w+:\d+/;
+function isAsciiWordCharacter(character: string): boolean {
+  return (
+    (character >= 'a' && character <= 'z') ||
+    (character >= 'A' && character <= 'Z') ||
+    (character >= '0' && character <= '9') ||
+    character === '_'
+  );
+}
+
+function isAsciiDigit(character: string): boolean {
+  return character >= '0' && character <= '9';
+}
+
+function isFilePathCharacter(character: string): boolean {
+  return isAsciiWordCharacter(character) || character === '.' || character === '/' || character === '-';
+}
+
+/**
+ * True when the text contains the same `path/file.ext:123` reference shape as
+ * the former `[\w./-]+\.\w+:\d+` regular expression. This one-pass scan keeps
+ * the same matches without retrying a greedy path expression at every word.
+ */
+function containsFileReference(text: string): boolean {
+  let wordRunStart = -1;
+  let wordRunHasFilePrefix = false;
+
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index] ?? '';
+    if (isAsciiWordCharacter(character)) {
+      if (wordRunStart === -1) {
+        wordRunStart = index;
+        wordRunHasFilePrefix =
+          index >= 2 &&
+          text[index - 1] === '.' &&
+          isFilePathCharacter(text[index - 2] ?? '');
+      }
+      continue;
+    }
+    if (
+      character === ':' &&
+      wordRunStart !== -1 &&
+      wordRunHasFilePrefix &&
+      isAsciiDigit(text[index + 1] ?? '')
+    ) {
+      return true;
+    }
+    wordRunStart = -1;
+    wordRunHasFilePrefix = false;
+  }
+  return false;
+}
+
 const LIST_OR_NUMBER_MARKER = /^(?:[-*+•>]\s+|\d+[.)]\s+)/;
 const SEVERITY_TOKEN_SKELETONS: ReadonlySet<string> = new Set([
   'blocker', 'critical', 'major', 'high', 'severe', 'medium', 'minor', 'low', 'nit', 'info', 'trivial',
@@ -583,7 +634,7 @@ function isSeverityToken(token: string): boolean {
  * reference after a leading severity word. A `path:line` reference alone never
  * makes prose finding-shaped.
  */
-function looksLikeUnparsedFinding(trimmedLine: string): boolean {
+export function looksLikeUnparsedFinding(trimmedLine: string): boolean {
   // Every shape check runs on the normalised line. A bare `*` bullet is the
   // one marker normalisation would erase, so it is read first.
   const normalised = normaliseFindingLine(trimmedLine);
@@ -595,7 +646,7 @@ function looksLikeUnparsedFinding(trimmedLine: string): boolean {
   }
   const firstWord = body.split(' ')[0] ?? '';
   if (isSeverityToken(firstWord)) {
-    return marker !== null || FILE_REFERENCE.test(trimmedLine);
+    return marker !== null || containsFileReference(trimmedLine);
   }
   // The numbered shape: `N. path:line - severity. summary`.
   const afterTarget = /^\S+ [-–—] (\S+)/.exec(body);
@@ -1699,12 +1750,15 @@ export function createOcmReviewTransport(
       }
     }
     let prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff, undefined, fixDiff);
-    // The fix diff and the reserved scope are extra context: they never push a prompt over the cap.
+    // The fix diff, the reserved scope and the left-out-work rule are extra context: they never push a prompt over the cap.
     if (fixDiff !== null && Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
       prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff);
     }
     if (request.reservedScope !== undefined && Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
       prompt = buildReviewPrompt({ ...request, reservedScope: undefined }, nonce, diffOutcome.embeddedDiff);
+    }
+    if (request.kind === 'brief-check' && Buffer.byteLength(prompt, 'utf8') > MAX_OCM_PROMPT_BYTES) {
+      prompt = buildReviewPrompt(request, nonce, diffOutcome.embeddedDiff, undefined, null, false);
     }
     // The prompt travels as one argv element; Linux caps a single argument at
     // 131,072 bytes, and a larger prompt makes the spawn report E2BIG as a
