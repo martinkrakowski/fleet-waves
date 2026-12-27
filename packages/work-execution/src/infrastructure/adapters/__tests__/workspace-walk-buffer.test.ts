@@ -47,7 +47,7 @@ function fakeExecutor(canned: Canned): { executor: CommandExecutorPort; calls: R
           ? WALK_KEY
           : Object.keys(canned).find((key) => key !== WALK_KEY && joined.includes(key));
         if (marker === undefined || canned[marker] === undefined) {
-          return { signal: null, stdout: '', stderr: '', exitCode: 2 };
+          return { signal: null, stdout: '', stderr: '', exitCode: argv.includes('ls-files') ? 0 : 2 }; // An index without nested repositories.
         }
         const callIndex = counts.get(marker) ?? 0;
         counts.set(marker, callIndex + 1);

@@ -46,7 +46,9 @@ function fakeExecutor(
         const joined = argv.join(' ');
         const marker = Object.keys(canned).find((key) => joined.includes(key));
         const partial =
-          marker !== undefined ? { exitCode: 0, ...canned[marker] } : { exitCode: 2 };
+          marker !== undefined
+            ? { exitCode: 0, ...canned[marker] }
+            : { exitCode: argv.includes('ls-files') ? 0 : 2 }; // An index without nested repositories.
         return { signal: null, stdout: '', stderr: '', ...partial };
       },
     },
@@ -148,7 +150,7 @@ describe('removeLaneWorktree over a fake executor', () => {
       [REMOVE_MARKER]: { exitCode: 0 },
     });
     expect(result).toEqual({ outcome: 'removed', branchTip: HEAD });
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(4);
     const joined = calls.map((call) => call.argv.join(' ')).join('\n');
     expect(joined).not.toContain('branch');
     expect(joined).not.toContain('--force');
@@ -163,7 +165,8 @@ describe('removeLaneWorktree over a fake executor', () => {
     });
     expect(calls.map((call) => call.argv)).toEqual([
       pinned(CLONE, 'worktree', 'list', '--porcelain'),
-      pinned(WORKTREE, 'status', '--porcelain', '--untracked-files=all'),
+      pinned(WORKTREE, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=dirty'),
+      pinned(WORKTREE, 'ls-files', '-z', '--stage'),
       pinned(CLONE, 'worktree', 'remove', WORKTREE),
     ]);
   });

@@ -53,7 +53,7 @@
 }
 
 .toneAccent {
-  color: var(--primary);
+  color: var(--btn-accent-text);
   background: var(--bg-surface);
   border-color: color-mix(in srgb, var(--primary) 35%, transparent);
 }
@@ -63,7 +63,7 @@
 }
 
 .toneOk {
-  color: var(--green);
+  color: var(--btn-ok-text);
   background: var(--bg-surface);
   border-color: color-mix(in srgb, var(--green) 35%, transparent);
 }
@@ -73,7 +73,7 @@
 }
 
 .toneWarn {
-  color: var(--yellow);
+  color: var(--btn-warn-text);
   background: var(--bg-surface);
   border-color: color-mix(in srgb, var(--yellow) 35%, transparent);
 }
@@ -83,7 +83,7 @@
 }
 
 .toneDanger {
-  color: var(--red);
+  color: var(--btn-danger-text);
   background: var(--bg-surface);
   border-color: color-mix(in srgb, var(--red) 35%, transparent);
 }
@@ -93,7 +93,7 @@
 }
 
 .toneDecision {
-  color: var(--purple);
+  color: var(--btn-decision-text);
   background: var(--bg-surface);
   border-color: color-mix(in srgb, var(--purple) 35%, transparent);
 }
@@ -111,19 +111,28 @@
 }
 
 .solid.toneNeutral:hover:not(:disabled) {
+  background: var(--text);
   opacity: 0.9;
 }
 
 .solid.toneAccent {
-  color: var(--sidebar-text-active);
-  background: var(--primary);
+  color: var(--btn-solid-text);
+  background: var(--btn-accent-fill);
   border-color: transparent;
 }
 
+.solid.toneAccent:hover:not(:disabled) {
+  background: var(--btn-accent-fill);
+}
+
 .solid.toneOk {
-  color: var(--sidebar-text-active);
-  background: var(--green);
+  color: var(--btn-solid-text);
+  background: var(--btn-ok-fill);
   border-color: transparent;
+}
+
+.solid.toneOk:hover:not(:disabled) {
+  background: var(--btn-ok-fill);
 }
 
 .solid.toneWarn {
@@ -132,16 +141,28 @@
   border-color: transparent;
 }
 
+.solid.toneWarn:hover:not(:disabled) {
+  background: var(--yellow);
+}
+
 .solid.toneDanger {
-  color: var(--sidebar-text-active);
-  background: var(--red);
+  color: var(--btn-solid-text);
+  background: var(--btn-danger-fill);
   border-color: transparent;
 }
 
+.solid.toneDanger:hover:not(:disabled) {
+  background: var(--btn-danger-fill);
+}
+
 .solid.toneDecision {
-  color: var(--sidebar-text-active);
-  background: var(--purple);
+  color: var(--btn-solid-text);
+  background: var(--btn-decision-fill);
   border-color: transparent;
+}
+
+.solid.toneDecision:hover:not(:disabled) {
+  background: var(--btn-decision-fill);
 }
 
 /* Ghost */

@@ -12,6 +12,9 @@
  * - exact keys, canonical ISO round trip, headSha pattern, read/unavailable
  *   reason guards, duplicate number, both pull request count caps: the six
  *   refusal tests named in the `it(...)` titles.
+ * - shared forbidden-character rule for refs and reasons, title withholding
+ *   on such a character, blank reason, instance freeze, each length bound: the
+ *   tests on those subjects.
  * - injected isProxy detector, null/undefined handling, Array.isArray on
  *   pullRequests, array-like length, polluting/unknown keys, merged/merge-time
  *   agreement, secret-shaped ref and reason, control characters, field length
@@ -71,6 +74,10 @@ vi.mock('@fleet/shared', async (importOriginal) => {
 });
 
 const isProxy = types.isProxy;
+// Built from code points so no invisible character appears in source.
+const SEPARATORS_AND_DIRECTION_MARKS = [
+  0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069,
+].map((codePoint) => String.fromCodePoint(codePoint));
 const PROJECT = 'fleet-v2';
 const REPOSITORY = 'Acme/Widgets';
 const NOW = '2026-12-01T10:00:00.000Z';
@@ -278,6 +285,49 @@ describe('ForgeObservation acceptance', () => {
     if (!result.success) return;
     expect(result.value.toRecord().pullRequests[0].title).toBe('title withheld');
     expect(result.value.toRecord().pullRequests[0].title).not.toContain(SECRET_SHAPED);
+  });
+
+  it('withholds a title with a separator or direction mark and keeps the rest of the record', () => {
+    for (const mark of SEPARATORS_AND_DIRECTION_MARKS) {
+      const input = baseRecord({
+        pullRequests: [entry({ title: `odd${mark}title` }), entry({ number: 2, title: 'Größe → 日本 🚀' })],
+      });
+      for (const result of [create(input), load(input)]) {
+        expect(result.success).toBe(true);
+        if (!result.success) return;
+        expect(result.value.getPullRequests().map((item) => item.title)).toEqual([
+          'title withheld',
+          'Größe → 日本 🚀',
+        ]);
+      }
+    }
+  });
+
+  it('keeps its record and key when a caller tries to overwrite them', () => {
+    const result = create(baseRecord());
+    expect(result.success).toBe(true);
+    if (!result.success) return;
+    const observation = result.value;
+    expect(Object.isFrozen(observation)).toBe(true);
+    const other = { ...observation.toRecord(), projectId: 'other' };
+    expect(Reflect.set(observation, 'record', other)).toBe(false);
+    expect(Reflect.set(observation, 'getKey', () => 'other')).toBe(false);
+    expect(observation.getKey()).toBe('fleet-v2:acme/widgets');
+  });
+
+  it('accepts a title, ref and reason at exactly the length limit', () => {
+    const title = 't'.repeat(200);
+    const headRef = 'h'.repeat(256);
+    const baseRef = 'b'.repeat(256);
+    const read = create(baseRecord({ pullRequests: [entry({ title, headRef, baseRef })] }));
+    expect(read.success).toBe(true);
+    if (!read.success) return;
+    expect(read.value.getPullRequests()[0]).toMatchObject({ title, headRef, baseRef });
+    const reason = 'r'.repeat(160);
+    const unavailable = create(unavailableRecord(reason));
+    expect(unavailable.success).toBe(true);
+    if (!unavailable.success) return;
+    expect(unavailable.value.getReason()).toBe(reason);
   });
 
   it('accepts an unavailable record with a reason and no pull requests', () => {
@@ -529,10 +579,39 @@ describe('ForgeObservation refusals', () => {
     }
   });
 
+  it('refuses a ref or reason with a separator or direction mark without echoing it', () => {
+    expect(create(baseRecord()).success).toBe(true);
+    expect(create(unavailableRecord()).success).toBe(true);
+    for (const mark of SEPARATORS_AND_DIRECTION_MARKS) {
+      const text = `odd${mark}text`;
+      for (const bad of [
+        unavailableRecord(text),
+        baseRecord({ pullRequests: [entry({ headRef: text })] }),
+        baseRecord({ pullRequests: [entry({ baseRef: text })] }),
+      ]) {
+        for (const result of [create(bad), load(bad)]) {
+          expectInvalid(result);
+          if (!result.success) {
+            expect(result.error.message).not.toContain(text);
+          }
+        }
+      }
+    }
+  });
+
+  it('refuses a reason of only blanks', () => {
+    expect(create(unavailableRecord(' down ')).success).toBe(true);
+    for (const reason of [' ', '   ', String.fromCodePoint(0xa0), String.fromCodePoint(0x3000)]) {
+      expectInvalid(create(unavailableRecord(reason)));
+      expectInvalid(load(unavailableRecord(reason)));
+    }
+  });
+
   it('refuses a title with a control character', () => {
     expect(create(baseRecord()).success).toBe(true);
     for (const title of ['bad\nline', 'bad\u0000byte', 'bad\u001fchar', 'bad\u007fchar', 'bad\u0085char']) {
       expectInvalid(create(baseRecord({ pullRequests: [entry({ title })] })));
+      expectInvalid(create(baseRecord({ pullRequests: [entry({ title: `${title}${SEPARATORS_AND_DIRECTION_MARKS[0]}` })] })));
     }
   });
 

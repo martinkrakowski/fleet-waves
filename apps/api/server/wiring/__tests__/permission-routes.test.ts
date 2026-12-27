@@ -87,7 +87,11 @@ describe("tool-permission routes", () => {
   });
 
   afterEach(async () => {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    // An aborted fetch keeps a spare connection open, and close() would wait
+    // seconds for it.
+    server.closeAllConnections();
+    await closed;
     rmSync(tempDir, { recursive: true, force: true });
     configureFleetApiRuntime(null);
     configurePresentedTokenResolver(null);

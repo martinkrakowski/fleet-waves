@@ -171,14 +171,23 @@ describe('containsReviewSecretShape', () => {
       state = (Math.imul(state, 1103515245) + 12345) >>> 0;
       return (state >>> 16) % bound;
     };
-    let matches = 0;
+    const texts = new Set<string>();
     for (let round = 0; round < 20_000; round += 1) {
-      const text = Array.from({ length: 1 + next(14) }, () => pieces[next(pieces.length)]).join('');
+      texts.add(Array.from({ length: 1 + next(14) }, () => pieces[next(pieces.length)]).join(''));
+    }
+    // One assertion over all texts: an assertion per text costs more than the
+    // work it checks and can pass the time limit on a slow machine.
+    let matches = 0;
+    const different: string[] = [];
+    for (const text of texts) {
       const collapsed = text.replace(/\s+/g, '');
       const expected = reference.some((pattern) => pattern.test(text) || pattern.test(collapsed));
       matches += expected ? 1 : 0;
-      expect(containsReviewSecretShape(text), JSON.stringify(text)).toBe(expected);
+      if (containsReviewSecretShape(text) !== expected) {
+        different.push(JSON.stringify(text));
+      }
     }
+    expect(different).toEqual([]);
     expect(matches).toBeGreaterThan(300);
   });
 

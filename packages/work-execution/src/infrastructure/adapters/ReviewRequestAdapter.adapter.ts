@@ -1283,9 +1283,24 @@ function summaryOf(
   return ofKind === null ? null : { ...ofKind, requestId };
 }
 
-/** The scope mark of a stored receipt; the key is absent unless the receipt is cleared. */
-function scopeMarkOf(receipt: ReviewReceiptRecord, assessment: EvidenceAssessmentRecord): { readonly clearedByScope?: true } {
-  return isReviewClearedByScope(receipt, assessment) ? { clearedByScope: true } : {};
+/** What the store adds to a receipt read back: the scope mark and the superseded mark; a key is absent unless it holds. */
+function storeMarksOf(
+  receipt: ReviewReceiptRecord,
+  assessment: EvidenceAssessmentRecord,
+): Pick<ReviewReceiptSummary, 'clearedByScope' | 'superseded'> {
+  return {
+    ...(isReviewClearedByScope(receipt, assessment) ? { clearedByScope: true } : {}),
+    ...(isSuperseded(receipt, assessment) ? { superseded: true } : {}),
+  };
+}
+
+/** Whether acceptance drops the receipt; one that cannot be judged still counts. */
+function isSuperseded(receipt: ReviewReceiptRecord, assessment: EvidenceAssessmentRecord): boolean {
+  try {
+    return !effectiveReviewReceipts(assessment).includes(receipt);
+  } catch {
+    return false;
+  }
 }
 
 function mapRejection(
@@ -1893,7 +1908,7 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     const summary = summaryOf(only, only.kind, request.requestId);
     return summary === null
       ? { outcome: 'unavailable', reason: 'receipt-mismatch' }
-      : { outcome: 'found', receipt: { ...summary, ...scopeMarkOf(only, read.assessment) } };
+      : { outcome: 'found', receipt: { ...summary, ...storeMarksOf(only, read.assessment) } };
   }
   /** The chain's receipt for one request id, from the chain's own assessment; another kind, head or subject is a mismatch. */
   private async findChainReceipt(request: FindReviewReceiptRequest, chain: ChainSubject): Promise<FindReviewReceiptResult> {
@@ -2085,7 +2100,7 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
       ? { outcome: 'unavailable', reason: 'receipt-mismatch' }
       : {
       outcome: 'found',
-      receipt: { ...finalSummary, ...scopeMarkOf(latest, read.assessment) },
+      receipt: { ...finalSummary, ...storeMarksOf(latest, read.assessment) },
     };
   }
 

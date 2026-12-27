@@ -573,6 +573,13 @@ export interface ConductorPolicy {
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
   readonly workOrders?: ConductorWorkOrdersPolicy;
+  /**
+   * Whether the conductor starts approved work by itself, and within which limits; default off.
+   * Nothing reads it yet, and it is not part of the conductor revision yet. Remove the key before
+   * rolling back to a build that does not know it: that build refuses the whole installation as
+   * invalid because of the unknown key.
+   */
+  readonly autoStart?: ConductorAutoStartPolicy;
 }
 
 /** The v2 `policy.conductor.reviewFixRounds` block as written; absent fields default. */
@@ -601,11 +608,10 @@ export interface ResolvedConductorWorkOrdersPolicy {
 }
 
 /**
- * The v2 `policy.conductor.autoStart` block as written (AUTOSTART-3a); absent fields default.
- * The installation file does not accept the key yet, so every resolved policy carries the default.
+ * The v2 `policy.conductor.autoStart` block as written; `enabled` is required, absent numbers default.
  */
 export interface ConductorAutoStartPolicy {
-  readonly enabled?: boolean;
+  readonly enabled: boolean;
   readonly maxPerPass?: number;
   readonly staleAfterDays?: number;
 }

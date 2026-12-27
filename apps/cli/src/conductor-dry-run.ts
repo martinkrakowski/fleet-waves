@@ -32,6 +32,7 @@ import type {
   ReviewRequestPort,
   RunnerForAttemptPort,
   StopAttemptPort,
+  WorkspacePort,
 } from '@fleet/work-execution';
 
 /** Every acting outbound port the dry-run fakes, with the attempt it acted on. */
@@ -56,6 +57,7 @@ export interface DryRunFakes {
   readonly stopAttempt: StopAttemptPort;                 // saves it ended, stoppedByRequest true; 'terminated', capacityReleased true
   readonly collectAttemptArtifacts: CollectAttemptArtifactsPort; // saves it collected, headCommit 'd'.repeat(40), one commit, a manifest path; 'collected'
   readonly commitEditOnlyAttempt: CommitEditOnlyAttemptPort;     // 'not-applicable'
+  readonly publishedHead: Pick<WorkspacePort, 'keepPublishedHead'>; // 'contained': the simulated round adds to what is published
   readonly evaluateAttemptGate: EvaluateAttemptGatePort;          // 'passed'
   readonly runnerForAttempt: RunnerForAttemptPort;                // a runner whose inspectWorktreeRun is 'idle' and whose other methods throw 'dry-run: no runner'
   readonly reviewAssessment: ReviewAssessmentPort;                // 'open'
@@ -332,6 +334,13 @@ export function createDryRunFakes(
     commitEditOnlyAttempt: async (request) => {
       recordCall('commitEditOnly', request);
       return { outcome: 'not-applicable' };
+    },
+  };
+
+  const publishedHead: Pick<WorkspacePort, 'keepPublishedHead'> = {
+    keepPublishedHead: async (request) => {
+      recordCall('publishedHead', request);
+      return { outcome: 'contained' };
     },
   };
 
@@ -619,6 +628,7 @@ export function createDryRunFakes(
     stopAttempt,
     collectAttemptArtifacts,
     commitEditOnlyAttempt,
+    publishedHead,
     evaluateAttemptGate,
     runnerForAttempt,
     reviewAssessment,

@@ -185,9 +185,10 @@ function excerptOf(lines: readonly string[]): string {
 /**
  * The repo-relative files a job log names. A workspace's own output names paths inside it, so each part of the
  * log is read with the workspace of the `command (…/<apps|packages>/<name>)` line that ends it, or with the
- * log's only workspace.
+ * log's only workspace. The end-to-end job calls the test runner inside `apps/cli` itself, so its log holds no such
+ * line unless a build failed before.
  */
-function failingFilesOf(lines: readonly string[]): readonly string[] {
+function failingFilesOf(lines: readonly string[], jobName: string): readonly string[] {
   const ends: { readonly at: number; readonly name: string }[] = [];
   lines.forEach((line, at) => {
     const match = /^##\[error\]command \(\S*\/(?:apps|packages)\/([a-z0-9-]+)\)/.exec(line);
@@ -199,7 +200,7 @@ function failingFilesOf(lines: readonly string[]): readonly string[] {
   const read = (part: readonly string[], name: string | undefined): readonly string[] =>
     extractFailingFiles(part.join('\n'), '', '', name === undefined ? [] : ['yarn', 'workspace', '@fleet/' + name]);
   if (names.size <= 1) {
-    return [...new Set(read(lines, ends[0]?.name))];
+    return [...new Set(read(lines, ends[0]?.name ?? (suiteOfJob(jobName) === 'test:e2e' ? 'cli' : undefined)))];
   }
   let from = 0;
   const files: string[] = [];
@@ -305,7 +306,7 @@ export class CiSuiteResultsAdapter implements CiSuiteResultsPort {
         ? await gh('--allow-escape-sequences', `repos/${repository}/actions/jobs/${job.id}/logs`)
         : null;
       const lines = text === null ? [] : logLines(text);
-      failed.push({ job, excerpt: text === null ? '(log not read)' : excerptOf(lines), files: failingFilesOf(lines) });
+      failed.push({ job, excerpt: text === null ? '(log not read)' : excerptOf(lines), files: failingFilesOf(lines, job.name) });
     }
     return failed;
   }
