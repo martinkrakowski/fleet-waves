@@ -53,6 +53,7 @@ export const GET_ROUTE_PATTERNS: readonly string[] = [
   "/v1/todo",
   "/v1/runners",
   "/v1/runner-jobs/:jobId",
+  "/v1/orchestrator/ticks",
 ];
 
 /** Method and pattern -> scope for every mutation (non-GET) route under /v1. */

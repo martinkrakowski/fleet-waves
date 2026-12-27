@@ -74,6 +74,7 @@ import {
   type ReviewReceiptRecord,
   type ReviewUnknownReason,
 } from '@fleet/evidence-and-acceptance';
+import { freezingFixPort } from './frozen-fix-request.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -3290,28 +3291,26 @@ describe('fix prepare reads the archived failed gate tails (GD2)', () => {
         findReviewReceipt: async () => ({ outcome: 'not-found' }),
         findLatestReceiptOfKind: async () => ({ outcome: 'not-found' }),
       },
-      prepareFixAttempt: {
-        prepareFixAttempt: async (request: { fixAttemptId: string; workOrderId: string; priorAttemptId: string; numberedFixes: readonly string[]; briefDigest?: string; briefPackagePath?: string }) => {
-          fixRequests.push({ numberedFixes: request.numberedFixes });
-          return {
-          outcome: 'prepared',
-          attempt: {
-            ...prior,
-            id: request.fixAttemptId,
-            kind: 'fix',
-            fixNumber: 1,
-            priorAttemptId: prior.id,
-            state: 'intent-recorded',
-            revision: 0,
-            briefDigest: request.briefDigest ?? FIX_DIGEST,
-            briefPackagePath: request.briefPackagePath ?? '.lane/brief-package',
-            completionReceipt: null,
-            artifacts: null,
-            seatSelection: { role: 'fix', seatIndex: 0, seatId: 'fx-1', model: 'model-example-1', tool: 'opencode', variant: null, agent: null },
-          },
-          };
+      prepareFixAttempt: freezingFixPort(async (request: { fixAttemptId: string; workOrderId: string; priorAttemptId: string; numberedFixes: readonly string[]; briefDigest?: string; briefPackagePath?: string }) => {
+        fixRequests.push({ numberedFixes: request.numberedFixes });
+        return {
+        outcome: 'prepared',
+        attempt: {
+          ...prior,
+          id: request.fixAttemptId,
+          kind: 'fix',
+          fixNumber: 1,
+          priorAttemptId: prior.id,
+          state: 'intent-recorded',
+          revision: 0,
+          briefDigest: request.briefDigest ?? FIX_DIGEST,
+          briefPackagePath: request.briefPackagePath ?? '.lane/brief-package',
+          completionReceipt: null,
+          artifacts: null,
+          seatSelection: { role: 'fix', seatIndex: 0, seatId: 'fx-1', model: 'model-example-1', tool: 'opencode', variant: null, agent: null },
         },
-      },
+        };
+      }),
       prepareBrief: {
         prepareBriefPackage: async (request: { attemptId?: string; proseMarkdown?: string }) => {
           if (typeof request.proseMarkdown === 'string') {

@@ -563,6 +563,12 @@ export interface ConductorPolicy {
    * (`CancelPolicyGrantsUseCase`), and the next grant is issued under the new one.
    */
   readonly detachedReviews?: boolean;
+  /**
+   * Whether the conductor caps new starts while too many reviews are unfinished; default false.
+   * Nothing reads it yet. Remove the key before rolling back to a build that does not know it: that
+   * build refuses the whole installation as invalid because of the unknown key.
+   */
+  readonly reviewQueueCap?: boolean;
   readonly orchestratorTick?: ConductorOrchestratorTickPolicy;
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
@@ -713,6 +719,8 @@ export interface ResolvedConductorPolicy {
   readonly gateSequence: boolean;
   /** Whether a review runs as a detached job that a later pass accepts from its receipt (default false). */
   readonly detachedReviews: boolean;
+  /** Whether new starts are capped while too many reviews are unfinished (default false); not read yet. */
+  readonly reviewQueueCap: boolean;
   readonly orchestratorTick: ResolvedConductorOrchestratorTickPolicy;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;

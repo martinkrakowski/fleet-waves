@@ -231,12 +231,19 @@ export function readBoundedDenseArray(value: unknown, cap: number): BoundedDense
   return { array: out, length };
 }
 
+const CALENDAR_DATE_TIME =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?$/;
+
 /**
- * True when the date and time fields of an ISO-8601 string name a real calendar instant.
- * Date.parse rolls an impossible date such as 02-31 over into the next month instead of
- * refusing it, so the fields are checked here.
+ * True when the whole string has the shape `YYYY-MM-DDTHH:MM[:SS[.fraction]][Z|±HH:MM]` and its
+ * date and time fields name a real calendar instant. Seconds, fraction and zone are optional: a
+ * caller that needs them has its own pattern. Date.parse rolls an impossible date such as 02-31
+ * over into the next month instead of refusing it, so the fields are checked here.
  */
-export function isCalendarDateTime(iso: string): boolean {
+export function isCalendarDateTime(iso: unknown): boolean {
+  if (typeof iso !== 'string' || !CALENDAR_DATE_TIME.test(iso)) {
+    return false;
+  }
   const year = Number(iso.slice(0, 4));
   const month = Number(iso.slice(5, 7));
   const day = Number(iso.slice(8, 10));
@@ -246,7 +253,10 @@ export function isCalendarDateTime(iso: string): boolean {
   if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) {
     return false;
   }
-  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  // Date.UTC reads the years 0 to 99 as 1900 to 1999; setUTCFullYear takes them as they are.
+  const endOfMonth = new Date(0);
+  endOfMonth.setUTCFullYear(year, month, 0);
+  const daysInMonth = endOfMonth.getUTCDate();
   return day >= 1 && day <= daysInMonth;
 }
 

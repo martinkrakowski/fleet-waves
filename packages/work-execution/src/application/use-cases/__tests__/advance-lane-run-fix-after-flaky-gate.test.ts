@@ -67,6 +67,7 @@ import type {
   CancelPreparedAttemptRequest,
 } from '../../ports/in/CancelPreparedAttemptPort.in-port.js';
 import type { ExecutionRunnerPort } from '../../ports/out/ExecutionRunnerPort.out-port.js';
+import { freezingFixPort } from './frozen-fix-request.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -484,23 +485,21 @@ async function makeHarness(
       findReviewReceipt: async (request) => findReceiptAnswer(request),
       findLatestReceiptOfKind: async () => ({ outcome: 'not-found' }),
     },
-    prepareFixAttempt: {
-      prepareFixAttempt: async (request) => {
-        // The intent (with the minted fix attempt id) must already be
-        // journalled before any port call: the journal held
-        // `journalLengthBeforeAdvance` entries and the act appended
-        // exactly one (the intent) before reaching this fake.
-        fixRequests.push(request);
-        const journalLengthWhenPrepared = (await runJournal.listForRun(RUN_ID)).length;
-        expect(journalLengthWhenPrepared).toBe(journalLengthBeforeAdvance + 1);
-        const prepared = await prepareAnswer(request);
-        if (prepared.outcome === 'prepared') {
-          // The port saves the attempt itself; the conductor appends its id to the run record.
-          await attemptRepo.saveAttempt(prepared.attempt);
-        }
-        return prepared;
-      },
-    },
+    prepareFixAttempt: freezingFixPort(async (request) => {
+      // The intent (with the minted fix attempt id) must already be
+      // journalled before any port call: the journal held
+      // `journalLengthBeforeAdvance` entries and the act appended
+      // exactly one (the intent) before reaching this fake.
+      fixRequests.push(request);
+      const journalLengthWhenPrepared = (await runJournal.listForRun(RUN_ID)).length;
+      expect(journalLengthWhenPrepared).toBe(journalLengthBeforeAdvance + 1);
+      const prepared = await prepareAnswer(request);
+      if (prepared.outcome === 'prepared') {
+        // The port saves the attempt itself; the conductor appends its id to the run record.
+        await attemptRepo.saveAttempt(prepared.attempt);
+      }
+      return prepared;
+    }),
     // KF-6: the recording `prepareBrief` fake; a fix round places its brief
     // package before preparing the fix attempt.
     prepareBrief: {
