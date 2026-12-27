@@ -1125,12 +1125,19 @@ describe('AdvanceLaneRunUseCase push act (K6-6)', () => {
     });
     expect(harness.forgeRequests[0]!.title).toBeUndefined();
     expect(harness.forgeRequests[0]!.body).toBeUndefined();
-    // CB-D2: a push act carries no base branch and its result detail stays null.
-    expect(harness.forgeRequests[0]!.baseBranch).toBeUndefined();
+    // The push names the base its pull request must be on (`main` for a record without one); its result detail stays null.
+    expect(harness.forgeRequests[0]!.baseBranch).toBe('main');
     const record = await harness.runRepo.get(RUN_ID);
     expect(record?.prNumber).toBeNull();
     const entries = await harness.runJournal.listForRun(RUN_ID);
     expect(entries.some((entry) => entry.kind === 'result' && entry.key === pushKey() && entry.outcome === 'completed' && entry.reasonCode === 'pushed' && entry.detail === null)).toBe(true);
+  });
+
+  it('a push of a run on a chain branch names that branch on the forge request', async () => {
+    const harness = await pushingHarness({}, runRecord({ baseBranch: 'chain/example' }));
+    harness.setForgeReadAnswer(pullRequestAtHead({ headSha: MOVED_COMMIT, baseRef: 'chain/example' }));
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'push', result: 'completed' });
+    expect(harness.forgeRequests).toMatchObject([{ kind: 'push-to-pr', baseBranch: 'chain/example' }]);
   });
 
   it('test 10: an ambiguous push outcome leaves the intent pending and a reconcile at the head pushes once', async () => {
@@ -1171,6 +1178,19 @@ describe('AdvanceLaneRunUseCase push act (K6-6)', () => {
       result: 'reconciled',
       reasonCode: 'observed-done',
     });
+    expect(harness.forgeRequests).toHaveLength(1);
+  });
+
+  it('a push that landed before its pull request changed base is recorded as neither refused nor missing, and parks', async () => {
+    const harness = await pushingHarness();
+    harness.setForgeReadAnswer(pullRequestAtHead({ headSha: MOVED_COMMIT }));
+    harness.setForgeAnswer({ outcome: 'refused', reason: FORGE_REASON, forgeAmbiguous: true });
+    expect(await advance(harness)).toMatchObject({ step: 'push', result: 'ambiguous' });
+    harness.setForgeReadAnswer(pullRequestAtHead({ baseRef: 'chain/example' }));
+    expect(await advance(harness)).toMatchObject({ step: 'push', result: 'uncertain', reasonCode: 'unobservable' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'parked', reason: 'ambiguous', qualifier: 'push' });
+    const results = (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'result' && entry.key === pushKey());
+    expect(results.map((entry) => entry.outcome)).toEqual(['uncertain']);
     expect(harness.forgeRequests).toHaveLength(1);
   });
 
