@@ -374,6 +374,21 @@ describe('parkCausesOf', () => {
     expect(parkCausesOf(before, RUN, 2, isProxy).causes).toHaveLength(1);
   });
 
+  it('a success on another head does not cure a failure', () => {
+    const keyAt = (head12: string) => {
+      const built = buildLaneRunStepKey({ runId: RUN, round: 2, step: 'gate', seatIndex: 0, attemptOrdinal: null, head12, retry: null });
+      if (!built.ok) throw new Error('fixture key');
+      return built.key;
+    };
+    const entries = [
+      ...result(keyAt('aaaaaaaaaaaa'), 'completed', 'gate-failed'),
+      ...result(keyAt('bbbbbbbbbbbb'), 'completed', 'gate-passed'),
+    ];
+    const causes = parkCausesOf(entries, RUN, 2, isProxy).causes;
+    expect(causes).toHaveLength(1);
+    expect(causes[0]).toMatchObject({ step: 'gate', reasonCode: 'gate-failed' });
+  });
+
   it('refuses a hostile journal list without throwing and without inventing a cause', () => {
     const good = result(stepKey(2, 'collect'), 'refused', 'collect-refused');
     // An unreadable input is typed unreadable, never the readable "none recorded".
