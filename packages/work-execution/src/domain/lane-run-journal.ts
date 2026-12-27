@@ -19,7 +19,7 @@ import {
 import { containsSecretShape, snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
 import { parseBaseBranch } from './base-branch.js';
-import { readPremergeCarry } from './receipt-carry.js';
+import { readPremergeCarry, RECEIPT_CARRY_MAX_PATHS } from './receipt-carry.js';
 import type { PremergeCarry } from './receipt-carry.js';
 import { parseLaneRunKey, REQUEST_ID_PATTERN } from './lane-run-keys.js';
 import type { LaneRunStopKeyMode, ParsedLaneRunKey } from './lane-run-keys.js';
@@ -178,6 +178,38 @@ export type LaneRunJournalEntryRead =
   | { readonly ok: true; readonly entry: LaneRunJournalEntryRecord }
   | { readonly ok: false; readonly error: string };
 
+/**
+ * Bounds of one live entry, never narrower than what the entry rules accept:
+ * a carry holds up to `RECEIPT_CARRY_MAX_PATHS` paths of up to 4096 characters,
+ * and 64 nodes cover the entry's own fields, the carry's and the gate failure's.
+ */
+const LIVE_ENTRY_LIMITS = Object.freeze({
+  maxDepth: 4,
+  maxKeys: 32,
+  maxArrayLength: RECEIPT_CARRY_MAX_PATHS,
+  maxNodes: RECEIPT_CARRY_MAX_PATHS + 64,
+  maxStringLength: 4096,
+});
+
+/**
+ * A frozen plain copy of an entry another party still holds, taken before a
+ * reader below sees it: `snapshotLiveJournalEntry(value, isProxy)` is what a
+ * caller passes on. Null, which every reader refuses as malformed, when the
+ * value holds a Proxy (refused before any trap runs), an accessor or anything
+ * else that is not plain bounded data, or when `isProxy` is not a function.
+ * The detector is required and has no default (production: `types.isProxy`).
+ */
+export function snapshotLiveJournalEntry(input: unknown, isProxy: IsProxy): unknown {
+  const snapshot = snapshotPlainData(input, isProxy, LIVE_ENTRY_LIMITS);
+  return snapshot.ok ? snapshot.value : null;
+}
+
+/**
+ * Read one stored entry: a value from `JSON.parse` or a store's own plain copy
+ * of one, which can hold neither a Proxy nor an accessor. The read makes no
+ * claim about Proxies; a live value from another party goes through
+ * `snapshotLiveJournalEntry` first.
+ */
 export function readLaneRunJournalEntry(input: unknown): LaneRunJournalEntryRead {
   try {
     const outcome = readJournalEntryWithVersion(input, LANE_RUN_JOURNAL_SCHEMA_VERSION);
@@ -365,7 +397,10 @@ function entryPayloadError(
   return null;
 }
 
-/** The versioned stored-record read of a run-journal entry; always stamps `schemaVersion` (absent → 1). */
+/**
+ * The versioned stored-record read of a run-journal entry; always stamps `schemaVersion` (absent → 1).
+ * Takes the same stored values as `readLaneRunJournalEntry`.
+ */
 export function readLaneRunJournalEntryRecord(
   input: unknown,
   options?: ReadRecordSchemaOptions,
@@ -457,6 +492,10 @@ function entryRunIdError(
         return 'LaneRunJournal runId does not match its key';
       }
       return null;
+    }
+    // The key names no run, so the entry must: without a run id no per-run read would find it.
+    if (parsedKey.kind === 'start-resume' && runId === null) {
+      return 'LaneRunJournal runId does not match its key';
     }
     if (runId !== null && (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId))) {
       return 'LaneRunJournal runId does not match its key';
@@ -1034,7 +1073,7 @@ export interface LaneRunJournalPendingIntent {
 /**
  * §3.5: the run's last step-key intent with no final result: `unread` when it has no result,
  * `ambiguous` when its results are all `ambiguous`; null when every step intent has a final result.
- * Control keys (stop, resume, request, reaper) are never pending: they are not external actions.
+ * Control keys (stop, resume, start-resume, request, reaper) are never pending: they are not external actions.
  */
 export function laneRunJournalPendingIntent(entries: readonly LaneRunJournalEntryRecord[], runId: string): LaneRunJournalPendingIntent | null {
   if (typeof runId !== 'string' || !LANE_RUN_ID_PATTERN.test(runId)) {

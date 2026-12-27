@@ -748,8 +748,8 @@ function isCount(value: unknown): value is number {
  * Whether `key` is one of the control kinds the real journal writer treats
  * as never pending (`lane-run-journal.ts`'s `pendingStepIntent` /
  * `laneRunJournalPendingIntent`, and its comment: "Control keys (stop,
- * resume, request, reaper) are never pending: they are not external
- * actions."). A key of one of these kinds may legitimately carry an intent
+ * resume, start-resume, request, reaper) are never pending: they are not
+ * external actions."). A key of one of these kinds may legitimately carry an intent
  * that never gets any result at all — most commonly an operator stop — so
  * the open-intent grace check below must never flag one as
  * `unreconciled-intent` regardless of its age. A key that is not even a
@@ -758,7 +758,7 @@ function isCount(value: unknown): value is number {
  */
 function isControlKeyKind(key: string): boolean {
   const kind = parseLaneRunKey(key)?.kind;
-  return kind === 'stop' || kind === 'resume' || kind === 'request' || kind === 'reaper';
+  return kind === 'stop' || kind === 'resume' || kind === 'start-resume' || kind === 'request' || kind === 'reaper';
 }
 
 /** A key recorded more than one intent. */
