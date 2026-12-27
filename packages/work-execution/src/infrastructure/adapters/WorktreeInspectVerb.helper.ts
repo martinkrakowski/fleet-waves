@@ -12,13 +12,108 @@ import type { WorktreeInspection } from '../../application/ports/out/WorkspacePo
 import type { HostVerbs } from './HostVerbs.helper.js';
 
 const OBJECT_ID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-/** Strip porcelain v1 quoting around paths with special characters. */
-export function unquotePorcelainPath(porcelainPath: string): string {
-  if (porcelainPath.startsWith('"') && porcelainPath.endsWith('"')) {
-    return porcelainPath.slice(1, -1);
+const SINGLE_ESCAPES = new Map<string, number>([
+  ['a', 0x07],
+  ['b', 0x08],
+  ['f', 0x0c],
+  ['n', 0x0a],
+  ['r', 0x0d],
+  ['t', 0x09],
+  ['v', 0x0b],
+  ['"', 0x22],
+  ['\\', 0x5c],
+]);
+
+type PathSegment = string | number[];
+
+function decodeSegments(segments: readonly PathSegment[]): string | null {
+  let decoded = '';
+  for (const segment of segments) {
+    if (typeof segment === 'string') {
+      decoded += segment;
+      continue;
+    }
+    try {
+      decoded += UTF8.decode(new Uint8Array(segment));
+    } catch {
+      return null;
+    }
   }
-  return porcelainPath;
+  return decoded;
+}
+
+function pushByteRun(segments: PathSegment[], bytes: number[]): void {
+  if (bytes.length > 0) segments.push(bytes);
+}
+
+function octalDigit(code: number): number | null {
+  return code >= 0x30 && code <= 0x37 ? code - 0x30 : null;
+}
+
+function readOctalEscape(
+  text: string,
+  index: number,
+): { readonly value: number; readonly next: number } | null {
+  const d0 = octalDigit(text.charCodeAt(index));
+  const d1 = octalDigit(text.charCodeAt(index + 1));
+  const d2 = octalDigit(text.charCodeAt(index + 2));
+  if (d0 === null || d1 === null || d2 === null) return null;
+  const value = d0 * 64 + d1 * 8 + d2;
+  return value > 0o377 ? null : { value, next: index + 3 };
+}
+
+/**
+ * Strip porcelain v1 C-style quoting around paths with special characters,
+ * decoding single-character and three-digit octal escapes as UTF-8 bytes.
+ * Only one well-formed quoted string is decoded; anything else is unchanged.
+ */
+export function unquotePorcelainPath(porcelainPath: string): string {
+  if (
+    porcelainPath.length < 2 ||
+    porcelainPath[0] !== '"' ||
+    porcelainPath[porcelainPath.length - 1] !== '"'
+  ) {
+    return porcelainPath;
+  }
+  const segments: PathSegment[] = [];
+  let bytes: number[] = [];
+  const end = porcelainPath.length - 1;
+  let closed = false;
+  for (let i = 1; i <= end; ) {
+    const ch = porcelainPath[i];
+    if (ch === '"') {
+      if (i !== end) return porcelainPath;
+      closed = true;
+      break;
+    }
+    if (ch !== '\\') {
+      pushByteRun(segments, bytes);
+      segments.push(ch);
+      bytes = [];
+      i += 1;
+      continue;
+    }
+    const escaped = porcelainPath[i + 1];
+    if (escaped === undefined) return porcelainPath;
+    const single = SINGLE_ESCAPES.get(escaped);
+    if (single !== undefined) {
+      pushByteRun(segments, bytes);
+      segments.push(String.fromCharCode(single));
+      bytes = [];
+      i += 2;
+      continue;
+    }
+    const octal = readOctalEscape(porcelainPath, i + 1);
+    if (octal === null) return porcelainPath;
+    bytes.push(octal.value);
+    i = octal.next;
+  }
+  if (!closed) return porcelainPath;
+  pushByteRun(segments, bytes);
+  const decoded = decodeSegments(segments);
+  return decoded === null ? porcelainPath : decoded;
 }
 
 /** Split `git status --porcelain=v1` output into uncommitted and untracked paths. */
