@@ -174,6 +174,9 @@ describe('attempt resumed head', () => {
       expect(readAttemptRecord(record, { isProxy: types.isProxy })).toEqual(MALFORMED);
       expect(parseVersionedAttemptStateRecord(JSON.parse(JSON.stringify(record)))).toEqual({ status: 'invalid' });
     }
+    // A head that is only inherited is absent.
+    const inherited = Object.assign(Object.create({ resumedFromHead: HEAD_A }) as object, fixAttempt());
+    expect(() => Attempt.fromRecord(inherited)).toThrow('A fix attempt requires a priorAttemptId or a resumedFromHead');
     const adapter = new AttemptRepositoryAdapter({ stateDir: tempDir });
     await expect(adapter.saveAttempt(fixAttempt())).rejects.toThrow(/priorAttemptId/);
   });
