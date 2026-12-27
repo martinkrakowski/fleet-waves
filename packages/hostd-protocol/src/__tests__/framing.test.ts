@@ -232,4 +232,81 @@ describe('FrameDecoder', () => {
       expect(decoder.push(encodeFrame({ n: i }))).toEqual({ frames: [{ n: i }] });
     }
   });
+
+  it('decodes a frame delivered one byte at a time', () => {
+    const expected = { v: 1, id: 'one-byte', note: 'é✓' };
+    const line = encodeFrame(expected);
+    expect(new FrameDecoder().push(line)).toEqual({ frames: [expected] });
+
+    const decoder = new FrameDecoder();
+    const chunk = new Uint8Array(1);
+    for (let i = 0; i < line.length - 1; i += 1) {
+      chunk.set(line.subarray(i, i + 1));
+      expect(decoder.push(chunk)).toEqual({ frames: [] });
+    }
+    chunk.set(line.subarray(line.length - 1));
+    expect(decoder.push(chunk)).toEqual({ frames: [expected] });
+    expect(decoder.push(encodeFrame({ after: true }))).toEqual({ frames: [{ after: true }] });
+  });
+
+  it('refuses an over-long line delivered one byte at a time', () => {
+    const line = withNewline(objectOfSize(MAX_FRAME_BYTES + 1));
+    const decoder = new FrameDecoder();
+    const chunk = new Uint8Array(1);
+    let outcome = decoder.push(chunk);
+    for (let i = 0; i < line.length && outcome.error === undefined; i += 1) {
+      chunk.set(line.subarray(i, i + 1));
+      outcome = decoder.push(chunk);
+    }
+    expect(outcome).toEqual({ frames: [], error: 'frame-too-long' });
+    expect(decoder.push(encodeFrame({ n: 1 }))).toEqual({ frames: [], error: 'stream-failed' });
+  }, 30_000);
+
+  it('is unaffected by a chunk mutated after push', () => {
+    const expected = { p: 'a'.repeat(400), tail: 'é✓' };
+    const line = encodeFrame(expected);
+    expect(line.length).toBeGreaterThan(256);
+    const decoder = new FrameDecoder();
+    for (const piece of [
+      line.subarray(0, 20),
+      line.subarray(20, 120),
+      line.subarray(120, 300),
+      line.subarray(300, line.length - 1),
+    ]) {
+      const chunk = new Uint8Array(piece);
+      expect(decoder.push(chunk)).toEqual({ frames: [] });
+      chunk.fill(0x78);
+    }
+    const terminator = bytes('\n');
+    expect(decoder.push(terminator)).toEqual({ frames: [expected] });
+    terminator.fill(0x78);
+    expect(decoder.push(encodeFrame({ n: 2 }))).toEqual({ frames: [{ n: 2 }] });
+  });
+
+  it('refuses an array-like object in place of a chunk with not-an-object', () => {
+    const decoder = new FrameDecoder();
+    expect(decoder.push({ 0: 0x7b, length: 1 } as unknown as Uint8Array)).toEqual({
+      frames: [],
+      error: 'not-an-object',
+    });
+    expect(decoder.push(encodeFrame({ n: 1 }))).toEqual({ frames: [], error: 'stream-failed' });
+  });
+
+  it('decodes objects with missing, extra, or reserved keys unchanged', () => {
+    const decoder = new FrameDecoder();
+    const lines = [
+      '{}',
+      '{"a":1}',
+      '{"__proto__":1,"constructor":2,"prototype":3,"extra":4}',
+    ];
+    for (const text of lines) {
+      const result = decoder.push(bytes(`${text}\n`));
+      expect(result.error).toBeUndefined();
+      expect(result.frames).toEqual([JSON.parse(text)]);
+      expect(Object.keys(result.frames[0] ?? {}).sort()).toEqual(
+        Object.keys(JSON.parse(text)).sort(),
+      );
+    }
+    expect(decoder.push(encodeFrame({ n: 1 }))).toEqual({ frames: [{ n: 1 }] });
+  });
 });
