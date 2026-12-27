@@ -72,6 +72,12 @@ describe('todoText', () => {
     expect(text).not.toContain('no owner to-dos recorded');
   });
 
+  it('never says empty for an incomplete list with no entries and no sources', () => {
+    const text = todoText(list({ complete: false, sources: [] }));
+    expect(text).toContain('unread sources: some sources');
+    expect(text).not.toContain('no owner to-dos recorded');
+  });
+
   it('prints the unread line only for not-read sources with a reason', () => {
     const text = todoText(
       list({

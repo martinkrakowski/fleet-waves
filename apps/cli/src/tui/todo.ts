@@ -42,7 +42,7 @@ export function todoText(list: OwnerTodoList): string {
     ...(parks !== null && parks > 0 ? [`${parks} parks without an owner item · see the board`] : []),
     ...(list.complete ? [] : [`unread sources: ${unreadSourceNames(list)}`]),
   ];
-  if (list.entries.length === 0 && !noItemsUnread && !questionsUnread) {
+  if (list.complete && list.entries.length === 0 && !noItemsUnread && !questionsUnread) {
     lines.push('no owner to-dos recorded');
     return lines.join('\n');
   }
