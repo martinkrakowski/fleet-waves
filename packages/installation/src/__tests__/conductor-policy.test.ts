@@ -780,6 +780,33 @@ describe('policy.conductor.codeReviewBesideBriefCheck', () => {
   });
 });
 
+describe('policy.conductor.convergingReviews', () => {
+  it('keeps a converging reviews key and adds none when it is absent', () => {
+    for (const convergingReviews of [true, false]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, convergingReviews }));
+      expect(parsed.policy?.conductor).toStrictEqual({ enabled: true, convergingReviews });
+    }
+    const absent = parseV2Fixture(withConductor({ enabled: true }));
+    expect(absent.policy?.conductor).toStrictEqual({ enabled: true });
+  });
+
+  it('refuses a converging reviews value that is not a boolean', () => {
+    for (const convergingReviews of ['true', 1, null, [], [true], {}, { 0: true, length: 1 }]) {
+      expect(parseInstallation(withConductor({ enabled: true, convergingReviews }))).toEqual({
+        ok: false,
+        errors: ['policy.conductor.convergingReviews: must be a boolean'],
+      });
+    }
+  });
+
+  it('refuses an unknown or reserved key beside the converging reviews key', () => {
+    for (const key of ['convergingReview', '__proto__', 'constructor', 'prototype']) {
+      const block: unknown = JSON.parse(`{"enabled":true,"convergingReviews":true,"${key}":true}`);
+      expect(parseInstallation(withConductor(block))).toEqual({ ok: false, errors: ['policy.conductor: unknown key'] });
+    }
+  });
+});
+
 describe('policy.conductor.ciFixRounds (CB41)', () => {
   it('defaults to 1 and keeps the default conductor revision', () => {
     expect(DEFAULT_CONDUCTOR_POLICY.ciFixRounds).toBe(1);
