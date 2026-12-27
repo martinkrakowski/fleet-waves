@@ -77,6 +77,7 @@ export interface PinnedCommitReadPort {
   findTestTitles?(request: PinnedCommitTitlesRequest): Promise<PinnedTitlesRead>;
   /**
    * The `Fleet work order <order>` line reachable from the pinned commit for the unit id, or null when there is none.
+   * A shallow history without that line answers `unreadable`, because the line may stand in the part that is cut off.
    * Optional so a port built before it stays valid.
    */
   mergedUnitOrder?(request: PinnedCommitUnitRequest): Promise<PinnedMergedOrderRead>;

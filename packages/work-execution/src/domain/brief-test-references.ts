@@ -141,18 +141,25 @@ function withoutFencedLines(lines: readonly string[]): readonly string[] {
   });
 }
 
-/** The backticked titles of one section's list items; null when any title is malformed or too many. */
+/** The first code span as markdown reads it: a run of backticks closes at the next run of the same length. */
+const CODE_SPAN = /(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)/;
+
+/** The text of the first code span; null when none is closed. One space on each side goes, as markdown drops it. */
+function firstCodeSpan(text: string): string | null {
+  const content = CODE_SPAN.exec(text)?.[2];
+  if (content === undefined) return null;
+  return content.trim() !== '' && content.startsWith(' ') && content.endsWith(' ') ? content.slice(1, -1) : content;
+}
+
+/** The titles of one section's list items, each the item's first code span; null when any title is malformed or too many. */
 function titlesInSection(lines: readonly string[], start: number): readonly string[] | null {
   const titles: string[] = [];
   for (const line of lines.slice(start + 1)) {
     if (ANY_HEADING.test(line)) break;
     const item = LIST_ITEM.exec(line)?.[1];
     if (item === undefined) continue;
-    const first = item.indexOf('`');
-    const last = item.lastIndexOf('`');
-    if (first < 0 || last <= first + 1) return null;
-    const title = item.slice(first + 1, last);
-    if (title.length > TEST_TITLE_MAX_CHARS || hasControlCharacter(title)) return null;
+    const title = firstCodeSpan(item);
+    if (title === null || title.length > TEST_TITLE_MAX_CHARS || hasControlCharacter(title)) return null;
     titles.push(title);
     if (titles.length > REQUIRED_TEST_TITLES_MAX) return null;
   }

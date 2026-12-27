@@ -1,7 +1,7 @@
 /** The referencing-test search against a real repository in a temporary folder; no network. */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -271,6 +271,55 @@ describe('PinnedCommitReadAdapter.findTestTitles and mergedUnitOrder', () => {
       .toEqual({ status: 'read', titles: ['alpha behaviour holds'] });
     expect(await adapter().mergedUnitOrder({ repositoryPath: repo, commit, id: 'QA-3-B' }))
       .toEqual({ status: 'read', order: 'wo-fleet-v2-qa-3-b-2026-12-27' });
+  });
+
+  it('reads titles that stand nowhere as an empty list', async () => {
+    expect(await adapter().findTestTitles({ repositoryPath: repo, commit, titles: ['absent title', 'another absent title'] }))
+      .toEqual({ status: 'read', titles: [] });
+  });
+
+  it('answers unreadable when git cannot read one test file, whether or not another title is found', async () => {
+    const copy = mkdtempSync(join(tmpdir(), 'referencing-tests-damaged-'));
+    try {
+      cpSync(repo, copy, { recursive: true });
+      const search = (titles: readonly string[]) => adapter().findTestTitles({ repositoryPath: copy, commit, titles });
+      expect(await search(['gamma behaviour holds'])).toEqual({ status: 'read', titles: ['gamma behaviour holds'] });
+      const blob = execFileSync('git', ['-C', copy, 'rev-parse', `${commit}:packages/z/src/other.spec.tsx`], { encoding: 'utf8' }).trim();
+      rmSync(join(copy, '.git', 'objects', blob.slice(0, 2), blob.slice(2)));
+      expect(await search(['gamma behaviour holds'])).toEqual({ status: 'unreadable' });
+      expect(await search(['gamma behaviour holds', 'alpha behaviour holds'])).toEqual({ status: 'unreadable' });
+    } finally {
+      rmSync(copy, { recursive: true, force: true });
+    }
+  });
+
+  it('writes nothing to stderr when every object is readable', async () => {
+    const errors: string[] = [];
+    const watching = new PinnedCommitReadAdapter({
+      executor: {
+        async run(argv: readonly string[]) {
+          const result = await executor.run(argv);
+          errors.push(result.stderr);
+          return result;
+        },
+      },
+    });
+    await watching.findTestTitles({ repositoryPath: repo, commit, titles: ['alpha behaviour holds'] });
+    await watching.findTestTitles({ repositoryPath: repo, commit, titles: ['absent title'] });
+    await watching.mergedUnitOrder({ repositoryPath: repo, commit, id: 'ZZ-9' });
+    expect(errors).toEqual(Array.from({ length: 7 }, () => ''));
+  });
+
+  it('answers unreadable for an order that a shallow history does not hold', async () => {
+    const shallow = mkdtempSync(join(tmpdir(), 'referencing-tests-shallow-'));
+    try {
+      execFileSync('git', ['clone', '-q', '--depth', '1', `file://${repo}`, shallow]);
+      const orderOf = (id: string) => adapter().mergedUnitOrder({ repositoryPath: shallow, commit, id });
+      expect(await orderOf('E7')).toEqual({ status: 'unreadable' });
+      expect(await orderOf('Ab3')).toEqual({ status: 'read', order: 'wo-fleet-v2-ab3-2026-12-27' });
+    } finally {
+      rmSync(shallow, { recursive: true, force: true });
+    }
   });
 
   it('refuses malformed title and id requests without running git', async () => {

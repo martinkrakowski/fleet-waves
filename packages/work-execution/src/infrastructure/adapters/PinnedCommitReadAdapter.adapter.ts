@@ -1,7 +1,7 @@
 /**
  * Read-only kind and text of one path at one pinned commit. A token search reads the
  * commit messages reachable from that commit. Every git call is an argv array through
- * `CommandExecutorPort.run`: only `cat-file`, `ls-tree`, `log` and `grep` run, with no shell, no write, no fetch and no network transport. A blob
+ * `CommandExecutorPort.run`: only `cat-file`, `ls-tree`, `log`, `grep` and `rev-parse` run, with no shell, no write, no fetch and no network transport. A blob
  * above 1 MiB is reported `oversized` before its content is read. Every read first requires the pinned id to be a commit object. A path is
  * `absent` only when that commit's tree has no entry there; every other failure is `unreadable`. A request that is not well formed runs
  * nothing.
@@ -391,6 +391,10 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
     if (run === null || run.error !== undefined || (run.exitCode !== 0 && run.exitCode !== 1)) {
       return { status: 'unreadable' };
     }
+    // `grep` skips a blob it cannot read and names it on stderr only, so any message leaves the answer open.
+    if (run.stderr !== '') {
+      return { status: 'unreadable' };
+    }
     const lines = decodedLines(run.stdout);
     return lines === null ? { status: 'unreadable' } : { status: 'read', titles: foundTitles(titles, lines) };
   }
@@ -420,7 +424,16 @@ export class PinnedCommitReadAdapter implements PinnedCommitReadPort {
       return { status: 'unreadable' };
     }
     const order = lines.map((line) => matcher.exec(line)?.groups?.order).find((candidate) => candidate !== undefined);
-    return { status: 'read', order: order ?? null };
+    if (order !== undefined) {
+      return { status: 'read', order };
+    }
+    return (await this.hasFullHistory(repositoryPath)) ? { status: 'read', order: null } : { status: 'unreadable' };
+  }
+
+  /** Whether git says that the checkout is not shallow; a cut history cannot show that a commit is missing. */
+  private async hasFullHistory(repositoryPath: string): Promise<boolean> {
+    const run = await this.runGit(repositoryPath, ['rev-parse', '--is-shallow-repository']);
+    return run !== null && succeeded(run) && run.stdout.trim() === 'false';
   }
 
   /** The tests of one package that import one of the names; null when the search failed. */

@@ -136,6 +136,17 @@ describe('brief test references', () => {
     }
   });
 
+  it('takes the first code span of an item as its title', () => {
+    const titlesOf = (item: string) => requiredTestTitlesOf(`# QA-3: fact\n\n## Required Test Titles\n\n- ${item}\n`);
+    expect(titlesOf('`first title` (`path/x.test.ts`, `path/y.test.ts`)')).toEqual(['first title']);
+    expect(titlesOf('new: `first title`')).toEqual(['first title']);
+    expect(titlesOf('``reads `x` as text`` (`path/x.test.ts`)')).toEqual(['reads `x` as text']);
+    expect(titlesOf('`` `x` stands first `` (`path/x.test.ts`)')).toEqual(['`x` stands first']);
+    for (const item of ['`never closed', '``closed by a shorter run`', '`closed by a longer run``']) {
+      expect(titlesOf(item)).toBeNull();
+    }
+  });
+
   it('reads a line that opens and ends a code span as text, not as a fence', () => {
     const brief = '# QA-3: fact\n\n```inline```\n\n## Required Test Titles\n\n- `first title`\n';
     expect(requiredTestTitlesOf(brief)).toEqual(['first title']);
