@@ -1,22 +1,24 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { lstat, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import type {
-  AttemptRecord,
-  LaneRunRecord,
-  LaneRunStateValue,
-  ProjectProfileView,
-  ReadPullRequestResult,
-  WorkOrderRecord,
+import {
+  LocalExecutor,
+  WorktreeRecreateAdapter,
+  type AttemptRecord,
+  type LaneRunRecord,
+  type LaneRunStateValue,
+  type ProjectProfileView,
+  type ReadPullRequestResult,
+  type WorkOrderRecord,
 } from '@fleet/work-execution';
 
-import type { FleetCliRuntime } from '../composition.js';
+import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
 import { conductorCommand, type ConductorCliOptions } from '../conductor.js';
 import { TAKEOVER_HANDOVER_MAX_CHARS, TAKEOVER_MAX_COMMITS_PER_ATTEMPT } from '../conductor-takeover.js';
 import type { CliIo } from '../index.js';
@@ -279,6 +281,10 @@ function setup(options: SetupOptions = {}) {
   const readPullRequest = vi.fn(async (_request: unknown): Promise<ReadPullRequestResult> => {
     return options.pullRequest ?? OPEN_PULL_REQUEST;
   });
+  const readLease = vi.fn(async (): Promise<unknown> => null);
+  const createWorktreeOnNewBranch = vi.fn(async (_request: unknown): Promise<{ outcome: string; reason?: string }> => {
+    return { outcome: 'created' };
+  });
   const runtime = {
     execution: {
       readSeatWorkOrder: findWorkOrderById,
@@ -300,11 +306,13 @@ function setup(options: SetupOptions = {}) {
       },
       driverLease: {
         acquire: async () => { writes.push('driver-lease'); },
+        read: readLease,
       },
+      takeoverWorkspace: { createWorktreeOnNewBranch },
     },
     coordination: { listProjectProfilesReadOnly: { listProjectProfiles } },
   } as unknown as FleetCliRuntime;
-  return { runtime, writes, readPullRequest, getRun, listForRun, listProjectProfiles };
+  return { runtime, writes, readPullRequest, getRun, listForRun, listProjectProfiles, readLease, createWorktreeOnNewBranch };
 }
 
 type AttemptChange = { readonly [Key in keyof AttemptRecord]?: unknown };
@@ -371,6 +379,9 @@ async function withStores(files: Readonly<Record<string, string>>, use: (root: s
     await rm(root, { recursive: true, force: true });
   }
 }
+
+/** A usable new file, so that only the shape of the arguments can refuse it. */
+const NEW_FILE = join(tmpdir(), 'fleet-takeover-new.md');
 
 const STORE_TEXTS = Object.fromEntries(Object.entries(STORES).map(([name, records]) => [name, JSON.stringify(records)]));
 
@@ -654,6 +665,15 @@ describe('conductor takeover', () => {
       ['--run', RUN, '--run', RUN],
       [`--run=${RUN}`],
       ['--run', RUN, '--yes'],
+      ['--run', RUN, '--handover', NEW_FILE],
+      ['--run', RUN, '--yes', '--handover'],
+      ['--run', RUN, '--yes', '--handover', null],
+      ['--run', RUN, '--yes', '--handover', 42],
+      ['--run', RUN, '--yes', '--yes', '--handover', NEW_FILE],
+      ['--run', RUN, '--yes', '--handover', NEW_FILE, '--handover', NEW_FILE],
+      ['--run', RUN, '--yes', '--handover', NEW_FILE, '--force'],
+      ['--run', RUN, '--yes', '--handover', NEW_FILE, 'extra'],
+      ['--yes', '--handover', NEW_FILE],
       ['--run', RUN, '--__proto__'],
       ['--constructor'],
     ];
@@ -661,7 +681,7 @@ describe('conductor takeover', () => {
       const answer = await takeover(setup().runtime, argv as readonly string[]);
       expect(answer.code).toBe(2);
       expect(answer.stdout).toBe('');
-      expect(answer.stderr).toContain('conductor takeover takes exactly --run <runId>');
+      expect(answer.stderr).toContain('conductor takeover takes --run <runId>, alone or with both --yes and --handover <abs file>');
     }
   });
 
@@ -726,5 +746,332 @@ describe('conductor takeover', () => {
     expect(answer.code).toBe(0);
     expect(answer.document.pullRequest).toEqual({ outcome: 'unknown' });
     expect(answer.document.lastCommit).toBe(SECOND_HEAD);
+  });
+});
+
+type Current = ReturnType<typeof setup>;
+
+/** Runs `use` with a throwaway state folder and the path of a handover file that does not exist yet. */
+async function withFolder(use: (stateDir: string, handover: string) => Promise<void>): Promise<void> {
+  await withStores({}, (root) => use(join(root, 'state'), join(root, 'handover.md')));
+}
+
+/** `conductor takeover --run <run> --yes --handover <file>` over a fake runtime. */
+function prepare(current: Current, stateDir: string, handover: string) {
+  return takeover(current.runtime, ['--run', RUN, '--yes', '--handover', handover], { stateDir, now: () => NOW });
+}
+
+function git(cwd: string, ...argv: readonly string[]): string {
+  const result = spawnSync('git', ['-C', cwd, ...argv], { encoding: 'utf8' });
+  if (result.status !== 0) {
+    throw new Error(`git ${argv.join(' ')} failed: ${result.stderr}`);
+  }
+  return result.stdout.trim();
+}
+
+interface RealFixture {
+  readonly root: string;
+  readonly stateDir: string;
+  readonly clone: string;
+  readonly runWorktree: string;
+  readonly head: string;
+  readonly runtime: FleetCliRuntime;
+}
+
+/** Real store files, a real clone with the run's own branch and worktree, and the real workspace adapter. */
+async function withRealClone(use: (fixture: RealFixture) => Promise<void>): Promise<void> {
+  await withStores({}, async (root) => {
+    const clone = join(root, 'clone');
+    const worktreeRoot = join(root, 'worktrees');
+    const runWorktree = join(worktreeRoot, 'run');
+    const stateDir = join(root, 'state');
+    await mkdir(clone);
+    await mkdir(worktreeRoot);
+    git(clone, 'init', '--initial-branch=main');
+    git(clone, 'config', 'user.name', 'Fleet Test');
+    git(clone, 'config', 'user.email', 'fleet-test@example.invalid');
+    await writeFile(join(clone, 'one.txt'), 'base\n');
+    git(clone, 'add', '.');
+    git(clone, 'commit', '-m', 'base');
+    git(clone, 'worktree', 'add', '-b', 'fleet/recorded-branch', runWorktree);
+    await writeFile(join(runWorktree, 'one.txt'), 'lane work\n');
+    git(runWorktree, 'commit', '-am', 'lane work');
+    const head = git(runWorktree, 'rev-parse', 'HEAD');
+    await writeFile(join(runWorktree, 'later.txt'), 'not collected\n');
+    const attempt = {
+      ...SECOND_ATTEMPT,
+      worktreePath: runWorktree,
+      artifacts: { ...SECOND_ATTEMPT.artifacts, headCommit: head, commitsSinceBase: [head] },
+    };
+    const stores = {
+      ...STORES,
+      'attempts.json': [FIRST_ATTEMPT, attempt],
+      'project-profiles.json': [{ ...PROFILE, clones: { 'lane-host': { path: clone, worktreeRoot } } }],
+    };
+    for (const [name, records] of Object.entries(stores)) {
+      await writeFile(join(stateDir, name), JSON.stringify(records));
+    }
+    const composed = createFleetCliRuntime({ stateDir });
+    const takeoverWorkspace = new WorktreeRecreateAdapter({
+      executorForRecordedHost: () => ({ ok: true, executor: new LocalExecutor() }),
+    });
+    const runtime = { ...composed, conductor: { ...composed.conductor, takeoverWorkspace } };
+    await use({ root, stateDir, clone, runWorktree, head, runtime });
+  });
+}
+
+const prepareReal = (fixture: RealFixture, handover: string) =>
+  takeover(fixture.runtime, ['--run', RUN, '--handover', handover, '--yes'], { stateDir: fixture.stateDir });
+
+describe('conductor takeover --yes', () => {
+  it('creates the worktree at the last commit and writes the handover in a real clone', async () => {
+    await withRealClone(async (fixture) => {
+      const handover = join(fixture.root, 'handover.md');
+      const answer = await prepareReal(fixture, handover);
+      const worktreePath = join(fixture.root, 'worktrees', 'takeover-feature-x-00000001');
+      expect(answer.document).toMatchObject({
+        outcome: 'prepared',
+        handoverPath: handover,
+        handoverWritten: true,
+        worktreePath,
+        lastCommit: fixture.head,
+      });
+      expect(answer.code).toBe(0);
+      expect(git(worktreePath, 'rev-parse', 'HEAD')).toBe(fixture.head);
+      expect(git(worktreePath, 'symbolic-ref', 'HEAD')).toBe('refs/heads/takeover/feature-x-00000001');
+      expect(await readFile(join(worktreePath, 'one.txt'), 'utf8')).toBe('lane work\n');
+      const text = await readFile(handover, 'utf8');
+      expect(text).toBe(answer.document.handover);
+      expect(text.startsWith(`Work order: ${WORK_ORDER_ID}\n`)).toBe(true);
+      expect((await lstat(handover)).mode & 0o777).toBe(0o600);
+      const steps = answer.document.nextSteps.join('\n');
+      expect(steps).toContain(`cd '${worktreePath}' && yarn install --immutable`);
+      expect(steps).toContain(`--body-file '${handover}'`);
+      expect(steps).not.toContain('worktree add');
+    });
+  }, 60_000);
+
+  it('leaves the run and its journal as they were', async () => {
+    await withRealClone(async (fixture) => {
+      const { stateDir, runWorktree, clone, root } = fixture;
+      const facts = async () => ({
+        // The lock of the guard comes and goes, so only the times of the folder itself may move.
+        stores: (await listing(stateDir)).filter((line) => !line.startsWith('. ')),
+        status: git(runWorktree, 'status', '--short'),
+        head: git(runWorktree, 'rev-parse', 'HEAD'),
+        branch: git(clone, 'rev-parse', 'refs/heads/fleet/recorded-branch'),
+      });
+      const before = await facts();
+      expect(before.status).toBe('?? later.txt');
+      const answer = await prepareReal(fixture, join(root, 'handover.md'));
+      expect(answer.document.outcome).toBe('prepared');
+      expect(await facts()).toEqual(before);
+    });
+  }, 60_000);
+
+  it('changes nothing without --yes', async () => {
+    await withRealClone(async (fixture) => {
+      const before = [await listing(join(fixture.root, 'worktrees')), await listing(fixture.stateDir), git(fixture.clone, 'branch', '--list')];
+      const answer = await takeover(fixture.runtime, ['--run', RUN], { stateDir: fixture.stateDir });
+      expect(answer.document.outcome).toBe('planned');
+      expect(answer.document.nextSteps.join('\n')).toContain(`worktree add -b '${answer.document.branchName}'`);
+      expect(existsSync(answer.document.worktreePath)).toBe(false);
+      expect([await listing(join(fixture.root, 'worktrees')), await listing(fixture.stateDir), git(fixture.clone, 'branch', '--list')])
+        .toEqual(before);
+    });
+  }, 60_000);
+
+  it('refuses under a live driver lease and creates nothing', async () => {
+    await withFolder(async (stateDir, handover) => {
+      const current = setup();
+      const lease = { version: 1, holderId: 'driver', fence: 1, leaseUntilIso: '2026-12-27T12:05:00.000Z' };
+      current.readLease.mockResolvedValue(lease);
+      const refused = await prepare(current, stateDir, handover);
+      expect(refused.code).toBe(1);
+      expect(refused.document).toEqual({ outcome: 'refused', reason: 'driver-lease-live' });
+      expect(current.createWorktreeOnNewBranch).not.toHaveBeenCalled();
+      expect(existsSync(handover)).toBe(false);
+      // The same lease once lapsed lets the command through, so the refusal came from the lease.
+      current.readLease.mockResolvedValue({ ...lease, leaseUntilIso: '2026-12-27T11:55:00.000Z' });
+      expect((await prepare(current, stateDir, handover)).document.outcome).toBe('prepared');
+    });
+  });
+
+  it('holds the lock of the driver lease while it reads again and creates the worktree', async () => {
+    await withFolder(async (stateDir, handover) => {
+      const current = setup();
+      const locked = () => existsSync(join(stateDir, 'conductor-driver-lease.json.lock'));
+      const seen: string[] = [];
+      const read = current.getRun.getMockImplementation();
+      current.getRun.mockImplementation(async () => {
+        seen.push(`read ${locked()}`);
+        return read!();
+      });
+      current.createWorktreeOnNewBranch.mockImplementation(async () => {
+        seen.push(`create ${locked()}`);
+        return { outcome: 'created' };
+      });
+      expect((await prepare(current, stateDir, handover)).code).toBe(0);
+      expect(seen).toEqual(['read false', 'read true', 'create true']);
+      expect(locked()).toBe(false);
+      expect(current.readPullRequest).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('refuses when the run changed between the plan and the guard', async () => {
+    const running = [{ ...JOURNAL_ENTRY, state: 'running' as LaneRunStateValue }];
+    const resumeAsked = [
+      { ...JOURNAL_ENTRY, state: 'parked' as LaneRunStateValue },
+      { ...JOURNAL_ENTRY, entryId: '01ARZ3NDEKTSV4RRFFQ69G5FAW', kind: 'resume', state: null as unknown as LaneRunStateValue },
+    ];
+    for (const later of [running, resumeAsked]) {
+      await withFolder(async (stateDir, handover) => {
+        const current = setup();
+        const first = await current.listForRun();
+        current.listForRun.mockResolvedValueOnce(first).mockResolvedValueOnce(later);
+        const answer = await prepare(current, stateDir, handover);
+        expect(answer.code).toBe(1);
+        expect(answer.document).toEqual({ outcome: 'refused', reason: 'run-changed' });
+        expect(current.createWorktreeOnNewBranch).not.toHaveBeenCalled();
+        expect(existsSync(handover)).toBe(false);
+      });
+    }
+  });
+
+  it('answers unknown and creates nothing when the second read fails', async () => {
+    await withFolder(async (stateDir, handover) => {
+      const current = setup();
+      const first = await current.listForRun();
+      current.listForRun.mockResolvedValueOnce(first).mockRejectedValueOnce(new Error('unreadable'));
+      const answer = await prepare(current, stateDir, handover);
+      expect(answer.code).toBe(1);
+      expect(answer.document).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+      expect(current.createWorktreeOnNewBranch).not.toHaveBeenCalled();
+    });
+  });
+
+  it('creates nothing for a run that the dry run refuses', async () => {
+    await withFolder(async (stateDir, handover) => {
+      const current = setup({ journalState: 'running' });
+      const answer = await prepare(current, stateDir, handover);
+      expect(answer.code).toBe(1);
+      expect(answer.document).toEqual({ outcome: 'refused', reason: 'not-parked' });
+      expect(current.readLease).not.toHaveBeenCalled();
+      expect(current.createWorktreeOnNewBranch).not.toHaveBeenCalled();
+    });
+  });
+
+  it('never overwrites a handover file', async () => {
+    await withFolder(async (stateDir, handover) => {
+      const current = setup();
+      await writeFile(handover, 'mine');
+      const existing = await prepare(current, stateDir, handover);
+      expect(existing.code).toBe(2);
+      expect(existing.stdout).toBe('');
+      expect(existing.stderr).toContain('the absolute path of a file that does not exist, in an existing folder');
+      expect(current.getRun).not.toHaveBeenCalled();
+      expect(current.createWorktreeOnNewBranch).not.toHaveBeenCalled();
+      expect(await readFile(handover, 'utf8')).toBe('mine');
+      // A file that appears after the check is kept too.
+      const later = `${handover}.later`;
+      current.createWorktreeOnNewBranch.mockImplementation(async () => {
+        await writeFile(later, 'also mine');
+        return { outcome: 'created' };
+      });
+      const raced = await prepare(current, stateDir, later);
+      expect(raced.code).toBe(1);
+      expect(raced.document).toMatchObject({ outcome: 'prepared', handoverWritten: false });
+      expect(await readFile(later, 'utf8')).toBe('also mine');
+    });
+  });
+
+  it('takes no handover path that is relative, not plain, a link, or without an existing folder', async () => {
+    await withFolder(async (stateDir, handover) => {
+      const current = setup();
+      const link = `${handover}.link`;
+      await symlink(`${handover}.nowhere`, link);
+      await writeFile(`${handover}.file`, '');
+      const paths = ['handover.md', `${stateDir}/../other.md`, `${handover}/`, `${handover}\nx`, link, `${stateDir}/none/x.md`, `${handover}.file/x.md`, '/', ''];
+      for (const path of paths) {
+        const answer = await prepare(current, stateDir, path);
+        expect([path, answer.code, answer.stdout]).toEqual([path, 2, '']);
+      }
+      expect(current.createWorktreeOnNewBranch).not.toHaveBeenCalled();
+    });
+  });
+
+  it('keeps the text in the output when the handover cannot be written', async () => {
+    await withFolder(async (stateDir, handover) => {
+      const current = setup();
+      const folder = join(stateDir, 'notes');
+      await mkdir(folder);
+      current.createWorktreeOnNewBranch.mockImplementation(async () => {
+        await rm(folder, { recursive: true });
+        return { outcome: 'created' };
+      });
+      const answer = await prepare(current, stateDir, join(folder, 'handover.md'));
+      expect(answer.code).toBe(1);
+      expect(answer.document).toMatchObject({ outcome: 'prepared', handoverWritten: false });
+      expect(answer.document.handover).toContain(FINDING.summary);
+      expect(answer.document.nextSteps[0]).toContain('The handover file was not written in full');
+      expect(existsSync(handover)).toBe(false);
+    });
+  });
+
+  it('passes the planned values and the recorded host of the collected attempt to the workspace', async () => {
+    await withFolder(async (stateDir, handover) => {
+      const current = setup(attemptsWith({}, { artifacts: null, runner: { ...SECOND_ATTEMPT.runner, hostName: 'other-host' } }));
+      expect((await prepare(current, stateDir, handover)).code).toBe(0);
+      expect(current.createWorktreeOnNewBranch.mock.calls).toEqual([[{
+        clonePath: '/clone/project',
+        worktreeRoot: '/worktrees/project',
+        worktreePath: '/worktrees/project/takeover-feature-x-00000001',
+        branchName: 'takeover/feature-x-00000001',
+        startCommit: SECOND_HEAD,
+        recordedHost: SECOND_ATTEMPT.runner,
+      }]]);
+      expect(current.writes).toEqual([]);
+    });
+  });
+
+  it.each([
+    'invalid-request', 'protected-branch', 'clone-config-untrusted', 'outside-worktree-root', 'path-exists',
+    'commit-missing', 'not-a-commit', 'branch-exists', 'git-refused',
+  ])('prints a refusal of the workspace under its own name and writes no handover: %s', async (reason) => {
+    await withFolder(async (stateDir, handover) => {
+      const current = setup();
+      current.createWorktreeOnNewBranch.mockResolvedValue({ outcome: 'refused', reason });
+      const answer = await prepare(current, stateDir, handover);
+      expect(answer.code).toBe(1);
+      expect(answer.document).toEqual({ outcome: 'refused', reason });
+      expect(existsSync(handover)).toBe(false);
+    });
+  });
+
+  it.each([
+    ['refused', 'head-mismatch', 'refused', 'head-mismatch'],
+    ['refused', 'branch-mismatch', 'refused', 'branch-mismatch'],
+    ['refused', 'a-new-reason', 'unknown', 'create-refusal-unrecognised'],
+    ['unknown', 'worktree-add-unanswered', 'unknown', 'worktree-add-unanswered'],
+    ['thrown', '', 'unknown', 'create-failed'],
+  ])('tells the operator to look at the path first when something may exist: %s %s', async (given, givenReason, outcome, reason) => {
+    await withFolder(async (stateDir, handover) => {
+      const current = setup();
+      current.createWorktreeOnNewBranch.mockImplementation(async () => {
+        if (given === 'thrown') throw new Error('lost');
+        return { outcome: given, reason: givenReason };
+      });
+      const answer = await prepare(current, stateDir, handover);
+      expect(answer.code).toBe(1);
+      expect(answer.document).toMatchObject({
+        outcome,
+        reason,
+        host: 'lane-host',
+        branchName: 'takeover/feature-x-00000001',
+        worktreePath: '/worktrees/project/takeover-feature-x-00000001',
+      });
+      expect(answer.document.nextSteps[0]).toContain('Look at /worktrees/project/takeover-feature-x-00000001 on lane-host first');
+      expect(existsSync(handover)).toBe(false);
+    });
   });
 });
