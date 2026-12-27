@@ -61,17 +61,33 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
   /** Shell text that holds a job until the test calls `release()`, or removes the job's base directory. */
   const untilReleased = (): string => `while [ ! -e "${base}/release" ] && [ -d "${base}" ]; do sleep 0.05; done`;
   const release = (): void => writeFileSync(join(base, 'release'), '');
-  /**
-   * Gives a command that must never run its chance to show up: a job started only now runs to its end first,
-   * under whatever load the host has.
-   */
-  const laterJobEnded = async (): Promise<void> => {
-    const ref = 'f'.repeat(24) + '-c0';
-    const allowed = join(base, 'ptrace_allowed');
-    writeFileSync(allowed, '1\n');
-    await new DetachedGateJobs(new LocalExecutor(), { root, ptraceScopeFile: allowed }).poll(request(['true'], { jobRef: ref }));
-    await ended(ref);
+  /** Whether a process can still act: one that has ended but is not yet collected by its parent cannot. */
+  const canAct = (pid: number): boolean => {
+    try {
+      process.kill(pid, 0);
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return stat.charAt(stat.lastIndexOf(')') + 2) !== 'Z';
+    } catch {
+      return false;
+    }
   };
+  /**
+   * Waits until no process of this test's jobs is left. A start forks the job before it answers, and from that fork on
+   * every process of a job, down to a command that names a file in `base`, carries the `base` path in its arguments.
+   * So once none is left, a command that has not run never will.
+   */
+  const noJobProcessLeft = (): Promise<true> =>
+    until('the end of every job process', () => {
+      const left = readdirSync('/proc').some((name) => {
+        if (!/^\d+$/.test(name)) return false;
+        try {
+          return readFileSync(`/proc/${name}/cmdline`, 'utf8').includes(base);
+        } catch {
+          return false;
+        }
+      });
+      return left ? null : true;
+    });
 
   it('returns at once while the job runs, never starts it twice, and collects authenticated output and exit code', async () => {
     const counter = join(base, 'starts');
@@ -139,7 +155,7 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
     expect(started.state === 'done' && started.run.exitCode).toBeNull();
     const read = await jobs.poll(request(['sh', '-c', 'true'], { mode: 'read' }));
     expect(read.state === 'done' && read.run.exitCode).toBeNull();
-    await laterJobEnded();
+    await noJobProcessLeft();
     expect(readdirSync(base)).not.toContain('ran');
   });
 
@@ -171,7 +187,7 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
     mkdirSync(dirOf('b'.repeat(24) + '-c0'), { recursive: true });
     const noMeta = await jobs.poll(request(['sh', '-c', `touch "${ran}"`], { runId: RUN, jobRef: 'b'.repeat(24) + '-c0' }));
     expect(noMeta.state === 'done' && noMeta.run.error).toMatch(/already exists/);
-    await laterJobEnded();
+    await noJobProcessLeft();
     expect(readdirSync(base)).not.toContain('ran');
   });
 
@@ -218,14 +234,27 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
 
   it('kills a hung job at its deadline and reports the typed timeout, even when nobody polls', async () => {
     const sentinel = join(base, 'survived');
-    const argv = ['sh', '-c', `${untilReleased()}; touch "${sentinel}"`];
-    expect((await jobs.poll(request(argv, { timeoutMs: 1000 }))).state).toBe('running');
-    // Nobody polls and nobody releases the command: only the job's own deadline can end it.
-    await ended();
+    const pidFile = join(base, 'command-pid');
+    const argv = ['sh', '-c', `echo $$ > "${pidFile}"; ${untilReleased()}; touch "${sentinel}"`];
+    // A slow host may reach the deadline before the command has recorded its pid: start again with a longer one.
+    let timeoutMs = 1000;
+    let attempt = 0;
+    const pid = await until('a command that recorded its pid before the deadline', async () => {
+      const jobRef = `${'a'.repeat(24)}-c${attempt}`;
+      expect((await jobs.poll(request(argv, { timeoutMs, jobRef }))).state).toBe('running');
+      // Nobody polls and nobody releases the command: only the job's own deadline can end it.
+      await ended(jobRef);
+      const recorded = existsSync(pidFile) ? readFileSync(pidFile, 'utf8').trim() : '';
+      if (/^\d+$/.test(recorded)) return Number(recorded);
+      timeoutMs *= 2;
+      attempt += 1;
+      return null;
+    });
     release();
-    await laterJobEnded();
+    await until('the end of the command itself', () => (canAct(pid) ? null : true));
     expect(readdirSync(base)).not.toContain('survived');
-    const done = await jobs.poll(request(argv, { mode: 'read', timeoutMs: 1000 }));
+    const jobRef = `${'a'.repeat(24)}-c${attempt}`;
+    const done = await jobs.poll(request(argv, { mode: 'read', timeoutMs, jobRef }));
     expect(done.state === 'done' && done.run.errorCode).toBe('timeout');
     expect(done.state).toBe('done');
     if (done.state === 'done') {
@@ -299,7 +328,7 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
     );
     expect((await broken.poll(request(['sh', '-c', `touch "${ran}"`]))).state).toBe('running');
     await ended();
-    await laterJobEnded();
+    await noJobProcessLeft();
     expect(readdirSync(base)).not.toContain('ran');
     const done = await broken.poll(request(['sh', '-c', 'true'], { mode: 'read' }));
     expect(done.state === 'done' && done.run.exitCode).toBeNull();
@@ -310,7 +339,7 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
     writeFileSync(ptrace, '0\n');
     await jobs.poll(request(['sh', '-c', `touch "${ran}"`]));
     await ended();
-    await laterJobEnded();
+    await noJobProcessLeft();
     expect(readdirSync(base)).not.toContain('ran');
     const done = await jobs.poll(request(['sh', '-c', 'true'], { mode: 'read' }));
     expect(done.state === 'done' && done.run.exitCode).toBeNull();
@@ -325,7 +354,7 @@ describe('DetachedGateJobs', { timeout: 120_000 }, () => {
       expect(done.run.errorCode).toBe('spawn-error');
       expect(done.run.error).toBe('gate job record is gone from the host');
     }
-    await laterJobEnded();
+    await noJobProcessLeft();
     expect(readdirSync(base)).not.toContain('ran');
   });
 
