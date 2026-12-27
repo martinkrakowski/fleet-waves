@@ -3,6 +3,7 @@
 export * from "./ActionJournalEntry.js";
 export * from "./Attempt.js";
 export * from "./CapacityReservation.js";
+export * from "./ForgeObservation.js";
 export * from "./LanePlan.js";
 export * from "./LaneRun.js";
 export * from "./MergeRecord.js";

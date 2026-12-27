@@ -25,6 +25,7 @@ import type {
   ConductorPolicy,
   ConductorReviewFixRoundsPolicy,
   ConductorWorkOrdersPolicy,
+  ConductorAutoStartPolicy,
   ConductorReaperArchivePolicy,
   ConductorReaperDiskPolicy,
   ConductorReaperPolicy,
@@ -479,6 +480,13 @@ export const CONDUCTOR_REVIEW_FIX_ROUNDS_KEYS: readonly string[] = freezeKeys<Co
 
 export const CONDUCTOR_WORK_ORDERS_KEYS: readonly string[] = freezeKeys<ConductorWorkOrdersPolicy>()([
   'approvedTtlMinutes',
+]);
+
+/** AUTOSTART-3a: the block is declared but the parser does not accept the key yet. */
+export const CONDUCTOR_AUTO_START_KEYS: readonly string[] = freezeKeys<ConductorAutoStartPolicy>()([
+  'enabled',
+  'maxPerPass',
+  'staleAfterDays',
 ]);
 
 export const CONDUCTOR_REAPER_KEYS: readonly string[] = freezeKeys<ConductorReaperPolicy>()([
