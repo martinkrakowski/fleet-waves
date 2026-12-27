@@ -439,21 +439,30 @@ interface OtherNameHarness {
   readonly dropped: string[];
 }
 
+interface OtherNameHarnessOptions {
+  readonly list?: () => unknown;
+  readonly repository?: { readonly owner: string; readonly repo: string };
+}
+
 /** A `merging` run of PR 7 under the current name, whose queue is a plain fake over the given entries. */
-function otherNameHarness(entries: readonly Record<string, unknown>[]): OtherNameHarness {
+function otherNameHarness(
+  entries: readonly unknown[],
+  options: OtherNameHarnessOptions = {},
+): OtherNameHarness {
   const journal: Record<string, unknown>[] = [];
   const enqueued: string[] = [];
   const dropped: string[] = [];
+  const listAnswer = options.list ?? (() => entries);
   const keyResult = laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12);
   const key = keyResult.ok ? keyResult.key : '';
   const ctx = {
     deps: {
       enqueueMerge: { enqueue: async (c: { entryId: string }) => { enqueued.push(c.entryId); return { outcome: 'created' }; } },
       mergeQueue: {
-        listMergeEntries: async () => entries,
+        listMergeEntries: async () => listAnswer(),
         dropMergeEntry: async (c: { entryId: string }) => { dropped.push(c.entryId); return { outcome: 'dropped' }; },
       },
-      forgeRepository: CURRENT,
+      forgeRepository: options.repository ?? CURRENT,
       newUlid: () => '01JB00000000000000000000ZZ',
       runRepo: { save: async (record: unknown) => ({ outcome: 'saved', record }) },
       runJournal: {
@@ -558,5 +567,158 @@ describe('merge-enqueue beside an entry under the other name of the repository',
     const t = otherNameHarness([namedEntry(EARLIER, { state })]);
     expect(await t.run('reconcile')).toEqual(WAITING);
     expect(t.enqueued).toEqual([OTHER_MINTED]);
+  });
+});
+
+// The queue list is serialized input from another repository: rows arrive as decoded JSON-shaped
+// values. Malformed rows are skipped, unknown keys are ignored, reserved keys are never treated
+// as fields of another row or another repository, and a non-array answer is a wait.
+describe('merge-enqueue reads its queue list as serialized input', () => {
+  const PARKED = { outcome: 'parked', reason: 'ambiguous', qualifier: 'merge-enqueue' };
+  const throwingState = (): Record<string, unknown> =>
+    Object.defineProperty(namedEntry(CURRENT), 'state', {
+      get: () => {
+        throw new Error('trap');
+      },
+    });
+  const throwingRepository = (): Record<string, unknown> =>
+    Object.defineProperty(namedEntry(CURRENT), 'repository', {
+      get: () => {
+        throw new Error('trap');
+      },
+    });
+  const reservedOnlyRow = JSON.parse(
+    `{"__proto__":${JSON.stringify(namedEntry(CURRENT, { entryId: OTHER_MINTED, state: 'merged', runId: RUN_ID }))},"constructor":1,"prototype":2}`,
+  ) as unknown;
+  const MALFORMED_ROWS: ReadonlyArray<readonly [string, unknown]> = [
+    ['null', null],
+    ['undefined', undefined],
+    ['a number', 7],
+    ['a string', 'row'],
+    ['an array', []],
+    ['an empty object', {}],
+    ['a repository of the wrong type', { repository: 5 }],
+    ['a missing repository', { pullRequest: 7, entryId: 'A', state: 'queued', reason: null, supersedes: null, headOid: HEAD_SHA, runId: null }],
+    ['a missing pull request', { repository: CURRENT, entryId: 'A', state: 'queued', reason: null, supersedes: null, headOid: HEAD_SHA, runId: null }],
+    ['a string pull request number', namedEntry(CURRENT, { pullRequest: '7' })],
+    ['a numeric entry id', namedEntry(CURRENT, { entryId: 5 })],
+    ['a numeric state', namedEntry(CURRENT, { state: 5 })],
+    ['a numeric head', namedEntry(CURRENT, { headOid: 5 })],
+    ['a numeric reason', namedEntry(CURRENT, { reason: 5 })],
+    ['a numeric supersedes', namedEntry(CURRENT, { supersedes: 5 })],
+    ['a numeric run id', namedEntry(CURRENT, { runId: 5 })],
+    ['a row whose state getter throws', throwingState()],
+    ['a row whose repository getter throws', throwingRepository()],
+    ['a row with only reserved keys', reservedOnlyRow],
+  ];
+
+  it.each(MALFORMED_ROWS)('skips the malformed row %s in the first enqueue and in the reconcile', async (_name, malformed) => {
+    const act = otherNameHarness([malformed]);
+    expect(await act.run('act')).toEqual(WAITING);
+    expect(act.enqueued).toEqual(['01JB00000000000000000000ZZ']);
+    expect(act.dropped).toEqual([]);
+    expect(act.journal.filter((e) => e.kind === 'result')).toEqual([]);
+    const reconcile = otherNameHarness([malformed]);
+    expect(await reconcile.run('reconcile')).toEqual(WAITING);
+    expect(reconcile.enqueued).toEqual([OTHER_MINTED]);
+    expect(reconcile.dropped).toEqual([]);
+    expect(reconcile.journal.filter((e) => e.kind === 'result')).toEqual([]);
+  });
+
+  it('still reads a valid other-name row beside malformed rows', async () => {
+    const rows = [...MALFORMED_ROWS.map(([, row]) => row), namedEntry(EARLIER, { state: 'queued' })];
+    const act = otherNameHarness(rows);
+    expect(await act.run('act')).toEqual(PARKED);
+    expect(act.enqueued).toEqual([]);
+    const reconcile = otherNameHarness(rows);
+    expect(await reconcile.run('reconcile')).toEqual(PARKED);
+    expect(reconcile.enqueued).toEqual([]);
+  });
+
+  it('waits under a force stop on a malformed row that does not read as foreign', async () => {
+    const t = otherNameHarness([namedEntry(CURRENT, { entryId: 5 })]);
+    expect(await t.run('reconcile', { stopMode: 'force' })).toEqual(WAITING);
+    expect(t.dropped).toEqual([]);
+    expect(t.journal.filter((e) => e.kind === 'result')).toEqual([]);
+  });
+
+  it('skips under a force stop a malformed row that reads as another pull request', async () => {
+    const foreign = namedEntry(CURRENT, { pullRequest: 9, entryId: 5 });
+    const t = otherNameHarness([foreign]);
+    expect(await t.run('reconcile', { stopMode: 'force' })).toMatchObject({
+      outcome: 'acted', result: 'overtaken', reasonCode: 'merge-overtaken',
+    });
+    expect(t.dropped).toEqual([]);
+  });
+
+  it('ignores unknown keys on a row and on its repository', async () => {
+    const row = namedEntry(EARLIER, {
+      state: 'queued',
+      extra: { nested: true },
+      metadata: 'unknown',
+      repository: { ...EARLIER, extra: 'ignored', url: 'https://example.invalid' },
+    });
+    const act = otherNameHarness([row]);
+    expect(await act.run('act')).toEqual(PARKED);
+    expect(act.enqueued).toEqual([]);
+    const reconcile = otherNameHarness([row]);
+    expect(await reconcile.run('reconcile')).toEqual(PARKED);
+    expect(reconcile.enqueued).toEqual([]);
+  });
+
+  it('ignores unknown keys when the own minted entry decides', async () => {
+    const own = namedEntry(CURRENT, {
+      entryId: OTHER_MINTED,
+      state: 'merged',
+      runId: RUN_ID,
+      extra: 'ignored',
+      repository: { ...CURRENT, extra: 'ignored' },
+    });
+    const t = otherNameHarness([own]);
+    expect(await t.run('reconcile')).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'merged' });
+    expect(t.enqueued).toEqual([]);
+  });
+
+  it('matches reserved repository names only by exact equality', async () => {
+    const reserved = { owner: '__proto__', repo: 'x' };
+    const merged = { entryId: OTHER_MINTED, state: 'merged', runId: RUN_ID };
+    const same = otherNameHarness([namedEntry(reserved, merged)], { repository: reserved });
+    expect(await same.run('reconcile')).toMatchObject({ outcome: 'acted', result: 'completed', reasonCode: 'merged' });
+    expect(same.enqueued).toEqual([]);
+    for (const otherRepository of [
+      { owner: 'constructor', repo: 'x' },
+      { owner: '__proto__', repo: 'y' },
+      { owner: 'prototype', repo: 'x' },
+    ]) {
+      const other = otherNameHarness([namedEntry(otherRepository, merged)], { repository: reserved });
+      expect(await other.run('reconcile'), `${otherRepository.owner}/${otherRepository.repo}`).toEqual(WAITING);
+      expect(other.enqueued).toEqual([OTHER_MINTED]);
+    }
+  });
+
+  const NON_ARRAY_ANSWERS: ReadonlyArray<readonly [string, () => unknown]> = [
+    ['null', () => null],
+    ['undefined', () => undefined],
+    ['a number', () => 3],
+    ['a string', () => '[]'],
+    ['a plain object', () => ({})],
+    ['an object with length', () => ({ length: 0 })],
+    ['an array-like with an index', () => ({ 0: namedEntry(EARLIER), length: 1 })],
+    ['an array-like with an enormous length', () => ({ length: 2 ** 40, 0: namedEntry(CURRENT) })],
+    ['a throwing call', () => { throw new Error('queue unavailable'); }],
+  ];
+
+  it.each(NON_ARRAY_ANSWERS)('waits on the non-array list answer %s in the first enqueue and in the reconcile', async (_name, answer) => {
+    const act = otherNameHarness([], { list: answer });
+    expect(await act.run('act')).toEqual(WAITING);
+    expect(act.enqueued).toEqual([]);
+    expect(act.dropped).toEqual([]);
+    expect(act.journal.filter((e) => e.kind === 'intent' && e.key === act.key)).toHaveLength(1);
+    expect(act.journal.filter((e) => e.kind === 'result')).toEqual([]);
+    const reconcile = otherNameHarness([], { list: answer });
+    expect(await reconcile.run('reconcile')).toEqual(WAITING);
+    expect(reconcile.enqueued).toEqual([]);
+    expect(reconcile.dropped).toEqual([]);
+    expect(reconcile.journal.filter((e) => e.kind === 'result')).toEqual([]);
   });
 });
