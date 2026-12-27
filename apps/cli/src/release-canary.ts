@@ -3,11 +3,11 @@
  * own API says what happened, and every fact that cannot be read is a missing fact and never a good one. The child
  * gets only the named variables; no value of them is read, printed or stored. The output of a child is kept within
  * its limit while it streams, and every child is ended with its whole process group. The API of the build is always
- * closed again. The run folder is removed after a pass and kept otherwise, for someone to read; the fix session a pass
- * may have started belongs to the next unit.
+ * closed again. The run folder always stays: the state in it is what a later clean-up of the run needs. The fix session
+ * a pass may have started belongs to the next unit.
  */
 
-import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { types } from 'node:util';
 
@@ -144,7 +144,7 @@ export interface CanaryRunResult {
   readonly seconds: number;
   /** The cost of the lane; `null` when it is not known, never 0. */
   readonly laneCostUsd: number | null;
-  /** The folder of this run, kept for someone to read; `null` when it is gone after a pass or was never made. */
+  /** The folder of this run, which always stays; `null` when none was made. */
   readonly runFolder: string | null;
   /** The folders of earlier runs in the work folder. They are reported and never removed. */
   readonly leftovers: readonly string[];
@@ -621,16 +621,6 @@ interface Outcome {
 
 const withoutCost = (parts: RunParts): Outcome => ({ parts, laneCostUsd: null });
 
-/** Removes the run folder that this run made; the folder when something of it is left. */
-function removeRunFolder(runFolder: string): string | null {
-  try {
-    rmSync(runFolder, { recursive: true, force: true });
-    return hasEntry(runFolder) ? runFolder : null;
-  } catch {
-    return runFolder;
-  }
-}
-
 /** Registers the project and the work order of the test and probes the dispatcher host. */
 async function register(api: CanaryApi, prepared: Prepared, requests: CanaryRequests): Promise<RunParts> {
   const project = await api.registerProject(requests.project);
@@ -672,22 +662,19 @@ async function carryOut({ deps }: CanaryRunInput, prepared: Prepared, api: Canar
   return { parts: { ...parts, ...driven, timedOut, passBroken }, laneCostUsd: costUsd };
 }
 
-/** Opens the API of the build, carries the order out and closes the API; `isClosed` is false when a part of it is left. */
-async function runInFolder(input: CanaryRunInput, prepared: Prepared): Promise<Outcome & { readonly isClosed: boolean }> {
+/** Opens the API of the build, carries the order out and closes the API. */
+async function runInFolder(input: CanaryRunInput, prepared: Prepared): Promise<Outcome> {
   const { build, runFolder, installationFile, env, ghDir, tmpDir } = prepared;
-  if (!isFile(cliEntry(build))) return { ...withoutCost(partsWithout('build-incomplete')), isClosed: true };
+  if (!isFile(cliEntry(build))) return withoutCost(partsWithout('build-incomplete'));
   mkdirSync(tmpDir, { mode: 0o700 });
   const opened = await input.deps.openApi({ build, runDir: runFolder, installationFile, baseEnv: env });
-  if (!opened.ok) return { ...withoutCost(partsWithout(opened.reason)), isClosed: opened.cleanup === 'done' };
-  let isClosed = false;
-  let outcome: Outcome;
+  if (!opened.ok) return withoutCost(partsWithout(opened.reason));
   try {
     mkdirSync(ghDir, { recursive: true, mode: 0o700 });
-    outcome = await carryOut(input, prepared, opened.api);
+    return await carryOut(input, prepared, opened.api);
   } finally {
-    isClosed = (await opened.api.close()) === 'done';
+    await opened.api.close();
   }
-  return { ...outcome, isClosed };
 }
 
 /**
@@ -705,9 +692,8 @@ export async function runReleaseCanary(input: CanaryRunInput): Promise<CanaryRun
     return { result: 'unable', reason, review: 'none', sha, seconds: 0, laneCostUsd: null, runFolder: null, leftovers };
   }
   const { runFolder } = preparation.prepared;
-  const { parts, laneCostUsd, isClosed } = await runInFolder(input, preparation.prepared);
+  const { parts, laneCostUsd } = await runInFolder(input, preparation.prepared);
   const { result, reason, review } = canaryVerdict({ guard: 'ok', ...parts });
   const seconds = Math.max(0, Math.round((deps.clock.now() - startedAt) / 1000));
-  const kept = result === 'pass' && isClosed ? removeRunFolder(runFolder) : runFolder;
-  return { result, reason, review, sha, seconds, laneCostUsd, runFolder: kept, leftovers };
+  return { result, reason, review, sha, seconds, laneCostUsd, runFolder, leftovers };
 }

@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import type { AttemptRecord } from '@fleet/work-execution';
@@ -446,7 +446,7 @@ describe('the release canary', () => {
 
   it('passes when the new build carries the order to a passing review', async () => {
     const runFolder = join(paths.work, `${SHA}-${STAMP}`);
-    expect(await run()).toEqual({ result: 'pass', reason: null, review: 'pass', sha: SHA, seconds: 0, laneCostUsd: 0.25, runFolder: null, leftovers: [] });
+    expect(await run()).toEqual({ result: 'pass', reason: null, review: 'pass', sha: SHA, seconds: 0, laneCostUsd: 0.25, runFolder, leftovers: [] });
     const recorded = calls();
     const conductor = ['--state-dir', join(runFolder, 'state'), 'conductor'];
     expect(recorded.map((call) => call.argv)).toEqual([
@@ -458,7 +458,7 @@ describe('the release canary', () => {
       { build: paths.build, runDir: runFolder, installationFile: paths.installation, baseEnv: recorded[0]?.env },
     ]);
     expect(harness.closed).toBe(1);
-    expect(readdirSync(paths.work)).toEqual([]);
+    expect(readdirSync(paths.work)).toEqual([basename(runFolder)]);
   });
 
   it('starts no further pass after a failed review and reports the review of the first attempt', async () => {
@@ -610,21 +610,20 @@ describe('the release canary', () => {
     await vi.waitFor(() => expect(helpers().filter((pid) => !isGone(pid))).toEqual([]), { timeout: 30_000 });
   }, 90_000);
 
-  it('removes only the folder of a passed run and reports the ones that earlier runs left', async () => {
+  it('keeps the folder of every run, after a pass too, and reports the ones that earlier runs left', async () => {
     writeFileSync(join(paths.work, 'notes.txt'), '');
     setRoutes({ review: 'fail' });
     const failed = await run();
     expect(failed).toMatchObject({ result: 'fail', runFolder: join(paths.work, `${SHA}-${STAMP}`), leftovers: [] });
     setRoutes();
-    expect(await run()).toMatchObject({ result: 'pass', runFolder: null, leftovers: [failed.runFolder] });
-    // Something of the API is still there, so its folder stays.
-    harness.cleanup = 'incomplete';
-    const open = await run();
-    expect(open).toMatchObject({ result: 'pass', leftovers: [failed.runFolder] });
-    expect(readdirSync(paths.work).map((name) => join(paths.work, name))).toEqual(
-      expect.arrayContaining([failed.runFolder, open.runFolder, join(paths.work, 'notes.txt')]),
-    );
-    expect(readdirSync(paths.work)).toHaveLength(3);
+    const passed = await run();
+    expect(passed).toMatchObject({ result: 'pass', leftovers: [failed.runFolder] });
+    // Earlier folders are information only: the next run passes all the same.
+    const next = await run();
+    expect(next).toMatchObject({ result: 'pass', leftovers: [failed.runFolder, passed.runFolder] });
+    const folders = [failed, passed, next].map(({ runFolder }) => runFolder ?? '');
+    expect(readdirSync(paths.work).map((name) => join(paths.work, name)).sort()).toEqual([...folders, join(paths.work, 'notes.txt')].sort());
+    for (const folder of folders) expect(existsSync(join(folder, 'brief-request.json')), folder).toBe(true);
   });
 
   it('counts only a receipt of the check of the order at the collected head as its gate', async () => {
