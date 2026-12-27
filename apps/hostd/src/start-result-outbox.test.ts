@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -404,8 +404,9 @@ describe('start result outbox under pressure', () => {
     await utimes(stale, 0, (clock - DAY - 1000) / 1000);
     await utimes(fresh, 0, (clock - DAY + 1000) / 1000);
     const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => clock });
-    await expect(outbox.list()).resolves.toEqual([]);
-    expect(await filesIn()).toEqual([path.basename(fresh)]);
+    await outbox.put(input('job-1'));
+    await expect(outbox.list()).resolves.toEqual([entryOf('job-1', clock)]);
+    expect(await filesIn()).toEqual([path.basename(fresh), entryName('job-1')].sort());
   });
 
   it('leaves no temporary file behind', async () => {
@@ -417,7 +418,8 @@ describe('start result outbox under pressure', () => {
 
   it('refuses a link in the place of its directory and does not read through it', async () => {
     const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
-    await outbox.put(input('job-1'));
+    await expect(outbox.put(input('job-1'))).resolves.toEqual({ state: 'stored', dropped: 0 });
+    await expect(outbox.list()).resolves.toEqual([entryOf('job-1', 5000)]);
     const target = path.join(dir, 'elsewhere');
     await rename(outboxDir(), target);
     await chmod(target, 0o755);
@@ -428,11 +430,64 @@ describe('start result outbox under pressure', () => {
     expect((await stat(target)).mode & 0o777).toBe(0o755);
   });
 
+  it('neither removes nor sets aside an entry through a link in the place of its directory', async () => {
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
+    await outbox.put(input('job-1'));
+    await outbox.put(input('job-2'));
+    const target = path.join(dir, 'elsewhere');
+    await rename(outboxDir(), target);
+    await symlink(target, outboxDir());
+    await expect(outbox.remove('job-1')).resolves.toBe(false);
+    await expect(outbox.quarantine('job-2')).resolves.toEqual({ ok: false, dropped: 0 });
+    expect((await readdir(target)).sort()).toEqual([entryName('job-1'), entryName('job-2')].sort());
+    await rm(outboxDir());
+    await rename(target, outboxDir());
+    await expect(outbox.remove('job-1')).resolves.toBe(true);
+    await expect(outbox.quarantine('job-2')).resolves.toEqual({ ok: true, dropped: 0 });
+  });
+
+  it('keeps another file under the conflict name and answers that the entry was not set aside', async () => {
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
+    await outbox.put(input('job-1'));
+    const earlier = JSON.stringify(entryOf('job-1', 4000, { result: REFUSED }));
+    await writeRaw(`${entryName('job-1')}.conflict`, earlier);
+    await expect(outbox.quarantine('job-1')).resolves.toEqual({ ok: false, dropped: 0 });
+    expect(await readFile(conflictPath('job-1'), 'utf8')).toBe(earlier);
+    await expect(outbox.list()).resolves.toEqual([entryOf('job-1', 5000)]);
+  });
+
+  it('finishes setting an entry aside that has both names after a crash', async () => {
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
+    await outbox.put(input('job-1'));
+    await link(entryPath('job-1'), conflictPath('job-1'));
+    await expect(outbox.list()).resolves.toEqual([entryOf('job-1', 5000)]);
+    await expect(outbox.put(input('job-1', { result: REFUSED }))).resolves.toEqual({ state: 'exists', dropped: 0 });
+    await expect(outbox.quarantine('job-1')).resolves.toEqual({ ok: true, dropped: 0 });
+    await expect(outbox.list()).resolves.toEqual([]);
+    expect(await filesIn()).toEqual([`${entryName('job-1')}.conflict`]);
+    expect(JSON.parse(await readFile(conflictPath('job-1'), 'utf8'))).toEqual(entryOf('job-1', 5000));
+  });
+
+  it('keeps the entry it just set aside when it is the oldest one', async () => {
+    for (let i = 1; i <= 64; i += 1) {
+      await writeRaw(`${entryName(fillId(i))}.conflict`, JSON.stringify(entryOf(fillId(i), 5000 + i)));
+    }
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 100 });
+    await outbox.put(input('job-old'));
+    await expect(outbox.quarantine('job-old')).resolves.toEqual({ ok: true, dropped: 1 });
+    const files = await filesIn();
+    expect(files).toHaveLength(64);
+    expect(files).toContain(`${entryName('job-old')}.conflict`);
+    expect(files).not.toContain(`${entryName(fillId(1))}.conflict`);
+  });
+
   it('answers failed for a result that could not be read back', async () => {
     const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
     const unusable = { outcome: 'started', sessionId: null, reason: null } as const;
     await expect(outbox.put(input('job-1', { result: unusable }))).resolves.toEqual({ state: 'failed', dropped: 0 });
     expect(await filesIn()).toEqual([]);
+    await expect(outbox.put(input('job-1'))).resolves.toEqual({ state: 'stored', dropped: 0 });
+    await expect(outbox.list()).resolves.toEqual([entryOf('job-1', 5000)]);
   });
 
   it('does not count a shadow job as a start in progress', async () => {

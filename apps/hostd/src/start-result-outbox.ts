@@ -6,7 +6,7 @@
 // its own entry is on disk, so the last one to count sees them all.
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { chmod, link, lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
+import { chmod, link, lstat, mkdir, open, readdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { decodeLaneDispatchResult, type LaneDispatchResult } from '@fleet/hostd-protocol';
 import type { LaneDispatchLaunchOutcome, LaneDispatchLaunchRequest, LaneRunnerLauncher } from './handlers/lane-dispatch.js';
@@ -48,13 +48,18 @@ export type StartResultDecode =
 export type PutState = 'stored' | 'exists' | 'failed';
 
 export interface PutAnswer {
-  /** `stored` when the entry is on disk, `exists` when the job already has one, `failed` when it was not stored. */
+  /**
+   * `stored` when the entry is on disk and flushed, `exists` when the job already has one, `failed` when that is not
+   * certain: mostly nothing was stored, but if only the last flush failed the entry is there, may not outlive a crash
+   * of the host, and a second call answers `exists`.
+   */
   readonly state: PutState;
   /** The number of older entries removed to make room for this one. */
   readonly dropped: number;
 }
 
 export interface QuarantineAnswer {
+  /** Whether the entry is set aside and no longer listed. When false, an entry that was there is still there. */
   readonly ok: boolean;
   /** The number of quarantined entries that were removed to keep the bound of the set aside entries. */
   readonly dropped: number;
@@ -165,10 +170,18 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
   const entryName = (jobId: string): string => createHash('sha256').update(jobId).digest('hex');
   const entryPath = (jobId: string): string => path.join(directory, entryName(jobId));
 
+  /** Whether the directory is there and is one itself: a link in its place is not followed. */
+  const isRealDirectory = async (): Promise<boolean> => {
+    try {
+      return (await lstat(directory)).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+
   const readNames = async (): Promise<readonly string[]> => {
     try {
-      // A link in the place of the directory is not followed.
-      return (await lstat(directory)).isDirectory() ? await readdir(directory) : [];
+      return (await isRealDirectory()) ? await readdir(directory) : [];
     } catch {
       return [];
     }
@@ -223,7 +236,7 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
   /** The private directory, its own name flushed as well. A link in its place is an error. */
   const ensureDirectory = async (): Promise<void> => {
     await mkdir(directory, { recursive: true, mode: 0o700 });
-    if (!(await lstat(directory)).isDirectory()) throw new Error('not a directory');
+    if (!(await isRealDirectory())) throw new Error('not a directory');
     await chmod(directory, 0o700);
     await syncDirectory(path.dirname(directory));
   };
@@ -278,7 +291,8 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
     }
   };
 
-  const pruneConflicts = async (): Promise<number> => {
+  /** Keeps the bound of the entries set aside. The one just set aside is never the one that goes. */
+  const pruneConflicts = async (keptPath: string): Promise<number> => {
     const names = (await readNames()).filter((name) => CONFLICT_NAME.test(name));
     if (names.length <= MAX_QUARANTINED) return 0;
     const conflicts: Array<{ age: number; filePath: string }> = [];
@@ -287,7 +301,8 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
       conflicts.push({ age: await conflictAge(filePath), filePath });
     }
     conflicts.sort((left, right) => left.age - right.age || left.filePath.localeCompare(right.filePath));
-    return removeOldest(conflicts.map((conflict) => conflict.filePath), conflicts.length - MAX_QUARANTINED);
+    const older = conflicts.map((conflict) => conflict.filePath).filter((filePath) => filePath !== keptPath);
+    return removeOldest(older, conflicts.length - MAX_QUARANTINED);
   };
 
   /** The text of an entry. An answer that could not be read back later is an error now, not a silent gap. */
@@ -358,18 +373,40 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
     return kept;
   };
 
-  const remove = async (jobId: string): Promise<boolean> => (await removeOldest([entryPath(jobId)], 1)) === 1;
+  const remove = async (jobId: string): Promise<boolean> =>
+    (await isRealDirectory()) && (await removeOldest([entryPath(jobId)], 1)) === 1;
+
+  /** Gives the entry its second name without replacing a file. A second name it already has is as good as a new one. */
+  const linkConflict = async (finalPath: string, conflictPath: string): Promise<boolean> => {
+    try {
+      await link(finalPath, conflictPath);
+      return true;
+    } catch (error) {
+      if (errorCode(error) !== 'EEXIST') return false;
+      const [entry, conflict] = [await lstat(finalPath), await lstat(conflictPath)];
+      return entry.ino === conflict.ino && entry.dev === conflict.dev;
+    }
+  };
+
+  /**
+   * Links the entry to its conflict name, flushes, then removes the first name, so no moment is without the entry.
+   * After a crash in between both names are there: `list` still returns the entry, `put` answers `exists`, and the
+   * next `quarantine` finishes the work. Another file under the conflict name stays, and so does the entry.
+   */
+  const setAside = async (finalPath: string, conflictPath: string): Promise<boolean> => {
+    if (!(await isRealDirectory()) || !(await linkConflict(finalPath, conflictPath))) return false;
+    await syncDirectory();
+    await removeFile(finalPath);
+    return !(await pathExists(finalPath));
+  };
 
   const quarantine = async (jobId: string): Promise<QuarantineAnswer> => {
     const finalPath = entryPath(jobId);
-    try {
-      await rename(finalPath, `${finalPath}${CONFLICT_SUFFIX}`);
-    } catch {
-      return { ok: false, dropped: 0 };
-    }
-    // The entry is set aside from here on. If the flush fails, at worst a crash brings it back to be set aside again.
+    const conflictPath = `${finalPath}${CONFLICT_SUFFIX}`;
+    if (!(await setAside(finalPath, conflictPath).catch(() => false))) return { ok: false, dropped: 0 };
+    // If this flush fails, at worst a crash brings the first name back, and the entry is set aside again.
     await syncDirectory().catch(() => undefined);
-    return { ok: true, dropped: await pruneConflicts() };
+    return { ok: true, dropped: await pruneConflicts(conflictPath) };
   };
 
   return {
