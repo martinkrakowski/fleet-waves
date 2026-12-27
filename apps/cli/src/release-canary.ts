@@ -438,7 +438,7 @@ async function callChild(deps: CanaryRunDeps, command: CanaryChildCommand, limit
   const end = await endWithin(deps, handle, limitMs);
   endGroup(deps, handle.pid);
   if (end === null) await endWithin(deps, handle, END_LIMIT_MS);
-  if (end === null || end.signal !== null || output.overLimit()) return { exitCode: null, text: null };
+  if (end?.signal !== null || output.overLimit()) return { exitCode: null, text: null };
   return { exitCode: end.exitCode, text: output.text() };
 }
 
