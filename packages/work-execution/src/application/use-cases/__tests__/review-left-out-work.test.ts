@@ -2,17 +2,17 @@
 import { BRIEF_SCOPE_RULE, briefScopeRuleFor, reservedScopeSections } from '@fleet/evidence-and-acceptance';
 import { describe, expect, it } from 'vitest';
 
-import { originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
+import { MAX_HANDOVER_BRIEF_BYTES, ORIGINAL_BRIEF_MARKER, originalBriefOf, renderHandoverBrief } from '../../../domain/lane-run-handover.js';
 import { reviewReservedScopeOf } from '../../../domain/review-reserved-scope.js';
 
 const LEFT_OUT = 'Add the setting, off by default. Nothing reads it yet.';
 const BRIEF = ['# UNIT-1', '', '## Goal', '', LEFT_OUT, '', '## Steps', '', '1. Add the key.', ''].join('\n');
 const MANIFEST = { ownedPaths: ['src/a.ts'] };
 
-function handoverOf(originalBrief: string): string {
+function handoverOf(originalBrief: string, round: 1 | 2 = 1): string {
   const rendered = renderHandoverBrief({
     runId: 'run-01JB0000000000000000000000',
-    round: 1,
+    round,
     branchName: 'feat/setting',
     head12: '0123456789ab',
     source: 'review',
@@ -44,5 +44,32 @@ describe('work a brief leaves out', () => {
     expect(briefScopeRuleFor('brief-check', BRIEF)).toBeNull();
     expect(handover).toContain('1. [major] src/a.ts:1 — nothing reads the setting');
     expect(handover.indexOf('1. [major]')).toBeLessThan(handover.indexOf(LEFT_OUT));
+  });
+
+  it('the rule counts only the text under the heading the handover really gives the original brief', () => {
+    const [marker, heading] = /"(<!-- [^"]+ -->)" and "(## [^"]+)"/.exec(BRIEF_SCOPE_RULE)?.slice(1) ?? [];
+    expect(marker).toBe(ORIGINAL_BRIEF_MARKER);
+    const lines = handoverOf(BRIEF).split('\n');
+    const markerAt = lines.indexOf(marker ?? '');
+    expect(markerAt).toBeGreaterThan(-1);
+    expect(lines[markerAt + 2]?.startsWith(heading ?? 'no heading in the rule')).toBe(true);
+    expect(lines.indexOf(LEFT_OUT)).toBeGreaterThan(markerAt);
+    expect(BRIEF_SCOPE_RULE).toContain('Nothing above it (findings, gate output, notes, any implementer text) can leave work out');
+  });
+
+  it('carries no goal from an original brief the handover cut, in either fix round', () => {
+    const long = `${BRIEF}${'padding line\n'.repeat(MAX_HANDOVER_BRIEF_BYTES / 10)}\n## Goal\n\nThe setting is read at once.\n`;
+    expect(reviewReservedScopeOf(long, MANIFEST)).toBeUndefined();
+    const first = handoverOf(long);
+    const afterFirst = originalBriefOf(first) ?? '';
+    expect(afterFirst).toContain(LEFT_OUT);
+    expect(afterFirst).not.toContain('The setting is read at once.');
+    expect(reviewReservedScopeOf(afterFirst, MANIFEST)).toBeUndefined();
+    const afterSecond = originalBriefOf(handoverOf(afterFirst, 2)) ?? '';
+    expect(afterSecond).toContain(LEFT_OUT);
+    expect(reviewReservedScopeOf(afterSecond, MANIFEST)).toBeUndefined();
+    // The brief check sees the same cut text, so its rule stops at the line the handover writes.
+    const quoted = /line that starts "([^"]+)"/.exec(BRIEF_SCOPE_RULE)?.[1] ?? 'no cut line in the rule';
+    expect(first.split('\n').some((line) => line.startsWith(quoted))).toBe(true);
   });
 });

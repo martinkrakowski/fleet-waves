@@ -109,7 +109,9 @@ describe.each(TRANSPORTS)('the %s transport', (transport) => {
     expect(briefCheck.prompt.split(BRIEF_SCOPE_RULE)).toHaveLength(2);
     const firstRound = await review(transport, makeConformanceRequest({ kind: 'brief-check', briefText: `Do it.\n${HANDOVER}` }));
     expect(firstRound.prompt).not.toContain(BRIEF_SCOPE_RULE);
-    expect((await review(transport, makeConformanceRequest({ kind: 'code-review' }))).prompt).not.toContain(BRIEF_SCOPE_RULE);
+    for (const kind of ['code-review', 'pre-merge'] as const) {
+      expect((await review(transport, makeConformanceRequest({ kind, briefText: HANDOVER }))).prompt).not.toContain(BRIEF_SCOPE_RULE);
+    }
   });
 
   it('leaves the prompt byte for byte as it was when the brief reserves nothing', async () => {

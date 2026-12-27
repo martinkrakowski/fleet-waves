@@ -10,6 +10,8 @@
  * of the three yields no extract and the review runs without one. The caller passes the digest-verified frozen brief, never lane output.
  */
 
+import { isTruncatedOriginalBrief } from './lane-run-handover.js';
+
 export interface ReviewReservedScope {
   /** One line per part the brief leaves to another unit. */
   readonly reservedParts: readonly string[];
@@ -26,7 +28,8 @@ export interface ReviewReservedScope {
    * The `## Goal` section on one line, outside code fences. Absent when the
    * brief has no such section, more than one, or one over
    * `MAX_REVIEW_GOAL_LENGTH` characters; it is never truncated, because a cut
-   * could drop the words that limit what a sentence leaves out.
+   * could drop the words that limit what a sentence leaves out. For the same
+   * reason it is absent when a fix-round handover cut the brief itself.
    */
   readonly goal?: string;
 }
@@ -135,6 +138,9 @@ function inputBoundaryOf(prose: string): string | undefined {
 
 /** The text of the brief's one `## Goal` section on one line, or undefined (see `ReviewReservedScope.goal`). */
 function goalOf(prose: string): string | undefined {
+  if (isTruncatedOriginalBrief(prose)) {
+    return undefined;
+  }
   const lines: string[] = [];
   let sections = 0;
   let inSection = false;

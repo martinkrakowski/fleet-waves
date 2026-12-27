@@ -46,6 +46,11 @@ const TRUNCATION_MARKER_LINE = /^\[original brief truncated: \d+ bytes omitted; 
 const truncatedBriefMarkerLine = (omittedBytes: number): string =>
   `[original brief truncated: ${omittedBytes} bytes omitted; read the brief file in the worktree]`;
 
+/** Whether a recovered original brief carries the marker line of a cut one: only a prefix of it is left. */
+export function isTruncatedOriginalBrief(brief: string): boolean {
+  return TRUNCATION_MARKER_LINE.test(brief);
+}
+
 export interface HandoverFinding {
   readonly findingId: string;
   readonly severity: HandoverFindingSeverity;

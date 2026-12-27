@@ -261,6 +261,29 @@ export function briefInstructions(request: RunIndependentReviewRequest, nonce: s
 }
 
 /**
+ * What one kind review is asked, for the opencode and the CLI prompt alike: the
+ * kind's instructions with its brief, the left-out-work rule of a handover, the
+ * re-review scope and the reserved scope.
+ */
+export function kindInstructionSections(
+  request: RunIndependentReviewRequest,
+  nonce: string,
+  plan: KindPromptPlan,
+  fixDiff: string | null,
+  withScopeRule: boolean,
+): readonly string[] {
+  const scopeRule = withScopeRule ? briefScopeRuleFor(request.kind, request.briefText) : null;
+  return [
+    plan.brief ? briefInstructions(request, nonce, plan.instructions) : plan.instructions,
+    ...(scopeRule !== null ? [scopeRule] : []),
+    ...(request.kind === 'code-review' && request.reReview !== undefined
+      ? [renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff })]
+      : []),
+    ...reservedScopeSections(request, nonce),
+  ];
+}
+
+/**
  * The prompt a conductor review (a request with `kind`) receives: the header
  * names the kind, the instructions come from the kind's plan, and a kind with
  * no plan is refused. `brief-check` and `brief-verify` carry the frozen brief
@@ -293,15 +316,7 @@ function buildKindReviewPrompt(
     sections.push(`Diff summary:\n${wrappedDiffSummary}`);
   }
 
-  sections.push(plan.brief ? briefInstructions(request, nonce, plan.instructions) : plan.instructions);
-  const scopeRule = withScopeRule ? briefScopeRuleFor(request.kind, request.briefText) : null;
-  if (scopeRule !== null) {
-    sections.push(scopeRule);
-  }
-  if (request.kind === 'code-review' && request.reReview !== undefined) {
-    sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
-  }
-  sections.push(...reservedScopeSections(request, nonce));
+  sections.push(...kindInstructionSections(request, nonce, plan, fixDiff, withScopeRule));
   const offeredDiff = plan.diff ? embeddedDiff : null;
 
   let diffEmbedded = false;

@@ -22,13 +22,12 @@ import type {
   RunIndependentReviewRequest,
 } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
+import { kindInstructionSections } from './review-prompt-builder.js';
 import { resolveReviewBase } from './ReviewBaseGuard.js';
-import { briefScopeRuleFor, UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
-import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
-import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
+import { UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
+import { boundedFixDiff } from '../../domain/review-rereview.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import {
-  briefInstructions,
   DEFAULT_REVIEW_TIMEOUT_MS,
   MAX_RAW_OUTPUT_LENGTH,
   MAX_TRANSPORT_STDERR_BYTES,
@@ -300,15 +299,7 @@ export function buildEmbeddedReviewPrompt(
     sections.push(summarySection);
   }
 
-  sections.push(plan.brief ? briefInstructions(request, nonce, plan.instructions) : plan.instructions);
-  const scopeRule = withScopeRule ? briefScopeRuleFor(request.kind, request.briefText) : null;
-  if (scopeRule !== null) {
-    sections.push(scopeRule);
-  }
-  if (request.kind === 'code-review' && request.reReview !== undefined) {
-    sections.push(renderReReviewSection({ reReview: request.reReview, nonce, headSha: request.candidateHeadSha, fixDiff }));
-  }
-  sections.push(...reservedScopeSections(request, nonce));
+  sections.push(...kindInstructionSections(request, nonce, plan, fixDiff, withScopeRule));
 
   sections.push(REVIEW_REPLY_CONTRACT);
 
