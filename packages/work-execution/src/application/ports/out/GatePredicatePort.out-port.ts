@@ -143,6 +143,8 @@ export interface EvaluateGatePredicatesRequest {
   /** The frozen brief's expected artifact paths, which pass the owned rule of the diff check. */
   readonly expectedArtifacts?: readonly string[];
   readonly spec: AcceptanceSpecProps;
+  /** The candidate belongs to this platform's own repository, whose root scripts are known. Absent: any other project. */
+  readonly platformRepository?: boolean;
   /**
    * ASYNC-GATE opt-in: a stable key of this gate run (attempt, head, run). With it
    * the adapter may start the long commands as detached host jobs and answer

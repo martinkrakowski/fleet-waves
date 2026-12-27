@@ -18,6 +18,8 @@ const MAX_FALLBACK_PACKAGES = 4;
 const MAX_ARGUMENT_CHARACTERS = 200;
 
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
+/** This platform's end-to-end tests: run by name they skip themselves, so such a command would prove nothing. */
+const SELF_SKIPPING_TEST = /^apps\/cli\/src\/__tests__\/e2e\//;
 const PACKAGE_FILE = /^((?:packages|apps)\/[A-Za-z0-9_][A-Za-z0-9_.-]*)\/(.+)$/;
 
 export interface FixProofCommandsInput {
@@ -82,6 +84,7 @@ function unitTestFilesOf(input: FixProofCommandsInput): readonly string[] {
   return [...files].filter(
     (file) =>
       (TEST_FILE.test(file) || (input.shellTestRunner && isShellTestRunnerArgv(['sh', file]))) &&
+      !SELF_SKIPPING_TEST.test(file) &&
       file.length <= MAX_ARGUMENT_CHARACTERS &&
       isRenderableHandoverPath(file) &&
       (tracked === null || tracked.has(file)),
