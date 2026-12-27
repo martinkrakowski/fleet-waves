@@ -64,6 +64,19 @@ export const PARK_CAUSE_REASON_CODES: readonly string[] = [
  */
 export const CI_OWED_DETAIL = 'ci-owed';
 
+/**
+ * The `acceptance-rejected` details that name the blocker of a refused assessment, when no more particular detail
+ * (`review-findings`, `second-review-required`) applies: the evidence context's blocker codes, plus `stale` and
+ * `assessment-refused` for an assessment that could not be judged. A fix source and a rejection classifier treat
+ * each like a missing detail.
+ */
+export const ACCEPTANCE_REFUSAL_DETAILS: readonly string[] = [
+  'door', 'finding-unresolved', 'review-failed', 'check-failed', 'check-missing', 'ci-failed', 'ci-pending',
+  'ci-unproven', 'ci-required', 'forge-head-unconfirmed', 'threads-unresolved', 'threads-unreadable',
+  'review-not-independent', 'review-unparseable', 'review-diff-unreadable', 'review-diff-empty',
+  'review-not-passed', 'review-missing', 'stale', 'assessment-refused',
+];
+
 /** `completed` results that still name a failure; every other `completed` result is a success and is never a cause. */
 const COMPLETED_FAILURE_CODES: readonly string[] = [
   'review-failed', 'gate-failed', 'acceptance-rejected', 'diff-too-large', 'premerge-failure',
@@ -79,7 +92,7 @@ export const PARK_CAUSE_PROVIDER_CODES: readonly string[] = PROVIDER_REFUSAL_COD
 /** The detail tokens a cause may carry, each produced by a fixed journal writer. */
 const DETAIL_TOKENS: readonly string[] = [
   // acceptance
-  'slow-gate', 'slow-gate-infra',
+  'slow-gate', 'slow-gate-infra', 'review-findings', 'second-review-required', ...ACCEPTANCE_REFUSAL_DETAILS,
   // refused seat and refused dispatch (`dispatchRefusalDetail`)
   'seat-not-in-plan', 'seat-not-expressible', 'no-reservation', 'reservation-host-mismatch',
   'reservation-worktree-mismatch', 'capabilities-missing', 'prior-not-settled', 'prior-not-found',

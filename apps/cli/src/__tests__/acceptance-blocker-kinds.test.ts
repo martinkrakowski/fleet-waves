@@ -168,6 +168,7 @@ describe('Fleet CLI acceptance delegate blocker kinds', () => {
 
     expect(result).toEqual({
       outcome: 'rejected',
+      blockerCode: 'review-missing',
       reason: 'Acceptance blocked: no independent review was recorded for this candidate head',
       blockerDetails: [
         {
@@ -221,6 +222,7 @@ describe('Fleet CLI acceptance delegate blocker kinds', () => {
 
     expect(result).toEqual({
       outcome: 'rejected',
+      blockerCode: 'stale',
       reason: 'Candidate head or policy revision changed',
       blockerDetails: [
         { kind: 'stale', text: 'Candidate head or policy revision changed' },
@@ -243,6 +245,7 @@ describe('Fleet CLI acceptance delegate blocker kinds', () => {
 
     expect(result).toEqual({
       outcome: 'rejected',
+      blockerCode: 'assessment-refused',
       reason: 'Assessment not found',
       blockerDetails: [{ kind: 'other', text: 'Assessment not found' }],
     });
