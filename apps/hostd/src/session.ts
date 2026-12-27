@@ -102,6 +102,19 @@ export async function runSession(options: SessionOptions): Promise<0 | 1> {
     }
   };
 
+  // A refused request is still audited, so it occupies an in-flight slot until
+  // its audit settles; past the limit the usual `busy` refusal answers instead.
+  const auditRefusal = (request: HostdRequest, outcome: Outcome): void => {
+    inFlight.add(request.id);
+    track(async () => {
+      try {
+        await conclude(request, outcome);
+      } finally {
+        inFlight.delete(request.id);
+      }
+    });
+  };
+
   const execute = async (
     request: HostdRequest,
     definition: VerbDefinition,
@@ -164,16 +177,16 @@ export async function runSession(options: SessionOptions): Promise<0 | 1> {
     }
     const stateValid = Number.isSafeInteger(hostState.highestEpoch) && hostState.highestEpoch >= -1;
     if (definition.verbClass === 'write' && !stateValid) {
-      track(() => conclude(request, 'internal'));
+      auditRefusal(request, 'internal');
       return true;
     }
     if (definition.verbClass === 'write' && request.epoch < hostState.highestEpoch) {
-      track(() => conclude(request, 'stale-epoch'));
+      auditRefusal(request, 'stale-epoch');
       return true;
     }
     const args = definition.decodeArgs(request.args);
     if (!args.ok) {
-      track(() => conclude(request, 'invalid-args'));
+      auditRefusal(request, 'invalid-args');
       return true;
     }
     if (stateValid) hostState.highestEpoch = Math.max(hostState.highestEpoch, request.epoch);
