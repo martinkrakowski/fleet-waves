@@ -29,6 +29,30 @@ const EMPTY_PASSES = {
   },
 };
 
+const EMPTY_FINDINGS = {
+  operationId: "op-findings",
+  code: "OK",
+  result: {
+    outcome: "listed",
+    store: "readable",
+    findings: [],
+    total: 0,
+    truncated: false,
+  },
+};
+
+const FINDING = {
+  findingId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+  kind: "leaked-slot",
+  subject: "attempt-1",
+  action: "repair",
+  state: "open",
+  sightings: 2,
+  firstSightingIso: "2026-10-13T14:02:10.000Z",
+  lastSightingIso: null,
+  revision: 1,
+};
+
 type Reply =
   | { source: "api"; data: unknown }
   | {
@@ -53,8 +77,13 @@ function fallbackReply(fallbackReason: string, status: number | null): Reply {
   return { source: "fixture-fallback", fallbackReason, status };
 }
 
-function fakeClient(reply: Reply, passReply?: PassReply) {
+function fakeClient(
+  reply: Reply,
+  passReply?: PassReply,
+  findingsReply?: PassReply,
+) {
   const passes = passReply ?? apiReply(EMPTY_PASSES);
+  const findings = findingsReply ?? apiReply(EMPTY_FINDINGS);
   return {
     fetchRunSchedule: async <T>(fallback: T): Promise<LiveEndpointResult<T>> => {
       if (reply.source === "api") {
@@ -89,6 +118,25 @@ function fakeClient(reply: Reply, passReply?: PassReply) {
         status: passes.status,
         data: fallback,
         fallbackReason: passes.fallbackReason,
+      };
+    },
+    fetchReaperFindings: async <T>(
+      _query: { readonly limit?: number },
+      fallback: T,
+    ): Promise<LiveEndpointResult<T>> => {
+      if (findings.source === "api") {
+        return {
+          source: "api",
+          status: 200,
+          data: findings.data as T,
+          fallbackReason: null,
+        };
+      }
+      return {
+        source: "fixture-fallback",
+        status: findings.status,
+        data: fallback,
+        fallbackReason: findings.fallbackReason,
       };
     },
   };
@@ -335,6 +383,73 @@ describe("loadConductor", () => {
       now,
     );
     expect(data.view).toBe("error");
+  });
+
+  it("shows unreadable when the read fails", async () => {
+    const data = await loadConductor(
+      fakeClient(
+        apiReply(RECORDED),
+        apiReply(EMPTY_PASSES),
+        fallbackReply("api boundary returned 500 for /v1/reaper/findings", 500),
+      ),
+      now,
+    );
+    expect(data.view).toBe("listed");
+    if (data.view === "listed") {
+      expect(data.findings).toEqual({
+        store: "unreadable",
+        findings: [],
+        total: 0,
+        truncated: false,
+        reason: "unreadable",
+      });
+    }
+  });
+
+  it("shows unreadable when the findings envelope does not parse", async () => {
+    const data = await loadConductor(
+      fakeClient(
+        apiReply(RECORDED),
+        apiReply(EMPTY_PASSES),
+        apiReply({ code: "OK", result: { outcome: "listed", store: "mystery" } }),
+      ),
+      now,
+    );
+    expect(data.view).toBe("listed");
+    if (data.view === "listed") {
+      expect(data.findings.store).toBe("unreadable");
+      expect(data.findings.findings).toEqual([]);
+    }
+  });
+
+  it("lists open findings from the envelope", async () => {
+    const data = await loadConductor(
+      fakeClient(
+        apiReply(RECORDED),
+        apiReply(EMPTY_PASSES),
+        apiReply({
+          operationId: "op-findings",
+          code: "OK",
+          result: {
+            outcome: "listed",
+            store: "readable",
+            findings: [FINDING],
+            total: 1,
+            truncated: false,
+          },
+        }),
+      ),
+      now,
+    );
+    expect(data.view).toBe("listed");
+    if (data.view === "listed") {
+      expect(data.findings).toEqual({
+        store: "readable",
+        findings: [FINDING],
+        total: 1,
+        truncated: false,
+      });
+    }
   });
 });
 

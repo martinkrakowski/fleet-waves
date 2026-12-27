@@ -25,6 +25,10 @@ import {
   type PassListView,
 } from "./map-passes";
 import {
+  parseReaperFindingsEnvelope,
+  type ReaperFindingsView,
+} from "./map-reaper-findings";
+import {
   parseRunDetailEnvelope,
   parseRunsBoardEnvelope,
   type RunCardView,
@@ -33,12 +37,14 @@ import {
 } from "./map-runs";
 
 const PASS_LIST_LIMIT = 32;
+const FINDINGS_LIMIT = 200;
 
 export type ConductorView =
   | {
       readonly view: "listed";
       readonly schedule: ScheduleView;
       readonly passes: PassListView;
+      readonly findings: ReaperFindingsView;
       readonly runs: readonly RunCardView[];
       readonly runsTruncated: boolean;
     }
@@ -77,6 +83,14 @@ const UNREADABLE_PASSES: PassListView = {
   passes: [],
   total: 0,
   truncated: false,
+};
+
+const UNREADABLE_FINDINGS: ReaperFindingsView = {
+  store: "unreadable",
+  findings: [],
+  total: 0,
+  truncated: false,
+  reason: "unreadable",
 };
 
 function envelopeCode(data: unknown): string | null {
@@ -130,6 +144,19 @@ function readPasses(passesEndpoint: LiveEndpointResult<unknown>): PassListView {
     return UNREADABLE_PASSES;
   }
   return parseConductorPassesEnvelope(passesEndpoint.data) ?? UNREADABLE_PASSES;
+}
+
+/**
+ * A missing, failed or unparsable findings read is reported `unreadable`
+ * rather than an empty list, and never fails the page.
+ */
+function readFindings(
+  findingsEndpoint: LiveEndpointResult<unknown> | undefined,
+): ReaperFindingsView {
+  if (findingsEndpoint === undefined || findingsEndpoint.source !== "api") {
+    return UNREADABLE_FINDINGS;
+  }
+  return parseReaperFindingsEnvelope(findingsEndpoint.data) ?? UNREADABLE_FINDINGS;
 }
 
 function errorReason(data: unknown, path: string): string {
@@ -198,13 +225,16 @@ function fallbackConductor(
 }
 
 export async function loadConductor(
-  client: Pick<FleetWebApiClient, "fetchRunSchedule" | "fetchConductorPasses"> =
-    createFleetWebApiClient(),
+  client: Pick<
+    FleetWebApiClient,
+    "fetchRunSchedule" | "fetchConductorPasses" | "fetchReaperFindings"
+  > = createFleetWebApiClient(),
   now: () => Date = () => new Date(),
 ): Promise<ConductorData> {
   const observedAtIso = now().toISOString();
   const fetchRunSchedule = client.fetchRunSchedule;
   const fetchConductorPasses = client.fetchConductorPasses;
+  const fetchReaperFindings = client.fetchReaperFindings;
   if (fetchRunSchedule === undefined || fetchConductorPasses === undefined) {
     return notConfigured(observedAtIso);
   }
@@ -255,11 +285,16 @@ export async function loadConductor(
     { limit: PASS_LIST_LIMIT },
     null,
   );
+  const findingsEndpoint =
+    fetchReaperFindings === undefined
+      ? undefined
+      : await fetchReaperFindings({ limit: FINDINGS_LIMIT }, null);
 
   return {
     view: "listed",
     schedule: parsed,
     passes: readPasses(passesEndpoint),
+    findings: readFindings(findingsEndpoint),
     runs: runsParsed.board.runs,
     runsTruncated: runsParsed.board.runsTruncated,
     source: endpoint.source,
