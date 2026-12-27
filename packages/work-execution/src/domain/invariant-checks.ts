@@ -303,7 +303,7 @@ export interface InvariantSnapshot {
         readonly markerIso: string;
         /** How many roots the probe watched, from 1 to 32. */
         readonly checkedRoots: number;
-        /** The writes seen under the retired roots, at most 32 records. */
+        /** The writes seen under the retired roots, at most 32 records; repeated classes are combined. */
         readonly violations: readonly {
           /** The class of the path, never the path itself. */
           readonly pathClass: string;
@@ -1157,8 +1157,8 @@ function inv21(p: unknown): Outcome {
 }
 
 /**
- * The armed reading: the marker time, the number of watched roots and the writes seen under them. Every
- * record is one class of write; a class may be named more than once and every record counts.
+ * The armed reading: the marker time, the number of watched roots and the writes seen under them. Repeated
+ * records of one class are combined: their counts add and the newest write time wins.
  */
 function inv21Armed(p: Rec): Outcome {
   const markerIso = own(p, "markerIso");
@@ -1169,19 +1169,30 @@ function inv21Armed(p: Rec): Outcome {
     return MALFORMED;
   }
   if (!Array.isArray(violations) || violations.length > LEGACY_MAX_VIOLATIONS) return MALFORMED;
-  const parsed: LegacyViolation[] = [];
+  const byClass = new Map<string, LegacyViolation>();
   for (const raw of violations as unknown[]) {
     const violation = legacyViolation(raw);
     if (violation === null) return MALFORMED;
-    parsed.push(violation);
+    const current = byClass.get(violation.pathClass);
+    if (current === undefined) {
+      byClass.set(violation.pathClass, violation);
+      continue;
+    }
+    const count = current.count + violation.count;
+    if (!Number.isSafeInteger(count)) return MALFORMED;
+    const latestMtimeIso =
+      Date.parse(violation.latestMtimeIso) > Date.parse(current.latestMtimeIso)
+        ? violation.latestMtimeIso
+        : current.latestMtimeIso;
+    byClass.set(violation.pathClass, { pathClass: violation.pathClass, count, latestMtimeIso });
   }
-  const ordered = [...parsed].sort(
+  const ordered = [...byClass.values()].sort(
     (a, b) => Number(a.pathClass > b.pathClass) - Number(a.pathClass < b.pathClass),
   );
   return {
-    verdict: parsed.length > 0 ? "fail" : "ok",
+    verdict: ordered.length > 0 ? "fail" : "ok",
     evidence: [
-      `violations=${parsed.length}`,
+      `violations=${ordered.length}`,
       ...ordered
         .slice(0, LEGACY_EVIDENCE_CLASSES)
         .map((violation) => `class=${violation.pathClass} count=${violation.count} latest=${violation.latestMtimeIso}`),

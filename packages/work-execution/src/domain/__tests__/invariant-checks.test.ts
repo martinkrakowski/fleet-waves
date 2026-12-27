@@ -2118,6 +2118,10 @@ describe("INV21 writes under a retired root", () => {
       ["a negative count", withViolations([violation("state-dir", -1)])],
       ["a fractional count", withViolations([violation("state-dir", 1.5)])],
       ["a count above the safe integer range", withViolations([violation("state-dir", 1e21)])],
+      [
+        "a repeated class count above the safe integer range",
+        withViolations([violation("state-dir", Number.MAX_SAFE_INTEGER), violation("state-dir", 1)]),
+      ],
       ["a time without a zone", withViolations([violation("state-dir", 1, "2026-12-02T11:00:00")])],
       ["33 violations", withViolations(Array.from({ length: 33 }, (_, i) => violation(`class-${String(i).padStart(2, "0")}`)))],
       ["a polluted probe", JSON.parse('{"armed":false,"reason":"marker-absent","__proto__":{"x":1}}')],
@@ -2154,13 +2158,16 @@ describe("INV21 writes under a retired root", () => {
     expect(inv21(armed(many(33)))).toMatchObject(refused("malformed-field"));
   });
 
-  it("counts every record of a repeated class and keeps one signature token", () => {
-    const probe = armed([violation("state-dir", 1), violation("state-dir", 2)]);
-    expect(inv21(probe).evidence).toEqual([
-      "violations=2",
-      `class=state-dir count=1 latest=${LATEST}`,
-      `class=state-dir count=2 latest=${LATEST}`,
-    ]);
+  it("reports a repeated class once with its total count and newest write", () => {
+    const older = "2026-12-02T10:00:00.000Z";
+    const probe = armed([violation("state-dir", 2, LATEST), violation("state-dir", 3, older)]);
+
+    const r = inv21(probe);
+    expect(r).toMatchObject({
+      verdict: "fail",
+      evidence: ["violations=1", `class=state-dir count=5 latest=${LATEST}`],
+    });
+    expect(r.evidence.filter((line) => line.startsWith("class="))).toHaveLength(1);
     expect(signatureFor(probe).projectedTokens).toEqual(["class=state-dir"]);
   });
 
