@@ -6,7 +6,11 @@ import { describe, expect, it, vi } from 'vitest';
 import { BriefAdmissionStoreAdapter } from '../../../infrastructure/adapters/BriefAdmissionStoreAdapter.adapter.js';
 import type { AdmitBriefRequest, ReportWorkOnBaseRequest } from '../../ports/in/AdmitBriefPort.in-port.js';
 import type { BriefAdmissionStorePort } from '../../ports/out/BriefAdmissionStorePort.out-port.js';
-import type { PinnedCommitReadPort } from '../../ports/out/PinnedCommitReadPort.out-port.js';
+import type {
+  PinnedCommitReadPort,
+  PinnedCommitTitlesRequest,
+  PinnedCommitUnitRequest,
+} from '../../ports/out/PinnedCommitReadPort.out-port.js';
 import { AdmitBriefUseCase } from '../AdmitBriefUseCase.use-case.js';
 import type { AdmitBriefDependencies } from '../AdmitBriefUseCase.use-case.js';
 
@@ -447,6 +451,24 @@ describe('AdmitBriefUseCase work on base', () => {
       throw new Error('expected reported findings');
     }
     expect(admitted.warnings).toEqual(report.findings);
+  });
+
+  it('calls the base readers as methods of the read port', async () => {
+    const read: PinnedCommitReadPort & { label: string } = {
+      ...commitRead(),
+      label: 'read',
+      async findTestTitles(this: { label: string }, request: PinnedCommitTitlesRequest) {
+        return { status: 'read' as const, titles: this.label === 'read' ? request.titles : [] };
+      },
+      async mergedUnitOrder(this: { label: string }, _request: PinnedCommitUnitRequest) {
+        return { status: 'read' as const, order: this.label === 'read' ? '42' : null };
+      },
+    };
+    const { useCase } = setup({ commitRead: read });
+    expect(await useCase.reportWorkOnBase(reportRequest(briefText))).toEqual({
+      outcome: 'reported',
+      findings: ['work-on-base: all 2 required test titles exist', 'work-on-base: merged as 42'],
+    });
   });
 
   it('does not run the check when the pinned commit answers for no path', async () => {

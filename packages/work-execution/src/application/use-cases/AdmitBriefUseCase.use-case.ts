@@ -249,11 +249,7 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     baseCommit: string,
     titles: readonly string[],
   ): Promise<readonly string[] | null> {
-    const read = this.deps.commitRead.findTestTitles;
-    if (read === undefined) {
-      return null;
-    }
-    const answer = await read({ repositoryPath, commit: baseCommit, titles });
+    const answer = await this.deps.commitRead.findTestTitles?.({ repositoryPath, commit: baseCommit, titles });
     if (typeof answer !== 'object' || answer === null || answer.status !== 'read' || !Array.isArray(answer.titles)) {
       return null;
     }
@@ -266,11 +262,7 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     baseCommit: string,
     id: string,
   ): Promise<readonly string[] | null> {
-    const read = this.deps.commitRead.mergedUnitOrder;
-    if (read === undefined) {
-      return null;
-    }
-    const answer = await read({ repositoryPath, commit: baseCommit, id });
+    const answer = await this.deps.commitRead.mergedUnitOrder?.({ repositoryPath, commit: baseCommit, id });
     if (typeof answer !== 'object' || answer === null || answer.status !== 'read') {
       return null;
     }
