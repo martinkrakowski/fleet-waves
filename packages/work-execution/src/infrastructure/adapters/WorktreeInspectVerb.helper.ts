@@ -5,7 +5,7 @@
  * cannot fully check.
  */
 
-import { decodeWorktreeInspectArgs } from '@fleet/hostd-protocol';
+import { INSPECTION_RULES_VERSION, decodeWorktreeInspectArgs } from '@fleet/hostd-protocol';
 import type { JsonObject } from '@fleet/hostd-protocol';
 
 import type { WorktreeInspection } from '../../application/ports/out/WorkspacePort.out-port.js';
@@ -95,7 +95,7 @@ export type InspectViaVerbResult =
 
 /**
  * Ask the host agent. A typed refusal throws. A transport failure, a request
- * the verb contract cannot carry, or an answer that fails the runtime
+ * the verb contract cannot carry, an agent with other inspection rules, or an answer that fails the runtime
  * re-check is `fallback`: no verb answer is ever partly used.
  */
 export async function inspectWorktreeViaVerb(
@@ -103,10 +103,12 @@ export async function inspectWorktreeViaVerb(
   request: InspectViaVerbRequest,
 ): Promise<InspectViaVerbResult> {
   const existsPaths = [...request.residueFiles, ...request.expectedRelativePaths];
-  const args = { worktree: request.worktreePath, existsPaths };
+  const args = { worktree: request.worktreePath, existsPaths, rules: INSPECTION_RULES_VERSION };
   if (!decodeWorktreeInspectArgs(args).ok) return { kind: 'fallback' };
   const outcome = await verbs.verb('worktree.inspect', args as unknown as JsonObject);
   if (!outcome.ok) {
+    // The arguments passed this side's own check, so the agent has other inspection rules.
+    if (outcome.kind === 'refusal' && outcome.code === 'invalid-args') return { kind: 'fallback' };
     if (outcome.kind === 'refusal') {
       throw new Error(`worktree.inspect refused in ${request.worktreePath}: ${outcome.code}`);
     }
