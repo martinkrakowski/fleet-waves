@@ -172,17 +172,21 @@ describe('shadow pull runner wiring', () => {
     const codes: string[] = [];
     const startWithStoreAfter = async (ms: number): Promise<{ ended: () => boolean; result: Promise<unknown> }> => {
       let ended = false;
-      let result: Promise<unknown> = Promise.resolve();
-      await new Promise<void>((asked) => {
-        const listRuns: PullRunnerWiring['listRuns'] = async () => {
-          const answer = new Promise((resolve) => setTimeout(resolve, ms));
-          asked();
-          await answer;
-          return [{ runId: 'run-1', workOrderId: 'wo-1', attemptIds: ['attempt-1'] }];
-        };
-        result = compose({ listRuns, onProblem: (code) => void codes.push(code) }).startSession({ ...REQUEST });
-        void result.finally(() => (ended = true));
+      let ask = (): void => undefined;
+      const asked = new Promise<void>((resolve) => (ask = resolve));
+      const listRuns: PullRunnerWiring['listRuns'] = async () => {
+        const answer = new Promise((resolve) => setTimeout(resolve, ms));
+        ask();
+        await answer;
+        return [{ runId: 'run-1', workOrderId: 'wo-1', attemptIds: ['attempt-1'] }];
+      };
+      const result = compose({ listRuns, onProblem: (code) => void codes.push(code) }).startSession({ ...REQUEST });
+      const over = result.then(() => {
+        ended = true;
+        throw new Error('the start ended before it asked the run store');
       });
+      // A start that fails or ends without asking the store ends the test here; later the race is settled.
+      await Promise.race([asked, over]);
       return { ended: () => ended, result };
     };
 
