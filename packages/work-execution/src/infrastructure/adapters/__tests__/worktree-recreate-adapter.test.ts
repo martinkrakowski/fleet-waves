@@ -196,6 +196,242 @@ describe('createWorktreeFromRef', () => {
   });
 });
 
+describe('createWorktreeOnNewBranch', () => {
+  const NEW_BRANCH = 'fleet/run-new-01ARZ3NDEKTSV4RRFFQ69G5FAV';
+  const request = (env: Env, over: Record<string, unknown> = {}) => ({
+    clonePath: env.clone,
+    worktreeRoot: env.root,
+    worktreePath: env.worktree,
+    branchName: NEW_BRANCH,
+    startCommit: env.head,
+    recordedHost: HOST,
+    ...over,
+  });
+
+  it('creates a worktree on a new branch at the named commit', async () => {
+    const env = setup();
+    writeFileSync(path.join(env.clone, 'a.txt'), 'two\n');
+    git(env.clone, 'commit', '-q', '-am', 'second');
+    const other = path.join(env.base, 'other');
+    git(env.clone, 'worktree', 'add', '-q', other, BRANCH);
+    const rec = local();
+    expect(await workspaceOver(rec).createWorktreeOnNewBranch(request(env))).toEqual({ outcome: 'created' });
+    expect(git(env.worktree, 'rev-parse', 'HEAD')).toBe(env.head);
+    expect(git(env.worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/' + NEW_BRANCH);
+    expect(git(env.clone, 'rev-parse', 'refs/heads/' + NEW_BRANCH)).toBe(env.head);
+    expect(git(env.clone, 'rev-parse', 'refs/heads/' + BRANCH)).toBe(env.head);
+    expect(git(other, 'rev-parse', 'HEAD')).toBe(env.head);
+    expect(git(other, 'symbolic-ref', 'HEAD')).toBe('refs/heads/' + BRANCH);
+    const add = rec.calls.find((argv) => argv.includes('worktree'));
+    expect(add).toBeDefined();
+    expect(add!.slice(add!.indexOf('worktree'))).toEqual(['worktree', 'add', '-b', NEW_BRANCH, '--', env.worktree, env.head]);
+    expect(add).not.toContain('--force');
+    expect(add).not.toContain('-f');
+  });
+
+  it('refuses a branch that exists and leaves it where it was', async () => {
+    const env = setup();
+    writeFileSync(path.join(env.clone, 'a.txt'), 'two\n');
+    git(env.clone, 'commit', '-q', '-am', 'second');
+    const newer = git(env.clone, 'rev-parse', 'main');
+    const rec = local();
+    expect(await workspaceOver(rec).createWorktreeOnNewBranch(request(env, { branchName: BRANCH, startCommit: newer }))).toEqual({
+      outcome: 'refused',
+      reason: 'branch-exists',
+    });
+    expect(git(env.clone, 'rev-parse', 'refs/heads/' + BRANCH)).toBe(env.head);
+    expect(existsSync(env.worktree)).toBe(false);
+    expect(rec.calls.some((argv) => argv.includes('add'))).toBe(false);
+  });
+
+  it('refuses a commit the clone does not hold and adds nothing', async () => {
+    const env = setup();
+    const rec = local();
+    expect(await workspaceOver(rec).createWorktreeOnNewBranch(request(env, { startCommit: 'f'.repeat(40) }))).toEqual({
+      outcome: 'refused',
+      reason: 'commit-missing',
+    });
+    expect(existsSync(env.worktree)).toBe(false);
+    expect(git(env.clone, 'branch', '--list', NEW_BRANCH)).toBe('');
+    expect(rec.calls.some((argv) => argv.includes('add'))).toBe(false);
+  });
+
+  it('refuses a path outside the worktree root, inside the clone or already in use', async () => {
+    const env = setup();
+    const rec = local();
+    const ws = workspaceOver(rec);
+    expect(await ws.createWorktreeOnNewBranch(request(env, { worktreePath: path.join(env.base, 'elsewhere') }))).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+    });
+    expect(
+      await ws.createWorktreeOnNewBranch(request(env, { worktreeRoot: env.clone, worktreePath: path.join(env.clone, 'inside') })),
+    ).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    mkdirSync(env.worktree);
+    expect(await ws.createWorktreeOnNewBranch(request(env))).toEqual({ outcome: 'refused', reason: 'path-exists' });
+    expect(rec.calls.some((argv) => argv.includes('add'))).toBe(false);
+
+    const escaping = setup();
+    const outside = path.join(escaping.base, 'outside');
+    mkdirSync(outside);
+    symlinkSync(outside, path.join(escaping.root, 'link'));
+    const escapeRec = local();
+    expect(
+      await workspaceOver(escapeRec).createWorktreeOnNewBranch(
+        request(escaping, { worktreePath: path.join(escaping.root, 'link', 'wt') }),
+      ),
+    ).toEqual({ outcome: 'refused', reason: 'outside-worktree-root' });
+    expect(escapeRec.calls.some((argv) => argv.includes('add'))).toBe(false);
+  });
+
+  it('refuses a protected or malformed branch name with no command run', async () => {
+    const env = setup();
+    const rec = local();
+    const ws = workspaceOver(rec);
+    for (const branch of ['main', 'master', 'HEAD', 'trunk', 'release', 'release/x', 'releases/x', 'refs/heads/x']) {
+      expect(await ws.createWorktreeOnNewBranch(request(env, { branchName: branch }))).toEqual({
+        outcome: 'refused',
+        reason: 'protected-branch',
+      });
+    }
+    for (const branch of ['-evil', 'a..b', 'bad name', 'x.lock', '']) {
+      expect(await ws.createWorktreeOnNewBranch(request(env, { branchName: branch }))).toEqual({
+        outcome: 'refused',
+        reason: 'invalid-request',
+      });
+    }
+    expect(rec.calls).toHaveLength(0);
+  });
+
+  it('answers unknown when git does not answer', async () => {
+    const cases: readonly ((argv: readonly string[]) => boolean)[] = [
+      (argv) => argv.includes('--quiet'),
+      (argv) => argv.includes('cat-file'),
+      (argv) => argv.includes('add'),
+      (argv) => argv.includes('--verify') && argv.includes('HEAD'),
+      (argv) => argv.includes('symbolic-ref'),
+    ];
+    for (const chosen of cases) {
+      const env = setup();
+      const rec = new Recording(new LocalExecutor(), (argv) => (chosen(argv) ? failed : null));
+      const answer = await workspaceOver(rec).createWorktreeOnNewBranch(request(env));
+      expect(answer.outcome).toBe('unknown');
+    }
+  });
+
+  it('refuses missing, null, malformed or wrongly typed request fields with invalid-request', async () => {
+    const env = setup();
+    const rec = local();
+    const ws = workspaceOver(rec);
+    const base = request(env);
+    const without = (key: keyof typeof base): Record<string, unknown> => {
+      const copy: Record<string, unknown> = { ...base };
+      delete copy[key];
+      return copy;
+    };
+    const bads: unknown[] = [
+      null,
+      [],
+      without('clonePath'),
+      without('worktreeRoot'),
+      without('worktreePath'),
+      without('branchName'),
+      without('startCommit'),
+      without('recordedHost'),
+      { ...base, clonePath: null },
+      { ...base, worktreeRoot: null },
+      { ...base, worktreePath: null },
+      { ...base, branchName: null },
+      { ...base, startCommit: null },
+      { ...base, recordedHost: null },
+      { ...base, clonePath: 7 },
+      { ...base, worktreeRoot: 7 },
+      { ...base, worktreePath: 7 },
+      { ...base, branchName: 7 },
+      { ...base, startCommit: 7 },
+      { ...base, recordedHost: 'host' },
+      { ...base, clonePath: 'relative' },
+      { ...base, worktreePath: 'relative' },
+      { ...base, startCommit: 'abc' },
+      { ...base, startCommit: 'F'.repeat(40) },
+    ];
+    for (const bad of bads) {
+      expect(await ws.createWorktreeOnNewBranch(bad as never)).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    }
+    expect(rec.calls).toHaveLength(0);
+  });
+
+  it('refuses array and array-like values in request fields with invalid-request', async () => {
+    const env = setup();
+    const rec = local();
+    const ws = workspaceOver(rec);
+    const arrayLike = { length: 1, 0: 'x' };
+    for (const key of ['clonePath', 'worktreeRoot', 'worktreePath', 'branchName', 'startCommit'] as const) {
+      for (const value of [['x'], arrayLike]) {
+        expect(await ws.createWorktreeOnNewBranch(request(env, { [key]: value }))).toEqual({
+          outcome: 'refused',
+          reason: 'invalid-request',
+        });
+      }
+    }
+    expect(await ws.createWorktreeOnNewBranch(request(env, { recordedHost: [] }))).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+    });
+    expect(rec.calls).toHaveLength(0);
+  });
+
+  it('ignores an unknown request key and creates the worktree from the named fields', async () => {
+    const env = setup();
+    const rec = local();
+    expect(
+      await workspaceOver(rec).createWorktreeOnNewBranch(request(env, { unexpectedKey: 'ignored', another: null })),
+    ).toEqual({ outcome: 'created' });
+    expect(git(env.worktree, 'rev-parse', 'HEAD')).toBe(env.head);
+    expect(git(env.worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/' + NEW_BRANCH);
+  });
+
+  it('checks reserved branch names like any other name and never uses them as keys', async () => {
+    for (const branch of ['__proto__', 'constructor', 'prototype']) {
+      const env = setup();
+      const rec = local();
+      const answer = await workspaceOver(rec).createWorktreeOnNewBranch(request(env, { branchName: branch }));
+      if (branch === '__proto__') {
+        expect(answer).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+        expect(rec.calls).toHaveLength(0);
+      } else {
+        expect(answer).toEqual({ outcome: 'created' });
+        expect(git(env.worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/' + branch);
+        expect(git(env.clone, 'rev-parse', 'refs/heads/' + branch)).toBe(env.head);
+      }
+    }
+  });
+
+  it('keeps the existing config read cap and adds no buffer cap to its other git commands', async () => {
+    class Capturing implements CommandExecutorPort {
+      readonly calls: { readonly argv: readonly string[]; readonly options?: CommandRunOptions }[] = [];
+      constructor(private readonly inner: CommandExecutorPort) {}
+      async run(argv: readonly string[], options?: CommandRunOptions): Promise<CommandRunResult> {
+        this.calls.push({ argv: [...argv], ...(options === undefined ? {} : { options }) });
+        return this.inner.run(argv, options);
+      }
+    }
+    const env = setup();
+    const capturing = new Capturing(new LocalExecutor());
+    expect(await workspaceOver(capturing).createWorktreeOnNewBranch(request(env))).toEqual({ outcome: 'created' });
+    const gitRuns = capturing.calls.filter((call) => call.argv.includes('git'));
+    expect(gitRuns.length).toBeGreaterThan(0);
+    for (const call of gitRuns) {
+      expect(call.options?.timeoutMs).toBeGreaterThan(0);
+      if (call.argv.includes('config') && call.argv.includes('--name-only')) {
+        expect(call.options?.maxBufferBytes).toBe(1_048_576);
+      } else {
+        expect(call.options?.maxBufferBytes).toBeUndefined();
+      }
+    }
+  });
+});
+
 describe('applySavedPatch', () => {
   async function recreated(): Promise<{ env: Env; patch: string }> {
     const env = setup();
