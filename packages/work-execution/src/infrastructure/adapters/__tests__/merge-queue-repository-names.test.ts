@@ -184,13 +184,18 @@ describe('merge queue repository names', () => {
   it('a look-alike name stays a different repository', async () => {
     const earlierEntry = queuedRecord({ entryId: nextEntryId(), ...EARLIER, pullRequest: 7, headOid: HEAD_A });
     const currentEntry = queuedRecord({ entryId: nextEntryId(), ...CURRENT, pullRequest: 8, headOid: HEAD_B });
-    await writeQueue([earlierEntry, currentEntry]);
+    const otherRepositoryEntry = queuedRecord({
+      entryId: nextEntryId(),
+      owner: 'other',
+      repo: 'fleet-waves',
+      pullRequest: 9,
+      headOid: HEAD_B,
+    });
+    await writeQueue([earlierEntry, currentEntry, otherRepositoryEntry]);
     const adapter = new MergeQueueRepositoryAdapter({ stateDir });
     const deadlineIso = futureDeadline();
 
     const lookAlikes = [
-      { owner: 'other', repo: 'fleet-v2' },
-      { owner: 'other', repo: 'fleet-waves' },
       { owner: 'martinkrakowski', repo: 'fleet-wave' },
       { owner: 'martinkrakowski', repo: 'fleet-wavess' },
       { owner: 'martinkrakowskii', repo: 'fleet-waves' },
@@ -199,6 +204,18 @@ describe('merge queue repository names', () => {
       const listed = await adapter.listMergeEntries({ repository: lookAlike, deadlineIso });
       expect(listed, `${lookAlike.owner}/${lookAlike.repo}`).toEqual([]);
     }
+    // Another owner's repository named like the declared names is stored and
+    // listed only under its own pair, never under the matching short name.
+    const otherV2 = await adapter.listMergeEntries({
+      repository: { owner: 'other', repo: 'fleet-v2' },
+      deadlineIso,
+    });
+    expect(otherV2.map((entry) => entry.entryId)).toEqual([]);
+    const otherWaves = await adapter.listMergeEntries({
+      repository: { owner: 'other', repo: 'fleet-waves' },
+      deadlineIso,
+    });
+    expect(otherWaves.map((entry) => entry.entryId)).toEqual([otherRepositoryEntry.entryId]);
   });
 
   it('a group of two digests reports no head', async () => {
