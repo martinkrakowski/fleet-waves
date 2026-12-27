@@ -204,7 +204,10 @@ export function createStartResultOutbox({ directory, now = Date.now }: StartResu
       if (!ENTRY_NAME.test(name)) continue;
       const filePath = path.join(directory, name);
       const decoded = await readEntryFile(filePath);
-      if (decoded.ok) loaded.push({ entry: decoded.value, filePath });
+      if (!decoded.ok) continue;
+      const expectedName = createHash('sha256').update(decoded.value.jobId).digest('hex');
+      if (name !== expectedName) continue;
+      loaded.push({ entry: decoded.value, filePath });
     }
     loaded.sort((left, right) => left.entry.at - right.entry.at || left.entry.jobId.localeCompare(right.entry.jobId));
     return loaded;

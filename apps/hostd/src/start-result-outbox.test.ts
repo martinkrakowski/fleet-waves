@@ -397,6 +397,18 @@ describe('start result outbox hostile input', () => {
     expect(listed.map((item) => item.jobId)).toEqual(['job-exact']);
   });
 
+  it('does not list a valid entry stored under another hash name', async () => {
+    const entry = entryOf('job-actual', 5000);
+    const wrongPath = await writeRaw(entryName('job-other'), JSON.stringify(entry));
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
+    await expect(outbox.list()).resolves.toEqual([]);
+    await expect(lstat(wrongPath)).resolves.toBeDefined();
+    await outbox.put(input('job-actual'));
+    const listed = await outbox.list();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.jobId).toBe('job-actual');
+  });
+
   it('leaves an invalid young file in place and does not list it', async () => {
     const filePath = await writeRaw(entryName('job-broken'), JSON.stringify({ ...entryOf('job-broken', 5000), v: 2 }));
     const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
