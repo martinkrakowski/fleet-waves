@@ -11,18 +11,16 @@ import {
   type ForgeObservationRecord,
 } from '../../domain/entities/ForgeObservation.js';
 import type { ChangeSignal, ChangeSignalPort } from '../../application/ports/out/ChangeSignalPort.out-port.js';
-import type { ForgeObservationSaveRequest } from '../../application/ports/out/ForgeObservationRepositoryPort.out-port.js';
+import {
+  ForgeObservationStoreError,
+  type ForgeObservationSaveRequest,
+  type ForgeObservationStoreErrorReason,
+} from '../../application/ports/out/ForgeObservationRepositoryPort.out-port.js';
 import {
   ForgeObservationRepositoryAdapter,
   FORGE_OBSERVATION_STORE_VERSION_POLICY,
 } from './ForgeObservationRepositoryAdapter.adapter.js';
-import {
-  FileLockTimeoutError,
-  STORE_FILE_MAX_BYTES,
-  StateFileUnreadableError,
-  StateFileUnreadableReadOnlyError,
-  StateFileUnknownVersionError,
-} from './file-store.js';
+import { FileLockTimeoutError, STORE_FILE_MAX_BYTES } from './file-store.js';
 
 const READ_AT_1 = '2026-12-01T10:00:00.000Z';
 const READ_AT_2 = '2026-12-01T11:00:00.000Z';
@@ -74,6 +72,38 @@ function asRequest(value: unknown): ForgeObservationSaveRequest {
   return value as ForgeObservationSaveRequest;
 }
 
+/**
+ * The port's typed store failure: one named error with a fixed reason. The
+ * message carries neither a store path nor store content.
+ */
+async function storeErrorOf(
+  operation: Promise<unknown>,
+  reason: ForgeObservationStoreErrorReason,
+  storePath: string,
+): Promise<ForgeObservationStoreError> {
+  let caught: unknown;
+  try {
+    await operation;
+  } catch (error: unknown) {
+    caught = error;
+  }
+  expect(caught).toBeInstanceOf(ForgeObservationStoreError);
+  const error = caught as ForgeObservationStoreError;
+  expect(error.reason).toBe(reason);
+  expect(error.message).not.toContain(storePath);
+  expect(error.message).not.toContain('forge-observations.json');
+  return error;
+}
+
+/** A caller writing into a record it received: a frozen record refuses the write. */
+function mutateObservation(record: ForgeObservationRecord): void {
+  Reflect.set(record, 'readAtIso', READ_AT_3);
+  const entry = record.pullRequests[0];
+  if (entry !== undefined) {
+    Reflect.set(entry, 'headSha', HEAD_B);
+  }
+}
+
 describe('ForgeObservationRepositoryAdapter', () => {
   let tempDir: string;
   let target: string;
@@ -98,7 +128,7 @@ describe('ForgeObservationRepositoryAdapter', () => {
     return JSON.parse(await readBytes()) as Array<Record<string, unknown>>;
   }
 
-  /** A corrupt store is a StateFile error in writable mode and never moves the file when read-only. */
+  /** A corrupt store is the port's typed error and never moves the file when read-only. */
   async function expectCorruptDiskRefusal(bytes: string | Buffer): Promise<void> {
     const writableDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-observation-corrupt-'));
     const readOnlyDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-observation-readonly-'));
@@ -106,15 +136,14 @@ describe('ForgeObservationRepositoryAdapter', () => {
       const writableTarget = path.join(writableDir, 'forge-observations.json');
       await fs.writeFile(writableTarget, bytes);
       const writable = new ForgeObservationRepositoryAdapter({ stateDir: writableDir });
-      await expect(writable.listObservations()).rejects.toBeInstanceOf(StateFileUnreadableError);
+      await storeErrorOf(writable.listObservations(), 'unreadable', writableTarget);
+      await storeErrorOf(writable.findObservation('fleet-v2', 'acme/app'), 'unreadable', writableTarget);
 
       const readOnlyTarget = path.join(readOnlyDir, 'forge-observations.json');
       await fs.writeFile(readOnlyTarget, bytes);
       const readOnly = new ForgeObservationRepositoryAdapter({ stateDir: readOnlyDir, readOnly: true });
-      await expect(readOnly.listObservations()).rejects.toBeInstanceOf(StateFileUnreadableReadOnlyError);
-      await expect(readOnly.findObservation('fleet-v2', 'acme/app')).rejects.toBeInstanceOf(
-        StateFileUnreadableReadOnlyError,
-      );
+      await storeErrorOf(readOnly.listObservations(), 'unreadable', readOnlyTarget);
+      await storeErrorOf(readOnly.findObservation('fleet-v2', 'acme/app'), 'unreadable', readOnlyTarget);
       expect(await readOnly.saveObservation({ observation: observation() })).toEqual({
         outcome: 'refused',
         code: 'read-only',
@@ -217,28 +246,88 @@ describe('ForgeObservationRepositoryAdapter', () => {
     expect(await memory.listObservations('other-project')).toEqual([third.toRecord()]);
   });
 
+  it('keeps the in-memory observation unchanged when a caller mutates the record it got back', async () => {
+    const port = new RecordingChangeSignalPort();
+    const store = new ForgeObservationRepositoryAdapter({ changeSignal: port });
+    const first = observation();
+
+    const saved = await store.saveObservation({ observation: first });
+    if (saved.outcome !== 'saved') {
+      throw new Error('the first observation was not stored');
+    }
+    mutateObservation(saved.observation);
+    // The stored observation is unchanged: both reads show the original record.
+    expect(await store.findObservation('fleet-v2', 'acme/app')).toEqual(first.toRecord());
+    expect(await store.listObservations()).toEqual([first.toRecord()]);
+    // The caller's own write signalled nothing.
+    expect(port.signals).toHaveLength(1);
+    // The compare-and-set still sees the original read time, so the next
+    // observation is stored instead of conflicting with a changed state.
+    expect(
+      await store.saveObservation({
+        observation: observation({ readAtIso: READ_AT_2 }),
+        expectedReadAtIso: READ_AT_1,
+      }),
+    ).toEqual({ outcome: 'saved', observation: observation({ readAtIso: READ_AT_2 }).toRecord() });
+    expect(port.signals).toHaveLength(2);
+
+    // A record read back from the store is no handle on the stored state either.
+    const found = await store.findObservation('fleet-v2', 'acme/app');
+    expect(found).not.toBeNull();
+    mutateObservation(found!);
+    mutateObservation((await store.listObservations())[0]!);
+    expect(await store.findObservation('fleet-v2', 'acme/app')).toEqual(
+      observation({ readAtIso: READ_AT_2 }).toRecord(),
+    );
+    expect(port.signals).toHaveLength(2);
+  });
+
+  it('keeps the stored file unchanged when a caller mutates the record it got back', async () => {
+    const port = new RecordingChangeSignalPort();
+    const store = new ForgeObservationRepositoryAdapter({ stateDir: tempDir, changeSignal: port });
+    const first = observation();
+
+    const saved = await store.saveObservation({ observation: first });
+    if (saved.outcome !== 'saved') {
+      throw new Error('the first observation was not stored');
+    }
+    mutateObservation(saved.observation);
+    // The stored observation and the file behind it are unchanged.
+    expect(await store.findObservation('fleet-v2', 'acme/app')).toEqual(first.toRecord());
+    expect(await store.listObservations()).toEqual([first.toRecord()]);
+    expect(await diskEntries()).toEqual([first.toRecord()]);
+    // The caller's own write signalled nothing.
+    expect(port.signals).toHaveLength(1);
+    // The compare-and-set still sees the original read time.
+    expect(
+      await store.saveObservation({
+        observation: observation({ readAtIso: READ_AT_2 }),
+        expectedReadAtIso: READ_AT_1,
+      }),
+    ).toEqual({ outcome: 'saved', observation: observation({ readAtIso: READ_AT_2 }).toRecord() });
+    expect(port.signals).toHaveLength(2);
+  });
+
   it('refuses a corrupt, oversized or duplicate-key file and leaves it in place when read-only', async () => {
     const first = record();
     await expectCorruptDiskRefusal('{ not json');
     await expectCorruptDiskRefusal(JSON.stringify({ not: 'an array' }));
     await expectCorruptDiskRefusal(JSON.stringify([first, first]));
-    // Oversized bytes are refused before they are parsed: the detail names the size bound, not JSON.
+    // Oversized bytes are refused as well: the store cannot be read at all.
     const oversized = Buffer.alloc(STORE_FILE_MAX_BYTES + 1, 0x20);
     await expectCorruptDiskRefusal(oversized);
   });
 
   it('refuses a stored file over STORE_FILE_MAX_BYTES before parsing it', async () => {
-    await fs.writeFile(target, Buffer.alloc(STORE_FILE_MAX_BYTES + 1, 0x20));
+    // The bytes are valid JSON: the reader must refuse them on their size,
+    // before it parses what they hold.
+    const oversized = `${JSON.stringify([record()])}${' '.repeat(STORE_FILE_MAX_BYTES)}`;
+    expect(Buffer.byteLength(oversized, 'utf8')).toBeGreaterThan(STORE_FILE_MAX_BYTES);
+    await fs.writeFile(target, oversized, 'utf8');
     const store = new ForgeObservationRepositoryAdapter({ stateDir: tempDir });
-    let caught: unknown;
-    try {
-      await store.listObservations();
-    } catch (error: unknown) {
-      caught = error;
-    }
-    expect(caught).toBeInstanceOf(StateFileUnreadableError);
-    expect((caught as StateFileUnreadableError).detail).toContain(`exceeds ${STORE_FILE_MAX_BYTES} bytes`);
-    expect((caught as StateFileUnreadableError).detail).not.toContain('not valid JSON');
+    await storeErrorOf(store.listObservations(), 'unreadable', target);
+    // The bytes are untouched and no copy was kept: the file was never read.
+    expect(await readBytes()).toBe(oversized);
     expect(await fs.readdir(tempDir)).toEqual(['forge-observations.json']);
   });
 
@@ -249,14 +338,14 @@ describe('ForgeObservationRepositoryAdapter', () => {
     const readOnly = new ForgeObservationRepositoryAdapter({ stateDir: tempDir, readOnly: true });
 
     for (const store of [writable, readOnly]) {
-      await expect(store.listObservations()).rejects.toBeInstanceOf(StateFileUnknownVersionError);
-      await expect(store.findObservation('fleet-v2', 'acme/app')).rejects.toBeInstanceOf(
-        StateFileUnknownVersionError,
-      );
+      await storeErrorOf(store.listObservations(), 'unknown-version', target);
+      await storeErrorOf(store.findObservation('fleet-v2', 'acme/app'), 'unknown-version', target);
     }
-    await expect(
+    await storeErrorOf(
       writable.saveObservation({ observation: observation({ readAtIso: READ_AT_2 }) }),
-    ).rejects.toBeInstanceOf(StateFileUnknownVersionError);
+      'unknown-version',
+      target,
+    );
     expect(await readOnly.saveObservation({ observation: observation({ readAtIso: READ_AT_2 }) })).toEqual({
       outcome: 'refused',
       code: 'read-only',

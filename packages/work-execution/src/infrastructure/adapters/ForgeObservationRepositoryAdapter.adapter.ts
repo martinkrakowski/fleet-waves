@@ -8,6 +8,12 @@
  * Writes are atomic under an exclusive lock, carry `schemaVersion`, and emit a
  * `forge-observation` change signal after a written save. With `readOnly` every
  * save is refused before any filesystem access and reads never quarantine.
+ *
+ * Every record the port hands out is deep-frozen, so a caller that mutates
+ * what it received cannot change the stored state behind the compare-and-set
+ * and the change signals. A store that cannot be read rejects with the port's
+ * `ForgeObservationStoreError`, never with a shared file-store error, an
+ * absent observation or an empty list.
  */
 
 import { promises as fs } from 'node:fs';
@@ -20,10 +26,11 @@ import {
   type ForgeObservationPullRequestRecord,
   type ForgeObservationRecord,
 } from '../../domain/entities/ForgeObservation.js';
-import type {
-  ForgeObservationRepositoryPort,
-  ForgeObservationSaveOutcome,
-  ForgeObservationSaveRequest,
+import {
+  ForgeObservationStoreError,
+  type ForgeObservationRepositoryPort,
+  type ForgeObservationSaveOutcome,
+  type ForgeObservationSaveRequest,
 } from '../../application/ports/out/ForgeObservationRepositoryPort.out-port.js';
 import type { ChangeSignal, ChangeSignalPort } from '../../application/ports/out/ChangeSignalPort.out-port.js';
 import { NoopChangeSignalAdapter } from './NoopChangeSignalAdapter.adapter.js';
@@ -32,6 +39,7 @@ import {
   readOrQuarantineVersionedRecordList,
   readStoreRecordSchemaVersion,
   STORE_FILE_MAX_BYTES,
+  StateFileUnknownVersionError,
   withFileLock,
   writeBytesAtomically,
   type VersionedRecordParseResult,
@@ -49,6 +57,29 @@ export const FORGE_OBSERVATION_STORE_VERSION_POLICY = assertValidSchemaVersionPo
 /** `<projectId>:<lower-cased repository>`: the store key of one project's one repository. */
 function forgeObservationKey(projectId: string, repository: string): string {
   return `${projectId}:${repository.toLowerCase()}`;
+}
+
+/**
+ * A deep-frozen copy of one stored record. The store keeps frozen records and
+ * hands out frozen records, so a caller that writes into what it received
+ * cannot change the stored state behind the compare-and-set and the change
+ * signals.
+ */
+function frozenForgeObservationRecord(record: ForgeObservationRecord): ForgeObservationRecord {
+  const pullRequests = Object.freeze(record.pullRequests.map((entry) => Object.freeze({ ...entry })));
+  return Object.freeze({ ...record, pullRequests });
+}
+
+/**
+ * The port's typed failure: a store that cannot be read rejects with
+ * `ForgeObservationStoreError`, never with a shared file-store error, an
+ * absent observation or an empty list.
+ */
+function forgeObservationStoreError(error: unknown): ForgeObservationStoreError {
+  if (error instanceof StateFileUnknownVersionError) {
+    return new ForgeObservationStoreError('unknown-version');
+  }
+  return new ForgeObservationStoreError('unreadable');
 }
 
 /**
@@ -163,7 +194,7 @@ function readSaveRequest(request: ForgeObservationSaveRequest): ForgeObservation
       }
     }
     const loaded = ForgeObservation.fromStored(request.observation.toRecord(), types.isProxy);
-    return loaded.success ? loaded.value.toRecord() : null;
+    return loaded.success ? frozenForgeObservationRecord(loaded.value.toRecord()) : null;
   } catch {
     return null;
   }
@@ -237,7 +268,7 @@ export class ForgeObservationRepositoryAdapter implements ForgeObservationReposi
       return { outcome: 'conflict', currentReadAtIso: decision.currentReadAtIso };
     }
     if (decision.write) {
-      this.inMemoryRecords.set(key, decision.record);
+      this.inMemoryRecords.set(key, frozenForgeObservationRecord(decision.record));
       this.emit({ kind: 'forge-observation', id: key, stateFile: null, before: null, written: null });
     }
     return { outcome: 'saved', observation: decision.record };
@@ -309,7 +340,8 @@ export class ForgeObservationRepositoryAdapter implements ForgeObservationReposi
       stateDir === undefined
         ? [...this.inMemoryRecords.values()]
         : [...(await this.readRecordsFromDisk(path.join(stateDir, FORGE_OBSERVATION_STORE_FILE))).values()];
-    return projectId === undefined ? records : records.filter((item) => item.projectId === projectId);
+    const selected = projectId === undefined ? records : records.filter((item) => item.projectId === projectId);
+    return Object.freeze(selected);
   }
 
   private async readRecordsFromDisk(
@@ -317,16 +349,23 @@ export class ForgeObservationRepositoryAdapter implements ForgeObservationReposi
     lockHeld = false,
   ): Promise<Map<string, ForgeObservationRecord>> {
     const map = new Map<string, ForgeObservationRecord>();
-    const records = await readOrQuarantineVersionedRecordList({
-      filePath: target,
-      parseRecord: parseVersionedForgeObservationStateRecord,
-      findListError: forgeObservationListError,
-      readOnly: this.options?.readOnly === true,
-      lockHeld,
-      lockTimeoutMs: this.lockTimeoutMs,
-    });
+    let records: readonly ForgeObservationRecord[];
+    try {
+      records = await readOrQuarantineVersionedRecordList({
+        filePath: target,
+        parseRecord: parseVersionedForgeObservationStateRecord,
+        findListError: forgeObservationListError,
+        readOnly: this.options?.readOnly === true,
+        lockHeld,
+        lockTimeoutMs: this.lockTimeoutMs,
+      });
+    } catch (error: unknown) {
+      // The port promises one typed error for a store that cannot be read: the
+      // shared file-store errors never reach a caller of the port.
+      throw forgeObservationStoreError(error);
+    }
     for (const item of records) {
-      map.set(forgeObservationKey(item.projectId, item.repository), item);
+      map.set(forgeObservationKey(item.projectId, item.repository), frozenForgeObservationRecord(item));
     }
     return map;
   }
