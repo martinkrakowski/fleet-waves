@@ -48,9 +48,11 @@ import {
 import {
   listAllAttemptRows,
   readAttemptRow,
+  readAttemptStoreStamp,
   readWorkOrderAttemptRows,
   writeAttemptRow,
   type AttemptRowSource,
+  type AttemptStoreStamp,
 } from '../state-database/sqlite-attempt-rows.js';
 import { writeAttemptShadow } from '../state-database/attempt-shadow-writer.js';
 import { StateDatabaseRefusedError } from '../state-database/open-state-connection.js';
@@ -204,20 +206,60 @@ function rowSource(database: AttemptDatabase): AttemptRowSource {
   return { parse: parseVersionedAttemptStateRecord, filePath: database.filePath };
 }
 
+export type AttemptStoreStampResult = AttemptStoreStamp | null | undefined;
+
+const STAMP_BUSY_TIMEOUT_MS = 250;
+
+/**
+ * The attempt table's change token when `attempts.json` is a marker, `undefined` when it is not,
+ * and `null` when the marker names a database that cannot be read. A dedicated connection keeps
+ * the wait for a lock within the tick's budget.
+ */
+export async function attemptStoreStamp(stateDir: string): Promise<AttemptStoreStampResult> {
+  const generation = await markerGenerationAt(path.join(stateDir, 'attempts.json'));
+  if (generation === undefined) return undefined;
+  const filePath = path.resolve(stateDir, STATE_DATABASE_FILE_NAME);
+  const status = lstatSync(filePath, { throwIfNoEntry: false });
+  if (status === undefined || !status.isFile() || status.size === 0) return null;
+  let handle: StateDatabase | undefined;
+  try {
+    handle = openStateDatabase({ filePath, create: false, busyTimeoutMs: STAMP_BUSY_TIMEOUT_MS });
+    return handle.read((statements) => readAttemptStoreStamp(statements));
+  } catch {
+    return null;
+  } finally {
+    try {
+      handle?.close();
+    } catch {
+      // A failed close changes neither the stamp nor the refusal path.
+    }
+  }
+}
+
+interface AttemptStoreTokens {
+  readonly before: AttemptStoreStamp | null;
+  readonly written: AttemptStoreStamp | null;
+}
+
 /** One transaction: the stored row is read, checked by `guardExisting` and written. */
 function saveToDatabase(
   database: AttemptDatabase,
   record: AttemptRecord,
   guardExisting: (existing: AttemptRecord) => void,
-): void {
+): AttemptStoreTokens {
+  let before: AttemptStoreStamp | null = null;
+  let written: AttemptStoreStamp | null = null;
   database.handle.write((statements) => {
     database.check?.(statements);
+    before = readAttemptStoreStamp(statements);
     const existing = readAttemptRow(statements, record.id, rowSource(database));
     if (existing !== null) {
       guardExisting(existing);
     }
     writeAttemptRow(statements, normalizeRecord(record));
+    written = readAttemptStoreStamp(statements);
   });
+  return { before, written };
 }
 
 const byCreation = (a: AttemptRecord, b: AttemptRecord): number => a.createdAtIso.localeCompare(b.createdAtIso);
@@ -596,16 +638,22 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
     const target = path.join(stateDir, 'attempts.json');
     const lockPath = path.join(stateDir, 'attempts.json.lock');
 
-    const saveToMoved = (generation: string): void => {
+    const stateFile = path.resolve(target);
+    const saveToMoved = (generation: string): AttemptStoreTokens =>
       saveToDatabase(movedDatabase(stateDir, generation), record, guardExisting);
-    };
     const movedBeforeLock = await markerGenerationAt(target);
     if (movedBeforeLock !== undefined) {
-      saveToMoved(movedBeforeLock);
-      this.signal({ kind: 'attempt', id: record.id, stateFile: null, before: null, written: null });
+      const moved = saveToMoved(movedBeforeLock);
+      this.signal({
+        kind: 'attempt',
+        id: record.id,
+        stateFile,
+        before: moved.before,
+        written: moved.written,
+      });
       return;
     }
-    let movedUnderLock = false;
+    let movedUnderLock: AttemptStoreTokens | undefined;
 
     let before: ChangeSignal['before'] = null;
     let written: ChangeSignal['written'] = null;
@@ -620,8 +668,7 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       }
       const current = await this.readRecordsFromDisk(target, 'exact');
       if (current.movedTo !== undefined) {
-        movedUnderLock = true;
-        saveToMoved(current.movedTo);
+        movedUnderLock = saveToMoved(current.movedTo);
         return;
       }
       const records = new Map(current.records);
@@ -645,11 +692,21 @@ export class AttemptRepositoryAdapter implements AttemptRepositoryPort {
       this.shadow(stateDir, saved);
     }));
 
+    if (movedUnderLock !== undefined) {
+      this.signal({
+        kind: 'attempt',
+        id: record.id,
+        stateFile,
+        before: movedUnderLock.before,
+        written: movedUnderLock.written,
+      });
+      return;
+    }
     this.signal({
       kind: 'attempt',
       id: record.id,
-      stateFile: movedUnderLock ? null : path.resolve(target),
-      before: movedUnderLock ? null : before,
+      stateFile,
+      before,
       written,
     });
   }
