@@ -39,6 +39,7 @@ export * from "./conductor-pass-timing.js";
 export * from "./conductor-pass-trace.js";
 export * from "./conductor-schedule.js";
 export * from "./conflict-graph.js";
+export * from "./converging-review.js";
 export * from "./coordination-keys.js";
 export * from "./cutover-records.js";
 export * from "./daemon-events.js";
