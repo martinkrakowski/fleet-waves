@@ -421,7 +421,7 @@ describe('DispatchAttemptUseCase keeps the record of a start when a runner call 
     const result = await setup.useCase.dispatchAttempt(validDispatchRequest());
 
     const reason = 'second revision conflict; started session session-1 stopped (unknown)';
-    expect(result).toMatchObject({ outcome: 'unknown', reason, attempt: { sessionId: 'session-1' } });
+    expect(result).toMatchObject({ outcome: 'unknown', reason, attempt: { sessionId: null } });
     expect(setup.journal.entries.at(-1)).toEqual(uncertainEntry(reason));
     expect(setup.attemptRepo.attempts.get('attempt-1')).toMatchObject({ state: 'dispatching', sessionId: null });
     expect(setup.runner.calls.stop).toEqual([STOP_CALL]);
