@@ -76,6 +76,15 @@ const isObjectRecord = (value: unknown): value is Readonly<Record<string, unknow
   return length === undefined || typeof length.value !== 'number';
 };
 
+/** A recorded host may be legacy, but its host name must never have another type. */
+const isRecordedHostRecord = (value: unknown): value is Readonly<Record<string, unknown>> => {
+  if (!isObjectRecord(value)) {
+    return false;
+  }
+  const hostName = value.hostName;
+  return hostName === undefined || hostName === null || typeof hostName === 'string';
+};
+
 export interface WorktreeRecreateAdapterOptions {
   readonly executorForRecordedHost: (recorded: AttemptRunnerRecord) => ExecutorForRecordedHostResult;
 }
@@ -354,7 +363,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
       !isSafeParkBranchName(branchName) ||
       typeof commit !== 'string' ||
       !COMMIT_SHA.test(commit) ||
-      !isObjectRecord(recordedHost) ||
+      !isRecordedHostRecord(recordedHost) ||
       !worktreePath.startsWith(worktreeRoot + '/') ||
       within(clonePath, worktreePath)
     ) {

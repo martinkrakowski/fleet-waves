@@ -361,6 +361,24 @@ describe('createWorktreeOnNewBranch', () => {
     expect(rec.calls).toHaveLength(0);
   });
 
+  it('refuses a recorded host with a non-string host name before host resolution or git', async () => {
+    const env = setup();
+    const rec = local();
+    let resolutions = 0;
+    const ws = new WorktreeRecreateAdapter({
+      executorForRecordedHost: () => {
+        resolutions += 1;
+        return { ok: true, executor: rec };
+      },
+    });
+
+    expect(
+      await ws.createWorktreeOnNewBranch(request(env, { recordedHost: { hostName: 7 } })),
+    ).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(resolutions).toBe(0);
+    expect(rec.calls).toHaveLength(0);
+  });
+
   it('refuses array and array-like values in request fields with invalid-request', async () => {
     const env = setup();
     const rec = local();
