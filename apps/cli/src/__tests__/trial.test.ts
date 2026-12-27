@@ -1,12 +1,13 @@
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { CliUsageError } from '../commands/payload.js';
+import type { FileLockOptions } from '../file-store.js';
 import { runCli, type CliIo } from '../index.js';
-import { decodeTrialText, TRIAL_MAX_ASSIGNMENTS, TRIAL_MAX_BYTES, trialCommand } from '../trial.js';
+import { decodeTrialText, TRIAL_LOCK_WAIT_MS, TRIAL_MAX_ASSIGNMENTS, TRIAL_MAX_BYTES, trialCommand } from '../trial.js';
 
 interface RunResult {
   readonly code: number;
@@ -21,14 +22,17 @@ interface StoredTrial {
   readonly assignments: readonly { readonly workOrder: string; readonly arm: string }[];
 }
 
-async function run(argv: readonly string[], stateDir?: string): Promise<RunResult> {
+async function run(argv: readonly string[], stateDir?: string, lock?: FileLockOptions): Promise<RunResult> {
   let out = '';
   let err = '';
   const io: CliIo = {
     stdout: (text) => { out += text; },
     stderr: (text) => { err += text; },
   };
-  const code = await trialCommand(argv, io, stateDir === undefined ? {} : { stateDir });
+  const code = await trialCommand(argv, io, {
+    ...(stateDir === undefined ? {} : { stateDir }),
+    ...(lock === undefined ? {} : { lock }),
+  });
   return { code, out, err, json: out.trim() === '' ? undefined : JSON.parse(out.trim()) as Record<string, unknown> };
 }
 
@@ -42,6 +46,26 @@ async function readStored(dir: string, name: string): Promise<StoredTrial> {
 
 async function listFiles(dir: string): Promise<string[]> {
   return await readdir(dir).catch(() => []);
+}
+
+const DEAD_PID = 4242;
+const LIVE_PID = 4343;
+
+/** Probes of an invented host on which only `DEAD_PID` is gone; no real waiting unless a test asks for it. */
+const PROBES: FileLockOptions = {
+  timeoutMs: 0,
+  hostTag: 'example-host',
+  readBootId: () => 'example-boot',
+  isPidAlive: (pid) => pid !== DEAD_PID,
+  onTakeover: () => undefined,
+};
+
+function lockText(pid: number): string {
+  return JSON.stringify({ pid, nonce: '0123456789abcdef', time: Date.now(), host: 'example-host', bootId: 'example-boot' });
+}
+
+function assignArgs(workOrder: string): string[] {
+  return ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', workOrder];
 }
 
 describe('trial command', () => {
@@ -102,19 +126,77 @@ describe('trial command', () => {
     }
   });
 
-  it('refuses a held lock and leaves the record unchanged', async () => {
-    const created = await run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1'], dir);
-    expect(created.code).toBe(0);
+  it('refuses a lock with an unknown owner, names it, and works once it is removed', async () => {
+    expect((await run(assignArgs('wo-1'), dir)).code).toBe(0);
     const before = await readFile(trialFile(dir, 'alpha'), 'utf8');
-    await writeFile(`${trialFile(dir, 'alpha')}.lock`, 'held', { flag: 'wx' });
-    const blocked = await run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-2'], dir);
+    const lockPath = `${trialFile(dir, 'alpha')}.lock`;
+    await writeFile(lockPath, '', { flag: 'wx' });
+    const blocked = await run(assignArgs('wo-2'), dir, PROBES);
     expect(blocked.code).toBe(1);
-    expect(blocked.json).toMatchObject({ outcome: 'refused', reason: 'lock-held' });
+    expect(blocked.json).toEqual({
+      outcome: 'refused',
+      reason: 'lock-held',
+      lock: { file: lockPath, reason: 'empty-lock' },
+    });
     expect(await readFile(trialFile(dir, 'alpha'), 'utf8')).toBe(before);
-    await rm(`${trialFile(dir, 'alpha')}.lock`);
-    const after = await run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-2'], dir);
+    await rm(lockPath);
+    const after = await run(assignArgs('wo-2'), dir, PROBES);
     expect(after.code).toBe(0);
     expect(after.json?.['arm']).toBe('b');
+  });
+
+  it('takes over the lock of an owner that is gone', async () => {
+    await mkdir(join(dir, 'trials'));
+    await writeFile(`${trialFile(dir, 'alpha')}.lock`, lockText(DEAD_PID));
+    const result = await run(assignArgs('wo-1'), dir, { ...PROBES, timeoutMs: 5000 });
+    expect(result.code).toBe(0);
+    expect(result.json?.['arm']).toBe('a');
+    expect(await listFiles(join(dir, 'trials'))).toEqual(['alpha.json']);
+  });
+
+  it('leaves the lock of a live owner in place', async () => {
+    await mkdir(join(dir, 'trials'));
+    const lockPath = `${trialFile(dir, 'alpha')}.lock`;
+    const held = lockText(LIVE_PID);
+    await writeFile(lockPath, held);
+    const result = await run(assignArgs('wo-1'), dir, PROBES);
+    expect(result.code).toBe(1);
+    expect(result.json).toMatchObject({ reason: 'lock-held', lock: { file: lockPath, reason: 'live-holder' } });
+    expect(await readFile(lockPath, 'utf8')).toBe(held);
+    expect(await listFiles(join(dir, 'trials'))).toEqual(['alpha.json.lock']);
+  });
+
+  it('lets two callers recover one lock without losing an assignment', async () => {
+    await mkdir(join(dir, 'trials'));
+    await writeFile(`${trialFile(dir, 'alpha')}.lock`, lockText(DEAD_PID));
+    let takeovers = 0;
+    const lock: FileLockOptions = { ...PROBES, timeoutMs: 5000, onTakeover: () => { takeovers += 1; } };
+    const results = await Promise.all([run(assignArgs('wo-1'), dir, lock), run(assignArgs('wo-2'), dir, lock)]);
+    expect(results.map((result) => result.code)).toEqual([0, 0]);
+    expect(results.map((result) => result.json?.['arm']).sort()).toEqual(['a', 'b']);
+    expect((await readStored(dir, 'alpha')).assignments).toHaveLength(2);
+    expect(takeovers).toBe(1);
+    expect(await listFiles(join(dir, 'trials'))).toEqual(['alpha.json']);
+  });
+
+  it('keeps a live lock that replaced the judged one during a recovery', async () => {
+    await mkdir(join(dir, 'trials'));
+    const lockPath = `${trialFile(dir, 'alpha')}.lock`;
+    const fresh = lockText(LIVE_PID);
+    await writeFile(lockPath, lockText(DEAD_PID));
+    const result = await run(assignArgs('wo-1'), dir, {
+      ...PROBES,
+      beforeTakeoverRecheck: () => writeFile(lockPath, fresh),
+    });
+    expect(result.code).toBe(1);
+    expect(result.json).toMatchObject({ outcome: 'refused', reason: 'lock-held' });
+    expect(await readFile(lockPath, 'utf8')).toBe(fresh);
+    expect(await listFiles(join(dir, 'trials'))).toEqual(['alpha.json.lock']);
+  });
+
+  it('waits several seconds for a lock by default', () => {
+    expect(TRIAL_LOCK_WAIT_MS).toBeGreaterThanOrEqual(5000);
+    expect(TRIAL_LOCK_WAIT_MS).toBeLessThanOrEqual(30_000);
   });
 
   it('refuses a write past the assignment and byte limits and keeps the record readable', async () => {
@@ -239,29 +321,31 @@ describe('trial command', () => {
   it('refuses a malformed trial file and leaves it unchanged', async () => {
     await mkdir(join(dir, 'trials'), { recursive: true });
     const path = trialFile(dir, 'alpha');
-    const malformed = [
-      '{',
-      'not json',
-      'null',
-      '[]',
-      '{"schemaVersion":1,"arms":["a"],"assignments":[],"extra":1}',
-      '{"schemaVersion":2,"arms":["a"],"assignments":[]}',
-      '{"schemaVersion":1,"arms":["a"]}',
-      '{"schemaVersion":1,"arms":{"0":"a","length":1},"assignments":[]}',
-      '{"schemaVersion":1,"arms":["a","b"],"assignments":[],"trial":"alpha"}',
-      '{"schemaVersion":1,"arms":["a","b"],"assignments":[],"workOrder":"wo-1"}',
-      '{"schemaVersion":1,"arms":["a","b"],"assignments":[{"workOrder":"wo-9","arm":"c"}]}',
-      '{"schemaVersion":1,"arms":["a","b"],"assignments":[{"workOrder":"wo-1","arm":"a"},{"workOrder":"wo-1","arm":"b"}]}',
+    const malformed: readonly (readonly [string, string])[] = [
+      ['{', 'invalid-text'],
+      ['not json', 'invalid-text'],
+      ['null', 'wrong-type'],
+      ['[]', 'wrong-type'],
+      ['{"schemaVersion":1,"arms":["a"],"assignments":[],"extra":1}', 'unknown-key'],
+      ['{"schemaVersion":2,"arms":["a"],"assignments":[]}', 'wrong-type'],
+      ['{"schemaVersion":1,"arms":["a"]}', 'missing-key'],
+      ['{"schemaVersion":1,"arms":{"0":"a","length":1},"assignments":[]}', 'wrong-type'],
+      ['{"schemaVersion":1,"arms":["a","b"],"assignments":[],"trial":"alpha"}', 'unknown-key'],
+      ['{"schemaVersion":1,"arms":["a","b"],"assignments":[],"workOrder":"wo-1"}', 'unknown-key'],
+      ['{"schemaVersion":1,"arms":["a","b"],"assignments":[{"workOrder":"wo-9","arm":"c"}]}', 'inconsistent-record'],
+      ['{"schemaVersion":1,"arms":["a","b"],"assignments":[{"workOrder":"wo-1","arm":"a"},{"workOrder":"wo-1","arm":"b"}]}', 'inconsistent-record'],
+      ['{"schemaVersion":1,"arms":["a","b","a"],"assignments":[]}', 'inconsistent-record'],
+      ['{"schemaVersion":1,"arms":[],"assignments":[]}', 'inconsistent-record'],
     ];
-    for (const text of malformed) {
+    for (const [text, reason] of malformed) {
       await writeFile(path, text);
       const assigned = await run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1'], dir);
       expect(assigned.code).toBe(1);
-      expect(assigned.json?.['outcome']).toBe('refused');
+      expect(assigned.json).toEqual({ outcome: 'refused', reason });
       expect(await readFile(path, 'utf8')).toBe(text);
       const listed = await run(['list', '--trial', 'alpha'], dir);
       expect(listed.code).toBe(1);
-      expect(listed.json?.['outcome']).toBe('refused');
+      expect(listed.json).toEqual({ outcome: 'refused', reason });
       expect(await readFile(path, 'utf8')).toBe(text);
     }
     expect((await listFiles(join(dir, 'trials'))).filter((name) => name.includes('.tmp'))).toEqual([]);
@@ -299,19 +383,21 @@ describe('trial command', () => {
       expect(decodeTrialText(text)).toMatchObject({ ok: false, reason });
     }
 
-    const hostileArgv: readonly (readonly string[])[] = [
-      ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', `w-${'x'.repeat(TRIAL_MAX_BYTES)}`],
-      ['assign', '--trial', 'alpha', '--arms', 'a,b'],
-      ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1', '--json', '{'],
-      ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1', '--json', 'null'],
-      ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1', '--json', '{"unknown":1}'],
-      ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1', '--json', '{"__proto__":1}'],
-      ['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1', '--json', '{"arms":{"0":"a","length":1}}'],
+    const base = ['assign', '--trial', 'alpha', '--arms', 'a,b'];
+    const withJson = (text: string): string[] => [...base, '--work-order', 'wo-1', '--json', text];
+    const hostileArgv: readonly (readonly [readonly string[], string])[] = [
+      [[...base, '--work-order', `w-${'x'.repeat(TRIAL_MAX_BYTES)}`], 'too-large'],
+      [base, 'missing-key'],
+      [withJson('{'), 'invalid-text'],
+      [withJson('null'), 'wrong-type'],
+      [withJson('{"unknown":1}'), 'unknown-key'],
+      [withJson('{"__proto__":1}'), 'reserved-key'],
+      [withJson('{"arms":{"0":"a","length":1}}'), 'wrong-type'],
     ];
-    for (const argv of hostileArgv) {
+    for (const [argv, reason] of hostileArgv) {
       const result = await run(argv, dir);
       expect(result.code).toBe(1);
-      expect(result.json?.['outcome']).toBe('refused');
+      expect(result.json).toEqual({ outcome: 'refused', reason });
     }
     expect(await listFiles(dir)).toEqual([]);
   });
@@ -331,11 +417,35 @@ describe('trial command', () => {
     expect(absent.json).toMatchObject({ outcome: 'refused', reason: 'trial-missing' });
   });
 
-  it('refuses an assign when the trials folder cannot be created', async () => {
-    await writeFile(join(dir, 'trials'), 'a file, not a folder');
-    const result = await run(['assign', '--trial', 'alpha', '--arms', 'a,b', '--work-order', 'wo-1'], dir);
+  it('refuses a trials folder that is a link or a file, before anything is written', async () => {
+    const outside = join(dir, 'outside');
+    const stateDir = join(dir, 'state');
+    await mkdir(outside);
+    await mkdir(stateDir);
+    const trials = join(stateDir, 'trials');
+    const place: readonly (() => Promise<void>)[] = [
+      () => symlink(outside, trials),
+      () => symlink(join(dir, 'absent'), trials),
+      () => writeFile(trials, 'a file, not a folder'),
+    ];
+    for (const put of place) {
+      await put();
+      for (const argv of [assignArgs('wo-1'), ['list', '--trial', 'alpha']]) {
+        const result = await run(argv, stateDir, PROBES);
+        expect(result.code).toBe(1);
+        expect(result.json).toEqual({ outcome: 'refused', reason: 'trials-dir-unsafe' });
+      }
+      await rm(trials);
+    }
+    expect(await listFiles(outside)).toEqual([]);
+    expect((await listFiles(dir)).sort()).toEqual(['outside', 'state']);
+  });
+
+  it('refuses a trials folder that cannot be created with its own reason', async () => {
+    await writeFile(join(dir, 'plain'), 'a file, not a folder');
+    const result = await run(assignArgs('wo-1'), join(dir, 'plain'), PROBES);
     expect(result.code).toBe(1);
-    expect(result.json).toMatchObject({ outcome: 'refused', reason: 'lock-unavailable' });
+    expect(result.json).toEqual({ outcome: 'refused', reason: 'trials-dir-unavailable' });
   });
 
   it('runs through the command line with the state directory option', async () => {

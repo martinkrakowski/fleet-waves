@@ -16,19 +16,20 @@
 
 import { randomBytes } from 'node:crypto';
 import { mkdir, lstat, open, readFile, rename, unlink, type FileHandle } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { types } from 'node:util';
 
 import { createCodec, type DecodeRefusalReason, type InferSchema, type RootCodecSchema, type Validated } from '@fleet/shared';
 
 import { CliUsageError } from './commands/payload.js';
+import { FileLockTimeoutError, withFileLock, type FileLockOptions, type FileLockRefusalReason } from './file-store.js';
 import type { CliIo } from './index.js';
 
 export const TRIAL_MAX_BYTES = 256 * 1024;
 export const TRIAL_MAX_ASSIGNMENTS = 1000;
 const TRIAL_MAX_ARMS = 32;
-const LOCK_WAIT_MS = 250;
-const LOCK_POLL_MS = 10;
+/** How long an assign waits for another one; long enough for a slow disk sync. */
+export const TRIAL_LOCK_WAIT_MS = 10_000;
 const VALUE_FLAGS: ReadonlySet<string> = new Set(['trial', 'arms', 'work-order', 'json']);
 
 export const TRIAL_HELP = `Usage: fleet-v2 trial assign --trial <name> --arms <a,b[,c]> --work-order <id>
@@ -39,6 +40,11 @@ assignments, ties by the order given. Asking again for the same work order
 returns its recorded arm. The arm list is stored on first use; a later different
 list is refused. Arms are names only: nothing changes seats or routes work.
 The record is <state dir>/trials/<name>.json; a state directory is required.
+
+An assign waits up to 10 seconds for another one. The lock of a process that is
+gone is taken over. A 'lock-held' refusal names the lock file and the reason. If
+it stays, make sure no assign is running, then remove the lock with:
+  fleet-v2 state lock-clear <lock file> --yes --sole-writer
 
 Exit codes: 0 completed, 1 refused, 2 usage error.`;
 
@@ -90,13 +96,28 @@ export type TrialRefusalReason =
   | 'inconsistent-record'
   | 'lock-held'
   | 'lock-unavailable'
+  | 'trials-dir-unsafe'
+  | 'trials-dir-unavailable'
   | 'trial-missing'
   | 'unreadable'
   | 'io-error';
 
 export type TrialBoundaryResult<T> =
   | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly reason: TrialRefusalReason; readonly path: string | null };
+  | TrialRefusal;
+
+/** The lock file a refused assign waited for, and why it was not taken over. */
+interface TrialLockHolder {
+  readonly file: string;
+  readonly reason: FileLockRefusalReason | 'busy';
+}
+
+interface TrialRefusal {
+  readonly ok: false;
+  readonly reason: TrialRefusalReason;
+  readonly path: string | null;
+  readonly lock?: TrialLockHolder;
+}
 
 interface TrialAssignment {
   readonly workOrder: string;
@@ -124,9 +145,11 @@ interface AssignOutcome {
 
 export interface TrialCliOptions {
   readonly stateDir?: string;
+  /** Lock wait and probes for tests; production uses `TRIAL_LOCK_WAIT_MS` and the system probes. */
+  readonly lock?: FileLockOptions;
 }
 
-function refuse(reason: TrialRefusalReason, path: string | null): { readonly ok: false; readonly reason: TrialRefusalReason; readonly path: string | null } {
+function refuse(reason: TrialRefusalReason, path: string | null): TrialRefusal {
   return { ok: false, reason, path };
 }
 
@@ -532,10 +555,12 @@ function foreignRecordField(value: TrialBoundary): string | null {
   return value.workOrder === undefined ? null : 'workOrder';
 }
 
-/** True when every row names a listed arm and no work order appears twice. */
-function consistentAssignments(arms: readonly string[], assignments: readonly TrialAssignment[]): boolean {
+/** True for a non-empty list of distinct arms where every row names one and no work order appears twice. */
+function consistentRecord(arms: readonly string[], assignments: readonly TrialAssignment[]): boolean {
   const listed = new Set(arms);
-  return assignments.every((row) => listed.has(row.arm))
+  return listed.size > 0
+    && listed.size === arms.length
+    && assignments.every((row) => listed.has(row.arm))
     && new Set(assignments.map((row) => row.workOrder)).size === assignments.length;
 }
 
@@ -554,9 +579,7 @@ async function readTrialRecord(filePath: string): Promise<TrialBoundaryResult<Tr
     if (!stat.isFile()) return refuse('unreadable', null);
     text = await readFile(filePath, 'utf8');
   } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-      return { ok: true, value: null };
-    }
+    if (isMissing(error)) return { ok: true, value: null };
     return refuse('unreadable', null);
   }
   const decoded = decodeTrialText(text, 'record');
@@ -567,7 +590,7 @@ async function readTrialRecord(filePath: string): Promise<TrialBoundaryResult<Tr
   }
   const foreign = foreignRecordField(value);
   if (foreign !== null) return refuse('unknown-key', foreign);
-  if (!consistentAssignments(value.arms, value.assignments)) return refuse('inconsistent-record', 'assignments');
+  if (!consistentRecord(value.arms, value.assignments)) return refuse('inconsistent-record', null);
   return {
     ok: true,
     value: {
@@ -586,7 +609,6 @@ async function writeTrialRecord(filePath: string, record: TrialRecord): Promise<
   const temp = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   let handle: FileHandle | undefined;
   try {
-    await mkdir(dirname(filePath), { recursive: true });
     handle = await open(temp, 'wx', 0o600);
     await handle.writeFile(text, 'utf8');
     await handle.sync();
@@ -604,47 +626,46 @@ async function writeTrialRecord(filePath: string, record: TrialRecord): Promise<
   }
 }
 
-/** Acquire the exclusive lock, waiting briefly for a concurrent assign; a still-held lock is a refusal. */
-async function acquireTrialLock(lockPath: string): Promise<TrialBoundaryResult<FileHandle>> {
-  const deadline = Date.now() + LOCK_WAIT_MS;
-  for (;;) {
-    try {
-      return { ok: true, value: await open(lockPath, 'wx', 0o600) };
-    } catch (error) {
-      if (!(error instanceof Error) || !('code' in error) || error.code !== 'EEXIST') {
-        return refuse('lock-unavailable', null);
-      }
-      if (Date.now() >= deadline) return refuse('lock-held', null);
-      await new Promise<void>((resolve) => setTimeout(resolve, LOCK_POLL_MS));
-    }
+function isMissing(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+
+/** Null when `<state dir>/trials` is a real folder or absent; a link or any other file there is refused. */
+async function trialsDirRefusal(stateDir: string): Promise<TrialRefusal | null> {
+  try {
+    return (await lstat(join(stateDir, 'trials'))).isDirectory() ? null : refuse('trials-dir-unsafe', null);
+  } catch (error) {
+    return isMissing(error) ? null : refuse('trials-dir-unavailable', null);
   }
 }
 
-/** Hold one exclusive lock file for the read-decide-write critical section. */
-async function withExclusiveLock<T>(
+/** Make the trials folder, judged before anything is written and again once it exists. */
+async function ensureTrialsDir(stateDir: string): Promise<TrialRefusal | null> {
+  const before = await trialsDirRefusal(stateDir);
+  if (before !== null) return before;
+  try {
+    await mkdir(join(stateDir, 'trials'), { recursive: true });
+  } catch {
+    return refuse('trials-dir-unavailable', null);
+  }
+  return await trialsDirRefusal(stateDir);
+}
+
+/**
+ * Hold the exclusive lock file for the read-decide-write section. The shared
+ * file lock takes over the lock of a process that is gone, never one of a live
+ * or unknown holder; that wait ends in a refusal that names the lock file.
+ */
+async function withTrialLock<T>(
   lockPath: string,
+  lock: FileLockOptions | undefined,
   fn: () => Promise<TrialBoundaryResult<T>>,
 ): Promise<TrialBoundaryResult<T>> {
   try {
-    await mkdir(dirname(lockPath), { recursive: true });
-  } catch {
-    return refuse('lock-unavailable', null);
-  }
-  const acquired = await acquireTrialLock(lockPath);
-  if (!acquired.ok) return acquired;
-  const handle = acquired.value;
-  try {
-    await handle.writeFile('locked', 'utf8');
-    await handle.close();
-  } catch {
-    await handle.close().catch(() => undefined);
-    await unlink(lockPath).catch(() => undefined);
-    return refuse('lock-unavailable', null);
-  }
-  try {
-    return await fn();
-  } finally {
-    await unlink(lockPath).catch(() => undefined);
+    return await withFileLock(lockPath, fn, { timeoutMs: TRIAL_LOCK_WAIT_MS, ...lock });
+  } catch (error) {
+    if (!(error instanceof FileLockTimeoutError)) return refuse('lock-unavailable', null);
+    return { ...refuse('lock-held', null), lock: { file: lockPath, reason: error.reason ?? 'busy' } };
   }
 }
 
@@ -694,9 +715,15 @@ async function assignToExisting(
   return { ok: true, value: { outcome: 'recorded', trial: input.trial, workOrder: input.workOrder, arm } };
 }
 
-async function assignInTrial(stateDir: string, input: AssignInput): Promise<TrialBoundaryResult<AssignOutcome>> {
+async function assignInTrial(
+  stateDir: string,
+  input: AssignInput,
+  lock: FileLockOptions | undefined,
+): Promise<TrialBoundaryResult<AssignOutcome>> {
+  const unusable = await ensureTrialsDir(stateDir);
+  if (unusable !== null) return unusable;
   const filePath = trialFilePath(stateDir, input.trial);
-  return await withExclusiveLock(`${filePath}.lock`, async () => {
+  return await withTrialLock(`${filePath}.lock`, lock, async () => {
     const existing = await readTrialRecord(filePath);
     if (!existing.ok) return existing;
     if (existing.value !== null) return await assignToExisting(filePath, input, existing.value);
@@ -712,8 +739,8 @@ async function assignInTrial(stateDir: string, input: AssignInput): Promise<Tria
   });
 }
 
-function emitRefusal(io: CliIo, reason: TrialRefusalReason): number {
-  io.stdout(`${JSON.stringify({ outcome: 'refused', reason })}\n`);
+function emitRefusal(io: CliIo, reason: TrialRefusalReason, lock?: TrialLockHolder): number {
+  io.stdout(`${JSON.stringify({ outcome: 'refused', reason, ...(lock === undefined ? {} : { lock }) })}\n`);
   return 1;
 }
 
@@ -747,6 +774,8 @@ export async function trialCommand(
   if (parsed.value.subcommand === 'list') {
     const input = readListInput(parsed.value.boundary);
     if (!input.ok) return emitRefusal(io, input.reason);
+    const unusable = await trialsDirRefusal(stateDir);
+    if (unusable !== null) return emitRefusal(io, unusable.reason);
     const record = await readTrialRecord(trialFilePath(stateDir, input.value.trial));
     if (!record.ok) return emitRefusal(io, record.reason);
     if (record.value === null) return emitRefusal(io, 'trial-missing');
@@ -761,8 +790,8 @@ export async function trialCommand(
   if (hasRecordFields(parsed.value.boundary)) return emitRefusal(io, 'unknown-key');
   const input = readAssignInput(parsed.value.boundary);
   if (!input.ok) return emitRefusal(io, input.reason);
-  const result = await assignInTrial(stateDir, input.value);
-  if (!result.ok) return emitRefusal(io, result.reason);
+  const result = await assignInTrial(stateDir, input.value, options.lock);
+  if (!result.ok) return emitRefusal(io, result.reason, result.lock);
   io.stdout(`${JSON.stringify(result.value)}\n`);
   return 0;
 }
