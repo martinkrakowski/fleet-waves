@@ -131,6 +131,7 @@ export * from "./park-label.js";
 export * from "./park-release.js";
 export * from "./park-restart-loop.js";
 export * from "./parked-holds.js";
+export * from "./parked-claim-release.js";
 export * from "./phantom-run-guard.js";
 export * from "./plain-record-reads.js";
 export * from "./pre-merge-outcome.js";

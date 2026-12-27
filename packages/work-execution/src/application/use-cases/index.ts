@@ -13,6 +13,7 @@ export * from "./AuthorBriefUseCase.use-case.js";
 export * from "./AutoMergeAttemptUseCase.use-case.js";
 export * from "./BackfillPlanLinksUseCase.use-case.js";
 export * from "./board-fact-mappers.js";
+export * from "./budget-preference.js";
 export * from "./BuildFactPackUseCase.use-case.js";
 export * from "./BundleArchiveRefsUseCase.use-case.js";
 export * from "./cancel-prepared-run-active.js";
