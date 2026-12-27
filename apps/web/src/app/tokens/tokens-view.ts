@@ -525,3 +525,20 @@ export function revokeConfirmCopy(): TokenConfirmCopy {
       "live: POST /v1/tokens/:id/revoke (operate, via the web write proxy); a missing route performs nothing",
   };
 }
+
+export function tokenTargetCopy(
+  tokens: readonly TokenListItem[],
+  selectedId: string | null,
+): { readonly found: boolean; readonly line: string } {
+  if (selectedId === null) {
+    return { found: false, line: "no active token is selected" };
+  }
+  const token = tokens.find((entry) => entry.id === selectedId);
+  if (token === undefined || token.revokedAt !== null) {
+    return { found: false, line: "no active token is selected" };
+  }
+  return {
+    found: true,
+    line: `token ${token.id} · scopes ${token.scopes.join(", ")} · expires ${token.expiresAt}`,
+  };
+}

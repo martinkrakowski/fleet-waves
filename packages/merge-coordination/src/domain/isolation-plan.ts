@@ -29,12 +29,12 @@ export interface IsolationSplit {
 /**
  * Split an ordered member list into two halves that keep the original order.
  * The first half validates against the current base; the second half runs
- * only after the first is resolved, against that later base. Refuses fewer
- * than two members (a single member is already isolated), any malformed member
- * and any repeated pull request number. Never mutates the input.
+ * only after the first is resolved, against that later base. Refuses a list
+ * that is not an array, fewer than two members (a single member is already
+ * isolated), any malformed member and any repeated pull request number. Never mutates the input.
  */
 export function planIsolationSplit(members: readonly BatchMemberRecord[]): ValidationResult<IsolationSplit> {
-  if (members.length < 2) {
+  if (!Array.isArray(members) || members.length < 2) {
     return refused('a batch of fewer than two members is already isolated and cannot be split');
   }
   const seenPrNumbers = new Set<number>();
@@ -70,16 +70,18 @@ export type IsolationDecision =
  * with its head sha; a multi-member failure splits. Refusals pass through.
  */
 export function decideIsolationStep(input: GateOutcomeInput): ValidationResult<IsolationDecision> {
-  const classification = classifyGateOutcome(input);
+  // One copy, so the check and the decision use the same member list.
+  const gate = typeof input === 'object' && input !== null && !Array.isArray(input) ? { ...input } : input;
+  const classification = classifyGateOutcome(gate);
   if (!classification.ok) {
     return classification;
   }
   switch (classification.value.kind) {
     case 'passed':
-      return accepted({ action: 'promote', members: [...input.members] });
+      return accepted({ action: 'promote', members: [...gate.members] });
     case 'infrastructure':
       if (classification.value.action === 'retry-same-candidate') {
-        return accepted({ action: 'retry', members: [...input.members] });
+        return accepted({ action: 'retry', members: [...gate.members] });
       }
       return accepted({
         action: 'halt',
@@ -88,7 +90,7 @@ export function decideIsolationStep(input: GateOutcomeInput): ValidationResult<I
       });
     case 'member-failure': {
       const failedPrNumber = classification.value.prNumber;
-      const failed = input.members.find((candidate) => candidate.prNumber === failedPrNumber);
+      const failed = gate.members.find((candidate) => candidate.prNumber === failedPrNumber);
       const headSha = failed === undefined ? '' : failed.headSha;
       return accepted({
         action: 'block',
@@ -98,7 +100,7 @@ export function decideIsolationStep(input: GateOutcomeInput): ValidationResult<I
       });
     }
     case 'batch-failure': {
-      const split = planIsolationSplit(input.members);
+      const split = planIsolationSplit(gate.members);
       if (!split.ok) {
         return split;
       }

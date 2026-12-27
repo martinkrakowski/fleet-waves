@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import { parseLaneRunKey } from '../lane-run-keys.js';
 import {
   evaluateShadowStateIntegrity,
   evaluateShadowTickHealth,
@@ -846,6 +847,37 @@ describe('evaluateShadowStateIntegrity (S9)', () => {
       .toEqual(s9Eval('pass', 'state-consistent', { stateChecked: 5, journalKeys: 1 }));
     expect(evaluateShadowStateIntegrity(stateInput({ journal: [start, step] })))
       .toEqual(s9Eval('fail', 'unreconciled-intent', { stateChecked: 5, journalKeys: 2, unreconciledIntents: 1 }));
+  });
+
+  describe('an intent open for 16 minutes, by the kind of its key', () => {
+    const RUN = 'run-01JB0000000000000000000000';
+    const ULID = '01JB0000000000000000000001';
+    const HEAD = '0123456789ab';
+    const loneIntent = (key: string) =>
+      evaluateShadowStateIntegrity(stateInput({ journal: [journalEntry(key, 'intent', null, '2026-11-10T23:44:00.000Z')] }));
+
+    it.each([
+      ['stop', `${RUN}/stop@web`],
+      ['resume', `${RUN}/park/1/resume@web`],
+      ['start-resume', `start-resume/a1b2c3d4e5f6@${HEAD}/0`],
+      ['request', `request/${ULID}`],
+      ['reaper', `reaper/${RUN}/dead-attempt@${ULID}`],
+    ])('passes a %s key, which may stay without a result', (kind, key) => {
+      expect(parseLaneRunKey(key)?.kind).toBe(kind);
+      expect(loneIntent(key)).toEqual(s9Eval('pass', 'state-consistent', { stateChecked: 5, journalKeys: 1 }));
+    });
+
+    it.each([
+      ['step', `${RUN}/r0/gate/0@${HEAD}`],
+      ['premerge', `${RUN}/r0/premerge@${HEAD}`],
+      ['merge-enqueue', `${RUN}/r0/merge-enqueue@${HEAD}`],
+      ['merge', `merge/a1b2c3d4e5f6/42/${HEAD}/merge-pr`],
+      ['park-label', `${RUN}/park-label/${ULID}`],
+      ['claim', `claim/${RUN}/claims-released@${ULID}`],
+    ])('fails a %s key, whose result is owed', (kind, key) => {
+      expect(parseLaneRunKey(key)?.kind).toBe(kind);
+      expect(loneIntent(key)).toEqual(s9Eval('fail', 'unreconciled-intent', { stateChecked: 5, journalKeys: 1, unreconciledIntents: 1 }));
+    });
   });
 
   it('passes when an ambiguous result is followed later by a real final result', () => {

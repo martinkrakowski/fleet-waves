@@ -12,6 +12,7 @@ const ROUTES = [
   { href: "/orchestrators", label: "Orchestrators" },
   { href: "/lanes", label: "Lanes" },
   { href: "/attempt", label: "Attempt" },
+  { href: "/console", label: "Console" },
   { href: "/brief", label: "Brief" },
   { href: "/knowledge", label: "Knowledge" },
 ];
