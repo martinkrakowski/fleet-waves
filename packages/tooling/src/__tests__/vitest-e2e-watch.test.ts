@@ -1,7 +1,7 @@
 // The e2e time limits (`vitest.config.e2e-watch.ts`), proved on real vitest runs over scenario
 // files written for each test. The modules lie outside this package's `rootDir`, so they are named
 // by URL and imported through a variable specifier.
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -19,7 +19,14 @@ interface Limits {
   readonly betweenMs: number;
   readonly runMs: number;
 }
+interface RunningProcess {
+  readonly pid: number;
+  readonly ppid: number;
+  readonly startTime: string;
+}
 interface WatchModule {
+  readonly killSameProcess: (entry: RunningProcess) => boolean;
+  readonly publicLines: (text: string) => string[];
   readonly E2E_LIMITS: Limits;
   readonly watchesE2eScenarios: (env: Record<string, string | undefined>, argv: readonly string[]) => boolean;
 }
@@ -100,13 +107,60 @@ describe.skipIf(!existsSync('/proc/self/stat'))('the e2e time limits', () => {
       expect(output).toContain('e2e time limit: waits for ever\n  file: blocked.scenario.ts');
       expect(output).toContain('limit reached: 1.5 s for the scenario');
       expect(output).toContain('    the last thing it said\n');
-      expect(output).toMatch(/pid \d+ ppid \d+ state \w sleep 7001/);
-      expect(output).toMatch(/pid \d+ ppid \d+ state \w sleep 7002/);
+      const [worker, left] = startedPids();
+      expect(output).toMatch(new RegExp(`pid ${worker} age \\d+ s node forks\\.js\n`));
+      expect(output).toMatch(new RegExp(`pid ${left} age \\d+ s sleep\n`));
+      expect(output).toContain('processes still running (3), now ended:');
       expect(startedPids().filter(isRunning)).toEqual([]);
       expect(output).toMatch(/Tests +1 passed \(2\)/);
     },
     TEST_TIMEOUT_MS,
   );
+
+  it(
+    'a credential-shaped value that a scenario prints or passes to a child is not in the report',
+    async () => {
+      // Put together here so that no scan of this repository reads them as real.
+      const printed = ['ghp', 'A1b2C3d4'.repeat(4)].join('_');
+      const passed = ['made', 'up', 'value', '7003'].join('-');
+      const { code, output } = await runScenarios(
+        {
+          blocked: `it('waits for ever', async () => {
+            const { execFileSync } = await import('node:child_process');
+            console.log('using ' + ${JSON.stringify(printed)});
+            console.log('an ordinary line');
+            execFileSync(process.execPath, ['-e', 'setInterval(() => {}, 1000)', '--', '--token=' + ${JSON.stringify(passed)}]);
+          }, 500);`,
+        },
+        { graceMs: 1_000, betweenMs: NEVER_MS, runMs: NEVER_MS },
+      );
+      expect(code).toBe(1);
+      // Vitest prints the scenario's console itself; only the report is judged here.
+      const report = /e2e time limit: waits for ever\n(?: {2}.*\n)+/.exec(output)?.[0] ?? '';
+      expect(report).toContain('  last lines (2):\n    [line withheld]\n    an ordinary line\n');
+      expect(report).toMatch(/processes still running \(2\), now ended:\n.* node forks\.js\n {4}pid \d+ age \d+ s node\n$/);
+      expect(report).not.toContain(printed);
+      expect(report).not.toContain(passed);
+    },
+    TEST_TIMEOUT_MS,
+  );
+
+  it('a process whose start time differs from the recorded one is not signalled', async () => {
+    const { killSameProcess } = await loadWatch();
+    const child = spawn('sleep', ['7004'], { stdio: 'ignore' });
+    const exited = new Promise((done) => child.once('exit', (_code, signal) => done(signal)));
+    try {
+      const pid = child.pid ?? 0;
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const startTime = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? '';
+      expect(killSameProcess({ pid, ppid: process.pid, startTime: `${startTime}0` })).toBe(false);
+      expect(isRunning(pid)).toBe(true);
+      expect(killSameProcess({ pid, ppid: process.pid, startTime })).toBe(true);
+      expect(await exited).toBe('SIGKILL');
+    } finally {
+      child.kill('SIGKILL');
+    }
+  });
 
   it(
     'a file that blocks before its first scenario is named too',
@@ -150,6 +204,19 @@ describe.skipIf(!existsSync('/proc/self/stat'))('the e2e time limits', () => {
     },
     TEST_TIMEOUT_MS,
   );
+});
+
+describe('the recorded lines in the report', () => {
+  it('a line with a named value or inside a key block is withheld, and the rest is capped', async () => {
+    const { publicLines } = await loadWatch();
+    const key = (edge: string): string => `-----${edge} PRIVATE KEY-----`;
+    const withheld = '[line withheld]';
+    expect(
+      publicLines(['before', 'Authorization: Bearer madeup123', 'api_key=madeup123', key('BEGIN'), 'bWFkZXVw', key('END'), 'after'].join('\n')),
+    ).toEqual(['before', withheld, withheld, withheld, withheld, withheld, 'after']);
+    expect(publicLines('x'.repeat(5_000))).toEqual([`${'x'.repeat(300)}...`]);
+    expect(publicLines(Array.from({ length: 50 }, (_, index) => `line ${index}`).join('\n'))).toHaveLength(20);
+  });
 });
 
 describe('which run is limited, and by how much', () => {
