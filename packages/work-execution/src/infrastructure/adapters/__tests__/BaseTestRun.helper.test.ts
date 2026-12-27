@@ -363,14 +363,28 @@ describe('BaseTestRun.helper', () => {
 
   it('runs a changed test with every supported character in its name and not the one a pattern would match', async () => {
     const h = makeHarness({
-      headTests: { 'packages/demo/src/[a].test.ts': 'bracketed test', 'packages/demo/-B_9+(c)@[d-e].test.ts': 'marked test' },
-      baseTests: { 'packages/demo/src/a.test.ts': 'unchanged sibling test' },
+      headTests: {
+        'packages/demo/-B_9+(c)@[d-e].test.ts': 'marked test',
+        'packages/demo/[p]/q.test.ts': 'test in a bracketed folder',
+        'packages/demo/q.test.ts': 'short path',
+        'packages/demo/src/[a].test.ts': 'bracketed test',
+        'packages/demo/src/a.test.ts': 'changed sibling test',
+      },
+      baseTests: { 'packages/demo/p/q.test.ts': 'unchanged test in a plain folder' },
     });
     try {
       await h.reader(h.head);
       expect(await ended(h)).toEqual({
         state: 'judged',
-        passing: ['marked test', 'bracketed test', 'head test that passes on base', 'other workspace test passes on base'],
+        passing: [
+          'marked test',
+          'test in a bracketed folder',
+          'short path',
+          'bracketed test',
+          'changed sibling test',
+          'head test that passes on base',
+          'other workspace test passes on base',
+        ],
       });
     } finally {
       h.stop();
@@ -453,7 +467,7 @@ describe('BaseTestRun.helper', () => {
   }, 20_000);
 
   it('starts one job for two calls at the same time and answers at once', async () => {
-    const h = makeHarness();
+    const h = makeHarness({ hold: true });
     try {
       const answers = await Promise.all([h.reader(h.head), h.reader(h.head)]);
       expect(answers).toEqual([
@@ -462,6 +476,11 @@ describe('BaseTestRun.helper', () => {
       ]);
       const folder = join(h.stateHome, 'fleet-v2', 'base-tests');
       expect(readdirSync(folder).filter((name) => name !== 'host.lock')).toEqual([`${h.base}-${h.head}`]);
+      await until(() => Promise.resolve(h.order()), (lines) => lines.length > 0);
+      // Time for a second job to make its own private folder.
+      await until(() => Promise.resolve(h.privateFolders()), (names) => names.length > 1, 700);
+      expect(h.privateFolders()).toHaveLength(1);
+      h.release();
       expect((await ended(h)).state).toBe('judged');
       expect(h.order().filter((line) => line === 'install')).toHaveLength(1);
     } finally {
@@ -519,10 +538,14 @@ describe('BaseTestRun.helper', () => {
     }
   }, 60_000);
 
-  it('answers setup-failed and not running when the result folder cannot be made', async () => {
+  it.each([
+    ['result folder', (h: Harness) => h.resultDir(h.head)],
+    ['folder above it', (h: Harness) => join(h.stateHome, 'fleet-v2')],
+  ])('answers setup-failed and not running when the %s cannot be made', async (_name, pathOf) => {
     const h = makeHarness();
     try {
-      writeFileSync(join(h.stateHome, 'fleet-v2'), 'a file where the folder belongs');
+      mkdirSync(join(pathOf(h), '..'), { recursive: true });
+      writeFileSync(pathOf(h), 'a file where the folder belongs');
       expect(await h.reader(h.head)).toEqual({ state: 'not-judged', reason: 'setup-failed' });
       expect(h.order()).toEqual([]);
     } finally {
