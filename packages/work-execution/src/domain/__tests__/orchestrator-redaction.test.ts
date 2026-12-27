@@ -1144,6 +1144,14 @@ describe('orchestrator redaction', () => {
       expect(result.text).toContain(id);
     }
 
+    const longWo = `wo-${'segment-'.repeat(8)}2026`;
+    expect(longWo.length).toBeGreaterThan(64);
+    expect(redactOrchestratorText(blob(longWo), 4096)).toEqual({
+      text: `${marker}${longWo}${marker}`,
+      redactions: 1,
+      truncated: false,
+    });
+
     for (const suffix of ['', '=', '==']) {
       const opaque = `${['mixed', 'Case1'].join('')}${'MixedCase9'.repeat(4)}${suffix}`;
       expect(redactOrchestratorText(`before ${opaque} after`, 8192), suffix).toEqual({
@@ -1173,6 +1181,12 @@ describe('orchestrator redaction', () => {
     expect(redactOrchestratorText(within, 4096), 'within').toEqual({ text: within, redactions: 0, truncated: false });
     expect(redactOrchestratorText(beyond, 4096), 'beyond').toEqual({
       text: `${beyond.slice(0, -commit.length)}[redacted:long-hex]`,
+      redactions: 1,
+      truncated: false,
+    });
+    const embedded = `Xsha${' '.repeat(60)}=${commit}`;
+    expect(redactOrchestratorText(embedded, 4096), 'embedded').toEqual({
+      text: `${embedded.slice(0, -commit.length)}[redacted:long-hex]`,
       redactions: 1,
       truncated: false,
     });

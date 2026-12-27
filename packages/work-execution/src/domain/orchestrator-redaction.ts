@@ -1179,7 +1179,7 @@ const KNOWN_ID_SHAPES: readonly KnownIdShape[] = Object.freeze([
   Object.freeze({ prefix: 'run-', alphabet: '0-9A-HJKMNP-TV-Z', minLength: 26, maxLength: 26 }),
   Object.freeze({ prefix: 'attempt-', alphabet: '0-9A-HJKMNP-TV-Z', minLength: 26, maxLength: 26 }),
   Object.freeze({ prefix: 'pass-', alphabet: '0-9A-HJKMNP-TV-Z', minLength: 26, maxLength: 26 }),
-  Object.freeze({ prefix: 'wo-', alphabet: 'a-z0-9', minLength: 1, maxLength: MAX_RULE_LOOKBACK, joined: true }),
+  Object.freeze({ prefix: 'wo-', alphabet: 'a-z0-9', minLength: 1, maxLength: Number.POSITIVE_INFINITY, joined: true }),
 ]);
 
 /** The global search patterns compiled from the known-id table. */
@@ -1194,7 +1194,10 @@ const KNOWN_ID_PATTERNS: readonly (readonly [shape: KnownIdShape, pattern: RegEx
 
 /** Whether a labelled forty-digit commit id stands directly before `start`. */
 function hasCommitLabel(text: string, start: number): boolean {
-  return COMMIT_LABEL_PATTERN.test(text.slice(Math.max(0, start - MAX_RULE_LOOKBACK), start));
+  const windowStart = Math.max(0, start - MAX_RULE_LOOKBACK);
+  const window = text.slice(windowStart, start);
+  // A truncated window has no start-of-text boundary; a word sentinel keeps it from looking like one.
+  return COMMIT_LABEL_PATTERN.test(windowStart === 0 ? window : `X${window}`);
 }
 
 /** Whether a hex match is the exact payload of a known id in the table. */
