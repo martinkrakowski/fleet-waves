@@ -9,10 +9,11 @@
  *
  * The rules of record, in the order of precedence that decides a code:
  * `mode-invalid`, `source-unavailable`, `snapshot-truncated`,
- * `snapshot-conflict`, `halted`, `unknown-id`, `owner-hold`,
+ * `snapshot-conflict`, `facts-unknown`, `halted`, `unknown-id`, `owner-hold`,
  * `run-not-stoppable`, `finding-not-open`, `lane-not-ready`, `lane-busy`,
- * `tier2-needs-fable-brief`, `park-handled-by-conductor`, `run-not-terminal`,
- * `run-not-parked`, `close-open-pr`, `duplicate-proposal`, `cap-exceeded`. The first rule that
+ * `tier2-needs-fable-brief`, `no-capacity`, `park-handled-by-conductor`,
+ * `run-not-terminal`, `run-not-parked`, `close-open-pr`, `duplicate-proposal`,
+ * `cap-exceeded`. The first rule that
  * refuses a proposal sets its code, so a proposal carries exactly one code.
  * `shadow` and `act` decide the same way: shadow records what act would have
  * done.
@@ -64,6 +65,7 @@ export type OrchestratorPolicyRefusal =
   | 'source-unavailable'
   | 'snapshot-truncated'
   | 'snapshot-conflict'
+  | 'facts-unknown'
   | 'halted'
   | 'unknown-id'
   | 'owner-hold'
@@ -72,6 +74,7 @@ export type OrchestratorPolicyRefusal =
   | 'lane-not-ready'
   | 'lane-busy'
   | 'tier2-needs-fable-brief'
+  | 'no-capacity'
   | 'park-handled-by-conductor'
   | 'run-not-terminal'
   | 'run-not-parked'
@@ -150,19 +153,33 @@ const CAP_BY_KIND: Record<ProposalKind, CapKey> = {
 const SOURCES: readonly OrchestratorSource[] = ['runs', 'prs', 'units', 'findings'];
 
 /** A list of the snapshot an action can depend on. */
-export type OrchestratorFact = 'runs' | 'units' | 'findings';
+export type OrchestratorFact = 'runs' | 'units' | 'findings' | 'release' | 'capacity';
+
+/**
+ * The three list facts of the snapshot: the only facts a cut, a conflict or an
+ * unavailable source can name. The release and capacity facts come from the
+ * operations block, not from a list, so they never appear in `cut`,
+ * `conflicts` or `sourcesUnavailable`.
+ */
+type OrchestratorListFact = 'runs' | 'units' | 'findings';
+
+function isListFact(fact: OrchestratorFact): fact is OrchestratorListFact {
+  return fact === 'runs' || fact === 'units' || fact === 'findings';
+}
 
 /**
  * The facts each proposal kind depends on, the only table the completeness
  * check reads. A dispatch needs the units to find the lane and the runs to
- * see which lanes are busy; a stop, resume or close needs the runs; an
- * acknowledgement needs the findings; an escalation needs none.
+ * see which lanes are busy, plus a release known to be free and one host
+ * known to have a free lane; a stop, resume or close needs the runs and the
+ * same free release; an acknowledgement needs the findings; an escalation
+ * needs none.
  */
 export const ORCHESTRATOR_ACTION_FACTS: Readonly<Record<OrchestratorPolicyActionKind, readonly OrchestratorFact[]>> = Object.freeze({
-  dispatch: Object.freeze(['units', 'runs'] as const),
-  stop: Object.freeze(['runs'] as const),
-  resume: Object.freeze(['runs'] as const),
-  close: Object.freeze(['runs'] as const),
+  dispatch: Object.freeze(['units', 'runs', 'release', 'capacity'] as const),
+  stop: Object.freeze(['runs', 'release'] as const),
+  resume: Object.freeze(['runs', 'release'] as const),
+  close: Object.freeze(['runs', 'release'] as const),
   ackFinding: Object.freeze(['findings'] as const),
   escalateToOwner: Object.freeze([] as const),
 });
@@ -209,13 +226,23 @@ interface PolicyFinding {
   readonly acked: boolean;
 }
 
+/** One host capacity row of the frozen snapshot, reduced to the lane counts. */
+interface PolicyCapacity {
+  readonly lanesInUse: number | null;
+  readonly lanesMax: number | null;
+}
+
 interface PolicySnapshot {
   readonly haltClear: boolean;
-  readonly cut: Readonly<Record<OrchestratorFact, boolean>>;
+  readonly cut: Readonly<Record<OrchestratorListFact, boolean>>;
   readonly runs: readonly PolicyRun[];
   readonly units: readonly PolicyUnit[];
   readonly findings: readonly PolicyFinding[];
   readonly sourcesUnavailable: readonly OrchestratorSource[];
+  /** Whether the release is known to be free (`releaseRunning === false`). */
+  readonly releaseFree: boolean;
+  /** The lane counts per host, or null when the list is absent, null or empty. */
+  readonly capacity: readonly PolicyCapacity[] | null;
 }
 
 interface ParsedProposal {
@@ -233,11 +260,16 @@ interface ParsedInput {
   readonly caps: OrchestratorTickCaps;
 }
 
+/** How the capacity of the tick reads: a free host, every known host full, or not known. */
+type CapacityState = 'free' | 'full' | 'unknown';
+
 interface PolicyContext {
   readonly haltClear: boolean;
   readonly sourcesUnavailable: readonly OrchestratorSource[];
-  readonly cut: Readonly<Record<OrchestratorFact, boolean>>;
-  readonly conflicts: Readonly<Record<OrchestratorFact, boolean>>;
+  readonly cut: Readonly<Record<OrchestratorListFact, boolean>>;
+  readonly conflicts: Readonly<Record<OrchestratorListFact, boolean>>;
+  readonly releaseFree: boolean;
+  readonly capacityState: CapacityState;
   readonly unitsByLane: ReadonlyMap<string, PolicyUnit>;
   readonly runsById: ReadonlyMap<string, PolicyRun>;
   readonly runsByWorkOrder: ReadonlyMap<string, readonly PolicyRun[]>;
@@ -446,8 +478,8 @@ function optionalCount(value: Record<string, unknown>, key: string): number | nu
   return isCount(raw) ? raw : null;
 }
 
-const ALL_CUT: Readonly<Record<OrchestratorFact, boolean>> = Object.freeze({ runs: true, units: true, findings: true });
-const NONE_CUT: Readonly<Record<OrchestratorFact, boolean>> = Object.freeze({ runs: false, units: false, findings: false });
+const ALL_CUT: Readonly<Record<OrchestratorListFact, boolean>> = Object.freeze({ runs: true, units: true, findings: true });
+const NONE_CUT: Readonly<Record<OrchestratorListFact, boolean>> = Object.freeze({ runs: false, units: false, findings: false });
 
 /**
  * Which lists of the snapshot may be incomplete, decided per list. `truncated`
@@ -469,7 +501,7 @@ const NONE_CUT: Readonly<Record<OrchestratorFact, boolean>> = Object.freeze({ ru
 function parseCuts(
   value: Record<string, unknown>,
   findingsLength: number,
-): Readonly<Record<OrchestratorFact, boolean>> | null {
+): Readonly<Record<OrchestratorListFact, boolean>> | null {
   if (typeof value.truncated !== 'boolean' || !isCount(value.dropped)) {
     return null;
   }
@@ -510,6 +542,81 @@ function hasRequiredRootFields(value: Record<string, unknown>): boolean {
   );
 }
 
+/**
+ * Whether a lane count is a whole number from 0, or null for unknown. An
+ * absent field is malformed: a capacity row of the snapshot always carries
+ * both counts.
+ */
+function laneCount(record: Record<string, unknown>, key: string): number | null | undefined {
+  if (!Object.hasOwn(record, key)) {
+    return undefined;
+  }
+  const value = record[key];
+  if (value === null) {
+    return null;
+  }
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    return undefined;
+  }
+  return value;
+}
+
+/** The operations facts of the frozen snapshot, reduced to release and capacity. */
+interface ParsedOperations {
+  readonly releaseFree: boolean;
+  readonly capacity: readonly PolicyCapacity[] | null;
+}
+
+/**
+ * Reads the operations block of the frozen snapshot. Only `releaseRunning` and
+ * `capacity` are read; every other field is left alone. An absent or null
+ * block, an absent or null `releaseRunning`, a `releaseRunning` that is true,
+ * and an absent, null or empty capacity list are all unknown, never malformed:
+ * the snapshot builder itself writes null when it got no operations facts. A
+ * block that is not a record, a `releaseRunning` that is neither null nor a
+ * boolean, a capacity that is not a list of at most eight records, or a lane
+ * count that is neither null nor a whole number from 0 is malformed.
+ */
+function parseOperations(value: unknown): ParsedOperations | null {
+  if (value === undefined || value === null) {
+    return { releaseFree: false, capacity: null };
+  }
+  if (!isRecord(value)) {
+    return null;
+  }
+  let releaseFree = false;
+  if (Object.hasOwn(value, 'releaseRunning')) {
+    const raw = value.releaseRunning;
+    if (raw !== null) {
+      if (typeof raw !== 'boolean') {
+        return null;
+      }
+      releaseFree = raw === false;
+    }
+  }
+  let capacity: readonly PolicyCapacity[] | null = null;
+  const rawCapacity = value.capacity;
+  if (rawCapacity !== undefined && rawCapacity !== null) {
+    if (!Array.isArray(rawCapacity) || rawCapacity.length > 8) {
+      return null;
+    }
+    const rows: PolicyCapacity[] = [];
+    for (const entry of rawCapacity) {
+      if (!isRecord(entry)) {
+        return null;
+      }
+      const lanesInUse = laneCount(entry, 'lanesInUse');
+      const lanesMax = laneCount(entry, 'lanesMax');
+      if (lanesInUse === undefined || lanesMax === undefined) {
+        return null;
+      }
+      rows.push({ lanesInUse, lanesMax });
+    }
+    capacity = rows;
+  }
+  return { releaseFree, capacity };
+}
+
 /** Reads the snapshot of the frozen input. */
 function parseSnapshot(value: unknown): PolicySnapshot | null {
   if (!isRecord(value)) {
@@ -524,7 +631,8 @@ function parseSnapshot(value: unknown): PolicySnapshot | null {
     return null;
   }
   const cut = parseCuts(value, findings.length);
-  if (cut === null || !hasRequiredRootFields(value)) {
+  const operations = parseOperations(value.ops);
+  if (operations === null || cut === null || !hasRequiredRootFields(value)) {
     return null;
   }
   // The halt must be exactly one of the two valid states. A missing, wrong or
@@ -538,7 +646,16 @@ function parseSnapshot(value: unknown): PolicySnapshot | null {
   if (!Array.isArray(openPrs) || openPrs.length > ORCHESTRATOR_SNAPSHOT_OPEN_PRS_MAX) {
     return null;
   }
-  return { haltClear: value.halt === 'clear', cut, runs, units, findings, sourcesUnavailable: sources };
+  return {
+    haltClear: value.halt === 'clear',
+    cut,
+    runs,
+    units,
+    findings,
+    sourcesUnavailable: sources,
+    releaseFree: operations.releaseFree,
+    capacity: operations.capacity,
+  };
 }
 
 /**
@@ -754,6 +871,29 @@ function groupByWorkOrder(runs: readonly PolicyRun[]): Map<string, PolicyRun[]> 
   return grouped;
 }
 
+/**
+ * How the capacity reads: a host with both counts known and a lane free is
+ * enough; when no host is free and at least one host is unknown the capacity
+ * is not known; only when every host is known and full is the tick full. An
+ * absent, null or empty list is unknown.
+ */
+function capacityStateOf(capacity: readonly PolicyCapacity[] | null): CapacityState {
+  if (capacity === null || capacity.length === 0) {
+    return 'unknown';
+  }
+  let sawUnknown = false;
+  for (const row of capacity) {
+    if (row.lanesInUse === null || row.lanesMax === null) {
+      sawUnknown = true;
+      continue;
+    }
+    if (row.lanesInUse < row.lanesMax) {
+      return 'free';
+    }
+  }
+  return sawUnknown ? 'unknown' : 'full';
+}
+
 /** The read-only view the deciders work against. */
 function buildContext(snapshot: PolicySnapshot, caps: OrchestratorTickCaps): PolicyContext {
   const units = uniqueRows(snapshot.units, (unit) => unit.lane, sameUnit);
@@ -765,6 +905,8 @@ function buildContext(snapshot: PolicySnapshot, caps: OrchestratorTickCaps): Pol
     sourcesUnavailable: snapshot.sourcesUnavailable,
     cut: snapshot.cut,
     conflicts: { runs: runs.conflict, units: units.conflict, findings: findings.conflict },
+    releaseFree: snapshot.releaseFree,
+    capacityState: capacityStateOf(snapshot.capacity),
     unitsByLane,
     runsById: new Map(runs.rows.map((run) => [run.runId, run] as const)),
     runsByWorkOrder: groupByWorkOrder(runs.rows),
@@ -776,19 +918,28 @@ function buildContext(snapshot: PolicySnapshot, caps: OrchestratorTickCaps): Pol
 
 /**
  * The first fact an action depends on that is not known, complete and unique:
- * its source unavailable, its list cut, or its rows in conflict. The facts come
- * from `ORCHESTRATOR_ACTION_FACTS`; nothing else decides them.
+ * its source unavailable, its list cut, its rows in conflict, or — for the
+ * release and capacity facts — its operations state unknown. The facts come
+ * from `ORCHESTRATOR_ACTION_FACTS`; nothing else decides them. A full capacity
+ * is not answered here: it refuses a dispatch later, at its own place.
  */
 function unknownFact(kind: ProposalKind, context: PolicyContext): OrchestratorPolicyRefusal | null {
   const facts = ORCHESTRATOR_ACTION_FACTS[kind];
-  if (facts.some((fact) => context.sourcesUnavailable.includes(fact))) {
+  const listFacts = facts.filter(isListFact);
+  if (listFacts.some((fact) => context.sourcesUnavailable.includes(fact))) {
     return 'source-unavailable';
   }
-  if (facts.some((fact) => context.cut[fact])) {
+  if (listFacts.some((fact) => context.cut[fact])) {
     return 'snapshot-truncated';
   }
-  if (facts.some((fact) => context.conflicts[fact])) {
+  if (listFacts.some((fact) => context.conflicts[fact])) {
     return 'snapshot-conflict';
+  }
+  if (facts.includes('release') && !context.releaseFree) {
+    return 'facts-unknown';
+  }
+  if (facts.includes('capacity') && context.capacityState === 'unknown') {
+    return 'facts-unknown';
   }
   return null;
 }
@@ -801,8 +952,9 @@ function capSpent(state: TickState, context: PolicyContext, kind: ProposalKind):
 
 /**
  * A dispatch. The conductor must not be halted, the lane must be a unit of the
- * snapshot, the unit must be ready and not on hold, the lane must be free, and
- * a Tier 2 unit must carry a Fable-reviewed brief.
+ * snapshot, the unit must be ready and not on hold, the lane must be free, a
+ * Tier 2 unit must carry a Fable-reviewed brief, the release must be known to
+ * be free, and the capacity must be known with a host that has a lane free.
  */
 function decideDispatch(
   proposal: ParsedProposal,
@@ -829,6 +981,12 @@ function decideDispatch(
   }
   if (unit.tier2 && !unit.fableReviewedBrief) {
     return 'tier2-needs-fable-brief';
+  }
+  // Every host known and full refuses the dispatch here, after the lane rules
+  // and before the duplicates and the cap. One free host is enough for every
+  // dispatch of the tick: the conductor's own admission decides each start.
+  if (context.capacityState === 'full') {
+    return 'no-capacity';
   }
   return capSpent(state, context, 'dispatch') ? 'cap-exceeded' : null;
 }

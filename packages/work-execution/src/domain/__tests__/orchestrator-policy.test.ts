@@ -48,6 +48,7 @@ function snapshot(overrides: Partial<OrchestratorSnapshot> = {}): OrchestratorSn
     units: [],
     findings: [],
     sourcesUnavailable: [],
+    ops: readyOps(),
     truncated: false,
     dropped: 0,
     ...overrides,
@@ -80,6 +81,20 @@ function unit(overrides: Partial<OrchestratorSnapshotUnit> = {}): OrchestratorSn
 
 function finding(overrides: Partial<OrchestratorSnapshotFinding> = {}): OrchestratorSnapshotFinding {
   return { id: 'finding-1', acked: false, ...overrides };
+}
+
+function capacityRow(overrides: Partial<{ host: string; lanesInUse: number | null; lanesMax: number | null }> = {}): {
+  host: string;
+  lanesInUse: number | null;
+  lanesMax: number | null;
+  gateSlots: number | null;
+} {
+  return { host: 'host-a', lanesInUse: 0, lanesMax: 2, gateSlots: null, ...overrides };
+}
+
+/** The operations facts of a free release and one free host. */
+function readyOps(): { releaseRunning: boolean; capacity: ReturnType<typeof capacityRow>[] } {
+  return { releaseRunning: false, capacity: [capacityRow()] };
 }
 
 function dispatch(lane: string): OrchestratorProposal {
@@ -682,14 +697,18 @@ describe('orchestrator proposal policy', () => {
     function degrade(
       base: OrchestratorSnapshot,
       fact: OrchestratorFact,
-      column: 'unavailable' | 'truncated' | 'conflict' | 'missing-field',
+      column: 'unavailable' | 'truncated' | 'conflict' | 'missing-field' | 'unknown-operations',
     ): unknown {
       const copy = JSON.parse(JSON.stringify(base)) as Record<string, unknown> & {
         sourcesUnavailable: string[];
+        ops: Record<string, unknown>;
       };
-      const list = copy[fact] as Record<string, unknown>[];
+      const list = copy[fact] as unknown as Record<string, unknown>[];
       if (column === 'unavailable') {
-        copy.sourcesUnavailable = [fact];
+        copy.sourcesUnavailable = [fact] as unknown as string[];
+      } else if (column === 'unknown-operations') {
+        const ops = copy.ops ?? {};
+        copy.ops = fact === 'release' ? { ...ops, releaseRunning: true } : { ...ops, capacity: null };
       } else if (column === 'truncated') {
         copy.truncated = true;
         copy.dropped = 1;
@@ -715,12 +734,12 @@ describe('orchestrator proposal policy', () => {
       conflict: 'snapshot-conflict',
     } as const;
 
-    it('lists the facts of every action in one table: dispatch needs units and runs, nothing else needs more than its list', () => {
+    it('lists the facts of every action in one table: dispatch needs units, runs, release and capacity; stop, resume and close need runs and release', () => {
       expect(ORCHESTRATOR_ACTION_FACTS).toEqual({
-        dispatch: ['units', 'runs'],
-        stop: ['runs'],
-        resume: ['runs'],
-        close: ['runs'],
+        dispatch: ['units', 'runs', 'release', 'capacity'],
+        stop: ['runs', 'release'],
+        resume: ['runs', 'release'],
+        close: ['runs', 'release'],
         ackFinding: ['findings'],
         escalateToOwner: [],
       });
@@ -731,6 +750,16 @@ describe('orchestrator proposal policy', () => {
         const { proposal, base } = known(kind);
         expect(codes(evaluate([proposal], { snapshot: base })), `${kind} known`).toEqual(['accepted']);
         for (const fact of ORCHESTRATOR_ACTION_FACTS[kind]) {
+          // The release and capacity facts are not lists: they skip the four
+          // list columns and get one column of their own, unknown, which
+          // answers facts-unknown.
+          if (fact === 'release' || fact === 'capacity') {
+            const unknown = degrade(base, fact, 'unknown-operations') as OrchestratorSnapshot;
+            expect(codes(evaluate([proposal], { snapshot: unknown })), `${kind} ${fact} unknown`).toEqual([
+              'facts-unknown',
+            ]);
+            continue;
+          }
           for (const column of ['unavailable', 'truncated', 'conflict'] as const) {
             const degraded = degrade(base, fact, column) as OrchestratorSnapshot;
             expect(codes(evaluate([proposal], { snapshot: degraded })), `${kind} ${fact} ${column}`).toEqual([
@@ -851,6 +880,328 @@ describe('orchestrator proposal policy', () => {
       });
     });
   });
+  describe('the release and capacity facts of the operations block', () => {
+    const everyAction = [
+      dispatch('lane-a'),
+      stop(RUN_ID),
+      resume(PARKED_RUN_ID),
+      close(WORK_ORDER_ID),
+      ack('finding-1'),
+      escalate('the owner must decide'),
+    ];
+
+    function againstOps(ops: unknown): OrchestratorPolicyResult {
+      return evaluate(everyAction, {
+        snapshot: snapshot({
+          units: readyUnits('lane-a'),
+          runs: [
+            run({ workOrderId: 'wo-fleet-v2-lane-z-cb10-n26a' }),
+            run({ runId: PARKED_RUN_ID, state: 'parked', parkReason: 'stale-base' }),
+            run({ runId: TERMINAL_RUN_ID, state: 'stopped' }),
+          ],
+          findings: [finding()],
+          ops: ops as OrchestratorSnapshot['ops'],
+        }),
+      });
+    }
+
+    it('refuses dispatch, stop, resume and close when the operations facts are absent or the release state is not known to be free', () => {
+      const withoutOpsKey = { ...readyOps() } as Record<string, unknown>;
+      delete withoutOpsKey.releaseRunning;
+      for (const ops of [null, { ...readyOps(), releaseRunning: true }, { ...readyOps(), releaseRunning: null }, withoutOpsKey]) {
+        const result = againstOps(ops);
+        expect(codes(result), 'the release not known to be free refuses the four actions only').toEqual([
+          'facts-unknown',
+          'facts-unknown',
+          'facts-unknown',
+          'facts-unknown',
+          'accepted',
+          'accepted',
+        ]);
+      }
+    });
+
+    it('refuses a dispatch when every host is full and when the capacity is unknown', () => {
+      const full = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({
+          units: readyUnits('lane-a'),
+          ops: { releaseRunning: false, capacity: [capacityRow({ lanesInUse: 2, lanesMax: 2 })] },
+        }),
+      });
+      expect(verdict(full, 0)).toEqual({ index: 0, accepted: false, code: 'no-capacity' });
+      const bothFull = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({
+          units: readyUnits('lane-a'),
+          ops: {
+            releaseRunning: false,
+            capacity: [capacityRow({ lanesInUse: 2, lanesMax: 2 }), capacityRow({ host: 'host-b', lanesInUse: 1, lanesMax: 1 })],
+          },
+        }),
+      });
+      expect(verdict(bothFull, 0)).toEqual({ index: 0, accepted: false, code: 'no-capacity' });
+      for (const capacity of [
+        null,
+        [],
+        [capacityRow({ lanesInUse: null })],
+        [capacityRow({ lanesMax: null })],
+        [capacityRow({ lanesInUse: 2, lanesMax: 2 }), capacityRow({ host: 'host-b', lanesInUse: null, lanesMax: 2 })],
+      ]) {
+        const unknown = evaluate([dispatch('lane-a')], {
+          snapshot: snapshot({ units: readyUnits('lane-a'), ops: { releaseRunning: false, capacity } }),
+        });
+        expect(verdict(unknown, 0), JSON.stringify(capacity)).toEqual({
+          index: 0,
+          accepted: false,
+          code: 'facts-unknown',
+        });
+      }
+      // An absent capacity list reads the same as a null one.
+      const absentCapacity = { releaseRunning: false } as Record<string, unknown>;
+      const absent = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({ units: readyUnits('lane-a'), ops: absentCapacity as OrchestratorSnapshot['ops'] }),
+      });
+      expect(verdict(absent, 0)).toEqual({ index: 0, accepted: false, code: 'facts-unknown' });
+    });
+
+    it('accepts a dispatch when one host is free although another is unknown', () => {
+      const oneFree = evaluate([dispatch('lane-a'), dispatch('lane-b')], {
+        snapshot: snapshot({
+          units: readyUnits('lane-a', 'lane-b'),
+          ops: {
+            releaseRunning: false,
+            capacity: [
+              capacityRow({ lanesInUse: 0, lanesMax: 2 }),
+              capacityRow({ host: 'host-b', lanesInUse: null, lanesMax: 2 }),
+            ],
+          },
+        }),
+      });
+      expect(codes(oneFree)).toEqual(['accepted', 'accepted']);
+      // One free host is enough for every dispatch of the tick, up to the cap:
+      // the conductor's own admission decides each start.
+      const secondTick = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({
+          units: readyUnits('lane-a'),
+          ops: { releaseRunning: false, capacity: [capacityRow({ lanesInUse: 1, lanesMax: 4 })] },
+        }),
+      });
+      expect(codes(secondTick)).toEqual(['accepted']);
+    });
+
+    it('reports the release and capacity refusals at their place in the fixed order', () => {
+      // facts-unknown is read before halted.
+      const beforeHalted = evaluate([dispatch('lane-a'), stop(RUN_ID)], {
+        snapshot: snapshot({ halt: 'halted', units: readyUnits('lane-a'), ops: null }),
+      });
+      expect(codes(beforeHalted)).toEqual(['facts-unknown', 'facts-unknown']);
+      // but after source-unavailable, snapshot-truncated and snapshot-conflict.
+      const afterSource = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({ units: readyUnits('lane-a'), sourcesUnavailable: ['runs'], ops: null }),
+      });
+      expect(codes(afterSource)).toEqual(['source-unavailable']);
+      const afterTruncated = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({ units: readyUnits('lane-a'), truncated: true, dropped: 1, ops: null }),
+      });
+      expect(codes(afterTruncated)).toEqual(['snapshot-truncated']);
+      // facts-unknown before unknown-id: an unknown lane with an unknown release.
+      const beforeUnknownId = evaluate([dispatch('lane-z')], {
+        snapshot: snapshot({ units: readyUnits('lane-a'), ops: { releaseRunning: true, capacity: [capacityRow()] } }),
+      });
+      expect(codes(beforeUnknownId)).toEqual(['facts-unknown']);
+      // halted before no-capacity, and the lane rules before it.
+      const fullCapacity = { releaseRunning: false, capacity: [capacityRow({ lanesInUse: 2, lanesMax: 2 })] };
+      const haltedFirst = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({ halt: 'halted', units: readyUnits('lane-a'), ops: fullCapacity }),
+      });
+      expect(codes(haltedFirst)).toEqual(['halted']);
+      const busyFirst = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({
+          units: readyUnits('lane-a'),
+          runs: [run({ workOrderId: 'wo-fleet-v2-lane-a-cb10-n26a', state: 'running' })],
+          ops: fullCapacity,
+        }),
+      });
+      expect(codes(busyFirst)).toEqual(['lane-busy']);
+      const tier2First = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({
+          units: [unit({ lane: 'lane-a', tier2: true, fableReviewedBrief: false })],
+          ops: fullCapacity,
+        }),
+      });
+      expect(codes(tier2First)).toEqual(['tier2-needs-fable-brief']);
+      // no-capacity before cap-exceeded, and only a dispatch reads the capacity.
+      const capped = evaluate([dispatch('lane-a'), dispatch('lane-b')], {
+        snapshot: snapshot({ units: readyUnits('lane-a', 'lane-b'), ops: fullCapacity }),
+        caps: { ...DEFAULT_ORCHESTRATOR_TICK_CAPS, dispatch: 1 },
+      });
+      expect(codes(capped)).toEqual(['no-capacity', 'no-capacity']);
+      // A full capacity refuses nothing but a dispatch.
+      const stopStill = evaluate([stop(RUN_ID), resume(PARKED_RUN_ID), close(WORK_ORDER_ID), ack('finding-1')], {
+        snapshot: snapshot({
+          runs: [
+            run({ workOrderId: 'wo-fleet-v2-lane-z-cb10-n26a' }),
+            run({ runId: PARKED_RUN_ID, workOrderId: 'wo-fleet-v2-lane-b-cb10-n26a', state: 'parked', parkReason: 'stale-base' }),
+            run({ runId: TERMINAL_RUN_ID, state: 'stopped' }),
+          ],
+          findings: [finding()],
+          ops: fullCapacity,
+        }),
+      });
+      expect(codes(stopStill)).toEqual(['accepted', 'accepted', 'accepted', 'accepted']);
+    });
+
+    it('reads a release the builder dropped as a cut snapshot', () => {
+      const build = (ops: Record<string, unknown>): OrchestratorSnapshot => {
+        const result = buildOrchestratorSnapshot(
+          {
+            takenAt: '2026-12-18T12:00:00.000Z',
+            halt: 'clear',
+            runs: [run()],
+            crashedStarts: 0,
+            openPrs: [],
+            units: [{ lane: 'lane-a', ready: true, hold: false, tier2: false, fableReviewedBrief: false }],
+            findings: [],
+            sourcesUnavailable: [],
+            ops,
+          },
+          types.isProxy,
+        );
+        if (!result.ok) {
+          throw new Error('the builder refused its input');
+        }
+        return result.snapshot;
+      };
+      // A release that is not known to be free is dropped to a null fact and
+      // counted in `dropped`; no list explains that count, so it cuts every
+      // list and answers snapshot-truncated before the release rule is reached.
+      const running = build({ releaseRunning: true, capacity: [capacityRow()] });
+      expect(running.ops?.releaseRunning).toBeNull();
+      expect(running.dropped).toBe(1);
+      expect(codes(evaluate([dispatch('lane-a'), stop(RUN_ID)], { snapshot: running }))).toEqual([
+        'snapshot-truncated',
+        'snapshot-truncated',
+      ]);
+      expect(codes(evaluate([escalate('the owner must decide')], { snapshot: running }))).toEqual(['accepted']);
+      const garbled = build({ releaseRunning: 'yes' });
+      expect(garbled.ops?.releaseRunning).toBeNull();
+      expect(codes(evaluate([dispatch('lane-a')], { snapshot: garbled }))).toEqual(['snapshot-truncated']);
+      // A well-formed block with a free release keeps the release and no drop.
+      const kept = build({ releaseRunning: false, capacity: [capacityRow()] });
+      expect(kept.dropped).toBe(0);
+      expect(codes(evaluate([dispatch('lane-a'), stop(RUN_ID)], { snapshot: kept }))).toEqual(['accepted', 'accepted']);
+    });
+
+    it('refuses operations facts of a wrong type as malformed', () => {
+      for (const ops of ['free', 7, true, []]) {
+        expect(againstOps(ops), JSON.stringify(ops)).toEqual({ ok: false, reason: 'malformed-input' });
+      }
+      for (const releaseRunning of ['false', 0, 1, {}]) {
+        expect(againstOps({ releaseRunning }), JSON.stringify(releaseRunning)).toEqual({
+          ok: false,
+          reason: 'malformed-input',
+        });
+      }
+      const malformedCapacity = (
+        capacity: unknown,
+        label: string,
+      ): void => {
+        const result = evaluate([dispatch('lane-a')], {
+          snapshot: snapshot({ units: readyUnits('lane-a'), ops: { releaseRunning: false, capacity } as OrchestratorSnapshot['ops'] }),
+        });
+        expect(result, label).toEqual({ ok: false, reason: 'malformed-input' });
+      };
+      const badCount = (overrides: Record<string, unknown>, label: string): void =>
+        malformedCapacity([capacityRow(overrides as Parameters<typeof capacityRow>[0])], label);
+      malformedCapacity('two hosts', 'a string is not a list');
+      malformedCapacity(7, 'a number is not a list');
+      malformedCapacity(Array.from({ length: 9 }, (_, index) => capacityRow({ host: `host-${index}` })), 'nine rows');
+      malformedCapacity(['host-a'], 'a bare host name is not a record');
+      badCount({ lanesInUse: '3' }, 'a string lane count');
+      badCount({ lanesInUse: -1 }, 'a negative lane count');
+      badCount({ lanesInUse: 1.5 }, 'a fractional lane count');
+      badCount({ lanesMax: '2' }, 'a string lane bound');
+      badCount({ lanesMax: -2 }, 'a negative lane bound');
+      badCount({ lanesMax: 2.5 }, 'a fractional lane bound');
+      malformedCapacity([{}], 'a row without its lane counts');
+    });
+  });
+  describe('the untrusted input is read once through the plain-data snapshot', () => {
+    function refuse(label: string, value: unknown): void {
+      expect(evaluateProposals(asInput(value), types.isProxy), label).toEqual({ ok: false, reason: 'malformed-input' });
+    }
+
+    it('refuses null and undefined input as a typed result, never a throw', () => {
+      refuse('null', null);
+      refuse('undefined', undefined);
+    });
+
+    it('refuses a non-iterable, a sparse array and a lying array-like where an array is declared', () => {
+      refuse('a string where the proposals list is declared', {
+        proposals: 'dispatch',
+        snapshot: snapshot(),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      });
+      const holed = [run(), run({ runId: SECOND_RUN_ID, workOrderId: 'wo-fleet-v2-lane-z-n1' })];
+      delete holed[0];
+      refuse('a sparse runs list', {
+        proposals: [],
+        snapshot: snapshot({ runs: holed as unknown as OrchestratorSnapshotRun[] }),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      });
+      refuse('an array-like object where the proposals list is declared', {
+        proposals: { length: Number.MAX_SAFE_INTEGER, 0: dispatch('lane-a') } as unknown as OrchestratorProposal[],
+        snapshot: snapshot(),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      });
+    });
+
+    it('refuses a wrong primitive in either direction and a throwing getter inside the snapshot', () => {
+      refuse('a number where a string is declared', {
+        proposals: [],
+        snapshot: snapshot({ takenAt: 5 as unknown as string }),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      });
+      refuse('a string where a number is declared', {
+        proposals: [],
+        snapshot: snapshot({ crashedStarts: '0' as unknown as number }),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      });
+      refuse('a getter inside the snapshot', {
+        proposals: [],
+        snapshot: {
+          ...snapshot(),
+          get takenAt(): string {
+            throw new Error('hostile getter');
+          },
+        },
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      });
+    });
+
+    it('refuses prototype-polluting keys and a Proxy wrapping a valid-looking record', () => {
+      const polluted = JSON.parse(JSON.stringify(snapshot())) as Record<string, unknown>;
+      polluted.prototype = 'polluted';
+      refuse('a prototype key in the snapshot', {
+        proposals: [],
+        snapshot: polluted as unknown as OrchestratorSnapshot,
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      });
+      const plain = {
+        proposals: [],
+        snapshot: snapshot(),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      };
+      refuse('a Proxy wrapping a valid-looking record', new Proxy(plain, {}));
+    });
+  });
   describe('a snapshot built by the real builder', () => {
     function builtSnapshot(overrides: { findings?: number; dayStateBytes?: number; runs?: number } = {}): OrchestratorSnapshot {
       const runCount = overrides.runs ?? 12;
@@ -872,7 +1223,11 @@ describe('orchestrator proposal policy', () => {
           units: [{ lane: 'lane-ready', ready: true, hold: false, tier2: false, fableReviewedBrief: false }],
           findings: Array.from({ length: overrides.findings ?? 20 }, (_, index) => ({ id: `finding-${index}`, acked: false })),
           sourcesUnavailable: [],
-          ops: { dayState: 'd'.repeat(overrides.dayStateBytes ?? ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES) },
+          ops: {
+            dayState: 'd'.repeat(overrides.dayStateBytes ?? ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES),
+            releaseRunning: false,
+            capacity: [capacityRow()],
+          },
         },
         types.isProxy,
       );
