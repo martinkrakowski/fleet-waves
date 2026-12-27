@@ -110,7 +110,7 @@ const idleAdvance: AdvanceLaneRunPort = {
 
 /**
  * Extends the stall-attention fake with the run-subject reads and resolves the
- * terminal resolver uses (U7), backed by the same one-item-per-run store.
+ * terminal resolver uses, backed by the same one-item-per-run store.
  */
 class FakeRunAttention extends FakeStallAttention {
   readonly resolved: OpenRunAttentionItem[] = [];

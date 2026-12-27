@@ -227,7 +227,7 @@ function withDecideCalls(
 }
 
 /**
- * SB6: the shared per-pass read handed to `reconcileStallAttention` and
+ * The shared per-pass read handed to `reconcileStallAttention` and
  * `resolveTerminalRunAttention`. One `get()` starts the run list and the
  * journals of all listed runs on first use and returns the same promise
  * afterwards; a failed read rejects both users (each swallows it), and a new
@@ -1241,7 +1241,7 @@ export class RunConductorPassUseCase implements RunConductorPassPort {
   }
 
   /**
-   * SB6: the one shared per-pass read of the runs and their journals, handed
+   * The one shared per-pass read of the runs and their journals, handed
    * to both attention reconciliations after the advances. `get()` starts the
    * read on first use and returns the same promise afterwards, so the runs are
    * listed and the journals read once per pass. A failed read rejects every
