@@ -531,6 +531,30 @@ describe("recommendation", () => {
     ]);
   });
 
+  it("the difference shows a priority that is not a number by its content", () => {
+    const withPriority = (priority: unknown) => ({
+      seats: [SEAT_A],
+      chains: { implementer: [{ seatId: "alpha", priority }] },
+    });
+    const recommended: SetupRecommendation = {
+      ...catalogue,
+      seats: [SEAT_A],
+      chains: { implementer: [{ seatId: "alpha" }] },
+    };
+    const cases: readonly (readonly [unknown, string])[] = [
+      [{ b: 2, a: 1, B: 3 }, '{"B":3,"a":1,"b":2}'],
+      [[1, 2], "[1,2]"],
+      ["high", "high"],
+      [null, "null"],
+      [true, "true"],
+    ];
+    for (const [priority, shown] of cases) {
+      expect(recommendationDiff(withPriority(priority), recommended)).toEqual([
+        `keep chain step alpha with priority ${shown}`,
+      ]);
+    }
+  });
+
   it("the difference does not depend on key order", () => {
     const reordered = {
       costClass: "plan-quota",

@@ -53,7 +53,7 @@ const MALFORMED = { ok: false, reason: "malformed" } as const;
 
 const SEAT_ROLES: readonly SetupSeatRole[] = ["implementer", "reviewer", "high-risk-reviewer"];
 const SEAT_KEYS = ["id", "tool", "model", "variant", "roles", "costClass"] as const;
-const RESERVED_KEYS: readonly string[] = ["__proto__", "constructor", "prototype"];
+const RESERVED_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
 
 const seatShape = shape("web.setup.candidate-seat", {
   id: { kind: "string" },
@@ -70,17 +70,23 @@ function pick(value: Candidate, keys: readonly string[]): Candidate {
 
 function keptEntries(value: Candidate, excluded: readonly string[]): Candidate {
   return Object.fromEntries(
-    Object.entries(value).filter(([key]) => !excluded.includes(key) && !RESERVED_KEYS.includes(key)),
+    Object.entries(value).filter(([key]) => !excluded.includes(key) && !RESERVED_KEYS.has(key)),
   );
 }
 
+/** UTF-16 code-unit order, the same on every machine. The keys of one record are never equal. */
+function byCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : 1;
+}
+
+/** One text for equal values, whatever the order of their keys. */
 function canonical(value: unknown): string {
   if (Array.isArray(value)) {
     return `[${value.map(canonical).join(",")}]`;
   }
   if (isRecord(value)) {
     const entries = Object.keys(value)
-      .sort()
+      .sort(byCodeUnit)
       .map((key) => `${JSON.stringify(key)}:${canonical(value[key])}`);
     return `{${entries.join(",")}}`;
   }
@@ -437,6 +443,11 @@ function seatDiffLines(currentSeats: readonly unknown[], recommended: readonly S
   return lines;
 }
 
+/** A kept priority as it is shown; the draft may hold any value there until the loader has judged it. */
+function priorityText(priority: unknown): string {
+  return typeof priority === "string" ? priority : canonical(priority);
+}
+
 function keptChainStepLines(merged: readonly Candidate[], current: readonly unknown[]): readonly string[] {
   const bySeat = new Map<string, Candidate>();
   for (const step of current) {
@@ -454,7 +465,7 @@ function keptChainStepLines(merged: readonly Candidate[], current: readonly unkn
       lines.push(`keep chain step ${step.seatId} as ${existing.state}`);
     }
     if (existing.priority !== undefined) {
-      lines.push(`keep chain step ${step.seatId} with priority ${String(existing.priority)}`);
+      lines.push(`keep chain step ${step.seatId} with priority ${priorityText(existing.priority)}`);
     }
   }
   return lines;
