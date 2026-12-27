@@ -875,6 +875,31 @@ function verbPollClass(outcome: GatePollVerbOutcome): string {
   return state;
 }
 
+/** A missing output file reads as an empty tail instead of a failed read. */
+function tailReadsEmptyMissingFile(result: Partial<CommandRunResult>): boolean {
+  return (
+    result.exitCode === 1 &&
+    result.stdout === '' &&
+    typeof result.stderr === 'string' &&
+    result.stderr.includes('tail: cannot open') &&
+    result.stderr.includes('No such file or directory')
+  );
+}
+
+function decodeTailOutput(out: unknown): { text: string; readable: boolean } {
+  if (typeof out !== 'object' || out === null) {
+    return { text: '', readable: false };
+  }
+  const result = out as Partial<CommandRunResult>;
+  if (result.exitCode === 0 && typeof result.stdout === 'string') {
+    return { text: result.stdout, readable: true };
+  }
+  if (tailReadsEmptyMissingFile(result)) {
+    return { text: '', readable: true };
+  }
+  return { text: '', readable: false };
+}
+
 export class DetachedGateJobs {
   private shadowInFlight = 0;
 
@@ -1416,9 +1441,7 @@ export class DetachedGateJobs {
               ],
           { timeoutMs: 60_000, maxBufferBytes: cap + 4096 },
         );
-        return out !== null && typeof out === 'object' && out.exitCode === 0 && typeof out.stdout === 'string'
-          ? { text: out.stdout, readable: true }
-          : { text: '', readable: false };
+        return decodeTailOutput(out);
       } catch {
         return { text: '', readable: false };
       }

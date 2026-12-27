@@ -844,8 +844,6 @@ describe('GatePredicateAdapter detached gate jobs (ASYNC-GATE)', () => {
       const dir = join(jobsDir(), ref);
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, 'meta'), '100 2000 run\n');
-      writeFileSync(join(dir, 'stdout'), '');
-      writeFileSync(join(dir, 'stderr'), '');
       const mac = forge ? 'b'.repeat(64) : createHmac('sha256', key).update(`${ref}|0|200`).digest('hex');
       writeFileSync(join(dir, 'exit'), `0 200 ${mac}\n`);
       return {
