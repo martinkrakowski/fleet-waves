@@ -1224,8 +1224,8 @@ const ADVISORY_AGE_MAX_ROWS = 512;
  * INV22: advisories stuck in one state too long. An open advisory counts once it has waited
  * unacknowledged for more than the configured minutes, an acting one once it has acted for more
  * than its own limit without recovering; acknowledged, recovered and stale rows never count.
- * A malformed row makes the whole reading unknown, and a time after now is unknown, never ok,
- * unless another row already fails the check.
+ * A malformed row makes the whole reading unknown, and any time after now makes the whole reading
+ * unknown, never ok and never a failure, whatever the other rows say.
  */
 function inv22(p: unknown, t: Thresholds, nowMs: number): Outcome {
   if (!Array.isArray(p) || p.length > ADVISORY_AGE_MAX_ROWS) return MALFORMED;
@@ -1245,9 +1245,9 @@ function inv22(p: unknown, t: Thresholds, nowMs: number): Outcome {
     // An acting row is judged by when it started acting; without that time it cannot be judged at all.
     if (state === "acting" && actingAtIso === null) return MALFORMED;
     const openedMs = Date.parse(openedAtIso);
-    if (openedMs > nowMs + GATE_CLOCK_SLACK_MS) future = true;
+    if (openedMs > nowMs) future = true;
     const actingMs = actingAtIso === null ? null : Date.parse(actingAtIso);
-    if (actingMs !== null && actingMs > nowMs + GATE_CLOCK_SLACK_MS) future = true;
+    if (actingMs !== null && actingMs > nowMs) future = true;
     const openedAgeMs = nowMs - openedMs;
     if (state === "open" && openedAgeMs > t.advisoryOpenUnackedMinutes * 60_000) {
       openOverdue += 1;
@@ -1258,8 +1258,8 @@ function inv22(p: unknown, t: Thresholds, nowMs: number): Outcome {
       oldestMs = Math.max(oldestMs, nowMs - actingMs);
     }
   }
+  if (future) return FUTURE_RUN;
   const overdue = openOverdue + actingOverdue;
-  if (overdue === 0 && future) return FUTURE_RUN;
   return {
     verdict: overdue > 0 ? "fail" : "ok",
     evidence: [

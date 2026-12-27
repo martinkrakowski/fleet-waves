@@ -2874,8 +2874,12 @@ describe("INV22 advisory age", () => {
     // A time after now is unknown, never ok, and nothing of the row is echoed.
     expect(inv22([row("open", -10)])).toMatchObject(refused("future-run-timestamp"));
     expect(inv22([row("acting", -10, -10)])).toMatchObject(refused("future-run-timestamp"));
-    // A future time beside a counted row keeps the failure.
-    expect(inv22([row("open", -10), row("open", 500)])).toMatchObject({ verdict: "fail" });
+    // A moment past now is unknown too, with no clock slack.
+    expect(inv22([row("open", 0, null, -1)])).toMatchObject(refused("future-run-timestamp"));
+    expect(inv22([row("acting", 0, 0, -1)])).toMatchObject(refused("future-run-timestamp"));
+    // A future time beside a counted row is still unknown, never a failure.
+    expect(inv22([row("open", -10), row("open", 500)])).toMatchObject(refused("future-run-timestamp"));
+    expect(inv22([row("acting", 0, -10), row("open", 500)])).toMatchObject(refused("future-run-timestamp"));
   });
 
   it("accepts its thresholds at both bounds and refuses every check for a value outside them", () => {
