@@ -406,10 +406,10 @@ function sharedDivergence(first: ComparisonSides, second: ComparisonSides): bool
  * number of keys handed to it on that side: the comparator silently rejected
  * at least one item as secret-shaped that this evaluator's own `validateKey`
  * had already accepted as a structurally well-formed key. `compareShadowEnqueueSets`'s
- * own secret-shape scan is unanchored (`sk-[A-Za-z0-9_-]{20,}` with no word
- * boundary, among others), so it flags far more than real secrets, including
+ * own secret-shape scan is unanchored (the `sk-` shape also matches inside a
+ * word when a digit, a capital or `_` follows, among others), so it can flag
  * an entirely ordinary `chain/<name>` base that merely happens to contain
- * that shape as a substring. A comparison in that state cannot be trusted for
+ * such a shape as a substring. A comparison in that state cannot be trusted for
  * persistence: the dropped item's own divergence — a `missing-in-fleet` or
  * `missing-in-shell` keyed by its real identity — is replaced by a positional
  * `invalid-item` entry keyed by the item's index, not its identity. Since the

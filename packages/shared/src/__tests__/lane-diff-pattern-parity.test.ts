@@ -72,13 +72,17 @@ function normalizeEre(ere: string): string {
 function normalizeSource(source: string): string {
   // The registry differs from the shell table in two rules, private-key-block and jwt: each has a
   // second branch with bounds, and the first is written so that a long line costs linear time.
-  // Undo exactly those differences so the rest of each source is still compared character for
+  // Two more leave ordinary text alone: openai-style-key after a letter, and a port at the end of a
+  // line in basic-auth-url. Undo exactly those differences so the rest of each source is still compared character for
   // character.
   return source
     .split('\\/')
     .join('/')
     .replace(/\|BEGIN \(\?:.*$/, '')
     .replace(/\|\(\?<=\[_-\]\)eyJ.*$/, '')
+    .replace(/\|\(\?<=\[A-Za-z\]\)sk-.*$/, '')
+    .replace('(?:(?<![A-Za-z])|(?<=\\\\[nrt])|(?<=[0-9;[]m))sk-', 'sk-')
+    .replace('(?!\\d{1,5}\\n[^/:@ \\t\\v\\f\\r]*@)', '')
     .replace('BEGIN [A-Z ]{0,40}PRIVATE KEY', 'BEGIN [A-Z ]*PRIVATE KEY')
     .replace('(?<![A-Za-z0-9_-])eyJ', 'eyJ');
 }

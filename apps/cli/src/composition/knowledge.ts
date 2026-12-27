@@ -38,7 +38,7 @@ export function composeKnowledge(input: ComposeKnowledgeInput) {
 
   const knowledgeEntryRepository = new KnowledgeEntryRepositoryAdapter({ stateDir });
   // Bounded, allow-listed procedures only; the claim text is never interpreted.
-  const claimVerification = new ClaimVerificationAdapter();
+  const claimVerification = new ClaimVerificationAdapter({ targetScope: { kind: 'host' } });
   const keeperPublication = new KeeperPublicationAdapter({ stateDir });
   const knowledgeRetrieval = new KnowledgeRetrievalAdapter();
   // Advisory only (decision port plan): the installation's v2 decisions block

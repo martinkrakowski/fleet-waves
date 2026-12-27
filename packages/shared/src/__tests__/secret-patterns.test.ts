@@ -252,6 +252,102 @@ describe('jwt and private-key-block', () => {
   });
 });
 
+describe('openai-style-key and basic-auth-url in ordinary text', () => {
+  const canonical = (name: string): RegExp => LANE_DIFF_SECRET_PATTERNS.find((p) => p.name === name)!.regex;
+  const matchesAny = (text: string): boolean =>
+    containsSecretShape(text) || LANE_DIFF_SECRET_PATTERNS.some((p) => p.regex.test(text));
+  const prefix = ['s', 'k-'].join('');
+
+  it('words that hold the letters of the prefix do not match', () => {
+    for (const text of [
+      'packages/task-board-infrastructure-adapters/',
+      'docs/risk-assessment-and-mitigation.md',
+      'disk-cache-invalidation-helper',
+      'a-task-and-a-risk-and-a-disk-in-one-long-name',
+      `ta${prefix}${'word-'.repeat(200)}`,
+    ]) {
+      expect(matchesAny(text), text).toBe(false);
+    }
+  });
+
+  it('a port at the end of a line is not a password, and a password still matches', () => {
+    for (const port of ['80', '8080', '18080']) {
+      expect(matchesAny(`http://localhost:${port}\n@fleet/shared`), port).toBe(false);
+      expect(matchesAny(`http://localhost:${port}\n\n@fleet/shared and more`), port).toBe(false);
+      const below = [`http://proxy:${port}\nbob`, ':', 'madeUpPass', '@', 'example.invalid'].join('');
+      expect(canonical('basic-auth-url').test(below), `${port}, a name and a password below`).toBe(true);
+    }
+    for (const password of ['180801', '18080x', '8080-made-up', 'made\nup99', '180801\n']) {
+      const url = ['http', '://', 'alice', ':', password, '@', 'example.invalid'].join('');
+      expect(canonical('basic-auth-url').test(url), JSON.stringify(password)).toBe(true);
+    }
+  });
+
+  it('a key right after a letter is hidden from the first start of its word on', () => {
+    const wide = new RegExp(canonical('openai-style-key').source, 'g');
+    const run = 'abcdefghijklmnopqrstuvwx';
+    const words = 'abcdefghij-abcdefghijkl';
+    for (const [text, kept] of [
+      [`token${prefix}${run}`, 'token#'],
+      [`token${prefix}proj-${run}`, 'token#'],
+      [`x${prefix}abcdef-${prefix}${run}`, 'x#'],
+      [`x${prefix}abcdef-${prefix}${words}`, 'x#'],
+      [`x${prefix}${prefix}${words}`, 'x#'],
+      [`x${prefix}${words}_`, 'x#'],
+      [`x${prefix}${words}`, `x${prefix}${words}`],
+    ] as const) {
+      expect(text.replace(wide, '#'), text).toBe(kept);
+    }
+  });
+
+  it('the letter of an escape or of a colour sequence is a boundary', () => {
+    const wide = new RegExp(canonical('openai-style-key').source, 'g');
+    const words = 'abcdefghij-abcdefghijkl';
+    for (const before of ['\\n', '\\r', '\\t', '\u001b[m', '\u001b[32m', '\\u001b[1;32m']) {
+      expect(`${before}${prefix}${words}`.replace(wide, '#'), JSON.stringify(before)).toBe(`${before}#`);
+    }
+  });
+
+  it('a global replace hides all that the broad reading hides, except ordinary words after a letter', () => {
+    const next = sequence(11);
+    const pieces = [
+      prefix, prefix, prefix, `a${prefix}`, 'x', '-', '-', '_', '9', 'B', ' ', '.', '\\n', '\\t', '[32m', 'proj-', 'word-', 'words',
+      'longer-words-', 'abcdefghijklmnopqrs', 'abcdefghijklmnopqrst', `${prefix}abcdefghij-abcdefghij`, 'a-b-c-d-e-f-g-h-',
+    ];
+    const wide = new RegExp(canonical('openai-style-key').source, 'g');
+    const broad = new RegExp(`${prefix}[A-Za-z0-9_-]{20,}`, 'g');
+    const seen = { key: 0, keyAfterLetter: 0, words: 0 };
+    for (let round = 0; round < 40_000; round += 1) {
+      let text = '';
+      for (let piece = 1 + next(10); piece > 0; piece -= 1) {
+        text += pieces[next(pieces.length)]!;
+      }
+      const hidden = [...text.matchAll(wide)].map((match) => [match.index, match.index + match[0].length] as const);
+      for (const match of text.matchAll(broad)) {
+        const before = text.slice(0, match.index);
+        const body = match[0].slice(prefix.length);
+        const afterLetter = /[A-Za-z]$/.test(before) && !/(?:\\[nrt]|[0-9;[]m)$/.test(before);
+        const ownKey = new RegExp(`(?:^|-)${prefix}[A-Za-z0-9_-]{20}`).test(body);
+        const isKey = !afterLetter || /[A-Z0-9_]|[a-z]{20}/.test(body) || ownKey;
+        // The reading after a letter looks at 17 words; the generator rarely makes more.
+        if (afterLetter && body.split('-').length > 17) continue;
+        const end = match.index + match[0].length;
+        const covered = hidden.some(([from, to]) => from <= match.index && end <= to);
+        const touched = hidden.some(([from, to]) => from < end && match.index < to);
+        seen[isKey ? (afterLetter ? 'keyAfterLetter' : 'key') : 'words'] += 1;
+        expect(isKey ? covered : !touched, `text ${round}: ${JSON.stringify(text)}`).toBe(true);
+      }
+    }
+    expect(Math.min(...Object.values(seen))).toBeGreaterThan(1_000);
+  }, 60_000);
+
+  it('a key that does not follow a letter matches in lower case alone, as it did before', () => {
+    for (const before of ['', ' ', '=', '/', '-', '_', '9']) {
+      expect(canonical('openai-style-key').test(`${before}${prefix}${'abcde'.repeat(4)}`), before).toBe(true);
+    }
+  });
+});
+
 describe('growth of the pattern cost', () => {
   const KIB = 1024;
   const jwtStart = ['ey', 'J'].join('');
@@ -259,7 +355,8 @@ describe('growth of the pattern cost', () => {
     jwtStart, `-${jwtStart}`, `_${jwtStart}`, `x${jwtStart}`, jwtStart + 'a'.repeat(20), `-${jwtStart}` + 'a'.repeat(20),
     jwtStart + '-'.repeat(13), `-${jwtStart}` + '-'.repeat(23), 'BEGIN ', 'BEGIN B', '-----BEGIN ', 'BEGIN PRIVATE ',
     'ghp_', 'github_pat_', 'sk-', 'sk-or-v1-', 'xoxb-', 'AKIA', 'ya29.', 'AIza', 'ssh-rsa AAAA', 'https://a:', 'password=', 'token: ',
-    '/home/a',
+    '/home/a', ['as', 'k-'].join(''), ['as', 'k-'].join('') + 'b'.repeat(127), 'http://a:80\n', 'http://a:80\nb', 'http://a:8',
+    'task-board-', ['as', 'k-as', 'k-'].join('') + 'b'.repeat(19),
   ];
   const separators = ['', '.', '-', '_', ' ', '/', '\t'];
   const all = [...LANE_DIFF_SECRET_PATTERNS, ...namedSecretPatterns()];

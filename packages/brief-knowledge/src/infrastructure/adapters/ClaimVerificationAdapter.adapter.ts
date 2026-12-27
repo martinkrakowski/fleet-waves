@@ -7,7 +7,8 @@
  * inspects the declared target path.
  */
 
-import { stat } from 'node:fs/promises';
+import { lstat, stat } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   ClaimVerificationPort,
   VerifyClaimRequest,
@@ -24,12 +25,23 @@ export type ClaimVerificationCallback = (
   request: VerifyClaimRequest,
 ) => Promise<VerifyClaimResult> | VerifyClaimResult;
 
+export type ClaimTargetScope =
+  | { readonly kind: 'root'; readonly root: string }
+  | { readonly kind: 'host' };
+
 export interface ClaimVerificationAdapterDependencies {
   /** Injected verification procedure; when present it fully owns the check. */
   readonly verify?: ClaimVerificationCallback;
   /** Restrict the procedures accepted without an injected callback. */
   readonly allowedProcedures?: readonly string[];
+  /** Root directory that bounds path inspection; absent or host means the whole host. */
+  readonly targetScope?: ClaimTargetScope;
 }
+
+/** Bounded length of an absolute target path under a root scope. */
+const MAX_TARGET_LENGTH = 4096;
+
+type WalkOutcome = 'present' | 'missing' | 'link' | 'unreadable';
 
 export class ClaimVerificationAdapter implements ClaimVerificationPort {
   constructor(private readonly deps?: ClaimVerificationAdapterDependencies) {}
@@ -60,14 +72,106 @@ export class ClaimVerificationAdapter implements ClaimVerificationPort {
     // Bounded source/path inspection: the only evidence gathered is whether
     // the declared target path exists. The claim text is never interpreted.
     const evidenceRef = `claim-check:${request.entryId}:${request.procedureName}`;
-    if (typeof request.targetPath === 'string' && request.targetPath.trim().length > 0) {
-      const targetExists = await pathIsAccessible(request.targetPath);
-      return targetExists
-        ? { verification: 'supported', evidenceRef: `${evidenceRef}:${request.targetPath}` }
-        : { verification: 'contradicted', evidenceRef: `${evidenceRef}:${request.targetPath}:missing` };
+    const targetPath = request.targetPath;
+    if (typeof targetPath !== 'string' || targetPath.trim().length === 0) {
+      return { verification: 'unverified', evidenceRef: `${evidenceRef}:no-target` };
     }
-    return { verification: 'unverified', evidenceRef: `${evidenceRef}:no-target` };
+
+    const scope = this.deps?.targetScope;
+    if (scope?.kind === 'root') {
+      const root = await resolveClaimRoot(scope.root);
+      if (root === null) {
+        return { verification: 'unverified', evidenceRef: `${evidenceRef}:no-root` };
+      }
+      return checkScopedTarget(evidenceRef, targetPath, root);
+    }
+    if (scope !== undefined && scope?.kind !== 'host') {
+      // A scope this adapter does not know never widens to the whole host.
+      return { verification: 'unverified', evidenceRef: `${evidenceRef}:no-root` };
+    }
+
+    const targetExists = await pathIsAccessible(targetPath);
+    return targetExists
+      ? { verification: 'supported', evidenceRef: `${evidenceRef}:${targetPath}` }
+      : { verification: 'contradicted', evidenceRef: `${evidenceRef}:${targetPath}:missing` };
   }
+}
+
+async function resolveClaimRoot(root: string): Promise<string | null> {
+  if (root.trim().length === 0 || !isAbsolute(root)) {
+    return null;
+  }
+  const resolved = resolve(root);
+  if (resolved === sep) {
+    return null;
+  }
+  try {
+    const info = await stat(resolved);
+    return info.isDirectory() ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+async function checkScopedTarget(
+  evidenceRef: string,
+  targetPath: string,
+  root: string,
+): Promise<VerifyClaimResult> {
+  if (!isAllowedTarget(targetPath, root)) {
+    return { verification: 'unverified', evidenceRef: `${evidenceRef}:refused-target` };
+  }
+  return await interpretWalk(evidenceRef, targetPath, root);
+}
+
+function isAllowedTarget(targetPath: string, root: string): boolean {
+  if (targetPath.length > MAX_TARGET_LENGTH || targetPath.includes('\0') || !isAbsolute(targetPath)) {
+    return false;
+  }
+  if (targetPath.split(/[\\/]/).includes('..')) {
+    return false;
+  }
+  return resolve(targetPath).startsWith(root + sep);
+}
+
+async function interpretWalk(
+  evidenceRef: string,
+  targetPath: string,
+  root: string,
+): Promise<VerifyClaimResult> {
+  const outcome = await walkBelowRoot(root, targetPath);
+  if (outcome === 'link') {
+    return { verification: 'unverified', evidenceRef: `${evidenceRef}:refused-target` };
+  }
+  if (outcome === 'unreadable') {
+    return { verification: 'unverified', evidenceRef: `${evidenceRef}:unreadable` };
+  }
+  if (outcome === 'missing') {
+    return { verification: 'contradicted', evidenceRef: `${evidenceRef}:${targetPath}:missing` };
+  }
+  return { verification: 'supported', evidenceRef: `${evidenceRef}:${targetPath}` };
+}
+
+/** Inspect each component below the root in turn; never lstat the whole path at once. */
+async function walkBelowRoot(root: string, targetPath: string): Promise<WalkOutcome> {
+  const segments = relative(root, resolve(targetPath)).split(sep).filter((s) => s.length > 0);
+  let current = root;
+  for (const segment of segments) {
+    current = join(current, segment);
+    try {
+      const info = await lstat(current);
+      if (info.isSymbolicLink()) {
+        return 'link';
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return 'missing';
+      }
+      return 'unreadable';
+    }
+  }
+  return 'present';
 }
 
 async function pathIsAccessible(targetPath: string): Promise<boolean> {
