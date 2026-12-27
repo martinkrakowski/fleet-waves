@@ -569,6 +569,12 @@ export interface ConductorPolicy {
    * build refuses the whole installation as invalid because of the unknown key.
    */
   readonly reviewQueueCap?: boolean;
+  /**
+   * Whether the conductor may rerun the failed CI jobs of a run once; default false.
+   * Nothing reads it yet. Remove the key before rolling back to a build that does not know it: that
+   * build refuses the whole installation as invalid because of the unknown key.
+   */
+  readonly ciRerunFailedOnce?: boolean;
   readonly orchestratorTick?: ConductorOrchestratorTickPolicy;
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
@@ -758,6 +764,8 @@ export interface ResolvedConductorPolicy {
   readonly detachedReviews: boolean;
   /** Whether new starts are capped while too many reviews are unfinished (default false); not read yet. */
   readonly reviewQueueCap: boolean;
+  /** Whether the failed CI jobs of a run may be rerun once (default false); not read yet. */
+  readonly ciRerunFailedOnce: boolean;
   readonly orchestratorTick: ResolvedConductorOrchestratorTickPolicy;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;

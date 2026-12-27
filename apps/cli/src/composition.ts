@@ -1126,6 +1126,8 @@ export interface FleetCliRuntime {
     /** CRI C8: the operator's park label (conductor park label); a journal append, no run lease. */
     readonly labelLaneRunPark: LabelLaneRunParkUseCase;
     readonly resumeLaneRun: ResumeLaneRunUseCase;
+    /** The one workspace call of `conductor takeover --yes`: a worktree on a new branch. */
+    readonly takeoverWorkspace: Pick<WorktreeRecreateAdapter, 'createWorktreeOnNewBranch'>;
     /** EX-2b: the operator-opt-in worktree reap (conductor reap --worktrees). */
     readonly reapLaneWorktrees: ReapLaneWorktreesUseCase;
     /** GCPARK1d: the operator-opt-in release of parked worktrees (conductor worktrees release --yes). */

@@ -91,6 +91,7 @@ const RESOLVED_WITHOUT_CONDUCTOR = {
   gateSequence: false,
   detachedReviews: false,
   reviewQueueCap: false,
+  ciRerunFailedOnce: false,
   orchestratorTick: {
     mode: 'off',
     actEnabled: false,

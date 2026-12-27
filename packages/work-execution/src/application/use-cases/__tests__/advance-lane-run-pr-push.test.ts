@@ -1986,11 +1986,11 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     { findingId: 'f-2', severity: 'nit' as const, summary: 'a nit', filePath: null, line: null },
   ];
 
-  function briefCheckKey(): string {
+  function reviewStepKey(step: 'brief-check' | 'pre-merge'): string {
     const built = buildLaneRunStepKey({
       runId: RUN_ID,
       round: 0,
-      step: 'brief-check',
+      step,
       seatIndex: 0,
       attemptOrdinal: null,
       head12: HEAD12,
@@ -1998,10 +1998,12 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     });
     expect(built.ok).toBe(true);
     if (!built.ok) {
-      throw new Error('fixture must build a brief-check key');
+      throw new Error('fixture must build a ' + step + ' key');
     }
     return built.key;
   }
+
+  const briefCheckKey = (): string => reviewStepKey('brief-check');
 
   async function appendResultWithDetail(
     harness: Harness,
@@ -2134,6 +2136,40 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     expect(body).toContain(CHALLENGE_THIS);
     expect(body).not.toContain('app/[id]/page.tsx');
     expect(body).not.toContain('- [minor]');
+  });
+
+  it('lists the minor of a pre-merge review that its step passed by its scope', async () => {
+    const harness = await openingPrHarness();
+    const preMergeKey = reviewStepKey('pre-merge');
+    await appendIntent(harness, preMergeKey, 'review-seeded-2', NOW);
+    await appendResultWithDetail(harness, preMergeKey, 'review-passed', null);
+    wireReviewReceipt(harness, () => 'unavailable');
+    Object.assign(harness.deps.reviewRequest!, {
+      findLatestReceiptOfKind: async (request: { kind: string }) =>
+        request.kind === 'pre-merge'
+          ? {
+              outcome: 'found',
+              receipt: {
+                receiptId: 'rcpt-2',
+                requestId: 'review-seeded-2',
+                kind: 'pre-merge',
+                reviewerModel: 'review-model-1',
+                candidateHeadSha: COMMIT,
+                verdict: 'failed',
+                clearedByScope: true,
+                findings: [
+                  { findingId: 'f-1', severity: 'major', summary: 'a cleared defect', filePath: 'src/cleared.ts', line: 1 },
+                  { findingId: 'f-2', severity: 'minor', summary: 'a minor note', filePath: 'src/ex.ts', line: 4 },
+                ],
+              },
+            }
+          : { outcome: 'not-found' },
+    });
+    const result = await advance(harness);
+    expect(result).toEqual({ outcome: 'acted', step: 'open-pr', key: openPrKey(), result: 'completed', reasonCode: 'pr-opened' });
+    const body = harness.forgeRequests[0]!.body;
+    expect(body).toContain('- [minor] src/ex.ts:4');
+    expect(body).not.toContain('src/cleared.ts');
   });
 });
 

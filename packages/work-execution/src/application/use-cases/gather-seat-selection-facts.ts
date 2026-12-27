@@ -86,6 +86,7 @@ import { laneRunReviewSeatAvailability, laneRunReviewSeatUsage, laneRunReviewFac
 import { parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import type { LaneRunSeatFact } from '../../domain/lane-run-decider.js';
+import { decideStoredReviewOutcome } from '../../domain/stored-review-outcome.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import { freeSeatsBarredFor } from './free-seat-eligibility.js';
 import type { SeatCatalogPort } from '../ports/out/SeatCatalogPort.out-port.js';
@@ -997,7 +998,7 @@ export async function gatherSeatSelectionFacts(
           kind,
         }),
       );
-      if (receiptRead !== null && receiptRead.outcome === 'found' && receiptRead.receipt.verdict === 'failed') {
+      if (receiptRead !== null && receiptRead.outcome === 'found' && storedReviewFailed(receiptRead.receipt, deps.runId, entries)) {
         headReviewFail = true;
         pin = pinFromReviewerModel(roleSeats, receiptRead.receipt.reviewerModel, 'recorded-fail');
         // A receipt-path pin on a seat that answered `seat-none` yields too.
@@ -1233,6 +1234,25 @@ function skippedSeatsOf(
     }
   }
   return skipped;
+}
+
+/**
+ * Whether the shared rule for stored reviews says the receipt failed. A pin concerns this one receipt, so the
+ * round given to the rule is the round of the step that asked for it, not the run's present one; 0 when no
+ * intent of this run asked for it, and then the rule lifts nothing.
+ */
+function storedReviewFailed(
+  receipt: ReviewReceiptOfKind,
+  runId: string | undefined,
+  entries: readonly LaneRunJournalEntryRecord[],
+): boolean {
+  const asked = entries.find(
+    (entry) =>
+      entry.kind === 'intent' && entry.runId === runId && entry.mintedId !== null && entry.mintedId === receipt.requestId,
+  );
+  const parsed = parseLaneRunKey(asked?.key);
+  const round = parsed !== null && parsed.kind === 'step' ? parsed.round : 0;
+  return decideStoredReviewOutcome(receipt, { runId: runId ?? '', round, entries }) === 'failed';
 }
 
 /** The plan seat a reviewer's model names, for a receipt-carried pin; null when it names none. */
