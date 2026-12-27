@@ -1,14 +1,59 @@
+import type * as NodeFs from 'node:fs';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { readsMovedAttempts } from '../release-state-capabilities.js';
+
+/** The most bytes the reader may take from a capability file. */
+const BYTE_LIMIT = 4096;
+
+/**
+ * The reader's file calls are hooked: `afterCheck` runs right after the reader
+ * has checked the file, so a test can put a link in its place, and
+ * `bytesRead` counts the bytes the reader takes from a file.
+ */
+const fsHook = vi.hoisted(() => ({
+  afterCheck: null as (() => void) | null,
+  bytesRead: 0,
+}));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFs>();
+  const afterCheck =
+    <A extends unknown[], R>(call: (...args: A) => R) =>
+    (...args: A): R => {
+      const result = call(...args);
+      const run = fsHook.afterCheck;
+      fsHook.afterCheck = null;
+      run?.();
+      return result;
+    };
+  const readFile = actual.readFileSync as unknown as (...args: unknown[]) => string | Buffer;
+  const readSync = actual.readSync as unknown as (...args: unknown[]) => number;
+  return {
+    ...actual,
+    fstatSync: afterCheck(actual.fstatSync as unknown as (...args: unknown[]) => NodeFs.Stats),
+    lstatSync: afterCheck(actual.lstatSync as unknown as (...args: unknown[]) => NodeFs.Stats),
+    readFileSync: (...args: unknown[]) => {
+      const result = readFile(...args);
+      fsHook.bytesRead += typeof result === 'string' ? Buffer.byteLength(result) : result.byteLength;
+      return result;
+    },
+    readSync: (...args: unknown[]) => {
+      const result = readSync(...args);
+      fsHook.bytesRead += result;
+      return result;
+    },
+  };
+});
 
 const dirs: string[] = [];
 
 afterEach(() => {
+  fsHook.afterCheck = null;
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -62,8 +107,11 @@ describe('readsMovedAttempts', () => {
     expect(readsMovedAttempts(dir, 1)).toBe(false);
     rmSync(capabilitiesFile(dir));
 
-    // More than 4096 bytes are refused before parsing.
-    writeCapabilities(dir, `{"version":1,"databaseStores":["attempts"],"schema":{"work-execution.db":1}}${' '.repeat(4096)}`);
+    // More than the byte limit are refused before parsing.
+    writeCapabilities(
+      dir,
+      `{"version":1,"databaseStores":["attempts"],"schema":{"work-execution.db":1}}${' '.repeat(BYTE_LIMIT)}`,
+    );
     expect(readsMovedAttempts(dir, 1)).toBe(false);
 
     const refusals: string[] = [
@@ -102,6 +150,34 @@ describe('readsMovedAttempts', () => {
       writeCapabilities(dir, `{"version":1,"databaseStores":["attempts"],"schema":{"${key}":1,"work-execution.db":1}}`);
       expect(readsMovedAttempts(dir, 1)).toBe(false);
     }
+  });
+
+  it('answers false when the path becomes a link right after the file was checked', () => {
+    const dir = buildDir();
+    // The file at the path is not a capability file; the link that takes its
+    // place points at one, so a reader that follows the path after the check
+    // would answer true.
+    writeCapabilities(dir, 'not a capability file');
+    const target = join(dir, 'target.json');
+    writeFileSync(target, VALID);
+    fsHook.afterCheck = () => {
+      rmSync(capabilitiesFile(dir));
+      symlinkSync(target, capabilitiesFile(dir));
+    };
+
+    expect(readsMovedAttempts(dir, 1)).toBe(false);
+    // The hook ran, so the reader did check the file before it read it.
+    expect(fsHook.afterCheck).toBeNull();
+  });
+
+  it('answers false for an oversized capability file and reads no more than the byte limit', () => {
+    const dir = buildDir();
+    writeCapabilities(dir, 'x'.repeat(1_048_576));
+
+    fsHook.bytesRead = 0;
+    expect(readsMovedAttempts(dir, 1)).toBe(false);
+    // The limit plus the one byte that tells an over-limit file from one at it.
+    expect(fsHook.bytesRead).toBeLessThanOrEqual(BYTE_LIMIT + 1);
   });
 
   it('the tracked capability file names the schema version the code creates', () => {

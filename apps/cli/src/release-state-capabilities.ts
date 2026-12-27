@@ -6,9 +6,14 @@
  * The file is parsed text from disk, so it can hold no accessor and no trap:
  * the decoder here is small, closed and throws nothing. Every refusal is the
  * typed result `false`, never a thrown named error and never an echo of input.
+ *
+ * The file is read through one handle: the open refuses a link at the last
+ * component, the size is taken from that handle and the read is bounded. What
+ * is checked is what is read, a path swapped under the reader cannot be
+ * followed, and a file over the limit costs nothing to refuse.
  */
 
-import { lstatSync, readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import * as path from 'node:path';
 
 /** The most bytes of the capability file to read; more is refused before parsing. */
@@ -62,21 +67,59 @@ function decodeCapabilities(bytes: Buffer): StateCapabilities | null {
 }
 
 /**
+ * Reads at most `MAX_BYTES + 1` bytes from an open handle. The extra byte
+ * tells a file at the limit from one over it, and a file that grows while it
+ * is read is refused instead of being read whole.
+ */
+function readBounded(fd: number): Buffer {
+  const buffer = Buffer.alloc(MAX_BYTES + 1);
+  let length = 0;
+  let count: number;
+  do {
+    count = readSync(fd, buffer, length, buffer.length - length, null);
+    length += count;
+  } while (count > 0 && length < buffer.length);
+  return buffer.subarray(0, length);
+}
+
+/**
+ * Opens the capability file without following a link and reads it within the
+ * byte limit. Returns null for a file that is missing, linked, not a regular
+ * file, over the limit or unreadable.
+ */
+function readCapabilityBytes(filePath: string): Buffer | null {
+  let fd: number;
+  try {
+    // O_NOFOLLOW refuses a link at the last component; O_NONBLOCK keeps a pipe
+    // from holding the open until a writer arrives.
+    fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    return null;
+  }
+  try {
+    const stats = fstatSync(fd);
+    if (!stats.isFile() || stats.size > MAX_BYTES) return null;
+    const bytes = readBounded(fd);
+    return bytes.length > MAX_BYTES ? null : bytes;
+  } catch {
+    return null;
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // the handle is gone either way
+    }
+  }
+}
+
+/**
  * True only when the build at `buildDir` carries a capability file that names
  * `attempts` among its database stores and a `work-execution.db` schema that
  * is an integer of at least `schemaVersion`. Every other answer is `false`.
  */
 export function readsMovedAttempts(buildDir: string, schemaVersion: number): boolean {
-  let bytes: Buffer;
-  try {
-    const status = lstatSync(capabilitiesPath(buildDir), { throwIfNoEntry: false });
-    if (status === undefined) return false;
-    if (!status.isFile()) return false;
-    bytes = readFileSync(capabilitiesPath(buildDir));
-  } catch {
-    return false;
-  }
-  if (bytes.length > MAX_BYTES) return false;
+  const bytes = readCapabilityBytes(capabilitiesPath(buildDir));
+  if (bytes === null) return false;
   const capabilities = decodeCapabilities(bytes);
   if (capabilities === null) return false;
   if (!capabilities.databaseStores.includes('attempts')) return false;
