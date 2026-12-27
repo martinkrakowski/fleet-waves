@@ -7,14 +7,14 @@
  * when the file is unreadable. It never shares another store's file. The
  * adapter mints no ids and computes only the repo digest. A list keeps every
  * stored entry when `repository` is omitted, and otherwise keeps entries whose
- * stored digest matches that repository. Deadlines are validated from a fresh
- * clock at check time.
+ * stored digest matches that repository or one of its equivalent spellings.
+ * Deadlines are validated from a fresh clock at check time.
  */
 
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 
-import { repositorySpellings } from '@fleet/shared';
+import { repositorySpellings, sameRepositoryRef } from '@fleet/shared';
 
 import type {
   MergeQueueDropCommand,
@@ -242,6 +242,11 @@ function listTargetDigests(repository: { readonly owner: string; readonly repo: 
   return digests;
 }
 
+interface MergeQueueListTarget {
+  readonly repository: { readonly owner: string; readonly repo: string };
+  readonly digests: ReadonlySet<string>;
+}
+
 export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
   private inMemoryEntries: readonly MergeQueueEntryRecord[] = [];
 
@@ -318,8 +323,8 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
   }
 
   /**
-   * Entries for `query.repository`, matched on the same 12-character
-   * `repoDigest` `enqueueMergeEntry` stores, or every stored entry when
+   * Entries for `query.repository`, matched on the 12-character
+   * `repoDigest` of an equivalent stored spelling, or every stored entry when
    * `repository` is omitted or `undefined`. A non-plain query, a getter, a
    * prototype-polluting own key, a malformed `repository`, or a deadline that
    * is not a fresh zoned instant throws `MergeQueueDeadlineError` before the
@@ -332,25 +337,35 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
    * `LIST_QUERY_REPOSITORY_ALLOWED_KEYS.length` on `repository`).
    */
   async listMergeEntries(query: MergeQueueListQuery): Promise<readonly MergeQueueEntryRecord[]> {
-    const targetDigests = this.readListTargetDigests(query);
+    const listTarget = this.readListTarget(query);
     const target = this.statePath;
     const entries = target === null ? this.inMemoryEntries : await this.readRecordsFromDisk(target);
-    if (targetDigests === undefined) {
+    if (listTarget === undefined) {
       return target === null ? [...entries] : entries;
+    }
+    const targetDigests = new Set(listTarget.digests);
+    // The shared comparison also recognizes a stored spelling that differs in
+    // letter case. Add that spelling's own digest so the list still filters by
+    // the digest and a row with a mismatched digest stays excluded.
+    for (const entry of entries) {
+      if (sameRepositoryRef(entry.repository, listTarget.repository)) {
+        targetDigests.add(mergeQueueRepositoryDigest(entry.repository));
+      }
     }
     return entries.filter((entry) => targetDigests.has(entry.repoDigest));
   }
 
   /**
-   * The digests to filter by, or `undefined` when the list is unscoped.
-   * Reflective reads sit inside the try so a throwing Proxy trap becomes
-   * `MergeQueueDeadlineError` and never reaches the store. `instanceof` walks
-   * the caught value's prototype, so it sits in its own try: a Proxy whose
-   * `getPrototypeOf` trap throws is not a `MergeQueueDeadlineError`.
+   * The repository and digests to filter by, or `undefined` when the list is
+   * unscoped. Reflective reads sit inside the try so a throwing Proxy trap
+   * becomes `MergeQueueDeadlineError` and never reaches the store.
+   * `instanceof` walks the caught value's prototype, so it sits in its own
+   * try: a Proxy whose `getPrototypeOf` trap throws is not a
+   * `MergeQueueDeadlineError`.
    */
-  private readListTargetDigests(query: MergeQueueListQuery): ReadonlySet<string> | undefined {
+  private readListTarget(query: MergeQueueListQuery): MergeQueueListTarget | undefined {
     try {
-      return this.readListTargetDigestsUnchecked(query);
+      return this.readListTargetUnchecked(query);
     } catch (error: unknown) {
       let isDeadlineError = false;
       try {
@@ -365,7 +380,7 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
     }
   }
 
-  private readListTargetDigestsUnchecked(query: unknown): ReadonlySet<string> | undefined {
+  private readListTargetUnchecked(query: unknown): MergeQueueListTarget | undefined {
     if (!isPlainQueryObject(query)) {
       throw new MergeQueueDeadlineError();
     }
@@ -389,7 +404,7 @@ export class MergeQueueRepositoryAdapter implements MergeQueueRepositoryPort {
       return undefined;
     }
     const repository = readQueryRepository(repositoryDescriptor.value);
-    return listTargetDigests(repository);
+    return { repository, digests: listTargetDigests(repository) };
   }
 
   /**

@@ -117,6 +117,26 @@ describe('merge queue repository names', () => {
     );
   });
 
+  it('listing finds a stored repository name with different letter case', async () => {
+    const storedEntry = queuedRecord({
+      entryId: nextEntryId(),
+      owner: 'Martinkrakowski',
+      repo: 'Fleet-V2',
+      pullRequest: 7,
+      headOid: HEAD_A,
+    });
+    await writeQueue([storedEntry]);
+    const adapter = new MergeQueueRepositoryAdapter({ stateDir });
+
+    const listed = await adapter.listMergeEntries({
+      repository: CURRENT,
+      deadlineIso: futureDeadline(),
+    });
+
+    expect(listed.map((entry) => entry.entryId)).toEqual([storedEntry.entryId]);
+    expect(listed[0]?.repoDigest).toBe(digestOf('Martinkrakowski', 'Fleet-V2'));
+  });
+
   it('a stored queue holding one pull request under both names stays readable', async () => {
     // The same pull request and head live under both names, as two separate
     // state directories put in one list would hold. The stored duplicate
