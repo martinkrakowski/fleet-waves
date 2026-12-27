@@ -27,10 +27,11 @@ export interface ReviewReservedScope {
   /**
    * The one `- Bounded bytes: …` bullet of the `## Hostile input` section, on
    * one line and without its list marker, outside code fences. Absent when the
-   * brief has no such bullet, more than one in any markup, an empty one, one
-   * that goes on below its first line, one with an invisible character, or one
-   * over `MAX_REVIEW_BOUNDED_BYTES_LENGTH` characters; it is never truncated, and like the goal it is absent when a
-   * fix-round handover cut the brief.
+   * brief has no such bullet, an empty one, one that goes on below its first
+   * line, one with an invisible character, or one over
+   * `MAX_REVIEW_BOUNDED_BYTES_LENGTH` characters, and when a second line of the
+   * section names bounded bytes in any form. It is never truncated, and like
+   * the goal it is absent when a fix-round handover cut the brief.
    */
   readonly boundedBytes?: string;
   /**
@@ -160,10 +161,9 @@ function continuesItem(line: string, previous: string): boolean {
   return line.trim() !== '' && (/^\s/.test(line) || previous.trim() !== '');
 }
 
-/** Whether the letters of `line` up to its first colon end with the label: true for any markup, spacing or numbering. */
+/** Whether the letters of `line` hold the words "bounded bytes" anywhere, in any markup, spacing or letter case. */
 function namesBoundedBytes(line: string): boolean {
-  const [label = ''] = line.split(':', 1);
-  return label.toLowerCase().replace(/[^a-z]/g, '').endsWith('boundedbytes');
+  return line.toLowerCase().replace(/[^a-z]/g, '').includes('boundedbytes');
 }
 
 /**

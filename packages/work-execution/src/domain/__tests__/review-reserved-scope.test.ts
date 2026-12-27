@@ -215,6 +215,9 @@ describe('the reserved scope of a brief', () => {
       ['other letter case and a hyphen', '- BOUNDED-BYTES: at most 1 MiB.'],
       ['an invisible character', '- Bound\u200Bed bytes: at most 1 MiB.'],
       ['no colon', '- **Bounded** bytes'],
+      ['a link', '- [Bounded bytes](limits): a cap is required.'],
+      ['more words and no colon', '- Bounded bytes need a cap'],
+      ['the words in the middle of another line', 'The read has a cap, so bounded bytes are required: at most 1 MiB.'],
     ])('is not carried beside a second one written with %s, nor is that one alone', (_name, second) => {
       expect(lineOf(`- ${LINE}`, '- Exact keys: refused.', '', second)).toBeUndefined();
       expect(lineOf(second)).toBeUndefined();
