@@ -38,6 +38,7 @@ import type {
 } from '../../../ports/out/ReviewRequestPort.out-port.js';
 import type { SessionStartGate } from '../../../ports/in/AdvanceLaneRunPort.in-port.js';
 import { AdvanceLaneRunUseCase, type AdvanceLaneRunDependencies } from '../../AdvanceLaneRunUseCase.use-case.js';
+import { MAX_DISPOSED_RECEIPT_FINDINGS } from '../review-fix.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -319,8 +320,18 @@ async function harnessOf(options: HarnessOptions = {}) {
 
 type Harness = Awaited<ReturnType<typeof harnessOf>>;
 
-function finding(filePath: string, findingId = 'rcpt-1:f-1', summary = 'a defect'): ReviewRequestFinding {
-  return { findingId, severity: 'major', summary, filePath, line: 1 };
+function finding(filePath: string, findingId = 'rcpt-1:f-1', summary = 'a defect', severity: ReviewRequestFinding['severity'] = 'major'): ReviewRequestFinding {
+  return { findingId, severity, summary, filePath, line: 1 };
+}
+
+/** `count` blocking findings, every one of them out of scope. */
+function manyFindings(count: number): readonly ReviewRequestFinding[] {
+  return Array.from({ length: count }, (_unused, index) => finding('src/other.ts', `rcpt-1:f-${index}`));
+}
+
+/** `count` minor findings: they never block a receipt. */
+function minorFindings(count: number): readonly ReviewRequestFinding[] {
+  return Array.from({ length: count }, (_unused, index) => finding('src/other.ts', `rcpt-1:f-${index}`, 'a nit', 'minor'));
 }
 
 function receiptAnswer(step: ReviewStep, verdict: Verdict, findings: readonly ReviewRequestFinding[] = []) {
@@ -435,6 +446,7 @@ describe('detached reviews', () => {
       ['a scoped re-review', 'code-review', { priorFindings: 1 }, 'passed', [], 'review-unknown', 'prior-verdict-missing'],
       ['a pass over the prior-finding cap', 'code-review', { priorFindings: 51 }, 'passed', [], 'review-passed', 'prior-findings-over-cap'],
       ['a failure over the prior-finding cap', 'code-review', { priorFindings: 51 }, 'failed', [finding('src/other.ts')], 'review-failed', 'prior-findings-over-cap'],
+      ['a failed receipt past the findings bound', 'brief-check', {}, 'failed', manyFindings(MAX_DISPOSED_RECEIPT_FINDINGS + 1), 'review-failed', null],
     ];
     it.each(cases)('%s', async (_label, step, options, verdict, findings, reasonCode, detail) => {
       const inline = await harnessOf(options);
@@ -503,6 +515,26 @@ describe('detached reviews', () => {
         outcome: 'completed',
         reasonCode: 'review-unknown',
         detail: 'prior-receipt-unreadable',
+      });
+      expect(harness.outOfScope).toEqual([]);
+    });
+
+    it('keeps a scoped pass with more findings than the bound unknown', async () => {
+      // The scoped disposition is what establishes that every prior finding was
+      // answered; a receipt past the bound is not read, so the pass does not stand.
+      const harness = await startedHarness({ priorFindings: 1 });
+      const key = (await harness.entries()).filter((entry) => entry.kind === 'intent').at(-1)!.key!;
+      harness.fakes.receipts = [receiptAnswer('code-review', 'passed', minorFindings(MAX_DISPOSED_RECEIPT_FINDINGS + 1))];
+      expect(await harness.advance()).toMatchObject({
+        outcome: 'acted',
+        result: 'reconciled',
+        reasonCode: 'review-unknown',
+        detail: 'too-many-findings',
+      });
+      expect(await resultOf(harness, key)).toEqual({
+        outcome: 'completed',
+        reasonCode: 'review-unknown',
+        detail: 'too-many-findings',
       });
       expect(harness.outOfScope).toEqual([]);
     });

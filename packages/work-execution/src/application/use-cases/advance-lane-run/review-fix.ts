@@ -1678,6 +1678,29 @@ export async function startReviewsInFlight(
 type MappedReceipt = Awaited<ReturnType<typeof reviewScopeDispositionOf>>;
 
 /**
+ * At most this many findings of one receipt are dispositioned. A disposition
+ * copies the receipt's findings — the blocking ones, their paths, the
+ * out-of-scope ids — and an unbounded copy of a hostile receipt can exhaust
+ * the memory of the pass that reads it: a reconcile would then leave its
+ * intent without a journal result. A receipt with more findings than this is
+ * not dispositioned at all.
+ */
+export const MAX_DISPOSED_RECEIPT_FINDINGS = 1024;
+
+/**
+ * The answer of a receipt whose findings exceed `MAX_DISPOSED_RECEIPT_FINDINGS`:
+ * the receipt is not dispositioned. A failure stands (the receipt's own
+ * verdict), and a pass under a scoped re-review does not stand — the scoped
+ * disposition is what establishes that every prior finding was answered — so
+ * the review is unknown.
+ */
+function overCapReceiptOutcome(mapped: MappedReceipt): MappedReceipt {
+  return mapped.reasonCode === 'review-passed'
+    ? { result: 'completed', reasonCode: 'review-unknown', detail: 'too-many-findings' }
+    : mapped;
+}
+
+/**
  * The journal result of one receipt, shared by `performReview` and
  * `reconcileReview`. Only an outcome with a receipt reaches this function; a
  * live `no-receipt` or `refused` keeps its own mapping. `passMayStand` is always
@@ -1685,6 +1708,8 @@ type MappedReceipt = Awaited<ReturnType<typeof reviewScopeDispositionOf>>;
  * fact of earlier heads, so the review was asked without a scope); any other
  * strict reason may be new since the request, so its pass is no pass. Out-of-path
  * dispositions run under `none` and `full` whether or not detached reviews are on.
+ * A receipt with more findings than `MAX_DISPOSED_RECEIPT_FINDINGS` is not
+ * dispositioned at all, on either path.
  */
 async function receiptDispositionOf(
   ctx: AdvanceStepContext,
@@ -1697,14 +1722,22 @@ async function receiptDispositionOf(
   passMayStand: boolean,
 ): Promise<MappedReceipt> {
   if (scope.kind === 'scoped') {
-    return mapped.reasonCode === 'review-failed' || mapped.reasonCode === 'review-passed'
-      ? reReviewDispositionOf(ctx, latest, head, receipt, mapped, scope)
-      : mapped;
+    if (mapped.reasonCode !== 'review-failed' && mapped.reasonCode !== 'review-passed') {
+      return mapped;
+    }
+    if (receipt.findings.length > MAX_DISPOSED_RECEIPT_FINDINGS) {
+      return overCapReceiptOutcome(mapped);
+    }
+    return await reReviewDispositionOf(ctx, latest, head, receipt, mapped, scope);
   }
   if (scope.kind === 'none' || scope.kind === 'full') {
-    return mapped.reasonCode === 'review-failed'
-      ? unscopedDispositionOf(ctx, gathered, latest, head, receipt, mapped, scope)
-      : mapped;
+    if (mapped.reasonCode !== 'review-failed') {
+      return mapped;
+    }
+    if (receipt.findings.length > MAX_DISPOSED_RECEIPT_FINDINGS) {
+      return overCapReceiptOutcome(mapped);
+    }
+    return await unscopedDispositionOf(ctx, gathered, latest, head, receipt, mapped, scope);
   }
   if (mapped.reasonCode === 'review-passed' && !passMayStand) {
     return { result: 'completed', reasonCode: 'review-unknown', detail: scope.reason };
