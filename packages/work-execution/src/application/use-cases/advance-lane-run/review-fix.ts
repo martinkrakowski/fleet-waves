@@ -61,7 +61,6 @@ import type { AbortWorktreeRunResult, WorktreeRunState } from '../../../applicat
 import type { RunnerForAttemptResult } from '../../../application/ports/out/RunnerForAttemptPort.out-port.js';
 import { partitionFindingsByScope } from '../../../domain/review-finding-scope.js';
 import { partitionReReview, resolvedPriorIdsOf } from '../../../domain/re-review-scope.js';
-import { decideStoredReviewOutcome } from '../../../domain/stored-review-outcome.js';
 import { reviewReservedScopeOf, type ReviewReservedScope } from '../../../domain/review-reserved-scope.js';
 import { historyEntryOf, selectReviewSeat } from '../../../domain/seat-selection.js';
 import {
@@ -524,10 +523,10 @@ interface FullReview {
 /**
  * The closed answer of the re-review scope decision. `none`: round 0, or a
  * first review with no failed code-review before it (the pre-existing path,
- * out-of-path disposition included). `full`: every earlier `failed` receipt
- * was passed by its step (`decideStoredReviewOutcome`) and left no finding
- * open, so nothing was sent to be fixed and the review is asked for unscoped;
- * its findings are waived by `unscopedDispositionOf`. `scoped`: the re-review. `strict`: any
+ * out-of-path disposition included). `full`: an earlier receipt
+ * failed but no finding is open, so there is nothing to re-check and the
+ * review is asked for unscoped; its findings are waived by
+ * `unscopedDispositionOf`. `scoped`: the re-review, never without a prior finding. `strict`: any
  * error, unknown or unreadable fact; the receipt's own verdict stands and no
  * disposition runs. The reason is a fixed kebab token, journalled as the detail.
  */
@@ -544,9 +543,9 @@ const MAX_RE_REVIEW_PRIOR_FINDINGS = 50;
 
 type EarlierReceipt = {
   readonly receiptId: string;
-  readonly requestId: string | null;
   readonly verdict: string;
   readonly findings: readonly ReviewRequestFinding[];
+  readonly superseded?: true;
 };
 type EarlierReceiptAt = { readonly segment: AttemptRecord; readonly receipt: EarlierReceipt };
 
@@ -670,24 +669,6 @@ async function openFindingsOf(
   return [...open.values()];
 }
 
-/**
- * Whether an earlier receipt still counts as a failed review, by the shared rule read at the round that asked
- * for it. A receipt no step of this run asked for keeps its raw verdict.
- */
-function stillFailed(receipt: EarlierReceipt, runId: string, entries: readonly LaneRunJournalEntryRecord[]): boolean {
-  if (receipt.verdict !== 'failed') {
-    return false;
-  }
-  const asked = entries.find(
-    (entry) => entry.kind === 'intent' && entry.runId === runId && entry.mintedId !== null && entry.mintedId === receipt.requestId,
-  );
-  const parsed = asked === undefined || asked.key === null ? null : parseLaneRunKey(asked.key);
-  return (
-    parsed === null || parsed.kind !== 'step' ||
-    decideStoredReviewOutcome(receipt, { runId, round: parsed.round, entries }) !== 'passed'
-  );
-}
-
 async function reReviewContextOf(
   ctx: AdvanceStepContext,
   runId: string,
@@ -723,7 +704,8 @@ async function reReviewContextOf(
     if (!receipts.some((entry) => entry.receipt.verdict === 'failed')) {
       return { kind: 'none' };
     }
-    const priorFindings = await openFindingsOf(ctx, gathered, receipts);
+    // A superseded receipt raises and resolves nothing here, as it does not count at acceptance.
+    const priorFindings = await openFindingsOf(ctx, gathered, receipts.filter((entry) => entry.receipt.superseded !== true));
     // Never truncate: more open findings than the cap means no scoping at all.
     if (priorFindings.length > MAX_RE_REVIEW_PRIOR_FINDINGS) {
       return STRICT('prior-findings-over-cap');
@@ -744,7 +726,7 @@ async function reReviewContextOf(
     if (fixFiles === null) {
       return STRICT('fix-files-unreadable');
     }
-    if (priorFindings.length === 0 && !receipts.some((entry) => stillFailed(entry.receipt, runId, entries))) {
+    if (priorFindings.length === 0) {
       return { kind: 'full', fixFiles };
     }
     return { kind: 'scoped', context: { fixBaseSha: baseHead, priorFindings }, fixFiles };

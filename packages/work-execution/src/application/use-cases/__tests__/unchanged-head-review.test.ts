@@ -12,6 +12,7 @@ import {
   InspectAcceptanceEvidenceUseCase,
   OpenEvidenceAssessmentUseCase,
   RecordFindingDispositionUseCase,
+  RecordReviewSupersessionUseCase,
   assessmentIdForAttempt,
   type ReviewReceiptRecord,
 } from '@fleet/evidence-and-acceptance';
@@ -97,9 +98,14 @@ interface Options {
   readonly answerLost?: boolean;
   /** The lane's changed files at the first head cannot be read again once the second attempt is reviewed. */
   readonly earlierScopeGone?: boolean;
+  /** What successive code reviews of the first head find, one entry per review; replaces its `codeFindings`. */
+  readonly firstReviews?: readonly (readonly NewFinding[])[];
 }
 
-type NewFinding = Pick<ReviewReceiptRecord['findings'][number], 'severity' | 'filePath'>;
+type NewFinding = Pick<ReviewReceiptRecord['findings'][number], 'severity' | 'filePath'> & { readonly line?: number };
+
+/** Every tracked file has this many lines; a finding past them cites nothing. */
+const FILE_LINES = 100;
 
 const CHANGED_FILE = 'packages/mine/src/domain/changed.ts';
 const BLOCKER: NewFinding = { severity: 'blocker', filePath: null };
@@ -196,7 +202,7 @@ async function scenario(options: Options = {}) {
 
   async function recordReview(
     attemptId: string, requestId: string, kind: 'brief-check' | 'code-review', reviewerModel: string,
-    found: readonly NewFinding[] = [],
+    found: readonly NewFinding[] = [], verdict: ReviewReceiptRecord['result'] = found.length > 0 ? 'fail' : 'pass',
   ): Promise<ReviewReceiptRecord> {
     const id = assessmentIdForAttempt(attemptId);
     const aggregate = EvidenceAssessment.fromRecord((await assessments.findAssessmentById(id))!);
@@ -204,9 +210,9 @@ async function scenario(options: Options = {}) {
     const receipt: ReviewReceiptRecord = {
       id: `rcpt-${requestId}`, assessmentId: id, projectId: record.projectId, attemptId,
       candidateHeadSha: record.candidateHeadSha, reviewerModel, implementerModel: record.implementerModel,
-      readOnlyVerified: true, result: found.length > 0 ? 'fail' : 'pass',
+      readOnlyVerified: true, result: verdict,
       findings: found.map((finding, index) => ({
-        ...finding, findingId: `rcpt-${requestId}:f-${index + 1}`, state: 'unresolved', summary: 'x', line: null,
+        ...finding, findingId: `rcpt-${requestId}:f-${index + 1}`, state: 'unresolved', summary: 'x', line: finding.line ?? null,
         dispositionReason: null, dispositionEvidenceRef: null,
       })),
       evidenceRef: 'ref', policyRevision: record.policyRevision, completedAtIso: NOW, kind, requestId,
@@ -252,7 +258,9 @@ async function scenario(options: Options = {}) {
 
   const inspector = new InspectAcceptanceEvidenceUseCase({ repo: assessments });
   const dispositions = new RecordFindingDispositionUseCase({ repo: assessments });
+  const supersessions = new RecordReviewSupersessionUseCase({ repo: assessments });
   const receipts = new ReviewRequestAdapter({
+    recordReviewSupersession: (request) => supersessions.recordReviewSupersession(request),
     recordFindingDisposition: (request) => dispositions.recordFindingDisposition(request),
     inspectAcceptanceEvidence: async (request) => {
       if (options.receiptRead === 'throws') throw new Error('unreadable');
@@ -264,6 +272,7 @@ async function scenario(options: Options = {}) {
   });
 
   let slowRuns = 0;
+  let firstAsked = 0;
   const deps = {
     runRepo,
     runJournal,
@@ -284,6 +293,7 @@ async function scenario(options: Options = {}) {
         if (base === HEAD && options.fixFiles !== undefined) return options.fixFiles;
         return options.briefFindings === undefined && options.codeFindings === undefined ? null : [CHANGED_FILE];
       },
+      readFileLineCount: async () => FILE_LINES,
       readTrackedPaths: async () => [CHANGED_FILE, UNCHANGED_FILE, RESTORED_FILE],
       readBriefManifest: async () => MANIFEST,
       readBriefFile: async () => PROSE,
@@ -298,7 +308,9 @@ async function scenario(options: Options = {}) {
     reviewRequest: {
       requestReview: async (request: ReviewRequest) => {
         reviews.push(request);
-        const found = request.kind === 'brief-check' ? options.briefFindings : options.codeFindings?.[request.candidateHeadSha];
+        const found = request.kind === 'brief-check' ? options.briefFindings
+          : (request.attemptId === 'attempt-1' ? options.firstReviews?.[firstAsked++] : undefined) ??
+            options.codeFindings?.[request.candidateHeadSha];
         const stored = await recordReview(
           request.attemptId, request.requestId, request.kind as 'code-review', request.reviewerModel,
           options.newBlocker === true ? [BLOCKER] : found,
@@ -314,6 +326,7 @@ async function scenario(options: Options = {}) {
         options.briefByRequestOnly === true && request.kind === 'brief-check'
           ? { outcome: 'not-found' }
           : receipts.findLatestReceiptOfKind(request),
+      recordSupersession: (request: Parameters<typeof receipts.recordSupersession>[0]) => receipts.recordSupersession(request),
       recordOutOfScope: (request: Parameters<typeof receipts.recordOutOfScope>[0]) => receipts.recordOutOfScope(request),
     },
   } as unknown as AdvanceLaneRunDependencies;
@@ -401,7 +414,7 @@ async function scenario(options: Options = {}) {
   }
 
   return {
-    advance, toEnd, fixRound, reviews, receipts, runJournal, runRepo, assessments, conduct, recordReview,
+    advance, toEnd, fixRound, reviews, receipts, runJournal, runRepo, assessments, conduct, recordReview, step,
     accepts: async () =>
       (await runJournal.listForRun(RUN_ID))
         .filter((entry) => entry.kind === 'result' && entry.key?.includes('/accept/') === true)
@@ -621,22 +634,24 @@ describe('the code review after a fix round, when the earlier one passed by its 
   const OUTSIDE: NewFinding = { severity: 'major', filePath: UNCHANGED_FILE };
 
   /** Runs to the end of the second attempt's code review; answers that request and its journalled result. */
-  async function secondReview(options: Options, firstFindings: readonly NewFinding[] = [OUTSIDE], outside?: NewFinding) {
+  async function secondReview(options: Options, firstFindings: readonly NewFinding[] = [OUTSIDE]) {
     const run = await scenario({
       fixHead: OTHER_HEAD, fixFiles: [CHANGED_FILE], ...options, codeFindings: { [HEAD]: firstFindings, ...options.codeFindings },
     });
     await toFixing(run);
-    if (outside !== undefined) await run.recordReview('attempt-1', 'review-outside', 'code-review', 'mistral-9', [outside]);
     await run.fixRound();
     for (let i = 0; i < 8 && (await run.reviewResults()).length < 2; i += 1) await run.advance();
     const request = run.reviews.find((asked) => asked.kind === 'code-review' && asked.candidateHeadSha === OTHER_HEAD);
     expect(request).toBeDefined();
-    return { reReview: request!.reReview, result: (await run.reviewResults())[1] };
+    const first = (await run.runJournal.listForRun(RUN_ID))
+      .filter((entry) => entry.kind === 'result' && entry.key?.includes('/r0/code-review/') === true)
+      .map((entry) => [entry.reasonCode, entry.detail]);
+    return { reReview: request!.reReview, result: (await run.reviewResults())[1], first };
   }
   const finds = (...found: readonly NewFinding[]): Options => ({ codeFindings: { [OTHER_HEAD]: found } });
 
   it('is a full review: the request carries no earlier findings and no fix-only scope', async () => {
-    expect(await secondReview({})).toEqual({ reReview: undefined, result: ['review-passed', null] });
+    expect(await secondReview({})).toMatchObject({ reReview: undefined, result: ['review-passed', null] });
   });
 
   // `answerLost`: the receipt is read back by the reconcile instead, which must decide the same.
@@ -645,6 +660,7 @@ describe('the code review after a fix round, when the earlier one passed by its 
       ['a major in a file the lane changed, outside the fix', { severity: 'major', filePath: CHANGED_FILE }, []],
       ['a major in a file only the fix touched', { severity: 'major', filePath: RESTORED_FILE }, [RESTORED_FILE]],
       ['a blocker in a file the lane never changed', { severity: 'blocker', filePath: UNCHANGED_FILE }, [CHANGED_FILE]],
+      ['a blocker without a file', BLOCKER, [CHANGED_FILE]],
       ['a major without a file', { severity: 'major', filePath: null }, [CHANGED_FILE]],
     ])('fails on %s', async (_name, finding, fixFiles) => {
       const { reReview, result } = await secondReview({ ...finds(finding), fixFiles, answerLost });
@@ -664,14 +680,85 @@ describe('the code review after a fix round, when the earlier one passed by its 
     });
   });
 
-  it('stays a re-review of the fix when the earlier receipt held a blocker, which the shared rule never lifts', async () => {
-    const { reReview } = await secondReview({}, [{ severity: 'blocker', filePath: UNCHANGED_FILE }]);
-    expect(reReview).toEqual({ fixBaseSha: HEAD, priorFindings: [] });
+  it('is a full review too when the earlier receipt, passed by its step, held a blocker', async () => {
+    expect((await secondReview({}, [{ severity: 'blocker', filePath: UNCHANGED_FILE }])).reReview).toBeUndefined();
   });
 
-  it('stays a re-review when a failed receipt at the earlier head was asked for by no step', async () => {
-    const { reReview } = await secondReview({}, [OUTSIDE], { severity: 'minor', filePath: UNCHANGED_FILE });
-    expect(reReview).toEqual({ fixBaseSha: HEAD, priorFindings: [] });
+  it.each([UNCHANGED_FILE, CHANGED_FILE])('is a full review when a review with a citation past the end of %s was superseded', async (filePath) => {
+    const { reReview, result, first } = await secondReview({
+      firstReviews: [[{ severity: 'major', filePath, line: FILE_LINES + 1 }], [OUTSIDE]],
+    });
+    expect(first).toEqual([['review-unknown', 'citation-invalid'], ['review-passed', 'out-of-scope-findings']]);
+    expect(reReview).toBeUndefined();
+    expect(result).toEqual(['review-passed', null]);
+  });
+
+  it('reads a receipt whose request was scoped to the fix as a full one: the request leaves no record of its scope', async () => {
+    const run = await scenario({ fixHead: OTHER_HEAD, fixFiles: [], codeFindings: { [HEAD]: [OUTSIDE] } });
+    await toFixing(run);
+    await run.fixRound();
+    for (let i = 0; i < 4 && (await run.reviewResults()).length < 1; i += 1) await run.advance();
+    await run.conduct('code-review');
+    // Asked by an earlier build: only the intent and, later, the receipt exist.
+    const requestId = 'review-01JB0000000000000000000A09';
+    await run.runJournal.append(laneRunIntentEntry('01JB0000000000000000000095', RUN_ID, stepKey(1, 'code-review', OTHER_HEAD), requestId, NOW));
+    await run.recordReview('attempt-2', requestId, 'code-review', 'qwen-4', [{ severity: 'major', filePath: CHANGED_FILE }]);
+    expect(await run.advance()).toMatchObject({ result: 'reconciled', reasonCode: 'review-failed' });
+    expect(run.reviews.filter((asked) => asked.attemptId === 'attempt-2' && asked.kind === 'code-review')).toEqual([]);
+  });
+
+  describe('over every order of up to three earlier reviews of the head', () => {
+    const KINDS = ['brief-check', 'code-review'] as const;
+    const RESULTS = ['passed', 'cleared', 'failed', 'unknown', 'superseded'] as const;
+    type Earlier = readonly [(typeof KINDS)[number], (typeof RESULTS)[number]];
+    const single: Earlier[] = KINDS.flatMap((kind) => RESULTS.map((result) => [kind, result] as const));
+    const code = single.filter(([kind]) => kind === 'code-review');
+    const orders: Earlier[][] = [
+      ...single.map((a) => [a]),
+      ...single.flatMap((a) => single.map((b) => [a, b])),
+      ...code.flatMap((a) => code.flatMap((b) => code.map((c) => [a, b, c]))),
+    ];
+
+    /** Stores and journals the reviews as their steps would, then answers the next code review's scope. */
+    async function scopeAfter(order: readonly Earlier[]) {
+      const run = await scenario({ fixHead: OTHER_HEAD, fixFiles: [CHANGED_FILE], codeFindings: {} });
+      for (const [index, [kind, result]] of order.entries()) {
+        const requestId = `review-01JB0000000000000000000B0${index}`;
+        const key = `${stepKey(0, kind)}/retry${index + 1}`;
+        const found = result === 'cleared' ? [OUTSIDE] : result === 'failed' || result === 'superseded' ? [{ severity: 'major' as const, filePath: CHANGED_FILE }] : [];
+        const receipt = await run.recordReview('attempt-1', requestId, kind, 'qwen-4', found, result === 'unknown' ? 'unknown' : undefined);
+        const at = { attemptId: 'attempt-1', candidateHeadSha: HEAD };
+        if (result === 'cleared') {
+          expect(await run.receipts.recordOutOfScope({ ...at, findingIds: receipt.findings.map((finding) => finding.findingId) })).toEqual({ outcome: 'recorded' });
+        }
+        if (result === 'superseded') {
+          expect(await run.receipts.recordSupersession({ ...at, receiptId: receipt.id, supersedingReviewKey: key })).toEqual({ outcome: 'recorded' });
+        }
+        await run.step(
+          key,
+          result === 'failed' ? 'review-failed' : result === 'passed' || result === 'cleared' ? 'review-passed' : 'review-unknown',
+          result === 'cleared' ? 'out-of-scope-findings' : result === 'superseded' ? 'citation-invalid' : null,
+          requestId,
+        );
+      }
+      await run.fixRound();
+      for (let i = 0; i < 8 && (await run.reviewResults()).length < 2; i += 1) await run.advance();
+      const request = run.reviews.find((asked) => asked.kind === 'code-review');
+      expect(request).toBeDefined();
+      return request!.reReview;
+    }
+
+    it('a scoped request lists a finding, exactly when a code review that counts at acceptance failed in scope', async () => {
+      for (const order of orders) {
+        const counts = order.some(([kind, result], index) =>
+          kind === 'code-review' &&
+          (result === 'failed' ||
+            (result === 'superseded' &&
+              !order.slice(index + 1).some(([k, r]) => k === kind && (r === 'passed' || r === 'cleared')))));
+        const reReview = await scopeAfter(order);
+        expect([order, reReview === undefined ? 'full' : reReview.priorFindings.length > 0]).toEqual([order, counts ? true : 'full']);
+      }
+    }, 60_000);
   });
 
   it('still lists an earlier finding whose scope cannot be read again', async () => {
