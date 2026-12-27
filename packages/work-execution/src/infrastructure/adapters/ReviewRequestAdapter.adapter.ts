@@ -1999,7 +1999,7 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
     try {
       const read = await this.readAssessmentOf(request.attemptId);
       if (read.outcome !== 'assessment') {
-        return { outcome: read.outcome === 'not-found' ? 'clear' : 'unreadable' };
+        return { outcome: read.outcome === 'not-found' ? 'missing' : 'unreadable' };
       }
       const assessment = EvidenceAssessment.fromRecord(read.assessment);
       const unresolved = new Set(assessment.unresolvedFindingIds());

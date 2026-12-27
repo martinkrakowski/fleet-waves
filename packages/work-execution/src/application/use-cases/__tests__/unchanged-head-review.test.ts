@@ -60,10 +60,18 @@ interface Options {
   readonly firstPolicy?: string;
   /** The first attempt's code review raised an unresolved blocker, journalled as failed. */
   readonly blocker?: boolean;
-  /** A blocker is on the first attempt's assessment only: the journal reads passed, and a later receipt passes. */
-  readonly receiptOnlyBlocker?: boolean;
-  /** The first attempt's assessment cannot be read back for its receipts. */
-  readonly unreadableReceipts?: boolean;
+  /**
+   * Two receipts on the first attempt's assessment that no journal entry names, as `evidence record-review` writes
+   * them: the first one with this result, a later one passing.
+   */
+  readonly outsideReceipt?: 'pass' | 'fail';
+  /** How the first attempt's assessment reads back for its receipts; `read` by default. */
+  readonly receiptRead?: 'read' | 'throws' | 'missing';
+  /**
+   * An attempt before the first one, never collected and without an assessment. `idle`: the journal shows that the
+   * next attempt was prepared right after it. `gated`: a gate entry lies in between.
+   */
+  readonly extraAttempt?: 'idle' | 'gated';
   /** Every review requested from the conductor raises a blocker. */
   readonly newBlocker?: boolean;
 }
@@ -172,7 +180,8 @@ async function scenario(options: Options = {}) {
 
   const created = LaneRun.create({
     version: 1, runId: RUN_ID, workOrderId: 'wo-example-1', tier: 2, seatPlanRef: 'a'.repeat(64),
-    cursors: { 'first-pass': 0, fix: null, review: null }, round: 0, attemptIds: ['attempt-1'], prNumber: null,
+    cursors: { 'first-pass': 0, fix: null, review: null }, round: 0,
+    attemptIds: options.extraAttempt === undefined ? ['attempt-1'] : ['attempt-0', 'attempt-1'], prNumber: null,
     parked: null, parkCount: 0, lease: null, revision: 1, runPolicyRevision: POLICY,
   });
   if (!created.success) throw new Error('fixture run');
@@ -206,7 +215,10 @@ async function scenario(options: Options = {}) {
   const inspector = new InspectAcceptanceEvidenceUseCase({ repo: assessments });
   const receipts = new ReviewRequestAdapter({
     inspectAcceptanceEvidence: async (request) => {
-      if (options.unreadableReceipts === true) throw new Error('unreadable');
+      if (options.receiptRead === 'throws') throw new Error('unreadable');
+      if (options.receiptRead === 'missing' && request.assessmentId === assessmentIdForAttempt('attempt-1')) {
+        return { outcome: 'not-found', query: request.assessmentId };
+      }
       return inspector.inspectAcceptanceEvidence(request);
     },
   });
@@ -267,6 +279,21 @@ async function scenario(options: Options = {}) {
   const advance = () =>
     new AdvanceLaneRunUseCase(deps).advanceLaneRun({ runId: RUN_ID, lease: { holderId: 'driver', fence: 1 }, halted: false, nowIso: NOW });
 
+  if (options.extraAttempt !== undefined) {
+    await attemptRepo.saveAttempt({ ...attempt('attempt-0', { model: 'glm-5' }), seatPlan: seats, state: 'ended', artifacts: null });
+    const prepared = async (ordinal: number, attemptId: string) => {
+      const built = buildLaneRunStepKey({
+        runId: RUN_ID, round: 0, step: 'prepare', seatIndex: 0, attemptOrdinal: ordinal, head12: null, retry: null,
+      });
+      if (!built.ok) throw new Error('fixture key');
+      await append(laneRunIntentEntry(newUlid(), RUN_ID, built.key, attemptId, NOW));
+      await append(laneRunResultEntry(newUlid(), RUN_ID, built.key, 'completed', 'prepared', NOW));
+    };
+    await prepared(1, 'attempt-0');
+    if (options.extraAttempt === 'gated') await step(stepKey(0, 'gate', OTHER_HEAD), 'gate-failed');
+    await prepared(2, 'attempt-1');
+  }
+
   // Round 0: gate, brief-check and code-review pass on the first attempt.
   const firstPolicy = options.firstPolicy ?? POLICY;
   await openFor(first, 'glm-5', firstPolicy);
@@ -280,9 +307,8 @@ async function scenario(options: Options = {}) {
     await step(stepKey(0, 'code-review'), 'review-passed');
   }
   await recordReview('attempt-1', 'review-first', 'code-review', 'qwen-4', options.blocker === true);
-  if (options.receiptOnlyBlocker === true) {
-    // As `evidence record-review` writes it: no journal entry. A later passing receipt does not clear it.
-    await recordReview('attempt-1', 'review-outside', 'code-review', 'mistral-9', true);
+  if (options.outsideReceipt !== undefined) {
+    await recordReview('attempt-1', 'review-outside', 'code-review', 'mistral-9', options.outsideReceipt === 'fail');
     await recordReview('attempt-1', 'review-later', 'code-review', 'qwen-4');
   }
   await conduct('accepting');
@@ -301,10 +327,11 @@ async function scenario(options: Options = {}) {
   async function fixRound(): Promise<void> {
     await attemptRepo.saveAttempt(fix);
     const current = (await runRepo.get(RUN_ID))!;
-    await runRepo.save(
-      { ...current, round: 1, attemptIds: ['attempt-1', 'attempt-2'], parked: null, revision: current.revision + 1 },
+    const saved = await runRepo.save(
+      { ...current, round: 1, attemptIds: [...current.attemptIds, 'attempt-2'], parked: null, revision: current.revision + 1 },
       { holderId: 'driver', fence: 1, nowIso: NOW },
     );
+    expect(saved.outcome).toBe('saved');
     await openFor(fix, options.fixModel ?? 'kimi-3', POLICY);
     await step(stepKey(1, 'gate', head), 'gate-passed', 'phased');
     await conduct('brief-check');
@@ -393,15 +420,25 @@ describe('a fix round that changed nothing (unchanged head)', () => {
     expect(await run.accepts()).toEqual(['slow-gate', 'review-missing']);
   });
 
-  it.each([
-    ['a failed receipt the journal does not name', { receiptOnlyBlocker: true }],
-    ['an assessment that cannot be read', { unreadableReceipts: true }],
-  ])('owes no review, and accepts nothing, when an earlier attempt has %s', async (_name, options) => {
-    const run = await scenario(options);
-    await firstSlowFailure(run);
-    await run.fixRound();
-    expect(await run.toEnd()).toMatchObject(REFUSED);
-    expect(run.reviews).toEqual([]);
+  // Each pair differs in one thing only: the same run asks for the review, or stops.
+  it.each<[string, Options, Options]>([
+    ['an outside receipt on the earlier assessment fails the head', { outsideReceipt: 'pass' }, { outsideReceipt: 'fail' }],
+    ['the earlier assessment cannot be read', { receiptRead: 'read' }, { receiptRead: 'throws' }],
+    ['the earlier assessment at the head is missing', { receiptRead: 'read' }, { receiptRead: 'missing' }],
+    ['an attempt without an assessment got as far as a gate', { extraAttempt: 'idle' }, { extraAttempt: 'gated' }],
+  ])('asks for the review, but not when %s', async (_name, asks, stops) => {
+    const asked = await scenario(asks);
+    await firstSlowFailure(asked);
+    await asked.fixRound();
+    expect(await asked.toEnd()).toEqual(OPENED);
+    expect(asked.reviews).toMatchObject([{ attemptId: 'attempt-2', kind: 'code-review' }]);
+
+    const stopped = await scenario(stops);
+    await firstSlowFailure(stopped);
+    await stopped.fixRound();
+    expect(await stopped.toEnd()).toMatchObject(REFUSED);
+    expect(stopped.reviews).toEqual([]);
+    expect(await stopped.accepts()).toEqual(['slow-gate', 'review-missing']);
   });
 
   it('takes a blocker the new review raises to the next fix round', async () => {

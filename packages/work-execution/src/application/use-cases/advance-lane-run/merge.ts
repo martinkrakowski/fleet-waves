@@ -393,7 +393,8 @@ function blockersAllowReviewRouting(
  * The head's passed reviews are then filed under an earlier attempt, and the decider reads them as done. They are
  * never counted for this attempt (its brief and implementer differ); the review is asked for again. A failed
  * review of the head in an earlier round, a failing receipt on an earlier attempt's assessment (one recorded from
- * outside is in no journal), or anything unreadable, owes nothing: the run parks. This round's
+ * outside is in no journal), a missing assessment the journal does not explain, or anything unreadable, owes
+ * nothing: the run parks. This round's
  * reviews are not read here: the one asked for stays owed until the head is assessed again, whatever it said.
  */
 async function reviewOwedAt(
@@ -434,7 +435,7 @@ async function reviewOwedAt(
         continue;
       }
       const standing = await ctx.deps.reviewRequest?.readReviewStandingAt?.({ attemptId, candidateHeadSha: head });
-      if (standing?.outcome !== 'clear') {
+      if (standing?.outcome !== 'clear' && !(standing?.outcome === 'missing' && neverAssessed(record, entries, attemptId))) {
         return false;
       }
       unchanged ||= (await ctx.deps.attemptRepo.findAttemptById(attemptId))?.artifacts?.headCommit === head;
@@ -444,6 +445,36 @@ async function reviewOwedAt(
     return false;
   }
 }
+
+/**
+ * Whether the journal shows that the attempt never came as far as an assessment: no gate, review or accept entry
+ * from the prepare entry that names it (the run's start, for the first attempt) to the prepare entry that names the
+ * next one. A prepare entry that is not there, or an entry that cannot be read, proves nothing.
+ */
+function neverAssessed(
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
+  attemptId: string,
+): boolean {
+  const own = entries.filter((entry) => entry.runId === record.runId);
+  const preparedAt = (id: string | undefined): number =>
+    own.findIndex((entry) => {
+      const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
+      return id !== undefined && entry.mintedId === id && parsed?.kind === 'step' && parsed.step === 'prepare';
+    });
+  const index = record.attemptIds.indexOf(attemptId);
+  const from = index === 0 ? 0 : preparedAt(attemptId);
+  const to = preparedAt(record.attemptIds[index + 1]);
+  if (index < 0 || from < 0 || to < from) {
+    return false;
+  }
+  return own.slice(from, to).every((entry) => {
+    const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
+    return parsed !== null && !(parsed.kind === 'step' && ASSESSED_STEPS.has(parsed.step));
+  });
+}
+
+const ASSESSED_STEPS: ReadonlySet<string> = new Set(['gate', 'brief-check', 'code-review', 'accept']);
 
 /**
  * F61: classify a pre-AR1 (null-detail) acceptance rejection from the

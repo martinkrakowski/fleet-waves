@@ -176,8 +176,11 @@ export interface ReviewStandingRequest {
   readonly candidateHeadSha: string;
 }
 
-/** `failed`: some receipt on the attempt's assessment at the head still fails it. `unreadable` is never `clear`. */
-export type ReviewStandingResult = { readonly outcome: 'clear' | 'failed' | 'unreadable' };
+/**
+ * `failed`: some receipt on the attempt's assessment at the head still fails it. `missing`: the attempt has no
+ * assessment. Neither it nor `unreadable` is `clear`.
+ */
+export type ReviewStandingResult = { readonly outcome: 'clear' | 'failed' | 'missing' | 'unreadable' };
 
 /**
  * KF-33b2: the conductor's out-of-scope dispositions for one failed review
