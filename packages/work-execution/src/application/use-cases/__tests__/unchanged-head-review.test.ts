@@ -69,9 +69,10 @@ interface Options {
   readonly receiptRead?: 'read' | 'throws' | 'missing';
   /**
    * An attempt before the first one, never collected and without an assessment. `idle`: the journal shows that the
-   * next attempt was prepared right after it. `gated`: a gate entry lies in between.
+   * next attempt was prepared right after it. `gated`: a gate entry lies in between. `unprepared`: as `idle`,
+   * without the attempt's own prepare entry.
    */
-  readonly extraAttempt?: 'idle' | 'gated';
+  readonly extraAttempt?: 'idle' | 'gated' | 'unprepared';
   /** Every review requested from the conductor raises a blocker. */
   readonly newBlocker?: boolean;
 }
@@ -289,7 +290,7 @@ async function scenario(options: Options = {}) {
       await append(laneRunIntentEntry(newUlid(), RUN_ID, built.key, attemptId, NOW));
       await append(laneRunResultEntry(newUlid(), RUN_ID, built.key, 'completed', 'prepared', NOW));
     };
-    await prepared(1, 'attempt-0');
+    if (options.extraAttempt !== 'unprepared') await prepared(1, 'attempt-0');
     if (options.extraAttempt === 'gated') await step(stepKey(0, 'gate', OTHER_HEAD), 'gate-failed');
     await prepared(2, 'attempt-1');
   }
@@ -426,6 +427,7 @@ describe('a fix round that changed nothing (unchanged head)', () => {
     ['the earlier assessment cannot be read', { receiptRead: 'read' }, { receiptRead: 'throws' }],
     ['the earlier assessment at the head is missing', { receiptRead: 'read' }, { receiptRead: 'missing' }],
     ['an attempt without an assessment got as far as a gate', { extraAttempt: 'idle' }, { extraAttempt: 'gated' }],
+    ['the prepare entry of an attempt without an assessment is gone', { extraAttempt: 'idle' }, { extraAttempt: 'unprepared' }],
   ])('asks for the review, but not when %s', async (_name, asks, stops) => {
     const asked = await scenario(asks);
     await firstSlowFailure(asked);

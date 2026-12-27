@@ -447,9 +447,10 @@ async function reviewOwedAt(
 }
 
 /**
- * Whether the journal shows that the attempt never came as far as an assessment: no gate, review or accept entry
- * from the prepare entry that names it (the run's start, for the first attempt) to the prepare entry that names the
- * next one. A prepare entry that is not there, or an entry that cannot be read, proves nothing.
+ * Whether the journal shows that the attempt never came as far as an assessment: its own prepare entry and the next
+ * attempt's are there, exactly once and in this order, and no gate, review or accept entry lies before the second
+ * one (for a later attempt: between the two). A missing or repeated prepare entry, or an entry that cannot be read,
+ * proves nothing.
  */
 function neverAssessed(
   record: LaneRunRecord,
@@ -457,18 +458,20 @@ function neverAssessed(
   attemptId: string,
 ): boolean {
   const own = entries.filter((entry) => entry.runId === record.runId);
-  const preparedAt = (id: string | undefined): number =>
-    own.findIndex((entry) => {
+  const preparedAt = (id: string | undefined): number => {
+    const found = own.flatMap((entry, at) => {
       const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
-      return id !== undefined && entry.mintedId === id && parsed?.kind === 'step' && parsed.step === 'prepare';
+      return id !== undefined && entry.mintedId === id && parsed?.kind === 'step' && parsed.step === 'prepare' ? [at] : [];
     });
+    return found.length === 1 ? (found[0] ?? -1) : -1;
+  };
   const index = record.attemptIds.indexOf(attemptId);
-  const from = index === 0 ? 0 : preparedAt(attemptId);
+  const from = preparedAt(attemptId);
   const to = preparedAt(record.attemptIds[index + 1]);
   if (index < 0 || from < 0 || to < from) {
     return false;
   }
-  return own.slice(from, to).every((entry) => {
+  return own.slice(index === 0 ? 0 : from, to).every((entry) => {
     const parsed = entry.key === null ? null : parseLaneRunKey(entry.key);
     return parsed !== null && !(parsed.kind === 'step' && ASSESSED_STEPS.has(parsed.step));
   });
