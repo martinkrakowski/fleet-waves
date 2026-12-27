@@ -709,6 +709,67 @@ function patchPathRefusal(patchPath: unknown, worktreePath: string): 'invalid-re
   return null;
 }
 
+/** True only for one absolute physical path line, as `resolvePhysicalPath` decodes it. */
+function isPhysicalPathLine(value: string | null): value is string {
+  return value !== null && value.startsWith('/') && !/[\n\r\0]/.test(value);
+}
+
+/**
+ * Require a regular, non-symlink patch file whose physically resolved parent
+ * is outside the physically resolved worktree. Returns the physical parent for
+ * the exact diff generator, or null when any check fails or throws.
+ */
+async function regularPatchOutsideWorktree(
+  executor: CommandExecutorPort,
+  patchPath: string,
+  worktreePath: string,
+): Promise<string | null> {
+  const regular = await executor.run(
+    ['sh', '-c', '[ -f "$1" ] && [ ! -L "$1" ]', 'fleet-patch-file', patchPath],
+    { timeoutMs: GIT_TIMEOUT_MS },
+  );
+  if (regular.exitCode !== 0 || regular.error !== undefined) {
+    return null;
+  }
+  const physicalRoot = await resolvePhysicalPath(executor, worktreePath, GIT_TIMEOUT_MS);
+  const physicalParent = await resolvePhysicalPath(executor, path.dirname(patchPath), GIT_TIMEOUT_MS);
+  if (
+    !isPhysicalPathLine(physicalRoot) ||
+    !isPhysicalPathLine(physicalParent) ||
+    physicalParent === physicalRoot ||
+    physicalParent.startsWith(`${physicalRoot}/`)
+  ) {
+    return null;
+  }
+  if (!(await physicalParentOutsideWorktree(executor, worktreePath, physicalParent))) {
+    return null;
+  }
+  return physicalParent;
+}
+
+/**
+ * Compare the physical parent with the worktree's physical root on the host,
+ * where trailing spaces in a directory name survive the command boundary.
+ */
+async function physicalParentOutsideWorktree(
+  executor: CommandExecutorPort,
+  worktreePath: string,
+  physicalParent: string,
+): Promise<boolean> {
+  const containment = await executor.run(
+    [
+      'sh',
+      '-c',
+      'root=$(cd -- "$1" && pwd -P) || exit 1; case "$2" in "$root"|"$root"/*) exit 1;; esac',
+      'fleet-patch-outside',
+      worktreePath,
+      physicalParent,
+    ],
+    { timeoutMs: GIT_TIMEOUT_MS },
+  );
+  return containment.exitCode === 0 && containment.error === undefined;
+}
+
 /**
  * Hardening overrides for recovery git commands (plan GB3): ignore repo fsmonitor,
  * hooks, external diff drivers, prefixes and colors.
@@ -2617,38 +2678,58 @@ export class WorkspaceAdapter implements WorkspacePort {
     return { outcome: 'preserved', patchPath, patchBytes };
   }
 
-  /**
-   * GB3: verify that one preserved patch matches the worktree
-   * (`git apply --check -R <patchPath>`).
-   */
-  async verifySavedPatch(request: VerifySavedPatchRequest): Promise<boolean> {
+  /** The shared executor, trusted clone and physical patch parent for both saved-patch verifications. */
+  private async checkedSavedPatch(
+    request: VerifySavedPatchRequest,
+  ): Promise<{ readonly executor: CommandExecutorPort; readonly physicalParent: string } | null> {
     if (worktreeRootRefusal(request.worktreePath) !== null) {
-      return false;
+      return null;
     }
     if (patchPathRefusal(request.patchPath, request.worktreePath) !== null) {
-      return false;
+      return null;
     }
     let executor: CommandExecutorPort;
     try {
       executor = this.executorFor(request.recordedHost);
     } catch {
-      return false;
+      return null;
     }
     const configCheck = await checkCloneConfigTrusted(executor, request.worktreePath, GIT_TIMEOUT_MS);
     if (configCheck.outcome !== 'trusted') {
+      return null;
+    }
+    const physicalParent = await regularPatchOutsideWorktree(executor, request.patchPath, request.worktreePath);
+    if (physicalParent === null) {
+      return null;
+    }
+    return { executor, physicalParent };
+  }
+
+  /**
+   * GB3: verify that one preserved patch matches the worktree
+   * (`git apply --check -R <patchPath>`). Requires the same physical patch path
+   * checks as `verifySavedPatchExact` before the apply check runs.
+   */
+  async verifySavedPatch(request: VerifySavedPatchRequest): Promise<boolean> {
+    try {
+      const checked = await this.checkedSavedPatch(request);
+      if (checked === null) {
+        return false;
+      }
+      const result = await checked.executor.run(
+        pinnedLocalGitArgv(request.worktreePath, [
+          ...RECOVERY_GIT_CONFIG,
+          'apply',
+          '--check',
+          '-R',
+          request.patchPath,
+        ]),
+        { timeoutMs: GIT_TIMEOUT_MS },
+      );
+      return result.exitCode === 0 && result.error === undefined;
+    } catch {
       return false;
     }
-    const result = await executor.run(
-      pinnedLocalGitArgv(request.worktreePath, [
-        ...RECOVERY_GIT_CONFIG,
-        'apply',
-        '--check',
-        '-R',
-        request.patchPath,
-      ]),
-      { timeoutMs: GIT_TIMEOUT_MS },
-    );
-    return result.exitCode === 0 && result.error === undefined;
   }
 
   /**
@@ -2663,34 +2744,12 @@ export class WorkspaceAdapter implements WorkspacePort {
    */
   async verifySavedPatchExact(request: VerifySavedPatchRequest): Promise<boolean> {
     try {
-      if (worktreeRootRefusal(request.worktreePath) !== null) {
+      const checked = await this.checkedSavedPatch(request);
+      if (checked === null) {
         return false;
       }
-      if (patchPathRefusal(request.patchPath, request.worktreePath) !== null) {
-        return false;
-      }
-      let executor: CommandExecutorPort;
-      try {
-        executor = this.executorFor(request.recordedHost);
-      } catch {
-        return false;
-      }
-      const configCheck = await checkCloneConfigTrusted(executor, request.worktreePath, GIT_TIMEOUT_MS);
-      if (configCheck.outcome !== 'trusted') {
-        return false;
-      }
-      const regular = await executor.run(
-        ['sh', '-c', '[ -f "$1" ] && [ ! -L "$1" ]', 'fleet-patch-file', request.patchPath],
-        { timeoutMs: GIT_TIMEOUT_MS },
-      );
-      if (regular.exitCode !== 0 || regular.error !== undefined) {
-        return false;
-      }
-      const physicalParent = await resolvePhysicalPath(executor, path.dirname(request.patchPath), GIT_TIMEOUT_MS);
-      if (physicalParent === null) {
-        return false;
-      }
-      const generated = await generateWorktreeDiff(executor, physicalParent, request.worktreePath);
+      const executor = checked.executor;
+      const generated = await generateWorktreeDiff(executor, checked.physicalParent, request.worktreePath);
       if (generated.outcome !== 'diff') {
         return false;
       }

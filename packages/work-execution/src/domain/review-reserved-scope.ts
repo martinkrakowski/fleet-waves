@@ -1,13 +1,13 @@
 /**
  * What a code review or a pre-merge review is told about the brief: the parts
  * the brief reserves for other units, the files it owns, its one input
- * boundary line and its goal. Nothing else of the brief is passed on, so the review stays
+ * boundary line, its one bounded bytes line and its goal. Nothing else of the brief is passed on, so the review stays
  * independent of it.
  *
  * The brief marks the parts with one section, `## Deferred`, holding one list
  * item per part (`- <part> -> <unit>`). A brief may also leave work out in a
  * sentence of its `## Goal`, so that section is carried too. A brief with none
- * of the three yields no extract and the review runs without one. The caller passes the digest-verified frozen brief, never lane output.
+ * of these yields no extract and the review runs without one. The caller passes the digest-verified frozen brief, never lane output.
  */
 
 import { isTruncatedOriginalBrief } from './lane-run-handover.js';
@@ -25,6 +25,16 @@ export interface ReviewReservedScope {
    */
   readonly inputBoundary?: string;
   /**
+   * The one `- Bounded bytes: …` bullet of the `## Hostile input` section, on
+   * one line and without its list marker, outside code fences. Absent when the
+   * brief has no such bullet, an empty one, one that goes on below its first
+   * line, one with an invisible character, or one over
+   * `MAX_REVIEW_BOUNDED_BYTES_LENGTH` characters, and when a second line of the
+   * brief, in any section, names bounded bytes in any form. It is never truncated, and like
+   * the goal it is absent when a fix-round handover cut the brief.
+   */
+  readonly boundedBytes?: string;
+  /**
    * The `## Goal` section on one line, outside code fences. Absent when the
    * brief has no such section, more than one, or one over
    * `MAX_REVIEW_GOAL_LENGTH` characters; it is never truncated, because a cut
@@ -38,6 +48,12 @@ export interface ReviewReservedScope {
 export const RESERVED_PARTS_HEADING = '## Deferred';
 /** The heading that opens the goal; the section ends at the next heading of its level or above. */
 export const GOAL_HEADING = '## Goal';
+/** The heading that opens the hostile-input rules; the section ends at the next heading of its level or above. */
+export const HOSTILE_INPUT_HEADING = '## Hostile input';
+/** Characters of the bounded bytes line; a longer one is not carried. */
+export const MAX_REVIEW_BOUNDED_BYTES_LENGTH = 500;
+/** Characters that do not show in a text; a bounded bytes line that holds one is not carried. */
+export const INVISIBLE_CHARACTER = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/u;
 /** Characters of the goal on one line; a longer goal is not carried. */
 export const MAX_REVIEW_GOAL_LENGTH = 2000;
 export const MAX_RESERVED_PARTS = 10;
@@ -52,6 +68,10 @@ const LIST_ITEM = /^[-*] +(\S.*)$/;
 const NO_PART = /^(?:nothing|none|n\/a)\.?$/i;
 /** The line of a brief that declares what hostile input the change handles. */
 const INPUT_BOUNDARY_LINE = /^(?:Input-boundary|Hostile-input-override):/;
+
+const BOUNDED_BYTES_LABEL = 'Bounded bytes:';
+const BOUNDED_BYTES_ITEM = /^[-*] +(Bounded bytes:[^]*)$/;
+const ANY_ITEM_OR_HEADING = /^(?:[-*] |#{1,6} )/;
 
 /** At most `max` one-line entries of at most `MAX_RESERVED_LINE_LENGTH` characters; a last entry counts the rest. */
 function bounded(entries: readonly string[], max: number): readonly string[] {
@@ -136,6 +156,52 @@ function inputBoundaryOf(prose: string): string | undefined {
   return repeated || found === undefined || found.length > MAX_RESERVED_LINE_LENGTH ? undefined : found;
 }
 
+/** Whether `line` still belongs to the list item above it: an indented line, or one with no empty line in between. */
+function continuesItem(line: string, previous: string): boolean {
+  return line.trim() !== '' && (/^\s/.test(line) || previous.trim() !== '');
+}
+
+/** Whether the letters of `line` hold the words "bounded bytes" anywhere, in any markup, spacing or letter case. */
+function namesBoundedBytes(line: string): boolean {
+  return line.toLowerCase().replace(/[^a-z]/g, '').includes('boundedbytes');
+}
+
+/**
+ * The one bounded bytes bullet of the brief, or undefined (see
+ * `ReviewReservedScope.boundedBytes`). A bullet that goes on below its first
+ * line is not carried: its first line alone could lack the words that limit it.
+ */
+function boundedBytesOf(prose: string): string | undefined {
+  if (isTruncatedOriginalBrief(prose)) {
+    return undefined;
+  }
+  let found = '';
+  let count = 0;
+  let inSection = false;
+  let inItem = false;
+  let continued = false;
+  let previous = '';
+  linesOutsideFences(prose, (line) => {
+    if (SECTION_HEADING.test(line)) {
+      inSection = line.trimEnd() === HOSTILE_INPUT_HEADING;
+    }
+    if (namesBoundedBytes(line)) {
+      count += 1;
+    }
+    if (ANY_ITEM_OR_HEADING.test(line)) {
+      const item = inSection ? BOUNDED_BYTES_ITEM.exec(line)?.[1] : undefined;
+      inItem = item !== undefined;
+      found = item ?? found;
+    } else if (inItem) {
+      continued ||= continuesItem(line, previous);
+    }
+    previous = line;
+  });
+  const text = found.replace(/[\s\p{Cc}]+/gu, ' ').trim();
+  const usable = found !== '' && count === 1 && !continued && !INVISIBLE_CHARACTER.test(found) && text !== BOUNDED_BYTES_LABEL;
+  return usable && text.length <= MAX_REVIEW_BOUNDED_BYTES_LENGTH ? text : undefined;
+}
+
 /** The text of the brief's one `## Goal` section on one line, or undefined (see `ReviewReservedScope.goal`). */
 function goalOf(prose: string): string | undefined {
   if (isTruncatedOriginalBrief(prose)) {
@@ -156,15 +222,16 @@ function goalOf(prose: string): string | undefined {
   return sections !== 1 || goal === '' || goal.length > MAX_REVIEW_GOAL_LENGTH ? undefined : goal;
 }
 
-/** The extract of a verified brief, or undefined when the brief has no reserved part, boundary line or goal. */
+/** The extract of a verified brief, or undefined when the brief has no reserved part, boundary line, bounded bytes line or goal. */
 export function reviewReservedScopeOf(
   prose: string,
   manifest: Readonly<Record<string, unknown>>,
 ): ReviewReservedScope | undefined {
   const parts = reservedPartsOf(prose);
   const inputBoundary = inputBoundaryOf(prose);
+  const boundedBytes = boundedBytesOf(prose);
   const goal = goalOf(prose);
-  if (parts.length === 0 && inputBoundary === undefined && goal === undefined) {
+  if (parts.length === 0 && inputBoundary === undefined && boundedBytes === undefined && goal === undefined) {
     return undefined;
   }
   const declared = manifest.ownedPaths;
@@ -173,6 +240,7 @@ export function reviewReservedScopeOf(
     reservedParts: bounded(parts, MAX_RESERVED_PARTS),
     ownedPaths: bounded(owned, MAX_RESERVED_OWNED_PATHS),
     ...(inputBoundary !== undefined ? { inputBoundary } : {}),
+    ...(boundedBytes !== undefined ? { boundedBytes } : {}),
     ...(goal !== undefined ? { goal } : {}),
   };
 }

@@ -447,6 +447,62 @@ describe('InvariantSnapshotAdapter probes', () => {
     expect((await read(build().adapter)).scheduledJobs).toEqual(UNAVAILABLE);
   });
 
+  it('the snapshot carries the state and times of the stored advisories', async () => {
+    const rows = [
+      { state: 'open', openedAtIso: '2026-12-02T10:00:00.000Z', actingAtIso: null },
+      { state: 'acting', openedAtIso: '2026-12-02T09:00:00.000Z', actingAtIso: '2026-12-02T11:00:00.000Z' },
+    ];
+    const { adapter } = build({ readers: { advisoryAge: async () => rows } });
+    expect((await read(adapter)).advisoryAge).toEqual(rows);
+  });
+
+  it('advisoryAge is unavailable when its reader is absent, throws, or answers another shape', async () => {
+    expect((await read(build().adapter)).advisoryAge).toEqual(UNAVAILABLE);
+    const throwing = build({
+      readers: {
+        advisoryAge: async () => {
+          throw new Error('unreadable');
+        },
+      },
+    });
+    expect((await read(throwing.adapter)).advisoryAge).toEqual(UNAVAILABLE);
+    const malformed = build({ readers: { advisoryAge: async () => ({ rows: [] }) } });
+    expect((await read(malformed.adapter)).advisoryAge).toEqual(UNAVAILABLE);
+    for (const rows of [
+      [{ state: 'open', openedAtIso: '2026-12-02T10:00:00.000Z' }],
+      [{ state: 'other', openedAtIso: '2026-12-02T10:00:00.000Z', actingAtIso: null }],
+      [{ state: 'open', openedAtIso: 'not-a-time', actingAtIso: null }],
+      [{ state: 'open', openedAtIso: '2026-12-02T10:00:00.000Z', actingAtIso: 'not-a-time' }],
+      [{ state: 'open', openedAtIso: '2026-12-02T10:00:00.000Z', actingAtIso: null, text: 'private' }],
+    ]) {
+      const invalid = build({ readers: { advisoryAge: async () => rows } });
+      expect((await read(invalid.adapter)).advisoryAge).toEqual(UNAVAILABLE);
+    }
+  });
+
+  it('accepts 512 advisory rows and refuses more', async () => {
+    const row = { state: 'open', openedAtIso: '2026-12-02T10:00:00.000Z', actingAtIso: null };
+    const accepted = build({ readers: { advisoryAge: async () => Array.from({ length: 512 }, () => row) } });
+    expect((await read(accepted.adapter)).advisoryAge).toHaveLength(512);
+    const refused = build({ readers: { advisoryAge: async () => Array.from({ length: 513 }, () => row) } });
+    expect((await read(refused.adapter)).advisoryAge).toEqual(UNAVAILABLE);
+  });
+
+  it('does not invoke an accessor in a malformed advisory reading', async () => {
+    let reads = 0;
+    const row = { state: 'open', openedAtIso: '2026-12-02T10:00:00.000Z', actingAtIso: null };
+    Object.defineProperty(row, 'actingAtIso', {
+      enumerable: true,
+      get: () => {
+        reads += 1;
+        return null;
+      },
+    });
+    const { adapter } = build({ readers: { advisoryAge: async () => [row] } });
+    expect((await read(adapter)).advisoryAge).toEqual(UNAVAILABLE);
+    expect(reads).toBe(0);
+  });
+
   it('forwards the defaultBranchCi reader answer under its own key', async () => {
     const answer = { baseBranch: 'main', headSha: '0123456789abcdef0123456789abcdef01234567', state: 'red' };
     const snap = await read(build({ readers: { defaultBranchCi: async () => answer } }).adapter);
@@ -633,7 +689,7 @@ describe('InvariantSnapshotAdapter refusals', () => {
       const snap = await read(adapter, deadline);
       for (const value of Object.values(snap)) expect(value).toEqual(UNAVAILABLE);
       expect(snap.activeRunsBacklog).toEqual(UNAVAILABLE);
-      expect(Object.keys(snap)).toHaveLength(21);
+      expect(Object.keys(snap)).toHaveLength(22);
       expect(executor.calls).toHaveLength(0);
     }
   });

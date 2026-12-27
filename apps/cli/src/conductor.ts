@@ -31,7 +31,6 @@
 
 import { constants as fsConstants, mkdtempSync, readFileSync, rmSync, type Dirent } from 'node:fs';
 import {
-  copyFile as fsCopyFile,
   lstat as fsLstat,
   mkdir as fsMkdir,
   open as fsOpen,
@@ -42,6 +41,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { types } from 'node:util';
 
 import {
@@ -159,7 +159,7 @@ export interface ConductorCliOptions {
     mode: 'live' | 'dry-run',
     options: { readonly maxActiveRuns: number; readonly passConcurrency?: number },
   ) => ConductorDriver;
-  /** Test seam for the dry-run's scratch copy (production uses fs.promises.copyFile). */
+  /** Test seam for the dry-run's scratch copy (production copies from a checked file descriptor). */
   readonly copyFile?: (source: string, destination: string) => Promise<void>;
   /**
    * Test seam for the dry-run's `journal/` copy, awaited after an entry is opened and inspected and
@@ -2220,6 +2220,48 @@ function isEnoent(error: unknown): boolean {
 }
 
 /**
+ * Copy one dry-run state store from a descriptor that cannot follow a symbolic link. `O_NONBLOCK`
+ * keeps a FIFO from blocking the open; `fstat` then refuses any descriptor that is not a regular
+ * file. Only the open of the source may report a missing file: a later failure never surfaces as
+ * ENOENT, which the caller would skip, leaving a partial copy to be read as a whole one.
+ */
+async function copyDryRunStoreFile(source: string, destination: string): Promise<void> {
+  const sourceFile = await fsOpen(
+    source,
+    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+  );
+  try {
+    await streamDryRunStoreFile(sourceFile, destination);
+  } catch (error: unknown) {
+    throw new Error('the dry-run state store could not be copied', { cause: error });
+  } finally {
+    await sourceFile.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Stream the opened store into a scratch file created exclusively, one chunk at a time, so no store
+ * is held in memory whole. There is no size limit; bytes appended after the `fstat` are left out.
+ */
+async function streamDryRunStoreFile(sourceFile: FileHandle, destination: string): Promise<void> {
+  const stat = await sourceFile.stat();
+  if (!stat.isFile()) {
+    throw new Error('the dry-run state store source is not a regular file');
+  }
+  const destinationFile = await fsOpen(destination, 'wx');
+  try {
+    if (stat.size > 0) {
+      await pipeline(
+        sourceFile.createReadStream({ start: 0, end: stat.size - 1 }),
+        destinationFile.createWriteStream(),
+      );
+    }
+  } finally {
+    await destinationFile.close();
+  }
+}
+
+/**
  * Copy the regular files of `<stateDir>/journal/` into `<scratch>/journal/`. A missing `journal/` is a
  * legacy state directory and copies nothing. Returns false (refuse) for a symlinked or non-directory
  * `journal/`, a symlink or non-regular entry inside it, or any read, create or copy error other than
@@ -2492,7 +2534,7 @@ async function dryRunCommand(
       // Synchronous, so no signal can land between the directory's creation and its being tracked.
       const scratch = mkdtempSync(join(tmpdir(), 'fleet-v2-conductor-dry-run-'));
       scratchDir = scratch;
-      const copyFile = options.copyFile ?? fsCopyFile;
+      const copyFile = options.copyFile ?? copyDryRunStoreFile;
       for (const file of DRY_RUN_STORE_FILES) {
         const source = join(options.stateDir, file);
         try {
