@@ -93,6 +93,30 @@ describe("Conductor source wiring", () => {
     expect(readOnly).not.toContain("fetch(");
   });
 
+  it("keeps the findings panel read-only", () => {
+    const panel = read("components", "reaper-findings-panel.tsx");
+    expect(panel).not.toContain("AlertBox");
+    expect(panel).not.toContain("onConfirm");
+    expect(panel).not.toContain("fetch(");
+    expect(panel).toContain("read-only");
+    expect(panel).toContain("conductor reap");
+    // The action filter is an immediate view control, never a write action.
+    expect(panel).toContain("useState");
+    expect(panel).toContain("reaper findings action filter");
+    // The three states stay distinct: unreadable, none, listed.
+    expect(panel).toContain('findings.store === "unreadable"');
+    expect(panel).toContain("No open reaper findings.");
+    expect(panel).toContain("<Table");
+    expect(panel).toContain("findings.truncated");
+  });
+
+  it("wires the findings panel into the conductor page", () => {
+    expect(client).toContain("ReaperFindingsPanel");
+    expect(client).toContain("findings={data.findings}");
+    expect(live).toContain("parseReaperFindingsEnvelope");
+    expect(live).toContain("findings: ReaperFindingsView");
+  });
+
   it("keeps the control surfaces free of raw links and reads", () => {
     const controls = [client, board, halt, runStop].join("\n");
     expect(controls).not.toContain("fetch(");
