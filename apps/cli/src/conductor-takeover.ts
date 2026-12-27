@@ -3,9 +3,10 @@
  *
  * The command is read-only. It creates no worktree or handover file, records nothing and takes no
  * lock. The durable stores own their full record decoding; this command reuses those decoded
- * values and applies the attempt record's own reader once. A store that refuses a record answers
- * `unknown` with `store-unreadable`. The command arguments are plain text parsed once at this
- * boundary: anything other than exactly `--run <id>` is a usage error.
+ * values and applies the attempt record's own reader once. It plans only from a record whose every
+ * key the reader kept and whose every commit is a full git object id: a record it cannot read
+ * answers `unknown` with `store-unreadable`. The command arguments are plain text parsed once at
+ * this boundary: anything other than exactly `--run <id>` is a usage error.
  */
 
 import { join } from 'node:path';
@@ -51,6 +52,17 @@ const HANDOVER_TRUNCATION_LINE = 'Handover truncated at the 8000-character limit
 
 /** A clone is looked up only by an own, non-reserved host key. */
 const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/**
+ * A commit the plan may name: a full git object id (SHA-1 or SHA-256), never a revision
+ * expression such as `HEAD~`, never an abbreviation and never an unbounded string.
+ */
+const COMMIT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** Whether the text is a full git object id, so it names exactly one commit. */
+function isCommitId(value: string): boolean {
+  return COMMIT_ID_PATTERN.test(value);
+}
 
 export type TakeoverRefusalReason =
   | 'not-found'
@@ -217,16 +229,31 @@ function cloneOf(profile: ProjectProfileView, host: string): { readonly path: st
   return { path, worktreeRoot };
 }
 
-function attemptPlans(attempts: readonly AttemptRecord[]): TakeoverAttemptPlan[] {
-  return attempts.map((attempt) => {
-    const commits = attempt.artifacts?.commitsSinceBase ?? [];
-    return {
+/**
+ * The attempts and their commits, when every stored commit string names a full git object id.
+ * A stored head that names a revision instead of a commit, or a commit list that carries one,
+ * is a record this command cannot show: the answer is `unknown`, never a plan.
+ */
+function attemptPlans(attempts: readonly AttemptRecord[]): TakeoverDecision<TakeoverAttemptPlan[]> {
+  const plans: TakeoverAttemptPlan[] = [];
+  for (const attempt of attempts) {
+    const artifacts = attempt.artifacts ?? null;
+    if (artifacts !== null) {
+      const namesCommits = isCommitId(artifacts.headCommit)
+        && artifacts.commitsSinceBase.every((commit) => isCommitId(commit));
+      if (!namesCommits) {
+        return reject(unknownStore());
+      }
+    }
+    const commits = artifacts?.commitsSinceBase ?? [];
+    plans.push({
       attemptId: oneLine(attempt.id),
-      headCommit: attempt.artifacts === null ? null : oneLine(attempt.artifacts.headCommit),
-      commits: commits.slice(0, TAKEOVER_MAX_COMMITS_PER_ATTEMPT).map(oneLine),
+      headCommit: artifacts === null ? null : artifacts.headCommit,
+      commits: commits.slice(0, TAKEOVER_MAX_COMMITS_PER_ATTEMPT),
       omittedCommits: Math.max(0, commits.length - TAKEOVER_MAX_COMMITS_PER_ATTEMPT),
-    };
-  });
+    });
+  }
+  return accept(plans);
 }
 
 function findingPlans(run: TakeoverRunFacts): TakeoverFindingPlan[] {
@@ -250,10 +277,14 @@ function pullRequestPlan(answer: ReadPullRequestResult): TakeoverPullRequestPlan
   if (answer.pullRequest.state !== 'open') {
     return { outcome: 'none' };
   }
+  // A pull request whose head is not a git object id cannot be shown as one.
+  if (!isCommitId(answer.pullRequest.headSha)) {
+    return { outcome: 'unknown' };
+  }
   return {
     outcome: 'open',
     number: answer.pullRequest.number,
-    headSha: oneLine(answer.pullRequest.headSha),
+    headSha: answer.pullRequest.headSha,
     headRef: oneLine(answer.pullRequest.headRef),
     baseRef: oneLine(answer.pullRequest.baseRef),
   };
@@ -443,12 +474,13 @@ export function planTakeover(facts: TakeoverFacts): TakeoverPlanResult {
   if (!attempts.ok) {
     return attempts.result;
   }
-  const collected = newestCollectedAttempt(attempts.value);
-  if (collected === null) {
-    return refuse('no-commit');
+  const attemptPlan = attemptPlans(attempts.value);
+  if (!attemptPlan.ok) {
+    return attemptPlan.result;
   }
-  const lastCommit = collected.artifacts?.headCommit;
-  if (lastCommit === undefined || lastCommit === '') {
+  const collected = newestCollectedAttempt(attempts.value);
+  const lastCommit = collected?.artifacts?.headCommit ?? null;
+  if (collected === null || lastCommit === null) {
     return refuse('no-commit');
   }
   const host = hostDecision(collected);
@@ -469,9 +501,8 @@ export function planTakeover(facts: TakeoverFacts): TakeoverPlanResult {
   }
   const worktreePath = oneLine(join(clone.value.worktreeRoot, branchName.replaceAll('/', '-')));
   const findings = findingPlans(run.value);
-  const attemptPlan = attemptPlans(attempts.value);
   const briefPath = collected.briefPackagePath === null ? null : oneLine(collected.briefPackagePath);
-  const handover = boundedHandover(handoverLines(order.value.id, briefPath, findings, attemptPlan));
+  const handover = boundedHandover(handoverLines(order.value.id, briefPath, findings, attemptPlan.value));
   const baseBranch = resolveWorkOrderBaseBranch(order.value);
   const workOrderId = oneLine(order.value.id);
   const latestAttempt = attempts.value[attempts.value.length - 1] ?? collected;
@@ -482,13 +513,13 @@ export function planTakeover(facts: TakeoverFacts): TakeoverPlanResult {
     workOrderId,
     host: oneLine(host.value),
     clone: oneLine(clone.value.path),
-    lastCommit: oneLine(lastCommit),
+    lastCommit,
     branchName,
     worktreePath,
     briefPath,
     runWorktreePath,
     findings,
-    attempts: attemptPlan,
+    attempts: attemptPlan.value,
     pullRequest: pullRequestPlan(facts.pullRequest),
     handover,
     nextSteps: nextSteps(
@@ -499,7 +530,7 @@ export function planTakeover(facts: TakeoverFacts): TakeoverPlanResult {
       branchName,
       worktreePath,
       runWorktreePath,
-      oneLine(lastCommit),
+      lastCommit,
     ),
   };
 }
@@ -553,6 +584,42 @@ function laneStores(runtime: FleetCliRuntime, stateDir: string): {
   };
 }
 
+/**
+ * Whether every own key the stored attempt carries is a key the domain reader kept. The reader
+ * rebuilds a record of the fields it knows and drops the rest, so a key it dropped is one this
+ * command never validated; the stored record is then not one to plan from. The record was read
+ * through the reader with the proxy detector, so it is plain data by the time its keys are listed.
+ */
+function hasOnlyValidatedKeys(stored: unknown, validated: AttemptRecord): boolean {
+  if (typeof stored !== 'object' || stored === null) {
+    return false;
+  }
+  return Object.keys(stored).every((key) => Object.hasOwn(validated, key));
+}
+
+/**
+ * The run's attempts, each read through the domain reader. A record the reader refuses, one it
+ * could not keep whole, and one that is absent are all records this command cannot plan from.
+ */
+async function readAttempts(
+  attemptReader: (attemptId: string) => Promise<AttemptRecord | null>,
+  attemptIds: readonly string[],
+): Promise<ReadFact<readonly AttemptRecord[]>> {
+  const reads = await Promise.all(attemptIds.map((attemptId) => capture(() => attemptReader(attemptId))));
+  const attempts: AttemptRecord[] = [];
+  for (const attemptRead of reads) {
+    if (attemptRead.outcome !== 'read') {
+      return unreadable();
+    }
+    const decodedAttempt = readAttemptRecord(attemptRead.value, { isProxy: types.isProxy });
+    if (!decodedAttempt.ok || !hasOnlyValidatedKeys(attemptRead.value, decodedAttempt.record)) {
+      return unreadable();
+    }
+    attempts.push(decodedAttempt.record);
+  }
+  return { outcome: 'read', value: attempts };
+}
+
 async function readFacts(runtime: FleetCliRuntime, runId: string, stateDir: string): Promise<TakeoverFacts> {
   const stores = laneStores(runtime, stateDir);
   const runRead = await capture(() => stores.runs.get(runId));
@@ -571,28 +638,14 @@ async function readFacts(runtime: FleetCliRuntime, runId: string, stateDir: stri
     ?? ((attemptId: string) => runtime.execution.attemptRepository.findAttemptById(attemptId));
   const workOrderReader = runtime.execution.readSeatWorkOrder
     ?? ((workOrderId: string) => runtime.execution.workOrderRepository.findWorkOrderById(workOrderId));
-  const [journalRead, workOrderRead, attemptReads] = await Promise.all([
+  const [journalRead, workOrderRead, attempts] = await Promise.all([
     capture(() => stores.journal.listForRun(runId)),
     capture(() => workOrderReader(run.workOrderId)),
-    Promise.all(run.attemptIds.map((attemptId) => capture(() => attemptReader(attemptId)))),
+    readAttempts(attemptReader, run.attemptIds),
   ]);
   const workOrder: TakeoverWorkOrderFacts | null = workOrderRead.outcome === 'read'
     ? workOrderRead.value
     : null;
-  const attempts: AttemptRecord[] = [];
-  let attemptsUnreadable = false;
-  for (const attemptRead of attemptReads) {
-    if (attemptRead.outcome !== 'read') {
-      attemptsUnreadable = true;
-      continue;
-    }
-    const decodedAttempt = readAttemptRecord(attemptRead.value, { isProxy: types.isProxy });
-    if (!decodedAttempt.ok) {
-      attemptsUnreadable = true;
-      continue;
-    }
-    attempts.push(decodedAttempt.record);
-  }
   const profile = workOrder === null
     ? unreadable<ProjectProfileView>()
     : await capture(() => runtime.conductor.profileRead.readProjectProfile(workOrder.projectId));
@@ -600,7 +653,7 @@ async function readFacts(runtime: FleetCliRuntime, runId: string, stateDir: stri
     run: { outcome: 'read', value: run },
     journal: journalRead,
     workOrder: workOrder === null ? unreadable() : { outcome: 'read', value: workOrder },
-    attempts: attemptsUnreadable ? unreadable() : { outcome: 'read', value: attempts },
+    attempts,
     profile,
     pullRequest: await readPullRequest(runtime, run, workOrder),
   };

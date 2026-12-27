@@ -179,7 +179,13 @@ interface SetupOptions {
   readonly profile?: ProjectProfileView | null;
   readonly pullRequest?: ReadPullRequestResult;
   readonly order?: WorkOrderRecord;
-  readonly malformedAttempt?: 'array-like-commits' | 'wrong-head-type' | 'reserved-key';
+  readonly malformedAttempt?:
+    | 'array-like-commits'
+    | 'wrong-head-type'
+    | 'reserved-key'
+    | 'revision-head'
+    | 'revision-in-commit-list'
+    | 'extra-top-level-key';
   readonly malformedOrder?: 'wrong-lane-type' | 'missing-lane';
   readonly failure?: StoreFailure;
 }
@@ -257,6 +263,21 @@ function setup(options: SetupOptions = {}) {
       const reserved = { ...SECOND_ATTEMPT };
       Object.defineProperty(reserved, '__proto__', { value: 'reserved', enumerable: true });
       return reserved as AttemptRecord;
+    }
+    if (options.malformedAttempt === 'revision-head') {
+      return {
+        ...SECOND_ATTEMPT,
+        artifacts: { ...SECOND_ATTEMPT.artifacts, headCommit: 'HEAD~' },
+      } as unknown as AttemptRecord;
+    }
+    if (options.malformedAttempt === 'revision-in-commit-list') {
+      return {
+        ...SECOND_ATTEMPT,
+        artifacts: { ...SECOND_ATTEMPT.artifacts, commitsSinceBase: [SECOND_HEAD, 'HEAD~'] },
+      } as unknown as AttemptRecord;
+    }
+    if (options.malformedAttempt === 'extra-top-level-key') {
+      return { ...SECOND_ATTEMPT, laneNote: 'not a field of the record' } as unknown as AttemptRecord;
     }
     return attempts.get(attemptId) ?? null;
   });
@@ -430,6 +451,9 @@ describe('conductor takeover', () => {
       { malformedAttempt: 'array-like-commits' },
       { malformedAttempt: 'wrong-head-type' },
       { malformedAttempt: 'reserved-key' },
+      { malformedAttempt: 'revision-head' },
+      { malformedAttempt: 'revision-in-commit-list' },
+      { malformedAttempt: 'extra-top-level-key' },
       { malformedOrder: 'wrong-lane-type' },
       { malformedOrder: 'missing-lane' },
     ];
@@ -437,6 +461,38 @@ describe('conductor takeover', () => {
       const answer = await takeover(setup(options).runtime);
       expect(answer.code).toBe(1);
       expect(answer.document).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+    }
+  });
+
+  it('prints no worktree command when the stored head names a revision instead of a commit', async () => {
+    const answer = await takeover(setup({ malformedAttempt: 'revision-head' }).runtime);
+    expect(answer.code).toBe(1);
+    expect(answer.document).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+    expect(answer.stdout).not.toContain('worktree');
+    expect(answer.stdout).not.toContain('HEAD~');
+  });
+
+  it('refuses a stored attempt that carries a key outside the record', async () => {
+    const answer = await takeover(setup({ malformedAttempt: 'extra-top-level-key' }).runtime);
+    expect(answer.code).toBe(1);
+    expect(answer.document).toEqual({ outcome: 'unknown', reason: 'store-unreadable' });
+  });
+
+  it('keeps every printed commit a full git object id', async () => {
+    const answer = await takeover(setup().runtime);
+    expect(answer.code).toBe(0);
+    const commits: string[] = [
+      answer.document.lastCommit,
+      answer.document.pullRequest.headSha,
+      ...answer.document.attempts.flatMap((attempt: { headCommit: string | null; commits: readonly string[] }) => [
+        attempt.headCommit,
+        ...attempt.commits,
+      ]),
+    ].filter((commit): commit is string => commit !== null);
+    expect(commits).toHaveLength(7);
+    for (const commit of commits) {
+      expect(commit).toMatch(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+      expect(commit.length).toBeLessThanOrEqual(64);
     }
   });
 
@@ -658,6 +714,18 @@ describe('conductor takeover', () => {
   it('keeps an unreadable pull request as unknown in an otherwise complete plan', async () => {
     const answer = await takeover(setup({
       pullRequest: { outcome: 'unavailable', reason: 'forge-failed' },
+    }).runtime);
+    expect(answer.code).toBe(0);
+    expect(answer.document.pullRequest).toEqual({ outcome: 'unknown' });
+    expect(answer.document.lastCommit).toBe(SECOND_HEAD);
+  });
+
+  it('answers unknown for a pull request whose head is not a commit id', async () => {
+    const answer = await takeover(setup({
+      pullRequest: {
+        outcome: 'found',
+        pullRequest: { ...OPEN_PULL_REQUEST.pullRequest, headSha: 'HEAD~' },
+      },
     }).runtime);
     expect(answer.code).toBe(0);
     expect(answer.document.pullRequest).toEqual({ outcome: 'unknown' });
