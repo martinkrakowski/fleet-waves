@@ -108,6 +108,18 @@ function listedView(data: RunDetailData & { view: "listed" }) {
   );
 }
 
+function readFailureBanner(
+  tone: "warn" | "danger",
+  title: string,
+  reason: string,
+) {
+  return (
+    <Banner tone={tone} title={title}>
+      <p aria-live="polite">{reason}</p>
+    </Banner>
+  );
+}
+
 function detailBody(data: RunDetailData) {
   switch (data.view) {
     case "listed":
@@ -115,17 +127,9 @@ function detailBody(data: RunDetailData) {
     case "not-found":
       return <EmptyState title="No run is recorded under that id." />;
     case "unknown":
-      return (
-        <Banner tone="warn" title="Run store unreadable">
-          <p>{data.reason}</p>
-        </Banner>
-      );
+      return readFailureBanner("warn", "Run store unreadable", data.reason);
     case "error":
-      return (
-        <Banner tone="danger" title="Read failed">
-          <p>{data.reason}</p>
-        </Banner>
-      );
+      return readFailureBanner("danger", "Read failed", data.reason);
     case "not-configured":
       return (
         <Banner tone="neutral" title="api boundary is not configured">
@@ -142,9 +146,7 @@ export function RunDetail({ data }: { data: RunDetailData }) {
   useAutoRefresh(data.source, data.fallbackReason);
   return (
     <div className={styles.page}>
-      <p className={styles.meta} aria-live="polite">
-        {`read ${data.observedAtIso}`}
-      </p>
+      <p className={styles.meta}>{`read ${data.observedAtIso}`}</p>
       {detailBody(data)}
       <p className={styles.runCardLinks}>
         <Link href="/conductor">back to the run board</Link>
