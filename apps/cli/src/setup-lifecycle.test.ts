@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -68,6 +68,8 @@ function fakeChild(endsOn: readonly string[]): SetupChild & { readonly killed: s
 describe('createTokenDirectory', () => {
   it('writes a mode-600 token into a mode-700 directory', () => {
     const dir = makeDirectory();
+    // Start wider than required, so the mode below comes from the call.
+    chmodSync(dir, 0o755);
     const result = createTokenDirectory(() => dir);
     if (!result.ok) {
       throw new Error(result.message);
@@ -139,6 +141,32 @@ describe('child processes', () => {
     await stopChildren([watchChild(polite, stop), watchChild(stubborn, stop)], 10);
     expect(polite.killed).toEqual(['SIGTERM']);
     expect(stubborn.killed).toEqual(['SIGTERM', 'SIGKILL']);
+  });
+
+  it('returns although a child never reports its end', async () => {
+    const stop = createStopSignal();
+    const silent = fakeChild([]);
+    await stopChildren([watchChild(silent, stop)], 10);
+    expect(silent.killed).toEqual(['SIGTERM', 'SIGKILL']);
+    expect(stop.reason).toBeNull();
+  });
+
+  it('closes the pipe on release while a process of the child still holds it', async () => {
+    const holder = "require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 2000)'], "
+      + "{ detached: true, stdio: ['ignore', 'ignore', 'ignore', 3] }).unref()";
+    const child = defaultSpawn({
+      name: 'web',
+      command: process.execPath,
+      args: ['-e', holder],
+      cwd: root,
+      env: {},
+      stdio: ['ignore', 'ignore', 'ignore', 'pipe'],
+    });
+    const report = child.report as PassThrough;
+    expect(await child.exited).toEqual({ code: 0, signal: null });
+    expect(report.readableEnded).toBe(false);
+    child.release?.();
+    expect(report.destroyed).toBe(true);
   });
 
   it('reads the fourth pipe of a spawned child and its exit code', async () => {
