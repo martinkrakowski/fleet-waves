@@ -1,14 +1,16 @@
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import {
   AttemptRepositoryAdapter,
+  attemptStoreStamp,
   parseVersionedAttemptStateRecord,
 } from '../../adapters/AttemptRepositoryAdapter.adapter.js';
+import { attemptStoreStampOf } from '../sqlite-attempt-rows.js';
 import {
   describeVersionedRecordListStore,
   inspectVersionedRecordListBytes,
@@ -286,7 +288,59 @@ describe('the attempt store marker', () => {
 
     expect((await inDatabase(handle, dir)).map((item) => item.id)).toEqual(['a-1']);
     expect(readFileSync(attemptsFile(dir))).toEqual(formatStoreMarker('attempts', GENERATION));
-    expect(signals).toEqual([null]);
+    expect(signals).toEqual([resolve(attemptsFile(dir))]);
+  });
+
+  it('the store stamp counts rows, sums revisions and keeps the highest rowid', async () => {
+    const dir = stateDir();
+    makeDatabase(dir, { mode: 'database', generation: GENERATION });
+    writeMarker(dir);
+    const adapter = new AttemptRepositoryAdapter({ stateDir: dir });
+
+    expect(await attemptStoreStamp(dir)).toEqual({ mtimeMs: 0, size: 0, ino: 0 });
+    await adapter.saveAttempt(record('a-1'));
+    expect(await attemptStoreStamp(dir)).toEqual({ mtimeMs: 0, size: 1, ino: 1 });
+    await adapter.saveAttempt(record('a-1', { revision: 1, state: 'running' }));
+    expect(await attemptStoreStamp(dir)).toEqual({ mtimeMs: 1, size: 1, ino: 1 });
+    await adapter.saveAttempt(record('a-2'));
+    expect(await attemptStoreStamp(dir)).toEqual({ mtimeMs: 1, size: 2, ino: 2 });
+  });
+
+  it('the store stamp is undefined without a marker and null when the database cannot be read', async () => {
+    const noMarker = stateDir();
+    expect(await attemptStoreStamp(noMarker)).toBeUndefined();
+    writeFileSync(attemptsFile(noMarker), JSON.stringify([record('in-file')]));
+    expect(await attemptStoreStamp(noMarker)).toBeUndefined();
+
+    const missing = stateDir();
+    writeMarker(missing);
+    expect(await attemptStoreStamp(missing)).toBeNull();
+
+    const damaged = stateDir();
+    writeFileSync(databaseFile(damaged), 'not a database', { mode: 0o600 });
+    chmodSync(databaseFile(damaged), 0o600);
+    writeMarker(damaged);
+    expect(await attemptStoreStamp(damaged)).toBeNull();
+  });
+
+  it('the store stamp rejects an answer that is not three non-negative safe integers', () => {
+    expect(attemptStoreStampOf({ size: 2, mtimeMs: 5, ino: 7 })).toEqual({ mtimeMs: 5, size: 2, ino: 7 });
+    const invalid: unknown[] = [
+      null,
+      undefined,
+      [],
+      [0, 0, 0],
+      {},
+      { size: 0, mtimeMs: 0 },
+      { size: 0, mtimeMs: 0, ino: null },
+      { size: '0', mtimeMs: 0, ino: 0 },
+      { size: 0, mtimeMs: -1, ino: 0 },
+      { size: 0, mtimeMs: 0, ino: 1.5 },
+      { size: 0, mtimeMs: 0, ino: Number.MAX_SAFE_INTEGER + 1 },
+    ];
+    for (const answer of invalid) {
+      expect(attemptStoreStampOf(answer), JSON.stringify(answer)).toBeNull();
+    }
   });
 
   it('treats a longer, altered or extended marker as an unreadable file', async () => {
