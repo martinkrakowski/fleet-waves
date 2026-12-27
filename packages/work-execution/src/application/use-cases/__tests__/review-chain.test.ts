@@ -7,6 +7,7 @@ import {
   reviewPinOf,
 } from '../../../domain/chain-records.js';
 import type { ChainRecord } from '../../../domain/chain-records.js';
+import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
 import { telemetryHashInput } from '../../../domain/run-telemetry-ids.js';
 import { REVIEW_CHAIN_REASONS } from '../../ports/in/ReviewChainPort.in-port.js';
 import type { ReviewChainCompleteResult, ReviewChainStartResult } from '../../ports/in/ReviewChainPort.in-port.js';
@@ -26,6 +27,7 @@ import type {
   ReviewRequestResult,
 } from '../../ports/out/ReviewRequestPort.out-port.js';
 import { ReviewChainUseCase } from '../ReviewChainUseCase.use-case.js';
+import { CURRENT_NAME, listedUnderCurrentName } from './merge-queue-two-names-fixture.js';
 
 const BASE_SHA = '0123456789abcdef0123456789abcdef01234567';
 const TIP = 'fedcba9876543210fedcba9876543210fedcba98';
@@ -108,6 +110,7 @@ interface Script {
   links?: readonly Link[];
   listRuns?: 'throw';
   listQueue?: 'throw';
+  queue?: readonly MergeQueueEntryRecord[];
   attemptThrows?: boolean;
   open?: ListOpenPullRequestsByBaseResult | 'throw';
   onList?: () => void;
@@ -252,6 +255,7 @@ function harness(script: Script = {}) {
       async listMergeEntries() {
         calls.push('list-queue');
         if (script.listQueue === 'throw') throw new Error(LEAK);
+        if (script.queue !== undefined) return script.queue;
         return links.flatMap((entry) =>
           entry.pr === null ? [] : entry.queue.map((state, index) => ({ entryId: `e-${entry.pr}-${index}`, pullRequest: entry.pr, state })),
         ) as never;
@@ -362,6 +366,16 @@ describe('start refuses while a link is queued or in progress', () => {
     expect(over.reviews).toHaveLength(0);
     const at = harness({ links: many(50) });
     expect((await at.useCase.startChainReview(startCommand())).outcome).toBe('started');
+  });
+
+  it('link-unsettled while the pull request is still live under the earlier repository name, until that entry ends', async () => {
+    const startWith = async (earlierState: 'queued' | 'dropped') => {
+      const record = { ...startedRecord(), repository: CURRENT_NAME };
+      const { useCase } = harness({ record, queue: await listedUnderCurrentName(11, earlierState) });
+      return useCase.startChainReview(startCommand({ repository: CURRENT_NAME }));
+    };
+    expect(await startWith('queued')).toEqual({ outcome: 'refused', reason: 'link-unsettled' });
+    expect((await startWith('dropped')).outcome).toBe('started');
   });
 
   it('treats a merged entry next to a dropped or superseded one as settled', async () => {
