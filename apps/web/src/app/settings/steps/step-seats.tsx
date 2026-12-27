@@ -104,21 +104,30 @@ function RecommendationPanel({ view, recommending, onRecommend, onApply }: Recom
     null,
     createElement(Button, { disabled: recommending, onClick: () => setPending("recommend"), children: "Recommend again" }),
     recommending && createElement("p", null, "Requesting a recommendation…"),
-    view.kind === "unavailable" &&
+    !recommending &&
+      view.kind === "unavailable" &&
       createElement(Banner, { tone: "danger", title: "The recommendation could not be read" }, view.reason),
-    view.kind === "no-catalogue" &&
+    !recommending &&
+      view.kind === "no-catalogue" &&
       createElement(
         "div",
         null,
         ...view.reasons.map((line, at) => createElement("p", { key: at, role: "alert" }, line)),
         ...view.skipped.map((line, at) => createElement("p", { key: `s${at}` }, line)),
       ),
-    view.kind === "catalogue" &&
+    !recommending &&
+      view.kind === "catalogue" &&
       createElement(
         "div",
         null,
         ...view.seats.map((seat, at) =>
-          createElement("p", { key: `r${at}` }, `${seat.id} (${seat.tool} ${seat.model}): ${view.reasons[seat.id] ?? ""}`),
+          createElement(
+            "p",
+            { key: `r${at}` },
+            `${seat.id} (${seat.tool} ${seat.model}): ${
+              Object.hasOwn(view.reasons, seat.id) ? view.reasons[seat.id] : ""
+            }`,
+          ),
         ),
         ...view.skipped.map((line, at) => createElement("p", { key: `s${at}` }, line)),
         view.changes.length > 0 &&
@@ -154,14 +163,14 @@ function RecommendationPanel({ view, recommending, onRecommend, onApply }: Recom
         "p",
         null,
         pending === "apply"
-          ? "This replaces the seats and chains of the unsaved draft in this browser tab with the recommended catalogue after showing its difference."
+          ? "This makes the seats of the unsaved draft the recommended seats. A seat the recommendation does not name is removed from the draft, and the chains the recommendation names take its order."
           : "This requests a seat catalogue from the setup API and shows its difference from the current seats in this browser tab.",
       ),
       createElement(
         "p",
         null,
         pending === "apply"
-          ? "It writes no installation file, creates no credential, starts no lane or host process, and contacts no host. No live route runs from this control."
+          ? "Settings the draft already holds on seats and chain steps that stay, such as a pause, are kept. It writes no installation file, creates no credential, starts no lane or host process, and contacts no host. No live route runs from this control."
           : "It writes no installation file, creates no credential and starts no lane. A live setup API route serves the recommendation.",
       ),
     ),
@@ -218,7 +227,7 @@ export function StepSeats({
         key: index,
         index,
         seat,
-        reason: reasons[seat.id],
+        reason: Object.hasOwn(reasons, seat.id) ? reasons[seat.id] : undefined,
         violations: matched.byIndex[index] ?? [],
         onPatch: (patch: SeatPatch) => apply(updateSeat(candidate, index, patch)),
       }),
