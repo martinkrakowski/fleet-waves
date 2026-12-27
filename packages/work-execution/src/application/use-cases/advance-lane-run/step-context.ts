@@ -9,7 +9,7 @@ import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../
 import { fenceTokenOf } from '../../../domain/fence-token.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunGateFailure, LaneRunJournalEntryRecord, LaneRunJournalOutcome, LaneRunJournalRefusal } from '../../../domain/lane-run-journal.js';
-import { pendingStopIntentKeys } from '../../../domain/lane-run-journal.js';
+import { LANE_RUN_STOP_INTENT_SCAN_MAX, pendingStopIntentKeys } from '../../../domain/lane-run-journal.js';
 import type { LaneRunParkReason, LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunParkRequest } from '../../ports/out/LaneRunParkNoticePort.out-port.js';
 import type { FindLatestReceiptOfKindResult } from '../../ports/out/ReviewRequestPort.out-port.js';
@@ -102,6 +102,12 @@ async function completeParkedStopIntents(
   try {
     entries = await ctx.deps.runJournal.listForRun(record.runId);
   } catch {
+    return { reason: 'journal-refused' };
+  }
+  // The helper treats an over-bound or non-array journal as empty, which is
+  // indistinguishable from "no stop intent": refuse before releasing or
+  // terminating while a stop intent could still be open.
+  if (!Array.isArray(entries) || entries.length > LANE_RUN_STOP_INTENT_SCAN_MAX) {
     return { reason: 'journal-refused' };
   }
   const keys = pendingStopIntentKeys(entries, record.runId, ctx.deps.isProxy ?? (() => false));

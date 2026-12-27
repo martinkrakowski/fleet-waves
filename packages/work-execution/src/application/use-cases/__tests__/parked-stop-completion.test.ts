@@ -23,7 +23,11 @@ import type { LaneRunRecord, LaneRunParkReason } from '../../../domain/lane-run-
 import { LANE_RUN_PARK_QUALIFIER, LANE_RUN_PARK_REASONS } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { buildLaneRunStepKey, laneRunStopForceKey, laneRunStopKey } from '../../../domain/lane-run-keys.js';
-import { laneRunJournalPendingIntent, laneRunJournalState } from '../../../domain/lane-run-journal.js';
+import {
+  LANE_RUN_STOP_INTENT_SCAN_MAX,
+  laneRunJournalPendingIntent,
+  laneRunJournalState,
+} from '../../../domain/lane-run-journal.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
 import {
   laneRunConductEntry,
@@ -856,5 +860,37 @@ describe('AdvanceLaneRunUseCase completes a pending stop for a parked run (G4k)'
     expect(resultsOf(entries, gracefulStopKey())[0]).toMatchObject({ outcome: 'completed', reasonCode: STOPPED_BY_INTENT });
     expect(laneRunJournalState(entries, RUN_ID)).toBe('stopped');
     expect((await harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+  });
+
+  it('over-bound run journal refuses parked stop completion instead of treating stop intents as closed', async () => {
+    const harness = await parkedStopHarness({ wireWorkOrderRelease: true });
+    await appendStopIntent(harness, 'graceful', NOW);
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    const padded = [
+      ...entries,
+      ...Array.from(
+        { length: LANE_RUN_STOP_INTENT_SCAN_MAX + 1 - entries.length },
+        () => entries[entries.length - 1]!,
+      ),
+    ];
+    const overBoundDeps: AdvanceLaneRunDependencies = {
+      ...harness.deps,
+      runJournal: {
+        append: (entry: LaneRunJournalEntryRecord) => harness.runJournal.append(entry),
+        listForRun: async () => padded,
+        listForKey: (key: string) => harness.runJournal.listForKey(key),
+      },
+    };
+    const refused = await new AdvanceLaneRunUseCase(overBoundDeps).advanceLaneRun({
+      runId: RUN_ID,
+      lease: { holderId: HOLDER, fence: 1 },
+      halted: false,
+      nowIso: LATER,
+    });
+    expect(refused).toEqual({ outcome: 'refused', reason: 'journal-refused' });
+    expect(laneRunJournalState(entries, RUN_ID)).toBe('parked');
+    expect(resultsOf(entries, gracefulStopKey())).toHaveLength(0);
+    expect((await harness.runRepo.get(RUN_ID))?.parked).not.toBeNull();
+    expect(harness.workOrders.get('wo-example-1')).toMatchObject({ state: 'approved', revision: 1 });
   });
 });
