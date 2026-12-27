@@ -19,10 +19,7 @@ import type {
   CommandCompletionReceipt,
 } from '../../../domain/execution-records.js';
 import { AttemptRevisionConflictError } from '../../ports/out/AttemptRepositoryPort.out-port.js';
-import type {
-  ExecutionJournalPort,
-  ReserveCapacityAtomicallyResult,
-} from '../../ports/out/ExecutionJournalPort.out-port.js';
+import type { ReserveCapacityAtomicallyResult } from '../../ports/out/ExecutionJournalPort.out-port.js';
 import type {
   ExecutionRunnerPort,
   RunnerIsolationCapabilities,
@@ -146,7 +143,7 @@ class JournalStore {
     return [];
   }
 
-  async releaseCapacityReservation(attemptId: string, releasedAtIso: string): Promise<boolean> {
+  async releaseCapacityReservation(attemptId: string, _releasedAtIso: string): Promise<boolean> {
     this.released.push(attemptId);
     return this.held.delete(attemptId);
   }
