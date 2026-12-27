@@ -1,250 +1,334 @@
+"use client";
+
 /**
- * The live stream connection of the console page: one place opens the relay's
- * `/live/tail` stream for the page's targets, feeds every frame to the
- * console reducer, retries a refused or unavailable stream with a growing
- * delay, closes the stream only when every target has ended, and follows the
- * tab's visibility. The browser's own reconnect is not relied on: it gives up
- * for good on a refused answer and otherwise reconnects without a delay.
+ * The live stream connection of the console page: the one place that opens the
+ * relay's `/live/tail` stream for the page's targets. It decodes every frame,
+ * keeps the rows, retries a refused or unavailable stream with a growing
+ * delay, closes the stream once every target has ended, and follows the tab's
+ * visibility. The browser's own reconnect is not relied on: it gives up for
+ * good on a refused answer and otherwise reconnects without a growing delay.
+ *
+ * At any time the connection is in exactly one of these places:
+ *
+ * | place       | source | retry timer | phase                    |
+ * | ----------- | ------ | ----------- | ------------------------ |
+ * | following   | one    | none        | `connecting` or `open`   |
+ * | waiting     | none   | one         | `offline`, `unavailable` |
+ * | hidden      | none   | none        | `offline`, `unavailable` |
+ * | ended       | none   | none        | `ended`                  |
+ * | stopped     | none   | none        | nothing is reported      |
+ *
+ * Every way back to `following` sends `reopened`, so an earlier `open` or
+ * `unavailable` never describes the new source, and an event counts only while
+ * its own source is the current one.
  */
 
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
-import {
-  createRetrySchedule,
-  type RetrySchedule,
-} from "../lanes/offline-state";
+import { createRetrySchedule, type RetrySchedule } from "../lanes/offline-state";
 import {
   appendTailEvent,
   buildTailStreamUrl,
+  emptyTailBuffer,
   initialConsoleState,
   isNewSequence,
   parseTailFrame,
   reduceConsoleState,
-  emptyTailBuffer,
   type ConsoleAction,
   type ConsoleState,
   type TailBuffer,
   type TailControlFrame,
   type TailEventFrame,
+  type TailRow,
 } from "./console-view";
+
+/**
+ * The rows and how far they can be trusted. `unknown` carries no buffer, so
+ * nothing can be shown as an empty stream before a stream has answered; an
+ * empty buffer appears only as `live` or `final`, and then no frame was refused.
+ */
+export type ConsoleRows =
+  /** No row is held and nothing says there is none; the phase says why. */
+  | { readonly kind: "unknown" }
+  /** Rows of an earlier connection; the stream is not open now. */
+  | { readonly kind: "last-known"; readonly buffer: TailBuffer }
+  /** The stream is open; `state.runs` names a target that is not running. */
+  | { readonly kind: "live"; readonly buffer: TailBuffer }
+  /** Every target has ended; no row will follow. */
+  | { readonly kind: "final"; readonly buffer: TailBuffer };
+
+export interface ConsoleStreamSnapshot {
+  readonly state: ConsoleState;
+  readonly rows: ConsoleRows;
+}
 
 export interface ConsoleStreamOptions {
   /** The attempt ids the page follows, as `readConsoleTargets` accepted them. */
   readonly targets: readonly string[];
   /** Whether the relay API is configured; without it nothing is opened. */
   readonly configured: boolean;
-  /** Receives the reducer's state after every frame and connection event. */
-  readonly onState: (state: ConsoleState) => void;
+  /** Receives the state together with the rows, first at once and then after every change. */
+  readonly onSnapshot: (snapshot: ConsoleStreamSnapshot) => void;
+}
+
+export interface ConsoleStreamConnection {
+  /** While not following, new rows are counted in `state.newLines`. */
+  readonly setFollowing: (following: boolean) => void;
+  /** Closes the connection for good; nothing is reported afterwards. */
+  readonly stop: () => void;
 }
 
 interface StreamSession {
   readonly targets: readonly string[];
-  readonly onState: (state: ConsoleState) => void;
+  readonly onSnapshot: (snapshot: ConsoleStreamSnapshot) => void;
   readonly schedule: RetrySchedule;
   state: ConsoleState;
+  /** The state last reported; every change goes through a new state. */
+  published: ConsoleState | null;
   buffer: TailBuffer;
+  /** The current source; an event of any other source is ignored. */
   source: EventSource | null;
-  lastEventId: string;
+  /** The id of the last frame received, from which a new source resumes. */
+  cursor: string | null;
+  visible: boolean;
   stopped: boolean;
 }
 
-const isEnded = (state: ConsoleState): boolean => state.phase === "ended";
+function describeRows(state: ConsoleState, buffer: TailBuffer): ConsoleRows {
+  const empty = buffer.rows.length === 0;
+  if (empty && state.malformedFrames > 0) {
+    return { kind: "unknown" };
+  }
+  if (state.phase === "open") {
+    return { kind: "live", buffer };
+  }
+  if (state.phase === "ended") {
+    return { kind: "final", buffer };
+  }
+  return empty ? { kind: "unknown" } : { kind: "last-known", buffer };
+}
 
-function emit(session: StreamSession, action: ConsoleAction): void {
+function startingState(targets: readonly string[], configured: boolean): ConsoleState {
+  const state = reduceConsoleState(initialConsoleState, { type: "configure", configured }, targets);
+  return reduceConsoleState(state, { type: "connect" }, targets);
+}
+
+function apply(session: StreamSession, action: ConsoleAction): void {
   session.state = reduceConsoleState(session.state, action, session.targets);
-  session.onState(session.state);
-}
-
-function closeSource(session: StreamSession): void {
-  if (session.source === null) {
-    return;
-  }
-  session.source.close();
-  session.source = null;
-}
-
-function handleControl(
-  session: StreamSession,
-  frame: TailControlFrame,
-): void {
-  emit(session, {
-    type: "control",
-    control: frame.control,
-    reason: frame.reason,
-    target: frame.target,
-  });
-  if (isEnded(session.state)) {
-    session.schedule.cancel();
-    closeSource(session);
-    return;
-  }
-  if (session.state.phase === "unavailable") {
-    closeSource(session);
-    session.schedule.failed(() => retry(session));
-  }
-}
-
-function handleTail(session: StreamSession, frame: TailEventFrame): void {
-  if (
-    !session.targets.includes(frame.attemptId) ||
-    !isNewSequence(session.buffer, frame)
-  ) {
-    return;
-  }
-  session.buffer = appendTailEvent(session.buffer, frame, session.targets);
-  emit(session, { type: "tail-row" });
-  session.schedule.opened();
-}
-
-function handleFrameEvent(session: StreamSession, event: Event): void {
-  const id = (event as { lastEventId?: unknown }).lastEventId;
-  if (typeof id === "string" && id !== "") {
-    session.lastEventId = id;
-  }
-  const data = (event as { data?: unknown }).data;
-  if (typeof data !== "string") {
-    return;
-  }
-  const parsed = parseTailFrame(event.type, data);
-  if (!parsed.ok) {
-    emit(session, { type: "malformed-frame" });
-    return;
-  }
-  if (parsed.frame.type === "control") {
-    handleControl(session, parsed.frame);
-    return;
-  }
-  handleTail(session, parsed.frame);
-}
-
-function openSource(session: StreamSession): void {
-  if (
-    session.stopped ||
-    session.source !== null ||
-    isEnded(session.state)
-  ) {
-    return;
-  }
-  const url = buildTailStreamUrl(
-    session.targets,
-    session.lastEventId === "" ? null : session.lastEventId,
-  );
-  if (url === null) {
-    return;
-  }
-  const next = new EventSource(url);
-  next.onopen = () => {
-    emit(session, { type: "open" });
-  };
-  next.addEventListener("tail", (event) => handleFrameEvent(session, event));
-  next.addEventListener("control", (event) =>
-    handleFrameEvent(session, event),
-  );
-  next.onerror = () => {
-    emit(session, { type: "stream-dropped" });
-    closeSource(session);
-    session.schedule.failed(() => retry(session));
-  };
-  session.source = next;
-}
-
-function retry(session: StreamSession): void {
-  if (session.stopped || isEnded(session.state)) {
-    return;
-  }
-  emit(session, { type: "reopened" });
-  openSource(session);
-}
-
-function handleVisibilityChange(session: StreamSession): void {
-  if (document.visibilityState !== "visible") {
-    closeSource(session);
-    session.schedule.cancel();
-    return;
-  }
-  if (session.stopped || isEnded(session.state)) {
-    return;
-  }
-  if (session.state.connection === "offline") {
-    emit(session, { type: "reopened" });
-  }
-  openSource(session);
 }
 
 /**
- * Connects the page to the relay's tail stream and returns the function that
- * closes it for good. Without a configured API, without a target, or without
- * an `EventSource` in this environment, nothing is opened and no timer is set.
+ * Reports a changed state. Always the last step of an event, after the source
+ * and the timer are settled, so the receiver may stop the connection from here.
  */
-export function connectConsoleStream(
-  options: ConsoleStreamOptions,
-): () => void {
-  const { targets, configured, onState } = options;
-  const initialState = reduceConsoleState(
-    initialConsoleState,
-    { type: "configure", configured },
-    targets,
-  );
-  if (
-    typeof EventSource === "undefined" ||
-    !configured ||
-    targets.length === 0
-  ) {
-    onState(initialState);
-    return () => {};
+function publish(session: StreamSession): void {
+  if (session.stopped || session.published === session.state) {
+    return;
   }
+  session.published = session.state;
+  session.onSnapshot({ state: session.state, rows: describeRows(session.state, session.buffer) });
+}
 
+function closeSource(session: StreamSession): void {
+  session.source?.close();
+  session.source = null;
+}
+
+function retryLater(session: StreamSession): void {
+  closeSource(session);
+  session.schedule.failed(() => {
+    reopen(session);
+    publish(session);
+  });
+}
+
+function isSameControl(row: TailRow, frame: TailControlFrame): boolean {
+  return (
+    row.type === "control" &&
+    row.control === frame.control &&
+    row.reason === frame.reason &&
+    row.target?.id === frame.target?.id
+  );
+}
+
+/** A reopened stream repeats its controls, and they carry no number to tell them apart. */
+function keepControl(session: StreamSession, frame: TailControlFrame): void {
+  if (!session.buffer.rows.some((row) => isSameControl(row, frame))) {
+    session.buffer = appendTailEvent(session.buffer, frame, session.targets);
+  }
+}
+
+function takeControl(session: StreamSession, frame: TailControlFrame): void {
+  keepControl(session, frame);
+  apply(session, frame);
+  if (session.state.phase === "ended") {
+    closeSource(session);
+  } else if (session.state.phase === "unavailable") {
+    retryLater(session);
+  }
+}
+
+function takeTail(session: StreamSession, frame: TailEventFrame): void {
+  if (!session.targets.includes(frame.attemptId) || !isNewSequence(session.buffer, frame)) {
+    return;
+  }
+  session.buffer = appendTailEvent(session.buffer, frame, session.targets);
+  apply(session, { type: "tail-row" });
+  // Only a new row proves the stream works: a failing one also opens and repeats old rows.
+  session.schedule.opened();
+}
+
+function takeFrame(session: StreamSession, event: MessageEvent<string>): void {
+  if (event.lastEventId !== "") {
+    session.cursor = event.lastEventId;
+  }
+  const parsed = parseTailFrame(event.type, event.data);
+  if (!parsed.ok) {
+    apply(session, { type: "malformed-frame" });
+  } else if (parsed.frame.type === "control") {
+    takeControl(session, parsed.frame);
+  } else {
+    takeTail(session, parsed.frame);
+  }
+}
+
+function openSource(session: StreamSession): void {
+  const url = buildTailStreamUrl(session.targets, session.cursor);
+  if (url === null || typeof EventSource === "undefined") {
+    // Nothing can be opened, so nothing may read as connecting.
+    apply(session, { type: "stream-dropped" });
+    return;
+  }
+  const source = new EventSource(url);
+  session.source = source;
+  const whileCurrent = (change: () => void): void => {
+    if (session.source === source) {
+      change();
+      publish(session);
+    }
+  };
+  const onFrame = (event: MessageEvent<string>): void => whileCurrent(() => takeFrame(session, event));
+  source.addEventListener("tail", onFrame);
+  source.addEventListener("control", onFrame);
+  source.onopen = () => whileCurrent(() => apply(session, { type: "open" }));
+  source.onerror = () =>
+    whileCurrent(() => {
+      apply(session, { type: "stream-dropped" });
+      retryLater(session);
+    });
+}
+
+/** The only way to a second source: every target reports afresh and the rows stay. */
+function reopen(session: StreamSession): void {
+  apply(session, { type: "reopened" });
+  openSource(session);
+}
+
+function suspend(session: StreamSession): void {
+  session.schedule.cancel();
+  closeSource(session);
+  apply(session, { type: "stream-dropped" });
+}
+
+function followVisibility(session: StreamSession): void {
+  const visible = document.visibilityState === "visible";
+  if (visible === session.visible || session.state.phase === "ended") {
+    return;
+  }
+  session.visible = visible;
+  if (visible) {
+    reopen(session);
+  } else {
+    suspend(session);
+  }
+  publish(session);
+}
+
+/**
+ * Connects to the relay's tail stream. Without a configured API or without a
+ * target nothing is opened, now or later, and no timer is set; in a hidden tab
+ * the stream is opened once the tab is shown.
+ */
+export function connectConsoleStream(options: ConsoleStreamOptions): ConsoleStreamConnection {
   const session: StreamSession = {
-    targets,
-    onState,
+    targets: options.targets,
+    onSnapshot: options.onSnapshot,
     schedule: createRetrySchedule(
       (run, delayMs) => window.setTimeout(run, delayMs),
       (timer) => window.clearTimeout(timer),
     ),
-    state: initialState,
+    state: startingState(options.targets, options.configured),
+    published: null,
     buffer: emptyTailBuffer,
     source: null,
-    lastEventId: "",
+    cursor: null,
+    visible: document.visibilityState === "visible",
     stopped: false,
   };
-  const onVisibility = (): void => handleVisibilityChange(session);
+  const onVisibility = (): void => followVisibility(session);
 
-  openSource(session);
-  emit(session, { type: "connect" });
-  openSource(session);
-  document.addEventListener("visibilitychange", onVisibility);
-  return () => {
-    session.stopped = true;
-    document.removeEventListener("visibilitychange", onVisibility);
-    session.schedule.cancel();
-    closeSource(session);
+  if (session.state.phase === "connecting") {
+    document.addEventListener("visibilitychange", onVisibility);
+    if (session.visible) {
+      openSource(session);
+    } else {
+      suspend(session);
+    }
+  }
+  publish(session);
+
+  return {
+    setFollowing: (following) => {
+      apply(session, { type: "follow", following });
+      publish(session);
+    },
+    stop: () => {
+      session.stopped = true;
+      document.removeEventListener("visibilitychange", onVisibility);
+      session.schedule.cancel();
+      closeSource(session);
+    },
   };
 }
 
 export interface UseConsoleStreamOptions {
   readonly targets: readonly string[];
   readonly configured: boolean;
-  readonly onState: (state: ConsoleState) => void;
+}
+
+export interface ConsoleStream extends ConsoleStreamSnapshot {
+  readonly setFollowing: (following: boolean) => void;
 }
 
 /**
- * The console page's connection as a hook: the wrapper keeps the callback in
- * a ref so the connection itself does not restart on every render, and
- * restarts only when the targets or the configuration change.
+ * The connection as a hook. It restarts only when the targets or the
+ * configuration change, and never shows the rows of the previous targets.
  */
-export function useConsoleStream(options: UseConsoleStreamOptions): void {
-  const { targets, configured, onState } = options;
-  const targetsKey = targets.join(",");
-  const onStateRef = useRef(onState);
+export function useConsoleStream(options: UseConsoleStreamOptions): ConsoleStream {
+  const { targets, configured } = options;
+  const key = JSON.stringify({ targets, configured });
+  const [held, setHeld] = useState<{ key: string; snapshot: ConsoleStreamSnapshot } | null>(null);
+  const connection = useRef<ConsoleStreamConnection | null>(null);
+
   useEffect(() => {
-    onStateRef.current = onState;
-  });
-  useEffect(() => {
-    const parsed = targetsKey === "" ? [] : targetsKey.split(",");
-    return connectConsoleStream({
-      targets: parsed,
-      configured,
-      onState: (state) => onStateRef.current(state),
+    const followed = JSON.parse(key) as UseConsoleStreamOptions;
+    const opened = connectConsoleStream({
+      ...followed,
+      onSnapshot: (snapshot) => setHeld({ key, snapshot }),
     });
-  }, [targetsKey, configured]);
+    connection.current = opened;
+    return () => {
+      connection.current = null;
+      opened.stop();
+    };
+  }, [key]);
+
+  const setFollowing = useCallback((following: boolean): void => {
+    connection.current?.setFollowing(following);
+  }, []);
+
+  if (held?.key === key) {
+    return { ...held.snapshot, setFollowing };
+  }
+  return { state: startingState(targets, configured), rows: { kind: "unknown" }, setFollowing };
 }
