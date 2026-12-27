@@ -54,7 +54,8 @@ export function LiveClock({ startMinutes }: { startMinutes: number }) {
     }, 1000);
     return () => clearInterval(timer);
   }, [startMinutes]);
-  const elapsed = clock.startMinutes === startMinutes ? clock.elapsed : 0;
+  const elapsed =
+    clock.startMinutes === usableStartMinutes(startMinutes) ? clock.elapsed : 0;
   return createElement(
     "span",
     { className: `${styles.mono} ${styles.clock}` },
