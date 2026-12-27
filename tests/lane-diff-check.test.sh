@@ -490,7 +490,7 @@ check 'a new copy of the same fixture line beyond the base count fails (KF-27)' 
 git checkout -q -- packages/x/src/fixture.ts
 sed 's/hunter2hunter2/hunter3hunter3/' packages/x/src/fixture.ts > "$T/fx" && cat "$T/fx" > packages/x/src/fixture.ts
 run "$R" --base "$(git rev-parse kf27base)"
-check 'a modified fixture line fails (KF-27)' '[ "$(rc)" = 1 ] && grep -q "^secret-pattern: packages/x/src/fixture.ts:2 (password-assignment)$" "$T/o" && ! grep -q "^baseline-excused:" "$T/o"'
+check 'a modified fixture line fails (KF-27)' '[ "$(rc)" = 1 ] && grep -q "^secret-pattern: packages/x/src/fixture.ts:2 (password-assignment)$" "$T/o" && ! grep -q "^baseline-excused: packages/x/src/fixture.ts:" "$T/o"'
 check 'the modified value is never printed (KF-27)' '! grep -q "hunter3" "$T/o"'
 git checkout -q -- packages/x/src/fixture.ts
 { echo "$fx"; } > packages/x/src/fixture2.ts
@@ -768,6 +768,159 @@ git branch -q -D guardside
 git update-ref -d refs/remotes/origin/main 2>/dev/null || :
 git ls-files --error-unmatch packages/x/src/guard.ts > /dev/null 2>&1 || rm -f packages/x/src/guard.ts
 git symbolic-ref --short HEAD | grep -qx "$cur" || git checkout -q "$cur"
+
+echo '# file names that a tool could read as something else'
+N=$T/names; mkdir -p "$N" && cd "$N" || exit 1
+git init -q . && git config user.email t@example.invalid && git config user.name t
+for n in - a=b.ts -n.ts '(x).ts'; do echo 'line one' > "./$n"; done
+git add . && git -c commit.gpgsign=false commit -q -m names
+nbase=$(git rev-parse HEAD)
+nt="ghp_"; nt="${nt}abcdefghijklmnopqrstuvwxyz0123456789"
+alone=1
+followed=1
+for n in - a=b.ts -n.ts '(x).ts'; do
+  printf '%s\n' "$nt" >> "./$n"
+  run "$N" --base "$nbase"
+  [ "$(rc)" = 1 ] && grep -Fxq -- "secret-pattern: $n:2 (github-token)" "$T/o" && grep -q ' 1 finding(s)' "$T/o" || alone=0
+  echo "$nt" > z.ts; ln -s z.ts z-link
+  run "$N" --base "$nbase"
+  [ "$(rc)" = 1 ] && grep -Fxq -- "secret-pattern: $n:2 (github-token)" "$T/o" && grep -Fxq 'secret-pattern: z.ts:1 (github-token)' "$T/o" && grep -Fxq 'symlink: z-link' "$T/o" && grep -q ' 3 finding(s)' "$T/o" || followed=0
+  rm -f z.ts z-link; git checkout -q -- "./$n"
+done
+check 'a file named dash or like an assignment is scanned' '[ "$alone" = 1 ]'
+check 'a file after such a name is still scanned, links included' '[ "$followed" = 1 ]'
+# No input makes the loop stop short, so this runs a changed copy of the script, one that takes a
+# name from the list inside the loop.
+mkdir -p "$T/short" && cp "$here/scripts/lane-diff-check.protected" "$T/short/"
+awk '{ print } $0 == "  visited=$((visited + 1))" { print "  IFS= read -r skipped <&3 || :" }' "$SCRIPT" > "$T/short/lane-diff-check.sh"
+echo 'one' > y.ts; echo 'two' > z.ts
+whole=$SCRIPT; SCRIPT=$T/short/lane-diff-check.sh
+run "$N" --base "$nbase"
+SCRIPT=$whole
+check 'a list that was not read to its end is a finding' '[ "$(rc)" = 1 ] && grep -Fxq "unscanned-files: 1 of 2" "$T/o"'
+rm -f y.ts z.ts
+
+echo '# control characters in names are printed as octal'
+esc=$(printf 'a\033[2K.ts'); slash='b\c\n.ts'
+printf '%s\n' "$nt" > "$esc"; printf '%s\n' "$nt" > "$slash"
+run "$N" --base "$nbase"
+check 'an escape character in a name is shown as octal' '[ "$(rc)" = 1 ] && grep -Fxq "secret-pattern: a\033[2K.ts:1 (github-token)" "$T/o"'
+check 'a backslash in a name is printed as it is' 'grep -Fxq "secret-pattern: b\c\n.ts:1 (github-token)" "$T/o" && grep -q " 2 finding(s)" "$T/o"'
+rm -f "$esc" "$slash"
+hook=$(printf 'post-commit\nx'); mkdir -p .git/hooks; echo x > ".git/hooks/$hook"
+run "$N" --base "$nbase"
+check 'a hook name with a line break is one line' 'grep -Fxq "git-hook: post-commit\012x" "$T/o" && grep -q " 1 finding(s)" "$T/o"'
+rm -f ".git/hooks/$hook"
+
+echo '# the staged version and the version in each commit'
+V=$T/versions; mkdir -p "$V" && cd "$V" || exit 1
+git init -q . && git config user.email t@example.invalid && git config user.name t && git config commit.gpgsign false
+old='const password = "'; old="${old}hunter2hunter2\";"
+echo "$old" > had.ts; echo 'line one' > a.ts; echo 'line one' > 'two  words .ts'
+git add . && git commit -q -m init
+vbase=$(git rev-parse HEAD)
+said() { grep -Fxq -- "$1" "$T/o"; }
+clean() { [ "$(rc)" = 0 ] && grep -q ' 0 finding(s)' "$T/o"; }
+echo "$nt" > a.ts; git add a.ts; echo 'line two' > a.ts
+run "$V" --base "$vbase"
+check 'a staged version that differs from the worktree copy is scanned' '[ "$(rc)" = 1 ] && said "secret-pattern: a.ts (staged):1 (github-token)" && grep -q " 1 finding(s)" "$T/o" && ! grep -q abcdefghij "$T/o" "$T/e"'
+rm -f a.ts
+run "$V" --base "$vbase"; check 'a staged version is scanned when the file is gone' 'said "secret-pattern: a.ts (staged):1 (github-token)"'
+echo "$nt" > a.ts
+run "$V" --base "$vbase"; check 'a staged version equal to the worktree copy is reported once' 'said "secret-pattern: a.ts:1 (github-token)" && grep -q " 1 finding(s)" "$T/o"'
+git reset -q --hard; echo "$nt" > new.ts; echo "$nt" >> 'two  words .ts'; git add . && git commit -q -m one
+one=$(git rev-parse HEAD | cut -c 1-12)
+git rm -q new.ts; echo 'line one' > 'two  words .ts'; git add . && git commit -q -m two
+run "$V" --base "$vbase"
+check 'a version in an earlier commit is scanned' '[ "$(rc)" = 1 ] && said "secret-pattern: new.ts (commit $one):1 (github-token)" && said "secret-pattern: two  words .ts (commit $one):2 (github-token)" && grep -q " 2 finding(s)" "$T/o"'
+run "$V" --base "$(git rev-parse HEAD)"; check 'a commit before the base is not scanned' clean
+git reset -q --hard "$vbase"
+echo 'line two' >> had.ts; git add . && git commit -q -m three; three=$(git rev-parse HEAD | cut -c 1-12)
+echo 'line three' >> had.ts; git add had.ts; echo 'line four' >> had.ts
+run "$V" --base "$vbase"
+check 'a line that the base had is excused in every version' 'clean && said "baseline-excused: had.ts (staged):1 (password-assignment)" && said "baseline-excused: had.ts (commit $three):1 (password-assignment)"'
+git reset -q --hard "$vbase"
+rule='// eslint-'; rule="${rule}disable"
+echo "$rule" > a.ts; git add . && git commit -q -m four; four=$(git rev-parse HEAD | cut -c 1-12); echo 'line one' > a.ts
+run "$V" --base "$vbase"; check 'a lint suppression in HEAD is reported' 'grep -Fq "lint-suppression: a.ts (commit $four):1 (" "$T/o"'
+git add . && git commit -q -m five
+run "$V" --base "$vbase"; check 'a lint suppression that HEAD no longer holds is not' clean
+echo "$rule" > 'x (commit y).ts'
+run "$V" --base "$vbase"; check 'a name that looks like a place is scanned as a name' 'grep -Fq "lint-suppression: x (commit y).ts:1 (" "$T/o"'
+rm -f 'x (commit y).ts'; git reset -q --hard "$vbase"
+main=$(git symbolic-ref --short HEAD)
+git checkout -q -b side; echo 'line side' > a.ts; git commit -q -am side
+git checkout -q "$main"; echo 'line main' > a.ts; git commit -q -am main
+git merge -q side > /dev/null 2>&1; echo "$nt" > a.ts; git add . && git commit -q -m merge; merge=$(git rev-parse HEAD | cut -c 1-12)
+echo 'line both' > a.ts; git commit -q -am after
+run "$V" --base "$vbase"
+check 'a version made by a merge commit is scanned' 'said "secret-pattern: a.ts (commit $merge):1 (github-token)" && grep -q " 1 finding(s)" "$T/o"'
+dd if=/dev/zero of=big.bin bs=1024 count=5121 2>/dev/null; git add big.bin; rm -f big.bin
+run "$V" --base "$vbase"; check 'a staged version over 5 MiB is reported' 'said "unscanned-large-file: big.bin (staged)"'
+git reset -q --hard "$vbase"
+echo 'line lost' > a.ts; git add a.ts; lost=$(git rev-parse :a.ts); echo 'line one' > a.ts
+rm -f ".git/objects/$(printf '%s' "$lost" | cut -c 1-2)/$(printf '%s' "$lost" | cut -c 3-)"
+run "$V" --base "$vbase"
+check 'a version that git cannot read refuses (2)' '[ "$(rc)" = 2 ] && grep -q "could not read the staged or committed versions" "$T/e"'
+git reset -q --hard "$vbase"
+
+echo '# a tool that fails while the versions are listed'
+echo "$nt" > new.ts; git add . && git commit -q -m six; git rm -q new.ts; echo 'line big' > a.ts; git add . && git commit -q -m seven
+# Each stand-in fails on one call, counted from the first list of versions to the first version read.
+mkdir -p "$T/stubs" "$T/tmp"
+tools='awk cat cut git grep mv paste sed sort tr wc'
+for tool in $(echo "$tools"); do
+  cat > "$T/stubs/$tool" <<STUB
+#!/bin/sh
+for d in "$T"/tmp/lane-diff-check.*; do
+  if [ -e "\$d/raw-commits" ] && [ ! -e "\$d/blob" ] && [ "$tool" = "\$FAIL_TOOL" ]; then
+    echo x >> "$T/calls"
+    calls=0; while read -r _; do calls=\$((calls + 1)); done < "$T/calls"
+    [ "\$calls" != "\$FAIL_CALL" ] || exit 2
+  fi
+done
+exec $(command -v "$tool") "\$@"
+STUB
+  chmod +x "$T/stubs/$tool"
+done
+missed=''; failed_calls=0
+for tool in $(echo "$tools"); do
+  n=1
+  while :; do
+    : > "$T/calls"
+    FAIL_TOOL=$tool FAIL_CALL=$n TMPDIR=$T/tmp PATH=$T/stubs:$PATH "$RUNSH" "$SCRIPT" "$V" --base "$vbase" > "$T/o" 2> "$T/e"; rc=$?
+    [ "$(wc -l < "$T/calls" | tr -d ' ')" -ge "$n" ] || break
+    failed_calls=$((failed_calls + 1))
+    [ "$rc" != 0 ] || missed="$missed $tool:$n"
+    n=$((n + 1))
+  done
+done
+[ -z "$missed" ] || echo "ended clean:$missed"
+# A stand-in that fails only on the call that $FAIL_ARGS names, for a version in a commit.
+for tool in git grep; do
+  cat > "$T/stubs/$tool" <<STUB
+#!/bin/sh
+case "\$* " in *"\$FAIL_ARGS "*) exit 2 ;; esac
+exec $(command -v "$tool") "\$@"
+STUB
+done
+refused() { FAIL_ARGS=$1 PATH=$T/stubs:$PATH run "$V" --base "$vbase"; [ "$(rc)" = 2 ]; }
+export FAIL_ARGS FAIL_TOOL FAIL_CALL; FAIL_TOOL=''; FAIL_CALL=0
+check 'a failed batch read refuses (2)' 'refused "cat-file --batch"'
+check 'a failed search by line refuses (2)' 'refused "-naE -e"'
+check 'a failed search for the excused lines refuses (2)' 'refused "-vxFf"'
+check 'a failed search over the file list refuses (2)' 'refused "-av ^\$"'
+check 'every failed call while versions are listed is noticed' '[ -z "$missed" ] && [ "$failed_calls" -ge 20 ]'
+git reset -q --hard "$vbase"
+echo "$rule" > a.ts; git add . && git commit -q -m eight; echo 'line one' > a.ts
+cat > "$T/stubs/git" <<STUB
+#!/bin/sh
+case " \$* " in *" HEAD:a.ts "* | *" ls-tree "*) exit 128 ;; esac
+exec $(command -v git) "\$@"
+STUB
+rm -f "$T/calls"; PATH=$T/stubs:$PATH run "$V" --base "$vbase"
+check 'a lint suppression stays reported or refused when HEAD cannot be read' '[ "$(rc)" != 0 ]'
+cd "$R" || exit 1
 
 echo
 echo "$(grep -o "check '" "$self" | wc -l | tr -d ' ') checks defined, $fails failed"

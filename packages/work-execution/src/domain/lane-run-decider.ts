@@ -668,7 +668,7 @@ export interface LaneRunFacts {
    * brief-check or code-review receipt carrying findings at the head; absent reads
    * as `other`.
    */
-  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'other';
+  readonly acceptanceRejection?: 'review-findings' | 'second-review-required' | 'review-owed' | 'slow-gate' | 'slow-gate-infra' | 'ci-owed' | 'other';
   /**
    * With `acceptanceRejection` `ci-owed`: the accept retry ordinal that takes the suites from CI, or null/absent while the
    * head is not on its pull request yet. Read in `accepting` only.
@@ -1751,7 +1751,8 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
       // seat. A review landed (or the run was resumed) since the rejection:
       // assess the head again under a retry key. Otherwise request the review
       // from the next eligible reviewer seat, and park only when none exists.
-      if (facts.acceptanceRejection === 'second-review-required') {
+      // `review-owed` takes the same path: an unchanged head whose attempt has no review of its own is reviewed.
+      if (facts.acceptanceRejection === 'second-review-required' || facts.acceptanceRejection === 'review-owed') {
         const reassess = facts.secondReviewReassess;
         if (typeof reassess === 'number' && Number.isInteger(reassess) && reassess >= 1 && reassess <= LANE_RUN_MAX_RETRY) {
           const attempt = facts.attempt;
@@ -1787,7 +1788,7 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
             attemptOrdinal: null,
           });
         }
-        return park('second-review-unavailable', null);
+        return park(facts.acceptanceRejection === 'review-owed' ? 'review-seat-unavailable' : 'second-review-unavailable', null);
       }
       return park('acceptance-rejected', null);
     }

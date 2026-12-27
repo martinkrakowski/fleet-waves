@@ -45,6 +45,8 @@ import {
   seatMatchesAssignment,
   seatSelectionRecord,
 } from '../../domain/seat-selection.js';
+import { withinBudget } from './budget-preference.js';
+import type { BudgetRestingResolver } from './budget-preference.js';
 import { SeatBarUnreadableError } from './free-seat-eligibility.js';
 import type { FreeSeatBarResolver, SeatBarRole } from './free-seat-eligibility.js';
 import type { SeatCatalogPort } from '../ports/out/SeatCatalogPort.out-port.js';
@@ -128,6 +130,11 @@ export interface StartLaneRunDependencies {
    * them. Absent: nothing is barred here (the rotation commit and the dispatch check still guard).
    */
   readonly freeSeatBar?: FreeSeatBarResolver;
+  /**
+   * The seats over their daily request budget. Soft: a start that takes no rotation ticket passes
+   * over them while another allowed seat exists. Absent: no seat is rested for budget.
+   */
+  readonly budgetResting?: BudgetRestingResolver;
   /** A role's chain and the seats of it the installation has turned off at `nowIso`. */
   readonly turnedOffSeats?: (
     role: SeatBarRole,
@@ -955,15 +962,17 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       }
       return { ok: false, result: { outcome: 'refused', reason: 'no-seat-plan' } };
     }
-    const eligibleSeats = firstPassSeats.filter((candidate) => !ineligibleSeatIds.includes(candidate.id));
-    if (freeSeatBarRefuses(firstPassSeats, eligibleSeats, ineligibleSeatIds, recordedIndex)) {
+    const hardEligibleSeats = firstPassSeats.filter((candidate) => !ineligibleSeatIds.includes(candidate.id));
+    if (freeSeatBarRefuses(firstPassSeats, hardEligibleSeats, ineligibleSeatIds, recordedIndex)) {
       return { ok: false, result: { outcome: 'refused', reason: 'free-seats-not-allowed-for-project' } };
     }
+    const budgetBarred = await this.applyBudgetPreference(firstPassSeats, ineligibleSeatIds, recordedIndex, rotated);
+    const eligibleSeats = firstPassSeats.filter((candidate) => !budgetBarred.includes(candidate.id));
     const picked = await this.chooseSeatIndex(request, {
       planValue,
       firstPassSeats,
       eligibleSeats,
-      ineligibleSeatIds,
+      ineligibleSeatIds: budgetBarred,
       rotated,
       recordedIndex,
     });
@@ -998,6 +1007,24 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       return { ok: false, result: { outcome: 'refused', reason: 'invalid-request' } };
     }
     return { ok: true, value: { seatIndex, reserveSeat, modelAssignment, firstPassSeats } };
+  }
+
+  /**
+   * The daily request budget is a soft preference for a start that takes no rotation ticket. A
+   * rotated start takes its budget from the ticket, and a retried start keeps its recorded seat.
+   */
+  private async applyBudgetPreference(
+    firstPassSeats: readonly SeatPlanSeat[],
+    ineligibleSeatIds: readonly string[],
+    recordedIndex: number | undefined,
+    rotated: boolean,
+  ): Promise<readonly string[]> {
+    if (recordedIndex !== undefined || rotated) {
+      return ineligibleSeatIds;
+    }
+    const resting = (await this.deps?.budgetResting?.()) ?? [];
+    const candidates = firstPassSeats.filter((candidate) => candidate.on === undefined);
+    return withinBudget(ineligibleSeatIds, resting, candidates);
   }
 
   /**

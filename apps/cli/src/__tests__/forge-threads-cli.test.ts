@@ -11,6 +11,7 @@ import path from 'node:path';
 
 import { afterAll, describe, expect, it } from 'vitest';
 
+import { containsSecretShape, LANE_DIFF_SECRET_PATTERNS, normaliseForScreen } from '@fleet/shared';
 import type { FleetInstallation, ForgeSectionV2 } from '@fleet/installation';
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
@@ -136,6 +137,29 @@ function bodyFile(content: string): string {
   return file;
 }
 
+const CREDENTIAL_SHAPE_REFUSAL =
+  'forge threads reply: the body file holds text that looks like a credential; nothing was posted';
+
+function credentialShapedBody(): string {
+  return 'ghp' + '_' + 'a'.repeat(36);
+}
+
+function normalisedOnlyCredentialShape(): string {
+  return ['password', ' =', '\n', '"', 'ordinary', '"'].join('');
+}
+
+function ordinaryReplyBody(): string {
+  return [
+    'See apps/cli/src/commands/forge-threads.ts at',
+    '0123456789abcdef0123456789abcdef01234567.',
+    'The token and password words are documentation.',
+  ].join('\n');
+}
+
+function matchesLaneDiffSecretPattern(text: string): boolean {
+  return LANE_DIFF_SECRET_PATTERNS.some((pattern) => pattern.regex.test(text));
+}
+
 const OK_THREAD = {
   threadId: 'PRRT_1',
   isResolved: false,
@@ -190,6 +214,79 @@ describe('forge threads', () => {
     expect(calls[0]).toMatchObject({ threadId: 'PRRT_1', body: 'a\nb c' });
     expect(out.join('') + err.join('')).not.toContain('b c');
     expect(out.join('') + err.join('')).not.toContain(file);
+  });
+
+  it('refuses a reply body holding a credential shape and posts nothing', async () => {
+    const credentialShape = credentialShapedBody();
+    const { calls, helper } = recordingStub({ outcome: 'ok', commentId: 'IC_1' });
+    const file = bodyFile(credentialShape);
+    const { io, out, err } = collectIo();
+    const code = await runCli(replyArgv(file), io, stubRuntime(helper));
+    expect(code).toBe(2);
+    expect(calls).toHaveLength(0);
+    expect(out.join('')).toBe('');
+    expect(err.join('')).toBe(`${CREDENTIAL_SHAPE_REFUSAL}\n`);
+    expect(out.join('') + err.join('')).not.toContain(credentialShape);
+    expect(out.join('') + err.join('')).not.toContain('github-token');
+
+    const ordinary = ordinaryReplyBody();
+    const control = recordingStub({ outcome: 'ok', commentId: 'IC_2' });
+    const controlIo = collectIo();
+    const controlCode = await runCli(replyArgv(bodyFile(ordinary)), controlIo.io, stubRuntime(control.helper));
+    expect(controlCode).toBe(0);
+    expect(control.calls).toHaveLength(1);
+    expect(control.calls[0]).toMatchObject({ body: ordinary });
+  });
+
+  it('refuses a shape that shows only after normalisation', async () => {
+    const rawBody = normalisedOnlyCredentialShape();
+    expect(containsSecretShape(rawBody)).toBe(false);
+    expect(matchesLaneDiffSecretPattern(rawBody)).toBe(false);
+    const normalisedBody = normaliseForScreen(rawBody);
+    expect(matchesLaneDiffSecretPattern(normalisedBody)).toBe(true);
+
+    const { calls, helper } = recordingStub({ outcome: 'ok', commentId: 'IC_1' });
+    const file = bodyFile(rawBody);
+    const { io, out, err } = collectIo();
+    const code = await runCli(replyArgv(file), io, stubRuntime(helper));
+    expect(code).toBe(2);
+    expect(calls).toHaveLength(0);
+    expect(out.join('')).toBe('');
+    expect(err.join('')).toBe(`${CREDENTIAL_SHAPE_REFUSAL}\n`);
+    expect(out.join('') + err.join('')).not.toContain(rawBody);
+    expect(out.join('') + err.join('')).not.toContain(normalisedBody);
+
+    const ordinary = ordinaryReplyBody();
+    const control = recordingStub({ outcome: 'ok', commentId: 'IC_2' });
+    const controlIo = collectIo();
+    const controlCode = await runCli(replyArgv(bodyFile(ordinary)), controlIo.io, stubRuntime(control.helper));
+    expect(controlCode).toBe(0);
+    expect(control.calls).toHaveLength(1);
+    expect(control.calls[0]).toMatchObject({ body: ordinary });
+  });
+
+  it('posts an ordinary reply body unchanged', async () => {
+    const ordinary = ordinaryReplyBody();
+    expect(containsSecretShape(ordinary)).toBe(false);
+    expect(matchesLaneDiffSecretPattern(ordinary)).toBe(false);
+    expect(normaliseForScreen(ordinary)).not.toBe(ordinary);
+    expect(matchesLaneDiffSecretPattern(normaliseForScreen(ordinary))).toBe(false);
+    const { calls, helper } = recordingStub({ outcome: 'ok', commentId: 'IC_1' });
+    const { io, out, err } = collectIo();
+    const code = await runCli(replyArgv(bodyFile(ordinary)), io, stubRuntime(helper));
+    expect(code).toBe(0);
+    expect(JSON.parse(out.join(''))).toEqual({ outcome: 'ok', threadId: 'PRRT_1', commentId: 'IC_1' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ body: ordinary });
+    expect(out.join('') + err.join('')).not.toContain(ordinary);
+
+    const credentialShape = credentialShapedBody();
+    const controlIo = collectIo();
+    const controlCode = await runCli(replyArgv(bodyFile(credentialShape)), controlIo.io, stubRuntime(helper));
+    expect(controlCode).toBe(2);
+    expect(calls).toHaveLength(1);
+    expect(controlIo.out.join('')).toBe('');
+    expect(controlIo.err.join('')).toBe(`${CREDENTIAL_SHAPE_REFUSAL}\n`);
   });
 
   it('a multi-line body keeps every interior newline: only the carriage returns are removed', async () => {
