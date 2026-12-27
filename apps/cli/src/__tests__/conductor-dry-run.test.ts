@@ -619,6 +619,8 @@ describe('conductor run --dry-run (K7-8)', () => {
       'acceptanceAssessment',
       'conductorForgeGrant', 'executeForgeAction',
       'findLatestReceiptOfKind', 'ciState', 'forgeRead',
+      // The hand-off reads the queue once before its own enqueue; the fake queue answers.
+      'listMergeQueue',
       'enqueueMerge',
       'findLatestReceiptOfKind', 'ciState', 'forgeRead',
     ]);

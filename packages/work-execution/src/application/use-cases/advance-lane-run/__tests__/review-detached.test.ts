@@ -10,6 +10,7 @@ import type { AttemptRecord } from '../../../../domain/execution-records.js';
 import { LaneRun } from '../../../../domain/entities/LaneRun.js';
 import { buildLaneRunStepKey, laneRunStopForceKey, laneRunStopKey } from '../../../../domain/lane-run-keys.js';
 import { REVIEW_TRANSPORT_BUSY_MAX_BACKOFF_MS, reviewTransportBusyBackoffMs } from '../../../../domain/lane-run-decider.js';
+import { decideStoredReviewOutcome } from '../../../../domain/stored-review-outcome.js';
 import { LANE_RUN_REVIEW_GENERATION_KEY_BUDGET } from '../../../../domain/lane-run-review-facts.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../../domain/value-objects/LaneRunState.vo.js';
@@ -38,6 +39,7 @@ import type {
 } from '../../../ports/out/ReviewRequestPort.out-port.js';
 import type { SessionStartGate } from '../../../ports/in/AdvanceLaneRunPort.in-port.js';
 import { AdvanceLaneRunUseCase, type AdvanceLaneRunDependencies } from '../../AdvanceLaneRunUseCase.use-case.js';
+import { MAX_READ_RECEIPT_FINDINGS } from '../review-fix.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -319,8 +321,37 @@ async function harnessOf(options: HarnessOptions = {}) {
 
 type Harness = Awaited<ReturnType<typeof harnessOf>>;
 
-function finding(filePath: string, findingId = 'rcpt-1:f-1', summary = 'a defect'): ReviewRequestFinding {
-  return { findingId, severity: 'major', summary, filePath, line: 1 };
+function finding(filePath: string, findingId = 'rcpt-1:f-1', summary = 'a defect', severity: ReviewRequestFinding['severity'] = 'major'): ReviewRequestFinding {
+  return { findingId, severity, summary, filePath, line: 1 };
+}
+
+/** `count` blocking findings, every one of them out of scope. */
+function manyFindings(count: number): readonly ReviewRequestFinding[] {
+  return Array.from({ length: count }, (_unused, index) => finding('src/other.ts', `rcpt-1:f-${index}`));
+}
+
+/** `count` minor findings: they never block a receipt. */
+function minorFindings(count: number): readonly ReviewRequestFinding[] {
+  return Array.from({ length: count }, (_unused, index) => finding('src/other.ts', `rcpt-1:f-${index}`, 'a nit', 'minor'));
+}
+
+/** The findings, and a count of every read of the list other than its length. */
+function watchedFindings(findings: readonly ReviewRequestFinding[]) {
+  const seen = { reads: 0 };
+  const watch = (key: string | symbol): void => {
+    seen.reads += key === 'length' ? 0 : 1;
+  };
+  const list = new Proxy([...findings], {
+    get: (target, key) => {
+      watch(key);
+      return Reflect.get(target, key) as unknown;
+    },
+    getOwnPropertyDescriptor: (target, key) => {
+      watch(key);
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+  });
+  return { list, seen };
 }
 
 function receiptAnswer(step: ReviewStep, verdict: Verdict, findings: readonly ReviewRequestFinding[] = []) {
@@ -435,6 +466,7 @@ describe('detached reviews', () => {
       ['a scoped re-review', 'code-review', { priorFindings: 1 }, 'passed', [], 'review-unknown', 'prior-verdict-missing'],
       ['a pass over the prior-finding cap', 'code-review', { priorFindings: 51 }, 'passed', [], 'review-passed', 'prior-findings-over-cap'],
       ['a failure over the prior-finding cap', 'code-review', { priorFindings: 51 }, 'failed', [finding('src/other.ts')], 'review-failed', 'prior-findings-over-cap'],
+      ['a failed receipt past the findings bound', 'brief-check', {}, 'failed', manyFindings(MAX_READ_RECEIPT_FINDINGS + 1), 'review-failed', 'too-many-findings'],
     ];
     it.each(cases)('%s', async (_label, step, options, verdict, findings, reasonCode, detail) => {
       const inline = await harnessOf(options);
@@ -457,11 +489,148 @@ describe('detached reviews', () => {
       expect(harness.statusReads).toEqual([]);
     });
 
-    it('leaves a reconciled out-of-path failure as it is when detached reviews are off', async () => {
-      const harness = await harnessOf({ detached: false });
-      await harness.intent(keyOf('brief-check'), 'review-1');
-      harness.fakes.receipts = [receiptAnswer('brief-check', 'failed', [finding('src/other.ts')])];
-      expect(await harness.advance()).toMatchObject({ reasonCode: 'review-failed' });
+    it('resolves a reconciled inline review as the live path does', async () => {
+      // Out-of-path cases and the two over-cap cases, with detached reviews off
+      // so the reconcile reads a stored receipt as a crash restart does.
+      const parityCases = cases.filter(([, , , , , , detail]) =>
+        detail === 'out-of-scope-findings' || detail === 'prior-findings-over-cap',
+      );
+      expect(parityCases).toHaveLength(5);
+      for (const [, step, options, verdict, findings, reasonCode, detail] of parityCases) {
+        const inline = await harnessOf({ ...options, detached: false });
+        inline.fakes.review = async (request) => ({
+          outcome: 'receipt',
+          receipt: (await receiptAnswer(step, verdict, findings)(request)).receipt,
+        });
+        await inline.advance(NOW);
+        const key = (await inline.entries()).filter((entry) => entry.kind === 'intent').at(-1)!.key!;
+        const liveResult = await resultOf(inline, key);
+        expect(liveResult).toEqual({ outcome: 'completed', reasonCode, detail });
+        if (detail === 'out-of-scope-findings') {
+          expect(inline.outOfScope.length).toBeGreaterThan(0);
+        }
+
+        const harness = await harnessOf({ ...options, detached: false });
+        await harness.intent(key, 'review-1');
+        harness.fakes.receipts = [receiptAnswer(step, verdict, findings)];
+        const reconciled = await harness.advance();
+        expect(reconciled).toMatchObject({ outcome: 'acted', result: 'reconciled', reasonCode });
+        expect(await resultOf(harness, key)).toEqual(liveResult);
+        expect(harness.outOfScope).toEqual(inline.outOfScope);
+      }
+    });
+
+    it('keeps a reconciled strict pass unknown when the cap is not the reason', async () => {
+      const harness = await startedHarness({ priorFindings: 1 });
+      harness.deps.reviewRequest!.findLatestReceiptOfKind = async () => ({ outcome: 'unavailable', reason: 'unreadable' });
+      harness.fakes.receipts = [receiptAnswer('code-review', 'passed')];
+      expect(await harness.advance()).toMatchObject({
+        outcome: 'acted',
+        result: 'reconciled',
+        reasonCode: 'review-unknown',
+        detail: 'prior-receipt-unreadable',
+      });
+      const key = (await harness.entries()).filter((entry) => entry.kind === 'intent').at(-1)!.key!;
+      expect(await resultOf(harness, key)).toEqual({
+        outcome: 'completed',
+        reasonCode: 'review-unknown',
+        detail: 'prior-receipt-unreadable',
+      });
+      expect(harness.outOfScope).toEqual([]);
+    });
+
+    it.each([
+      ['a brief check', 'brief-check', {}],
+      ['a first code review', 'code-review', { state: 'code-review' }],
+      ['a scoped re-review', 'code-review', { priorFindings: 1 }],
+      ['a review over the prior-finding cap', 'code-review', { priorFindings: 51 }],
+    ] as const)('never reads the findings of a receipt past the bound, live or reconciled: %s', async (_label, step, options) => {
+      for (const verdict of ['passed', 'failed', 'unknown'] as const) {
+        const { list, seen } = watchedFindings(manyFindings(MAX_READ_RECEIPT_FINDINGS + 1));
+        const expected = {
+          outcome: 'completed',
+          reasonCode: verdict === 'failed' ? 'review-failed' : 'review-unknown',
+          detail: 'too-many-findings',
+        };
+        const inline = await harnessOf({ ...options, detached: false });
+        inline.fakes.review = async (request) => ({ outcome: 'receipt', receipt: (await receiptAnswer(step, verdict, list)(request)).receipt });
+        await inline.advance(NOW);
+        const key = (await inline.entries()).filter((entry) => entry.kind === 'intent').at(-1)!.key!;
+        expect(await resultOf(inline, key)).toEqual(expected);
+
+        const restarted = await harnessOf({ ...options, detached: false });
+        await restarted.intent(key, 'review-1');
+        const detached = await startedHarness(options);
+        for (const harness of [restarted, detached]) {
+          harness.fakes.receipts = [receiptAnswer(step, verdict, list)];
+          await harness.advance();
+          expect(await resultOf(harness, key)).toEqual(expected);
+        }
+        expect([inline, restarted, detached].flatMap((harness) => harness.outOfScope)).toEqual([]);
+        expect(seen.reads).toBe(0);
+      }
+    });
+
+    it('never reads an earlier receipt past the bound and asks for a review without a scope', async () => {
+      const { list, seen } = watchedFindings(minorFindings(MAX_READ_RECEIPT_FINDINGS + 1));
+      const withPrior = async (): Promise<Harness> => {
+        const harness = await harnessOf({ priorFindings: 1, detached: false });
+        const find = harness.deps.reviewRequest!.findLatestReceiptOfKind;
+        harness.deps.reviewRequest!.findLatestReceiptOfKind = async (request) => {
+          const found = await find(request);
+          return found.outcome === 'found' ? { ...found, receipt: { ...found.receipt, findings: list } } : found;
+        };
+        return harness;
+      };
+      const inline = await withPrior();
+      inline.fakes.review = async (request) => ({ outcome: 'receipt', receipt: (await receiptAnswer('code-review', 'passed')(request)).receipt });
+      await inline.advance(NOW);
+      expect(inline.inline[0]!.reReview).toBeUndefined();
+      const key = (await inline.entries()).filter((entry) => entry.kind === 'intent').at(-1)!.key!;
+
+      const restarted = await withPrior();
+      await restarted.intent(key, 'review-1');
+      restarted.fakes.receipts = [receiptAnswer('code-review', 'passed')];
+      await restarted.advance();
+      for (const harness of [inline, restarted]) {
+        expect(await resultOf(harness, key)).toEqual({ outcome: 'completed', reasonCode: 'review-passed', detail: 'prior-findings-over-cap' });
+      }
+      expect(seen.reads).toBe(0);
+    });
+
+    it('passes by scope only as many findings as the stored-review rule lifts', async () => {
+      for (const [count, outcome] of [[MAX_READ_RECEIPT_FINDINGS, 'passed'], [MAX_READ_RECEIPT_FINDINGS + 1, 'failed']] as const) {
+        const harness = await harnessOf({ detached: false });
+        const key = keyOf('brief-check');
+        await harness.intent(key, 'review-1');
+        const answer = receiptAnswer('brief-check', 'failed', manyFindings(count));
+        harness.fakes.receipts = [answer];
+        await harness.advance();
+        expect((await resultOf(harness, key)).reasonCode).toBe(`review-${outcome}`);
+        const { receipt } = await answer({ requestId: 'review-1', candidateHeadSha: harness.head });
+        const lifted = { ...receipt, clearedByScope: true };
+        // The step's result is taken as passed, so the finding count alone decides.
+        const entries = (await harness.entries()).map((entry) => (entry.kind === 'result' ? { ...entry, reasonCode: 'review-passed' as const } : entry));
+        expect(decideStoredReviewOutcome(lifted, { runId: RUN_ID, round: 0, entries })).toBe(outcome);
+      }
+    });
+
+    it('keeps a scoped pass with more findings than the bound unknown', async () => {
+      // A receipt past the bound is not read, so nothing shows that its pass holds.
+      const harness = await startedHarness({ priorFindings: 1 });
+      const key = (await harness.entries()).filter((entry) => entry.kind === 'intent').at(-1)!.key!;
+      harness.fakes.receipts = [receiptAnswer('code-review', 'passed', minorFindings(MAX_READ_RECEIPT_FINDINGS + 1))];
+      expect(await harness.advance()).toMatchObject({
+        outcome: 'acted',
+        result: 'reconciled',
+        reasonCode: 'review-unknown',
+        detail: 'too-many-findings',
+      });
+      expect(await resultOf(harness, key)).toEqual({
+        outcome: 'completed',
+        reasonCode: 'review-unknown',
+        detail: 'too-many-findings',
+      });
       expect(harness.outOfScope).toEqual([]);
     });
   });

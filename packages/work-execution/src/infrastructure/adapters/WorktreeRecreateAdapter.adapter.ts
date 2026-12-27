@@ -13,11 +13,12 @@
  * check (GCPARK1b amendment 9); these two add a toplevel and config check.
  */
 
-import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
+import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { WorktreeRecreatePort } from "../../application/ports/out/WorktreeRecreatePort.out-port.js";
 import { PARK_PATCH_SUFFIX } from '../../application/use-cases/advance-lane-run/park-preserve.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
-import { isSafeParkBranchName } from '../../domain/park-release.js';
+import { isProtectedParkBranchName, isSafeParkBranchName } from '../../domain/park-release.js';
+import { validateRecordedHost } from '../../domain/relaunch-plan-validation.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { readCommittedPathCover } from './CommittedPathCover.helper.js';
 import { checkCloneConfigTrusted, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
@@ -41,6 +42,7 @@ export const WORKTREE_RECREATE_CALL_TIMEOUT_MS =
 
 const INSTALL_MAX_BUFFER_BYTES = 1_048_576;
 const COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const OBJECT_TYPES: readonly string[] = ['commit', 'tree', 'blob', 'tag'];
 const MAX_PATH_LENGTH = 4096;
 
 type Unknown = { readonly outcome: 'unknown'; readonly reason: string };
@@ -53,6 +55,26 @@ interface SavedPatchRequest {
   readonly patchPath: string;
   readonly recordedHost: AttemptRunnerRecord;
 }
+
+interface AddWorktreeRequest {
+  readonly clonePath: string;
+  readonly worktreeRoot: string;
+  readonly worktreePath: string;
+  readonly branchName: string;
+  readonly commit: string;
+  readonly recordedHost: AttemptRunnerRecord;
+}
+
+type PreparedAdd =
+  | { readonly outcome: 'ready'; readonly executor: CommandExecutorPort }
+  | Refused
+  | Unknown;
+
+/** What ssh exits with when the connection fails; the command may or may not have run. */
+const SSH_FAILURE_EXIT = 255;
+/** No exit code of the command itself: a failed start, a timeout or a lost connection. Never a definite answer. */
+const unanswered = (run: CommandRunResult): boolean =>
+  run.exitCode === null || run.error !== undefined || run.exitCode === SSH_FAILURE_EXIT;
 
 export interface WorktreeRecreateAdapterOptions {
   readonly executorForRecordedHost: (recorded: AttemptRunnerRecord) => ExecutorForRecordedHostResult;
@@ -81,6 +103,20 @@ const basenameOf = (path: string): string => path.slice(path.lastIndexOf('/') + 
 
 /** `[ ! -e "$1" ] && [ ! -L "$1" ]`: exit 0 means the path is free. */
 const FREE_PATH_ARGV = (path: string): string[] => ['sh', '-c', '[ ! -e "$1" ] && [ ! -L "$1" ]', 'fleet-free', path];
+/**
+ * Exit 0 when no pack of the object folder "$2" (as git names it, seen from the clone "$1") could hide an object: git
+ * skips a pack it cannot open, or one without its index, and says nothing. A clone that borrows objects from another
+ * folder is not looked into, so it does not pass.
+ */
+const PACKS_READABLE_ARGV = (clonePath: string, objects: string): string[] => [
+  'sh',
+  '-c',
+  'cd -- "$1" && cd -- "$2" && [ ! -s info/alternates ] && for f in pack/*.idx pack/*.pack; do ' +
+    '[ -e "$f" ] || [ -L "$f" ] || continue; b=${f%.*}; [ -r "$b.idx" ] && [ -r "$b.pack" ] || exit 1; done',
+  'fleet-packs',
+  clonePath,
+  objects,
+];
 /** `[ -f "$1" ] && [ ! -L "$1" ]`: exit 0 means a regular, non-symlink file. */
 const REGULAR_FILE_ARGV = (path: string): string[] => ['sh', '-c', '[ -f "$1" ] && [ ! -L "$1" ]', 'fleet-file', path];
 /**
@@ -182,7 +218,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
       pinnedLocalGitArgv(clonePath, ['rev-parse', '--verify', '--quiet', 'refs/heads/' + branchName + '^{commit}']),
       { timeoutMs: GIT_TIMEOUT_MS },
     );
-    if (run.exitCode === null || run.error !== undefined) {
+    if (unanswered(run)) {
       return unknown('read-failed');
     }
     if (run.exitCode === 1) {
@@ -243,47 +279,15 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
     readonly recordedHost: AttemptRunnerRecord;
   }): Promise<{ readonly outcome: 'recreated' } | Refused | Unknown> {
     try {
-      const { clonePath, worktreeRoot, worktreePath, branchName, expectedHead } = request;
-      if (
-        !isCleanAbsolutePath(clonePath) ||
-        !isCleanAbsolutePath(worktreeRoot) ||
-        !isCleanAbsolutePath(worktreePath) ||
-        !isSafeParkBranchName(branchName) ||
-        !COMMIT_SHA.test(expectedHead) ||
-        !worktreePath.startsWith(worktreeRoot + '/') ||
-        within(clonePath, worktreePath)
-      ) {
-        return refused('invalid-request');
+      const { clonePath, worktreeRoot, worktreePath, branchName, expectedHead, recordedHost } = request;
+      const prepared = await this.prepareAdd(
+        { clonePath, worktreeRoot, worktreePath, branchName, commit: expectedHead, recordedHost },
+        'existing',
+      );
+      if (prepared.outcome !== 'ready') {
+        return prepared;
       }
-      const executor = this.executorFor(request.recordedHost);
-      if (executor === null) {
-        return unknown('host-unresolved');
-      }
-      const config = await checkCloneConfigTrusted(executor, clonePath, GIT_TIMEOUT_MS);
-      if (config.outcome === 'refused') {
-        return refused('clone-config-untrusted');
-      }
-      if (config.outcome !== 'trusted') {
-        return unknown('clone-config-unread');
-      }
-      // Fail closed: an unanswered physical-path read is a refusal, with no git call.
-      const physicalRoot = await resolvePhysicalPath(executor, worktreeRoot, PROBE_TIMEOUT_MS);
-      const physicalParent = await resolvePhysicalPath(executor, dirnameOf(worktreePath), PROBE_TIMEOUT_MS);
-      const physicalClone = await resolvePhysicalPath(executor, clonePath, PROBE_TIMEOUT_MS);
-      if (physicalRoot === null || physicalParent === null || physicalClone === null) {
-        return refused('outside-worktree-root');
-      }
-      const physicalTarget = physicalParent + '/' + basenameOf(worktreePath);
-      if (!within(physicalRoot, physicalParent) || within(physicalClone, physicalTarget)) {
-        return refused('outside-worktree-root');
-      }
-      const free = await executor.run(FREE_PATH_ARGV(worktreePath), { timeoutMs: PROBE_TIMEOUT_MS });
-      if (free.exitCode === null || free.error !== undefined) {
-        return unknown('probe-failed');
-      }
-      if (free.exitCode !== 0) {
-        return refused('path-exists');
-      }
+      const { executor } = prepared;
       const head = await this.refHead(executor, clonePath, branchName);
       if (head.outcome !== 'read') {
         return head;
@@ -294,37 +298,185 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
       const add = await executor.run(pinnedLocalGitArgv(clonePath, ['worktree', 'add', '--', worktreePath, branchName]), {
         timeoutMs: GIT_TIMEOUT_MS,
       });
-      if (add.exitCode === null || add.error !== undefined) {
+      if (unanswered(add)) {
         return unknown('worktree-add-unanswered');
       }
       if (add.exitCode !== 0) {
         return refused('git-refused');
       }
-      return await this.verifyNewWorktree(executor, worktreePath, branchName, expectedHead);
+      return await this.verifyNewWorktree(executor, worktreePath, branchName, expectedHead, 'recreated');
     } catch {
       return unknown('create-failed');
     }
   }
 
-  private async verifyNewWorktree(
+  async createWorktreeOnNewBranch(request: {
+    readonly clonePath: string;
+    readonly worktreeRoot: string;
+    readonly worktreePath: string;
+    readonly branchName: string;
+    readonly startCommit: string;
+    readonly recordedHost: AttemptRunnerRecord;
+  }): Promise<{ readonly outcome: 'created' } | Refused | Unknown> {
+    try {
+      const host = validateRecordedHost((request as typeof request | null)?.recordedHost);
+      if (!host.ok || host.value === null) {
+        return refused('invalid-request');
+      }
+      const { clonePath, worktreeRoot, worktreePath, branchName, startCommit } = request;
+      const prepared = await this.prepareAdd(
+        { clonePath, worktreeRoot, worktreePath, branchName, commit: startCommit, recordedHost: host.value },
+        'new',
+      );
+      if (prepared.outcome !== 'ready') {
+        return prepared;
+      }
+      const { executor } = prepared;
+      const commit = await this.commitExists(executor, clonePath, startCommit);
+      if (commit !== null) {
+        return commit;
+      }
+      const branch = await this.refHead(executor, clonePath, branchName);
+      if (branch.outcome !== 'read') {
+        return branch;
+      }
+      if (branch.headSha !== null) {
+        return refused('branch-exists');
+      }
+      const add = await executor.run(
+        pinnedLocalGitArgv(clonePath, ['worktree', 'add', '-b', branchName, '--', worktreePath, startCommit]),
+        { timeoutMs: GIT_TIMEOUT_MS },
+      );
+      if (unanswered(add)) {
+        return unknown('worktree-add-unanswered');
+      }
+      if (add.exitCode !== 0) {
+        // git makes the branch before the folder: a branch that is there now may be a half made one, and it is kept.
+        const left = await this.refHead(executor, clonePath, branchName);
+        return left.outcome === 'read' && left.headSha === null ? refused('git-refused') : unknown('worktree-add-incomplete');
+      }
+      return await this.verifyNewWorktree(executor, worktreePath, branchName, startCommit, 'created');
+    } catch {
+      return unknown('create-failed');
+    }
+  }
+
+  /** Shared validation, host, clone-config, containment and free-path checks before adding a worktree. */
+  private async prepareAdd(request: AddWorktreeRequest, branchKind: 'existing' | 'new'): Promise<PreparedAdd> {
+    const { clonePath, worktreeRoot, worktreePath, branchName, commit, recordedHost } = request;
+    if (
+      !isCleanAbsolutePath(clonePath) ||
+      !isCleanAbsolutePath(worktreeRoot) ||
+      !isCleanAbsolutePath(worktreePath) ||
+      !isSafeParkBranchName(branchName) ||
+      typeof commit !== 'string' ||
+      !COMMIT_SHA.test(commit) ||
+      !worktreePath.startsWith(worktreeRoot + '/') ||
+      within(clonePath, worktreePath)
+    ) {
+      return refused('invalid-request');
+    }
+    if (branchKind === 'new' && isProtectedParkBranchName(branchName)) {
+      return refused('protected-branch');
+    }
+    const executor = this.executorFor(recordedHost);
+    if (executor === null) {
+      return unknown('host-unresolved');
+    }
+    const config = await checkCloneConfigTrusted(executor, clonePath, GIT_TIMEOUT_MS);
+    if (config.outcome === 'refused') {
+      return refused('clone-config-untrusted');
+    }
+    if (config.outcome !== 'trusted') {
+      return unknown('clone-config-unread');
+    }
+    // Fail closed: an unanswered physical-path read is a refusal, with no git call.
+    const physicalRoot = await resolvePhysicalPath(executor, worktreeRoot, PROBE_TIMEOUT_MS);
+    const physicalParent = await resolvePhysicalPath(executor, dirnameOf(worktreePath), PROBE_TIMEOUT_MS);
+    const physicalClone = await resolvePhysicalPath(executor, clonePath, PROBE_TIMEOUT_MS);
+    if (physicalRoot === null || physicalParent === null || physicalClone === null) {
+      return refused('outside-worktree-root');
+    }
+    const physicalTarget = physicalParent + '/' + basenameOf(worktreePath);
+    if (!within(physicalRoot, physicalParent) || within(physicalClone, physicalTarget)) {
+      return refused('outside-worktree-root');
+    }
+    const free = await executor.run(FREE_PATH_ARGV(worktreePath), { timeoutMs: PROBE_TIMEOUT_MS });
+    // Any other exit code is the shell's own failure, not an answer.
+    if (unanswered(free) || (free.exitCode !== 0 && free.exitCode !== 1)) {
+      return unknown('probe-failed');
+    }
+    if (free.exitCode !== 0) {
+      return refused('path-exists');
+    }
+    return { outcome: 'ready', executor };
+  }
+
+  /**
+   * Null when the clone holds `commit` as a commit, else the refusal or unknown answer. The batch form names a missing
+   * object on stdout in fixed words, whatever the locale; its exit code does not tell a missing object from a failure.
+   * git calls an object it could not read missing too, so that word counts only with nothing on stderr and every pack
+   * readable.
+   */
+  private async commitExists(
+    executor: CommandExecutorPort,
+    clonePath: string,
+    commit: string,
+  ): Promise<Refused | Unknown | null> {
+    const run = await executor.run(pinnedLocalGitArgv(clonePath, ['cat-file', '--batch-check']), {
+      timeoutMs: GIT_TIMEOUT_MS,
+      input: commit + '\n',
+    });
+    if (unanswered(run)) {
+      return unknown('commit-unanswered');
+    }
+    if (run.exitCode !== 0) {
+      return unknown('commit-unread');
+    }
+    if (run.stdout === `${commit} missing\n`) {
+      const proven = run.stderr === '' && (await this.packsReadable(executor, clonePath));
+      return proven ? refused('commit-missing') : unknown('commit-unread');
+    }
+    const [name, type] = run.stdout.split(' ');
+    if (name !== commit || !OBJECT_TYPES.includes(type ?? '')) {
+      return unknown('commit-unread');
+    }
+    return type === 'commit' ? null : refused('not-a-commit');
+  }
+
+  private async packsReadable(executor: CommandExecutorPort, clonePath: string): Promise<boolean> {
+    const folder = await executor.run(pinnedLocalGitArgv(clonePath, ['rev-parse', '--git-path', 'objects']), {
+      timeoutMs: GIT_TIMEOUT_MS,
+    });
+    const objects = folder.stdout.replace(/\n$/, '');
+    if (unanswered(folder) || folder.exitCode !== 0 || objects === '') {
+      return false;
+    }
+    const packs = await executor.run(PACKS_READABLE_ARGV(clonePath, objects), { timeoutMs: PROBE_TIMEOUT_MS });
+    return packs.exitCode === 0 && packs.error === undefined;
+  }
+
+  private async verifyNewWorktree<O extends 'created' | 'recreated'>(
     executor: CommandExecutorPort,
     worktreePath: string,
     branchName: string,
     expectedHead: string,
-  ): Promise<{ readonly outcome: 'recreated' } | Refused | Unknown> {
+    outcome: O,
+  ): Promise<{ readonly outcome: O } | Refused | Unknown> {
     const head = await executor.run(pinnedLocalGitArgv(worktreePath, ['rev-parse', '--verify', 'HEAD']), { timeoutMs: GIT_TIMEOUT_MS });
-    if (head.exitCode === null || head.error !== undefined) {
+    if (unanswered(head) || head.exitCode !== 0) {
       return unknown('verify-unanswered');
     }
     const branch = await executor.run(pinnedLocalGitArgv(worktreePath, ['symbolic-ref', '-q', 'HEAD']), { timeoutMs: GIT_TIMEOUT_MS });
-    if (branch.exitCode === null || branch.error !== undefined) {
+    // Exit 1: the worktree is on no branch.
+    if (unanswered(branch) || (branch.exitCode !== 0 && branch.exitCode !== 1)) {
       return unknown('verify-unanswered');
     }
-    if (head.exitCode !== 0 || head.stdout.trim() !== expectedHead) {
+    if (head.stdout.trim() !== expectedHead) {
       return refused('head-mismatch');
     }
     return branch.exitCode === 0 && branch.stdout.trim() === 'refs/heads/' + branchName
-      ? { outcome: 'recreated' }
+      ? { outcome }
       : refused('branch-mismatch');
   }
 
@@ -345,7 +497,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
       return unknown('clone-config-unread');
     }
     const top = await executor.run(pinnedLocalGitArgv(worktreePath, ['rev-parse', '--show-toplevel']), { timeoutMs: GIT_TIMEOUT_MS });
-    if (top.exitCode === null || top.error !== undefined) {
+    if (unanswered(top)) {
       return unknown('toplevel-unanswered');
     }
     return top.exitCode === 0 && top.stdout.trim() === physical ? null : refused('not-a-worktree-toplevel');
@@ -516,7 +668,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
       return checked;
     }
     const file = await executor.run(REGULAR_FILE_ARGV(patchPath), { timeoutMs: PROBE_TIMEOUT_MS });
-    if (file.exitCode === null || file.error !== undefined) {
+    if (unanswered(file)) {
       return unknown('probe-failed');
     }
     return file.exitCode === 0 ? { outcome: 'open', executor } : refused('patch-not-a-regular-file');
@@ -552,7 +704,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
         ]),
         { timeoutMs: GIT_TIMEOUT_MS, input: ignored.paths.join('\0') },
       );
-      if (added.exitCode === null || added.error !== undefined) {
+      if (unanswered(added)) {
         return unknown('add-unanswered');
       }
       return added.exitCode === 0 ? { outcome: 'registered' } : refused('git-refused');
@@ -572,7 +724,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
         ...(input === undefined ? {} : { input }),
       });
     const numstat = await git(['apply', '--numstat', '-z', '--', patchPath]);
-    if (numstat.exitCode === null || numstat.error !== undefined) {
+    if (unanswered(numstat)) {
       return unknown('patch-paths-unread');
     }
     const named = numstat.exitCode === 0 ? numstatPaths(numstat.stdout) : null;
@@ -636,21 +788,21 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
           timeoutMs: GIT_TIMEOUT_MS,
         });
       const check = await git(['--check', ...forward]);
-      if (check.exitCode === null || check.error !== undefined) {
+      if (unanswered(check)) {
         return unknown('apply-check-unanswered');
       }
       if (check.exitCode !== 0) {
         return refused('patch-does-not-apply');
       }
       const applied = await git(forward);
-      if (applied.exitCode === null || applied.error !== undefined) {
+      if (unanswered(applied)) {
         return unknown('apply-unanswered');
       }
       if (applied.exitCode !== 0) {
         return refused('git-refused');
       }
       const reverse = await git(['--check', ...backward]);
-      if (reverse.exitCode === null || reverse.error !== undefined) {
+      if (unanswered(reverse)) {
         return unknown('verify-unanswered');
       }
       if (reverse.exitCode !== 0) {
@@ -690,7 +842,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
         timeoutMs: WORKTREE_INSTALL_TIMEOUT_MS,
         maxBufferBytes: INSTALL_MAX_BUFFER_BYTES,
       });
-      if (run.exitCode === null || run.error !== undefined) {
+      if (unanswered(run)) {
         return unknown('install-unanswered');
       }
       // A fixed code: no command output reaches the reason.
