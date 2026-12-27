@@ -755,7 +755,7 @@ describe('orchestrator proposal policy', () => {
       });
     });
 
-    it('matrix: action x fact x {available, unavailable, truncated, duplicate with a conflict, missing field}: only the known column accepts', () => {
+    it('matrix: each action accepts its known facts and refuses a needed list that is unavailable, truncated, in conflict or missing a field, and a needed release or capacity that is unknown', () => {
       for (const kind of KINDS) {
         const { proposal, base } = known(kind);
         expect(codes(evaluate([proposal], { snapshot: base })), `${kind} known`).toEqual(['accepted']);
@@ -795,6 +795,27 @@ describe('orchestrator proposal policy', () => {
           }
           const unavailable = { ...base, sourcesUnavailable: [fact] } as OrchestratorSnapshot;
           expect(codes(evaluate([proposal], { snapshot: unavailable })), `${kind} ${fact}`).toEqual(['accepted']);
+        }
+        const capacity = [capacityRow()];
+        const operations = {
+          release: [{ capacity }, { releaseRunning: null, capacity }, { releaseRunning: true, capacity }],
+          capacity: [
+            { releaseRunning: false },
+            { releaseRunning: false, capacity: null },
+            { releaseRunning: false, capacity: [capacityRow({ lanesInUse: null })] },
+            { releaseRunning: false, capacity: [capacityRow({ lanesInUse: 2, lanesMax: 2 })] },
+          ],
+        };
+        for (const fact of ['release', 'capacity'] as const) {
+          if (needed.has(fact)) {
+            continue;
+          }
+          for (const ops of operations[fact]) {
+            expect(
+              codes(evaluate([proposal], { snapshot: { ...base, ops } })),
+              `${kind} ${fact} ${JSON.stringify(ops)}`,
+            ).toEqual(['accepted']);
+          }
         }
       }
       // An escalation depends on no fact: even a cut, conflicted snapshot lets it through.
@@ -1022,10 +1043,10 @@ describe('orchestrator proposal policy', () => {
 
     it('reports the release and capacity refusals at their place in the fixed order', () => {
       // facts-unknown is read before halted.
-      const beforeHalted = evaluate([dispatch('lane-a'), stop(RUN_ID)], {
+      const beforeHalted = evaluate([dispatch('lane-a')], {
         snapshot: snapshot({ halt: 'halted', units: readyUnits('lane-a'), ops: null }),
       });
-      expect(codes(beforeHalted)).toEqual(['facts-unknown', 'facts-unknown']);
+      expect(codes(beforeHalted)).toEqual(['facts-unknown']);
       // but after source-unavailable, snapshot-truncated and snapshot-conflict.
       const afterSource = evaluate([dispatch('lane-a')], {
         snapshot: snapshot({ units: readyUnits('lane-a'), sourcesUnavailable: ['runs'], ops: null }),
@@ -1052,6 +1073,14 @@ describe('orchestrator proposal policy', () => {
         snapshot: snapshot({ halt: 'halted', units: readyUnits('lane-a'), ops: { releaseRunning: false, capacity: null } }),
       });
       expect(codes(unknownCapacity)).toEqual(['facts-unknown']);
+      // An unknown release answers before a full capacity on the same dispatch.
+      const releaseBeforeFull = evaluate([dispatch('lane-a')], {
+        snapshot: snapshot({
+          units: readyUnits('lane-a'),
+          ops: { releaseRunning: null, capacity: [capacityRow({ lanesInUse: 2, lanesMax: 2 })] },
+        }),
+      });
+      expect(codes(releaseBeforeFull)).toEqual(['facts-unknown']);
       // facts-unknown before owner-hold.
       const beforeOwnerHold = evaluate([stop(RUN_ID)], {
         snapshot: snapshot({ runs: [run({ ownerHold: true })], ops: null }),
@@ -1108,6 +1137,23 @@ describe('orchestrator proposal policy', () => {
       expect(codes(stopStill)).toEqual(['accepted', 'accepted', 'accepted', 'accepted']);
     });
 
+    it('decides the release and capacity facts in act mode as in shadow mode', () => {
+      const full = [capacityRow({ lanesInUse: 2, lanesMax: 2 })];
+      for (const [ops, code] of [
+        [readyOps(), 'accepted'],
+        [{ ...readyOps(), releaseRunning: null }, 'facts-unknown'],
+        [{ releaseRunning: false, capacity: full }, 'no-capacity'],
+      ] as const) {
+        for (const mode of ['shadow', 'act'] as const) {
+          const result = evaluate([dispatch('lane-a')], {
+            mode,
+            snapshot: snapshot({ units: readyUnits('lane-a'), ops }),
+          });
+          expect(codes(result), `${mode} ${code}`).toEqual([code]);
+        }
+      }
+    });
+
     it('reads a release the builder dropped as a cut snapshot', () => {
       const build = (ops?: Record<string, unknown> | null): OrchestratorSnapshot => {
         const result = buildOrchestratorSnapshot(
@@ -1159,6 +1205,8 @@ describe('orchestrator proposal policy', () => {
     });
 
     it('refuses operations facts of a wrong type as malformed', () => {
+      // The same input is accepted while its operations facts are well formed.
+      expect(codes(againstOps(readyOps()))).toEqual(everyAction.map(() => 'accepted'));
       for (const ops of ['free', 7, true, []]) {
         expect(againstOps(ops), JSON.stringify(ops)).toEqual({ ok: false, reason: 'malformed-input' });
       }
@@ -1191,6 +1239,10 @@ describe('orchestrator proposal policy', () => {
       badCount({ lanesMax: '2' }, 'a string lane bound');
       badCount({ lanesMax: -2 }, 'a negative lane bound');
       badCount({ lanesMax: 2.5 }, 'a fractional lane bound');
+      for (const count of [Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53]) {
+        badCount({ lanesInUse: count }, `${count} lanes in use`);
+        badCount({ lanesMax: count }, `a lane bound of ${count}`);
+      }
       malformedCapacity([{}], 'a row without its lane counts');
       malformedCapacity([{ host: 'host-a', lanesInUse: 0 }], 'a row without its lane bound');
       malformedCapacity([{ host: 'host-a', lanesMax: 2 }], 'a row without its lanes in use');
@@ -1217,11 +1269,13 @@ describe('orchestrator proposal policy', () => {
     }
 
     it('refuses null and undefined input as a typed result, never a throw', () => {
+      expect(codes(evaluateProposals(inputWithOps(readyOps()), types.isProxy))).toEqual(['accepted']);
       refuse('null', null);
       refuse('undefined', undefined);
     });
 
     it('refuses a non-iterable, a sparse array and a lying array-like where an array is declared', () => {
+      expect(codes(evaluateProposals(inputWithOps(readyOps()), types.isProxy))).toEqual(['accepted']);
       refuse('a string where the proposals list is declared', {
         proposals: 'dispatch',
         snapshot: snapshot(),
@@ -1260,6 +1314,7 @@ describe('orchestrator proposal policy', () => {
     });
 
     it('refuses a wrong primitive in either direction and a throwing getter inside the snapshot', () => {
+      expect(codes(evaluateProposals(inputWithOps(readyOps()), types.isProxy))).toEqual(['accepted']);
       refuse('a number where a string is declared', {
         proposals: [],
         snapshot: snapshot({ takenAt: 5 as unknown as string }),

@@ -568,7 +568,11 @@ function laneCount(record: Record<string, unknown>, key: string): number | null 
   return value;
 }
 
-/** Reads one host capacity row of the frozen snapshot. Only the two lane counts are read. */
+/**
+ * Reads one host capacity row of the frozen snapshot. Only the two lane counts
+ * are read: a malformed or repeated host name is refused where the snapshot is
+ * built.
+ */
 function parseCapacityRow(value: unknown): PolicyCapacity | null {
   if (!isRecord(value)) {
     return null;
