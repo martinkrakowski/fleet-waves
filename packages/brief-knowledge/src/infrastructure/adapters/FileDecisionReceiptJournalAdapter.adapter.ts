@@ -667,9 +667,11 @@ export class FileDecisionReceiptJournalAdapter implements DecisionReceiptJournal
 
   /**
    * The settle body under both month locks: the reservation is resolved from
-   * either month's file, the once-only check covers either month's settled
-   * lines, and the settled line is appended to the current month's file with
-   * the `at` of the reading taken under the locks.
+   * the current month's file first and the previous month's only when it is not
+   * there (a reservation is never settled in a month before its own), the
+   * once-only check covers the settled lines of every file read, and the
+   * settled line is appended to the current month's file with the `at` of the
+   * reading taken under the locks.
    */
   private async appendSettledLine(
     monthKey: string,
@@ -679,10 +681,12 @@ export class FileDecisionReceiptJournalAdapter implements DecisionReceiptJournal
     validated: ValidatedReceipt,
   ): Promise<void> {
     const monthEntries = await this.readMonthEntries(monthKey);
-    const previousEntries = await this.readMonthEntries(previousKey);
-    const reservation =
-      findReservedEntry(monthEntries, reservationId) ??
-      findReservedEntry(previousEntries, reservationId);
+    let previousEntries: JournalEntry[] = [];
+    let reservation = findReservedEntry(monthEntries, reservationId);
+    if (!reservation) {
+      previousEntries = await this.readMonthEntries(previousKey);
+      reservation = findReservedEntry(previousEntries, reservationId);
+    }
     if (!reservation) {
       throw new Error(
         `FileDecisionReceiptJournalAdapter cannot settle unknown reservation ${reservationId}`,
