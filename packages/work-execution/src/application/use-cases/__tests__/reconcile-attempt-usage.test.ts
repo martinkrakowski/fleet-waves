@@ -677,13 +677,19 @@ describe('reconcile attempt usage', () => {
       isProxy: types.isProxy,
     });
 
-    await expect(
-      useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW_ISO }),
-    ).rejects.toThrow('release failed');
+    const reason =
+      'Session ended, but its capacity reservation could not be released';
+    expect(
+      await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW_ISO }),
+    ).toEqual({ outcome: 'unknown', attempt: attempt(), reason });
     expect(repo.attempts.get(ATTEMPT_ID)?.state).toBe('running');
     expect(repo.attempts.get(ATTEMPT_ID)?.usage).toBeUndefined();
     expect(spendLedger.rows).toHaveLength(0);
-    expect(await journal.listJournalEntriesForAttempt(ATTEMPT_ID)).toHaveLength(0);
+    expect(
+      await journal.listJournalEntriesForAttempt(ATTEMPT_ID),
+    ).toMatchObject([
+      { action: 'reconcile', status: 'ambiguous', detail: reason },
+    ]);
     expect(await journal.listActiveReservations()).toHaveLength(1);
 
     const result = await useCase.reconcileAttempt({
@@ -700,10 +706,30 @@ describe('reconcile attempt usage', () => {
     expect(released).toEqual([true]);
     expect(await journal.listActiveReservations()).toHaveLength(0);
     const entries = await journal.listJournalEntriesForAttempt(ATTEMPT_ID);
-    expect(entries).toHaveLength(1);
-    expect(entries[0]?.detail).toBe(
+    expect(entries).toHaveLength(2);
+    expect(entries.at(-1)?.detail).toBe(
       'Authoritative completion receipt matched',
     );
+  });
+
+  it('a failed release whose journal entry fails too is still answered as unknown', async () => {
+    const repo = attemptRepo(attempt());
+    const journal = actionJournal();
+    journal.releaseCapacityReservation = async () => {
+      throw new Error('release failed');
+    };
+    journal.appendJournalEntry = async () => {
+      throw new Error('journal failed');
+    };
+
+    const result = await new ReconcileAttemptUseCase({
+      attemptRepo: repo,
+      journal,
+      runner: endingRunner(),
+    }).reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW_ISO });
+
+    expect(result.outcome).toBe('unknown');
+    expect(repo.attempts.get(ATTEMPT_ID)?.state).toBe('running');
   });
 
   it('reconcile without usage ports behaves as before', async () => {

@@ -160,6 +160,34 @@ async function appendJournalEntry(
   return entry;
 }
 
+/**
+ * The answer when the session ended but its capacity could not be released:
+ * the attempt stays as it was, so a later reconcile tries again. A journal that
+ * fails too does not turn the answer into a throw.
+ */
+async function releaseFailed(
+  journal: ExecutionJournalPort,
+  attempt: AttemptRecord,
+  nowIso: string,
+): Promise<ReconcileAttemptResult> {
+  const reason = 'Session ended, but its capacity reservation could not be released';
+  try {
+    await appendJournalEntry(journal, {
+      attemptId: attempt.id,
+      workOrderId: attempt.workOrderId,
+      action: 'reconcile',
+      baseCommit: attempt.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'ambiguous',
+      sessionId: attempt.sessionId,
+      detail: reason,
+    });
+  } catch {
+    // The answer itself names the failure.
+  }
+  return { outcome: 'unknown', attempt, reason };
+}
+
 /** The journal text of an ended attempt; it names a recording gap, or usage that could not be read. */
 function endedDetail(recorded: AttemptRecord, gap: string | undefined): string {
   const usage = recorded.usage ?? null;
@@ -534,7 +562,11 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       // Release before saving the terminal record. A failed release must leave
       // the attempt retryable: the conductor reconciles running attempts, but
       // skips an attempt already recorded as ended.
-      await deps.journal.releaseCapacityReservation(attempt.id, nowIso);
+      try {
+        await deps.journal.releaseCapacityReservation(attempt.id, nowIso);
+      } catch {
+        return releaseFailed(deps.journal, attempt, nowIso);
+      }
       await deps.attemptRepo.saveAttempt(ended);
       const { attempt: recorded, gap } = await recordAttemptUsageBestEffort({
         attempt: ended,
