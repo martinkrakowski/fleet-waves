@@ -123,7 +123,7 @@ export type {
   DecodeJsonDocumentOptions,
 } from './decoded-json-read.js';
 
-export { repositoryKey, sameRepository } from './repository-alias.js';
+export { repositoryKey, sameRepository, sameRepositoryRef, repositorySpellings } from './repository-alias.js';
 
 export {
   matchesWildcard,
