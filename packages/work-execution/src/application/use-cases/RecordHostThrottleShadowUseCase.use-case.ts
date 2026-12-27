@@ -322,7 +322,8 @@ function normalizeUnknown(value: unknown, depth: number): unknown {
   if (Array.isArray(value)) {
     return value.map((item) => normalizeUnknown(item, depth - 1));
   }
-  const out: Record<string, unknown> = {};
+  // A null-prototype object keeps every key as an own data property, including `__proto__`.
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const [key, item] of Object.entries(value)) {
     out[key] = normalizeUnknown(item, depth - 1);
   }
@@ -576,20 +577,21 @@ function hostByAttemptOf(reservations: readonly unknown[]): Map<string, string> 
   return byAttempt;
 }
 
-/** A run's host is the host of the first of its attempts that still holds a reservation. */
-function hostOfRun(run: unknown, byAttempt: ReadonlyMap<string, string>): string | null {
+/** Every host of a run's attempts that still hold a reservation. */
+function hostsOfRun(run: unknown, byAttempt: ReadonlyMap<string, string>): ReadonlySet<string> {
+  const hosts = new Set<string>();
   if (!isRecord(run) || !Array.isArray(run['attemptIds'])) {
-    return null;
+    return hosts;
   }
   for (const attemptId of run['attemptIds']) {
     if (typeof attemptId === 'string') {
       const hostName = byAttempt.get(attemptId);
       if (hostName !== undefined) {
-        return hostName;
+        hosts.add(hostName);
       }
     }
   }
-  return null;
+  return hosts;
 }
 
 /**
@@ -847,8 +849,8 @@ export class RecordHostThrottleShadowUseCase implements RecordHostThrottleShadow
     deadline: Deadline,
   ): Promise<Facts> {
     for (const run of runs) {
-      const hostName = hostOfRun(run, byAttempt);
-      if (hostName === null) continue;
+      const hostNames = hostsOfRun(run, byAttempt);
+      if (hostNames.size === 0) continue;
       const runId = (run as Record<string, unknown>)['runId'];
       if (typeof runId !== 'string') return { byHost: new Map(), ok: false };
       const entriesRaw = await this.bounded(deadline, () => this.deps.runJournal.listForRun(runId));
@@ -856,8 +858,10 @@ export class RecordHostThrottleShadowUseCase implements RecordHostThrottleShadow
       const entries = decodeBoundary(entriesRaw.value, JOURNAL_LIST_CODEC, FACTS_MAX_BYTES);
       if (!Array.isArray(entries)) return { byHost: new Map(), ok: false };
       const state = laneRunJournalState(entries as unknown as readonly LaneRunJournalEntryRecord[], runId);
-      if (!isTerminalLaneRunState(state)) addCount(counts, hostName, 'activeRuns', 1);
-      if (isBeforeGating(state)) addCount(counts, hostName, 'lookAheadGateDemand', 1);
+      for (const hostName of hostNames) {
+        if (!isTerminalLaneRunState(state)) addCount(counts, hostName, 'activeRuns', 1);
+        if (isBeforeGating(state)) addCount(counts, hostName, 'lookAheadGateDemand', 1);
+      }
     }
     return { byHost: counts, ok: true };
   }

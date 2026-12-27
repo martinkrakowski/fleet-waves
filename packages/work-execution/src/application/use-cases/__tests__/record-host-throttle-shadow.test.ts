@@ -531,6 +531,23 @@ describe('RecordHostThrottleShadowUseCase', () => {
     expect(h.journalReads).toEqual([r1, r2]);
   });
 
+  it('adds a run holding reservations on two hosts to both hosts counts', async () => {
+    const r1 = runIdOf(8);
+    const h = harness({
+      reservations: [reservation('e1', 'host-a'), reservation('e2', 'host-b')],
+      runs: [run(r1, ['e1', 'e2'])],
+      statesByRun: new Map([[r1, 'ready']]),
+    });
+
+    await h.useCase.recordHostThrottleShadow(request(['host-a', 'host-b']));
+
+    const hostA = h.rows.find((row) => row.hostName === 'host-a');
+    const hostB = h.rows.find((row) => row.hostName === 'host-b');
+    expect(hostA).toMatchObject({ activeRuns: 1, continuingPending: 0, lookAheadGateDemand: 1 });
+    expect(hostB).toMatchObject({ activeRuns: 1, continuingPending: 0, lookAheadGateDemand: 1 });
+    expect(h.journalReads).toEqual([r1]);
+  });
+
   it('excludes terminal runs and runs at or after gating from the counts', async () => {
     const r1 = runIdOf(3);
     const r2 = runIdOf(4);
@@ -749,6 +766,7 @@ describe('RecordHostThrottleShadowUseCase', () => {
       ['a wrong type', serialize({ ...request(['host-a']), hosts: 42 })],
       ['an unknown key', withRawKey(serialize(request(['host-a'])), '"surprise":1')],
       ['a reserved key', withRawKey(serialize(request(['host-a'])), '"__proto__":{}')],
+      ['a reserved __proto__ key holding null', withRawKey(serialize(request(['host-a'])), '"__proto__":null')],
       [
         'an array-like object where an array is declared',
         serialize({ ...request(['host-a']), hosts: { 0: request(['host-a']).hosts[0], length: 1 } }),
@@ -772,6 +790,7 @@ describe('RecordHostThrottleShadowUseCase', () => {
       ['a wrong type', serialize({ outcome: 'ok', reading: 'wrong' })],
       ['an unknown key', withRawKey(okProbe(), '"surprise":1')],
       ['a reserved key', withRawKey(okProbe(), '"constructor":1')],
+      ['a reserved __proto__ key holding null', withRawKey(okProbe(), '"__proto__":null')],
       [
         'an array-like object where an array is declared',
         serialize({
