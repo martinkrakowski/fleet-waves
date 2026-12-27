@@ -1,7 +1,11 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import type { FleetInstallationV2, PolicySection } from '../types.js';
-import { requireValidInstallationModel } from '../load.js';
+import { loadInstallation, requireValidInstallationModel } from '../load.js';
 import { parseInstallation } from '../parse.js';
 import {
   BOARD_BOUNDS,
@@ -91,7 +95,76 @@ describe('policy.board (WB6p)', () => {
     expect(defaults.declarationTtlMinutes).toBe(90);
     expect(defaults.doneWindowDays).toBe(14);
     expect(defaults.forgeSyncMinutes).toBe(10);
+    expect(defaults.stallMultiplier).toBe(3);
     expect(Object.isFrozen(defaults)).toBe(true);
+  });
+
+  it('resolveBoardPolicy defaults the multiplier to three when it is absent', () => {
+    const parsed = parseV2Fixture(withBoard({}));
+    expect(parsed.policy?.board).toEqual({});
+    expect(resolveBoardPolicy(undefined).stallMultiplier).toBe(3);
+    expect(resolveBoardPolicy(parsed.policy).stallMultiplier).toBe(3);
+    expect(resolveBoardPolicy({ board: { forgeStaleMinutes: 30 } } as never)).toEqual({
+      ...DEFAULT_BOARD_POLICY,
+      forgeStaleMinutes: 30,
+    });
+  });
+
+  it('parseInstallation accepts the minimum and maximum stall multipliers', () => {
+    for (const multiplier of [2, 20]) {
+      const parsed = parseV2Fixture(withBoard({ stallMultiplier: multiplier }));
+      expect(parsed.policy?.board).toEqual({ stallMultiplier: multiplier });
+    }
+  });
+
+  it('resolveBoardPolicy accepts the minimum and maximum stall multipliers', () => {
+    for (const multiplier of [2, 20]) {
+      expect(resolveBoardPolicy({ board: { stallMultiplier: multiplier } } as never)).toEqual({
+        ...DEFAULT_BOARD_POLICY,
+        stallMultiplier: multiplier,
+      });
+    }
+  });
+
+  it('parseInstallation refuses a multiplier outside its bounds', () => {
+    for (const multiplier of [1, 21, 1.5]) {
+      expect(parseInstallation(withBoard({ stallMultiplier: multiplier }))).toEqual({
+        ok: false,
+        errors: ['policy.board.stallMultiplier: must be an integer 2..20'],
+      });
+    }
+  });
+
+  it('parseInstallation refuses a null or string stall multiplier', () => {
+    for (const multiplier of [null, '3']) {
+      expect(parseInstallation(withBoard({ stallMultiplier: multiplier }))).toEqual({
+        ok: false,
+        errors: ['policy.board.stallMultiplier: must be an integer 2..20'],
+      });
+    }
+  });
+
+  it('resolveBoardPolicy falls back to the default block for a bad multiplier', () => {
+    for (const multiplier of [1, 21, 1.5, null, '3']) {
+      expect(
+        resolveBoardPolicy({ board: { stallMultiplier: multiplier } } as never),
+      ).toEqual(DEFAULT_BOARD_POLICY);
+      expect(
+        resolveBoardPolicy({
+          board: { stallMultiplier: multiplier, forgeStaleMinutes: 30 },
+        } as never),
+      ).toEqual(DEFAULT_BOARD_POLICY);
+    }
+  });
+
+  it('writeInstallationV2 round-trips the stall multiplier', () => {
+    const parsed = parseV2Fixture(withBoard({ stallMultiplier: 4 }));
+    const written = writeInstallationV2(parsed);
+    expect(written).toContain('"stallMultiplier": 4');
+    expect(parseInstallation(JSON.parse(written))).toEqual({
+      ok: true,
+      installation: parsed,
+    });
   });
 
   it('defaults fill only absent fields and round-trips', () => {
@@ -99,7 +172,14 @@ describe('policy.board (WB6p)', () => {
       {},
       { forgeStaleMinutes: 30 },
       { doneWindowDays: 7 },
-      { forgeStaleMinutes: 20, declarationTtlMinutes: 120, doneWindowDays: 30, forgeSyncMinutes: 5 },
+      { stallMultiplier: 4 },
+      {
+        forgeStaleMinutes: 20,
+        declarationTtlMinutes: 120,
+        doneWindowDays: 30,
+        forgeSyncMinutes: 5,
+        stallMultiplier: 8,
+      },
     ];
     for (const block of blocks) {
       const typed = block as {
@@ -107,12 +187,14 @@ describe('policy.board (WB6p)', () => {
         declarationTtlMinutes?: number;
         doneWindowDays?: number;
         forgeSyncMinutes?: number;
+        stallMultiplier?: number;
       };
       const resolved = resolveBoardPolicy({ board: block } as never);
       expect(resolved.forgeStaleMinutes).toBe(typed.forgeStaleMinutes ?? 15);
       expect(resolved.declarationTtlMinutes).toBe(typed.declarationTtlMinutes ?? 90);
       expect(resolved.doneWindowDays).toBe(typed.doneWindowDays ?? 14);
       expect(resolved.forgeSyncMinutes).toBe(typed.forgeSyncMinutes ?? 10);
+      expect(resolved.stallMultiplier).toBe(typed.stallMultiplier ?? 3);
       const parsed = parseV2Fixture(withBoard(block));
       const written = writeInstallationV2(parsed);
       expect(parseInstallation(JSON.parse(written))).toEqual({
@@ -185,8 +267,53 @@ describe('policy.board (WB6p)', () => {
     expect(getterRan).toBe(false);
   });
 
+  it('parseInstallation refuses an unknown board key', () => {
+    expect(parseInstallation(withBoard({ stallMultiplier: 3, extra: true }))).toEqual({
+      ok: false,
+      errors: ['policy.board: unknown key'],
+    });
+  });
+
+  it('parseInstallation refuses reserved board keys', () => {
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const board: Record<string, unknown> = { stallMultiplier: 3 };
+      Object.defineProperty(board, key, {
+        configurable: true,
+        enumerable: true,
+        value: true,
+        writable: true,
+      });
+      expect(parseInstallation(withBoard(board))).toEqual({
+        ok: false,
+        errors: ['policy.board: unknown key'],
+      });
+    }
+  });
+
+  it('parseInstallation refuses an array-like object where an array is declared', () => {
+    const forbiddenRoutes = { ...validV2.policy.forbiddenRoutes[0] };
+    expect(
+      parseInstallation({
+        ...validV2,
+        policy: {
+          ...validV2.policy,
+          forbiddenRoutes: { 0: forbiddenRoutes, length: 1 },
+        },
+      }),
+    ).toEqual({
+      ok: false,
+      errors: ['policy.forbiddenRoutes: must be an array'],
+    });
+  });
+
   it('returns a validation error without running a throwing own getter', () => {
-    for (const field of ['forgeStaleMinutes', 'declarationTtlMinutes', 'doneWindowDays', 'forgeSyncMinutes'] as const) {
+    for (const field of [
+      'forgeStaleMinutes',
+      'declarationTtlMinutes',
+      'doneWindowDays',
+      'forgeSyncMinutes',
+      'stallMultiplier',
+    ] as const) {
       let getterRan = false;
       const board: Record<string, unknown> = {};
       Object.defineProperty(board, field, {
@@ -255,8 +382,43 @@ describe('policy.board (WB6p)', () => {
     expect(DEFAULT_BOARD_POLICY.declarationTtlMinutes).toBe(90);
     expect(DEFAULT_BOARD_POLICY.doneWindowDays).toBe(14);
     expect(DEFAULT_BOARD_POLICY.forgeSyncMinutes).toBe(10);
+    expect(DEFAULT_BOARD_POLICY.stallMultiplier).toBe(3);
     expect(BOARD_BOUNDS.forgeStaleMinutes).toEqual({ min: 1, max: 1440 });
     expect(BOARD_BOUNDS.declarationTtlMinutes).toEqual({ min: 1, max: 10080 });
     expect(BOARD_BOUNDS.doneWindowDays).toEqual({ min: 1, max: 3650 });
+    expect(BOARD_BOUNDS.stallMultiplier).toEqual({ min: 2, max: 20 });
+  });
+});
+
+describe('installation input boundary', () => {
+  it('loadInstallation refuses an oversized file before parsing it', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'fleet-board-'));
+    try {
+      const file = join(directory, 'oversized.json');
+      await writeFile(file, ' '.repeat(2_000_000));
+      const result = loadInstallation({ file });
+      expect(result.status).toBe('invalid');
+      if (result.status === 'invalid') {
+        expect(result.errors).toHaveLength(1);
+        expect(result.errors[0]).toMatch(/: unreadable$/);
+      }
+    } finally {
+      await rm(directory, { force: true, recursive: true });
+    }
+  });
+
+  it('loadInstallation refuses text that does not parse', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'fleet-board-'));
+    try {
+      const file = join(directory, 'malformed.json');
+      await writeFile(file, '{"schemaVersion":');
+      const result = loadInstallation({ file });
+      expect(result.status).toBe('invalid');
+      if (result.status === 'invalid') {
+        expect(result.errors).toEqual([`${file}: invalid JSON`]);
+      }
+    } finally {
+      await rm(directory, { force: true, recursive: true });
+    }
   });
 });
