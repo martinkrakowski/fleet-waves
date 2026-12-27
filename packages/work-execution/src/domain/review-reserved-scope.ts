@@ -1,14 +1,16 @@
 /**
  * What a code review or a pre-merge review is told about the brief: the parts
- * the brief reserves for other units, the files it owns, and its one input
- * boundary line. Nothing else of the brief is passed on, so the review stays
+ * the brief reserves for other units, the files it owns, its one input
+ * boundary line and its goal. Nothing else of the brief is passed on, so the review stays
  * independent of it.
  *
  * The brief marks the parts with one section, `## Deferred`, holding one list
- * item per part (`- <part> -> <unit>`). A brief without the section, or whose
- * only item is `nothing`, yields no extract and the review runs as it always
- * did. The caller passes the digest-verified frozen brief, never lane output.
+ * item per part (`- <part> -> <unit>`). A brief may also leave work out in a
+ * sentence of its `## Goal`, so that section is carried too. A brief with none
+ * of the three yields no extract and the review runs without one. The caller passes the digest-verified frozen brief, never lane output.
  */
+
+import { isTruncatedOriginalBrief } from './lane-run-handover.js';
 
 export interface ReviewReservedScope {
   /** One line per part the brief leaves to another unit. */
@@ -22,10 +24,22 @@ export interface ReviewReservedScope {
    * characters; it is never truncated.
    */
   readonly inputBoundary?: string;
+  /**
+   * The `## Goal` section on one line, outside code fences. Absent when the
+   * brief has no such section, more than one, or one over
+   * `MAX_REVIEW_GOAL_LENGTH` characters; it is never truncated, because a cut
+   * could drop the words that limit what a sentence leaves out. For the same
+   * reason it is absent when a fix-round handover cut the brief itself.
+   */
+  readonly goal?: string;
 }
 
 /** The heading that opens the reserved parts; the section ends at the next heading of its level or above. */
 export const RESERVED_PARTS_HEADING = '## Deferred';
+/** The heading that opens the goal; the section ends at the next heading of its level or above. */
+export const GOAL_HEADING = '## Goal';
+/** Characters of the goal on one line; a longer goal is not carried. */
+export const MAX_REVIEW_GOAL_LENGTH = 2000;
 export const MAX_RESERVED_PARTS = 10;
 export const MAX_RESERVED_OWNED_PATHS = 20;
 /** Characters of one line of the extract; a longer one is cut. */
@@ -122,14 +136,35 @@ function inputBoundaryOf(prose: string): string | undefined {
   return repeated || found === undefined || found.length > MAX_RESERVED_LINE_LENGTH ? undefined : found;
 }
 
-/** The extract of a verified brief, or undefined when the brief reserves nothing. */
+/** The text of the brief's one `## Goal` section on one line, or undefined (see `ReviewReservedScope.goal`). */
+function goalOf(prose: string): string | undefined {
+  if (isTruncatedOriginalBrief(prose)) {
+    return undefined;
+  }
+  const lines: string[] = [];
+  let sections = 0;
+  let inSection = false;
+  linesOutsideFences(prose, (line) => {
+    if (SECTION_HEADING.test(line)) {
+      inSection = line.trimEnd() === GOAL_HEADING;
+      sections += inSection ? 1 : 0;
+    } else if (inSection) {
+      lines.push(line);
+    }
+  });
+  const goal = lines.join(' ').replace(/[\s\p{Cc}]+/gu, ' ').trim();
+  return sections !== 1 || goal === '' || goal.length > MAX_REVIEW_GOAL_LENGTH ? undefined : goal;
+}
+
+/** The extract of a verified brief, or undefined when the brief has no reserved part, boundary line or goal. */
 export function reviewReservedScopeOf(
   prose: string,
   manifest: Readonly<Record<string, unknown>>,
 ): ReviewReservedScope | undefined {
   const parts = reservedPartsOf(prose);
   const inputBoundary = inputBoundaryOf(prose);
-  if (parts.length === 0 && inputBoundary === undefined) {
+  const goal = goalOf(prose);
+  if (parts.length === 0 && inputBoundary === undefined && goal === undefined) {
     return undefined;
   }
   const declared = manifest.ownedPaths;
@@ -138,5 +173,6 @@ export function reviewReservedScopeOf(
     reservedParts: bounded(parts, MAX_RESERVED_PARTS),
     ownedPaths: bounded(owned, MAX_RESERVED_OWNED_PATHS),
     ...(inputBoundary !== undefined ? { inputBoundary } : {}),
+    ...(goal !== undefined ? { goal } : {}),
   };
 }

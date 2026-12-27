@@ -69,6 +69,7 @@ import {
   type AuthorizeUnsealedWorktreeRemovalRequest,
   type AuthorizeUnsealedWorktreeRemovalResult,
   type AttemptRunnerRecord,
+  type DetachedGateJobsOptions,
   type ExecutionRunnerPort,
   type ForgeReadAdapter,
   type MergeRecordRepositoryAdapter,
@@ -108,6 +109,8 @@ import type {
 
 export interface ComposeConductorInput {
   readonly stateDir?: string;
+  /** The detached gate jobs folder resolved from the operator environment (or the caller's option). */
+  readonly gateJobs?: DetachedGateJobsOptions;
   /** CDR1c: the lane-run stores the composition shares; built here from `stateDir` when omitted. */
   readonly laneRunRepository?: LaneRunRepositoryAdapter;
   readonly laneRunJournal?: LaneRunJournalAdapter;
@@ -793,6 +796,7 @@ export function composeConductor(input: ComposeConductorInput) {
       runJournal: laneRunJournal,
       executionJournal,
       hostExecutors: () => gateHostExecutors(installation, executorForRecordedHost),
+      ...(input.gateJobs === undefined ? {} : { gateJobs: input.gateJobs }),
     }),
     reaperFindingRepository,
     newUlid: conductorNewUlid,

@@ -67,6 +67,7 @@ import {
   MAX_RESERVED_LINE_LENGTH,
   MAX_RESERVED_OWNED_PATHS,
   MAX_RESERVED_PARTS,
+  MAX_REVIEW_GOAL_LENGTH,
   type ReviewReservedScope,
 } from '../../domain/review-reserved-scope.js';
 import { screenTransportText } from '../../domain/review-transport-screen.js';
@@ -409,13 +410,21 @@ function readReservedLines(source: unknown, key: string, max: number): string[] 
     : null;
 }
 
+/** One optional text of the extract: an own data property of at most `max` characters on one line, else undefined. */
+function readReservedText(source: unknown, key: string, max: number): string | undefined {
+  const read = ownProperty(source, key);
+  const text = read === undefined || read === 'unreadable' ? undefined : read.value;
+  // The length is checked once, before any scan.
+  return typeof text === 'string' && text.length <= max && !/\p{Cc}/u.test(text) ? text : undefined;
+}
+
 /**
  * The reserved scope of a request, copied. A malformed one is dropped, not
  * refused: the review then runs without it, which only makes it stricter. The
- * input boundary line is copied only when it is an own data property holding a
- * string of at most `MAX_RESERVED_LINE_LENGTH` characters without control
- * characters (its length is checked once, before any scan); anything else
- * drops the field and keeps the rest of the scope. Any other own key is
+ * input boundary line and the goal are each copied only when they are an own
+ * data property holding a string within its limit (`MAX_RESERVED_LINE_LENGTH`,
+ * `MAX_REVIEW_GOAL_LENGTH`) without control characters; anything else
+ * drops that field and keeps the rest of the scope. Any other own key is
  * ignored, never copied.
  */
 function readReservedScope(value: unknown): ReviewReservedScope | undefined {
@@ -429,13 +438,14 @@ function readReservedScope(value: unknown): ReviewReservedScope | undefined {
     if (reservedParts === null || ownedPaths === null) {
       return undefined;
     }
-    const boundaryRead = ownProperty(value, 'inputBoundary');
-    const boundary = boundaryRead === undefined || boundaryRead === 'unreadable' ? undefined : boundaryRead.value;
-    const validBoundary =
-      typeof boundary === 'string' && boundary.length <= MAX_RESERVED_LINE_LENGTH && !/\p{Cc}/u.test(boundary)
-        ? boundary
-        : undefined;
-    return { reservedParts, ownedPaths, ...(validBoundary !== undefined ? { inputBoundary: validBoundary } : {}) };
+    const inputBoundary = readReservedText(value, 'inputBoundary', MAX_RESERVED_LINE_LENGTH);
+    const goal = readReservedText(value, 'goal', MAX_REVIEW_GOAL_LENGTH);
+    return {
+      reservedParts,
+      ownedPaths,
+      ...(inputBoundary !== undefined ? { inputBoundary } : {}),
+      ...(goal !== undefined ? { goal } : {}),
+    };
   } catch {
     return undefined;
   }
