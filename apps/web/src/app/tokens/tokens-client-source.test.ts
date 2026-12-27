@@ -73,7 +73,7 @@ describe("tokens client source", () => {
     expect(briefIndex).toBeGreaterThan(tokensIndex);
     expect(navSource).toMatch(/href: "\/tokens",[\s\S]*?label: "Tokens",[\s\S]*?sample: false/);
     expect(sidebarSource).toContain(
-      "Brief and Knowledge show sample data · Lanes, Projects, Attempt, Questions, Conductor, Seats and Tokens read the API when configured",
+      "Knowledge shows sample data · other views read the API when configured",
     );
   });
 });

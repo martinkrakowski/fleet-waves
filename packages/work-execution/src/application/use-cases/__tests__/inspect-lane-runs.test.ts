@@ -12,7 +12,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunParkReason, LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
-import { laneRunConductEntry } from '../../../domain/lane-run-step-facts.js';
+import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import type { AttemptRecord } from '../../../domain/execution-records.js';
 import type { LaneRunParkFindingView } from '../../../domain/park-findings-view.js';
 import { ConductorDriverLeaseAdapter } from '../../../infrastructure/adapters/ConductorDriverLeaseAdapter.adapter.js';
@@ -226,6 +226,28 @@ describe('InspectLaneRunsUseCase (GB2)', () => {
       FINDING,
       { findingId: 'finding-2', severity: 'major', summary: 'second', filePath: 'src/b.ts', line: 9 },
     ]);
+  });
+
+  it('leaves out a failed review that its step passed by its scope, and shows it while the step has no result', async () => {
+    const requestId = 'review-01JB0000000000000000000A01';
+    const harness = makeHarness({
+      reviewReceipts: reviewPort(async ({ candidateHeadSha, kind }) =>
+        kind !== 'brief-check'
+          ? { outcome: 'not-found' }
+          : {
+              outcome: 'found',
+              receipt: {
+                receiptId: 'rcpt-1', requestId, kind, reviewerModel: 'review-model-1', candidateHeadSha,
+                verdict: 'failed', findings: [{ ...FINDING, severity: 'major' }], clearedByScope: true,
+              },
+            }),
+    });
+    const key = `${RUN_ID}/r0/brief-check/0@${COMMIT_A.slice(0, 12)}`;
+    await harness.runJournal.append(laneRunIntentEntry('01JB0000000000000000000002', RUN_ID, key, requestId, NOW));
+    await seedParkedRun(harness, 'blocker-after-round-2');
+    expect((await statusRuns(harness))[0]!.reviewFindings).toEqual([{ ...FINDING, severity: 'major' }]);
+    await harness.runJournal.append(laneRunResultEntry('01JB0000000000000000000003', RUN_ID, key, 'completed', 'review-passed', NOW));
+    expect((await statusRuns(harness))[0]!.reviewFindings).toEqual([]);
   });
 
   it('answers [] when the receipt is not-found for a blocker park', async () => {
