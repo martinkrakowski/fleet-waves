@@ -15,6 +15,7 @@
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { MergeQueueEnqueueCommand } from '../../ports/out/MergeQueueRepositoryPort.out-port.js';
 import { head12Of, laneRunMergeEnqueueKey, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
+import { matchLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
@@ -194,7 +195,7 @@ async function appendFinal(
   ctx: AdvanceStepContext,
   request: AdvanceLaneRunRequest,
   decision: ActDecision | ReconcileDecision,
-  outcome: 'completed' | 'refused' | 'overtaken',
+  outcome: 'completed' | 'refused' | 'overtaken' | 'ambiguous',
   reasonCode: LaneRunResultReasonCode,
   detail: string | null,
 ): Promise<AdvanceLaneRunResult> {
@@ -250,6 +251,8 @@ function isInputs(value: EnqueueInputs | AdvanceLaneRunResult): value is Enqueue
  * Enqueue the run's head under the minted entry id and report the result: a refusal is a final
  * refused result; a created, duplicate or superseding answer, a throw or an answer of any other
  * shape leaves the intent open (the queue holds the entry, or the reconcile asks again).
+ * Only a pull request read on the run's base branch is enqueued: another base is refused, a
+ * base the read does not name is ambiguous, and without a read the run waits.
  */
 async function enqueueEntry(
   ctx: AdvanceStepContext,
@@ -258,10 +261,21 @@ async function enqueueEntry(
   request: AdvanceLaneRunRequest,
   inputs: EnqueueInputs,
   entryId: string,
+  pr: GatheredLaneRunFacts['facts']['pr'],
 ): Promise<AdvanceLaneRunResult> {
   const enqueueMerge = ctx.deps.enqueueMerge;
   if (enqueueMerge === undefined) {
     return { outcome: 'not-wired', step: decision.step };
+  }
+  if (pr === null) {
+    return WAIT;
+  }
+  const base = matchLaneRunBaseBranch(record, pr.baseRef);
+  if (base === 'unreadable') {
+    return appendFinal(ctx, request, decision, 'ambiguous', 'forge-ambiguous', null);
+  }
+  if (base === 'other-base') {
+    return appendFinal(ctx, request, decision, 'refused', 'merge-enqueue-refused', 'other-base');
   }
   const command: MergeQueueEnqueueCommand = {
     repository: inputs.repository,
@@ -335,7 +349,7 @@ export async function performMergeEnqueue(
   if (gathered.facts.state === 'merging' && gathered.facts.ci === 'failed' && prHead !== undefined && prHead === inputs.headSha) {
     return appendFinal(ctx, request, decision, 'completed', 'merge-dropped', 'checks');
   }
-  return enqueueEntry(ctx, record, decision, request, inputs, entryId);
+  return enqueueEntry(ctx, record, decision, request, inputs, entryId, gathered.facts.pr);
 }
 
 /**
@@ -502,7 +516,7 @@ export async function reconcileMergeEnqueue(
     if (redChecks) {
       return settleRedChecks(ctx, decision, request, null, inputs.deadlineIso);
     }
-    return enqueueEntry(ctx, record, decision, request, inputs, mintedId);
+    return enqueueEntry(ctx, record, decision, request, inputs, mintedId, gathered.facts.pr);
   }
   const final = finalAnswerOf(tip);
   if (redChecks && (final === null || (final.reasonCode === 'merge-dropped' && final.detail === 'operator-dropped'))) {

@@ -57,7 +57,7 @@ describe('merge-enqueue under a killall halt (KA3-1)', () => {
       round: 0,
     } as unknown as LaneRunRecord;
     const gathered: GatheredLaneRunFacts = {
-      facts: {} as never,
+      facts: { pr: { state: 'open', head12: HEAD12, headSha: HEAD_SHA, baseRef: 'main' } } as never,
       deadlineUnknown: false,
       latestAttempt: {
         artifacts: { headCommit: HEAD_SHA },
@@ -266,5 +266,79 @@ describe('performMergeEnqueue on red checks (CB25)', () => {
     expect(result).toMatchObject({ outcome: 'acted', reasonCode: 'merge-dropped', detail: 'checks' });
     expect(enqueued).toEqual([]);
     expect(appended.map((e) => e.kind)).toEqual(['intent', 'result']);
+  });
+});
+
+describe('merge-enqueue and the base branch of the pull request', () => {
+  const setup = (baseRef: unknown, baseBranch?: string, readable = true) => {
+    const journal: Record<string, unknown>[] = [];
+    const enqueued: string[] = [];
+    const ctx = {
+      deps: {
+        enqueueMerge: { enqueue: async (c: { entryId: string }) => { enqueued.push(c.entryId); return { outcome: 'created' }; } },
+        mergeQueue: { listMergeEntries: async () => [] },
+        forgeRepository: { owner: 'fleet', repo: 'v2' },
+        newUlid: () => '01JB00000000000000000000ZZ',
+        runJournal: {
+          append: async (e: Record<string, unknown>) => { journal.push(e); return { outcome: 'appended', entry: e }; },
+          listForRun: async () => journal,
+          listForKey: async (key: string) => journal.filter((e) => e.key === key),
+        },
+      },
+    } as unknown as AdvanceStepContext;
+    const keyResult = laneRunMergeEnqueueKey(RUN_ID, 0, HEAD12);
+    const key = keyResult.ok ? keyResult.key : '';
+    const pr = readable ? { state: 'open', head12: HEAD12, headSha: HEAD_SHA, baseRef } : null;
+    const gathered = {
+      facts: { head12: HEAD12, ci: 'passed', state: 'merging', stopMode: null, halted: false, pr },
+      deadlineUnknown: false,
+      latestAttempt: { artifacts: { headCommit: HEAD_SHA } },
+      attemptRecords: [],
+    } as unknown as GatheredLaneRunFacts;
+    const record = { runId: RUN_ID, prNumber: 7, tier: 2, round: 0, ...(baseBranch === undefined ? {} : { baseBranch }) } as unknown as LaneRunRecord;
+    const request = { runId: RUN_ID, nowIso: '2026-12-15T12:00:00.000Z' } as AdvanceLaneRunRequest;
+    const act = () => performMergeEnqueue(ctx, record, gathered, { kind: 'act', step: 'merge-enqueue', key, round: 0, seatIndex: 0, head12: HEAD12, retry: null }, request);
+    const reconcile = () => {
+      // The run stopped between its intent and the enqueue: the queue holds no entry.
+      journal.push({ kind: 'intent', key, mintedId: '01JB00000000000000000000AA' });
+      return reconcileMergeEnqueue(ctx, record, gathered, { kind: 'reconcile', step: 'merge-enqueue', key }, request);
+    };
+    return { steps: { act, reconcile }, journal, enqueued };
+  };
+  const STEPS = ['act', 'reconcile'] as const;
+
+  it.each(STEPS)('%s refuses a pull request on another base and enqueues nothing', async (step) => {
+    for (const [baseRef, baseBranch] of [['chain/example', undefined], ['main', 'chain/example'], ['chain/other', 'chain/example']] as const) {
+      const t = setup(baseRef, baseBranch);
+      expect(await t.steps[step](), baseRef).toMatchObject({
+        outcome: 'acted', result: 'refused', reasonCode: 'merge-enqueue-refused', detail: 'other-base',
+      });
+      expect(t.enqueued).toEqual([]);
+      expect(t.journal.map((e) => e.kind)).toEqual(['intent', 'result']);
+    }
+  });
+
+  it.each(STEPS)('%s is ambiguous on a pull request that names no base and enqueues nothing', async (step) => {
+    for (const baseRef of ['', undefined, null, 7]) {
+      const t = setup(baseRef);
+      expect(await t.steps[step]()).toMatchObject({ outcome: 'acted', result: 'ambiguous', reasonCode: 'forge-ambiguous' });
+      expect(t.enqueued).toEqual([]);
+    }
+  });
+
+  it.each(STEPS)('%s waits without a result while the pull request cannot be read', async (step) => {
+    const t = setup('main', undefined, false);
+    expect(await t.steps[step]()).toMatchObject({ outcome: 'waiting', reason: 'merge-train' });
+    expect(t.enqueued).toEqual([]);
+    expect(t.journal.map((e) => e.kind)).toEqual(['intent']);
+  });
+
+  it.each(STEPS)('%s enqueues a pull request on the base of the run', async (step) => {
+    for (const [baseRef, baseBranch] of [['main', undefined], ['main', 'main'], ['chain/example', 'chain/example']] as const) {
+      const t = setup(baseRef, baseBranch);
+      expect(await t.steps[step](), baseRef).toMatchObject({ outcome: 'waiting', reason: 'merge-train' });
+      expect(t.enqueued).toHaveLength(1);
+      expect(t.journal.map((e) => e.kind)).toEqual(['intent']);
+    }
   });
 });
