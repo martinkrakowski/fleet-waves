@@ -222,6 +222,38 @@ describe("GET /v1/orchestrator/ticks", () => {
     }
   });
 
+  it("refuses a percent-encoded reserved key instead of dropping it", async () => {
+    configureDurable();
+    // The query parser drops `__proto__` and `constructor` once it has
+    // decoded the name, so an encoded name would leave an empty query that
+    // the use case would accept. Every one of these must be refused.
+    const queries = [
+      "?%5F%5Fproto%5F%5F=x",
+      "?%5f%5fproto%5f%5f=x",
+      "?%5F%5Fproto%5F%5F",
+      "?%63onstructor=x",
+      "?%63onstructor",
+      "?%70%72%6F%74%6F%74%79%70%65=x",
+      `?id=${ID_A}&%5F%5Fproto%5F%5F=x`,
+      `?%5F%5Fproto%5F%5F=${HOSTILE}`,
+    ];
+    for (const query of queries) {
+      const res = await get(`/v1/orchestrator/ticks${query}`);
+      expect(res.status, query).toBe(400);
+      expect(res.body.code, query).toBe("INVALID_REQUEST");
+      expect(res.body.result, query).toBeNull();
+      expect(res.text, query).not.toContain(HOSTILE);
+    }
+
+    // A query without a reserved key is still accepted: the guard refuses the
+    // reserved name, not every encoded name.
+    const accepted = await get("/v1/orchestrator/ticks?limit=2");
+    expect(accepted.status).toBe(200);
+    expect(accepted.body.code).toBe("OK");
+    expect(accepted.body.result?.outcome).toBe("ok");
+    expect(accepted.body.result?.kind).toBe("list");
+  });
+
   it("maps an unreadable journal to 503 without echoing its content", async () => {
     configureDurable();
     const dir = join(tempDir, "orchestrator-ticks");

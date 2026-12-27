@@ -4,12 +4,42 @@ import { envelope, mapWorkError, newOperationId } from "../../../wiring/work/err
 
 const MAX_RAW_QUERY_BYTES = 1024;
 const RESERVED_KEY_TOKENS: readonly string[] = ["__proto__", "constructor", "prototype"];
+const PARAMETER_PATTERN = /([^=]+)=?(.*)/;
+
+/**
+ * Decode one raw query key name the way the query parser decodes it: `+`
+ * becomes a space, a percent escape is decoded, and a malformed escape is
+ * left as written. Decoding the name is enough to recognise a reserved key;
+ * the values are decoded once, by the codec at the use-case boundary.
+ */
+function decodeKeyName(raw: string): string {
+  const spaced = raw.replace(/\+/g, " ");
+  try {
+    return decodeURIComponent(spaced);
+  } catch {
+    return spaced;
+  }
+}
+
+/**
+ * The key names of a raw query, as the parser sees them: the query is split
+ * on `&` and the name of a parameter is the text before its first `=`.
+ */
+function rawQueryKeyNames(query: string): readonly string[] {
+  return query.split("&").map((parameter) => {
+    const matched = PARAMETER_PATTERN.exec(parameter);
+    return matched === null ? "" : decodeKeyName(matched[1]);
+  });
+}
 
 /**
  * Bound the raw query bytes and refuse reserved key names before parsing:
  * the query parser drops `__proto__` and `constructor`, so without this check
- * they would silently turn into a valid empty query. No value decoding happens
- * here; the single codec at the use-case boundary decodes the surviving query.
+ * they would silently turn into a valid empty query. The names are decoded
+ * here as well, because a percent-encoded name (`%5F%5Fproto%5F%5F`) is the
+ * reserved name to the parser, which would drop it just the same. No value
+ * decoding happens here; the single codec at the use-case boundary decodes
+ * the surviving query.
  */
 function rawQueryRefused(url: string | undefined): boolean {
   if (url === undefined) {
@@ -20,10 +50,13 @@ function rawQueryRefused(url: string | undefined): boolean {
     return false;
   }
   const query = url.slice(index + 1);
-  return (
-    Buffer.byteLength(query, "utf8") > MAX_RAW_QUERY_BYTES
-    || RESERVED_KEY_TOKENS.some((token) => query.includes(token))
-  );
+  if (Buffer.byteLength(query, "utf8") > MAX_RAW_QUERY_BYTES) {
+    return true;
+  }
+  if (RESERVED_KEY_TOKENS.some((token) => query.includes(token))) {
+    return true;
+  }
+  return rawQueryKeyNames(query).some((name) => RESERVED_KEY_TOKENS.includes(name));
 }
 
 // GET /v1/orchestrator/ticks — read-only orchestrator tick journal view. No
