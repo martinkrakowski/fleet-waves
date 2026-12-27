@@ -1,6 +1,8 @@
 import { types } from 'node:util';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+import { snapshotPlainData } from '@fleet/shared';
 
 import type { OrchestratorProposal } from '../orchestrator-proposal.js';
 import {
@@ -28,6 +30,14 @@ import {
   type OrchestratorTickMode,
   type OrchestratorVerdict,
 } from '../orchestrator-policy.js';
+
+vi.mock('@fleet/shared', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@fleet/shared')>();
+  return {
+    ...actual,
+    snapshotPlainData: vi.fn(actual.snapshotPlainData),
+  };
+});
 
 const RUN_ID = `run-${'A'.repeat(26)}`;
 const SECOND_RUN_ID = `run-${'B'.repeat(26)}`;
@@ -906,19 +916,35 @@ describe('orchestrator proposal policy', () => {
     }
 
     it('refuses dispatch, stop, resume and close when the operations facts are absent or the release state is not known to be free', () => {
+      const expected = [
+        'facts-unknown',
+        'facts-unknown',
+        'facts-unknown',
+        'facts-unknown',
+        'accepted',
+        'accepted',
+      ];
       const withoutOpsKey = { ...readyOps() } as Record<string, unknown>;
       delete withoutOpsKey.releaseRunning;
       for (const ops of [null, { ...readyOps(), releaseRunning: true }, { ...readyOps(), releaseRunning: null }, withoutOpsKey]) {
         const result = againstOps(ops);
-        expect(codes(result), 'the release not known to be free refuses the four actions only').toEqual([
-          'facts-unknown',
-          'facts-unknown',
-          'facts-unknown',
-          'facts-unknown',
-          'accepted',
-          'accepted',
-        ]);
+        expect(codes(result), 'the release not known to be free refuses the four actions only').toEqual(expected);
       }
+      // An absent operations block is unknown, never read as a free release or as malformed.
+      const absentBlock = snapshot({
+        units: readyUnits('lane-a'),
+        runs: [
+          run({ workOrderId: 'wo-fleet-v2-lane-z-cb10-n26a' }),
+          run({ runId: PARKED_RUN_ID, state: 'parked', parkReason: 'stale-base' }),
+          run({ runId: TERMINAL_RUN_ID, state: 'stopped' }),
+        ],
+        findings: [finding()],
+      }) as unknown as Record<string, unknown>;
+      delete absentBlock.ops;
+      const absentOps = evaluate(everyAction, {
+        snapshot: absentBlock as unknown as OrchestratorSnapshot,
+      });
+      expect(codes(absentOps), 'the operations block absent refuses the four actions only').toEqual(expected);
     });
 
     it('refuses a dispatch when every host is full and when the capacity is unknown', () => {
@@ -1184,15 +1210,37 @@ describe('orchestrator proposal policy', () => {
       });
     });
 
-    it('refuses prototype-polluting keys and a Proxy wrapping a valid-looking record', () => {
-      const polluted = JSON.parse(JSON.stringify(snapshot())) as Record<string, unknown>;
-      polluted.prototype = 'polluted';
-      refuse('a prototype key in the snapshot', {
-        proposals: [],
-        snapshot: polluted as unknown as OrchestratorSnapshot,
-        mode: 'shadow',
-        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
-      });
+    it('refuses own prototype-polluting keys and a Proxy wrapping a valid-looking record', () => {
+      for (const key of ['__proto__', 'constructor', 'prototype']) {
+        const polluted = JSON.parse(JSON.stringify(snapshot())) as Record<string, unknown>;
+        Object.defineProperty(polluted, key, {
+          value: 'polluted',
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+        refuse(`an own ${key} key in the snapshot`, {
+          proposals: [],
+          snapshot: polluted as unknown as OrchestratorSnapshot,
+          mode: 'shadow',
+          caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+        });
+        const nested = JSON.parse(JSON.stringify(snapshot())) as {
+          ops: { capacity: Record<string, unknown>[] };
+        };
+        Object.defineProperty(nested.ops.capacity[0], key, {
+          value: 'polluted',
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+        refuse(`an own ${key} key in a capacity row`, {
+          proposals: [],
+          snapshot: nested as unknown as OrchestratorSnapshot,
+          mode: 'shadow',
+          caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+        });
+      }
       const plain = {
         proposals: [],
         snapshot: snapshot(),
@@ -1200,6 +1248,56 @@ describe('orchestrator proposal policy', () => {
         caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
       };
       refuse('a Proxy wrapping a valid-looking record', new Proxy(plain, {}));
+    });
+
+    it('snapshots the input once and reads each capacity row once through that snapshot', () => {
+      const rows = Array.from({ length: 8 }, (_, index) =>
+        capacityRow({ host: `host-${index}`, lanesInUse: 0, lanesMax: 1 }),
+      );
+      const input = {
+        proposals: [dispatch('lane-a'), stop(RUN_ID), ack('finding-1')],
+        snapshot: snapshot({
+          units: readyUnits('lane-a'),
+          runs: [run()],
+          findings: [finding()],
+          ops: { releaseRunning: false, capacity: rows },
+        }),
+        mode: 'shadow',
+        caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+      } as unknown as OrchestratorPolicyInput;
+      const snapshotSpy = vi.mocked(snapshotPlainData);
+      snapshotSpy.mockClear();
+      const ownKeys = vi.spyOn(Reflect, 'ownKeys');
+      const descriptor = vi.spyOn(Object, 'getOwnPropertyDescriptor');
+      try {
+        const result = evaluateProposals(input, types.isProxy);
+        expect(codes(result)).toEqual(['accepted', 'accepted', 'accepted']);
+        expect(snapshotSpy).toHaveBeenCalledTimes(1);
+        expect(snapshotSpy.mock.calls[0]?.[0]).toBe(input);
+        expect(snapshotSpy.mock.calls[0]?.[1]).toBe(types.isProxy);
+        for (const row of rows) {
+          expect(ownKeys.mock.calls.filter(([target]) => target === row)).toHaveLength(1);
+          for (const key of ['host', 'lanesInUse', 'lanesMax', 'gateSlots']) {
+            expect(
+              descriptor.mock.calls.filter(([target, property]) => target === row && property === key),
+              `${row.host}.${key}`,
+            ).toHaveLength(1);
+          }
+        }
+        // A refused evaluation still takes exactly one snapshot of its input.
+        snapshotSpy.mockClear();
+        const nineRows = {
+          ...input,
+          snapshot: snapshot({
+            ops: { releaseRunning: false, capacity: [...rows, capacityRow({ host: 'host-8' })] },
+          }),
+        } as unknown as OrchestratorPolicyInput;
+        expect(evaluateProposals(nineRows, types.isProxy)).toEqual({ ok: false, reason: 'malformed-input' });
+        expect(snapshotSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        ownKeys.mockRestore();
+        descriptor.mockRestore();
+      }
     });
   });
   describe('a snapshot built by the real builder', () => {
