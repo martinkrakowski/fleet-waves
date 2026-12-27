@@ -1238,14 +1238,19 @@ async function walkTreeActivity(
     maxBufferBytes: REMOVAL_WALK_MAX_BUFFER_BYTES,
   });
   let readings: StatReadings = EMPTY_STAT_READINGS;
+  let malformedLine = false;
   for (const line of walkRun.stdout.split('\n')) {
     const trimmed = line.trim();
     if (trimmed === '') continue;
     const lineMtime = parseStatMtime(trimmed);
-    if (lineMtime === null) continue;
+    if (lineMtime === null) {
+      malformedLine = true;
+      continue;
+    }
     readings = foldStatReading(readings, lineMtime);
   }
-  const unknown = walkRun.exitCode === null || walkRun.error !== undefined || walkRun.exitCode !== 0;
+  const unknown =
+    malformedLine || walkRun.exitCode === null || walkRun.error !== undefined || walkRun.exitCode !== 0;
   return { ...readings, unknown };
 }
 

@@ -676,13 +676,14 @@ describe('removeWorktree over a fake executor', () => {
     expect(walk?.options?.maxBufferBytes).toBe(32 * 1024 * 1024);
   });
 
-  it('skips stat lines that do not parse and refuses busy when no reading remains', async () => {
-    const skipped = await removeWith({
+  it('refuses busy when the walk emits an unparseable line beside fine readings', async () => {
+    const malformed = await removeWith({
       ...quietPreActivityCanned(),
       ...quietActivityCanned(),
       [FIND_MARKER]: { stdout: `garbage\n${QUIET_STAT}\nnull\n` },
     });
-    expect(skipped.result).toEqual({ outcome: 'removed', branchTip: HEAD });
+    expect(malformed.result).toEqual({ outcome: 'refused', reason: 'busy' });
+    expect(malformed.calls.some((call) => call.argv.includes('remove'))).toBe(false);
 
     const none = await removeWith({
       ...quietPreActivityCanned(),
