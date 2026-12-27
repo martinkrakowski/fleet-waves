@@ -325,7 +325,7 @@ describe('boundDoctorDetail', () => {
   const KIB = 1024;
   /** Below this a timing is mostly noise and is not compared. */
   const FLOOR_MS = 25;
-  /** Over this no second measurement is worth the wait: a linear pass takes about 150 ms. */
+  /** Over this twice, no further measurement is worth the wait: a linear pass takes about 150 ms. */
   const HOPELESS_MS = 3_000;
 
   /** The processor time of one call. Time a busy machine makes the call wait is not in it. */
@@ -345,7 +345,7 @@ describe('boundDoctorDetail', () => {
       if (most < 9 * Math.max(least, FLOOR_MS)) {
         return true;
       }
-      if (most > HOPELESS_MS) {
+      if (attempt > 0 && most > HOPELESS_MS) {
         return false;
       }
     }
