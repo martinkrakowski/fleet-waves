@@ -5,6 +5,11 @@
  * property from the theme block being checked. They take the colours from the
  * component rules themselves, so a brand token substituted back into a tone
  * rule is caught instead of quietly passing against a copied colour table.
+ *
+ * For each tone, variant and state the winning declaration is picked the way a
+ * browser picks it (specificity, then order), so a later duplicate or a more
+ * specific override is what gets measured. CSS the reader does not understand
+ * is refused, never skipped.
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -21,21 +26,33 @@ const BUTTON = read(REPO_ROOT, "packages", "ui", "src", "Button.module.css");
 const ALERT = read(REPO_ROOT, "packages", "ui", "src", "AlertBox.module.css");
 
 const THEMES = ["light", "dark"] as const;
-const TONES = ["accent", "ok", "warn", "danger", "decision"] as const;
+const TONES = ["neutral", "accent", "ok", "warn", "danger", "decision"] as const;
+const VARIANTS = ["outline", "solid", "ghost"] as const;
+/** Pseudo-classes that hold in each state; pressing or focusing may also hover. */
+const STATES: Record<string, readonly string[]> = {
+  rest: [],
+  hover: ["hover"],
+  focus: ["focus", "focus-visible"],
+  "focus and hover": ["focus", "focus-visible", "hover"],
+  active: ["active", "focus", "hover"],
+  "keyboard active": ["active", "focus", "focus-visible"],
+};
+/** Every page surface a button can sit on; it shows through ghost and dimmed buttons. */
+const SURFACES = ["var(--bg-surface)", "var(--bg-surface-secondary)", "var(--body-bg)"] as const;
 
 type Rgb = [number, number, number];
 type Colour = { rgb: Rgb; alpha: number };
 type Source = { value: string; over?: string };
-type Pair = { selector: string; foreground: string; background: Source };
+type Rule = { selector: string; specificity: number; parts: string[]; body: string };
 
 function themeBlock(theme: (typeof THEMES)[number]): string {
   const pattern =
     theme === "light"
       ? /:root,\s*:root\[data-theme="light"\]\s*\{([\s\S]*?)\n\}/
       : /:root\[data-theme="dark"\]\s*\{([\s\S]*?)\n\}/;
-  const block = GLOBALS.match(pattern)?.[1];
-  expect(block, `expected the ${theme} token block`).toBeTruthy();
-  return block ?? "";
+  const blocks = [...GLOBALS.matchAll(new RegExp(pattern, "g"))];
+  expect(blocks, `expected exactly one ${theme} token block`).toHaveLength(1);
+  return blocks[0][1];
 }
 
 function variables(block: string): Map<string, string> {
@@ -46,31 +63,81 @@ function variables(block: string): Map<string, string> {
   return result;
 }
 
-function hasRule(css: string, selector: string): boolean {
-  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?:^|\\n)${escaped}\\s*\\{[^}]*\\}`).test(css);
-}
-
-function rule(css: string, selector: string): string {
-  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const body = css.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`))?.[1];
-  if (body === undefined) {
-    throw new Error(`missing rule ${selector}`);
+/** Reads a flat component stylesheet; anything beyond class and state selectors is refused. */
+function parseRules(css: string): Rule[] {
+  const text = css.replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules: Rule[] = [];
+  const rest = text.replace(/([^{}]+)\{([^{}]*)\}/g, (_, selectors: string, body: string) => {
+    for (const raw of selectors.split(",")) {
+      const selector = raw.trim();
+      // A pseudo-element is another box: it never colours the text or fill read here.
+      if (/::(?:before|after)$/.test(selector)) {
+        continue;
+      }
+      const parts = selector.match(/\.[\w-]+|:not\(:[a-z-]+\)|:[a-z-]+/g) ?? [];
+      if (parts.length === 0 || parts.join("") !== selector) {
+        throw new Error(`unsupported selector ${selector}`);
+      }
+      // Every part is one class or pseudo-class, so the count is the specificity.
+      rules.push({ selector, specificity: parts.length, parts, body });
+    }
+    return "";
+  });
+  if (rest.trim() !== "") {
+    throw new Error(`unsupported css ${rest.trim().slice(0, 60)}`);
   }
-  return body;
+  return rules;
 }
 
-function property(css: string, selector: string, name: string): string {
-  const body = rule(css, selector);
-  const value = body.match(new RegExp(`(?:^|[;\\n])\\s*${name}\\s*:\\s*([^;]+);`))?.[1];
+function matches(rule: Rule, classes: readonly string[], states: readonly string[]): boolean {
+  return rule.parts.every((part) => {
+    if (part.startsWith(".")) {
+      return classes.includes(part.slice(1));
+    }
+    const negated = part.match(/^:not\(:(.+)\)$/)?.[1];
+    return negated === undefined ? states.includes(part.slice(1)) : !states.includes(negated);
+  });
+}
+
+/** The value the cascade gives `name` on an element with these classes and states. */
+function winning(
+  rules: Rule[],
+  classes: readonly string[],
+  states: readonly string[],
+  name: string,
+): string | undefined {
+  let best: { specificity: number; value: string } | undefined;
+  for (const rule of rules) {
+    if (!matches(rule, classes, states)) {
+      continue;
+    }
+    for (const declaration of rule.body.split(";")) {
+      const colon = declaration.indexOf(":");
+      const key = declaration.slice(0, colon).trim();
+      const value = declaration.slice(colon + 1).trim();
+      if (/!important/.test(value) || /^(?:all|filter|background-.+)$/.test(key)) {
+        throw new Error(`${rule.selector}: unsupported declaration ${declaration.trim()}`);
+      }
+      if (key === name && rule.specificity >= (best?.specificity ?? 0)) {
+        best = { specificity: rule.specificity, value };
+      }
+    }
+  }
+  return best?.value;
+}
+
+function required(value: string | undefined, where: string): string {
   if (value === undefined) {
-    throw new Error(`missing ${name} in ${selector}`);
+    throw new Error(`${where}: no rule sets it`);
   }
-  return value.trim();
+  return value;
 }
 
 function parseColour(value: string, vars: Map<string, string>, where: string): Colour {
   const text = value.trim();
+  if (text === "transparent") {
+    return { rgb: [0, 0, 0], alpha: 0 };
+  }
   const hex = text.match(/^#([0-9a-f]{6})$/i);
   if (hex) {
     const n = parseInt(hex[1], 16);
@@ -109,9 +176,12 @@ function composite(foreground: Colour, background: Colour): Rgb {
 function resolve(source: Source, vars: Map<string, string>, where: string): Rgb {
   const colour = parseColour(source.value, vars, where);
   if (source.over === undefined) {
+    if (colour.alpha !== 1) {
+      throw new Error(`${where}: translucent colour ${source.value} needs a backdrop`);
+    }
     return colour.rgb;
   }
-  return composite(colour, parseColour(source.over, vars, where));
+  return composite(colour, { rgb: resolve({ value: source.over }, vars, where), alpha: 1 });
 }
 
 function contrast(foreground: Rgb, background: Rgb): number {
@@ -127,115 +197,117 @@ function contrast(foreground: Rgb, background: Rgb): number {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
-function tonePairs(file: string, css: string, selector: string): Pair[] {
-  return [
-    {
-      selector: `${file} ${selector}`,
-      foreground: property(css, selector, "color"),
-      background: { value: "var(--bg-surface)" },
-    },
-  ];
-}
+const toneClass = (tone: string) => `tone${tone.charAt(0).toUpperCase()}${tone.slice(1)}`;
 
-function buttonPairs(requireSolidHover: boolean): Pair[] {
-  const pairs: Pair[] = [];
-  for (const tone of TONES) {
-    const name = tone.charAt(0).toUpperCase() + tone.slice(1);
-    const outline = `.tone${name}`;
-    const outlineHover = `${outline}:hover:not(:disabled)`;
-    const solid = `.solid${outline}`;
-    const solidHover = `${solid}:hover:not(:disabled)`;
-    const outlineText = property(BUTTON, outline, "color");
-    const solidText = property(BUTTON, solid, "color");
-    const solidFill = property(BUTTON, solid, "background");
-    pairs.push(
-      {
-        selector: `Button.module.css ${outline}`,
-        foreground: outlineText,
-        background: { value: "var(--bg-surface)" },
-      },
-      {
-        selector: `Button.module.css ${outlineHover}`,
-        foreground: outlineText,
-        background: {
-          value: property(BUTTON, outlineHover, "background"),
-          over: "var(--bg-surface)",
-        },
-      },
-      {
-        selector: `Button.module.css ${solid}`,
-        foreground: solidText,
-        background: { value: solidFill },
-      },
-    );
-    if (requireSolidHover || hasRule(BUTTON, solidHover)) {
-      pairs.push({
-        selector: `Button.module.css ${solidHover}`,
-        foreground: solidText,
-        background: { value: property(BUTTON, solidHover, "background") },
-      });
-    }
-  }
-  return pairs;
-}
-
-function dialogPairs(): Pair[] {
-  return TONES.flatMap((tone) => {
-    const name = tone.charAt(0).toUpperCase() + tone.slice(1);
-    return tonePairs("AlertBox.module.css", ALERT, `.tone${name}`);
-  });
-}
-
-function contrastFor(
-  theme: (typeof THEMES)[number],
-  pair: Pair,
+/** Text and fill as painted on one surface, with the button's own opacity applied. */
+function paint(
+  rules: Rule[],
+  classes: readonly string[],
+  states: readonly string[],
+  surface: string,
   vars: Map<string, string>,
-): number {
-  const where = `${theme} ${pair.selector}`;
-  return contrast(
-    resolve({ value: pair.foreground }, vars, where),
-    resolve(pair.background, vars, where),
+  where: string,
+): { text: Rgb; fill: Rgb } {
+  const pick = (name: string) => winning(rules, classes, states, name);
+  const fill = resolve(
+    { value: required(pick("background"), `${where} background`), over: surface },
+    vars,
+    where,
   );
+  const text = resolve({ value: required(pick("color"), `${where} color`) }, vars, where);
+  const alpha = Number(pick("opacity") ?? "1");
+  if (!(alpha >= 0 && alpha <= 1)) {
+    throw new Error(`${where}: unsupported opacity`);
+  }
+  const backdrop: Colour = { rgb: resolve({ value: surface }, vars, where), alpha: 1 };
+  return {
+    text: composite({ rgb: text, alpha }, backdrop),
+    fill: composite({ rgb: fill, alpha }, backdrop),
+  };
 }
+
+const BUTTONS = VARIANTS.flatMap((variant) =>
+  TONES.map((tone) => ({
+    name: `${variant} ${tone}`,
+    // The class list Button.tsx composes; outline adds no class of its own.
+    classes: ["button", ...(variant === "outline" ? [] : [variant]), toneClass(tone)],
+  })),
+);
 
 describe("button and dialog tone contrast", () => {
-  it("every enabled button tone reaches 4.5 to 1 in both themes", () => {
+  const buttonRules = parseRules(BUTTON);
+  const alertRules = parseRules(ALERT);
+
+  it.each(THEMES)("every enabled button state reaches 4.5 to 1 in the %s theme", (theme) => {
     expect(contrast([0, 0, 0], [255, 255, 255])).toBeCloseTo(21, 5);
-    for (const theme of THEMES) {
-      const vars = variables(themeBlock(theme));
-      for (const pair of buttonPairs(false)) {
-        const ratio = contrastFor(theme, pair, vars);
-        expect(
-          ratio,
-          `${theme} ${pair.selector}: ${ratio.toFixed(2)} to 1`,
-        ).toBeGreaterThanOrEqual(4.5);
+    const vars = variables(themeBlock(theme));
+    const failures: string[] = [];
+    for (const { name, classes } of BUTTONS) {
+      for (const [state, pseudo] of Object.entries(STATES)) {
+        for (const surface of SURFACES) {
+          const where = `${name}, ${state}, on ${surface}`;
+          const { text, fill } = paint(buttonRules, classes, pseudo, surface, vars, where);
+          const ratio = contrast(text, fill);
+          if (ratio < 4.5) {
+            failures.push(`${where}: ${ratio.toFixed(2)} to 1`);
+          }
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  // WCAG 1.4.3 exempts inactive controls, so the dimmed ratio has no minimum here. What
+  // must hold is that hovering a disabled button never changes how it is painted.
+  it.each(THEMES)("a disabled button ignores hover and press in the %s theme", (theme) => {
+    const vars = variables(themeBlock(theme));
+    for (const { name, classes } of BUTTONS) {
+      for (const surface of SURFACES) {
+        const at = (...states: string[]) =>
+          paint(buttonRules, classes, ["disabled", ...states], surface, vars, name);
+        expect(at("hover"), `${name} on ${surface}`).toEqual(at());
+        expect(at("hover", "active"), `${name} on ${surface}`).toEqual(at());
       }
     }
   });
 
-  it("every tone rule resolves to a defined colour in both themes", () => {
-    const pairs = [...buttonPairs(true), ...dialogPairs()];
-    for (const theme of THEMES) {
-      const vars = variables(themeBlock(theme));
-      for (const pair of pairs) {
-        expect(
-          () => contrastFor(theme, pair, vars),
-          `${theme} ${pair.selector}`,
-        ).not.toThrow();
-      }
+  it.each(THEMES)("every dialog tone reaches 4.5 to 1 in the %s theme", (theme) => {
+    const vars = variables(themeBlock(theme));
+    for (const tone of TONES) {
+      const where = `${theme} dialog ${tone}`;
+      const text = required(winning(alertRules, ["dialog", toneClass(tone)], [], "color"), where);
+      const ratio = contrast(
+        resolve({ value: text }, vars, where),
+        resolve({ value: "var(--bg-surface)" }, vars, where),
+      );
+      expect(ratio, `${where}: ${ratio.toFixed(2)} to 1`).toBeGreaterThanOrEqual(4.5);
     }
   });
+});
 
-  it("every dialog tone reaches 4.5 to 1 in both themes", () => {
-    for (const theme of THEMES) {
-      const vars = variables(themeBlock(theme));
-      for (const pair of dialogPairs()) {
-        const ratio = contrastFor(theme, pair, vars);
-        expect(
-          ratio,
-          `${theme} ${pair.selector}: ${ratio.toFixed(2)} to 1`,
-        ).toBeGreaterThanOrEqual(4.5);
-      }
-    }
+describe("the stylesheet reader", () => {
+  const none = new Map<string, string>();
+
+  it("refuses a translucent text, fill or backdrop that has nothing under it", () => {
+    const half = "rgba(0, 0, 0, 0.5)";
+    expect(() => resolve({ value: half }, none, "x")).toThrow(/needs a backdrop/);
+    expect(() => resolve({ value: "#ffffff", over: half }, none, "x")).toThrow(/needs a backdrop/);
+    expect(resolve({ value: half, over: "#ffffff" }, none, "x")).toEqual([128, 128, 128]);
+  });
+
+  it("takes a later duplicate and a more specific override, wherever they stand", () => {
+    const color = (css: string, ...states: string[]) =>
+      winning(parseRules(css), ["a", "b"], states, "color");
+    expect(color(".a { color: red; }\n.a { color: blue; }")).toBe("blue");
+    expect(color(".a.b { color: blue; }\n.a { color: red; }")).toBe("blue");
+    expect(color(".a:hover { color: blue; }\n.a { color: red; }", "hover")).toBe("blue");
+    expect(color(".a { color: red; }\n.c { color: blue; }")).toBe("red");
+  });
+
+  it("refuses css it cannot rank", () => {
+    expect(() => parseRules("@media print { .a { color: red; } }")).toThrow(/unsupported/);
+    expect(() => parseRules(".a > .b { color: red; }")).toThrow(/unsupported selector/);
+    const important = parseRules(".a { color: red !important; }");
+    expect(() => winning(important, ["a"], [], "color")).toThrow(/unsupported declaration/);
   });
 });
