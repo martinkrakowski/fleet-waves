@@ -41,6 +41,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { types } from 'node:util';
 
 import {
@@ -2221,21 +2222,42 @@ function isEnoent(error: unknown): boolean {
 /**
  * Copy one dry-run state store from a descriptor that cannot follow a symbolic link. `O_NONBLOCK`
  * keeps a FIFO from blocking the open; `fstat` then refuses any descriptor that is not a regular
- * file. The scratch file is created exclusively, so an existing destination is never overwritten.
+ * file. Only the open of the source may report a missing file: a later failure never surfaces as
+ * ENOENT, which the caller would skip, leaving a partial copy to be read as a whole one.
  */
 async function copyDryRunStoreFile(source: string, destination: string): Promise<void> {
   const sourceFile = await fsOpen(
     source,
-    fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
   );
   try {
-    const stat = await sourceFile.stat();
-    if (!stat.isFile()) {
-      throw new Error('the dry-run state store source is not a regular file');
-    }
-    await fsWriteFile(destination, await sourceFile.readFile(), { flag: 'wx' });
+    await streamDryRunStoreFile(sourceFile, destination);
+  } catch (error: unknown) {
+    throw new Error('the dry-run state store could not be copied', { cause: error });
   } finally {
     await sourceFile.close().catch(() => undefined);
+  }
+}
+
+/**
+ * Stream the opened store into a scratch file created exclusively, one chunk at a time, so no store
+ * is held in memory whole. There is no size limit; bytes appended after the `fstat` are left out.
+ */
+async function streamDryRunStoreFile(sourceFile: FileHandle, destination: string): Promise<void> {
+  const stat = await sourceFile.stat();
+  if (!stat.isFile()) {
+    throw new Error('the dry-run state store source is not a regular file');
+  }
+  const destinationFile = await fsOpen(destination, 'wx');
+  try {
+    if (stat.size > 0) {
+      await pipeline(
+        sourceFile.createReadStream({ start: 0, end: stat.size - 1 }),
+        destinationFile.createWriteStream(),
+      );
+    }
+  } finally {
+    await destinationFile.close();
   }
 }
 
