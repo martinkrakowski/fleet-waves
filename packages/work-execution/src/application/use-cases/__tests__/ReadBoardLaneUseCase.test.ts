@@ -3,9 +3,13 @@
 import { describe, expect, it } from 'vitest';
 import { types } from 'node:util';
 
-import { ReadBoardLaneUseCase, ReadWorkBoardUseCase, BOARD_SOURCES } from '@fleet/work-execution';
+import { ReadBoardLaneUseCase } from '../ReadBoardLaneUseCase.use-case.js';
+import { ReadWorkBoardUseCase } from '../ReadWorkBoardUseCase.use-case.js';
+import { BOARD_SOURCES } from '../../../domain/work-board-facts.js';
 import { ProjectProfileReadAdapter } from '../../../infrastructure/adapters/ProjectProfileReadAdapter.adapter.js';
-import type { ReadBoardLaneResult, SourceReading } from '@fleet/work-execution';
+import { DEFAULT_PLAIN_DATA_LIMITS } from '@fleet/shared';
+import type { ReadBoardLaneResult } from '../../ports/in/ReadBoardLanePort.in-port.js';
+import type { SourceReading } from '../../../domain/work-board-facts.js';
 import type { LanePlanRecord } from '../../../domain/lane-plan-records.js';
 import type { AttemptRecord, CapacityReservationRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import type { MergeRecordRecord } from '../../../domain/entities/MergeRecord.js';
@@ -164,6 +168,60 @@ function deps(overrides: Record<string, unknown> = {}) {
     isProxy: types.isProxy,
     ...overrides,
   };
+}
+
+/** Every port call one board read can make, by dependency and method. */
+const COUNTED_PORT_CALLS = [
+  'plans.listLanePlans',
+  'plans.listPullRequestLinks',
+  'plans.listPullRequestLinkConflicts',
+  'workOrders.listWorkOrdersByProject',
+  'attempts.listAllAttempts',
+  'executionJournal.listActiveReservations',
+  'merges.listMergeRecords',
+  'profiles.listActiveProfiles',
+  'runs.list',
+  'runStates',
+  'declarations.list',
+  'briefReads.list',
+  'ownerItems.readOwnerItems',
+  'ownerItems.readQuestions',
+  'receipts.readReceiptsForHead',
+  'attention',
+  'forgeObservations',
+] as const;
+
+/** Every required and optional port configured, with each call counted by name. */
+function countedPorts() {
+  const counts: Record<string, number> = {};
+  const count = <T>(name: (typeof COUNTED_PORT_CALLS)[number], answer: T) => async (): Promise<T> => {
+    counts[name] = (counts[name] ?? 0) + 1;
+    return answer;
+  };
+  const ports = deps({
+    plans: {
+      listLanePlans: count('plans.listLanePlans', [PLAN_RECORD]),
+      listPullRequestLinks: count('plans.listPullRequestLinks', []),
+      listPullRequestLinkConflicts: count('plans.listPullRequestLinkConflicts', []),
+    },
+    workOrders: { listWorkOrdersByProject: count('workOrders.listWorkOrdersByProject', [WORK_ORDER_RECORD]) },
+    attempts: { listAllAttempts: count('attempts.listAllAttempts', [ATTEMPT_RECORD]) },
+    executionJournal: { listActiveReservations: count('executionJournal.listActiveReservations', [RESERVATION_RECORD]) },
+    merges: { listMergeRecords: count('merges.listMergeRecords', [MERGE_RECORD]) },
+    profiles: { listActiveProfiles: count('profiles.listActiveProfiles', []) },
+    runs: { list: count('runs.list', [{ runId: 'run-1', workOrderId: 'wo-1' }]) },
+    runStates: count('runStates', null),
+    declarations: { list: count('declarations.list', []) },
+    briefReads: { list: count('briefReads.list', []) },
+    ownerItems: {
+      readOwnerItems: count('ownerItems.readOwnerItems', { outcome: 'not-read', reason: 'unavailable' }),
+      readQuestions: count('ownerItems.readQuestions', { outcome: 'not-read', reason: 'unavailable' }),
+    },
+    receipts: { readReceiptsForHead: count('receipts.readReceiptsForHead', null) },
+    attention: count('attention', []),
+    forgeObservations: count('forgeObservations', []),
+  });
+  return { ports, calls: () => ({ ...counts }) };
 }
 
 function readingOf(sources: readonly SourceReading[], source: string): SourceReading {
@@ -374,36 +432,54 @@ describe('ReadBoardLaneUseCase', () => {
     expectRefused(result, 'invalid-board');
   });
 
-  it('refuses malformed references of every shape without echoing them', async () => {
-    const useCase = new ReadBoardLaneUseCase(deps());
-    const overlong = `${'p'.repeat(128)}/${'q'.repeat(128)}/${'l'.repeat(65)}`;
-    const multibyte = `${'é'.repeat(64)}/${'é'.repeat(64)}/${'é'.repeat(33)}`;
-    for (const bad of ['wo:', 'a/b/c/d', overlong, multibyte]) {
-      const result = await useCase.readBoardLane({ ref: bad, nowIso: NOW });
-      expectRefused(result, 'malformed-ref');
-      expect(JSON.stringify(result)).not.toContain(bad);
-    }
-    const traversal = 'qz9x/../qz9y';
-    const spaced = 'qz9x qz9y';
-    for (const bad of [traversal, spaced]) {
-      const result = await useCase.readBoardLane({ ref: bad, nowIso: NOW });
-      expectRefused(result, 'malformed-ref');
-      expect(JSON.stringify(result)).not.toContain(bad);
-    }
-    const overlongSegment = `${'p'.repeat(257)}/${'q'.repeat(4)}`;
-    const invalidSegments = [
-      '\u0000/p/l',
-      'p/\u0000/l',
-      'p/l/\u0000',
-      'wo:\u0000',
-      '\u007f/p/l',
-      overlongSegment,
+  it('refuses a malformed ref without echoing it', async () => {
+    const { ports, calls } = countedPorts();
+    const useCase = new ReadBoardLaneUseCase(ports);
+    const malformed = [
+      '', ' ', '\t\n', 'qz9x qz9y', '..', 'p/../l', 'qz9x/../qz9y', 'a/b/c/d', '/', '/p/l', 'p//l', 'p/l/', ' /p/l',
+      '\u0000/p/l', 'p/\u0000/l', 'p/l/\u0000', '\u007f/p/l', 'p/l/\u0085', 'p/l/\u202e',
+      `${'p'.repeat(257)}/qqqq`,
+      `${'p'.repeat(128)}/${'q'.repeat(128)}/${'l'.repeat(65)}`,
+      `${'é'.repeat(64)}/${'é'.repeat(64)}/${'é'.repeat(33)}`,
+      'wo:', 'wo: ', 'wo:\t', 'wo:wo-9 ', 'wo:\u0000', 'wo:wo-9\u007f', 'wo:..', 'wo:a..b', 'wo:/', 'wo:/wo-9', 'wo:wo-9/',
+      'wo:a/b', 'wo:a/b/c/d', 'wo:é', `wo:${'w'.repeat(129)}`,
     ];
-    for (const bad of invalidSegments) {
-      const result = await useCase.readBoardLane({ ref: bad, nowIso: NOW });
-      expectRefused(result, 'malformed-ref');
-      expect(JSON.stringify(result)).not.toContain(bad);
+    for (const bad of malformed) {
+      // The whole answer is one constant, so no part of the reference can be in it.
+      expect(await useCase.readBoardLane({ ref: bad, nowIso: NOW }), JSON.stringify(bad)).toEqual({
+        outcome: 'refused',
+        code: 'malformed-ref',
+        reason: 'ref is not a well-formed lane reference',
+      });
     }
+    expect(calls()).toEqual({});
+  });
+
+  it('accepts a work order id of the longest registered length', async () => {
+    const longest = 'w'.repeat(128);
+    const useCase = new ReadBoardLaneUseCase(
+      deps({ workOrders: { listWorkOrdersByProject: async () => [{ ...WORK_ORDER_NO_PLAN_RECORD, id: longest }] } }),
+    );
+    const result = expectRead(await useCase.readBoardLane({ ref: `wo:${longest}`, nowIso: NOW }));
+    expect(result.boardLane.card.key).toBe(`wo:${longest}`);
+  });
+
+  it('keeps a stored work order id that is a path out of a candidate list', async () => {
+    const useCase = new ReadBoardLaneUseCase(
+      deps({
+        workOrders: {
+          listWorkOrdersByProject: async () => [
+            { ...WORK_ORDER_NO_PLAN_RECORD, id: 'var/lib/fleet' },
+            { ...WORK_ORDER_NO_PLAN_RECORD, id: '-not-a-token' },
+            WORK_ORDER_NO_PLAN_RECORD,
+          ],
+        },
+      }),
+    );
+    const result = await useCase.readBoardLane({ ref: 'A1', nowIso: NOW });
+    expectRefused(result, 'short-label-ref');
+    if (result.outcome !== 'refused') return;
+    expect(result.candidates).toEqual([FULL_A1, 'wo:wo-9'].sort());
   });
 
   it('accepts a reference at the exact byte limit and above it refuses', async () => {
@@ -420,12 +496,8 @@ describe('ReadBoardLaneUseCase', () => {
   });
 
   it('refuses an invalid request without calling any dependency', async () => {
-    let calls = 0;
-    const counted = {
-      ...deps(),
-      plans: { ...deps().plans, listLanePlans: async () => { calls += 1; return [PLAN_RECORD]; } },
-    };
-    const useCase = new ReadBoardLaneUseCase(counted);
+    const { ports, calls } = countedPorts();
+    const useCase = new ReadBoardLaneUseCase(ports);
     const badRequests: unknown[] = [
       undefined,
       null,
@@ -450,7 +522,10 @@ describe('ReadBoardLaneUseCase', () => {
       const result = await useCase.readBoardLane(bad as never);
       expectRefused(result, 'invalid-request');
     }
-    expect(calls).toBe(0);
+    expect(calls()).toEqual({});
+    // The counter is real: one valid request reaches every injected port.
+    await useCase.readBoardLane({ ref: FULL_A1, nowIso: NOW });
+    expect(Object.keys(calls()).sort()).toEqual([...COUNTED_PORT_CALLS].sort());
   });
 
   it('refuses a hostile request whose getter is never run', async () => {
@@ -512,21 +587,42 @@ describe('ReadBoardLaneUseCase', () => {
   });
 
   it('refuses oversized requests that exceed the snapshot cost bounds', async () => {
-    const useCase = new ReadBoardLaneUseCase(deps());
-    const manyKeys: Record<string, unknown> = { ref: FULL_A1, nowIso: NOW };
-    for (let index = 0; index < 200; index += 1) {
-      manyKeys[`k${index}`] = index;
-    }
-    const deep: Record<string, unknown> = { ref: FULL_A1, nowIso: NOW, nodeCap: 1 };
-    let cursor = deep;
-    for (let index = 0; index < 40; index += 1) {
-      const next: Record<string, unknown> = {};
-      cursor.nested = next;
-      cursor = next;
-    }
-    for (const bad of [manyKeys, deep]) {
-      expectRefused(await useCase.readBoardLane(bad as never), 'invalid-request');
-    }
+    const { ports, calls } = countedPorts();
+    const useCase = new ReadBoardLaneUseCase(ports);
+    const reasonFor = async (request: Record<string, unknown>): Promise<string> => {
+      const result = await useCase.readBoardLane(request as never);
+      if (result.outcome !== 'refused') throw new Error('expected a refusal');
+      return `${result.code}: ${result.reason}`;
+    };
+    // Only known keys are used, and each value one step smaller passes the
+    // snapshot and meets the field's own check, so the size alone decides.
+    const tooLarge = 'invalid-request: the request is not a plain record with only lane-read keys';
+    const sinceRefused = 'invalid-request: sinceIso is not a valid ISO instant';
+    const refRefused = 'malformed-ref: ref is not a well-formed lane reference';
+    const { maxStringLength, maxArrayLength, maxKeys, maxDepth, maxNodes } = DEFAULT_PLAIN_DATA_LIMITS;
+
+    const longRef = (length: number) => ({ ref: 'r'.repeat(length), nowIso: NOW });
+    expect(await reasonFor(longRef(maxStringLength))).toBe(refRefused);
+    expect(await reasonFor(longRef(maxStringLength + 1))).toBe(tooLarge);
+
+    const withSince = (sinceIso: unknown) => ({ ref: FULL_A1, nowIso: NOW, sinceIso });
+    const list = (length: number) => new Array<number>(length).fill(0);
+    expect(await reasonFor(withSince(list(maxArrayLength)))).toBe(sinceRefused);
+    expect(await reasonFor(withSince(list(maxArrayLength + 1)))).toBe(tooLarge);
+
+    const keyed = (count: number) => Object.fromEntries(list(count).map((_, index) => [`k${index}`, index]));
+    expect(await reasonFor(withSince(keyed(maxKeys)))).toBe(sinceRefused);
+    expect(await reasonFor(withSince(keyed(maxKeys + 1)))).toBe(tooLarge);
+
+    const nested = (levels: number): unknown => (levels === 0 ? 0 : { nested: nested(levels - 1) });
+    expect(await reasonFor(withSince(nested(maxDepth - 2)))).toBe(sinceRefused);
+    expect(await reasonFor(withSince(nested(maxDepth + 1)))).toBe(tooLarge);
+
+    const wide = (rows: number) => list(rows).map(() => list(maxArrayLength - 1));
+    expect(await reasonFor(withSince(wide(maxNodes / maxArrayLength - 1)))).toBe(sinceRefused);
+    expect(await reasonFor(withSince(wide(maxNodes / maxArrayLength + 1)))).toBe(tooLarge);
+
+    expect(calls()).toEqual({});
   });
 
   it('throws a named error without dependencies', async () => {

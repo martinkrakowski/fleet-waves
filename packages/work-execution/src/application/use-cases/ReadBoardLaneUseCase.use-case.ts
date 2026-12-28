@@ -20,7 +20,9 @@
  * `console.*` logging anywhere.
  */
 
+import { ID_TOKEN_PATTERN } from '../../domain/held-work-order.js';
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
+import { planTextError } from '../../domain/lane-plan-sidecar.js';
 import { MAX_LANE_WAITS_ID_BYTES, MAX_LANE_WAITS_NODE_CAP, deriveLaneWaits } from '../../domain/lane-waits.js';
 import type { LaneRef } from '../../domain/work-board-facts.js';
 import { DEFAULT_BOARD_POLICY, WORK_BOARD_SCHEMA_VERSION, formatLaneRef } from '../../domain/work-board-facts.js';
@@ -33,7 +35,7 @@ import type {
   ReadBoardLaneResult,
 } from '../ports/in/ReadBoardLanePort.in-port.js';
 import type { IsProxy } from '@fleet/shared';
-import { LANE_DIFF_SECRET_PATTERNS, containsSecretShape, snapshotPlainData } from '@fleet/shared';
+import { snapshotPlainData } from '@fleet/shared';
 import { gatherBoardFacts, type GatherBoardFactsDependencies } from './gather-board-facts.js';
 
 export interface ReadBoardLaneDependencies extends GatherBoardFactsDependencies {
@@ -80,37 +82,16 @@ function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-function isForbiddenTextCodePoint(codePoint: number): boolean {
-  if (codePoint < 0x20 || (codePoint >= 0x7f && codePoint <= 0x9f)) return true;
-  if (codePoint === 0x2028 || codePoint === 0x2029) return true;
-  if (codePoint >= 0x202a && codePoint <= 0x202e) return true;
-  if (codePoint >= 0x2066 && codePoint <= 0x2069) return true;
-  return false;
+/** One reference id: non-empty plain text, bounded UTF-8, no whitespace, no `..`. */
+function isValidRefId(segment: string): boolean {
+  return (
+    planTextError('ref', segment, MAX_LANE_WAITS_ID_BYTES) === null && !/\s/.test(segment) && !segment.includes('..')
+  );
 }
 
-/** Plain display text with no control characters and no secret shape. */
-function acceptableIdentifierText(value: string): boolean {
-  if (containsSecretShape(value)) return false;
-  for (const pattern of LANE_DIFF_SECRET_PATTERNS) {
-    if (pattern.regex.test(value)) return false;
-  }
-  for (let index = 0; index < value.length; index += 1) {
-    const codePoint = value.codePointAt(index);
-    if (codePoint === undefined) continue;
-    if (isForbiddenTextCodePoint(codePoint)) return false;
-    if (codePoint > 0xffff) index += 1;
-  }
-  return true;
-}
-
-/** One reference id: non-empty plain text, bounded UTF-8, no whitespace; optionally no `..`. */
-function isValidRefId(segment: string, forbidDotDot: boolean): boolean {
-  if (segment.length === 0) return false;
-  if (!acceptableIdentifierText(segment)) return false;
-  if (/\s/.test(segment)) return false;
-  if (ENCODER.encode(segment).byteLength > MAX_LANE_WAITS_ID_BYTES) return false;
-  if (forbidDotDot && segment.includes('..')) return false;
-  return true;
+/** A work order id as registration accepts it: a token without a path separator, and a valid reference id. */
+function isWorkOrderRefId(id: unknown): id is string {
+  return typeof id === 'string' && ID_TOKEN_PATTERN.test(id) && isValidRefId(id);
 }
 
 /**
@@ -120,7 +101,7 @@ function isValidRefId(segment: string, forbidDotDot: boolean): boolean {
  * refusal's candidate list.
  */
 function isEchoableId(value: unknown): value is string {
-  return typeof value === 'string' && isValidRefId(value, true) && !value.includes('/');
+  return typeof value === 'string' && isValidRefId(value) && !value.includes('/');
 }
 
 /**
@@ -130,7 +111,7 @@ function isEchoableId(value: unknown): value is string {
  */
 function echoableRef(ref: LaneRef): string | null {
   if (ref.kind === 'work-order') {
-    return isEchoableId(ref.workOrderId) ? 'wo:' + ref.workOrderId : null;
+    return isWorkOrderRefId(ref.workOrderId) ? 'wo:' + ref.workOrderId : null;
   }
   if (!isEchoableId(ref.projectId) || !isEchoableId(ref.planId) || !isEchoableId(ref.laneId)) {
     return null;
@@ -149,19 +130,16 @@ interface ParsedRef {
 /**
  * Bounds and splits the reference: over-long, empty, whitespace-bearing or
  * traversing references are malformed before any read. A `wo:` reference
- * keeps its whole text as the card key; anything else splits on slashes into
- * two (plan and label) or three (project, plan and lane) segments.
+ * carries one work order id, never a path, and keeps its whole text as the
+ * card key; anything else splits on slashes into one (label), two (plan and
+ * label) or three (project, plan and lane) segments, each a valid id.
  */
 function parseRef(ref: string): ParsedRef | null {
   if (ENCODER.encode(ref).byteLength > MAX_LANE_REF_BYTES) {
     return null;
   }
-  if (ref.length === 0 || /\s/.test(ref) || ref.includes('..')) {
-    return null;
-  }
   if (ref.startsWith('wo:')) {
-    const rest = ref.slice(3);
-    if (!isValidRefId(rest, false)) {
+    if (!isWorkOrderRefId(ref.slice(3))) {
       return null;
     }
     return { kind: 'work-order', workOrderKey: ref };
@@ -171,7 +149,7 @@ function parseRef(ref: string): ParsedRef | null {
     return null;
   }
   for (const segment of segments) {
-    if (!isValidRefId(segment, true)) {
+    if (!isValidRefId(segment)) {
       return null;
     }
   }
