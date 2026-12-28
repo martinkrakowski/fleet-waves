@@ -184,7 +184,8 @@ type AvoidHostsFor = NonNullable<StartLaneRunDependencies['avoidHostsFor']>;
 
 /**
  * The marked seat keys of the store, or null when the store cannot be read.
- * A store that throws is a store that cannot be read: no key is marked.
+ * A store that throws is a store that cannot be read: which keys are marked
+ * is unknown, and that is not the same as a store with no marks.
  */
 async function markedSeatKeys(store: SeatHealthStorePort): Promise<ReadonlySet<string> | null> {
   try {
@@ -204,8 +205,9 @@ async function markedSeatKeys(store: SeatHealthStorePort): Promise<ReadonlySet<s
  * `policy.seats.skipUnhealthySeatKeys` and a state directory; without either
  * the start asks nothing and the choice is as before. The marks are read on
  * every question, so a mark written after the driver was built is seen; a
- * store that cannot be read answers with no host to avoid. The dry-run
- * driver starts nothing and asks nothing.
+ * store that cannot be read, or has an unknown version, avoids every host:
+ * an unknown mark state is never read as an empty one. The dry-run driver
+ * starts nothing and asks nothing.
  */
 export function avoidHostsWiringOf(
   runtime: FleetCliRuntime,
@@ -221,7 +223,7 @@ export function avoidHostsWiringOf(
     avoidHostsFor: async (seat) => {
       const marked = await markedSeatKeys(store);
       if (marked === null) {
-        return [];
+        return hosts;
       }
       return hosts.filter((host) => {
         const key = seatCredentialKeyOf({ model: seat.model, tool: seat.tool }, host);

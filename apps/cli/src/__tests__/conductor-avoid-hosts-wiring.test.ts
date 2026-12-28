@@ -1,9 +1,9 @@
 /**
  * The conductor's start wiring: the lane-runner hosts a seat must not start
  * on, read from the seat-health marks of the state directory. The marks are
- * read afresh on every question, a store that cannot be read asks for no
- * host to avoid, and without the switch or without a state directory nothing
- * is asked at all.
+ * read afresh on every question, a store that cannot be read avoids every
+ * host, and without the switch or without a state directory nothing is
+ * asked at all.
  */
 
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -133,17 +133,24 @@ describe('the conductor avoid-hosts wiring', () => {
     await expect(wiring.avoidHostsFor!({ model: 'acme/one', tool: 'opencode' })).resolves.toEqual([]);
   });
 
-  it('returns no hosts to avoid when the seat-health store is unreadable', async () => {
+  it('avoids every host when the seat-health store is unreadable or of an unknown version', async () => {
     const runtime = createFleetCliRuntime({
       installation: installationOf(true, LANE_RUNNER_HOSTS),
       stateDir,
     });
-    writeFileSync(join(stateDir, 'seat-health.json'), 'not a seat-health record');
+    const allHosts = [FIRST_HOST, SECOND_HOST];
     const wiring = avoidHostsWiringOf(runtime, stateDir);
 
-    await expect(wiring.avoidHostsFor!({ model: 'acme/one', tool: 'opencode' })).resolves.toEqual([]);
+    writeFileSync(join(stateDir, 'seat-health.json'), 'not a seat-health record');
+    await expect(wiring.avoidHostsFor!({ model: 'acme/one', tool: 'opencode' })).resolves.toEqual(allHosts);
+
+    writeFileSync(
+      join(stateDir, 'seat-health.json'),
+      JSON.stringify({ version: 2, revision: 1, marks: [], cleared: [] }),
+    );
+    await expect(wiring.avoidHostsFor!({ model: 'acme/one', tool: 'opencode' })).resolves.toEqual(allHosts);
 
     vi.spyOn(SeatHealthStoreAdapter.prototype, 'load').mockRejectedValue(new Error('the store is gone'));
-    await expect(wiring.avoidHostsFor!({ model: 'acme/one', tool: 'opencode' })).resolves.toEqual([]);
+    await expect(wiring.avoidHostsFor!({ model: 'acme/one', tool: 'opencode' })).resolves.toEqual(allHosts);
   });
 });
