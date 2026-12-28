@@ -1,0 +1,32 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "composite": false,
+    "incremental": true,
+    "noEmit": true,
+    "tsBuildInfoFile": "./dist/.tsbuildinfo.test"
+  },
+  "include": [
+    "src/**/__tests__/**/*.ts",
+    "src/**/*.test.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "src/application/**"
+  ],
+  "references": [
+    {
+      "path": "./tsconfig.json"
+    },
+    {
+      "path": "../evidence-and-acceptance"
+    },
+    {
+      "path": "../brief-knowledge"
+    },
+    {
+      "path": "../operator-coordination"
+    }
+  ]
+}
