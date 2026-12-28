@@ -256,9 +256,16 @@ export function createSeatHealthStep(deps: SeatHealthStepDependencies): (nowIso:
 
   return async (nowIso: string): Promise<void> => {
     let timer: NodeJS.Timeout | undefined;
+    const startedAt = Date.now();
+    let timedOut = false;
     const cap = new Promise<'timed-out'>((resolve) => {
-      timer = setTimeout(() => resolve('timed-out'), limitMs);
+      timer = setTimeout(() => {
+        timedOut = true;
+        resolve('timed-out');
+      }, limitMs);
     });
+    // Once the limit is spent, detached work never starts the next part with the old time.
+    const outOfTime = (): boolean => timedOut || Date.now() - startedAt >= limitMs;
     const work = async (): Promise<void> => {
       if (!refreshInFlight) {
         refreshInFlight = true;
@@ -273,7 +280,7 @@ export function createSeatHealthStep(deps: SeatHealthStepDependencies): (nowIso:
           refreshInFlight = false;
         }
       }
-      if (!probeInFlight) {
+      if (!probeInFlight && !outOfTime()) {
         probeInFlight = true;
         try {
           await deps.probe({ nowIso });
@@ -317,11 +324,16 @@ function noticeCallsOf(
       return { outcome: 'refused', reason: 'no-project' };
     }
     try {
-      await wiring.recordAttentionItem(
+      const answer = await wiring.recordAttentionItem(
         { ...body, projectId, subject: { kind: 'project', ref: projectId } },
         'fleet-v2-conductor',
       );
-      return { outcome: 'raised' };
+      const outcome =
+        typeof answer === 'object' && answer !== null ? (answer as { outcome?: unknown }).outcome : undefined;
+      if (outcome === 'raised' || outcome === 'refreshed' || outcome === 'reopened') {
+        return { outcome: 'raised' };
+      }
+      return { outcome: 'refused', reason: 'raise-refused' };
     } catch {
       return { outcome: 'refused', reason: 'raise-refused' };
     }

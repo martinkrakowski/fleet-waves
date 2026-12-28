@@ -9,7 +9,7 @@ import type { AttemptRecord, SeatCatalogSeat } from '@fleet/work-execution';
 import { SeatProbeAdapter, seatHealthAttentionKind, sha256HexDigest } from '@fleet/work-execution';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const probeDeps = vi.hoisted(() => [] as { seats: () => unknown }[]);
+const probeDeps = vi.hoisted(() => [] as { seats: () => unknown; raise: (body: unknown) => Promise<unknown> }[]);
 
 vi.mock('@fleet/work-execution', async (importOriginal) => {
   const original = await importOriginal<Record<string, unknown>>();
@@ -19,7 +19,7 @@ vi.mock('@fleet/work-execution', async (importOriginal) => {
     ProbeSeatHealthUseCase: class extends OriginalProbe {
       constructor(deps: unknown) {
         super(deps);
-        probeDeps.push(deps as { seats: () => unknown });
+        probeDeps.push(deps as { seats: () => unknown; raise: (body: unknown) => Promise<unknown> });
       }
     },
   };
@@ -148,6 +148,48 @@ describe('the conductor pass seat-health step', () => {
     expect(probe).toHaveBeenCalledTimes(1);
   });
 
+  it('stops after the limit instead of starting a probe with the old time', async () => {
+    const probe = vi.fn(async () => ({ outcome: 'none' as const, notices: 'settled' as const }));
+    const step = createSeatHealthStep({
+      refresh: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        return { outcome: 'unchanged' as const, added: [] };
+      },
+      probe,
+      raise: vi.fn(),
+      attentionProjectId: async () => 'project',
+      timeoutMs: 10,
+    });
+    await step(NOW);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('reports a refused notice raise as refused', async () => {
+    const runtime = createFleetCliRuntime({ installation: installationOf([seatOf('seat-a', 'alpha/model-a')]) });
+    writeMarks(stateDir, KEY);
+    vi.spyOn(SeatProbeAdapter.prototype, 'probe').mockResolvedValue({ outcome: 'unknown' });
+    vi.spyOn(runtime.coordination.recordAttentionItem, 'recordAttentionItem').mockResolvedValue({
+      outcome: 'refused',
+      code: 'store-unreadable',
+      reason: 'example refusal',
+    } as never);
+    const step = seatHealthStepOf(runtime, {
+      stateDir,
+      recordAttentionItem: async (body, actor) => runtime.conductor.recordAttentionItem(body, actor),
+      attentionProjectId: async () => 'project',
+    });
+    await step!(NOW);
+    expect(probeDeps).toHaveLength(1);
+    const result = await probeDeps[0]!.raise({
+      kind: 'seat-health-abc12345',
+      subject: { kind: 'project' },
+      workOrderId: null,
+      summary: 'example notice',
+    });
+    expect(result).toEqual({ outcome: 'refused', reason: 'raise-refused' });
+  });
+
   it('skips the probe while an earlier one is still running', async () => {
     const refresh = vi.fn(async () => ({ outcome: 'unchanged' as const, added: [] }));
     const probe = vi.fn(async () => new Promise<never>(() => undefined));
@@ -245,6 +287,7 @@ describe('the conductor pass seat-health step', () => {
     vi.spyOn(runtime.execution.attemptRepository, 'listAllAttempts').mockRejectedValue(
       new Error('example attempt read failure'),
     );
+    const probe = vi.spyOn(SeatProbeAdapter.prototype, 'probe').mockResolvedValue({ outcome: 'unknown' });
     writeMarks(stateDir, KEY);
     const record = vi
       .spyOn(runtime.coordination.recordAttentionItem, 'recordAttentionItem')
@@ -262,6 +305,7 @@ describe('the conductor pass seat-health step', () => {
     await step!(NOW);
     expect(probeDeps).toHaveLength(1);
     expect(probeDeps[0]!.seats()).toBeNull();
+    expect(probe).not.toHaveBeenCalled();
     expect(record).toHaveBeenCalledWith(
       expect.objectContaining({ kind: seatHealthAttentionKind(sha256HexDigest(KEY)) }),
       'fleet-v2-conductor',
