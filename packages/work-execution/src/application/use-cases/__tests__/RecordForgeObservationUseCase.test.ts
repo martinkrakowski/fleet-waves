@@ -470,6 +470,44 @@ describe('RecordForgeObservationUseCase', () => {
     expect((await home.item())?.history.map(({ event }) => event)).toEqual(['opened', 'closed', 'reopened', 'closed']);
   });
 
+  it('does not close a merge item from a newer stored merged state when its merge record cannot be saved', async () => {
+    const home = installation();
+    await home.waitForMerge(3);
+    const updates: ObservePullRequestItemRequest[] = [];
+    const mergeRecords = {
+      saveMergeRecord: async (): Promise<MergeRecordSaveOutcome> => ({ outcome: 'refused', code: 'invalid' }),
+      listMergeRecords: () => home.mergeRecords.listMergeRecords(),
+    };
+    const result = await home.sync(forge([pull(3, 'open')]).port, T1, {
+      mergeRecords,
+      observations: {
+        saveObservation: (request) => home.observations.saveObservation(request),
+        findObservation: async () => ({
+          schemaVersion: 1 as const,
+          projectId: PROJECT,
+          repository: REPO,
+          readAtIso: T2,
+          outcome: 'read' as const,
+          pullRequests: [pull(3, 'merged')],
+        }),
+      },
+      ownerItems: {
+        observePullRequest: async (request: ObservePullRequestItemRequest) => {
+          updates.push(request);
+          return home.ownerItems.observePullRequest(request);
+        },
+      },
+    }).execute({});
+    expect(result).toEqual({
+      outcome: 'unavailable',
+      reason: 'sync-incomplete',
+      repositories: [report({ problems: ['merge-record-not-saved'] })],
+    });
+    expect(updates.map(({ state, source }) => [state, source])).toEqual([['open', 'forge-observation']]);
+    expect(await home.item()).toMatchObject({ state: 'open', resolution: null });
+    expect(await home.mergeRecords.listMergeRecords()).toEqual([]);
+  });
+
   it('refuses the slow answer of a sync that started before the stored one', async () => {
     const home = installation();
     await home.waitForMerge(3);

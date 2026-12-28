@@ -8,7 +8,8 @@
  * The clock is read once, before the forge: that instant is the observation's
  * revision and travels with every owner-item update. A sync that was overtaken
  * between its save and its updates would leave an older state behind, so after
- * the updates it reads the stored observation again and applies a newer one.
+ * the updates it reads the stored observation again and applies a newer one
+ * whose merge has a durable record.
  *
  * It opens no owner item: a merge item exists because somebody waits for that
  * merge, and only the owner-item rules close or reopen it.
@@ -393,8 +394,8 @@ async function saveMerge(
 /**
  * Tells the owner items each observed open, closed or recorded merged state, then reads the stored
  * observation again. A newer one means another sync ran in between and may have written before this
- * one did, so its states are applied on top, merged ones included; the last writer always ends on
- * the newest observation.
+ * one did, so its states are applied on top. A newer merged state is saved as a merge record before
+ * it is sent: only an accepted save may close the merge item.
  */
 async function updateOwnerItems(
   deps: RecordForgeObservationDependencies,
@@ -409,11 +410,18 @@ async function updateOwnerItems(
     if (state !== 'merged' || mergedRecorded.has(number)) sent.add(number);
   }
   if (sent.size === 0) return;
+  const durableMerges = new Set(mergedRecorded);
   let states = pullRequests;
   let observedAtIso = readAtIso;
   for (let newer = 0; newer <= MAX_NEWER_OBSERVATIONS; newer += 1) {
-    for (const { number, state } of states) {
+    for (const pullRequest of states) {
+      const { number, state } = pullRequest;
       if (!sent.has(number)) continue;
+      if (state === 'merged' && !durableMerges.has(number)) {
+        const saved = await saveMerge(deps, target, pullRequest, observedAtIso, account);
+        if (!saved) continue;
+        durableMerges.add(number);
+      }
       await updateOwnerItem(deps, target, number, state, observedAtIso, account);
     }
     let stored: ForgeObservationRecord | null;
