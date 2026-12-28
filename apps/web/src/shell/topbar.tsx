@@ -9,6 +9,8 @@ import { presenceChipState } from "../app/orchestrators/orchestrator-view";
 import { Countdown } from "./countdown";
 import { ThemeToggle } from "./theme-toggle";
 import { LogoutControl } from "./logout-control";
+// Route labels come from the shared route table, which also holds the
+// Console entry ({ href: "/console", label: "Console" }).
 import { ROUTES, routeFor } from "./route-facts";
 
 const TONES = {
