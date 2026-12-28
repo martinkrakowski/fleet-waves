@@ -46,6 +46,7 @@ import {
   type ArtifactManifestEntry,
   type ObservedArtifact,
 } from '../../domain/artifact-manifest.js';
+import type { ChangedFileLines } from '../../domain/converging-review.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
@@ -183,6 +184,157 @@ const MANIFEST_PATH_PATTERN = /^\.lane\/artifacts-manifest-[0-9a-f]{16}\.json$/;
 
 /** KF-33a: a commit id this diff accepts — 40 or 64 lowercase hexadecimal characters. */
 const COMMIT_HEX = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/** The longest diff text `readChangedLineRanges` parses, in characters. */
+const MAX_LINE_RANGE_DIFF_CHARS = 2_000_000;
+
+const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: |$)/;
+const INDEX_LINE = /^index [0-9a-f]+\.\.[0-9a-f]+(?: \d{6})?$/;
+/** An added or a deleted empty file (the empty blob in either object format): the only change of content without a hunk. */
+const EMPTY_FILE_INDEX = /^index (?:0+\.\.(?:e69de29|473a0f4)[0-9a-f]*|(?:e69de29|473a0f4)[0-9a-f]*\.\.0+)$/;
+const NO_FINAL_NEWLINE = '\\ No newline at end of file';
+
+/** What one step of the diff parser read, and the line after it; null as a whole for text it does not know. */
+type DiffStep<V> = { readonly value: V; readonly next: number } | null;
+type ChangedLineRange = ChangedFileLines['ranges'][number];
+
+/** The path of a `diff --git` line; both sides name it, as renames are off. A quoted path never fits. */
+function diffHeaderPathOf(line: string): string | null {
+  const names = line.startsWith('diff --git a/') ? line.slice('diff --git '.length) : '';
+  const path = names.slice('a/'.length, (names.length - 1) / 2);
+  return path !== '' && names === `a/${path} b/${path}` ? path : null;
+}
+
+/** The line after `count` content lines of one side and their "no newline" mark; null when one is missing. */
+function afterContentLines(lines: readonly string[], start: number, sign: '-' | '+', count: number): number | null {
+  if (count === 0) {
+    return start;
+  }
+  for (let read = 0; read < count; read += 1) {
+    if (lines[start + read]?.startsWith(sign) !== true) {
+      return null;
+    }
+  }
+  const next = start + count;
+  return lines[next] === NO_FINAL_NEWLINE ? next + 1 : next;
+}
+
+/** One hunk with exactly the content lines its header names, so content that looks like a header is never read as one. */
+function diffHunkAt(lines: readonly string[], start: number): DiffStep<ChangedLineRange> {
+  const header = HUNK_HEADER.exec(lines[start] ?? '');
+  if (header === null) {
+    return null;
+  }
+  const [oldStart, oldCount, newStart, newCount] = [header[1], header[2] ?? '1', header[3], header[4] ?? '1'].map(Number) as [number, number, number, number];
+  const safe = [oldStart, oldCount, newStart, newCount, oldStart + oldCount, newStart + Math.max(1, newCount)].every(Number.isSafeInteger);
+  if (!safe || oldCount + newCount === 0 || (newCount > 0 && newStart === 0)) {
+    return null;
+  }
+  const afterOld = afterContentLines(lines, start + 1, '-', oldCount);
+  const next = afterOld === null ? null : afterContentLines(lines, afterOld, '+', newCount);
+  if (next === null) {
+    return null;
+  }
+  // A pure deletion has no line of its own on the new side: the two lines around the gap stand for it.
+  const value =
+    newCount > 0
+      ? { first: newStart, last: newStart + newCount - 1 }
+      : { first: Math.max(1, newStart), last: newStart + 1 };
+  return { value, next };
+}
+
+/** The hunks from `start` on, at least one. */
+function diffHunksAt(lines: readonly string[], start: number): DiffStep<readonly ChangedLineRange[]> {
+  const value: ChangedLineRange[] = [];
+  let next = start;
+  do {
+    const hunk = diffHunkAt(lines, next);
+    if (hunk === null) {
+      return null;
+    }
+    value.push(hunk.value);
+    next = hunk.next;
+  } while (lines[next]?.startsWith('@@') === true);
+  return { value, next };
+}
+
+type DiffFileStatus = 'changed' | 'mode' | 'added' | 'deleted';
+
+/** The mode lines after a `diff --git` line, if there are any. */
+function diffFileStatusAt(lines: readonly string[], start: number): { readonly value: DiffFileStatus; readonly next: number } {
+  const line = lines[start] ?? '';
+  if (/^old mode \d{6}$/.test(line) && /^new mode \d{6}$/.test(lines[start + 1] ?? '')) {
+    return { value: 'mode', next: start + 2 };
+  }
+  if (/^new file mode \d{6}$/.test(line)) {
+    return { value: 'added', next: start + 1 };
+  }
+  return /^deleted file mode \d{6}$/.test(line) ? { value: 'deleted', next: start + 1 } : { value: 'changed', next: start };
+}
+
+/** Whether two lines are the `---` and `+++` lines of a path; git ends a path that holds a space with a tab. */
+function namesPath(lines: readonly string[], start: number, path: string, status: DiffFileStatus): boolean {
+  const names = (line: string | undefined, name: string): boolean => line === name || line === `${name}\t`;
+  return (
+    names(lines[start], status === 'added' ? '--- /dev/null' : `--- a/${path}`) &&
+    names(lines[start + 1], status === 'deleted' ? '+++ /dev/null' : `+++ b/${path}`)
+  );
+}
+
+/** One file of the diff. */
+function diffFileAt(lines: readonly string[], start: number): DiffStep<ChangedFileLines> {
+  const path = diffHeaderPathOf(lines[start] ?? '');
+  if (path === null) {
+    return null;
+  }
+  const status = diffFileStatusAt(lines, start + 1);
+  const index = lines[status.next] ?? '';
+  if (!INDEX_LINE.test(index)) {
+    // Without an index line the content is the same, so only a change of the mode is a change at all.
+    return status.value === 'mode' ? { value: { path, ranges: [] }, next: status.next } : null;
+  }
+  const next = status.next + 1;
+  if ((status.value === 'added' || status.value === 'deleted') && EMPTY_FILE_INDEX.test(index)) {
+    return { value: { path, ranges: [] }, next };
+  }
+  const hunks = namesPath(lines, next, path, status.value) ? diffHunksAt(lines, next + 2) : null;
+  if (hunks === null) {
+    return null;
+  }
+  return { value: { path, ranges: status.value === 'deleted' ? [] : hunks.value }, next: hunks.next };
+}
+
+/**
+ * The new-side line ranges of a `git diff --unified=0` between two commits, one entry per file. Null, never a part of
+ * the list, for text over the limit and for any line that is neither a known header nor content a hunk counted: a
+ * quoted path, a binary file, a broken header, text that ends too early.
+ */
+function changedLineRangesOf(diff: string): readonly ChangedFileLines[] | null {
+  if (diff.length > MAX_LINE_RANGE_DIFF_CHARS) {
+    return null;
+  }
+  if (diff === '') {
+    return [];
+  }
+  const lines = diff.split('\n');
+  // Every line of a whole diff ends with a newline, so the last piece is empty.
+  if (lines.pop() !== '') {
+    return null;
+  }
+  const files: ChangedFileLines[] = [];
+  let next = 0;
+  while (next < lines.length) {
+    const file = diffFileAt(lines, next);
+    if (file === null) {
+      return null;
+    }
+    // A file that became a link, or the reverse, is reported as deleted and then as added.
+    const before = files.at(-1)?.path === file.value.path ? files.pop() : undefined;
+    files.push({ path: file.value.path, ranges: [...(before?.ranges ?? []), ...file.value.ranges] });
+    next = file.next;
+  }
+  return files;
+}
 
 /**
  * Applied to every git command: the hardening overrides — no fsmonitor and no
@@ -1435,6 +1587,34 @@ export class AttemptArtifactAdapter implements AttemptArtifactPort {
         this.executorFor(recordedHost),
       );
       return stdout.split('\0').slice(0, -1);
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The lines that differ between the two commits, on the new side. A non-hex commit is refused before any command
+   * runs; a failed command, output over the limit and output that cannot be read whole are null, never a throw.
+   */
+  async readChangedLineRanges(
+    worktreePath: string,
+    baseCommit: string,
+    headCommit: string,
+    recordedHost?: AttemptRunnerRecord | null,
+  ): Promise<readonly ChangedFileLines[] | null> {
+    if (!COMMIT_HEX.test(baseCommit) || !COMMIT_HEX.test(headCommit)) {
+      return null;
+    }
+    try {
+      const stdout = await this.runGit(
+        worktreePath,
+        [
+          'diff', '--unified=0', '--no-color', '--no-renames', '--no-ext-diff', '--no-textconv',
+          '--src-prefix=a/', '--dst-prefix=b/', baseCommit, headCommit, '--',
+        ],
+        this.executorFor(recordedHost),
+      );
+      return changedLineRangesOf(stdout);
     } catch {
       return null;
     }
