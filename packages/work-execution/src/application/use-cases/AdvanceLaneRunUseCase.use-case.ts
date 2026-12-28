@@ -206,7 +206,7 @@ export interface AdvanceLaneRunDependencies {
   readonly codeReviewBesideBriefCheck?: boolean;
   /**
    * `policy.conductor.convergingReviews`: `true` lets a code review after a fix round keep new findings on lines the
-   * fix did not touch for later. Absent or `false`: every review is asked and judged without that rule. Nothing reads it yet.
+   * fix did not touch for later. Absent or `false`: every review is asked and judged without that rule.
    */
   readonly convergingReviews?: boolean;
   /** Waits for the second review's session start; absent → a real timer. Tests inject a fake. */

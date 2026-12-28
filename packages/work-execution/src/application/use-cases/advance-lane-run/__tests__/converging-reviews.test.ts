@@ -238,12 +238,31 @@ describe('convergingScopeOf', () => {
     }
   });
 
+  it('answers null when the fix changed no line', async () => {
+    for (const [fixFiles, lines] of [
+      [[], []],
+      [['src/a.ts'], [{ path: 'src/a.ts', ranges: [] }]],
+    ] as const) {
+      const artifacts = { readChangedLineRanges: async () => lines };
+      expect((await scopeOf({ over: { fixFiles, artifacts } })).scope).toBeNull();
+    }
+  });
+
   it('answers null when a receipt read throws', async () => {
+    let thrown = 0;
     const throwing = async (): Promise<never> => {
+      thrown += 1;
       throw new Error('unreadable');
     };
-    const receipts = { receiptOf: async () => receipt(), receiptsAt: async () => [receipt()] };
+    const receipts = {
+      // The ids of `FIRST_ROUND` in journal order.
+      receiptOf: async (requestId: string) => receipt({ kind: requestId === 'review-0' ? 'brief-check' : 'code-review' }),
+      receiptsAt: async () => [receipt()],
+    };
+    expect((await scopeOf({ over: { receipts } })).scope).not.toBeNull();
     await expectNoScope({ over: { receipts: { ...receipts, receiptOf: throwing } } });
+    expect(thrown).toBe(1);
     await expectNoScope({ over: { receipts: { ...receipts, receiptsAt: throwing } } });
+    expect(thrown).toBe(2);
   });
 });
