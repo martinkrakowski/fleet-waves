@@ -4,7 +4,7 @@ import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in
 import type { ExecuteAuthorizedForgeActionResult, ExecuteAuthorizedForgeActionRequest } from '../../ports/in/ExecuteAuthorizedForgeActionPort.in-port.js';
 import type { CiStatePort } from '../../ports/out/CiStatePort.out-port.js';
 import type { ConductorForgeGrantResult } from '../../ports/out/ConductorForgeGrantPort.out-port.js';
-import type { ForgeReadPort, PullRequestRef, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
+import type { ForgeReadPort, PullRequestRef, PullRequestSnapshot, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
 import type { ForgeAncestryPort } from '../../ports/out/ForgeAncestryPort.out-port.js';
 import type { ReviewRequestPort, FindReviewReceiptResult, FindLatestReceiptOfKindResult } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
@@ -107,6 +107,12 @@ export interface AcceptanceFacts {
     readonly mergedConfirmed?: boolean;
     /** With `mergedConfirmed`: whether the PR carries the newest collected head. */
     readonly carry?: 'carried' | 'answered-false' | 'unavailable';
+    /**
+     * The forge confirmed by this pass's one read that the PR was closed without a merge:
+     * a close at least five minutes before the pass, at the run's own branch and base,
+     * and not a fork's. The read's age replaces any stored "seen twice" state.
+     */
+    readonly closedConfirmed?: boolean;
   } | null;
   readonly merge: MergeFacts;
 }
@@ -114,6 +120,8 @@ export interface AcceptanceFacts {
 /** The PR read kept for the merge facts: the decider's `pr` plus the snapshot's merge state. */
 interface PrReadResult {
   readonly pr: AcceptanceFacts['pr'];
+  /** The forge's own snapshot of the same read; null whenever `pr` is. */
+  readonly snapshot: PullRequestSnapshot | null;
 }
 
 /** The key's final (non-ambiguous) result, or null when it has none. */
@@ -738,17 +746,17 @@ async function prFactOf(
   try {
     const read = await port.readPullRequest({ ref });
     if (read.outcome !== 'found') {
-      return { pr: null };
+      return { pr: null, snapshot: null };
     }
     const head12 = head12Of(read.pullRequest.headSha);
     if (head12 === null) {
-      return { pr: null };
+      return { pr: null, snapshot: null };
     }
     if (expectedHeadRef !== null && read.pullRequest.headRef !== expectedHeadRef) {
-      return { pr: null };
+      return { pr: null, snapshot: null };
     }
     if (read.pullRequest.state === 'merged' && read.pullRequest.baseRef !== expectedBaseBranch) {
-      return { pr: null };
+      return { pr: null, snapshot: null };
     }
     let containsLaneHead = head12 === laneHead12;
     if (!containsLaneHead && read.pullRequest.state === 'merged' && ancestry !== undefined && laneHeadSha !== null) {
@@ -760,9 +768,10 @@ async function prFactOf(
     }
     return {
       pr: { state: read.pullRequest.state, head12, headSha: read.pullRequest.headSha, baseRef: read.pullRequest.baseRef, containsLaneHead },
+      snapshot: read.pullRequest,
     };
   } catch {
-    return { pr: null };
+    return { pr: null, snapshot: null };
   }
 }
 
@@ -785,6 +794,30 @@ function passTimeMsOf(ctx: AdvanceStepContext): number | null {
   const nowIso = (ctx as { readonly nowIso?: unknown }).nowIso;
   const nowMs = typeof nowIso === 'string' ? Date.parse(nowIso) : Number.NaN;
   return Number.isFinite(nowMs) ? nowMs : null;
+}
+
+/** A close this much older than the pass is confirmed; a younger one may still be undone. */
+const CLOSED_CONFIRM_AGE_MS = 5 * 60_000;
+
+/**
+ * Whether one read confirms the pull request was closed unmerged: `closed`, no
+ * merge time, a parseable close time at least five minutes before the pass, the
+ * run's own head and base branch, and not a fork's. Anything else — a young or
+ * unreadable close, another branch, base or repository, no pass time — is not
+ * confirmed.
+ */
+function closedConfirmedOf(pull: PullRequestSnapshot, nowMs: number, branchName: string, baseBranch: string): boolean {
+  if (
+    pull.state !== 'closed' ||
+    pull.mergedAtIso !== null ||
+    pull.headRef !== branchName ||
+    pull.baseRef !== baseBranch ||
+    pull.isCrossRepository
+  ) {
+    return false;
+  }
+  const closedMs = Date.parse(pull.closedAtIso ?? '');
+  return Number.isFinite(closedMs) && nowMs - closedMs >= CLOSED_CONFIRM_AGE_MS;
 }
 
 /**
@@ -1223,6 +1256,14 @@ export async function acceptanceFactsOf(
       resolveLaneRunBaseBranch(record),
     );
     pr = prRead.pr;
+    // The one close confirmation: this pass's own read, at the run's own branch
+    // and base, of a close old enough that no undo can follow. Anything else
+    // leaves the fact absent and the run to the rules it has today.
+    const nowMs = passTimeMsOf(ctx);
+    const readPull = prRead.pr;
+    if (readPull !== null && readPull.state === 'closed' && nowMs !== null && prRead.snapshot !== null && closedConfirmedOf(prRead.snapshot, nowMs, branchRefOf(record, latest).branchName, resolveLaneRunBaseBranch(record))) {
+      pr = { ...readPull, closedConfirmed: true };
+    }
   }
   // CG1: any parked run, with or without a recorded PR number, reads its PR —
   // by number when one is recorded, else by the run's own branch; the lookup
