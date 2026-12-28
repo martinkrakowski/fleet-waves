@@ -31,6 +31,12 @@
  * keyword stays. Other forms are not read: a list or an object as the value, a
  * value on the next line after another name than an authorization header, a name
  * with other punctuation in it, or a name spelled with character escapes.
+ * Two rules hide long runs of text at the end of the set. A run of 32 or more
+ * hexadecimal characters is hidden when it carries a decimal digit; a run of
+ * the letters a-f alone is text and stays readable. A run of 40 or more
+ * characters is hidden when a piece of it holds an upper-case letter, a
+ * lower-case letter and a digit. A labelled forty-digit commit id and the known
+ * ids (`run-`, `attempt-`, `pass-`, `wo-`) stay readable inside such a run.
  */
 
 /** One named redaction rule. The pattern is cloned before use, so its state is never shared. */
@@ -1188,8 +1194,13 @@ const KNOWN_ID_PATTERNS: readonly (readonly [shape: KnownIdShape, pattern: RegEx
     shape.joined === true
       ? `[${shape.alphabet}]+(?:-[${shape.alphabet}]+)*`
       : `[${shape.alphabet}]{${shape.minLength},${shape.maxLength}}`;
-  const after = shape.joined === true ? '(?![A-Za-z0-9_-])' : '(?![A-Za-z0-9])';
-  return [shape, new RegExp(`(?<![A-Za-z0-9_-])${shape.prefix}${body}${after}`, 'g')];
+  // A joined payload ends where its last word ends; a fixed payload must not be
+  // the beginning of a longer one.
+  const after = shape.joined === true ? '' : '(?![A-Za-z0-9])';
+  // A known id may stand after a hyphen or another character that is no letter
+  // and no digit, so a hyphen-delimited run keeps it; a letter or a digit
+  // before the prefix means the prefix is part of a longer word.
+  return [shape, new RegExp(`(?<![A-Za-z0-9])${shape.prefix}${body}${after}`, 'g')];
 });
 
 /** Whether a labelled forty-digit commit id stands directly before `start`. */
@@ -1217,9 +1228,25 @@ function isKnownHexId(text: string, start: number, length: number): boolean {
   });
 }
 
+/** A decimal digit, read in a piece of text. */
+const DECIMAL_DIGIT = /[0-9]/;
+
+/**
+ * Whether a hexadecimal run carries a decimal digit. A run of the letters a-f
+ * alone is no hexadecimal id: it is text, and hiding it would swallow the text
+ * around it, so it stays readable.
+ */
+function holdsDecimalDigit(text: string, start: number, end: number): boolean {
+  return DECIMAL_DIGIT.test(text.slice(start, end));
+}
+
 /** Decides what one long-hex match does, keeping only the two declared exceptions. */
 function longHexStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatch): RuleStep {
   const length = match.end - match.start;
+  // A run of the letters a-f alone is no hexadecimal id and stays readable.
+  if (!holdsDecimalDigit(text, match.start, match.end)) {
+    return { kind: 'skip', next: match.end };
+  }
   if ((length === 40 && hasCommitLabel(text, match.start)) || isKnownHexId(text, match.start, length)) {
     return { kind: 'skip', next: match.end };
   }

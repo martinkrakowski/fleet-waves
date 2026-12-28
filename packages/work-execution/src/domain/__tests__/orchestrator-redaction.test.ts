@@ -1162,6 +1162,43 @@ describe('orchestrator redaction', () => {
     }
   });
 
+  it('keeps a known id that a hyphen delimits inside an opaque run', () => {
+    const id26 = '0123456789ABCDEFGHJKMNPQRS';
+    const marker = '[redacted:long-opaque-blob]';
+    const head = 'Ab1Cd2Ef3Gh4Ij5Kl6Mn7-';
+    const tail = '-Op8Qr9St0Uv1Wx2Yz3';
+
+    for (const id of [`run-${id26}`, `attempt-${id26}`, `pass-${id26}`, 'wo-fleet-v2-lane-c-cb10-n26a']) {
+      const run = `${head}${id}${tail}`;
+      const result = redactOrchestratorText(`before ${run} after`, 4096);
+
+      expect(result, id).toEqual({
+        text: `before ${marker}${id}${marker} after`,
+        redactions: 1,
+        truncated: false,
+      });
+      expect(result.text, id).toContain(id);
+      expect(result.text, id).not.toContain('Ab1Cd2Ef3');
+      expect(result.text, id).not.toContain('Op8Qr9St0');
+    }
+  });
+
+  it('keeps a long hexadecimal run without a decimal digit readable', () => {
+    const letters = 'deadbeef'.repeat(6);
+    expect(redactOrchestratorText(`before ${letters} after`, 4096)).toEqual({
+      text: `before ${letters} after`,
+      redactions: 0,
+      truncated: false,
+    });
+
+    const withDigit = 'deadbeef1'.repeat(5);
+    expect(redactOrchestratorText(`before ${withDigit} after`, 4096)).toEqual({
+      text: 'before [redacted:long-hex] after',
+      redactions: 1,
+      truncated: false,
+    });
+  });
+
   it('leaves repository paths, branch names and dated ids as they are', () => {
     for (const text of [
       'packages/work-execution/src/Orchestrator/__tests__/run_2026_redaction',
