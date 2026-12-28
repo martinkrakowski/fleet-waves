@@ -39,7 +39,7 @@ describe("Console page wiring", () => {
   const client = read(CONSOLE_DIR, "console-client.tsx");
   const css = read(CONSOLE_DIR, "console.module.css");
   const viewNav = read(SHELL_DIR, "view-nav.tsx");
-  const topbar = read(SHELL_DIR, "topbar.tsx");
+  const routeFacts = read(SHELL_DIR, "route-facts.ts");
 
   it("is a dynamic server page that decodes the query and configuration", () => {
     expect(page).toContain('export const dynamic = "force-dynamic";');
@@ -196,7 +196,7 @@ describe("Console page wiring", () => {
     expect(css).toContain("white-space: pre-wrap;");
   });
 
-  it("links Console after Conductor in the rail and in the topbar routes", () => {
+  it("links Console after Conductor in the rail and in the shared route table", () => {
     const conductorIndex = viewNav.indexOf('href: "/conductor"');
     const consoleIndex = viewNav.indexOf('href: "/console"');
     const seatsIndex = viewNav.indexOf('href: "/seats"');
@@ -206,7 +206,7 @@ describe("Console page wiring", () => {
     const entry = viewNav.slice(consoleIndex, viewNav.indexOf("},", consoleIndex));
     expect(entry).toContain('label: "Console"');
     expect(entry).toContain("sample: false");
-    expect(topbar).toContain('{ href: "/console", label: "Console" }');
+    expect(routeFacts).toContain('{ href: "/console", label: "Console", sample: false }');
   });
 });
 

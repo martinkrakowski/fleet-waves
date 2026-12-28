@@ -9,15 +9,7 @@ import { presenceChipState } from "../app/orchestrators/orchestrator-view";
 import { Countdown } from "./countdown";
 import { ThemeToggle } from "./theme-toggle";
 import { LogoutControl } from "./logout-control";
-
-const ROUTES = [
-  { href: "/orchestrators", label: "Orchestrators" },
-  { href: "/lanes", label: "Lanes" },
-  { href: "/attempt", label: "Attempt" },
-  { href: "/console", label: "Console" },
-  { href: "/brief", label: "Brief" },
-  { href: "/knowledge", label: "Knowledge" },
-];
+import { ROUTES, routeFor } from "./route-facts";
 
 const TONES = {
   ok: "ok",
@@ -48,7 +40,7 @@ export function Topbar({
 }) {
   const pathname = usePathname();
   const drawerOpen = useDrawerOpen();
-  const route = ROUTES.find((candidate) => pathname?.startsWith(candidate.href));
+  const route: (typeof ROUTES)[number] = routeFor(pathname);
   const chip =
     orchestratorPresence === undefined
       ? null
@@ -71,7 +63,7 @@ export function Topbar({
         <div className="topbar-breadcrumb">
           <span>station</span>
           <span aria-hidden="true">/</span>
-          <b>{route?.label ?? ROUTES[0].label}</b>
+          <b>{route.label}</b>
         </div>
       </div>
       <div className="topbar-right">
