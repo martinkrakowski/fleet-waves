@@ -391,11 +391,10 @@ async function saveMerge(
 }
 
 /**
- * Tells the owner items each observed open or closed state, and each merged one whose merge record
- * this sync saved, then reads the stored observation again. A newer one means another sync ran in
- * between and may have written before this one did, so its states are applied on top; the last
- * writer always ends on the newest observation. A stored newer merged state is not sent again: its
- * merge record was handled by the sync that stored it.
+ * Tells the owner items each observed open, closed or recorded merged state, then reads the stored
+ * observation again. A newer one means another sync ran in between and may have written before this
+ * one did, so its states are applied on top, merged ones included; the last writer always ends on
+ * the newest observation.
  */
 async function updateOwnerItems(
   deps: RecordForgeObservationDependencies,
@@ -415,11 +414,7 @@ async function updateOwnerItems(
   for (let newer = 0; newer <= MAX_NEWER_OBSERVATIONS; newer += 1) {
     for (const { number, state } of states) {
       if (!sent.has(number)) continue;
-      if (state !== 'merged') {
-        await updateOwnerItem(deps, target, number, state, observedAtIso, account);
-      } else if (newer === 0 && mergedRecorded.has(number)) {
-        await updateOwnerItem(deps, target, number, 'merged', observedAtIso, account);
-      }
+      await updateOwnerItem(deps, target, number, state, observedAtIso, account);
     }
     let stored: ForgeObservationRecord | null;
     try {

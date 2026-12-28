@@ -450,6 +450,26 @@ describe('RecordForgeObservationUseCase', () => {
     }
   });
 
+  it('closes the merge item on a newer stored merged state after an explicit open reopened it', async () => {
+    const home = installation();
+    await home.waitForMerge(3);
+    const earlier = '2026-12-20T09:00:00.000Z';
+    expect(await home.sync(forge([], [pull(3, 'closed')]).port, earlier).execute({ pr: { repository: REPO, number: 3 } })).toMatchObject({
+      outcome: 'recorded', repositories: [{ ownerItems: 1 }],
+    });
+    const failing = { observePullRequest: async () => Promise.reject(new Error('temporary')) };
+    expect(await home.sync(forge([pull(3, 'merged')]).port, T2, { ownerItems: failing }).execute({})).toMatchObject({
+      outcome: 'unavailable', repositories: [{ mergeRecords: 1, problems: ['owner-item-not-updated'] }],
+    });
+    expect(await home.item()).toMatchObject({ state: 'closed', resolution: { kind: 'pr-closed', observedAtIso: earlier } });
+
+    expect(await home.sync(forge([], [pull(3, 'open')]).port, T1).execute({ pr: { repository: REPO, number: 3 } })).toEqual({
+      outcome: 'recorded', repositories: [report({ ownerItems: 2 })],
+    });
+    expect(await home.item()).toMatchObject({ state: 'closed', resolution: { kind: 'merged', observedAtIso: T2 } });
+    expect((await home.item())?.history.map(({ event }) => event)).toEqual(['opened', 'closed', 'reopened', 'closed']);
+  });
+
   it('refuses the slow answer of a sync that started before the stored one', async () => {
     const home = installation();
     await home.waitForMerge(3);
