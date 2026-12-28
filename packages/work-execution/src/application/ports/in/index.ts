@@ -71,6 +71,7 @@ export * from "./ProbeSeatHealthPort.in-port.js";
 export * from "./ProposeReplanPort.in-port.js";
 export * from "./ProposeRepositoryLaneExceptionPort.in-port.js";
 export * from "./PublishSnapshotSectionPort.in-port.js";
+export * from "./ReadBoardLanePort.in-port.js";
 export * from "./ReadFeatureProgressPort.in-port.js";
 export * from "./ReadLaneHistoryPort.in-port.js";
 export * from "./ReadOwnerTodoPort.in-port.js";
