@@ -2210,6 +2210,41 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     ]);
   });
 
+  it.each([
+    ["no path", []],
+    ["a blank path", [" "]],
+    ["a blank path beside a real one", ["packages/other", ""]],
+  ])("leaves the paths of other units unknown when an active order names %s", async (_name, ownedPaths) => {
+    const dir = await operatorDirectory([
+      {
+        lane: "lane-neighbour",
+        notes: unitNotes({ tier: "1", depends: "none", owned: "packages/one" }),
+      },
+    ]);
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        ...unitFactsFixture(dir, {
+          workOrderRepo: {
+            listWorkOrdersByProject: vi.fn(async () => [
+              workOrder("wo-fleet-v2-lane-order-001", { ownedPaths }),
+            ]),
+          },
+        }),
+        lanePlans: {
+          listLanePlans: vi.fn(async () => [
+            lanePlan([
+              planLane("lane-order", { tier: 1 }),
+              planLane("lane-neighbour", { tier: 1 }),
+            ]),
+          ]),
+        },
+      })
+      .read();
+
+    const unit = snapshotUnits(input).find((entry) => entry.lane === "lane-neighbour")!;
+    expect([unit.pathsFree, unit.ready, unit.why]).toEqual([null, false, "unknown"]);
+  });
+
   it("names the earlier reason when two known reasons apply", async () => {
     const missing = {
       projectId: "project-1",

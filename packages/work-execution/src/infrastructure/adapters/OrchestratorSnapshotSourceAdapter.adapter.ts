@@ -1083,6 +1083,7 @@ function workOrderFactsOf(value: unknown): WorkOrderFacts | null {
 /**
  * The orders that hold their unit and their paths: every one that is not merged
  * or stopped, so also one that is being built. Null when they cannot be read.
+ * An order always owns paths, so one that names none has unknown paths, not none.
  */
 function activeOrdersOf(
   workOrders: readonly WorkOrderFacts[] | null,
@@ -1095,7 +1096,9 @@ function activeOrdersOf(
     if (order.state === "merged" || order.state === "stopped") {
       continue;
     }
-    orders.push({ id: order.id, ownedPaths: order.ownedPaths });
+    const paths = order.ownedPaths ?? [];
+    const known = paths.length > 0 && paths.every((owned) => owned.trim() !== "");
+    orders.push({ id: order.id, ownedPaths: known ? paths : null });
   }
   return orders;
 }
