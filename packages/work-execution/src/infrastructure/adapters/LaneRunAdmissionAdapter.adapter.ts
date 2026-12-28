@@ -280,11 +280,9 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
    * not avoided and those avoided: both groups non-empty, the reserve runs
    * among the unmarked ones first and only when that call itself answered
    * `no-capacity` or `no-free-slot` once more among the avoided ones, with a
-   * new reservation id. Any other answer is one call with the hosts left,
-   * exactly as before. When every host that passes the rules is avoided, no
-   * host is offered at all: the start waits (`no-capacity`, never a park)
-   * rather than reserve on a host the caller named. The re-check after a
-   * reservation stays the same for both tries.
+   * new reservation id. Any other answer, and one empty group, is one call
+   * with the hosts left, exactly as before. The re-check after a reservation
+   * stays the same for both tries.
    */
   private async reserveAmongAllowed(
     request: LaneRunFirstReservationRequest,
@@ -297,14 +295,7 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     const avoidedNames = new Set(avoided);
     const unmarked = availableHosts.filter((host) => !avoidedNames.has(host.name));
     const marked = availableHosts.filter((host) => avoidedNames.has(host.name));
-    if (unmarked.length === 0) {
-      // Every host that passes the rules is avoided: no host is offered. The
-      // caller reads the marks again on its next question, so a seat that
-      // recovers starts then; reserving among the avoided hosts here would
-      // start a lane on a host the caller named.
-      return { outcome: 'no-capacity' };
-    }
-    if (marked.length === 0) {
+    if (unmarked.length === 0 || marked.length === 0) {
       return (await this.reserveOnce(request, availableHosts)).result;
     }
     const preferred = await this.reserveOnce(request, unmarked);
