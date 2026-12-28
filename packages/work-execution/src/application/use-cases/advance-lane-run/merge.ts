@@ -8,7 +8,7 @@ import type { ForgeReadPort, PullRequestRef, ReadPullRequestResult } from '../..
 import type { ForgeAncestryPort } from '../../ports/out/ForgeAncestryPort.out-port.js';
 import type { ReviewRequestPort, FindReviewReceiptResult, FindLatestReceiptOfKindResult } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
-import { conductedOpenPullRequestTitle } from '../../../domain/held-work-order.js';
+import { conductedOpenPullRequestTitle, screenRepoRelativePath } from '../../../domain/held-work-order.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
 import { laneRunJournalStopFacts } from '../../../domain/lane-run-journal.js';
 import { matchLaneRunBaseBranch, resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
@@ -33,7 +33,7 @@ import { runFollowUpsOf } from './run-follow-ups.js';
 import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, PHASED_RERUN_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
 import { isCiCoveredSuite } from '../../../domain/gate-phases.js';
 import { ACCEPTANCE_REFUSAL_DETAILS, CI_OWED_DETAIL } from '../../../domain/park-causes.js';
-import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun, hasUnreadableGateRow } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun, hasUnreadableGateRow, storedDetailOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import { conductedRunnerOf } from './conducted-host.js';
 import { normalizeWorkOrderRepository, recordPullRequestLink } from '../ExecuteAuthorizedForgeActionUseCase.use-case.js';
@@ -963,11 +963,47 @@ function acceptUnknownRetryOf(
   return null;
 }
 
+/** The longest lane diff the retry decision reads; a longer list counts as unreadable. */
+const MAX_LANE_DIFF_PATHS = 10_000;
+
 /**
- * SLOWGATE2: the lane's whole diff between the run's FIRST attempt's base (a fix round's own base covers only that
+ * The changed paths when the answer is a whole list, else null. Paths are compared exactly, so each must be in its plain
+ * repository-relative form. An empty list is refused too: a lane with a commit always has a changed file.
+ */
+function wholePathListOf(answer: unknown): readonly string[] | null {
+  if (!Array.isArray(answer) || answer.length === 0 || answer.length > MAX_LANE_DIFF_PATHS) {
+    return null;
+  }
+  // A copy without holes: `every` would skip them.
+  const paths: readonly unknown[] = Array.from(answer);
+  return paths.every((path): path is string => typeof path === 'string' && screenRepoRelativePath(path) === path) ? paths : null;
+}
+
+/** Whether a stored gate row of the attempt's head contradicts itself about its failing files, so that one may be missing. */
+function hasContradictoryFileList(
+  journal: Awaited<ReturnType<NonNullable<AdvanceStepContext['deps']['executionJournal']>['listJournalEntriesForAttempt']>>,
+  attemptId: string,
+  headCommit: string,
+): boolean {
+  return journal.some((entry) => {
+    if (entry.action !== 'accept' || entry.attemptId !== attemptId || !entry.id.startsWith(`${attemptId}:accept:${headCommit}`)) {
+      return false;
+    }
+    const { failingFiles, failingFile, truncated } = storedDetailOf(entry) ?? {};
+    const listed: readonly unknown[] | null = Array.isArray(failingFiles) ? failingFiles : null;
+    return (
+      (failingFiles !== undefined && listed === null) ||
+      (failingFile !== undefined && failingFile !== null && listed?.includes(failingFile) !== true) ||
+      (truncated !== undefined && truncated !== false && (truncated !== true || listed === null))
+    );
+  });
+}
+
+/**
+ * The lane's whole diff between the run's FIRST attempt's base (a fix round's own base covers only that
  * round) and the latest attempt's head, read through the latest attempt's recorded host. Undefined when
- * `readChangedPaths` is not wired; null when anything of it cannot be read, which the caller treats as unknown and
- * never retries on.
+ * `readChangedPaths` is not wired; null when anything of it is missing, malformed or cannot be read, which the caller
+ * treats as unknown and never retries on.
  */
 async function laneDiffOf(
   ctx: AdvanceStepContext,
@@ -986,18 +1022,18 @@ async function laneDiffOf(
     return null;
   }
   const first = await ctx.deps.attemptRepo.findAttemptById(firstId);
-  if (first === null) {
+  if (first === null || first.id !== firstId || head12Of(first.baseCommit) === null) {
     return null;
   }
   try {
-    return (await read(latest.worktreePath, first.baseCommit, head, host)) ?? null;
+    return wholePathListOf(await read(latest.worktreePath, first.baseCommit, head, host));
   } catch {
     return null;
   }
 }
 
 /**
- * SLOWGATE: the accept retry ordinal for the slow gate phase, or null. Read from the journal alone, except for the one
+ * The accept retry ordinal for the slow gate phase, or null. Read from the journal alone, except for the one
  * question a failure needs answered: does it name a file of the lane? The latest accept result at the head must be the
  * slow-gate rejection or the slow-gate unknown. A real failure is retried once, only when no failing file the gate
  * named is one of the lane's owned paths and no failing file lies in the lane's own diff since its first attempt's
@@ -1054,7 +1090,7 @@ async function slowGateRetryOf(
   }
   try {
     // A fix round that changed nothing at this head after failures only in unowned tests: run it once more — unless
-    // one of its reported files is the lane's own change, or the lane's diff cannot be read (SLOWGATE2).
+    // one of its reported files is the lane's own change, or the lane's diff cannot be read.
     const rerun = await unownedSlowRerunOf(ctx, record, entries, latest);
     if (rerun !== null) {
       const rerunDiff = await laneDiffOf(ctx, record, latest);
@@ -1077,7 +1113,8 @@ async function slowGateRetryOf(
     if (failing.some((predicate) => predicate.failingFilesTruncated === true)) {
       return null;
     }
-    if (hasUnreadableGateRow(journal, latest.id, latest.artifacts.headCommit)) {
+    const { headCommit } = latest.artifacts;
+    if (hasUnreadableGateRow(journal, latest.id, headCommit) || hasContradictoryFileList(journal, latest.id, headCommit)) {
       return null;
     }
     const files = failing.flatMap((predicate) => predicate.failingFiles ?? []);
