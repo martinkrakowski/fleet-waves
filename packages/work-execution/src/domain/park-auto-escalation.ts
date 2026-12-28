@@ -8,7 +8,6 @@ import type { LaneRunRecord } from './lane-run-records.js';
 
 /** The park reasons worth one automatic retry. */
 export const PARK_AUTO_ESCALATION_REASONS = [
-  'blocker-after-round-2',
   'seat-plan-exhausted',
   'fix-no-progress',
   'step-refused',
