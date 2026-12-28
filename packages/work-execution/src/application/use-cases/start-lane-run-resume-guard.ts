@@ -1,6 +1,7 @@
 /**
  * Pure salvage-resume request guard: reads a resume `StartLaneRunRequest` once
- * through `snapshotPlainData`, validates its exact shape, computes the
+ * through `snapshotPlainData`, validates its exact shape — the request's own
+ * fields and every field the brief contract declares required — computes the
  * canonical `start-resume/v1` request digest, and decides from already-read
  * run-journal entries whether a salvage-resume start is new, a retry of an
  * open one, a retry of a completed one, a conflict, or exhausted. No I/O, no
@@ -9,6 +10,7 @@
 
 import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
+import { parseSeatTool } from '../../domain/execution-records.js';
 import { laneRunStartResumeKey, parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import { isSafeConductorBranch, LANE_RUN_ID_PATTERN, resumedRunIdFromBranch } from '../../domain/lane-run-records.js';
@@ -37,6 +39,46 @@ const NON_FINAL_OUTCOMES: readonly string[] = ['ambiguous', 'uncertain'];
 const START_RESUME_FINAL_OUTCOMES: readonly string[] = [
   'completed', 'refused', 'not-started', 'cancelled-unstarted',
 ];
+
+/**
+ * The brief's required text fields (`PrepareBriefPackageRequest`): a brief
+ * that misses one of them names no work order, lane, repository or policy
+ * revision, so the resume it carries cannot be identified and is refused.
+ */
+const REQUIRED_BRIEF_STRINGS: readonly string[] = [
+  'workOrderId',
+  'projectId',
+  'taskId',
+  'laneId',
+  'repository',
+  'baseCommit',
+  'policyRevision',
+  'independentReviewer',
+];
+
+/** The brief's required arrays of strings (`PrepareBriefPackageRequest`). */
+const REQUIRED_BRIEF_STRING_ARRAYS: readonly string[] = [
+  'ownedPaths',
+  'permissions',
+  'acceptanceChecks',
+  'expectedArtifacts',
+  'ownerDecisionReferences',
+];
+
+/** The brief's required positive whole limits (`PrepareBriefPackageRequest`). */
+const REQUIRED_BRIEF_LIMITS: readonly string[] = ['stepLimit', 'timeLimitSeconds'];
+
+/** The text fields of one context decision (`BriefContextDecision`). */
+const CONTEXT_DECISION_TEXT_FIELDS: readonly string[] = [
+  'proposalId',
+  'knowledgeEntryId',
+  'version',
+  'proposedBecause',
+  'decisionBecause',
+];
+
+/** The text fields of the frozen model assignment besides its model. */
+const MODEL_ASSIGNMENT_TEXT_FIELDS: readonly string[] = ['variant', 'fallbackModel'];
 
 /**
  * Whether the frozen snapshot carries a prototype-polluting key
@@ -236,16 +278,87 @@ function readHandover(
   return INVALID_REQUEST;
 }
 
+/**
+ * The brief of a resume request: a plain object whose prose is a string and
+ * which carries every field `PrepareBriefPackageRequest` declares required.
+ * A brief that misses one of them — `workOrderId` above all — cannot name
+ * the work, the lane or the policy the resumed attempt runs under, so the
+ * guard refuses it instead of starting from an unidentified brief.
+ */
 function isValidBriefShape(brief: unknown): boolean {
   if (!isSnapshotObject(brief) || typeof brief.proseMarkdown !== 'string') {
     return false;
   }
-  const ownedPaths = brief.ownedPaths;
-  if (ownedPaths !== undefined && !Array.isArray(ownedPaths)) {
+  if (!REQUIRED_BRIEF_STRINGS.every((field) => isNonEmptyText(brief[field]))) {
     return false;
   }
-  const acceptanceChecks = brief.acceptanceChecks;
-  return acceptanceChecks === undefined || Array.isArray(acceptanceChecks);
+  if (!REQUIRED_BRIEF_STRING_ARRAYS.every((field) => isStringArray(brief[field]))) {
+    return false;
+  }
+  if (!REQUIRED_BRIEF_LIMITS.every((field) => isPositiveLimit(brief[field]))) {
+    return false;
+  }
+  // A brief owns at least one path: the lane's diff check has nothing to
+  // check otherwise, and the prepare step refuses such a brief too.
+  if (!isStringArray(brief.ownedPaths) || brief.ownedPaths.length === 0) {
+    return false;
+  }
+  if (!isModelAssignment(brief.modelAssignment)) {
+    return false;
+  }
+  if (!isStringRecord(brief.resourceBounds)) {
+    return false;
+  }
+  return isContextDecisions(brief.contextDecisions);
+}
+
+/** A non-empty string: the blank value of a required text field is refused. */
+function isNonEmptyText(value: unknown): boolean {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/**
+ * A dense array of strings. The snapshot refuses a sparse array before this
+ * runs, so every index of the array is present and `every` reads all of it.
+ */
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+/** A positive whole number: the brief's step and time limits. */
+function isPositiveLimit(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+/** A plain object whose every value is a string: the brief's resource bounds. */
+function isStringRecord(value: unknown): boolean {
+  return isSnapshotObject(value) && Object.keys(value).every((key) => typeof value[key] === 'string');
+}
+
+/** The frozen model assignment: a model, its variant, its fallback and a declared seat tool. */
+function isModelAssignment(value: unknown): boolean {
+  if (!isSnapshotObject(value) || !isNonEmptyText(value.model)) {
+    return false;
+  }
+  if (!MODEL_ASSIGNMENT_TEXT_FIELDS.every((field) => typeof value[field] === 'string')) {
+    return false;
+  }
+  if (parseSeatTool(value.seatTool) === undefined) {
+    return false;
+  }
+  return value.agent === undefined || typeof value.agent === 'string';
+}
+
+/** The brief's context decisions: an array whose every entry names its answer. */
+function isContextDecisions(value: unknown): boolean {
+  return Array.isArray(value) && value.every((item) => isContextDecision(item));
+}
+
+function isContextDecision(value: unknown): boolean {
+  if (!isSnapshotObject(value) || typeof value.accepted !== 'boolean') {
+    return false;
+  }
+  return CONTEXT_DECISION_TEXT_FIELDS.every((field) => typeof value[field] === 'string');
 }
 
 /** The fields the `start-resume/v1` request digest covers. */
@@ -441,6 +554,12 @@ function decideOrdinal(
  * (another run or request holds or held the branch, or a record is damaged),
  * or `exhausted` (all 16 ordinals used by closed intents). Pure; skips
  * unrelated journal keys.
+ *
+ * Every ordinal is read before a decision is accepted: a conflict or a
+ * damaged record on a higher ordinal is never missed by accepting the first
+ * match. The first ordinal that holds this exact request decides `same-open`
+ * or `same-completed`; a free ordinal decides `new` only when no ordinal
+ * holds it, and a conflict on any ordinal decides `conflict`.
  */
 export function decideStartResumeJournalState(
   input: StartResumeJournalStateInput,
@@ -449,20 +568,30 @@ export function decideStartResumeJournalState(
     return CONFLICT;
   }
   let free: { key: string; ordinal: number } | null = null;
+  let match: {
+    readonly decision: 'same-open' | 'same-completed';
+    readonly key: string;
+    readonly ordinal: number;
+  } | null = null;
   for (let ordinal = 0; ordinal < START_RESUME_ORDINAL_COUNT; ordinal += 1) {
     const built = laneRunStartResumeKey(input.branchDigest12, input.head12, ordinal);
     if (!built.ok) {
       return CONFLICT;
     }
     const outcome = decideOrdinal(input.entriesForKey(built.key), input);
+    if (outcome === 'conflict') {
+      return CONFLICT;
+    }
+    if (outcome === 'same-open' || outcome === 'same-completed') {
+      match ??= { decision: outcome, key: built.key, ordinal };
+      continue;
+    }
     if (outcome === 'free' && free === null) {
       free = { key: built.key, ordinal };
-    } else if (outcome !== 'free' && outcome !== 'pass-over') {
-      if (outcome === 'conflict') {
-        return CONFLICT;
-      }
-      return { decision: outcome, key: built.key, ordinal };
     }
+  }
+  if (match !== null) {
+    return { decision: match.decision, key: match.key, ordinal: match.ordinal };
   }
   if (free !== null) {
     return { decision: 'new', key: free.key, ordinal: free.ordinal };

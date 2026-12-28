@@ -32,17 +32,58 @@ const isProxy = (value: unknown): boolean => types.isProxy(value);
 
 let entryCounter = 0;
 
+/**
+ * A brief that carries every field `PrepareBriefPackageRequest` declares
+ * required; the guard refuses a brief that misses one of them.
+ */
+function validBrief(): Record<string, unknown> {
+  return {
+    workOrderId: 'wo-fleet-v2-example',
+    projectId: 'fleet-v2',
+    taskId: 'task-example',
+    laneId: 'lane-example',
+    repository: 'https://github.com/example/fleet-waves.git',
+    baseCommit: 'c'.repeat(40),
+    policyRevision: POLICY_REVISION,
+    modelAssignment: {
+      model: 'opencode-go/glm-5.3',
+      variant: 'low',
+      fallbackModel: 'opencode-go/deepseek-v4.1-flash',
+      seatTool: 'opencode',
+    },
+    independentReviewer: 'openrouter/openai/gpt-6-luna',
+    proseMarkdown: '# brief',
+    ownedPaths: ['packages/example/'],
+    permissions: [],
+    acceptanceChecks: ['yarn test'],
+    stepLimit: 60,
+    timeLimitSeconds: 5400,
+    resourceBounds: {},
+    expectedArtifacts: [],
+    ownerDecisionReferences: [],
+    contextDecisions: [],
+  };
+}
+
+/** One accepted context decision, as a brief that names its proposals carries. */
+function validContextDecision(): Record<string, unknown> {
+  return {
+    proposalId: 'proposal-1',
+    knowledgeEntryId: 'knowledge-1',
+    version: '1',
+    proposedBecause: 'the lane needs the context',
+    accepted: true,
+    decisionBecause: 'the owner accepted it',
+  };
+}
+
 function validRequest(): Record<string, unknown> {
   return {
     runId: RUN_ID,
     attemptId: ATTEMPT_ID,
     tier: 2,
     runPolicyRevision: POLICY_REVISION,
-    brief: {
-      proseMarkdown: '# brief',
-      ownedPaths: ['packages/example/'],
-      acceptanceChecks: ['yarn test'],
-    },
+    brief: validBrief(),
     nowIso: '2026-12-28T10:00:00.000Z',
     resume: {
       fromBranch: FROM_BRANCH,
@@ -232,6 +273,76 @@ describe('readStartLaneRunResumeRequest', () => {
     }
   });
 
+  it('refuses a brief that misses a required field or carries a wrong-typed one', () => {
+    const refused = { ok: false, reason: 'invalid-request' };
+    const requiredBriefFields = [
+      'workOrderId',
+      'projectId',
+      'taskId',
+      'laneId',
+      'repository',
+      'baseCommit',
+      'policyRevision',
+      'modelAssignment',
+      'independentReviewer',
+      'ownedPaths',
+      'permissions',
+      'acceptanceChecks',
+      'stepLimit',
+      'timeLimitSeconds',
+      'resourceBounds',
+      'expectedArtifacts',
+      'ownerDecisionReferences',
+      'contextDecisions',
+    ];
+    for (const field of requiredBriefFields) {
+      const missing = validRequest();
+      delete (missing.brief as Record<string, unknown>)[field];
+      expect(readStartLaneRunResumeRequest(missing, isProxy), 'missing ' + field).toEqual(refused);
+    }
+
+    const wrongTyped: readonly (readonly [string, unknown])[] = [
+      ['workOrderId', 42],
+      ['workOrderId', '   '],
+      ['projectId', null],
+      ['ownedPaths', 'packages/example/'],
+      ['ownedPaths', []],
+      ['acceptanceChecks', 'yarn test'],
+      ['permissions', [1]],
+      ['expectedArtifacts', [{}]],
+      ['ownerDecisionReferences', 'owner:ok'],
+      ['stepLimit', '60'],
+      ['stepLimit', 0],
+      ['timeLimitSeconds', -1],
+      ['resourceBounds', { cpu: 2 }],
+      ['resourceBounds', 'cpu=2'],
+      ['modelAssignment', { model: '', variant: 'low', fallbackModel: 'fallback', seatTool: 'opencode' }],
+      ['modelAssignment', { model: 'model', variant: 'low', fallbackModel: 'fallback', seatTool: 'other' }],
+      ['modelAssignment', { model: 'model', variant: 'low', fallbackModel: 'fallback' }],
+      ['contextDecisions', [{ proposalId: 'proposal-1' }]],
+      ['contextDecisions', [{ ...validContextDecision(), accepted: 'yes' }]],
+    ];
+    for (const [field, value] of wrongTyped) {
+      const bad = validRequest();
+      (bad.brief as Record<string, unknown>)[field] = value;
+      expect(readStartLaneRunResumeRequest(bad, isProxy), field + '=' + String(value)).toEqual(refused);
+    }
+
+    // A complete brief with a context decision and a model agent is accepted.
+    const complete = validRequest();
+    const brief = complete.brief as Record<string, unknown>;
+    brief.contextDecisions = [validContextDecision()];
+    brief.modelAssignment = {
+      model: 'opencode-go/glm-5.3',
+      variant: 'low',
+      fallbackModel: 'opencode-go/deepseek-v4.1-flash',
+      seatTool: 'opencode',
+      agent: 'lane-glm',
+    };
+    brief.resourceBounds = { cpu: '2' };
+    expect(readStartLaneRunResumeRequest(complete, isProxy).ok).toBe(true);
+  });
+
   it('refuses hostile, null, sparse-array, prototype-polluting, Proxy, and throwing-getter requests', () => {
     const refused = { ok: false, reason: 'invalid-request' };
 
@@ -254,6 +365,11 @@ describe('readStartLaneRunResumeRequest', () => {
     const nonIterable = validRequest();
     (nonIterable.brief as Record<string, unknown>).ownedPaths = 'packages/a/';
     expect(readStartLaneRunResumeRequest(nonIterable, isProxy)).toEqual(refused);
+
+    // The same for the brief's other required array field.
+    const nonIterableChecks = validRequest();
+    (nonIterableChecks.brief as Record<string, unknown>).acceptanceChecks = 'yarn test';
+    expect(readStartLaneRunResumeRequest(nonIterableChecks, isProxy)).toEqual(refused);
 
     // Wrong primitive types: a number where a string is declared.
     const numberForString = validRequest();
@@ -650,6 +766,51 @@ describe('decideStartResumeJournalState', () => {
       expect(decideStartResumeJournalState(journalInput(badMintedClosed)), outcome)
         .toEqual(conflict);
     }
+  });
+
+  it('decides conflict when a higher ordinal holds a conflicting entry', () => {
+    const digest = digestFixture();
+    const key0 = startResumeKey(0, digest);
+    const key7 = startResumeKey(7, digest);
+    const mintedId = 'req:' + digest.requestDigest;
+    const conflict = { decision: 'conflict' } as const;
+
+    // An open instance of this exact request on ordinal 0 would be accepted,
+    // but ordinal 7 holds another run's open intent for the same branch and
+    // head: every ordinal is read before the decision is accepted.
+    const openThenConflict = new Map<string, readonly LaneRunJournalEntryRecord[]>([
+      [key0, [entry(key0, 'intent', { runId: RUN_ID, mintedId })]],
+      [key7, [entry(key7, 'intent', { runId: OTHER_RUN_ID, mintedId })]],
+    ]);
+    expect(decideStartResumeJournalState(journalInput(openThenConflict))).toEqual(conflict);
+
+    // The same for a completed instance of this exact request.
+    const completedThenConflict = new Map<string, readonly LaneRunJournalEntryRecord[]>([
+      [key0, [
+        entry(key0, 'intent', { runId: RUN_ID, mintedId }),
+        entry(key0, 'result', { outcome: 'completed' }),
+      ]],
+      [key7, [entry(key7, 'intent', { runId: OTHER_RUN_ID, mintedId })]],
+    ]);
+    expect(decideStartResumeJournalState(journalInput(completedThenConflict))).toEqual(conflict);
+
+    // A damaged record on a higher ordinal is a conflict as well.
+    const openThenDamaged = new Map<string, readonly LaneRunJournalEntryRecord[]>([
+      [key0, [entry(key0, 'intent', { runId: RUN_ID, mintedId })]],
+      [key7, [entry(key7, 'result', { outcome: 'completed' })]],
+    ]);
+    expect(decideStartResumeJournalState(journalInput(openThenDamaged))).toEqual(conflict);
+
+    // Without the higher-ordinal conflict the same journal reads as the open
+    // instance of this exact request, so the decision is not always a conflict.
+    const openOnly = new Map<string, readonly LaneRunJournalEntryRecord[]>([
+      [key0, [entry(key0, 'intent', { runId: RUN_ID, mintedId })]],
+    ]);
+    expect(decideStartResumeJournalState(journalInput(openOnly))).toEqual({
+      decision: 'same-open',
+      key: key0,
+      ordinal: 0,
+    });
   });
 
   it('decides exhausted when all 16 start-resume ordinals are used', () => {
