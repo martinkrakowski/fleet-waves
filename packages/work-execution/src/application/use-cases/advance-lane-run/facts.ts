@@ -322,12 +322,9 @@ export async function gatherFacts(ctx: AdvanceStepContext,
   let latest: AttemptRecord | null =
     latestId === null ? null : attemptRecords[attemptRecords.length - 1] ?? null;
 
-  // Lane end from the runner: reconcile a running or reconciling attempt with a session.
-  if (
-    latest !== null &&
-    (latest.state === 'running' || latest.state === 'reconciling') &&
-    latest.sessionId !== null
-  ) {
+  // Lane end from the runner: reconcile a running or reconciling attempt with a session, or one
+  // without a session once the late result of its start is there.
+  if (latest !== null && (await reconcilesLatest(ctx, latest))) {
     const reconciled = await reconcileLatest(ctx, latest, request.nowIso);
     if (reconciled !== null) {
       latest = reconciled;
@@ -778,6 +775,47 @@ export function refreshGatheredJournalFacts(
       prepareRefusedAtFixRound: prepareRefusedAtFixRoundOf(entries, record),
     },
   };
+}
+
+/**
+ * Whether this pass reconciles the latest attempt: a running or reconciling one with a session on every pass, and a
+ * reconciling one without a session only when the late result of its start is definite. A `dispatching` attempt is
+ * never asked about: its start may still be in progress, and the dispatch reconcile covers a restart.
+ */
+async function reconcilesLatest(ctx: AdvanceStepContext, latest: AttemptRecord): Promise<boolean> {
+  if (latest.state !== 'running' && latest.state !== 'reconciling') {
+    return false;
+  }
+  if (latest.sessionId !== null) {
+    return true;
+  }
+  return latest.state === 'reconciling' && (await hasDefiniteLateStart(ctx, latest));
+}
+
+/**
+ * Whether the optional reader has a definite late result: a start with its session id, or a refused or unavailable
+ * one with its reason. No reader, a reader that throws and every other answer read `false`, never an error, so the
+ * run waits as before: a reconcile on every pass could add a journal entry each time.
+ */
+async function hasDefiniteLateStart(ctx: AdvanceStepContext, latest: AttemptRecord): Promise<boolean> {
+  const read = ctx.deps.readLateStart;
+  if (read === undefined) {
+    return false;
+  }
+  try {
+    const late = await read(latest);
+    switch (late?.outcome) {
+      case 'started':
+        return typeof late.sessionId === 'string' && late.sessionId !== '';
+      case 'refused':
+      case 'runner-unavailable':
+        return typeof late.reason === 'string';
+      default:
+        return false;
+    }
+  } catch {
+    return false;
+  }
 }
 
 /** Reconcile the latest running attempt; `refused` / `not-found` keep the record as read. */

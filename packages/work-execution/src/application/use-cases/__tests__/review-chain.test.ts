@@ -98,7 +98,7 @@ function summary(overrides: Partial<ReviewReceiptSummary> = {}): ReviewReceiptSu
   return {
     receiptId: 'rr-chain-1', requestId: REQUEST_ID, kind: 'pre-merge', reviewerModel: REVIEWER, candidateHeadSha: TIP,
     verdict: 'passed',
-    findings: [{ findingId: 'f-1', severity: 'major', summary: LEAK, filePath: '/home/someone/secret.ts', line: 3 }],
+    findings: [{ findingId: 'f-1', severity: 'minor', summary: LEAK, filePath: '/home/someone/secret.ts', line: 3 }],
     ...overrides,
   };
 }
@@ -634,7 +634,7 @@ describe('complete', () => {
     const h = pinned({
       links: [link(), link({ runId: 'run-2', attemptId: 'attempt-2', pr: 12 })],
       linkReceipts: {
-        'attempt-1': { outcome: 'found', verification: [], review: [reviewProjection({ findings: { blocker: 0, major: 1, minor: 2, nit: 3 } })] },
+        'attempt-1': { outcome: 'found', verification: [], review: [reviewProjection({ findings: { blocker: 0, major: 0, minor: 2, nit: 3 } })] },
         'attempt-2': { outcome: 'found', verification: [], review: [reviewProjection()] },
       },
     });
@@ -645,7 +645,7 @@ describe('complete', () => {
       [11, 'attempt-1', 'pass', 'pre-merge'],
       [12, 'attempt-2', 'pass', 'pre-merge'],
     ]);
-    expect(result.links[0].findings).toEqual({ blocker: 0, major: 1, minor: 2, nit: 3 });
+    expect(result.links[0].findings).toEqual({ blocker: 0, major: 0, minor: 2, nit: 3 });
     expect(h.receiptReads).toEqual(['attempt-1', 'attempt-2']);
     expect(h.finds[0]).toMatchObject({
       requestId: REQUEST_ID, candidateHeadSha: TIP, subject: { kind: 'chain', chainName: CHAIN, integrationHeadSha: TIP },
@@ -664,6 +664,42 @@ describe('complete', () => {
     const result = await linkFailed.useCase.completeChainReview(completeCommand());
     expect(result).toMatchObject({ outcome: 'completed', verdict: 'failed' });
     expect(result.outcome === 'completed' && result.links[0].result).toBe('fail');
+  });
+
+  it('a chain review or a link with a major is reported as failed, whatever its verdict word', async () => {
+    for (const severity of ['major', 'blocker'] as const) {
+      for (const verdict of ['passed', 'failed'] as const) {
+        const findings = [{ findingId: 'f-1', severity, summary: LEAK, filePath: null, line: null }];
+        const chain = pinned({ find: { outcome: 'found', receipt: summary({ verdict, findings }) } });
+        expect(await chain.useCase.completeChainReview(completeCommand()), `${verdict} with a ${severity}`)
+          .toMatchObject({ outcome: 'completed', verdict: 'failed', links: [{ result: 'pass' }] });
+      }
+      const counts = { blocker: 0, major: 0, minor: 0, nit: 0, [severity]: 1 };
+      const counted = pinned({
+        links: [link(), link({ runId: 'run-2', attemptId: 'attempt-2', pr: 12 })],
+        linkReceipts: {
+          'attempt-1': { outcome: 'found', verification: [], review: [reviewProjection()] },
+          'attempt-2': { outcome: 'found', verification: [], review: [reviewProjection({ findings: counts })] },
+        },
+      });
+      const result = await counted.useCase.completeChainReview(completeCommand());
+      expect(result, `a link with a ${severity}`).toMatchObject({ outcome: 'completed', verdict: 'failed' });
+      // The link is listed as stored: neither its result nor its counts are rewritten.
+      expect(result.outcome === 'completed' && result.links[1]).toMatchObject({ result: 'pass', findings: counts });
+    }
+  });
+
+  it('a failed chain review with minors only is still reported as failed', async () => {
+    const h = pinned({ find: { outcome: 'found', receipt: summary({ verdict: 'failed' }) } });
+    expect(summary().findings.map((finding) => finding.severity)).toEqual(['minor']);
+    expect(await h.useCase.completeChainReview(completeCommand())).toMatchObject({ outcome: 'completed', verdict: 'failed' });
+  });
+
+  it('a passed chain review whose findings cannot be read has an unknown verdict', async () => {
+    for (const findings of [undefined, null, {}, [null], [{ severity: 'critical' }], new Array(1)]) {
+      const h = pinned({ find: { outcome: 'found', receipt: summary({ findings: findings as never }) } });
+      expect(await h.useCase.completeChainReview(completeCommand())).toEqual({ outcome: 'unknown', reason: 'verdict-unknown' });
+    }
   });
 
   it('refuses link-receipt-missing when a link has no receipt, only another kind, or none to read', async () => {
