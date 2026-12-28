@@ -4,7 +4,9 @@
  * longest ago and not within five minutes, on a catalogue seat that builds it. Saving the
  * probe time before the probe keeps a crash from probing in a loop; a refused save means no
  * probe. Success removes the mark and records it as cleared; anything else keeps it. One
- * attention item per marked key is raised before the probe and resolved when it clears.
+ * attention item per marked key is raised before the probe and resolved when it clears. The
+ * notice follows the mark: it is open for a marked key and closed for a key that is no longer
+ * marked, and a notice call that refuses is reported, never swallowed.
  */
 
 import { parseIsoInstantMs } from '@fleet/shared';
@@ -15,6 +17,7 @@ import type {
   ProbeSeatHealthPort,
   ProbeSeatHealthRequest,
   ProbeSeatHealthResult,
+  SeatHealthNoticeState,
 } from '../ports/in/ProbeSeatHealthPort.in-port.js';
 import type { SeatProbePort } from '../ports/out/SeatProbePort.out-port.js';
 import type {
@@ -37,14 +40,24 @@ export interface SeatHealthAttentionBody {
   readonly summary: string;
 }
 
+/**
+ * What one notice call says: the item was raised or closed, or the call refused. A thrown
+ * call counts as a refusal, so a caller never has to tell a throw from an answer.
+ */
+export type SeatHealthNoticeResult =
+  | { readonly outcome: 'raised' | 'refreshed' | 'reopened' | 'resolved' | 'unchanged' | 'not-found' }
+  | { readonly outcome: 'refused'; readonly reason: string };
+
 export interface ProbeSeatHealthDependencies {
   readonly store: SeatHealthStorePort;
   readonly probe: SeatProbePort;
   /** The catalogue seats, or `null` when the catalogue cannot be read. */
   readonly seats: () => readonly SeatCatalogSeat[] | null;
   readonly computeDigest: (text: string) => string;
-  readonly raise: (body: SeatHealthAttentionBody) => Promise<unknown>;
-  readonly resolve: (kind: string) => Promise<unknown>;
+  /** Raises the notice of one marked key; a refusal is reported by the call, never swallowed. */
+  readonly raise: (body: SeatHealthAttentionBody) => Promise<SeatHealthNoticeResult>;
+  /** Closes the notice of one key; a refusal is reported by the call, never swallowed. */
+  readonly resolve: (kind: string) => Promise<SeatHealthNoticeResult>;
 }
 
 /** What a save decided: `stale` asks the caller to load again, everything else is final. */
@@ -52,10 +65,20 @@ type Saved = 'saved' | 'stale' | 'write-failed';
 
 type RefusalReason = 'store-unreadable' | 'catalog-unreadable' | 'stale' | 'write-failed';
 
-const refused = (reason: RefusalReason): ProbeSeatHealthResult => ({ outcome: 'refused', reason });
+const refused = (
+  reason: RefusalReason,
+  notice: SeatHealthNoticeState = 'unknown',
+): ProbeSeatHealthResult => ({ outcome: 'refused', reason, notice });
+
+/** The parts of a seat key: the provider, the tool and the host it lives on. */
+interface KeyParts {
+  readonly provider: string;
+  readonly tool: string;
+  readonly host: string;
+}
 
 /** `<provider>|<tool>@<host>` split, or `null` when the key does not have the form. */
-function partsOfKey(key: string): { provider: string; tool: string; host: string } | null {
+function partsOfKey(key: string): KeyParts | null {
   const bar = key.indexOf('|');
   const at = key.indexOf('@');
   if (bar < 1 || at < bar + 2) {
@@ -77,7 +100,7 @@ function seatBuildingKey(
 interface Candidate {
   readonly mark: SeatHealthMark;
   readonly seat: SeatCatalogSeat;
-  readonly parts: { readonly provider: string; readonly tool: string; readonly host: string };
+  readonly parts: KeyParts;
   /** Millis of `lastProbeAtIso`, or `null` when the key was never probed. */
   readonly lastProbeMs: number | null;
 }
@@ -119,14 +142,15 @@ function oldestOf(candidates: readonly Candidate[]): Candidate | null {
 
 /** The attention body of one marked key: it names only provider, tool, host and code. */
 function noticeOf(
-  candidate: Candidate,
+  mark: SeatHealthMark,
+  parts: KeyParts,
   computeDigest: (text: string) => string,
 ): SeatHealthAttentionBody {
   return {
-    kind: seatHealthAttentionKind(computeDigest(candidate.mark.key)),
+    kind: seatHealthAttentionKind(computeDigest(mark.key)),
     subject: { kind: 'project' },
     workOrderId: null,
-    summary: `The ${candidate.parts.provider} key of ${candidate.parts.tool} on ${candidate.parts.host} stays refused (${candidate.mark.code}).`,
+    summary: `The ${parts.provider} key of ${parts.tool} on ${parts.host} stays refused (${mark.code}).`,
   };
 }
 
@@ -147,14 +171,17 @@ export class ProbeSeatHealthUseCase implements ProbeSeatHealthPort {
     if (chosen === null) {
       return { outcome: 'none' };
     }
-    await this.raiseNotice(chosen);
+    const raised = await this.raiseNotice(chosen.mark, chosen.parts);
     const saved = await this.saveProbeTime(state, chosen.mark.key, nowIso);
     if (saved !== 'saved') {
-      return refused(saved === 'stale' ? 'stale' : 'write-failed');
+      // Another writer may have cleared the mark: the notice follows the mark it finds.
+      return refused(saved === 'stale' ? 'stale' : 'write-failed', await this.reconcileNotice(chosen));
     }
     const answer = await this.runProbe(chosen);
     if (answer.outcome !== 'started') {
-      return { outcome: 'probed', key: chosen.mark.key };
+      // The mark stays, so its notice stays open; a refused raise is tried once more.
+      const notice = raised ? 'open' : await this.reconcileNotice(chosen);
+      return { outcome: 'probed', key: chosen.mark.key, notice };
     }
     return this.clear(chosen, nowIso);
   }
@@ -177,22 +204,40 @@ export class ProbeSeatHealthUseCase implements ProbeSeatHealthPort {
     }
   }
 
-  /** Advisory: a refused raise never fails the call. */
-  private async raiseNotice(candidate: Candidate): Promise<void> {
+  /** Advisory: a refused raise never fails the call; the caller reports what it knows. */
+  private async raiseNotice(mark: SeatHealthMark, parts: KeyParts): Promise<boolean> {
     try {
-      await this.deps.raise(noticeOf(candidate, this.deps.computeDigest));
+      const result = await this.deps.raise(noticeOf(mark, parts, this.deps.computeDigest));
+      return result.outcome !== 'refused';
     } catch {
-      return undefined;
+      return false;
     }
   }
 
-  /** Advisory: a refused resolve never fails the call. */
-  private async resolveNotice(candidate: Candidate): Promise<void> {
+  /** Advisory: a refused resolve never fails the call; the caller reports what it knows. */
+  private async resolveNotice(key: string): Promise<boolean> {
     try {
-      await this.deps.resolve(seatHealthAttentionKind(this.deps.computeDigest(candidate.mark.key)));
+      const result = await this.deps.resolve(seatHealthAttentionKind(this.deps.computeDigest(key)));
+      return result.outcome !== 'refused';
     } catch {
-      return undefined;
+      return false;
     }
+  }
+
+  /**
+   * The notice follows the mark: an open notice for a key that is still marked, none for a key
+   * that is no longer marked. A refused call leaves the state unknown, never assumed.
+   */
+  private async reconcileNotice(candidate: Candidate): Promise<SeatHealthNoticeState> {
+    const state = await this.loadState();
+    if (state === null) {
+      return 'unknown';
+    }
+    const current = state.marks.find((mark) => mark.key === candidate.mark.key);
+    if (current === undefined) {
+      return (await this.resolveNotice(candidate.mark.key)) ? 'closed' : 'unknown';
+    }
+    return (await this.raiseNotice(current, candidate.parts)) ? 'open' : 'unknown';
   }
 
   private async save(revision: number, next: Pick<SeatHealthState, 'marks' | 'cleared'>): Promise<Saved> {
@@ -234,18 +279,19 @@ export class ProbeSeatHealthUseCase implements ProbeSeatHealthPort {
     const key = candidate.mark.key;
     const state = await this.loadState();
     if (state === null) {
-      return { outcome: 'probed', key };
+      return { outcome: 'probed', key, notice: 'unknown' };
     }
     const current = state.marks.find((mark) => mark.key === key);
     if (current === undefined || !sameMark(current, candidate.mark)) {
-      return { outcome: 'probed', key };
+      // The mark is not ours to clear; the notice follows the mark that is there.
+      return { outcome: 'probed', key, notice: await this.reconcileNotice(candidate) };
     }
     const marks = state.marks.filter((mark) => mark.key !== key);
     const cleared = [...state.cleared, { key, clearedAtIso: nowIso }];
     if ((await this.save(state.revision, { marks, cleared })) !== 'saved') {
-      return { outcome: 'probed', key };
+      return { outcome: 'probed', key, notice: await this.reconcileNotice(candidate) };
     }
-    await this.resolveNotice(candidate);
-    return { outcome: 'cleared', key };
+    const closed = await this.resolveNotice(key);
+    return { outcome: 'cleared', key, notice: closed ? 'closed' : 'unknown' };
   }
 }

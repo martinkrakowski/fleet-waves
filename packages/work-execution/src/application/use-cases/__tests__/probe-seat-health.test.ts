@@ -12,7 +12,10 @@ import type {
   SeatHealthSaveResult,
   SeatHealthState,
 } from '../../ports/out/SeatHealthStorePort.out-port.js';
-import { ProbeSeatHealthUseCase } from '../ProbeSeatHealthUseCase.use-case.js';
+import {
+  ProbeSeatHealthUseCase,
+  type SeatHealthNoticeResult,
+} from '../ProbeSeatHealthUseCase.use-case.js';
 
 const NOW = '2026-12-01T12:00:00.000Z';
 const KEY = 'acme|opencode@host-a';
@@ -49,6 +52,11 @@ interface Setup {
   readonly probeThrow?: boolean;
   readonly raiseThrow?: boolean;
   readonly resolveThrow?: boolean;
+  /** A notice call that refuses without throwing. */
+  readonly raiseRefused?: boolean;
+  readonly resolveRefused?: boolean;
+  /** The first raise refuses; the next one answers. */
+  readonly raiseRefusedOnce?: boolean;
 }
 
 function setUp(setup: Setup = {}) {
@@ -64,13 +72,16 @@ function setUp(setup: Setup = {}) {
     if (setup.probeThrow) throw new Error('probe');
     return setup.probe === undefined ? { outcome: 'started' } : setup.probe(request);
   });
-  const raise = vi.fn(async () => {
+  let raiseCalls = 0;
+  const raise = vi.fn(async (): Promise<SeatHealthNoticeResult> => {
+    raiseCalls += 1;
     if (setup.raiseThrow) throw new Error('raise');
-    return undefined;
+    if (setup.raiseRefusedOnce && raiseCalls === 1) return { outcome: 'refused', reason: 'store-unreadable' };
+    return setup.raiseRefused ? { outcome: 'refused', reason: 'store-unreadable' } : { outcome: 'raised' };
   });
-  const resolve = vi.fn(async () => {
+  const resolve = vi.fn(async (): Promise<SeatHealthNoticeResult> => {
     if (setup.resolveThrow) throw new Error('resolve');
-    return undefined;
+    return setup.resolveRefused ? { outcome: 'refused', reason: 'store-unreadable' } : { outcome: 'resolved' };
   });
   const useCase = new ProbeSeatHealthUseCase({
     store: { load, save },
@@ -88,7 +99,11 @@ describe('ProbeSeatHealthUseCase', () => {
     const { useCase, save, probe, resolve } = setUp({
       state: { marks: [mark(KEY, { lastProbeAtIso: minutesAgo(10) })] },
     });
-    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({ outcome: 'cleared', key: KEY });
+    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({
+      outcome: 'cleared',
+      key: KEY,
+      notice: 'closed',
+    });
     expect(probe).toHaveBeenCalledTimes(1);
     expect(probe).toHaveBeenCalledWith({ host: 'host-a', model: 'acme/one' });
     expect(save).toHaveBeenCalledTimes(2);
@@ -110,13 +125,21 @@ describe('ProbeSeatHealthUseCase', () => {
       { outcome: 'unknown' } as ProbeSeatKeyResult,
     ]) {
       const { useCase, save, probe } = setUp({ state: { marks }, probe: async () => answer });
-      await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({ outcome: 'probed', key: KEY });
+      await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({
+        outcome: 'probed',
+        key: KEY,
+        notice: 'open',
+      });
       expect(probe).toHaveBeenCalledTimes(1);
       expect(save).toHaveBeenCalledTimes(1);
       expect(save.mock.calls[0]![1]!.marks).toEqual([mark(KEY, { lastProbeAtIso: NOW })]);
     }
     const thrown = setUp({ state: { marks }, probeThrow: true });
-    await expect(thrown.useCase.probe({ nowIso: NOW })).resolves.toEqual({ outcome: 'probed', key: KEY });
+    await expect(thrown.useCase.probe({ nowIso: NOW })).resolves.toEqual({
+      outcome: 'probed',
+      key: KEY,
+      notice: 'open',
+    });
     expect(thrown.probe).toHaveBeenCalledTimes(1);
     expect(thrown.save).toHaveBeenCalledTimes(1);
   });
@@ -136,6 +159,7 @@ describe('ProbeSeatHealthUseCase', () => {
     await expect(first.useCase.probe({ nowIso: NOW })).resolves.toEqual({
       outcome: 'cleared',
       key: THIRD_KEY,
+      notice: 'closed',
     });
     expect(first.probe).toHaveBeenCalledTimes(1);
     expect(first.probe).toHaveBeenCalledWith({ host: 'host-c', model: 'acme/one' });
@@ -153,6 +177,7 @@ describe('ProbeSeatHealthUseCase', () => {
     await expect(second.useCase.probe({ nowIso: NOW })).resolves.toEqual({
       outcome: 'cleared',
       key: KEY,
+      notice: 'closed',
     });
     expect(second.probe).toHaveBeenCalledTimes(1);
 
@@ -170,6 +195,7 @@ describe('ProbeSeatHealthUseCase', () => {
     await expect(later.useCase.probe({ nowIso: NOW })).resolves.toEqual({
       outcome: 'cleared',
       key: THIRD_KEY,
+      notice: 'closed',
     });
     expect(later.probe).toHaveBeenCalledTimes(1);
   });
@@ -212,7 +238,11 @@ describe('ProbeSeatHealthUseCase', () => {
         return { outcome: 'started' };
       },
     });
-    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({ outcome: 'probed', key: KEY });
+    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({
+      outcome: 'probed',
+      key: KEY,
+      notice: 'open',
+    });
     expect(probe).toHaveBeenCalledTimes(1);
     expect(save).toHaveBeenCalledTimes(1);
     expect(resolve).not.toHaveBeenCalled();
@@ -226,6 +256,7 @@ describe('ProbeSeatHealthUseCase', () => {
     await expect(storeDown.useCase.probe({ nowIso: NOW })).resolves.toEqual({
       outcome: 'refused',
       reason: 'store-unreadable',
+      notice: 'unknown',
     });
     expect(storeDown.probe).not.toHaveBeenCalled();
 
@@ -234,6 +265,7 @@ describe('ProbeSeatHealthUseCase', () => {
       await expect(catalogDown.useCase.probe({ nowIso: NOW })).resolves.toEqual({
         outcome: 'refused',
         reason: 'catalog-unreadable',
+        notice: 'unknown',
       });
       expect(catalogDown.probe).not.toHaveBeenCalled();
     }
@@ -241,7 +273,11 @@ describe('ProbeSeatHealthUseCase', () => {
 
   it('keeps one notice per marked key and resolves it on clearing', async () => {
     const { useCase, raise, resolve } = setUp({ state: { marks: [mark(KEY), mark(OTHER_KEY)] } });
-    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({ outcome: 'cleared', key: KEY });
+    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({
+      outcome: 'cleared',
+      key: KEY,
+      notice: 'closed',
+    });
     expect(raise).toHaveBeenCalledTimes(1);
     expect(raise).toHaveBeenCalledWith({
       kind: seatHealthAttentionKind(KEY),
@@ -258,6 +294,7 @@ describe('ProbeSeatHealthUseCase', () => {
     await expect(raiseDown.useCase.probe({ nowIso: NOW })).resolves.toEqual({
       outcome: 'cleared',
       key: KEY,
+      notice: 'closed',
     });
     expect(raiseDown.resolve).toHaveBeenCalledWith(seatHealthAttentionKind(KEY));
 
@@ -265,7 +302,115 @@ describe('ProbeSeatHealthUseCase', () => {
     await expect(resolveDown.useCase.probe({ nowIso: NOW })).resolves.toEqual({
       outcome: 'cleared',
       key: KEY,
+      notice: 'unknown',
     });
     expect(resolveDown.save).toHaveBeenCalledTimes(2);
+  });
+
+  it('closes the notice when another writer cleared the mark before the save', async () => {
+    const marked: SeatHealthState = {
+      version: 1,
+      revision: 7,
+      marks: [mark(KEY, { lastProbeAtIso: minutesAgo(10) })],
+      cleared: [],
+    };
+    const clearedByOther: SeatHealthState = {
+      version: 1,
+      revision: 8,
+      marks: [],
+      cleared: [{ key: KEY, clearedAtIso: NOW }],
+    };
+    let loads = 0;
+    const { useCase, probe, raise, resolve } = setUp({
+      load: async (): Promise<SeatHealthLoadResult> => {
+        loads += 1;
+        return { outcome: 'ok', state: loads === 1 ? marked : clearedByOther };
+      },
+      saved: async (): Promise<SeatHealthSaveResult> => ({ outcome: 'refused', reason: 'stale' }),
+    });
+    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({
+      outcome: 'refused',
+      reason: 'stale',
+      notice: 'closed',
+    });
+    expect(probe).not.toHaveBeenCalled();
+    expect(raise).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(resolve).toHaveBeenCalledWith(seatHealthAttentionKind(KEY));
+  });
+
+  it('keeps the notice open when another writer still has the key marked', async () => {
+    const marked: SeatHealthState = {
+      version: 1,
+      revision: 7,
+      marks: [mark(KEY, { lastProbeAtIso: minutesAgo(10) })],
+      cleared: [],
+    };
+    const remarked: SeatHealthState = {
+      version: 1,
+      revision: 8,
+      marks: [mark(KEY, { markedAtIso: minutesAgo(1), code: 'provider-billing' })],
+      cleared: [],
+    };
+    let loads = 0;
+    const { useCase, resolve, raise } = setUp({
+      load: async (): Promise<SeatHealthLoadResult> => {
+        loads += 1;
+        return { outcome: 'ok', state: loads === 1 ? marked : remarked };
+      },
+      saved: async (): Promise<SeatHealthSaveResult> => ({ outcome: 'refused', reason: 'stale' }),
+    });
+    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({
+      outcome: 'refused',
+      reason: 'stale',
+      notice: 'open',
+    });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(raise).toHaveBeenCalledTimes(2);
+    expect(raise).toHaveBeenLastCalledWith({
+      kind: seatHealthAttentionKind(KEY),
+      subject: { kind: 'project' },
+      workOrderId: null,
+      summary: 'The acme key of opencode on host-a stays refused (provider-billing).',
+    });
+  });
+
+  it('reports a notice call that refuses without throwing', async () => {
+    const raiseDown = setUp({
+      state: { marks: [mark(KEY, { lastProbeAtIso: minutesAgo(10) })] },
+      raiseRefused: true,
+      probe: async () => ({ outcome: 'unknown' }),
+    });
+    await expect(raiseDown.useCase.probe({ nowIso: NOW })).resolves.toEqual({
+      outcome: 'probed',
+      key: KEY,
+      notice: 'unknown',
+    });
+    expect(raiseDown.raise).toHaveBeenCalledTimes(2);
+
+    const resolveDown = setUp({
+      state: { marks: [mark(KEY, { lastProbeAtIso: minutesAgo(10) })] },
+      resolveRefused: true,
+    });
+    await expect(resolveDown.useCase.probe({ nowIso: NOW })).resolves.toEqual({
+      outcome: 'cleared',
+      key: KEY,
+      notice: 'unknown',
+    });
+    expect(resolveDown.resolve).toHaveBeenCalledWith(seatHealthAttentionKind(KEY));
+  });
+
+  it('raises the notice again after a refused raise', async () => {
+    const { useCase, raise } = setUp({
+      state: { marks: [mark(KEY, { lastProbeAtIso: minutesAgo(10) })] },
+      raiseRefusedOnce: true,
+      probe: async () => ({ outcome: 'unknown' }),
+    });
+    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({
+      outcome: 'probed',
+      key: KEY,
+      notice: 'open',
+    });
+    expect(raise).toHaveBeenCalledTimes(2);
   });
 });
