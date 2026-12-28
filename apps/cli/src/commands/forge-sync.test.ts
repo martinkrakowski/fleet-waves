@@ -28,7 +28,7 @@ import {
 
 import { forgeCommands } from './forge.js';
 import { CliUsageError, type Payload } from './payload.js';
-import { RecordForgeObservationUseCase } from '../composition/work-execution.js';
+import { RecordForgeObservationUseCase } from '@fleet/work-execution';
 import type { FleetCliRuntime } from '../composition.js';
 import { runCli, type CliIo } from '../index.js';
 
@@ -170,7 +170,7 @@ describe('forge sync', () => {
       lanePlans,
       ownerItems: options.ownerItems ?? fakeOwnerItems().port,
       profiles: fakeProfiles(),
-      isProxy: (value: unknown) => false,
+      isProxy: (_value: unknown) => false,
       nowIso: options.nowIso ?? (() => AT),
     });
     return { useCase, observations, mergeRecords, lanePlans };
@@ -213,6 +213,79 @@ describe('forge sync', () => {
       source: 'forge-observation',
     });
     expect(await mergeRecords.findMergeRecord(REPOSITORY, 7)).toBeNull();
+  });
+
+  it('a stale slow sync cannot overwrite a later merge observation or open a closed-decision item', async () => {
+    const staleAt = '2026-12-28T10:00:00.000Z';
+    const laterAt = '2026-12-28T10:00:01.000Z';
+    const afterReleaseAt = '2026-12-28T10:00:02.000Z';
+    let released = false;
+    const ownerItems = fakeOwnerItems();
+    await new LanePlanRepositoryAdapter({ stateDir }).savePullRequestLink({
+      version: PULL_REQUEST_LINK_RECORD_VERSION,
+      repository: REPOSITORY,
+      number: 9,
+      projectId: PROJECT,
+      planId: 'plan-1',
+      laneId: 'lane-1',
+      source: 'cli',
+      linkedAtIso: staleAt,
+    });
+
+    const staleForge = fakeForge([
+      { number: 9, state: 'closed', headSha: OPEN_HEAD, mergedAtIso: null, closedAtIso: staleAt },
+    ]);
+    let markStarted: () => void = () => {};
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const slowForge: ForgeReadPort = {
+      ...staleForge.port,
+      listPullRequests: async (request) => {
+        markStarted();
+        await gate;
+        const listed = staleForge.port.listPullRequests;
+        if (listed === undefined) throw new Error('fake forge has no listing');
+        return listed.call(staleForge.port, request);
+      },
+    };
+    const slow = recorder(slowForge, {
+      nowIso: () => (released ? afterReleaseAt : staleAt),
+      ownerItems: ownerItems.port,
+    });
+    const slowRuntime = {
+      execution: { recordForgeObservation: slow.useCase },
+    } as unknown as FleetCliRuntime;
+
+    const slowRun = run(['forge', 'sync', '--project', PROJECT], slowRuntime);
+    await started;
+
+    const laterForge = fakeForge([
+      { number: 9, state: 'merged', headSha: MERGED_HEAD, mergedAtIso: MERGED_AT, closedAtIso: null },
+    ]);
+    const later = recorder(laterForge.port, { nowIso: () => laterAt, ownerItems: ownerItems.port });
+    const laterRuntime = {
+      execution: { recordForgeObservation: later.useCase },
+    } as unknown as FleetCliRuntime;
+    const laterResult = await run(['forge', 'sync', '--project', PROJECT], laterRuntime);
+    expect(laterResult.code).toBe(0);
+
+    released = true;
+    release();
+    const staleResult = await slowRun;
+
+    expect(staleResult.code).toBe(1);
+    expect(JSON.parse(staleResult.stdout)).toEqual({ outcome: 'refused', reason: 'observation-conflict' });
+    expect(ownerItems.opened).toEqual([]);
+    const stored = await slow.observations.findObservation(PROJECT, REPOSITORY);
+    expect(stored?.readAtIso).toBe(laterAt);
+    expect(stored?.pullRequests).toEqual([
+      expect.objectContaining({ number: 9, state: 'merged', headSha: MERGED_HEAD }),
+    ]);
   });
 
   it('forge sync reads only the pull request named by --pr', async () => {
@@ -408,7 +481,7 @@ describe('forge sync', () => {
       lanePlans: new LanePlanRepositoryAdapter({ stateDir }),
       ownerItems: fakeOwnerItems().port,
       profiles: fakeProfiles(),
-      isProxy: (value: unknown) => false,
+      isProxy: (_value: unknown) => false,
       nowIso: () => AT,
     });
     const runtime = { execution: { recordForgeObservation: useCase } } as unknown as FleetCliRuntime;
