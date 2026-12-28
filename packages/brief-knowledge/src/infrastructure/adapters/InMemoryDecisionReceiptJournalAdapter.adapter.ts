@@ -76,6 +76,15 @@ function isBoundedText(value: unknown, maxChars: number): value is string {
   );
 }
 
+/** A required text field that carries at least one non-space character. */
+function requireNonEmptyText(value: unknown, field: string): void {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(
+      `InMemoryDecisionReceiptJournalAdapter requires a non-empty ${field}`,
+    );
+  }
+}
+
 /** Own keys that would let a hostile input reach the prototype chain. */
 const POLLUTING_KEYS: ReadonlySet<string> = new Set([
   "__proto__",
@@ -257,8 +266,10 @@ function snapshotDeclaredFields<T>(
 }
 
 export class InMemoryDecisionReceiptJournalAdapter implements DecisionReceiptJournalPort {
-  private readonly reserved: ReservedLine[] = [];
-  private readonly settled: SettledLine[] = [];
+  /** Insertion-ordered reservations, indexed by id for once-only settle and month spend. */
+  private readonly reservedById: Map<string, ReservedLine> = new Map();
+  /** Insertion-ordered settled lines, indexed by reservation id. */
+  private readonly settledByReservation: Map<string, SettledLine> = new Map();
   private readonly outcomes: DecisionOutcomeRecord[] = [];
   private readonly now: () => Date;
 
@@ -349,7 +360,7 @@ export class InMemoryDecisionReceiptJournalAdapter implements DecisionReceiptJou
       return { ok: false, reason: "budget-exhausted" };
     }
     const reservationId = randomUUID();
-    this.reserved.push({
+    this.reservedById.set(reservationId, {
       id: reservationId,
       consumer,
       assumedCostUsd: query.assumedCostUsd,
@@ -455,13 +466,18 @@ export class InMemoryDecisionReceiptJournalAdapter implements DecisionReceiptJou
         "InMemoryDecisionReceiptJournalAdapter requires a finite non-negative costUsd",
       );
     }
-    const reservation = this.reserved.find((line) => line.id === reservationId);
+    requireNonEmptyText(receipt.provider, "provider");
+    requireNonEmptyText(receipt.model, "model");
+    if (receipt.requestId !== undefined) {
+      requireNonEmptyText(receipt.requestId, "requestId");
+    }
+    const reservation = this.reservedById.get(reservationId);
     if (reservation === undefined) {
       throw new Error(
         `InMemoryDecisionReceiptJournalAdapter cannot settle unknown reservation ${reservationId}`,
       );
     }
-    if (this.settled.some((line) => line.reservationId === reservationId)) {
+    if (this.settledByReservation.has(reservationId)) {
       throw new Error(
         `InMemoryDecisionReceiptJournalAdapter reservation ${reservationId} is already settled`,
       );
@@ -484,7 +500,7 @@ export class InMemoryDecisionReceiptJournalAdapter implements DecisionReceiptJou
       unknownReason: receipt.unknownReason,
       at: this.now().toISOString(),
     };
-    this.settled.push({
+    this.settledByReservation.set(reservationId, {
       reservationId,
       consumer,
       contextRef,
@@ -514,11 +530,16 @@ export class InMemoryDecisionReceiptJournalAdapter implements DecisionReceiptJou
     if (entry === null) {
       return;
     }
-    const joined = this.settled.some(
-      (line) =>
+    let joined = false;
+    for (const line of this.settledByReservation.values()) {
+      if (
         line.consumer === entry.consumer &&
-        line.contextRef === entry.contextRef,
-    );
+        line.contextRef === entry.contextRef
+      ) {
+        joined = true;
+        break;
+      }
+    }
     if (!joined) {
       // No settled receipt for this reference: nothing was decided by a
       // call, so there is no outcome to join.
@@ -552,7 +573,7 @@ export class InMemoryDecisionReceiptJournalAdapter implements DecisionReceiptJou
     }
     const consumer = query.consumer;
     return {
-      receipts: this.settled
+      receipts: Array.from(this.settledByReservation.values())
         .filter((line) => line.consumer === consumer)
         .map((line) => ({
           ...line.record,
@@ -627,10 +648,10 @@ export class InMemoryDecisionReceiptJournalAdapter implements DecisionReceiptJou
     readonly total: number;
     readonly byConsumer: ReadonlyMap<string, number>;
   } {
-    const settledByReservation = new Map<string, SettledLine>();
-    for (const line of this.settled) {
+    const settledInMonth = new Map<string, SettledLine>();
+    for (const [reservationId, line] of this.settledByReservation) {
       if (utcMonthKey(new Date(line.at)) === monthKey) {
-        settledByReservation.set(line.reservationId, line);
+        settledInMonth.set(reservationId, line);
       }
     }
     const byConsumer = new Map<string, number>();
@@ -638,20 +659,18 @@ export class InMemoryDecisionReceiptJournalAdapter implements DecisionReceiptJou
       byConsumer.set(consumer, (byConsumer.get(consumer) ?? 0) + cost);
     };
     let total = 0;
-    for (const reservation of this.reserved) {
+    for (const reservation of this.reservedById.values()) {
       if (utcMonthKey(new Date(reservation.at)) !== monthKey) {
         continue;
       }
       // A settled line's own consumer wins: it is the one the call settled as.
-      const settled = settledByReservation.get(reservation.id);
+      const settled = settledInMonth.get(reservation.id);
       const cost = settled?.costUsd ?? reservation.assumedCostUsd;
       total += cost;
       addTo(settled?.consumer ?? reservation.consumer, cost);
     }
-    for (const [reservationId, settled] of settledByReservation) {
-      if (
-        !this.reserved.some((reservation) => reservation.id === reservationId)
-      ) {
+    for (const [reservationId, settled] of settledInMonth) {
+      if (!this.reservedById.has(reservationId)) {
         total += settled.costUsd;
         addTo(settled.consumer, settled.costUsd);
       }
