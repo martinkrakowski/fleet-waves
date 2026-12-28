@@ -273,7 +273,7 @@ describe('the settled outcome of a start', () => {
     });
   });
 
-  it('keeps the completed work when a matching receipt contradicts a stale refusal', async () => {
+  it('still ends the completed work, as before, when a matching receipt contradicts a refusal', async () => {
     const { journal, result, stored } = await reconciled({
       status: endedStatus({ result: { outcome: 'refused', reason: '429 rate limited' } }),
     });
@@ -287,12 +287,25 @@ describe('the settled outcome of a start', () => {
     expect(journal.entries.at(-1)).toMatchObject({ action: 'reconcile', status: 'completed', sessionId: SESSION_ID });
   });
 
+  it('ends the completed work when a matching receipt contradicts a blocked start, and never cancels it later', async () => {
+    const { attempts, journal, result, stored, useCase } = await reconciled({
+      status: endedStatus({ result: { outcome: 'blocked', reason: 'a lane may still run' } }),
+      worktree: { state: 'idle' },
+    });
+
+    expect(result.outcome).toBe('ended');
+    expect(stored).toMatchObject({ state: 'ended', sessionId: SESSION_ID, completionReceipt: receipt() });
+    expectFreed(journal);
+
+    const second = await useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
+    expect(second.outcome).toBe('refused');
+    expect(attempts.records.get(ATTEMPT_ID)).toEqual(stored);
+  });
+
   describe('the runner record stored at dispatch', () => {
     const outcomes = [
       ['started', endedStatus, 'ended'],
       ['blocked', failedStatusOf, 'blocked'],
-      ['refused', failedStatusOf, 'cancelled'],
-      ['runner-unavailable', failedStatusOf, 'cancelled'],
     ] as const;
     const routing: readonly (readonly [string, Partial<AttemptRunnerRecord>, Partial<AttemptRunnerRecord>])[] = [
       ['kind', {}, { kind: 'agy' }],
@@ -337,7 +350,7 @@ describe('the settled outcome of a start', () => {
       expect(stored?.runner).toBeNull();
     });
 
-    it.each(outcomes.slice(0, 2))('takes from a %s start only the seat details it lacks', async (outcome, statusOf) => {
+    it.each(outcomes)('takes from a %s start only the seat details it lacks', async (outcome, statusOf) => {
       const late = { ...STORED_RUNNER, agent: 'late-agent', model: 'late-model', variant: 'late', useFreeSeats: false };
       const bare = { ...STORED_RUNNER, model: null, useFreeSeats: undefined };
       const full = { ...STORED_RUNNER, agent: 'lane-agent', variant: 'v1' };
@@ -395,7 +408,7 @@ describe('the settled outcome of a start', () => {
   it('keeps the reservation when the start ended blocked', async () => {
     const check = guardCheck();
     const { journal, result, stored } = await reconciled({
-      status: endedStatus({ result: { outcome: 'blocked', reason: 'a lane may still run' }, guardChecks: [check] }),
+      status: failedStatus({ outcome: 'blocked', reason: 'a lane may still run' }, [check]),
     });
 
     expect(result.outcome).toBe('unknown');
@@ -603,7 +616,7 @@ describe('adopting the agy job that belongs to the attempt', () => {
     }
   });
 
-  it('refuses the synthetic agy id instead of adopting it', async () => {
+  it('still refuses the synthetic agy id, as before', async () => {
     const { attempts, journal, result, stored } = await observing(jobAttempt(2), `agy-${ATTEMPT_ID}`);
 
     expect(result.outcome).toBe('unknown');

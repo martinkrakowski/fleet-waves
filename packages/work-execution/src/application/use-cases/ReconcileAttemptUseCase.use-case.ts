@@ -815,11 +815,6 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     }
 
     const settledStart = this.readSettledStart(status, attempt.sessionId);
-    // A blocked start keeps the reservation and stays unknown: it says the
-    // start created nothing and a lane may still be alive in the worktree.
-    if (settledStart.kind === 'present' && settledStart.result.outcome === 'blocked') {
-      return this.settleBlockedStart(attempt, settledStart.result, settledStart.guardChecks, nowIso);
-    }
     const startedSettlement =
       settledStart.kind === 'present' && settledStart.result.outcome === 'started'
         ? { result: settledStart.result, guardChecks: settledStart.guardChecks }
@@ -891,10 +886,14 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       return { outcome: 'ended', attempt: recorded, receipt };
     }
 
-    // A settled refusal or an unavailable runner settles the attempt only
-    // when no matching authoritative receipt contradicts it: the receipt is
-    // the authority for the end, so a stale refusal never cancels completed
-    // work, clears its session or releases its capacity.
+    // A start that settled as blocked, refused or unavailable settles the
+    // attempt only when no matching authoritative receipt contradicts it: the
+    // receipt is the authority for the end, so a stale outcome never blocks or
+    // cancels completed work or clears its session. A blocked start keeps the
+    // reservation, since a lane may still be alive in the worktree.
+    if (settledStart.kind === 'present' && settledStart.result.outcome === 'blocked') {
+      return this.settleBlockedStart(attempt, settledStart.result, settledStart.guardChecks, nowIso);
+    }
     if (
       settledStart.kind === 'present' &&
       (settledStart.result.outcome === 'refused' || settledStart.result.outcome === 'runner-unavailable')
