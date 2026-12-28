@@ -9,7 +9,7 @@
  */
 
 import { containsSecretShape, normaliseForScreen, snapshotPlainData } from '@fleet/shared';
-import type { IsProxy } from '@fleet/shared';
+import type { IsProxy, PlainDataSnapshot } from '@fleet/shared';
 import { isPlanSecretShaped } from './lane-plan-sidecar.js';
 
 export const HANDOVER_BRIEF_SOURCES = ['review', 'gate', 'ci', 'pre-merge'] as const;
@@ -1245,4 +1245,90 @@ export function originalBriefOf(handoverText: string): string | null {
   // omission instead of presenting the surviving prefix as the whole brief.
   const marker = TRUNCATION_MARKER_LINE.exec(handoverText.slice(0, sectionStart));
   return marker === null ? body : `${body}\n${marker[0]}`;
+}
+
+/** The typed result of composing a fix brief from an operator handover. */
+export type ComposeOperatorHandoverBriefResult =
+  | { readonly ok: true; readonly text: string }
+  | { readonly ok: false; readonly reason: 'handover-unreadable' | 'handover-secret-shaped' | 'brief-rejected' };
+
+const OPERATOR_HANDOVER_SNAPSHOT_LIMITS = Object.freeze({
+  maxDepth: 2,
+  maxKeys: 8,
+  maxArrayLength: 0,
+  maxNodes: 16,
+  maxStringLength: MAX_HANDOVER_BRIEF_BYTES,
+});
+
+/** Whether a brief field is plain, non-blank, NUL-free text within the UTF-8 byte cap. */
+function plainHandoverText(value: unknown): boolean {
+  return (
+    typeof value === 'string' &&
+    value.trim() !== '' &&
+    !value.includes('\0') &&
+    utf8ByteLength(value) <= MAX_HANDOVER_BRIEF_BYTES
+  );
+}
+
+/** A snapshot failure names `brief-rejected` only when the original brief itself was too long or unsupported. */
+function handoverSnapshotRefusalOf(snap: PlainDataSnapshot): 'brief-rejected' | 'handover-unreadable' {
+  if (!snap.ok && snap.path === 'originalBrief') {
+    if (snap.reason === 'too-long' || snap.reason === 'unsupported-type') {
+      return 'brief-rejected';
+    }
+  }
+  return 'handover-unreadable';
+}
+
+/**
+ * Compose a fix brief from an operator handover: the untrusted input is read
+ * ONCE through `snapshotPlainData`, then validated on its snapshot for exact
+ * own keys and plain text, screened against both secret pattern sets before
+ * any composition, and given the original brief section once when it is not
+ * already embedded. Pure; never throws; no value from the input is echoed.
+ */
+export function composeOperatorHandoverBrief(
+  input: unknown,
+  isProxy: IsProxy,
+): ComposeOperatorHandoverBriefResult {
+  try {
+    const snap = snapshotPlainData(input, isProxy, OPERATOR_HANDOVER_SNAPSHOT_LIMITS);
+    if (!snap.ok) {
+      return { ok: false, reason: handoverSnapshotRefusalOf(snap) };
+    }
+    const rec: unknown = snap.value;
+    if (rec === null || typeof rec !== 'object' || Array.isArray(rec)) {
+      return { ok: false, reason: 'handover-unreadable' };
+    }
+    // Exact own keys: unknown keys and prototype-polluting keys are all refused.
+    if (Object.keys(rec).length !== 2 || !Object.hasOwn(rec, 'handoverMarkdown') || !Object.hasOwn(rec, 'originalBrief')) {
+      return { ok: false, reason: 'handover-unreadable' };
+    }
+    const fields = rec as { readonly handoverMarkdown: unknown; readonly originalBrief: unknown };
+    if (!plainHandoverText(fields.handoverMarkdown)) {
+      return { ok: false, reason: 'handover-unreadable' };
+    }
+    if (!plainHandoverText(fields.originalBrief)) {
+      return { ok: false, reason: 'brief-rejected' };
+    }
+    const handoverMarkdown = fields.handoverMarkdown as string;
+    const originalBrief = fields.originalBrief as string;
+    // Both fields are byte-bounded above, so the screens never run on oversized input.
+    if (flagged(handoverMarkdown)) {
+      return { ok: false, reason: 'handover-secret-shaped' };
+    }
+    if (flagged(originalBrief)) {
+      return { ok: false, reason: 'brief-rejected' };
+    }
+    let text = handoverMarkdown;
+    if (originalBriefOf(handoverMarkdown) === null) {
+      text = handoverMarkdown.trimEnd() + ORIGINAL_BRIEF_SECTION_START + originalBrief;
+    }
+    if (utf8ByteLength(text) > MAX_HANDOVER_BRIEF_BYTES) {
+      return { ok: false, reason: 'handover-unreadable' };
+    }
+    return { ok: true, text };
+  } catch {
+    return { ok: false, reason: 'handover-unreadable' };
+  }
 }
