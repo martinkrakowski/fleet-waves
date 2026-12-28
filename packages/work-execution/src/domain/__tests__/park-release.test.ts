@@ -1,5 +1,5 @@
 /**
- * GCPARK1a: the pure rules of releasing a parked run's worktree. Every refusal
+ * The pure rules of releasing a parked run's worktree. Every refusal
  * is a typed result (never a throw); each acceptance test is paired with the
  * rejection that would pass if the check were a constant.
  */
@@ -11,11 +11,18 @@ import {
   PARK_RELEASE_DEFAULT_GRACE_MINUTES,
   PARK_RELEASE_DEFAULT_MAX_RELEASES,
   checkParkReleaseGrace,
+  formatWorktreeRecreateDetail,
+  formatWorktreeRecreateFinishDetail,
   formatWorktreeReleasedDetail,
   isSafeParkBranchName,
+  openWorktreeRecreateIntentOf,
   parkReleaseBranchFor,
   parseParkReleaseConfig,
+  parseWorktreeRecreateDetail,
+  parseWorktreeRecreateFinishDetail,
   parseWorktreeReleasedDetail,
+  unfinishedWorktreeRecreateOf,
+  worktreeRecreateFinishClaimsOf,
 } from '../park-release.js';
 import type { WorktreeReleasedFact } from '../park-release.js';
 
@@ -194,5 +201,101 @@ describe('worktree-released detail', () => {
     for (const raw of [null, undefined, 5, {}, '', 'worktree-released/v1']) {
       expect(parseWorktreeReleasedDetail(raw)).toBeNull();
     }
+  });
+});
+
+describe('open recreate intent and finish claims', () => {
+  const fact: WorktreeReleasedFact = {
+    runId: 'run-01JB000000000000000000000A',
+    attemptId: 'attempt-1',
+    worktreePath: '/srv/fleet/worktrees/a b',
+    branchName: 'fleet/run-01JB000000000000000000000A',
+    headSha: 'a'.repeat(40),
+    patchPath: '/srv/fleet/worktrees/a b.attempt-1.park.patch',
+    releasedAtIso: NOW,
+  };
+  const intentId = fact.attemptId + ':collect:worktree-recreate:intent:1';
+  const intentAt = '2026-12-11T11:00:00.000Z';
+  const entry = (detail: string | null, id: string, recordedAtIso: string) => ({ action: 'collect', status: 'completed', detail, id, recordedAtIso });
+  const intentDetail = formatWorktreeRecreateDetail('intent', fact) as string;
+  const completedDetail = formatWorktreeRecreateDetail('completed', fact) as string;
+  const claimDetail = (n: number) => formatWorktreeRecreateFinishDetail(n, fact) as string;
+  const intent = {
+    record: parseWorktreeRecreateDetail(intentDetail)!,
+    entryId: intentId,
+    recordedAtIso: intentAt,
+  };
+
+  it('round-trips a finish claim detail and refuses invalid tries, versions and fields', () => {
+    for (const n of [1, 2, 3]) {
+      expect(parseWorktreeRecreateFinishDetail(claimDetail(n))).toEqual({
+        tryNumber: n,
+        runId: fact.runId,
+        attemptId: fact.attemptId,
+        worktreePath: fact.worktreePath,
+        headSha: fact.headSha,
+        releasedAtIso: fact.releasedAtIso,
+      });
+    }
+    expect(formatWorktreeRecreateFinishDetail(0, fact)).toBeNull();
+    expect(formatWorktreeRecreateFinishDetail(4, fact)).toBeNull();
+    expect(formatWorktreeRecreateFinishDetail(1, { ...fact, headSha: 'nope' })).toBeNull();
+    expect(parseWorktreeRecreateFinishDetail(claimDetail(1).replace('/v1', '/v2'))).toBeNull();
+    expect(parseWorktreeRecreateFinishDetail(claimDetail(1).replace('try=1', 'try=01'))).toBeNull();
+    expect(parseWorktreeRecreateFinishDetail(claimDetail(1) + ' extra=1')).toBeNull();
+  });
+
+  it('returns the one open intent with its entry id and time, or none when completed', () => {
+    const items = [entry(intentDetail, intentId, intentAt)];
+    expect(openWorktreeRecreateIntentOf(items, fact.runId)).toEqual({ kind: 'found', intent });
+    expect(unfinishedWorktreeRecreateOf(items, fact.runId)).toBe(true);
+    const done = [...items, entry(completedDetail, fact.attemptId + ':collect:worktree-recreate:completed:1', NOW)];
+    expect(openWorktreeRecreateIntentOf(done, fact.runId)).toEqual({ kind: 'none' });
+    expect(unfinishedWorktreeRecreateOf(done, fact.runId)).toBe(false);
+    expect(openWorktreeRecreateIntentOf([], fact.runId)).toEqual({ kind: 'none' });
+  });
+
+  it('refuses two open intents, an unreadable entry time and a corrupt record', () => {
+    const second = { ...fact, releasedAtIso: '2026-12-11T11:30:00.000Z' };
+    const secondDetail = formatWorktreeRecreateDetail('intent', second) as string;
+    expect(openWorktreeRecreateIntentOf([entry(intentDetail, intentId, intentAt), entry(secondDetail, intentId + 'b', intentAt)], fact.runId)).toEqual({
+      kind: 'refused',
+      reason: 'two-open',
+    });
+    expect(openWorktreeRecreateIntentOf([entry(intentDetail, intentId, 'unreadable')], fact.runId)).toEqual({
+      kind: 'refused',
+      reason: 'unreadable-time',
+    });
+    expect(openWorktreeRecreateIntentOf([entry('worktree-recreate/v1 runId=broken', intentId, intentAt)], fact.runId)).toEqual({
+      kind: 'refused',
+      reason: 'record-malformed',
+    });
+    expect(unfinishedWorktreeRecreateOf([entry('worktree-recreate/v1 runId=broken', intentId, intentAt)], fact.runId)).toBe('refused');
+  });
+
+  it('reads the claims of one intent in try order and refuses a corrupt or misnamed claim', () => {
+    expect(worktreeRecreateFinishClaimsOf([entry(intentDetail, intentId, intentAt)], intent)).toEqual({ kind: 'none' });
+    const first = entry(claimDetail(1), intentId + ':finish:1', '2026-12-11T12:00:00.000Z');
+    const second = entry(claimDetail(2), intentId + ':finish:2', '2026-12-11T13:00:00.000Z');
+    expect(worktreeRecreateFinishClaimsOf([second, first], intent)).toEqual({
+      kind: 'found',
+      claims: [
+        { tryNumber: 1, entryId: intentId + ':finish:1', recordedAtIso: '2026-12-11T12:00:00.000Z' },
+        { tryNumber: 2, entryId: intentId + ':finish:2', recordedAtIso: '2026-12-11T13:00:00.000Z' },
+      ],
+    });
+    expect(worktreeRecreateFinishClaimsOf([{ ...first, id: intentId + ':finish:9' }], intent)).toEqual({
+      kind: 'refused',
+      reason: 'record-malformed',
+    });
+    expect(worktreeRecreateFinishClaimsOf([{ ...first, recordedAtIso: 'unreadable' }], intent)).toEqual({
+      kind: 'refused',
+      reason: 'unreadable-time',
+    });
+    const other = { ...fact, headSha: 'b'.repeat(40) };
+    expect(worktreeRecreateFinishClaimsOf([entry(formatWorktreeRecreateFinishDetail(1, other) as string, intentId + ':finish:1', first.recordedAtIso)], intent)).toEqual({
+      kind: 'refused',
+      reason: 'record-malformed',
+    });
   });
 });

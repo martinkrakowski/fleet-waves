@@ -1,5 +1,5 @@
 /**
- * GCPARK1b: a parked run's released worktree is recreated (ref, saved patch, dependencies)
+ * A parked run's released worktree is recreated (ref, saved patch, dependencies)
  * before a resume or a fix round conducts on it. In-memory journal and workspace fakes; the
  * journal and the workspace calls are recorded so every refusal is shown to make no mutation.
  */
@@ -15,6 +15,7 @@ import { laneRunConductEntry, laneRunIntentEntry } from '../../../domain/lane-ru
 import {
   findLatestWorktreeReleasedFact,
   formatWorktreeRecreateDetail,
+  formatWorktreeRecreateFinishDetail,
   formatWorktreeReleasedDetail,
   type WorktreeReleasedFact,
 } from '../../../domain/park-release.js';
@@ -35,6 +36,7 @@ const WO = 'wo-example-1';
 const ATTEMPT = 'attempt-example-1';
 const NOW = '2026-10-27T10:00:00.000Z';
 const LATER = '2026-10-27T10:01:00.000Z';
+const FINISH_NOW = '2026-10-27T11:02:00.000Z';
 const RELEASED_AT = '2026-10-27T09:00:00.000Z';
 const LEASE_UNTIL = '2026-10-27T10:05:00.000Z';
 const HOLDER = 'driver';
@@ -159,6 +161,10 @@ class MemExecutionJournal {
   recreateDetails(): string[] {
     return this.entries.map((entry) => entry.detail ?? '').filter((detail) => detail.startsWith('worktree-recreate/v1 '));
   }
+
+  finishClaimIds(): string[] {
+    return this.entries.map((entry) => entry.id).filter((id) => id.includes(':finish:'));
+  }
 }
 
 type Answer = unknown | 'never';
@@ -167,6 +173,7 @@ interface WorkspaceOptions {
   readonly readRef?: Answer;
   readonly create?: Answer;
   readonly patch?: Answer;
+  readonly ensurePatch?: Answer;
   readonly register?: Answer;
   readonly install?: Answer;
   readonly contained?: Answer;
@@ -176,35 +183,40 @@ interface WorkspaceOptions {
 }
 
 /** A workspace fake that records every call; `'never'` answers never resolve, an `Error` answer throws. */
-function workspaceFake(options: WorkspaceOptions = {}): { readonly ws: ResumeRecreateWorkspace; readonly calls: string[] } {
+function workspaceFake(options: WorkspaceOptions = {}): { readonly ws: ResumeRecreateWorkspace; readonly calls: string[]; readonly requests: readonly unknown[] } {
   const calls: string[] = [];
+  const requests: unknown[] = [];
+  const answer = (chosen: Answer, fallback: unknown): unknown => {
+    if (chosen === 'never') {
+      return new Promise(() => undefined);
+    }
+    return chosen instanceof Error ? Promise.reject(chosen) : Promise.resolve(chosen ?? fallback);
+  };
   const methods: Record<string, unknown> = {
     readRefHead: async () => {
       calls.push('readRefHead');
-      const chosen = options.readRef ?? { outcome: 'read', headSha: HEAD };
-      if (chosen === 'never') {
-        return new Promise(() => undefined);
-      }
-      if (chosen instanceof Error) {
-        throw chosen;
-      }
-      return chosen;
+      return answer(options.readRef, { outcome: 'read', headSha: HEAD });
     },
-    createWorktreeFromRef: async () => {
+    createWorktreeFromRef: async (request: unknown) => {
       calls.push('createWorktreeFromRef');
-      return options.create ?? { outcome: 'recreated' };
+      requests.push(request);
+      return answer(options.create, { outcome: 'recreated' });
     },
     applySavedPatch: async () => {
       calls.push('applySavedPatch');
-      return options.patch ?? { outcome: 'applied' };
+      return answer(options.patch, { outcome: 'applied' });
+    },
+    ensureSavedPatch: async () => {
+      calls.push('ensureSavedPatch');
+      return answer(options.ensurePatch, { outcome: 'applied' });
     },
     registerForcedFiles: async () => {
       calls.push('registerForcedFiles');
-      return options.register ?? { outcome: 'registered' };
+      return answer(options.register, { outcome: 'registered' });
     },
     installWorktreeDependencies: async () => {
       calls.push('installWorktreeDependencies');
-      return options.install ?? { outcome: 'installed' };
+      return answer(options.install, { outcome: 'installed' });
     },
     resolveContainedPath: async (request: { readonly path: string }) => {
       calls.push('resolveContainedPath');
@@ -217,7 +229,7 @@ function workspaceFake(options: WorkspaceOptions = {}): { readonly ws: ResumeRec
   for (const name of options.omit ?? []) {
     delete methods[name];
   }
-  return { ws: methods as ResumeRecreateWorkspace, calls };
+  return { ws: methods as ResumeRecreateWorkspace, calls, requests };
 }
 
 interface DepsOptions {
@@ -249,6 +261,38 @@ function depsFor(options: DepsOptions = {}, journal = options.journal ?? new Mem
 }
 
 const RUN = { runId: RUN_ID, workOrderId: WO, attemptIds: [ATTEMPT] };
+
+function intentEntry(at: string = LATER, fact: WorktreeReleasedFact = FACT): ActionJournalEntryRecord {
+  return {
+    ...releaseEntry(fact),
+    id: recreateEntryId('intent', fact),
+    recordedAtIso: at,
+    detail: formatWorktreeRecreateDetail('intent', fact),
+  };
+}
+
+function claimEntry(tryNumber: number, at: string, intent: ActionJournalEntryRecord, fact: WorktreeReleasedFact = FACT): ActionJournalEntryRecord {
+  const detail = formatWorktreeRecreateFinishDetail(tryNumber, fact);
+  if (detail === null) {
+    throw new Error('fixture must be a valid claim');
+  }
+  return {
+    ...releaseEntry(fact),
+    id: intent.id + ':finish:' + String(tryNumber),
+    recordedAtIso: at,
+    detail,
+  };
+}
+
+const FINISH_CALLS = [
+  'resolveContainedPath',
+  'resolveContainedPath',
+  'readRefHead',
+  'createWorktreeFromRef',
+  'ensureSavedPatch',
+  'registerForcedFiles',
+  'installWorktreeDependencies',
+];
 
 describe('recreateReleasedWorktree', () => {
   it('recreates from ref, saved patch and dependencies, then journals the completion', async () => {
@@ -527,6 +571,192 @@ describe('recreateReleasedWorktree', () => {
     const retry = workspaceFake();
     expect((await recreateReleasedWorktree(depsFor({ journal, workspace: retry.ws }), RUN, LATER)).kind).toBe('refused');
     expect(retry.calls).toEqual([]);
+  });
+
+  it('finishes a recreate that stopped at any step', async () => {
+    const failures: readonly [WorkspaceOptions, string][] = [
+      [{ create: { outcome: 'refused', reason: 'git-refused' } }, 'recreate-failed'],
+      [{ patch: { outcome: 'refused', reason: 'conflict' } }, 'patch-apply-failed'],
+      [{ register: { outcome: 'unknown', reason: 'unanswered' } }, 'patch-apply-failed'],
+      [{ install: { outcome: 'refused', reason: 'npm failed' } }, 'install-failed'],
+    ];
+    for (const [failing, reason] of failures) {
+      const journal = new MemExecutionJournal([releaseEntry()]);
+      const first = workspaceFake(failing);
+      expect(await recreateReleasedWorktree(depsFor({ journal, workspace: first.ws }), RUN, LATER)).toEqual({ kind: 'refused', reason });
+      expect(journal.recreateDetails().filter((detail) => detail.includes('phase=intent'))).toHaveLength(1);
+      expect(journal.finishClaimIds()).toEqual([]);
+
+      const finish = workspaceFake({ create: { outcome: 'recreated', clean: true } });
+      expect(await recreateReleasedWorktree(depsFor({ journal, workspace: finish.ws }), RUN, FINISH_NOW)).toEqual({ kind: 'recreated', fact: FACT });
+      expect(finish.calls).toEqual(FINISH_CALLS);
+      expect(finish.requests).toEqual([expect.objectContaining({ adoptExisting: true })]);
+      expect(journal.recreateDetails()).toHaveLength(2);
+      expect(journal.finishClaimIds()).toEqual([recreateEntryId('intent', FACT) + ':finish:1']);
+    }
+  });
+
+  it('writes no second intent when it finishes a recreate', async () => {
+    const journal = new MemExecutionJournal([releaseEntry(), intentEntry()]);
+    const { ws } = workspaceFake({ create: { outcome: 'recreated', clean: true } });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, FINISH_NOW)).toEqual({ kind: 'recreated', fact: FACT });
+    expect(journal.recreateDetails().filter((detail) => detail.includes('phase=intent'))).toHaveLength(1);
+    expect(journal.recreateDetails().filter((detail) => detail.includes('phase=completed'))).toHaveLength(1);
+    expect(journal.entries.filter((entry) => entry.detail?.startsWith('worktree-recreate-finish/v1 '))).toHaveLength(1);
+  });
+
+  it('refuses when two recreates are open, or the open one is not of the newest release', async () => {
+    const older: WorktreeReleasedFact = { ...FACT, releasedAtIso: '2026-10-27T08:00:00.000Z', headSha: 'c'.repeat(40) };
+    const two = new MemExecutionJournal([releaseEntry(older), intentEntry(NOW, older), releaseEntry(), intentEntry(NOW)]);
+    const first = workspaceFake({ create: { outcome: 'recreated', clean: true } });
+    expect(await recreateReleasedWorktree(depsFor({ journal: two, workspace: first.ws }), RUN, FINISH_NOW)).toEqual({
+      kind: 'refused',
+      reason: 'recreate-intent-unfinished',
+    });
+    expect(first.calls).toEqual([]);
+
+    const onlyOlder = new MemExecutionJournal([releaseEntry(older), intentEntry(NOW, older), releaseEntry()]);
+    const second = workspaceFake({ create: { outcome: 'recreated', clean: true } });
+    expect(await recreateReleasedWorktree(depsFor({ journal: onlyOlder, workspace: second.ws }), RUN, FINISH_NOW)).toEqual({
+      kind: 'refused',
+      reason: 'recreate-intent-unfinished',
+    });
+    expect(second.calls).toEqual([]);
+  });
+
+  it('leaves a recreate alone that began less than 60 minutes ago, or whose time cannot be read', async () => {
+    for (const nowIso of [LATER, '2026-10-27T11:01:00.000Z', 'not-a-time']) {
+      const journal = new MemExecutionJournal([releaseEntry(), intentEntry()]);
+      const { ws, calls } = workspaceFake();
+      expect(await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, nowIso)).toEqual({
+        kind: 'refused',
+        reason: 'recreate-intent-unfinished',
+      });
+      expect(calls).toEqual([]);
+    }
+    const journal = new MemExecutionJournal([releaseEntry(), { ...intentEntry(), recordedAtIso: 'unreadable' }]);
+    const { ws, calls } = workspaceFake();
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, FINISH_NOW)).toEqual({
+      kind: 'refused',
+      reason: 'recreate-intent-unfinished',
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it('keeps the intent open when a repeated step does not answer', async () => {
+    const journal = new MemExecutionJournal([releaseEntry(), intentEntry()]);
+    const hung = workspaceFake({ install: 'never' });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: hung.ws, timeoutMs: 20 }), RUN, FINISH_NOW)).toEqual({
+      kind: 'refused',
+      reason: 'timeout',
+    });
+    expect(journal.recreateDetails().filter((detail) => detail.includes('phase=completed'))).toEqual([]);
+    expect(journal.finishClaimIds()).toEqual([recreateEntryId('intent', FACT) + ':finish:1']);
+
+    const thrown = workspaceFake({ create: new Error('adapter fault') });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: thrown.ws }), RUN, '2026-10-27T12:02:00.000Z')).toEqual({
+      kind: 'refused',
+      reason: 'store-unreadable',
+    });
+    expect(journal.recreateDetails().filter((detail) => detail.includes('phase=completed'))).toEqual([]);
+
+    const done = workspaceFake({ create: { outcome: 'recreated', clean: true } });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: done.ws }), RUN, '2026-10-27T13:02:00.000Z')).toEqual({
+      kind: 'recreated',
+      fact: FACT,
+    });
+
+    const separate = new MemExecutionJournal([releaseEntry(), intentEntry()]);
+    const refused = workspaceFake({ install: { outcome: 'refused', reason: 'npm failed' } });
+    expect(await recreateReleasedWorktree(depsFor({ journal: separate, workspace: refused.ws }), RUN, FINISH_NOW)).toEqual({
+      kind: 'refused',
+      reason: 'install-failed',
+    });
+    expect(separate.recreateDetails().filter((detail) => detail.includes('phase=completed'))).toEqual([]);
+  });
+
+  it('finishes at most three times, and never twice at once', async () => {
+    const intent = intentEntry();
+    const journal = new MemExecutionJournal([releaseEntry(), intent]);
+    const hours = [
+      '2026-10-27T11:02:00.000Z',
+      '2026-10-27T12:02:00.000Z',
+      '2026-10-27T13:02:00.000Z',
+      '2026-10-27T14:02:00.000Z',
+    ];
+    for (const at of hours.slice(0, 3)) {
+      const failing = workspaceFake({ install: { outcome: 'refused', reason: 'npm failed' } });
+      expect(await recreateReleasedWorktree(depsFor({ journal, workspace: failing.ws }), RUN, at)).toEqual({
+        kind: 'refused',
+        reason: 'install-failed',
+      });
+    }
+    expect(journal.finishClaimIds()).toHaveLength(3);
+
+    const fourth = workspaceFake({ create: { outcome: 'recreated', clean: true } });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: fourth.ws }), RUN, hours[3]!)).toEqual({
+      kind: 'refused',
+      reason: 'recreate-intent-unfinished',
+    });
+    expect(fourth.calls).toEqual([]);
+
+    const tooSoon = workspaceFake();
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: tooSoon.ws }), RUN, '2026-10-27T14:01:00.000Z')).toEqual({
+      kind: 'refused',
+      reason: 'recreate-intent-unfinished',
+    });
+    expect(tooSoon.calls).toEqual([]);
+
+    const duplicate = new MemExecutionJournal([releaseEntry(), intent, claimEntry(1, '2026-10-27T11:02:00.000Z', intent)]);
+    const concurrent = workspaceFake();
+    expect(await recreateReleasedWorktree(depsFor({ journal: duplicate, workspace: concurrent.ws }), RUN, FINISH_NOW)).toEqual({
+      kind: 'refused',
+      reason: 'recreate-intent-unfinished',
+    });
+    expect(concurrent.calls).toEqual([]);
+  });
+
+  it('refuses a tree that is not clean when the release has no patch', async () => {
+    const cleanFact: WorktreeReleasedFact = { ...FACT, patchPath: null };
+    for (const create of [{ outcome: 'recreated', clean: false }, { outcome: 'recreated' }]) {
+      const journal = new MemExecutionJournal([releaseEntry(cleanFact), intentEntry(LATER, cleanFact)]);
+      const { ws, calls } = workspaceFake({ create });
+      expect(await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, FINISH_NOW)).toEqual({
+        kind: 'refused',
+        reason: 'recreate-failed',
+      });
+      expect(calls).not.toContain('installWorktreeDependencies');
+      expect(journal.recreateDetails().filter((detail) => detail.includes('phase=completed'))).toEqual([]);
+    }
+    const journal = new MemExecutionJournal([releaseEntry(cleanFact), intentEntry(LATER, cleanFact)]);
+    const { ws, calls } = workspaceFake({ create: { outcome: 'recreated', clean: true } });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, FINISH_NOW)).toEqual({
+      kind: 'recreated',
+      fact: cleanFact,
+    });
+    expect(calls).toEqual(['resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'installWorktreeDependencies']);
+  });
+
+  it('returns not-configured when a repeated workspace method is missing, and record-malformed for a corrupt claim', async () => {
+    const journal = new MemExecutionJournal([releaseEntry(), intentEntry()]);
+    const missing = workspaceFake({ omit: ['ensureSavedPatch'] });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: missing.ws }), RUN, FINISH_NOW)).toEqual({
+      kind: 'refused',
+      reason: 'not-configured',
+    });
+    expect(missing.calls).toEqual([]);
+
+    const corrupt = new MemExecutionJournal([
+      releaseEntry(),
+      intentEntry(),
+      claimEntry(1, '2026-10-27T11:02:00.000Z', intentEntry(), { ...FACT, headSha: 'd'.repeat(40) }),
+    ]);
+    const { ws, calls } = workspaceFake();
+    expect(await recreateReleasedWorktree(depsFor({ journal: corrupt, workspace: ws }), RUN, FINISH_NOW)).toEqual({
+      kind: 'refused',
+      reason: 'record-malformed',
+    });
+    expect(calls).toEqual([]);
   });
 });
 
