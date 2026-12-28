@@ -57,6 +57,11 @@ export interface ExpireApprovedWorkOrdersDependencies {
   /** Order ids already noticed as waiting; share one set across passes to keep the notice once per order. */
   readonly waitNoticed?: Set<string>;
   /**
+   * Default `false`. When `true`, the `work-order-expired` attention item is not raised: the order is
+   * still released and the journal entry still written, with the same idempotency marker.
+   */
+  readonly suppressExpiredAttentionItem?: boolean;
+  /**
    * The critical section starts use (the admission serializer). Absent: the work runs directly.
    * `busy` (the lock was not taken) means no expiry this pass.
    */
@@ -273,19 +278,21 @@ export class ExpireApprovedWorkOrdersUseCase {
   /** Raises the keyed attention item, then (last, as the idempotency marker) journals; false when the item was refused. */
   private async notify(order: WorkOrderRecord): Promise<boolean> {
     try {
-      const raised = await this.deps.recordAttentionItem(
-        {
-          projectId: order.projectId,
-          kind: 'work-order-expired',
-          subject: { kind: 'work-order', ref: order.id },
-          workOrderId: order.id,
-          summary: `approved work order released after ${this.deps.ttlMinutes} minutes with no run`,
-        },
-        'work-execution',
-      );
-      const outcome = (raised as { readonly outcome?: unknown } | null)?.outcome;
-      if (typeof outcome !== 'string' || !RAISED.has(outcome)) {
-        return false;
+      if (this.deps.suppressExpiredAttentionItem !== true) {
+        const raised = await this.deps.recordAttentionItem(
+          {
+            projectId: order.projectId,
+            kind: 'work-order-expired',
+            subject: { kind: 'work-order', ref: order.id },
+            workOrderId: order.id,
+            summary: `approved work order released after ${this.deps.ttlMinutes} minutes with no run`,
+          },
+          'work-execution',
+        );
+        const outcome = (raised as { readonly outcome?: unknown } | null)?.outcome;
+        if (typeof outcome !== 'string' || !RAISED.has(outcome)) {
+          return false;
+        }
       }
       const entry: ActionJournalEntryRecord = {
         id: `work-order-expired:${order.id}`,
