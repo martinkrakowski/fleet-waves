@@ -170,10 +170,11 @@ was recorded, 1 when refused or not recorded and 2 on a usage error.`,
     help: `conductor seat-health list prints the seat keys marked as refused by their provider and writes
 nothing. A key is <provider>|<tool>@<host>; quote it for the shell. conductor seat-health clear
 removes the mark of one key, or of every key with --all, records when, so older refusals never
-mark it again, and resolves its attention item. It takes no lease and is safe while the driver runs.
-It prints one JSON document, exits 0 when done or with --all when nothing is marked, 1 when the key
-is not marked, the store cannot be read or written, or the marks are cleared but an attention item
-stayed open (items is unresolved), and 2 on a usage error or without a durable state directory.`,
+mark it again, and resolves its attention item, also when the mark is gone already; --all resolves
+the item of every key without a mark. It takes no lease and is safe while the driver runs. It prints
+one JSON document, exits 0 when done or with --all when nothing is left to clear, 1 when the key has
+neither a mark nor an open item, the store cannot be read or written, or the attention items cannot
+be read or stayed open (run it again), and 2 on a usage error or without a durable state directory.`,
     run: (argv, io, runtime, options) => seatHealthCommand(argv, io, runtime, options),
   },
   {

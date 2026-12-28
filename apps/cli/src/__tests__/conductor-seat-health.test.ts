@@ -41,11 +41,11 @@ describe('conductor seat-health', () => {
     writeFileSync(file, JSON.stringify({ version: 1, revision: 4, marks: keys.map(mark), cleared: [{ key: UNMARKED, clearedAtIso: EARLIER }] }));
   const stored = () => JSON.parse(readFileSync(file, 'utf8')) as SeatHealthState;
 
-  async function run(args: readonly string[], dir: string | undefined = stateDir) {
+  async function run(args: readonly string[], place: { readonly stateDir?: string } = { stateDir }) {
     const out: string[] = [];
     const err: string[] = [];
     const io: CliIo = { stdout: (text) => void out.push(text), stderr: (text) => void err.push(text) };
-    const options = { now: () => NOW, ...(dir === undefined ? {} : { stateDir: dir }) };
+    const options = { now: () => NOW, ...place };
     const code = await conductorCommand(['seat-health', ...args], io, runtime, options);
     return { code, document: out.length === 0 ? null : (JSON.parse(out.join('')) as unknown), err: err.join('') };
   }
@@ -102,17 +102,84 @@ describe('conductor seat-health', () => {
 
   it('counts a key without an attention item as done', async () => {
     writeMarks(KEY);
-    expect(await run(['clear', KEY])).toMatchObject({ code: 0, document: { items: 'resolved' } });
+    expect(await run(['clear', KEY])).toMatchObject({ code: 0, document: { items: 'none' } });
   });
 
-  it('reports an attention item that stays open with exit 1', async () => {
+  const closing = () => vi.spyOn(runtime.coordination.clearAttentionItem, 'clearAttentionItem');
+  const busy = { outcome: 'refused', code: 'conflict', reason: 'busy' } as const;
+
+  it.each<[string, () => unknown]>([
+    ['refuses', () => closing().mockResolvedValueOnce(busy)],
+    ['throws', () => closing().mockRejectedValueOnce(new Error('store'))],
+  ])('finishes a clear of one key by running it again when closing its item %s', async (_, failOnce) => {
+    writeMarks(KEY, OTHER);
+    await raiseItemOf(KEY);
+    const kept = await raiseItemOf(OTHER);
+    failOnce();
+    expect(await run(['clear', KEY])).toMatchObject({ code: 1, document: { outcome: 'cleared', keys: [KEY], items: 'unresolved' } });
+    expect(stored().marks).toEqual([mark(OTHER)]);
+    expect(await openKinds()).toHaveLength(2);
+
+    const afterClear = readFileSync(file, 'utf8');
+    expect(await run(['clear', KEY])).toMatchObject({ code: 0, document: { outcome: 'items-closed', keys: [], items: 'resolved' } });
+    expect(await openKinds()).toEqual([kept]);
+    expect(readFileSync(file, 'utf8')).toBe(afterClear);
+    expect(await run(['clear', KEY])).toMatchObject({ code: 1, document: { outcome: 'refused', reason: 'not-marked' } });
+  });
+
+  it('finishes a clear of every key by running it again, and closes the other items meanwhile', async () => {
+    writeMarks(KEY, OTHER);
+    await raiseItemOf(KEY);
+    await raiseItemOf(OTHER);
+    const failing = closing().mockResolvedValueOnce(busy);
+    expect(await run(['clear', '--all'])).toMatchObject({ code: 1, document: { outcome: 'cleared', items: 'unresolved' } });
+    expect(await openKinds()).toHaveLength(1);
+    failing.mockResolvedValueOnce(busy);
+    expect(await run(['clear', '--all'])).toMatchObject({ code: 1, document: { outcome: 'refused', reason: 'items-unresolved' } });
+    expect(await run(['clear', '--all'])).toMatchObject({ code: 0, document: { outcome: 'items-closed', items: 'resolved' } });
+    expect(await openKinds()).toEqual([]);
+    expect(await run(['clear', '--all'])).toMatchObject({ code: 0, document: { outcome: 'nothing-marked' } });
+  });
+
+  it('reports items that cannot be listed with exit 1, whether or not a mark was cleared', async () => {
     writeMarks(KEY);
     await raiseItemOf(KEY);
-    const refusal = { outcome: 'refused', code: 'conflict', reason: 'busy' } as const;
-    vi.spyOn(runtime.coordination.clearAttentionItem, 'clearAttentionItem').mockResolvedValue(refusal);
-    const result = await run(['clear', KEY]);
-    expect(result).toMatchObject({ code: 1, document: { outcome: 'cleared', keys: [KEY], items: 'unresolved' } });
-    expect(stored().marks).toEqual([]);
+    const listing = vi.spyOn(runtime.coordination.listAttentionItems, 'listAttentionItems').mockRejectedValue(new Error('store'));
+    expect(await run(['clear', KEY])).toMatchObject({ code: 1, document: { outcome: 'cleared', items: 'unreadable' } });
+    for (const target of [KEY, '--all']) {
+      expect(await run(['clear', target])).toMatchObject({ code: 1, document: { outcome: 'refused', reason: 'items-unreadable' } });
+    }
+    listing.mockRestore();
+    expect(await run(['clear', KEY])).toMatchObject({ code: 0, document: { outcome: 'items-closed' } });
+    expect(await openKinds()).toEqual([]);
+  });
+
+  it('never takes a damaged attention store for one without items, however often it is asked', async () => {
+    writeMarks();
+    writeFileSync(join(stateDir, 'attention-items.json'), '{');
+    for (const target of [KEY, '--all', KEY, '--all']) {
+      expect(await run(['clear', target])).toMatchObject({ code: 1, document: { outcome: 'refused', reason: 'items-unreadable' } });
+    }
+  });
+
+  it('keeps items of another kind and the item of a key marked meanwhile', async () => {
+    writeMarks(KEY);
+    await raiseItemOf(KEY);
+    const kept = await raiseItemOf(OTHER);
+    const raise = (kind: string) =>
+      runtime.coordination.recordAttentionItem.recordAttentionItem(
+        { projectId: 'project', kind, subject: { kind: 'project', ref: 'project' }, workOrderId: null, summary: 'Another notice.' },
+        'fleet-v2-conductor',
+      );
+    await raise('seat-refused-other');
+    await raise('credit-floor-low');
+    const list = runtime.coordination.listAttentionItems.listAttentionItems.bind(runtime.coordination.listAttentionItems);
+    vi.spyOn(runtime.coordination.listAttentionItems, 'listAttentionItems').mockImplementationOnce(async (request) => {
+      writeMarks(OTHER);
+      return list(request);
+    });
+    expect(await run(['clear', '--all'])).toMatchObject({ code: 0, document: { outcome: 'cleared', keys: [KEY], items: 'resolved' } });
+    expect((await openKinds()).sort()).toEqual([kept, 'credit-floor-low', 'seat-refused-other'].sort());
   });
 
   it.each<[string, readonly string[]]>([
@@ -155,8 +222,10 @@ describe('conductor seat-health', () => {
     }
     writeMarks(KEY);
     const before = readFileSync(file, 'utf8');
-    for (const dir of [' ', '']) {
-      expect(await run(['clear', KEY], dir)).toMatchObject({ code: 2, document: null });
+    for (const place of [{}, { stateDir: '' }, { stateDir: ' ' }]) {
+      const result = await run(['clear', KEY], place);
+      expect(result).toMatchObject({ code: 2, document: null });
+      expect(result.err).toContain('needs a durable state directory');
     }
     expect(readFileSync(file, 'utf8')).toBe(before);
   });

@@ -1,9 +1,10 @@
 /**
  * `fleet-v2 conductor seat-health list` prints the seat keys marked as refused by their provider, and
  * `seat-health clear <key>` (or `clear --all`) removes marks, records when, so older refusals never mark the key
- * again, and resolves the key's attention item. Each prints one JSON document that carries keys and fixed codes only:
- * exit 0 done, 1 refused, 2 usage error or no state directory. The store's lock and revision keep a clear safe while
- * the driver runs, so no lease is taken.
+ * again, and resolves the key's attention item. A clear always goes on to the items, so one that stopped half-way is
+ * finished by running it again. Each prints one JSON document that carries keys and fixed codes only: exit 0 done, 1
+ * refused, 2 usage error or no state directory. The store's lock and revision keep a clear safe while the driver runs,
+ * so no lease is taken.
  */
 
 import {
@@ -21,6 +22,8 @@ import type { CliIo } from './index.js';
 /** Saves of one clear before it gives up on other writers that keep coming first. */
 const MAX_SAVES = 3;
 const ACTOR = 'cli';
+/** The form of `seatHealthAttentionKind`. A kind holds only a digest, so an item without a mark cannot name its key. */
+const ITEM_KIND = new RegExp(`^${seatHealthAttentionKind('')}[0-9a-f]{8}$`);
 
 type Parsed =
   | { readonly kind: 'list' }
@@ -29,8 +32,11 @@ type Parsed =
   | { readonly kind: 'usage' };
 
 type Cleared =
-  | { readonly outcome: 'cleared' | 'nothing-marked'; readonly keys: readonly string[] }
-  | { readonly outcome: 'refused'; readonly reason: 'store-unreadable' | 'not-marked' | 'stale' | 'write-failed' };
+  | { readonly outcome: 'cleared' | 'not-marked'; readonly keys: readonly string[] }
+  | { readonly outcome: 'refused'; readonly reason: 'store-unreadable' | 'stale' | 'write-failed' };
+
+/** `none`: no open item was left to close. `unreadable`: which items are open is not known. `unresolved`: one stayed open. */
+type Items = 'resolved' | 'none' | 'unreadable' | 'unresolved';
 
 function parseArgs(argv: readonly string[]): Parsed {
   const [verb, target, ...rest] = argv;
@@ -75,7 +81,7 @@ async function clearMarks(store: SeatHealthStorePort, key: string | null, nowIso
     const { revision, marks, cleared } = loaded.state;
     const keys = marks.map((mark) => mark.key).filter((marked) => key === null || marked === key);
     if (keys.length === 0) {
-      return key === null ? { outcome: 'nothing-marked', keys } : { outcome: 'refused', reason: 'not-marked' };
+      return { outcome: 'not-marked', keys };
     }
     const clearedAtIso = nowIso();
     const saved = await store.save(revision, {
@@ -92,26 +98,63 @@ async function clearMarks(store: SeatHealthStorePort, key: string | null, nowIso
   return { outcome: 'refused', reason: 'stale' };
 }
 
-/** Resolves the open attention items of the keys; a key without one has nothing to resolve. False when one stays open. */
-async function resolveItems(runtime: FleetCliRuntime, keys: readonly string[]): Promise<boolean> {
-  const { listAttentionItems, clearAttentionItem } = runtime.coordination;
-  const kinds = new Set(keys.map((key) => seatHealthAttentionKind(sha256HexDigest(key))));
+const kindOf = (key: string): string => seatHealthAttentionKind(sha256HexDigest(key));
+
+/**
+ * The open items of the key, or of every key for null, that belong to no marked key; null when that cannot be read.
+ * The items are read before the marks: an item is raised after its mark, so one of a key marked meanwhile is kept.
+ */
+async function openItemsOf(store: SeatHealthStorePort, runtime: FleetCliRuntime, key: string | null) {
   try {
-    const { items } = await listAttentionItems.listAttentionItems({ state: 'open' });
-    let isResolved = true;
-    for (const { item } of items.filter((entry) => kinds.has(entry.item.kind))) {
-      const { projectId, kind, subject } = item;
-      const result = await clearAttentionItem.clearAttentionItem(
-        { action: 'resolve', projectId, kind, subject, reason: 'resolved' },
-        'cli',
-        ACTOR,
-      );
-      isResolved &&= result.outcome !== 'refused';
+    const { items } = await runtime.coordination.listAttentionItems.listAttentionItems({ state: 'open' });
+    const loaded = await store.load();
+    if (loaded.outcome !== 'ok') {
+      return null;
     }
-    return isResolved;
+    const markedKinds = new Set(loaded.state.marks.map((mark) => kindOf(mark.key)));
+    return items
+      .map((entry) => entry.item)
+      .filter(({ kind }) => (key === null ? ITEM_KIND.test(kind) : kind === kindOf(key)) && !markedKinds.has(kind));
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** Closes what `openItemsOf` finds; one item that cannot be closed does not keep the others open. */
+async function closeItems(store: SeatHealthStorePort, runtime: FleetCliRuntime, key: string | null): Promise<Items> {
+  const items = await openItemsOf(store, runtime, key);
+  if (items === null) {
+    return 'unreadable';
+  }
+  let result: Items = items.length === 0 ? 'none' : 'resolved';
+  for (const { projectId, kind, subject } of items) {
+    const request = { action: 'resolve', projectId, kind, subject, reason: 'resolved' } as const;
+    const closed = await runtime.coordination.clearAttentionItem
+      .clearAttentionItem(request, 'cli', ACTOR)
+      .then(({ outcome }) => outcome !== 'refused')
+      .catch(() => false);
+    if (!closed) {
+      result = 'unresolved';
+    }
+  }
+  return result;
+}
+
+/** What a clear did, once the marks and the items were both looked at. */
+function report(io: CliIo, key: string | null, cleared: readonly string[], items: Items): number {
+  const isDone = items === 'resolved' || items === 'none';
+  if (cleared.length > 0) {
+    return print(io, { outcome: 'cleared', keys: cleared, items }, isDone ? 0 : 1);
+  }
+  if (!isDone) {
+    return print(io, { outcome: 'refused', reason: `items-${items}` }, 1);
+  }
+  if (items === 'resolved') {
+    return print(io, { outcome: 'items-closed', keys: cleared, items }, 0);
+  }
+  return key === null
+    ? print(io, { outcome: 'nothing-marked', keys: cleared, items }, 0)
+    : print(io, { outcome: 'refused', reason: 'not-marked' }, 1);
 }
 
 export async function seatHealthCommand(
@@ -137,10 +180,8 @@ export async function seatHealthCommand(
     return list(store, io);
   }
   const result = await clearMarks(store, parsed.key, () => options.now?.() ?? new Date().toISOString());
-  if (result.outcome !== 'cleared') {
-    return print(io, result, result.outcome === 'refused' ? 1 : 0);
+  if (result.outcome === 'refused') {
+    return print(io, result, 1);
   }
-  // The marks are gone either way: an item that stayed open is reported, never hidden behind exit 0.
-  const isResolved = await resolveItems(runtime, result.keys);
-  return print(io, { ...result, items: isResolved ? 'resolved' : 'unresolved' }, isResolved ? 0 : 1);
+  return report(io, parsed.key, result.keys, await closeItems(store, runtime, parsed.key));
 }
