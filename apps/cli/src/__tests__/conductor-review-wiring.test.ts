@@ -46,6 +46,7 @@ beforeEach(() => {
 
 interface ReviewDeps {
   readonly codeReviewBesideBriefCheck?: unknown;
+  readonly convergingReviews?: unknown;
   readonly detachedReviews?: unknown;
   readonly reviewJobs?: unknown;
 }
@@ -74,6 +75,17 @@ describe('policy.conductor.codeReviewBesideBriefCheck wiring', () => {
     ['the key on', { policy: { conductor: { enabled: true, codeReviewBesideBriefCheck: true } } }, true],
   ])('%s reaches AdvanceLaneRunUseCase', (_label, shape, expected) => {
     expect(liveAdvanceDeps(shape).codeReviewBesideBriefCheck).toBe(expected);
+  });
+});
+
+describe('policy.conductor.convergingReviews wiring', () => {
+  it.each([
+    ['no policy', {}, false],
+    ['the key absent', { policy: { conductor: { enabled: true } } }, false],
+    ['the key off', { policy: { conductor: { enabled: true, convergingReviews: false } } }, false],
+    ['the key on', { policy: { conductor: { enabled: true, convergingReviews: true } } }, true],
+  ])('policy.conductor.convergingReviews reaches AdvanceLaneRunUseCase: %s', (_label, shape, expected) => {
+    expect(liveAdvanceDeps(shape).convergingReviews).toBe(expected);
   });
 });
 

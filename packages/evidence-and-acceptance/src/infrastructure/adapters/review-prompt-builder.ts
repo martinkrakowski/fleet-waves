@@ -199,10 +199,12 @@ export const DIFF_TRUNCATED_REASON = 'diff-truncated';
 
 /**
  * Byte cap for the whole review prompt (instructions + brief + diff) before it
- * travels as a single `argv` element to `ocm-run` / `opencode run`. Linux caps
- * one argv element at 131,072 bytes; this leaves headroom below that limit.
+ * travels as a single `argv` element to `ocm-run` / `opencode run`; no step on
+ * the way quotes it or puts it into a longer string. Linux caps one argv element
+ * at 131,072 bytes including its final NUL, so 4,071 bytes stay free. A test
+ * hands an argument of exactly this size to a real process.
  */
-export const MAX_OCM_PROMPT_BYTES = 125_000;
+export const MAX_OCM_PROMPT_BYTES = 127_000;
 
 /** The fixed reason a review is refused because the built prompt exceeded the single-argument limit. */
 export const PROMPT_TOO_LARGE_REASON = 'prompt-too-large';

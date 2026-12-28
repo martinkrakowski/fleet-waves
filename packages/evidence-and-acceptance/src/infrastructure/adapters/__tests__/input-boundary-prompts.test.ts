@@ -70,11 +70,35 @@ describe.each(TRANSPORTS)('the %s transport', (transport) => {
 });
 
 describe('INPUT_BOUNDARY_RULE', () => {
-  it('says that a wrong line is a major finding, for the older override line too', () => {
+  const lines = INPUT_BOUNDARY_RULE.split('\n');
+  const noLine = lines.findIndex((line) => line.startsWith('`no,`'));
+
+  it('counts the older override line as a `no,` line', () => {
     expect(INPUT_BOUNDARY_RULE).toContain('An older `Hostile-input-override:` counts as `no,`.');
-    expect(INPUT_BOUNDARY_RULE).toMatch(
-      /But a change that reads files, network, subprocesses, arguments, environment, model output or stored state, or a named validator that is missing or does not check that type, is one major finding\./,
+  });
+
+  it('still calls a change that reads outside data under a wrong line one major finding', () => {
+    expect(lines[noLine]).toMatch(
+      /But a change that reads files, network, subprocesses, arguments, environment, model output or stored state, other than the two cases of the next line, or a named validator that is missing or does not check that type, is one major finding\.$/,
     );
+  });
+
+  it('says that own state read through its own decoder is not hostile beyond what the work order names', () => {
+    // The `no,` line points at "the next line", so the position is part of the rule.
+    expect(lines[noLine + 1]).toMatch(
+      /^State that this program wrote itself and reads through its own decoder is not hostile beyond what the work order names\. /,
+    );
+  });
+
+  it('holds the approved sentence on checked-in files word for word', () => {
+    expect(lines[noLine + 1]).toMatch(/ A test that reads this repository's own checked-in files is not reading outside data\.$/);
+  });
+
+  it('bounds failure handling to one level except for lost data, a wrong success, an exposed secret or a skipped check', () => {
+    expect(lines.at(-2)).toBe(
+      'One level of failure handling is owed: a failure while handling a failure is at most a minor finding, unless data is lost, a wrong success is reported, a secret is exposed or a check is skipped.',
+    );
+    expect(lines.at(-1)).toBe('Nothing else is excused; what the work order names is still owed.');
   });
 
   it('says that nothing else is excused, and that what the work order names is still owed', () => {
