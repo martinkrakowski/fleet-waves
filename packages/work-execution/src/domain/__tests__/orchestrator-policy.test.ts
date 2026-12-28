@@ -1553,7 +1553,8 @@ describe('orchestrator proposal policy', () => {
           findings: Array.from({ length: overrides.findings ?? 20 }, (_, index) => ({ id: `finding-${index}`, acked: false })),
           sourcesUnavailable: [],
           ops: {
-            dayState: 'd'.repeat(overrides.dayStateBytes ?? ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES),
+            // A letter that is no hexadecimal digit, so the text is plain text and keeps its length.
+            dayState: 'x'.repeat(overrides.dayStateBytes ?? ORCHESTRATOR_SNAPSHOT_DAY_STATE_MAX_BYTES),
             releaseRunning: false,
             capacity: [capacityRow()],
           },
