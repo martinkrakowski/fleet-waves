@@ -27,6 +27,7 @@ import type {
   ReadLaneSessionEventsResult,
 } from '../../application/ports/out/LaneSessionEventPort.out-port.js';
 import { laneWorktreeOf, type AttemptRecord } from '../../domain/execution-records.js';
+import { agyLaneJobId } from '../../domain/agy-lane-job.js';
 import {
   createLaneSessionGapEvent,
   formatLaneSessionCursor,
@@ -258,15 +259,19 @@ function conversationOf(out: string | null): string | null {
 
 /**
  * True when the run is the attempt's own. A recorded conversation id settles a
- * finished run. Otherwise the run must have started after the attempt was
- * created (after its dispatch was saved, while it is dispatching), and before
- * its receipt, or while its state can have a run; a running lane belongs only
- * to such an attempt with no session and no receipt.
+ * finished run, and so do the two ids the platform itself records for an agy
+ * attempt — the fallback `agy-<attempt id>` and the job id of its own dispatch —
+ * which tie the run by its start time. Otherwise the run must have started
+ * after the attempt was created (after its dispatch was saved, while it is
+ * dispatching), and before its receipt, or while its state can have a run; a
+ * running lane belongs only to such an attempt with no session and no receipt,
+ * or with the id of its own job.
  */
 function ownsRun(attempt: AttemptRecord, files: AgyRunEventFiles): boolean {
   const session: unknown = attempt.sessionId ?? null;
   const conversation = files.lock === null ? conversationOf(files.out) : null;
-  if (session !== null && session !== `agy-${attempt.id}`) {
+  const ownJobId = agyLaneJobId(attempt.id, attempt.dispatchRevision);
+  if (session !== null && session !== `agy-${attempt.id}` && session !== ownJobId) {
     return conversation !== null && session === conversation;
   }
   const started = runStartOf(files);
@@ -274,7 +279,7 @@ function ownsRun(attempt: AttemptRecord, files: AgyRunEventFiles): boolean {
   if (!(started >= Date.parse(String(since)) - START_SLACK_MS)) return false;
   const receipt: unknown = attempt.completionReceipt ?? null;
   const active = RUNNING_STATES.includes(attempt.state);
-  if (files.lock !== null) return session === null && receipt === null && active;
+  if (files.lock !== null) return (session === null || session === ownJobId) && receipt === null && active;
   if (receipt === null) return active;
   return isRecord(receipt) && started <= Date.parse(String(receipt.endedAtIso)) + END_SLACK_MS;
 }
