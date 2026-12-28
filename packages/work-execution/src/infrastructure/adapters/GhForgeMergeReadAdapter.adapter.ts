@@ -41,6 +41,10 @@ const GRAPHQL_MAX_STDOUT_BYTES = 1_048_576;
 const BUDGET_MIN_REMAINING_MS = 2_000;
 const GRAPHQL_TIMED_OUT = 'gh api graphql timed out';
 const PAGE_SIZE = 100;
+const MAX_MERGE_READ_PAGES = 50;
+const MISSING_CURSOR_REASON = 'pageInfo hasNextPage is true but endCursor is null';
+const REPEATED_CURSOR_REASON = 'a connection cursor repeated';
+const PAGE_CAP_REASON = 'the forge read exceeded the page cap';
 const HEX_40 = /^[0-9a-f]{40}$/;
 
 /** A base ref name as the forge reports it: 1-255 of letters, digits, `.`, `_`, `/`, `-`, never a leading dash. */
@@ -277,7 +281,7 @@ export function parseMergeContextsPage(stdout: string): MergeContextsPageResult 
     return { kind: 'unreadable' };
   }
   if (pageInfo.hasNextPage && pageInfo.endCursor === null) {
-    return { kind: 'unknown', reason: 'pageInfo hasNextPage is true but endCursor is null' };
+    return { kind: 'unknown', reason: MISSING_CURSOR_REASON };
   }
   const rawNodes = (contexts as Record<string, unknown>).nodes;
   if (!Array.isArray(rawNodes)) {
@@ -309,7 +313,7 @@ export function parseReviewThreadsPage(stdout: string): MergeThreadsPageResult {
     return { kind: 'unreadable' };
   }
   if (pageInfo.hasNextPage && pageInfo.endCursor === null) {
-    return { kind: 'unknown', reason: 'pageInfo hasNextPage is true but endCursor is null' };
+    return { kind: 'unknown', reason: MISSING_CURSOR_REASON };
   }
   const rawNodes = (threads as Record<string, unknown>).nodes;
   if (!Array.isArray(rawNodes)) {
@@ -391,6 +395,7 @@ interface ContextsPaginationState {
   hasNext: boolean;
   cursor: string | null;
   firstPage: string | null;
+  usedCursors: Set<string>;
 }
 
 interface ThreadsPaginationState {
@@ -399,6 +404,35 @@ interface ThreadsPaginationState {
   cursor: string | null;
   unknown: boolean;
   firstPage: string | null;
+  usedCursors: Set<string>;
+}
+
+type PageApplyResult = 'ok' | 'changed' | 'repeated-cursor' | 'missing-cursor';
+
+function advanceCursor(
+  hasNext: boolean,
+  endCursor: string | null,
+  usedCursors: Set<string>,
+): { readonly kind: 'ok'; readonly cursor: string | null } | { readonly kind: 'repeated' | 'missing' } {
+  if (!hasNext) {
+    return { kind: 'ok', cursor: null };
+  }
+  if (endCursor === null) {
+    return { kind: 'missing' };
+  }
+  if (usedCursors.has(endCursor)) {
+    return { kind: 'repeated' };
+  }
+  usedCursors.add(endCursor);
+  return { kind: 'ok', cursor: endCursor };
+}
+
+function applyRefusal(result: Exclude<PageApplyResult, 'ok'>): ReadForgeMergeResult {
+  if (result === 'changed') {
+    return { outcome: 'unavailable', code: 'unknown', reason: 'a finished connection changed between pages' };
+  }
+  const reason = result === 'repeated-cursor' ? REPEATED_CURSOR_REASON : MISSING_CURSOR_REASON;
+  return { outcome: 'unavailable', code: 'unknown', reason };
 }
 
 function contextsPageSignature(page: MergeContextsPageResult & { kind: 'page' }): string {
@@ -466,38 +500,51 @@ function applyContextsPage(
   state: ContextsPaginationState,
   contextsByName: Map<string, MergeContextNode>,
   page: MergeContextsPageResult & { kind: 'page' },
-): boolean {
+): PageApplyResult {
   const signature = contextsPageSignature(page);
   if (!state.hasNext) {
-    return signature === state.firstPage;
+    return signature === state.firstPage ? 'ok' : 'changed';
+  }
+  const next = advanceCursor(page.hasNextPage, page.endCursor, state.usedCursors);
+  if (next.kind !== 'ok') {
+    return next.kind === 'repeated' ? 'repeated-cursor' : 'missing-cursor';
   }
   state.firstPage ??= signature;
   for (const node of page.nodes) {
     contextsByName.set(node.name, combineContextNodes(contextsByName.get(node.name), node));
   }
   state.hasNext = page.hasNextPage;
-  state.cursor = page.hasNextPage ? page.endCursor : null;
-  return true;
+  state.cursor = next.cursor;
+  return 'ok';
 }
 
 function applyThreadsPage(
   state: ThreadsPaginationState,
   page: MergeThreadsPageResult,
-): boolean {
+): PageApplyResult {
   if (!state.hasNext) {
-    return state.unknown || (page.kind === 'page' && threadsPageSignature(page) === state.firstPage);
+    return state.unknown || (page.kind === 'page' && threadsPageSignature(page) === state.firstPage)
+      ? 'ok'
+      : 'changed';
   }
   if (page.kind !== 'page') {
+    if (page.kind === 'unknown' && page.reason === MISSING_CURSOR_REASON) {
+      return 'missing-cursor';
+    }
     state.unknown = true;
     state.hasNext = false;
     state.cursor = null;
-    return true;
+    return 'ok';
+  }
+  const next = advanceCursor(page.hasNextPage, page.endCursor, state.usedCursors);
+  if (next.kind !== 'ok') {
+    return next.kind === 'repeated' ? 'repeated-cursor' : 'missing-cursor';
   }
   state.firstPage ??= threadsPageSignature(page);
   state.unresolved += page.unresolved;
   state.hasNext = page.hasNextPage;
-  state.cursor = page.hasNextPage ? page.endCursor : null;
-  return true;
+  state.cursor = next.cursor;
+  return 'ok';
 }
 
 function buildContextSnapshots(
@@ -572,17 +619,27 @@ export class GhForgeMergeReadAdapter implements ForgeMergeReadPort {
     }
 
     const contextsByName = new Map<string, MergeContextNode>();
-    const contexts: ContextsPaginationState = { hasNext: true, cursor: null, firstPage: null };
+    const contexts: ContextsPaginationState = {
+      hasNext: true,
+      cursor: null,
+      firstPage: null,
+      usedCursors: new Set<string>(),
+    };
     const threads: ThreadsPaginationState = {
       unresolved: 0,
       hasNext: true,
       cursor: null,
       unknown: false,
       firstPage: null,
+      usedCursors: new Set<string>(),
     };
     let meta: MergePrMetaPayload | null = null;
+    let pagesRead = 0;
 
     while (contexts.hasNext || threads.hasNext) {
+      if (pagesRead >= MAX_MERGE_READ_PAGES) {
+        return { outcome: 'unavailable', code: 'unknown', reason: PAGE_CAP_REASON };
+      }
       const budgetCheck = this.checkBudget(request.deadlineIso);
       if (!budgetCheck.ok) {
         return budgetCheck.result;
@@ -591,14 +648,18 @@ export class GhForgeMergeReadAdapter implements ForgeMergeReadPort {
       if (fetched.kind !== 'page') {
         return mapFetchFailure(fetched);
       }
+      pagesRead += 1;
       if (meta !== null && fetched.meta.liveHeadSha !== meta.liveHeadSha) {
         return { outcome: 'unavailable', code: 'unknown', reason: 'the head oid changed between pages' };
       }
       meta = fetched.meta;
-      const contextsSteady = applyContextsPage(contexts, contextsByName, fetched.contexts);
-      const threadsSteady = applyThreadsPage(threads, fetched.threads);
-      if (!contextsSteady || !threadsSteady) {
-        return { outcome: 'unavailable', code: 'unknown', reason: 'a finished connection changed between pages' };
+      const contextsResult = applyContextsPage(contexts, contextsByName, fetched.contexts);
+      if (contextsResult !== 'ok') {
+        return applyRefusal(contextsResult);
+      }
+      const threadsResult = applyThreadsPage(threads, fetched.threads);
+      if (threadsResult !== 'ok') {
+        return applyRefusal(threadsResult);
       }
     }
 

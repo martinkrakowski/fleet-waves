@@ -1862,7 +1862,7 @@ async function compactRecordListStore(
  * directory, so a nested store like `daemon/status.json` quarantines beside
  * itself.
  */
-function buildStateFileDescriptor(
+export function buildStateFileDescriptor(
   basename: string,
   inspect: (bytes: Buffer) => StateFileInspection,
   relativePath: string = basename,
