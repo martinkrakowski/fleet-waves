@@ -59,6 +59,9 @@ export const AGY_LANE_JOB_DEFAULT_LAUNCHER: readonly string[] = [
 /** A host name as a lock file name may spell it: 1 to 64 characters of `A-Za-z0-9._-`. */
 const HOST_NAME = /^[A-Za-z0-9._-]{1,64}$/;
 
+/** The only ssh binaries a job may use. */
+const SSH_BINARIES: readonly string[] = ['/usr/bin/ssh', '/bin/ssh'];
+
 /** Ceiling on any one-line script answer. */
 const SCRIPT_MAX_BYTES = 4096;
 
@@ -79,9 +82,7 @@ const RUN_TIMEOUT_MS = 30_000;
 /** A launched job has this many tenths of a second to write its pid file before the start answers without it. */
 const SIGN_OF_LIFE_TENTHS = 50;
 
-// ---------------------------------------------------------------------------
 // The scripts
-// ---------------------------------------------------------------------------
 
 /** `trusted DIR`: a real directory of this user, closed to group and other. */
 const TRUSTED_DIR = String.raw`trusted() {
@@ -105,10 +106,19 @@ const JOB_NAME_FUNCTION = String.raw`isjobname() {
 }
 `;
 
+/** `rootok`: the root of the job directory `$dir` is not there yet, or it is as private as a start demands. */
+const ROOT_CHECK = TRUSTED_DIR + String.raw`dir=$1; root=${'$'}{dir%/*}
+rootok() { if [ -e "$root" ] || [ -L "$root" ]; then trusted "$root"; fi; }
+`;
+
+/** `fresh DIR`: the start of this job is not yet so old that a read gives up on a job without a pid. */
+const FRESH_FUNCTION = String.raw`fresh() { read -r at rest < "$1/meta" && [ "$(date +%s)" -lt $((at + ${String(START_GRACE_SECONDS)})) ]; }
+`;
+
 /**
- * Prepare script. Arguments: root, job id, then the ssh config and
+ * Prepare script. Arguments: root, job id, the ssh binary, the ssh config and
  * ssh wrapper texts, then the launcher argv. Answers `MADE <trusted timeout>`
- * once the job directory exists with its two ssh files, or `EXISTS` (the
+ * once the job directory exists with its start time and two ssh files, or `EXISTS` (the
  * directory of this job id is already there, or another start of it was
  * faster — both before the lock and every other check), `NOSCOPE` or
  * `REFUSED`. A failure after its own `mkdir` removes that new directory. It
@@ -116,15 +126,14 @@ const JOB_NAME_FUNCTION = String.raw`isjobname() {
  * at most fifty, and no other directory.
  */
 const PREPARE_SCRIPT = TRUSTED_DIR + JOB_NAME_FUNCTION + String.raw`umask 077
-root=$1; id=$2; cfg=$3; wrap=$4; shift 4
+root=$1; id=$2; ssh=$3; cfg=$4; wrap=$5; shift 5
 dir=$root/$id
 if [ -e "$dir" ] || [ -L "$dir" ]; then echo EXISTS; exit 0; fi
 mkdir -p -- "$root" 2>/dev/null || { echo REFUSED; exit 0; }
 trusted "$root" || { echo REFUSED; exit 0; }
 tmo=; for t in /usr/bin/timeout /bin/timeout; do [ -x "$t" ] && { tmo=$t; break; }; done
 flk=; for t in /usr/bin/flock /bin/flock; do [ -x "$t" ] && { flk=$t; break; }; done
-ssh=; for t in /usr/bin/ssh /bin/ssh; do [ -x "$t" ] && { ssh=$t; break; }; done
-[ -n "$tmo" ] && [ -n "$flk" ] && [ -n "$ssh" ] || { echo REFUSED; exit 0; }
+[ -n "$tmo" ] && [ -n "$flk" ] && [ -x "$ssh" ] || { echo REFUSED; exit 0; }
 set -- "$@" true
 "$@" >/dev/null 2>&1 </dev/null || { echo NOSCOPE; exit 0; }
 n=0
@@ -140,6 +149,7 @@ done
 if ! mkdir -m 700 -- "$dir" 2>/dev/null; then echo EXISTS; exit 0; fi
 trap 'rm -rf -- "$dir"' EXIT
 trap 'exit 1' INT TERM HUP
+if ! { printf '%s %s\n' "$(date +%s)" "$id" > "$dir/meta.tmp" && mv -- "$dir/meta.tmp" "$dir/meta"; }; then echo REFUSED; exit 0; fi
 if ! mkdir -m 700 -- "$dir/bin" 2>/dev/null; then echo REFUSED; exit 0; fi
 printf '%s' "$cfg" > "$dir/ssh_config" || { echo REFUSED; exit 0; }
 printf '%s' "$wrap" > "$dir/bin/ssh" || { echo REFUSED; exit 0; }
@@ -148,13 +158,16 @@ trap - EXIT INT TERM HUP
 echo "MADE $tmo"`;
 
 /**
- * The body of the job itself: it records its pid, opens the staged request and
- * removes it, then execs the wall kill and the CLI. The host lock is a
+ * The body of the job itself: it records its pid, and only then looks at its
+ * start time. So a job that goes on had its pid in place before any read could
+ * give it up, and a job that comes up later runs nothing. It opens the staged
+ * request and removes it, then execs the wall kill and the CLI. The host lock is a
  * descriptor inherited from the launch script. Positional arguments after the
  * fixed three are the CLI argv.
  */
-const WRAPPER_TEXT = String.raw`d=$1; secs=$2; tmo=$3; shift 3
+const WRAPPER_TEXT = FRESH_FUNCTION + String.raw`d=$1; secs=$2; tmo=$3; shift 3
 { echo $$ > "$d/pid.tmp" && mv -- "$d/pid.tmp" "$d/pid"; } || exit 1
+fresh "$d" || exit 1
 exec <"$d/request" || exit 1
 rm -f -- "$d/request"
 exec "$tmo" -s KILL "$secs" "$@"
@@ -165,13 +178,13 @@ exec "$tmo" -s KILL "$secs" "$@"
  * background command: the launcher argv followed by the wrapper. Its order is
  * its safety. First everything that can refuse, under a trap that removes the
  * directory on any exit: the host lock (held from here on, so of two starts
- * exactly one goes on), the meta and the request on stdin. Then the traps are
+ * exactly one goes on), the request on stdin and the age of the start. Then the traps are
  * cleared. Then the launch, and nothing after it removes anything. The lock
  * descriptor passes to the job and is closed here at once. Answers `STARTED`
  * once the job has written its pid file, `NOSIGN` when it has not within the
  * bound, `BUSY` or `REFUSED`.
  */
-const LAUNCH_SCRIPT = String.raw`umask 077
+const LAUNCH_SCRIPT = FRESH_FUNCTION + String.raw`umask 077
 d=$1; lock=$2; shift 2
 trap 'rm -rf -- "$d"' EXIT
 trap 'exit 1' INT TERM HUP
@@ -179,10 +192,10 @@ flk=; for t in /usr/bin/flock /bin/flock; do [ -x "$t" ] && { flk=$t; break; }; 
 [ -n "$flk" ] && true 2>/dev/null >>"$lock" || { echo REFUSED; exit 0; }
 exec 9>>"$lock"
 "$flk" -n 9 || { echo BUSY; exit 0; }
-if ! { printf '%s %s\n' "$(date +%s)" "${'$'}{d##*/}" > "$d/meta.tmp" && mv -- "$d/meta.tmp" "$d/meta"; }; then echo REFUSED; exit 0; fi
 if ! { cat > "$d/request.tmp" && mv -- "$d/request.tmp" "$d/request"; }; then echo REFUSED; exit 0; fi
 PATH="$d/bin:$PATH"
 export PATH
+fresh "$d" || { echo REFUSED; exit 0; }
 trap - EXIT INT TERM HUP
 setsid "$@" >/dev/null 2>&1 </dev/null &
 exec 9>&-
@@ -194,7 +207,7 @@ done
 echo STARTED`;
 
 /** Result read. Answers `NOJOB`, `NORESULT`, `OVERSIZE`, `UNKNOWN` or `PRESENT` with the text on the next line. */
-const RESULT_READ_SCRIPT = String.raw`dir=$1
+const RESULT_READ_SCRIPT = ROOT_CHECK + String.raw`rootok || { echo UNKNOWN; exit 0; }
 if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then echo NOJOB; exit 0; fi
 if [ -L "$dir" ] || [ ! -d "$dir" ]; then echo UNKNOWN; exit 0; fi
 if [ ! -e "$dir/result" ] && [ ! -L "$dir/result" ]; then echo NORESULT; exit 0; fi
@@ -207,8 +220,8 @@ case $data in *"
 echo PRESENT
 printf '%s' "$data"`;
 
-/** Pid read: `NOW <sec>`, `START <sec>` (0 when the meta cannot be read), `PID alive|dead|none`. */
-const PID_READ_SCRIPT = String.raw`dir=$1
+/** Pid read: `NOW <sec>`, `START <sec>` (0 when the meta cannot be read), `PID alive|dead|none`; or `UNKNOWN`. */
+const PID_READ_SCRIPT = ROOT_CHECK + String.raw`rootok || { echo UNKNOWN; exit 0; }
 now=$(date +%s)
 echo "NOW $now"
 if [ -L "$dir" ] || [ ! -d "$dir" ]; then echo 'START 0'; echo 'PID none'; exit 0; fi
@@ -226,25 +239,35 @@ else
 fi`;
 
 /** Stop. Answers `NOJOB`, `HASRESULT`, `REQUESTED` or `UNKNOWN`; it only ever creates the file `stop`. */
-const STOP_SCRIPT = String.raw`dir=$1
+const STOP_SCRIPT = ROOT_CHECK + String.raw`rootok || { echo UNKNOWN; exit 0; }
 if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then echo NOJOB; exit 0; fi
 if [ -L "$dir" ] || [ ! -d "$dir" ]; then echo UNKNOWN; exit 0; fi
 if [ -f "$dir/result" ] && [ ! -L "$dir/result" ]; then echo HASRESULT; exit 0; fi
 if [ -e "$dir/result" ] || [ -L "$dir/result" ]; then echo UNKNOWN; exit 0; fi
 if printf '' > "$dir/stop.tmp" && mv -- "$dir/stop.tmp" "$dir/stop"; then echo REQUESTED; else echo UNKNOWN; fi`;
 
-/** Lists the names of the job directories directly under the root; nothing else is read. */
-const LIST_SCRIPT = String.raw`root=$1
-if [ -L "$root" ] || [ ! -d "$root" ]; then exit 0; fi
-find "$root" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null`;
+/**
+ * Latest script. Arguments: any path directly under the root, then the attempt id. Answers `LATEST <n>` with the
+ * highest number of that attempt's job directories, `NONE`, or `UNKNOWN` when the root cannot be trusted or listed.
+ */
+const LATEST_SCRIPT = ROOT_CHECK + JOB_NAME_FUNCTION + String.raw`rootok || { echo UNKNOWN; exit 0; }
+[ -e "$root" ] || { echo NONE; exit 0; }
+[ -r "$root" ] && [ -x "$root" ] || { echo UNKNOWN; exit 0; }
+best=
+for d in "$root/agy-job-$2-r"*; do
+  [ -d "$d" ] && [ ! -L "$d" ] && isjobname "${'$'}{d##*/}" && [ "$attempt" = "$2" ] || continue
+  if [ -z "$best" ] || [ "$rev" -gt "$best" ]; then best=$rev; fi
+done
+if [ -n "$best" ]; then echo "LATEST $best"; else echo NONE; fi`;
+
+/** Says whether a job directory is there: `EXISTS` or `NONE`. */
+const EXISTS_SCRIPT = String.raw`if [ -e "$1" ] || [ -L "$1" ]; then echo EXISTS; else echo NONE; fi`;
 
 /** Removes exactly one job directory; only the ssh check calls this on its own refusal. */
 const REMOVE_SCRIPT = String.raw`dir=$1
 if rm -rf -- "$dir" 2>/dev/null; then echo REMOVED; else echo REFUSED; fi`;
 
-// ---------------------------------------------------------------------------
 // The contracts
-// ---------------------------------------------------------------------------
 
 /** Why a start refused. Every refusal is a typed result, never a named error. */
 export type AgyLaneJobStartRefusal =
@@ -293,6 +316,12 @@ export interface AgyLaneJobLocator {
   readonly dispatchRevision: number;
 }
 
+/** `absent` only after a listing that worked; a failed one, or an unusable answer, is `unknown`. */
+export type AgyLaneJobLatestResult =
+  | { readonly outcome: 'found'; readonly job: AgyLaneJobLocator }
+  | { readonly outcome: 'absent' }
+  | { readonly outcome: 'unknown' };
+
 export interface DetachedAgyLaneJobsOptions {
   /** Absolute root holding every job directory of this installation. */
   readonly root: string;
@@ -302,7 +331,7 @@ export interface DetachedAgyLaneJobsOptions {
   readonly env?: Readonly<Record<string, string>>;
   /** The launcher argv that gives the job a process scope of its own. */
   readonly launcherArgv?: readonly string[];
-  /** The ssh binary the job's private wrapper execs. */
+  /** The ssh binary the job's private wrapper execs: exactly `/usr/bin/ssh` or `/bin/ssh`. */
   readonly sshBin: string;
   /** The user ssh config the job's private config includes. */
   readonly sshUserConfig: string;
@@ -311,9 +340,7 @@ export interface DetachedAgyLaneJobsOptions {
   readonly timeoutMs?: number;
 }
 
-// ---------------------------------------------------------------------------
 // Shared reads
-// ---------------------------------------------------------------------------
 
 function hasControlCharacter(value: string): boolean {
   for (let index = 0; index < value.length; index += 1) {
@@ -330,15 +357,7 @@ function safeAbsolutePath(value: unknown): value is string {
   );
 }
 
-function validCliArgv(value: unknown): value is readonly string[] {
-  return (
-    Array.isArray(value) && value.length >= 1 && value.length <= 16 &&
-    safeAbsolutePath(value[0]) &&
-    value.every((part) => typeof part === 'string' && part.length > 0 && part.length <= 4096 && !hasControlCharacter(part))
-  );
-}
-
-function validLauncherArgv(value: unknown): value is readonly string[] {
+function validArgv(value: unknown): value is readonly string[] {
   return (
     Array.isArray(value) && value.length >= 1 && value.length <= 16 &&
     value.every((part) => typeof part === 'string' && part.length > 0 && part.length <= 4096 && !hasControlCharacter(part))
@@ -374,13 +393,16 @@ function launcherOf(options: DetachedAgyLaneJobsOptions): readonly string[] {
   return options.launcherArgv === undefined ? AGY_LANE_JOB_DEFAULT_LAUNCHER : options.launcherArgv;
 }
 
+/** The job id a plain selector names, or null; any other key is ignored. */
+function idOf(plain: Readonly<Record<string, unknown>> | null): string | null {
+  return plain === null ? null : agyLaneJobId(plain.attemptId, plain.dispatchRevision);
+}
+
 function directoryOf(options: DetachedAgyLaneJobsOptions, id: string): string {
   return `${options.root}/${id}`;
 }
 
-// ---------------------------------------------------------------------------
 // Start
-// ---------------------------------------------------------------------------
 
 interface PlannedStart {
   readonly id: string;
@@ -403,25 +425,21 @@ function requestTooLarge(request: unknown): boolean {
 }
 
 /**
- * Everything a start decides before anything runs: the job id, the serialised
+ * Everything a start decides before anything runs: the serialised
  * request with its digest, the host whose lock the job takes, the wall seconds
  * and the two private ssh files. The request is read once through the domain's
  * own codec, so a hostile accessor never reaches the scripts.
  */
 function planStart(
   options: DetachedAgyLaneJobsOptions,
-  input: AgyLaneJobStartInput,
+  id: string,
+  request: unknown,
 ): PlannedStart | AgyLaneJobStartRefusal {
-  const plain = snapshotPlainDataRecord(input);
-  if (plain === null) return 'invalid-request';
-  const id = agyLaneJobId(plain.attemptId, plain.dispatchRevision);
-  if (id === null) return 'invalid-request';
-  if (typeof plain.request !== 'object' || plain.request === null) return 'invalid-request';
-  if (!safeAbsolutePath(options.root) || !validCliArgv(options.cliArgv) || !validLauncherArgv(launcherOf(options))) {
-    return 'invalid-options';
-  }
-  const text = encodeAgyLaneJobRequest(plain.request as AgyLaneJobRequestInput);
-  if (text === null) return requestTooLarge(plain.request) ? 'request-too-large' : 'invalid-request';
+  if (typeof request !== 'object' || request === null) return 'invalid-request';
+  if (!validArgv(options.cliArgv) || !safeAbsolutePath(options.cliArgv[0])) return 'invalid-options';
+  if (!validArgv(launcherOf(options)) || !SSH_BINARIES.includes(options.sshBin)) return 'invalid-options';
+  const text = encodeAgyLaneJobRequest(request as AgyLaneJobRequestInput);
+  if (text === null) return requestTooLarge(request) ? 'request-too-large' : 'invalid-request';
   const decoded = decodeAgyLaneJobRequest(text, types.isProxy);
   if (decoded === null) return 'invalid-request';
   const { hostName, start } = decoded;
@@ -455,7 +473,7 @@ function planStart(
 function prepareArgv(options: DetachedAgyLaneJobsOptions, planned: PlannedStart): readonly string[] {
   return [
     'sh', '-c', PREPARE_SCRIPT, 'fleet-agy-job-prepare',
-    options.root, planned.id, planned.ssh.config.text, planned.ssh.wrapper.text,
+    options.root, planned.id, options.sshBin, planned.ssh.config.text, planned.ssh.wrapper.text,
     ...launcherOf(options),
   ];
 }
@@ -481,6 +499,23 @@ function timeoutBinOf(line: string): string | null {
   return !timeout.includes(' ') && safeAbsolutePath(timeout) ? timeout : null;
 }
 
+/** The answer to a start that cannot go on: `exists` when the job is there all the same, so it is never read as refused. */
+async function refusalOrExists(
+  executor: CommandExecutorPort,
+  options: DetachedAgyLaneJobsOptions,
+  id: string,
+  reason: AgyLaneJobStartRefusal,
+): Promise<AgyLaneJobStartResult> {
+  const directory = directoryOf(options, id);
+  const run = await executor.run(
+    ['sh', '-c', EXISTS_SCRIPT, 'fleet-agy-job-exists', directory],
+    runOptions(options, SCRIPT_MAX_BYTES),
+  );
+  if (runFailed(run)) return { outcome: 'unknown' };
+  if (run.stdout === 'EXISTS\n') return { outcome: 'exists', id, directory };
+  return run.stdout === 'NONE\n' ? { outcome: 'refused', reason } : { outcome: 'unknown' };
+}
+
 /**
  * Starts one job, or refuses. The directory of this job id is checked before
  * the lock and every other check, so a second start of a running job answers
@@ -497,8 +532,12 @@ export async function startAgyLaneJob(
 ): Promise<AgyLaneJobStartResult> {
   const unknown: AgyLaneJobStartResult = { outcome: 'unknown' };
   try {
-    const planned = planStart(options, input);
-    if (typeof planned === 'string') return { outcome: 'refused', reason: planned };
+    const plain = snapshotPlainDataRecord(input);
+    const id = idOf(plain);
+    if (plain === null || id === null) return { outcome: 'refused', reason: 'invalid-request' };
+    if (!safeAbsolutePath(options.root)) return { outcome: 'refused', reason: 'invalid-options' };
+    const planned = planStart(options, id, plain.request);
+    if (typeof planned === 'string') return await refusalOrExists(executor, options, id, planned);
     const prepare = await executor.run(prepareArgv(options, planned), runOptions(options, SCRIPT_MAX_BYTES));
     if (runFailed(prepare)) return unknown;
     const word = strictAnswerLine(prepare.stdout);
@@ -530,9 +569,7 @@ export async function startAgyLaneJob(
   }
 }
 
-// ---------------------------------------------------------------------------
 // Read
-// ---------------------------------------------------------------------------
 
 type ResultRead =
   | { readonly state: 'job-absent' }
@@ -604,8 +641,7 @@ export async function readAgyLaneJob(
 ): Promise<AgyLaneJobReadResult> {
   const unknown: AgyLaneJobReadResult = { outcome: 'unknown' };
   try {
-    const plain = snapshotPlainDataRecord(job);
-    const id = plain === null ? null : agyLaneJobId(plain.attemptId, plain.dispatchRevision);
+    const id = idOf(snapshotPlainDataRecord(job));
     if (id === null || !safeAbsolutePath(options.root)) return unknown;
     const directory = directoryOf(options, id);
     const first = await readResultFile(executor, options, directory);
@@ -629,9 +665,7 @@ export async function readAgyLaneJob(
   }
 }
 
-// ---------------------------------------------------------------------------
 // Stop and the latest job of one attempt
-// ---------------------------------------------------------------------------
 
 /** Creates the file `stop` in the directory of a job, but only for a job that has no result. */
 export async function requestAgyLaneJobStop(
@@ -640,8 +674,7 @@ export async function requestAgyLaneJobStop(
   job: AgyLaneJobSelector,
 ): Promise<AgyLaneJobStopResult> {
   try {
-    const plain = snapshotPlainDataRecord(job);
-    const id = plain === null ? null : agyLaneJobId(plain.attemptId, plain.dispatchRevision);
+    const id = idOf(snapshotPlainDataRecord(job));
     if (id === null || !safeAbsolutePath(options.root)) return { outcome: 'unknown' };
     const run = await executor.run(
       ['sh', '-c', STOP_SCRIPT, 'fleet-agy-job-stop', directoryOf(options, id)],
@@ -662,24 +695,22 @@ export async function latestAgyLaneJobOf(
   executor: CommandExecutorPort,
   options: DetachedAgyLaneJobsOptions,
   attemptId: unknown,
-): Promise<AgyLaneJobLocator | null> {
-  if (typeof attemptId !== 'string' || !safeAbsolutePath(options.root)) return null;
+): Promise<AgyLaneJobLatestResult> {
+  const first = agyLaneJobId(attemptId, 0);
+  if (first === null || !safeAbsolutePath(options.root)) return { outcome: 'unknown' };
   try {
     const run = await executor.run(
-      ['sh', '-c', LIST_SCRIPT, 'fleet-agy-job-list', options.root],
-      runOptions(options, 64 * 1024),
+      ['sh', '-c', LATEST_SCRIPT, 'fleet-agy-job-latest', directoryOf(options, first), String(attemptId)],
+      runOptions(options, SCRIPT_MAX_BYTES),
     );
-    if (runFailed(run)) return null;
-    let best: AgyLaneJobLocator | null = null;
-    for (const name of run.stdout.split('\n')) {
-      const parts = parseAgyLaneJobId(name);
-      if (parts === null || parts.attemptId !== attemptId) continue;
-      if (best === null || parts.dispatchRevision > best.dispatchRevision) {
-        best = { id: name, directory: directoryOf(options, name), dispatchRevision: parts.dispatchRevision };
-      }
-    }
-    return best;
+    if (runFailed(run)) return { outcome: 'unknown' };
+    if (run.stdout === 'NONE\n') return { outcome: 'absent' };
+    const answer = /^LATEST (\d{1,16})\n$/.exec(run.stdout);
+    const id = answer === null ? null : `${first.slice(0, -1)}${answer[1]}`;
+    const parts = parseAgyLaneJobId(id);
+    if (id === null || parts === null) return { outcome: 'unknown' };
+    return { outcome: 'found', job: { id, directory: directoryOf(options, id), dispatchRevision: parts.dispatchRevision } };
   } catch {
-    return null;
+    return { outcome: 'unknown' };
   }
 }
