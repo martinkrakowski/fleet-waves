@@ -1,0 +1,291 @@
+#!/bin/bash -p
+# gate-sandbox: run one acceptance command in a restricted file and process view.
+#
+#   bin/gate-sandbox <command> [args...]        (started in the worktree)
+#
+# Takes a check slot through the configured slot program (bin/gate-slot), keeps holding it as the
+# parent, and runs the command as a child inside bubblewrap. The view starts empty: only what the
+# configuration lists exists in it, plus the worktree, a private home and a private /tmp.
+# The contract, the configuration and the limits are in docs/runbooks/gate-sandbox.md.
+#
+# NOT COMPLETE: the network is the caller's own. Until that is closed this is not a boundary.
+#
+# Exit codes: the command's own (128 plus the signal when a signal ended it); 2 for a call without
+# a command; and 75 with the slot program's fixed line as the last line on stderr when the command
+# never started or the view ended without reporting a result. That is never a result of the command.
+# The line before it gives the reason. The runbook lists the few codes from outside the command.
+#
+# -p: bash then ignores BASH_ENV and functions from the environment, which could replace the
+# constants below.
+set -uo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+LC_ALL=C
+
+# No variable, option or argument changes these four. The test replaces them in a copy.
+readonly CONFIG=/etc/fleet-v2/gate-sandbox.conf
+readonly OWNER=0
+readonly TOP=/
+readonly BWRAP=/usr/bin/bwrap
+
+refuse() {
+  echo "gate-sandbox: $1" >&2
+  echo 'gate-slot: no slot within the wait limit' >&2
+  exit 75
+}
+
+# within <path> <folder>: the path is the folder or lies below it.
+within() { [[ $1 == "$2" || $1 == "${2%/}"/* ]]; }
+
+# trusted <file>: a plain file which, like every folder above it, belongs to OWNER and is writable by
+# its owner only. So no other user can change or replace it. A link fails too: its mode is 777.
+trusted() {
+  local at=$1 seen
+  [[ -f $at ]] || return 1
+  while :; do
+    seen=$(stat -c '%u %a' -- "$at") || return 1
+    [[ ${seen% *} == "$OWNER" ]] && (( (8#${seen#* } & 8#022) == 0 )) || return 1
+    [[ $at != "$TOP" ]] || return 0
+    [[ $at != / ]] || return 1
+    at=${at%/*}
+    at=${at:-/}
+  done
+}
+
+plain_path() { # <what> <path>
+  [[ $2 =~ ^(/[A-Za-z0-9._@+-]+)+$ && ! $2 =~ /\.\.?(/|$) ]] || refuse "$1: not a plain absolute path"
+}
+
+# pin <path>: opens the path, leaves the descriptor in `pinned`, and refuses unless the object that
+# is now open is a plain file or a folder at exactly this path. A link anywhere in the path gives
+# another name. The view is made from the descriptor, so a later swap of the path changes nothing.
+# `pins` lists the descriptors bubblewrap is told to show. It closes exactly those, so any other one
+# must stay out of the list: an open folder would lead the command out of the view.
+pin() {
+  local fd at=$1
+  [[ ! -d $1 ]] || at=$1/. # opens nothing but a folder, so it cannot wait on a pipe
+  { exec {fd}<"$at"; } 2>/dev/null || refuse "$1 cannot be opened"
+  at=/proc/$$/fd/$fd
+  [[ $(readlink -- "$at") == "$1" ]] || refuse "$1 is reached through a link or was moved"
+  [[ -f $at || -d $at ]] || refuse "$1 is neither a file nor a folder"
+  pinned=$fd
+}
+
+# add_mount <ro|rw|install-rw> <path>: checks one listed path and adds it to the view, or refuses.
+# An install-rw path is always checked and added only for the install command.
+add_mount() {
+  local mode=$1 p=$2 r
+  plain_path "$mode $p" "$p"
+  for r in /dev /sys /proc; do
+    ! within "$p" "$r" || refuse "$p must stay absent"
+  done
+  [[ $p != /tmp ]] || refuse "$p must stay absent"
+  # Sockets of host services live here; one plain file (a resolver file, say) may be listed.
+  for r in /run /var /snap; do
+    ! within "$p" "$r" || [[ $mode == ro && -f $p && ! -L $p ]] || refuse "$p must stay absent"
+  done
+  ! within "$home" "$p" || refuse "$p holds the home folder"
+  for r in "${trees[@]}" "$scratch"; do
+    ! within "$p" "$r" && ! within "$r" "$p" || refuse "$p overlaps the worktrees or the scratch folder"
+  done
+  # bubblewrap follows links on the way to a destination and creates a missing one. Inside a folder
+  # that others can change, that could lead out of the view, so nothing is placed inside another.
+  for r in ${shown[@]+"${shown[@]}"}; do
+    [[ $p == "$r" ]] || ! within "$p" "$r" || refuse "$p lies below the listed $r"
+  done
+  [[ -e $p || -L $p ]] || refuse "$p does not exist"
+  if [[ -L $p ]]; then
+    [[ $mode == ro ]] || refuse "$p is a link and cannot be writable"
+    mounts+=(--symlink "$(readlink -- "$p")" "$p")
+    return
+  fi
+  pin "$p"
+  [[ $mode != install-rw || $installing == yes ]] || return 0
+  pins+=("$pinned")
+  if [[ $mode == ro ]]; then
+    mounts+=(--ro-bind-fd "$pinned" "$p")
+  else
+    mounts+=(--bind-fd "$pinned" "$p")
+  fi
+  shown+=("$p")
+}
+
+slot='' view_path='' scratch=''
+trees=() lines=() install=() mounts=() settings=() pins=() shown=()
+pinned='' installing=no
+
+read_config() {
+  local word rest name
+  trusted "$CONFIG" || refuse "$CONFIG must be a plain file that only its required owner can change"
+  while read -r word rest || [[ -n $word ]]; do
+    case $word in
+      '' | '#'*) ;;
+      slot) slot=$rest ;;
+      path) view_path=$rest ;;
+      scratch) scratch=$rest ;;
+      worktrees) trees+=("$rest") ;;
+      ro | rw | install-rw) lines+=("$word $rest") ;;
+      install) read -ra install <<< "$rest" ;;
+      env | set)
+        name=${rest%% *}
+        [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || refuse "$word: not a variable name"
+        if [[ $word == set ]]; then
+          settings+=(--setenv "$name" "${rest#"$name"}")
+          settings[-1]=${settings[-1]# }
+        elif [[ -n ${!name+x} ]]; then
+          settings+=(--setenv "$name" "${!name}")
+        fi
+        ;;
+      *) refuse "$CONFIG: unknown line '$word'" ;;
+    esac
+  done < "$CONFIG"
+
+  [[ -n $slot && -n $view_path && -n $scratch && ${#trees[@]} -gt 0 ]] ||
+    refuse "$CONFIG needs the lines slot, path, scratch and worktrees"
+  trusted "$slot" && [[ -x $slot ]] || refuse 'the slot program must be a program that only the required owner can change'
+  [[ $view_path =~ ^/[^:]*(:/[^:]*)*$ ]] || refuse 'path: every part must be an absolute folder'
+  plain_path scratch "$scratch"
+  [[ -d $scratch && -w $scratch && $(realpath -- "$scratch") == "$scratch" ]] || refuse 'the scratch folder is not usable'
+  for rest in "${trees[@]}"; do
+    plain_path worktrees "$rest"
+    ! within "$scratch" "$rest" || refuse 'the scratch folder lies in the worktrees'
+  done
+}
+
+# slot_ready: the setup errors of the slot program end with 2, which reads like a failed command.
+# Find them before it starts.
+slot_ready() {
+  local value file dir=${FLEET_V2_GATE_LOCK_DIR:-/tmp}
+  for value in "${FLEET_V2_GATE_SLOTS:-8}" "${FLEET_V2_GATE_POLL_SECONDS:-10}" "${FLEET_V2_GATE_WAIT_MAX_SECONDS:-600}"; do
+    [[ $value =~ ^[1-9][0-9]*$ ]] || refuse 'a setting of the slot program is not a positive integer'
+  done
+  type -P flock >/dev/null || refuse 'flock is not installed'
+  [[ -d $dir && -w $dir ]] || refuse 'the lock folder of the slot program is not usable'
+  for file in "$dir"/fleet-v2-gate-slot.*; do
+    [[ ! -e $file || -w $file ]] || refuse 'a lock file of the slot program is not writable'
+  done
+}
+
+# The worktree is the current folder and must be a direct child of a listed folder. Its .git file
+# must exist, but what that file says decides nothing here.
+find_worktree() {
+  local r
+  tree=$(pwd -P) || refuse 'the current folder is not readable'
+  for r in "${trees[@]}"; do
+    [[ ${tree%/*} != "$r" ]] || { plain_path worktree "$tree"; [[ -f $tree/.git && ! -L $tree/.git ]] && return; }
+  done
+  refuse 'the current folder is not a linked worktree directly below a listed folder'
+}
+
+[[ $# -gt 0 ]] || { echo 'usage: gate-sandbox <command> [args...]' >&2; exit 2; }
+home=$(getent passwd "$EUID" | cut -d: -f6)
+user=$(id -un) || refuse 'the user has no name'
+plain_path 'the home folder' "$home"
+read_config
+find_worktree
+
+# First pass: take the slot. The slot program replaces this process and starts it again with the
+# slot held, so everything below is the parent that owns the slot.
+if [[ $1 != --slot-held ]]; then
+  self=$(realpath -- "${BASH_SOURCE[0]}")
+  [[ -r $self && -x $self ]] || refuse 'the wrapper is not executable'
+  slot_ready
+  shopt -s execfail
+  exec "$slot" "$self" --slot-held "$@"
+  refuse 'the slot program did not start'
+fi
+shift
+[[ $# -gt 0 ]] || refuse 'called without a command'
+
+[[ ${#install[@]} -ne $# || "${install[*]@Q}" != "${*@Q}" ]] || installing=yes
+for line in ${lines[@]+"${lines[@]}"}; do
+  read -r mode path <<< "$line"
+  add_mount "$mode" "$path"
+done
+pin "$tree"
+tree_fd=$pinned
+pins+=("$tree_fd")
+
+[[ -x $BWRAP ]] || refuse 'bubblewrap is not installed'
+
+# A killed wrapper cannot clean up. Its folder is old and its lock is free: remove it.
+clear_folder() { chmod -R u+rwX -- "$1" 2>/dev/null; rm -rf -- "$1"; }
+while IFS= read -r -d '' old; do
+  ( exec 7<"$old/lock" && flock -n 7 && clear_folder "$old" ) 2>/dev/null
+done < <(find "$scratch" -maxdepth 1 -type d -name 'gate-sandbox.*' -user "$EUID" -mmin +5 -print0 2>/dev/null)
+
+own=$(mktemp -d "$scratch/gate-sandbox.XXXXXX") || refuse 'no temporary folder'
+child=''
+stop() {
+  trap '' TERM INT HUP
+  [[ -n $child ]] || refuse 'stopped before the command started'
+  kill -s KILL "$child" 2>/dev/null
+  wait "$child" 2>/dev/null
+  exit "$1"
+}
+trap 'clear_folder "$own"' EXIT
+trap 'stop 143' TERM
+trap 'stop 130' INT
+trap 'stop 129' HUP
+exec {own_lock}>"$own/lock" && flock -n "$own_lock" || refuse 'the temporary folder cannot be locked'
+mkdir "$own/tmp" "$own/home" || refuse 'no temporary folder'
+# read_git <file>: copies the worktree's .git file through the open worktree, without following a
+# link or waiting on a pipe. It is only read and compared. Showing it read-only would need a
+# destination inside the worktree, which another process could turn into a link.
+read_git() {
+  dd if="/proc/$$/fd/$tree_fd/.git" of="$own/$1" iflag=nofollow,nonblock bs=4096 count=1 status=none 2>/dev/null &&
+    [[ $(stat -c %s -- "$own/$1") -lt 4096 ]]
+}
+same_git() { read_git git.now && cmp -s -- "$own/git.first" "$own/git.now"; }
+read_git git.first || refuse 'the .git file of the worktree is not readable'
+pin "$own/tmp"
+pins+=("$pinned")
+mounts=(--bind-fd "$pinned" /tmp ${mounts[@]+"${mounts[@]}"})
+pin "$own/home"
+pins+=("$pinned")
+mounts=(--bind-fd "$pinned" "$home" "${mounts[@]}")
+
+view=(
+  --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
+  --die-with-parent --new-session
+  --clearenv "${settings[@]}"
+  --setenv PATH "$view_path" --setenv HOME "$home" --setenv TMPDIR /tmp
+  --setenv USER "$user" --setenv LOGNAME "$user" --setenv SHELL /bin/sh
+  --setenv FLEET_V2_GATE_SLOT "${FLEET_V2_GATE_SLOT:-}"
+  --proc /proc --dev /dev
+  "${mounts[@]}"
+  --bind-fd "$tree_fd" "$tree"
+  --remount-ro / --chdir "$tree"
+  --json-status-fd 3
+)
+
+# enter <command...>: replaces the calling subshell with the view. Only the standard streams, the
+# status file (3) and the pinned objects stay open, and bubblewrap closes those
+# before the command starts. The slot and the files the caller had open are closed here.
+enter() {
+  local fd
+  exec 3>"$own/status" || exit 1
+  for fd in /proc/self/fd/*; do
+    fd=${fd##*/}
+    (( fd <= 3 )) || [[ " ${pins[*]} " == *" $fd "* ]] || exec {fd}>&-
+  done
+  exec "$BWRAP" "${view[@]}" -- "$@"
+}
+
+# The trial: the same view, once, with a command that only looks the tool up. A tool that the
+# configured path does not hold is a fault of the view, not of the worktree.
+( enter /bin/sh -c 'case $1 in */*) ;; *) command -v -- "$1" >/dev/null || { echo "gate-sandbox: $1 is not in the view" >&2; exit 1; } ;; esac' sh "$1" ) </dev/null >/dev/null ||
+  refuse 'the trial start failed'
+same_git || refuse 'the .git file of the worktree changed before the command'
+: > "$own/status" || refuse 'no temporary folder'
+
+# Job control gives the child default signal handling; a plain background job would ignore INT.
+set -m
+( enter /bin/sh -c 'exec "$@"' sh "$@" ) <&0 &
+child=$!
+wait "$child" 2>/dev/null
+code=$?
+child=''
+[[ $(< "$own/status") =~ \"exit-code\":\ *([0-9]+) ]] || refuse "the sandbox ended without a result (code $code)"
+code=${BASH_REMATCH[1]}
+same_git || refuse "the .git file of the worktree changed while the command ran (code $code)"
+exit "$code"
