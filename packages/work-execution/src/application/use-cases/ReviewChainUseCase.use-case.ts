@@ -31,6 +31,7 @@ import type { ChainRecord } from '../../domain/chain-records.js';
 import { isZonedIsoDateTime } from '../../domain/conductor-halt.js';
 import type { AttemptRecord } from '../../domain/execution-records.js';
 import type { TelemetryHashInput } from '../../domain/run-telemetry-ids.js';
+import { decideConductorReviewOutcome } from '../../domain/lane-run-decider.js';
 import type { LaneRunRecord } from '../../domain/lane-run-records.js';
 import { MERGE_QUEUE_TERMINAL_STATES } from '../../domain/merge-queue-records.js';
 import type { MergeQueueEntryRecord } from '../../domain/merge-queue-records.js';
@@ -513,6 +514,11 @@ export function aggregateLinkReceipts(links: readonly ChainLinkReceiptInput[]): 
   }
 }
 
+
+/** A link passes by its stored result and its counts; the projection itself is listed as stored. */
+function isPassedLink(link: ChainLinkReceiptProjection): boolean {
+  return link.result === 'pass' && link.findings.blocker === 0 && link.findings.major === 0;
+}
 
 export interface ReviewChainDependencies {
   readonly chains: ChainRepositoryPort;
@@ -1088,7 +1094,10 @@ export class ReviewChainUseCase implements ReviewChainPort {
 
   // ---------- the chain receipt ----------
 
-  /** The chain's combined receipt for the pinned request id, mapped into this port's codes. */
+  /**
+   * The chain's combined receipt for the pinned request id, mapped into this port's codes. The word `failed` stays
+   * failed; any other verdict is the outcome of the shared severity rule, so a blocker or a major is never a pass.
+   */
   private async findChainReceipt(
     command: { readonly projectId: string; readonly chainName: string },
     requestId: string,
@@ -1128,7 +1137,8 @@ export class ReviewChainUseCase implements ReviewChainPort {
     if (receipt.kind !== 'pre-merge' || receipt.candidateHeadSha !== headSha || receipt.requestId !== requestId) {
       return { outcome: 'fail', fail: unknownWith('verdict-unknown') };
     }
-    return { outcome: 'found', receiptId: receipt.receiptId, reviewerModel: receipt.reviewerModel, verdict: receipt.verdict };
+    const verdict = receipt.verdict === 'failed' ? 'failed' : decideConductorReviewOutcome(receipt).outcome;
+    return { outcome: 'found', receiptId: receipt.receiptId, reviewerModel: receipt.reviewerModel, verdict };
   }
 
   // ---------- complete ----------
@@ -1181,7 +1191,7 @@ export class ReviewChainUseCase implements ReviewChainPort {
       return aggregateFailureOf(aggregate.reason);
     }
     const links: readonly ChainLinkReceiptProjection[] = aggregate.links;
-    const passed = receipt.verdict === 'passed' && links.every((link) => link.result === 'pass');
+    const passed = receipt.verdict === 'passed' && links.every(isPassedLink);
     return {
       outcome: 'completed',
       requestId: pin.requestId,

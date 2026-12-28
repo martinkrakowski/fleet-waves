@@ -535,6 +535,12 @@ export interface ConductorPolicy {
   readonly reviewSeatUnavailableWindowMinutes?: number;
   /** Whether a head's code review runs in the same step as its brief check, whatever the brief check says; default false. */
   readonly codeReviewBesideBriefCheck?: boolean;
+  /**
+   * Whether a review after a fix round may keep some new findings on earlier lines as follow-ups; default false.
+   * No review uses it yet. Remove the key before rolling back to a build that does not know it: that
+   * build refuses the whole installation as invalid because of the unknown key.
+   */
+  readonly convergingReviews?: boolean;
   readonly premergeMode?: ConductorPremergeMode;
   /**
    * CB41: how many CI-fix rounds a run gets when its required CI fails only on non-test quality
@@ -569,6 +575,12 @@ export interface ConductorPolicy {
    * build refuses the whole installation as invalid because of the unknown key.
    */
   readonly reviewQueueCap?: boolean;
+  /**
+   * Whether the conductor may rerun the failed CI jobs of a run once; default false.
+   * Nothing reads it yet. Remove the key before rolling back to a build that does not know it: that
+   * build refuses the whole installation as invalid because of the unknown key.
+   */
+  readonly ciRerunFailedOnce?: boolean;
   readonly orchestratorTick?: ConductorOrchestratorTickPolicy;
   readonly reaper?: ConductorReaperPolicy;
   /** C2: how the conductor treats approved work orders that never get a run. */
@@ -605,6 +617,20 @@ export interface ConductorWorkOrdersPolicy {
 /** The effective `policy.conductor.workOrders` block: every field present. */
 export interface ResolvedConductorWorkOrdersPolicy {
   readonly approvedTtlMinutes: number;
+}
+
+/**
+ * The v2 `policy.conductor.watchLogs` block as written; absent fields default. The installation
+ * file does not accept the key yet, so no file carries the block.
+ */
+export interface ConductorWatchLogsPolicy {
+  /** Whether the conductor keeps the watch logs of its runs; default false. */
+  readonly enabled?: boolean;
+}
+
+/** The effective `policy.conductor.watchLogs` block: every field present. */
+export interface ResolvedConductorWatchLogsPolicy {
+  readonly enabled: boolean;
 }
 
 /**
@@ -727,6 +753,8 @@ export interface ResolvedConductorPolicy {
   readonly reviewSeatUnavailableWindowMinutes: number;
   /** Whether a head's code review runs in the same step as its brief check (default false). */
   readonly codeReviewBesideBriefCheck: boolean;
+  /** Whether a review after a fix round may keep some new findings on earlier lines as follow-ups (default false); not used yet. */
+  readonly convergingReviews: boolean;
   readonly premergeMode: ConductorPremergeMode;
   /** CB41: the CI-fix round budget (0..2, default 1). */
   readonly ciFixRounds: number;
@@ -744,9 +772,18 @@ export interface ResolvedConductorPolicy {
   readonly detachedReviews: boolean;
   /** Whether new starts are capped while too many reviews are unfinished (default false); not read yet. */
   readonly reviewQueueCap: boolean;
+  /** Whether the failed CI jobs of a run may be rerun once (default false); not read yet. */
+  readonly ciRerunFailedOnce: boolean;
   readonly orchestratorTick: ResolvedConductorOrchestratorTickPolicy;
   readonly reaper: ResolvedConductorReaperPolicy;
   readonly workOrders: ResolvedConductorWorkOrdersPolicy;
+  /**
+   * Whether the conductor keeps the watch logs of its runs (default off); not read yet. Every
+   * resolved policy answers the block, but it is not one of the data fields of the policy: the
+   * installation file does not accept the key yet, and the data of a resolved policy is pinned
+   * field by field by the fixtures that state it.
+   */
+  readonly watchLogs: ResolvedConductorWatchLogsPolicy;
   /** Whether new starts open automatically for approved work orders (default off); not read yet. */
   readonly autoStart: ResolvedConductorAutoStartPolicy;
 }

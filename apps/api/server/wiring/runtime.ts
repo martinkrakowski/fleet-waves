@@ -115,6 +115,8 @@ const WATCHED = [
   "owner-questions.json",
   "owner-items.json",
   "orchestrators.json",
+  "lane-plans.json",
+  "merge-records.json",
 ];
 
 async function statWatchedFile(
