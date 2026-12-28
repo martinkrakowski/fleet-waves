@@ -779,6 +779,49 @@ describe('runPullAgent kept start results', () => {
     await expect(readFile(entryFile(jobId))).rejects.toBeDefined();
   });
 
+  it('ends after the 65-second wait when a start never settles', async () => {
+    vi.useFakeTimers();
+    const timerSpy = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const jobId = 'attempt-1.p1';
+      const launch = vi.fn(
+        () =>
+          new Promise<{ outcome: 'started'; sessionId: string; reason: null }>(() => undefined),
+      );
+      const cancel = encodeCancelFrame({ jobId, leaseId: `lease-${jobId}`, epoch: 1, reason: 'operator' });
+      let pulls = 0;
+      const running = runShadowStart(
+        (request) => {
+          if (!request.url.endsWith('/runner/v1/leases')) return undefined;
+          pulls += 1;
+          if (pulls === 2) return reply(200, lines([cancel]));
+          return undefined;
+        },
+        { shadowLauncher: { launch } },
+        jobId,
+      );
+      await vi.waitFor(() => expect(launch).toHaveBeenCalledTimes(1));
+      // The job loop gives the cancelled start its one-second kill grace before it ends.
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.waitFor(() =>
+        expect(timerSpy.mock.calls.some((call) => call[1] === 65_000)).toBe(true),
+      );
+      let ended = false;
+      void running.then(() => {
+        ended = true;
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ended).toBe(false);
+      await vi.advanceTimersToNextTimerAsync();
+      const result = await running;
+      expect(result.code).toBe(0);
+      expect(resultJobIds(result.requests)).toEqual([]);
+    } finally {
+      timerSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps the exit codes with the switch on', async () => {
     // A pull that fails exits 1.
     const failing = await runShadowStart((request, n) =>

@@ -30,6 +30,8 @@ export const EXIT_UNDELIVERED = 3;
 export const DEFAULT_MAX_JOBS = 100_000;
 export const MAX_MAX_JOBS = 1_000_000;
 const QUEUE_SIZE = 64;
+/** A start takes up to 10 s for git and 50 s for the session; shutdown waits no longer than their sum. */
+const SETTLED_TIMEOUT_MS = 65_000;
 
 export interface PullAgentOptions {
   readonly configPath: string;
@@ -132,6 +134,24 @@ function reportingOutbox(outbox: StartResultOutbox, report: (line: string) => vo
 }
 
 /**
+ * Waits for the starts to settle, but no longer than the bound. A launcher that never answers cannot keep the
+ * agent alive after the job loop has ended.
+ */
+async function waitForSettled(task: Promise<void>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      task,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
  * Runs the pull agent: validates the server URL and the credential first (exit 1 before any request when
  * either is unusable), then pulls and runs read-class jobs until the loop ends. Exit 0 means the loop ended
  * normally or on a signal; 1 means unusable setup or a transport failure. The credential never appears in
@@ -207,8 +227,8 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
           return answer;
         },
       };
-      // A start takes up to 10 s for git and 50 s for the session. A start that takes longer still gets its
-      // result written before the last pass, rather than being abandoned and lost when the agent exits.
+      // A start that finishes within the bound gets its result written before the last pass. One that never
+      // finishes cannot hold shutdown open past the bound.
       waitSettled = (): Promise<void> => recorded.settled();
       delivery.start();
       finishDelivery = (): Promise<void> => delivery.stop(5_000);
@@ -286,8 +306,9 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
       clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
       maxJobs,
     });
-    // Whatever ended the loop, a start still in progress gets its result on disk before the last pass.
-    if (waitSettled !== undefined) await waitSettled();
+    // Whatever ended the loop, a start still in progress gets its result on disk before the last pass, within
+    // the shutdown bound.
+    if (waitSettled !== undefined) await waitForSettled(waitSettled(), SETTLED_TIMEOUT_MS);
     if (finishDelivery !== undefined) await finishDelivery();
     if (signalled) return 0;
     if (transport.failed?.() === true) return EXIT_UNDELIVERED;
