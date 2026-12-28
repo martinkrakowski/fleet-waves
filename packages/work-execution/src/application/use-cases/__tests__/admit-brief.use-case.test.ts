@@ -512,6 +512,23 @@ describe('AdmitBriefUseCase work on base', () => {
     });
   });
 
+  it('reports unknown when a brief names nothing to check, while admission stays without a warning', async () => {
+    const findTestTitles = vi.fn(async () => ({ status: 'read' as const, titles: [] }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: null }));
+    const { useCase } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+    for (const dispatch of ['', 'not a brief at all', request.dispatch]) {
+      expect(await useCase.reportWorkOnBase(reportRequest(dispatch))).toEqual({
+        outcome: 'unknown',
+        reason: 'work-on-base-check-unreadable',
+      });
+    }
+    const admitted = await useCase.execute(request);
+    expect(admitted).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+    expect(admitted).not.toHaveProperty('warnings');
+    expect(findTestTitles).not.toHaveBeenCalled();
+    expect(mergedUnitOrder).not.toHaveBeenCalled();
+  });
+
   it('says by name when the base could not be read', async () => {
     const unreadableTitles = withWorkOnBase(
       vi.fn(async () => ({ status: 'unreadable' as const })),
