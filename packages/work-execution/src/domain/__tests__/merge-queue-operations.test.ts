@@ -10,6 +10,7 @@ import type { MergeEnqueueInput } from '../merge-queue-operations.js';
 import {
   MERGE_QUEUE_ENTRY_VERSION,
   MERGE_QUEUE_ENTRY_V2_VERSION,
+  orderMergeQueue,
   readMergeQueueEntryRecord,
 } from '../merge-queue-records.js';
 import type { MergeQueueEntryRecord } from '../merge-queue-records.js';
@@ -226,6 +227,28 @@ describe('decideMergeEnqueue', () => {
     if (second.outcome === 'duplicate') {
       expect(second.record.entryId).toBe(first.record.entryId);
       expect(second.entries).toEqual(first.entries);
+    }
+  });
+
+  it('an adopt entry is ordered and deduplicated like a cli entry', () => {
+    const cli = makeEntry({ pullRequest: 8, headOid: HEAD_B, enqueuedAtIso: '2026-11-01T09:00:00.000Z' });
+    const created = decideMergeEnqueue([cli], input({ enqueuedBy: 'adopt' }));
+    expect(created.outcome).toBe('created');
+    if (created.outcome !== 'created') {
+      return;
+    }
+    expect(created.record.enqueuedBy).toBe('adopt');
+    expect(created.record.supersedes).toBeNull();
+    expectAllValid(created.entries);
+
+    const ordered = orderMergeQueue(created.entries);
+    expect(ordered.map((entry) => entry.entryId)).toEqual([cli.entryId, created.record.entryId]);
+
+    const second = decideMergeEnqueue(created.entries, input({ enqueuedBy: 'adopt' }));
+    expect(second.outcome).toBe('duplicate');
+    if (second.outcome === 'duplicate') {
+      expect(second.record.entryId).toBe(created.record.entryId);
+      expect(second.entries).toEqual(created.entries);
     }
   });
 

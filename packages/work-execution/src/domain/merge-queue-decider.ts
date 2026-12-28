@@ -776,7 +776,10 @@ function classifyContext(
     return isPremergeGreen(fact, name, policy) ? 'green' : 'failed';
   }
   if (fact.state === 'missing') {
-    if (name === 'premerge' && entry.tier === 2 && entry.enqueuedBy === 'update') {
+    if (
+      name === 'premerge' && entry.tier === 2 &&
+      (entry.enqueuedBy === 'update' || entry.enqueuedBy === 'adopt')
+    ) {
       return 'defer-carry';
     }
     // F223B7: an adopted entry below Tier 2 has no receipt to carry; the premerge status is posted again.

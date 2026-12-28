@@ -64,6 +64,19 @@ const PROJECT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const VERDICTS: readonly string[] = ['ok', 'fail', 'unknown'];
 const REQUEST_LIMITS = { maxDepth: 5, maxKeys: INVARIANT_IDS.length, maxArrayLength: INVARIANT_IDS.length, maxNodes: 1024, maxStringLength: 16_384 } as const;
 const ATTENTION_OK: readonly string[] = ['raised', 'refreshed', 'reopened'];
+/** The closed set of doctor notification failure codes allowed in an attention item. */
+const NOTIFY_FAILURE_CODES: ReadonlySet<string> = new Set([
+  'not-configured',
+  'invalid-input',
+  'token-file-unreadable',
+  'token-empty',
+  'timeout',
+  'transport-failed',
+  'unauthorized',
+  'rejected',
+  'server-error',
+  'unreachable',
+]);
 
 export interface DiagnoseInvariantFailureDependencies {
   readonly diagnosis: DoctorDiagnosisPort;
@@ -229,6 +242,16 @@ function refuse(reasonCode: DiagnoseInvariantFailureRefusalReason): DiagnoseInva
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** Only closed codes from a refused doctor notification result; anything else is `unknown`. */
+function closedNotifyFailureCode(result: unknown): string {
+  return isRecord(result) &&
+    result.outcome === 'refused' &&
+    typeof result.reasonCode === 'string' &&
+    NOTIFY_FAILURE_CODES.has(result.reasonCode)
+    ? result.reasonCode
+    : 'unknown';
 }
 
 function stringList(value: unknown, max: number): readonly string[] | null {
@@ -438,12 +461,12 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
       if (notice.needsSave && !closingSaved) {
         continue;
       }
-      const sent = await this.notifyAdvisory(pass, notice.notification, closing);
-      if (!sent && notice.recovered) {
+      const delivery = await this.notifyAdvisory(pass, notice.notification, closing);
+      if (!delivery.sent && notice.recovered) {
         await this.raiseAdvisoryAttention(
           pass,
           notice.notification.invariantId as InvariantId,
-          `${notice.notification.invariantId}: recovered; the recovery notice could not be sent.`,
+          `${notice.notification.invariantId}: recovered; the recovery notice could not be sent (${delivery.reasonCode}).`,
           closing,
         );
       }
@@ -1054,17 +1077,17 @@ export class DiagnoseInvariantFailureUseCase implements DiagnoseInvariantFailure
     pass: AdvisoryPass,
     notification: DoctorNotification,
     deadlineIso: string = pass.validated.deadlineIso,
-  ): Promise<boolean> {
+  ): Promise<{ readonly sent: true } | { readonly sent: false; readonly reasonCode: string }> {
     const notifier = this.deps.notifier;
     if (notifier === undefined || typeof notifier.notify !== 'function') {
-      return true;
+      return { sent: true };
     }
     const sent = await this.call(deadlineIso, () => notifier.notify!(notification));
     if (sent.kind === 'ok' && isRecord(sent.value) && sent.value.outcome === 'sent') {
-      return true;
+      return { sent: true };
     }
     pass.counters.notifyFailures += 1;
-    return false;
+    return { sent: false, reasonCode: sent.kind === 'ok' ? closedNotifyFailureCode(sent.value) : 'unknown' };
   }
 
   private finish(counters: Counters): DiagnoseInvariantFailureResult {
