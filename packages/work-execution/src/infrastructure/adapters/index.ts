@@ -159,6 +159,7 @@ export * from "./OptimizerPlanFileAdapter.adapter.js";
 export * from "./OrchestratorModelDeadline.helper.js";
 export * from "./OrchestratorScratchWorktree.helper.js";
 export * from "./OrchestratorSnapshotSourceAdapter.adapter.js";
+export * from "./OrchestratorUnitFacts.helper.js";
 export * from "./OrphanPullRequestNoticeAdapter.adapter.js";
 export * from "./OtlpHttpRunTelemetryAdapter.adapter.js";
 export * from "./OtlpHttpTransport.helper.js";
