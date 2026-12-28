@@ -297,6 +297,8 @@ const EXACT_PAYLOAD_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
   'questions expire': new Set(),
   'questions acknowledge': new Set(['positional', 'by']),
   'questions wait': new Set(['positional', 'max', 'interval']),
+  // `forge sync` reads exactly these two flags; the handler decodes them.
+  'forge sync': new Set(['project', 'pr']),
 };
 
 /** Refuse a key outside the command's list; the message never echoes the key or a value. */
@@ -1320,6 +1322,7 @@ Commands:
   attempt dispatch|reconcile|stop|collect|usage|fix|next-seat|accept|auto-merge|cancel-prepared|explain
   forge execute
   forge threads list|reply|resolve --repository owner/repo --pull-request-number <n> [--thread-id <id>] [--body-file <path>] [--yes]
+  forge sync [--project <id>] [--pr <owner/repo>#<n>]
   evidence request-verification|record-verification|request-review|record-review|disposition|assess|inspect
   knowledge capture-notes|check-claim|decide|publish|propose-context|select-context|candidates|record-reuse|supersede
   decisions report --consumer knowledge-ranking

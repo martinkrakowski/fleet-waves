@@ -474,6 +474,7 @@ bounded_contexts:
           - BackfillPlanLinksUseCase
           - ReadWorkBoardUseCase
           - ReadBoardLaneUseCase
+          - RecordForgeObservationUseCase
           - WatchLaneRunUseCase
           - LabelLaneRunParkUseCase
           - RefreshLaneRunSeatPlanUseCase
@@ -582,6 +583,7 @@ bounded_contexts:
             - BackfillPlanLinksPort
             - ReadWorkBoardPort
             - ReadBoardLanePort
+            - RecordForgeObservationPort
             - WatchLaneRunPort
             - LabelLaneRunParkPort
             - RefreshLaneRunSeatPlanPort
@@ -766,6 +768,7 @@ bounded_contexts:
       ReadOwnerTodoPort: "Read the owner's to-do list: open owner items and unreferenced open owner questions gathered through the consumer-side read port, lane sources reported as not read; an unread source gives an incomplete list, never an empty one; it writes nothing."
       ReadWorkBoardPort: "Read the work board in one pass: gather every board source through the read ports, map each store record to its typed board fact or skip the record and mark its source not-read with a reason (quarantined, unavailable, not-configured), then derive the board; a malformed request, clock, policy or slot budget is a typed refusal, and no forge transport is ever invoked."
       ReadBoardLanePort: "Read one lane of the work board: gather the board facts, derive the board, resolve one reference (a full plan reference, a former lane id, or a work order reference) and return what the lane waits for and unblocks; an absent lane is not-found with the board's source readings, a short or ambiguous reference is refused with the full references it could mean, a malformed request, reference or board is a typed refusal that never echoes the reference, and no forge transport is ever invoked."
+      RecordForgeObservationPort: "Read the forge once for one named active project, every active project or one pull request: save one observation per project and repository under the store's compare-and-set, record each merge seen for the first time, and close or reopen the merge owner items of pull requests seen closed or open; an unreadable forge is stored as unavailable, never as an empty read, an overtaken sync ends on the newest stored observation, and anything left undone is reported as a fixed problem code."
       ReadSeatAssignmentsPort: "Read, read-only, one work order's implementer seat assignments and review seats: every attempt as a first-pass or fix row with its seat, tool, model, variant, agent, billing (mismatched cost class surfaced per §3.5.8, never a guessed figure) and active cooling, and a review row only where a receipt or request exists at the attempt's candidate head; the reviewer-never-implementer model-family check is reported as pass, conflict or unknown and never treated as a pass on an unknown; an unreadable store or unknown work order is a typed refusal and nothing is ever written or invoked."
       OwnerItemsReadPort: "Read open owner items and owner questions from the coordination context as board facts, each read reported as read or not-read with a reason; a truncated or malformed supplier answer is not-read, never a partial list."
       DeclareLaneActivityPort: "Record one `plan declare` (work-board plan §3.5): the declared and lapse times come from the injected clock, never the body; the store keeps every declaration and the board judges lapse; a declaration is display-only, clears no guard and never creates a PR link; an unknown step or outcome is a typed refusal, never a guess."
