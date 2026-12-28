@@ -38,6 +38,8 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor release-start --request <file> --tier <1|2> --notes <file> --repository-path <abs dir> [--batch-id <unit>]... [--hold <code>]
        fleet-v2 conductor release-start --drop <workOrderId>
        fleet-v2 conductor review-job run --job <abs dir> --request-id <id> --attempt <id> --head <sha> --kind <kind> --digest <sha256>
+       fleet-v2 conductor seat-health list
+       fleet-v2 conductor seat-health clear <key>|--all
        fleet-v2 conductor status --summary
        fleet-v2 conductor status --parked-holds
        fleet-v2 conductor takeover --run <runId> [--yes --handover <abs file>]
@@ -115,6 +117,14 @@ arguments, the digest and the job's record, makes the same review request a
 pass makes and records only the outcome kind and fixed codes in the job's exit
 file (not a review result; only the receipt decides). It exits 0 when an exit
 was recorded, 1 when refused or not recorded and 2 on a usage error.
+
+conductor seat-health list prints the seat keys marked as refused by their provider and writes
+nothing. A key is <provider>|<tool>@<host>; quote it for the shell. conductor seat-health clear
+removes the mark of one key, or of every key with --all, records when, so older refusals never
+mark it again, and resolves its attention item. It takes no lease and is safe while the driver runs.
+It prints one JSON document, exits 0 when done or with --all when nothing is marked, 1 when the key
+is not marked, the store cannot be read or written, or the marks are cleared but an attention item
+stayed open (items is unresolved), and 2 on a usage error or without a durable state directory.
 
 conductor status --summary is read-only: it counts what the unfinished runs are doing now,
 in total and per host: coding (a model session is started), checking (collect, gate, review,
@@ -279,6 +289,12 @@ describe('conductor subcommand table', () => {
   it('looks up takeover and takeover-close in the subcommand table', () => {
     expect(findConductorSubcommand('takeover')?.name).toBe('takeover');
     expect(findConductorSubcommand('takeover-close')?.name).toBe('takeover-close');
+  });
+
+  it('looks up seat-health between review-job and status', () => {
+    const names = CONDUCTOR_SUBCOMMANDS.map((entry) => entry.name);
+    const at = names.indexOf('seat-health');
+    expect(names.slice(at - 1, at + 2)).toEqual(['review-job', 'seat-health', 'status']);
   });
 
   it('lists the two new subcommands in the help', () => {
