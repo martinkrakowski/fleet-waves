@@ -1150,6 +1150,8 @@ export interface PolicySection {
   /** How large one work unit should be, by tier; an absent field keeps the shipped default. */
   readonly unitSize?: UnitSizePolicy;
   readonly dispatch?: DispatchPolicy;
+  /** Absent means off (`DEFAULT_ALERTS_POLICY`); read it through `resolveAlertsPolicy`. */
+  readonly alerts?: AlertsPolicy;
 }
 
 /** The optional `policy.dispatch` block as written. */

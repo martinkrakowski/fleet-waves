@@ -7,6 +7,45 @@ import {
   readAlertsPolicyBlock,
   resolveAlertsPolicy,
 } from '../alerts-policy.js';
+import { parseInstallation } from '../parse.js';
+import { isFleetInstallationV2, writeInstallationV2 } from '../write.js';
+
+/** A minimal valid v2 installation file that carries only the given `policy`. */
+function v2FileWithPolicy(policy: object): unknown {
+  return {
+    schemaVersion: 2,
+    hosts: {
+      here: {
+        transport: 'local',
+        worktreeRoot: '/srv/fleet/worktrees',
+        roles: ['orchestrator', 'lane-runner'],
+        runner: { kind: 'opencode', port: 46111 },
+      },
+    },
+    forge: { mode: 'none' },
+    policy,
+  };
+}
+
+const fullAlertsBlock = {
+  enabled: true,
+  runsStoppedWaitMinutes: 15,
+  signoffWaitMinutes: 20,
+  signoffOverdueMinutes: 45,
+  conductorQuietMinutes: 5,
+  trainQuietMinutes: 10,
+  agyQuietMinutes: 25,
+  joinWindowMinutes: 30,
+  reminderMinutes: 180,
+  solvedClearMinutes: 5,
+  maxMessagesPerHour: 2,
+  quietHoursStart: 23,
+  quietHoursEnd: 7,
+  morningLineHour: 9,
+  timeZone: 'Europe/London',
+  clearEndedAttentionItems: true,
+  suppressExpiredWorkOrderItems: true,
+};
 
 describe('policy.alerts', () => {
   it('defaults to disabled when policy.alerts is absent or malformed', () => {
@@ -168,6 +207,80 @@ describe('policy.alerts', () => {
       expect(spy).toHaveBeenCalledTimes(1);
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  it('parses policy.alerts at the installation parse boundary and keeps absent off by default', () => {
+    const parsed = parseInstallation(v2FileWithPolicy({ alerts: fullAlertsBlock }));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok || !isFleetInstallationV2(parsed.installation)) {
+      return;
+    }
+    expect(parsed.installation.policy?.alerts).toEqual(fullAlertsBlock);
+    expect(resolveAlertsPolicy(parsed.installation.policy)).toEqual(fullAlertsBlock);
+
+    const withoutAlerts = parseInstallation(v2FileWithPolicy({ dispatch: { holdOnRedBase: true } }));
+    expect(withoutAlerts.ok).toBe(true);
+    if (!withoutAlerts.ok || !isFleetInstallationV2(withoutAlerts.installation)) {
+      return;
+    }
+    expect(withoutAlerts.installation.policy?.alerts).toBeUndefined();
+    expect(resolveAlertsPolicy(withoutAlerts.installation.policy)).toEqual(DEFAULT_ALERTS_POLICY);
+    expect(resolveAlertsPolicy(withoutAlerts.installation.policy).enabled).toBe(false);
+
+    const noPolicy = parseInstallation(v2FileWithPolicy({}));
+    expect(noPolicy.ok).toBe(true);
+    if (!noPolicy.ok || !isFleetInstallationV2(noPolicy.installation)) {
+      return;
+    }
+    expect(noPolicy.installation.policy?.alerts).toBeUndefined();
+    expect(resolveAlertsPolicy(noPolicy.installation.policy).enabled).toBe(false);
+  });
+
+  it('refuses malformed policy.alerts at the installation parse boundary without echoing values', () => {
+    const marker = 'XYZZY_SENTINEL_VALUE';
+    const cases: ReadonlyArray<readonly [unknown, readonly string[]]> = [
+      [marker, ['policy.alerts: must be an object']],
+      [null, ['policy.alerts: must be an object']],
+      [{ XYZZY_key: marker }, ['policy.alerts: unknown key']],
+      [{ enabled: marker }, ['policy.alerts.enabled: must be a boolean']],
+      [
+        { maxMessagesPerHour: marker },
+        ['policy.alerts.maxMessagesPerHour: must be an integer from 1 to 60'],
+      ],
+      [{ timeZone: 'XYZZY/Not_A_Zone' }, ['policy.alerts.timeZone: must be a valid IANA time zone']],
+      [
+        { enabled: true, timeZone: '../etc', XYZZY_extra: 1 },
+        ['policy.alerts: unknown key', 'policy.alerts.timeZone: must be a valid IANA time zone'],
+      ],
+    ];
+    for (const [alerts, errors] of cases) {
+      const result = parseInstallation(v2FileWithPolicy({ alerts }));
+      expect(result).toEqual({ ok: false, errors });
+      expect(JSON.stringify(result)).not.toContain('XYZZY');
+    }
+  });
+
+  it('round-trips policy.alerts through serializeInstallation and parseInstallation', () => {
+    for (const block of [fullAlertsBlock, { enabled: true, timeZone: 'UTC' }, {}]) {
+      const first = parseInstallation(v2FileWithPolicy({ alerts: block }));
+      expect(first.ok).toBe(true);
+      if (!first.ok || !isFleetInstallationV2(first.installation)) {
+        return;
+      }
+      const text = writeInstallationV2(first.installation);
+      const written = JSON.parse(text) as { policy: { alerts: Record<string, unknown> } };
+      expect(Object.keys(written.policy.alerts)).toStrictEqual(
+        ALERTS_POLICY_KEYS.filter((key) => Object.hasOwn(block, key)),
+      );
+      expect(written.policy.alerts).toEqual(block);
+      const second = parseInstallation(JSON.parse(text));
+      expect(second).toEqual(first);
+      if (!second.ok || !isFleetInstallationV2(second.installation)) {
+        return;
+      }
+      expect(second.installation.policy?.alerts).toEqual(block);
+      expect(writeInstallationV2(second.installation)).toBe(text);
     }
   });
 });

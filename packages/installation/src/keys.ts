@@ -403,6 +403,7 @@ export const POLICY_KEYS: readonly string[] = freezeKeys<PolicySection>()([
   'daemon',
   'unitSize',
   'dispatch',
+  'alerts',
 ]);
 
 export const FORBIDDEN_ROUTE_KEYS: readonly string[] = freezeKeys<ForbiddenRouteRule>()([
