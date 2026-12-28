@@ -1697,8 +1697,84 @@ describe('ensureSavedPatch', () => {
     });
     expect(everything(env)).toEqual(before);
     expect(read(env, 'a.txt')).toBe('one\n');
-    // The forward patch is never tried on a tree that is not clean.
-    expect(rec.calls.some((argv) => argv.includes('apply') && !argv.includes('--check'))).toBe(false);
+    // The forward patch is never tried on a tree that is not clean: the proof takes the patch out
+    // of a temporary index, never into the worktree.
+    expect(rec.calls.some((argv) => argv.includes('apply') && argv[argv.indexOf('apply') + 1] === '--')).toBe(false);
+  });
+
+  it('applies a patch once, also when two calls overlap', async () => {
+    const env = await saved(committing());
+    const inner = new LocalExecutor();
+    let writes = 0;
+    const executor: CommandExecutorPort = {
+      async run(argv, options) {
+        if (argv.includes('apply') && argv[argv.indexOf('apply') + 1] === '--') {
+          writes += 1;
+          if (writes === 1) {
+            // The other call gets the time to reach its own write before this one runs, so both
+            // calls read the same clean tree.
+            const deadline = Date.now() + 1500;
+            while (writes < 2 && Date.now() < deadline) {
+              await new Promise((resolve) => setTimeout(resolve, 5));
+            }
+          }
+        }
+        return inner.run(argv, options);
+      },
+    };
+    const ws = workspaceOver(executor);
+    const answers = await Promise.all([
+      ws.ensureSavedPatch(savedRequest(env)),
+      ws.ensureSavedPatch(savedRequest(env)),
+    ]);
+    expect(answers).toEqual([{ outcome: 'applied' }, { outcome: 'applied' }]);
+    expect(read(env, 'a.txt')).toBe('one\ntwo\n');
+    // Only one call writes the patch: the other reads the tree the first one left behind.
+    expect(writes).toBe(1);
+  });
+
+  it('does not take an unrelated edit for the patch', async () => {
+    const env = committing({ 'keep.txt': 'keep\nold1\nold2\nkeep\n' });
+    // The patch takes the two old lines out of the file.
+    put(env, 'keep.txt', 'keep\nkeep\n');
+    await savePatchOf(env);
+    // The tree holds the same two lines next to each other and an edit of its own below them: a
+    // reverse check is satisfied by that, but the tree does not hold the patch.
+    put(env, 'keep.txt', 'keep\nkeep\nmine\n');
+    expect(git(env.worktree, 'apply', '--check', '-R', savedRequest(env).patchPath)).toBe('');
+    const before = everything(env);
+    expect(await workspaceOver(local()).ensureSavedPatch(savedRequest(env))).toEqual({
+      outcome: 'refused',
+      reason: 'patch-does-not-apply',
+    });
+    expect(everything(env)).toEqual(before);
+  });
+
+  it('answers unknown when the status output is not a list of records', async () => {
+    const env = await saved(committing());
+    const malformed = new Recording(new LocalExecutor(), (argv) =>
+      argv.includes('status') ? { exitCode: 0, signal: null, stdout: '\0', stderr: '' } : null,
+    );
+    expect(await workspaceOver(malformed).ensureSavedPatch(savedRequest(env))).toEqual({
+      outcome: 'unknown',
+      reason: 'status-unanswered',
+    });
+    expect(read(env, 'a.txt')).toBe('one\n');
+
+    // The status of a worktree that is adopted is read the same way.
+    const own = setup();
+    git(own.clone, 'worktree', 'add', '-q', own.worktree, BRANCH);
+    expect(
+      await workspaceOver(malformed).createWorktreeFromRef({
+        clonePath: own.clone,
+        worktreeRoot: own.root,
+        worktreePath: own.worktree,
+        branchName: BRANCH,
+        expectedHead: own.head,
+        recordedHost: HOST,
+        adoptExisting: true,
+      }),
+    ).toEqual({ outcome: 'unknown', reason: 'status-unanswered' });
   });
 
   it('refuses a patch path of the wrong shape with no command run', async () => {

@@ -21,7 +21,12 @@ import { isProtectedParkBranchName, isSafeParkBranchName } from '../../domain/pa
 import { validateRecordedHost } from '../../domain/relaunch-plan-validation.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { readCommittedPathCover } from './CommittedPathCover.helper.js';
-import { checkCloneConfigTrusted, pinnedLocalGitArgv } from './GitClonePinning.helper.js';
+import {
+  CLONE_GIT_CONFIG_PINS,
+  CLONE_LOCAL_GIT_ENV_VARS,
+  checkCloneConfigTrusted,
+  pinnedLocalGitArgv,
+} from './GitClonePinning.helper.js';
 import { resolvePhysicalPath } from './ResolvePhysicalPath.helper.js';
 import { RECOVERY_GIT_CONFIG } from './WorkspaceAdapter.adapter.js';
 
@@ -158,11 +163,57 @@ const FILTER_DRIVER_KEYS = '^filter\\..*\\.(clean|smudge|process)$';
 const NUMSTAT_RECORD = /^(?:\d+|-)\t(?:\d+|-)\t([\s\S]+)$/;
 const nulList = (stdout: string): string[] => stdout.split('\0').filter((entry) => entry !== '');
 
-/** The paths a `git apply --numstat -z` names (a renamed file by its new name), or null when a record is not one. */
+/** The paths a `git apply --numstat -z` answer names, or null when the answer is not one. */
 function numstatPaths(stdout: string): string[] | null {
-  const paths = nulList(stdout).map((record) => NUMSTAT_RECORD.exec(record)?.[1]);
-  return paths.every((entry): entry is string => entry !== undefined) ? paths : null;
+  if (stdout === '') {
+    return [];
+  }
+  // Every record of a `-z` answer ends with a NUL. An answer without one is not an answer, and a
+  // record that is not a line count and a path is not a path either: a partial list would let a
+  // patch look for fewer files than it holds.
+  if (!stdout.endsWith('\0')) {
+    return null;
+  }
+  const paths: string[] = [];
+  for (const record of stdout.slice(0, -1).split('\0')) {
+    const path = NUMSTAT_RECORD.exec(record)?.[1];
+    if (path === undefined || path === '') {
+      return null;
+    }
+    paths.push(path);
+  }
+  return paths;
 }
+
+/** The status codes git prints in the two columns of a porcelain record. */
+const STATUS_CODES = ' MADRCUT?!';
+/**
+ * The records a porcelain status lists, or null when its output is not one at all: an empty answer
+ * is a clean tree, every other answer is a list of NUL-terminated records of two status codes, a
+ * space and a path. Output that does not have that shape is not an answer, so a tree whose status
+ * is uncertain is never taken for a clean one.
+ */
+function statusRecords(stdout: string): string[] | null {
+  if (stdout === '') {
+    return [];
+  }
+  if (!stdout.endsWith('\0')) {
+    return null;
+  }
+  const records = stdout.slice(0, -1).split('\0');
+  for (const record of records) {
+    if (
+      record.length < 4 ||
+      record[2] !== ' ' ||
+      !STATUS_CODES.includes(record[0]) ||
+      !STATUS_CODES.includes(record[1])
+    ) {
+      return null;
+    }
+  }
+  return records;
+}
+
 const INSTALL_ARGV = (path: string): string[] => [
   'sh',
   '-c',
@@ -173,6 +224,33 @@ const INSTALL_ARGV = (path: string): string[] => [
   'install',
   '--immutable',
 ];
+
+/**
+ * One saved patch at a time per worktree, in this process. Two calls that overlap would both read a
+ * clean tree and both pass the forward check, and the second one would write the same lines a second
+ * time. The calls of one worktree wait for each other here, so the second one reads the tree the
+ * first left behind.
+ */
+const patchLocks = new Map<string, Promise<void>>();
+
+async function withPatchLock<T>(key: string, action: () => Promise<T>): Promise<T> {
+  const previous = patchLocks.get(key) ?? Promise.resolve();
+  let release: () => void = () => undefined;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chain = previous.then(() => held);
+  patchLocks.set(key, chain);
+  await previous;
+  try {
+    return await action();
+  } finally {
+    release();
+    if (patchLocks.get(key) === chain) {
+      patchLocks.delete(key);
+    }
+  }
+}
 
 export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
   constructor(private readonly options: WorktreeRecreateAdapterOptions) {}
@@ -710,61 +788,176 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
    * patch nor the state it applies to is refused and nothing is written.
    *
    * The status of the tree decides which check may answer: a tree that lists nothing is clean, so the patch is
-   * applied as `applySavedPatch` does; a tree that lists something holds edits of its own, so only the reverse
-   * check may answer and the forward patch is never tried (a patch can apply twice).
+   * applied as `applySavedPatch` does; a tree that lists something holds edits of its own, so the forward patch is
+   * never tried there (a patch can apply twice) and only the proof that the patch is already there may answer.
+   *
+   * One call at a time holds the worktree, so two calls that overlap cannot both write the patch.
    */
   async ensureSavedPatch(request: SavedPatchRequest): Promise<{ readonly outcome: 'applied' } | Refused | Unknown> {
     try {
-      const { worktreePath, patchPath } = request;
       const opened = await this.openSavedPatch(request);
       if (opened.outcome !== 'open') {
         return opened;
       }
       const { executor } = opened;
-      const listed = await this.readStatusRecords(executor, worktreePath);
-      if (listed === null) {
-        return unknown('status-unanswered');
+      // The lock is held on the physical worktree, so two names of one worktree wait for each other.
+      const physical = await resolvePhysicalPath(executor, request.worktreePath, PROBE_TIMEOUT_MS);
+      if (physical === null) {
+        return unknown('path-unresolved');
       }
-      const git = (args: readonly string[]) =>
-        executor.run(pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, 'apply', ...args, '--', patchPath]), {
-          timeoutMs: GIT_TIMEOUT_MS,
-        });
-      if (listed.length > 0) {
-        return await this.patchAlreadyApplied(git);
-      }
-      const check = await git(['--check']);
-      if (unanswered(check)) {
-        return unknown('apply-check-unanswered');
-      }
-      if (check.exitCode !== 0) {
-        return await this.patchAlreadyApplied(git);
-      }
-      const applied = await git([]);
-      if (unanswered(applied)) {
-        return unknown('apply-unanswered');
-      }
-      if (applied.exitCode !== 0) {
-        return refused('git-refused');
-      }
-      const reverse = await git(['--check', '-R']);
-      if (unanswered(reverse)) {
-        return unknown('verify-unanswered');
-      }
-      return reverse.exitCode === 0 ? { outcome: 'applied' } : refused('patch-not-applied');
+      return await withPatchLock(physical, async () => {
+        const listed = await this.readStatusRecords(executor, request.worktreePath);
+        if (listed === null) {
+          return unknown('status-unanswered');
+        }
+        if (listed.length > 0) {
+          return await this.patchAlreadyApplied(executor, request);
+        }
+        const check = await this.applyPatchCommand(executor, request, ['--check']);
+        if (unanswered(check)) {
+          return unknown('apply-check-unanswered');
+        }
+        if (check.exitCode !== 0) {
+          return await this.patchAlreadyApplied(executor, request);
+        }
+        const applied = await this.applyPatchCommand(executor, request, []);
+        if (unanswered(applied)) {
+          return unknown('apply-unanswered');
+        }
+        if (applied.exitCode !== 0) {
+          return refused('git-refused');
+        }
+        const proven = await this.patchIsPresent(executor, request);
+        if (proven === 'present') {
+          return { outcome: 'applied' };
+        }
+        return proven === 'absent' ? refused('patch-not-applied') : unknown('patch-state-unread');
+      });
     } catch {
       return unknown('apply-failed');
     }
   }
 
-  /** The patch is in the tree when it can be taken out of it again: `applied`, and nothing is written. */
+  /** One `git apply` of the saved patch in the worktree. */
+  private async applyPatchCommand(
+    executor: CommandExecutorPort,
+    { worktreePath, patchPath }: SavedPatchRequest,
+    args: readonly string[],
+  ): Promise<CommandRunResult> {
+    return executor.run(pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, 'apply', ...args, '--', patchPath]), {
+      timeoutMs: GIT_TIMEOUT_MS,
+    });
+  }
+
+  /**
+   * The patch is in the tree when the tree holds the base plus the patch for every path the patch touches, and
+   * nothing else. A reverse check alone proves less: it shows only that the patch could be taken out of the tree
+   * again, which an unrelated edit holding the same lines also satisfies.
+   */
   private async patchAlreadyApplied(
-    git: (args: readonly string[]) => Promise<CommandRunResult>,
+    executor: CommandExecutorPort,
+    request: SavedPatchRequest,
   ): Promise<{ readonly outcome: 'applied' } | Refused | Unknown> {
-    const reverse = await git(['--check', '-R']);
-    if (unanswered(reverse)) {
-      return unknown('apply-check-unanswered');
+    const proven = await this.patchIsPresent(executor, request);
+    if (proven === 'present') {
+      return { outcome: 'applied' };
     }
-    return reverse.exitCode === 0 ? { outcome: 'applied' } : refused('patch-does-not-apply');
+    return proven === 'absent' ? refused('patch-does-not-apply') : unknown('patch-state-unread');
+  }
+
+  /**
+   * Whether the worktree holds the saved patch. The proof runs on a temporary index of its own: it holds the base
+   * (HEAD) with the worktree's current content for the paths the patch touches, the patch is taken out of it
+   * again, and what is left is compared with the base. Equal means the tree holds the base plus the patch and
+   * nothing else. The worktree and its own index are never touched, and the temporary index is removed again.
+   */
+  private async patchIsPresent(
+    executor: CommandExecutorPort,
+    request: SavedPatchRequest,
+  ): Promise<'present' | 'absent' | 'unknown'> {
+    const { worktreePath, patchPath } = request;
+    const paths = await this.patchPaths(executor, request);
+    if (paths === null) {
+      return 'unknown';
+    }
+    if (paths.length === 0) {
+      return 'absent';
+    }
+    const tempIndex = await this.tempIndexPath(executor, patchPath);
+    if (tempIndex === null) {
+      return 'unknown';
+    }
+    try {
+      const indexGit = (...args: readonly string[]): string[] => [
+        'env',
+        ...CLONE_LOCAL_GIT_ENV_VARS,
+        `GIT_INDEX_FILE=${tempIndex}`,
+        'git',
+        '-C',
+        worktreePath,
+        ...CLONE_GIT_CONFIG_PINS,
+        ...RECOVERY_GIT_CONFIG,
+        ...args,
+      ];
+      const base = await executor.run(indexGit('read-tree', 'HEAD'), { timeoutMs: GIT_TIMEOUT_MS });
+      if (base.exitCode !== 0 || base.error !== undefined) {
+        return 'unknown';
+      }
+      const staged = await executor.run(indexGit('update-index', '--add', '--remove', '-z', '--stdin'), {
+        timeoutMs: GIT_TIMEOUT_MS,
+        input: paths.map((entry) => `${entry}\0`).join(''),
+      });
+      if (staged.exitCode !== 0 || staged.error !== undefined) {
+        return 'unknown';
+      }
+      const reversed = await executor.run(indexGit('apply', '--cached', '-R', '--', patchPath), { timeoutMs: GIT_TIMEOUT_MS });
+      if (unanswered(reversed)) {
+        return 'unknown';
+      }
+      if (reversed.exitCode !== 0) {
+        return 'absent';
+      }
+      const compared = await executor.run(indexGit('diff', '--cached', '--quiet', 'HEAD'), { timeoutMs: GIT_TIMEOUT_MS });
+      if (unanswered(compared)) {
+        return 'unknown';
+      }
+      if (compared.exitCode === 0) {
+        return 'present';
+      }
+      return compared.exitCode === 1 ? 'absent' : 'unknown';
+    } finally {
+      await executor.run(['rm', '-f', '--', tempIndex], { timeoutMs: GIT_TIMEOUT_MS });
+    }
+  }
+
+  /** The paths a saved patch touches, or null when they cannot be read. */
+  private async patchPaths(
+    executor: CommandExecutorPort,
+    { worktreePath, patchPath }: SavedPatchRequest,
+  ): Promise<string[] | null> {
+    const numstat = await executor.run(
+      pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, 'apply', '--numstat', '-z', '--', patchPath]),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    if (unanswered(numstat) || numstat.exitCode !== 0) {
+      return null;
+    }
+    return numstatPaths(numstat.stdout);
+  }
+
+  /** A fresh index file of its own beside the patch, or null when none can be made. */
+  private async tempIndexPath(executor: CommandExecutorPort, patchPath: string): Promise<string | null> {
+    const made = await executor.run(['mktemp', dirnameOf(patchPath) + '/.fleet-index.XXXXXX'], { timeoutMs: GIT_TIMEOUT_MS });
+    if (made.exitCode !== 0 || made.error !== undefined) {
+      return null;
+    }
+    const tempPath = made.stdout.trim();
+    if (!isCleanAbsolutePath(tempPath)) {
+      return null;
+    }
+    // git needs the index file absent: an empty file is a corrupt index.
+    const removed = await executor.run(['rm', '-f', '--', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
+    return removed.exitCode === 0 && removed.error === undefined ? tempPath : null;
   }
 
   /**
@@ -832,7 +1025,8 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
 
   /**
    * The records the status command lists, or null when it does not answer. One status read, which leaves the index
-   * as it is.
+   * as it is. An answer that is not a list of status records is no answer: a tree whose status is uncertain is
+   * never taken for a clean one.
    */
   private async readStatusRecords(executor: CommandExecutorPort, worktreePath: string): Promise<string[] | null> {
     try {
@@ -851,7 +1045,7 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
       if (status.exitCode !== 0 || status.error !== undefined) {
         return null;
       }
-      return nulList(status.stdout);
+      return statusRecords(status.stdout);
     } catch {
       return null;
     }
