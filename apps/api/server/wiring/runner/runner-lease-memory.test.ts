@@ -215,6 +215,29 @@ describe("LeaseStore retries with a memory", () => {
     expect(store.enqueue(A, RETRY)).toEqual({ ok: true });
     expect(restart().outcomeOf(JOB)).toEqual({ state: "absent" });
   });
+
+  it("preserves cleared epochMarks.newer across store reload after live-lease cancel", () => {
+    const first = restart();
+    const grant = granted(first);
+    expect(first.enqueue(A, RETRY)).toEqual({ ok: true });
+    expect(first.cancel(JOB, "operator")).toBe(true);
+    expect(first.isLive(JOB, "lease-1", 1)).toBe(true);
+    clock = grant.expiresAt;
+    expect(first.acceptLateResult(A, claim())).toBe("ok");
+    expect(restart().outcomeOf(JOB)).toEqual(STARTED);
+
+    first.clear();
+    const second = restart();
+    const live = granted(second);
+    expect(second.enqueue(A, RETRY)).toEqual({ ok: true });
+    expect(second.cancel(JOB, "operator")).toBe(true);
+    clock = live.expiresAt;
+    const reloaded = restart();
+    expect(reloaded.enqueue(A, RETRY)).toEqual({ ok: false, reason: "cancelled" });
+    expect(reloaded.acceptLateResult(A, claim())).toBe("ok");
+    expect(reloaded.outcomeOf(JOB)).toEqual(STARTED);
+    expect(saved().grants).toMatchObject([{ jobId: JOB, leaseId: "lease-1", epoch: 1 }]);
+  });
 });
 
 describe("LeaseStore results and cancels with a memory", () => {
