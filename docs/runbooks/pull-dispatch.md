@@ -40,9 +40,11 @@ python3 -m json.tool "$registry.new" >/dev/null && chmod 600 "$registry.new" && 
 | API | `FLEET_STATE_DIR` | must be the conductor's: a submitted job is compared with the attempt recorded there |
 | API | `FLEET_RUNNER_DIGEST_FILE` | digests of the runners' credentials |
 | API | `FLEET_RUNNER_CLIENT_DIGEST_FILE` | digests of the conductor's two tokens, scopes `operate` and `read`; submit and cancel accept only an `operate` token listed here |
+| API, Conductor | `FLEET_RUNNER_DURABLE_OUTCOMES=1` | durable runner memory under the state directory, so the conductor can settle the late result of a start; the API and conductor need this switch together |
 | API | `runner-registry` in its state directory, 0600 | one `<repository> <runnerId> <hostScope>` per line, one space between fields |
 | Agent | `FLEET_PULL_SHADOW=1` | answers shadow jobs; starts nothing, also when the config has a `laneLauncher` |
 | Agent | `laneLauncher` in its config file | lets the agent start lanes |
+| Agent | `FLEET_HOSTD_RESULT_OUTBOX=1` | keeps each lane start's result in a private outbox and posts it until the server confirms it |
 
 In `runner-registry`, `hostScope` must be the installation's name of the host, because the API picks the line by the host recorded
 on the attempt. A repository served on two hosts has two lines. A repository known under two URLs needs a line for each.
@@ -57,6 +59,25 @@ that set.
 
 Run the agent as a service that ends only its main process when it stops (for systemd, `KillMode=process`). Otherwise a restart of
 the agent also ends the clients of lanes it started.
+
+## Durable results
+
+`FLEET_RUNNER_DURABLE_OUTCOMES` and `FLEET_HOSTD_RESULT_OUTBOX` are both off by default and on only for exactly `1`. The API and
+the conductor need `FLEET_RUNNER_DURABLE_OUTCOMES` together, with the same state directory: the API keeps the last grant of each
+job, its cancels, the results of jobs and the late results of starts in a private file under the state directory
+(`runner-state/memory.json`) for 24 hours, with no token kept, and the conductor reads the late result of a start to settle a
+dispatch whose answer never came back. Each process reads the switch once, when it starts: every change needs a restart of both.
+With the switch only on the API, nothing reads the late results. With it only on the conductor, the conductor still asks, and the
+API answers from what it has seen since its own start, so a result is lost with a restart of the API.
+
+With `FLEET_HOSTD_RESULT_OUTBOX=1`, the agent keeps the result of every lane start in a private outbox directory under its state
+directory (`outbox/`), with no token, path or brief kept, and posts it to `POST /runner/v1/results` in the background until the
+server confirms it. Entries older than 24 hours are dropped, and above 256 stored or 64 set-aside entries the oldest go. Starts
+are never held back by an undelivered result; an older build of the API, conductor or agent ignores these files.
+
+`start-result-conflict` reports a result the server refused as contradicting what it knows (409): the entry is set aside on disk,
+never silently deleted. Look at the server's own record before doing anything by hand. The service must allow the agent 90 seconds
+to stop (for systemd, for example `TimeoutStopSec=90`), so the agent's last delivery pass can finish sending the results it kept.
 
 ## Before `shadow`
 
@@ -128,7 +149,12 @@ between its own record of the start and the start itself.
 1. Set `dispatchMode` to `ssh`. The next start goes over ssh, without a restart.
 2. Leave a start that is on its way alone. It ends by itself in about a minute, and reconcile settles an `unknown` one.
 3. To take the agent out completely, remove `laneLauncher` and restart it, or stop it. Running lanes are not affected.
-4. Before an older conductor build is installed, remove every `dispatchMode` field. An older build refuses a registry with a field
+4. To turn durable results off, remove `FLEET_RUNNER_DURABLE_OUTCOMES` from the environment of the conductor and restart it, then
+   do the same for the API. `dispatchMode` does not do this: until its restart, a conductor goes on settling earlier pull starts
+   from late results, also with `ssh`. Do this first when a late result has settled an attempt wrongly. Attempts that are already
+   settled stay as they are. Leave `runner-state/` and `pull-starts/` in place: without the switch nothing reads `runner-state/`,
+   and `pull-starts/` still keeps a start from happening twice.
+5. Before an older conductor build is installed, remove every `dispatchMode` field. An older build refuses a registry with a field
    it does not know.
 
 Stop using `pull` at once when a worktree ever has two sessions, or when an `unknown` start is not settled by reconcile.
