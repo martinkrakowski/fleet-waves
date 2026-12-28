@@ -10,7 +10,7 @@ import type { ReviewRequestPort, FindReviewReceiptResult, FindLatestReceiptOfKin
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import { conductedOpenPullRequestTitle, screenRepoRelativePath } from '../../../domain/held-work-order.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
-import { laneRunJournalStopFacts } from '../../../domain/lane-run-journal.js';
+import { laneRunJournalPendingIntent, laneRunJournalStopFacts } from '../../../domain/lane-run-journal.js';
 import { matchLaneRunBaseBranch, resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { pullRequestTierLabel } from '../../../domain/pull-request-tier-label.js';
 import { head12Of, LANE_RUN_MAX_RETRY, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
@@ -19,6 +19,7 @@ import { renderPrBody } from '../../../domain/lane-run-pr-body.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import { decideStoredReviewOutcome } from '../../../domain/stored-review-outcome.js';
+import { laneRunMergeEnqueueFact } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { preMergeOutcomeOf } from '../../../domain/pre-merge-outcome.js';
@@ -108,9 +109,10 @@ export interface AcceptanceFacts {
     /** With `mergedConfirmed`: whether the PR carries the newest collected head. */
     readonly carry?: 'carried' | 'answered-false' | 'unavailable';
     /**
-     * The forge confirmed by this pass's one read that the PR was closed without a merge:
+     * The forge confirmed by this pass's reads that the PR was closed without a merge:
      * a close at least five minutes before the pass, at the run's own branch and base,
-     * and not a fork's. The read's age replaces any stored "seen twice" state.
+     * not a fork's, and still closed on a fresh read before the decision. The read's
+     * age replaces any stored "seen twice" state.
      */
     readonly closedConfirmed?: boolean;
   } | null;
@@ -821,6 +823,30 @@ function closedConfirmedOf(pull: PullRequestSnapshot, nowMs: number, branchName:
 }
 
 /**
+ * Whether this pass is in the one place the decider would end a merging run on
+ * a confirmed close: an unread `premerge` or `merge-enqueue` intent whose queue
+ * entry did not already merge the head.
+ */
+function closedStopIsPending(
+  state: LaneRunStateValue,
+  entries: readonly LaneRunJournalEntryRecord[],
+  record: LaneRunRecord,
+  head12: string | null,
+): boolean {
+  if (state !== 'merging') {
+    return false;
+  }
+  const pending = laneRunJournalPendingIntent(entries, record.runId);
+  if (pending === null || pending.reconciliation !== 'unread') {
+    return false;
+  }
+  if (pending.step !== 'premerge' && pending.step !== 'merge-enqueue') {
+    return false;
+  }
+  return laneRunMergeEnqueueFact(entries, record.runId, record.round, head12) !== 'merged';
+}
+
+/**
  * One memoized list read per forge object per minute of pass time (a pass time before the memo's renews it); an
  * unavailable or throwing read is no signal, never an empty list.
  */
@@ -1256,13 +1282,41 @@ export async function acceptanceFactsOf(
       resolveLaneRunBaseBranch(record),
     );
     pr = prRead.pr;
-    // The one close confirmation: this pass's own read, at the run's own branch
-    // and base, of a close old enough that no undo can follow. Anything else
-    // leaves the fact absent and the run to the rules it has today.
+    // The close confirmation: this pass's own read, at the run's own branch and
+    // base, of a close old enough that no undo is expected. Nothing prevents a
+    // reopen at any age, so before the decider may end the run on that snapshot
+    // a second read of the same ref must confirm the close is still there; a
+    // reopen or any different answer replaces the snapshot and leaves the fact
+    // unconfirmed. Anything else leaves the fact absent and the rules as today.
     const nowMs = passTimeMsOf(ctx);
     const readPull = prRead.pr;
-    if (readPull !== null && readPull.state === 'closed' && nowMs !== null && prRead.snapshot !== null && closedConfirmedOf(prRead.snapshot, nowMs, branchRefOf(record, latest).branchName, resolveLaneRunBaseBranch(record))) {
-      pr = { ...readPull, closedConfirmed: true };
+    const branchName = branchRefOf(record, latest).branchName;
+    const baseBranch = resolveLaneRunBaseBranch(record);
+    const closedCandidate =
+      readPull !== null &&
+      readPull.state === 'closed' &&
+      nowMs !== null &&
+      prRead.snapshot !== null &&
+      closedConfirmedOf(prRead.snapshot, nowMs, branchName, baseBranch);
+    if (closedCandidate && closedStopIsPending(state, entries, record, head12)) {
+      const freshRead = await prFactOf(
+        ctx.deps.forgeRead,
+        ref,
+        head12,
+        latest.artifacts.headCommit,
+        ctx.deps.forgeAncestry,
+        baseBranch,
+      );
+      if (freshRead.pr !== null) {
+        pr = freshRead.pr;
+        if (
+          freshRead.pr.state === 'closed' &&
+          freshRead.snapshot !== null &&
+          closedConfirmedOf(freshRead.snapshot, nowMs, branchName, baseBranch)
+        ) {
+          pr = { ...freshRead.pr, closedConfirmed: true };
+        }
+      }
     }
   }
   // CG1: any parked run, with or without a recorded PR number, reads its PR —

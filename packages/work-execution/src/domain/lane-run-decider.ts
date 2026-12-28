@@ -729,10 +729,10 @@ export interface LaneRunFacts {
     /** With `mergedConfirmed`: whether the merged PR carries the newest collected head (the nearest attempt with artifacts). */
     readonly carry?: 'carried' | 'answered-false' | 'unavailable';
     /**
-     * The forge confirmed by this pass's one read that the PR was closed without a merge:
+     * The forge confirmed by this pass's reads that the PR was closed without a merge:
      * a close at least five minutes before the pass, at the run's own branch and base,
-     * and not a fork's. The read's age replaces any stored "seen twice" state; absent
-     * reads as unconfirmed.
+     * not a fork's, and still closed on a fresh read before the decision. The read's
+     * age replaces any stored "seen twice" state; absent reads as unconfirmed.
      */
     readonly closedConfirmed?: boolean;
   } | null;
@@ -2159,11 +2159,11 @@ export function evaluateGlobalLaneRunGuards(
       }
       // A merging run whose pull request was closed unmerged can never settle its
       // unread `premerge` or `merge-enqueue` intent: the reconcile would wait for
-      // ever, with or without a queued stop. A close this pass's own read confirms —
-      // old enough, at the run's own branch and base, not a fork's — ends the run
-      // `stopped` instead of reconciling, before the review a run without the read
-      // still needs. A live queue entry is left as a force stop over a closed pull
-      // request leaves it today.
+      // ever, with or without a queued stop. A close this pass's own reads confirm —
+      // old enough, at the run's own branch and base, not a fork's, and still closed
+      // on a fresh read before this decision — ends the run `stopped` instead of
+      // reconciling, before the review a run without the read still needs. A live
+      // queue entry is left as a force stop over a closed pull request leaves it today.
       if (
         facts.state === 'merging' &&
         !facts.halted &&

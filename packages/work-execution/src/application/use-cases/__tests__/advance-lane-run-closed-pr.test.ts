@@ -125,11 +125,15 @@ function closedRead(overrides: Record<string, unknown> = {}): ReadPullRequestRes
   };
 }
 
-async function makeWorld(options: { read?: ReadPullRequestResult | 'throw' } = {}) {
+async function makeWorld(options: {
+  read?: ReadPullRequestResult | 'throw';
+  reads?: readonly (ReadPullRequestResult | 'throw')[];
+} = {}) {
   const runRepo = new LaneRunRepositoryAdapter();
   const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
   const stats = { reads: [] as ReadPullRequestResult[], stops: [] as StopAttemptRequest[] };
+  let readIndex = 0;
   const deps: AdvanceLaneRunDependencies = {
     runRepo, runJournal, attemptRepo, executionJournal: new ExecutionJournalAdapter(),
     artifactPort: { readBriefManifest: async () => null, verifyArtifactManifest: async () => ({ outcome: 'missing' }) as never },
@@ -141,7 +145,8 @@ async function makeWorld(options: { read?: ReadPullRequestResult | 'throw' } = {
     })(),
     forgeRead: {
       readPullRequest: async () => {
-        const read = options.read ?? closedRead();
+        const read = options.reads?.[readIndex] ?? options.read ?? closedRead();
+        readIndex += 1;
         if (read === 'throw') {
           stats.reads.push({ outcome: 'unavailable', reason: 'thrown' });
           throw new Error('forge unavailable');
@@ -189,8 +194,27 @@ describe('a merging run whose pull request was closed unmerged', () => {
     const world = await makeWorld();
     await addMergingRunWithOpenPremerge(world);
     expect(await advance(world)).toMatchObject({ outcome: 'entered', state: 'stopped' });
-    expect(world.stats.reads).toHaveLength(1);
+    expect(world.stats.reads).toHaveLength(2);
     expect(world.stats.stops).toEqual([]);
+  });
+
+  it('does not stop when the pull request reopens after the closed read', async () => {
+    const reopened = closedRead({ state: 'open', mergedAtIso: null, closedAtIso: null });
+    const world = await makeWorld({ reads: [closedRead(), reopened] });
+    await addMergingRunWithOpenPremerge(world);
+    const result = await advance(world);
+    expect(world.stats.reads).toHaveLength(2);
+    expect(result).not.toMatchObject({ outcome: 'entered', state: 'stopped' });
+  });
+
+  it('keeps reconciling while the close is young or its time is unreadable', async () => {
+    for (const closedAtIso of [LATER, null, 'not-a-time']) {
+      const world = await makeWorld({ read: closedRead({ closedAtIso }) });
+      await addMergingRunWithOpenPremerge(world);
+      const result = await advance(world);
+      expect(world.stats.reads).toHaveLength(1);
+      expect(result).not.toMatchObject({ outcome: 'entered', state: 'stopped' });
+    }
   });
 
   it('does not confirm a close of another branch, base or repository', async () => {
