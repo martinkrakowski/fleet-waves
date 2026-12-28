@@ -911,6 +911,28 @@ describe('StartLaneRunUseCase salvage-resume entry', () => {
     await expectEntryRefuses(h, 'withGetter', withGetter);
     expect(getters.calls).toBe(0);
 
+    // A hidden field and a detector that throws below the top level refuse too.
+    const hidden = normalRequest({ brief: resumeBrief() });
+    Object.defineProperty(hidden.brief, 'workOrderId', { value: 'wo-hidden', enumerable: false });
+    expect(await h.useCase.startLaneRun(hidden)).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+    });
+    const throwing = normalRequest();
+    const throwingDetector = await harness({
+      isProxy: (value: unknown) => {
+        if (value === throwing.brief) {
+          throw new Error('detector failed');
+        }
+        return false;
+      },
+    });
+    expect(await throwingDetector.useCase.startLaneRun(throwing)).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+    });
+    expect(throwingDetector.calls).toEqual(ZERO_CALLS);
+
     // Without a wired detector a valid normal start still runs as before; a
     // getter is still refused unread and a throwing trap is a refusal, never a
     // thrown error.
