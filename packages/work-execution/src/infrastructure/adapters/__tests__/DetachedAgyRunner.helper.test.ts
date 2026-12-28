@@ -16,7 +16,10 @@ import type {
   AttemptRecord,
   AttemptRunnerRecord,
 } from "../../../domain/execution-records.js";
-import type { AgyLaneJobResult } from "../../../domain/agy-lane-job.js";
+import {
+  agyLaneJobId,
+  type AgyLaneJobResult,
+} from "../../../domain/agy-lane-job.js";
 import {
   DetachedAgyRunner,
   type DetachedAgyLaneJobFunctions,
@@ -211,7 +214,7 @@ function harness(
     hostName: "agy-lanes",
     jobs,
     startsJobs: options.startsJobs ?? true,
-    reserveSeconds: options.reserveSeconds ?? 30,
+    reserveSeconds: options.reserveSeconds ?? 320,
     stopWaitSeconds: options.stopWaitSeconds ?? 5,
     ...(options.noResolver ? {} : { resolveAttempt }),
     sleep,
@@ -262,6 +265,8 @@ describe("starting a job", () => {
       outcome: "runner-unavailable",
       reason: "one agy lane at a time",
     });
+    expect(h.jobs.startAgyLaneJob).toHaveBeenCalledTimes(1);
+    expect(h.inner.startSession).not.toHaveBeenCalled();
   });
 
   it("attaches to the job of the same dispatch and starts no second one", async () => {
@@ -315,17 +320,40 @@ describe("starting a job", () => {
   });
 
   it("leaves time inside the limit for the checks after the run", async () => {
-    const h = harness({ reserveSeconds: 30 });
-    await h.runner.startSession(REQUEST);
+    const h = harness({ reserveSeconds: 320 });
+    await h.runner.startSession({ ...REQUEST, timeLimitSeconds: 2700 });
     const input = h.jobs.startAgyLaneJob.mock.calls[0][0];
-    expect(input.request.start.timeLimitSeconds).toBe(570);
-    expect(input.hardLimitSeconds).toBe(1200);
-    // A limit shorter than the reserve still leaves the job a whole minute.
-    await h.runner.startSession({ ...REQUEST, timeLimitSeconds: 50 });
-    expect(
-      h.jobs.startAgyLaneJob.mock.calls[1][0].request.start.timeLimitSeconds,
-    ).toBe(60);
-    expect(h.jobs.startAgyLaneJob.mock.calls[1][0].hardLimitSeconds).toBe(650);
+    expect(input.request.start.timeLimitSeconds).toBe(2380);
+    expect(input.hardLimitSeconds).toBe(3300);
+  });
+
+  it("gives a job a whole minute when the limit allows it and never more than the request", async () => {
+    const h = harness({ reserveSeconds: 320 });
+    const expected = [
+      [1, 1],
+      [50, 50],
+      [60, 60],
+      [61, 60],
+      [380, 60],
+      [381, 61],
+    ] as const;
+    for (const [index, [requested, given]] of expected.entries()) {
+      await h.runner.startSession({ ...REQUEST, timeLimitSeconds: requested });
+      const input = h.jobs.startAgyLaneJob.mock.calls[index][0];
+      expect(input.request.start.timeLimitSeconds).toBe(given);
+      expect(input.hardLimitSeconds).toBe(requested + 600);
+    }
+  });
+
+  it("puts the dispatch number into the request, so that it names the job itself", async () => {
+    const h = harness();
+    await h.runner.startSession({ ...REQUEST, dispatchRevision: 3 });
+    const input = h.jobs.startAgyLaneJob.mock.calls[0][0];
+    expect(input.dispatchRevision).toBe(3);
+    const { start } = input.request;
+    expect(agyLaneJobId(start.attemptId, start.dispatchRevision)).toBe(
+      "agy-job-att-1-r3",
+    );
   });
 
   it("refuses a start whose attempt id cannot name a job", async () => {
@@ -441,6 +469,7 @@ describe("starting a job", () => {
       "attemptId",
       "baseCommit",
       "briefPackagePath",
+      "dispatchRevision",
       "model",
       "requiredCapabilities",
       "stepLimit",
@@ -790,7 +819,16 @@ describe("inspecting a job", () => {
 
 describe("stopping a job", () => {
   it("answers still running until the job has ended", async () => {
-    const h = harness();
+    const h = harness({ stopWaitSeconds: 2 });
+    h.jobs.readAgyLaneJob.mockResolvedValue({ outcome: "running" });
+    expect(await h.runner.stopSession(STOP)).toEqual({
+      outcome: "still-running",
+      reason: expect.any(String),
+    });
+    expect(h.inner.stopSession).not.toHaveBeenCalled();
+    h.jobs.requestAgyLaneJobStop.mockClear();
+    h.jobs.readAgyLaneJob.mockClear();
+    h.sleep.mockClear();
     h.jobs.readAgyLaneJob
       .mockResolvedValueOnce({ outcome: "running" })
       .mockResolvedValueOnce({ outcome: "running" })
@@ -819,6 +857,34 @@ describe("stopping a job", () => {
     expect(answer).toMatchObject({ outcome: "still-running" });
     expect(h.jobs.readAgyLaneJob).toHaveBeenCalledTimes(4);
     expect(h.sleep).toHaveBeenCalledTimes(3);
+  });
+
+  it("ends the wait of a stop whose configured time is no usable number", async () => {
+    const waits = [
+      { stopWaitSeconds: Number.NaN, sleeps: 0 },
+      { stopWaitSeconds: Number.POSITIVE_INFINITY, sleeps: 0 },
+      { stopWaitSeconds: Number.NEGATIVE_INFINITY, sleeps: 0 },
+      { stopWaitSeconds: -1, sleeps: 0 },
+      { stopWaitSeconds: 0, sleeps: 0 },
+      { stopWaitSeconds: 130, sleeps: 130 },
+      { stopWaitSeconds: 3730, sleeps: 3730 },
+      { stopWaitSeconds: 1e9, sleeps: 3730 },
+    ];
+    for (const { stopWaitSeconds, sleeps } of waits) {
+      const h = harness({ stopWaitSeconds });
+      let reads = 0;
+      // The job ends after more reads than any wait allows, so an endless wait fails here and does not hang.
+      h.jobs.readAgyLaneJob.mockImplementation(async () => {
+        reads += 1;
+        return reads > 5000
+          ? { outcome: "finished", result: FINISHED_STARTED }
+          : { outcome: "running" };
+      });
+      expect(await h.runner.stopSession(STOP)).toMatchObject({
+        outcome: "still-running",
+      });
+      expect(h.sleep).toHaveBeenCalledTimes(sleeps);
+    }
   });
 
   it("honours an existing job when it starts no jobs", async () => {
