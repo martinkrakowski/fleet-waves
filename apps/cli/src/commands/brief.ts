@@ -1,12 +1,23 @@
 /** The `brief` command group of the CLI driver; its entries moved verbatim from the command table. */
 
+import { closeSync, openSync, readSync, statSync, type Stats } from 'node:fs';
 import { resolve as resolvePath } from 'node:path';
 import { types } from 'node:util';
 
 import { createCodec } from '@fleet/shared';
 
 import { parseSeatTool, unhealthySeatIdsFromCatalog, type RunnerKind } from '@fleet/work-execution';
-import type { AdmitBriefRequest, AuthorBriefRequest, BuildFactPackFact, AcceptanceSpecProps, BriefContextDecision, BriefModelAssignment } from '@fleet/work-execution';
+import type {
+  AdmitBriefPort,
+  AdmitBriefRequest,
+  AuthorBriefRequest,
+  BuildFactPackFact,
+  AcceptanceSpecProps,
+  BriefContextDecision,
+  BriefModelAssignment,
+  ReportWorkOnBaseRequest,
+  ReportWorkOnBaseResult,
+} from '@fleet/work-execution';
 import { FACT_PACK_MAX_FACTS } from '@fleet/work-execution';
 import { str, optStr, strOrNull, num, strArr, nested, nestedArr, jsonStrArr, jsonObj, derivedV2Model, briefSeatPlan, safeJsonParse, CliUsageError } from './payload.js';
 import type { CommandHandler, Payload } from './payload.js';
@@ -155,6 +166,7 @@ export const briefCommands: Readonly<Record<string, CommandHandler>> = {
     },
 
     author: async (p, rt) => authorBriefCommand(p, rt),
+    'on-main': async (p, rt) => onMainBriefCommand(p, rt),
 };
 
 // ---------------------------------------------------------------------------
@@ -668,4 +680,136 @@ function readAdmitRequest(p: Payload): AdmitBriefRequest {
     ...(candidateNotes === undefined ? {} : { candidateNotes }),
     batchIds: readBatchIds(p.batchIds),
   };
+}
+
+// ---------------------------------------------------------------------------
+// `brief on-main`: the work-on-base question for one brief file.
+//
+// The hostile-input decisions, one per input, are:
+// - the three arguments are read once, as plain texts: a missing, blank, null
+//   or wrongly typed value (an array or an array-like object included) is a
+//   usage error, the named `CliUsageError`, exit 2, naming the option;
+// - the brief file is a regular file of at most 65536 bytes, checked with
+//   `stat` before the file is opened: an absent file and a folder are usage
+//   errors (exit 2) naming `--briefFile`, a file over the limit is refused
+//   before it is read, and a file that cannot be read is refused as well;
+//   every one of them names the option and never the content;
+// - the brief text itself is never judged here: a text in which nothing can be
+//   read is the use case's own typed result, exactly as it is returned;
+// - every other option is ignored, as in `brief admit`, and it changes no
+//   typed result;
+// - the reserved option names are never read: they change no typed result.
+// ---------------------------------------------------------------------------
+
+/** The base commit the caller fetched: 40 to 64 lowercase hex characters. */
+const ON_MAIN_BASE_COMMIT = /^[0-9a-f]{40,64}$/;
+/** The largest brief file the command reads. */
+const ON_MAIN_BRIEF_MAX_BYTES = 65_536;
+/** The refusal for a brief file that is missing or is not a regular file. */
+const ON_MAIN_BRIEF_FILE_SHAPE = 'brief on-main requires --briefFile to name a regular file';
+/** The refusal for a brief file over the limit; it is named before the file is read. */
+const ON_MAIN_BRIEF_FILE_SIZE =
+  'brief on-main requires --briefFile to name a regular file of at most 65536 bytes';
+/** The refusal for a brief file that cannot be read. */
+const ON_MAIN_BRIEF_FILE_UNREADABLE = 'brief on-main could not read --briefFile';
+/** The answer of a port that cannot answer the work-on-base question at all. */
+const ON_MAIN_UNREADABLE: ReportWorkOnBaseResult = Object.freeze({
+  outcome: 'unknown',
+  reason: 'work-on-base-check-unreadable',
+});
+
+/**
+ * One required text of the invocation. A missing, blank, null or wrongly typed
+ * value is a usage error naming the option; the value is never echoed.
+ */
+function requiredOnMainText(p: Payload, key: string): string {
+  const value = p[key];
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new CliUsageError(`brief on-main requires --${key}`);
+  }
+  return value;
+}
+
+/**
+ * The brief file's shape and size. An absent file, a folder and a file over the
+ * limit are usage errors (exit 2) naming `--briefFile`, and the size is
+ * refused before the file is opened, so an oversized brief is never read.
+ */
+function statOnMainBriefFile(path: string): void {
+  let stats: Stats;
+  try {
+    stats = statSync(path);
+  } catch {
+    throw new CliUsageError(ON_MAIN_BRIEF_FILE_SHAPE);
+  }
+  if (!stats.isFile()) {
+    throw new CliUsageError(ON_MAIN_BRIEF_FILE_SHAPE);
+  }
+  if (stats.size > ON_MAIN_BRIEF_MAX_BYTES) {
+    throw new CliUsageError(ON_MAIN_BRIEF_FILE_SIZE);
+  }
+}
+
+/**
+ * The brief file's text, read through a buffer of one byte over the limit: a
+ * file that grew since the stat is refused as well, and the read never holds
+ * more than the limit plus one byte.
+ */
+function readOnMainBriefFile(path: string): string {
+  statOnMainBriefFile(path);
+  let handle: number;
+  try {
+    handle = openSync(path, 'r');
+  } catch {
+    throw new CliUsageError(ON_MAIN_BRIEF_FILE_UNREADABLE);
+  }
+  try {
+    const buffer = Buffer.alloc(ON_MAIN_BRIEF_MAX_BYTES + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const read = readSync(handle, buffer, total, buffer.length - total, total);
+      if (read === 0) {
+        break;
+      }
+      total += read;
+    }
+    if (total > ON_MAIN_BRIEF_MAX_BYTES) {
+      throw new CliUsageError(ON_MAIN_BRIEF_FILE_SIZE);
+    }
+    return buffer.subarray(0, total).toString('utf8');
+  } catch (error) {
+    if (error instanceof CliUsageError) {
+      throw error;
+    }
+    throw new CliUsageError(ON_MAIN_BRIEF_FILE_UNREADABLE);
+  } finally {
+    closeSync(handle);
+  }
+}
+
+/**
+ * `brief on-main` reads one brief file, asks the work-on-base question and
+ * returns the answer unchanged. It writes nothing, fetches nothing and starts
+ * nothing: the caller passes the commit of the base it fetched. A malformed
+ * invocation is a usage error (exit 2) and asks nothing; an answer that could
+ * not be read is the use case's own `unknown` result (exit 1), never a
+ * refusal to start.
+ */
+async function onMainBriefCommand(p: Payload, rt: FleetCliRuntime): Promise<unknown> {
+  const briefFile = requiredOnMainText(p, 'briefFile');
+  const repositoryPath = requiredOnMainText(p, 'repositoryPath');
+  const baseCommit = requiredOnMainText(p, 'baseCommit');
+  if (!ON_MAIN_BASE_COMMIT.test(baseCommit)) {
+    throw new CliUsageError("brief on-main requires 40 to 64 lowercase hex characters in '--baseCommit'");
+  }
+  const request: ReportWorkOnBaseRequest = {
+    repositoryPath,
+    baseCommit,
+    dispatch: readOnMainBriefFile(briefFile),
+  };
+  const port: AdmitBriefPort = rt.execution.admitBrief;
+  if (port.reportWorkOnBase === undefined) {
+    return ON_MAIN_UNREADABLE;
+  }
+  return port.reportWorkOnBase(request);
 }
