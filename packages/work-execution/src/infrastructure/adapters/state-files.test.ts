@@ -48,6 +48,7 @@ import { DaemonStatusFileAdapter } from './DaemonStatusFileAdapter.adapter.js';
 import { DaemonPauseAdapter } from './DaemonPauseAdapter.adapter.js';
 import { DaemonLeaseAdapter } from './DaemonLeaseAdapter.adapter.js';
 import { DaemonEventProjectionAdapter } from './DaemonEventProjectionAdapter.adapter.js';
+import { SeatHealthStoreAdapter } from './SeatHealthStoreAdapter.adapter.js';
 
 const VALID_FIXTURES: Readonly<Record<string, readonly unknown[]>> = {
   'work-orders.json': [
@@ -564,6 +565,7 @@ describe('work-execution state file descriptors match the store readers', () => 
       'cutover-shadow.json',
       'cutover-shadow-attestations.json',
       'land-adoptions',
+      'seat-health.json',
     ]);
   });
 });
@@ -697,6 +699,62 @@ describe('conductor-passes.json versioning and restore', () => {
     });
     expect(await fs.readFile(filePath)).toEqual(currentBytes);
     await expect(fs.stat(path.join(tempDir, 'quarantine'))).rejects.toThrow();
+  });
+});
+
+describe('seat-health.json descriptor', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'fleet-seat-health-state-file-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  const checkResult = async () => {
+    const descriptor = WORK_EXECUTION_STATE_FILES.find((d) => d.basename === 'seat-health.json')!;
+    return (await descriptor.check(tempDir)).result;
+  };
+
+  it('lists seat-health.json in the state files', async () => {
+    expect(WORK_EXECUTION_STATE_FILES.at(-1)?.basename).toBe('seat-health.json');
+    expect(await checkResult()).toEqual({ status: 'missing' });
+
+    const store = new SeatHealthStoreAdapter({ stateDir: tempDir });
+    expect(await store.save(0, { marks: [], cleared: [] })).toEqual({ outcome: 'saved' });
+    expect(await checkResult()).toEqual({ status: 'ok', recordCount: 1 });
+  });
+
+  it('reports a malformed seat-health file as invalid', async () => {
+    const empty = { version: 1, revision: 1, marks: [], cleared: [] };
+    const malformed: Readonly<Record<string, string>> = {
+      'text that is not JSON': '{ not json',
+      'a list': '[]',
+      'a missing field': JSON.stringify({ version: 1, revision: 1, marks: [] }),
+      'an unknown field': JSON.stringify({ ...empty, extra: true }),
+      'more than 64 KiB': JSON.stringify(empty).padEnd(64 * 1024 + 1),
+    };
+    for (const [label, text] of Object.entries(malformed)) {
+      await fs.writeFile(path.join(tempDir, 'seat-health.json'), text);
+      expect(await checkResult(), label).toEqual({
+        status: 'unreadable',
+        detail: 'not a valid seat-health record',
+        recordIndex: null,
+      });
+      expect(await fs.readFile(path.join(tempDir, 'seat-health.json'), 'utf8'), label).toBe(text);
+    }
+  });
+
+  it('reports an unknown seat-health version', async () => {
+    const text = JSON.stringify({ version: 2, revision: 1, marks: [], cleared: [] });
+    await fs.writeFile(path.join(tempDir, 'seat-health.json'), text);
+    expect(await checkResult()).toEqual({
+      status: 'unknown-version',
+      detail: 'unsupported seat-health version',
+      recordIndex: 0,
+    });
   });
 });
 
