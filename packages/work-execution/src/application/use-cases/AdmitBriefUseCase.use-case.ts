@@ -174,6 +174,8 @@ interface CommitSeen {
   /** Whether the tree check read its entries; false when a stored record answered before it ran. */
   treeChecked: boolean;
   treeEntries: readonly BriefTreeEntry[];
+  /** The answer of `mergedFinding` once `decide` asked for it; undefined when it was not asked. */
+  merged?: readonly string[] | null;
 }
 
 async function settle(check: () => Promise<AdmissionVerdict> | AdmissionVerdict): Promise<AdmissionVerdict> {
@@ -201,7 +203,7 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       const seen: CommitSeen = { commitUnreadable: false, treeChecked: false, treeEntries: [] };
       const result = await this.admit(request, seen);
       const warnings = await this.testWarnings(request, seen);
-      const baseWarnings = seen.commitUnreadable ? [] : await this.workOnBaseWarnings(request);
+      const baseWarnings = seen.commitUnreadable ? [] : await this.workOnBaseWarnings(request, seen.merged);
       const all = [...warnings, ...baseWarnings];
       return all.length === 0 ? result : Object.freeze({ ...result, warnings: Object.freeze([...all]) });
     } catch {
@@ -226,7 +228,10 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
   }
 
   /** Never throws, reads no store; null when a check that was asked for could not be read. */
-  private async workOnBaseFindings(request: ReportWorkOnBaseRequest): Promise<readonly string[] | null> {
+  private async workOnBaseFindings(
+    request: ReportWorkOnBaseRequest,
+    merged?: readonly string[] | null,
+  ): Promise<readonly string[] | null> {
     const { repositoryPath, baseCommit, dispatch } = request;
     try {
       const titles = requiredTestTitlesOf(dispatch);
@@ -243,11 +248,11 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       }
       const id = unitIdOf(dispatch);
       if (id !== null) {
-        const merged = await this.mergedFinding(repositoryPath, baseCommit, id);
-        if (merged === null) {
+        const answer = merged === undefined ? await this.mergedFinding(repositoryPath, baseCommit, id) : merged;
+        if (answer === null) {
           return null;
         }
-        findings.push(...merged);
+        findings.push(...answer);
       }
       return findings;
     } catch {
@@ -280,14 +285,17 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     if (answer.order === null) {
       return [];
     }
-    if (typeof answer.order !== 'string') {
+    if (typeof answer.order !== 'string' || answer.order === '') {
       return null;
     }
     return [`work-on-base: merged as ${answer.order}`];
   }
 
-  private async workOnBaseWarnings(request: AdmitBriefRequest): Promise<readonly string[]> {
-    const findings = await this.workOnBaseFindings(request);
+  private async workOnBaseWarnings(
+    request: AdmitBriefRequest,
+    merged?: readonly string[] | null,
+  ): Promise<readonly string[]> {
+    const findings = await this.workOnBaseFindings(request, merged);
     return findings === null ? ['work-on-base-check-unreadable'] : findings;
   }
 
@@ -385,10 +393,7 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     const intent = await settle(() => compareBriefIntent(notes, candidateNotes ?? notes, this.deps.isProxy).verdict);
     const tree = await settle(() => this.checkTree(request, seen));
     const depends = await settle(() => this.checkDepends(request));
-    const done = await settle(async () => {
-      const answer = await this.deps.doneEvidence.execute({ workOrderId: request.workOrderId });
-      return answer.verdict;
-    });
+    const done = await settle(() => this.doneVerdict(request, seen));
     const checks = [
       { name: 'intent', verdict: intent },
       { name: 'symbols', verdict: tree },
@@ -397,6 +402,29 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       { name: 'done', verdict: done },
     ];
     return decideBriefAdmission({ checks }, this.deps.isProxy);
+  }
+
+  /** The done check settles from the merged order only when the done evidence is ready and the base was read. */
+  private async doneVerdict(request: AdmitBriefRequest, seen: CommitSeen): Promise<AdmissionVerdict> {
+    const answer = await this.deps.doneEvidence.execute({ workOrderId: request.workOrderId });
+    if (answer.verdict !== 'ready' || seen.commitUnreadable) {
+      return answer.verdict;
+    }
+    const id = unitIdOf(request.dispatch);
+    if (id === null) {
+      return answer.verdict;
+    }
+    let merged: readonly string[] | null = null;
+    try {
+      merged = await this.mergedFinding(request.repositoryPath, request.baseCommit, id);
+    } catch {
+      merged = null;
+    }
+    seen.merged = merged;
+    if (merged === null) {
+      return 'unknown';
+    }
+    return merged.length > 0 ? 'done-evidence' : 'ready';
   }
 
   private async checkTree(request: AdmitBriefRequest, seen: CommitSeen): Promise<AdmissionVerdict> {

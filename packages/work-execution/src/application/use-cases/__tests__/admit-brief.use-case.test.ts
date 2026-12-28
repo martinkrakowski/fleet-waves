@@ -10,6 +10,7 @@ import type {
   PinnedCommitReadPort,
   PinnedCommitTitlesRequest,
   PinnedCommitUnitRequest,
+  PinnedMergedOrderRead,
 } from '../../ports/out/PinnedCommitReadPort.out-port.js';
 import { AdmitBriefUseCase } from '../AdmitBriefUseCase.use-case.js';
 import type { AdmitBriefDependencies } from '../AdmitBriefUseCase.use-case.js';
@@ -428,13 +429,14 @@ describe('AdmitBriefUseCase work on base', () => {
   function withWorkOnBase(
     findTestTitles?: PinnedCommitReadPort['findTestTitles'],
     mergedUnitOrder?: PinnedCommitReadPort['mergedUnitOrder'],
+    doneEvidence?: AdmitBriefDependencies['doneEvidence'],
   ) {
     const read: PinnedCommitReadPort = {
       ...commitRead(),
       ...(findTestTitles === undefined ? {} : { findTestTitles }),
       ...(mergedUnitOrder === undefined ? {} : { mergedUnitOrder }),
     };
-    return setup({ commitRead: read });
+    return setup({ commitRead: read, ...(doneEvidence === undefined ? {} : { doneEvidence }) });
   }
 
   function reportRequest(dispatch: string): ReportWorkOnBaseRequest {
@@ -466,17 +468,77 @@ describe('AdmitBriefUseCase work on base', () => {
     ]);
   });
 
-  it('warns when a merged order carries the id of the unit', async () => {
+  it('refuses admission when a merged order carries the id of the unit', async () => {
     const findTestTitles = vi.fn(async () => ({ status: 'read' as const, titles: [] }));
     const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' }));
     const { useCase, store } = withWorkOnBase(findTestTitles, mergedUnitOrder);
     const result = await useCase.execute(idOnly);
-    expect(result.warnings).toEqual(['work-on-base: merged as 42']);
+    expect(result).toMatchObject({
+      outcome: 'blocked',
+      verdict: 'done-evidence',
+      reason: 'check-done',
+      warnings: ['work-on-base: merged as 42'],
+    });
     expect(findTestTitles).not.toHaveBeenCalled();
     expect(mergedUnitOrder).toHaveBeenCalledWith({ repositoryPath: '/repo', commit: BASE, id: 'AB-1' });
     expect(await recordsOf(store)).toEqual([
-      { digest: result.digest, base: BASE, verdict: 'ready', reason: 'admitted' },
+      { digest: result.digest, base: BASE, verdict: 'done-evidence', reason: 'check-done' },
     ]);
+  });
+
+  it('answers unknown when the merged order cannot be read', async () => {
+    const bad: readonly PinnedCommitReadPort['mergedUnitOrder'][] = [
+      undefined,
+      vi.fn(async () => ({ status: 'unreadable' as const })),
+      vi.fn(async () => {
+        throw new Error('git failed');
+      }),
+      ...[
+        { status: 'read' },
+        { status: 'read', order: '' },
+        { status: 'read', order: 42 },
+      ].map((answer) => vi.fn(async () => answer as unknown as PinnedMergedOrderRead)),
+    ];
+    for (const mergedUnitOrder of bad) {
+      const findTestTitles = vi.fn(async () => ({ status: 'read' as const, titles: [] }));
+      const { useCase, store } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+      const result = await useCase.execute(idOnly);
+      expect(result).toMatchObject({
+        outcome: 'unknown',
+        verdict: 'unknown',
+        reason: 'check-unknown',
+        warnings: ['work-on-base-check-unreadable'],
+      });
+      expect(await recordsOf(store)).toEqual([
+        { digest: result.digest, base: BASE, verdict: 'unknown', reason: 'check-unknown' },
+      ]);
+    }
+  });
+
+  it('keeps the verdict of the done check when it is not ready', async () => {
+    for (const verdict of ['needs-owner', 'unknown'] as const) {
+      const findTestTitles = vi.fn(async () => ({ status: 'read' as const, titles: [] }));
+      const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' }));
+      const done = vi.fn(async () => ({ verdict, reason: 'not-done' as never }));
+      const { useCase, store } = withWorkOnBase(findTestTitles, mergedUnitOrder, { execute: done });
+      const result = await useCase.execute(idOnly);
+      expect(result).toMatchObject({ verdict, warnings: ['work-on-base: merged as 42'] });
+      expect(await recordsOf(store)).toEqual([
+        { digest: result.digest, base: BASE, verdict, reason: verdict === 'unknown' ? 'check-unknown' : 'check-needs-owner' },
+      ]);
+      expect(mergedUnitOrder).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('asks for the merged order once per admission', async () => {
+    const findTestTitles = vi.fn(async () => ({ status: 'read' as const, titles: [] }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: '42' }));
+    const { useCase } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+    const first = await useCase.execute(idOnly);
+    expect(first.warnings).toEqual(['work-on-base: merged as 42']);
+    expect(mergedUnitOrder).toHaveBeenCalledTimes(1);
+    expect(await useCase.execute(idOnly)).toEqual(first);
+    expect(mergedUnitOrder).toHaveBeenCalledTimes(2);
   });
 
   it('adds no warning when one required title is missing on the base', async () => {
@@ -543,7 +605,12 @@ describe('AdmitBriefUseCase work on base', () => {
       vi.fn(async () => ({ status: 'read' as const, titles: [] })),
       vi.fn(async () => ({ status: 'unreadable' as const })),
     );
-    expect((await unreadableOrder.useCase.execute(idOnly)).warnings).toEqual(['work-on-base-check-unreadable']);
+    expect(await unreadableOrder.useCase.execute(idOnly)).toMatchObject({
+      outcome: 'unknown',
+      verdict: 'unknown',
+      reason: 'check-unknown',
+      warnings: ['work-on-base-check-unreadable'],
+    });
     const throwingTitles = withWorkOnBase(
       vi.fn(async () => {
         throw new Error('git failed');
