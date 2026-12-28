@@ -1,6 +1,6 @@
 import { loadLanesData } from "./live";
 import { LanesClient } from "./lanes-client";
-import { loadQuestionSummary } from "../questions/summary";
+import { loadQuestionSummary } from "../../shell/server-reads";
 
 export const dynamic = "force-dynamic";
 
