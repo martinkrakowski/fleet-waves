@@ -82,6 +82,12 @@ async function waitForGroupExit(pgid: number): Promise<boolean> {
   return !groupLive(pgid);
 }
 
+/** Waits until the started program shows its own arguments: until then its command line is empty. */
+async function argumentsShown(pid: number): Promise<void> {
+  if (process.platform !== 'linux') return;
+  await vi.waitFor(() => expect(readFileSync(`/proc/${pid}/cmdline`, 'utf8')).not.toBe(''), 10_000);
+}
+
 beforeAll(() => {
   mkdirSync(TMP_ROOT, { recursive: true });
   stateRoot = mkdtempSync(path.join(TMP_ROOT, 'gate-timeout-'));
@@ -101,6 +107,7 @@ describe('gate.poll past the deadline', () => {
     try {
       const pid = child.pid;
       if (pid === undefined) throw new Error('child did not start');
+      await argumentsShown(pid);
       writeFileSync(path.join(dir, 'pid'), `${pid}\n`);
       expect(stateOf(await handler.handle({ jobRef: ref(1) }))).toBe('TIMEOUT');
       expect(await waitForExit(pid)).toBe(true);
@@ -185,6 +192,7 @@ describe('gate.poll past the deadline', () => {
     try {
       const pid = child.pid;
       if (pid === undefined) throw new Error('child did not start');
+      await argumentsShown(pid);
       writeFileSync(path.join(dir, 'pid'), `${pid}\n`);
       expect(await handler.handle({ jobRef: ref(6) })).toEqual({ ok: false, code: 'internal' });
       expect(existsSync(path.join(dir, 'timed-out'))).toBe(false);
