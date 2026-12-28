@@ -40,6 +40,11 @@ const START_RESUME_FINAL_OUTCOMES: readonly string[] = [
   'completed', 'refused', 'not-started', 'cancelled-unstarted',
 ];
 
+/** The exact own keys of a resume request (`StartLaneRunRequest` with its `resume`). */
+const REQUEST_KEYS: readonly string[] = [
+  'runId', 'attemptId', 'tier', 'runPolicyRevision', 'brief', 'nowIso', 'resume',
+];
+
 /**
  * The brief's required text fields (`PrepareBriefPackageRequest`): a brief
  * that misses one of them names no work order, lane, repository or policy
@@ -56,9 +61,8 @@ const REQUIRED_BRIEF_STRINGS: readonly string[] = [
   'independentReviewer',
 ];
 
-/** The brief's required arrays of strings (`PrepareBriefPackageRequest`). */
+/** The brief's required arrays of strings that may be empty; `ownedPaths` may not and is checked on its own. */
 const REQUIRED_BRIEF_STRING_ARRAYS: readonly string[] = [
-  'ownedPaths',
   'permissions',
   'acceptanceChecks',
   'expectedArtifacts',
@@ -194,6 +198,9 @@ type ReadResumeResult =
   | { readonly ok: false; readonly reason: ReadStartLaneRunResumeRefusal };
 
 function isValidRequestFields(request: Record<string, unknown>): boolean {
+  if (!hasExactKeys(request, REQUEST_KEYS)) {
+    return false;
+  }
   if (typeof request.runId !== 'string' || !LANE_RUN_ID_PATTERN.test(request.runId)) {
     return false;
   }

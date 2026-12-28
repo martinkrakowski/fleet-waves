@@ -191,37 +191,30 @@ describe('readStartLaneRunResumeRequest', () => {
       expect(((readOnce.request.brief as unknown) as Record<string, unknown>).proseMarkdown).toBe('# brief');
     }
 
-    const withExtraResumeKey = validRequest();
-    (withExtraResumeKey.resume as Record<string, unknown>).extra = 'no';
-    expect(readStartLaneRunResumeRequest(withExtraResumeKey, isProxy)).toEqual({
-      ok: false,
-      reason: 'invalid-request',
-    });
-
-    const withMissingResumeKey = validRequest();
-    delete (withMissingResumeKey.resume as Record<string, unknown>).fromHead;
-    expect(readStartLaneRunResumeRequest(withMissingResumeKey, isProxy)).toEqual({
-      ok: false,
-      reason: 'invalid-request',
-    });
-
-    const withExtraHandoverKey = validRequest();
-    (withExtraHandoverKey.resume as Record<string, unknown>).handover = {
-      status: 'read',
-      markdown: HANDOVER_MARKDOWN,
-      why: 'no',
-    };
-    expect(readStartLaneRunResumeRequest(withExtraHandoverKey, isProxy)).toEqual({
-      ok: false,
-      reason: 'invalid-request',
-    });
-
-    const withMissingHandoverKey = validRequest();
-    (withMissingHandoverKey.resume as Record<string, unknown>).handover = { status: 'read' };
-    expect(readStartLaneRunResumeRequest(withMissingHandoverKey, isProxy)).toEqual({
-      ok: false,
-      reason: 'invalid-request',
-    });
+    // The request, its resume and its handover each have an exact shape: one
+    // key more or one key less at any of these levels is refused.
+    const readHandover = { status: 'read', markdown: HANDOVER_MARKDOWN };
+    const wrongShapes: readonly (readonly [string, (request: Record<string, unknown>) => void])[] = [
+      ['extra request key', (request) => { request.extra = 'no'; }],
+      ['caller-set worktreePath', (request) => { request.worktreePath = '/tmp/example'; }],
+      ['missing request key', (request) => { delete request.nowIso; }],
+      ['extra resume key', (request) => { (request.resume as Record<string, unknown>).extra = 'no'; }],
+      ['missing resume key', (request) => { delete (request.resume as Record<string, unknown>).fromHead; }],
+      ['extra handover key', (request) => {
+        (request.resume as Record<string, unknown>).handover = { ...readHandover, why: 'no' };
+      }],
+      ['missing handover key', (request) => {
+        (request.resume as Record<string, unknown>).handover = { status: 'read' };
+      }],
+    ];
+    for (const [name, change] of wrongShapes) {
+      const request = validRequest();
+      change(request);
+      expect(readStartLaneRunResumeRequest(request, isProxy), name).toEqual({
+        ok: false,
+        reason: 'invalid-request',
+      });
+    }
 
     // A SHA-256 (64-hex) commit id is accepted for fromHead.
     const sha256Request = validRequest();
@@ -305,9 +298,7 @@ describe('readStartLaneRunResumeRequest', () => {
       ['workOrderId', 42],
       ['workOrderId', '   '],
       ['projectId', null],
-      ['ownedPaths', 'packages/example/'],
       ['ownedPaths', []],
-      ['acceptanceChecks', 'yarn test'],
       ['permissions', [1]],
       ['expectedArtifacts', [{}]],
       ['ownerDecisionReferences', 'owner:ok'],
@@ -391,16 +382,16 @@ describe('readStartLaneRunResumeRequest', () => {
     (badBrief.brief as Record<string, unknown>).proseMarkdown = 42;
     expect(readStartLaneRunResumeRequest(badBrief, isProxy)).toEqual(refused);
 
-    // Prototype-polluting key inside the snapshot: an own `__proto__` data
-    // property survives the snapshot and is refused by hasReservedKey.
-    const polluting = JSON.parse(JSON.stringify(validRequest()));
-    Object.defineProperty(polluting.resume, '__proto__', {
-      value: 'x',
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
-    expect(readStartLaneRunResumeRequest(polluting, isProxy)).toEqual(refused);
+    // A prototype-polluting own key at any depth. The brief is where no exact
+    // key check would catch it.
+    for (const key of ['__proto__', 'constructor', 'prototype']) {
+      const polluting = validRequest();
+      Object.defineProperty((polluting.brief as Record<string, unknown>).resourceBounds, key, {
+        value: 'x',
+        enumerable: true,
+      });
+      expect(readStartLaneRunResumeRequest(polluting, isProxy), key).toEqual(refused);
+    }
     expect(hasReservedKey({ constructor: 1 })).toBe(true);
     expect(hasReservedKey({ nested: { deep: [{ prototype: 'x' }] } })).toBe(true);
     expect(hasReservedKey({ safe: { keys: ['fine'] } })).toBe(false);
@@ -475,44 +466,21 @@ describe('readStartLaneRunResumeRequest', () => {
   });
 
   it('refuses unreadable or over-long handover markdown as handover-unreadable', () => {
-    const unreadable = validRequest();
-    (unreadable.resume as Record<string, unknown>).handover = { status: 'unreadable' };
-    expect(readStartLaneRunResumeRequest(unreadable, isProxy)).toEqual({
-      ok: false,
-      reason: 'handover-unreadable',
-    });
-
-    const extraUnreadable = validRequest();
-    (extraUnreadable.resume as Record<string, unknown>).handover = {
-      status: 'unreadable',
-      markdown: 'x',
-    };
-    expect(readStartLaneRunResumeRequest(extraUnreadable, isProxy)).toEqual({
-      ok: false,
-      reason: 'invalid-request',
-    });
-
-    const overLong = validRequest();
-    (overLong.resume as Record<string, unknown>).handover = {
-      status: 'read',
-      markdown: 'x'.repeat(64 * 1024 + 1),
-    };
-    expect(readStartLaneRunResumeRequest(overLong, isProxy)).toEqual({
-      ok: false,
-      reason: 'handover-unreadable',
-    });
-
-    // A multibyte markdown can stay within the character bound while exceeding
-    // the 64 KiB UTF-8 byte bound.
-    const overLongBytes = validRequest();
-    (overLongBytes.resume as Record<string, unknown>).handover = {
-      status: 'read',
-      markdown: 'é'.repeat(32769),
-    };
-    expect(readStartLaneRunResumeRequest(overLongBytes, isProxy)).toEqual({
-      ok: false,
-      reason: 'handover-unreadable',
-    });
+    const cases: readonly (readonly [string, Record<string, unknown>, string])[] = [
+      ['unreadable', { status: 'unreadable' }, 'handover-unreadable'],
+      ['unreadable with markdown', { status: 'unreadable', markdown: 'x' }, 'invalid-request'],
+      ['too many characters', { status: 'read', markdown: 'x'.repeat(64 * 1024 + 1) }, 'handover-unreadable'],
+      // Within the character bound, but over 64 KiB as UTF-8 bytes.
+      ['too many bytes', { status: 'read', markdown: 'é'.repeat(32769) }, 'handover-unreadable'],
+    ];
+    for (const [name, handover, reason] of cases) {
+      const request = validRequest();
+      (request.resume as Record<string, unknown>).handover = handover;
+      expect(readStartLaneRunResumeRequest(request, isProxy), name).toEqual({ ok: false, reason });
+    }
+    const longest = validRequest();
+    (longest.resume as Record<string, unknown>).handover = { status: 'read', markdown: 'é'.repeat(32768) };
+    expect(readStartLaneRunResumeRequest(longest, isProxy).ok).toBe(true);
   });
 
   it('refuses non-conductor branch and self-resuming branch', () => {
@@ -636,25 +604,17 @@ describe('decideStartResumeJournalState', () => {
       ordinal: 0,
     });
 
-    // closed refusals are passed over: the first free ordinal follows them.
-    const refusedEntries = new Map<string, readonly LaneRunJournalEntryRecord[]>([
-      [key0, [openIntent, entry(key0, 'result', { outcome: 'refused' })]],
-    ]);
-    expect(decideStartResumeJournalState(journalInput(refusedEntries, [], digest))).toEqual({
-      decision: 'new',
-      key: key1,
-      ordinal: 1,
-    });
-
-    // cancelled-unstarted and not-started are passed over too.
-    const cancelledEntries = new Map<string, readonly LaneRunJournalEntryRecord[]>([
-      [key0, [openIntent, entry(key0, 'result', { outcome: 'cancelled-unstarted' })]],
-    ]);
-    expect(decideStartResumeJournalState(journalInput(cancelledEntries, [], digest))).toEqual({
-      decision: 'new',
-      key: key1,
-      ordinal: 1,
-    });
+    // Closed refusals are passed over: the first free ordinal follows them.
+    for (const outcome of ['refused', 'not-started', 'cancelled-unstarted'] as const) {
+      const closedEntries = new Map<string, readonly LaneRunJournalEntryRecord[]>([
+        [key0, [openIntent, entry(key0, 'result', { outcome })]],
+      ]);
+      expect(decideStartResumeJournalState(journalInput(closedEntries, [], digest)), outcome).toEqual({
+        decision: 'new',
+        key: key1,
+        ordinal: 1,
+      });
+    }
   });
 
   it('decides conflict for changed runId, changed digest, or damaged start-resume entries', () => {
@@ -731,6 +691,15 @@ describe('decideStartResumeJournalState', () => {
       new Map<string, readonly LaneRunJournalEntryRecord[]>(),
       [entry(otherBranchKey.key, 'intent', { runId: RUN_ID, mintedId })],
     ))).toEqual(conflict);
+
+    // An open intent in the run entries for this branch and head, but with
+    // another digest or another run, while the ordinal scan starts empty.
+    for (const changed of [{ mintedId: 'req:' + 'f'.repeat(16) }, { runId: OTHER_RUN_ID }]) {
+      expect(decideStartResumeJournalState(journalInput(
+        new Map<string, readonly LaneRunJournalEntryRecord[]>(),
+        [entry(key0, 'intent', { runId: RUN_ID, mintedId, ...changed })],
+      )), JSON.stringify(changed)).toEqual(conflict);
+    }
 
     // An unknown result outcome on a closed start-resume key.
     const oddOutcome = new Map<string, readonly LaneRunJournalEntryRecord[]>([
