@@ -173,7 +173,8 @@ describe('RefreshSeatHealthUseCase', () => {
   it('ignores an entry whose attempt names no host or model', async () => {
     const runners = [null, runnerOf({ hostName: null }), runnerOf({ hostName: ' ' }), runnerOf({ model: null }), runnerOf({ model: 'one' })];
     for (const runner of runners) {
-      const run = setUp({ entries: twoRefusals, attempts: [attempt('one', runner), attempt('two')] });
+      // Both attempts lack it, so a key taken from another field, such as the ssh alias, would be marked.
+      const run = setUp({ entries: twoRefusals, attempts: [attempt('one', runner), attempt('two', runner)] });
       expect(await run.refresh()).toEqual({ outcome: 'unchanged', added: [] });
     }
     const missing = setUp({ entries: twoRefusals, attempts: [attempt('two')] });

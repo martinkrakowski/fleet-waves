@@ -59,9 +59,11 @@ function isInWindow(atIso: string, nowMs: number): boolean {
 
 /** The code of the key's newest refusal; the one listed later wins a tie. */
 function newestCodeOf(refusals: readonly CountedRefusal[], key: string): CountedCode {
-  return refusals
-    .filter((refusal) => refusal.key === key)
-    .reduce((newest, next) => (parseIsoInstantMs(next.atIso)! >= parseIsoInstantMs(newest.atIso)! ? next : newest)).code;
+  const ofKey = refusals.filter((refusal) => refusal.key === key);
+  return ofKey.reduce(
+    (newest, next) => (parseIsoInstantMs(next.atIso)! >= parseIsoInstantMs(newest.atIso)! ? next : newest),
+    ofKey[0]!,
+  ).code;
 }
 
 export class RefreshSeatHealthUseCase implements RefreshSeatHealthPort {
