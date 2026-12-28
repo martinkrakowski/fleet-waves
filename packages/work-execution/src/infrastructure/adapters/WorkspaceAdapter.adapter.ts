@@ -1109,7 +1109,11 @@ async function generateWorktreeDiff(
     indexGit('diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', '--no-color', 'HEAD', `--output=${tempPath}`),
     { timeoutMs: GIT_TIMEOUT_MS },
   );
-  await executor.run(['rm', '-rf', '--', scratch], { timeoutMs: GIT_TIMEOUT_MS });
+  const scratchRemoval = await executor.run(['rm', '-rf', '--', scratch], { timeoutMs: GIT_TIMEOUT_MS });
+  if (scratchRemoval.exitCode !== 0 || scratchRemoval.error !== undefined) {
+    await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
+    return { outcome: 'git-refused' };
+  }
   if (diffRun.exitCode !== 0 || diffRun.error !== undefined) {
     await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
     return { outcome: 'git-refused' };

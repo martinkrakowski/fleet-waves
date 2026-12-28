@@ -505,6 +505,18 @@ describe('the scratch object directory of a saved patch', () => {
     expect(await fs.readdir(l.patches)).toEqual([]);
   });
 
+  it('refuses when removing the scratch folder fails', async () => {
+    const l = await lane();
+    await write(l.repo, 'a.txt', 'two\n');
+    l.rec.override = (argv) =>
+      argv[0] === 'rm' && argv[1] === '-rf' && argv[2] === '--'
+        ? { exitCode: 1, signal: null, stdout: '', stderr: 'rm failed' }
+        : null;
+    expect(await save(l)).toMatchObject({ outcome: 'refused', reason: 'git-refused' });
+    expect(await scratchFolders(l.patches)).toHaveLength(1);
+    expect(await tempFiles(l.patches)).toEqual([]);
+  });
+
   it('removes nothing when the scratch folder name is not one it asked for', async () => {
     const control = await lane();
     await write(control.repo, 'a.txt', 'two\n');
