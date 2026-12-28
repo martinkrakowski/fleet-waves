@@ -59,6 +59,10 @@ export const TAKEOVER_MAX_COMMITS_PER_ATTEMPT = 20;
 /** The handover is short enough to carry by hand and is cut only at a line boundary. */
 export const TAKEOVER_HANDOVER_MAX_CHARS = 8000;
 
+/** The handover is a working note of this machine: the suggested pull request never takes it as its text. */
+const HANDOVER_LOCAL_LINE =
+  'The handover stays local; write a description of your own that names what the change does and what proves it.';
+
 const HANDOVER_TRUNCATION_LINE = 'Handover truncated at the 8000-character limit.';
 
 /** A clone is looked up only by an own, non-reserved host key. */
@@ -357,6 +361,8 @@ function handoverLines(
     '',
     '# Manual takeover handover',
     '',
+    HANDOVER_LOCAL_LINE,
+    '',
     `Brief: ${briefPath ?? 'not recorded'}`,
     '',
     '## Findings',
@@ -432,7 +438,8 @@ function nextSteps(facts: NextStepFacts, handoverPath: string | null): string[] 
     `git -C ${shellQuote(runWorktreePath)} status --short  # the run's own worktree may hold edits after the last collected commit`,
     ...worktreeSteps(facts, handoverPath),
     `git -C ${shellQuote(worktreePath)} push --set-upstream origin ${shellQuote(branchName)}`,
-    `gh pr create --base ${shellQuote(baseBranch)} --head ${shellQuote(branchName)} --title ${shellQuote(bodyLine)} --body-file ${shellQuote(handoverPath ?? '<handover-file>')}  # the body starts with: ${bodyLine}`,
+    HANDOVER_LOCAL_LINE,
+    `gh pr create --base ${shellQuote(baseBranch)} --head ${shellQuote(branchName)} --title ${shellQuote(bodyLine)} --body-file ${shellQuote('<your-description.md>')}  # the body starts with: ${bodyLine}`,
     `fleet-v2 conductor close-work-order --work-order-id ${shellQuote(workOrderId)} --pr '<pr-number>' --merge-sha '<merge-sha>' --bind-external --yes`,
   ];
 }

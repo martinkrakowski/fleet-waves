@@ -41,6 +41,7 @@ import { join } from 'node:path';
 import { CliUsageError } from './commands/payload.js';
 import type { CommandHandler, Payload } from './commands/payload.js';
 import type { FleetCliRuntime } from './composition.js';
+import { releaseCanaryHandler } from './release-canary-command.js';
 import { readsMovedAttempts } from './release-state-capabilities.js';
 
 /** The only version `ensureWorkExecutionSchema` creates or accepts; the package exports no constant for it. */
@@ -472,6 +473,7 @@ export const releaseCommands: Readonly<Record<string, CommandHandler>> = {
   install: releaseHandler('install'),
   swap: releaseHandler('swap'),
   rollback: releaseHandler('rollback'),
+  canary: releaseCanaryHandler(),
 };
 
 export async function manageReleaseFromPayload(
