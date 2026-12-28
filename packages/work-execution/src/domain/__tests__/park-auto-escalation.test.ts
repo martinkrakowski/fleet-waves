@@ -49,6 +49,16 @@ describe('parkAutoEscalationDue', () => {
     },
   );
 
+  it('is not due for blocker-after-round-2', () => {
+    // SR1: a park after exhausting the review-fix rounds is not auto-resumed; only an operator resumes it.
+    expect(PARK_AUTO_ESCALATION_REASONS).not.toContain('blocker-after-round-2');
+    expect(PARK_AUTO_ESCALATION_REASONS).toContain('seat-plan-exhausted');
+    expect(['fix-no-progress', 'step-refused', 'ambiguous', 'review-seat-unavailable'].every((r) =>
+      (PARK_AUTO_ESCALATION_REASONS as readonly string[]).includes(r),
+    )).toBe(true);
+    expect(due({ record: recordWith('blocker-after-round-2') })).toBe(false);
+  });
+
   it('is not due when the run is not parked', () => {
     expect(due({ record: recordWith(null) })).toBe(false);
   });
