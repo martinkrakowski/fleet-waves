@@ -1493,7 +1493,15 @@ describe('adopting a worktree that is already at the path', () => {
     mkdirSync(folder.worktree);
     expect(await workspaceOver(local()).createWorktreeFromRef(request(folder))).toEqual({
       outcome: 'refused',
-      reason: 'not-a-worktree-toplevel',
+      reason: 'not-this-clones-worktree',
+    });
+
+    // Another clone itself, not a linked worktree: git prints its shared folder as a relative path.
+    const plain = setup();
+    execFileSync('git', ['clone', '-q', '-b', BRANCH, plain.clone, plain.worktree]);
+    expect(await workspaceOver(local()).createWorktreeFromRef(request(plain))).toEqual({
+      outcome: 'refused',
+      reason: 'not-this-clones-worktree',
     });
 
     // A file where the worktree should be.
@@ -1637,8 +1645,8 @@ describe('adopting a worktree that is already at the path', () => {
       argv.includes('--git-common-dir') ? answered(path.relative(env.worktree, path.join(env.clone, '.git')) + '\n') : null,
     );
     expect(await workspaceOver(relativeCommon).createWorktreeFromRef(request(env))).toEqual({
-      outcome: 'unknown',
-      reason: 'common-dir-unanswered',
+      outcome: 'refused',
+      reason: 'not-this-clones-worktree',
     });
 
     const noExit = new Recording(new LocalExecutor(), (argv) =>
@@ -1702,35 +1710,94 @@ describe('ensureSavedPatch', () => {
     expect(rec.calls.some((argv) => argv.includes('apply') && argv[argv.indexOf('apply') + 1] === '--')).toBe(false);
   });
 
-  it('applies a patch once, also when two calls overlap', async () => {
+  it('applies a patch once, also when it renames, adds, deletes and changes the mode of files', async () => {
+    const long = Array.from({ length: 20 }, (_, at) => `line ${String(at)}\n`).join('');
+    const env = committing({ 'old.txt': long, 'gone.txt': 'gone\n', 'mode.sh': 'x\n' });
+    drop(env, 'old.txt');
+    put(env, 'new.txt', long);
+    drop(env, 'gone.txt');
+    put(env, 'added.bin', Buffer.from([0, 1, 2, 255]));
+    // The mode git itself writes for an executable file.
+    chmodSync(path.join(env.worktree, 'mode.sh'), 0o777 & ~process.umask());
+    await savePatchOf(env);
+    expect(readFileSync(savedRequest(env).patchPath, 'utf8')).toContain('rename from old.txt');
+    const wanted = everything(env);
+    git(env.worktree, 'reset', '-q', '--hard');
+    git(env.worktree, 'clean', '-fdq');
+    const ws = workspaceOver(local());
+    expect(await ws.ensureSavedPatch(savedRequest(env))).toEqual({ outcome: 'applied' });
+    expect(everything(env)).toEqual(wanted);
+    expect(await ws.ensureSavedPatch(savedRequest(env))).toEqual({ outcome: 'applied' });
+    expect(everything(env)).toEqual(wanted);
+    // The folder of the proof is gone again.
+    expect(readdirSync(env.root).sort()).toEqual(['attempt-1', 'attempt-1.saved.park.patch']);
+  });
+
+  it('answers unknown and removes nothing when a command names a file of somebody else', async () => {
     const env = await saved(committing());
-    const inner = new LocalExecutor();
-    let writes = 0;
-    const executor: CommandExecutorPort = {
-      async run(argv, options) {
-        if (argv.includes('apply') && argv[argv.indexOf('apply') + 1] === '--') {
-          writes += 1;
-          if (writes === 1) {
-            // The other call gets the time to reach its own write before this one runs, so both
-            // calls read the same clean tree.
-            const deadline = Date.now() + 1500;
-            while (writes < 2 && Date.now() < deadline) {
-              await new Promise((resolve) => setTimeout(resolve, 5));
-            }
-          }
-        }
-        return inner.run(argv, options);
-      },
-    };
-    const ws = workspaceOver(executor);
-    const answers = await Promise.all([
-      ws.ensureSavedPatch(savedRequest(env)),
-      ws.ensureSavedPatch(savedRequest(env)),
-    ]);
-    expect(answers).toEqual([{ outcome: 'applied' }, { outcome: 'applied' }]);
+    expect(await workspaceOver(local()).ensureSavedPatch(savedRequest(env))).toEqual({ outcome: 'applied' });
+    const valuable = path.join(env.base, 'valuable.txt');
+    writeFileSync(valuable, 'keep me\n');
+    const forged = new Recording(new LocalExecutor(), (argv) =>
+      argv[0] === 'mktemp' || argv[0] === 'mkdir' ? { exitCode: 0, signal: null, stdout: valuable + '\n', stderr: '' } : null,
+    );
+    const answer = await workspaceOver(forged).ensureSavedPatch(savedRequest(env));
+    expect(existsSync(valuable)).toBe(true);
+    expect(answer).toEqual({ outcome: 'unknown', reason: 'patch-state-unread' });
     expect(read(env, 'a.txt')).toBe('one\ntwo\n');
-    // Only one call writes the patch: the other reads the tree the first one left behind.
-    expect(writes).toBe(1);
+  });
+
+  it('answers unknown and keeps the folder when the name for the proof is taken', async () => {
+    const env = await saved(committing());
+    expect(await workspaceOver(local()).ensureSavedPatch(savedRequest(env))).toEqual({ outcome: 'applied' });
+    const taken: string[] = [];
+    const rec = new Recording(new LocalExecutor(), (argv) => {
+      if (argv[0] === 'mkdir') {
+        const folder = argv.at(-1)!;
+        mkdirSync(folder);
+        writeFileSync(path.join(folder, 'theirs'), 'x');
+        taken.push(folder);
+      }
+      return null;
+    });
+    expect(await workspaceOver(rec).ensureSavedPatch(savedRequest(env))).toEqual({
+      outcome: 'unknown',
+      reason: 'patch-state-unread',
+    });
+    expect(taken).toHaveLength(1);
+    expect(readFileSync(path.join(taken[0]!, 'theirs'), 'utf8')).toBe('x');
+  });
+
+  it.each(['--numstat', 'read-tree', 'update-index', '--cached', 'diff'])(
+    'answers unknown when the %s step of the proof gives no answer, and leaves no folder behind',
+    async (step) => {
+      const env = await saved(committing());
+      expect(await workspaceOver(local()).ensureSavedPatch(savedRequest(env))).toEqual({ outcome: 'applied' });
+      const before = everything(env);
+      const rec = new Recording(new LocalExecutor(), (argv) => (argv.includes(step) ? failed : null));
+      expect(await workspaceOver(rec).ensureSavedPatch(savedRequest(env))).toEqual({
+        outcome: 'unknown',
+        reason: 'patch-state-unread',
+      });
+      expect(everything(env)).toEqual(before);
+      expect(readdirSync(env.root).sort()).toEqual(['attempt-1', 'attempt-1.saved.park.patch']);
+    },
+  );
+
+  it('finds a patch of an ignored file, which the status does not list', async () => {
+    const env = committing();
+    put(env, 'kept.log', 'x\n');
+    git(env.worktree, 'add', '-f', 'kept.log');
+    writeFileSync(savedRequest(env).patchPath, git(env.worktree, 'diff', '--cached', '--binary', 'HEAD') + '\n');
+    git(env.worktree, 'reset', '-q');
+    expect(git(env.worktree, 'status', '--porcelain')).toBe('');
+    expect(await workspaceOver(local()).ensureSavedPatch(savedRequest(env))).toEqual({ outcome: 'applied' });
+    put(env, 'kept.log', 'other\n');
+    expect(await workspaceOver(local()).ensureSavedPatch(savedRequest(env))).toEqual({
+      outcome: 'refused',
+      reason: 'patch-does-not-apply',
+    });
+    expect(read(env, 'kept.log')).toBe('other\n');
   });
 
   it('does not take an unrelated edit for the patch', async () => {
@@ -1752,13 +1819,17 @@ describe('ensureSavedPatch', () => {
 
   it('answers unknown when the status output is not a list of records', async () => {
     const env = await saved(committing());
-    const malformed = new Recording(new LocalExecutor(), (argv) =>
-      argv.includes('status') ? { exitCode: 0, signal: null, stdout: '\0', stderr: '' } : null,
-    );
-    expect(await workspaceOver(malformed).ensureSavedPatch(savedRequest(env))).toEqual({
-      outcome: 'unknown',
-      reason: 'status-unanswered',
-    });
+    const answering = (stdout: string) =>
+      new Recording(new LocalExecutor(), (argv) =>
+        argv.includes('status') ? { exitCode: 0, signal: null, stdout, stderr: '' } : null,
+      );
+    for (const stdout of ['\0', '\n', ' M a.txt', ' M a.txt\0\0', 'xx a.txt\0', ' M \0', ' Ma.txt\0']) {
+      expect(await workspaceOver(answering(stdout)).ensureSavedPatch(savedRequest(env)), JSON.stringify(stdout)).toEqual({
+        outcome: 'unknown',
+        reason: 'status-unanswered',
+      });
+    }
+    const malformed = answering('\0');
     expect(read(env, 'a.txt')).toBe('one\n');
 
     // The status of a worktree that is adopted is read the same way.
