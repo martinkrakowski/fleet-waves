@@ -11,10 +11,12 @@ import {
   BOARD_SOURCES,
   FEATURE_PROGRESS_REQUIRED_SOURCES,
   READ_FEATURE_PROGRESS_MAX_PROJECTS,
+  FEATURE_PROGRESS_LIMITS,
   ReadFeatureProgressUseCase,
+  ReadWorkBoardUseCase,
   deriveWorkBoard,
-  gatherBoardFacts,
-  scopeFeatureProgressFacts,
+  type BoardFacts,
+  type BoardLaneCard,
   type BoardOwnerItemFact,
   type BoardQuestionFact,
   type LanePlanRecord,
@@ -255,29 +257,32 @@ function workOrder(
 }
 
 /**
- * The board of the requested projects, scoped as the use case scopes it: the
- * wait guards of a lane say what it waits for.
+ * Reads the progress of project A and keeps the facts the derivation was given:
+ * its detector sees every value the derivation reads, the facts object first.
  */
-async function scopedBoard(
-  deps: ReadFeatureProgressDependencies,
-  projectIds: readonly string[],
-) {
-  const facts = await gatherBoardFacts(deps, { nowIso: NOW, slotBudget: null });
-  const scoped = scopeFeatureProgressFacts(facts, new Set(projectIds));
-  const board = deriveWorkBoard(scoped, NOW);
-  if (!board.ok) {
-    throw new Error('unexpected board refusal: ' + board.reason);
-  }
-  return board.board;
+async function readWithDerivedFacts(options: FixtureOptions) {
+  const seen: BoardFacts[] = [];
+  const { deps } = fixture({
+    ...options,
+    isProxy: (value) => {
+      if (typeof value === 'object' && value !== null && Object.hasOwn(value, 'slotBudget')) {
+        seen.push(value as BoardFacts);
+      }
+      return types.isProxy(value);
+    },
+  });
+  const progress = await readProgress(deps, [PROJECT_A]);
+  expect(seen).toHaveLength(1);
+  return { progress, derivedFacts: seen[0] };
 }
 
-/** The dependency guards of a card: the rows that say what the lane waits for. */
-function dependencyGuards(
-  card: { readonly waitsOn: readonly { readonly reason: string; readonly state: string }[] } | undefined,
-): { readonly reason: string; readonly state: string }[] {
-  return (card?.waitsOn ?? [])
-    .filter((row) => row.reason === 'after-not-done' || row.reason === 'after-unresolved')
-    .map((row) => ({ reason: row.reason, state: row.state }));
+/** The lane as the full board's own use case shows it. */
+async function fullBoardLane(options: FixtureOptions, key: string): Promise<BoardLaneCard> {
+  const result = await new ReadWorkBoardUseCase(fixture(options).deps).readWorkBoard({ nowIso: NOW });
+  if (result.outcome !== 'read') throw new Error('unexpected refusal: ' + result.reason);
+  const card = result.board.lanes.find((lane) => lane.key === key);
+  if (card === undefined) throw new Error('no card ' + key);
+  return card;
 }
 
 describe('ReadFeatureProgressUseCase', () => {
@@ -610,102 +615,123 @@ describe('ReadFeatureProgressUseCase', () => {
     expect(progress.featureSets[0].unlinkedMergedCount).toBe(1);
   });
 
-  it('reads a requested lane whose predecessor in another project merged as queued', async () => {
+  const merged = {
+    links: [link(REPO_B, 1, PROJECT_B, PLAN_B, 'B1')],
+    merges: [merge(REPO_B, 1)],
+  };
+  const planned = plan(PROJECT_B, PLAN_B, { id: 'beta', title: 'Beta' }, [], [planLane('B1', [], ['B1-old'])]);
+  const dropped = plan(PROJECT_B, PLAN_B, { id: 'beta', title: 'Beta' }, [], [
+    { ...planLane('B1'), status: 'dropped' },
+  ]);
+  const predecessors: readonly {
+    readonly name: string;
+    readonly options: FixtureOptions;
+    readonly after?: string;
+    readonly guard: { readonly reason: string; readonly state: string };
+  }[] = [
+    { name: 'merged', options: { plans: [planned], ...merged }, guard: { reason: 'after-not-done', state: 'clear' } },
+    {
+      name: 'merged and named by a former id',
+      options: { plans: [planned], ...merged },
+      after: 'B1-old',
+      guard: { reason: 'after-not-done', state: 'clear' },
+    },
+    {
+      name: 'merged by its work order only',
+      options: { plans: [planned], workOrders: [workOrder('wo-b1', PROJECT_B, PLAN_B, 'B1', 'merged')] },
+      guard: { reason: 'after-not-done', state: 'clear' },
+    },
+    { name: 'not merged', options: { plans: [planned] }, guard: { reason: 'after-not-done', state: 'blocked' } },
+    { name: 'dropped', options: { plans: [dropped] }, guard: { reason: 'after-dropped', state: 'blocked' } },
+    {
+      name: 'dropped with a merge record',
+      options: { plans: [dropped], ...merged },
+      guard: { reason: 'after-dropped', state: 'blocked' },
+    },
+    { name: 'absent', options: {}, guard: { reason: 'after-unresolved', state: 'blocked' } },
+    {
+      name: 'absent with a merge record',
+      options: { ...merged },
+      guard: { reason: 'after-unresolved', state: 'blocked' },
+    },
+  ];
+
+  it.each(predecessors)(
+    'derives a requested lane as the full board shows it when its predecessor in another project is $name',
+    async ({ options, after, guard }) => {
+      const complete: FixtureOptions = {
+        ...options,
+        profiles: [profile(PROJECT_A, REPO_A), profile(PROJECT_B, REPO_B)],
+        plans: [
+          plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, [], [
+            planLane('A1', [{ projectId: PROJECT_B, planId: PLAN_B, laneId: after ?? 'B1' }]),
+          ]),
+          ...(options.plans ?? []),
+        ],
+      };
+      const key = PROJECT_A + '/' + PLAN_A + '/A1';
+      const expected = await fullBoardLane(complete, key);
+      expect(expected.waitsOn.filter((row) => row.reason.startsWith('after-'))).toMatchObject([guard]);
+
+      const { progress, derivedFacts } = await readWithDerivedFacts(complete);
+      const derived = deriveWorkBoard(derivedFacts, NOW);
+      if (!derived.ok) throw new Error('unexpected board refusal: ' + derived.reason);
+      expect(derived.board.lanes.find((lane) => lane.key === key)).toEqual(expected);
+
+      expect(expected.placement).toBe('queued');
+      expect(progress.featureSets).toHaveLength(1);
+      expect(progress.featureSets[0]).toMatchObject({
+        featureSetId: 'alpha',
+        planIds: [PROJECT_A + '/' + PLAN_A],
+        counts: { merged: 0, inFlight: 0, parked: 0, queued: 1, excluded: 0, rollup: 0, totalCounted: 1 },
+      });
+    },
+  );
+
+  it('counts only the requested project in a feature set and an Ungrouped row that two projects share', async () => {
+    const shared = { id: 'shared', title: 'Shared' };
     const { deps } = fixture({
       profiles: [profile(PROJECT_A, REPO_A), profile(PROJECT_B, REPO_B)],
       plans: [
-        plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, ['A1', 'A2'], [
-          planLane('A1'),
-          planLane('A2', [{ projectId: PROJECT_B, planId: PLAN_B, laneId: 'B1' }]),
-        ]),
-        plan(PROJECT_B, PLAN_B, { id: 'beta', title: 'Beta' }, ['B1']),
+        plan(PROJECT_A, PLAN_A, shared, ['A1']),
+        plan(PROJECT_A, 'loose-a', null, ['A2', 'A3']),
+        plan(PROJECT_B, PLAN_B, { id: 'shared', title: 'A shared title' }, ['B1', 'B2']),
+        plan(PROJECT_B, 'loose-b', null, ['B3']),
       ],
       links: [link(REPO_B, 1, PROJECT_B, PLAN_B, 'B1')],
-      merges: [merge(REPO_B, 1)],
+      merges: [merge(REPO_B, 1), merge(REPO_B, 2)],
     });
     const progress = await readProgress(deps, [PROJECT_A]);
-    expect(progress.featureSets.map((row) => row.featureSetId)).toEqual(['alpha']);
-    expect(progress.featureSets[0]).toMatchObject({
-      planIds: [PROJECT_A + '/' + PLAN_A],
-      counts: {
-        merged: 0,
-        inFlight: 0,
-        parked: 0,
-        queued: 2,
-        excluded: 0,
-        rollup: 0,
-        totalCounted: 2,
-      },
-    });
+    expect(
+      progress.featureSets.map((row) => ({
+        id: row.featureSetId,
+        title: row.title,
+        planIds: row.planIds,
+        merged: row.counts?.merged,
+        total: row.counts?.totalCounted,
+        unlinked: row.unlinkedMergedCount,
+      })),
+    ).toEqual([
+      { id: 'shared', title: 'Shared', planIds: [PROJECT_A + '/' + PLAN_A], merged: 0, total: 1, unlinked: 0 },
+      { id: null, title: 'Ungrouped', planIds: [PROJECT_A + '/loose-a'], merged: 0, total: 2, unlinked: 0 },
+    ]);
   });
 
-  it('does not read a merged predecessor in another project as an unresolved dependency', async () => {
-    const { deps } = fixture({
+  it('rejects, and shows no partial row, when the records of the whole installation pass the derivation limit', async () => {
+    const options = (count: number): FixtureOptions => ({
       profiles: [profile(PROJECT_A, REPO_A), profile(PROJECT_B, REPO_B)],
-      plans: [
-        plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, ['A1', 'A2'], [
-          planLane('A1'),
-          planLane('A2', [{ projectId: PROJECT_B, planId: PLAN_B, laneId: 'B1' }]),
-        ]),
-        plan(PROJECT_B, PLAN_B, { id: 'beta', title: 'Beta' }, ['B1']),
-      ],
-      links: [link(REPO_B, 1, PROJECT_B, PLAN_B, 'B1')],
-      merges: [merge(REPO_B, 1)],
+      plans: [plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, ['A1'])],
+      merges: Array.from({ length: count }, (_, index) => merge(REPO_B, index + 1)),
     });
-    const board = await scopedBoard(deps, [PROJECT_A]);
-    const card = board.lanes.find((lane) => lane.key === PROJECT_A + '/' + PLAN_A + '/A2');
-    expect(card?.placement).toBe('queued');
-    expect(dependencyGuards(card)).toEqual([]);
-  });
-
-  it('does not read a predecessor in another project recorded as merged as an unresolved dependency', async () => {
-    const { deps } = fixture({
-      profiles: [profile(PROJECT_A, REPO_A), profile(PROJECT_B, REPO_B)],
-      plans: [
-        plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, ['A1', 'A2'], [
-          planLane('A1'),
-          planLane('A2', [{ projectId: PROJECT_B, planId: PLAN_B, laneId: 'B1' }]),
-        ]),
-        plan(PROJECT_B, PLAN_B, { id: 'beta', title: 'Beta' }, ['B1']),
-      ],
-      workOrders: [workOrder('wo-b1', PROJECT_B, PLAN_B, 'B1', 'merged')],
+    const read = (count: number): Promise<ReadFeatureProgressResult> =>
+      new ReadFeatureProgressUseCase(fixture(options(count)).deps).readFeatureProgress({
+        nowIso: NOW,
+        projectIds: [PROJECT_A],
+      });
+    expect((await read(FEATURE_PROGRESS_LIMITS.maxArrayLength)).outcome).toBe('read');
+    expect(await read(FEATURE_PROGRESS_LIMITS.maxArrayLength + 1)).toEqual({
+      outcome: 'rejected',
+      reason: 'hostile-facts',
     });
-    const board = await scopedBoard(deps, [PROJECT_A]);
-    const card = board.lanes.find((lane) => lane.key === PROJECT_A + '/' + PLAN_A + '/A2');
-    expect(dependencyGuards(card)).toEqual([]);
-  });
-
-  it('does not read a merged predecessor named by an alias in another project as an unresolved dependency', async () => {
-    const { deps } = fixture({
-      profiles: [profile(PROJECT_A, REPO_A), profile(PROJECT_B, REPO_B)],
-      plans: [
-        plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, ['A1', 'A2'], [
-          planLane('A1'),
-          planLane('A2', [{ projectId: PROJECT_B, planId: PLAN_B, laneId: 'B1-old' }]),
-        ]),
-        plan(PROJECT_B, PLAN_B, { id: 'beta', title: 'Beta' }, [], [planLane('B1', [], ['B1-old'])]),
-      ],
-      links: [link(REPO_B, 1, PROJECT_B, PLAN_B, 'B1')],
-      merges: [merge(REPO_B, 1)],
-    });
-    const board = await scopedBoard(deps, [PROJECT_A]);
-    const card = board.lanes.find((lane) => lane.key === PROJECT_A + '/' + PLAN_A + '/A2');
-    expect(dependencyGuards(card)).toEqual([]);
-  });
-
-  it('reads a predecessor in another project that has not merged as an unresolved dependency', async () => {
-    const { deps } = fixture({
-      profiles: [profile(PROJECT_A, REPO_A), profile(PROJECT_B, REPO_B)],
-      plans: [
-        plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, ['A1', 'A2'], [
-          planLane('A1'),
-          planLane('A2', [{ projectId: PROJECT_B, planId: PLAN_B, laneId: 'B1' }]),
-        ]),
-        plan(PROJECT_B, PLAN_B, { id: 'beta', title: 'Beta' }, ['B1']),
-      ],
-    });
-    const board = await scopedBoard(deps, [PROJECT_A]);
-    const card = board.lanes.find((lane) => lane.key === PROJECT_A + '/' + PLAN_A + '/A2');
-    expect(dependencyGuards(card)).toEqual([{ reason: 'after-unresolved', state: 'blocked' }]);
   });
 });
