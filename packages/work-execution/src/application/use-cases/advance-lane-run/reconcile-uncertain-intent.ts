@@ -9,6 +9,8 @@
  * so the owner resolves them. Application-level: it depends on ports only.
  */
 
+import { sameRepositoryRef } from '@fleet/shared';
+
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import type { ForgeReadPort, PullRequestRef } from '../../ports/out/ForgeReadPort.out-port.js';
 import { classifyInterruptedIntent } from '../../../domain/lane-run-uncertain.js';
@@ -17,7 +19,10 @@ import { MERGE_QUEUE_ENTRY_STATES } from '../../../domain/merge-queue-records.js
 import { matchLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
-import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
+import { findInheritedPropertyDescriptor, readBoundedDenseArray, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
+import { isPlainRecordObject } from '../../../domain/record-schema-version.js';
+import { chooseRunEntry } from './merge-enqueue.js';
+import type { QueueEntryView } from './merge-enqueue.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunResult, refusedResult } from './step-context.js';
 
@@ -285,14 +290,15 @@ async function observePush(
 
 /** What one merge-queue read established about the run's head. */
 type QueueHeadObservation =
-  | { readonly kind: 'done' }      // an entry merged or still live at the head
-  | { readonly kind: 'absent' }    // read cleanly; nothing merged or live at the head
+  | { readonly kind: 'done' }      // the run's pull request is merged or live in the queue at the head
+  | { readonly kind: 'absent' }    // read cleanly; no entry at the head answers for the run's pull request
   | { readonly kind: 'unavailable' }
   | { readonly kind: 'not-wired' }; // the queue port or its repository ref is absent
 
 /**
- * `merge-enqueue`: the queue entry at the run's head is the proof. An entry
- * merged at the head, or still live there, proves the enqueue landed. A clean
+ * `merge-enqueue`: the queue entry of the run's pull request at its head is the
+ * proof. An entry merged there, or still live there under the run's own
+ * repository name, proves the enqueue landed. A clean
  * read with nothing at the head lets the PR decide (a merged PR at the head
  * proves the enqueue landed); with no readable PR either, only the clean
  * queue-absent answer proves not-done. Every hostile or failing read is
@@ -312,7 +318,7 @@ async function observeMergeEnqueue(
   if (typeof headSha !== 'string' || !HEX_40_PATTERN.test(headSha)) {
     return 'unavailable';
   }
-  const queue = await queueEntryAtHead(ctx, request, headSha);
+  const queue = await queueEntryAtHead(ctx, request, headSha, record.prNumber, record.runId);
   if (queue.kind === 'done') {
     return 'proves-done';
   }
@@ -333,11 +339,142 @@ async function observeMergeEnqueue(
   return queue.kind === 'absent' ? 'proves-not-done' : 'unavailable';
 }
 
-/** One `listMergeEntries` read, walked bounded: what the queue holds at `headSha`. */
+interface RepositoryName {
+  readonly owner: string;
+  readonly repo: string;
+}
+
+/** The fields the reconcile reads of one queue entry at the run's head. */
+interface QueueEntryAtHead {
+  readonly repository: RepositoryName;
+  readonly pullRequest: number;
+  readonly view: QueueEntryView;
+}
+
+/** The own enumerable text `key` of `value`, or null. Never runs a getter. */
+function ownTextOf(value: object, key: string): string | null {
+  const descriptor = findInheritedPropertyDescriptor(value, key, 1)?.descriptor;
+  return descriptor?.enumerable === true && typeof descriptor.value === 'string' ? descriptor.value : null;
+}
+
+/**
+ * The owner and name of an entry's repository, or null. Only these two keys are
+ * looked up: the object's other keys are never listed or copied, so its size
+ * does not matter. Never throws.
+ */
+function repositoryNameOf(value: unknown): RepositoryName | null {
+  try {
+    if (!isPlainRecordObject(value)) {
+      return null;
+    }
+    const owner = ownTextOf(value, 'owner');
+    const repo = ownTextOf(value, 'repo');
+    return owner === null || repo === null ? null : { owner, repo };
+  } catch {
+    return null;
+  }
+}
+
+function isTextOrNull(value: unknown): value is string | null {
+  return value === null || typeof value === 'string';
+}
+
+/**
+ * The fields the reconcile needs of a snapshotted entry at `headSha`, or null
+ * when one of them is missing, of the wrong type or an unknown state. Fields it
+ * does not decide on (`reason` included) never refuse the entry.
+ */
+function readEntryAtHead(
+  entry: Record<string, unknown>,
+  headSha: string,
+  runRepository: RepositoryName,
+): QueueEntryAtHead | null {
+  const { state, pullRequest, entryId, supersedes, runId, reason } = entry;
+  const repository = repositoryNameOf(entry['repository']);
+  if (
+    repository === null ||
+    typeof state !== 'string' || !(MERGE_QUEUE_ENTRY_STATES as readonly string[]).includes(state) ||
+    typeof pullRequest !== 'number' ||
+    typeof entryId !== 'string' ||
+    !isTextOrNull(supersedes) ||
+    !isTextOrNull(runId)
+  ) {
+    return null;
+  }
+  return {
+    repository,
+    pullRequest,
+    view: {
+      entryId,
+      state,
+      reason: typeof reason === 'string' ? reason : null,
+      supersedes,
+      headOid: headSha,
+      runId,
+      underRunName: repository.owner === runRepository.owner && repository.repo === runRepository.repo,
+    },
+  };
+}
+
+/**
+ * The entries at `headSha`, or null when the listing was not read cleanly: an
+ * entry that is no plain data record or has no text `headOid`, or an entry at
+ * `headSha` with an unreadable field. The other fields of an entry at another
+ * head are not looked at.
+ */
+function entriesAtHead(
+  rawEntries: readonly unknown[],
+  headSha: string,
+  runRepository: RepositoryName,
+): readonly QueueEntryAtHead[] | null {
+  const atHead: QueueEntryAtHead[] = [];
+  for (const rawEntry of rawEntries) {
+    const entry = snapshotEntry(rawEntry);
+    if (entry === null || typeof entry['headOid'] !== 'string') {
+      return null;
+    }
+    if (entry['headOid'] !== headSha) {
+      continue;
+    }
+    const read = readEntryAtHead(entry, headSha, runRepository);
+    if (read === null) {
+      return null;
+    }
+    atHead.push(read);
+  }
+  return atHead;
+}
+
+/** What the queue entries of the run's pull request at `headSha` prove, by the hand-off's own decision rule. */
+function observationOfViews(views: readonly QueueEntryView[], headSha: string, runId: string): QueueHeadObservation {
+  // The rule finds an own-name entry by its minted id or while it is live. No minted id is
+  // passed here, so an own-name entry that is already merged is answered first.
+  if (views.some((view) => view.underRunName && view.headOid === headSha && view.state === 'merged')) {
+    return { kind: 'done' };
+  }
+  switch (chooseRunEntry(views, null, headSha, runId, false).kind) {
+    case 'own':
+    case 'other-merged':
+      return { kind: 'done' };
+    case 'other-live':
+      // The run may never be served by an entry under another name: not proof of either.
+      return { kind: 'unavailable' };
+    case 'none':
+      return { kind: 'absent' };
+  }
+}
+
+/**
+ * One `listMergeEntries` read, walked bounded: what the queue holds at `headSha`
+ * for the run's pull request. Without a pull request number, an entry of the
+ * run's repository at the head cannot be told apart and is unobservable.
+ */
 async function queueEntryAtHead(
   ctx: AdvanceStepContext,
   request: AdvanceLaneRunRequest,
   headSha: string,
+  prNumber: number | null,
+  runId: string,
 ): Promise<QueueHeadObservation> {
   const mergeQueue = ctx.deps.mergeQueue;
   const repository = ctx.deps.forgeRepository;
@@ -358,41 +495,19 @@ async function queueEntryAtHead(
   if (listing === null) {
     return { kind: 'unavailable' };
   }
-  for (const rawEntry of listing.array) {
-    const entry = snapshotEntry(rawEntry);
-    if (entry === null) {
-      // A hole, Proxy or getter-backed entry means the listing was never read
-      // cleanly: the queue's state at this head is unobservable, not absent.
-      return { kind: 'unavailable' };
-    }
-    const entryHead: unknown = entry['headOid'];
-    if (typeof entryHead !== 'string') {
-      // An entry without a readable head is malformed, not absent: the queue's
-      // state at this head cannot be established cleanly, so the read is
-      // unobservable rather than a silent skip that could classify a hostile
-      // listing as a clean not-done.
-      return { kind: 'unavailable' };
-    }
-    if (entryHead !== headSha) {
-      continue;
-    }
-    const state: unknown = entry['state'];
-    if (typeof state !== 'string') {
-      // An entry at this head whose state cannot be read is unobservable.
-      return { kind: 'unavailable' };
-    }
-    // Merged or still live at the head proves the enqueue; dropped and
-    // superseded entries at the head do not (the head moved past them). An
-    // unrecognized state string is not proof of either: it is unobservable.
-    if (state === 'dropped' || state === 'superseded') {
-      continue;
-    }
-    if (MERGE_QUEUE_ENTRY_STATES.includes(state as (typeof MERGE_QUEUE_ENTRY_STATES)[number])) {
-      return { kind: 'done' };
-    }
+  if (listing.array.length === 0) {
+    return { kind: 'absent' };
+  }
+  const atHead = entriesAtHead(listing.array, headSha, repository);
+  if (atHead === null) {
     return { kind: 'unavailable' };
   }
-  return { kind: 'absent' };
+  const ofRepository = atHead.filter((entry) => sameRepositoryRef(entry.repository, repository));
+  if (prNumber === null) {
+    return { kind: ofRepository.length > 0 ? 'unavailable' : 'absent' };
+  }
+  const views = ofRepository.filter((entry) => entry.pullRequest === prNumber).map((entry) => entry.view);
+  return observationOfViews(views, headSha, runId);
 }
 
 /** One `readPullRequest` read: whether the same-repository PR is merged into the run's base branch at exactly `headSha`. */

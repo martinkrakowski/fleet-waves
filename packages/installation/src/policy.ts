@@ -1543,6 +1543,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     fixNoProgressCapMinutes: 25,
     reviewSeatUnavailableWindowMinutes: 120,
     codeReviewBesideBriefCheck: false,
+    convergingReviews: false,
     premergeMode: 'human-gate',
     ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     slowSuites: 'local',
@@ -1552,6 +1553,7 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     gateSequence: false,
     detachedReviews: false,
     reviewQueueCap: false,
+    ciRerunFailedOnce: false,
     orchestratorTick: freshDefaultConductorOrchestratorTick(),
     reaper: freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
@@ -1621,6 +1623,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   if (Object.hasOwn(block, 'codeReviewBesideBriefCheck') && typeof codeReviewBesideBriefCheck !== 'boolean') {
     return freshDefaultConductorPolicy();
   }
+  const convergingReviews = readOwnDataProperty(block, 'convergingReviews');
+  if (Object.hasOwn(block, 'convergingReviews') && typeof convergingReviews !== 'boolean') {
+    return freshDefaultConductorPolicy();
+  }
   const premergeMode = readResolvedConductorPremergeMode(block);
   if (premergeMode === undefined) {
     return freshDefaultConductorPolicy();
@@ -1664,6 +1670,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   }
   const reviewQueueCap = readOwnDataProperty(block, 'reviewQueueCap');
   if (Object.hasOwn(block, 'reviewQueueCap') && typeof reviewQueueCap !== 'boolean') {
+    return freshDefaultConductorPolicy();
+  }
+  const ciRerunFailedOnce = readOwnDataProperty(block, 'ciRerunFailedOnce');
+  if (Object.hasOwn(block, 'ciRerunFailedOnce') && typeof ciRerunFailedOnce !== 'boolean') {
     return freshDefaultConductorPolicy();
   }
   const orchestratorTick = readResolvedConductorOrchestratorTick(block);
@@ -1765,6 +1775,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     fixNoProgressCapMinutes: fixNoProgressCapMinutes ?? 25,
     reviewSeatUnavailableWindowMinutes: reviewSeatUnavailableWindowMinutes ?? 120,
     codeReviewBesideBriefCheck: codeReviewBesideBriefCheck === true,
+    convergingReviews: convergingReviews === true,
     premergeMode,
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     slowSuites,
@@ -1774,6 +1785,7 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     gateSequence: gateSequence === true,
     detachedReviews: detachedReviews === true,
     reviewQueueCap: reviewQueueCap === true,
+    ciRerunFailedOnce: ciRerunFailedOnce === true,
     orchestratorTick,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),

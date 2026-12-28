@@ -4907,6 +4907,8 @@ describe('AdvanceLaneRunUseCase fix-round prepare with two failed reviews of one
     readonly findings: readonly ReviewRequestFinding[];
     readonly head12?: string;
     readonly receipt?: 'absent';
+    /** How the receipt is stored, when its verdict word does not follow the step result. */
+    readonly stored?: { readonly verdict: 'passed' } | { readonly verdict: 'failed'; readonly clearedByScope: true };
   }
 
   /** Journals the reviews in order, each with its own receipt, then enters `fixing`. */
@@ -4935,6 +4937,7 @@ describe('AdvanceLaneRunUseCase fix-round prepare with two failed reviews of one
           candidateHeadSha: COMMIT_A,
           verdict: review.reasonCode === 'review-failed' ? 'failed' : 'passed',
           findings: review.findings,
+          ...review.stored,
         },
       };
     });
@@ -5037,6 +5040,47 @@ describe('AdvanceLaneRunUseCase fix-round prepare with two failed reviews of one
     });
 
     expect(await numberedFixesOf(harness)).toEqual([CODE_FIX, BRIEF_FIX, '[gate] command 1 — fail, exit 1']);
+  });
+
+  it('a failed gate does not hand over the cleared major of a passed review', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    const minor: ReviewRequestFinding = { findingId: 'finding-7', severity: 'minor', summary: 'a small remark', filePath: 'src/ex.ts', line: 30 };
+    const cleared: ReviewRequestFinding = { findingId: 'finding-8', severity: 'major', summary: 'a cleared defect', filePath: 'src/ex.ts', line: 12 };
+    await seedReviews(harness, [
+      { step: 'code-review', reasonCode: 'review-passed', findings: [cleared, minor], stored: { verdict: 'failed', clearedByScope: true } },
+    ]);
+    await seedGateFailure(harness);
+    await harness.executionJournal.appendJournalEntry({
+      id: 'attempt-example-1:accept:' + COMMIT_A + ':0',
+      attemptId: 'attempt-example-1',
+      workOrderId: 'wo-example-1',
+      action: 'accept',
+      baseCommit: COMMIT_A,
+      recordedAtIso: NOW,
+      status: 'completed',
+      sessionId: null,
+      detail: JSON.stringify({ predicate: 'command 1', kind: 'command', verdict: 'fail', exitCode: 1, durationMs: 10, detail: 'text' }),
+    });
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+    const prose = harness.briefRequests[0]!.proseMarkdown;
+    expect(prose).toContain('a small remark');
+    expect(prose).not.toContain('a cleared defect');
+  });
+
+  it('the newest failed step decides, whatever the verdict word of its receipt', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviews(harness, [
+      briefFailed,
+      { ...codeFailed, findings: [{ ...briefFinding, filePath: 'src/other.ts' }], stored: { verdict: 'passed' } },
+    ]);
+    await appendIntent(harness, acceptKeyAt(HEAD12_A), null, NOW);
+    await appendResult(harness, acceptKeyAt(HEAD12_A), 'completed', 'acceptance-rejected', NOW, 'review-findings');
+    await conduct(harness, 'fixing', NOW);
+    harness.setChangedPaths(['src/ex.ts']);
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'refused', reasonCode: 'no-in-scope-findings' });
+    expect(harness.fixRequests).toHaveLength(0);
   });
 });
 
@@ -5219,6 +5263,27 @@ describe('AdvanceLaneRunUseCase fix-round prepare from a failed pre-merge receip
     await seedFailedHold(none, 'review-passed', () => recorded([outside]));
     none.setChangedPaths(['src/ex.ts']);
     await expectRefused(none, { reasonCode: 'no-in-scope-findings' });
+  });
+
+  it('refuses to prepare a fix from a pre-merge review that its step passed by its scope', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    let requestId: string | null = null;
+    await seedFailedHold(harness, 'review-passed', () => ({ ...recorded([major]), requestId: requestId!, clearedByScope: true }));
+    const entries = await harness.runJournal.listForRun(RUN_ID);
+    requestId = entries.find((entry) => entry.kind === 'intent' && entry.key === stepKey('pre-merge'))!.mintedId;
+    expect(requestId).not.toBeNull();
+    harness.setChangedPaths(null);
+
+    await expectRefused(harness, { reasonCode: 'prepare-refused', detail: 'prepare-no-review-findings' });
+  });
+
+  it('a cleared mark without the passed step of this run changes nothing', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedFailedHold(harness, 'review-passed', () => ({ ...recorded([major]), clearedByScope: true }));
+    harness.setChangedPaths(null);
+
+    expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'prepared' });
+    expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([[MAJOR_FIX]]);
   });
 
 });
