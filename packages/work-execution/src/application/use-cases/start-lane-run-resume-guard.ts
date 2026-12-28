@@ -11,8 +11,10 @@ import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
 import { laneRunStartResumeKey, parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
-import { isSafeConductorBranch, resumedRunIdFromBranch } from '../../domain/lane-run-records.js';
+import { isSafeConductorBranch, LANE_RUN_ID_PATTERN, resumedRunIdFromBranch } from '../../domain/lane-run-records.js';
 import type { LaneRunTier } from '../../domain/lane-run-records.js';
+import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
+import { ATTEMPT_ID_PATTERN } from '../../domain/start-incomplete-fact.js';
 import type {
   StartLaneRunRequest,
   StartLaneRunResumeHandover,
@@ -25,10 +27,16 @@ const RESERVED_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype
 /** 16 start-resume ordinals, 0 to 15; the journal scan never walks more. */
 const START_RESUME_ORDINAL_COUNT = 16;
 
-const SHA1_HEX_40 = /^[0-9a-f]{40}$/;
+/** A commit id is either SHA-1 (40) or SHA-256 (64) lowercase hex. */
+const COMMIT_HEX_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
-/** Closed outcomes a salvage-resume start may pass over and try the next ordinal. */
-const PASS_OVER_OUTCOMES: readonly string[] = ['refused', 'not-started', 'cancelled-unstarted'];
+/** Non-final result outcomes: the key remains open until a final result lands. */
+const NON_FINAL_OUTCOMES: readonly string[] = ['ambiguous', 'uncertain'];
+
+/** Final outcomes a start-resume key may hold. */
+const START_RESUME_FINAL_OUTCOMES: readonly string[] = [
+  'completed', 'refused', 'not-started', 'cancelled-unstarted',
+];
 
 /**
  * Whether the frozen snapshot carries a prototype-polluting key
@@ -114,16 +122,12 @@ export function readStartLaneRunResumeRequest(
     return INVALID_REQUEST;
   }
   const request = snap.value;
-  const tier = request.tier;
-  if (tier !== undefined && (typeof tier !== 'number' || (tier !== 1 && tier !== 2))) {
+  if (!isValidRequestFields(request)) {
     return INVALID_REQUEST;
   }
   const resumeRead = readResume(request);
   if (!resumeRead.ok) {
     return resumeRead;
-  }
-  if (!isValidBriefShape(request.brief)) {
-    return INVALID_REQUEST;
   }
   return {
     ok: true,
@@ -147,6 +151,28 @@ type ReadResumeResult =
     }
   | { readonly ok: false; readonly reason: ReadStartLaneRunResumeRefusal };
 
+function isValidRequestFields(request: Record<string, unknown>): boolean {
+  if (typeof request.runId !== 'string' || !LANE_RUN_ID_PATTERN.test(request.runId)) {
+    return false;
+  }
+  if (typeof request.attemptId !== 'string' || !ATTEMPT_ID_PATTERN.test(request.attemptId)) {
+    return false;
+  }
+  if (request.tier !== 1 && request.tier !== 2) {
+    return false;
+  }
+  if (
+    typeof request.runPolicyRevision !== 'string'
+    || request.runPolicyRevision.trim().length === 0
+  ) {
+    return false;
+  }
+  if (typeof request.nowIso !== 'string' || !isCalendarDateTime(request.nowIso)) {
+    return false;
+  }
+  return isValidBriefShape(request.brief);
+}
+
 function readResume(request: Record<string, unknown>): ReadResumeResult {
   const resume = request.resume;
   if (
@@ -168,7 +194,7 @@ function readResume(request: Record<string, unknown>): ReadResumeResult {
   ) {
     return INVALID_REQUEST;
   }
-  if (typeof resume.fromHead !== 'string' || !SHA1_HEX_40.test(resume.fromHead)) {
+  if (typeof resume.fromHead !== 'string' || !COMMIT_HEX_PATTERN.test(resume.fromHead)) {
     return INVALID_REQUEST;
   }
   return readHandover(resume.handover, fromBranch, resume.fromHead);
@@ -187,13 +213,7 @@ function readHandover(
     if (!hasExactKeys(handover, ['status'])) {
       return INVALID_REQUEST;
     }
-    return {
-      ok: true,
-      fromBranch,
-      fromHead,
-      handover: { status: 'unreadable' },
-      handoverMarkdown: '',
-    };
+    return HANDOVER_UNREADABLE;
   }
   if (status === 'read') {
     if (
@@ -201,6 +221,9 @@ function readHandover(
       || typeof handover.markdown !== 'string'
     ) {
       return INVALID_REQUEST;
+    }
+    if (Buffer.byteLength(handover.markdown, 'utf8') > PROSE_MARKDOWN_MAX_BYTES) {
+      return HANDOVER_UNREADABLE;
     }
     return {
       ok: true,
@@ -287,30 +310,59 @@ const CONFLICT: { readonly decision: 'conflict' } = Object.freeze({ decision: 'c
 
 interface KeyEntryClassification {
   readonly intents: readonly LaneRunJournalEntryRecord[];
-  readonly results: readonly LaneRunJournalEntryRecord[];
+  readonly finalResult: LaneRunJournalEntryRecord | null;
   readonly damaged: boolean;
+}
+
+function classifyResult(
+  entry: LaneRunJournalEntryRecord,
+  hasFinal: boolean,
+): { damaged: boolean; isFinal: boolean } {
+  const outcome: unknown = entry.outcome;
+  if (typeof outcome !== 'string') {
+    return { damaged: true, isFinal: false };
+  }
+  if (NON_FINAL_OUTCOMES.includes(outcome)) {
+    return { damaged: hasFinal, isFinal: false };
+  }
+  if (!START_RESUME_FINAL_OUTCOMES.includes(outcome)) {
+    return { damaged: true, isFinal: false };
+  }
+  if (hasFinal) {
+    return { damaged: true, isFinal: false };
+  }
+  return { damaged: false, isFinal: true };
 }
 
 function classifyEntries(entries: readonly LaneRunJournalEntryRecord[]): KeyEntryClassification {
   const intents: LaneRunJournalEntryRecord[] = [];
-  const results: LaneRunJournalEntryRecord[] = [];
+  let resultCount = 0;
+  let finalResult: LaneRunJournalEntryRecord | null = null;
   let damaged = false;
   for (const entry of entries) {
     if (entry.kind === 'intent') {
       intents.push(entry);
-      if (typeof entry.mintedId !== 'string') {
+      if (typeof entry.mintedId !== 'string' || !entry.mintedId.startsWith('req:')) {
         damaged = true;
       }
-    } else if (entry.kind === 'result') {
-      results.push(entry);
-    } else {
+      continue;
+    }
+    if (entry.kind !== 'result') {
       damaged = true;
+      continue;
+    }
+    resultCount += 1;
+    const classified = classifyResult(entry, finalResult !== null);
+    if (classified.damaged) {
+      damaged = true;
+    } else if (classified.isFinal) {
+      finalResult = entry;
     }
   }
-  if (intents.length > 1 || (results.length > 0 && intents.length === 0)) {
+  if (intents.length > 1 || (resultCount > 0 && intents.length === 0)) {
     damaged = true;
   }
-  return { intents, results, damaged };
+  return { intents, finalResult, damaged };
 }
 
 /**
@@ -323,7 +375,7 @@ function runEntriesConflict(
   input: StartResumeJournalStateInput,
 ): boolean {
   const expectedMintedId = 'req:' + input.requestDigest;
-  const groups = new Map<string, KeyEntryClassification>();
+  const grouped = new Map<string, { readonly entries: LaneRunJournalEntryRecord[]; readonly parsed: NonNullable<ReturnType<typeof parseLaneRunKey>> }>();
   for (const entry of input.runEntries) {
     if (entry.key === null) {
       continue;
@@ -332,19 +384,27 @@ function runEntriesConflict(
     if (parsed === null || parsed.kind !== 'start-resume') {
       continue;
     }
-    const group = groups.get(entry.key) ?? { intents: [], results: [], damaged: false };
-    const merged = classifyEntries([...group.intents, ...group.results, entry]);
-    groups.set(entry.key, merged);
-    if (merged.damaged) {
+    const group = grouped.get(entry.key) ?? { entries: [], parsed };
+    group.entries.push(entry);
+    grouped.set(entry.key, group);
+  }
+  for (const { entries, parsed } of grouped.values()) {
+    const group = classifyEntries(entries);
+    if (group.damaged) {
       return true;
     }
-    if (merged.results.length > 0) {
+    if (group.intents.length === 0 || group.finalResult !== null) {
       continue;
     }
-    const intent = merged.intents[0];
-    const forRequestedHead = parsed.branchDigest12 === input.branchDigest12
+    const intent = group.intents[0]!;
+    const forRequestedHead = parsed.kind === 'start-resume'
+      && parsed.branchDigest12 === input.branchDigest12
       && parsed.head12 === input.head12;
-    if (intent === undefined || !forRequestedHead || intent.mintedId !== expectedMintedId) {
+    if (
+      !forRequestedHead
+      || intent.mintedId !== expectedMintedId
+      || intent.runId !== input.runId
+    ) {
       return true;
     }
   }
@@ -360,23 +420,18 @@ function decideOrdinal(
     return 'conflict';
   }
   if (group.intents.length === 0) {
-    return group.results.length === 0 ? 'free' : 'conflict';
+    return 'free';
   }
   const intent = group.intents[0]!;
   const expectedMintedId = 'req:' + input.requestDigest;
-  const mintedMatches = intent.mintedId === expectedMintedId;
-  const runMatches = intent.runId === input.runId;
-  if (group.results.length === 0) {
-    return mintedMatches && runMatches ? 'same-open' : 'conflict';
+  const matches = intent.mintedId === expectedMintedId && intent.runId === input.runId;
+  if (group.finalResult === null) {
+    return matches ? 'same-open' : 'conflict';
   }
-  const result = group.results[0]!;
-  if (result.outcome === 'completed') {
-    return mintedMatches && runMatches ? 'same-completed' : 'conflict';
+  if (group.finalResult.outcome === 'completed') {
+    return matches ? 'same-completed' : 'conflict';
   }
-  if (PASS_OVER_OUTCOMES.includes(result.outcome as string)) {
-    return 'pass-over';
-  }
-  return 'conflict';
+  return 'pass-over';
 }
 
 /**
@@ -424,7 +479,7 @@ export function findOpenStartResumeKeysForRun(
   runEntries: readonly LaneRunJournalEntryRecord[],
 ): readonly string[] {
   const hasIntent = new Set<string>();
-  const hasResult = new Set<string>();
+  const hasFinalResult = new Set<string>();
   for (const entry of runEntries) {
     if (entry.key === null) {
       continue;
@@ -435,13 +490,13 @@ export function findOpenStartResumeKeysForRun(
     }
     if (entry.kind === 'intent') {
       hasIntent.add(entry.key);
-    } else if (entry.kind === 'result') {
-      hasResult.add(entry.key);
+    } else if (entry.kind === 'result' && !NON_FINAL_OUTCOMES.includes(entry.outcome as string)) {
+      hasFinalResult.add(entry.key);
     }
   }
   const openKeys: string[] = [];
   for (const key of hasIntent) {
-    if (!hasResult.has(key)) {
+    if (!hasFinalResult.has(key)) {
       openKeys.push(key);
     }
   }

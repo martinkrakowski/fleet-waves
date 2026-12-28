@@ -181,6 +181,55 @@ describe('readStartLaneRunResumeRequest', () => {
       ok: false,
       reason: 'invalid-request',
     });
+
+    // A SHA-256 (64-hex) commit id is accepted for fromHead.
+    const sha256Request = validRequest();
+    const sha256Head = '0123456789abcdef'.repeat(4);
+    (sha256Request.resume as Record<string, unknown>).fromHead = sha256Head;
+    const readSha256 = readStartLaneRunResumeRequest(sha256Request, isProxy);
+    expect(readSha256.ok).toBe(true);
+    if (readSha256.ok) {
+      expect(readSha256.resume.fromHead).toBe(sha256Head);
+    }
+  });
+
+  it('refuses requests with missing or wrong-typed required fields', () => {
+    const refused = { ok: false, reason: 'invalid-request' };
+    const missingFields = [
+      'runId',
+      'attemptId',
+      'tier',
+      'runPolicyRevision',
+      'brief',
+      'nowIso',
+      'resume',
+    ];
+    for (const field of missingFields) {
+      const missing = validRequest();
+      delete missing[field];
+      expect(readStartLaneRunResumeRequest(missing, isProxy), field).toEqual(refused);
+    }
+
+    const wrongTyped: readonly (readonly [string, unknown])[] = [
+      ['runId', 42],
+      ['runId', 'not-a-run'],
+      ['attemptId', 42],
+      ['attemptId', 'not-an-attempt'],
+      ['tier', '2'],
+      ['tier', 3],
+      ['runPolicyRevision', 42],
+      ['runPolicyRevision', '   '],
+      ['nowIso', 42],
+      ['nowIso', 'not-a-date'],
+      ['nowIso', '2026-02-31T10:00:00.000Z'],
+    ];
+    for (const [field, value] of wrongTyped) {
+      const bad = validRequest();
+      bad[field] = value;
+      expect(readStartLaneRunResumeRequest(bad, isProxy), field + '=' + String(value)).toEqual(
+        refused,
+      );
+    }
   });
 
   it('refuses hostile, null, sparse-array, prototype-polluting, Proxy, and throwing-getter requests', () => {
@@ -312,14 +361,20 @@ describe('readStartLaneRunResumeRequest', () => {
   it('refuses unreadable or over-long handover markdown as handover-unreadable', () => {
     const unreadable = validRequest();
     (unreadable.resume as Record<string, unknown>).handover = { status: 'unreadable' };
-    const readUnreadable = readStartLaneRunResumeRequest(unreadable, isProxy);
-    expect(readUnreadable.ok).toBe(true);
-    if (readUnreadable.ok) {
-      expect(readUnreadable.resume.fromBranch).toBe(FROM_BRANCH);
-      expect(readUnreadable.resume.fromHead).toBe(FROM_HEAD);
-      expect(readUnreadable.resume.handover).toEqual({ status: 'unreadable' });
-      expect(readUnreadable.handoverMarkdown).toBe('');
-    }
+    expect(readStartLaneRunResumeRequest(unreadable, isProxy)).toEqual({
+      ok: false,
+      reason: 'handover-unreadable',
+    });
+
+    const extraUnreadable = validRequest();
+    (extraUnreadable.resume as Record<string, unknown>).handover = {
+      status: 'unreadable',
+      markdown: 'x',
+    };
+    expect(readStartLaneRunResumeRequest(extraUnreadable, isProxy)).toEqual({
+      ok: false,
+      reason: 'invalid-request',
+    });
 
     const overLong = validRequest();
     (overLong.resume as Record<string, unknown>).handover = {
@@ -327,6 +382,18 @@ describe('readStartLaneRunResumeRequest', () => {
       markdown: 'x'.repeat(64 * 1024 + 1),
     };
     expect(readStartLaneRunResumeRequest(overLong, isProxy)).toEqual({
+      ok: false,
+      reason: 'handover-unreadable',
+    });
+
+    // A multibyte markdown can stay within the character bound while exceeding
+    // the 64 KiB UTF-8 byte bound.
+    const overLongBytes = validRequest();
+    (overLongBytes.resume as Record<string, unknown>).handover = {
+      status: 'read',
+      markdown: 'é'.repeat(32769),
+    };
+    expect(readStartLaneRunResumeRequest(overLongBytes, isProxy)).toEqual({
       ok: false,
       reason: 'handover-unreadable',
     });
@@ -424,6 +491,31 @@ describe('decideStartResumeJournalState', () => {
     ]);
     expect(decideStartResumeJournalState(journalInput(completedEntries, [], digest))).toEqual({
       decision: 'same-completed',
+      key: key0,
+      ordinal: 0,
+    });
+
+    // An ambiguous (non-final) result followed by a completed result reads as
+    // same-completed: the final result resolves the key.
+    const resolvedEntries = new Map<string, readonly LaneRunJournalEntryRecord[]>([
+      [key0, [
+        openIntent,
+        entry(key0, 'result', { outcome: 'ambiguous' }),
+        entry(key0, 'result', { outcome: 'completed' }),
+      ]],
+    ]);
+    expect(decideStartResumeJournalState(journalInput(resolvedEntries, [], digest))).toEqual({
+      decision: 'same-completed',
+      key: key0,
+      ordinal: 0,
+    });
+
+    // An ambiguous result without a final result leaves the key open.
+    const stillOpenEntries = new Map<string, readonly LaneRunJournalEntryRecord[]>([
+      [key0, [openIntent, entry(key0, 'result', { outcome: 'ambiguous' })]],
+    ]);
+    expect(decideStartResumeJournalState(journalInput(stillOpenEntries, [], digest))).toEqual({
+      decision: 'same-open',
       key: key0,
       ordinal: 0,
     });
@@ -532,6 +624,32 @@ describe('decideStartResumeJournalState', () => {
       ]],
     ]);
     expect(decideStartResumeJournalState(journalInput(oddOutcome))).toEqual(conflict);
+
+    // A damaged result outcome on another start-resume key in the run entries
+    // is refused even though that key is already closed.
+    const otherClosedKey = startResumeKey(4, digest);
+    expect(decideStartResumeJournalState(journalInput(
+      new Map<string, readonly LaneRunJournalEntryRecord[]>(),
+      [
+        entry(otherClosedKey, 'intent', { runId: RUN_ID, mintedId }),
+        entry(otherClosedKey, 'result', { outcome: 'overtaken' }),
+      ],
+      digest,
+    ))).toEqual(conflict);
+
+    // Closed pass-over outcomes whose intent mintedId lacks the 'req:' prefix
+    // are damaged, not passed over.
+    const passOverOutcomes = ['refused', 'not-started', 'cancelled-unstarted'] as const;
+    for (const outcome of passOverOutcomes) {
+      const badMintedClosed = new Map<string, readonly LaneRunJournalEntryRecord[]>([
+        [key0, [
+          entry(key0, 'intent', { runId: RUN_ID, mintedId: ATTEMPT_ID }),
+          entry(key0, 'result', { outcome }),
+        ]],
+      ]);
+      expect(decideStartResumeJournalState(journalInput(badMintedClosed)), outcome)
+        .toEqual(conflict);
+    }
   });
 
   it('decides exhausted when all 16 start-resume ordinals are used', () => {
@@ -571,6 +689,19 @@ describe('findOpenStartResumeKeysForRun', () => {
       entry(closedKey, 'result', { outcome: 'completed' }),
     ];
     expect(findOpenStartResumeKeysForRun(runEntries)).toEqual([openKey]);
+
+    // A key with only an ambiguous (non-final) result is still open; once a
+    // final result lands it is closed.
+    const ambiguousKey = startResumeKey(2, digest);
+    const ambiguousEntries: readonly LaneRunJournalEntryRecord[] = [
+      entry(ambiguousKey, 'intent', { runId: RUN_ID, mintedId: 'req:' + digest.requestDigest }),
+      entry(ambiguousKey, 'result', { outcome: 'ambiguous' }),
+    ];
+    expect(findOpenStartResumeKeysForRun(ambiguousEntries)).toEqual([ambiguousKey]);
+    expect(findOpenStartResumeKeysForRun([
+      ...ambiguousEntries,
+      entry(ambiguousKey, 'result', { outcome: 'completed' }),
+    ])).toEqual([]);
 
     expect(findOpenStartResumeKeysForRun([])).toEqual([]);
     expect(findOpenStartResumeKeysForRun([
