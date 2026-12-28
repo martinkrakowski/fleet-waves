@@ -1,0 +1,518 @@
+import { createHash } from 'node:crypto';
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import { readUnitFacts } from '../OrchestratorUnitFacts.helper.js';
+
+let root: string;
+
+beforeEach(async () => {
+  root = await fs.mkdtemp(path.join(os.tmpdir(), 'orchestrator-unit-facts-'));
+});
+
+afterEach(async () => {
+  await fs.rm(root, { recursive: true, force: true });
+});
+
+function sha256Of(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+async function writeBriefs(lane: string, dispatch: string | null, notes: string | null): Promise<void> {
+  await fs.mkdir(path.join(root, 'briefs'), { recursive: true });
+  if (dispatch !== null) await fs.writeFile(path.join(root, 'briefs', `${lane}.dispatch.md`), dispatch);
+  if (notes !== null) await fs.writeFile(path.join(root, 'briefs', `${lane}.notes.md`), notes);
+}
+
+function notesText(options: { title?: string; tier?: string; depends?: string; owned?: string; extra?: string }): string {
+  return [
+    options.title === undefined ? null : `PR_TITLE: ${options.title}`,
+    options.tier === undefined ? null : `TIER: ${options.tier}`,
+    options.depends === undefined ? null : `DEPENDS: ${options.depends}`,
+    options.owned === undefined ? null : `OWNED: ${options.owned}`,
+    options.extra ?? '',
+    '',
+  ]
+    .filter((line): line is string => line !== null)
+    .join('\n');
+}
+
+const DISPATCH = '# One unit\n\nBody text.\n';
+
+interface LaneOptions {
+  readonly lane: string;
+  readonly planTier?: 0 | 1 | 2 | null;
+  readonly merged?: boolean;
+}
+
+function laneOf(options: LaneOptions): { lane: string; planTier: 0 | 1 | 2 | null; merged: boolean } {
+  return { lane: options.lane, planTier: options.planTier ?? null, merged: options.merged ?? false };
+}
+
+async function receiptFor(lane: string, lines: readonly string[]): Promise<void> {
+  await fs.mkdir(path.join(root, 'fable-receipts'), { recursive: true });
+  await fs.writeFile(path.join(root, 'fable-receipts', `${lane}.receipt`), `${lines.join('\n')}\n`);
+}
+
+async function receiptWithHashes(lane: string): Promise<void> {
+  const brief = await fs.readFile(path.join(root, 'briefs', `${lane}.dispatch.md`));
+  const notes = await fs.readFile(path.join(root, 'briefs', `${lane}.notes.md`));
+  await receiptFor(lane, [
+    `Lane: ${lane}`,
+    'Verdict: PASS',
+    `Brief-SHA256: ${sha256Of(brief)}`,
+    `Notes-SHA256: ${sha256Of(notes)}`,
+  ]);
+}
+
+const EMPTY_INPUT = { approvedOrders: null, openPullRequestFiles: null };
+
+describe('readUnitFacts', () => {
+  it('reads the facts of a lane from notes in their real form', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ title: 'One unit works', tier: '1', depends: 'none', owned: 'packages/a' }));
+    await fs.writeFile(path.join(root, 'day-state.md'), '# Day state\n');
+    const facts = await readUnitFacts({
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a', planTier: 1 })],
+      approvedOrders: [],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(facts.dayState).toBe('# Day state\n');
+    expect(facts.units).toHaveLength(1);
+    const unit = facts.units[0]!;
+    expect(unit.lane).toBe('lane-a');
+    expect(unit.title).toBe('One unit works');
+    expect(unit.tierText).toBe('1');
+    expect(unit.tier2).toBe(false);
+    expect(unit.briefFiles).toBe(true);
+    expect(unit.held).toBe(false);
+    expect(unit.reviewed).toBe(false);
+    expect(unit.merged).toBe(false);
+    expect(unit.dependenciesMerged).toBe(true);
+    expect(unit.approvedOrder).toBe(false);
+    expect(unit.pathsFree).toBe(true);
+  });
+
+  it('reads an edit after review as unreviewed', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ title: 'One unit works', tier: '1', depends: 'none', owned: 'packages/a' }));
+    await receiptWithHashes('lane-a');
+    const reviewed = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a', planTier: 1 })],
+      sha256: sha256Of,
+    });
+    expect(reviewed.units[0]!.reviewed).toBe(true);
+    await fs.appendFile(path.join(root, 'briefs', 'lane-a.notes.md'), '\nGATE: yarn lint\n');
+    const edited = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a', planTier: 1 })],
+      sha256: sha256Of,
+    });
+    expect(edited.units[0]!.reviewed).toBe(false);
+  });
+
+  it('reads a missing receipt as unreviewed and a malformed one as unknown', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ title: 'One unit works', tier: '1', depends: 'none', owned: 'packages/a' }));
+    const missing = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(missing.units[0]!.reviewed).toBe(false);
+    await receiptFor('lane-a', ['Lane: lane-a', 'Lane: lane-a', 'Verdict: PASS']);
+    const repeated = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(repeated.units[0]!.reviewed).toBe(null);
+    await receiptFor('lane-a', ['Lane: lane-a', 'Verdict: PASS', 'GATE: yarn lint', 'Notes-SHA256: x']);
+    const unknownKey = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(unknownKey.units[0]!.reviewed).toBe(null);
+    await receiptFor('lane-a', ['Lane: lane-a', 'Verdict: FAIL']);
+    const refused = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(refused.units[0]!.reviewed).toBe(null);
+  });
+
+  it('treats a unit as Tier 2 when either tier source says 2 or is unknown or they disagree', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ tier: '2' }));
+    const says2 = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a', planTier: 1 })],
+      sha256: sha256Of,
+    });
+    expect(says2.units[0]!.tier2).toBe(true);
+    await writeBriefs('lane-a', DISPATCH, notesText({ tier: '1' }));
+    const disagrees = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a', planTier: 0 })],
+      sha256: sha256Of,
+    });
+    expect(disagrees.units[0]!.tier2).toBe(true);
+    const unknownPlan = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(unknownPlan.units[0]!.tier2).toBe(true);
+    await writeBriefs('lane-a', DISPATCH, notesText({}));
+    const unknownNotes = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a', planTier: 1 })],
+      sha256: sha256Of,
+    });
+    expect(unknownNotes.units[0]!.tier2).toBe(true);
+    await writeBriefs('lane-a', DISPATCH, notesText({ tier: '1' }));
+    const agreed = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a', planTier: 1 })],
+      sha256: sha256Of,
+    });
+    expect(agreed.units[0]!.tier2).toBe(false);
+  });
+
+  it('reads a dependency that is no known lane as unknown', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ depends: 'lane-b' }));
+    const unlisted = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(unlisted.units[0]!.dependenciesMerged).toBe(null);
+    const merged = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' }), laneOf({ lane: 'lane-b', merged: true })],
+      sha256: sha256Of,
+    });
+    expect(merged.units[0]!.dependenciesMerged).toBe(true);
+    const open = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' }), laneOf({ lane: 'lane-b', merged: false })],
+      sha256: sha256Of,
+    });
+    expect(open.units[0]!.dependenciesMerged).toBe(false);
+    const blockedByOpen = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' }), laneOf({ lane: 'lane-b', merged: false }), laneOf({ lane: 'lane-c', merged: true })],
+      sha256: sha256Of,
+    });
+    await writeBriefs('lane-a', DISPATCH, notesText({ depends: 'lane-c, lane-b' }));
+    expect(blockedByOpen.units[0]!.dependenciesMerged).toBe(false);
+  });
+
+  it('keeps an order of a longer lane name from blocking a shorter one', async () => {
+    await writeBriefs('lane', DISPATCH, notesText({ tier: '1', depends: 'none', owned: 'packages/a, packages/b' }));
+    await writeBriefs('lane-2', DISPATCH, notesText({ tier: '1', depends: 'none', owned: 'packages/c' }));
+    const orders = [
+      { id: 'wo-fleet-v2-lane-2-001', ownedPaths: ['packages/c/sub'] as const },
+      { id: 'wo-fleet-v2-lane-001', ownedPaths: ['packages/b'] as const },
+    ];
+    const facts = await readUnitFacts({
+      dir: root,
+      lanes: [laneOf({ lane: 'lane' }), laneOf({ lane: 'lane-2' })],
+      approvedOrders: orders,
+      openPullRequestFiles: ['packages/a'],
+      sha256: sha256Of,
+    });
+    const short = facts.units.find((unit) => unit.lane === 'lane')!;
+    const long = facts.units.find((unit) => unit.lane === 'lane-2')!;
+    // The longer lane owns the order that both prefixes fit; the shorter one keeps only its own.
+    expect(long.approvedOrder).toBe(true);
+    expect(long.pathsFree).toBe(true);
+    expect(short.approvedOrder).toBe(true);
+    // lane's own order does not block it, but the open pull request file does.
+    expect(short.pathsFree).toBe(false);
+    expect(facts.units).toHaveLength(2);
+  });
+
+  it('reads a missing directory or unreadable list as unknown', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ title: 'One unit works', tier: '1' }));
+    const missing = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: path.join(root, 'no-such-dir'),
+      lanes: [laneOf({ lane: 'lane-a', merged: true })],
+      sha256: sha256Of,
+    });
+    expect(missing.dayState).toBe(null);
+    const unit = missing.units[0]!;
+    expect(unit.title).toBe(null);
+    expect(unit.tierText).toBe(null);
+    expect(unit.briefFiles).toBe(null);
+    expect(unit.held).toBe(null);
+    expect(unit.reviewed).toBe(null);
+    expect(unit.merged).toBe(true);
+    expect(unit.dependenciesMerged).toBe(null);
+    const linked = await fs.symlink(path.join(root, 'briefs'), path.join(root, 'linked'), 'dir');
+    expect(linked).toBe(undefined);
+    const throughLink = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: path.join(root, 'linked'),
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(throughLink.dayState).toBe(null);
+    expect(throughLink.units[0]!.title).toBe(null);
+    const relative = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: 'relative/dir',
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(relative.dayState).toBe(null);
+    const heldNull = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: null,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(heldNull.dayState).toBe(null);
+    expect(heldNull.units[0]!.held).toBe(null);
+  });
+
+  it('opens no file for a lane name outside the allowed form', async () => {
+    await writeBriefs('../x', DISPATCH, notesText({ title: 'Escaped', tier: '1' }));
+    const facts = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: '../x' })],
+      sha256: sha256Of,
+    });
+    const unit = facts.units[0]!;
+    expect(unit.lane).toBe('../x');
+    expect(unit.title).toBe(null);
+    expect(unit.tierText).toBe(null);
+    expect(unit.briefFiles).toBe(null);
+    expect(unit.held).toBe(null);
+    expect(unit.reviewed).toBe(null);
+    expect(unit.dependenciesMerged).toBe(null);
+    expect(unit.pathsFree).toBe(null);
+  });
+
+  it('refuses links, non-regular files and oversized files', async () => {
+    await writeBriefs('lane-a', DISPATCH, null);
+    await fs.writeFile(path.join(root, 'briefs', 'other.notes.md'), 'PR_TITLE: x\n');
+    await fs.symlink(path.join(root, 'briefs', 'other.notes.md'), path.join(root, 'briefs', 'lane-a.notes.md'));
+    const linked = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(linked.units[0]!.briefFiles).toBe(null);
+    expect(linked.units[0]!.reviewed).toBe(null);
+    await fs.unlink(path.join(root, 'briefs', 'lane-a.notes.md'));
+    await fs.mkdir(path.join(root, 'briefs', 'lane-a.notes.md'));
+    const directory = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(directory.units[0]!.briefFiles).toBe(null);
+    await fs.rmdir(path.join(root, 'briefs', 'lane-a.notes.md'));
+    await fs.writeFile(path.join(root, 'briefs', 'lane-a.notes.md'), 'x'.repeat(65_537));
+    const oversized = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(oversized.units[0]!.briefFiles).toBe(null);
+    await fs.writeFile(path.join(root, 'day-state.md'), 'y'.repeat(8_193));
+    const oversizedDay = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(oversizedDay.dayState).toBe(null);
+  });
+
+  it('refuses non-UTF-8 bytes and NUL bytes at the boundary', async () => {
+    await fs.mkdir(path.join(root, 'briefs'), { recursive: true });
+    await fs.writeFile(path.join(root, 'briefs', 'lane-a.dispatch.md'), DISPATCH);
+    await fs.writeFile(path.join(root, 'briefs', 'lane-a.notes.md'), Buffer.from([0xff, 0xfe, 0x41]));
+    const invalid = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(invalid.units[0]!.title).toBe(null);
+    expect(invalid.units[0]!.briefFiles).toBe(null);
+    await fs.writeFile(path.join(root, 'briefs', 'lane-a.notes.md'), Buffer.from('PR_TITLE: a\0b\n'));
+    const nul = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(nul.units[0]!.title).toBe(null);
+  });
+
+  it('ignores unknown and reserved notes keys and refuses them in a receipt', async () => {
+    await writeBriefs(
+      'lane-a',
+      DISPATCH,
+      notesText({ title: 'One unit works', tier: '1', depends: 'none', owned: 'packages/a', extra: 'GATE: yarn lint\nCONSTRUCTOR: x\n__proto__: y\n' }),
+    );
+    const notes = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a', planTier: 1 })],
+      sha256: sha256Of,
+    });
+    expect(notes.units[0]!.title).toBe('One unit works');
+    expect(notes.units[0]!.tierText).toBe('1');
+    const freed = await readUnitFacts({
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a', planTier: 1 })],
+      approvedOrders: [],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(freed.units[0]!.pathsFree).toBe(true);
+    await receiptFor('lane-a', ['Lane: lane-a', 'Verdict: PASS', '__proto__: z']);
+    const receipt = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(receipt.units[0]!.reviewed).toBe(null);
+  });
+
+  it('reads repeated notes keys as unknown and unblocks paths only from known facts', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ tier: '1', extra: 'TIER: 2\nOWNED: packages/a\n' }));
+    const facts = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    const unit = facts.units[0]!;
+    expect(unit.tierText).toBe(null);
+    expect(unit.pathsFree).toBe(null);
+    await writeBriefs('lane-a', DISPATCH, notesText({ title: 'A', extra: 'PR_TITLE: B\n' }));
+    const repeatedTitle = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(repeatedTitle.units[0]!.title).toBe(null);
+  });
+
+  it('reads an unhashable receipt as unknown and keeps input facts when the directory fails', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ tier: '1', depends: 'lane-b', owned: 'packages/a' }));
+    await fs.mkdir(path.join(root, 'fable-receipts'), { recursive: true });
+    await fs.writeFile(path.join(root, 'fable-receipts', 'lane-a.receipt'), 'Lane: lane-a\nVerdict: PASS\n');
+    const missingHash = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(missingHash.units[0]!.reviewed).toBe(null);
+    const throwing = await readUnitFacts({
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' }), laneOf({ lane: 'lane-b', merged: true })],
+      approvedOrders: [{ id: 'wo-fleet-v2-lane-a-001', ownedPaths: ['packages/a'] }],
+      openPullRequestFiles: null,
+      sha256: () => {
+        throw new Error('refused');
+      },
+    });
+    expect(throwing.units[0]!.reviewed).toBe(null);
+    expect(throwing.units[0]!.dependenciesMerged).toBe(true);
+    expect(throwing.units[0]!.approvedOrder).toBe(true);
+  });
+
+  it('reads paths as blocked by an open pull request file and unknown sources as unknown', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ tier: '1', depends: 'none', owned: 'packages/a' }));
+    const blocked = await readUnitFacts({
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      approvedOrders: [],
+      openPullRequestFiles: ['packages/a/file.ts'],
+      sha256: sha256Of,
+    });
+    expect(blocked.units[0]!.pathsFree).toBe(false);
+    const folder = await readUnitFacts({
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      approvedOrders: [],
+      openPullRequestFiles: ['packages/a'],
+      sha256: sha256Of,
+    });
+    expect(folder.units[0]!.pathsFree).toBe(false);
+    const unknownOrders = await readUnitFacts({
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      approvedOrders: null,
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(unknownOrders.units[0]!.approvedOrder).toBe(null);
+    expect(unknownOrders.units[0]!.pathsFree).toBe(null);
+    const unknownPaths = await readUnitFacts({
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      approvedOrders: [{ id: 'wo-fleet-v2-lane-a-001', ownedPaths: null }],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(unknownPaths.units[0]!.pathsFree).toBe(null);
+    await writeBriefs('lane-a', DISPATCH, notesText({ tier: '1', depends: 'none' }));
+    const noOwned = await readUnitFacts({
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      approvedOrders: [],
+      openPullRequestFiles: [],
+      sha256: sha256Of,
+    });
+    expect(noOwned.units[0]!.pathsFree).toBe(null);
+  });
+
+  it('lists held and hold markers and keeps unit order', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ tier: '1' }));
+    await writeBriefs('lane-b', DISPATCH, notesText({ tier: '1' }));
+    await fs.writeFile(path.join(root, 'briefs', 'lane-a.HELD'), '');
+    await fs.writeFile(path.join(root, 'briefs', 'lane-b.HOLD-review'), '');
+    const facts = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-b' }), laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(facts.units.map((unit) => unit.lane)).toEqual(['lane-b', 'lane-a']);
+    expect(facts.units[0]!.held).toBe(true);
+    expect(facts.units[1]!.held).toBe(true);
+  });
+});
