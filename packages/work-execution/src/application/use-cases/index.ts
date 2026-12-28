@@ -87,6 +87,7 @@ export * from "./PromoteWaitingStartsUseCase.use-case.js";
 export * from "./ProposeReplanUseCase.use-case.js";
 export * from "./ProposeRepositoryLaneExceptionUseCase.use-case.js";
 export * from "./PublishSnapshotSectionUseCase.use-case.js";
+export * from "./read-late-pull-start.js";
 export * from "./ReadBoardLaneUseCase.use-case.js";
 export * from "./ReadFeatureProgressUseCase.use-case.js";
 export * from "./ReadLaneHistoryUseCase.use-case.js";
