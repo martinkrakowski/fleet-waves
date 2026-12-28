@@ -35,7 +35,6 @@ import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out
 import type {
   ExecutionRunnerPort,
   RunnerSessionStatus,
-  RunnerSessionStatusWithSettledStart,
   StartRunnerSessionResult,
   WorktreeRunState,
 } from '../ports/out/ExecutionRunnerPort.out-port.js';
@@ -330,109 +329,35 @@ function settledStartRunner(value: unknown): AttemptRunnerRecord | null {
   });
 }
 
-function settledStartedResult(
-  value: Record<string, unknown>,
-): Extract<SettledStartResult, { readonly outcome: 'started' }> | null {
-  const sessionId = ownField(value, 'sessionId');
-  if (typeof sessionId !== 'string' || sessionId.length === 0) {
-    return null;
-  }
-  const usage = readAgyRunUsage(ownField(value, 'usage'));
-  const rawRunner = ownField(value, 'runner');
-  let runner: AttemptRunnerRecord | undefined;
-  if (rawRunner !== undefined) {
-    const parsed = settledStartRunner(rawRunner);
-    if (parsed === null) {
-      return null;
-    }
-    runner = parsed;
-  }
-  return {
-    outcome: 'started',
-    sessionId,
-    ...(usage === undefined ? {} : { usage }),
-    ...(runner === undefined ? {} : { runner }),
-  };
-}
-
 /**
- * The reason of a settled start: text of at most `AGY_LANE_JOB_REASON_MAX`
- * characters, the bound the agy lane job result decoder puts on a start
- * reason. A longer one is refused whole, so it is never copied into a
- * record, a journal entry or an answer.
+ * The start result of a settled start, or `null` when it is none of the four
+ * outcomes. A reason longer than `AGY_LANE_JOB_REASON_MAX`, the bound the agy
+ * lane job result decoder puts on it, is refused whole, so it is never copied
+ * into a record, a journal entry or an answer.
  */
-function settledReason(value: unknown): string | null {
-  return typeof value === 'string' && value.length <= AGY_LANE_JOB_REASON_MAX ? value : null;
-}
-
-function settledRefusedResult(
-  value: Record<string, unknown>,
-): Extract<SettledStartResult, { readonly outcome: 'refused' }> | null {
-  const reason = settledReason(ownField(value, 'reason'));
-  if (reason === null) {
-    return null;
-  }
-  const reasonClass = ownField(value, 'reasonClass');
-  if (reasonClass === undefined) {
-    return { outcome: 'refused', reason };
-  }
-  const declared = STOP_REASONS.find((stopReason) => stopReason === reasonClass);
-  return declared === undefined ? null : { outcome: 'refused', reason, reasonClass: declared };
-}
-
-function settledOtherResult(
-  value: Record<string, unknown>,
-  outcome: 'runner-unavailable' | 'blocked',
-): Extract<SettledStartResult, { readonly outcome: 'runner-unavailable' | 'blocked' }> | null {
-  const reason = settledReason(ownField(value, 'reason'));
-  if (reason === null) {
-    return null;
-  }
-  if (outcome === 'runner-unavailable') {
-    return { outcome, reason };
-  }
-  const rawRunner = ownField(value, 'runner');
-  if (rawRunner === undefined) {
-    return { outcome: 'blocked', reason };
-  }
-  const runner = settledStartRunner(rawRunner);
-  return runner === null ? null : { outcome: 'blocked', reason, runner };
-}
-
-/** The start result of a settled start; only its four outcomes are accepted. */
 function settledStartResult(value: unknown): SettledStartResult | null {
   if (!isRecordLike(value)) {
     return null;
   }
-  const outcome = ownField(value, 'outcome');
-  if (outcome === 'started') {
-    return settledStartedResult(value);
-  }
-  if (outcome === 'refused') {
-    return settledRefusedResult(value);
-  }
-  if (outcome === 'runner-unavailable' || outcome === 'blocked') {
-    return settledOtherResult(value, outcome);
-  }
-  return null;
-}
-
-/** The parsed `settledStart` field, or null when it cannot be read. */
-function parseSettledStart(
-  value: unknown,
-): { readonly result: SettledStartResult; readonly guardChecks?: readonly AgyGuardCheckRecord[] } | null {
-  if (!isRecordLike(value)) {
+  const answer = lateStartAnswer({
+    outcome: ownField(value, 'outcome'),
+    sessionId: ownField(value, 'sessionId'),
+    reason: ownField(value, 'reason'),
+    reasonClass: ownField(value, 'reasonClass'),
+    usage: ownField(value, 'usage'),
+  });
+  if (answer === null || answer.outcome === 'unknown') {
     return null;
   }
-  const result = settledStartResult(ownField(value, 'result'));
-  if (result === null) {
+  if (answer.outcome !== 'started' && answer.reason.length > AGY_LANE_JOB_REASON_MAX) {
     return null;
   }
-  const guardChecks = readAgyGuardChecks(ownField(value, 'guardChecks'));
-  return {
-    result,
-    ...(guardChecks === undefined ? {} : { guardChecks }),
-  };
+  const rawRunner = ownField(value, 'runner');
+  if (rawRunner === undefined || (answer.outcome !== 'started' && answer.outcome !== 'blocked')) {
+    return answer;
+  }
+  const runner = settledStartRunner(rawRunner);
+  return runner === null ? null : { ...answer, runner };
 }
 
 /** `{ agyGuardChecks }` with the host name of the attempt, or `{}` when there are none. */
@@ -484,28 +409,28 @@ function namesAnotherHost(
 }
 
 /**
- * True when a runner record names another host than the recorded one: an
- * installation host name or an ssh alias that the recorded runner names
- * differently. The recorded host is the truth after dispatch, so a record of
- * another host never replaces it. A field one of the two does not carry is no
- * conflict, and an attempt without a recorded runner has no host to name
- * another one.
+ * The runner record of an attempt whose start settled later: the one stored at
+ * dispatch. The late outcome only fills what that record does not know about
+ * the seat (agent, model, variant, free-seat policy). The fields that route a
+ * later read, collection or stop (kind, remotePort, host, hostName) are never
+ * taken from it, not even where the stored record has none, and no record is
+ * built from it when none is stored.
  */
-function namesAnotherRunnerHost(
-  candidate: AttemptRunnerRecord,
-  recorded: AttemptRunnerRecord | null | undefined,
-): boolean {
-  if (!recorded) {
-    return false;
+function storedRunnerFilledFrom(
+  stored: AttemptRunnerRecord | null | undefined,
+  late: AttemptRunnerRecord | undefined,
+): AttemptRunnerRecord | null {
+  if (!stored || late === undefined) {
+    return stored ?? null;
   }
-  const candidateName = candidate.hostName ?? null;
-  const recordedName = recorded.hostName ?? null;
-  if (candidateName !== null && recordedName !== null && candidateName !== recordedName) {
-    return true;
-  }
-  const candidateHost = candidate.host ?? null;
-  const recordedHost = recorded.host ?? null;
-  return candidateHost !== null && recordedHost !== null && candidateHost !== recordedHost;
+  const useFreeSeats = stored.useFreeSeats ?? late.useFreeSeats;
+  return {
+    ...stored,
+    agent: stored.agent ?? late.agent,
+    model: stored.model ?? late.model,
+    variant: stored.variant ?? late.variant,
+    ...(useFreeSeats === undefined ? {} : { useFreeSeats }),
+  };
 }
 
 /**
@@ -897,7 +822,7 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     }
     const startedSettlement =
       settledStart.kind === 'present' && settledStart.result.outcome === 'started'
-        ? settledStart
+        ? { result: settledStart.result, guardChecks: settledStart.guardChecks }
         : null;
     const receipt = status.completionReceipt;
     const receiptMatches =
@@ -919,7 +844,7 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       const ended =
         startedSettlement === null
           ? endedRecord
-          : this.withSettledStartedEnd(endedRecord, startedSettlement, attempt);
+          : this.withSettledStartedEnd(endedRecord, startedSettlement.result, startedSettlement.guardChecks);
       if (startedSettlement !== null) {
         // The settled start's own end writes in the required order: save,
         // release, journal. A revision conflict on the save then leaves the
@@ -1054,43 +979,31 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     if (status.workerCommand !== 'ended' || !Object.hasOwn(status, 'settledStart')) {
       return { kind: 'absent' };
     }
-    const raw: unknown = (status as RunnerSessionStatusWithSettledStart).settledStart;
+    const raw: unknown = status.settledStart;
     if (raw === undefined) {
       return { kind: 'absent' };
     }
-    const parsed = parseSettledStart(raw);
-    if (parsed === null) {
+    const fields = isRecordLike(raw) ? raw : {};
+    const result = settledStartResult(ownField(fields, 'result'));
+    if (result === null || (result.outcome === 'started' && result.sessionId !== attemptSessionId)) {
       return { kind: 'invalid' };
     }
-    if (parsed.result.outcome === 'started' && parsed.result.sessionId !== attemptSessionId) {
-      return { kind: 'invalid' };
-    }
-    return { kind: 'present', ...parsed };
+    const guardChecks = readAgyGuardChecks(ownField(fields, 'guardChecks'));
+    return { kind: 'present', result, ...(guardChecks === undefined ? {} : { guardChecks }) };
   }
 
-  /** The ended record with the usage, guard checks and runner of a settled started result. */
+  /** The ended record with the usage, the guard checks and the seat details of a settled start. */
   private withSettledStartedEnd(
     record: AttemptRecord,
-    settled: Extract<SettledStartRead, { readonly kind: 'present' }>,
-    stored: AttemptRecord,
+    result: Extract<SettledStartResult, { readonly outcome: 'started' }>,
+    guardChecks: readonly AgyGuardCheckRecord[] | undefined,
   ): AttemptRecord {
-    const result = settled.result;
-    if (result.outcome !== 'started') {
-      return record;
-    }
-    const hostName = stored.runner?.hostName ?? null;
-    const guardChecks = withGuardChecksHost(settled.guardChecks, hostName);
-    if (result.runner === undefined) {
-      return withStartUsage({ ...record, ...guardChecks }, result.usage);
-    }
-    // The recorded host is the truth after dispatch: a runner record of
-    // another host never replaces it, so a later collection is never routed
-    // to that host.
-    if (namesAnotherRunnerHost(result.runner, stored.runner)) {
-      return withStartUsage({ ...record, ...guardChecks }, result.usage);
-    }
-    const runner: AttemptRunnerRecord = { ...(stored.runner ?? {}), ...result.runner };
-    return withStartUsage({ ...record, ...guardChecks, runner }, result.usage);
+    const ended: AttemptRecord = {
+      ...record,
+      ...withGuardChecksHost(guardChecks, record.runner?.hostName ?? null),
+      runner: storedRunnerFilledFrom(record.runner, result.runner),
+    };
+    return withStartUsage(ended, result.usage);
   }
 
   /** A settled refusal or unavailable start cancels the attempt and frees its reservation. */
@@ -1150,7 +1063,7 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       revision: nextAttemptRevision(attempt),
       state: 'blocked',
       sessionId: null,
-      runner: result.runner ?? attempt.runner ?? null,
+      runner: storedRunnerFilledFrom(attempt.runner, result.runner),
       ...checks,
       updatedAtIso: nowIso,
     };
@@ -1358,9 +1271,7 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     let refusalReason: string | undefined;
     if (observedId.length === 0) {
       refusalReason = `Worktree runs a lane that reports no session id, which attempt ${attempt.id} cannot adopt; run 'attempt stop' to abort it`;
-    } else if (!isOwnAgyJob && observedId === syntheticAgyId) {
-      refusalReason = `Worktree runs session ${observedId}, which attempt ${attempt.id} never started; run 'attempt stop' to abort it`;
-    } else if (!isOwnAgyJob && observedId.startsWith('agy-job-')) {
+    } else if (!isOwnAgyJob && (observedId === syntheticAgyId || observedId.startsWith('agy-job-'))) {
       refusalReason = `Worktree runs session ${observedId}, which attempt ${attempt.id} never started; run 'attempt stop' to abort it`;
     } else if (!isOwnAgyJob) {
       // The history is untrusted: every entry is read through a plain

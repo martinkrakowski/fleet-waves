@@ -36,15 +36,7 @@ const STORED_RUNNER: AttemptRunnerRecord = {
   useFreeSeats: true,
 };
 
-const AGY_RUNNER: AttemptRunnerRecord = {
-  kind: 'agy',
-  remotePort: null,
-  host: 'lane-alias-example',
-  hostName: 'host-a',
-  agent: null,
-  model: 'old-model',
-  variant: null,
-};
+const AGY_RUNNER: AttemptRunnerRecord = { ...STORED_RUNNER, kind: 'agy', remotePort: null };
 
 function seedAttempt(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
   return {
@@ -71,7 +63,7 @@ function seedAttempt(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
   };
 }
 
-function receipt(overrides: Partial<CommandCompletionReceipt> = {}): CommandCompletionReceipt {
+function receipt(): CommandCompletionReceipt {
   return {
     attemptId: ATTEMPT_ID,
     sessionId: SESSION_ID,
@@ -79,7 +71,6 @@ function receipt(overrides: Partial<CommandCompletionReceipt> = {}): CommandComp
     authoritative: true,
     exitStatus: 0,
     stoppedByRequest: false,
-    ...overrides,
   };
 }
 
@@ -96,36 +87,23 @@ function guardCheck(overrides: Partial<AgyGuardCheckRecord> = {}): AgyGuardCheck
   };
 }
 
-function endedStatus(settledStart?: unknown): RunnerSessionStatus {
+/** An ended worker command; a start that settled as failed comes with `completionReceipt: null`. */
+function endedStatus(
+  settledStart?: unknown,
+  completionReceipt: CommandCompletionReceipt | null = receipt(),
+): RunnerSessionStatus {
   const base = {
     runnerReachable: 'reachable' as const,
     workspacePreparation: 'prepared' as const,
     workerCommand: 'ended' as const,
-    completionReceipt: receipt(),
+    completionReceipt,
     artifactsCollected: false,
   };
-  if (settledStart === undefined) {
-    return base;
-  }
-  return { ...base, settledStart } as unknown as RunnerSessionStatus;
+  return settledStart === undefined ? base : ({ ...base, settledStart } as unknown as RunnerSessionStatus);
 }
 
-/**
- * An ended worker command without a completion receipt: the shape of a start
- * that settled as failed, so nothing proves that the work ever ended.
- */
-function endedStatusWithoutReceipt(settledStart?: unknown): RunnerSessionStatus {
-  const base = {
-    runnerReachable: 'reachable' as const,
-    workspacePreparation: 'prepared' as const,
-    workerCommand: 'ended' as const,
-    completionReceipt: null,
-    artifactsCollected: false,
-  };
-  if (settledStart === undefined) {
-    return base;
-  }
-  return { ...base, settledStart } as unknown as RunnerSessionStatus;
+function failedStatus(result: Record<string, unknown>, guardChecks?: unknown): RunnerSessionStatus {
+  return endedStatus({ result, guardChecks }, null);
 }
 
 type Event = 'save' | 'release' | 'append';
@@ -133,11 +111,9 @@ type Event = 'save' | 'release' | 'append';
 class AttemptStore {
   readonly saves: AttemptRecord[] = [];
   readonly records: Map<string, AttemptRecord>;
-  readonly events: Event[];
 
-  constructor(seed: AttemptRecord, events: Event[] = []) {
+  constructor(seed: AttemptRecord, private readonly events: Event[]) {
     this.records = new Map([[seed.id, seed]]);
-    this.events = events;
   }
 
   async saveAttempt(record: AttemptRecord): Promise<void> {
@@ -149,27 +125,16 @@ class AttemptStore {
   async findAttemptById(attemptId: string): Promise<AttemptRecord | null> {
     return this.records.get(attemptId) ?? null;
   }
-
-  async listAttemptsByWorkOrder(workOrderId: string): Promise<readonly AttemptRecord[]> {
-    return [...this.records.values()].filter((record) => record.workOrderId === workOrderId);
-  }
-
-  async listAllAttempts(): Promise<readonly AttemptRecord[]> {
-    return [...this.records.values()];
-  }
 }
 
 class JournalStore {
-  readonly entries: ActionJournalEntryRecord[] = [];
+  readonly entries: ActionJournalEntryRecord[];
   readonly released: string[] = [];
-  readonly events: Event[];
   listCalls = 0;
-  private readonly held = new Set<string>();
+  private readonly held = new Set([ATTEMPT_ID]);
 
-  constructor(events: Event[] = [], initialEntries: readonly ActionJournalEntryRecord[] = []) {
-    this.events = events;
-    this.entries.push(...initialEntries);
-    this.held.add(ATTEMPT_ID);
+  constructor(readonly events: Event[], initialEntries: readonly ActionJournalEntryRecord[] = []) {
+    this.entries = [...initialEntries];
   }
 
   async appendJournalEntry(entry: ActionJournalEntryRecord): Promise<void> {
@@ -193,27 +158,6 @@ class JournalStore {
   }
 }
 
-class RunnerFake {
-  readonly inspectedSessions: string[] = [];
-
-  constructor(
-    private readonly status: RunnerSessionStatus | undefined,
-    private readonly worktree: WorktreeRunState = { state: 'idle' },
-  ) {}
-
-  async inspectSession(request: { sessionId: string }): Promise<RunnerSessionStatus> {
-    this.inspectedSessions.push(request.sessionId);
-    if (this.status === undefined) {
-      throw new Error('inspectSession must not be called');
-    }
-    return this.status;
-  }
-
-  async inspectWorktreeRun(): Promise<WorktreeRunState> {
-    return this.worktree;
-  }
-}
-
 interface ScenarioOptions {
   readonly attempt?: Partial<AttemptRecord>;
   readonly status?: RunnerSessionStatus;
@@ -225,20 +169,28 @@ function scenario(options: ScenarioOptions = {}) {
   const events: Event[] = [];
   const attempts = new AttemptStore(seedAttempt(options.attempt), events);
   const journal = new JournalStore(events, options.journalEntries);
-  const runner = new RunnerFake(options.status, options.worktree);
-  const deps = {
-    attemptRepo: attempts,
-    journal,
-    runner,
-  } as unknown as ReconcileAttemptDependencies;
-  const useCase = new ReconcileAttemptUseCase(deps);
-  return { attempts, journal, runner, useCase };
+  const runner = {
+    inspectSession: async () => options.status,
+    inspectWorktreeRun: async () => options.worktree ?? { state: 'idle' },
+  };
+  const deps = { attemptRepo: attempts, journal, runner } as unknown as ReconcileAttemptDependencies;
+  return { attempts, journal, useCase: new ReconcileAttemptUseCase(deps) };
 }
 
 async function reconciled(options: ScenarioOptions = {}) {
   const made = scenario(options);
   const result = await made.useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW });
-  return { ...made, result };
+  return { ...made, result, stored: made.attempts.records.get(ATTEMPT_ID) };
+}
+
+function expectHeld(journal: JournalStore, label?: string): void {
+  expect(journal.released, label).toEqual([]);
+  expect(journal.holds(ATTEMPT_ID), label).toBe(true);
+}
+
+function expectFreed(journal: JournalStore): void {
+  expect(journal.released).toEqual([ATTEMPT_ID]);
+  expect(journal.holds(ATTEMPT_ID)).toBe(false);
 }
 
 function startedSettlement(overrides: Record<string, unknown> = {}) {
@@ -246,15 +198,7 @@ function startedSettlement(overrides: Record<string, unknown> = {}) {
     outcome: 'started',
     sessionId: SESSION_ID,
     usage: { tokensTotal: 1200, wallSeconds: 45 },
-    runner: {
-      kind: 'agy',
-      remotePort: null,
-      host: null,
-      hostName: 'host-a',
-      agent: 'lane-agent',
-      model: 'new-model',
-      variant: 'v2',
-    },
+    runner: { ...AGY_RUNNER, agent: 'lane-agent', model: 'new-model', variant: 'v2' },
     ...overrides,
   };
 }
@@ -263,52 +207,32 @@ describe('the settled outcome of a start', () => {
   it('records the usage, the guard checks and the end of a start that settled as started', async () => {
     const check = guardCheck({ hostName: 'wrong-host' });
     const started = startedSettlement();
-    const { attempts, journal, result } = await reconciled({
+    const { journal, result, stored } = await reconciled({
       status: endedStatus({ result: started, guardChecks: [check] }),
     });
 
     expect(result.outcome).toBe('ended');
-    const stored = attempts.records.get(ATTEMPT_ID);
     expect(stored?.state).toBe('ended');
     expect(stored?.completionReceipt).toEqual(receipt());
     expect(stored?.agyRunUsage).toEqual({ tokensTotal: 1200, wallSeconds: 45 });
     expect(stored?.agyGuardChecks).toEqual([{ ...check, hostName: 'host-a' }]);
-    expect(stored?.runner).toEqual({
-      kind: 'agy',
-      remotePort: null,
-      host: null,
-      hostName: 'host-a',
-      agent: 'lane-agent',
-      model: 'new-model',
-      variant: 'v2',
-      useFreeSeats: true,
-    });
-    expect(journal.released).toEqual([ATTEMPT_ID]);
-    expect(journal.holds(ATTEMPT_ID)).toBe(false);
-    expect(journal.entries.at(-1)).toMatchObject({
-      action: 'reconcile',
-      status: 'completed',
-      sessionId: SESSION_ID,
-    });
+    expect(stored?.runner).toEqual({ ...STORED_RUNNER, agent: 'lane-agent', variant: 'v2' });
+    expectFreed(journal);
+    expect(journal.entries.at(-1)).toMatchObject({ action: 'reconcile', status: 'completed', sessionId: SESSION_ID });
   });
 
   it('cancels the attempt with its stop reason and frees the host when the start settled as refused', async () => {
     const check = guardCheck({ callPoint: 'after-run', outcome: 'failed', exitCode: 1, checks: ['process-left'] });
-    const { attempts, journal, result } = await reconciled({
-      status: endedStatusWithoutReceipt({
-        result: { outcome: 'refused', reason: '429 rate limited' },
-        guardChecks: [check],
-      }),
+    const { journal, result, stored } = await reconciled({
+      status: failedStatus({ outcome: 'refused', reason: '429 rate limited' }, [check]),
     });
 
     expect(result.outcome).toBe('cancelled');
-    const stored = attempts.records.get(ATTEMPT_ID);
     expect(stored?.state).toBe('cancelled');
     expect(stored?.sessionId).toBeNull();
     expect(stored?.stopReason).toBe('rate-limited');
     expect(stored?.agyGuardChecks).toEqual([{ ...check, hostName: 'host-a' }]);
-    expect(journal.released).toEqual([ATTEMPT_ID]);
-    expect(journal.holds(ATTEMPT_ID)).toBe(false);
+    expectFreed(journal);
     expect(journal.events).toEqual(['save', 'release', 'append']);
     expect(journal.entries.at(-1)).toMatchObject({
       action: 'dispatch',
@@ -321,31 +245,25 @@ describe('the settled outcome of a start', () => {
   });
 
   it('uses an explicit refusal class over the refusal text', async () => {
-    const { attempts, journal, result } = await reconciled({
-      status: endedStatusWithoutReceipt({
-        result: { outcome: 'refused', reason: 'provider said no', reasonClass: 'payment' },
-      }),
+    const { journal, result, stored } = await reconciled({
+      status: failedStatus({ outcome: 'refused', reason: 'provider said no', reasonClass: 'payment' }),
     });
 
     expect(result.outcome).toBe('cancelled');
-    expect(attempts.records.get(ATTEMPT_ID)?.stopReason).toBe('payment');
+    expect(stored?.stopReason).toBe('payment');
     expect(journal.entries.at(-1)?.stopReason).toBe('payment');
   });
 
   it('cancels the attempt as unavailable when the runner was unavailable', async () => {
-    const { attempts, journal, result } = await reconciled({
-      status: endedStatusWithoutReceipt({
-        result: { outcome: 'runner-unavailable', reason: 'ssh refused' },
-      }),
+    const { journal, result, stored } = await reconciled({
+      status: failedStatus({ outcome: 'runner-unavailable', reason: 'ssh refused' }),
     });
 
     expect(result.outcome).toBe('cancelled');
-    const stored = attempts.records.get(ATTEMPT_ID);
     expect(stored?.state).toBe('cancelled');
     expect(stored?.sessionId).toBeNull();
     expect(stored?.stopReason).toBe('runner-unavailable');
-    expect(journal.released).toEqual([ATTEMPT_ID]);
-    expect(journal.holds(ATTEMPT_ID)).toBe(false);
+    expectFreed(journal);
     expect(journal.entries.at(-1)).toMatchObject({
       action: 'dispatch',
       status: 'refused',
@@ -356,103 +274,108 @@ describe('the settled outcome of a start', () => {
   });
 
   it('keeps the completed work when a matching receipt contradicts a stale refusal', async () => {
-    const { attempts, journal, result } = await reconciled({
-      status: endedStatus({
-        result: { outcome: 'refused', reason: '429 rate limited' },
-      }),
+    const { journal, result, stored } = await reconciled({
+      status: endedStatus({ result: { outcome: 'refused', reason: '429 rate limited' } }),
     });
 
     expect(result.outcome).toBe('ended');
-    const stored = attempts.records.get(ATTEMPT_ID);
     expect(stored?.state).toBe('ended');
     expect(stored?.sessionId).toBe(SESSION_ID);
     expect(stored?.completionReceipt).toEqual(receipt());
     expect(stored?.stopReason).toBeUndefined();
     expect(journal.released).toEqual([ATTEMPT_ID]);
-    expect(journal.entries.at(-1)).toMatchObject({
-      action: 'reconcile',
-      status: 'completed',
-      sessionId: SESSION_ID,
-    });
+    expect(journal.entries.at(-1)).toMatchObject({ action: 'reconcile', status: 'completed', sessionId: SESSION_ID });
   });
 
-  it('keeps the recorded runner when a settled start names another host', async () => {
-    const { attempts, journal, result } = await reconciled({
-      status: endedStatus({
-        result: startedSettlement({
-          runner: {
-            kind: 'agy',
-            remotePort: null,
-            host: null,
-            hostName: 'host-b',
-            agent: 'other-agent',
-            model: 'other-model',
-            variant: null,
-          },
-        }),
-        guardChecks: [guardCheck()],
-      }),
+  describe('the runner record stored at dispatch', () => {
+    const outcomes = [
+      ['started', endedStatus, 'ended'],
+      ['blocked', failedStatusOf, 'blocked'],
+      ['refused', failedStatusOf, 'cancelled'],
+      ['runner-unavailable', failedStatusOf, 'cancelled'],
+    ] as const;
+    const routing: readonly (readonly [string, Partial<AttemptRunnerRecord>, Partial<AttemptRunnerRecord>])[] = [
+      ['kind', {}, { kind: 'agy' }],
+      ['remotePort', {}, { remotePort: 4999 }],
+      ['remotePort, none stored', { remotePort: null }, { remotePort: 4999 }],
+      ['host', {}, { host: 'lane-other-example' }],
+      ['host, none stored', { host: null }, { host: 'lane-other-example' }],
+      ['hostName', {}, { hostName: 'host-b' }],
+      ['hostName, null stored', { hostName: null }, { hostName: 'host-b' }],
+      ['hostName, none stored', { hostName: undefined }, { hostName: 'host-b' }],
+    ];
+    const cases = outcomes.flatMap(([outcome, statusOf, state]) =>
+      routing.map(([field, stored, late]) => ({ outcome, statusOf, state, field, stored, late })),
+    );
+
+    function failedStatusOf(settled: { readonly result: Record<string, unknown> }): RunnerSessionStatus {
+      return failedStatus(settled.result);
+    }
+
+    function lateResult(outcome: string, runner: AttemptRunnerRecord) {
+      return { result: { outcome, sessionId: SESSION_ID, reason: 'settled late', runner } };
+    }
+
+    it.each(cases)('is saved unchanged when a $outcome start reports another $field', async (row) => {
+      const recorded: AttemptRunnerRecord = { ...STORED_RUNNER, ...row.stored };
+      const { stored } = await reconciled({
+        attempt: { runner: recorded },
+        status: row.statusOf(lateResult(row.outcome, { ...recorded, ...row.late })),
+      });
+
+      expect(stored?.state).toBe(row.state);
+      expect(stored?.runner).toEqual(recorded);
     });
 
-    expect(result.outcome).toBe('ended');
-    const stored = attempts.records.get(ATTEMPT_ID);
-    expect(stored?.runner).toEqual(STORED_RUNNER);
-    expect(stored?.agyRunUsage).toEqual({ tokensTotal: 1200, wallSeconds: 45 });
-    expect(journal.entries.at(-1)?.status).toBe('completed');
-  });
+    it.each(outcomes)('stays empty after a %s start when none was stored', async (outcome, statusOf, state) => {
+      const { stored } = await reconciled({
+        attempt: { runner: null },
+        status: statusOf(lateResult(outcome, STORED_RUNNER)),
+      });
 
-  it('keeps the recorded runner when a settled start names another ssh alias', async () => {
-    const { attempts, journal, result } = await reconciled({
-      status: endedStatus({
-        result: startedSettlement({
-          runner: {
-            kind: 'agy',
-            remotePort: null,
-            host: 'lane-other-example',
-            hostName: 'host-a',
-            agent: 'other-agent',
-            model: 'other-model',
-            variant: null,
-          },
-        }),
-        guardChecks: [guardCheck()],
-      }),
+      expect(stored?.state).toBe(state);
+      expect(stored?.runner).toBeNull();
     });
 
-    expect(result.outcome).toBe('ended');
-    const stored = attempts.records.get(ATTEMPT_ID);
-    expect(stored?.runner).toEqual(STORED_RUNNER);
-    expect(stored?.agyRunUsage).toEqual({ tokensTotal: 1200, wallSeconds: 45 });
-    expect(journal.entries.at(-1)?.status).toBe('completed');
+    it.each(outcomes.slice(0, 2))('takes from a %s start only the seat details it lacks', async (outcome, statusOf) => {
+      const late = { ...STORED_RUNNER, agent: 'late-agent', model: 'late-model', variant: 'late', useFreeSeats: false };
+      const bare = { ...STORED_RUNNER, model: null, useFreeSeats: undefined };
+      const full = { ...STORED_RUNNER, agent: 'lane-agent', variant: 'v1' };
+      for (const [recorded, expected] of [
+        [bare, late],
+        [full, full],
+      ] as const) {
+        const { stored } = await reconciled({
+          attempt: { runner: recorded },
+          status: statusOf(lateResult(outcome, late)),
+        });
+        expect(stored?.runner).toEqual(expected);
+      }
+    });
   });
 
   it('refuses a settled reason that is longer than the bound', async () => {
     const hugeReason = 'r'.repeat(AGY_LANE_JOB_REASON_MAX + 1);
     for (const outcome of ['refused', 'runner-unavailable', 'blocked'] as const) {
-      const { attempts, journal, result } = await reconciled({
-        status: endedStatusWithoutReceipt({
-          result: { outcome, reason: hugeReason },
-        }),
-      });
+      const { journal, result, stored } = await reconciled({ status: failedStatus({ outcome, reason: hugeReason }) });
 
       expect(result.outcome, outcome).toBe('unknown');
-      const stored = attempts.records.get(ATTEMPT_ID);
       expect(stored?.state, outcome).toBe('reconciling');
       expect(stored?.stopReason, outcome).toBeUndefined();
-      expect(journal.released, outcome).toEqual([]);
-      expect(journal.holds(ATTEMPT_ID), outcome).toBe(true);
+      expectHeld(journal, outcome);
       expect(JSON.stringify(stored), outcome).not.toContain(hugeReason.slice(0, 64));
       expect(JSON.stringify(journal.entries), outcome).not.toContain(hugeReason.slice(0, 64));
     }
   });
 
-  it('saves the attempt before it releases the capacity of a settled start', async () => {
+  it('saves a settled start before it releases the capacity and reads the history once', async () => {
     const { attempts, journal, result } = await reconciled({
       status: endedStatus({ result: startedSettlement(), guardChecks: [guardCheck()] }),
     });
 
     expect(result.outcome).toBe('ended');
     expect(attempts.saves).toHaveLength(1);
+    expect(journal.listCalls).toBe(1);
     expect(journal.events).toEqual(['save', 'release', 'append']);
   });
 
@@ -465,44 +388,26 @@ describe('the settled outcome of a start', () => {
     await expect(
       made.useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW }),
     ).rejects.toBeInstanceOf(AttemptRevisionConflictError);
-    expect(made.journal.released).toEqual([]);
-    expect(made.journal.holds(ATTEMPT_ID)).toBe(true);
+    expectHeld(made.journal);
     expect(made.journal.events).toEqual([]);
   });
 
   it('keeps the reservation when the start ended blocked', async () => {
     const check = guardCheck();
-    const { attempts, journal, result } = await reconciled({
+    const { journal, result, stored } = await reconciled({
       status: endedStatus({
-        result: {
-          outcome: 'blocked',
-          reason: 'a lane may still run in the worktree',
-          runner: {
-            kind: 'agy',
-            remotePort: null,
-            host: null,
-            agent: null,
-            model: 'lane-model',
-            variant: null,
-          },
-        },
+        result: { outcome: 'blocked', reason: 'a lane may still run in the worktree' },
         guardChecks: [check],
       }),
     });
 
     expect(result.outcome).toBe('unknown');
-    const stored = attempts.records.get(ATTEMPT_ID);
     expect(stored?.state).toBe('blocked');
     expect(stored?.sessionId).toBeNull();
-    expect(stored?.runner?.model).toBe('lane-model');
+    expect(stored?.runner).toEqual(STORED_RUNNER);
     expect(stored?.agyGuardChecks).toEqual([{ ...check, hostName: 'host-a' }]);
-    expect(journal.released).toEqual([]);
-    expect(journal.holds(ATTEMPT_ID)).toBe(true);
-    expect(journal.entries.at(-1)).toMatchObject({
-      action: 'dispatch',
-      status: 'ambiguous',
-      sessionId: null,
-    });
+    expectHeld(journal);
+    expect(journal.entries.at(-1)).toMatchObject({ action: 'dispatch', status: 'ambiguous', sessionId: null });
   });
 
   it('clears the session id when a late refusal cancels and keeps it in the journal', async () => {
@@ -517,30 +422,21 @@ describe('the settled outcome of a start', () => {
       sessionId: SESSION_ID,
       detail: `Session started: ${SESSION_ID}`,
     };
-    const { attempts, journal, result } = await reconciled({
+    const { journal, result, stored } = await reconciled({
       journalEntries: [startEntry],
-      status: endedStatusWithoutReceipt({
-        result: { outcome: 'refused', reason: '429 rate limited' },
-      }),
+      status: failedStatus({ outcome: 'refused', reason: '429 rate limited' }),
     });
 
     expect(result.outcome).toBe('cancelled');
-    expect(attempts.records.get(ATTEMPT_ID)?.sessionId).toBeNull();
+    expect(stored?.sessionId).toBeNull();
     expect(journal.entries).toContainEqual(startEntry);
-    expect(journal.entries.at(-1)).toMatchObject({
-      action: 'dispatch',
-      status: 'refused',
-      sessionId: SESSION_ID,
-    });
+    expect(journal.entries.at(-1)).toMatchObject({ action: 'dispatch', status: 'refused', sessionId: SESSION_ID });
   });
 
   it('writes the same records as before when no outcome is reported', async () => {
-    const { attempts, journal, result } = await reconciled({
-      status: endedStatus(),
-    });
+    const { journal, result, stored } = await reconciled({ status: endedStatus() });
 
     expect(result.outcome).toBe('ended');
-    const stored = attempts.records.get(ATTEMPT_ID);
     expect(stored).toEqual({
       ...seedAttempt(),
       revision: 4,
@@ -552,42 +448,24 @@ describe('the settled outcome of a start', () => {
     expect(stored?.agyGuardChecks).toBeUndefined();
     expect(journal.released).toEqual([ATTEMPT_ID]);
     expect(journal.entries).toHaveLength(1);
-    expect(journal.entries[0]).toMatchObject({
-      action: 'reconcile',
-      status: 'completed',
-      sessionId: SESSION_ID,
-    });
+    expect(journal.entries[0]).toMatchObject({ action: 'reconcile', status: 'completed', sessionId: SESSION_ID });
   });
 
   it('stays unknown when a started outcome names another session', async () => {
-    const foreignRunner = {
-      kind: 'agy',
-      remotePort: null,
-      host: null,
-      agent: 'foreign-agent',
-      model: 'foreign-model',
-      variant: null,
-    };
-    const { attempts, journal, result } = await reconciled({
+    const { journal, result, stored } = await reconciled({
       status: endedStatus({
-        result: startedSettlement({
-          sessionId: 'session-foreign',
-          usage: { tokensTotal: 999, wallSeconds: 99 },
-          runner: foreignRunner,
-        }),
+        result: startedSettlement({ sessionId: 'session-foreign' }),
         guardChecks: [guardCheck()],
       }),
     });
 
     expect(result.outcome).toBe('unknown');
-    const stored = attempts.records.get(ATTEMPT_ID);
     expect(stored?.state).toBe('reconciling');
     expect(stored?.sessionId).toBe(SESSION_ID);
     expect(stored?.agyRunUsage).toBeUndefined();
     expect(stored?.agyGuardChecks).toBeUndefined();
     expect(stored?.runner).toEqual(STORED_RUNNER);
-    expect(journal.released).toEqual([]);
-    expect(journal.holds(ATTEMPT_ID)).toBe(true);
+    expectHeld(journal);
   });
 
   it('stays unknown when the settled outcome cannot be read', async () => {
@@ -613,25 +491,18 @@ describe('the settled outcome of a start', () => {
       ['started with malformed runner', { result: { outcome: 'started', sessionId: SESSION_ID, runner: [] } }],
     ];
     for (const [name, settledStart] of badValues) {
-      const { attempts, journal, result } = await reconciled({
-        status: endedStatus(settledStart),
-      });
+      const { journal, result, stored } = await reconciled({ status: endedStatus(settledStart) });
 
       expect(result.outcome, name).toBe('unknown');
-      const stored = attempts.records.get(ATTEMPT_ID);
       expect(stored?.state, name).toBe('reconciling');
       expect(stored?.completionReceipt, name).toBeNull();
-      expect(journal.released, name).toEqual([]);
-      expect(journal.holds(ATTEMPT_ID), name).toBe(true);
-      expect(journal.entries.at(-1), name).toMatchObject({
-        action: 'reconcile',
-        status: 'ambiguous',
-      });
+      expectHeld(journal, name);
+      expect(journal.entries.at(-1), name).toMatchObject({ action: 'reconcile', status: 'ambiguous' });
     }
   });
 
   it('ignores an unknown key of the settled start and saves only the declared fields', async () => {
-    const { attempts, journal, result } = await reconciled({
+    const { journal, result, stored } = await reconciled({
       status: endedStatus({
         extraAtStart: 'ignored',
         result: { ...startedSettlement(), extraAtResult: { deep: true } },
@@ -640,7 +511,6 @@ describe('the settled outcome of a start', () => {
     });
 
     expect(result.outcome).toBe('ended');
-    const stored = attempts.records.get(ATTEMPT_ID);
     expect(stored?.state).toBe('ended');
     expect(stored?.agyRunUsage).toEqual({ tokensTotal: 1200, wallSeconds: 45 });
     expect(JSON.stringify(stored)).not.toContain('extraAtStart');
@@ -664,13 +534,11 @@ describe('the settled outcome of a start', () => {
         prototype: 'kept-out',
       },
     };
-    const { attempts, journal, result } = await reconciled({
-      status: endedStatus(withReservedKeys),
-    });
+    const { journal, result, stored } = await reconciled({ status: endedStatus(withReservedKeys) });
 
     expect(result.outcome).toBe('ended');
-    expect(attempts.records.get(ATTEMPT_ID)?.state).toBe('ended');
-    expect(attempts.records.get(ATTEMPT_ID)?.agyRunUsage).toEqual({ tokensTotal: 1200, wallSeconds: 45 });
+    expect(stored?.state).toBe('ended');
+    expect(stored?.agyRunUsage).toEqual({ tokensTotal: 1200, wallSeconds: 45 });
     expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
     expect((Object.prototype as Record<string, unknown>)['polluted']).toBeUndefined();
     expect(journal.entries.at(-1)?.status).toBe('completed');
@@ -678,28 +546,15 @@ describe('the settled outcome of a start', () => {
 
   it('leaves guard checks out when they are not a real array', async () => {
     const arrayLike = { length: 1, 0: guardCheck() };
-    const { attempts, journal, result } = await reconciled({
-      status: endedStatus({
-        result: startedSettlement(),
-        guardChecks: arrayLike,
-      }),
+    const { journal, result, stored } = await reconciled({
+      status: endedStatus({ result: startedSettlement(), guardChecks: arrayLike }),
     });
 
     expect(result.outcome).toBe('ended');
-    const stored = attempts.records.get(ATTEMPT_ID);
     expect(stored?.state).toBe('ended');
     expect(stored?.agyGuardChecks).toBeUndefined();
     expect(stored?.agyRunUsage).toEqual({ tokensTotal: 1200, wallSeconds: 45 });
     expect(journal.entries.at(-1)?.status).toBe('completed');
-  });
-
-  it('adds no journal history read while settling a started outcome', async () => {
-    const { journal, result } = await reconciled({
-      status: endedStatus({ result: startedSettlement(), guardChecks: [guardCheck()] }),
-    });
-
-    expect(result.outcome).toBe('ended');
-    expect(journal.listCalls).toBe(1);
   });
 });
 
@@ -708,37 +563,30 @@ describe('adopting the agy job that belongs to the attempt', () => {
     return { state: 'dispatching', sessionId: null, dispatchRevision, runner: AGY_RUNNER };
   }
 
+  function observing(attempt: Partial<AttemptRecord>, sessionId: string | null) {
+    return reconciled({ attempt, worktree: { state: 'running', sessionId: sessionId as string } });
+  }
+
   it('adopts the job of its own dispatch after a crash before the save', async () => {
     const ownJob = agyLaneJobId(ATTEMPT_ID, 2);
     expect(ownJob).toBe(`agy-job-${ATTEMPT_ID}-r2`);
-    const { attempts, journal, result } = await reconciled({
-      attempt: jobAttempt(2),
-      worktree: { state: 'running', sessionId: ownJob as string },
-    });
+    const { journal, result, stored } = await observing(jobAttempt(2), ownJob);
 
     expect(result.outcome).toBe('active');
-    const stored = attempts.records.get(ATTEMPT_ID);
     expect(stored?.state).toBe('running');
     expect(stored?.sessionId).toBe(ownJob);
-    expect(journal.entries.at(-1)).toMatchObject({
-      action: 'reconcile',
-      status: 'completed',
-      sessionId: ownJob,
-    });
+    expect(journal.entries.at(-1)).toMatchObject({ action: 'reconcile', status: 'completed', sessionId: ownJob });
     expect(journal.listCalls).toBe(1);
   });
 
   it('adopts the job of the first dispatch, which has number zero', async () => {
     const ownJob = agyLaneJobId(ATTEMPT_ID, 0);
     expect(ownJob).toBe(`agy-job-${ATTEMPT_ID}-r0`);
-    const { attempts, journal, result } = await reconciled({
-      attempt: jobAttempt(0),
-      worktree: { state: 'running', sessionId: ownJob as string },
-    });
+    const { journal, result, stored } = await observing(jobAttempt(0), ownJob);
 
     expect(result.outcome).toBe('active');
-    expect(attempts.records.get(ATTEMPT_ID)?.state).toBe('running');
-    expect(attempts.records.get(ATTEMPT_ID)?.sessionId).toBe(ownJob);
+    expect(stored?.state).toBe('running');
+    expect(stored?.sessionId).toBe(ownJob);
     expect(journal.entries.at(-1)?.sessionId).toBe(ownJob);
   });
 
@@ -750,56 +598,36 @@ describe('adopting the agy job that belongs to the attempt', () => {
       agyLaneJobId(ATTEMPT_ID, 3) as string,
     ];
     for (const observedId of foreignIds) {
-      const { attempts, journal, result } = await reconciled({
-        attempt: jobAttempt(2),
-        worktree: { state: 'running', sessionId: observedId },
-      });
+      const { attempts, journal, result, stored } = await observing(jobAttempt(2), observedId);
 
       expect(result.outcome, observedId).toBe('unknown');
       expect(attempts.saves, observedId).toEqual([]);
-      expect(attempts.records.get(ATTEMPT_ID), observedId).toEqual(seed);
-      expect(journal.released, observedId).toEqual([]);
-      expect(journal.holds(ATTEMPT_ID), observedId).toBe(true);
-      expect(journal.entries.at(-1), observedId).toMatchObject({
-        action: 'reconcile',
-        status: 'ambiguous',
-        sessionId: null,
-      });
+      expect(stored, observedId).toEqual(seed);
+      expectHeld(journal, observedId);
+      expect(journal.entries.at(-1), observedId).toMatchObject({ action: 'reconcile', status: 'ambiguous', sessionId: null });
     }
   });
 
   it('refuses the synthetic agy id instead of adopting it', async () => {
     const syntheticId = `agy-${ATTEMPT_ID}`;
-    const { attempts, journal, result } = await reconciled({
-      attempt: jobAttempt(2),
-      worktree: { state: 'running', sessionId: syntheticId },
-    });
+    const { attempts, journal, result, stored } = await observing(jobAttempt(2), syntheticId);
 
     expect(result.outcome).toBe('unknown');
     expect(attempts.saves).toEqual([]);
-    expect(attempts.records.get(ATTEMPT_ID)?.state).toBe('dispatching');
+    expect(stored?.state).toBe('dispatching');
     expect(journal.holds(ATTEMPT_ID)).toBe(true);
   });
 
   it('does not adopt the derived job id of an attempt that did not run on agy', async () => {
     const ownJob = agyLaneJobId(ATTEMPT_ID, 2);
     expect(ownJob).toBe(`agy-job-${ATTEMPT_ID}-r2`);
-    const { attempts, journal, result } = await reconciled({
-      attempt: { state: 'dispatching', sessionId: null, dispatchRevision: 2 },
-      worktree: { state: 'running', sessionId: ownJob as string },
-    });
+    const { attempts, journal, result, stored } = await observing({ state: 'dispatching', sessionId: null, dispatchRevision: 2 }, ownJob);
 
     expect(result.outcome).toBe('unknown');
     expect(attempts.saves).toEqual([]);
-    const stored = attempts.records.get(ATTEMPT_ID);
     expect(stored?.state).toBe('dispatching');
     expect(stored?.sessionId).toBeNull();
-    expect(journal.released).toEqual([]);
-    expect(journal.holds(ATTEMPT_ID)).toBe(true);
-    expect(journal.entries.at(-1)).toMatchObject({
-      action: 'reconcile',
-      status: 'ambiguous',
-      sessionId: null,
-    });
+    expectHeld(journal);
+    expect(journal.entries.at(-1)).toMatchObject({ action: 'reconcile', status: 'ambiguous', sessionId: null });
   });
 });
