@@ -4,7 +4,7 @@
  * the commit delta and collect identity-bound artifacts, recording missing
  * notes explicitly. Only an ended (or already collected) attempt with a
  * matching completion receipt may be collected. No-commit is recorded as a
- * fact, never as success.
+ * fact, never as success; a first pass whose commits change nothing is one.
  */
 
 import type { ActionJournalEntryRecord, AttemptRecord } from '../../domain/execution-records.js';
@@ -251,7 +251,10 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
       };
     }
 
-    const outcome: AttemptOutcomeValue = collected.artifacts.commitsSinceBase.length > 0 ? 'done' : 'no-commit';
+    const hasResult =
+      collected.artifacts.commitsSinceBase.length > 0 &&
+      !(await changedNothingSinceBase(this.deps.artifactPort, attempt, collected.artifacts.headCommit));
+    const outcome: AttemptOutcomeValue = hasResult ? 'done' : 'no-commit';
     // S1: no commit is a stop reason a fallback seat may wait for. A specific reason already
     // recorded (a refusal or a limit such as length or step-cap) is kept, never replaced.
     const collectedStopReason: StopReasonValue = outcome === 'no-commit' ? 'no-commit' : 'none';
@@ -356,6 +359,28 @@ export class CollectAttemptArtifactsUseCase implements CollectAttemptArtifactsPo
       throw new Error('Not implemented: CollectAttemptArtifactsUseCase');
     }
     return this.collectAttemptArtifacts(input as CollectAttemptArtifactsRequest);
+  }
+}
+
+/**
+ * Whether a first-pass attempt's commits leave the tree of its base unchanged (an empty commit, or a change and its
+ * revert): there is nothing to gate or review, so it is a no-commit result. The recorded commit list stays as read.
+ * A fix attempt is judged against its prior's head by the conductor instead. A port that cannot compare, a failed
+ * read and a throw are never "nothing changed".
+ */
+async function changedNothingSinceBase(
+  port: AttemptArtifactPort,
+  attempt: AttemptRecord,
+  headCommit: string,
+): Promise<boolean> {
+  if (attempt.kind === 'fix') {
+    return false;
+  }
+  try {
+    const changed = await port.readChangedPaths?.(attempt.worktreePath, attempt.baseCommit, headCommit, attempt.runner ?? null);
+    return Array.isArray(changed) && changed.length === 0;
+  } catch {
+    return false;
   }
 }
 
