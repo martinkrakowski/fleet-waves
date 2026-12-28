@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { configureFleetApiRuntime } from "../runtime.js";
 import { configureRunnerJobRecords, findStoredRecord, handleSubmitAttemptJob, type RunnerJobRecords } from "./runner-job-binding.js";
 import type { RunnerRegistry } from "./runner-jobs.js";
-import { resetLeaseStore, type LeaseStore } from "./runner-leases.js";
+import { JOB_MEMORY_MS, resetLeaseStore, type LeaseStore } from "./runner-leases.js";
 
 const TARGETS = { "host-1": { runnerId: "runner-1", hostScope: "host-1" }, "host-2": { runnerId: "runner-2", hostScope: "host-2" } } as const;
 const registry: RunnerRegistry = {
@@ -63,6 +63,20 @@ describe("a submitted job is tied to its attempt", () => {
     expect(await submit(body({ jobId: "attempt-1.pundefined" }), attempt({ dispatchRevision: undefined }))).toBe(404);
     for (const state of ["running", "reconciling", "blocked", "cancelled", "ended"] as const) expect(await submit(body(), attempt({ state })), state).toBe(404);
     expect(await submit(body(), attempt({ sessionId: "ses_1" }))).toBe(404);
+  });
+
+  it("after a lost memory only a job whose attempt was created later is queued, and the refusal says that nothing was queued", async () => {
+    const lostAt = Date.now() - 60_000;
+    const memory = { grants: [], cancels: [], outcomes: [], lateResults: [] };
+    store = resetLeaseStore({
+      memory: { load: () => ({ ok: true, memory, recovered: true, recoveredUntil: lostAt + JOB_MEMORY_MS }), save: () => true },
+    });
+    for (const createdAtIso of [new Date(lostAt).toISOString(), "no time", undefined]) {
+      expect(await submit(body(), attempt({ createdAtIso })), String(createdAtIso)).toBe(429);
+    }
+    expect(store.take(TARGETS["host-1"])).toBeNull();
+    expect(await submit(body(), attempt({ createdAtIso: new Date(lostAt + 1).toISOString() }))).toBe(202);
+    expect(store.take(TARGETS["host-1"])).not.toBeNull();
   });
 
   it("a shadow job follows a start that already happened", async () => {

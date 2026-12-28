@@ -218,12 +218,12 @@ function parseDigestPath(
 
 /**
  * The private folder of the memory, created when it is missing, or null when it cannot be used: the state directory
- * must not be writable for others, who could replace the folder, and the folder itself must be private and writable.
+ * must be there, because a new one in its place would hide the memory of the right one. It must not be writable for
+ * others, who could replace the folder, and the folder itself must be private and writable.
  */
 function prepareMemoryFolder(stateDir: string): string | null {
   const folder = join(stateDir, MEMORY_FOLDER);
   try {
-    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     if (!isOwnDirectory(statSync(stateDir), 0o022)) {
       return null;
     }
@@ -238,23 +238,38 @@ function prepareMemoryFolder(stateDir: string): string | null {
   }
 }
 
+/** Whether an earlier process used the folder: it left its lock file. Anything but a clear "not there" counts as used. */
+function wasUsedBefore(folder: string): boolean {
+  try {
+    lstatSync(join(folder, RUNNER_OWNER_FILE_NAME));
+    return true;
+  } catch (error: unknown) {
+    return (error as { code?: unknown } | null)?.code !== "ENOENT";
+  }
+}
+
 /**
  * Whether the lease store took the memory file. The lock comes before the load, because a load may already move a
- * damaged file aside. A store whose lock was given back saves nothing more. The caller resets after `false`.
+ * damaged file aside. The memory is saved at once, also an empty one, so that a file that is missing at a later start
+ * was lost and not just never written. A store whose lock was given back saves nothing more. The caller resets after `false`.
  */
 function configureDurableOutcomes(stateDir: string): boolean {
   const folder = prepareMemoryFolder(stateDir);
+  const usedBefore = folder !== null && wasUsedBefore(folder);
   const owner = folder === null ? null : takeMemory(folder);
   if (owner === null) {
     return false;
   }
   memoryOwner = owner;
-  const file = createRunnerMemoryFile({ stateDir });
+  const file = createRunnerMemoryFile({ stateDir, usedBefore });
   const memory: LeaseMemory = {
     load: () => file.load(),
     save: (value) => memoryOwner === owner && file.save(value),
   };
-  return resetLeaseStore({ memory }).durable;
+  const store = resetLeaseStore({ memory });
+  // A save that fails here is no reason to refuse: the store tries again before every grant.
+  store.saveNow();
+  return store.durable;
 }
 
 /**
@@ -295,6 +310,13 @@ export function configureRunnerFromEnv(env: Record<string, string | undefined>):
     return { ok: false, reason: `invalid ${RUNNER_DURABLE_OUTCOMES_ENV}` };
   }
   return { ok: true };
+}
+
+/** What an operator should know about the kept memory at startup, or null. Fixed text, no path. */
+export function runnerMemoryNotice(): string | null {
+  return getLeaseStore().recovered
+    ? `the kept runner memory was unreadable or missing; for up to 24 hours, starts of attempts older than that are refused (${RUNNER_DURABLE_OUTCOMES_ENV})`
+    : null;
 }
 
 /**
