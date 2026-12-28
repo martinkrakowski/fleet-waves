@@ -183,6 +183,41 @@ describe('ProbeSeatHealthUseCase', () => {
     expect(probe).not.toHaveBeenCalled();
   });
 
+  it('never probes a key of another tool even when a seat builds it', async () => {
+    const otherToolKey = 'acme|claude@host-a';
+    const { useCase, probe } = setUp({
+      state: { marks: [mark(otherToolKey)] },
+      seats: [seat({ id: 'other', tool: 'claude', model: 'acme/one' })],
+    });
+    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({ outcome: 'none' });
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it('keeps a fresh mark added while the probe was in flight', async () => {
+    const oldMark = mark(KEY, { lastProbeAtIso: minutesAgo(10) });
+    const freshMark = mark(KEY, { markedAtIso: minutesAgo(1) });
+    let fresh = false;
+    const { useCase, save, probe, resolve } = setUp({
+      load: async (): Promise<SeatHealthLoadResult> => ({
+        outcome: 'ok',
+        state: {
+          version: 1,
+          revision: fresh ? 8 : 7,
+          marks: [fresh ? freshMark : oldMark],
+          cleared: [],
+        },
+      }),
+      probe: async () => {
+        fresh = true;
+        return { outcome: 'started' };
+      },
+    });
+    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({ outcome: 'probed', key: KEY });
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
   it('does not probe when the store or the catalogue is unreadable', async () => {
     const storeDown = setUp({
       state: { marks: [mark(KEY)] },

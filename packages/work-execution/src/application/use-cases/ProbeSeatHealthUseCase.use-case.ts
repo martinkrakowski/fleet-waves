@@ -27,6 +27,7 @@ import type {
 /** Minutes a probed key rests before it may be probed again. */
 const PROBE_COOLDOWN_MINUTES = 5;
 const COOLDOWN_MS = PROBE_COOLDOWN_MINUTES * 60_000;
+const PROBE_TOOL = 'opencode';
 
 /** The attention body of one marked key: identifiers, the project as subject, a short summary. */
 export interface SeatHealthAttentionBody {
@@ -86,7 +87,7 @@ function candidatesOf(state: SeatHealthState, seats: readonly SeatCatalogSeat[],
   const candidates: Candidate[] = [];
   for (const mark of state.marks) {
     const parts = partsOfKey(mark.key);
-    if (parts === null || parts.tool === 'agy') {
+    if (parts === null || parts.tool !== PROBE_TOOL) {
       continue;
     }
     const seat = seatBuildingKey(seats, parts.host, mark.key);
@@ -100,6 +101,11 @@ function candidatesOf(state: SeatHealthState, seats: readonly SeatCatalogSeat[],
     candidates.push({ mark, seat, parts, lastProbeMs });
   }
   return candidates;
+}
+
+/** True when both marks come from the same refusal marking; a re-mark is a new one. */
+function sameMark(a: SeatHealthMark, b: SeatHealthMark): boolean {
+  return a.key === b.key && a.markedAtIso === b.markedAtIso && a.code === b.code;
 }
 
 /** The candidate probed longest ago; a key never probed is the oldest, a tie keeps the first. */
@@ -228,6 +234,10 @@ export class ProbeSeatHealthUseCase implements ProbeSeatHealthPort {
     const key = candidate.mark.key;
     const state = await this.loadState();
     if (state === null) {
+      return { outcome: 'probed', key };
+    }
+    const current = state.marks.find((mark) => mark.key === key);
+    if (current === undefined || !sameMark(current, candidate.mark)) {
       return { outcome: 'probed', key };
     }
     const marks = state.marks.filter((mark) => mark.key !== key);
