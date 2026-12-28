@@ -106,6 +106,12 @@ let snapshotProjectionStore: SnapshotProjectionStore | null = null;
  * becomes a resync. journal.json and coordination-requests.json are written
  * without signals, so watching them would turn this process's own writes into
  * resyncs.
+ *
+ * The board's own sources are watched too: a foreign write to one of them
+ * leaves the board stale, and only a resync tells the clients to read it
+ * again. The API process never writes the declaration and brief-read stores
+ * (it opens them read-only), and the pull-request link store is written
+ * through the lane-plan store, which signals its saves.
  */
 const WATCHED = [
   "work-orders.json",
@@ -117,6 +123,10 @@ const WATCHED = [
   "orchestrators.json",
   "lane-plans.json",
   "merge-records.json",
+  "forge-observations.json",
+  "pull-request-links.json",
+  "lane-declarations.json",
+  "brief-reads.json",
 ];
 
 async function statWatchedFile(
@@ -569,16 +579,21 @@ export function configureFleetApiRuntime(options?: FleetApiRuntimeOptions | null
       },
     },
     // The probe and the work-order guard read profiles and record receipts
-    // through the operator context's inspect/record use cases.
+    // through the operator context's inspect/record use cases. The board's
+    // active list goes through the read-only list, never the writable store:
+    // a list read would move a damaged profiles file otherwise.
     projectProfile: {
       inspect: async (request) => operator.inspectProjectProfile.execute(request),
       record: async (request) => operator.recordProjectProbe.execute(request),
+      list: (request) => operator.listProjectProfilesReadOnly.listProjectProfiles(request),
     },
     // The owner to-do read model reads owner items and questions through the
-    // operator context's list use cases, never the repositories directly.
+    // operator context's read-only list use cases, never the repositories
+    // directly and never the writable stores.
     ownerItemsRead: {
-      listOwnerItems: (request) => operator.listOwnerItems.listOwnerItems(request),
-      listOwnerQuestions: (request) => operator.listOwnerQuestions.listOwnerQuestions(request),
+      listOwnerItems: (request) => operator.listOwnerItemsReadOnly.listOwnerItems(request),
+      listOwnerQuestions: (request) =>
+        operator.listOwnerQuestionsReadOnly.listOwnerQuestions(request),
     },
     acceptedReceiptByHead,
   };
