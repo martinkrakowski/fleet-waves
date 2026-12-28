@@ -369,7 +369,7 @@ describe("LeaseStore results and cancels with a memory", () => {
 });
 
 describe("LeaseStore whose memory is missing or unreadable", () => {
-  it("queues nothing after an unreadable memory, over every restart, until the memory time has passed", () => {
+  it("queues no job of unknown age after an unreadable memory, over every restart, until the memory time has passed", () => {
     granted(restart());
     damage();
     // No store saves anything here: the file set aside alone carries the knowledge.
@@ -377,8 +377,8 @@ describe("LeaseStore whose memory is missing or unreadable", () => {
       const store = restart();
       expect(store.durable).toBe(true);
       expect(store.recovered).toBe(true);
-      expect(store.enqueue(A, spec())).toEqual({ ok: false, reason: "stale-epoch" });
-      expect(store.enqueue(A, RETRY)).toEqual({ ok: false, reason: "stale-epoch" });
+      expect(store.enqueue(A, spec())).toEqual({ ok: false, reason: "recovering" });
+      expect(store.enqueue(A, RETRY)).toEqual({ ok: false, reason: "recovering" });
       expect(store.take(A)).toBeNull();
       expect(store.outcomeOf(JOB)).toEqual({ state: "unknown" });
       expect(store.acceptLateResult(A, claim())).toBe("unknown");
@@ -398,12 +398,31 @@ describe("LeaseStore whose memory is missing or unreadable", () => {
     expect(restart().recovered).toBe(true);
     clock += 23 * 3_600_000;
     const store = restart();
-    expect(store.enqueue(A, spec())).toEqual({ ok: false, reason: "stale-epoch" });
+    expect(store.enqueue(A, spec())).toEqual({ ok: false, reason: "recovering" });
     clock += 3_600_000 - 1;
-    expect(store.enqueue(A, spec())).toEqual({ ok: false, reason: "stale-epoch" });
+    expect(store.enqueue(A, spec())).toEqual({ ok: false, reason: "recovering" });
     clock += 1;
     expect(store.recovered).toBe(false);
     expect(granted(store).epoch).toBe(1);
+  });
+
+  it("queues a job created after the memory was lost and refuses one created before, at that moment or in the future", () => {
+    damage();
+    const lostAt = clock;
+    expect(restart().recovered).toBe(true);
+    clock += 5_000;
+    const store = restart();
+    for (const createdAt of [lostAt - 1, lostAt, clock + 1, Number.NaN, -1, undefined, "1800000000000" as unknown as number]) {
+      expect(store.enqueue(A, spec({ createdAt })), String(createdAt)).toEqual({ ok: false, reason: "recovering" });
+    }
+    expect(store.enqueue(A, spec({ createdAt: lostAt + 1 }))).toEqual({ ok: true });
+    expect(grantOf(store.take(A)).epoch).toBe(1);
+    // Once it was granted, its epoch is known to be used, whatever its age.
+    for (const createdAt of [lostAt + 1, lostAt - 1]) {
+      expect(restart().enqueue(A, spec({ createdAt }))).toEqual({ ok: false, reason: "stale-epoch" });
+    }
+    clock += 60_000;
+    expect(store.acceptLateResult(A, claim())).toBe("ok");
   });
 
   it("is not durable and saves nothing when the memory cannot be loaded", () => {

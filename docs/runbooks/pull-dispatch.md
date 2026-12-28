@@ -70,6 +70,12 @@ dispatch whose answer never came back. Each process reads the switch once, when 
 With the switch only on the API, nothing reads the late results. With it only on the conductor, the conductor still asks, and the
 API answers from what it has seen since its own start, so a result is lost with a restart of the API.
 
+The state directory must exist, belong to the user of the API and not be writable for others; otherwise the API refuses to start.
+One API process uses it at a time: a second one is refused after a second. A memory file that is damaged or gone is a loss. The
+API then starts, says so once on stderr and, for 24 hours, queues only jobs of attempts created after the loss. A start of an
+older attempt is refused with 429, which the conductor reads as "nothing was started". The empty or damaged file
+`memory.json.unreadable-<time>` is the sign of the loss: leave it in place. Never delete `memory.json` to get past a problem.
+
 With `FLEET_HOSTD_RESULT_OUTBOX=1`, the agent keeps the result of every lane start in a private outbox directory under its state
 directory (`outbox/`), with no token, path or brief kept, and posts it to `POST /runner/v1/results` in the background until the
 server confirms it. Entries older than 24 hours are dropped, and above 256 stored or 64 set-aside entries the oldest go. Starts

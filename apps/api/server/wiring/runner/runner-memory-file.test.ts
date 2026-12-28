@@ -661,6 +661,22 @@ describe("createRunnerMemoryFile", () => {
     expect(adapter().load()).toEqual(recoveredEmpty);
   });
 
+  it("answers recovered when the file of a directory used before is gone, and not in a new one", () => {
+    const stateDir = dir;
+    const at = CLOCK;
+    expect(createRunnerMemoryFile({ stateDir, now: () => at }).save(emptyRunnerMemory())).toBe(true);
+    rmSync(memoryPath());
+    expect(createRunnerMemoryFile({ stateDir, now: () => at }).load()).toEqual({ ok: true, memory: emptyRunnerMemory(), recovered: false });
+    const until = at + JOB_MEMORY_MS;
+    const lost = { ok: true, memory: emptyRunnerMemory(), recovered: true, recoveredUntil: until };
+    expect(createRunnerMemoryFile({ stateDir, now: () => at, usedBefore: true }).load()).toEqual(lost);
+    // The loss stays known without the hint and with a new file, and that new file does not extend it.
+    const later = createRunnerMemoryFile({ stateDir, now: () => at + 60_000 });
+    expect(later.save(emptyRunnerMemory())).toBe(true);
+    expect(later.load()).toEqual(lost);
+    expect(createRunnerMemoryFile({ stateDir, now: () => at + 60_000, usedBefore: true }).load()).toEqual(lost);
+  });
+
   it("answers not ok and leaves the file when an error tells nothing about its content", () => {
     expect(adapter().save(validFile())).toBe(true);
     for (const at of ["openError", "readError"] as const) {
