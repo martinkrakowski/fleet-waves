@@ -40,6 +40,7 @@ import type {
   LaneRef,
   SourceReading,
 } from './work-board-facts.js';
+import { resolveLaneAlias } from './work-board.js';
 import type {
   BoardLaneCard,
   BoardLaneColumn,
@@ -1556,10 +1557,8 @@ function findPlan(plans: readonly ValidPlan[], projectId: string, planId: string
 }
 
 function resolvePlanLane(plan: ValidPlan, laneId: string): ValidPlanLane | null {
-  const direct = plan.lanes.find((lane) => lane.laneId === laneId);
-  if (direct !== undefined) return direct;
-  const aliased = plan.lanes.filter((lane) => lane.aliases.includes(laneId));
-  return aliased.length === 1 ? aliased[0] : null;
+  const found = resolveLaneAlias(plan.lanes, laneId);
+  return found.outcome === 'resolved' ? found.lane : null;
 }
 
 function computeUnblocks(board: ValidBoard, target: ValidCard, plans: readonly ValidPlan[] | undefined): LaneGlance[] {
@@ -2057,12 +2056,9 @@ function deriveFromValid(board: ValidBoard, ref: LaneRef, opts: ValidOptions): D
   if (ref.kind === 'plan' && opts.plans !== undefined) {
     const plan = findPlan(opts.plans, ref.projectId, ref.planId);
     if (plan !== null) {
-      const direct = plan.lanes.find((lane) => lane.laneId === ref.laneId);
-      if (direct === undefined) {
-        const aliased = plan.lanes.filter((lane) => lane.aliases.includes(ref.laneId));
-        if (aliased.length === 1) {
-          resolvedRef = { kind: 'plan', projectId: ref.projectId, planId: ref.planId, laneId: aliased[0].laneId };
-        }
+      const resolved = resolvePlanLane(plan, ref.laneId);
+      if (resolved !== null) {
+        resolvedRef = { kind: 'plan', projectId: ref.projectId, planId: ref.planId, laneId: resolved.laneId };
       }
     }
   }
