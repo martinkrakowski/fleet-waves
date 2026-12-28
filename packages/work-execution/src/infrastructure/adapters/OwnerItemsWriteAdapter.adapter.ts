@@ -91,7 +91,7 @@ export class OwnerItemsWriteAdapter implements OwnerItemsWritePort {
       repository: request.repository,
       number: request.number,
       state: request.state,
-      source: 'forge-observation',
+      source: request.source ?? (request.state === 'merged' ? 'merge-record' : 'forge-observation'),
       observedAtIso: request.observedAtIso,
     });
   }
@@ -107,7 +107,8 @@ export class OwnerItemsWriteAdapter implements OwnerItemsWritePort {
         return { outcome: answer.outcome };
       }
       if (answer.outcome === 'refused') {
-        return { outcome: 'refused', code: 'refused', reason: answer.reason };
+        const code = answer.code === 'state' || answer.code === 'clock' ? answer.code : 'refused';
+        return { outcome: 'refused', code, reason: answer.reason };
       }
       return unreadableResolve();
     } catch {
