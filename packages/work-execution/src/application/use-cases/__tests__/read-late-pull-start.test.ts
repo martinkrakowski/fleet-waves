@@ -120,12 +120,12 @@ describe('read a late pull start', () => {
     for (const [index, outcome] of outcomes.entries()) {
       const current = attemptOf(unique(`old-${index}`));
       await record(jobOf(current), BOUNDARY_AT);
-      readStart.mockResolvedValueOnce(outcome);
+      readStart.mockResolvedValue(outcome);
       await expect(reader(current)).resolves.toBeNull();
     }
     expect(readStart).not.toHaveBeenCalled();
     expect(clientFactory).not.toHaveBeenCalled();
-    await expect(validControl()).resolves.toMatchObject({ outcome: 'started' });
+    await expect(validControl()).resolves.toMatchObject({ outcome: 'started', sessionId: 'ses-control' });
   });
 
   it('has no result for a start that is younger, in the future, or has an unreadable time', async () => {
@@ -162,7 +162,7 @@ describe('read a late pull start', () => {
     const wrongId = attemptOf(unique('wrong-id'));
     const wrongIdJob = jobOf(wrongId);
     await record(wrongIdJob);
-    writeFileSync(intentPath(wrongIdJob.jobId), JSON.stringify({ ...wrongIdJob, jobId: 'another-job' }));
+    writeFileSync(intentPath(wrongIdJob.jobId), JSON.stringify({ ...wrongIdJob, jobId: 'another-job', at: OLD_AT }));
     await expect(reader(wrongId)).resolves.toBeNull();
     expect(readStart).not.toHaveBeenCalled();
     expect(clientFactory).not.toHaveBeenCalled();
@@ -202,8 +202,8 @@ describe('read a late pull start', () => {
       'null',
       '[]',
       '{"0":"x","length":1}',
-      (job: PullStartJob): string => JSON.stringify({ ...job, seat: undefined }),
-      (job: PullStartJob): string => JSON.stringify({ ...job, epoch: '1' }),
+      (job: PullStartJob): string => JSON.stringify({ ...job, seat: undefined, at: OLD_AT }),
+      (job: PullStartJob): string => JSON.stringify({ ...job, epoch: '1', at: OLD_AT }),
     ];
     for (const [index, value] of values.entries()) {
       const current = attemptOf(unique(`schema-${index}`));
@@ -223,13 +223,13 @@ describe('read a late pull start', () => {
     const top = attemptOf(unique('unknown-top'));
     const topJob = jobOf(top);
     await record(topJob);
-    writeFileSync(intentPath(topJob.jobId), JSON.stringify({ ...topJob, extra: true }));
+    writeFileSync(intentPath(topJob.jobId), JSON.stringify({ ...topJob, at: OLD_AT, extra: true }));
     await expect(ledger.readIntent(topJob.jobId)).resolves.toBeNull();
 
     const seat = attemptOf(unique('unknown-seat'));
     const seatJob = jobOf(seat);
     await record(seatJob);
-    writeFileSync(intentPath(seatJob.jobId), JSON.stringify({ ...seatJob, seat: { ...seatJob.seat, extra: true } }));
+    writeFileSync(intentPath(seatJob.jobId), JSON.stringify({ ...seatJob, at: OLD_AT, seat: { ...seatJob.seat, extra: true } }));
     await expect(ledger.readIntent(seatJob.jobId)).resolves.toBeNull();
     expect(readStart).not.toHaveBeenCalled();
     expect(clientFactory).not.toHaveBeenCalled();
@@ -241,7 +241,7 @@ describe('read a late pull start', () => {
       const current = attemptOf(unique(`reserved-${key}`));
       const job = jobOf(current);
       await record(job);
-      const fields = JSON.stringify(job).slice(1);
+      const fields = JSON.stringify({ ...job, at: OLD_AT }).slice(1);
       writeFileSync(intentPath(job.jobId), `{"${key}":"reserved",${fields}`);
       await expect(ledger.readIntent(job.jobId)).resolves.toBeNull();
     }
