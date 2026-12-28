@@ -20,7 +20,8 @@ import {
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import { selectSeat } from '../../../domain/seat-selection.js';
 import type { ReconcileAttemptResult } from '../../ports/in/ReconcileAttemptPort.in-port.js';
-import { FIX_NO_PROGRESS_CAP_DEFAULT_MINUTES, implementerSeatOf } from '../advance-lane-run/facts.js';
+import { FIX_NO_PROGRESS_CAP_DEFAULT_MINUTES, fixAttemptNoProgress, implementerSeatOf } from '../advance-lane-run/facts.js';
+import type { AdvanceStepContext } from '../advance-lane-run/step-context.js';
 import { laneSeatHistoryOf } from '../gather-seat-selection-facts.js';
 import { PrepareFixAttemptUseCase } from '../PrepareFixAttemptUseCase.use-case.js';
 import type { LaneRunAdmissionResult } from '../../ports/out/LaneRunAdmissionPort.out-port.js';
@@ -425,6 +426,21 @@ async function runningFixHarness(seatIndex: number): Promise<Harness> {
   return harness;
 }
 
+/** The recorded host of a conducted agy attempt, the counterpart of `CONDUCTED_RUNNER`. */
+const AGY_CONDUCTED_RUNNER = { ...CONDUCTED_RUNNER, kind: 'agy' as const };
+
+/** The running fix harness with the second attempt's record overridden. */
+async function runningFixHarnessWith(overrides: Record<string, unknown>): Promise<Harness> {
+  const fix = fixAttempt(2, 1, overrides as Partial<AttemptRecord>);
+  const harness = await makeHarness(
+    runRecord({ round: 1, attemptIds: ['attempt-example-1', 'attempt-example-2'], cursors: { 'first-pass': 0, fix: 1, review: null } }),
+    [FIRST, fix],
+  );
+  await conduct(harness, 'running', START);
+  await dispatchIntentAndResult(harness, 1, 1, 2, START);
+  return harness;
+}
+
 function stopEntries(entries: readonly { readonly kind: string; readonly reasonCode?: string | null; readonly detail?: string | null; readonly key: string | null }[]) {
   return entries.filter((entry) => entry.kind === 'result' && entry.key?.includes('/stop'));
 }
@@ -572,6 +588,105 @@ describe('CB42: the no-progress cap on a running fix attempt', () => {
     const record = (await harness.runRepo.get(RUN_ID)) as LaneRunRecord;
     const attempts = [FIRST, fixAttempt(2, 1, { state: 'cancelled' })];
     expect(implementerSeatOf(record, 'seat-failed', fresh, attempts, (l, r) => l === r)).toEqual({ ok: true, seatIndex: 2 });
+  });
+
+  it('never stops a fix attempt that runs as its own job for a clean worktree and reads no worktree', async () => {
+    const harness = await runningFixHarnessWith({
+      runner: AGY_CONDUCTED_RUNNER,
+      sessionId: 'agy-job-attempt-example-2-r0',
+      dispatchRevision: 0,
+    });
+    const stops: string[] = [];
+    let reads = 0;
+    withCap(harness, START_HEAD, stops, CAP_MINUTES, () => {
+      reads += 1;
+      return CLEAN;
+    });
+    expect(await advance(harness, { nowIso: PAST_CAP })).toEqual({ outcome: 'waiting', reason: 'lane-running' });
+    expect(stops).toEqual([]);
+    expect(reads).toBe(0);
+  });
+
+  it('labels a stopped job attempt as a plain time limit, not as no progress', async () => {
+    const harness = await runningFixHarnessWith({
+      runner: AGY_CONDUCTED_RUNNER,
+      sessionId: 'agy-job-attempt-example-2-r0',
+      dispatchRevision: 0,
+    });
+    const stops: string[] = [];
+    withCap(harness, START_HEAD, stops);
+    // The attempt was stopped by its time limit and the stop intent was written; the
+    // label read must not call a lane that works on a copy no-progress.
+    const stopKey = stepKey({ round: 1, step: 'stop', seatIndex: 1, attemptOrdinal: null, head12: null });
+    await appendIntent(harness, stopKey, null, PAST_CAP);
+    const cancelled = { ...(await harness.attemptRepo.findAttemptById('attempt-example-2')) as AttemptRecord, state: 'cancelled' as const };
+    await harness.attemptRepo.saveAttempt({ ...cancelled, revision: (cancelled.revision ?? 0) + 1 });
+    const result = await advance(harness, { nowIso: PAST_CAP });
+    expect(result).toMatchObject({ outcome: 'acted', step: 'stop', reasonCode: 'stop-timeout' });
+    expect(stopEntries(await harness.runJournal.listForRun(RUN_ID))).toEqual([
+      expect.objectContaining({ reasonCode: 'stop-timeout', detail: null }),
+    ]);
+  });
+
+  it('still stops an agy fix attempt at the cap when its session is not its own job', async () => {
+    // The store refuses a wrong-type dispatch number, so every stored record here is well-formed;
+    // the wrong-type cases are pinned against the pure reader below.
+    for (const overrides of [
+      { runner: AGY_CONDUCTED_RUNNER, sessionId: 'agy-attempt-example-2', dispatchRevision: 0 },
+      { runner: AGY_CONDUCTED_RUNNER, sessionId: 'agy-job-attempt-example-2-r1', dispatchRevision: 0 },
+      { runner: AGY_CONDUCTED_RUNNER, sessionId: null, dispatchRevision: 0 },
+    ]) {
+      const harness = await runningFixHarnessWith(overrides);
+      const stops: string[] = [];
+      withCap(harness, START_HEAD, stops);
+      const result = await advance(harness, { nowIso: PAST_CAP });
+      expect(result, JSON.stringify(overrides)).toMatchObject({ outcome: 'acted', step: 'stop', reasonCode: 'stop-timeout' });
+      expect(stops, JSON.stringify(overrides)).toEqual(['attempt-example-2']);
+      expect(stopEntries(await harness.runJournal.listForRun(RUN_ID))).toEqual([
+        expect.objectContaining({ reasonCode: 'stop-timeout', detail: 'seat-no-progress' }),
+      ]);
+    }
+  });
+
+  it('gives no job id for a missing, null or wrong-type session id or dispatch number, so the cap applies as today', async () => {
+    // Pinned against the reader itself: the store would refuse some of these records
+    // before they were saved, and a record that reaches the reader decoded gives no
+    // job id for them, a typed false, never a named error.
+    const ctx = {
+      deps: {
+        fixNoProgressCapMinutes: CAP_MINUTES,
+        isProxy: () => false,
+        worktreeInspect: {
+          inspectWorktree: async () => ({ checkedOutCommit: START_HEAD, uncommittedPaths: [], untrackedPaths: [] }),
+        },
+      },
+    } as never as AdvanceStepContext;
+    const anchorMs = Date.parse(START);
+    for (const wrong of [
+      { sessionId: 'agy-job-attempt-example-2-r0', dispatchRevision: '0' },
+      { sessionId: 'agy-job-attempt-example-2-r0', dispatchRevision: null },
+      { sessionId: 'agy-job-attempt-example-2-r0', dispatchRevision: 1.5 },
+      { sessionId: 'agy-job-attempt-example-2-r0' },
+      { sessionId: ['agy-job-attempt-example-2-r0'], dispatchRevision: 0 },
+      { sessionId: { 0: 'agy-job-attempt-example-2-r0', length: 1 }, dispatchRevision: 0 },
+    ]) {
+      const latest = fixAttempt(2, 1, { runner: AGY_CONDUCTED_RUNNER, ...wrong } as Partial<AttemptRecord>);
+      expect(await fixAttemptNoProgress(ctx, latest, FIRST, anchorMs, PAST_CAP), JSON.stringify(wrong)).toBe(true);
+    }
+    const own = fixAttempt(2, 1, { runner: AGY_CONDUCTED_RUNNER, sessionId: 'agy-job-attempt-example-2-r0', dispatchRevision: 0 });
+    expect(await fixAttemptNoProgress(ctx, own, FIRST, anchorMs, PAST_CAP)).toBe(false);
+  });
+
+  it('still stops an opencode fix attempt at the cap beside the job rule', async () => {
+    const harness = await runningFixHarnessWith({ sessionId: 'session-oc', dispatchRevision: 0 });
+    const stops: string[] = [];
+    withCap(harness, START_HEAD, stops);
+    const result = await advance(harness, { nowIso: PAST_CAP });
+    expect(result).toMatchObject({ outcome: 'acted', step: 'stop', result: 'completed', reasonCode: 'stop-timeout' });
+    expect(stops).toEqual(['attempt-example-2']);
+    expect(stopEntries(await harness.runJournal.listForRun(RUN_ID))).toEqual([
+      expect.objectContaining({ reasonCode: 'stop-timeout', detail: 'seat-no-progress' }),
+    ]);
   });
 });
 

@@ -114,6 +114,10 @@ const samples: ReadonlyArray<{
     value: `Authorization: ${['Di', 'gest'].join('')} ${'x'.repeat(24)}`,
   },
   {
+    rule: 'url-query-credential',
+    value: `https://example.test/path?${'X-Amz-Sig'}${'nature'}=${['opaque', 'value', '4821'].join('-')}`,
+  },
+  {
     rule: 'long-hex',
     value: `zzz${'a1b2c3d4'.repeat(5)}`,
   },
@@ -1348,5 +1352,260 @@ describe('orchestrator redaction', () => {
     const long = Math.min(elapsed(524_288), elapsed(524_288));
     // Eight times the length: linear work stays near 8, quadratic work near 64.
     expect(long).toBeLessThan(Math.max(short, 10) * 30);
+  }, 60_000);
+
+  const queryMarker = '[redacted:url-query-credential]';
+  const querySecret = ['opaque', 'value', '4821'].join('-');
+
+  it('redacts signatures and codes in the query of a URL and keeps the rest of it', () => {
+    for (const name of ['sig', 'signature', 'code', 'auth', 'credential', 'X-Amz-Signature', 'aws_sig', 'x-CREDENTIAL']) {
+      const url = `https://example.test/path?${name}=${querySecret}&keep=yes`;
+      expect(redactOrchestratorText(url, 4096)).toEqual({
+        text: `https://example.test/path?${name}=${queryMarker}&keep=yes`,
+        redactions: 1,
+        truncated: false,
+      });
+    }
+
+    const combined = `see https://example.test/p?sig=${querySecret}&CODE=${querySecret}#end kept`;
+    expect(redactOrchestratorText(combined, 4096)).toEqual({
+      text: `see https://example.test/p?sig=${queryMarker}&CODE=${queryMarker}#end kept`,
+      redactions: 2,
+      truncated: false,
+    });
+
+    for (const [tail, expected] of [
+      ['&keep=1', `https://example.test/p?sig=${queryMarker}&keep=1`],
+      ['#frag', `https://example.test/p?sig=${queryMarker}#frag`],
+      ['" kept', `https://example.test/p?sig=${queryMarker}" kept`],
+      ["' kept", `https://example.test/p?sig=${queryMarker}' kept`],
+      ['< kept', `https://example.test/p?sig=${queryMarker}< kept`],
+      ['> kept', `https://example.test/p?sig=${queryMarker}> kept`],
+      [' kept', `https://example.test/p?sig=${queryMarker} kept`],
+    ] as const) {
+      expect(redactOrchestratorText(`https://example.test/p?sig=${querySecret}${tail}`, 4096).text).toBe(expected);
+    }
+
+    const already = `https://example.test/p?sig=${queryMarker}&keep=1`;
+    expect(redactOrchestratorText(already, 4096)).toEqual({ text: already, redactions: 0, truncated: false });
+  });
+
+  it('redacts a query credential of a URL whose query value holds another URL', () => {
+    for (const [url, expected, redactions] of [
+      [
+        `https://e.test/p?redirect=https://inner.test&sig=${querySecret}`,
+        `https://e.test/p?redirect=https://inner.test&sig=${queryMarker}`,
+        1,
+      ],
+      [
+        `https://example.test/?redirect=https://elsewhere.test/path&sig=${querySecret}`,
+        `https://example.test/?redirect=https://elsewhere.test/path&sig=${queryMarker}`,
+        1,
+      ],
+      [
+        `https://e.test/p?redirect=https://inner.test?sig=${querySecret}`,
+        `https://e.test/p?redirect=https://inner.test?sig=${queryMarker}`,
+        1,
+      ],
+      [
+        `before https://e.test/p?sig=${querySecret}&redirect=https://inner.test&code=${querySecret} after`,
+        `before https://e.test/p?sig=${queryMarker}&redirect=https://inner.test&code=${queryMarker} after`,
+        2,
+      ],
+    ] as const) {
+      expect(redactOrchestratorText(url, 4096)).toEqual({
+        text: expected,
+        redactions,
+        truncated: false,
+      });
+    }
+  });
+
+  it('redacts a query credential of an outer URL whatever stands before a later URL marker', () => {
+    for (const [before, name] of [
+      ['https://e.test/p?a=1://x?', 'sig'],
+      ['https://e.test/p?a=1&t=12://3?x=1&', 'sig'],
+      ['https://e.test/p?next=x://?a=1&', 'sig'],
+      ['https://e.test/p?next=://h/p?a=1&', 'code'],
+    ] as const) {
+      expect(redactOrchestratorText(`${before}${name}=${querySecret}`, 4096)).toEqual({
+        text: `${before}${name}=${queryMarker}`,
+        redactions: 1,
+        truncated: false,
+      });
+    }
+  });
+
+  it('never shows a query credential for any outer URL, inner value and position', () => {
+    const longScheme = 'part.'.repeat(14);
+    const outers = ['https://e.test/p', 'https://e.test', '1https://e.test/p', `${longScheme}://e.test/p`];
+    const inners = [
+      'https://inner.test/p',
+      '://inner.test/p',
+      '12://inner.test/p',
+      'x://',
+      '://',
+      `${longScheme}://inner.test/p`,
+      'https://inner.test/p?next=https://deep.test/p',
+      'https://inner.test/p?next=12://deep.test/p',
+    ];
+    const named = `sig=${querySecret}`;
+    for (const outer of outers) {
+      for (const inner of inners) {
+        for (const url of [
+          `${outer}?${named}&next=${inner}`,
+          `${outer}?next=${inner}&${named}`,
+          `${outer}?next=${inner}?${named}`,
+          `${outer}?next=${inner}?a=1&${named}`,
+          `${outer}?next=${inner}&${named}&last=1`,
+        ]) {
+          const result = redactOrchestratorText(`before ${url} after`, 65_536);
+          expect(result.text, url).not.toContain(querySecret);
+          expect(result.text, url).toBe(`before ${url.replace(querySecret, queryMarker)} after`);
+        }
+      }
+    }
+  });
+
+  it('keeps a long credential-free URL and the text around it', () => {
+    const path = 'segment/'.repeat(18);
+    const url = `https://example.test/${path}?keep=1`;
+    const text = `before ${url} after`;
+    expect(url.length).toBeGreaterThan(128);
+    expect(redactOrchestratorText(text, 4096)).toEqual({ text, redactions: 0, truncated: false });
+
+    const password = ['pass', '1234'].join('');
+    const withCredentials = `${'https'}${'://'}${'user'}${':'}${password}${'@'}example.test/${path}`;
+    expect(redactOrchestratorText(withCredentials, 4096)).toEqual({
+      text: '[redacted:basic-auth-url]',
+      redactions: 1,
+      truncated: false,
+    });
+  });
+
+  it('hides a URL password that holds a slash, a question mark or a hash', () => {
+    const word = ['pass', 'word'].join('');
+    for (const extra of ['/', '?', '#', '/word?more#end']) {
+      const password = `${word}${extra}`;
+      const url = `${'https'}${'://'}${'user'}${':'}${password}${'@'}example.test/path`;
+      const result = redactOrchestratorText(`before ${url} after`, 4096);
+
+      expect(result).toEqual({
+        text: 'before [redacted:basic-auth-url] after',
+        redactions: 1,
+        truncated: false,
+      });
+      expect(result.text).not.toContain(password);
+    }
+  });
+
+  it('redacts a query credential of a URL whose scheme is past its bound and keeps the rest of it', () => {
+    const exact = `${'part.'.repeat(12)}part`;
+    const overlong = `${exact}s`;
+    expect(exact).toHaveLength(64);
+    for (const scheme of [exact, overlong, 'part.'.repeat(40)]) {
+      const url = `${scheme}://example.test/p?keep=1&sig=${querySecret}&more=2#end`;
+      expect(redactOrchestratorText(`before ${url} after`, 4096)).toEqual({
+        text: `before ${scheme}://example.test/p?keep=1&sig=${queryMarker}&more=2#end after`,
+        redactions: 1,
+        truncated: false,
+      });
+    }
+  });
+
+  it('leaves a query name as it is when no letter stands before the URL marker', () => {
+    for (const before of ['', '123', '1.2+3-4']) {
+      const text = `${before}://example.test/p?sig=${querySecret}&keep=1`;
+      expect(redactOrchestratorText(text, 4096)).toEqual({ text, redactions: 0, truncated: false });
+    }
+  });
+
+  it('leaves a query name outside a URL query as it is', () => {
+    for (const text of [
+      `?sig=${querySecret}`,
+      `&X-Amz-Signature=${querySecret} keep`,
+      `code=${querySecret}`,
+      `https://example.test/page&code=${querySecret}`,
+      `https://example.test/page?a=1#frag&sig=${querySecret}`,
+      `https://example.test/page?a=1#sig=${querySecret}`,
+      `note sig=${querySecret} here`,
+    ]) {
+      expect(redactOrchestratorText(text, 4096)).toEqual({ text, redactions: 0, truncated: false });
+    }
+  });
+
+  it('fails closed on a query value past its bound', () => {
+    const overlong = 'x'.repeat(4097);
+    const result = redactOrchestratorText(`before https://example.test/p?sig=${overlong}&keep=1 after`, 65_536);
+
+    expect(result).toEqual({ text: queryMarker, redactions: 1, truncated: false });
+    expect(result.text).not.toContain(overlong);
+
+    const exact = 'x'.repeat(4096);
+    expect(redactOrchestratorText(`https://example.test/p?sig=${exact}&keep=1`, 65_536)).toEqual({
+      text: `https://example.test/p?sig=${queryMarker}&keep=1`,
+      redactions: 1,
+      truncated: false,
+    });
+
+    // The slashes keep the name out of the assignment rules, which have a bound of their own.
+    const exactName = `${'x/'.repeat(510)}-sig`;
+    expect(exactName).toHaveLength(1024);
+    expect(redactOrchestratorText(`https://example.test/p?${exactName}=short&keep=1`, 65_536)).toEqual({
+      text: `https://example.test/p?${exactName}=${queryMarker}&keep=1`,
+      redactions: 1,
+      truncated: false,
+    });
+    const longName = `x${exactName}`;
+    expect(redactOrchestratorText(`https://example.test/p?${longName}=short`, 65_536)).toEqual({
+      text: queryMarker,
+      redactions: 1,
+      truncated: false,
+    });
+  });
+
+  it('stays linear for many URL markers in one run', () => {
+    const cases: ReadonlyArray<{
+      readonly unit: string;
+      readonly prefix: string;
+      readonly expectedUnit: string;
+      readonly count: number;
+    }> = [
+      { unit: 'https://example.test/path/', prefix: '', expectedUnit: 'https://example.test/path/', count: 0 },
+      { unit: '?sig=abc&', prefix: 'https://example.test/p', expectedUnit: `?sig=${queryMarker}&`, count: 1 },
+      {
+        unit: 'https://example.test/p?sig=abc&',
+        prefix: '',
+        expectedUnit: `https://example.test/p?sig=${queryMarker}&`,
+        count: 1,
+      },
+      {
+        unit: `${'part.'.repeat(13)}://example.test/p?sig=abc&`,
+        prefix: '',
+        expectedUnit: `${'part.'.repeat(13)}://example.test/p?sig=${queryMarker}&`,
+        count: 1,
+      },
+    ];
+    const elapsed = (
+      { unit, prefix, expectedUnit, count }: (typeof cases)[number],
+      length: number,
+    ): number => {
+      const repeats = Math.ceil(length / unit.length);
+      const text = `${prefix}${unit.repeat(repeats)}`;
+      const started = performance.now();
+      const result = redactOrchestratorText(text, 4_194_304);
+      const measured = performance.now() - started;
+      expect(result, JSON.stringify(unit.slice(0, 40))).toEqual({
+        text: `${prefix}${expectedUnit.repeat(repeats)}`,
+        redactions: count * repeats,
+        truncated: false,
+      });
+      return measured;
+    };
+    for (const item of cases) {
+      const short = Math.min(elapsed(item, 65_536), elapsed(item, 65_536));
+      const long = Math.min(elapsed(item, 524_288), elapsed(item, 524_288));
+      expect(long, JSON.stringify(item.unit.slice(0, 40))).toBeLessThan(Math.max(short, 10) * 30);
+    }
   }, 60_000);
 });

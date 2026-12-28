@@ -253,6 +253,66 @@ describe('AgySessionEventAdapter', () => {
       expect(await read({ attempt: attempt(fields) })).toMatchObject({ outcome: 'read' });
     });
 
+    it('reads a running lane for an attempt that holds its own job id', async () => {
+      writeFileSync(join(runDir, 'lock'), LOCK);
+      const result = await read({ attempt: attempt({ sessionId: 'agy-job-attempt-1-r0', dispatchRevision: 0 }) });
+      expect(result).toMatchObject({ outcome: 'read', cursor: 'runner:1' });
+      expect(result.events.map((event) => event.summary)).toEqual([{ model: 'model-b' }]);
+    });
+
+    it('reads a running lane for an attempt with no session id: the run is tied by its start time', async () => {
+      writeFileSync(join(runDir, 'lock'), LOCK);
+      for (const fields of [{ sessionId: null }, { sessionId: null, dispatchRevision: 0 }]) {
+        const result = await read({ attempt: attempt(fields) });
+        expect(result, JSON.stringify(fields)).toMatchObject({ outcome: 'read', cursor: 'runner:1' });
+        expect(result.events.map((event) => event.summary)).toEqual([{ model: 'model-b' }]);
+      }
+      // The tie is the start time, not an unconditional yes: a run that began after the
+      // attempt was created is the run of another attempt.
+      const later = read({ attempt: attempt({ sessionId: null, createdAtIso: '2026-12-22T10:00:30.000Z' }) });
+      expect(await reasonOf(later)).toBe('run of another attempt');
+    });
+
+    it('refuses a running lane for an attempt that holds the job id of another dispatch', async () => {
+      writeFileSync(join(runDir, 'lock'), LOCK);
+      const fields = { sessionId: 'agy-job-attempt-1-r1', dispatchRevision: 0 };
+      expect(await reasonOf(read({ attempt: attempt(fields) }))).toBe('run of another attempt');
+    });
+
+    it('reads a finished run for an attempt that holds its own job id', async () => {
+      writeFileSync(join(runDir, 'out'), JSON.stringify({ conversation_id: 'conversation-b', response: 'own' }));
+      const result = await read({ attempt: attempt({ sessionId: 'agy-job-attempt-1-r0', dispatchRevision: 0 }) });
+      expect(result).toMatchObject({ outcome: 'read', cursor: 'runner:3' });
+      expect(result.events.map((event) => event.seq)).toEqual([1, 2, 3]);
+    });
+
+    it('refuses a run for an attempt whose job id cannot be read: a typed result, never a named error', async () => {
+      writeFileSync(join(runDir, 'lock'), LOCK);
+      // A missing or null session id ties the run by its start time as today (read); a session id
+      // that is text but names no valid job of this attempt refuses the run, a typed result.
+      for (const fields of [
+        { sessionId: 'agy-attempt-1', dispatchRevision: 0 },
+        { sessionId: 'agy-job-attempt-1-r0' },
+        { sessionId: 'agy-job-attempt-1-r0', dispatchRevision: null },
+        { sessionId: 'agy-job-attempt-1-r0', dispatchRevision: '0' },
+        { sessionId: 'agy-job-attempt-1-r0', dispatchRevision: 1.5 },
+        { sessionId: 'agy-job-attempt-1-r1', dispatchRevision: 0 },
+        { sessionId: ['agy-job-attempt-1-r0'], dispatchRevision: 0 },
+        { sessionId: { 0: 'agy-job-attempt-1-r0', length: 1 }, dispatchRevision: 0 },
+      ]) {
+        expect(await reasonOf(read({ attempt: attempt(fields) }))).toBe('run of another attempt');
+      }
+    });
+
+    it('reads a running lane for an attempt record with unknown or reserved keys: the same typed result', async () => {
+      writeFileSync(join(runDir, 'lock'), LOCK);
+      const reserved = JSON.parse('{"__proto__":null,"constructor":null,"prototype":null}');
+      for (const extra of [{ more: 'x' }, reserved]) {
+        const result = await read({ attempt: attempt({ ...extra, sessionId: 'agy-job-attempt-1-r0', dispatchRevision: 0 }) });
+        expect(result).toMatchObject({ outcome: 'read', cursor: 'runner:1' });
+      }
+    });
+
     it('refuses a run with no readable start time', async () => {
       rmSync(join(runDir, 'last'));
       expect(await reasonOf(read())).toBe('run of another attempt');
