@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { CommandExecutorPort, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
-import type { AgyLaneJobRequestInput } from '../../../domain/agy-lane-job.js';
+import { parseAgyLaneJobId, type AgyLaneJobRequestInput } from '../../../domain/agy-lane-job.js';
 import {
   AGY_LANE_JOB_DEFAULT_LAUNCHER,
   latestAgyLaneJobOf,
@@ -58,11 +58,19 @@ async function until<T>(read: () => Promise<T> | T, done: (value: T) => boolean,
   return value;
 }
 
-describe('DetachedAgyLaneJobs', () => {
+/** The command line of a process, or nothing when it has ended. */
+function commandLineOf(pid: number): string {
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+  } catch {
+    return '';
+  }
+}
+
+describe('DetachedAgyLaneJobs', { timeout: 30_000 }, () => {
   let base: string;
   let root: string;
   let executor: CommandExecutorPort;
-  const pids: number[] = [];
 
   /** An executable stand-in for the CLI: `$7` is the job directory (argv: --state-dir <dir> conductor agy-job run --job <dir>). */
   function fakeCli(name: string, body: string): string {
@@ -78,46 +86,94 @@ describe('DetachedAgyLaneJobs', () => {
       launcherArgv: ['env'],
       sshBin: '/usr/bin/ssh',
       sshUserConfig: join(base, 'user-ssh-config'),
-      sshSystemConfig: '/etc/ssh/ssh_config',
+      sshSystemConfig: join(base, 'system-ssh-config'),
       ...over,
     };
   }
 
-  /** A sleeper CLI: records its stdin, then runs until killed. */
-  const sleeper = (): string => fakeCli('sleeper.sh', 'cat > "$7/stdin.copy"; exec sleep 30');
+  /** Shell text that waits until `file` exists; it also ends by itself when the test is over, so nothing has to stop it. */
+  const waitFor = (file: string): string =>
+    `while [ ! -e "${file}" ] && [ ! -e "${base}/end" ] && [ -d "${base}" ]; do /usr/bin/sleep 0.05; done`;
+  /** Shell text that keeps a stand-in alive until the test is over. */
+  const untilEnd = (): string => waitFor(join(base, 'end'));
+
+  /** A sleeper CLI: records its own pid and its stdin, then runs until the test is over or it is killed. */
+  const sleeper = (): string => fakeCli('sleeper.sh', `echo $$ > "$7/cli.pid"; cat > "$7/stdin.copy"; ${untilEnd()}`);
 
   const dirOf = (id: string): string => join(root, id);
   const jobDir = (attemptId = 'att-1', revision = 0): string => dirOf(`agy-job-${attemptId}-r${revision}`);
   const pidOf = (attemptId = 'att-1'): number => Number(readFileSync(join(jobDir(attemptId), 'pid'), 'utf8').trim());
   async function started(attemptId = 'att-1'): Promise<number> {
     await until(() => existsSync(join(jobDir(attemptId), 'pid')), (ok) => ok);
-    const pid = pidOf(attemptId);
-    pids.push(pid);
-    return pid;
+    return pidOf(attemptId);
   }
   const startOf = (attemptId = 'att-1', revision = 0, hostName = 'lane-host-a') => ({
     attemptId, dispatchRevision: revision, request: requestOf({ attemptId }, hostName),
   });
   const readOf = (attemptId = 'att-1', revision = 0) => readAgyLaneJob(executor, optionsWith(sleeper()), { attemptId, dispatchRevision: revision });
-  const killJob = (pid: number): void => {
-    process.kill(-pid, 'SIGKILL');
-  };
+
+  /**
+   * The only place of this file that sends a signal. The target is one process, by a pid that very process
+   * wrote about itself, and only while its command line still names the private directory of this test;
+   * anything else throws and signals nothing.
+   */
+  function signalOwn(pidFile: string, signal: NodeJS.Signals): void {
+    const text = readFileSync(pidFile, 'utf8').trim();
+    const pid = /^[1-9]\d{0,8}$/.test(text) ? Number(text) : 0;
+    if (pid <= 1 || !commandLineOf(pid).includes(`${base}/`)) throw new Error('not a process of this test; nothing was signalled');
+    process.kill(pid, signal);
+  }
+
+  /** Kills the CLI stand-in of a job, and waits until the whole job is gone. */
+  async function killJob(attemptId = 'att-1'): Promise<void> {
+    const pidFile = join(jobDir(attemptId), 'cli.pid');
+    await until(() => existsSync(join(jobDir(attemptId), 'stdin.copy')), (ok) => ok);
+    signalOwn(pidFile, 'SIGKILL');
+    expect(await until(processesOfTest, (live) => live.length === 0)).toEqual([]);
+  }
+
+  /** Runs the launch script unchanged, after its process has recorded its own pid. */
+  const recordingLaunch = (pidFile: string): CommandExecutorPort => ({
+    run: (argv, runOpts) => executor.run(
+      argv[3] === 'fleet-agy-job-launch' ? ['sh', '-c', 'echo $$ > "$1"; shift; exec "$@"', 'record', pidFile, ...argv] : argv,
+      runOpts,
+    ),
+  });
+
+  /** The processes whose command line names the private directory of this test; it only reads. */
+  const processesOfTest = (): number[] =>
+    readdirSync('/proc').filter((name) => /^\d+$/.test(name)).map(Number)
+      .filter((pid) => commandLineOf(pid).includes(`${base}/`));
 
   beforeEach(() => {
     base = mkdtempSync(join(tmpdir(), 'agy-jobs-'));
     root = join(base, 'agy-jobs');
     executor = new LocalExecutor();
   });
-  afterEach(() => {
-    for (const pid of pids.splice(0)) {
-      try {
-        killJob(pid);
-      } catch {
-        continue;
-      }
-    }
+  afterEach(async () => {
+    // Every stand-in ends by itself once this file exists; the cleanup signals nothing.
+    writeFileSync(join(base, 'end'), '');
+    const left = await until(processesOfTest, (live) => live.length === 0);
     rmSync(base, { recursive: true, force: true });
+    expect(left).toEqual([]);
   });
+
+  /**
+   * A `PATH` of its own for the start scripts: the tools they need, each a link to the real one, except the
+   * ones a test replaces with a script body or leaves out (`null`). The wait between two looks for a sign of
+   * life takes no time here, so the bound is reached without waiting for it.
+   */
+  function toolsWith(replaced: Readonly<Record<string, string | null>>): Record<string, string> {
+    const bin = join(base, 'tools');
+    mkdirSync(bin);
+    const bodies: Readonly<Record<string, string | null>> = { sleep: 'exit 0', ...replaced };
+    for (const name of ['basename', 'cat', 'chmod', 'date', 'env', 'find', 'mkdir', 'mv', 'rm', 'setsid', 'sh', 'sleep', 'stat']) {
+      const body = bodies[name];
+      if (body === undefined) symlinkSync(`/usr/bin/${name}`, join(bin, name));
+      else if (body !== null) writeFileSync(join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+    }
+    return { PATH: bin };
+  }
 
   /** A job directory as the scripts leave it, or as a test wants to find it. */
   function writeJobDir(id: string, parts: { readonly start?: number; readonly pid?: string; readonly result?: string } = {}): string {
@@ -132,6 +188,15 @@ describe('DetachedAgyLaneJobs', () => {
     return dir;
   }
 
+  it('signals no process that is not of this test', () => {
+    const pidFile = join(base, 'foreign.pid');
+    // This process does not name the directory of the test, 1 is never allowed, and the rest are no pids.
+    for (const text of [String(process.pid), '1', '0', '-1', '', 'x']) {
+      writeFileSync(pidFile, text);
+      expect(() => signalOwn(pidFile, 'SIGCONT')).toThrow('nothing was signalled');
+    }
+  });
+
   it('answers exists for a second start of the same id and runs one process', async () => {
     const options = optionsWith(sleeper());
     const first = await startAgyLaneJob(executor, options, startOf());
@@ -142,7 +207,7 @@ describe('DetachedAgyLaneJobs', () => {
     expect(pidOf()).toBe(pid);
     expect(readdirSync(root).filter((name) => name.startsWith('agy-job-'))).toEqual(['agy-job-att-1-r0']);
     expect(await readOf()).toEqual({ outcome: 'running' });
-    expect(existsSync(join(jobDir(), 'stdin.copy'))).toBe(true);
+    expect(await until(() => existsSync(join(jobDir(), 'stdin.copy')), (ok) => ok)).toBe(true);
   });
 
   it('answers busy while another job holds the host and makes no directory', async () => {
@@ -183,22 +248,88 @@ describe('DetachedAgyLaneJobs', () => {
     const winner = results[startedIndex];
     if (winner === undefined || winner.outcome !== 'started') throw new Error('no winning start');
     expect(readdirSync(root).filter((name) => name.startsWith('agy-job-'))).toEqual([winner.id]);
-    const pidFile = join(winner.directory, 'pid');
-    const pid = await until(
-      () => (existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8').trim()) : 0),
-      (value) => value > 0,
-    );
-    pids.push(pid);
     const attemptId = startedIndex === 0 ? 'att-c1' : 'att-c2';
     expect(await readAgyLaneJob(executor, options, { attemptId, dispatchRevision: 0 })).toEqual({ outcome: 'running' });
+  });
+
+  it.each([
+    ['setsid is missing', { setsid: null }, 'exec "$@"'],
+    ['setsid fails', { setsid: 'exit 1' }, 'exec "$@"'],
+    ['the launcher fails for the job', {}, 'exit 1'],
+  ])('answers unknown and keeps the directory when %s', async (_name, replaced, launch) => {
+    const launcher = fakeCli('launcher.sh', `[ "$1" = true ] && exit 0\n${launch}`);
+    const options = optionsWith(sleeper(), { launcherArgv: [launcher], env: toolsWith(replaced) });
+    expect(await startAgyLaneJob(executor, options, startOf())).toEqual({ outcome: 'unknown' });
+    expect(existsSync(join(jobDir(), 'pid'))).toBe(false);
+    expect(await readOf()).toEqual({ outcome: 'running' });
+    writeFileSync(join(jobDir(), 'meta'), `${Math.floor(Date.now() / 1000) - 31} agy-job-att-1-r0\n`);
+    expect(await readOf()).toEqual({ outcome: 'ended-without-result' });
+    // Nothing came up, so nothing holds the host.
+    expect((await startAgyLaneJob(executor, optionsWith(sleeper()), startOf('att-2'))).outcome).toBe('started');
+  });
+
+  it('answers unknown for a launch that is slow to come up and reads its result later', async () => {
+    const go = join(base, 'go');
+    const slow = fakeCli(
+      'slow-launcher.sh',
+      `[ "$1" = true ] && exit 0\n${waitFor(go)}\nexec "$@"`,
+    );
+    const finisher = fakeCli(
+      'finisher.sh',
+      `cat > /dev/null; printf '%s' '${RESULT_TEXT}' > "$7/result.tmp"; mv "$7/result.tmp" "$7/result"`,
+    );
+    const options = optionsWith(finisher, { launcherArgv: [slow], env: toolsWith({}) });
+    expect(await startAgyLaneJob(executor, options, startOf())).toEqual({ outcome: 'unknown' });
+    expect(await readOf()).toEqual({ outcome: 'running' });
+    // The launch still holds the host while it comes up.
+    expect(await startAgyLaneJob(executor, optionsWith(sleeper()), startOf('att-2'))).toEqual({ outcome: 'busy' });
+    writeFileSync(go, '');
+    expect(await until(() => readOf(), (read) => read.outcome === 'finished')).toMatchObject({ outcome: 'finished' });
+  });
+
+  it.each(['SIGTERM', 'SIGHUP', 'SIGINT'] as const)('leaves nothing when a %s arrives just before the launch', async (signal) => {
+    const [pidFile, reached, go, launched] = ['script.pid', 'reached', 'go', 'launched'].map((name) => join(base, name));
+    const launcher = fakeCli('launcher.sh', `[ "$1" = true ] && exit 0\n: > "${launched}"\nexec "$@"`);
+    // The last step before the launch puts the request in place; the start script waits for it while the signal is sent.
+    const mv = `/usr/bin/mv "$@"\ncase "$*" in *request.tmp*) : > "${reached}"; ${waitFor(go)};; esac`;
+    const options = optionsWith(sleeper(), { launcherArgv: [launcher], env: toolsWith({ mv }) });
+    const start = startAgyLaneJob(recordingLaunch(pidFile), options, startOf());
+    expect(await until(() => existsSync(reached), (ok) => ok)).toBe(true);
+    signalOwn(pidFile, signal);
+    writeFileSync(go, '');
+    expect(await start).toEqual({ outcome: 'unknown' });
+    expect(existsSync(jobDir())).toBe(false);
+    expect(existsSync(launched)).toBe(false);
+    expect((await startAgyLaneJob(executor, optionsWith(sleeper()), startOf())).outcome).toBe('started');
+  });
+
+  it.each(['SIGTERM', 'SIGHUP', 'SIGINT'] as const)('keeps the directory of the live job when a %s arrives just after the launch', async (signal) => {
+    const [pidFile, reached, go] = ['script.pid', 'reached', 'go'].map((name) => join(base, name));
+    // The launch comes up only after the signal, and the start script waits in its first pause until then.
+    const launcher = fakeCli('launcher.sh', `[ "$1" = true ] && exit 0\n${waitFor(go)}\nexec "$@"`);
+    const sleep = `: > "${reached}"; ${waitFor(go)}`;
+    const options = optionsWith(sleeper(), { launcherArgv: [launcher], env: toolsWith({ sleep }) });
+    const start = startAgyLaneJob(recordingLaunch(pidFile), options, startOf());
+    expect(await until(() => existsSync(reached), (ok) => ok)).toBe(true);
+    signalOwn(pidFile, signal);
+    writeFileSync(go, '');
+    expect(await start).toEqual({ outcome: 'unknown' });
+    await until(() => existsSync(join(jobDir(), 'cli.pid')), (ok) => ok);
+    expect(await readOf()).toEqual({ outcome: 'running' });
+    expect(await until(() => readFileSync(join(jobDir(), 'stdin.copy'), 'utf8'), (text) => text !== '')).toContain('"attemptId":"att-1"');
+  });
+
+  it('refuses and leaves no directory when the lock of the host cannot be opened', async () => {
+    mkdirSync(join(root, 'host-lane-host-a.lock'), { recursive: true });
+    chmodSync(root, 0o700);
+    expect(await startAgyLaneJob(executor, optionsWith(sleeper()), startOf())).toEqual({ outcome: 'refused', reason: 'host-not-ready' });
+    expect(existsSync(jobDir())).toBe(false);
   });
 
   it('frees the host when the job is killed', async () => {
     const options = optionsWith(sleeper());
     expect((await startAgyLaneJob(executor, options, startOf())).outcome).toBe('started');
-    const pid = await started();
-    killJob(pid);
-    await until(() => existsSync(`/proc/${pid}`), (alive) => !alive);
+    await killJob();
     expect(await readOf()).toEqual({ outcome: 'ended-without-result' });
     const next = await startAgyLaneJob(executor, options, startOf('att-2'));
     expect(next).toMatchObject({ outcome: 'started' });
@@ -226,7 +357,7 @@ describe('DetachedAgyLaneJobs', () => {
   it('finds the private ssh first in the path of the job', async () => {
     const dumper = fakeCli(
       'where-ssh.sh',
-      'cat > /dev/null; command -v ssh > "$7/ssh.where"; printf "%s\\n" "$PATH" > "$7/path.dump"; exec sleep 30',
+      `cat > /dev/null; printf "%s\\n" "$PATH" > "$7/path.dump"; command -v ssh > "$7/ssh.where"; ${untilEnd()}`,
     );
     const options = optionsWith(dumper);
     expect((await startAgyLaneJob(executor, options, startOf())).outcome).toBe('started');
@@ -242,7 +373,7 @@ describe('DetachedAgyLaneJobs', () => {
   it('keeps the request out of the command line, the environment and the record', async () => {
     const dumper = fakeCli(
       'dumper.sh',
-      'cat > "$7/stdin.copy"; env > "$7/env.dump"; printf "%s\\n" "$@" > "$7/argv.dump"; exec sleep 30',
+      `cat > "$7/stdin.copy"; env > "$7/env.dump"; printf "%s\\n" "$@" > "$7/argv.tmp"; mv "$7/argv.tmp" "$7/argv.dump"; ${untilEnd()}`,
     );
     const options = optionsWith(dumper);
     const start = {
@@ -282,7 +413,7 @@ describe('DetachedAgyLaneJobs', () => {
   it('reads the result of a job that ended between the two reads', async () => {
     const lateFinisher = fakeCli(
       'late-finisher.sh',
-      `cat > /dev/null; while [ ! -e "$7/go" ]; do sleep 0.05; done; printf '%s' '${RESULT_TEXT}' > "$7/result.tmp"; mv "$7/result.tmp" "$7/result"`,
+      `cat > /dev/null; ${waitFor('$7/go')}; printf '%s' '${RESULT_TEXT}' > "$7/result.tmp"; mv "$7/result.tmp" "$7/result"`,
     );
     const options = optionsWith(lateFinisher);
     expect((await startAgyLaneJob(executor, options, startOf())).outcome).toBe('started');
@@ -314,9 +445,7 @@ describe('DetachedAgyLaneJobs', () => {
   it('reads a job that was killed as ended without a result', async () => {
     const options = optionsWith(sleeper());
     expect((await startAgyLaneJob(executor, options, startOf())).outcome).toBe('started');
-    const pid = await started();
-    killJob(pid);
-    await until(() => existsSync(`/proc/${pid}`), (alive) => !alive);
+    await killJob();
     expect(await readOf()).toEqual({ outcome: 'ended-without-result' });
   });
 
@@ -417,6 +546,40 @@ describe('DetachedAgyLaneJobs', () => {
     expect(existsSync(unrelated)).toBe(true);
     expect(existsSync(malformedId)).toBe(true);
     expect(existsSync(jobDir())).toBe(true);
+  });
+
+  it('removes an old finished directory exactly when its name parses as a job id', async () => {
+    const past = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    const names = [
+      'agy-job-att-r0', 'agy-job-att-r9007199254740991', 'agy-job-a-r1-r2', `agy-job-${'a'.repeat(128)}-r1`,
+      'agy-job-att-r9007199254740992', 'agy-job-att-r9999999999999999', 'agy-job-att-r10000000000000000',
+      'agy-job-att-r01', 'agy-job-att-r', 'agy-job-att-r1x', 'agy-job-att', 'agy-job-r0', 'agy-job--r0',
+      'agy-job-.att-r0', 'agy-job-a t-r0', 'agy-job-é-r0', 'agy-job-att-r1\n', `agy-job-${'a'.repeat(129)}-r1`, 'other-att-r0',
+    ];
+    for (const name of names) utimesSync(join(writeJobDir(name, { result: RESULT_TEXT }), 'result'), past, past);
+    expect((await startAgyLaneJob(executor, optionsWith(sleeper()), startOf('new'))).outcome).toBe('started');
+    const kept = names.filter((name) => existsSync(dirOf(name)));
+    expect(kept).toEqual(names.filter((name) => parseAgyLaneJobId(name) === null));
+    expect(kept).toHaveLength(15);
+  });
+
+  it('never removes a link or a directory whose result is not a regular file', async () => {
+    const past = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+    const target = join(base, 'elsewhere');
+    mkdirSync(target);
+    writeFileSync(join(target, 'result'), RESULT_TEXT);
+    utimesSync(join(target, 'result'), past, past);
+    const linkedResult = writeJobDir('agy-job-linked-result-r0');
+    symlinkSync(join(target, 'result'), join(linkedResult, 'result'));
+    const directoryResult = writeJobDir('agy-job-directory-result-r0');
+    mkdirSync(join(directoryResult, 'result'));
+    utimesSync(join(directoryResult, 'result'), past, past);
+    symlinkSync(target, dirOf('agy-job-linked-r0'));
+    expect((await startAgyLaneJob(executor, optionsWith(sleeper()), startOf())).outcome).toBe('started');
+    expect(readdirSync(root).filter((name) => name.startsWith('agy-job-')).sort()).toEqual([
+      'agy-job-att-1-r0', 'agy-job-directory-result-r0', 'agy-job-linked-r0', 'agy-job-linked-result-r0',
+    ]);
+    expect(readFileSync(join(target, 'result'), 'utf8')).toBe(RESULT_TEXT);
   });
 
   it('removes at most fifty finished jobs in one start', async () => {
@@ -568,7 +731,7 @@ describe('DetachedAgyLaneJobs', () => {
     if (probe.exitCode !== 0 || probe.error !== undefined || probe.signal !== null) ctx.skip();
     const options = optionsWith(sleeper(), { env, launcherArgv: undefined });
     const startedJob: AgyLaneJobStartResult = await startAgyLaneJob(executor, options, startOf());
-    if (startedJob.outcome !== 'started') ctx.skip();
+    expect(startedJob).toMatchObject({ outcome: 'started', id: 'agy-job-att-1-r0' });
     const pid = await started();
     const ownCgroup = readFileSync('/proc/self/cgroup', 'utf8');
     const jobCgroup = readFileSync(`/proc/${pid}/cgroup`, 'utf8');

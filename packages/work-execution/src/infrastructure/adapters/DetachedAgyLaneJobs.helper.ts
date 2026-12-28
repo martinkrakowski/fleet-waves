@@ -10,8 +10,14 @@
  * ssh files keep every connection of the job private: the job's `PATH` puts
  * the job directory's `bin` first, and a start refuses to launch unless the
  * rendered client answers `controlmaster false`. And a lock per host is held
- * for as long as the job lives (`flock -n -o`, freed by the kernel when the
- * job dies), so one job per host runs at a time.
+ * for as long as the job lives (the job inherits the locked descriptor, and
+ * the kernel frees it when the job dies), so one job per host runs at a time.
+ *
+ * A start may remove its own new directory only while nothing was launched.
+ * From the launch on the directory belongs to the job, whatever happens to the
+ * start: `started` needs the pid file the job writes about itself, and without
+ * it the answer is `unknown` and the directory stays, because the job may
+ * still come up.
  *
  * Every script answer and the result file are decoded once, at this boundary:
  * a script answer through one strict line parser, the result through the
@@ -70,6 +76,9 @@ const GC_MINUTES = 7 * 24 * 60;
 
 const RUN_TIMEOUT_MS = 30_000;
 
+/** A launched job has this many tenths of a second to write its pid file before the start answers without it. */
+const SIGN_OF_LIFE_TENTHS = 50;
+
 // ---------------------------------------------------------------------------
 // The scripts
 // ---------------------------------------------------------------------------
@@ -81,12 +90,12 @@ const TRUSTED_DIR = String.raw`trusted() {
 }
 `;
 
-/** Whether a directory basename is a job id `agy-job-<attemptId>-r<n>` as the domain spells it. */
+/** Whether a directory basename is a job id: the rule of the domain's `parseAgyLaneJobId`, safe integers only. */
 const JOB_NAME_FUNCTION = String.raw`isjobname() {
   case $1 in agy-job-*-r*) ;; *) return 1;; esac
   rev=${'$'}{1##*-r}
   case $rev in ''|*[!0-9]*|0?*) return 1;; esac
-  [ "${'$'}{#rev}" -le 16 ] || return 1
+  [ "${'$'}{#rev}" -le 16 ] && [ "$rev" -le ${String(Number.MAX_SAFE_INTEGER)} ] || return 1
   raw=${'$'}{1#agy-job-}
   tail="-r$rev"
   case $raw in *"$tail") ;; *) return 1;; esac
@@ -97,7 +106,7 @@ const JOB_NAME_FUNCTION = String.raw`isjobname() {
 `;
 
 /**
- * Prepare script. Arguments: root, host name, job id, then the ssh config and
+ * Prepare script. Arguments: root, job id, then the ssh config and
  * ssh wrapper texts, then the launcher argv. Answers `MADE <trusted timeout>`
  * once the job directory exists with its two ssh files, or `EXISTS` (the
  * directory of this job id is already there, or another start of it was
@@ -107,7 +116,7 @@ const JOB_NAME_FUNCTION = String.raw`isjobname() {
  * at most fifty, and no other directory.
  */
 const PREPARE_SCRIPT = TRUSTED_DIR + JOB_NAME_FUNCTION + String.raw`umask 077
-root=$1; host=$2; id=$3; cfg=$4; wrap=$5; shift 5
+root=$1; id=$2; cfg=$3; wrap=$4; shift 4
 dir=$root/$id
 if [ -e "$dir" ] || [ -L "$dir" ]; then echo EXISTS; exit 0; fi
 mkdir -p -- "$root" 2>/dev/null || { echo REFUSED; exit 0; }
@@ -129,7 +138,8 @@ for d in "$root"/*; do
   fi
 done
 if ! mkdir -m 700 -- "$dir" 2>/dev/null; then echo EXISTS; exit 0; fi
-trap 'rm -rf -- "$dir"' EXIT INT TERM HUP
+trap 'rm -rf -- "$dir"' EXIT
+trap 'exit 1' INT TERM HUP
 if ! mkdir -m 700 -- "$dir/bin" 2>/dev/null; then echo REFUSED; exit 0; fi
 printf '%s' "$cfg" > "$dir/ssh_config" || { echo REFUSED; exit 0; }
 printf '%s' "$wrap" > "$dir/bin/ssh" || { echo REFUSED; exit 0; }
@@ -139,14 +149,11 @@ echo "MADE $tmo"`;
 
 /**
  * The body of the job itself: it records its pid, opens the staged request and
- * removes it, then execs the wall kill and the CLI with the host lock inherited
- * from the launch script — so the lock is held for exactly as long as the job
- * lives and the kernel frees it when the job dies. Positional arguments after
- * the fixed four are the CLI argv.
+ * removes it, then execs the wall kill and the CLI. The host lock is a
+ * descriptor inherited from the launch script. Positional arguments after the
+ * fixed three are the CLI argv.
  */
-const WRAPPER_TEXT = String.raw`d=$1; secs=$2; lock=$3; tmo=$4; shift 4
-[ "$1" = -- ] || exit 1
-shift
+const WRAPPER_TEXT = String.raw`d=$1; secs=$2; tmo=$3; shift 3
 { echo $$ > "$d/pid.tmp" && mv -- "$d/pid.tmp" "$d/pid"; } || exit 1
 exec <"$d/request" || exit 1
 rm -f -- "$d/request"
@@ -154,38 +161,36 @@ exec "$tmo" -s KILL "$secs" "$@"
 `;
 
 /**
- * Launch script. Arguments: the job directory, the wall seconds, the host lock,
- * the trusted `timeout`, then `--` and the whole background command: the
- * launcher argv followed by the wrapper. The host lock is acquired atomically
- * and held across staging and launch; the job inherits the locked descriptor,
- * so a concurrent start answers `BUSY` and removes its new directory rather
- * than later exiting at the lock. The request on stdin is staged before the
- * job is backgrounded, and the job's `PATH` puts the job directory's `bin`
- * first. Answers `STARTED`, `BUSY` or `REFUSED`.
+ * Launch script. Arguments: the job directory, the host lock, then the whole
+ * background command: the launcher argv followed by the wrapper. Its order is
+ * its safety. First everything that can refuse, under a trap that removes the
+ * directory on any exit: the host lock (held from here on, so of two starts
+ * exactly one goes on), the meta and the request on stdin. Then the traps are
+ * cleared. Then the launch, and nothing after it removes anything. The lock
+ * descriptor passes to the job and is closed here at once. Answers `STARTED`
+ * once the job has written its pid file, `NOSIGN` when it has not within the
+ * bound, `BUSY` or `REFUSED`.
  */
 const LAUNCH_SCRIPT = String.raw`umask 077
-d=$1; secs=$2; lock=$3; tmo=$4; shift 4
-[ "$1" = -- ] || { rm -rf -- "$d"; echo REFUSED; exit 0; }
-shift
+d=$1; lock=$2; shift 2
+trap 'rm -rf -- "$d"' EXIT
+trap 'exit 1' INT TERM HUP
 flk=; for t in /usr/bin/flock /bin/flock; do [ -x "$t" ] && { flk=$t; break; }; done
-[ -n "$flk" ] || { rm -rf -- "$d"; echo REFUSED; exit 0; }
-exec 9>>"$lock" || { rm -rf -- "$d"; echo REFUSED; exit 0; }
-if ! "$flk" -n 9; then
-  exec 9>&-
-  rm -rf -- "$d"
-  echo BUSY
-  exit 0
-fi
-trap 'rm -rf -- "$d"' EXIT INT TERM HUP
-now=$(date +%s)
-id=$(basename -- "$d")
-if ! { printf '%s %s\n' "$now" "$id" > "$d/meta.tmp" && mv -- "$d/meta.tmp" "$d/meta"; }; then echo REFUSED; exit 0; fi
+[ -n "$flk" ] && true 2>/dev/null >>"$lock" || { echo REFUSED; exit 0; }
+exec 9>>"$lock"
+"$flk" -n 9 || { echo BUSY; exit 0; }
+if ! { printf '%s %s\n' "$(date +%s)" "${'$'}{d##*/}" > "$d/meta.tmp" && mv -- "$d/meta.tmp" "$d/meta"; }; then echo REFUSED; exit 0; fi
 if ! { cat > "$d/request.tmp" && mv -- "$d/request.tmp" "$d/request"; }; then echo REFUSED; exit 0; fi
 PATH="$d/bin:$PATH"
 export PATH
-setsid "$@" >/dev/null 2>&1 </dev/null &
 trap - EXIT INT TERM HUP
+setsid "$@" >/dev/null 2>&1 </dev/null &
 exec 9>&-
+n=0
+while [ ! -f "$d/pid" ]; do
+  [ "$n" -lt ${String(SIGN_OF_LIFE_TENTHS)} ] || { echo NOSIGN; exit 0; }
+  sleep 0.1; n=$((n + 1))
+done
 echo STARTED`;
 
 /** Result read. Answers `NOJOB`, `NORESULT`, `OVERSIZE`, `UNKNOWN` or `PRESENT` with the text on the next line. */
@@ -214,7 +219,7 @@ echo "START $start"
 if [ ! -f "$dir/pid" ] || [ -L "$dir/pid" ]; then echo 'PID none'; exit 0; fi
 pid=$(head -c 12 -- "$dir/pid" 2>/dev/null)
 case $pid in ''|0*|*[!0-9]*|??????????*) echo 'PID dead'; exit 0;; esac
-if kill -0 "$pid" 2>/dev/null && [ -r "/proc/$pid/cmdline" ] && tr '\000' '\n' < "/proc/$pid/cmdline" | grep -qxF -- "$dir"; then
+if [ -r "/proc/$pid/cmdline" ] && tr '\000' '\n' < "/proc/$pid/cmdline" | grep -qxF -- "$dir"; then
   echo 'PID alive'
 else
   echo 'PID dead'
@@ -450,7 +455,7 @@ function planStart(
 function prepareArgv(options: DetachedAgyLaneJobsOptions, planned: PlannedStart): readonly string[] {
   return [
     'sh', '-c', PREPARE_SCRIPT, 'fleet-agy-job-prepare',
-    options.root, planned.host, planned.id, planned.ssh.config.text, planned.ssh.wrapper.text,
+    options.root, planned.id, planned.ssh.config.text, planned.ssh.wrapper.text,
     ...launcherOf(options),
   ];
 }
@@ -462,10 +467,9 @@ function launchArgv(
 ): readonly string[] {
   return [
     'sh', '-c', LAUNCH_SCRIPT, 'fleet-agy-job-launch',
-    planned.directory, String(planned.seconds), `${options.root}/host-${planned.host}.lock`, timeoutBin, '--',
+    planned.directory, `${options.root}/host-${planned.host}.lock`,
     ...launcherOf(options),
-    'sh', '-c', WRAPPER_TEXT, 'fleet-agy-job', planned.directory, String(planned.seconds),
-    `${options.root}/host-${planned.host}.lock`, timeoutBin, '--',
+    'sh', '-c', WRAPPER_TEXT, 'fleet-agy-job', planned.directory, String(planned.seconds), timeoutBin,
     ...options.cliArgv, 'conductor', 'agy-job', 'run', '--job', planned.directory, '--digest', planned.digest,
   ];
 }
@@ -482,7 +486,9 @@ function timeoutBinOf(line: string): string | null {
  * the lock and every other check, so a second start of a running job answers
  * `exists` without touching the host. A start that cannot get a scope or
  * cannot make the job's ssh private removes its own new directory and refuses;
- * it never falls back to a plain child or a shared connection.
+ * it never falls back to a plain child or a shared connection. A job that was
+ * launched but gave no sign of life yet answers `unknown` and keeps its
+ * directory, which reads as running, then as ended, unless the job comes up.
  */
 export async function startAgyLaneJob(
   executor: CommandExecutorPort,
@@ -498,7 +504,6 @@ export async function startAgyLaneJob(
     const word = strictAnswerLine(prepare.stdout);
     if (word === null) return unknown;
     if (word === 'EXISTS') return { outcome: 'exists', id: planned.id, directory: planned.directory };
-    if (word === 'BUSY') return { outcome: 'busy' };
     if (word === 'NOSCOPE') return { outcome: 'no-scope' };
     if (word === 'REFUSED') return { outcome: 'refused', reason: 'host-not-ready' };
     const timeoutBin = timeoutBinOf(word);
@@ -517,6 +522,7 @@ export async function startAgyLaneJob(
     if (runFailed(launch)) return unknown;
     const launched = strictAnswerLine(launch.stdout);
     if (launched === 'BUSY') return { outcome: 'busy' };
+    if (launched === 'REFUSED') return { outcome: 'refused', reason: 'host-not-ready' };
     if (launched !== 'STARTED') return unknown;
     return { outcome: 'started', id: planned.id, directory: planned.directory };
   } catch {
