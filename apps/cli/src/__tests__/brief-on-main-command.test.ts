@@ -4,20 +4,36 @@
 // unknown result, so a script never reads it as "not on main".
 
 import { execFile } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { ReportWorkOnBaseRequest, ReportWorkOnBaseResult } from '@fleet/work-execution';
 
 import { runCli } from '../index.js';
 import { briefCommands } from '../commands/brief.js';
 import { CliUsageError } from '../commands/payload.js';
+import { createFleetCliRuntime } from '../composition.js';
 import type { FleetCliRuntime } from '../composition.js';
+
+/** Runs once between the command's `stat` and its `open`; records the flags of every open of that path. */
+const swap = vi.hoisted(() => ({ path: '', act: () => {}, flags: [] as unknown[] }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const openSyncSpied: typeof actual.openSync = (path, flags, mode) => {
+    if (swap.path !== '' && path === swap.path) {
+      swap.act();
+      swap.flags.push(flags);
+    }
+    return actual.openSync(path, flags, mode);
+  };
+  return { ...actual, openSync: openSyncSpied };
+});
 
 const execFileAsync = promisify(execFile);
 
@@ -74,15 +90,27 @@ async function runOnMain(argv: readonly string[], options: FakeOptions = {}): Pr
   return { exitCode, stdout: stdout.join(''), stderr: stderr.join(''), calls };
 }
 
+/** One run of the command against the real runtime: the real use case and the real git reads. */
+async function runOnMainForReal(argv: readonly string[]): Promise<Omit<OnMainRun, 'calls'>> {
+  const stdout: string[] = [];
+  const stderr: string[] = [];
+  const exitCode = await runCli(
+    argv,
+    { stdout: (text) => stdout.push(text), stderr: (text) => stderr.push(text) },
+    createFleetCliRuntime(),
+  );
+  return { exitCode, stdout: stdout.join(''), stderr: stderr.join('') };
+}
+
 /** The invocation of a well-formed `brief on-main`. */
-function onMainArgs(briefFile: string, baseCommit: string = COMMIT): string[] {
+function onMainArgs(briefFile: string, baseCommit: string = COMMIT, repositoryPath = '/repo'): string[] {
   return [
     'brief',
     'on-main',
     '--briefFile',
     briefFile,
     '--repositoryPath',
-    '/repo',
+    repositoryPath,
     '--baseCommit',
     baseCommit,
   ];
@@ -174,10 +202,6 @@ describe('brief on-main', () => {
         expect(run.stdout).toBe('');
         expect(run.calls).toHaveLength(0);
       }
-      // A brief file the command can read is asked about, whatever it holds.
-      const readable = await runOnMain(onMainArgs(irregular));
-      expect(readable.exitCode).toBe(0);
-      expect(readable.calls).toHaveLength(1);
       for (const baseCommit of [
         'abc',
         'A'.repeat(40),
@@ -195,6 +219,69 @@ describe('brief on-main', () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('exits 1 with unknown for a readable brief file that names no unit id and no test title', async () => {
+    for (const text of ['', 'not a brief at all']) {
+      const brief = briefFileOf(text);
+      try {
+        const run = await runOnMainForReal(onMainArgs(brief.path));
+        expect(run.exitCode).toBe(1);
+        expect(JSON.parse(run.stdout)).toEqual({ outcome: 'unknown', reason: 'work-on-base-check-unreadable' });
+      } finally {
+        rmSync(brief.dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('exits 1 through the real use case when the repository or the commit does not exist', async () => {
+    const brief = briefFileOf(BRIEF_TEXT);
+    try {
+      const repo = join(brief.dir, 'repo');
+      mkdirSync(repo);
+      await git(repo, 'init', '--quiet', '--initial-branch=main');
+      writeFileSync(join(repo, 'example.test.ts'), "it('the example behaviour holds', () => {});\n");
+      await git(repo, 'add', '.');
+      await git(repo, 'commit', '--quiet', '-m', 'the first commit');
+      const head = (await git(repo, 'rev-parse', 'HEAD')).trim();
+      // The control: the same brief is answered when both exist.
+      const control = await runOnMainForReal(onMainArgs(brief.path, head, repo));
+      expect(control.exitCode).toBe(0);
+      expect(JSON.parse(control.stdout)).toEqual(REPORTED);
+      for (const args of [
+        onMainArgs(brief.path, head, join(brief.dir, 'absent')),
+        onMainArgs(brief.path, COMMIT, repo),
+      ]) {
+        const run = await runOnMainForReal(args);
+        expect(run.exitCode).toBe(1);
+        expect(JSON.parse(run.stdout)).toEqual({ outcome: 'unknown', reason: 'work-on-base-check-unreadable' });
+      }
+    } finally {
+      rmSync(brief.dir, { recursive: true, force: true });
+    }
+  });
+
+  it('opens without blocking and refuses a brief file replaced by a pipe after the first check', async () => {
+    const brief = briefFileOf(BRIEF_TEXT);
+    const pipe = join(brief.dir, 'pipe');
+    await execFileAsync('mkfifo', [pipe]);
+    // A held read-write end lets any later open return, so a regression fails here and does not hang.
+    const held = openSync(pipe, constants.O_RDWR);
+    try {
+      swap.flags.length = 0;
+      swap.act = () => renameSync(pipe, brief.path);
+      swap.path = brief.path;
+      const run = await runOnMain(onMainArgs(brief.path));
+      expect(swap.flags).toHaveLength(1);
+      expect(Number(swap.flags[0]) & constants.O_NONBLOCK).toBe(constants.O_NONBLOCK);
+      expect(run.exitCode).toBe(2);
+      expect(run.stderr).toContain('--briefFile to name a regular file');
+      expect(run.calls).toHaveLength(0);
+    } finally {
+      swap.path = '';
+      closeSync(held);
+      rmSync(brief.dir, { recursive: true, force: true });
     }
   });
 

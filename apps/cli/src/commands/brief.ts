@@ -1,6 +1,6 @@
 /** The `brief` command group of the CLI driver; its entries moved verbatim from the command table. */
 
-import { closeSync, openSync, readSync, statSync, type Stats } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync, statSync, type Stats } from 'node:fs';
 import { resolve as resolvePath } from 'node:path';
 import { types } from 'node:util';
 
@@ -742,6 +742,11 @@ function statOnMainBriefFile(path: string): void {
   } catch {
     throw new CliUsageError(ON_MAIN_BRIEF_FILE_SHAPE);
   }
+  refuseIrregularOnMainBrief(stats);
+}
+
+/** Refuses anything but a regular file within the limit. */
+function refuseIrregularOnMainBrief(stats: Stats): void {
   if (!stats.isFile()) {
     throw new CliUsageError(ON_MAIN_BRIEF_FILE_SHAPE);
   }
@@ -753,17 +758,19 @@ function statOnMainBriefFile(path: string): void {
 /**
  * The brief file's text, read through a buffer of one byte over the limit: a
  * file that grew since the stat is refused as well, and the read never holds
- * more than the limit plus one byte.
+ * more than the limit plus one byte. The open never blocks and the opened
+ * handle is checked again, so a pipe put in the file's place is refused.
  */
 function readOnMainBriefFile(path: string): string {
   statOnMainBriefFile(path);
   let handle: number;
   try {
-    handle = openSync(path, 'r');
+    handle = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   } catch {
     throw new CliUsageError(ON_MAIN_BRIEF_FILE_UNREADABLE);
   }
   try {
+    refuseIrregularOnMainBrief(fstatSync(handle));
     const buffer = Buffer.alloc(ON_MAIN_BRIEF_MAX_BYTES + 1);
     let total = 0;
     while (total < buffer.length) {

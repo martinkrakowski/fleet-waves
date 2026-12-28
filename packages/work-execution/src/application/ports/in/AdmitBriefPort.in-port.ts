@@ -54,6 +54,9 @@ export type ReportWorkOnBaseResult =
 
 export interface AdmitBriefPort {
   execute(request: AdmitBriefRequest): Promise<AdmitBriefResult>;
-  /** Answers the work-on-base question for a brief text alone, without reading or writing any store. */
+  /**
+   * Answers the work-on-base question for a brief text alone, without reading or writing any store. A brief that
+   * names neither a test title nor a unit id is `unknown`: the base was never asked.
+   */
   reportWorkOnBase?(request: ReportWorkOnBaseRequest): Promise<ReportWorkOnBaseResult>;
 }
