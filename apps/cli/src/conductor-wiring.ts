@@ -27,6 +27,8 @@ import {
   RegisterWorkOrderUseCase,
   ExpireApprovedWorkOrdersUseCase,
   RunConductorPassUseCase,
+  SeatHealthStoreAdapter,
+  seatCredentialKeyOf,
   StartLaneRunUseCase,
   createHeldReleaseRecorder,
   sha256HexDigest,
@@ -48,6 +50,8 @@ import {
   type LegacyTrainStateReadPort,
   type ReserveExecutionCapacityCandidateHost,
   type RunConductorPassPort,
+  type SeatHealthStorePort,
+  type StartLaneRunDependencies,
   type StartLaneRunPort,
   type WorkOrderRepositoryAdapter,
   parkCausesOf,
@@ -173,6 +177,60 @@ export function laneRunnerCandidateHosts(
     });
   }
   return candidates;
+}
+
+/** The hosts a seat should start on last, asked by the start use case. */
+type AvoidHostsFor = NonNullable<StartLaneRunDependencies['avoidHostsFor']>;
+
+/**
+ * The marked seat keys of the store, or null when the store cannot be read.
+ * A store that throws is a store that cannot be read: no key is marked.
+ */
+async function markedSeatKeys(store: SeatHealthStorePort): Promise<ReadonlySet<string> | null> {
+  try {
+    const loaded = await store.load();
+    if (loaded.outcome !== 'ok') {
+      return null;
+    }
+    return new Set(loaded.state.marks.map((mark) => mark.key));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The hosts a seat should start on last: the lane-runner hosts whose credential
+ * key for that seat is marked in the seat-health store. Composed only behind
+ * `policy.seats.skipUnhealthySeatKeys` and a state directory; without either
+ * the start asks nothing and the choice is as before. The marks are read on
+ * every question, so a mark written after the driver was built is seen; a
+ * store that cannot be read answers with no host to avoid, because a mark is
+ * advice and never stops a start. The seat-health step of the pass raises the
+ * operator's notice about such a store. The dry-run driver starts nothing and
+ * asks nothing.
+ */
+export function avoidHostsWiringOf(
+  runtime: FleetCliRuntime,
+  stateDir: string | undefined,
+): { readonly avoidHostsFor?: AvoidHostsFor } {
+  const dir = stateDir?.trim() ?? '';
+  if (dir === '' || !resolveSeatsPolicy(runtime.installation?.policy).skipUnhealthySeatKeys) {
+    return {};
+  }
+  const hosts = (laneRunnerCandidateHosts(runtime.installation) ?? []).map((host) => host.name);
+  const store = new SeatHealthStoreAdapter({ stateDir: dir });
+  return {
+    avoidHostsFor: async (seat) => {
+      const marked = await markedSeatKeys(store);
+      if (marked === null) {
+        return [];
+      }
+      return hosts.filter((host) => {
+        const key = seatCredentialKeyOf({ model: seat.model, tool: seat.tool }, host);
+        return key !== null && marked.has(key);
+      });
+    },
+  };
 }
 
 /**
@@ -672,6 +730,9 @@ export function buildLiveConductorDriver(
       enabled: resolveSeatsPolicy(runtime.installation?.policy).rotate.includes('first-pass'),
       commit: execution.commitSeatSelection,
     },
+    // The hosts a seat should start on last, from the seat-health marks; behind
+    // the switch and a state directory, the start asks nothing without them.
+    ...avoidHostsWiringOf(runtime, options.stateDir),
   });
   const passTrace = new ConductorPassTraceAdapter({
     stateDir: options.stateDir,
