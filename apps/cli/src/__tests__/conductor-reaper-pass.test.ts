@@ -782,11 +782,13 @@ describe('the repairs in the driver step', () => {
       const on = await drive({ enabled: true, repairs: { 'dead-attempt': true } }, '--live', async (runtime) => {
         const save = vi.spyOn(runtime.coordination.orchestratorSessionRepository, 'save');
         await vi.advanceTimersByTimeAsync(60_000);
-        for (let turn = 0; turn < 2_000 && save.mock.calls.length === 0; turn += 1) {
-          await new Promise((resolve) => setImmediate(resolve));
+        try {
+          // The renewal reads its store for real: wait in real time until it saves, however slow the host is.
+          await expect.poll(() => save.mock.calls.length, { timeout: 10_000 }).toBeGreaterThan(0);
+        } finally {
+          renewals = save.mock.calls.length;
+          save.mockRestore();
         }
-        renewals = save.mock.calls.length;
-        save.mockRestore();
         return completedResult();
       });
       expect(on.requests).toHaveLength(1);
@@ -794,7 +796,7 @@ describe('the repairs in the driver step', () => {
     } finally {
       vi.useRealTimers();
     }
-  });
+  }, 20_000);
 });
 
 describe('hostile reaper-pass.json input', () => {

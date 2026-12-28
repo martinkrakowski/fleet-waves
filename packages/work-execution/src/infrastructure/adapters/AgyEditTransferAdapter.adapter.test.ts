@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -11,9 +12,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import type {
   CommandExecutorPort,
   CommandRunOptions,
@@ -21,6 +21,10 @@ import type {
 } from "../../application/ports/out/CommandExecutorPort.out-port.js";
 import { AgyEditTransferAdapter, type AgyEditTransferAdapterDeps } from "./AgyEditTransferAdapter.adapter.js";
 import { LocalExecutor } from "./LocalExecutor.adapter.js";
+import { memoryTmpdir } from "./__tests__/without-disk-flushes.js";
+
+// Real git and Python: a seed or a collect starts about fifty programs, one after the other.
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
 const COPY_NAME = "0123456789abcdef0123456789abcdef";
 const BRIEF = "# Brief\nDo the work.\n";
@@ -40,12 +44,29 @@ function git(cwd: string, ...args: string[]): string {
   });
 }
 
-beforeEach(() => {
-  base = realpathSync(mkdtempSync(path.join(tmpdir(), "agy-edit-")));
+/** One home worktree and one copy seeded from it: every test gets its own files of them. */
+let template: string;
+let templateSeedTree: string;
+
+function placeIn(folder: string): void {
+  base = folder;
   home = path.join(base, "home");
   homeTmp = path.join(base, "home-tmp");
   agyRoot = path.join(base, "agy-root");
   copy = path.join(agyRoot, COPY_NAME);
+}
+
+function newFolder(): string {
+  return realpathSync(mkdtempSync(path.join(memoryTmpdir(), "agy-edit-")));
+}
+
+function takeFromTemplate(target: string): void {
+  cpSync(path.join(template, path.basename(target)), target, { recursive: true, preserveTimestamps: true });
+}
+
+beforeAll(async () => {
+  template = newFolder();
+  placeIn(template);
   mkdirSync(home);
   git(home, "init", "--quiet");
   writeFileSync(path.join(home, ".gitignore"), ".lane/\n");
@@ -58,6 +79,16 @@ beforeEach(() => {
   git(home, "commit", "--quiet", "-am", "second");
   mkdirSync(path.join(home, ".lane"));
   writeFileSync(path.join(home, ".lane", "brief.md"), BRIEF);
+  templateSeedTree = await seeded(adapter());
+});
+
+afterAll(() => {
+  rmSync(template, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  placeIn(newFolder());
+  takeFromTemplate(home);
 });
 
 afterEach(() => {
@@ -98,6 +129,13 @@ async function seeded(transfer: AgyEditTransferAdapter): Promise<string> {
   const result = await transfer.seed(request());
   if (result.status !== "seeded") throw new Error(`seed: ${JSON.stringify(result)}`);
   return result.seedTree;
+}
+
+/** What `seeded` leaves behind for the unchanged home worktree, without the fifty programs of a seed. */
+function seededCopy(): string {
+  takeFromTemplate(homeTmp);
+  takeFromTemplate(agyRoot);
+  return templateSeedTree;
 }
 
 /** An agy executor that replaces the produced patch with the given text. */
@@ -230,7 +268,7 @@ describe("seed", () => {
 describe("collect", () => {
   test("brings back added, edited, deleted, binary and non-UTF-8 files without committing", async () => {
     const transfer = adapter();
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     const binary = Buffer.from([0, 1, 2, 255, 0, 128]);
     mkdirSync(path.join(copy, "new"));
     writeFileSync(path.join(copy, "new", "added.sh"), "echo hi\n");
@@ -258,13 +296,13 @@ describe("collect", () => {
 
   test("answers no-edits for an untouched copy", async () => {
     const transfer = adapter();
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     expect(await collectUnwritten(transfer, seedTree)).toEqual({ status: "no-edits" });
   });
 
   test("never reads the copy's own git directory", async () => {
     const transfer = adapter();
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     writeFileSync(path.join(copy, ".git", "config"), "not a config [");
     writeFileSync(path.join(copy, ".git", "index"), "not an index");
     writeFileSync(path.join(copy, "edit.txt"), "three\n");
@@ -275,7 +313,7 @@ describe("collect", () => {
 
   test("refuses a copy path that is a link to somewhere else", async () => {
     const transfer = adapter();
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     const elsewhere = path.join(base, "elsewhere");
     mkdirSync(elsewhere);
     writeFileSync(path.join(elsewhere, "other.txt"), "x\n");
@@ -314,7 +352,7 @@ describe("collect", () => {
       git(home, "commit", "--quiet", "-m", "moved");
     });
     const transfer = adapter({ agy });
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     writeFileSync(path.join(copy, "edit.txt"), "three\n");
 
     expect(await transfer.collect({ ...request(), seedTree })).toEqual(refused("home-moved"));
@@ -323,7 +361,7 @@ describe("collect", () => {
 
   test("refuses when the home tree is no longer the seeded one", async () => {
     const transfer = adapter();
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     writeFileSync(path.join(copy, "edit.txt"), "three\n");
     writeFileSync(path.join(home, "moved.txt"), "x\n");
     git(home, "add", "moved.txt");
@@ -335,7 +373,7 @@ describe("collect", () => {
     "refuses a patch touching %s",
     async (file) => {
       const transfer = adapter();
-      const seedTree = await seeded(transfer);
+      const seedTree = seededCopy();
       mkdirSync(path.dirname(path.join(copy, file)), { recursive: true });
       writeFileSync(path.join(copy, file), "\n");
       expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("forbidden-path"));
@@ -344,21 +382,21 @@ describe("collect", () => {
 
   test("refuses a patch touching a path under .lane", async () => {
     const transfer = adapter({ agy: patchReplacedBy(newFilePatch(".lane/other.md", "100644", "x")) });
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("forbidden-path"));
     expect(existsSync(path.join(home, ".lane", "other.md"))).toBe(false);
   });
 
   test("refuses a patch path that climbs out of the worktree", async () => {
     const transfer = adapter({ agy: patchReplacedBy(newFilePatch("../outside.txt", "100644", "x")) });
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("apply-rejected"));
     expect(existsSync(path.join(base, "outside.txt"))).toBe(false);
   });
 
   test("refuses a patch path under an untracked link in the home worktree", async () => {
     const transfer = adapter({ agy: patchReplacedBy(newFilePatch("linked/added.txt", "100644", "x")) });
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     const outside = path.join(base, "outside");
     mkdirSync(outside);
     symlinkSync(outside, path.join(home, "linked"));
@@ -368,21 +406,21 @@ describe("collect", () => {
 
   test("refuses a symlink made in the copy", async () => {
     const transfer = adapter();
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     symlinkSync("/etc/hostname", path.join(copy, "link"));
     expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("forbidden-mode"));
   });
 
   test("judges the patch that arrived, whatever the copy holds", async () => {
     const transfer = adapter({ agy: patchReplacedBy(newFilePatch("link", "120000", "/etc/hostname")) });
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     writeFileSync(path.join(copy, "regular.txt"), "regular\n");
     expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("forbidden-mode"));
   });
 
   test("refuses a patch naming a path inside .git", async () => {
     const transfer = adapter({ agy: patchReplacedBy(newFilePatch(".git/hooks/pre-commit", "100755", "exit 0")) });
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     const result = await collectUnwritten(transfer, seedTree);
     expect(result.status).toBe("refused");
     expect(["forbidden-path", "apply-rejected"]).toContain((result as { reason: string }).reason);
@@ -391,13 +429,13 @@ describe("collect", () => {
 
   test("refuses a patch that does not apply", async () => {
     const transfer = adapter({ agy: patchReplacedBy("not a patch\n") });
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("apply-rejected"));
   });
 
   test("refuses a patch over the cap", async () => {
     const transfer = adapter({ maxPatchBytes: 64 });
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     writeFileSync(path.join(copy, "edit.txt"), `${"x".repeat(200)}\n`);
     expect(await collectUnwritten(transfer, seedTree)).toEqual(refused("patch-too-large"));
   });
@@ -406,7 +444,7 @@ describe("collect", () => {
     // Exit 255 at a step whose ordinary failure is a refusal: the connection failed, not the step.
     const dropped = new Intercepting((argv) => (argv.includes("apply") ? { exitCode: 255 } : undefined));
     const transfer = adapter({ home: dropped });
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     writeFileSync(path.join(copy, "edit.txt"), "three\n");
     expect(await collectUnwritten(transfer, seedTree)).toEqual({ status: "unknown", reason: "transport" });
   });
@@ -423,7 +461,7 @@ describe("discard and exists", () => {
   test("report and remove the copy, and accept a missing one", async () => {
     const transfer = adapter();
     expect(await transfer.exists({ containerPath: copy })).toEqual({ status: "absent" });
-    await seeded(transfer);
+    seededCopy();
     expect(await transfer.exists({ containerPath: copy })).toEqual({ status: "present" });
     expect(await transfer.discard({ containerPath: copy })).toEqual({ status: "discarded" });
     expect(existsSync(copy)).toBe(false);
@@ -468,8 +506,7 @@ describe("a discard and a collect of one copy", () => {
   }
 
   test("a discard during a collect leaves the collected copy whole", async () => {
-    const transfer = adapter();
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     writeFileSync(path.join(copy, "edit.txt"), "three\n");
     const { agy, done } = discardingDuringAdd();
 
@@ -482,7 +519,7 @@ describe("a discard and a collect of one copy", () => {
 
   test("a discard cut off while removing leaves nothing to collect", async () => {
     const transfer = adapter();
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     const cutOff = new Intercepting((argv) =>
       argv.at(-1)?.includes(".discard-") === true && argv.length === 4 ? { exitCode: 1 } : undefined,
     );
@@ -494,7 +531,7 @@ describe("a discard and a collect of one copy", () => {
   });
 
   test("a collect moves the copy aside and gives it its name again", async () => {
-    const seedTree = await seeded(adapter());
+    const seedTree = seededCopy();
     let heldItsName: boolean | undefined;
     const agy = new Intercepting(undefined, (argv) => {
       if (argv.includes("add")) heldItsName = existsSync(copy);
@@ -511,7 +548,7 @@ describe("a discard and a collect of one copy", () => {
     ["before", false],
     ["after", true],
   ])("a name taken %s the move back looks for it keeps what took it", async (_when, unseen) => {
-    const seedTree = await seeded(adapter());
+    const seedTree = seededCopy();
     const taking = new Intercepting(undefined, (argv) => {
       if (!argv.includes("add")) return;
       mkdirSync(copy);
@@ -537,7 +574,7 @@ describe("a discard and a collect of one copy", () => {
   });
 
   test("a move that fails after renaming is moved back", async () => {
-    const seedTree = await seeded(adapter());
+    const seedTree = seededCopy();
     const local = new LocalExecutor();
     const agy: CommandExecutorPort = {
       run: async (argv, options) => {
@@ -553,7 +590,7 @@ describe("a discard and a collect of one copy", () => {
   });
 
   test("a move that answers a failure is not moved back", async () => {
-    const seedTree = await seeded(adapter());
+    const seedTree = seededCopy();
     let moves = 0;
     const agy = new Intercepting((argv) => {
       if (argv.length !== 5 || !argv.some((arg) => arg.includes(".collect-"))) return undefined;
@@ -567,8 +604,7 @@ describe("a discard and a collect of one copy", () => {
   });
 
   test("an apply without an answer says the worktree may hold the edits", async () => {
-    const transfer = adapter();
-    const seedTree = await seeded(transfer);
+    const seedTree = seededCopy();
     writeFileSync(path.join(copy, "edit.txt"), "three\n");
     const silent = new Intercepting((argv) =>
       argv.includes("apply") && !argv.includes("--cached") ? { exitCode: null, errorCode: "timeout" } : undefined,

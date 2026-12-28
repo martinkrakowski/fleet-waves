@@ -28,11 +28,30 @@ export interface AdmitBriefResult {
   readonly base?: string;
   /**
    * Advice that never changes the verdict and is not stored: `test-not-listed: <path>` for an existing test of an
-   * owned module that the brief does not own, or `test-reference-check-unreadable`.
+   * owned module that the brief does not own, `test-reference-check-unreadable`,
+   * `work-on-base: all <n> required test titles exist`, `work-on-base: merged as <order>`, or
+   * `work-on-base-check-unreadable`.
    */
   readonly warnings?: readonly string[];
 }
 
+export interface ReportWorkOnBaseRequest {
+  /** The checkout the pinned commit is read from. */
+  readonly repositoryPath: string;
+  /** 40 or 64 lowercase hex characters. */
+  readonly baseCommit: string;
+  /** The brief text alone. */
+  readonly dispatch: string;
+}
+
+export type ReportWorkOnBaseReason = 'invalid-input' | 'too-long' | 'work-on-base-check-unreadable';
+
+export type ReportWorkOnBaseResult =
+  | { readonly outcome: 'reported'; readonly findings: readonly string[] }
+  | { readonly outcome: 'unknown'; readonly reason: ReportWorkOnBaseReason };
+
 export interface AdmitBriefPort {
   execute(request: AdmitBriefRequest): Promise<AdmitBriefResult>;
+  /** Answers the work-on-base question for a brief text alone, without reading or writing any store. */
+  reportWorkOnBase?(request: ReportWorkOnBaseRequest): Promise<ReportWorkOnBaseResult>;
 }

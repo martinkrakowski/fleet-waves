@@ -13,7 +13,7 @@ import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 import type {
   CommandExecutorPort,
@@ -33,6 +33,9 @@ import type {
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 import { AttemptArtifactAdapter } from '../AttemptArtifactAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+
+// The last describe runs real git and shell probes: up to 170 processes in one test, one after the other.
+vi.setConfig({ testTimeout: 30_000 });
 
 const execFileAsync = promisify(execFile);
 
@@ -1183,8 +1186,6 @@ describe('removeWorktree against real git', () => {
       );
     await fs.mkdir(clonePath);
     await git(['init']);
-    await git(['config', 'user.name', 'Fleet Test']);
-    await git(['config', 'user.email', 'fleet-test@example.invalid']);
     await fs.writeFile(path.join(clonePath, 'README.md'), '# fleet test\n', 'utf8');
     await git(['add', '.']);
     await git(['commit', '-m', 'initial commit']);
@@ -1263,6 +1264,8 @@ describe('removeWorktree against real git', () => {
     s: Awaited<ReturnType<typeof setup>>,
     overrides: Partial<RemoveWorktreeRequest> = {},
   ): Promise<Awaited<ReturnType<WorkspaceAdapter['removeWorktree']>>> {
+    // The baseline costs a whole inspection: it is read only when the caller has none.
+    const baseline = overrides.expectedLastActivityIso ?? (await lastActivityIso(s));
     return s.adapter.removeWorktree(
       makeRequest({
         repositoryRoot: s.clonePath,
@@ -1270,7 +1273,7 @@ describe('removeWorktree against real git', () => {
         worktreePath: s.worktreePath,
         expectedHead: s.head,
         expectedBranch: s.branch,
-        expectedLastActivityIso: await lastActivityIso(s),
+        expectedLastActivityIso: baseline,
         manifest: {
           kind: 'sealed',
           attemptId: 'attempt-1',
@@ -1475,38 +1478,30 @@ describe('removeWorktree against real git', () => {
     expect(listed.stdout).not.toContain(s.physicalWorktreePath);
   });
 
-  it('still refuses dirty, locked and busy under force-unsealed and keeps the worktree', async () => {
-    const force = {
-      kind: 'force-unsealed',
-      attemptId: 'attempt-1',
-      approvalReference: 'oq-1:cr-1:grant-1',
-    } as RemoveWorktreeManifestCheck;
-
-    const dirty = await setup();
-    await fs.writeFile(path.join(dirty.worktreePath, 'untracked.txt'), 'x\n', 'utf8');
-    await expect(
-      removeWorktree(dirty, { manifest: force }),
-    ).resolves.toEqual({ outcome: 'refused', reason: 'dirty' });
-
-    const locked = await setup();
-    await execFileAsync('git', ['worktree', 'lock', locked.worktreePath], { cwd: locked.clonePath });
-    await expect(
-      removeWorktree(locked, { manifest: force }),
-    ).resolves.toEqual({ outcome: 'refused', reason: 'locked' });
-
-    const busy = await setup();
-    const rawGitDir = (
-      await execFileAsync('git', ['rev-parse', '--git-dir'], { cwd: busy.worktreePath })
-    ).stdout.trim();
-    const gitDir = rawGitDir.startsWith('/') ? rawGitDir : path.join(busy.worktreePath, rawGitDir);
-    await fs.writeFile(path.join(gitDir, 'MERGE_HEAD'), 'x\n', 'utf8');
-    await expect(
-      removeWorktree(busy, { manifest: force }),
-    ).resolves.toEqual({ outcome: 'refused', reason: 'busy' });
-
-    for (const s of [dirty, locked, busy]) {
+  it.each([
+    ['dirty', async (s) => {
+      await fs.writeFile(path.join(s.worktreePath, 'untracked.txt'), 'x\n', 'utf8');
+    }],
+    ['locked', async (s) => {
+      await execFileAsync('git', ['worktree', 'lock', s.worktreePath], { cwd: s.clonePath });
+    }],
+    ['busy', async (s) => {
+      const { stdout } = await execFileAsync('git', ['rev-parse', '--git-dir'], { cwd: s.worktreePath });
+      await fs.writeFile(path.resolve(s.worktreePath, stdout.trim(), 'MERGE_HEAD'), 'x\n', 'utf8');
+    }],
+  ] as ReadonlyArray<readonly [string, (s: Awaited<ReturnType<typeof setup>>) => Promise<void>]>)(
+    'still refuses %s under force-unsealed and keeps the worktree',
+    async (reason, change) => {
+      const s = await setup();
+      await change(s);
+      const manifest: RemoveWorktreeManifestCheck = {
+        kind: 'force-unsealed',
+        attemptId: 'attempt-1',
+        approvalReference: 'oq-1:cr-1:grant-1',
+      };
+      expect(await removeWorktree(s, { manifest })).toEqual({ outcome: 'refused', reason });
       const listed = await execFileAsync('git', ['worktree', 'list', '--porcelain'], { cwd: s.clonePath });
       expect(listed.stdout).toContain(s.physicalWorktreePath);
-    }
-  });
+    },
+  );
 });
