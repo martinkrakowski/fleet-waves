@@ -1,14 +1,13 @@
 #!/bin/bash -p
-# gate-sandbox: run one acceptance command in a restricted file and process view.
+# gate-sandbox: run one acceptance command in a restricted file, process and network view.
 #
 #   bin/gate-sandbox <command> [args...]        (started in the worktree)
 #
 # Takes a check slot through the configured slot program (bin/gate-slot), keeps holding it as the
 # parent, and runs the command as a child inside bubblewrap. The view starts empty: only what the
-# configuration lists exists in it, plus the worktree, a private home and a private /tmp.
+# configuration lists exists in it, plus the worktree, a private home and a private /tmp. Its network
+# is empty except for its own loopback. Only the configured install command keeps the caller's.
 # The contract, the configuration and the limits are in docs/runbooks/gate-sandbox.md.
-#
-# NOT COMPLETE: the network is the caller's own. Until that is closed this is not a boundary.
 #
 # Exit codes: the command's own (128 plus the signal when a signal ended it); 2 for a call without
 # a command; and 75 with the slot program's fixed line as the last line on stderr when the command
@@ -95,7 +94,12 @@ add_mount() {
   [[ -e $p || -L $p ]] || refuse "$p does not exist"
   if [[ -L $p ]]; then
     [[ $mode == ro ]] || refuse "$p is a link and cannot be writable"
-    mounts+=(--symlink "$(readlink -- "$p")" "$p")
+    # A shell cannot open a link itself, so its folder is opened and checked. One read then gives the
+    # target or fails when this is no longer a link. The view gets that text, not the path.
+    r=${p%/*}
+    pin "${r:-/}"
+    r=$(readlink -- "/proc/$$/fd/$pinned/${p##*/}") && [[ -n $r ]] || refuse "$p changed while it was read"
+    mounts+=(--symlink "$r" "$p")
     return
   fi
   pin "$p"
@@ -244,7 +248,13 @@ pin "$own/home"
 pins+=("$pinned")
 mounts=(--bind-fd "$pinned" "$home" "${mounts[@]}")
 
+# An empty network with its own loopback, for everything but the install command. bubblewrap ends
+# without a start when it cannot make one, and nothing here tries again without it.
+network=(--unshare-net)
+[[ $installing != yes ]] || network=()
+
 view=(
+  ${network[@]+"${network[@]}"}
   --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
   --die-with-parent --new-session
   --clearenv "${settings[@]}"
