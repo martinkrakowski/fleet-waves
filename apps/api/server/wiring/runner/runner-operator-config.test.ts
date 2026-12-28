@@ -227,6 +227,24 @@ describe("configureRunnerFromEnv", () => {
     expect(getLeaseStore().durable).toBe(false);
     expect(getRunnerCredentialPort()).toBeNull();
   });
+  it("refuses to start when the state directory is read-only and has no runner-state folder", () => {
+    const state = makeState();
+    const file = digest();
+    chmodSync(state, 0o500);
+    try {
+      expect(configureRunnerFromEnv({ [DIGEST]: file, FLEET_STATE_DIR: state, [DURABLE]: "1" })).toEqual({
+        ok: false,
+        reason: `invalid ${DURABLE}`,
+      });
+      expect(getLeaseStore().durable).toBe(false);
+      expect(getRunnerCredentialPort()).toBeNull();
+      expect(existsSync(join(state, "runner-state"))).toBe(false);
+    } finally {
+      chmodSync(state, 0o700);
+    }
+    expect(configureRunnerFromEnv({ [DIGEST]: file, FLEET_STATE_DIR: state, [DURABLE]: "1" })).toEqual({ ok: true });
+    expect(getLeaseStore().durable).toBe(true);
+  });
   it("names only the setting when the memory cannot be used", () => {
     const state = join(dir, "SENTINEL-state");
     mkdirSync(state);

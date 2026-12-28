@@ -1,8 +1,9 @@
 // Operator configuration of the /runner path space, read once at API startup from the API process
 // environment only. No setting is ever placed in a subprocess environment allow-list.
 // Refusal reasons are fixed codes that name the setting, never its value.
+import { mkdirSync } from "node:fs";
 import { isIP } from "node:net";
-import { isAbsolute } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 import { configureRunnerClientFile, readRunnerClientFile } from "./runner-client-tokens.js";
 import { createDigestFileCredentialPort, matchDigestRecord, readRunnerDigestFile } from "./runner-digest-file.js";
@@ -159,6 +160,13 @@ function parseDigestPath(
 
 /** Whether the lease store took the memory file: a store that is not durable changes nothing. */
 function configureDurableOutcomes(stateDir: string): boolean {
+  try {
+    // The memory load treats a missing runner-state folder as usable; make sure it can be created
+    // before accepting a switch whose first save would otherwise fail.
+    mkdirSync(join(stateDir, "runner-state"), { recursive: true, mode: 0o700 });
+  } catch {
+    return false;
+  }
   return resetLeaseStore({ memory: createRunnerMemoryFile({ stateDir }) }).durable;
 }
 
