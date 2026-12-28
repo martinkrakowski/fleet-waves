@@ -71,7 +71,13 @@ parse_fixture() {
   [ "$alias" = fleet-e2e ] && ok 'FLEET_E2E_ALIAS is fleet-e2e' || bad "FLEET_E2E_ALIAS is $alias"
 }
 
-out=$(sh "$SCRIPT" start 2>&1)
+# A program that only the caller's PATH holds: no shell start file of the user can add its folder.
+tool_dir=$(mktemp -d "${TMPDIR:-/tmp}/fleet-e2e-tool.XXXXXX") || exit 1
+stopped="$stopped $tool_dir"
+printf '#!/bin/sh\necho caller-tool-ran\n' > "$tool_dir/fleet-e2e-caller-tool"
+chmod 700 "$tool_dir/fleet-e2e-caller-tool"
+
+out=$(PATH="$tool_dir:$PATH" sh "$SCRIPT" start 2>&1)
 rc=$?
 [ "$rc" -eq 0 ] && ok 'start exits 0' || bad "start exited $rc"
 parse_fixture <<EOF
@@ -99,6 +105,9 @@ fi
 # user config from getpwuid, never from $HOME.
 hop=$(PATH="$bin:$PATH" ssh -o BatchMode=yes "$alias" -- echo e2e-hello 2>&1)
 [ "$hop" = e2e-hello ] && ok 'the ssh hop through the wrapper prints e2e-hello' || bad "the ssh hop printed: $hop"
+
+hop=$(PATH="$bin:$PATH" ssh -o BatchMode=yes "$alias" -- fleet-e2e-caller-tool 2>&1)
+[ "$hop" = caller-tool-ran ] && ok "a command over the alias finds a program on the caller's PATH" || bad "the caller's program printed: $hop"
 
 # The forced-command alias must run only the host agent: the key is restricted,
 # so a plain remote command never runs. These checks run before the first
