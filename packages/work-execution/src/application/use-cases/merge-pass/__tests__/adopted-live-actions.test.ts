@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { RunMergePassRequest } from '../../../ports/in/RunMergePassPort.in-port.js';
 import type { LaneRunJournalEntryRecord } from '../../../../domain/lane-run-journal.js';
 import { LANE_RUN_JOURNAL_ENTRY_VERSION } from '../../../../domain/lane-run-journal.js';
-import type { LandAdoptionRecord } from '../../../../domain/land-adoption.js';
+import { LAND_ADOPTION_MAX_PATHS, type LandAdoptionRecord } from '../../../../domain/land-adoption.js';
 import type { MergeRepoPolicy, MergeStepDecision } from '../../../../domain/merge-queue-decider.js';
 import type { MergeQueueEntryRecord } from '../../../../domain/merge-queue-records.js';
 import { MERGE_QUEUE_ENTRY_VERSION } from '../../../../domain/merge-queue-records.js';
@@ -13,9 +13,12 @@ import {
   isLiveAdoptedPark,
   type AdoptedLiveActionDependencies,
   type AdoptedLiveDoctorPort,
+  type AdoptedLiveEligibilityInput,
 } from '../adopted-live-actions.js';
 const HEAD = 'a'.repeat(40), REVIEWED_HEAD = 'b'.repeat(40), OTHER_HEAD = 'c'.repeat(40);
-const ADOPTION_DIGEST = 'd'.repeat(64), REPO_DIGEST = '0123456789ab', PULL_REQUEST = 42;
+const REPO_DIGEST = '0123456789ab', PULL_REQUEST = 42;
+/** Both digests hash one repository spelling; the entry keeps the first 12 characters. */
+const ADOPTION_DIGEST = REPO_DIGEST + 'd'.repeat(52), OTHER_ADOPTION_DIGEST = 'f'.repeat(64);
 const NOW_ISO = '2026-12-28T12:00:00.000Z', LATE_ISO = '2026-12-28T12:01:00.000Z';
 const DEADLINE_ISO = '2026-12-28T12:01:00.000Z', ENTRY_ID = '01JB00000000000000000000AA';
 const GRANT_ID = 'grant-for-adopted-entry';
@@ -58,7 +61,7 @@ function makeEntry(overrides: Partial<MergeQueueEntryRecord> = {}): MergeQueueEn
     tier: 2,
     verifiedHeadOid: HEAD,
     verifiedBy: 'contexts',
-    policyRevision: null,
+    policyRevision: 'rev-1',
     premergeReceiptHeadOid: null,
     veto: null,
     mergeCommitOid: null,
@@ -94,7 +97,7 @@ function makePullRequestAnswer(overrides: Record<string, unknown> = {}): unknown
   return { outcome: 'found', pullRequest: { number: PULL_REQUEST, state: 'open', mergeState: 'clean', headSha: HEAD, headRef: 'feature/adopted', baseRef: 'main', isCrossRepository: false, headRepositoryOwner: 'fleet', mergedAtIso: null, closedAtIso: null, mergeCommitSha: null, ...overrides } };
 }
 function makeGrantAnswer(overrides: Record<string, unknown> = {}): unknown {
-  return { outcome: 'issued', requestId: 'request-1', grantId: GRANT_ID, decisionRevision: 'rev-1', cancelledGrantIds: [], ...overrides };
+  return { outcome: 'issued', requestId: 'request-1', grantId: GRANT_ID, decisionRevision: 'policy:merge@rev-1', cancelledGrantIds: [], ...overrides };
 }
 function harness(options: HarnessOptions = {}) {
   const state = {
@@ -188,6 +191,12 @@ type Harness = ReturnType<typeof harness>;
 function makeInput(_h: Harness, entry = makeEntry(), decision = makeDecision()) {
   return { request: makeRequest(makePolicy()), entry, decision };
 }
+function makeParkInput(request: Partial<RunMergePassRequest> = {}, entry = makeEntry()) {
+  return { request: { ...makeRequest(makePolicy()), ...request }, entry };
+}
+function makeEligibility(overrides: Partial<AdoptedLiveEligibilityInput> = {}): AdoptedLiveEligibilityInput {
+  return { entry: makeEntry(), adoption: makeAdoption(), policy: makePolicy(), halted: false, doctorOk: true, ...overrides };
+}
 function reportOf(result: Awaited<ReturnType<typeof executeAdoptedLiveAction>>) {
   if (result.kind !== 'report') {
     throw new Error('expected a report');
@@ -261,16 +270,42 @@ describe('adopted live actions', () => {
     expect(intentCount(absent) + intentCount(throwing)).toBe(0);
   });
   it('adoption re-read immediately before the action; a mode flip mid-pass refuses', async () => {
-    const h = harness({ adoptions: [
-      { status: 'ok', record: makeAdoption() },
-      { status: 'ok', record: makeAdoption({ mode: 'shadow' }) },
-    ] });
-    const result = await executeAdoptedLiveAction(h.deps, makeInput(h), DETECTOR);
-    expect(reportOf(result)).toMatchObject({ decision: 'no-action', reasonCode: 'adoption-changed' });
-    expect(h.state.adoptionReads).toBe(2);
-    expect(h.state.grantCalls).toBe(0);
-    expect(intentCount(h)).toBe(0);
-    expect(h.forgeActions).toHaveLength(0);
+    const clean = harness();
+    await executeAdoptedLiveAction(clean.deps, makeInput(clean), DETECTOR);
+    expect(clean.events).toEqual([
+      'adoption-read', 'doctor', 'pr-read', 'adoption-read', 'grant', 'adoption-read', 'intent', 'adoption-read', 'forge-action', 'result',
+    ]);
+    // One case per re-read: the flip is first visible to exactly that read, so no other read can catch it earlier.
+    const live = { status: 'ok', record: makeAdoption() };
+    const flipped = { status: 'ok', record: makeAdoption({ mode: 'shadow' }) };
+    const cases = [
+      { adoptions: [live, flipped], reads: 2, grants: 0, intents: 0 },
+      { adoptions: [live, live, flipped], reads: 3, grants: 1, intents: 0 },
+      { adoptions: [live, live, live, flipped], reads: 4, grants: 1, intents: 1 },
+    ];
+    for (const { adoptions, reads, grants, intents } of cases) {
+      const h = harness({ adoptions });
+      const result = await executeAdoptedLiveAction(h.deps, makeInput(h), DETECTOR);
+      expect(reportOf(result)).toMatchObject({ decision: 'no-action', reasonCode: 'adoption-changed' });
+      expect({ reads: h.state.adoptionReads, grants: h.state.grantCalls, intents: intentCount(h) }).toEqual({ reads, grants, intents });
+      expect(h.forgeActions).toHaveLength(0);
+    }
+  });
+  it('any changed field of the re-read record refuses adoption-changed', async () => {
+    const changes: readonly Partial<LandAdoptionRecord>[] = [
+      { reviewedHeadOid: OTHER_HEAD },
+      { receiptDigest: 'a'.repeat(64) },
+      { receiptModelFamily: 'another-family' },
+      { reviewedPaths: ['src/other.ts'] },
+      { ownerOk: [] },
+      { adopter: 'another-adopter' },
+    ];
+    for (const change of changes) {
+      const h = harness({ adoptions: [{ status: 'ok', record: makeAdoption() }, { status: 'ok', record: makeAdoption(change) }] });
+      const result = await executeAdoptedLiveAction(h.deps, makeInput(h), DETECTOR);
+      expect(reportOf(result).reasonCode).toBe('adoption-changed');
+      expect(h.state.grantCalls).toBe(0);
+    }
   });
   it('tier 2 live refuses when authorLogin is unbound or unreadable', async () => {
     const cases: readonly unknown[] = [null, '', 'bad login', 'AKIAIOSFODNN7EXAMPLE', new Proxy(() => 'fleet-bot', {})];
@@ -485,19 +520,6 @@ describe('adopted live actions', () => {
     expect(intentCount(h)).toBe(0);
     expect(h.forgeActions).toHaveLength(0);
   });
-  it('an adoption mode flip after grant refuses adoption-changed with no intent or forge write', async () => {
-    const h = harness();
-    const issue = h.deps.mergeGrant.issueMergeGrant;
-    h.deps.mergeGrant.issueMergeGrant = async (request) => {
-      const answer = await issue(request);
-      h.state.adoptionAnswers = [{ status: 'ok', record: makeAdoption({ mode: 'shadow' }) }];
-      return answer;
-    };
-    const result = await executeAdoptedLiveAction(h.deps, makeInput(h), DETECTOR);
-    expect(reportOf(result)).toMatchObject({ decision: 'no-action', reasonCode: 'adoption-changed' });
-    expect(intentCount(h)).toBe(0);
-    expect(h.forgeActions).toHaveLength(0);
-  });
   it('an adoption status change in the re-read refuses adoption-changed before any forge write', async () => {
     const h = harness({ adoptions: [
       { status: 'ok', record: makeAdoption({ tier: 1, status: 'adopted' }) },
@@ -530,75 +552,196 @@ describe('adopted live actions', () => {
       expect.objectContaining({ outcome: 'not-started', reasonCode: 'budget-exhausted' }),
     ]);
   });
-  it('an adoption mode flip during the intent append stops the forge action', async () => {
-    const h = harness();
-    let changed = false;
-    const deps: AdoptedLiveActionDependencies = {
-      ...h.deps,
-      landAdoptionRepository: {
-        read: async () => {
-          h.state.adoptionReads += 1;
-          return (changed ? { status: 'ok', record: makeAdoption({ mode: 'shadow' }) } : { status: 'ok', record: makeAdoption() }) as never;
-        },
-      },
-      journal: {
-        ...h.deps.journal,
-        append: async (entry) => {
-          if (entry.kind === 'intent') {
-            changed = true;
-          }
-          return h.deps.journal.append(entry);
-        },
-      },
-    };
-    const result = await executeAdoptedLiveAction(deps, makeInput(h), DETECTOR);
-    expect(reportOf(result)).toMatchObject({ decision: 'no-action', reasonCode: 'adoption-changed' });
-    expect(h.forgeActions).toHaveLength(0);
+  it('eligibility requires every declared condition of a live adoption', () => {
+    const base = makeEligibility();
+    expect(isLiveAdopted(base, DETECTOR)).toBe(true);
+    const refused: readonly Partial<AdoptedLiveEligibilityInput>[] = [
+      { entry: makeEntry({ runId: 'run-01JB00000000000000000000AA' }) },
+      { entry: makeEntry({ state: 'dropped', reason: 'closed' }) },
+      { doctorOk: false },
+      { halted: true },
+      { policy: makePolicy({ shadow: true }) },
+      { policy: makePolicy({ landAdoption: 'shadow' }) },
+      { adoption: makeAdoption({ mode: 'shadow' }) },
+      { adoption: makeAdoption({ status: 'review-stale', reReviewKind: 'luna-recheck' }) },
+    ];
+    for (const change of refused) {
+      expect(isLiveAdopted({ ...base, ...change }, DETECTOR)).toBe(false);
+    }
+    const tierOne = { entry: makeEntry({ tier: 1 }), adoption: makeAdoption({ tier: 1, status: 'review-stale', reReviewKind: 'luna-recheck' }) };
+    expect(isLiveAdopted({ ...base, ...tierOne }, DETECTOR)).toBe(true);
   });
-  it('eligibility and park helpers require a matching live adoption', async () => {
-    const base = {
-      entry: makeEntry(),
-      adoption: makeAdoption(),
-      policy: makePolicy(),
-      halted: false,
-      doctorOk: true,
-    };
-    expect(isLiveAdopted(base)).toBe(true);
-    expect(isLiveAdopted({ ...base, entry: makeEntry({ runId: 'run-1' }) })).toBe(false);
-    expect(isLiveAdopted({ ...base, doctorOk: false })).toBe(false);
-    expect(isLiveAdopted({ ...base, halted: true })).toBe(false);
-    expect(isLiveAdopted({ ...base, policy: makePolicy({ shadow: true }) })).toBe(false);
-    expect(isLiveAdopted({ ...base, adoption: makeAdoption({ tier: 1 }) })).toBe(false);
-    expect(isLiveAdopted({ ...base, adoption: makeAdoption({ mode: 'shadow' }) })).toBe(false);
-    expect(isLiveAdopted(new Proxy(base, {}) as never, DETECTOR)).toBe(false);
-    const h = harness();
-    expect(await isLiveAdoptedPark(h.deps, { request: makeRequest(makePolicy()), entry: makeEntry() }, DETECTOR)).toBe(true);
-    const missing = harness({ adoptions: [{ status: 'missing' }] });
-    expect(await isLiveAdoptedPark(missing.deps, { request: makeRequest(makePolicy()), entry: makeEntry() }, DETECTOR)).toBe(false);
+  it('eligibility refuses an adoption of another pull request, repository, tier or base branch', () => {
+    const others: readonly Partial<LandAdoptionRecord>[] = [
+      { pullRequest: PULL_REQUEST + 1 },
+      { repositoryDigest: OTHER_ADOPTION_DIGEST },
+      { tier: 1 },
+      { baseBranch: 'chain/other' },
+    ];
+    for (const other of others) {
+      expect(isLiveAdopted(makeEligibility({ adoption: makeAdoption(other) }), DETECTOR)).toBe(false);
+    }
   });
-  it('the eligibility helper answers its declared input contract alone', () => {
-    const declared = {
-      entry: makeEntry(),
-      adoption: makeAdoption(),
-      policy: makePolicy(),
-      halted: false,
-      doctorOk: true,
+  it('eligibility refuses an adoption that is not a whole stored record', () => {
+    const { mode, tier, status } = makeAdoption();
+    expect(isLiveAdopted(makeEligibility({ adoption: { mode, tier, status } as never }), DETECTOR)).toBe(false);
+    for (const key of Object.keys(makeAdoption())) {
+      const partial = Object.fromEntries(Object.entries(makeAdoption()).filter(([name]) => name !== key));
+      expect(isLiveAdopted(makeEligibility({ adoption: partial as never }), DETECTOR)).toBe(false);
+    }
+    expect(isLiveAdopted(makeEligibility({ adoption: { ...makeAdoption(), extra: true } as never }), DETECTOR)).toBe(false);
+  });
+  it('every entry point refuses a call without a working detector', async () => {
+    const throwing = () => { throw new Error('detector failed'); };
+    for (const detector of [undefined, null, true, {}, throwing]) {
+      expect(isLiveAdopted(makeEligibility(), detector as never)).toBe(false);
+      const h = harness();
+      expect(await isLiveAdoptedPark(h.deps, makeParkInput(), detector as never)).toBe(false);
+      const result = await executeAdoptedLiveAction(h.deps, makeInput(h), detector as never);
+      expect(reportOf(result)).toMatchObject({ decision: 'no-action', reasonCode: 'invalid-request' });
+      expect(h.events).toEqual([]);
+    }
+  });
+  it('eligibility and park refuse a Proxy, a getter and a non-record without running either', async () => {
+    let touched = 0;
+    const trapped = <T extends object>(target: T): T => new Proxy(target, {
+      get: (inner, key) => { touched += 1; return Reflect.get(inner, key); },
+      ownKeys: (inner) => { touched += 1; return Reflect.ownKeys(inner); },
+      getPrototypeOf: (inner) => { touched += 1; return Reflect.getPrototypeOf(inner); },
+      getOwnPropertyDescriptor: (inner, key) => { touched += 1; return Reflect.getOwnPropertyDescriptor(inner, key); },
+    });
+    const withGetter = <T extends object>(target: T, key: keyof T): T =>
+      Object.defineProperty({ ...target }, key, { enumerable: true, get: () => { touched += 1; return target[key]; } });
+    const eligibility = makeEligibility();
+    const eligibilityInputs: readonly unknown[] = [
+      trapped(eligibility), { ...eligibility, entry: trapped(eligibility.entry) }, { ...eligibility, adoption: trapped(eligibility.adoption) },
+      { ...eligibility, policy: trapped(eligibility.policy) }, withGetter(eligibility, 'adoption'),
+      { ...eligibility, adoption: withGetter(eligibility.adoption, 'mode') }, null, undefined, 7, [],
+    ];
+    for (const input of eligibilityInputs) {
+      expect(isLiveAdopted(input as never, DETECTOR)).toBe(false);
+    }
+    const park = makeParkInput();
+    const parkInputs: readonly unknown[] = [
+      trapped(park), { ...park, entry: trapped(park.entry) }, { ...park, request: trapped(park.request) }, withGetter(park, 'entry'), null, undefined, 7, [],
+    ];
+    for (const input of parkInputs) {
+      const h = harness();
+      expect(await isLiveAdoptedPark(h.deps, input as never, DETECTOR)).toBe(false);
+      expect(h.state.adoptionReads).toBe(0);
+    }
+    expect(touched).toBe(0);
+  });
+  it('a park is live only for a readable live adoption of the same entry', async () => {
+    const parks = async (options: HarnessOptions, input = makeParkInput()) => isLiveAdoptedPark(harness(options).deps, input, DETECTOR);
+    expect(await parks({})).toBe(true);
+    const answers: readonly unknown[] = [
+      { status: 'missing' },
+      { status: 'unreadable' },
+      new Error('read failed'),
+      ...[
+        { mode: 'shadow' as const }, { tier: 1 as const }, { pullRequest: PULL_REQUEST + 1 }, { repositoryDigest: OTHER_ADOPTION_DIGEST }, { baseBranch: 'chain/other' },
+      ].map((change) => ({ status: 'ok', record: makeAdoption(change) })),
+    ];
+    for (const answer of answers) {
+      expect(await parks({ adoptions: [answer] })).toBe(false);
+    }
+    expect(await parks({}, makeParkInput({}, makeEntry({ runId: 'run-01JB00000000000000000000AA' })))).toBe(false);
+    expect(await parks({}, makeParkInput({ policy: makePolicy({ landAdoption: 'shadow' }) }))).toBe(false);
+    expect(await parks({}, makeParkInput({ policy: makePolicy({ shadow: true }) }))).toBe(false);
+  });
+  it('a request and an entry of different repositories, digests or base branches are refused before any port call', async () => {
+    const mismatches: readonly ReturnType<typeof makeParkInput>[] = [
+      makeParkInput({ repository: { owner: 'other', repo: 'fleet-v2' } }),
+      makeParkInput({ repository: { owner: 'fleet', repo: 'other' } }),
+      makeParkInput({ repoDigest: 'fedcba987654' }),
+      makeParkInput({ baseBranch: 'chain/other' }),
+      makeParkInput({}, makeEntry({ version: 2, baseBranch: 'chain/other' })),
+    ];
+    for (const { request, entry } of mismatches) {
+      const h = harness();
+      expect(await isLiveAdoptedPark(h.deps, { request, entry }, DETECTOR)).toBe(false);
+      const result = await executeAdoptedLiveAction(h.deps, { request, entry, decision: makeDecision() }, DETECTOR);
+      expect(reportOf(result)).toMatchObject({ decision: 'no-action', reasonCode: 'invalid-request' });
+      expect(h.events).toEqual([]);
+    }
+    const chain = makeParkInput({ baseBranch: 'chain/other' }, makeEntry({ version: 2, baseBranch: 'chain/other' }));
+    const agreeing = harness({ adoption: makeAdoption({ baseBranch: 'chain/other' }) });
+    expect(await isLiveAdoptedPark(agreeing.deps, chain, DETECTOR)).toBe(true);
+  });
+  it('a merge of an entry verified under another policy revision is refused, an update is not', async () => {
+    const entry = makeEntry({ policyRevision: 'rev-0' });
+    const merge = harness();
+    expect(reportOf(await executeAdoptedLiveAction(merge.deps, makeInput(merge, entry), DETECTOR)).reasonCode).toBe('invalid-request');
+    expect(merge.events).toEqual([]);
+    const update = harness();
+    const updated = await executeAdoptedLiveAction(update.deps, makeInput(update, entry, makeDecision({ action: 'update-branch' })), DETECTOR);
+    expect(reportOf(updated)).toMatchObject({ decision: 'recorded', reasonCode: 'update-branch' });
+  });
+  it('answers that name another subject are refused before the grant is used', async () => {
+    const cases: readonly [HarnessOptions, string][] = [
+      [{ adoption: makeAdoption({ pullRequest: PULL_REQUEST + 1 }) }, 'adoption-unreadable'],
+      [{ adoption: makeAdoption({ repositoryDigest: OTHER_ADOPTION_DIGEST }) }, 'adoption-unreadable'],
+      [{ adoption: makeAdoption({ baseBranch: 'chain/other' }) }, 'record-mismatch'],
+      [{ prAnswer: makePullRequestAnswer({ number: PULL_REQUEST + 1 }) }, 'pr-unreadable'],
+      [{ prAnswer: makePullRequestAnswer({ headRepositoryOwner: 'other' }) }, 'pr-unreadable'],
+      [{ grantAnswer: makeGrantAnswer({ decisionRevision: 'policy:merge@rev-0' }) }, 'grant-refused'],
+    ];
+    for (const [options, reason] of cases) {
+      const h = harness(options);
+      expect(reportOf(await executeAdoptedLiveAction(h.deps, makeInput(h), DETECTOR)).reasonCode).toBe(reason);
+      expect(intentCount(h)).toBe(0);
+      expect(h.forgeActions).toHaveLength(0);
+    }
+  });
+  it('an adoption with the longest allowed path list is still readable', async () => {
+    const h = harness({ adoption: makeAdoption({ reviewedPaths: Array.from({ length: LAND_ADOPTION_MAX_PATHS }, (_, index) => `src/file-${index}.ts`) }) });
+    expect(reportOf(await executeAdoptedLiveAction(h.deps, makeInput(h), DETECTOR)).decision).toBe('recorded');
+  });
+  it('a null or unreadable killall port halts the action instead of reading as absent', async () => {
+    const clear = { read: async () => ({ state: 'clear' }) };
+    const pauseClear = { read: async () => ({ status: 'clear' }) };
+    const run = async (ports: Record<string, unknown>) => {
+      const h = harness();
+      return { h, reason: reportOf(await executeAdoptedLiveAction({ ...h.deps, ...ports } as AdoptedLiveActionDependencies, makeInput(h), DETECTOR)).reasonCode };
     };
-    expect(Object.keys(declared)).toEqual(['entry', 'adoption', 'policy', 'halted', 'doctorOk']);
-    expect(isLiveAdopted(declared)).toBe(true);
-    expect(isLiveAdopted(declared, DETECTOR)).toBe(true);
-    expect(isLiveAdopted({ ...declared, entry: makeEntry({ tier: 1 }) })).toBe(false);
-    expect(isLiveAdopted({ ...declared, adoption: makeAdoption({ tier: 1 }) })).toBe(false);
-    expect(isLiveAdopted({ ...declared, adoption: makeAdoption({ status: 'review-stale', reReviewKind: 'luna-recheck' }) })).toBe(false);
-    expect(isLiveAdopted({ ...declared, doctorOk: false })).toBe(false);
-    expect(isLiveAdopted({ ...declared, halted: true })).toBe(false);
-    expect(isLiveAdopted({ ...declared, policy: makePolicy({ landAdoption: 'shadow' }) })).toBe(false);
-    const hostile: Record<string, unknown> = { ...declared };
-    let getterCalls = 0;
-    Object.defineProperty(hostile, 'adoption', { enumerable: true, get: () => { getterCalls += 1; return makeAdoption(); } });
-    expect(isLiveAdopted(hostile as never)).toBe(false);
-    expect(getterCalls).toBe(0);
-    expect(isLiveAdopted(null as never)).toBe(false);
-    expect(isLiveAdopted(7 as never)).toBe(false);
+    expect((await run({ killallHalt: clear, killallTrainPause: pauseClear })).reason).toBe('merge-pr');
+    const cases: readonly [Record<string, unknown>, string][] = [
+      [{ killallHalt: null }, 'halted'],
+      [{ killallTrainPause: null }, 'halted'],
+      [{ killallHalt: { read: 7 } }, 'halted'],
+      [{ killallTrainPause: {} }, 'halted'],
+      [{ killallHalt: new Proxy(clear, {}) }, 'invalid-request'],
+      [{ killallTrainPause: new Proxy(pauseClear, {}) }, 'invalid-request'],
+    ];
+    for (const [ports, expected] of cases) {
+      const { h, reason } = await run(ports);
+      expect(reason).toBe(expected);
+      expect(h.events).toEqual([]);
+    }
+  });
+  it('a Proxy answer of the forge action is ambiguous, never an executed action', async () => {
+    const h = harness();
+    h.deps.forgeAction.performMergeForgeAction = async () => new Proxy({ outcome: 'executed' as const, headSha: HEAD }, {});
+    const result = await executeAdoptedLiveAction(h.deps, makeInput(h), DETECTOR);
+    expect(reportOf(result)).toMatchObject({ decision: 'no-action', reasonCode: 'forge-ambiguous' });
+    expect(h.journalEntries.at(-1)).toMatchObject({ kind: 'result', outcome: 'ambiguous' });
+  });
+  it('Proxy answers of the journal and the reconcile read settle nothing', async () => {
+    const listed = harness();
+    listed.deps.journal.listForKey = async () => new Proxy([], {});
+    expect(reportOf(await executeAdoptedLiveAction(listed.deps, makeInput(listed), DETECTOR)).reasonCode).toBe('journal-unavailable');
+    expect(intentCount(listed)).toBe(0);
+    const appended = harness();
+    appended.deps.journal.append = async (entry) => new Proxy({ outcome: 'appended' as const, entry }, {});
+    expect(reportOf(await executeAdoptedLiveAction(appended.deps, makeInput(appended), DETECTOR)).reasonCode).toBe('journal-unavailable');
+    expect(appended.forgeActions).toHaveLength(0);
+    const earlier = seedJournal(false).map((entry) => ({ ...entry, recordedAtIso: '2026-12-28T11:00:00.000Z' }));
+    const crashed = harness({ journalEntries: earlier });
+    const merged = { outcome: 'ok' as const, prState: 'merged' as const, liveHeadSha: HEAD, mergeState: 'clean' as const, contexts: [], unresolvedThreads: 0 };
+    crashed.deps.forgeRead.readForgeMerge = async () => new Proxy(merged, {});
+    expect(reportOf(await executeAdoptedLiveAction(crashed.deps, makeInput(crashed), DETECTOR)).reasonCode).toBe('reconcile-unknown');
+    crashed.deps.forgeRead.readForgeMerge = async () => merged;
+    expect(reportOf(await executeAdoptedLiveAction(crashed.deps, makeInput(crashed), DETECTOR))).toMatchObject({ decision: 'recorded', reasonCode: 'merged' });
   });
 });

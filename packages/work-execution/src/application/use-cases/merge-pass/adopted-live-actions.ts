@@ -14,13 +14,15 @@ import type { LaneRunJournalPort } from '../../ports/out/LaneRunJournalPort.out-
 import type { LandAdoptionRepositoryPort } from '../../ports/out/LandAdoptionRepositoryPort.out-port.js';
 import type { MergeForgeActionPort } from '../../ports/out/MergeForgeActionPort.out-port.js';
 import type { MergeGrantPort, MergeGrantRequest } from '../../ports/out/MergeGrantPort.out-port.js';
+import { parseBaseBranch, resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { computeCallBudget } from '../../../domain/daemon-tick.js';
-import { LAND_ADOPTION_STATUSES, readLandAdoption, type LandAdoptionRecord } from '../../../domain/land-adoption.js';
+import { LAND_ADOPTION_MAX_PATHS, readLandAdoption, type LandAdoptionRecord } from '../../../domain/land-adoption.js';
+import { isZonedIsoDateTime } from '../../../domain/conductor-halt.js';
 import { head12Of } from '../../../domain/lane-run-keys.js';
 import type { MergeRepoPolicy, MergeStepDecision } from '../../../domain/merge-queue-decider.js';
 import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
 import { isMergeHex40, isMergeQueueEntryLive, readMergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
-import { readDataProperty, readExactPlainRecord, readPlainRecordWithOptionalKeys, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
+import { readDataProperty, readExactPlainRecord, readPlainRecordWithOptionalKeys } from '../../../domain/plain-record-reads.js';
 import { isTrainStepBlocked } from '../chain-pass-halt.js';
 import { performMergeLiveAction, type MergeLiveActionDependencies, type MergeLiveActionKind, type MergeLiveActionOutcome } from './live-actions.js';
 export type AdoptedLiveDoctorResult =
@@ -72,7 +74,8 @@ type LiveActionKind = MergeLiveActionKind;
 type RawRecord = Record<string, unknown>;
 type AnyMethod = (...args: readonly unknown[]) => unknown;
 type ExecuteResult = { readonly kind: 'report'; readonly report: MergePassEntryReport } | { readonly kind: 'budget-exhausted' };
-const SNAPSHOT_LIMITS = Object.freeze({ maxDepth: 16, maxKeys: 128, maxArrayLength: 1024, maxNodes: 16_000, maxStringLength: 16_384 });
+/** The array bound admits the longest path list a stored adoption record may hold. */
+const SNAPSHOT_LIMITS = Object.freeze({ maxDepth: 16, maxKeys: 128, maxArrayLength: LAND_ADOPTION_MAX_PATHS, maxNodes: 16_000, maxStringLength: 16_384 });
 const REQUEST_KEYS = ['repository', 'repoDigest', 'projectId', 'policy', 'deadlineIso'] as const;
 const ELIGIBILITY_KEYS = ['entry', 'adoption', 'policy', 'halted', 'doctorOk'] as const;
 const POLICY_REQUIRED = ['policyRevision', 'updateBranch', 'veto'] as const;
@@ -111,6 +114,20 @@ function method(target: unknown, key: string, isProxy: IsProxy): AnyMethod | und
   return typeof value === 'function' ? value.bind(target) : undefined;
 }
 /**
+ * A port method whose answer is copied through the trusted detector before the
+ * live action reads it. An answer that is not plain data throws here, which
+ * the live action already maps to its unavailable or ambiguous outcome.
+ */
+function plainAnswers(call: AnyMethod, isProxy: IsProxy): AnyMethod {
+  return async (...args) => {
+    const snapshot = snapshotPlainData(await call(...args), isProxy, SNAPSHOT_LIMITS);
+    if (!snapshot.ok) {
+      throw new TypeError('port answer is not plain data');
+    }
+    return snapshot.value;
+  };
+}
+/**
  * The dependency bag and every object the module reads are shown to the
  * trusted detector BEFORE any reflection on them: a Proxy bag is refused
  * without running its own descriptor or prototype trap, and a getter member
@@ -134,12 +151,15 @@ function prepareDependencies(deps: AdoptedLiveActionDependencies, isProxy: IsPro
     const listForRun = method(journal, 'listForRun', isProxy);
     const forgeAction = method(member(deps, 'forgeAction', isProxy), 'performMergeForgeAction', isProxy);
     const forgeRead = method(member(deps, 'forgeRead', isProxy), 'readForgeMerge', isProxy);
-    const halt = method(member(deps, 'halt', isProxy), 'read', isProxy);
-    if (!nowIso || !mintId || !repositoryDigest || !adoptionRead || !grant || !prRead || !append || !listForKey || !listForRun || !forgeAction || !forgeRead || !halt) {
+    const halt = member(deps, 'halt', isProxy);
+    // The halt readers judge these ports themselves: an absent port keeps its meaning, while a null,
+    // unreadable or method-less one must reach them (or refuse here), never be dropped as absent.
+    const killallHalt = readDataProperty(deps, 'killallHalt', isProxy);
+    const killallTrainPause = readDataProperty(deps, 'killallTrainPause', isProxy);
+    if (!nowIso || !mintId || !repositoryDigest || !adoptionRead || !grant || !prRead || !append || !listForKey || !listForRun || !forgeAction || !forgeRead || !halt || !killallHalt.ok || !killallTrainPause.ok) {
       return null;
     }
-    const killallHalt = method(member(deps, 'killallHalt', isProxy), 'read', isProxy);
-    const killallTrainPause = method(member(deps, 'killallTrainPause', isProxy), 'read', isProxy);
+    const performForgeAction = plainAnswers(forgeAction, isProxy);
     let lateCheck: LateAdoptionCheck | null = null;
     let lateStatus: 'ok' | 'adoption-changed' | 'budget-exhausted' = 'ok';
     const guardedForgeAction: AnyMethod = async (request: unknown) => {
@@ -158,16 +178,16 @@ function prepareDependencies(deps: AdoptedLiveActionDependencies, isProxy: IsPro
           return { outcome: 'refused', refusalKind: 'other', reason: 'adoption-changed' };
         }
       }
-      return forgeAction(request);
+      return performForgeAction(request);
     };
     const live: MergeLiveActionDependencies = {
-      journal: { append, listForKey, listForRun } as unknown as LaneRunJournalPort,
+      journal: { append: plainAnswers(append, isProxy), listForKey: plainAnswers(listForKey, isProxy), listForRun: plainAnswers(listForRun, isProxy) } as unknown as LaneRunJournalPort,
       forgeAction: { performMergeForgeAction: guardedForgeAction } as unknown as MergeForgeActionPort,
-      forgeRead: { readForgeMerge: forgeRead } as unknown as ForgeMergeReadPort,
+      forgeRead: { readForgeMerge: plainAnswers(forgeRead, isProxy) } as unknown as ForgeMergeReadPort,
       mintId: mintId as () => string,
-      halt: { read: halt } as unknown as Pick<ConductorHaltPort, 'read'>,
-      ...(killallHalt ? { killallHalt: { read: killallHalt } as unknown as Pick<KillallHaltMarkerPort, 'read'> } : {}),
-      ...(killallTrainPause ? { killallTrainPause: { read: killallTrainPause } as unknown as Pick<KillallTrainPausePort, 'read'> } : {}),
+      halt: halt as Pick<ConductorHaltPort, 'read'>,
+      killallHalt: killallHalt.value as MergeLiveActionDependencies['killallHalt'],
+      killallTrainPause: killallTrainPause.value as MergeLiveActionDependencies['killallTrainPause'],
       isProxy,
     };
     const doctorTarget = member(deps, 'doctor', isProxy);
@@ -208,34 +228,72 @@ function validPolicy(value: unknown): MergeRepoPolicy | null {
   }
   return read as unknown as MergeRepoPolicy;
 }
-function validateInput(value: unknown, isProxy: IsProxy): { readonly request: RunMergePassRequest; readonly entry: MergeQueueEntryRecord; readonly decision: ActDecision } | null {
-  const snapshot = snapshotPlainData(value, isProxy, SNAPSHOT_LIMITS);
-  if (!snapshot.ok) {
+/** What every entry point needs from its caller: a readable request and the live entry it is about. */
+interface EntrySubject {
+  readonly request: RunMergePassRequest;
+  readonly entry: MergeQueueEntryRecord;
+}
+/**
+ * Reads the request and the entry, then compares every identity both carry:
+ * repository, repository digest and base branch (absent reads as `main` on
+ * either side). The policy revision is not an identity: an entry keeps the
+ * revision it was verified under, so only a merge compares it.
+ */
+function readSubject(requestValue: unknown, entryValue: unknown): EntrySubject | null {
+  const request = requestRecord(requestValue);
+  if (request === null) {
     return null;
   }
-  const top = readExactPlainRecord(snapshot.value, ['request', 'entry', 'decision']);
-  if (top === null) {
+  const policy = validPolicy(request.policy);
+  const repository = validRepository(request.repository);
+  const entryRead = readMergeQueueEntryRecord(entryValue);
+  if (policy === null || repository === null || !entryRead.ok || !isMergeQueueEntryLive(entryRead.record)) {
     return null;
   }
-  const request = requestRecord(top.request);
-  const policy = request === null ? null : validPolicy(request.policy);
-  const repository = request === null ? null : validRepository(request.repository);
-  const entryRead = readMergeQueueEntryRecord(top.entry);
-  const decision = readExactPlainRecord(top.decision, [...DECISION_KEYS]);
-  if (request === null || policy === null || repository === null || !entryRead.ok || !isMergeQueueEntryLive(entryRead.record) || decision === null) {
-    return null;
-  }
-  if (typeof request.projectId !== 'string' || request.projectId.length === 0 || typeof request.repoDigest !== 'string' || !REPO_DIGEST.test(request.repoDigest) || typeof request.deadlineIso !== 'string') {
-    return null;
-  }
-  if (decision.kind !== 'act' || typeof decision.action !== 'string' || decision.execution !== 'live' || decision.shadowReason !== null || typeof decision.expectedHeadOid !== 'string' || (decision.receiptHeadOid !== null && typeof decision.receiptHeadOid !== 'string')) {
+  if (typeof request.projectId !== 'string' || request.projectId.length === 0 || typeof request.repoDigest !== 'string' || !REPO_DIGEST.test(request.repoDigest) ||
+      !isZonedIsoDateTime(request.deadlineIso) || (Object.hasOwn(request, 'baseBranch') && parseBaseBranch(request.baseBranch) === undefined)) {
     return null;
   }
   const entry = entryRead.record;
-  if (entry.repository.owner !== repository.owner || entry.repository.repo !== repository.repo || entry.repoDigest !== request.repoDigest || entry.pullRequest < 1 || (entry.tier !== 0 && entry.tier !== 1 && entry.tier !== 2)) {
+  if (entry.repository.owner !== repository.owner || entry.repository.repo !== repository.repo || entry.repoDigest !== request.repoDigest ||
+      resolveLaneRunBaseBranch(entry) !== resolveLaneRunBaseBranch(request)) {
     return null;
   }
-  return { request: { ...request, policy, repository } as unknown as RunMergePassRequest, entry, decision: decision as unknown as ActDecision };
+  return { request: { ...request, policy, repository } as unknown as RunMergePassRequest, entry };
+}
+/**
+ * Whether an adoption record names the entry's own repository and pull request.
+ * Both digests hash the same `owner/repo` spelling: the entry keeps the first
+ * 12 characters, the adoption all 64.
+ */
+function isAdoptionOf(adoption: LandAdoptionRecord, entry: MergeQueueEntryRecord): boolean {
+  return adoption.pullRequest === entry.pullRequest && adoption.repositoryDigest.startsWith(entry.repoDigest);
+}
+function validDecision(value: unknown): ActDecision | null {
+  const decision = readExactPlainRecord(value, [...DECISION_KEYS]);
+  if (decision === null || decision.kind !== 'act' || typeof decision.action !== 'string' || decision.execution !== 'live' || decision.shadowReason !== null ||
+      typeof decision.expectedHeadOid !== 'string' || (decision.receiptHeadOid !== null && !isMergeHex40(decision.receiptHeadOid)) ||
+      (decision.procedure !== null && typeof decision.procedure !== 'string') || (decision.vetoShadow !== null && decision.vetoShadow !== 'would-hold')) {
+    return null;
+  }
+  return decision as unknown as ActDecision;
+}
+function validateInput(value: unknown, isProxy: IsProxy): (EntrySubject & { readonly decision: ActDecision }) | null {
+  const snapshot = snapshotPlainData(value, isProxy, SNAPSHOT_LIMITS);
+  const top = snapshot.ok ? readExactPlainRecord(snapshot.value, ['request', 'entry', 'decision']) : null;
+  if (top === null) {
+    return null;
+  }
+  const subject = readSubject(top.request, top.entry);
+  const decision = validDecision(top.decision);
+  if (subject === null || decision === null) {
+    return null;
+  }
+  // A merge is only decided for an entry verified under the policy in force.
+  if (decision.action === 'merge-pr' && subject.entry.policyRevision !== subject.request.policy.policyRevision) {
+    return null;
+  }
+  return { ...subject, decision };
 }
 function report(entry: MergeQueueEntryRecord | null, decision: MergePassEntryReport['decision'], reasonCode: string, journalKey: string | null): MergePassEntryReport {
   return {
@@ -263,20 +321,16 @@ function actionKind(action: ActDecision['action']): LiveActionKind | null {
 }
 type AdoptionResult =
   | { readonly kind: 'missing' }
-  | { readonly kind: 'ok'; readonly record: LandAdoptionRecord; readonly digest: string }
+  | { readonly kind: 'ok'; readonly record: LandAdoptionRecord }
   | { readonly kind: 'invalid' };
-async function readAdoption(
-  deps: PreparedDependencies,
-  repository: { readonly owner: string; readonly repo: string },
-  pullRequest: number,
-  deadlineIso: string,
-): Promise<AdoptionResult> {
+/** The stored adoption of the subject's entry; a record of another repository or pull request is `invalid`. */
+async function readAdoption(deps: PreparedDependencies, { request, entry }: EntrySubject): Promise<AdoptionResult> {
   try {
-    const digest = deps.repositoryDigest(repository);
+    const digest = deps.repositoryDigest(request.repository);
     if (typeof digest !== 'string' || !ADOPTION_DIGEST.test(digest)) {
       return { kind: 'invalid' };
     }
-    const answer = await deps.adoptionRead({ repositoryDigest: digest, pullRequest }, { deadlineIso });
+    const answer = await deps.adoptionRead({ repositoryDigest: digest, pullRequest: entry.pullRequest }, { deadlineIso: request.deadlineIso });
     const snapshot = snapshotPlainData(answer, deps.isProxy, SNAPSHOT_LIMITS);
     if (!snapshot.ok) {
       return { kind: 'invalid' };
@@ -293,22 +347,19 @@ async function readAdoption(
       return { kind: 'invalid' };
     }
     const parsed = readLandAdoption(full.record, deps.isProxy);
-    return parsed.ok ? { kind: 'ok', record: parsed.record, digest } : { kind: 'invalid' };
+    return parsed.ok && parsed.record.repositoryDigest === digest && isAdoptionOf(parsed.record, entry)
+      ? { kind: 'ok', record: parsed.record }
+      : { kind: 'invalid' };
   } catch {
     return { kind: 'invalid' };
   }
 }
-function adoptionStillMatches(
-  candidate: AdoptionResult,
-  baseline: LandAdoptionRecord,
-  entry: MergeQueueEntryRecord,
-  expectedDigest: string,
-): boolean {
-  return candidate.kind === 'ok' && candidate.record.mode === 'live' && candidate.record.tier === entry.tier &&
-    candidate.record.status === baseline.status &&
-    candidate.record.reviewedHeadOid === baseline.reviewedHeadOid && candidate.record.baseBranch === baseline.baseBranch &&
-    candidate.record.receiptDigest === baseline.receiptDigest && candidate.record.pullRequest === entry.pullRequest &&
-    candidate.record.repositoryDigest === expectedDigest && (entry.tier !== 2 || candidate.record.status !== 'review-stale');
+/**
+ * Whether a re-read is the record the checks were made on, in every field. The
+ * reader builds each record with the same key order, so equal text is an equal record.
+ */
+function adoptionStillMatches(candidate: AdoptionResult, baseline: LandAdoptionRecord): boolean {
+  return candidate.kind === 'ok' && JSON.stringify(candidate.record) === JSON.stringify(baseline);
 }
 function budget(deps: PreparedDependencies, deadlineIso: string): { readonly allowed: boolean; readonly nowIso: string; readonly timeoutMs: number } {
   try {
@@ -362,13 +413,14 @@ function pullRequestSnapshot(value: unknown, isProxy: IsProxy): PullRequestSnaps
   }
   return pr as unknown as PullRequestSnapshot;
 }
-function grantId(value: unknown, isProxy: IsProxy): string | null {
+/** The id of an issued grant that names the revision it was asked for; null otherwise. */
+function grantId(value: unknown, settingRevision: string, isProxy: IsProxy): string | null {
   const snapshot = snapshotPlainData(value, isProxy, SNAPSHOT_LIMITS);
   if (!snapshot.ok) {
     return null;
   }
   const issued = readExactPlainRecord(snapshot.value, [...GRANT_ISSUED_KEYS]);
-  if (issued === null || issued.outcome !== 'issued' || typeof issued.requestId !== 'string' || issued.requestId.length === 0 || typeof issued.grantId !== 'string' || issued.grantId.length === 0 || typeof issued.decisionRevision !== 'string' || !Array.isArray(issued.cancelledGrantIds) || !issued.cancelledGrantIds.every((id) => typeof id === 'string')) {
+  if (issued === null || issued.outcome !== 'issued' || typeof issued.requestId !== 'string' || issued.requestId.length === 0 || typeof issued.grantId !== 'string' || issued.grantId.length === 0 || issued.decisionRevision !== `policy:merge@${settingRevision}` || !Array.isArray(issued.cancelledGrantIds) || !issued.cancelledGrantIds.every((id) => typeof id === 'string')) {
     return null;
   }
   return issued.grantId;
@@ -389,45 +441,35 @@ function mapOutcome(entry: MergeQueueEntryRecord, kind: LiveActionKind, outcome:
   }
 }
 /**
- * The eligibility predicate of one adopted entry. Its input is the declared
- * contract — the entry, the adoption, the policy and the two verdicts — and
- * nothing else: the helper answers from that contract alone, so a caller that
- * holds the records does not have to hand over a detector to learn whether the
- * entry may act. The trusted detector is an optional argument; with it a Proxy
- * input is refused before any reflection on it, without it every value is read
- * through its own data descriptors, so no getter ever runs. The full validity
- * of the adoption record is the reader's business (`readLandAdoption`); this
- * predicate judges the three fields it acts on.
+ * The eligibility predicate of one adopted entry, over its declared input only:
+ * the entry, the adoption, the policy and the two verdicts. The trusted
+ * detector is required: without a function, or with a Proxy anywhere in the
+ * input, the answer is `false`. The adoption is read by the reader of the
+ * stored record and must be the adoption of this very entry.
  */
-export function isLiveAdopted(input: AdoptedLiveEligibilityInput, isProxy?: IsProxy): boolean {
+export function isLiveAdopted(input: AdoptedLiveEligibilityInput, isProxy: IsProxy): boolean {
   try {
-    if (isProxy !== undefined && isProxy(input) !== false) {
-      return false;
-    }
-    const top = readExactPlainRecord(input, ELIGIBILITY_KEYS);
-    if (top === null || typeof top.halted !== 'boolean' || typeof top.doctorOk !== 'boolean') {
+    const snapshot = snapshotPlainData(input, isProxy, SNAPSHOT_LIMITS);
+    const top = snapshot.ok ? readExactPlainRecord(snapshot.value, ELIGIBILITY_KEYS) : null;
+    if (top === null || top.halted !== false || top.doctorOk !== true) {
       return false;
     }
     const entryRead = readMergeQueueEntryRecord(top.entry);
     const policy = validPolicy(top.policy);
-    const adoption = snapshotPlainDataRecord(top.adoption);
-    if (!entryRead.ok || policy === null || adoption === null) {
+    const adoptionRead = readLandAdoption(top.adoption, isProxy);
+    if (!entryRead.ok || !isMergeQueueEntryLive(entryRead.record) || policy === null || !adoptionRead.ok) {
       return false;
     }
     const entry = entryRead.record;
-    const mode = adoption['mode'];
-    const tier = adoption['tier'];
-    const status = adoption['status'];
-    if (mode !== 'live' || typeof tier !== 'number' || tier !== entry.tier || typeof status !== 'string' ||
-        !(LAND_ADOPTION_STATUSES as readonly string[]).includes(status)) {
-      return false;
-    }
-    return entry.runId === null && policy.landAdoption === 'live' && policy.shadow !== true &&
-      !top.halted && top.doctorOk === true && (entry.tier !== 2 || status !== 'review-stale');
+    const adoption = adoptionRead.record;
+    return entry.runId === null && policy.landAdoption === 'live' && policy.shadow !== true && adoption.mode === 'live' &&
+      isAdoptionOf(adoption, entry) && adoption.tier === entry.tier && adoption.baseBranch === resolveLaneRunBaseBranch(entry) &&
+      (entry.tier !== 2 || adoption.status !== 'review-stale');
   } catch {
     return false;
   }
 }
+/** Whether a park of this entry may be stored: `true` only for a readable live adoption of the same entry. */
 export async function isLiveAdoptedPark(
   deps: AdoptedLiveActionDependencies,
   input: { readonly request: RunMergePassRequest; readonly entry: MergeQueueEntryRecord },
@@ -439,23 +481,18 @@ export async function isLiveAdoptedPark(
   }
   try {
     const snapshot = snapshotPlainData(input, prepared.isProxy, SNAPSHOT_LIMITS);
-    if (!snapshot.ok) {
+    const top = snapshot.ok ? readExactPlainRecord(snapshot.value, ['request', 'entry']) : null;
+    const subject = top === null ? null : readSubject(top.request, top.entry);
+    if (subject === null) {
       return false;
     }
-    const top = readExactPlainRecord(snapshot.value, ['request', 'entry']);
-    if (top === null) {
+    const { request, entry } = subject;
+    if (entry.runId !== null || request.policy.landAdoption !== 'live' || request.policy.shadow === true) {
       return false;
     }
-    const request = requestRecord(top.request);
-    const policy = request === null ? null : validPolicy(request.policy);
-    const repository = request === null ? null : validRepository(request.repository);
-    const entryRead = readMergeQueueEntryRecord(top.entry);
-    if (request === null || policy === null || repository === null || !entryRead.ok || typeof request.deadlineIso !== 'string' || entryRead.record.runId !== null || policy.landAdoption !== 'live' || policy.shadow === true) {
-      return false;
-    }
-    const adoption = await readAdoption(prepared, repository, entryRead.record.pullRequest, request.deadlineIso);
-    return adoption.kind === 'ok' && adoption.record.mode === 'live' && adoption.record.tier === entryRead.record.tier &&
-      adoption.record.pullRequest === entryRead.record.pullRequest && adoption.record.repositoryDigest === adoption.digest;
+    const adoption = await readAdoption(prepared, subject);
+    return adoption.kind === 'ok' && adoption.record.mode === 'live' && adoption.record.tier === entry.tier &&
+      adoption.record.baseBranch === resolveLaneRunBaseBranch(entry);
   } catch {
     return false;
   }
@@ -502,11 +539,11 @@ export async function executeAdoptedLiveAction(
   if (!remaining.allowed) {
     return { kind: 'budget-exhausted' };
   }
-  const first = await readAdoption(prepared, request.repository, entry.pullRequest, request.deadlineIso);
+  const first = await readAdoption(prepared, valid);
   if (first.kind === 'missing') {
     return deferred(entry, decision.action);
   }
-  if (first.kind === 'invalid' || first.record.pullRequest !== entry.pullRequest || first.record.repositoryDigest !== first.digest) {
+  if (first.kind === 'invalid') {
     return noAction(entry, 'adoption-unreadable');
   }
   const adoption = first.record;
@@ -515,6 +552,9 @@ export async function executeAdoptedLiveAction(
   }
   if (adoption.tier !== entry.tier) {
     return noAction(entry, 'tier-mismatch');
+  }
+  if (adoption.baseBranch !== resolveLaneRunBaseBranch(entry)) {
+    return noAction(entry, 'record-mismatch');
   }
   if (entry.tier === 2 && adoption.status === 'review-stale') {
     return noAction(entry, 'review-stale');
@@ -553,7 +593,8 @@ export async function executeAdoptedLiveAction(
     return noAction(entry, 'pr-unreadable');
   }
   const pr = pullRequestSnapshot(prAnswer, prepared.isProxy);
-  if (pr === null || pr.number !== entry.pullRequest || pr.state !== 'open' || pr.isCrossRepository !== false || pr.baseRef !== adoption.baseBranch) {
+  if (pr === null || pr.number !== entry.pullRequest || pr.state !== 'open' || pr.isCrossRepository !== false || pr.baseRef !== adoption.baseBranch ||
+      pr.headRepositoryOwner.toLowerCase() !== request.repository.owner.toLowerCase()) {
     return noAction(entry, 'pr-unreadable');
   }
   if (pr.headSha !== entry.headOid) {
@@ -563,8 +604,8 @@ export async function executeAdoptedLiveAction(
   if (!remaining.allowed) {
     return { kind: 'budget-exhausted' };
   }
-  const second = await readAdoption(prepared, request.repository, entry.pullRequest, request.deadlineIso);
-  if (!adoptionStillMatches(second, adoption, entry, first.digest)) {
+  const second = await readAdoption(prepared, valid);
+  if (!adoptionStillMatches(second, adoption)) {
     return noAction(entry, 'adoption-changed');
   }
   remaining = budget(prepared, request.deadlineIso);
@@ -586,7 +627,7 @@ export async function executeAdoptedLiveAction(
   } catch {
     return noAction(entry, 'grant-refused');
   }
-  const granted = grantId(grantAnswer, prepared.isProxy);
+  const granted = grantId(grantAnswer, request.policy.policyRevision, prepared.isProxy);
   if (granted === null) {
     return noAction(entry, 'grant-refused');
   }
@@ -594,8 +635,8 @@ export async function executeAdoptedLiveAction(
   if (!remaining.allowed) {
     return { kind: 'budget-exhausted' };
   }
-  const third = await readAdoption(prepared, request.repository, entry.pullRequest, request.deadlineIso);
-  if (!adoptionStillMatches(third, adoption, entry, first.digest)) {
+  const third = await readAdoption(prepared, valid);
+  if (!adoptionStillMatches(third, adoption)) {
     return noAction(entry, 'adoption-changed');
   }
   prepared.resetLateAdoptionGuard();
@@ -604,8 +645,8 @@ export async function executeAdoptedLiveAction(
     if (!lateBudget.allowed) {
       return 'budget-exhausted';
     }
-    const late = await readAdoption(prepared, request.repository, entry.pullRequest, request.deadlineIso);
-    return adoptionStillMatches(late, adoption, entry, first.digest) ? 'ok' : 'adoption-changed';
+    const late = await readAdoption(prepared, valid);
+    return adoptionStillMatches(late, adoption) ? 'ok' : 'adoption-changed';
   });
   try {
     const outcome = await performMergeLiveAction(prepared.live, {
