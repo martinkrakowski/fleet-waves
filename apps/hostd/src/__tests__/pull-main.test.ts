@@ -688,6 +688,23 @@ describe('runPullAgent kept start results', () => {
     await readFile(entryFile('attempt-1.p1'));
   });
 
+  it('reports one fixed code when a start result cannot be written', async () => {
+    const launch = vi.fn(async () => {
+      await rm(OUTBOX_DIR(), { recursive: true, force: true });
+      await writeFile(OUTBOX_DIR(), 'blocked');
+      return STARTED;
+    });
+    const { code, requests, reports } = await runShadowStart(
+      (request) => (request.url === RESULTS_URL ? reply(200) : undefined),
+      { shadowLauncher: { launch } },
+    );
+    expect(code).toBe(0);
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(reports.filter((line) => line.includes('start-result-dropped'))).toHaveLength(1);
+    expect(resultJobIds(requests)).toEqual([]);
+    await rm(OUTBOX_DIR(), { force: true });
+  });
+
   it('waits for a start in progress before it ends and keeps its result', async () => {
     const root = path.join(await realpath(dir), 'lanes-settled');
     const worktree = path.join(root, 'w');
@@ -734,8 +751,8 @@ describe('runPullAgent kept start results', () => {
       }
       return reply(200);
     });
-    // The 65 s bound of the settled wait is the only pause that may not pass at once here.
-    const sleep = (ms: number): Promise<void> => (ms === 65_000 ? new Promise((): void => undefined) : Promise.resolve());
+    // Passing all pauses at once includes the 65 s bound: the start must still be awaited before the agent ends.
+    const sleep = (_ms: number): Promise<void> => Promise.resolve();
     const { opts } = options(client, {
       configPath,
       env: { FLEET_PULL_SHADOW: '1', FLEET_HOSTD_RESULT_OUTBOX: '1' },

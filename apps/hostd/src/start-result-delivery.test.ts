@@ -167,18 +167,21 @@ describe('createStartResultDelivery', () => {
     for (const line of reports) expect(line).not.toContain('attempt-');
   });
 
-  it('removes the entry on 200, 400 and 413', async () => {
+  it('removes the entry on 200, 400 and 413 and reports the unconfirmed drops', async () => {
     const outbox = makeOutbox();
     await put(outbox, 'attempt-1.p1');
     await put(outbox, 'attempt-2.p2');
     await put(outbox, 'attempt-3.p3');
     const statuses = [200, 400, 413];
     const { client, requests } = clientOf((_request, n) => reply(statuses[n - 1] ?? 200));
-    const { delivery } = makeDelivery(client, outbox);
+    const { delivery, reports } = makeDelivery(client, outbox);
     await runUntil(delivery, () => requests.length >= 3);
     expect(jobIds(requests)).toEqual(['attempt-1.p1', 'attempt-2.p2', 'attempt-3.p3']);
     expect(await outbox.list()).toEqual([]);
     expect(await readdir(outboxDir())).toEqual([]);
+    // 400 and 413 dropped an unconfirmed result, so each was reported once; 200 was accepted.
+    expect(reports.filter((line) => line.includes('start-result-dropped'))).toHaveLength(2);
+    for (const line of reports) expect(line).not.toContain('attempt-');
   });
 
   it('keeps the entry on 503 and sends the next one', async () => {
@@ -277,6 +280,29 @@ describe('createStartResultDelivery', () => {
     expect(requests).toEqual([]);
   });
 
+  it('bounds the final pass including a slow store and credential read', async () => {
+    const outbox = makeOutbox();
+    await put(outbox, 'attempt-1.p1');
+    const { client, requests } = clientOf(() => reply(404));
+    const slowStore: StartResultOutbox = {
+      ...outbox,
+      list: () => new Promise(() => undefined),
+    };
+    const first = makeDelivery(client, slowStore);
+    const firstStart = Date.now();
+    await first.delivery.stop(50);
+    expect(Date.now() - firstStart).toBeLessThan(1_000);
+    expect(requests).toEqual([]);
+
+    const slowCredential: RunnerAuth = { credentialHeaders: () => new Promise(() => undefined) };
+    const second = makeDelivery(client, outbox, { auth: slowCredential });
+    const secondStart = Date.now();
+    await second.delivery.stop(50);
+    expect(Date.now() - secondStart).toBeLessThan(1_000);
+    expect(requests).toEqual([]);
+    expect((await outbox.list()).map((entry) => entry.jobId)).toEqual(['attempt-1.p1']);
+  });
+
   it('an answer longer than 4 KiB is a network error and keeps the entry', async () => {
     const outbox = makeOutbox();
     await put(outbox, 'attempt-1.p1');
@@ -304,7 +330,7 @@ describe('createStartResultDelivery', () => {
     await put(outbox, 'attempt-1.p1');
     await put(outbox, 'attempt-2.p2');
     const { client, requests } = clientOf((request) => {
-      const answer: Record<string, unknown> = { extra: 'ignored', nested: { deep: true } };
+      const answer: Record<string, unknown> = { '0': 'ignored', extra: 'ignored', nested: { deep: true } };
       const jobId = JSON.parse(Buffer.from(request.body).toString('utf8'))['jobId'] as string;
       answer['status'] = jobId === 'attempt-1.p1' ? 404 : 200;
       answer['body'] = new Uint8Array();

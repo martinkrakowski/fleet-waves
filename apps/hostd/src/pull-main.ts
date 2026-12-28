@@ -14,7 +14,7 @@ import { createProcessGroup, type ProcessGroup } from './process-group.js';
 import { assertSafeBaseUrl, createPullTransport, type HttpClient, type RunnerAuth } from './pull-transport.js';
 import { createFileRunnerAuth, readRunnerCredential } from './runner-auth.js';
 import { createStartResultDelivery } from './start-result-delivery.js';
-import { createStartResultOutbox, recordingLauncher } from './start-result-outbox.js';
+import { createStartResultOutbox, recordingLauncher, type StartResultOutbox } from './start-result-outbox.js';
 import type { VerbHandler } from './session.js';
 import type { HostdTransport } from './transport.js';
 
@@ -114,6 +114,23 @@ function defaultOnSignal(handler: () => void): () => void {
   };
 }
 
+/** Reports a start result whose write failed or disappeared, once for that call, without any start value. */
+function reportingOutbox(outbox: StartResultOutbox, report: (line: string) => void): StartResultOutbox {
+  return {
+    ...outbox,
+    put: async (input) => {
+      try {
+        const answer = await outbox.put(input);
+        if (answer.state === 'failed') report('fleet-hostd: start-result-dropped');
+        return answer;
+      } catch (error) {
+        report('fleet-hostd: start-result-dropped');
+        throw error;
+      }
+    },
+  };
+}
+
 /**
  * Runs the pull agent: validates the server URL and the credential first (exit 1 before any request when
  * either is unusable), then pulls and runs read-class jobs until the loop ends. Exit 0 means the loop ended
@@ -171,7 +188,7 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
       // A link in its place is not a usable directory.
       if (!(await lstat(outboxDir)).isDirectory()) throw new Error('not a directory');
       await chmod(outboxDir, 0o700);
-      const outbox = createStartResultOutbox({ directory: outboxDir });
+      const outbox = reportingOutbox(createStartResultOutbox({ directory: outboxDir }), report);
       const sleep = options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
       const delivery = createStartResultDelivery({
         outbox,
@@ -190,8 +207,9 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
           return answer;
         },
       };
-      // A start takes up to 10 s for git and 50 s for the session; past 65 s the end goes on without it.
-      waitSettled = (): Promise<void> => Promise.race([recorded.settled(), sleep(65_000)]);
+      // A start takes up to 10 s for git and 50 s for the session. A start that takes longer still gets its
+      // result written before the last pass, rather than being abandoned and lost when the agent exits.
+      waitSettled = (): Promise<void> => recorded.settled();
       delivery.start();
       finishDelivery = (): Promise<void> => delivery.stop(5_000);
     } catch {

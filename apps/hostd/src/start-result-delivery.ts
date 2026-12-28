@@ -12,8 +12,10 @@ const PROGRESS_WAIT_MS = 1_000;
 const MAX_WAIT_MS = 60_000;
 const RESULTS_PATH = '/runner/v1/results';
 
-/** Statuses that say the server took the result or refuses it for good: the entry goes. */
-const REMOVE_STATUSES: ReadonlySet<number> = new Set([200, 400, 413]);
+/** The status that says the server took the result: the entry goes without a drop report. */
+const ACCEPTED_STATUS = 200;
+/** Statuses that refuse the request itself for good: the unconfirmed result goes and is reported. */
+const DISCARD_STATUSES: ReadonlySet<number> = new Set([400, 413]);
 /** Statuses that say the server cannot take this entry now, but the entry stays and the others go on. */
 const KEEP_STATUSES: ReadonlySet<number> = new Set([404, 503]);
 
@@ -39,13 +41,23 @@ export interface StartResultDelivery {
   stop(lastPassMs: number): Promise<void>;
 }
 
-type Attempt = 'removed' | 'kept' | 'conflict' | 'network';
+type Attempt = 'accepted' | 'discarded' | 'kept' | 'conflict' | 'network';
 
 interface PassOutcome {
   /** Whether entries were still listed after the pass. */
   readonly left: boolean;
   /** Whether the pass removed an entry or set one aside. */
   readonly progress: boolean;
+}
+
+/**
+ * An array-like object (a non-negative integer length with indexed keys) is not an answer; an ordinary object
+ * whose unknown field happens to be numeric is still an answer and that field is ignored.
+ */
+function isArrayLike(record: Record<string, unknown>): boolean {
+  const length = record['length'];
+  if (typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0) return false;
+  return Object.keys(record).some((key) => /^(?:0|[1-9][0-9]*)$/.test(key));
 }
 
 /**
@@ -56,8 +68,7 @@ interface PassOutcome {
 function readAnswer(value: unknown): number | undefined {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
   const record = value as Record<string, unknown>;
-  // An array-like object (numeric keys) is not an answer, whatever its status.
-  if (Object.keys(record).some((key) => /^\d+$/.test(key))) return undefined;
+  if (isArrayLike(record)) return undefined;
   if (typeof record['status'] !== 'number' || !Number.isInteger(record['status'])) return undefined;
   const body = record['body'];
   if (!(body instanceof Uint8Array) || body.byteLength > MAX_ANSWER_BYTES) return undefined;
@@ -100,12 +111,19 @@ export function createStartResultDelivery(options: StartResultDeliveryOptions): 
     );
 
   const sendOnce = async (entry: StartResultEntry, limitMs: number): Promise<Attempt> => {
-    const headers = await readCredential(auth);
-    // A refused credential keeps the entry and ends the pass.
-    if (headers === undefined) return 'network';
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      // The deadline covers reading the credential as well as the request itself.
+      const limit = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error('http-failed'));
+        }, Math.max(0, limitMs));
+      });
+      const headers = await Promise.race([readCredential(auth), limit]);
+      // A refused credential keeps the entry and ends the pass.
+      if (headers === undefined) return 'network';
       const answer: unknown = await Promise.race([
         client.request({
           method: 'POST',
@@ -116,16 +134,12 @@ export function createStartResultDelivery(options: StartResultDeliveryOptions): 
           maxResponseBytes: MAX_ANSWER_BYTES,
           maxResponseFrames: 1,
         }),
-        new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(() => {
-            controller.abort();
-            reject(new Error('http-failed'));
-          }, limitMs);
-        }),
+        limit,
       ]);
       const status = readAnswer(answer);
       if (status === undefined) return 'network';
-      if (REMOVE_STATUSES.has(status)) return 'removed';
+      if (status === ACCEPTED_STATUS) return 'accepted';
+      if (DISCARD_STATUSES.has(status)) return 'discarded';
       if (status === 409) return 'conflict';
       if (KEEP_STATUSES.has(status)) return 'kept';
       return 'network';
@@ -141,8 +155,28 @@ export function createStartResultDelivery(options: StartResultDeliveryOptions): 
     return Math.max(0, Math.min(requestTimeoutMs, deadline - now()));
   };
 
+  const expired = Symbol('expired');
+  /** Waits for one step no longer than the remaining final-pass deadline. */
+  const beforeDeadline = async <T>(task: Promise<T>, deadline: number | undefined): Promise<T | typeof expired> => {
+    if (deadline === undefined) return task;
+    const remaining = deadline - now();
+    if (remaining <= 0) return expired;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        task,
+        new Promise<typeof expired>((resolve) => {
+          timer = setTimeout(() => resolve(expired), remaining);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   const runPass = async (deadline?: number): Promise<PassOutcome> => {
-    const entries = await outbox.list();
+    const entries = await beforeDeadline(outbox.list(), deadline);
+    if (entries === expired) return { left: true, progress: false };
     for (const jobId of [...tries.keys()]) {
       if (!entries.some((entry) => entry.jobId === jobId)) tries.delete(jobId);
     }
@@ -163,12 +197,19 @@ export function createStartResultDelivery(options: StartResultDeliveryOptions): 
       const attempt = await sendOnce(entry, limitOf(deadline));
       if (attempt === 'network') return { left: true, progress };
       if (attempt === 'kept') continue;
-      if (attempt === 'removed') {
+      if (attempt === 'accepted' || attempt === 'discarded') {
         // A rename that fails leaves the entry as it is.
-        if (await outbox.remove(entry.jobId)) progress = true;
+        const removed = await beforeDeadline(outbox.remove(entry.jobId), deadline);
+        if (removed === expired) return { left: true, progress };
+        if (removed) {
+          progress = true;
+          // A request refused for good drops an unconfirmed result: report it rather than losing it silently.
+          if (attempt === 'discarded') report('fleet-hostd: start-result-dropped');
+        }
         continue;
       }
-      const answer = await outbox.quarantine(entry.jobId);
+      const answer = await beforeDeadline(outbox.quarantine(entry.jobId), deadline);
+      if (answer === expired) return { left: true, progress };
       if (answer.ok) {
         progress = true;
         if (!conflictsReported.has(entry.jobId)) {
