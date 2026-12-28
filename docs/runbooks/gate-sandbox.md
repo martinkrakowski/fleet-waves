@@ -2,9 +2,9 @@
 
 *Status: built, used by nothing. Nothing in this repository starts it, and merging it changes no host.*
 
-`bin/gate-sandbox` is a wrapper that runs one acceptance command in a restricted file and process view. It takes a check slot, as `bin/gate-slot` does, and runs the command inside [bubblewrap](https://github.com/containers/bubblewrap).
+`bin/gate-sandbox` is a wrapper that runs one acceptance command in a restricted file, process and network view. It takes a check slot, as `bin/gate-slot` does, and runs the command inside [bubblewrap](https://github.com/containers/bubblewrap).
 
-**It is incomplete.** The network is the caller's own: the command reaches everything the caller reaches, including services on the loopback address and Linux abstract sockets, which are not files. Until a later change closes the network, use it only to learn whether the checks still work inside the view. Do not count it as protection.
+Every command runs without a network, except the one configured install command. See [Network](#network).
 
 ## Contract
 
@@ -24,7 +24,7 @@ The worktree's `.git` file is writable like the rest of the worktree, but it is 
 
 **Environment.** Empty, then the `env` and `set` lines, then `PATH`, `HOME`, `TMPDIR`, `USER`, `LOGNAME`, `SHELL` and `FLEET_V2_GATE_SLOT`. Open files of the caller are closed, except the standard streams.
 
-**Network.** Yes, unrestricted, in this version.
+**Network.** None but an own, empty loopback. The install command keeps the caller's network. No variable, argument or other configuration line changes this.
 
 **Memory and number of processes.** Not limited by the wrapper. The caller's limits apply.
 
@@ -58,9 +58,9 @@ One entry per line, a word and its value. Lines that start with `#` are comments
 | `path <folder>:<folder>` | `PATH` inside the view. Needed |
 | `worktrees <folder>` | A folder whose direct children are worktrees. Needed, may repeat |
 | `scratch <folder>` | An existing folder on disk, writable by the user, for the private folders. Needed |
-| `ro <path>` | A file or folder to show read-only. A link is shown as the same link; list its target too |
+| `ro <path>` | A file or folder to show read-only. A link is shown as the same link; list its target too. Its target is read once, so a later change of the link changes nothing in the view |
 | `rw <path>` | A file or folder to show writable |
-| `install <command>` | The exact install command |
+| `install <command>` | The exact install command, the only one that keeps the network. Without this line no command has it |
 | `install-rw <path>` | A path that is writable for exactly that command and absent for all others |
 | `env <name>` | Pass this variable on when the caller has it |
 | `set <name> <value>` | Set this variable |
@@ -103,9 +103,32 @@ set YARN_NM_MODE classic
 Notes for choosing the paths:
 
 - List single files of `/etc`, not the whole folder.
+- List no folder in which a service of the host keeps a socket. A socket that is a file is reached through the file view, also without a network and also when the folder is read-only.
 - Leave out `/etc/ssh`. Files of root show as owned by nobody inside the view, and the ssh client refuses such a system file.
 - A writable shared cache is shared: one command can change what a later one reads from it.
 - Package manager tools kept in the home folder can be listed one by one; the rest of the home folder stays absent.
+
+## Network
+
+**Closed for every command but the install:** the services of the host on its loopback address, its Linux abstract sockets (these are not files and belong to the network), the local network, the internet and name lookup.
+
+**Still works:** a server that the command starts itself, on `127.0.0.1` or on an abstract socket, for as long as the command runs. Two checks at the same time can use the same port, because each has its own loopback. Names in a listed `/etc/hosts`, such as `localhost`, work too.
+
+**The install command** is recognised only when every word equals the `install` line: no word more or less, no path before the name, not inside a shell or another program. Anything else runs without the network and without the `install-rw` paths.
+
+An install is more than a download, so do not read it as a closed step. Code can run during it, with the caller's network, and can reach what the caller reaches there. In this repository:
+
+- `.yarnrc.yml` sets `enableScripts: false`, so install scripts of dependencies do not run. `dependenciesMeta` in `package.json` allows one exception, `esbuild`.
+- That setting does not cover `preinstall`, `install` and `postinstall` scripts of the workspaces themselves. There are none today.
+- Both files, and a Yarn plugin or `yarnPath` named in `.yarnrc.yml`, belong to the worktree. A change under test can change them. Review such a change before its install runs.
+
+The file and process view is the same during an install. Keep credentials out of the listed paths and out of the `env` and `set` lines.
+
+**A check that needs the network** fails with its own exit code, not with 75, because the view worked. Typical messages are `ENETUNREACH`, `Network is unreachable`, `EAI_AGAIN`, `Temporary failure in name resolution`, and `ECONNREFUSED` for a service on the host's loopback address. A package manager that wants to download itself or a missing package fails in the same way. To confirm it, run the same command in the same worktree once without the wrapper; if you do not trust the worktree, read the message only. Then repair the check: fetch in the install step, or let the check start its own server.
+
+**A host that cannot make an empty network** gives 75 for every command but the install, with `the trial start failed` and the message of bubblewrap before it. Repair the host. The wrapper never uses the open network instead.
+
+**The way back.** There is no switch for the network. Point the caller's slot program setting back at `bin/gate-slot`: checks then run without any view, as they do without this wrapper. Installing an earlier version of the wrapper would open the network for every command again.
 
 ## When every check on a host gives 75
 
