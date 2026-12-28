@@ -179,6 +179,9 @@ done
 run sh -c 'echo "gitdir: /elsewhere" > .git'
 check 'a command that changes the .git file gets no result' 'refused && grep -qF ".git file of the worktree changed" "$T/err"'
 cp "$T/trees/two/.git" "$at/.git"
+run sh -c 'mv .git same; ln -s same .git'
+check 'a link to a file with the same text counts as a change' 'refused && grep -qF ".git file of the worktree changed" "$T/err"'
+rm "$at/.git"; mv "$at/same" "$at/.git"
 
 # What the environment of the caller can change in the wrapper
 echo 'readonly() { :; }; echo LOADED >&2' > "$T/env.sh"
