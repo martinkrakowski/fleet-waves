@@ -2221,6 +2221,9 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     ["a path with a doubled slash", ["packages//one"]],
     ["a path with a backslash", ["packages\\one"]],
     ["a wildcard", ["packages/one/**"]],
+    ["a wildcard for one character", ["packages/one/?"]],
+    ["a choice of names", ["packages/{one,two}"]],
+    ["a line end", ["packages/one\n"]],
   ])("leaves the paths of other units unknown when an active order names %s", async (_name, ownedPaths) => {
     const dir = await operatorDirectory([
       {

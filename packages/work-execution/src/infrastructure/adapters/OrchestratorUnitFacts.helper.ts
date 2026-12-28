@@ -272,10 +272,12 @@ function listItems(value: string): string[] | null {
   return items.includes('') ? null : items;
 }
 
-/** One path below the repository root that can be compared part by part; brackets are plain, a wildcard is not. */
+/** The characters a file or folder name of a repository path may have here; brackets name route folders. */
+const PLAIN_NAME = /^[A-Za-z0-9._@+()[\]-]+$/;
+
+/** One path below the repository root that can be compared part by part; any other form is unknown, never free. */
 function isPlainPath(path: string): boolean {
-  if (path !== path.trim() || /[*\\\0]/.test(path)) return false;
-  return path.split('/').every((part) => part !== '' && part !== '.' && part !== '..');
+  return path.split('/').every((part) => PLAIN_NAME.test(part) && part !== '.' && part !== '..');
 }
 
 /**
