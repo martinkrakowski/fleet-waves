@@ -148,10 +148,11 @@ function reviewKey(
   seatIndex: number,
   head12: string,
   retry: number | null = null,
+  round = 0,
 ): string {
   const built = buildLaneRunStepKey({
     runId: RUN_ID,
-    round: 0,
+    round,
     step,
     seatIndex,
     attemptOrdinal: null,
@@ -1084,7 +1085,7 @@ describe('PreviewSeatSelectionUseCase', () => {
               reviewerModel: 'review-y',
               candidateHeadSha: COMMIT_B,
               verdict: 'failed',
-              findings: [],
+              findings: [{ findingId: 'finding-1', severity: 'major', summary: 'A finding.', filePath: null, line: null }],
             },
           }) as const,
       };
@@ -1097,6 +1098,61 @@ describe('PreviewSeatSelectionUseCase', () => {
         seatIndex: 1,
       });
       expect(result.outcome === 'pinned' && result.seat.id).toBe('rv-2');
+    });
+
+    /** The preview over one stored code review by the second review seat, at the collected head. */
+    async function previewOverReceipt(
+      receipt: { verdict: 'passed' | 'failed'; severity: 'major' | 'minor'; clearedByScope?: true },
+      journal?: readonly LaneRunJournalEntryRecord[],
+    ): Promise<PreviewSeatSelectionResult> {
+      const { severity, ...rest } = receipt;
+      const reviewRequest = {
+        findLatestReceiptOfKind: async () =>
+          ({
+            outcome: 'found',
+            receipt: {
+              receiptId: 'rcpt-1',
+              requestId: 'req-1',
+              kind: 'code-review',
+              reviewerModel: 'review-y',
+              candidateHeadSha: COMMIT_B,
+              findings: [{ findingId: 'finding-1', severity, summary: 'A finding.', filePath: null, line: null }],
+              ...rest,
+            },
+          }) as const,
+      };
+      const run = journal === undefined ? {} : { laneRunJournal: { listForRun: async () => [...journal] }, runId: RUN_ID };
+      return new PreviewSeatSelectionUseCase(
+        depsOf(reviewStore(), { reviewRequest, sameModelFamily: (left, right) => left === right, ...run }),
+      ).execute(previewRequest({ role: 'review', kind: 'code-review', workOrderId: WORK_ORDER_ID, round: 0 }));
+    }
+
+    it('a failed receipt with minors only pins no seat', async () => {
+      await expect(previewOverReceipt({ verdict: 'failed', severity: 'minor' })).resolves.toMatchObject({
+        outcome: 'selected',
+        seatIndex: 0,
+      });
+    });
+
+    it('a failed receipt that its step passed by its scope pins no seat', async () => {
+      const mint = entryMinter();
+      const key = reviewKey('code-review', 1, HEAD12_B, null, 1);
+      const receipt = { verdict: 'failed', severity: 'major', clearedByScope: true } as const;
+      const passed = [journalIntent(mint, key, 'req-1'), journalResult(mint, key, 'review-passed')];
+      await expect(previewOverReceipt(receipt, passed)).resolves.toMatchObject({ outcome: 'selected' });
+      // Without the step's journal the scope mark alone lifts nothing.
+      await expect(previewOverReceipt(receipt)).resolves.toMatchObject({ outcome: 'pinned', seatIndex: 1 });
+      // Another step's request does not lift it either.
+      const other = [journalIntent(mint, key, 'req-2'), journalResult(mint, key, 'review-passed')];
+      await expect(previewOverReceipt(receipt, other)).resolves.toMatchObject({ outcome: 'pinned', seatIndex: 1 });
+    });
+
+    it('a passed receipt with a major pins the seat of its reviewer', async () => {
+      await expect(previewOverReceipt({ verdict: 'passed', severity: 'major' })).resolves.toMatchObject({
+        outcome: 'pinned',
+        pinReason: 'recorded-fail',
+        seatIndex: 1,
+      });
     });
 
     it('missing head receipts degrade to normal selection without a pin', async () => {

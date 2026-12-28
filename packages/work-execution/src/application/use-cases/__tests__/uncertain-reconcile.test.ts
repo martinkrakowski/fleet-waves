@@ -17,6 +17,7 @@ import type {
 } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { MERGE_QUEUE_ENTRY_STATES, readMergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
 import { buildLaneRunStepKey, laneRunMergeEnqueueKey, laneRunPremergeKey } from '../../../domain/lane-run-keys.js';
 import { laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
@@ -778,6 +779,194 @@ describe('UN2 interrupted-intent reconcile', () => {
       outcome: 'acted', step: 'merge-enqueue', key: mergeEnqueueKey(), result: 'uncertain', reasonCode: 'unobservable',
     });
     expect(journal.entries.at(-1)?.reasonCode).toBe('unobservable');
+  });
+
+  describe('merge queue entries at the head', () => {
+    const CURRENT = { owner: 'martinkrakowski', repo: 'fleet-waves' };
+    const EARLIER = { owner: 'martinkrakowski', repo: 'fleet-v2' };
+    const UNRELATED = { owner: 'acme', repo: 'app' };
+    const OTHER_HEAD = 'f'.repeat(40);
+
+    type Answer = 'done' | 'absent' | 'unavailable';
+    type Row = Record<string, unknown>;
+
+    /** A complete stored v1 record, with every field the reconcile does not read. */
+    function entry(overrides: Row = {}): Row {
+      const merged = overrides['state'] === 'merged';
+      return {
+        version: 1, entryId: '01JB0000000000000000000000', repository: CURRENT, repoDigest: '0123456789ab',
+        pullRequest: 7, headOid: COMMIT, state: 'queued', reason: null, attempt: 0, notBeforeIso: null,
+        enqueuedAtIso: NOW, enqueuedBy: 'conductor', supersedes: null, runId: null, attemptId: null,
+        workOrderId: null, tier: 2, verifiedHeadOid: null, verifiedBy: null, policyRevision: null,
+        premergeReceiptHeadOid: null, veto: null, mergeCommitOid: merged ? COMMIT : null,
+        mergedAtIso: merged ? NOW : null, revision: 1, ...overrides,
+      };
+    }
+
+    function without(field: string, overrides: Row = {}): Row {
+      return Object.fromEntries(Object.entries(entry(overrides)).filter(([key]) => key !== field));
+    }
+
+    /**
+     * What the reconcile concludes from `listing`. The pull request reads as not found, so the three
+     * queue answers stay apart: done, absent (observed-not-done) and unavailable (unobservable).
+     */
+    async function answerOf(listing: unknown, prNumber: number | null = 7): Promise<Answer> {
+      const journal = new FakeRunJournal();
+      journal.entries.push(laneRunIntentEntry(nextUlid(), RUN_ID, mergeEnqueueKey(), 'entry-1', NOW));
+      const ctx = ctxWith(journal, {
+        mergeQueue: { listMergeEntries: async () => listing },
+        forgeRepository: CURRENT,
+        forgeRead: forgeReadReading({ outcome: 'not-found' }),
+      });
+      const outcome = await reconcileInterruptedForgeIntent(
+        ctx, runRecord({ prNumber }), gathered('merge-enqueue', mergeEnqueueKey()),
+        reconcileDecision('merge-enqueue', mergeEnqueueKey()), advanceRequest(),
+      );
+      const answers: Record<string, Answer> = {
+        'reconciled/observed-done': 'done',
+        'uncertain/observed-not-done': 'absent',
+        'uncertain/unobservable': 'unavailable',
+      };
+      const seen = outcome.outcome === 'acted' ? `${outcome.result}/${outcome.reasonCode}` : outcome.outcome;
+      const answer = answers[seen];
+      if (answer === undefined) {
+        throw new Error(`unexpected outcome ${seen}`);
+      }
+      return answer;
+    }
+
+    type Scenario = readonly [name: string, listing: unknown, expected: Answer, prNumber?: number | null];
+
+    async function expectAnswers(scenarios: readonly Scenario[]): Promise<void> {
+      for (const [name, listing, expected, prNumber] of scenarios) {
+        expect(await answerOf(listing, prNumber), name).toBe(expected);
+      }
+    }
+
+    const LIVE_STATES = MERGE_QUEUE_ENTRY_STATES.filter((state) => !['merged', 'dropped', 'superseded'].includes(state));
+
+    /** Every way one of the fields read at the head can be missing or wrong. */
+    const MALFORMED: ReadonlyArray<readonly [string, Row]> = [
+      ...['state', 'pullRequest', 'repository', 'entryId', 'supersedes', 'runId'].map(
+        (field) => [`${field} missing`, without(field, { state: 'merged' })] as const,
+      ),
+      ...['state', 'pullRequest', 'repository', 'entryId'].map(
+        (field) => [`${field} null`, entry({ state: 'merged', [field]: null })] as const,
+      ),
+      ['state unrecognised', entry({ state: 'bogus' })],
+      ['state not a text', entry({ state: 5 })],
+      ['pullRequest a text', entry({ state: 'merged', pullRequest: '7' })],
+      ['entryId a number', entry({ state: 'merged', entryId: 5 })],
+      ['supersedes a number', entry({ state: 'merged', supersedes: 5 })],
+      ['runId a number', entry({ state: 'merged', runId: 5 })],
+      ['repository a text', entry({ state: 'merged', repository: 'martinkrakowski/fleet-waves' })],
+      ['repository an array', entry({ state: 'merged', repository: ['martinkrakowski', 'fleet-waves'] })],
+      ['repository without owner', entry({ state: 'merged', repository: { repo: 'fleet-waves' } })],
+      ['repository without repo', entry({ state: 'merged', repository: { owner: 'martinkrakowski' } })],
+      ['repository owner a number', entry({ state: 'merged', repository: { ...CURRENT, owner: 7 } })],
+      ['repository repo a number', entry({ state: 'merged', repository: { ...CURRENT, repo: 7 } })],
+      ['repository only inherited', entry({ state: 'merged', repository: Object.create(CURRENT) as unknown })],
+    ];
+
+    it('queueEntryAtHead matches pull request and uses the same decision rule', async () => {
+      await expectAnswers([
+        ['empty listing, no pull request number', [], 'absent', null],
+        ['empty listing', [], 'absent'],
+        ['own merged', [entry({ state: 'merged' })], 'done'],
+        ...LIVE_STATES.map((state): Scenario => [`own ${state}`, [entry({ state })], 'done']),
+        ['own dropped', [entry({ state: 'dropped', reason: 'closed' })], 'absent'],
+        ['own superseded', [entry({ state: 'superseded' })], 'absent'],
+        ['other merged', [entry({ repository: EARLIER, state: 'merged' })], 'done'],
+        ...LIVE_STATES.map((state): Scenario => [`other ${state}`, [entry({ repository: EARLIER, state })], 'unavailable']),
+        ['other veto-hold', [entry({ repository: EARLIER, state: 'parked', reason: 'veto-hold' })], 'unavailable'],
+        ['other dropped', [entry({ repository: EARLIER, state: 'dropped', reason: 'closed' })], 'absent'],
+        ['other superseded', [entry({ repository: EARLIER, state: 'superseded' })], 'absent'],
+        ['other live beside own merged', [entry({ repository: EARLIER }), entry({ state: 'merged' })], 'done'],
+        ['other live beside own live', [entry({ repository: EARLIER }), entry()], 'done'],
+        ['other live beside own dropped', [entry({ repository: EARLIER }), entry({ state: 'dropped', reason: 'closed' })], 'unavailable'],
+        ['own name in another letter case is another name', [entry({ repository: { ...CURRENT, repo: 'Fleet-Waves' } })], 'unavailable'],
+        ['different pull request, merged', [entry({ pullRequest: 8, state: 'merged' })], 'absent'],
+        ['different pull request, live', [entry({ pullRequest: 8 })], 'absent'],
+        ['unrelated repository, same number', [entry({ repository: UNRELATED, state: 'merged' })], 'absent'],
+        ['another head, merged', [entry({ headOid: OTHER_HEAD, state: 'merged' })], 'absent'],
+        ['no pull request number, own entry at the head', [entry({ state: 'merged' })], 'unavailable', null],
+        ['no pull request number, other-name entry at the head', [entry({ repository: EARLIER })], 'unavailable', null],
+        ['no pull request number, own entry at another head', [entry({ headOid: OTHER_HEAD })], 'absent', null],
+        ['no pull request number, unrelated entry at the head', [entry({ repository: UNRELATED })], 'absent', null],
+        ...[7, null, undefined].map((headOid): Scenario =>
+          [`headOid ${String(headOid)} on an unrelated entry`, [entry({ state: 'merged' }), entry({ repository: UNRELATED, headOid })], 'unavailable']),
+        ...MALFORMED.map(([name, row]): Scenario => [name, [row], 'unavailable']),
+        ...MALFORMED.map(([name, row]): Scenario => [`${name}, after an own merged entry`, [entry({ state: 'merged' }), row], 'unavailable']),
+        ...MALFORMED.map(([name, row]): Scenario => [`${name}, no pull request number`, [row], 'unavailable', null]),
+      ]);
+    });
+
+    it('a malformed entry at another head does not change the answer', async () => {
+      const elsewhere = MALFORMED.map(([name, row]) => [name, { ...row, headOid: OTHER_HEAD }] as const);
+      await expectAnswers([
+        ...elsewhere.map(([name, row]): Scenario => [`${name}, before an own merged entry`, [row, entry({ state: 'merged' })], 'done']),
+        ...elsewhere.map(([name, row]): Scenario => [name, [row], 'absent']),
+        ['only a head', [{ headOid: OTHER_HEAD }], 'absent'],
+        ['only a head, no pull request number', [{ headOid: OTHER_HEAD }], 'absent', null],
+      ]);
+    });
+
+    it('complete records of every stored version are read, and fields the decision does not use never refuse one', async () => {
+      const stored: ReadonlyArray<readonly [string, Row]> = [
+        ['no version', without('version', { state: 'merged' })],
+        ['version 1', entry({ state: 'merged' })],
+        ['version 2', entry({ state: 'merged', version: 2, baseBranch: 'main' })],
+      ];
+      for (const [name, row] of stored) {
+        expect(readMergeQueueEntryRecord(row).ok, name).toBe(true);
+      }
+      await expectAnswers([
+        ...stored.map(([name, row]): Scenario => [name, [row], 'done']),
+        ['an unused field malformed', [entry({ state: 'merged', tier: 'x', veto: 5 })], 'done'],
+        ['reason malformed', [entry({ state: 'merged', reason: 5 })], 'done'],
+        ['an extra field', [entry({ state: 'merged', later: true })], 'done'],
+      ]);
+    });
+
+    it('the repository of an entry is read by its two names only', async () => {
+      const looked: PropertyKey[] = [];
+      let listed = 0;
+      const repository = new Proxy({ ...CURRENT, extra: 'x' }, {
+        ownKeys: (target) => {
+          listed += 1;
+          return Reflect.ownKeys(target);
+        },
+        getOwnPropertyDescriptor: (target, key) => {
+          looked.push(key);
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      });
+      expect(await answerOf([entry({ state: 'merged', repository })])).toBe('done');
+      expect(listed).toBe(0);
+      expect(looked).toEqual(['owner', 'repo']);
+    });
+
+    it('a repository with a getter or a throwing trap is unavailable and the getter never runs', async () => {
+      let ran = false;
+      const getter = {
+        get owner(): string {
+          ran = true;
+          return CURRENT.owner;
+        },
+        repo: CURRENT.repo,
+      };
+      const throwing = new Proxy({}, {
+        getPrototypeOf: () => {
+          throw new Error('trap ran');
+        },
+      });
+      await expectAnswers([
+        ['getter', [entry({ state: 'merged', repository: getter })], 'unavailable'],
+        ['throwing trap', [entry({ state: 'merged', repository: throwing })], 'unavailable'],
+      ]);
+      expect(ran).toBe(false);
+    });
   });
 
   it('a failed journal append during uncertain reconciliation refuses and issues nothing', async () => {

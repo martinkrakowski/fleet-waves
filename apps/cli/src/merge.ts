@@ -24,6 +24,7 @@ import type {
   DecideShadowMergeResult,
 } from '@fleet/work-execution';
 import { parseBaseBranch } from '@fleet/work-execution';
+import { findMergeRepository } from '@fleet/installation';
 import { toDaemonRepositoryRefs } from './composition/daemon.js';
 import type { FleetCliRuntime } from './composition.js';
 
@@ -401,7 +402,7 @@ export const mergeCommands: Readonly<Record<string, CommandHandler>> = { enqueue
     if (!Array.isArray(refs)) {
       return { outcome: 'refused', reasonCode: 'repository-not-configured', journalKey: null };
     }
-    const ref = refs.find((candidate) => candidate.owner === repository.owner && candidate.repo === repository.repo);
+    const ref = findMergeRepository(refs, `${repository.owner}/${repository.repo}`);
     if (ref === undefined) {
       return { outcome: 'refused', reasonCode: 'repository-not-configured', journalKey: null };
     }

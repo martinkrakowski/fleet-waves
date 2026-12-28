@@ -103,7 +103,7 @@ export function agyGuardFailedChecks(text: string): readonly AgyGuardCheckCode[]
 }
 
 /** A dispatch checks before and after its run, so a stored list is never longer than this. */
-const GUARD_CHECKS_MAX = 8;
+export const AGY_GUARD_CHECKS_MAX = 8;
 const RECORD_KEYS = ['callPoint', 'outcome', 'hostName', 'checkedAtIso', 'durationMs', 'exitCode', 'checks'] as const;
 const UTC_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 const HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -138,6 +138,19 @@ function readRecord(value: unknown): AgyGuardCheckRecord | null {
 }
 
 /**
+ * The guard checks of a list as fresh records, or null when the value is not a short plain list or any one
+ * entry is outside the declared shape. For a boundary that refuses a bad text whole; an empty list is valid.
+ */
+export function readEveryAgyGuardCheck(value: unknown): readonly AgyGuardCheckRecord[] | null {
+  try {
+    const records = readBoundedDenseArray(value, AGY_GUARD_CHECKS_MAX)?.array.map(readRecord) ?? null;
+    return records !== null && records.every((record) => record !== null) ? records : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The guard checks of a stored or returned list as fresh records. An entry
  * outside the declared shape is dropped; a list with none left, or anything
  * but a short plain list, reads as absent, so it never makes the record that
@@ -145,7 +158,7 @@ function readRecord(value: unknown): AgyGuardCheckRecord | null {
  */
 export function readAgyGuardChecks(value: unknown): readonly AgyGuardCheckRecord[] | undefined {
   try {
-    const entries = readBoundedDenseArray(value, GUARD_CHECKS_MAX)?.array ?? [];
+    const entries = readBoundedDenseArray(value, AGY_GUARD_CHECKS_MAX)?.array ?? [];
     const records = entries.map(readRecord).filter((record) => record !== null);
     return records.length === 0 ? undefined : records;
   } catch {
