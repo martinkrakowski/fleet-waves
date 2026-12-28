@@ -1,7 +1,9 @@
 /** The re-review prompt section (owner decision 2026-12-15). */
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
-import { boundedFixDiff, MAX_RE_REVIEW_FIX_DIFF_BYTES, RE_REVIEW_INSTRUCTIONS, renderReReviewSection } from '../review-rereview.js';
+import { boundedFixDiff, CONVERGING_RE_REVIEW_INSTRUCTIONS, MAX_RE_REVIEW_FIX_DIFF_BYTES, RE_REVIEW_INSTRUCTIONS, renderReReviewSection } from '../review-rereview.js';
+import type { ReReviewContext } from '../review-rereview.js';
 
 const NONCE = 'a'.repeat(32);
 const BASE = 'b'.repeat(40);
@@ -58,6 +60,69 @@ describe('renderReReviewSection', () => {
     });
     expect(text).toContain('(none)');
     expect(text).toContain('The fix diff was not embedded');
+  });
+});
+
+describe('the converging re-review section', () => {
+  const PLAIN = {
+    fixBaseSha: BASE,
+    priorFindings: [{ findingId: 'f-1', severity: 'major' as const, filePath: 'src/a.ts', line: 3, summary: 'old defect' }],
+  };
+  const render = (reReview: ReReviewContext, fixDiff: string | null = 'diff --git a/x b/x') =>
+    renderReReviewSection({ reReview, nonce: NONCE, headSha: HEAD, fixDiff });
+  const ruleOf = (number: number) =>
+    CONVERGING_RE_REVIEW_INSTRUCTIONS.split('\n').find((line) => line.startsWith(`${String(number)}. `)) ?? '';
+
+  it('the section without the flag is byte for byte the earlier one', () => {
+    const digest = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+    // Digests of the section as it was rendered before the flag existed.
+    expect(digest(render(PLAIN))).toBe('d6f7903fc00fc468be03604386bd05504a2971525e5d9b0aab370418275242cd');
+    expect(digest(render(PLAIN, null))).toBe('009bc547273af6634d61796ac53a702eb9ef947d3d160065883e870d394105eb');
+    // Only the exact value `true` turns the text on.
+    for (const converging of [undefined, false, null, 'true', 1]) {
+      expect(render({ ...PLAIN, converging } as unknown as ReReviewContext)).toBe(render(PLAIN));
+    }
+  });
+
+  it('the converging text stands directly after the re-review instructions and changes nothing else', () => {
+    const [before, after] = render({ ...PLAIN, converging: true }).split(`\n\n${CONVERGING_RE_REVIEW_INSTRUCTIONS}`);
+    expect(before).toBe(RE_REVIEW_INSTRUCTIONS);
+    expect(`${before ?? ''}${after ?? ''}`).toBe(render(PLAIN));
+  });
+
+  it('the converging section names what is always a blocker and is never tagged', () => {
+    expect(render({ ...PLAIN, converging: true })).toContain(ruleOf(1));
+    expect(ruleOf(1)).toBe(
+      '1. A broken contract, lost or silently wrong data, a security hole, or a path that lands or continues more easily ' +
+        'is a "blocker" on whatever line it is, and is never tagged.',
+    );
+    expect(ruleOf(4)).toContain('In any doubt, do not tag: report a "blocker" or an untagged "major".');
+  });
+
+  it('the converging section names the three tags in the form the code reads', () => {
+    const section = render({ ...PLAIN, converging: true });
+    expect(section.match(/"\[earlier:[^"]*"/g)).toEqual([
+      '"[earlier:robustness] "',
+      '"[earlier:test] "',
+      '"[earlier:clarity] "',
+    ]);
+    expect(section.split('[earlier:')).toHaveLength(4);
+    expect(section).toContain('starts with exactly one of these tags');
+    expect(section).toContain('A tag with no text after it, a second tag,');
+    expect(ruleOf(5)).toBe('5. A tagged finding keeps severity "major", and the verdict rules do not change.');
+  });
+
+  it('the converging section without a readable fix diff keeps its rules and says so', () => {
+    for (const fixDiff of [null, '', ' \n']) {
+      const section = render({ ...PLAIN, converging: true }, fixDiff);
+      expect(section).toContain(CONVERGING_RE_REVIEW_INSTRUCTIONS);
+      expect(section).toContain('The fix diff was not embedded');
+      expect(section).not.toContain('Fix diff:');
+    }
+  });
+
+  it('the converging text stays under its size limit', () => {
+    expect(Buffer.byteLength(CONVERGING_RE_REVIEW_INSTRUCTIONS, 'utf8')).toBeLessThanOrEqual(1500);
   });
 });
 
