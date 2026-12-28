@@ -24,8 +24,8 @@
  * A URL with no `@` before the next whitespace has no user part and stays.
  * In the query of a URL, a parameter whose name ends in `sig`, `signature`,
  * `code`, `auth` or `credential` after `-` or `_` has only its value replaced.
- * A `://` inside a query value is no scheme, so the query of a URL that holds
- * another URL in one of its values is the query of the outer URL.
+ * A query starts at any `?` after the first URL scheme of an unbroken run of
+ * text and ends at `#`, whatever its values hold.
  * Control and invisible characters are removed before any rule runs. The place
  * where one stood between two word characters still counts as a word boundary.
  * Input past one megabyte of UTF-16 units is refused.
@@ -951,13 +951,23 @@ interface UrlMarkerRun {
   start: number;
   end: number;
   ats: number[];
-  schemes: number[];
+  /** Where the first valid or overlong scheme of the run ends, or infinity. */
+  firstScheme: number;
   questions: number[];
   hashes: number[];
 }
 
 function newUrlMarkerRun(): UrlMarkerRun {
-  return { start: -1, end: -1, ats: [], schemes: [], questions: [], hashes: [] };
+  return { start: -1, end: -1, ats: [], firstScheme: Number.POSITIVE_INFINITY, questions: [], hashes: [] };
+}
+
+/** Whether a `://` with a valid or overlong scheme before it stands at `index`. */
+function isUrlSchemeEnd(text: string, index: number): boolean {
+  if (!text.startsWith('://', index)) {
+    return false;
+  }
+  const scheme = readUrlScheme(text, index);
+  return scheme.valid || scheme.overlong;
 }
 
 /** The cached whitespace-delimited run containing `index`. */
@@ -971,7 +981,7 @@ function urlMarkerRun(text: string, index: number, cache: UrlMarkerRun): UrlMark
   }
   let end = start;
   const ats: number[] = [];
-  const schemes: number[] = [];
+  let firstScheme = Number.POSITIVE_INFINITY;
   const questions: number[] = [];
   const hashes: number[] = [];
   while (end < text.length && !isAssignmentWhitespace(text.charAt(end))) {
@@ -982,15 +992,15 @@ function urlMarkerRun(text: string, index: number, cache: UrlMarkerRun): UrlMark
       questions.push(end);
     } else if (character === '#') {
       hashes.push(end);
-    } else if (character === ':' && text.startsWith('://', end)) {
-      schemes.push(end);
+    } else if (firstScheme > end && isUrlSchemeEnd(text, end)) {
+      firstScheme = end;
     }
     end += 1;
   }
   cache.start = start;
   cache.end = end;
   cache.ats = ats;
-  cache.schemes = schemes;
+  cache.firstScheme = firstScheme;
   cache.questions = questions;
   cache.hashes = hashes;
   return cache;
@@ -1047,39 +1057,19 @@ function isQueryCredentialName(name: string): boolean {
   return QUERY_CREDENTIAL_NAMES.has(last);
 }
 
+/** The last of the ascending `positions` below `limit`, or -1. */
+function lastBelow(positions: readonly number[], limit: number): number {
+  return positions[countBelow(positions.length, limit, (index) => positions[index] ?? 0) - 1] ?? -1;
+}
+
 /**
- * Whether `marker` stands in the query of a URL in `run`. The query begins at
- * the first `?` after the scheme of the URL that owns it, has an authority
- * before it and ends at `#`.
- *
- * The scheme is read before the query and not before the marker: a `://`
- * inside a query value is no scheme, so the query of a URL that holds another
- * URL in one of its values is the query of the outer URL. A scheme past its
- * bound counts as a scheme, so a query value behind it is still hidden.
+ * Whether `marker` stands in the query of a URL in `run`: a `?` stands at or
+ * before it with no `#` between them, and the first scheme of the run stands
+ * before that `?`. What a query value holds makes no difference.
  */
-function isInUrlQuery(text: string, marker: number, run: UrlMarkerRun): boolean {
-  const questionCount = countBelow(run.questions.length, marker + 1, (index) => run.questions[index] ?? 0);
-  const question = questionCount === 0 ? undefined : run.questions[questionCount - 1];
-  if (question === undefined) {
-    return false;
-  }
-  const schemeCount = countBelow(run.schemes.length, question - 2, (index) => run.schemes[index] ?? 0);
-  if (schemeCount === 0) {
-    return false;
-  }
-  const scheme = run.schemes[schemeCount - 1] ?? 0;
-  const urlScheme = readUrlScheme(text, scheme);
-  if (!urlScheme.valid && !urlScheme.overlong) {
-    return false;
-  }
-  const authority = scheme + 3;
-  const firstQuery = countBelow(run.questions.length, authority, (index) => run.questions[index] ?? 0);
-  const query = run.questions[firstQuery];
-  if (query === undefined || query > marker || query <= authority) {
-    return false;
-  }
-  const firstHash = countBelow(run.hashes.length, query + 1, (index) => run.hashes[index] ?? 0);
-  return (run.hashes[firstHash] ?? Number.POSITIVE_INFINITY) > marker;
+function isInUrlQuery(marker: number, run: UrlMarkerRun): boolean {
+  const question = lastBelow(run.questions, marker + 1);
+  return question > lastBelow(run.hashes, marker) && run.firstScheme < question;
 }
 
 const MAX_AUTHORIZATION_VALUE_LENGTH = 4096;
@@ -1283,7 +1273,7 @@ function credentialUrlStep(text: string, match: RuleMatch, runCache: UrlMarkerRu
 /** Decides what one URL query marker does, replacing only a credential value. */
 function queryCredentialStep(text: string, match: RuleMatch, runCache: UrlMarkerRun): RuleStep {
   const run = urlMarkerRun(text, match.start, runCache);
-  if (!isInUrlQuery(text, match.start, run)) {
+  if (!isInUrlQuery(match.start, run)) {
     return skipStep(match);
   }
   const name = readQueryName(text, match.start + 1);

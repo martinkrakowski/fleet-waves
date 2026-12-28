@@ -1421,6 +1421,52 @@ describe('orchestrator redaction', () => {
     }
   });
 
+  it('redacts a query credential of an outer URL whatever stands before a later URL marker', () => {
+    for (const [before, name] of [
+      ['https://e.test/p?a=1://x?', 'sig'],
+      ['https://e.test/p?a=1&t=12://3?x=1&', 'sig'],
+      ['https://e.test/p?next=x://?a=1&', 'sig'],
+      ['https://e.test/p?next=://h/p?a=1&', 'code'],
+    ] as const) {
+      expect(redactOrchestratorText(`${before}${name}=${querySecret}`, 4096)).toEqual({
+        text: `${before}${name}=${queryMarker}`,
+        redactions: 1,
+        truncated: false,
+      });
+    }
+  });
+
+  it('never shows a query credential for any outer URL, inner value and position', () => {
+    const longScheme = 'part.'.repeat(14);
+    const outers = ['https://e.test/p', 'https://e.test', '1https://e.test/p', `${longScheme}://e.test/p`];
+    const inners = [
+      'https://inner.test/p',
+      '://inner.test/p',
+      '12://inner.test/p',
+      'x://',
+      '://',
+      `${longScheme}://inner.test/p`,
+      'https://inner.test/p?next=https://deep.test/p',
+      'https://inner.test/p?next=12://deep.test/p',
+    ];
+    const named = `sig=${querySecret}`;
+    for (const outer of outers) {
+      for (const inner of inners) {
+        for (const url of [
+          `${outer}?${named}&next=${inner}`,
+          `${outer}?next=${inner}&${named}`,
+          `${outer}?next=${inner}?${named}`,
+          `${outer}?next=${inner}?a=1&${named}`,
+          `${outer}?next=${inner}&${named}&last=1`,
+        ]) {
+          const result = redactOrchestratorText(`before ${url} after`, 65_536);
+          expect(result.text, url).not.toContain(querySecret);
+          expect(result.text, url).toBe(`before ${url.replace(querySecret, queryMarker)} after`);
+        }
+      }
+    }
+  });
+
   it('keeps a long credential-free URL and the text around it', () => {
     const path = 'segment/'.repeat(18);
     const url = `https://example.test/${path}?keep=1`;
@@ -1502,9 +1548,17 @@ describe('orchestrator redaction', () => {
       truncated: false,
     });
 
-    const longName = `${'x'.repeat(1025)}sig`;
+    // The slashes keep the name out of the assignment rules, which have a bound of their own.
+    const exactName = `${'x/'.repeat(510)}-sig`;
+    expect(exactName).toHaveLength(1024);
+    expect(redactOrchestratorText(`https://example.test/p?${exactName}=short&keep=1`, 65_536)).toEqual({
+      text: `https://example.test/p?${exactName}=${queryMarker}&keep=1`,
+      redactions: 1,
+      truncated: false,
+    });
+    const longName = `x${exactName}`;
     expect(redactOrchestratorText(`https://example.test/p?${longName}=short`, 65_536)).toEqual({
-      text: expect.stringMatching(/^\[redacted:[a-z-]+\]$/) as string,
+      text: queryMarker,
       redactions: 1,
       truncated: false,
     });
