@@ -304,6 +304,28 @@ describe('malformed refusals', () => {
     expectMalformed(rawEntry({ entryId: id, supersedes: id }), 'MergeQueueEntry cannot supersede itself');
   });
 
+  it('accepts adopt and rejects an unknown enqueuedBy value', () => {
+    const result = readMergeQueueEntryRecord(rawEntry({ enqueuedBy: 'adopt', supersedes: null }));
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.record.enqueuedBy).toBe('adopt');
+    }
+    expectMalformed(
+      rawEntry({ enqueuedBy: 'op' }),
+      'MergeQueueEntry enqueuedBy must be conductor, cli, update or adopt',
+    );
+  });
+
+  it('rejects a missing or wrong-typed enqueuedBy', () => {
+    const missing = rawEntry();
+    delete missing.enqueuedBy;
+    expectMalformed(missing, 'MergeQueueEntry must have exactly the v1 entry keys');
+    expectMalformed(
+      rawEntry({ enqueuedBy: 7 }),
+      'MergeQueueEntry enqueuedBy must be conductor, cli, update or adopt',
+    );
+  });
+
   it('refuses parked without a park reason and dropped without a drop reason', () => {
     expectMalformed(
       rawEntry({ state: 'parked', reason: 'not-a-park-reason' }),
