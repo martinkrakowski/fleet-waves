@@ -1,10 +1,10 @@
-// Handlers of the two /runner routes as plain functions over decoded input. The runner guard has
+// Handlers of the /runner routes as plain functions over decoded input. The runner guard has
 // already authenticated the request, so these only validate the body and act on the lease store.
 // Every refusal is a fixed status; nothing in a response echoes request content.
 import { decodeJobProtocolFrame, type JobProtocolFrame } from "@fleet/hostd-protocol";
 
 import { RUNNER_ID_PATTERN, type RunnerIdentity } from "./runner-credentials.js";
-import { getLeaseStore, readPullVerbs, type BatchFrame } from "./runner-leases.js";
+import { getLeaseStore, readPullVerbs, RESERVED_JOB_IDS, type BatchFrame, type LateResultClaim } from "./runner-leases.js";
 import { getRunnerLivenessStore } from "./runner-liveness.js";
 
 export const MAX_FRAME_LINES = 4096;
@@ -12,9 +12,11 @@ export const MAX_FRAME_LINES = 4096;
 export type RouteAnswer =
   | { readonly status: 200; readonly body: string; readonly contentType: string }
   | { readonly status: 204 }
-  | { readonly status: 400 | 401 | 409 | 413 };
+  | { readonly status: 400 | 401 | 404 | 409 | 413 | 503 };
 
 const BAD: RouteAnswer = { status: 400 };
+const OK: RouteAnswer = { status: 200, contentType: "application/json", body: "{}" };
+const RESULT_KEYS: readonly string[] = ["v", "jobId", "leaseId", "epoch", "result"];
 
 function parseJson(text: string): unknown {
   try {
@@ -48,6 +50,48 @@ export function handlePull(identity: RunnerIdentity, raw: Buffer | undefined): R
     return { status: 204 };
   }
   return { status: 200, contentType: "application/x-ndjson", body: frames.map((frame) => `${JSON.stringify(frame)}\n`).join("") };
+}
+
+/** One exact-key read of the result body; ids, epoch and result are decoded once by acceptLateResult. */
+function readResultClaim(raw: Buffer | undefined): LateResultClaim | null {
+  if (raw === undefined || raw.byteLength === 0) {
+    return null;
+  }
+  const body = parseJson(raw.toString("utf8"));
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return null;
+  }
+  if (Object.keys(body).length !== RESULT_KEYS.length || !RESULT_KEYS.every((key) => Object.hasOwn(body, key))) {
+    return null;
+  }
+  const record = body as Record<string, unknown>;
+  if (record.v !== 1 || RESERVED_JOB_IDS.has(record.jobId) || RESERVED_JOB_IDS.has(record.leaseId)) {
+    return null;
+  }
+  return { jobId: record.jobId, leaseId: record.leaseId, epoch: record.epoch, result: record.result };
+}
+
+/** POST /runner/v1/results: one result for a lane start granted to this runner; answers only a fixed status. */
+export function handleResult(identity: RunnerIdentity, raw: Buffer | undefined): RouteAnswer {
+  const claim = readResultClaim(raw);
+  if (claim === null) {
+    return BAD;
+  }
+  const answer = getLeaseStore().acceptLateResult(identity, claim);
+  switch (answer) {
+    case "ok":
+      return OK;
+    case "invalid":
+      return BAD;
+    case "unknown":
+      return { status: 404 };
+    case "stale":
+      return { status: 409 };
+    case "busy":
+    case "full":
+    case "unsaved":
+      return { status: 503 };
+  }
 }
 
 type RunnerFrame = Extract<JobProtocolFrame, { type: "log.chunk" | "artifact" | "lease.renew" }>;
