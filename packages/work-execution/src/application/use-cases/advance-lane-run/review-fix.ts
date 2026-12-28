@@ -2650,6 +2650,30 @@ async function fixPreparePriorSourceStep(shared: FixPrepareWired): Promise<FixPr
 }
 
 /**
+ * The in-scope serious findings of one stored review, with its in-scope minors
+ * beside them. Refusals and walks count `serious` only; with unknown changed
+ * paths no minor is handed over. `inScopeFindingsOf` is called once.
+ */
+async function scopedHandoverFindingsOf(
+  ctx: AdvanceStepContext,
+  prior: AttemptRecord,
+  headCommit: string,
+  findings: readonly ReviewRequestFinding[],
+  changed: readonly string[] | null,
+): Promise<{ readonly serious: readonly ReviewRequestFinding[]; readonly minors: readonly ReviewRequestFinding[] }> {
+  const serious = findings.filter((finding) => finding.severity === 'blocker' || finding.severity === 'major');
+  if (serious.length === 0) {
+    return { serious: [], minors: [] };
+  }
+  const minors = changed === null ? [] : findings.filter((finding) => finding.severity === 'minor');
+  const inScope = await inScopeFindingsOf(ctx, prior, headCommit, [...serious, ...minors], changed);
+  return {
+    serious: inScope.filter((finding) => finding.severity === 'blocker' || finding.severity === 'major'),
+    minors: inScope.filter((finding) => finding.severity === 'minor'),
+  };
+}
+
+/**
  * The round-0 prior of a normalized first-pass collect refusal: its attempt has no artifacts, but its worktree
  * was normalized, so the refusal is the handover source. Null unless the run's failure is such a refusal.
  */
@@ -2736,12 +2760,13 @@ function preMergeHoldOwnerOf(
 }
 
 /**
- * The in-scope blocking findings of the latest pre-merge receipt at the prior's exact head: the receipt
- * the merge hold failed on, whether the conductor requested it or an operator recorded it. An outside
- * minor-only fail hands over its minor and nit findings instead, all of them when no minor is in scope. The
- * receipt is read by the rule of the merge hold (`decideStoredReviewOutcome`): one that its own step passed by its
- * scope is no failed receipt. Without a failed receipt there is nothing to hand over, so the prepare refuses rather
- * than spend a round on a brief that names no finding.
+ * The in-scope serious findings of the latest pre-merge receipt at the prior's exact head, with their
+ * in-scope minors beside them: the receipt the merge hold failed on, whether the conductor requested it or
+ * an operator recorded it. An outside minor-only fail hands over its minor and nit findings instead, all
+ * of them when no minor is in scope. The receipt is read by the rule of the merge hold
+ * (`decideStoredReviewOutcome`): one that its own step passed by its scope is no failed receipt. Without
+ * a failed receipt there is nothing to hand over, so the prepare refuses rather than spend a round on a
+ * brief that names no finding.
  */
 async function preMergeReviewFindings(
   shared: FixPrepareWired,
@@ -2769,19 +2794,26 @@ async function preMergeReviewFindings(
     const detail = found.outcome === 'unavailable' ? 'prepare-review-receipt-unavailable' : 'prepare-no-review-findings';
     return { status: 'refused', result: await shared.refuse('prepare-refused', detail) };
   }
-  const toFix = found.receipt.findings.filter(
-    (finding) => outsideMinor || finding.severity === 'blocker' || finding.severity === 'major',
-  );
-  let inScope = await inScopeFindingsOf(shared.ctx, prior, headCommit, toFix, changed);
-  // An outside fail asked for this round: when the changed-path scope leaves nothing, hand over what was
-  // recorded rather than park a run whose findings never blocked.
-  if (outsideMinor && !inScope.some((finding) => finding.severity === 'minor')) {
-    inScope = toFix.filter((finding) => finding.state !== 'out-of-scope');
+  if (outsideMinor) {
+    const toFix = found.receipt.findings;
+    let inScope = await inScopeFindingsOf(shared.ctx, prior, headCommit, toFix, changed);
+    // An outside fail asked for this round: when the changed-path scope leaves nothing, hand over what was
+    // recorded rather than park a run whose findings never blocked.
+    if (!inScope.some((finding) => finding.severity === 'minor')) {
+      inScope = toFix.filter((finding) => finding.state !== 'out-of-scope');
+    }
+    if (inScope.length === 0) {
+      return { status: 'refused', result: await shared.refuse('no-in-scope-findings') };
+    }
+    return { status: 'ok', value: handoverFindingsOf({ findings: inScope }) };
   }
-  if (inScope.length === 0) {
+  const { serious, minors } = await scopedHandoverFindingsOf(
+    shared.ctx, prior, headCommit, found.receipt.findings, changed,
+  );
+  if (serious.length === 0) {
     return { status: 'refused', result: await shared.refuse('no-in-scope-findings') };
   }
-  return { status: 'ok', value: handoverFindingsOf({ findings: inScope }) };
+  return { status: 'ok', value: handoverFindingsOf({ findings: [...serious, ...minors] }) };
 }
 
 /**
@@ -2790,7 +2822,8 @@ async function preMergeReviewFindings(
  * the newest candidate whose receipt is found and has at least one blocker or
  * major. The step result decides that it failed, never the receipt's verdict
  * word. If those findings are all out of scope, refuse no-in-scope-findings
- * and do not continue to older candidates.
+ * and do not continue to older candidates. In-scope minors of that receipt
+ * join the serious findings in the handover.
  */
 async function acceptHeadReviewFindings(
   shared: FixPrepareWired,
@@ -2816,28 +2849,27 @@ async function acceptHeadReviewFindings(
     if (found === null || found.findings.length === 0) {
       continue;
     }
-    // Only blocking findings populate the fix round; minors are carried, never
-    // fixed here.
-    const blocking = found.findings.filter(
-      (finding) => finding.severity === 'blocker' || finding.severity === 'major',
-    );
-    if (blocking.length === 0) {
+    if (!found.findings.some((finding) => finding.severity === 'blocker' || finding.severity === 'major')) {
       continue;
     }
-    const inScope = await inScopeFindingsOf(shared.ctx, prior, prior.artifacts?.headCommit ?? '', blocking, changed);
+    const { serious, minors } = await scopedHandoverFindingsOf(
+      shared.ctx, prior, prior.artifacts?.headCommit ?? '', found.findings, changed,
+    );
     // The newest failed review decides: with no in-scope blocking finding,
     // refuse rather than reach back to an older one.
-    return inScope.length > 0
-      ? { status: 'ok', value: handoverFindingsOf({ findings: inScope }) }
-      : { status: 'refused', result: await shared.refuse('no-in-scope-findings') };
+    if (serious.length === 0) {
+      return { status: 'refused', result: await shared.refuse('no-in-scope-findings') };
+    }
+    return { status: 'ok', value: handoverFindingsOf({ findings: [...serious, ...minors] }) };
   }
   return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-no-review-findings') };
 }
 
 /**
- * The in-scope blocking findings of the review kind other than `step`, when its latest result at the
- * prior's exact head is a failure too. A missing, unread or passed review, or one of another head, adds
- * nothing: the next review of the head still finds what is left out here.
+ * The in-scope serious findings of the review kind other than `step`, when its latest result at the
+ * prior's exact head is a failure too, with their in-scope minors beside them. A missing, unread or
+ * passed review, or one of another head, adds nothing: the next review of the head still finds what is
+ * left out here.
  */
 async function otherFailedReviewFindings(
   shared: FixPrepareWired,
@@ -2855,10 +2887,10 @@ async function otherFailedReviewFindings(
     return [];
   }
   const receipt = await candidateReceiptOf(shared.ctx, prior, other, shared.gathered.attemptRecords);
-  const blocking = (receipt?.findings ?? []).filter(
-    (finding) => finding.severity === 'blocker' || finding.severity === 'major',
+  const { serious, minors } = await scopedHandoverFindingsOf(
+    shared.ctx, prior, prior.artifacts.headCommit, receipt?.findings ?? [], changed,
   );
-  return inScopeFindingsOf(shared.ctx, prior, prior.artifacts.headCommit, blocking, changed);
+  return serious.length > 0 ? [...serious, ...minors] : [];
 }
 
 /**
@@ -2894,18 +2926,21 @@ async function keyedReviewFindings(
   if (found.outcome !== 'found') {
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-review-receipt-unavailable') };
   }
-  // RV3: only the receipt's blocking findings populate the fix round.
-  const blocking = found.receipt.findings.filter(
-    (finding) => finding.severity === 'blocker' || finding.severity === 'major',
+  // RV3: serious findings decide refusals; in-scope minors of the same receipt
+  // hand over beside them.
+  const { serious, minors } = await scopedHandoverFindingsOf(
+    shared.ctx, prior, prior.artifacts.headCommit, found.receipt.findings, changed,
   );
-  const inScope = await inScopeFindingsOf(shared.ctx, prior, prior.artifacts.headCommit, blocking, changed);
   const parsed = parseLaneRunKey(failureKey);
   const step = parsed !== null && parsed.kind === 'step' && parsed.step === 'brief-check' ? 'brief-check' : 'code-review';
   const others = await otherFailedReviewFindings(shared, prior, entries, step, changed);
-  if (blocking.length > 0 && inScope.length === 0 && others.length === 0) {
+  const hasSerious = found.receipt.findings.some(
+    (finding) => finding.severity === 'blocker' || finding.severity === 'major',
+  );
+  if (hasSerious && serious.length === 0 && others.length === 0) {
     return { status: 'refused', result: await shared.refuse('no-in-scope-findings') };
   }
-  return { status: 'ok', value: handoverFindingsOf({ findings: [...inScope, ...others] }) };
+  return { status: 'ok', value: handoverFindingsOf({ findings: [...serious, ...minors, ...others] }) };
 }
 
 /**
@@ -3191,8 +3226,8 @@ async function fixPrepareGatePredicatesStep(
  * stops at the first candidate whose receipt carries at least one in-scope
  * finding. Of a receipt that reads as passed (`decideStoredReviewOutcome`), only the
  * minors and nits count: a blocking finding its step cleared is not a required fix.
- * When the other review kind failed at the same head too, its blocking findings
- * join. No new refusals: a missing or unreadable receipt, a receipt with
+ * When the other review kind failed at the same head too, its serious findings
+ * and their in-scope minors join. No new refusals: a missing or unreadable receipt, a receipt with
  * no findings or a receipt whose findings are all out of scope simply adds
  * nothing — the gate's own deltas still make the brief.
  */
@@ -3271,12 +3306,16 @@ async function fixPrepareProofCommandsStep(
     return { status: 'refused', result: await shared.refuse('prepare-refused', 'prepare-acceptance-spec-invalid') };
   }
   const head = context.prior.artifacts?.headCommit;
+  const serious = findings.filter((finding) => finding.severity === 'blocker' || finding.severity === 'major');
+  const findingFiles = (serious.length > 0 ? serious : findings).flatMap((finding) =>
+    finding.filePath === null ? [] : [finding.filePath],
+  );
   return {
     status: 'ok',
     value: fixProofCommandsOf({
       commands: spec.value.getCommands().map((command) => command.argv),
       failingFiles: gate.failingFiles,
-      findingFiles: findings.flatMap((finding) => (finding.filePath === null ? [] : [finding.filePath])),
+      findingFiles,
       ownedPaths: manifestOwnedPathsOf(manifest),
       changedFiles: await context.changedPaths(),
       trackedFiles: head === undefined ? null : await trackedPathsOf(shared.ctx, context.prior, head),
