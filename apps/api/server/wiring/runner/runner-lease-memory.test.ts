@@ -370,6 +370,19 @@ describe("LeaseStore whose memory is missing or unreadable", () => {
     }
   });
 
+  it("accepts jobs a memory time after the file was set aside, however late the store was built", () => {
+    damage();
+    expect(restart().recovered).toBe(true);
+    clock += 23 * 3_600_000;
+    const store = restart();
+    expect(store.enqueue(A, spec())).toEqual({ ok: false, reason: "stale-epoch" });
+    clock += 3_600_000 - 1;
+    expect(store.enqueue(A, spec())).toEqual({ ok: false, reason: "stale-epoch" });
+    clock += 1;
+    expect(store.recovered).toBe(false);
+    expect(granted(store).epoch).toBe(1);
+  });
+
   it("is not durable and saves nothing when the memory cannot be loaded", () => {
     granted(restart());
     chmodSync(memoryDir(), 0o750);

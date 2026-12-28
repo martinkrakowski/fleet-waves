@@ -105,10 +105,12 @@ export interface RunnerMemory {
 
 /**
  * `recovered` is true when an unreadable file was moved aside, now or less than JOB_MEMORY_MS ago: what
- * the memory does not hold may still have happened. `ok: false` means that the file or its directory cannot be used at all: the caller keeps no memory.
+ * the memory does not hold may still have happened, until `recoveredUntil`, JOB_MEMORY_MS after the
+ * youngest such file was moved aside. `ok: false` means that the file or its directory cannot be used at all: the caller keeps no memory.
  */
 export type RunnerMemoryLoadResult =
-  | { readonly ok: true; readonly memory: RunnerMemory; readonly recovered: boolean }
+  | { readonly ok: true; readonly memory: RunnerMemory; readonly recovered: false }
+  | { readonly ok: true; readonly memory: RunnerMemory; readonly recovered: true; readonly recoveredUntil: number }
   | { readonly ok: false };
 
 export interface RunnerMemoryFileOptions {
@@ -305,7 +307,20 @@ function isMissing(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === "ENOENT";
 }
 
-type FileRead = { readonly kind: "missing" } | { readonly kind: "bad" } | { readonly kind: "ok"; readonly bytes: Buffer };
+/** `bad` is a file whose content or kind is wrong; `failed` is an error that tells nothing about the file. */
+type FileRead = { readonly kind: "missing" | "bad" | "failed" } | { readonly kind: "ok"; readonly bytes: Buffer };
+
+/** What an error of open or read means: only a path that is there and no regular file, a link for one, is `bad`. */
+function readFailure(filePath: string, error: unknown): FileRead {
+  if (isMissing(error)) {
+    return { kind: "missing" };
+  }
+  try {
+    return { kind: lstatSync(filePath).isFile() ? "failed" : "bad" };
+  } catch {
+    return { kind: "failed" };
+  }
+}
 
 function readFileBytes(filePath: string): FileRead {
   let fd: number | null = null;
@@ -331,7 +346,7 @@ function readFileBytes(filePath: string): FileRead {
     }
     return total > MAX_MEMORY_FILE_BYTES ? { kind: "bad" } : { kind: "ok", bytes: buffer.subarray(0, total) };
   } catch (error: unknown) {
-    return isMissing(error) ? { kind: "missing" } : { kind: "bad" };
+    return readFailure(filePath, error);
   } finally {
     if (fd !== null) {
       closeQuietly(fd);
@@ -347,22 +362,23 @@ function recover(dir: string, filePath: string, now: number): RunnerMemoryLoadRe
   } catch {
     return { ok: false };
   }
-  return { ok: true, memory: emptyRunnerMemory(), recovered: true };
+  return { ok: true, memory: emptyRunnerMemory(), recovered: true, recoveredUntil: now + JOB_MEMORY_MS };
 }
 
-/** Whether a file was set aside less than JOB_MEMORY_MS ago. A name without a time is judged by the change time of the file; a time in the future counts as recent. */
-function hasRecentAside(dir: string, now: number): boolean {
+/**
+ * JOB_MEMORY_MS after the youngest file was set aside, or 0 without one. A name without a time is judged by the change
+ * time of the file; a time in the future, or a directory that cannot be read, counts as now.
+ */
+function recoveredUntil(dir: string, now: number): number {
   try {
-    return readdirSync(dir).some((name) => {
-      if (!name.startsWith(ASIDE_PREFIX)) {
-        return false;
-      }
+    const times = readdirSync(dir).filter((name) => name.startsWith(ASIDE_PREFIX)).map((name) => {
       const written = ASIDE_TIME.exec(name.slice(ASIDE_PREFIX.length))?.[1];
       const at = written === undefined ? lstatSync(join(dir, name)).ctimeMs : Number(written);
-      return now - at < JOB_MEMORY_MS;
+      return Math.min(at, now) + JOB_MEMORY_MS;
     });
+    return Math.max(0, ...times);
   } catch {
-    return true;
+    return now + JOB_MEMORY_MS;
   }
 }
 
@@ -493,15 +509,19 @@ export function createRunnerMemoryFile(options: RunnerMemoryFileOptions): Runner
         return { ok: true, memory: emptyRunnerMemory(), recovered: false };
       }
       const read = readFileBytes(filePath);
-      const memory = read.kind === "ok" ? decodeFile(read.bytes) : null;
-      if (read.kind !== "missing" && memory === null) {
-        return recover(dir, filePath, now());
+      if (read.kind === "failed") {
+        return { ok: false };
       }
-      return {
-        ok: true,
-        memory: memory === null ? emptyRunnerMemory() : normalizeMemory(memory, now()),
-        recovered: hasRecentAside(dir, now()),
-      };
+      const memory = read.kind === "ok" ? decodeFile(read.bytes) : null;
+      const at = now();
+      if (read.kind !== "missing" && memory === null) {
+        return recover(dir, filePath, at);
+      }
+      const known = memory === null ? emptyRunnerMemory() : normalizeMemory(memory, at);
+      const until = recoveredUntil(dir, at);
+      return at < until
+        ? { ok: true, memory: known, recovered: true, recoveredUntil: until }
+        : { ok: true, memory: known, recovered: false };
     },
     save(memory: RunnerMemory): boolean {
       const decoded = decodeRoot({ ...memory, v: MEMORY_VERSION });

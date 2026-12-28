@@ -341,7 +341,7 @@ export class LeaseStore {
       return;
     }
     this.memory = options.memory ?? null;
-    this.recoveredUntil = loaded.recovered ? this.now() + JOB_MEMORY_MS : 0;
+    this.recoveredUntil = loaded.recovered ? loaded.recoveredUntil : 0;
     this.loadMemory(loaded.memory);
   }
 

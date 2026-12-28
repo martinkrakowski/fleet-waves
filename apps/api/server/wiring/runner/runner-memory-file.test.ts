@@ -39,6 +39,9 @@ const seam = vi.hoisted(() => ({
   steps: [] as string[],
   failAt: 0,
   before: null as (() => void) | null,
+  /** The error that opening or reading the memory file itself meets. */
+  openError: null as string | null,
+  readError: null as string | null,
 }));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
@@ -75,7 +78,14 @@ vi.mock("node:fs", async (importOriginal) => {
     step("rename");
     actual.renameSync(from, to);
   };
-  return { ...actual, fchmodSync, writeSync, fsyncSync, closeSync, renameSync };
+  const refuse = (code: string): never => {
+    throw Object.assign(new Error(`simulated ${code}`), { code });
+  };
+  const openSync: typeof actual.openSync = (path, flags, mode) =>
+    seam.openError !== null && String(path).endsWith("memory.json") ? refuse(seam.openError) : actual.openSync(path, flags, mode);
+  const readSync = ((fd: number, buffer: Buffer, offset: number, length: number, position: number | null) =>
+    seam.readError === null ? actual.readSync(fd, buffer, offset, length, position) : refuse(seam.readError)) as typeof actual.readSync;
+  return { ...actual, openSync, readSync, fchmodSync, writeSync, fsyncSync, closeSync, renameSync };
 });
 
 /** What a save does once its directory is prepared. */
@@ -84,13 +94,14 @@ const RENAME_AT = 5;
 const LAST_FLUSH_AT = 6;
 
 const CLOCK = 1_700_000_000_000;
+const HOUR = 3_600_000;
 const clock = (): number => CLOCK;
 
 let dir: string;
 const memoryDir = (): string => join(dir, "runner-state");
 const memoryPath = (): string => join(memoryDir(), "memory.json");
 const adapter = (now: () => number = clock) => createRunnerMemoryFile({ stateDir: dir, now });
-const recoveredEmpty = { ok: true, memory: emptyRunnerMemory(), recovered: true } as const;
+const recoveredEmpty = { ok: true, memory: emptyRunnerMemory(), recovered: true, recoveredUntil: CLOCK + JOB_MEMORY_MS } as const;
 const emptyLoad = { ok: true, memory: emptyRunnerMemory(), recovered: false } as const;
 
 function grant(jobId: string, at: number, epoch = 1): RunnerMemoryGrant {
@@ -145,6 +156,8 @@ beforeEach(() => {
   seam.steps = [];
   seam.failAt = 0;
   seam.before = null;
+  seam.openError = null;
+  seam.readError = null;
 });
 afterEach(() => {
   try {
@@ -390,7 +403,7 @@ describe("createRunnerMemoryFile", () => {
 
     // The adapter still works once a valid file is written again.
     expect(file.save(validFile())).toBe(true);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true, recoveredUntil: CLOCK + JOB_MEMORY_MS });
   });
 
   it("moves a damaged file aside and starts empty", () => {
@@ -402,7 +415,7 @@ describe("createRunnerMemoryFile", () => {
     expect(() => lstatSync(memoryPath())).toThrow();
     // Not a constant empty store: a subsequent save is readable.
     expect(file.save(validFile())).toBe(true);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true, recoveredUntil: CLOCK + JOB_MEMORY_MS });
   });
 
   it("answers not ok and leaves the damaged file when it cannot be moved aside", () => {
@@ -489,7 +502,7 @@ describe("createRunnerMemoryFile", () => {
     expect(asides().length).toBe(1);
     expect(readFileSync(join(memoryDir(), asides()[0]!), "utf8").length).toBe(big.length);
     expect(file.save(validFile())).toBe(true);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true, recoveredUntil: CLOCK + JOB_MEMORY_MS });
   });
 
   it("recovers the whole file when text does not parse, a field is missing or a value has a wrong type", () => {
@@ -517,7 +530,7 @@ describe("createRunnerMemoryFile", () => {
       expect(asides().length).toBeGreaterThan(0);
     }
     put(valid);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true, recoveredUntil: CLOCK + JOB_MEMORY_MS });
   });
 
   it("recovers a file with an unknown key at any level", () => {
@@ -536,7 +549,7 @@ describe("createRunnerMemoryFile", () => {
       expect(file.load()).toEqual(recoveredEmpty);
     }
     put(valid);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true, recoveredUntil: CLOCK + JOB_MEMORY_MS });
   });
 
   it("recovers reserved keys as keys and as job ids", () => {
@@ -557,7 +570,7 @@ describe("createRunnerMemoryFile", () => {
       expect(file.load()).toEqual(recoveredEmpty);
     }
     put(valid);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true, recoveredUntil: CLOCK + JOB_MEMORY_MS });
   });
 
   it("recovers an array-like object where a list belongs", () => {
@@ -573,7 +586,7 @@ describe("createRunnerMemoryFile", () => {
       expect(file.load()).toEqual(recoveredEmpty);
     }
     put(valid);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true, recoveredUntil: CLOCK + JOB_MEMORY_MS });
   });
 
   it("recovers a file whose version is not known", () => {
@@ -584,7 +597,7 @@ describe("createRunnerMemoryFile", () => {
       expect(file.load()).toEqual(recoveredEmpty);
     }
     put(valid);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true, recoveredUntil: CLOCK + JOB_MEMORY_MS });
   });
 
   it("recovers a file with an entry past the entry limits", () => {
@@ -602,7 +615,7 @@ describe("createRunnerMemoryFile", () => {
       expect(file.load()).toEqual(recoveredEmpty);
     }
     put({ v: MEMORY_VERSION, ...validFile() });
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true, recoveredUntil: CLOCK + JOB_MEMORY_MS });
   });
 
   it("answers recovered while a file set aside is recent, with or without a new file", () => {
@@ -615,7 +628,7 @@ describe("createRunnerMemoryFile", () => {
     expect(later(JOB_MEMORY_MS - 1).load()).toEqual(recoveredEmpty);
     expect(later(JOB_MEMORY_MS).load()).toEqual(emptyLoad);
     expect(later(1).save(validFile())).toBe(true);
-    expect(later(1).load()).toEqual({ ok: true, memory: validFile(), recovered: true });
+    expect(later(1).load()).toEqual({ ok: true, memory: validFile(), recovered: true, recoveredUntil: CLOCK + JOB_MEMORY_MS });
     expect(later(JOB_MEMORY_MS).load()).toMatchObject({ ok: true, recovered: false });
     expect(asides()).toEqual([aside]);
   });
@@ -635,6 +648,30 @@ describe("createRunnerMemoryFile", () => {
     expect(load("memory.json.unreadable-by-hand", Date.now())).toBe(true);
     expect(load("memory.json.unreadable-by-hand", Date.now() + 2 * JOB_MEMORY_MS)).toBe(false);
     expect(load("memory.json.other", Date.now())).toBe(false);
+  });
+
+  it("counts the memory time from the youngest file set aside", () => {
+    mkdirSync(memoryDir(), { mode: 0o700 });
+    for (const age of [23, 5, 30]) {
+      writeFileSync(join(memoryDir(), `memory.json.unreadable-${CLOCK - age * HOUR}-ab`), "x", { mode: 0o600 });
+    }
+    expect(adapter().load()).toEqual({ ...recoveredEmpty, recoveredUntil: CLOCK - 5 * HOUR + JOB_MEMORY_MS });
+    // A time in the future counts as the time of the load.
+    writeFileSync(join(memoryDir(), `memory.json.unreadable-${CLOCK + HOUR}-ab`), "x", { mode: 0o600 });
+    expect(adapter().load()).toEqual(recoveredEmpty);
+  });
+
+  it("answers not ok and leaves the file when an error tells nothing about its content", () => {
+    expect(adapter().save(validFile())).toBe(true);
+    for (const at of ["openError", "readError"] as const) {
+      for (const code of ["EMFILE", "ENFILE", "EIO", "EACCES", "EAGAIN", "EPERM"]) {
+        seam[at] = code;
+        expect(adapter().load(), `${at} ${code}`).toEqual({ ok: false });
+        seam[at] = null;
+        expect(readdirSync(memoryDir())).toEqual(["memory.json"]);
+        expect(adapter().load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+      }
+    }
   });
 
   it("answers not ok when the move aside is not flushed, and recovered at the next load", () => {
