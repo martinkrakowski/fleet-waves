@@ -335,19 +335,19 @@ link_read() {
   /bin/bash -c '
     eval "$(sed -n "/^within()/p; /^refuse()/,/^}/p; /^plain_path()/,/^}/p; /^pin()/,/^}/p; /^add_mount()/,/^}/p" "$1")"
     readlink() {
-      if [[ ${!#} == */link ]]; then
-        if [[ $how == folder ]]; then rm "$dir/link"; mkdir "$dir/link"
-        else mv "$dir" "$dir.old"; mkdir "$dir"; ln -s swapped "$dir/link"; fi
-      fi
+      case "$how $*" in
+        folder*/link) rm "$dir/link"; mkdir "$dir/link" ;;
+        parent*/link) mv "$dir" "$dir.old"; mkdir "$dir"; ln -s swapped "$dir/link" ;;
+      esac
       command readlink "$@"
     }
     how=$2 dir=$3 home=/nohome scratch=/noscratch trees=() shown=() mounts=() pins=() installing=no
     add_mount ro "$dir/link"
-    printf "%s\n" "${mounts[@]}"' x "$SCRIPT" "$1" "$T/links" > "$T/out" 2> "$T/err"
+    declare -p mounts' x "$SCRIPT" "$1" "$T/links" > "$T/out" 2> "$T/err"
   rc=$?
 }
 link_read parent
-check 'a link whose folder is replaced after the check keeps the checked target' '[ "$rc" -eq 0 ] && [ -e "$T/links.old" ] && [ "$(sed -n 2p "$T/out")" = checked ]'
+check 'a link whose folder is replaced after the check keeps the checked target' '[ "$rc" -eq 0 ] && [ -e "$T/links.old" ] && grep -qF "\"--symlink\" [1]=\"checked\"" "$T/out"'
 link_read folder
 check 'a link that became a folder after the check is refused' '[ "$rc" -eq 75 ] && [ -d "$T/links/link" ] && grep -qF "changed while it was read" "$T/err"'
 rm -rf "$T/links" "$T/links.old"
