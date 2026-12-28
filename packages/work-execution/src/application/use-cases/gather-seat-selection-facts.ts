@@ -277,6 +277,8 @@ export type GatherSeatSelectionFactsResult =
       readonly exhaustedSeatIndexes: ReadonlySet<number>;
       /** PF7: review seats with an unavailable result at this head (skipped while another seat remains). */
       readonly unavailableSeatIndexes: ReadonlySet<number>;
+      /** Review seats that gave an unusable answer at this head: chosen only when no other seat is usable. */
+      readonly unusableSeatIndexes: ReadonlySet<number>;
       /** RSF1: the subset of `unavailableSeatIndexes` that answered `seat-none`; never selected again, and a pin on one yields. */
       readonly seatNoneSeatIndexes: ReadonlySet<number>;
     }
@@ -581,9 +583,9 @@ export function laneReviewSeatOf(input: {
   const seatInput = { ...input, entries: journal };
   // RM2: seats that gave two unparseable verdicts at this head are skipped, and
   // a D10 pin on such a seat yields to the next eligible seat.
-  const spent = new Set(
-    laneRunReviewSeatUsage(journal, input.runId, input.kind, input.head12).exhaustedSeatIndexes,
-  );
+  const usage = laneRunReviewSeatUsage(journal, input.runId, input.kind, input.head12);
+  const spent = new Set(usage.exhaustedSeatIndexes);
+  const unusable = usage.unusableSeatIndexes ?? [];
   for (const index of seatIndexesOf(input.plan, input.turnedOffSeatIds)) {
     spent.add(index);
   }
@@ -598,6 +600,13 @@ export function laneReviewSeatOf(input: {
   const unavailable = new Set(availability.excludedSeatIndexes);
   const seatNone = new Set(availability.seatNoneSeatIndexes);
   const pinYields = new Set([...spent, ...seatNone]);
+  // A seat whose answer was unusable is asked again only when no other one is usable; a pin on it yields until then.
+  if (unusable.length > 0) {
+    const other = reviewSeatChoice(seatInput, new Set([...spent, ...unavailable, ...unusable]), new Set([...pinYields, ...unusable]));
+    if (other.ok) {
+      return other;
+    }
+  }
   const first = reviewSeatChoice(seatInput, new Set([...spent, ...unavailable]), pinYields);
   if (first.ok || unavailable.size === 0) {
     return first;
@@ -690,9 +699,20 @@ function lanePreMergeSeatOf(input: {
   const availability = laneRunReviewSeatAvailability(journal, input.runId, 'pre-merge', input.head12);
   const unavailable = new Set(availability.excludedSeatIndexes);
   const seatNone = new Set(availability.seatNoneSeatIndexes);
-  for (const index of seatIndexesOf(input.plan, input.turnedOffSeatIds)) {
+  // A spent seat is never asked again at this head, like one that is turned off.
+  const usage = laneRunReviewSeatUsage(journal, input.runId, 'pre-merge', input.head12);
+  for (const index of [...seatIndexesOf(input.plan, input.turnedOffSeatIds), ...usage.exhaustedSeatIndexes]) {
     unavailable.add(index);
     seatNone.add(index);
+  }
+  // A seat whose answer was unusable is asked again only when no other one is usable; a pin on it yields until then.
+  if (usage.unusableSeatIndexes !== undefined) {
+    const other = selectPreMergeSeat({
+      seats, attempts, sameFamily, excludedSeatIndexes: new Set([...unavailable, ...usage.unusableSeatIndexes]),
+    });
+    if (other.ok && (pinned === null || seatNone.has(pinned) || usage.unusableSeatIndexes.includes(pinned))) {
+      return { ok: true, seatIndex: other.seatIndex };
+    }
   }
   if (pinned !== null && !seatNone.has(pinned)) {
     const seat = seats[pinned];
@@ -981,6 +1001,7 @@ export async function gatherSeatSelectionFacts(
   let pin: SeatSelectionPin | null = null;
   let exhaustedSeatIndexes: ReadonlySet<number> = new Set();
   let unavailableSeatIndexes: ReadonlySet<number> = new Set();
+  let unusableSeatIndexes: ReadonlySet<number> = new Set();
   let seatNoneSeatIndexes: ReadonlySet<number> = new Set();
   let headReviewFail = false;
   if (request.role === 'review') {
@@ -1000,22 +1021,28 @@ export async function gatherSeatSelectionFacts(
       journal = snapshot;
     }
     if (journalWired && head12 !== null) {
-      exhaustedSeatIndexes = new Set(
-        laneRunReviewSeatUsage(journal, deps.runId!, kind, head12).exhaustedSeatIndexes,
-      );
+      const usage = laneRunReviewSeatUsage(journal, deps.runId!, kind, head12);
+      exhaustedSeatIndexes = new Set(usage.exhaustedSeatIndexes);
+      unusableSeatIndexes = new Set(usage.unusableSeatIndexes ?? []);
       const availability = laneRunReviewSeatAvailability(journal, deps.runId!, kind, head12);
       unavailableSeatIndexes = new Set(availability.excludedSeatIndexes);
       seatNoneSeatIndexes = new Set(availability.seatNoneSeatIndexes);
     }
     if (journalWired) {
       const pinned = pinnedReviewSeatIndex(journal, deps.runId!, kind);
-      if (pinned !== null && !exhaustedSeatIndexes.has(pinned) && !seatNoneSeatIndexes.has(pinned)) {
+      if (
+        pinned !== null &&
+        !exhaustedSeatIndexes.has(pinned) &&
+        !unusableSeatIndexes.has(pinned) &&
+        !seatNoneSeatIndexes.has(pinned)
+      ) {
         pin = { seatIndex: pinned, pinReason: 'recorded-fail' };
       } else if (pinned === null && head12 !== null) {
         const fact = laneRunReviewFact(journal, deps.runId!, kind, head12);
         if (
           fact.verdict === 'no-receipt' &&
-          fact.retries === 0 &&
+          (fact.retries === 0 || fact.inputUnreadable !== undefined) &&
+          fact.unusableAnswer !== true &&
           fact.seatIndex !== null &&
           !seatNoneSeatIndexes.has(fact.seatIndex)
         ) {
@@ -1140,6 +1167,7 @@ export async function gatherSeatSelectionFacts(
     pin,
     exhaustedSeatIndexes,
     unavailableSeatIndexes,
+    unusableSeatIndexes,
     seatNoneSeatIndexes,
   };
 }

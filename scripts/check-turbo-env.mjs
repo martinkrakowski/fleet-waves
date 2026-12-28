@@ -49,6 +49,9 @@ const EXTENSIONS = new Set([
 // is a review decision: if a task's result can depend on the variable, declare it in turbo.json
 // `env` instead.
 const RUNTIME_ONLY = new Set([
+  // Host agent switch that keeps and delivers the results of lane starts, read once when the pull agent
+  // starts (apps/hostd/src/pull-main.ts); a runtime setting, not a build or test input.
+  "FLEET_HOSTD_RESULT_OUTBOX",
   // API process switch that lets a named service caller answer a question, read once at start; no build or test output depends on it.
   "FLEET_API_SERVICE_ANSWERS",
   // Operator-host settings of the conductor worktree gc's grace-period reap (grace hours, bundle directory), read once when the
@@ -61,6 +64,9 @@ const RUNTIME_ONLY = new Set([
   // Operator-host switch of the base run of the changed tests, read once when the execution hosts are composed
   // (apps/cli/src/composition/work-execution-hosts.ts); a runtime setting, no build or test output depends on it.
   "FLEET_TEST_PROOF",
+  // Operator-host switch that runs the agy lanes of a guarded host as jobs, read once when the execution hosts are composed
+  // (apps/cli/src/composition/agy-lane-jobs.ts); a runtime setting, no build or test output depends on it.
+  "FLEET_DETACHED_AGY_LANES",
   // Operator-host switch of the merge train title suffix and the train's state directory, read once when the conductor is
   // composed (apps/cli/src/conductor-wiring.ts); runtime settings, not build or test inputs.
   "FLEET_TRAIN_TITLE_CODE",

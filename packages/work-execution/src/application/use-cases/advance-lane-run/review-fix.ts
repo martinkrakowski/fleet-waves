@@ -76,6 +76,7 @@ import {
 } from '../gather-seat-selection-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { AcceptanceSpec } from '../../../domain/value-objects/AcceptanceSpec.vo.js';
+import type { SameModelFamily } from '../../../domain/seat-selection.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 import {
   fixingFailureSourceOf,
@@ -142,9 +143,9 @@ function reviewSeatOf(
 }
 
 /**
- * RM2: the fact with the seat-usage fields added, only when some seat is
- * exhausted at this head; every other fact is returned as read, so the journal
- * fact's shape is untouched when no seat has given two unparseable verdicts.
+ * RM2: the fact with the seat-usage fields added, only when some seat gave an
+ * unusable answer or is exhausted at this head; every other fact is returned as
+ * read, so the journal fact's shape is untouched otherwise.
  */
 function withSeatUsage(
   fact: LaneRunReviewFact,
@@ -154,7 +155,7 @@ function withSeatUsage(
   head12: string | null,
 ): LaneRunReviewFact {
   const usage = laneRunReviewSeatUsage(entries, runId, kind, head12);
-  if (usage.exhaustedSeatIndexes.length === 0) {
+  if (usage.exhaustedSeatIndexes.length === 0 && usage.unusableSeatIndexes === undefined) {
     return fact;
   }
   return { ...fact, latestSeatIntents: usage.latestSeatIntents, exhaustedSeatIndexes: usage.exhaustedSeatIndexes };
@@ -211,6 +212,7 @@ const SECOND_REVIEW_INCONCLUSIVE_FINALS: ReadonlySet<string> = new Set([
  * head. A seat whose reviews were busy, unparseable or without a receipt may
  * be asked again under the next free retry key, up to
  * `SECOND_REVIEW_SEAT_RETRY_LIMIT` re-requests; past it the seat is spent.
+ * Among them a seat that gave no unusable answer at the head comes first.
  * The seat passes the plan's independence rule against the lane's
  * implementer models, and its model is of a different family than every
  * reviewer that gave a verdict at the head. No plan, no family comparison or
@@ -270,7 +272,28 @@ function secondReviewSeatOf(
       excluded.add(index);
     }
   }
-  const implementerModels = implementerModelsOfRecords(attemptRecords);
+  const unusable = laneRunReviewSeatUsage(entries, record.runId, 'code-review', head12).unusableSeatIndexes ?? [];
+  const pick = (skipped: Set<number>): LaneRunSeatFact =>
+    freeSecondReviewSeatOf({ plan, sameFamily, entries, record, head12, usedModels, implementerModels: implementerModelsOfRecords(attemptRecords) }, skipped);
+  const other = unusable.length === 0 ? null : pick(new Set([...excluded, ...unusable]));
+  return other?.ok === true ? other : pick(excluded);
+}
+
+/** The first seat outside `excluded` with a free key and a model of another family than every reviewer in `usedModels`. */
+function freeSecondReviewSeatOf(
+  input: {
+    readonly plan: SeatPlan;
+    readonly sameFamily: SameModelFamily;
+    readonly entries: readonly LaneRunJournalEntryRecord[];
+    readonly record: LaneRunRecord;
+    readonly head12: string;
+    readonly usedModels: readonly string[];
+    readonly implementerModels: readonly string[];
+  },
+  excluded: Set<number>,
+): LaneRunSeatFact {
+  const { plan, sameFamily, entries, record, head12, usedModels, implementerModels } = input;
+  const seats = plan.getSeats('review');
   for (let attemptNo = 0; attemptNo <= seats.length; attemptNo += 1) {
     const selected = selectReviewSeat({
       plan,
