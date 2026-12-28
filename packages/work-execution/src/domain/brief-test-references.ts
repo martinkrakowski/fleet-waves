@@ -178,6 +178,113 @@ export function requiredTestTitlesOf(brief: unknown): readonly string[] | null {
   return sections.length === 1 ? titlesInSection(lines, sections[0]!) : [];
 }
 
+// ---------------------------------------------------------------- runs of the own program
+
+/** What the real-command check needs of one read entry; the tree check's entries fit as they are. */
+export interface CommandCheckEntry {
+  readonly path: string;
+  readonly kind: 'blob' | 'tree' | 'absent' | 'unreadable' | 'oversized';
+  readonly text: string;
+}
+
+/** The words that name this repository's own program: its entry file or a program path setting. */
+const PROGRAM_WORDS = [/\bbin\.js\b/, /\bcliPath\b/, /\bcliArgv\b/] as const;
+/** The words that name a way to start a process. */
+const PROCESS_WORDS = [
+  /\bnode:child_process\b/,
+  /\bCommandExecutorPort\b/,
+  /\bspawn\b/,
+  /\bexecFile\b/,
+  /\bcliArgv\b/,
+] as const;
+
+/**
+ * The text with its line and block comments removed, one linear pass. A quote holds its own markers, so a
+ * slash pair inside a quoted string (an address, for example) starts no comment. Regular expressions and nested
+ * templates are not told apart: a wrong answer there only adds or omits advice.
+ */
+function withoutComments(text: string): string {
+  let out = '';
+  let quote = '';
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]!;
+    if (quote !== '') {
+      out += char;
+      if (char === '\\') {
+        out += text[index + 1] ?? '';
+        index += 1;
+      } else if (char === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (char === "'" || char === '"' || char === '`') {
+      quote = char;
+      out += char;
+      continue;
+    }
+    if (char === '/' && text[index + 1] === '/') {
+      const end = text.indexOf('\n', index);
+      index = (end === -1 ? text.length : end) - 1;
+      continue;
+    }
+    if (char === '/' && text[index + 1] === '*') {
+      const end = text.indexOf('*/', index + 2);
+      const stop = end === -1 ? text.length : end + 2;
+      out += text.slice(index, stop).replaceAll(/[^\n]/g, ' ');
+      index = stop - 1;
+      continue;
+    }
+    out += char;
+  }
+  return out;
+}
+
+/** Whether a text, outside its comments, names the program's entry file or path setting and a way to start a process. Pure. */
+export function startsOwnCommand(text: string): boolean {
+  const code = withoutComments(text);
+  return PROGRAM_WORDS.some((word) => word.test(code)) && PROCESS_WORDS.some((word) => word.test(code));
+}
+
+/** Whether a title names a run of the real command: the whole word `real` or `built`, then `command`, `CLI` or `program`. */
+export function namesRealCommandRun(title: string): boolean {
+  const openers = /\b(?:real|built)\b/ig;
+  for (let match = openers.exec(title); match !== null; match = openers.exec(title)) {
+    if (/\b(?:command|cli|program)\b/i.test(title.slice(match.index + match[0].length))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * `real-command-not-tested: <path>` for each owned source file that starts this repository's own program while no
+ * required title names a run of it, and `real-command-check-unreadable: <path>` for one that could not be read;
+ * `absent` and `tree` entries give nothing, and at most `BRIEF_TEST_WARNINGS_MAX` warnings are given. No titles, or
+ * one that names a run, gives none. Pure, and a typed result: never a named error.
+ */
+export function realCommandWarnings(
+  entries: readonly CommandCheckEntry[],
+  titles: readonly string[] | null,
+): readonly string[] {
+  if (titles === null || titles.length === 0 || titles.some(namesRealCommandRun)) {
+    return [];
+  }
+  const warnings: string[] = [];
+  for (const entry of entries) {
+    const name = SOURCE_FILE.exec(entry.path)?.[1];
+    if (name === undefined || isTestFile(entry.path)) {
+      continue;
+    }
+    if (entry.kind === 'unreadable' || entry.kind === 'oversized') {
+      warnings.push(`real-command-check-unreadable: ${entry.path}`);
+    } else if (entry.kind === 'blob' && startsOwnCommand(entry.text)) {
+      warnings.push(`real-command-not-tested: ${entry.path}`);
+    }
+  }
+  return warnings.slice(0, BRIEF_TEST_WARNINGS_MAX);
+}
+
 /** The unit id after `# ` up to the colon of the first line; null when malformed or not bounded text. Pure. */
 export function unitIdOf(brief: unknown): string | null {
   const lines = boundedLinesOf(brief);
