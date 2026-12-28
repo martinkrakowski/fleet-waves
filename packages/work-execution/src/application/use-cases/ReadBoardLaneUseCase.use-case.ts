@@ -16,8 +16,9 @@
  * list carries only stored ids that pass the id rule, so a corrupt stored
  * project id (a host path) never reaches a refusal. The installation's slot
  * budget is taken from the request exactly as the board read takes it, so
- * this lane view and the full board keep one capacity guard. No
- * `console.*` logging anywhere.
+ * this lane view and the full board keep one capacity guard; per-request
+ * policy overrides use the board read's one policy check. No `console.*`
+ * logging anywhere.
  */
 
 import { ID_TOKEN_PATTERN } from '../../domain/held-work-order.js';
@@ -31,7 +32,7 @@ import {
   type BoardPolicy,
   type LaneRef,
 } from '../../domain/work-board-facts.js';
-import { deriveWorkBoard, type WorkBoard } from '../../domain/work-board.js';
+import { deriveWorkBoard, resolveLaneAlias, type WorkBoard } from '../../domain/work-board.js';
 import type {
   ReadBoardLanePort,
   ReadBoardLaneRefusalCode,
@@ -40,6 +41,7 @@ import type {
 } from '../ports/in/ReadBoardLanePort.in-port.js';
 import type { IsProxy } from '@fleet/shared';
 import { snapshotPlainData } from '@fleet/shared';
+import { boardPolicyWithOverrides } from './ReadWorkBoardUseCase.use-case.js';
 import { gatherBoardFacts, type GatherBoardFactsDependencies } from './gather-board-facts.js';
 
 export interface ReadBoardLaneDependencies extends GatherBoardFactsDependencies {
@@ -50,7 +52,7 @@ export interface ReadBoardLaneDependencies extends GatherBoardFactsDependencies 
 }
 
 /** The request's own keys; `ref` and `nowIso` are required, the rest optional. */
-const REQUEST_KEYS = ['ref', 'nowIso', 'sinceIso', 'nodeCap', 'slotBudget'] as const;
+const REQUEST_KEYS = ['ref', 'nowIso', 'sinceIso', 'nodeCap', 'slotBudget', 'policy'] as const;
 const REQUIRED_REQUEST_KEYS: readonly string[] = ['ref', 'nowIso'];
 
 /**
@@ -86,16 +88,26 @@ function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-/** One reference id: non-empty plain text, bounded UTF-8, no whitespace, no `..`. */
+/** One plan reference id: non-empty plain text, bounded UTF-8, no whitespace, no `..`. */
 function isValidRefId(segment: string): boolean {
   return (
     planTextError('ref', segment, MAX_LANE_WAITS_ID_BYTES) === null && !/\s/.test(segment) && !segment.includes('..')
   );
 }
 
-/** A work order id as registration accepts it: a token without a path separator, and a valid reference id. */
+/**
+ * A work order id as registration derives it: bounded plain text without a
+ * path separator or whitespace. Two dots inside the id are allowed because
+ * `ID_TOKEN_PATTERN` already allows them, so every work-order card on the
+ * board is readable through its `wo:` reference.
+ */
 function isWorkOrderRefId(id: unknown): id is string {
-  return typeof id === 'string' && ID_TOKEN_PATTERN.test(id) && isValidRefId(id);
+  return (
+    typeof id === 'string' &&
+    ID_TOKEN_PATTERN.test(id) &&
+    planTextError('ref', id, MAX_LANE_WAITS_ID_BYTES) === null &&
+    !/\s/.test(id)
+  );
 }
 
 /**
@@ -138,11 +150,12 @@ interface ParsedRef {
 }
 
 /**
- * Bounds and splits the reference: over-long, empty, whitespace-bearing or
- * traversing references are malformed before any read. A `wo:` reference
- * carries one work order id, never a path, and keeps its whole text as the
- * card key; anything else splits on slashes into one (label), two (plan and
- * label) or three (project, plan and lane) segments, each a valid id.
+ * Bounds and splits the reference: over-long, empty or whitespace-bearing
+ * references, and plan segments containing `..`, are malformed before any
+ * read. A `wo:` reference carries one work order id (which may contain `..`,
+ * never a path separator) and keeps its whole text as the card key; anything
+ * else splits on slashes into one (label), two (plan and label) or three
+ * (project, plan and lane) segments, each a valid id.
  */
 function parseRef(ref: string): ParsedRef | null {
   if (ENCODER.encode(ref).byteLength > MAX_LANE_REF_BYTES) {
@@ -186,9 +199,10 @@ function shortLabelCandidates(board: WorkBoard, segments: readonly string[]): st
 }
 
 /**
- * Resolves a three-segment reference through the gathered plans: a direct
- * lane id wins, a former id held by exactly one lane resolves through its
- * alias, and a former id held by more than one lane is ambiguous.
+ * Resolves a three-segment reference through the gathered plans using the
+ * shared lane-alias rule: a direct lane id wins, a former id held by exactly
+ * one lane resolves through its alias, and a former id held by more than one
+ * lane is ambiguous (echoable refs only, in code-unit order).
  */
 function resolvePlanSegments(
   plans: ReadonlyArray<{ projectId: string; planId: string; lanes: ReadonlyArray<{ laneId: string; aliases: readonly string[] }> }>,
@@ -200,35 +214,18 @@ function resolvePlanSegments(
   if (matching.length === 0) {
     return { resolved: null, ambiguous: null };
   }
-  for (const plan of matching) {
-    if (plan.lanes.some((lane) => lane.laneId === laneId)) {
-      return { resolved: laneId, ambiguous: null };
-    }
+  const found = resolveLaneAlias(matching.flatMap((plan) => [...plan.lanes]), laneId);
+  if (found.outcome === 'resolved') {
+    return { resolved: found.lane.laneId, ambiguous: null };
   }
-  const aliased: Array<{ planProjectId: string; planPlanId: string; lane: string }> = [];
-  for (const plan of matching) {
-    for (const lane of plan.lanes) {
-      if (lane.aliases.includes(laneId)) {
-        aliased.push({ planProjectId: plan.projectId, planPlanId: plan.planId, lane: lane.laneId });
-      }
-    }
-  }
-  if (aliased.length > 1) {
+  if (found.outcome === 'ambiguous') {
     const ambiguous: string[] = [];
-    for (const entry of aliased) {
-      const ref = echoableRef({
-        kind: 'plan',
-        projectId: entry.planProjectId,
-        planId: entry.planPlanId,
-        laneId: entry.lane,
-      });
+    for (const lane of found.lanes) {
+      const ref = echoableRef({ kind: 'plan', projectId, planId, laneId: lane.laneId });
       if (ref !== null) ambiguous.push(ref);
     }
     ambiguous.sort(byCodeUnit);
     return { resolved: null, ambiguous };
-  }
-  if (aliased.length === 1) {
-    return { resolved: aliased[0].lane, ambiguous: null };
   }
   return { resolved: null, ambiguous: null };
 }
@@ -340,6 +337,14 @@ export class ReadBoardLaneUseCase implements ReadBoardLanePort {
         slotBudget = value;
       }
     }
+    let policy: BoardPolicy = this.deps.policy ?? DEFAULT_BOARD_POLICY;
+    if (Object.hasOwn(record, 'policy')) {
+      const overrides = boardPolicyWithOverrides(record.policy, policy);
+      if (overrides === null) {
+        return refused('invalid-request', 'board policy is invalid');
+      }
+      policy = overrides;
+    }
 
     // The reference is bounded and split before any read; a malformed
     // reference is refused without echoing it.
@@ -349,13 +354,19 @@ export class ReadBoardLaneUseCase implements ReadBoardLanePort {
     }
 
     const facts = await gatherBoardFacts(this.deps, { nowIso, slotBudget });
-    const derived = deriveWorkBoard(facts, nowIso, this.deps.policy ?? DEFAULT_BOARD_POLICY, { sinceIso: sinceIso ?? null });
+    const derived = deriveWorkBoard(facts, nowIso, policy, { sinceIso: sinceIso ?? null });
     if (!derived.ok) {
       switch (derived.reason) {
         case 'invalid-now':
           return refused('invalid-request', 'nowIso is not a valid ISO instant');
         case 'invalid-since':
           return refused('invalid-request', 'sinceIso is not a valid ISO instant');
+        case 'invalid-policy': {
+          if (Object.hasOwn(record, 'policy')) {
+            return refused('invalid-request', 'board policy is invalid');
+          }
+          return refused('invalid-board', 'the board could not be derived');
+        }
         default:
           return refused('invalid-board', 'the board could not be derived');
       }
@@ -404,13 +415,13 @@ export class ReadBoardLaneUseCase implements ReadBoardLanePort {
         },
       };
     }
-    if (waits.reason === 'invalid-ref') {
-      return refused('malformed-ref', 'ref is not a well-formed lane reference');
-    }
     // The lane is not on the derived board: an absent lane, never a broken one.
     if (waits.reason === 'lane-not-on-board') {
       return notFound(board);
     }
+    // `invalid-ref` here can only name a damaged stored field such as
+    // `projectId` or `card.ref`: the caller's reference already passed
+    // `parseRef`, so this is a broken board, not a malformed caller ref.
     return refused('invalid-board', 'the lane waits could not be derived');
   }
 }

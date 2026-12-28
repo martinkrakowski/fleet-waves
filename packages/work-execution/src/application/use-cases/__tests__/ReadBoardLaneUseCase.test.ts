@@ -5,6 +5,9 @@ import { types } from 'node:util';
 
 import { ReadBoardLaneUseCase } from '../ReadBoardLaneUseCase.use-case.js';
 import { ReadWorkBoardUseCase } from '../ReadWorkBoardUseCase.use-case.js';
+import { gatherBoardFacts } from '../gather-board-facts.js';
+import { deriveLaneWaits } from '../../../domain/lane-waits.js';
+import { deriveWorkBoard } from '../../../domain/work-board.js';
 import { BOARD_SOURCES } from '../../../domain/work-board-facts.js';
 import { ProjectProfileReadAdapter } from '../../../infrastructure/adapters/ProjectProfileReadAdapter.adapter.js';
 import { DEFAULT_PLAIN_DATA_LIMITS } from '@fleet/shared';
@@ -459,7 +462,7 @@ describe('ReadBoardLaneUseCase', () => {
       `${'p'.repeat(257)}/qqqq`,
       `${'p'.repeat(128)}/${'q'.repeat(128)}/${'l'.repeat(65)}`,
       `${'é'.repeat(64)}/${'é'.repeat(64)}/${'é'.repeat(33)}`,
-      'wo:', 'wo: ', 'wo:\t', 'wo:wo-9 ', 'wo:\u0000', 'wo:wo-9\u007f', 'wo:..', 'wo:a..b', 'wo:/', 'wo:/wo-9', 'wo:wo-9/',
+      'wo:', 'wo: ', 'wo:\t', 'wo:wo-9 ', 'wo:\u0000', 'wo:wo-9\u007f', 'wo:..', 'wo:/', 'wo:/wo-9', 'wo:wo-9/',
       'wo:a/b', 'wo:a/b/c/d', 'wo:é', `wo:${'w'.repeat(129)}`,
     ];
     for (const bad of malformed) {
@@ -640,6 +643,299 @@ describe('ReadBoardLaneUseCase', () => {
     expect(await reasonFor(withSince(wide(maxNodes / maxArrayLength - 1)))).toBe(sinceRefused);
     expect(await reasonFor(withSince(wide(maxNodes / maxArrayLength + 1)))).toBe(tooLarge);
 
+    expect(calls()).toEqual({});
+  });
+
+  it('reads a wo: lane whose work-order id contains two dots', async () => {
+    const dotted: WorkOrderRecord = { ...WORK_ORDER_NO_PLAN_RECORD, id: 'wo.1..2' };
+    const shared = deps({ workOrders: { listWorkOrdersByProject: async () => [dotted] } });
+    const lane = expectRead(await new ReadBoardLaneUseCase(shared).readBoardLane({ ref: 'wo:wo.1..2', nowIso: NOW })).boardLane;
+    expect(lane.card.key).toBe('wo:wo.1..2');
+    expect(lane.card.ref).toEqual({ kind: 'work-order', projectId: PROJECT_ID, workOrderId: 'wo.1..2' });
+    const board = await new ReadWorkBoardUseCase(shared).readWorkBoard({ nowIso: NOW });
+    expect(board.outcome).toBe('read');
+    if (board.outcome !== 'read') return;
+    expect(board.board.lanes.find((card) => card.key === 'wo:wo.1..2')).toEqual(lane.card);
+    // Two dots inside a work-order id are allowed; they stay malformed as a
+    // plan segment and at the start of a work-order id.
+    const useCase = new ReadBoardLaneUseCase(shared);
+    for (const bad of ['p/../l', 'wo:..']) {
+      expectRefused(await useCase.readBoardLane({ ref: bad, nowIso: NOW }), 'malformed-ref');
+    }
+  });
+
+  it('returns invalid-board when a stored work-order card has a damaged projectId', async () => {
+    const damaged: WorkOrderRecord = { ...WORK_ORDER_NO_PLAN_RECORD, id: 'wo-damaged', projectId: '/var/lib/fleet' };
+    const result = await new ReadBoardLaneUseCase(
+      deps({ workOrders: { listWorkOrdersByProject: async () => [damaged] } }),
+    ).readBoardLane({ ref: 'wo:wo-damaged', nowIso: NOW });
+    expectRefused(result, 'invalid-board');
+    if (result.outcome === 'refused') {
+      expect(result.reason).toBe('the lane waits could not be derived');
+      expect(JSON.stringify(result)).not.toContain('/var/lib/fleet');
+    }
+    // The same well-formed caller ref on a healthy board is simply not-found,
+    // so the damaged stored field, not the ref, caused the invalid-board.
+    const healthy = await new ReadBoardLaneUseCase(deps()).readBoardLane({ ref: 'wo:wo-damaged', nowIso: NOW });
+    expect(healthy.outcome).toBe('not-found');
+  });
+
+  it('resolves plan lane aliases identically across work-board, lane-waits, and ReadBoardLaneUseCase', async () => {
+    const aliasPlan: LanePlanRecord = {
+      ...PLAN_RECORD,
+      lanes: [
+        planLane('A1', { aliases: ['OLD-A1', 'B1'], status: 'dropped', scope: 'scope-A1' }),
+        planLane('B1', { status: 'planned', scope: 'scope-B1' }),
+      ],
+    };
+    const aliasedWo: WorkOrderRecord = {
+      ...WORK_ORDER_NO_PLAN_RECORD,
+      id: 'wo-alias',
+      planRef: { projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'OLD-A1' },
+    };
+    const shared = deps({
+      plans: { ...deps().plans, listLanePlans: async () => [aliasPlan] },
+      workOrders: { listWorkOrdersByProject: async () => [aliasedWo] },
+    });
+    const facts = await gatherBoardFacts(shared, { nowIso: NOW, slotBudget: null });
+    const derived = deriveWorkBoard(facts, NOW);
+    expect(derived.ok).toBe(true);
+    if (!derived.ok) return;
+    const board = derived.board;
+    // work-board: a stored alias resolves to A1, and the direct lane id B1
+    // wins over A1's alias that collides with it.
+    expect(board.lanes.find((card) => card.key === FULL_A1)?.scope).toBe('scope-A1');
+    expect(board.lanes.some((card) => card.key === `${PROJECT_ID}/${PLAN_ID}/OLD-A1`)).toBe(false);
+    expect(board.lanes.find((card) => card.key === FULL_B1)?.scope).toBe('scope-B1');
+    // lane-waits: the shared helper answers the one alias and the direct id.
+    const viaAlias = deriveLaneWaits(board, { kind: 'plan', projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'OLD-A1' }, { plans: facts.plans });
+    expect(viaAlias.ok).toBe(true);
+    if (viaAlias.ok) expect(viaAlias.card.key).toBe(FULL_A1);
+    const viaDirect = deriveLaneWaits(board, { kind: 'plan', projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'B1' }, { plans: facts.plans });
+    expect(viaDirect.ok).toBe(true);
+    if (viaDirect.ok) expect(viaDirect.card.scope).toBe('scope-B1');
+    // ReadBoardLaneUseCase: the same two resolutions through one helper.
+    const useCase = new ReadBoardLaneUseCase(shared);
+    expect(expectRead(await useCase.readBoardLane({ ref: `${PROJECT_ID}/${PLAN_ID}/OLD-A1`, nowIso: NOW })).boardLane.card.key).toBe(FULL_A1);
+    const direct = expectRead(await useCase.readBoardLane({ ref: FULL_B1, nowIso: NOW })).boardLane;
+    expect(direct.card.key).toBe(FULL_B1);
+    expect(direct.card.scope).toBe('scope-B1');
+  });
+
+  it('exclusive order resolves an entry id directly before an alias on another lane', async () => {
+    const exclusivePlan: LanePlanRecord = {
+      ...PLAN_RECORD,
+      lanes: [
+        planLane('A1', { aliases: ['B1'] }),
+        planLane('B1'),
+        planLane('C1'),
+      ],
+      exclusiveOrder: [{ file: 'packages/work-execution', lanes: ['C1', 'B1'] }],
+    };
+    const shared = deps({
+      plans: { ...deps().plans, listLanePlans: async () => [exclusivePlan] },
+      workOrders: { listWorkOrdersByProject: async () => [] },
+      attempts: { listAllAttempts: async () => [] },
+      executionJournal: { listActiveReservations: async () => [] },
+    });
+    const facts = await gatherBoardFacts(shared, { nowIso: NOW, slotBudget: null });
+    const derived = deriveWorkBoard(facts, NOW);
+    expect(derived.ok).toBe(true);
+    if (!derived.ok) return;
+    const a1 = derived.board.lanes.find((card) => card.key === FULL_A1);
+    const b1 = derived.board.lanes.find((card) => card.key === FULL_B1);
+    expect(a1?.waitsOn.filter((row) => row.reason === 'exclusive-order')).toEqual([]);
+    expect(b1?.waitsOn.filter((row) => row.reason === 'exclusive-order')).toHaveLength(1);
+    const laneA1 = expectRead(
+      await new ReadBoardLaneUseCase(shared).readBoardLane({ ref: FULL_A1, nowIso: NOW }),
+    ).boardLane;
+    expect((laneA1.waits?.guards ?? []).filter((row) => row.reason === 'exclusive-order')).toEqual([]);
+    const laneB1 = expectRead(
+      await new ReadBoardLaneUseCase(shared).readBoardLane({ ref: FULL_B1, nowIso: NOW }),
+    ).boardLane;
+    expect(laneB1.waits?.guards.filter((row) => row.reason === 'exclusive-order')).toHaveLength(1);
+  });
+
+  it('applies per-request policy overrides and matches ReadWorkBoardUseCase card and guards', async () => {
+    const observedAtIso = '2026-10-27T09:00:00.000Z';
+    const link = {
+      version: 1,
+      repository: 'example-repo',
+      number: 11,
+      projectId: PROJECT_ID,
+      planId: PLAN_ID,
+      laneId: 'A1',
+      source: 'run' as const,
+      linkedAtIso: NOW,
+    };
+    const observation = {
+      projectId: PROJECT_ID,
+      repository: 'example-repo',
+      readAtIso: observedAtIso,
+      outcome: 'read' as const,
+      pullRequests: [
+        {
+          number: 11,
+          state: 'open' as const,
+          headSha: 'f'.repeat(40),
+          title: null,
+          mergedAtIso: null,
+          closedAtIso: null,
+          ciState: 'unknown' as const,
+        },
+      ],
+    };
+    const oldMerge = {
+      ...MERGE_RECORD,
+      number: 8,
+      mergedAtIso: '2026-10-07T10:00:00.000Z',
+      firstSeenAtIso: '2026-10-07T10:00:00.000Z',
+    };
+    const parityPlan: LanePlanRecord = {
+      ...PLAN_RECORD,
+      lanes: [...PLAN_RECORD.lanes, planLane('A4', { after: [{ projectId: PROJECT_ID, planId: PLAN_ID, laneId: 'A3' }] })],
+    };
+    const shared = deps({
+      plans: { ...deps().plans, listLanePlans: async () => [parityPlan], listPullRequestLinks: async () => [link] },
+      forgeObservations: async () => [observation],
+      merges: { listMergeRecords: async () => [MERGE_RECORD, oldMerge] },
+    });
+    const policy = { forgeStaleMinutes: 120, doneWindowDays: 30 };
+    const laneUseCase = new ReadBoardLaneUseCase(shared);
+    const boardUseCase = new ReadWorkBoardUseCase(shared);
+    const cardResult = await laneUseCase.readBoardLane({ ref: FULL_A1, nowIso: NOW, policy });
+    const defaultCard = await laneUseCase.readBoardLane({ ref: FULL_A1, nowIso: NOW });
+    const guardsResult = await laneUseCase.readBoardLane({ ref: FULL_A3, nowIso: NOW, policy });
+    const boardResult = await boardUseCase.readWorkBoard({ nowIso: NOW, policy });
+    const defaultBoard = await boardUseCase.readWorkBoard({ nowIso: NOW });
+    expect(cardResult.outcome).toBe('read');
+    expect(defaultCard.outcome).toBe('read');
+    expect(guardsResult.outcome).toBe('read');
+    expect(boardResult.outcome).toBe('read');
+    expect(defaultBoard.outcome).toBe('read');
+    if (cardResult.outcome !== 'read' || defaultCard.outcome !== 'read' || guardsResult.outcome !== 'read' ||
+      boardResult.outcome !== 'read' || defaultBoard.outcome !== 'read') return;
+    const withPolicy = boardResult.board.lanes.find((card) => card.key === FULL_A1);
+    const withGuards = boardResult.board.lanes.find((card) => card.key === FULL_A3);
+    expect(withPolicy).toBeDefined();
+    expect(withGuards).toBeDefined();
+    if (withPolicy === undefined || withGuards === undefined) return;
+    expect(cardResult.boardLane.card).toEqual(withPolicy);
+    expect(cardResult.boardLane.lane.ref).toEqual(withPolicy.ref);
+    expect(cardResult.boardLane.lane.label).toBe(withPolicy.label);
+    expect(cardResult.boardLane.lane.column).toBe(withPolicy.placement);
+    expect(cardResult.boardLane.noWaits).toBe('started');
+    expect(guardsResult.boardLane.card).toEqual(withGuards);
+    expect(guardsResult.boardLane.readAtIso).toBe(boardResult.board.readAtIso);
+    expect(guardsResult.boardLane.noWaits).toBeNull();
+    const guards = guardsResult.boardLane.waits?.guards ?? [];
+    expect(guards).toHaveLength(withGuards.waitsOn.length);
+    for (const guard of withGuards.waitsOn) {
+      expect(guards).toContainEqual(guard);
+    }
+    expect(guardsResult.boardLane.unblocks.map((glance) => glance.label)).toEqual(['A4']);
+    // The policy override is visible in the lane read itself and in the full
+    // board: a 60-minute-old forge observation is fresh under 120 minutes but
+    // stale under the 15-minute default, and a 20-day-old merge leaves the
+    // 30-day done window but is hidden by the 14-day default.
+    expect(cardResult.boardLane.card.pullRequests).toMatchObject([{ number: 11, stale: false }]);
+    expect(defaultCard.boardLane.card.pullRequests).toMatchObject([{ number: 11, stale: true }]);
+    expect(boardResult.board.columns.done.hiddenByWindow).toBe(0);
+    expect(defaultBoard.board.columns.done.hiddenByWindow).toBe(1);
+  });
+
+  it('refuses invalid, hostile, Proxy, throwing-getter, and prototype-polluting policy overrides', async () => {
+    const useCase = new ReadBoardLaneUseCase(deps());
+    const assertRefused = async (policy: unknown): Promise<void> => {
+      const result = await useCase.readBoardLane({ ref: FULL_A1, nowIso: NOW, policy } as never);
+      expectRefused(result, 'invalid-request');
+    };
+    const invalidValues = [
+      'fast', 42, true, null, undefined, [], [5],
+      { forgeStaleMinutes: 0 }, { forgeStaleMinutes: -1 }, { forgeStaleMinutes: 1.5 },
+      { forgeStaleMinutes: '15' }, { forgeStaleMinutes: Number.NaN },
+      { declarationTtlMinutes: Number.POSITIVE_INFINITY }, { doneWindowDays: 0 },
+      { forgeStaleMinutes: 1441 }, { declarationTtlMinutes: 10081 }, { doneWindowDays: 3651 },
+      { extra: 1 }, { forgeStaleMinutes: undefined }, { forgeStaleMinutes: { length: 2, 0: 1 } },
+    ];
+    for (const policy of invalidValues) {
+      await assertRefused(policy);
+    }
+    const checkedByPolicyRule = ['fast', 42, [], null, { forgeStaleMinutes: 0 }, { forgeStaleMinutes: 1441 }, { extra: 1 }];
+    for (const policy of checkedByPolicyRule) {
+      const result = await useCase.readBoardLane({ ref: FULL_A1, nowIso: NOW, policy } as never);
+      expectRefused(result, 'invalid-request');
+      if (result.outcome === 'refused') expect(result.reason).toBe('board policy is invalid');
+    }
+
+    // A sparse array, an array-like with a lying or enormous length, and an
+    // array where a numeric threshold is declared are typed refusals.
+    const sparsePolicy = new Array<unknown>(2);
+    sparsePolicy[0] = { forgeStaleMinutes: 5 };
+    for (const policy of [
+      sparsePolicy,
+      { length: 1e9, 0: 'ref' },
+      { length: 3, 0: 1, forgeStaleMinutes: 5 },
+      { forgeStaleMinutes: new Array(3) },
+    ]) {
+      await assertRefused(policy);
+    }
+
+    // Prototype-polluting keys on the policy object are refused by the exact-key allowlist.
+    const polluting: Record<string, unknown> = { forgeStaleMinutes: 5 };
+    Object.defineProperty(polluting, '__proto__', { value: {}, enumerable: true, configurable: true });
+    for (const policy of [polluting, { forgeStaleMinutes: 5, constructor: 1 }, { forgeStaleMinutes: 5, prototype: 1 }]) {
+      await assertRefused(policy);
+    }
+
+    // A throwing getter on the request's policy key or inside the policy is never invoked.
+    let getterRuns = 0;
+    const throwingRequest: Record<string, unknown> = { ref: FULL_A1, nowIso: NOW };
+    Object.defineProperty(throwingRequest, 'policy', {
+      enumerable: true,
+      get() {
+        getterRuns += 1;
+        throw new Error('hostile getter');
+      },
+    });
+    expectRefused(await useCase.readBoardLane(throwingRequest as never), 'invalid-request');
+    const throwingPolicy: Record<string, unknown> = {};
+    Object.defineProperty(throwingPolicy, 'forgeStaleMinutes', {
+      enumerable: true,
+      get() {
+        getterRuns += 1;
+        throw new Error('hostile getter');
+      },
+    });
+    expectRefused(await useCase.readBoardLane({ ref: FULL_A1, nowIso: NOW, policy: throwingPolicy } as never), 'invalid-request');
+    expect(getterRuns).toBe(0);
+
+    // A Proxy wrapping the request or the policy is refused before any trap runs.
+    let trapRuns = 0;
+    const traps = {
+      get() {
+        trapRuns += 1;
+        return undefined;
+      },
+    };
+    expectRefused(await useCase.readBoardLane({ ref: FULL_A1, nowIso: NOW, policy: new Proxy({ forgeStaleMinutes: 5 }, traps) } as never), 'invalid-request');
+    expectRefused(await useCase.readBoardLane(new Proxy({ ref: FULL_A1, nowIso: NOW, policy: { forgeStaleMinutes: 5 } }, traps) as never), 'invalid-request');
+    expect(trapRuns).toBe(0);
+
+    // Cost bound: an oversized policy object is refused without calling a port.
+    const tooManyKeys = Object.fromEntries(
+      Array.from({ length: DEFAULT_PLAIN_DATA_LIMITS.maxKeys + 1 }, (_, index) => [`k${index}`, index]),
+    );
+    await assertRefused(tooManyKeys);
+
+    // Every refusal that is decided before derivation touches no dependency;
+    // the domain's upper-limit policy refusal happens after derivation and
+    // still returns the same typed invalid-request result.
+    const { ports, calls } = countedPorts();
+    const countedUseCase = new ReadBoardLaneUseCase(ports);
+    for (const policy of ['fast', null, { forgeStaleMinutes: 0 }, sparsePolicy, throwingPolicy, tooManyKeys]) {
+      expectRefused(await countedUseCase.readBoardLane({ ref: FULL_A1, nowIso: NOW, policy } as never), 'invalid-request');
+    }
     expect(calls()).toEqual({});
   });
 
