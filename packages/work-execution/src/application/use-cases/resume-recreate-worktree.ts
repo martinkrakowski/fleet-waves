@@ -330,7 +330,7 @@ async function finishRecreate(
   return completed !== null ? refuse(completed) : { kind: 'recreated', fact };
 }
 
-/** The next try number after the claims of `intent`, or null when a fourth try or a too-short gap is asked for. */
+/** The next try number after the claims of `intent` (already read as a whole sequence), or null when the tries are used or it is too early. */
 function nextFinishTry(
   intent: WorktreeRecreateIntentEntry,
   claims: readonly WorktreeRecreateFinishClaim[],
@@ -339,14 +339,7 @@ function nextFinishTry(
   if (claims.length >= WORKTREE_RECREATE_FINISH_MAX_TRIES) {
     return null;
   }
-  let previousIso = intent.recordedAtIso;
-  for (let index = 0; index < claims.length; index += 1) {
-    const claim = claims[index]!;
-    if (claim.tryNumber !== index + 1 || Date.parse(claim.recordedAtIso) - Date.parse(previousIso) < WORKTREE_RECREATE_FINISH_MIN_AGE_MS) {
-      return null;
-    }
-    previousIso = claim.recordedAtIso;
-  }
+  const previousIso = claims[claims.length - 1]?.recordedAtIso ?? intent.recordedAtIso;
   return Date.parse(nowIso) - Date.parse(previousIso) >= WORKTREE_RECREATE_FINISH_MIN_AGE_MS ? claims.length + 1 : null;
 }
 

@@ -12,6 +12,7 @@
 
 import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
+import { readActionJournalEntryRecord } from './execution-record-readers.js';
 
 /** The grace a parked worktree is kept when the caller names none. */
 export const PARK_RELEASE_DEFAULT_GRACE_MINUTES = 30;
@@ -391,8 +392,9 @@ export type WorktreeRecreateRefusalReason =
 
 /** The version tag of the `worktree-recreate/v1` journal detail (the intent and the completion). */
 export const WORKTREE_RECREATE_DETAIL_VERSION = 'worktree-recreate/v1';
-/** The version tag of the `worktree-recreate-finish/v1` claim detail. */
-export const WORKTREE_RECREATE_FINISH_DETAIL_VERSION = 'worktree-recreate-finish/v1';
+/** The tag of a finish claim detail, whatever its version, and the version written here. */
+const FINISH_DETAIL_TAG = 'worktree-recreate-finish';
+export const WORKTREE_RECREATE_FINISH_DETAIL_VERSION = `${FINISH_DETAIL_TAG}/v1`;
 /** How old an intent must be before another resume may finish it, and the spacing between finish claims. */
 export const WORKTREE_RECREATE_FINISH_MIN_AGE_MINUTES = 60;
 export const WORKTREE_RECREATE_FINISH_MIN_AGE_MS = WORKTREE_RECREATE_FINISH_MIN_AGE_MINUTES * 60_000;
@@ -693,8 +695,8 @@ interface RecreateDetailEntry {
   readonly recordedAtIso: unknown;
 }
 
-/** The `worktree-recreate/v1` entries of `items` for `runId`, or null when an entry or detail is corrupt. */
-function recreateDetailEntriesOf(items: readonly unknown[], runId: string): readonly RecreateDetailEntry[] | null {
+/** The `worktree-recreate/v1` entries of `items` for `runId` (null: of every run), or null when an entry or detail is corrupt. */
+function recreateDetailEntriesOf(items: readonly unknown[], runId: string | null): readonly RecreateDetailEntry[] | null {
   const entries: RecreateDetailEntry[] = [];
   for (const entry of items) {
     const read = collectDetailOf(entry, ['completed']);
@@ -708,7 +710,7 @@ function recreateDetailEntriesOf(items: readonly unknown[], runId: string): read
     if (record === null) {
       return null;
     }
-    if (record.runId === runId) {
+    if (runId === null || record.runId === runId) {
       const fields = entry as Record<string, unknown>;
       entries.push({ record, entryId: fields['id'], recordedAtIso: fields['recordedAtIso'] });
     }
@@ -776,50 +778,99 @@ export type WorktreeRecreateFinishClaimsRead =
   | { readonly kind: 'found'; readonly claims: readonly WorktreeRecreateFinishClaim[] }
   | { readonly kind: 'refused'; readonly reason: 'record-malformed' | 'unreadable-time' };
 
+type FinishClaimDecision =
+  | { readonly kind: 'count'; readonly claim: WorktreeRecreateFinishClaim }
+  | { readonly kind: 'skip' }
+  | { readonly kind: 'refused'; readonly reason: 'record-malformed' | 'unreadable-time' };
+
+const FINISH_ID_PART = ':finish:';
+const SKIP_ENTRY = { kind: 'skip' } as const;
+const DAMAGED_CLAIM = { kind: 'refused', reason: 'record-malformed' } as const;
+
+/** Whether an entry presents itself as a finish claim: by the tag of its detail, or by an id under `intentId`. */
+function looksLikeFinishClaim(fields: Record<string, unknown>, intentId: string): boolean {
+  const { id, detail } = fields;
+  return (
+    (typeof detail === 'string' && detail.startsWith(FINISH_DETAIL_TAG)) ||
+    (typeof id === 'string' && id.startsWith(intentId + FINISH_ID_PART))
+  );
+}
+
 /**
- * The `worktree-recreate-finish/v1` claims of one intent, sorted by try number.
- * A claim whose entry id is missing or is not a string names no intent and is
- * corrupt, so the read refuses; a valid claim of another intent is not ours
- * and is skipped.
+ * The one decision about a journal entry. Counted: a claim of `intent`, whole and as a finishing pass writes it.
+ * Skipped: an entry that is no finish claim, or a whole claim of another recreate, whose intent is in `recreates`
+ * under the id the claim names. Anything else is refused, never skipped: a try that is not counted would be repeated.
+ */
+function decideFinishClaim(
+  entry: unknown,
+  intent: WorktreeRecreateIntentEntry,
+  recreates: readonly RecreateDetailEntry[],
+): FinishClaimDecision {
+  if (collectDetailOf(entry, ['completed']).kind === 'malformed') {
+    return DAMAGED_CLAIM;
+  }
+  if (!looksLikeFinishClaim(entry as Record<string, unknown>, intent.entryId)) {
+    return SKIP_ENTRY;
+  }
+  const read = readActionJournalEntryRecord(entry);
+  const claim = read.ok ? parseWorktreeRecreateFinishDetail(read.record.detail) : null;
+  if (!read.ok || claim === null) {
+    return DAMAGED_CLAIM;
+  }
+  const { id, action, status, attemptId, recordedAtIso } = read.record;
+  const suffix = FINISH_ID_PART + String(claim.tryNumber);
+  if (action !== 'collect' || status !== 'completed' || attemptId !== claim.attemptId || !id.endsWith(suffix)) {
+    return DAMAGED_CLAIM;
+  }
+  const intentId = id.slice(0, -suffix.length);
+  if (intentId !== intent.entryId) {
+    const ofAnother =
+      !worktreeRecreateNamesFact(claim, intent.record) &&
+      recreates.some((other) => other.record.phase === 'intent' && other.entryId === intentId && worktreeRecreateNamesFact(claim, other.record));
+    return ofAnother ? SKIP_ENTRY : DAMAGED_CLAIM;
+  }
+  if (!worktreeRecreateNamesFact(claim, intent.record)) {
+    return DAMAGED_CLAIM;
+  }
+  return isZonedInstant(recordedAtIso)
+    ? { kind: 'count', claim: { tryNumber: claim.tryNumber, entryId: id, recordedAtIso } }
+    : { kind: 'refused', reason: 'unreadable-time' };
+}
+
+/** Whether sorted claims are tries 1, 2, 3 without a gap or a repeat, each at least the minimum age after the one before. */
+function claimsFollowEachOther(claims: readonly WorktreeRecreateFinishClaim[], intent: WorktreeRecreateIntentEntry): boolean {
+  return claims.every((claim, index) => {
+    const previousIso = claims[index - 1]?.recordedAtIso ?? intent.recordedAtIso;
+    return claim.tryNumber === index + 1 && Date.parse(claim.recordedAtIso) - Date.parse(previousIso) >= WORKTREE_RECREATE_FINISH_MIN_AGE_MS;
+  });
+}
+
+/**
+ * The `worktree-recreate-finish/v1` claims of one intent, in try order. Refused when `decideFinishClaim` refuses an
+ * entry, or when the claims together are not a sequence that finishing passes can have written.
  */
 export function worktreeRecreateFinishClaimsOf(
   items: readonly unknown[],
   intent: WorktreeRecreateIntentEntry,
 ): WorktreeRecreateFinishClaimsRead {
+  const recreates = recreateDetailEntriesOf(items, null);
+  if (recreates === null) {
+    return DAMAGED_CLAIM;
+  }
   const claims: WorktreeRecreateFinishClaim[] = [];
   for (const entry of items) {
-    const read = collectDetailOf(entry, ['completed']);
-    if (read.kind === 'malformed') {
-      return { kind: 'refused', reason: 'record-malformed' };
+    const decision = decideFinishClaim(entry, intent, recreates);
+    if (decision.kind === 'refused') {
+      return decision;
     }
-    if (read.kind === 'skip' || !read.detail.startsWith(WORKTREE_RECREATE_FINISH_DETAIL_VERSION + ' ')) {
-      continue;
+    if (decision.kind === 'count') {
+      claims.push(decision.claim);
     }
-    const record = parseWorktreeRecreateFinishDetail(read.detail);
-    if (record === null) {
-      return { kind: 'refused', reason: 'record-malformed' };
-    }
-    const fields = entry as Record<string, unknown>;
-    const id = fields['id'];
-    const recordedAtIso = fields['recordedAtIso'];
-    if (typeof id !== 'string' || id === '') {
-      // A claim without its entry id names no intent: it is corrupt, not absent.
-      return { kind: 'refused', reason: 'record-malformed' };
-    }
-    const claimPrefix = intent.entryId + ':finish:';
-    if (!id.startsWith(claimPrefix)) {
-      // A valid claim of another recreate intent (an older release on the journal) is not ours.
-      continue;
-    }
-    if (!worktreeRecreateNamesFact(record, intent.record) || id !== claimPrefix + String(record.tryNumber)) {
-      return { kind: 'refused', reason: 'record-malformed' };
-    }
-    if (!isZonedInstant(recordedAtIso)) {
-      return { kind: 'refused', reason: 'unreadable-time' };
-    }
-    claims.push({ tryNumber: record.tryNumber, entryId: id, recordedAtIso });
   }
   claims.sort((a, b) => a.tryNumber - b.tryNumber);
+  if (!claimsFollowEachOther(claims, intent)) {
+    return DAMAGED_CLAIM;
+  }
   return claims.length === 0 ? { kind: 'none' } : { kind: 'found', claims };
 }
 

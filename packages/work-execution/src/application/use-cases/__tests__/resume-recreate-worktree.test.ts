@@ -398,10 +398,15 @@ describe('recreateReleasedWorktree', () => {
     expect(calls).toEqual([]);
   });
 
-  it('performs a first recreate when the workspace does not wire ensureSavedPatch', async () => {
+  it('needs ensureSavedPatch to finish a recreate, not to begin one', async () => {
     const journal = new MemExecutionJournal([releaseEntry()]);
-    const { ws } = workspaceFake({ omit: ['ensureSavedPatch'] });
-    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, LATER)).toEqual({ kind: 'recreated', fact: FACT });
+    const first = workspaceFake({ omit: ['ensureSavedPatch'], install: { outcome: 'refused', reason: 'npm failed' } });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: first.ws }), RUN, LATER)).toEqual({ kind: 'refused', reason: 'install-failed' });
+    expect(first.calls).toContain('applySavedPatch');
+    const next = workspaceFake({ omit: ['ensureSavedPatch'] });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: next.ws }), RUN, FINISH_NOW)).toEqual({ kind: 'refused', reason: 'not-configured' });
+    expect(next.calls).toEqual([]);
+    expect(journal.finishClaimIds()).toEqual([]);
   });
 
   it('returns timeout when a workspace call exceeds the deadline', async () => {
@@ -793,16 +798,61 @@ describe('recreateReleasedWorktree', () => {
     expect(journal.recreateDetails().filter((detail) => detail.includes('phase=completed'))).toEqual([]);
   });
 
-  it('refuses a finish claim whose entry id is missing, and writes no claim of its own', async () => {
-    const corrupt = { ...claimEntry(1, '2026-10-27T11:02:00.000Z', intentEntry()), id: 7 } as unknown as ActionJournalEntryRecord;
+  it.each<[string, Record<string, unknown>]>([
+    ['is not text', { id: 7 }],
+    ['names no known recreate', { id: 'unknown:finish:1' }],
+  ])('refuses a finish claim of this release whose entry id %s, and repeats no step', async (_label, damage) => {
+    const corrupt = { ...claimEntry(1, '2026-10-27T11:02:00.000Z', intentEntry()), ...damage } as unknown as ActionJournalEntryRecord;
     const journal = new MemExecutionJournal([releaseEntry(), intentEntry(), corrupt]);
-    const { ws, calls } = workspaceFake();
-    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, FINISH_NOW)).toEqual({
+    const { ws, calls } = workspaceFake({ create: { outcome: 'recreated', clean: true } });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, '2026-10-27T13:02:00.000Z')).toEqual({
       kind: 'refused',
       reason: 'record-malformed',
     });
     expect(calls).toEqual([]);
-    expect(journal.finishClaimIds()).toEqual([]);
+    expect(journal.entries).toHaveLength(3);
+  });
+
+  it('lets one of two resumes that read the same journal finish, and the other refuses without a workspace call', async () => {
+    const journal = new MemExecutionJournal([releaseEntry(), intentEntry()]);
+    let readers = 0;
+    let bothRead: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      bothRead = resolve;
+    });
+    const shared = {
+      listJournalEntriesForAttempt: async (attemptId: string) => {
+        const listed = await journal.listJournalEntriesForAttempt(attemptId);
+        readers += 1;
+        if (readers === 2) {
+          bothRead();
+        }
+        await gate;
+        return listed;
+      },
+      appendJournalEntry: (entry: ActionJournalEntryRecord) => journal.appendJournalEntry(entry),
+    };
+    const passes = [workspaceFake(), workspaceFake()];
+    const results = await Promise.all(
+      passes.map(({ ws }) => recreateReleasedWorktree({ ...depsFor({ workspace: ws }), executionJournal: shared }, RUN, FINISH_NOW)),
+    );
+    expect(results.map((result) => (result.kind === 'refused' ? result.reason : result.kind)).sort()).toEqual(['recreate-intent-unfinished', 'recreated']);
+    expect(passes.map(({ calls }) => calls.length).sort((a, b) => a - b)).toEqual([0, FINISH_CALLS.length]);
+    expect(journal.finishClaimIds()).toEqual([recreateEntryId('intent', FACT) + ':finish:1']);
+  });
+
+  it('counts the try of a process that ended between its claim and the finish', async () => {
+    const intent = intentEntry();
+    const journal = new MemExecutionJournal([releaseEntry(), intent, claimEntry(1, FINISH_NOW, intent)]);
+    const early = workspaceFake();
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: early.ws }), RUN, '2026-10-27T12:01:59.000Z')).toEqual({
+      kind: 'refused',
+      reason: 'recreate-intent-unfinished',
+    });
+    expect(early.calls).toEqual([]);
+    const next = workspaceFake();
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: next.ws }), RUN, '2026-10-27T12:02:00.000Z')).toEqual({ kind: 'recreated', fact: FACT });
+    expect(journal.finishClaimIds()).toEqual([intent.id + ':finish:1', intent.id + ':finish:2']);
   });
 });
 

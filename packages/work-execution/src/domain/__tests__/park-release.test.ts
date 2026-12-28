@@ -217,7 +217,17 @@ describe('open recreate intent and finish claims', () => {
   };
   const intentId = fact.attemptId + ':collect:worktree-recreate:intent:1';
   const intentAt = '2026-12-11T11:00:00.000Z';
-  const entry = (detail: string | null, id: string, recordedAtIso: string) => ({ action: 'collect', status: 'completed', detail, id, recordedAtIso });
+  const entry = (detail: string | null, id: string, recordedAtIso: string) => ({
+    id,
+    attemptId: fact.attemptId,
+    workOrderId: 'wo-1',
+    action: 'collect',
+    baseCommit: 'c'.repeat(40),
+    recordedAtIso,
+    status: 'completed',
+    sessionId: null,
+    detail,
+  });
   const intentDetail = formatWorktreeRecreateDetail('intent', fact) as string;
   const completedDetail = formatWorktreeRecreateDetail('completed', fact) as string;
   const claimDetail = (n: number) => formatWorktreeRecreateFinishDetail(n, fact) as string;
@@ -274,7 +284,7 @@ describe('open recreate intent and finish claims', () => {
     expect(unfinishedWorktreeRecreateOf([entry('worktree-recreate/v1 runId=broken', intentId, intentAt)], fact.runId)).toBe('refused');
   });
 
-  it('reads the claims of one intent in try order and refuses a corrupt or misnamed claim', () => {
+  it('reads the claims of one intent in try order', () => {
     expect(worktreeRecreateFinishClaimsOf([entry(intentDetail, intentId, intentAt)], intent)).toEqual({ kind: 'none' });
     const first = entry(claimDetail(1), intentId + ':finish:1', '2026-12-11T12:00:00.000Z');
     const second = entry(claimDetail(2), intentId + ':finish:2', '2026-12-11T13:00:00.000Z');
@@ -285,45 +295,92 @@ describe('open recreate intent and finish claims', () => {
         { tryNumber: 2, entryId: intentId + ':finish:2', recordedAtIso: '2026-12-11T13:00:00.000Z' },
       ],
     });
-    expect(worktreeRecreateFinishClaimsOf([{ ...first, id: intentId + ':finish:9' }], intent)).toEqual({
-      kind: 'refused',
-      reason: 'record-malformed',
-    });
-    expect(worktreeRecreateFinishClaimsOf([{ ...first, recordedAtIso: 'unreadable' }], intent)).toEqual({
-      kind: 'refused',
-      reason: 'unreadable-time',
-    });
-    const other = { ...fact, headSha: 'b'.repeat(40) };
-    expect(worktreeRecreateFinishClaimsOf([entry(formatWorktreeRecreateFinishDetail(1, other) as string, intentId + ':finish:1', first.recordedAtIso)], intent)).toEqual({
-      kind: 'refused',
-      reason: 'record-malformed',
-    });
   });
 
-  it('ignores a valid finish claim that belongs to an older recreate intent', () => {
-    const older = { ...fact, headSha: 'b'.repeat(40), releasedAtIso: '2026-12-11T10:00:00.000Z' };
-    const olderIntentId = older.attemptId + ':collect:worktree-recreate:intent:older';
-    const olderClaim = entry(
-      formatWorktreeRecreateFinishDetail(1, older) as string,
-      olderIntentId + ':finish:1',
-      '2026-12-11T10:30:00.000Z',
-    );
-    const mine = entry(claimDetail(1), intentId + ':finish:1', '2026-12-11T12:00:00.000Z');
-    expect(worktreeRecreateFinishClaimsOf([olderClaim, mine], intent)).toEqual({
-      kind: 'found',
-      claims: [{ tryNumber: 1, entryId: intentId + ':finish:1', recordedAtIso: '2026-12-11T12:00:00.000Z' }],
-    });
-    expect(worktreeRecreateFinishClaimsOf([olderClaim], intent)).toEqual({ kind: 'none' });
-  });
+  describe('decides for every journal entry whether it counts, is skipped or refuses the record', () => {
+    const at = '2026-12-11T12:00:00.000Z';
+    const olderFact = { ...fact, headSha: 'b'.repeat(40), releasedAtIso: '2026-12-11T10:00:00.000Z' };
+    const otherRunFact = { ...olderFact, runId: 'run-01JB000000000000000000000B' };
+    const olderId = fact.attemptId + ':collect:worktree-recreate:intent:older';
+    const otherRunId = fact.attemptId + ':collect:worktree-recreate:intent:other-run';
+    const intents = [
+      entry(formatWorktreeRecreateDetail('intent', olderFact), olderId, '2026-12-11T10:01:00.000Z'),
+      entry(formatWorktreeRecreateDetail('intent', otherRunFact), otherRunId, '2026-12-11T10:01:00.000Z'),
+      entry(intentDetail, intentId, intentAt),
+    ];
+    const claim = (n = 1, time = at) => entry(claimDetail(n), intentId + ':finish:' + String(n), time);
+    const claimOf = (other: WorktreeReleasedFact, id: string) => entry(formatWorktreeRecreateFinishDetail(1, other), id, at);
+    const without = (key: string) => Object.fromEntries(Object.entries(claim()).filter(([name]) => name !== key));
+    const detailWith = (from: string, to: string) => ({ ...claim(), detail: claimDetail(1).replace(from, to) });
 
-  it('refuses a claim whose entry id is missing or is not a string', () => {
-    const first = entry(claimDetail(1), intentId + ':finish:1', '2026-12-11T12:00:00.000Z');
-    for (const id of [undefined, null, 7, '', { id: 'x' }]) {
-      expect(worktreeRecreateFinishClaimsOf([{ ...first, id }], intent)).toEqual({
-        kind: 'refused',
-        reason: 'record-malformed',
-      });
-    }
+    it.each<[string, readonly unknown[], readonly number[]]>([
+      ['one claim', [claim()], [1]],
+      ['three claims, 60 minutes apart', [claim(1), claim(2, '2026-12-11T13:00:00.000Z'), claim(3, '2026-12-11T14:00:00.000Z')], [1, 2, 3]],
+      ['a claim later than any clock here', [claim(1, '2099-01-01T00:00:00.000Z')], [1]],
+      ['a claim in another time zone', [claim(1, '2026-12-11T07:00:00-05:00')], [1]],
+    ])('counts %s', (_label, claims, tries) => {
+      const read = worktreeRecreateFinishClaimsOf([...intents, ...claims], intent);
+      expect(read.kind === 'found' ? read.claims.map((one) => one.tryNumber) : read).toEqual(tries);
+    });
+
+    it.each<[string, unknown]>([
+      ['a claim of an older recreate of this run', claimOf(olderFact, olderId + ':finish:1')],
+      ['a claim of a recreate of another run', claimOf(otherRunFact, otherRunId + ':finish:1')],
+      ['an entry of another action', { ...entry('session started', 'dispatch-1', at), action: 'dispatch' }],
+      ['an entry without a detail', entry(null, 'collect-1', at)],
+      ['an entry of an older release without an id', { action: 'collect', status: 'completed', detail: 'collected' }],
+    ])('skips %s', (_label, other) => {
+      expect(worktreeRecreateFinishClaimsOf([...intents, other], intent)).toEqual({ kind: 'none' });
+      expect(worktreeRecreateFinishClaimsOf([...intents, other, claim()], intent)).toMatchObject({ kind: 'found', claims: [{ tryNumber: 1 }] });
+    });
+
+    it.each<[string, readonly unknown[]]>([
+      ['an entry that is not a record', ['text']],
+      ['an entry whose action is not text', [{ ...claim(), action: 7 }]],
+      ['an entry whose status is missing', [without('status')]],
+      ['a claim under another action', [{ ...claim(), action: 'stop' }]],
+      ['a claim under another status', [{ ...claim(), status: 'ambiguous' }]],
+      ['a claim id with no detail', [{ ...claim(), detail: null }]],
+      ['a claim id with a detail that is not text', [{ ...claim(), detail: 7 }]],
+      ['a claim id with the detail of something else', [{ ...claim(), detail: 'collected' }]],
+      ['a claim tag without fields', [{ ...claim(), detail: 'worktree-recreate-finish/v1' }]],
+      ['a claim of an unknown version', [detailWith('/v1', '/v2')]],
+      ['a claim without its run id', [detailWith('runId=' + fact.runId + ' ', '')]],
+      ['a claim with an impossible run id', [detailWith(fact.runId, '%20')]],
+      ['a claim of another run under this intent', [claimOf(otherRunFact, intentId + ':finish:1')]],
+      ['a claim of an older release under this intent', [claimOf(olderFact, intentId + ':finish:1')]],
+      ['a claim without an entry id', [without('id')]],
+      ['a claim whose entry id is null', [{ ...claim(), id: null }]],
+      ['a claim whose entry id is a number', [{ ...claim(), id: 7 }]],
+      ['a claim whose entry id is empty', [{ ...claim(), id: '' }]],
+      ['a claim of this release under an unknown entry id', [{ ...claim(), id: 'unknown' }]],
+      ['a claim of this release under an unknown intent', [{ ...claim(), id: 'unknown:finish:1' }]],
+      ['a claim of this release under an older intent', [{ ...claim(), id: olderId + ':finish:1' }]],
+      ['a claim of an older release under an unknown intent', [claimOf(olderFact, 'unknown:finish:1')]],
+      ['a claim whose entry id names another try', [{ ...claim(), id: intentId + ':finish:2' }]],
+      ['a claim without its attempt', [without('attemptId')]],
+      ['a claim stored under another attempt', [{ ...claim(), attemptId: 'attempt-2' }]],
+      ['a claim whose work order is not text', [{ ...claim(), workOrderId: 7 }]],
+      ['a claim without a try number', [detailWith('try=1 ', '')]],
+      ['a claim whose try number is not a number', [detailWith('try=1', 'try=one')]],
+      ['try number 0', [detailWith('try=1', 'try=0')]],
+      ['try number 4', [detailWith('try=1', 'try=4')]],
+      ['the same try twice', [claim(), claim()]],
+      ['the same try twice at different times', [claim(), claim(1, '2026-12-11T13:00:00.000Z')]],
+      ['a second try without a first', [claim(2)]],
+      ['a third try without a second', [claim(), claim(3, '2026-12-11T14:00:00.000Z')]],
+      ['a claim without a time', [without('recordedAtIso')]],
+      ['a claim whose time is a number', [{ ...claim(), recordedAtIso: 7 }]],
+      ['a claim before its intent', [claim(1, '2026-12-11T10:00:00.000Z')]],
+      ['a second try before the first', [claim(), claim(2, '2026-12-11T11:30:00.000Z')]],
+      ['a second try 59 minutes after the first', [claim(), claim(2, '2026-12-11T12:59:00.000Z')]],
+    ])('refuses %s', (_label, damaged) => {
+      expect(worktreeRecreateFinishClaimsOf([...intents, ...damaged], intent)).toEqual({ kind: 'refused', reason: 'record-malformed' });
+    });
+
+    it.each(['unreadable', '2026-02-30T11:00:00.000Z', '2026-12-11T12:00:00.000'])('refuses the claim time %s as unreadable', (time) => {
+      expect(worktreeRecreateFinishClaimsOf([...intents, claim(1, time)], intent)).toEqual({ kind: 'refused', reason: 'unreadable-time' });
+    });
   });
 
   it('refuses a time that names a day its month does not have', () => {
