@@ -1,4 +1,4 @@
-import { mkdir } from 'node:fs/promises';
+import { chmod, lstat, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { lookupVerb } from '@fleet/hostd-protocol';
 import { createAuditLog, createFileAuditSink, type AuditLog } from './audit-log.js';
@@ -13,6 +13,8 @@ import { MIN_TRANSPORT_QUEUE, handlerExecutor, runJobLoop } from './job-loop.js'
 import { createProcessGroup, type ProcessGroup } from './process-group.js';
 import { assertSafeBaseUrl, createPullTransport, type HttpClient, type RunnerAuth } from './pull-transport.js';
 import { createFileRunnerAuth, readRunnerCredential } from './runner-auth.js';
+import { createStartResultDelivery } from './start-result-delivery.js';
+import { createStartResultOutbox, recordingLauncher } from './start-result-outbox.js';
 import type { VerbHandler } from './session.js';
 import type { HostdTransport } from './transport.js';
 
@@ -90,6 +92,19 @@ function readLaneDispatchSetup(options: PullAgentOptions, config: ConfigLoadResu
   }
 }
 
+/**
+ * Kept start results are delivered in the background only for the exact value `1`. A throwing getter or any
+ * other value leaves the switch off, and then the agent never makes an outbox directory.
+ */
+function resultOutboxEnabled(options: PullAgentOptions): boolean {
+  try {
+    const env = options.env ?? process.env;
+    return env['FLEET_HOSTD_RESULT_OUTBOX'] === '1';
+  } catch {
+    return false;
+  }
+}
+
 function defaultOnSignal(handler: () => void): () => void {
   process.once('SIGTERM', handler);
   process.once('SIGINT', handler);
@@ -143,6 +158,46 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
   const handlers = buildHandlers(config);
   const laneDispatch = readLaneDispatchSetup(options, config);
   const laneDispatchEnabled = laneDispatch !== undefined;
+  // Kept start results: the launcher is wrapped so every start's answer is stored and delivered in the
+  // background, beside the job loop. An unusable outbox directory is reported once and the agent goes on
+  // without it, so starts are never held back.
+  let launcher = laneDispatch?.launcher;
+  let waitSettled: (() => Promise<void>) | undefined;
+  let finishDelivery: (() => Promise<void>) | undefined;
+  if (laneDispatch !== undefined && resultOutboxEnabled(options)) {
+    const outboxDir = path.join(stateDir, 'outbox');
+    try {
+      await mkdir(outboxDir, { recursive: true, mode: 0o700 });
+      // A link in its place is not a usable directory.
+      if (!(await lstat(outboxDir)).isDirectory()) throw new Error('not a directory');
+      await chmod(outboxDir, 0o700);
+      const outbox = createStartResultOutbox({ directory: outboxDir });
+      const sleep = options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+      const delivery = createStartResultDelivery({
+        outbox,
+        client: options.client ?? createFetchHttpClient(),
+        auth: options.auth ?? createFileRunnerAuth(options.credentialFile),
+        baseUrl: options.server,
+        sleep,
+        requestTimeoutMs: options.requestTimeoutMs ?? 30_000,
+        report,
+      });
+      const recorded = recordingLauncher(laneDispatch.launcher, outbox, () => report('fleet-hostd: start-result-dropped'));
+      launcher = {
+        launch: async (request) => {
+          const answer = await recorded.launch(request);
+          delivery.wake();
+          return answer;
+        },
+      };
+      // A start takes up to 10 s for git and 50 s for the session; past 65 s the end goes on without it.
+      waitSettled = (): Promise<void> => Promise.race([recorded.settled(), sleep(65_000)]);
+      delivery.start();
+      finishDelivery = (): Promise<void> => delivery.stop(5_000);
+    } catch {
+      report('fleet-hostd: start-result-outbox-unusable');
+    }
+  }
   // The pull agent's own map: `lane.dispatch` is added here and never to `buildHandlers`, so stdio never carries it.
   const pullHandlers = new Map<string, VerbHandler>(handlers);
   if (laneDispatch !== undefined) {
@@ -151,7 +206,7 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
       createLaneDispatchHandler({
         config,
         registeredRepositories: laneDispatch.registeredRepositories,
-        launcher: laneDispatch.launcher,
+        launcher: launcher ?? laneDispatch.launcher,
       }),
     );
   }
@@ -213,6 +268,9 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
       clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
       maxJobs,
     });
+    // Whatever ended the loop, a start still in progress gets its result on disk before the last pass.
+    if (waitSettled !== undefined) await waitSettled();
+    if (finishDelivery !== undefined) await finishDelivery();
     if (signalled) return 0;
     if (transport.failed?.() === true) return EXIT_UNDELIVERED;
     return receiveFailed || ends.some((end) => end.end === 'transport-failed') ? 1 : 0;
