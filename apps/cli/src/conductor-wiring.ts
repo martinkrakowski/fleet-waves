@@ -62,6 +62,7 @@ import { isSameModelFamily, underlyingModelFamily, EvidenceArchiveAdapter } from
 import { baseBranchCiQuestion } from './base-branch-ci.js';
 import { createDryRunFakes } from './conductor-dry-run.js';
 import { createWaitingStartStep } from './conductor-waiting-starts.js';
+import { seatHealthStepOf } from './conductor-seat-health.js';
 import { isSafeCreditProxyUrl } from './credit-proxy.js';
 import { ConductorPassOutcomeStore, passOutcomeStoreOf } from './conductor-pass-outcomes.js';
 import { types } from 'node:util';
@@ -714,6 +715,12 @@ export function buildLiveConductorDriver(
           recordAttentionItem: (body, actor) => conductor.recordAttentionItem(body, actor),
           attentionProjectId,
         });
+  // The seat-health step, composed once per driver behind policy.seats.skipUnhealthySeatKeys and a state directory.
+  const seatHealthStep = seatHealthStepOf(runtime, {
+    stateDir: options.stateDir,
+    recordAttentionItem: (body, actor) => conductor.recordAttentionItem(body, actor),
+    attentionProjectId,
+  });
   return {
     ...buildConductorDriver({
       driverLease: conductor.driverLease,
@@ -746,7 +753,9 @@ export function buildLiveConductorDriver(
       releaseHeldWorkOrders: (nowIso) => heldRelease.releaseHeldWorkOrders(nowIso),
       ...(startWaitingUnits === undefined ? {} : { startWaitingUnits }),
       // C4: the per-pair preflight runs once at the start of each non-halted pass.
-      // Once per pass, before the preflight: a role with no active seat raises its one attention item.
+      // Once per pass, before the preflight: a role with no active seat raises its one attention item, and, behind
+      // policy.seats.skipUnhealthySeatKeys, the seat marks are refreshed and at most one marked key probed. Both
+      // steps never change the pass result.
       preflightRunnerPairs: async (nowIso) => {
         await raiseRolesWithoutSeat({
           turnedOffSeats: execution.turnedOffSeats,
@@ -754,6 +763,9 @@ export function buildLiveConductorDriver(
           attentionProjectId,
           nowIso,
         });
+        if (seatHealthStep !== undefined) {
+          await seatHealthStep(nowIso);
+        }
         return preflightPairs.preflightRunnerPairs(nowIso);
       },
       // SPEND-1B: the live pass checks the real credit floor before admitting any run.
