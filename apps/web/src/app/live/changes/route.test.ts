@@ -8,9 +8,10 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockCreateChangeRelay, mockReadWebClientApiToken } = vi.hoisted(() => ({
+const { mockCreateChangeRelay, mockReadWebClientApiToken, mockMintScopedSessionToken } = vi.hoisted(() => ({
   mockCreateChangeRelay: vi.fn(),
   mockReadWebClientApiToken: vi.fn(),
+  mockMintScopedSessionToken: vi.fn(),
 }));
 
 vi.mock("../../../lib/live/changes-relay", () => ({
@@ -21,6 +22,11 @@ vi.mock("../../../lib/api-client", () => ({
   readWebClientApiToken: mockReadWebClientApiToken,
 }));
 
+vi.mock("../../../lib/write-proxy", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../../lib/write-proxy")>();
+  return { ...actual, mintScopedSessionToken: mockMintScopedSessionToken };
+});
+
 const { GET } = await import("./route");
 
 const RELAYS_KEY = Symbol.for("fleet.web.activeChangeRelays");
@@ -28,6 +34,16 @@ const RELAYS_KEY = Symbol.for("fleet.web.activeChangeRelays");
 function sameOriginRequest(): Request {
   return new Request("http://127.0.0.1:3000/live/changes", {
     headers: { host: "127.0.0.1:3000", "sec-fetch-site": "same-origin" },
+  });
+}
+
+function sameOriginWithSession(webSessionId: string): Request {
+  return new Request("http://127.0.0.1:3000/live/changes", {
+    headers: {
+      host: "127.0.0.1:3000",
+      "sec-fetch-site": "same-origin",
+      "x-fleet-web-session": webSessionId,
+    },
   });
 }
 
@@ -58,12 +74,15 @@ const UNCONFIGURED_REASON = { reason: "api boundary is not configured" };
 describe("GET /live/changes", () => {
   let originalFleetApiUrl: string | undefined;
   let originalNextPublicFleetApiUrl: string | undefined;
+  let originalFleetWebLiveSessionTokens: string | undefined;
 
   beforeEach(() => {
     originalFleetApiUrl = process.env.FLEET_API_URL;
     originalNextPublicFleetApiUrl = process.env.NEXT_PUBLIC_FLEET_API_URL;
+    originalFleetWebLiveSessionTokens = process.env.FLEET_WEB_LIVE_SESSION_TOKENS;
     delete process.env.FLEET_API_URL;
     delete process.env.NEXT_PUBLIC_FLEET_API_URL;
+    delete process.env.FLEET_WEB_LIVE_SESSION_TOKENS;
     vi.clearAllMocks();
     delete (globalThis as Record<symbol, unknown>)[RELAYS_KEY];
   });
@@ -78,6 +97,11 @@ describe("GET /live/changes", () => {
       delete process.env.NEXT_PUBLIC_FLEET_API_URL;
     } else {
       process.env.NEXT_PUBLIC_FLEET_API_URL = originalNextPublicFleetApiUrl;
+    }
+    if (originalFleetWebLiveSessionTokens === undefined) {
+      delete process.env.FLEET_WEB_LIVE_SESSION_TOKENS;
+    } else {
+      process.env.FLEET_WEB_LIVE_SESSION_TOKENS = originalFleetWebLiveSessionTokens;
     }
     vi.clearAllMocks();
   });
@@ -343,5 +367,247 @@ describe("GET /live/changes", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("answers 401 without a live web session", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
+    mockMintScopedSessionToken.mockResolvedValue({ outcome: "unauthenticated" });
+
+    const missing = await GET(sameOriginRequest());
+    expect(missing.status).toBe(401);
+    expect(missing.headers.get("content-type")).toBe("application/json");
+    expect(missing.headers.get("cache-control")).toBe("no-store");
+    await expect(missing.json()).resolves.toEqual({ reason: "a live web session is required" });
+    expect(mockMintScopedSessionToken).not.toHaveBeenCalled();
+    expect(mockCreateChangeRelay).not.toHaveBeenCalled();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+
+    const dead = await GET(sameOriginWithSession("dead-session"));
+    expect(dead.status).toBe(401);
+    expect(dead.headers.get("content-type")).toBe("application/json");
+    expect(dead.headers.get("cache-control")).toBe("no-store");
+    await expect(dead.json()).resolves.toEqual({ reason: "a live web session is required" });
+    expect(mockMintScopedSessionToken).toHaveBeenCalledWith({
+      webSessionId: "dead-session",
+      scope: "read",
+      apiBaseUrl: "http://env-api-1",
+    });
+    expect(mockCreateChangeRelay).not.toHaveBeenCalled();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+  });
+
+  it("answers 503 when no token can be minted", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
+    mockMintScopedSessionToken.mockResolvedValue({ outcome: "unavailable" });
+
+    const res = await GET(sameOriginWithSession("web-session-1"));
+    expect(res.status).toBe(503);
+    expect(res.headers.get("content-type")).toBe("application/json");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    await expect(res.json()).resolves.toEqual({ reason: "no live token could be issued" });
+    expect(mockMintScopedSessionToken).toHaveBeenCalledWith({
+      webSessionId: "web-session-1",
+      scope: "read",
+      apiBaseUrl: "http://env-api-1",
+    });
+    expect(mockCreateChangeRelay).not.toHaveBeenCalled();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+  });
+
+  it("never uses the shared bearer when the switch is on", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
+    mockReadWebClientApiToken.mockReturnValue("shared-bearer-value");
+    mockMintScopedSessionToken.mockResolvedValue({ outcome: "minted", token: "minted-read-token" });
+    mockCreateChangeRelay.mockResolvedValue({
+      status: "streaming",
+      body: new ReadableStream<Uint8Array>({ start: (controller) => controller.close() }),
+    });
+
+    const res = await GET(sameOriginWithSession("web-session-1"));
+    expect(res.status).toBe(200);
+    await res.text();
+    expect(mockMintScopedSessionToken).toHaveBeenCalledWith({
+      webSessionId: "web-session-1",
+      scope: "read",
+      apiBaseUrl: "http://env-api-1",
+    });
+    expect(mockCreateChangeRelay).toHaveBeenCalledWith({
+      url: "http://env-api-1",
+      token: "minted-read-token",
+      signal: expect.any(AbortSignal),
+    });
+    expect(mockReadWebClientApiToken).not.toHaveBeenCalled();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+  });
+
+  it("keeps the shared bearer relay when the switch is off", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    mockReadWebClientApiToken.mockReturnValue("shared-bearer-value");
+    mockCreateChangeRelay.mockResolvedValue({ status: "unavailable", reason: "down" });
+
+    for (const value of [undefined, "", "0", "true", " 1", "1 ", "yes"]) {
+      if (value === undefined) {
+        delete process.env.FLEET_WEB_LIVE_SESSION_TOKENS;
+      } else {
+        process.env.FLEET_WEB_LIVE_SESSION_TOKENS = value;
+      }
+      mockMintScopedSessionToken.mockClear();
+      mockCreateChangeRelay.mockClear();
+      mockReadWebClientApiToken.mockClear();
+
+      const res = await GET(sameOriginWithSession("web-session-1"));
+      expect(res.status).toBe(503);
+      expect(mockMintScopedSessionToken).not.toHaveBeenCalled();
+      expect(mockReadWebClientApiToken).toHaveBeenCalledTimes(1);
+      expect(mockCreateChangeRelay).toHaveBeenCalledWith({
+        url: "http://env-api-1",
+        token: "shared-bearer-value",
+        signal: expect.any(AbortSignal),
+      });
+      expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+    }
+  });
+
+  it("answers 401 without minting for a missing, empty or over-256-character session header", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
+    mockMintScopedSessionToken.mockResolvedValue({ outcome: "unauthenticated" });
+
+    for (const header of [null, "", "a".repeat(257)]) {
+      mockMintScopedSessionToken.mockClear();
+      const request = header === null ? sameOriginRequest() : sameOriginWithSession(header);
+      const res = await GET(request);
+      expect(res.status).toBe(401);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      await expect(res.json()).resolves.toEqual({ reason: "a live web session is required" });
+      expect(mockMintScopedSessionToken).not.toHaveBeenCalled();
+      expect(mockCreateChangeRelay).not.toHaveBeenCalled();
+      expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+    }
+  });
+
+  it("asks for a token for a session header of exactly 256 characters", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
+    const header = "a".repeat(256);
+    mockMintScopedSessionToken.mockResolvedValue({ outcome: "unauthenticated" });
+
+    const res = await GET(sameOriginWithSession(header));
+    expect(res.status).toBe(401);
+    expect(mockMintScopedSessionToken).toHaveBeenCalledWith({
+      webSessionId: header,
+      scope: "read",
+      apiBaseUrl: "http://env-api-1",
+    });
+    expect(mockCreateChangeRelay).not.toHaveBeenCalled();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+  });
+
+  it.each(["__proto__", "constructor", "prototype"])(
+    "answers 401 for the reserved session id %s",
+    async (sessionId) => {
+      process.env.FLEET_API_URL = "http://env-api-1";
+      process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
+      mockMintScopedSessionToken.mockResolvedValue({ outcome: "unauthenticated" });
+
+      const res = await GET(sameOriginWithSession(sessionId));
+      expect(res.status).toBe(401);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      await expect(res.json()).resolves.toEqual({ reason: "a live web session is required" });
+      expect(mockMintScopedSessionToken).toHaveBeenCalledWith({
+        webSessionId: sessionId,
+        scope: "read",
+        apiBaseUrl: "http://env-api-1",
+      });
+      expect(mockCreateChangeRelay).not.toHaveBeenCalled();
+      expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+    },
+  );
+
+  it("answers 401 for a repeated session header joined into one unknown session", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
+    mockMintScopedSessionToken.mockResolvedValue({ outcome: "unauthenticated" });
+    const request = sameOriginRequest();
+    request.headers.append("x-fleet-web-session", "first-session");
+    request.headers.append("x-fleet-web-session", "second-session");
+    expect(request.headers.get("x-fleet-web-session")).toBe("first-session, second-session");
+
+    const res = await GET(request);
+    expect(res.status).toBe(401);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    await expect(res.json()).resolves.toEqual({ reason: "a live web session is required" });
+    expect(mockMintScopedSessionToken).toHaveBeenCalledWith({
+      webSessionId: "first-session, second-session",
+      scope: "read",
+      apiBaseUrl: "http://env-api-1",
+    });
+    expect(mockCreateChangeRelay).not.toHaveBeenCalled();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+  });
+
+  it("checks origin, configuration and the relay slot before reading the live session", async () => {
+    process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
+    mockMintScopedSessionToken.mockResolvedValue({ outcome: "minted", token: "minted-read-token" });
+
+    const foreign = await GET(foreignRequest());
+    expect(foreign.status).toBe(403);
+    const unconfigured = await GET(sameOriginWithSession("web-session-1"));
+    expect(unconfigured.status).toBe(503);
+    process.env.FLEET_API_URL = "http://env-api-1";
+    (globalThis as Record<symbol, unknown>)[RELAYS_KEY] = 8;
+    const full = await GET(sameOriginWithSession("web-session-1"));
+    expect(full.status).toBe(429);
+    expect(mockMintScopedSessionToken).not.toHaveBeenCalled();
+    expect(mockCreateChangeRelay).not.toHaveBeenCalled();
+  });
+
+  it("answers 499 and opens no relay when the request is abandoned while the token is minted", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
+    const controller = new AbortController();
+    const request = new Request("http://127.0.0.1:3000/live/changes", {
+      headers: {
+        host: "127.0.0.1:3000",
+        "sec-fetch-site": "same-origin",
+        "x-fleet-web-session": "web-session-1",
+      },
+      signal: controller.signal,
+    });
+    let resolveMint: (value: unknown) => void = () => undefined;
+    mockMintScopedSessionToken.mockReturnValue(
+      new Promise((resolve) => {
+        resolveMint = resolve;
+      }),
+    );
+
+    const pending = GET(request);
+    await Promise.resolve();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(1);
+
+    controller.abort();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+    resolveMint({ outcome: "minted", token: "minted-read-token" });
+    const res = await pending;
+
+    expect(res.status).toBe(499);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    await expect(res.json()).resolves.toEqual({ reason: "the request was abandoned" });
+    expect(mockCreateChangeRelay).not.toHaveBeenCalled();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
+  });
+
+  it("releases the slot when minting the session token throws", async () => {
+    process.env.FLEET_API_URL = "http://env-api-1";
+    process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
+    mockMintScopedSessionToken.mockRejectedValue(new Error("mint boom"));
+
+    await expect(GET(sameOriginWithSession("web-session-1"))).rejects.toThrow("mint boom");
+
+    expect(mockCreateChangeRelay).not.toHaveBeenCalled();
+    expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
   });
 });
