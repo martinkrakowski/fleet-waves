@@ -189,8 +189,8 @@ export function requireKindPromptPlan(kind: unknown): KindPromptPlan {
   return plan;
 }
 
-/** Byte cap for the diff embedded in a kind review prompt. */
-export const MAX_OCM_EMBEDDED_DIFF_BYTES = 119_000;
+/** Byte cap for the diff embedded in a kind review prompt, leaving room for the prompt framing below MAX_OCM_PROMPT_BYTES. */
+export const MAX_OCM_EMBEDDED_DIFF_BYTES = 118_500;
 
 /** The fixed reason a review is refused because the diff under review could not be read. */
 export const DIFF_UNAVAILABLE_REASON = 'diff-unavailable';
