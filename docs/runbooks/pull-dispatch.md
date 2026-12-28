@@ -40,9 +40,11 @@ python3 -m json.tool "$registry.new" >/dev/null && chmod 600 "$registry.new" && 
 | API | `FLEET_STATE_DIR` | must be the conductor's: a submitted job is compared with the attempt recorded there |
 | API | `FLEET_RUNNER_DIGEST_FILE` | digests of the runners' credentials |
 | API | `FLEET_RUNNER_CLIENT_DIGEST_FILE` | digests of the conductor's two tokens, scopes `operate` and `read`; submit and cancel accept only an `operate` token listed here |
+| API, Conductor | `FLEET_RUNNER_DURABLE_OUTCOMES=1` | durable runner memory under the state directory, so the conductor can settle the late result of a start; the API and conductor need this switch together |
 | API | `runner-registry` in its state directory, 0600 | one `<repository> <runnerId> <hostScope>` per line, one space between fields |
 | Agent | `FLEET_PULL_SHADOW=1` | answers shadow jobs; starts nothing, also when the config has a `laneLauncher` |
 | Agent | `laneLauncher` in its config file | lets the agent start lanes |
+| Agent | `FLEET_HOSTD_RESULT_OUTBOX=1` | keeps each lane start's result in a private outbox and posts it until the server confirms it |
 
 In `runner-registry`, `hostScope` must be the installation's name of the host, because the API picks the line by the host recorded
 on the attempt. A repository served on two hosts has two lines. A repository known under two URLs needs a line for each.
@@ -57,6 +59,23 @@ that set.
 
 Run the agent as a service that ends only its main process when it stops (for systemd, `KillMode=process`). Otherwise a restart of
 the agent also ends the clients of lanes it started.
+
+## Durable results
+
+`FLEET_RUNNER_DURABLE_OUTCOMES` and `FLEET_HOSTD_RESULT_OUTBOX` are both off by default and on only for exactly `1`. The API and
+the conductor need `FLEET_RUNNER_DURABLE_OUTCOMES` together, with the same state directory: the API keeps the last grant of each
+job, its cancels, the results of jobs and the late results of starts in a private file under the state directory
+(`runner-state/memory.json`) for 24 hours, with no token kept, and the conductor reads the late result of a start to settle a
+dispatch whose answer never came back. Without the switch on both processes, late results are ignored.
+
+With `FLEET_HOSTD_RESULT_OUTBOX=1`, the agent keeps the result of every lane start in a private outbox directory under its state
+directory (`outbox/`), with no token, path or brief kept, and posts it to `POST /runner/v1/results` in the background until the
+server confirms it. Entries older than 24 hours are dropped, and above 256 stored or 64 set-aside entries the oldest go. Starts
+are never held back by an undelivered result; an older build of the API, conductor or agent ignores these files.
+
+`start-result-conflict` reports a result the server refused as contradicting what it knows (409): the entry is set aside on disk,
+never silently deleted. Look at the server's own record before doing anything by hand. The service must allow the agent 90 seconds
+to stop (for systemd, for example `TimeoutStopSec=90`), so the agent's last delivery pass can finish sending the results it kept.
 
 ## Before `shadow`
 

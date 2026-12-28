@@ -27,6 +27,7 @@ import {
   BriefKnowledgeAdapter,
   CancelPreparedAttemptUseCase,
   CollectAttemptArtifactsUseCase,
+  createLatePullStartReader,
   CommitEditOnlyAttemptUseCase,
   CommitSeatSelectionUseCase,
   ConductorHaltAdapter,
@@ -1088,6 +1089,16 @@ export function composeExecution(input: ComposeExecutionInput) {
   const shadowPullEnv = options?.env ?? process.env;
   const shadowPullProblems = new Set<string>();
   const pullStartClientOf = options?.createPullStartClient ?? createPullStartClient;
+  // Only the durable-outcomes switch and a state directory enable the late
+  // reader; without either, reconcile and advance keep failing closed to none.
+  const readLateStart =
+    shadowPullEnv.FLEET_RUNNER_DURABLE_OUTCOMES === '1' && stateDir !== undefined && stateDir.trim() !== ''
+      ? createLatePullStartReader({
+          ledger: new PullStartLedgerFileAdapter({ stateDir }),
+          client: () => pullStartClientOf(shadowPullEnv),
+          now: Date.now,
+        })
+      : undefined;
   const wrapShadowRunner = (inner: ExecutionRunnerPort, hostName: string | undefined): ExecutionRunnerPort =>
     composePullRunnerForHost({
       registryPath: shadowPullEnv.FLEET_SHADOW_PULL_RUNNERS,
@@ -1132,6 +1143,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     executionJournal,
     mergeRecordRepository,
     ...(recordForgeObservation === undefined ? {} : { recordForgeObservation }),
+    ...(readLateStart === undefined ? {} : { readLateStart }),
     workspace,
     savedEdits: new WorktreeRecreateAdapter({
       executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
@@ -1278,6 +1290,7 @@ export function composeExecution(input: ComposeExecutionInput) {
       usage: opencodeUsage,
       spendLedger,
       isProxy: types.isProxy,
+      ...(readLateStart === undefined ? {} : { readLateStart }),
     }),
     // FC12B fix round 2: the stop use case is wrapped with the authority
     // event emission; the audited wrapper's outcome is flattened back to the
