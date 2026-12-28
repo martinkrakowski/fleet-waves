@@ -743,29 +743,45 @@ describe('runPullAgent kept start results', () => {
 
   it('ends after the 65-second wait and still keeps the result of a start that settles later', async () => {
     vi.useFakeTimers();
-    const timerSpy = vi.spyOn(globalThis, 'setTimeout');
+    const setFakeTimer = globalThis.setTimeout;
+    const onArmed = new Map<number | undefined, () => void>();
+    /** Resolves when the agent sets a timer of this length: the clock may only move once it is there. */
+    const armed = (ms: number): Promise<void> => new Promise((resolve) => void onArmed.set(ms, resolve));
+    const timerSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: () => void, ms?: number) => {
+      const timer = setFakeTimer(callback, ms);
+      onArmed.get(ms)?.();
+      return timer;
+    }) as typeof setTimeout);
     try {
       const jobId = 'attempt-1.p1';
       let settle: ((answer: typeof STARTED) => void) | undefined;
-      const launch = vi.fn(() => new Promise<typeof STARTED>((resolve) => { settle = resolve; }));
+      let markLaunched: () => void = () => undefined;
+      const launched = new Promise<void>((resolve) => { markLaunched = resolve; });
+      const launch = vi.fn(() => {
+        markLaunched();
+        return new Promise<typeof STARTED>((resolve) => { settle = resolve; });
+      });
+      const killGrace = armed(1_000);
+      const startWait = armed(65_000);
       const cancel = encodeCancelFrame({ jobId, leaseId: `lease-${jobId}`, epoch: 1, reason: 'operator' });
       let pulls = 0;
       const running = runShadowStart(
-        (request) => {
+        async (request) => {
           if (!request.url.endsWith('/runner/v1/leases')) return undefined;
           pulls += 1;
-          if (pulls === 2) return reply(200, lines([cancel]));
-          return undefined;
+          if (pulls !== 2) return undefined;
+          // A cancel that arrives before the start would leave nothing to wait for.
+          await launched;
+          return reply(200, lines([cancel]));
         },
         { shadowLauncher: { launch } },
         jobId,
       );
-      await vi.waitFor(() => expect(launch).toHaveBeenCalledTimes(1));
+      await killGrace;
+      expect(launch).toHaveBeenCalledTimes(1);
       // The job loop gives the cancelled start its one-second kill grace before it ends.
       await vi.advanceTimersByTimeAsync(1_000);
-      await vi.waitFor(() =>
-        expect(timerSpy.mock.calls.some((call) => call[1] === 65_000)).toBe(true),
-      );
+      await startWait;
       let ended = false;
       void running.then(() => {
         ended = true;
