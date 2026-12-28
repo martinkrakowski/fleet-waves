@@ -110,6 +110,17 @@ describe("Conductor source wiring", () => {
     expect(panel).toContain("findings.truncated");
   });
 
+  it("keeps the summary badges read-only", () => {
+    const panel = read("components", "reaper-findings-panel.tsx");
+    expect(panel).not.toContain("AlertBox");
+    expect(panel).not.toContain("onConfirm");
+    expect(panel).not.toContain("fetch(");
+    // The badges are the existing read-only badge style, and an unread
+    // summary is said to be unread.
+    expect(panel).toContain("styles.badge");
+    expect(panel).toContain("summary not read");
+  });
+
   it("wires the findings panel into the conductor page", () => {
     expect(client).toContain("ReaperFindingsPanel");
     expect(client).toContain("findings={data.findings}");
