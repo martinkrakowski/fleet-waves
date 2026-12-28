@@ -22,7 +22,7 @@ check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 R=$T/repo
 mkdir -p "$R/scripts" "$R/bin" "$T/tmp"
 cp "$here/scripts/test-bin.sh" "$here"/scripts/*-hash.txt "$R/scripts/"
-cp "$here/bin/ocm-run" "$here/bin/agy-run" "$here/bin/gate-slot" "$R/bin/"
+cp "$here/bin/ocm-run" "$here/bin/agy-run" "$here/bin/gate-slot" "$here/bin/gate-sandbox" "$R/bin/"
 export T
 fresh() { rm -rf "$R/tests" "$T/log" "$T/mark"; mkdir "$R/tests" "$T/mark"; : > "$T/log"; : > "$R/scripts/test-bin-timings.txt"; }
 fake() { cat > "$R/tests/$1.test.sh"; } # the body comes on stdin
@@ -55,7 +55,7 @@ for j in - 1 ''; do
   : > "$T/log"
   run "$j"
   check "jobs '$j': serial, stops at the first failure with its exit code" \
-    '[ "$rc" = 7 ] && [ "$(tr "\n" " " < "$T/log")" = "a b " ] && [ "$(sed 1,3d "$T/o" | tr "\n" " ")" = "== tests/a.test.sh out-a == tests/b.test.sh " ]'
+    '[ "$rc" = 7 ] && [ "$(tr "\n" " " < "$T/log")" = "a b " ] && [ "$(sed "/^test-bin: pin ok /d" "$T/o" | tr "\n" " ")" = "== tests/a.test.sh out-a == tests/b.test.sh " ]'
 done
 for j in 0 17 02 x -1 '2 3' 100; do
   : > "$T/log"
