@@ -236,6 +236,7 @@ import {
   type HeldWorkOrderRepositoryAdapter,
   type LaneUsageLogFileAdapter,
   type SpendLedgerPort,
+  type LatePullStartReader,
   type ExecutorForRecordedHostResult,
   OwnerItemsReadAdapter,
   ReadOwnerTodoUseCase,
@@ -934,6 +935,8 @@ export interface FleetCliRuntime {
   readonly execution: {
     /** Fixed codes of real starts the shadow pull did not record; the conductor reports each once. */
     readonly shadowPullProblems?: ReadonlySet<string>;
+    /** Late result of one attempt's pull start; absent unless durable outcomes are on with a state directory. */
+    readonly readLateStart?: LatePullStartReader;
     /** WB4a/WB7a: the imported lane-plan store behind the `plan` group. */
     readonly lanePlanRepository: LanePlanRepositoryAdapter;
     readonly workOrderRepository: WorkOrderRepositoryAdapter;
