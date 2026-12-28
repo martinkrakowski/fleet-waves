@@ -45,7 +45,7 @@ import { recordedHostOf } from './relaunch.js';
 import { composeKnowledge } from './composition/knowledge.js';
 import { composeEvidence } from './composition/evidence.js';
 import { composeExecutionHosts, runnerCommandModeOf } from './composition/work-execution-hosts.js';
-import { composeExecution } from './composition/work-execution.js';
+import { composeExecution, type RecordForgeObservationUseCase } from './composition/work-execution.js';
 import type { createPullStartClient } from './shadow-pull-client.js';
 import { composeConductor, resolveGraceReapConfig } from './composition/conductor.js';
 import type { RemoteBranchHeadRead } from './composition/worktree-release.js';
@@ -943,6 +943,11 @@ export interface FleetCliRuntime {
     /** The monthly spend ledger: the change cost report reads it and the spend group clears its markers. */
     readonly spendLedger: Pick<SpendLedgerPort, 'readMonth' | 'listPending' | 'clearPending'>;
     readonly mergeRecordRepository: MergeRecordRepositoryAdapter;
+    /**
+     * The forge observation recorder behind `forge sync`; absent in a runtime
+     * without a forge, where the command answers that it is not configured.
+     */
+    readonly recordForgeObservation?: RecordForgeObservationUseCase;
     readonly workspace: WorkspaceAdapter;
     /** Reads and reverse-applies saved worktree patches on the attempt's recorded host. */
     readonly savedEdits: WorktreeRecreateAdapter;
