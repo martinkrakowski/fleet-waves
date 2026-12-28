@@ -191,6 +191,14 @@ describe('readUnitFacts', () => {
       sha256: sha256Of,
     });
     expect(agreed.units[0]!.tier2).toBe(false);
+    await fs.rm(path.join(root, 'briefs', 'lane-a.notes.md'));
+    const missingNotes = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a', planTier: 1 })],
+      sha256: sha256Of,
+    });
+    expect(missingNotes.units[0]!.tier2).toBe(true);
   });
 
   it('reads a dependency that is no known lane as unknown', async () => {
@@ -498,6 +506,48 @@ describe('readUnitFacts', () => {
       sha256: sha256Of,
     });
     expect(noOwned.units[0]!.pathsFree).toBe(null);
+  });
+
+  it('refuses symlinked briefs and fable-receipts directories', async () => {
+    const outsideBriefs = path.join(root, 'outside-briefs');
+    await fs.mkdir(outsideBriefs);
+    await fs.writeFile(path.join(outsideBriefs, 'lane-a.dispatch.md'), DISPATCH);
+    await fs.writeFile(path.join(outsideBriefs, 'lane-a.notes.md'), notesText({ title: 'Escaped', tier: '1' }));
+    await fs.symlink(outsideBriefs, path.join(root, 'briefs'), 'dir');
+    const linkedBriefs = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(linkedBriefs.units[0]!.title).toBe(null);
+    expect(linkedBriefs.units[0]!.briefFiles).toBe(null);
+    expect(linkedBriefs.units[0]!.held).toBe(null);
+    await fs.unlink(path.join(root, 'briefs'));
+    await writeBriefs('lane-a', DISPATCH, notesText({ title: 'Own', tier: '1' }));
+    const outsideReceipts = path.join(root, 'outside-receipts');
+    await fs.mkdir(outsideReceipts);
+    const brief = await fs.readFile(path.join(root, 'briefs', 'lane-a.dispatch.md'));
+    const notes = await fs.readFile(path.join(root, 'briefs', 'lane-a.notes.md'));
+    await fs.writeFile(
+      path.join(outsideReceipts, 'lane-a.receipt'),
+      [
+        'Lane: lane-a',
+        'Verdict: PASS',
+        `Brief-SHA256: ${sha256Of(brief)}`,
+        `Notes-SHA256: ${sha256Of(notes)}`,
+        '',
+      ].join('\n'),
+    );
+    await fs.symlink(outsideReceipts, path.join(root, 'fable-receipts'), 'dir');
+    const linkedReceipts = await readUnitFacts({
+      ...EMPTY_INPUT,
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' })],
+      sha256: sha256Of,
+    });
+    expect(linkedReceipts.units[0]!.reviewed).toBe(null);
+    expect(linkedReceipts.units[0]!.title).toBe('Own');
   });
 
   it('lists held and hold markers and keeps unit order', async () => {

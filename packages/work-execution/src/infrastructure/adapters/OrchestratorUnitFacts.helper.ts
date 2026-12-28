@@ -102,6 +102,8 @@ type FileRead =
 const ABSENT: FileRead = { kind: 'absent' };
 const REFUSED: FileRead = { kind: 'refused' };
 
+type DirectoryState = 'ok' | 'missing' | 'refused';
+
 interface NotesFacts {
   title: string | null;
   tierText: string | null;
@@ -141,10 +143,10 @@ async function readRecord(path: string, maxBytes: number): Promise<FileRead> {
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size < 1 || stat.size > maxBytes) return REFUSED;
-    const buffer = Buffer.alloc(maxBytes);
+    const buffer = Buffer.alloc(maxBytes + 1);
     let length = 0;
-    while (length < maxBytes) {
-      const { bytesRead } = await handle.read(buffer, length, maxBytes - length, length);
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
       if (bytesRead === 0) break;
       length += bytesRead;
     }
@@ -158,6 +160,31 @@ async function readRecord(path: string, maxBytes: number): Promise<FileRead> {
   } finally {
     await handle.close().catch(() => undefined);
   }
+}
+
+/** A fixed child folder must be a real directory on every component, never a link. */
+function subdirectoryState(dir: string, name: string): DirectoryState {
+  const full = join(dir, name);
+  try {
+    const stat = lstatSync(full);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return 'refused';
+    return realpathSync(full) === full ? 'ok' : 'refused';
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'refused';
+  }
+}
+
+/** Reads a fixed file inside a checked child folder; a missing folder means the file is absent. */
+async function readInSubdirectory(
+  dir: string,
+  subdirectory: string,
+  state: DirectoryState,
+  fileName: string,
+  maxBytes: number,
+): Promise<FileRead> {
+  if (state === 'missing') return ABSENT;
+  if (state === 'refused') return REFUSED;
+  return readRecord(join(dir, subdirectory, fileName), maxBytes);
 }
 
 /** The brief folder's entry names once per call, or null when it cannot be listed or is over the cap. */
@@ -290,8 +317,8 @@ function dependenciesMergedFact(facts: NotesFacts, lanes: readonly OrchestratorU
 }
 
 /** False only when both tier sources are known, equal and not 2. */
-function tier2Fact(facts: NotesFacts, planTier: 0 | 1 | 2 | null): boolean {
-  if (!facts.tierKnown || facts.tierText === null || planTier === null) return true;
+function tier2Fact(facts: NotesFacts | null, planTier: 0 | 1 | 2 | null): boolean {
+  if (facts === null || !facts.tierKnown || facts.tierText === null || planTier === null) return true;
   const tier = Number(facts.tierText);
   return tier === 2 || tier !== planTier;
 }
@@ -348,6 +375,8 @@ async function unitFactsOf(
   laneInput: OrchestratorUnitFactsLane,
   lanes: readonly OrchestratorUnitFactsLane[],
   dir: string | null,
+  briefsState: DirectoryState,
+  receiptsState: DirectoryState,
   briefNames: readonly string[] | null,
   orders: readonly OrchestratorUnitFactsOrder[] | null,
   ownerships: readonly (string | null)[] | null,
@@ -370,16 +399,18 @@ async function unitFactsOf(
       pathsFree: null,
     };
   }
-  const dispatch = dir === null ? ABSENT : await readRecord(join(dir, 'briefs', `${lane}.dispatch.md`), MAX_FILE_BYTES);
-  const notes = dir === null ? ABSENT : await readRecord(join(dir, 'briefs', `${lane}.notes.md`), MAX_FILE_BYTES);
-  const receipt = dir === null ? ABSENT : await readRecord(join(dir, 'fable-receipts', `${lane}.receipt`), MAX_FILE_BYTES);
+  const dispatch =
+    dir === null ? ABSENT : await readInSubdirectory(dir, 'briefs', briefsState, `${lane}.dispatch.md`, MAX_FILE_BYTES);
+  const notes = dir === null ? ABSENT : await readInSubdirectory(dir, 'briefs', briefsState, `${lane}.notes.md`, MAX_FILE_BYTES);
+  const receipt =
+    dir === null ? ABSENT : await readInSubdirectory(dir, 'fable-receipts', receiptsState, `${lane}.receipt`, MAX_FILE_BYTES);
   const notesFacts = notes.kind === 'ok' ? parseNotesFacts(notes.record.text) : null;
   const approvedOrder = orders === null || ownerships === null ? null : ownerships.some((owner) => owner === lane);
   return {
     lane,
     title: notesFacts === null ? null : notesFacts.title,
     tierText: notesFacts === null ? null : notesFacts.tierText,
-    tier2: notesFacts === null ? null : tier2Fact(notesFacts, laneInput.planTier),
+    tier2: tier2Fact(notesFacts, laneInput.planTier),
     briefFiles: dir === null ? null : briefFilesFact(dispatch, notes),
     held: heldFact(briefNames, lane),
     reviewed: dir === null ? null : reviewedFact(receipt, dispatch, notes, lane, sha256),
@@ -397,13 +428,26 @@ async function unitFactsOf(
  */
 export async function readUnitFacts(input: OrchestratorUnitFactsInput): Promise<OrchestratorUnitFacts> {
   const dir = resolveTickDirectory(input.dir);
-  const briefNames = dir === null ? null : await listBriefNames(dir);
+  const briefsState: DirectoryState = dir === null ? 'refused' : subdirectoryState(dir, 'briefs');
+  const receiptsState: DirectoryState = dir === null ? 'refused' : subdirectoryState(dir, 'fable-receipts');
+  const briefNames = dir === null || briefsState !== 'ok' ? null : await listBriefNames(dir);
   const dayState = dir === null ? null : await dayStateOf(dir);
   const ownerships = input.approvedOrders === null ? null : orderOwnerLanes(input.lanes, input.approvedOrders);
   const units: OrchestratorUnitFactsUnit[] = [];
   for (const lane of input.lanes) {
     units.push(
-      await unitFactsOf(lane, input.lanes, dir, briefNames, input.approvedOrders, ownerships, input.openPullRequestFiles, input.sha256),
+      await unitFactsOf(
+        lane,
+        input.lanes,
+        dir,
+        briefsState,
+        receiptsState,
+        briefNames,
+        input.approvedOrders,
+        ownerships,
+        input.openPullRequestFiles,
+        input.sha256,
+      ),
     );
   }
   return { dayState, units };
