@@ -105,6 +105,13 @@ export type PrepareBriefPackageUseCaseRequest = PrepareBriefPackageRequest & {
    * conducted gate runs every check CI's required `gate` job runs.
    */
   readonly ciGateParity?: boolean;
+  /**
+   * The seat role the model assignment is matched against: `first-pass` (the
+   * default) matches the plan's first-pass seats, `fix` matches its fix
+   * seats. Absent is `first-pass`, so every existing caller keeps its
+   * behaviour.
+   */
+  readonly seatRole?: 'first-pass' | 'fix';
 };
 
 /**
@@ -354,9 +361,15 @@ function sameModelFamily(left: string, right: string): boolean {
   return isSameModelFamily(underlyingModelFamily(left), underlyingModelFamily(right));
 }
 
+/** The refusal when the assignment names no first-pass seat of the plan. */
+const FIRST_PASS_SEAT_MISMATCH_REASON = 'Model assignment must match a first-pass seat of the seat plan';
+
+/** The refusal when a fix-round assignment names no fix seat of the plan. */
+const FIX_SEAT_MISMATCH_REASON = 'Model assignment must match a fix seat of the seat plan (seatRole is fix)';
+
 /** Validate an optional seat plan against the assignment and reviewer; the plan or a refusal reason. */
 function checkSeatPlan(
-  request: PrepareBriefPackageRequest,
+  request: PrepareBriefPackageUseCaseRequest,
 ): { readonly plan: SeatPlan | undefined } | { readonly reason: string } {
   if (request.seatPlan === undefined) {
     // SR5a: with `firstPassSeat: 'auto'` the commit runs against the request's
@@ -383,12 +396,15 @@ function checkSeatPlan(
     return { reason: 'Independent reviewer shares a model family with seat-plan seat ' + reviewerClash.id };
   }
   const assignment = request.modelAssignment;
+  // The seat role the assignment is matched against: a fix round matches the
+  // plan's fix seats, every other request matches the first-pass seats.
+  const seatRole = request.seatRole === 'fix' ? 'fix' : 'first-pass';
   // SR5a: with `firstPassSeat: 'auto'` the request may carry a placeholder
   // assignment (blank model); the committed seat fills the manifest, so the
   // assignment match check is deferred until after the commit. The plan's
   // structure and reviewer-family checks above still run.
   if (request.firstPassSeat !== 'auto') {
-    const matchesFirstPass = plan.getSeats('first-pass').some((seat) =>
+    const matchesSeatRole = plan.getSeats(seatRole).some((seat) =>
       seatMatchesAssignment(seat, {
         model: assignment.model,
         tool: assignment.seatTool,
@@ -396,8 +412,10 @@ function checkSeatPlan(
         agent: assignment.agent,
       }),
     );
-    if (!matchesFirstPass) {
-      return { reason: 'Model assignment must match a first-pass seat of the seat plan' };
+    if (!matchesSeatRole) {
+      return {
+        reason: seatRole === 'first-pass' ? FIRST_PASS_SEAT_MISMATCH_REASON : FIX_SEAT_MISMATCH_REASON,
+      };
     }
   }
   return { plan };
@@ -623,7 +641,7 @@ function contextDecisionsError(value: unknown): string | null {
  * plan or a refusal reason.
  */
 function validateReviewerAndPlan(
-  request: PrepareBriefPackageRequest,
+  request: PrepareBriefPackageUseCaseRequest,
 ): { readonly reason: string } | { readonly plan: SeatPlan | undefined } {
   if (!isNonEmpty(request.independentReviewer)) {
     return { reason: 'Independent reviewer must be named' };
@@ -678,7 +696,7 @@ function validateReviewerAndPlan(
  * every trap is an accepted residual.
  */
 export function validateStaticBriefRequest(
-  request: PrepareBriefPackageRequest,
+  request: PrepareBriefPackageUseCaseRequest,
   specOptions?: AcceptanceSpecOptions,
 ): { readonly ok: true } | {
   readonly ok: false;
