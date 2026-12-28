@@ -398,6 +398,18 @@ describe('ExpireApprovedWorkOrdersUseCase (C2)', () => {
     }
   });
 
+  it('refuses a malformed suppressExpiredAttentionItem dependency before any expiry work', async () => {
+    const s = stores();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-1'));
+    const attention = vi.fn(raised);
+
+    expect(() => useCase(s, attention, { suppressExpiredAttentionItem: 'true' })).toThrow(TypeError);
+
+    expect((await s.workOrderRepo.findWorkOrderById('wo-1'))?.state).toBe('approved');
+    expect(attention).not.toHaveBeenCalled();
+    expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1')).toHaveLength(0);
+  });
+
   it('is restart safe: a crash after the attention and journal steps replays without a second journal entry', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'c2-'));
     try {
