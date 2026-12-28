@@ -26,6 +26,7 @@ import type {
   LaneRunParkReason,
   LaneRunRecord,
 } from './lane-run-records.js';
+import { LANE_RUN_REVIEW_INPUT_UNREADABLE_MAX } from './lane-run-review-facts.js';
 import {
   afterLaneRunAcceptance,
   afterLaneRunFailure,
@@ -518,6 +519,13 @@ export interface LaneRunReviewFact {
    * the next seat instead of retrying it.
    */
   readonly seatNone?: true;
+  /**
+   * True when the latest answer was unusable (empty, cut off, not parseable or not read-only): the repeat goes
+   * to `reviewSeat` when that is another seat. Absent otherwise.
+   */
+  readonly unusableAnswer?: true;
+  /** Consecutive latest requests whose diff or brief could not be read, so no seat was asked; absent when none. */
+  readonly inputUnreadable?: number;
 }
 
 export interface LaneRunFacts {
@@ -728,6 +736,13 @@ export interface LaneRunFacts {
     readonly mergedConfirmed?: boolean;
     /** With `mergedConfirmed`: whether the merged PR carries the newest collected head (the nearest attempt with artifacts). */
     readonly carry?: 'carried' | 'answered-false' | 'unavailable';
+    /**
+     * The forge confirmed by this pass's reads that the PR was closed without a merge:
+     * a close at least five minutes before the pass, at the run's own branch and base,
+     * not a fork's, and still closed on a fresh read before the decision. The read's
+     * age replaces any stored "seen twice" state; absent reads as unconfirmed.
+     */
+    readonly closedConfirmed?: boolean;
   } | null;
   /** The step whose latest result in this round at this head was a refusal (K1b). */
   readonly refusedStep: LaneRunKeyStep | null;
@@ -1187,6 +1202,38 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     return wait('review-seat-unavailable');
   };
 
+  const reviewAct = (kind: 'brief-check' | 'code-review' | 'pre-merge', seatIndex: number, retry: number | null): LaneRunDecision =>
+    act({ step: kind, round: record.round, seatIndex, head12: facts.head12, retry, attemptOrdinal: null });
+
+  /**
+   * The repeat of a review that gave no usable answer, or null for any other review. An unreadable input is asked
+   * again once on the same seat, which was not at fault, then the run parks: no other seat could read it either.
+   * After an unusable answer the seat choice decides: it names the same seat only when no other one is usable, and
+   * no seat once each has given its two answers. A pre-merge review keeps its own limit of one repeat in all.
+   */
+  const repeatAfterNoAnswer = (kind: 'brief-check' | 'code-review' | 'pre-merge', review: LaneRunReviewFact): LaneRunDecision | null => {
+    if (review.seatIndex === null) {
+      return null;
+    }
+    if (review.inputUnreadable !== undefined) {
+      return review.inputUnreadable < LANE_RUN_REVIEW_INPUT_UNREADABLE_MAX ? reviewAct(kind, review.seatIndex, 1) : park('ambiguous', kind);
+    }
+    // A fresh review of a head that already has a FAIL never moves on: the rules below park it.
+    if (review.unusableAnswer !== true || facts.freshReview !== undefined) {
+      return null;
+    }
+    if (kind === 'pre-merge' && review.retries > 0) {
+      return park('ambiguous', kind);
+    }
+    if (facts.reviewSeat.ok && facts.reviewSeat.seatIndex !== review.seatIndex) {
+      return reviewAct(kind, facts.reviewSeat.seatIndex, null);
+    }
+    if ((review.latestSeatIntents ?? review.retries + 1) === 1) {
+      return reviewAct(kind, review.seatIndex, 1);
+    }
+    return review.verdict === 'no-receipt' ? reviewSeatUnavailableDecision() : park('ambiguous', kind);
+  };
+
   /**
    * The request side of a review kind: none, pending, no-receipt and unknown
    * verdicts. `passed` and `failed` are the caller's, because what follows a
@@ -1252,6 +1299,10 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     }
     if (review.verdict === 'pending') {
       return wait(pendingReason);
+    }
+    const repeat = repeatAfterNoAnswer(kind, review);
+    if (repeat !== null) {
+      return repeat;
     }
     if (review.verdict === 'no-receipt') {
       if (review.retries === 0 && review.seatIndex !== null && review.seatNone !== true) {
@@ -1763,6 +1814,10 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
             attemptOrdinal: null,
           });
         }
+        // The second review's own input could not be read, repeatedly: no seat is at fault and none can help.
+        if ((facts.codeReview.inputUnreadable ?? 0) >= LANE_RUN_REVIEW_INPUT_UNREADABLE_MAX) {
+          return park('ambiguous', 'code-review');
+        }
         const second = facts.secondReviewSeat;
         if (second !== undefined && second.ok) {
           const held = secondReviewSeatBackoffDecision(
@@ -2149,6 +2204,24 @@ export function evaluateGlobalLaneRunGuards(
         }
         // CB20: without a pending stop the run waits for the lift instead of parking.
         return facts.stopMode === null ? wait('halted') : park('halted', null);
+      }
+      // A merging run whose pull request was closed unmerged can never settle its
+      // unread `premerge` or `merge-enqueue` intent: the reconcile would wait for
+      // ever, with or without a queued stop. A close this pass's own reads confirm —
+      // old enough, at the run's own branch and base, not a fork's, and still closed
+      // on a fresh read before this decision — ends the run `stopped` instead of
+      // reconciling, before the review a run without the read still needs. A live
+      // queue entry is left as a force stop over a closed pull request leaves it today.
+      if (
+        facts.state === 'merging' &&
+        !facts.halted &&
+        facts.pr !== null &&
+        facts.pr.state === 'closed' &&
+        facts.pr.closedConfirmed === true &&
+        (facts.pendingIntent.step === 'premerge' || facts.pendingIntent.step === 'merge-enqueue') &&
+        facts.mergeEnqueue !== 'merged'
+      ) {
+        return enter('stopped');
       }
       // PMR1: a run already holding an unread pending `premerge` post (posted before
       // the request existed) still needs its review. It does NOT act or park from

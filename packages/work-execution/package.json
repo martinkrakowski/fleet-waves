@@ -19,7 +19,7 @@
   "scripts": {
     "build": "tsc",
     "lint": "eslint src --ext .ts,.tsx",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc && tsc -p tsconfig.test.json && tsc -p tsconfig.test.application.json",
     "test": "vitest run --passWithNoTests --exclude '**/dist/**'"
   },
   "dependencies": {

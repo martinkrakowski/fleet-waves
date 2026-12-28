@@ -15,6 +15,7 @@ import {
 import type {
   ReaperFindingRecord,
   ReaperFindingsView,
+  ReaperSummaryView,
 } from "../map-reaper-findings";
 import styles from "../conductor.module.css";
 
@@ -30,6 +31,44 @@ function filterFindings(
     return findings;
   }
   return findings.filter((finding) => finding.action === filter);
+}
+
+/** The unresolved removals, named only when there are any. */
+function unresolvedText(summary: ReaperSummaryView): string {
+  const { unresolvedCount } = summary.removed24h;
+  return unresolvedCount > 0 ? ` (${unresolvedCount} unresolved)` : "";
+}
+
+/**
+ * The summary counts, read-only: the open merged-worktree findings, the open
+ * disk-pressure findings and the removals of the last 24 hours. A summary that
+ * was not read is said so, and no count is guessed for it.
+ */
+function SummaryBadges({ summary }: { summary: ReaperSummaryView | null }) {
+  return (
+    <div
+      className={styles.passAttention}
+      role="group"
+      aria-label="Reaper summary"
+    >
+      {summary === null ? (
+        <p className={styles.findingsNote}>summary not read</p>
+      ) : (
+        <>
+          <span className={styles.badge}>
+            open merged-worktree: {summary.openMergedWorktreeCount}
+          </span>
+          <span className={styles.badge}>
+            open disk-pressure: {summary.openDiskPressureCount}
+          </span>
+          <span className={styles.badge}>
+            removed in 24h: {summary.removed24h.count}
+            {unresolvedText(summary)}
+          </span>
+        </>
+      )}
+    </div>
+  );
 }
 
 function FindingsTable({
@@ -89,6 +128,7 @@ export function ReaperFindingsPanel({
         <p className={styles.findingsNote}>
           This panel is read-only: repairs stay in the CLI (conductor reap).
         </p>
+        <SummaryBadges summary={findings.summary} />
         <p className={styles.unreadable}>
           The reaper findings store is unreadable ({findings.reason}) — no
           findings are shown.
@@ -105,6 +145,7 @@ export function ReaperFindingsPanel({
       <p className={styles.findingsNote}>
         This panel is read-only: repairs stay in the CLI (conductor reap).
       </p>
+      <SummaryBadges summary={findings.summary} />
       {findings.findings.length === 0 ? (
         <EmptyState title="No open reaper findings." />
       ) : (
