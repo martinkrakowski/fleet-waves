@@ -163,6 +163,18 @@ describe("the setup draft of the tab", () => {
     }
   });
 
+  it("refuses a candidate note whose provider key is preceded by a letter", () => {
+    const note = ["xsk", "-or-v1-", "a".repeat(20)].join("");
+    const draft: SetupDraft = { ...DRAFT, candidate: { note } };
+    const { storage, items } = memoryStorage();
+    expect(saveSetupDraft(DRAFT, storage)).toBe(true);
+    const earlier = items.get(SETUP_DRAFT_STORAGE_KEY);
+
+    expect(saveSetupDraft(draft, storage)).toBe(false);
+    expect(items.get(SETUP_DRAFT_STORAGE_KEY)).toBe(earlier);
+    expect(loadSetupDraft(holding(JSON.stringify(draft)).storage)).toBeNull();
+  });
+
   it("refuses a stored draft whose repeated key hides secret-shaped text", () => {
     const token = ["gh", "p_", "A".repeat(24)].join("");
     const base = stored();

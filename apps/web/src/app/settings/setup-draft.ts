@@ -40,10 +40,14 @@ const CONTROLS = /[\p{Cc}\u2028\u2029]/u;
 const BEARER = /\bBearer(?:\s+Bearer\b)*\s+\S+/i;
 /** A draft holds credential file paths by design, so the two path rules stay out. */
 const PATH_RULES: ReadonlySet<string> = new Set(["home-credential-path", "agy-oauth-file"]);
-/** The leading boundary of each shape, so `task-` names stay valid. */
+/**
+ * The registry rules carry their own boundaries. In particular, the canonical
+ * key rule sees a key after a letter while leaving ordinary `task-` names out;
+ * another leading boundary would hide the prefixed key.
+ */
 const SCREEN: readonly RegExp[] = [...namedSecretPatterns(), ...LANE_DIFF_SECRET_PATTERNS]
   .filter(({ name }) => !PATH_RULES.has(name))
-  .map(({ regex }) => new RegExp(`(?:(?<![\\p{L}\\p{N}])|(?![\\p{L}\\p{N}]))(?:${regex.source})`, "u"));
+  .map(({ regex }) => regex);
 
 function screened(text: string): boolean {
   return CONTROLS.test(text) || BEARER.test(text) || SCREEN.some((pattern) => pattern.test(text));
