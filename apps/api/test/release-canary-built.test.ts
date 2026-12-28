@@ -313,6 +313,23 @@ function endGroup(pid: number): void {
 
 const linesOf = (name: string): string[] => (existsSync(at(name)) ? readFileSync(at(name), "utf8").trim().split("\n") : []);
 
+/** The lines that the canary wrote about its own process and its API, in the one run folder. */
+function processesOf(): string[] {
+  const [folder = ""] = existsSync(at("work")) ? readdirSync(at("work")) : [];
+  return linesOf(path.join("work", folder, "processes"));
+}
+
+/** The API that the command noted, while the process with that id is still the one that was noted. */
+function notedApis(): number[] {
+  return processesOf().flatMap((line) => {
+    const [role, , pid = "", startTime] = line.split(" ");
+    const file = `/proc/${pid}/stat`;
+    if (role !== "api" || !existsSync(file)) return [];
+    const stat = readFileSync(file, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] === startTime ? [Number(pid)] : [];
+  });
+}
+
 /**
  * The groups that a process of this test started for itself: the clients of the lane, and the children of the canary
  * as a process of its own. An id counts only while its command names the folder or the server of this test, so that an
@@ -328,7 +345,7 @@ function groupsLeft(): number[] {
 
 afterEach(() => {
   for (const child of running) if (child.pid !== undefined) endGroup(child.pid);
-  for (const pid of groupsLeft()) endGroup(pid);
+  for (const pid of [...groupsLeft(), ...notedApis()]) endGroup(pid);
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -527,5 +544,39 @@ describe("the release canary against the built command line and API", () => {
     expect(end).toBeGreaterThan(-1);
     expect(end).toBeLessThan(log().indexOf(next));
     await expectAllGone(log());
+  }, 300_000);
+
+  it("prints its result on SIGTERM, then exits with 143 and stores nothing", async () => {
+    const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+    // The start that hangs notes its own process, so that the clean-up finds it when this test fails.
+    const hangs = `*" worktree add "*) echo "child $PPID" >> '${at("process.log")}'; echo hangs >> '${at("git.log")}'; exec sleep 600 ;;`;
+    writeProgram("git", `case " $* " in ${hangs} esac`, `exec '${real}' "$@"`);
+    const { build, sha, configFile, installationFile, workDir, env } = canaryInput();
+    const options = ["--build", build, "--sha", sha, "--config", configFile, "--installation", installationFile, "--work-dir", workDir];
+    const child = track(
+      spawn(process.execPath, [path.join(BUILD, "apps/cli/dist/bin.js"), "release", "canary", ...options], {
+        env: { ...env, FLEET_INSTALLATION_FILE: installationFile },
+        stdio: ["ignore", "pipe", "ignore"],
+        detached: true,
+      }),
+    );
+    let output = "";
+    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => void (output += chunk));
+    const ended = once(child, "close");
+    await vi.waitFor(() => expect(existsSync(at("git.log"))).toBe(true), WAIT);
+    child.kill("SIGTERM");
+
+    expect(await ended).toEqual([143, null]);
+    expect(output).toMatch(/^[^\n]+\n$/);
+    const document = JSON.parse(output) as { runFolder: string };
+    const cut = { outcome: "unavailable", result: "unable", reason: "interrupted", signalExitCode: 143, leftBehind: [] };
+    expect(document).toMatchObject({ ...cut, sha, stored: false, unables: 0, reused: false, tokensKept: [] });
+    // Only the run folder is there: no stored result, and no part of one.
+    expect(readdirSync(workDir).map((name) => path.join(workDir, name))).toEqual([document.runFolder]);
+    const lines = processesOf();
+    expect(lines.map((line) => line.split(" ")[0])).toEqual(["canary", "api"]);
+    expect(lines[0]?.split(" ")[2]).toBe(String(child.pid));
+    expect(isGone(Number(lines[1]?.split(" ")[2]))).toBe(true);
+    expect(groupsLeft()).toEqual([]);
   }, 300_000);
 });

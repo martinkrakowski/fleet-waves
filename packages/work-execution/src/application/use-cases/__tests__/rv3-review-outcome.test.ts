@@ -857,7 +857,9 @@ describe('RV3: the WB5a-store-c saved minor-only FAIL receipt end to end', () =>
     const forgeRequest = harness.forgeRequests[0] as unknown as { body?: string };
     const prBody = forgeRequest.body ?? '';
     expect(prBody).toContain('## Challenge this');
-    expect(prBody).toContain(`- [minor] ${WB5A_FILE_PATH}:840`);
+    // The code review and the pre-merge review carry the same entry, and it counts once.
+    expect(prBody).toContain('- Minor remarks not fixed here: 1\n');
+    expect(prBody).not.toContain(WB5A_FILE_PATH);
     expect(prBody).not.toContain('symlink or oversized file');
   });
 
@@ -1172,7 +1174,7 @@ describe('RV3: the WB5a-store-c saved minor-only FAIL receipt end to end', () =>
     const bounded = causingParkFindingsView([overlongSummary]);
     expect(Array.from(bounded[0]!.summary).length).toBeLessThanOrEqual(160);
 
-    // carriedMinorsOf caps at 50 items through carriedMinorsOfReceipt: the
+    // carriedMinorsOf caps at 50 items: the
     // conductor decision caps its carried minors too.
     const manyMinors = Array.from({ length: 60 }, (_, index) => ({
       findingId: 'finding-' + index,
@@ -1264,7 +1266,8 @@ describe('RV3: the WB5a-store-c saved minor-only FAIL receipt end to end', () =>
     const result = await advance(productionHarness);
     expect(result).toMatchObject({ step: 'open-pr', reasonCode: 'pr-opened' });
     const prBody = (productionHarness.forgeRequests[0] as unknown as { body?: string }).body ?? '';
-    expect(prBody).toContain(`- [minor] ${WB5A_FILE_PATH}:840`);
+    expect(prBody).toContain('- Minor remarks not fixed here: 1\n');
+    expect(prBody).not.toContain(WB5A_FILE_PATH);
     expect(prBody).not.toContain('symlink or oversized file');
   });
 });
