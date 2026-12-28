@@ -273,6 +273,7 @@ async function scenario(options: Options = {}) {
 
   let slowRuns = 0;
   let firstAsked = 0;
+  let fixing = false;
   const deps = {
     runRepo,
     runJournal,
@@ -291,7 +292,8 @@ async function scenario(options: Options = {}) {
       readChangedPaths: async (_worktree: string, base: string, at: string) => {
         if (options.earlierScopeGone === true && at === HEAD && reviews.some((asked) => asked.attemptId === 'attempt-2')) return null;
         if (base === HEAD && options.fixFiles !== undefined) return options.fixFiles;
-        return options.briefFindings === undefined && options.codeFindings === undefined ? null : [CHANGED_FILE];
+        // Unreadable right after the first slow failure, so that one goes to the fix round and is not retried at once.
+        return slowRuns === 1 && !fixing ? null : [CHANGED_FILE];
       },
       readFileLineCount: async () => FILE_LINES,
       readTrackedPaths: async () => [CHANGED_FILE, UNCHANGED_FILE, RESTORED_FILE],
@@ -391,6 +393,7 @@ async function scenario(options: Options = {}) {
 
   /** The fix round changed nothing (or moved to `fixHead`): the second attempt is collected and gated. */
   async function fixRound(): Promise<void> {
+    fixing = true;
     await attemptRepo.saveAttempt(fix);
     const current = (await runRepo.get(RUN_ID))!;
     const saved = await runRepo.save(
