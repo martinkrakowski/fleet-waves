@@ -81,20 +81,34 @@ const TRUSTED_DIR = String.raw`trusted() {
 }
 `;
 
+/** Whether a directory basename is a job id `agy-job-<attemptId>-r<n>` as the domain spells it. */
+const JOB_NAME_FUNCTION = String.raw`isjobname() {
+  case $1 in agy-job-*-r*) ;; *) return 1;; esac
+  rev=${'$'}{1##*-r}
+  case $rev in ''|*[!0-9]*|0?*) return 1;; esac
+  [ "${'$'}{#rev}" -le 16 ] || return 1
+  raw=${'$'}{1#agy-job-}
+  tail="-r$rev"
+  case $raw in *"$tail") ;; *) return 1;; esac
+  attempt=${'$'}{raw%"$tail"}
+  case $attempt in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) return 1;; esac
+  [ "${'$'}{#attempt}" -le 128 ]
+}
+`;
+
 /**
  * Prepare script. Arguments: root, host name, job id, then the ssh config and
  * ssh wrapper texts, then the launcher argv. Answers `MADE <trusted timeout>`
  * once the job directory exists with its two ssh files, or `EXISTS` (the
  * directory of this job id is already there, or another start of it was
- * faster — both before the lock and every other check), `BUSY`, `NOSCOPE` or
+ * faster — both before the lock and every other check), `NOSCOPE` or
  * `REFUSED`. A failure after its own `mkdir` removes that new directory. It
  * also reaps finished job directories whose result is older than seven days,
  * at most fifty, and no other directory.
  */
-const PREPARE_SCRIPT = TRUSTED_DIR + String.raw`umask 077
+const PREPARE_SCRIPT = TRUSTED_DIR + JOB_NAME_FUNCTION + String.raw`umask 077
 root=$1; host=$2; id=$3; cfg=$4; wrap=$5; shift 5
 dir=$root/$id
-lock=$root/host-$host.lock
 if [ -e "$dir" ] || [ -L "$dir" ]; then echo EXISTS; exit 0; fi
 mkdir -p -- "$root" 2>/dev/null || { echo REFUSED; exit 0; }
 trusted "$root" || { echo REFUSED; exit 0; }
@@ -104,12 +118,11 @@ ssh=; for t in /usr/bin/ssh /bin/ssh; do [ -x "$t" ] && { ssh=$t; break; }; done
 [ -n "$tmo" ] && [ -n "$flk" ] && [ -n "$ssh" ] || { echo REFUSED; exit 0; }
 set -- "$@" true
 "$@" >/dev/null 2>&1 </dev/null || { echo NOSCOPE; exit 0; }
-[ -e "$lock" ] || : > "$lock"
-"$flk" -n "$lock" true >/dev/null 2>&1 </dev/null || { echo BUSY; exit 0; }
 n=0
 for d in "$root"/*; do
   [ "${String(GC_MAX_DIRECTORIES)}" -gt "$n" ] || break
   [ -d "$d" ] && [ ! -L "$d" ] || continue
+  isjobname "${'$'}{d##*/}" || continue
   [ -f "$d/result" ] && [ ! -L "$d/result" ] || continue
   if [ -n "$(find "$d/result" -mmin +${String(GC_MINUTES)} -print 2>/dev/null)" ]; then
     rm -rf -- "$d" && n=$((n + 1))
@@ -126,9 +139,10 @@ echo "MADE $tmo"`;
 
 /**
  * The body of the job itself: it records its pid, opens the staged request and
- * removes it, then execs the host lock, the wall kill and the CLI — so the lock
- * is held for exactly as long as the job lives and the kernel frees it when the
- * job dies. Positional arguments after the fixed four are the CLI argv.
+ * removes it, then execs the wall kill and the CLI with the host lock inherited
+ * from the launch script — so the lock is held for exactly as long as the job
+ * lives and the kernel frees it when the job dies. Positional arguments after
+ * the fixed four are the CLI argv.
  */
 const WRAPPER_TEXT = String.raw`d=$1; secs=$2; lock=$3; tmo=$4; shift 4
 [ "$1" = -- ] || exit 1
@@ -136,20 +150,33 @@ shift
 { echo $$ > "$d/pid.tmp" && mv -- "$d/pid.tmp" "$d/pid"; } || exit 1
 exec <"$d/request" || exit 1
 rm -f -- "$d/request"
-exec flock -n -o "$lock" "$tmo" -s KILL "$secs" "$@"
+exec "$tmo" -s KILL "$secs" "$@"
 `;
 
 /**
  * Launch script. Arguments: the job directory, the wall seconds, the host lock,
  * the trusted `timeout`, then `--` and the whole background command: the
- * launcher argv followed by the wrapper. The request on stdin is staged before
- * the job is backgrounded, and the job's `PATH` puts the job directory's `bin`
- * first. Answers `STARTED` or `REFUSED`.
+ * launcher argv followed by the wrapper. The host lock is acquired atomically
+ * and held across staging and launch; the job inherits the locked descriptor,
+ * so a concurrent start answers `BUSY` and removes its new directory rather
+ * than later exiting at the lock. The request on stdin is staged before the
+ * job is backgrounded, and the job's `PATH` puts the job directory's `bin`
+ * first. Answers `STARTED`, `BUSY` or `REFUSED`.
  */
 const LAUNCH_SCRIPT = String.raw`umask 077
 d=$1; secs=$2; lock=$3; tmo=$4; shift 4
-[ "$1" = -- ] || { echo REFUSED; exit 0; }
+[ "$1" = -- ] || { rm -rf -- "$d"; echo REFUSED; exit 0; }
 shift
+flk=; for t in /usr/bin/flock /bin/flock; do [ -x "$t" ] && { flk=$t; break; }; done
+[ -n "$flk" ] || { rm -rf -- "$d"; echo REFUSED; exit 0; }
+exec 9>>"$lock" || { rm -rf -- "$d"; echo REFUSED; exit 0; }
+if ! "$flk" -n 9; then
+  exec 9>&-
+  rm -rf -- "$d"
+  echo BUSY
+  exit 0
+fi
+trap 'rm -rf -- "$d"' EXIT INT TERM HUP
 now=$(date +%s)
 id=$(basename -- "$d")
 if ! { printf '%s %s\n' "$now" "$id" > "$d/meta.tmp" && mv -- "$d/meta.tmp" "$d/meta"; }; then echo REFUSED; exit 0; fi
@@ -157,6 +184,8 @@ if ! { cat > "$d/request.tmp" && mv -- "$d/request.tmp" "$d/request"; }; then ec
 PATH="$d/bin:$PATH"
 export PATH
 setsid "$@" >/dev/null 2>&1 </dev/null &
+trap - EXIT INT TERM HUP
+exec 9>&-
 echo STARTED`;
 
 /** Result read. Answers `NOJOB`, `NORESULT`, `OVERSIZE`, `UNKNOWN` or `PRESENT` with the text on the next line. */
@@ -165,7 +194,8 @@ if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then echo NOJOB; exit 0; fi
 if [ -L "$dir" ] || [ ! -d "$dir" ]; then echo UNKNOWN; exit 0; fi
 if [ ! -e "$dir/result" ] && [ ! -L "$dir/result" ]; then echo NORESULT; exit 0; fi
 if [ -L "$dir/result" ] || [ ! -f "$dir/result" ]; then echo UNKNOWN; exit 0; fi
-data=$(head -c ${String(AGY_LANE_JOB_TEXT_MAX_BYTES + 1)} -- "$dir/result" 2>/dev/null) || { echo UNKNOWN; exit 0; }
+if ! data=$( { head -c ${String(AGY_LANE_JOB_TEXT_MAX_BYTES + 1)} -- "$dir/result" 2>/dev/null || exit 1; printf x; } ); then echo UNKNOWN; exit 0; fi
+data=${'$'}{data%x}
 [ "$(printf %s "$data" | wc -c)" -le ${String(AGY_LANE_JOB_TEXT_MAX_BYTES)} ] || { echo OVERSIZE; exit 0; }
 case $data in *"
 "*) echo UNKNOWN; exit 0;; esac
@@ -327,6 +357,14 @@ function runFailed(result: { readonly exitCode: number | null; readonly signal: 
   return result.exitCode !== 0 || result.signal !== null || result.error !== undefined;
 }
 
+/** One strict script answer line: exactly one line, ending in a newline, with no padding or carriage return. */
+function strictAnswerLine(stdout: string): string | null {
+  if (!stdout.endsWith('\n')) return null;
+  const line = stdout.slice(0, -1);
+  if (line.length === 0 || line.includes('\n') || line.includes('\r')) return null;
+  return line;
+}
+
 function launcherOf(options: DetachedAgyLaneJobsOptions): readonly string[] {
   return options.launcherArgv === undefined ? AGY_LANE_JOB_DEFAULT_LAUNCHER : options.launcherArgv;
 }
@@ -433,9 +471,10 @@ function launchArgv(
 }
 
 /** The trusted `timeout` the prepare script found; `/usr/bin` first, then `/bin`. */
-function timeoutBinOf(prepareOut: string): string | null {
-  const timeout = prepareOut.trim().slice('MADE '.length);
-  return prepareOut.startsWith('MADE ') && safeAbsolutePath(timeout) ? timeout : null;
+function timeoutBinOf(line: string): string | null {
+  if (!line.startsWith('MADE ')) return null;
+  const timeout = line.slice('MADE '.length);
+  return !timeout.includes(' ') && safeAbsolutePath(timeout) ? timeout : null;
 }
 
 /**
@@ -456,12 +495,13 @@ export async function startAgyLaneJob(
     if (typeof planned === 'string') return { outcome: 'refused', reason: planned };
     const prepare = await executor.run(prepareArgv(options, planned), runOptions(options, SCRIPT_MAX_BYTES));
     if (runFailed(prepare)) return unknown;
-    const word = prepare.stdout.trim();
+    const word = strictAnswerLine(prepare.stdout);
+    if (word === null) return unknown;
     if (word === 'EXISTS') return { outcome: 'exists', id: planned.id, directory: planned.directory };
     if (word === 'BUSY') return { outcome: 'busy' };
     if (word === 'NOSCOPE') return { outcome: 'no-scope' };
     if (word === 'REFUSED') return { outcome: 'refused', reason: 'host-not-ready' };
-    const timeoutBin = timeoutBinOf(prepare.stdout);
+    const timeoutBin = timeoutBinOf(word);
     if (timeoutBin === null) return unknown;
     if (!(await agyJobSshIsPrivate(executor, planned.directory))) {
       await executor.run(
@@ -474,7 +514,10 @@ export async function startAgyLaneJob(
       launchArgv(options, planned, timeoutBin),
       runOptions(options, SCRIPT_MAX_BYTES, { input: planned.text }),
     );
-    if (runFailed(launch) || launch.stdout.trim() !== 'STARTED') return unknown;
+    if (runFailed(launch)) return unknown;
+    const launched = strictAnswerLine(launch.stdout);
+    if (launched === 'BUSY') return { outcome: 'busy' };
+    if (launched !== 'STARTED') return unknown;
     return { outcome: 'started', id: planned.id, directory: planned.directory };
   } catch {
     return unknown;

@@ -155,6 +155,44 @@ describe('DetachedAgyLaneJobs', () => {
     expect(readdirSync(root).filter((name) => name.startsWith('agy-job-'))).toEqual(['agy-job-att-1-r0']);
   });
 
+  it('answers busy to a concurrent start of another job and leaves one directory', async () => {
+    const options = optionsWith(sleeper());
+    let prepared = 0;
+    let release: (() => void) | null = null;
+    const barrier: CommandExecutorPort = {
+      run: async (argv, runOpts) => {
+        if (argv[3] !== 'fleet-agy-job-prepare') return executor.run(argv, runOpts);
+        const result = await executor.run(argv, runOpts);
+        prepared += 1;
+        if (prepared >= 2) {
+          release?.();
+          release = null;
+          return result;
+        }
+        await new Promise<void>((resolve) => { release = resolve; });
+        return result;
+      },
+    };
+    const results = await Promise.all([
+      startAgyLaneJob(barrier, options, startOf('att-c1')),
+      startAgyLaneJob(barrier, options, startOf('att-c2')),
+    ]);
+    expect(results.filter((r) => r.outcome === 'started')).toHaveLength(1);
+    expect(results.filter((r) => r.outcome === 'busy')).toHaveLength(1);
+    const startedIndex = results.findIndex((r) => r.outcome === 'started');
+    const winner = results[startedIndex];
+    if (winner === undefined || winner.outcome !== 'started') throw new Error('no winning start');
+    expect(readdirSync(root).filter((name) => name.startsWith('agy-job-'))).toEqual([winner.id]);
+    const pidFile = join(winner.directory, 'pid');
+    const pid = await until(
+      () => (existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8').trim()) : 0),
+      (value) => value > 0,
+    );
+    pids.push(pid);
+    const attemptId = startedIndex === 0 ? 'att-c1' : 'att-c2';
+    expect(await readAgyLaneJob(executor, options, { attemptId, dispatchRevision: 0 })).toEqual({ outcome: 'running' });
+  });
+
   it('frees the host when the job is killed', async () => {
     const options = optionsWith(sleeper());
     expect((await startAgyLaneJob(executor, options, startOf())).outcome).toBe('started');
@@ -290,6 +328,12 @@ describe('DetachedAgyLaneJobs', () => {
     expect(await readOf()).toEqual({ outcome: 'unknown' });
     writeFileSync(join(jobDir(), 'result'), `{"version":1,"extra":"${'x'.repeat(70000)}"}`);
     expect(await readOf()).toEqual({ outcome: 'unknown' });
+    const exactMax = RESULT_TEXT.slice(0, -1) + ' '.repeat(65_536 - RESULT_TEXT.length) + '}';
+    expect(Buffer.byteLength(exactMax, 'utf8')).toBe(65_536);
+    writeFileSync(join(jobDir(), 'result'), `${exactMax}\n`);
+    expect(await readOf()).toEqual({ outcome: 'unknown' });
+    writeFileSync(join(jobDir(), 'result'), RESULT_TEXT + '\n'.repeat(70_000));
+    expect(await readOf()).toEqual({ outcome: 'unknown' });
     expect(await readOf()).not.toMatchObject({ outcome: 'finished' });
   });
 
@@ -360,12 +404,18 @@ describe('DetachedAgyLaneJobs', () => {
     writeJobDir('agy-job-fresh-r0', { result: RESULT_TEXT });
     const unfinished = writeJobDir('agy-job-unfinished-r0');
     utimesSync(join(unfinished, 'meta'), past, past);
+    const unrelated = writeJobDir('unrelated-data', { result: RESULT_TEXT });
+    utimesSync(join(unrelated, 'result'), past, past);
+    const malformedId = writeJobDir('agy-job-r0', { result: RESULT_TEXT });
+    utimesSync(join(malformedId, 'result'), past, past);
     const options = optionsWith(sleeper());
     expect((await startAgyLaneJob(executor, options, startOf())).outcome).toBe('started');
     await started();
     expect(existsSync(old)).toBe(false);
     expect(existsSync(dirOf('agy-job-fresh-r0'))).toBe(true);
     expect(existsSync(unfinished)).toBe(true);
+    expect(existsSync(unrelated)).toBe(true);
+    expect(existsSync(malformedId)).toBe(true);
     expect(existsSync(jobDir())).toBe(true);
   });
 
@@ -445,6 +495,10 @@ describe('DetachedAgyLaneJobs', () => {
       { exitCode: null, signal: 'SIGKILL', stdout: 'MADE /usr/bin/timeout\n', stderr: '' },
       { exitCode: 0, signal: null, stdout: 'GARBAGE\n', stderr: '' },
       { exitCode: 0, signal: null, stdout: 'MADE not-absolute\n', stderr: '' },
+      { exitCode: 0, signal: null, stdout: 'MADE /usr/bin/timeout \n', stderr: '' },
+      { exitCode: 0, signal: null, stdout: 'BUSY \n', stderr: '' },
+      { exitCode: 0, signal: null, stdout: ' BUSY\n', stderr: '' },
+      { exitCode: 0, signal: null, stdout: 'BUSY\n\n', stderr: '' },
     ];
     for (const answer of answers) {
       const stub: CommandExecutorPort = { run: async () => answer };
@@ -458,6 +512,19 @@ describe('DetachedAgyLaneJobs', () => {
     expect(await readAgyLaneJob(throwing, optionsWith(sleeper()), { attemptId: 'att-1', dispatchRevision: 0 })).toEqual({ outcome: 'unknown' });
     expect(await requestAgyLaneJobStop(throwing, optionsWith(sleeper()), { attemptId: 'att-1', dispatchRevision: 0 })).toEqual({ outcome: 'unknown' });
     expect(await latestAgyLaneJobOf(throwing, optionsWith(sleeper()), 'att-1')).toBeNull();
+  });
+
+  it('answers unknown for a padded launch answer', async () => {
+    const options = optionsWith(sleeper());
+    const padded: CommandExecutorPort = {
+      run: async (argv, runOpts) => {
+        if (argv[3] === 'fleet-agy-job-launch') {
+          return { exitCode: 0, signal: null, stdout: 'STARTED \n', stderr: '' };
+        }
+        return executor.run(argv, runOpts);
+      },
+    };
+    expect(await startAgyLaneJob(padded, options, startOf())).toEqual({ outcome: 'unknown' });
   });
 
   it('answers unknown when a script answer is over its buffer', async () => {
