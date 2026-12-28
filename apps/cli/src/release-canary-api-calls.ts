@@ -4,12 +4,13 @@
  */
 
 import type { RegisterProjectProfileRequest } from '@fleet/operator-coordination';
-import type { RegisterWorkOrderRequest } from '@fleet/work-execution';
+import { decideStoredReviewOutcome, type RegisterWorkOrderRequest } from '@fleet/work-execution';
 
 import { asRec, call, field, textField, type CallContext, type CallSpec, type CanaryCallResult, type Rec } from './release-canary-answer.js';
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const HEAD_PATTERN = /^[0-9a-f]{40}$/;
+const SEVERITIES: readonly string[] = ['blocker', 'major', 'minor', 'nit'];
 
 export interface CanaryProbeCheck {
   readonly name: string;
@@ -144,6 +145,28 @@ function receiptKind(value: unknown): string | null {
   return typeof value === 'string' ? value : null;
 }
 
+type ReviewSeverity = { readonly severity: string };
+
+/** The severities of a review, and nothing else of its findings; `null` when one cannot be read. */
+function pickSeverities(value: unknown): ReviewSeverity[] | null {
+  return pickArray(value, (item) => {
+    const severity = textField(item, 'severity');
+    return severity !== null && SEVERITIES.includes(severity) ? { severity } : null;
+  });
+}
+
+const RESULT_OF = { passed: 'pass', failed: 'fail', unknown: 'unknown' } as const;
+
+/**
+ * The result of a review by the one rule for stored reviews, which reads `passed` and `failed` where the answer says
+ * `pass` and `fail`. The answer has no journal, so a failed review that its scope cleared stays failed.
+ */
+function reviewResult(result: string, findings: readonly ReviewSeverity[]): string {
+  if (result !== 'pass' && result !== 'fail') return result;
+  const verdict = result === 'pass' ? 'passed' : 'failed';
+  return RESULT_OF[decideStoredReviewOutcome({ verdict, findings }, { runId: '', round: 0, entries: [] })];
+}
+
 function pickEvidence(result: Rec): CanaryEvidenceView | null {
   const assessment = asRec(field(result, 'assessment'));
   if (assessment === null) return null;
@@ -161,7 +184,10 @@ function pickEvidence(result: Rec): CanaryEvidenceView | null {
     const kind = receiptKind(field(item, 'kind'));
     const outcome = textField(item, 'result');
     const head = textField(item, 'candidateHeadSha');
-    return kind === null || outcome === null || head === null ? null : { kind, result: outcome, candidateHeadSha: head };
+    const findings = pickSeverities(field(item, 'findings'));
+    return kind === null || outcome === null || head === null || findings === null
+      ? null
+      : { kind, result: reviewResult(outcome, findings), candidateHeadSha: head };
   });
   if (verificationReceipts === null || reviewReceipts === null) return null;
   return { candidateHeadSha, verificationReceipts, reviewReceipts };

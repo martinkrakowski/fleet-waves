@@ -233,8 +233,10 @@ function makeApi(routes: Routes, asked: string[], onClose: () => Cleanup): Canar
 const OWN_RECEIPT = { procedureName: 'release canary test', result: 'pass', candidateHeadSha: HEAD };
 
 /** The run, the attempt and the evidence of a passing first round, with the given changes. */
-function setRoutes(changes: { readonly run?: object; readonly attempt?: object; readonly review?: string; readonly receipts?: object[] } = {}): void {
+function setRoutes(changes: { readonly run?: object; readonly attempt?: object; readonly review?: string; readonly severities?: readonly string[]; readonly receipts?: object[] } = {}): void {
   const run = { runId: RUN_ID, state: 'accepting', round: 0, latestAttemptId: ATTEMPT_ID, parked: null, ...changes.run };
+  const review = changes.review ?? 'pass';
+  const findings = (changes.severities ?? (review === 'fail' ? ['major'] : [])).map((severity) => ({ severity }));
   // The fields the reader takes, by the names the record has.
   const collected = {
     state: 'collected',
@@ -263,7 +265,7 @@ function setRoutes(changes: { readonly run?: object; readonly attempt?: object; 
         assessment: {
           candidateHeadSha: HEAD,
           verificationReceipts: changes.receipts ?? [OWN_RECEIPT],
-          reviewReceipts: [{ kind: 'code-review', result: changes.review ?? 'pass', candidateHeadSha: HEAD }],
+          reviewReceipts: [{ kind: 'code-review', result: review, candidateHeadSha: HEAD, findings }],
         },
       },
     ],
@@ -509,6 +511,19 @@ describe('the release canary', () => {
     expect(passes()).toHaveLength(2);
     expect(harness.asked).toContain(`/v1/attempts/${ATTEMPT_ID}`);
     expect(harness.asked).not.toContain(`/v1/attempts/${FIX_ATTEMPT_ID}`);
+  });
+
+  it('passes a review that failed with minors only', async () => {
+    setRoutes({ review: 'fail', severities: ['minor', 'nit'] });
+    expect(await run()).toMatchObject({ result: 'pass', reason: null, review: 'pass' });
+  });
+
+  it('fails on a review with a major, whatever its word', async () => {
+    writeShortConfig();
+    for (const review of ['pass', 'fail']) {
+      setRoutes({ review, severities: ['minor', 'major'] });
+      expect(await run(), review).toMatchObject({ result: 'fail', reason: 'review-failed', review: 'fail' });
+    }
   });
 
   it('reports the deadline as unable only while the session is still running', async () => {
