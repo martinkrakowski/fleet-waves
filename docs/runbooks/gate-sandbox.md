@@ -77,8 +77,8 @@ slot /usr/local/libexec/fleet-v2/gate-slot
 path /opt/node/bin:/usr/bin:/bin
 worktrees /srv/work/trees
 scratch /srv/work/scratch
-memory-mib 12288
-processes 2048
+memory-mib 8192
+processes 4096
 ro /usr
 ro /bin
 ro /sbin
@@ -149,8 +149,8 @@ The wrapper asks the user's service manager for a scope of its own with the two 
 **A reached limit** shows one of these lines on stderr, after the command's own output:
 
 ```text
-gate-sandbox: memory limit reached (12288 MiB), processes ended by the kernel: 1
-gate-sandbox: process limit reached (2048), starts that failed: 12
+gate-sandbox: memory limit reached (8192 MiB), processes ended by the kernel: 1
+gate-sandbox: process limit reached (4096), starts that failed: 12
 ```
 
 - *Memory.* The kernel ended the largest process of the check with `KILL`. A test runner then often reports a lost worker, or a tool ends with 137. The failure says nothing about the code under test until you know why it needed the memory.
@@ -164,11 +164,14 @@ First run the check again alone. When it happens again, compare with the main br
 
 | Command | Peak memory | Peak processes and threads |
 |---|---|---|
+| `yarn build`, all packages, nothing in the turbo cache | 3856 MiB | 1986 |
+| `yarn lint`, all packages | 4530 MiB | 439 |
+| `yarn turbo run test`, 2 packages at a time with 3 workers each | 5865 MiB | 1149 |
 | `yarn turbo typecheck --force`, all packages, with their builds | 3546 MiB | 498 |
 | The tests of `packages/work-execution`, 4 workers, a quarter of the suite, stopped after 150 s | 1908 MiB | 262 |
 | `yarn test:bin` with 4 files at once | 796 MiB | 57 |
 
-The example uses more than three times the largest memory value and four times the largest process value. The tests of all packages at once (`yarn test`) were not measured. The memory limit is a ceiling and reserves nothing: eight checks at 12288 MiB together can take 96 GiB, which is more than a host with other work may have free. Measure again when a check grows: `memory.peak` and `pids.peak` in the control group of a `systemd-run --user --scope` hold the highest values.
+The number of processes grows with the hardware threads of the host: most of the build's are workers of one tool that starts one per thread. The example leaves about 40 percent above the largest memory value and twice the largest process value. The memory limit is a ceiling and reserves nothing: ten checks at 8192 MiB together can take 80 GiB, which is more than a host with other work may have free. Measure again when a check grows: `memory.peak` and `pids.peak` in the control group of a `systemd-run --user --scope` hold the highest values.
 
 **When every check says that the limits cannot be set,** check as the user who runs the checks:
 
@@ -218,6 +221,7 @@ A read-only path that became a link is shown as that link, without its target, s
 - The checks judge themselves. A command can still print or return whatever it likes about its own worktree.
 - A caller that starts the check from another folder than the worktree is refused.
 - Commands that write to the clone's `.git`, use the user's service manager or a container service do not work inside the view.
+- Two tests need the user's service manager and skip in the view, each with a line that starts with `SKIP`: the tests of the real view in `tests/gate-sandbox.test.sh`, and one test of the detached lane jobs in `packages/work-execution`. Run them outside the view when a change touches what they cover.
 - A command cannot raise its own limits, because the host mounts the control groups with `nsdelegate`, as systemd does. The tests of the real view check this; the wrapper does not, so run them on every host before the installation.
 - The two limit lines are only a hint for the reader. A command can print them itself, and it can hide them. A caller must never judge a failed check differently because of them.
 - A wrapper ended by `KILL` leaves its private folder in the scratch folder. A later call removes it once it is over five minutes old and no longer in use.
