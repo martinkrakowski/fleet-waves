@@ -57,7 +57,12 @@ function journalEntry(key: string, outcome: string, recordedAtIso: string): obje
   };
 }
 
-const MORNING = "2026-12-28T08:00:00.000Z";
+const HOUR_MS = 3_600_000;
+
+/** The route reads the real clock, so journal times are relative to it. */
+function hoursAgo(hours: number): string {
+  return new Date(Date.now() - hours * HOUR_MS).toISOString();
+}
 
 describe("GET /v1/reaper/findings summary", () => {
   let stateDir: string;
@@ -129,9 +134,9 @@ describe("GET /v1/reaper/findings summary", () => {
       finding("orphan-session", "attempt-1", "01ARZ3NDEKTSV4RRFFQ69G5FAY"),
     ]);
     seedJournal([
-      journalEntry(`reaper/wt-0123456789ae/merged-worktree@${FID_1}`, "completed", MORNING),
-      journalEntry(`reaper/wt-0123456789af/merged-worktree@${FID_2}`, "ambiguous", MORNING),
-      journalEntry(`reaper/wt-0123456789ag/merged-worktree@${FID_3}`, "completed", "2026-12-20T08:00:00.000Z"),
+      journalEntry(`reaper/wt-0123456789ae/merged-worktree@${FID_1}`, "completed", hoursAgo(1)),
+      journalEntry(`reaper/wt-0123456789af/merged-worktree@${FID_2}`, "ambiguous", hoursAgo(1)),
+      journalEntry(`reaper/wt-0123456789ag/merged-worktree@${FID_3}`, "completed", hoursAgo(25)),
     ]);
     const summarySpy = vi.spyOn(workComposition().readReaperSummary, "execute");
 
