@@ -148,6 +148,7 @@ function harness(
     record?: AttemptRecord;
     reserveSeconds?: number;
     stopWaitSeconds?: number;
+    noResolver?: boolean;
   } = {},
 ) {
   let ms = 1_000_000;
@@ -212,7 +213,7 @@ function harness(
     startsJobs: options.startsJobs ?? true,
     reserveSeconds: options.reserveSeconds ?? 30,
     stopWaitSeconds: options.stopWaitSeconds ?? 5,
-    resolveAttempt,
+    ...(options.noResolver ? {} : { resolveAttempt }),
     sleep,
     clock,
   });
@@ -448,6 +449,29 @@ describe("starting a job", () => {
     ]);
   });
 
+  it("refuses a malformed request before the inner runner when it starts no jobs", async () => {
+    const h = harness({ startsJobs: false });
+    const withoutCapabilities = { ...REQUEST } as Record<string, unknown>;
+    delete withoutCapabilities.requiredCapabilities;
+    const malformed = [
+      { ...REQUEST, worktreePath: undefined },
+      { ...REQUEST, worktreePath: null },
+      { ...REQUEST, model: 7 },
+      { ...REQUEST, dispatchRevision: "0" },
+      withoutCapabilities,
+      { ...REQUEST, requiredCapabilities: null },
+      { ...REQUEST, timeLimitSeconds: "600" },
+    ] as unknown as StartRunnerSessionRequest[];
+    for (const request of malformed) {
+      await expect(h.runner.startSession(request)).resolves.toMatchObject({
+        outcome: "refused",
+      });
+    }
+    expect(h.inner.startSession).not.toHaveBeenCalled();
+    expect(h.jobs.startAgyLaneJob).not.toHaveBeenCalled();
+    expect(h.jobs.readAgyLaneJob).not.toHaveBeenCalled();
+  });
+
   it("starts through the inner runner without a look at the jobs when it starts no jobs", async () => {
     const h = harness({ startsJobs: false });
     const answer = await h.runner.startSession(REQUEST);
@@ -486,15 +510,22 @@ describe("inspecting a job", () => {
     expect(status.workerCommand).toBe("ended");
     expect(status.completionReceipt).toEqual({
       attemptId: ATTEMPT,
-      sessionId: "agy-att-1",
+      sessionId: JOB_ID,
       endedAtIso: "2026-12-28T01:00:00Z",
       authoritative: true,
       exitStatus: null,
       stoppedByRequest: false,
     });
     expect(status.settledStart).toEqual({
-      result: FINISHED_STARTED.start,
+      result: { ...FINISHED_STARTED.start, sessionId: JOB_ID },
       guardChecks: [GUARD_CHECK],
+    });
+    expect(status.settledStart?.result).toMatchObject({
+      outcome: "started",
+      sessionId: JOB_ID,
+      usage: FINISHED_STARTED.start.outcome === "started"
+        ? FINISHED_STARTED.start.usage
+        : undefined,
     });
   });
 
@@ -607,6 +638,29 @@ describe("inspecting a job", () => {
     ).resolves.toMatchObject({ state: "unknown" });
     expect(h.jobs.readAgyLaneJob).not.toHaveBeenCalled();
     expect(h.inner.inspectWorktreeRun).not.toHaveBeenCalled();
+  });
+
+  it("answers unknown when no attempt record or resolver can rule out a detached job", async () => {
+    const missing = harness();
+    missing.resolveAttempt.mockResolvedValue(null as unknown as AttemptRecord);
+    await expect(
+      missing.runner.inspectWorktreeRun({
+        attemptId: ATTEMPT,
+        worktreePath: WORKTREE,
+      }),
+    ).resolves.toMatchObject({ state: "unknown" });
+    expect(missing.jobs.readAgyLaneJob).not.toHaveBeenCalled();
+    expect(missing.inner.inspectWorktreeRun).not.toHaveBeenCalled();
+
+    const unresolved = harness({ noResolver: true });
+    await expect(
+      unresolved.runner.inspectWorktreeRun({
+        attemptId: ATTEMPT,
+        worktreePath: WORKTREE,
+      }),
+    ).resolves.toMatchObject({ state: "unknown" });
+    expect(unresolved.jobs.readAgyLaneJob).not.toHaveBeenCalled();
+    expect(unresolved.inner.inspectWorktreeRun).not.toHaveBeenCalled();
   });
 
   it("reports a job of the attempt running by its directory", async () => {
@@ -840,6 +894,66 @@ describe("stopping a job", () => {
     });
     expect(h.jobs.requestAgyLaneJobStop).not.toHaveBeenCalled();
     expect(h.inner.abortWorktreeRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("answers unknown and does not abort by directory when the job state or attempt lookup is unknown", async () => {
+    const unreadable = harness();
+    unreadable.jobs.readAgyLaneJob.mockResolvedValue({ outcome: "unknown" });
+    await expect(unreadable.runner.abortWorktreeRun(ABORT)).resolves.toMatchObject({
+      outcome: "unknown",
+    });
+    expect(unreadable.inner.abortWorktreeRun).not.toHaveBeenCalled();
+    expect(unreadable.inner.stopSession).not.toHaveBeenCalled();
+
+    const failedLookup = harness();
+    failedLookup.resolveAttempt.mockRejectedValue(new Error("store unavailable"));
+    await expect(failedLookup.runner.abortWorktreeRun(ABORT)).resolves.toMatchObject({
+      outcome: "unknown",
+    });
+    expect(failedLookup.jobs.readAgyLaneJob).not.toHaveBeenCalled();
+    expect(failedLookup.inner.abortWorktreeRun).not.toHaveBeenCalled();
+    expect(failedLookup.inner.stopSession).not.toHaveBeenCalled();
+
+    const missingRecord = harness({ noResolver: true });
+    await expect(missingRecord.runner.abortWorktreeRun(ABORT)).resolves.toMatchObject({
+      outcome: "unknown",
+    });
+    expect(missingRecord.inner.abortWorktreeRun).not.toHaveBeenCalled();
+    expect(missingRecord.inner.stopSession).not.toHaveBeenCalled();
+  });
+
+  it("stops a dead or blocked job's lane through its own session id when aborting by directory", async () => {
+    for (const read of [
+      { outcome: "ended-without-result" as const },
+      {
+        outcome: "finished" as const,
+        result: {
+          version: 1 as const,
+          endedAtIso: "2026-12-28T01:00:00Z",
+          start: {
+            outcome: "blocked" as const,
+            reason: "the edits could not be collected",
+          },
+          guardChecks: [],
+        },
+      },
+    ]) {
+      const h = harness();
+      h.jobs.readAgyLaneJob.mockResolvedValue(read);
+      const answer = await h.runner.abortWorktreeRun(ABORT);
+      expect(answer).toEqual({
+        outcome: "aborted",
+        endedAtIso: "2026-12-28T02:00:00Z",
+      });
+      expect(h.inner.abortWorktreeRun).not.toHaveBeenCalled();
+      expect(h.inner.stopSession).toHaveBeenCalledTimes(1);
+      expect(h.inner.stopSession.mock.calls[0][0]).toMatchObject({
+        attemptId: ATTEMPT,
+        sessionId: `agy-${ATTEMPT}`,
+        worktreePath: WORKTREE,
+      });
+      expect(h.inner.stopSession.mock.calls[0][0].sessionId).not.toBe(JOB_ID);
+    }
   });
 
   it("answers unknown when the job could not be asked to stop", async () => {

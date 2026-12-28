@@ -189,6 +189,9 @@ export class DetachedAgyRunner implements ExecutionRunnerPort {
     if (!this.options.startsJobs) {
       // Before any other check, and without a look at the jobs: the body of a
       // job starts its lane this way, so a look here would attach it to itself.
+      if (!startRequestShapeWellFormed(request)) {
+        return { outcome: "refused", reason: INVALID_START_REASON };
+      }
       return this.options.inner.startSession(request);
     }
     if (request.dispatchRevision === undefined) {
@@ -241,8 +244,9 @@ export class DetachedAgyRunner implements ExecutionRunnerPort {
       dispatchRevision: job.dispatchRevision,
     });
     if (read.outcome === "running") return activeStatus();
-    if (read.outcome === "finished")
-      return finishedStatus(session.attemptId, read.result);
+    if (read.outcome === "finished") {
+      return finishedStatus(session.attemptId, session.sessionId, read.result);
+    }
     if (read.outcome === "unknown") return unknownStatus();
     return this.inspectLaneLeftByJob(session.attemptId, session.worktreePath);
   }
@@ -258,12 +262,20 @@ export class DetachedAgyRunner implements ExecutionRunnerPort {
     } catch {
       return { state: "unknown", reason: LOOKUP_FAILED_REASON };
     }
-    if (record === null || typeof record.dispatchRevision !== "number") {
+    if (record === null) {
+      return { state: "unknown", reason: LOOKUP_FAILED_REASON };
+    }
+    if (record.dispatchRevision === undefined) {
       return this.innerWorktreeState(ref);
+    }
+    if (!isNonNegativeSafeInteger(record.dispatchRevision)) {
+      return { state: "unknown", reason: JOB_UNREADABLE_REASON };
     }
     const dispatchRevision = record.dispatchRevision;
     const id = agyLaneJobId(ref.attemptId, dispatchRevision);
-    if (id === null) return this.innerWorktreeState(ref);
+    if (id === null) {
+      return { state: "unknown", reason: JOB_UNREADABLE_REASON };
+    }
     const read = await this.options.jobs.readAgyLaneJob({
       attemptId: ref.attemptId,
       dispatchRevision,
@@ -312,15 +324,46 @@ export class DetachedAgyRunner implements ExecutionRunnerPort {
     ) {
       return { outcome: "refused", reason: STOP_UNRESOLVED_REASON };
     }
-    const job = await this.jobOfAttempt(request.attemptId);
-    if (job === null) return this.innerAbort(request);
+    const record = await this.attemptRecord(request.attemptId);
+    if (record === null) {
+      return { outcome: "unknown", reason: LOOKUP_FAILED_REASON };
+    }
+    if (record.dispatchRevision === undefined) return this.innerAbort(request);
+    if (!isNonNegativeSafeInteger(record.dispatchRevision)) {
+      return { outcome: "unknown", reason: BAD_ATTEMPT_REASON };
+    }
+    const id = agyLaneJobId(request.attemptId, record.dispatchRevision);
+    if (id === null) {
+      return { outcome: "unknown", reason: BAD_ATTEMPT_REASON };
+    }
+    const job = {
+      attemptId: request.attemptId,
+      dispatchRevision: record.dispatchRevision,
+      id,
+    };
     const read = await this.options.jobs.readAgyLaneJob(job);
-    if (read.outcome !== "running") return this.innerAbort(request);
-    const stopped = await this.stopJobRun(job, {
-      ...request,
-      sessionId: job.id,
-    });
-    return abortAnswerOf(stopped);
+    if (read.outcome === "unknown") {
+      return { outcome: "unknown", reason: JOB_UNREADABLE_REASON };
+    }
+    if (read.outcome === "running") {
+      const stopped = await this.stopJobRun(job, {
+        ...request,
+        sessionId: job.id,
+      });
+      return abortAnswerOf(stopped);
+    }
+    if (read.outcome === "finished" && read.result.start.outcome !== "blocked") {
+      return { outcome: "aborted", endedAtIso: read.result.endedAtIso };
+    }
+    if (read.outcome === "absent") return this.innerAbort(request);
+    return abortAnswerOf(
+      await this.stopLaneLeftByJob({
+        attemptId: job.attemptId,
+        sessionId: job.id,
+        gracePeriodSeconds: request.gracePeriodSeconds,
+        worktreePath: request.worktreePath,
+      }),
+    );
   }
 
   // The start answers
@@ -478,19 +521,6 @@ export class DetachedAgyRunner implements ExecutionRunnerPort {
 
   // Shared reads
 
-  /** The job the attempt's record names, or null when it gives no dispatch number. */
-  private async jobOfAttempt(
-    attemptId: string,
-  ): Promise<(AgyLaneJobSelector & { readonly id: string }) | null> {
-    const record = await this.attemptRecord(attemptId);
-    if (record === null || typeof record.dispatchRevision !== "number")
-      return null;
-    const id = agyLaneJobId(attemptId, record.dispatchRevision);
-    return id === null
-      ? null
-      : { attemptId, dispatchRevision: record.dispatchRevision, id };
-  }
-
   private async attemptRecord(
     attemptId: string,
   ): Promise<AttemptRecord | null> {
@@ -600,6 +630,34 @@ function isPositiveWholeSeconds(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0;
 }
 
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 0
+  );
+}
+
+/**
+ * Whether a start request carries every field its contract requires, with
+ * usable types. Unknown keys are left out of the probe, as they are left out
+ * of a job; a job's own codec is the authority on the declared fields.
+ */
+function startRequestShapeWellFormed(
+  request: StartRunnerSessionRequest,
+): boolean {
+  if (
+    request.dispatchRevision !== undefined &&
+    !isNonNegativeSafeInteger(request.dispatchRevision)
+  ) {
+    return false;
+  }
+  const start = jobStartFields(request, request.timeLimitSeconds);
+  return (
+    encodeAgyLaneJobRequest({ hostName: "agy-lanes", start }) !== null
+  );
+}
+
 /** Whether a job read says the job existed and may have run its lane. */
 function jobMayHaveRun(read: AgyLaneJobReadResult): boolean {
   return (
@@ -661,26 +719,30 @@ function activeStatus(): RunnerSessionStatus {
  */
 function finishedStatus(
   attemptId: string,
+  jobId: string,
   result: AgyLaneJobResult,
 ): RunnerSessionStatus {
-  const receipt =
-    result.start.outcome === "started"
-      ? {
-          attemptId,
-          sessionId: result.start.sessionId,
-          endedAtIso: result.endedAtIso,
-          authoritative: true,
-          exitStatus: null,
-          stoppedByRequest: false,
-        }
-      : null;
+  const started = result.start.outcome === "started";
+  const start = started
+    ? { ...result.start, sessionId: jobId }
+    : result.start;
+  const receipt = started
+    ? {
+        attemptId,
+        sessionId: jobId,
+        endedAtIso: result.endedAtIso,
+        authoritative: true,
+        exitStatus: null,
+        stoppedByRequest: false,
+      }
+    : null;
   return {
     runnerReachable: "reachable",
     workspacePreparation: "prepared",
     workerCommand: "ended",
     completionReceipt: receipt,
     artifactsCollected: false,
-    settledStart: { result: result.start, guardChecks: result.guardChecks },
+    settledStart: { result: start, guardChecks: result.guardChecks },
   };
 }
 
