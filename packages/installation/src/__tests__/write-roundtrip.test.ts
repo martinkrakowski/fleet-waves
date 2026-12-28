@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { AGY_SECURITY_TEXT_VERSION } from '../agy-security.js';
+import { ALERTS_POLICY_KEYS } from '../alerts-policy.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
   AGY_GUARD_KEYS,
@@ -346,6 +347,25 @@ const fullV2File = {
     daemon: { intervalSeconds: 90, budgetSeconds: 60, settleSeconds: 30, chainRefresh: 'shadow', stallAfterMinutes: 45, autoResumeMax: 3 },
     unitSize: { tier1: { maxOwnedFiles: 4, maxChangedLines: 450 }, tier2: { maxOwnedFiles: 3, maxChangedLines: 300 } },
     dispatch: { holdOnRedBase: true },
+    alerts: {
+      enabled: true,
+      runsStoppedWaitMinutes: 15,
+      signoffWaitMinutes: 20,
+      signoffOverdueMinutes: 45,
+      conductorQuietMinutes: 5,
+      trainQuietMinutes: 10,
+      agyQuietMinutes: 25,
+      joinWindowMinutes: 30,
+      reminderMinutes: 180,
+      solvedClearMinutes: 5,
+      maxMessagesPerHour: 2,
+      quietHoursStart: 23,
+      quietHoursEnd: 7,
+      morningLineHour: 9,
+      timeZone: 'Europe/London',
+      clearEndedAttentionItems: true,
+      suppressExpiredWorkOrderItems: true,
+    },
   },
   shelf: {
     provider: 'git',
@@ -537,6 +557,8 @@ describe('writeInstallationV2 round trip (shared key lists)', () => {
       [fullWritten, FORBIDDEN_ROUTE_KEYS, ['policy', 'forbiddenRoutes', '0']],
       [fixtureRoot, PROVIDER_BUDGET_KEYS, ['policy', 'providerBudgets', '0']],
       [fullWritten, PROVIDER_BUDGET_KEYS, ['policy', 'providerBudgets', '0']],
+      [fixtureRoot, ALERTS_POLICY_KEYS, ['policy', 'alerts']],
+      [fullWritten, ALERTS_POLICY_KEYS, ['policy', 'alerts']],
       [fixtureRoot, LIVE_TAIL_KEYS, ['policy', 'liveTail']],
       [fullWritten, LIVE_TAIL_KEYS, ['policy', 'liveTail']],
       [fixtureRoot, AUTO_MERGE_KEYS, ['policy', 'autoMerge']],

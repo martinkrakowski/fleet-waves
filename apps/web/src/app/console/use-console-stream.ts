@@ -25,6 +25,12 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import {
+  openLiveStream,
+  type LiveStreamEvent,
+  type LiveStreamHandle,
+} from "../../lib/live/sse-fetch";
+import { readStoredWebSessionId } from "../../lib/web-session";
 import { createRetrySchedule, type RetrySchedule } from "../lanes/offline-state";
 import {
   appendTailEvent,
@@ -100,7 +106,7 @@ interface StreamSession {
   /** Per target, from a reopen until the target's first new row on that source. */
   replays: Map<string, ControlReplay>;
   /** The current source; an event of any other source is ignored. */
-  source: EventSource | null;
+  source: LiveStreamHandle | null;
   /** The id of the last frame received, from which a new source resumes. */
   cursor: string | null;
   visible: boolean;
@@ -243,7 +249,7 @@ function takeTail(session: StreamSession, frame: TailEventFrame): void {
   session.schedule.opened();
 }
 
-function takeFrame(session: StreamSession, event: MessageEvent<string>): void {
+function takeFrame(session: StreamSession, event: LiveStreamEvent): void {
   if (event.lastEventId !== "") {
     session.cursor = event.lastEventId;
   }
@@ -259,24 +265,37 @@ function takeFrame(session: StreamSession, event: MessageEvent<string>): void {
 
 function openSource(session: StreamSession): void {
   const url = buildTailStreamUrl(session.targets, session.cursor);
-  if (url === null || typeof EventSource === "undefined") {
+  const sessionId = readStoredWebSessionId();
+  if (url === null || (sessionId === null && typeof EventSource === "undefined")) {
     // Nothing can be opened, so nothing may read as connecting.
     apply(session, { type: "stream-dropped" });
     return;
   }
-  const source = new EventSource(url);
-  session.source = source;
+  let inner: LiveStreamHandle | null = null;
+  const handle: LiveStreamHandle = { close: () => inner?.close() };
+  session.source = handle;
   const whileCurrent = (change: () => void): void => {
-    if (session.source === source) {
+    if (session.source === handle) {
       change();
       publish(session);
     }
   };
-  const onFrame = (event: MessageEvent<string>): void => whileCurrent(() => takeFrame(session, event));
-  source.addEventListener("tail", onFrame);
-  source.addEventListener("control", onFrame);
-  source.onopen = () => whileCurrent(() => apply(session, { type: "open" }));
-  source.onerror = () => whileCurrent(() => retryLater(session));
+  inner = openLiveStream({
+    url,
+    // Every reopen and visibility return re-reads the stored id.
+    sessionId,
+    events: ["tail", "control"],
+    onEvent: (event) => whileCurrent(() => takeFrame(session, event)),
+    onOpen: () => whileCurrent(() => apply(session, { type: "open" })),
+    onFailure: (reason) =>
+      whileCurrent(() => {
+        if (reason === "dropped") {
+          retryLater(session);
+        } else {
+          closeSource(session);
+        }
+      }),
+  });
 }
 
 /** The only way to a second source: every target reports afresh and the rows stay. */
