@@ -1320,10 +1320,14 @@ export function composeOperatorHandoverBrief(
     if (flagged(originalBrief)) {
       return { ok: false, reason: 'brief-rejected' };
     }
-    let text = handoverMarkdown;
-    if (originalBriefOf(handoverMarkdown) === null) {
-      text = handoverMarkdown.trimEnd() + ORIGINAL_BRIEF_SECTION_START + originalBrief;
+    const embeddedOriginal = originalBriefOf(handoverMarkdown);
+    if (embeddedOriginal !== null && embeddedOriginal !== originalBrief) {
+      return { ok: false, reason: 'handover-unreadable' };
     }
+    const text =
+      embeddedOriginal === null
+        ? handoverMarkdown.trimEnd() + ORIGINAL_BRIEF_SECTION_START + originalBrief
+        : handoverMarkdown;
     if (utf8ByteLength(text) > MAX_HANDOVER_BRIEF_BYTES) {
       return { ok: false, reason: 'handover-unreadable' };
     }

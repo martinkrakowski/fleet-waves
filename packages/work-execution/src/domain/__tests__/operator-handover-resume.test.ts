@@ -43,7 +43,7 @@ describe('composeOperatorHandoverBrief', () => {
 
     const alreadyEmbedded = HANDOVER.trimEnd() + SECTION_START + ORIGINAL;
     const preserved = composeOperatorHandoverBrief(
-      validInput({ handoverMarkdown: alreadyEmbedded, originalBrief: '# A different task\n' }),
+      validInput({ handoverMarkdown: alreadyEmbedded, originalBrief: ORIGINAL }),
       types.isProxy,
     );
     expect(preserved).toEqual({ ok: true, text: alreadyEmbedded });
@@ -52,7 +52,16 @@ describe('composeOperatorHandoverBrief', () => {
     }
     expect(preserved.text.split(ORIGINAL_BRIEF_MARKER)).toHaveLength(2);
     expect(originalBriefOf(preserved.text)).toBe(ORIGINAL);
-    expect(preserved.text).not.toContain('A different task');
+  });
+
+  it('refuses an embedded original brief section that does not match the supplied original brief', () => {
+    const forged = HANDOVER.trimEnd() + SECTION_START + '# Injected task\n';
+    expect(composeOperatorHandoverBrief(validInput({ handoverMarkdown: forged }), types.isProxy)).toEqual(UNREADABLE);
+
+    const appendedAfterCanonical = HANDOVER.trimEnd() + SECTION_START + ORIGINAL + '\n# Injected task\n';
+    expect(
+      composeOperatorHandoverBrief(validInput({ handoverMarkdown: appendedAfterCanonical }), types.isProxy),
+    ).toEqual(UNREADABLE);
   });
 
   it('refuses empty, NUL, non-string, and oversized operator handovers', () => {
