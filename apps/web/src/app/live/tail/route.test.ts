@@ -698,7 +698,7 @@ describe("GET /live/tail", () => {
   it("never uses the shared bearer when the switch is on", async () => {
     configured();
     process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
-    mockMintScopedSessionToken.mockResolvedValue({ outcome: "minted", token: "minted-tail-token" });
+    mockMintScopedSessionToken.mockResolvedValue({ outcome: "minted", token: "tail-token" });
     mockCreateTailRelay.mockResolvedValue({
       status: "streaming",
       body: new ReadableStream<Uint8Array>({ start: (controller) => controller.close() }),
@@ -717,7 +717,7 @@ describe("GET /live/tail", () => {
     });
     expect(mockCreateTailRelay).toHaveBeenCalledWith({
       url: "http://env-api-1",
-      token: "minted-tail-token",
+      token: "tail-token",
       targets: [{ type: "attempt", id: "a1" }],
       after: null,
       signal: expect.any(AbortSignal),
@@ -839,7 +839,7 @@ describe("GET /live/tail", () => {
   it("keeps a bad query as 400 and mints nothing when the switch is on", async () => {
     process.env.FLEET_API_URL = "http://env-api-1";
     process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
-    mockMintScopedSessionToken.mockResolvedValue({ outcome: "minted", token: "minted-tail-token" });
+    mockMintScopedSessionToken.mockResolvedValue({ outcome: "minted", token: "tail-token" });
 
     const res = await GET(
       sameOriginWithSession("web-session-1", "http://127.0.0.1:3000/live/tail"),
@@ -854,7 +854,7 @@ describe("GET /live/tail", () => {
 
   it("checks origin, configuration and the relay slot before reading the live session", async () => {
     process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
-    mockMintScopedSessionToken.mockResolvedValue({ outcome: "minted", token: "minted-tail-token" });
+    mockMintScopedSessionToken.mockResolvedValue({ outcome: "minted", token: "tail-token" });
     const url = "http://127.0.0.1:3000/live/tail?attemptId=a1";
 
     const foreign = await GET(foreignRequest());
@@ -894,7 +894,7 @@ describe("GET /live/tail", () => {
 
     controller.abort();
     expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
-    resolveMint({ outcome: "minted", token: "minted-tail-token" });
+    resolveMint({ outcome: "minted", token: "tail-token" });
     const res = await pending;
 
     expect(res.status).toBe(499);

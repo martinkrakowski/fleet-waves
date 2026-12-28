@@ -419,8 +419,8 @@ describe("GET /live/changes", () => {
   it("never uses the shared bearer when the switch is on", async () => {
     process.env.FLEET_API_URL = "http://env-api-1";
     process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
-    mockReadWebClientApiToken.mockReturnValue("shared-bearer-value");
-    mockMintScopedSessionToken.mockResolvedValue({ outcome: "minted", token: "minted-read-token" });
+    mockReadWebClientApiToken.mockReturnValue("shared-bearer");
+    mockMintScopedSessionToken.mockResolvedValue({ outcome: "minted", token: "read-token" });
     mockCreateChangeRelay.mockResolvedValue({
       status: "streaming",
       body: new ReadableStream<Uint8Array>({ start: (controller) => controller.close() }),
@@ -436,7 +436,7 @@ describe("GET /live/changes", () => {
     });
     expect(mockCreateChangeRelay).toHaveBeenCalledWith({
       url: "http://env-api-1",
-      token: "minted-read-token",
+      token: "read-token",
       signal: expect.any(AbortSignal),
     });
     expect(mockReadWebClientApiToken).not.toHaveBeenCalled();
@@ -445,7 +445,7 @@ describe("GET /live/changes", () => {
 
   it("keeps the shared bearer relay when the switch is off", async () => {
     process.env.FLEET_API_URL = "http://env-api-1";
-    mockReadWebClientApiToken.mockReturnValue("shared-bearer-value");
+    mockReadWebClientApiToken.mockReturnValue("shared-bearer");
     mockCreateChangeRelay.mockResolvedValue({ status: "unavailable", reason: "down" });
 
     for (const value of [undefined, "", "0", "true", " 1", "1 ", "yes"]) {
@@ -464,7 +464,7 @@ describe("GET /live/changes", () => {
       expect(mockReadWebClientApiToken).toHaveBeenCalledTimes(1);
       expect(mockCreateChangeRelay).toHaveBeenCalledWith({
         url: "http://env-api-1",
-        token: "shared-bearer-value",
+        token: "shared-bearer",
         signal: expect.any(AbortSignal),
       });
       expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
@@ -551,7 +551,7 @@ describe("GET /live/changes", () => {
 
   it("checks origin, configuration and the relay slot before reading the live session", async () => {
     process.env.FLEET_WEB_LIVE_SESSION_TOKENS = "1";
-    mockMintScopedSessionToken.mockResolvedValue({ outcome: "minted", token: "minted-read-token" });
+    mockMintScopedSessionToken.mockResolvedValue({ outcome: "minted", token: "read-token" });
 
     const foreign = await GET(foreignRequest());
     expect(foreign.status).toBe(403);
@@ -590,7 +590,7 @@ describe("GET /live/changes", () => {
 
     controller.abort();
     expect((globalThis as Record<symbol, unknown>)[RELAYS_KEY]).toBe(0);
-    resolveMint({ outcome: "minted", token: "minted-read-token" });
+    resolveMint({ outcome: "minted", token: "read-token" });
     const res = await pending;
 
     expect(res.status).toBe(499);
