@@ -287,3 +287,50 @@ describe('renderPrBody carried minors (GB1)', () => {
       .toEqual({ ...plain, body: plain.body + '- Minor remarks not fixed here: 50 or more\n' });
   });
 });
+
+describe('renderPrBody follow-ups', () => {
+  const UNREAD = '- Some earlier reviews could not be read; the run status has the list.\n';
+
+  function challengeOf(extra: Partial<RenderPrBodyInput>): string {
+    const result = renderPrBody({ ...baseInput(), ...extra });
+    if (!result.ok) {
+      throw new Error(`unreachable: expected ok, got ${result.reason}`);
+    }
+    return result.body.slice(result.body.indexOf('## Challenge this'));
+  }
+
+  const PLAIN = '## Challenge this\n\nRevert with the lane rollback script if wrong.\n';
+
+  it('states the number of kept findings and nothing else about them', () => {
+    expect(challengeOf({ followUps: { total: 3, complete: true } })).toBe(`${PLAIN}- Remarks kept for later (not fixed here): 3\n`);
+    // After the line of the carried minors, and nothing of an extra field.
+    const followUps = { total: 1, complete: true, findings: [{ severity: 'major', filePath: 'src/ex.ts', line: 4 }] };
+    expect(challengeOf({ carriedMinors: [{ severity: 'nit', filePath: null, line: null }], followUps })).toBe(
+      `${PLAIN}- Minor remarks not fixed here: 1\n- Remarks kept for later (not fixed here): 1\n`,
+    );
+  });
+
+  it('a body without follow-ups is byte for byte the earlier one', () => {
+    const plain = renderPrBody(baseInput());
+    expect(renderPrBody({ ...baseInput(), followUps: { total: 0, complete: true } })).toEqual(plain);
+    expect(challengeOf({})).toBe(PLAIN);
+  });
+
+  it('says in the text that some reviews could not be read', () => {
+    expect(challengeOf({ followUps: { total: 0, complete: false } })).toBe(`${PLAIN}${UNREAD}`);
+    expect(challengeOf({ followUps: { total: 2, complete: false } })).toBe(
+      `${PLAIN}- Remarks kept for later (not fixed here): 2\n${UNREAD}`,
+    );
+  });
+
+  it('refuses a malformed follow-up count', () => {
+    for (const followUps of [
+      null, 3, [], {}, { total: 1 }, { complete: true }, { total: -1, complete: true }, { total: 1.5, complete: true },
+      { total: '1', complete: true }, { total: 1, complete: 'yes' },
+    ]) {
+      expect(renderPrBody({ ...baseInput(), followUps: followUps as never }), JSON.stringify(followUps)).toEqual({
+        ok: false, reason: 'invalid-review',
+      });
+    }
+  });
+});

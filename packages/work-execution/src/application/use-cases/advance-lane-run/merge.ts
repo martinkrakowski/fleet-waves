@@ -14,7 +14,7 @@ import { laneRunJournalStopFacts } from '../../../domain/lane-run-journal.js';
 import { matchLaneRunBaseBranch, resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { pullRequestTierLabel } from '../../../domain/pull-request-tier-label.js';
 import { head12Of, LANE_RUN_MAX_RETRY, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
-import type { LaneRunPrBodyFrozen, LaneRunCarriedMinor, RenderPrBodyResult } from '../../../domain/lane-run-pr-body.js';
+import type { LaneRunPrBodyFrozen, LaneRunCarriedMinor, LaneRunFollowUpCount, RenderPrBodyInput, RenderPrBodyResult } from '../../../domain/lane-run-pr-body.js';
 import { renderPrBody } from '../../../domain/lane-run-pr-body.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
@@ -29,6 +29,7 @@ import { SECOND_RUN_PASS_DETAIL, recordSecondRunPass, slowRunKindOf, unownedSlow
 import type { SlowRunKind } from './outside-owned.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { readVerifiedFrozenManifest } from './frozen-manifest.js';
+import { runFollowUpsOf } from './run-follow-ups.js';
 import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, PHASED_RERUN_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
 import { isCiCoveredSuite } from '../../../domain/gate-phases.js';
 import { ACCEPTANCE_REFUSAL_DETAILS, CI_OWED_DETAIL } from '../../../domain/park-causes.js';
@@ -1583,6 +1584,39 @@ function hasMinorOnlyOverrideResult(entries: readonly LaneRunJournalEntryRecord[
   );
 }
 
+/** Two remarks with the same file, line and text are the same remark from two reviews. */
+function remarkIdentityOf({ filePath, line, summary }: {
+  readonly filePath: string | null; readonly line: number | null; readonly summary: string;
+}): string {
+  return JSON.stringify([filePath, line, summary]);
+}
+
+/**
+ * How many remarks the reviews of the run kept for later, for the text of its pull request. Only a run after a fix
+ * round can have some. A journal that cannot be read gives an incomplete count, so the text is never silent.
+ */
+async function followUpCountOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+): Promise<LaneRunFollowUpCount | undefined> {
+  if (record.round < 1) {
+    return undefined;
+  }
+  try {
+    const entries = await ctx.deps.runJournal.listForRun(record.runId);
+    const { findings, complete } = await runFollowUpsOf({
+      reviewRequest: ctx.deps.reviewRequest,
+      entries,
+      attempts: gathered.attemptRecords,
+      runId: record.runId,
+    });
+    return { total: new Set(findings.map(remarkIdentityOf)).size, complete };
+  } catch {
+    return { total: 0, complete: false };
+  }
+}
+
 /**
  * Receipt findings map onto the carried shape; only `minor` and `nit` are
  * carried. An entry with exactly the file, line and text of one already
@@ -1596,7 +1630,7 @@ function carryMinorsOfReceipt(carried: Map<string, LaneRunCarriedMinor>, receipt
     if (severity !== 'minor' && severity !== 'nit') {
       continue;
     }
-    const identity = JSON.stringify([filePath, line, summary]);
+    const identity = remarkIdentityOf({ filePath, line, summary });
     if (!carried.has(identity)) {
       carried.set(identity, { severity, filePath, line });
     }
@@ -1800,32 +1834,28 @@ async function runPrPushBody(
     if (!chosenTitle.ok) {
       return refuseKeyed(ctx, request, decision, 'forge-refused', baseBranch);
     }
-    const title = chosenTitle.title;
-    rendered = frozen === null ? null : renderPrBody({
+    const followUps = await followUpCountOf(ctx, record, gathered);
+    const input: Omit<RenderPrBodyInput, 'frozen'> = {
       workOrderId: record.workOrderId,
-      title,
+      title: chosenTitle.title,
       tier: record.tier,
       runId: record.runId,
       rounds: record.round,
       gate,
       reviews: [],
+      ...(followUps === undefined ? {} : { followUps }),
+    };
+    rendered = frozen === null ? null : renderPrBody({
+      ...input,
       frozen,
       ...(carriedMinors.length > 0 ? { carriedMinors } : {}),
     });
     // Carried minors are display only and must never block an open-pr:
     // when the render with carried minors is not ok, render again without
-    // carriedMinors and refuse only if that second render also fails.
+    // carriedMinors and refuse only if that second render also fails. The
+    // follow-ups stay in both, so the text is never silent about them.
     if (frozen !== null && carriedMinors.length > 0 && (rendered === null || !rendered.ok)) {
-      rendered = renderPrBody({
-        workOrderId: record.workOrderId,
-        title,
-        tier: record.tier,
-        runId: record.runId,
-        rounds: record.round,
-        gate,
-        reviews: [],
-        frozen,
-      });
+      rendered = renderPrBody({ ...input, frozen });
     }
     if (rendered === null || !rendered.ok) {
       return refuseKeyed(ctx, request, decision, 'forge-refused', baseBranch);
