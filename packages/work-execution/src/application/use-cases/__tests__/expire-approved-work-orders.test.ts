@@ -344,6 +344,72 @@ describe('ExpireApprovedWorkOrdersUseCase (C2)', () => {
     }
   });
 
+  it('releases and journals an expired order without raising an attention item when suppressExpiredAttentionItem is true', async () => {
+    const s = stores();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-1'));
+    const attention = vi.fn(raised);
+    const expiry = useCase(s, attention, { suppressExpiredAttentionItem: true });
+
+    expect(await expiry.expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: ['wo-1'] });
+
+    expect((await s.workOrderRepo.findWorkOrderById('wo-1'))?.state).toBe('stopped');
+    const journal = await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1');
+    expect(journal).toHaveLength(1);
+    expect(journal[0]).toMatchObject({
+      id: 'work-order-expired:wo-1',
+      attemptId: 'work-order-expired-wo-1',
+      action: 'work-order-expired',
+      workOrderId: 'wo-1',
+      status: 'completed',
+    });
+    expect(attention).not.toHaveBeenCalled();
+
+    expect(await expiry.expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
+    expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1')).toHaveLength(1);
+    expect(attention).not.toHaveBeenCalled();
+  });
+
+  it('replays crash-recovery expiry without raising an attention item when suppressExpiredAttentionItem is true', async () => {
+    const s = stores();
+    // A release that was saved but never journalled (as after a crash): the next pass reconciles it.
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-1', { state: 'stopped', revision: 2, expiredAtIso: PAST, updatedAtIso: PAST }));
+    const attention = vi.fn(raised);
+    const expiry = useCase(s, attention, { suppressExpiredAttentionItem: true });
+
+    expect(await expiry.expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
+
+    expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1')).toHaveLength(1);
+    expect(attention).not.toHaveBeenCalled();
+
+    expect(await expiry.expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
+    expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1')).toHaveLength(1);
+    expect(attention).not.toHaveBeenCalled();
+  });
+
+  it('still raises the work-order-expired attention item when suppressExpiredAttentionItem is omitted or false', async () => {
+    for (const extra of [{}, { suppressExpiredAttentionItem: false }] as const) {
+      const s = stores();
+      await s.workOrderRepo.saveWorkOrder(workOrder('wo-1'));
+      const attention = vi.fn(raised);
+
+      expect(await useCase(s, attention, extra).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: ['wo-1'] });
+      expect(attention).toHaveBeenCalledTimes(1);
+      expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1')).toHaveLength(1);
+    }
+  });
+
+  it('refuses a malformed suppressExpiredAttentionItem dependency before any expiry work', async () => {
+    const s = stores();
+    await s.workOrderRepo.saveWorkOrder(workOrder('wo-1'));
+    const attention = vi.fn(raised);
+
+    expect(() => useCase(s, attention, { suppressExpiredAttentionItem: 'true' })).toThrow(TypeError);
+
+    expect((await s.workOrderRepo.findWorkOrderById('wo-1'))?.state).toBe('approved');
+    expect(attention).not.toHaveBeenCalled();
+    expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1')).toHaveLength(0);
+  });
+
   it('is restart safe: a crash after the attention and journal steps replays without a second journal entry', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'c2-'));
     try {
