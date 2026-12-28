@@ -24,6 +24,8 @@ export interface ReReviewContext {
   /** 40 lowercase hex: the previously reviewed head; the fix diff is `fixBaseSha..head`. */
   readonly fixBaseSha: string;
   readonly priorFindings: readonly ReReviewPriorFinding[];
+  /** Asks the reviewer to tag the new majors that can wait; absent leaves the section as it is without it. */
+  readonly converging?: true;
 }
 
 /** At most this many prior findings are shown. */
@@ -44,6 +46,22 @@ export const RE_REVIEW_INSTRUCTIONS = [
   'when it is still open, report it once, under the id that is not a repeat.',
   'A listed id with neither form counts as UNRESOLVED.',
   'Report any other defect you notice with its true severity, including a blocker for a security or data-loss defect; do not hold it back.',
+].join('\n');
+
+/**
+ * Added after `RE_REVIEW_INSTRUCTIONS` for a converging re-review. It asks for the tags that the converging rule of
+ * the work-execution context reads (`EARLIER_TAGS` there) and states that rule's conditions. The tag is a request
+ * only: the code checks the lines and the words again, so a wrong tag still blocks.
+ */
+export const CONVERGING_RE_REVIEW_INSTRUCTIONS = [
+  'Rules for NEW findings (a "[resolved]" or "[unresolved]" finding never gets a tag):',
+  '1. A broken contract, lost or silently wrong data, a security hole, or a path that lands or continues more easily is a "blocker" on whatever line it is, and is never tagged.',
+  '2. Tag a new "major" only when all of this holds: it cites a tracked file and a line that was already reviewed; the fix changed neither that line nor any line within 3 lines of it; neither the fix nor a caller or test of the changed lines affects it; and it is only about robustness, a test or clarity.',
+  '3. The summary of such a finding starts with exactly one of these tags, spelled exactly so with the one space at its end, and then the defect in words:',
+  '"[earlier:robustness] ", "[earlier:test] ", "[earlier:clarity] ".',
+  'A tag with no text after it, a second tag, or a summary that speaks of harm as in rule 1 (also inside an identifier) blocks like an untagged major. More than three tagged majors all block; still report every one.',
+  '4. In any doubt, do not tag: report a "blocker" or an untagged "major". Never reword a defect to make a tag fit.',
+  '5. A tagged finding keeps severity "major", and the verdict rules do not change.',
 ].join('\n');
 
 /** One finding line of the previous-round list; the summary is untrusted and goes inside the wrapper. */
@@ -72,6 +90,7 @@ export function renderReReviewSection(input: {
   const listed = reReview.priorFindings.slice(0, MAX_RE_REVIEW_PRIOR_FINDINGS);
   const sections: string[] = [
     RE_REVIEW_INSTRUCTIONS,
+    ...(reReview.converging === true ? [CONVERGING_RE_REVIEW_INSTRUCTIONS] : []),
     `Previously reviewed head: ${reReview.fixBaseSha}\nHead under review: ${headSha}`,
     'Previous round findings:\n' +
       (listed.length === 0
