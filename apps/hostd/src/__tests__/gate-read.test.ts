@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { GATE_LIST_MAX_ENTRIES, decodeGateListResult } from '@fleet/hostd-protocol';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ConfigLoadResult } from '../config.js';
 import { createGateListHandler, createGatePollHandler } from '../handlers/gate-read.js';
 
@@ -49,6 +49,12 @@ async function deadPid(): Promise<number> {
   await new Promise<void>((resolve) => exited.on('exit', () => resolve()));
   if (exited.pid === undefined) throw new Error('child did not start');
   return exited.pid;
+}
+
+/** Waits until the started program shows its own arguments: until then its command line is empty. */
+async function argumentsShown(pid: number): Promise<void> {
+  if (process.platform !== 'linux') return;
+  await vi.waitFor(() => expect(readFileSync(`/proc/${pid}/cmdline`, 'utf8')).not.toBe(''), 10_000);
 }
 
 beforeAll(() => {
@@ -144,6 +150,7 @@ describe('gate.poll supervisor death and PID reuse', () => {
     try {
       const pid = unrelated.pid;
       if (pid === undefined) throw new Error('unrelated process did not start');
+      await argumentsShown(pid);
       writeFileSync(path.join(dir, 'pid'), `${pid}\n`);
       const before = await handler.handle({ jobRef: ref(40) });
       expect(before).toEqual({
