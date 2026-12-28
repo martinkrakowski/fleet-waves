@@ -6,6 +6,9 @@ import { types } from 'node:util';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { inspectSingleLandAdoption, LandAdoptionFileRepositoryAdapter, landAdoptionFileName } from '../LandAdoptionFileRepositoryAdapter.adapter.js';
+import { withoutDiskFlushes } from './without-disk-flushes.js';
+
+withoutDiskFlushes();
 
 const isProxy = (value: unknown): boolean => types.isProxy(value);
 const DIGEST = 'b'.repeat(64);
