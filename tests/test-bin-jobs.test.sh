@@ -22,7 +22,7 @@ check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 R=$T/repo
 mkdir -p "$R/scripts" "$R/bin" "$T/tmp"
 cp "$here/scripts/test-bin.sh" "$here"/scripts/*-hash.txt "$R/scripts/"
-cp "$here/bin/ocm-run" "$here/bin/agy-run" "$here/bin/gate-slot" "$R/bin/"
+cp "$here/bin/ocm-run" "$here/bin/agy-run" "$here/bin/gate-slot" "$here/bin/gate-sandbox" "$R/bin/"
 export T
 fresh() { rm -rf "$R/tests" "$T/log" "$T/mark"; mkdir "$R/tests" "$T/mark"; : > "$T/log"; : > "$R/scripts/test-bin-timings.txt"; }
 fake() { cat > "$R/tests/$1.test.sh"; } # the body comes on stdin
