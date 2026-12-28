@@ -93,6 +93,12 @@ describe('WorkspaceAdapter preserveWorktreeEdits (Finding 4)', () => {
       if (cmd.includes('diff') && cmd.includes('--binary') && cmd.includes('HEAD')) {
         return { exitCode: 0, stdout: 'diff --git a/file b/file\n+new line', stderr: '' };
       }
+      if (cmd.includes('mktemp -d')) {
+        return { exitCode: 0, stdout: '/patch/.fleet-index.123456\n', stderr: '' };
+      }
+      if (cmd.includes('rev-parse --path-format=absolute --git-common-dir')) {
+        return { exitCode: 0, stdout: '/patch/repo/.git\n', stderr: '' };
+      }
       if (cmd.includes('mktemp')) {
         return { exitCode: 0, stdout: '/patch/.fleet-patch.123456\n', stderr: '' };
       }
@@ -151,6 +157,12 @@ describe('WorkspaceAdapter preserveWorktreeEdits (Finding 4)', () => {
       if (cmd.includes('test -s /patch/.fleet-patch.123456')) {
         return { exitCode: 0, stdout: '', stderr: '' };
       }
+      if (cmd.includes('mktemp -d')) {
+        return { exitCode: 0, stdout: '/patch/.fleet-index.123456\n', stderr: '' };
+      }
+      if (cmd.includes('rev-parse --path-format=absolute --git-common-dir')) {
+        return { exitCode: 0, stdout: '/patch/repo/.git\n', stderr: '' };
+      }
       if (cmd.includes('mktemp')) {
         return { exitCode: 0, stdout: '/patch/.fleet-patch.123456\n', stderr: '' };
       }
@@ -194,6 +206,12 @@ describe('WorkspaceAdapter preserveWorktreeEdits (Finding 4)', () => {
       }
       if (cmd.includes('test -s /patch/.fleet-patch.123456')) {
         return { exitCode: 0, stdout: '', stderr: '' };
+      }
+      if (cmd.includes('mktemp -d')) {
+        return { exitCode: 0, stdout: '/patch/.fleet-index.123456\n', stderr: '' };
+      }
+      if (cmd.includes('rev-parse --path-format=absolute --git-common-dir')) {
+        return { exitCode: 0, stdout: '/patch/repo/.git\n', stderr: '' };
       }
       if (cmd.includes('mktemp')) {
         return { exitCode: 0, stdout: '/patch/.fleet-patch.123456\n', stderr: '' };
