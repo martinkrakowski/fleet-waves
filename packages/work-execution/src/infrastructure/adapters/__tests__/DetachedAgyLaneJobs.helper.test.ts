@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { CommandExecutorPort, CommandRunResult } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
-import { parseAgyLaneJobId, type AgyLaneJobRequestInput } from '../../../domain/agy-lane-job.js';
+import { encodeAgyLaneJobRequest, parseAgyLaneJobId, type AgyLaneJobRequestInput } from '../../../domain/agy-lane-job.js';
 import {
   AGY_LANE_JOB_DEFAULT_LAUNCHER,
   latestAgyLaneJobOf,
@@ -467,6 +467,72 @@ describe('DetachedAgyLaneJobs', { timeout: 30_000 }, () => {
     expect((await startAgyLaneJob(executor, options, startOf())).outcome).toBe('started');
     await killJob();
     expect(await readOf()).toEqual({ outcome: 'ended-without-result' });
+  });
+
+  /** Runs every command unchanged and keeps the wall kill the launch hands to the wrapper. */
+  const wallKills = (kills: (string | undefined)[]): CommandExecutorPort => ({
+    run: (argv, runOpts) => {
+      if (argv[3] === 'fleet-agy-job-launch') kills.push(argv[argv.indexOf('fleet-agy-job') + 2]);
+      return executor.run(argv, runOpts);
+    },
+  });
+  const limited = (timeLimitSeconds: number, hardLimitSeconds?: unknown) => ({
+    ...startOf(), request: requestOf({ timeLimitSeconds }),
+    ...(hardLimitSeconds === undefined ? {} : { hardLimitSeconds: hardLimitSeconds as number }),
+  });
+
+  it.each([['its own hard limit', 600], ['the default one', undefined]])(
+    'reads the result of a job that outlives the time limit of its lane, with %s', async (_name, hard) => {
+      // The stand-in ends only once `go` is there, and that is written after the lane's one second has passed.
+      const options = optionsWith(finisher(`echo $$ > "$7/cli.pid"; ${waitFor('$7/go')}`));
+      expect((await startAgyLaneJob(executor, options, limited(1, hard))).outcome).toBe('started');
+      const cliPid = join(jobDir(), 'cli.pid');
+      await until(() => existsSync(cliPid) && readFileSync(cliPid, 'utf8').endsWith('\n'), (ok) => ok);
+      const seenAt = Date.now();
+      await until(() => Date.now() - seenAt, (ms) => ms > 1500);
+      expect(await readOf()).toEqual({ outcome: 'running' });
+      writeFileSync(join(jobDir(), 'go'), '');
+      expect(await until(() => readOf(), (read) => read.outcome !== 'running')).toEqual(FINISHED);
+    },
+  );
+
+  it('kills a job at its hard limit and frees the host', async () => {
+    const options = optionsWith(sleeper());
+    expect((await startAgyLaneJob(executor, options, limited(1, 2))).outcome).toBe('started');
+    // Nothing else ends the stand-in: its own end is only written by the cleanup.
+    expect(await until(processesOfTest, (live) => live.length === 0, 20_000)).toEqual([]);
+    expect(await readOf()).toEqual({ outcome: 'ended-without-result' });
+    expect((await startAgyLaneJob(executor, options, startOf('att-2'))).outcome).toBe('started');
+  });
+
+  it.each([
+    ['the time limit plus ten minutes when none is named', 3600, undefined, '4200'],
+    ['the named one', 3600, 3601, '3601'],
+    ['the highest one', 604_800, 605_400, '605400'],
+  ])('hands the wrapper %s as the wall kill', async (_name, lane, hard, expected) => {
+    const kills: (string | undefined)[] = [];
+    expect((await startAgyLaneJob(wallKills(kills), optionsWith(finisher()), limited(lane, hard))).outcome).toBe('started');
+    expect(kills).toEqual([expected]);
+  });
+
+  it('keeps the hard limit out of the staged request', async () => {
+    const options = optionsWith(sleeper());
+    expect((await startAgyLaneJob(executor, options, limited(3600, 4000))).outcome).toBe('started');
+    const copy = join(jobDir(), 'stdin.copy');
+    const text = await until(() => (existsSync(copy) ? readFileSync(copy, 'utf8') : ''), (seen) => seen.endsWith('}'));
+    expect(text).toBe(encodeAgyLaneJobRequest(requestOf()));
+  });
+
+  it.each([
+    ['zero', 0], ['negative', -1], ['a fraction', 3600.5], ['not a number', Number.NaN], ['endless', Number.POSITIVE_INFINITY],
+    ['a text', '4200'], ['null', null], ['below the time limit', 3599], ['equal to the time limit', 3600], ['over the highest', 605_401],
+  ])('refuses a hard limit that is %s before anything runs or is made', async (_name, hard) => {
+    const answers: CommandRunResult[] = [];
+    expect(await startAgyLaneJob(recording(answers), optionsWith(sleeper()), limited(3600, hard)))
+      .toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    // The one command that ran only looks whether the job is there already.
+    expect(answers.map((answer) => answer.stdout)).toEqual(['NONE\n']);
+    expect(existsSync(root)).toBe(false);
   });
 
   it('reads a malformed or oversized result as unknown', async () => {
