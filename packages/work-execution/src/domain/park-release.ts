@@ -768,13 +768,18 @@ export function worktreeRecreateFinishClaimsOf(
       continue;
     }
     const record = parseWorktreeRecreateFinishDetail(read.detail);
-    if (record === null || !worktreeRecreateNamesFact(record, intent.record)) {
+    if (record === null) {
       return { kind: 'refused', reason: 'record-malformed' };
     }
     const fields = entry as Record<string, unknown>;
     const id = fields['id'];
     const recordedAtIso = fields['recordedAtIso'];
-    if (typeof id !== 'string' || id !== intent.entryId + ':finish:' + String(record.tryNumber)) {
+    const claimPrefix = intent.entryId + ':finish:';
+    if (typeof id !== 'string' || !id.startsWith(claimPrefix)) {
+      // A valid claim of another recreate intent (an older release on the journal) is not ours.
+      continue;
+    }
+    if (!worktreeRecreateNamesFact(record, intent.record) || id !== claimPrefix + String(record.tryNumber)) {
       return { kind: 'refused', reason: 'record-malformed' };
     }
     if (!isZonedInstant(recordedAtIso)) {

@@ -298,4 +298,20 @@ describe('open recreate intent and finish claims', () => {
       reason: 'record-malformed',
     });
   });
+
+  it('ignores a valid finish claim that belongs to an older recreate intent', () => {
+    const older = { ...fact, headSha: 'b'.repeat(40), releasedAtIso: '2026-12-11T10:00:00.000Z' };
+    const olderIntentId = older.attemptId + ':collect:worktree-recreate:intent:older';
+    const olderClaim = entry(
+      formatWorktreeRecreateFinishDetail(1, older) as string,
+      olderIntentId + ':finish:1',
+      '2026-12-11T10:30:00.000Z',
+    );
+    const mine = entry(claimDetail(1), intentId + ':finish:1', '2026-12-11T12:00:00.000Z');
+    expect(worktreeRecreateFinishClaimsOf([olderClaim, mine], intent)).toEqual({
+      kind: 'found',
+      claims: [{ tryNumber: 1, entryId: intentId + ':finish:1', recordedAtIso: '2026-12-11T12:00:00.000Z' }],
+    });
+    expect(worktreeRecreateFinishClaimsOf([olderClaim], intent)).toEqual({ kind: 'none' });
+  });
 });

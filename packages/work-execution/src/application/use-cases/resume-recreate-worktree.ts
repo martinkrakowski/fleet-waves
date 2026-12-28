@@ -212,7 +212,7 @@ async function recreate(
   if (gate !== null) {
     return gate.kind === 'finish' ? finishRecreate(deps, run, journal, gate.intent, fact, nowIso, limit, wsLimit) : gate;
   }
-  const ws = configuredWorkspace(deps.workspace, fact);
+  const ws = configuredWorkspace(deps.workspace, fact, 'first');
   if (ws === null) {
     return refuse('not-configured');
   }
@@ -302,7 +302,7 @@ async function finishRecreate(
   limit: number,
   wsLimit: number,
 ): Promise<RecreateReleasedWorktreeResult> {
-  const ws = configuredWorkspace(deps.workspace, fact);
+  const ws = configuredWorkspace(deps.workspace, fact, 'finish');
   if (ws === null) {
     return refuse('not-configured');
   }
@@ -393,20 +393,26 @@ async function journalFinishClaim(
 
 type ConfiguredWorkspace = Required<ResumeRecreateWorkspace>;
 
-/** The workspace when every method this fact needs is wired, else null. */
-function configuredWorkspace(ws: ResumeRecreateWorkspace | undefined, fact: WorktreeReleasedFact): ConfiguredWorkspace | null {
+/** The workspace when every method this fact's step needs is wired, else null. */
+function configuredWorkspace(
+  ws: ResumeRecreateWorkspace | undefined,
+  fact: WorktreeReleasedFact,
+  mode: 'first' | 'finish',
+): ConfiguredWorkspace | null {
   if (
     ws === undefined ||
     typeof ws.readRefHead !== 'function' ||
     typeof ws.createWorktreeFromRef !== 'function' ||
     typeof ws.installWorktreeDependencies !== 'function' ||
-    typeof ws.resolveContainedPath !== 'function' ||
-    (fact.patchPath !== null &&
-      (typeof ws.applySavedPatch !== 'function' ||
-        typeof ws.ensureSavedPatch !== 'function' ||
-        typeof ws.registerForcedFiles !== 'function'))
+    typeof ws.resolveContainedPath !== 'function'
   ) {
     return null;
+  }
+  if (fact.patchPath !== null) {
+    const patchMethod = mode === 'first' ? ws.applySavedPatch : ws.ensureSavedPatch;
+    if (typeof patchMethod !== 'function' || typeof ws.registerForcedFiles !== 'function') {
+      return null;
+    }
   }
   return ws as ConfiguredWorkspace;
 }

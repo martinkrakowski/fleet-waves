@@ -398,6 +398,12 @@ describe('recreateReleasedWorktree', () => {
     expect(calls).toEqual([]);
   });
 
+  it('performs a first recreate when the workspace does not wire ensureSavedPatch', async () => {
+    const journal = new MemExecutionJournal([releaseEntry()]);
+    const { ws } = workspaceFake({ omit: ['ensureSavedPatch'] });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, LATER)).toEqual({ kind: 'recreated', fact: FACT });
+  });
+
   it('returns timeout when a workspace call exceeds the deadline', async () => {
     const { ws } = workspaceFake({ readRef: 'never' });
     expect(await recreateReleasedWorktree(depsFor({ workspace: ws, timeoutMs: 20 }), RUN, LATER)).toEqual({ kind: 'refused', reason: 'timeout' });
@@ -735,6 +741,22 @@ describe('recreateReleasedWorktree', () => {
       fact: cleanFact,
     });
     expect(calls).toEqual(['resolveContainedPath', 'readRefHead', 'createWorktreeFromRef', 'installWorktreeDependencies']);
+  });
+
+  it('finishes a recreate when an older release left its own finish claim in the journal', async () => {
+    const older: WorktreeReleasedFact = { ...FACT, releasedAtIso: '2026-10-27T08:00:00.000Z', headSha: 'c'.repeat(40) };
+    const olderIntent = intentEntry(NOW, older);
+    const olderClaim = claimEntry(1, '2026-10-27T09:02:00.000Z', olderIntent, older);
+    const olderCompleted: ActionJournalEntryRecord = {
+      ...releaseEntry(older),
+      id: recreateEntryId('completed', older),
+      recordedAtIso: '2026-10-27T09:00:00.000Z',
+      detail: formatWorktreeRecreateDetail('completed', older),
+    };
+    const journal = new MemExecutionJournal([releaseEntry(older), olderIntent, olderClaim, olderCompleted, releaseEntry(), intentEntry()]);
+    const { ws } = workspaceFake({ create: { outcome: 'recreated', clean: true } });
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, FINISH_NOW)).toEqual({ kind: 'recreated', fact: FACT });
+    expect(journal.finishClaimIds()).toEqual([olderClaim.id, recreateEntryId('intent', FACT) + ':finish:1']);
   });
 
   it('returns not-configured when a repeated workspace method is missing, and record-malformed for a corrupt claim', async () => {
