@@ -51,13 +51,33 @@ export type WorkerCommandPhase = 'not-started' | 'active' | 'ended';
  * Runner states reported separately. They must not collapse into one
  * "running" flag.
  */
-export interface RunnerSessionStatus {
+export interface RunnerSessionStatusBase {
   readonly runnerReachable: RunnerReachability;
   readonly workspacePreparation: WorkspacePreparationState;
   readonly workerCommand: WorkerCommandPhase;
   readonly completionReceipt: CommandCompletionReceipt | null;
   readonly artifactsCollected: boolean;
 }
+
+/**
+ * The status of a runner that reports how a start settled after it returned:
+ * the start result (`started`, `refused`, `runner-unavailable` or `blocked`)
+ * and the guard checks of that start. A failed result comes with
+ * `completionReceipt: null`, so a reader that does not know this field never
+ * sees a success.
+ */
+export interface RunnerSessionStatusWithSettledStart extends RunnerSessionStatusBase {
+  readonly settledStart?: {
+    readonly result: Exclude<StartRunnerSessionResult, { readonly outcome: 'unknown' }>;
+    readonly guardChecks?: readonly AgyGuardCheckRecord[];
+  };
+}
+
+/**
+ * A session status. Runners that do not report a settled start answer the
+ * base shape alone; `settledStart` is absent for them.
+ */
+export type RunnerSessionStatus = RunnerSessionStatusBase | RunnerSessionStatusWithSettledStart;
 
 export interface StartRunnerSessionRequest {
   readonly attemptId: string;

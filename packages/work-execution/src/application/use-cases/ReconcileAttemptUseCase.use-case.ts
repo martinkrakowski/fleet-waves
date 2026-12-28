@@ -15,6 +15,8 @@ import type {
   AttemptRunnerRecord,
   RunnerKind,
 } from '../../domain/execution-records.js';
+import { readAgyGuardChecks, type AgyGuardCheckRecord } from '../../domain/agy-guard-check.js';
+import { agyLaneJobId } from '../../domain/agy-lane-job.js';
 import { readAgyRunUsage } from '../../domain/execution-record-readers.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { classifyRunnerRefusal } from '../../domain/seat-selection.js';
@@ -32,6 +34,8 @@ import {
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type {
   ExecutionRunnerPort,
+  RunnerSessionStatus,
+  RunnerSessionStatusWithSettledStart,
   StartRunnerSessionResult,
   WorktreeRunState,
 } from '../ports/out/ExecutionRunnerPort.out-port.js';
@@ -284,6 +288,153 @@ function lateStartAnswer(value: unknown): StartRunnerSessionResult | null {
     return typeof answer.reason === 'string' ? { outcome, reason: answer.reason } : null;
   }
   return null;
+}
+
+/** A settled start result: every start result except an unresolved `unknown`. */
+type SettledStartResult = Exclude<StartRunnerSessionResult, { readonly outcome: 'unknown' }>;
+
+/** The decoded settled-start field of a session status, or why it is unusable. */
+type SettledStartRead =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'invalid' }
+  | {
+      readonly kind: 'present';
+      readonly result: SettledStartResult;
+      readonly guardChecks?: readonly AgyGuardCheckRecord[];
+    };
+
+/** A plain, non-array object (possibly carrying reserved or unknown keys, which are never read). */
+function isRecordLike(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** The own named field of a record; an inherited or reserved key is never read. */
+function ownField(record: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+/** The settled start's runner block, with only its declared keys copied and validated. */
+function settledStartRunner(value: unknown): AttemptRunnerRecord | null {
+  if (!isRecordLike(value)) {
+    return null;
+  }
+  return lateStartRunner({
+    kind: ownField(value, 'kind'),
+    remotePort: ownField(value, 'remotePort'),
+    host: ownField(value, 'host'),
+    agent: ownField(value, 'agent'),
+    model: ownField(value, 'model'),
+    variant: ownField(value, 'variant'),
+    ...(Object.hasOwn(value, 'hostName') ? { hostName: ownField(value, 'hostName') } : {}),
+    ...(Object.hasOwn(value, 'useFreeSeats') ? { useFreeSeats: ownField(value, 'useFreeSeats') } : {}),
+  });
+}
+
+function settledStartedResult(
+  value: Record<string, unknown>,
+): Extract<SettledStartResult, { readonly outcome: 'started' }> | null {
+  const sessionId = ownField(value, 'sessionId');
+  if (typeof sessionId !== 'string' || sessionId.length === 0) {
+    return null;
+  }
+  const usage = readAgyRunUsage(ownField(value, 'usage'));
+  const rawRunner = ownField(value, 'runner');
+  let runner: AttemptRunnerRecord | undefined;
+  if (rawRunner !== undefined) {
+    const parsed = settledStartRunner(rawRunner);
+    if (parsed === null) {
+      return null;
+    }
+    runner = parsed;
+  }
+  return {
+    outcome: 'started',
+    sessionId,
+    ...(usage === undefined ? {} : { usage }),
+    ...(runner === undefined ? {} : { runner }),
+  };
+}
+
+function settledRefusedResult(
+  value: Record<string, unknown>,
+): Extract<SettledStartResult, { readonly outcome: 'refused' }> | null {
+  const reason = ownField(value, 'reason');
+  if (typeof reason !== 'string') {
+    return null;
+  }
+  const reasonClass = ownField(value, 'reasonClass');
+  if (reasonClass === undefined) {
+    return { outcome: 'refused', reason };
+  }
+  const declared = STOP_REASONS.find((stopReason) => stopReason === reasonClass);
+  return declared === undefined ? null : { outcome: 'refused', reason, reasonClass: declared };
+}
+
+function settledOtherResult(
+  value: Record<string, unknown>,
+  outcome: 'runner-unavailable' | 'blocked',
+): Extract<SettledStartResult, { readonly outcome: 'runner-unavailable' | 'blocked' }> | null {
+  const reason = ownField(value, 'reason');
+  if (typeof reason !== 'string') {
+    return null;
+  }
+  if (outcome === 'runner-unavailable') {
+    return { outcome, reason };
+  }
+  const rawRunner = ownField(value, 'runner');
+  if (rawRunner === undefined) {
+    return { outcome: 'blocked', reason };
+  }
+  const runner = settledStartRunner(rawRunner);
+  return runner === null ? null : { outcome: 'blocked', reason, runner };
+}
+
+/** The start result of a settled start; only its four outcomes are accepted. */
+function settledStartResult(value: unknown): SettledStartResult | null {
+  if (!isRecordLike(value)) {
+    return null;
+  }
+  const outcome = ownField(value, 'outcome');
+  if (outcome === 'started') {
+    return settledStartedResult(value);
+  }
+  if (outcome === 'refused') {
+    return settledRefusedResult(value);
+  }
+  if (outcome === 'runner-unavailable' || outcome === 'blocked') {
+    return settledOtherResult(value, outcome);
+  }
+  return null;
+}
+
+/** The parsed `settledStart` field, or null when it cannot be read. */
+function parseSettledStart(
+  value: unknown,
+): { readonly result: SettledStartResult; readonly guardChecks?: readonly AgyGuardCheckRecord[] } | null {
+  if (!isRecordLike(value)) {
+    return null;
+  }
+  const result = settledStartResult(ownField(value, 'result'));
+  if (result === null) {
+    return null;
+  }
+  const guardChecks = readAgyGuardChecks(ownField(value, 'guardChecks'));
+  return {
+    result,
+    ...(guardChecks === undefined ? {} : { guardChecks }),
+  };
+}
+
+/** `{ agyGuardChecks }` with the host name of the attempt, or `{}` when there are none. */
+function withGuardChecksHost(
+  checks: readonly AgyGuardCheckRecord[] | undefined,
+  hostName: string | null,
+): Pick<AttemptRecord, 'agyGuardChecks'> {
+  if (checks === undefined) {
+    return {};
+  }
+  const stamped = readAgyGuardChecks(checks.map((check) => ({ ...check, hostName })));
+  return stamped === undefined ? {} : { agyGuardChecks: stamped };
 }
 
 /**
@@ -700,22 +851,41 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       };
     }
 
+    const settledStart = this.readSettledStart(status);
+    if (settledStart.kind === 'present' && settledStart.result.outcome === 'blocked') {
+      return this.settleBlockedStart(attempt, settledStart.result, settledStart.guardChecks, nowIso);
+    }
+    if (
+      settledStart.kind === 'present' &&
+      (settledStart.result.outcome === 'refused' || settledStart.result.outcome === 'runner-unavailable')
+    ) {
+      return this.settleRefusedStart(attempt, settledStart.result, settledStart.guardChecks, nowIso);
+    }
+    const startedSettlement =
+      settledStart.kind === 'present' && settledStart.result.outcome === 'started'
+        ? settledStart
+        : null;
     const receipt = status.completionReceipt;
     const receiptMatches =
       status.workerCommand === 'ended' &&
+      settledStart.kind !== 'invalid' &&
       receipt !== null &&
       receipt.authoritative === true &&
       receipt.attemptId === attempt.id &&
       receipt.sessionId === attempt.sessionId;
 
     if (receiptMatches && receipt) {
-      const ended: AttemptRecord = {
+      const endedRecord: AttemptRecord = {
         ...attempt,
         revision: nextAttemptRevision(attempt),
         state: 'ended',
         completionReceipt: receipt,
         updatedAtIso: nowIso,
       };
+      const ended =
+        startedSettlement === null
+          ? endedRecord
+          : this.withSettledStartedEnd(endedRecord, startedSettlement, attempt);
       // Release before saving the terminal record. A failed release must leave
       // the attempt retryable: the conductor reconciles running attempts, but
       // skips an attempt already recorded as ended.
@@ -814,6 +984,115 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       }
       throw error;
     }
+  }
+
+  /** The settled start of an ended worker command, read before its receipt. */
+  private readSettledStart(status: RunnerSessionStatus): SettledStartRead {
+    if (status.workerCommand !== 'ended' || !Object.hasOwn(status, 'settledStart')) {
+      return { kind: 'absent' };
+    }
+    const raw: unknown = (status as RunnerSessionStatusWithSettledStart).settledStart;
+    if (raw === undefined) {
+      return { kind: 'absent' };
+    }
+    const parsed = parseSettledStart(raw);
+    return parsed === null ? { kind: 'invalid' } : { kind: 'present', ...parsed };
+  }
+
+  /** The ended record with the usage, guard checks and runner of a settled started result. */
+  private withSettledStartedEnd(
+    record: AttemptRecord,
+    settled: Extract<SettledStartRead, { readonly kind: 'present' }>,
+    stored: AttemptRecord,
+  ): AttemptRecord {
+    const result = settled.result;
+    if (result.outcome !== 'started') {
+      return record;
+    }
+    const hostName = stored.runner?.hostName ?? null;
+    const guardChecks = withGuardChecksHost(settled.guardChecks, hostName);
+    if (result.runner === undefined) {
+      return withStartUsage({ ...record, ...guardChecks }, result.usage);
+    }
+    const runner: AttemptRunnerRecord = { ...(stored.runner ?? {}), ...result.runner };
+    return withStartUsage({ ...record, ...guardChecks, runner }, result.usage);
+  }
+
+  /** A settled refusal or unavailable start cancels the attempt and frees its reservation. */
+  private async settleRefusedStart(
+    attempt: AttemptRecord,
+    result: Extract<SettledStartResult, { readonly outcome: 'refused' | 'runner-unavailable' }>,
+    guardChecks: readonly AgyGuardCheckRecord[] | undefined,
+    nowIso: string,
+  ): Promise<ReconcileAttemptResult> {
+    const deps = this.deps!;
+    const stopReason: StopReasonValue =
+      result.outcome === 'runner-unavailable'
+        ? 'runner-unavailable'
+        : (result.reasonClass ?? classifyRunnerRefusal(result.reason));
+    const checks = withGuardChecksHost(guardChecks, attempt.runner?.hostName ?? null);
+    const cancelled: AttemptRecord = {
+      ...attempt,
+      revision: nextAttemptRevision(attempt),
+      state: 'cancelled',
+      sessionId: null,
+      stopReason,
+      ...checks,
+      updatedAtIso: nowIso,
+    };
+    await deps.attemptRepo.saveAttempt(cancelled);
+    await deps.journal.releaseCapacityReservation(attempt.id, nowIso);
+    await appendJournalEntry(deps.journal, {
+      attemptId: attempt.id,
+      workOrderId: attempt.workOrderId,
+      action: 'dispatch',
+      baseCommit: attempt.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'refused',
+      sessionId: attempt.sessionId,
+      detail: result.reason,
+      stopReason,
+      ...checks,
+    });
+    return {
+      outcome: 'cancelled',
+      attempt: cancelled,
+      reason: `The start settled as ${result.outcome}: ${result.reason}`,
+    };
+  }
+
+  /** A settled blocked start keeps the reservation and stays unknown. */
+  private async settleBlockedStart(
+    attempt: AttemptRecord,
+    result: Extract<SettledStartResult, { readonly outcome: 'blocked' }>,
+    guardChecks: readonly AgyGuardCheckRecord[] | undefined,
+    nowIso: string,
+  ): Promise<ReconcileAttemptResult> {
+    const deps = this.deps!;
+    const checks = withGuardChecksHost(guardChecks, attempt.runner?.hostName ?? null);
+    const blocked: AttemptRecord = {
+      ...attempt,
+      revision: nextAttemptRevision(attempt),
+      state: 'blocked',
+      sessionId: null,
+      runner: result.runner ?? attempt.runner ?? null,
+      ...checks,
+      updatedAtIso: nowIso,
+    };
+    await deps.attemptRepo.saveAttempt(blocked);
+    const detail = `Blocked: ${result.reason}; reservation kept until 'attempt reconcile' or 'attempt stop' resolves the worktree`;
+    await appendJournalEntry(deps.journal, {
+      attemptId: attempt.id,
+      workOrderId: attempt.workOrderId,
+      action: 'dispatch',
+      baseCommit: attempt.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'ambiguous',
+      sessionId: null,
+      detail,
+      ...checks,
+    });
+    return { outcome: 'unknown', attempt: blocked, reason: detail };
   }
 
   /**
@@ -976,11 +1255,12 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
    * The attempt adopts the session running in its own worktree when its own
    * history named it: a journal entry for this attempt with that session id,
    * an ambiguous or uncertain dispatch entry whose detail names the id as a
-   * whole token, or an uncertain dispatch start that named no id at all. A
-   * reconcile or stop entry never names a session, and the agy runner's
-   * synthetic id is never adoptable. A session the attempt never started is
-   * not adopted: the attempt stays as it is, the reservation stays held, and
-   * the operator is pointed at 'attempt stop'.
+   * whole token, or an uncertain dispatch start that named no id at all. An
+   * observed id equal to the attempt's own agy job id is adopted, while any
+   * other agy job id is refused. A reconcile or stop entry never names a
+   * session, and the agy runner's synthetic id is never adoptable. A session
+   * the attempt never started is not adopted: the attempt stays as it is, the
+   * reservation stays held, and the operator is pointed at 'attempt stop'.
    */
   private async adoptRunningSession(
     attempt: AttemptRecord,
@@ -992,12 +1272,16 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     // 'blocked' (brief-fix2 item 1a).
     const stateLabel = `${attempt.state[0]!.toUpperCase()}${attempt.state.slice(1)}`;
     const syntheticAgyId = `agy-${attempt.id}`;
+    const ownAgyJobId = agyLaneJobId(attempt.id, attempt.dispatchRevision);
+    const isOwnAgyJob = ownAgyJobId !== null && observedId === ownAgyJobId;
     let refusalReason: string | undefined;
     if (observedId.length === 0) {
       refusalReason = `Worktree runs a lane that reports no session id, which attempt ${attempt.id} cannot adopt; run 'attempt stop' to abort it`;
-    } else if (observedId === syntheticAgyId) {
+    } else if (!isOwnAgyJob && observedId === syntheticAgyId) {
       refusalReason = `Worktree runs session ${observedId}, which attempt ${attempt.id} never started; run 'attempt stop' to abort it`;
-    } else {
+    } else if (!isOwnAgyJob && observedId.startsWith('agy-job-')) {
+      refusalReason = `Worktree runs session ${observedId}, which attempt ${attempt.id} never started; run 'attempt stop' to abort it`;
+    } else if (!isOwnAgyJob) {
       // The history is untrusted: every entry is read through a plain
       // snapshot (never a getter or Proxy), and a history that cannot be
       // read safely refuses the adoption — it can neither prove nor
