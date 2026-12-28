@@ -279,9 +279,7 @@ describe('the settled outcome of a start', () => {
     });
 
     expect(result.outcome).toBe('ended');
-    expect(stored?.state).toBe('ended');
-    expect(stored?.sessionId).toBe(SESSION_ID);
-    expect(stored?.completionReceipt).toEqual(receipt());
+    expect(stored).toMatchObject({ state: 'ended', sessionId: SESSION_ID, completionReceipt: receipt() });
     expect(stored?.stopReason).toBeUndefined();
     expect(journal.released).toEqual([ATTEMPT_ID]);
     expect(journal.entries.at(-1)).toMatchObject({ action: 'reconcile', status: 'completed', sessionId: SESSION_ID });
@@ -305,7 +303,7 @@ describe('the settled outcome of a start', () => {
   describe('the runner record stored at dispatch', () => {
     const outcomes = [
       ['started', endedStatus, 'ended'],
-      ['blocked', failedStatusOf, 'blocked'],
+      ['blocked', (settled: unknown) => endedStatus(settled, null), 'blocked'],
     ] as const;
     const routing: readonly (readonly [string, Partial<AttemptRunnerRecord>, Partial<AttemptRunnerRecord>])[] = [
       ['kind', {}, { kind: 'agy' }],
@@ -320,10 +318,6 @@ describe('the settled outcome of a start', () => {
     const cases = outcomes.flatMap(([outcome, statusOf, state]) =>
       routing.map(([field, stored, late]) => ({ outcome, statusOf, state, field, stored, late })),
     );
-
-    function failedStatusOf(settled: { readonly result: Record<string, unknown> }): RunnerSessionStatus {
-      return failedStatus(settled.result);
-    }
 
     function lateResult(outcome: string, runner: AttemptRunnerRecord) {
       return { result: { outcome, sessionId: SESSION_ID, reason: 'settled late', runner } };
