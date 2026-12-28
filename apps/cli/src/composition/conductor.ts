@@ -206,6 +206,8 @@ export const REVIEW_JOB_ENV_NAMES: readonly string[] = [
   'OCM_REMOTE_PORT',
   // The job saves its receipt in the assessment store, in the layout the conductor writes.
   'FLEET_ASSESSMENT_DELTA',
+  // The switch for the base run of the changed tests, which the job's own composition reads.
+  'FLEET_TEST_PROOF',
 ];
 
 export function reviewJobEnvironmentOf(env: Readonly<Record<string, string | undefined>>): Record<string, string> {

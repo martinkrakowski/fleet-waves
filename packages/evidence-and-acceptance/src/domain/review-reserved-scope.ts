@@ -57,7 +57,7 @@ export const GOAL_SCOPE_RULE = [
 ].join('\n');
 
 /**
- * What a code review makes of the bounded bytes line. It decides one question,
+ * What a code review or a pre-merge review makes of the bounded bytes line. It decides one question,
  * whether a size limit that an unchanged read already lacked is a nit, and is an
  * exception to the size question of `INPUT_BOUNDARY_RULE`; it can relax nothing else.
  */
@@ -128,7 +128,7 @@ export function carriesReservedScope(kind: unknown): boolean {
  * brief carries one, adds `INPUT_BOUNDARY_RULE` — the one rule the brief check
  * also reads, never a second version — followed by the line fenced as data.
  * The bounded bytes line, when the brief has one, adds `BOUNDED_BYTES_RULE` and
- * the line fenced as data, for a code review only.
+ * the line fenced as data, for a code review and a pre-merge review alike.
  * The goal, when the brief has one, adds `GOAL_SCOPE_RULE` and the goal with the
  * owned files, fenced as data. The tests-on-base report, when the scope carries
  * one, adds `TESTS_ON_BASE_RULE` and the report fenced as data, bounded by its
@@ -168,7 +168,7 @@ export function reservedScopeSections(
   if (scope.inputBoundary !== undefined) {
     sections.push(`${INPUT_BOUNDARY_RULE}\n${wrapUntrusted({ label: 'input boundary', text: scope.inputBoundary, nonce })}`);
   }
-  if (scope.boundedBytes !== undefined && request.kind === 'code-review') {
+  if (scope.boundedBytes !== undefined) {
     sections.push(`${BOUNDED_BYTES_RULE}\n${wrapUntrusted({ label: 'bounded bytes', text: scope.boundedBytes, nonce })}`);
   }
   if (scope.goal !== undefined) {

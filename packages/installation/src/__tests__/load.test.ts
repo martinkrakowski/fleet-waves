@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 
-import { loadInstallation, withoutOwnerKey } from '../load.js';
+import { loadInstallation, resolveInstallationFile, withoutOwnerKey } from '../load.js';
 import { V1_SHELF_IGNORED_WARNING } from '../model.js';
 import type { FleetInstallationModel } from '../types.js';
 
@@ -260,6 +260,148 @@ describe('loadInstallation', () => {
       model: { schemaVersion: 2, hosts: {} },
       warnings: [],
     });
+  });
+
+  it('the configured root supplies the installation file', () => {
+    const root = makeTempDirectory();
+    const file = writeInstallationFile(root, JSON.stringify({ schemaVersion: 1 }));
+    const cwd = makeTempDirectory();
+    // The default place also exists, so the test proves the root wins, not
+    // that the default place is empty.
+    mkdirSync(join(cwd, 'installation'));
+    writeInstallationFile(join(cwd, 'installation'), JSON.stringify({ schemaVersion: 2, hosts: {} }));
+    const result = loadInstallation({ cwd, env: { FLEET_CONFIG_ROOT: root } });
+    expect(result).toEqual({
+      status: 'loaded',
+      file,
+      installation: { schemaVersion: 1 },
+      model: { schemaVersion: 2, hosts: {} },
+      warnings: [],
+    });
+  });
+
+  it('an explicit installation file wins over the config root', () => {
+    const root = makeTempDirectory();
+    writeInstallationFile(root, JSON.stringify({ schemaVersion: 2, hosts: {} }));
+    const explicitDirectory = makeTempDirectory();
+    const file = writeInstallationFile(explicitDirectory, JSON.stringify({ schemaVersion: 1 }));
+    const result = loadInstallation({
+      file,
+      env: { FLEET_CONFIG_ROOT: root },
+    });
+    expect(result).toEqual({
+      status: 'loaded',
+      file,
+      installation: { schemaVersion: 1 },
+      model: { schemaVersion: 2, hosts: {} },
+      warnings: [],
+    });
+  });
+
+  it('an explicit installation file in the environment wins over the config root', () => {
+    const root = makeTempDirectory();
+    writeInstallationFile(root, JSON.stringify({ schemaVersion: 2, hosts: {} }));
+    const environmentDirectory = makeTempDirectory();
+    const file = writeInstallationFile(environmentDirectory, JSON.stringify({ schemaVersion: 1 }));
+    const result = loadInstallation({
+      cwd: makeTempDirectory(),
+      env: { FLEET_CONFIG_ROOT: root, FLEET_INSTALLATION_FILE: file },
+    });
+    expect(result).toEqual({
+      status: 'loaded',
+      file,
+      installation: { schemaVersion: 1 },
+      model: { schemaVersion: 2, hosts: {} },
+      warnings: [],
+    });
+  });
+
+  it('without the variable the default path is unchanged', () => {
+    const directory = makeTempDirectory();
+    mkdirSync(join(directory, 'installation'));
+    const file = writeInstallationFile(
+      join(directory, 'installation'),
+      JSON.stringify({ schemaVersion: 1 }),
+    );
+    const result = loadInstallation({ cwd: directory, env: {} });
+    expect(result).toEqual({
+      status: 'loaded',
+      file,
+      installation: { schemaVersion: 1 },
+      model: { schemaVersion: 2, hosts: {} },
+      warnings: [],
+    });
+  });
+
+  it('an invalid config root is refused without falling back', () => {
+    const cwd = makeTempDirectory();
+    // The default place exists, so a fall back would load it and fail the
+    // assertion below.
+    mkdirSync(join(cwd, 'installation'));
+    writeInstallationFile(join(cwd, 'installation'), JSON.stringify({ schemaVersion: 1 }));
+    for (const invalidRoot of [
+      'relative/root',
+      '/has/../dots',
+      `/${'a'.repeat(4100)}`,
+      '/ctrl\u0007char',
+      '/tmp/root\n',
+      '/tmp/\u0085root',
+    ]) {
+      const result = loadInstallation({ cwd, env: { FLEET_CONFIG_ROOT: invalidRoot } });
+      expect(result).toEqual({
+        status: 'invalid',
+        file: 'FLEET_CONFIG_ROOT',
+        errors: [
+          'FLEET_CONFIG_ROOT: must be an absolute path no longer than 4096 characters',
+        ],
+      });
+    }
+  });
+
+  it('a config root holding a C1 control character is refused without reading its file', () => {
+    const parent = makeTempDirectory();
+    // The root holds a C1 control character (NEL) and a readable installation
+    // file, so a loader that accepted it would answer loaded, not invalid.
+    const root = join(parent, 'root\u0085name');
+    mkdirSync(root);
+    writeInstallationFile(root, JSON.stringify({ schemaVersion: 1 }));
+    const result = loadInstallation({ cwd: parent, env: { FLEET_CONFIG_ROOT: root } });
+    expect(result).toEqual({
+      status: 'invalid',
+      file: 'FLEET_CONFIG_ROOT',
+      errors: [
+        'FLEET_CONFIG_ROOT: must be an absolute path no longer than 4096 characters',
+      ],
+    });
+  });
+
+  it('an empty config root is ignored', () => {
+    const directory = makeTempDirectory();
+    mkdirSync(join(directory, 'installation'));
+    const file = writeInstallationFile(
+      join(directory, 'installation'),
+      JSON.stringify({ schemaVersion: 1 }),
+    );
+    const result = loadInstallation({ cwd: directory, env: { FLEET_CONFIG_ROOT: '' } });
+    expect(result).toEqual({
+      status: 'loaded',
+      file,
+      installation: { schemaVersion: 1 },
+      model: { schemaVersion: 2, hosts: {} },
+      warnings: [],
+    });
+  });
+
+  it('resolving the file under an invalid config root throws the fixed message', () => {
+    expect(() =>
+      resolveInstallationFile(undefined, { FLEET_CONFIG_ROOT: 'relative/root' }, makeTempDirectory()),
+    ).toThrow('FLEET_CONFIG_ROOT: must be an absolute path no longer than 4096 characters');
+    expect(() =>
+      resolveInstallationFile(undefined, { FLEET_CONFIG_ROOT: '/a/../b' }, makeTempDirectory()),
+    ).toThrow('FLEET_CONFIG_ROOT: must be an absolute path no longer than 4096 characters');
+    expect(() =>
+      resolveInstallationFile(undefined, { FLEET_CONFIG_ROOT: '/tmp/\u0085root' }, makeTempDirectory()),
+    ).toThrow('FLEET_CONFIG_ROOT: must be an absolute path no longer than 4096 characters');
   });
 
   it('loads a valid full file', () => {
