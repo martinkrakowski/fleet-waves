@@ -1451,3 +1451,328 @@ describe('readStagedDifference and filter drivers', () => {
     });
   });
 });
+
+interface AdoptRequest {
+  readonly clonePath: string;
+  readonly worktreeRoot: string;
+  readonly worktreePath: string;
+  readonly branchName: string;
+  readonly expectedHead: string;
+  readonly recordedHost: AttemptRunnerRecord;
+  readonly adoptExisting: true;
+}
+
+describe('adopting a worktree that is already at the path', () => {
+  const request = (env: Env, over: Partial<AdoptRequest> = {}): AdoptRequest => ({
+    clonePath: env.clone,
+    worktreeRoot: env.root,
+    worktreePath: env.worktree,
+    branchName: BRANCH,
+    expectedHead: env.head,
+    recordedHost: HOST,
+    adoptExisting: true,
+    ...over,
+  });
+  /** The clone's own worktree at the recorded head, on the run branch. */
+  const own = (env: Env): Env => {
+    git(env.clone, 'worktree', 'add', '-q', env.worktree, BRANCH);
+    return env;
+  };
+
+  it('accepts its own worktree at the recorded head, and no other folder, branch or commit', async () => {
+    const env = own(setup());
+    const rec = local();
+    expect(await workspaceOver(rec).createWorktreeFromRef(request(env))).toEqual({ outcome: 'recreated', clean: true });
+    // The worktree was taken as it was: nothing was added and its head did not move.
+    expect(rec.calls.some((argv) => argv.includes('add'))).toBe(false);
+    expect(git(env.worktree, 'rev-parse', 'HEAD')).toBe(env.head);
+    expect(git(env.worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/' + BRANCH);
+
+    // A folder that is not a worktree at all.
+    const folder = setup();
+    mkdirSync(folder.worktree);
+    expect(await workspaceOver(local()).createWorktreeFromRef(request(folder))).toEqual({
+      outcome: 'refused',
+      reason: 'not-a-worktree-toplevel',
+    });
+
+    // A file where the worktree should be.
+    const file = setup();
+    writeFileSync(file.worktree, 'x\n');
+    expect(await workspaceOver(local()).createWorktreeFromRef(request(file))).toEqual({
+      outcome: 'refused',
+      reason: 'path-not-physical',
+    });
+
+    // The worktree of another clone.
+    const foreign = setup();
+    const foreignClone = path.join(foreign.base, 'foreign');
+    execFileSync('git', ['init', '-q', '-b', 'main', foreignClone]);
+    writeFileSync(path.join(foreignClone, 'a.txt'), 'one\n');
+    git(foreignClone, 'add', '.');
+    git(foreignClone, 'commit', '-q', '-m', 'init');
+    git(foreignClone, 'branch', BRANCH);
+    git(foreignClone, 'worktree', 'add', '-q', foreign.worktree, BRANCH);
+    expect(await workspaceOver(local()).createWorktreeFromRef(request(foreign))).toEqual({
+      outcome: 'refused',
+      reason: 'not-this-clones-worktree',
+    });
+    expect(git(foreign.worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/' + BRANCH);
+
+    // The worktree of this clone on another branch.
+    const branch = setup();
+    git(branch.clone, 'branch', 'fleet/run-other');
+    git(branch.clone, 'worktree', 'add', '-q', branch.worktree, 'fleet/run-other');
+    expect(await workspaceOver(local()).createWorktreeFromRef(request(branch))).toEqual({
+      outcome: 'refused',
+      reason: 'branch-mismatch',
+    });
+    expect(git(branch.worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/fleet/run-other');
+
+    // The worktree of this clone at another commit.
+    const moved = setup();
+    writeFileSync(path.join(moved.clone, 'a.txt'), 'two\n');
+    git(moved.clone, 'commit', '-q', '-am', 'second');
+    git(moved.clone, 'branch', '-f', BRANCH);
+    git(moved.clone, 'worktree', 'add', '-q', moved.worktree, BRANCH);
+    expect(await workspaceOver(local()).createWorktreeFromRef(request(moved))).toEqual({
+      outcome: 'refused',
+      reason: 'head-mismatch',
+    });
+    expect(git(moved.worktree, 'rev-parse', 'HEAD')).not.toBe(moved.head);
+  });
+
+  it('creates the worktree as today when the path is free, and says the tree is clean', async () => {
+    const env = setup();
+    const rec = local();
+    expect(await workspaceOver(rec).createWorktreeFromRef(request(env))).toEqual({ outcome: 'recreated', clean: true });
+    expect(git(env.worktree, 'rev-parse', 'HEAD')).toBe(env.head);
+    expect(git(env.worktree, 'symbolic-ref', 'HEAD')).toBe('refs/heads/' + BRANCH);
+    expect(rec.calls.some((argv) => argv.includes('add'))).toBe(true);
+  });
+
+  it('adopts a worktree with edits of its own, says the tree is not clean and changes nothing', async () => {
+    const env = own(setup());
+    put(env, 'a.txt', 'edited\n');
+    const before = everything(env);
+    expect(await workspaceOver(local()).createWorktreeFromRef(request(env))).toEqual({ outcome: 'recreated', clean: false });
+    expect(everything(env)).toEqual(before);
+  });
+
+  it('refuses a path that is already there, and answers as before, without the flag', async () => {
+    const env = own(setup());
+    const rec = local();
+    expect(
+      await workspaceOver(rec).createWorktreeFromRef({
+        clonePath: env.clone,
+        worktreeRoot: env.root,
+        worktreePath: env.worktree,
+        branchName: BRANCH,
+        expectedHead: env.head,
+        recordedHost: HOST,
+      }),
+    ).toEqual({ outcome: 'refused', reason: 'path-exists' });
+    expect(rec.calls.some((argv) => argv.includes('add'))).toBe(false);
+  });
+
+  it.each(['__proto__', 'constructor', 'prototype'])(
+    'reads a file named %s as an ordinary path and says the tree is not clean',
+    async (name) => {
+      const env = own(setup());
+      put(env, name, 'x\n');
+      expect(await workspaceOver(local()).createWorktreeFromRef(request(env))).toEqual({ outcome: 'recreated', clean: false });
+      expect(readFileSync(path.join(env.worktree, name), 'utf8')).toBe('x\n');
+    },
+  );
+
+  it('refuses a path that is reached through a link, and adopts nothing', async () => {
+    const env = own(setup());
+    const link = path.join(env.root, 'link');
+    symlinkSync(env.worktree, link);
+    expect(await workspaceOver(local()).createWorktreeFromRef(request(env, { worktreePath: link }))).toEqual({
+      outcome: 'refused',
+      reason: 'path-not-physical',
+    });
+    expect(git(env.worktree, 'rev-parse', 'HEAD')).toBe(env.head);
+  });
+
+  it('refuses a malformed request and never adopts, with no command run', async () => {
+    const env = own(setup());
+    const rec = local();
+    const ws = workspaceOver(rec);
+    for (const over of [
+      { clonePath: 'relative' },
+      { worktreeRoot: 'relative' },
+      { worktreePath: 'relative' },
+      { worktreePath: env.root + '/../x' },
+      { expectedHead: 'abc' },
+      { expectedHead: 'F'.repeat(40) },
+      { branchName: '-evil' },
+    ]) {
+      expect(await ws.createWorktreeFromRef(request(env, over))).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    }
+    expect(rec.calls).toHaveLength(0);
+  });
+
+  it('never adopts a worktree whose git answers something else', async () => {
+    const env = own(setup());
+    const answered = (stdout: string): CommandRunResult => ({ exitCode: 0, signal: null, stdout, stderr: '' });
+    const wrongTop = new Recording(new LocalExecutor(), (argv) =>
+      argv.includes('--show-toplevel') ? answered('/somewhere/else\n') : null,
+    );
+    expect(await workspaceOver(wrongTop).createWorktreeFromRef(request(env))).toEqual({
+      outcome: 'refused',
+      reason: 'not-a-worktree-toplevel',
+    });
+
+    const emptyTop = new Recording(new LocalExecutor(), (argv) =>
+      argv.includes('--show-toplevel') ? answered('') : null,
+    );
+    expect(await workspaceOver(emptyTop).createWorktreeFromRef(request(env))).toEqual({
+      outcome: 'refused',
+      reason: 'not-a-worktree-toplevel',
+    });
+
+    const relativeCommon = new Recording(new LocalExecutor(), (argv) =>
+      argv.includes('--git-common-dir') ? answered('relative/dir\n') : null,
+    );
+    expect(await workspaceOver(relativeCommon).createWorktreeFromRef(request(env))).toEqual({
+      outcome: 'unknown',
+      reason: 'common-dir-unanswered',
+    });
+
+    const noExit = new Recording(new LocalExecutor(), (argv) =>
+      argv.includes('--git-common-dir') ? { exitCode: null, signal: null, stdout: '', stderr: '' } : null,
+    );
+    expect(await workspaceOver(noExit).createWorktreeFromRef(request(env))).toEqual({
+      outcome: 'unknown',
+      reason: 'common-dir-unanswered',
+    });
+  });
+});
+
+describe('ensureSavedPatch', () => {
+  const read = (env: Env, name: string) => readFileSync(path.join(env.worktree, name), 'utf8');
+  /** A worktree with a saved patch of an edit that is not in the tree any more. */
+  const saved = async (env: Env): Promise<Env> => {
+    put(env, 'a.txt', 'one\ntwo\n');
+    await savePatchOf(env);
+    git(env.worktree, 'checkout', '--', 'a.txt');
+    return env;
+  };
+
+  it('applies a patch once, also when its lines would fit twice', async () => {
+    const env = await saved(committing());
+    const ws = workspaceOver(local());
+    expect(await ws.ensureSavedPatch(savedRequest(env))).toEqual({ outcome: 'applied' });
+    expect(read(env, 'a.txt')).toBe('one\ntwo\n');
+    // The tree holds the patch now: a second call must not write the lines a second time.
+    expect(await ws.ensureSavedPatch(savedRequest(env))).toEqual({ outcome: 'applied' });
+    expect(read(env, 'a.txt')).toBe('one\ntwo\n');
+  });
+
+  it('keeps the edits beside the patch and answers applied when the tree holds the patch', async () => {
+    const env = await saved(committing());
+    const ws = workspaceOver(local());
+    expect(await ws.ensureSavedPatch(savedRequest(env))).toEqual({ outcome: 'applied' });
+    // The tree holds the patch and an edit of its own.
+    put(env, 'other.txt', 'mine\n');
+    expect(await ws.ensureSavedPatch(savedRequest(env))).toEqual({ outcome: 'applied' });
+    expect(read(env, 'a.txt')).toBe('one\ntwo\n');
+    expect(read(env, 'other.txt')).toBe('mine\n');
+  });
+
+  it('changes nothing in a tree that holds neither the commit alone nor the whole patch', async () => {
+    const env = committing({ 'other.txt': 'kept\n' });
+    put(env, 'a.txt', 'one\ntwo\n');
+    await savePatchOf(env);
+    git(env.worktree, 'checkout', '--', 'a.txt');
+    // The tree holds an edit of its own and not the patch: the patch would fit, and must not be written.
+    put(env, 'other.txt', 'edited\n');
+    const before = everything(env);
+    const rec = local();
+    expect(await workspaceOver(rec).ensureSavedPatch(savedRequest(env))).toEqual({
+      outcome: 'refused',
+      reason: 'patch-does-not-apply',
+    });
+    expect(everything(env)).toEqual(before);
+    expect(read(env, 'a.txt')).toBe('one\n');
+    // The forward patch is never tried on a tree that is not clean.
+    expect(rec.calls.some((argv) => argv.includes('apply') && !argv.includes('--check'))).toBe(false);
+  });
+
+  it('refuses a patch path of the wrong shape with no command run', async () => {
+    const env = await saved(committing());
+    const rec = local();
+    const ws = workspaceOver(rec);
+    expect(
+      await ws.ensureSavedPatch({ worktreePath: env.worktree, patchPath: '/tmp/other.park.patch', recordedHost: HOST }),
+    ).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(
+      await ws.ensureSavedPatch({ worktreePath: 'relative', patchPath: 'relative.park.patch', recordedHost: HOST }),
+    ).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    expect(rec.calls).toHaveLength(0);
+  });
+});
+
+describe('the two repeatable steps', () => {
+  it('answers unknown when the status or the check gives no answer', async () => {
+    // The status of a worktree that is adopted, read as an overrun of the executor's limit.
+    const env = setup();
+    git(env.clone, 'worktree', 'add', '-q', env.worktree, BRANCH);
+    const overrun: CommandRunResult = {
+      exitCode: null,
+      signal: null,
+      stdout: '',
+      stderr: '',
+      error: 'output exceeded maxBufferBytes',
+      errorCode: 'max-buffer',
+    };
+    const overran = new Recording(new LocalExecutor(), (argv) => (argv.includes('status') ? overrun : null));
+    expect(
+      await workspaceOver(overran).createWorktreeFromRef({
+        clonePath: env.clone,
+        worktreeRoot: env.root,
+        worktreePath: env.worktree,
+        branchName: BRANCH,
+        expectedHead: env.head,
+        recordedHost: HOST,
+        adoptExisting: true,
+      }),
+    ).toEqual({ outcome: 'unknown', reason: 'status-unanswered' });
+
+    // The status of a worktree that is adopted, without an exit code at all.
+    const noStatus = new Recording(new LocalExecutor(), (argv) => (argv.includes('status') ? failed : null));
+    expect(
+      await workspaceOver(noStatus).createWorktreeFromRef({
+        clonePath: env.clone,
+        worktreeRoot: env.root,
+        worktreePath: env.worktree,
+        branchName: BRANCH,
+        expectedHead: env.head,
+        recordedHost: HOST,
+        adoptExisting: true,
+      }),
+    ).toEqual({ outcome: 'unknown', reason: 'status-unanswered' });
+
+    // The status of a worktree whose patch is ensured.
+    const patched = committing();
+    put(patched, 'a.txt', 'one\ntwo\n');
+    await savePatchOf(patched);
+    git(patched.worktree, 'checkout', '--', 'a.txt');
+    const noStatusOfPatch = new Recording(new LocalExecutor(), (argv) => (argv.includes('status') ? failed : null));
+    expect(await workspaceOver(noStatusOfPatch).ensureSavedPatch(savedRequest(patched))).toEqual({
+      outcome: 'unknown',
+      reason: 'status-unanswered',
+    });
+    expect(readFileSync(path.join(patched.worktree, 'a.txt'), 'utf8')).toBe('one\n');
+
+    // The check of the patch.
+    const noCheck = new Recording(new LocalExecutor(), (argv) => (argv.includes('--check') ? failed : null));
+    expect(await workspaceOver(noCheck).ensureSavedPatch(savedRequest(patched))).toEqual({
+      outcome: 'unknown',
+      reason: 'apply-check-unanswered',
+    });
+    expect(readFileSync(path.join(patched.worktree, 'a.txt'), 'utf8')).toBe('one\n');
+  });
+});
