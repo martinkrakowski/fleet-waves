@@ -50,7 +50,8 @@ import type { BudgetRestingResolver } from './budget-preference.js';
 import { SeatBarUnreadableError } from './free-seat-eligibility.js';
 import type { FreeSeatBarResolver, SeatBarRole } from './free-seat-eligibility.js';
 import type { SeatCatalogPort } from '../ports/out/SeatCatalogPort.out-port.js';
-import { isCalendarDateTime } from '../../domain/plain-record-reads.js';
+import { isCalendarDateTime, readBoundedDenseArray } from '../../domain/plain-record-reads.js';
+import { isPlainRecordObject } from '../../domain/record-schema-version.js';
 import {
   ATTEMPT_ID_PATTERN,
   startIncompleteReasonCode,
@@ -70,8 +71,16 @@ import type {
   StartLaneRunRefusal,
   StartLaneRunRequest,
   StartLaneRunResult,
+  StartLaneRunResumeRequest,
   StartLaneRunStep,
 } from '../ports/in/StartLaneRunPort.in-port.js';
+import { listOwnStringKeys, readOwnStringDataProperties, snapshotPlainData } from '@fleet/shared';
+import { composeOperatorHandoverBrief } from '../../domain/lane-run-handover.js';
+import {
+  findOpenStartResumeKeysForRun,
+  hasReservedKey,
+  readStartLaneRunResumeRequest,
+} from './start-lane-run-resume-guard.js';
 import type { CancelPreparedAttemptPort } from '../ports/in/CancelPreparedAttemptPort.in-port.js';
 import type { CommitSeatSelectionPort } from '../ports/in/CommitSeatSelectionPort.in-port.js';
 import type { PrepareBriefPackagePort, PrepareBriefPackageRequest } from '../ports/in/PrepareBriefPackagePort.in-port.js';
@@ -80,7 +89,7 @@ import { applyCiGateParity, isPlatformRepository } from '../../domain/ci-gate-pa
 import type { LaneRunFirstReservationResult } from '../ports/out/LaneRunStartCapacityPort.out-port.js';
 import type { ProjectHostScope } from '../../domain/project-host-scope.js';
 import type { PrepareBriefPackageUseCaseRequest } from './PrepareBriefPackageUseCase.use-case.js';
-import { validateStaticBriefRequest } from './PrepareBriefPackageUseCase.use-case.js';
+import { PROSE_MARKDOWN_MAX_BYTES, validateStaticBriefRequest } from './PrepareBriefPackageUseCase.use-case.js';
 import { isAcceptanceSpecShellError } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.js';
@@ -114,12 +123,14 @@ export interface StartLaneRunDependencies {
     ExecutionJournalPort,
     'listActiveReservations' | 'refreshCapacityReservationIfHeld' | 'releaseCapacityReservation' | 'appendStartIncomplete'
   >;
-  readonly workspace: Pick<WorkspacePort, 'prepareLaneWorktree' | 'resolveBaseTip'>;
+  readonly workspace: Pick<WorkspacePort, 'prepareLaneWorktree' | 'resolveBaseTip'> &
+    Partial<Pick<WorkspacePort, 'checkoutExistingBranchWorktree'>>;
   readonly prepareBrief: PrepareBriefPackagePort;
   readonly attemptRepo: AttemptRepositoryPort;
   readonly runRepo: Pick<LaneRunRepositoryPort, 'get' | 'create' | 'list'>;
-  /** `append` and `newEntryId` let a start that gave up on a closed work order mark its run stopped; absent, the start is recorded incomplete instead. */
-  readonly runJournal: Pick<LaneRunJournalPort, 'listForRun' | 'listForRuns'> & Partial<Pick<LaneRunJournalPort, 'append'>>;
+  /** `append`, `listForKey` and `newEntryId` let a start that gave up on a closed work order mark its run stopped, and `abandonStart` close open `start-resume` intents; absent, the start is recorded incomplete instead and an abandon skips the close. */
+  readonly runJournal: Pick<LaneRunJournalPort, 'listForRun' | 'listForRuns'> &
+    Partial<Pick<LaneRunJournalPort, 'append' | 'listForKey'>>;
   readonly newEntryId?: () => string;
   /** `policy.conductor.reviewFixRounds`; absent keeps `LANE_RUN_MAX_ROUND` for both tiers. */
   readonly reviewFixRounds?: { readonly tier1: number; readonly tier2: number };
@@ -168,6 +179,12 @@ export interface StartLaneRunDependencies {
     readonly enabled: boolean;
     readonly commit: Pick<CommitSeatSelectionPort, 'commitSeatSelection'>;
   };
+  /**
+   * Salvage-resume switch, off by default: absent, or `enabled` not exactly
+   * `true`, every resume start is refused `invalid-request` before any journal
+   * read, repository call or store write.
+   */
+  readonly salvageResume?: { readonly enabled: boolean };
 }
 
 /** `attempt-` followed by a short, key-safe id; a ULID in production. */
@@ -321,6 +338,252 @@ function attemptShapeError(request: StartLaneRunRequest): StartLaneRunRefusal | 
     return 'invalid-request';
   }
   return null;
+}
+
+/** The fields an `abandonStart` request carries, read from its snapshot. */
+interface AbandonRequestFields {
+  readonly runId: string;
+  readonly attemptId: string;
+  readonly nowIso: string;
+}
+
+/** Whether a snapshot value is the non-array plain object `abandonStart` reads. */
+function isPlainAbandonSnapshot(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The `abandonStart` fields from the already-read snapshot: the same shapes
+ * the direct read enforced, now on frozen plain data. Null when any field is
+ * wrong; never throws.
+ */
+function abandonRequestOf(snapshot: Record<string, unknown>): AbandonRequestFields | null {
+  const keys = Object.keys(snapshot);
+  if (
+    keys.length !== 3 ||
+    !Object.hasOwn(snapshot, 'runId') ||
+    !Object.hasOwn(snapshot, 'attemptId') ||
+    !Object.hasOwn(snapshot, 'nowIso') ||
+    typeof snapshot.runId !== 'string' ||
+    !LANE_RUN_ID_PATTERN.test(snapshot.runId) ||
+    typeof snapshot.attemptId !== 'string' ||
+    snapshot.attemptId.trim().length === 0 ||
+    typeof snapshot.nowIso !== 'string' ||
+    !isCalendarDateTime(snapshot.nowIso)
+  ) {
+    return null;
+  }
+  return { runId: snapshot.runId, attemptId: snapshot.attemptId, nowIso: snapshot.nowIso };
+}
+
+/**
+ * The placement keys a brief never carries from its caller: the use case and
+ * the prepare step own them, so a resume brief carrying any of them could
+ * override the seat tool or inject placement fields the caller must not set.
+ */
+const START_RESUME_BRIEF_STRAY_KEYS: readonly string[] = [
+  'runnerTool',
+  'seatRole',
+  'worktreePath',
+  'attemptId',
+  'handWrittenBriefPath',
+  'recordedHost',
+  'ciGateParity',
+];
+
+/** A resumed attempt continues from a SHA-1 head: 40 lowercase hex, never 64. */
+const RESUME_HEAD_PATTERN = /^[0-9a-f]{40}$/;
+
+/**
+ * Whether the resume brief carries a placement key only the use case may set.
+ * Reads own keys only; the frozen snapshot makes them plain.
+ */
+function briefCarriesStrayKey(brief: unknown): boolean {
+  if (typeof brief !== 'object' || brief === null) {
+    return false;
+  }
+  return START_RESUME_BRIEF_STRAY_KEYS.some((key) => Object.hasOwn(brief, key));
+}
+
+/** The refusal a composer refusal reason maps to. */
+function handoverRefusalOf(
+  reason: 'handover-unreadable' | 'handover-secret-shaped' | 'brief-rejected',
+): StartLaneRunRefusal {
+  if (reason === 'handover-secret-shaped') {
+    return 'handover-secret-shaped';
+  }
+  return reason === 'brief-rejected' ? 'invalid-request' : 'handover-unreadable';
+}
+
+export interface ValidatedResumeEntry {
+  /** The frozen request the whole resumed start reads; never the raw input again. */
+  readonly request: StartLaneRunRequest;
+  /** The frozen branch, head and handover of the resume. */
+  readonly resume: StartLaneRunResumeRequest;
+  /** The composed fenced handover brief the resumed attempt starts from. */
+  readonly handoverBrief: string;
+}
+
+type ResumeEntryValidation =
+  | { readonly ok: true; readonly value: ValidatedResumeEntry }
+  | { readonly ok: false; readonly result: StartLaneRunResult };
+
+const INVALID_START_RESULT: StartLaneRunResult = { outcome: 'refused', reason: 'invalid-request' };
+
+/** Bounds of the normal-start pre-pass that drops explicit `undefined` optional fields. */
+const NORMAL_START_MAX_DEPTH = 16;
+const NORMAL_START_MAX_KEYS = 128;
+const NORMAL_START_MAX_ARRAY_LENGTH = 1024;
+const NORMAL_START_MAX_NODES = 4096;
+
+interface NormalStartCopyState {
+  nodes: number;
+}
+
+type NormalStartCopy = { readonly ok: true; readonly value: unknown } | { readonly ok: false };
+
+/**
+ * Copy a normal-start request without its explicit `undefined` fields so
+ * optional properties declared as `| undefined` stay absent after the final
+ * snapshot. Reads only own data descriptors through the shared reflection
+ * helpers, refuses Proxies through the trusted detector before any reflection,
+ * and refuses accessors, non-enumerables, symbols, sparse arrays and every
+ * bound the snapshot also enforces. Never throws.
+ */
+function omitUndefinedFields(
+  value: unknown,
+  isProxy: (value: unknown) => boolean,
+  depth: number,
+  state: NormalStartCopyState,
+): NormalStartCopy {
+  state.nodes += 1;
+  if (state.nodes > NORMAL_START_MAX_NODES || depth > NORMAL_START_MAX_DEPTH) {
+    return { ok: false };
+  }
+  if (value === null || typeof value !== 'object') {
+    return { ok: true, value };
+  }
+  let isProxied: boolean;
+  try {
+    isProxied = isProxy(value) !== false;
+  } catch {
+    return { ok: false };
+  }
+  if (isProxied) {
+    return { ok: false };
+  }
+  if (Array.isArray(value)) {
+    return omitUndefinedInArray(value, isProxy, depth, state);
+  }
+  return omitUndefinedInObject(value, isProxy, depth, state);
+}
+
+function omitUndefinedInArray(
+  value: unknown,
+  isProxy: (value: unknown) => boolean,
+  depth: number,
+  state: NormalStartCopyState,
+): NormalStartCopy {
+  const dense = readBoundedDenseArray(value, NORMAL_START_MAX_ARRAY_LENGTH);
+  if (dense === null) {
+    return { ok: false };
+  }
+  const out: unknown[] = [];
+  for (const item of dense.array) {
+    if (item === undefined) {
+      return { ok: false };
+    }
+    const child = omitUndefinedFields(item, isProxy, depth + 1, state);
+    if (!child.ok) {
+      return child;
+    }
+    out.push(child.value);
+  }
+  return { ok: true, value: out };
+}
+
+function omitUndefinedInObject(
+  value: unknown,
+  isProxy: (value: unknown) => boolean,
+  depth: number,
+  state: NormalStartCopyState,
+): NormalStartCopy {
+  if (!isPlainRecordObject(value)) {
+    return { ok: false };
+  }
+  if (Object.getOwnPropertySymbols(value).length > 0) {
+    return { ok: false };
+  }
+  const keys = listOwnStringKeys(value);
+  if (keys === null || keys.length > NORMAL_START_MAX_KEYS) {
+    return { ok: false };
+  }
+  const properties = readOwnStringDataProperties(value, keys);
+  if (!properties.ok) {
+    return { ok: false };
+  }
+  const out: Record<string, unknown> = {};
+  for (const key of keys) {
+    const property = properties.properties[key];
+    if (property === undefined || !property.enumerable) {
+      return { ok: false };
+    }
+    if (property.value === undefined) {
+      continue;
+    }
+    const child = omitUndefinedFields(property.value, isProxy, depth + 1, state);
+    if (!child.ok) {
+      return child;
+    }
+    Object.defineProperty(out, key, {
+      value: child.value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  return { ok: true, value: out };
+}
+
+/**
+ * The validated resume-entry boundary of a salvage-resume start: the switch
+ * gate first (nothing is read or written while the feature is off), then the
+ * one raw read through `readStartLaneRunResumeRequest`, the request shape,
+ * the brief's placement keys, the exact SHA-1 head, and the composed fenced
+ * handover. Pure reads; every refusal is a typed result, never a throw.
+ */
+export function validateResumeEntry(
+  requested: unknown,
+  deps: StartLaneRunDependencies,
+): ResumeEntryValidation {
+  if (deps.salvageResume?.enabled !== true) {
+    return { ok: false, result: INVALID_START_RESULT };
+  }
+  const read = readStartLaneRunResumeRequest(requested, deps.isProxy);
+  if (!read.ok) {
+    return { ok: false, result: { outcome: 'refused', reason: read.reason } };
+  }
+  const shapeError = attemptShapeError(read.request);
+  if (shapeError !== null) {
+    return { ok: false, result: { outcome: 'refused', reason: shapeError } };
+  }
+  if (briefCarriesStrayKey(read.request.brief)) {
+    return { ok: false, result: INVALID_START_RESULT };
+  }
+  if (typeof read.resume.fromHead !== 'string' || !RESUME_HEAD_PATTERN.test(read.resume.fromHead)) {
+    return { ok: false, result: INVALID_START_RESULT };
+  }
+  const composed = composeOperatorHandoverBrief(
+    { handoverMarkdown: read.handoverMarkdown, originalBrief: read.request.brief.proseMarkdown },
+    deps.isProxy,
+  );
+  if (!composed.ok) {
+    return { ok: false, result: { outcome: 'refused', reason: handoverRefusalOf(composed.reason) } };
+  }
+  return {
+    ok: true,
+    value: { request: read.request, resume: read.resume, handoverBrief: composed.text },
+  };
 }
 
 /** The lane's history is empty on a first pass: selection starts at seat 0. */
@@ -704,8 +967,29 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (this.deps === undefined) {
       throw new Error('Not implemented: StartLaneRunUseCase');
     }
+    // Entry guard: null, arrays, Proxies, a missing detector and
+    // prototype-polluting top-level keys are typed refusals before anything is
+    // read, never a thrown error.
+    if (!this.startRequestOwnsTopLevel(requested)) {
+      return INVALID_START_RESULT;
+    }
+    try {
+      if (Object.hasOwn(requested, 'resume')) {
+        return this.startSalvageResume(requested);
+      }
+    } catch {
+      // A trap or accessor the top-level guard could not see still refuses;
+      // nothing about the request has been read here.
+      return INVALID_START_RESULT;
+    }
+    // Normal starts read the request once through the snapshot; every later
+    // step uses the frozen copy, never the raw input again.
+    const snapshotted = this.snapshotNormalStartRequest(requested);
+    if (snapshotted === null) {
+      return INVALID_START_RESULT;
+    }
     // Step 0: checks, no write.
-    const validated = await this.validateStartPreconditions(requested);
+    const validated = await this.validateStartPreconditions(snapshotted);
     if (!validated.ok) {
       return validated.result;
     }
@@ -750,6 +1034,74 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
 
     // Step 5: the run; Step 6: started.
     return await this.persistRun(request, start, prepared.value, reserved.value.reservation);
+  }
+
+  /**
+   * The top-level shape of a start request: a non-null, non-array plain
+   * object without a top-level prototype-polluting key, and not a Proxy the
+   * detector answers for. A read that throws (a revoked Proxy with no working
+   * detector) refuses the same way. Never throws.
+   */
+  private startRequestOwnsTopLevel(requested: unknown): boolean {
+    try {
+      if (typeof requested !== 'object' || requested === null || Array.isArray(requested)) {
+        return false;
+      }
+      if (typeof this.deps!.isProxy !== 'function' || this.deps!.isProxy(requested)) {
+        return false;
+      }
+      for (const key of ['__proto__', 'constructor', 'prototype'] as const) {
+        if (Object.hasOwn(requested, key)) {
+          return false;
+        }
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * The frozen snapshot of an ordinary start request: explicit `undefined`
+   * optional fields are dropped first (optional properties declared `| undefined`
+   * stay absent), then the request is read once through `snapshotPlainData`
+   * with the trusted detector and refused on any reserved key anywhere.
+   * Never throws.
+   */
+  private snapshotNormalStartRequest(requested: unknown): StartLaneRunRequest | null {
+    const deps = this.deps!;
+    if (typeof deps.isProxy !== 'function') {
+      return null;
+    }
+    const copy = omitUndefinedFields(requested, deps.isProxy, 0, { nodes: 0 });
+    if (!copy.ok) {
+      return null;
+    }
+    const snap = snapshotPlainData(copy.value, deps.isProxy, {
+      maxStringLength: PROSE_MARKDOWN_MAX_BYTES,
+    });
+    if (!snap.ok || typeof snap.value !== 'object' || snap.value === null || Array.isArray(snap.value)) {
+      return null;
+    }
+    if (hasReservedKey(snap.value)) {
+      return null;
+    }
+    return snap.value as unknown as StartLaneRunRequest;
+  }
+
+  /**
+   * The salvage-resume entry: the switch gate, the validated resume-entry
+   * boundary, then — in the follow-up unit — the journal idempotency scan,
+   * the worktree checkout, the fix attempt and the run persistence. Until
+   * those steps land a validated resume start stays inert: refused, nothing
+   * written.
+   */
+  private startSalvageResume(requested: StartLaneRunRequest): StartLaneRunResult {
+    const entry = validateResumeEntry(requested, this.deps!);
+    if (!entry.ok) {
+      return entry.result;
+    }
+    return INVALID_START_RESULT;
   }
 
   /** The only read of a saved attempt in this use case: one that fails is the typed refusal, never a throw or "none". */
@@ -1489,28 +1841,33 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       throw new Error('Not implemented: StartLaneRunUseCase');
     }
     const deps = this.deps;
-    if (
-      typeof request.runId !== 'string' ||
-      !LANE_RUN_ID_PATTERN.test(request.runId) ||
-      typeof request.attemptId !== 'string' ||
-      request.attemptId.trim().length === 0 ||
-      typeof request.nowIso !== 'string' ||
-      !isCalendarDateTime(request.nowIso)
-    ) {
+    // Input boundary: the request is read once through the snapshot and every
+    // later field comes from that snapshot. A missing detector, a hostile or
+    // prototype-polluting request, or one that is not a plain object is a
+    // typed refusal, never a thrown error.
+    if (typeof deps.isProxy !== 'function') {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const snap = snapshotPlainData(request, deps.isProxy);
+    if (!snap.ok || !isPlainAbandonSnapshot(snap.value) || hasReservedKey(snap.value)) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    const read = abandonRequestOf(snap.value);
+    if (read === null) {
       return { outcome: 'refused', reason: 'invalid-request' };
     }
     // A run exists: the start completed (or another driver completed it);
     // stop the run instead. The worktree and the brief stay (D15: nothing
     // removes a worktree; the reaper reports it under its kinds).
-    const run = await deps.runRepo.get(request.runId);
+    const run = await deps.runRepo.get(read.runId);
     if (run !== null) {
       return { outcome: 'refused', reason: 'run-exists' };
     }
-    const read = await this.readAttempt(request.attemptId);
-    if (!read.ok) {
-      return read.result;
+    const attemptRead = await this.readAttempt(read.attemptId);
+    if (!attemptRead.ok) {
+      return attemptRead.result;
     }
-    const attempt = read.value;
+    const attempt = attemptRead.value;
     if (attempt !== null) {
       if (attempt.state !== 'intent-recorded') {
         // An attempt that may still run keeps its slot: releasing it would
@@ -1523,9 +1880,10 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         // worktree the attempt may name is never touched (D15: nothing
         // removes a worktree).
         const released = await deps.executionJournal.releaseCapacityReservation(
-          request.attemptId,
-          request.nowIso,
+          read.attemptId,
+          read.nowIso,
         );
+        await this.closeOpenStartResumeIntents(read.runId, read.nowIso);
         return {
           outcome: 'abandoned',
           capacity: released ? 'released' : 'none-held',
@@ -1533,23 +1891,60 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         };
       }
       const cancelled = await deps.cancelPreparedAttempt.cancelPreparedAttempt({
-        attemptId: request.attemptId,
-        nowIso: request.nowIso,
+        attemptId: read.attemptId,
+        nowIso: read.nowIso,
       });
       if (cancelled.outcome !== 'cancelled') {
         return { outcome: 'refused', reason: 'attempt-not-prepared' };
       }
+      await this.closeOpenStartResumeIntents(read.runId, read.nowIso);
       return { outcome: 'abandoned', capacity: cancelled.capacity, attemptCancelled: true };
     }
     const released = await deps.executionJournal.releaseCapacityReservation(
-      request.attemptId,
-      request.nowIso,
+      read.attemptId,
+      read.nowIso,
     );
+    await this.closeOpenStartResumeIntents(read.runId, read.nowIso);
     return {
       outcome: 'abandoned',
       capacity: released ? 'released' : 'none-held',
       attemptCancelled: false,
     };
+  }
+
+  /**
+   * Best effort: close every open `start-resume` intent of the abandoned run
+   * with one `cancelled-unstarted` result each. A failed read or append never
+   * changes the abandon's answer.
+   */
+  private async closeOpenStartResumeIntents(runId: string, nowIso: string): Promise<void> {
+    const deps = this.deps!;
+    try {
+      if (deps.runJournal.append === undefined || deps.newEntryId === undefined) {
+        return;
+      }
+      const entries = await deps.runJournal.listForRun(runId);
+      for (const key of findOpenStartResumeKeysForRun(entries)) {
+        await deps.runJournal.append({
+          version: 1,
+          entryId: deps.newEntryId(),
+          kind: 'result',
+          key,
+          runId,
+          recordedAtIso: nowIso,
+          mode: null,
+          expectedRevision: null,
+          mintedId: null,
+          outcome: 'cancelled-unstarted',
+          reasonCode: 'abandoned',
+          detail: null,
+          grantId: null,
+          state: null,
+        });
+      }
+    } catch {
+      // Best effort by design; the abandon's answer stands either way.
+    }
   }
 
   /** A run already lists the attempt first: a retry after completion. */
