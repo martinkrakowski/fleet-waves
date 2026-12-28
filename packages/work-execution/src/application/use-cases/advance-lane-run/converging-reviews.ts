@@ -129,7 +129,7 @@ async function baseReviewerModelsOf(input: ConvergingScopeInput): Promise<readon
   return [...new Set(counted.map((receipt) => receipt.reviewerModel))];
 }
 
-/** The lines the fix changed; null when they cannot be read or name other files than the fix files do. */
+/** The lines the fix changed; null when they cannot be read, name other files than the fix files do, or are none. */
 async function changedLinesOf(input: ConvergingScopeInput): Promise<readonly ChangedFileLines[] | null> {
   const host = conductedRunnerOf(input.latest);
   if (host === null) {
@@ -137,7 +137,7 @@ async function changedLinesOf(input: ConvergingScopeInput): Promise<readonly Cha
   }
   const lines =
     (await input.artifacts.readChangedLineRanges?.(input.latest.worktreePath, input.baseHead, input.head, host)) ?? null;
-  if (lines === null) {
+  if (lines === null || !lines.some((file) => file.ranges.length > 0)) {
     return null;
   }
   const named = new Set(lines.map((file) => file.path));
