@@ -28,7 +28,8 @@
 #      (provider-billing, provider-auth, rate-limit or model-missing) and exits 76; a session that is listed in
 #      either read is reported as started (exit 0); an unreadable status is exit 1 with no such
 #      line. model-missing is for a client that has already ended by itself and whose whole log is one
-#      "no route" error line of this session, and only when neither read lists any session in --dir.
+#      "no route" error line of this session (the client's version warning may stand before it),
+#      and only when neither read lists any session in --dir.
 #      A caller's own -s id never gives 76: nothing aborts it, so its state is not known. A signal between the create and the launch aborts the
 #      created id in the trap; after the launch a signal leaves the lane running.
 #      On a v1 server --detach stays as above: it only disables the abort-on-signal
@@ -1108,17 +1109,25 @@ ocm_detach_refusal_code() {
 
 # True only when the client has ended by itself and its whole log is one complete error line of THIS
 # session with the code provider.no-route: the server knew no way to the model, so no work was done.
+# One line may stand before it: the client's warning that its version is not the server's, which goes
+# into the same log through stderr. It is matched whole, once, and nowhere but in the first line.
 # A client that still runs, a relaunched one (the first one's log is gone), a missing or cut-off
-# line, any second line and any other code are not that. The log is read bounded (64 KiB).
+# line, any other line and any other code are not that. The log is read bounded (64 KiB).
 ocm_detach_no_route() {
   [ "$ocm_retried" = 0 ] && [ -n "$ocm_cpid" ] || return 1
   [ -r "$ocm_log" ] || return 1
   # The end of the client is looked at first: from then on its log is complete.
   ! kill -0 "$ocm_cpid" 2>/dev/null || return 1
   [ "$(head -c 65537 "$ocm_log" 2>/dev/null | wc -c)" -le 65536 ] || return 1
-  # One newline and one line: a line without its newline would be cut off.
-  [ "$(wc -l < "$ocm_log")" -eq 1 ] && [ "$(LC_ALL=C grep -c '' "$ocm_log")" = 1 ] || return 1
-  LC_ALL=C grep -Eq '^\{"type":"error","timestamp":[0-9]+,"sessionID":"'"$ocm_sid"'","error":\{"type":"provider\.no-route","message":"([^"\\]|\\.)*"\}\}$' "$ocm_log"
+  # As many newlines as lines: a last line without its newline would be cut off.
+  ocm_lines=$(LC_ALL=C grep -c '' "$ocm_log")
+  [ "$(wc -l < "$ocm_log")" -eq "$ocm_lines" ] || return 1
+  case "$ocm_lines" in
+    1) ;;
+    2) head -n 1 "$ocm_log" | LC_ALL=C grep -Eq '^Warning: Server at http://127\.0\.0\.1:[0-9]+ has version [0-9]+(\.[0-9]+)*; this client is [0-9]+(\.[0-9]+)*\. Continuing anyway\.$' || return 1 ;;
+    *) return 1 ;;
+  esac
+  tail -n 1 "$ocm_log" | LC_ALL=C grep -Eq '^\{"type":"error","timestamp":[0-9]+,"sessionID":"'"$ocm_sid"'","error":\{"type":"provider\.no-route","message":"([^"\\]|\\.)*"\}\}$'
 }
 
 # A provider error before the session listed: clean up, then read the status twice, 3 s apart (an

@@ -372,19 +372,31 @@ fi
 # names what differs from that: how the log looks, or that the client stays alive.
 if [ -n "${FAKE_NO_ROUTE:-}" ]; then
   esid=${FAKE_ERROR_SID:-$id}; etype=provider.no-route
+  # What the real client writes on stderr, into the same log, when its version is not the server's.
+  warning='Warning: Server at http://127.0.0.1:4166 has version 2.0.28; this client is 2.2.6. Continuing anyway.'
   case "$FAKE_NO_ROUTE" in
+    warned | warned-later-line) echo "$warning" >&2 ;;
+    two-warnings) echo "$warning" >&2; echo "$warning" >&2 ;;
+    longer-warning) echo "$warning More text." >&2 ;;
+    prefixed-warning) echo "Note: $warning" >&2 ;;
+    other-host-warning) echo "$warning" | sed 's/127\.0\.0\.1/example.com/' >&2 ;;
+    early-line) echo "one unknown line" >&2 ;;
     other-code) etype=provider.unknown ;;
     after-work) printf '{"type":"step_start","timestamp":1,"sessionID":"%s"}\n' "$esid" ;;
   esac
   case "$FAKE_NO_ROUTE" in
     no-output) ;;
+    only-warning) echo "$warning" >&2 ;;
     cut-line) printf '{"type":"error","timestamp":1,"sessionID":"%s","error":{"type":"%s","message":"Model unava' "$esid" "$etype" ;;
     no-newline) printf '{"type":"error","timestamp":1,"sessionID":"%s","error":{"type":"%s","message":"Model unavailable: example/model"}}' "$esid" "$etype" ;;
     in-message) printf '{"type":"error","timestamp":1,"sessionID":"%s","error":{"type":"other","message":"\\"error\\":{\\"type\\":\\"provider.no-route\\""}}\n' "$esid" ;;
     long-line) printf '{"type":"error","timestamp":1,"sessionID":"%s","error":{"type":"%s","message":"%s"}}\n' "$esid" "$etype" "$(head -c 70000 /dev/zero | tr '\0' x)" ;;
     *) printf '{"type":"error","timestamp":1,"sessionID":"%s","error":{"type":"%s","message":"Model unavailable: example/model"}}\n' "$esid" "$etype" ;;
   esac
-  [ "$FAKE_NO_ROUTE" != later-line ] || echo "one more line"
+  case "$FAKE_NO_ROUTE" in
+    later-line | warned-later-line) echo "one more line" ;;
+    late-warning) echo "$warning" >&2 ;;
+  esac
   [ -z "${FAKE_ERROR_BUSY:-}" ] || printf 'busy\n%s\n' "$d" > "$T/sessions/ses_other"
   : > "$T/event-written"
   [ "$FAKE_NO_ROUTE" != alive ] || { trap 'exit 143' TERM; gate false; }
@@ -1399,14 +1411,17 @@ refuse_setup; printf 'idle\n%s\n' "$D" > "$T/sessions/ses_http9"; printf '1' > "
 refuse_run FAKE_ERROR=billing402 FAKE_ERROR_BUSY=1 -- --detach --dir "$D" -s ses_http9 "p"
 check "an own -s id that lists after the error is reported started, never refused, and is never aborted" '[ "$rc" = 0 ] && only_line "session started: ses_http9 (detached)" && [ ! -s "$T/interrupts" ]'
 
-# --- 8c. A client that has ENDED, whose whole log is one complete "no route" error line of this session, did no
-# work: exit 76 with "start-refused: model-missing". Everything else keeps the budget's answer (exit 1).
+# --- 8c. A client that has ENDED, whose whole log is one complete "no route" error line of this session, with
+# at most the client's own version warning before it, did no work: exit 76 with "start-refused: model-missing". Everything else keeps the budget's answer (exit 1).
 no_refusal() { [ "$rc" = 1 ] && [ ! -s "$T/out" ] && ! grep -q "start-refused" "$T/err"; }
 refuse_setup
 refuse_run FAKE_NO_ROUTE=plain -- --detach --dir "$D" "p"
 check "an ended client with one no-route error line exits 76 with start-refused: model-missing" '[ "$rc" = 76 ] && only_line "start-refused: model-missing"'
 check "that refusal names neither the message nor the model, and the created session is aborted" '! grep -qi -e "unavailable" -e "example/model" "$T/out" "$T/err" && grep -q "^ses_http1$" "$T/interrupts"'
-for kind in alive no-output cut-line no-newline other-code in-message after-work later-line long-line; do
+refuse_setup
+refuse_run FAKE_NO_ROUTE=warned -- --detach --dir "$D" "p"
+check "the client's version warning before the no-route error line is still start-refused: model-missing" '[ "$rc" = 76 ] && only_line "start-refused: model-missing"'
+for kind in late-warning two-warnings only-warning longer-warning prefixed-warning other-host-warning early-line warned-later-line alive no-output cut-line no-newline other-code in-message after-work later-line long-line; do
   refuse_setup
   refuse_run FAKE_NO_ROUTE=$kind OCM_START_MAX=3 -- --detach --dir "$D" "p"
   check "no-route, case $kind: not a refusal, the budget decides" 'no_refusal && grep -q "did not appear within 3 s" "$T/err"'
