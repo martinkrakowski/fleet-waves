@@ -28,7 +28,7 @@ import {
 
 import { forgeCommands } from './forge.js';
 import { CliUsageError, type Payload } from './payload.js';
-import { RecordForgeObservationUseCase } from '@fleet/work-execution';
+import { RecordForgeObservationUseCase } from '../composition/work-execution.js';
 import type { FleetCliRuntime } from '../composition.js';
 import { runCli, type CliIo } from '../index.js';
 
@@ -434,6 +434,8 @@ describe('forge sync', () => {
       { argv: ['forge', 'sync', '--json', '{"constructor":"x"}'], message: 'does not accept' },
       { argv: ['forge', 'sync', '--json', '{"prototype":"x"}'], message: 'does not accept' },
       { argv: ['forge', 'sync', '--json', '{"project":"p1","extra":"x"}'], message: 'does not accept' },
+      { argv: ['forge', 'sync', '--json', '[]'], message: 'must be a JSON object' },
+      { argv: ['forge', 'sync', '--json', '"p1"'], message: 'must be a JSON object' },
     ];
     for (const { argv, message } of cases) {
       const { code, stdout, stderr } = await run(argv, runtime);
@@ -442,6 +444,32 @@ describe('forge sync', () => {
       expect(stderr, argv.join(' ')).toContain(message);
     }
     // Nothing was read: the recorder was never called.
+    expect(calls).toEqual([]);
+  });
+
+  it('exits 2 for a --json payload that does not parse and reads nothing', async () => {
+    const calls: unknown[] = [];
+    const runtime = {
+      execution: {
+        recordForgeObservation: {
+          recordForgeObservation: async (request: unknown) => {
+            calls.push(request);
+            return { outcome: 'recorded', observations: [] };
+          },
+        },
+      },
+    } as unknown as FleetCliRuntime;
+
+    // The overlay is parsed text: a text that does not parse is refused at the
+    // boundary, before the closed record is read, so the recorder is never
+    // called and nothing is printed on stdout.
+    const payloads = ['{"project":', '{"project":"p1"', '{"project":"p1",}', 'not json', ''];
+    for (const payload of payloads) {
+      const { code, stdout, stderr } = await run(['forge', 'sync', '--json', payload], runtime);
+      expect(code, payload).toBe(2);
+      expect(stdout, payload).toBe('');
+      expect(stderr, payload).toContain('--json payload is not valid JSON');
+    }
     expect(calls).toEqual([]);
   });
 
