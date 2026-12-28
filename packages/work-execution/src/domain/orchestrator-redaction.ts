@@ -21,6 +21,11 @@
  *   a value on the next line and folded continuation lines;
  * - password names spelled with `passwd`, `passphrase`, `pwd` or `pass`, bare,
  *   quoted or escaped; a bare value after `passphrase:` is the rest of its line.
+ * A URL with no `@` before the next whitespace has no user part and stays.
+ * In the query of a URL, a parameter whose name ends in `sig`, `signature`,
+ * `code`, `auth` or `credential` after `-` or `_` has only its value replaced.
+ * A query starts at any `?` after the first URL scheme of an unbroken run of
+ * text and ends at `#`, whatever its values hold.
  * Control and invisible characters are removed before any rule runs. The place
  * where one stood between two word characters still counts as a word boundary.
  * Input past one megabyte of UTF-16 units is refused.
@@ -58,6 +63,8 @@ export interface OrchestratorRedactionRule {
   readonly namedValue?: boolean;
   /** The match starts a URL whose credential fields are consumed by the bounded URL scanner. */
   readonly credentialUrl?: boolean;
+  /** The match starts a URL query parameter whose value is consumed by the bounded query scanner. */
+  readonly queryCredential?: boolean;
   /** The match is an authorization header name whose value is consumed by the bounded header scanner. */
   readonly authorizationHeader?: boolean;
   /** The bounded match scanner that decides which parts of a long run stay readable. */
@@ -106,6 +113,10 @@ function frozenNamedValueRule(name: string): OrchestratorRedactionRule {
 
 function frozenCredentialUrlRule(name: string, pattern: RegExp): OrchestratorRedactionRule {
   return Object.freeze({ name, pattern: Object.freeze(pattern), credentialUrl: true });
+}
+
+function frozenQueryCredentialRule(name: string): OrchestratorRedactionRule {
+  return Object.freeze({ name, pattern: Object.freeze(/[?&]/), queryCredential: true });
 }
 
 /** The password words that count anywhere in a name. */
@@ -215,6 +226,7 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   ),
   frozenAuthorizationHeaderRule('authorization-header'),
   frozenNamedValueRule('named-value'),
+  frozenQueryCredentialRule('url-query-credential'),
   frozenScannerRule('long-hex', /[0-9A-Fa-f]{32,}/, 'long-hex'),
   frozenScannerRule('long-opaque-blob', /[A-Za-z0-9+/_-]{40,}={0,2}/, 'long-opaque-blob'),
 ]);
@@ -924,6 +936,142 @@ function consumeCredentialUrl(text: string, start: number): CredentialUrl {
   return { end: remainder.end, matched: true, overlong: remainder.overlong };
 }
 
+const MAX_QUERY_CREDENTIAL_NAME_LENGTH = 1024;
+const MAX_QUERY_CREDENTIAL_VALUE_LENGTH = 4096;
+/** Query parameter names whose last `-` or `_` part carries a credential. */
+const QUERY_CREDENTIAL_NAMES: ReadonlySet<string> = new Set([
+  'sig', 'signature', 'code', 'auth', 'credential',
+]);
+
+/**
+ * Cached forward scan of one whitespace-delimited run. Every URL marker in the
+ * run shares this scan, so many markers cost one pass over the run.
+ */
+interface UrlMarkerRun {
+  start: number;
+  end: number;
+  ats: number[];
+  /** Where the first valid or overlong scheme of the run ends, or infinity. */
+  firstScheme: number;
+  questions: number[];
+  hashes: number[];
+}
+
+function newUrlMarkerRun(): UrlMarkerRun {
+  return { start: -1, end: -1, ats: [], firstScheme: Number.POSITIVE_INFINITY, questions: [], hashes: [] };
+}
+
+/** Whether a `://` with a valid or overlong scheme before it stands at `index`. */
+function isUrlSchemeEnd(text: string, index: number): boolean {
+  if (!text.startsWith('://', index)) {
+    return false;
+  }
+  const scheme = readUrlScheme(text, index);
+  return scheme.valid || scheme.overlong;
+}
+
+/** The cached whitespace-delimited run containing `index`. */
+function urlMarkerRun(text: string, index: number, cache: UrlMarkerRun): UrlMarkerRun {
+  if (cache.start <= index && index < cache.end) {
+    return cache;
+  }
+  let start = index;
+  while (start > 0 && !isAssignmentWhitespace(text.charAt(start - 1))) {
+    start -= 1;
+  }
+  let end = start;
+  const ats: number[] = [];
+  let firstScheme = Number.POSITIVE_INFINITY;
+  const questions: number[] = [];
+  const hashes: number[] = [];
+  while (end < text.length && !isAssignmentWhitespace(text.charAt(end))) {
+    const character = text.charAt(end);
+    if (character === '@') {
+      ats.push(end);
+    } else if (character === '?') {
+      questions.push(end);
+    } else if (character === '#') {
+      hashes.push(end);
+    } else if (firstScheme > end && isUrlSchemeEnd(text, end)) {
+      firstScheme = end;
+    }
+    end += 1;
+  }
+  cache.start = start;
+  cache.end = end;
+  cache.ats = ats;
+  cache.firstScheme = firstScheme;
+  cache.questions = questions;
+  cache.hashes = hashes;
+  return cache;
+}
+
+/** Whether a character ends the value of a query credential parameter. */
+function isQueryValueEnd(character: string): boolean {
+  return (
+    character === '&' ||
+    character === '#' ||
+    character === '<' ||
+    character === '>' ||
+    isQuote(character) ||
+    isAssignmentWhitespace(character)
+  );
+}
+
+/** Consumes one query value up to its delimiter or its bound. */
+function consumeQueryCredentialValue(text: string, start: number): { readonly end: number; readonly overlong: boolean } {
+  let index = start;
+  while (index < text.length && !isQueryValueEnd(text.charAt(index))) {
+    if (index - start >= MAX_QUERY_CREDENTIAL_VALUE_LENGTH) {
+      return { end: index, overlong: true };
+    }
+    index += 1;
+  }
+  return { end: index, overlong: false };
+}
+
+/** The name before one query value, and where its equals sign stands. */
+interface QueryName {
+  readonly end: number;
+  readonly equals: number;
+  readonly overlong: boolean;
+}
+
+function readQueryName(text: string, start: number): QueryName {
+  let index = start;
+  while (index < text.length && !isQueryValueEnd(text.charAt(index)) && text.charAt(index) !== '?') {
+    if (text.charAt(index) === '=') {
+      break;
+    }
+    index += 1;
+    if (index - start > MAX_QUERY_CREDENTIAL_NAME_LENGTH) {
+      return { end: index, equals: -1, overlong: true };
+    }
+  }
+  return { end: index, equals: text.charAt(index) === '=' ? index : -1, overlong: false };
+}
+
+/** Whether the last `-` or `_` part of a query name is one of the credential words. */
+function isQueryCredentialName(name: string): boolean {
+  const last = name.split(/[-_]/).at(-1)?.toLowerCase() ?? '';
+  return QUERY_CREDENTIAL_NAMES.has(last);
+}
+
+/** The last of the ascending `positions` below `limit`, or -1. */
+function lastBelow(positions: readonly number[], limit: number): number {
+  return positions[countBelow(positions.length, limit, (index) => positions[index] ?? 0) - 1] ?? -1;
+}
+
+/**
+ * Whether `marker` stands in the query of a URL in `run`: a `?` stands at or
+ * before it with no `#` between them, and the first scheme of the run stands
+ * before that `?`. What a query value holds makes no difference.
+ */
+function isInUrlQuery(marker: number, run: UrlMarkerRun): boolean {
+  const question = lastBelow(run.questions, marker + 1);
+  return question > lastBelow(run.hashes, marker) && run.firstScheme < question;
+}
+
 const MAX_AUTHORIZATION_VALUE_LENGTH = 4096;
 
 interface AuthorizationValue {
@@ -1096,11 +1244,15 @@ function redactStep(start: number, end: number, next: number, replacement?: stri
 }
 
 /**
- * Decides what one credential-URL match does. A URL without embedded
- * credentials is skipped; an overlong scheme or credential fails the whole
- * text closed.
+ * Decides what one credential-URL match does. A URL with no `@` before the
+ * next whitespace has no user part and is skipped; an overlong scheme or
+ * credential fails the whole text closed.
  */
-function credentialUrlStep(text: string, match: RuleMatch): RuleStep {
+function credentialUrlStep(text: string, match: RuleMatch, runCache: UrlMarkerRun): RuleStep {
+  const run = urlMarkerRun(text, match.start, runCache);
+  if (countBelow(run.ats.length, match.end, (index) => run.ats[index] ?? 0) === run.ats.length) {
+    return skipStep(match);
+  }
   const scheme = readUrlScheme(text, match.start);
   const url = consumeCredentialUrl(text, match.end);
   if (!url.matched) {
@@ -1116,6 +1268,30 @@ function credentialUrlStep(text: string, match: RuleMatch): RuleStep {
     return { kind: 'fail-closed' };
   }
   return redactStep(scheme.start, url.end, url.end);
+}
+
+/** Decides what one URL query marker does, replacing only a credential value. */
+function queryCredentialStep(text: string, match: RuleMatch, runCache: UrlMarkerRun): RuleStep {
+  const run = urlMarkerRun(text, match.start, runCache);
+  if (!isInUrlQuery(match.start, run)) {
+    return skipStep(match);
+  }
+  const name = readQueryName(text, match.start + 1);
+  if (name.overlong) {
+    return { kind: 'fail-closed' };
+  }
+  if (name.equals < 0 || !isQueryCredentialName(text.slice(match.start + 1, name.equals))) {
+    return { kind: 'skip', next: Math.max(name.end, match.start + 1) };
+  }
+  const valueStart = name.equals + 1;
+  const value = consumeQueryCredentialValue(text, valueStart);
+  if (value.overlong) {
+    return { kind: 'fail-closed' };
+  }
+  if (text.startsWith('[redacted:', valueStart)) {
+    return { kind: 'skip', next: value.end };
+  }
+  return redactStep(valueStart, value.end, value.end);
 }
 
 /** Whether one assignment rule reads this name before this operator. */
@@ -1330,9 +1506,12 @@ function plainStep(rule: OrchestratorRedactionRule, text: string, match: RuleMat
 }
 
 /** Dispatches one match to the rule shape that owns it. */
-function ruleStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatch): RuleStep {
+function ruleStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatch, runCache: UrlMarkerRun): RuleStep {
   if (rule.credentialUrl === true) {
-    return credentialUrlStep(text, match);
+    return credentialUrlStep(text, match, runCache);
+  }
+  if (rule.queryCredential === true) {
+    return queryCredentialStep(text, match, runCache);
   }
   if (rule.assignment === true) {
     return assignmentStep(rule, text, match);
@@ -1397,9 +1576,10 @@ function ruleEdits(source: ScanText, rule: OrchestratorRedactionRule): ScanEdits
   const search = ruleSearch(source, rule);
   let covered: readonly ScanEdits[] | undefined;
   const edits: Edit[] = [];
+  const runCache = newUrlMarkerRun();
   let next = 0;
   for (let match = search(next); match !== undefined; match = search(next)) {
-    const step = ruleStep(rule, text, match);
+    const step = ruleStep(rule, text, match, runCache);
     if (step.kind === 'fail-closed') {
       return { edits, failed: true };
     }

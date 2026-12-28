@@ -15,6 +15,8 @@ import type {
   AttemptRunnerRecord,
   RunnerKind,
 } from '../../domain/execution-records.js';
+import { readAgyGuardChecks, type AgyGuardCheckRecord } from '../../domain/agy-guard-check.js';
+import { AGY_LANE_JOB_REASON_MAX, agyLaneJobId } from '../../domain/agy-lane-job.js';
 import { readAgyRunUsage } from '../../domain/execution-record-readers.js';
 import { readBoundedDenseArray, snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { classifyRunnerRefusal } from '../../domain/seat-selection.js';
@@ -32,6 +34,7 @@ import {
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type {
   ExecutionRunnerPort,
+  RunnerSessionStatus,
   StartRunnerSessionResult,
   WorktreeRunState,
 } from '../ports/out/ExecutionRunnerPort.out-port.js';
@@ -286,6 +289,89 @@ function lateStartAnswer(value: unknown): StartRunnerSessionResult | null {
   return null;
 }
 
+/** A settled start result: every start result except an unresolved `unknown`. */
+type SettledStartResult = Exclude<StartRunnerSessionResult, { readonly outcome: 'unknown' }>;
+
+/** The decoded settled-start field of a session status, or why it is unusable. */
+type SettledStartRead =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'invalid' }
+  | {
+      readonly kind: 'present';
+      readonly result: SettledStartResult;
+      readonly guardChecks?: readonly AgyGuardCheckRecord[];
+    };
+
+/** A plain, non-array object (possibly carrying reserved or unknown keys, which are never read). */
+function isRecordLike(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** The own named field of a record; an inherited or reserved key is never read. */
+function ownField(record: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
+/** The settled start's runner block, with only its declared keys copied and validated. */
+function settledStartRunner(value: unknown): AttemptRunnerRecord | null {
+  if (!isRecordLike(value)) {
+    return null;
+  }
+  return lateStartRunner({
+    kind: ownField(value, 'kind'),
+    remotePort: ownField(value, 'remotePort'),
+    host: ownField(value, 'host'),
+    agent: ownField(value, 'agent'),
+    model: ownField(value, 'model'),
+    variant: ownField(value, 'variant'),
+    ...(Object.hasOwn(value, 'hostName') ? { hostName: ownField(value, 'hostName') } : {}),
+    ...(Object.hasOwn(value, 'useFreeSeats') ? { useFreeSeats: ownField(value, 'useFreeSeats') } : {}),
+  });
+}
+
+/**
+ * The start result of a settled start, or `null` when it is none of the four
+ * outcomes. A reason longer than `AGY_LANE_JOB_REASON_MAX`, the bound the agy
+ * lane job result decoder puts on it, is refused whole, so it is never copied
+ * into a record, a journal entry or an answer.
+ */
+function settledStartResult(value: unknown): SettledStartResult | null {
+  if (!isRecordLike(value)) {
+    return null;
+  }
+  const answer = lateStartAnswer({
+    outcome: ownField(value, 'outcome'),
+    sessionId: ownField(value, 'sessionId'),
+    reason: ownField(value, 'reason'),
+    reasonClass: ownField(value, 'reasonClass'),
+    usage: ownField(value, 'usage'),
+  });
+  if (answer === null || answer.outcome === 'unknown') {
+    return null;
+  }
+  if (answer.outcome !== 'started' && answer.reason.length > AGY_LANE_JOB_REASON_MAX) {
+    return null;
+  }
+  const rawRunner = ownField(value, 'runner');
+  if (rawRunner === undefined || (answer.outcome !== 'started' && answer.outcome !== 'blocked')) {
+    return answer;
+  }
+  const runner = settledStartRunner(rawRunner);
+  return runner === null ? null : { ...answer, runner };
+}
+
+/** `{ agyGuardChecks }` with the host name of the attempt, or `{}` when there are none. */
+function withGuardChecksHost(
+  checks: readonly AgyGuardCheckRecord[] | undefined,
+  hostName: string | null,
+): Pick<AttemptRecord, 'agyGuardChecks'> {
+  if (checks === undefined) {
+    return {};
+  }
+  const stamped = readAgyGuardChecks(checks.map((check) => ({ ...check, hostName })));
+  return stamped === undefined ? {} : { agyGuardChecks: stamped };
+}
+
 /**
  * What a late start settles: a final answer, or an attempt that now carries
  * the session of its own dispatch and goes on as a normal running one.
@@ -320,6 +406,31 @@ function namesAnotherHost(
     late.runner.host !== recorded.host ||
     (late.runner.hostName ?? null) !== (recorded.hostName ?? null)
   );
+}
+
+/**
+ * The runner record of an attempt whose start settled later: the one stored at
+ * dispatch. The late outcome only fills what that record does not know about
+ * the seat (agent, model, variant, free-seat policy). The fields that route a
+ * later read, collection or stop (kind, remotePort, host, hostName) are never
+ * taken from it, not even where the stored record has none, and no record is
+ * built from it when none is stored.
+ */
+function storedRunnerFilledFrom(
+  stored: AttemptRunnerRecord | null | undefined,
+  late: AttemptRunnerRecord | undefined,
+): AttemptRunnerRecord | null {
+  if (!stored || late === undefined) {
+    return stored ?? null;
+  }
+  const useFreeSeats = stored.useFreeSeats ?? late.useFreeSeats;
+  return {
+    ...stored,
+    agent: stored.agent ?? late.agent,
+    model: stored.model ?? late.model,
+    variant: stored.variant ?? late.variant,
+    ...(useFreeSeats === undefined ? {} : { useFreeSeats }),
+  };
 }
 
 /**
@@ -397,8 +508,11 @@ async function appendJournalEntry(
 
 /**
  * The answer when the session ended but its capacity could not be released:
- * the attempt stays as it was, so a later reconcile tries again. A journal that
- * fails too does not turn the answer into a throw.
+ * the attempt is named as it stands, so a later reconcile tries again — a
+ * path that released before it saved leaves the attempt running, and one that
+ * saved first leaves a terminal attempt whose reservation a later reconcile
+ * of a terminal attempt releases. A journal that fails too does not turn the
+ * answer into a throw.
  */
 async function releaseFailed(
   journal: ExecutionJournalPort,
@@ -700,31 +814,55 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       };
     }
 
+    const settledStart = this.readSettledStart(status, attempt.sessionId);
+    const startedSettlement =
+      settledStart.kind === 'present' && settledStart.result.outcome === 'started'
+        ? { result: settledStart.result, guardChecks: settledStart.guardChecks }
+        : null;
     const receipt = status.completionReceipt;
     const receiptMatches =
       status.workerCommand === 'ended' &&
+      settledStart.kind !== 'invalid' &&
       receipt !== null &&
       receipt.authoritative === true &&
       receipt.attemptId === attempt.id &&
       receipt.sessionId === attempt.sessionId;
 
     if (receiptMatches && receipt) {
-      const ended: AttemptRecord = {
+      const endedRecord: AttemptRecord = {
         ...attempt,
         revision: nextAttemptRevision(attempt),
         state: 'ended',
         completionReceipt: receipt,
         updatedAtIso: nowIso,
       };
-      // Release before saving the terminal record. A failed release must leave
-      // the attempt retryable: the conductor reconciles running attempts, but
-      // skips an attempt already recorded as ended.
-      try {
-        await deps.journal.releaseCapacityReservation(attempt.id, nowIso);
-      } catch {
-        return releaseFailed(deps.journal, attempt, nowIso);
+      const ended =
+        startedSettlement === null
+          ? endedRecord
+          : this.withSettledStartedEnd(endedRecord, startedSettlement.result, startedSettlement.guardChecks);
+      if (startedSettlement !== null) {
+        // The settled start's own end writes in the required order: save,
+        // release, journal. A revision conflict on the save then leaves the
+        // capacity held; it is never released for an attempt that was not
+        // saved. A failed release leaves the saved attempt to be released by
+        // the next reconcile of a terminal attempt.
+        await deps.attemptRepo.saveAttempt(ended);
+        try {
+          await deps.journal.releaseCapacityReservation(attempt.id, nowIso);
+        } catch {
+          return releaseFailed(deps.journal, ended, nowIso);
+        }
+      } else {
+        // Release before saving the terminal record. A failed release must leave
+        // the attempt retryable: the conductor reconciles running attempts, but
+        // skips an attempt already recorded as ended.
+        try {
+          await deps.journal.releaseCapacityReservation(attempt.id, nowIso);
+        } catch {
+          return releaseFailed(deps.journal, attempt, nowIso);
+        }
+        await deps.attemptRepo.saveAttempt(ended);
       }
-      await deps.attemptRepo.saveAttempt(ended);
       const { attempt: recorded, gap } = await recordAttemptUsageBestEffort({
         attempt: ended,
         nowIso,
@@ -748,6 +886,21 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       return { outcome: 'ended', attempt: recorded, receipt };
     }
 
+    // A start that settled as blocked, refused or unavailable settles the
+    // attempt only when no matching authoritative receipt contradicts it: the
+    // receipt is the authority for the end, so a stale outcome never blocks or
+    // cancels completed work or clears its session. A blocked start keeps the
+    // reservation, since a lane may still be alive in the worktree.
+    if (settledStart.kind === 'present' && settledStart.result.outcome === 'blocked') {
+      return this.settleBlockedStart(attempt, settledStart.result, settledStart.guardChecks, nowIso);
+    }
+    if (
+      settledStart.kind === 'present' &&
+      (settledStart.result.outcome === 'refused' || settledStart.result.outcome === 'runner-unavailable')
+    ) {
+      return this.settleRefusedStart(attempt, settledStart.result, settledStart.guardChecks, nowIso);
+    }
+
     if (status.workerCommand === 'active') {
       const running: AttemptRecord = {
         ...attempt,
@@ -766,7 +919,9 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
         sessionId: attempt.sessionId,
         detail: 'Worker command still active',
       });
-      return { outcome: 'active', attempt: running, status };
+      const { settledStart: _unread, ...answered } = status;
+      void _unread;
+      return { outcome: 'active', attempt: running, status: answered };
     }
 
     const reconciling: AttemptRecord = {
@@ -814,6 +969,119 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       }
       throw error;
     }
+  }
+
+  /**
+   * The settled start of an ended worker command, read before its receipt. A
+   * started outcome that names another session than the attempt's is invalid:
+   * its usage and runner belong to that other session, never to this record.
+   */
+  private readSettledStart(status: RunnerSessionStatus, attemptSessionId: string | null): SettledStartRead {
+    if (status.workerCommand !== 'ended' || !Object.hasOwn(status, 'settledStart')) {
+      return { kind: 'absent' };
+    }
+    const raw: unknown = status.settledStart;
+    if (raw === undefined) {
+      return { kind: 'absent' };
+    }
+    const fields = isRecordLike(raw) ? raw : {};
+    const result = settledStartResult(ownField(fields, 'result'));
+    if (result === null || (result.outcome === 'started' && result.sessionId !== attemptSessionId)) {
+      return { kind: 'invalid' };
+    }
+    const guardChecks = readAgyGuardChecks(ownField(fields, 'guardChecks'));
+    return { kind: 'present', result, ...(guardChecks === undefined ? {} : { guardChecks }) };
+  }
+
+  /** The ended record with the usage, the guard checks and the seat details of a settled start. */
+  private withSettledStartedEnd(
+    record: AttemptRecord,
+    result: Extract<SettledStartResult, { readonly outcome: 'started' }>,
+    guardChecks: readonly AgyGuardCheckRecord[] | undefined,
+  ): AttemptRecord {
+    const ended: AttemptRecord = {
+      ...record,
+      ...withGuardChecksHost(guardChecks, record.runner?.hostName ?? null),
+      runner: storedRunnerFilledFrom(record.runner, result.runner),
+    };
+    return withStartUsage(ended, result.usage);
+  }
+
+  /** A settled refusal or unavailable start cancels the attempt and frees its reservation. */
+  private async settleRefusedStart(
+    attempt: AttemptRecord,
+    result: Extract<SettledStartResult, { readonly outcome: 'refused' | 'runner-unavailable' }>,
+    guardChecks: readonly AgyGuardCheckRecord[] | undefined,
+    nowIso: string,
+  ): Promise<ReconcileAttemptResult> {
+    const deps = this.deps!;
+    const stopReason: StopReasonValue =
+      result.outcome === 'runner-unavailable'
+        ? 'runner-unavailable'
+        : (result.reasonClass ?? classifyRunnerRefusal(result.reason));
+    const checks = withGuardChecksHost(guardChecks, attempt.runner?.hostName ?? null);
+    const cancelled: AttemptRecord = {
+      ...attempt,
+      revision: nextAttemptRevision(attempt),
+      state: 'cancelled',
+      sessionId: null,
+      stopReason,
+      ...checks,
+      updatedAtIso: nowIso,
+    };
+    await deps.attemptRepo.saveAttempt(cancelled);
+    await deps.journal.releaseCapacityReservation(attempt.id, nowIso);
+    await appendJournalEntry(deps.journal, {
+      attemptId: attempt.id,
+      workOrderId: attempt.workOrderId,
+      action: 'dispatch',
+      baseCommit: attempt.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'refused',
+      sessionId: attempt.sessionId,
+      detail: result.reason,
+      stopReason,
+      ...checks,
+    });
+    return {
+      outcome: 'cancelled',
+      attempt: cancelled,
+      reason: `The start settled as ${result.outcome}: ${result.reason}`,
+    };
+  }
+
+  /** A settled blocked start keeps the reservation and stays unknown. */
+  private async settleBlockedStart(
+    attempt: AttemptRecord,
+    result: Extract<SettledStartResult, { readonly outcome: 'blocked' }>,
+    guardChecks: readonly AgyGuardCheckRecord[] | undefined,
+    nowIso: string,
+  ): Promise<ReconcileAttemptResult> {
+    const deps = this.deps!;
+    const checks = withGuardChecksHost(guardChecks, attempt.runner?.hostName ?? null);
+    const blocked: AttemptRecord = {
+      ...attempt,
+      revision: nextAttemptRevision(attempt),
+      state: 'blocked',
+      sessionId: null,
+      runner: storedRunnerFilledFrom(attempt.runner, result.runner),
+      ...checks,
+      updatedAtIso: nowIso,
+    };
+    await deps.attemptRepo.saveAttempt(blocked);
+    const detail = `Blocked: ${result.reason}; reservation kept until 'attempt reconcile' or 'attempt stop' resolves the worktree`;
+    await appendJournalEntry(deps.journal, {
+      attemptId: attempt.id,
+      workOrderId: attempt.workOrderId,
+      action: 'dispatch',
+      baseCommit: attempt.baseCommit,
+      recordedAtIso: nowIso,
+      status: 'ambiguous',
+      sessionId: null,
+      detail,
+      ...checks,
+    });
+    return { outcome: 'unknown', attempt: blocked, reason: detail };
   }
 
   /**
@@ -976,11 +1244,14 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
    * The attempt adopts the session running in its own worktree when its own
    * history named it: a journal entry for this attempt with that session id,
    * an ambiguous or uncertain dispatch entry whose detail names the id as a
-   * whole token, or an uncertain dispatch start that named no id at all. A
-   * reconcile or stop entry never names a session, and the agy runner's
-   * synthetic id is never adoptable. A session the attempt never started is
-   * not adopted: the attempt stays as it is, the reservation stays held, and
-   * the operator is pointed at 'attempt stop'.
+   * whole token, or an uncertain dispatch start that named no id at all. An
+   * observed id equal to the attempt's own agy job id is adopted for an agy
+   * attempt, while any other agy job id is refused — and so is the derived
+   * id of an attempt that did not run on agy. A reconcile or stop entry never
+   * names a session, and the agy runner's synthetic id is never adoptable. A
+   * session the attempt never started is not adopted: the attempt stays as it
+   * is, the reservation stays held, and the operator is pointed at 'attempt
+   * stop'.
    */
   private async adoptRunningSession(
     attempt: AttemptRecord,
@@ -992,12 +1263,18 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     // 'blocked' (brief-fix2 item 1a).
     const stateLabel = `${attempt.state[0]!.toUpperCase()}${attempt.state.slice(1)}`;
     const syntheticAgyId = `agy-${attempt.id}`;
+    const ownAgyJobId = agyLaneJobId(attempt.id, attempt.dispatchRevision);
+    // The derived job id belongs to an agy attempt alone: an opencode
+    // attempt never starts one, so its derived id proves nothing and the
+    // journal history has to name the observed id before it is adopted.
+    const isOwnAgyJob =
+      attempt.runner?.kind === 'agy' && ownAgyJobId !== null && observedId === ownAgyJobId;
     let refusalReason: string | undefined;
     if (observedId.length === 0) {
       refusalReason = `Worktree runs a lane that reports no session id, which attempt ${attempt.id} cannot adopt; run 'attempt stop' to abort it`;
-    } else if (observedId === syntheticAgyId) {
+    } else if (!isOwnAgyJob && (observedId === syntheticAgyId || observedId.startsWith('agy-job-'))) {
       refusalReason = `Worktree runs session ${observedId}, which attempt ${attempt.id} never started; run 'attempt stop' to abort it`;
-    } else {
+    } else if (!isOwnAgyJob) {
       // The history is untrusted: every entry is read through a plain
       // snapshot (never a getter or Proxy), and a history that cannot be
       // read safely refuses the adoption — it can neither prove nor

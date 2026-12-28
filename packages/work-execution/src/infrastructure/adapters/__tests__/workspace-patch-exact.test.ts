@@ -56,7 +56,45 @@ async function dirtyRepo(): Promise<{ repo: string; patch: string; patchesDir: s
   return { repo, patch, patchesDir, adapter, rec };
 }
 
+/** Every file under a repository's object store, as sorted relative paths. */
+async function objectFiles(repo: string): Promise<string[]> {
+  const root = path.join(repo, '.git', 'objects');
+  const out: string[] = [];
+  const walk = async (dir: string, rel: string): Promise<void> => {
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      const name = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        await walk(path.join(dir, entry.name), name);
+      } else {
+        out.push(name);
+      }
+    }
+  };
+  await walk(root, '');
+  return out.sort();
+}
+
 describe('WorkspaceAdapter.verifySavedPatchExact', () => {
+  it('compares a saved binary patch byte for byte without adding objects to the clone', async () => {
+    const repo = await temp('fleet-exact-binary-repo-');
+    await git(repo, ['init', '-q']);
+    await fs.writeFile(path.join(repo, 'a.txt'), 'one\n');
+    await git(repo, ['add', '.']);
+    await git(repo, ['commit', '-q', '-m', 'init']);
+    const content = Buffer.from([0, 255, 10, 0, 128]);
+    await fs.writeFile(path.join(repo, 'blob.bin'), content);
+    const objectsBefore = await objectFiles(repo);
+    const patchesDir = await temp('fleet-exact-binary-patches-');
+    const patch = path.join(patchesDir, 'saved.park.patch');
+    const adapter = new WorkspaceAdapter({ executor: new LocalExecutor() });
+    expect((await adapter.preserveWorktreeEdits({ worktreePath: repo, patchPath: patch })).outcome).toBe('preserved');
+    const before = await fs.readFile(patch);
+    expect(await adapter.verifySavedPatchExact({ worktreePath: repo, patchPath: patch })).toBe(true);
+    expect((await fs.readFile(patch)).equals(before)).toBe(true);
+    expect(await objectFiles(repo)).toEqual(objectsBefore);
+    expect((await fs.readdir(patchesDir)).sort()).toEqual(['saved.park.patch']);
+  });
+
   it('is true when the saved patch equals the current diff, and leaves the patch and its folder unchanged', async () => {
     const { repo, patch, patchesDir, adapter } = await dirtyRepo();
     const before = await fs.readFile(patch);
