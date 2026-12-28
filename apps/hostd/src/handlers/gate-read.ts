@@ -1,9 +1,10 @@
-import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readFileSync, readSync, statSync, writeFileSync, type Dir } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, opendirSync, openSync, readSync, statSync, writeFileSync, type Dir } from 'node:fs';
 import { GATE_JOB_REF_PATTERN, GATE_LIST_MAX_ENTRIES, GATE_LIST_MAX_SKIPPED, decodeGateListArgs, decodeGatePollArgs, type JsonObject } from '@fleet/hostd-protocol';
 import type { ConfigLoadResult } from '../config.js';
 import { listWorktreeJobs, unregisterWorktreeJob } from '../worktree-index.js';
 import { resolveConfinedGateJobDir } from '../paths.js';
 import type { VerbHandlerOutcome } from '../session.js';
+import { SYSTEM_PROCESS_READER, processPresence, type ProcessReader } from './process-presence.js';
 
 const MAX_PID = 2 ** 22;
 const MAX_EXIT_CODE = 255;
@@ -28,6 +29,8 @@ export interface GateReadOptions {
   readonly config: ConfigLoadResult;
   /** Lower limits for tests; the default is the full bound of each. */
   readonly listLimits?: Partial<GateListLimits>;
+  /** The process table reads; tests replace them. */
+  readonly processReader?: ProcessReader;
 }
 
 type Presence = 'present' | 'absent' | 'error';
@@ -135,25 +138,6 @@ function parsePid(jobDir: string): { ok: true; pid: number | null } | { ok: fals
   return { ok: true, pid };
 }
 
-function isAlive(pid: number, jobDir: string): boolean {
-  try {
-    process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-  if (process.platform !== 'linux') return true;
-  // An unreadable cmdline is treated as not alive: without it the job dir
-  // check cannot exclude PID reuse, so an unverifiable PID is never a
-  // positive match.
-  let raw: Buffer;
-  try {
-    raw = readFileSync(`/proc/${pid}/cmdline`);
-  } catch {
-    return false;
-  }
-  return raw.toString('utf8').split('\0').includes(jobDir);
-}
-
 function pollResult(state: string, meta: GateMeta, exit?: GateExit): JsonObject {
   return {
     state,
@@ -185,14 +169,17 @@ function groupHasMember(pid: number): boolean {
   }
 }
 
-/** True within the grace time after the deadline while the job's supervisor is still there. */
-function supervisorMayStillRecord(jobDir: string, meta: GateMeta): boolean {
+/**
+ * True within the grace time after the deadline unless the job's supervisor is known to be gone. The
+ * grace time bounds an `unknown` one, and nothing is signalled on this answer.
+ */
+function supervisorMayStillRecord(jobDir: string, meta: GateMeta, reader: ProcessReader): boolean {
   if (Date.now() / 1000 >= meta.deadline + RECORD_GRACE_SECONDS) return false;
   const pidRead = parsePid(jobDir);
-  return pidRead.ok && pidRead.pid !== null && isAlive(pidRead.pid, jobDir);
+  return pidRead.ok && pidRead.pid !== null && processPresence(pidRead.pid, jobDir, reader) !== 'gone';
 }
 
-function expireOverdueJob(jobDir: string, meta: GateMeta): VerbHandlerOutcome {
+function expireOverdueJob(jobDir: string, meta: GateMeta, reader: ProcessReader): VerbHandlerOutcome {
   const pidRead = parsePid(jobDir);
   if (!pidRead.ok) return refuseInternal();
   // No published pid means no process is live, so nothing is signalled and the
@@ -200,7 +187,7 @@ function expireOverdueJob(jobDir: string, meta: GateMeta): VerbHandlerOutcome {
   const pid = pidRead.pid;
   if (pid === null) {
     // fall through to the marker write
-  } else if (isAlive(pid, jobDir)) {
+  } else if (processPresence(pid, jobDir, reader) === 'alive') {
     try {
       process.kill(-pid, 'SIGKILL');
     } catch (error) {
@@ -208,9 +195,9 @@ function expireOverdueJob(jobDir: string, meta: GateMeta): VerbHandlerOutcome {
       if (!hasErrorCode(error, 'ESRCH')) return refuseInternal();
     }
   } else if (groupHasMember(pid)) {
-    // The recorded leader is gone but its group still has a member: the leader
-    // may have exited while descendants remain, or its pid may have been
-    // reused. The two cannot be told apart here, so the poll refuses rather
+    // The recorded leader is gone or cannot be identified, and its group still
+    // has a member: the leader may be starting a program, it may have exited
+    // while descendants remain, or its pid may have been reused. These cannot be told apart here, so the poll refuses rather
     // than signalling an unverified group or reporting TIMEOUT while work may
     // still be running.
     return refuseInternal();
@@ -228,11 +215,13 @@ function expireOverdueJob(jobDir: string, meta: GateMeta): VerbHandlerOutcome {
  * `TIMEOUT` and leaves a supervisor that is still there to finish. A later one, or one that finds it
  * gone, kills the verified process group and writes `timed-out`, while still
  * returning the stored `mac` unchanged. When the job's process state cannot be
- * verified — a malformed pid file, or a dead leader whose group still has members —
+ * verified — a malformed pid file, or a dead or unidentified leader whose group still has members —
  * the poll refuses as `internal` without writing the marker, so a later poll
- * retries. A missing pid file means no process is live: the marker is written. The key is never read because it is never present on this host.
+ * retries. Before the deadline an unidentified process reads `RUNNING`: only a known end reads `DIED`.
+ * A missing pid file means no process is live: the marker is written. The key is never read because it is never present on this host.
  */
 export function createGatePollHandler(options: GateReadOptions): { handle(args: unknown): Promise<VerbHandlerOutcome> } {
+  const reader = options.processReader ?? SYSTEM_PROCESS_READER;
   return {
     handle: async (args: unknown): Promise<VerbHandlerOutcome> => {
       if (!options.config.ok) return { ok: false, code: 'not-registered' };
@@ -257,12 +246,12 @@ export function createGatePollHandler(options: GateReadOptions): { handle(args: 
       if (!exitRead.ok && !exitRead.missing) return refuseInternal();
       if (exitRead.ok) return { ok: true, result: pollResult('FINISHED', meta.meta, exitRead.exit) };
       if (Date.now() / 1000 >= meta.meta.deadline) {
-        if (supervisorMayStillRecord(jobDir, meta.meta)) return { ok: true, result: pollResult('TIMEOUT', meta.meta) };
-        return expireOverdueJob(jobDir, meta.meta);
+        if (supervisorMayStillRecord(jobDir, meta.meta, reader)) return { ok: true, result: pollResult('TIMEOUT', meta.meta) };
+        return expireOverdueJob(jobDir, meta.meta, reader);
       }
       const pidRead = parsePid(jobDir);
       if (!pidRead.ok) return refuseInternal();
-      if (pidRead.pid === null || isAlive(pidRead.pid, jobDir)) {
+      if (pidRead.pid === null || processPresence(pidRead.pid, jobDir, reader) !== 'gone') {
         return { ok: true, result: pollResult('RUNNING', meta.meta) };
       }
       const recheck = readGateExit(jobDir);
@@ -282,7 +271,7 @@ interface ListJob {
 }
 
 /** The listed state, or `null` when a state file is refused (the entry is skipped). */
-function listState(jobDir: string): string | null {
+function listState(jobDir: string, reader: ProcessReader): string | null {
   const timed = presence(`${jobDir}/timed-out`);
   if (timed === 'error') return 'lost';
   if (timed === 'present') return 'timed-out';
@@ -291,7 +280,7 @@ function listState(jobDir: string): string | null {
   if (exit === 'present') return 'finished';
   const pidRead = parsePid(jobDir);
   if (!pidRead.ok) return pidRead.refused ? null : 'lost';
-  if (pidRead.pid !== null && isAlive(pidRead.pid, jobDir)) return 'running';
+  if (pidRead.pid !== null && processPresence(pidRead.pid, jobDir, reader) !== 'gone') return 'running';
   return 'died';
 }
 
@@ -305,10 +294,10 @@ function isJobDirectory(jobDir: string): boolean {
 }
 
 /** The listed job, or `null` when it has no readable record and is left out. */
-function readListJob(jobRef: string, jobDir: string): ListJob | null {
+function readListJob(jobRef: string, jobDir: string, reader: ProcessReader): ListJob | null {
   const meta = readGateMeta(jobDir);
   if (!meta.ok) return meta.refused ? null : { jobRef, state: 'lost', start: 0, deadline: 0, runId: null };
-  const state = listState(jobDir);
+  const state = listState(jobDir, reader);
   if (state === null) return null;
   return { jobRef, state, start: meta.meta.start, deadline: meta.meta.deadline, runId: meta.meta.runId };
 }
@@ -324,7 +313,9 @@ interface ListScan {
   readonly skipped: number;
 }
 
-function scanJobs(dir: Dir, stateRoot: string, prefixes: readonly string[], limits: GateListLimits): ListScan {
+function scanJobs(
+  dir: Dir, stateRoot: string, prefixes: readonly string[], limits: GateListLimits, reader: ProcessReader,
+): ListScan {
   const jobs: ListJob[] = [];
   let examined = 0;
   let skipped = 0;
@@ -340,7 +331,7 @@ function scanJobs(dir: Dir, stateRoot: string, prefixes: readonly string[], limi
     if (isJobDirectory(jobDir)) {
       if (examined >= limits.maxEntries) return { jobs, truncated: true, skipped };
       examined += 1;
-      job = readListJob(entry.name, jobDir);
+      job = readListJob(entry.name, jobDir, reader);
     }
     if (job === null) skipped = Math.min(skipped + 1, GATE_LIST_MAX_SKIPPED);
     else jobs.push(job);
@@ -361,6 +352,7 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
     maxEntries: options.listLimits?.maxEntries ?? GATE_LIST_MAX_ENTRIES,
     maxTotalEntries: options.listLimits?.maxTotalEntries ?? GATE_LIST_MAX_TOTAL_ENTRIES,
   };
+  const reader = options.processReader ?? SYSTEM_PROCESS_READER;
   return {
     handle: async (args: unknown): Promise<VerbHandlerOutcome> => {
       if (!options.config.ok) return { ok: false, code: 'not-registered' };
@@ -385,7 +377,7 @@ export function createGateListHandler(options: GateReadOptions): { handle(args: 
       }
       let scan: ListScan;
       try {
-        scan = scanJobs(dir, stateRoot, prefixes, limits);
+        scan = scanJobs(dir, stateRoot, prefixes, limits, reader);
       } catch {
         return refuseInternal();
       } finally {
@@ -421,9 +413,10 @@ function commandEndSeconds(jobDir: string, meta: GateMeta): number | null {
 /**
  * A job without an exit record: `clean` once a poll marked it `timed-out`, the recorded supervisor and
  * its group are gone and the grace time after the command's end has passed. The command runs in its own
- * group, which is not recorded: its end rests on its `timeout` and that time alone.
+ * group, which is not recorded: its end rests on its `timeout` and that time alone. A supervisor leads
+ * its own group, so one whose arguments cannot be told is still found by its group.
  */
-function expiredJobState(jobDir: string): 'clean' | 'running' | 'unknown' {
+function expiredJobState(jobDir: string, reader: ProcessReader): 'clean' | 'running' | 'unknown' {
   const timed = presence(`${jobDir}/timed-out`);
   if (timed === 'error') return 'unknown';
   if (timed === 'absent') return 'running';
@@ -433,7 +426,7 @@ function expiredJobState(jobDir: string): 'clean' | 'running' | 'unknown' {
   const end = commandEndSeconds(jobDir, meta.meta);
   if (end === null) return 'unknown';
   const { pid } = pidRead;
-  if (pid !== null && (isAlive(pid, jobDir) || groupHasMember(pid))) return 'running';
+  if (pid !== null && (processPresence(pid, jobDir, reader) === 'alive' || groupHasMember(pid))) return 'running';
   return Date.now() / 1000 >= end + RECORD_GRACE_SECONDS ? 'clean' : 'running';
 }
 
@@ -442,11 +435,11 @@ function expiredJobState(jobDir: string): 'clean' | 'running' | 'unknown' {
  * `group-not-empty`), `dirty` (the group was not emptied: still active), `running` (no end yet) or
  * `unknown` (a record cannot be read).
  */
-export function jobEndState(jobDir: string): 'clean' | 'dirty' | 'running' | 'unknown' {
+export function jobEndState(jobDir: string, reader: ProcessReader = SYSTEM_PROCESS_READER): 'clean' | 'dirty' | 'running' | 'unknown' {
   const exit = exitRecordState(`${jobDir}/exit`);
   if (exit === 'unknown') return 'unknown';
   if (exit === 'absent') {
-    const expired = expiredJobState(jobDir);
+    const expired = expiredJobState(jobDir, reader);
     if (expired !== 'clean') return expired;
   }
   const dirty = exitRecordState(`${jobDir}/group-not-empty`);
