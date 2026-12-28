@@ -1218,7 +1218,8 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     if (review.inputUnreadable !== undefined) {
       return review.inputUnreadable < LANE_RUN_REVIEW_INPUT_UNREADABLE_MAX ? reviewAct(kind, review.seatIndex, 1) : park('ambiguous', kind);
     }
-    if (review.unusableAnswer !== true) {
+    // A fresh review of a head that already has a FAIL never moves on: the rules below park it.
+    if (review.unusableAnswer !== true || facts.freshReview !== undefined) {
       return null;
     }
     if (kind === 'pre-merge' && review.retries > 0) {
