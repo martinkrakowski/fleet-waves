@@ -885,6 +885,48 @@ export interface ResolvedSentinelPolicy {
   readonly invariants: ResolvedSentinelInvariantsPolicy;
 }
 
+/** The v2 `policy.alerts` section as written. Every field is optional. */
+export interface AlertsPolicy {
+  readonly enabled?: boolean;
+  readonly runsStoppedWaitMinutes?: number;
+  readonly signoffWaitMinutes?: number;
+  readonly signoffOverdueMinutes?: number;
+  readonly conductorQuietMinutes?: number;
+  readonly trainQuietMinutes?: number;
+  readonly agyQuietMinutes?: number;
+  readonly joinWindowMinutes?: number;
+  readonly reminderMinutes?: number;
+  readonly solvedClearMinutes?: number;
+  readonly maxMessagesPerHour?: number;
+  readonly quietHoursStart?: number;
+  readonly quietHoursEnd?: number;
+  readonly morningLineHour?: number;
+  readonly timeZone?: string;
+  readonly clearEndedAttentionItems?: boolean;
+  readonly suppressExpiredWorkOrderItems?: boolean;
+}
+
+/** The effective alerts policy (`resolveAlertsPolicy`). */
+export interface ResolvedAlertsPolicy {
+  readonly enabled: boolean;
+  readonly runsStoppedWaitMinutes: number;
+  readonly signoffWaitMinutes: number;
+  readonly signoffOverdueMinutes: number;
+  readonly conductorQuietMinutes: number;
+  readonly trainQuietMinutes: number;
+  readonly agyQuietMinutes: number;
+  readonly joinWindowMinutes: number;
+  readonly reminderMinutes: number;
+  readonly solvedClearMinutes: number;
+  readonly maxMessagesPerHour: number;
+  readonly quietHoursStart: number;
+  readonly quietHoursEnd: number;
+  readonly morningLineHour: number;
+  readonly timeZone: string;
+  readonly clearEndedAttentionItems: boolean;
+  readonly suppressExpiredWorkOrderItems: boolean;
+}
+
 /**
  * The v2 `policy.board` section (WB6p). Every field optional; absent or
  * malformed anywhere is the whole default (work-board plan D3, D6, §3.4).
@@ -1108,6 +1150,12 @@ export interface PolicySection {
   /** How large one work unit should be, by tier; an absent field keeps the shipped default. */
   readonly unitSize?: UnitSizePolicy;
   readonly dispatch?: DispatchPolicy;
+  /**
+   * Absent means off (`DEFAULT_ALERTS_POLICY`); read it through `resolveAlertsPolicy`.
+   * Nothing sends an alert yet. Remove the key before rolling back to a build that does not know
+   * it: that build refuses the whole installation as invalid because of the unknown key.
+   */
+  readonly alerts?: AlertsPolicy;
 }
 
 /** The optional `policy.dispatch` block as written. */

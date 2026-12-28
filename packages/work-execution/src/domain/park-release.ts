@@ -12,6 +12,7 @@
 
 import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
+import { readActionJournalEntryRecord } from './execution-record-readers.js';
 
 /** The grace a parked worktree is kept when the caller names none. */
 export const PARK_RELEASE_DEFAULT_GRACE_MINUTES = 30;
@@ -111,14 +112,37 @@ export type ParkReleaseConfigRead =
 const CONFIG_KEYS: ReadonlySet<string> = new Set(['dryRun', 'graceMinutes', 'nowIso', 'maxReleases', 'deadlineAtMs', 'maxExamined']);
 const INVALID = { ok: false, reason: 'invalid-input' } as const;
 
-/** True for a zoned ISO-8601 instant that parses. Never throws. */
-function isZonedInstant(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length <= 40 &&
-    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/.test(value) &&
-    Number.isFinite(Date.parse(value))
-  );
+const ZONED_INSTANT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+
+/** The days `month` of `year` has, leap years included. */
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) {
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    return leap ? 29 : 28;
+  }
+  return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
+}
+
+/**
+ * True for a zoned ISO-8601 instant that names a day its month really has and
+ * that parses: `2026-02-30` is refused, never carried into the next month by
+ * `Date.parse`. Never throws.
+ */
+export function isZonedInstant(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length > 40) {
+    return false;
+  }
+  const parts = ZONED_INSTANT_PATTERN.exec(value);
+  if (parts === null) {
+    return false;
+  }
+  const year = Number(parts[1]);
+  const month = Number(parts[2]);
+  const day = Number(parts[3]);
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) {
+    return false;
+  }
+  return Number.isFinite(Date.parse(value));
 }
 
 function boundedInteger(value: unknown, min: number, max: number): value is number {
@@ -368,6 +392,14 @@ export type WorktreeRecreateRefusalReason =
 
 /** The version tag of the `worktree-recreate/v1` journal detail (the intent and the completion). */
 export const WORKTREE_RECREATE_DETAIL_VERSION = 'worktree-recreate/v1';
+/** The tag of a finish claim detail, whatever its version, and the version written here. */
+const FINISH_DETAIL_TAG = 'worktree-recreate-finish';
+export const WORKTREE_RECREATE_FINISH_DETAIL_VERSION = `${FINISH_DETAIL_TAG}/v1`;
+/** How old an intent must be before another resume may finish it, and the spacing between finish claims. */
+export const WORKTREE_RECREATE_FINISH_MIN_AGE_MINUTES = 60;
+export const WORKTREE_RECREATE_FINISH_MIN_AGE_MS = WORKTREE_RECREATE_FINISH_MIN_AGE_MINUTES * 60_000;
+/** How many finishing passes one intent may take. */
+export const WORKTREE_RECREATE_FINISH_MAX_TRIES = 3;
 /** The highest numbered sibling a park or release patch may take (`<worktree>.<attempt>.<n>.park.patch`). */
 export const PARK_RELEASE_MAX_PATCH_SIBLINGS = 8;
 /** The most journal entries one read takes into account. */
@@ -407,20 +439,47 @@ export function formatWorktreeRecreateDetail(phase: WorktreeRecreatePhase, fact:
 }
 
 const RECREATE_KEYS = ['phase', 'runId', 'attemptId', 'worktreePath', 'headSha', 'releasedAt'] as const;
+const FINISH_KEYS = ['try', 'runId', 'attemptId', 'worktreePath', 'headSha', 'releasedAt'] as const;
 
-/** A `worktree-recreate/v1` detail read back; anything else, or any invalid field, is `null`. */
-export function parseWorktreeRecreateDetail(raw: unknown): WorktreeRecreateRecord | null {
+/** The claim that one finishing pass tries to append for an open recreate intent. */
+export interface WorktreeRecreateFinishRecord {
+  readonly tryNumber: number;
+  readonly runId: string;
+  readonly attemptId: string;
+  readonly worktreePath: string;
+  readonly headSha: string;
+  readonly releasedAtIso: string;
+}
+
+/** The `worktree-recreate-finish/v1` detail of claim `tryNumber` for `fact`, or null when either is invalid. */
+export function formatWorktreeRecreateFinishDetail(tryNumber: number, fact: WorktreeReleasedFact): string | null {
+  if (!boundedInteger(tryNumber, 1, WORKTREE_RECREATE_FINISH_MAX_TRIES) || !factIsValid(fact)) {
+    return null;
+  }
+  const fields: readonly (readonly [string, string])[] = [
+    ['try', String(tryNumber)],
+    ['runId', fact.runId],
+    ['attemptId', fact.attemptId],
+    ['worktreePath', fact.worktreePath],
+    ['headSha', fact.headSha],
+    ['releasedAt', fact.releasedAtIso],
+  ];
+  return WORKTREE_RECREATE_FINISH_DETAIL_VERSION + ' ' + fields.map(([k, v]) => k + '=' + encodeURIComponent(v)).join(' ');
+}
+
+/** Decode the fixed key=value fields of a journal detail, or null when the shape or an escape is corrupt. */
+function parseDetailFields(raw: unknown, version: string, keys: readonly string[]): string[] | null {
   if (typeof raw !== 'string' || raw.length > 20_000) {
     return null;
   }
   const parts = raw.split(' ');
-  if (parts.length !== RECREATE_KEYS.length + 1 || parts[0] !== WORKTREE_RECREATE_DETAIL_VERSION) {
+  if (parts.length !== keys.length + 1 || parts[0] !== version) {
     return null;
   }
   const values: string[] = [];
-  for (let index = 0; index < RECREATE_KEYS.length; index += 1) {
+  for (let index = 0; index < keys.length; index += 1) {
     const part = parts[index + 1] ?? '';
-    const prefix = RECREATE_KEYS[index] + '=';
+    const prefix = keys[index] + '=';
     if (!part.startsWith(prefix)) {
       return null;
     }
@@ -430,25 +489,60 @@ export function parseWorktreeRecreateDetail(raw: unknown): WorktreeRecreateRecor
       return null;
     }
   }
+  return values;
+}
+
+/** The identity fields shared by a recreate intent, its completion and a finish claim. */
+function validIdentity(runId: string, attemptId: string, worktreePath: string, headSha: string, releasedAtIso: string): boolean {
+  return (
+    SAFE_ID.test(runId) &&
+    SAFE_ID.test(attemptId) &&
+    safeText(worktreePath, 4096) &&
+    worktreePath.startsWith('/') &&
+    HEX_SHA.test(headSha) &&
+    isZonedInstant(releasedAtIso)
+  );
+}
+
+/** A `worktree-recreate/v1` detail read back; anything else, or any invalid field, is `null`. */
+export function parseWorktreeRecreateDetail(raw: unknown): WorktreeRecreateRecord | null {
+  const values = parseDetailFields(raw, WORKTREE_RECREATE_DETAIL_VERSION, RECREATE_KEYS);
+  if (values === null) {
+    return null;
+  }
   const [phase, runId, attemptId, worktreePath, headSha, releasedAtIso] = values as [
     string, string, string, string, string, string,
   ];
-  if (
-    (phase !== 'intent' && phase !== 'completed') ||
-    !SAFE_ID.test(runId) ||
-    !SAFE_ID.test(attemptId) ||
-    !safeText(worktreePath, 4096) ||
-    !worktreePath.startsWith('/') ||
-    !HEX_SHA.test(headSha) ||
-    !isZonedInstant(releasedAtIso)
-  ) {
+  if ((phase !== 'intent' && phase !== 'completed') || !validIdentity(runId, attemptId, worktreePath, headSha, releasedAtIso)) {
     return null;
   }
   return { phase, runId, attemptId, worktreePath, headSha, releasedAtIso };
 }
 
-/** Whether a recreate record names the release fact `fact` (its identity, not its branch or patch). */
-export function worktreeRecreateNamesFact(record: WorktreeRecreateRecord, fact: WorktreeReleasedFact): boolean {
+/** A `worktree-recreate-finish/v1` detail read back; anything else, or any invalid field, is `null`. */
+export function parseWorktreeRecreateFinishDetail(raw: unknown): WorktreeRecreateFinishRecord | null {
+  const values = parseDetailFields(raw, WORKTREE_RECREATE_FINISH_DETAIL_VERSION, FINISH_KEYS);
+  if (values === null) {
+    return null;
+  }
+  const [rawTry, runId, attemptId, worktreePath, headSha, releasedAtIso] = values as [
+    string, string, string, string, string, string,
+  ];
+  const tryNumber = Number(rawTry);
+  if (
+    !boundedInteger(tryNumber, 1, WORKTREE_RECREATE_FINISH_MAX_TRIES) ||
+    String(tryNumber) !== rawTry ||
+    !validIdentity(runId, attemptId, worktreePath, headSha, releasedAtIso)
+  ) {
+    return null;
+  }
+  return { tryNumber, runId, attemptId, worktreePath, headSha, releasedAtIso };
+}
+
+export type WorktreeReleasedFactIdentity = Pick<WorktreeReleasedFact, 'runId' | 'attemptId' | 'worktreePath' | 'headSha' | 'releasedAtIso'>;
+
+/** Whether a recreate record or finish claim names the release fact `fact` (its identity, not its branch or patch). */
+export function worktreeRecreateNamesFact(record: Omit<WorktreeRecreateRecord, 'phase'>, fact: WorktreeReleasedFactIdentity): boolean {
   return (
     record.runId === fact.runId &&
     record.attemptId === fact.attemptId &&
@@ -595,12 +689,15 @@ function recreateRecordKey(record: WorktreeRecreateRecord): string {
   return [record.runId, record.attemptId, record.worktreePath, record.headSha, record.releasedAtIso].join('\u0000');
 }
 
-/**
- * The `worktree-recreate/v1` records of `items` (already a plain array) for `runId`, or null when
- * an entry is malformed or a recreate detail is corrupt.
- */
-function recreateRecordsOf(items: readonly unknown[], runId: string): readonly WorktreeRecreateRecord[] | null {
-  const records: WorktreeRecreateRecord[] = [];
+interface RecreateDetailEntry {
+  readonly record: WorktreeRecreateRecord;
+  readonly entryId: unknown;
+  readonly recordedAtIso: unknown;
+}
+
+/** The `worktree-recreate/v1` entries of `items` for `runId` (null: of every run), or null when an entry or detail is corrupt. */
+function recreateDetailEntriesOf(items: readonly unknown[], runId: string | null): readonly RecreateDetailEntry[] | null {
+  const entries: RecreateDetailEntry[] = [];
   for (const entry of items) {
     const read = collectDetailOf(entry, ['completed']);
     if (read.kind === 'malformed') {
@@ -613,11 +710,168 @@ function recreateRecordsOf(items: readonly unknown[], runId: string): readonly W
     if (record === null) {
       return null;
     }
-    if (record.runId === runId) {
-      records.push(record);
+    if (runId === null || record.runId === runId) {
+      const fields = entry as Record<string, unknown>;
+      entries.push({ record, entryId: fields['id'], recordedAtIso: fields['recordedAtIso'] });
     }
   }
-  return records;
+  return entries;
+}
+
+/**
+ * The `worktree-recreate/v1` records of `items` (already a plain array) for `runId`, or null when
+ * an entry is malformed or a recreate detail is corrupt.
+ */
+function recreateRecordsOf(items: readonly unknown[], runId: string): readonly WorktreeRecreateRecord[] | null {
+  const entries = recreateDetailEntriesOf(items, runId);
+  return entries === null ? null : entries.map((entry) => entry.record);
+}
+
+/** One open recreate intent, with its journal entry id and time; `none`, or `refused`. */
+export interface WorktreeRecreateIntentEntry {
+  readonly record: WorktreeRecreateRecord;
+  readonly entryId: string;
+  readonly recordedAtIso: string;
+}
+
+export type OpenWorktreeRecreateIntentRead =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'found'; readonly intent: WorktreeRecreateIntentEntry }
+  | { readonly kind: 'refused'; readonly reason: 'record-malformed' | 'two-open' | 'unreadable-time' };
+
+/**
+ * The one open recreate intent of `runId`, or `none`, or `refused` for two open intents, a missing entry id
+ * or an unreadable entry time. A corrupt entry or recreate detail keeps the answer `record-malformed`.
+ */
+export function openWorktreeRecreateIntentOf(items: readonly unknown[], runId: string): OpenWorktreeRecreateIntentRead {
+  const entries = recreateDetailEntriesOf(items, runId);
+  if (entries === null) {
+    return { kind: 'refused', reason: 'record-malformed' };
+  }
+  const completed = new Set(entries.filter((e) => e.record.phase === 'completed').map((e) => recreateRecordKey(e.record)));
+  const open = entries.filter((e) => e.record.phase === 'intent' && !completed.has(recreateRecordKey(e.record)));
+  if (open.length === 0) {
+    return { kind: 'none' };
+  }
+  if (open.length > 1) {
+    return { kind: 'refused', reason: 'two-open' };
+  }
+  const only = open[0]!;
+  if (typeof only.entryId !== 'string' || only.entryId === '') {
+    return { kind: 'refused', reason: 'record-malformed' };
+  }
+  if (!isZonedInstant(only.recordedAtIso)) {
+    return { kind: 'refused', reason: 'unreadable-time' };
+  }
+  return { kind: 'found', intent: { record: only.record, entryId: only.entryId, recordedAtIso: only.recordedAtIso } };
+}
+
+/** One finish claim of an intent, in try order. */
+export interface WorktreeRecreateFinishClaim {
+  readonly tryNumber: number;
+  readonly entryId: string;
+  readonly recordedAtIso: string;
+}
+
+export type WorktreeRecreateFinishClaimsRead =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'found'; readonly claims: readonly WorktreeRecreateFinishClaim[] }
+  | { readonly kind: 'refused'; readonly reason: 'record-malformed' | 'unreadable-time' };
+
+type FinishClaimDecision =
+  | { readonly kind: 'count'; readonly claim: WorktreeRecreateFinishClaim }
+  | { readonly kind: 'skip' }
+  | { readonly kind: 'refused'; readonly reason: 'record-malformed' | 'unreadable-time' };
+
+const FINISH_ID_PART = ':finish:';
+const SKIP_ENTRY = { kind: 'skip' } as const;
+const DAMAGED_CLAIM = { kind: 'refused', reason: 'record-malformed' } as const;
+
+/** Whether an entry presents itself as a finish claim: by the tag of its detail, or by an id under `intentId`. */
+function looksLikeFinishClaim(fields: Record<string, unknown>, intentId: string): boolean {
+  const { id, detail } = fields;
+  return (
+    (typeof detail === 'string' && detail.startsWith(FINISH_DETAIL_TAG)) ||
+    (typeof id === 'string' && id.startsWith(intentId + FINISH_ID_PART))
+  );
+}
+
+/**
+ * The one decision about a journal entry. Counted: a claim of `intent`, whole and as a finishing pass writes it.
+ * Skipped: an entry that is no finish claim, or a whole claim of another recreate, whose intent is in `recreates`
+ * under the id the claim names. Anything else is refused, never skipped: a try that is not counted would be repeated.
+ */
+function decideFinishClaim(
+  entry: unknown,
+  intent: WorktreeRecreateIntentEntry,
+  recreates: readonly RecreateDetailEntry[],
+): FinishClaimDecision {
+  if (collectDetailOf(entry, ['completed']).kind === 'malformed') {
+    return DAMAGED_CLAIM;
+  }
+  if (!looksLikeFinishClaim(entry as Record<string, unknown>, intent.entryId)) {
+    return SKIP_ENTRY;
+  }
+  const read = readActionJournalEntryRecord(entry);
+  const claim = read.ok ? parseWorktreeRecreateFinishDetail(read.record.detail) : null;
+  if (!read.ok || claim === null) {
+    return DAMAGED_CLAIM;
+  }
+  const { id, action, status, attemptId, recordedAtIso } = read.record;
+  const suffix = FINISH_ID_PART + String(claim.tryNumber);
+  if (action !== 'collect' || status !== 'completed' || attemptId !== claim.attemptId || !id.endsWith(suffix)) {
+    return DAMAGED_CLAIM;
+  }
+  const intentId = id.slice(0, -suffix.length);
+  if (intentId !== intent.entryId) {
+    const ofAnother =
+      !worktreeRecreateNamesFact(claim, intent.record) &&
+      recreates.some((other) => other.record.phase === 'intent' && other.entryId === intentId && worktreeRecreateNamesFact(claim, other.record));
+    return ofAnother ? SKIP_ENTRY : DAMAGED_CLAIM;
+  }
+  if (!worktreeRecreateNamesFact(claim, intent.record)) {
+    return DAMAGED_CLAIM;
+  }
+  return isZonedInstant(recordedAtIso)
+    ? { kind: 'count', claim: { tryNumber: claim.tryNumber, entryId: id, recordedAtIso } }
+    : { kind: 'refused', reason: 'unreadable-time' };
+}
+
+/** Whether sorted claims are tries 1, 2, 3 without a gap or a repeat, each at least the minimum age after the one before. */
+function claimsFollowEachOther(claims: readonly WorktreeRecreateFinishClaim[], intent: WorktreeRecreateIntentEntry): boolean {
+  return claims.every((claim, index) => {
+    const previousIso = claims[index - 1]?.recordedAtIso ?? intent.recordedAtIso;
+    return claim.tryNumber === index + 1 && Date.parse(claim.recordedAtIso) - Date.parse(previousIso) >= WORKTREE_RECREATE_FINISH_MIN_AGE_MS;
+  });
+}
+
+/**
+ * The `worktree-recreate-finish/v1` claims of one intent, in try order. Refused when `decideFinishClaim` refuses an
+ * entry, or when the claims together are not a sequence that finishing passes can have written.
+ */
+export function worktreeRecreateFinishClaimsOf(
+  items: readonly unknown[],
+  intent: WorktreeRecreateIntentEntry,
+): WorktreeRecreateFinishClaimsRead {
+  const recreates = recreateDetailEntriesOf(items, null);
+  if (recreates === null) {
+    return DAMAGED_CLAIM;
+  }
+  const claims: WorktreeRecreateFinishClaim[] = [];
+  for (const entry of items) {
+    const decision = decideFinishClaim(entry, intent, recreates);
+    if (decision.kind === 'refused') {
+      return decision;
+    }
+    if (decision.kind === 'count') {
+      claims.push(decision.claim);
+    }
+  }
+  claims.sort((a, b) => a.tryNumber - b.tryNumber);
+  if (!claimsFollowEachOther(claims, intent)) {
+    return DAMAGED_CLAIM;
+  }
+  return claims.length === 0 ? { kind: 'none' } : { kind: 'found', claims };
 }
 
 /**
