@@ -49,6 +49,7 @@ import {
   type ReviewJobStatusResult,
 } from '../../application/ports/out/ReviewJobPort.out-port.js';
 import { REVIEW_NO_RECEIPT_REASONS, REVIEW_REQUEST_REFUSALS } from '../../application/ports/out/ReviewRequestPort.out-port.js';
+import { NAMES_ARGUMENT_FUNCTION } from './ProcessArguments.helper.js';
 
 const ATTEMPT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const HEAD_PATTERN = /^[0-9a-f]{40}$/;
@@ -87,8 +88,11 @@ EOF
 `;
 
 /**
- * `pid_state DIR` sets `state` to alive, dead or none (no pid file). A pid is alive only when its
- * `/proc/<pid>/cmdline` holds the job directory as an argument, so a dead or reused pid never is.
+ * `pid_state DIR` sets `state` to alive, dead or none (not up yet: no pid file, or a process that shows no
+ * arguments). A pid is alive only when its `/proc/<pid>/cmdline` holds the job directory as an argument, so a
+ * dead or reused pid never is. The job records its pid and then becomes `timeout`, and in between it shows no
+ * arguments: that is `none` within the start grace, as before the pid file, and dead after it. The caller sets
+ * `now` and `start`.
  *
  * For a dead job it then reads `reviewers`: a group that remains keeps the job alive until it is gone. When its
  * leader has the recorded start time, the first look sends TERM, and a look after the grace sends KILL. A leader with another start time is a reused pid,
@@ -104,13 +108,19 @@ const END_GROUP = `end_group() {
 }
 `;
 
-const PID_STATE = END_GROUP + String.raw`pid_state() {
+const PID_STATE = END_GROUP + NAMES_ARGUMENT_FUNCTION + String.raw`pid_state() {
   state=none
   if [ ! -f "$1/pid" ] || [ -L "$1/pid" ]; then return 0; fi
   state=dead
   pid=$(head -c 12 -- "$1/pid" 2>/dev/null)
   case $pid in ''|0*|*[!0-9]*|???????????*) return 0;; esac
-  if kill -0 "$pid" 2>/dev/null && [ -r "/proc/$pid/cmdline" ] && tr "\000" "\n" < "/proc/$pid/cmdline" | grep -qxF -- "$1"; then state=alive; return 0; fi
+  if kill -0 "$pid" 2>/dev/null; then
+    names_argument "$pid" "$1"
+    case $? in
+      0) state=alive; return 0;;
+      2) case $start in ''|0*|*[!0-9]*|?????????????*) ;; *) if [ "$now" -lt $((start + ${String(START_GRACE_SECONDS)})) ]; then state=none; return 0; fi;; esac;;
+    esac
+  fi
   if [ ! -f "$1/reviewers" ] || [ -L "$1/reviewers" ]; then return 0; fi
   while read -r group born; do
     case $group in ''|0*|1|*[!0-9]*|???????????*) continue;; esac
