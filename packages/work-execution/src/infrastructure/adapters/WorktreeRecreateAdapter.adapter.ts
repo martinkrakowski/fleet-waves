@@ -13,6 +13,8 @@
  * check (GCPARK1b amendment 9); these two add a toplevel and config check.
  */
 
+import { randomUUID } from 'node:crypto';
+
 import type { CommandExecutorPort, CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { WorktreeRecreatePort } from "../../application/ports/out/WorktreeRecreatePort.out-port.js";
 import { PARK_PATCH_SUFFIX } from '../../application/use-cases/advance-lane-run/park-preserve.js';
@@ -62,6 +64,15 @@ interface AddWorktreeRequest {
   readonly worktreePath: string;
   readonly branchName: string;
   readonly commit: string;
+  readonly recordedHost: AttemptRunnerRecord;
+}
+
+interface RecreateRequest {
+  readonly clonePath: string;
+  readonly worktreeRoot: string;
+  readonly worktreePath: string;
+  readonly branchName: string;
+  readonly expectedHead: string;
   readonly recordedHost: AttemptRunnerRecord;
 }
 
@@ -162,6 +173,19 @@ const nulList = (stdout: string): string[] => stdout.split('\0').filter((entry) 
 function numstatPaths(stdout: string): string[] | null {
   const paths = nulList(stdout).map((record) => NUMSTAT_RECORD.exec(record)?.[1]);
   return paths.every((entry): entry is string => entry !== undefined) ? paths : null;
+}
+const succeeded = (result: CommandRunResult): boolean => result.exitCode === 0 && result.error === undefined;
+/** Exit 1 is git's own "no"; any other failure is no answer. */
+const answeredNo = (result: CommandRunResult): false | null => (result.exitCode === 1 && result.error === undefined ? false : null);
+/** One porcelain status record: two status columns, a space and a path. */
+const STATUS_RECORD = /^[ MADRCUT?!]{2} [\s\S]+$/;
+/** The records of a `status --porcelain=v1 -z` answer, or null when it is not one: every record ends with a NUL. */
+function statusRecords(stdout: string): string[] | null {
+  if (stdout === '') {
+    return [];
+  }
+  const records = stdout.split('\0');
+  return records.pop() === '' && records.every((record) => STATUS_RECORD.test(record)) ? records : null;
 }
 const INSTALL_ARGV = (path: string): string[] => [
   'sh',
@@ -270,44 +294,105 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
     }
   }
 
-  async createWorktreeFromRef(request: {
-    readonly clonePath: string;
-    readonly worktreeRoot: string;
-    readonly worktreePath: string;
-    readonly branchName: string;
-    readonly expectedHead: string;
-    readonly recordedHost: AttemptRunnerRecord;
-  }): Promise<{ readonly outcome: 'recreated' } | Refused | Unknown> {
+  /**
+   * Create the worktree on `branchName` at `expectedHead`, never moving the ref. A path that is already there is
+   * refused (`path-exists`), unless `adoptExisting` is set and it is this clone's own worktree on that branch at that
+   * commit: then it is taken as it is. With `adoptExisting` the answer also says whether the status lists nothing.
+   */
+  async createWorktreeFromRef(
+    request: RecreateRequest & { readonly adoptExisting?: true },
+  ): Promise<{ readonly outcome: 'recreated'; readonly clean?: boolean } | Refused | Unknown> {
     try {
-      const { clonePath, worktreeRoot, worktreePath, branchName, expectedHead, recordedHost } = request;
-      const prepared = await this.prepareAdd(
-        { clonePath, worktreeRoot, worktreePath, branchName, commit: expectedHead, recordedHost },
-        'existing',
-      );
-      if (prepared.outcome !== 'ready') {
-        return prepared;
+      const created = await this.createWorktree(request);
+      if (request.adoptExisting !== true) {
+        return created;
       }
-      const { executor } = prepared;
-      const head = await this.refHead(executor, clonePath, branchName);
-      if (head.outcome !== 'read') {
-        return head;
+      const executor = this.executorFor(request.recordedHost);
+      if (executor === null) {
+        return unknown('host-unresolved');
       }
-      if (head.headSha !== expectedHead) {
-        return refused('head-mismatch');
+      const exists = created.outcome === 'refused' && created.reason === 'path-exists';
+      const held = exists ? await this.adoptWorktree(executor, request) : created;
+      if (held.outcome !== 'recreated') {
+        return held;
       }
-      const add = await executor.run(pinnedLocalGitArgv(clonePath, ['worktree', 'add', '--', worktreePath, branchName]), {
-        timeoutMs: GIT_TIMEOUT_MS,
-      });
-      if (unanswered(add)) {
-        return unknown('worktree-add-unanswered');
-      }
-      if (add.exitCode !== 0) {
-        return refused('git-refused');
-      }
-      return await this.verifyNewWorktree(executor, worktreePath, branchName, expectedHead, 'recreated');
+      const listed = await this.readStatusRecords(executor, request.worktreePath);
+      return listed === null ? unknown('status-unanswered') : { outcome: 'recreated', clean: listed.length === 0 };
     } catch {
       return unknown('create-failed');
     }
+  }
+
+  private async createWorktree(request: RecreateRequest): Promise<{ readonly outcome: 'recreated' } | Refused | Unknown> {
+    const { clonePath, worktreeRoot, worktreePath, branchName, expectedHead, recordedHost } = request;
+    const prepared = await this.prepareAdd(
+      { clonePath, worktreeRoot, worktreePath, branchName, commit: expectedHead, recordedHost },
+      'existing',
+    );
+    if (prepared.outcome !== 'ready') {
+      return prepared;
+    }
+    const { executor } = prepared;
+    const head = await this.refHead(executor, clonePath, branchName);
+    if (head.outcome !== 'read') {
+      return head;
+    }
+    if (head.headSha !== expectedHead) {
+      return refused('head-mismatch');
+    }
+    const add = await executor.run(pinnedLocalGitArgv(clonePath, ['worktree', 'add', '--', worktreePath, branchName]), {
+      timeoutMs: GIT_TIMEOUT_MS,
+    });
+    if (unanswered(add)) {
+      return unknown('worktree-add-unanswered');
+    }
+    if (add.exitCode !== 0) {
+      return refused('git-refused');
+    }
+    return await this.verifyNewWorktree(executor, worktreePath, branchName, expectedHead, 'recreated');
+  }
+
+  /** The existing path must be a linked worktree of this clone, not reached through a link. Only reads. */
+  private async adoptWorktree(
+    executor: CommandExecutorPort,
+    { clonePath, worktreePath, branchName, expectedHead }: RecreateRequest,
+  ): Promise<{ readonly outcome: 'recreated' } | Refused | Unknown> {
+    const parent = await resolvePhysicalPath(executor, dirnameOf(worktreePath), PROBE_TIMEOUT_MS);
+    const physical = await resolvePhysicalPath(executor, worktreePath, PROBE_TIMEOUT_MS);
+    if (parent === null || physical !== parent + '/' + basenameOf(worktreePath)) {
+      return refused('path-not-physical');
+    }
+    const foreign = await this.checkSharesClone(executor, clonePath, worktreePath);
+    if (foreign !== null) {
+      return foreign;
+    }
+    const checked = await this.checkWorktree(executor, worktreePath);
+    return checked ?? (await this.verifyNewWorktree(executor, worktreePath, branchName, expectedHead, 'recreated'));
+  }
+
+  /** The worktree's shared git folder must be the clone's. For a linked worktree git prints it as an absolute path. */
+  private async checkSharesClone(
+    executor: CommandExecutorPort,
+    clonePath: string,
+    worktreePath: string,
+  ): Promise<null | Refused | Unknown> {
+    const folders: string[] = [];
+    for (const [path, question] of [[worktreePath, '--git-common-dir'], [clonePath, '--absolute-git-dir']] as const) {
+      const answer = await executor.run(pinnedLocalGitArgv(path, ['rev-parse', question]), { timeoutMs: GIT_TIMEOUT_MS });
+      if (unanswered(answer)) {
+        return unknown('common-dir-unanswered');
+      }
+      const folder = answer.stdout.trim();
+      if (answer.exitCode !== 0 || !isCleanAbsolutePath(folder)) {
+        return refused('not-this-clones-worktree');
+      }
+      const physical = await resolvePhysicalPath(executor, folder, PROBE_TIMEOUT_MS);
+      if (physical === null) {
+        return unknown('common-dir-unanswered');
+      }
+      folders.push(physical);
+    }
+    return folders[0] === folders[1] ? null : refused('not-this-clones-worktree');
   }
 
   async createWorktreeOnNewBranch(request: {
@@ -508,6 +593,101 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
   }
 
   /**
+   * `applySavedPatch` that can be repeated: a tree that already holds the patch is left as it is and answered
+   * `applied`. The forward patch is tried only on a tree whose status lists nothing, because a patch can fit twice.
+   *
+   * Assumption: one call at a time per worktree. The recreate steps run serialised under the conductor's lock; this
+   * method takes none of its own, so two overlapping calls could both see a clean tree.
+   */
+  async ensureSavedPatch(request: SavedPatchRequest): Promise<{ readonly outcome: 'applied' } | Refused | Unknown> {
+    try {
+      const opened = await this.openSavedPatch(request);
+      if (opened.outcome !== 'open') {
+        return opened;
+      }
+      const listed = await this.readStatusRecords(opened.executor, request.worktreePath);
+      if (listed === null) {
+        return unknown('status-unanswered');
+      }
+      if (listed.length === 0) {
+        const applied = await this.applySavedPatch(request);
+        // An ignored file is not in the status, so a clean tree can hold the patch too.
+        if (applied.outcome !== 'refused' || applied.reason !== 'patch-does-not-apply') {
+          return applied;
+        }
+      }
+      const present = await this.patchIsPresent(opened.executor, request);
+      if (present === null) {
+        return unknown('patch-state-unread');
+      }
+      return present ? { outcome: 'applied' } : refused('patch-does-not-apply');
+    } catch {
+      return unknown('apply-failed');
+    }
+  }
+
+  /**
+   * Whether every file the patch names is the commit's file plus the patch, or null without an answer. A reverse
+   * check alone proves less: an unrelated edit with the same lines passes it too. The files are read into an index
+   * of its own, the patch is taken out there, and the rest must equal the commit. The worktree and its index are
+   * not written. The index lives in a folder this method names and makes; `mkdir` refuses a name that is taken, and
+   * only that folder is removed. No path that came from output is ever removed.
+   */
+  private async patchIsPresent(executor: CommandExecutorPort, { worktreePath, patchPath }: SavedPatchRequest): Promise<boolean | null> {
+    const paths = await this.patchPaths(executor, { worktreePath, patchPath });
+    if (paths === null) {
+      return null;
+    }
+    const folder = `${dirnameOf(patchPath)}/.fleet-index-${randomUUID()}`;
+    const made = await executor.run(['mkdir', '-m', '700', '--', folder], { timeoutMs: GIT_TIMEOUT_MS });
+    if (!succeeded(made)) {
+      return null;
+    }
+    try {
+      const onIndex = (args: string[], options: { readonly input?: string } = {}) =>
+        executor.run(
+          ['env', `GIT_INDEX_FILE=${folder}/index`, ...pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, ...args]).slice(1)],
+          { timeoutMs: GIT_TIMEOUT_MS, ...options },
+        );
+      if (!succeeded(await onIndex(['read-tree', 'HEAD']))) {
+        return null;
+      }
+      const input = paths.map((path) => `${path}\0`).join('');
+      if (!succeeded(await onIndex(['update-index', '--add', '--remove', '-z', '--stdin'], { input }))) {
+        return null;
+      }
+      const reversed = await onIndex(['apply', '--cached', '-R', '--', patchPath]);
+      if (!succeeded(reversed)) {
+        return answeredNo(reversed);
+      }
+      const compared = await onIndex(['diff', '--cached', '--quiet', 'HEAD']);
+      return succeeded(compared) || answeredNo(compared);
+    } finally {
+      await executor.run(['rm', '-rf', '--', folder], { timeoutMs: GIT_TIMEOUT_MS });
+    }
+  }
+
+  /** The paths a saved patch names, or null without an answer. A renamed file: the reverse patch names the old path. */
+  private async patchPaths(
+    executor: CommandExecutorPort,
+    { worktreePath, patchPath }: Pick<SavedPatchRequest, 'worktreePath' | 'patchPath'>,
+  ): Promise<string[] | null> {
+    const paths: string[] = [];
+    for (const direction of [[], ['-R']]) {
+      const numstat = await executor.run(
+        pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, 'apply', '--numstat', '-z', ...direction, '--', patchPath]),
+        { timeoutMs: GIT_TIMEOUT_MS },
+      );
+      const named = succeeded(numstat) ? numstatPaths(numstat.stdout) : null;
+      if (named === null) {
+        return null;
+      }
+      paths.push(...named);
+    }
+    return paths;
+  }
+
+  /**
    * Take exactly the edits of a saved patch out of the worktree, new files included. git checks every file against the
    * patch first and changes nothing when one differs, so an edit or a file the patch does not hold is never lost. The
    * index is then set to HEAD (no file is written), so staged edits do not linger in it. Before any of that the
@@ -553,22 +733,10 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
    */
   private async stagedDifference(executor: CommandExecutorPort, worktreePath: string): Promise<'none' | 'present' | 'unknown'> {
     try {
-      const status = await executor.run(
-        pinnedLocalGitArgv(worktreePath, [
-          ...RECOVERY_GIT_CONFIG,
-          '--no-optional-locks',
-          'status',
-          '--porcelain=v1',
-          '-z',
-          '--no-renames',
-          '--untracked-files=all',
-        ]),
-        { timeoutMs: GIT_TIMEOUT_MS },
-      );
-      if (status.exitCode !== 0 || status.error !== undefined) {
+      const listed = await this.readStatusRecords(executor, worktreePath);
+      if (listed === null) {
         return 'unknown';
       }
-      const listed = nulList(status.stdout);
       const paths = listed.map((record) => record.slice(3));
       // An untracked file has nothing staged: its two columns say only that it is new.
       const records = listed.filter((record) => !record.startsWith('??'));
@@ -590,6 +758,23 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
     } catch {
       return 'unknown';
     }
+  }
+
+  /** One status read, which leaves the index as it is, or null when there is no answer that is a list of records. */
+  private async readStatusRecords(executor: CommandExecutorPort, worktreePath: string): Promise<string[] | null> {
+    const status = await executor.run(
+      pinnedLocalGitArgv(worktreePath, [
+        ...RECOVERY_GIT_CONFIG,
+        '--no-optional-locks',
+        'status',
+        '--porcelain=v1',
+        '-z',
+        '--no-renames',
+        '--untracked-files=all',
+      ]),
+      { timeoutMs: GIT_TIMEOUT_MS },
+    );
+    return succeeded(status) ? statusRecords(status.stdout) : null;
   }
 
   /** `present` when one of the paths names, in its attributes, a filter driver that is configured. */

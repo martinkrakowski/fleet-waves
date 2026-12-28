@@ -1,17 +1,21 @@
 import { describe, expect, it } from 'vitest';
 
 import {
-  BRIEF_TEXT_MAX_CHARS,
   BRIEF_TEST_WARNINGS_MAX,
+  BRIEF_TEXT_MAX_CHARS,
   REQUIRED_TEST_TITLES_MAX,
   TEST_TITLE_MAX_CHARS,
   UNIT_ID_MAX_CHARS,
   changedModulesOf,
   isTestFile,
+  namesRealCommandRun,
+  realCommandWarnings,
   requiredTestTitlesOf,
+  startsOwnCommand,
   unitIdOf,
   unlistedTestWarnings,
 } from '../brief-test-references.js';
+import type { CommandCheckEntry } from '../brief-test-references.js';
 
 describe('brief test references', () => {
   it('counts a file under __tests__ only when it is TypeScript', () => {
@@ -150,5 +154,95 @@ describe('brief test references', () => {
   it('reads a line that opens and ends a code span as text, not as a fence', () => {
     const brief = '# QA-3: fact\n\n```inline```\n\n## Required Test Titles\n\n- `first title`\n';
     expect(requiredTestTitlesOf(brief)).toEqual(['first title']);
+  });
+});
+
+describe('runs of the own program', () => {
+  const entry = (path: string, kind: CommandCheckEntry['kind'], text: string): CommandCheckEntry =>
+    ({ path, kind, text });
+  /** The shape of a real composition file of this repository: an argument list with the entry file. */
+  const runnerText = [
+    "import { execFile } from 'node:child_process';",
+    "const cliArgv = [process.execPath, fileURLToPath(new URL('../bin.js', import.meta.url)), '--state-dir', dir];",
+    'execFile(cliArgv[0]!, cliArgv);',
+  ].join('\n');
+  const plainTitles = ['alpha behaviour holds'] as const;
+
+  it('warns when an owned file starts the built program and no title names a run of it', () => {
+    const entries = [
+      entry('packages/x/src/runner.ts', 'blob', runnerText),
+      entry('packages/x/src/plain.ts', 'blob', 'export {};\n'),
+      entry('packages/x/src/runner.test.ts', 'blob', runnerText),
+      entry('packages/x/notes.md', 'blob', runnerText),
+    ];
+    expect(realCommandWarnings(entries, [...plainTitles])).toEqual([
+      'real-command-not-tested: packages/x/src/runner.ts',
+    ]);
+    for (const notCounting of ['really commands the runner', 'starts the program for real', 'builtins of the command']) {
+      expect(namesRealCommandRun(notCounting)).toBe(false);
+    }
+  });
+
+  it('adds no such warning when a title names a run of the real command', () => {
+    const entries = [entry('packages/x/src/runner.ts', 'blob', runnerText)];
+    for (const title of ['runs the real command', 'Runs The Built CLI', 'starts the REAL program']) {
+      expect(namesRealCommandRun(title)).toBe(true);
+      expect(realCommandWarnings(entries, [title])).toEqual([]);
+    }
+    expect(realCommandWarnings(entries, ['alpha behaviour holds', 'runs the real command'])).toEqual([]);
+    expect(realCommandWarnings(entries, [...plainTitles])).toEqual([
+      'real-command-not-tested: packages/x/src/runner.ts',
+    ]);
+  });
+
+  it('does not judge a mention in a comment', () => {
+    const commented = [
+      '// spawn(ctl, cliArgv) would start bin.js here',
+      '/* const cliPath = join(root, "bin.js"); execFile(cliPath); */',
+      'export {};',
+    ].join('\n');
+    expect(startsOwnCommand(commented)).toBe(false);
+    expect(realCommandWarnings([entry('src/a.ts', 'blob', commented)], [...plainTitles])).toEqual([]);
+    expect(startsOwnCommand(`${commented}\n${runnerText}`)).toBe(true);
+  });
+
+  it('holds quotes open, so a slash pair inside a string starts no comment', () => {
+    const address = "const where = 'https://host/a//b'; execFile('bin.js');\nexport {};\n";
+    expect(startsOwnCommand(address)).toBe(true);
+    expect(realCommandWarnings([entry('src/a.ts', 'blob', address)], [...plainTitles])).toEqual([
+      'real-command-not-tested: src/a.ts',
+    ]);
+    const blocked = "const where = 'https://host/a//b'; /* the rest was advice */\nexport {};\n";
+    expect(startsOwnCommand(blocked)).toBe(false);
+  });
+
+  it('gives the named warning for an unreadable or oversized file, none for absent and tree entries', () => {
+    const entries = [
+      entry('packages/x/src/gone.ts', 'absent', ''),
+      entry('packages/x/src/folder.ts', 'tree', ''),
+      entry('packages/x/src/lost.ts', 'unreadable', ''),
+      entry('packages/x/src/huge.ts', 'oversized', ''),
+    ];
+    expect(realCommandWarnings(entries, [...plainTitles])).toEqual([
+      'real-command-check-unreadable: packages/x/src/lost.ts',
+      'real-command-check-unreadable: packages/x/src/huge.ts',
+    ]);
+  });
+
+  it('says nothing without titles and stops at the warning cap', () => {
+    const entries = [entry('packages/x/src/runner.ts', 'blob', runnerText)];
+    expect(realCommandWarnings(entries, null)).toEqual([]);
+    expect(realCommandWarnings(entries, [])).toEqual([]);
+    const many = Array.from({ length: BRIEF_TEST_WARNINGS_MAX + 5 }, (_, index) =>
+      entry(`packages/x/src/r${String(index).padStart(2, '0')}.ts`, 'blob', runnerText));
+    expect(realCommandWarnings(many, [...plainTitles])).toHaveLength(BRIEF_TEST_WARNINGS_MAX);
+  });
+
+  it('treats reserved words in a file text and in titles as plain words', () => {
+    const text = "const __proto__ = 'bin.js';\nspawn(__proto__, ['x']);\n";
+    expect(realCommandWarnings([entry('src/a.ts', 'blob', text)], ['constructor', 'prototype', '__proto__']))
+      .toEqual(['real-command-not-tested: src/a.ts']);
+    expect(realCommandWarnings([entry('src/a.ts', 'blob', 'export {};\n')], ['constructor', 'prototype', '__proto__']))
+      .toEqual([]);
   });
 });
