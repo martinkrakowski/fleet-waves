@@ -247,13 +247,13 @@ function answerWithThrowingGetter(): unknown {
   });
 }
 
-/** An empty-looking answer whose `ownKeys` reflection throws. */
-function proxyWhoseOwnKeysThrow(): unknown {
+/** A valid start behind a proxy whose descriptor trap throws. */
+function proxyWhoseDescriptorsThrow(): unknown {
   return new Proxy(
-    {},
+    { ...STARTED },
     {
-      ownKeys(): never {
-        throw new Error('the ownKeys trap refused');
+      getOwnPropertyDescriptor(): never {
+        throw new Error('the descriptor trap refused');
       },
     },
   );
@@ -292,7 +292,7 @@ describe('a waiting run and the late result of its start', () => {
       ['a refusal without a reason', { outcome: 'refused' }],
       ['an unavailable runner with a reason of another type', { outcome: 'runner-unavailable', reason: 7 }],
       ['a hostile answer with a throwing getter', answerWithThrowingGetter()],
-      ['a hostile answer behind a throwing proxy', proxyWhoseOwnKeysThrow()],
+      ['a hostile answer behind a throwing proxy', proxyWhoseDescriptorsThrow()],
       ['a sparse array answer', sparseAnswer()],
     ];
     for (const [name, answer] of answers) {
@@ -385,10 +385,9 @@ describe('a waiting run and the late result of its start', () => {
     const harness = await makeHarness({
       attempt: { runner: RECORDED_RUNNER },
       late: { answer: { ...STARTED, runner: { ...RECORDED_RUNNER, host: 'other-host' } } },
-      worktree: { state: 'unknown', reason: 'the worktree could not be read' },
     });
 
-    // The fact gathering reconciles nothing, exactly as the reconcile refuses the answer.
+    // The worktree is idle, so an accepted answer would settle the attempt.
     await expectUntouchedWait(harness, 'facts');
     const result = await harness.reconcile.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: minuteIso(1) });
     expect(result.outcome, 'reconcile').toBe('unknown');
@@ -400,7 +399,6 @@ describe('a waiting run and the late result of its start', () => {
     const harness = await makeHarness({
       attempt: { runner: RECORDED_RUNNER },
       late: { answer: { ...STARTED, runner: { kind: 'invalid' } } },
-      worktree: { state: 'unknown', reason: 'the worktree could not be read' },
     });
 
     await expectUntouchedWait(harness, 'facts');
@@ -413,7 +411,6 @@ describe('a waiting run and the late result of its start', () => {
   it('rejects a late-start answer with an undeclared reasonClass in both facts and reconcile', async () => {
     const harness = await makeHarness({
       late: { answer: { outcome: 'refused', reason: 'no', reasonClass: 'not-a-class' } },
-      worktree: { state: 'unknown', reason: 'the worktree could not be read' },
     });
 
     await expectUntouchedWait(harness, 'facts');
@@ -427,16 +424,21 @@ describe('a waiting run and the late result of its start', () => {
     const harness = await makeHarness({
       late: { answer: STARTED },
       uncertainDispatch: false,
-      worktree: { state: 'unknown', reason: 'the worktree could not be read' },
     });
 
     // The journal gate comes before the reader: no pass asks it or reconciles.
     await expectUntouchedWait(harness, 'no uncertain dispatch entry');
     expect(harness.asked).toEqual([]);
-    // The reconcile is not asked either and establishes nothing.
+    // The reconcile does not ask the reader either and ends exactly as one without a reader does.
     const result = await harness.reconcile.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: minuteIso(1) });
-    expect(result.outcome, 'reconcile').toBe('unknown');
-    const { attempt } = await harness.stored();
-    expect(attempt, 'reconcile').toMatchObject({ state: 'reconciling', sessionId: null });
+    const plain = await makeHarness({ uncertainDispatch: false });
+    const plainResult = await plain.reconcile.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: minuteIso(1) });
+    expect(harness.asked, 'reconcile').toEqual([]);
+    expect(result, 'reconcile').toEqual(plainResult);
+    const { attempt, attemptEntries } = await harness.stored();
+    const expected = await plain.stored();
+    expect(attempt, 'reconcile').toEqual(expected.attempt);
+    expect(attempt, 'reconcile').toMatchObject({ sessionId: null });
+    expect(attemptEntries, 'reconcile').toEqual(expected.attemptEntries);
   });
 });

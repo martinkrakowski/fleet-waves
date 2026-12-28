@@ -184,7 +184,7 @@ function isRunnerHostName(value: unknown): value is string {
   return typeof value === 'string' && isValidHostName(value);
 }
 
-/** The longest session id a late answer may name. */
+/** The longest session id a late answer may name; a settled start is not bound by it. */
 const LATE_START_SESSION_ID_MAX = 128;
 
 /** The declared own data fields of a late-start answer, in fixed order. */
@@ -295,11 +295,12 @@ function isBoundedLateReason(value: unknown): value is string {
 
 /**
  * The reader's answer as a typed start result, or `null` when the answer is
- * not one: a missing or wrong-typed field, a start without a bounded session
- * id, a runner block that is not a runner record, or a stop reason that is not
- * one. Reasons are bounded by `AGY_LANE_JOB_REASON_MAX` and session ids by
- * `LATE_START_SESSION_ID_MAX`, so no oversized value enters a record or a
- * journal. Malformed usage alone never costs the start: it is read as a stored
+ * not one: a missing or wrong-typed field, a start without a session id, a
+ * runner block that is not a runner record, or a stop reason that is not one.
+ * Reasons are bounded by `AGY_LANE_JOB_REASON_MAX`, so no oversized reason
+ * enters a record or a journal. A session id is not bounded here, because a
+ * settled start is read here too and names its lane job after the attempt;
+ * `definiteLateStartForAttempt` bounds it for a late answer. Malformed usage alone never costs the start: it is read as a stored
  * attempt's is, so a bad number is `null` and a block that is no record is
  * absent. Only the declared own data fields are read, never an accessor or a
  * further key; a refusal is always a typed `null`, never a named error.
@@ -311,11 +312,7 @@ function lateStartAnswer(value: unknown): StartRunnerSessionResult | null {
   }
   if (answer['outcome'] === 'started') {
     const sessionId = answer['sessionId'];
-    if (
-      typeof sessionId !== 'string' ||
-      sessionId.length === 0 ||
-      sessionId.length > LATE_START_SESSION_ID_MAX
-    ) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) {
       return null;
     }
     const usage = readAgyRunUsage(answer['usage']);
@@ -520,8 +517,9 @@ function isSettledLateStart(result: StartRunnerSessionResult | null): result is 
 /**
  * The definite result of a late start, or `null` when the reader's answer is
  * none: not a plain-data object, a malformed one, an unresolved `unknown` or
- * `blocked` one, or a start that names another host than the one the attempt
- * recorded at its dispatch. The one validator both `ReconcileAttemptUseCase`
+ * `blocked` one, a start whose session id is longer than
+ * `LATE_START_SESSION_ID_MAX`, or a start that names another host than the one
+ * the attempt recorded at its dispatch. The one validator both `ReconcileAttemptUseCase`
  * and the lane-run fact gathering use, so both refuse exactly the same
  * answers; nothing else validates a late answer. Every refusal is a typed
  * `null` and never a named error: a hostile answer (a throwing getter, a
@@ -535,6 +533,9 @@ export function definiteLateStartForAttempt(
   try {
     const late = lateStartAnswer(answer);
     if (!isSettledLateStart(late) || namesAnotherHost(late, attemptRunner)) {
+      return null;
+    }
+    if (late.outcome === 'started' && late.sessionId.length > LATE_START_SESSION_ID_MAX) {
       return null;
     }
     return late;

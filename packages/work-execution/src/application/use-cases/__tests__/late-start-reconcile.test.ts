@@ -228,13 +228,13 @@ function throwingGetterAnswer(): unknown {
   });
 }
 
-/** An empty-looking answer whose `ownKeys` reflection throws. */
-function proxyWhoseOwnKeysThrow(): unknown {
+/** A valid start behind a proxy whose prototype trap throws. */
+function proxyWhosePrototypeThrows(): unknown {
   return new Proxy(
-    {},
+    { ...LATE_START },
     {
-      ownKeys(): never {
-        throw new Error('the ownKeys trap refused');
+      getPrototypeOf(): never {
+        throw new Error('the prototype trap refused');
       },
     },
   );
@@ -450,7 +450,7 @@ describe('the late start of an uncertain dispatch', () => {
     );
     await expectAsWithoutReader([
       ['an own outcome getter that throws', throwingGetterAnswer()],
-      ['a proxy whose ownKeys reflection throws', proxyWhoseOwnKeysThrow()],
+      ['a proxy whose prototype trap throws', proxyWhosePrototypeThrows()],
       ['a proxy whose descriptor trap throws', descriptorProxy],
       ['a sparse array', sparse],
     ]);
