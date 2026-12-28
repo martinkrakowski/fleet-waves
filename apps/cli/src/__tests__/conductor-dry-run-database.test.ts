@@ -309,6 +309,53 @@ function seedSourceDatabase(directory: string, bodyBytes: number): string {
   return source;
 }
 
+/** The bytes SQLite writes at the head of every journal; a journal that starts with them is hot. */
+const JOURNAL_MAGIC = Buffer.from([0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+/** The size of the journal header that stands before the first page image. */
+const JOURNAL_HEADER_SIZE = 512;
+/** The sector size the journal header names. */
+const JOURNAL_SECTOR_SIZE = 512;
+
+/** SQLite's journal checksum: the nonce plus every two-hundredth byte from the end of the page. */
+function journalChecksum(page: Buffer, nonce: number): number {
+  let sum = nonce >>> 0;
+  for (let index = page.length - 200; index > 0; index -= 200) {
+    sum = (sum + (page[index] ?? 0)) >>> 0;
+  }
+  return sum >>> 0;
+}
+
+/**
+ * The hot rollback journal a writer leaves behind when it dies in the middle of a transaction:
+ * the magic that marks the journal as hot, and the page image that the interrupted transaction
+ * would roll back to. A read-write open of the database replays it and rewrites the database.
+ */
+function hotRollbackJournal(database: Buffer, nonce: number): Buffer {
+  const pageSize = database.readUInt16BE(16) === 1 ? 65536 : database.readUInt16BE(16);
+  const page = Buffer.from(database.subarray(0, pageSize));
+  // The change the replay would leave in the database: the page's own change counter.
+  page.writeUInt32BE(page.readUInt32BE(24) + 1, 24);
+  const header = Buffer.alloc(JOURNAL_HEADER_SIZE);
+  JOURNAL_MAGIC.copy(header, 0); // the bytes that mark the journal as hot
+  header.writeUInt32BE(1, 8); // the number of page records that follow
+  header.writeUInt32BE(nonce, 12); // the nonce the page checksum is built from
+  header.writeUInt32BE(database.readUInt32BE(28), 16); // the size of the database in pages
+  header.writeUInt32BE(JOURNAL_SECTOR_SIZE, 20); // the sector size of the writer
+  header.writeUInt32BE(pageSize, 24); // the page size of the records that follow
+  const record = Buffer.alloc(4 + pageSize + 4);
+  record.writeUInt32BE(1, 0); // the number of the page the record holds
+  page.copy(record, 4);
+  record.writeUInt32BE(journalChecksum(page, nonce), 4 + pageSize);
+  return Buffer.concat([header, record]);
+}
+
+/** Switches one database to the rollback-journal mode, the mode a hot journal belongs to. */
+function useRollbackJournal(databasePath: string): void {
+  const connection = openStateConnection({ filePath: databasePath, create: false });
+  connection.exec('PRAGMA journal_mode = DELETE');
+  connection.close();
+}
+
 /**
  * A connection whose two check statements answer with the given values; every other path is
  * opened for real, so the copy itself still runs against a real database.
@@ -483,6 +530,30 @@ describe('conductor run --dry-run copies a moved attempt store', { timeout: 60_0
     expect(readFileSync(join(dir, DATABASE), 'utf8')).toBe('not a database '.repeat(600));
   });
 
+  it('a dry run stops with the copy message when the source holds a hot rollback journal', async () => {
+    const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
+    await seedSwitchedState(runtime, dir);
+    await seedRun(runtime);
+    const database = join(dir, DATABASE);
+    useRollbackJournal(database);
+    const before = readFileSync(database);
+    const journalPath = `${database}-journal`;
+    writeFileSync(journalPath, hotRollbackJournal(before, 0x0badc0de));
+    const journal = readFileSync(journalPath);
+    const scratchBefore = dryRunScratchDirs();
+
+    const result = await runDryRun(runtime, { stateDir: dir, sleep: async () => undefined });
+
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe('');
+    expect(result.stderr.split('\n')[0]).toBe(COPY_REFUSED);
+    expect(result.stderr).not.toContain(dir);
+    expect(dryRunScratchDirs()).toEqual(scratchBefore);
+    // The real store keeps its rows and its journal: the dry run rolled nothing back.
+    expect(readFileSync(database).equals(before)).toBe(true);
+    expect(readFileSync(journalPath).equals(journal)).toBe(true);
+  });
+
   it('a dry run without a marker opens no database', async () => {
     const runtime = createFleetCliRuntime({ stateDir: dir, runSubprocess: throwingRunSubprocess });
     await runtime.execution.attemptRepository.saveAttempt(ATTEMPT);
@@ -565,6 +636,24 @@ describe('conductor run --dry-run copies a moved attempt store', { timeout: 60_0
     expect(readFileSync(source)[19]).toBe(1);
     expect(existsSync(`${source}-wal`)).toBe(false);
     expect(existsSync(`${source}-shm`)).toBe(false);
+  });
+
+  it('a database copy refuses a hot rollback journal and leaves the source and its journal alone', async () => {
+    const source = seedSourceDatabase(dir, 16);
+    useRollbackJournal(source);
+    const before = readFileSync(source);
+    const journalPath = `${source}-journal`;
+    writeFileSync(journalPath, hotRollbackJournal(before, 0x1234abcd));
+    const journal = readFileSync(journalPath);
+    const target = join(dir, 'copy.db');
+
+    const result = await copyStateDatabase(source, target);
+
+    expect(result).toEqual({ outcome: 'refused', reason: 'source-hot-journal' });
+    expect(existsSync(target)).toBe(false);
+    // Neither the database nor its journal changed: no recovery ran on the source.
+    expect(readFileSync(source).equals(before)).toBe(true);
+    expect(readFileSync(journalPath).equals(journal)).toBe(true);
   });
 
   it('a database copy refuses a missing source and an empty source', async () => {

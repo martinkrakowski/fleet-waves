@@ -8,8 +8,9 @@
  * `copyStateDatabase` makes one such copy at a path the caller names, for a caller that needs
  * the database beside another file and not in the state directory's own backup folder.
  *
- * Besides the state database wrapper, this is the one other direct user of the connection that
- * `openStateConnection` returns. It runs no statement of its own on the source.
+ * That copy reads its source through a read-only connection of its own: a read-write connection
+ * would replay a hot rollback journal, and the rollback would rewrite the database and the
+ * journal the caller reads. A source that holds such a journal is refused instead.
  */
 
 import {
@@ -61,6 +62,7 @@ export type StateBackupRefusal =
 export type StateDatabaseCopyRefusal =
   | StateDatabaseReason
   | 'source-empty'
+  | 'source-hot-journal'
   | 'target-exists'
   | 'copy-failed'
   | 'check-failed';
@@ -384,6 +386,9 @@ const SOURCE_OPEN_FLAGS =
   fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
 const SOURCE_BUSY_TIMEOUT_MS = 10_000;
 const REQUIRED_SOURCE_MODE = 0o600;
+const SQLITE_ERROR_CODE = 'ERR_SQLITE_ERROR';
+/** SQLite's answer when a hot rollback journal would have to be replayed to open the source. */
+const SQLITE_READONLY_ROLLBACK = 776;
 
 function closeFdQuietly(fd: number): void {
   try {
@@ -393,7 +398,22 @@ function closeFdQuietly(fd: number): void {
   }
 }
 
+/**
+ * True when SQLite refused the source because it holds a hot rollback journal: only a write
+ * could replay that journal, and a copy never writes to the source.
+ */
+function isHotJournalRefusal(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false;
+  const candidate = error as { code?: unknown; errcode?: unknown };
+  return candidate.code === SQLITE_ERROR_CODE && candidate.errcode === SQLITE_READONLY_ROLLBACK;
+}
+
+/**
+ * The refusal an SQLite error names, or the error itself when it names none. A hot rollback
+ * journal is left as it is: the caller answers that one with its own reason.
+ */
 function refusalFrom(error: unknown, source: string): unknown {
+  if (isHotJournalRefusal(error)) return error;
   const reason = stateDatabaseReasonOf(error);
   return reason === null ? error : new StateDatabaseRefusedError(reason, source);
 }
@@ -434,8 +454,9 @@ function checkSourceSchema(connection: DatabaseSync, source: string): void {
 }
 
 /**
- * Opens the source for a copy without switching its journal mode: a DELETE-mode database must
- * stay DELETE mode, so nothing is written to it before SQLite's backup reads its rows.
+ * Opens the source for a copy without writing to it and without switching its journal mode: a
+ * DELETE-mode database must stay DELETE mode, and a read-only connection never replays a hot
+ * rollback journal, so neither the database nor its journal is changed by the copy.
  */
 function openSourceForCopy(sqlite: NodeSqlite, source: string): DatabaseSync {
   const fd = openSourceFd(source);
@@ -443,7 +464,7 @@ function openSourceForCopy(sqlite: NodeSqlite, source: string): DatabaseSync {
   try {
     const anchored = process.platform === 'linux' ? '/proc/self/fd' : '/dev/fd';
     const url = pathToFileURL(`${anchored}/${fd}`);
-    url.search = 'mode=rw';
+    url.search = 'mode=ro';
     connection = new sqlite.DatabaseSync(url, { timeout: SOURCE_BUSY_TIMEOUT_MS });
   } catch (error) {
     closeFdQuietly(fd);
@@ -463,7 +484,8 @@ function openSourceForCopy(sqlite: NodeSqlite, source: string): DatabaseSync {
  * Copies one state database to another path with SQLite's own backup, so the rows that are
  * still in the source's side file travel with it. The target is created exclusively and
  * privately, and the copy is checked before it is answered; a refused copy leaves no target
- * behind. The source is only read: its rows never change.
+ * behind. The source is only read: its rows never change, and a source that holds a hot
+ * rollback journal is refused rather than rolled back.
  */
 export async function copyStateDatabase(
   sourcePath: string,
@@ -489,6 +511,9 @@ export async function copyStateDatabase(
   try {
     connection = open({ filePath: source, create: false });
   } catch (error) {
+    if (isHotJournalRefusal(error)) {
+      return { outcome: 'refused', reason: 'source-hot-journal' };
+    }
     return {
       outcome: 'refused',
       reason: error instanceof StateDatabaseRefusedError ? error.reason : 'copy-failed',
