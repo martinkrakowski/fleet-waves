@@ -7,7 +7,12 @@
  * frees capacity.
  */
 
-import { isSafeSshHost, isValidHostName } from '@fleet/shared';
+import {
+  isSafeSshHost,
+  isValidHostName,
+  readOwnStringDataProperties,
+  readPlainRecord,
+} from '@fleet/shared';
 
 import type {
   ActionJournalEntryRecord,
@@ -94,7 +99,7 @@ const JOURNAL_HISTORY_MAX = 256;
  * snapshotted in O(K) over their own keys.
  */
 async function snapshotAttemptHistory(
-  journal: ExecutionJournalPort,
+  journal: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>,
   attemptId: string,
 ): Promise<Record<string, unknown>[] | null> {
   let rawHistory: unknown;
@@ -123,8 +128,8 @@ async function snapshotAttemptHistory(
   return snapshots;
 }
 
-async function journalHasUncertainSessionlessDispatch(
-  journal: ExecutionJournalPort,
+export async function journalHasUncertainSessionlessDispatch(
+  journal: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>,
   attemptId: string,
 ): Promise<boolean> {
   const snapshots = await snapshotAttemptHistory(journal, attemptId);
@@ -179,15 +184,65 @@ function isRunnerHostName(value: unknown): value is string {
   return typeof value === 'string' && isValidHostName(value);
 }
 
+/** The longest session id a late answer may name; a settled start is not bound by it. */
+const LATE_START_SESSION_ID_MAX = 128;
+
+/** The declared own data fields of a late-start answer, in fixed order. */
+const LATE_START_ANSWER_KEYS = ['outcome', 'sessionId', 'reason', 'reasonClass', 'runner', 'usage'] as const;
+
+/** The declared own data fields of a late-start runner block, in fixed order. */
+const LATE_START_RUNNER_KEYS = [
+  'kind',
+  'remotePort',
+  'host',
+  'hostName',
+  'agent',
+  'model',
+  'variant',
+  'useFreeSeats',
+] as const;
+
+/**
+ * Only the listed own enumerable data fields of a plain, non-array object, or
+ * `null` when the value is not a plain record or any declared field is an
+ * accessor, non-enumerable or a throwing descriptor. Further fields are never
+ * enumerated or copied, so the cost is fixed by the declared key list. A
+ * getter is never invoked and a Proxy trap never throws out of it.
+ */
+function readLateStartFields(value: unknown, keys: readonly string[]): Record<string, unknown> | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return null;
+  }
+  if (!readPlainRecord(value, {}).ok) {
+    return null;
+  }
+  const read = readOwnStringDataProperties(value, keys);
+  if (!read.ok) {
+    return null;
+  }
+  const fields: Record<string, unknown> = Object.create(null);
+  for (const key of keys) {
+    const property = read.properties[key];
+    if (property === undefined) {
+      continue;
+    }
+    if (!property.enumerable) {
+      return null;
+    }
+    fields[key] = property.value;
+  }
+  return fields;
+}
+
 /**
  * The runner record of a late answer, or `null` when the block is not one: an
  * array, a missing or wrong-typed field, an unknown kind, a port outside
  * 1..65535 or a host that is no ssh destination. A malformed block is never
  * stored on an attempt; the whole answer then counts as no result. A further
- * field is ignored.
+ * field is ignored and never read.
  */
 function lateStartRunner(value: unknown): AttemptRunnerRecord | null {
-  const snap = snapshotPlainDataRecord(value);
+  const snap = readLateStartFields(value, LATE_START_RUNNER_KEYS);
   if (snap === null) {
     return null;
   }
@@ -233,58 +288,61 @@ function lateStartRunner(value: unknown): AttemptRunnerRecord | null {
   };
 }
 
+/** Whether a late answer's reason is text no longer than the declared bound. */
+function isBoundedLateReason(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= AGY_LANE_JOB_REASON_MAX;
+}
+
 /**
  * The reader's answer as a typed start result, or `null` when the answer is
  * not one: a missing or wrong-typed field, a start without a session id, a
  * runner block that is not a runner record, or a stop reason that is not one.
- * Malformed usage alone never costs the start: it is read as a stored attempt's
- * is, so a bad number is `null` and a block that is no record is absent. The
- * reader decodes and bounds the answer at its own boundary, so it is plain data
- * here. Further fields are ignored, and a refusal is always a typed `null`,
- * never a named error.
+ * Reasons are bounded by `AGY_LANE_JOB_REASON_MAX`, so no oversized reason
+ * enters a record or a journal. A session id is not bounded here, because a
+ * settled start is read here too and names its lane job after the attempt;
+ * `definiteLateStartForAttempt` bounds it for a late answer. Malformed usage alone never costs the start: it is read as a stored
+ * attempt's is, so a bad number is `null` and a block that is no record is
+ * absent. Only the declared own data fields are read, never an accessor or a
+ * further key; a refusal is always a typed `null`, never a named error.
  */
 function lateStartAnswer(value: unknown): StartRunnerSessionResult | null {
-  if (typeof value !== 'object' || value === null) {
+  const answer = readLateStartFields(value, LATE_START_ANSWER_KEYS);
+  if (answer === null) {
     return null;
   }
-  const answer = value as {
-    readonly outcome?: unknown;
-    readonly sessionId?: unknown;
-    readonly reason?: unknown;
-    readonly reasonClass?: unknown;
-    readonly runner?: unknown;
-    readonly usage?: unknown;
-  };
-  if (answer.outcome === 'started') {
-    const sessionId = answer.sessionId;
+  if (answer['outcome'] === 'started') {
+    const sessionId = answer['sessionId'];
     if (typeof sessionId !== 'string' || sessionId.length === 0) {
       return null;
     }
-    const usage = readAgyRunUsage(answer.usage);
+    const usage = readAgyRunUsage(answer['usage']);
     const started = { outcome: 'started' as const, sessionId, ...(usage === undefined ? {} : { usage }) };
-    if (answer.runner === undefined) {
+    const rawRunner = answer['runner'];
+    if (rawRunner === undefined) {
       return started;
     }
-    const runner = lateStartRunner(answer.runner);
+    const runner = lateStartRunner(rawRunner);
     if (runner === null) {
       return null;
     }
     return { ...started, runner };
   }
-  if (answer.outcome === 'refused') {
-    if (typeof answer.reason !== 'string') {
+  if (answer['outcome'] === 'refused') {
+    const reason = answer['reason'];
+    if (!isBoundedLateReason(reason)) {
       return null;
     }
-    const reasonClass = answer.reasonClass;
+    const reasonClass = answer['reasonClass'];
     if (reasonClass === undefined) {
-      return { outcome: 'refused', reason: answer.reason };
+      return { outcome: 'refused', reason };
     }
     const declared = STOP_REASONS.find((stopReason) => stopReason === reasonClass);
-    return declared === undefined ? null : { outcome: 'refused', reason: answer.reason, reasonClass: declared };
+    return declared === undefined ? null : { outcome: 'refused', reason, reasonClass: declared };
   }
-  const outcome = answer.outcome;
+  const outcome = answer['outcome'];
   if (outcome === 'unknown' || outcome === 'runner-unavailable' || outcome === 'blocked') {
-    return typeof answer.reason === 'string' ? { outcome, reason: answer.reason } : null;
+    const reason = answer['reason'];
+    return isBoundedLateReason(reason) ? { outcome, reason } : null;
   }
   return null;
 }
@@ -454,6 +512,36 @@ function isSettledLateStart(result: StartRunnerSessionResult | null): result is 
     result !== null &&
     (result.outcome === 'started' || result.outcome === 'refused' || result.outcome === 'runner-unavailable')
   );
+}
+
+/**
+ * The definite result of a late start, or `null` when the reader's answer is
+ * none: not a plain-data object, a malformed one, an unresolved `unknown` or
+ * `blocked` one, a start whose session id is longer than
+ * `LATE_START_SESSION_ID_MAX`, or a start that names another host than the one
+ * the attempt recorded at its dispatch. The one validator both `ReconcileAttemptUseCase`
+ * and the lane-run fact gathering use, so both refuse exactly the same
+ * answers; nothing else validates a late answer. Every refusal is a typed
+ * `null` and never a named error: a hostile answer (a throwing getter, a
+ * Proxy whose traps throw, a non-plain or non-record value) is caught here and
+ * reads as no result.
+ */
+export function definiteLateStartForAttempt(
+  answer: unknown,
+  attemptRunner: AttemptRunnerRecord | null | undefined,
+): SettledLateStart | null {
+  try {
+    const late = lateStartAnswer(answer);
+    if (!isSettledLateStart(late) || namesAnotherHost(late, attemptRunner)) {
+      return null;
+    }
+    if (late.outcome === 'started' && late.sessionId.length > LATE_START_SESSION_ID_MAX) {
+      return null;
+    }
+    return late;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -1089,8 +1177,9 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
    * none. The reader is asked only for an attempt without a session that is
    * `dispatching`, or `reconciling` with an uncertain dispatch; never for a
    * `blocked` attempt, whose worktree may still hold a live lane and whose
-   * start was never certain. A reader that throws, and a start on another host
-   * than the recorded one, count as no result.
+   * start was never certain. A reader that throws, a hostile or malformed
+   * answer, an unresolved one, and a start on another host than the recorded
+   * one count as no result.
    */
   private async readLateStart(
     attempt: AttemptRecord,
@@ -1109,8 +1198,9 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     } catch {
       return null;
     }
-    const late = lateStartAnswer(answer);
-    return namesAnotherHost(late, attempt.runner) ? null : late;
+    // The one shared validator: a malformed, unresolved or other-host answer
+    // counts as no result here exactly as in the lane-run fact gathering.
+    return definiteLateStartForAttempt(answer, attempt.runner);
   }
 
   /**
