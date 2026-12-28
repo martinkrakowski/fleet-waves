@@ -18,7 +18,7 @@ tests/dockerfile.test.sh 1 1
 tests/e2e-ssh-fixture.test.sh 1 1
 tests/fleet-host-bootstrap-chmod.test.sh 1 1
 tests/fleet-host-bootstrap.test.sh 3 3
-tests/gate-sandbox.test.sh 8 1
+tests/gate-sandbox.test.sh 31 1
 tests/gate-slot.test.sh 16 16
 tests/hexagen-contract.test.sh 31 31
 tests/kill-worktree-tree.test.sh 13 13
