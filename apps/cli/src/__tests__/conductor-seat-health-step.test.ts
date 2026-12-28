@@ -150,11 +150,12 @@ describe('the conductor pass seat-health step', () => {
 
   it('stops after the limit instead of starting a probe with the old time', async () => {
     const probe = vi.fn(async () => ({ outcome: 'none' as const, notices: 'settled' as const }));
+    const refresh = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      return { outcome: 'unchanged' as const, added: [] };
+    });
     const step = createSeatHealthStep({
-      refresh: async () => {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        return { outcome: 'unchanged' as const, added: [] };
-      },
+      refresh,
       probe,
       raise: vi.fn(),
       attentionProjectId: async () => 'project',
@@ -162,6 +163,8 @@ describe('the conductor pass seat-health step', () => {
     });
     await step(NOW);
     await new Promise((resolve) => setTimeout(resolve, 80));
+    // The step did its work: the refresh ran, and no probe started with the time of that call.
+    expect(refresh).toHaveBeenCalledTimes(1);
     expect(probe).not.toHaveBeenCalled();
   });
 
@@ -206,6 +209,25 @@ describe('the conductor pass seat-health step', () => {
     await expect(first).resolves.toBeUndefined();
     expect(probe).toHaveBeenCalledTimes(1);
     expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips the probe while an earlier refresh is still running', async () => {
+    const refresh = vi.fn(async () => new Promise<never>(() => undefined));
+    const probe = vi.fn(async () => ({ outcome: 'none' as const, notices: 'settled' as const }));
+    const step = createSeatHealthStep({
+      refresh,
+      probe,
+      raise: vi.fn(),
+      attentionProjectId: async () => 'project',
+      timeoutMs: 50,
+    });
+    const first = step(NOW);
+    await flush();
+    await step(NOW);
+    await expect(first).resolves.toBeUndefined();
+    // The second call skipped the refresh, so the marks it would read are not its own: it waits.
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(probe).not.toHaveBeenCalled();
   });
 
   it('raises one item for an unreadable store', async () => {
@@ -337,9 +359,15 @@ describe('the conductor pass seat-health step', () => {
       expect.objectContaining({
         kind: 'seat-probe-directory-left',
         subject: { kind: 'project', ref: 'project' },
-        summary: 'The seat probe of local left its folder /tmp/seat-probe.example behind.',
+        summary: 'The seat probe of local left a probe folder behind on that host.',
       }),
       'fleet-v2-conductor',
     );
+    // The folder's path is a host-side detail: the summary names the host and never the path.
+    const left = record.mock.calls
+      .map((call) => call[0] as { readonly kind?: string; readonly summary?: string })
+      .find((body) => body.kind === 'seat-probe-directory-left');
+    expect(left?.summary).toBe('The seat probe of local left a probe folder behind on that host.');
+    expect(left?.summary ?? '').not.toContain('/');
   });
 });

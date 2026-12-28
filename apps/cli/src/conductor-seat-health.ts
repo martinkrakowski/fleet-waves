@@ -224,8 +224,9 @@ export interface SeatHealthStepDependencies {
 /**
  * The pass's seat-health step: refresh the marks, then probe at most one key. One limit holds for the whole step, so
  * a refresh or a probe that hangs ends the wait, not the pass. While an earlier refresh or probe is still running,
- * the next call skips that part. The step raises and closes no item of a marked key: the probe use case does that on
- * every call. It returns nothing, so the pass result never changes.
+ * the next call skips that part. A call that skips the refresh skips the probe too: the probe would read marks that
+ * the skipped refresh has not written yet. The step raises and closes no item of a marked key: the probe use case
+ * does that on every call. It returns nothing, so the pass result never changes.
  */
 export function createSeatHealthStep(deps: SeatHealthStepDependencies): (nowIso: string) => Promise<void> {
   const limitMs = deps.timeoutMs ?? SEAT_HEALTH_STEP_LIMIT_MS;
@@ -267,11 +268,15 @@ export function createSeatHealthStep(deps: SeatHealthStepDependencies): (nowIso:
     // Once the limit is spent, detached work never starts the next part with the old time.
     const outOfTime = (): boolean => timedOut || Date.now() - startedAt >= limitMs;
     const work = async (): Promise<void> => {
+      // The probe reads the marks of this call's own refresh; a refresh that another call still runs leaves
+      // marks this call did not write, so the probe waits for a later pass.
+      let refreshed = false;
       if (!refreshInFlight) {
         refreshInFlight = true;
+        refreshed = true;
         try {
-          const refreshed = await deps.refresh({ nowIso });
-          if (refreshed.outcome === 'refused' && refreshed.reason === 'store-unreadable') {
+          const refreshedMarks = await deps.refresh({ nowIso });
+          if (refreshedMarks.outcome === 'refused' && refreshedMarks.reason === 'store-unreadable') {
             await raiseUnreadableStore();
           }
         } catch {
@@ -280,7 +285,7 @@ export function createSeatHealthStep(deps: SeatHealthStepDependencies): (nowIso:
           refreshInFlight = false;
         }
       }
-      if (!probeInFlight && !outOfTime()) {
+      if (refreshed && !probeInFlight && !outOfTime()) {
         probeInFlight = true;
         try {
           await deps.probe({ nowIso });
@@ -415,7 +420,9 @@ export function seatHealthStepOf(
     newId: runtime.conductor.newUlid,
   });
   // The composed probe port: an answer that leaves its folder behind raises one item, whatever its
-  // outcome and also when the step has stopped waiting for it — the answer is still read here.
+  // outcome and also when the step has stopped waiting for it — the answer is still read here. The
+  // summary names the host and the fact only: the folder's path is a host-side detail and stays on
+  // that host, so it never reaches an operator through an attention item.
   const probed: SeatProbePort = {
     probe: async (request) => {
       const answer = await probe.probe(request);
@@ -425,7 +432,7 @@ export function seatHealthStepOf(
             kind: 'seat-probe-directory-left',
             subject: { kind: 'project' },
             workOrderId: null,
-            summary: `The seat probe of ${request.host} left its folder ${answer.directoryLeft} behind.`,
+            summary: `The seat probe of ${request.host} left a probe folder behind on that host.`,
           })
           .catch(() => undefined);
       }
