@@ -102,6 +102,16 @@ export type FeatureProgressResult =
   | { readonly ok: true; readonly progress: FeatureProgressView }
   | { readonly ok: false; readonly reason: FeatureProgressFailureReason };
 
+export interface FeatureProgressOptions extends BoardOptions {
+  /**
+   * The projects whose plans and lanes the rows show; null or absent shows
+   * every project. The selection is applied to the derived board, never to the
+   * facts: a lane can wait for a lane, or be linked against a merge, of a
+   * project outside the selection, so the facts always stay complete.
+   */
+  readonly projectIds?: readonly string[] | null;
+}
+
 /** Plan ids in the row: `<projectId>/<planId>`, so ids never collide across projects. */
 const PLAN_KEYS: readonly (keyof BoardFacts)[] = [
   'projects', 'plans', 'workOrders', 'attempts', 'runs', 'declarations', 'links',
@@ -145,9 +155,16 @@ function planShapeIsPlain(plan: unknown): boolean {
   return isPlainRecord(set) && typeof set['id'] === 'string' && typeof set['title'] === 'string';
 }
 
-/** Policy and options must be plain records; `sinceIso` a string, null or absent. O(1). */
+/**
+ * Policy and options must be plain records; `sinceIso` a string, null or
+ * absent; `projectIds` a list of strings, null or absent. O(project ids).
+ */
 function optionsShapeIsPlain(policy: unknown, options: unknown): boolean {
   if (!isPlainRecord(policy) || !isPlainRecord(options)) return false;
+  const projectIds = options['projectIds'];
+  if (projectIds !== undefined && projectIds !== null) {
+    if (!Array.isArray(projectIds) || !projectIds.every((id) => typeof id === 'string')) return false;
+  }
   const since = options['sinceIso'];
   return since === undefined || since === null || typeof since === 'string';
 }
@@ -237,7 +254,7 @@ export function deriveFeatureProgress(
   nowIso: string,
   isProxy: IsProxy,
   policy: BoardPolicy = DEFAULT_BOARD_POLICY,
-  options: BoardOptions = {},
+  options: FeatureProgressOptions = {},
 ): FeatureProgressResult {
   // The detector is trusted plumbing, so it is validated first: anything but
   // a function is a caller error, not hostile input.
@@ -270,13 +287,19 @@ export function deriveFeatureProgress(
   }
   const safeFacts = snapshotValue;
   const safePolicy = safePolicySnapshot.value as BoardPolicy;
-  const safeOptions = safeOptionsSnapshot.value as BoardOptions;
+  const safeOptions = safeOptionsSnapshot.value as FeatureProgressOptions;
 
   // nowIso, policy and sinceIso are validated by the board's own rules; the
   // reasons map one to one onto this view's reasons.
   const boardResult = deriveWorkBoard(safeFacts, nowIso, safePolicy, safeOptions);
   if (!boardResult.ok) return { ok: false, reason: boardResult.reason };
   const board: WorkBoard = boardResult.board;
+
+  // The board above is the whole installation's; only its plans and cards are
+  // selected here, so a selected lane reads exactly as it does on that board.
+  const selectedProjects =
+    safeOptions.projectIds === undefined || safeOptions.projectIds === null ? null : new Set(safeOptions.projectIds);
+  const isSelected = (projectId: string): boolean => selectedProjects === null || selectedProjects.has(projectId);
 
   // A required source that was not read (or is absent from the readings)
   // means no number is computed at all (plan §3, honesty fields). Any status
@@ -320,6 +343,7 @@ export function deriveFeatureProgress(
       : { id: null, title: 'Ungrouped' };
 
   for (const plan of safeFacts.plans as readonly BoardPlanFact[]) {
+    if (!isSelected(plan.projectId)) continue;
     const set = featureSetOf(plan);
     const group = groupFor(set.id);
     if (group.title === '' || (set.id !== null && set.title.localeCompare(group.title) < 0)) {
@@ -337,6 +361,7 @@ export function deriveFeatureProgress(
     planByKey.set(plan.projectId + '/' + plan.planId, plan);
   }
   for (const card of board.lanes) {
+    if (!isSelected(card.projectId)) continue;
     let target: Group;
     if (card.ref.kind === 'plan') {
       const plan = planByKey.get(card.ref.projectId + '/' + card.ref.planId);
