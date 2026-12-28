@@ -130,4 +130,28 @@ describe('the brief seat role', () => {
       expect(refused.reason).toBe('Model assignment must match a first-pass seat of the seat plan');
     }
   });
+
+  it('refuses an unknown seatRole at runtime', () => {
+    const unknownRole = briefRequest({
+      seatRole: 'fixx' as PrepareBriefPackageUseCaseRequest['seatRole'],
+    });
+    const refused = validateStaticBriefRequest(unknownRole);
+    expect(refused.ok).toBe(false);
+    if (refused.ok === false) {
+      expect(refused.reason).toContain('seatRole');
+    }
+  });
+
+  it('refuses seatRole fix combined with firstPassSeat auto', () => {
+    const incompatible = briefRequest({
+      seatRole: 'fix',
+      firstPassSeat: 'auto',
+      modelAssignment: { ...ASSIGNMENT, model: '' },
+    });
+    const refused = validateStaticBriefRequest(incompatible);
+    expect(refused.ok).toBe(false);
+    if (refused.ok === false) {
+      expect(refused.reason).toContain('seatRole');
+    }
+  });
 });

@@ -367,10 +367,25 @@ const FIRST_PASS_SEAT_MISMATCH_REASON = 'Model assignment must match a first-pas
 /** The refusal when a fix-round assignment names no fix seat of the plan. */
 const FIX_SEAT_MISMATCH_REASON = 'Model assignment must match a fix seat of the seat plan (seatRole is fix)';
 
+/** Refuse an unsupported seat role, and a fix role that an auto commit would freeze as first-pass. */
+function seatRoleRefusal(request: PrepareBriefPackageUseCaseRequest): string | null {
+  if (request.seatRole !== undefined && request.seatRole !== 'first-pass' && request.seatRole !== 'fix') {
+    return "seatRole must be 'first-pass' or 'fix'";
+  }
+  if (request.seatRole === 'fix' && request.firstPassSeat === 'auto') {
+    return "seatRole 'fix' cannot be combined with firstPassSeat 'auto'";
+  }
+  return null;
+}
+
 /** Validate an optional seat plan against the assignment and reviewer; the plan or a refusal reason. */
 function checkSeatPlan(
   request: PrepareBriefPackageUseCaseRequest,
 ): { readonly plan: SeatPlan | undefined } | { readonly reason: string } {
+  const roleRefusal = seatRoleRefusal(request);
+  if (roleRefusal !== null) {
+    return { reason: roleRefusal };
+  }
   if (request.seatPlan === undefined) {
     // SR5a: with `firstPassSeat: 'auto'` the commit runs against the request's
     // frozen plan; without one it would run against the installation
