@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync, chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,16 +7,22 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { configureJobTokenVerifierPort, getJobTokenVerifierPort, getRunnerCredentialPort, configureRunnerCredentialPort } from "./runner-credentials.js";
+import { getLeaseStore, resetLeaseStore } from "./runner-leases.js";
 import { configureTrustedTlsProxies, getTrustedTlsProxies, isRunnerTransportAllowed } from "./runner-limits.js";
 import {
+  RUNNER_CLIENT_DIGEST_FILE_ENV,
   RUNNER_DIGEST_FILE_ENV,
+  RUNNER_DURABLE_OUTCOMES_ENV,
   RUNNER_TRUSTED_PROXIES_ENV,
   configureRunnerFromEnv,
   parseTrustedTlsProxies,
+  refuseListedApiToken,
 } from "./runner-operator-config.js";
 
 const PROXIES = RUNNER_TRUSTED_PROXIES_ENV;
 const DIGEST = RUNNER_DIGEST_FILE_ENV;
+const CLIENTS = RUNNER_CLIENT_DIGEST_FILE_ENV;
+const DURABLE = RUNNER_DURABLE_OUTCOMES_ENV;
 let dir: string;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "runner-opcfg-"));
@@ -24,6 +30,7 @@ beforeEach(() => {
 afterEach(() => {
   configureTrustedTlsProxies(null);
   configureRunnerCredentialPort(null);
+  resetLeaseStore();
   rmSync(dir, { recursive: true, force: true });
 });
 const token = (): string => randomBytes(32).toString("base64url");
@@ -163,6 +170,165 @@ describe("configureRunnerFromEnv", () => {
     expect(getRunnerCredentialPort()?.authenticate(known).ok).toBe(true);
     rmSync(file);
     expect(getRunnerCredentialPort()?.authenticate(known)).toEqual({ ok: false, reason: "unavailable" });
+  });
+
+  const makeState = (): string => {
+    const state = join(dir, "state");
+    mkdirSync(state);
+    return state;
+  };
+  const digest = (): string => putDigest(`runner-1 host-1 ${"a".repeat(64)}\n`);
+
+  // Hostile input at this boundary settles with a typed result, never a named error:
+  // - Bounded bytes: the whole value is compared with "1"; any longer text is off (typed result).
+  // - Schema validation: an absent variable is off; null, wrong types and text other than "1" are off (typed result).
+  // - Exact keys: only the named variables are read (typed result).
+  // - Reserved keys: __proto__, constructor and prototype are never used as keys (typed result).
+  // - Array-like object where text or an array is declared: cannot come from the environment, off (typed result).
+  it("refuses to start with the switch on and no absolute state directory", () => {
+    const file = digest();
+    for (const stateDir of [undefined, "", "   ", "relative", "state/relative"]) {
+      const env: Record<string, string | undefined> = { [DIGEST]: file, [DURABLE]: "1" };
+      if (stateDir !== undefined) {
+        env.FLEET_STATE_DIR = stateDir;
+      }
+      expect(configureRunnerFromEnv(env), JSON.stringify(stateDir)).toEqual({ ok: false, reason: `invalid ${DURABLE}` });
+      expect(getLeaseStore().durable).toBe(false);
+      expect(getRunnerCredentialPort()).toBeNull();
+    }
+  });
+  it("refuses to start with the switch on and no digest file", () => {
+    const state = makeState();
+    for (const digestFile of [undefined, ""]) {
+      const env: Record<string, string | undefined> = { FLEET_STATE_DIR: state, [DURABLE]: "1" };
+      if (digestFile !== undefined) {
+        env[DIGEST] = digestFile;
+      }
+      expect(configureRunnerFromEnv(env), JSON.stringify(digestFile)).toEqual({ ok: false, reason: `invalid ${DURABLE}` });
+      expect(getLeaseStore().durable).toBe(false);
+      expect(getRunnerCredentialPort()).toBeNull();
+    }
+  });
+  it("keeps the earlier refusals and their order when the switch is on", () => {
+    const file = digest();
+    expect(configureRunnerFromEnv({ [PROXIES]: "bad", [DIGEST]: file, [DURABLE]: "1" })).toEqual({ ok: false, reason: `invalid ${PROXIES}` });
+    expect(configureRunnerFromEnv({ [DIGEST]: join(dir, "missing"), [DURABLE]: "1" })).toEqual({ ok: false, reason: `invalid ${DIGEST}` });
+    expect(configureRunnerFromEnv({ [DIGEST]: file, [CLIENTS]: join(dir, "missing"), [DURABLE]: "1" })).toEqual({ ok: false, reason: `invalid ${CLIENTS}` });
+  });
+  it("refuses to start when the memory cannot be loaded", () => {
+    const state = makeState();
+    const memoryDir = join(state, "runner-state");
+    mkdirSync(memoryDir, { mode: 0o777 });
+    chmodSync(memoryDir, 0o777);
+    expect(configureRunnerFromEnv({ [DIGEST]: digest(), FLEET_STATE_DIR: state, [DURABLE]: "1" })).toEqual({
+      ok: false,
+      reason: `invalid ${DURABLE}`,
+    });
+    expect(getLeaseStore().durable).toBe(false);
+    expect(getRunnerCredentialPort()).toBeNull();
+  });
+  it("names only the setting when the memory cannot be used", () => {
+    const state = join(dir, "SENTINEL-state");
+    mkdirSync(state);
+    const memoryDir = join(state, "runner-state");
+    mkdirSync(memoryDir, { mode: 0o777 });
+    chmodSync(memoryDir, 0o777);
+    const result = configureRunnerFromEnv({ [DIGEST]: digest(), FLEET_STATE_DIR: state, [DURABLE]: "1" });
+    expect(result).toEqual({ ok: false, reason: `invalid ${DURABLE}` });
+    expect(JSON.stringify(result)).not.toContain("SENTINEL");
+    expect(JSON.stringify(result)).not.toContain(dir);
+  });
+  it("reads and writes no file and keeps the store while the switch is off", () => {
+    const state = makeState();
+    const memoryDir = join(state, "runner-state");
+    mkdirSync(memoryDir, { mode: 0o700 });
+    chmodSync(memoryDir, 0o700);
+    writeFileSync(join(memoryDir, "memory.json"), "not a memory\n", { mode: 0o600 });
+    chmodSync(join(memoryDir, "memory.json"), 0o600);
+    const file = digest();
+    const before = getLeaseStore();
+    configureTrustedTlsProxies(["10.0.0.9"]);
+    expect(configureRunnerFromEnv({ [PROXIES]: "10.0.0.5", [DIGEST]: file, FLEET_STATE_DIR: state })).toEqual({ ok: true });
+    expect(getTrustedTlsProxies()).toEqual(["10.0.0.5"]);
+    expect(getLeaseStore()).toBe(before);
+    expect(getLeaseStore().durable).toBe(false);
+    expect(readdirSync(memoryDir)).toEqual(["memory.json"]);
+    // Loose rights on an existing runner-state folder are never even looked at while off.
+    chmodSync(memoryDir, 0o777);
+    expect(configureRunnerFromEnv({ [DIGEST]: file, FLEET_STATE_DIR: state, [DURABLE]: "" })).toEqual({ ok: true });
+    expect(getLeaseStore()).toBe(before);
+  });
+  it("is on only for exactly 1", () => {
+    const state = makeState();
+    const file = digest();
+    const off = getLeaseStore();
+    for (const value of [undefined, "", "0", "true", "yes", " 1", "1 ", "01", "1\n", "11", "1".repeat(1024)]) {
+      const env: Record<string, string | undefined> = { [DIGEST]: file, FLEET_STATE_DIR: state };
+      if (value !== undefined) {
+        env[DURABLE] = value;
+      }
+      expect(configureRunnerFromEnv(env), JSON.stringify(value)).toEqual({ ok: true });
+      expect(getLeaseStore(), JSON.stringify(value)).toBe(off);
+      expect(getLeaseStore().durable).toBe(false);
+    }
+    expect(configureRunnerFromEnv({ [DIGEST]: file, FLEET_STATE_DIR: state, [DURABLE]: "1" })).toEqual({ ok: true });
+    expect(getLeaseStore()).not.toBe(off);
+    expect(getLeaseStore().durable).toBe(true);
+    getLeaseStore().clear();
+    expect(existsSync(join(state, "runner-state", "memory.json"))).toBe(true);
+  });
+  it("goes back to a store without a memory when the switch is off again", () => {
+    const state = makeState();
+    const known = token();
+    const file = putDigest(`runner-1 host-1 ${createHash("sha256").update(known).digest("hex")}\n`);
+    expect(configureRunnerFromEnv({ [DIGEST]: file, FLEET_STATE_DIR: state, [DURABLE]: "1" })).toEqual({ ok: true });
+    const durable = getLeaseStore();
+    expect(durable.durable).toBe(true);
+    durable.clear();
+    const memoryFile = join(state, "runner-state", "memory.json");
+    expect(existsSync(memoryFile)).toBe(true);
+    expect(configureRunnerFromEnv({ [DIGEST]: file, FLEET_STATE_DIR: state })).toEqual({ ok: true });
+    expect(getLeaseStore()).not.toBe(durable);
+    expect(getLeaseStore().durable).toBe(false);
+    const before = readFileSync(memoryFile, "utf8");
+    getLeaseStore().clear();
+    expect(readFileSync(memoryFile, "utf8")).toBe(before);
+    expect(configureRunnerFromEnv({ [DIGEST]: file, FLEET_STATE_DIR: state, [DURABLE]: "1" })).toEqual({ ok: true });
+    expect(getLeaseStore().durable).toBe(true);
+    expect(refuseListedApiToken({ [DIGEST]: file }, known)).toEqual({ ok: false, reason: `invalid ${DIGEST}` });
+    expect(getLeaseStore().durable).toBe(false);
+  });
+  it("treats null, wrong types and array-like values as off with a typed result", () => {
+    const state = makeState();
+    const file = digest();
+    const before = getLeaseStore();
+    const hostile: unknown[] = [null, 1, {}, { length: 1, 0: "1" }, ["1"], { toString: () => "1" }];
+    for (const value of hostile) {
+      const env = { [DIGEST]: file, FLEET_STATE_DIR: state, [DURABLE]: value } as unknown as Record<string, string | undefined>;
+      expect(configureRunnerFromEnv(env), JSON.stringify(value)).toEqual({ ok: true });
+      expect(getLeaseStore(), JSON.stringify(value)).toBe(before);
+    }
+    for (const value of [null, 1, { length: 0 }, ["state"]]) {
+      const env = { [DIGEST]: file, FLEET_STATE_DIR: value, [DURABLE]: "1" } as unknown as Record<string, string | undefined>;
+      expect(configureRunnerFromEnv(env), JSON.stringify(value)).toEqual({ ok: false, reason: `invalid ${DURABLE}` });
+      expect(getLeaseStore().durable).toBe(false);
+    }
+  });
+  it("reads only the named variables and never uses reserved keys as settings", () => {
+    const state = makeState();
+    const file = digest();
+    const polluted = JSON.parse(`{"__proto__":{"${DURABLE}":"1"},"constructor":{"${DURABLE}":"1"},"prototype":{"${DURABLE}":"1"}}`) as Record<string, unknown>;
+    const env = {
+      ...polluted,
+      [DIGEST]: file,
+      FLEET_STATE_DIR: state,
+      FLEET_RUNNER_DURABLE_OUTCOMES_EXTRA: "1",
+      FLEET_RUNNER_DURABLE_OUTCOMES_UNUSED: "SENTINEL",
+    } as unknown as Record<string, string | undefined>;
+    const before = getLeaseStore();
+    expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+    expect(getLeaseStore()).toBe(before);
+    expect(({} as Record<string, unknown>)[DURABLE]).toBeUndefined();
   });
 });
 

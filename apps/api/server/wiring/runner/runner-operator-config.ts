@@ -2,21 +2,25 @@
 // environment only. No setting is ever placed in a subprocess environment allow-list.
 // Refusal reasons are fixed codes that name the setting, never its value.
 import { isIP } from "node:net";
+import { isAbsolute } from "node:path";
 
 import { configureRunnerClientFile, readRunnerClientFile } from "./runner-client-tokens.js";
 import { createDigestFileCredentialPort, matchDigestRecord, readRunnerDigestFile } from "./runner-digest-file.js";
 import { createJobTokenVerifier } from "./runner-job-verifier.js";
 import { configureJobTokenVerifierPort, configureRunnerCredentialPort } from "./runner-credentials.js";
+import { getLeaseStore, resetLeaseStore } from "./runner-leases.js";
 import { RUNNER_MAX_TRUSTED_PROXIES, configureTrustedTlsProxies } from "./runner-limits.js";
+import { createRunnerMemoryFile } from "./runner-memory-file.js";
 
 export const RUNNER_TRUSTED_PROXIES_ENV = "FLEET_RUNNER_TRUSTED_PROXIES";
 export const RUNNER_DIGEST_FILE_ENV = "FLEET_RUNNER_DIGEST_FILE";
 export const RUNNER_CLIENT_DIGEST_FILE_ENV = "FLEET_RUNNER_CLIENT_DIGEST_FILE";
+export const RUNNER_DURABLE_OUTCOMES_ENV = "FLEET_RUNNER_DURABLE_OUTCOMES";
 
 const MAX_RAW_PROXIES_LENGTH = 2048;
 const MAX_DIGEST_PATH_LENGTH = 1024;
 
-export type RunnerConfigRefusal = `invalid ${typeof RUNNER_TRUSTED_PROXIES_ENV | typeof RUNNER_DIGEST_FILE_ENV | typeof RUNNER_CLIENT_DIGEST_FILE_ENV}`;
+export type RunnerConfigRefusal = `invalid ${typeof RUNNER_TRUSTED_PROXIES_ENV | typeof RUNNER_DIGEST_FILE_ENV | typeof RUNNER_CLIENT_DIGEST_FILE_ENV | typeof RUNNER_DURABLE_OUTCOMES_ENV}`;
 export type RunnerConfigResult = { readonly ok: true } | { readonly ok: false; readonly reason: RunnerConfigRefusal };
 
 function hasControlChar(text: string): boolean {
@@ -135,6 +139,9 @@ function reset(): void {
   configureRunnerCredentialPort(null);
   configureJobTokenVerifierPort(null);
   configureRunnerClientFile(null);
+  if (getLeaseStore().durable) {
+    resetLeaseStore();
+  }
 }
 
 /** Null when the setting is absent or empty. The exact string is validated and used: no trim, resolve or normalize. */
@@ -150,9 +157,15 @@ function parseDigestPath(
   return refused ? { ok: false } : { ok: true, path: raw };
 }
 
+/** Whether the lease store took the memory file: a store that is not durable changes nothing. */
+function configureDurableOutcomes(stateDir: string): boolean {
+  return resetLeaseStore({ memory: createRunnerMemoryFile({ stateDir }) }).durable;
+}
+
 /**
  * The one startup entry for runner operator configuration. Any refusal leaves proxies and the
- * credential port unset. The job-token verifier is configured only together with the digest file port.
+ * credential port unset, and restores a store without a memory. The job-token verifier is configured
+ * only together with the digest file port.
  */
 export function configureRunnerFromEnv(env: Record<string, string | undefined>): RunnerConfigResult {
   reset();
@@ -168,6 +181,11 @@ export function configureRunnerFromEnv(env: Record<string, string | undefined>):
   if (!clients.ok) {
     return { ok: false, reason: `invalid ${RUNNER_CLIENT_DIGEST_FILE_ENV}` };
   }
+  // Decoded once at the boundary: only the exact text "1" is on; text, null, wrong types and
+  // array-like values are all off as a typed result, never a thrown error.
+  const durableOutcomes = env.FLEET_RUNNER_DURABLE_OUTCOMES === "1";
+  const rawStateDir = env.FLEET_STATE_DIR;
+  const stateDir = typeof rawStateDir === "string" ? rawStateDir.trim() : "";
   if (proxies.addresses !== null && !configureTrustedTlsProxies([...proxies.addresses]).ok) {
     reset();
     return { ok: false, reason: `invalid ${RUNNER_TRUSTED_PROXIES_ENV}` };
@@ -177,6 +195,12 @@ export function configureRunnerFromEnv(env: Record<string, string | undefined>):
     configureJobTokenVerifierPort(createJobTokenVerifier());
   }
   configureRunnerClientFile(clients.path);
+  if (durableOutcomes) {
+    if (digests.path === null || !isAbsolute(stateDir) || !configureDurableOutcomes(stateDir)) {
+      reset();
+      return { ok: false, reason: `invalid ${RUNNER_DURABLE_OUTCOMES_ENV}` };
+    }
+  }
   return { ok: true };
 }
 
