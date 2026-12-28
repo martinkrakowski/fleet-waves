@@ -1,7 +1,8 @@
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { encodeJobFrame, encodeLeaseGrantFrame } from '@fleet/hostd-protocol';
+import { encodeCancelFrame, encodeJobFrame, encodeLeaseGrantFrame } from '@fleet/hostd-protocol';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { AuditEntry, AuditLog } from '../audit-log.js';
 import { parseArgs } from '../bin.js';
@@ -485,5 +486,380 @@ describe('runPullAgent shadow lane.dispatch', () => {
       expect(run.verbs, String(index)).toEqual(READ_VERBS);
       expect(run.result, String(index)).toBe('refused-verb');
     }
+  });
+});
+
+describe('runPullAgent kept start results', () => {
+  const RESULTS_URL = `${SERVER}/runner/v1/results`;
+  const OUTBOX_DIR = (): string => path.join(stateDir, 'outbox');
+  const entryFile = (jobId: string): string =>
+    path.join(OUTBOX_DIR(), createHash('sha256').update(jobId).digest('hex'));
+  const STARTED = { outcome: 'started', sessionId: 'ses_started', reason: null } as const;
+
+  /** Seeds an entry as an earlier process would have left it: a real file, a time relative to the clock. */
+  async function seedEntry(jobId: string, over: Record<string, unknown> = {}): Promise<void> {
+    await mkdir(OUTBOX_DIR(), { recursive: true, mode: 0o700 });
+    const text = `${JSON.stringify({
+      v: 1,
+      jobId,
+      leaseId: `lease-${jobId}`,
+      epoch: 1,
+      at: Date.now() - 1_000,
+      result: { outcome: 'started', sessionId: 'ses_old', reason: null },
+      ...over,
+    })}\n`;
+    await writeFile(entryFile(jobId), text);
+    await chmod(entryFile(jobId), 0o600);
+  }
+
+  const resultJobIds = (requests: readonly HttpRequest[]): string[] =>
+    requests
+      .filter((request) => request.url === RESULTS_URL)
+      .map((request) => JSON.parse(Buffer.from(request.body).toString('utf8'))['jobId'] as string);
+
+  const framesPosts = (requests: readonly HttpRequest[], jobId: string): HttpRequest[] =>
+    requests.filter((request) => request.url === `${SERVER}/runner/v1/jobs/${jobId}/frames`);
+
+  /** The grant and the job of one start, as the server hands them out. */
+  const startFrames = (worktree: string, jobId: string, leaseId = `lease-${jobId}`, epoch = 1): readonly object[] => {
+    const expiresAt = Date.now() + 60_000;
+    const args = {
+      repository: 'org/repo',
+      worktree,
+      briefRef: '.lane/brief.md',
+      attemptId: 'attempt-1',
+      jobId,
+      leaseId,
+      epoch,
+      seat: { model: 'provider/model-1' },
+      timeoutSeconds: 600,
+      baseCommit: 'a'.repeat(40),
+    };
+    return [
+      encodeLeaseGrantFrame({ jobId, leaseId, epoch, expiresAt, jobToken: JOB_TOKEN }),
+      encodeJobFrame({ jobId, leaseId, epoch, verb: 'lane.dispatch', args, expiresAt }),
+    ];
+  };
+
+  const laneWorktree = async (): Promise<string> => path.join(await realpath(dir), 'lanes-results', 'w');
+
+  /**
+   * Runs the agent once over one granted start job in shadow mode, with the switch on unless the test says
+   * otherwise. The injected launcher is the start; everything after the first pull hangs.
+   */
+  async function runShadowStart(
+    handler: (request: HttpRequest, n: number) => Promise<HttpResponse | undefined> | HttpResponse | undefined,
+    extra: Partial<PullAgentOptions> = {},
+    jobId = 'attempt-1.p1',
+    prepare?: () => Promise<void>,
+  ) {
+    const worktree = await laneWorktree();
+    const root = path.dirname(worktree);
+    await mkdir(path.join(worktree, '.lane'), { recursive: true });
+    await writeFile(path.join(worktree, '.lane', 'brief.md'), 'brief');
+    const configPath = path.join(dir, `results-config-${jobId}.json`);
+    await writeFile(configPath, JSON.stringify({ worktreeRoots: [root] }));
+    const { client, requests } = recordingClient(async (request, n) => {
+      const custom = await handler(request, n);
+      if (custom !== undefined) return custom;
+      if (request.url.endsWith('/runner/v1/leases')) {
+        if (n === 1) return reply(200, lines(startFrames(worktree, jobId)));
+        return await hang(request);
+      }
+      return reply(200);
+    });
+    // The tests share one state directory: no entry from another test may be delivered here.
+    await rm(OUTBOX_DIR(), { recursive: true, force: true });
+    await prepare?.();
+    const launch = vi.fn(async () => STARTED);
+    const { opts, reports } = options(client, {
+      configPath,
+      env: { FLEET_PULL_SHADOW: '1', FLEET_HOSTD_RESULT_OUTBOX: '1' },
+      registeredRepositories: new Set(['org/repo']),
+      shadowLauncher: { launch },
+      ...extra,
+    });
+    const code = await runPullAgent(opts);
+    return { code, requests, reports, launch };
+  }
+
+  it('reports one fixed code and goes on when the outbox directory cannot be used', async () => {
+    const { code, requests, reports, launch } = await runShadowStart(
+      (request) => (request.url === RESULTS_URL ? reply(200) : undefined),
+      {},
+      'attempt-1.p1',
+      async () => {
+        await mkdir(stateDir, { recursive: true });
+        await writeFile(OUTBOX_DIR(), 'a file in the way');
+      },
+    );
+    expect(code).toBe(0);
+    expect(reports.filter((line) => line.includes('start-result-outbox-unusable'))).toHaveLength(1);
+    expect(launch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ jobId: 'attempt-1.p1' }));
+    expect(resultJobIds(requests)).toEqual([]);
+    await rm(OUTBOX_DIR(), { force: true });
+  });
+
+  it('makes no request and creates no directory while the switch is off', async () => {
+    const { code, requests, launch } = await runShadowStart(
+      (request) => (request.url === RESULTS_URL ? reply(200) : undefined),
+      {
+        env: { FLEET_PULL_SHADOW: '1' },
+      },
+    );
+    expect(code).toBe(0);
+    expect(launch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ jobId: 'attempt-1.p1' }));
+    expect(resultJobIds(requests)).toEqual([]);
+    await expect(readdir(OUTBOX_DIR())).rejects.toBeDefined();
+
+    // A laneLauncher in the config, switch off: still no outbox, no request.
+    const withLauncher = path.join(dir, 'launcher-results.json');
+    const laneLauncher = {
+      runnerScript: path.join(dir, 'runner'),
+      runnerScriptSha256: '0'.repeat(64),
+      remotePort: 4166,
+      allowedModels: ['provider/model-1'],
+    };
+    await writeFile(withLauncher, JSON.stringify({ worktreeRoots: [], laneLauncher }));
+    const { code: second, requests: secondRequests } = await runShadowStart(
+      (request) => (request.url === RESULTS_URL ? reply(200) : undefined),
+      {
+        env: {},
+        configPath: withLauncher,
+      },
+    );
+    expect(second).toBe(0);
+    expect(resultJobIds(secondRequests)).toEqual([]);
+    await expect(readdir(OUTBOX_DIR())).rejects.toBeDefined();
+  });
+
+  it('is on only for exactly 1', async () => {
+    for (const value of ['true', '0', ' 1', '01', '1 ']) {
+      const { code, requests } = await runShadowStart(
+        (request) => (request.url === RESULTS_URL ? reply(200) : undefined),
+        {
+          env: { FLEET_PULL_SHADOW: '1', FLEET_HOSTD_RESULT_OUTBOX: value },
+        },
+      );
+      expect(code, value).toBe(0);
+      expect(resultJobIds(requests), value).toEqual([]);
+      await expect(readdir(OUTBOX_DIR()), value).rejects.toBeDefined();
+      await rm(OUTBOX_DIR(), { force: true });
+    }
+    const { code, requests } = await runShadowStart((request) =>
+      request.url === RESULTS_URL ? reply(200) : undefined,
+    );
+    expect(code).toBe(0);
+    expect(resultJobIds(requests)).toEqual(['attempt-1.p1']);
+  });
+
+  it('sends a result that was left by an earlier process', async () => {
+    const { code, requests } = await runShadowStart(
+      (request) => (request.url === RESULTS_URL ? reply(200) : undefined),
+      {},
+      'attempt-1.p1',
+      async () => {
+        await seedEntry('attempt-9.p9');
+      },
+    );
+    expect(code).toBe(0);
+    // The entry left behind goes first, then the result of this run's own start.
+    expect(resultJobIds(requests).slice(0, 2)).toEqual(['attempt-9.p9', 'attempt-1.p1']);
+    await expect(readdir(entryFile('attempt-9.p9'))).rejects.toBeDefined();
+    const results = requests.filter((request) => request.url === RESULTS_URL);
+    const first = JSON.parse(Buffer.from(results[0]?.body ?? new Uint8Array()).toString('utf8')) as Record<string, unknown>;
+    expect(Object.keys(first).sort()).toEqual(['epoch', 'jobId', 'leaseId', 'result', 'v']);
+    expect(first['v']).toBe(1);
+    expect(first['result']).toEqual({ outcome: 'started', sessionId: 'ses_old', reason: null });
+    const headers = Object.keys(results[0]?.headers ?? {});
+    expect(headers.filter((name) => name.toLowerCase() === 'authorization')).toHaveLength(1);
+    expect(results[0]?.headers['authorization']).toBe(`Bearer ${CREDENTIAL}`);
+    expect(results[0]?.headers['content-type']).toBe('application/json');
+  });
+
+  it('goes on pulling jobs while a result cannot be delivered', async () => {
+    const { code, requests, launch } = await runShadowStart((request) =>
+      request.url === RESULTS_URL ? reply(404) : undefined,
+    );
+    expect(code).toBe(0);
+    expect(launch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ jobId: 'attempt-1.p1' }));
+    // The job ran to its outcome despite the undelivered result.
+    expect(framesPosts(requests, 'attempt-1.p1').length).toBeGreaterThan(0);
+    expect(resultJobIds(requests)).toContain('attempt-1.p1');
+    // The undeliverable entry is still on disk.
+    await readFile(entryFile('attempt-1.p1'));
+  });
+
+  it('reports one fixed code when a start result cannot be written', async () => {
+    const launch = vi.fn(async () => {
+      await rm(OUTBOX_DIR(), { recursive: true, force: true });
+      await writeFile(OUTBOX_DIR(), 'blocked');
+      return STARTED;
+    });
+    const { code, requests, reports } = await runShadowStart(
+      (request) => (request.url === RESULTS_URL ? reply(200) : undefined),
+      { shadowLauncher: { launch } },
+    );
+    expect(code).toBe(0);
+    expect(launch).toHaveBeenCalledTimes(1);
+    expect(reports.filter((line) => line.includes('start-result-dropped'))).toHaveLength(1);
+    expect(resultJobIds(requests)).toEqual([]);
+    await rm(OUTBOX_DIR(), { force: true });
+  });
+
+  it('waits for a start in progress before it ends and keeps its result', async () => {
+    const jobId = 'attempt-1.p1';
+    const cancel = encodeCancelFrame({ jobId, leaseId: `lease-${jobId}`, epoch: 1, reason: 'operator' });
+    let releaseLaunch: (() => void) | undefined;
+    const launch = vi.fn(
+      () =>
+        new Promise<{ outcome: 'started'; sessionId: string; reason: null }>((resolve) => {
+          releaseLaunch = (): void => resolve({ outcome: 'started', sessionId: 'ses_settled', reason: null });
+        }),
+    );
+    const requests: HttpRequest[] = [];
+    const running = runShadowStart(
+      (request, n) => {
+        requests.push(request);
+        return n === 2 ? reply(200, lines([cancel])) : undefined;
+      },
+      { shadowLauncher: { launch } },
+    );
+    await vi.waitFor(() => expect(launch).toHaveBeenCalledTimes(1));
+    // The start is cancelled while in flight; the loop ends without waiting for it.
+    await vi.waitFor(() => expect(framesPosts(requests, jobId).length).toBeGreaterThan(0), { timeout: 10_000 });
+    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    // Nothing was kept yet: the start is still in progress.
+    expect(resultJobIds(requests)).toEqual([]);
+    releaseLaunch?.();
+    expect((await running).code).toBe(0);
+    expect(resultJobIds(requests)).toEqual([jobId]);
+    const body = JSON.parse(
+      Buffer.from(requests.find((request) => request.url === RESULTS_URL)?.body ?? new Uint8Array()).toString('utf8'),
+    ) as Record<string, unknown>;
+    expect(body['result']).toEqual({ outcome: 'started', sessionId: 'ses_settled', reason: null });
+    await expect(readFile(entryFile(jobId))).rejects.toBeDefined();
+  });
+
+  it('ends after the 65-second wait and still keeps the result of a start that settles later', async () => {
+    vi.useFakeTimers();
+    const timerSpy = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const jobId = 'attempt-1.p1';
+      let settle: ((answer: typeof STARTED) => void) | undefined;
+      const launch = vi.fn(() => new Promise<typeof STARTED>((resolve) => { settle = resolve; }));
+      const cancel = encodeCancelFrame({ jobId, leaseId: `lease-${jobId}`, epoch: 1, reason: 'operator' });
+      let pulls = 0;
+      const running = runShadowStart(
+        (request) => {
+          if (!request.url.endsWith('/runner/v1/leases')) return undefined;
+          pulls += 1;
+          if (pulls === 2) return reply(200, lines([cancel]));
+          return undefined;
+        },
+        { shadowLauncher: { launch } },
+        jobId,
+      );
+      await vi.waitFor(() => expect(launch).toHaveBeenCalledTimes(1));
+      // The job loop gives the cancelled start its one-second kill grace before it ends.
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.waitFor(() =>
+        expect(timerSpy.mock.calls.some((call) => call[1] === 65_000)).toBe(true),
+      );
+      let ended = false;
+      void running.then(() => {
+        ended = true;
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(ended).toBe(false);
+      await vi.advanceTimersToNextTimerAsync();
+      const result = await running;
+      expect(result.code).toBe(0);
+      expect(resultJobIds(result.requests)).toEqual([]);
+      // The agent has ended, but its process lives as long as the start does: the result is written for the next one.
+      settle?.(STARTED);
+      await vi.waitFor(async () =>
+        expect(JSON.parse(await readFile(entryFile(jobId), 'utf8'))).toMatchObject({ jobId, leaseId: `lease-${jobId}`, result: STARTED }),
+      );
+    } finally {
+      timerSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the first result of a job with its own lease and reports the later one', async () => {
+    const jobId = 'attempt-1.p1';
+    const worktree = await laneWorktree();
+    const launch = vi
+      .fn(async () => STARTED)
+      .mockResolvedValueOnce({ outcome: 'started', sessionId: 'ses_first', reason: null } as never);
+    let firstEnded = false;
+    let offered = false;
+    const { code, requests, reports } = await runShadowStart(
+      (request, n) => {
+        if (request.url === RESULTS_URL) return reply(404);
+        if (request.url.endsWith('/frames')) firstEnded = true;
+        if (n === 1 || offered || !request.url.endsWith('/runner/v1/leases')) return undefined;
+        if (!firstEnded) return reply(200);
+        offered = true;
+        return reply(200, lines(startFrames(worktree, jobId, 'lease-later', 2)));
+      },
+      { shadowLauncher: { launch }, maxJobs: 2 },
+    );
+    expect(code).toBe(0);
+    expect(launch.mock.calls).toEqual([
+      [expect.objectContaining({ jobId, epoch: 1 })],
+      [expect.objectContaining({ jobId, leaseId: 'lease-later', epoch: 2 })],
+    ]);
+    expect(reports).toEqual(['fleet-hostd: start-result-dropped']);
+    const first = { jobId, leaseId: `lease-${jobId}`, epoch: 1, result: { outcome: 'started', sessionId: 'ses_first', reason: null } };
+    expect(JSON.parse(await readFile(entryFile(jobId), 'utf8'))).toMatchObject(first);
+    const bodies = requests
+      .filter((request) => request.url === RESULTS_URL)
+      .map((request) => JSON.parse(Buffer.from(request.body).toString('utf8')) as unknown);
+    expect(bodies.length).toBeGreaterThan(0);
+    for (const body of bodies) expect(body).toEqual({ v: 1, ...first });
+  });
+
+  it('leaves no wait behind that would hold the ended process', async () => {
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const { code, requests } = await runShadowStart(
+        (request) => (request.url === RESULTS_URL ? reply(404) : undefined),
+        { sleep: undefined, pollIntervalMs: 7 },
+        'attempt-1.p1',
+        async () => {
+          await seedEntry('attempt-9.p9');
+        },
+      );
+      expect(code).toBe(0);
+      expect(resultJobIds(requests)).toContain('attempt-9.p9');
+      // The wait after a pass that left an entry is one second; it must not keep the process alive.
+      const waits = timers.mock.calls.flatMap((call, i) => (call[1] === 1_000 ? [timers.mock.results[i]?.value as NodeJS.Timeout] : []));
+      expect(waits.length).toBeGreaterThan(0);
+      expect(waits.map((timer) => timer.hasRef())).toEqual(waits.map(() => false));
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
+  it('sends results to the origin of a server url that ends in a slash', async () => {
+    const { requests } = await runShadowStart(() => undefined, { server: `${SERVER}/` });
+    expect(resultJobIds(requests)).toEqual(['attempt-1.p1']);
+  });
+
+  it('keeps the exit codes with the switch on', async () => {
+    // A pull that fails exits 1.
+    const failing = await runShadowStart((request, n) =>
+      request.url.endsWith('/runner/v1/leases') && n > 1 ? reply(500) : undefined,
+    );
+    expect(failing.code).toBe(1);
+    // An outcome post the server refuses exits with the undelivered code, never 0.
+    const refused = await runShadowStart((request) =>
+      request.url.endsWith('/frames') ? reply(500) : undefined,
+    );
+    expect(refused.code).toBe(EXIT_UNDELIVERED);
+    expect(EXIT_UNDELIVERED).not.toBe(0);
+    expect(EXIT_UNDELIVERED).not.toBe(2);
   });
 });
