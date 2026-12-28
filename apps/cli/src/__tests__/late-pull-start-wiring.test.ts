@@ -16,6 +16,7 @@ import {
 } from '@fleet/work-execution';
 
 import { createFleetCliRuntime } from '../composition.js';
+import { buildLiveConductorDriver } from '../conductor-wiring.js';
 
 const NOW = Date.parse('2026-12-28T12:00:00.000Z');
 const NOW_ISO = new Date(NOW).toISOString();
@@ -92,6 +93,16 @@ function intentOf(attempt: AttemptRecord): PullStartJob {
   };
 }
 
+/** The reader the advance step of the live conductor holds. */
+function readerOfLiveAdvance(runtime: ReturnType<typeof createFleetCliRuntime>): unknown {
+  const pass = buildLiveConductorDriver(runtime, { maxActiveRuns: 1 }).pass as unknown as {
+    readonly deps: { readonly advance: { readonly deps: { readonly readLateStart?: unknown; readonly runRepo?: unknown } } };
+  };
+  // Guards the path of this look inside: a renamed field must not read as "no reader".
+  expect(pass.deps.advance.deps.runRepo).toBeDefined();
+  return pass.deps.advance.deps.readLateStart;
+}
+
 describe('late pull-start reader wiring', () => {
   let dir = '';
   let caseNumber = 0;
@@ -146,7 +157,7 @@ describe('late pull-start reader wiring', () => {
     };
     readStart.mockResolvedValue(refused);
 
-    for (const value of [undefined, '0', 'true', ' 1']) {
+    for (const value of [undefined, '', '0', 'true', ' 1']) {
       const runtime = await compose(value);
       expect(runtime.execution.readLateStart, String(value)).toBeUndefined();
       await expect(
@@ -154,9 +165,17 @@ describe('late pull-start reader wiring', () => {
       ).resolves.toMatchObject({ outcome: 'unknown' });
       expect(readStart, String(value)).not.toHaveBeenCalled();
     }
+    const off = await compose(undefined);
+    expect(readerOfLiveAdvance(off)).toBeUndefined();
     const withoutStateDir = await compose('1', false);
     expect(withoutStateDir.execution.readLateStart).toBeUndefined();
     expect(readStart).not.toHaveBeenCalled();
+  });
+
+  it('gives the advance step of the live conductor the same reader when the switch is on', async () => {
+    const runtime = await compose('1');
+    expect(runtime.execution.readLateStart).toBeTypeOf('function');
+    expect(readerOfLiveAdvance(runtime)).toBe(runtime.execution.readLateStart);
   });
 
   it('settles an uncertain start through the composed reconcile when the switch is on', async () => {

@@ -66,7 +66,9 @@ the agent also ends the clients of lanes it started.
 the conductor need `FLEET_RUNNER_DURABLE_OUTCOMES` together, with the same state directory: the API keeps the last grant of each
 job, its cancels, the results of jobs and the late results of starts in a private file under the state directory
 (`runner-state/memory.json`) for 24 hours, with no token kept, and the conductor reads the late result of a start to settle a
-dispatch whose answer never came back. Without the switch on both processes, late results are ignored.
+dispatch whose answer never came back. Each process reads the switch once, when it starts: every change needs a restart of both.
+With the switch only on the API, nothing reads the late results. With it only on the conductor, the conductor still asks, and the
+API answers from what it has seen since its own start, so a result is lost with a restart of the API.
 
 With `FLEET_HOSTD_RESULT_OUTBOX=1`, the agent keeps the result of every lane start in a private outbox directory under its state
 directory (`outbox/`), with no token, path or brief kept, and posts it to `POST /runner/v1/results` in the background until the
@@ -147,7 +149,12 @@ between its own record of the start and the start itself.
 1. Set `dispatchMode` to `ssh`. The next start goes over ssh, without a restart.
 2. Leave a start that is on its way alone. It ends by itself in about a minute, and reconcile settles an `unknown` one.
 3. To take the agent out completely, remove `laneLauncher` and restart it, or stop it. Running lanes are not affected.
-4. Before an older conductor build is installed, remove every `dispatchMode` field. An older build refuses a registry with a field
+4. To turn durable results off, remove `FLEET_RUNNER_DURABLE_OUTCOMES` from the environment of the conductor and restart it, then
+   do the same for the API. `dispatchMode` does not do this: until its restart, a conductor goes on settling earlier pull starts
+   from late results, also with `ssh`. Do this first when a late result has settled an attempt wrongly. Attempts that are already
+   settled stay as they are. Leave `runner-state/` and `pull-starts/` in place: without the switch nothing reads `runner-state/`,
+   and `pull-starts/` still keeps a start from happening twice.
+5. Before an older conductor build is installed, remove every `dispatchMode` field. An older build refuses a registry with a field
    it does not know.
 
 Stop using `pull` at once when a worktree ever has two sessions, or when an `unknown` start is not settled by reconcile.
