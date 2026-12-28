@@ -67,6 +67,7 @@ export * from "./PrepareFixAttemptPort.in-port.js";
 export * from "./PreparePullRequestFeedbackFixPort.in-port.js";
 export * from "./PreviewSeatSelectionPort.in-port.js";
 export * from "./ProbeProjectPort.in-port.js";
+export * from "./ProbeSeatHealthPort.in-port.js";
 export * from "./ProposeReplanPort.in-port.js";
 export * from "./ProposeRepositoryLaneExceptionPort.in-port.js";
 export * from "./PublishSnapshotSectionPort.in-port.js";
