@@ -34,6 +34,8 @@ const EXIT_USAGE = 2;
 const EXIT_START_REFUSED = 76;
 /** The whole output of a start the provider refused: one line with one of the script's codes. */
 const START_REFUSED_OUTPUT = /^start-refused: (provider-billing|provider-auth|rate-limit)$/;
+/** The same for a model the session server has no route to: the client ended by itself before any work. */
+const MODEL_MISSING_OUTPUT = 'start-refused: model-missing';
 const STARTED_LINE = /^session started: (ses_[A-Za-z0-9_-]{1,120}) \(detached\)$/m;
 /** A seat name that can never be read as an option of the runner script. */
 const SEAT_NAME = /^[A-Za-z0-9][A-Za-z0-9._/:-]*$/;
@@ -65,6 +67,7 @@ function outcomeOf(exit: LaneRunnerExit): LaneDispatchLaunchOutcome {
   if (exit.exitCode === EXIT_USAGE) return answer('refused', 'lane-runner-usage');
   const refusal = exit.exitCode === EXIT_START_REFUSED ? START_REFUSED_OUTPUT.exec(exit.stdout.trim())?.[1] : undefined;
   if (refusal !== undefined) return answer('runner-unavailable', refusal);
+  if (exit.exitCode === EXIT_START_REFUSED && exit.stdout.trim() === MODEL_MISSING_OUTPUT) return answer('refused', 'model-missing');
   const sessionId = exit.exitCode === 0 ? STARTED_LINE.exec(exit.stdout)?.[1] : undefined;
   return sessionId === undefined ? answer('unknown', 'lane-start-unconfirmed') : { outcome: 'started', sessionId, reason: null };
 }
