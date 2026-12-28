@@ -780,6 +780,52 @@ describe('policy.conductor.codeReviewBesideBriefCheck', () => {
   });
 });
 
+describe('policy.conductor.convergingReviews', () => {
+  it('keeps a converging reviews key and adds none when it is absent', () => {
+    for (const convergingReviews of [true, false]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, convergingReviews }));
+      expect(parsed.policy?.conductor).toStrictEqual({ enabled: true, convergingReviews });
+    }
+    const absent = parseV2Fixture(withConductor({ enabled: true }));
+    expect(absent.policy?.conductor).toStrictEqual({ enabled: true });
+  });
+
+  it('refuses a converging reviews value that is not a boolean', () => {
+    for (const convergingReviews of ['true', 1, null, [], [true], {}, { 0: true, length: 1 }]) {
+      expect(parseInstallation(withConductor({ enabled: true, convergingReviews }))).toEqual({
+        ok: false,
+        errors: ['policy.conductor.convergingReviews: must be a boolean'],
+      });
+    }
+  });
+
+  it('is off by default and changes the conductor revision only when converging reviews are on', () => {
+    const resolved = (block: object) => resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never);
+    expect(DEFAULT_CONDUCTOR_POLICY.convergingReviews).toBe(false);
+    expect(resolved({}).convergingReviews).toBe(false);
+    expect(conductorRevision(resolved({ convergingReviews: false }))).toBe(conductorRevision(resolved({})));
+    expect(conductorRevision(resolved({ convergingReviews: true }))).not.toBe(conductorRevision(resolved({})));
+    for (const convergingReviews of [true, false]) {
+      const parsed = parseV2Fixture(withConductor({ enabled: true, convergingReviews }));
+      expect(resolveConductorPolicy(parsed.policy)).toEqual({ ...DEFAULT_CONDUCTOR_POLICY, enabled: true, convergingReviews });
+    }
+  });
+
+  it('resolves a malformed converging reviews value to the default policy', () => {
+    for (const convergingReviews of ['true', 1, null, undefined, [], [true], {}, { 0: true, length: 1 }]) {
+      const conductor = { enabled: true, convergingReviews };
+      expect(resolveConductorPolicy({ conductor } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+  });
+
+  it('refuses an unknown or reserved key beside the converging reviews key', () => {
+    for (const key of ['convergingReview', '__proto__', 'constructor', 'prototype']) {
+      const block: unknown = JSON.parse(`{"enabled":true,"convergingReviews":true,"${key}":true}`);
+      expect(parseInstallation(withConductor(block))).toEqual({ ok: false, errors: ['policy.conductor: unknown key'] });
+    }
+  });
+});
+
 describe('policy.conductor.ciFixRounds (CB41)', () => {
   it('defaults to 1 and keeps the default conductor revision', () => {
     expect(DEFAULT_CONDUCTOR_POLICY.ciFixRounds).toBe(1);
@@ -947,6 +993,8 @@ describe('policy.conductor.reviewQueueCap', () => {
 });
 
 describe('policy.conductor.ciRerunFailedOnce', () => {
+  const revision = (block: object): string => conductorRevision(resolveConductorPolicy({ conductor: { enabled: true, ...block } } as never));
+
   it('the rerun setting is off when absent', () => {
     expect(DEFAULT_CONDUCTOR_POLICY.ciRerunFailedOnce).toBe(false);
     const parsed = parseV2Fixture(withConductor({ enabled: true }));
@@ -980,6 +1028,27 @@ describe('policy.conductor.ciRerunFailedOnce', () => {
     for (const key of ['ciRerunFailedOnces', '__proto__', 'constructor', 'prototype']) {
       const block: unknown = JSON.parse(`{"enabled":true,"ciRerunFailedOnce":true,"${key}":true}`);
       expect(parseInstallation(withConductor(block))).toEqual({ ok: false, errors: ['policy.conductor: unknown key'] });
+    }
+  });
+
+  it('the conductor revision changes only when the rerun setting is true', () => {
+    const before = 'ed656a35e15c';
+    expect(revision({})).toBe(before);
+    expect(revision({ ciRerunFailedOnce: false })).toBe(before);
+    expect(revision({ ciRerunFailedOnce: true })).not.toBe(before);
+    const on = resolveConductorPolicy({ conductor: { enabled: true, ciRerunFailedOnce: true } } as never);
+    expect(JSON.parse(canonicalConductorJson(on))).toEqual({
+      ...(JSON.parse(canonicalConductorJson({ ...on, ciRerunFailedOnce: false })) as object),
+      ciRerunFailedOnce: true,
+    });
+  });
+
+  it('a malformed rerun setting gives the default revision', () => {
+    const defaultRevision = conductorRevision(DEFAULT_CONDUCTOR_POLICY);
+    // The conductor around the setting is on, so an answer that only dropped the setting would differ.
+    expect(revision({})).not.toBe(defaultRevision);
+    for (const ciRerunFailedOnce of ['true', 1, null, [], {}]) {
+      expect(revision({ ciRerunFailedOnce })).toBe(defaultRevision);
     }
   });
 });

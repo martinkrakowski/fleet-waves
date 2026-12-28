@@ -2059,7 +2059,7 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     });
   }
 
-  it('the matching override receipt carries its minor and nit lines into the Challenge section, and the PR opens', async () => {
+  it('the matching override receipt puts the number of its minors and nits into the Challenge section, and the PR opens', async () => {
     const harness = await openingPrHarness();
     await seedBriefCheckResult(harness, 'review-passed', 'minor-only-findings');
     wireReviewReceipt(harness, () => 'found');
@@ -2068,8 +2068,8 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     expect(harness.forgeRequests).toHaveLength(1);
     const body = harness.forgeRequests[0]!.body;
     expect(body).toContain(CHALLENGE_THIS);
-    expect(body).toContain('- [minor] src/ex.ts:4');
-    expect(body).toContain('- [nit] (no path)');
+    expect(body).toContain('- Minor remarks not fixed here: 2\n');
+    expect(body).not.toContain('src/ex.ts');
     // The finding summary text never reaches the body.
     expect(body).not.toContain('a minor note');
   });
@@ -2083,6 +2083,7 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     const body = harness.forgeRequests[0]!.body;
     expect(body).toContain(CHALLENGE_THIS);
     expect(body).not.toContain('- [minor]');
+    expect(body).not.toContain('Minor remarks not fixed here');
     expect(body).not.toContain('- [nit]');
   });
 
@@ -2095,6 +2096,7 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     const result = await advance(harness);
     expect(result).toEqual({ outcome: 'acted', step: 'open-pr', key: openPrKey(), result: 'completed', reasonCode: 'pr-opened' });
     expect(harness.forgeRequests[0]!.body).not.toContain('- [minor]');
+    expect(harness.forgeRequests[0]!.body).not.toContain('Minor remarks not fixed here');
   });
 
   it('a throwing receipt read contributes no lines and does not prevent opening the PR', async () => {
@@ -2106,10 +2108,11 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     const body = harness.forgeRequests[0]!.body;
     expect(body).toContain(CHALLENGE_THIS);
     expect(body).not.toContain('- [minor]');
+    expect(body).not.toContain('Minor remarks not fixed here');
     expect(body).not.toContain('- [nit]');
   });
 
-  it('a receipt mixing a blocker with a minor carries only the minor (display keeps to minor and nit)', async () => {
+  it('a receipt mixing a blocker with a minor counts only the minor (the number keeps to minor and nit)', async () => {
     const harness = await openingPrHarness();
     await seedBriefCheckResult(harness, 'review-passed', 'minor-only-findings');
     wireReviewReceipt(harness, () => 'found', [
@@ -2119,7 +2122,8 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     const result = await advance(harness);
     expect(result).toEqual({ outcome: 'acted', step: 'open-pr', key: openPrKey(), result: 'completed', reasonCode: 'pr-opened' });
     const body = harness.forgeRequests[0]!.body;
-    expect(body).toContain('- [minor] src/ex.ts:4');
+    expect(body).toContain('- Minor remarks not fixed here: 1\n');
+    expect(body).not.toContain('src/ex.ts');
     expect(body).not.toContain('src/bad.ts');
   });
 
@@ -2136,9 +2140,45 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     expect(body).toContain(CHALLENGE_THIS);
     expect(body).not.toContain('app/[id]/page.tsx');
     expect(body).not.toContain('- [minor]');
+    expect(body).not.toContain('Minor remarks not fixed here');
   });
 
-  it('lists the minor of a pre-merge review that its step passed by its scope', async () => {
+  it.each([
+    ['once when both have the same file, line and text', {}, 1],
+    ['twice when the file differs', { filePath: 'src/other.ts' }, 2],
+    ['twice when the line differs', { line: 5 }, 2],
+    ['twice when the text differs', { summary: 'a minor note.' }, 2],
+  ])('counts a minor of two reviews %s', async (_label, patch, expected) => {
+    const harness = await openingPrHarness();
+    const minor = { findingId: 'f-1', severity: 'minor' as const, summary: 'a minor note', filePath: 'src/ex.ts', line: 4 };
+    await seedBriefCheckResult(harness, 'review-passed', 'minor-only-findings');
+    const preMergeKey = reviewStepKey('pre-merge');
+    await appendIntent(harness, preMergeKey, 'review-seeded-2', NOW);
+    await appendResultWithDetail(harness, preMergeKey, 'review-passed', 'minor-only-findings');
+    wireReviewReceipt(harness, () => 'found', [minor]);
+    Object.assign(harness.deps.reviewRequest!, {
+      findLatestReceiptOfKind: async (request: { kind: string }) =>
+        request.kind === 'pre-merge'
+          ? {
+              outcome: 'found',
+              receipt: {
+                receiptId: 'rcpt-2',
+                requestId: 'review-seeded-2',
+                kind: 'pre-merge',
+                reviewerModel: 'review-model-1',
+                candidateHeadSha: COMMIT,
+                verdict: 'failed',
+                findings: [{ ...minor, findingId: 'f-9', ...patch }],
+              },
+            }
+          : { outcome: 'not-found' },
+    });
+    const result = await advance(harness);
+    expect(result).toEqual({ outcome: 'acted', step: 'open-pr', key: openPrKey(), result: 'completed', reasonCode: 'pr-opened' });
+    expect(harness.forgeRequests[0]!.body).toContain(`- Minor remarks not fixed here: ${expected}\n`);
+  });
+
+  it('counts the minor of a pre-merge review that its step passed by its scope', async () => {
     const harness = await openingPrHarness();
     const preMergeKey = reviewStepKey('pre-merge');
     await appendIntent(harness, preMergeKey, 'review-seeded-2', NOW);
@@ -2168,8 +2208,115 @@ describe('AdvanceLaneRunUseCase carried minors in the open-pr body (GB1)', () =>
     const result = await advance(harness);
     expect(result).toEqual({ outcome: 'acted', step: 'open-pr', key: openPrKey(), result: 'completed', reasonCode: 'pr-opened' });
     const body = harness.forgeRequests[0]!.body;
-    expect(body).toContain('- [minor] src/ex.ts:4');
+    expect(body).toContain('- Minor remarks not fixed here: 1\n');
+    expect(body).not.toContain('src/ex.ts');
     expect(body).not.toContain('src/cleared.ts');
+  });
+});
+
+describe('AdvanceLaneRunUseCase follow-ups in the open-pr body', () => {
+  const KEPT = 'Remarks kept for later';
+  const UNREAD = '- Some earlier reviews could not be read; the run status has the list.\n';
+  const kept = (findingId: string, patch: Partial<ReviewRequestFinding> = {}): ReviewRequestFinding => ({
+    findingId, severity: 'major', summary: `the text of ${findingId}`, filePath: 'src/kept.ts', line: 7, ...patch,
+  });
+
+  const roundKey = (round: number, step: 'accept' | 'code-review', head: string): string => {
+    const built = buildLaneRunStepKey({
+      runId: RUN_ID, round, step, seatIndex: 0, attemptOrdinal: null, head12: head.slice(0, 12), retry: null,
+    });
+    if (!built.ok) {
+      throw new Error(built.error);
+    }
+    return built.key;
+  };
+
+  /**
+   * Opens the pull request of a run whose first review was at another head than the accepted one. Each request id
+   * answers its list as follow-ups; `null` cannot be read. Answers the body and the request ids that were read.
+   */
+  async function openAfter(round: number, answers: Readonly<Record<string, readonly ReviewRequestFinding[] | null>>, minors: readonly ReviewRequestFinding[] = []) {
+    const first = collectedAttempt({ artifacts: { ...COLLECTED_ARTIFACTS, headCommit: MOVED_COMMIT } });
+    const second = collectedAttempt({ id: 'attempt-example-2', kind: 'fix', fixNumber: 1, priorAttemptId: first.id });
+    const record = runRecord({
+      round, attemptIds: [first.id, second.id], cursors: { 'first-pass': 0, fix: round > 0 ? 0 : null, review: null },
+    });
+    const harness = await makeHarness(record, [first, second]);
+    for (const [index, attempt] of [first, second].entries()) {
+      const key = stepKey({ round: index * round, step: 'prepare', seatIndex: 0, attemptOrdinal: index + 1, head12: null });
+      await appendIntent(harness, key, attempt.id, NOW);
+      await appendResult(harness, key, 'completed', 'prepared', NOW);
+    }
+    await conduct(harness, 'opening-pr', NOW);
+    for (const [key, id] of [[roundKey(0, 'code-review', MOVED_COMMIT), 'review-first'], [roundKey(round, 'code-review', COMMIT), 'review-second']] as const) {
+      await appendIntent(harness, key, id, NOW);
+      const detail = answers[id] === undefined ? 'minor-only-findings' : 'follow-up-findings';
+      await appendResult(harness, key, 'completed', 'review-passed', NOW, detail);
+    }
+    await appendIntent(harness, roundKey(round, 'accept', COMMIT), null, NOW);
+    await appendResult(harness, roundKey(round, 'accept', COMMIT), 'completed', 'accepted', NOW);
+    const reads: string[] = [];
+    Object.assign(harness.deps, {
+      reviewRequest: {
+        findReviewReceipt: async ({ requestId, candidateHeadSha }: { requestId: string; candidateHeadSha: string }) => {
+          reads.push(requestId);
+          const findings = answers[requestId];
+          if (findings === null) {
+            throw new Error('receipt read exploded');
+          }
+          const followUps = findings ?? [];
+          return {
+            outcome: 'found',
+            receipt: {
+              receiptId: `rcpt-${requestId}`, requestId, kind: 'code-review', reviewerModel: 'review-model-1', candidateHeadSha,
+              verdict: 'failed', findings: [...followUps, ...minors],
+              ...(followUps.length > 0 ? { followUpFindingIds: followUps.map(({ findingId }) => findingId) } : {}),
+            },
+          };
+        },
+        findLatestReceiptOfKind: async () => ({ outcome: 'not-found' }),
+      },
+    });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'open-pr', reasonCode: 'pr-opened' });
+    return { body: harness.forgeRequests[0]!.body!, reads };
+  }
+
+  it('counts the follow-ups of every round, the same remark of two reviews once', async () => {
+    const { body } = await openAfter(1, {
+      'review-first': [kept('f-1'), kept('f-2')],
+      'review-second': [kept('f-3', { summary: 'the text of f-1' }), kept('f-4'), kept('f-5', { summary: 'the text of f-1', line: 8 })],
+    });
+    expect(body.endsWith(`${CHALLENGE_THIS}\n- ${KEPT} (not fixed here): 4\n`)).toBe(true);
+    expect(body).not.toContain('src/kept.ts');
+    expect(body).not.toContain('the text of');
+  });
+
+  it('opens the pull request and says that a review could not be read', async () => {
+    const { body } = await openAfter(1, { 'review-first': null, 'review-second': [kept('f-1')] });
+    expect(body.endsWith(`- ${KEPT} (not fixed here): 1\n${UNREAD}`)).toBe(true);
+    const silent = await openAfter(1, { 'review-first': null });
+    expect(silent.body.endsWith(`${CHALLENGE_THIS}\n${UNREAD}`)).toBe(true);
+  });
+
+  it('says so when the journal names follow-ups that the receipt does not', async () => {
+    const { body } = await openAfter(1, { 'review-first': [] });
+    expect(body.endsWith(`${CHALLENGE_THIS}\n${UNREAD}`)).toBe(true);
+  });
+
+  it('keeps the follow-ups when the text is rendered again without the carried minors', async () => {
+    const minor = kept('f-9', { severity: 'minor', filePath: 'app/[id]/page.tsx' });
+    const { body } = await openAfter(1, { 'review-first': [kept('f-1')] }, [minor]);
+    expect(body).not.toContain('Minor remarks not fixed here');
+    expect(body.endsWith(`${CHALLENGE_THIS}\n- ${KEPT} (not fixed here): 1\n`)).toBe(true);
+  });
+
+  it('a run without follow-ups, or without a fix round, says nothing about them', async () => {
+    const without = await openAfter(1, {});
+    expect(without.body.endsWith(`${CHALLENGE_THIS}\n`)).toBe(true);
+    expect(without.reads).toContain('review-first');
+    const firstRound = await openAfter(0, { 'review-first': [kept('f-1')] });
+    expect(firstRound.body.endsWith(`${CHALLENGE_THIS}\n`)).toBe(true);
+    expect(firstRound.reads).not.toContain('review-first');
   });
 });
 

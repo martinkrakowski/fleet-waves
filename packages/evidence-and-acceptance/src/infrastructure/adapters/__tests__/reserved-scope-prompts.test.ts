@@ -105,21 +105,31 @@ describe.each(TRANSPORTS)('the %s transport', (transport) => {
     expect(prompt).not.toContain('Reserved for other units');
   });
 
-  it('tells a code review the bounded bytes line, fenced as data under its rule, and changes nothing else of the prompt', async () => {
+  it('tells a code review and a pre-merge review the bounded bytes line, fenced as data under its rule', async () => {
     const scope = { ...SCOPE, inputBoundary: 'Input-boundary: yes serialised, a file', goal: 'Add the setting.' };
     const boundedBytes = 'Bounded bytes: no new limit is wanted.';
-    const { prompt } = await review(transport, makeConformanceRequest({ kind: 'code-review', reservedScope: { ...scope, boundedBytes } }));
     const section =
       `${BOUNDED_BYTES_RULE}\n<<<UNTRUSTED nonce=${CONFORMANCE_NONCE} label="bounded bytes">>>\n${boundedBytes}\n` +
       `<<<END UNTRUSTED nonce=${CONFORMANCE_NONCE}>>>\n\n`;
-    const without = await review(transport, makeConformanceRequest({ kind: 'code-review', reservedScope: scope }));
-    expect(prompt.split(section)).toHaveLength(2);
-    expect(prompt.replace(section, '')).toBe(without.prompt);
-    expect(prompt.indexOf(INPUT_BOUNDARY_RULE)).toBeLessThan(prompt.indexOf(BOUNDED_BYTES_RULE));
+    for (const kind of ['code-review', 'pre-merge'] as const) {
+      const { prompt } = await review(transport, makeConformanceRequest({ kind, reservedScope: { ...scope, boundedBytes } }));
+      const without = await review(transport, makeConformanceRequest({ kind, reservedScope: scope }));
+      expect(prompt.split(section)).toHaveLength(2);
+      expect(prompt.replace(section, '')).toBe(without.prompt);
+      expect(prompt.indexOf(INPUT_BOUNDARY_RULE)).toBeLessThan(prompt.indexOf(BOUNDED_BYTES_RULE));
+    }
   });
 
-  it.each(['pre-merge', 'brief-check'] as const)('leaves the prompt of a %s as it was when the brief has a bounded bytes line', async (kind) => {
-    const request = (reservedScope: object) => makeConformanceRequest({ kind, briefText: 'Do it.', reservedScope: { ...SCOPE, ...reservedScope } });
+  it('a pre-merge review without a bounded bytes line gets no such section', async () => {
+    const scope = { ...SCOPE, inputBoundary: 'Input-boundary: yes serialised, a file', goal: 'Add the setting.' };
+    const { prompt } = await review(transport, makeConformanceRequest({ kind: 'pre-merge', reservedScope: scope }));
+    expect(prompt).toContain(INPUT_BOUNDARY_RULE);
+    expect(prompt).not.toContain(BOUNDED_BYTES_RULE);
+    expect(prompt).not.toContain('label="bounded bytes"');
+  });
+
+  it('leaves the prompt of a brief check as it was when the brief has a bounded bytes line', async () => {
+    const request = (reservedScope: object) => makeConformanceRequest({ kind: 'brief-check', briefText: 'Do it.', reservedScope: { ...SCOPE, ...reservedScope } });
     const withLine = await review(transport, request({ boundedBytes: 'Bounded bytes: no new limit is wanted.' }));
     expect(withLine.prompt).toBe((await review(transport, request({}))).prompt);
   });

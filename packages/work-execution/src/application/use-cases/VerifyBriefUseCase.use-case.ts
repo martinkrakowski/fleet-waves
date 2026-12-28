@@ -15,6 +15,7 @@
 
 import { readPlainRecord, type PlainRecordSchema } from '@fleet/shared';
 import { lintBrief } from '../../domain/brief-answer.js';
+import { decideConductorReviewOutcome } from '../../domain/lane-run-decider.js';
 import { attemptIdForBrief, isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
 import {
   isFixedProtectedPath,
@@ -105,12 +106,24 @@ const MANIFEST_SCHEMA: PlainRecordSchema = {
   // (plain, dense), so the raw values are read from it directly below.
 };
 
+/** At most this many findings in one brief review; a longer list is unreadable. */
+const MAX_RECEIPT_FINDINGS = 999;
+
+const RECEIPT_FINDING_SCHEMA: PlainRecordSchema = {
+  severity: { kind: 'literal', values: ['blocker', 'major', 'minor', 'nit'] },
+};
+
 const RECEIPT_SCHEMA: PlainRecordSchema = {
   requestId: { kind: 'string', maxLength: 512 },
   kind: { kind: 'literal', values: ['brief-verify'] },
   verdict: { kind: 'string', maxLength: 64 },
   candidateHeadSha: { kind: 'string', maxLength: BRIEF_PACKAGE_MAX_SCALAR_CHARS },
   reviewerModel: { kind: 'string', maxLength: BRIEF_PACKAGE_MAX_SCALAR_CHARS },
+  findings: {
+    kind: 'array',
+    items: { kind: 'record', schema: RECEIPT_FINDING_SCHEMA },
+    maxLength: MAX_RECEIPT_FINDINGS,
+  },
 };
 
 /**
@@ -651,13 +664,24 @@ export class VerifyBriefUseCase implements VerifyBriefPort {
     ) {
       return unverified('review-unverified', 'receipt-mismatch');
     }
-    const verdict = receipt.verdict;
-    if (verdict === 'failed') {
-      return refuse('review-failed', null);
-    }
-    if (verdict !== 'passed') {
-      return unverified('review-unverified', 'verdict-unknown');
-    }
-    return null;
+    return decideReviewedBrief(receipt);
   }
+}
+
+/**
+ * What a snapshotted receipt means for the brief; null means it passed. The
+ * word `failed` refuses even when only minors are listed, which is stricter
+ * than the shared severity rule; every other word is decided by that rule, so
+ * a blocker or a major refuses a review whose word is `passed`.
+ */
+function decideReviewedBrief(receipt: Readonly<Record<string, unknown>>): VerifyBriefResult | null {
+  const { verdict, findings } = receipt;
+  if (verdict === 'failed') {
+    return refuse('review-failed', null);
+  }
+  const { outcome } = decideConductorReviewOutcome({ verdict, findings });
+  if (outcome === 'failed') {
+    return refuse('review-failed', null);
+  }
+  return outcome === 'passed' ? null : unverified('review-unverified', 'verdict-unknown');
 }

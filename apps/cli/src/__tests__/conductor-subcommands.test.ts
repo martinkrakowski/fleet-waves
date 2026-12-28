@@ -38,9 +38,12 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor release-start --request <file> --tier <1|2> --notes <file> --repository-path <abs dir> [--batch-id <unit>]... [--hold <code>]
        fleet-v2 conductor release-start --drop <workOrderId>
        fleet-v2 conductor review-job run --job <abs dir> --request-id <id> --attempt <id> --head <sha> --kind <kind> --digest <sha256>
+       fleet-v2 conductor seat-health list
+       fleet-v2 conductor seat-health clear <key>|--all
        fleet-v2 conductor status --summary
        fleet-v2 conductor status --parked-holds
        fleet-v2 conductor takeover --run <runId> [--yes --handover <abs file>]
+       fleet-v2 conductor takeover-close --run <runId> --pr <n> --merge-sha <sha> [--yes]
        fleet-v2 conductor waiting-starts
        fleet-v2 conductor watch <runId> [--once] [--json] [--cursor <n>] [--poll-ms <n>]
 
@@ -115,6 +118,15 @@ pass makes and records only the outcome kind and fixed codes in the job's exit
 file (not a review result; only the receipt decides). It exits 0 when an exit
 was recorded, 1 when refused or not recorded and 2 on a usage error.
 
+conductor seat-health list prints the seat keys marked as refused by their provider and writes
+nothing. A key is <provider>|<tool>@<host>; quote it for the shell. conductor seat-health clear
+removes the mark of one key, or of every key with --all, records when, so older refusals never
+mark it again, and resolves its attention item, also when the mark is gone already; --all resolves
+the item of every key without a mark. It takes no lease and is safe while the driver runs. It prints
+one JSON document, exits 0 when done or with --all when nothing is left to clear, 1 when the key has
+neither a mark nor an open item, the store cannot be read or written, or the attention items cannot
+be read or stayed open (run it again), and 2 on a usage error or without a durable state directory.
+
 conductor status --summary is read-only: it counts what the unfinished runs are doing now,
 in total and per host: coding (a model session is started), checking (collect, gate, review,
 acceptance, CI), waiting (queued for a slot or for the merge) and parked, with the slots
@@ -144,6 +156,18 @@ file. The run stays parked and nothing of it changes; dependencies are not insta
 is not parked or changed meanwhile, has no collected commit, host or clone, or needs an unsafe
 branch is refused by name; a store that cannot be read is unknown. It needs a durable state directory,
 exits 0 for a plan or a prepared takeover, 1 for a refusal, unknown or an unwritten handover and 2 on a usage error.
+
+conductor takeover-close ends a parked run whose work was merged by hand in another pull
+request, one step per call. It prints one JSON document with the next step: record-stop,
+wait-for-the-pass, close-work-order or nothing-left. The replacing pull request must be merged
+with the named commit on the base branch of the work order, and its body must have one
+"Work order:" line that names it. Before the stop its branch must carry the lane name and its
+changed files must lie in the owned paths, as the close demands later. The replaced pull request, when it is still open, is closed by
+hand: the command refuses and prints how. Alone it changes nothing; --yes does the one step:
+it records a graceful stop (a live driver lease refuses it) or, once the run has ended, closes the
+work order as close-work-order --bind-external does and prints that document. extraFiles lists at
+most 20 changed files outside the owned paths. It exits 0 when a step
+was done or named or nothing is left, 1 for a refusal and 2 on a usage error.
 
 conductor waiting-starts is read-only: it prints every waiting start record (ids, tier,
 status, codes and times) as one JSON document, exits 0, 1 when the store cannot be read and
@@ -263,8 +287,15 @@ describe('conductor subcommand table', () => {
     expect(findConductorSubcommand('status')).toBeUndefined();
   });
 
-  it('looks up takeover in the subcommand table', () => {
+  it('looks up takeover and takeover-close in the subcommand table', () => {
     expect(findConductorSubcommand('takeover')?.name).toBe('takeover');
+    expect(findConductorSubcommand('takeover-close')?.name).toBe('takeover-close');
+  });
+
+  it('looks up seat-health between review-job and status', () => {
+    const names = CONDUCTOR_SUBCOMMANDS.map((entry) => entry.name);
+    const at = names.indexOf('seat-health');
+    expect(names.slice(at - 1, at + 2)).toEqual(['review-job', 'seat-health', 'status']);
   });
 
   it('lists the two new subcommands in the help', () => {

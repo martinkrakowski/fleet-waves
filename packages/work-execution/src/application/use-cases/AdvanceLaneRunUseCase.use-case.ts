@@ -55,6 +55,7 @@ import type { BudgetRestingResolver } from './budget-preference.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
 import type { ReconcileAttemptPort } from '../ports/in/ReconcileAttemptPort.in-port.js';
+import type { ReconcileAttemptDependencies } from './ReconcileAttemptUseCase.use-case.js';
 import type { DispatchAttemptPort } from '../ports/in/DispatchAttemptPort.in-port.js';
 import type { CancelPreparedAttemptPort } from '../ports/in/CancelPreparedAttemptPort.in-port.js';
 import type { StopAttemptPort } from '../ports/in/StopAttemptPort.in-port.js';
@@ -176,7 +177,7 @@ export interface AdvanceLaneRunDependencies {
        */
       readonly appendJournalEntry?: ExecutionJournalPort['appendJournalEntry'];
     };
-  readonly artifactPort: Pick<AttemptArtifactPort, 'readBriefManifest' | 'verifyArtifactManifest' | 'readBriefFile' | 'readChangedPaths' | 'readTrackedPaths' | 'readFileLineCount'>;
+  readonly artifactPort: Pick<AttemptArtifactPort, 'readBriefManifest' | 'verifyArtifactManifest' | 'readBriefFile' | 'readChangedPaths' | 'readChangedLineRanges' | 'readTrackedPaths' | 'readFileLineCount'>;
   /**
    * Digest used to verify a prior attempt's frozen brief prose against its
    * manifest when filling a fix handover (KF-21b); default
@@ -184,6 +185,11 @@ export interface AdvanceLaneRunDependencies {
    */
   readonly computeDigest?: (content: string) => string;
   readonly reconcileAttempt: ReconcileAttemptPort;
+  /**
+   * Reads the late result of the start of a `reconciling` attempt without a session; a definite one is reconciled in
+   * the same pass. Absent, throwing or without a definite result → the run waits as before.
+   */
+  readonly readLateStart?: ReconcileAttemptDependencies['readLateStart'];
   readonly admission: LaneRunAdmissionPort;
   /** A fresh ULID per call (journal entry ids, attempt ids). */
   readonly newUlid: () => string;
@@ -198,6 +204,11 @@ export interface AdvanceLaneRunDependencies {
    * its brief-check verdict. Absent or `false`: it runs from its own state, only after a passed brief check.
    */
   readonly codeReviewBesideBriefCheck?: boolean;
+  /**
+   * `policy.conductor.convergingReviews`: `true` lets a code review after a fix round keep new findings on lines the
+   * fix did not touch for later. Absent or `false`: every review is asked and judged without that rule.
+   */
+  readonly convergingReviews?: boolean;
   /** Waits for the second review's session start; absent → a real timer. Tests inject a fake. */
   readonly sleep?: (ms: number) => Promise<void>;
   /** policy.perLaneCostCeiling; absent = no ceiling. */

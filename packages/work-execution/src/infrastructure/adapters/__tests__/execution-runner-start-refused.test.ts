@@ -91,6 +91,17 @@ describe("ExecutionRunnerAdapter: the start-refused line of the process's own st
     }
   });
 
+  it('reads a model-missing refusal as a start that did not happen, unless the status lists a session', async () => {
+    const answer = { exitCode: 76, stdout: 'start-refused: model-missing\n', stderr: ABORT_LINE };
+    const result = await startWith(answer);
+    expect(result.outcome).toBe('runner-unavailable');
+    expect(providerCodeOf(result)).toBeNull();
+    const listed = await startWith(answer, { exitCode: 3, stdout: 'ses_other1\n', stderr: '' });
+    expect(listed.outcome).toBe('unknown');
+    const unreadable = await startWith(answer, { exitCode: 1, stdout: '', stderr: '' });
+    expect(unreadable.outcome).toBe('unknown');
+  });
+
   it('reads the refusal in the largest output the launcher line scan can cover', async () => {
     const line = ' '.repeat(4096);
     const code = 'start-refused: provider-billing';

@@ -1562,12 +1562,8 @@ async function stoppedBindingProof(deps: CloseWorkOrderDependencies,
   if (files === null) {
     return { refusal: 'pr-unverifiable', extraFiles: [] };
   }
-  const inside = files.filter((path) => isOwnedPath(workOrder, path));
-  const extraFiles = boundedExtraFiles(files.filter((path) => !isOwnedPath(workOrder, path)));
-  if (inside.length === 0) {
-    return { refusal: 'pr-not-bound', extraFiles };
-  }
-  if (extraFiles.length > 0 && !acceptExtraFiles) {
+  const { verdict, extraFiles } = changedFilesBinding(workOrder, files);
+  if (verdict === 'no-owned-file' || (verdict === 'extra-files' && !acceptExtraFiles)) {
     return { refusal: 'pr-not-bound', extraFiles };
   }
   const baseSha = await readBaseBranchHead(deps, repository, resolveWorkOrderBaseBranch(workOrder));
@@ -1585,12 +1581,31 @@ async function stoppedBindingProof(deps: CloseWorkOrderDependencies,
   return { refusal: null, extraFiles };
 }
 
+/** How the changed files of a pull request bind a stopped work order, and the bounded paths outside the owned ones. */
+export interface ChangedFilesBinding {
+  readonly verdict: 'bound' | 'no-owned-file' | 'extra-files';
+  readonly extraFiles: readonly string[];
+}
+
+/** The file rule of the stopped-to-merged proof: at least one owned file, and no other without approval. */
+export function changedFilesBinding(
+  workOrder: Pick<WorkOrderRecord, 'ownedPaths'>,
+  files: readonly string[],
+): ChangedFilesBinding {
+  const outside = files.filter((path) => !isOwnedPath(workOrder, path));
+  const extraFiles = boundedExtraFiles(outside);
+  if (outside.length === files.length) {
+    return { verdict: 'no-owned-file', extraFiles };
+  }
+  return { verdict: outside.length > 0 ? 'extra-files' : 'bound', extraFiles };
+}
+
 /**
  * The body binding: exactly one `Work order:` line, and it names this work
  * order. Two or more such lines, another work order's line, or no line at all
  * refuse the proof.
  */
-function workOrderBodyRefusal(body: string | null, workOrderId: string): CloseWorkOrderRefusal | null {
+export function workOrderBodyRefusal(body: string | null, workOrderId: string): CloseWorkOrderRefusal | null {
   if (body === null) {
     return 'pr-unverifiable';
   }
@@ -1603,14 +1618,14 @@ function workOrderBodyRefusal(body: string | null, workOrderId: string): CloseWo
 }
 
 /** The lane token on a boundary of the head branch: `lane-x` binds `helper/x-fix`. */
-function laneTokenMatches(workOrder: WorkOrderRecord, headRef: string): boolean {
+export function laneTokenMatches(workOrder: Pick<WorkOrderRecord, 'laneId'>, headRef: string): boolean {
   const token = workOrder.laneId.replace(/^lane-/, '').toLowerCase();
   const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return token.length > 0
     && new RegExp(`(^|[/_-])${escaped}($|[/_-])`).test(headRef.toLowerCase());
 }
 
-function isOwnedPath(workOrder: WorkOrderRecord, path: string): boolean {
+function isOwnedPath(workOrder: Pick<WorkOrderRecord, 'ownedPaths'>, path: string): boolean {
   if (hasPathTraversal(path)) return false;
   return workOrder.ownedPaths.some(
     (owned) => !hasPathTraversal(owned) && (path === owned || path.startsWith(`${owned}/`)),
