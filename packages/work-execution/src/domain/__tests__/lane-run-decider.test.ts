@@ -1154,6 +1154,11 @@ describe('collecting state', () => {
       expect(issued).toMatchObject({ issued: true, used: false });
       expect(decide(record({}), noOp({ freshReview: issued, briefCheck: { verdict: 'pending', seatIndex: 0, retries: 1 } })))
         .toMatchObject({ kind: 'wait', reason: 'review-pending' });
+      // An unusable answer to the fresh review parks: the FAIL at this head is not handed to another seat.
+      expect(decide(record({}), noOp({
+        freshReview: issued, reviewSeat: { ok: true, seatIndex: 0 },
+        briefCheck: { verdict: 'unknown', seatIndex: 0, retries: 1, unusableAnswer: true, latestSeatIntents: 2 },
+      }))).toMatchObject({ kind: 'park', reason: 'ambiguous', qualifier: 'brief-check' });
       expect(decide(record({}), noOp({ freshReview: issued, briefCheck: { verdict: 'passed', seatIndex: 0, retries: 1 } })))
         .toEqual({ kind: 'enter', to: 'gating' });
     });

@@ -719,6 +719,20 @@ describe('the repeat of a review without a usable answer', () => {
     }
   });
 
+  it('a failure at the same head keeps its seat: no other seat is asked after an unusable answer there', () => {
+    for (const [state, kind] of [['brief-check', 'brief-check'], ['code-review', 'code-review'], ['awaiting-premerge', 'pre-merge']] as const) {
+      for (const [reasonCode, detail] of UNUSABLE) {
+        const entries = journalOf(state, [
+          [reviewKey(kind, 0, HEAD12_A), 'review-failed'],
+          [reviewKey(kind, 0, HEAD12_A, 1), reasonCode, detail],
+        ]);
+        const facts = reviewFactsOf(CTX, runRecord(), state, entries, HEAD12_A, [collectedAttempt()]);
+        expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+        expect(laneRunReviewSeatUsage(entries, RUN_ID, kind, HEAD12_A)).toEqual({ latestSeatIntents: 2, exhaustedSeatIndexes: [] });
+      }
+    }
+  });
+
   it('a busy seat is no usable one: the seat with the unusable answer is asked before it', () => {
     const entries = journalOf('brief-check', [
       [reviewKey('brief-check', 0, HEAD12_A), 'seat-busy', 'seat-busy'],

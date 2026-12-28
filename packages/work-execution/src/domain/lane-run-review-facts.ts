@@ -37,8 +37,9 @@ export function isLaneRunReviewUnreachableDetail(detail: string | null | undefin
 /**
  * The details of an answer the reviewer SEAT spoilt: it was empty, cut off or not parseable
  * (`review-unknown`), or the session was not proven read-only (`review-no-receipt`). The repeat goes to the
- * next usable seat. A FAIL is not here in any form (`no-findings-on-fail`, `citation-invalid` and
- * `invalid-receipt` keep the seat): moving on from one would be shopping for a reviewer.
+ * next usable seat. A FAIL that could be read is not here (`no-findings-on-fail`, `citation-invalid` and
+ * `invalid-receipt` keep the seat): moving on from one would be shopping for a reviewer. An answer that broke
+ * the format as a whole gave no verdict, whatever words it holds.
  */
 const UNUSABLE_ANSWER_DETAILS: Readonly<Record<string, ReadonlySet<string>>> = {
   'review-unknown': new Set([
@@ -657,6 +658,7 @@ export function laneRunReviewSeatUsage(
   let latestSeatIntents = 0;
   const unknownBySeat = new Map<number, number>();
   const unusable = new Set<number>();
+  let failedHere = false;
   for (const intent of matching) {
     if (intent.seatIndex === latestSeatIndex) {
       latestSeatIntents += 1;
@@ -666,6 +668,7 @@ export function laneRunReviewSeatUsage(
     if (unusableAnswer) {
       unusable.add(intent.seatIndex);
     }
+    failedHere ||= finalReason === 'review-failed';
     if (finalReason === 'review-unknown' || unusableAnswer) {
       unknownBySeat.set(intent.seatIndex, (unknownBySeat.get(intent.seatIndex) ?? 0) + 1);
     }
@@ -680,7 +683,9 @@ export function laneRunReviewSeatUsage(
   return Object.freeze({
     latestSeatIntents,
     exhaustedSeatIndexes: Object.freeze(exhausted),
-    ...(unusable.size > 0 ? { unusableSeatIndexes: Object.freeze([...unusable].sort((a, b) => a - b)) } : {}),
+    // While a FAIL stands at this very head its seat keeps the review: another seat would judge the same code
+    // without those findings, and its PASS would replace the FAIL.
+    ...(unusable.size > 0 && !failedHere ? { unusableSeatIndexes: Object.freeze([...unusable].sort((a, b) => a - b)) } : {}),
   });
 }
 
