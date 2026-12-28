@@ -25,6 +25,7 @@ nl='
 ALLOWED_SHEBANGS='#!/bin/sh
 #!/usr/bin/env sh
 #!/bin/bash
+#!/bin/bash -p
 #!/usr/bin/env bash
 #!/bin/zsh
 #!/usr/bin/env zsh'
