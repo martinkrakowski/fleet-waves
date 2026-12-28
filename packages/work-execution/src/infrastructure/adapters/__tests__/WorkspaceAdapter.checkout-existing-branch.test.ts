@@ -1,33 +1,20 @@
 /**
  * Tests for `WorkspaceAdapter.checkoutExistingBranchWorktree`.
  *
- * Refusal modes are pinned explicitly:
- * - git subprocess output is decoded once at the boundary through
- *   `runRemovalGitRead` and `parseWorktreeList` over bounded bytes; unparseable,
- *   unanswered, timed-out or over-buffer output returns the typed result
- *   `{ outcome: 'unknown' }`, never a named error and never a clean or matching
- *   guess.
- * - request input is read once through `snapshotPlainData(request,
- *   types.isProxy)`; every hostile, array-shaped, reserved-key, wrong-type or
- *   non-conductor input returns the typed result
- *   `{ outcome: 'refused', reason: 'invalid-request' }` with zero commands run,
- *   never a thrown error.
- *
- * Every assertion checks real repository state or the exact recorded argv and
- * options, so a constant or identity implementation cannot pass. A single
- * refusal test in isolation would still pass on a constant returning that one
- * refusal; the suite as a whole pins distinct outcomes (prepared,
- * already-prepared, each refusal, unknown) and side-effect-free refusals, so
- * neither a constant nor an identity implementation survives it. In
- * particular, the moved-head test asserts that no `worktree add` ran and no
- * path was created, so it cannot be satisfied by the post-add re-check alone.
+ * Refusal modes, pinned explicitly (the function never throws):
+ * - a request `snapshotPlainData` or the field checks do not accept answers
+ *   `refused / invalid-request` with zero commands run;
+ * - an unanswered, over-buffer, cut-short or unparseable answer is `unknown`;
+ * - one table lists every state of the target path and of the git output with
+ *   its answer. Each row also compares the files, worktrees and branches before
+ *   and after, so a constant answer or a removed path cannot pass.
  */
 
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
@@ -38,7 +25,6 @@ import type {
 } from '../../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { CheckoutExistingBranchWorktreeRequest } from '../../../application/ports/out/WorkspacePort.out-port.js';
 
-/** Fixed readable SHA of the base commit created in each fixture. Not a literal constant result. */
 const BRANCH = 'fleet/run-01MAXEVSYPXA34XVWZNRPV3MEY';
 const OTHER_BRANCH = 'fleet/run-01MAXEVSYPXA34XVWZNRPV3MEZ';
 const MISSING_BRANCH = 'fleet/run-01MAXEVSYPXA34XVWZNRPV3MEY-missing';
@@ -118,37 +104,54 @@ function worktreeAddCalls(fixture: Fixture): readonly RecordedCall[] {
   );
 }
 
+const roots: string[] = [];
+let template = '';
+
+function makeRoot(): string {
+  // The physical temporary directory: a symlinked parent is a refusal of its own.
+  return fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'fleet-checkout-existing-'));
+}
+
+beforeAll(() => {
+  template = makeRoot();
+  git(template, ['init', '-q', '-b', 'main', '.']);
+  git(template, ['config', 'user.email', 'test@example.invalid']);
+  git(template, ['config', 'user.name', 'test']);
+  fs.writeFileSync(path.join(template, 'file.txt'), 'base\n');
+  git(template, ['add', '.']);
+  git(template, ['commit', '-qm', 'base']);
+  git(template, ['branch', BRANCH]);
+  git(template, ['branch', OTHER_BRANCH]);
+  // A second commit on main, so a moved-head check can name a real commit.
+  fs.writeFileSync(path.join(template, 'file.txt'), 'moved\n');
+  git(template, ['commit', '-qam', 'moved']);
+});
+
+afterEach(() => {
+  for (const root of roots.splice(0)) {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+afterAll(() => {
+  fs.rmSync(template, { recursive: true, force: true });
+});
+
 function makeFixture(): Fixture {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-checkout-existing-'));
+  const root = makeRoot();
+  roots.push(root);
   const clonePath = path.join(root, 'clone');
   const worktreeRoot = path.join(root, 'worktrees');
-  fs.mkdirSync(clonePath);
+  fs.cpSync(template, clonePath, { recursive: true });
   fs.mkdirSync(worktreeRoot);
-
-  git(clonePath, ['init', '-q', '-b', 'main', '.']);
-  git(clonePath, ['config', 'user.email', 'test@example.invalid']);
-  git(clonePath, ['config', 'user.name', 'test']);
-  fs.writeFileSync(path.join(clonePath, 'file.txt'), 'base\n');
-  git(clonePath, ['add', '.']);
-  git(clonePath, ['commit', '-qm', 'base']);
-  const head = git(clonePath, ['rev-parse', 'HEAD']);
-  git(clonePath, ['branch', BRANCH, head]);
-  git(clonePath, ['branch', OTHER_BRANCH, head]);
-
-  // A second commit on main, so a moved-head check can name a real commit.
-  fs.writeFileSync(path.join(clonePath, 'file.txt'), 'moved\n');
-  git(clonePath, ['add', '.']);
-  git(clonePath, ['commit', '-qm', 'moved']);
-  const movedHead = git(clonePath, ['rev-parse', 'HEAD']);
-
   const recording = new RecordingExecutor();
   return {
     root,
     clonePath,
     worktreeRoot,
     worktreePath: path.join(worktreeRoot, 'lane-1'),
-    head,
-    movedHead,
+    head: git(clonePath, ['rev-parse', BRANCH]),
+    movedHead: git(clonePath, ['rev-parse', 'main']),
     recording,
     adapter: new WorkspaceAdapter({ executor: recording }),
   };
@@ -167,7 +170,373 @@ function unanswered(error: string): CommandRunResult {
   return { signal: null, stdout: '', stderr: '', exitCode: null, error };
 }
 
+function revoked(target: object): unknown {
+  const { proxy, revoke } = Proxy.revocable(target, {});
+  revoke();
+  return proxy;
+}
+
+type Step =
+  | 'config' | 'tip' | 'list' | 'clone' | 'target' | 'parent'
+  | 'exists' | 'link' | 'add' | 'placed' | 'head' | 'status';
+
+/** Which question one recorded command asks; `placed` is the target path asked again after the add. */
+function stepOf(fixture: Fixture, argv: readonly string[]): Step {
+  if (argv[0] === 'test') {
+    return argv[1] === '-e' ? 'exists' : 'link';
+  }
+  if (argv[0] === 'sh') {
+    const asked = argv.at(-1);
+    if (asked === fixture.clonePath) return 'clone';
+    if (asked === fixture.worktreeRoot) return 'parent';
+    return worktreeAddCalls(fixture).length > 0 ? 'placed' : 'target';
+  }
+  const args = gitArgsOf(argv);
+  if (args.includes('worktree')) return args.includes('add') ? 'add' : 'list';
+  if (args.includes('rev-parse')) return args.includes('--verify') ? 'tip' : 'head';
+  return args.includes('status') ? 'status' : 'config';
+}
+
+/** Answers one step with `answer`, or runs `answer` before the real command when it returns nothing. */
+function at(step: Step, answer: (fixture: Fixture) => CommandRunResult | undefined | void) {
+  return (fixture: Fixture): void => {
+    fixture.recording.overrideWith((argv) =>
+      stepOf(fixture, argv) === step ? answer(fixture) ?? undefined : undefined,
+    );
+  };
+}
+
+function exits(exitCode: number, stdout = ''): CommandRunResult {
+  return { exitCode, signal: null, stdout, stderr: '' };
+}
+
+function link(target: string, linkPath: string): void {
+  fs.symlinkSync(target, linkPath, 'dir');
+}
+
+function addWorktree(fixture: Fixture, worktreePath: string, ...rest: string[]): void {
+  git(fixture.clonePath, ['worktree', 'add', '-q', worktreePath, ...rest]);
+}
+
+/** Moves the worktree root away and puts a symlink to `target` in its place. */
+function swapParent(fixture: Fixture, target: string): void {
+  fs.renameSync(fixture.worktreeRoot, path.join(fixture.root, 'moved-away'));
+  link(target, fixture.worktreeRoot);
+}
+
+/** Everything below the root outside a `.git` directory, plus the clone's branches and worktrees. */
+function stateOf(fixture: Fixture): Record<string, string> {
+  const state: Record<string, string> = {
+    refs: git(fixture.clonePath, ['for-each-ref']),
+    worktrees: git(fixture.clonePath, ['worktree', 'list', '--porcelain']),
+  };
+  const walk = (directory: string): void => {
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const full = path.join(directory, entry.name);
+      if (entry.isSymbolicLink()) {
+        state[full] = `link ${fs.readlinkSync(full)}`;
+      } else if (entry.isDirectory()) {
+        state[full] = 'directory';
+        if (entry.name !== '.git') walk(full);
+      } else {
+        state[full] = fs.readFileSync(full, 'utf8');
+      }
+    }
+  };
+  walk(fixture.root);
+  return state;
+}
+
+type Answer =
+  | 'prepared' | 'already-prepared' | 'unknown'
+  | 'head-mismatch' | 'worktree-dirty' | 'branch-checked-out' | 'path-exists-other' | 'git-refused';
+
+interface Row {
+  readonly name: string;
+  readonly answer: Answer;
+  readonly arrange: (fixture: Fixture) => Partial<CheckoutExistingBranchWorktreeRequest> | void;
+  /** Whether the one `worktree add` ran; without it nothing on disk may differ. */
+  readonly adds?: boolean;
+  readonly after?: (fixture: Fixture) => void;
+}
+
+const targetRows: readonly Row[] = [
+  { name: 'missing with a normal parent', answer: 'prepared', adds: true, arrange: () => undefined },
+  { name: 'the right worktree', answer: 'already-prepared', arrange: (f) => addWorktree(f, f.worktreePath, BRANCH) },
+  {
+    name: 'the right worktree reached through a symlinked parent', answer: 'already-prepared',
+    arrange: (f) => {
+      addWorktree(f, f.worktreePath, BRANCH);
+      link(f.worktreeRoot, path.join(f.root, 'alias'));
+      return { worktreePath: path.join(f.root, 'alias', 'lane-1') };
+    },
+  },
+  {
+    name: 'the right worktree with a changed file', answer: 'worktree-dirty',
+    arrange: (f) => {
+      addWorktree(f, f.worktreePath, BRANCH);
+      fs.writeFileSync(path.join(f.worktreePath, 'file.txt'), 'edited\n');
+    },
+  },
+  { name: 'a worktree on another branch', answer: 'path-exists-other', arrange: (f) => addWorktree(f, f.worktreePath, OTHER_BRANCH) },
+  { name: 'a detached worktree', answer: 'path-exists-other', arrange: (f) => addWorktree(f, f.worktreePath, '--detach', BRANCH) },
+  {
+    name: 'a plain folder with a file', answer: 'path-exists-other',
+    arrange: (f) => {
+      fs.mkdirSync(f.worktreePath);
+      fs.writeFileSync(path.join(f.worktreePath, 'keep.txt'), 'keep\n');
+    },
+  },
+  { name: 'an empty folder', answer: 'path-exists-other', arrange: (f) => fs.mkdirSync(f.worktreePath) },
+  { name: 'a file', answer: 'path-exists-other', arrange: (f) => fs.writeFileSync(f.worktreePath, 'keep\n') },
+  { name: 'a symlink to an empty folder', answer: 'path-exists-other', arrange: (f) => {
+    fs.mkdirSync(path.join(f.root, 'empty'));
+    link(path.join(f.root, 'empty'), f.worktreePath);
+  } },
+  { name: 'a symlink to nothing', answer: 'path-exists-other', arrange: (f) => link(path.join(f.root, 'nothing'), f.worktreePath) },
+  { name: 'a symlink to the clone on the branch', answer: 'path-exists-other', arrange: (f) => {
+    git(f.clonePath, ['checkout', '-q', BRANCH]);
+    link(f.clonePath, f.worktreePath);
+  } },
+  { name: 'a symlink to the worktree that holds the branch', answer: 'path-exists-other', arrange: (f) => {
+    addWorktree(f, path.join(f.root, 'other'), BRANCH);
+    link(path.join(f.root, 'other'), f.worktreePath);
+  } },
+  { name: 'a registered path replaced by a symlink to another worktree at the same commit', answer: 'path-exists-other', arrange: (f) => {
+    addWorktree(f, f.worktreePath, BRANCH);
+    addWorktree(f, path.join(f.root, 'other'), '--detach', BRANCH);
+    fs.renameSync(f.worktreePath, path.join(f.root, 'moved-away'));
+    link(path.join(f.root, 'other'), f.worktreePath);
+  } },
+  { name: 'a registered path whose folder is gone', answer: 'unknown', arrange: (f) => {
+    addWorktree(f, f.worktreePath, BRANCH);
+    fs.renameSync(f.worktreePath, path.join(f.root, 'moved-away'));
+  } },
+  { name: 'missing below a missing parent', answer: 'path-exists-other', arrange: (f) => ({ worktreePath: path.join(f.worktreeRoot, 'none', 'lane-1') }) },
+  { name: 'missing below a file', answer: 'path-exists-other', arrange: (f) => {
+    fs.writeFileSync(path.join(f.worktreeRoot, 'file'), 'keep\n');
+    return { worktreePath: path.join(f.worktreeRoot, 'file', 'lane-1') };
+  } },
+  { name: 'missing below a symlinked parent into the clone', answer: 'path-exists-other', arrange: (f) => {
+    fs.mkdirSync(path.join(f.clonePath, 'inside'));
+    link(path.join(f.clonePath, 'inside'), path.join(f.root, 'alias'));
+    return { worktreePath: path.join(f.root, 'alias', 'lane-1') };
+  } },
+  { name: 'missing below a symlinked parent within the worktree folder', answer: 'path-exists-other', arrange: (f) => {
+    fs.mkdirSync(path.join(f.worktreeRoot, 'real'));
+    link(path.join(f.worktreeRoot, 'real'), path.join(f.worktreeRoot, 'alias'));
+    return { worktreePath: path.join(f.worktreeRoot, 'alias', 'lane-1') };
+  } },
+  { name: 'missing below a symlinked parent to an outside folder', answer: 'path-exists-other', arrange: (f) => {
+    fs.mkdirSync(path.join(f.root, 'outside'));
+    link(path.join(f.root, 'outside'), path.join(f.worktreeRoot, 'alias'));
+    return { worktreePath: path.join(f.worktreeRoot, 'alias', 'lane-1') };
+  } },
+  { name: 'missing inside a clone that is named through a symlink', answer: 'path-exists-other', arrange: (f) => {
+    link(f.clonePath, path.join(f.root, 'clone-alias'));
+    return { clonePath: path.join(f.root, 'clone-alias'), worktreePath: path.join(f.clonePath, 'lane-1') };
+  } },
+  { name: 'the clone itself on the branch, with the clone named through a symlink', answer: 'path-exists-other', arrange: (f) => {
+    git(f.clonePath, ['checkout', '-q', BRANCH]);
+    link(f.clonePath, path.join(f.root, 'clone-alias'));
+    return { clonePath: path.join(f.root, 'clone-alias'), worktreePath: f.clonePath };
+  } },
+  { name: 'missing inside another registered worktree', answer: 'path-exists-other', arrange: (f) => {
+    addWorktree(f, path.join(f.root, 'other'), OTHER_BRANCH);
+    return { worktreePath: path.join(f.root, 'other', 'lane-1') };
+  } },
+];
+
+/** The state changes between the last check and the write; the real git then runs. */
+const swapRows: readonly Row[] = [
+  {
+    name: 'parent swapped for a symlink to an outside folder: git writes there', answer: 'unknown', adds: true,
+    arrange: at('add', (f) => {
+      fs.mkdirSync(path.join(f.root, 'outside'));
+      swapParent(f, path.join(f.root, 'outside'));
+    }),
+    after: (f) => expect(fs.readFileSync(path.join(f.root, 'outside', 'lane-1', 'file.txt'), 'utf8')).toBe('base\n'),
+  },
+  {
+    name: 'parent swapped for a symlink into the clone: git writes there', answer: 'unknown', adds: true,
+    arrange: at('add', (f) => swapParent(f, f.clonePath)),
+    after: (f) => expect(fs.existsSync(path.join(f.clonePath, 'lane-1', 'file.txt'))).toBe(true),
+  },
+  {
+    name: 'target becomes a symlink to an empty folder: git follows it', answer: 'unknown', adds: true,
+    arrange: at('add', (f) => {
+      fs.mkdirSync(path.join(f.root, 'empty'));
+      link(path.join(f.root, 'empty'), f.worktreePath);
+    }),
+    after: (f) => expect(fs.existsSync(path.join(f.root, 'empty', 'file.txt'))).toBe(true),
+  },
+  {
+    name: 'target becomes a folder with a file: git refuses', answer: 'git-refused', adds: true,
+    arrange: at('add', (f) => {
+      fs.mkdirSync(f.worktreePath);
+      fs.writeFileSync(path.join(f.worktreePath, 'keep.txt'), 'keep\n');
+    }),
+    after: (f) => expect(fs.readdirSync(f.worktreePath)).toEqual(['keep.txt']),
+  },
+  {
+    name: 'branch taken by another worktree: git refuses', answer: 'git-refused', adds: true,
+    arrange: at('add', (f) => addWorktree(f, path.join(f.root, 'other'), BRANCH)),
+    after: (f) => expect(fs.existsSync(f.worktreePath)).toBe(false),
+  },
+  {
+    name: 'branch deleted: git refuses', answer: 'git-refused', adds: true,
+    arrange: at('add', (f) => void git(f.clonePath, ['branch', '-qD', BRANCH])),
+    after: (f) => expect(fs.existsSync(f.worktreePath)).toBe(false),
+  },
+  {
+    name: 'branch moved: git checks out the new tip', answer: 'head-mismatch', adds: true,
+    arrange: at('add', (f) => void git(f.clonePath, ['update-ref', `refs/heads/${BRANCH}`, f.movedHead])),
+    after: (f) => expect(git(f.worktreePath, ['rev-parse', 'HEAD'])).toBe(f.movedHead),
+  },
+  {
+    name: 'a stray file appears in the new worktree', answer: 'worktree-dirty', adds: true,
+    arrange: at('status', (f) => fs.writeFileSync(path.join(f.worktreePath, 'stray.txt'), 'stray\n')),
+    after: (f) => expect(fs.existsSync(path.join(f.worktreePath, 'stray.txt'))).toBe(true),
+  },
+];
+
+/** Steps asked before the write, and after it. */
+const STEPS_BEFORE: readonly Step[] = ['config', 'tip', 'list', 'clone', 'target', 'parent', 'exists', 'link'];
+const STEPS_AFTER: readonly Step[] = ['placed', 'head', 'status'];
+
+const unansweredRows: readonly Row[] = [...STEPS_BEFORE, 'add' as const, ...STEPS_AFTER].flatMap((step) => {
+  const failures: Record<string, () => CommandRunResult> = {
+    'throws': () => { throw new Error('transport lost'); },
+    'times out': () => ({ ...unanswered('timeout'), errorCode: 'timeout' }),
+    'is killed by a signal': () => ({ exitCode: null, signal: 'SIGKILL', stdout: '', stderr: '' }),
+    'reports a code beside an exit 0': () => ({ ...exits(0), errorCode: 'timeout' }),
+  };
+  return Object.entries(failures).map(([failure, answer]): Row => ({
+    name: `${step} ${failure}`, answer: 'unknown', adds: !STEPS_BEFORE.includes(step), arrange: at(step, answer),
+  }));
+});
+
+function exitRow(step: Step, exitCode: number, answer: Answer): Row {
+  return {
+    name: `${step} exits ${String(exitCode)}`, answer, adds: !STEPS_BEFORE.includes(step),
+    arrange: at(step, () => exits(exitCode)),
+  };
+}
+
+const exitRows: readonly Row[] = [
+  exitRow('config', 128, 'unknown'),
+  exitRow('tip', 1, 'head-mismatch'),
+  exitRow('list', 128, 'unknown'),
+  exitRow('clone', 2, 'unknown'),
+  exitRow('target', 255, 'unknown'),
+  exitRow('parent', 255, 'unknown'),
+  exitRow('exists', 255, 'unknown'),
+  exitRow('link', 255, 'unknown'),
+  exitRow('add', 128, 'git-refused'),
+  exitRow('placed', 2, 'unknown'),
+  exitRow('head', 128, 'unknown'),
+  exitRow('status', 128, 'unknown'),
+];
+
+function textRow(step: Step, what: string, text: (fixture: Fixture) => string, answer: Answer = 'unknown'): Row {
+  return {
+    name: `${step} answers ${what}`, answer, adds: !STEPS_BEFORE.includes(step),
+    arrange: at(step, (f) => exits(0, text(f))),
+  };
+}
+
+/** A listing whose second entry is the right worktree with `lines` in place of its attributes. */
+function listing(fixture: Fixture, lines: string): string {
+  return `worktree ${fixture.clonePath}\nHEAD ${fixture.movedHead}\nbranch refs/heads/main\n\n`
+    + `worktree ${fixture.worktreePath}\n${lines}`;
+}
+
+const textRows: readonly Row[] = [
+  ...(['tip', 'head'] as const).flatMap((step) => [
+    textRow(step, 'nothing', () => ''),
+    textRow(step, 'a commit cut short', (f) => f.head.slice(0, 20)),
+    textRow(step, 'a commit without its line end', (f) => f.head),
+    textRow(step, 'a padded commit', (f) => ` ${f.head}\n`),
+    textRow(step, 'another commit', (f) => `${f.movedHead}\n`, 'head-mismatch'),
+  ]),
+  ...(['clone', 'target', 'parent', 'placed'] as const).flatMap((step) => [
+    textRow(step, 'nothing', () => ''),
+    textRow(step, 'a relative path', () => 'lane-1\n'),
+    textRow(step, 'a path cut short', (f) => f.root),
+    textRow(step, 'two lines', (f) => `${f.worktreePath}\n${f.worktreePath}\n`),
+  ]),
+  textRow('list', 'nothing', () => ''),
+  textRow('list', 'no porcelain', () => 'unexpected line\n\n'),
+  textRow('list', 'an entry without HEAD', (f) => listing(f, `branch refs/heads/${BRANCH}\n\n`)),
+  textRow('list', 'an entry without a branch', (f) => listing(f, `HEAD ${f.head}\n\n`)),
+  textRow('list', 'a remote ref as the branch', (f) => listing(f, `HEAD ${f.head}\nbranch refs/remotes/origin/${BRANCH}\n\n`)),
+  textRow('list', 'a padded branch', (f) => listing(f, `HEAD ${f.head}\nbranch refs/heads/${BRANCH} \n\n`)),
+  textRow('list', 'a branch with a carriage return', (f) => listing(f, `HEAD ${f.head}\nbranch refs/heads/${BRANCH}\r\n\n`)),
+  textRow('list', 'a branch cut short', (f) => listing(f, `HEAD ${f.head}\nbranch refs/heads/${BRANCH.slice(0, 12)}`)),
+  textRow('status', 'an empty line', () => '\n'),
+  textRow('status', 'a blank line', () => ' \n'),
+  textRow('status', 'no porcelain', () => 'not a status line\n'),
+  textRow('status', 'a line cut short', () => '?? stray'),
+  textRow('status', 'a carriage return', () => '?? .lane/brief.md\r\n'),
+  textRow('status', 'an untracked file', () => '?? stray.txt\n', 'worktree-dirty'),
+  {
+    name: 'status over the buffer for the right worktree', answer: 'unknown',
+    arrange: (f) => {
+      addWorktree(f, f.worktreePath, BRANCH);
+      at('status', () => ({ ...unanswered('over'), errorCode: 'max-buffer' }))(f);
+    },
+  },
+  {
+    name: 'another commit as HEAD of the right worktree', answer: 'head-mismatch',
+    arrange: (f) => {
+      addWorktree(f, f.worktreePath, BRANCH);
+      at('head', () => exits(0, `${f.movedHead}\n`))(f);
+    },
+  },
+  {
+    name: 'the branch checked out in the clone itself', answer: 'branch-checked-out',
+    arrange: (f) => void git(f.clonePath, ['checkout', '-q', BRANCH]),
+  },
+];
+
+function resultOf(answer: Answer): unknown {
+  return answer === 'prepared' || answer === 'already-prepared' || answer === 'unknown'
+    ? { outcome: answer }
+    : { outcome: 'refused', reason: answer };
+}
+
 describe('WorkspaceAdapter.checkoutExistingBranchWorktree', () => {
+  const rows = [...targetRows, ...swapRows, ...unansweredRows, ...exitRows, ...textRows];
+  it.each(rows.map((row) => [row.answer, row.name, row] as const))(
+    'answers %s: %s',
+    async (answer, _name, { arrange, adds = false, after }) => {
+      const fixture = makeFixture();
+      const request = { ...validRequest(fixture), ...arrange(fixture) };
+      const before = stateOf(fixture);
+
+      expect(await fixture.adapter.checkoutExistingBranchWorktree(request)).toEqual(resultOf(answer));
+
+      expect(worktreeAddCalls(fixture)).toHaveLength(adds ? 1 : 0);
+      if (!adds) {
+        expect(stateOf(fixture)).toEqual(before);
+      }
+      after?.(fixture);
+    },
+  );
+
+  it('returns unknown when a git read fails, times out, or emits unparseable output', async () => {
+    const answers: Record<string, CommandRunResult> = {
+      fails: exits(128), 'times out': unanswered('timeout'), 'is unparseable': exits(0, 'unexpected porcelain line\n'),
+    };
+    for (const [name, answer] of Object.entries(answers)) {
+      const fixture = makeFixture();
+      at('list', () => answer)(fixture);
+      expect(await fixture.adapter.checkoutExistingBranchWorktree(validRequest(fixture)), name).toEqual({ outcome: 'unknown' });
+      expect(worktreeAddCalls(fixture), name).toHaveLength(0);
+      expect(fs.existsSync(fixture.worktreePath), name).toBe(false);
+    }
+  });
+
   it('checks out an existing conductor branch at exact head in a real git repo and treats retry as already-prepared', async () => {
     const fixture = makeFixture();
     const request = validRequest(fixture);
@@ -251,66 +620,6 @@ describe('WorkspaceAdapter.checkoutExistingBranchWorktree', () => {
     expect(git(otherPath, ['status', '--porcelain'])).toBe('');
   });
 
-  it('returns unknown when a git read fails, times out, or emits unparseable output', async () => {
-    const failed = makeFixture();
-    failed.recording.overrideWith((argv) =>
-      isGitCall(argv) && gitArgsOf(argv).includes('list')
-        ? { signal: null, stdout: '', stderr: 'fatal: unable to read worktrees', exitCode: 128 }
-        : undefined,
-    );
-    expect(await failed.adapter.checkoutExistingBranchWorktree(validRequest(failed))).toEqual({ outcome: 'unknown' });
-    expect(worktreeAddCalls(failed)).toHaveLength(0);
-    expect(fs.existsSync(failed.worktreePath)).toBe(false);
-
-    const timedOut = makeFixture();
-    let timedOutOptions: CommandRunOptions | undefined;
-    timedOut.recording.overrideWith((argv, options) => {
-      if (isGitCall(argv) && gitArgsOf(argv).includes('rev-parse') && gitArgsOf(argv).includes('--verify')) {
-        timedOutOptions = options;
-        return unanswered('timeout');
-      }
-      return undefined;
-    });
-    expect(await timedOut.adapter.checkoutExistingBranchWorktree(validRequest(timedOut))).toEqual({ outcome: 'unknown' });
-    expect(timedOutOptions?.timeoutMs).toBe(GIT_TIMEOUT_MS);
-    expect(timedOutOptions?.maxBufferBytes).toBe(REMOVAL_READ_MAX_BUFFER_BYTES);
-    expect(worktreeAddCalls(timedOut)).toHaveLength(0);
-    expect(fs.existsSync(timedOut.worktreePath)).toBe(false);
-
-    const unparseable = makeFixture();
-    unparseable.recording.overrideWith((argv) =>
-      isGitCall(argv) && gitArgsOf(argv).includes('list')
-        ? { signal: null, stdout: 'unexpected porcelain line\n', stderr: '', exitCode: 0 }
-        : undefined,
-    );
-    expect(await unparseable.adapter.checkoutExistingBranchWorktree(validRequest(unparseable))).toEqual({ outcome: 'unknown' });
-    expect(worktreeAddCalls(unparseable)).toHaveLength(0);
-    expect(fs.existsSync(unparseable.worktreePath)).toBe(false);
-
-    // A max-buffer overrun during the already-prepared status read is unknown, never clean.
-    const overBuffer = makeFixture();
-    git(overBuffer.clonePath, ['worktree', 'add', '-q', overBuffer.worktreePath, BRANCH]);
-    overBuffer.recording.overrideWith((argv) =>
-      isGitCall(argv) && gitArgsOf(argv).includes('status')
-        ? { signal: null, stdout: '', stderr: '', exitCode: null, errorCode: 'max-buffer' }
-        : undefined,
-    );
-    expect(await overBuffer.adapter.checkoutExistingBranchWorktree(validRequest(overBuffer))).toEqual({ outcome: 'unknown' });
-    expect(worktreeAddCalls(overBuffer)).toHaveLength(0);
-
-    // An unanswered worktree add is unknown: the worktree may or may not exist.
-    const unansweredAdd = makeFixture();
-    unansweredAdd.recording.overrideWith((argv) => {
-      if (isGitCall(argv) && gitArgsOf(argv).includes('worktree') && gitArgsOf(argv).includes('add')) {
-        return unanswered('timeout');
-      }
-      return undefined;
-    });
-    expect(await unansweredAdd.adapter.checkoutExistingBranchWorktree(validRequest(unansweredAdd))).toEqual({ outcome: 'unknown' });
-    expect(worktreeAddCalls(unansweredAdd)).toHaveLength(1);
-    expect(fs.existsSync(unansweredAdd.worktreePath)).toBe(false);
-  });
-
   it('refuses hostile, Proxy, throwing-getter, and non-conductor requests without running commands', async () => {
     const fixture = makeFixture();
     const base = validRequest(fixture);
@@ -352,6 +661,14 @@ describe('WorkspaceAdapter.checkoutExistingBranchWorktree', () => {
       { name: 'sparse array inside array field', input: { ...base, recordedHost: sparse } },
       { name: 'array-like object with lying length', input: { ...base, clonePath: lyingLength } },
       { name: 'array-like object with enormous length', input: { ...base, recordedHost: { length: 2 ** 31 } } },
+      { name: 'revoked Proxy', input: revoked(base) },
+      { name: 'revoked Proxy as recordedHost', input: { ...base, recordedHost: revoked(validHost()) } },
+      { name: 'revoked array Proxy as recordedHost', input: { ...base, recordedHost: revoked([]) } },
+      { name: 'explicit undefined hostName', input: { ...base, recordedHost: { ...validHost(), hostName: undefined } } },
+      { name: 'parent segment in worktreePath', input: { ...base, worktreePath: `${fixture.worktreeRoot}/../lane-1` } },
+      { name: 'relative worktreePath', input: { ...base, worktreePath: 'lane-1' } },
+      { name: 'worktreePath equal to the clone', input: { ...base, worktreePath: base.clonePath } },
+      { name: 'worktreePath inside the clone', input: { ...base, worktreePath: `${base.clonePath}/lane-1` } },
       { name: 'explicit undefined recordedHost', input: { ...base, recordedHost: undefined } },
       { name: 'non-conductor branch main', input: { ...base, branch: 'main' } },
       { name: 'non-conductor branch feature/topic-1', input: { ...base, branch: 'feature/topic-1' } },
@@ -369,66 +686,73 @@ describe('WorkspaceAdapter.checkoutExistingBranchWorktree', () => {
     expect(fs.existsSync(fixture.worktreePath)).toBe(false);
   });
 
+  it('refuses a request with too many keys without listing its keys', async () => {
+    const fixture = makeFixture();
+    const wide: Record<string, unknown> = { ...validRequest(fixture) };
+    const wideHost: Record<string, unknown> = { ...validHost() };
+    for (let index = 0; index < 100_000; index += 1) {
+      wide[`key${String(index)}`] = index;
+      wideHost[`key${String(index)}`] = index;
+    }
+    const listed = [
+      vi.spyOn(Reflect, 'ownKeys'), vi.spyOn(Object, 'keys'), vi.spyOn(Object, 'getOwnPropertyNames'),
+    ];
+    let results: unknown[];
+    let listedWide: boolean;
+    try {
+      results = [
+        await fixture.adapter.checkoutExistingBranchWorktree(wide as never),
+        await fixture.adapter.checkoutExistingBranchWorktree({
+          ...validRequest(fixture),
+          recordedHost: wideHost as never,
+        }),
+      ];
+      listedWide = listed.some((spy) => spy.mock.calls.some(([value]) => value === wide || value === wideHost));
+    } finally {
+      listed.forEach((spy) => spy.mockRestore());
+    }
+    expect(results).toEqual([
+      { outcome: 'refused', reason: 'invalid-request' },
+      { outcome: 'refused', reason: 'invalid-request' },
+    ]);
+    expect(listedWide).toBe(false);
+    expect(fixture.recording.calls).toHaveLength(0);
+  });
+
   it('returns unknown without invoking getters or Proxy traps on hostile subprocess results', async () => {
-    const getterFixture = makeFixture();
-    let getterRuns = 0;
-    const throwingGetter = {
-      exitCode: 0,
-      signal: null,
-      stderr: '',
-      get stdout(): string {
-        getterRuns += 1;
-        throw new Error('stdout getter ran');
+    let observed = 0;
+    const plain = { exitCode: 0, signal: null, stdout: '', stderr: '' };
+    const withGetter = Object.defineProperty({ ...plain }, 'stdout', {
+      enumerable: true,
+      get() {
+        observed += 1;
+        throw new Error('getter ran');
       },
+    });
+    const proxied = new Proxy(plain, {
+      get(_target, key) {
+        // Awaiting any value asks for `then`; nothing else may be read.
+        if (key === 'then') return undefined;
+        observed += 1;
+        throw new Error('trap ran');
+      },
+    });
+    const hostile: Record<string, unknown> = {
+      getter: withGetter, proxy: proxied, 'wrong type': { ...plain, stdout: 42 }, 'unknown key': { ...plain, extra: 1 },
     };
-    getterFixture.recording.overrideWith((argv) =>
-      isGitCall(argv) && gitArgsOf(argv).includes('--verify')
-        ? throwingGetter as unknown as CommandRunResult
-        : undefined,
-    );
-    expect(await getterFixture.adapter.checkoutExistingBranchWorktree(validRequest(getterFixture))).toEqual({
-      outcome: 'unknown',
-    });
-    expect(getterRuns).toBe(0);
-    expect(worktreeAddCalls(getterFixture)).toHaveLength(0);
-    expect(fs.existsSync(getterFixture.worktreePath)).toBe(false);
-
-    const proxyFixture = makeFixture();
-    let trapRuns = 0;
-    const proxyResult = new Proxy(
-      { exitCode: 0, signal: null, stdout: '', stderr: '' },
-      {
-        get(_target, key) {
-          if (key === 'then') {
-            return undefined;
-          }
-          trapRuns += 1;
-          throw new Error('proxy trap ran');
-        },
-      },
-    );
-    proxyFixture.recording.overrideWith((argv) =>
-      isGitCall(argv) && gitArgsOf(argv).includes('--verify')
-        ? proxyResult as unknown as CommandRunResult
-        : undefined,
-    );
-    expect(await proxyFixture.adapter.checkoutExistingBranchWorktree(validRequest(proxyFixture))).toEqual({
-      outcome: 'unknown',
-    });
-    expect(trapRuns).toBe(0);
-    expect(worktreeAddCalls(proxyFixture)).toHaveLength(0);
-    expect(fs.existsSync(proxyFixture.worktreePath)).toBe(false);
-
-    const wrongTypeFixture = makeFixture();
-    wrongTypeFixture.recording.overrideWith((argv) =>
-      isGitCall(argv) && gitArgsOf(argv).includes('--verify')
-        ? { exitCode: 0, signal: null, stdout: 42, stderr: '' } as unknown as CommandRunResult
-        : undefined,
-    );
-    expect(await wrongTypeFixture.adapter.checkoutExistingBranchWorktree(validRequest(wrongTypeFixture))).toEqual({
-      outcome: 'unknown',
-    });
-    expect(worktreeAddCalls(wrongTypeFixture)).toHaveLength(0);
+    for (const [name, result] of Object.entries(hostile)) {
+      const fixture = makeFixture();
+      let answered = false;
+      at('tip', () => {
+        answered = true;
+        return result as CommandRunResult;
+      })(fixture);
+      expect(await fixture.adapter.checkoutExistingBranchWorktree(validRequest(fixture)), name)
+        .toEqual({ outcome: 'unknown' });
+      expect(answered, name).toBe(true);
+      expect(worktreeAddCalls(fixture), name).toHaveLength(0);
+    }
+    expect(observed).toBe(0);
   });
 
   it('refuses recordedHost missing required AttemptRunnerRecord fields before routing', async () => {
@@ -453,55 +777,6 @@ describe('WorkspaceAdapter.checkoutExistingBranchWorktree', () => {
     }
     expect(routed).toHaveLength(0);
     expect(fixture.recording.calls).toHaveLength(0);
-  });
-
-  it('returns unknown when a worktree list entry is missing HEAD or branch or has a malformed branch line', async () => {
-    const listBuilders: readonly ((fixture: Fixture) => string)[] = [
-      (fixture) =>
-        `worktree ${fixture.clonePath}\nHEAD ${fixture.head}\nbranch refs/heads/main\n\n` +
-        `worktree ${fixture.worktreePath}\nbranch refs/heads/${BRANCH}\n`,
-      (fixture) =>
-        `worktree ${fixture.clonePath}\nHEAD ${fixture.head}\nbranch refs/heads/main\n\n` +
-        `worktree ${fixture.worktreePath}\nHEAD ${fixture.head}\n`,
-      (fixture) =>
-        `worktree ${fixture.clonePath}\nHEAD ${fixture.head}\nbranch refs/heads/main\n\n` +
-        `worktree ${fixture.worktreePath}\nHEAD ${fixture.head}\nbranch refs/remotes/origin/${BRANCH}\n`,
-      // A padded branch line is malformed: the branch name is never trimmed,
-      // so the listing does not parse and the answer is unknown.
-      (fixture) =>
-        `worktree ${fixture.clonePath}\nHEAD ${fixture.head}\nbranch refs/heads/main\n\n` +
-        `worktree ${fixture.worktreePath}\nHEAD ${fixture.head}\nbranch refs/heads/${BRANCH} \n`,
-    ];
-    for (const buildList of listBuilders) {
-      const fixture = makeFixture();
-      git(fixture.clonePath, ['worktree', 'add', '-q', fixture.worktreePath, BRANCH]);
-      const output = buildList(fixture);
-      fixture.recording.overrideWith((argv) =>
-        isGitCall(argv) && gitArgsOf(argv).includes('list')
-          ? { signal: null, stdout: output, stderr: '', exitCode: 0 }
-          : undefined,
-      );
-      expect(await fixture.adapter.checkoutExistingBranchWorktree(validRequest(fixture))).toEqual({
-        outcome: 'unknown',
-      });
-      expect(worktreeAddCalls(fixture)).toHaveLength(0);
-    }
-  });
-
-  it('refuses path-exists-other when a symlinked worktreePath resolves to the clone itself', async () => {
-    const fixture = makeFixture();
-    git(fixture.clonePath, ['checkout', '-q', BRANCH]);
-    const linkPath = path.join(fixture.root, 'clone-link');
-    fs.symlinkSync(fixture.clonePath, linkPath, 'dir');
-
-    const result = await fixture.adapter.checkoutExistingBranchWorktree({
-      ...validRequest(fixture),
-      worktreePath: linkPath,
-    });
-    expect(result).toEqual({ outcome: 'refused', reason: 'path-exists-other' });
-    expect(worktreeAddCalls(fixture)).toHaveLength(0);
-    expect(git(fixture.clonePath, ['rev-parse', '--abbrev-ref', 'HEAD'])).toBe(BRANCH);
-    expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
   });
 
   it('accepts a legacy alias runner block without a host name and routes it to the host resolver', async () => {
@@ -532,74 +807,13 @@ describe('WorkspaceAdapter.checkoutExistingBranchWorktree', () => {
     expect(routed[0]).toEqual(legacyHost);
     expect(git(fixture.worktreePath, ['rev-parse', 'HEAD'])).toBe(fixture.head);
 
-    // The same block with the optional host name spelled out and left empty
-    // is the same shape — absent, not refused — and it reaches the resolver
-    // as well.
-    const second = makeFixture();
-    const secondRouted: unknown[] = [];
-    const secondAdapter = new WorkspaceAdapter({
-      executorForRecordedHost: (recorded) => {
-        secondRouted.push(recorded);
-        return { ok: true, executor: second.recording };
-      },
-    });
-    const withEmptyHostName = await secondAdapter.checkoutExistingBranchWorktree({
-      ...validRequest(second),
-      recordedHost: { ...legacyHost, hostName: undefined },
-    });
-    expect(withEmptyHostName).toEqual({ outcome: 'prepared' });
-    expect(secondRouted).toHaveLength(1);
-    expect(secondRouted[0]).toEqual(legacyHost);
-    expect(git(second.worktreePath, ['rev-parse', 'HEAD'])).toBe(second.head);
-  });
-
-  it('returns unknown when the post-add porcelain status is malformed and refuses a dirty one', async () => {
-    for (const malformed of ['\n', ' \n', 'not a porcelain status line\n']) {
-      const fixture = makeFixture();
-      fixture.recording.overrideWith((argv) =>
-        isGitCall(argv) && gitArgsOf(argv).includes('status')
-          ? { signal: null, stdout: malformed, stderr: '', exitCode: 0 }
-          : undefined,
-      );
-      expect(await fixture.adapter.checkoutExistingBranchWorktree(validRequest(fixture))).toEqual({
-        outcome: 'unknown',
-      });
-      expect(worktreeAddCalls(fixture)).toHaveLength(1);
-    }
-
-    // A real porcelain record is dirty, not malformed.
-    const dirty = makeFixture();
-    dirty.recording.overrideWith((argv) =>
-      isGitCall(argv) && gitArgsOf(argv).includes('status')
-        ? { signal: null, stdout: '?? stray.txt\n', stderr: '', exitCode: 0 }
-        : undefined,
-    );
-    expect(await dirty.adapter.checkoutExistingBranchWorktree(validRequest(dirty))).toEqual({
-      outcome: 'refused',
-      reason: 'worktree-dirty',
-    });
-    expect(worktreeAddCalls(dirty)).toHaveLength(1);
-  });
-
-  it('refuses path-exists-other when the requested path is a symlink to another registered worktree', async () => {
-    const fixture = makeFixture();
-    const otherPath = path.join(fixture.worktreeRoot, 'other');
-    git(fixture.clonePath, ['worktree', 'add', '-q', otherPath, BRANCH]);
-    const linkPath = path.join(fixture.root, 'lane-link');
-    fs.symlinkSync(otherPath, linkPath, 'dir');
-
-    // The link points at a worktree that already holds the requested branch
-    // at the requested head, but it is not the requested path: that worktree
-    // is never reused.
-    const result = await fixture.adapter.checkoutExistingBranchWorktree({
+    // A null host name is the same legacy shape and reaches the resolver as well.
+    const nullHostName = { ...legacyHost, hostName: null };
+    expect(await adapter.checkoutExistingBranchWorktree({
       ...validRequest(fixture),
-      worktreePath: linkPath,
-    });
-    expect(result).toEqual({ outcome: 'refused', reason: 'path-exists-other' });
-    expect(worktreeAddCalls(fixture)).toHaveLength(0);
-    expect(git(otherPath, ['rev-parse', 'HEAD'])).toBe(fixture.head);
-    expect(git(otherPath, ['symbolic-ref', '--short', 'HEAD'])).toBe(BRANCH);
-    expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
+      recordedHost: nullHostName,
+    })).toEqual({ outcome: 'already-prepared' });
+    expect(routed[1]).toEqual(nullHostName);
   });
 
   it('refuses an untrusted clone configuration before any other command', async () => {
@@ -662,60 +876,6 @@ describe('WorkspaceAdapter.checkoutExistingBranchWorktree', () => {
     }
   });
 
-  it('refuses path-exists-other for an unlisted directory or a listed worktree on another branch', async () => {
-    const unlisted = makeFixture();
-    fs.mkdirSync(unlisted.worktreePath, { recursive: true });
-    fs.writeFileSync(path.join(unlisted.worktreePath, 'unrelated.txt'), 'keep\n');
-    expect(await unlisted.adapter.checkoutExistingBranchWorktree(validRequest(unlisted))).toEqual({
-      outcome: 'refused',
-      reason: 'path-exists-other',
-    });
-    expect(worktreeAddCalls(unlisted)).toHaveLength(0);
-    expect(fs.readFileSync(path.join(unlisted.worktreePath, 'unrelated.txt'), 'utf8')).toBe('keep\n');
-
-    const otherBranch = makeFixture();
-    git(otherBranch.clonePath, ['worktree', 'add', '-q', otherBranch.worktreePath, OTHER_BRANCH]);
-    expect(await otherBranch.adapter.checkoutExistingBranchWorktree(validRequest(otherBranch))).toEqual({
-      outcome: 'refused',
-      reason: 'path-exists-other',
-    });
-    expect(worktreeAddCalls(otherBranch)).toHaveLength(0);
-    expect(git(otherBranch.worktreePath, ['symbolic-ref', '--short', 'HEAD'])).toBe(OTHER_BRANCH);
-  });
-
-  it('refuses git-refused when worktree add fails and returns unknown when the probe or host resolver cannot answer', async () => {
-    const addFails = makeFixture();
-    addFails.recording.overrideWith((argv) =>
-      isGitCall(argv) && gitArgsOf(argv).includes('worktree') && gitArgsOf(argv).includes('add')
-        ? { signal: null, stdout: '', stderr: 'fatal: could not create worktree', exitCode: 128 }
-        : undefined,
-    );
-    expect(await addFails.adapter.checkoutExistingBranchWorktree(validRequest(addFails))).toEqual({
-      outcome: 'refused',
-      reason: 'git-refused',
-    });
-    expect(fs.existsSync(addFails.worktreePath)).toBe(false);
-
-    const probeFails = makeFixture();
-    probeFails.recording.overrideWith((argv) =>
-      argv[0] === 'test' ? unanswered('transport lost') : undefined,
-    );
-    expect(await probeFails.adapter.checkoutExistingBranchWorktree(validRequest(probeFails))).toEqual({
-      outcome: 'unknown',
-    });
-    expect(worktreeAddCalls(probeFails)).toHaveLength(0);
-
-    const noExecutor = new WorkspaceAdapter({
-      executorForRecordedHost: () => ({ ok: false, reason: 'unknown-host' }),
-    });
-    const hostFixture = makeFixture();
-    expect(await noExecutor.checkoutExistingBranchWorktree({
-      ...validRequest(hostFixture),
-      recordedHost: validHost(),
-    })).toEqual({ outcome: 'unknown' });
-    expect(hostFixture.recording.calls).toHaveLength(0);
-  });
-
   it('records the recordedHost route and accepts null recordedHost', async () => {
     const fixture = makeFixture();
     const routed: string[] = [];
@@ -741,6 +901,14 @@ describe('WorkspaceAdapter.checkoutExistingBranchWorktree', () => {
       recordedHost: null,
     })).toEqual({ outcome: 'prepared' });
     expect(git(withNull.worktreePath, ['rev-parse', 'HEAD'])).toBe(withNull.head);
+
+    // The same resolver refusing a named host leaves the question unanswered.
+    const callsBefore = withNull.recording.calls.length;
+    expect(await nullHost.checkoutExistingBranchWorktree({
+      ...validRequest(withNull),
+      recordedHost: validHost(),
+    })).toEqual({ outcome: 'unknown' });
+    expect(withNull.recording.calls).toHaveLength(callsBefore);
   });
 });
 

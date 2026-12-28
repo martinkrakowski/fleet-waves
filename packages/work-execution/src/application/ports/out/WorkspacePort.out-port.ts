@@ -142,13 +142,17 @@ export type PrepareLaneWorktreeResult =
 export interface CheckoutExistingBranchWorktreeRequest {
   /** The project profile's clone on the reserved host (absolute, normalised). */
   readonly clonePath: string;
-  /** The reservation's worktree path (absolute, normalised, outside the clone). */
+  /**
+   * The reservation's worktree path (absolute, normalised, outside the clone).
+   * A new worktree is made only where its parent directory exists and is
+   * reached through no symlink.
+   */
   readonly worktreePath: string;
   /** The safe conductor branch the salvage run already holds. */
   readonly branch: string;
   /** 40 lowercase hex: the exact commit the local branch tip must name. */
   readonly expectedHead: string;
-  /** Routes the executor to the recorded host when present. */
+  /** Routes the executor to the recorded host when present. An unused optional field is left out, never `undefined`. */
   readonly recordedHost?: AttemptRunnerRecord | null;
 }
 
@@ -170,7 +174,11 @@ export type CheckoutExistingBranchWorktreeResult =
       readonly reason: 'clone-config-untrusted';
       readonly keys: readonly string[];
     }
-  /** An unanswered, timed-out or unparseable git read: nothing is treated as clean or matching. */
+  /**
+   * An unanswered, timed-out or unparseable read, or a new worktree that does
+   * not stand at the requested path: nothing is treated as clean or matching,
+   * and nothing is removed.
+   */
   | { readonly outcome: 'unknown' };
 
 /**
