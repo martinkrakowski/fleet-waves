@@ -1,12 +1,19 @@
+"use client";
+
+import { usePathname } from "next/navigation";
+import { footerLines } from "./route-facts";
+
 /**
- * The shell footer: the station status and route notice line.
+ * The shell footer: the route notice lines, derived from the same route
+ * table as the breadcrumb.
  */
 export function Footer() {
+  const lines = footerLines(usePathname());
   return (
     <footer className="footer">
-      <span>fixture</span>
-      <span>clocks run in the browser</span>
-      <span>GET /v1/attempts is not on this station</span>
+      {lines.map((line) => (
+        <span key={line}>{line}</span>
+      ))}
     </footer>
   );
 }
