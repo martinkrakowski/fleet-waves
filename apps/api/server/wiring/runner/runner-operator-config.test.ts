@@ -1,21 +1,21 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, readFileSync, readdirSync, chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer, connect } from "node:net";
+import { existsSync, readFileSync, statSync, readdirSync, chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, connect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { configureJobTokenVerifierPort, getJobTokenVerifierPort, getRunnerCredentialPort, configureRunnerCredentialPort } from "./runner-credentials.js";
-import { getLeaseStore, resetLeaseStore } from "./runner-leases.js";
+import { getLeaseStore, resetLeaseStore, type LeaseSpec, type LeaseStore } from "./runner-leases.js";
 import { configureTrustedTlsProxies, getTrustedTlsProxies, isRunnerTransportAllowed } from "./runner-limits.js";
 import {
   RUNNER_CLIENT_DIGEST_FILE_ENV,
   RUNNER_DIGEST_FILE_ENV,
   RUNNER_DURABLE_OUTCOMES_ENV,
-  RUNNER_STATE_LOCK_NAME,
+  RUNNER_OWNER_FILE_NAME,
   RUNNER_TRUSTED_PROXIES_ENV,
   configureRunnerFromEnv,
   parseTrustedTlsProxies,
@@ -30,12 +30,69 @@ let dir: string;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "runner-opcfg-"));
 });
-afterEach(() => {
+afterEach(async () => {
+  for (const child of apis.splice(0)) await killApi(child);
+  configureRunnerFromEnv({});
   configureTrustedTlsProxies(null);
   configureRunnerCredentialPort(null);
   resetLeaseStore();
   rmSync(dir, { recursive: true, force: true });
 });
+
+// The built API as a second real process. Its command line names the test's own directory, and it is only signalled
+// through the handle of its own start, while it still runs under that name.
+const API_ENTRY = fileURLToPath(new URL("../../../.output/server/index.mjs", import.meta.url));
+const API_LIMIT_MS = 30_000;
+const apis: ChildProcess[] = [];
+interface Api {
+  readonly child: ChildProcess;
+  readonly port: number;
+  readonly stderr: () => string;
+}
+async function freePort(): Promise<number> {
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const { port } = probe.address() as AddressInfo;
+  probe.close();
+  await once(probe, "close");
+  return port;
+}
+async function startApi(env: Record<string, string>): Promise<Api> {
+  if (!existsSync(API_ENTRY)) throw new Error(`build output missing: ${API_ENTRY}`);
+  const port = await freePort();
+  const child = spawn(process.execPath, [API_ENTRY, dir], {
+    stdio: ["ignore", "ignore", "pipe"],
+    env: { PATH: process.env.PATH ?? "", HOST: "127.0.0.1", NITRO_HOST: "127.0.0.1", PORT: String(port), NITRO_PORT: String(port), ...env },
+  });
+  apis.push(child);
+  let stderr = "";
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString();
+  });
+  return { child, port, stderr: () => stderr };
+}
+const ended = (child: ChildProcess): boolean => child.exitCode !== null || child.signalCode !== null;
+async function apiServes(api: Api): Promise<void> {
+  const deadline = Date.now() + API_LIMIT_MS;
+  while (Date.now() < deadline) {
+    if (ended(api.child)) throw new Error(`the API ended before it served: ${api.stderr()}`);
+    const status = await fetch(`http://127.0.0.1:${api.port}/health`).then((answer) => answer.status, () => 0);
+    if (status === 200) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error("the API did not serve in time");
+}
+async function apiExit(api: Api): Promise<number | null> {
+  if (!ended(api.child)) await once(api.child, "close", { signal: AbortSignal.timeout(API_LIMIT_MS) });
+  return api.child.exitCode;
+}
+async function killApi(child: ChildProcess): Promise<void> {
+  if (ended(child)) return;
+  if (!readFileSync(`/proc/${child.pid}/cmdline`, "utf8").includes(dir)) throw new Error("not the process of this test");
+  const gone = once(child, "exit");
+  child.kill("SIGKILL");
+  await gone;
+}
 const token = (): string => randomBytes(32).toString("base64url");
 const putDigest = (content: string, mode = 0o600): string => {
   const file = join(dir, "digests");
@@ -178,14 +235,10 @@ describe("configureRunnerFromEnv", () => {
   const makeState = (): string => {
     const state = join(dir, "state");
     mkdirSync(state);
+    chmodSync(state, 0o700);
     return state;
   };
   const digest = (): string => putDigest(`runner-1 host-1 ${"a".repeat(64)}\n`);
-  const lockPath = (state: string): string => join(state, RUNNER_STATE_LOCK_NAME);
-  const writeLock = (state: string, text: string): void => {
-    writeFileSync(lockPath(state), text, { mode: 0o600 });
-    chmodSync(lockPath(state), 0o600);
-  };
 
   // Hostile input at this boundary settles with a typed result, never a named error:
   // - Bounded bytes: the whole value is compared with "1"; any longer text is off (typed result).
@@ -271,18 +324,37 @@ describe("configureRunnerFromEnv", () => {
     chmodSync(memoryDir, 0o700);
     writeFileSync(join(memoryDir, "memory.json"), "not a memory\n", { mode: 0o600 });
     chmodSync(join(memoryDir, "memory.json"), 0o600);
-    const file = digest();
+    const env = { [PROXIES]: "10.0.0.5", [DIGEST]: digest(), FLEET_STATE_DIR: state };
+    const looksOf = (path: string): unknown => {
+      const { mode, mtimeMs, ctimeMs, ino } = statSync(path);
+      return { mode, mtimeMs, ctimeMs, ino };
+    };
+    const tree = (): unknown => ({
+      state: [looksOf(state), readdirSync(state)],
+      folder: [looksOf(memoryDir), readdirSync(memoryDir)],
+      memory: [looksOf(join(memoryDir, "memory.json")), readFileSync(join(memoryDir, "memory.json"), "utf8")],
+    });
+    const untouched = tree();
     const before = getLeaseStore();
-    configureTrustedTlsProxies(["10.0.0.9"]);
-    expect(configureRunnerFromEnv({ [PROXIES]: "10.0.0.5", [DIGEST]: file, FLEET_STATE_DIR: state })).toEqual({ ok: true });
-    expect(getTrustedTlsProxies()).toEqual(["10.0.0.5"]);
-    expect(getLeaseStore()).toBe(before);
-    expect(getLeaseStore().durable).toBe(false);
-    expect(readdirSync(memoryDir)).toEqual(["memory.json"]);
-    // Loose rights on an existing runner-state folder are never even looked at while off.
+    for (const off of [undefined, "", "0"]) {
+      expect(configureRunnerFromEnv({ ...env, [DURABLE]: off })).toEqual({ ok: true });
+      expect(getTrustedTlsProxies()).toEqual(["10.0.0.5"]);
+      expect(getLeaseStore()).toBe(before);
+      expect(getLeaseStore().durable).toBe(false);
+      expect(tree()).toEqual(untouched);
+    }
+    // Loose rights are never even looked at while off.
     chmodSync(memoryDir, 0o777);
-    expect(configureRunnerFromEnv({ [DIGEST]: file, FLEET_STATE_DIR: state, [DURABLE]: "" })).toEqual({ ok: true });
-    expect(getLeaseStore()).toBe(before);
+    chmodSync(state, 0o777);
+    expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+    chmodSync(memoryDir, 0o700);
+    chmodSync(state, 0o700);
+    // The same setting switched on does touch these files, so the comparison above can tell.
+    expect(configureRunnerFromEnv({ ...env, [DURABLE]: "1" })).toEqual({ ok: true });
+    expect(getLeaseStore()).not.toBe(before);
+    const names = readdirSync(memoryDir);
+    expect(names).toContain(RUNNER_OWNER_FILE_NAME);
+    expect(names).not.toContain("memory.json");
   });
   it("is on only for exactly 1", () => {
     const state = makeState();
@@ -340,62 +412,103 @@ describe("configureRunnerFromEnv", () => {
       expect(getLeaseStore().durable).toBe(false);
     }
   });
-  it("takes no lock while the switch is off", () => {
-    const state = makeState();
-    expect(configureRunnerFromEnv({ [DIGEST]: digest(), FLEET_STATE_DIR: state })).toEqual({ ok: true });
-    expect(existsSync(lockPath(state))).toBe(false);
-  });
-  it("refuses to start while another process holds the state directory", async () => {
-    const state = makeState();
-    const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { stdio: "ignore" });
-    await once(other, "spawn");
-    try {
-      writeLock(state, `${other.pid} -\n`);
-      const result = configureRunnerFromEnv({ [DIGEST]: digest(), FLEET_STATE_DIR: state, [DURABLE]: "1" });
-      expect(result).toEqual({ ok: false, reason: `invalid ${DURABLE}` });
-      expect(JSON.stringify(result)).not.toContain(String(other.pid));
-      expect(getLeaseStore().durable).toBe(false);
-      expect(getRunnerCredentialPort()).toBeNull();
-      // The lock of the other process is left as it is.
-      expect(readFileSync(lockPath(state), "utf8")).toBe(`${other.pid} -\n`);
-    } finally {
-      other.kill("SIGKILL");
-    }
-  });
-  it("takes the state directory over when the process that held it is gone", async () => {
-    const state = makeState();
-    const gone = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
-    await once(gone, "exit");
-    writeLock(state, `${gone.pid} -\n`);
-    expect(configureRunnerFromEnv({ [DIGEST]: digest(), FLEET_STATE_DIR: state, [DURABLE]: "1" })).toEqual({ ok: true });
-    expect(getLeaseStore().durable).toBe(true);
-    expect(readFileSync(lockPath(state), "utf8")).toMatch(new RegExp(`^${process.pid} `));
-  });
-  it("takes the state directory over when the guard of an ended takeover is left behind", async () => {
-    const state = makeState();
-    const gone = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
-    await once(gone, "exit");
-    writeLock(state, `${gone.pid} -\n`);
-    writeFileSync(join(state, `${RUNNER_STATE_LOCK_NAME}.takeover`), `${gone.pid} -\n`, { mode: 0o600 });
-    expect(configureRunnerFromEnv({ [DIGEST]: digest(), FLEET_STATE_DIR: state, [DURABLE]: "1" })).toEqual({ ok: true });
-    expect(getLeaseStore().durable).toBe(true);
-    expect(readFileSync(lockPath(state), "utf8")).toMatch(new RegExp(`^${process.pid} `));
-  });
-  it("gives the state directory back when the switch is off again", () => {
-    const state = makeState();
-    const file = digest();
-    expect(configureRunnerFromEnv({ [DIGEST]: file, FLEET_STATE_DIR: state, [DURABLE]: "1" })).toEqual({ ok: true });
-    expect(existsSync(lockPath(state))).toBe(true);
-    expect(configureRunnerFromEnv({ [DIGEST]: file, FLEET_STATE_DIR: state })).toEqual({ ok: true });
-    expect(existsSync(lockPath(state))).toBe(false);
+  const RUNNER = { runnerId: "runner-1", hostScope: "host-1" };
+  const REFUSED = { ok: false, reason: `invalid ${DURABLE}` };
+  const STALE = { ok: false, reason: "stale-epoch" };
+  const lease = (jobId: string): LeaseSpec => ({ jobId, leaseId: `lease-${jobId}`, epoch: 1, ttlMs: 60_000, trailing: [] });
+  const grant = (store: LeaseStore, jobId: string): void => {
+    expect(store.enqueue(RUNNER, lease(jobId))).toEqual({ ok: true });
+    expect(store.take(RUNNER)?.map((frame) => frame.type)).toContain("lease.grant");
+  };
+  const memoryFile = (state: string): string => join(state, "runner-state", "memory.json");
+
+  it("refuses a second process on the state directory and loses no grant of the first", async () => {
+    const env = { [DIGEST]: digest(), FLEET_STATE_DIR: makeState(), [DURABLE]: "1" };
+    expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+    grant(getLeaseStore(), "job-1");
+    const saved = readFileSync(memoryFile(env.FLEET_STATE_DIR), "utf8");
+    const second = await startApi(env);
+    expect(await apiExit(second)).toBe(1);
+    expect(second.stderr()).toContain(`refusing to start: invalid ${DURABLE}`);
+    expect(readFileSync(memoryFile(env.FLEET_STATE_DIR), "utf8")).toBe(saved);
+    grant(getLeaseStore(), "job-2");
+    // After a restart neither job can be granted again.
+    expect(configureRunnerFromEnv({})).toEqual({ ok: true });
+    expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+    expect(getLeaseStore().enqueue(RUNNER, lease("job-1"))).toEqual(STALE);
+    expect(getLeaseStore().enqueue(RUNNER, lease("job-2"))).toEqual(STALE);
+  }, 90_000);
+  it("leaves the state directory to a living process and takes it at once after that process was killed", async () => {
+    const env = { [DIGEST]: digest(), FLEET_STATE_DIR: makeState(), [DURABLE]: "1" };
+    expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+    grant(getLeaseStore(), "job-1");
+    expect(configureRunnerFromEnv({})).toEqual({ ok: true });
+    const owner = await startApi(env);
+    await apiServes(owner);
+    // A damaged file stays where it is while the other process lives.
+    const saved = readFileSync(memoryFile(env.FLEET_STATE_DIR), "utf8");
+    writeFileSync(memoryFile(env.FLEET_STATE_DIR), "damaged");
+    expect(configureRunnerFromEnv(env)).toEqual(REFUSED);
     expect(getLeaseStore().durable).toBe(false);
-  });
-  it("removes the temporary file a process that ended in the middle of taking a lock left behind", () => {
+    expect(readFileSync(memoryFile(env.FLEET_STATE_DIR), "utf8")).toBe("damaged");
+    writeFileSync(memoryFile(env.FLEET_STATE_DIR), saved);
+    await killApi(owner.child);
+    expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+    expect(getLeaseStore().enqueue(RUNNER, lease("job-1"))).toEqual(STALE);
+  }, 90_000);
+  it("starts with a damaged memory file, sets it aside and accepts no job for the time being", () => {
     const state = makeState();
-    const leftover = join(state, `${RUNNER_STATE_LOCK_NAME}.12345-${"a".repeat(16)}.tmp`);
-    writeFileSync(leftover, "12345 -\n", { mode: 0o600 });
+    mkdirSync(join(state, "runner-state"), { mode: 0o700 });
+    writeFileSync(memoryFile(state), "{not json", { mode: 0o600 });
     expect(configureRunnerFromEnv({ [DIGEST]: digest(), FLEET_STATE_DIR: state, [DURABLE]: "1" })).toEqual({ ok: true });
-    expect(existsSync(leftover)).toBe(false);
+    expect(getLeaseStore().durable).toBe(true);
+    expect(getLeaseStore().recovered).toBe(true);
+    expect(getLeaseStore().enqueue(RUNNER, lease("job-1")).ok).toBe(false);
+    const aside = readdirSync(join(state, "runner-state")).filter((name) => name.startsWith("memory.json.unreadable-"));
+    expect(aside).toHaveLength(1);
+    expect(readFileSync(join(state, "runner-state", aside[0]!), "utf8")).toBe("{not json");
+  });
+  it("gives the state directory back when the memory file cannot be read", () => {
+    const env = { [DIGEST]: digest(), FLEET_STATE_DIR: makeState(), [DURABLE]: "1" };
+    expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+    grant(getLeaseStore(), "job-1");
+    chmodSync(memoryFile(env.FLEET_STATE_DIR), 0o000);
+    expect(configureRunnerFromEnv(env)).toEqual(REFUSED);
+    chmodSync(memoryFile(env.FLEET_STATE_DIR), 0o600);
+    expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+    expect(getLeaseStore().enqueue(RUNNER, lease("job-1"))).toEqual(STALE);
+  });
+  it("lets a store save nothing more once its state directory was given back", () => {
+    const env = { [DIGEST]: digest(), FLEET_STATE_DIR: makeState(), [DURABLE]: "1" };
+    expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+    const old = getLeaseStore();
+    grant(old, "job-1");
+    expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+    const saved = readFileSync(memoryFile(env.FLEET_STATE_DIR), "utf8");
+    old.clear();
+    expect(readFileSync(memoryFile(env.FLEET_STATE_DIR), "utf8")).toBe(saved);
+  });
+  it("refuses to start when the state directory is writable for group or others", () => {
+    const env = { [DIGEST]: digest(), FLEET_STATE_DIR: makeState(), [DURABLE]: "1" };
+    for (const mode of [0o770, 0o720, 0o702, 0o777, 0o1777]) {
+      chmodSync(env.FLEET_STATE_DIR, mode);
+      expect(configureRunnerFromEnv(env), mode.toString(8)).toEqual(REFUSED);
+      expect(readdirSync(env.FLEET_STATE_DIR), mode.toString(8)).toEqual([]);
+    }
+    chmodSync(env.FLEET_STATE_DIR, 0o755);
+    expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+  });
+  it("refuses to start when the runner-state folder is read-only", () => {
+    const env = { [DIGEST]: digest(), FLEET_STATE_DIR: makeState(), [DURABLE]: "1" };
+    expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
+    const folder = join(env.FLEET_STATE_DIR, "runner-state");
+    chmodSync(folder, 0o500);
+    try {
+      expect(configureRunnerFromEnv(env)).toEqual(REFUSED);
+    } finally {
+      chmodSync(folder, 0o700);
+    }
+    expect(configureRunnerFromEnv(env)).toEqual({ ok: true });
   });
   it("reads only the named variables and never uses reserved keys as settings", () => {
     const state = makeState();
