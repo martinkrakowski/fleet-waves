@@ -224,6 +224,31 @@ describe("the setup draft of the tab", () => {
     }
   });
 
+  it.each([
+    ["a provider key", ["sk", "-"].join(""), "-b"],
+    ["an access token", ["ya", "29."].join(""), "-b"],
+    ["a fine-grained token", ["github", "_pat_"].join(""), "_b"],
+  ])("after a letter keeps %s with a run of 19 letters and digits and refuses one of 20", (_kind, prefix, end) => {
+    // The digit matters: words of lower-case letters alone are not a key to the registry.
+    const keyOfRun = (length: number) => `${prefix}${"a".repeat(length - 1)}1${end}`;
+    const kept: SetupDraft = { ...DRAFT, candidate: { note: `x${keyOfRun(19)}` } };
+    const { storage } = memoryStorage();
+    expect(saveSetupDraft(kept, storage)).toBe(true);
+    expect(loadSetupDraft(storage)).toEqual(kept);
+
+    expectRefused({ ...DRAFT, candidate: { note: `x${keyOfRun(20)}` } });
+    expectRefused({ ...DRAFT, candidate: { note: keyOfRun(19) } });
+  });
+
+  it("refuses a task- name that ends in a hash of 40 hexadecimal characters", () => {
+    expectRefused({ ...DRAFT, candidate: { note: `task-${"0a1b2c3d".repeat(5)}` } });
+  });
+
+  it("refuses an assigned password directly after a letter, however short its parts", () => {
+    const note = ["xpass", "word: '", "aaa-111", "'"].join("");
+    expectRefused({ ...DRAFT, candidate: { note } });
+  });
+
   it("refuses secret-shaped text and control characters inside arrays, deeper objects and key names", () => {
     const token = ["gh", "p_", "A".repeat(24)].join("");
     for (const text of [token, "a\u0007b"]) {
