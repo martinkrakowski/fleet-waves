@@ -378,8 +378,18 @@ describe("read-only board composition", () => {
       },
       {
         // Reserved keys.
-        name: "a record with a reserved key is refused",
+        name: "a record with the reserved key __proto__ is refused",
         bytes: () => JSON.stringify([{ ...forgeObservationRecord(), ["__proto__"]: {} }]),
+      },
+      {
+        // Reserved keys.
+        name: "a record with the reserved key constructor is refused",
+        bytes: () => JSON.stringify([{ ...forgeObservationRecord(), constructor: {} }]),
+      },
+      {
+        // Reserved keys.
+        name: "a record with the reserved key prototype is refused",
+        bytes: () => JSON.stringify([{ ...forgeObservationRecord(), prototype: {} }]),
       },
       {
         // An array-like object where an array is declared.
