@@ -714,6 +714,31 @@ describe("inspecting a job", () => {
     expect(h.jobs.readAgyLaneJob).not.toHaveBeenCalled();
   });
 
+  it("answers unknown when an inspect ref carries a malformed runner record", async () => {
+    const h = harness();
+    await expect(
+      h.runner.inspectSession({
+        ...SESSION,
+        runner: {},
+      } as unknown as RunnerSessionRef),
+    ).resolves.toMatchObject({
+      workerCommand: "not-started",
+      completionReceipt: null,
+    });
+    await expect(
+      h.runner.inspectWorktreeRun({
+        attemptId: ATTEMPT,
+        worktreePath: WORKTREE,
+        runner: {},
+      } as unknown as Parameters<
+        NonNullable<ExecutionRunnerPort["inspectWorktreeRun"]>
+      >[0]),
+    ).resolves.toMatchObject({ state: "unknown" });
+    expect(h.jobs.readAgyLaneJob).not.toHaveBeenCalled();
+    expect(h.inner.inspectSession).not.toHaveBeenCalled();
+    expect(h.inner.inspectWorktreeRun).not.toHaveBeenCalled();
+  });
+
   it("answers unknown as a typed result when an inspect ref misses a field, is null or has a wrong type", async () => {
     const h = harness();
     const hostileSessions = [

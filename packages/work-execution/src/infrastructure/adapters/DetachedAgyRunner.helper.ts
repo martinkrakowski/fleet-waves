@@ -60,6 +60,7 @@ import type {
 } from "../../application/ports/out/ExecutionRunnerPort.out-port.js";
 import type { AgyGuardCheckRecord } from "../../domain/agy-guard-check.js";
 import type { AttemptRecord } from "../../domain/execution-records.js";
+import { validateRecordedHost } from "../../domain/relaunch-plan-validation.js";
 import { readPlainRequest, unknownStatus } from "./AgyRunnerAdapter.adapter.js";
 
 /**
@@ -570,12 +571,9 @@ function isOptionalString(value: unknown): boolean {
   return value === undefined || typeof value === "string";
 }
 
+/** Whether an optional runner ref carries a complete recorded runner. */
 function isOptionalRunner(value: unknown): boolean {
-  return (
-    value === undefined ||
-    value === null ||
-    (typeof value === "object" && value !== null)
-  );
+  return value === undefined || validateRecordedHost(value).ok;
 }
 
 function graceWellFormed(value: unknown): boolean {
