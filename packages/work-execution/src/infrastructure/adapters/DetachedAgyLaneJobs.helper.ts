@@ -19,6 +19,11 @@
  * it the answer is `unknown` and the directory stays, because the job may
  * still come up.
  *
+ * A job is killed at its hard limit, never at the lane's own time limit: the
+ * run inside still has to end, check its host once more and write its result
+ * after the lane's limit. The hard limit belongs to the start, not to the
+ * request, whose schema is exact.
+ *
  * Every script answer and the result file are decoded once, at this boundary:
  * a script answer through one strict line parser, the result through the
  * domain's bounded JSON codec. Nothing here throws; every refusal is a typed
@@ -68,9 +73,18 @@ const SCRIPT_MAX_BYTES = 4096;
 /** A job directory without a pid counts as running for this long. */
 const START_GRACE_SECONDS = 30;
 
-/** The wall seconds a job may run, as the request's own time limit declares them. */
+/** The seconds a lane may run, as the request's own time limit declares them. */
 const TIME_LIMIT_MIN_SECONDS = 1;
 const TIME_LIMIT_MAX_SECONDS = 604_800;
+
+/**
+ * What a start that names no hard limit adds to the lane's time limit. It covers the first host check, the margin
+ * of the run and the last check at two minutes each, and up to four minutes of settling; a caller whose
+ * installation settles for longer names a hard limit of its own.
+ */
+export const AGY_LANE_JOB_DEFAULT_HARD_LIMIT_SLACK_SECONDS = 600;
+/** The highest hard limit: that of the longest lane with the default slack. */
+const HARD_LIMIT_MAX_SECONDS = TIME_LIMIT_MAX_SECONDS + AGY_LANE_JOB_DEFAULT_HARD_LIMIT_SLACK_SECONDS;
 
 /** A start reaps at most this many finished job directories. */
 const GC_MAX_DIRECTORIES = 50;
@@ -165,12 +179,12 @@ echo "MADE $tmo"`;
  * descriptor inherited from the launch script. Positional arguments after the
  * fixed three are the CLI argv.
  */
-const WRAPPER_TEXT = FRESH_FUNCTION + String.raw`d=$1; secs=$2; tmo=$3; shift 3
+const WRAPPER_TEXT = FRESH_FUNCTION + String.raw`d=$1; hard=$2; tmo=$3; shift 3
 { echo $$ > "$d/pid.tmp" && mv -- "$d/pid.tmp" "$d/pid"; } || exit 1
 fresh "$d" || exit 1
 exec <"$d/request" || exit 1
 rm -f -- "$d/request"
-exec "$tmo" -s KILL "$secs" "$@"
+exec "$tmo" -s KILL "$hard" "$@"
 `;
 
 /**
@@ -307,6 +321,12 @@ export interface AgyLaneJobSelector {
 /** A start: the job id comes from the attempt and its dispatch revision, the request is the staged text. */
 export interface AgyLaneJobStartInput extends AgyLaneJobSelector {
   readonly request: AgyLaneJobRequestInput;
+  /**
+   * The wall seconds after which the job is killed, a whole number above the request's own time limit and at most
+   * ten minutes above the longest one; anything else is refused as `invalid-request`. Absent, it is the request's
+   * time limit plus `AGY_LANE_JOB_DEFAULT_HARD_LIMIT_SLACK_SECONDS`.
+   */
+  readonly hardLimitSeconds?: number;
 }
 
 /** The highest numbered job of one attempt. */
@@ -408,7 +428,7 @@ interface PlannedStart {
   readonly id: string;
   readonly directory: string;
   readonly host: string;
-  readonly seconds: number;
+  readonly hardLimitSeconds: number;
   readonly text: string;
   readonly digest: string;
   readonly ssh: AgyJobSshFiles;
@@ -424,9 +444,16 @@ function requestTooLarge(request: unknown): boolean {
   }
 }
 
+/** The wall kill of a job whose lane may run `laneSeconds`, or null when the start names an unusable one. */
+function hardLimitOf(value: unknown, laneSeconds: number): number | null {
+  if (value === undefined) return laneSeconds + AGY_LANE_JOB_DEFAULT_HARD_LIMIT_SLACK_SECONDS;
+  if (typeof value !== 'number' || !Number.isInteger(value)) return null;
+  return value > laneSeconds && value <= HARD_LIMIT_MAX_SECONDS ? value : null;
+}
+
 /**
  * Everything a start decides before anything runs: the serialised
- * request with its digest, the host whose lock the job takes, the wall seconds
+ * request with its digest, the host whose lock the job takes, the hard limit
  * and the two private ssh files. The request is read once through the domain's
  * own codec, so a hostile accessor never reaches the scripts.
  */
@@ -434,6 +461,7 @@ function planStart(
   options: DetachedAgyLaneJobsOptions,
   id: string,
   request: unknown,
+  hardLimit: unknown,
 ): PlannedStart | AgyLaneJobStartRefusal {
   if (typeof request !== 'object' || request === null) return 'invalid-request';
   if (!validArgv(options.cliArgv) || !safeAbsolutePath(options.cliArgv[0])) return 'invalid-options';
@@ -451,6 +479,8 @@ function planStart(
   ) {
     return 'invalid-request';
   }
+  const hardLimitSeconds = hardLimitOf(hardLimit, seconds);
+  if (hardLimitSeconds === null) return 'invalid-request';
   const directory = directoryOf(options, id);
   const ssh = agyJobSshFiles({
     directory,
@@ -463,7 +493,7 @@ function planStart(
     id,
     directory,
     host: hostName,
-    seconds,
+    hardLimitSeconds,
     text,
     digest: createHash('sha256').update(text).digest('hex'),
     ssh,
@@ -487,7 +517,7 @@ function launchArgv(
     'sh', '-c', LAUNCH_SCRIPT, 'fleet-agy-job-launch',
     planned.directory, `${options.root}/host-${planned.host}.lock`,
     ...launcherOf(options),
-    'sh', '-c', WRAPPER_TEXT, 'fleet-agy-job', planned.directory, String(planned.seconds), timeoutBin,
+    'sh', '-c', WRAPPER_TEXT, 'fleet-agy-job', planned.directory, String(planned.hardLimitSeconds), timeoutBin,
     ...options.cliArgv, 'conductor', 'agy-job', 'run', '--job', planned.directory, '--digest', planned.digest,
   ];
 }
@@ -536,7 +566,7 @@ export async function startAgyLaneJob(
     const id = idOf(plain);
     if (plain === null || id === null) return { outcome: 'refused', reason: 'invalid-request' };
     if (!safeAbsolutePath(options.root)) return { outcome: 'refused', reason: 'invalid-options' };
-    const planned = planStart(options, id, plain.request);
+    const planned = planStart(options, id, plain.request, plain.hardLimitSeconds);
     if (typeof planned === 'string') return await refusalOrExists(executor, options, id, planned);
     const prepare = await executor.run(prepareArgv(options, planned), runOptions(options, SCRIPT_MAX_BYTES));
     if (runFailed(prepare)) return unknown;
