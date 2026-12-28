@@ -221,6 +221,20 @@ describe('the settled outcome of a start', () => {
     expect(journal.entries.at(-1)).toMatchObject({ action: 'reconcile', status: 'completed', sessionId: SESSION_ID });
   });
 
+  it('records a settled start whose job id is longer than a late answer may name', async () => {
+    const longId = agyLaneJobId('a'.repeat(125), 2) ?? '';
+    expect(longId.length).toBeGreaterThan(128);
+    const settled = endedStatus({ result: startedSettlement({ sessionId: longId }) });
+    const { journal, result, stored } = await reconciled({
+      attempt: { sessionId: longId },
+      status: { ...settled, completionReceipt: { ...receipt(), sessionId: longId } } as RunnerSessionStatus,
+    });
+
+    expect(result.outcome).toBe('ended');
+    expect(stored).toMatchObject({ state: 'ended', sessionId: longId, agyRunUsage: { tokensTotal: 1200, wallSeconds: 45 } });
+    expectFreed(journal);
+  });
+
   it('cancels the attempt with its stop reason and frees the host when the start settled as refused', async () => {
     const check = guardCheck({ callPoint: 'after-run', outcome: 'failed', exitCode: 1, checks: ['process-left'] });
     const { journal, result, stored } = await reconciled({
