@@ -135,6 +135,13 @@ export interface StartLaneRunDependencies {
    * over them while another allowed seat exists. Absent: no seat is rested for budget.
    */
   readonly budgetResting?: BudgetRestingResolver;
+  /**
+   * SEATHLTH-8: the hosts a seat must not start on when it is reserved afresh.
+   * Asked in `reserveAfresh` only, so a reservation that is already held asks
+   * nothing. Absent, a throw, or an answer that is empty: no host is avoided,
+   * and the request carries no `avoidHosts` — the choice is as before.
+   */
+  readonly avoidHostsFor?: (seat: { readonly model: string; readonly tool?: string }) => Promise<readonly string[]>;
   /** A role's chain and the seats of it the installation has turned off at `nowIso`. */
   readonly turnedOffSeats?: (
     role: SeatBarRole,
@@ -510,6 +517,12 @@ interface FirstPassChoice {
   readonly firstPassSeats: readonly SeatPlanSeat[];
 }
 
+/** The seat a fresh reservation is for: the chosen seat's model and the seat tool it starts under (SEATHLTH-8). */
+interface ReserveSeatRef {
+  readonly model: string;
+  readonly tool: 'opencode' | 'agy';
+}
+
 interface SeatChoiceContext {
   readonly planValue: SeatPlan;
   readonly firstPassSeats: readonly SeatPlanSeat[];
@@ -716,7 +729,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // Step 1: reserve (a retry reuses the held reservation).
     const reserved = await this.acquireOrReuseReservation(
       request,
-      seat.value.modelAssignment.seatTool,
+      { model: seat.value.modelAssignment.model, tool: seat.value.modelAssignment.seatTool },
       start,
     );
     if (!reserved.ok) {
@@ -1148,10 +1161,10 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
 
   private async acquireOrReuseReservation(
     request: StartLaneRunRequest,
-    seatTool: 'opencode' | 'agy',
+    seat: ReserveSeatRef,
     start: ValidatedStart,
   ): Promise<Proceed<ReservedStart>> {
-    const reserved = await this.reserveForStart(request, seatTool, start);
+    const reserved = await this.reserveForStart(request, seat, start);
     if (!reserved.ok) {
       return reserved;
     }
@@ -1675,7 +1688,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   /** Step 1 of a start: a held reservation is refreshed and checked, else reserved afresh. */
   private async reserveForStart(
     request: StartLaneRunRequest,
-    seatTool: 'opencode' | 'agy',
+    seat: ReserveSeatRef,
     { attempt, projectScope }: ValidatedStart,
   ): Promise<{ readonly ok: true; readonly host: StartReservedHost } | { readonly ok: false; readonly result: StartLaneRunResult }> {
     // A saved first attempt is bound to its host's worktree: before ANY reserve, on every retry,
@@ -1689,11 +1702,11 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (!refreshed.ok) {
       return refreshed;
     }
-    const settled = await this.settleHeldReservation(request, refreshed.held, savedHost === null ? seatTool : null, projectScope, attempt !== null);
+    const settled = await this.settleHeldReservation(request, refreshed.held, savedHost === null ? seat.tool : null, projectScope, attempt !== null);
     if (!settled.ok) {
       return settled;
     }
-    const chosen = await this.hostOfHeldOrFresh(request, settled.held, seatTool, projectScope);
+    const chosen = await this.hostOfHeldOrFresh(request, settled.held, seat, projectScope);
     if (!chosen.ok) {
       return chosen;
     }
@@ -1746,11 +1759,11 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   private async hostOfHeldOrFresh(
     request: StartLaneRunRequest,
     held: Awaited<ReturnType<StartLaneRunUseCase['heldReservationFor']>>,
-    seatTool: 'opencode' | 'agy',
+    seat: ReserveSeatRef,
     projectScope: ProjectHostScope,
   ): Promise<{ readonly ok: true; readonly host: StartReservedHost } | { readonly ok: false; readonly result: StartLaneRunResult }> {
     if (held === null) {
-      return await this.reserveAfresh(request, seatTool, projectScope);
+      return await this.reserveAfresh(request, seat, projectScope);
     }
     if (!hasHeldHost(held)) {
       // A held but incomplete reservation is released, never re-reserved over.
@@ -1846,7 +1859,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   /** The first reservation of an attempt through the capacity port: reserved, no capacity or refused. */
   private async reserveAfresh(
     request: StartLaneRunRequest,
-    seatTool: 'opencode' | 'agy',
+    seat: ReserveSeatRef,
     projectScope: ProjectHostScope,
   ): Promise<{ readonly ok: true; readonly host: StartReservedHost } | { readonly ok: false; readonly result: StartLaneRunResult }> {
     const deps = this.deps!;
@@ -1854,9 +1867,10 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     const reserved = await deps.capacity.reserveFirst({
       attemptId: request.attemptId,
       workOrderId: request.brief.workOrderId,
-      seatTool,
+      seatTool: seat.tool,
       project: projectScope,
       nowIso: request.nowIso,
+      ...(await this.avoidedHostsOf(seat)),
     });
     if (reserved.outcome === 'no-capacity') {
       return { ok: false, result: this.noCapacityResult(reserved, isProxy) };
@@ -1875,6 +1889,27 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         port: reserved.port,
       },
     };
+  }
+
+  /**
+   * SEATHLTH-8: the hosts the seat is reserved away from, asked in
+   * `reserveAfresh` only. A throw, an absent dependency or an answer that is
+   * empty or not an array is no avoidance, so the request stays as before.
+   */
+  private async avoidedHostsOf(seat: ReserveSeatRef): Promise<{ readonly avoidHosts?: readonly string[] }> {
+    const avoidHostsFor = this.deps?.avoidHostsFor;
+    if (avoidHostsFor === undefined) {
+      return {};
+    }
+    try {
+      const answer = await avoidHostsFor({ model: seat.model, tool: seat.tool });
+      if (Array.isArray(answer) && answer.length > 0) {
+        return { avoidHosts: answer };
+      }
+      return {};
+    } catch {
+      return {};
+    }
   }
 
   /** CB33: a saved attempt on an ineligible host refuses `no-project-host`, releasing any held slot, reserving none. */

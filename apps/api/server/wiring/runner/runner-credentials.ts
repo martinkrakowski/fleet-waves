@@ -31,6 +31,7 @@ export interface JobTokenVerifierPort {
 }
 
 export const RUNNER_PULL_PATH = "/runner/v1/leases";
+export const RUNNER_RESULT_PATH = "/runner/v1/results";
 export const RUNNER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 export const RUNNER_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,256}$/;
 
@@ -66,7 +67,7 @@ export function getJobTokenVerifierPort(): JobTokenVerifierPort | null {
   return jobTokenVerifierPort;
 }
 
-export type RunnerPathClass = "pull" | "job" | "unknown" | "not-runner";
+export type RunnerPathClass = "pull" | "result" | "job" | "unknown" | "not-runner";
 
 function strippedPath(rawPath: string): string {
   const queryAt = rawPath.indexOf("?");
@@ -104,7 +105,7 @@ export function jobIdOfRunnerPath(rawPath: unknown): string | null {
 /**
  * Classifies a raw request path. Anything whose lower-cased, query-stripped form is
  * `/runner` or below it belongs to the runner space; inside it only the exact pull
- * path and well-formed job paths are known, everything else is "unknown".
+ * and result paths and well-formed job paths are known, everything else is "unknown".
  */
 export function classifyRunnerPath(rawPath: unknown): RunnerPathClass {
   if (typeof rawPath !== "string") {
@@ -126,6 +127,9 @@ export function classifyRunnerPath(rawPath: unknown): RunnerPathClass {
   }
   if (path === RUNNER_PULL_PATH) {
     return "pull";
+  }
+  if (path === RUNNER_RESULT_PATH) {
+    return "result";
   }
   return jobIdOfRunnerPath(path) === null ? "unknown" : "job";
 }
