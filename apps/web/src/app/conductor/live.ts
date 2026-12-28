@@ -91,6 +91,7 @@ const UNREADABLE_FINDINGS: ReaperFindingsView = {
   total: 0,
   truncated: false,
   reason: "unreadable",
+  summary: null,
 };
 
 function envelopeCode(data: unknown): string | null {
