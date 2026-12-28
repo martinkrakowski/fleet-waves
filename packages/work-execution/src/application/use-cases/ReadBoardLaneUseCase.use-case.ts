@@ -24,9 +24,13 @@ import { ID_TOKEN_PATTERN } from '../../domain/held-work-order.js';
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
 import { planTextError } from '../../domain/lane-plan-sidecar.js';
 import { MAX_LANE_WAITS_ID_BYTES, MAX_LANE_WAITS_NODE_CAP, deriveLaneWaits } from '../../domain/lane-waits.js';
-import type { LaneRef } from '../../domain/work-board-facts.js';
-import { DEFAULT_BOARD_POLICY, WORK_BOARD_SCHEMA_VERSION, formatLaneRef } from '../../domain/work-board-facts.js';
-import type { BoardPolicy } from '../../domain/work-board-facts.js';
+import {
+  DEFAULT_BOARD_POLICY,
+  WORK_BOARD_SCHEMA_VERSION,
+  formatLaneRef,
+  type BoardPolicy,
+  type LaneRef,
+} from '../../domain/work-board-facts.js';
 import { deriveWorkBoard, type WorkBoard } from '../../domain/work-board.js';
 import type {
   ReadBoardLanePort,
@@ -119,6 +123,12 @@ function echoableRef(ref: LaneRef): string | null {
   return formatLaneRef(ref);
 }
 
+/** Code-unit order: the same on every host, whatever its locale. */
+function byCodeUnit(left: string, right: string): number {
+  if (left === right) return 0;
+  return left < right ? -1 : 1;
+}
+
 interface ParsedRef {
   readonly kind: 'work-order' | 'plan';
   /** The work-order card key (`wo:<id>`), when the reference is one. */
@@ -172,7 +182,7 @@ function shortLabelCandidates(board: WorkBoard, segments: readonly string[]): st
     const ref = echoableRef(card.ref);
     if (ref !== null) refs.push(ref);
   }
-  return refs.sort();
+  return refs.sort(byCodeUnit);
 }
 
 /**
@@ -214,7 +224,8 @@ function resolvePlanSegments(
       });
       if (ref !== null) ambiguous.push(ref);
     }
-    return { resolved: null, ambiguous: ambiguous.sort() };
+    ambiguous.sort(byCodeUnit);
+    return { resolved: null, ambiguous };
   }
   if (aliased.length === 1) {
     return { resolved: aliased[0].lane, ambiguous: null };

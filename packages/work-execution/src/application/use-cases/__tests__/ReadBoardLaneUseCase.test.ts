@@ -362,6 +362,24 @@ describe('ReadBoardLaneUseCase', () => {
     expect(result.candidates).toEqual([FULL_B1, FULL_C1].sort());
   });
 
+  it('lists candidates in code-unit order whatever order the stores hold', async () => {
+    const plan: LanePlanRecord = {
+      ...PLAN_RECORD,
+      lanes: [planLane('a1', { aliases: ['SHARED'] }), planLane('Z1', { aliases: ['SHARED'] })],
+    };
+    const orders = ['b-order', 'Y-order'].map((id) => ({ ...WORK_ORDER_NO_PLAN_RECORD, id, laneId: 'same-label' }));
+    const useCase = new ReadBoardLaneUseCase(
+      deps({
+        plans: { ...deps().plans, listLanePlans: async () => [plan] },
+        workOrders: { listWorkOrdersByProject: async () => orders },
+      }),
+    );
+    const ambiguous = await useCase.readBoardLane({ ref: `${PROJECT_ID}/${PLAN_ID}/SHARED`, nowIso: NOW });
+    expect(ambiguous).toMatchObject({ code: 'ambiguous-ref', candidates: [`${PROJECT_ID}/${PLAN_ID}/Z1`, `${PROJECT_ID}/${PLAN_ID}/a1`] });
+    const short = await useCase.readBoardLane({ ref: 'same-label', nowIso: NOW });
+    expect(short).toMatchObject({ code: 'short-label-ref', candidates: ['wo:Y-order', 'wo:b-order'] });
+  });
+
   it('keeps a corrupt stored project id out of a short-label candidate list', async () => {
     const corruptPlan: LanePlanRecord = { ...PLAN_RECORD, projectId: '/var/lib/fleet' };
     const useCase = new ReadBoardLaneUseCase(
