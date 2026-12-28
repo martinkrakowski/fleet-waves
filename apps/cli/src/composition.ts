@@ -106,6 +106,7 @@ import {
   ForgeReadAdapter,
   GhForgeMergeReadAdapter,
   GhReviewThreadHelperAdapter,
+  type RecordForgeObservationPort,
   type ReviewThreadHelperPort,
   InspectAttemptUseCase,
   BriefReadRepositoryAdapter,
@@ -943,6 +944,8 @@ export interface FleetCliRuntime {
     /** The monthly spend ledger: the change cost report reads it and the spend group clears its markers. */
     readonly spendLedger: Pick<SpendLedgerPort, 'readMonth' | 'listPending' | 'clearPending'>;
     readonly mergeRecordRepository: MergeRecordRepositoryAdapter;
+    /** The forge observation sync behind `forge sync`; absent in a runtime without a forge. */
+    readonly recordForgeObservation?: RecordForgeObservationPort;
     readonly workspace: WorkspaceAdapter;
     /** Reads and reverse-applies saved worktree patches on the attempt's recorded host. */
     readonly savedEdits: WorktreeRecreateAdapter;

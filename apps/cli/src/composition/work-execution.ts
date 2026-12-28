@@ -112,6 +112,8 @@ import {
   type GatherSeatSelectionRequest,
   type PreviewSeatSelectionDependencies,
   withStopAuthorityEvents,
+  ForgeObservationRepositoryAdapter,
+  RecordForgeObservationUseCase,
   type AttemptArtifactAdapter,
   type AttemptRecord,
   AttemptRepositoryAdapter,
@@ -360,6 +362,7 @@ function readOnlyProfileRead(coordination: FleetCliRuntime['coordination']) {
       const profile = listed.profiles.find((entry) => entry.projectId === projectId);
       return profile === undefined ? { outcome: 'not-found' } : { outcome: 'found', profile };
     },
+    list: (request) => coordination.listProjectProfilesReadOnly.listProjectProfiles(request),
   });
 }
 
@@ -952,6 +955,20 @@ export function composeExecution(input: ComposeExecutionInput) {
   // WB5b: a completed merge saves its record (merge-records.json) beside the
   // other work-execution stores; without it `merge-pr` refuses.
   const mergeRecordRepository = new MergeRecordRepositoryAdapter({ stateDir });
+  // Bound in forge mode `github` only, as every other forge-read consumer is.
+  const recordForgeObservation =
+    forgeMode === 'github'
+      ? new RecordForgeObservationUseCase({
+          forgeRead,
+          observations: new ForgeObservationRepositoryAdapter({ stateDir }),
+          mergeRecords: mergeRecordRepository,
+          links: lanePlanRepository,
+          ownerItems: ownerItemsWrite,
+          profiles: readOnlyProfileRead(coordination),
+          isProxy: types.isProxy,
+          nowIso: () => new Date().toISOString(),
+        })
+      : undefined;
   // Fix prepare and dispatch only read the lane runs and their journal (a normalized collect refusal
   // excuses an ended sibling), so both stores are opened read-only.
   // Without a durable stateDir the conductor's in-memory stores are the only place a refusal is recorded,
@@ -1114,6 +1131,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     commitSeatSelection,
     executionJournal,
     mergeRecordRepository,
+    ...(recordForgeObservation === undefined ? {} : { recordForgeObservation }),
     workspace,
     savedEdits: new WorktreeRecreateAdapter({
       executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),
