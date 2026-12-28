@@ -36,7 +36,6 @@ import type { BaseBranchValue } from '../../domain/base-branch.js';
 import { isConductorHalted } from '../../domain/conductor-halt.js';
 import { CAPACITY_RELEASE_STATES } from '../../domain/value-objects/AttemptState.vo.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
-import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import type { SeatHistoryEntry } from '../../domain/seat-selection.js';
 import {
   FREE_SEATS_NOT_ALLOWED_REASON,
@@ -90,7 +89,7 @@ import { applyCiGateParity, isPlatformRepository } from '../../domain/ci-gate-pa
 import type { LaneRunFirstReservationResult } from '../ports/out/LaneRunStartCapacityPort.out-port.js';
 import type { ProjectHostScope } from '../../domain/project-host-scope.js';
 import type { PrepareBriefPackageUseCaseRequest } from './PrepareBriefPackageUseCase.use-case.js';
-import { PROSE_MARKDOWN_MAX_BYTES, validateStaticBriefRequest } from './PrepareBriefPackageUseCase.use-case.js';
+import { validateStaticBriefRequest } from './PrepareBriefPackageUseCase.use-case.js';
 import { isAcceptanceSpecShellError } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.js';
@@ -432,125 +431,81 @@ type ResumeEntryValidation =
 const INVALID_START_RESULT: StartLaneRunResult = { outcome: 'refused', reason: 'invalid-request' };
 
 /**
- * How many times `abandonStart` reads the run journal again to close a
- * `start-resume` intent a concurrent writer appended after the last read.
- * Bounded, so a writer that keeps appending cannot hold the abandon.
+ * Bounds of the one read of a normal start. Both lie far above any real brief,
+ * whose own limits are checked later with their own reasons: they only end a
+ * cyclic or endlessly shared structure.
  */
-const ABANDON_CLOSE_MAX_ROUNDS = 4;
+const NORMAL_START_MAX_DEPTH = 64;
+const NORMAL_START_MAX_NODES = 200_000;
 
-/** Bounds of the normal-start pre-pass that drops explicit `undefined` optional fields. */
-const NORMAL_START_MAX_DEPTH = 16;
-const NORMAL_START_MAX_KEYS = 128;
-const NORMAL_START_MAX_ARRAY_LENGTH = 1024;
-const NORMAL_START_MAX_NODES = 4096;
-
-interface NormalStartCopyState {
+interface NormalStartRead {
+  readonly isProxy: (value: unknown) => boolean;
   nodes: number;
 }
 
-type NormalStartCopy = { readonly ok: true; readonly value: unknown } | { readonly ok: false };
+/** What `copyNormalStartValue` answers for a value that cannot be read as plain data. */
+const UNREADABLE = Symbol('unreadable');
 
 /**
- * Copy a normal-start request without its explicit `undefined` fields so
- * optional properties declared as `| undefined` stay absent after the final
- * snapshot. Reads only own data descriptors through the shared reflection
- * helpers, refuses Proxies through the trusted detector before any reflection,
- * and refuses accessors, non-enumerables, symbols, sparse arrays and every
- * bound the snapshot also enforces. Never throws.
+ * A plain copy of a normal-start request, read once: the checks and every
+ * later step see the same values, and no getter or Proxy trap ever runs. Only
+ * a Proxy, an accessor, a hidden field, a sparse array and an object that is
+ * not a plain record are unreadable. An explicit `undefined` field, a number,
+ * text of any length and an unknown field are copied as they are, so the
+ * checks behind this read answer for them as they always did.
  */
-function omitUndefinedFields(
-  value: unknown,
-  isProxy: (value: unknown) => boolean,
-  depth: number,
-  state: NormalStartCopyState,
-): NormalStartCopy {
-  state.nodes += 1;
-  if (state.nodes > NORMAL_START_MAX_NODES || depth > NORMAL_START_MAX_DEPTH) {
-    return { ok: false };
+function copyNormalStartValue(value: unknown, read: NormalStartRead, depth: number): unknown {
+  read.nodes += 1;
+  if (read.nodes > NORMAL_START_MAX_NODES || depth > NORMAL_START_MAX_DEPTH) {
+    return UNREADABLE;
   }
-  if (value === null || typeof value !== 'object') {
-    return { ok: true, value };
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+    return value;
   }
-  let isProxied: boolean;
-  try {
-    isProxied = isProxy(value) !== false;
-  } catch {
-    return { ok: false };
+  if (read.isProxy(value) !== false) {
+    return UNREADABLE;
   }
-  if (isProxied) {
-    return { ok: false };
+  if (typeof value === 'function') {
+    return value;
   }
-  if (Array.isArray(value)) {
-    return omitUndefinedInArray(value, isProxy, depth, state);
-  }
-  return omitUndefinedInObject(value, isProxy, depth, state);
+  return Array.isArray(value)
+    ? copyNormalStartArray(value, read, depth)
+    : copyNormalStartRecord(value, read, depth);
 }
 
-function omitUndefinedInArray(
-  value: unknown,
-  isProxy: (value: unknown) => boolean,
-  depth: number,
-  state: NormalStartCopyState,
-): NormalStartCopy {
-  const dense = readBoundedDenseArray(value, NORMAL_START_MAX_ARRAY_LENGTH);
+function copyNormalStartArray(value: unknown, read: NormalStartRead, depth: number): unknown {
+  const dense = readBoundedDenseArray(value, NORMAL_START_MAX_NODES);
   if (dense === null) {
-    return { ok: false };
+    return UNREADABLE;
   }
   const out: unknown[] = [];
   for (const item of dense.array) {
-    if (item === undefined) {
-      return { ok: false };
+    const child = copyNormalStartValue(item, read, depth + 1);
+    if (child === UNREADABLE) {
+      return UNREADABLE;
     }
-    const child = omitUndefinedFields(item, isProxy, depth + 1, state);
-    if (!child.ok) {
-      return child;
-    }
-    out.push(child.value);
+    out.push(child);
   }
-  return { ok: true, value: out };
+  return out;
 }
 
-function omitUndefinedInObject(
-  value: unknown,
-  isProxy: (value: unknown) => boolean,
-  depth: number,
-  state: NormalStartCopyState,
-): NormalStartCopy {
-  if (!isPlainRecordObject(value)) {
-    return { ok: false };
-  }
-  if (Object.getOwnPropertySymbols(value).length > 0) {
-    return { ok: false };
-  }
-  const keys = listOwnStringKeys(value);
-  if (keys === null || keys.length > NORMAL_START_MAX_KEYS) {
-    return { ok: false };
-  }
-  const properties = readOwnStringDataProperties(value, keys);
-  if (!properties.ok) {
-    return { ok: false };
+function copyNormalStartRecord(value: object, read: NormalStartRead, depth: number): unknown {
+  const keys = isPlainRecordObject(value) ? listOwnStringKeys(value) : null;
+  const fields = keys === null ? null : readOwnStringDataProperties(value, keys);
+  if (keys === null || fields === null || !fields.ok) {
+    return UNREADABLE;
   }
   const out: Record<string, unknown> = {};
   for (const key of keys) {
-    const property = properties.properties[key];
-    if (property === undefined || !property.enumerable) {
-      return { ok: false };
+    const field = fields.properties[key];
+    const child = field?.enumerable === true ? copyNormalStartValue(field.value, read, depth + 1) : UNREADABLE;
+    if (child === UNREADABLE) {
+      return UNREADABLE;
     }
-    if (property.value === undefined) {
-      continue;
-    }
-    const child = omitUndefinedFields(property.value, isProxy, depth + 1, state);
-    if (!child.ok) {
-      return child;
-    }
-    Object.defineProperty(out, key, {
-      value: child.value,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
+    // `defineProperty` keeps a `__proto__` field an own field of the copy.
+    Object.defineProperty(out, key, { value: child, writable: true, enumerable: true, configurable: true });
   }
-  return { ok: true, value: out };
+  return out;
 }
 
 /**
@@ -978,21 +933,16 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // Entry guard: null, arrays, Proxies, a missing detector and
     // prototype-polluting top-level keys are typed refusals before anything is
     // read, never a thrown error.
-    if (!this.startRequestOwnsTopLevel(requested)) {
+    const kind = this.startKindOf(requested);
+    if (kind === 'refused') {
       return INVALID_START_RESULT;
     }
-    try {
-      if (Object.hasOwn(requested, 'resume')) {
-        return this.startSalvageResume(requested);
-      }
-    } catch {
-      // A trap or accessor the top-level guard could not see still refuses;
-      // nothing about the request has been read here.
-      return INVALID_START_RESULT;
+    if (kind === 'resume') {
+      return this.startSalvageResume(requested);
     }
-    // Normal starts read the request once through the snapshot; every later
-    // step uses the frozen copy, never the raw input again.
-    const snapshotted = this.snapshotNormalStartRequest(requested);
+    // A normal start is read once; every later step uses the copy, never the
+    // raw input again.
+    const snapshotted = this.readNormalStartRequest(requested);
     if (snapshotted === null) {
       return INVALID_START_RESULT;
     }
@@ -1045,56 +995,38 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   }
 
   /**
-   * The top-level shape of a start request: a non-null, non-array plain
-   * object without a top-level prototype-polluting key, and not a Proxy the
-   * detector answers for. A read that throws (a revoked Proxy with no working
-   * detector) refuses the same way. Never throws.
+   * What the top level of a start request asks for: `refused` unless it is a
+   * non-null, non-array object without a prototype-polluting own key that the
+   * detector says is no Proxy; `resume` when it owns a `resume` field. A read
+   * that throws refuses the same way. Never throws.
    */
-  private startRequestOwnsTopLevel(requested: unknown): boolean {
+  private startKindOf(requested: unknown): 'refused' | 'resume' | 'normal' {
     try {
-      if (typeof requested !== 'object' || requested === null || Array.isArray(requested)) {
-        return false;
+      const { isProxy } = this.deps!;
+      if (typeof requested !== 'object' || requested === null || typeof isProxy !== 'function') {
+        return 'refused';
       }
-      if (typeof this.deps!.isProxy !== 'function' || this.deps!.isProxy(requested)) {
-        return false;
+      // The detector answers before `Array.isArray`, which throws on a revoked Proxy.
+      if (isProxy(requested) !== false || Array.isArray(requested)) {
+        return 'refused';
       }
-      for (const key of ['__proto__', 'constructor', 'prototype'] as const) {
-        if (Object.hasOwn(requested, key)) {
-          return false;
-        }
+      if (['__proto__', 'constructor', 'prototype'].some((key) => Object.hasOwn(requested, key))) {
+        return 'refused';
       }
+      return Object.hasOwn(requested, 'resume') ? 'resume' : 'normal';
     } catch {
-      return false;
+      return 'refused';
     }
-    return true;
   }
 
-  /**
-   * The frozen snapshot of an ordinary start request: explicit `undefined`
-   * optional fields are dropped first (optional properties declared `| undefined`
-   * stay absent), then the request is read once through `snapshotPlainData`
-   * with the trusted detector and refused on any reserved key anywhere.
-   * Never throws.
-   */
-  private snapshotNormalStartRequest(requested: unknown): StartLaneRunRequest | null {
-    const deps = this.deps!;
-    if (typeof deps.isProxy !== 'function') {
+  /** The plain copy of a normal start request, or null when it cannot be read as plain data. Never throws. */
+  private readNormalStartRequest(requested: StartLaneRunRequest): StartLaneRunRequest | null {
+    try {
+      const copy = copyNormalStartValue(requested, { isProxy: this.deps!.isProxy, nodes: 0 }, 0);
+      return copy === UNREADABLE ? null : (copy as StartLaneRunRequest);
+    } catch {
       return null;
     }
-    const copy = omitUndefinedFields(requested, deps.isProxy, 0, { nodes: 0 });
-    if (!copy.ok) {
-      return null;
-    }
-    const snap = snapshotPlainData(copy.value, deps.isProxy, {
-      maxStringLength: PROSE_MARKDOWN_MAX_BYTES,
-    });
-    if (!snap.ok || typeof snap.value !== 'object' || snap.value === null || Array.isArray(snap.value)) {
-      return null;
-    }
-    if (hasReservedKey(snap.value)) {
-      return null;
-    }
-    return snap.value as unknown as StartLaneRunRequest;
   }
 
   /**
@@ -1923,53 +1855,43 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   /**
    * Best effort: close every open `start-resume` intent of the abandoned run
    * with one `cancelled-unstarted` result each. A failed read or append never
-   * changes the abandon's answer.
+   * changes the abandon's answer, and one failed close never stops the others.
    *
-   * The journal is read again after every round of closes: a concurrent
-   * writer may append an open intent after the read the round started from,
-   * and an intent left open would block a later resume of the run as a
-   * conflict. The rounds are bounded, so a writer that keeps appending
-   * cannot hold the abandon forever; one refused or failed close never
-   * stops the other open keys of the round.
+   * The journal is read once. An intent another writer appends after that
+   * read stays open, as does one whose close failed; abandoning the same run
+   * again closes it.
    */
   private async closeOpenStartResumeIntents(runId: string, nowIso: string): Promise<void> {
-    const deps = this.deps!;
-    if (deps.runJournal.append === undefined || deps.newEntryId === undefined) {
+    const { runJournal, newEntryId } = this.deps!;
+    if (runJournal.append === undefined || newEntryId === undefined) {
       return;
     }
-    for (let round = 0; round < ABANDON_CLOSE_MAX_ROUNDS; round += 1) {
-      let entries: readonly LaneRunJournalEntryRecord[];
+    let openKeys: readonly string[];
+    try {
+      openKeys = findOpenStartResumeKeysForRun(await runJournal.listForRun(runId));
+    } catch {
+      return;
+    }
+    for (const key of openKeys) {
       try {
-        entries = await deps.runJournal.listForRun(runId);
+        await runJournal.append({
+          version: 1,
+          entryId: newEntryId(),
+          kind: 'result',
+          key,
+          runId,
+          recordedAtIso: nowIso,
+          mode: null,
+          expectedRevision: null,
+          mintedId: null,
+          outcome: 'cancelled-unstarted',
+          reasonCode: 'abandoned',
+          detail: null,
+          grantId: null,
+          state: null,
+        });
       } catch {
-        // A failed read never changes the abandon's answer.
-        return;
-      }
-      const openKeys = findOpenStartResumeKeysForRun(entries);
-      if (openKeys.length === 0) {
-        return;
-      }
-      for (const key of openKeys) {
-        try {
-          await deps.runJournal.append({
-            version: 1,
-            entryId: deps.newEntryId(),
-            kind: 'result',
-            key,
-            runId,
-            recordedAtIso: nowIso,
-            mode: null,
-            expectedRevision: null,
-            mintedId: null,
-            outcome: 'cancelled-unstarted',
-            reasonCode: 'abandoned',
-            detail: null,
-            grantId: null,
-            state: null,
-          });
-        } catch {
-          // One failed close never stops the other open keys.
-        }
+        // This key stays open; the next one is still closed.
       }
     }
   }
