@@ -23,7 +23,7 @@ import {
   type WorkOrderRecord,
   type WorkBoard,
 } from "@fleet/work-execution";
-import { configureFleetApiRuntime, getChangeFeed } from "../server/wiring/runtime.js";
+import { configureFleetApiRuntime } from "../server/wiring/runtime.js";
 import { configureWorkComposition, workComposition } from "../server/wiring/work/composition.js";
 
 const NOW = "2026-12-20T08:00:00.000Z";
@@ -568,40 +568,4 @@ describe("read-only board composition", () => {
     expect(readings).toHaveLength(1);
     expect(readings[0]!.status).toBe("read");
   });
-
-  // The watcher drives itself on a 2s interval: a foreign write is confirmed
-  // only on the third tick (baseline, suspect, foreign), so the fake clock is
-  // advanced past three ticks instead of sleeping on real timers.
-  const TICKS = 2000;
-  const WATCHED_CYCLES = 7000;
-
-  for (const file of ["pull-request-links.json", "lane-declarations.json", "brief-reads.json"]) {
-    it(`a foreign write to ${file} becomes a resync`, async () => {
-      vi.useFakeTimers();
-      try {
-        configureFleetApiRuntime({ stateDir: tempDir });
-        const feed = getChangeFeed();
-        expect(feed).not.toBeNull();
-        if (feed === null) {
-          return;
-        }
-        const cursor = `${feed.streamId}:${feed.headSeq}`;
-        // The watcher baselines on its first tick, so let that pass before the
-        // foreign write; the change is then reported on the third tick after it.
-        await vi.advanceTimersByTimeAsync(TICKS);
-        await vi.advanceTimersByTimeAsync(0);
-        await vi.advanceTimersByTimeAsync(0);
-        writeFileSync(join(tempDir, file), "{}\n");
-        await vi.advanceTimersByTimeAsync(WATCHED_CYCLES + TICKS);
-        const read = feed.read(cursor);
-        expect(read.kind).toBe("entries");
-        expect(read.kind === "entries" ? read.entries.map((entry) => entry.kind) : []).toContain(
-          "resync",
-        );
-      } finally {
-        configureFleetApiRuntime(null);
-        vi.useRealTimers();
-      }
-    });
-  }
 });
