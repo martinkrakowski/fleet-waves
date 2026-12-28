@@ -1150,7 +1150,11 @@ export interface PolicySection {
   /** How large one work unit should be, by tier; an absent field keeps the shipped default. */
   readonly unitSize?: UnitSizePolicy;
   readonly dispatch?: DispatchPolicy;
-  /** Absent means off (`DEFAULT_ALERTS_POLICY`); read it through `resolveAlertsPolicy`. */
+  /**
+   * Absent means off (`DEFAULT_ALERTS_POLICY`); read it through `resolveAlertsPolicy`.
+   * Nothing sends an alert yet. Remove the key before rolling back to a build that does not know
+   * it: that build refuses the whole installation as invalid because of the unknown key.
+   */
   readonly alerts?: AlertsPolicy;
 }
 

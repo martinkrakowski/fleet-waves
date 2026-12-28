@@ -261,6 +261,21 @@ describe('policy.alerts', () => {
     }
   });
 
+  it('writes the alerts block under the policy section in the canonical key order', () => {
+    const first = parseInstallation(
+      v2FileWithPolicy({ dispatch: { holdOnRedBase: true }, alerts: { enabled: true } }),
+    );
+    expect(first.ok).toBe(true);
+    if (!first.ok || !isFleetInstallationV2(first.installation)) {
+      return;
+    }
+    const written = JSON.parse(writeInstallationV2(first.installation)) as {
+      policy: Record<string, unknown>;
+    };
+    expect(Object.keys(written.policy)).toStrictEqual(['dispatch', 'alerts']);
+    expect(written.policy.alerts).toEqual({ enabled: true });
+  });
+
   it('round-trips policy.alerts through serializeInstallation and parseInstallation', () => {
     for (const block of [fullAlertsBlock, { enabled: true, timeZone: 'UTC' }, {}]) {
       const first = parseInstallation(v2FileWithPolicy({ alerts: block }));
