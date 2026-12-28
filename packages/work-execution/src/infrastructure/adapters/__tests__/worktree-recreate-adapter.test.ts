@@ -1634,7 +1634,7 @@ describe('adopting a worktree that is already at the path', () => {
     });
 
     const relativeCommon = new Recording(new LocalExecutor(), (argv) =>
-      argv.includes('--git-common-dir') ? answered('relative/dir\n') : null,
+      argv.includes('--git-common-dir') ? answered(path.relative(env.worktree, path.join(env.clone, '.git')) + '\n') : null,
     );
     expect(await workspaceOver(relativeCommon).createWorktreeFromRef(request(env))).toEqual({
       outcome: 'unknown',

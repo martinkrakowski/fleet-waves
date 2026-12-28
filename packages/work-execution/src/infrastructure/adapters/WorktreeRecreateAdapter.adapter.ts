@@ -456,11 +456,14 @@ export class WorktreeRecreateAdapter implements WorktreeRecreatePort {
     if (clone.exitCode !== 0) {
       return false;
     }
-    // git prints the folder it shares relative to the folder it was run in when it lies below it.
+    // git may print the folder it shares relative to the worktree: only an absolute, clean path is accepted.
     const reported = worktree.stdout.trim();
-    const common = reported.startsWith('/') ? reported : worktreePath + '/' + reported;
-    const physicalCommon = await resolvePhysicalPath(executor, common, PROBE_TIMEOUT_MS);
-    const physicalClone = await resolvePhysicalPath(executor, clone.stdout.trim(), PROBE_TIMEOUT_MS);
+    const reportedClone = clone.stdout.trim();
+    if (!isCleanAbsolutePath(reported) || !isCleanAbsolutePath(reportedClone)) {
+      return null;
+    }
+    const physicalCommon = await resolvePhysicalPath(executor, reported, PROBE_TIMEOUT_MS);
+    const physicalClone = await resolvePhysicalPath(executor, reportedClone, PROBE_TIMEOUT_MS);
     if (physicalCommon === null || physicalClone === null) {
       return null;
     }
