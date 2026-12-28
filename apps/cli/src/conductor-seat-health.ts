@@ -5,14 +5,32 @@
  * finished by running it again. Each prints one JSON document that carries keys and fixed codes only: exit 0 done, 1
  * refused, 2 usage error or no state directory. The store's lock and revision keep a clear safe while the driver runs,
  * so no lease is taken.
+ *
+ * The same file composes the conductor pass's seat-health step: once per pass, behind
+ * `policy.seats.skipUnhealthySeatKeys`, the marks are refreshed and at most one marked key is probed. The step shares
+ * this file's store, never this file's commands.
  */
 
+import { resolveSeatsPolicy } from '@fleet/installation';
 import {
+  budgetRestingSeats,
+  isSeatInactive,
   isSeatKey,
-  seatHealthAttentionKind,
+  ProbeSeatHealthUseCase,
+  RefreshSeatHealthUseCase,
   SeatHealthStoreAdapter,
+  SeatProbeAdapter,
+  seatHealthAttentionKind,
   sha256HexDigest,
+  type ProbeSeatHealthRequest,
+  type ProbeSeatHealthResult,
+  type RefreshSeatHealthRequest,
+  type RefreshSeatHealthResult,
+  type SeatCatalogSeat,
+  type SeatHealthAttentionBody,
+  type SeatHealthNoticeResult,
   type SeatHealthStorePort,
+  type SeatProbePort,
 } from '@fleet/work-execution';
 
 import type { FleetCliRuntime } from './composition.js';
@@ -184,4 +202,244 @@ export async function seatHealthCommand(
     return print(io, result, 1);
   }
   return report(io, parsed.key, result.keys, await closeItems(store, runtime, parsed.key));
+}
+
+// ---------------------------------------------------------------------------
+// The conductor pass's seat-health step. It never changes the pass result: a
+// refresh or a probe that throws or hangs ends the step's wait, never the pass.
+// ---------------------------------------------------------------------------
+
+/** The step's one limit for the refresh and the probe together. */
+export const SEAT_HEALTH_STEP_LIMIT_MS = 30_000;
+
+export interface SeatHealthStepDependencies {
+  readonly refresh: (request: RefreshSeatHealthRequest) => Promise<RefreshSeatHealthResult>;
+  readonly probe: (request: ProbeSeatHealthRequest) => Promise<ProbeSeatHealthResult>;
+  /** Records one attention item; the step composes the body and the actor. */
+  readonly raise: (body: unknown, actor: string) => Promise<unknown>;
+  readonly attentionProjectId: () => Promise<string | null>;
+  readonly timeoutMs?: number;
+}
+
+/**
+ * The pass's seat-health step: refresh the marks, then probe at most one key. One limit holds for the whole step, so
+ * a refresh or a probe that hangs ends the wait, not the pass. While an earlier refresh or probe is still running,
+ * the next call skips that part. The step raises and closes no item of a marked key: the probe use case does that on
+ * every call. It returns nothing, so the pass result never changes.
+ */
+export function createSeatHealthStep(deps: SeatHealthStepDependencies): (nowIso: string) => Promise<void> {
+  const limitMs = deps.timeoutMs ?? SEAT_HEALTH_STEP_LIMIT_MS;
+  let refreshInFlight = false;
+  let probeInFlight = false;
+
+  /** One `seat-health-unreadable` item for a refresh that could not read the marks; a refusal is not a failure. */
+  const raiseUnreadableStore = async (): Promise<void> => {
+    try {
+      const projectId = await deps.attentionProjectId();
+      if (projectId === null) {
+        return;
+      }
+      await deps.raise(
+        {
+          projectId,
+          kind: 'seat-health-unreadable',
+          subject: { kind: 'project', ref: projectId },
+          workOrderId: null,
+          summary: 'The seat-health store could not be read; the marked seat keys are unknown.',
+        },
+        'fleet-v2-conductor',
+      );
+    } catch {
+      // The unreadable store stands without the notice.
+    }
+  };
+
+  return async (nowIso: string): Promise<void> => {
+    let timer: NodeJS.Timeout | undefined;
+    const cap = new Promise<'timed-out'>((resolve) => {
+      timer = setTimeout(() => resolve('timed-out'), limitMs);
+    });
+    const work = async (): Promise<void> => {
+      if (!refreshInFlight) {
+        refreshInFlight = true;
+        try {
+          const refreshed = await deps.refresh({ nowIso });
+          if (refreshed.outcome === 'refused' && refreshed.reason === 'store-unreadable') {
+            await raiseUnreadableStore();
+          }
+        } catch {
+          // The pass stands whatever the refresh said.
+        } finally {
+          refreshInFlight = false;
+        }
+      }
+      if (!probeInFlight) {
+        probeInFlight = true;
+        try {
+          await deps.probe({ nowIso });
+        } catch {
+          // The pass stands whatever the probe said.
+        } finally {
+          probeInFlight = false;
+        }
+      }
+    };
+    try {
+      await Promise.race([work().catch(() => undefined), cap]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+/** What the wiring hands the composition: the conductor's own attention calls and the state directory. */
+export interface SeatHealthStepWiring {
+  readonly stateDir?: string;
+  readonly recordAttentionItem: (body: unknown, actor: string) => Promise<unknown>;
+  readonly attentionProjectId: () => Promise<string | null>;
+}
+
+/**
+ * The seat-health notice calls of the probe use case, through the existing attention use cases. `raise` names the
+ * project as subject; without a project id it answers `refused`. `resolve` closes the open items of exactly that
+ * kind, by machine, the way the credit-floor resolves do; none open answers `not-found`.
+ */
+function noticeCallsOf(
+  runtime: FleetCliRuntime,
+  wiring: SeatHealthStepWiring,
+): {
+  readonly raise: (body: SeatHealthAttentionBody) => Promise<SeatHealthNoticeResult>;
+  readonly resolve: (kind: string) => Promise<SeatHealthNoticeResult>;
+} {
+  const raise = async (body: SeatHealthAttentionBody): Promise<SeatHealthNoticeResult> => {
+    const projectId = await wiring.attentionProjectId();
+    if (projectId === null) {
+      return { outcome: 'refused', reason: 'no-project' };
+    }
+    try {
+      await wiring.recordAttentionItem(
+        { ...body, projectId, subject: { kind: 'project', ref: projectId } },
+        'fleet-v2-conductor',
+      );
+      return { outcome: 'raised' };
+    } catch {
+      return { outcome: 'refused', reason: 'raise-refused' };
+    }
+  };
+  const resolve = async (kind: string): Promise<SeatHealthNoticeResult> => {
+    try {
+      const { items } = await runtime.coordination.listAttentionItems.listAttentionItems({ state: 'open' });
+      const open = items.map((entry) => entry.item).filter((item) => item.kind === kind);
+      if (open.length === 0) {
+        return { outcome: 'not-found' };
+      }
+      for (const item of open) {
+        const closed = await runtime.coordination.clearAttentionItem.clearAttentionItem(
+          { action: 'resolve', projectId: item.projectId, kind: item.kind, subject: item.subject, reason: 'resolved' },
+          'machine',
+          'fleet-v2-conductor',
+        );
+        if (closed.outcome === 'refused') {
+          return { outcome: 'refused', reason: 'resolve-refused' };
+        }
+      }
+      return { outcome: 'resolved' };
+    } catch {
+      return { outcome: 'refused', reason: 'resolve-unreadable' };
+    }
+  };
+  return { raise, resolve };
+}
+
+/**
+ * The catalogue seats a probe may try this call: those of the catalogue that are neither switched off nor resting
+ * on their daily request budget, both read through the existing domain rules. The catalogue or the attempts
+ * unreadable — a throw included — is `null`, so the probe use case settles the items and probes nothing.
+ */
+async function probeSeatsOf(
+  runtime: FleetCliRuntime,
+  nowIso: string,
+): Promise<readonly SeatCatalogSeat[] | null> {
+  try {
+    const read = runtime.execution.seatCatalog.readSeatCatalog();
+    if (read.outcome !== 'ok') {
+      return null;
+    }
+    const seats = read.catalog.seats ?? [];
+    const attempts = await runtime.execution.attemptRepository.listAllAttempts();
+    const resting = budgetRestingSeats({ seats, attempts, nowIso });
+    return seats.filter((seat) => !isSeatInactive(seat, nowIso) && !resting.has(seat.id));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The conductor pass's composed seat-health step, or `undefined` when the switch is off or there is no state
+ * directory: then nothing is composed and the pass runs without it. Built once per driver; its step runs inside
+ * `preflightRunnerPairs`, before the preflight.
+ */
+export function seatHealthStepOf(
+  runtime: FleetCliRuntime,
+  wiring: SeatHealthStepWiring,
+): ((nowIso: string) => Promise<void>) | undefined {
+  const stateDir = wiring.stateDir?.trim() ?? '';
+  if (stateDir === '' || !resolveSeatsPolicy(runtime.installation?.policy).skipUnhealthySeatKeys) {
+    return undefined;
+  }
+  const store = new SeatHealthStoreAdapter({ stateDir });
+  const refresh = new RefreshSeatHealthUseCase({
+    store,
+    journal: runtime.execution.executionJournal,
+    attempts: runtime.execution.attemptRepository,
+  });
+  const notices = noticeCallsOf(runtime, wiring);
+  const probe = new SeatProbeAdapter({
+    runners: runtime.execution.runnerForAttempt,
+    executorFor: (host) => {
+      const resolved = runtime.execution.executorForHostName(host);
+      return resolved.ok ? resolved.executor : null;
+    },
+    newId: runtime.conductor.newUlid,
+  });
+  // The composed probe port: an answer that leaves its folder behind raises one item, whatever its
+  // outcome and also when the step has stopped waiting for it — the answer is still read here.
+  const probed: SeatProbePort = {
+    probe: async (request) => {
+      const answer = await probe.probe(request);
+      if (answer.directoryLeft !== undefined) {
+        await notices
+          .raise({
+            kind: 'seat-probe-directory-left',
+            subject: { kind: 'project' },
+            workOrderId: null,
+            summary: `The seat probe of ${request.host} left its folder ${answer.directoryLeft} behind.`,
+          })
+          .catch(() => undefined);
+      }
+      return answer;
+    },
+  };
+  // The seats are read for this one call: the attempts are not synchronous, so the composed probe
+  // reads them first, builds the list and hands it to the use case it builds for the call.
+  const probePort = {
+    probe: async (request: ProbeSeatHealthRequest): Promise<ProbeSeatHealthResult> => {
+      const seats = await probeSeatsOf(runtime, request.nowIso);
+      const useCase = new ProbeSeatHealthUseCase({
+        store,
+        probe: probed,
+        seats: () => seats,
+        computeDigest: sha256HexDigest,
+        raise: notices.raise,
+        resolve: notices.resolve,
+      });
+      return useCase.probe(request);
+    },
+  };
+  return createSeatHealthStep({
+    refresh: (request) => refresh.refresh(request),
+    probe: probePort.probe,
+    raise: (body, actor) => wiring.recordAttentionItem(body, actor),
+    attentionProjectId: wiring.attentionProjectId,
+  });
 }
