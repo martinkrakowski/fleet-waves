@@ -38,6 +38,14 @@ function draftOfBytes(bytes: number): SetupDraft {
   return { ...DRAFT, candidate: { note: "é".repeat(Math.floor(room / 2)) + "a".repeat(room % 2) } };
 }
 
+/** A save is refused and leaves the earlier draft; the same text in storage is not loaded. */
+function expectRefused(draft: SetupDraft): void {
+  const { storage, items } = holding(stored());
+  expect(saveSetupDraft(draft, storage)).toBe(false);
+  expect(items.get(SETUP_DRAFT_STORAGE_KEY)).toBe(stored());
+  expect(loadSetupDraft(holding(JSON.stringify(draft)).storage)).toBeNull();
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -163,16 +171,66 @@ describe("the setup draft of the tab", () => {
     }
   });
 
-  it("refuses a candidate note whose provider key is preceded by a letter", () => {
-    const note = ["xsk", "-or-v1-", "a".repeat(20)].join("");
-    const draft: SetupDraft = { ...DRAFT, candidate: { note } };
+  it.each([
+    "task-fix-issue-3373-setup-draft",
+    "risk-assessment-2026-q4-review",
+    "/srv/desk-01-backup-volume-main",
+    "Task-Board-Adapters-2026-Q4-Review",
+    "/srv/Disk-02/desk-07-Backup-Volume-EU2",
+    "mask-2026-10-27T18-04-05-Run-B",
+    "himalaya29.build-cache-Volume-2026",
+    "mygithub_pat_rotation_schedule_2026",
+  ])("keeps the ordinary value %s on save and on load", (value) => {
+    const draft: SetupDraft = { ...DRAFT, candidate: { worktreeRoot: value, [value]: [value] } };
     const { storage, items } = memoryStorage();
-    expect(saveSetupDraft(DRAFT, storage)).toBe(true);
-    const earlier = items.get(SETUP_DRAFT_STORAGE_KEY);
+    expect(saveSetupDraft(draft, storage)).toBe(true);
+    expect(items.get(SETUP_DRAFT_STORAGE_KEY)).toBe(JSON.stringify(draft));
+    expect(loadSetupDraft(storage)).toEqual(draft);
+  });
 
-    expect(saveSetupDraft(draft, storage)).toBe(false);
-    expect(items.get(SETUP_DRAFT_STORAGE_KEY)).toBe(earlier);
-    expect(loadSetupDraft(holding(JSON.stringify(draft)).storage)).toBeNull();
+  // Joined from parts, with one repeated letter as the value, so this file holds no key.
+  const filler = "a".repeat(20);
+  const keys: readonly (readonly [string, string])[] = [
+    ["a routed provider key", ["sk", "-or-v1-", filler].join("")],
+    ["a provider key with separators", ["sk", "-pro_j-", filler, "A7-", "b_c"].join("")],
+    ["an access token", ["ya", "29.", "a-b_", filler].join("")],
+    ["a fine-grained token", ["github", "_pat_", "a_", filler].join("")],
+    ["a classic token", ["gh", "p_", filler].join("")],
+    ["an access key id", ["AK", "IA", "A".repeat(16)].join("")],
+    ["an API key with separators", ["AI", "za", "aaaa-_".repeat(6)].join("")],
+    ["a short chat token", ["xo", "xb-", "aaaa-".repeat(3)].join("")],
+    ["an assigned password", ["pass", "word: '", "a".repeat(8), "'"].join("")],
+    ["an address with a password", ["http", "s://user:", "a".repeat(8), "@host"].join("")],
+  ];
+  const places: readonly (readonly [string, string])[] = [
+    ["at the start", ""],
+    ["after a letter", "x"],
+    ["after a digit", "7"],
+    ["after a slash", "/"],
+    ["after a quote", '"'],
+    ["after an ordinary name", "task-fix-issue-3373-setup-draft x"],
+  ];
+  it.each(keys.flatMap(([kind, key]) => places.map(([place, before]) => [kind, place, before + key] as const)))(
+    "refuses %s %s on save and on load",
+    (_kind, _place, note) => {
+      expectRefused({ ...DRAFT, candidate: { note } });
+    },
+  );
+
+  it("refuses a provider key of short parts where a word starts, also behind an ordinary name", () => {
+    const key = ["sk", "-aaaa-1111", "-bbbb-2222", "-cccc"].join("");
+    for (const before of ["", "/", "-", "_", "task-fix-issue-3373-setup-draft "]) {
+      expectRefused({ ...DRAFT, candidate: { note: before + key } });
+    }
+  });
+
+  it("refuses secret-shaped text and control characters inside arrays, deeper objects and key names", () => {
+    const token = ["gh", "p_", "A".repeat(24)].join("");
+    for (const text of [token, "a\u0007b"]) {
+      expectRefused({ ...DRAFT, candidate: { seats: ["fine", text] } });
+      expectRefused({ ...DRAFT, candidate: { policy: { review: { seat: { note: text } } } } });
+      expectRefused({ ...DRAFT, candidate: { policy: { review: [{ [text]: "fine" }] } } });
+    }
   });
 
   it("refuses a stored draft whose repeated key hides secret-shaped text", () => {

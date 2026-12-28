@@ -41,16 +41,39 @@ const BEARER = /\bBearer(?:\s+Bearer\b)*\s+\S+/i;
 /** A draft holds credential file paths by design, so the two path rules stay out. */
 const PATH_RULES: ReadonlySet<string> = new Set(["home-credential-path", "agy-oauth-file"]);
 /**
- * The registry rules carry their own boundaries. In particular, the canonical
- * key rule sees a key after a letter while leaving ordinary `task-` names out;
- * another leading boundary would hide the prefixed key.
+ * Rules whose first letters also end ordinary names, such as `task-`, `risk-`,
+ * `himalaya29.` or `mygithub_pat_`.
  */
-const SCREEN: readonly RegExp[] = [...namedSecretPatterns(), ...LANE_DIFF_SECRET_PATTERNS]
-  .filter(({ name }) => !PATH_RULES.has(name))
-  .map(({ regex }) => regex);
+const NAME_LIKE_RULES: ReadonlySet<string> = new Set([
+  "openai-style-key",
+  "google-oauth-access-token",
+  "github-fine-grained-token",
+]);
+/** Keys hold a long run of letters and digits; names with separators do not. */
+const KEY_RUN = /[A-Za-z0-9]{20}/;
+
+const SCREEN = [...namedSecretPatterns(), ...LANE_DIFF_SECRET_PATTERNS].filter(({ name }) => !PATH_RULES.has(name));
+/** Every rule but the name-like ones refuses wherever it matches. */
+const ANYWHERE: readonly RegExp[] = SCREEN.filter(({ name }) => !NAME_LIKE_RULES.has(name)).map(({ regex }) => regex);
+const NAME_LIKE: readonly RegExp[] = SCREEN.filter(({ name }) => NAME_LIKE_RULES.has(name)).map(({ regex }) => regex);
+/** A name-like rule refuses any match that does not directly follow a letter or a digit. */
+const AT_WORD_START: readonly RegExp[] = NAME_LIKE.map(
+  ({ source }) => new RegExp(`(?<![\\p{L}\\p{N}])(?:${source})`, "u"),
+);
+const EVERY_MATCH: readonly RegExp[] = NAME_LIKE.map(({ source }) => new RegExp(source, "g"));
+
+/** Whether a name-like rule matches text with a key's run in it, wherever the match starts. */
+function holdsKeyRun(text: string): boolean {
+  return EVERY_MATCH.some((pattern) => (text.match(pattern) ?? []).some((found) => KEY_RUN.test(found)));
+}
 
 function screened(text: string): boolean {
-  return CONTROLS.test(text) || BEARER.test(text) || SCREEN.some((pattern) => pattern.test(text));
+  return (
+    CONTROLS.test(text) ||
+    BEARER.test(text) ||
+    [...ANYWHERE, ...AT_WORD_START].some((pattern) => pattern.test(text)) ||
+    holdsKeyRun(text)
+  );
 }
 
 function holdsSalt(candidate: Readonly<Record<string, unknown>>): boolean {
