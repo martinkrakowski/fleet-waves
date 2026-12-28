@@ -241,6 +241,7 @@ const fullV2File = {
       fixNoProgressCapMinutes: 30,
       reviewSeatUnavailableWindowMinutes: 90,
       codeReviewBesideBriefCheck: true,
+      convergingReviews: true,
       premergeMode: 'auto-attest',
       ciFixRounds: 1,
       slowSuites: 'ci',
