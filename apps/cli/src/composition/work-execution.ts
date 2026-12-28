@@ -69,6 +69,7 @@ import {
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   LaneUsageLogFileAdapter,
+  LandAdoptionFileRepositoryAdapter,
   LegacyTrainStateReadAdapter,
   ListMergeQueueUseCase,
   ListUnregisteredProjectsUseCase,
@@ -869,12 +870,23 @@ export function composeExecution(input: ComposeExecutionInput) {
   const killallTrainPause = enqueueDurable
     ? new KillallTrainPauseAdapter({ stateDir, readOnly: true })
     : new KillallTrainPauseAdapter();
+  // The live-adoption guard reads one record per accepted spelling of the
+  // command's repository; it never writes or quarantines an adoption file.
+  // Without a durable state directory the store stays in-memory.
+  const landAdoptions = enqueueDurable
+    ? new LandAdoptionFileRepositoryAdapter({ stateDir, readOnly: true, isProxy: types.isProxy })
+    : new LandAdoptionFileRepositoryAdapter({ isProxy: types.isProxy });
   const enqueueMerge = new EnqueueMergeUseCase({
     queue: mergeQueueRepository,
     halt: conductorHalt,
     killallHalt,
     killallTrainPause,
     isProxy: types.isProxy,
+    adoptions: {
+      store: landAdoptions,
+      // The full SHA-256 of one `owner/repo` spelling, as `landRepositoryDigest` in conductor-land-ports.ts.
+      repositoryDigest: (spelling) => createHash('sha256').update(spelling).digest('hex'),
+    },
   });
   const listMergeQueue = new ListMergeQueueUseCase({ queue: mergeQueueRepository });
   const legacyTrainState = new LegacyTrainStateReadAdapter();
