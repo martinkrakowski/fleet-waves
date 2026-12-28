@@ -27,6 +27,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor premerge attest --run <runId> [--yes]
        fleet-v2 conductor land adopt --pr <n> --tier <0|1|2> --adopter <id> (--dry-run | --shadow)
        fleet-v2 conductor land compare --legacy-state-dir <path>
+       fleet-v2 conductor agy-job run --job <abs dir> --digest <sha256>
        fleet-v2 conductor close-work-order --work-order-id <id> --pr <n> --merge-sha <sha> [--bind-external] --yes
        fleet-v2 conductor drain-check
        fleet-v2 conductor halt --lift --if-changed-at <iso>
@@ -46,6 +47,15 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor takeover-close --run <runId> --pr <n> --merge-sha <sha> [--yes]
        fleet-v2 conductor waiting-starts
        fleet-v2 conductor watch <runId> [--once] [--json] [--cursor <n>] [--poll-ms <n>]
+
+conductor agy-job run is the body of one detached agy job, started by the job launcher and
+by nothing else: it reads one job request on stdin, refuses unless it is the process the
+launcher recorded in the job directory and the request matches the digest and names that
+directory, runs the blocking start of the agy host the request names, passes a stop request
+to the same runner and records the outcome with the guard checks in the job's result file.
+It takes no conductor lock and writes no run record. It exits 0 when a result was written
+for an accepted request, 1 when the request or the job directory was refused or no result
+could be written, and 2 on a usage error.
 
 conductor close-work-order closes a hand-merged work order as merged against a
 pull request the forge confirms, and records a graceful stop for its parked
@@ -272,7 +282,7 @@ Exit codes: 0 completed (a stop already recorded still exits 0), 1 refused,
 not found or blocked, 2 usage error.`;
 
 describe('conductor subcommand table', () => {
-  it('keeps CONDUCTOR_HELP byte-identical to its previous literal', () => {
+  it('keeps CONDUCTOR_HELP byte-identical to its pinned literal', () => {
     expect(CONDUCTOR_HELP).toBe(PREVIOUS_CONDUCTOR_HELP);
   });
 
