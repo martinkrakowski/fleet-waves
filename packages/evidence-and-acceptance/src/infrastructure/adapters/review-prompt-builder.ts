@@ -47,6 +47,14 @@ export const BRIEF_NOT_JUDGED_NOTE: string =
   'do not report that here. This excuses no real defect in the change: report one as usual.';
 
 /**
+ * Carried by brief-check, code-review and pre-merge prompts through the kind
+ * plan instructions of the opencode and CLI transports; the api transport
+ * sends only the kind and its own system text, so it carries neither rule.
+ */
+export const COMPLETE_ANSWER_RULE: string =
+  'Do not stop at the first serious problem: read the whole change and report every blocker and major in this one answer. If a re-review section follows, it still decides what to check, because a re-review keeps its narrow scope.';
+
+/**
  * Failure-mode checklist of the review kinds that judge the change itself
  * (§3.3). Only a prompt that carries the brief asks about the brief; without
  * it the reviewer gets `BRIEF_NOT_JUDGED_NOTE` and is held to the claims it can see.
@@ -70,6 +78,7 @@ export function reviewChecklist(carriesBrief: boolean): string {
   ];
   return [
     ...(carriesBrief ? [] : [BRIEF_NOT_JUDGED_NOTE]),
+    COMPLETE_ANSWER_RULE,
     'Check every item below and report each item that fails as a finding:',
     ...items.map((item, index) => `(${'abcdefghijklm'.charAt(index)}) ${item}`),
   ].join('\n');
@@ -77,7 +86,10 @@ export function reviewChecklist(carriesBrief: boolean): string {
 
 /** The question a brief-check review answers, and how it reads the input-boundary line of the brief. */
 export const BRIEF_CHECK_QUESTION: string =
-  'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding.\n\n' +
+  'Does the change satisfy every work-order item of the brief? Report each item the change does not satisfy as a finding. ' +
+  'Compare the required test titles of the brief with the tests in the change and name every missing one in this one answer. ' +
+  COMPLETE_ANSWER_RULE +
+  '\n\n' +
   INPUT_BOUNDARY_RULE;
 
 /** The checklist of a pre-dispatch brief verification (CO18): the brief is checked against the code, no change exists yet. */
@@ -177,8 +189,8 @@ export function requireKindPromptPlan(kind: unknown): KindPromptPlan {
   return plan;
 }
 
-/** Byte cap for the diff embedded in a kind review prompt. */
-export const MAX_OCM_EMBEDDED_DIFF_BYTES = 119_000;
+/** Byte cap for the diff embedded in a kind review prompt, leaving room for the prompt framing below MAX_OCM_PROMPT_BYTES. */
+export const MAX_OCM_EMBEDDED_DIFF_BYTES = 118_500;
 
 /** The fixed reason a review is refused because the diff under review could not be read. */
 export const DIFF_UNAVAILABLE_REASON = 'diff-unavailable';

@@ -54,6 +54,7 @@ import {
   UNSUPPORTED_REVIEW_KIND_REASON,
   classifySpawnErrorCode,
 } from '../OcmReviewTransport.adapter.js';
+import { COMPLETE_ANSWER_RULE } from '../review-prompt-builder.js';
 
 function extractPromptNonce(prompt: string): string {
   const match = /<<<UNTRUSTED nonce=([0-9a-f]{16,64}) /.exec(prompt);
@@ -1851,6 +1852,7 @@ describe('OcmReviewTransport', () => {
       ];
       const header = 'Check every item below and report each item that fails as a finding:';
       expect(reviewChecklist(true).split('\n')).toEqual([
+        COMPLETE_ANSWER_RULE,
         header,
         '(a) the change does what the brief asks, nothing more (scope drift);',
         '(b) claimed checks really pass, or are not claimed;',
@@ -1858,6 +1860,7 @@ describe('OcmReviewTransport', () => {
       ]);
       expect(reviewChecklist(false).split('\n')).toEqual([
         BRIEF_NOT_JUDGED_NOTE,
+        COMPLETE_ANSWER_RULE,
         header,
         '(a) claimed checks really pass, or are not claimed (judge the claims you can see; a claim you were not shown is not a finding);',
         ...shared.map((item, index) => `(${'bcdefghijkl'[index]}) ${item}`),
