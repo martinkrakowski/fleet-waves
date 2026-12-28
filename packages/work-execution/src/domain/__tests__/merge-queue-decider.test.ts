@@ -432,6 +432,14 @@ describe('checks pending (row 10)', () => {
     const facts = makeOpenFacts({ contexts: { gate: { state: 'success' }, premerge: { state: 'missing' } }, headObservedAtIso: minutesBeforeNow(19, 59) });
     expectWait(decideMergeStep(makeEntry(), facts, makePolicy(), NOW), 'checks-pending');
   });
+
+  it('a tier 2 cli entry with a missing premerge is unchanged', () => {
+    const entry = makeEntry({ tier: 2, enqueuedBy: 'cli' });
+    const facts = makeOpenFacts({ contexts: { gate: { state: 'success' }, premerge: { state: 'missing' } }, headObservedAtIso: minutesBeforeNow(19, 59) });
+    expectWait(decideMergeStep(entry, facts, makePolicy(), NOW), 'checks-pending');
+    const expired = makeOpenFacts({ contexts: { gate: { state: 'success' }, premerge: { state: 'missing' } }, headObservedAtIso: minutesBeforeNow(20, 1) });
+    expectPark(decideMergeStep(entry, expired, makePolicy(), NOW), 'checks');
+  });
 });
 
 describe('checks failed (row 10)', () => {
@@ -541,6 +549,37 @@ describe('premerge carry (row 13)', () => {
     expect(decision.kind).not.toBe('act');
     if (decision.kind === 'park') {
       expect(decision.backoff).toBe(false);
+    }
+  });
+
+  it('a tier 2 adopt entry with a missing premerge defers to carry', () => {
+    const entry = makeEntry({ tier: 2, enqueuedBy: 'adopt' });
+    const decision = decideMergeStep(
+      entry,
+      makeOpenFacts({
+        contexts: { gate: { state: 'success' }, premerge: { state: 'missing' } },
+        premergeCarry: { status: 'eligible', receiptHeadOid: HEAD_2 },
+      }),
+      makePolicy(),
+      NOW,
+    );
+    expect(decision).toEqual({
+      kind: 'act', action: 'premerge-carry', execution: 'live', shadowReason: null,
+      expectedHeadOid: HEAD, receiptHeadOid: HEAD_2, procedure: null, vetoShadow: null,
+    });
+    // Without an eligible receipt the carry step parks instead of acting.
+    const parked = decideMergeStep(
+      entry,
+      makeOpenFacts({
+        contexts: { gate: { state: 'success' }, premerge: { state: 'missing' } },
+        premergeCarry: { status: 'ineligible' },
+      }),
+      makePolicy(),
+      NOW,
+    );
+    expectPark(parked, 'premerge');
+    if (parked.kind === 'park') {
+      expect(parked.backoff).toBe(false);
     }
   });
 

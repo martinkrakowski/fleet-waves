@@ -1,0 +1,571 @@
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { types } from "node:util";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  FORGE_OBSERVATION_SCHEMA_VERSION,
+  ForgeObservation,
+  LanePlanRepositoryAdapter,
+  LaneRunJournalAdapter,
+  LaneRunRepositoryAdapter,
+  LANE_RUN_JOURNAL_ENTRY_VERSION,
+  ReadWorkBoardUseCase,
+  ForgeObservationRepositoryAdapter,
+  STORE_FILE_MAX_BYTES,
+  WorkOrderRepositoryAdapter,
+  type ChangeSignal,
+  type ForgeObservationRecord,
+  type LanePlanRecord,
+  type LaneRunJournalEntryRecord,
+  type LaneRunRecord,
+  type MergeRecordRecord,
+  type WorkOrderRecord,
+  type WorkBoard,
+} from "@fleet/work-execution";
+import { configureFleetApiRuntime } from "../server/wiring/runtime.js";
+import { configureWorkComposition, workComposition } from "../server/wiring/work/composition.js";
+
+const NOW = "2026-12-20T08:00:00.000Z";
+
+function lanePlan(overrides: Partial<LanePlanRecord> = {}): LanePlanRecord {
+  return {
+    version: 1,
+    projectId: "proj-1",
+    planId: "plan-1",
+    revision: 1,
+    digest: "a".repeat(64),
+    doc: "docs/plan.md",
+    lanes: [
+      {
+        laneId: "L1",
+        aliases: [],
+        scope: "scope one",
+        packages: ["pkg-a"],
+        sharedFiles: [],
+        tier: 0,
+        after: [],
+        decisions: [],
+        status: "planned",
+        brief: null,
+        mergedPr: null,
+      },
+    ],
+    decisions: [],
+    exclusiveOrder: [],
+    importedAtIso: "2026-12-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function mergeRecord(overrides: Partial<MergeRecordRecord> = {}): MergeRecordRecord {
+  return {
+    schemaVersion: 1,
+    repository: "acme/app",
+    number: 7,
+    headSha: "b".repeat(40),
+    mergedAtIso: "2026-12-05T10:00:00.000Z",
+    firstSeenAtIso: "2026-12-05T10:01:00.000Z",
+    source: "forge-observation",
+    merger: "unknown",
+    ...overrides,
+  };
+}
+
+function forgeObservationRecord(
+  overrides: Partial<ForgeObservationRecord> = {},
+): ForgeObservationRecord {
+  return {
+    schemaVersion: FORGE_OBSERVATION_SCHEMA_VERSION,
+    projectId: "proj-1",
+    repository: "acme/app",
+    readAtIso: NOW,
+    outcome: "read",
+    pullRequests: [
+      {
+        number: 7,
+        state: "open",
+        headSha: "c".repeat(40),
+        headRef: "feature/one",
+        baseRef: "main",
+        title: "One",
+        mergedAtIso: null,
+        closedAtIso: null,
+        ciState: "passed",
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function forgeObservation(overrides: Partial<ForgeObservationRecord> = {}): ForgeObservation {
+  const created = ForgeObservation.create(forgeObservationRecord(overrides), types.isProxy);
+  if (!created.success) {
+    throw created.error;
+  }
+  return created.value;
+}
+
+function runRecord(runId: string, workOrderId = "wo-1"): LaneRunRecord {
+  return {
+    version: 1,
+    runId,
+    workOrderId,
+    tier: 2,
+    seatPlanRef: "d".repeat(64),
+    cursors: { "first-pass": null, fix: null, review: null },
+    round: 0,
+    attemptIds: [],
+    prNumber: null,
+    parked: null,
+    parkCount: 0,
+    lease: null,
+    revision: 1,
+    runPolicyRevision: "policy-1",
+  };
+}
+
+function workOrder(id: string): WorkOrderRecord {
+  return {
+    id,
+    projectId: "proj-1",
+    taskId: "task-1",
+    laneId: `lane-${id}`,
+    repository: "acme/app",
+    baseCommit: "e".repeat(40),
+    ownedPaths: ["packages/example/src"],
+    policyRevision: "policy-1",
+    prerequisiteWorkOrderIds: [],
+    state: "approved",
+    revision: 1,
+    createdAtIso: "2026-12-20T06:00:00.000Z",
+    updatedAtIso: "2026-12-20T06:00:00.000Z",
+  };
+}
+
+/** A conduct entry: the state the driver entered, at its recorded instant. */
+function conductEntry(runId: string, entryId: string, state: string, recordedAtIso: string): LaneRunJournalEntryRecord {
+  return {
+    version: LANE_RUN_JOURNAL_ENTRY_VERSION,
+    entryId,
+    kind: "conduct",
+    key: null,
+    runId,
+    recordedAtIso,
+    mode: null,
+    expectedRevision: null,
+    mintedId: null,
+    outcome: null,
+    reasonCode: null,
+    detail: null,
+    grantId: null,
+    state: state as LaneRunJournalEntryRecord["state"],
+  };
+}
+
+/**
+ * The journal map one board read gets back: one conduct entry per run, so the
+ * read's own run states are known.
+ */
+function journalMap(
+  runIds: readonly string[],
+  state: string,
+  entryPrefix: string,
+): Map<string, readonly LaneRunJournalEntryRecord[]> {
+  return new Map(
+    runIds.map((runId, index) => [
+      runId,
+      [
+        conductEntry(
+          runId,
+          `01ARZ3NDEKTSV4RRFFQ69G5${entryPrefix}${index}`,
+          state,
+          "2026-12-20T07:30:00.000Z",
+        ),
+      ],
+    ]),
+  );
+}
+
+/** A promise the test releases by hand, so two reads can overlap on purpose. */
+function deferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
+  let release: () => void = () => undefined;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, resolve: release };
+}
+
+describe("read-only board composition", () => {
+  let tempDir: string;
+
+  beforeEach(() => {
+    tempDir = mkdtempSync(join(tmpdir(), "fleet-api-board-composition-"));
+    configureFleetApiRuntime(null);
+  });
+
+  afterEach(() => {
+    configureFleetApiRuntime(null);
+    vi.restoreAllMocks();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  function board(): ReadWorkBoardUseCase {
+    return workComposition().readWorkBoard;
+  }
+
+  function readingOf(boardResult: WorkBoard, source: string): WorkBoard["sources"][number] {
+    const reading = boardResult.sources.find((entry) => entry.source === source);
+    expect(reading).toBeDefined();
+    return reading!;
+  }
+
+  it("refuses unreadable-facts when unconfigured", async () => {
+    configureFleetApiRuntime(null);
+    await expect(workComposition().readWorkBoard.readWorkBoard()).resolves.toMatchObject({
+      outcome: "refused",
+      code: "unreadable-facts",
+    });
+  });
+
+  // Two rows with different stored values: a board answering constants fails one.
+  for (const stored of [
+    { projectId: "proj-1", planId: "plan-1", repository: "acme/app", readAtIso: NOW },
+    {
+      projectId: "proj-2",
+      planId: "plan-2",
+      repository: "acme/site",
+      readAtIso: "2026-12-20T07:45:00.000Z",
+    },
+  ]) {
+    it(`a configured composition reads lanes and a stored observation (${stored.projectId})`, async () => {
+      const { projectId, planId, repository, readAtIso } = stored;
+      await new LanePlanRepositoryAdapter({ stateDir: tempDir }).saveLanePlan(
+        lanePlan({ projectId, planId }),
+      );
+      await new ForgeObservationRepositoryAdapter({ stateDir: tempDir }).saveObservation({
+        observation: forgeObservation({ projectId, repository, readAtIso }),
+      });
+      configureFleetApiRuntime({ stateDir: tempDir });
+      const result = await board().readWorkBoard({ nowIso: NOW });
+      expect(result.outcome).toBe("read");
+      if (result.outcome !== "read") {
+        return;
+      }
+      expect(readingOf(result.board, "plans").status).toBe("read");
+      expect(result.board.lanes.map((lane) => [lane.projectId, lane.planId])).toEqual([
+        [projectId, planId],
+      ]);
+      const observations = result.board.sources.filter(
+        (entry) => entry.source === "forge-observation",
+      );
+      // The stored observation reaches the board through its source reading;
+      // the derived board carries it as a lane's pull-request status only when
+      // a link names the lane, so the reading is the board-level fact here.
+      expect(observations).toEqual([
+        { source: "forge-observation", repository, readAtIso, status: "read" },
+      ]);
+    });
+  }
+
+  it("a malformed owner items file is not moved by a board read", async () => {
+    const file = join(tempDir, "owner-items.json");
+    writeFileSync(file, "{ not json");
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const result = await board().readWorkBoard({ nowIso: NOW });
+    expect(result.outcome).toBe("read");
+    if (result.outcome !== "read") {
+      return;
+    }
+    const reading = readingOf(result.board, "owner-items");
+    expect(reading.status).toBe("not-read");
+    expect(reading.reason).toBe("unavailable");
+    expect(readFileSync(file, "utf8")).toBe("{ not json");
+    // A board read writes nothing: no quarantine copy either.
+    expect(readdirSync(tempDir)).toEqual(["owner-items.json"]);
+  });
+
+  it("a malformed project profiles file is not moved by a board read", async () => {
+    const file = join(tempDir, "project-profiles.json");
+    writeFileSync(file, "{ not json");
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const result = await board().readWorkBoard({ nowIso: NOW });
+    expect(result.outcome).toBe("read");
+    if (result.outcome !== "read") {
+      return;
+    }
+    const reading = readingOf(result.board, "project-profiles");
+    expect(reading.status).toBe("not-read");
+    expect(reading.reason).toBe("quarantined");
+    expect(readFileSync(file, "utf8")).toBe("{ not json");
+    expect(readdirSync(tempDir)).toEqual(["project-profiles.json"]);
+  });
+
+  it("reads a malformed store as not-read and leaves the file in place", async () => {
+    const file = join(tempDir, "lane-plans.json");
+    writeFileSync(file, "{ not json");
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const result = await board().readWorkBoard({ nowIso: NOW });
+    expect(result.outcome).toBe("read");
+    if (result.outcome !== "read") {
+      return;
+    }
+    const reading = readingOf(result.board, "plans");
+    expect(reading.status).toBe("not-read");
+    expect(reading.reason).toBe("quarantined");
+    expect(readFileSync(file, "utf8")).toBe("{ not json");
+    expect(readdirSync(tempDir)).toEqual(["lane-plans.json"]);
+  });
+
+  it("the writable lane-plan and merge-record stores signal their saves", async () => {
+    const signals: ChangeSignal[] = [];
+    const changeSignal = { emit: (signal: ChangeSignal) => signals.push(signal) };
+    configureWorkComposition({ stateDir: tempDir, changeSignal });
+    await workComposition().lanePlanRepo.saveLanePlan(lanePlan());
+    await workComposition().mergeRecordRepo.saveMergeRecord(mergeRecord());
+    expect(signals.map((signal) => signal.kind).sort()).toEqual(["merge", "plan"]);
+    for (const signal of signals) {
+      expect(signal.stateFile).not.toBeNull();
+      expect(signal.written).not.toBeNull();
+    }
+  });
+
+  it("a board read over many runs reads the run journal once", async () => {
+    const workOrderRepo = new WorkOrderRepositoryAdapter({ stateDir: tempDir });
+    const runsRepo = new LaneRunRepositoryAdapter({ stateDir: tempDir });
+    const journalRepo = new LaneRunJournalAdapter({ stateDir: tempDir });
+    const runIds = [
+      "run-01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "run-01ARZ3NDEKTSV4RRFFQ69G5FAW",
+      "run-01ARZ3NDEKTSV4RRFFQ69G5FAX",
+    ];
+    for (const [index, runId] of runIds.entries()) {
+      await workOrderRepo.saveWorkOrder(workOrder(`wo-${index + 1}`));
+      expect((await runsRepo.create(runRecord(runId, `wo-${index + 1}`))).outcome).toBe("saved");
+      const lastState = index === 0 ? "collecting" : "running";
+      await journalRepo.append(
+        conductEntry(runId, `01ARZ3NDEKTSV4RRFFQ69G5FA${index}`, "running", "2026-12-20T07:00:00.000Z"),
+      );
+      await journalRepo.append(
+        conductEntry(
+          runId,
+          `01ARZ3NDEKTSV4RRFFQ69G5FB${index}`,
+          lastState,
+          `2026-12-20T07:3${index}:00.000Z`,
+        ),
+      );
+    }
+    const listForRuns = vi.spyOn(LaneRunJournalAdapter.prototype, "listForRuns");
+    const listForRun = vi.spyOn(LaneRunJournalAdapter.prototype, "listForRun");
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const result = await board().readWorkBoard({ nowIso: NOW });
+    expect(result.outcome).toBe("read");
+    if (result.outcome !== "read") {
+      return;
+    }
+    const runsReading = readingOf(result.board, "runs");
+    expect(runsReading.status).toBe("read");
+    expect(result.board.lanes).toHaveLength(3);
+    // Each run's projection comes from its own last conduct entry.
+    const firstCard = result.board.lanes.find((lane) => lane.workOrderIds.includes("wo-1"));
+    expect(firstCard?.started).toBe(true);
+    expect(firstCard?.stepText).toContain("collecting");
+    const secondCard = result.board.lanes.find((lane) => lane.workOrderIds.includes("wo-2"));
+    expect(secondCard?.stepText).toContain("running");
+    expect(listForRuns).toHaveBeenCalledTimes(1);
+    expect(listForRuns.mock.calls[0]![0]).toEqual(runIds);
+    expect(listForRun).not.toHaveBeenCalled();
+  });
+
+  it("a malformed run journal reads as a not-read source without any run and stays in place", async () => {
+    const file = join(tempDir, "run-journal.json");
+    writeFileSync(file, "{ not json");
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const result = await board().readWorkBoard({ nowIso: NOW });
+    expect(result.outcome).toBe("read");
+    if (result.outcome !== "read") {
+      return;
+    }
+    const reading = readingOf(result.board, "runs");
+    expect(reading.status).toBe("not-read");
+    expect(reading.reason).toBe("quarantined");
+    expect(readFileSync(file, "utf8")).toBe("{ not json");
+    expect(readdirSync(tempDir)).toEqual(["run-journal.json"]);
+  });
+
+  it("a missing run journal without any run reads as read and creates no file", async () => {
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const result = await board().readWorkBoard({ nowIso: NOW });
+    expect(result.outcome).toBe("read");
+    if (result.outcome !== "read") {
+      return;
+    }
+    expect(readingOf(result.board, "runs").status).toBe("read");
+    expect(readdirSync(tempDir)).toEqual([]);
+  });
+
+  it("two concurrent board reads keep their own run journal map", async () => {
+    const workOrderRepo = new WorkOrderRepositoryAdapter({ stateDir: tempDir });
+    const runsRepo = new LaneRunRepositoryAdapter({ stateDir: tempDir });
+    const runIds = [
+      "run-01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "run-01ARZ3NDEKTSV4RRFFQ69G5FAW",
+    ];
+    for (const [index, runId] of runIds.entries()) {
+      await workOrderRepo.saveWorkOrder(workOrder(`wo-${index + 1}`));
+      expect((await runsRepo.create(runRecord(runId, `wo-${index + 1}`))).outcome).toBe("saved");
+    }
+    // Each read's journal read waits for the test, so the second read's map
+    // lands while the first read is still resolving its per-run projections.
+    const firstReading = deferred();
+    const secondReading = deferred();
+    const releaseFirst = deferred();
+    const releaseSecond = deferred();
+    let journalReads = 0;
+    vi.spyOn(LaneRunJournalAdapter.prototype, "listForRuns").mockImplementation(async () => {
+      journalReads += 1;
+      if (journalReads === 1) {
+        firstReading.resolve();
+        await releaseFirst.promise;
+        return journalMap(runIds, "running", "A");
+      }
+      secondReading.resolve();
+      await releaseSecond.promise;
+      return journalMap(runIds, "collecting", "B");
+    });
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const first = board().readWorkBoard({ nowIso: NOW });
+    await firstReading.promise;
+    const second = board().readWorkBoard({ nowIso: NOW });
+    await secondReading.promise;
+    releaseFirst.resolve();
+    releaseSecond.resolve();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult.outcome).toBe("read");
+    expect(secondResult.outcome).toBe("read");
+    if (firstResult.outcome !== "read" || secondResult.outcome !== "read") {
+      return;
+    }
+    expect(readingOf(firstResult.board, "runs").status).toBe("read");
+    expect(readingOf(secondResult.board, "runs").status).toBe("read");
+    // Each read projects the runs from the journal it read itself: the first
+    // read keeps its own states, the second read keeps its own.
+    for (const card of firstResult.board.lanes) {
+      expect(card.stepText ?? "").toContain("running");
+      expect(card.stepText ?? "").not.toContain("collecting");
+    }
+    for (const card of secondResult.board.lanes) {
+      expect(card.stepText ?? "").toContain("collecting");
+      expect(card.stepText ?? "").not.toContain("running");
+    }
+  });
+
+  describe("every refused forge-observations store reads as a not-read source in place", () => {
+    /**
+     * Each case writes one hostile `forge-observations.json`, reads the board
+     * over it and asserts the typed refusal reaches the board as a `not-read`
+     * source and the file is left exactly as written. The store adapters
+     * decode the file with their own closed checks; the board adds no second
+     * reader, so a refusal at the store is the board's only possible answer.
+     */
+    const CASES: ReadonlyArray<{ name: string; bytes: () => Buffer | string }> = [
+      {
+        // Bounded bytes: refused before it is parsed. The document is valid
+        // JSON over the bound, so the byte cap is the only reason it can be
+        // refused: under the cap the same document parses and validates.
+        name: "an over-the-bound file is refused",
+        bytes: () =>
+          `${JSON.stringify([forgeObservationRecord()])}${" ".repeat(STORE_FILE_MAX_BYTES)}`,
+      },
+      {
+        // Schema validation: text that does not parse.
+        name: "text that does not parse is refused",
+        bytes: () => "{ not json",
+      },
+      {
+        // Schema validation: a missing field.
+        name: "a record with a missing field is refused",
+        bytes: () =>
+          JSON.stringify([
+            { ...forgeObservationRecord(), projectId: undefined },
+          ]),
+      },
+      {
+        // Schema validation: a null field.
+        name: "a record with a null field is refused",
+        bytes: () => JSON.stringify([{ ...forgeObservationRecord(), projectId: null }]),
+      },
+      {
+        // Schema validation: a wrong type.
+        name: "a record with a wrong-typed field is refused",
+        bytes: () => JSON.stringify([{ ...forgeObservationRecord(), outcome: 7 }]),
+      },
+      {
+        // Exact keys: an unknown key.
+        name: "a record with an unknown key is refused",
+        bytes: () => JSON.stringify([{ ...forgeObservationRecord(), unrelated: 1 }]),
+      },
+      {
+        // Reserved keys.
+        name: "a record with the reserved key __proto__ is refused",
+        bytes: () => JSON.stringify([{ ...forgeObservationRecord(), ["__proto__"]: {} }]),
+      },
+      {
+        // Reserved keys.
+        name: "a record with the reserved key constructor is refused",
+        bytes: () => JSON.stringify([{ ...forgeObservationRecord(), constructor: {} }]),
+      },
+      {
+        // Reserved keys.
+        name: "a record with the reserved key prototype is refused",
+        bytes: () => JSON.stringify([{ ...forgeObservationRecord(), prototype: {} }]),
+      },
+      {
+        // An array-like object where an array is declared.
+        name: "an array-like object is refused",
+        bytes: () =>
+          JSON.stringify({
+            0: forgeObservationRecord(),
+            length: 1,
+          }),
+      },
+    ];
+
+    for (const { name, bytes } of CASES) {
+      it(`a hostile forge-observations store: ${name}`, async () => {
+        const file = join(tempDir, "forge-observations.json");
+        const written = bytes();
+        writeFileSync(file, written);
+        const raw = readFileSync(file, "utf8");
+        configureFleetApiRuntime({ stateDir: tempDir });
+        const result = await board().readWorkBoard({ nowIso: NOW });
+        expect(result.outcome).toBe("read");
+        if (result.outcome !== "read") {
+          return;
+        }
+        const readings = result.board.sources.filter(
+          (entry) => entry.source === "forge-observation",
+        );
+        expect(readings).toHaveLength(1);
+        expect(readings[0]!.status).toBe("not-read");
+        expect(readings[0]!.reason).toBe("unavailable");
+        expect(readFileSync(file, "utf8")).toBe(raw);
+        expect(readdirSync(tempDir).filter((name) => name !== "forge-observations.json")).toEqual([]);
+      });
+    }
+  });
+
+  it("a valid forge-observations document under the byte cap is read", async () => {
+    const file = join(tempDir, "forge-observations.json");
+    writeFileSync(file, JSON.stringify([forgeObservationRecord()]));
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const result = await board().readWorkBoard({ nowIso: NOW });
+    expect(result.outcome).toBe("read");
+    if (result.outcome !== "read") {
+      return;
+    }
+    const readings = result.board.sources.filter((entry) => entry.source === "forge-observation");
+    expect(readings).toHaveLength(1);
+    expect(readings[0]!.status).toBe("read");
+  });
+});

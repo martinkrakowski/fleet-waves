@@ -37,6 +37,11 @@ export interface ReReviewContext {
   /** 40 lowercase hex. */
   readonly fixBaseSha: string;
   readonly priorFindings: readonly ReReviewPriorFinding[];
+  /**
+   * Asks the reviewer of a `code-review` to tag the new majors that can wait. Only the literal `true` turns it on;
+   * any other value makes the context malformed, so the request is refused.
+   */
+  readonly converging?: true;
 }
 
 export interface ReviewRequest {
@@ -133,6 +138,12 @@ export interface ReviewReceiptSummary {
    * acceptance no longer counts it (`effectiveReviewReceipts`).
    */
   readonly superseded?: true;
+  /**
+   * Only on a receipt read back from the store, and never empty: the ids of its findings that the store holds as
+   * follow-ups of the receipt's head. A finding set aside because of its path is not one of them. The verdict and
+   * the findings, with their severities, stay the reviewer's.
+   */
+  readonly followUpFindingIds?: readonly string[];
 }
 
 export const REVIEW_REQUEST_REFUSALS = [

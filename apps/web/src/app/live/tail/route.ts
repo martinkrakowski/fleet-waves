@@ -11,7 +11,11 @@ import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 
 import { configuredApiOrigin } from "../../../lib/api/configured-origin";
 import { createTailRelay } from "../../../lib/live/tail-relay";
-import { verifySameOriginRequest } from "../../../lib/write-proxy";
+import { WEB_SESSION_HEADER } from "../../../lib/web-session";
+import {
+  mintScopedSessionToken,
+  verifySameOriginRequest,
+} from "../../../lib/write-proxy";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -23,6 +27,7 @@ const MAX_QUERY_BYTES = 4096;
 const MAX_ATTEMPT_IDS = 16;
 const MAX_ATTEMPT_ID_LENGTH = 128;
 const MAX_CURSOR_LENGTH = 200;
+const MAX_SESSION_ID_LENGTH = 256;
 /** The largest bearer file the route reads, in bytes. */
 const MAX_TOKEN_FILE_BYTES = 4096;
 /** The bearer shape the API accepts: base64url characters, 32 of them at least. */
@@ -212,6 +217,59 @@ function refuse(status: number, payload: unknown): Response {
   });
 }
 
+/**
+ * The live session id from the request header: missing, empty or longer than
+ * 256 characters is a typed null refusal, before any token is minted.
+ */
+function readTailSessionHeader(request: Request): string | null {
+  const header = request.headers.get(WEB_SESSION_HEADER);
+  if (typeof header !== "string" || header.length === 0 || header.length > MAX_SESSION_ID_LENGTH) {
+    return null;
+  }
+  return header;
+}
+
+type TailTokenResult =
+  | { readonly ok: true; readonly token: string }
+  | { readonly ok: false; readonly response: Response };
+
+/** Mints one tail-scoped token for the request's live session, reclaiming the slot on any refusal. */
+async function mintTailToken(
+  request: Request,
+  apiOrigin: string,
+  reclaim: () => void,
+): Promise<TailTokenResult> {
+  const refuseToken = (status: number, reason: string): TailTokenResult => {
+    reclaim();
+    return { ok: false, response: refuse(status, { reason }) };
+  };
+  const webSessionId = readTailSessionHeader(request);
+  if (webSessionId === null) {
+    return refuseToken(401, "a live web session is required");
+  }
+  let minted: Awaited<ReturnType<typeof mintScopedSessionToken>>;
+  try {
+    minted = await mintScopedSessionToken({
+      webSessionId,
+      scope: "tail",
+      apiBaseUrl: apiOrigin,
+    });
+  } catch (error) {
+    reclaim();
+    throw error;
+  }
+  if (request.signal.aborted) {
+    return refuseToken(499, "the request was abandoned");
+  }
+  if (minted.outcome === "unauthenticated") {
+    return refuseToken(401, "a live web session is required");
+  }
+  if (minted.outcome === "unavailable") {
+    return refuseToken(503, "no live token could be issued");
+  }
+  return { ok: true, token: minted.token };
+}
+
 /** The stream the browser reads, with the way to cancel the relay behind it. */
 interface RelayBody {
   readonly stream: ReadableStream<Uint8Array>;
@@ -259,6 +317,7 @@ function wrapRelayBody(
 }
 
 export async function GET(request: Request): Promise<Response> {
+  const liveSessionTokens = process.env.FLEET_WEB_LIVE_SESSION_TOKENS === "1";
   const originCheck = verifySameOriginRequest(request);
   if (!originCheck.ok) {
     return refuse(403, { error: originCheck.error });
@@ -298,11 +357,22 @@ export async function GET(request: Request): Promise<Response> {
   }
   const { attemptIds, after } = parsed.input;
 
+  let token: string | null;
+  if (liveSessionTokens) {
+    const live = await mintTailToken(request, api.origin, close);
+    if (!live.ok) {
+      return live.response;
+    }
+    token = live.token;
+  } else {
+    token = readApiToken();
+  }
+
   let relay: Awaited<ReturnType<typeof createTailRelay>>;
   try {
     relay = await createTailRelay({
       url: api.origin,
-      token: readApiToken(),
+      token,
       targets: attemptIds.map((id) => ({ type: "attempt", id })),
       after,
       signal: request.signal,

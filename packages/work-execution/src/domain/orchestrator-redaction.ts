@@ -21,6 +21,11 @@
  *   a value on the next line and folded continuation lines;
  * - password names spelled with `passwd`, `passphrase`, `pwd` or `pass`, bare,
  *   quoted or escaped; a bare value after `passphrase:` is the rest of its line.
+ * A URL with no `@` before the next whitespace has no user part and stays.
+ * In the query of a URL, a parameter whose name ends in `sig`, `signature`,
+ * `code`, `auth` or `credential` after `-` or `_` has only its value replaced.
+ * A query starts at any `?` after the first URL scheme of an unbroken run of
+ * text and ends at `#`, whatever its values hold.
  * Control and invisible characters are removed before any rule runs. The place
  * where one stood between two word characters still counts as a word boundary.
  * Input past one megabyte of UTF-16 units is refused.
@@ -31,6 +36,11 @@
  * keyword stays. Other forms are not read: a list or an object as the value, a
  * value on the next line after another name than an authorization header, a name
  * with other punctuation in it, or a name spelled with character escapes.
+ * Two rules at the end of the set hide long runs of text. Every run of 32 or
+ * more hexadecimal digits is hidden, one of letters only included, except a
+ * labelled forty-digit commit id and the payload of a known id. A run of 40 or
+ * more characters is hidden when a piece of it holds an upper-case letter, a
+ * lower-case letter and a digit; the known ids inside it stay readable.
  */
 
 /** One named redaction rule. The pattern is cloned before use, so its state is never shared. */
@@ -53,8 +63,12 @@ export interface OrchestratorRedactionRule {
   readonly namedValue?: boolean;
   /** The match starts a URL whose credential fields are consumed by the bounded URL scanner. */
   readonly credentialUrl?: boolean;
+  /** The match starts a URL query parameter whose value is consumed by the bounded query scanner. */
+  readonly queryCredential?: boolean;
   /** The match is an authorization header name whose value is consumed by the bounded header scanner. */
   readonly authorizationHeader?: boolean;
+  /** The bounded match scanner that decides which parts of a long run stay readable. */
+  readonly scanner?: 'long-hex' | 'long-opaque-blob';
 }
 
 /** The result of redacting one bounded piece of text. */
@@ -99,6 +113,10 @@ function frozenNamedValueRule(name: string): OrchestratorRedactionRule {
 
 function frozenCredentialUrlRule(name: string, pattern: RegExp): OrchestratorRedactionRule {
   return Object.freeze({ name, pattern: Object.freeze(pattern), credentialUrl: true });
+}
+
+function frozenQueryCredentialRule(name: string): OrchestratorRedactionRule {
+  return Object.freeze({ name, pattern: Object.freeze(/[?&]/), queryCredential: true });
 }
 
 /** The password words that count anywhere in a name. */
@@ -152,6 +170,14 @@ function frozenAuthorizationHeaderRule(name: string): OrchestratorRedactionRule 
   });
 }
 
+function frozenScannerRule(
+  name: string,
+  pattern: RegExp,
+  scanner: 'long-hex' | 'long-opaque-blob',
+): OrchestratorRedactionRule {
+  return Object.freeze({ name, pattern: Object.freeze(pattern), scanner });
+}
+
 /**
  * The complete rule set. Names shared with `scripts/lane-diff-check.sh` keep
  * the same spelling there; `home-path` is the broader rule required for an
@@ -200,6 +226,9 @@ export const ORCHESTRATOR_REDACTION_RULES: readonly OrchestratorRedactionRule[] 
   ),
   frozenAuthorizationHeaderRule('authorization-header'),
   frozenNamedValueRule('named-value'),
+  frozenQueryCredentialRule('url-query-credential'),
+  frozenScannerRule('long-hex', /[0-9A-Fa-f]{32,}/, 'long-hex'),
+  frozenScannerRule('long-opaque-blob', /[A-Za-z0-9+/_-]{40,}={0,2}/, 'long-opaque-blob'),
 ]);
 
 const INVALID_REDACTION_RESULT: OrchestratorRedactionResult = Object.freeze({
@@ -907,6 +936,142 @@ function consumeCredentialUrl(text: string, start: number): CredentialUrl {
   return { end: remainder.end, matched: true, overlong: remainder.overlong };
 }
 
+const MAX_QUERY_CREDENTIAL_NAME_LENGTH = 1024;
+const MAX_QUERY_CREDENTIAL_VALUE_LENGTH = 4096;
+/** Query parameter names whose last `-` or `_` part carries a credential. */
+const QUERY_CREDENTIAL_NAMES: ReadonlySet<string> = new Set([
+  'sig', 'signature', 'code', 'auth', 'credential',
+]);
+
+/**
+ * Cached forward scan of one whitespace-delimited run. Every URL marker in the
+ * run shares this scan, so many markers cost one pass over the run.
+ */
+interface UrlMarkerRun {
+  start: number;
+  end: number;
+  ats: number[];
+  /** Where the first valid or overlong scheme of the run ends, or infinity. */
+  firstScheme: number;
+  questions: number[];
+  hashes: number[];
+}
+
+function newUrlMarkerRun(): UrlMarkerRun {
+  return { start: -1, end: -1, ats: [], firstScheme: Number.POSITIVE_INFINITY, questions: [], hashes: [] };
+}
+
+/** Whether a `://` with a valid or overlong scheme before it stands at `index`. */
+function isUrlSchemeEnd(text: string, index: number): boolean {
+  if (!text.startsWith('://', index)) {
+    return false;
+  }
+  const scheme = readUrlScheme(text, index);
+  return scheme.valid || scheme.overlong;
+}
+
+/** The cached whitespace-delimited run containing `index`. */
+function urlMarkerRun(text: string, index: number, cache: UrlMarkerRun): UrlMarkerRun {
+  if (cache.start <= index && index < cache.end) {
+    return cache;
+  }
+  let start = index;
+  while (start > 0 && !isAssignmentWhitespace(text.charAt(start - 1))) {
+    start -= 1;
+  }
+  let end = start;
+  const ats: number[] = [];
+  let firstScheme = Number.POSITIVE_INFINITY;
+  const questions: number[] = [];
+  const hashes: number[] = [];
+  while (end < text.length && !isAssignmentWhitespace(text.charAt(end))) {
+    const character = text.charAt(end);
+    if (character === '@') {
+      ats.push(end);
+    } else if (character === '?') {
+      questions.push(end);
+    } else if (character === '#') {
+      hashes.push(end);
+    } else if (firstScheme > end && isUrlSchemeEnd(text, end)) {
+      firstScheme = end;
+    }
+    end += 1;
+  }
+  cache.start = start;
+  cache.end = end;
+  cache.ats = ats;
+  cache.firstScheme = firstScheme;
+  cache.questions = questions;
+  cache.hashes = hashes;
+  return cache;
+}
+
+/** Whether a character ends the value of a query credential parameter. */
+function isQueryValueEnd(character: string): boolean {
+  return (
+    character === '&' ||
+    character === '#' ||
+    character === '<' ||
+    character === '>' ||
+    isQuote(character) ||
+    isAssignmentWhitespace(character)
+  );
+}
+
+/** Consumes one query value up to its delimiter or its bound. */
+function consumeQueryCredentialValue(text: string, start: number): { readonly end: number; readonly overlong: boolean } {
+  let index = start;
+  while (index < text.length && !isQueryValueEnd(text.charAt(index))) {
+    if (index - start >= MAX_QUERY_CREDENTIAL_VALUE_LENGTH) {
+      return { end: index, overlong: true };
+    }
+    index += 1;
+  }
+  return { end: index, overlong: false };
+}
+
+/** The name before one query value, and where its equals sign stands. */
+interface QueryName {
+  readonly end: number;
+  readonly equals: number;
+  readonly overlong: boolean;
+}
+
+function readQueryName(text: string, start: number): QueryName {
+  let index = start;
+  while (index < text.length && !isQueryValueEnd(text.charAt(index)) && text.charAt(index) !== '?') {
+    if (text.charAt(index) === '=') {
+      break;
+    }
+    index += 1;
+    if (index - start > MAX_QUERY_CREDENTIAL_NAME_LENGTH) {
+      return { end: index, equals: -1, overlong: true };
+    }
+  }
+  return { end: index, equals: text.charAt(index) === '=' ? index : -1, overlong: false };
+}
+
+/** Whether the last `-` or `_` part of a query name is one of the credential words. */
+function isQueryCredentialName(name: string): boolean {
+  const last = name.split(/[-_]/).at(-1)?.toLowerCase() ?? '';
+  return QUERY_CREDENTIAL_NAMES.has(last);
+}
+
+/** The last of the ascending `positions` below `limit`, or -1. */
+function lastBelow(positions: readonly number[], limit: number): number {
+  return positions[countBelow(positions.length, limit, (index) => positions[index] ?? 0) - 1] ?? -1;
+}
+
+/**
+ * Whether `marker` stands in the query of a URL in `run`: a `?` stands at or
+ * before it with no `#` between them, and the first scheme of the run stands
+ * before that `?`. What a query value holds makes no difference.
+ */
+function isInUrlQuery(marker: number, run: UrlMarkerRun): boolean {
+  const question = lastBelow(run.questions, marker + 1);
+  return question > lastBelow(run.hashes, marker) && run.firstScheme < question;
+}
+
 const MAX_AUTHORIZATION_VALUE_LENGTH = 4096;
 
 interface AuthorizationValue {
@@ -1079,11 +1244,15 @@ function redactStep(start: number, end: number, next: number, replacement?: stri
 }
 
 /**
- * Decides what one credential-URL match does. A URL without embedded
- * credentials is skipped; an overlong scheme or credential fails the whole
- * text closed.
+ * Decides what one credential-URL match does. A URL with no `@` before the
+ * next whitespace has no user part and is skipped; an overlong scheme or
+ * credential fails the whole text closed.
  */
-function credentialUrlStep(text: string, match: RuleMatch): RuleStep {
+function credentialUrlStep(text: string, match: RuleMatch, runCache: UrlMarkerRun): RuleStep {
+  const run = urlMarkerRun(text, match.start, runCache);
+  if (countBelow(run.ats.length, match.end, (index) => run.ats[index] ?? 0) === run.ats.length) {
+    return skipStep(match);
+  }
   const scheme = readUrlScheme(text, match.start);
   const url = consumeCredentialUrl(text, match.end);
   if (!url.matched) {
@@ -1099,6 +1268,30 @@ function credentialUrlStep(text: string, match: RuleMatch): RuleStep {
     return { kind: 'fail-closed' };
   }
   return redactStep(scheme.start, url.end, url.end);
+}
+
+/** Decides what one URL query marker does, replacing only a credential value. */
+function queryCredentialStep(text: string, match: RuleMatch, runCache: UrlMarkerRun): RuleStep {
+  const run = urlMarkerRun(text, match.start, runCache);
+  if (!isInUrlQuery(match.start, run)) {
+    return skipStep(match);
+  }
+  const name = readQueryName(text, match.start + 1);
+  if (name.overlong) {
+    return { kind: 'fail-closed' };
+  }
+  if (name.equals < 0 || !isQueryCredentialName(text.slice(match.start + 1, name.equals))) {
+    return { kind: 'skip', next: Math.max(name.end, match.start + 1) };
+  }
+  const valueStart = name.equals + 1;
+  const value = consumeQueryCredentialValue(text, valueStart);
+  if (value.overlong) {
+    return { kind: 'fail-closed' };
+  }
+  if (text.startsWith('[redacted:', valueStart)) {
+    return { kind: 'skip', next: value.end };
+  }
+  return redactStep(valueStart, value.end, value.end);
 }
 
 /** Whether one assignment rule reads this name before this operator. */
@@ -1138,6 +1331,169 @@ function assignmentStep(rule: OrchestratorRedactionRule, text: string, match: Ru
   return { kind: 'redact', start: header.nameStart, end, next: end, mark };
 }
 
+/** The maximum look-back for a commit label or a known-id prefix. */
+const MAX_RULE_LOOKBACK = 64;
+/** The shortest piece of an opaque run that can hide the rest of the run. */
+const MIN_OPAQUE_PIECE_LENGTH = 20;
+
+/** A commit-id label directly before a forty-digit value, within the look-back bound. */
+const COMMIT_LABEL_PATTERN =
+  /(?:^|[^A-Za-z0-9_])["'`]?(?:merge[ \t]?sha|headrefoid|sha|oid|commit|head|base)["'`]?[ \t]*(?:[:=][ \t]*|[ \t]+)["'`]?$/i;
+
+/** One known id shape kept readable in a long run: prefix, payload alphabet and allowed lengths. */
+interface KnownIdShape {
+  readonly prefix: string;
+  /** The payload alphabet as a character class body. */
+  readonly alphabet: string;
+  /** Inclusive allowed payload lengths. */
+  readonly minLength: number;
+  readonly maxLength: number;
+  /** Lower-case words and digits joined by hyphens, instead of one fixed-length payload. */
+  readonly joined?: boolean;
+  /** The payload is a hexadecimal run, so it can be a long-hex match. */
+  readonly hex?: boolean;
+}
+
+/** The one table of known ids shared by the long-hex and long-opaque-blob rules. */
+const KNOWN_ID_SHAPES: readonly KnownIdShape[] = Object.freeze([
+  Object.freeze({ prefix: 'run-', alphabet: '0-9A-Fa-f', minLength: 64, maxLength: 64, hex: true }),
+  Object.freeze({ prefix: 'run-', alphabet: '0-9A-HJKMNP-TV-Z', minLength: 26, maxLength: 26 }),
+  Object.freeze({ prefix: 'attempt-', alphabet: '0-9A-HJKMNP-TV-Z', minLength: 26, maxLength: 26 }),
+  Object.freeze({ prefix: 'pass-', alphabet: '0-9A-HJKMNP-TV-Z', minLength: 26, maxLength: 26 }),
+  Object.freeze({ prefix: 'wo-', alphabet: 'a-z0-9', minLength: 1, maxLength: Number.POSITIVE_INFINITY, joined: true }),
+]);
+
+/** The global search patterns compiled from the known-id table. */
+const KNOWN_ID_PATTERNS: readonly (readonly [shape: KnownIdShape, pattern: RegExp])[] = KNOWN_ID_SHAPES.map((shape) => {
+  const body =
+    shape.joined === true
+      ? `[${shape.alphabet}]+(?:-[${shape.alphabet}]+)*`
+      : `[${shape.alphabet}]{${shape.minLength},${shape.maxLength}}`;
+  // No letter and no digit stands directly before the prefix or after the
+  // payload, so a hyphen may delimit an id and a joined payload ends with a whole word.
+  return [shape, new RegExp(`(?<![A-Za-z0-9])${shape.prefix}${body}(?![A-Za-z0-9])`, 'g')];
+});
+
+/** Whether a labelled forty-digit commit id stands directly before `start`. */
+function hasCommitLabel(text: string, start: number): boolean {
+  const windowStart = Math.max(0, start - MAX_RULE_LOOKBACK);
+  const window = text.slice(windowStart, start);
+  if (windowStart === 0) {
+    return COMMIT_LABEL_PATTERN.test(window);
+  }
+  // A label may begin at the first character of the window. The character before it only tells
+  // whether a word begins there; the word sentinel keeps a label from beginning any earlier.
+  return COMMIT_LABEL_PATTERN.test(`X${text.charAt(windowStart - 1)}${window}`);
+}
+
+/** A letter or a digit of any script at the end of the text before an id. */
+const WORD_CHARACTER_BEFORE = /[\p{L}\p{N}]$/u;
+/** A letter or a digit of any script at the start of the text after an id. */
+const WORD_CHARACTER_AFTER = /^[\p{L}\p{N}]/u;
+
+/** Whether a hex match is the exact payload of a known id in the table. */
+function isKnownHexId(text: string, start: number, length: number): boolean {
+  const before = text.slice(Math.max(0, start - MAX_RULE_LOOKBACK), start);
+  // Two units, so a character outside the basic plane is read whole.
+  const after = text.slice(start + length, start + length + 2);
+  return KNOWN_ID_SHAPES.some((shape) => {
+    if (shape.hex !== true || shape.minLength !== length || shape.maxLength !== length) {
+      return false;
+    }
+    return (
+      before.endsWith(shape.prefix) &&
+      !WORD_CHARACTER_BEFORE.test(before.slice(0, -shape.prefix.length)) &&
+      !WORD_CHARACTER_AFTER.test(after)
+    );
+  });
+}
+
+/** Decides what one long-hex match does, keeping only the two declared exceptions. */
+function longHexStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatch): RuleStep {
+  const length = match.end - match.start;
+  if ((length === 40 && hasCommitLabel(text, match.start)) || isKnownHexId(text, match.start, length)) {
+    return { kind: 'skip', next: match.end };
+  }
+  return redactStep(match.start, match.end, match.end);
+}
+
+/** One known-id span inside an opaque match. */
+interface KnownIdRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+/** Finds the non-overlapping known ids inside one opaque match, in source order. */
+function knownIdRanges(value: string): readonly KnownIdRange[] {
+  const ranges: KnownIdRange[] = [];
+  for (const [shape, pattern] of KNOWN_ID_PATTERNS) {
+    pattern.lastIndex = 0;
+    for (let match = pattern.exec(value); match !== null; match = pattern.exec(value)) {
+      if (match[0].length - shape.prefix.length <= shape.maxLength) {
+        ranges.push({ start: match.index, end: match.index + match[0].length });
+      }
+    }
+  }
+  ranges.sort((a, b) => a.start - b.start);
+  const kept: KnownIdRange[] = [];
+  let cursor = 0;
+  for (const range of ranges) {
+    if (range.start >= cursor) {
+      kept.push(range);
+      cursor = range.end;
+    }
+  }
+  return kept;
+}
+
+/** Whether one piece split at the known ids and at `/` is opaque enough to hide the run. */
+function isOpaquePiece(piece: string): boolean {
+  return (
+    piece.length >= MIN_OPAQUE_PIECE_LENGTH &&
+    /[A-Z]/.test(piece) &&
+    /[a-z]/.test(piece) &&
+    /[0-9]/.test(piece)
+  );
+}
+
+/**
+ * Decides what one long-opaque match does. A labelled forty-digit commit id and
+ * the runs with no opaque piece stay; otherwise every gap between the known ids
+ * is replaced with this rule's marker and the known ids are kept.
+ */
+function longOpaqueStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatch): RuleStep {
+  const value = text.slice(match.start, match.end);
+  if (value.length === 40 && /^[0-9A-Fa-f]{40}$/.test(value) && hasCommitLabel(text, match.start)) {
+    return { kind: 'skip', next: match.end };
+  }
+  const ranges = knownIdRanges(value);
+  const gaps: string[] = [];
+  let cursor = 0;
+  for (const range of ranges) {
+    gaps.push(value.slice(cursor, range.start));
+    cursor = range.end;
+  }
+  gaps.push(value.slice(cursor));
+  if (!gaps.some((gap) => gap.split('/').some(isOpaquePiece))) {
+    return { kind: 'skip', next: match.end };
+  }
+
+  const marker = `[redacted:${rule.name}]`;
+  const parts: string[] = [];
+  let at = 0;
+  for (const range of ranges) {
+    if (range.start > at) {
+      parts.push(marker);
+    }
+    parts.push(value.slice(range.start, range.end));
+    at = range.end;
+  }
+  if (at < value.length) {
+    parts.push(marker);
+  }
+  return redactStep(match.start, match.end, match.end, parts.join(''));
+}
+
 /**
  * Decides what one plain match does. A match that stopped while the
  * credential shape could continue fails the whole text closed.
@@ -1150,15 +1506,24 @@ function plainStep(rule: OrchestratorRedactionRule, text: string, match: RuleMat
 }
 
 /** Dispatches one match to the rule shape that owns it. */
-function ruleStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatch): RuleStep {
+function ruleStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatch, runCache: UrlMarkerRun): RuleStep {
   if (rule.credentialUrl === true) {
-    return credentialUrlStep(text, match);
+    return credentialUrlStep(text, match, runCache);
+  }
+  if (rule.queryCredential === true) {
+    return queryCredentialStep(text, match, runCache);
   }
   if (rule.assignment === true) {
     return assignmentStep(rule, text, match);
   }
   if (rule.authorizationHeader === true) {
     return authorizationHeaderStep(text, match);
+  }
+  if (rule.scanner === 'long-hex') {
+    return longHexStep(rule, text, match);
+  }
+  if (rule.scanner === 'long-opaque-blob') {
+    return longOpaqueStep(rule, text, match);
   }
   return plainStep(rule, text, match);
 }
@@ -1211,9 +1576,10 @@ function ruleEdits(source: ScanText, rule: OrchestratorRedactionRule): ScanEdits
   const search = ruleSearch(source, rule);
   let covered: readonly ScanEdits[] | undefined;
   const edits: Edit[] = [];
+  const runCache = newUrlMarkerRun();
   let next = 0;
   for (let match = search(next); match !== undefined; match = search(next)) {
-    const step = ruleStep(rule, text, match);
+    const step = ruleStep(rule, text, match, runCache);
     if (step.kind === 'fail-closed') {
       return { edits, failed: true };
     }

@@ -277,21 +277,26 @@ describe("HeldWorkOrderRepositoryAdapter.updateHeldBlocker", () => {
     };
     const size = (rows: Record<string, unknown>[]): number =>
       Buffer.byteLength(`${JSON.stringify(rows, null, 2)}\n`, 'utf8');
+    // What one more row adds to a list that is not empty: its own text and `,\n`.
+    const frame = Buffer.byteLength('[\n\n]\n', 'utf8');
+    const added = (row: Record<string, unknown>): number => size([row]) - frame + 2;
     const target = STORE_FILE_MAX_BYTES - 100;
     const perRow = size([heldRow(0, 'a')]);
     const rows: Record<string, unknown>[] = Array.from({ length: Math.floor(target / perRow) - 3 }, (_, index) =>
       heldRow(index, 'a'),
     );
+    let filled = size(rows);
     for (;;) {
       const row = heldRow(rows.length, 'a');
-      if (size([...rows, row]) > target) break;
+      if (filled + added(row) > target) break;
       rows.push(row);
+      filled += added(row);
     }
     // One shorter tuner row brings the file to within a few bytes of the target; its size is linear in the last path length.
     const tunerIndex = rows.length;
     let count = MAX_OWNED_PATHS;
-    while (size([...rows, heldRow(tunerIndex, 'a', count, 8)]) > target) count -= 1;
-    const probe = size([...rows, heldRow(tunerIndex, 'a', count, 8)]);
+    while (filled + added(heldRow(tunerIndex, 'a', count, 8)) > target) count -= 1;
+    const probe = filled + added(heldRow(tunerIndex, 'a', count, 8));
     const tunerLength = 8 + (target - probe);
     expect(tunerLength).toBeLessThanOrEqual(MAX_REPO_REL_PATH_LENGTH);
     rows.push(heldRow(tunerIndex, 'a', count, tunerLength));

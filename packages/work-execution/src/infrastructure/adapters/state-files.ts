@@ -21,6 +21,7 @@ import {
 } from '../state-database/store-marker.js';
 import { ensureWorkExecutionSchema, StateSchemaRefusedError } from '../state-database/work-execution-schema.js';
 import {
+  buildStateFileDescriptor,
   describeJsonlProjection,
   describeRecordGlob,
   describeRecordListStore,
@@ -77,6 +78,7 @@ import { parseVersionedLaneRunStateRecord } from './LaneRunRepositoryAdapter.ada
 import { LaneRunJournalAdapter, parseVersionedLaneRunJournalStateRecord } from './LaneRunJournalAdapter.adapter.js';
 import { runJournalTailPath } from './run-journal-tail.js';
 import { parseVersionedLanePlanStateRecord } from './LanePlanRepositoryAdapter.adapter.js';
+import { inspectSeatHealthStore } from './SeatHealthStoreAdapter.adapter.js';
 import { parseVersionedSeatTicketStateRecord } from './SeatTicketRepositoryAdapter.adapter.js';
 import {
   HELD_WORK_ORDERS_FILE,
@@ -643,4 +645,5 @@ export const WORK_EXECUTION_STATE_FILES: readonly StateFileDescriptor[] = [
   describeSingleRecordStore('cutover-shadow.json', inspectSingleShadowLedger),
   describeSingleRecordStore('cutover-shadow-attestations.json', inspectSingleShadowAttestations),
   describeLandAdoptionStore(),
+  buildStateFileDescriptor('seat-health.json', inspectSeatHealthStore),
 ];
