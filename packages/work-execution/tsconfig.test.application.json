@@ -1,0 +1,28 @@
+{
+  "extends": "./tsconfig.test.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "./dist/.tsbuildinfo.test.application"
+  },
+  "include": [
+    "src/application/**/__tests__/**/*.ts",
+    "src/application/**/*.test.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist"
+  ],
+  "references": [
+    {
+      "path": "./tsconfig.json"
+    },
+    {
+      "path": "../evidence-and-acceptance"
+    },
+    {
+      "path": "../brief-knowledge"
+    },
+    {
+      "path": "../operator-coordination"
+    }
+  ]
+}
