@@ -3,8 +3,10 @@
  * the request's `avoidHosts` — the hosts that pass the placement rules are
  * split into those not avoided and those avoided, and the reserve runs among
  * the unmarked ones first, falling through to the avoided ones only when it
- * cannot reserve there. A recording `ReserveExecutionCapacityPort` fake;
- * every store is in-memory; no runner, no subprocess, no network.
+ * cannot reserve there. When every host that passes the rules is avoided, no
+ * host is offered at all and the start waits. A recording
+ * `ReserveExecutionCapacityPort` fake; every store is in-memory; no runner,
+ * no subprocess, no network.
  */
 
 import { describe, expect, it } from 'vitest';
@@ -173,20 +175,21 @@ describe('LaneRunAdmissionAdapter reserveFirst avoidHosts', () => {
     expect(harness.reserveCalls[0]?.candidateHosts?.map((host) => host.name)).toEqual([UNMARKED_HOST, THIRD_HOST]);
   });
 
-  it('chooses as today when every passing host is marked', async () => {
+  it('offers no host when every passing host is avoided', async () => {
     const harness = makeHarness();
     const result = await harness.adapter.reserveFirst(firstReservationRequest(HOST_NAMES));
 
-    expect(result).toMatchObject({ outcome: 'reserved', hostName: UNMARKED_HOST });
-    expect(harness.reserveCalls).toHaveLength(1);
-    expect(harness.reserveCalls[0]?.candidateHosts?.map((host) => host.name)).toEqual(HOST_NAMES);
+    // Every host that passes the rules is avoided: no host is offered, so no
+    // lane starts on a host the caller named. The start waits.
+    expect(result).toEqual({ outcome: 'no-capacity' });
+    expect(harness.reserveCalls).toHaveLength(0);
   });
 
   it('never admits a host the placement rules refuse', async () => {
     const harness = makeHarness({
       isHostUp: (hostName) => hostName !== THIRD_HOST,
     });
-    const result = await harness.adapter.reserveFirst(firstReservationRequest([UNMARKED_HOST, MARKED_HOST]));
+    const result = await harness.adapter.reserveFirst(firstReservationRequest([MARKED_HOST]));
 
     expect(result).toMatchObject({ outcome: 'reserved', hostName: UNMARKED_HOST });
     for (const call of harness.reserveCalls) {

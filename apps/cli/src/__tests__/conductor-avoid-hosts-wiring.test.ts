@@ -3,7 +3,8 @@
  * on, read from the seat-health marks of the state directory. The marks are
  * read afresh on every question, a store that cannot be read avoids every
  * host, and without the switch or without a state directory nothing is
- * asked at all.
+ * asked at all. The last test is the composition: a store that cannot be
+ * read leaves no host for the reserve to choose.
  */
 
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -11,11 +12,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { parseInstallation, type FleetInstallation } from '@fleet/installation';
-import { SeatHealthStoreAdapter } from '@fleet/work-execution';
+import {
+  ExecutionJournalAdapter,
+  LaneRunAdmissionAdapter,
+  LaneRunJournalAdapter,
+  LaneRunRepositoryAdapter,
+  SeatHealthStoreAdapter,
+  type ReserveExecutionCapacityRequest,
+  type WorkOrderRecord,
+} from '@fleet/work-execution';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createFleetCliRuntime } from '../composition.js';
-import { avoidHostsWiringOf } from '../conductor-wiring.js';
+import { avoidHostsWiringOf, laneRunnerCandidateHosts } from '../conductor-wiring.js';
 
 const NOW = '2026-12-28T10:00:00.000Z';
 const FIRST_HOST = 'lane-first';
@@ -74,6 +83,25 @@ function writeMarks(stateDir: string, keys: readonly string[]): void {
     join(stateDir, 'seat-health.json'),
     JSON.stringify({ version: 1, revision: 1, marks: keys.map(markOf), cleared: [] }),
   );
+}
+
+/** The work order the admission reads: one with no prerequisite and no overlap. */
+function workOrderFixture(): WorkOrderRecord {
+  return {
+    id: 'wo-example-1',
+    projectId: 'project-example-1',
+    taskId: 'task-example-1',
+    laneId: 'lane-example-1',
+    repository: 'repo-example-1',
+    baseCommit: 'a'.repeat(40),
+    ownedPaths: ['packages/example/src'],
+    policyRevision: 'policy-example-1',
+    prerequisiteWorkOrderIds: [],
+    state: 'approved',
+    revision: 1,
+    createdAtIso: NOW,
+    updatedAtIso: NOW,
+  };
 }
 
 describe('the conductor avoid-hosts wiring', () => {
@@ -152,5 +180,49 @@ describe('the conductor avoid-hosts wiring', () => {
 
     vi.spyOn(SeatHealthStoreAdapter.prototype, 'load').mockRejectedValue(new Error('the store is gone'));
     await expect(wiring.avoidHostsFor!({ model: 'acme/one', tool: 'opencode' })).resolves.toEqual(allHosts);
+  });
+
+  it('starts no lane when the seat-health store cannot be read', async () => {
+    const installation = installationOf(true, LANE_RUNNER_HOSTS);
+    const runtime = createFleetCliRuntime({ installation, stateDir });
+    writeFileSync(join(stateDir, 'seat-health.json'), 'not a seat-health record');
+    const wiring = avoidHostsWiringOf(runtime, stateDir);
+    const avoided = await wiring.avoidHostsFor!({ model: 'acme/one', tool: 'opencode' });
+    expect(avoided).toEqual([FIRST_HOST, SECOND_HOST]);
+
+    // The reserve the conductor composes, over in-memory stores and a
+    // recording reserve fake.
+    const reserveCalls: ReserveExecutionCapacityRequest[] = [];
+    const admission = new LaneRunAdmissionAdapter({
+      reserve: {
+        async reserveExecutionCapacity(request) {
+          reserveCalls.push(request);
+          return { outcome: 'no-capacity' };
+        },
+      },
+      runRepo: new LaneRunRepositoryAdapter(),
+      runJournal: new LaneRunJournalAdapter({ verifyFence: async () => null }),
+      workOrderRepo: { findWorkOrderById: async () => workOrderFixture() },
+      attemptRepo: { findAttemptById: async () => null },
+      executionJournal: new ExecutionJournalAdapter(),
+      maxActiveRuns: 1,
+      candidateHosts: laneRunnerCandidateHosts(installation) ?? [],
+      newReservationId: () => 'res-avoid-hosts-1',
+    });
+
+    const result = await admission.reserveFirst({
+      attemptId: 'attempt-example-1',
+      workOrderId: 'wo-example-1',
+      seatTool: 'opencode',
+      project: { projectId: 'project-example-1', platform: true, cloneHosts: [FIRST_HOST, SECOND_HOST] },
+      avoidHosts: avoided,
+      nowIso: NOW,
+    });
+
+    // The marks are unknown, so every host is avoided and the reserve is
+    // never asked for a host: the start waits instead of starting a lane on
+    // a host that may be marked.
+    expect(result).toEqual({ outcome: 'no-capacity' });
+    expect(reserveCalls).toHaveLength(0);
   });
 });

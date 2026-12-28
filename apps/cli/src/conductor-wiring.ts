@@ -204,10 +204,14 @@ async function markedSeatKeys(store: SeatHealthStorePort): Promise<ReadonlySet<s
  * key for that seat is marked in the seat-health store. Composed only behind
  * `policy.seats.skipUnhealthySeatKeys` and a state directory; without either
  * the start asks nothing and the choice is as before. The marks are read on
- * every question, so a mark written after the driver was built is seen; a
- * store that cannot be read, or has an unknown version, avoids every host:
- * an unknown mark state is never read as an empty one. The dry-run driver
- * starts nothing and asks nothing.
+ * every question, so a mark written after the driver was built is seen.
+ *
+ * A store that cannot be read, or has an unknown version, has its own path:
+ * which keys are marked is unknown, so no host may be chosen and every host
+ * is avoided. The reserve offers no host when every host that passes the
+ * rules is avoided, so the start waits instead of starting a lane on a host
+ * that may be marked; the next question reads the store again. The dry-run
+ * driver starts nothing and asks nothing.
  */
 export function avoidHostsWiringOf(
   runtime: FleetCliRuntime,
@@ -223,6 +227,7 @@ export function avoidHostsWiringOf(
     avoidHostsFor: async (seat) => {
       const marked = await markedSeatKeys(store);
       if (marked === null) {
+        // The marks are unknown: every host is avoided, so no host is chosen.
         return hosts;
       }
       return hosts.filter((host) => {
