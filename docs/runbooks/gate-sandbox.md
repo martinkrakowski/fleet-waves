@@ -12,9 +12,11 @@ A caller needs only this section.
 
 **Call.** `gate-sandbox <command> [args...]`, with the worktree as the current folder. The worktree must be a linked git worktree (its `.git` is a file) and a direct child of a folder on a `worktrees` line.
 
-**Folders in, read-only.** The `ro` paths, and the worktree's `.git` file as a copy.
+**Folders in, read-only.** The `ro` paths.
 
 **Folders in and out, writable.** The worktree at its real path, the `rw` paths, and for the install command only the `install-rw` paths.
+
+The worktree's `.git` file is writable like the rest of the worktree, but it is compared before and after the command. When it changed, the caller gets the 75 line instead of a result, and the reason names it. The wrapper does not repair the file: look at it before git is used in that worktree again.
 
 **Private, removed afterwards.** An empty home folder at the user's normal home path, and `/tmp`. Both are on disk, below the `scratch` folder. `TMPDIR` is always `/tmp`.
 
@@ -31,7 +33,7 @@ A caller needs only this section.
 | Code | Meaning |
 |---|---|
 | the command's own | The command ran and ended. 128 plus the signal when a signal ended it |
-| 75, and the last line on stderr is `gate-slot: no slot within the wait limit` | No result: no slot was free, or the command never started, or the view ended without reporting a result. Except for a busy host, the line before it starts with `gate-sandbox:` and gives the reason |
+| 75, and the last line on stderr is `gate-slot: no slot within the wait limit` | No result: no slot was free, or the command never started, or the view ended without reporting a result, or the worktree's `.git` file changed. Except for a busy host, the line before it starts with `gate-sandbox:` and gives the reason |
 | 2 | Called without a command |
 
 Treat the 75 case as "unknown, try again a limited number of times". A wrong configuration also gives it, and repeating does not help then: read the reason. A 75 without that last line is the command's own code.
@@ -65,7 +67,7 @@ One entry per line, a word and its value. Lines that start with `#` are comments
 
 Every listed path and the worktree are opened once, checked as opened, and shown from that open object. A path that is swapped after its check changes nothing in the view. This needs a bubblewrap with `--bind-fd` and `--ro-bind-fd`: version 0.10 or later, or a 0.9.0 package that carries them. Check with `bwrap --help`. Without them every command gives the 75 line.
 
-Later lines are laid over earlier ones. Refused: a path that does not exist or is reached through a link, anything that holds the home folder or overlaps the worktrees or the scratch folder, a path below an `rw` path that comes before it, the folder `/tmp` itself, and anything in `/dev`, `/sys`, `/proc`, `/run`, `/var` or `/snap`. The one exception is a single plain file in the last three, for a name resolver file.
+Refused: a path that does not exist or is reached through a link, anything that holds the home folder or overlaps the worktrees or the scratch folder, a path below a folder that is listed before it, the folder `/tmp` itself, and anything in `/dev`, `/sys`, `/proc`, `/run`, `/var` or `/snap`. The one exception is a single plain file in the last three, for a name resolver file.
 
 An example with made-up paths:
 

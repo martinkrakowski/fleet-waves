@@ -69,7 +69,7 @@ W=$T/lib/view
 # run <command...>: the copy, in the worktree $at; output in $T/out and $T/err, code in $rc
 at=$T/trees/one
 run() {
-  rm -f "$T"/args.* "$T"/git.* "$T/calls" "$T/ran"
+  rm -f "$T"/args.* "$T/calls" "$T/ran"
   (cd "$at" && FLEET_V2_GATE_LOCK_DIR=$T/locks FLEET_V2_GATE_POLL_SECONDS=1 "$W" "$@") > "$T/out" 2> "$T/err" </dev/null
   rc=$?
 }
@@ -86,12 +86,12 @@ echo "\$n" > "$T/calls"
 echo "\$\$" > "$T/stand-in.pid"
 printf '%s\n' "\$@" > "$T/args.\$n"
 [ "\$(cat "$T/fail-at" 2>/dev/null)" != "\$n" ] || { echo 'stand-in: cannot start' >&2; exit 1; }
-cat <&4 > "$T/git.\$n"
+if [ "\$(cat "$T/swap-git-at" 2>/dev/null)" = "\$n" ]; then mv "$T/trees/one/.git" "$T/git.saved"; ln -s "$T/private/created" "$T/trees/one/.git"; fi
 # bubblewrap closes only what it is told to show. Any other open object would reach the command.
 for fd in /proc/\$\$/fd/*; do
   [ -e "\$fd" ] || continue
   case \$(readlink "\$fd") in "$T/lib/stand-in") continue ;; esac
-  [ "\${fd##*/}" -le 4 ] || grep -qx "\${fd##*/}" "$T/args.\$n" || readlink "\$fd" >> "$T/leaks"
+  [ "\${fd##*/}" -le 3 ] || grep -qx "\${fd##*/}" "$T/args.\$n" || readlink "\$fd" >> "$T/leaks"
 done
 # What a listed folder is in this start, read through the descriptor the wrapper handed over.
 fd=\$(grep -x -B1 "$T/cache" "$T/args.\$n" | head -n 1)
@@ -102,7 +102,7 @@ if [ -e "$T/hold-trial" ]; then : > "$T/trial-up"; while [ -d "$T" ] && [ -e "$T
 if [ -e "$T/swap" ]; then rm "$T/swap"; mv "$T/cache" "$T/cache.old"; ln -s private "$T/cache"; mv "$T/trees/one" "$T/trees/moved"; ln -s ../private "$T/trees/one"; fi
 while [ "\$1" != -- ]; do shift; done
 shift
-PATH=$T/tools:/usr/bin:/bin "\$@" 3>&- 4<&-
+PATH=$T/tools:/usr/bin:/bin "\$@" 3>&-
 rc=\$?
 [ -e "$T/silent" ] && [ "\$n" -gt 1 ] || echo "{ \"exit-code\": \$rc }" >&3
 exit \$rc
@@ -128,8 +128,9 @@ check 'the trial start uses the same arguments as the command' \
   '[ "$(cat "$T/calls")" = 2 ] && [ "$(head_of "$T/args.1")" = "$(head_of "$T/args.2")" ]'
 check 'the view starts empty, dies with the wrapper and has its own processes and environment' \
   '[ "$(grep -cxE -e "--(die-with-parent|unshare-user|unshare-pid|unshare-ipc|new-session|clearenv)" "$T/args.2")" -eq 6 ] && [ "$(grep -x -B1 / "$T/args.2" | tr "\n" " ")" = "--remount-ro / " ]'
-check 'the .git file of the worktree reaches the view as data, never as a mount source' \
-  'cmp -s "$T/git.2" "$at/.git" && [ "$(grep -cx "$at/.git" "$T/args.2")" -eq 1 ] && ! grep -qx "$T/clone/.git/worktrees/one" "$T/args.2"'
+# bubblewrap creates a missing destination and follows a link on the way to it. Inside the worktree
+# another process could place such a link, so nothing may be shown there on its own.
+check 'nothing is placed inside the worktree, so no link in it can lead out of the view' '! grep -q "^$at/" "$T/args.2"'
 check 'the command starts in the worktree, at its own path' \
   '[ "$(grep -x -A1 -e --chdir "$T/args.2" | tail -n 1)" = "$at" ] && [ "$(grep -x -B2 "$at" "$T/args.2" | head -n 1)" = --bind-fd ]'
 check 'no open object is handed over that the view does not show' '[ ! -s "$T/leaks" ]'
@@ -165,6 +166,19 @@ check 'no path is handed over by name' '[ "$rc" -eq 0 ] && ! grep -qxE -e "--(ro
 mv "$T/cache" "$T/cache.old"; ln -s private "$T/cache"; run mark
 check 'a folder that stays swapped refuses every command and names the folder' 'refused && grep -qF "$T/cache is a link" "$T/err"'
 rm "$T/cache"; mv "$T/cache.old" "$T/cache"
+
+# The .git file is swapped for a link: by the trial start, then while the command runs.
+for n in 1 2; do
+  echo $n > "$T/swap-git-at"; run mark
+  code=$rc; ran=no; [ ! -e "$T/ran" ] || ran=yes; rm -f "$T/ran"
+  check "a .git file swapped for a link in start $n gives 75 and creates nothing outside" \
+    'refused && [ "$code" -eq 75 ] && [ ! -e "$T/private/created" ] && [ -L "$at/.git" ]'
+  [ $n = 2 ] || check 'a .git file swapped before the command stops it from running' '[ $ran = no ]'
+  rm -f "$T/swap-git-at" "$at/.git"; mv "$T/git.saved" "$at/.git"
+done
+run sh -c 'echo "gitdir: /elsewhere" > .git'
+check 'a command that changes the .git file gets no result' 'refused && grep -qF ".git file of the worktree changed" "$T/err"'
+cp "$T/trees/two/.git" "$at/.git"
 
 # What the environment of the caller can change in the wrapper
 echo 'readonly() { :; }; echo LOADED >&2' > "$T/env.sh"
@@ -239,7 +253,8 @@ for p in /dev /sys /proc /sys/fs/cgroup /run /var /snap /run/docker.sock /var/ru
   bad_line "$p" "ro $p" 'must stay absent'
 done
 bad_line 'an install folder that does not exist, for any command' "install-rw $T/none" 'does not exist'
-bad_line 'a path below a writable one' "ro $T/cache/name" 'lies below the writable'
+bad_line 'a path below a writable one' "ro $T/cache/name" 'lies below the listed'
+bad_line 'a writable path below a read-only one' "rw $T/tools/mark" 'lies below the listed'
 bad_line 'an empty part in the path' 'path /usr/bin::/bin' 'path'
 ln -s "$T/private" "$T/alias"
 bad_line 'a folder reached through a link' "ro $T/alias/key" 'through a link'
@@ -331,6 +346,19 @@ SWAP
   [ -L "$T/cache" ] && [ -L "$T/trees/one" ] || bad 'the program did not swap the folders'
   check 'real: folders swapped after their check never reach the view' '[ "$(tr "\n" " " < "$T/out")" = "cache sub " ]'
   unswap; copy "$W" "$me" /usr/bin/bwrap
+  # A link in place of .git, aimed at a missing file outside in each way the set-up could resolve it.
+  for to in "$T/private/created" "/oldroot$T/private/created" ../../private/created; do
+    cat > "$T/lib/swapper" <<SWAP
+#!/bin/sh
+if [ -e "$T/swap" ]; then rm "$T/swap"; rm "$at/.git"; ln -s "$to" "$at/.git"; fi
+exec /usr/bin/bwrap "\$@"
+SWAP
+    copy "$W" "$me" "$T/lib/swapper"
+    : > "$T/swap"; run mark
+    check "real: a link in place of .git creates nothing outside (${to%"$T"*})" 'refused && [ -L "$at/.git" ] && [ ! -e "$T/private/created" ]'
+    rm -f "$at/.git"; cp "$T/trees/two/.git" "$at/.git"
+  done
+  copy "$W" "$me" /usr/bin/bwrap
   run sh -c 'exit 7'; check 'real: the exit code is passed on' '[ "$rc" -eq 7 ]'
   run sh -c 'kill -9 $$'; check 'real: a command ended by a signal gives 128 plus the signal' '[ "$rc" -eq 137 ]'
   run cat "$T/private/key"; check 'real: a file that is not listed is absent' '[ "$rc" -ne 0 ] && ! grep -q secret "$T/out"'
@@ -346,8 +374,9 @@ SWAP
   check 'real: /run, /var, /snap, /sys and the devices of the host are absent' '[ "$rc" -eq 0 ] && [ ! -s "$T/out" ]'
   run sh -c 'echo x > "$1/clone/.git/config"' x "$T"
   check 'real: the listed .git folder is readable and not writable' '[ "$rc" -ne 0 ] && [ ! -e "$T/clone/.git/config" ]'
-  run sh -c 'cat .git && { echo x > .git; rm -f .git; mv .git .g; } 2>/dev/null; cat .git'
-  check 'real: the .git file of the worktree cannot be changed' '[ "$(sort -u "$T/out")" = "$(cat "$at/.git")" ] && [ -f "$at/.git" ]'
+  run sh -c 'rm -f .git; ln -s /elsewhere .git'
+  check 'real: a command that replaces the .git file gets no result' 'refused'
+  rm -f "$at/.git"; cp "$T/trees/two/.git" "$at/.git"
   run sh -c 'echo a > made; echo b > "$1/cache/made"; echo c > /tmp/made; echo "$TMPDIR"; pwd' x "$T"
   check 'real: the worktree at its own path, the listed folder and /tmp are writable' \
     '[ "$(cat "$at/made" "$T/cache/made" | tr -d "\n")" = ab ] && [ "$(tr "\n" " " < "$T/out")" = "/tmp $at " ] && [ -z "$(ls -A "$T/scratch")" ]'

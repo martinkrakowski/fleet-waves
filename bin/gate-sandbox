@@ -87,8 +87,10 @@ add_mount() {
   for r in "${trees[@]}" "$scratch"; do
     ! within "$p" "$r" && ! within "$r" "$p" || refuse "$p overlaps the worktrees or the scratch folder"
   done
-  for r in ${writable[@]+"${writable[@]}"}; do
-    [[ $p == "$r" ]] || ! within "$p" "$r" || refuse "$p lies below the writable $r"
+  # bubblewrap follows links on the way to a destination and creates a missing one. Inside a folder
+  # that others can change, that could lead out of the view, so nothing is placed inside another.
+  for r in ${shown[@]+"${shown[@]}"}; do
+    [[ $p == "$r" ]] || ! within "$p" "$r" || refuse "$p lies below the listed $r"
   done
   [[ -e $p || -L $p ]] || refuse "$p does not exist"
   if [[ -L $p ]]; then
@@ -103,12 +105,12 @@ add_mount() {
     mounts+=(--ro-bind-fd "$pinned" "$p")
   else
     mounts+=(--bind-fd "$pinned" "$p")
-    writable+=("$p")
   fi
+  shown+=("$p")
 }
 
 slot='' view_path='' scratch=''
-trees=() lines=() install=() mounts=() settings=() pins=() writable=()
+trees=() lines=() install=() mounts=() settings=() pins=() shown=()
 pinned='' installing=no
 
 read_config() {
@@ -226,9 +228,15 @@ trap 'stop 130' INT
 trap 'stop 129' HUP
 exec {own_lock}>"$own/lock" && flock -n "$own_lock" || refuse 'the temporary folder cannot be locked'
 mkdir "$own/tmp" "$own/home" || refuse 'no temporary folder'
-# Copied without following a link, so a worktree that changes meanwhile cannot name another file.
-dd if="/proc/$$/fd/$tree_fd/.git" of="$own/gitfile" iflag=nofollow,nonblock bs=4096 count=1 status=none 2>/dev/null ||
-  refuse 'the .git file of the worktree is not readable'
+# read_git <file>: copies the worktree's .git file through the open worktree, without following a
+# link or waiting on a pipe. It is only read and compared. Showing it read-only would need a
+# destination inside the worktree, which another process could turn into a link.
+read_git() {
+  dd if="/proc/$$/fd/$tree_fd/.git" of="$own/$1" iflag=nofollow,nonblock bs=4096 count=1 status=none 2>/dev/null &&
+    [[ $(stat -c %s -- "$own/$1") -lt 4096 ]]
+}
+same_git() { read_git git.now && cmp -s -- "$own/git.first" "$own/git.now"; }
+read_git git.first || refuse 'the .git file of the worktree is not readable'
 pin "$own/tmp"
 pins+=("$pinned")
 mounts=(--bind-fd "$pinned" /tmp ${mounts[@]+"${mounts[@]}"})
@@ -245,20 +253,20 @@ view=(
   --setenv FLEET_V2_GATE_SLOT "${FLEET_V2_GATE_SLOT:-}"
   --proc /proc --dev /dev
   "${mounts[@]}"
-  --bind-fd "$tree_fd" "$tree" --ro-bind-data 4 "$tree/.git"
+  --bind-fd "$tree_fd" "$tree"
   --remount-ro / --chdir "$tree"
   --json-status-fd 3
 )
 
 # enter <command...>: replaces the calling subshell with the view. Only the standard streams, the
-# status file (3), the .git copy (4) and the pinned objects stay open, and bubblewrap closes those
+# status file (3) and the pinned objects stay open, and bubblewrap closes those
 # before the command starts. The slot and the files the caller had open are closed here.
 enter() {
   local fd
-  exec 3>"$own/status" 4<"$own/gitfile" || exit 1
+  exec 3>"$own/status" || exit 1
   for fd in /proc/self/fd/*; do
     fd=${fd##*/}
-    (( fd <= 4 )) || [[ " ${pins[*]} " == *" $fd "* ]] || exec {fd}>&-
+    (( fd <= 3 )) || [[ " ${pins[*]} " == *" $fd "* ]] || exec {fd}>&-
   done
   exec "$BWRAP" "${view[@]}" -- "$@"
 }
@@ -267,6 +275,7 @@ enter() {
 # configured path does not hold is a fault of the view, not of the worktree.
 ( enter /bin/sh -c 'case $1 in */*) ;; *) command -v -- "$1" >/dev/null || { echo "gate-sandbox: $1 is not in the view" >&2; exit 1; } ;; esac' sh "$1" ) </dev/null >/dev/null ||
   refuse 'the trial start failed'
+same_git || refuse 'the .git file of the worktree changed before the command'
 : > "$own/status" || refuse 'no temporary folder'
 
 # Job control gives the child default signal handling; a plain background job would ignore INT.
@@ -277,4 +286,6 @@ wait "$child" 2>/dev/null
 code=$?
 child=''
 [[ $(< "$own/status") =~ \"exit-code\":\ *([0-9]+) ]] || refuse "the sandbox ended without a result (code $code)"
-exit "${BASH_REMATCH[1]}"
+code=${BASH_REMATCH[1]}
+same_git || refuse "the .git file of the worktree changed while the command ran (code $code)"
+exit "$code"
