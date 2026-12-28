@@ -390,7 +390,7 @@ describe("createRunnerMemoryFile", () => {
 
     // The adapter still works once a valid file is written again.
     expect(file.save(validFile())).toBe(true);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
   });
 
   it("moves a damaged file aside and starts empty", () => {
@@ -402,7 +402,7 @@ describe("createRunnerMemoryFile", () => {
     expect(() => lstatSync(memoryPath())).toThrow();
     // Not a constant empty store: a subsequent save is readable.
     expect(file.save(validFile())).toBe(true);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
   });
 
   it("answers not ok and leaves the damaged file when it cannot be moved aside", () => {
@@ -489,7 +489,7 @@ describe("createRunnerMemoryFile", () => {
     expect(asides().length).toBe(1);
     expect(readFileSync(join(memoryDir(), asides()[0]!), "utf8").length).toBe(big.length);
     expect(file.save(validFile())).toBe(true);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
   });
 
   it("recovers the whole file when text does not parse, a field is missing or a value has a wrong type", () => {
@@ -517,7 +517,7 @@ describe("createRunnerMemoryFile", () => {
       expect(asides().length).toBeGreaterThan(0);
     }
     put(valid);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
   });
 
   it("recovers a file with an unknown key at any level", () => {
@@ -536,7 +536,7 @@ describe("createRunnerMemoryFile", () => {
       expect(file.load()).toEqual(recoveredEmpty);
     }
     put(valid);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
   });
 
   it("recovers reserved keys as keys and as job ids", () => {
@@ -557,7 +557,7 @@ describe("createRunnerMemoryFile", () => {
       expect(file.load()).toEqual(recoveredEmpty);
     }
     put(valid);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
   });
 
   it("recovers an array-like object where a list belongs", () => {
@@ -573,7 +573,7 @@ describe("createRunnerMemoryFile", () => {
       expect(file.load()).toEqual(recoveredEmpty);
     }
     put(valid);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
   });
 
   it("recovers a file whose version is not known", () => {
@@ -584,7 +584,7 @@ describe("createRunnerMemoryFile", () => {
       expect(file.load()).toEqual(recoveredEmpty);
     }
     put(valid);
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
   });
 
   it("recovers a file with an entry past the entry limits", () => {
@@ -602,6 +602,58 @@ describe("createRunnerMemoryFile", () => {
       expect(file.load()).toEqual(recoveredEmpty);
     }
     put({ v: MEMORY_VERSION, ...validFile() });
-    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: false });
+    expect(file.load()).toEqual({ ok: true, memory: validFile(), recovered: true });
+  });
+
+  it("answers recovered while a file set aside is recent, with or without a new file", () => {
+    put("damaged");
+    expect(adapter().load()).toEqual(recoveredEmpty);
+    const [aside] = asides();
+    const later = (ms: number) => adapter(() => CLOCK + ms);
+    // The process ended before it saved anything: the file set aside is all there is.
+    expect(existsSync(memoryPath())).toBe(false);
+    expect(later(JOB_MEMORY_MS - 1).load()).toEqual(recoveredEmpty);
+    expect(later(JOB_MEMORY_MS).load()).toEqual(emptyLoad);
+    expect(later(1).save(validFile())).toBe(true);
+    expect(later(1).load()).toEqual({ ok: true, memory: validFile(), recovered: true });
+    expect(later(JOB_MEMORY_MS).load()).toMatchObject({ ok: true, recovered: false });
+    expect(asides()).toEqual([aside]);
+  });
+
+  it("takes the time from the name of a file set aside, else its change time, and a future time as recent", () => {
+    const load = (name: string, now: number): boolean => {
+      rmSync(memoryDir(), { recursive: true, force: true });
+      mkdirSync(memoryDir(), { mode: 0o700 });
+      writeFileSync(join(memoryDir(), name), "x", { mode: 0o600 });
+      const loaded = adapter(() => now).load();
+      return loaded.ok && loaded.recovered;
+    };
+    expect(load(`memory.json.unreadable-${CLOCK - JOB_MEMORY_MS}-ab`, CLOCK)).toBe(false);
+    expect(load(`memory.json.unreadable-${CLOCK - JOB_MEMORY_MS + 1}`, CLOCK)).toBe(true);
+    expect(load(`memory.json.unreadable-${CLOCK + 10 * JOB_MEMORY_MS}-ab`, CLOCK)).toBe(true);
+    expect(load(`memory.json.unreadable-${"9".repeat(200)}-ab`, CLOCK)).toBe(true);
+    expect(load("memory.json.unreadable-by-hand", Date.now())).toBe(true);
+    expect(load("memory.json.unreadable-by-hand", Date.now() + 2 * JOB_MEMORY_MS)).toBe(false);
+    expect(load("memory.json.other", Date.now())).toBe(false);
+  });
+
+  it("answers not ok when the move aside is not flushed, and recovered at the next load", () => {
+    put("damaged");
+    expect(failing(4, () => adapter().load())).toEqual({ ok: false });
+    expect(seam.steps).toEqual(["close", "close", "rename", "flush", "close"]);
+    expect(asides().length).toBe(1);
+    expect(adapter().load()).toEqual(recoveredEmpty);
+  });
+
+  it("keeps an accepted epoch apart from a grant and refuses a mix of both", () => {
+    const pending = { jobId: "job-1", epoch: 2, at: CLOCK, pending: true } as const;
+    const memory: RunnerMemory = { ...emptyRunnerMemory(), grants: [pending, grant("job-2", CLOCK)] };
+    expect(adapter().save(memory)).toBe(true);
+    expect(adapter().load()).toEqual({ ok: true, memory, recovered: false });
+    for (const bad of [{ ...pending, leaseId: "l1" }, { ...pending, pending: false }, { ...grant("job-1", CLOCK), pending: true }]) {
+      expect(adapter().save({ ...memory, grants: [bad as unknown as RunnerMemoryGrant] })).toBe(false);
+      put({ v: MEMORY_VERSION, ...emptyRunnerMemory(), grants: [bad] });
+      expect(adapter().load()).toEqual(recoveredEmpty);
+    }
   });
 });

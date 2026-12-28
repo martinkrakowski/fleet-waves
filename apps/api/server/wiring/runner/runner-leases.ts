@@ -1,8 +1,11 @@
-// In-memory lease store for the /runner path space. Jobs are queued per runner identity; the job
-// token is minted inside take() for the authenticated identity and only its SHA-256 digest is
-// kept. Everything is process-local and bounded; a restart drops every lease and the runner
-// re-pulls. No value that could carry a token is ever placed in an error or a return other than
-// the single grant frame handed to the authenticated puller.
+// Lease store for the /runner path space. Jobs are queued per runner identity; the job token is
+// minted inside take() for the authenticated identity and only its SHA-256 digest is kept. The
+// store is process-local and bounded; without a memory a restart drops everything and the runner
+// re-pulls. With a memory the last epoch of each job, its cancels, results and late results are kept
+// over a restart. What decides an epoch is saved first and done afterwards: a grant, and an accepted
+// epoch that replaces an older one, happen only once they are saved; a refused save changes nothing.
+// No value that could carry a token is ever placed in an error or a return other than the single
+// grant frame handed to the authenticated puller, and the memory holds no token and no digest of one.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   decodeLaneDispatchResult,
@@ -15,6 +18,14 @@ import {
 import { pullStartJobId } from "@fleet/work-execution";
 
 import { MAX_COMPLETED_OUTCOMES, MAX_OUTCOME_BYTES } from "./runner-limits.js";
+import type {
+  RunnerMemory,
+  RunnerMemoryCancel,
+  RunnerMemoryEpoch,
+  RunnerMemoryLateResult,
+  RunnerMemoryLoadResult,
+  RunnerMemoryOutcome,
+} from "./runner-memory-file.js";
 
 export const LEASE_MIN_TTL_MS = 1_000;
 export const LEASE_MAX_TTL_MS = 900_000;
@@ -42,6 +53,8 @@ export const MAX_LATE_RESULTS = 256;
 export const MAX_LATE_RESULTS_PER_RUNNER = 64;
 export const MAX_LATE_RESULT_BYTES = 8 * 1024;
 const MAX_VERBS = 64;
+/** Names no job may have in a memory; a store without one keeps them as ordinary map keys. */
+export const RESERVED_JOB_IDS: ReadonlySet<unknown> = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface RunnerTarget {
   readonly runnerId: string;
@@ -73,7 +86,7 @@ export type BatchFrame =
 export type BatchResult = "ok" | "unknown" | "stale" | "full";
 export type RenewResult = "ok" | "unknown" | "stale";
 export type SinkResult = "ok" | "full" | "stale";
-export type LateResultAnswer = "ok" | "invalid" | "unknown" | "stale" | "busy" | "full";
+export type LateResultAnswer = "ok" | "unsaved" | "invalid" | "unknown" | "stale" | "busy" | "full";
 
 /** A lane start's result, claimed for one grant after its lease ended; every field is decoded at the boundary. */
 export interface LateResultClaim {
@@ -100,7 +113,18 @@ export type OutcomeRead =
   | { readonly state: "complete"; readonly bytes: Uint8Array }
   | { readonly state: "pending" }
   | { readonly state: "too-large" }
+  | { readonly state: "unknown" }
   | { readonly state: "absent" };
+
+/**
+ * The store's memory: what it keeps over a restart and where it keeps it. The memory module
+ * answers both calls; `load` answers the decoded value or `ok: false`, `save` answers whether the
+ * memory is on disk. Neither call throws: every refusal is an answer.
+ */
+export interface LeaseMemory {
+  load(): RunnerMemoryLoadResult;
+  save(memory: RunnerMemory): boolean;
+}
 
 export interface LeaseStoreOptions {
   readonly now?: () => number;
@@ -108,21 +132,44 @@ export interface LeaseStoreOptions {
   /** Lower the byte ceilings (tests); never raise above the exported constants. */
   readonly sinkPerJobBytes?: number;
   readonly sinkTotalBytes?: number;
+  /** The memory the store keeps over a restart. Without one the store keeps nothing on disk. */
+  readonly memory?: LeaseMemory;
 }
 
-interface EpochMark extends RunnerTarget {
+/** An epoch of a job that was accepted, and when. */
+interface AcceptedEpoch {
   readonly epoch: number;
-  readonly leaseId: string;
   readonly at: number;
-  /** A newer epoch of the job was accepted: this grant is superseded and its late result is stale. */
-  superseded: boolean;
+}
+
+interface EpochMark extends AcceptedEpoch {
+  /** Who was granted the epoch under which lease; null when it was loaded as accepted but never granted, so no claim can match it. */
+  readonly grant: (RunnerTarget & { readonly leaseId: string }) | null;
+  /** The newer accepted epoch of the job, if any: this grant is superseded by it and its late result is stale. */
+  newer: AcceptedEpoch | null;
   /** Digest of the start this grant's lease reported, kept when the captured outcome itself is pushed out. */
   knownStart: Buffer | null;
 }
 
-interface LateResult extends RunnerTarget {
-  readonly bytes: Uint8Array;
+/** What a save writes for one job in place of what the store holds: its new epoch, if it has one, and no older result. */
+interface EpochChange {
+  readonly jobId: string;
+  readonly epoch: RunnerMemoryEpoch | null;
 }
+
+/** A late result and the runner it came from; a loaded one without its grant names no runner. */
+interface LateResult {
+  readonly runnerId: string | null;
+  readonly hostScope: string | null;
+  readonly bytes: Uint8Array;
+  /** When the result was recorded. */
+  readonly at: number;
+}
+
+/** A captured outcome and when it was recorded. */
+type StoredOutcome =
+  | { readonly state: "complete"; readonly bytes: Uint8Array; readonly at: number }
+  | { readonly state: "too-large"; readonly at: number };
 
 interface Queued extends RunnerTarget {
   readonly spec: LeaseSpec;
@@ -213,6 +260,15 @@ function knownStartBytes(bytes: Uint8Array): Uint8Array | null {
   }
 }
 
+/** The text of the bytes, or null when they are not text: a memory holds text only. */
+function textOf(bytes: Uint8Array): string | null {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
 function sameIdentity(a: RunnerTarget, b: RunnerTarget): boolean {
   return a.runnerId === b.runnerId && a.hostScope === b.hostScope;
 }
@@ -247,7 +303,7 @@ function frameOf(lease: Live, frame: TrailingFrame): JobProtocolFrame {
  * supersedes the older grant with it: the older grant keeps its mark, but its late result is dropped with it and every
  * later claim for that grant is stale, so a dropped result cannot come back. Epochs and cancels are remembered for
  * JOB_MEMORY_MS and never dropped earlier: a full memory refuses new jobs until entries age out. All of it is lost with
- * the process.
+ * the process, unless the store was given a memory.
  */
 export class LeaseStore {
   private readonly now: () => number;
@@ -259,22 +315,153 @@ export class LeaseStore {
   /** The last granted epoch of each job, with the grant's identity, oldest first. */
   private readonly epochMarks = new Map<string, EpochMark>();
   /** Bounded completed-outcome capture, insertion-ordered; a captured outcome evicts the oldest past MAX_COMPLETED_OUTCOMES. Never holds a token. */
-  private readonly outcomes = new Map<
-    string,
-    { readonly state: "complete"; readonly bytes: Uint8Array } | { readonly state: "too-large" }
-  >();
+  private readonly outcomes = new Map<string, StoredOutcome>();
   /** Results of starts whose lease ended, tied to the job's grant; bounded, never evicting an accepted result. */
   private readonly lateResults = new Map<string, LateResult>();
   /** When each job was cancelled, oldest first: a lease of one is not queued while it is remembered. */
   private readonly cancelled = new Map<string, number>();
   private readonly sinkPerJob: number;
   private readonly sinkTotalMax: number;
+  /** The memory the store keeps over a restart; null when there is none or it could not be loaded. */
+  private readonly memory: LeaseMemory | null;
+  /** Until then an earlier process may have granted, cancelled or recorded what the memory no longer tells. */
+  private readonly recoveredUntil: number;
+  /** The memory on disk may differ from what the store holds: it is saved again at the next change or pull. */
+  private memoryUnsaved = false;
 
   constructor(options: LeaseStoreOptions = {}) {
     this.sinkPerJob = Math.min(options.sinkPerJobBytes ?? MAX_SINK_BYTES_PER_JOB, MAX_SINK_BYTES_PER_JOB);
     this.sinkTotalMax = Math.min(options.sinkTotalBytes ?? MAX_SINK_BYTES_TOTAL, MAX_SINK_BYTES_TOTAL);
     this.now = options.now ?? Date.now;
     this.randomToken = options.randomToken ?? (() => randomBytes(32).toString("base64url"));
+    const loaded = options.memory?.load();
+    if (loaded?.ok !== true) {
+      this.memory = null;
+      this.recoveredUntil = 0;
+      return;
+    }
+    this.memory = options.memory ?? null;
+    this.recoveredUntil = loaded.recovered ? this.now() + JOB_MEMORY_MS : 0;
+    this.loadMemory(loaded.memory);
+  }
+
+  /**
+   * Whether the store keeps its memory over a restart: one was given and its load did not answer `ok: false`.
+   * A store that is not durable saves nothing and grants as one without a memory, so whoever needs the
+   * memory checks this before serving.
+   */
+  get durable(): boolean {
+    return this.memory !== null;
+  }
+
+  /**
+   * Whether what happened before the restart may be unknown, because an unreadable memory was set aside.
+   * No job is queued then and a missing result reads `unknown`. It ends once everything from before would
+   * have been forgotten anyway.
+   */
+  get recovered(): boolean {
+    return this.now() < this.recoveredUntil;
+  }
+
+  /** Load what the memory holds: the grants, the cancels, the results and the late results. Live leases and queued jobs are not kept: their tokens are gone. */
+  private loadMemory(memory: RunnerMemory): void {
+    for (const entry of memory.grants) {
+      const grant = "pending" in entry ? null : { leaseId: entry.leaseId, runnerId: entry.runnerId, hostScope: entry.hostScope };
+      this.epochMarks.set(entry.jobId, { epoch: entry.epoch, at: entry.at, grant, newer: null, knownStart: null });
+    }
+    for (const cancel of memory.cancels) {
+      this.cancelled.set(cancel.jobId, cancel.at);
+    }
+    for (const outcome of memory.outcomes) {
+      if ("tooLarge" in outcome) {
+        this.outcomes.set(outcome.jobId, { state: "too-large", at: outcome.at });
+        continue;
+      }
+      const bytes = new TextEncoder().encode(outcome.body);
+      this.outcomes.set(outcome.jobId, { state: "complete", bytes, at: outcome.at });
+      // A known start keeps its digest: a late result that contradicts it stays stale.
+      const mark = this.epochMarks.get(outcome.jobId);
+      const start = knownStartBytes(bytes);
+      if (mark !== undefined && start !== null) {
+        mark.knownStart = startDigest(start);
+      }
+    }
+    for (const late of memory.lateResults) {
+      const mark = this.epochMarks.get(late.jobId);
+      this.lateResults.set(late.jobId, {
+        bytes: new TextEncoder().encode(late.body),
+        runnerId: mark?.grant?.runnerId ?? null,
+        hostScope: mark?.grant?.hostScope ?? null,
+        at: late.at,
+      });
+    }
+  }
+
+  /** The memory as it is saved, with `change` in place of what the store holds of that job. */
+  private memoryOf(change?: EpochChange): RunnerMemory {
+    const grants: RunnerMemoryEpoch[] = [];
+    for (const [jobId, mark] of this.epochMarks) {
+      if (jobId !== change?.jobId) {
+        grants.push(this.entryOf(jobId, mark));
+      }
+    }
+    if (change !== undefined && change.epoch !== null) {
+      grants.push(change.epoch);
+    }
+    const cancels: RunnerMemoryCancel[] = [];
+    for (const [jobId, at] of this.cancelled) {
+      cancels.push({ jobId, at });
+    }
+    const outcomes: RunnerMemoryOutcome[] = [];
+    for (const [jobId, entry] of this.outcomes) {
+      if (jobId === change?.jobId) {
+        continue;
+      }
+      if (entry.state === "too-large") {
+        outcomes.push({ jobId, at: entry.at, tooLarge: true });
+        continue;
+      }
+      const body = textOf(entry.bytes);
+      // The memory holds text: an outcome that is not text ends with the process and keeps nothing else from being saved.
+      if (body !== null) {
+        outcomes.push({ jobId, at: entry.at, body });
+      }
+    }
+    const lateResults: RunnerMemoryLateResult[] = [];
+    for (const [jobId, late] of this.lateResults) {
+      const body = textOf(late.bytes);
+      if (jobId !== change?.jobId && body !== null) {
+        // A late result ages with its grant, so that the memory drops both together.
+        lateResults.push({ jobId, at: this.epochMarks.get(jobId)?.at ?? late.at, body });
+      }
+    }
+    return { grants, cancels, outcomes, lateResults };
+  }
+
+  /** What the memory keeps of a job's epoch: the newest accepted one, as a grant only if it was granted. */
+  private entryOf(jobId: string, mark: EpochMark): RunnerMemoryEpoch {
+    if (mark.newer !== null || mark.grant === null) {
+      const { epoch, at } = mark.newer ?? mark;
+      return { jobId, epoch, at, pending: true };
+    }
+    return { jobId, ...mark.grant, epoch: mark.epoch, at: mark.at };
+  }
+
+  /**
+   * Save what the store holds, or what it will hold once `change` is made. A save that is refused may still have
+   * reached the disk, so the store then writes what it holds again at the next change or pull.
+   */
+  private saveMemory(change?: EpochChange): boolean {
+    if (this.memory === null) {
+      return true;
+    }
+    this.memoryUnsaved = !this.memory.save(this.memoryOf(change));
+    return !this.memoryUnsaved;
+  }
+
+  /** Whether everything the store holds is saved, after one more try when it was not. */
+  private flushMemory(): boolean {
+    return !this.memoryUnsaved || this.saveMemory();
   }
 
   /** Queue one lease for the runner. Holds no token and no digest. */
@@ -287,6 +474,10 @@ export class LeaseStore {
     ) {
       return { ok: false, reason: "invalid" };
     }
+    if (this.memory !== null && RESERVED_JOB_IDS.has(spec.jobId)) {
+      // The memory takes no such name, so the job could never be granted and would hold up the queue.
+      return { ok: false, reason: "invalid" };
+    }
     if (this.queue.some((entry) => entry.spec.jobId === spec.jobId)) {
       return { ok: false, reason: "duplicate" };
     }
@@ -295,6 +486,10 @@ export class LeaseStore {
     }
     const live = this.live.get(spec.jobId);
     const mark = this.epochMarks.get(spec.jobId);
+    if (this.recovered) {
+      // This very epoch may have been granted before the memory was set aside.
+      return { ok: false, reason: "stale-epoch" };
+    }
     if (spec.epoch <= Math.max(live?.epoch ?? -1, mark?.epoch ?? -1)) {
       return { ok: false, reason: "stale-epoch" };
     }
@@ -308,20 +503,37 @@ export class LeaseStore {
     if (live !== undefined && live.pending.length >= MAX_FRAMES_PER_PULL) {
       return { ok: false, reason: "queue-full" };
     }
+    const now = this.now();
+    if (!this.saveReplacement(spec, mark, now)) {
+      return { ok: false, reason: "queue-full" };
+    }
     // A re-enqueue at a higher epoch is a new attempt: drop the previous epoch's captured outcome and
     // late result so a retry that never completes reports absent or pending, never the result it was
     // submitted to replace. The older grant is superseded with it: its late result is stale from here
     // on, so a dropped result cannot come back when the queued epoch is cancelled or ages out.
     this.outcomes.delete(spec.jobId);
     this.lateResults.delete(spec.jobId);
-    this.supersedeMark(spec.jobId);
+    if (mark !== undefined) {
+      mark.newer = { epoch: spec.epoch, at: now };
+    }
     if (live !== undefined) {
       live.superseded = true;
       live.pending.push({ type: "cancel", reason: "superseded" });
     }
-    this.queue.push({ runnerId: target.runnerId, hostScope: target.hostScope, spec, bytes, queuedAt: this.now() });
+    this.queue.push({ runnerId: target.runnerId, hostScope: target.hostScope, spec, bytes, queuedAt: now });
     this.queuedBytes += bytes;
     return { ok: true };
+  }
+
+  /**
+   * Save that the job's older grant and results are replaced, before the new epoch is accepted: otherwise a restart
+   * would take the older ones for the job's own again. A job without any has nothing to save until it is granted.
+   */
+  private saveReplacement({ jobId, epoch }: LeaseSpec, mark: EpochMark | undefined, at: number): boolean {
+    if (mark === undefined && !this.outcomes.has(jobId) && !this.lateResults.has(jobId)) {
+      return true;
+    }
+    return this.saveMemory({ jobId, epoch: mark === undefined ? null : { jobId, epoch, at, pending: true } });
   }
 
   /**
@@ -332,6 +544,7 @@ export class LeaseStore {
    */
   take(identity: RunnerTarget, verbs?: readonly string[]): JobProtocolFrame[] | null {
     const now = this.sweep();
+    this.flushMemory();
     const out: JobProtocolFrame[] = [];
     for (const lease of this.live.values()) {
       if (!sameIdentity(lease, identity)) {
@@ -367,10 +580,6 @@ export class LeaseStore {
       if (existing === undefined && this.live.size >= MAX_LIVE_LEASES) {
         return null;
       }
-      this.dropQueued(index);
-      if (existing !== undefined) {
-        this.release(existing);
-      }
       const ttlMs = clamp(entry.spec.ttlMs, LEASE_MIN_TTL_MS, LEASE_MAX_TTL_MS);
       const token = this.randomToken();
       const lease: Live = {
@@ -378,8 +587,18 @@ export class LeaseStore {
         epoch: entry.spec.epoch, grantedAt: now, ttlMs, digest: digestOf(token), previousDigest: null, previousUntil: 0,
         expiresAt: now + ttlMs, regrant: false, superseded: false, pending: [], sink: [], sinkBytes: 0,
       };
+      // The grant is saved before it leaves the process: a grant that is not saved is not given,
+      // and nothing changes while it is refused.
+      const { jobId, leaseId, epoch, runnerId, hostScope } = lease;
+      if (!this.saveMemory({ jobId, epoch: { jobId, leaseId, epoch, runnerId, hostScope, at: now } })) {
+        return null;
+      }
+      this.dropQueued(index);
+      this.markEpoch(lease, now);
+      if (existing !== undefined) {
+        this.release(existing);
+      }
       this.live.set(lease.jobId, lease);
-      this.markEpoch(lease.jobId, lease);
       out.push({ v: 1, type: "lease.grant", jobId: lease.jobId, leaseId: lease.leaseId, epoch: lease.epoch, expiresAt: lease.expiresAt, jobToken: token });
       for (const frame of entry.spec.trailing) {
         out.push(frameOf(lease, frame));
@@ -571,13 +790,16 @@ export class LeaseStore {
     if (entry !== undefined) {
       return entry.state === "too-large" ? { state: "too-large" } : { state: "complete", bytes: entry.bytes.slice() };
     }
-    return { state: "absent" };
+    // A recovered memory cannot prove there was no result before the restart.
+    return this.recovered ? { state: "unknown" } : { state: "absent" };
   }
 
   /**
    * Record the result of a lane start for the exact grant its epoch mark remembers, after the lease ended.
    * Never touches a live lease, never replaces a start that is already known, and never evicts another result.
    * A grant that a newer accepted epoch superseded is stale: its late result was dropped with it and cannot come back.
+   * With a memory the answer is `ok` only once the result is saved; a save that is refused answers `unsaved`
+   * and the result is kept, to be saved at the next change or pull.
    */
   acceptLateResult(identity: RunnerTarget, claim: LateResultClaim): LateResultAnswer {
     this.sweep();
@@ -586,26 +808,25 @@ export class LeaseStore {
     const { jobId, leaseId, epoch, bytes } = decoded;
     if (!isLaneStartJob(jobId) || !this.markIdentityMatches(jobId, identity)) return "unknown";
     const mark = this.epochMarks.get(jobId)!;
-    const sameGrant = mark.leaseId === leaseId && mark.epoch === epoch;
-    if (mark.superseded || !sameGrant || this.queue.some((entry) => entry.spec.jobId === jobId)) return "stale";
+    const sameGrant = mark.grant?.leaseId === leaseId && mark.epoch === epoch;
+    if (mark.newer !== null || !sameGrant || this.queue.some((entry) => entry.spec.jobId === jobId)) return "stale";
     if (this.live.has(jobId)) return "busy";
     const held = this.lateResults.get(jobId)?.bytes;
     const known = held === undefined ? mark.knownStart : startDigest(held);
     if (known !== null && !known.equals(startDigest(bytes))) return "stale";
     // A known start whose captured outcome was pushed out is taken again, so that it can be read.
-    if (held !== undefined || (known !== null && this.outcomes.has(jobId))) return "ok";
-    if (!this.lateRoomFor(identity)) return "full";
-    this.lateResults.set(jobId, { bytes, runnerId: identity.runnerId, hostScope: identity.hostScope });
-    return "ok";
+    if (held === undefined && (known === null || !this.outcomes.has(jobId))) {
+      if (!this.lateRoomFor(identity)) return "full";
+      this.lateResults.set(jobId, { bytes, runnerId: identity.runnerId, hostScope: identity.hostScope, at: this.now() });
+      this.memoryUnsaved = this.memory !== null;
+    }
+    return this.flushMemory() ? "ok" : "unsaved";
   }
 
   /** Whether the job's last grant went to this runner and host scope. */
   private markIdentityMatches(jobId: string, identity: RunnerTarget): boolean {
-    const mark = this.epochMarks.get(jobId);
-    return (
-      mark !== undefined && typeof identity === "object" && identity !== null &&
-      mark.runnerId === identity.runnerId && mark.hostScope === identity.hostScope
-    );
+    const grant = this.epochMarks.get(jobId)?.grant ?? null;
+    return grant !== null && typeof identity === "object" && identity !== null && sameIdentity(grant, identity);
   }
 
   /** Whether this identity has room for another late result under both the global and per-identity caps. */
@@ -625,11 +846,13 @@ export class LeaseStore {
     }
     const start = entry.state === "complete" ? knownStartBytes(entry.bytes) : null;
     const mark = this.epochMarks.get(jobId);
-    if (start !== null && mark?.leaseId === leaseId && mark.epoch === epoch) {
+    if (start !== null && mark?.grant?.leaseId === leaseId && mark.epoch === epoch) {
       mark.knownStart = startDigest(start);
     }
     this.outcomes.delete(jobId);
-    this.outcomes.set(jobId, entry);
+    this.outcomes.set(jobId, entry.state === "complete"
+      ? { state: "complete", bytes: entry.bytes, at: this.now() }
+      : { state: "too-large", at: this.now() });
     while (this.outcomes.size > MAX_COMPLETED_OUTCOMES) {
       const oldest = this.outcomes.keys().next().value;
       if (oldest === undefined) {
@@ -637,6 +860,7 @@ export class LeaseStore {
       }
       this.outcomes.delete(oldest);
     }
+    this.saveMemory();
   }
 
   /**
@@ -717,6 +941,8 @@ export class LeaseStore {
       lease.superseded = false;
       lease.pending.push({ type: "cancel", reason, ...scripted });
     }
+    // A refused save keeps the cancel here; it is saved again at the next change or pull.
+    this.saveMemory();
     return true;
   }
 
@@ -745,24 +971,14 @@ export class LeaseStore {
     this.cancelled.clear();
     this.outcomes.clear();
     this.lateResults.clear();
+    this.saveMemory();
   }
 
-  private markEpoch(jobId: string, lease: Live): void {
+  private markEpoch({ jobId, leaseId, epoch, runnerId, hostScope }: Live, at: number): void {
     this.epochMarks.delete(jobId);
-    this.epochMarks.set(jobId, {
-      epoch: lease.epoch, leaseId: lease.leaseId, runnerId: lease.runnerId, hostScope: lease.hostScope, at: this.now(),
-      superseded: false, knownStart: null,
-    });
+    this.epochMarks.set(jobId, { epoch, at, grant: { leaseId, runnerId, hostScope }, newer: null, knownStart: null });
     // The late result of a job belongs to the grant that this new epoch replaces.
     this.lateResults.delete(jobId);
-  }
-
-  /** The job's last grant is superseded by a newer accepted epoch: a late result for it is stale. */
-  private supersedeMark(jobId: string): void {
-    const mark = this.epochMarks.get(jobId);
-    if (mark !== undefined) {
-      mark.superseded = true;
-    }
   }
 
   private dropQueued(index: number): void {
