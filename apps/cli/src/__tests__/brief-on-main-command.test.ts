@@ -165,7 +165,15 @@ describe('brief on-main', () => {
       const readable = await runOnMain(onMainArgs(irregular));
       expect(readable.exitCode).toBe(0);
       expect(readable.calls).toHaveLength(1);
-      for (const baseCommit of ['abc', 'A'.repeat(40), 'a'.repeat(39), 'a'.repeat(65), `${COMMIT}\n`]) {
+      for (const baseCommit of [
+        'abc',
+        'A'.repeat(40),
+        'a'.repeat(39),
+        'a'.repeat(41),
+        'a'.repeat(63),
+        'a'.repeat(65),
+        `${COMMIT}\n`,
+      ]) {
         const run = await runOnMain(onMainArgs(irregular, baseCommit));
         expect(run.exitCode).toBe(2);
         expect(run.stderr).toContain('--baseCommit');
@@ -174,6 +182,50 @@ describe('brief on-main', () => {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('exits 2 for a relative --repositoryPath and asks nothing', async () => {
+    const brief = briefFileOf(BRIEF_TEXT);
+    try {
+      for (const repositoryPath of ['repo', '.', './repo', 'foo/bar']) {
+        const run = await runOnMain([
+          'brief',
+          'on-main',
+          '--briefFile',
+          brief.path,
+          '--repositoryPath',
+          repositoryPath,
+          '--baseCommit',
+          COMMIT,
+        ]);
+        expect(run.exitCode).toBe(2);
+        expect(run.stderr).toContain('--repositoryPath');
+        expect(run.stdout).toBe('');
+        expect(run.calls).toHaveLength(0);
+      }
+    } finally {
+      rmSync(brief.dir, { recursive: true, force: true });
+    }
+  });
+
+  it('prints the port answer unchanged for distinct answers', async () => {
+    const brief = briefFileOf(BRIEF_TEXT);
+    try {
+      const answers: readonly ReportWorkOnBaseResult[] = [
+        { outcome: 'reported', findings: [] },
+        { outcome: 'reported', findings: ['work-on-base: merged as A1', 'work-on-base: all 2 required test titles exist'] },
+        { outcome: 'unknown', reason: 'too-long' },
+        { outcome: 'unknown', reason: 'invalid-input' },
+      ];
+      for (const answer of answers) {
+        const run = await runOnMain(onMainArgs(brief.path), { result: answer });
+        expect(run.exitCode).toBe(answer.outcome === 'reported' ? 0 : 1);
+        expect(JSON.parse(run.stdout)).toEqual(answer);
+        expect(run.calls).toHaveLength(1);
+      }
+    } finally {
+      rmSync(brief.dir, { recursive: true, force: true });
     }
   });
 

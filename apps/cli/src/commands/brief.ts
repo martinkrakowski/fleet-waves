@@ -701,8 +701,8 @@ function readAdmitRequest(p: Payload): AdmitBriefRequest {
 // - the reserved option names are never read: they change no typed result.
 // ---------------------------------------------------------------------------
 
-/** The base commit the caller fetched: 40 to 64 lowercase hex characters. */
-const ON_MAIN_BASE_COMMIT = /^[0-9a-f]{40,64}$/;
+/** The base commit the caller fetched: 40 or 64 lowercase hex characters. */
+const ON_MAIN_BASE_COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 /** The largest brief file the command reads. */
 const ON_MAIN_BRIEF_MAX_BYTES = 65_536;
 /** The refusal for a brief file that is missing or is not a regular file. */
@@ -798,9 +798,12 @@ function readOnMainBriefFile(path: string): string {
 async function onMainBriefCommand(p: Payload, rt: FleetCliRuntime): Promise<unknown> {
   const briefFile = requiredOnMainText(p, 'briefFile');
   const repositoryPath = requiredOnMainText(p, 'repositoryPath');
+  if (!repositoryPath.startsWith('/')) {
+    throw new CliUsageError('brief on-main requires an absolute --repositoryPath');
+  }
   const baseCommit = requiredOnMainText(p, 'baseCommit');
   if (!ON_MAIN_BASE_COMMIT.test(baseCommit)) {
-    throw new CliUsageError("brief on-main requires 40 to 64 lowercase hex characters in '--baseCommit'");
+    throw new CliUsageError("brief on-main requires 40 or 64 lowercase hex characters in '--baseCommit'");
   }
   const request: ReportWorkOnBaseRequest = {
     repositoryPath,
