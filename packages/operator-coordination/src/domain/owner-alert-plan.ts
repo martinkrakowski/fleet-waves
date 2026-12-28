@@ -413,7 +413,6 @@ function activeBodies(
   signals: NormalisedSignals,
   policy: ResolvedPolicy,
   nowMs: number,
-  unreadableStreak: number,
 ): Record<OwnerAlertTopic, string> {
   const ageMinutes = (timestampMs: number | null): number =>
     timestampMs === null ? 0 : Math.max(0, (nowMs - timestampMs) / MINUTE_MS);
@@ -429,8 +428,7 @@ function activeBodies(
     'agy-quiet': `The agy session has been quiet for ${roundedDuration(ageMinutes(signals.agyLastMs))}.`,
     'credit-low': 'The model credit is low.',
     'reviewer-silent': 'A reviewer is not answering.',
-    'source-unreadable':
-      unreadableStreak > 0 ? 'I cannot read the list of problems.' : 'I cannot read the list of problems.',
+    'source-unreadable': 'I cannot read the list of problems.',
   };
 }
 
@@ -477,53 +475,41 @@ function topicCondition(
   }
 }
 
-function joinBodies(candidates: readonly TopicCandidate[]): string {
-  return candidates.map((candidate) => candidate.baseText).join(' ');
+/** The strength of a candidate kind: the strongest kind names the message. */
+const KIND_PRIORITY: Readonly<Record<'alert' | 'reminder' | 'solved', number>> = {
+  alert: 0,
+  reminder: 1,
+  solved: 2,
+};
+
+/** The fixed line of one candidate: a closed template, never a caller string. */
+function candidateLine(candidate: TopicCandidate): string {
+  if (candidate.kind === 'solved') return SOLVED_TEXTS[candidate.topic];
+  if (candidate.kind === 'reminder') return `Reminder: ${candidate.baseText}`;
+  return candidate.baseText;
 }
 
-function buildTopicDeliveries(
-  candidates: readonly TopicCandidate[],
-  joinAll: boolean,
-): Delivery[] {
+/**
+ * The message of one tick: every candidate of the tick is joined into it, so
+ * problems that arise together reach the owner as one push at every hour, not
+ * only in the morning. The message kind is the strongest kind among the
+ * candidates and every candidate keeps its own fixed line.
+ */
+function buildTopicDeliveries(candidates: readonly TopicCandidate[]): Delivery[] {
   if (candidates.length === 0) return [];
-  if (joinAll && candidates.length > 1) {
-    const topics = candidates.map((candidate) => candidate.topic);
-    const kinds = candidates.map((candidate) => candidate.kind);
-    const anyAlert = kinds.includes('alert');
-    const anyReminder = kinds.includes('reminder');
-    const kind: OwnerAlertMessageKind = anyAlert
-      ? 'alert'
-      : anyReminder
-        ? 'reminder'
-        : 'solved';
-    const body = joinBodies(candidates);
-    const text =
-      kind === 'reminder'
-        ? `Reminder: ${body}`
-        : candidates
-            .map((candidate) =>
-              candidate.kind === 'solved' ? SOLVED_TEXTS[candidate.topic] : candidate.baseText,
-            )
-            .join(' ');
-    return [
-      {
-        message: { kind, topics, text },
-        updates: candidates.map((candidate) => ({ topic: candidate.topic, kind: candidate.kind })),
+  const ordered = [...candidates].sort(
+    (left, right) => KIND_PRIORITY[left.kind] - KIND_PRIORITY[right.kind],
+  );
+  return [
+    {
+      message: {
+        kind: ordered[0].kind,
+        topics: ordered.map((candidate) => candidate.topic),
+        text: ordered.map(candidateLine).join(' '),
       },
-    ];
-  }
-  return candidates.map((candidate) => {
-    const text =
-      candidate.kind === 'reminder'
-        ? `Reminder: ${candidate.baseText}`
-        : candidate.kind === 'solved'
-          ? SOLVED_TEXTS[candidate.topic]
-          : candidate.baseText;
-    return {
-      message: { kind: candidate.kind, topics: [candidate.topic], text },
-      updates: [{ topic: candidate.topic, kind: candidate.kind }],
-    };
-  });
+      updates: ordered.map((candidate) => ({ topic: candidate.topic, kind: candidate.kind })),
+    },
+  ];
 }
 
 function morningLineText(activeRunsCount: number): string {
@@ -571,7 +557,7 @@ export function planOwnerAlerts(
     const solvedClearMs = policy.solvedClearMinutes * MINUTE_MS;
 
     const candidates: TopicCandidate[] = [];
-    const bodies = activeBodies(signals, policy, nowMs, 0);
+    const bodies = activeBodies(signals, policy, nowMs);
 
     for (const topic of OWNER_ALERT_TOPICS) {
       const previous = working[topic];
@@ -581,7 +567,6 @@ export function planOwnerAlerts(
       const rawActive = topicCondition(topic, signals, policy, nowMs, nextStreak);
       const unknownHold = signals.unreadable && previous.active;
       const active = rawActive || unknownHold;
-      bodies[topic] = activeBodies(signals, policy, nowMs, nextStreak)[topic];
 
       const previousLastSentMs = parseIsoMs(previous.lastSentAtIso);
       const sinceLastSentMs =
@@ -629,8 +614,9 @@ export function planOwnerAlerts(
 
     const deliveries: Delivery[] = [];
     if (!quiet) {
-      const joinAll = local.hour === policy.morningLineHour;
-      deliveries.push(...buildTopicDeliveries(candidates, joinAll));
+      // Every candidate of this tick is joined into one message: simultaneous
+      // problems reach the owner as a single push at any hour of the day.
+      deliveries.push(...buildTopicDeliveries(candidates));
 
       const morningDue =
         local.hour >= policy.morningLineHour && normalised.lastMorningLineDate !== local.date;
