@@ -1,6 +1,17 @@
+import { types } from "node:util";
+
 import { describe, expect, it, vi, type Mock } from "vitest";
 
 import type { DoctorFindingRecord } from "../../application/ports/out/FindingsLogPort.out-port.js";
+import type {
+  ReleaseOpenOperationPeek,
+  ReleaseOperationAction,
+  ReleaseStorePort,
+} from "../../application/ports/out/ReleaseStorePort.out-port.js";
+import {
+  DEFAULT_ORCHESTRATOR_TICK_CAPS,
+  evaluateProposals,
+} from "../../domain/orchestrator-policy.js";
 import type { ConductorPassTraceRecord } from "../../domain/conductor-pass-trace.js";
 import type {
   CapacityReservationRecord,
@@ -296,6 +307,37 @@ function snapshotOperations(input: {
   return input.ops as OrchestratorSnapshotOperations;
 }
 
+const RELEASE_ROOT = "/srv/releases";
+const RELEASE_ACTIONS: readonly ReleaseOperationAction[] = [
+  "install",
+  "swap",
+  "rollback",
+];
+const RELEASE_NOTE_PATTERN =
+  /^(?:port-unwired:release|fact-unreadable:release|release-(?:open|stale):\d{1,6}|release-age-unknown)$/;
+
+function releaseNotesOf(notes: readonly string[] | null | undefined): readonly string[] {
+  return (notes ?? []).filter((note) => RELEASE_NOTE_PATTERN.test(note));
+}
+
+function openPeek(openedAtIso?: unknown): ReleaseOpenOperationPeek {
+  return {
+    outcome: "open",
+    opId: "a".repeat(32),
+    sha: HEAD,
+    repointed: false,
+    ...(openedAtIso === undefined ? {} : { openedAtIso: openedAtIso as string }),
+  };
+}
+
+function releaseStore(
+  answer: (action: ReleaseOperationAction) => unknown,
+): Pick<ReleaseStorePort, "peekAnyOpenOperation"> {
+  return {
+    peekAnyOpenOperation: vi.fn(async ({ action }) => answer(action) as ReleaseOpenOperationPeek),
+  };
+}
+
 function tick(
   actions: OrchestratorTickRecord["actions"],
 ): OrchestratorTickRecord {
@@ -407,6 +449,245 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
 
     expect(operations.releaseRunning).toBeNull();
     expect(operations.notes).toContain("port-unwired:release");
+  });
+
+  it("reports no release running only when install, swap and rollback all read none", async () => {
+    const peek = vi.fn(async () => ({ outcome: "none" as const }));
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        releaseStore: { peekAnyOpenOperation: peek },
+        releaseRoot: RELEASE_ROOT,
+      })
+      .read();
+    const operations = snapshotOperations(input);
+
+    expect(operations.releaseRunning).toBe(false);
+    expect(releaseNotesOf(operations.notes)).toEqual([]);
+    expect(peek).toHaveBeenCalledTimes(3);
+    for (const action of RELEASE_ACTIONS) {
+      expect(peek).toHaveBeenCalledWith({ root: RELEASE_ROOT, action });
+    }
+  });
+
+  it("reports an open or unreadable release store as unknown and never as running", async () => {
+    const cases: readonly {
+      readonly label: string;
+      readonly store: Pick<ReleaseStorePort, "peekAnyOpenOperation"> | undefined;
+      readonly root?: string;
+      readonly note: string;
+    }[] = [
+      ...RELEASE_ACTIONS.map((openAction) => ({
+        label: `open ${openAction}`,
+        store: releaseStore((action) =>
+          action === openAction ? openPeek(isoMinutesBefore(15)) : { outcome: "none" },
+        ),
+        root: RELEASE_ROOT,
+        note: "release-open:15",
+      })),
+      {
+        label: "unreadable answer",
+        store: releaseStore((action) =>
+          action === "rollback" ? { outcome: "unreadable" } : { outcome: "none" },
+        ),
+        root: RELEASE_ROOT,
+        note: "fact-unreadable:release",
+      },
+      {
+        label: "throwing peek",
+        store: {
+          peekAnyOpenOperation: vi.fn(async () => {
+            throw new Error("unreadable");
+          }),
+        },
+        root: RELEASE_ROOT,
+        note: "fact-unreadable:release",
+      },
+      {
+        label: "malformed answer",
+        store: releaseStore(() => true),
+        root: RELEASE_ROOT,
+        note: "fact-unreadable:release",
+      },
+      {
+        label: "missing store",
+        store: undefined,
+        root: RELEASE_ROOT,
+        note: "port-unwired:release",
+      },
+      {
+        label: "missing root",
+        store: releaseStore(() => ({ outcome: "none" })),
+        root: undefined,
+        note: "port-unwired:release",
+      },
+    ];
+
+    for (const testCase of cases) {
+      const input = await new SnapshotAdapterFactory()
+        .build({
+          releaseStore: testCase.store,
+          releaseRoot: testCase.root,
+        })
+        .read();
+      const operations = snapshotOperations(input);
+
+      expect(operations.releaseRunning, testCase.label).toBeNull();
+      expect(releaseNotesOf(operations.notes), testCase.label).toEqual([testCase.note]);
+    }
+  });
+
+  it("notes an open release under sixty minutes as open and an older one as stale", async () => {
+    const cases: readonly [number, string][] = [
+      [0, "release-open:0"],
+      [59, "release-open:59"],
+      [60, "release-stale:60"],
+      [90, "release-stale:90"],
+      [200_000, "release-stale:100000"],
+    ];
+    for (const [minutes, note] of cases) {
+      const input = await new SnapshotAdapterFactory()
+        .build({
+          releaseStore: releaseStore(() => openPeek(isoMinutesBefore(minutes))),
+          releaseRoot: RELEASE_ROOT,
+        })
+        .read();
+      const operations = snapshotOperations(input);
+
+      expect(operations.releaseRunning, `${minutes} minutes`).toBeNull();
+      expect(releaseNotesOf(operations.notes), `${minutes} minutes`).toEqual([note]);
+    }
+
+    const oldest = await new SnapshotAdapterFactory()
+      .build({
+        releaseStore: releaseStore((action) => {
+          if (action === "install") {
+            return openPeek(isoMinutesBefore(5));
+          }
+          if (action === "swap") {
+            return openPeek(isoMinutesBefore(120));
+          }
+          return openPeek(isoMinutesBefore(30));
+        }),
+        releaseRoot: RELEASE_ROOT,
+      })
+      .read();
+
+    expect(snapshotOperations(oldest).releaseRunning).toBeNull();
+    expect(releaseNotesOf(snapshotOperations(oldest).notes)).toEqual([
+      "release-stale:120",
+    ]);
+  });
+
+  it("reports an unknown release age without inventing a time", async () => {
+    for (const openedAtIso of [
+      undefined,
+      "not-a-time",
+      isoMinutesBefore(-5),
+      "2026-12-18T12:00:00",
+    ]) {
+      const input = await new SnapshotAdapterFactory()
+        .build({
+          releaseStore: releaseStore((action) =>
+            action === "rollback" ? openPeek(openedAtIso) : { outcome: "none" },
+          ),
+          releaseRoot: RELEASE_ROOT,
+        })
+        .read();
+      const operations = snapshotOperations(input);
+
+      expect(operations.releaseRunning, String(openedAtIso)).toBeNull();
+      expect(releaseNotesOf(operations.notes), String(openedAtIso)).toEqual([
+        "release-age-unknown",
+      ]);
+    }
+
+    const ageUnknownBeatsStale = snapshotOperations(
+      await new SnapshotAdapterFactory()
+        .build({
+          releaseStore: releaseStore((action) =>
+            action === "swap" ? openPeek(undefined) : openPeek(isoMinutesBefore(120)),
+          ),
+          releaseRoot: RELEASE_ROOT,
+        })
+        .read(),
+    );
+    expect(releaseNotesOf(ageUnknownBeatsStale.notes)).toEqual([
+      "release-age-unknown",
+    ]);
+
+    const unreadableBeatsAgeUnknown = snapshotOperations(
+      await new SnapshotAdapterFactory()
+        .build({
+          releaseStore: releaseStore((action) => {
+            if (action === "install") {
+              return openPeek(isoMinutesBefore(120));
+            }
+            if (action === "swap") {
+              return openPeek(undefined);
+            }
+            return { outcome: "unreadable" };
+          }),
+          releaseRoot: RELEASE_ROOT,
+        })
+        .read(),
+    );
+    expect(releaseNotesOf(unreadableBeatsAgeUnknown.notes)).toEqual([
+      "fact-unreadable:release",
+    ]);
+  });
+
+  it("refuses a dispatch with an open release through the real builder and policy", async () => {
+    const evaluateDispatch = async (
+      peek: Pick<ReleaseStorePort, "peekAnyOpenOperation">["peekAnyOpenOperation"],
+    ): Promise<{ readonly notes: readonly string[]; readonly code: string }> => {
+      const adapter = new SnapshotAdapterFactory().build({
+        lanePlans: {
+          listLanePlans: vi.fn(async () => [lanePlan([planLane("lane-ready")])]),
+        },
+        releaseStore: { peekAnyOpenOperation: peek },
+        releaseRoot: RELEASE_ROOT,
+      });
+      const built = buildOrchestratorSnapshot(await adapter.read(), types.isProxy);
+      expect(built.ok).toBe(true);
+      if (!built.ok) {
+        throw new Error("snapshot refused");
+      }
+      const result = evaluateProposals(
+        {
+          proposals: [
+            { kind: "dispatch", lane: "lane-ready", reason: "the lane is ready" },
+          ],
+          snapshot: built.snapshot,
+          mode: "shadow",
+          caps: DEFAULT_ORCHESTRATOR_TICK_CAPS,
+        },
+        types.isProxy,
+      );
+      expect(result.ok).toBe(true);
+      if (!result.ok) {
+        throw new Error("policy refused");
+      }
+      return {
+        notes: built.snapshot.ops?.notes ?? [],
+        code: result.verdicts[0]?.code ?? "missing",
+      };
+    };
+
+    const openRelease = await evaluateDispatch(
+      vi.fn(async ({ action }) =>
+        action === "swap"
+          ? openPeek(isoMinutesBefore(10))
+          : { outcome: "none" as const },
+      ),
+    );
+    expect(releaseNotesOf(openRelease.notes)).toEqual(["release-open:10"]);
+    expect(openRelease.code).toBe("facts-unknown");
+
+    const noRelease = await evaluateDispatch(
+      vi.fn(async () => ({ outcome: "none" as const })),
+    );
+    expect(releaseNotesOf(noRelease.notes)).toEqual([]);
+    expect(noRelease.code).toBe("accepted");
   });
 
   it("lists runs as unavailable when the journal read throws", async () => {
