@@ -5,6 +5,9 @@
  * file. The copy is made with SQLite's own backup, under a `.partial` name, and gets its final
  * name only after the check passed. Old copies are removed only after that.
  *
+ * `copyStateDatabase` makes one such copy at a path the caller names, for a caller that needs
+ * the database beside another file and not in the state directory's own backup folder.
+ *
  * Besides the state database wrapper, this is the one other direct user of the connection that
  * `openStateConnection` returns. It runs no statement of its own on the source.
  */
@@ -50,6 +53,18 @@ export type StateBackupRefusal =
   | 'check-failed'
   | 'backup-folder-invalid';
 
+/** Why one copy of a state database was refused; every refusal is a named code. */
+export type StateDatabaseCopyRefusal =
+  | StateDatabaseReason
+  | 'source-empty'
+  | 'target-exists'
+  | 'copy-failed'
+  | 'check-failed';
+
+export type StateDatabaseCopyResult =
+  | { readonly outcome: 'copied'; readonly records: number }
+  | { readonly outcome: 'refused'; readonly reason: StateDatabaseCopyRefusal };
+
 export type StateDatabaseFileCheck =
   | { readonly ok: true; readonly records: number }
   | { readonly ok: false; readonly reason: StateDatabaseReason | 'check-failed' };
@@ -81,6 +96,16 @@ export interface BackupStateDatabaseOptions extends CheckStateDatabaseDeps {
   readonly loadSqlite?: () => NodeSqlite | null;
   /** Replacement for the delete of one old copy, for tests only. */
   readonly removeOldCopy?: (filePath: string) => void;
+}
+
+/** The options one copy needs: the limit and the clock that judges it. */
+export interface CopyStateDatabaseOptions extends CheckStateDatabaseDeps {
+  /** The longest the copy may take; the default is the backup's own limit. */
+  readonly timeLimitMs?: number;
+  /** The clock the limit is judged at; the default is the process clock. */
+  readonly nowMs?: () => number;
+  /** Replacement for the SQLite module loader, for tests only. */
+  readonly loadSqlite?: () => NodeSqlite | null;
 }
 
 function hasErrno(error: unknown, code: string): boolean {
@@ -161,19 +186,20 @@ function prepareFolder(folder: string): StateBackupRefusal | null {
   return found !== null && found !== 'unknown' && found.isDirectory() ? null : 'backup-folder-invalid';
 }
 
-function createPartial(partial: string): StateBackupRefusal | null {
+/** Creates one copy file exclusively and privately; `null` when it is there. */
+function createExclusiveFile(target: string): 'target-exists' | 'copy-failed' | null {
   try {
-    closeSync(openSync(partial, 'wx', COPY_MODE));
+    closeSync(openSync(target, 'wx', COPY_MODE));
     return null;
   } catch (error) {
     return hasErrno(error, 'EEXIST') ? 'target-exists' : 'copy-failed';
   }
 }
 
-function removePartial(partial: string): void {
+function removeCopyFiles(target: string): void {
   for (const suffix of ['', ...SIDE_SUFFIXES]) {
     try {
-      rmSync(`${partial}${suffix}`, { force: true });
+      rmSync(`${target}${suffix}`, { force: true });
     } catch {
       // The refusal already stands; a file left here is counted as unfinished later.
     }
@@ -188,7 +214,7 @@ async function copyWithin(
   backup: NodeSqlite['backup'],
   source: DatabaseSync,
   target: string,
-  options: BackupStateDatabaseOptions,
+  options: CopyStateDatabaseOptions,
 ): Promise<void> {
   const nowMs = options.nowMs ?? (() => performance.now());
   const deadline = nowMs() + (options.timeLimitMs ?? STATE_BACKUP_TIME_LIMIT_MS);
@@ -254,10 +280,10 @@ async function makeCopy(
     // Saves a whole copy; the link in `giveFinalName` still guards a name taken during the run.
     if (lookUp(final) !== null) return { reason: 'target-exists' };
     const partial = `${final}${PARTIAL_SUFFIX}`;
-    const refused = createPartial(partial);
+    const refused = createExclusiveFile(partial);
     if (refused !== null) return { reason: refused };
     const copied = await fillAndName(backup, source, partial, final, options);
-    if ('reason' in copied) removePartial(partial);
+    if ('reason' in copied) removeCopyFiles(partial);
     return copied;
   } finally {
     closeQuietly(source);
@@ -339,4 +365,66 @@ export async function backupStateDatabase(options: BackupStateDatabaseOptions): 
 
   const retention = removeOldCopies(folder, name, options.removeOldCopy ?? unlinkSync);
   return { outcome: 'backed-up', name, records: copied.records, ...retention };
+}
+
+/** The reason a source cannot be copied, or `null` when it can be opened. */
+function sourceRefusal(source: string): StateDatabaseCopyRefusal | null {
+  const status = lookUp(source);
+  if (status === null) return 'file-missing';
+  // An empty file holds no database: opening it would write its header.
+  if (status !== 'unknown' && status.isFile() && status.size === 0) return 'source-empty';
+  return null;
+}
+
+/**
+ * Copies one state database to another path with SQLite's own backup, so the rows that are
+ * still in the source's side file travel with it. The target is created exclusively and
+ * privately, and the copy is checked before it is answered; a refused copy leaves no target
+ * behind. The source is only read: its rows never change.
+ */
+export async function copyStateDatabase(
+  sourcePath: string,
+  targetPath: string,
+  options: CopyStateDatabaseOptions = {},
+): Promise<StateDatabaseCopyResult> {
+  const source = resolve(sourcePath);
+  const target = resolve(targetPath);
+
+  const refusedSource = sourceRefusal(source);
+  if (refusedSource !== null) return { outcome: 'refused', reason: refusedSource };
+
+  const backup = backupFunctionOf(options.loadSqlite ?? loadNodeSqlite);
+  if (backup === null) return { outcome: 'refused', reason: 'sqlite-missing' };
+
+  let connection: DatabaseSync;
+  try {
+    connection = (options.open ?? openStateConnection)({ filePath: source, create: false });
+  } catch (error) {
+    return {
+      outcome: 'refused',
+      reason: error instanceof StateDatabaseRefusedError ? error.reason : 'copy-failed',
+    };
+  }
+  try {
+    const created = createExclusiveFile(target);
+    if (created !== null) return { outcome: 'refused', reason: created };
+    try {
+      await copyWithin(backup, connection, target, options);
+    } catch {
+      removeCopyFiles(target);
+      return { outcome: 'refused', reason: 'copy-failed' };
+    }
+    const check = checkStateDatabaseFile(target, options);
+    if (!check.ok) {
+      removeCopyFiles(target);
+      return { outcome: 'refused', reason: check.reason };
+    }
+    if (SIDE_SUFFIXES.some((suffix) => lookUp(`${target}${suffix}`) !== null)) {
+      removeCopyFiles(target);
+      return { outcome: 'refused', reason: 'check-failed' };
+    }
+    return { outcome: 'copied', records: check.records };
+  } finally {
+    closeQuietly(connection);
+  }
 }
