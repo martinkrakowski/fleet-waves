@@ -180,7 +180,7 @@ describe('renderPrBody carried minors (GB1)', () => {
     const challenge = result.body.slice(result.body.indexOf('## Challenge this'));
     // The whole section: the frozen paragraph, then exactly one line.
     expect(challenge).toBe(
-      '## Challenge this\n\nRevert with the lane rollback script if wrong.\n- Minor findings not fixed here: 4\n',
+      '## Challenge this\n\nRevert with the lane rollback script if wrong.\n- Minor remarks not fixed here: 4\n',
     );
     for (const absent of ['[minor]', '[nit]', 'src/', '(no path)', ':4', ':9']) {
       expect(result.body).not.toContain(absent);
@@ -200,9 +200,9 @@ describe('renderPrBody carried minors (GB1)', () => {
       }
       return result.body;
     };
-    expect(bodyWith(49).endsWith('\n- Minor findings not fixed here: 49\n')).toBe(true);
-    expect(bodyWith(50).endsWith('\n- Minor findings not fixed here: 50 or more\n')).toBe(true);
-    expect(bodyWith(51).endsWith('\n- Minor findings not fixed here: 50 or more\n')).toBe(true);
+    expect(bodyWith(49).endsWith('\n- Minor remarks not fixed here: 49\n')).toBe(true);
+    expect(bodyWith(50).endsWith('\n- Minor remarks not fixed here: 50 or more\n')).toBe(true);
+    expect(bodyWith(51).endsWith('\n- Minor remarks not fixed here: 50 or more\n')).toBe(true);
   });
 
   it('without carried minors the text is byte for byte the earlier one', () => {
@@ -284,6 +284,6 @@ describe('renderPrBody carried minors (GB1)', () => {
       throw new Error('unreachable: expected ok');
     }
     expect(renderPrBody({ ...baseInput(), carriedMinors }))
-      .toEqual({ ...plain, body: plain.body + '- Minor findings not fixed here: 50 or more\n' });
+      .toEqual({ ...plain, body: plain.body + '- Minor remarks not fixed here: 50 or more\n' });
   });
 });

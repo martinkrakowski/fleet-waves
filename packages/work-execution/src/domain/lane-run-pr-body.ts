@@ -146,7 +146,7 @@ function carriedMinorLines(minors: readonly LaneRunCarriedMinor[]): string[] {
   }
   const count =
     minors.length >= CARRIED_MINORS_CALLER_LIMIT ? `${CARRIED_MINORS_CALLER_LIMIT} or more` : String(minors.length);
-  return [`- Minor findings not fixed here: ${count}`];
+  return [`- Minor remarks not fixed here: ${count}`];
 }
 
 function readFrozenSections(frozen: RenderPrBodyInput['frozen']): LaneRunPrBodyFrozen | null {
