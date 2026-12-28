@@ -55,6 +55,7 @@ import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import { isFixedProtectedPath, pathUnderPrefix } from '../../domain/lane-diff-check.js';
 import { isSyncGeneratedBarrelPath } from '../../domain/lane-run-packages.js';
 import { isSafeConductorBranch } from '../../domain/lane-run-records.js';
+import { readPlainRecordWithOptionalKeys } from '../../domain/plain-record-reads.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { resolvePhysicalPath } from './ResolvePhysicalPath.helper.js';
 import { readCommittedPathCover } from './CommittedPathCover.helper.js';
@@ -566,7 +567,10 @@ function applyPorcelainAttribute(
     if (!line.startsWith('branch refs/heads/')) {
       return null;
     }
-    const rawBranch = line.slice('branch refs/heads/'.length).trim();
+    // The branch name is taken verbatim: git writes it without padding, so a
+    // line with surrounding whitespace is malformed and the whole listing is
+    // unparseable (unknown), never a worktree on a shorter branch name.
+    const rawBranch = line.slice('branch refs/heads/'.length);
     if (rawBranch === '') {
       return null;
     }
@@ -656,6 +660,19 @@ const CHECKOUT_SNAPSHOT_LIMITS = Object.freeze({
 const CHECKOUT_IGNORED_UNTRACKED: ReadonlySet<string> = new Set([
   '.lane/', '.lane/brief.md', '.lane/brief-manifest.json',
 ]);
+/** The request's own required fields; `recordedHost` is the only optional one. */
+const CHECKOUT_REQUEST_REQUIRED: readonly string[] = ['clonePath', 'worktreePath', 'branch', 'expectedHead'];
+/**
+ * The runner block's optional fields. `AttemptRunnerRecord.hostName` is
+ * optional (a legacy alias record names the host in `host` alone) and
+ * `useFreeSeats` is optional too, so an absent field and a field whose value
+ * is an explicit `undefined` mean the same: absent. The domain reads them
+ * that way too (`readPlainRecordWithOptionalKeys` and the relaunch save
+ * input both drop an undefined optional field), so the checkout boundary
+ * accepts the same shape and lets `executorForRecordedHost` resolve the
+ * alias.
+ */
+const CHECKOUT_OPTIONAL_RUNNER_FIELDS: readonly string[] = ['hostName', 'useFreeSeats'];
 
 /** Whether the recorded host block of a checkout request is plain and bounded. */
 function validCheckoutRecordedHost(value: unknown): boolean {
@@ -689,13 +706,81 @@ function validCheckoutRecordedHost(value: unknown): boolean {
 }
 
 /**
+ * Whether a value is an object the sanctioned detector accepts: a Proxy is
+ * refused before any reflection runs, so no trap of a hostile object is ever
+ * consulted.
+ */
+function isNonProxyObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  try {
+    return types.isProxy(value) === false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether one optional runner field is an own enumerable data property whose
+ * value is an explicit `undefined`: the shape an optional field takes when a
+ * caller spells it out and leaves it empty. An accessor is not such a field
+ * (the plain-data snapshot refuses it), so it is never dropped.
+ */
+function isEmptyOptionalRunnerField(host: Record<string, unknown>, key: string): boolean {
+  const descriptor = Object.getOwnPropertyDescriptor(host, key);
+  return descriptor !== undefined
+    && descriptor.enumerable === true
+    && descriptor.get === undefined
+    && descriptor.set === undefined
+    && descriptor.value === undefined;
+}
+
+/**
+ * The request with the runner block's optional fields that carry an explicit
+ * `undefined` removed. The plain-data snapshot refuses an undefined value
+ * anywhere in the tree, but the runner block's optional fields are optional
+ * in value as well as in presence, so the block is copied through the
+ * domain's own plain-record reader (no getter runs) before the snapshot
+ * decides every other question about the request. A request the reader does
+ * not accept is passed on unchanged: the snapshot refuses it as before.
+ */
+function checkoutRequestForSnapshot(request: unknown): unknown {
+  if (!isNonProxyObject(request)) {
+    return request;
+  }
+  const fields = readPlainRecordWithOptionalKeys(request, CHECKOUT_REQUEST_REQUIRED, ['recordedHost']);
+  if (fields === null) {
+    return request;
+  }
+  const host = fields['recordedHost'];
+  if (!isNonProxyObject(host)) {
+    return fields;
+  }
+  const hostFields = readPlainRecordWithOptionalKeys(
+    host,
+    CHECKOUT_RECORDED_HOST_REQUIRED,
+    CHECKOUT_OPTIONAL_RUNNER_FIELDS,
+  );
+  if (hostFields === null) {
+    return fields;
+  }
+  for (const key of CHECKOUT_OPTIONAL_RUNNER_FIELDS) {
+    if (hostFields[key] === undefined && isEmptyOptionalRunnerField(host, key)) {
+      delete hostFields[key];
+    }
+  }
+  return { ...fields, recordedHost: hostFields };
+}
+
+/**
  * The single hostile-input snapshot and validation of one
  * `checkoutExistingBranchWorktree` request. Every refusal returns null (the
  * caller answers `refused/invalid-request` without running a command), never
  * throws and never echoes an input value.
  */
 function snapshotCheckoutRequest(request: unknown): CheckoutExistingBranchWorktreeRequest | null {
-  const snap = snapshotPlainData(request, types.isProxy, CHECKOUT_SNAPSHOT_LIMITS);
+  const snap = snapshotPlainData(checkoutRequestForSnapshot(request), types.isProxy, CHECKOUT_SNAPSHOT_LIMITS);
   if (!snap.ok || snap.value === null || typeof snap.value !== 'object' || Array.isArray(snap.value)) {
     return null;
   }
@@ -703,7 +788,7 @@ function snapshotCheckoutRequest(request: unknown): CheckoutExistingBranchWorktr
   if (Object.keys(record).some((key) => !CHECKOUT_REQUEST_KEYS.has(key))) {
     return null;
   }
-  const requiredKeys: readonly string[] = ['clonePath', 'worktreePath', 'branch', 'expectedHead'];
+  const requiredKeys: readonly string[] = CHECKOUT_REQUEST_REQUIRED;
   if (requiredKeys.some((key) => !Object.hasOwn(record, key))) {
     return null;
   }
@@ -727,9 +812,14 @@ function snapshotCheckoutRequest(request: unknown): CheckoutExistingBranchWorktr
   return record as unknown as CheckoutExistingBranchWorktreeRequest;
 }
 
-/** Whether one listed worktree path names the requested path or its physical form. */
-function checkoutPathMatches(listedPath: string, worktreePath: string, physicalPath: string | null): boolean {
-  return listedPath === worktreePath || (physicalPath !== null && listedPath === physicalPath);
+/**
+ * Whether one listed worktree path names the requested path or its physical
+ * form. The physical form keeps the requested path's own last component (see
+ * `physicalRequestedWorktreePath`), so a symlink to another registered
+ * worktree never matches that worktree's listed entry.
+ */
+function checkoutPathMatches(listedPath: string, worktreePath: string, physicalForm: string | null): boolean {
+  return listedPath === worktreePath || (physicalForm !== null && listedPath === physicalForm);
 }
 
 /** Whether every parsed worktree entry carries the schema the checkout relies on. */
@@ -759,22 +849,65 @@ function isCloneOrInsideClone(physicalPath: string | null, clonePath: string, ph
   return false;
 }
 
-/** True when the porcelain status carries any line other than the ignored untracked lane artifacts. */
-function checkoutStatusHasOtherChanges(stdout: string): boolean {
-  for (const rawLine of stdout.split('\n')) {
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-    if (line === '') {
-      continue;
-    }
-    if (
-      line.slice(0, 2) === '??' &&
-      CHECKOUT_IGNORED_UNTRACKED.has(unquotePorcelainPath(line.slice(3)))
-    ) {
-      continue;
-    }
-    return true;
+/**
+ * The physical form of the requested worktree path: the physical path of its
+ * parent directory with its own last component kept. A symlinked parent (the
+ * macOS `/var` → `/private/var` case) still names the requested worktree,
+ * while a symlinked last component stays the requested path, so a link to
+ * another registered worktree never matches that worktree's listed entry.
+ * Null when the parent cannot be resolved.
+ */
+async function physicalRequestedWorktreePath(
+  executor: CommandExecutorPort,
+  worktreePath: string,
+): Promise<string | null> {
+  const physicalParent = await resolvePhysicalPath(executor, path.dirname(worktreePath), GIT_TIMEOUT_MS);
+  if (physicalParent === null) {
+    return null;
   }
-  return false;
+  return path.join(physicalParent, path.basename(worktreePath));
+}
+
+/** One porcelain status line: two status columns, a space and a path. */
+const CHECKOUT_STATUS_LINE = /^[ MADRCU?!T][ MADRCU?!T] .+$/;
+
+/** Whether one porcelain status line names an ignored untracked lane artifact. */
+function isIgnoredLaneUntracked(line: string): boolean {
+  return (
+    line.slice(0, 2) === '??' &&
+    CHECKOUT_IGNORED_UNTRACKED.has(unquotePorcelainPath(line.slice(3)))
+  );
+}
+
+/**
+ * The porcelain status of one worktree. Only an exactly empty answer is
+ * clean; every line of a nonempty answer must be a porcelain status record,
+ * or the answer is malformed and the status is unknown. A padded answer
+ * (`"\n"`, `" \n"`) is malformed output, never a clean worktree.
+ */
+function parseCheckoutStatus(
+  stdout: string,
+  allowLaneUntracked: boolean,
+): 'clean' | 'dirty' | 'unknown' {
+  if (stdout === '') {
+    return 'clean';
+  }
+  const lines = stdout.split('\n');
+  if (lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+  let other = false;
+  for (const rawLine of lines) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (!CHECKOUT_STATUS_LINE.test(line)) {
+      return 'unknown';
+    }
+    if (allowLaneUntracked && isIgnoredLaneUntracked(line)) {
+      continue;
+    }
+    other = true;
+  }
+  return other ? 'dirty' : 'clean';
 }
 
 /** The outcome of resolving one worktree path in the clone's `worktree list`. */
@@ -2607,10 +2740,7 @@ export class WorkspaceAdapter implements WorkspacePort {
     if (run.exitCode === null || run.error !== undefined || run.exitCode !== 0) {
       return 'unknown';
     }
-    const dirty = allowLaneUntracked
-      ? checkoutStatusHasOtherChanges(run.stdout)
-      : run.stdout.trim() !== '';
-    return dirty ? 'dirty' : 'clean';
+    return parseCheckoutStatus(run.stdout, allowLaneUntracked);
   }
 
   /** Checkout step: the outcome of a listed entry that matches the requested path. */
@@ -2680,9 +2810,13 @@ export class WorkspaceAdapter implements WorkspacePort {
     if (headRun.stdout.trim() !== expectedHead) {
       return { outcome: 'refused', reason: 'head-mismatch' };
     }
-    return statusRun.stdout.trim() === ''
-      ? { outcome: 'prepared' }
-      : { outcome: 'refused', reason: 'worktree-dirty' };
+    const status = parseCheckoutStatus(statusRun.stdout, false);
+    if (status === 'unknown') {
+      return { outcome: 'unknown' };
+    }
+    return status === 'dirty'
+      ? { outcome: 'refused', reason: 'worktree-dirty' }
+      : { outcome: 'prepared' };
   }
 
   /** Checkout step: the one `worktree add` write; null when it succeeded. */
@@ -2746,8 +2880,9 @@ export class WorkspaceAdapter implements WorkspacePort {
       if (isCloneOrInsideClone(physicalWorktreePath, clonePath, physicalClonePath)) {
         return { outcome: 'refused', reason: 'path-exists-other' };
       }
+      const physicalRequested = await physicalRequestedWorktreePath(executor, worktreePath);
       const matching = listed.find((entry) =>
-        checkoutPathMatches(entry.path, worktreePath, physicalWorktreePath),
+        checkoutPathMatches(entry.path, worktreePath, physicalRequested),
       );
       if (matching !== undefined) {
         return this.checkoutListedEntryOutcome(executor, matching, worktreePath, branch, expectedHead);

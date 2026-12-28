@@ -466,6 +466,11 @@ describe('WorkspaceAdapter.checkoutExistingBranchWorktree', () => {
       (fixture) =>
         `worktree ${fixture.clonePath}\nHEAD ${fixture.head}\nbranch refs/heads/main\n\n` +
         `worktree ${fixture.worktreePath}\nHEAD ${fixture.head}\nbranch refs/remotes/origin/${BRANCH}\n`,
+      // A padded branch line is malformed: the branch name is never trimmed,
+      // so the listing does not parse and the answer is unknown.
+      (fixture) =>
+        `worktree ${fixture.clonePath}\nHEAD ${fixture.head}\nbranch refs/heads/main\n\n` +
+        `worktree ${fixture.worktreePath}\nHEAD ${fixture.head}\nbranch refs/heads/${BRANCH} \n`,
     ];
     for (const buildList of listBuilders) {
       const fixture = makeFixture();
@@ -496,6 +501,104 @@ describe('WorkspaceAdapter.checkoutExistingBranchWorktree', () => {
     expect(result).toEqual({ outcome: 'refused', reason: 'path-exists-other' });
     expect(worktreeAddCalls(fixture)).toHaveLength(0);
     expect(git(fixture.clonePath, ['rev-parse', '--abbrev-ref', 'HEAD'])).toBe(BRANCH);
+    expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
+  });
+
+  it('accepts a legacy alias runner block without a host name and routes it to the host resolver', async () => {
+    const fixture = makeFixture();
+    const routed: unknown[] = [];
+    const adapter = new WorkspaceAdapter({
+      executorForRecordedHost: (recorded) => {
+        routed.push(recorded);
+        return { ok: true, executor: fixture.recording };
+      },
+    });
+    // `hostName` is optional: a legacy alias record names the host in `host`
+    // alone, and resolving that alias is the host resolver's work.
+    const legacyHost = {
+      kind: 'opencode' as const,
+      remotePort: 4099,
+      host: 'lane-host',
+      agent: 'lane',
+      model: 'test-model',
+      variant: null,
+    };
+    const withoutHostName = await adapter.checkoutExistingBranchWorktree({
+      ...validRequest(fixture),
+      recordedHost: legacyHost,
+    });
+    expect(withoutHostName).toEqual({ outcome: 'prepared' });
+    expect(routed).toHaveLength(1);
+    expect(routed[0]).toEqual(legacyHost);
+    expect(git(fixture.worktreePath, ['rev-parse', 'HEAD'])).toBe(fixture.head);
+
+    // The same block with the optional host name spelled out and left empty
+    // is the same shape — absent, not refused — and it reaches the resolver
+    // as well.
+    const second = makeFixture();
+    const secondRouted: unknown[] = [];
+    const secondAdapter = new WorkspaceAdapter({
+      executorForRecordedHost: (recorded) => {
+        secondRouted.push(recorded);
+        return { ok: true, executor: second.recording };
+      },
+    });
+    const withEmptyHostName = await secondAdapter.checkoutExistingBranchWorktree({
+      ...validRequest(second),
+      recordedHost: { ...legacyHost, hostName: undefined },
+    });
+    expect(withEmptyHostName).toEqual({ outcome: 'prepared' });
+    expect(secondRouted).toHaveLength(1);
+    expect(secondRouted[0]).toEqual(legacyHost);
+    expect(git(second.worktreePath, ['rev-parse', 'HEAD'])).toBe(second.head);
+  });
+
+  it('returns unknown when the post-add porcelain status is malformed and refuses a dirty one', async () => {
+    for (const malformed of ['\n', ' \n', 'not a porcelain status line\n']) {
+      const fixture = makeFixture();
+      fixture.recording.overrideWith((argv) =>
+        isGitCall(argv) && gitArgsOf(argv).includes('status')
+          ? { signal: null, stdout: malformed, stderr: '', exitCode: 0 }
+          : undefined,
+      );
+      expect(await fixture.adapter.checkoutExistingBranchWorktree(validRequest(fixture))).toEqual({
+        outcome: 'unknown',
+      });
+      expect(worktreeAddCalls(fixture)).toHaveLength(1);
+    }
+
+    // A real porcelain record is dirty, not malformed.
+    const dirty = makeFixture();
+    dirty.recording.overrideWith((argv) =>
+      isGitCall(argv) && gitArgsOf(argv).includes('status')
+        ? { signal: null, stdout: '?? stray.txt\n', stderr: '', exitCode: 0 }
+        : undefined,
+    );
+    expect(await dirty.adapter.checkoutExistingBranchWorktree(validRequest(dirty))).toEqual({
+      outcome: 'refused',
+      reason: 'worktree-dirty',
+    });
+    expect(worktreeAddCalls(dirty)).toHaveLength(1);
+  });
+
+  it('refuses path-exists-other when the requested path is a symlink to another registered worktree', async () => {
+    const fixture = makeFixture();
+    const otherPath = path.join(fixture.worktreeRoot, 'other');
+    git(fixture.clonePath, ['worktree', 'add', '-q', otherPath, BRANCH]);
+    const linkPath = path.join(fixture.root, 'lane-link');
+    fs.symlinkSync(otherPath, linkPath, 'dir');
+
+    // The link points at a worktree that already holds the requested branch
+    // at the requested head, but it is not the requested path: that worktree
+    // is never reused.
+    const result = await fixture.adapter.checkoutExistingBranchWorktree({
+      ...validRequest(fixture),
+      worktreePath: linkPath,
+    });
+    expect(result).toEqual({ outcome: 'refused', reason: 'path-exists-other' });
+    expect(worktreeAddCalls(fixture)).toHaveLength(0);
+    expect(git(otherPath, ['rev-parse', 'HEAD'])).toBe(fixture.head);
+    expect(git(otherPath, ['symbolic-ref', '--short', 'HEAD'])).toBe(BRANCH);
     expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
   });
 
