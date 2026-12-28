@@ -617,6 +617,7 @@ export function buildLiveConductorDriver(
   // PF3: each port below runs its calls in a named phase of the pass timing.
   const passRecorder = new PassPhaseRecorder();
   const advance = new AdvanceLaneRunUseCase({
+    ...(execution.readLateStart === undefined ? {} : { readLateStart: execution.readLateStart }),
     parkCauses: (entries, runId, round) => parkCausesOf(entries, runId, round, types.isProxy),
     runRepo: conductor.laneRunRepository,
     runJournal: passRunJournal,
