@@ -7,6 +7,7 @@
  */
 import type { FleetCliRuntime } from './composition.js';
 import type { ConductorCliOptions } from './conductor.js';
+import { agyJobRunCommand } from './conductor-agy-job.js';
 import { closeWorkOrderCommand } from './conductor-close-work-order.js';
 import { drainCheckCommand } from './conductor-drain-check.js';
 import { haltLiftIfCommand } from './conductor-halt-lift.js';
@@ -45,6 +46,19 @@ export interface ConductorSubcommand {
 }
 
 export const CONDUCTOR_SUBCOMMANDS: readonly ConductorSubcommand[] = [
+  {
+    name: 'agy-job',
+    usage: ['fleet-v2 conductor agy-job run --job <abs dir> --digest <sha256>'],
+    help: `conductor agy-job run is the body of one detached agy job, started by the job launcher and
+by nothing else: it reads one job request on stdin, refuses unless it is the process the
+launcher recorded in the job directory and the request matches the digest and names that
+directory, runs the blocking start of the agy host the request names, passes a stop request
+to the same runner and records the outcome with the guard checks in the job's result file.
+It takes no conductor lock and writes no run record. It exits 0 when a result was written
+for an accepted request, 1 when the request or the job directory was refused or no result
+could be written, and 2 on a usage error.`,
+    run: (argv, io, runtime, options) => agyJobRunCommand(argv, io, runtime, options),
+  },
   {
     name: 'close-work-order',
     usage: ['fleet-v2 conductor close-work-order --work-order-id <id> --pr <n> --merge-sha <sha> [--bind-external] --yes'],

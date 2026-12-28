@@ -10,9 +10,10 @@
  * `unreadable`, never a guess.
  */
 
-import type { RecordOwnerItemPort, ResolveOwnerItemPort } from '@fleet/operator-coordination';
+import type { RecordOwnerItemPort, ResolveOwnerItemPort, ResolveOwnerItemRequest } from '@fleet/operator-coordination';
 
 import type {
+  ObservePullRequestItemRequest,
   OpenDecisionItemRequest,
   OpenDecisionItemResult,
   OwnerItemsWritePort,
@@ -73,18 +74,33 @@ export class OwnerItemsWriteAdapter implements OwnerItemsWritePort {
   }
 
   async resolvePlanDecision(request: ResolvePlanDecisionRequest): Promise<ResolvePlanDecisionResult> {
-    const resolveOwnerItem = this.delegate?.resolveOwnerItem;
-    if (!resolveOwnerItem) {
-      return { outcome: 'refused', code: 'not-configured', reason: 'no owner-item resolver is bound' };
-    }
-    const delegateRequest = {
+    return this.resolve({
       action: 'plan-decision',
       projectId: request.projectId,
       planId: request.planId,
       decisionId: request.decisionId,
       outcome: request.outcome,
       planRevision: request.planRevision,
-    };
+    });
+  }
+
+  async observePullRequest(request: ObservePullRequestItemRequest): Promise<ResolvePlanDecisionResult> {
+    return this.resolve({
+      action: 'observe-pr',
+      projectId: request.projectId,
+      repository: request.repository,
+      number: request.number,
+      state: request.state,
+      source: 'forge-observation',
+      observedAtIso: request.observedAtIso,
+    });
+  }
+
+  private async resolve(delegateRequest: ResolveOwnerItemRequest): Promise<ResolvePlanDecisionResult> {
+    const resolveOwnerItem = this.delegate?.resolveOwnerItem;
+    if (!resolveOwnerItem) {
+      return { outcome: 'refused', code: 'not-configured', reason: 'no owner-item resolver is bound' };
+    }
     try {
       const answer = await resolveOwnerItem(delegateRequest, this.actor);
       if (answer.outcome === 'resolved' || answer.outcome === 'unchanged' || answer.outcome === 'not-found') {

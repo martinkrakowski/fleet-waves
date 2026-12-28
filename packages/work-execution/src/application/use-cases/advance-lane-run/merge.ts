@@ -4,13 +4,13 @@ import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in
 import type { ExecuteAuthorizedForgeActionResult, ExecuteAuthorizedForgeActionRequest } from '../../ports/in/ExecuteAuthorizedForgeActionPort.in-port.js';
 import type { CiStatePort } from '../../ports/out/CiStatePort.out-port.js';
 import type { ConductorForgeGrantResult } from '../../ports/out/ConductorForgeGrantPort.out-port.js';
-import type { ForgeReadPort, PullRequestRef, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
+import type { ForgeReadPort, PullRequestRef, PullRequestSnapshot, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
 import type { ForgeAncestryPort } from '../../ports/out/ForgeAncestryPort.out-port.js';
 import type { ReviewRequestPort, FindReviewReceiptResult, FindLatestReceiptOfKindResult } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
-import { conductedOpenPullRequestTitle } from '../../../domain/held-work-order.js';
+import { conductedOpenPullRequestTitle, screenRepoRelativePath } from '../../../domain/held-work-order.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
-import { laneRunJournalStopFacts } from '../../../domain/lane-run-journal.js';
+import { laneRunJournalPendingIntent, laneRunJournalStopFacts } from '../../../domain/lane-run-journal.js';
 import { matchLaneRunBaseBranch, resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { pullRequestTierLabel } from '../../../domain/pull-request-tier-label.js';
 import { head12Of, LANE_RUN_MAX_RETRY, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
@@ -19,6 +19,7 @@ import { renderPrBody } from '../../../domain/lane-run-pr-body.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import { decideStoredReviewOutcome } from '../../../domain/stored-review-outcome.js';
+import { laneRunMergeEnqueueFact } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { preMergeOutcomeOf } from '../../../domain/pre-merge-outcome.js';
@@ -33,8 +34,9 @@ import { runFollowUpsOf } from './run-follow-ups.js';
 import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, PHASED_RERUN_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
 import { isCiCoveredSuite } from '../../../domain/gate-phases.js';
 import { ACCEPTANCE_REFUSAL_DETAILS, CI_OWED_DETAIL } from '../../../domain/park-causes.js';
-import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun, hasUnreadableGateRow, storedDetailOf } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
+import { conductedRunnerOf } from './conducted-host.js';
 import { normalizeWorkOrderRepository, recordPullRequestLink } from '../ExecuteAuthorizedForgeActionUseCase.use-case.js';
 
 /** The `acceptance-rejected` detail of a head whose slow gate phase failed (GATEPHASE). */
@@ -106,6 +108,13 @@ export interface AcceptanceFacts {
     readonly mergedConfirmed?: boolean;
     /** With `mergedConfirmed`: whether the PR carries the newest collected head. */
     readonly carry?: 'carried' | 'answered-false' | 'unavailable';
+    /**
+     * The forge confirmed by this pass's reads that the PR was closed without a merge:
+     * a close at least five minutes before the pass, at the run's own branch and base,
+     * not a fork's, and still closed on a fresh read before the decision. The read's
+     * age replaces any stored "seen twice" state.
+     */
+    readonly closedConfirmed?: boolean;
   } | null;
   readonly merge: MergeFacts;
 }
@@ -113,6 +122,8 @@ export interface AcceptanceFacts {
 /** The PR read kept for the merge facts: the decider's `pr` plus the snapshot's merge state. */
 interface PrReadResult {
   readonly pr: AcceptanceFacts['pr'];
+  /** The forge's own snapshot of the same read; null whenever `pr` is. */
+  readonly snapshot: PullRequestSnapshot | null;
 }
 
 /** The key's final (non-ambiguous) result, or null when it has none. */
@@ -737,17 +748,17 @@ async function prFactOf(
   try {
     const read = await port.readPullRequest({ ref });
     if (read.outcome !== 'found') {
-      return { pr: null };
+      return { pr: null, snapshot: null };
     }
     const head12 = head12Of(read.pullRequest.headSha);
     if (head12 === null) {
-      return { pr: null };
+      return { pr: null, snapshot: null };
     }
     if (expectedHeadRef !== null && read.pullRequest.headRef !== expectedHeadRef) {
-      return { pr: null };
+      return { pr: null, snapshot: null };
     }
     if (read.pullRequest.state === 'merged' && read.pullRequest.baseRef !== expectedBaseBranch) {
-      return { pr: null };
+      return { pr: null, snapshot: null };
     }
     let containsLaneHead = head12 === laneHead12;
     if (!containsLaneHead && read.pullRequest.state === 'merged' && ancestry !== undefined && laneHeadSha !== null) {
@@ -759,9 +770,10 @@ async function prFactOf(
     }
     return {
       pr: { state: read.pullRequest.state, head12, headSha: read.pullRequest.headSha, baseRef: read.pullRequest.baseRef, containsLaneHead },
+      snapshot: read.pullRequest,
     };
   } catch {
-    return { pr: null };
+    return { pr: null, snapshot: null };
   }
 }
 
@@ -784,6 +796,77 @@ function passTimeMsOf(ctx: AdvanceStepContext): number | null {
   const nowIso = (ctx as { readonly nowIso?: unknown }).nowIso;
   const nowMs = typeof nowIso === 'string' ? Date.parse(nowIso) : Number.NaN;
   return Number.isFinite(nowMs) ? nowMs : null;
+}
+
+/** A close this much older than the pass is confirmed; a younger one may still be undone. */
+const CLOSED_CONFIRM_AGE_MS = 5 * 60_000;
+
+/**
+ * Whether one read confirms the pull request was closed unmerged: `closed`, no
+ * merge time, a parseable close time at least five minutes before the pass, the
+ * run's own head and base branch, and not a fork's. Anything else — a young or
+ * unreadable close, another branch, base or repository, no pass time — is not
+ * confirmed.
+ */
+function closedConfirmedOf(pull: PullRequestSnapshot, nowMs: number, branchName: string, baseBranch: string): boolean {
+  if (
+    pull.state !== 'closed' ||
+    pull.mergedAtIso !== null ||
+    pull.headRef !== branchName ||
+    pull.baseRef !== baseBranch ||
+    pull.isCrossRepository
+  ) {
+    return false;
+  }
+  const closedMs = Date.parse(pull.closedAtIso ?? '');
+  return Number.isFinite(closedMs) && nowMs - closedMs >= CLOSED_CONFIRM_AGE_MS;
+}
+
+/**
+ * The ref of the confirming read: the very pull request the first read found,
+ * by its number. A branch lookup names the pull request the forge picks for
+ * that branch, and that pick may be another one than the first read made; the
+ * number names exactly one pull request, so the confirming read always answers
+ * about the pull request whose close is in question.
+ */
+function confirmRefOf(ref: PullRequestRef, snapshot: PullRequestSnapshot | null): PullRequestRef {
+  if (ref.kind === 'number' || snapshot === null) {
+    return ref;
+  }
+  return { kind: 'number', number: snapshot.number };
+}
+
+/**
+ * Whether two reads answered about the same pull request. A confirmation is
+ * about the pull request the first read found; an answer about another one
+ * (whatever the forge names for the same branch) confirms nothing.
+ */
+function samePullRequest(first: PullRequestSnapshot | null, second: PullRequestSnapshot | null): boolean {
+  return first !== null && second !== null && first.number === second.number;
+}
+
+/**
+ * Whether this pass is in the one place the decider would end a merging run on
+ * a confirmed close: an unread `premerge` or `merge-enqueue` intent whose queue
+ * entry did not already merge the head.
+ */
+function closedStopIsPending(
+  state: LaneRunStateValue,
+  entries: readonly LaneRunJournalEntryRecord[],
+  record: LaneRunRecord,
+  head12: string | null,
+): boolean {
+  if (state !== 'merging') {
+    return false;
+  }
+  const pending = laneRunJournalPendingIntent(entries, record.runId);
+  if (pending === null || pending.reconciliation !== 'unread') {
+    return false;
+  }
+  if (pending.step !== 'premerge' && pending.step !== 'merge-enqueue') {
+    return false;
+  }
+  return laneRunMergeEnqueueFact(entries, record.runId, record.round, head12) !== 'merged';
 }
 
 /**
@@ -962,18 +1045,82 @@ function acceptUnknownRetryOf(
   return null;
 }
 
-/** The package root of a path (`packages/x`, `apps/x`), or the path itself: a failure inside the lane's own package is the lane's. */
-function packageRootOf(path: string): string {
-  const parts = path.split('/');
-  return (parts[0] === 'packages' || parts[0] === 'apps') && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : path;
+/** The longest lane diff the retry decision reads; a longer list counts as unreadable. */
+const MAX_LANE_DIFF_PATHS = 10_000;
+
+/**
+ * The changed paths when the answer is a whole list, else null. Paths are compared exactly, so each must be in its plain
+ * repository-relative form. An empty list is refused too: a lane with a commit always has a changed file.
+ */
+function wholePathListOf(answer: unknown): readonly string[] | null {
+  if (!Array.isArray(answer) || answer.length === 0 || answer.length > MAX_LANE_DIFF_PATHS) {
+    return null;
+  }
+  // A copy without holes: `every` would skip them.
+  const paths: readonly unknown[] = Array.from(answer);
+  return paths.every((path): path is string => typeof path === 'string' && screenRepoRelativePath(path) === path) ? paths : null;
+}
+
+/** Whether a stored gate row of the attempt's head contradicts itself about its failing files, so that one may be missing. */
+function hasContradictoryFileList(
+  journal: Awaited<ReturnType<NonNullable<AdvanceStepContext['deps']['executionJournal']>['listJournalEntriesForAttempt']>>,
+  attemptId: string,
+  headCommit: string,
+): boolean {
+  return journal.some((entry) => {
+    if (entry.action !== 'accept' || entry.attemptId !== attemptId || !entry.id.startsWith(`${attemptId}:accept:${headCommit}`)) {
+      return false;
+    }
+    const { failingFiles, failingFile, truncated } = storedDetailOf(entry) ?? {};
+    const listed: readonly unknown[] | null = Array.isArray(failingFiles) ? failingFiles : null;
+    return (
+      (failingFiles !== undefined && listed === null) ||
+      (failingFile !== undefined && failingFile !== null && listed?.includes(failingFile) !== true) ||
+      (truncated !== undefined && truncated !== false && (truncated !== true || listed === null))
+    );
+  });
 }
 
 /**
- * SLOWGATE: the accept retry ordinal for the slow gate phase, or null. Read from the journal alone, except for the one
+ * The lane's whole diff between the run's FIRST attempt's base (a fix round's own base covers only that
+ * round) and the latest attempt's head, read through the latest attempt's recorded host. Undefined when
+ * `readChangedPaths` is not wired; null when anything of it is missing, malformed or cannot be read, which the caller
+ * treats as unknown and never retries on.
+ */
+async function laneDiffOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+): Promise<readonly string[] | null | undefined> {
+  const port = ctx.deps.artifactPort;
+  if (port.readChangedPaths === undefined) {
+    return undefined;
+  }
+  const read = port.readChangedPaths.bind(port);
+  const firstId = record.attemptIds[0];
+  const head = latest.artifacts?.headCommit ?? null;
+  const host = conductedRunnerOf(latest);
+  if (firstId === undefined || head === null || host === null) {
+    return null;
+  }
+  const first = await ctx.deps.attemptRepo.findAttemptById(firstId);
+  if (first === null || first.id !== firstId || head12Of(first.baseCommit) === null) {
+    return null;
+  }
+  try {
+    return wholePathListOf(await read(latest.worktreePath, first.baseCommit, head, host));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The accept retry ordinal for the slow gate phase, or null. Read from the journal alone, except for the one
  * question a failure needs answered: does it name a file of the lane? The latest accept result at the head must be the
- * slow-gate rejection or the slow-gate unknown. A real failure is retried once, only when every failing file the gate
- * named lies outside the lane's owned paths and outside the packages those paths belong to; a failure that names no
- * file is retried once too, and one that cannot be read is never retried (it goes to the fix round as before).
+ * slow-gate rejection or the slow-gate unknown. A real failure is retried once, only when no failing file the gate
+ * named is one of the lane's owned paths and no failing file lies in the lane's own diff since its first attempt's
+ * base; a failure that names no file is retried once too, and one that cannot be read — an unreadable gate row, a cut
+ * short file list, or an unreadable diff — is never retried (it goes to the fix round as before).
  * An infrastructure answer is retried up to `SLOW_GATE_INFRA_RETRIES` times without using up that one retry. Once those
  * are spent the run parks, and a resume since the last answer gives one more run; never past `LANE_RUN_MAX_RETRY`.
  */
@@ -1023,27 +1170,43 @@ async function slowGateRetryOf(
   if (await suitesInCiOf(ctx, record)) {
     return null;
   }
-  // A fix round that changed nothing at this head after failures only in unowned tests: run it once more.
-  if ((await unownedSlowRerunOf(ctx, record, entries, latest)) !== null) {
-    return acceptIntentsAtHead;
-  }
   try {
+    // A fix round that changed nothing at this head after failures only in unowned tests: run it once more — unless
+    // one of its reported files is the lane's own change, or the lane's diff cannot be read.
+    const rerun = await unownedSlowRerunOf(ctx, record, entries, latest);
+    if (rerun !== null) {
+      const rerunDiff = await laneDiffOf(ctx, record, latest);
+      if (rerunDiff === null || (rerunDiff !== undefined && rerun.some((report) => isOwnedPath(report.file, rerunDiff)))) {
+        return null;
+      }
+      return acceptIntentsAtHead;
+    }
     const workOrder = await ctx.deps.workOrderRepo.findWorkOrderById(record.workOrderId);
     if (workOrder === null) {
       return null;
     }
     const owned = [...workOrder.ownedPaths];
-    const roots = new Set(owned.map(packageRootOf));
     const journal = await ctx.deps.executionJournal.listJournalEntriesForAttempt(latest.id);
     const failing = nonPassingGatePredicatesOf(journal, latest.id, latest.artifacts.headCommit);
     if (failing.length === 0) {
       return null;
     }
-    for (const predicate of failing) {
-      for (const file of predicate.failingFiles ?? []) {
-        if (isOwnedPath(file, owned) || roots.has(packageRootOf(file))) {
-          return null;
-        }
+    // A file that is not listed may be the lane's own, so a cut short list or an unreadable row never retries.
+    if (failing.some((predicate) => predicate.failingFilesTruncated === true)) {
+      return null;
+    }
+    const { headCommit } = latest.artifacts;
+    if (hasUnreadableGateRow(journal, latest.id, headCommit) || hasContradictoryFileList(journal, latest.id, headCommit)) {
+      return null;
+    }
+    const files = failing.flatMap((predicate) => predicate.failingFiles ?? []);
+    const diff = files.length === 0 ? undefined : await laneDiffOf(ctx, record, latest);
+    for (const file of files) {
+      if (isOwnedPath(file, owned)) {
+        return null;
+      }
+      if (diff !== undefined && (diff === null || isOwnedPath(file, diff))) {
+        return null;
       }
     }
     return acceptIntentsAtHead;
@@ -1142,6 +1305,44 @@ export async function acceptanceFactsOf(
       resolveLaneRunBaseBranch(record),
     );
     pr = prRead.pr;
+    // The close confirmation: this pass's own read, at the run's own branch and
+    // base, of a close old enough that no undo is expected. Nothing prevents a
+    // reopen at any age, so before the decider may end the run on that snapshot
+    // a second read must confirm that the very same pull request is still
+    // closed; a reopen, another pull request or any other answer leaves the
+    // fact unconfirmed. Anything else leaves the fact absent and the rules as
+    // today.
+    const nowMs = passTimeMsOf(ctx);
+    const readPull = prRead.pr;
+    const branchName = branchRefOf(record, latest).branchName;
+    const baseBranch = resolveLaneRunBaseBranch(record);
+    const closedCandidate =
+      readPull !== null &&
+      readPull.state === 'closed' &&
+      nowMs !== null &&
+      prRead.snapshot !== null &&
+      closedConfirmedOf(prRead.snapshot, nowMs, branchName, baseBranch);
+    if (closedCandidate && closedStopIsPending(state, entries, record, head12)) {
+      const freshRead = await prFactOf(
+        ctx.deps.forgeRead,
+        confirmRefOf(ref, prRead.snapshot),
+        head12,
+        latest.artifacts.headCommit,
+        ctx.deps.forgeAncestry,
+        baseBranch,
+      );
+      if (freshRead.pr !== null) {
+        pr = freshRead.pr;
+        if (
+          freshRead.pr.state === 'closed' &&
+          freshRead.snapshot !== null &&
+          samePullRequest(prRead.snapshot, freshRead.snapshot) &&
+          closedConfirmedOf(freshRead.snapshot, nowMs, branchName, baseBranch)
+        ) {
+          pr = { ...freshRead.pr, closedConfirmed: true };
+        }
+      }
+    }
   }
   // CG1: any parked run, with or without a recorded PR number, reads its PR —
   // by number when one is recorded, else by the run's own branch; the lookup

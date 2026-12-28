@@ -14,6 +14,7 @@ import { AGY_SECURITY_TEXT_VERSION } from './agy-security.js';
 import { isCanonicalBase64Of32Bytes, readOwnerSection } from './owner.js';
 
 import type {
+  AlertsPolicy,
   AutoMergePolicy,
   BoardPolicySection,
   ChainStep,
@@ -126,6 +127,7 @@ import {
   SEAT_CONTEXT_TOKENS_BOUNDS,
   UNIT_SIZE_BOUNDS,
 } from './policy.js';
+import { readAlertsPolicyBlock } from './alerts-policy.js';
 import { readSentinelPolicyBlock } from './sentinel-policy.js';
 import { appendAll, hasUnknownKeys, isPlainRecord, readOwnDataProperty } from './policy-read.js';
 import {
@@ -2779,6 +2781,7 @@ function parseV2Policy(
   const daemon = parseMergeDaemonPolicy(section, errors, warnings);
   const unitSize = parseUnitSizePolicy(section, errors);
   const dispatch = parseDispatchPolicy(section, errors);
+  const alerts: AlertsPolicy | undefined = parsePolicyBlock(section, 'alerts', readAlertsPolicyBlock, errors);
   return {
     ...(forbiddenRoutes !== undefined ? { forbiddenRoutes } : {}),
     ...(providerBudgets !== undefined ? { providerBudgets } : {}),
@@ -2796,6 +2799,7 @@ function parseV2Policy(
     ...(daemon !== undefined ? { daemon } : {}),
     ...(unitSize !== undefined ? { unitSize } : {}),
     ...(dispatch !== undefined ? { dispatch } : {}),
+    ...(alerts !== undefined ? { alerts } : {}),
   };
 }
 

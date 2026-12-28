@@ -12,7 +12,7 @@ export interface MergeQueueEnqueueCommand {
   readonly pullRequest: number;
   readonly headOid: string;
   readonly tier: number;
-  readonly enqueuedBy: 'conductor' | 'cli';
+  readonly enqueuedBy: 'conductor' | 'cli' | 'adopt';
   readonly runId: string | null;
   readonly entryId: string;
   readonly successorEntryId: string;

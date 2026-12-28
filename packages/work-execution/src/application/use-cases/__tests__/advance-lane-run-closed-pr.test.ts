@@ -1,0 +1,272 @@
+// A close the pass's own pull request read confirms — old enough, at the run's own branch and base, not a fork's —
+// sets `closedConfirmed`; anything else, a failed or throwing read included, sets no fact and the run stays as it is.
+
+import { describe, expect, it } from 'vitest';
+
+import type { AttemptRecord, CollectedAttemptArtifacts } from '../../../domain/execution-records.js';
+import { LaneRun } from '../../../domain/entities/LaneRun.js';
+import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
+import { laneRunConductEntry, laneRunIntentEntry } from '../../../domain/lane-run-step-facts.js';
+import type { PullRequestRef, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
+import type { StopAttemptRequest } from '../../ports/in/StopAttemptPort.in-port.js';
+import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
+import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
+import { AttemptRepositoryAdapter } from '../../../infrastructure/adapters/AttemptRepositoryAdapter.adapter.js';
+import { ExecutionJournalAdapter } from '../../../infrastructure/adapters/ExecutionJournalAdapter.adapter.js';
+import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
+import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
+
+const RUN_ID = 'run-01JB0000000000000000000000';
+const NOW = '2026-10-27T10:00:00.000Z';
+const LATER = '2026-10-27T10:01:00.000Z';
+const OLD_CLOSE = '2026-10-27T09:50:00.000Z';
+const LEASE_UNTIL = '2026-10-27T10:05:00.000Z';
+const HOLDER = 'driver';
+const COMMIT = 'a'.repeat(40);
+const HEAD12 = HEAD_12_OF_COMMIT();
+const WORKTREE = '/tmp/opencode/wo-example-1/wt-example-1';
+
+function HEAD_12_OF_COMMIT(): string {
+  return COMMIT.slice(0, 12);
+}
+
+const BASE_RECORD = {
+  version: 1,
+  runId: RUN_ID,
+  workOrderId: 'wo-example-1',
+  tier: 2,
+  seatPlanRef: 'a'.repeat(64),
+  cursors: { 'first-pass': 0, fix: null, review: null },
+  round: 0,
+  attemptIds: ['attempt-example-1'],
+  prNumber: null,
+  parked: null,
+  parkCount: 0,
+  lease: null,
+  revision: 1,
+  runPolicyRevision: 'policy-example-1',
+};
+
+const SEAT_PLAN = {
+  version: 1 as const,
+  'first-pass': [{ id: 'fp-1', model: 'model-example-1', tool: 'opencode' }],
+  fix: [{ id: 'fx-1', model: 'model-example-1', tool: 'opencode' }],
+  review: [],
+};
+
+const SEAT_SELECTION = {
+  role: 'first-pass' as const,
+  seatIndex: 0,
+  seatId: 'fp-1',
+  model: 'model-example-1',
+  tool: 'opencode',
+  variant: null,
+  agent: null,
+};
+
+const COLLECTED_ARTIFACTS: CollectedAttemptArtifacts = {
+  headCommit: COMMIT,
+  commitsSinceBase: [COMMIT],
+  collectedArtifactPaths: [],
+  notes: 'present',
+};
+
+function collectedAttempt(): AttemptRecord {
+  return {
+    id: 'attempt-example-1',
+    workOrderId: 'wo-example-1',
+    kind: 'initial',
+    fixNumber: 0,
+    priorAttemptId: null,
+    worktreePath: WORKTREE,
+    baseCommit: COMMIT,
+    state: 'collected',
+    outcome: null,
+    briefDigest: 'c'.repeat(64),
+    briefPackagePath: '.lane/brief-package',
+    sessionId: null,
+    completionReceipt: null,
+    artifacts: COLLECTED_ARTIFACTS,
+    runner: {
+      kind: 'opencode',
+      remotePort: 4166,
+      host: 'lane-alias-example',
+      hostName: 'lane-host-example',
+      agent: null,
+      model: null,
+      variant: null,
+    },
+    seatPlan: SEAT_PLAN,
+    seatSelection: SEAT_SELECTION,
+    stopReason: 'none',
+    createdAtIso: NOW,
+    updatedAtIso: NOW,
+  };
+}
+
+function runRecord(): LaneRunRecord {
+  const result = LaneRun.create({ ...BASE_RECORD });
+  expect(result.success).toBe(true);
+  if (!result.success) {
+    throw new Error('fixture must be a valid LaneRun record');
+  }
+  return result.value.toRecord();
+}
+
+/** A closed pull request at the run's own branch and base; every override makes it a close the read cannot confirm. */
+function closedRead(overrides: Record<string, unknown> = {}): ReadPullRequestResult {
+  return {
+    outcome: 'found',
+    pullRequest: {
+      number: 9, state: 'closed', mergeState: 'clean', headSha: COMMIT, headRef: 'wt-example-1', isCrossRepository: false,
+      headRepositoryOwner: 'example-owner', baseRef: 'main', mergedAtIso: null, closedAtIso: OLD_CLOSE, mergeCommitSha: null,
+      ...overrides,
+    },
+  };
+}
+
+async function makeWorld(options: {
+  read?: ReadPullRequestResult | 'throw';
+  reads?: readonly (ReadPullRequestResult | 'throw')[];
+  readByRef?: (ref: PullRequestRef) => ReadPullRequestResult | 'throw';
+} = {}) {
+  const runRepo = new LaneRunRepositoryAdapter();
+  const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
+  const attemptRepo = new AttemptRepositoryAdapter();
+  const stats = { reads: [] as ReadPullRequestResult[], refs: [] as PullRequestRef[], stops: [] as StopAttemptRequest[] };
+  let readIndex = 0;
+  const deps: AdvanceLaneRunDependencies = {
+    runRepo, runJournal, attemptRepo, executionJournal: new ExecutionJournalAdapter(),
+    artifactPort: { readBriefManifest: async () => null, verifyArtifactManifest: async () => ({ outcome: 'missing' }) as never },
+    reconcileAttempt: { reconcileAttempt: async () => ({ outcome: 'refused', reason: 'not used' }) },
+    admission: { admit: async () => ({ outcome: 'admitted' }) },
+    newUlid: (() => {
+      let minted = 0;
+      return () => '01JB00000000000000000000' + String((minted += 1)).padStart(2, '0');
+    })(),
+    forgeRead: {
+      readPullRequest: async (request) => {
+        const queued = options.reads?.[readIndex] ?? options.read ?? closedRead();
+        const read = options.readByRef === undefined ? queued : options.readByRef(request.ref);
+        readIndex += 1;
+        stats.refs.push(request.ref);
+        if (read === 'throw') {
+          stats.reads.push({ outcome: 'unavailable', reason: 'thrown' });
+          throw new Error('forge unavailable');
+        }
+        stats.reads.push(read);
+        return read;
+      },
+      isConfigured: () => true,
+      listOpenPullRequestsByBase: async () => ({ outcome: 'unavailable' as const, reason: 'not-used' }),
+    },
+    stopAttempt: {
+      stopAttempt: async (request) => {
+        stats.stops.push(request);
+        const stored = await attemptRepo.findAttemptById(request.attemptId);
+        const ended = { ...(stored as AttemptRecord), state: 'ended' as const, revision: (stored?.revision ?? 0) + 1 };
+        await attemptRepo.saveAttempt(ended);
+        return { outcome: 'terminated', attempt: ended, receipt: {} as never, capacityReleased: true };
+      },
+    },
+  };
+  return { runRepo, runJournal, attemptRepo, stats, deps };
+}
+
+type World = Awaited<ReturnType<typeof makeWorld>>;
+
+/** One run in `merging` whose collected attempt holds the head and whose `premerge` intent has no result yet. */
+async function addMergingRunWithOpenPremerge(world: World): Promise<string> {
+  expect((await world.runRepo.create(runRecord())).outcome).toBe('saved');
+  expect(
+    (await world.runRepo.acquireLease(RUN_ID, { holderId: HOLDER, observedFence: 0, leaseUntilIso: LEASE_UNTIL, nowIso: NOW })).outcome,
+  ).toBe('saved');
+  await world.attemptRepo.saveAttempt(collectedAttempt());
+  expect((await world.runJournal.append(laneRunConductEntry(world.deps.newUlid(), RUN_ID, 'merging', NOW))).outcome).toBe('appended');
+  expect(
+    (await world.runJournal.append(laneRunIntentEntry(world.deps.newUlid(), RUN_ID, `${RUN_ID}/r0/premerge@${HEAD12}`, null, NOW))).outcome,
+  ).toBe('appended');
+  return RUN_ID;
+}
+
+const advance = (world: World, nowIso: string = LATER) =>
+  new AdvanceLaneRunUseCase(world.deps).advanceLaneRun({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso });
+
+describe('a merging run whose pull request was closed unmerged', () => {
+  it('ends a merging run with an open premerge intent when its pull request is confirmed closed', async () => {
+    const world = await makeWorld();
+    await addMergingRunWithOpenPremerge(world);
+    expect(await advance(world)).toMatchObject({ outcome: 'entered', state: 'stopped' });
+    expect(world.stats.reads).toHaveLength(2);
+    expect(world.stats.stops).toEqual([]);
+  });
+
+  it('does not stop when the pull request reopens after the closed read', async () => {
+    const reopened = closedRead({ state: 'open', mergedAtIso: null, closedAtIso: null });
+    const world = await makeWorld({ reads: [closedRead(), reopened] });
+    await addMergingRunWithOpenPremerge(world);
+    const result = await advance(world);
+    expect(world.stats.reads).toHaveLength(2);
+    expect(result).not.toMatchObject({ outcome: 'entered', state: 'stopped' });
+  });
+
+  it('confirms the close on the very pull request the first read found', async () => {
+    // A legacy run has no recorded pull request number: the first read looks
+    // the pull request up by branch. The confirming read asks for that pull
+    // request itself, so the forge cannot answer about another one.
+    const world = await makeWorld();
+    await addMergingRunWithOpenPremerge(world);
+    expect(await advance(world)).toMatchObject({ outcome: 'entered', state: 'stopped' });
+    expect(world.stats.refs).toEqual([
+      { kind: 'branch', branchName: 'wt-example-1' },
+      { kind: 'number', number: 9 },
+    ]);
+  });
+
+  it('keeps reconciling when the pull request reopened before the confirming read', async () => {
+    const reopened = closedRead({ state: 'open', mergedAtIso: null, closedAtIso: null });
+    const world = await makeWorld({ readByRef: (ref) => (ref.kind === 'number' ? reopened : closedRead()) });
+    await addMergingRunWithOpenPremerge(world);
+    const result = await advance(world);
+    expect(world.stats.reads).toHaveLength(2);
+    expect(result).not.toMatchObject({ outcome: 'entered', state: 'stopped' });
+  });
+
+  it('keeps reconciling when the confirming read answers about another pull request', async () => {
+    const world = await makeWorld({ readByRef: (ref) => (ref.kind === 'number' ? closedRead({ number: 10 }) : closedRead()) });
+    await addMergingRunWithOpenPremerge(world);
+    const result = await advance(world);
+    expect(world.stats.reads).toHaveLength(2);
+    expect(result).not.toMatchObject({ outcome: 'entered', state: 'stopped' });
+  });
+
+  it('keeps reconciling while the close is young or its time is unreadable', async () => {
+    for (const closedAtIso of [LATER, null, 'not-a-time']) {
+      const world = await makeWorld({ read: closedRead({ closedAtIso }) });
+      await addMergingRunWithOpenPremerge(world);
+      const result = await advance(world);
+      expect(world.stats.reads).toHaveLength(1);
+      expect(result).not.toMatchObject({ outcome: 'entered', state: 'stopped' });
+    }
+  });
+
+  it('does not confirm a close of another branch, base or repository', async () => {
+    for (const read of [
+      closedRead({ headRef: 'other-branch' }),
+      closedRead({ baseRef: 'release' }),
+      closedRead({ isCrossRepository: true }),
+    ]) {
+      const world = await makeWorld({ read });
+      await addMergingRunWithOpenPremerge(world);
+      expect(await advance(world)).not.toMatchObject({ outcome: 'entered', state: 'stopped' });
+    }
+  });
+
+  it('keeps reconciling when the pull request cannot be read', async () => {
+    const world = await makeWorld({ read: 'throw' });
+    await addMergingRunWithOpenPremerge(world);
+    const result = await advance(world);
+    expect(world.stats.reads).toHaveLength(1);
+    expect(result.outcome).not.toBe('entered');
+  });
+});

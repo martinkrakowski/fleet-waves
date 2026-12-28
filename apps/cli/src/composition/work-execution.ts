@@ -69,6 +69,7 @@ import {
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   LaneUsageLogFileAdapter,
+  LandAdoptionFileRepositoryAdapter,
   LegacyTrainStateReadAdapter,
   ListMergeQueueUseCase,
   ListUnregisteredProjectsUseCase,
@@ -111,6 +112,8 @@ import {
   type GatherSeatSelectionRequest,
   type PreviewSeatSelectionDependencies,
   withStopAuthorityEvents,
+  ForgeObservationRepositoryAdapter,
+  RecordForgeObservationUseCase,
   type AttemptArtifactAdapter,
   type AttemptRecord,
   AttemptRepositoryAdapter,
@@ -359,6 +362,7 @@ function readOnlyProfileRead(coordination: FleetCliRuntime['coordination']) {
       const profile = listed.profiles.find((entry) => entry.projectId === projectId);
       return profile === undefined ? { outcome: 'not-found' } : { outcome: 'found', profile };
     },
+    list: (request) => coordination.listProjectProfilesReadOnly.listProjectProfiles(request),
   });
 }
 
@@ -869,12 +873,23 @@ export function composeExecution(input: ComposeExecutionInput) {
   const killallTrainPause = enqueueDurable
     ? new KillallTrainPauseAdapter({ stateDir, readOnly: true })
     : new KillallTrainPauseAdapter();
+  // The live-adoption guard reads one record per accepted spelling of the
+  // command's repository; it never writes or quarantines an adoption file.
+  // Without a durable state directory the store stays in-memory.
+  const landAdoptions = enqueueDurable
+    ? new LandAdoptionFileRepositoryAdapter({ stateDir, readOnly: true, isProxy: types.isProxy })
+    : new LandAdoptionFileRepositoryAdapter({ isProxy: types.isProxy });
   const enqueueMerge = new EnqueueMergeUseCase({
     queue: mergeQueueRepository,
     halt: conductorHalt,
     killallHalt,
     killallTrainPause,
     isProxy: types.isProxy,
+    adoptions: {
+      store: landAdoptions,
+      // The full SHA-256 of one `owner/repo` spelling, as `landRepositoryDigest` in conductor-land-ports.ts.
+      repositoryDigest: (spelling) => createHash('sha256').update(spelling).digest('hex'),
+    },
   });
   const listMergeQueue = new ListMergeQueueUseCase({ queue: mergeQueueRepository });
   const legacyTrainState = new LegacyTrainStateReadAdapter();
@@ -940,6 +955,20 @@ export function composeExecution(input: ComposeExecutionInput) {
   // WB5b: a completed merge saves its record (merge-records.json) beside the
   // other work-execution stores; without it `merge-pr` refuses.
   const mergeRecordRepository = new MergeRecordRepositoryAdapter({ stateDir });
+  // Bound in forge mode `github` only, as every other forge-read consumer is.
+  const recordForgeObservation =
+    forgeMode === 'github'
+      ? new RecordForgeObservationUseCase({
+          forgeRead,
+          observations: new ForgeObservationRepositoryAdapter({ stateDir }),
+          mergeRecords: mergeRecordRepository,
+          links: lanePlanRepository,
+          ownerItems: ownerItemsWrite,
+          profiles: readOnlyProfileRead(coordination),
+          isProxy: types.isProxy,
+          nowIso: () => new Date().toISOString(),
+        })
+      : undefined;
   // Fix prepare and dispatch only read the lane runs and their journal (a normalized collect refusal
   // excuses an ended sibling), so both stores are opened read-only.
   // Without a durable stateDir the conductor's in-memory stores are the only place a refusal is recorded,
@@ -1102,6 +1131,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     commitSeatSelection,
     executionJournal,
     mergeRecordRepository,
+    ...(recordForgeObservation === undefined ? {} : { recordForgeObservation }),
     workspace,
     savedEdits: new WorktreeRecreateAdapter({
       executorForRecordedHost: (recorded) => executorForHost.executorForRecordedHost(recorded),

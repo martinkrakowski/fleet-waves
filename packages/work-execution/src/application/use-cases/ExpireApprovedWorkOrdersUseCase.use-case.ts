@@ -57,6 +57,11 @@ export interface ExpireApprovedWorkOrdersDependencies {
   /** Order ids already noticed as waiting; share one set across passes to keep the notice once per order. */
   readonly waitNoticed?: Set<string>;
   /**
+   * Default `false`. When `true`, the `work-order-expired` attention item is not raised: the order is
+   * still released and the journal entry still written, with the same idempotency marker.
+   */
+  readonly suppressExpiredAttentionItem?: boolean;
+  /**
    * The critical section starts use (the admission serializer). Absent: the work runs directly.
    * `busy` (the lock was not taken) means no expiry this pass.
    */
@@ -69,6 +74,18 @@ export type ExpireApprovedWorkOrdersResult =
 
 const RAISED = new Set(['raised', 'refreshed', 'reopened']);
 
+/**
+ * Reads the optional suppression switch once. A present value must be a boolean; any other runtime value is a
+ * malformed dependency and is refused before the use case can release an order or raise an attention item.
+ */
+function validatedSuppressExpiredAttentionItem(deps: ExpireApprovedWorkOrdersDependencies): boolean {
+  const value = deps.suppressExpiredAttentionItem;
+  if (value !== undefined && typeof value !== 'boolean') {
+    throw new TypeError('ExpireApprovedWorkOrdersDependencies.suppressExpiredAttentionItem must be a boolean');
+  }
+  return value ?? false;
+}
+
 function isTerminalRun(state: LaneRunStateValue): boolean {
   return (LANE_RUN_TERMINAL_STATES as readonly LaneRunStateValue[]).includes(state);
 }
@@ -77,8 +94,10 @@ export class ExpireApprovedWorkOrdersUseCase {
   /** Orders whose notice is confirmed journalled: each stopped order is checked once per instance. */
   private readonly reconciledIds = new Set<string>();
   private readonly waitNoticed: Set<string>;
+  private readonly suppressExpiredAttentionItem: boolean;
 
   constructor(private readonly deps: ExpireApprovedWorkOrdersDependencies) {
+    this.suppressExpiredAttentionItem = validatedSuppressExpiredAttentionItem(deps);
     this.waitNoticed = deps.waitNoticed ?? new Set<string>();
   }
 
@@ -273,19 +292,21 @@ export class ExpireApprovedWorkOrdersUseCase {
   /** Raises the keyed attention item, then (last, as the idempotency marker) journals; false when the item was refused. */
   private async notify(order: WorkOrderRecord): Promise<boolean> {
     try {
-      const raised = await this.deps.recordAttentionItem(
-        {
-          projectId: order.projectId,
-          kind: 'work-order-expired',
-          subject: { kind: 'work-order', ref: order.id },
-          workOrderId: order.id,
-          summary: `approved work order released after ${this.deps.ttlMinutes} minutes with no run`,
-        },
-        'work-execution',
-      );
-      const outcome = (raised as { readonly outcome?: unknown } | null)?.outcome;
-      if (typeof outcome !== 'string' || !RAISED.has(outcome)) {
-        return false;
+      if (!this.suppressExpiredAttentionItem) {
+        const raised = await this.deps.recordAttentionItem(
+          {
+            projectId: order.projectId,
+            kind: 'work-order-expired',
+            subject: { kind: 'work-order', ref: order.id },
+            workOrderId: order.id,
+            summary: `approved work order released after ${this.deps.ttlMinutes} minutes with no run`,
+          },
+          'work-execution',
+        );
+        const outcome = (raised as { readonly outcome?: unknown } | null)?.outcome;
+        if (typeof outcome !== 'string' || !RAISED.has(outcome)) {
+          return false;
+        }
       }
       const entry: ActionJournalEntryRecord = {
         id: `work-order-expired:${order.id}`,

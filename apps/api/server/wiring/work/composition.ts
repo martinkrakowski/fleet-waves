@@ -116,6 +116,7 @@ import {
   PreviewSeatSelectionUseCase,
   ReadOrchestratorTicksUseCase,
   ReadOwnerTodoUseCase,
+  ReadReaperSummaryUseCase,
   ReadWorkBoardUseCase,
   ReadSeatAssignmentsUseCase,
   ReadSeatCatalogUseCase,
@@ -180,8 +181,9 @@ export interface WorkComposition {
   watchLaneRun: Pick<WatchLaneRunUseCase, "watchLaneRun" | "execute">;
   // GET /v1/runs/passes: the recorded conductor pass traces (VZ6)
   listConductorPasses: ListConductorPassesUseCase;
-  // GET /v1/reaper/findings: the bounded list of open findings
+  // GET /v1/reaper/findings: the bounded list of open findings and its summary
   listReaperFindings: ListReaperFindingsUseCase;
+  readReaperSummary: ReadReaperSummaryUseCase;
   listAttemptJournal: ListAttemptJournalUseCase;
   // GET /v1/attempts/:id/tail: session events; without it only the journal is streamed
   laneSessionEvents?: LaneSessionEventPort;
@@ -467,6 +469,7 @@ function unconfiguredWorkComposition(): WorkComposition {
     watchLaneRun: new WatchLaneRunUseCase(),
     listConductorPasses: new ListConductorPassesUseCase(),
     listReaperFindings: new ListReaperFindingsUseCase(),
+    readReaperSummary: new ReadReaperSummaryUseCase(),
     listAttemptJournal: new ListAttemptJournalUseCase(),
     probeProject: new ProbeProjectUseCase(),
     probeLimiter: new ProbeLimiter(),
@@ -911,6 +914,11 @@ export function createConfiguredWorkComposition(
     };
   };
 
+  // Both reaper reads share one findings adapter; the store has no read-only mode to ask for.
+  const reaperFindings = hasDurableStateDir
+    ? new ReaperFindingRepositoryAdapter({ stateDir: stateDir as string })
+    : new InMemoryReaperFindingRepositoryAdapter();
+
   return {
     installation: options?.installation,
     ...(runnerHost !== undefined ? { runnerHost } : {}),
@@ -1005,10 +1013,12 @@ export function createConfiguredWorkComposition(
     watchLaneRun: new WatchLaneRunUseCase({ streamTail, isProxy: types.isProxy }),
     listConductorPasses: new ListConductorPassesUseCase({ passTrace: conductorPassTrace }),
     listReaperFindings: new ListReaperFindingsUseCase({
-      // The list only reads; the store has no read-only mode to ask for.
-      findings: hasDurableStateDir
-        ? new ReaperFindingRepositoryAdapter({ stateDir: stateDir as string })
-        : new InMemoryReaperFindingRepositoryAdapter(),
+      findings: reaperFindings,
+      isProxy: types.isProxy,
+    }),
+    readReaperSummary: new ReadReaperSummaryUseCase({
+      findings: reaperFindings,
+      journal: laneRunJournal,
       isProxy: types.isProxy,
     }),
     listAttemptJournal: new ListAttemptJournalUseCase({ attemptRepo, journal }),

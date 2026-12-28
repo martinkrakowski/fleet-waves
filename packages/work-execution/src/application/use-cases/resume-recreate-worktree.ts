@@ -1,21 +1,26 @@
 /**
- * GCPARK1b: recreate a parked run's released worktree before a resume or a fix
- * round conducts on it. The release fact is the newest `worktree-released/v1`
- * entry of the run's attempts; its identity is journalled as a
- * `worktree-recreate/v1` intent before the first workspace mutation and as a
- * completion only after the dependencies are installed, so a fact is recreated
- * at most once and an interrupted recreate is never repeated.
+ * Recreate a parked run's released worktree before a resume or a fix round conducts on it.
+ * The release fact is the newest `worktree-released/v1` entry of the run's attempts; its identity
+ * is journalled as a `worktree-recreate/v1` intent before the first workspace mutation and as a
+ * completion only after the dependencies are installed, so a fact is recreated at most once.
  *
- * Operator recovery for an unfinished intent: every later resume or fix round of the run refuses
- * `recreate-intent-unfinished` and calls no workspace method, whichever release fact is newest.
- * The operator inspects the worktree and the saved patch of the fact the intent names (its
- * `worktree-recreate/v1` detail), finishes or discards the recreate by hand, then appends the
- * matching `phase=completed` entry for that fact; nothing here retries or clears an intent.
+ * A later resume may finish an intent cut short when exactly one intent of the run is open, it
+ * names that newest fact and its entry time is more than 60 minutes old. It appends one
+ * `worktree-recreate-finish/v1` claim before any workspace step, adopts or creates the worktree,
+ * repeats the patch and install steps in their idempotent form, and writes no second intent.
+ * A step that refuses, throws or times out leaves the intent open; nothing is removed or
+ * overwritten, and the worktree, the branch and every saved patch are kept.
  *
- * Concurrency: the intent entry id is deterministic per release fact, so the journal's id
- * uniqueness (`DuplicateJournalEntryError`) rejects a second concurrent intent, which refuses
- * `recreate-intent-unfinished` before any workspace mutation. Resume and fix rounds also run
- * serialised under the conductor lock.
+ * Operator recovery when finishing refuses: first copy out any edits the saved patch lacks,
+ * then run `git worktree remove --force` (`-f -f` when the worktree is locked), so the next
+ * resume starts from an empty path. After three tries finish by hand and append the matching
+ * `phase=completed` entry for that fact. Keep that hand-appended `phase=completed` entry when
+ * two intents are open or the open intent does not name the newest fact. Do not delete the
+ * folder by hand.
+ *
+ * Concurrency: intent and claim entry ids are deterministic, so the journal's id uniqueness
+ * (`DuplicateJournalEntryError`) rejects a second concurrent pass before any workspace mutation.
+ * Resume and fix rounds also run serialised under the conductor lock.
  *
  * Never throws: every outbound call runs under a deadline and a `try/catch`,
  * every workspace answer is read once through `snapshotPlainData`, and every
@@ -28,14 +33,21 @@ import type { ActionJournalEntryRecord, AttemptRunnerRecord } from '../../domain
 import { runnerHasHostName } from '../../domain/execution-records.js';
 import {
   PARK_RELEASE_MAX_PATCH_SIBLINGS,
+  WORKTREE_RECREATE_FINISH_MAX_TRIES,
+  WORKTREE_RECREATE_FINISH_MIN_AGE_MS,
   formatWorktreeRecreateDetail,
+  formatWorktreeRecreateFinishDetail,
+  isZonedInstant,
   latestWorktreeReleasedFactOf,
+  openWorktreeRecreateIntentOf,
   snapshotWorktreeJournal,
   unfinishedWorktreeRecreateOf,
   unfinishedWorktreeReleaseOf,
+  worktreeRecreateFinishClaimsOf,
+  worktreeRecreateNamesFact,
   worktreeRecreateStateOfItems,
 } from '../../domain/park-release.js';
-import type { WorktreeRecreateRefusalReason, WorktreeReleasedFact } from '../../domain/park-release.js';
+import type { WorktreeRecreateFinishClaim, WorktreeRecreateIntentEntry, WorktreeRecreateRefusalReason, WorktreeReleasedFact } from '../../domain/park-release.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import { DuplicateJournalEntryError } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
@@ -55,7 +67,11 @@ export interface ResumeRecreateWorkspace {
     readonly branchName: string;
     readonly recordedHost: AttemptRunnerRecord;
   }): Promise<{ readonly outcome: 'read'; readonly headSha: string | null } | { readonly outcome: 'unknown'; readonly reason: string }>;
-  /** Create the worktree at `worktreePath` on `branchName`, at `expectedHead`, never moving the ref. */
+  /**
+   * Create the worktree at `worktreePath` on `branchName`, at `expectedHead`, never moving the ref.
+   * With `adoptExisting`, an existing linked worktree of this clone on that branch at that commit is
+   * adopted and the answer says whether its status lists nothing.
+   */
   createWorktreeFromRef?(request: {
     readonly clonePath: string;
     readonly worktreeRoot: string;
@@ -63,7 +79,8 @@ export interface ResumeRecreateWorkspace {
     readonly branchName: string;
     readonly expectedHead: string;
     readonly recordedHost: AttemptRunnerRecord;
-  }): Promise<{ readonly outcome: 'recreated' } | { readonly outcome: 'refused'; readonly reason: string } | { readonly outcome: 'unknown'; readonly reason: string }>;
+    readonly adoptExisting?: true;
+  }): Promise<{ readonly outcome: 'recreated'; readonly clean?: boolean } | { readonly outcome: 'refused'; readonly reason: string } | { readonly outcome: 'unknown'; readonly reason: string }>;
   /** Create a new worktree on a new branch starting at `startCommit`, leaving an existing branch untouched. */
   createWorktreeOnNewBranch?(request: {
     readonly clonePath: string;
@@ -75,6 +92,12 @@ export interface ResumeRecreateWorkspace {
   }): Promise<{ readonly outcome: 'created' } | { readonly outcome: 'refused'; readonly reason: string } | { readonly outcome: 'unknown'; readonly reason: string }>;
   /** Apply the saved patch of uncommitted edits to the recreated worktree. */
   applySavedPatch?(request: {
+    readonly worktreePath: string;
+    readonly patchPath: string;
+    readonly recordedHost: AttemptRunnerRecord;
+  }): Promise<{ readonly outcome: 'applied' } | { readonly outcome: 'refused'; readonly reason: string } | { readonly outcome: 'unknown'; readonly reason: string }>;
+  /** Repeatable form of applySavedPatch: a tree that already holds the patch is left as it is. */
+  ensureSavedPatch?(request: {
     readonly worktreePath: string;
     readonly patchPath: string;
     readonly recordedHost: AttemptRunnerRecord;
@@ -157,6 +180,16 @@ export async function recreateReleasedWorktree(
   }
 }
 
+/** What the steps of one recreating pass share. */
+interface RecreatePass {
+  readonly deps: ResumeRecreateDependencies;
+  readonly run: ResumeRecreateRun;
+  readonly fact: WorktreeReleasedFact;
+  readonly nowIso: string;
+  readonly limit: number;
+  readonly wsLimit: number;
+}
+
 async function recreate(
   deps: ResumeRecreateDependencies,
   run: ResumeRecreateRun,
@@ -185,11 +218,18 @@ async function recreate(
     return refuse(latest.reason);
   }
   const fact = latest.fact;
-  const gate = recreateStateGate(journal, fact);
-  if (gate !== null) {
-    return gate;
+  const gate = recreateStateGate(journal, fact, nowIso);
+  const pass: RecreatePass = { deps, run, fact, nowIso, limit, wsLimit };
+  if (gate === null) {
+    return beginRecreate(pass);
   }
-  const ws = configuredWorkspace(deps.workspace, fact);
+  return gate.kind === 'finish' ? finishRecreate(pass, journal, gate.intent) : gate;
+}
+
+/** The first recreate of a release fact: every check, the intent, the workspace steps, the completion. */
+async function beginRecreate(pass: RecreatePass): Promise<RecreateReleasedWorktreeResult> {
+  const { deps, run, fact, nowIso, limit, wsLimit } = pass;
+  const ws = configuredWorkspace(deps.workspace, fact, 'first');
   if (ws === null) {
     return refuse('not-configured');
   }
@@ -234,35 +274,147 @@ async function readRunJournal(deps: ResumeRecreateDependencies, run: ResumeRecre
   return journal;
 }
 
-/** A refusal (or the consumed-fact answer) from the recreate records of the run, else null to go on. */
-function recreateStateGate(journal: readonly unknown[], fact: WorktreeReleasedFact): RecreateReleasedWorktreeResult | null {
+type FinishGate = { readonly kind: 'finish'; readonly intent: WorktreeRecreateIntentEntry };
+
+/** A refusal, the consumed-fact answer, a finishing intent, or null to start a first recreate. */
+function recreateStateGate(
+  journal: readonly unknown[],
+  fact: WorktreeReleasedFact,
+  nowIso: string,
+): RecreateReleasedWorktreeResult | FinishGate | null {
   const unfinished = unfinishedWorktreeRecreateOf(journal, fact.runId);
   if (unfinished === 'refused') {
     return refuse('record-malformed');
   }
-  if (unfinished) {
+  if (!unfinished) {
+    const state = worktreeRecreateStateOfItems(journal, fact);
+    if (state === 'refused') {
+      return refuse('record-malformed');
+    }
+    return state === 'completed' ? NOT_RELEASED : null;
+  }
+  const open = openWorktreeRecreateIntentOf(journal, fact.runId);
+  if (open.kind === 'refused') {
+    return refuse(open.reason === 'record-malformed' ? 'record-malformed' : 'recreate-intent-unfinished');
+  }
+  if (
+    open.kind === 'none' ||
+    !worktreeRecreateNamesFact(open.intent.record, fact) ||
+    !isZonedInstant(nowIso) ||
+    Date.parse(nowIso) - Date.parse(open.intent.recordedAtIso) <= WORKTREE_RECREATE_FINISH_MIN_AGE_MS
+  ) {
     return refuse('recreate-intent-unfinished');
   }
-  const state = worktreeRecreateStateOfItems(journal, fact);
-  if (state === 'refused') {
-    return refuse('record-malformed');
+  return { kind: 'finish', intent: open.intent };
+}
+
+/** Finish an open recreate after its claim is journalled; the intent stays open unless completion is journalled. */
+async function finishRecreate(
+  pass: RecreatePass,
+  journal: readonly unknown[],
+  intent: WorktreeRecreateIntentEntry,
+): Promise<RecreateReleasedWorktreeResult> {
+  const { deps, run, fact, nowIso, limit, wsLimit } = pass;
+  const ws = configuredWorkspace(deps.workspace, fact, 'finish');
+  if (ws === null) {
+    return refuse('not-configured');
   }
-  return state === 'completed' ? NOT_RELEASED : null;
+  const scope = await loadScope(deps, run, fact, limit);
+  if (scope.kind === 'refused') {
+    return scope;
+  }
+  const claim = await journalFinishClaim(pass, scope, journal, intent);
+  if (claim !== null) {
+    return refuse(claim);
+  }
+  const contained = await checkContainment(deps, ws, scope, fact, wsLimit);
+  if (contained !== null) {
+    return contained;
+  }
+  const head = await checkRefHead(deps, ws, scope, fact, wsLimit);
+  if (head !== null) {
+    return head;
+  }
+  const mutated = await mutateWorktreeAgain(deps, ws, scope, fact, wsLimit);
+  if (mutated !== null) {
+    return mutated;
+  }
+  const completed = await journalRecreate(deps, limit, 'completed', fact, scope.workOrderId, scope.attemptBaseCommit, nowIso);
+  return completed !== null ? refuse(completed) : { kind: 'recreated', fact };
+}
+
+/** The next try number after the claims of `intent` (already read as a whole sequence), or null when the tries are used or it is too early. */
+function nextFinishTry(
+  intent: WorktreeRecreateIntentEntry,
+  claims: readonly WorktreeRecreateFinishClaim[],
+  nowIso: string,
+): number | null {
+  if (claims.length >= WORKTREE_RECREATE_FINISH_MAX_TRIES) {
+    return null;
+  }
+  const previousIso = claims.at(-1)?.recordedAtIso ?? intent.recordedAtIso;
+  return Date.parse(nowIso) - Date.parse(previousIso) >= WORKTREE_RECREATE_FINISH_MIN_AGE_MS ? claims.length + 1 : null;
+}
+
+/** Append the claim of the next try for `intent`; a duplicate id means another pass was faster. */
+async function journalFinishClaim(
+  { deps, fact, nowIso, limit }: RecreatePass,
+  scope: Scope,
+  journal: readonly unknown[],
+  intent: WorktreeRecreateIntentEntry,
+): Promise<WorktreeRecreateRefusalReason | null> {
+  const claims = worktreeRecreateFinishClaimsOf(journal, intent);
+  if (claims.kind === 'refused') {
+    return claims.reason === 'record-malformed' ? 'record-malformed' : 'recreate-intent-unfinished';
+  }
+  const next = nextFinishTry(intent, claims.kind === 'none' ? [] : claims.claims, nowIso);
+  if (next === null) {
+    return 'recreate-intent-unfinished';
+  }
+  const detail = formatWorktreeRecreateFinishDetail(next, fact);
+  if (detail === null) {
+    return 'record-malformed';
+  }
+  const entry: ActionJournalEntryRecord = {
+    id: intent.entryId + ':finish:' + String(next),
+    attemptId: fact.attemptId,
+    workOrderId: scope.workOrderId,
+    action: 'collect',
+    baseCommit: scope.attemptBaseCommit,
+    recordedAtIso: nowIso,
+    status: 'completed',
+    sessionId: null,
+    detail,
+  };
+  const appended = await call(limit, () => deps.executionJournal.appendJournalEntry(entry));
+  if (appended.ok) {
+    return null;
+  }
+  return appended.duplicate ? 'recreate-intent-unfinished' : appended.reason;
 }
 
 type ConfiguredWorkspace = Required<ResumeRecreateWorkspace>;
 
-/** The workspace when every method this fact needs is wired, else null. */
-function configuredWorkspace(ws: ResumeRecreateWorkspace | undefined, fact: WorktreeReleasedFact): ConfiguredWorkspace | null {
+/** The workspace when every method this fact's step needs is wired, else null. */
+function configuredWorkspace(
+  ws: ResumeRecreateWorkspace | undefined,
+  fact: WorktreeReleasedFact,
+  mode: 'first' | 'finish',
+): ConfiguredWorkspace | null {
   if (
     ws === undefined ||
     typeof ws.readRefHead !== 'function' ||
     typeof ws.createWorktreeFromRef !== 'function' ||
     typeof ws.installWorktreeDependencies !== 'function' ||
-    typeof ws.resolveContainedPath !== 'function' ||
-    (fact.patchPath !== null && (typeof ws.applySavedPatch !== 'function' || typeof ws.registerForcedFiles !== 'function'))
+    typeof ws.resolveContainedPath !== 'function'
   ) {
     return null;
+  }
+  if (fact.patchPath !== null) {
+    const patchMethod = mode === 'first' ? ws.applySavedPatch : ws.ensureSavedPatch;
+    if (typeof patchMethod !== 'function' || typeof ws.registerForcedFiles !== 'function') {
+      return null;
+    }
   }
   return ws as ConfiguredWorkspace;
 }
@@ -342,6 +494,50 @@ async function mutateWorktree(
   if (fact.patchPath !== null) {
     const patchPath = fact.patchPath;
     const patch = await answerOf(limit, deps.isProxy, () => ws.applySavedPatch({ worktreePath: fact.worktreePath, patchPath, recordedHost }));
+    const patchRefusal = stepRefusal(patch, 'applied', 'patch-apply-failed');
+    if (patchRefusal !== null) {
+      return patchRefusal;
+    }
+    const registered = await answerOf(limit, deps.isProxy, () => ws.registerForcedFiles({ worktreePath: fact.worktreePath, patchPath, recordedHost }));
+    const registerRefusal = stepRefusal(registered, 'registered', 'patch-apply-failed');
+    if (registerRefusal !== null) {
+      return registerRefusal;
+    }
+  }
+  const installed = await answerOf(limit, deps.isProxy, () => ws.installWorktreeDependencies({ worktreePath: fact.worktreePath, recordedHost }));
+  return stepRefusal(installed, 'installed', 'install-failed');
+}
+
+/** Adopt or create the worktree, repeat the patch and registration idempotently, then install. */
+async function mutateWorktreeAgain(
+  deps: ResumeRecreateDependencies,
+  ws: ConfiguredWorkspace,
+  scope: Scope,
+  fact: WorktreeReleasedFact,
+  limit: number,
+): Promise<Refused | null> {
+  const { clonePath, worktreeRoot, branchName, recordedHost } = scope;
+  const created = await answerOf(limit, deps.isProxy, () =>
+    ws.createWorktreeFromRef({
+      clonePath,
+      worktreeRoot,
+      worktreePath: fact.worktreePath,
+      branchName,
+      expectedHead: fact.headSha,
+      recordedHost,
+      adoptExisting: true,
+    }),
+  );
+  const createdRefusal = stepRefusal(created, 'recreated', 'recreate-failed');
+  if (createdRefusal !== null) {
+    return createdRefusal;
+  }
+  if (fact.patchPath === null && !(created.ok && created.answer['clean'] === true)) {
+    return refuse('recreate-failed');
+  }
+  const patchPath = fact.patchPath;
+  if (patchPath !== null) {
+    const patch = await answerOf(limit, deps.isProxy, () => ws.ensureSavedPatch({ worktreePath: fact.worktreePath, patchPath, recordedHost }));
     const patchRefusal = stepRefusal(patch, 'applied', 'patch-apply-failed');
     if (patchRefusal !== null) {
       return patchRefusal;
