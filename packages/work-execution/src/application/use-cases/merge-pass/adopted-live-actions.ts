@@ -15,12 +15,12 @@ import type { LandAdoptionRepositoryPort } from '../../ports/out/LandAdoptionRep
 import type { MergeForgeActionPort } from '../../ports/out/MergeForgeActionPort.out-port.js';
 import type { MergeGrantPort, MergeGrantRequest } from '../../ports/out/MergeGrantPort.out-port.js';
 import { computeCallBudget } from '../../../domain/daemon-tick.js';
-import { readLandAdoption, type LandAdoptionRecord } from '../../../domain/land-adoption.js';
+import { LAND_ADOPTION_STATUSES, readLandAdoption, type LandAdoptionRecord } from '../../../domain/land-adoption.js';
 import { head12Of } from '../../../domain/lane-run-keys.js';
 import type { MergeRepoPolicy, MergeStepDecision } from '../../../domain/merge-queue-decider.js';
 import type { MergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
 import { isMergeHex40, isMergeQueueEntryLive, readMergeQueueEntryRecord } from '../../../domain/merge-queue-records.js';
-import { readDataProperty, readExactPlainRecord, readPlainRecordWithOptionalKeys } from '../../../domain/plain-record-reads.js';
+import { readDataProperty, readExactPlainRecord, readPlainRecordWithOptionalKeys, snapshotPlainDataRecord } from '../../../domain/plain-record-reads.js';
 import { isTrainStepBlocked } from '../chain-pass-halt.js';
 import { performMergeLiveAction, type MergeLiveActionDependencies, type MergeLiveActionKind, type MergeLiveActionOutcome } from './live-actions.js';
 export type AdoptedLiveDoctorResult =
@@ -36,6 +36,14 @@ export type AdoptedLiveAuthorLogin =
   | string
   | null
   | (() => Promise<string | null | undefined> | string | null | undefined);
+/**
+ * The dependencies of the adopted live executor. The trusted Proxy detector is
+ * NOT a member: it is an argument of every entry point that reads untrusted
+ * data, next to the ports it guards (the pattern of `isTrainStepBlocked`). A
+ * bag that carried its own detector could not be refused before its own
+ * descriptor and prototype traps ran, because reading the detector out of the
+ * bag is itself a reflection on the bag.
+ */
 export interface AdoptedLiveActionDependencies {
   readonly landAdoptionRepository: Pick<LandAdoptionRepositoryPort, 'read'>;
   readonly adoptionRepositoryDigest: (repository: { readonly owner: string; readonly repo: string }) => string | null;
@@ -51,7 +59,6 @@ export interface AdoptedLiveActionDependencies {
   readonly authorLogin?: AdoptedLiveAuthorLogin;
   readonly mintId: () => string;
   readonly nowIso: () => string;
-  readonly isProxy: IsProxy;
 }
 export interface AdoptedLiveEligibilityInput {
   readonly entry: MergeQueueEntryRecord;
@@ -67,6 +74,7 @@ type AnyMethod = (...args: readonly unknown[]) => unknown;
 type ExecuteResult = { readonly kind: 'report'; readonly report: MergePassEntryReport } | { readonly kind: 'budget-exhausted' };
 const SNAPSHOT_LIMITS = Object.freeze({ maxDepth: 16, maxKeys: 128, maxArrayLength: 1024, maxNodes: 16_000, maxStringLength: 16_384 });
 const REQUEST_KEYS = ['repository', 'repoDigest', 'projectId', 'policy', 'deadlineIso'] as const;
+const ELIGIBILITY_KEYS = ['entry', 'adoption', 'policy', 'halted', 'doctorOk'] as const;
 const POLICY_REQUIRED = ['policyRevision', 'updateBranch', 'veto'] as const;
 const POLICY_OPTIONAL = ['shadow', 'unattended', 'requiredContexts', 'premergePosterLogin', 'landAdoption', 'updateGraceMinutes', 'macosProcedure', 'maxAttempts', 'checksGraceMinutes'] as const;
 const DECISION_KEYS = ['kind', 'action', 'execution', 'shadowReason', 'expectedHeadOid', 'receiptHeadOid', 'procedure', 'vetoShadow'] as const;
@@ -103,33 +111,15 @@ function method(target: unknown, key: string, isProxy: IsProxy): AnyMethod | und
   return typeof value === 'function' ? value.bind(target) : undefined;
 }
 /**
- * Obtain the injected Proxy detector from a live dependency argument through
- * own data descriptors first: a getter is refused without running and a Proxy
- * never sees a property `get` trap; the detector then refuses the argument
- * itself. Absent or malformed detectors fail closed.
+ * The dependency bag and every object the module reads are shown to the
+ * trusted detector BEFORE any reflection on them: a Proxy bag is refused
+ * without running its own descriptor or prototype trap, and a getter member
+ * is refused without being invoked. The detector arrives as an argument (the
+ * pattern of `isTrainStepBlocked`), never out of the bag it guards.
  */
-function readDetector(holder: unknown): IsProxy | null {
+function prepareDependencies(deps: AdoptedLiveActionDependencies, isProxy: IsProxy): PreparedDependencies | null {
   try {
-    if ((typeof holder !== 'object' && typeof holder !== 'function') || holder === null) {
-      return null;
-    }
-    const read = readDataProperty(holder as object, 'isProxy', () => false);
-    if (!read.ok || !read.found || typeof read.value !== 'function') {
-      return null;
-    }
-    const detector = read.value as IsProxy;
-    if (detector(holder) !== false) {
-      return null;
-    }
-    return detector;
-  } catch {
-    return null;
-  }
-}
-function prepareDependencies(deps: AdoptedLiveActionDependencies): PreparedDependencies | null {
-  try {
-    const isProxy = readDetector(deps);
-    if (isProxy === null) {
+    if (typeof isProxy !== 'function' || isProxy(deps) !== false) {
       return null;
     }
     const nowIso = method(deps, 'nowIso', isProxy);
@@ -315,6 +305,7 @@ function adoptionStillMatches(
   expectedDigest: string,
 ): boolean {
   return candidate.kind === 'ok' && candidate.record.mode === 'live' && candidate.record.tier === entry.tier &&
+    candidate.record.status === baseline.status &&
     candidate.record.reviewedHeadOid === baseline.reviewedHeadOid && candidate.record.baseBranch === baseline.baseBranch &&
     candidate.record.receiptDigest === baseline.receiptDigest && candidate.record.pullRequest === entry.pullRequest &&
     candidate.record.repositoryDigest === expectedDigest && (entry.tier !== 2 || candidate.record.status !== 'review-stale');
@@ -388,46 +379,61 @@ function mapOutcome(entry: MergeQueueEntryRecord, kind: LiveActionKind, outcome:
     case 'acted': return { kind: 'report', report: report(entry, 'recorded', kind, outcome.journalKey) };
     case 'reconciled': return { kind: 'report', report: report(entry, 'recorded', outcome.reconcile, outcome.journalKey) };
     case 'skipped': return outcome.reasonCode === 'budget-exhausted' ? { kind: 'budget-exhausted' } : { kind: 'report', report: report(entry, 'no-action', outcome.reasonCode, outcome.journalKey) };
-    case 'refused': return { kind: 'report', report: report(entry, 'no-action', outcome.refusalKind, outcome.journalKey) };
+    case 'refused': return outcome.reasonCode === 'budget-exhausted'
+      ? { kind: 'budget-exhausted' }
+      : { kind: 'report', report: report(entry, 'no-action', outcome.refusalKind, outcome.journalKey) };
     case 'journal-refused': return { kind: 'report', report: report(entry, 'no-action', outcome.refusal, outcome.journalKey) };
     case 'invalid-request': return noAction(entry, outcome.reasonCode);
     case 'dry-run': return { kind: 'report', report: report(entry, 'no-action', outcome.shadowReason, outcome.journalKey) };
     default: return { kind: 'report', report: report(entry, 'no-action', outcome.reasonCode, outcome.journalKey) };
   }
 }
-export function isLiveAdopted(input: AdoptedLiveEligibilityInput & { readonly isProxy?: IsProxy }): boolean {
+/**
+ * The eligibility predicate of one adopted entry. Its input is the declared
+ * contract — the entry, the adoption, the policy and the two verdicts — and
+ * nothing else: the helper answers from that contract alone, so a caller that
+ * holds the records does not have to hand over a detector to learn whether the
+ * entry may act. The trusted detector is an optional argument; with it a Proxy
+ * input is refused before any reflection on it, without it every value is read
+ * through its own data descriptors, so no getter ever runs. The full validity
+ * of the adoption record is the reader's business (`readLandAdoption`); this
+ * predicate judges the three fields it acts on.
+ */
+export function isLiveAdopted(input: AdoptedLiveEligibilityInput, isProxy?: IsProxy): boolean {
   try {
-    const detector = readDetector(input);
-    if (detector === null) {
+    if (isProxy !== undefined && isProxy(input) !== false) {
       return false;
     }
-    const top = readPlainRecordWithOptionalKeys(input, ['entry', 'adoption', 'policy', 'halted', 'doctorOk'], ['isProxy']);
+    const top = readExactPlainRecord(input, ELIGIBILITY_KEYS);
     if (top === null || typeof top.halted !== 'boolean' || typeof top.doctorOk !== 'boolean') {
       return false;
     }
-    const entrySnapshot = snapshotPlainData(top.entry, detector, SNAPSHOT_LIMITS);
-    const adoptionSnapshot = snapshotPlainData(top.adoption, detector, SNAPSHOT_LIMITS);
-    const policySnapshot = snapshotPlainData(top.policy, detector, SNAPSHOT_LIMITS);
-    if (!entrySnapshot.ok || !adoptionSnapshot.ok || !policySnapshot.ok) {
-      return false;
-    }
-    const entryRead = readMergeQueueEntryRecord(entrySnapshot.value);
-    const adoptionRead = readLandAdoption(adoptionSnapshot.value, detector);
-    const policy = validPolicy(policySnapshot.value);
-    if (!entryRead.ok || !adoptionRead.ok || policy === null) {
+    const entryRead = readMergeQueueEntryRecord(top.entry);
+    const policy = validPolicy(top.policy);
+    const adoption = snapshotPlainDataRecord(top.adoption);
+    if (!entryRead.ok || policy === null || adoption === null) {
       return false;
     }
     const entry = entryRead.record;
-    const adoption = adoptionRead.record;
-    return entry.runId === null && adoption.mode === 'live' && adoption.tier === entry.tier &&
-      policy.landAdoption === 'live' && policy.shadow !== true && !top.halted && top.doctorOk === true &&
-      (entry.tier !== 2 || adoption.status !== 'review-stale');
+    const mode = adoption['mode'];
+    const tier = adoption['tier'];
+    const status = adoption['status'];
+    if (mode !== 'live' || typeof tier !== 'number' || tier !== entry.tier || typeof status !== 'string' ||
+        !(LAND_ADOPTION_STATUSES as readonly string[]).includes(status)) {
+      return false;
+    }
+    return entry.runId === null && policy.landAdoption === 'live' && policy.shadow !== true &&
+      !top.halted && top.doctorOk === true && (entry.tier !== 2 || status !== 'review-stale');
   } catch {
     return false;
   }
 }
-export async function isLiveAdoptedPark(deps: AdoptedLiveActionDependencies, input: { readonly request: RunMergePassRequest; readonly entry: MergeQueueEntryRecord }): Promise<boolean> {
-  const prepared = prepareDependencies(deps);
+export async function isLiveAdoptedPark(
+  deps: AdoptedLiveActionDependencies,
+  input: { readonly request: RunMergePassRequest; readonly entry: MergeQueueEntryRecord },
+  isProxy: IsProxy,
+): Promise<boolean> {
+  const prepared = prepareDependencies(deps, isProxy);
   if (prepared === null) {
     return false;
   }
@@ -457,8 +463,9 @@ export async function isLiveAdoptedPark(deps: AdoptedLiveActionDependencies, inp
 export async function executeAdoptedLiveAction(
   deps: AdoptedLiveActionDependencies,
   input: { readonly request: RunMergePassRequest; readonly entry: MergeQueueEntryRecord; readonly decision: ActDecision },
+  isProxy: IsProxy,
 ): Promise<ExecuteResult> {
-  const prepared = prepareDependencies(deps);
+  const prepared = prepareDependencies(deps, isProxy);
   if (prepared === null) {
     return invalidRequest();
   }
@@ -618,8 +625,14 @@ export async function executeAdoptedLiveAction(
       deadlineIso: request.deadlineIso,
       retry: null,
     });
-    if (prepared.lateAdoptionGuard().status === 'adoption-changed') {
+    const lateGuard = prepared.lateAdoptionGuard().status;
+    if (lateGuard === 'adoption-changed') {
       return noAction(entry, 'adoption-changed');
+    }
+    if (lateGuard === 'budget-exhausted') {
+      // The last budget check before the forge write expired: the pass stops
+      // with the budget signal, never with a refusal report.
+      return { kind: 'budget-exhausted' };
     }
     return mapOutcome(entry, kind, outcome);
   } catch {
