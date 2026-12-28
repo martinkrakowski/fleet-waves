@@ -61,6 +61,9 @@ const RUNTIME_ONLY = new Set([
   // Operator-host switch of the base run of the changed tests, read once when the execution hosts are composed
   // (apps/cli/src/composition/work-execution-hosts.ts); a runtime setting, no build or test output depends on it.
   "FLEET_TEST_PROOF",
+  // Operator-host switch that runs the agy lanes of a guarded host as jobs, read once when the execution hosts are composed
+  // (apps/cli/src/composition/agy-lane-jobs.ts); a runtime setting, no build or test output depends on it.
+  "FLEET_DETACHED_AGY_LANES",
   // Operator-host switch of the merge train title suffix and the train's state directory, read once when the conductor is
   // composed (apps/cli/src/conductor-wiring.ts); runtime settings, not build or test inputs.
   "FLEET_TRAIN_TITLE_CODE",
