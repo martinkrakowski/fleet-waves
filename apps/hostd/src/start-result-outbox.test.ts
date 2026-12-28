@@ -120,6 +120,24 @@ describe('start result outbox', () => {
     await expect(outbox.list()).resolves.toEqual([entryOf('job-1', 5000)]);
   });
 
+  it('stores the result of a job whose name is taken by a file that is no answer of it', async () => {
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 5000 });
+    await writeRaw(entryName('job-torn'), '{"v":1,');
+    await writeRaw(entryName('job-other'), JSON.stringify(entryOf('job-1', 4000)));
+    await symlink(path.join(dir, 'nowhere'), entryPath('job-link'));
+    for (const jobId of ['job-link', 'job-other', 'job-torn']) {
+      const isLink = jobId === 'job-link';
+      // What a link leads to is never read, so a link counts as a file that cannot be read now, and it stays.
+      await expect(outbox.put(input(jobId)), jobId).resolves.toEqual({ state: isLink ? 'exists' : 'stored', dropped: 0 });
+    }
+    expect((await outbox.list()).map((entry) => entry.jobId)).toEqual(['job-other', 'job-torn']);
+    // The files that were in the way are kept for a day like any leftover file.
+    expect((await filesIn()).filter((name) => name.startsWith('.tmp-'))).toHaveLength(2);
+    const later = createStartResultOutbox({ directory: outboxDir(), now: () => Date.now() + 2 * DAY });
+    await later.list();
+    expect((await filesIn()).filter((name) => name.startsWith('.tmp-'))).toEqual([]);
+  });
+
   it('writes exactly the six fields of an entry', async () => {
     const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 123456 });
     await expect(outbox.put(input('attempt-1.p1', { epoch: 2, result: STARTED }))).resolves.toEqual({
@@ -274,6 +292,41 @@ describe('start result outbox', () => {
     await launch;
     await waiting;
     expect(settledDone).toBe(true);
+  });
+
+  it('returns the answer of a start after five seconds when the store hangs, and still counts the start', async () => {
+    vi.useFakeTimers();
+    try {
+      let finishPut!: (value: { state: 'stored'; dropped: number }) => void;
+      const put = vi.fn(() => new Promise<{ state: 'stored'; dropped: number }>((resolve) => { finishPut = resolve; }));
+      const outbox = { ...createStartResultOutbox({ directory: outboxDir() }), put };
+      const onDropped = vi.fn();
+      const wrapped = recordingLauncher({ launch: async () => STARTED }, outbox, onDropped);
+      const returned = vi.fn();
+      const settled = vi.fn();
+      void wrapped.launch(request()).then(returned);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(returned).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(returned).toHaveBeenCalledWith(STARTED);
+      void wrapped.settled().then(settled);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(settled).not.toHaveBeenCalled();
+      finishPut({ state: 'stored', dropped: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(onDropped).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not count a start whose launcher failed as in progress', async () => {
+    const outbox = createStartResultOutbox({ directory: outboxDir() });
+    const wrapped = recordingLauncher({ launch: async () => Promise.reject(new Error('launcher failed')) }, outbox);
+    await expect(wrapped.launch(request())).rejects.toThrow('launcher failed');
+    await wrapped.settled();
+    await expect(outbox.list()).resolves.toEqual([]);
   });
 
   it('keeps at most the newest entries', async () => {

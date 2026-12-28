@@ -107,7 +107,14 @@ function attemptOf(status: number | undefined): Attempt {
 
 export function createStartResultDelivery(options: StartResultDeliveryOptions): StartResultDelivery {
   const { outbox, client, auth, baseUrl, sleep, requestTimeoutMs } = options;
-  const report = options.report ?? ((): void => undefined);
+  /** A report that fails never ends the loop or a pass: the entries behind it still have to go out. */
+  const report = (line: string): void => {
+    try {
+      options.report?.(line);
+    } catch {
+      // There is nowhere left to say so.
+    }
+  };
   const now = options.now ?? ((): number => performance.now());
   const resultsUrl = `${baseUrl}${RESULTS_PATH}`;
   /** Attempts per entry, kept only for entries still in the outbox. */
@@ -204,10 +211,13 @@ export function createStartResultDelivery(options: StartResultDeliveryOptions): 
 
   /** Removes a settled entry; answers whether it went. One that cannot be removed stays and is sent again. */
   const removeEntry = async (jobId: string, attempt: 'accepted' | 'discarded', deadline?: number): Promise<boolean> => {
-    if ((await beforeDeadline(outbox.remove(jobId), deadline)) !== true) return false;
-    // A request refused for good drops an unconfirmed result: report it rather than losing it silently.
-    if (attempt === 'discarded') report('fleet-hostd: start-result-dropped');
-    return true;
+    const removed = outbox.remove(jobId).then((gone) => {
+      // A request refused for good drops an unconfirmed result: report it rather than losing it silently, also when
+      // the removal ends after the deadline.
+      if (gone && attempt === 'discarded') report('fleet-hostd: start-result-dropped');
+      return gone;
+    });
+    return (await beforeDeadline(removed, deadline)) === true;
   };
 
   /** Sets a contradicted entry aside; answers whether it went. The report comes first: it does not depend on the disk. */
