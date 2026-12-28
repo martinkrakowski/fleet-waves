@@ -15,6 +15,7 @@ import type { BriefDependsCheckAnswer } from '../../domain/brief-depends-check.j
 import { compareBriefIntent } from '../../domain/brief-intent.js';
 import {
   changedModulesOf,
+  realCommandWarnings,
   requiredTestTitlesOf,
   unlistedTestWarnings,
   unitIdOf,
@@ -45,6 +46,8 @@ export interface AdmitBriefDependencies {
 const MAX_BRIEF_LENGTH = 65_536;
 const MAX_ID_LENGTH = 4096;
 const MAX_LOOKUPS = 128;
+/** The owned paths read for the real-command check when the tree check's entries cannot be reused. */
+const MAX_COMMAND_PATHS = 64;
 const REQUEST_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 2,
   maxKeys: 7,
@@ -160,9 +163,12 @@ function dependencyIds(request: AdmitBriefRequest): readonly string[] {
   return [...new Set(words)].filter((word) => DEPENDENCY_ID.test(word) && !batch.has(word));
 }
 
-/** Set by the tree check when the pinned commit answered for no path. */
+/** Set by the tree check when the pinned commit answered for no path; also keeps the entries it read. */
 interface CommitSeen {
   commitUnreadable: boolean;
+  /** Whether the tree check read its entries; false when a stored record answered before it ran. */
+  treeChecked: boolean;
+  treeEntries: readonly BriefTreeEntry[];
 }
 
 async function settle(check: () => Promise<AdmissionVerdict> | AdmissionVerdict): Promise<AdmissionVerdict> {
@@ -187,9 +193,9 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       return TOO_LONG;
     }
     try {
-      const seen = { commitUnreadable: false };
+      const seen: CommitSeen = { commitUnreadable: false, treeChecked: false, treeEntries: [] };
       const result = await this.admit(request, seen);
-      const warnings = seen.commitUnreadable ? [] : await this.testWarnings(request);
+      const warnings = seen.commitUnreadable ? [] : await this.testWarnings(request, seen);
       const baseWarnings = seen.commitUnreadable ? [] : await this.workOnBaseWarnings(request);
       const all = [...warnings, ...baseWarnings];
       return all.length === 0 ? result : Object.freeze({ ...result, warnings: Object.freeze([...all]) });
@@ -280,19 +286,63 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     return findings === null ? ['work-on-base-check-unreadable'] : findings;
   }
 
-  /** Existing tests of the owned modules that the brief does not own. Never throws, never changes the verdict. */
-  private async testWarnings(request: AdmitBriefRequest): Promise<readonly string[]> {
-    const { repositoryPath, baseCommit, dispatch, notes } = request;
+  /**
+   * Advice about existing tests and about a run of the own program. Never throws, never changes the verdict. Without
+   * titles, or for titles that name a run of the real command, no owned file is read for that advice.
+   */
+  private async testWarnings(request: AdmitBriefRequest, seen: CommitSeen): Promise<readonly string[]> {
+    const { dispatch, notes } = request;
     try {
       const owned = briefOwnedPaths(dispatch, notes);
-      const modules = changedModulesOf(owned);
-      if (modules.length === 0 || this.deps.commitRead.findReferencingTests === undefined) {
-        return [];
+      const titles = requiredTestTitlesOf(dispatch);
+      const reference = await this.referenceWarnings(request, owned);
+      if (titles === null || titles.length === 0) {
+        return reference;
       }
-      const found = await this.deps.commitRead.findReferencingTests({ repositoryPath, commit: baseCommit, modules });
-      return found.status === 'read' ? unlistedTestWarnings(found.paths, owned, modules) : ['test-reference-check-unreadable'];
+      const entries = await this.commandEntries(request, owned, seen);
+      return [...reference, ...realCommandWarnings(entries, titles)];
     } catch {
       return ['test-reference-check-unreadable'];
+    }
+  }
+
+  /** Existing tests of the owned modules that the brief does not own. */
+  private async referenceWarnings(request: AdmitBriefRequest, owned: readonly string[]): Promise<readonly string[]> {
+    const modules = changedModulesOf(owned);
+    if (modules.length === 0 || this.deps.commitRead.findReferencingTests === undefined) {
+      return [];
+    }
+    const found = await this.deps.commitRead.findReferencingTests({
+      repositoryPath: request.repositoryPath,
+      commit: request.baseCommit,
+      modules,
+    });
+    return found.status === 'read' ? unlistedTestWarnings(found.paths, owned, modules) : ['test-reference-check-unreadable'];
+  }
+
+  /** The entries of the owned paths for the real-command check: the tree check's when it ran, else read anew. */
+  private async commandEntries(
+    request: AdmitBriefRequest,
+    owned: readonly string[],
+    seen: CommitSeen,
+  ): Promise<readonly BriefTreeEntry[]> {
+    if (seen.treeChecked) {
+      const ownedPaths = new Set(owned);
+      return seen.treeEntries.filter((entry) => ownedPaths.has(entry.path));
+    }
+    const entries: BriefTreeEntry[] = [];
+    for (const path of owned.slice(0, MAX_COMMAND_PATHS)) {
+      entries.push(await this.commandEntry(request, path));
+    }
+    return entries;
+  }
+
+  /** One read for the real-command check; a reader that throws counts as `unreadable` and never changes the result. */
+  private async commandEntry(request: AdmitBriefRequest, path: string): Promise<BriefTreeEntry> {
+    try {
+      return await this.readEntry(request, path);
+    } catch {
+      return { path, kind: 'unreadable', text: '' };
     }
   }
 
@@ -356,6 +406,8 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     }
     // One unreadable path is that path's fault; every path unreadable is the repository's or the commit's.
     seen.commitUnreadable = entries.length > 0 && entries.every((entry) => entry.kind === 'unreadable');
+    seen.treeEntries = entries;
+    seen.treeChecked = true;
     return checkBriefTree({ dispatch, notes, entries }, this.deps.isProxy).verdict;
   }
 
