@@ -88,6 +88,19 @@ function onMainArgs(briefFile: string, baseCommit: string = COMMIT): string[] {
   ];
 }
 
+/**
+ * One JSON object text that also carries the reserved names as own keys. The
+ * names are written into the text, never into an object literal: a literal
+ * `__proto__` sets the prototype of the literal instead of adding a key, and
+ * `JSON.stringify` would then drop it, so no reserved name would reach the
+ * command at all.
+ */
+function withReservedNames(jsonText: string): string {
+  const fields = jsonText.slice(1, -1);
+  const separator = fields === '' ? '' : ',';
+  return `{${fields}${separator}"__proto__":{"polluted":true},"constructor":"ignored","prototype":"ignored"}`;
+}
+
 /** A folder under the run temp root, removed when the test ends. */
 function tempFolder(): string {
   return mkdtempSync(join(tmpdir(), 'brief-on-main-'));
@@ -341,22 +354,63 @@ describe('brief on-main', () => {
     const brief = briefFileOf(BRIEF_TEXT);
     try {
       for (const unrelated of ['ignored', null, 7, true, ['ignored'], { length: 1, 0: 'ignored' }]) {
-        const run = await runOnMain([
-          ...onMainArgs(brief.path),
-          '--json',
-          JSON.stringify({
-            unrelated,
-            '__proto__': { polluted: true },
-            constructor: 'ignored',
-            prototype: 'ignored',
-          }),
-        ]);
+        const payloadText = withReservedNames(JSON.stringify({ unrelated }));
+        // The reserved names must reach the command as own keys of the parsed
+        // payload: an object literal would set the prototype instead, and
+        // `JSON.stringify` would drop the key, so the case would be untested.
+        const payload = JSON.parse(payloadText) as Record<string, unknown>;
+        expect(Object.keys(payload)).toEqual(['unrelated', '__proto__', 'constructor', 'prototype']);
+        const run = await runOnMain([...onMainArgs(brief.path), '--json', payloadText]);
         expect(run.exitCode).toBe(0);
         expect(JSON.parse(run.stdout)).toEqual(REPORTED);
         expect(run.calls).toEqual([
           { repositoryPath: '/repo', baseCommit: COMMIT, dispatch: BRIEF_TEXT },
         ]);
+        // The reserved names were never read as an option: the request the
+        // port received is a plain object with the three read fields only.
+        expect(Object.getPrototypeOf(run.calls[0])).toBe(Object.prototype);
       }
+    } finally {
+      rmSync(brief.dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never reads a reserved option name and plants no prototype', async () => {
+    const brief = briefFileOf(BRIEF_TEXT);
+    try {
+      const calls: ReportWorkOnBaseRequest[] = [];
+      const runtime = {
+        execution: {
+          admitBrief: {
+            execute: async () => REPORTED,
+            reportWorkOnBase: async (request: ReportWorkOnBaseRequest) => {
+              calls.push(request);
+              return REPORTED;
+            },
+          },
+        },
+      } as unknown as FleetCliRuntime;
+      // `JSON.parse` defines the reserved names as own data properties, so the
+      // payload the handler reads really carries them.
+      const payloadText = withReservedNames(
+        JSON.stringify({ briefFile: brief.path, repositoryPath: '/repo', baseCommit: COMMIT }),
+      );
+      const payload = JSON.parse(payloadText) as Record<string, unknown>;
+      expect(Object.keys(payload)).toEqual([
+        'briefFile',
+        'repositoryPath',
+        'baseCommit',
+        '__proto__',
+        'constructor',
+        'prototype',
+      ]);
+      await expect(briefCommands['on-main'](payload, runtime)).resolves.toEqual(REPORTED);
+      expect(calls).toEqual([{ repositoryPath: '/repo', baseCommit: COMMIT, dispatch: BRIEF_TEXT }]);
+      // The reserved names changed nothing and planted nothing: neither the
+      // payload nor the request carries a planted prototype.
+      expect(Object.getPrototypeOf(payload)).toBe(Object.prototype);
+      expect(Object.getPrototypeOf(calls[0])).toBe(Object.prototype);
+      expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
     } finally {
       rmSync(brief.dir, { recursive: true, force: true });
     }
