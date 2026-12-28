@@ -15,6 +15,7 @@ import {
   formatWorktreeRecreateFinishDetail,
   formatWorktreeReleasedDetail,
   isSafeParkBranchName,
+  isZonedInstant,
   openWorktreeRecreateIntentOf,
   parkReleaseBranchFor,
   parseParkReleaseConfig,
@@ -313,5 +314,42 @@ describe('open recreate intent and finish claims', () => {
       claims: [{ tryNumber: 1, entryId: intentId + ':finish:1', recordedAtIso: '2026-12-11T12:00:00.000Z' }],
     });
     expect(worktreeRecreateFinishClaimsOf([olderClaim], intent)).toEqual({ kind: 'none' });
+  });
+
+  it('refuses a claim whose entry id is missing or is not a string', () => {
+    const first = entry(claimDetail(1), intentId + ':finish:1', '2026-12-11T12:00:00.000Z');
+    for (const id of [undefined, null, 7, '', { id: 'x' }]) {
+      expect(worktreeRecreateFinishClaimsOf([{ ...first, id }], intent)).toEqual({
+        kind: 'refused',
+        reason: 'record-malformed',
+      });
+    }
+  });
+
+  it('refuses a time that names a day its month does not have', () => {
+    const impossible = '2026-02-30T11:00:00.000Z';
+    expect(openWorktreeRecreateIntentOf([entry(intentDetail, intentId, impossible)], fact.runId)).toEqual({
+      kind: 'refused',
+      reason: 'unreadable-time',
+    });
+    expect(worktreeRecreateFinishClaimsOf([entry(claimDetail(1), intentId + ':finish:1', impossible)], intent)).toEqual({
+      kind: 'refused',
+      reason: 'unreadable-time',
+    });
+  });
+});
+
+describe('isZonedInstant', () => {
+  it('accepts a real instant and refuses a day the month does not have', () => {
+    expect(isZonedInstant('2026-12-11T12:00:00.000Z')).toBe(true);
+    expect(isZonedInstant('2026-12-11T06:00:00-05:00')).toBe(true);
+    expect(isZonedInstant('2024-02-29T12:00:00.000Z')).toBe(true);
+    expect(isZonedInstant('2026-02-29T12:00:00.000Z')).toBe(false);
+    expect(isZonedInstant('2026-02-30T11:00:00.000Z')).toBe(false);
+    expect(isZonedInstant('2026-04-31T11:00:00.000Z')).toBe(false);
+    expect(isZonedInstant('2026-13-01T11:00:00.000Z')).toBe(false);
+    expect(isZonedInstant('2026-12-32T11:00:00.000Z')).toBe(false);
+    expect(isZonedInstant('2026-00-10T11:00:00.000Z')).toBe(false);
+    expect(isZonedInstant('2026-12-00T11:00:00.000Z')).toBe(false);
   });
 });

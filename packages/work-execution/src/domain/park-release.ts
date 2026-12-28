@@ -111,14 +111,37 @@ export type ParkReleaseConfigRead =
 const CONFIG_KEYS: ReadonlySet<string> = new Set(['dryRun', 'graceMinutes', 'nowIso', 'maxReleases', 'deadlineAtMs', 'maxExamined']);
 const INVALID = { ok: false, reason: 'invalid-input' } as const;
 
-/** True for a zoned ISO-8601 instant that parses. Never throws. */
+const ZONED_INSTANT_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/;
+
+/** The days `month` of `year` has, leap years included. */
+function daysInMonth(year: number, month: number): number {
+  if (month === 2) {
+    const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+    return leap ? 29 : 28;
+  }
+  return month === 4 || month === 6 || month === 9 || month === 11 ? 30 : 31;
+}
+
+/**
+ * True for a zoned ISO-8601 instant that names a day its month really has and
+ * that parses: `2026-02-30` is refused, never carried into the next month by
+ * `Date.parse`. Never throws.
+ */
 export function isZonedInstant(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length <= 40 &&
-    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/.test(value) &&
-    Number.isFinite(Date.parse(value))
-  );
+  if (typeof value !== 'string' || value.length > 40) {
+    return false;
+  }
+  const parts = ZONED_INSTANT_PATTERN.exec(value);
+  if (parts === null) {
+    return false;
+  }
+  const year = Number(parts[1]);
+  const month = Number(parts[2]);
+  const day = Number(parts[3]);
+  if (month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month)) {
+    return false;
+  }
+  return Number.isFinite(Date.parse(value));
 }
 
 function boundedInteger(value: unknown, min: number, max: number): value is number {
@@ -753,7 +776,12 @@ export type WorktreeRecreateFinishClaimsRead =
   | { readonly kind: 'found'; readonly claims: readonly WorktreeRecreateFinishClaim[] }
   | { readonly kind: 'refused'; readonly reason: 'record-malformed' | 'unreadable-time' };
 
-/** The `worktree-recreate-finish/v1` claims of one intent, sorted by try number. */
+/**
+ * The `worktree-recreate-finish/v1` claims of one intent, sorted by try number.
+ * A claim whose entry id is missing or is not a string names no intent and is
+ * corrupt, so the read refuses; a valid claim of another intent is not ours
+ * and is skipped.
+ */
 export function worktreeRecreateFinishClaimsOf(
   items: readonly unknown[],
   intent: WorktreeRecreateIntentEntry,
@@ -774,8 +802,12 @@ export function worktreeRecreateFinishClaimsOf(
     const fields = entry as Record<string, unknown>;
     const id = fields['id'];
     const recordedAtIso = fields['recordedAtIso'];
+    if (typeof id !== 'string' || id === '') {
+      // A claim without its entry id names no intent: it is corrupt, not absent.
+      return { kind: 'refused', reason: 'record-malformed' };
+    }
     const claimPrefix = intent.entryId + ':finish:';
-    if (typeof id !== 'string' || !id.startsWith(claimPrefix)) {
+    if (!id.startsWith(claimPrefix)) {
       // A valid claim of another recreate intent (an older release on the journal) is not ours.
       continue;
     }

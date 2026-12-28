@@ -163,7 +163,7 @@ class MemExecutionJournal {
   }
 
   finishClaimIds(): string[] {
-    return this.entries.map((entry) => entry.id).filter((id) => id.includes(':finish:'));
+    return this.entries.map((entry) => entry.id).filter((id): id is string => typeof id === 'string' && id.includes(':finish:'));
   }
 }
 
@@ -779,6 +779,30 @@ describe('recreateReleasedWorktree', () => {
       reason: 'record-malformed',
     });
     expect(calls).toEqual([]);
+  });
+
+  it('refuses a recreate whose open intent carries a day the month does not have', async () => {
+    const journal = new MemExecutionJournal([releaseEntry(), intentEntry('2026-02-30T11:00:00.000Z')]);
+    const { ws, calls } = workspaceFake();
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, FINISH_NOW)).toEqual({
+      kind: 'refused',
+      reason: 'recreate-intent-unfinished',
+    });
+    expect(calls).toEqual([]);
+    expect(journal.finishClaimIds()).toEqual([]);
+    expect(journal.recreateDetails().filter((detail) => detail.includes('phase=completed'))).toEqual([]);
+  });
+
+  it('refuses a finish claim whose entry id is missing, and writes no claim of its own', async () => {
+    const corrupt = { ...claimEntry(1, '2026-10-27T11:02:00.000Z', intentEntry()), id: 7 } as unknown as ActionJournalEntryRecord;
+    const journal = new MemExecutionJournal([releaseEntry(), intentEntry(), corrupt]);
+    const { ws, calls } = workspaceFake();
+    expect(await recreateReleasedWorktree(depsFor({ journal, workspace: ws }), RUN, FINISH_NOW)).toEqual({
+      kind: 'refused',
+      reason: 'record-malformed',
+    });
+    expect(calls).toEqual([]);
+    expect(journal.finishClaimIds()).toEqual([]);
   });
 });
 
