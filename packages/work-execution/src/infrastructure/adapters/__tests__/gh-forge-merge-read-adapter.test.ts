@@ -1236,6 +1236,7 @@ describe('GhForgeMergeReadAdapter.readForgeMerge', () => {
   });
 
   it('ignores unknown keys as the existing reader does, keeping the read ok', async () => {
+    const OTHER_SHA = '1111111111111111111111111111111111111111';
     const payload = JSON.stringify({
       extraTop: { ignored: true },
       data: {
@@ -1244,60 +1245,88 @@ describe('GhForgeMergeReadAdapter.readForgeMerge', () => {
           extraRepository: 'ignored',
           pullRequest: {
             extraPullRequest: [1, 2],
-            state: 'OPEN',
-            headRefOid: VALID_SHA,
-            mergeStateStatus: 'CLEAN',
-            baseRefName: 'main',
+            state: 'CLOSED',
+            headRefOid: OTHER_SHA,
+            mergeStateStatus: 'BEHIND',
+            baseRefName: 'release/1.2_x',
             mergedAt: null,
             mergeCommit: null,
             statusCheckRollup: {
               contexts: {
                 pageInfo: { hasNextPage: false, endCursor: null, extraPageInfo: 1 },
-                nodes: [checkRun('gate', 'SUCCESS')],
+                nodes: [checkRun('alpha', 'FAILURE', 'ci-bot')],
                 extraContexts: true,
               },
             },
             reviewThreads: {
               pageInfo: { hasNextPage: false, endCursor: null, extra: 1 },
-              nodes: [],
+              nodes: [openThread, openThread],
               extraThreads: true,
             },
           },
         },
       },
     });
-    const { runGh } = makeRunGh({ exitCode: 0, stdout: payload, stderr: '' });
+    const { calls, runGh } = makeRunGh({ exitCode: 0, stdout: payload, stderr: '' });
     const result = await makeAdapter({ runGh }).readForgeMerge({
       ...BASE_REQUEST,
-      requiredContexts: ['gate'],
+      requiredContexts: ['alpha'],
     });
 
-    expect(result).toMatchObject({
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain('owner=example-owner');
+    expect(calls[0]).toContain('repo=example-repo');
+    expect(calls[0]).toContain('number=202');
+    expect(result).toEqual({
       outcome: 'ok',
-      prState: 'open',
-      liveHeadSha: VALID_SHA,
-      contexts: [{ name: 'gate', state: 'SUCCESS', isGreen: true }],
-      unresolvedThreads: 0,
+      prState: 'closed',
+      liveHeadSha: OTHER_SHA,
+      mergeState: 'behind',
+      baseRef: 'release/1.2_x',
+      mergedAtIso: null,
+      mergeCommitOid: null,
+      contexts: [
+        { name: 'alpha', state: 'FAILURE', isGreen: false, creatorLogin: 'ci-bot', createdAtIso: null },
+      ],
+      unresolvedThreads: 2,
     });
   });
 
   it('ignores reserved keys as unknown keys without polluting prototypes or refusing the read', async () => {
+    const OTHER_SHA = '2222222222222222222222222222222222222222';
     const reserved =
       '"__proto__":{"polluted":true},"constructor":{"prototype":{"polluted":true}},"prototype":{"polluted":true},';
-    const base = page({ contextsNodes: [checkRun('gate', 'SUCCESS')] });
+    const base = page({
+      state: 'MERGED',
+      headRefOid: OTHER_SHA,
+      mergeStateStatus: 'DIRTY',
+      baseRefName: 'feature/example',
+      contextsNodes: [checkRun('build', 'FAILURE', 'builder')],
+      threadsNodes: [openThread, openThread],
+    });
     const payload = base
       .replace('{"data":', `{${reserved}"data":`)
       .replace('"pullRequest":{', `"pullRequest":{${reserved}`);
-    const { runGh } = makeRunGh({ exitCode: 0, stdout: payload, stderr: '' });
+    const { calls, runGh } = makeRunGh({ exitCode: 0, stdout: payload, stderr: '' });
     const result = await makeAdapter({ runGh }).readForgeMerge({
       ...BASE_REQUEST,
-      requiredContexts: ['gate'],
+      requiredContexts: ['build'],
     });
 
-    expect(result).toMatchObject({
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain('owner=example-owner');
+    expect(result).toEqual({
       outcome: 'ok',
-      liveHeadSha: VALID_SHA,
-      contexts: [{ name: 'gate', state: 'SUCCESS', isGreen: true }],
+      prState: 'merged',
+      liveHeadSha: OTHER_SHA,
+      mergeState: 'blocked',
+      baseRef: 'feature/example',
+      mergedAtIso: null,
+      mergeCommitOid: null,
+      contexts: [
+        { name: 'build', state: 'FAILURE', isGreen: false, creatorLogin: 'builder', createdAtIso: null },
+      ],
+      unresolvedThreads: 2,
     });
     expect(Object.prototype).not.toHaveProperty('polluted');
   });
@@ -1335,20 +1364,21 @@ describe('GhForgeMergeReadAdapter.readForgeMerge', () => {
   });
 
   it('treats an array-like object where threads nodes is declared an array as unknown thread count', async () => {
+    const OTHER_SHA = '3333333333333333333333333333333333333333';
     const payload = JSON.stringify({
       data: {
         repository: {
           pullRequest: {
-            state: 'OPEN',
-            headRefOid: VALID_SHA,
-            mergeStateStatus: 'CLEAN',
-            baseRefName: 'main',
+            state: 'CLOSED',
+            headRefOid: OTHER_SHA,
+            mergeStateStatus: 'BEHIND',
+            baseRefName: 'release/2',
             mergedAt: null,
             mergeCommit: null,
             statusCheckRollup: {
               contexts: {
                 pageInfo: { hasNextPage: false, endCursor: null },
-                nodes: [checkRun('gate', 'SUCCESS')],
+                nodes: [checkRun('unit', 'FAILURE', 'runner')],
               },
             },
             reviewThreads: {
@@ -1359,13 +1389,28 @@ describe('GhForgeMergeReadAdapter.readForgeMerge', () => {
         },
       },
     });
-    const { runGh } = makeRunGh({ exitCode: 0, stdout: payload, stderr: '' });
+    const { calls, runGh } = makeRunGh({ exitCode: 0, stdout: payload, stderr: '' });
     const result = await makeAdapter({ runGh }).readForgeMerge({
       ...BASE_REQUEST,
-      requiredContexts: ['gate'],
+      requiredContexts: ['unit', 'absent'],
     });
 
-    expect(result).toMatchObject({ outcome: 'ok', unresolvedThreads: 'unknown' });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain('number=202');
+    expect(result).toEqual({
+      outcome: 'ok',
+      prState: 'closed',
+      liveHeadSha: OTHER_SHA,
+      mergeState: 'behind',
+      baseRef: 'release/2',
+      mergedAtIso: null,
+      mergeCommitOid: null,
+      contexts: [
+        { name: 'unit', state: 'FAILURE', isGreen: false, creatorLogin: 'runner', createdAtIso: null },
+        { name: 'absent', state: 'missing', isGreen: false, creatorLogin: null, createdAtIso: null },
+      ],
+      unresolvedThreads: 'unknown',
+    });
   });
 });
 
