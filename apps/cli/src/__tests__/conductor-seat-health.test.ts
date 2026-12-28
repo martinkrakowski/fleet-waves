@@ -126,7 +126,7 @@ describe('conductor seat-health', () => {
     ['an empty key', ['clear', '']],
     ['a key without a host', ['clear', 'acme|opencode']],
     ['a reserved name', ['clear', '__proto__']],
-    ['the text of a list', ['clear', '["acme|opencode@host-a"]x']],
+    ['the text of a list', ['clear', JSON.stringify([KEY, OTHER])]],
     ['a key that is too long', ['clear', `acme|opencode@${'h'.repeat(256)}`]],
   ])('refuses a malformed key or missing argument with exit 2: %s', async (_, args) => {
     writeMarks(KEY);
