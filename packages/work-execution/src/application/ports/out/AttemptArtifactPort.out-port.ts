@@ -10,6 +10,7 @@ import type {
   CommandCompletionReceipt,
 } from '../../../domain/execution-records.js';
 import type { ArtifactManifest, ArtifactManifestVerdict } from '../../../domain/artifact-manifest.js';
+import type { ChangedFileLines } from '../../../domain/converging-review.js';
 
 export interface PlaceFrozenBriefRequest {
   readonly attemptId: string;
@@ -147,6 +148,18 @@ export interface AttemptArtifactPort {
     headCommit: string,
     recordedHost?: AttemptRunnerRecord | null,
   ): Promise<readonly string[] | null>;
+
+  /**
+   * The lines of each file that differ between the two commits, on the side of `headCommit`, read locally or
+   * remotely. A file without such lines (deleted, or only its mode changed) has an entry without ranges. Null means
+   * unknown, never "nothing changed" and never a partial list; the caller then narrows nothing.
+   */
+  readChangedLineRanges?(
+    worktreePath: string,
+    baseCommit: string,
+    headCommit: string,
+    recordedHost?: AttemptRunnerRecord | null,
+  ): Promise<readonly ChangedFileLines[] | null>;
 
   /**
    * The exact tracked file paths of the repository at `headCommit` (git's own
