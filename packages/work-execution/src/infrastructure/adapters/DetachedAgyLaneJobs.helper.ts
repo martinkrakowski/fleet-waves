@@ -17,6 +17,15 @@
  * a script answer through one strict line parser, the result through the
  * domain's bounded JSON codec. Nothing here throws; every refusal is a typed
  * result.
+ *
+ * The hostile input of this boundary, each with the answer it gets and none of
+ * them a named error: a request over 64 KiB is refused before anything starts
+ * (`refused`, `request-too-large`); a request that does not decode is refused
+ * (`refused`, `invalid-request`); a result over 64 KiB, a script answer over
+ * its buffer and every result text that does not parse, misses a field, holds
+ * a `null` or a wrong type, carries an unknown key, carries a reserved key
+ * (`__proto__`, `constructor`, `prototype`) or gives an array-like object where
+ * an array is declared all read as `unknown`, never as `finished`.
  */
 
 import { createHash } from 'node:crypto';
@@ -189,10 +198,10 @@ if [ -f "$dir/result" ] && [ ! -L "$dir/result" ]; then echo HASRESULT; exit 0; 
 if [ -e "$dir/result" ] || [ -L "$dir/result" ]; then echo UNKNOWN; exit 0; fi
 if printf '' > "$dir/stop.tmp" && mv -- "$dir/stop.tmp" "$dir/stop"; then echo REQUESTED; else echo UNKNOWN; fi`;
 
-/** Lists the names of the entries directly under the root; nothing else is read. */
+/** Lists the names of the job directories directly under the root; nothing else is read. */
 const LIST_SCRIPT = String.raw`root=$1
 if [ -L "$root" ] || [ ! -d "$root" ]; then exit 0; fi
-find "$root" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null`;
+find "$root" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null`;
 
 /** Removes exactly one job directory; only the ssh check calls this on its own refusal. */
 const REMOVE_SCRIPT = String.raw`dir=$1

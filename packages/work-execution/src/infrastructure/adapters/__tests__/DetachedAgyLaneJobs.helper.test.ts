@@ -22,6 +22,8 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 const SECRET = 'TOKEN-LIKE-REQUEST-BODY-0123456789';
 /** A result text the domain codec accepts; the fixed instant is valid and never checked for freshness. */
 const RESULT_TEXT = '{"version":1,"endedAtIso":"2026-12-01T10:00:00.000Z","start":{"outcome":"refused","reason":"seat-unavailable"},"guardChecks":[]}';
+/** One guard check the codec accepts, so a text that only breaks the array guard is refused by that guard alone. */
+const GUARD_CHECK_TEXT = '{"checkedAtIso":"2026-12-01T10:00:00.000Z","durationMs":1,"exitCode":null,"checks":[],"callPoint":"before-run","outcome":"clean","hostName":null}';
 
 function requestOf(over: Partial<AgyLaneJobRequestInput['start']> = {}, hostName = 'lane-host-a'): AgyLaneJobRequestInput {
   return {
@@ -281,7 +283,10 @@ describe('DetachedAgyLaneJobs', () => {
   });
 
   it('reads a malformed or oversized result as unknown', async () => {
-    writeJobDir('agy-job-att-1-r0', { pid: '999999', result: 'garbage' });
+    // The same reader reads the well-formed text as finished, so this case can only fail for its own reason.
+    writeJobDir('agy-job-att-1-r0', { pid: '999999', result: RESULT_TEXT });
+    expect(await readOf()).toMatchObject({ outcome: 'finished' });
+    writeFileSync(join(jobDir(), 'result'), 'garbage');
     expect(await readOf()).toEqual({ outcome: 'unknown' });
     writeFileSync(join(jobDir(), 'result'), `{"version":1,"extra":"${'x'.repeat(70000)}"}`);
     expect(await readOf()).toEqual({ outcome: 'unknown' });
@@ -290,14 +295,20 @@ describe('DetachedAgyLaneJobs', () => {
 
   it.each([
     ['an unknown key', `${RESULT_TEXT.slice(0, -1)},"extra":1}`],
-    ['a reserved key', `${RESULT_TEXT.slice(0, -1)},"__proto__":{"polluted":true}}`],
-    ['guard checks given as an array-like object', `${RESULT_TEXT.slice(0, -1).replace('"guardChecks":[]', '"guardChecks":{"0":{},"length":1}')}`],
+    ['a reserved __proto__ key', `${RESULT_TEXT.slice(0, -1)},"__proto__":{"polluted":true}}`],
+    ['a reserved constructor key', `${RESULT_TEXT.slice(0, -1)},"constructor":{"polluted":true}}`],
+    ['a reserved prototype key', `${RESULT_TEXT.slice(0, -1)},"prototype":{"polluted":true}}`],
+    ['guard checks given as an array-like object', RESULT_TEXT.replace('"guardChecks":[]', `"guardChecks":{"0":${GUARD_CHECK_TEXT},"length":1}`)],
     ['a missing field', '{"version":1,"endedAtIso":"2026-12-01T10:00:00.000Z","guardChecks":[]}'],
     ['a field of the wrong type', '{"version":"1","endedAtIso":"2026-12-01T10:00:00.000Z","start":{"outcome":"refused","reason":"x"},"guardChecks":[]}'],
     ['a null where an object is declared', '{"version":null,"endedAtIso":"2026-12-01T10:00:00.000Z","start":{"outcome":"refused","reason":"x"},"guardChecks":[]}'],
   ])('reads a result with %s as unknown', async (_name, result) => {
-    writeJobDir('agy-job-att-1-r0', { pid: '999999', result });
+    // The same reader reads the well-formed text as finished, so every case here can only fail for its own reason.
+    writeJobDir('agy-job-att-1-r0', { pid: '999999', result: RESULT_TEXT });
+    expect(await readOf()).toMatchObject({ outcome: 'finished' });
+    writeFileSync(join(jobDir(), 'result'), result);
     expect(await readOf()).toEqual({ outcome: 'unknown' });
+    expect(Object.prototype).not.toHaveProperty('polluted');
   });
 
   it('reads a job directory without a pid as running only within thirty seconds', async () => {
@@ -330,6 +341,8 @@ describe('DetachedAgyLaneJobs', () => {
 
   it('finds the highest numbered job of one attempt only', async () => {
     for (const id of ['agy-job-att-r2', 'agy-job-att-r10', 'agy-job-att-1-r99']) writeJobDir(id);
+    // A file that carries a job id is not a job directory and never answers as one.
+    writeFileSync(join(root, 'agy-job-att-r20'), 'not a job directory');
     const options = optionsWith(sleeper());
     expect(await latestAgyLaneJobOf(executor, options, 'att')).toEqual({
       id: 'agy-job-att-r10',
