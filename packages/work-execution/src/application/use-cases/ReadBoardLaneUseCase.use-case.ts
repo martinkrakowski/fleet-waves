@@ -1,0 +1,298 @@
+/**
+ * ReadBoardLaneUseCase: the single-lane waits-for read model shared by the
+ * API, CLI and TUI. It validates the plain request, gathers every board
+ * source through `gatherBoardFacts`, derives the board with the domain's
+ * `deriveWorkBoard`, resolves the one reference against the derived cards and
+ * the gathered plans, and unwraps the domain's `deriveLaneWaits`: a failed
+ * derivation is a typed refusal, never a throw. Reading writes nothing; the
+ * dependencies accept no forge reader, so no forge transport can ever be
+ * invoked.
+ *
+ * Every value crossing a port is untrusted: the request is read once through
+ * `snapshotPlainData`, so a null, array, primitive, extra-key, accessor or
+ * Proxy request is refused without a single Proxy trap or getter running and
+ * without any property ever being read twice. The reference is bounded by
+ * UTF-8 bytes before it is split, and no refusal ever echoes it. No
+ * `console.*` logging anywhere.
+ */
+
+import { isCanonicalIso } from '../../domain/lane-activity-records.js';
+import { MAX_LANE_WAITS_NODE_CAP, deriveLaneWaits } from '../../domain/lane-waits.js';
+import type { LaneRef } from '../../domain/work-board-facts.js';
+import { DEFAULT_BOARD_POLICY, WORK_BOARD_SCHEMA_VERSION, formatLaneRef } from '../../domain/work-board-facts.js';
+import type { BoardPolicy } from '../../domain/work-board-facts.js';
+import { deriveWorkBoard, type WorkBoard } from '../../domain/work-board.js';
+import type {
+  ReadBoardLanePort,
+  ReadBoardLaneRefusalCode,
+  ReadBoardLaneRequest,
+  ReadBoardLaneResult,
+} from '../ports/in/ReadBoardLanePort.in-port.js';
+import type { IsProxy } from '@fleet/shared';
+import { snapshotPlainData } from '@fleet/shared';
+import { gatherBoardFacts, type GatherBoardFactsDependencies } from './gather-board-facts.js';
+
+export interface ReadBoardLaneDependencies extends GatherBoardFactsDependencies {
+  /** The trusted, side-effect-free Proxy detector for the request snapshot. */
+  readonly isProxy: IsProxy;
+  /** Overrides the board policy; the domain defaults apply when absent. */
+  readonly policy?: BoardPolicy;
+}
+
+/** The request's own keys; `ref` and `nowIso` are required, the rest optional. */
+const REQUEST_KEYS = ['ref', 'nowIso', 'sinceIso', 'nodeCap'] as const;
+const REQUIRED_REQUEST_KEYS: readonly string[] = ['ref', 'nowIso'];
+
+/**
+ * The longest valid full plan reference in UTF-8 bytes: a project id of at
+ * most 128, a plan id of at most 128, a lane id of at most 64 and two
+ * slashes. One id's own bound is the domain's; this bound covers the whole
+ * reference, so a valid lane is never refused here.
+ */
+const MAX_LANE_REF_BYTES = 128 + 128 + 64 + 2;
+
+const ENCODER = new TextEncoder();
+
+function refused(code: ReadBoardLaneRefusalCode, reason: string, candidates?: readonly string[]): ReadBoardLaneResult {
+  return candidates === undefined ? { outcome: 'refused', code, reason } : { outcome: 'refused', code, reason, candidates };
+}
+
+function notFound(board: WorkBoard): ReadBoardLaneResult {
+  return { outcome: 'not-found', code: 'lane-not-on-board', readAtIso: board.readAtIso, sources: board.sources };
+}
+
+function isCanonicalInstant(value: unknown): value is string {
+  return typeof value === 'string' && isCanonicalIso(value);
+}
+
+function isValidNodeCap(value: unknown): value is number {
+  return (
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_LANE_WAITS_NODE_CAP
+  );
+}
+
+interface ParsedRef {
+  readonly kind: 'work-order' | 'plan';
+  /** The work-order card key (`wo:<id>`), when the reference is one. */
+  readonly workOrderKey?: string;
+  /** The slash-separated segments, when the reference is a plan reference. */
+  readonly segments?: readonly string[];
+}
+
+/**
+ * Bounds and splits the reference: over-long, empty, whitespace-bearing or
+ * traversing references are malformed before any read. A `wo:` reference
+ * keeps its whole text as the card key; anything else splits on slashes into
+ * two (plan and label) or three (project, plan and lane) segments.
+ */
+function parseRef(ref: string): ParsedRef | null {
+  if (ENCODER.encode(ref).byteLength > MAX_LANE_REF_BYTES) {
+    return null;
+  }
+  if (ref.length === 0 || /\s/.test(ref) || ref.includes('..')) {
+    return null;
+  }
+  if (ref.startsWith('wo:')) {
+    const rest = ref.slice(3);
+    if (rest.length === 0) {
+      return null;
+    }
+    return { kind: 'work-order', workOrderKey: ref };
+  }
+  const segments = ref.split('/');
+  if (segments.length > 3) {
+    return null;
+  }
+  for (const segment of segments) {
+    if (segment.length === 0) {
+      return null;
+    }
+  }
+  return { kind: 'plan', segments };
+}
+
+/** The sorted full references of the cards a short label or plan-and-label names. */
+function shortLabelCandidates(board: WorkBoard, segments: readonly string[]): string[] {
+  const matching = board.lanes.filter((card) =>
+    segments.length === 1
+      ? card.label === segments[0]
+      : card.planId === segments[0] && card.label === segments[1],
+  );
+  return matching.map((card) => formatLaneRef(card.ref)).sort();
+}
+
+/**
+ * Resolves a three-segment reference through the gathered plans: a direct
+ * lane id wins, a former id held by exactly one lane resolves through its
+ * alias, and a former id held by more than one lane is ambiguous.
+ */
+function resolvePlanSegments(
+  plans: ReadonlyArray<{ projectId: string; planId: string; lanes: ReadonlyArray<{ laneId: string; aliases: readonly string[] }> }>,
+  projectId: string,
+  planId: string,
+  laneId: string,
+): { resolved: string | null; ambiguous: string[] | null } {
+  const matching = plans.filter((plan) => plan.projectId === projectId && plan.planId === planId);
+  if (matching.length === 0) {
+    return { resolved: null, ambiguous: null };
+  }
+  for (const plan of matching) {
+    if (plan.lanes.some((lane) => lane.laneId === laneId)) {
+      return { resolved: laneId, ambiguous: null };
+    }
+  }
+  const aliased: Array<{ planProjectId: string; planPlanId: string; lane: string }> = [];
+  for (const plan of matching) {
+    for (const lane of plan.lanes) {
+      if (lane.aliases.includes(laneId)) {
+        aliased.push({ planProjectId: plan.projectId, planPlanId: plan.planId, lane: lane.laneId });
+      }
+    }
+  }
+  if (aliased.length > 1) {
+    return {
+      resolved: null,
+      ambiguous: aliased
+        .map((entry) => formatLaneRef({ kind: 'plan', projectId: entry.planProjectId, planId: entry.planPlanId, laneId: entry.lane }))
+        .sort(),
+    };
+  }
+  if (aliased.length === 1) {
+    return { resolved: aliased[0].lane, ambiguous: null };
+  }
+  return { resolved: null, ambiguous: null };
+}
+
+export class ReadBoardLaneUseCase implements ReadBoardLanePort {
+  constructor(private readonly deps?: ReadBoardLaneDependencies) {}
+
+  async execute(input?: unknown): Promise<ReadBoardLaneResult> {
+    return this.readBoardLane(input as ReadBoardLaneRequest | undefined);
+  }
+
+  async readBoardLane(request?: ReadBoardLaneRequest): Promise<ReadBoardLaneResult> {
+    if (!this.deps) {
+      const error = new Error('Not implemented: ReadBoardLaneUseCase');
+      error.name = 'NotImplementedError';
+      throw error;
+    }
+
+    // One snapshot read: no property on the request is ever read again, so a
+    // throwing getter runs at most once and a Proxy is refused by the trusted
+    // detector without a trap running.
+    const snapshot = snapshotPlainData(request, this.deps.isProxy);
+    if (!snapshot.ok || snapshot.value === null || typeof snapshot.value !== 'object' || Array.isArray(snapshot.value)) {
+      return refused('invalid-request', 'the request is not a plain record with only lane-read keys');
+    }
+    const record = snapshot.value as Record<string, unknown>;
+    const keys = Object.keys(record);
+    for (const key of keys) {
+      if (!(REQUEST_KEYS as readonly string[]).includes(key)) {
+        return refused('invalid-request', 'the request is not a plain record with only lane-read keys');
+      }
+    }
+    for (const key of REQUIRED_REQUEST_KEYS) {
+      if (!Object.hasOwn(record, key)) {
+        return refused('invalid-request', 'the request is not a plain record with only lane-read keys');
+      }
+    }
+    const ref = record.ref;
+    if (typeof ref !== 'string') {
+      return refused('invalid-request', 'ref is not a string');
+    }
+    if (!isCanonicalInstant(record.nowIso)) {
+      return refused('invalid-request', 'nowIso is not a valid ISO instant');
+    }
+    const nowIso = record.nowIso;
+    let sinceIso: string | null | undefined;
+    if (Object.hasOwn(record, 'sinceIso')) {
+      const value = record.sinceIso;
+      if (value === undefined) {
+        return refused('invalid-request', 'the request is not a plain record with only lane-read keys');
+      }
+      if (value !== null && !isCanonicalInstant(value)) {
+        return refused('invalid-request', 'sinceIso is not a valid ISO instant');
+      }
+      sinceIso = value;
+    }
+    let nodeCap: number | undefined;
+    if (Object.hasOwn(record, 'nodeCap')) {
+      const value = record.nodeCap;
+      if (value === undefined) {
+        return refused('invalid-request', 'the request is not a plain record with only lane-read keys');
+      }
+      if (!isValidNodeCap(value)) {
+        return refused('invalid-request', 'nodeCap is not a positive integer within the node cap');
+      }
+      nodeCap = value;
+    }
+
+    // The reference is bounded and split before any read; a malformed
+    // reference is refused without echoing it.
+    const parsed = parseRef(ref);
+    if (parsed === null) {
+      return refused('malformed-ref', 'ref is not a well-formed lane reference');
+    }
+
+    const facts = await gatherBoardFacts(this.deps, { nowIso, slotBudget: null });
+    const derived = deriveWorkBoard(facts, nowIso, this.deps.policy ?? DEFAULT_BOARD_POLICY, { sinceIso: sinceIso ?? null });
+    if (!derived.ok) {
+      switch (derived.reason) {
+        case 'invalid-now':
+          return refused('invalid-request', 'nowIso is not a valid ISO instant');
+        case 'invalid-since':
+          return refused('invalid-request', 'sinceIso is not a valid ISO instant');
+        default:
+          return refused('invalid-board', 'the board could not be derived');
+      }
+    }
+    const board = derived.board;
+
+    let laneRef: LaneRef;
+    if (parsed.kind === 'work-order') {
+      const card = board.lanes.find((entry) => entry.key === parsed.workOrderKey);
+      if (card === undefined) {
+        return notFound(board);
+      }
+      laneRef = card.ref;
+    } else {
+      const segments = parsed.segments as readonly string[];
+      if (segments.length < 3) {
+        return refused('short-label-ref', 'ref is a short label; use a full lane reference', shortLabelCandidates(board, segments));
+      }
+      const resolved = resolvePlanSegments(facts.plans, segments[0], segments[1], segments[2]);
+      if (resolved.ambiguous !== null) {
+        return refused('ambiguous-ref', 'ref is a former lane id held by more than one lane', resolved.ambiguous);
+      }
+      if (resolved.resolved === null) {
+        return notFound(board);
+      }
+      laneRef = { kind: 'plan', projectId: segments[0], planId: segments[1], laneId: resolved.resolved };
+    }
+
+    const waitsOptions: { nodeCap?: number; plans: typeof facts.plans } = { plans: facts.plans };
+    if (nodeCap !== undefined) {
+      waitsOptions.nodeCap = nodeCap;
+    }
+    const waits = deriveLaneWaits(board, laneRef, waitsOptions);
+    if (waits.ok) {
+      return {
+        outcome: 'read',
+        boardLane: {
+          schemaVersion: WORK_BOARD_SCHEMA_VERSION,
+          card: waits.card,
+          lane: waits.lane,
+          waits: waits.waits,
+          noWaits: waits.noWaits,
+          unblocks: waits.unblocks,
+          readAtIso: waits.readAtIso,
+          sources: waits.sources,
+        },
+      };
+    }
+    if (waits.reason === 'invalid-ref') {
+      return refused('malformed-ref', 'ref is not a well-formed lane reference');
+    }
+    return refused('invalid-board', 'the lane waits could not be derived');
+  }
+}
