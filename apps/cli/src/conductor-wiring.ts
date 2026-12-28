@@ -179,7 +179,7 @@ export function laneRunnerCandidateHosts(
   return candidates;
 }
 
-/** The hosts a seat must not start on, asked by the start use case. */
+/** The hosts a seat should start on last, asked by the start use case. */
 type AvoidHostsFor = NonNullable<StartLaneRunDependencies['avoidHostsFor']>;
 
 /**
@@ -199,13 +199,15 @@ async function markedSeatKeys(store: SeatHealthStorePort): Promise<ReadonlySet<s
 }
 
 /**
- * The hosts a seat must not start on: the lane-runner hosts whose credential
+ * The hosts a seat should start on last: the lane-runner hosts whose credential
  * key for that seat is marked in the seat-health store. Composed only behind
  * `policy.seats.skipUnhealthySeatKeys` and a state directory; without either
  * the start asks nothing and the choice is as before. The marks are read on
  * every question, so a mark written after the driver was built is seen; a
- * store that cannot be read answers with no host to avoid. The dry-run
- * driver starts nothing and asks nothing.
+ * store that cannot be read answers with no host to avoid, because a mark is
+ * advice and never stops a start. The seat-health step of the pass raises the
+ * operator's notice about such a store. The dry-run driver starts nothing and
+ * asks nothing.
  */
 export function avoidHostsWiringOf(
   runtime: FleetCliRuntime,
@@ -728,7 +730,7 @@ export function buildLiveConductorDriver(
       enabled: resolveSeatsPolicy(runtime.installation?.policy).rotate.includes('first-pass'),
       commit: execution.commitSeatSelection,
     },
-    // The hosts a seat must not start on, from the seat-health marks; behind
+    // The hosts a seat should start on last, from the seat-health marks; behind
     // the switch and a state directory, the start asks nothing without them.
     ...avoidHostsWiringOf(runtime, options.stateDir),
   });

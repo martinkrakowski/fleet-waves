@@ -174,12 +174,17 @@ describe('LaneRunAdmissionAdapter reserveFirst avoidHosts', () => {
   });
 
   it('chooses as today when every passing host is marked', async () => {
+    // All but the last host marked: the marks decide, only that host is offered.
+    const steered = makeHarness();
+    const last = await steered.adapter.reserveFirst(firstReservationRequest([UNMARKED_HOST, MARKED_HOST]));
+    expect(last).toMatchObject({ outcome: 'reserved', hostName: THIRD_HOST });
+    expect(steered.reserveCalls.map((call) => call.candidateHosts?.map((host) => host.name))).toEqual([[THIRD_HOST]]);
+
+    // The last one marked too: no host is better than another, so one call offers them all.
     const harness = makeHarness();
     const result = await harness.adapter.reserveFirst(firstReservationRequest(HOST_NAMES));
-
     expect(result).toMatchObject({ outcome: 'reserved', hostName: UNMARKED_HOST });
-    expect(harness.reserveCalls).toHaveLength(1);
-    expect(harness.reserveCalls[0]?.candidateHosts?.map((host) => host.name)).toEqual(HOST_NAMES);
+    expect(harness.reserveCalls.map((call) => call.candidateHosts?.map((host) => host.name))).toEqual([HOST_NAMES]);
   });
 
   it('never admits a host the placement rules refuse', async () => {
@@ -194,11 +199,14 @@ describe('LaneRunAdmissionAdapter reserveFirst avoidHosts', () => {
     }
   });
 
-  it('falls through to a marked host when the preferred one cannot be reserved', async () => {
+  it.each([
+    { outcome: 'no-capacity' as const },
+    { outcome: 'no-free-slot' as const, heldCount: 1, maxSlots: 1 },
+  ])('falls through to a marked host when the preferred one cannot be reserved ($outcome)', async (refusal) => {
     const harness = makeHarness({
       reserveAnswer: async (request) => {
         if (request.candidateHosts?.[0]?.name === UNMARKED_HOST) {
-          return { outcome: 'no-capacity' as const };
+          return refusal;
         }
         const reservation = {
           id: request.reservationId,
