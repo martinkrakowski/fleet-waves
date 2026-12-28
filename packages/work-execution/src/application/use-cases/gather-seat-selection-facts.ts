@@ -371,7 +371,8 @@ export interface FixRoundSpent {
  * collected no commit (`no-commit`), was ended at the no-progress cap (`seat-no-progress`), or was
  * cancelled `runner-unavailable` / `runner-refused`. A transient failure placed before the run's
  * latest resume no longer counts. Each seat is tried at most once per round.
- * Empty for any role but `fix`: a first-pass seat is never skipped for this reason.
+ * Empty for any role but `fix`: a first-pass seat is skipped only for an empty result
+ * (`emptyResultFirstPassSeatIndexesOf`).
  */
 export function fixRoundSpentOf(
   attemptRecords: readonly (AttemptRecord | null)[],
@@ -421,6 +422,39 @@ export function noOpFixSeatIndexesOf(
   return fixRoundSpentOf(attemptRecords, entries, runId, round).spentSeatIndexes;
 }
 
+/**
+ * The first-pass seats whose collected result changed nothing although they committed (an outcome of `no-commit` with
+ * a commit list): they answered that there is nothing to do, so asking them again cannot help. Each such seat is
+ * tried once, which ends the rotation at the end of the plan. A seat that made no commit at all may be tried again.
+ */
+function emptyResultFirstPassSeatIndexesOf(attemptRecords: readonly (AttemptRecord | null)[]): number[] {
+  const empty = new Set<number>();
+  for (const attempt of attemptRecords) {
+    const seat = attempt?.seatSelection;
+    if (
+      seat?.role === 'first-pass' && typeof seat.seatIndex === 'number' &&
+      attempt?.outcome === 'no-commit' && (attempt.artifacts?.commitsSinceBase.length ?? 0) > 0
+    ) {
+      empty.add(seat.seatIndex);
+    }
+  }
+  return [...empty].sort((left, right) => left - right);
+}
+
+/** The seats of `role` that no new attempt may re-pick: the round's spent fix seats, or the first-pass seats with an empty result. */
+export function spentImplementerSeatIndexesOf(
+  role: ImplementerSeatRole,
+  attemptRecords: readonly (AttemptRecord | null)[],
+  entries: readonly LaneRunJournalEntryRecord[],
+  runId: string,
+  round: number | undefined,
+): number[] {
+  if (role === 'first-pass') {
+    return emptyResultFirstPassSeatIndexesOf(attemptRecords);
+  }
+  return round === undefined ? [] : noOpFixSeatIndexesOf(attemptRecords, entries, runId, round);
+}
+
 export function selectImplementerSeatFromLane(input: {
   readonly plan: SeatPlan;
   readonly role: ImplementerSeatRole;
@@ -431,10 +465,9 @@ export function selectImplementerSeatFromLane(input: {
   /** CB42: the run's current round; with a `fix` role the seats that no-op'd in it are skipped. */
   readonly round?: number;
 }): ReturnType<typeof selectSeat> {
-  const noOpSeatIndexes =
-    input.role === 'fix' && input.round !== undefined
-      ? noOpFixSeatIndexesOf(input.attemptRecords, input.entries, input.runId, input.round)
-      : [];
+  const noOpSeatIndexes = spentImplementerSeatIndexesOf(
+    input.role, input.attemptRecords, input.entries, input.runId, input.round,
+  );
   return selectSeat({
     plan: input.plan,
     role: input.role,
