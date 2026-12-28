@@ -55,6 +55,7 @@ import type { BudgetRestingResolver } from './budget-preference.js';
 import type { ProjectProfileReadPort } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { AttemptArtifactPort } from '../ports/out/AttemptArtifactPort.out-port.js';
 import type { ReconcileAttemptPort } from '../ports/in/ReconcileAttemptPort.in-port.js';
+import type { ReconcileAttemptDependencies } from './ReconcileAttemptUseCase.use-case.js';
 import type { DispatchAttemptPort } from '../ports/in/DispatchAttemptPort.in-port.js';
 import type { CancelPreparedAttemptPort } from '../ports/in/CancelPreparedAttemptPort.in-port.js';
 import type { StopAttemptPort } from '../ports/in/StopAttemptPort.in-port.js';
@@ -184,6 +185,11 @@ export interface AdvanceLaneRunDependencies {
    */
   readonly computeDigest?: (content: string) => string;
   readonly reconcileAttempt: ReconcileAttemptPort;
+  /**
+   * Reads the late result of the start of a `reconciling` attempt without a session; a definite one is reconciled in
+   * the same pass. Absent, throwing or without a definite result → the run waits as before.
+   */
+  readonly readLateStart?: ReconcileAttemptDependencies['readLateStart'];
   readonly admission: LaneRunAdmissionPort;
   /** A fresh ULID per call (journal entry ids, attempt ids). */
   readonly newUlid: () => string;
