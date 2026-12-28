@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import type { Writable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import type { ConfigLoadResult } from '../config.js';
 import { createGateListHandler, createGatePollHandler, jobEndState } from '../handlers/gate-read.js';
@@ -85,12 +86,15 @@ describe('processPresence', () => {
   });
 
   it.runIf(process.platform === 'linux')('the system reader finds a real process by its argument and a zombie gone', async () => {
-    // The shell starts a child, prints its pid and becomes a program that never waits for it.
-    const parent = spawn('sh', ['-c', 'sh -c "exit 0" & echo $!; exec sleep 60', DIR], { stdio: ['ignore', 'pipe', 'ignore'] });
+    // The shell starts a child, prints its pid and becomes a program that never waits for it. The child
+    // ends only when told to, after that change: a shell still running would collect it, leaving no zombie.
+    const parent = spawn('sh', ['-c', 'sh -c "read line <&3" & echo $!; exec sleep 60', DIR], { stdio: ['ignore', 'pipe', 'ignore', 'pipe'] });
     const job = spawn('sh', ['-c', 'read line', DIR], { stdio: ['pipe', 'ignore', 'ignore'] });
     try {
       await vi.waitFor(() => expect(processPresence(job.pid ?? 0, DIR)).toBe('alive'), 10_000);
-      const zombie = await new Promise<number>((resolve) => parent.stdout.once('data', (chunk: Buffer) => resolve(Number(chunk.toString()))));
+      const zombie = await new Promise<number>((resolve) => parent.stdout?.once('data', (chunk: Buffer) => resolve(Number(chunk.toString()))));
+      await vi.waitFor(() => expect(SYSTEM_PROCESS_READER.commandLine(parent.pid ?? 0)).toBe('sleep\x0060\0'), 10_000);
+      (parent.stdio[3] as Writable).end('go\n');
       await vi.waitFor(() => expect(SYSTEM_PROCESS_READER.stat(zombie)).toMatch(/\) Z /), 10_000);
       expect(SYSTEM_PROCESS_READER.commandLine(zombie)).toBe('');
       expect(processPresence(zombie, DIR)).toBe('gone');
