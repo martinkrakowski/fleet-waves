@@ -163,6 +163,26 @@ describe("the setup draft of the tab", () => {
     }
   });
 
+  it("refuses a stored draft whose repeated key hides secret-shaped text", () => {
+    const token = ["gh", "p_", "A".repeat(24)].join("");
+    const base = stored();
+    const hidden = [
+      base.replace(
+        '"candidate":{"profile":"single"',
+        `"candidate":{"note":${JSON.stringify(token)},"note":"ok","profile":"single"`,
+      ),
+      base.replace(
+        '"candidate":{"profile":"single"',
+        `"candidate":{"\\u006eote":${JSON.stringify(token)},"note":"ok","profile":"single"`,
+      ),
+      base.replace('"candidate":', `"candidate":{"note":${JSON.stringify(token)}},"candidate":`),
+    ];
+    for (const text of hidden) {
+      expect(text).not.toBe(base);
+      expect(loadSetupDraft(holding(text).storage)).toBeNull();
+    }
+  });
+
   it("refuses unknown withheld names, control characters and over-deep candidates", () => {
     const { storage, items } = memoryStorage();
     expect(saveSetupDraft(DRAFT, storage)).toBe(true);

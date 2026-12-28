@@ -87,11 +87,114 @@ function isIsoInstant(text: string): boolean {
   return !Number.isNaN(date.getTime()) && date.toISOString() === text;
 }
 
+type JsonCursor = { readonly text: string; index: number };
+
+function skipWhitespace(cursor: JsonCursor): void {
+  while (cursor.index < cursor.text.length && /\s/.test(cursor.text[cursor.index] ?? "")) {
+    cursor.index += 1;
+  }
+}
+
+/** Reads one string token; the text is already known to parse as JSON. */
+function readJsonString(cursor: JsonCursor): string {
+  const start = cursor.index;
+  cursor.index += 1;
+  while (cursor.index < cursor.text.length) {
+    const char = cursor.text[cursor.index];
+    cursor.index += 1;
+    if (char === "\\") {
+      cursor.index += 1;
+    } else if (char === '"') {
+      break;
+    }
+  }
+  return JSON.parse(cursor.text.slice(start, cursor.index)) as string;
+}
+
+function skipJsonValue(cursor: JsonCursor): boolean {
+  skipWhitespace(cursor);
+  const char = cursor.text[cursor.index];
+  if (char === '"') {
+    readJsonString(cursor);
+    return false;
+  }
+  if (char === "{") {
+    return skipJsonObject(cursor);
+  }
+  if (char === "[") {
+    return skipJsonArray(cursor);
+  }
+  while (cursor.index < cursor.text.length && !/[\s,\]}]/.test(cursor.text[cursor.index] ?? "")) {
+    cursor.index += 1;
+  }
+  return false;
+}
+
+function skipJsonObject(cursor: JsonCursor): boolean {
+  cursor.index += 1;
+  skipWhitespace(cursor);
+  const keys = new Set<string>();
+  if (cursor.text[cursor.index] === "}") {
+    cursor.index += 1;
+    return false;
+  }
+  while (cursor.index < cursor.text.length) {
+    skipWhitespace(cursor);
+    const key = readJsonString(cursor);
+    if (keys.has(key)) {
+      return true;
+    }
+    keys.add(key);
+    skipWhitespace(cursor);
+    cursor.index += 1;
+    if (skipJsonValue(cursor)) {
+      return true;
+    }
+    skipWhitespace(cursor);
+    const separator = cursor.text[cursor.index];
+    cursor.index += 1;
+    if (separator === "}") {
+      return false;
+    }
+  }
+  return false;
+}
+
+function skipJsonArray(cursor: JsonCursor): boolean {
+  cursor.index += 1;
+  skipWhitespace(cursor);
+  if (cursor.text[cursor.index] === "]") {
+    cursor.index += 1;
+    return false;
+  }
+  while (cursor.index < cursor.text.length) {
+    if (skipJsonValue(cursor)) {
+      return true;
+    }
+    skipWhitespace(cursor);
+    const separator = cursor.text[cursor.index];
+    cursor.index += 1;
+    if (separator === "]") {
+      return false;
+    }
+  }
+  return false;
+}
+
+/** Whether any object repeats a key, which `JSON.parse` would silently overwrite. */
+function hasRepeatedKeys(text: string): boolean {
+  return skipJsonValue({ text, index: 0 });
+}
+
 function decodeDraft(text: string): SetupDraft | null {
   if (new TextEncoder().encode(text).byteLength > MAX_SETUP_TEXT_BYTES) {
     return null;
   }
-  const value = parseJson(text)?.value;
+  const parsed = parseJson(text);
+  if (parsed === null || hasRepeatedKeys(text)) {
+    return null;
+  }
+  const value = parsed.value;
   const head = draftShape(value);
   if (head === null || !isRecord(value)) {
     return null;
