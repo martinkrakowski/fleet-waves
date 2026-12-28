@@ -139,6 +139,8 @@ const RUNTIME_ONLY = new Set([
   // Trusted TLS proxy peer addresses for the /runner path space, read once by the API startup plugin
   // (apps/api/server/wiring/runner/runner-operator-config.ts); no build or test output depends on it.
   "FLEET_RUNNER_TRUSTED_PROXIES",
+  // API process switch that keeps the lease store's memory in a state file, read once at start; no build or test output depends on it.
+  "FLEET_RUNNER_DURABLE_OUTCOMES",
   "FLEET_WORKTREE_SSH_HOST",
   "FLEET_FORGE_PUSH_ORIGIN",
   "FLEET_OWNER_PUBLIC_KEY",
