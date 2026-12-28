@@ -31,12 +31,11 @@
  * keyword stays. Other forms are not read: a list or an object as the value, a
  * value on the next line after another name than an authorization header, a name
  * with other punctuation in it, or a name spelled with character escapes.
- * Two rules hide long runs of text at the end of the set. A run of 32 or more
- * hexadecimal characters is hidden when it carries a decimal digit; a run of
- * the letters a-f alone is text and stays readable. A run of 40 or more
- * characters is hidden when a piece of it holds an upper-case letter, a
- * lower-case letter and a digit. A labelled forty-digit commit id and the known
- * ids (`run-`, `attempt-`, `pass-`, `wo-`) stay readable inside such a run.
+ * Two rules at the end of the set hide long runs of text. Every run of 32 or
+ * more hexadecimal digits is hidden, one of letters only included, except a
+ * labelled forty-digit commit id and the payload of a known id. A run of 40 or
+ * more characters is hidden when a piece of it holds an upper-case letter, a
+ * lower-case letter and a digit; the known ids inside it stay readable.
  */
 
 /** One named redaction rule. The pattern is cloned before use, so its state is never shared. */
@@ -1194,59 +1193,48 @@ const KNOWN_ID_PATTERNS: readonly (readonly [shape: KnownIdShape, pattern: RegEx
     shape.joined === true
       ? `[${shape.alphabet}]+(?:-[${shape.alphabet}]+)*`
       : `[${shape.alphabet}]{${shape.minLength},${shape.maxLength}}`;
-  // A joined payload ends where its last word ends; a fixed payload must not be
-  // the beginning of a longer one.
-  const after = shape.joined === true ? '' : '(?![A-Za-z0-9])';
-  // A known id may stand after a hyphen or another character that is no letter
-  // and no digit, so a hyphen-delimited run keeps it; a letter or a digit
-  // before the prefix means the prefix is part of a longer word.
-  return [shape, new RegExp(`(?<![A-Za-z0-9])${shape.prefix}${body}${after}`, 'g')];
+  // No letter and no digit stands directly before the prefix or after the
+  // payload, so a hyphen may delimit an id and a joined payload ends with a whole word.
+  return [shape, new RegExp(`(?<![A-Za-z0-9])${shape.prefix}${body}(?![A-Za-z0-9])`, 'g')];
 });
 
 /** Whether a labelled forty-digit commit id stands directly before `start`. */
 function hasCommitLabel(text: string, start: number): boolean {
   const windowStart = Math.max(0, start - MAX_RULE_LOOKBACK);
   const window = text.slice(windowStart, start);
-  // A truncated window has no start-of-text boundary; a word sentinel keeps it from looking like one.
-  return COMMIT_LABEL_PATTERN.test(windowStart === 0 ? window : `X${window}`);
+  if (windowStart === 0) {
+    return COMMIT_LABEL_PATTERN.test(window);
+  }
+  // A label may begin at the first character of the window. The character before it only tells
+  // whether a word begins there; the word sentinel keeps a label from beginning any earlier.
+  return COMMIT_LABEL_PATTERN.test(`X${text.charAt(windowStart - 1)}${window}`);
 }
+
+/** A letter or a digit of any script at the end of the text before an id. */
+const WORD_CHARACTER_BEFORE = /[\p{L}\p{N}]$/u;
+/** A letter or a digit of any script at the start of the text after an id. */
+const WORD_CHARACTER_AFTER = /^[\p{L}\p{N}]/u;
 
 /** Whether a hex match is the exact payload of a known id in the table. */
 function isKnownHexId(text: string, start: number, length: number): boolean {
   const before = text.slice(Math.max(0, start - MAX_RULE_LOOKBACK), start);
-  const after = text.charAt(start + length);
+  // Two units, so a character outside the basic plane is read whole.
+  const after = text.slice(start + length, start + length + 2);
   return KNOWN_ID_SHAPES.some((shape) => {
     if (shape.hex !== true || shape.minLength !== length || shape.maxLength !== length) {
       return false;
     }
-    const beforePrefix = before.charAt(before.length - shape.prefix.length - 1);
     return (
       before.endsWith(shape.prefix) &&
-      !/[A-Za-z0-9]/.test(beforePrefix) &&
-      !/[A-Za-z0-9]/.test(after)
+      !WORD_CHARACTER_BEFORE.test(before.slice(0, -shape.prefix.length)) &&
+      !WORD_CHARACTER_AFTER.test(after)
     );
   });
-}
-
-/** A decimal digit, read in a piece of text. */
-const DECIMAL_DIGIT = /[0-9]/;
-
-/**
- * Whether a hexadecimal run carries a decimal digit. A run of the letters a-f
- * alone is no hexadecimal id: it is text, and hiding it would swallow the text
- * around it, so it stays readable.
- */
-function holdsDecimalDigit(text: string, start: number, end: number): boolean {
-  return DECIMAL_DIGIT.test(text.slice(start, end));
 }
 
 /** Decides what one long-hex match does, keeping only the two declared exceptions. */
 function longHexStep(rule: OrchestratorRedactionRule, text: string, match: RuleMatch): RuleStep {
   const length = match.end - match.start;
-  // A run of the letters a-f alone is no hexadecimal id and stays readable.
-  if (!holdsDecimalDigit(text, match.start, match.end)) {
-    return { kind: 'skip', next: match.end };
-  }
   if ((length === 40 && hasCommitLabel(text, match.start)) || isKnownHexId(text, match.start, length)) {
     return { kind: 'skip', next: match.end };
   }

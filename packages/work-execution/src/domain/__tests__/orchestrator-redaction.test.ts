@@ -1183,21 +1183,110 @@ describe('orchestrator redaction', () => {
     }
   });
 
-  it('keeps a long hexadecimal run without a decimal digit readable', () => {
-    const letters = 'deadbeef'.repeat(6);
-    expect(redactOrchestratorText(`before ${letters} after`, 4096)).toEqual({
-      text: `before ${letters} after`,
-      redactions: 0,
-      truncated: false,
-    });
-
-    const withDigit = 'deadbeef1'.repeat(5);
-    expect(redactOrchestratorText(`before ${withDigit} after`, 4096)).toEqual({
-      text: 'before [redacted:long-hex] after',
-      redactions: 1,
-      truncated: false,
-    });
+  it('hides an opaque run from 40 characters on when a piece of 20 mixes cases and digits', () => {
+    const marker = '[redacted:long-opaque-blob]';
+    const mixed = 'Gh1Jk2Lm3Np4'.repeat(4);
+    const words = 'plain-words-with-no-other-case';
+    const strange = `run-${'I'.repeat(26)}`;
+    for (const hidden of [mixed.slice(0, 40), `${words}/${mixed.slice(0, 20)}`, `${mixed.slice(0, 20)}/${strange}`]) {
+      expect(redactOrchestratorText(`before ${hidden} after`, 4096), hidden).toEqual({
+        text: `before ${marker} after`,
+        redactions: 1,
+        truncated: false,
+      });
+    }
+    for (const kept of [
+      mixed.slice(0, 39),
+      `${words}/${mixed.slice(0, 19)}`,
+      mixed.toLowerCase(),
+      mixed.toUpperCase(),
+      mixed.replace(/[0-9]/g, 'x'),
+      `commit ${'A1b2C3d4'.repeat(5)}`,
+    ]) {
+      expect(redactOrchestratorText(kept, 4096), kept).toEqual({ text: kept, redactions: 0, truncated: false });
+    }
   });
+
+  it('ends a joined known id at a whole word', () => {
+    const marker = '[redacted:long-opaque-blob]';
+    const tail = '-Op8Qr9St0Uv1Wx2Yz3Ab4Cd5';
+    for (const [run, expected] of [
+      [`wo-first-second-thirdXy${tail}`, `wo-first-second${marker}`],
+      [`wo-firstXy-second-third${tail}`, marker],
+      [`zwo-first-second-third${tail}`, marker],
+    ] as const) {
+      expect(redactOrchestratorText(`before ${run} after`, 4096), run).toEqual({
+        text: `before ${expected} after`,
+        redactions: 1,
+        truncated: false,
+      });
+    }
+  });
+
+  it('hides a long hexadecimal run of letters only or digits only, in either case and at both ends of the text', () => {
+    const marker = '[redacted:long-hex]';
+    const letters = 'abcdef'.repeat(8);
+    for (const run of [letters, letters.toUpperCase(), 'd'.repeat(32), '7'.repeat(32), 'f'.repeat(40)]) {
+      for (const [before, after] of [['', ''], ['', ' after'], ['before ', ''], ['before ', ' after']] as const) {
+        expect(redactOrchestratorText(`${before}${run}${after}`, 4096), `${before}${run}${after}`).toEqual({
+          text: `${before}${marker}${after}`,
+          redactions: 1,
+          truncated: false,
+        });
+      }
+    }
+    for (const kept of ['d'.repeat(31), `sha: ${'d'.repeat(40)}`, `run-${'d'.repeat(64)}`]) {
+      expect(redactOrchestratorText(kept, 4096), kept).toEqual({ text: kept, redactions: 0, truncated: false });
+    }
+  });
+
+  it('hides the payload of a known hexadecimal id beside a letter of any script', () => {
+    const hex64 = 'a1b2c3d4'.repeat(8);
+    for (const letter of ['z', '7', '\u00e9', '\u{1d4d0}']) {
+      expect(redactOrchestratorText(`${letter}run-${hex64}`, 4096).text, letter).toBe(
+        `${letter}run-[redacted:long-hex]`,
+      );
+      expect(redactOrchestratorText(`run-${hex64}${letter === '7' ? 'z' : letter}`, 4096).text, letter).toBe(
+        `run-[redacted:long-hex]${letter === '7' ? 'z' : letter}`,
+      );
+    }
+    for (const kept of [`-run-${hex64}-`, `(run-${hex64})`]) {
+      expect(redactOrchestratorText(kept, 4096), kept).toEqual({ text: kept, redactions: 0, truncated: false });
+    }
+  });
+
+  it('decides each of several long runs on its own and changes nothing when applied again', () => {
+    const commit = 'a1b2c3d4'.repeat(5);
+    const runId = `run-${'0123456789ABCDEFGHJKMNPQRS'}`;
+    const opaque = 'Gh1Jk2Lm3'.repeat(5);
+    const text = `sha ${commit} ${commit} base=${commit}, ${opaque}-${runId}-${opaque} run-${'d'.repeat(64)} ${'e'.repeat(41)}`;
+    const expected = {
+      text: `sha ${commit} [redacted:long-hex] base=${commit}, [redacted:long-opaque-blob]${runId}[redacted:long-opaque-blob] run-${'d'.repeat(64)} [redacted:long-hex]`,
+      redactions: 3,
+      truncated: false,
+    };
+    expect(redactOrchestratorText(text, 4096)).toEqual(expected);
+    expect(redactOrchestratorText(expected.text, 4096)).toEqual({ ...expected, redactions: 0 });
+  });
+
+  it('decides one run that fills the whole scan bound', () => {
+    const size = 1024 * 1024;
+    const fill = (unit: string): string => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+    for (const [unit, expected] of [
+      ['d', '[redacted:long-hex]'],
+      ['Ab1Cd2Ef3Gh4', '[redacted:long-opaque-blob]'],
+    ] as const) {
+      expect(redactOrchestratorText(fill(unit), size), unit).toEqual({
+        text: expected,
+        redactions: 1,
+        truncated: false,
+      });
+    }
+    const joined = `wo${fill('-lane')}`.slice(0, size);
+    const result = redactOrchestratorText(joined, size);
+    expect(result.redactions).toBe(0);
+    expect(result.text === joined).toBe(true);
+  }, 60_000);
 
   it('leaves repository paths, branch names and dated ids as they are', () => {
     for (const text of [
@@ -1221,6 +1310,20 @@ describe('orchestrator redaction', () => {
       redactions: 1,
       truncated: false,
     });
+    // Text before the label does not move the bound: the label word itself begins 64 or 65 characters before the run.
+    for (const label of [`sha${' '.repeat(60)}=`, `sha"${' '.repeat(59)}=`, `headRefOid${' '.repeat(53)}=`]) {
+      expect(label).toHaveLength(64);
+      for (const before of ['note ', 'a, ', '\n', '"']) {
+        const kept = `${before}${label}${commit}`;
+        expect(redactOrchestratorText(kept, 4096), kept).toEqual({ text: kept, redactions: 0, truncated: false });
+        const far = `${before}${label.slice(0, -1)} =${commit}`;
+        expect(redactOrchestratorText(far, 4096), far).toEqual({
+          text: `${far.slice(0, -commit.length)}[redacted:long-hex]`,
+          redactions: 1,
+          truncated: false,
+        });
+      }
+    }
     const embedded = `Xsha${' '.repeat(60)}=${commit}`;
     expect(redactOrchestratorText(embedded, 4096), 'embedded').toEqual({
       text: `${embedded.slice(0, -commit.length)}[redacted:long-hex]`,
