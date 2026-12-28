@@ -25,6 +25,7 @@ import {
   setChangeStreamMaxOpenForTests,
 } from '../changes/change-stream';
 import type { ChangeFeed } from '../changes/change-feed';
+import { StateWriteWatcher } from '../changes/state-write-watcher';
 
 const TOKEN = 'a'.repeat(32);
 
@@ -285,11 +286,15 @@ describe('GET /v1/changes', () => {
     }
   });
 
-  // The watcher drives itself on a 2s interval: a foreign write is confirmed
-  // only on the third tick (baseline, suspect, foreign), so the fake clock is
-  // advanced past three ticks instead of sleeping on real timers.
-  const TICKS = 2000;
-  const WATCHED_CYCLES = 7000;
+  // The watcher drives itself on a 2s interval, and each tick reads the real
+  // files. The clock is fake, the file reads are not: every tick is started by
+  // the clock and then awaited, so the host's speed decides nothing.
+  const TICK_MS = 2000;
+  // A foreign write is suspect on the first tick after it and reported on the
+  // second; the third shows that nothing else follows.
+  const TICKS_AFTER_WRITE = 3;
+
+  type RunTicks = (count: number) => Promise<void>;
 
   function kindsSince(feed: ChangeFeed, cursor: string): string[] {
     const read = feed.read(cursor);
@@ -297,30 +302,40 @@ describe('GET /v1/changes', () => {
     return read.entries.map((entry) => entry.kind);
   }
 
-  async function withFakeWatcherClock(run: (stateDir: string, feed: ChangeFeed) => Promise<void>) {
+  async function withFakeWatcherClock(
+    run: (stateDir: string, feed: ChangeFeed, runTicks: RunTicks) => Promise<void>,
+  ) {
     vi.useFakeTimers();
+    const tick = vi.spyOn(StateWriteWatcher.prototype, 'tick');
+    // Exactly one tick starts per interval, and its file reads end before the next one.
+    const runTicks: RunTicks = async (count) => {
+      for (let done = 0; done < count; done += 1) {
+        const before = tick.mock.results.length;
+        await vi.advanceTimersByTimeAsync(TICK_MS);
+        expect(tick.mock.results).toHaveLength(before + 1);
+        await tick.mock.results[before]!.value;
+      }
+    };
     try {
       const stateDir = await makeTempDir();
       setActiveApiToken(TOKEN);
       configureFleetApiRuntime({ stateDir });
-      await run(stateDir, getChangeFeed()!);
+      await run(stateDir, getChangeFeed()!, runTicks);
     } finally {
       configureFleetApiRuntime(null);
       setActiveApiToken(null);
+      tick.mockRestore();
       vi.useRealTimers();
     }
   }
 
   it('a foreign write to the plan store becomes a resync', async () => {
-    await withFakeWatcherClock(async (stateDir, feed) => {
+    await withFakeWatcherClock(async (stateDir, feed, runTicks) => {
       const cursor = `${feed.streamId}:${feed.headSeq}`;
-      // The watcher baselines on its first tick, so let that pass before the
-      // foreign write; the change is then reported on the third tick after it.
-      await vi.advanceTimersByTimeAsync(TICKS);
-      await vi.advanceTimersByTimeAsync(0);
-      await vi.advanceTimersByTimeAsync(0);
+      // The first tick is the baseline the foreign write is compared with.
+      await runTicks(1);
       await writeFile(join(stateDir, 'lane-plans.json'), '{}\n');
-      await vi.advanceTimersByTimeAsync(WATCHED_CYCLES + TICKS);
+      await runTicks(TICKS_AFTER_WRITE);
       const kinds = kindsSince(feed, cursor);
       expect(kinds).toContain('resync');
       expect(kinds).not.toContain('plan');
@@ -328,13 +343,11 @@ describe('GET /v1/changes', () => {
   });
 
   it('a foreign write to the merge record store becomes a resync', async () => {
-    await withFakeWatcherClock(async (stateDir, feed) => {
+    await withFakeWatcherClock(async (stateDir, feed, runTicks) => {
       const cursor = `${feed.streamId}:${feed.headSeq}`;
-      await vi.advanceTimersByTimeAsync(TICKS);
-      await vi.advanceTimersByTimeAsync(0);
-      await vi.advanceTimersByTimeAsync(0);
+      await runTicks(1);
       await writeFile(join(stateDir, 'merge-records.json'), '{}\n');
-      await vi.advanceTimersByTimeAsync(WATCHED_CYCLES + TICKS);
+      await runTicks(TICKS_AFTER_WRITE);
       const kinds = kindsSince(feed, cursor);
       expect(kinds).toContain('resync');
       expect(kinds).not.toContain('merge');
@@ -342,13 +355,11 @@ describe('GET /v1/changes', () => {
   });
 
   it('a plan saved by this process gives a plan entry and no resync', async () => {
-    await withFakeWatcherClock(async (stateDir, feed) => {
+    await withFakeWatcherClock(async (_stateDir, feed, runTicks) => {
       const cursor = `${feed.streamId}:${feed.headSeq}`;
       // Baseline before saving so the save itself is observed as a change the
       // watcher must recognize as local, not as the first baseline stamp.
-      await vi.advanceTimersByTimeAsync(TICKS);
-      await vi.advanceTimersByTimeAsync(0);
-      await vi.advanceTimersByTimeAsync(0);
+      await runTicks(1);
       await workComposition().lanePlanRepo.saveLanePlan({
         version: LANE_PLAN_RECORD_VERSION,
         projectId: 'proj-changes',
@@ -361,7 +372,7 @@ describe('GET /v1/changes', () => {
         exclusiveOrder: [],
         importedAtIso: new Date().toISOString(),
       });
-      await vi.advanceTimersByTimeAsync(WATCHED_CYCLES + TICKS);
+      await runTicks(TICKS_AFTER_WRITE);
       const kinds = kindsSince(feed, cursor);
       expect(kinds).toContain('plan');
       expect(kinds).not.toContain('resync');
@@ -369,11 +380,9 @@ describe('GET /v1/changes', () => {
   });
 
   it('a merge record saved by this process gives a merge entry and no resync', async () => {
-    await withFakeWatcherClock(async (stateDir, feed) => {
+    await withFakeWatcherClock(async (_stateDir, feed, runTicks) => {
       const cursor = `${feed.streamId}:${feed.headSeq}`;
-      await vi.advanceTimersByTimeAsync(TICKS);
-      await vi.advanceTimersByTimeAsync(0);
-      await vi.advanceTimersByTimeAsync(0);
+      await runTicks(1);
       await workComposition().mergeRecordRepo.saveMergeRecord({
         schemaVersion: MERGE_RECORD_SCHEMA_VERSION,
         repository: 'example/repo',
@@ -384,7 +393,7 @@ describe('GET /v1/changes', () => {
         source: 'forge-observation',
         merger: 'unknown',
       });
-      await vi.advanceTimersByTimeAsync(WATCHED_CYCLES + TICKS);
+      await runTicks(TICKS_AFTER_WRITE);
       const kinds = kindsSince(feed, cursor);
       expect(kinds).toContain('merge');
       expect(kinds).not.toContain('resync');
