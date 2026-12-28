@@ -49,6 +49,9 @@ const EXTENSIONS = new Set([
 // is a review decision: if a task's result can depend on the variable, declare it in turbo.json
 // `env` instead.
 const RUNTIME_ONLY = new Set([
+  // Host agent switch that keeps and delivers the results of lane starts, read once when the pull agent
+  // starts (apps/hostd/src/pull-main.ts); a runtime setting, not a build or test input.
+  "FLEET_HOSTD_RESULT_OUTBOX",
   // API process switch that lets a named service caller answer a question, read once at start; no build or test output depends on it.
   "FLEET_API_SERVICE_ANSWERS",
   // Operator-host settings of the conductor worktree gc's grace-period reap (grace hours, bundle directory), read once when the
