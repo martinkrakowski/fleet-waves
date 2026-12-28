@@ -86,6 +86,42 @@ async function restored(l: Lane): Promise<string> {
 
 const read = (root: string, name: string) => fs.readFile(path.join(root, name), 'utf8').catch(() => null);
 
+/** Every file under a repository's object store, as sorted relative paths. */
+async function objectFiles(repo: string): Promise<string[]> {
+  const root = path.join(repo, '.git', 'objects');
+  const out: string[] = [];
+  const walk = async (dir: string, rel: string): Promise<void> => {
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      const name = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        await walk(path.join(dir, entry.name), name);
+      } else {
+        out.push(name);
+      }
+    }
+  };
+  await walk(root, '');
+  return out.sort();
+}
+
+const namedEntries = async (dir: string, prefix: string): Promise<string[]> =>
+  (await fs.readdir(dir)).filter((name) => name.startsWith(prefix)).sort();
+
+const scratchFolders = (dir: string) => namedEntries(dir, '.fleet-index.');
+const tempFiles = (dir: string) => namedEntries(dir, '.fleet-patch.');
+
+/*
+ * Hostile input on the two mktemp answers and the rev-parse answer of
+ * generateWorktreeDiff is checked once, in one path parser. Every refusal is
+ * the typed result `git-refused`; nothing throws. Bounded bytes (over 4096
+ * characters) and schema validation (more than one line, not absolute, empty
+ * answer, null exit code, wrong type) are refused with `git-refused`. Exact
+ * keys: an unknown key cannot occur because the answer is text, not an object.
+ * Reserved keys (__proto__, constructor, prototype): folder names in the store
+ * path are ordinary text. An array-like object where an array is declared:
+ * none exists, because the answer is text and no array is declared.
+ */
+
 describe('the saved patch and ignored files added by force', () => {
   it('saves an ignored file added by force together with the other edits', async () => {
     const l = await lane();
@@ -312,5 +348,260 @@ describe('the saved patch and ignored files added by force', () => {
       return l.rec.commands.length;
     };
     expect(await counted(500)).toBe(await counted(1));
+  });
+});
+
+describe('the scratch object directory of a saved patch', () => {
+  it('adds no object to the clone when a patch is saved or compared', async () => {
+    const l = await lane();
+    await write(l.repo, 'a.txt', 'two\n');
+    await write(l.repo, 'new.txt', 'new\n');
+    const before = await objectFiles(l.repo);
+    expect((await save(l)).outcome).toBe('preserved');
+    expect(await l.adapter.verifySavedPatchExact({ worktreePath: l.repo, patchPath: l.patch })).toBe(true);
+    expect(await objectFiles(l.repo)).toEqual(before);
+    expect(await scratchFolders(l.patches)).toEqual([]);
+    expect(await tempFiles(l.patches)).toEqual([]);
+  });
+
+  it('saves the same bytes with and without a store that already holds the files', async () => {
+    const plain = await lane();
+    const primed = await lane();
+    for (const l of [plain, primed]) {
+      await write(l.repo, 'a.txt', 'two\n');
+      await write(l.repo, 'fresh.txt', 'content absent from any commit\n');
+    }
+    await git(primed.repo, ['hash-object', '-w', path.join(primed.repo, 'a.txt')]);
+    await git(primed.repo, ['hash-object', '-w', path.join(primed.repo, 'fresh.txt')]);
+    expect((await save(plain)).outcome).toBe('preserved');
+    expect((await save(primed)).outcome).toBe('preserved');
+    expect(await fs.readFile(primed.patch)).toEqual(await fs.readFile(plain.patch));
+    expect(await read(await restored(plain), 'fresh.txt')).toBe('content absent from any commit\n');
+  });
+
+  it('saves from a linked worktree of a clone that borrows its objects', async () => {
+    const source = await temp('fleet-forced-source-');
+    await git(source, ['init', '-q']);
+    await fs.writeFile(path.join(source, 'a.txt'), 'one\n');
+    await git(source, ['add', '.']);
+    await git(source, ['commit', '-q', '-m', 'init']);
+    const borrower = await temp('fleet-forced-borrower-');
+    await git(borrower, ['clone', '-q', '--shared', source, '.']);
+    const linked = await temp('fleet-forced-linked-');
+    await git(borrower, ['worktree', 'add', '-q', '--detach', linked, 'HEAD']);
+    await write(linked, 'a.txt', 'two\n');
+    await write(linked, 'new.txt', 'new\n');
+    const sourceBefore = await objectFiles(source);
+    const borrowerBefore = await objectFiles(borrower);
+    const patches = await temp('fleet-forced-linked-patches-');
+    const patch = path.join(patches, 'saved.park.patch');
+    const adapter = new WorkspaceAdapter({ executor: new LocalExecutor() });
+    expect((await adapter.preserveWorktreeEdits({ worktreePath: linked, patchPath: patch })).outcome).toBe('preserved');
+    expect(await objectFiles(source)).toEqual(sourceBefore);
+    expect(await objectFiles(borrower)).toEqual(borrowerBefore);
+    const copy = await temp('fleet-forced-linked-copy-');
+    await git(copy, ['clone', '-q', source, '.']);
+    await git(copy, ['apply', '--', patch]);
+    expect(await read(copy, 'a.txt')).toBe('two\n');
+    expect(await read(copy, 'new.txt')).toBe('new\n');
+  });
+
+  it('saves when the clone path holds a colon, a space, a quote or a backslash', async () => {
+    const parent = await temp('fleet-forced-special-');
+    const repo = path.join(parent, 'clone: with space "quote" and \\slash');
+    await fs.mkdir(repo);
+    dirs.add(repo);
+    await git(repo, ['init', '-q']);
+    await fs.writeFile(path.join(repo, 'a.txt'), 'one\n');
+    await git(repo, ['add', '.']);
+    await git(repo, ['commit', '-q', '-m', 'init']);
+    await write(repo, 'a.txt', 'two\n');
+    await write(repo, 'new.txt', 'new\n');
+    const patches = await temp('fleet-forced-special-patches-');
+    const patch = path.join(patches, 'saved.park.patch');
+    const rec = new Recording();
+    const adapter = new WorkspaceAdapter({ executor: rec });
+    const before = await objectFiles(repo);
+    expect((await adapter.preserveWorktreeEdits({ worktreePath: repo, patchPath: patch })).outcome).toBe('preserved');
+    expect(await objectFiles(repo)).toEqual(before);
+    const gitCalls = rec.commands.filter((argv) => argv[0] === 'env' && argv.includes('git'));
+    const scratchGit = gitCalls.filter((argv) => argv.some((word) => word.startsWith('GIT_INDEX_FILE=')));
+    expect(scratchGit.length).toBeGreaterThan(0);
+    for (const argv of scratchGit) {
+      expect(argv.some((word) => word.startsWith('GIT_OBJECT_DIRECTORY='))).toBe(true);
+      const alternate = argv.find((word) => word.startsWith('GIT_ALTERNATE_OBJECT_DIRECTORIES='));
+      expect(alternate).toMatch(/^GIT_ALTERNATE_OBJECT_DIRECTORIES=".*\\".*\\\\.*"$/);
+    }
+    for (const argv of gitCalls.filter((argv) => !argv.some((word) => word.startsWith('GIT_INDEX_FILE=')))) {
+      expect(argv.some((word) => word.startsWith('GIT_OBJECT_DIRECTORY=') || word.startsWith('GIT_ALTERNATE_OBJECT_DIRECTORIES='))).toBe(false);
+    }
+    const copy = await temp('fleet-forced-special-copy-');
+    await git(copy, ['clone', '-q', repo, '.']);
+    await git(copy, ['apply', '--', patch]);
+    expect(await read(copy, 'a.txt')).toBe('two\n');
+    expect(await read(copy, 'new.txt')).toBe('new\n');
+  });
+
+  it('applies a saved binary file whose content is in no store', async () => {
+    const l = await lane();
+    const content = Buffer.from([0, 255, 10, 0, 1, 2, 13, 127, 128, 255]);
+    await fs.writeFile(path.join(l.repo, 'blob.bin'), content);
+    const before = await objectFiles(l.repo);
+    expect((await save(l)).outcome).toBe('preserved');
+    expect(await objectFiles(l.repo)).toEqual(before);
+    expect(await fs.readFile(l.patch, 'utf8')).toContain('GIT binary patch');
+    const copy = await restored(l);
+    expect((await fs.readFile(path.join(copy, 'blob.bin'))).equals(content)).toBe(true);
+  });
+
+  it('refuses when the store path cannot be read', async () => {
+    const control = await lane();
+    await write(control.repo, 'a.txt', 'two\n');
+    expect((await save(control)).outcome).toBe('preserved');
+    const badAnswers: CommandRunResult[] = [
+      { exitCode: 1, signal: null, stdout: '/store/.git\n', stderr: 'fatal' },
+      { exitCode: null, signal: null, stdout: '', stderr: '', error: 'timed out' },
+      { exitCode: 0, signal: null, stdout: '', stderr: '' },
+      { exitCode: 0, signal: null, stdout: 'relative/.git\n', stderr: '' },
+      { exitCode: 0, signal: null, stdout: '/store\n/extra\n', stderr: '' },
+    ];
+    for (const answer of badAnswers) {
+      const l = await lane();
+      await write(l.repo, 'a.txt', 'two\n');
+      l.rec.override = (argv) =>
+        argv.includes('rev-parse') && argv.includes('--git-common-dir') ? answer : null;
+      expect(await save(l)).toMatchObject({ outcome: 'refused', reason: 'git-refused' });
+      expect(await scratchFolders(l.patches)).toEqual([]);
+      expect(await tempFiles(l.patches)).toEqual([]);
+    }
+  });
+
+  it('leaves no scratch folder behind', async () => {
+    const control = await lane();
+    await write(control.repo, 'a.txt', 'two\n');
+    expect((await save(control)).outcome).toBe('preserved');
+    const l = await lane();
+    await write(l.repo, 'a.txt', 'two\n');
+    let asked = false;
+    let removal: readonly string[] = [];
+    l.rec.override = (argv) => {
+      if (argv[0] === 'mktemp' && argv[1] === '-d') {
+        asked = true;
+        return null;
+      }
+      if (argv[0] === 'rm' && argv[1] === '-rf' && argv[2] === '--') {
+        removal = argv;
+        return null;
+      }
+      if (argv.includes('add') && argv.includes('-A')) {
+        return { exitCode: 1, signal: null, stdout: '', stderr: 'add failed' };
+      }
+      return null;
+    };
+    expect(await save(l)).toMatchObject({ outcome: 'refused', reason: 'git-refused' });
+    expect(asked).toBe(true);
+    expect(removal.length).toBeGreaterThan(3);
+    expect(removal[3]).toMatch(new RegExp(`^${path.dirname(l.patch)}/\\.fleet-index\\.[A-Za-z0-9]{6}$`));
+    expect(await fs.readdir(l.patches)).toEqual([]);
+  });
+
+  it('removes nothing when the scratch folder name is not one it asked for', async () => {
+    const control = await lane();
+    await write(control.repo, 'a.txt', 'two\n');
+    expect((await save(control)).outcome).toBe('preserved');
+    for (const name of ['.fleet-index.not-asked', '.fleet-index.123456 ']) {
+      const l = await lane();
+      await write(l.repo, 'a.txt', 'two\n');
+      const foreign = path.join(l.patches, name);
+      await fs.mkdir(foreign);
+      const sentinel = path.join(foreign, 'keep.txt');
+      await fs.writeFile(sentinel, 'leave alone\n');
+      const commands: string[][] = [];
+      l.rec.override = (argv) => {
+        commands.push([...argv]);
+        if (argv[0] === 'mktemp' && argv[1] === '-d') {
+          return { exitCode: 0, signal: null, stdout: `${foreign}\n`, stderr: '' };
+        }
+        return null;
+      };
+      expect(await save(l)).toMatchObject({ outcome: 'refused', reason: 'git-refused' });
+      expect(await fs.readFile(sentinel, 'utf8')).toBe('leave alone\n');
+      expect(await fs.readdir(foreign)).toEqual(['keep.txt']);
+      expect(commands.some((argv) => argv.includes('rm') && argv.includes(foreign))).toBe(false);
+      expect(commands.some((argv) => argv.some((word) => word.startsWith('GIT_INDEX_FILE=')))).toBe(false);
+      expect(await fs.readdir(l.patches)).toEqual([name]);
+    }
+  });
+
+  it('refuses a path over 4096 characters with git-refused', async () => {
+    const control = await lane();
+    await write(control.repo, 'a.txt', 'two\n');
+    expect((await save(control)).outcome).toBe('preserved');
+    const long = '/store/' + 'x'.repeat(4096 - '/store/'.length + 1);
+    for (const target of ['rev-parse', 'mktemp -d'] as const) {
+      const l = await lane();
+      await write(l.repo, 'a.txt', 'two\n');
+      l.rec.override = (argv) => {
+        if (target === 'rev-parse' && argv.includes('rev-parse') && argv.includes('--git-common-dir')) {
+          return { exitCode: 0, signal: null, stdout: `${long}\n`, stderr: '' };
+        }
+        if (target === 'mktemp -d' && argv[0] === 'mktemp' && argv[1] === '-d') {
+          return { exitCode: 0, signal: null, stdout: `${long}\n`, stderr: '' };
+        }
+        return null;
+      };
+      expect(await save(l)).toMatchObject({ outcome: 'refused', reason: 'git-refused' });
+      expect(await scratchFolders(l.patches)).toEqual([]);
+    }
+  });
+
+  it('refuses malformed one-line answers, a null exit code and a wrong type with git-refused', async () => {
+    const control = await lane();
+    await write(control.repo, 'a.txt', 'two\n');
+    expect((await save(control)).outcome).toBe('preserved');
+    const bad: CommandRunResult[] = [
+      { exitCode: 0, signal: null, stdout: '/store\n/extra\n', stderr: '' },
+      { exitCode: 0, signal: null, stdout: 'relative/.git\n', stderr: '' },
+      { exitCode: 0, signal: null, stdout: '', stderr: '' },
+      { exitCode: null, signal: null, stdout: '/store/.git\n', stderr: '', error: 'timed out' },
+      { exitCode: 0, signal: null, stdout: null as unknown as string, stderr: '' },
+    ];
+    for (const answer of bad) {
+      const l = await lane();
+      await write(l.repo, 'a.txt', 'two\n');
+      l.rec.override = (argv) =>
+        argv.includes('rev-parse') && argv.includes('--git-common-dir') ? answer : null;
+      expect(await save(l)).toMatchObject({ outcome: 'refused', reason: 'git-refused' });
+      expect(await scratchFolders(l.patches)).toEqual([]);
+    }
+  });
+
+  it('refuses JSON and array-like text while treating reserved folder names in the store path as ordinary text', async () => {
+    for (const stdout of ['{"path":"/store/.git"}\n', '{"0":"/store/.git","length":1}\n', '["/store/.git"]\n']) {
+      const l = await lane();
+      await write(l.repo, 'a.txt', 'two\n');
+      l.rec.override = (argv) =>
+        argv.includes('rev-parse') && argv.includes('--git-common-dir')
+          ? { exitCode: 0, signal: null, stdout, stderr: '' }
+          : null;
+      expect(await save(l)).toMatchObject({ outcome: 'refused', reason: 'git-refused' });
+      expect(await scratchFolders(l.patches)).toEqual([]);
+    }
+    const parent = await temp('fleet-forced-reserved-');
+    const repo = path.join(parent, '__proto__', 'constructor', 'prototype');
+    await fs.mkdir(repo, { recursive: true });
+    await git(repo, ['init', '-q']);
+    await fs.writeFile(path.join(repo, 'a.txt'), 'one\n');
+    await git(repo, ['add', '.']);
+    await git(repo, ['commit', '-q', '-m', 'init']);
+    await write(repo, 'a.txt', 'two\n');
+    const patches = await temp('fleet-forced-reserved-patches-');
+    const patch = path.join(patches, 'saved.park.patch');
+    const adapter = new WorkspaceAdapter({ executor: new LocalExecutor() });
+    expect((await adapter.preserveWorktreeEdits({ worktreePath: repo, patchPath: patch })).outcome).toBe('preserved');
+    const copy = await temp('fleet-forced-reserved-copy-');
+    await git(copy, ['clone', '-q', repo, '.']);
+    await git(copy, ['apply', '--', patch]);
+    expect(await read(copy, 'a.txt')).toBe('two\n');
   });
 });
