@@ -18,6 +18,12 @@ export interface LaneRunFirstReservationRequest {
   readonly seatTool: RunnerKind;
   /** The run's project; only a host that serves it may be offered to the reserve (CB2b). */
   readonly project: ProjectHostScope;
+  /**
+   * SEATHLTH-8: the hosts the seat must not start on, when some unmarked host
+   * is left. Optional: absent, empty or malformed, the choice is as before —
+   * the reserve picks by rank and turn among all the hosts that pass the rules.
+   */
+  readonly avoidHosts?: readonly string[];
   readonly nowIso: string;
 }
 
