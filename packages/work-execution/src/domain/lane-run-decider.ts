@@ -728,6 +728,13 @@ export interface LaneRunFacts {
     readonly mergedConfirmed?: boolean;
     /** With `mergedConfirmed`: whether the merged PR carries the newest collected head (the nearest attempt with artifacts). */
     readonly carry?: 'carried' | 'answered-false' | 'unavailable';
+    /**
+     * The forge confirmed by this pass's reads that the PR was closed without a merge:
+     * a close at least five minutes before the pass, at the run's own branch and base,
+     * not a fork's, and still closed on a fresh read before the decision. The read's
+     * age replaces any stored "seen twice" state; absent reads as unconfirmed.
+     */
+    readonly closedConfirmed?: boolean;
   } | null;
   /** The step whose latest result in this round at this head was a refusal (K1b). */
   readonly refusedStep: LaneRunKeyStep | null;
@@ -2149,6 +2156,24 @@ export function evaluateGlobalLaneRunGuards(
         }
         // CB20: without a pending stop the run waits for the lift instead of parking.
         return facts.stopMode === null ? wait('halted') : park('halted', null);
+      }
+      // A merging run whose pull request was closed unmerged can never settle its
+      // unread `premerge` or `merge-enqueue` intent: the reconcile would wait for
+      // ever, with or without a queued stop. A close this pass's own reads confirm —
+      // old enough, at the run's own branch and base, not a fork's, and still closed
+      // on a fresh read before this decision — ends the run `stopped` instead of
+      // reconciling, before the review a run without the read still needs. A live
+      // queue entry is left as a force stop over a closed pull request leaves it today.
+      if (
+        facts.state === 'merging' &&
+        !facts.halted &&
+        facts.pr !== null &&
+        facts.pr.state === 'closed' &&
+        facts.pr.closedConfirmed === true &&
+        (facts.pendingIntent.step === 'premerge' || facts.pendingIntent.step === 'merge-enqueue') &&
+        facts.mergeEnqueue !== 'merged'
+      ) {
+        return enter('stopped');
       }
       // PMR1: a run already holding an unread pending `premerge` post (posted before
       // the request existed) still needs its review. It does NOT act or park from

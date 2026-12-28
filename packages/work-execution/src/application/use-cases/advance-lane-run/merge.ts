@@ -4,13 +4,13 @@ import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in
 import type { ExecuteAuthorizedForgeActionResult, ExecuteAuthorizedForgeActionRequest } from '../../ports/in/ExecuteAuthorizedForgeActionPort.in-port.js';
 import type { CiStatePort } from '../../ports/out/CiStatePort.out-port.js';
 import type { ConductorForgeGrantResult } from '../../ports/out/ConductorForgeGrantPort.out-port.js';
-import type { ForgeReadPort, PullRequestRef, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
+import type { ForgeReadPort, PullRequestRef, PullRequestSnapshot, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
 import type { ForgeAncestryPort } from '../../ports/out/ForgeAncestryPort.out-port.js';
 import type { ReviewRequestPort, FindReviewReceiptResult, FindLatestReceiptOfKindResult } from '../../ports/out/ReviewRequestPort.out-port.js';
 import type { AttemptRecord, WorkOrderRecord } from '../../../domain/execution-records.js';
 import { conductedOpenPullRequestTitle, screenRepoRelativePath } from '../../../domain/held-work-order.js';
 import type { LaneRunJournalEntryRecord, LaneRunJournalOutcome } from '../../../domain/lane-run-journal.js';
-import { laneRunJournalStopFacts } from '../../../domain/lane-run-journal.js';
+import { laneRunJournalPendingIntent, laneRunJournalStopFacts } from '../../../domain/lane-run-journal.js';
 import { matchLaneRunBaseBranch, resolveLaneRunBaseBranch } from '../../../domain/base-branch.js';
 import { pullRequestTierLabel } from '../../../domain/pull-request-tier-label.js';
 import { head12Of, LANE_RUN_MAX_RETRY, parseLaneRunKey } from '../../../domain/lane-run-keys.js';
@@ -19,6 +19,7 @@ import { renderPrBody } from '../../../domain/lane-run-pr-body.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
 import { decideStoredReviewOutcome } from '../../../domain/stored-review-outcome.js';
+import { laneRunMergeEnqueueFact } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { preMergeOutcomeOf } from '../../../domain/pre-merge-outcome.js';
@@ -107,6 +108,13 @@ export interface AcceptanceFacts {
     readonly mergedConfirmed?: boolean;
     /** With `mergedConfirmed`: whether the PR carries the newest collected head. */
     readonly carry?: 'carried' | 'answered-false' | 'unavailable';
+    /**
+     * The forge confirmed by this pass's reads that the PR was closed without a merge:
+     * a close at least five minutes before the pass, at the run's own branch and base,
+     * not a fork's, and still closed on a fresh read before the decision. The read's
+     * age replaces any stored "seen twice" state.
+     */
+    readonly closedConfirmed?: boolean;
   } | null;
   readonly merge: MergeFacts;
 }
@@ -114,6 +122,8 @@ export interface AcceptanceFacts {
 /** The PR read kept for the merge facts: the decider's `pr` plus the snapshot's merge state. */
 interface PrReadResult {
   readonly pr: AcceptanceFacts['pr'];
+  /** The forge's own snapshot of the same read; null whenever `pr` is. */
+  readonly snapshot: PullRequestSnapshot | null;
 }
 
 /** The key's final (non-ambiguous) result, or null when it has none. */
@@ -738,17 +748,17 @@ async function prFactOf(
   try {
     const read = await port.readPullRequest({ ref });
     if (read.outcome !== 'found') {
-      return { pr: null };
+      return { pr: null, snapshot: null };
     }
     const head12 = head12Of(read.pullRequest.headSha);
     if (head12 === null) {
-      return { pr: null };
+      return { pr: null, snapshot: null };
     }
     if (expectedHeadRef !== null && read.pullRequest.headRef !== expectedHeadRef) {
-      return { pr: null };
+      return { pr: null, snapshot: null };
     }
     if (read.pullRequest.state === 'merged' && read.pullRequest.baseRef !== expectedBaseBranch) {
-      return { pr: null };
+      return { pr: null, snapshot: null };
     }
     let containsLaneHead = head12 === laneHead12;
     if (!containsLaneHead && read.pullRequest.state === 'merged' && ancestry !== undefined && laneHeadSha !== null) {
@@ -760,9 +770,10 @@ async function prFactOf(
     }
     return {
       pr: { state: read.pullRequest.state, head12, headSha: read.pullRequest.headSha, baseRef: read.pullRequest.baseRef, containsLaneHead },
+      snapshot: read.pullRequest,
     };
   } catch {
-    return { pr: null };
+    return { pr: null, snapshot: null };
   }
 }
 
@@ -785,6 +796,77 @@ function passTimeMsOf(ctx: AdvanceStepContext): number | null {
   const nowIso = (ctx as { readonly nowIso?: unknown }).nowIso;
   const nowMs = typeof nowIso === 'string' ? Date.parse(nowIso) : Number.NaN;
   return Number.isFinite(nowMs) ? nowMs : null;
+}
+
+/** A close this much older than the pass is confirmed; a younger one may still be undone. */
+const CLOSED_CONFIRM_AGE_MS = 5 * 60_000;
+
+/**
+ * Whether one read confirms the pull request was closed unmerged: `closed`, no
+ * merge time, a parseable close time at least five minutes before the pass, the
+ * run's own head and base branch, and not a fork's. Anything else — a young or
+ * unreadable close, another branch, base or repository, no pass time — is not
+ * confirmed.
+ */
+function closedConfirmedOf(pull: PullRequestSnapshot, nowMs: number, branchName: string, baseBranch: string): boolean {
+  if (
+    pull.state !== 'closed' ||
+    pull.mergedAtIso !== null ||
+    pull.headRef !== branchName ||
+    pull.baseRef !== baseBranch ||
+    pull.isCrossRepository
+  ) {
+    return false;
+  }
+  const closedMs = Date.parse(pull.closedAtIso ?? '');
+  return Number.isFinite(closedMs) && nowMs - closedMs >= CLOSED_CONFIRM_AGE_MS;
+}
+
+/**
+ * The ref of the confirming read: the very pull request the first read found,
+ * by its number. A branch lookup names the pull request the forge picks for
+ * that branch, and that pick may be another one than the first read made; the
+ * number names exactly one pull request, so the confirming read always answers
+ * about the pull request whose close is in question.
+ */
+function confirmRefOf(ref: PullRequestRef, snapshot: PullRequestSnapshot | null): PullRequestRef {
+  if (ref.kind === 'number' || snapshot === null) {
+    return ref;
+  }
+  return { kind: 'number', number: snapshot.number };
+}
+
+/**
+ * Whether two reads answered about the same pull request. A confirmation is
+ * about the pull request the first read found; an answer about another one
+ * (whatever the forge names for the same branch) confirms nothing.
+ */
+function samePullRequest(first: PullRequestSnapshot | null, second: PullRequestSnapshot | null): boolean {
+  return first !== null && second !== null && first.number === second.number;
+}
+
+/**
+ * Whether this pass is in the one place the decider would end a merging run on
+ * a confirmed close: an unread `premerge` or `merge-enqueue` intent whose queue
+ * entry did not already merge the head.
+ */
+function closedStopIsPending(
+  state: LaneRunStateValue,
+  entries: readonly LaneRunJournalEntryRecord[],
+  record: LaneRunRecord,
+  head12: string | null,
+): boolean {
+  if (state !== 'merging') {
+    return false;
+  }
+  const pending = laneRunJournalPendingIntent(entries, record.runId);
+  if (pending === null || pending.reconciliation !== 'unread') {
+    return false;
+  }
+  if (pending.step !== 'premerge' && pending.step !== 'merge-enqueue') {
+    return false;
+  }
+  return laneRunMergeEnqueueFact(entries, record.runId, record.round, head12) !== 'merged';
 }
 
 /**
@@ -1223,6 +1305,44 @@ export async function acceptanceFactsOf(
       resolveLaneRunBaseBranch(record),
     );
     pr = prRead.pr;
+    // The close confirmation: this pass's own read, at the run's own branch and
+    // base, of a close old enough that no undo is expected. Nothing prevents a
+    // reopen at any age, so before the decider may end the run on that snapshot
+    // a second read must confirm that the very same pull request is still
+    // closed; a reopen, another pull request or any other answer leaves the
+    // fact unconfirmed. Anything else leaves the fact absent and the rules as
+    // today.
+    const nowMs = passTimeMsOf(ctx);
+    const readPull = prRead.pr;
+    const branchName = branchRefOf(record, latest).branchName;
+    const baseBranch = resolveLaneRunBaseBranch(record);
+    const closedCandidate =
+      readPull !== null &&
+      readPull.state === 'closed' &&
+      nowMs !== null &&
+      prRead.snapshot !== null &&
+      closedConfirmedOf(prRead.snapshot, nowMs, branchName, baseBranch);
+    if (closedCandidate && closedStopIsPending(state, entries, record, head12)) {
+      const freshRead = await prFactOf(
+        ctx.deps.forgeRead,
+        confirmRefOf(ref, prRead.snapshot),
+        head12,
+        latest.artifacts.headCommit,
+        ctx.deps.forgeAncestry,
+        baseBranch,
+      );
+      if (freshRead.pr !== null) {
+        pr = freshRead.pr;
+        if (
+          freshRead.pr.state === 'closed' &&
+          freshRead.snapshot !== null &&
+          samePullRequest(prRead.snapshot, freshRead.snapshot) &&
+          closedConfirmedOf(freshRead.snapshot, nowMs, branchName, baseBranch)
+        ) {
+          pr = { ...freshRead.pr, closedConfirmed: true };
+        }
+      }
+    }
   }
   // CG1: any parked run, with or without a recorded PR number, reads its PR —
   // by number when one is recorded, else by the run's own branch; the lookup
