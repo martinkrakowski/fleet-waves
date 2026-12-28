@@ -46,6 +46,8 @@ export const REVIEW_UNAVAILABLE_CODES = [
   'same-family', 'transport-missing', 'transport-failed',
   'timeout', 'transport',
   'seat-busy', 'review-base-mismatch',
+  // The diff or the brief under review could not be read (or was empty): no reviewer was asked.
+  'review-input-unreadable',
 ] as const;
 export type ReviewUnavailableCode = (typeof REVIEW_UNAVAILABLE_CODES)[number];
 

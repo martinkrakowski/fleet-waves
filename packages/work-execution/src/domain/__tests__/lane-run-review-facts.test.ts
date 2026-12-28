@@ -381,7 +381,7 @@ describe('laneRunReviewFact seat-none (RSF1)', () => {
     expect(laneRunReviewFact(seatNone, RUN_ID, 'code-review', HEAD)).toEqual({
       verdict: 'no-receipt', seatIndex: 0, retries: 0, seatNone: true,
     });
-    for (const detail of ['timeout', 'seat-busy', 'transport', 'not-read-only', null]) {
+    for (const detail of ['timeout', 'seat-busy', 'transport', 'invalid-receipt', null]) {
       const other = [intent(key0), noReceipt(key0, detail)];
       expect(laneRunReviewFact(other, RUN_ID, 'code-review', HEAD)).toEqual({
         verdict: 'no-receipt', seatIndex: 0, retries: 0,

@@ -153,41 +153,47 @@ describe.each(['cli', 'opencode', 'api'] as const)('review transport conformance
     expect(result.unknownReason).toBe('no-findings-on-fail');
   });
 
-  // FINDING (D1): cli (CliReviewTransport.adapter.ts:353-355) throws a plain
-  // `Error` instead of `ReviewTransportError(..., 'transport-failed')`;
-  // opencode (OcmReviewTransport.adapter.ts:1393-1407) returns
-  // `{ result: 'unknown', rawOutput: 'diff-unavailable' }` instead of
-  // throwing `ReviewTransportError(..., 'transport-failed')`. Only api
-  // throws the typed error today, so only api asserts it directly.
-  const blankDiffTest = kind === 'api' ? it : it.fails;
-  blankDiffTest('blank diff is refused with ReviewTransportError code transport-failed', async () => {
-    const opts: ConformanceTransportOptions =
-      kind === 'cli'
-        ? { cli: { location: makeFakeReviewLocation({ readDiff: async () => '' }) } }
-        : kind === 'opencode'
-          ? { opencode: { readDiff: async () => '' } }
-          : { api: { location: makeFakeReviewLocation({ readDiff: async () => '' }) } };
-    await expect(transport(opts)(makeConformanceRequest())).rejects.toMatchObject({
-      code: 'transport-failed',
-    });
-  });
-
-  it('null diff from location.readDiff is refused and never passes', async () => {
-    const opts: ConformanceTransportOptions =
-      kind === 'cli'
-        ? { cli: { location: makeFakeReviewLocation({ readDiff: async () => null }) } }
-        : kind === 'opencode'
-          ? { opencode: { readDiff: async () => null } }
-          : { api: { location: makeFakeReviewLocation({ readDiff: async () => null }) } };
-    const attempt = transport(opts)(makeConformanceRequest());
-    if (kind === 'opencode') {
-      // FINDING (D1): opencode returns `unknown` / `diff-unavailable` instead
-      // of throwing `ReviewTransportError(..., 'transport-failed')`.
-      const result = await attempt;
-      expect(result.result).toBe('unknown');
-      expect(result.result).not.toBe('pass');
-    } else {
-      await expect(attempt).rejects.toThrow();
+  it('a null, blank or throwing diff read is refused as review-input-unreadable and no reviewer is asked', async () => {
+    const reads = [
+      async () => null,
+      async () => '',
+      async () => ' \n',
+      async (): Promise<string> => {
+        throw new Error('fatal: bad object');
+      },
+    ];
+    for (const readDiff of reads) {
+      let asked = 0;
+      const location = makeFakeReviewLocation({ readDiff });
+      const opts: ConformanceTransportOptions = {
+        cli: {
+          location,
+          spawn: async () => {
+            asked += 1;
+            throw new Error('not reached');
+          },
+        },
+        api: {
+          location,
+          generate: async () => {
+            asked += 1;
+            throw new Error('not reached');
+          },
+        },
+        opencode: {
+          readDiff,
+          spawn: async (_file, args) => {
+            // The idle `--wait` before the read is not a review.
+            asked += args.includes('--wait') ? 0 : 1;
+            return { exitCode: 0, stdout: '', stderr: '' };
+          },
+        },
+      };
+      await expect(transport(opts)(makeConformanceRequest())).rejects.toMatchObject({
+        name: 'ReviewTransportError',
+        code: 'review-input-unreadable',
+      });
+      expect(asked).toBe(0);
     }
   });
 
