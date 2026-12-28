@@ -1,6 +1,10 @@
+import { createHash } from "node:crypto";
+import { promises as fs } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { types } from "node:util";
 
-import { describe, expect, it, vi, type Mock } from "vitest";
+import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 
 import type { DoctorFindingRecord } from "../../application/ports/out/FindingsLogPort.out-port.js";
 import type {
@@ -30,6 +34,7 @@ import {
   type OrchestratorSnapshotOperations,
   type OrchestratorSnapshotPr,
   type OrchestratorSnapshotRun,
+  type OrchestratorSnapshotUnit,
 } from "../../domain/orchestrator-snapshot.js";
 import {
   OrchestratorSnapshotSourceAdapter,
@@ -209,6 +214,140 @@ function lanePlan(lanes: readonly PlannedLaneRecord[]): LanePlanRecord {
     exclusiveOrder: [],
     importedAtIso: NOW,
   };
+}
+
+const DISPATCH_TEXT = "# One unit\n\nBody text.\n";
+
+/** One lane of an operator tick directory. */
+interface OperatorLane {
+  readonly lane: string;
+  /** The notes file; absent leaves the lane without brief files. */
+  readonly notes?: string | null;
+  /** The dispatch file; absent leaves the lane without brief files. */
+  readonly dispatch?: string | null;
+  /** The notes file is a folder, so it cannot be read. */
+  readonly unreadable?: boolean;
+  /** A review receipt that matches the lane's brief and notes. */
+  readonly receipt?: boolean;
+  /** A hold marker beside the lane's brief. */
+  readonly held?: boolean;
+}
+
+const operatorDirectories: string[] = [];
+
+afterEach(async () => {
+  for (const dir of operatorDirectories.splice(0)) {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+function sha256Of(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** The notes of one lane, in the form the unit facts read them. */
+function unitNotes(options: {
+  readonly title?: string;
+  readonly tier?: string;
+  readonly depends?: string;
+  readonly owned?: string;
+}): string {
+  return [
+    options.title === undefined ? null : `PR_TITLE: ${options.title}`,
+    options.tier === undefined ? null : `TIER: ${options.tier}`,
+    options.depends === undefined ? null : `DEPENDS: ${options.depends}`,
+    options.owned === undefined ? null : `OWNED: ${options.owned}`,
+    "",
+  ]
+    .filter((line): line is string => line !== null)
+    .join("\n");
+}
+
+/** A review receipt whose digests match the lane's brief and notes. */
+async function writeReviewReceipt(dir: string, lane: string): Promise<void> {
+  const brief = await fs.readFile(
+    path.join(dir, "briefs", `${lane}.dispatch.md`),
+  );
+  const notes = await fs.readFile(path.join(dir, "briefs", `${lane}.notes.md`));
+  await fs.mkdir(path.join(dir, "fable-receipts"), { recursive: true });
+  await fs.writeFile(
+    path.join(dir, "fable-receipts", `${lane}.receipt`),
+    [
+      `Lane: ${lane}`,
+      "Verdict: PASS",
+      `Brief-SHA256: ${sha256Of(brief)}`,
+      `Notes-SHA256: ${sha256Of(notes)}`,
+      "",
+    ].join("\n"),
+  );
+}
+
+/** An operator tick directory with the briefs, receipts and holds of its lanes. */
+async function operatorDirectory(
+  lanes: readonly OperatorLane[],
+  dayState?: string,
+): Promise<string> {
+  const dir = await fs.mkdtemp(
+    path.join(os.tmpdir(), "orchestrator-snapshot-units-"),
+  );
+  operatorDirectories.push(dir);
+  await fs.mkdir(path.join(dir, "briefs"), { recursive: true });
+  for (const lane of lanes) {
+    const dispatch =
+      lane.dispatch === undefined ? DISPATCH_TEXT : lane.dispatch;
+    if (dispatch !== null) {
+      await fs.writeFile(
+        path.join(dir, "briefs", `${lane.lane}.dispatch.md`),
+        dispatch,
+      );
+    }
+    if (lane.unreadable === true) {
+      await fs.mkdir(path.join(dir, "briefs", `${lane.lane}.notes.md`));
+    } else if (lane.notes !== undefined && lane.notes !== null) {
+      await fs.writeFile(
+        path.join(dir, "briefs", `${lane.lane}.notes.md`),
+        lane.notes,
+      );
+    }
+    if (lane.held === true) {
+      await fs.writeFile(path.join(dir, "briefs", `${lane.lane}.HELD`), "");
+    }
+    if (lane.receipt === true) {
+      await writeReviewReceipt(dir, lane.lane);
+    }
+  }
+  if (dayState !== undefined) {
+    await fs.writeFile(path.join(dir, "day-state.md"), dayState);
+  }
+  return dir;
+}
+
+/** The options of a read whose units come from an operator directory. */
+function unitFactsFixture(
+  dir: string,
+  overrides: Partial<OrchestratorSnapshotSourceAdapterOptions> = {},
+): Partial<OrchestratorSnapshotSourceAdapterOptions> {
+  return {
+    operatorDir: dir,
+    workOrderRepo: { listWorkOrdersByProject: vi.fn(async () => []) },
+    forgeRead: {
+      listOpenPullRequestsByBase: vi.fn(async () => ({
+        outcome: "listed" as const,
+        pullRequests: [],
+      })),
+      readPullRequestChangedFiles: vi.fn(async () => ({
+        outcome: "found" as const,
+        files: [],
+      })),
+    },
+    ...overrides,
+  };
+}
+
+function snapshotUnits(input: {
+  readonly units: readonly unknown[];
+}): readonly OrchestratorSnapshotUnit[] {
+  return input.units as readonly OrchestratorSnapshotUnit[];
 }
 
 function finding(id: string): DoctorFindingRecord {
@@ -637,10 +776,17 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
   });
 
   it("refuses a dispatch with an open release through the real builder and policy", async () => {
+    const dir = await operatorDirectory([
+      {
+        lane: "lane-ready",
+        notes: unitNotes({ tier: "1", depends: "none", owned: "packages/one" }),
+      },
+    ]);
     const evaluateDispatch = async (
       peek: Pick<ReleaseStorePort, "peekAnyOpenOperation">["peekAnyOpenOperation"],
     ): Promise<{ readonly notes: readonly string[]; readonly code: string }> => {
       const adapter = new SnapshotAdapterFactory().build({
+        ...unitFactsFixture(dir),
         lanePlans: {
           listLanePlans: vi.fn(async () => [lanePlan([planLane("lane-ready")])]),
         },
@@ -1537,17 +1683,15 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       units: [
         {
           lane: "lane-ready",
-          ready: true,
+          ready: false,
           hold: false,
           tier2: true,
           fableReviewedBrief: false,
-        },
-        {
-          lane: "lane-wait",
-          ready: true,
-          hold: false,
-          tier2: false,
-          fableReviewedBrief: false,
+          title: null,
+          tierText: null,
+          why: "unknown",
+          reviewEvidence: "none",
+          pathsFree: null,
         },
         {
           lane: "lane-blocked",
@@ -1555,6 +1699,23 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
           hold: false,
           tier2: false,
           fableReviewedBrief: false,
+          title: null,
+          tierText: null,
+          why: "unknown",
+          reviewEvidence: "none",
+          pathsFree: null,
+        },
+        {
+          lane: "lane-wait",
+          ready: false,
+          hold: false,
+          tier2: false,
+          fableReviewedBrief: false,
+          title: null,
+          tierText: null,
+          why: "unknown",
+          reviewEvidence: "none",
+          pathsFree: null,
         },
         {
           lane: "lane-deferred",
@@ -1562,6 +1723,11 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
           hold: true,
           tier2: false,
           fableReviewedBrief: false,
+          title: null,
+          tierText: null,
+          why: "unknown",
+          reviewEvidence: "none",
+          pathsFree: null,
         },
       ],
       findings: [
@@ -1597,6 +1763,328 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       },
     });
     expect(JSON.stringify(input)).not.toContain(credentialLike);
+  });
+
+  it("marks a unit ready only when every fact says so", async () => {
+    const dir = await operatorDirectory(
+      [
+        {
+          lane: "lane-reviewed",
+          notes: unitNotes({
+            title: "One unit works",
+            tier: "2",
+            depends: "none",
+            owned: "packages/one",
+          }),
+          receipt: true,
+        },
+        {
+          lane: "lane-unreviewed",
+          notes: unitNotes({ tier: "2", depends: "none", owned: "packages/two" }),
+        },
+      ],
+      "# Day state\n",
+    );
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        ...unitFactsFixture(dir),
+        lanePlans: {
+          listLanePlans: vi.fn(async () => [
+            lanePlan([
+              planLane("lane-reviewed", { tier: 2 }),
+              planLane("lane-unreviewed", { tier: 2 }),
+            ]),
+          ]),
+        },
+      })
+      .read();
+
+    expect(snapshotUnits(input)).toEqual([
+      {
+        lane: "lane-reviewed",
+        ready: true,
+        hold: false,
+        tier2: true,
+        fableReviewedBrief: true,
+        title: "One unit works",
+        tierText: "2",
+        why: null,
+        reviewEvidence: "receipt-unverified",
+        pathsFree: true,
+      },
+      {
+        lane: "lane-unreviewed",
+        ready: false,
+        hold: false,
+        tier2: true,
+        fableReviewedBrief: false,
+        title: null,
+        tierText: "2",
+        why: "unknown",
+        reviewEvidence: "none",
+        pathsFree: true,
+      },
+    ]);
+    expect(snapshotOperations(input).dayState).toBe("# Day state\n");
+  });
+
+  it("leaves every unit not ready without an operator directory", async () => {
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        lanePlans: {
+          listLanePlans: vi.fn(async () => [
+            lanePlan([
+              planLane("lane-planned", { tier: 1 }),
+              planLane("lane-deferred", { tier: 1, status: "deferred" }),
+            ]),
+          ]),
+        },
+      })
+      .read();
+
+    expect(snapshotUnits(input)).toEqual([
+      {
+        lane: "lane-planned",
+        ready: false,
+        hold: false,
+        tier2: false,
+        fableReviewedBrief: false,
+        title: null,
+        tierText: null,
+        why: "unknown",
+        reviewEvidence: "none",
+        pathsFree: null,
+      },
+      {
+        lane: "lane-deferred",
+        ready: false,
+        hold: true,
+        tier2: false,
+        fableReviewedBrief: false,
+        title: null,
+        tierText: null,
+        why: "unknown",
+        reviewEvidence: "none",
+        pathsFree: null,
+      },
+    ]);
+  });
+
+  it("labels a matching receipt as unverified evidence", async () => {
+    const dir = await operatorDirectory([
+      {
+        lane: "lane-reviewed",
+        notes: unitNotes({ tier: "2", depends: "none", owned: "packages/one" }),
+        receipt: true,
+      },
+    ]);
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        ...unitFactsFixture(dir),
+        lanePlans: {
+          listLanePlans: vi.fn(async () => [
+            lanePlan([planLane("lane-reviewed", { tier: 2 })]),
+          ]),
+        },
+      })
+      .read();
+
+    const unit = snapshotUnits(input)[0]!;
+    expect(unit.fableReviewedBrief).toBe(true);
+    expect(unit.reviewEvidence).toBe("receipt-unverified");
+  });
+
+  it("reads an unreadable pull request file list as not ready", async () => {
+    const dir = await operatorDirectory([
+      {
+        lane: "lane-one",
+        notes: unitNotes({ tier: "1", depends: "none", owned: "packages/one" }),
+      },
+    ]);
+    const readFiles = vi.fn(async () => ({
+      outcome: "unknown" as const,
+      reason: "files-failed" as const,
+    }));
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        ...unitFactsFixture(dir, {
+          forgeRead: {
+            listOpenPullRequestsByBase: vi.fn(async () => ({
+              outcome: "listed" as const,
+              pullRequests: [{ number: 7, headSha: HEAD, baseRef: "main" }],
+            })),
+            readPullRequestChangedFiles: readFiles,
+          },
+        }),
+        lanePlans: {
+          listLanePlans: vi.fn(async () => [
+            lanePlan([planLane("lane-one", { tier: 1 })]),
+          ]),
+        },
+      })
+      .read();
+
+    expect(readFiles).toHaveBeenCalledWith({
+      pullRequestNumber: 7,
+      timeoutMs: 10_000,
+    });
+    const unit = snapshotUnits(input)[0]!;
+    expect(unit.pathsFree).toBeNull();
+    expect(unit.ready).toBe(false);
+    expect(unit.why).toBe("unknown");
+  });
+
+  it("sets pathsFree to null and marks units not ready when more than 30 pull requests are open", async () => {
+    const dir = await operatorDirectory([
+      {
+        lane: "lane-one",
+        notes: unitNotes({ tier: "1", depends: "none", owned: "packages/one" }),
+      },
+    ]);
+    const readFiles = vi.fn(async () => ({
+      outcome: "found" as const,
+      files: [],
+    }));
+    const readWith = async (count: number) => {
+      const pullRequests = Array.from({ length: count }, (_, index) => ({
+        number: index + 1,
+        headSha: HEAD,
+        baseRef: "main",
+      }));
+      const input = await new SnapshotAdapterFactory()
+        .build({
+          ...unitFactsFixture(dir, {
+            forgeRead: {
+              listOpenPullRequestsByBase: vi.fn(async () => ({
+                outcome: "listed" as const,
+                pullRequests,
+              })),
+              readPullRequestChangedFiles: readFiles,
+            },
+          }),
+          lanePlans: {
+            listLanePlans: vi.fn(async () => [
+              lanePlan([planLane("lane-one", { tier: 1 })]),
+            ]),
+          },
+        })
+        .read();
+      return snapshotUnits(input)[0]!;
+    };
+
+    const overBound = await readWith(31);
+    expect(readFiles).not.toHaveBeenCalled();
+    expect(overBound.pathsFree).toBeNull();
+    expect(overBound.ready).toBe(false);
+    expect(overBound.why).toBe("unknown");
+
+    const atBound = await readWith(30);
+    expect(readFiles).toHaveBeenCalledTimes(30);
+    expect(atBound.pathsFree).toBe(true);
+    expect(atBound.ready).toBe(true);
+  });
+
+  it("assigns why codes in precedence order and maps unreviewed tier 2 and null facts to unknown", async () => {
+    const dir = await operatorDirectory([
+      {
+        lane: "lane-held",
+        notes: unitNotes({ tier: "1", depends: "none", owned: "packages/held" }),
+        held: true,
+      },
+      {
+        lane: "lane-order",
+        notes: unitNotes({ tier: "1", depends: "none", owned: "packages/order" }),
+      },
+      { lane: "lane-no-brief", notes: null, dispatch: null },
+      {
+        lane: "lane-deps",
+        notes: unitNotes({ tier: "1", depends: "none", owned: "packages/deps" }),
+      },
+      {
+        lane: "lane-deps-open",
+        notes: unitNotes({
+          tier: "1",
+          depends: "lane-open",
+          owned: "packages/deps-open",
+        }),
+      },
+      {
+        lane: "lane-paths",
+        notes: unitNotes({ tier: "1", depends: "none", owned: "packages/busy" }),
+      },
+      {
+        lane: "lane-unreviewed",
+        notes: unitNotes({
+          tier: "2",
+          depends: "none",
+          owned: "packages/unreviewed",
+        }),
+      },
+      { lane: "lane-unreadable", notes: null, unreadable: true },
+    ]);
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        ...unitFactsFixture(dir, {
+          workOrderRepo: {
+            listWorkOrdersByProject: vi.fn(async () => [
+              workOrder("wo-fleet-v2-lane-held-001", {
+                ownedPaths: ["packages/held"],
+              }),
+              workOrder("wo-fleet-v2-lane-order-001", {
+                ownedPaths: ["packages/order"],
+              }),
+            ]),
+          },
+          forgeRead: {
+            listOpenPullRequestsByBase: vi.fn(async () => ({
+              outcome: "listed" as const,
+              pullRequests: [{ number: 9, headSha: HEAD, baseRef: "main" }],
+            })),
+            readPullRequestChangedFiles: vi.fn(async () => ({
+              outcome: "found" as const,
+              files: ["packages/busy/file.ts"],
+            })),
+          },
+        }),
+        lanePlans: {
+          listLanePlans: vi.fn(async () => [
+            lanePlan([
+              planLane("lane-held", { tier: 1 }),
+              planLane("lane-order", { tier: 1 }),
+              planLane("lane-no-brief", { tier: 1 }),
+              planLane("lane-deps", {
+                tier: 1,
+                after: [
+                  {
+                    projectId: "project-1",
+                    planId: "plan-1",
+                    laneId: "lane-missing",
+                  },
+                ],
+              }),
+              planLane("lane-open", { tier: 1, status: "dropped" }),
+              planLane("lane-deps-open", { tier: 1 }),
+              planLane("lane-paths", { tier: 1 }),
+              planLane("lane-unreviewed", { tier: 2 }),
+              planLane("lane-unreadable", { tier: 1 }),
+            ]),
+          ]),
+        },
+      })
+      .read();
+
+    expect(
+      snapshotUnits(input).map((unit) => [unit.lane, unit.why]),
+    ).toEqual([
+      ["lane-held", "held"],
+      ["lane-order", "has-order"],
+      ["lane-no-brief", "no-brief"],
+      ["lane-deps", "deps-unmerged"],
+      ["lane-deps-open", "deps-unmerged"],
+      ["lane-paths", "paths-busy"],
+      ["lane-unreviewed", "unknown"],
+      ["lane-unreadable", "unknown"],
+    ]);
   });
 
   it("reports an unreadable owner hold as null and never as false", async () => {
@@ -1983,7 +2471,14 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     const lanes = Array.from({ length: 300 }, (_, i) =>
       planLane(`lane-${i}`, { status: "deferred" }),
     );
+    const dir = await operatorDirectory([
+      {
+        lane: "lane-ready-late",
+        notes: unitNotes({ tier: "1", depends: "none", owned: "packages/late" }),
+      },
+    ]);
     const adapter = new SnapshotAdapterFactory().build({
+      ...unitFactsFixture(dir),
       lanePlans: {
         listLanePlans: vi.fn(async () => [
           lanePlan(lanes),
