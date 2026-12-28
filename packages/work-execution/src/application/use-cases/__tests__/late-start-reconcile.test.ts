@@ -217,6 +217,28 @@ class LateReader {
   };
 }
 
+/** An answer whose own `outcome` is an enumerable getter that throws. */
+function throwingGetterAnswer(): unknown {
+  return Object.defineProperty({}, 'outcome', {
+    enumerable: true,
+    get() {
+      throw new Error('the outcome getter failed');
+    },
+  });
+}
+
+/** An empty-looking answer whose `ownKeys` reflection throws. */
+function proxyWhoseOwnKeysThrow(): unknown {
+  return new Proxy(
+    {},
+    {
+      ownKeys(): never {
+        throw new Error('the ownKeys trap refused');
+      },
+    },
+  );
+}
+
 function lateAttempt(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
   return {
     id: ATTEMPT_ID,
@@ -413,6 +435,15 @@ describe('the late start of an uncertain dispatch', () => {
       ['a free-seat flag of another type', { ...LATE_RUNNER, useFreeSeats: 'yes' }],
     ];
     await expectAsWithoutReader(malformed.map(([name, runner]) => [name, { ...LATE_START, runner }]));
+  });
+
+  it('answers as without a reader when the answer is hostile to a plain read', async () => {
+    const sparse: unknown[] = new Array(1);
+    await expectAsWithoutReader([
+      ['an own outcome getter that throws', throwingGetterAnswer()],
+      ['a proxy whose ownKeys reflection throws', proxyWhoseOwnKeysThrow()],
+      ['a sparse array', sparse],
+    ]);
   });
 
   it('keeps the numbers of a late start as a start that answers in time does', async () => {

@@ -94,7 +94,7 @@ const JOURNAL_HISTORY_MAX = 256;
  * snapshotted in O(K) over their own keys.
  */
 async function snapshotAttemptHistory(
-  journal: ExecutionJournalPort,
+  journal: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>,
   attemptId: string,
 ): Promise<Record<string, unknown>[] | null> {
   let rawHistory: unknown;
@@ -123,8 +123,8 @@ async function snapshotAttemptHistory(
   return snapshots;
 }
 
-async function journalHasUncertainSessionlessDispatch(
-  journal: ExecutionJournalPort,
+export async function journalHasUncertainSessionlessDispatch(
+  journal: Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>,
   attemptId: string,
 ): Promise<boolean> {
   const snapshots = await snapshotAttemptHistory(journal, attemptId);
@@ -454,6 +454,36 @@ function isSettledLateStart(result: StartRunnerSessionResult | null): result is 
     result !== null &&
     (result.outcome === 'started' || result.outcome === 'refused' || result.outcome === 'runner-unavailable')
   );
+}
+
+/**
+ * The definite result of a late start, or `null` when the reader's answer is
+ * none: not a plain-data object, a malformed one, an unresolved `unknown` or
+ * `blocked` one, or a start that names another host than the one the attempt
+ * recorded at its dispatch. The one validator both `ReconcileAttemptUseCase`
+ * and the lane-run fact gathering use, so both refuse exactly the same
+ * answers; nothing else validates a late answer. Every refusal is a typed
+ * `null` and never a named error: a hostile answer (a throwing getter, a
+ * Proxy whose traps throw, a non-plain or non-record value) is caught here and
+ * reads as no result.
+ */
+export function definiteLateStartForAttempt(
+  answer: unknown,
+  attemptRunner: AttemptRunnerRecord | null | undefined,
+): SettledLateStart | null {
+  try {
+    const snapshot = snapshotPlainDataRecord(answer);
+    if (snapshot === null) {
+      return null;
+    }
+    const late = lateStartAnswer(snapshot);
+    if (!isSettledLateStart(late) || namesAnotherHost(late, attemptRunner)) {
+      return null;
+    }
+    return late;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -1089,8 +1119,9 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
    * none. The reader is asked only for an attempt without a session that is
    * `dispatching`, or `reconciling` with an uncertain dispatch; never for a
    * `blocked` attempt, whose worktree may still hold a live lane and whose
-   * start was never certain. A reader that throws, and a start on another host
-   * than the recorded one, count as no result.
+   * start was never certain. A reader that throws, a hostile or malformed
+   * answer, an unresolved one, and a start on another host than the recorded
+   * one count as no result.
    */
   private async readLateStart(
     attempt: AttemptRecord,
@@ -1109,8 +1140,9 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     } catch {
       return null;
     }
-    const late = lateStartAnswer(answer);
-    return namesAnotherHost(late, attempt.runner) ? null : late;
+    // The one shared validator: a malformed, unresolved or other-host answer
+    // counts as no result here exactly as in the lane-run fact gathering.
+    return definiteLateStartForAttempt(answer, attempt.runner);
   }
 
   /**
