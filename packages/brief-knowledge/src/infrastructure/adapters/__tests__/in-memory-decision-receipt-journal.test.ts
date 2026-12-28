@@ -576,6 +576,15 @@ describe("InMemoryDecisionReceiptJournalAdapter", () => {
           ).rejects.toThrow(RECEIPT_REFUSED);
         }
       }
+      for (const bad of [null, undefined, 42, true, "entry-a"]) {
+        for (const field of ARRAY_FIELDS) {
+          await expect(
+            adapter.settle(id, receipt({ [field]: bad })),
+          ).rejects.toThrow(
+            `InMemoryDecisionReceiptJournalAdapter requires ${field} to be an array of strings`,
+          );
+        }
+      }
       for (const key of POLLUTION_KEYS) {
         await expect(
           adapter.settle(id, asReceipt(withOwnKey(receipt(), key, { polluted: true }))),
