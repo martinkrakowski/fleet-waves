@@ -25,9 +25,11 @@
 #      is listed ends the wait at once: the launcher cleans up, reads the status once more and,
 #      only when two status reads, 3 s apart and the second after the client has ended, both
 #      succeed and neither lists the session, prints the single line "start-refused: <code>"
-#      (provider-billing, provider-auth or rate-limit) and exits 76; a session that is listed in
+#      (provider-billing, provider-auth, rate-limit or model-missing) and exits 76; a session that is listed in
 #      either read is reported as started (exit 0); an unreadable status is exit 1 with no such
-#      line. A caller's own -s id never gives 76: nothing aborts it, so its state is not known. A signal between the create and the launch aborts the
+#      line. model-missing is for a client that has already ended by itself and whose whole log is one
+#      "no route" error line of this session, and only when neither read lists any session in --dir.
+#      A caller's own -s id never gives 76: nothing aborts it, so its state is not known. A signal between the create and the launch aborts the
 #      created id in the trap; after the launch a signal leaves the lane running.
 #      On a v1 server --detach stays as above: it only disables the abort-on-signal
 #      trap and still waits for the lane to end.
@@ -1104,6 +1106,21 @@ ocm_detach_refusal_code() {
   return 0
 }
 
+# True only when the client has ended by itself and its whole log is one complete error line of THIS
+# session with the code provider.no-route: the server knew no way to the model, so no work was done.
+# A client that still runs, a relaunched one (the first one's log is gone), a missing or cut-off
+# line, any second line and any other code are not that. The log is read bounded (64 KiB).
+ocm_detach_no_route() {
+  [ "$ocm_retried" = 0 ] && [ -n "$ocm_cpid" ] || return 1
+  [ -r "$ocm_log" ] || return 1
+  # The end of the client is looked at first: from then on its log is complete.
+  ! kill -0 "$ocm_cpid" 2>/dev/null || return 1
+  [ "$(head -c 65537 "$ocm_log" 2>/dev/null | wc -c)" -le 65536 ] || return 1
+  # One newline and one line: a line without its newline would be cut off.
+  [ "$(wc -l < "$ocm_log")" -eq 1 ] && [ "$(LC_ALL=C grep -c '' "$ocm_log")" = 1 ] || return 1
+  LC_ALL=C grep -Eq '^\{"type":"error","timestamp":[0-9]+,"sessionID":"'"$ocm_sid"'","error":\{"type":"provider\.no-route","message":"([^"\\]|\\.)*"\}\}$' "$ocm_log"
+}
+
 # A provider error before the session listed: clean up, then read the status twice, 3 s apart (an
 # error event may be followed by a retry of the client's own, so one read proves little). The
 # refusal is reported only when both reads succeed and neither lists the session; a session listed
@@ -1127,6 +1144,10 @@ $ocm_sid
         exit 0
         ;;
     esac
+    if [ "$1" = model-missing ] && [ -n "$ocm_after" ]; then
+      echo "ocm-run: a session runs in $dir; not reporting a refusal" >&2
+      exit 1
+    fi
     ocm_pass=$((ocm_pass + 1))
   done
   echo "start-refused: $1"
@@ -1162,6 +1183,7 @@ $ocm_sid
     if [ "$ocm_sid_caller" != 1 ]; then
       ocm_refusal=$(ocm_detach_refusal_code)
       [ -z "$ocm_refusal" ] || ocm_detach_refused "$ocm_refusal"
+      ! ocm_detach_no_route || ocm_detach_refused model-missing
     fi
     if [ $(( $(date +%s) - start )) -ge "$max" ]; then
       echo "ocm-run: session $ocm_sid did not appear within $max s; aborting it" >&2

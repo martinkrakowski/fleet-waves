@@ -368,6 +368,28 @@ if [ -n "${FAKE_ERROR:-}" ] && [ "$FAKE_ERROR" != none ]; then
   trap 'exit 143' TERM
   gate false; exit 1
 fi
+# FAKE_NO_ROUTE: the client writes one "no route" error line, before the session lists, and ends. The value
+# names what differs from that: how the log looks, or that the client stays alive.
+if [ -n "${FAKE_NO_ROUTE:-}" ]; then
+  esid=${FAKE_ERROR_SID:-$id}; etype=provider.no-route
+  case "$FAKE_NO_ROUTE" in
+    other-code) etype=provider.unknown ;;
+    after-work) printf '{"type":"step_start","timestamp":1,"sessionID":"%s"}\n' "$esid" ;;
+  esac
+  case "$FAKE_NO_ROUTE" in
+    no-output) ;;
+    cut-line) printf '{"type":"error","timestamp":1,"sessionID":"%s","error":{"type":"%s","message":"Model unava' "$esid" "$etype" ;;
+    no-newline) printf '{"type":"error","timestamp":1,"sessionID":"%s","error":{"type":"%s","message":"Model unavailable: example/model"}}' "$esid" "$etype" ;;
+    in-message) printf '{"type":"error","timestamp":1,"sessionID":"%s","error":{"type":"other","message":"\\"error\\":{\\"type\\":\\"provider.no-route\\""}}\n' "$esid" ;;
+    long-line) printf '{"type":"error","timestamp":1,"sessionID":"%s","error":{"type":"%s","message":"%s"}}\n' "$esid" "$etype" "$(head -c 70000 /dev/zero | tr '\0' x)" ;;
+    *) printf '{"type":"error","timestamp":1,"sessionID":"%s","error":{"type":"%s","message":"Model unavailable: example/model"}}\n' "$esid" "$etype" ;;
+  esac
+  [ "$FAKE_NO_ROUTE" != later-line ] || echo "one more line"
+  [ -z "${FAKE_ERROR_BUSY:-}" ] || printf 'busy\n%s\n' "$d" > "$T/sessions/ses_other"
+  : > "$T/event-written"
+  [ "$FAKE_NO_ROUTE" != alive ] || { trap 'exit 143' TERM; gate false; }
+  exit 1
+fi
 # The readiness handshake: the server created this session as "created" (POST); the
 # client's start is exactly the moment it flips the session to "busy", which makes it
 # visible in /api/session/active. FAKE_START_TICKS delays this flip.
@@ -1376,6 +1398,39 @@ check "an own -s id with a billing error never gives 76 or start-refused: exit 1
 refuse_setup; printf 'idle\n%s\n' "$D" > "$T/sessions/ses_http9"; printf '1' > "$T/hide-n"
 refuse_run FAKE_ERROR=billing402 FAKE_ERROR_BUSY=1 -- --detach --dir "$D" -s ses_http9 "p"
 check "an own -s id that lists after the error is reported started, never refused, and is never aborted" '[ "$rc" = 0 ] && only_line "session started: ses_http9 (detached)" && [ ! -s "$T/interrupts" ]'
+
+# --- 8c. A client that has ENDED, whose whole log is one complete "no route" error line of this session, did no
+# work: exit 76 with "start-refused: model-missing". Everything else keeps the budget's answer (exit 1).
+no_refusal() { [ "$rc" = 1 ] && [ ! -s "$T/out" ] && ! grep -q "start-refused" "$T/err"; }
+refuse_setup
+refuse_run FAKE_NO_ROUTE=plain -- --detach --dir "$D" "p"
+check "an ended client with one no-route error line exits 76 with start-refused: model-missing" '[ "$rc" = 76 ] && only_line "start-refused: model-missing"'
+check "that refusal names neither the message nor the model, and the created session is aborted" '! grep -qi -e "unavailable" -e "example/model" "$T/out" "$T/err" && grep -q "^ses_http1$" "$T/interrupts"'
+for kind in alive no-output cut-line no-newline other-code in-message after-work later-line long-line; do
+  refuse_setup
+  refuse_run FAKE_NO_ROUTE=$kind OCM_START_MAX=3 -- --detach --dir "$D" "p"
+  check "no-route, case $kind: not a refusal, the budget decides" 'no_refusal && grep -q "did not appear within 3 s" "$T/err"'
+done
+refuse_setup
+refuse_run FAKE_NO_ROUTE=plain FAKE_ERROR_SID=ses_http10 OCM_START_MAX=3 -- --detach --dir "$D" "p"
+check "a no-route line of another session is not a refusal" 'no_refusal && grep -q "did not appear within 3 s" "$T/err"'
+refuse_setup; : > "$T/locked-once"
+refuse_run FAKE_NO_ROUTE=plain OCM_START_MAX=8 -- --detach --dir "$D" "p"
+check "a no-route line after a relaunch is not a refusal: the first client's log is gone" 'no_refusal && [ "$(wc -l < "$T/args.log" | tr -d " ")" = 2 ]'
+refuse_setup
+refuse_run FAKE_NO_ROUTE=plain FAKE_ERROR_BUSY=1 -- --detach --dir "$D" "p"
+check "no-route while another session runs in the directory is not a refusal" 'no_refusal && grep -q "a session runs in" "$T/err"'
+refuse_setup; : > "$T/second-read-busy"; printf 'fail' > "$T/interrupt-mode"
+refuse_run FAKE_NO_ROUTE=plain -- --detach --dir "$D" "p"
+check "no-route, a session listed only in the second status read is never refused" '[ "$rc" = 0 ] && ! grep -q "start-refused" "$T/out" "$T/err"'
+for broken in second-read-broken broken-after-interrupt; do
+  refuse_setup; : > "$T/$broken"
+  refuse_run FAKE_NO_ROUTE=plain -- --detach --dir "$D" "p"
+  check "no-route with an unreadable status ($broken) is not a refusal" 'no_refusal && grep -q "could not read the session status" "$T/err"'
+done
+refuse_setup; printf 'idle\n%s\n' "$D" > "$T/sessions/ses_http9"
+refuse_run FAKE_NO_ROUTE=plain OCM_START_MAX=3 -- --detach --dir "$D" -s ses_http9 "p"
+check "no-route on a caller's own -s id is not a refusal, and the id is not aborted" 'no_refusal && [ ! -s "$T/interrupts" ]'
 
 # The pin names this launcher.
 sum=$( (command -v sha256sum >/dev/null 2>&1 && sha256sum "$here/bin/ocm-run" || shasum -a 256 "$here/bin/ocm-run") | cut -c1-64 )
