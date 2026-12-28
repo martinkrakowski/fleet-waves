@@ -264,8 +264,8 @@ function conversationOf(out: string | null): string | null {
  * which tie the run by its start time. Otherwise the run must have started
  * after the attempt was created (after its dispatch was saved, while it is
  * dispatching), and before its receipt, or while its state can have a run; a
- * running lane belongs only to such an attempt with the id of its own job and
- * no receipt.
+ * running lane belongs to such an attempt with no session id, or with the id
+ * of its own job, and no receipt.
  */
 function ownsRun(attempt: AttemptRecord, files: AgyRunEventFiles): boolean {
   const session: unknown = attempt.sessionId ?? null;
@@ -279,7 +279,7 @@ function ownsRun(attempt: AttemptRecord, files: AgyRunEventFiles): boolean {
   if (!(started >= Date.parse(String(since)) - START_SLACK_MS)) return false;
   const receipt: unknown = attempt.completionReceipt ?? null;
   const active = RUNNING_STATES.includes(attempt.state);
-  if (files.lock !== null) return ownJobId !== null && session === ownJobId && receipt === null && active;
+  if (files.lock !== null) return (session === null || session === ownJobId) && receipt === null && active;
   if (receipt === null) return active;
   return isRecord(receipt) && started <= Date.parse(String(receipt.endedAtIso)) + END_SLACK_MS;
 }
