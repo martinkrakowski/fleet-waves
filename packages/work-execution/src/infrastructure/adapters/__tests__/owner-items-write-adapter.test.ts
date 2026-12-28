@@ -134,4 +134,36 @@ describe('OwnerItemsWriteAdapter', () => {
       'blocks', 'kind', 'projectId', 'refs', 'subject',
     ]);
   });
+
+  it('sends a pull request observation with its instant and maps every answer', async () => {
+    const observation = {
+      projectId: 'example-project',
+      repository: 'example-org/example-repo',
+      number: 7,
+      state: 'closed' as const,
+      observedAtIso: '2026-12-20T10:00:00.000Z',
+    };
+    const sent: unknown[] = [];
+    let answer: unknown = { outcome: 'resolved', item: {}, revision: 2 };
+    const adapter = new OwnerItemsWriteAdapter({
+      resolveOwnerItem: async (request) => {
+        sent.push(request);
+        if (answer instanceof Error) throw answer;
+        return answer as ResolveOwnerItemResult;
+      },
+    });
+    expect(await adapter.observePullRequest(observation)).toEqual({ outcome: 'resolved' });
+    expect(sent).toEqual([{ action: 'observe-pr', source: 'forge-observation', ...observation }]);
+    for (const [next, expected] of [
+      [{ outcome: 'unchanged', item: {}, revision: 2 }, { outcome: 'unchanged' }],
+      [{ outcome: 'not-found' }, { outcome: 'not-found' }],
+      [{ outcome: 'refused', code: 'clock', reason: 'older' }, { outcome: 'refused', code: 'refused', reason: 'older' }],
+      [{ outcome: 'mystery' }, { outcome: 'refused', code: 'unreadable' }],
+      [new Error('boom'), { outcome: 'refused', code: 'unreadable' }],
+    ] as const) {
+      answer = next;
+      expect(await adapter.observePullRequest(observation)).toMatchObject(expected);
+    }
+    expect(await new OwnerItemsWriteAdapter({}).observePullRequest(observation)).toMatchObject({ outcome: 'refused', code: 'not-configured' });
+  });
 });
