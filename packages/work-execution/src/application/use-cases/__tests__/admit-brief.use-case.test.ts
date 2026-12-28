@@ -232,6 +232,125 @@ describe('AdmitBriefUseCase', () => {
   });
 });
 
+describe('AdmitBriefUseCase real command', () => {
+  /** The shape of a real composition file of this repository: an argument list with the entry file. */
+  const runnerText = [
+    "import { execFile } from 'node:child_process';",
+    "const cliArgv = [process.execPath, fileURLToPath(new URL('../bin.js', import.meta.url)), '--state-dir', dir];",
+    'execFile(cliArgv[0]!, cliArgv);',
+  ].join('\n');
+  const RUNNER = 'packages/x/src/runner.ts';
+  const titled = (title: string): AdmitBriefRequest => ({
+    ...request,
+    dispatch: [
+      'DEPENDS: none',
+      '## Files',
+      `- \`${RUNNER}\``,
+      '## Required Test Titles',
+      `- \`${title}\``,
+    ].join('\n'),
+    notes: `TIER: 1\nOWNED: ${RUNNER}\nDEPENDS: none\n`,
+  });
+  const plain = titled('alpha behaviour holds');
+
+  function withRunner(text: string) {
+    const read: PinnedCommitReadPort = {
+      ...commitRead(),
+      readText: vi.fn(async ({ path }: { path: string }) =>
+        path === RUNNER ? { status: 'read' as const, text } : { status: 'read' as const, text: 'export {};\n' }),
+      readKind: vi.fn(async () => 'tree' as const),
+      findTestTitles: vi.fn(async () => ({ status: 'read' as const, titles: [] })),
+      mergedUnitOrder: vi.fn(async () => ({ status: 'read' as const, order: null })),
+    };
+    return { ...setup({ commitRead: read }), read };
+  }
+
+  it('warns when an owned file starts the built program and no title names a run of it', async () => {
+    const control = withRunner('export {};\n');
+    expect(await control.useCase.execute(plain)).not.toHaveProperty('warnings');
+    const { useCase, store, save } = withRunner(runnerText);
+    const result = await useCase.execute(plain);
+    expect(result).toMatchObject({
+      outcome: 'ready',
+      verdict: 'ready',
+      warnings: [`real-command-not-tested: ${RUNNER}`],
+    });
+    expect(result.warnings).toEqual([`real-command-not-tested: ${RUNNER}`]);
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(await recordsOf(store)).toEqual([
+      { digest: result.digest, base: BASE, verdict: 'ready', reason: 'admitted' },
+    ]);
+  });
+
+  it('adds no such warning when a title names a run of the real command', async () => {
+    const { useCase, read } = withRunner(runnerText);
+    const result = await useCase.execute(titled('runs the real command'));
+    expect(result).not.toHaveProperty('warnings');
+    // Only the tree check read: the owned file and its folder, and nothing more for this advice.
+    expect(read.readText).toHaveBeenCalledTimes(2);
+  });
+
+  it('says by name when an owned file could not be read', async () => {
+    const read: PinnedCommitReadPort = {
+      ...commitRead(),
+      readText: vi.fn(async ({ path }: { path: string }) => {
+        if (path !== RUNNER) return { status: 'read' as const, text: 'export {};\n' };
+        throw new Error('git failed');
+      }),
+      readKind: vi.fn(async () => 'unreadable' as const),
+      findTestTitles: vi.fn(async () => ({ status: 'read' as const, titles: [] })),
+      mergedUnitOrder: vi.fn(async () => ({ status: 'read' as const, order: null })),
+    };
+    const { useCase } = setup({ commitRead: read });
+    const result = await useCase.execute(plain);
+    expect(result.warnings).toEqual([`real-command-check-unreadable: ${RUNNER}`]);
+  });
+
+  it('says by name when every tree entry is unreadable and an owned file cannot be read', async () => {
+    const read: PinnedCommitReadPort = {
+      ...commitRead(),
+      readText: vi.fn(async () => ({ status: 'unreadable' as const })),
+      readKind: vi.fn(async () => 'unreadable' as const),
+      findTestTitles: vi.fn(async () => ({ status: 'read' as const, titles: [] })),
+      mergedUnitOrder: vi.fn(async () => ({ status: 'read' as const, order: null })),
+    };
+    const { useCase } = setup({ commitRead: read });
+    const result = await useCase.execute(plain);
+    expect(result).toMatchObject({ outcome: 'unknown', verdict: 'unknown' });
+    expect(result.warnings).toEqual([`real-command-check-unreadable: ${RUNNER}`]);
+  });
+
+  it('leaves the verdict and the stored record as they are', async () => {
+    const control = withRunner('export {};\n');
+    const without = await control.useCase.execute(plain);
+    const warned = withRunner(runnerText);
+    const result = await warned.useCase.execute(plain);
+    expect(result.verdict).toBe(without.verdict);
+    expect(result.reason).toBe(without.reason);
+    expect(result.digest).toBe(without.digest);
+    expect(await recordsOf(warned.store)).toEqual(await recordsOf(control.store));
+    expect(await recordsOf(warned.store)).toEqual([
+      expect.not.objectContaining({ warnings: expect.anything() }),
+    ]);
+  });
+
+  it('gives the same warnings when the verdict was stored earlier', async () => {
+    const { useCase, done, read, save } = withRunner(runnerText);
+    const first = await useCase.execute(plain);
+    expect(first.warnings).toEqual([`real-command-not-tested: ${RUNNER}`]);
+    vi.mocked(read.readText).mockClear();
+    done.mockClear();
+    done.mockImplementation(() => {
+      throw new Error('the stored record answered');
+    });
+    const second = await useCase.execute(plain);
+    expect(second).toEqual(first);
+    expect(done).not.toHaveBeenCalled();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(read.readText).toHaveBeenCalledWith(expect.objectContaining({ path: RUNNER }));
+  });
+});
+
 describe('AdmitBriefUseCase test references', () => {
   const owning: AdmitBriefRequest = {
     ...request,
@@ -393,6 +512,23 @@ describe('AdmitBriefUseCase work on base', () => {
     });
   });
 
+  it('reports unknown when a brief names nothing to check, while admission stays without a warning', async () => {
+    const findTestTitles = vi.fn(async () => ({ status: 'read' as const, titles: [] }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: null }));
+    const { useCase } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+    for (const dispatch of ['', 'not a brief at all', request.dispatch]) {
+      expect(await useCase.reportWorkOnBase(reportRequest(dispatch))).toEqual({
+        outcome: 'unknown',
+        reason: 'work-on-base-check-unreadable',
+      });
+    }
+    const admitted = await useCase.execute(request);
+    expect(admitted).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+    expect(admitted).not.toHaveProperty('warnings');
+    expect(findTestTitles).not.toHaveBeenCalled();
+    expect(mergedUnitOrder).not.toHaveBeenCalled();
+  });
+
   it('says by name when the base could not be read', async () => {
     const unreadableTitles = withWorkOnBase(
       vi.fn(async () => ({ status: 'unreadable' as const })),
@@ -485,7 +621,7 @@ describe('AdmitBriefUseCase work on base', () => {
     });
     const result = await useCase.execute(titled);
     expect(result).toMatchObject({ outcome: 'unknown', verdict: 'unknown' });
-    expect(result).not.toHaveProperty('warnings');
+    expect(result.warnings).toEqual(['real-command-check-unreadable: src/a.ts']);
     expect(findTestTitles).not.toHaveBeenCalled();
     expect(mergedUnitOrder).not.toHaveBeenCalled();
   });

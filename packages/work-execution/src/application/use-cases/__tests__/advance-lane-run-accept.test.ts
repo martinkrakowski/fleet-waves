@@ -490,19 +490,21 @@ async function storeSlowPredicate(
   run: number,
   verdict: 'fail' | 'unknown',
   files?: readonly string[],
+  options: { readonly attemptId?: string; readonly truncated?: boolean; readonly detail?: string; readonly index?: number } = {},
 ): Promise<void> {
   const journal = harness.deps.executionJournal as unknown as { appendJournalEntry(entry: unknown): Promise<void> };
-  const suffix = run === 0 ? '/g10:1' : `/g${String(10 + run)}:1`;
+  const attemptId = options.attemptId ?? 'attempt-example-1';
+  const suffix = `/g${String(10 + run)}:${String(options.index ?? 1)}`;
   await journal.appendJournalEntry({
-    id: `attempt-example-1:accept:${COMMIT}${suffix}`,
-    attemptId: 'attempt-example-1',
+    id: `${attemptId}:accept:${COMMIT}${suffix}`,
+    attemptId,
     workOrderId: 'wo-example-1',
     action: 'accept',
     baseCommit: 'b'.repeat(40),
     recordedAtIso: NOW,
     sessionId: 'session-example-1',
     status: verdict === 'unknown' ? 'ambiguous' : 'refused',
-    detail: JSON.stringify({
+    detail: options.detail ?? JSON.stringify({
       predicate: 'command 1: yarn test',
       kind: 'command',
       verdict,
@@ -510,6 +512,7 @@ async function storeSlowPredicate(
       durationMs: 1,
       detail: 'exit 1',
       ...(files === undefined ? {} : { failingFiles: files }),
+      ...(options.truncated === true ? { truncated: true } : {}),
     }),
   });
 }
@@ -1434,15 +1437,218 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     expect(requests).toHaveLength(2);
   });
 
-  it.each([
-    ['a file the lane owns', ['packages/mine/src/a.test.ts']],
-    ['a file in the lane\'s own package', ['packages/mine/test/b.test.ts']],
-  ])('does not retry away a failure in %s: it is recorded and goes to the fix round', async (_name, files) => {
+  /** Wires `readChangedPaths` on the harness's artifact port; `answer` may be a list, `null` or `'throw'`. */
+  function wireChangedPaths(harness: Harness, answer: readonly string[] | null | 'throw'): unknown[][] {
+    const calls: unknown[][] = [];
+    (harness.deps.artifactPort as { readChangedPaths?: unknown }).readChangedPaths = async (...args: unknown[]) => {
+      calls.push(args);
+      if (answer === 'throw') {
+        throw new Error('diff unreadable');
+      }
+      return answer;
+    };
+    return calls;
+  }
+
+  it('does not retry away a failure in a file the lane owns: it is recorded and goes to the fix round', async () => {
     const harness = await acceptingHarness();
-    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { files });
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { files: ['packages/mine/src/a.test.ts'] });
     await advance(harness);
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
     expect(requests).toHaveLength(1);
+  });
+
+  it("retries a slow-gate failure once when the failing file is in the same package but neither owned nor in the lane diff, and accepts when the retry passes", async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { files: ['packages/mine/test/b.test.ts'] });
+    const diffCalls = wireChangedPaths(harness, ['packages/mine/src/other.ts']);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', reasonCode: 'acceptance-rejected', detail: 'slow-gate' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'accepted' });
+    expect(requests).toHaveLength(2);
+    expect(diffCalls).toHaveLength(1);
+  });
+
+  it('does not retry a slow-gate failure when the failing file is in the lane diff even if not in ownedPaths', async () => {
+    // The failing file lies outside the lane's own package, so the lane's diff is the only thing that can hold the
+    // retry back here: a rule about the package would let it through.
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { files: ['packages/other/src/daemon.test.ts'] });
+    const diffCalls = wireChangedPaths(harness, ['packages/other/src/daemon.test.ts']);
+    await advance(harness);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(1);
+    expect(diffCalls).toHaveLength(1);
+  });
+
+  it('retries the same failing file once when the lane diff does not contain it', async () => {
+    // The control of the test above: the diff was read and it does not name the failing file, so the retry stands.
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { files: ['packages/other/src/daemon.test.ts'] });
+    const diffCalls = wireChangedPaths(harness, ['packages/mine/src/other.ts']);
+    await advance(harness);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'accepted' });
+    expect(requests).toHaveLength(2);
+    expect(diffCalls).toHaveLength(1);
+  });
+
+  it('fails closed without retrying when readChangedPaths throws or returns null', async () => {
+    for (const answer of ['throw', null] as const) {
+      const harness = await acceptingHarness();
+      const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { files: ['packages/other/src/daemon.test.ts'] });
+      wireChangedPaths(harness, answer);
+      await advance(harness);
+      expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+      expect(requests).toHaveLength(1);
+    }
+  });
+
+  it('does not retry when the list of failing files was cut short', async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { stored: 'none' });
+    await storeSlowPredicate(harness, 0, 'fail', ['packages/other/src/daemon.test.ts'], { truncated: true });
+    await advance(harness);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('does not retry when a gate row cannot be read', async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { stored: 'none' });
+    // The readable row beside it speaks for a retry, so only the unreadable one can refuse it.
+    await storeSlowPredicate(harness, 0, 'fail', ['packages/other/src/daemon.test.ts']);
+    await storeSlowPredicate(harness, 0, 'fail', undefined, { index: 2, detail: 'not a stored predicate row' });
+    await advance(harness);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('keeps the artifact port bound when reading the lane diff', async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { files: ['packages/other/src/daemon.test.ts'] });
+    const port = harness.deps.artifactPort as { readChangedPaths?: unknown; diffMarker: string };
+    port.diffMarker = 'bound';
+    port.readChangedPaths = async function (this: { diffMarker: string }) {
+      return this.diffMarker === 'bound' ? ['packages/anywhere/doc.md'] : null;
+    };
+    await advance(harness);
+    expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'accepted' });
+    expect(requests).toHaveLength(2);
+  });
+
+  it('does not retry a failure in a file changed in an earlier round when the latest attempt is a fix', async () => {
+    // The fix attempt's own base covers only round 1; the failing file was changed in round 0, so only the run's
+    // first attempt base reveals it as the lane's own change.
+    const harness = await makeHarness(
+      runRecord({ round: 1, attemptIds: ['attempt-example-1', 'attempt-fx-1'] }),
+      [
+        collectedAttempt(),
+        collectedAttempt({ id: 'attempt-fx-1', kind: 'fix', fixNumber: 1, priorAttemptId: 'attempt-example-1', baseCommit: MOVED_COMMIT }),
+      ],
+    );
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { stored: 'none' });
+    const diffCalls = wireChangedPaths(harness, ['packages/mine/test/detached.test.ts']);
+    await storeSlowPredicate(harness, 0, 'fail', ['packages/mine/test/detached.test.ts'], { attemptId: 'attempt-fx-1' });
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'slow-gate');
+    await conduct(harness, 'accepting', NOW);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(0);
+    expect(diffCalls).toHaveLength(1);
+    expect(diffCalls[0]?.slice(0, 3)).toEqual([WORKTREE, COMMIT, COMMIT]);
+  });
+
+  const FAR_FILE = 'packages/other/src/daemon.test.ts';
+  const slowRowDetail = (fields: Record<string, unknown>): string =>
+    JSON.stringify({ predicate: 'command 1: yarn test', kind: 'command', verdict: 'fail', exitCode: 1, durationMs: 1, detail: 'exit 1', ...fields });
+
+  /** One input of the retry decision; every field left out is readable and speaks for a retry. */
+  interface RetryInputs {
+    readonly detail?: string;
+    /** The detail of a second row of the same gate run, beside the first one. */
+    readonly secondDetail?: string;
+    /** What `readChangedPaths` answers; a function is called, so that it can throw. */
+    readonly diff?: unknown;
+    readonly unwired?: boolean;
+    readonly first?: (stored: AttemptRecord) => AttemptRecord | null;
+    readonly latest?: Partial<AttemptRecord>;
+  }
+
+  /** A fix attempt whose slow gate failed at its head in a file outside the lane, with the given inputs of the decision. */
+  async function slowFailureWith(inputs: RetryInputs): Promise<{ harness: Harness; requests: unknown[] }> {
+    const harness = await makeHarness(
+      runRecord({ round: 1, attemptIds: ['attempt-example-1', 'attempt-fx-1'] }),
+      [
+        collectedAttempt(),
+        collectedAttempt({ id: 'attempt-fx-1', kind: 'fix', fixNumber: 1, priorAttemptId: 'attempt-example-1', baseCommit: MOVED_COMMIT, ...inputs.latest }),
+      ],
+    );
+    const requests = await scriptedSlowGate(harness, ['passed'], { stored: 'none' });
+    if (inputs.unwired !== true) {
+      const diff = 'diff' in inputs ? inputs.diff : ['packages/mine/src/other.ts'];
+      (harness.deps.artifactPort as { readChangedPaths?: unknown }).readChangedPaths = async () =>
+        typeof diff === 'function' ? (diff as () => unknown)() : diff;
+    }
+    if (inputs.first !== undefined) {
+      const change = inputs.first;
+      const repo = harness.deps.attemptRepo;
+      const find = repo.findAttemptById.bind(repo);
+      repo.findAttemptById = async (id) => {
+        const stored = await find(id);
+        return id === 'attempt-example-1' && stored !== null ? change(stored) : stored;
+      };
+    }
+    await storeSlowPredicate(harness, 0, 'fail', undefined, {
+      attemptId: 'attempt-fx-1',
+      detail: inputs.detail ?? slowRowDetail({ failingFiles: [FAR_FILE], failingFile: FAR_FILE }),
+    });
+    if (inputs.secondDetail !== undefined) {
+      await storeSlowPredicate(harness, 0, 'fail', undefined, { attemptId: 'attempt-fx-1', index: 2, detail: inputs.secondDetail });
+    }
+    await appendIntent(harness, acceptKey(), null, NOW);
+    await appendResult(harness, acceptKey(), 'completed', 'acceptance-rejected', NOW, 'slow-gate');
+    await conduct(harness, 'accepting', NOW);
+    return { harness, requests };
+  }
+
+  it.each<[string, RetryInputs]>([
+    ['every input is readable', {}],
+    ['the row names no file', { detail: slowRowDetail({ failingFiles: [], failingFile: null }) }],
+    ['two rows are readable', { secondDetail: slowRowDetail({ failingFiles: [FAR_FILE] }) }],
+    ['reading the diff is not wired', { unwired: true }],
+  ])('retries a slow-gate failure once when %s', async (_name, inputs) => {
+    const { harness, requests } = await slowFailureWith(inputs);
+    expect(await advance(harness)).toMatchObject({ step: 'accept', result: 'completed', reasonCode: 'accepted' });
+    expect(requests).toHaveLength(1);
+  });
+
+  it.each<[string, RetryInputs]>([
+    ['the diff is empty', { diff: [] }],
+    ['the diff is undefined', { diff: undefined }],
+    ['the diff is a string', { diff: 'packages/mine/src/other.ts' }],
+    ['the diff is an object like a list', { diff: { length: 1, 0: 'packages/mine/src/other.ts' } }],
+    ['the diff holds an empty path', { diff: ['packages/mine/src/other.ts', ''] }],
+    ['the diff holds a value that is no string', { diff: ['packages/mine/src/other.ts', 7] }],
+    ['the diff has a hole', { diff: Object.assign(new Array<string>(2), { 0: 'packages/mine/src/other.ts' }) }],
+    ['the diff holds an absolute path', { diff: ['/packages/mine/src/other.ts'] }],
+    ['the diff holds a path with a parent segment', { diff: ['packages/mine/../other/src/daemon.test.ts'] }],
+    ['the diff holds a path that is not in its plain form', { diff: ['./packages/other/src/daemon.test.ts'] }],
+    ['the diff is longer than the bound', { diff: Array.from({ length: 10_001 }, (_, index) => `docs/${String(index)}.md`) }],
+    ['reading the diff throws', { diff: () => { throw new Error('unreadable'); } }],
+    ['the first attempt is missing', { first: () => null }],
+    ['the first attempt has no base commit', { first: (stored) => ({ ...stored, baseCommit: undefined as unknown as string }) }],
+    ['the base commit of the first attempt is cut short', { first: (stored) => ({ ...stored, baseCommit: 'abc' }) }],
+    ['another attempt is answered for the first one', { first: (stored) => ({ ...stored, id: 'attempt-example-9' }) }],
+    ['the latest attempt names no host', { latest: { runner: null } as Partial<AttemptRecord> }],
+    ['the row lists its files as a string', { detail: slowRowDetail({ failingFiles: FAR_FILE }) }],
+    ['the row names one file and has no list', { detail: slowRowDetail({ failingFile: 'packages/mine/src/a.test.ts' }) }],
+    ['the row names a file its list leaves out', { detail: slowRowDetail({ failingFiles: [FAR_FILE], failingFile: 'packages/mine/src/a.test.ts' }) }],
+    ['the row marks a missing list as cut short', { detail: slowRowDetail({ truncated: true }) }],
+    ['the mark of a list cut short is no boolean', { detail: slowRowDetail({ failingFiles: [FAR_FILE], truncated: 'true' }) }],
+    ['a row beside a readable one is cut short', { secondDetail: slowRowDetail({ failingFiles: [FAR_FILE] }).slice(0, -5) }],
+  ])('never retries a slow-gate failure when %s', async (_name, inputs) => {
+    const { harness, requests } = await slowFailureWith(inputs);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(0);
   });
 
   it('retries a failure that names no file once; an unreadable work order is never retried', async () => {
@@ -1592,6 +1798,31 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
       { secondRun: 'started', failedFirst: [{ file: UNOWNED, test: null }] },
       { passedOnSecondRun: true, failedFirst: [{ file: UNOWNED, test: null }] },
     ]);
+  });
+
+  it('does not repeat an unowned rerun when a reported file is in the lane diff', async () => {
+    const harness = await unchangedFixHarness(UNOWNED);
+    wireChangedPaths(harness, [UNOWNED]);
+    const requests = await scriptedSlowGate(harness, ['passed'], { stored: 'none' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(0);
+  });
+
+  it.each([['is unreadable', null], ['is empty', []]] as const)('does not repeat an unowned rerun when the lane diff %s', async (_name, diff) => {
+    const harness = await unchangedFixHarness(UNOWNED);
+    const diffCalls = wireChangedPaths(harness, diff);
+    const requests = await scriptedSlowGate(harness, ['passed'], { stored: 'none' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(0);
+    expect(diffCalls).toHaveLength(1);
+  });
+
+  it('repeats an unowned rerun when the lane diff is readable and names no reported file', async () => {
+    const harness = await unchangedFixHarness(UNOWNED);
+    wireChangedPaths(harness, ['packages/mine/src/other.ts']);
+    const requests = await scriptedSlowGate(harness, ['passed'], { stored: 'none' });
+    expect(await advance(harness)).toMatchObject({ step: 'accept', reasonCode: 'accepted', detail: 'passed-on-second-run' });
+    expect(requests).toHaveLength(1);
   });
 
   const startedRecords = async (harness: Harness) =>
