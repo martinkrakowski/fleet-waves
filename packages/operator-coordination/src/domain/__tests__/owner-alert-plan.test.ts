@@ -7,10 +7,23 @@ import {
 } from '../owner-alert-plan.js';
 import type {
   OwnerAlertMessage,
+  OwnerAlertPlanPolicy,
   OwnerAlertPlanResult,
   OwnerAlertPlanState,
   OwnerAlertSignals,
+  OwnerAlertTopic,
+  OwnerAlertTopicState,
 } from '../owner-alert-plan.js';
+
+/** The planner switched on: the shipped default is off. */
+function plan(
+  signals: OwnerAlertSignals,
+  policy: OwnerAlertPlanPolicy,
+  state: OwnerAlertPlanState,
+  nowIso: string,
+): OwnerAlertPlanResult {
+  return planOwnerAlerts(signals, { enabled: true, ...policy }, state, nowIso);
+}
 
 /** 12:00 local (America/New_York) on 2026-03-10, an ordinary working hour. */
 const NOON = '2026-03-10T16:00:00Z';
@@ -26,7 +39,10 @@ function stateOn(localDate: string): OwnerAlertPlanState {
 function problemsUpTo(count: number): OwnerAlertSignals {
   const signals: {
     runsStopped?: { readonly count: number; readonly oldestAgeMinutes: number };
-    signoffWaiting?: { readonly count: number; readonly oldestAgeMinutes: number };
+    signoffWaiting?: {
+      readonly count: number;
+      readonly oldestAgeMinutes: number;
+    };
     releaseConsecutiveFailures?: number;
     creditLow?: boolean;
     reviewerSilent?: boolean;
@@ -45,15 +61,20 @@ function night(
   morningTick: string,
   localDate: string,
 ): { held: OwnerAlertPlanResult; morning: OwnerAlertPlanResult } {
-  const held = planOwnerAlerts(problemsUpTo(5), {}, stateOn(localDate), quietTick);
-  const morning = planOwnerAlerts(problemsUpTo(5), {}, held.nextState, morningTick);
+  const held = plan(problemsUpTo(5), {}, stateOn(localDate), quietTick);
+  const morning = plan(problemsUpTo(5), {}, held.nextState, morningTick);
   return { held, morning };
 }
 
-describe('owner alert plan (AL2)', () => {
+/** One tick at NOON with nothing sent before. */
+function atNoon(signals: OwnerAlertSignals): OwnerAlertPlanResult {
+  return plan(signals, {}, stateOn(DAY), NOON);
+}
+
+describe('owner alert plan', () => {
   it('sends nothing when policy is disabled', () => {
     const state = stateOn(DAY);
-    const result = planOwnerAlerts(
+    const result = plan(
       {
         runsStopped: { count: 2, oldestAgeMinutes: 200 },
         signoffWaiting: { count: 1, oldestAgeMinutes: 200 },
@@ -72,23 +93,15 @@ describe('owner alert plan (AL2)', () => {
     expect(result.nextState.topics['runs-stopped'].announced).toBe(false);
     expect(result.nextState.topics['runs-stopped'].lastSentAtIso).toBeNull();
     expect(result.nextState.recentSentAtIsos).toEqual([]);
+    // A policy that does not say so is off as well.
+    expect(planOwnerAlerts({ creditLow: true }, {}, state, NOON).messages).toEqual([]);
   });
 
   it('enforces wait thresholds for runs-stopped, signoff-waiting, and quiet topics', () => {
     // A stopped run waits 90 minutes before the owner hears about it.
-    const earlyRun = planOwnerAlerts(
-      { runsStopped: { count: 1, oldestAgeMinutes: 89 } },
-      {},
-      stateOn(DAY),
-      NOON,
-    );
+    const earlyRun = atNoon({ runsStopped: { count: 1, oldestAgeMinutes: 89 } });
     expect(earlyRun.messages).toEqual([]);
-    const stoppedRun = planOwnerAlerts(
-      { runsStopped: { count: 2, oldestAgeMinutes: 180 } },
-      {},
-      stateOn(DAY),
-      NOON,
-    );
+    const stoppedRun = atNoon({ runsStopped: { count: 2, oldestAgeMinutes: 180 } });
     expect(stoppedRun.messages).toHaveLength(1);
     expect(stoppedRun.messages[0].kind).toBe('alert');
     expect(stoppedRun.messages[0].topics).toEqual(['runs-stopped']);
@@ -97,85 +110,42 @@ describe('owner alert plan (AL2)', () => {
     );
 
     // A sign-off waits 60 minutes and is overdue after 120.
-    const earlySignoff = planOwnerAlerts(
-      { signoffWaiting: { count: 1, oldestAgeMinutes: 59 } },
-      {},
-      stateOn(DAY),
-      NOON,
-    );
+    const earlySignoff = atNoon({ signoffWaiting: { count: 1, oldestAgeMinutes: 59 } });
     expect(earlySignoff.messages).toEqual([]);
-    const waitingSignoff = planOwnerAlerts(
-      { signoffWaiting: { count: 1, oldestAgeMinutes: 60 } },
-      {},
-      stateOn(DAY),
-      NOON,
-    );
+    const waitingSignoff = atNoon({ signoffWaiting: { count: 1, oldestAgeMinutes: 60 } });
     expect(waitingSignoff.messages[0].text).toBe('1 change is waiting for a sign-off.');
-    const overdueSignoff = planOwnerAlerts(
-      { signoffWaiting: { count: 1, oldestAgeMinutes: 120 } },
-      {},
-      stateOn(DAY),
-      NOON,
-    );
+    const overdueSignoff = atNoon({ signoffWaiting: { count: 1, oldestAgeMinutes: 120 } });
     expect(overdueSignoff.messages[0].text).toBe(
       '1 change is waiting for a sign-off. It is overdue.',
     );
 
     // The conductor is quiet after 15 minutes, unless it halted on purpose.
-    const quietConductor = planOwnerAlerts(
-      { conductorLastFinishedPassAtIso: '2026-03-10T15:45:00Z' },
-      {},
-      stateOn(DAY),
-      NOON,
-    );
+    const quietConductor = atNoon({ conductorLastFinishedPassAtIso: '2026-03-10T15:45:00Z' });
     expect(quietConductor.messages).toHaveLength(1);
     expect(quietConductor.messages[0].topics).toEqual(['conductor-quiet']);
     expect(quietConductor.messages[0].text).toBe('The conductor has been quiet for 15 minutes.');
-    const haltedConductor = planOwnerAlerts(
-      { conductorLastFinishedPassAtIso: '2026-03-10T15:45:00Z', haltedOnPurpose: true },
-      {},
-      stateOn(DAY),
-      NOON,
-    );
+    const haltedConductor = atNoon({
+      conductorLastFinishedPassAtIso: '2026-03-10T15:45:00Z',
+      haltedOnPurpose: true,
+    });
     expect(haltedConductor.messages).toEqual([]);
 
-    // The merge train is quiet after 30 minutes, the agy session after 60 and
-    // only while it is expected to run.
-    const quietTrain = planOwnerAlerts(
-      { trainLastTickAtIso: '2026-03-10T15:30:00Z' },
-      {},
-      stateOn(DAY),
-      NOON,
-    );
-    expect(quietTrain.messages[0].text).toBe('The merge train has been quiet for 30 minutes.');
-    const quietAgy = planOwnerAlerts(
-      { agyLastActivityAtIso: '2026-03-10T15:00:00Z', agyExpectedOn: true },
-      {},
-      stateOn(DAY),
-      NOON,
-    );
-    expect(quietAgy.messages[0].text).toBe('The agy session has been quiet for an hour.');
-    const unexpectedAgy = planOwnerAlerts(
-      { agyLastActivityAtIso: '2026-03-10T15:00:00Z', agyExpectedOn: false },
-      {},
-      stateOn(DAY),
-      NOON,
-    );
-    expect(unexpectedAgy.messages).toEqual([]);
+    // The merge train is quiet after 30 minutes, the agy session after 60.
+    const later = atNoon({
+      trainLastTickAtIso: '2026-03-10T15:30:00Z',
+      agyLastActivityAtIso: '2026-03-10T15:01:00Z',
+      agyExpectedOn: true,
+    });
+    expect(later.messages[0].text).toBe('The merge train has been quiet for 30 minutes.');
 
     // A missing timestamp is no signal at all, never a quiet period.
-    const withoutHistory = planOwnerAlerts({}, {}, stateOn(DAY), NOON);
+    const withoutHistory = atNoon({});
     expect(withoutHistory.messages).toEqual([]);
   });
 
   it('joins new problems per topic within the 2-hour window and sends a reminder after 6 hours', () => {
     // The first problem is announced.
-    const first = planOwnerAlerts(
-      { runsStopped: { count: 1, oldestAgeMinutes: 120 } },
-      {},
-      stateOn(DAY),
-      NOON,
-    );
+    const first = atNoon({ runsStopped: { count: 1, oldestAgeMinutes: 120 } });
     expect(first.messages).toHaveLength(1);
     expect(first.messages[0].kind).toBe('alert');
     expect(first.messages[0].topics).toEqual(['runs-stopped']);
@@ -183,7 +153,7 @@ describe('owner alert plan (AL2)', () => {
     // Half an hour later a second run stops and two new topics open. The new
     // problem of the announced topic joins it inside the two-hour window, and
     // the two new topics arrive together as one message.
-    const second = planOwnerAlerts(
+    const second = plan(
       {
         runsStopped: { count: 3, oldestAgeMinutes: 150 },
         creditLow: true,
@@ -196,15 +166,13 @@ describe('owner alert plan (AL2)', () => {
     expect(second.messages).toHaveLength(1);
     expect(second.messages[0].kind).toBe('alert');
     expect(second.messages[0].topics).toEqual(['credit-low', 'reviewer-silent']);
-    expect(second.messages[0].text).toBe(
-      'The model credit is low. A reviewer is not answering.',
-    );
+    expect(second.messages[0].text).toBe('The model credit is low. A reviewer is not answering.');
     // The joined topic keeps the announcement it already had.
     expect(second.nextState.topics['runs-stopped'].announced).toBe(true);
     expect(second.nextState.topics['runs-stopped'].lastSentAtIso).toBe(NOON);
 
     // Six hours after its announcement the open topic asks again.
-    const third = planOwnerAlerts(
+    const third = plan(
       {
         runsStopped: { count: 3, oldestAgeMinutes: 150 },
         creditLow: true,
@@ -223,25 +191,20 @@ describe('owner alert plan (AL2)', () => {
   });
 
   it('sends a solved message only after 15 minutes clear and only when previously announced', () => {
-    const announced = planOwnerAlerts(
-      { runsStopped: { count: 1, oldestAgeMinutes: 120 } },
-      {},
-      stateOn(DAY),
-      NOON,
-    );
+    const announced = atNoon({ runsStopped: { count: 1, oldestAgeMinutes: 120 } });
     expect(announced.messages).toHaveLength(1);
 
     // The problem is gone: the topic counts as empty from that moment on.
-    const cleared = planOwnerAlerts({}, {}, announced.nextState, '2026-03-10T19:00:00Z');
+    const cleared = plan({}, {}, announced.nextState, '2026-03-10T19:00:00Z');
     expect(cleared.messages).toEqual([]);
     expect(cleared.nextState.topics['runs-stopped'].firstEmptyAtIso).toBe('2026-03-10T19:00:00Z');
 
     // Ten minutes of emptiness are not enough.
-    const tenMinutes = planOwnerAlerts({}, {}, cleared.nextState, '2026-03-10T19:10:00Z');
+    const tenMinutes = plan({}, {}, cleared.nextState, '2026-03-10T19:10:00Z');
     expect(tenMinutes.messages).toEqual([]);
 
     // Fifteen minutes of emptiness are enough.
-    const fifteenMinutes = planOwnerAlerts({}, {}, tenMinutes.nextState, '2026-03-10T19:15:00Z');
+    const fifteenMinutes = plan({}, {}, tenMinutes.nextState, '2026-03-10T19:15:00Z');
     expect(fifteenMinutes.messages).toHaveLength(1);
     expect(fifteenMinutes.messages[0].kind).toBe('solved');
     expect(fifteenMinutes.messages[0].topics).toEqual(['runs-stopped']);
@@ -251,19 +214,9 @@ describe('owner alert plan (AL2)', () => {
     expect(fifteenMinutes.nextState.topics['runs-stopped'].active).toBe(false);
 
     // A topic that was never announced never produces a solved message.
-    const neverAnnounced = planOwnerAlerts(
-      { runsStopped: { count: 1, oldestAgeMinutes: 30 } },
-      {},
-      stateOn(DAY),
-      NOON,
-    );
+    const neverAnnounced = atNoon({ runsStopped: { count: 1, oldestAgeMinutes: 30 } });
     expect(neverAnnounced.messages).toEqual([]);
-    const stillSilent = planOwnerAlerts(
-      {},
-      {},
-      neverAnnounced.nextState,
-      '2026-03-10T19:15:00Z',
-    );
+    const stillSilent = plan({}, {}, neverAnnounced.nextState, '2026-03-10T19:15:00Z');
     expect(stillSilent.messages).toEqual([]);
   });
 
@@ -297,12 +250,7 @@ describe('owner alert plan (AL2)', () => {
     expect(springForward.held.messages).toEqual([]);
     expect(springForward.morning.messages).toHaveLength(1);
     expect(springForward.morning.messages[0].kind).toBe('alert');
-    const afterSkip = planOwnerAlerts(
-      problemsUpTo(5),
-      {},
-      stateOn('2026-03-08'),
-      '2026-03-08T07:30:00Z',
-    );
+    const afterSkip = plan(problemsUpTo(5), {}, stateOn('2026-03-08'), '2026-03-08T07:30:00Z');
     expect(afterSkip.messages).toEqual([]);
 
     // The fall-back day: 01:00 local happens twice and the quiet hours still
@@ -311,14 +259,9 @@ describe('owner alert plan (AL2)', () => {
     expect(fallBack.held.messages).toEqual([]);
     expect(fallBack.morning.messages).toHaveLength(1);
     expect(fallBack.morning.messages[0].kind).toBe('alert');
-    const firstOneThirty = planOwnerAlerts(
-      problemsUpTo(5),
-      {},
-      stateOn('2026-11-01'),
-      '2026-11-01T05:30:00Z',
-    );
+    const firstOneThirty = plan(problemsUpTo(5), {}, stateOn('2026-11-01'), '2026-11-01T05:30:00Z');
     expect(firstOneThirty.messages).toEqual([]);
-    const repeatedOneThirty = planOwnerAlerts(
+    const repeatedOneThirty = plan(
       problemsUpTo(5),
       {},
       stateOn('2026-11-01'),
@@ -339,7 +282,7 @@ describe('owner alert plan (AL2)', () => {
     let state = stateOn(DAY);
     const sent: OwnerAlertMessage[] = [];
     for (const [index, tick] of ticks.entries()) {
-      const result = planOwnerAlerts(problemsUpTo(index + 1), {}, state, tick);
+      const result = plan(problemsUpTo(index + 1), {}, state, tick);
       sent.push(...result.messages);
       state = result.nextState;
     }
@@ -356,7 +299,7 @@ describe('owner alert plan (AL2)', () => {
     expect(state.topics['reviewer-silent'].lastSentAtIso).toBeNull();
 
     // An hour later the window has room again and the deferred problem goes out.
-    const later = planOwnerAlerts(problemsUpTo(5), {}, state, '2026-03-10T17:00:00Z');
+    const later = plan(problemsUpTo(5), {}, state, '2026-03-10T17:00:00Z');
     expect(later.messages).toHaveLength(1);
     expect(later.messages[0].kind).toBe('alert');
     expect(later.messages[0].topics).toEqual(['reviewer-silent']);
@@ -364,7 +307,7 @@ describe('owner alert plan (AL2)', () => {
   });
 
   it('emits one morning line per local day when all is quiet', () => {
-    const first = planOwnerAlerts({ activeRunsCount: 3 }, {}, initialOwnerAlertPlanState(), NOON);
+    const first = plan({ activeRunsCount: 3 }, {}, initialOwnerAlertPlanState(), NOON);
     expect(first.messages).toHaveLength(1);
     expect(first.messages[0].kind).toBe('morning');
     expect(first.messages[0].topics).toEqual([]);
@@ -372,47 +315,27 @@ describe('owner alert plan (AL2)', () => {
     expect(first.nextState.lastMorningLineDate).toBe(DAY);
 
     // The same local day sends no second morning line.
-    const later = planOwnerAlerts(
-      { activeRunsCount: 3 },
-      {},
-      first.nextState,
-      '2026-03-10T20:00:00Z',
-    );
+    const later = plan({ activeRunsCount: 3 }, {}, first.nextState, '2026-03-10T20:00:00Z');
     expect(later.messages).toEqual([]);
 
     // The next local day sends one again.
-    const nextDay = planOwnerAlerts(
-      { activeRunsCount: 0 },
-      {},
-      later.nextState,
-      '2026-03-11T16:00:00Z',
-    );
+    const nextDay = plan({ activeRunsCount: 0 }, {}, later.nextState, '2026-03-11T16:00:00Z');
     expect(nextDay.messages).toHaveLength(1);
     expect(nextDay.messages[0].kind).toBe('morning');
     expect(nextDay.messages[0].text).toBe('All quiet: no runs working.');
     expect(nextDay.nextState.lastMorningLineDate).toBe('2026-03-11');
 
     // One working run is named in the singular.
-    const oneRun = planOwnerAlerts(
-      { activeRunsCount: 1 },
-      {},
-      initialOwnerAlertPlanState(),
-      NOON,
-    );
+    const oneRun = plan({ activeRunsCount: 1 }, {}, initialOwnerAlertPlanState(), NOON);
     expect(oneRun.messages[0].text).toBe('All quiet: 1 run working.');
   });
 
   it('treats an unreadable source as unknown rather than solved and alerts after 3 ticks', () => {
-    const announced = planOwnerAlerts(
-      { runsStopped: { count: 1, oldestAgeMinutes: 120 } },
-      {},
-      stateOn(DAY),
-      NOON,
-    );
+    const announced = atNoon({ runsStopped: { count: 1, oldestAgeMinutes: 120 } });
     expect(announced.messages).toHaveLength(1);
 
     // The source cannot be read: the topic is unknown, never solved.
-    const first = planOwnerAlerts(
+    const first = plan(
       { unreadableSources: ['owner-signals'] },
       {},
       announced.nextState,
@@ -424,7 +347,7 @@ describe('owner alert plan (AL2)', () => {
     expect(first.nextState.topics['source-unreadable'].unreadableStreak).toBe(1);
 
     // The second unreadable tick is still not enough.
-    const second = planOwnerAlerts(
+    const second = plan(
       { unreadableSources: ['owner-signals'] },
       {},
       first.nextState,
@@ -434,7 +357,7 @@ describe('owner alert plan (AL2)', () => {
     expect(second.nextState.topics['source-unreadable'].unreadableStreak).toBe(2);
 
     // The third unreadable tick alerts.
-    const third = planOwnerAlerts(
+    const third = plan(
       { unreadableSources: ['owner-signals'] },
       {},
       second.nextState,
@@ -448,14 +371,14 @@ describe('owner alert plan (AL2)', () => {
 
   it('emits a reviewer-silent alert when a reviewer does not answer', () => {
     const state = stateOn(DAY);
-    const silent = planOwnerAlerts({ reviewerSilent: true }, {}, state, NOON);
+    const silent = plan({ reviewerSilent: true }, {}, state, NOON);
     expect(silent.messages).toHaveLength(1);
     expect(silent.messages[0].kind).toBe('alert');
     expect(silent.messages[0].topics).toEqual(['reviewer-silent']);
     expect(silent.messages[0].text).toBe('A reviewer is not answering.');
 
     // A reviewer that answers says nothing.
-    const answered = planOwnerAlerts({ reviewerSilent: false }, {}, state, NOON);
+    const answered = plan({ reviewerSilent: false }, {}, state, NOON);
     expect(answered.messages).toEqual([]);
   });
 
@@ -470,7 +393,7 @@ describe('owner alert plan (AL2)', () => {
       activeRunsCount: 0,
     };
     const state = { ...stateOn(DAY), recentSentAtIsos: [hostile[0] as string] };
-    const result = planOwnerAlerts(signals, {}, state, NOON);
+    const result = plan(signals, {}, state, NOON);
 
     // Every line of the message is one of the fixed templates.
     expect(result.messages).toHaveLength(1);
@@ -506,7 +429,7 @@ describe('owner alert plan (AL2)', () => {
         },
       },
     };
-    const withHostileState = planOwnerAlerts(
+    const withHostileState = plan(
       signals,
       {},
       hostileState as unknown as OwnerAlertPlanState,
@@ -526,16 +449,314 @@ describe('owner alert plan (AL2)', () => {
       { unreadableSources: 'not-a-list' },
     ];
     for (const input of hostileInputs) {
-      const refused = planOwnerAlerts(input as OwnerAlertSignals, {}, state, NOON);
+      const refused = plan(input as OwnerAlertSignals, {}, state, NOON);
       expect(refused.messages).toEqual([]);
     }
 
     // A timestamp that is not a time plans nothing at all.
-    const badTime = planOwnerAlerts(signals, {}, state, 'not-a-time');
+    const badTime = plan(signals, {}, state, 'not-a-time');
     expect(badTime.messages).toEqual([]);
     expect(badTime.nextState).toBe(state);
 
     // Every topic of the closed list is tracked.
     expect(Object.keys(result.nextState.topics).sort()).toEqual([...OWNER_ALERT_TOPICS].sort());
+  });
+
+  describe('every topic, signal state, previous state and moment', () => {
+    type Signal = 'open' | 'waiting' | 'clear' | 'off' | 'unreadable';
+    type Previous = 'none' | 'alerted' | 'reminded' | 'pending';
+    type Sent = 'alert' | 'reminder' | 'solved' | null;
+    const PREVIOUS: readonly Previous[] = ['none', 'alerted', 'reminded', 'pending'];
+    const MOMENTS = {
+      day: '2026-03-10T16:00:00Z',
+      quiet: '2026-03-11T03:00:00Z',
+      morning: '2026-03-10T12:00:00Z',
+      cap: '2026-03-10T16:00:00Z',
+    } as const;
+    /** The answer while messages may leave, in the order of PREVIOUS. */
+    const ANSWERS: Readonly<Record<Signal, readonly Sent[]>> = {
+      open: ['alert', null, 'reminder', null],
+      waiting: [null, null, null, null],
+      clear: [null, null, null, 'solved'],
+      off: [null, null, null, null],
+      unreadable: [null, null, null, null],
+    };
+    /** Whether the morning may say that all is quiet, in the order of PREVIOUS. */
+    const ALL_QUIET: Readonly<Record<Signal, readonly boolean[]>> = {
+      open: [false, false, false, false],
+      waiting: [false, false, false, false],
+      clear: [true, false, false, true],
+      off: [true, true, true, true],
+      unreadable: [false, false, false, false],
+    };
+
+    const ago = (nowIso: string, minutes: number): string =>
+      new Date(Date.parse(nowIso) - minutes * 60_000).toISOString();
+    const unreadable = { unreadableSources: ['any'] };
+
+    /** The signals of one topic; every state a topic does not know is left out. */
+    function signalsOf(
+      topic: OwnerAlertTopic,
+      now: string,
+    ): Partial<Record<Signal, OwnerAlertSignals>> {
+      const item = (oldestAgeMinutes: number) => ({
+        count: 1,
+        oldestAgeMinutes,
+      });
+      const none = { count: 0 };
+      switch (topic) {
+        case 'runs-stopped':
+          return {
+            open: { runsStopped: item(90) },
+            waiting: { runsStopped: item(89) },
+            clear: { runsStopped: none },
+            unreadable,
+          };
+        case 'signoff-waiting':
+          return {
+            open: { signoffWaiting: item(60) },
+            waiting: { signoffWaiting: item(59) },
+            clear: { signoffWaiting: none },
+            unreadable,
+          };
+        case 'release-failed':
+          return {
+            open: { releaseConsecutiveFailures: 2 },
+            waiting: { releaseConsecutiveFailures: 1 },
+            clear: { releaseConsecutiveFailures: 0 },
+            unreadable,
+          };
+        case 'conductor-quiet':
+          return {
+            open: { conductorLastFinishedPassAtIso: ago(now, 20) },
+            clear: { conductorLastFinishedPassAtIso: ago(now, 1) },
+            off: {
+              conductorLastFinishedPassAtIso: ago(now, 20),
+              haltedOnPurpose: true,
+            },
+            unreadable: {
+              ...unreadable,
+              conductorLastFinishedPassAtIso: ago(now, 20),
+            },
+          };
+        case 'train-quiet':
+          return {
+            open: { trainLastTickAtIso: ago(now, 35) },
+            clear: { trainLastTickAtIso: ago(now, 1) },
+            unreadable,
+          };
+        case 'agy-quiet':
+          return {
+            open: { agyLastActivityAtIso: ago(now, 60), agyExpectedOn: true },
+            clear: { agyLastActivityAtIso: ago(now, 1), agyExpectedOn: true },
+            off: { agyLastActivityAtIso: ago(now, 60), agyExpectedOn: false },
+            unreadable: { ...unreadable, agyLastActivityAtIso: ago(now, 60) },
+          };
+        case 'credit-low':
+          return {
+            open: { creditLow: true },
+            clear: { creditLow: false },
+            unreadable,
+          };
+        case 'reviewer-silent':
+          return {
+            open: { reviewerSilent: true },
+            clear: { reviewerSilent: false },
+            unreadable,
+          };
+        case 'source-unreadable':
+          return {
+            open: unreadable,
+            waiting: unreadable,
+            clear: { unreadableSources: [] },
+          };
+      }
+    }
+
+    /** [open text, solved text] of each topic for the signals above. */
+    const TEXTS: Readonly<Record<OwnerAlertTopic, readonly [string, string]>> = {
+      'runs-stopped': [
+        '1 run has stopped and needs a decision. The oldest has waited 2 hours.',
+        'Runs are moving again.',
+      ],
+      'signoff-waiting': [
+        '1 change is waiting for a sign-off.',
+        'Sign-offs are no longer waiting.',
+      ],
+      'release-failed': [
+        'The last two releases failed. The old version is still running.',
+        'Releases are succeeding again.',
+      ],
+      'conductor-quiet': [
+        'The conductor has been quiet for 20 minutes.',
+        'The conductor is running again.',
+      ],
+      'train-quiet': [
+        'The merge train has been quiet for 35 minutes.',
+        'The merge train is ticking again.',
+      ],
+      'agy-quiet': [
+        'The agy session has been quiet for an hour.',
+        'The agy session is active again.',
+      ],
+      'credit-low': ['The model credit is low.', 'The model credit is no longer low.'],
+      'reviewer-silent': ['A reviewer is not answering.', 'The reviewer is answering again.'],
+      'source-unreadable': [
+        'I cannot read the list of problems.',
+        'The list of problems can be read again.',
+      ],
+    };
+
+    function before(previous: Previous, now: string, streak: number): OwnerAlertTopicState {
+      const sentAgo = { none: null, alerted: 60, reminded: 360, pending: 180 }[previous];
+      return {
+        active: previous === 'alerted' || previous === 'reminded',
+        announced: previous !== 'none',
+        firstEmptyAtIso: previous === 'pending' ? ago(now, 15) : null,
+        lastSentAtIso: sentAgo === null ? null : ago(now, sentAgo),
+        unreadableStreak: streak,
+      };
+    }
+
+    it.each(OWNER_ALERT_TOPICS)('answers every cell of the table for %s', (topic) => {
+      const actual: Record<string, unknown> = {};
+      const expected: Record<string, unknown> = {};
+      for (const [moment, now] of Object.entries(MOMENTS)) {
+        for (const [name, signals] of Object.entries(signalsOf(topic, now))) {
+          const signal = name as Signal;
+          for (const [column, previous] of PREVIOUS.entries()) {
+            const streak = topic === 'source-unreadable' && signal === 'open' ? 2 : 0;
+            const entry = before(previous, now, streak);
+            const fresh = initialOwnerAlertPlanState();
+            const result = plan(
+              { activeRunsCount: 2, ...signals },
+              {},
+              {
+                topics: { ...fresh.topics, [topic]: entry },
+                recentSentAtIsos: moment === 'cap' ? [50, 40, 30, 20].map((m) => ago(now, m)) : [],
+                lastMorningLineDate: moment === 'morning' ? '2026-03-09' : DAY,
+              },
+              now,
+            );
+            const after = result.nextState.topics[topic];
+            const cell = `${moment} / ${signal} / ${previous}`;
+            actual[cell] = {
+              sent: result.messages.map(({ kind, text }) => `${kind}: ${text}`),
+              announced: after.announced,
+              emptySince: after.firstEmptyAtIso,
+            };
+
+            const free = moment === 'day' || moment === 'morning';
+            const kind = free ? ANSWERS[signal][column] : null;
+            const [openText, solvedText] = TEXTS[topic];
+            const line = {
+              alert: openText,
+              reminder: `Reminder: ${openText}`,
+              solved: solvedText,
+            };
+            const sent = kind ? [`${kind}: ${line[kind]}`] : [];
+            if (moment === 'morning' && ALL_QUIET[signal][column]) {
+              sent.push('morning: All quiet: 2 runs working.');
+            }
+            const closed = signal === 'off' || kind === 'solved';
+            const announced = !closed && (previous !== 'none' || kind === 'alert');
+            expected[cell] = {
+              sent,
+              announced,
+              emptySince: signal === 'clear' && announced ? (entry.firstEmptyAtIso ?? now) : null,
+            };
+          }
+        }
+      }
+      expect(actual).toEqual(expected);
+    });
+  });
+
+  it('holds a night problem that cannot be read at 08:00 until it can be read again', () => {
+    const held = plan(
+      { runsStopped: { count: 2, oldestAgeMinutes: 200 } },
+      {},
+      stateOn('2026-03-09'),
+      '2026-03-10T11:50:00Z',
+    );
+    const blind = plan({ unreadableSources: ['any'] }, {}, held.nextState, '2026-03-10T12:00:00Z');
+    expect(blind.messages).toEqual([]);
+    const seen = plan(
+      { runsStopped: { count: 2, oldestAgeMinutes: 220 } },
+      {},
+      blind.nextState,
+      '2026-03-10T12:10:00Z',
+    );
+    expect(seen.messages.map((message) => message.text)).toEqual([
+      '2 runs have stopped and need a decision. The oldest has waited 4 hours.',
+    ]);
+  });
+
+  it('sends the morning line later the same day, only once nothing is open and the run number is known', () => {
+    const start = initialOwnerAlertPlanState();
+    const unknownNumber = plan({}, {}, start, '2026-03-10T12:00:00Z');
+    expect(unknownNumber.messages).toEqual([]);
+    const known = plan({ activeRunsCount: 0 }, {}, unknownNumber.nextState, '2026-03-10T12:05:00Z');
+    expect(known.messages.map((message) => message.text)).toEqual(['All quiet: no runs working.']);
+  });
+
+  it('counts a vanished time of an open topic and a field of the wrong shape as unreadable', () => {
+    const wrong = [
+      { conductorLastFinishedPassAtIso: null },
+      { conductorLastFinishedPassAtIso: '2026-03-10T15:59:00' },
+      { runsStopped: { count: 'many' } },
+      { signoffWaiting: { count: 1 } },
+      { releaseConsecutiveFailures: -1 },
+      { creditLow: 'no' },
+      { activeRunsCount: Number.NaN },
+      { unreadableSources: 'any' },
+      null,
+    ];
+    const open = atNoon({ conductorLastFinishedPassAtIso: '2026-03-10T15:00:00Z' });
+    for (const signals of wrong) {
+      let state = open.nextState;
+      const texts: string[] = [];
+      for (const now of ['2026-03-10T16:05:00Z', '2026-03-10T16:20:00Z', '2026-03-10T18:30:00Z']) {
+        const result = plan(signals as OwnerAlertSignals, {}, state, now);
+        texts.push(...result.messages.map((message) => message.text));
+        state = result.nextState;
+      }
+      expect(texts, JSON.stringify(signals)).toEqual(['I cannot read the list of problems.']);
+      expect(state.topics['conductor-quiet'].announced).toBe(true);
+    }
+  });
+
+  it('refuses a current time without a zone', () => {
+    const state = stateOn(DAY);
+    for (const now of [
+      '2026-03-10T16:00:00',
+      '2026-03-10',
+      '2026-03-10 16:00',
+      'March 10, 2026 16:00 Z',
+    ]) {
+      const result = plan({ creditLow: true }, {}, state, now);
+      expect(result.messages, now).toEqual([]);
+      expect(result.nextState).toBe(state);
+    }
+    expect(plan({ creditLow: true }, {}, state, '2026-03-10T12:00:00-04:00').messages).toHaveLength(
+      1,
+    );
+  });
+
+  it('waits a full 15 minutes again after an unreadable interruption', () => {
+    let state = atNoon({ creditLow: true }).nextState;
+    const sent: string[] = [];
+    for (const [time, signals] of [
+      ['19:00', {}],
+      ['19:10', { unreadableSources: ['any'] }],
+      ['19:16', {}],
+      ['19:30', {}],
+      ['19:31', {}],
+    ] as const) {
+      const result = plan(signals, {}, state, `2026-03-10T${time}:00Z`);
+      sent.push(...result.messages.map((message) => `${time} ${message.text}`));
+      state = result.nextState;
+    }
+    expect(sent).toEqual(['19:31 The model credit is no longer low.']);
   });
 });

@@ -25,7 +25,13 @@ export type OwnerAlertTopic = (typeof OWNER_ALERT_TOPICS)[number];
 
 export type OwnerAlertMessageKind = 'alert' | 'reminder' | 'solved' | 'morning';
 
-/** Closed structured alert signals. No free-form strings are rendered. */
+/**
+ * Closed structured alert signals. No free-form strings are rendered.
+ *
+ * An absent count or flag means there is nothing to report. A source that
+ * could not be read must be named in `unreadableSources`; a field of the wrong
+ * shape, or a vanished time of an open topic, counts as unreadable too.
+ */
 export interface OwnerAlertSignals {
   readonly runsStopped?: {
     readonly count?: number;
@@ -47,7 +53,7 @@ export interface OwnerAlertSignals {
   readonly activeRunsCount?: number;
 }
 
-/** Policy knobs; omitted or invalid values take their documented defaults. */
+/** Policy knobs; omitted or invalid values take their defaults, so the planner is off unless enabled. */
 export interface OwnerAlertPlanPolicy {
   readonly enabled?: boolean;
   readonly runsStoppedWaitMinutes?: number;
@@ -68,7 +74,7 @@ export interface OwnerAlertPlanPolicy {
 }
 
 export const DEFAULT_OWNER_ALERT_PLAN_POLICY: Required<OwnerAlertPlanPolicy> = {
-  enabled: true,
+  enabled: false,
   runsStoppedWaitMinutes: 90,
   signoffWaitMinutes: 60,
   signoffOverdueMinutes: 120,
@@ -130,24 +136,7 @@ export function initialOwnerAlertPlanState(): OwnerAlertPlanState {
   return { topics, recentSentAtIsos: [], lastMorningLineDate: null };
 }
 
-interface ResolvedPolicy {
-  readonly enabled: boolean;
-  readonly runsStoppedWaitMinutes: number;
-  readonly signoffWaitMinutes: number;
-  readonly signoffOverdueMinutes: number;
-  readonly conductorQuietMinutes: number;
-  readonly trainQuietMinutes: number;
-  readonly agyQuietMinutes: number;
-  readonly sourceUnreadableTicks: number;
-  readonly joinWindowMinutes: number;
-  readonly reminderMinutes: number;
-  readonly solvedClearMinutes: number;
-  readonly quietHoursStart: number;
-  readonly quietHoursEnd: number;
-  readonly timeZone: string;
-  readonly maxMessagesPerHour: number;
-  readonly morningLineHour: number;
-}
+type ResolvedPolicy = Required<OwnerAlertPlanPolicy>;
 
 interface NormalisedSignals {
   readonly runsCount: number;
@@ -156,23 +145,31 @@ interface NormalisedSignals {
   readonly signoffOldestMinutes: number;
   readonly releaseConsecutiveFailures: number;
   readonly conductorLastMs: number | null;
-  readonly haltedOnPurpose: boolean;
+  /** `null` when the flag was not given. */
+  readonly haltedOnPurpose: boolean | null;
   readonly trainLastMs: number | null;
   readonly agyLastMs: number | null;
-  readonly agyExpectedOn: boolean;
+  readonly agyExpectedOn: boolean | null;
   readonly creditLow: boolean;
   readonly reviewerSilent: boolean;
   readonly unreadable: boolean;
-  readonly activeRunsCount: number;
+  /** `null` when unknown: the morning line then has no number to name. */
+  readonly activeRunsCount: number | null;
 }
 
-interface WorkingTopic {
-  active: boolean;
-  announced: boolean;
-  firstEmptyAtIso: string | null;
-  lastSentAtIso: string | null;
-  unreadableStreak: number;
-}
+type WorkingTopic = {
+  -readonly [Key in keyof OwnerAlertTopicState]: OwnerAlertTopicState[Key];
+};
+
+/**
+ * What the signals of one tick say about one topic:
+ * - `open`: the limit of the topic is reached.
+ * - `waiting`: something is there, but its limit is not reached yet.
+ * - `clear`: read, and nothing is there.
+ * - `off`: switched off on purpose, so the topic does not apply.
+ * - `unknown`: it could not be read.
+ */
+type TopicReading = 'open' | 'waiting' | 'clear' | 'off' | 'unknown';
 
 interface TopicCandidate {
   readonly topic: OwnerAlertTopic;
@@ -182,7 +179,10 @@ interface TopicCandidate {
 
 interface Delivery {
   readonly message: OwnerAlertMessage;
-  readonly updates: readonly { readonly topic: OwnerAlertTopic; readonly kind: 'alert' | 'reminder' | 'solved' }[];
+  readonly updates: readonly {
+    readonly topic: OwnerAlertTopic;
+    readonly kind: 'alert' | 'reminder' | 'solved';
+  }[];
 }
 
 const MAX_RECENT_SENT = 1000;
@@ -191,6 +191,8 @@ const MAX_TIME_ZONE_LENGTH = 64;
 const MAX_STREAK = 1_000_000;
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
+/** An ISO time that names its zone; without one it would be read in the zone of the host. */
+const ZONED_TIME_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -224,9 +226,8 @@ function booleanOr(value: unknown, fallback: boolean): boolean {
 }
 
 function parseIsoMs(value: unknown): number | null {
-  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_TIMESTAMP_LENGTH) {
-    return null;
-  }
+  if (typeof value !== 'string' || value.length > MAX_TIMESTAMP_LENGTH) return null;
+  if (!ZONED_TIME_PATTERN.test(value)) return null;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? parsed : null;
 }
@@ -246,57 +247,94 @@ function validTimeZone(value: unknown, fallback: string): string {
 function resolvePolicy(policyInput: unknown): ResolvedPolicy {
   const raw = asRecord(policyInput) ?? {};
   const defaults = DEFAULT_OWNER_ALERT_PLAN_POLICY;
+  type NumberKey = Exclude<keyof ResolvedPolicy, 'enabled' | 'timeZone'>;
+  const minutes = (key: NumberKey): number => nonNegativeNumberOr(raw[key], defaults[key]);
+  const count = (key: NumberKey): number => countOr(raw[key], defaults[key]);
+  const hour = (key: NumberKey): number => hourOr(raw[key], defaults[key]);
   return {
     enabled: booleanOr(raw.enabled, defaults.enabled),
-    runsStoppedWaitMinutes: nonNegativeNumberOr(
-      raw.runsStoppedWaitMinutes,
-      defaults.runsStoppedWaitMinutes,
-    ),
-    signoffWaitMinutes: nonNegativeNumberOr(raw.signoffWaitMinutes, defaults.signoffWaitMinutes),
-    signoffOverdueMinutes: nonNegativeNumberOr(
-      raw.signoffOverdueMinutes,
-      defaults.signoffOverdueMinutes,
-    ),
-    conductorQuietMinutes: nonNegativeNumberOr(
-      raw.conductorQuietMinutes,
-      defaults.conductorQuietMinutes,
-    ),
-    trainQuietMinutes: nonNegativeNumberOr(raw.trainQuietMinutes, defaults.trainQuietMinutes),
-    agyQuietMinutes: nonNegativeNumberOr(raw.agyQuietMinutes, defaults.agyQuietMinutes),
-    sourceUnreadableTicks: countOr(raw.sourceUnreadableTicks, defaults.sourceUnreadableTicks),
-    joinWindowMinutes: nonNegativeNumberOr(raw.joinWindowMinutes, defaults.joinWindowMinutes),
-    reminderMinutes: nonNegativeNumberOr(raw.reminderMinutes, defaults.reminderMinutes),
-    solvedClearMinutes: nonNegativeNumberOr(raw.solvedClearMinutes, defaults.solvedClearMinutes),
-    quietHoursStart: hourOr(raw.quietHoursStart, defaults.quietHoursStart),
-    quietHoursEnd: hourOr(raw.quietHoursEnd, defaults.quietHoursEnd),
+    runsStoppedWaitMinutes: minutes('runsStoppedWaitMinutes'),
+    signoffWaitMinutes: minutes('signoffWaitMinutes'),
+    signoffOverdueMinutes: minutes('signoffOverdueMinutes'),
+    conductorQuietMinutes: minutes('conductorQuietMinutes'),
+    trainQuietMinutes: minutes('trainQuietMinutes'),
+    agyQuietMinutes: minutes('agyQuietMinutes'),
+    sourceUnreadableTicks: count('sourceUnreadableTicks'),
+    joinWindowMinutes: minutes('joinWindowMinutes'),
+    reminderMinutes: minutes('reminderMinutes'),
+    solvedClearMinutes: minutes('solvedClearMinutes'),
+    quietHoursStart: hour('quietHoursStart'),
+    quietHoursEnd: hour('quietHoursEnd'),
     timeZone: validTimeZone(raw.timeZone, defaults.timeZone),
-    maxMessagesPerHour: countOr(raw.maxMessagesPerHour, defaults.maxMessagesPerHour),
-    morningLineHour: hourOr(raw.morningLineHour, defaults.morningLineHour),
+    maxMessagesPerHour: count('maxMessagesPerHour'),
+    morningLineHour: hour('morningLineHour'),
   };
 }
 
 function normaliseSignals(signalsInput: unknown): NormalisedSignals {
   const raw = asRecord(signalsInput) ?? {};
-  const runs = asRecord(raw.runsStopped) ?? {};
-  const signoff = asRecord(raw.signoffWaiting) ?? {};
-  const sources = raw.unreadableSources;
-  const unreadable = Array.isArray(sources) && sources.length > 0;
-  return {
-    runsCount: countOr(runs.count, 0),
-    runsOldestMinutes: nonNegativeNumberOr(runs.oldestAgeMinutes, 0),
-    signoffCount: countOr(signoff.count, 0),
-    signoffOldestMinutes: nonNegativeNumberOr(signoff.oldestAgeMinutes, 0),
-    releaseConsecutiveFailures: countOr(raw.releaseConsecutiveFailures, 0),
-    conductorLastMs: parseIsoMs(raw.conductorLastFinishedPassAtIso),
-    haltedOnPurpose: raw.haltedOnPurpose === true,
-    trainLastMs: parseIsoMs(raw.trainLastTickAtIso),
-    agyLastMs: parseIsoMs(raw.agyLastActivityAtIso),
-    agyExpectedOn: raw.agyExpectedOn === true,
-    creditLow: raw.creditLow === true,
-    reviewerSilent: raw.reviewerSilent === true,
-    unreadable,
-    activeRunsCount: countOr(raw.activeRunsCount, 0),
+  let malformed = asRecord(signalsInput) === null;
+  /** An absent value is `null`; a value the parser refuses makes the tick unreadable. */
+  const read = <Value>(value: unknown, parse: (value: unknown) => Value | null): Value | null => {
+    if (value === undefined || value === null) return null;
+    const parsed = parse(value);
+    if (parsed === null) malformed = true;
+    return parsed;
   };
+  const amount = (value: unknown): number | null =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+  const count = (value: unknown): number | null => {
+    const numeric = amount(value);
+    return numeric === null ? null : Math.floor(numeric);
+  };
+  const flag = (value: unknown): boolean | null => (typeof value === 'boolean' ? value : null);
+  /** A number of items; when there is one, the age of the oldest must be known. */
+  const items = (value: unknown): { count: number; oldest: number } | null => {
+    const entry = asRecord(value);
+    const total = count(entry?.count);
+    const oldest = amount(entry?.oldestAgeMinutes);
+    if (total === null || (total > 0 && oldest === null)) return null;
+    return { count: total, oldest: oldest ?? 0 };
+  };
+  const runs = read(raw.runsStopped, items);
+  const signoff = read(raw.signoffWaiting, items);
+  const sources = read(raw.unreadableSources, (value) =>
+    Array.isArray(value) ? value.length : null,
+  );
+  const signals = {
+    runsCount: runs?.count ?? 0,
+    runsOldestMinutes: runs?.oldest ?? 0,
+    signoffCount: signoff?.count ?? 0,
+    signoffOldestMinutes: signoff?.oldest ?? 0,
+    releaseConsecutiveFailures: read(raw.releaseConsecutiveFailures, count) ?? 0,
+    conductorLastMs: read(raw.conductorLastFinishedPassAtIso, parseIsoMs),
+    haltedOnPurpose: read(raw.haltedOnPurpose, flag),
+    trainLastMs: read(raw.trainLastTickAtIso, parseIsoMs),
+    agyLastMs: read(raw.agyLastActivityAtIso, parseIsoMs),
+    agyExpectedOn: read(raw.agyExpectedOn, flag),
+    creditLow: read(raw.creditLow, flag) === true,
+    reviewerSilent: read(raw.reviewerSilent, flag) === true,
+    activeRunsCount: read(raw.activeRunsCount, count),
+  };
+  return { ...signals, unreadable: malformed || (sources ?? 0) > 0 };
+}
+
+/**
+ * Whether an open topic lost the time it is judged by. Its absence is no proof
+ * that the topic is solved, so such a tick is unreadable.
+ */
+function lostTime(
+  signals: NormalisedSignals,
+  topics: Readonly<Record<OwnerAlertTopic, WorkingTopic>>,
+): boolean {
+  const open = (topic: OwnerAlertTopic): boolean => topics[topic].active || topics[topic].announced;
+  return (
+    (signals.conductorLastMs === null &&
+      signals.haltedOnPurpose !== true &&
+      open('conductor-quiet')) ||
+    (signals.trainLastMs === null && open('train-quiet')) ||
+    (signals.agyLastMs === null && signals.agyExpectedOn === true && open('agy-quiet'))
+  );
 }
 
 function normaliseState(stateInput: unknown): {
@@ -309,7 +347,8 @@ function normaliseState(stateInput: unknown): {
   const topics = {} as Record<OwnerAlertTopic, WorkingTopic>;
   for (const topic of OWNER_ALERT_TOPICS) {
     const entry = asRecord(rawTopics[topic]) ?? {};
-    const lastSentAtIso = parseIsoMs(entry.lastSentAtIso) !== null ? (entry.lastSentAtIso as string) : null;
+    const lastSentAtIso =
+      parseIsoMs(entry.lastSentAtIso) !== null ? (entry.lastSentAtIso as string) : null;
     const firstEmptyAtIso =
       parseIsoMs(entry.firstEmptyAtIso) !== null ? (entry.firstEmptyAtIso as string) : null;
     topics[topic] = {
@@ -322,8 +361,8 @@ function normaliseState(stateInput: unknown): {
   }
   const recent: string[] = [];
   const rawRecent = raw.recentSentAtIsos;
-  if (Array.isArray(rawRecent) && rawRecent.length <= MAX_RECENT_SENT) {
-    for (const value of rawRecent) {
+  if (Array.isArray(rawRecent)) {
+    for (const value of rawRecent.slice(-MAX_RECENT_SENT)) {
       if (parseIsoMs(value) !== null && typeof value === 'string') {
         recent.push(value);
       }
@@ -331,7 +370,9 @@ function normaliseState(stateInput: unknown): {
   }
   const rawDate = raw.lastMorningLineDate;
   const lastMorningLineDate =
-    typeof rawDate === 'string' && rawDate.length === 10 && DATE_PATTERN.test(rawDate) ? rawDate : null;
+    typeof rawDate === 'string' && rawDate.length === 10 && DATE_PATTERN.test(rawDate)
+      ? rawDate
+      : null;
   return { topics, recentSentAtIsos: recent, lastMorningLineDate };
 }
 
@@ -409,69 +450,81 @@ const SOLVED_TEXTS: Readonly<Record<OwnerAlertTopic, string>> = {
   'source-unreadable': 'The list of problems can be read again.',
 };
 
-function activeBodies(
+/** The fixed text of an open topic. Only an open topic has facts to render. */
+function openText(
+  topic: OwnerAlertTopic,
   signals: NormalisedSignals,
   policy: ResolvedPolicy,
   nowMs: number,
-): Record<OwnerAlertTopic, string> {
-  const ageMinutes = (timestampMs: number | null): number =>
-    timestampMs === null ? 0 : Math.max(0, (nowMs - timestampMs) / MINUTE_MS);
-  return {
-    'runs-stopped': runsStoppedText(signals.runsCount, signals.runsOldestMinutes),
-    'signoff-waiting': signoffWaitingText(
-      signals.signoffCount,
-      signals.signoffOldestMinutes >= policy.signoffOverdueMinutes,
-    ),
-    'release-failed': 'The last two releases failed. The old version is still running.',
-    'conductor-quiet': `The conductor has been quiet for ${roundedDuration(ageMinutes(signals.conductorLastMs))}.`,
-    'train-quiet': `The merge train has been quiet for ${roundedDuration(ageMinutes(signals.trainLastMs))}.`,
-    'agy-quiet': `The agy session has been quiet for ${roundedDuration(ageMinutes(signals.agyLastMs))}.`,
-    'credit-low': 'The model credit is low.',
-    'reviewer-silent': 'A reviewer is not answering.',
-    'source-unreadable': 'I cannot read the list of problems.',
-  };
+): string {
+  const quietFor = (lastMs: number | null): string =>
+    roundedDuration((nowMs - (lastMs ?? nowMs)) / MINUTE_MS);
+  switch (topic) {
+    case 'runs-stopped':
+      return runsStoppedText(signals.runsCount, signals.runsOldestMinutes);
+    case 'signoff-waiting':
+      return signoffWaitingText(
+        signals.signoffCount,
+        signals.signoffOldestMinutes >= policy.signoffOverdueMinutes,
+      );
+    case 'release-failed':
+      return 'The last two releases failed. The old version is still running.';
+    case 'conductor-quiet':
+      return `The conductor has been quiet for ${quietFor(signals.conductorLastMs)}.`;
+    case 'train-quiet':
+      return `The merge train has been quiet for ${quietFor(signals.trainLastMs)}.`;
+    case 'agy-quiet':
+      return `The agy session has been quiet for ${quietFor(signals.agyLastMs)}.`;
+    case 'credit-low':
+      return 'The model credit is low.';
+    case 'reviewer-silent':
+      return 'A reviewer is not answering.';
+    case 'source-unreadable':
+      return 'I cannot read the list of problems.';
+  }
 }
 
-function topicCondition(
+/** Reads one topic. On an unreadable tick only a fact that is there counts, never a missing one. */
+function readTopic(
   topic: OwnerAlertTopic,
   signals: NormalisedSignals,
   policy: ResolvedPolicy,
   nowMs: number,
   unreadableStreak: number,
-): boolean {
-  const ageMs = (timestampMs: number | null): number =>
-    timestampMs === null ? Number.NEGATIVE_INFINITY : nowMs - timestampMs;
+): TopicReading {
+  const nothing: TopicReading = signals.unreadable ? 'unknown' : 'clear';
+  const counted = (count: number, reached: boolean): TopicReading => {
+    if (count === 0) return nothing;
+    return reached ? 'open' : 'waiting';
+  };
+  const quiet = (lastMs: number | null, limitMinutes: number): TopicReading =>
+    lastMs !== null && nowMs - lastMs >= limitMinutes * MINUTE_MS ? 'open' : nothing;
   switch (topic) {
     case 'runs-stopped':
-      return (
-        signals.runsCount > 0 &&
-        signals.runsOldestMinutes >= policy.runsStoppedWaitMinutes
-      );
+      return counted(signals.runsCount, signals.runsOldestMinutes >= policy.runsStoppedWaitMinutes);
     case 'signoff-waiting':
-      return (
-        signals.signoffCount > 0 &&
-        signals.signoffOldestMinutes >= policy.signoffWaitMinutes
+      return counted(
+        signals.signoffCount,
+        signals.signoffOldestMinutes >= policy.signoffWaitMinutes,
       );
     case 'release-failed':
-      return signals.releaseConsecutiveFailures >= 2;
+      return counted(signals.releaseConsecutiveFailures, signals.releaseConsecutiveFailures >= 2);
     case 'conductor-quiet':
-      return (
-        !signals.haltedOnPurpose &&
-        ageMs(signals.conductorLastMs) >= policy.conductorQuietMinutes * MINUTE_MS
-      );
+      if (signals.haltedOnPurpose === true) return 'off';
+      if (signals.haltedOnPurpose === null && signals.unreadable) return 'unknown';
+      return quiet(signals.conductorLastMs, policy.conductorQuietMinutes);
     case 'train-quiet':
-      return ageMs(signals.trainLastMs) >= policy.trainQuietMinutes * MINUTE_MS;
+      return quiet(signals.trainLastMs, policy.trainQuietMinutes);
     case 'agy-quiet':
-      return (
-        signals.agyExpectedOn &&
-        ageMs(signals.agyLastMs) >= policy.agyQuietMinutes * MINUTE_MS
-      );
+      if (signals.agyExpectedOn === true) return quiet(signals.agyLastMs, policy.agyQuietMinutes);
+      return signals.agyExpectedOn === null && signals.unreadable ? 'unknown' : 'off';
     case 'credit-low':
-      return signals.creditLow;
+      return signals.creditLow ? 'open' : nothing;
     case 'reviewer-silent':
-      return signals.reviewerSilent;
+      return signals.reviewerSilent ? 'open' : nothing;
     case 'source-unreadable':
-      return signals.unreadable && unreadableStreak >= policy.sourceUnreadableTicks;
+      if (!signals.unreadable) return 'clear';
+      return unreadableStreak >= policy.sourceUnreadableTicks ? 'open' : 'waiting';
   }
 }
 
@@ -507,7 +560,10 @@ function buildTopicDeliveries(candidates: readonly TopicCandidate[]): Delivery[]
         topics: ordered.map((candidate) => candidate.topic),
         text: ordered.map(candidateLine).join(' '),
       },
-      updates: ordered.map((candidate) => ({ topic: candidate.topic, kind: candidate.kind })),
+      updates: ordered.map((candidate) => ({
+        topic: candidate.topic,
+        kind: candidate.kind,
+      })),
     },
   ];
 }
@@ -529,20 +585,21 @@ export function planOwnerAlerts(
   nowIso: string,
 ): OwnerAlertPlanResult {
   try {
-    if (typeof nowIso !== 'string' || nowIso.length === 0 || nowIso.length > MAX_TIMESTAMP_LENGTH) {
-      return { messages: [], nextState: stateInput };
-    }
-    const nowMs = Date.parse(nowIso);
-    if (!Number.isFinite(nowMs)) {
+    const nowMs = parseIsoMs(nowIso);
+    if (nowMs === null) {
       return { messages: [], nextState: stateInput };
     }
     const policy = resolvePolicy(policyInput);
     if (!policy.enabled) {
       return { messages: [], nextState: stateInput };
     }
-    const signals = normaliseSignals(signalsInput);
     const normalised = normaliseState(stateInput);
     const working = normalised.topics;
+    const given = normaliseSignals(signalsInput);
+    const signals = {
+      ...given,
+      unreadable: given.unreadable || lostTime(given, working),
+    };
     const local = localTime(nowMs, policy.timeZone);
     const quiet = isQuietHour(local.hour, policy);
 
@@ -557,60 +614,58 @@ export function planOwnerAlerts(
     const solvedClearMs = policy.solvedClearMinutes * MINUTE_MS;
 
     const candidates: TopicCandidate[] = [];
-    const bodies = activeBodies(signals, policy, nowMs);
+    let nothingOpen = !signals.unreadable;
 
     for (const topic of OWNER_ALERT_TOPICS) {
-      const previous = working[topic];
-      const nextStreak = signals.unreadable
-        ? Math.min(MAX_STREAK, previous.unreadableStreak + 1)
+      const entry = working[topic];
+      entry.unreadableStreak = signals.unreadable
+        ? Math.min(MAX_STREAK, entry.unreadableStreak + 1)
         : 0;
-      const rawActive = topicCondition(topic, signals, policy, nowMs, nextStreak);
-      const unknownHold = signals.unreadable && previous.active;
-      const active = rawActive || unknownHold;
+      const reading = readTopic(topic, signals, policy, nowMs, entry.unreadableStreak);
+      const lastSentMs = parseIsoMs(entry.lastSentAtIso);
+      const sentBefore = (waitMs: number): boolean =>
+        lastSentMs === null || nowMs - lastSentMs >= waitMs;
 
-      const previousLastSentMs = parseIsoMs(previous.lastSentAtIso);
-      const sinceLastSentMs =
-        previousLastSentMs === null ? null : nowMs - previousLastSentMs;
-      const joinSatisfied = sinceLastSentMs === null || sinceLastSentMs >= joinWindowMs;
-
-      const next: WorkingTopic = {
-        active,
-        announced: previous.announced,
-        firstEmptyAtIso: previous.firstEmptyAtIso,
-        lastSentAtIso: previous.lastSentAtIso,
-        unreadableStreak: nextStreak,
-      };
-
-      if (active) {
-        next.firstEmptyAtIso = null;
-        if (!previous.announced) {
-          if (joinSatisfied) {
-            candidates.push({ topic, kind: 'alert', baseText: bodies[topic] });
-          }
-        } else {
-          const reminderDue =
-            sinceLastSentMs === null ||
-            (sinceLastSentMs >= reminderMs && sinceLastSentMs >= joinWindowMs);
-          if (reminderDue) {
-            candidates.push({ topic, kind: 'reminder', baseText: bodies[topic] });
-          }
-        }
-      } else if (previous.announced) {
-        if (!signals.unreadable) {
-          const firstEmptyMs = parseIsoMs(previous.firstEmptyAtIso);
-          const firstEmptyAtIso = next.firstEmptyAtIso ?? nowIso;
-          next.firstEmptyAtIso = firstEmptyAtIso;
-          const emptyMs = firstEmptyMs === null ? 0 : nowMs - firstEmptyMs;
-          if (emptyMs >= solvedClearMs && joinSatisfied) {
-            candidates.push({ topic, kind: 'solved', baseText: SOLVED_TEXTS[topic] });
-          }
-        }
+      if (reading !== 'clear' && reading !== 'off') nothingOpen = false;
+      // What cannot be read stays as it was, and nothing is said about it: the
+      // state holds no facts of an earlier tick that a message could name.
+      if (reading !== 'unknown') entry.active = reading === 'open';
+      // Switched off on purpose is neither a problem nor solved: close silently.
+      if (reading === 'off') entry.announced = false;
+      if (reading !== 'clear' || !entry.announced) {
+        entry.firstEmptyAtIso = null;
       } else {
-        next.firstEmptyAtIso = null;
+        entry.firstEmptyAtIso ??= nowIso;
       }
 
-      working[topic] = next;
+      if (reading === 'open') {
+        const kind = entry.announced ? 'reminder' : 'alert';
+        const due = sentBefore(joinWindowMs) && (kind === 'alert' || sentBefore(reminderMs));
+        if (due)
+          candidates.push({
+            topic,
+            kind,
+            baseText: openText(topic, signals, policy, nowMs),
+          });
+      } else if (entry.firstEmptyAtIso !== null && sentBefore(joinWindowMs)) {
+        const emptySinceMs = parseIsoMs(entry.firstEmptyAtIso) ?? nowMs;
+        if (nowMs - emptySinceMs >= solvedClearMs) {
+          candidates.push({
+            topic,
+            kind: 'solved',
+            baseText: SOLVED_TEXTS[topic],
+          });
+        }
+      }
     }
+    // An announced problem is over for the owner only with its solved message.
+    const allQuiet =
+      nothingOpen &&
+      OWNER_ALERT_TOPICS.every(
+        (topic) =>
+          !working[topic].announced ||
+          candidates.some((candidate) => candidate.topic === topic && candidate.kind === 'solved'),
+      );
 
     const deliveries: Delivery[] = [];
     if (!quiet) {
@@ -620,7 +675,8 @@ export function planOwnerAlerts(
 
       const morningDue =
         local.hour >= policy.morningLineHour && normalised.lastMorningLineDate !== local.date;
-      if (morningDue) {
+      // While anything is open the line stays due: it may only say what is true.
+      if (morningDue && allQuiet && signals.activeRunsCount !== null) {
         deliveries.push({
           message: {
             kind: 'morning',
@@ -642,39 +698,19 @@ export function planOwnerAlerts(
       recent.push(nowIso);
       for (const update of delivery.updates) {
         const topicState = working[update.topic];
-        if (update.kind === 'solved') {
-          topicState.active = false;
-          topicState.announced = false;
-          topicState.firstEmptyAtIso = null;
-          topicState.lastSentAtIso = nowIso;
-        } else {
-          topicState.active = true;
-          topicState.announced = true;
-          topicState.firstEmptyAtIso = null;
-          topicState.lastSentAtIso = nowIso;
-        }
+        topicState.announced = update.kind !== 'solved';
+        topicState.firstEmptyAtIso = null;
+        topicState.lastSentAtIso = nowIso;
       }
       if (delivery.message.kind === 'morning') {
         lastMorningLineDate = local.date;
       }
     }
 
-    const topics = {} as Record<OwnerAlertTopic, OwnerAlertTopicState>;
-    for (const topic of OWNER_ALERT_TOPICS) {
-      const entry = working[topic];
-      topics[topic] = {
-        active: entry.active,
-        announced: entry.announced,
-        firstEmptyAtIso: entry.firstEmptyAtIso,
-        lastSentAtIso: entry.lastSentAtIso,
-        unreadableStreak: entry.unreadableStreak,
-      };
-    }
-
     return {
       messages,
       nextState: {
-        topics,
+        topics: working,
         recentSentAtIsos: recent,
         lastMorningLineDate,
       },
