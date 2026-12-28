@@ -174,6 +174,7 @@ export * from "./PassScopedArtifactMemo.helper.js";
 export * from "./PinnedCommitReadAdapter.adapter.js";
 export * from "./PlaybookProbeAdapter.adapter.js";
 export * from "./PolicyMergeGrantAdapter.adapter.js";
+export * from "./ProcessArguments.helper.js";
 export * from "./ProcessTreeTerminationAdapter.adapter.js";
 export * from "./ProjectProbeAdapter.adapter.js";
 export * from "./ProjectProbeRecordAdapter.adapter.js";
