@@ -7,7 +7,8 @@
  * matches both the attempt and the head. Every port-facing value is a fresh
  * projection of the receipt records; failure is a value (`unavailable`),
  * never a throw and never a partial result: one receipt without a usable id,
- * or with a finding of an unrecognised severity, makes the read `unavailable`.
+ * of an unrecognised kind, or with a finding of an unrecognised severity,
+ * makes the read `unavailable`.
  */
 
 import type {
@@ -41,6 +42,14 @@ function isKnownReceiptResult(value: unknown): value is ReceiptResult {
 
 function isKnownReviewKind(value: unknown): value is ReceiptReviewKind {
   return typeof value === 'string' && (RECEIPT_REVIEW_KINDS as readonly string[]).includes(value);
+}
+
+/** The review kind; a receipt recorded without one is a code review, and null is a kind this port does not list. */
+function reviewKindOf(kind: unknown): ReceiptReviewKind | null {
+  if (kind === undefined) {
+    return 'code-review';
+  }
+  return isKnownReviewKind(kind) ? kind : null;
 }
 
 /** A finite integer in −1..255 (the verified exit code band), else null. */
@@ -82,14 +91,15 @@ function projectVerification(receipt: VerificationReceiptRecord): VerificationRe
  */
 function projectReview(receipt: ReviewReceiptRecord, assessment: EvidenceAssessmentRecord): ReviewReceiptProjection | null {
   const receiptId = telemetryHashInput(receipt.id);
+  const kind = reviewKindOf(receipt.kind);
   const findings = countFindings(receipt.findings);
-  if (receiptId === null || findings === null) {
+  if (receiptId === null || kind === null || findings === null) {
     return null;
   }
   const aboutAttempt = isAttemptReceiptSubject(receipt) && isReceiptAboutAssessment(receipt, assessment);
   return {
     receiptId,
-    kind: isKnownReviewKind(receipt.kind) ? receipt.kind : 'code-review',
+    kind,
     result: aboutAttempt && receipt.readOnlyVerified === true && isKnownReceiptResult(receipt.result) ? receipt.result : 'unknown',
     findings,
     completedAtIso: receipt.completedAtIso,

@@ -6,9 +6,10 @@
  * port ONLY as the branded `TelemetryHashInput`; every other record field
  * stays inside the evidence context. Failure is a value: an unreadable store
  * is `unavailable`, never a throw and never a partial result. So is a head
- * with a receipt that cannot be projected (its id is no hash input, or a
- * finding's severity is not recognised). A review not verified read-only is
- * listed with the result `unknown`.
+ * with a receipt that cannot be projected (its id is no hash input, its kind
+ * is not a `ReceiptReviewKind`, or a finding's severity is not recognised). A
+ * review recorded without a kind is a `code-review`; one not verified
+ * read-only is listed with the result `unknown`.
  *
  * Both lists are in the order the evidence store recorded the receipts (the
  * assessment's append order) and are never re-sorted: a reader of these lists

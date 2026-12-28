@@ -267,9 +267,25 @@ describe('AcceptanceReceiptReadAdapter', () => {
     },
   );
 
+  it.each([['release'], ['brief-verify'], [''], [null]])('answers unavailable when a verified review has the kind %j', async (kind) => {
+    expect(await readStored({ reviewReceipts: [makeReviewReceipt({ kind: kind as never })] })).toEqual(UNAVAILABLE);
+  });
+
+  it('lists a review recorded without a kind as a code review with its own result', async () => {
+    const receipt = makeReviewReceipt();
+
+    expect(receipt).not.toHaveProperty('kind');
+    expect(await readStored({ reviewReceipts: [receipt] })).toMatchObject({
+      outcome: 'found',
+      review: [{ kind: 'code-review', result: 'pass' }],
+    });
+  });
+
   it.each([
     ['false', false],
     ['missing', undefined],
+    ['the text yes', 'yes'],
+    ['the number 1', 1],
   ])('lists a review whose readOnlyVerified is %s with the result unknown and its counts', async (_name, value) => {
     const unverified = makeReviewReceipt({ id: 'example-receipt-r-2', readOnlyVerified: value as never, findings: [makeReviewFinding()] });
 
