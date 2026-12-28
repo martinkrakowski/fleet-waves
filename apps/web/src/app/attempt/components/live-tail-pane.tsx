@@ -201,42 +201,21 @@ export function LiveTailPane({
       if (url === null) {
         return;
       }
-      if (sessionId === null) {
-        if (typeof EventSource === "undefined") {
-          return;
-        }
-        const eventSource = new EventSource(url);
-        const listener = (event: Event): void => {
-          const message = event as MessageEvent<string>;
-          onFrame({
-            type: event.type,
-            data: message.data,
-            lastEventId:
-              typeof message.lastEventId === "string"
-                ? message.lastEventId
-                : "",
-          });
-        };
-        eventSource.addEventListener("tail", listener);
-        eventSource.addEventListener("control", listener);
-        eventSource.onopen = handleOpen;
-        eventSource.onerror = () => {
-          eventSource.close();
-          handleFailure("dropped");
-        };
-        inner = {
-          close: () => {
-            eventSource.onopen = null;
-            eventSource.onerror = null;
-            eventSource.close();
-          },
-        };
+      if (sessionId === null && typeof EventSource === "undefined") {
+        // Nothing can be opened, so nothing may read as connecting. No timer is
+        // set: the tab shown again tries once.
+        dropped = true;
+        dispatch({ type: "stream-dropped" });
+        publish();
         return;
       }
+      // Every stream is opened through the shared opener, so a frame that was
+      // already queued when the stream was closed is never handled.
       let live: LiveStreamHandle | null = null;
       inner = { close: () => live?.close() };
       live = openLiveStream({
         url,
+        // Every reopen and every return to the tab re-reads the stored id.
         sessionId,
         events: ["tail", "control"],
         onEvent: onFrame,

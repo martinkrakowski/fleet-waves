@@ -378,11 +378,29 @@ describe("tail pane wiring", () => {
 
   it("opens the stream through the console's own builder and closes it", () => {
     expect(pane).toContain("buildTailStreamUrl([attemptId])");
-    expect(pane).toContain("new EventSource(url)");
+    expect(pane).toContain("openLiveStream({");
     expect(pane).toMatch(
       /if \(session\.current\.stream\.phase === "ended"\) \{\s*source\.close\(\);/,
     );
     expect(pane).toMatch(/return \(\) => \{\s*source\.close\(\);\s*\};/);
+  });
+
+  it("opens every stream through the shared opener and installs no raw listener", () => {
+    // A listener installed here would still handle a frame that was queued
+    // when the stream was closed and would change the pane's state after the
+    // pane was hidden or gone. The shared opener drops every frame after its
+    // own close, so the pane holds no listener of its own.
+    expect(pane).not.toContain("new EventSource");
+    // The only listener the pane installs is the one on the document.
+    expect(pane.match(/addEventListener\(/g) ?? []).toHaveLength(1);
+    expect(pane).toContain('document.addEventListener("visibilitychange"');
+    expect(pane.match(/openLiveStream\(/g) ?? []).toHaveLength(1);
+    // The pane closes the stream it opened, and the shared opener drops every
+    // frame that was queued before that close.
+    expect(pane).toContain("inner?.close()");
+    expect(pane).toMatch(
+      /openLiveStream\(\{[\s\S]*?sessionId,[\s\S]*?events: \["tail", "control"\],[\s\S]*?onEvent: onFrame,[\s\S]*?onOpen: handleOpen,[\s\S]*?onFailure: handleFailure,/,
+    );
   });
 
   it("counts a refused frame and a new row in the stream's own words", () => {
