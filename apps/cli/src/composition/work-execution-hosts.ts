@@ -891,6 +891,8 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
       ...(runnerRemotePort !== undefined ? { remotePort: runnerRemotePort } : {}),
       ...(runnerRemoteHost !== undefined ? { remoteHost: runnerRemoteHost } : {}),
     },
+    // Base run of the changed tests, off unless the operator host sets `FLEET_TEST_PROOF=1`.
+    ...((options?.env ?? process.env).FLEET_TEST_PROOF === '1' ? { baseTests: true } : {}),
   });
   // C2': the artifact adapter is built before the workspace adapter so the
   // removal's fail-closed manifest gate reads through the same executors.
