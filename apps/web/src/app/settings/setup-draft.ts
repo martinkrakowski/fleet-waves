@@ -2,11 +2,15 @@
  * The unsaved setup values of this tab, kept in `sessionStorage` under one key.
  *
  * A save and a load check the stored text with one decoder, so a save never
- * writes what the next load refuses. What the candidate holds is for the API to
- * check. The session id and the setup token are not part of a draft.
+ * writes what the next load refuses. The candidate is screened here as well:
+ * secret shapes, bearer values, control characters, the telemetry salt and
+ * bounded depth and size. The session id and the setup token are not part of a
+ * draft.
  *
  * Browser-safe: no `node:*` imports.
  */
+
+import { LANE_DIFF_SECRET_PATTERNS, namedSecretPatterns } from "@fleet/shared";
 
 import { MAX_SETUP_TEXT_BYTES, isRecord, parseJson, shape, textList } from "./setup-client";
 import type { SetupStorage } from "./setup-client";
@@ -29,6 +33,54 @@ const draftShape = shape("web.setup.draft", {
   updatedAtIso: { kind: "string" },
 }, ["withheld", "candidate"]);
 
+const SALT_SETTING = "policy.telemetry.salt";
+const MAX_CANDIDATE_DEPTH = 16;
+const MAX_CANDIDATE_NODES = 4096;
+const CONTROLS = /[\p{Cc}\u2028\u2029]/u;
+const BEARER = /\bBearer(?:\s+Bearer\b)*\s+\S+/i;
+/** A draft holds credential file paths by design, so the two path rules stay out. */
+const PATH_RULES: ReadonlySet<string> = new Set(["home-credential-path", "agy-oauth-file"]);
+/** The leading boundary of each shape, so `task-` names stay valid. */
+const SCREEN: readonly RegExp[] = [...namedSecretPatterns(), ...LANE_DIFF_SECRET_PATTERNS]
+  .filter(({ name }) => !PATH_RULES.has(name))
+  .map(({ regex }) => new RegExp(`(?:(?<![\\p{L}\\p{N}])|(?![\\p{L}\\p{N}]))(?:${regex.source})`, "u"));
+
+function screened(text: string): boolean {
+  return CONTROLS.test(text) || BEARER.test(text) || SCREEN.some((pattern) => pattern.test(text));
+}
+
+function holdsSalt(candidate: Readonly<Record<string, unknown>>): boolean {
+  const policy = candidate.policy;
+  if (!isRecord(policy)) {
+    return false;
+  }
+  const telemetry = policy.telemetry;
+  return isRecord(telemetry) && Object.hasOwn(telemetry, "salt");
+}
+
+/** The candidate is level 1; every object, list and scalar counts as one node. */
+function walkCandidate(value: unknown, level: number, count: { nodes: number }): boolean {
+  if (level > MAX_CANDIDATE_DEPTH || count.nodes >= MAX_CANDIDATE_NODES) {
+    return false;
+  }
+  count.nodes += 1;
+  if (typeof value === "string") {
+    return !screened(value);
+  }
+  if (Array.isArray(value)) {
+    return value.every((entry) => walkCandidate(entry, level + 1, count));
+  }
+  if (!isRecord(value)) {
+    return true;
+  }
+  for (const [key, child] of Object.entries(value)) {
+    if (screened(key) || !walkCandidate(child, level + 1, count)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Whether the text is exactly what `toISOString` gives for its moment. */
 function isIsoInstant(text: string): boolean {
   const date = new Date(text);
@@ -46,10 +98,19 @@ function decodeDraft(text: string): SetupDraft | null {
   }
   const withheld = textList(value.withheld);
   const { candidate } = value;
-  if (withheld === null || !isRecord(candidate)) {
+  if (withheld === null || withheld.length > 1 || withheld.some((name) => name !== SALT_SETTING)) {
+    return null;
+  }
+  if (!isRecord(candidate)) {
     return null;
   }
   if (head.baseHash.trim() === "" || !isIsoInstant(head.updatedAtIso)) {
+    return null;
+  }
+  if (screened(head.baseHash) || holdsSalt(candidate)) {
+    return null;
+  }
+  if (!walkCandidate(candidate, 1, { nodes: 0 })) {
     return null;
   }
   return { ...head, withheld, candidate };

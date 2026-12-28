@@ -128,4 +128,138 @@ describe("the setup draft of the tab", () => {
     expect(loadSetupDraft(holding(over).storage)).toBeNull();
     expect(parse).not.toHaveBeenCalled();
   });
+
+  it("refuses to save or load a draft holding secret-shaped text or the telemetry salt", () => {
+    const { storage, items } = memoryStorage();
+    expect(saveSetupDraft(DRAFT, storage)).toBe(true);
+    const earlier = items.get(SETUP_DRAFT_STORAGE_KEY);
+
+    // Assembled from fragments so this file itself holds no complete secret shape.
+    const token = ["gh", "p_", "A".repeat(24)].join("");
+    const fine = ["github_p", "at_", "A".repeat(24)].join("");
+    const late = "x".repeat(70_000) + " " + token;
+    const bearer = ["Bea", "rer ", "sample-value"].join("");
+    const upper = ["BEAR", "ER ", "sample-value"].join("");
+    const mixed = ["BeAr", "Er ", "sample-value"].join("");
+    expect(bytesOf(JSON.stringify({ ...DRAFT, candidate: { note: late } }))).toBeGreaterThan(70_000);
+
+    const refused: SetupDraft[] = [
+      { ...DRAFT, baseHash: token },
+      { ...DRAFT, candidate: { [token]: "held" } },
+      { ...DRAFT, candidate: { note: token } },
+      { ...DRAFT, candidate: { note: fine } },
+      { ...DRAFT, candidate: { note: late } },
+      { ...DRAFT, candidate: { note: bearer } },
+      { ...DRAFT, candidate: { note: upper } },
+      { ...DRAFT, candidate: { note: mixed } },
+      { ...DRAFT, candidate: { policy: { telemetry: { salt: null } } } },
+      { ...DRAFT, candidate: { policy: { telemetry: { salt: "value" } } } },
+    ];
+    for (const draft of refused) {
+      const text = JSON.stringify(draft);
+      expect(saveSetupDraft(draft, storage)).toBe(false);
+      expect(items.get(SETUP_DRAFT_STORAGE_KEY)).toBe(earlier);
+      expect(loadSetupDraft(holding(text).storage)).toBeNull();
+    }
+  });
+
+  it("refuses unknown withheld names, control characters and over-deep candidates", () => {
+    const { storage, items } = memoryStorage();
+    expect(saveSetupDraft(DRAFT, storage)).toBe(true);
+    const earlier = items.get(SETUP_DRAFT_STORAGE_KEY);
+
+    /** A candidate whose scalar sits at `levels`, with the candidate itself level 1. */
+    const nested = (levels: number): Record<string, unknown> => {
+      let node: unknown = 1;
+      for (let i = 1; i < levels; i += 1) node = { child: node };
+      return node as Record<string, unknown>;
+    };
+    const flat = (scalars: number): Record<string, unknown> =>
+      Object.fromEntries(Array.from({ length: scalars }, (_, i) => [`k${i}`, i]));
+    const listed = (scalars: number): Record<string, unknown> => ({ list: Array.from({ length: scalars }, () => 1) });
+
+    const refused: SetupDraft[] = [
+      { ...DRAFT, withheld: ["policy.other"] },
+      { ...DRAFT, withheld: ["policy.telemetry.salt", "policy.telemetry.salt"] },
+      { ...DRAFT, baseHash: "ab\u0000c" },
+      { ...DRAFT, baseHash: "ab\u2028c" },
+      { ...DRAFT, candidate: { "a\nb": 1 } },
+      { ...DRAFT, candidate: { note: "a\u2029b" } },
+      { ...DRAFT, candidate: nested(17) },
+      { ...DRAFT, candidate: flat(4096) },
+      { ...DRAFT, candidate: listed(4095) },
+    ];
+    for (const draft of refused) {
+      const text = JSON.stringify(draft);
+      expect(saveSetupDraft(draft, storage)).toBe(false);
+      expect(items.get(SETUP_DRAFT_STORAGE_KEY)).toBe(earlier);
+      expect(loadSetupDraft(holding(text).storage)).toBeNull();
+    }
+
+    const atLimits: SetupDraft[] = [
+      { ...DRAFT, candidate: nested(16) },
+      { ...DRAFT, candidate: flat(4095) },
+      { ...DRAFT, candidate: listed(4094) },
+    ];
+    for (const draft of atLimits) {
+      const memory = memoryStorage();
+      expect(saveSetupDraft(draft, memory.storage)).toBe(true);
+      expect(loadSetupDraft(memory.storage)).toEqual(draft);
+    }
+  });
+
+  it("keeps a draft holding credential file paths and task- names", () => {
+    // Built from fragments so this file itself matches no path rule.
+    const homePath = (user: string, rest: string) => ["/ho", "me/", user, "/", rest].join("");
+    const draft: SetupDraft = {
+      ...DRAFT,
+      candidate: {
+        task: "task-board-adapters",
+        "task-secret-screen": "task-lane-diff-check",
+        credentials: [
+          homePath("alice", ".ssh/id_ed25519"),
+          homePath("bob", ".config/gh/hosts.yml"),
+          homePath("alice", [".antigravity/antigravity", "-oauth-token"].join("")),
+        ],
+      },
+    };
+    const { storage, items } = memoryStorage();
+    expect(saveSetupDraft(draft, storage)).toBe(true);
+    expect(items.get(SETUP_DRAFT_STORAGE_KEY)).toBe(JSON.stringify(draft));
+    expect(loadSetupDraft(storage)).toEqual(draft);
+
+    // The same draft is refused once a secret shape is added, so acceptance is
+    // not what an unscreened implementation would give every draft.
+    const secret = ["gh", "p_", "A".repeat(24)].join("");
+    const withSecret: SetupDraft = { ...draft, candidate: { ...draft.candidate, note: secret } };
+    expect(saveSetupDraft(withSecret, storage)).toBe(false);
+    expect(loadSetupDraft(holding(JSON.stringify(withSecret)).storage)).toBeNull();
+    expect(items.get(SETUP_DRAFT_STORAGE_KEY)).toBe(JSON.stringify(draft));
+  });
+
+  it("pins the envelope rules and keeps unknown keys inside the candidate", () => {
+    const { storage, items } = memoryStorage();
+    expect(saveSetupDraft(DRAFT, storage)).toBe(true);
+    const earlier = items.get(SETUP_DRAFT_STORAGE_KEY);
+
+    const malformed: object[] = [
+      { version: undefined, baseHash: "abc", withheld: [], updatedAtIso: DRAFT.updatedAtIso, candidate: {} },
+      { ...DRAFT, baseHash: null },
+      { ...DRAFT, candidate: null },
+      { ...DRAFT, updatedAtIso: 1 },
+      { ...DRAFT, surplus: 1 },
+      { ...DRAFT, withheld: { 0: "policy.telemetry.salt", length: 1 } },
+      { ...DRAFT, candidate: JSON.parse('{"constructor":1}') as object },
+      draftOfBytes(MAX_SETUP_TEXT_BYTES + 1),
+    ];
+    for (const draft of malformed) {
+      expect(saveSetupDraft(draft as SetupDraft, storage)).toBe(false);
+      expect(items.get(SETUP_DRAFT_STORAGE_KEY)).toBe(earlier);
+    }
+    expect(loadSetupDraft(holding(stored({ withheld: { 0: "policy.telemetry.salt", length: 1 } })).storage)).toBeNull();
+
+    const withExtra: SetupDraft = { ...DRAFT, candidate: { ...DRAFT.candidate, "task-extra": "held" } };
+    expect(saveSetupDraft(withExtra, storage)).toBe(true);
+    expect(loadSetupDraft(storage)).toEqual(withExtra);
+  });
 });
