@@ -179,8 +179,9 @@ const CONFIG_ROOT_ERROR =
 const MAX_CONFIG_ROOT_CHARACTERS = 4096;
 
 /**
- * A usable config root: absolute, at most 4096 characters, no NUL or control
- * character and no `..` segment. The value is checked as written.
+ * A usable config root: absolute, at most 4096 characters, no control
+ * character (C0, DEL or C1) and no `..` segment. The value is checked as
+ * written.
  */
 function isUsableConfigRoot(root: string): boolean {
   if (!root.startsWith('/') || root.length > MAX_CONFIG_ROOT_CHARACTERS) {
@@ -188,7 +189,7 @@ function isUsableConfigRoot(root: string): boolean {
   }
   for (const character of root) {
     const code = character.codePointAt(0);
-    if (code === undefined || code < 0x20 || code === 0x7f) {
+    if (code === undefined || code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
       return false;
     }
   }

@@ -345,6 +345,7 @@ describe('loadInstallation', () => {
       `/${'a'.repeat(4100)}`,
       '/ctrl\u0007char',
       '/tmp/root\n',
+      '/tmp/\u0085root',
     ]) {
       const result = loadInstallation({ cwd, env: { FLEET_CONFIG_ROOT: invalidRoot } });
       expect(result).toEqual({
@@ -355,6 +356,23 @@ describe('loadInstallation', () => {
         ],
       });
     }
+  });
+
+  it('a config root holding a C1 control character is refused without reading its file', () => {
+    const parent = makeTempDirectory();
+    // The root holds a C1 control character (NEL) and a readable installation
+    // file, so a loader that accepted it would answer loaded, not invalid.
+    const root = join(parent, 'root\u0085name');
+    mkdirSync(root);
+    writeInstallationFile(root, JSON.stringify({ schemaVersion: 1 }));
+    const result = loadInstallation({ cwd: parent, env: { FLEET_CONFIG_ROOT: root } });
+    expect(result).toEqual({
+      status: 'invalid',
+      file: 'FLEET_CONFIG_ROOT',
+      errors: [
+        'FLEET_CONFIG_ROOT: must be an absolute path no longer than 4096 characters',
+      ],
+    });
   });
 
   it('an empty config root is ignored', () => {
@@ -380,6 +398,9 @@ describe('loadInstallation', () => {
     ).toThrow('FLEET_CONFIG_ROOT: must be an absolute path no longer than 4096 characters');
     expect(() =>
       resolveInstallationFile(undefined, { FLEET_CONFIG_ROOT: '/a/../b' }, makeTempDirectory()),
+    ).toThrow('FLEET_CONFIG_ROOT: must be an absolute path no longer than 4096 characters');
+    expect(() =>
+      resolveInstallationFile(undefined, { FLEET_CONFIG_ROOT: '/tmp/\u0085root' }, makeTempDirectory()),
     ).toThrow('FLEET_CONFIG_ROOT: must be an absolute path no longer than 4096 characters');
   });
 
