@@ -573,6 +573,7 @@ export function buildLiveConductorDriver(
     fixNoProgressCapMinutes: policy.fixNoProgressCapMinutes,
     reviewSeatUnavailableWindowMinutes: policy.reviewSeatUnavailableWindowMinutes,
     codeReviewBesideBriefCheck: policy.codeReviewBesideBriefCheck,
+    convergingReviews: policy.convergingReviews,
     perLaneCostCeiling: runtime.installation?.policy?.perLaneCostCeiling,
     dispatchAttempt: execution.dispatchAttempt,
     cancelPreparedAttempt,
