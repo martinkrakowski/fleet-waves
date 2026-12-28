@@ -681,8 +681,7 @@ describe('conductor run --dry-run copies a moved attempt store', { timeout: 60_0
   it.each(['-wal', '-shm', '-journal'])(
     'a database copy refuses a target with a %s side file and leaves that file alone',
     async (suffix) => {
-      const source = join(dir, 'source.db');
-      openStateDatabase({ filePath: source, create: true }).close();
+      const source = seedSourceDatabase(dir, 16);
       const target = join(dir, 'target.db');
       const sideFile = `${target}${suffix}`;
       writeFileSync(sideFile, 'kept from an earlier database');
