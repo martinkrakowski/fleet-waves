@@ -272,11 +272,24 @@ function listItems(value: string): string[] | null {
   return items.includes('') ? null : items;
 }
 
-/** The owned paths without a trailing slash, or null when one is no plain path inside the repository. */
+/** One path below the repository root that can be compared part by part; brackets are plain, a wildcard is not. */
+function isPlainPath(path: string): boolean {
+  if (path !== path.trim() || /[*\\\0]/.test(path)) return false;
+  return path.split('/').every((part) => part !== '' && part !== '.' && part !== '..');
+}
+
+/**
+ * The paths without a trailing slash, or null when the list is empty or one is no plain path inside
+ * the repository. The owned paths of a unit and of a work order both pass here before they are compared.
+ */
+export function comparablePaths(paths: readonly string[]): string[] | null {
+  const bare = paths.map((path) => path.replace(/\/$/, ''));
+  return bare.length > 0 && bare.every(isPlainPath) ? bare : null;
+}
+
 function ownedPathItems(value: string): string[] | null {
-  const paths = listItems(value)?.map((item) => item.replace(/\/$/, '')) ?? null;
-  const plain = paths?.every((item) => item.split('/').every((part) => part !== '' && part !== '.' && part !== '..'));
-  return plain === true ? paths : null;
+  const items = listItems(value);
+  return items === null ? null : comparablePaths(items);
 }
 
 /** Only the four declared keys are read; every other line, unknown or reserved, is ignored. */
