@@ -974,10 +974,11 @@ async function laneDiffOf(
   record: LaneRunRecord,
   latest: AttemptRecord,
 ): Promise<readonly string[] | null | undefined> {
-  const read = ctx.deps.artifactPort.readChangedPaths;
-  if (read === undefined) {
+  const port = ctx.deps.artifactPort;
+  if (port.readChangedPaths === undefined) {
     return undefined;
   }
+  const read = port.readChangedPaths.bind(port);
   const firstId = record.attemptIds[0];
   const head = latest.artifacts?.headCommit ?? null;
   const host = conductedRunnerOf(latest);

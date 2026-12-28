@@ -1504,6 +1504,38 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     expect(requests).toHaveLength(1);
   });
 
+  it('does not retry when a failing row has a malformed non-array failingFiles value', async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { stored: 'none' });
+    await storeSlowPredicate(harness, 0, 'fail', undefined, {
+      detail: JSON.stringify({
+        predicate: 'command 1: yarn test',
+        kind: 'command',
+        verdict: 'fail',
+        exitCode: 1,
+        durationMs: 1,
+        detail: 'exit 1',
+        failingFiles: 'packages/other/src/daemon.test.ts',
+      }),
+    });
+    await advance(harness);
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('keeps the artifact port bound when reading the lane diff', async () => {
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { files: ['packages/other/src/daemon.test.ts'] });
+    const port = harness.deps.artifactPort as { readChangedPaths?: unknown; diffMarker: string };
+    port.diffMarker = 'bound';
+    port.readChangedPaths = async function (this: { diffMarker: string }) {
+      return this.diffMarker === 'bound' ? ['packages/anywhere/doc.md'] : null;
+    };
+    await advance(harness);
+    expect(await advance(harness)).toMatchObject({ result: 'completed', reasonCode: 'accepted' });
+    expect(requests).toHaveLength(2);
+  });
+
   it('does not retry a failure in a file changed in an earlier round when the latest attempt is a fix', async () => {
     // The fix attempt's own base covers only round 1; the failing file was changed in round 0, so only the run's
     // first attempt base reveals it as the lane's own change.
