@@ -46,7 +46,7 @@ import type {
 import { laneRunAttemptPhaseOf } from '../../../domain/lane-run-decider.js';
 import { implementerRoleFor } from '../../../domain/lane-run-transitions.js';
 import { stopReasonOf, type SameModelFamily } from '../../../domain/seat-selection.js';
-import { fixRoundSpentOf, noOpFixSeatIndexesOf, runSeatPlanOf, selectImplementerSeatFromLane } from '../gather-seat-selection-facts.js';
+import { fixRoundSpentOf, runSeatPlanOf, selectImplementerSeatFromLane, spentImplementerSeatIndexesOf } from '../gather-seat-selection-facts.js';
 import { withinBudget } from '../budget-preference.js';
 import type { BudgetRestingResolver } from '../budget-preference.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
@@ -249,7 +249,8 @@ export async function collectionFactOf(
     return null;
   }
   return {
-    commits: latest.artifacts.commitsSinceBase.length,
+    // A no-commit outcome may still list commits that change nothing: they are no result.
+    commits: latest.outcome === 'no-commit' ? 0 : latest.artifacts.commitsSinceBase.length,
     // PF8: a null port skips the remote verify (parked run, no pending intent):
     // the verdict reads `missing`, which no parked-state rule consults.
     manifest: artifactPort === null ? 'missing' : await manifestVerdictOf(latest, artifactPort),
@@ -261,6 +262,29 @@ export async function collectionFactOf(
       prior.artifacts !== null &&
       prior.artifacts.headCommit === latest.artifacts.headCommit,
   };
+}
+
+/**
+ * Whether a fix attempt collected at a new head left the tree of its prior's head unchanged: an empty commit is the
+ * same no progress as no commit. One read of the changed paths; every unknown (no prior head, a port that cannot
+ * compare, a failed read) reads false, so the round is gated and reviewed as any other.
+ */
+async function fixCommitChangedNothing(
+  ctx: AdvanceStepContext,
+  latest: AttemptRecord,
+  prior: AttemptRecord | null,
+): Promise<boolean> {
+  const head = latest.artifacts?.headCommit;
+  const priorHead = prior?.artifacts?.headCommit;
+  if (latest.kind !== 'fix' || head === undefined || priorHead === undefined || head === priorHead) {
+    return false;
+  }
+  try {
+    const changed = await ctx.deps.artifactPort.readChangedPaths?.(latest.worktreePath, priorHead, head, latest.runner ?? null);
+    return Array.isArray(changed) && changed.length === 0;
+  } catch {
+    return false;
+  }
 }
 
 /** The decider's attempt fact of the run's latest attempt (a burned ordinal reads `cancelled`). */
@@ -377,7 +401,13 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     }
   }
 
-  const baseAttempt: LaneRunAttemptFact | null =
+  // The prior attempt by the latest attempt's own `priorAttemptId` (KF-21c):
+  // read through the same repository path as every other attempt record;
+  // a missing prior reads as no unchanged head (never park on a guess).
+  const prior = latest !== null && latest.priorAttemptId !== null
+    ? await ctx.deps.attemptRepo.findAttemptById(latest.priorAttemptId)
+    : null;
+  const readAttempt: LaneRunAttemptFact | null =
     latestId === null
       ? null
       : await attemptFactOf(
@@ -385,12 +415,7 @@ export async function gatherFacts(ctx: AdvanceStepContext,
           entries,
           latestId,
           latest,
-          // The prior attempt by the latest attempt's own `priorAttemptId` (KF-21c):
-          // read through the same repository path as every other attempt record;
-          // a missing prior reads as no unchanged head (never park on a guess).
-          latest !== null && latest.priorAttemptId !== null
-            ? await ctx.deps.attemptRepo.findAttemptById(latest.priorAttemptId)
-            : null,
+          prior,
           // PF8: a parked run with a pending intent keeps the verify: G3a
           // reconciles an unread gate intent in any state, and its pre-check
           // reads the verdict.
@@ -399,6 +424,12 @@ export async function gatherFacts(ctx: AdvanceStepContext,
             : null,
           deadlineIso,
         );
+  const collection = readAttempt?.collection ?? null;
+  const baseAttempt: LaneRunAttemptFact | null =
+    state === 'collecting' && readAttempt !== null && collection !== null && latest !== null &&
+    (await fixCommitChangedNothing(ctx, latest, prior))
+      ? { ...readAttempt, collection: { ...collection, headUnchanged: true } }
+      : readAttempt;
 
   // CB42: a running fix attempt past the no-progress cap with no new commit.
   const noProgress =
@@ -960,8 +991,7 @@ export function implementerSeatOf(
       recorded.seatIndex < runPlan.getSeats(role).length;
     const alreadyNoOp =
       inPlan &&
-      role === 'fix' &&
-      noOpFixSeatIndexesOf(attemptRecords, entries, record.runId, selectionRound).includes(recorded.seatIndex);
+      spentImplementerSeatIndexesOf(role, attemptRecords, entries, record.runId, selectionRound).includes(recorded.seatIndex);
     if (!alreadyNoOp) {
       const recordedSeat = inPlan ? runPlan.getSeats(role)[recorded.seatIndex] : undefined;
       return recordedSeatFact(recordedSeat?.id, recorded.seatIndex, freeSeatBar, inexpressibleSeatIds);
