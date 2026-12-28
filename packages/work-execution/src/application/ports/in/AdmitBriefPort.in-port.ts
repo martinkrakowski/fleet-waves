@@ -29,7 +29,9 @@ export interface AdmitBriefResult {
   /**
    * Advice that never changes the verdict and is not stored: `test-not-listed: <path>` for an existing test of an
    * owned module that the brief does not own, `test-reference-check-unreadable`,
-   * `work-on-base: all <n> required test titles exist`, `work-on-base: merged as <order>`, or
+   * `real-command-not-tested: <path>` for an owned source file that starts this repository's own program while no
+   * required test title names a run of it, `real-command-check-unreadable: <path>` when such a file could not be
+   * read, `work-on-base: all <n> required test titles exist`, `work-on-base: merged as <order>`, or
    * `work-on-base-check-unreadable`.
    */
   readonly warnings?: readonly string[];
