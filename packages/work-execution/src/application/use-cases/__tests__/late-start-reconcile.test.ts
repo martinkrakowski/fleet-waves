@@ -11,6 +11,7 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
+import { AGY_LANE_JOB_REASON_MAX } from '../../../domain/agy-lane-job.js';
 import type {
   ActionJournalEntryRecord,
   AttemptRecord,
@@ -439,11 +440,71 @@ describe('the late start of an uncertain dispatch', () => {
 
   it('answers as without a reader when the answer is hostile to a plain read', async () => {
     const sparse: unknown[] = new Array(1);
+    const descriptorProxy = new Proxy(
+      { ...LATE_START },
+      {
+        getOwnPropertyDescriptor(): never {
+          throw new Error('the descriptor trap refused');
+        },
+      },
+    );
     await expectAsWithoutReader([
       ['an own outcome getter that throws', throwingGetterAnswer()],
       ['a proxy whose ownKeys reflection throws', proxyWhoseOwnKeysThrow()],
+      ['a proxy whose descriptor trap throws', descriptorProxy],
       ['a sparse array', sparse],
     ]);
+  });
+
+  it('refuses oversized session ids and reasons and accepts both at their bounds', async () => {
+    const maxSessionId = 's'.repeat(128);
+    const maxReason = 'r'.repeat(AGY_LANE_JOB_REASON_MAX);
+    const started = await reconciled({ answer: () => ({ outcome: 'started', sessionId: maxSessionId }) });
+    expect(started.result.outcome).toBe('active');
+    expect(started.attempts.records.get(ATTEMPT_ID)?.sessionId).toBe(maxSessionId);
+
+    const refused = await reconciled({ answer: () => ({ outcome: 'refused', reason: maxReason }) });
+    expect(refused.result.outcome).toBe('cancelled');
+    expect(refused.journal.entries.at(-1)?.detail).toContain(maxReason);
+
+    const tooLong = 'r'.repeat(AGY_LANE_JOB_REASON_MAX + 1);
+    await expectAsWithoutReader([
+      ['an oversized session id', { outcome: 'started', sessionId: 's'.repeat(129) }],
+      ['an oversized refused reason', { outcome: 'refused', reason: tooLong }],
+      ['an oversized unavailable reason', { outcome: 'runner-unavailable', reason: tooLong }],
+      ['an oversized unknown reason', { outcome: 'unknown', reason: tooLong }],
+      ['an oversized blocked reason', { outcome: 'blocked', reason: tooLong }],
+    ]);
+  });
+
+  it('reads only declared answer fields and ignores further keys without reading them', async () => {
+    let furtherGetterRan = false;
+    const answer: Record<string, unknown> = {
+      outcome: 'started',
+      sessionId: 'ses-late',
+      constructor: 'ignored',
+      prototype: 'ignored',
+    };
+    Object.defineProperty(answer, '__proto__', {
+      enumerable: true,
+      configurable: true,
+      value: { polluted: 'yes' },
+    });
+    Object.defineProperty(answer, 'further', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        furtherGetterRan = true;
+        throw new Error('the further getter must not run');
+      },
+    });
+
+    const { attempts, result } = await reconciled({ answer: () => answer });
+
+    expect(result.outcome).toBe('active');
+    expect(attempts.records.get(ATTEMPT_ID)?.sessionId).toBe('ses-late');
+    expect(furtherGetterRan).toBe(false);
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
   });
 
   it('keeps the numbers of a late start as a start that answers in time does', async () => {
