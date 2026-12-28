@@ -180,6 +180,16 @@ export async function recreateReleasedWorktree(
   }
 }
 
+/** What the steps of one recreating pass share. */
+interface RecreatePass {
+  readonly deps: ResumeRecreateDependencies;
+  readonly run: ResumeRecreateRun;
+  readonly fact: WorktreeReleasedFact;
+  readonly nowIso: string;
+  readonly limit: number;
+  readonly wsLimit: number;
+}
+
 async function recreate(
   deps: ResumeRecreateDependencies,
   run: ResumeRecreateRun,
@@ -209,9 +219,16 @@ async function recreate(
   }
   const fact = latest.fact;
   const gate = recreateStateGate(journal, fact, nowIso);
-  if (gate !== null) {
-    return gate.kind === 'finish' ? finishRecreate(deps, run, journal, gate.intent, fact, nowIso, limit, wsLimit) : gate;
+  const pass: RecreatePass = { deps, run, fact, nowIso, limit, wsLimit };
+  if (gate === null) {
+    return beginRecreate(pass);
   }
+  return gate.kind === 'finish' ? finishRecreate(pass, journal, gate.intent) : gate;
+}
+
+/** The first recreate of a release fact: every check, the intent, the workspace steps, the completion. */
+async function beginRecreate(pass: RecreatePass): Promise<RecreateReleasedWorktreeResult> {
+  const { deps, run, fact, nowIso, limit, wsLimit } = pass;
   const ws = configuredWorkspace(deps.workspace, fact, 'first');
   if (ws === null) {
     return refuse('not-configured');
@@ -293,15 +310,11 @@ function recreateStateGate(
 
 /** Finish an open recreate after its claim is journalled; the intent stays open unless completion is journalled. */
 async function finishRecreate(
-  deps: ResumeRecreateDependencies,
-  run: ResumeRecreateRun,
+  pass: RecreatePass,
   journal: readonly unknown[],
   intent: WorktreeRecreateIntentEntry,
-  fact: WorktreeReleasedFact,
-  nowIso: string,
-  limit: number,
-  wsLimit: number,
 ): Promise<RecreateReleasedWorktreeResult> {
+  const { deps, run, fact, nowIso, limit, wsLimit } = pass;
   const ws = configuredWorkspace(deps.workspace, fact, 'finish');
   if (ws === null) {
     return refuse('not-configured');
@@ -310,7 +323,7 @@ async function finishRecreate(
   if (scope.kind === 'refused') {
     return scope;
   }
-  const claim = await journalFinishClaim(deps, limit, journal, intent, fact, scope.workOrderId, scope.attemptBaseCommit, nowIso);
+  const claim = await journalFinishClaim(pass, scope, journal, intent);
   if (claim !== null) {
     return refuse(claim);
   }
@@ -339,20 +352,16 @@ function nextFinishTry(
   if (claims.length >= WORKTREE_RECREATE_FINISH_MAX_TRIES) {
     return null;
   }
-  const previousIso = claims[claims.length - 1]?.recordedAtIso ?? intent.recordedAtIso;
+  const previousIso = claims.at(-1)?.recordedAtIso ?? intent.recordedAtIso;
   return Date.parse(nowIso) - Date.parse(previousIso) >= WORKTREE_RECREATE_FINISH_MIN_AGE_MS ? claims.length + 1 : null;
 }
 
 /** Append the claim of the next try for `intent`; a duplicate id means another pass was faster. */
 async function journalFinishClaim(
-  deps: ResumeRecreateDependencies,
-  limit: number,
+  { deps, fact, nowIso, limit }: RecreatePass,
+  scope: Scope,
   journal: readonly unknown[],
   intent: WorktreeRecreateIntentEntry,
-  fact: WorktreeReleasedFact,
-  workOrderId: string,
-  baseCommit: string,
-  nowIso: string,
 ): Promise<WorktreeRecreateRefusalReason | null> {
   const claims = worktreeRecreateFinishClaimsOf(journal, intent);
   if (claims.kind === 'refused') {
@@ -369,9 +378,9 @@ async function journalFinishClaim(
   const entry: ActionJournalEntryRecord = {
     id: intent.entryId + ':finish:' + String(next),
     attemptId: fact.attemptId,
-    workOrderId,
+    workOrderId: scope.workOrderId,
     action: 'collect',
-    baseCommit,
+    baseCommit: scope.attemptBaseCommit,
     recordedAtIso: nowIso,
     status: 'completed',
     sessionId: null,
