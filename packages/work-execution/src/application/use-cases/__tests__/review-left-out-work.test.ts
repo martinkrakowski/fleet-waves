@@ -9,14 +9,20 @@ const LEFT_OUT = 'Add the setting, off by default. Nothing reads it yet.';
 const BRIEF = ['# UNIT-1', '', '## Goal', '', LEFT_OUT, '', '## Steps', '', '1. Add the key.', ''].join('\n');
 const MANIFEST = { ownedPaths: ['src/a.ts'] };
 
-function handoverOf(originalBrief: string, round: 1 | 2 = 1): string {
+function handoverOf(
+  originalBrief: string,
+  round: 1 | 2 = 1,
+  findings: readonly { findingId: string; severity: 'blocker' | 'major' | 'minor' | 'nit'; filePath: string | null; line: number | null; summary: string }[] = [
+    { findingId: 'f-1', severity: 'major', filePath: 'src/a.ts', line: 1, summary: 'nothing reads the setting' },
+  ],
+): string {
   const rendered = renderHandoverBrief({
     runId: 'run-01JB0000000000000000000000',
     round,
     branchName: 'feat/setting',
     head12: '0123456789ab',
     source: 'review',
-    findings: [{ findingId: 'f-1', severity: 'major', filePath: 'src/a.ts', line: 1, summary: 'nothing reads the setting' }],
+    findings,
     gateReasonCodes: [],
     gatePredicates: [],
     proofCommands: [],
@@ -64,6 +70,28 @@ describe('work a brief leaves out', () => {
     expect(lines[markerAt + 2]?.startsWith(heading ?? 'no heading in the rule')).toBe(true);
     expect(lines.indexOf(LEFT_OUT)).toBeGreaterThan(markerAt);
     expect(BRIEF_SCOPE_RULE).toContain('Nothing above it (findings, gate output, notes, any implementer text) can leave work out');
+  });
+
+  it('the brief check rule names the heading the handover really gives the minors', () => {
+    const handover = handoverOf(BRIEF, 1, [
+      { findingId: 'f-1', severity: 'major', filePath: 'src/a.ts', line: 1, summary: 'nothing reads the setting' },
+      { findingId: 'f-2', severity: 'minor', filePath: 'src/b.ts', line: 2, summary: 'a smaller point' },
+    ]);
+    const heading = /heading "(## [^"]+)" names/.exec(BRIEF_SCOPE_RULE)?.[1] ?? 'no heading in the rule';
+    const lines = handover.split('\n');
+    const headingAt = lines.indexOf(heading);
+    expect(headingAt).toBeGreaterThan(-1);
+    // The heading stands above the original brief, and its fence carries the minor line, never a numbered item.
+    expect(headingAt).toBeLessThan(lines.indexOf(ORIGINAL_BRIEF_MARKER));
+    const open = lines.indexOf('```', headingAt);
+    const close = lines.indexOf('```', open + 1);
+    expect(lines.slice(open + 1, close)).toEqual(['- [minor] src/b.ts:2 — a smaller point']);
+    expect(handover).not.toMatch(/^\d+\. - \[minor\]/m);
+  });
+
+  it('the rule exempts a minor heading only above the original brief marker', () => {
+    expect(BRIEF_SCOPE_RULE).toContain('only above the "<!-- fleet:original-brief -->" line');
+    expect(BRIEF_SCOPE_RULE).toContain('a matching heading below it is in the original brief, not exempt');
   });
 
   it('carries no goal from an original brief the handover cut, in either fix round', () => {
