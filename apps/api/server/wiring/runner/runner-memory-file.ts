@@ -2,6 +2,9 @@
 // job, its cancels, the results of jobs and the late results of starts. The file holds no token and
 // no digest of one. It is written whole through a private temporary file, flushed and renamed, and
 // decoded once through one schema at the boundary. An unreadable file is moved aside, never deleted.
+// The file set aside is itself the lasting sign that something was lost: as long as it is recent, every
+// load answers `recovered`, whether or not a new file is there by then. Nothing else has to be saved for
+// that, and nothing here removes such a file.
 //
 // What a save promises. Everything that can be done before the rename is done before it, so a failure
 // up to and including the rename leaves the old file untouched. The rename is the point of no return.
@@ -18,6 +21,7 @@ import {
   fchmodSync,
   fsyncSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -30,7 +34,7 @@ import { join } from "node:path";
 import { readBoundedDenseArray, snapshotPlainDataRecord } from "@fleet/work-execution";
 
 import { RUNNER_ID_PATTERN } from "./runner-credentials.js";
-import { JOB_MEMORY_MS, MAX_CANCELLED_JOBS, MAX_EPOCH_MARKS } from "./runner-leases.js";
+import { JOB_MEMORY_MS, MAX_CANCELLED_JOBS, MAX_EPOCH_MARKS, RESERVED_JOB_IDS } from "./runner-leases.js";
 import { MAX_COMPLETED_OUTCOMES, MAX_OUTCOME_BYTES } from "./runner-limits.js";
 
 export const MEMORY_VERSION = 1;
@@ -42,6 +46,9 @@ const DIRECTORY_NAME = "runner-state";
 const FILE_NAME = "memory.json";
 /** The names `save` gives its temporary files, and nothing else. */
 const TEMP_NAME = /^memory\.json\.\d+-[0-9a-f]{16}\.tmp$/;
+/** The name of a file set aside: this prefix, then the time it was set aside at. */
+const ASIDE_PREFIX = `${FILE_NAME}.unreadable-`;
+const ASIDE_TIME = /^(\d+)(?:-|$)/;
 
 export interface RunnerMemoryGrant {
   readonly jobId: string;
@@ -51,6 +58,16 @@ export interface RunnerMemoryGrant {
   readonly hostScope: string;
   readonly at: number;
 }
+
+/** An epoch that was accepted but not granted: it has no lease and no runner, so nothing can be claimed for it. */
+export interface RunnerMemoryPendingEpoch {
+  readonly jobId: string;
+  readonly epoch: number;
+  readonly at: number;
+  readonly pending: true;
+}
+
+export type RunnerMemoryEpoch = RunnerMemoryGrant | RunnerMemoryPendingEpoch;
 
 export interface RunnerMemoryCancel {
   readonly jobId: string;
@@ -79,18 +96,21 @@ export interface RunnerMemoryLateResult {
 
 /** Every list is oldest first. */
 export interface RunnerMemory {
-  readonly grants: readonly RunnerMemoryGrant[];
+  /** The last epoch of each job, granted or only accepted. */
+  readonly grants: readonly RunnerMemoryEpoch[];
   readonly cancels: readonly RunnerMemoryCancel[];
   readonly outcomes: readonly RunnerMemoryOutcome[];
   readonly lateResults: readonly RunnerMemoryLateResult[];
 }
 
 /**
- * `recovered` is true when an unreadable file was moved aside and the memory starts empty. `ok: false`
- * means that the file or its directory cannot be used at all: the caller keeps no memory.
+ * `recovered` is true when an unreadable file was moved aside, now or less than JOB_MEMORY_MS ago: what
+ * the memory does not hold may still have happened, until `recoveredUntil`, JOB_MEMORY_MS after the
+ * youngest such file was moved aside. `ok: false` means that the file or its directory cannot be used at all: the caller keeps no memory.
  */
 export type RunnerMemoryLoadResult =
-  | { readonly ok: true; readonly memory: RunnerMemory; readonly recovered: boolean }
+  | { readonly ok: true; readonly memory: RunnerMemory; readonly recovered: false }
+  | { readonly ok: true; readonly memory: RunnerMemory; readonly recovered: true; readonly recoveredUntil: number }
   | { readonly ok: false };
 
 export interface RunnerMemoryFileOptions {
@@ -110,7 +130,6 @@ export interface RunnerMemoryFile {
 type FieldCheck = (value: unknown) => boolean;
 type FieldTable = Readonly<Record<string, FieldCheck>>;
 
-const RESERVED_JOB_IDS: ReadonlySet<unknown> = new Set(["__proto__", "constructor", "prototype"]);
 const isId = (value: unknown): boolean => typeof value === "string" && RUNNER_ID_PATTERN.test(value);
 const isJobId = (value: unknown): boolean => isId(value) && !RESERVED_JOB_IDS.has(value);
 const isTime = (value: unknown): boolean =>
@@ -127,6 +146,7 @@ const GRANT_FIELDS: FieldTable = {
   hostScope: isId,
   at: isTime,
 };
+const PENDING_FIELDS: FieldTable = { jobId: isJobId, epoch: isTime, at: isTime, pending: isTrue };
 const CANCEL_FIELDS: FieldTable = { jobId: isJobId, at: isTime };
 const OUTCOME_BODY_FIELDS: FieldTable = { jobId: isJobId, at: isTime, body: isBody(MAX_OUTCOME_BYTES) };
 const OUTCOME_TOO_LARGE_FIELDS: FieldTable = { jobId: isJobId, at: isTime, tooLarge: isTrue };
@@ -155,15 +175,21 @@ function readRecord(value: unknown, table: FieldTable): Record<string, unknown> 
   return record;
 }
 
-function readGrant(value: unknown): RunnerMemoryGrant | null {
+function readEpoch(value: unknown): RunnerMemoryEpoch | null {
   const record = readRecord(value, GRANT_FIELDS);
-  return record === null ? null : {
-    jobId: record.jobId as string,
-    leaseId: record.leaseId as string,
-    epoch: record.epoch as number,
-    runnerId: record.runnerId as string,
-    hostScope: record.hostScope as string,
-    at: record.at as number,
+  if (record !== null) {
+    return {
+      jobId: record.jobId as string,
+      leaseId: record.leaseId as string,
+      epoch: record.epoch as number,
+      runnerId: record.runnerId as string,
+      hostScope: record.hostScope as string,
+      at: record.at as number,
+    };
+  }
+  const pending = readRecord(value, PENDING_FIELDS);
+  return pending === null ? null : {
+    jobId: pending.jobId as string, epoch: pending.epoch as number, at: pending.at as number, pending: true,
   };
 }
 
@@ -213,7 +239,7 @@ function decodeRoot(value: unknown): RunnerMemory | null {
       return null;
     }
   }
-  const grants = readList(root.grants, MAX_EPOCH_MARKS, readGrant);
+  const grants = readList(root.grants, MAX_EPOCH_MARKS, readEpoch);
   if (grants === null) {
     return null;
   }
@@ -281,7 +307,20 @@ function isMissing(error: unknown): boolean {
   return (error as { code?: unknown } | null)?.code === "ENOENT";
 }
 
-type FileRead = { readonly kind: "missing" } | { readonly kind: "bad" } | { readonly kind: "ok"; readonly bytes: Buffer };
+/** `bad` is a file whose content or kind is wrong; `failed` is an error that tells nothing about the file. */
+type FileRead = { readonly kind: "missing" | "bad" | "failed" } | { readonly kind: "ok"; readonly bytes: Buffer };
+
+/** What an error of open or read means: only a path that is there and no regular file, a link for one, is `bad`. */
+function readFailure(filePath: string, error: unknown): FileRead {
+  if (isMissing(error)) {
+    return { kind: "missing" };
+  }
+  try {
+    return { kind: lstatSync(filePath).isFile() ? "failed" : "bad" };
+  } catch {
+    return { kind: "failed" };
+  }
+}
 
 function readFileBytes(filePath: string): FileRead {
   let fd: number | null = null;
@@ -307,7 +346,7 @@ function readFileBytes(filePath: string): FileRead {
     }
     return total > MAX_MEMORY_FILE_BYTES ? { kind: "bad" } : { kind: "ok", bytes: buffer.subarray(0, total) };
   } catch (error: unknown) {
-    return isMissing(error) ? { kind: "missing" } : { kind: "bad" };
+    return readFailure(filePath, error);
   } finally {
     if (fd !== null) {
       closeQuietly(fd);
@@ -315,14 +354,32 @@ function readFileBytes(filePath: string): FileRead {
   }
 }
 
-function recover(filePath: string, now: number): RunnerMemoryLoadResult {
-  const aside = `${filePath}.unreadable-${now}-${randomBytes(6).toString("hex")}`;
+/** Move the unreadable file aside and flush that: only then is it certain that later loads see it. */
+function recover(dir: string, filePath: string, now: number): RunnerMemoryLoadResult {
   try {
-    renameSync(filePath, aside);
+    renameSync(filePath, join(dir, `${ASIDE_PREFIX}${now}-${randomBytes(6).toString("hex")}`));
+    flushDirectory(dir);
   } catch {
     return { ok: false };
   }
-  return { ok: true, memory: emptyRunnerMemory(), recovered: true };
+  return { ok: true, memory: emptyRunnerMemory(), recovered: true, recoveredUntil: now + JOB_MEMORY_MS };
+}
+
+/**
+ * JOB_MEMORY_MS after the youngest file was set aside, or 0 without one. A name without a time is judged by the change
+ * time of the file; a time in the future, or a directory that cannot be read, counts as now.
+ */
+function recoveredUntil(dir: string, now: number): number {
+  try {
+    const times = readdirSync(dir).filter((name) => name.startsWith(ASIDE_PREFIX)).map((name) => {
+      const written = ASIDE_TIME.exec(name.slice(ASIDE_PREFIX.length))?.[1];
+      const at = written === undefined ? lstatSync(join(dir, name)).ctimeMs : Number(written);
+      return Math.min(at, now) + JOB_MEMORY_MS;
+    });
+    return Math.max(0, ...times);
+  } catch {
+    return now + JOB_MEMORY_MS;
+  }
 }
 
 function writeAll(fd: number, bytes: Buffer): void {
@@ -448,14 +505,23 @@ export function createRunnerMemoryFile(options: RunnerMemoryFileOptions): Runner
       if (directory === "refused") {
         return { ok: false };
       }
-      const read: FileRead = directory === "missing" ? { kind: "missing" } : readFileBytes(filePath);
-      if (read.kind === "missing") {
+      if (directory === "missing") {
         return { ok: true, memory: emptyRunnerMemory(), recovered: false };
       }
+      const read = readFileBytes(filePath);
+      if (read.kind === "failed") {
+        return { ok: false };
+      }
       const memory = read.kind === "ok" ? decodeFile(read.bytes) : null;
-      return memory === null
-        ? recover(filePath, now())
-        : { ok: true, memory: normalizeMemory(memory, now()), recovered: false };
+      const at = now();
+      if (read.kind !== "missing" && memory === null) {
+        return recover(dir, filePath, at);
+      }
+      const known = memory === null ? emptyRunnerMemory() : normalizeMemory(memory, at);
+      const until = recoveredUntil(dir, at);
+      return at < until
+        ? { ok: true, memory: known, recovered: true, recoveredUntil: until }
+        : { ok: true, memory: known, recovered: false };
     },
     save(memory: RunnerMemory): boolean {
       const decoded = decodeRoot({ ...memory, v: MEMORY_VERSION });

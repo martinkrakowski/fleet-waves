@@ -401,6 +401,13 @@ const OUT_OF_SCOPE_REASON = 'not a file this lane changed (conductor scope rule)
 /** The fixed follow-up reason (owner decision 2026-12-15): never reviewer text. */
 const FOLLOW_UP_REASON = 'new finding outside the re-review scope; recorded as a follow-up (conductor re-review rule)';
 
+/** The evidence reference of a finding recorded as a follow-up of this head. */
+function followUpEvidenceRefOf(headSha: string): string {
+  return 'followup:' + headSha.slice(0, 12);
+}
+
+/** A stored receipt with more findings than this names no follow-ups. */
+const MAX_FOLLOW_UP_FINDINGS_READ = 999;
 const MAX_RE_REVIEW_FINDINGS = 50;
 const MAX_RE_REVIEW_SUMMARY_LENGTH = 2000;
 
@@ -499,6 +506,15 @@ function reservedScopeForReview(
   return scope === undefined ? { reservedParts: [], ownedPaths: [], tier: 2 } : { ...scope, tier: 2 };
 }
 
+/** The converging flag of a re-review context: the key only for the literal `true`, nothing when absent, else null. */
+function readConverging(value: unknown): Pick<ReReviewContext, 'converging'> | null {
+  const converging = ownProperty(value, 'converging');
+  if (converging === undefined) {
+    return {};
+  }
+  return converging !== 'unreadable' && converging.value === true ? { converging: true } : null;
+}
+
 /**
  * The validated re-review context of a request, copied through own data
  * properties (a getter never runs). `undefined` when absent; `null` when
@@ -521,7 +537,8 @@ function readReReview(value: unknown): ReReviewContext | undefined | null {
       return null;
     }
     const array = list.value;
-    if (!Array.isArray(array) || array.length > MAX_RE_REVIEW_FINDINGS) {
+    const converging = readConverging(value);
+    if (converging === null || !Array.isArray(array) || array.length > MAX_RE_REVIEW_FINDINGS) {
       return null;
     }
     const copied: ReReviewPriorFinding[] = [];
@@ -550,7 +567,7 @@ function readReReview(value: unknown): ReReviewContext | undefined | null {
         summary: fields.summary,
       });
     }
-    return { fixBaseSha: base.value, priorFindings: copied };
+    return { fixBaseSha: base.value, priorFindings: copied, ...converging };
   } catch {
     return null;
   }
@@ -1325,14 +1342,44 @@ function summaryOf(
   return ofKind === null ? null : { ...ofKind, requestId };
 }
 
-/** What the store adds to a receipt read back: the scope mark and the superseded mark; a key is absent unless it holds. */
+/**
+ * The ids of the receipt's findings that the store holds as follow-ups of its head. A list that is too long or
+ * cannot be read whole names none, so its findings keep blocking.
+ */
+function followUpFindingIdsOf(receipt: ReviewReceiptRecord): readonly string[] {
+  try {
+    const bounded = readBoundedList(receipt.findings, MAX_FOLLOW_UP_FINDINGS_READ);
+    if (bounded === null) {
+      return [];
+    }
+    const followUpRef = followUpEvidenceRefOf(receipt.candidateHeadSha);
+    const ids: string[] = [];
+    for (let index = 0; index < bounded.length; index += 1) {
+      const finding = ownElement(bounded.list, index);
+      const read = snapshotOptionalFields(finding, ['findingId', 'state', 'dispositionEvidenceRef']);
+      if (read === null || typeof read.findingId !== 'string') {
+        return [];
+      }
+      if (read.state === 'out-of-scope' && read.dispositionEvidenceRef === followUpRef) {
+        ids.push(read.findingId);
+      }
+    }
+    return ids;
+  } catch {
+    return [];
+  }
+}
+
+/** What the store adds to a receipt read back: its marks and its follow-ups; a key is absent unless it holds. */
 function storeMarksOf(
   receipt: ReviewReceiptRecord,
   assessment: EvidenceAssessmentRecord,
-): Pick<ReviewReceiptSummary, 'clearedByScope' | 'superseded'> {
+): Pick<ReviewReceiptSummary, 'clearedByScope' | 'superseded' | 'followUpFindingIds'> {
+  const followUpFindingIds = followUpFindingIdsOf(receipt);
   return {
     ...(isReviewClearedByScope(receipt, assessment) ? { clearedByScope: true } : {}),
     ...(isSuperseded(receipt, assessment) ? { superseded: true } : {}),
+    ...(followUpFindingIds.length > 0 ? { followUpFindingIds } : {}),
   };
 }
 
@@ -2186,7 +2233,7 @@ export class ReviewRequestAdapter implements ReviewRequestPort {
       return { outcome: 'refused' };
     }
     const followUp = ownValue(request, 'basis') === 'follow-up';
-    const evidenceRef = (followUp ? 'followup:' : 'scope:') + request.candidateHeadSha.slice(0, 12);
+    const evidenceRef = followUp ? followUpEvidenceRefOf(request.candidateHeadSha) : 'scope:' + request.candidateHeadSha.slice(0, 12);
     const recordedAtIso = request.nowIso ?? new Date().toISOString();
     for (const findingId of request.findingIds) {
       const disposition: FindingDispositionRecord = {
