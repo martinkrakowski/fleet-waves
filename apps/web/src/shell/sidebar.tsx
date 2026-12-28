@@ -1,13 +1,10 @@
 "use client";
 
-import { Suspense } from "react";
+import { Suspense, useEffect } from "react";
+import { closeDrawer, DRAWER_ID, handleDrawerKey } from "./drawer";
 import { ProjectNav } from "./project-nav";
 import type { ProjectNavData } from "./project-nav-data";
 import { ViewNav } from "./view-nav";
-
-function closeDrawer() {
-  document.body.classList.remove("sidebar-open");
-}
 
 /**
  * The application rail: brand, view links, the project filter, and the
@@ -28,9 +25,17 @@ export function Sidebar({
   openQuestions: number | null;
   openTodos: number | null;
 }) {
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      handleDrawerKey(event, document.body);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   return (
     <>
-      <aside className="sidebar">
+      <aside id={DRAWER_ID} className="sidebar">
         <div className="sidebar-brand" data-tooltip="fleet">
           <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M3 7h18" />
@@ -50,8 +55,7 @@ export function Sidebar({
       <div
         className="sidebar-backdrop"
         role="presentation"
-        onClick={closeDrawer}
-        onKeyDown={(event) => { if (event.key === "Escape") closeDrawer(); }}
+        onClick={() => closeDrawer(document.body)}
       />
     </>
   );

@@ -3811,6 +3811,9 @@ function parseConductorPolicy(
   const codeReviewBesideBriefCheck = Object.hasOwn(value, 'codeReviewBesideBriefCheck')
     ? readRequiredBoolean(value, 'codeReviewBesideBriefCheck', 'policy.conductor.codeReviewBesideBriefCheck', errors)
     : undefined;
+  const convergingReviews = Object.hasOwn(value, 'convergingReviews')
+    ? readRequiredBoolean(value, 'convergingReviews', 'policy.conductor.convergingReviews', errors)
+    : undefined;
   const premergeMode = readConductorPremergeMode(value, errors);
   const ciFixRounds = readConductorMinutes(
     value,
@@ -3843,6 +3846,9 @@ function parseConductorPolicy(
   const reviewQueueCap = Object.hasOwn(value, 'reviewQueueCap')
     ? readRequiredBoolean(value, 'reviewQueueCap', 'policy.conductor.reviewQueueCap', errors)
     : undefined;
+  const ciRerunFailedOnce = Object.hasOwn(value, 'ciRerunFailedOnce')
+    ? readRequiredBoolean(value, 'ciRerunFailedOnce', 'policy.conductor.ciRerunFailedOnce', errors)
+    : undefined;
   const orchestratorTick = parseConductorOrchestratorTick(value, seats, hosts, errors);
   const reaper = parseConductorReaper(value, errors);
   refuseUnsafeLaneArchive(reaper, hosts, errors);
@@ -3859,6 +3865,7 @@ function parseConductorPolicy(
     ...(fixNoProgressCapMinutes !== undefined ? { fixNoProgressCapMinutes } : {}),
     ...(reviewSeatUnavailableWindowMinutes !== undefined ? { reviewSeatUnavailableWindowMinutes } : {}),
     ...(codeReviewBesideBriefCheck !== undefined ? { codeReviewBesideBriefCheck } : {}),
+    ...(convergingReviews !== undefined ? { convergingReviews } : {}),
     ...(premergeMode !== undefined ? { premergeMode } : {}),
     ...(ciFixRounds !== undefined ? { ciFixRounds } : {}),
     ...(slowSuites !== undefined ? { slowSuites } : {}),
@@ -3867,6 +3874,7 @@ function parseConductorPolicy(
     ...(gateSequence !== undefined ? { gateSequence } : {}),
     ...(detachedReviews !== undefined ? { detachedReviews } : {}),
     ...(reviewQueueCap !== undefined ? { reviewQueueCap } : {}),
+    ...(ciRerunFailedOnce !== undefined ? { ciRerunFailedOnce } : {}),
     ...(orchestratorTick !== undefined ? { orchestratorTick } : {}),
     ...(reaper !== undefined ? { reaper } : {}),
     ...(reviewFixRounds !== undefined ? { reviewFixRounds } : {}),

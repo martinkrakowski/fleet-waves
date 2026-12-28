@@ -607,6 +607,7 @@ export function buildLiveConductorDriver(
     workOrderRelease: execution.workOrderRepository,
     prepareFixAttempt: execution.prepareFixAttempt,
     freeSeatBar: execution.freeSeatBar,
+    budgetResting: execution.budgetResting,
     turnedOffSeats: execution.turnedOffSeats,
     prepareBrief: execution.prepareBriefPackage,
     // K6-8: the conductor's acceptance, PR, push, merge and park ports.
@@ -617,6 +618,8 @@ export function buildLiveConductorDriver(
       ? {}
       : { ciFailureDetails: instrumentPort(conductor.ciFailureDetails, passRecorder, { '*': 'pr-ops' }) }),
     ciFixRounds: policy.ciFixRounds,
+    // The single rerun of a run's failed CI jobs (policy.conductor.ciRerunFailedOnce); off unless the setting is on.
+    ciRerunFailedOnce: policy.ciRerunFailedOnce,
     maxSeatParks: policy.maxSeatParks,
     ...detachedReviewWiringOf(runtime.installation, options.stateDir),
     forgeRead: instrumentPort(execution.forgeRead, passRecorder, { '*': 'pr-ops' }),

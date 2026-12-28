@@ -82,6 +82,7 @@ const RESOLVED_WITHOUT_CONDUCTOR = {
   fixNoProgressCapMinutes: 25,
   reviewSeatUnavailableWindowMinutes: 120,
   codeReviewBesideBriefCheck: false,
+  convergingReviews: false,
   premergeMode: 'human-gate',
   ciFixRounds: 1,
   slowSuites: 'local',
@@ -91,6 +92,7 @@ const RESOLVED_WITHOUT_CONDUCTOR = {
   gateSequence: false,
   detachedReviews: false,
   reviewQueueCap: false,
+  ciRerunFailedOnce: false,
   orchestratorTick: {
     mode: 'off',
     actEnabled: false,

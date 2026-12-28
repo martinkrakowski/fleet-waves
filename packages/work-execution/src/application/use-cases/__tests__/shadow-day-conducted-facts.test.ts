@@ -135,12 +135,13 @@ function journalEntry(
 function receipt(
   kind: ReviewReceiptProjection['kind'],
   result: ReviewReceiptProjection['result'],
+  findings: Partial<ReviewReceiptProjection['findings']> = {},
 ): ReviewReceiptProjection {
   return {
     receiptId: 'example-receipt-id' as unknown as ReviewReceiptProjection['receiptId'],
     kind,
     result,
-    findings: { blocker: 0, major: 0, minor: 0, nit: 0 },
+    findings: { blocker: 0, major: 0, minor: 0, nit: 0, ...findings },
     completedAtIso: ENTRY_RECORDED_AT,
   };
 }
@@ -311,6 +312,44 @@ describe('readShadowConformanceRuns', () => {
           },
         ],
       });
+    });
+
+    /** The results the evaluator gets for these receipts of one run. */
+    async function resultsOf(...review: ReviewReceiptProjection[]): Promise<string[] | undefined> {
+      const deps = makeDeps({
+        runs: [collectedRun({ attemptIds: [ATTEMPT_1] })],
+        attempts: new Map([[ATTEMPT_1, makeAttempt(ATTEMPT_1, artifactsOf(HEAD_1))]]),
+        receipts: () => ({ outcome: 'found', verification: [], review }),
+      });
+      const result = await readShadowConformanceRuns(deps, request());
+      return result.status === 'ok' ? result.runs[0]?.reviewReceipts.map((entry) => entry.result) : undefined;
+    }
+
+    it('a failed review with minors only is read as passed', async () => {
+      expect(
+        await resultsOf(
+          receipt('code-review', 'fail', { minor: 2 }),
+          receipt('pre-merge', 'fail', { nit: 1 }),
+          receipt('code-review', 'unknown', { minor: 1 }),
+          receipt('code-review', 'pending', { minor: 1 }),
+        ),
+      ).toEqual(['pass', 'pass', 'unknown', 'pending']);
+    });
+
+    it('a review with a major is read as failed, whatever its word', async () => {
+      expect(
+        await resultsOf(
+          receipt('code-review', 'pass', { major: 1 }),
+          receipt('code-review', 'fail', { major: 1, minor: 3 }),
+          receipt('pre-merge', 'pass', { blocker: 1, nit: 1 }),
+          receipt('pre-merge', 'fail', { blocker: 1, nit: 1 }),
+          receipt('code-review', 'pass', { minor: 1 }),
+        ),
+      ).toEqual(['fail', 'fail', 'fail', 'fail', 'pass']);
+    });
+
+    it('a failed review without findings stays failed', async () => {
+      expect(await resultsOf(receipt('code-review', 'fail'), receipt('code-review', 'pass'))).toEqual(['fail', 'pass']);
     });
 
     it('the latest attempt without artifacts falls back to the previous attempt head', async () => {

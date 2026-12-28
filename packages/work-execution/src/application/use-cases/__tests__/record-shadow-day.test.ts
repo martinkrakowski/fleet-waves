@@ -845,6 +845,7 @@ function conductedFacts(options: ConductedOptions): ShadowConformanceRunsDepende
           review: (receiptsByAttempt.get(attemptId) ?? []).map((receipt) => ({
             kind: receipt.kind,
             result: receipt.result,
+            findings: { blocker: 0, major: 0, minor: 0, nit: 0 },
             headSha,
           })),
         };

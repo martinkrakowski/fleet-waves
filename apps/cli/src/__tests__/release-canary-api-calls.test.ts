@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import type { RegisterProjectProfileRequest } from '@fleet/operator-coordination';
+import type { RegisterWorkOrderRequest } from '@fleet/work-execution';
+
 import { MAX_CANARY_ANSWER_BYTES, type CanaryResponse } from '../release-canary-answer.js';
 import type { CanaryApi } from '../release-canary-api.js';
 
@@ -16,12 +19,30 @@ import {
 
 const HEAD = 'a'.repeat(40);
 
+const project: RegisterProjectProfileRequest = {
+  projectId: 'proj-1',
+  displayName: 'Sample',
+  repository: 'sample-org/sample',
+  designatedDispatcherHost: 'sample-host',
+  policyRevision: 'policy-1',
+  maxConcurrentLanes: 1,
+  runnerCapabilities: {},
+};
+const order: RegisterWorkOrderRequest = {
+  workOrderId: 'wo-1',
+  projectId: 'proj-1',
+  taskId: 'task-1',
+  laneId: 'lane-1',
+  repository: 'sample-org/sample',
+  baseCommit: HEAD,
+  ownedPaths: ['scripts/sample.mjs'],
+  policyRevision: 'policy-1',
+  prerequisiteWorkOrderIds: [],
+};
+
 useRunFolder();
 
 describe('release canary API calls', () => {
-  const project = { projectId: 'proj-1' };
-  const order = { workOrderId: 'wo-1' };
-
   it('reads a refused registration as refused although the status is 200', async () => {
     const fake = makeFake();
     const api = await ready(fake);
@@ -104,8 +125,8 @@ describe('release canary API calls', () => {
           candidateHeadSha: HEAD,
           verificationReceipts: [{ procedureName: 'gate', result: 'pass', candidateHeadSha: HEAD, exitCode: 0 }],
           reviewReceipts: [
-            { kind: 'code-review', result: 'pass', candidateHeadSha: HEAD },
-            { result: 'fail', candidateHeadSha: HEAD },
+            { kind: 'code-review', result: 'pass', candidateHeadSha: HEAD, findings: [] },
+            { result: 'fail', candidateHeadSha: HEAD, findings: [{ severity: 'major' }] },
           ],
         },
       }),
@@ -124,6 +145,72 @@ describe('release canary API calls', () => {
     await api.close();
   });
 
+  /** The evidence answer for these review receipts, each a code review of the head. */
+  const evidenceOf = (receipts: readonly object[]) => () =>
+    envelope({
+      outcome: 'found',
+      assessment: {
+        candidateHeadSha: HEAD,
+        verificationReceipts: [],
+        reviewReceipts: receipts.map((receipt) => ({ kind: 'code-review', candidateHeadSha: HEAD, ...receipt })),
+      },
+    });
+
+  it('judges a review by the severities of its findings', async () => {
+    const fake = makeFake();
+    const api = await ready(fake);
+    const cases = [
+      ['fail', ['minor'], 'pass'],
+      ['fail', ['nit', 'minor'], 'pass'],
+      ['fail', ['minor', 'major'], 'fail'],
+      ['fail', [], 'unknown'],
+      ['pass', ['major'], 'fail'],
+      ['pass', ['nit', 'blocker'], 'fail'],
+      ['pass', ['minor'], 'pass'],
+      ['pass', [], 'pass'],
+      ['pending', ['minor'], 'pending'],
+      ['unknown', ['major'], 'unknown'],
+    ] as const;
+    fake.routes.set(
+      `/v1/heads/${HEAD}/evidence`,
+      evidenceOf(cases.map(([result, severities]) => ({ result, findings: severities.map((severity) => ({ severity, summary: 's' })) }))),
+    );
+    expect(await api.readEvidence(HEAD)).toEqual({
+      ok: true,
+      value: {
+        candidateHeadSha: HEAD,
+        verificationReceipts: [],
+        reviewReceipts: cases.map(([, , result]) => ({ kind: 'code-review', result, candidateHeadSha: HEAD })),
+      },
+    });
+    await api.close();
+  });
+
+  it('reads a review without readable findings as unreadable', async () => {
+    const fake = makeFake();
+    const api = await ready(fake);
+    const minor = { severity: 'minor' };
+    const bad: readonly object[] = [
+      {},
+      { findings: null },
+      { findings: 'minor' },
+      { findings: { 0: minor, length: 1 } },
+      { findings: ['minor'] },
+      { findings: [minor, null] },
+      { findings: [[minor]] },
+      { findings: [{}] },
+      { findings: [{ severity: 1 }] },
+      { findings: [minor, { severity: 'critical' }] },
+    ];
+    for (const result of ['pass', 'fail', 'pending']) {
+      for (const change of bad) {
+        fake.routes.set(`/v1/heads/${HEAD}/evidence`, evidenceOf([{ result: 'pass', findings: [] }, { result, ...change }]));
+        expect(await api.readEvidence(HEAD), `${result} ${JSON.stringify(change)}`).toEqual({ ok: false, reason: 'unreadable' });
+      }
+    }
+    await api.close();
+  });
+
   it('gives an empty value for an answer that says the thing was not found', async () => {
     const fake = makeFake();
     const api = await ready(fake);
@@ -138,7 +225,7 @@ describe('release canary API calls', () => {
     fake.routes.set('/v1/runs/run-7', () => json({ operationId: 'o', code: 'OTHER', result: null }, 404));
     expect(await api.readRun('run-7')).toEqual({ ok: false, reason: 'refused' });
     fake.routes.set('/v1/projects', () => json({ operationId: 'o', code: 'NOT_FOUND', result: null }, 404));
-    expect(await api.registerProject({ projectId: 'proj-1' })).toEqual({ ok: false, reason: 'refused' });
+    expect(await api.registerProject(project)).toEqual({ ok: false, reason: 'refused' });
     await api.close();
   });
 
@@ -181,8 +268,8 @@ describe('release canary API calls', () => {
       expect(await api.readRun(bad)).toEqual({ ok: false, reason: 'refused' });
       expect(await api.readAttempt(bad)).toEqual({ ok: false, reason: 'refused' });
       expect(await api.probeProject(bad)).toEqual({ ok: false, reason: 'refused' });
-      expect(await api.registerProject({ projectId: bad })).toEqual({ ok: false, reason: 'refused' });
-      expect(await api.registerWorkOrder({ workOrderId: bad })).toEqual({ ok: false, reason: 'refused' });
+      expect(await api.registerProject({ ...project, projectId: bad })).toEqual({ ok: false, reason: 'refused' });
+      expect(await api.registerWorkOrder({ ...order, workOrderId: bad })).toEqual({ ok: false, reason: 'refused' });
     }
     for (const bad of ['A'.repeat(40), 'a'.repeat(39), 'a'.repeat(41), `${'a'.repeat(39)}/`]) {
       expect(await api.readEvidence(bad)).toEqual({ ok: false, reason: 'refused' });
@@ -386,9 +473,9 @@ describe('release canary API calls', () => {
 describe('release canary API calls after the end', () => {
   const sendAll = (api: CanaryApi) =>
     Promise.all([
-      api.registerProject({ projectId: 'proj-1' }),
+      api.registerProject(project),
       api.probeProject('proj-1'),
-      api.registerWorkOrder({ workOrderId: 'wo-1' }),
+      api.registerWorkOrder(order),
       api.readRun('run-1'),
       api.readAttempt('att-1'),
       api.readEvidence('a'.repeat(40)),

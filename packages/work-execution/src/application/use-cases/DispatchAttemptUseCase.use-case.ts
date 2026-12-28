@@ -303,7 +303,7 @@ async function appendJournalEntry(
  * `record` with the agy-run numbers of the start it now records, and never the
  * ones it held before. A start that returned none leaves the key absent.
  */
-function withStartUsage(
+export function withStartUsage(
   record: AttemptRecord,
   usage: AttemptRecord['agyRunUsage'],
 ): AttemptRecord {

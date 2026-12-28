@@ -223,6 +223,29 @@ button {
   outline: 2px solid var(--primary);
   outline-offset: 2px;
 }
+.skip-link {
+  position: absolute;
+  top: var(--space-2);
+  left: var(--space-3);
+  z-index: 100;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  background: var(--bg-surface);
+  color: var(--primary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+}
+.skip-link:focus {
+  width: auto;
+  height: auto;
+  padding: var(--space-2) var(--space-3);
+  overflow: visible;
+  clip-path: none;
+}
 .ic {
   width: 1em;
   height: 1em;
