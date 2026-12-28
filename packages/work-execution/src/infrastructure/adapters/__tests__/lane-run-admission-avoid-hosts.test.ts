@@ -1,8 +1,8 @@
 /**
- * Unit tests for SEATHLTH-8: `LaneRunAdmissionAdapter.reserveFirst` with the
- * request's `avoidHosts` — the hosts that pass the placement rules are split
- * into those not avoided and those avoided, and the reserve runs among the
- * unmarked ones first, falling through to the avoided ones only when it
+ * Unit tests for the avoided hosts of `LaneRunAdmissionAdapter.reserveFirst`:
+ * the request's `avoidHosts` — the hosts that pass the placement rules are
+ * split into those not avoided and those avoided, and the reserve runs among
+ * the unmarked ones first, falling through to the avoided ones only when it
  * cannot reserve there. A recording `ReserveExecutionCapacityPort` fake;
  * every store is in-memory; no runner, no subprocess, no network.
  */
@@ -70,14 +70,21 @@ interface HarnessOptions {
     request: ReserveExecutionCapacityRequest,
     callIndex: number,
   ) => Promise<ReserveExecutionCapacityResult>;
+  /** The work order per read; the plain fixture by default. */
+  readonly workOrderAnswer?: (callIndex: number) => WorkOrderRecord;
 }
 
 function makeHarness(options: HarnessOptions = {}) {
   const runRepo = new LaneRunRepositoryAdapter();
   const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const executionJournal = new ExecutionJournalAdapter();
+  let workOrderCalls = 0;
   const workOrderRepo = {
-    findWorkOrderById: async () => workOrderFixture(),
+    findWorkOrderById: async () => {
+      const callIndex = workOrderCalls;
+      workOrderCalls += 1;
+      return options.workOrderAnswer === undefined ? workOrderFixture() : options.workOrderAnswer(callIndex);
+    },
   };
   const attemptRepo = {
     findAttemptById: async () => null,
@@ -156,7 +163,7 @@ function firstReservationRequest(avoidHosts?: unknown): LaneRunFirstReservationR
   };
 }
 
-describe('LaneRunAdmissionAdapter reserveFirst avoidHosts (SEATHLTH-8)', () => {
+describe('LaneRunAdmissionAdapter reserveFirst avoidHosts', () => {
   it('prefers an unmarked host among those that pass the rules', async () => {
     const harness = makeHarness();
     const result = await harness.adapter.reserveFirst(firstReservationRequest([MARKED_HOST]));
@@ -167,12 +174,17 @@ describe('LaneRunAdmissionAdapter reserveFirst avoidHosts (SEATHLTH-8)', () => {
   });
 
   it('chooses as today when every passing host is marked', async () => {
+    // All but the last host marked: the marks decide, only that host is offered.
+    const steered = makeHarness();
+    const last = await steered.adapter.reserveFirst(firstReservationRequest([UNMARKED_HOST, MARKED_HOST]));
+    expect(last).toMatchObject({ outcome: 'reserved', hostName: THIRD_HOST });
+    expect(steered.reserveCalls.map((call) => call.candidateHosts?.map((host) => host.name))).toEqual([[THIRD_HOST]]);
+
+    // The last one marked too: no host is better than another, so one call offers them all.
     const harness = makeHarness();
     const result = await harness.adapter.reserveFirst(firstReservationRequest(HOST_NAMES));
-
     expect(result).toMatchObject({ outcome: 'reserved', hostName: UNMARKED_HOST });
-    expect(harness.reserveCalls).toHaveLength(1);
-    expect(harness.reserveCalls[0]?.candidateHosts?.map((host) => host.name)).toEqual(HOST_NAMES);
+    expect(harness.reserveCalls.map((call) => call.candidateHosts?.map((host) => host.name))).toEqual([HOST_NAMES]);
   });
 
   it('never admits a host the placement rules refuse', async () => {
@@ -187,11 +199,14 @@ describe('LaneRunAdmissionAdapter reserveFirst avoidHosts (SEATHLTH-8)', () => {
     }
   });
 
-  it('falls through to a marked host when the preferred one cannot be reserved', async () => {
+  it.each([
+    { outcome: 'no-capacity' as const },
+    { outcome: 'no-free-slot' as const, heldCount: 1, maxSlots: 1 },
+  ])('falls through to a marked host when the preferred one cannot be reserved ($outcome)', async (refusal) => {
     const harness = makeHarness({
       reserveAnswer: async (request) => {
         if (request.candidateHosts?.[0]?.name === UNMARKED_HOST) {
-          return { outcome: 'no-capacity' as const };
+          return refusal;
         }
         const reservation = {
           id: request.reservationId,
@@ -219,6 +234,33 @@ describe('LaneRunAdmissionAdapter reserveFirst avoidHosts (SEATHLTH-8)', () => {
     expect(harness.reserveCalls[0]?.candidateHosts?.map((host) => host.name)).toEqual([UNMARKED_HOST, THIRD_HOST]);
     expect(harness.reserveCalls[1]?.candidateHosts?.map((host) => host.name)).toEqual([MARKED_HOST]);
     expect(harness.reserveCalls[1]?.reservationId).not.toBe(harness.reserveCalls[0]?.reservationId);
+  });
+
+  it('does not fall back to avoided hosts after busy-worktree', async () => {
+    const harness = makeHarness({
+      reserveAnswer: async () => ({ outcome: 'busy-worktree' as const, blockingAttemptId: 'attempt-other' }),
+    });
+    const result = await harness.adapter.reserveFirst(firstReservationRequest([MARKED_HOST]));
+
+    // The busy worktree is a refusal of that worktree, not of the host: the
+    // start waits, and no second reserve among the avoided hosts is made.
+    expect(result).toMatchObject({ outcome: 'no-capacity' });
+    expect(harness.reserveCalls).toHaveLength(1);
+  });
+
+  it('does not fall back to avoided hosts when the re-check after a reservation blocks', async () => {
+    // The first read is the check before the reserve; every read after it
+    // carries a prerequisite that is not merged, so the re-check blocks.
+    const harness = makeHarness({
+      workOrderAnswer: (callIndex) =>
+        callIndex === 0
+          ? workOrderFixture()
+          : { ...workOrderFixture(), prerequisiteWorkOrderIds: ['wo-not-merged'] },
+    });
+    const result = await harness.adapter.reserveFirst(firstReservationRequest([MARKED_HOST]));
+
+    expect(result).toMatchObject({ outcome: 'no-capacity', reason: 'dependency-pending' });
+    expect(harness.reserveCalls).toHaveLength(1);
   });
 
   it('chooses as today when avoidHosts is absent, malformed or unreadable', async () => {

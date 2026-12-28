@@ -17,24 +17,15 @@ import type {
 } from '../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { PullStartClientPort, PullStartRead } from '../../application/ports/out/PullStartClientPort.out-port.js';
 import type { PullStartJob, PullStartLedgerPort } from '../../application/ports/out/PullStartLedgerPort.out-port.js';
+import { pullStartJobId, pullStartResultOf } from '../../application/use-cases/read-late-pull-start.js';
+
+export { pullStartJobId, pullStartResultOf };
 
 /** How long a start is waited for before its one cancel. */
 export const PULL_START_WAIT_MS = 60_000;
 const POLL_INTERVAL_MS = 1_000;
 /** The longest lane time limit a runner job may carry (`lane.dispatch`); a longer lane starts over ssh. */
 export const PULL_START_MAX_TIME_LIMIT_SECONDS = 86_400;
-
-/** The codes a runner ends a start job with before its launcher is asked to do anything. */
-const NOT_LAUNCHED_CODES: ReadonlySet<string> = new Set([
-  'invalid-args',
-  'not-registered',
-  'path-refused',
-  'stale-epoch',
-  'busy',
-  'refused-verb',
-]);
-/** The answer of a runner that is not set up to start lanes: another host fault, not a refusal of this lane. */
-const SHADOW_REFUSAL = 'shadow-mode-not-launched';
 
 export interface PullRunnerAdapterOptions {
   readonly inner: ExecutionRunnerPort;
@@ -66,39 +57,6 @@ function seatOf(request: StartRunnerSessionRequest): PullStartJob['seat'] | unde
   const variant = text(request.seatOverride?.variant ?? request.variant ?? request.modelAssignment?.variant);
   if (model === undefined) return undefined;
   return { model, ...(agent === undefined ? {} : { agent }), ...(variant === undefined ? {} : { variant }) };
-}
-
-/** The job id of one dispatch's pull start; a cancel of that start names the same job. */
-export function pullStartJobId(attemptId: string, dispatchRevision: number): string {
-  return `${attemptId}.p${dispatchRevision}`;
-}
-
-/**
- * How one pull start ended, as the runner's own answer: the outcome, the
- * reason and the session id when the start created one. The runner record of
- * the lane is not part of it; the adapter adds that itself.
- *
- * A start that certainly did not happen is `runner-unavailable`; every other
- * end that cannot be read as one is `unknown`, so an end that names a session
- * never becomes "nothing runs".
- */
-export function pullStartResultOf(
-  read: Extract<PullStartRead, { state: 'ended' | 'failed' }>,
-): StartRunnerSessionResult {
-  if (read.state === 'failed') {
-    const reason = `pull-start-${read.code}`;
-    return NOT_LAUNCHED_CODES.has(read.code)
-      ? { outcome: 'runner-unavailable', reason }
-      : { outcome: 'unknown', reason };
-  }
-  const reason = read.reason ?? 'pull-start-no-reason';
-  if (read.outcome === 'started') {
-    return read.sessionId === null ? { outcome: 'unknown', reason } : { outcome: 'started', sessionId: read.sessionId };
-  }
-  // An end that names a session does not prove that nothing runs.
-  if (read.sessionId !== null) return { outcome: 'unknown', reason };
-  if (read.outcome === 'refused' && read.reason === SHADOW_REFUSAL) return { outcome: 'runner-unavailable', reason };
-  return { outcome: read.outcome, reason };
 }
 
 export class PullRunnerAdapter implements ExecutionRunnerPort {

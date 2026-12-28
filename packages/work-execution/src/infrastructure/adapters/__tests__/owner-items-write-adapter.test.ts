@@ -157,7 +157,9 @@ describe('OwnerItemsWriteAdapter', () => {
     for (const [next, expected] of [
       [{ outcome: 'unchanged', item: {}, revision: 2 }, { outcome: 'unchanged' }],
       [{ outcome: 'not-found' }, { outcome: 'not-found' }],
-      [{ outcome: 'refused', code: 'clock', reason: 'older' }, { outcome: 'refused', code: 'refused', reason: 'older' }],
+      [{ outcome: 'refused', code: 'clock', reason: 'older' }, { outcome: 'refused', code: 'clock', reason: 'older' }],
+      [{ outcome: 'refused', code: 'state', reason: 'final' }, { outcome: 'refused', code: 'state', reason: 'final' }],
+      [{ outcome: 'refused', code: 'store', reason: 'broken' }, { outcome: 'refused', code: 'refused', reason: 'broken' }],
       [{ outcome: 'mystery' }, { outcome: 'refused', code: 'unreadable' }],
       [new Error('boom'), { outcome: 'refused', code: 'unreadable' }],
     ] as const) {
@@ -165,5 +167,36 @@ describe('OwnerItemsWriteAdapter', () => {
       expect(await adapter.observePullRequest(observation)).toMatchObject(expected);
     }
     expect(await new OwnerItemsWriteAdapter({}).observePullRequest(observation)).toMatchObject({ outcome: 'refused', code: 'not-configured' });
+  });
+
+  it('forwards source merge-record for merged pull requests and passes state and clock refusals through OwnerItemsWriteAdapter', async () => {
+    const base = {
+      projectId: 'example-project',
+      repository: 'example-org/example-repo',
+      number: 7,
+      observedAtIso: '2026-12-20T10:00:00.000Z',
+    };
+    const sent: unknown[] = [];
+    let answer = { outcome: 'refused', code: 'state', reason: 'a merged item is final' } as ResolveOwnerItemResult;
+    const adapter = new OwnerItemsWriteAdapter({
+      resolveOwnerItem: async (request) => {
+        sent.push(request);
+        return answer;
+      },
+    });
+    expect(await adapter.observePullRequest({ ...base, state: 'merged' })).toEqual({
+      outcome: 'refused', code: 'state', reason: 'a merged item is final',
+    });
+    answer = { outcome: 'refused', code: 'clock', reason: 'older observation' };
+    expect(await adapter.observePullRequest({ ...base, state: 'closed' })).toEqual({
+      outcome: 'refused', code: 'clock', reason: 'older observation',
+    });
+    answer = { outcome: 'resolved', item: {}, revision: 2 } as ResolveOwnerItemResult;
+    expect(await adapter.observePullRequest({ ...base, state: 'merged', source: 'forge-observation' })).toEqual({ outcome: 'resolved' });
+    expect(sent).toEqual([
+      { action: 'observe-pr', ...base, state: 'merged', source: 'merge-record' },
+      { action: 'observe-pr', ...base, state: 'closed', source: 'forge-observation' },
+      { action: 'observe-pr', ...base, state: 'merged', source: 'forge-observation' },
+    ]);
   });
 });

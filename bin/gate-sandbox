@@ -1,14 +1,13 @@
 #!/bin/bash -p
-# gate-sandbox: run one acceptance command in a restricted file and process view.
+# gate-sandbox: run one acceptance command in a restricted file, process and network view.
 #
 #   bin/gate-sandbox <command> [args...]        (started in the worktree)
 #
 # Takes a check slot through the configured slot program (bin/gate-slot), keeps holding it as the
 # parent, and runs the command as a child inside bubblewrap. The view starts empty: only what the
-# configuration lists exists in it, plus the worktree, a private home and a private /tmp.
+# configuration lists exists in it, plus the worktree, a private home and a private /tmp. Its network
+# is empty except for its own loopback, also for the configured install command.
 # The contract, the configuration and the limits are in docs/runbooks/gate-sandbox.md.
-#
-# NOT COMPLETE: the network is the caller's own. Until that is closed this is not a boundary.
 #
 # Exit codes: the command's own (128 plus the signal when a signal ended it); 2 for a call without
 # a command; and 75 with the slot program's fixed line as the last line on stderr when the command
@@ -75,14 +74,10 @@ pin() {
 add_mount() {
   local mode=$1 p=$2 r
   plain_path "$mode $p" "$p"
-  for r in /dev /sys /proc; do
+  for r in /dev /sys /proc /run /var /snap; do # sockets of host services live in the last three
     ! within "$p" "$r" || refuse "$p must stay absent"
   done
   [[ $p != /tmp ]] || refuse "$p must stay absent"
-  # Sockets of host services live here; one plain file (a resolver file, say) may be listed.
-  for r in /run /var /snap; do
-    ! within "$p" "$r" || [[ $mode == ro && -f $p && ! -L $p ]] || refuse "$p must stay absent"
-  done
   ! within "$home" "$p" || refuse "$p holds the home folder"
   for r in "${trees[@]}" "$scratch"; do
     ! within "$p" "$r" && ! within "$r" "$p" || refuse "$p overlaps the worktrees or the scratch folder"
@@ -95,7 +90,12 @@ add_mount() {
   [[ -e $p || -L $p ]] || refuse "$p does not exist"
   if [[ -L $p ]]; then
     [[ $mode == ro ]] || refuse "$p is a link and cannot be writable"
-    mounts+=(--symlink "$(readlink -- "$p")" "$p")
+    # A shell cannot open a link itself, so its folder is opened and checked. One read then gives the
+    # target or fails when this is no longer a link. The view gets that text, not the path.
+    r=${p%/*}
+    pin "${r:-/}"
+    r=$(readlink -- "/proc/$$/fd/$pinned/${p##*/}") && [[ -n $r ]] || refuse "$p changed while it was read"
+    mounts+=(--symlink "$r" "$p")
     return
   fi
   pin "$p"
@@ -114,7 +114,7 @@ trees=() lines=() install=() mounts=() settings=() pins=() shown=()
 pinned='' installing=no
 
 read_config() {
-  local word rest name
+  local word rest name plain
   trusted "$CONFIG" || refuse "$CONFIG must be a plain file that only its required owner can change"
   while read -r word rest || [[ -n $word ]]; do
     case $word in
@@ -128,6 +128,9 @@ read_config() {
       env | set)
         name=${rest%% *}
         [[ $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || refuse "$word: not a variable name"
+        # Yarn reads this name in any case and with any underscores.
+        plain=${name,,}
+        [[ ${plain//_/} != yarnenablenetwork ]] || refuse "$word $name: the wrapper alone sets this"
         if [[ $word == set ]]; then
           settings+=(--setenv "$name" "${rest#"$name"}")
           settings[-1]=${settings[-1]# }
@@ -197,6 +200,8 @@ shift
 [[ $# -gt 0 ]] || refuse 'called without a command'
 
 [[ ${#install[@]} -ne $# || "${install[*]@Q}" != "${*@Q}" ]] || installing=yes
+# Yarn then names a package that is not in the cache at once, instead of trying to reach a registry.
+[[ $installing != yes ]] || settings+=(--setenv YARN_ENABLE_NETWORK 0)
 for line in ${lines[@]+"${lines[@]}"}; do
   read -r mode path <<< "$line"
   add_mount "$mode" "$path"
@@ -244,7 +249,10 @@ pin "$own/home"
 pins+=("$pinned")
 mounts=(--bind-fd "$pinned" "$home" "${mounts[@]}")
 
+# --unshare-net: an empty network with its own loopback, for every command. bubblewrap ends without a
+# start when it cannot make one, and nothing here tries again without it.
 view=(
+  --unshare-net
   --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try
   --die-with-parent --new-session
   --clearenv "${settings[@]}"

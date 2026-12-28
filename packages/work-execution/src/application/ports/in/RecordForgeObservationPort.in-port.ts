@@ -64,6 +64,10 @@ export type RecordForgeObservationResult =
   | { readonly outcome: 'refused'; readonly reason: RecordForgeObservationRefusalReason };
 
 export interface RecordForgeObservationPort {
-  /** `request` is untrusted. */
+  /**
+   * `request` is untrusted. During a bare/full sync, a linked pull request that the forge answers
+   * `not-found` does not mark the sync `unavailable`; an explicit `--pr` request whose pull request
+   * is `not-found` returns `outcome: 'unavailable'` with problem `pull-request-not-found`.
+   */
   recordForgeObservation(request: RecordForgeObservationRequest): Promise<RecordForgeObservationResult>;
 }
