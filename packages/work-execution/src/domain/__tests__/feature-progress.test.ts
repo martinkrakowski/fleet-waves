@@ -547,4 +547,26 @@ describe('deriveFeatureProgress', () => {
     if (!result.ok) return;
     expect(result.progress.featureSets.map((r) => r.featureSetId)).toEqual(['alpha', 'beta', 'z']);
   });
+
+  it('shows only the selected projects, every project for null, and no row for an empty selection', () => {
+    const input = facts({
+      plans: [plan(), { ...plan({ id: 'other', title: 'Other' }), projectId: 'other-project' }],
+    });
+    const rowsFor = (options: Parameters<typeof deriveFeatureProgress>[4]) => {
+      const result = derive(input, { options });
+      if (!result.ok) throw new Error('unexpected refusal: ' + result.reason);
+      return result.progress.featureSets.map((row) => row.featureSetId);
+    };
+    expect(rowsFor({})).toEqual(['other', 'web']);
+    expect(rowsFor({ projectIds: null })).toEqual(['other', 'web']);
+    expect(rowsFor({ projectIds: ['other-project'] })).toEqual(['other']);
+    expect(rowsFor({ projectIds: [] })).toEqual([]);
+  });
+
+  it('refuses a project selection that is not a list of strings with hostile-facts', () => {
+    for (const projectIds of ['example-project', 5, { 0: PROJECT_ID, length: 1 }, [PROJECT_ID, 7], [null]]) {
+      const options = { projectIds } as unknown as Parameters<typeof deriveFeatureProgress>[4];
+      expect(reasonOf(derive(facts(), { options }))).toBe('hostile-facts');
+    }
+  });
 });

@@ -125,11 +125,44 @@ describe("parseReaperFindingsEnvelope", () => {
     ["array-like findings", envelope({ ...RESULT, findings: { 0: FINDING, length: 1 } })],
     ["a reason on a readable store", envelope({ ...RESULT, reason: "malformed" })],
     ["an extra result key", envelope({ ...RESULT, extra: 1 })],
+    ["a summary and another extra key", envelope({ ...RESULT, summary: null, extra: 1 })],
     ["an array result", envelope([])],
     ["a missing result", { operationId: "op-1", code: "OK" }],
     ["unparsed text", "{"],
   ])("refuses %s", (_name, value) => {
     expect(parseReaperFindingsEnvelope(value)).toBeNull();
+  });
+
+  it("reads the findings with and without a summary", () => {
+    const readable = {
+      store: "readable",
+      findings: [FINDING],
+      total: 1,
+      truncated: false,
+    };
+    const unreadable = {
+      store: "unreadable",
+      findings: [],
+      total: 0,
+      truncated: false,
+      reason: "malformed",
+    };
+    const summaries = [
+      {
+        openMergedWorktreeCount: 2,
+        openDiskPressureCount: 1,
+        removed24h: { count: 3, unresolvedCount: 1 },
+      },
+      null,
+      "not a summary",
+      { openMergedWorktreeCount: -1 },
+    ];
+    for (const summary of summaries) {
+      expect(parseReaperFindingsEnvelope(envelope({ ...RESULT, summary }))).toEqual(readable);
+      expect(parseReaperFindingsEnvelope(envelope({ ...UNREADABLE, summary }))).toEqual(unreadable);
+    }
+    expect(parseReaperFindingsEnvelope(envelope(RESULT))).toEqual(readable);
+    expect(parseReaperFindingsEnvelope(envelope(UNREADABLE))).toEqual(unreadable);
   });
 
   it("accepts an operation id at the length limit", () => {
@@ -176,6 +209,8 @@ describe("parseReaperFindingsEnvelope", () => {
     ["findings", { findings: [FINDING] }],
     ["a total", { total: 1 }],
     ["a truncated flag", { truncated: true }],
+    ["an extra result key", { extra: 1 }],
+    ["a summary and another extra key", { summary: null, extra: 1 }],
   ])("refuses an unreadable store with %s", (_name, change) => {
     const value = JSON.parse(JSON.stringify(envelope({ ...UNREADABLE, ...change })));
     expect(parseReaperFindingsEnvelope(value)).toBeNull();

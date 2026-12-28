@@ -99,12 +99,14 @@ import {
   ExecutionJournalAdapter,
   ExecutionObservationAdapter,
   ExecutionRunnerAdapter,
+  type ExecutionRunnerPort,
   ForgeActionAdapter,
   MergeGrantAdapter,
   MergeRecordRepositoryAdapter,
   ForgeReadAdapter,
   GhForgeMergeReadAdapter,
   GhReviewThreadHelperAdapter,
+  type RecordForgeObservationPort,
   type ReviewThreadHelperPort,
   InspectAttemptUseCase,
   BriefReadRepositoryAdapter,
@@ -942,6 +944,8 @@ export interface FleetCliRuntime {
     /** The monthly spend ledger: the change cost report reads it and the spend group clears its markers. */
     readonly spendLedger: Pick<SpendLedgerPort, 'readMonth' | 'listPending' | 'clearPending'>;
     readonly mergeRecordRepository: MergeRecordRepositoryAdapter;
+    /** The forge observation sync behind `forge sync`; absent in a runtime without a forge. */
+    readonly recordForgeObservation?: RecordForgeObservationPort;
     readonly workspace: WorkspaceAdapter;
     /** Reads and reverse-applies saved worktree patches on the attempt's recorded host. */
     readonly savedEdits: WorktreeRecreateAdapter;
@@ -952,6 +956,13 @@ export interface FleetCliRuntime {
     readonly runner: ExecutionRunnerAdapter;
     /** H9b1: resolves the runner for an attempt's recorded host. */
     readonly runnerForAttempt: RunnerForAttemptAdapter;
+    /**
+     * The agy runner of the installation's agy lane-runner host: the runner the
+     * dispatch uses for an agy seat. The body of a detached agy job starts its
+     * own lane through this one; the recorded-attempt resolver refuses the agy
+     * kind, so it can never name it.
+     */
+    readonly agyRunner?: ExecutionRunnerPort;
     /**
      * The installation's selected lane-runner host (v2 mode); undefined for
      * a v1 or absent installation, which keeps the adapter in legacy mode.
@@ -2487,6 +2498,8 @@ export function createFleetCliRuntime(options?: FleetCliRuntimeOptions): FleetCl
     evidence,
     execution: {
       ...execution,
+      /** The agy runner of the agy lane-runner host; undefined without one. */
+      ...(agyRunner !== undefined ? { agyRunner } : {}),
       authorBrief,
       admitBrief,
       reportAdmissionBacklog,

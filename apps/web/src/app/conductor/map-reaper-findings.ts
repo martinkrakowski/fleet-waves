@@ -69,6 +69,7 @@ const ISO_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d
 const ENVELOPE_KEYS = ["operationId", "code", "result"];
 const RESULT_KEYS = ["outcome", "store", "findings", "total", "truncated"];
 const UNREADABLE_KEYS = [...RESULT_KEYS, "reason"];
+const SUMMARY_KEY = "summary";
 const FINDING_KEYS = [
   "findingId",
   "kind",
@@ -94,6 +95,14 @@ function exactRecord(
     return null;
   }
   return value as Record<string, unknown>;
+}
+
+/** A result record with exactly `keys`, plus the one optional summary key. */
+function resultRecord(
+  value: unknown,
+  keys: readonly string[],
+): Record<string, unknown> | null {
+  return exactRecord(value, keys) ?? exactRecord(value, [...keys, SUMMARY_KEY]);
 }
 
 function isOneOf<T extends string>(value: unknown, allowed: readonly T[]): value is T {
@@ -177,7 +186,7 @@ function parseFindings(value: unknown): ReaperFindingRecord[] | null {
 
 /** An unreadable store lists nothing and says why; it is never an empty list. */
 function parseUnreadable(value: unknown): ReaperFindingsView | null {
-  const result = exactRecord(value, UNREADABLE_KEYS);
+  const result = resultRecord(value, UNREADABLE_KEYS);
   if (result === null || result.outcome !== "listed" || result.store !== "unreadable") {
     return null;
   }
@@ -192,7 +201,7 @@ function parseUnreadable(value: unknown): ReaperFindingsView | null {
 }
 
 function parseReadable(value: unknown): ReaperFindingsView | null {
-  const result = exactRecord(value, RESULT_KEYS);
+  const result = resultRecord(value, RESULT_KEYS);
   if (result === null || result.outcome !== "listed" || result.store !== "readable") {
     return null;
   }

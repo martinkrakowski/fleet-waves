@@ -29,6 +29,16 @@ export interface ResolvePlanDecisionRequest {
   readonly planRevision: number;
 }
 
+/** One forge observation of an unmerged pull request; a merge is told by its merge record, never here. */
+export interface ObservePullRequestItemRequest {
+  readonly projectId: string;
+  readonly repository: string;
+  readonly number: number;
+  readonly state: 'open' | 'closed';
+  /** The instant of the observation; an item never moves on one older than its last change. */
+  readonly observedAtIso: string;
+}
+
 export type OwnerItemsWriteRefusalCode = 'not-configured' | 'unreadable' | 'refused';
 
 export type OpenDecisionItemResult =
@@ -47,4 +57,9 @@ export interface OwnerItemsWritePort {
   openDecisionItem(request: OpenDecisionItemRequest): Promise<OpenDecisionItemResult>;
   /** Resolve the decision's owner item; `not-found` means there was never an item. */
   resolvePlanDecision(request: ResolvePlanDecisionRequest): Promise<ResolvePlanDecisionResult>;
+  /**
+   * Close the pull request's merge item on `closed` (`pr-closed`), or reopen it on a later `open`; the
+   * item keeps its key and history. `not-found` means nobody waits for this pull request.
+   */
+  observePullRequest?(request: ObservePullRequestItemRequest): Promise<ResolvePlanDecisionResult>;
 }
