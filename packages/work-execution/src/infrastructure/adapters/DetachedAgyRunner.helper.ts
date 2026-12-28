@@ -10,7 +10,8 @@
  * copy and would remove it. Nothing uses the class yet, on purpose.
  *
  * The job's time limit is the request's own minus `reserveSeconds`, at least
- * sixty seconds, so the checks after the run stay inside the limit; the hard
+ * sixty seconds but never more than the request's own, so the checks after the
+ * run stay inside the limit whenever it leaves room for them; the hard
  * limit the job may be killed at is the request's own plus a slack of ten
  * minutes. Both travel on the start input: the request text carries the time
  * limit alone, because the job request's schema is exact.
@@ -98,7 +99,10 @@ export interface DetachedAgyRunnerOptions {
   readonly startsJobs: boolean;
   /** Seconds taken out of the request's time limit for the checks after the run. */
   readonly reserveSeconds: number;
-  /** How long a stop reads the job every second before it gives up. */
+  /**
+   * How long a stop reads the job every second before it gives up. Never longer than the longest settle time
+   * plus one guard check; a value that is negative or not finite means one read and no wait.
+   */
   readonly stopWaitSeconds: number;
   /** The recorded attempt; its dispatch revision and worktree path. */
   readonly resolveAttempt?: (
@@ -115,6 +119,9 @@ const MIN_JOB_SECONDS = 60;
 
 /** Slack the hard limit adds to the request's limit, in seconds. */
 const HARD_LIMIT_SLACK_SECONDS = 600;
+
+/** The longest wait of a stop: a settle time of an hour, one guard check of two minutes and ten seconds. */
+const MAX_STOP_WAIT_SECONDS = 3730;
 
 /** The pause between two reads of a stopping job. */
 const STOP_POLL_SECONDS = 1;
@@ -206,9 +213,12 @@ export class DetachedAgyRunner implements ExecutionRunnerPort {
     if (id === null) {
       return { outcome: "refused", reason: BAD_ATTEMPT_REASON };
     }
-    const timeLimitSeconds = Math.max(
-      MIN_JOB_SECONDS,
-      request.timeLimitSeconds - this.options.reserveSeconds,
+    const timeLimitSeconds = Math.min(
+      request.timeLimitSeconds,
+      Math.max(
+        MIN_JOB_SECONDS,
+        request.timeLimitSeconds - this.options.reserveSeconds,
+      ),
     );
     const jobRequest = {
       hostName: this.options.hostName,
@@ -508,7 +518,8 @@ export class DetachedAgyRunner implements ExecutionRunnerPort {
   private async awaitJobEnd(
     job: AgyLaneJobSelector,
   ): Promise<AgyLaneJobReadResult> {
-    const deadline = this.nowMs() + this.options.stopWaitSeconds * 1000;
+    const deadline =
+      this.nowMs() + stopWaitSecondsOf(this.options.stopWaitSeconds) * 1000;
     for (;;) {
       const read = await this.options.jobs.readAgyLaneJob(job);
       if (read.outcome === "running" || read.outcome === "unknown") {
@@ -624,6 +635,13 @@ function dispatchStillOpen(
   );
 }
 
+/** The seconds a stop may wait: a wait that is negative or not finite is none, a longer one is cut to the maximum. */
+function stopWaitSecondsOf(value: number): number {
+  return Number.isFinite(value) && value > 0
+    ? Math.min(value, MAX_STOP_WAIT_SECONDS)
+    : 0;
+}
+
 function isPositiveWholeSeconds(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0;
 }
@@ -686,6 +704,10 @@ function jobStartFields(
   return {
     ...fields,
     ...(request.runId === undefined ? {} : { runId: request.runId }),
+    // The job checks its own directory against the attempt and this number.
+    ...(request.dispatchRevision === undefined
+      ? {}
+      : { dispatchRevision: request.dispatchRevision }),
     ...(request.agent === undefined ? {} : { agent: request.agent }),
     ...(request.model === undefined ? {} : { model: request.model }),
     ...(request.variant === undefined ? {} : { variant: request.variant }),

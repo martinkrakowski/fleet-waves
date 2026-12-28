@@ -402,6 +402,7 @@ describe("loadConductor", () => {
         total: 0,
         truncated: false,
         reason: "unreadable",
+        summary: null,
       });
     }
   });
@@ -448,6 +449,7 @@ describe("loadConductor", () => {
         findings: [FINDING],
         total: 1,
         truncated: false,
+        summary: null,
       });
     }
   });

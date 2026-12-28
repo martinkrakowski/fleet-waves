@@ -1,5 +1,12 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { parseReaperFindingsEnvelope } from "./map-reaper-findings";
+import {
+  parseReaperFindingsEnvelope,
+  type ReaperFindingsView,
+  type ReaperSummaryView,
+} from "./map-reaper-findings";
+import { ReaperFindingsPanel } from "./components/reaper-findings-panel";
 
 const FINDING = {
   findingId: "01ARZ3NDEKTSV4RRFFQ69G5FAV",
@@ -52,6 +59,49 @@ function withoutKey(record: Record<string, unknown>, key: string): unknown {
   return copy;
 }
 
+/** The rendered findings panel, as the page would render it. */
+function renderPanel(findings: ReaperFindingsView): string {
+  return renderToStaticMarkup(createElement(ReaperFindingsPanel, { findings }));
+}
+
+/** The summary group of the rendered panel, its badges and its note. */
+function summaryRegion(html: string): string {
+  const match = html.match(
+    /<div[^>]*aria-label="Reaper summary"[^>]*>([\s\S]*?)<\/div>/,
+  );
+  return match === null ? "" : match[1];
+}
+
+/** The text of every summary badge in the rendered panel. */
+function badgeTexts(html: string): string[] {
+  return [
+    ...html.matchAll(/<span class="[^"]*badge[^"]*">([^<]*)<\/span>/g),
+  ].map((match) => match[1]);
+}
+
+/** The visible text of the rendered markup, without its attributes. */
+function visibleText(html: string): string {
+  return html.replace(/<[^>]*>/g, " ");
+}
+
+/** A readable store, as the parser reads it, or a failure of the test. */
+function readableView(result: unknown): ReaperFindingsView {
+  const view = parseReaperFindingsEnvelope(envelope(result));
+  if (view === null || view.store !== "readable") {
+    throw new Error("the findings envelope did not parse as a readable store");
+  }
+  return view;
+}
+
+/** An unreadable store, as the parser reads it, or a failure of the test. */
+function unreadableView(result: unknown): ReaperFindingsView {
+  const view = parseReaperFindingsEnvelope(envelope(result));
+  if (view === null || view.store !== "unreadable") {
+    throw new Error("the findings envelope did not parse as an unreadable store");
+  }
+  return view;
+}
+
 describe("parseReaperFindingsEnvelope", () => {
   it("returns the listed findings of a readable store", () => {
     expect(parseReaperFindingsEnvelope(envelope(RESULT))).toEqual({
@@ -59,6 +109,7 @@ describe("parseReaperFindingsEnvelope", () => {
       findings: [FINDING],
       total: 1,
       truncated: false,
+      summary: null,
     });
   });
 
@@ -139,6 +190,7 @@ describe("parseReaperFindingsEnvelope", () => {
       findings: [FINDING],
       total: 1,
       truncated: false,
+      summary: null,
     };
     const unreadable = {
       store: "unreadable",
@@ -146,20 +198,27 @@ describe("parseReaperFindingsEnvelope", () => {
       total: 0,
       truncated: false,
       reason: "malformed",
+      summary: null,
     };
-    const summaries = [
-      {
-        openMergedWorktreeCount: 2,
-        openDiskPressureCount: 1,
-        removed24h: { count: 3, unresolvedCount: 1 },
-      },
-      null,
-      "not a summary",
-      { openMergedWorktreeCount: -1 },
+    const summary = {
+      openMergedWorktreeCount: 2,
+      openDiskPressureCount: 1,
+      removed24h: { count: 3, unresolvedCount: 1 },
+    };
+    const cases: [unknown, ReaperSummaryView | null][] = [
+      [summary, summary],
+      [null, null],
+      ["not a summary", null],
+      [{ openMergedWorktreeCount: -1 }, null],
     ];
-    for (const summary of summaries) {
-      expect(parseReaperFindingsEnvelope(envelope({ ...RESULT, summary }))).toEqual(readable);
-      expect(parseReaperFindingsEnvelope(envelope({ ...UNREADABLE, summary }))).toEqual(unreadable);
+    for (const [given, expected] of cases) {
+      expect(parseReaperFindingsEnvelope(envelope({ ...RESULT, summary: given }))).toEqual({
+        ...readable,
+        summary: expected,
+      });
+      expect(parseReaperFindingsEnvelope(envelope({ ...UNREADABLE, summary: given }))).toEqual(
+        unreadable,
+      );
     }
     expect(parseReaperFindingsEnvelope(envelope(RESULT))).toEqual(readable);
     expect(parseReaperFindingsEnvelope(envelope(UNREADABLE))).toEqual(unreadable);
@@ -172,6 +231,7 @@ describe("parseReaperFindingsEnvelope", () => {
       findings: [FINDING],
       total: 1,
       truncated: false,
+      summary: null,
     });
   });
 
@@ -191,8 +251,15 @@ describe("parseReaperFindingsEnvelope", () => {
       total: 0,
       truncated: false,
       reason: "malformed",
+      summary: null,
     });
-    expect(empty).toEqual({ store: "readable", findings: [], total: 0, truncated: false });
+    expect(empty).toEqual({
+      store: "readable",
+      findings: [],
+      total: 0,
+      truncated: false,
+      summary: null,
+    });
   });
 
   it.each(["unreadable", "unknown-version", "malformed", "oversized", "unsafe-subject"])(
@@ -214,5 +281,113 @@ describe("parseReaperFindingsEnvelope", () => {
   ])("refuses an unreadable store with %s", (_name, change) => {
     const value = JSON.parse(JSON.stringify(envelope({ ...UNREADABLE, ...change })));
     expect(parseReaperFindingsEnvelope(value)).toBeNull();
+  });
+});
+
+describe("ReaperFindingsPanel summary badges", () => {
+  it("shows the three summary counts as badges", () => {
+    const html = renderPanel(
+      readableView({
+        ...RESULT,
+        summary: {
+          openMergedWorktreeCount: 2,
+          openDiskPressureCount: 1,
+          removed24h: { count: 3, unresolvedCount: 1 },
+        },
+      }),
+    );
+    expect(badgeTexts(summaryRegion(html))).toEqual([
+      "open merged-worktree: 2",
+      "open disk-pressure: 1",
+      "removed in 24h: 3 (1 unresolved)",
+    ]);
+    expect(summaryRegion(html)).not.toContain("summary not read");
+  });
+
+  it("leaves the unresolved removals out when there are none", () => {
+    const html = renderPanel(
+      readableView({
+        ...RESULT,
+        summary: {
+          openMergedWorktreeCount: 2,
+          openDiskPressureCount: 1,
+          removed24h: { count: 3, unresolvedCount: 0 },
+        },
+      }),
+    );
+    expect(badgeTexts(summaryRegion(html))).toEqual([
+      "open merged-worktree: 2",
+      "open disk-pressure: 1",
+      "removed in 24h: 3",
+    ]);
+  });
+
+  it("shows no counts for a missing or malformed summary", () => {
+    const results: unknown[] = [
+      RESULT,
+      { ...RESULT, summary: null },
+      { ...RESULT, summary: "not a summary" },
+      { ...RESULT, summary: { openMergedWorktreeCount: -1 } },
+      {
+        ...RESULT,
+        summary: {
+          openMergedWorktreeCount: 1,
+          openDiskPressureCount: 1,
+          removed24h: { count: 1 },
+        },
+      },
+      {
+        ...RESULT,
+        summary: {
+          openMergedWorktreeCount: 1,
+          openDiskPressureCount: 1,
+          removed24h: { count: 1, unresolvedCount: 1, extra: 1 },
+        },
+      },
+      {
+        ...RESULT,
+        summary: {
+          openMergedWorktreeCount: 1.5,
+          openDiskPressureCount: 1,
+          removed24h: { count: 1, unresolvedCount: 0 },
+        },
+      },
+      {
+        ...RESULT,
+        summary: {
+          openMergedWorktreeCount: 1,
+          openDiskPressureCount: 1,
+          removed24h: { count: -1, unresolvedCount: 0 },
+        },
+      },
+      { ...RESULT, summary: [] },
+      {
+        ...RESULT,
+        summary: JSON.parse(
+          '{"__proto__":1,"openMergedWorktreeCount":2,"openDiskPressureCount":1,"removed24h":{"count":3,"unresolvedCount":1}}',
+        ),
+      },
+    ];
+    for (const result of results) {
+      const view = readableView(result);
+      expect(view.summary).toBeNull();
+      expect(view.findings).toHaveLength(1);
+      const html = renderPanel(view);
+      expect(badgeTexts(summaryRegion(html))).toEqual([]);
+      expect(summaryRegion(html)).toContain("summary not read");
+      // The findings themselves are still shown.
+      expect(html).toContain("leaked-slot");
+    }
+  });
+
+  it("never shows zero for an unread summary", () => {
+    const readable = readableView({ ...RESULT, summary: null });
+    const unreadable = unreadableView({ ...UNREADABLE, summary: null });
+    for (const view of [readable, unreadable]) {
+      const html = renderPanel(view);
+      expect(badgeTexts(summaryRegion(html))).toEqual([]);
+      expect(summaryRegion(html)).toContain("summary not read");
+      expect(visibleText(summaryRegion(html))).not.toMatch(/\d/);
+    }
   });
 });
