@@ -111,7 +111,8 @@ import { isAcceptanceSpecShellError } from '../../domain/value-objects/Acceptanc
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
-import type { LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
+import { CRASHED_START_GRACE_MINUTES } from '../ports/in/InspectLaneRunsPort.in-port.js';
+import type { LaneRunJournalAppendResult, LaneRunJournalPort } from '../ports/out/LaneRunJournalPort.out-port.js';
 import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.out-port.js';
 import type { ProjectProfileReadPort, ProjectProfileView } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
@@ -1150,7 +1151,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         fromBranch: entry.resume.fromBranch,
         fromHead: entry.resume.fromHead,
         composedHandover: entry.handoverBrief,
-        canonicalBriefDigest: deps.computeDigest(JSON.stringify(entry.request.brief)),
+        canonicalBriefDigest: deps.computeDigest(canonicalBriefJson(entry.request.brief)),
       },
       deps.computeDigest,
     );
@@ -1179,9 +1180,12 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       };
     }
     if (decision.decision === 'same-completed') {
-      return preflight.existingRun?.attemptIds[0] === request.attemptId
-        ? await this.startedAfterCompletion(request, preflight.existingRun)
-        : { outcome: 'refused', reason: 'idempotency-conflict' };
+      return await this.answerCompletedStart(request, preflight.existingRun);
+    }
+    // A run records its start-resume intent before itself, so a run read before the journal
+    // that holds no such intent was started by another request: another branch, head or payload.
+    if (decision.decision === 'new' && preflight.existingRun !== null) {
+      return { outcome: 'refused', reason: 'idempotency-conflict' };
     }
     const activeKey = decision.key;
     if (decision.decision === 'same-open' && preflight.existingRun?.attemptIds[0] === request.attemptId) {
@@ -1190,9 +1194,27 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         reasonCode: 'started',
         step: 'run',
       });
-      return closed ?? await this.startedAfterCompletion(request, preflight.existingRun);
+      return closed ?? await this.answerCompletedStart(request, preflight.existingRun);
     }
     return await this.advanceSalvageResume(entry, decision, activeKey, preflight.digests.requestDigest);
+  }
+
+  /**
+   * The answer to a start whose intent is closed as `completed`. The run was read before the
+   * journal, so an identical call may have created it in between: an absent one is read again.
+   */
+  private async answerCompletedStart(
+    request: StartLaneRunRequest,
+    knownRun: LaneRunRecord | null,
+  ): Promise<StartLaneRunResult> {
+    try {
+      const run = knownRun ?? await this.deps!.runRepo.get(request.runId);
+      return run?.attemptIds[0] === request.attemptId
+        ? await this.startedAfterCompletion(request, run)
+        : { outcome: 'refused', reason: 'idempotency-conflict' };
+    } catch {
+      return await this.recordIncomplete(request, 'run', 'journal-unknown');
+    }
   }
 
   /** Pre-read the run's entries and all 16 ordinals, then decide synchronously. */
@@ -1234,6 +1256,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   ): Promise<StartLaneRunResult> {
     const request = entry.request;
     let step: StartLaneRunStep = 'reserve';
+    let intentOpen = decision.decision === 'same-open';
     try {
       const validated = await this.validateStartPreconditions(request);
       if (!validated.ok) {
@@ -1273,6 +1296,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         if (intentFailure !== null) {
           return intentFailure;
         }
+        intentOpen = true;
       }
       return await this.finishSalvageAfterIntent({
         request,
@@ -1283,9 +1307,10 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         host,
         recordedHost: recordedHostOf(host),
         activeKey,
+        ownsSlot: decision.decision === 'new' || reserved.fresh,
       });
     } catch (error) {
-      if (decision.decision === 'new') {
+      if (!intentOpen) {
         throw error;
       }
       return await this.recordIncomplete(request, step, 'journal-unknown');
@@ -1353,41 +1378,89 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     return { ok: true, value: { seatIndex, seat, modelAssignment: assignmentOfSeat(request, seat) } };
   }
 
+  /** Append one entry of a start-resume key; the preflight has checked that the journal is wired. */
+  private async appendStartResumeEntry(
+    request: StartLaneRunRequest,
+    fields: Pick<LaneRunJournalEntryRecord, 'kind' | 'key' | 'mintedId' | 'outcome' | 'reasonCode'>,
+  ): Promise<LaneRunJournalAppendResult> {
+    const { runJournal, newEntryId } = this.deps!;
+    return await runJournal.append!({
+      version: 1,
+      entryId: newEntryId!(),
+      runId: request.runId,
+      recordedAtIso: request.nowIso,
+      ...{ mode: null, expectedRevision: null, detail: null, grantId: null, state: null },
+      ...fields,
+    });
+  }
+
   /** Step 9: open the start-resume intent, after the capacity reservation succeeded. */
   private async appendStartResumeIntent(
     request: StartLaneRunRequest,
     key: string,
     requestDigest: string,
   ): Promise<StartLaneRunResult | null> {
-    const deps = this.deps!;
     try {
-      const appended = await deps.runJournal.append!({
-        version: 1,
-        entryId: deps.newEntryId!(),
+      const appended = await this.appendStartResumeEntry(request, {
         kind: 'intent',
         key,
-        runId: request.runId,
-        recordedAtIso: request.nowIso,
-        mode: null,
-        expectedRevision: null,
         mintedId: 'req:' + requestDigest,
         outcome: null,
         reasonCode: null,
-        detail: null,
-        grantId: null,
-        state: null,
       });
       if (appended.outcome === 'appended') {
         return null;
       }
-      await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
-      if (appended.reason === 'duplicate-key') {
-        return { outcome: 'refused', reason: 'idempotency-conflict' };
-      }
-      return await this.recordIncomplete(request, 'reserve', 'journal-unknown');
+      return appended.reason === 'duplicate-key'
+        ? await this.answerTakenKey(request, key, requestDigest)
+        : await this.recordIncomplete(request, 'reserve', 'journal-unknown');
     } catch {
       return await this.recordIncomplete(request, 'reserve', 'journal-unknown');
     }
+  }
+
+  /**
+   * Another call opened the intent first. A slot is held per attempt id, so a call of this same
+   * run may be working in it: it is released only when another run's intent is still open, which
+   * bars every start of this run on the key. This very request, or a key closed meanwhile, is
+   * `incomplete` and the retry decides anew. A read that throws is the caller's `journal-unknown`.
+   */
+  private async answerTakenKey(
+    request: StartLaneRunRequest,
+    key: string,
+    requestDigest: string,
+  ): Promise<StartLaneRunResult> {
+    const deps = this.deps!;
+    const entries = await deps.runJournal.listForKey!(key);
+    const intent = entries.find((entry) => entry.kind === 'intent');
+    const sameRun = intent?.runId === request.runId;
+    const undecided = sameRun ? intent.mintedId === 'req:' + requestDigest : entries.length !== 1;
+    if (undecided) {
+      return await this.recordIncomplete(request, 'reserve', 'journal-unknown');
+    }
+    if (!sameRun) {
+      await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+    }
+    return { outcome: 'refused', reason: 'idempotency-conflict' };
+  }
+
+  /**
+   * Whether the open intent and the held slot still stand: an abandon or an identical call may have
+   * closed the one and released the other since they were read. Null when both do; otherwise
+   * `incomplete`, and the retry decides anew.
+   */
+  private async overtaken(
+    request: StartLaneRunRequest,
+    activeKey: string,
+    step: StartLaneRunStep,
+  ): Promise<StartLaneRunResult | null> {
+    if ((await this.heldReservationFor(request.attemptId)) === null) {
+      return await this.recordIncomplete(request, step, 'reservation-incomplete');
+    }
+    const entries = await this.deps!.runJournal.listForKey!(activeKey);
+    return entries.some((entry) => entry.kind === 'result')
+      ? await this.recordIncomplete(request, step, 'journal-unknown')
+      : null;
   }
 
   /**
@@ -1395,18 +1468,17 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
    * append is inside the guard, so an unexpected throw is `incomplete` with
    * `journal-unknown` instead of leaving the intent open without an answer.
    */
-  private async finishSalvageAfterIntent(
-    context: SalvageIntentContext,
-  ): Promise<StartLaneRunResult> {
-    const { request, entry, start, brief, seat, host, recordedHost, activeKey } = context;
+  private async finishSalvageAfterIntent(context: SalvageIntentContext): Promise<StartLaneRunResult> {
+    const { request, entry, start, brief, seat, host, recordedHost, activeKey, ownsSlot } = context;
     let step: StartLaneRunStep = 'worktree';
     try {
+      const overtaken = await this.overtaken(request, activeKey, step);
+      if (overtaken !== null) {
+        return overtaken;
+      }
       const clone = start.profile.clones[host.hostName];
       if (clone === undefined) {
-        return await this.closeRefusedAfterIntent(request, activeKey, 'worktree', {
-          outcome: 'refused',
-          reason: 'no-project-host',
-        });
+        return await this.recordIncomplete(request, 'worktree', 'no-clone-on-host');
       }
       const baseTip = await this.resolveWorktreeBaseTip(
         request,
@@ -1415,6 +1487,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         recordedHost,
         start.baseBranch,
         start.profile.repository,
+        ownsSlot,
       );
       if (baseTip.outcome === 'refused') {
         return baseTip.result.outcome === 'refused'
@@ -1428,9 +1501,19 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         clone.path,
         host.worktreePath,
         recordedHost,
+        ownsSlot,
       );
       if (checkout !== null) {
         return checkout;
+      }
+      // No brief is written over the one of an identical call that saved the attempt meanwhile.
+      const saved = await this.deps!.attemptRepo.findAttemptById(request.attemptId);
+      if (saved?.id !== start.attempt?.id || saved?.revision !== start.attempt?.revision) {
+        return await this.recordIncomplete(request, 'attempt', 'attempt-differs');
+      }
+      const changed = await this.overtaken(request, activeKey, step);
+      if (changed !== null) {
+        return changed;
       }
       step = 'brief';
       const briefRequest: PrepareBriefPackageUseCaseRequest = {
@@ -1444,7 +1527,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       };
       const prepared = await this.deps!.prepareBrief.prepareBriefPackage(briefRequest);
       if (prepared.outcome === 'rejected') {
-        return await this.recordRejectedBrief(request, prepared);
+        return await this.recordRejectedBrief(request, prepared, ownsSlot);
       }
       step = 'attempt';
       const attemptFailure = await this.persistSalvageAttempt(
@@ -1461,6 +1544,10 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         return attemptFailure;
       }
       step = 'run';
+      const abandoned = await this.overtaken(request, activeKey, step);
+      if (abandoned !== null) {
+        return abandoned;
+      }
       const runResult = await this.persistRun(
         request,
         start,
@@ -1500,6 +1587,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     clonePath: string,
     worktreePath: string,
     recordedHost: AttemptRunnerRecord,
+    ownsSlot: boolean,
   ): Promise<StartLaneRunResult | null> {
     let checkout: CheckoutExistingBranchWorktreeResult | undefined;
     try {
@@ -1524,6 +1612,10 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       checkout.reason === 'worktree-dirty' ||
       checkout.reason === 'branch-checked-out'
     ) {
+      if (!ownsSlot) {
+        // The call that opened the intent may be placing this very worktree now.
+        return await this.recordIncomplete(request, 'worktree', 'worktree-unknown');
+      }
       await this.deps!.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
       return await this.closeRefusedAfterIntent(request, activeKey, 'worktree', {
         outcome: 'refused',
@@ -1548,20 +1640,9 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     prepared: PreparedBriefPackage,
     recordedHost: AttemptRunnerRecord,
   ): Promise<StartLaneRunResult | null> {
-    const reservation = {
-      hostName: host.hostName,
-      hostKind: host.hostKind,
-      worktreePath: host.worktreePath,
-    };
     if (start.attempt !== null) {
-      return await this.reconcileExistingAttempt(
-        request,
-        start.attempt,
-        reservation,
-        prepared.briefDigest,
-        prepared.prosePath,
-        recordedHost,
-      );
+      const { briefDigest, prosePath } = prepared;
+      return await this.reconcileExistingAttempt(request, start.attempt, host, briefDigest, prosePath, recordedHost);
     }
     const record: AttemptRecord = {
       id: request.attemptId,
@@ -1589,37 +1670,30 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     return await this.saveAttemptRecord(request, record);
   }
 
-  /** Close an open intent with a final result; `incomplete journal-unknown` when the store refuses or throws. */
+  /**
+   * Close an open intent with a final result; `incomplete journal-unknown` when the store refuses or
+   * throws. An identical call that closed it with the same outcome first leaves nothing to do.
+   */
   private async closeStartResumeKey(
     request: StartLaneRunRequest,
     key: string,
     close: { readonly outcome: 'completed' | 'refused'; readonly reasonCode: string; readonly step: StartLaneRunStep },
   ): Promise<StartLaneRunResult | null> {
-    const deps = this.deps!;
     try {
-      if (deps.runJournal.append === undefined || deps.newEntryId === undefined) {
-        return await this.recordIncomplete(request, close.step, 'journal-unknown');
-      }
-      const appended = await deps.runJournal.append({
-        version: 1,
-        entryId: deps.newEntryId(),
+      const appended = await this.appendStartResumeEntry(request, {
         kind: 'result',
         key,
-        runId: request.runId,
-        recordedAtIso: request.nowIso,
-        mode: null,
-        expectedRevision: null,
         mintedId: null,
         outcome: close.outcome,
         reasonCode: close.reasonCode,
-        detail: null,
-        grantId: null,
-        state: null,
       });
-      if (appended.outcome !== 'appended') {
-        return await this.recordIncomplete(request, close.step, 'journal-unknown');
+      if (appended.outcome === 'appended') {
+        return null;
       }
-      return null;
+      const entries = await this.deps!.runJournal.listForKey!(key);
+      return entries.some((entry) => entry.kind === 'result' && entry.outcome === close.outcome)
+        ? null
+        : await this.recordIncomplete(request, close.step, 'journal-unknown');
     } catch {
       return await this.recordIncomplete(request, close.step, 'journal-unknown');
     }
@@ -1642,7 +1716,12 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     );
   }
 
-  /** Step 15: close on a `refused` outcome only when an intent is already open. */
+  /**
+   * Step 15: close on a `refused` outcome only when an intent is already open. A refused reserve
+   * writes nothing: an identical call may just have taken the slot. A slot still held is released with
+   * the close once its reservation is past the crashed-start grace; before that its call may be at
+   * work, so both stay as they are and a later retry settles them.
+   */
   private async refuseAfterIntent(
     request: StartLaneRunRequest,
     activeKey: string,
@@ -1650,8 +1729,25 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     step: StartLaneRunStep,
     result: StartLaneRunResult,
   ): Promise<StartLaneRunResult> {
-    if (decision.decision !== 'same-open' || result.outcome !== 'refused') {
+    if (result.outcome === 'started') {
+      // The run appeared after the journal was read. Only a fresh read tells whether this very
+      // request or a changed one started it, so the retry answers.
+      return await this.recordIncomplete(request, step, 'journal-unknown');
+    }
+    if (
+      decision.decision !== 'same-open' ||
+      result.outcome !== 'refused' ||
+      result.reason === 'reserve-refused'
+    ) {
       return result;
+    }
+    const held = await this.heldReservationFor(request.attemptId);
+    if (held !== null) {
+      const heldMs = Date.parse(request.nowIso) - Date.parse(held.reservedAtIso);
+      if (!(heldMs > CRASHED_START_GRACE_MINUTES * 60_000)) {
+        return await this.recordIncomplete(request, step, 'journal-unknown');
+      }
+      await this.deps!.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
     }
     return await this.closeRefusedAfterIntent(request, activeKey, step, result);
   }
@@ -2223,6 +2319,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       Awaited<ReturnType<PrepareBriefPackagePort['prepareBriefPackage']>>,
       { readonly outcome: 'rejected' }
     >,
+    ownsSlot = true,
   ): Promise<StartLaneRunResult> {
     const rejected = await this.recordIncomplete(
       request,
@@ -2237,7 +2334,11 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     // The release is fenced on the attempt: it runs only when a reservation
     // is still held for exactly this attempt, and it is keyed by that id, so
     // another attempt's reservation is never touched. With none held it is a
-    // no-op (a concurrent release or abandon got there first).
+    // no-op (a concurrent release or abandon got there first). A resumed start that found
+    // the slot already held keeps it: an identical call may be working in it.
+    if (!ownsSlot) {
+      return rejected;
+    }
     try {
       const held = await this.heldReservationFor(request.attemptId);
       if (held !== null && held.attemptId === request.attemptId && held.held) {
@@ -2595,6 +2696,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     recordedHost: AttemptRunnerRecord,
     baseBranch: BaseBranchValue,
     expectedRepository: string,
+    ownsSlot = true,
   ): Promise<
     | { readonly outcome: 'tip'; readonly tip: string }
     | { readonly outcome: 'refused'; readonly result: StartLaneRunResult }
@@ -2621,7 +2723,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (resolved.outcome === 'resolved') {
       return { outcome: 'tip', tip: resolved.tip };
     }
-    if (resolved.outcome === 'missing') {
+    if (resolved.outcome === 'missing' && ownsSlot) {
       await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
       return {
         outcome: 'refused',
@@ -2649,7 +2751,10 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     request: StartLaneRunRequest,
     seat: ReserveSeatRef,
     { attempt, projectScope }: ValidatedStart,
-  ): Promise<{ readonly ok: true; readonly host: StartReservedHost } | { readonly ok: false; readonly result: StartLaneRunResult }> {
+  ): Promise<
+    | { readonly ok: true; readonly host: StartReservedHost; readonly fresh: boolean }
+    | { readonly ok: false; readonly result: StartLaneRunResult }
+  > {
     // A saved first attempt is bound to its host's worktree: before ANY reserve, on every retry,
     // a saved attempt whose host is not eligible refuses without reserving.
     const savedHost = savedAttemptHostOf(attempt);
@@ -2680,7 +2785,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if ((host.transport === 'ssh' && sshAlias === null) || (host.hostKind === 'opencode' && host.port === null)) {
       return { ok: false, result: await this.releaseAsIncomplete(request) };
     }
-    return { ok: true, host: { ...host, sshAlias } };
+    return { ok: true, host: { ...host, sshAlias }, fresh: settled.held === null };
   }
 
   /**
@@ -3044,6 +3149,21 @@ interface SalvageIntentContext {
   readonly host: StartReservedHost;
   readonly recordedHost: AttemptRunnerRecord;
   readonly activeKey: string;
+  /**
+   * Whether no other call can be working in the slot: this call opened the intent or reserved the
+   * slot itself. A retry that found both already there cannot tell a dead call from one still at
+   * work, so it never releases the slot; an abandon does.
+   */
+  readonly ownsSlot: boolean;
+}
+
+/** The brief as JSON with its object keys sorted: the order they were written in is no change of the request. */
+function canonicalBriefJson(brief: unknown): string {
+  return JSON.stringify(brief, (_key, value: unknown) =>
+    typeof value === 'object' && value !== null && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([left], [right]) => (left < right ? -1 : 1)))
+      : value,
+  );
 }
 
 /**
@@ -3055,35 +3175,20 @@ function openStartResumeIntentRunId(
   runEntries: readonly LaneRunJournalEntryRecord[],
   entriesForKey: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]>,
 ): string | null {
-  const grouped = new Map<string, LaneRunJournalEntryRecord[]>();
-  for (const entry of runEntries) {
-    if (entry.key === null) {
-      continue;
-    }
-    grouped.set(entry.key, [...(grouped.get(entry.key) ?? []), entry]);
-  }
-  for (const [key, entries] of entriesForKey) {
-    grouped.set(key, [...(grouped.get(key) ?? []), ...entries]);
-  }
-  for (const entries of grouped.values()) {
-    let openRunId: string | null = null;
-    let closed = false;
-    for (const entry of entries) {
-      if (
-        entry.kind === 'intent' &&
-        entry.key !== null &&
-        parseLaneRunKey(entry.key)?.kind === 'start-resume'
-      ) {
-        openRunId = typeof entry.runId === 'string' ? entry.runId : null;
-      } else if (entry.kind === 'result' && entry.outcome !== 'ambiguous' && entry.outcome !== 'uncertain') {
-        closed = true;
-      }
-    }
-    if (openRunId !== null && !closed) {
-      return openRunId;
-    }
-  }
-  return null;
+  const entries = [...runEntries, ...[...entriesForKey.values()].flat()];
+  const closedKeys = new Set(
+    entries
+      .filter((entry) => entry.kind === 'result' && entry.outcome !== 'ambiguous' && entry.outcome !== 'uncertain')
+      .map((entry) => entry.key),
+  );
+  const open = entries.find(
+    (entry) =>
+      entry.kind === 'intent' &&
+      entry.key !== null &&
+      !closedKeys.has(entry.key) &&
+      parseLaneRunKey(entry.key)?.kind === 'start-resume',
+  );
+  return open?.runId ?? null;
 }
 
 /** The host a start's reservation names. */
