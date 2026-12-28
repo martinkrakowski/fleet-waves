@@ -265,7 +265,8 @@ function takeFrame(session: StreamSession, event: LiveStreamEvent): void {
 
 function openSource(session: StreamSession): void {
   const url = buildTailStreamUrl(session.targets, session.cursor);
-  if (url === null || typeof EventSource === "undefined") {
+  const sessionId = readStoredWebSessionId();
+  if (url === null || (sessionId === null && typeof EventSource === "undefined")) {
     // Nothing can be opened, so nothing may read as connecting.
     apply(session, { type: "stream-dropped" });
     return;
@@ -282,7 +283,7 @@ function openSource(session: StreamSession): void {
   inner = openLiveStream({
     url,
     // Every reopen and visibility return re-reads the stored id.
-    sessionId: readStoredWebSessionId(),
+    sessionId,
     events: ["tail", "control"],
     onEvent: (event) => whileCurrent(() => takeFrame(session, event)),
     onOpen: () => whileCurrent(() => apply(session, { type: "open" })),

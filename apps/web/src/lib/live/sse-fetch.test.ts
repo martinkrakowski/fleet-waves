@@ -377,6 +377,25 @@ describe("openLiveStream hostile frame input", () => {
     }
   });
 
+  it("ends on an unterminated oversized line", async () => {
+    for (const line of [
+      `data: ${"a".repeat(MAX_SSE_DATA_BYTES + 1)}`,
+      `: ${"x".repeat(MAX_SSE_OTHER_BYTES)}`,
+    ]) {
+      const log = collect();
+      openLiveStream(
+        log.options({
+          url: "/live/tail?attemptId=a",
+          sessionId: "web-1",
+          fetchImpl: async () => responseStream([line]),
+        }),
+      );
+      await settle();
+      expect(log.failures).toEqual(["dropped"]);
+      expect(log.events).toEqual([]);
+    }
+  });
+
   it("accepts a frame at the exact data bound and emits its data", async () => {
     const data = "a".repeat(MAX_SSE_DATA_BYTES);
     const log = collect();

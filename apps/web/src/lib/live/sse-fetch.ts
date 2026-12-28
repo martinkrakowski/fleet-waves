@@ -61,6 +61,18 @@ interface FrameReader {
 }
 
 const encoder = new TextEncoder();
+const DATA_LINE_PREFIX = "data:";
+const MAX_DATA_LINE_BYTES = MAX_SSE_DATA_BYTES + "data: ".length;
+
+function incompleteLineLimit(line: string): number {
+  if (line.startsWith(DATA_LINE_PREFIX)) {
+    return MAX_DATA_LINE_BYTES;
+  }
+  if (line.length <= "data".length && "data".startsWith(line)) {
+    return MAX_DATA_LINE_BYTES;
+  }
+  return MAX_SSE_OTHER_BYTES;
+}
 
 function emptyFrame(lastEventId: string): Frame {
   return {
@@ -86,6 +98,7 @@ function createFrameReader(
 ): FrameReader {
   let lastEventId = "";
   let pending = "";
+  let pendingBytes = 0;
   let skipLeadingLf = false;
   let frame = emptyFrame(lastEventId);
 
@@ -154,7 +167,9 @@ function createFrameReader(
         }
       }
       pending += text;
+      pendingBytes += encoder.encode(text).byteLength;
       let start = 0;
+      let consumedBytes = 0;
       for (;;) {
         const lf = pending.indexOf("\n", start);
         const cr = pending.indexOf("\r", start);
@@ -169,6 +184,7 @@ function createFrameReader(
           skipLeadingLf = true;
         }
         const line = pending.slice(start, end);
+        consumedBytes += encoder.encode(pending.slice(start, next)).byteLength;
         start = next;
         if (line.length === 0) {
           dispatch();
@@ -176,7 +192,13 @@ function createFrameReader(
           return false;
         }
       }
-      pending = pending.slice(start);
+      const rest = pending.slice(start);
+      const restBytes = pendingBytes - consumedBytes;
+      if (restBytes > incompleteLineLimit(rest)) {
+        return false;
+      }
+      pending = rest;
+      pendingBytes = restBytes;
       return true;
     },
   };
@@ -251,6 +273,10 @@ function openWithEventSource(
   onEvent: (event: LiveStreamEvent) => void,
   onFailure: (reason: LiveStreamFailure) => void,
 ): void {
+  if (typeof EventSource === "undefined") {
+    onFailure("dropped");
+    return;
+  }
   const source = new EventSource(options.url);
   setInnerClose(() => source.close());
   const listener = (incoming: Event): void => {

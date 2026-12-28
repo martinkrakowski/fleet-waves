@@ -18,6 +18,7 @@ import { Button, Card, CardBody, CardHeader, RouteChip, Switch } from "@fleet/ui
 import {
   openLiveStream,
   type LiveStreamEvent,
+  type LiveStreamFailure,
   type LiveStreamHandle,
 } from "../../../lib/live/sse-fetch";
 import { readStoredWebSessionId } from "../../../lib/web-session";
@@ -96,9 +97,14 @@ export function LiveTailPane({
       (timer) => window.clearTimeout(timer),
     );
     let inner: LiveStreamHandle | null = null;
+    let onVisibilityChange: (() => void) | null = null;
     const source: LiveStreamHandle = {
       close: () => {
         retrySchedule.cancel();
+        if (onVisibilityChange !== null) {
+          document.removeEventListener("visibilitychange", onVisibilityChange);
+          onVisibilityChange = null;
+        }
         inner?.close();
         inner = null;
       },
@@ -167,36 +173,101 @@ export function LiveTailPane({
       }
       takeEvent(parsed.frame);
     };
-    const openStream = (): void => {
-      const url = buildTailStreamUrl([attemptId], cursor);
-      if (url === null || typeof EventSource === "undefined") {
+    const handleOpen = (): void => {
+      // A source that comes back after a drop counts only once it is reopened.
+      if (dropped) {
+        dispatch({ type: "reopened" });
+        dropped = false;
+      }
+      retrySchedule.opened();
+      dispatch({ type: "open" });
+      publish();
+    };
+    const handleFailure = (reason: LiveStreamFailure): void => {
+      inner = null;
+      dropped = true;
+      dispatch({ type: "stream-dropped" });
+      publish();
+      if (reason === "dropped") {
+        retrySchedule.failed(openStream);
+      }
+    };
+    function openStream(): void {
+      const sessionId = readStoredWebSessionId();
+      const url =
+        cursor === null
+          ? buildTailStreamUrl([attemptId])
+          : buildTailStreamUrl([attemptId], cursor);
+      if (url === null) {
         return;
       }
-      inner = openLiveStream({
+      if (sessionId === null) {
+        if (typeof EventSource === "undefined") {
+          return;
+        }
+        const eventSource = new EventSource(url);
+        const listener = (event: Event): void => {
+          const message = event as MessageEvent<string>;
+          onFrame({
+            type: event.type,
+            data: message.data,
+            lastEventId:
+              typeof message.lastEventId === "string"
+                ? message.lastEventId
+                : "",
+          });
+        };
+        eventSource.addEventListener("tail", listener);
+        eventSource.addEventListener("control", listener);
+        eventSource.onopen = handleOpen;
+        eventSource.onerror = () => {
+          eventSource.close();
+          handleFailure("dropped");
+        };
+        inner = {
+          close: () => {
+            eventSource.onopen = null;
+            eventSource.onerror = null;
+            eventSource.close();
+          },
+        };
+        return;
+      }
+      let live: LiveStreamHandle | null = null;
+      inner = { close: () => live?.close() };
+      live = openLiveStream({
         url,
-        sessionId: readStoredWebSessionId(),
+        sessionId,
         events: ["tail", "control"],
         onEvent: onFrame,
-        onOpen: () => {
-          // A source that comes back after a drop counts only once it is reopened.
-          if (dropped) {
-            dispatch({ type: "reopened" });
-            dropped = false;
-          }
-          dispatch({ type: "open" });
-          publish();
-        },
-        onFailure: (reason) => {
-          inner = null;
+        onOpen: handleOpen,
+        onFailure: handleFailure,
+      });
+    }
+
+    const closeCurrent = (): void => {
+      inner?.close();
+      inner = null;
+    };
+    onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") {
+        retrySchedule.cancel();
+        if (inner !== null) {
+          closeCurrent();
           dropped = true;
           dispatch({ type: "stream-dropped" });
           publish();
-          if (reason === "dropped") {
-            retrySchedule.failed(openStream);
-          }
-        },
-      });
+        }
+        return;
+      }
+      if (session.current.stream.phase === "ended") {
+        return;
+      }
+      retrySchedule.cancel();
+      closeCurrent();
+      openStream();
     };
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     openStream();
 

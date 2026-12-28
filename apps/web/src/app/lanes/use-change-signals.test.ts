@@ -398,6 +398,26 @@ describe("change-signal stored session", () => {
     expect(effectHarness.refresh).toHaveBeenCalledTimes(1);
   });
 
+  it("sends the stored session in the header when EventSource is unavailable", async () => {
+    store("web-1");
+    vi.stubGlobal("EventSource", undefined);
+    const opened = stream();
+    const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+      async () => opened.response,
+    );
+    vi.stubGlobal("fetch", fetchImpl);
+    useChangeSignals();
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl.mock.calls[0]?.[1]).toMatchObject({
+      headers: { [WEB_SESSION_HEADER]: "web-1" },
+    });
+    opened.push('event: change\ndata: {"seq":1,"kind":"resync","id":null}\n\n');
+    await settle();
+    vi.advanceTimersByTime(0);
+    expect(effectHarness.refresh).toHaveBeenCalledTimes(1);
+  });
+
   it("does not retry after an unauthenticated answer", async () => {
     store("web-1");
     const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(

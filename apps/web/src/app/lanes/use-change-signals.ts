@@ -146,7 +146,7 @@ export function useChangeSignals(options?: unknown): void {
   const kindsKey =
     resolved.kinds === undefined ? null : JSON.stringify(resolved.kinds);
   useEffect(() => {
-    if (!enabled || typeof EventSource === "undefined") {
+    if (!enabled) {
       return;
     }
     const kinds =
@@ -184,6 +184,9 @@ export function useChangeSignals(options?: unknown): void {
       // Re-read the stored id on every subscription, including when the tab is
       // shown again, so a new or ended session takes effect without a reload.
       const sessionId = readStoredWebSessionId();
+      if (sessionId === null && typeof EventSource === "undefined") {
+        return;
+      }
       let inner: LiveStreamHandle | null = null;
       const handle: LiveStreamHandle = { close: () => inner?.close() };
       source = handle;
