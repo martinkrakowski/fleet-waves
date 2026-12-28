@@ -1,9 +1,12 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { WEB_SESSION_HEADER, WEB_SESSION_STORAGE_KEY } from "../../lib/web-session";
 
 const effectHarness = vi.hoisted(() => ({
   cleanup: null as null | (() => void),
+  refresh: vi.fn(),
 }));
 
 vi.mock("react", () => ({
@@ -13,7 +16,7 @@ vi.mock("react", () => ({
 }));
 
 vi.mock("next/navigation", () => ({
-  useRouter: () => ({ refresh: vi.fn() }),
+  useRouter: () => ({ refresh: effectHarness.refresh }),
 }));
 
 import {
@@ -250,10 +253,11 @@ describe("change-signal source wiring", () => {
   const client = read("lanes-client.tsx");
 
   it("subscribes to the same-origin relay and refreshes debounced", () => {
-    expect(hook).toContain("new EventSource(CHANGE_SIGNAL_PATH)");
-    // The relay frames carry `event: change`; named SSE events never fire
-    // `onmessage`, so the hook must listen for the named event as well.
-    expect(hook).toContain('addEventListener("change", onSignal)');
+    expect(hook).toContain("openLiveStream({");
+    expect(hook).toContain("url: CHANGE_SIGNAL_PATH");
+    // The relay frames carry `event: change`; unnamed frames arrive as `message`.
+    expect(hook).toContain('events: ["change", "message"]');
+    expect(hook).toContain("parseSignalData(event.data)");
     expect(hook).toContain("router.refresh()");
     expect(hook).toContain("matchesSignalKind(signal, kinds)");
     expect(hook).toContain("document.visibilityState");
@@ -276,5 +280,162 @@ describe("change-signal source wiring", () => {
   it("keeps the declared relay path and debounce", () => {
     expect(CHANGE_SIGNAL_PATH).toBe("/live/changes");
     expect(CHANGE_SIGNAL_DEBOUNCE_MS).toBe(250);
+  });
+});
+
+describe("change-signal stored session", () => {
+  class FakeEventSource {
+    static instances: FakeEventSource[] = [];
+    readonly addEventListener = vi.fn();
+    readonly close = vi.fn();
+    constructor(readonly url: string) {
+      FakeEventSource.instances.push(this);
+    }
+  }
+
+  const listeners = new Set<() => void>();
+  const documentStub = {
+    visibilityState: "visible",
+    addEventListener: vi.fn((type: string, listener: () => void) => {
+      if (type === "visibilitychange") {
+        listeners.add(listener);
+      }
+    }),
+    removeEventListener: vi.fn((type: string, listener: () => void) => {
+      if (type === "visibilitychange") {
+        listeners.delete(listener);
+      }
+    }),
+  };
+  const emitVisibilityChange = (): void => {
+    for (const listener of [...listeners]) {
+      listener();
+    }
+  };
+  const settle = async (): Promise<void> => {
+    for (let step = 0; step < 12; step += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  function store(id: string): (next: string) => void {
+    let stored = id;
+    vi.stubGlobal("sessionStorage", {
+      getItem: (key: string) => (key === WEB_SESSION_STORAGE_KEY ? stored : null),
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+    });
+    return (next: string) => {
+      stored = next;
+    };
+  }
+
+  function stream(
+    status = 200,
+    end = false,
+  ): { readonly response: Response; readonly push: (chunk: string) => void } {
+    const encoder = new TextEncoder();
+    let push: (chunk: string) => void = () => {};
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        push = (chunk) => controller.enqueue(encoder.encode(chunk));
+        if (end) {
+          controller.close();
+        }
+      },
+    });
+    return {
+      response: new Response(body, {
+        status,
+        headers:
+          status === 200
+            ? { "content-type": "text/event-stream; charset=utf-8" }
+            : {},
+      }),
+      push: (chunk) => push(chunk),
+    };
+  }
+
+  beforeEach(() => {
+    effectHarness.refresh.mockClear();
+    listeners.clear();
+    documentStub.visibilityState = "visible";
+    vi.useFakeTimers();
+    vi.stubGlobal("window", globalThis);
+    vi.stubGlobal("document", documentStub);
+    vi.stubGlobal("EventSource", FakeEventSource);
+  });
+
+  afterEach(() => {
+    effectHarness.cleanup?.();
+    effectHarness.cleanup = null;
+    FakeEventSource.instances.length = 0;
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("sends the stored session in the header and refreshes on change signals", async () => {
+    store("web-1");
+    const opened = stream();
+    const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+      async () => opened.response,
+    );
+    vi.stubGlobal("fetch", fetchImpl);
+    useChangeSignals();
+    await settle();
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl.mock.calls[0]?.[0]).toBe("/live/changes");
+    expect(fetchImpl.mock.calls[0]?.[1]).toMatchObject({
+      method: "GET",
+      redirect: "error",
+      headers: { [WEB_SESSION_HEADER]: "web-1" },
+    });
+    expect(FakeEventSource.instances).toHaveLength(0);
+    opened.push('event: change\ndata: {"seq":1,"kind":"resync","id":null}\n\n');
+    await settle();
+    vi.advanceTimersByTime(0);
+    expect(effectHarness.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry after an unauthenticated answer", async () => {
+    store("web-1");
+    const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+      async () => stream(401).response,
+    );
+    vi.stubGlobal("fetch", fetchImpl);
+    useChangeSignals();
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(120_000);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries a dropped stream and re-reads the stored session when shown again", async () => {
+    const update = store("web-1");
+    const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+      async () => stream(200, true).response,
+    );
+    vi.stubGlobal("fetch", fetchImpl);
+    useChangeSignals();
+    await settle();
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(1_000);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+
+    documentStub.visibilityState = "hidden";
+    emitVisibilityChange();
+    update("web-2");
+    documentStub.visibilityState = "visible";
+    emitVisibilityChange();
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(fetchImpl.mock.calls[2]?.[1]).toMatchObject({
+      headers: { [WEB_SESSION_HEADER]: "web-2" },
+    });
+    expect(FakeEventSource.instances).toHaveLength(0);
   });
 });

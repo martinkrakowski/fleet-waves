@@ -3,10 +3,12 @@
 import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import type { ChangeSignal } from "../../lib/live/changes-relay";
+import { openLiveStream, type LiveStreamHandle } from "../../lib/live/sse-fetch";
 import {
   snapshotPlainArray,
   snapshotPlainRecord,
 } from "../../lib/plain-snapshot";
+import { readStoredWebSessionId } from "../../lib/web-session";
 import { createRetrySchedule } from "./offline-state";
 
 export const CHANGE_SIGNAL_PATH = "/live/changes";
@@ -150,7 +152,7 @@ export function useChangeSignals(options?: unknown): void {
     const kinds =
       kindsKey === null ? undefined : (JSON.parse(kindsKey) as string[]);
 
-    let source: EventSource | null = null;
+    let source: LiveStreamHandle | null = null;
     let refreshTimer: number | null = null;
 
     const retrySchedule = createRetrySchedule(
@@ -179,32 +181,35 @@ export function useChangeSignals(options?: unknown): void {
       if (source !== null || document.visibilityState !== "visible") {
         return;
       }
-      const next = new EventSource(CHANGE_SIGNAL_PATH);
-      // The relay writes every frame with a custom `event: change` field, so
-      // signals arrive as named `change` events — `onmessage` only fires for
-      // unnamed frames and stays as the fallback. One handler for both, so a
-      // frame can never schedule two refreshes.
-      const onSignal = (event: Event): void => {
-        if (!(event instanceof MessageEvent)) {
-          return;
-        }
-        const signal = parseSignalData(event.data);
-        if (signal !== null && matchesSignalKind(signal, kinds)) {
-          scheduleRefresh(refreshDelayMs(signal.kind));
-        }
-      };
-      next.addEventListener("change", onSignal);
-      next.onmessage = onSignal;
-      next.onopen = () => {
-        retrySchedule.opened();
-      };
-      next.onerror = () => {
-        closeSource();
-        if (document.visibilityState === "visible") {
-          retrySchedule.failed(subscribe);
-        }
-      };
-      source = next;
+      // Re-read the stored id on every subscription, including when the tab is
+      // shown again, so a new or ended session takes effect without a reload.
+      const sessionId = readStoredWebSessionId();
+      let inner: LiveStreamHandle | null = null;
+      const handle: LiveStreamHandle = { close: () => inner?.close() };
+      source = handle;
+      inner = openLiveStream({
+        url: CHANGE_SIGNAL_PATH,
+        sessionId,
+        // The relay writes every frame with `event: change`; unnamed frames
+        // arrive as `message`. One handler for both, so a frame can never
+        // schedule two refreshes.
+        events: ["change", "message"],
+        onEvent: (event) => {
+          const signal = parseSignalData(event.data);
+          if (signal !== null && matchesSignalKind(signal, kinds)) {
+            scheduleRefresh(refreshDelayMs(signal.kind));
+          }
+        },
+        onOpen: () => {
+          retrySchedule.opened();
+        },
+        onFailure: (reason) => {
+          closeSource();
+          if (reason === "dropped" && document.visibilityState === "visible") {
+            retrySchedule.failed(subscribe);
+          }
+        },
+      });
     };
 
     const onVisibilityChange = () => {

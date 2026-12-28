@@ -377,8 +377,8 @@ describe("tail pane wiring", () => {
   });
 
   it("opens the stream through the console's own builder and closes it", () => {
-    expect(pane).toContain("buildTailStreamUrl([attemptId])");
-    expect(pane).toContain("new EventSource(url)");
+    expect(pane).toContain("buildTailStreamUrl([attemptId], cursor)");
+    expect(pane).toContain("openLiveStream({");
     expect(pane).toMatch(
       /if \(session\.current\.stream\.phase === "ended"\) \{\s*source\.close\(\);/,
     );

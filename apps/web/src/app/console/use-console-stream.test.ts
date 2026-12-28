@@ -39,6 +39,7 @@ vi.mock("react", () => {
   };
 });
 
+import { WEB_SESSION_HEADER, WEB_SESSION_STORAGE_KEY } from "../../lib/web-session";
 import type { TailRow } from "./console-view";
 import {
   connectConsoleStream,
@@ -764,5 +765,132 @@ describe("the console stream hook", () => {
     expect(latest().closed).toBe(true);
     vi.advanceTimersByTime(120_000);
     expect(sources).toHaveLength(1);
+  });
+});
+
+describe("the console stream with a stored web session", () => {
+  const settle = async (): Promise<void> => {
+    for (let step = 0; step < 12; step += 1) {
+      await Promise.resolve();
+    }
+  };
+
+  function store(id: string): (next: string) => void {
+    let stored = id;
+    vi.stubGlobal("sessionStorage", {
+      getItem: (key: string) => (key === WEB_SESSION_STORAGE_KEY ? stored : null),
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+    });
+    return (next: string) => {
+      stored = next;
+    };
+  }
+
+  function answer(chunks: readonly string[] = [], status = 200): Response {
+    const encoder = new TextEncoder();
+    let index = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (index >= chunks.length) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(encoder.encode(chunks[index]));
+        index += 1;
+      },
+    });
+    return new Response(body, {
+      status,
+      headers:
+        status === 200
+          ? { "content-type": "text/event-stream; charset=utf-8" }
+          : {},
+    });
+  }
+
+  function frame(seq: number): string {
+    return `event: tail\nid: attempt:a:runner:${seq}\ndata: ${JSON.stringify({
+      schemaVersion: 1,
+      source: { attemptId: "a", kind: "runner" },
+      seq,
+      at: "2026-01-01T00:00:00.000Z",
+      kind: "message",
+      summary: {},
+      redaction: "none",
+      text: `line ${seq}`,
+    })}\n\n`;
+  }
+
+  it("does not retry after an unauthenticated answer", async () => {
+    store("web-1");
+    const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+      async () => answer([], 401),
+    );
+    vi.stubGlobal("fetch", fetchImpl);
+    const page = new Page();
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl.mock.calls[0]?.[0]).toBe("/live/tail?attemptId=a");
+    expect(fetchImpl.mock.calls[0]?.[1]).toMatchObject({
+      method: "GET",
+      redirect: "error",
+      headers: { [WEB_SESSION_HEADER]: "web-1" },
+    });
+    expect(page.phase).toBe("offline");
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(120_000);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(sources).toHaveLength(0);
+  });
+
+  it("retries a dropped stream from the last id", async () => {
+    store("web-1");
+    const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+      async () => answer([frame(1)]),
+    );
+    vi.stubGlobal("fetch", fetchImpl);
+    const page = new Page();
+    await settle();
+    expect([page.phase, page.rows]).toEqual(["offline", "last-known a1"]);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(999);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fetchImpl.mock.calls[1]?.[0]).toBe(
+      "/live/tail?attemptId=a&after=attempt%3Aa%3Arunner%3A1",
+    );
+    expect(fetchImpl.mock.calls[1]?.[1]).toMatchObject({
+      headers: { [WEB_SESSION_HEADER]: "web-1" },
+    });
+    expect(String(fetchImpl.mock.calls[1]?.[0])).not.toContain("web-1");
+    expect(sources).toHaveLength(0);
+  });
+
+  it("re-reads the stored session when the tab is shown again", async () => {
+    const update = store("web-1");
+    const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+      async () => answer(),
+    );
+    vi.stubGlobal("fetch", fetchImpl);
+    const page = new Page();
+    await settle();
+    expect(fetchImpl.mock.calls[0]?.[1]).toMatchObject({
+      headers: { [WEB_SESSION_HEADER]: "web-1" },
+    });
+    hide();
+    update("web-2");
+    show();
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fetchImpl.mock.calls[1]?.[1]).toMatchObject({
+      headers: { [WEB_SESSION_HEADER]: "web-2" },
+    });
+    expect(page.phase).toBe("offline");
+    expect(sources).toHaveLength(0);
   });
 });

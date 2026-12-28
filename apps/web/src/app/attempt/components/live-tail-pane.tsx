@@ -16,6 +16,13 @@ import Link from "next/link";
 import { Button, Card, CardBody, CardHeader, RouteChip, Switch } from "@fleet/ui";
 
 import {
+  openLiveStream,
+  type LiveStreamEvent,
+  type LiveStreamHandle,
+} from "../../../lib/live/sse-fetch";
+import { readStoredWebSessionId } from "../../../lib/web-session";
+import { createRetrySchedule } from "../../lanes/offline-state";
+import {
   appendTailEvent,
   buildTailStreamUrl,
   emptyTailBuffer,
@@ -84,11 +91,19 @@ export function LiveTailPane({
   const linesRef = useRef<HTMLPreElement>(null);
 
   useEffect(() => {
-    const url = buildTailStreamUrl([attemptId]);
-    if (url === null || typeof EventSource === "undefined") {
-      return undefined;
-    }
-    const source = new EventSource(url);
+    const retrySchedule = createRetrySchedule(
+      (run, delayMs) => window.setTimeout(run, delayMs),
+      (timer) => window.clearTimeout(timer),
+    );
+    let inner: LiveStreamHandle | null = null;
+    const source: LiveStreamHandle = {
+      close: () => {
+        retrySchedule.cancel();
+        inner?.close();
+        inner = null;
+      },
+    };
+    let cursor: string | null = null;
     let dropped = false;
 
     const dispatch = (action: ConsoleAction): void => {
@@ -136,7 +151,10 @@ export function LiveTailPane({
       dispatch({ type: "tail-row" });
       publish();
     };
-    const onFrame = (event: MessageEvent<string>): void => {
+    const onFrame = (event: LiveStreamEvent): void => {
+      if (event.lastEventId !== "") {
+        cursor = event.lastEventId;
+      }
       const parsed = parseTailFrame(event.type, event.data);
       if (!parsed.ok) {
         dispatch({ type: "malformed-frame" });
@@ -149,23 +167,38 @@ export function LiveTailPane({
       }
       takeEvent(parsed.frame);
     };
-
-    source.addEventListener("tail", onFrame);
-    source.addEventListener("control", onFrame);
-    source.onopen = () => {
-      // A source that comes back after a drop counts only once it is reopened.
-      if (dropped) {
-        dispatch({ type: "reopened" });
-        dropped = false;
+    const openStream = (): void => {
+      const url = buildTailStreamUrl([attemptId], cursor);
+      if (url === null || typeof EventSource === "undefined") {
+        return;
       }
-      dispatch({ type: "open" });
-      publish();
+      inner = openLiveStream({
+        url,
+        sessionId: readStoredWebSessionId(),
+        events: ["tail", "control"],
+        onEvent: onFrame,
+        onOpen: () => {
+          // A source that comes back after a drop counts only once it is reopened.
+          if (dropped) {
+            dispatch({ type: "reopened" });
+            dropped = false;
+          }
+          dispatch({ type: "open" });
+          publish();
+        },
+        onFailure: (reason) => {
+          inner = null;
+          dropped = true;
+          dispatch({ type: "stream-dropped" });
+          publish();
+          if (reason === "dropped") {
+            retrySchedule.failed(openStream);
+          }
+        },
+      });
     };
-    source.onerror = () => {
-      dropped = true;
-      dispatch({ type: "stream-dropped" });
-      publish();
-    };
+
+    openStream();
 
     return () => {
       source.close();
