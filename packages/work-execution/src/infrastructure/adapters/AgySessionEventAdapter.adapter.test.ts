@@ -193,12 +193,13 @@ describe('AgySessionEventAdapter', () => {
   it('reads only the status of a running lane and delivers the whole error text after it ends', async () => {
     writeFileSync(join(runDir, 'lock'), LOCK);
     writeFileSync(join(runDir, 'err'), 'first line\n');
-    const running = await read({}, { liveTailContent: 'full' });
+    const owner = { sessionId: 'agy-job-attempt-1-r0', dispatchRevision: 0 };
+    const running = await read({ attempt: attempt(owner) }, { liveTailContent: 'full' });
     expect(running.events.map((event) => event.summary)).toEqual([{ model: 'model-b' }]);
     expect(running).toMatchObject({ cursor: 'runner:1' });
     writeFileSync(join(runDir, 'err'), 'first line\nsecond line\n');
     rmSync(join(runDir, 'lock'));
-    const ended = await read({ after: 'runner:1' }, { liveTailContent: 'full' });
+    const ended = await read({ attempt: attempt(owner), after: 'runner:1' }, { liveTailContent: 'full' });
     expect(ended.events[0].text).toBe('first line\nsecond line\n');
   });
 
@@ -275,9 +276,12 @@ describe('AgySessionEventAdapter', () => {
 
     it('refuses a run for an attempt whose job id cannot be read: a typed result, never a named error', async () => {
       writeFileSync(join(runDir, 'lock'), LOCK);
-      // A missing or null session id ties the run by its start time as today (read); a session id
-      // that is text but names no valid job of this attempt refuses the run, a typed result.
+      // A missing, null or wrong-type session id or dispatch number gives no job id, and
+      // the running lane is refused as run of another attempt, a typed result.
       for (const fields of [
+        { dispatchRevision: 0 },
+        { sessionId: null, dispatchRevision: 0 },
+        { sessionId: 'agy-attempt-1', dispatchRevision: 0 },
         { sessionId: 'agy-job-attempt-1-r0' },
         { sessionId: 'agy-job-attempt-1-r0', dispatchRevision: null },
         { sessionId: 'agy-job-attempt-1-r0', dispatchRevision: '0' },
@@ -322,7 +326,7 @@ describe('AgySessionEventAdapter', () => {
       writeFileSync(join(runDir, 'lock'), LOCK);
       rmSync(join(runDir, 'out'));
       mkdirSync(join(runDir, 'out'));
-      expect(await reasonOf(read())).toBe('read');
+      expect(await reasonOf(read({ attempt: attempt({ sessionId: 'agy-job-attempt-1-r0', dispatchRevision: 0 }) }))).toBe('read');
     });
   });
 
