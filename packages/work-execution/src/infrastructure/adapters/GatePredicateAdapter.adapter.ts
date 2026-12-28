@@ -215,6 +215,10 @@ const GATE_SLOT_WAIT_DIVISOR_MS = 3000;
 /** How often a detached command that hit the slot wait limit is started again in the same gate generation. */
 const GATE_SLOT_RETRY_MAX = 3;
 const GATE_SLOT_RETRIES_EXHAUSTED_DETAIL = 'gate slot wait retries exhausted';
+/** How `bin/gate-sandbox` starts the line before the fixed one when it could not start the command. */
+const GATE_SANDBOX_LINE_PREFIX = 'gate-sandbox:';
+const GATE_VIEW_UNAVAILABLE_DETAIL = 'gate view unavailable';
+const MAX_SANDBOX_REASON_LENGTH = 120;
 const GIT_TIMEOUT_MS = 60 * 1000;
 /**
  * Unit GATE1: CI's `e2e` job bounds `yarn build` plus both e2e steps to 15
@@ -820,6 +824,34 @@ function lastStderrLine(stderr: string): string {
   const stripped = stderr.replace(/\r?\n$/, '');
   const lines = stripped.split(/\r?\n/);
   return (lines[lines.length - 1] ?? '').trim();
+}
+
+/** Why a command behind the gate slot never started; `reason` is cleaned, bounded and may be empty. */
+type SlotWait = { readonly kind: 'slot-wait' } | { readonly kind: 'sandbox-unavailable'; readonly reason: string };
+
+/** Reads the end of an exit 75's stderr. `null` when its last line is not the fixed slot line. */
+function readSlotWait(stderr: string, worktreePath: string): SlotWait | null {
+  if (lastStderrLine(stderr) !== GATE_SLOT_WAIT_LIMIT_LINE) return null;
+  const end = stderr.replace(/\r?\n$/, '').lastIndexOf('\n');
+  const before = end < 1 ? '' : stderr.slice(stderr.lastIndexOf('\n', end - 1) + 1, end).trim();
+  if (!before.startsWith(GATE_SANDBOX_LINE_PREFIX)) return { kind: 'slot-wait' };
+  return { kind: 'sandbox-unavailable', reason: sandboxReason(before.slice(GATE_SANDBOX_LINE_PREFIX.length), worktreePath) };
+}
+
+/** The wrapper's reason as it may be shown; empty when nothing is left or it has a secret shape. */
+function sandboxReason(text: string, worktreePath: string): string {
+  // Dropped, not replaced by a space, so that they cannot split a secret into harmless halves.
+  // eslint-disable-next-line no-control-regex
+  const plain = text.replace(ANSI_PATTERN, '').replace(/[\x00-\x08\x0e-\x1f\x7f]/g, '');
+  const reason = sanitiseRunnerError(plain, worktreePath);
+  return reason === WITHHELD_DETAIL ? '' : reason.slice(0, MAX_SANDBOX_REASON_LENGTH).trim();
+}
+
+function slotWaitDetail(wait: SlotWait, detached: boolean): string {
+  if (wait.kind === 'sandbox-unavailable') {
+    return wait.reason === '' ? GATE_VIEW_UNAVAILABLE_DETAIL : GATE_VIEW_UNAVAILABLE_DETAIL + ': ' + wait.reason;
+  }
+  return detached ? GATE_SLOT_RETRIES_EXHAUSTED_DETAIL : 'gate slot wait limit reached';
 }
 
 function skipped(
@@ -3517,6 +3549,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // pending and carries no cause. Exhaustion, or a run without detached
     // jobs, returns `unknown` with cause `gate-slot-wait-limit`, which parks
     // the run `ambiguous` at the gate, fail closed and visible to the owner.
+    // A `gate-sandbox:` line directly before the fixed one changes the detail only.
     // A run carrying an executor error (such as an executor timeout) is never
     // congestion, even when its partial stderr ends with the fixed line — its
     // exit code is not the command's verdict. Without a declared gate slot,
@@ -3524,7 +3557,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // command's result.
     let attempt = ciRunState.detached === undefined ? 0 : this.currentAttempt(ciRunState.detached, index);
     let run: CommandRunResult;
-    let slotWait = false;
+    let slotWait: SlotWait | null = null;
     for (;;) {
       try {
         const ran = await this.runMaybeDetached(
@@ -3577,25 +3610,23 @@ export class GatePredicateAdapter implements GatePredicatePort {
       slotWait =
         gateSlot !== undefined &&
         run.error === undefined &&
-        run.exitCode === GATE_SLOT_EXIT_CODE &&
-        lastStderrLine(run.stderr) === GATE_SLOT_WAIT_LIMIT_LINE;
-      if (slotWait && ciRunState.detached !== undefined && attempt < GATE_SLOT_RETRY_MAX) {
+        run.exitCode === GATE_SLOT_EXIT_CODE
+          ? readSlotWait(run.stderr, worktreePath)
+          : null;
+      if (slotWait !== null && ciRunState.detached !== undefined && attempt < GATE_SLOT_RETRY_MAX) {
         attempt += 1;
         continue;
       }
       break;
     }
-    if (slotWait) {
+    if (slotWait !== null) {
       return {
         name,
         kind: 'command',
         verdict: 'unknown',
         exitCode: run.exitCode,
         durationMs: this.nowMs() - started,
-        detail:
-          ciRunState.detached === undefined
-            ? 'gate slot wait limit reached'
-            : GATE_SLOT_RETRIES_EXHAUSTED_DETAIL,
+        detail: slotWaitDetail(slotWait, ciRunState.detached !== undefined),
         cause: 'gate-slot-wait-limit',
       };
     }

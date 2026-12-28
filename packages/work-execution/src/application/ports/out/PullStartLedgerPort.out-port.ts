@@ -29,4 +29,6 @@ export interface PullStartLedgerPort {
   recordIntent(job: PullStartJob, at: string): Promise<PullStartIntentResult>;
   /** Best effort: the attempt record and its journal hold the authoritative outcome. Never throws. */
   recordOutcome(jobId: string, record: PullStartOutcomeRecord): Promise<boolean>;
+  /** The stored intent, or null when it is missing, unreadable or malformed. Never throws. */
+  readIntent?(jobId: string): Promise<(PullStartJob & { readonly at: string }) | null>;
 }

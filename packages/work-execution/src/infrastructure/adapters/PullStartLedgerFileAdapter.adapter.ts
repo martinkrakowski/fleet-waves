@@ -5,6 +5,9 @@
  */
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
+import { types } from 'node:util';
+
+import { createCodec, decodeJsonDocument } from '@fleet/shared';
 
 import type {
   PullStartIntentResult,
@@ -12,7 +15,7 @@ import type {
   PullStartLedgerPort,
   PullStartOutcomeRecord,
 } from '../../application/ports/out/PullStartLedgerPort.out-port.js';
-import { writeJsonAtomically } from './file-store.js';
+import { readBoundedStoreBytes, writeJsonAtomically } from './file-store.js';
 
 export interface PullStartLedgerFileAdapterOptions {
   /** Directory holding the `pull-starts/` records; must be non-blank. */
@@ -20,6 +23,39 @@ export interface PullStartLedgerFileAdapterOptions {
 }
 
 const JOB_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const MAX_INTENT_BYTES = 64 * 1024;
+const MAX_TEXT_LENGTH = 16_384;
+const TEXT = { kind: 'string', maxLength: MAX_TEXT_LENGTH } as const;
+
+const INTENT = createCodec(
+  'work-execution.pull-start-intent',
+  {
+    kind: 'object',
+    exact: true,
+    fields: {
+      jobId: TEXT,
+      leaseId: TEXT,
+      epoch: { kind: 'integer', min: 1 },
+      attemptId: TEXT,
+      repository: TEXT,
+      worktree: TEXT,
+      briefRef: TEXT,
+      baseCommit: TEXT,
+      timeoutSeconds: { kind: 'integer', min: 0 },
+      seat: {
+        kind: 'object',
+        exact: true,
+        fields: {
+          model: TEXT,
+          agent: { optional: TEXT },
+          variant: { optional: TEXT },
+        },
+      },
+      at: { kind: 'string', maxLength: 64 },
+    },
+  },
+  { isProxy: types.isProxy },
+);
 
 async function syncDirectory(directory: string): Promise<void> {
   const handle = await fs.open(directory, 'r');
@@ -56,6 +92,21 @@ export class PullStartLedgerFileAdapter implements PullStartLedgerPort {
       return 'recorded';
     } catch (error) {
       return (error as { code?: unknown } | null)?.code === 'EEXIST' ? 'exists' : 'failed';
+    }
+  }
+
+  async readIntent(jobId: string): Promise<(PullStartJob & { readonly at: string }) | null> {
+    if (!JOB_ID.test(jobId)) return null;
+    try {
+      const read = await readBoundedStoreBytes(
+        path.join(this.directory, `${jobId}.json`),
+        MAX_INTENT_BYTES,
+      );
+      if (read.status !== 'ok') return null;
+      const decoded = decodeJsonDocument(read.bytes, INTENT, { maxBytes: MAX_INTENT_BYTES });
+      return decoded.ok ? decoded.value : null;
+    } catch {
+      return null;
     }
   }
 
