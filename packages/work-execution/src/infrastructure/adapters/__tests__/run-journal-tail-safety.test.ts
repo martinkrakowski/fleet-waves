@@ -3,7 +3,6 @@ import { constants as fsConstants, promises as fs } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import process from 'node:process';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -27,9 +26,15 @@ async function inTempDir(action: (dir: string) => Promise<void>): Promise<void> 
   }
 }
 
-function relativeTailName(): string {
-  const unique = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-  return `.rjt-safety-${unique}.state`;
+/**
+ * Opens every relative path below `dir`: a bare file name would otherwise be written into the
+ * package folder, and stay there when the test process is ended before its clean-up.
+ */
+function openRelativePathsIn(dir: string) {
+  const realOpen = fs.open.bind(fs);
+  return vi.spyOn(fs, 'open').mockImplementation((target, flags, mode) =>
+    realOpen(typeof target === 'string' ? path.resolve(dir, target) : target, flags, mode),
+  );
 }
 
 describe('run journal tail safety', () => {
@@ -38,17 +43,16 @@ describe('run journal tail safety', () => {
   });
 
   it('appends to a relative tail path using its own directory', async () => {
-    const relativeTarget = relativeTailName();
-    try {
-      const openSpy = vi.spyOn(fs, 'open');
+    await inTempDir(async (dir) => {
+      const relativeTarget = 'bare-name.state';
+      const openSpy = openRelativePathsIn(dir);
       await appendRunJournalTailLine(relativeTarget, null, [], '{"kind":"entry"}');
       const directoryPaths = openSpy.mock.calls
         .filter(([openedPath, flags]) => typeof openedPath === 'string' && typeof flags === 'number' && (flags & fsConstants.O_DIRECTORY) !== 0)
         .map(([openedPath]) => openedPath);
       expect(directoryPaths).toContain('.');
-    } finally {
-      await rm(runJournalTailPath(relativeTarget), { force: true });
-    }
+      expect(await fs.readdir(dir)).toEqual([path.basename(runJournalTailPath(relativeTarget))]);
+    });
   });
 
   it('refuses a FIFO at the tail path without hanging', async (ctx) => {
