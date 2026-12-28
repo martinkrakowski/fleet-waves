@@ -879,6 +879,14 @@ function blockerFinding(): ReviewRequestFinding {
   return { findingId: 'finding-1', severity: 'blocker', summary: 'blocks the acceptance check', filePath: 'src/ex.ts', line: 4 };
 }
 
+function minorFinding(): ReviewRequestFinding {
+  return { findingId: 'finding-2', severity: 'minor', summary: 'a small remark', filePath: 'src/ex.ts', line: 30 };
+}
+
+function nitFinding(): ReviewRequestFinding {
+  return { findingId: 'finding-3', severity: 'nit', summary: 'a tiny remark', filePath: 'src/ex.ts', line: 40 };
+}
+
 /** A `code-review` failure at HEAD12_A with `findings`; the next advance is an `act prepare` for round 1. */
 async function seedReviewFailure(
   harness: Harness,
@@ -992,6 +1000,18 @@ describe('AdvanceLaneRunUseCase fix-round prepare (K5-5)', () => {
     expect(intents[0]?.mintedId).toBe(fixRequest.fixAttemptId);
     expect(results).toHaveLength(1);
     expect(results[0]).toMatchObject({ outcome: 'completed', reasonCode: 'prepared' });
+  });
+
+  it('hands the in-scope minors of a failed review over beside its serious finding', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviewFailure(harness, [blockerFinding(), minorFinding(), nitFinding()]);
+    harness.setChangedPaths(['src/ex.ts']);
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+    expect(harness.fixRequests[0]!.numberedFixes).toEqual(['[blocker] src/ex.ts:4 — blocks the acceptance check']);
+    const prose = harness.briefRequests[0]!.proseMarkdown;
+    expect(prose).toContain('- [minor] src/ex.ts:30 — a small remark');
+    expect(prose).not.toContain('a tiny remark');
   });
 
   it('AR1 MX5a: a review-blocked acceptance rejection enters fixing and the fix prepare carries the finding summary', async () => {
@@ -2878,6 +2898,42 @@ describe('AdvanceLaneRunUseCase fix-round prepare refusal details (MX7)', () => 
     });
     expect(harness.fixRequests).toHaveLength(1);
     expect(harness.fixRequests[0]!.numberedFixes).toEqual(['[major] src/ex.ts:4 — tighten the guard']);
+  });
+
+  it('hands over the minors of the failed review behind a rejected acceptance', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await conduct(harness, 'accepting', NOW);
+    const briefKey = reviewKey('brief-check', 0, HEAD12_A);
+    const briefRequestId = 'review-' + harness.deps.newUlid();
+    await appendIntent(harness, briefKey, briefRequestId, NOW);
+    await appendResult(harness, briefKey, 'completed', 'review-failed', NOW);
+    const codeKey = reviewKey('code-review', 0, HEAD12_A);
+    await appendIntent(harness, codeKey, null, NOW);
+    await appendResult(harness, codeKey, 'completed', 'review-passed', NOW);
+    await appendIntent(harness, acceptKeyAt(HEAD12_A), null, NOW);
+    await appendResult(harness, acceptKeyAt(HEAD12_A), 'completed', 'acceptance-rejected', NOW, 'review-findings');
+
+    harness.setChangedPaths(['src/ex.ts']);
+    harness.setFindReceiptAnswer(async (request) => ({
+      outcome: 'found',
+      receipt: {
+        receiptId: 'rcpt-' + request.requestId,
+        requestId: request.requestId,
+        kind: 'brief-check',
+        reviewerModel: 'review-model-1',
+        candidateHeadSha: COMMIT_A,
+        verdict: 'failed',
+        findings: [
+          { findingId: 'finding-1', severity: 'major', summary: 'tighten the guard', filePath: 'src/ex.ts', line: 4 },
+          minorFinding(),
+        ],
+      },
+    }));
+
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+    expect(harness.fixRequests[0]!.numberedFixes).toEqual(['[major] src/ex.ts:4 — tighten the guard']);
+    expect(harness.briefRequests[0]!.proseMarkdown).toContain('- [minor] src/ex.ts:30 — a small remark');
   });
 
   it('no failed receipt has an in-scope finding: the prepare refuses no-in-scope-findings', async () => {
@@ -5082,6 +5138,78 @@ describe('AdvanceLaneRunUseCase fix-round prepare with two failed reviews of one
     expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'refused', reasonCode: 'no-in-scope-findings' });
     expect(harness.fixRequests).toHaveLength(0);
   });
+
+  it('hands over the minors of both failed reviews of one head', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviews(harness, [
+      { ...briefFailed, findings: [briefFinding, { ...minorFinding(), findingId: 'finding-5', line: 31, summary: 'a brief minor' }] },
+      { ...codeFailed, findings: [blockerFinding(), { ...minorFinding(), findingId: 'finding-6', line: 32, summary: 'a code minor' }] },
+    ]);
+    harness.setChangedPaths(['src/ex.ts']);
+
+    expect(await numberedFixesOf(harness)).toEqual([CODE_FIX, BRIEF_FIX]);
+    const prose = harness.briefRequests[0]!.proseMarkdown;
+    expect(prose).toContain('- [minor] src/ex.ts:31 — a brief minor');
+    expect(prose).toContain('- [minor] src/ex.ts:32 — a code minor');
+  });
+
+  it('leaves out a minor that is out of scope and never hands over a nit', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    const outsideMinor: ReviewRequestFinding = { ...minorFinding(), findingId: 'finding-5', filePath: 'src/other.ts' };
+    const stateMinor: ReviewRequestFinding = { ...minorFinding(), findingId: 'finding-6', line: 31, state: 'out-of-scope' };
+    await seedReviews(harness, [
+      { ...briefFailed, findings: [briefFinding, outsideMinor, stateMinor, nitFinding()] },
+      { ...codeFailed, findings: [blockerFinding(), { ...outsideMinor, findingId: 'finding-7' }, { ...nitFinding(), findingId: 'finding-8' }] },
+    ]);
+    harness.setChangedPaths(['src/ex.ts']);
+
+    expect(await numberedFixesOf(harness)).toEqual([CODE_FIX, BRIEF_FIX]);
+    const prose = harness.briefRequests[0]!.proseMarkdown;
+    expect(prose).not.toContain('a small remark');
+    expect(prose).not.toContain('a tiny remark');
+  });
+
+  it('refuses as before when only minors are in scope', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviews(harness, [
+      { ...briefFailed, findings: [{ ...briefFinding, filePath: 'src/other.ts' }, minorFinding()] },
+      { ...codeFailed, findings: [{ ...blockerFinding(), filePath: 'src/other.ts' }, { ...minorFinding(), findingId: 'finding-5' }] },
+    ]);
+    harness.setChangedPaths(['src/ex.ts']);
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'refused', reasonCode: 'no-in-scope-findings' });
+    expect(harness.fixRequests).toHaveLength(0);
+    expect(harness.briefRequests).toHaveLength(0);
+  });
+
+  it('hands over no minor when the changed paths are unknown', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviews(harness, [
+      { ...briefFailed, findings: [briefFinding, minorFinding()] },
+      { ...codeFailed, findings: [blockerFinding(), { ...minorFinding(), findingId: 'finding-5' }] },
+    ]);
+
+    expect(await numberedFixesOf(harness)).toEqual([CODE_FIX, BRIEF_FIX]);
+    expect(harness.briefRequests[0]!.proseMarkdown).not.toContain('a small remark');
+  });
+
+  it('names no proof command for the test file of a minor', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedReviews(harness, [
+      {
+        ...codeFailed,
+        findings: [blockerFinding(), { ...minorFinding(), findingId: 'finding-5', filePath: 'packages/other/src/x.test.ts', line: 12 }],
+      },
+    ]);
+    harness.setChangedPaths(['src/ex.ts']);
+    harness.deps.artifactPort.readTrackedPaths = async () => null;
+
+    expect(await numberedFixesOf(harness)).toEqual([CODE_FIX]);
+    const prose = harness.briefRequests[0]!.proseMarkdown;
+    expect(prose).toContain('- [minor] packages/other/src/x.test.ts:12 — a small remark');
+    const proofBlock = (prose ?? '').split('Proof commands (each must exit 0):\n```\n')[1]?.split('\n```')[0] ?? '';
+    expect(proofBlock).not.toContain('x.test.ts');
+  });
 });
 
 describe('AdvanceLaneRunUseCase fix-round prepare from a failed pre-merge receipt', () => {
@@ -5146,6 +5274,16 @@ describe('AdvanceLaneRunUseCase fix-round prepare from a failed pre-merge receip
     const prose = harness.briefRequests[0]!.proseMarkdown;
     expect(prose).toContain('1. ' + MAJOR_FIX);
     expect(prose).not.toContain('review-passed');
+  });
+
+  it('hands over the minors of a failed pre-merge review beside its serious finding', async () => {
+    const harness = await makeHarness(runRecord(), [collectedAttempt()]);
+    await seedFailedHold(harness, 'review-failed', () => recorded([major, minor]));
+    harness.setChangedPaths(['src/ex.ts']);
+
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared' });
+    expect(harness.fixRequests.map((request) => request.numberedFixes)).toEqual([[MAJOR_FIX]]);
+    expect(harness.briefRequests[0]!.proseMarkdown).toContain('- [minor] src/ex.ts:30 — a small remark');
   });
 
   it('a recorded minor-only failure hands its minor finding to the fix round', async () => {
