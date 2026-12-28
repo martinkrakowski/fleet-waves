@@ -17,6 +17,7 @@ import { readyUnitsCommand } from './conductor-ready-units.js';
 import { refreshSeatPlanCommand } from './conductor-refresh-seat-plan.js';
 import { releaseDueCommand } from './conductor-release-due.js';
 import { reviewJobRunCommand } from './conductor-review-job.js';
+import { seatHealthCommand } from './conductor-seat-health.js';
 import { statusSummaryCommand } from './conductor-status-summary.js';
 import { takeoverCommand } from './conductor-takeover.js';
 import { takeoverCloseCommand } from './conductor-takeover-close.js';
@@ -162,6 +163,19 @@ pass makes and records only the outcome kind and fixed codes in the job's exit
 file (not a review result; only the receipt decides). It exits 0 when an exit
 was recorded, 1 when refused or not recorded and 2 on a usage error.`,
     run: (argv, io, runtime, options) => reviewJobRunCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'seat-health',
+    usage: ['fleet-v2 conductor seat-health list', 'fleet-v2 conductor seat-health clear <key>|--all'],
+    help: `conductor seat-health list prints the seat keys marked as refused by their provider and writes
+nothing. A key is <provider>|<tool>@<host>; quote it for the shell. conductor seat-health clear
+removes the mark of one key, or of every key with --all, records when, so older refusals never
+mark it again, and resolves its attention item, also when the mark is gone already; --all resolves
+the item of every key without a mark. It takes no lease and is safe while the driver runs. It prints
+one JSON document, exits 0 when done or with --all when nothing is left to clear, 1 when the key has
+neither a mark nor an open item, the store cannot be read or written, or the attention items cannot
+be read or stayed open (run it again), and 2 on a usage error or without a durable state directory.`,
+    run: (argv, io, runtime, options) => seatHealthCommand(argv, io, runtime, options),
   },
   {
     name: 'status',
