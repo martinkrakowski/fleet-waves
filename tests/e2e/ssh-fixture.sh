@@ -189,6 +189,14 @@ if [ "$hostd_ok" = true ]; then
     "$node_bin" "$hostd_bin" "$d/hostd/config.json" "$d/hostd/state" "$(cat "$d/hostd_key.pub")" >> "$d/authorized_keys"
 fi
 
+# A command over the alias finds the caller's programs without help from a shell start file of the
+# user: the scenarios run `node` there, and a private home folder has no such file. A PATH that cannot
+# stand in a quoted config value is left out.
+session_path=$PATH
+case $session_path in
+  *[!A-Za-z0-9/._:@+,=~\ -]*) session_path='' ;;
+esac
+
 # Pick a free high port: try 5 random ports in 40000..60000 with sshd until
 # one of them stays up AND answers on TCP. The daemon's exit status is
 # checked, the pid file is awaited with a bounded loop, and a daemon that
@@ -216,6 +224,7 @@ while [ "$attempt" -lt 5 ]; do
     echo 'PermitUserEnvironment no'
     echo 'AcceptEnv XDG_STATE_HOME'
     echo "AllowUsers $user"
+    [ -z "$session_path" ] || echo "SetEnv \"PATH=$session_path\""
   } > "$cfg"
   rm -f "$d/sshd.pid" "$d/sshd.log"
   "$sshd_bin" -f "$cfg" -E "$d/sshd.log" >/dev/null 2>&1
