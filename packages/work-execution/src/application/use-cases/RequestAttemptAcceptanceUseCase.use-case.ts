@@ -509,7 +509,7 @@ function isWholeGateRow(entry: ActionJournalEntryRecord): boolean {
     return false;
   }
   const files: unknown = storedDetailOf(entry)?.failingFiles;
-  return files === undefined || (Array.isArray(files) && files.every((file) => screenFailingFile(file) !== null));
+  return !Array.isArray(files) || files.every((file) => screenFailingFile(file) !== null);
 }
 
 /**

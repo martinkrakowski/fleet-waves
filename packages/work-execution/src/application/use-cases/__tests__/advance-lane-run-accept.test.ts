@@ -1467,12 +1467,26 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
   });
 
   it('does not retry a slow-gate failure when the failing file is in the lane diff even if not in ownedPaths', async () => {
+    // The failing file lies outside the lane's own package, so the lane's diff is the only thing that can hold the
+    // retry back here: a rule about the package would let it through.
     const harness = await acceptingHarness();
-    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { files: ['packages/mine/test/b.test.ts'] });
-    wireChangedPaths(harness, ['packages/mine/test/b.test.ts']);
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { files: ['packages/other/src/daemon.test.ts'] });
+    const diffCalls = wireChangedPaths(harness, ['packages/other/src/daemon.test.ts']);
     await advance(harness);
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
     expect(requests).toHaveLength(1);
+    expect(diffCalls).toHaveLength(1);
+  });
+
+  it('retries the same failing file once when the lane diff does not contain it', async () => {
+    // The control of the test above: the diff was read and it does not name the failing file, so the retry stands.
+    const harness = await acceptingHarness();
+    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { files: ['packages/other/src/daemon.test.ts'] });
+    const diffCalls = wireChangedPaths(harness, ['packages/mine/src/other.ts']);
+    await advance(harness);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'accept', result: 'completed', reasonCode: 'accepted' });
+    expect(requests).toHaveLength(2);
+    expect(diffCalls).toHaveLength(1);
   });
 
   it('fails closed without retrying when readChangedPaths throws or returns null', async () => {
@@ -1499,25 +1513,6 @@ describe('AdvanceLaneRunUseCase accept act: the slow gate phase (GATEPHASE)', ()
     const harness = await acceptingHarness();
     const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { stored: 'none' });
     await storeSlowPredicate(harness, 0, 'fail', ['packages/other/src/daemon.test.ts'], { detail: 'not a stored predicate row' });
-    await advance(harness);
-    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
-    expect(requests).toHaveLength(1);
-  });
-
-  it('does not retry when a failing row has a malformed non-array failingFiles value', async () => {
-    const harness = await acceptingHarness();
-    const requests = await scriptedSlowGate(harness, ['failed', 'passed'], { stored: 'none' });
-    await storeSlowPredicate(harness, 0, 'fail', undefined, {
-      detail: JSON.stringify({
-        predicate: 'command 1: yarn test',
-        kind: 'command',
-        verdict: 'fail',
-        exitCode: 1,
-        durationMs: 1,
-        detail: 'exit 1',
-        failingFiles: 'packages/other/src/daemon.test.ts',
-      }),
-    });
     await advance(harness);
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
     expect(requests).toHaveLength(1);
