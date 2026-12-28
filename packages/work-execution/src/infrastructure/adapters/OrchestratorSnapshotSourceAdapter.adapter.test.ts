@@ -1725,7 +1725,7 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
           fableReviewedBrief: false,
           title: null,
           tierText: null,
-          why: "unknown",
+          why: "held",
           reviewEvidence: "none",
           pathsFree: null,
         },
@@ -1863,7 +1863,7 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
         fableReviewedBrief: false,
         title: null,
         tierText: null,
-        why: "unknown",
+        why: "held",
         reviewEvidence: "none",
         pathsFree: null,
       },
@@ -1982,6 +1982,85 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
     expect(readFiles).toHaveBeenCalledTimes(30);
     expect(atBound.pathsFree).toBe(true);
     expect(atBound.ready).toBe(true);
+  });
+
+  it("reads the changed files of many pull requests together", async () => {
+    const dir = await operatorDirectory([
+      {
+        lane: "lane-one",
+        notes: unitNotes({ tier: "1", depends: "none", owned: "packages/one" }),
+      },
+    ]);
+    let active = 0;
+    let mostActive = 0;
+    const readFiles = vi.fn(async () => {
+      active += 1;
+      mostActive = Math.max(mostActive, active);
+      await new Promise((resolve) => setImmediate(resolve));
+      active -= 1;
+      return { outcome: "found" as const, files: [] };
+    });
+    const pullRequests = Array.from({ length: 3 }, (_, index) => ({
+      number: index + 1,
+      headSha: HEAD,
+      baseRef: "main",
+    }));
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        ...unitFactsFixture(dir, {
+          forgeRead: {
+            listOpenPullRequestsByBase: vi.fn(async () => ({
+              outcome: "listed" as const,
+              pullRequests,
+            })),
+            readPullRequestChangedFiles: readFiles,
+          },
+        }),
+        lanePlans: {
+          listLanePlans: vi.fn(async () => [
+            lanePlan([planLane("lane-one", { tier: 1 })]),
+          ]),
+        },
+      })
+      .read();
+
+    expect(readFiles).toHaveBeenCalledTimes(3);
+    expect(mostActive).toBe(3);
+    expect(snapshotUnits(input)[0]!.ready).toBe(true);
+  });
+
+  it("rejects too many units before reading their facts", async () => {
+    const readFiles = vi.fn(async () => ({
+      outcome: "found" as const,
+      files: [],
+    }));
+    const plans = Array.from({ length: 14 }, (_, planIndex) => ({
+      ...lanePlan(
+        Array.from({ length: 300 }, (_, laneIndex) =>
+          planLane(`lane-${planIndex}-${laneIndex}`, { tier: 1 }),
+        ),
+      ),
+      planId: `plan-${planIndex}`,
+    }));
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        operatorDir: "/nonexistent-operator-dir",
+        forgeRead: {
+          listOpenPullRequestsByBase: vi.fn(async () => ({
+            outcome: "listed" as const,
+            pullRequests: [{ number: 7, headSha: HEAD, baseRef: "main" }],
+          })),
+          readPullRequestChangedFiles: readFiles,
+        },
+        lanePlans: {
+          listLanePlans: vi.fn(async () => plans),
+        },
+      })
+      .read();
+
+    expect(readFiles).not.toHaveBeenCalled();
+    expect(input.sourcesUnavailable).toEqual(["units"]);
+    expect(input.units).toEqual([]);
   });
 
   it("assigns why codes in precedence order and maps unreviewed tier 2 and null facts to unknown", async () => {

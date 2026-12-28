@@ -528,11 +528,18 @@ function sha256Of(bytes: Uint8Array): string {
 /** Every lane of every plan, in plan order, with the helper's input for it. */
 function planLanesOf(plans: readonly LanePlanRecord[]): readonly PlanLane[] {
   const lanes: PlanLane[] = [];
+  let unitCount = 0;
   for (const plan of plans) {
     if (plan.lanes.length > MAX_LANES_PER_PLAN) {
       throw new Error("lane plan too large");
     }
     for (const lane of plan.lanes) {
+      if (lane.status !== "dropped" && lane.mergedPr === null) {
+        unitCount += 1;
+        if (unitCount > MAX_UNITS) {
+          throw new Error("unit list too large");
+        }
+      }
       lanes.push({
         record: lane,
         input: {
@@ -586,15 +593,16 @@ function mapUnit(
   afterRefs: boolean,
 ): OrchestratorSnapshotUnit {
   if (facts === null) {
+    const hold = lane.status === "deferred";
     return {
       lane: lane.laneId,
       ready: false,
-      hold: lane.status === "deferred",
+      hold,
       tier2: lane.tier !== 0 && lane.tier !== 1,
       fableReviewedBrief: false,
       title: null,
       tierText: null,
-      why: "unknown",
+      why: hold ? "held" : "unknown",
       reviewEvidence: "none",
       pathsFree: null,
     };
@@ -2011,17 +2019,22 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     ) {
       return null;
     }
+    const readPullRequestChangedFiles =
+      forgeRead.readPullRequestChangedFiles.bind(forgeRead);
+    const answers = await Promise.all(
+      pullRequests.pullRequests.map(async (pullRequest): Promise<unknown> => {
+        try {
+          return await readPullRequestChangedFiles({
+            pullRequestNumber: pullRequest.number,
+            timeoutMs: PULL_REQUEST_FILES_TIMEOUT_MS,
+          });
+        } catch {
+          return null;
+        }
+      }),
+    );
     const files: string[] = [];
-    for (const pullRequest of pullRequests.pullRequests) {
-      let answer: unknown;
-      try {
-        answer = await forgeRead.readPullRequestChangedFiles({
-          pullRequestNumber: pullRequest.number,
-          timeoutMs: PULL_REQUEST_FILES_TIMEOUT_MS,
-        });
-      } catch {
-        return null;
-      }
+    for (const answer of answers) {
       if (
         !isRecord(answer) ||
         answer.outcome !== "found" ||
