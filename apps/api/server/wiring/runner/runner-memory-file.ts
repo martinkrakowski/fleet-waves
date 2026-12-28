@@ -357,38 +357,57 @@ function readFileBytes(filePath: string): FileRead {
   }
 }
 
+/** The latest time that is taken for a loss: a clock that is wrong by more must not close the store for good. */
+function latestLoss(now: number): number {
+  return now + JOB_MEMORY_MS;
+}
+
+/**
+ * When the memory was lost, at the latest: now, or the newest change of the directory or a file in it. Those times keep
+ * a clock that was set back from dating the loss before work it follows. Throws when the directory cannot be read.
+ */
+function lossTime(dir: string, now: number): number {
+  const paths = [dir, ...readdirSync(dir).map((name) => join(dir, name))];
+  const newest = Math.max(now, ...paths.map((path) => Math.ceil(lstatSync(path).mtimeMs)));
+  return Math.min(newest, latestLoss(now));
+}
+
 /** Move the unreadable file aside and flush that: only then is it certain that later loads see it. */
 function recover(dir: string, filePath: string, now: number): RunnerMemoryLoadResult {
+  let lostAt: number;
   try {
-    renameSync(filePath, join(dir, `${ASIDE_PREFIX}${now}-${randomBytes(6).toString("hex")}`));
+    lostAt = lossTime(dir, now);
+    renameSync(filePath, join(dir, `${ASIDE_PREFIX}${lostAt}-${randomBytes(6).toString("hex")}`));
     flushDirectory(dir);
   } catch {
     return { ok: false };
   }
-  return { ok: true, memory: emptyRunnerMemory(), recovered: true, recoveredUntil: now + JOB_MEMORY_MS };
+  return { ok: true, memory: emptyRunnerMemory(), recovered: true, recoveredUntil: lostAt + JOB_MEMORY_MS };
 }
 
 /** The missing file of a directory that was used before: leave an empty file as the sign of the loss, flushed like a file moved aside. */
 function noticeMissing(dir: string, now: number): RunnerMemoryLoadResult {
+  let lostAt: number;
   try {
-    closeSync(openSync(join(dir, `${ASIDE_PREFIX}${now}-missing-${randomBytes(6).toString("hex")}`), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600));
+    lostAt = lossTime(dir, now);
+    closeSync(openSync(join(dir, `${ASIDE_PREFIX}${lostAt}-missing-${randomBytes(6).toString("hex")}`), constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600));
     flushDirectory(dir);
   } catch {
     return { ok: false };
   }
-  return { ok: true, memory: emptyRunnerMemory(), recovered: true, recoveredUntil: now + JOB_MEMORY_MS };
+  return { ok: true, memory: emptyRunnerMemory(), recovered: true, recoveredUntil: lostAt + JOB_MEMORY_MS };
 }
 
 /**
  * JOB_MEMORY_MS after the youngest file was set aside, or 0 without one. A name without a time is judged by the change
- * time of the file; a time in the future, or a directory that cannot be read, counts as now.
+ * time of the file; one more than JOB_MEMORY_MS ahead counts as that, a directory that cannot be read as now.
  */
 function recoveredUntil(dir: string, now: number): number {
   try {
     const times = readdirSync(dir).filter((name) => name.startsWith(ASIDE_PREFIX)).map((name) => {
       const written = ASIDE_TIME.exec(name.slice(ASIDE_PREFIX.length))?.[1];
       const at = written === undefined ? lstatSync(join(dir, name)).ctimeMs : Number(written);
-      return Math.min(at, now) + JOB_MEMORY_MS;
+      return Math.min(at, latestLoss(now)) + JOB_MEMORY_MS;
     });
     return Math.max(0, ...times);
   } catch {

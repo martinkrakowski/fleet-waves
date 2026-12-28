@@ -80,7 +80,8 @@ const damage = (): void => {
 };
 
 beforeEach(() => {
-  clock = 1_700_000_000_000;
+  // Later than every real file time: those date a loss too.
+  clock = 4_000_000_000_000;
   counter = 0;
   dir = mkdtempSync(join(tmpdir(), "lease-memory-"));
 });

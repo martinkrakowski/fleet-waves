@@ -73,7 +73,8 @@ API answers from what it has seen since its own start, so a result is lost with 
 The state directory must exist, belong to the user of the API and not be writable for others; otherwise the API refuses to start.
 One API process uses it at a time: a second one is refused after a second. A memory file that is damaged or gone is a loss. The
 API then starts, says so once on stderr and, for 24 hours, queues only jobs of attempts created after the loss. A start of an
-older attempt is refused with 429, which the conductor reads as "nothing was started". The empty or damaged file
+older attempt is refused with 429, which the conductor reads as "nothing was started". The ages are
+compared by the clock: the API and the conductor must run on one host with a synchronised clock, and nobody sets it back by hand. The empty or damaged file
 `memory.json.unreadable-<time>` is the sign of the loss: leave it in place. Never delete `memory.json` to get past a problem.
 
 With `FLEET_HOSTD_RESULT_OUTBOX=1`, the agent keeps the result of every lane start in a private outbox directory under its state
