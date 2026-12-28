@@ -92,6 +92,7 @@ export * from "./RecordSeatObservationPort.in-port.js";
 export * from "./RecordShadowDayPort.in-port.js";
 export * from "./RefreshChainsPort.in-port.js";
 export * from "./RefreshLaneRunSeatPlanPort.in-port.js";
+export * from "./RefreshSeatHealthPort.in-port.js";
 export * from "./RegisterWorkOrderPort.in-port.js";
 export * from "./ReportAdmissionBacklogPort.in-port.js";
 export * from "./ReportSeatPassRatesPort.in-port.js";
