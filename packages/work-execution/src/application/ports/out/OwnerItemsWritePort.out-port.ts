@@ -29,17 +29,24 @@ export interface ResolvePlanDecisionRequest {
   readonly planRevision: number;
 }
 
-/** One forge observation of an unmerged pull request; a merge is told by its merge record, never here. */
+/** One observation of a pull request; a merged one carries the merge record as its source. */
 export interface ObservePullRequestItemRequest {
   readonly projectId: string;
   readonly repository: string;
   readonly number: number;
-  readonly state: 'open' | 'closed';
+  readonly state: 'open' | 'closed' | 'merged';
+  /** Defaults to `merge-record` for a merged state, `forge-observation` otherwise. */
+  readonly source?: 'forge-observation' | 'merge-record';
   /** The instant of the observation; an item never moves on one older than its last change. */
   readonly observedAtIso: string;
 }
 
-export type OwnerItemsWriteRefusalCode = 'not-configured' | 'unreadable' | 'refused';
+export type OwnerItemsWriteRefusalCode =
+  | 'not-configured'
+  | 'unreadable'
+  | 'refused'
+  | 'state'
+  | 'clock';
 
 export type OpenDecisionItemResult =
   | { readonly outcome: 'opened' }
