@@ -33,8 +33,9 @@ import { runFollowUpsOf } from './run-follow-ups.js';
 import { manifestAcceptanceChecks, PHASED_GATE_PASS_DETAIL, PHASED_RERUN_GATE_PASS_DETAIL, recordGateReceipts, suitesInCiOf } from './collect-gate.js';
 import { isCiCoveredSuite } from '../../../domain/gate-phases.js';
 import { ACCEPTANCE_REFUSAL_DETAILS, CI_OWED_DETAIL } from '../../../domain/park-causes.js';
-import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun } from '../RequestAttemptAcceptanceUseCase.use-case.js';
+import { nonPassingGatePredicatesOf, nonPassingSlowGatePredicatesOfRun, hasUnreadableGateRow } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
+import { conductedRunnerOf } from './conducted-host.js';
 import { normalizeWorkOrderRepository, recordPullRequestLink } from '../ExecuteAuthorizedForgeActionUseCase.use-case.js';
 
 /** The `acceptance-rejected` detail of a head whose slow gate phase failed (GATEPHASE). */
@@ -962,18 +963,45 @@ function acceptUnknownRetryOf(
   return null;
 }
 
-/** The package root of a path (`packages/x`, `apps/x`), or the path itself: a failure inside the lane's own package is the lane's. */
-function packageRootOf(path: string): string {
-  const parts = path.split('/');
-  return (parts[0] === 'packages' || parts[0] === 'apps') && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : path;
+/**
+ * SLOWGATE2: the lane's whole diff between the run's FIRST attempt's base (a fix round's own base covers only that
+ * round) and the latest attempt's head, read through the latest attempt's recorded host. Undefined when
+ * `readChangedPaths` is not wired; null when anything of it cannot be read, which the caller treats as unknown and
+ * never retries on.
+ */
+async function laneDiffOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+): Promise<readonly string[] | null | undefined> {
+  const read = ctx.deps.artifactPort.readChangedPaths;
+  if (read === undefined) {
+    return undefined;
+  }
+  const firstId = record.attemptIds[0];
+  const head = latest.artifacts?.headCommit ?? null;
+  const host = conductedRunnerOf(latest);
+  if (firstId === undefined || head === null || host === null) {
+    return null;
+  }
+  const first = await ctx.deps.attemptRepo.findAttemptById(firstId);
+  if (first === null) {
+    return null;
+  }
+  try {
+    return (await read(latest.worktreePath, first.baseCommit, head, host)) ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /**
  * SLOWGATE: the accept retry ordinal for the slow gate phase, or null. Read from the journal alone, except for the one
  * question a failure needs answered: does it name a file of the lane? The latest accept result at the head must be the
- * slow-gate rejection or the slow-gate unknown. A real failure is retried once, only when every failing file the gate
- * named lies outside the lane's owned paths and outside the packages those paths belong to; a failure that names no
- * file is retried once too, and one that cannot be read is never retried (it goes to the fix round as before).
+ * slow-gate rejection or the slow-gate unknown. A real failure is retried once, only when no failing file the gate
+ * named is one of the lane's owned paths and no failing file lies in the lane's own diff since its first attempt's
+ * base; a failure that names no file is retried once too, and one that cannot be read — an unreadable gate row, a cut
+ * short file list, or an unreadable diff — is never retried (it goes to the fix round as before).
  * An infrastructure answer is retried up to `SLOW_GATE_INFRA_RETRIES` times without using up that one retry. Once those
  * are spent the run parks, and a resume since the last answer gives one more run; never past `LANE_RUN_MAX_RETRY`.
  */
@@ -1023,27 +1051,42 @@ async function slowGateRetryOf(
   if (await suitesInCiOf(ctx, record)) {
     return null;
   }
-  // A fix round that changed nothing at this head after failures only in unowned tests: run it once more.
-  if ((await unownedSlowRerunOf(ctx, record, entries, latest)) !== null) {
-    return acceptIntentsAtHead;
-  }
   try {
+    // A fix round that changed nothing at this head after failures only in unowned tests: run it once more — unless
+    // one of its reported files is the lane's own change, or the lane's diff cannot be read (SLOWGATE2).
+    const rerun = await unownedSlowRerunOf(ctx, record, entries, latest);
+    if (rerun !== null) {
+      const rerunDiff = await laneDiffOf(ctx, record, latest);
+      if (rerunDiff === null || (rerunDiff !== undefined && rerun.some((report) => isOwnedPath(report.file, rerunDiff)))) {
+        return null;
+      }
+      return acceptIntentsAtHead;
+    }
     const workOrder = await ctx.deps.workOrderRepo.findWorkOrderById(record.workOrderId);
     if (workOrder === null) {
       return null;
     }
     const owned = [...workOrder.ownedPaths];
-    const roots = new Set(owned.map(packageRootOf));
     const journal = await ctx.deps.executionJournal.listJournalEntriesForAttempt(latest.id);
     const failing = nonPassingGatePredicatesOf(journal, latest.id, latest.artifacts.headCommit);
     if (failing.length === 0) {
       return null;
     }
-    for (const predicate of failing) {
-      for (const file of predicate.failingFiles ?? []) {
-        if (isOwnedPath(file, owned) || roots.has(packageRootOf(file))) {
-          return null;
-        }
+    // A file that is not listed may be the lane's own, so a cut short list or an unreadable row never retries.
+    if (failing.some((predicate) => predicate.failingFilesTruncated === true)) {
+      return null;
+    }
+    if (hasUnreadableGateRow(journal, latest.id, latest.artifacts.headCommit)) {
+      return null;
+    }
+    const files = failing.flatMap((predicate) => predicate.failingFiles ?? []);
+    const diff = files.length === 0 ? undefined : await laneDiffOf(ctx, record, latest);
+    for (const file of files) {
+      if (isOwnedPath(file, owned)) {
+        return null;
+      }
+      if (diff !== undefined && (diff === null || isOwnedPath(file, diff))) {
+        return null;
       }
     }
     return acceptIntentsAtHead;
