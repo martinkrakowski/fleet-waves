@@ -82,6 +82,7 @@ export * from "./PrepareFixAttemptUseCase.use-case.js";
 export * from "./PreparePullRequestFeedbackFixUseCase.use-case.js";
 export * from "./PreviewSeatSelectionUseCase.use-case.js";
 export * from "./ProbeProjectUseCase.use-case.js";
+export * from "./ProbeSeatHealthUseCase.use-case.js";
 export * from "./PromoteWaitingStartsUseCase.use-case.js";
 export * from "./ProposeReplanUseCase.use-case.js";
 export * from "./ProposeRepositoryLaneExceptionUseCase.use-case.js";
