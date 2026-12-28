@@ -13,7 +13,8 @@ import type {
   CommandCompletionReceipt,
 } from '../../../domain/execution-records.js';
 import type { AgyGuardCheckRecord } from '../../../domain/agy-guard-check.js';
-import { agyLaneJobId } from '../../../domain/agy-lane-job.js';
+import { AGY_LANE_JOB_REASON_MAX, agyLaneJobId } from '../../../domain/agy-lane-job.js';
+import { AttemptRevisionConflictError } from '../../ports/out/AttemptRepositoryPort.out-port.js';
 import type {
   RunnerSessionStatus,
   WorktreeRunState,
@@ -33,6 +34,16 @@ const STORED_RUNNER: AttemptRunnerRecord = {
   model: 'old-model',
   variant: null,
   useFreeSeats: true,
+};
+
+const AGY_RUNNER: AttemptRunnerRecord = {
+  kind: 'agy',
+  remotePort: null,
+  host: 'lane-alias-example',
+  hostName: 'host-a',
+  agent: null,
+  model: 'old-model',
+  variant: null,
 };
 
 function seedAttempt(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
@@ -91,6 +102,24 @@ function endedStatus(settledStart?: unknown): RunnerSessionStatus {
     workspacePreparation: 'prepared' as const,
     workerCommand: 'ended' as const,
     completionReceipt: receipt(),
+    artifactsCollected: false,
+  };
+  if (settledStart === undefined) {
+    return base;
+  }
+  return { ...base, settledStart } as unknown as RunnerSessionStatus;
+}
+
+/**
+ * An ended worker command without a completion receipt: the shape of a start
+ * that settled as failed, so nothing proves that the work ever ended.
+ */
+function endedStatusWithoutReceipt(settledStart?: unknown): RunnerSessionStatus {
+  const base = {
+    runnerReachable: 'reachable' as const,
+    workspacePreparation: 'prepared' as const,
+    workerCommand: 'ended' as const,
+    completionReceipt: null,
     artifactsCollected: false,
   };
   if (settledStart === undefined) {
@@ -266,7 +295,7 @@ describe('the settled outcome of a start', () => {
   it('cancels the attempt with its stop reason and frees the host when the start settled as refused', async () => {
     const check = guardCheck({ callPoint: 'after-run', outcome: 'failed', exitCode: 1, checks: ['process-left'] });
     const { attempts, journal, result } = await reconciled({
-      status: endedStatus({
+      status: endedStatusWithoutReceipt({
         result: { outcome: 'refused', reason: '429 rate limited' },
         guardChecks: [check],
       }),
@@ -293,7 +322,7 @@ describe('the settled outcome of a start', () => {
 
   it('uses an explicit refusal class over the refusal text', async () => {
     const { attempts, journal, result } = await reconciled({
-      status: endedStatus({
+      status: endedStatusWithoutReceipt({
         result: { outcome: 'refused', reason: 'provider said no', reasonClass: 'payment' },
       }),
     });
@@ -305,7 +334,7 @@ describe('the settled outcome of a start', () => {
 
   it('cancels the attempt as unavailable when the runner was unavailable', async () => {
     const { attempts, journal, result } = await reconciled({
-      status: endedStatus({
+      status: endedStatusWithoutReceipt({
         result: { outcome: 'runner-unavailable', reason: 'ssh refused' },
       }),
     });
@@ -324,6 +353,121 @@ describe('the settled outcome of a start', () => {
       stopReason: 'runner-unavailable',
       detail: 'ssh refused',
     });
+  });
+
+  it('keeps the completed work when a matching receipt contradicts a stale refusal', async () => {
+    const { attempts, journal, result } = await reconciled({
+      status: endedStatus({
+        result: { outcome: 'refused', reason: '429 rate limited' },
+      }),
+    });
+
+    expect(result.outcome).toBe('ended');
+    const stored = attempts.records.get(ATTEMPT_ID);
+    expect(stored?.state).toBe('ended');
+    expect(stored?.sessionId).toBe(SESSION_ID);
+    expect(stored?.completionReceipt).toEqual(receipt());
+    expect(stored?.stopReason).toBeUndefined();
+    expect(journal.released).toEqual([ATTEMPT_ID]);
+    expect(journal.entries.at(-1)).toMatchObject({
+      action: 'reconcile',
+      status: 'completed',
+      sessionId: SESSION_ID,
+    });
+  });
+
+  it('keeps the recorded runner when a settled start names another host', async () => {
+    const { attempts, journal, result } = await reconciled({
+      status: endedStatus({
+        result: startedSettlement({
+          runner: {
+            kind: 'agy',
+            remotePort: null,
+            host: null,
+            hostName: 'host-b',
+            agent: 'other-agent',
+            model: 'other-model',
+            variant: null,
+          },
+        }),
+        guardChecks: [guardCheck()],
+      }),
+    });
+
+    expect(result.outcome).toBe('ended');
+    const stored = attempts.records.get(ATTEMPT_ID);
+    expect(stored?.runner).toEqual(STORED_RUNNER);
+    expect(stored?.agyRunUsage).toEqual({ tokensTotal: 1200, wallSeconds: 45 });
+    expect(journal.entries.at(-1)?.status).toBe('completed');
+  });
+
+  it('keeps the recorded runner when a settled start names another ssh alias', async () => {
+    const { attempts, journal, result } = await reconciled({
+      status: endedStatus({
+        result: startedSettlement({
+          runner: {
+            kind: 'agy',
+            remotePort: null,
+            host: 'lane-other-example',
+            hostName: 'host-a',
+            agent: 'other-agent',
+            model: 'other-model',
+            variant: null,
+          },
+        }),
+        guardChecks: [guardCheck()],
+      }),
+    });
+
+    expect(result.outcome).toBe('ended');
+    const stored = attempts.records.get(ATTEMPT_ID);
+    expect(stored?.runner).toEqual(STORED_RUNNER);
+    expect(stored?.agyRunUsage).toEqual({ tokensTotal: 1200, wallSeconds: 45 });
+    expect(journal.entries.at(-1)?.status).toBe('completed');
+  });
+
+  it('refuses a settled reason that is longer than the bound', async () => {
+    const hugeReason = 'r'.repeat(AGY_LANE_JOB_REASON_MAX + 1);
+    for (const outcome of ['refused', 'runner-unavailable', 'blocked'] as const) {
+      const { attempts, journal, result } = await reconciled({
+        status: endedStatusWithoutReceipt({
+          result: { outcome, reason: hugeReason },
+        }),
+      });
+
+      expect(result.outcome, outcome).toBe('unknown');
+      const stored = attempts.records.get(ATTEMPT_ID);
+      expect(stored?.state, outcome).toBe('reconciling');
+      expect(stored?.stopReason, outcome).toBeUndefined();
+      expect(journal.released, outcome).toEqual([]);
+      expect(journal.holds(ATTEMPT_ID), outcome).toBe(true);
+      expect(JSON.stringify(stored), outcome).not.toContain(hugeReason.slice(0, 64));
+      expect(JSON.stringify(journal.entries), outcome).not.toContain(hugeReason.slice(0, 64));
+    }
+  });
+
+  it('saves the attempt before it releases the capacity of a settled start', async () => {
+    const { attempts, journal, result } = await reconciled({
+      status: endedStatus({ result: startedSettlement(), guardChecks: [guardCheck()] }),
+    });
+
+    expect(result.outcome).toBe('ended');
+    expect(attempts.saves).toHaveLength(1);
+    expect(journal.events).toEqual(['save', 'release', 'append']);
+  });
+
+  it('releases no capacity when the save of the settled end conflicts', async () => {
+    const made = scenario({ status: endedStatus({ result: startedSettlement() }) });
+    made.attempts.saveAttempt = async () => {
+      throw new AttemptRevisionConflictError(ATTEMPT_ID, 3, 9);
+    };
+
+    await expect(
+      made.useCase.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: NOW }),
+    ).rejects.toBeInstanceOf(AttemptRevisionConflictError);
+    expect(made.journal.released).toEqual([]);
+    expect(made.journal.holds(ATTEMPT_ID)).toBe(true);
+    expect(made.journal.events).toEqual([]);
   });
 
   it('keeps the reservation when the start ended blocked', async () => {
@@ -375,7 +519,7 @@ describe('the settled outcome of a start', () => {
     };
     const { attempts, journal, result } = await reconciled({
       journalEntries: [startEntry],
-      status: endedStatus({
+      status: endedStatusWithoutReceipt({
         result: { outcome: 'refused', reason: '429 rate limited' },
       }),
     });
@@ -561,7 +705,7 @@ describe('the settled outcome of a start', () => {
 
 describe('adopting the agy job that belongs to the attempt', () => {
   function jobAttempt(dispatchRevision: number): Partial<AttemptRecord> {
-    return { state: 'dispatching', sessionId: null, dispatchRevision };
+    return { state: 'dispatching', sessionId: null, dispatchRevision, runner: AGY_RUNNER };
   }
 
   it('adopts the job of its own dispatch after a crash before the save', async () => {
@@ -635,5 +779,27 @@ describe('adopting the agy job that belongs to the attempt', () => {
     expect(attempts.saves).toEqual([]);
     expect(attempts.records.get(ATTEMPT_ID)?.state).toBe('dispatching');
     expect(journal.holds(ATTEMPT_ID)).toBe(true);
+  });
+
+  it('does not adopt the derived job id of an attempt that did not run on agy', async () => {
+    const ownJob = agyLaneJobId(ATTEMPT_ID, 2);
+    expect(ownJob).toBe(`agy-job-${ATTEMPT_ID}-r2`);
+    const { attempts, journal, result } = await reconciled({
+      attempt: { state: 'dispatching', sessionId: null, dispatchRevision: 2 },
+      worktree: { state: 'running', sessionId: ownJob as string },
+    });
+
+    expect(result.outcome).toBe('unknown');
+    expect(attempts.saves).toEqual([]);
+    const stored = attempts.records.get(ATTEMPT_ID);
+    expect(stored?.state).toBe('dispatching');
+    expect(stored?.sessionId).toBeNull();
+    expect(journal.released).toEqual([]);
+    expect(journal.holds(ATTEMPT_ID)).toBe(true);
+    expect(journal.entries.at(-1)).toMatchObject({
+      action: 'reconcile',
+      status: 'ambiguous',
+      sessionId: null,
+    });
   });
 });
