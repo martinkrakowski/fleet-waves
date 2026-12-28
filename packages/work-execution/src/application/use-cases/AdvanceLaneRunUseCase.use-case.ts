@@ -177,7 +177,7 @@ export interface AdvanceLaneRunDependencies {
        */
       readonly appendJournalEntry?: ExecutionJournalPort['appendJournalEntry'];
     };
-  readonly artifactPort: Pick<AttemptArtifactPort, 'readBriefManifest' | 'verifyArtifactManifest' | 'readBriefFile' | 'readChangedPaths' | 'readTrackedPaths' | 'readFileLineCount'>;
+  readonly artifactPort: Pick<AttemptArtifactPort, 'readBriefManifest' | 'verifyArtifactManifest' | 'readBriefFile' | 'readChangedPaths' | 'readChangedLineRanges' | 'readTrackedPaths' | 'readFileLineCount'>;
   /**
    * Digest used to verify a prior attempt's frozen brief prose against its
    * manifest when filling a fix handover (KF-21b); default
@@ -204,6 +204,11 @@ export interface AdvanceLaneRunDependencies {
    * its brief-check verdict. Absent or `false`: it runs from its own state, only after a passed brief check.
    */
   readonly codeReviewBesideBriefCheck?: boolean;
+  /**
+   * `policy.conductor.convergingReviews`: `true` lets a code review after a fix round keep new findings on lines the
+   * fix did not touch for later. Absent or `false`: every review is asked and judged without that rule. Nothing reads it yet.
+   */
+  readonly convergingReviews?: boolean;
   /** Waits for the second review's session start; absent → a real timer. Tests inject a fake. */
   readonly sleep?: (ms: number) => Promise<void>;
   /** policy.perLaneCostCeiling; absent = no ceiling. */
