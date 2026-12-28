@@ -1,4 +1,4 @@
-// Hand-written barrel (not @generated): re-exports the merge-pass live-action module's public surface.
+// Hand-written barrel (not @generated): re-exports the merge-pass live-action modules' public surfaces.
 export { performMergeLiveAction } from './live-actions.js';
 export type {
   MergeLiveActionDependencies,
@@ -8,3 +8,5 @@ export type {
   MergeLiveActionRequest,
   MergeLivePostStatus,
 } from './live-actions.js';
+export { executeAdoptedLiveAction, isLiveAdopted, isLiveAdoptedPark } from './adopted-live-actions.js';
+export type { AdoptedLiveActionDependencies, AdoptedLiveAuthorLogin, AdoptedLiveDoctorPort, AdoptedLiveDoctorResult, AdoptedLiveEligibilityInput } from './adopted-live-actions.js';
