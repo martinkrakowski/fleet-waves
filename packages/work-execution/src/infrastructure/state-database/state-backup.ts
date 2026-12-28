@@ -5,12 +5,18 @@
  * file. The copy is made with SQLite's own backup, under a `.partial` name, and gets its final
  * name only after the check passed. Old copies are removed only after that.
  *
- * Besides the state database wrapper, this is the one other direct user of the connection that
- * `openStateConnection` returns. It runs no statement of its own on the source.
+ * `copyStateDatabase` makes one such copy at a path the caller names, for a caller that needs
+ * the database beside another file and not in the state directory's own backup folder.
+ *
+ * That copy reads its source through a read-only connection of its own: a read-write connection
+ * would replay a hot rollback journal, and the rollback would rewrite the database and the
+ * journal the caller reads. A source that holds such a journal is refused instead.
  */
 
 import {
   closeSync,
+  constants as fsConstants,
+  fstatSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -22,11 +28,13 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 
 import { installSqliteWarningFilter, loadNodeSqlite, type NodeSqlite } from './node-sqlite.js';
 import {
   openStateConnection,
   StateDatabaseRefusedError,
+  stateDatabaseReasonOf,
   type StateDatabaseReason,
 } from './open-state-connection.js';
 
@@ -49,6 +57,19 @@ export type StateBackupRefusal =
   | 'copy-failed'
   | 'check-failed'
   | 'backup-folder-invalid';
+
+/** Why one copy of a state database was refused; every refusal is a named code. */
+export type StateDatabaseCopyRefusal =
+  | StateDatabaseReason
+  | 'source-empty'
+  | 'source-hot-journal'
+  | 'target-exists'
+  | 'copy-failed'
+  | 'check-failed';
+
+export type StateDatabaseCopyResult =
+  | { readonly outcome: 'copied'; readonly records: number }
+  | { readonly outcome: 'refused'; readonly reason: StateDatabaseCopyRefusal };
 
 export type StateDatabaseFileCheck =
   | { readonly ok: true; readonly records: number }
@@ -81,6 +102,16 @@ export interface BackupStateDatabaseOptions extends CheckStateDatabaseDeps {
   readonly loadSqlite?: () => NodeSqlite | null;
   /** Replacement for the delete of one old copy, for tests only. */
   readonly removeOldCopy?: (filePath: string) => void;
+}
+
+/** The options one copy needs: the limit and the clock that judges it. */
+export interface CopyStateDatabaseOptions extends CheckStateDatabaseDeps {
+  /** The longest the copy may take; the default is the backup's own limit. */
+  readonly timeLimitMs?: number;
+  /** The clock the limit is judged at; the default is the process clock. */
+  readonly nowMs?: () => number;
+  /** Replacement for the SQLite module loader, for tests only. */
+  readonly loadSqlite?: () => NodeSqlite | null;
 }
 
 function hasErrno(error: unknown, code: string): boolean {
@@ -143,6 +174,11 @@ function lookUp(filePath: string): Stats | 'unknown' | null {
   }
 }
 
+/** True when a side file has the name one of this database would have, or cannot be looked up. */
+function hasSideFiles(target: string): boolean {
+  return SIDE_SUFFIXES.some((suffix) => lookUp(`${target}${suffix}`) !== null);
+}
+
 function backupFunctionOf(load: () => NodeSqlite | null): NodeSqlite['backup'] | null {
   installSqliteWarningFilter();
   const backup = load()?.backup;
@@ -161,19 +197,20 @@ function prepareFolder(folder: string): StateBackupRefusal | null {
   return found !== null && found !== 'unknown' && found.isDirectory() ? null : 'backup-folder-invalid';
 }
 
-function createPartial(partial: string): StateBackupRefusal | null {
+/** Creates one copy file exclusively and privately; `null` when it is there. */
+function createExclusiveFile(target: string): 'target-exists' | 'copy-failed' | null {
   try {
-    closeSync(openSync(partial, 'wx', COPY_MODE));
+    closeSync(openSync(target, 'wx', COPY_MODE));
     return null;
   } catch (error) {
     return hasErrno(error, 'EEXIST') ? 'target-exists' : 'copy-failed';
   }
 }
 
-function removePartial(partial: string): void {
+function removeCopyFiles(target: string): void {
   for (const suffix of ['', ...SIDE_SUFFIXES]) {
     try {
-      rmSync(`${partial}${suffix}`, { force: true });
+      rmSync(`${target}${suffix}`, { force: true });
     } catch {
       // The refusal already stands; a file left here is counted as unfinished later.
     }
@@ -188,7 +225,7 @@ async function copyWithin(
   backup: NodeSqlite['backup'],
   source: DatabaseSync,
   target: string,
-  options: BackupStateDatabaseOptions,
+  options: CopyStateDatabaseOptions,
 ): Promise<void> {
   const nowMs = options.nowMs ?? (() => performance.now());
   const deadline = nowMs() + (options.timeLimitMs ?? STATE_BACKUP_TIME_LIMIT_MS);
@@ -254,10 +291,10 @@ async function makeCopy(
     // Saves a whole copy; the link in `giveFinalName` still guards a name taken during the run.
     if (lookUp(final) !== null) return { reason: 'target-exists' };
     const partial = `${final}${PARTIAL_SUFFIX}`;
-    const refused = createPartial(partial);
+    const refused = createExclusiveFile(partial);
     if (refused !== null) return { reason: refused };
     const copied = await fillAndName(backup, source, partial, final, options);
-    if ('reason' in copied) removePartial(partial);
+    if ('reason' in copied) removeCopyFiles(partial);
     return copied;
   } finally {
     closeQuietly(source);
@@ -339,4 +376,177 @@ export async function backupStateDatabase(options: BackupStateDatabaseOptions): 
 
   const retention = removeOldCopies(folder, name, options.removeOldCopy ?? unlinkSync);
   return { outcome: 'backed-up', name, records: copied.records, ...retention };
+}
+
+/** The reason a source cannot be copied, or `null` when it can be opened. */
+function sourceRefusal(source: string): StateDatabaseCopyRefusal | null {
+  const status = lookUp(source);
+  if (status === null) return 'file-missing';
+  // An empty file holds no database: opening it would write its header.
+  if (status !== 'unknown' && status.isFile() && status.size === 0) return 'source-empty';
+  return null;
+}
+
+const SOURCE_OPEN_FLAGS =
+  fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
+const SOURCE_BUSY_TIMEOUT_MS = 10_000;
+const REQUIRED_SOURCE_MODE = 0o600;
+const SQLITE_ERROR_CODE = 'ERR_SQLITE_ERROR';
+/** SQLite's answer when a hot rollback journal would have to be replayed to open the source. */
+const SQLITE_READONLY_ROLLBACK = 776;
+
+function closeFdQuietly(fd: number): void {
+  try {
+    closeSync(fd);
+  } catch {
+    // The descriptor was already checked; a failed close changes no refusal.
+  }
+}
+
+/**
+ * True when SQLite refused the source because it holds a hot rollback journal: only a write
+ * could replay that journal, and a copy never writes to the source.
+ */
+function isHotJournalRefusal(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false;
+  const candidate = error as { code?: unknown; errcode?: unknown };
+  return candidate.code === SQLITE_ERROR_CODE && candidate.errcode === SQLITE_READONLY_ROLLBACK;
+}
+
+/**
+ * The refusal an SQLite error names, or the error itself when it names none. A hot rollback
+ * journal is left as it is: the caller answers that one with its own reason.
+ */
+function refusalFrom(error: unknown, source: string): unknown {
+  if (isHotJournalRefusal(error)) return error;
+  const reason = stateDatabaseReasonOf(error);
+  return reason === null ? error : new StateDatabaseRefusedError(reason, source);
+}
+
+function openSourceFd(source: string): number {
+  let fd: number;
+  try {
+    fd = openSync(source, SOURCE_OPEN_FLAGS);
+  } catch (error) {
+    if (hasErrno(error, 'ENOENT')) throw new StateDatabaseRefusedError('file-missing', source);
+    if (hasErrno(error, 'ELOOP') || hasErrno(error, 'EISDIR') || hasErrno(error, 'ENXIO')) {
+      throw new StateDatabaseRefusedError('file-not-regular', source);
+    }
+    throw new StateDatabaseRefusedError('file-unreadable', source);
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new StateDatabaseRefusedError('file-not-regular', source);
+    if ((info.mode & 0o7777) !== REQUIRED_SOURCE_MODE) {
+      throw new StateDatabaseRefusedError('file-permissions', source);
+    }
+    return fd;
+  } catch (error) {
+    closeFdQuietly(fd);
+    throw error;
+  }
+}
+
+function checkSourceSchema(connection: DatabaseSync, source: string): void {
+  const answer = connection.prepare('PRAGMA schema_version').get();
+  if (answer === null || typeof answer !== 'object') {
+    throw new StateDatabaseRefusedError('file-damaged', source);
+  }
+  const version = (answer as { schema_version?: unknown }).schema_version;
+  if (typeof version !== 'number' || !Number.isInteger(version) || version < 0) {
+    throw new StateDatabaseRefusedError('file-damaged', source);
+  }
+}
+
+/**
+ * Opens the source for a copy without writing to it and without switching its journal mode: a
+ * DELETE-mode database must stay DELETE mode, and a read-only connection never replays a hot
+ * rollback journal, so neither the database nor its journal is changed by the copy.
+ */
+function openSourceForCopy(sqlite: NodeSqlite, source: string): DatabaseSync {
+  const fd = openSourceFd(source);
+  let connection: DatabaseSync;
+  try {
+    const anchored = process.platform === 'linux' ? '/proc/self/fd' : '/dev/fd';
+    const url = pathToFileURL(`${anchored}/${fd}`);
+    url.search = 'mode=ro';
+    connection = new sqlite.DatabaseSync(url, { timeout: SOURCE_BUSY_TIMEOUT_MS });
+  } catch (error) {
+    closeFdQuietly(fd);
+    throw refusalFrom(error, source);
+  }
+  closeFdQuietly(fd);
+  try {
+    checkSourceSchema(connection, source);
+    return connection;
+  } catch (error) {
+    closeQuietly(connection);
+    throw error instanceof StateDatabaseRefusedError ? error : refusalFrom(error, source);
+  }
+}
+
+/**
+ * Copies one state database to another path with SQLite's own backup, so the rows that are
+ * still in the source's side file travel with it. The target is created exclusively and
+ * privately, and the copy is checked before it is answered; a refused copy leaves no target
+ * behind. The source is only read: its rows never change, and a source that holds a hot
+ * rollback journal is refused rather than rolled back.
+ */
+export async function copyStateDatabase(
+  sourcePath: string,
+  targetPath: string,
+  options: CopyStateDatabaseOptions = {},
+): Promise<StateDatabaseCopyResult> {
+  const source = resolve(sourcePath);
+  const target = resolve(targetPath);
+
+  const refusedSource = sourceRefusal(source);
+  if (refusedSource !== null) return { outcome: 'refused', reason: refusedSource };
+
+  installSqliteWarningFilter();
+  const sqlite = (options.loadSqlite ?? loadNodeSqlite)();
+  if (sqlite === null || typeof sqlite.backup !== 'function') {
+    return { outcome: 'refused', reason: 'sqlite-missing' };
+  }
+  const backup = sqlite.backup;
+  const open =
+    options.open ?? ((opened: { readonly filePath: string }) => openSourceForCopy(sqlite, opened.filePath));
+
+  let connection: DatabaseSync;
+  try {
+    connection = open({ filePath: source, create: false });
+  } catch (error) {
+    if (isHotJournalRefusal(error)) {
+      return { outcome: 'refused', reason: 'source-hot-journal' };
+    }
+    return {
+      outcome: 'refused',
+      reason: error instanceof StateDatabaseRefusedError ? error.reason : 'copy-failed',
+    };
+  }
+  try {
+    // A side file without its database is not this copy's: SQLite would read it into the copy,
+    // and the clean-up of a failed copy would delete it.
+    if (hasSideFiles(target)) return { outcome: 'refused', reason: 'target-exists' };
+    const created = createExclusiveFile(target);
+    if (created !== null) return { outcome: 'refused', reason: created };
+    try {
+      await copyWithin(backup, connection, target, options);
+    } catch {
+      removeCopyFiles(target);
+      return { outcome: 'refused', reason: 'copy-failed' };
+    }
+    const check = checkStateDatabaseFile(target, options);
+    if (!check.ok) {
+      removeCopyFiles(target);
+      return { outcome: 'refused', reason: check.reason };
+    }
+    if (hasSideFiles(target)) {
+      removeCopyFiles(target);
+      return { outcome: 'refused', reason: 'check-failed' };
+    }
+    return { outcome: 'copied', records: check.records };
+  } finally {
+    closeQuietly(connection);
+  }
 }

@@ -1,6 +1,6 @@
 // The runner guard runs after the setup guard and before `security.ts`. It owns the
 // /runner path space: two disjoint credential classes (the static per-host runner
-// credential on the pull class, the per-lease job token on the job class), no
+// credential on the pull and result classes, the per-lease job token on the job class), no
 // shared API bearer, no browser origin. Every refusal is fixed-body and no-store.
 import { createHash, timingSafeEqual } from "node:crypto";
 import { types } from "node:util";
@@ -15,8 +15,10 @@ import {
   jobIdOfRunnerPath,
   readBearerToken,
   type RunnerIdentity,
+  type RunnerPathClass,
 } from "../wiring/runner/runner-credentials.js";
 import { readBoundedRawBody } from "../wiring/http-input.js";
+import { getLeaseStore } from "../wiring/runner/runner-leases.js";
 import {
   checkRunnerAuthRateLimit,
   declaredBodyTooLarge,
@@ -142,18 +144,28 @@ function failed(
   return refuse(event, status);
 }
 
+/** Unmounted unless configured: the credential port, and for jobs the verifier or for results a durable store.
+ *  Checked before any origin, transport, limiter or credential work. */
+function unmounted(pathClass: RunnerPathClass): boolean {
+  if (getRunnerCredentialPort() === null) {
+    return true;
+  }
+  if (pathClass === "job") {
+    return getJobTokenVerifierPort() === null;
+  }
+  if (pathClass === "result") {
+    return !getLeaseStore().durable;
+  }
+  return false;
+}
+
 export default defineEventHandler(async (event) => {
   const rawPath = event.path || "/";
   const pathClass = classifyRunnerPath(rawPath);
   if (pathClass === "not-runner") {
     return undefined;
   }
-  if (pathClass === "unknown") {
-    return refuse(event, 404);
-  }
-  // Unmounted unless configured: without the credential port (and, for jobs, the verifier) nothing under
-  // /runner answers anything but a fixed 404, before any transport, limiter or credential work.
-  if (getRunnerCredentialPort() === null || (pathClass === "job" && getJobTokenVerifierPort() === null)) {
+  if (pathClass === "unknown" || unmounted(pathClass)) {
     return refuse(event, 404);
   }
   const origin = getRequestHeader(event, "origin");
@@ -188,7 +200,7 @@ export default defineEventHandler(async (event) => {
     return tooManyRequests(event, credentialBudget.retryAfterSeconds);
   }
 
-  if (pathClass === "pull") {
+  if (pathClass === "pull" || pathClass === "result") {
     // An API credential is never a runner credential, even if its digest is listed.
     if (isApiCredential(token)) {
       return failed(event, 401, keys, true);
@@ -202,7 +214,7 @@ export default defineEventHandler(async (event) => {
       return bodyRefusal;
     }
     setResponseHeader(event, "cache-control", "no-store");
-    event.context.runnerRoute = { kind: "pull", identity: credential.identity };
+    event.context.runnerRoute = { kind: pathClass, identity: credential.identity };
     return undefined;
   }
 

@@ -55,7 +55,10 @@ import {
   LaneRunJournalAdapter,
   LaneRunRepositoryAdapter,
   WorkOrderRepositoryAdapter,
+  copyStateDatabase,
   isLeaseLapsed,
+  readAttemptStoreMarker,
+  STATE_DATABASE_FILE_NAME,
   type WatchLaneRunPort,
   type LaneRunJournalEntryRecord,
   type ConductorDriverLeaseRecord,
@@ -2220,6 +2223,21 @@ function isEnoent(error: unknown): boolean {
 }
 
 /**
+ * Copies the state database into the scratch directory when the copied attempt store is a
+ * marker: the records live in the database, so the scratch copy needs it beside the marker.
+ * The copy is SQLite's own, so the rows still in the source's side file travel with it, and
+ * the source is only read. A state directory without a marker opens no database at all.
+ */
+async function copyDryRunStateDatabase(stateDir: string, scratch: string): Promise<boolean> {
+  if ((await readAttemptStoreMarker(scratch)) === undefined) return true;
+  const copied = await copyStateDatabase(
+    join(stateDir, STATE_DATABASE_FILE_NAME),
+    join(scratch, STATE_DATABASE_FILE_NAME),
+  );
+  return copied.outcome === 'copied';
+}
+
+/**
  * Copy one dry-run state store from a descriptor that cannot follow a symbolic link. `O_NONBLOCK`
  * keeps a FIFO from blocking the open; `fstat` then refuses any descriptor that is not a regular
  * file. Only the open of the source may report a missing file: a later failure never surfaces as
@@ -2546,6 +2564,10 @@ async function dryRunCommand(
           io.stderr(`conductor run --dry-run could not copy the state stores\n${CONDUCTOR_HELP}\n`);
           return 1;
         }
+      }
+      if (!(await copyDryRunStateDatabase(options.stateDir, scratch))) {
+        io.stderr(`conductor run --dry-run could not copy the state stores\n${CONDUCTOR_HELP}\n`);
+        return 1;
       }
       if (!(await copyDryRunJournalDirectory(options.stateDir, scratch, options.beforeJournalEntryCopy))) {
         io.stderr(`conductor run --dry-run could not copy the state stores\n${CONDUCTOR_HELP}\n`);
