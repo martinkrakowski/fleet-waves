@@ -27,6 +27,7 @@ import type {
   PlannedLaneRecord,
 } from "../../domain/lane-plan-records.js";
 import type { LaneRunRecord } from "../../domain/lane-run-records.js";
+import { WORK_ORDER_STATES } from "../../domain/value-objects/WorkOrderState.vo.js";
 import type { OrchestratorTickRecord } from "../../application/ports/out/OrchestratorTickJournalPort.out-port.js";
 import {
   buildOrchestratorSnapshot,
@@ -2164,6 +2165,148 @@ describe("OrchestratorSnapshotSourceAdapter", () => {
       ["lane-unreviewed", "unknown"],
       ["lane-unreadable", "unknown"],
     ]);
+  });
+
+  it.each(WORK_ORDER_STATES)("blocks a unit and its paths by an order that is %s, unless it has ended", async (state) => {
+    const dir = await operatorDirectory([
+      {
+        lane: "lane-order",
+        notes: unitNotes({ tier: "1", depends: "none", owned: "packages/order" }),
+      },
+      {
+        lane: "lane-neighbour",
+        notes: unitNotes({ tier: "1", depends: "none", owned: "packages/order" }),
+      },
+    ]);
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        ...unitFactsFixture(dir, {
+          workOrderRepo: {
+            listWorkOrdersByProject: vi.fn(async () => [
+              workOrder("wo-fleet-v2-lane-order-001", {
+                state,
+                ownedPaths: ["packages/order"],
+              }),
+            ]),
+          },
+        }),
+        lanePlans: {
+          listLanePlans: vi.fn(async () => [
+            lanePlan([
+              planLane("lane-order", { tier: 1 }),
+              planLane("lane-neighbour", { tier: 1 }),
+            ]),
+          ]),
+        },
+      })
+      .read();
+
+    const ended = state === "merged" || state === "stopped";
+    expect(
+      snapshotUnits(input).map((unit) => [unit.lane, unit.ready, unit.why]),
+    ).toEqual([
+      ["lane-order", ended, ended ? null : "has-order"],
+      ["lane-neighbour", ended, ended ? null : "paths-busy"],
+    ]);
+  });
+
+  it("names the earlier reason when two known reasons apply", async () => {
+    const missing = {
+      projectId: "project-1",
+      planId: "plan-1",
+      laneId: "lane-missing",
+    };
+    const dir = await operatorDirectory([
+      { lane: "lane-order-no-brief", notes: null, dispatch: null },
+      { lane: "lane-no-brief-deps", notes: null, dispatch: null },
+      {
+        lane: "lane-deps-paths",
+        notes: unitNotes({ tier: "1", depends: "none", owned: "packages/busy" }),
+      },
+    ]);
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        ...unitFactsFixture(dir, {
+          workOrderRepo: {
+            listWorkOrdersByProject: vi.fn(async () => [
+              workOrder("wo-fleet-v2-lane-order-no-brief-001", {
+                ownedPaths: ["packages/order"],
+              }),
+            ]),
+          },
+          forgeRead: {
+            listOpenPullRequestsByBase: vi.fn(async () => ({
+              outcome: "listed" as const,
+              pullRequests: [{ number: 9, headSha: HEAD, baseRef: "main" }],
+            })),
+            readPullRequestChangedFiles: vi.fn(async () => ({
+              outcome: "found" as const,
+              files: ["packages/busy/file.ts"],
+            })),
+          },
+        }),
+        lanePlans: {
+          listLanePlans: vi.fn(async () => [
+            lanePlan([
+              planLane("lane-order-no-brief", { tier: 1 }),
+              planLane("lane-no-brief-deps", { tier: 1, after: [missing] }),
+              planLane("lane-deps-paths", { tier: 1, after: [missing] }),
+            ]),
+          ]),
+        },
+      })
+      .read();
+
+    const units = snapshotUnits(input);
+    expect(units.map((unit) => [unit.lane, unit.why])).toEqual([
+      ["lane-order-no-brief", "has-order"],
+      ["lane-no-brief-deps", "no-brief"],
+      ["lane-deps-paths", "deps-unmerged"],
+    ]);
+    expect(units[2]!.pathsFree).toBe(false);
+  });
+
+  it.each([
+    [
+      "a read that throws",
+      vi.fn(async () => {
+        throw new Error("unreachable");
+      }),
+    ],
+    ["a forge without the read", undefined],
+    [
+      "a file name that is not text",
+      vi.fn(async () => ({ outcome: "found" as const, files: ["a.ts", 7] })),
+    ],
+  ])("leaves the paths unknown and the unit not ready after %s", async (_name, readFiles) => {
+    const dir = await operatorDirectory([
+      {
+        lane: "lane-one",
+        notes: unitNotes({ tier: "1", depends: "none", owned: "packages/one" }),
+      },
+    ]);
+    const input = await new SnapshotAdapterFactory()
+      .build({
+        ...unitFactsFixture(dir, {
+          forgeRead: {
+            listOpenPullRequestsByBase: vi.fn(async () => ({
+              outcome: "listed" as const,
+              pullRequests: [{ number: 7, headSha: HEAD, baseRef: "main" }],
+            })),
+            readPullRequestChangedFiles: readFiles,
+          } as unknown as OrchestratorSnapshotSourceAdapterOptions["forgeRead"],
+        }),
+        lanePlans: {
+          listLanePlans: vi.fn(async () => [
+            lanePlan([planLane("lane-one", { tier: 1 })]),
+          ]),
+        },
+      })
+      .read();
+
+    const unit = snapshotUnits(input)[0]!;
+    expect([unit.pathsFree, unit.ready, unit.why]).toEqual([null, false, "unknown"]);
+    expect(input.sourcesUnavailable).not.toContain("prs");
   });
 
   it("reports an unreadable owner hold as null and never as false", async () => {

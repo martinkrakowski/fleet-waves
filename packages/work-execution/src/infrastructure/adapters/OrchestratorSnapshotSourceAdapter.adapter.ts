@@ -1080,8 +1080,11 @@ function workOrderFactsOf(value: unknown): WorkOrderFacts | null {
   };
 }
 
-/** The approved orders of the work-order rows, or null when they cannot be read. */
-function approvedOrdersOf(
+/**
+ * The orders that hold their unit and their paths: every one that is not merged
+ * or stopped, so also one that is being built. Null when they cannot be read.
+ */
+function activeOrdersOf(
   workOrders: readonly WorkOrderFacts[] | null,
 ): readonly OrchestratorUnitFactsOrder[] | null {
   if (workOrders === null) {
@@ -1089,7 +1092,7 @@ function approvedOrdersOf(
   }
   const orders: OrchestratorUnitFactsOrder[] = [];
   for (const order of workOrders) {
-    if (order.state !== "approved") {
+    if (order.state === "merged" || order.state === "stopped") {
       continue;
     }
     orders.push({ id: order.id, ownedPaths: order.ownedPaths });
@@ -1097,7 +1100,7 @@ function approvedOrdersOf(
   return orders;
 }
 
-/** Read and validate every work-order row before any approved-order fact is derived. */
+/** Read and validate every work-order row before any order fact is derived. */
 async function readWorkOrderFacts(
   workOrderRepo: Pick<WorkOrderRepositoryPort, "listWorkOrdersByProject">,
   notes: Set<string>,
@@ -2083,7 +2086,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       return await readUnitFacts({
         dir: operatorDir,
         lanes: lanes.map((lane) => lane.input),
-        approvedOrders: approvedOrdersOf(workOrders),
+        approvedOrders: activeOrdersOf(workOrders),
         openPullRequestFiles,
         sha256: this.options.sha256 ?? sha256Of,
       });
