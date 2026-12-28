@@ -7,7 +7,7 @@
 import { loadInstallation } from "@fleet/installation";
 
 import { listenHostRefusal } from "../wiring/listen-host";
-import { configureRunnerFromEnv, refuseListedApiToken } from "../wiring/runner/runner-operator-config";
+import { configureRunnerFromEnv, refuseListedApiToken, runnerMemoryNotice } from "../wiring/runner/runner-operator-config";
 import { configureFleetApiRuntime } from "../wiring/runtime";
 import { bootstrapSetupModeFromEnv } from "../wiring/setup-mode";
 import { configureServiceCredentialFromEnv } from "../wiring/service-caller";
@@ -108,5 +108,9 @@ export default definePlugin(() => {
   if (!started.ok) {
     process.stderr.write(`fleet-api: refusing to start: ${started.reason}\n`);
     process.exit(1);
+  }
+  const notice = runnerMemoryNotice();
+  if (notice !== null) {
+    process.stderr.write(`fleet-api: ${notice}\n`);
   }
 });
