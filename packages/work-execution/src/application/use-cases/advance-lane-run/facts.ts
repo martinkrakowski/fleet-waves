@@ -1,6 +1,7 @@
 /** The facts readers and admission hook of AdvanceLaneRunUseCase (AL-2). */
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
+import { agyLaneJobId } from '../../../domain/agy-lane-job.js';
 import { parseSeatTool, type AttemptRecord } from '../../../domain/execution-records.js';
 import type { ArtifactManifestVerdict } from '../../../domain/artifact-manifest.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
@@ -101,7 +102,9 @@ const NO_PROGRESS_HEAD_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
  * checked-out commit provably equals the head the fix started from (the prior attempt's
  * collected head). Every unknown (no anchor, no prior head, an unwired inspect port, a
  * missing recorded host, a throw, a malformed commit) reads false, so a seat is never
- * ended on a guess. At most one worktree read, made only once the cap has elapsed.
+ * ended on a guess. A fix attempt whose session id is the job id of its own dispatch
+ * is exempt before the worktree read: it works on a copy. At most one worktree read,
+ * made only once the cap has elapsed.
  */
 export async function fixAttemptNoProgress(
   ctx: AdvanceStepContext,
@@ -111,6 +114,11 @@ export async function fixAttemptNoProgress(
   nowIso: string,
 ): Promise<boolean> {
   if (latest.seatSelection?.role !== 'fix' || anchorMs === null || prior === null) {
+    return false;
+  }
+  // A lane that runs as its own job works on a copy, so a clean worktree here says nothing about it; its time limit still ends it.
+  const ownJobId = agyLaneJobId(latest.id, latest.dispatchRevision);
+  if (ownJobId !== null && ownJobId === latest.sessionId) {
     return false;
   }
   const capMinutes = ctx.deps.fixNoProgressCapMinutes ?? FIX_NO_PROGRESS_CAP_DEFAULT_MINUTES;
