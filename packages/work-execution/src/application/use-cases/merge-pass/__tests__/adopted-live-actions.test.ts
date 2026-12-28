@@ -422,6 +422,91 @@ describe('adopted live actions', () => {
     expect(h.state.grantCalls).toBe(0);
     expect(intentCount(h)).toBe(0);
   });
+  it('a getter isProxy on dependencies is never invoked and the call is refused', async () => {
+    const h = harness();
+    let getterCalls = 0;
+    const deps = { ...h.deps };
+    Object.defineProperty(deps, 'isProxy', { enumerable: true, get: () => { getterCalls += 1; return types.isProxy; } });
+    const result = await executeAdoptedLiveAction(deps as never, makeInput(h));
+    expect(reportOf(result)).toMatchObject({ decision: 'no-action', reasonCode: 'invalid-request' });
+    expect(getterCalls).toBe(0);
+    expect(h.state.grantCalls).toBe(0);
+    expect(intentCount(h)).toBe(0);
+  });
+  it('entry repoDigest differing from the request repoDigest is refused before grant', async () => {
+    const h = harness();
+    const result = await executeAdoptedLiveAction(h.deps, makeInput(h, makeEntry({ repoDigest: 'fedcba987654' })));
+    expect(reportOf(result)).toMatchObject({ decision: 'no-action', reasonCode: 'invalid-request' });
+    expect(h.state.adoptionReads).toBe(0);
+    expect(h.state.grantCalls).toBe(0);
+    expect(intentCount(h)).toBe(0);
+  });
+  it('tier 2 premerge-carry with a null receipt head is refused record-mismatch', async () => {
+    const h = harness();
+    const result = await executeAdoptedLiveAction(h.deps, makeInput(
+      h,
+      makeEntry({ tier: 2 }),
+      makeDecision({ action: 'premerge-carry', receiptHeadOid: null }),
+    ));
+    expect(reportOf(result)).toMatchObject({ decision: 'no-action', reasonCode: 'record-mismatch' });
+    expect(h.state.grantCalls).toBe(0);
+    expect(intentCount(h)).toBe(0);
+    expect(h.forgeActions).toHaveLength(0);
+  });
+  it('a throwing pull-request read answers pr-unreadable without throwing', async () => {
+    const h = harness();
+    h.deps.forgePrRead.readPullRequest = async () => { throw new Error('read failed'); };
+    const result = await executeAdoptedLiveAction(h.deps, makeInput(h));
+    expect(reportOf(result)).toMatchObject({ decision: 'no-action', reasonCode: 'pr-unreadable' });
+    expect(h.state.grantCalls).toBe(0);
+    expect(intentCount(h)).toBe(0);
+  });
+  it('a pull request retargeted away from the adoption base is refused pr-unreadable', async () => {
+    const h = harness({ prAnswer: makePullRequestAnswer({ baseRef: 'release' }) });
+    const result = await executeAdoptedLiveAction(h.deps, makeInput(h));
+    expect(reportOf(result)).toMatchObject({ decision: 'no-action', reasonCode: 'pr-unreadable' });
+    expect(h.state.grantCalls).toBe(0);
+    expect(intentCount(h)).toBe(0);
+    expect(h.forgeActions).toHaveLength(0);
+  });
+  it('an adoption mode flip after grant refuses adoption-changed with no intent or forge write', async () => {
+    const h = harness();
+    const issue = h.deps.mergeGrant.issueMergeGrant;
+    h.deps.mergeGrant.issueMergeGrant = async (request) => {
+      const answer = await issue(request);
+      h.state.adoptionAnswers = [{ status: 'ok', record: makeAdoption({ mode: 'shadow' }) }];
+      return answer;
+    };
+    const result = await executeAdoptedLiveAction(h.deps, makeInput(h));
+    expect(reportOf(result)).toMatchObject({ decision: 'no-action', reasonCode: 'adoption-changed' });
+    expect(intentCount(h)).toBe(0);
+    expect(h.forgeActions).toHaveLength(0);
+  });
+  it('an adoption mode flip during the intent append stops the forge action', async () => {
+    const h = harness();
+    let changed = false;
+    const deps: AdoptedLiveActionDependencies = {
+      ...h.deps,
+      landAdoptionRepository: {
+        read: async () => {
+          h.state.adoptionReads += 1;
+          return (changed ? { status: 'ok', record: makeAdoption({ mode: 'shadow' }) } : { status: 'ok', record: makeAdoption() }) as never;
+        },
+      },
+      journal: {
+        ...h.deps.journal,
+        append: async (entry) => {
+          if (entry.kind === 'intent') {
+            changed = true;
+          }
+          return h.deps.journal.append(entry);
+        },
+      },
+    };
+    const result = await executeAdoptedLiveAction(deps, makeInput(h));
+    expect(reportOf(result)).toMatchObject({ decision: 'no-action', reasonCode: 'adoption-changed' });
+    expect(h.forgeActions).toHaveLength(0);
+  });
   it('eligibility and park helpers require a matching live adoption', async () => {
     const base = {
       entry: makeEntry(),
@@ -439,6 +524,9 @@ describe('adopted live actions', () => {
     expect(isLiveAdopted({ ...base, adoption: makeAdoption({ tier: 1 }) })).toBe(false);
     expect(isLiveAdopted({ ...base, adoption: makeAdoption({ mode: 'shadow' }) })).toBe(false);
     expect(isLiveAdopted(new Proxy(base, {}) as never)).toBe(false);
+    const withoutDetector: Record<string, unknown> = { ...base };
+    delete withoutDetector.isProxy;
+    expect(isLiveAdopted(withoutDetector as never)).toBe(false);
     const h = harness();
     expect(await isLiveAdoptedPark(h.deps, { request: makeRequest(makePolicy()), entry: makeEntry() })).toBe(true);
     const missing = harness({ adoptions: [{ status: 'missing' }] });

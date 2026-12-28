@@ -76,6 +76,7 @@ const LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/;
 const SHA_40 = /^[0-9a-f]{40}$/;
 const REPO_DIGEST = /^[0-9a-f]{12}$/;
 const ADOPTION_DIGEST = /^[0-9a-f]{64}$/;
+type LateAdoptionCheck = () => Promise<'ok' | 'adoption-changed' | 'budget-exhausted'>;
 interface PreparedDependencies {
   readonly isProxy: IsProxy;
   readonly nowIso: () => string;
@@ -86,6 +87,9 @@ interface PreparedDependencies {
   readonly doctor?: (request: { readonly repository: { readonly owner: string; readonly repo: string }; readonly deadlineIso: string }) => Promise<unknown>;
   readonly authorLogin?: unknown;
   readonly live: MergeLiveActionDependencies;
+  readonly setLateAdoptionCheck: (check: LateAdoptionCheck | null) => void;
+  readonly lateAdoptionGuard: () => { readonly status: 'ok' | 'adoption-changed' | 'budget-exhausted' };
+  readonly resetLateAdoptionGuard: () => void;
 }
 function member(target: object, key: string, isProxy: IsProxy): unknown {
   const read = readDataProperty(target, key, isProxy);
@@ -98,13 +102,36 @@ function method(target: unknown, key: string, isProxy: IsProxy): AnyMethod | und
   const value = member(target, key, isProxy);
   return typeof value === 'function' ? value.bind(target) : undefined;
 }
-function prepareDependencies(deps: AdoptedLiveActionDependencies): PreparedDependencies | null {
+/**
+ * Obtain the injected Proxy detector from a live dependency argument through
+ * own data descriptors first: a getter is refused without running and a Proxy
+ * never sees a property `get` trap; the detector then refuses the argument
+ * itself. Absent or malformed detectors fail closed.
+ */
+function readDetector(holder: unknown): IsProxy | null {
   try {
-    const detector = deps.isProxy;
-    if (typeof detector !== 'function' || detector(deps) !== false) {
+    if ((typeof holder !== 'object' && typeof holder !== 'function') || holder === null) {
       return null;
     }
-    const isProxy = detector;
+    const read = readDataProperty(holder as object, 'isProxy', () => false);
+    if (!read.ok || !read.found || typeof read.value !== 'function') {
+      return null;
+    }
+    const detector = read.value as IsProxy;
+    if (detector(holder) !== false) {
+      return null;
+    }
+    return detector;
+  } catch {
+    return null;
+  }
+}
+function prepareDependencies(deps: AdoptedLiveActionDependencies): PreparedDependencies | null {
+  try {
+    const isProxy = readDetector(deps);
+    if (isProxy === null) {
+      return null;
+    }
     const nowIso = method(deps, 'nowIso', isProxy);
     const mintId = method(deps, 'mintId', isProxy);
     const repositoryDigest = method(deps, 'adoptionRepositoryDigest', isProxy);
@@ -123,9 +150,29 @@ function prepareDependencies(deps: AdoptedLiveActionDependencies): PreparedDepen
     }
     const killallHalt = method(member(deps, 'killallHalt', isProxy), 'read', isProxy);
     const killallTrainPause = method(member(deps, 'killallTrainPause', isProxy), 'read', isProxy);
+    let lateCheck: LateAdoptionCheck | null = null;
+    let lateStatus: 'ok' | 'adoption-changed' | 'budget-exhausted' = 'ok';
+    const guardedForgeAction: AnyMethod = async (request: unknown) => {
+      if (lateCheck !== null) {
+        let status: 'ok' | 'adoption-changed' | 'budget-exhausted';
+        try {
+          status = await lateCheck();
+        } catch {
+          status = 'adoption-changed';
+        }
+        if (status !== 'ok') {
+          lateStatus = status;
+          if (status === 'budget-exhausted') {
+            return { outcome: 'refused', refusalKind: 'other', reason: 'budget-exhausted' };
+          }
+          return { outcome: 'refused', refusalKind: 'other', reason: 'adoption-changed' };
+        }
+      }
+      return forgeAction(request);
+    };
     const live: MergeLiveActionDependencies = {
       journal: { append, listForKey, listForRun } as unknown as LaneRunJournalPort,
-      forgeAction: { performMergeForgeAction: forgeAction } as unknown as MergeForgeActionPort,
+      forgeAction: { performMergeForgeAction: guardedForgeAction } as unknown as MergeForgeActionPort,
       forgeRead: { readForgeMerge: forgeRead } as unknown as ForgeMergeReadPort,
       mintId: mintId as () => string,
       halt: { read: halt } as unknown as Pick<ConductorHaltPort, 'read'>,
@@ -145,6 +192,9 @@ function prepareDependencies(deps: AdoptedLiveActionDependencies): PreparedDepen
       doctor: doctor as PreparedDependencies['doctor'],
       authorLogin: member(deps, 'authorLogin', isProxy),
       live,
+      setLateAdoptionCheck: (check) => { lateCheck = check; },
+      lateAdoptionGuard: () => ({ status: lateStatus }),
+      resetLateAdoptionGuard: () => { lateStatus = 'ok'; },
     };
   } catch {
     return null;
@@ -192,7 +242,7 @@ function validateInput(value: unknown, isProxy: IsProxy): { readonly request: Ru
     return null;
   }
   const entry = entryRead.record;
-  if (entry.repository.owner !== repository.owner || entry.repository.repo !== repository.repo || entry.pullRequest < 1 || (entry.tier !== 0 && entry.tier !== 1 && entry.tier !== 2)) {
+  if (entry.repository.owner !== repository.owner || entry.repository.repo !== repository.repo || entry.repoDigest !== request.repoDigest || entry.pullRequest < 1 || (entry.tier !== 0 && entry.tier !== 1 && entry.tier !== 2)) {
     return null;
   }
   return { request: { ...request, policy, repository } as unknown as RunMergePassRequest, entry, decision: decision as unknown as ActDecision };
@@ -257,6 +307,17 @@ async function readAdoption(
   } catch {
     return { kind: 'invalid' };
   }
+}
+function adoptionStillMatches(
+  candidate: AdoptionResult,
+  baseline: LandAdoptionRecord,
+  entry: MergeQueueEntryRecord,
+  expectedDigest: string,
+): boolean {
+  return candidate.kind === 'ok' && candidate.record.mode === 'live' && candidate.record.tier === entry.tier &&
+    candidate.record.reviewedHeadOid === baseline.reviewedHeadOid && candidate.record.baseBranch === baseline.baseBranch &&
+    candidate.record.receiptDigest === baseline.receiptDigest && candidate.record.pullRequest === entry.pullRequest &&
+    candidate.record.repositoryDigest === expectedDigest && (entry.tier !== 2 || candidate.record.status !== 'review-stale');
 }
 function budget(deps: PreparedDependencies, deadlineIso: string): { readonly allowed: boolean; readonly nowIso: string; readonly timeoutMs: number } {
   try {
@@ -336,8 +397,8 @@ function mapOutcome(entry: MergeQueueEntryRecord, kind: LiveActionKind, outcome:
 }
 export function isLiveAdopted(input: AdoptedLiveEligibilityInput & { readonly isProxy?: IsProxy }): boolean {
   try {
-    const detector = input.isProxy ?? (() => false);
-    if (typeof detector !== 'function' || detector(input) !== false) {
+    const detector = readDetector(input);
+    if (detector === null) {
       return false;
     }
     const top = readPlainRecordWithOptionalKeys(input, ['entry', 'adoption', 'policy', 'halted', 'doctorOk'], ['isProxy']);
@@ -451,7 +512,7 @@ export async function executeAdoptedLiveAction(
   if (entry.tier === 2 && adoption.status === 'review-stale') {
     return noAction(entry, 'review-stale');
   }
-  if (entry.tier === 2 && kind === 'post-status' && (adoption.receiptDigest === null || (decision.receiptHeadOid !== null && decision.receiptHeadOid !== adoption.reviewedHeadOid))) {
+  if (entry.tier === 2 && kind === 'post-status' && (adoption.receiptDigest === null || decision.receiptHeadOid !== adoption.reviewedHeadOid)) {
     return noAction(entry, 'record-mismatch');
   }
   remaining = budget(prepared, request.deadlineIso);
@@ -474,12 +535,18 @@ export async function executeAdoptedLiveAction(
   if (!remaining.allowed) {
     return { kind: 'budget-exhausted' };
   }
-  const pr = pullRequestSnapshot(await prepared.prRead({
-    ref: { kind: 'number', number: entry.pullRequest },
-    repository: request.repository,
-    timeoutMs: remaining.timeoutMs,
-  }), prepared.isProxy);
-  if (pr === null || pr.number !== entry.pullRequest || pr.state !== 'open' || pr.isCrossRepository !== false) {
+  let prAnswer: unknown;
+  try {
+    prAnswer = await prepared.prRead({
+      ref: { kind: 'number', number: entry.pullRequest },
+      repository: request.repository,
+      timeoutMs: remaining.timeoutMs,
+    });
+  } catch {
+    return noAction(entry, 'pr-unreadable');
+  }
+  const pr = pullRequestSnapshot(prAnswer, prepared.isProxy);
+  if (pr === null || pr.number !== entry.pullRequest || pr.state !== 'open' || pr.isCrossRepository !== false || pr.baseRef !== adoption.baseBranch) {
     return noAction(entry, 'pr-unreadable');
   }
   if (pr.headSha !== entry.headOid) {
@@ -490,10 +557,7 @@ export async function executeAdoptedLiveAction(
     return { kind: 'budget-exhausted' };
   }
   const second = await readAdoption(prepared, request.repository, entry.pullRequest, request.deadlineIso);
-  if (second.kind !== 'ok' || second.record.mode !== 'live' || second.record.tier !== entry.tier ||
-      second.record.reviewedHeadOid !== adoption.reviewedHeadOid || second.record.baseBranch !== adoption.baseBranch ||
-      second.record.receiptDigest !== adoption.receiptDigest || second.record.pullRequest !== entry.pullRequest ||
-      second.record.repositoryDigest !== first.digest || (entry.tier === 2 && second.record.status === 'review-stale')) {
+  if (!adoptionStillMatches(second, adoption, entry, first.digest)) {
     return noAction(entry, 'adoption-changed');
   }
   remaining = budget(prepared, request.deadlineIso);
@@ -519,6 +583,23 @@ export async function executeAdoptedLiveAction(
   if (granted === null) {
     return noAction(entry, 'grant-refused');
   }
+  remaining = budget(prepared, request.deadlineIso);
+  if (!remaining.allowed) {
+    return { kind: 'budget-exhausted' };
+  }
+  const third = await readAdoption(prepared, request.repository, entry.pullRequest, request.deadlineIso);
+  if (!adoptionStillMatches(third, adoption, entry, first.digest)) {
+    return noAction(entry, 'adoption-changed');
+  }
+  prepared.resetLateAdoptionGuard();
+  prepared.setLateAdoptionCheck(async () => {
+    const lateBudget = budget(prepared, request.deadlineIso);
+    if (!lateBudget.allowed) {
+      return 'budget-exhausted';
+    }
+    const late = await readAdoption(prepared, request.repository, entry.pullRequest, request.deadlineIso);
+    return adoptionStillMatches(late, adoption, entry, first.digest) ? 'ok' : 'adoption-changed';
+  });
   try {
     const outcome = await performMergeLiveAction(prepared.live, {
       entry,
@@ -537,8 +618,13 @@ export async function executeAdoptedLiveAction(
       deadlineIso: request.deadlineIso,
       retry: null,
     });
+    if (prepared.lateAdoptionGuard().status === 'adoption-changed') {
+      return noAction(entry, 'adoption-changed');
+    }
     return mapOutcome(entry, kind, outcome);
   } catch {
     return invalidRequest();
+  } finally {
+    prepared.setLateAdoptionCheck(null);
   }
 }
