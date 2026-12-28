@@ -268,7 +268,7 @@ function buildManualReviewPrompt(request: RunIndependentReviewRequest, nonce: st
 /** The brief block of a kind that carries the brief; a missing or blank brief is refused. */
 export function briefInstructions(request: RunIndependentReviewRequest, nonce: string, instructions: string): string {
   if (typeof request.briefText !== 'string' || request.briefText.trim() === '') {
-    throw new ReviewTransportError(`a ${request.kind} review requires the brief text`, 'transport-failed');
+    throw new ReviewTransportError(`a ${request.kind} review requires the brief text`, 'review-input-unreadable');
   }
   const wrappedBrief = wrapUntrusted({ label: 'brief', text: request.briefText, nonce });
   return `${BRIEF_INPUT_RULE}\n\nBrief:\n${wrappedBrief}\n\n${instructions}`;

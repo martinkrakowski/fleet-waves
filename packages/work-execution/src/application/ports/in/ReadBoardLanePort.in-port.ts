@@ -7,7 +7,7 @@
 
 import type { LaneWaitsView } from '../../../domain/lane-waits.js';
 import { WORK_BOARD_SCHEMA_VERSION } from '../../../domain/work-board-facts.js';
-import type { SourceReading } from '../../../domain/work-board-facts.js';
+import type { BoardPolicy, SourceReading } from '../../../domain/work-board-facts.js';
 
 export interface ReadBoardLaneRequest {
   /**
@@ -29,6 +29,8 @@ export interface ReadBoardLaneRequest {
    * means null, so an unconfigured installation reads the same in both.
    */
   readonly slotBudget?: number | null;
+  /** Per-request board policy overrides merged over the installation's policy. */
+  readonly policy?: Partial<BoardPolicy>;
 }
 
 export type ReadBoardLaneRefusalCode =

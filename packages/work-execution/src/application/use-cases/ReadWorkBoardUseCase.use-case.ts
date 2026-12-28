@@ -129,7 +129,7 @@ export class ReadWorkBoardUseCase implements ReadWorkBoardPort {
         if (snapshot.policy === undefined) {
           return refused('invalid-request', 'the request is not a plain record with only board-read keys');
         }
-        const validated = validatePolicy(snapshot.policy);
+        const validated = boardPolicyWithOverrides(snapshot.policy, DEFAULT_BOARD_POLICY);
         if (validated === null) {
           return refused('invalid-policy', 'board policy is invalid');
         }
@@ -202,12 +202,12 @@ export class ReadWorkBoardUseCase implements ReadWorkBoardPort {
 }
 
 /**
- * The policy overrides as plain data: each given threshold must be a
- * positive finite integer; the rest default from `DEFAULT_BOARD_POLICY`.
- * The snapshot was already taken by the request reader, so the values here
- * are plain data, never a getter.
+ * The one policy override check shared by the board read and the lane read:
+ * each given threshold must be a positive finite integer, and every missing
+ * field comes from `base`. The snapshot was already taken by the request
+ * reader, so the values here are plain data, never a getter.
  */
-function validatePolicy(value: unknown): BoardPolicy | null {
+export function boardPolicyWithOverrides(value: unknown, base: BoardPolicy): BoardPolicy | null {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     return null;
   }
@@ -215,7 +215,7 @@ function validatePolicy(value: unknown): BoardPolicy | null {
   if (snapshot === null) {
     return null;
   }
-  const resolved: { -readonly [K in keyof BoardPolicy]: BoardPolicy[K] } = { ...DEFAULT_BOARD_POLICY };
+  const resolved: { -readonly [K in keyof BoardPolicy]: BoardPolicy[K] } = { ...base };
   for (const key of POLICY_KEYS) {
     if (!Object.hasOwn(snapshot, key)) {
       continue;

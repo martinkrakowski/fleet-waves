@@ -299,9 +299,10 @@ function frameOf(lease: Live, frame: TrailingFrame): JobProtocolFrame {
  * An epoch at or below the last granted one is `stale-epoch`. A superseded lease is told to stop with a `superseded`
  * cancel frame. The later epoch is granted, to any runner, only once that frame was taken or the lease has expired. Up to
  * that grant the older lease's posts are answered as before, but its outcome is not recorded, unless a cancel closes the
- * job while it is live: no later epoch can follow then, so the job's outcome is that lease's. A newer accepted epoch
- * supersedes the older grant with it: the older grant keeps its mark, but its late result is dropped with it and every
- * later claim for that grant is stale, so a dropped result cannot come back. Epochs and cancels are remembered for
+ * job while it is live: no later epoch can follow then, so the job's outcome is that lease's, and an ungranted newer
+ * epoch's mark is cleared so this lease's late result is accepted once it ends. A newer accepted epoch supersedes the
+ * older grant with it: the older grant keeps its mark, but its late result is dropped with it and every later claim
+ * for that grant is stale, so a dropped result cannot come back. Epochs and cancels are remembered for
  * JOB_MEMORY_MS and never dropped earlier: a full memory refuses new jobs until entries age out. All of it is lost with
  * the process, unless the store was given a memory.
  */
@@ -939,6 +940,12 @@ export class LeaseStore {
     this.tombstone(jobId);
     if (lease !== undefined) {
       lease.superseded = false;
+      // Closing the job while this lease is live makes its grant the job's last one: clear the mark
+      // of an ungranted newer retry so the saved memory still accepts this lease's late result.
+      const mark = this.epochMarks.get(jobId);
+      if (mark !== undefined && mark.newer !== null) {
+        mark.newer = null;
+      }
       lease.pending.push({ type: "cancel", reason, ...scripted });
     }
     // A refused save keeps the cancel here; it is saved again at the next change or pull.

@@ -679,10 +679,7 @@ describe('ReviewTransportRouter', () => {
       ocmSpawn: fakeSpawn,
     });
 
-    const result = await router(kindRequest);
-
-    expect(result.result).toBe('unknown');
-    expect(result.rawOutput).toBe('diff-unavailable');
+    await expect(router(kindRequest)).rejects.toMatchObject({ name: 'ReviewTransportError', code: 'review-input-unreadable' });
     // Only the idle `--wait` ran; the review itself never spawned (RV4).
     expect(spawnCalls).toBe(1);
   });

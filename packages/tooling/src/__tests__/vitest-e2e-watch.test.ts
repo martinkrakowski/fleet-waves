@@ -150,7 +150,10 @@ describe.skipIf(!existsSync('/proc/self/stat'))('the e2e time limits', () => {
       expect(code).toBe(1);
       // Vitest prints the scenario's console itself; only the report is judged here.
       const report = /e2e time limit: waits for ever\n(?: {2}.*\n)+/.exec(output)?.[0] ?? '';
-      expect(report).toMatch(/processes still running \(2\), now ended:\n.* node forks\.js\n {4}pid \d+ age \d+ s node\n$/);
+      expect(report).toMatch(/processes still running \(2\), now ended:\n(?: {4}pid .*\n){2}$/);
+      // The processes are listed in no promised order: a child's pid may sort before its parent's.
+      const programs = [...report.matchAll(/^ {4}pid \d+ age \d+ s (.*)$/gm)].map((line) => line[1]);
+      expect(programs.sort()).toEqual(['node', 'node forks.js']);
       expect(report).not.toContain(printed);
       expect(report).not.toContain(passed);
     },
