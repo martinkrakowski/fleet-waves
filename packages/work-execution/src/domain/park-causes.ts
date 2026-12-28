@@ -20,6 +20,7 @@ import type { IsProxy } from '@fleet/shared';
 
 import { FAILING_TEST_EXCERPT_MAX, FAILING_TEST_NAME_MAX, screenedLine } from './gate-failure-report.js';
 import { LANE_RUN_KEY_STEPS } from './lane-run-records.js';
+import { LANE_RUN_REVIEW_INPUT_UNREADABLE_DETAIL, LANE_RUN_REVIEW_UNUSABLE_DETAILS } from './lane-run-review-facts.js';
 import { isNonFinalLaneRunOutcome } from './lane-run-journal.js';
 import type { LaneRunJournalEntryRecord } from './lane-run-journal.js';
 import { LANE_RUN_MAX_RETRY, parseLaneRunKey } from './lane-run-keys.js';
@@ -79,7 +80,7 @@ export const ACCEPTANCE_REFUSAL_DETAILS: readonly string[] = [
 
 /** `completed` results that still name a failure; every other `completed` result is a success and is never a cause. */
 const COMPLETED_FAILURE_CODES: readonly string[] = [
-  'review-failed', 'gate-failed', 'acceptance-rejected', 'diff-too-large', 'premerge-failure',
+  'review-failed', 'review-unknown', 'review-no-receipt', 'gate-failed', 'acceptance-rejected', 'diff-too-large', 'premerge-failure',
 ];
 
 /** Closed codes for a provider refusal of a runner start: the one list, read by the runner adapter and by the park causes. */
@@ -99,6 +100,8 @@ const DETAIL_TOKENS: readonly string[] = [
   'prior-head-missing', 'work-order-missing', 'runner-unavailable', 'seat-mismatch',
   'seat-family-conflict', 'worktree-head-mismatch', 'worktree-uncommitted', 'worktree-untracked',
   'worktree-residue', 'no-project-host',
+  // a review without a usable answer, and one whose input could not be read
+  ...LANE_RUN_REVIEW_UNUSABLE_DETAILS, LANE_RUN_REVIEW_INPUT_UNREADABLE_DETAIL,
   // gate
   'command-not-found', 'gate-record-unwritable', 'gate-failures-exhausted',
   // collect

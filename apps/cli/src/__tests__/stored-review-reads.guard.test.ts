@@ -197,6 +197,7 @@ const ALLOWED_READS: readonly AllowedRead[] = [
   { file: 'domain/stored-review-outcome.ts', name: RULE, count: 1, reason: 'the rule' },
   { file: 'domain/pre-merge-outcome.ts', name: 'isOutsideMinorPreMergeFail', count: 1, reason: 'part of the rule for pre-merge' },
   { file: DECIDER, name: 'requestRules', count: 'some', reason: STEP_RESULT },
+  { file: DECIDER, name: 'repeatAfterNoAnswer', count: 1, reason: STEP_RESULT },
   { file: DECIDER, name: 'reviewRules', count: 'some', reason: STEP_RESULT },
   { file: DECIDER, name: 'collectingRules', count: 'some', reason: STEP_RESULT },
   { file: DECIDER, name: 'reviewFailedAtHead', count: 'some', reason: STEP_RESULT },

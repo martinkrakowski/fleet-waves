@@ -298,7 +298,7 @@ export class PreviewSeatSelectionUseCase implements PreviewSeatSelectionPort {
     if (gathered.outcome === 'refused') {
       return refusal(request, gathered.reason, request.nowIso ?? '');
     }
-    const { facts, pin, exhaustedSeatIndexes: spentSeatIndexes, unavailableSeatIndexes, seatNoneSeatIndexes } = gathered;
+    const { facts, pin, exhaustedSeatIndexes: spentSeatIndexes, unavailableSeatIndexes, unusableSeatIndexes, seatNoneSeatIndexes } = gathered;
     // PF7: an unavailable seat is skipped like a spent one while another seat remains.
     const exhaustedSeatIndexes: ReadonlySet<number> = new Set([...spentSeatIndexes, ...unavailableSeatIndexes]);
     // RSF1: a seat that answered `seat-none` no longer exists, so the fallback keeps it excluded.
@@ -354,7 +354,10 @@ export class PreviewSeatSelectionUseCase implements PreviewSeatSelectionPort {
     if (request.role === 'review' && deps.sameModelFamily === undefined) {
       return refusal(request, 'same-model-family-required', facts.asOfIso);
     }
-    let selected: SeatPick = selectSeatFor(request, facts, deps, seats, exhaustedSeatIndexes);
+    let selected: SeatPick = selectSeatFor(request, facts, deps, seats, new Set([...exhaustedSeatIndexes, ...unusableSeatIndexes]));
+    if (!selected.ok && unusableSeatIndexes.size > 0) {
+      selected = selectSeatFor(request, facts, deps, seats, exhaustedSeatIndexes);
+    }
     if (!selected.ok && unavailableSeatIndexes.size > 0) {
       // Every remaining seat is unavailable: choose as the conductor does, without that skip
       // (a `seat-none` seat stays excluded).

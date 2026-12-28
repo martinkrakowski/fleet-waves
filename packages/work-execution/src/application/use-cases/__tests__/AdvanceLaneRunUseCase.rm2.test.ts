@@ -27,7 +27,7 @@ import { AdvanceLaneRunUseCase } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import { reviewFactsOf } from '../advance-lane-run/review-fix.js';
 import type { AdvanceStepContext } from '../advance-lane-run/step-context.js';
-import type { ReviewRequest, ReviewReceiptSummary } from '../../ports/out/ReviewRequestPort.out-port.js';
+import type { ReviewRequest, ReviewReceiptSummary, ReviewRequestResult } from '../../ports/out/ReviewRequestPort.out-port.js';
 
 const RUN_ID = 'run-01JB0000000000000000000000';
 const NOW = '2026-10-27T10:00:00.000Z';
@@ -160,7 +160,7 @@ function makeUlidMinter(): () => string {
   };
 }
 
-function reviewKey(step: 'brief-check' | 'code-review', seatIndex: number, head12: string, retry: number | null = null): string {
+function reviewKey(step: 'brief-check' | 'code-review' | 'pre-merge', seatIndex: number, head12: string, retry: number | null = null): string {
   const built = buildLaneRunStepKey({ runId: RUN_ID, round: 0, step, seatIndex, attemptOrdinal: null, head12, retry });
   expect(built.ok).toBe(true);
   if (!built.ok) {
@@ -186,6 +186,8 @@ interface Harness {
   readonly runJournal: LaneRunJournalAdapter;
   readonly reviewRequests: ReviewRequest[];
   setVerdictOf(answer: (request: ReviewRequest) => 'passed' | 'unknown'): void;
+  /** Answers every request as given instead of by verdict. */
+  setAnswer(answer: (request: ReviewRequest) => ReviewRequestResult): void;
 }
 
 async function makeHarness(): Promise<Harness> {
@@ -194,6 +196,7 @@ async function makeHarness(): Promise<Harness> {
   const attemptRepo = new AttemptRepositoryAdapter();
   const reviewRequests: ReviewRequest[] = [];
   let verdictOf: (request: ReviewRequest) => 'passed' | 'unknown' = () => 'unknown';
+  let answerOf = (request: ReviewRequest): ReviewRequestResult => ({ outcome: 'receipt', receipt: receiptFor(request, verdictOf(request)) });
   expect((await runRepo.create(runRecord())).outcome).toBe('saved');
   const leased = await runRepo.acquireLease(RUN_ID, { holderId: HOLDER, observedFence: 0, leaseUntilIso: LEASE_UNTIL, nowIso: NOW });
   expect(leased.outcome).toBe('saved');
@@ -228,7 +231,7 @@ async function makeHarness(): Promise<Harness> {
     reviewRequest: {
       requestReview: async (request) => {
         reviewRequests.push(request);
-        return { outcome: 'receipt', receipt: receiptFor(request, verdictOf(request)) };
+        return answerOf(request);
       },
       findReviewReceipt: async () => ({ outcome: 'not-found' }),
       findLatestReceiptOfKind: async () => ({ outcome: 'not-found' }),
@@ -242,6 +245,9 @@ async function makeHarness(): Promise<Harness> {
     reviewRequests,
     setVerdictOf: (answer) => {
       verdictOf = answer;
+    },
+    setAnswer: (answer) => {
+      answerOf = answer;
     },
   };
 }
@@ -261,13 +267,13 @@ async function advance(harness: Harness) {
 }
 
 /** An in-memory journal of one conducted state plus one intent and one final result per `[key, reasonCode]`. */
-function journalOf(state: LaneRunStateValue, steps: ReadonlyArray<readonly [string, string | null]>): LaneRunJournalEntryRecord[] {
+function journalOf(state: LaneRunStateValue, steps: ReadonlyArray<readonly [string, string | null, (string | null)?]>): LaneRunJournalEntryRecord[] {
   const mint = makeUlidMinter();
   const entries: LaneRunJournalEntryRecord[] = [laneRunConductEntry(mint(), RUN_ID, state, NOW)];
-  for (const [key, reasonCode] of steps) {
+  for (const [key, reasonCode, detail] of steps) {
     entries.push(laneRunIntentEntry(mint(), RUN_ID, key, null, NOW));
     if (reasonCode !== null) {
-      entries.push(laneRunResultEntry(mint(), RUN_ID, key, 'completed', reasonCode as never, NOW));
+      entries.push(laneRunResultEntry(mint(), RUN_ID, key, 'completed', reasonCode as never, NOW, detail ?? null));
     }
   }
   return entries;
@@ -454,7 +460,7 @@ describe('RM2: laneRunReviewSeatUsage counts only counted intents', () => {
     expect(usageOf(entries)).toEqual({ latestSeatIntents: 0, exhaustedSeatIndexes: [] });
   });
 
-  it('a review kind other than brief-check or code-review reads as no usage', () => {
+  it('the usage of one review kind never counts for another', () => {
     const entries = journalOf('awaiting-premerge', [
       [reviewKey('brief-check', 0, HEAD12_A), 'review-unknown'],
     ]);
@@ -590,5 +596,193 @@ describe('RM2: seat selection and the decider', () => {
       LATER,
     );
     expect(decision).toMatchObject({ kind: 'act', seatIndex: 2, retry: 1 });
+  });
+});
+
+/** Every detail an unusable answer is journalled with, beside its reason code. */
+const UNUSABLE = [
+  ['review-no-receipt', 'not-read-only'],
+  ['review-unknown', 'empty'],
+  ['review-unknown', 'unparseable-verdict'],
+  ['review-unknown', 'unparseable-verdict-truncated'],
+  ['review-unknown', 'unparseable-verdict-no-json'],
+] as const;
+const INPUT_UNREADABLE = ['review-no-receipt', 'review-input-unreadable'] as const;
+
+const notReadOnly = (): ReviewRequestResult => ({ outcome: 'no-receipt', reason: 'not-read-only', detail: 'not-read-only' });
+const cutOff = (request: ReviewRequest): ReviewRequestResult => ({
+  outcome: 'receipt',
+  receipt: { ...receiptFor(request, 'unknown'), unknownReason: 'unparseable-verdict-truncated' },
+});
+const unreadableInput = (): ReviewRequestResult => ({ outcome: 'no-receipt', reason: 'review-unavailable', detail: 'review-input-unreadable' });
+const modelsAsked = (harness: Harness): string[] => harness.reviewRequests.map((request) => request.reviewerModel);
+const resultDetails = async (harness: Harness): Promise<(string | null)[]> =>
+  (await harness.runJournal.listForRun(RUN_ID)).filter((entry) => entry.kind === 'result').map((entry) => entry.detail);
+
+/** The run's reviewers with a third independent seat after `rev-b`. */
+function attemptWithThreeReviewers(): AttemptRecord {
+  return {
+    ...collectedAttempt(),
+    seatPlan: { ...SEAT_PLAN, review: [...SEAT_PLAN.review, { id: 'rev-c', model: 'review-model-c', tool: 'opencode' }] },
+  };
+}
+
+describe('the repeat of a review without a usable answer', () => {
+  it('goes to the next seat after a session that was not read-only, and comes back only when that seat fails too', async () => {
+    const harness = await makeHarness();
+    await conduct(harness, 'brief-check');
+    // The recorded order of causes: first not read-only, then an answer that was cut off.
+    let asked = 0;
+    harness.setAnswer((request) => (++asked === 1 ? notReadOnly() : cutOff(request)));
+    for (let step = 0; step < 4; step += 1) {
+      expect(await advance(harness)).toMatchObject({ outcome: 'acted', step: 'brief-check' });
+    }
+    expect(modelsAsked(harness)).toEqual(['review-model-a', 'review-model-b', 'review-model-a', 'review-model-b']);
+    // Two answers per seat, as before, and the implementer's model is never asked.
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'brief-check' });
+    expect(harness.reviewRequests).toHaveLength(4);
+    expect(await resultDetails(harness)).toEqual([
+      'not-read-only', 'unparseable-verdict-truncated', 'unparseable-verdict-truncated', 'unparseable-verdict-truncated',
+    ]);
+  });
+
+  it('a passing answer of the second seat ends the review', async () => {
+    const harness = await makeHarness();
+    await conduct(harness, 'brief-check');
+    harness.setAnswer((request) =>
+      request.reviewerModel === 'review-model-a' ? cutOff(request) : { outcome: 'receipt', receipt: receiptFor(request, 'passed') },
+    );
+    await advance(harness);
+    expect(await advance(harness)).toMatchObject({ key: reviewKey('brief-check', 2, HEAD12_A), reasonCode: 'review-passed' });
+    expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'code-review' });
+  });
+
+  it.each(UNUSABLE)('%s/%s moves each review kind to the other seat', (reasonCode, detail) => {
+    for (const [state, kind] of [['brief-check', 'brief-check'], ['code-review', 'code-review'], ['awaiting-premerge', 'pre-merge']] as const) {
+      const entries = journalOf(state, [[reviewKey(kind, 0, HEAD12_A), reasonCode, detail]]);
+      const facts = reviewFactsOf(CTX, runRecord(), state, entries, HEAD12_A, [collectedAttempt()]);
+      expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 2 });
+      const fact = { 'brief-check': facts.briefCheck, 'code-review': facts.codeReview, 'pre-merge': facts.preMergeReview }[kind];
+      expect(fact).toMatchObject({ seatIndex: 0, retries: 0, unusableAnswer: true });
+    }
+  });
+
+  it.each([
+    ['review-unknown', 'no-findings-on-fail'],
+    ['review-unknown', 'citation-invalid'],
+    ['review-unknown', null],
+    ['review-no-receipt', 'invalid-receipt'],
+    ['review-failed', null],
+  ] as const)('%s/%s keeps the seat: a FAIL, or a cause that is not named, never rotates at once', (reasonCode, detail) => {
+    for (const [state, kind] of [['code-review', 'code-review'], ['awaiting-premerge', 'pre-merge']] as const) {
+      const entries = journalOf(state, [[reviewKey(kind, 0, HEAD12_A), reasonCode, detail]]);
+      const facts = reviewFactsOf(CTX, runRecord(), state, entries, HEAD12_A, [collectedAttempt()]);
+      expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+      expect(facts.codeReview).not.toHaveProperty('unusableAnswer');
+      expect(facts.preMergeReview).not.toHaveProperty('unusableAnswer');
+    }
+  });
+
+  it('a journal an earlier build wrote, with both unusable answers on the first seat, goes on with the second seat', async () => {
+    const harness = await makeHarness();
+    for (const entry of journalOf('brief-check', [
+      [reviewKey('brief-check', 0, HEAD12_A), 'review-no-receipt', 'not-read-only'],
+      [reviewKey('brief-check', 0, HEAD12_A, 1), 'review-unknown', 'unparseable-verdict-truncated'],
+    ])) {
+      expect((await harness.runJournal.append({ ...entry, entryId: entry.entryId.replace('01JB', '01JC') })).outcome).toBe('appended');
+    }
+    harness.setVerdictOf(() => 'passed');
+    expect(await advance(harness)).toMatchObject({ key: reviewKey('brief-check', 2, HEAD12_A), reasonCode: 'review-passed' });
+  });
+
+  it('a run with one usable reviewer asks it once more, then parks', async () => {
+    const harness = await makeHarness();
+    const attempt = { ...collectedAttempt(), revision: 1, seatPlan: { ...SEAT_PLAN, review: SEAT_PLAN.review.slice(0, 2) } };
+    await harness.deps.attemptRepo.saveAttempt(attempt);
+    await conduct(harness, 'brief-check');
+    harness.setAnswer(cutOff);
+    await advance(harness);
+    await advance(harness);
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'brief-check' });
+    expect(modelsAsked(harness)).toEqual(['review-model-a', 'review-model-a']);
+  });
+
+  it('a seat pinned by an earlier failure yields after an unusable answer, and is kept when no other seat is usable', () => {
+    for (const [state, kind] of [['code-review', 'code-review'], ['awaiting-premerge', 'pre-merge']] as const) {
+      const failedAtA = [reviewKey(kind, 2, HEAD12_A), 'review-failed'] as const;
+      const cut = (seat: number) => [reviewKey(kind, seat, HEAD12_B), 'review-unknown', 'unparseable-verdict-truncated'] as const;
+      const seatAfter = (...steps: ReadonlyArray<ReturnType<typeof cut>>) =>
+        reviewFactsOf(CTX, runRecord(), state, journalOf(state, [failedAtA, ...steps]), HEAD12_B, [collectedAttempt()]).reviewSeat;
+      expect(seatAfter()).toEqual({ ok: true, seatIndex: 2 });
+      expect(seatAfter(cut(2))).toEqual({ ok: true, seatIndex: 0 });
+      expect(seatAfter(cut(2), cut(0))).toEqual({ ok: true, seatIndex: 2 });
+    }
+  });
+
+  it('a failure at the same head keeps its seat: no other seat is asked after an unusable answer there', () => {
+    for (const [state, kind] of [['brief-check', 'brief-check'], ['code-review', 'code-review'], ['awaiting-premerge', 'pre-merge']] as const) {
+      for (const [reasonCode, detail] of UNUSABLE) {
+        const entries = journalOf(state, [
+          [reviewKey(kind, 0, HEAD12_A), 'review-failed'],
+          [reviewKey(kind, 0, HEAD12_A, 1), reasonCode, detail],
+        ]);
+        const facts = reviewFactsOf(CTX, runRecord(), state, entries, HEAD12_A, [collectedAttempt()]);
+        expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+        expect(laneRunReviewSeatUsage(entries, RUN_ID, kind, HEAD12_A)).toEqual({ latestSeatIntents: 2, exhaustedSeatIndexes: [] });
+      }
+    }
+  });
+
+  it('a busy seat is no usable one: the seat with the unusable answer is asked before it', () => {
+    const entries = journalOf('brief-check', [
+      [reviewKey('brief-check', 0, HEAD12_A), 'seat-busy', 'seat-busy'],
+      [reviewKey('brief-check', 2, HEAD12_A), 'review-unknown', 'empty'],
+    ]);
+    expect(reviewFactsOf(CTX, runRecord(), 'brief-check', entries, HEAD12_A, [collectedAttempt()]).reviewSeat).toEqual({ ok: true, seatIndex: 2 });
+  });
+
+  it('a second review prefers the seat without an unusable answer and returns to the first one under its next key', () => {
+    const first = [reviewKey('code-review', 0, HEAD12_A), 'review-passed'] as const;
+    const cut = (seat: number) => [reviewKey('code-review', seat, HEAD12_A), 'review-unknown', 'unparseable-verdict-truncated'] as const;
+    const second = (...steps: ReadonlyArray<ReturnType<typeof cut>>) =>
+      reviewFactsOf(CTX, runRecord(), 'accepting', journalOf('accepting', [first, ...steps]), HEAD12_A, [attemptWithThreeReviewers()]).secondReviewSeat;
+    expect(second()).toEqual({ ok: true, seatIndex: 2 });
+    expect(second(cut(2))).toEqual({ ok: true, seatIndex: 3 });
+    expect(second(cut(2), cut(3))).toEqual({ ok: true, seatIndex: 2, retry: 1 });
+  });
+});
+
+describe('a review whose input could not be read', () => {
+  it('is asked for once more on the same seat, then the run parks with the cause in the journal', async () => {
+    const harness = await makeHarness();
+    await conduct(harness, 'brief-check');
+    harness.setAnswer(unreadableInput);
+    expect(await advance(harness)).toMatchObject({ outcome: 'acted', reasonCode: 'review-no-receipt', detail: 'review-input-unreadable' });
+    await advance(harness);
+    expect(await advance(harness)).toEqual({ outcome: 'parked', reason: 'ambiguous', qualifier: 'brief-check' });
+    expect(modelsAsked(harness)).toEqual(['review-model-a', 'review-model-a']);
+    expect(await resultDetails(harness)).toEqual(['review-input-unreadable', 'review-input-unreadable']);
+  });
+
+  it('counts against no seat: the seat stays first and still has both of its answers', () => {
+    const unreadable = [reviewKey('brief-check', 0, HEAD12_A), ...INPUT_UNREADABLE] as const;
+    const one = journalOf('brief-check', [unreadable]);
+    expect(laneRunReviewSeatUsage(one, RUN_ID, 'brief-check', HEAD12_A)).toEqual({ latestSeatIntents: 0, exhaustedSeatIndexes: [] });
+    expect(reviewFactsOf(CTX, runRecord(), 'brief-check', one, HEAD12_A, [collectedAttempt()]).reviewSeat).toEqual({ ok: true, seatIndex: 0 });
+    const thenUnknown = journalOf('brief-check', [unreadable, [reviewKey('brief-check', 0, HEAD12_A, 1), 'review-unknown', null]]);
+    expect(laneRunReviewFact(thenUnknown, RUN_ID, 'brief-check', HEAD12_A)).toEqual({ verdict: 'unknown', seatIndex: 0, retries: 0 });
+  });
+
+  it('counts only consecutive unreadable inputs, and a resume starts again', () => {
+    const steps = [
+      [reviewKey('brief-check', 0, HEAD12_A), ...INPUT_UNREADABLE],
+      [reviewKey('brief-check', 0, HEAD12_A, 1), 'review-unknown', 'empty'],
+      [reviewKey('brief-check', 2, HEAD12_A), ...INPUT_UNREADABLE],
+    ] as const;
+    expect(laneRunReviewFact(journalOf('brief-check', steps), RUN_ID, 'brief-check', HEAD12_A)).toMatchObject({ seatIndex: 2, inputUnreadable: 1 });
+    const twice = journalOf('brief-check', [steps[0], [reviewKey('brief-check', 0, HEAD12_A, 1), ...INPUT_UNREADABLE]]);
+    expect(laneRunReviewFact(twice, RUN_ID, 'brief-check', HEAD12_A)).toMatchObject({ seatIndex: 0, inputUnreadable: 2 });
+    const resumed = [...twice, laneRunResultEntry('01JB0000000000000000000099', RUN_ID, steps[0][0], 'completed', 'resumed' as never, LATER, 'review-retry')];
+    expect(laneRunReviewFact(resumed, RUN_ID, 'brief-check', HEAD12_A)).toEqual({ verdict: 'none', seatIndex: null, retries: 0 });
   });
 });

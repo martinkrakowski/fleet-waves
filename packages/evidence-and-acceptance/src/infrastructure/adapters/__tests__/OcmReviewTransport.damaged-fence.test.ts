@@ -172,3 +172,12 @@ describe.each(['opencode', 'cli'] as const)('the %s transport', (kind) => {
     expect(passing).toMatchObject({ result: 'unknown', findings: [], unknownReason: 'unparseable-verdict-truncated' });
   });
 });
+
+describe.each(PARSERS)('%s, a failing answer that breaks off inside its findings', (_name, parse) => {
+  it('is named as cut off although its block is closed, and its findings are not used', () => {
+    // The shape of a recorded answer: prose, two whole findings, then a tail where the array should have ended.
+    const findings = [finding('major'), finding('minor', 'Dead branch.')].map((entry) => JSON.stringify(entry)).join(',');
+    const reply = `I read the change.\n\n${FENCE}json\n{"verdict":"FAIL","findings":[${findings}],"}\n${FENCE}\n`;
+    expect(parse(reply)).toEqual(UNREAD);
+  });
+});

@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 
 import { boundedFixDiff } from '../../domain/review-rereview.js';
-import { resolveReviewBase } from './ReviewBaseGuard.js';
+import { readReviewDiff, resolveReviewBase } from './ReviewBaseGuard.js';
 import type { FindingSeverity, ReviewFindingRecord, ReviewUnknownReason } from '../../domain/evidence-records.js';
 import { isWholeValuePlaceholder } from '../../domain/placeholder-evidence.js';
 import {
@@ -37,7 +37,6 @@ import {
   BRIEF_VERIFY_HEAD_BASE_MISMATCH_REASON,
   BRIEF_VERIFY_BASE_UNKNOWN_REASON,
   requireKindPromptPlan,
-  DIFF_UNAVAILABLE_REASON,
   MAX_OCM_PROMPT_BYTES,
   PROMPT_TOO_LARGE_REASON,
   classifyDiffForEmbedding,
@@ -1407,8 +1406,9 @@ async function unknownRefusalAfterHeadRead(
  * read so the reviewer does not need a shell to see the change. A manual
  * review (no kind) and a `brief-verify` review embed no diff: the worktree
  * sits at the base commit, so there is no change to embed. A missing diff
- * source, a thrown or blank read, or a diff over the embedding cap refuses
- * the review (`unknown`) with one further head read.
+ * source, or a thrown or blank read, throws `review-input-unreadable`; a diff
+ * over the embedding cap refuses the review (`unknown`) with one further head
+ * read.
  */
 async function resolveEmbeddedDiff(
   options: OcmReviewTransportOptions,
@@ -1426,11 +1426,9 @@ async function resolveEmbeddedDiff(
   // F68: a kind review with no diff source is refused exactly like an
   // unreadable diff: a review that cannot see the change can still answer
   // PASS, so the transport refuses before the prompt and the spawn.
-  if (options.baseCommit === undefined || options.readDiff === undefined) {
-    return {
-      ok: false,
-      refusal: await unknownRefusalAfterHeadRead(options, dir, request, before, DIFF_UNAVAILABLE_REASON),
-    };
+  const readDiff = options.readDiff;
+  if (options.baseCommit === undefined || readDiff === undefined) {
+    throw new ReviewTransportError('The diff under review has no source', 'review-input-unreadable');
   }
   // CRI C6: the diff is computed against the run's recorded base, or not at all. The mismatch is
   // thrown typed so the journal names it; it never becomes a review verdict.
@@ -1445,14 +1443,7 @@ async function resolveEmbeddedDiff(
   if (base === null) {
     throw new ReviewTransportError('The workspace base is not the run\'s recorded base', 'review-base-mismatch');
   }
-  // A thrown read is a missing diff: classify the read result uniformly.
-  let read: string | null = null;
-  try {
-    read = await options.readDiff(base, request.candidateHeadSha);
-  } catch {
-    read = null;
-  }
-  const embedding = classifyDiffForEmbedding(read);
+  const embedding = classifyDiffForEmbedding(await readReviewDiff(() => readDiff(base, request.candidateHeadSha)));
   if (embedding.kind === 'refused') {
     // F68: a review that cannot see the change is never a pass. The
     // transport refuses here instead of sending a review that could pass

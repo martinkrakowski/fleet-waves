@@ -49,7 +49,7 @@ import { BRIEF_INPUT_RULE, briefScopeRuleFor, INPUT_BOUNDARY_RULE, UNTRUSTED_INP
 import { boundedFixDiff, renderReReviewSection } from '../../domain/review-rereview.js';
 import { reservedScopeSections } from '../../domain/review-reserved-scope.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
-import { resolveReviewBase } from './ReviewBaseGuard.js';
+import { readReviewDiff, resolveReviewBase } from './ReviewBaseGuard.js';
 import type { RunIndependentReviewRequest } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
 import {
@@ -881,18 +881,7 @@ async function readValidatedDiff(options: ApiReviewTransportOptions, candidateHe
   if (base === null) {
     throw new ReviewTransportError('The workspace base is not the run\'s recorded base', 'review-base-mismatch');
   }
-  const diff = await options.location.readDiff(base, candidateHeadSha);
-  if (diff === null) {
-    throw new ReviewTransportError('The diff under review could not be read', 'transport-failed');
-  }
-  if (diff.trim() === '') {
-    // A blank diff is reachable in production: when the recorded base equals
-    // the head under review, `git diff X X` prints nothing and exits 0, so the
-    // locator returns '' rather than null. Sending it asks the model to judge
-    // nothing, and the system prompt invites a "pass". The opencode transport
-    // already refuses exactly this in `classifyDiffForEmbedding`; this follows it.
-    throw new ReviewTransportError('The change under review could not be seen', 'transport-failed');
-  }
+  const diff = await readReviewDiff(() => options.location.readDiff(base, candidateHeadSha));
   if (Buffer.byteLength(diff, 'utf8') > MAX_API_REVIEW_DIFF_BYTES) {
     // A truncated diff makes a verdict that reads as complete, so this refuses.
     throw new ReviewTransportError('The diff under review is larger than this transport forwards', 'transport-failed');
