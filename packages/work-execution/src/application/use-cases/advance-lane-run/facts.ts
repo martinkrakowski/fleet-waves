@@ -59,6 +59,10 @@ import { reviewFactsOf } from './review-fix.js';
 import { acceptanceFactsOf } from './merge.js';
 import { premergeCarryFactsOf } from './carry.js';
 import { unownedSlowRerunOf } from './outside-owned.js';
+import {
+  definiteLateStartForAttempt,
+  journalHasUncertainSessionlessDispatch,
+} from '../ReconcileAttemptUseCase.use-case.js';
 
 /** The manifest verdict of a collected attempt: the port's outcome, `missing` when absent or unreadable. */
 export async function manifestVerdictOf(
@@ -832,26 +836,37 @@ async function reconcilesLatest(ctx: AdvanceStepContext, latest: AttemptRecord):
 }
 
 /**
- * Whether the optional reader has a definite late result: a start with its session id, or a refused or unavailable
- * one with its reason. No reader, a reader that throws and every other answer read `false`, never an error, so the
- * run waits as before: a reconcile on every pass could add a journal entry each time.
+ * Whether the optional reader has a definite late result that both the fact
+ * gathering and the reconcile accept: only when the attempt's journal holds an
+ * uncertain session-less dispatch entry, and the reader's answer is one the
+ * shared validator settles (a start with its session id, a refused or
+ * unavailable one with its reason) that names the host the attempt recorded at
+ * its dispatch. No reader, a reader that throws, a journal read that fails and
+ * every refusal read `false`, never an error, so the run waits as before: a
+ * reconcile on every pass could add a journal entry each time.
  */
 async function hasDefiniteLateStart(ctx: AdvanceStepContext, latest: AttemptRecord): Promise<boolean> {
   const read = ctx.deps.readLateStart;
   if (read === undefined) {
     return false;
   }
+  // The same journal gate the reconcile applies before it asks its reader: an
+  // attempt whose dispatch did not end uncertain is not asked about at all.
+  let uncertainDispatchPending: boolean;
+  try {
+    uncertainDispatchPending = await journalHasUncertainSessionlessDispatch(
+      ctx.deps.executionJournal,
+      latest.id,
+    );
+  } catch {
+    return false;
+  }
+  if (!uncertainDispatchPending) {
+    return false;
+  }
   try {
     const late = await read(latest);
-    switch (late?.outcome) {
-      case 'started':
-        return typeof late.sessionId === 'string' && late.sessionId !== '';
-      case 'refused':
-      case 'runner-unavailable':
-        return typeof late.reason === 'string';
-      default:
-        return false;
-    }
+    return definiteLateStartForAttempt(late, latest.runner) !== null;
   } catch {
     return false;
   }
