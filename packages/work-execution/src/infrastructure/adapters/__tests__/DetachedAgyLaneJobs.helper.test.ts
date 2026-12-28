@@ -17,6 +17,7 @@ import {
   type DetachedAgyLaneJobsOptions,
 } from '../DetachedAgyLaneJobs.helper.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { withProcessTable, type ShownProcess } from './process-table-fake.js';
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const SEVEN_DAYS_PLUS = 8 * 24 * 60 * 60 * 1000;
@@ -576,6 +577,25 @@ describe('DetachedAgyLaneJobs', { timeout: 30_000 }, () => {
     expect(await readOf()).toEqual({ outcome: 'running' });
     ageStart();
     expect(await readOf()).toEqual({ outcome: 'ended-without-result' });
+  });
+
+  it.each<[string, (dir: string) => ShownProcess, string]>([
+    ['shows no arguments yet', () => ({ args: [], state: 'R' }), 'running'],
+    ['names the job directory', (dir) => ({ args: ['timeout', dir], state: 'S' }), 'running'],
+    ['has ended but is not collected', () => ({ args: [], state: 'Z' }), 'ended-without-result'],
+    ['belongs to another program', () => ({ args: ['sleep', '60'], state: 'S' }), 'ended-without-result'],
+    ['cannot be read', () => ({ args: null, state: 'S' }), 'ended-without-result'],
+  ])('within thirty seconds of its start, a job whose process %s reads as that says', async (_name, shown, outcome) => {
+    const dir = writeJobDir('agy-job-att-1-r0', { pid: '4242' });
+    const table = withProcessTable(executor, base, 4242, shown(dir));
+    expect(await readAgyLaneJob(table, optionsWith(sleeper()), { attemptId: 'att-1', dispatchRevision: 0 })).toEqual({ outcome });
+  });
+
+  it('a job whose process still shows no arguments after thirty seconds has ended without a result', async () => {
+    writeJobDir('agy-job-att-1-r0', { pid: '4242' });
+    ageStart();
+    const table = withProcessTable(executor, base, 4242, { args: [], state: 'R' });
+    expect(await readAgyLaneJob(table, optionsWith(sleeper()), { attemptId: 'att-1', dispatchRevision: 0 })).toEqual({ outcome: 'ended-without-result' });
   });
 
   it('records a stop request only for a job without a result', async () => {
