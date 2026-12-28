@@ -9,7 +9,11 @@
 import { readWebClientApiToken } from "../../../lib/api-client";
 import { configuredApiOrigin } from "../../../lib/api/configured-origin";
 import { createChangeRelay } from "../../../lib/live/changes-relay";
-import { verifySameOriginRequest } from "../../../lib/write-proxy";
+import { WEB_SESSION_HEADER } from "../../../lib/web-session";
+import {
+  mintScopedSessionToken,
+  verifySameOriginRequest,
+} from "../../../lib/write-proxy";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -34,6 +38,60 @@ function jsonRefusal(status: number, payload: unknown): Response {
 }
 
 const MAX_RELAY_LIFETIME_MS = 30 * 60 * 1000;
+const MAX_SESSION_ID_LENGTH = 256;
+
+/**
+ * The live session id from the request header: a missing, empty or oversized
+ * header is a typed null refusal, before any token is minted.
+ */
+function readLiveSessionHeader(request: Request): string | null {
+  const header = request.headers.get(WEB_SESSION_HEADER);
+  if (typeof header !== "string" || header.length === 0 || header.length > MAX_SESSION_ID_LENGTH) {
+    return null;
+  }
+  return header;
+}
+
+type LiveTokenResult =
+  | { readonly ok: true; readonly token: string }
+  | { readonly ok: false; readonly response: Response };
+
+/** Mints one read-scoped token for the request's live session, releasing the slot on any refusal. */
+async function mintLiveToken(
+  request: Request,
+  apiOrigin: string,
+  release: () => void,
+): Promise<LiveTokenResult> {
+  const webSessionId = readLiveSessionHeader(request);
+  if (webSessionId === null) {
+    release();
+    return { ok: false, response: jsonRefusal(401, { reason: "a live web session is required" }) };
+  }
+  let minted: Awaited<ReturnType<typeof mintScopedSessionToken>>;
+  try {
+    minted = await mintScopedSessionToken({
+      webSessionId,
+      scope: "read",
+      apiBaseUrl: apiOrigin,
+    });
+  } catch (error) {
+    release();
+    throw error;
+  }
+  if (request.signal.aborted) {
+    release();
+    return { ok: false, response: jsonRefusal(499, { reason: "the request was abandoned" }) };
+  }
+  if (minted.outcome === "unauthenticated") {
+    release();
+    return { ok: false, response: jsonRefusal(401, { reason: "a live web session is required" }) };
+  }
+  if (minted.outcome === "unavailable") {
+    release();
+    return { ok: false, response: jsonRefusal(503, { reason: "no live token could be issued" }) };
+  }
+  return { ok: true, token: minted.token };
+}
 
 interface SlotBody {
   readonly stream: ReadableStream<Uint8Array>;
@@ -84,6 +142,7 @@ function withSlotRelease(
 }
 
 export async function GET(request: Request): Promise<Response> {
+  const liveSessionTokens = process.env.FLEET_WEB_LIVE_SESSION_TOKENS === "1";
   const originCheck = verifySameOriginRequest(request);
   if (!originCheck.ok) {
     return jsonRefusal(403, { error: originCheck.error });
@@ -121,11 +180,22 @@ export async function GET(request: Request): Promise<Response> {
   shutdown = releaseAll;
   request.signal.addEventListener("abort", onAbort, { once: true });
 
+  let token: string | null;
+  if (liveSessionTokens) {
+    const live = await mintLiveToken(request, api.origin, releaseAll);
+    if (!live.ok) {
+      return live.response;
+    }
+    token = live.token;
+  } else {
+    token = readWebClientApiToken();
+  }
+
   let relay: Awaited<ReturnType<typeof createChangeRelay>>;
   try {
     relay = await createChangeRelay({
       url: api.origin,
-      token: readWebClientApiToken(),
+      token,
       signal: request.signal,
     });
   } catch (error) {
