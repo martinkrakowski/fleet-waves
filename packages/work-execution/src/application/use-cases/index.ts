@@ -139,6 +139,7 @@ export * from "./seat-bar.js";
 export * from "./shadow-day/index.js";
 export * from "./shadow-merge-skip.js";
 export * from "./shell-test-runner-opt-in.js";
+export * from "./start-lane-run-resume-guard.js";
 export * from "./StartChainUseCase.use-case.js";
 export * from "./StartLaneRunUseCase.use-case.js";
 export * from "./StopAttemptUseCase.use-case.js";
