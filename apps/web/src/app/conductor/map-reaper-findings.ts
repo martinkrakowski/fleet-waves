@@ -4,6 +4,10 @@
  * every object must carry exactly the expected keys with the right types and
  * values, and one bad finding refuses the whole envelope. The list is bounded
  * before any item is read, and every string is bounded by length or pattern.
+ *
+ * The summary travels in the same envelope and is read the same way: it has a
+ * closed shape of counts, and an absent or malformed summary is `null` — it
+ * never refuses the envelope and never becomes a zero count.
  */
 
 const KINDS = [
@@ -44,12 +48,23 @@ export interface ReaperFindingRecord {
   readonly revision: number;
 }
 
+/** The counts of the open findings and of the removals of the last 24 hours. */
+export interface ReaperSummaryView {
+  readonly openMergedWorktreeCount: number;
+  readonly openDiskPressureCount: number;
+  readonly removed24h: {
+    readonly count: number;
+    readonly unresolvedCount: number;
+  };
+}
+
 export type ReaperFindingsView =
   | {
       readonly store: "readable";
       readonly findings: readonly ReaperFindingRecord[];
       readonly total: number;
       readonly truncated: boolean;
+      readonly summary: ReaperSummaryView | null;
     }
   | {
       readonly store: "unreadable";
@@ -57,6 +72,7 @@ export type ReaperFindingsView =
       readonly total: 0;
       readonly truncated: false;
       readonly reason: ReaperStoreReason;
+      readonly summary: null;
     };
 
 const MAX_FINDINGS = 200;
@@ -70,6 +86,12 @@ const ENVELOPE_KEYS = ["operationId", "code", "result"];
 const RESULT_KEYS = ["outcome", "store", "findings", "total", "truncated"];
 const UNREADABLE_KEYS = [...RESULT_KEYS, "reason"];
 const SUMMARY_KEY = "summary";
+const SUMMARY_COUNT_KEYS = [
+  "openMergedWorktreeCount",
+  "openDiskPressureCount",
+  "removed24h",
+];
+const REMOVED_COUNT_KEYS = ["count", "unresolvedCount"];
 const FINDING_KEYS = [
   "findingId",
   "kind",
@@ -184,6 +206,35 @@ function parseFindings(value: unknown): ReaperFindingRecord[] | null {
   return findings;
 }
 
+/**
+ * The summary of the open findings and of the removals of the last 24 hours.
+ * Its shape is closed and every count is a non-negative safe integer; an
+ * absent or malformed summary is `null`, never a zero count.
+ */
+function parseSummary(value: unknown): ReaperSummaryView | null {
+  const record = exactRecord(value, SUMMARY_COUNT_KEYS);
+  if (record === null) {
+    return null;
+  }
+  const { openMergedWorktreeCount, openDiskPressureCount, removed24h } = record;
+  if (!isCount(openMergedWorktreeCount) || !isCount(openDiskPressureCount)) {
+    return null;
+  }
+  const removed = exactRecord(removed24h, REMOVED_COUNT_KEYS);
+  if (
+    removed === null ||
+    !isCount(removed.count) ||
+    !isCount(removed.unresolvedCount)
+  ) {
+    return null;
+  }
+  return {
+    openMergedWorktreeCount,
+    openDiskPressureCount,
+    removed24h: { count: removed.count, unresolvedCount: removed.unresolvedCount },
+  };
+}
+
 /** An unreadable store lists nothing and says why; it is never an empty list. */
 function parseUnreadable(value: unknown): ReaperFindingsView | null {
   const result = resultRecord(value, UNREADABLE_KEYS);
@@ -197,7 +248,7 @@ function parseUnreadable(value: unknown): ReaperFindingsView | null {
   if (total !== 0 || truncated !== false || !isOneOf(reason, STORE_REASONS)) {
     return null;
   }
-  return { store: "unreadable", findings: [], total, truncated, reason };
+  return { store: "unreadable", findings: [], total, truncated, reason, summary: null };
 }
 
 function parseReadable(value: unknown): ReaperFindingsView | null {
@@ -213,7 +264,13 @@ function parseReadable(value: unknown): ReaperFindingsView | null {
   if (truncated !== total > findings.length) {
     return null;
   }
-  return { store: "readable", findings, total, truncated: total > findings.length };
+  return {
+    store: "readable",
+    findings,
+    total,
+    truncated: total > findings.length,
+    summary: parseSummary(result.summary),
+  };
 }
 
 export function parseReaperFindingsEnvelope(value: unknown): ReaperFindingsView | null {

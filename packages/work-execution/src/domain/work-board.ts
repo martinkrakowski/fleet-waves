@@ -285,13 +285,41 @@ function compareIsoAsc(a: string, b: string): number {
   return ta < tb ? -1 : 1;
 }
 
+export type LaneAliasLookup<T extends { readonly laneId: string; readonly aliases: readonly string[] }> =
+  | { readonly outcome: 'resolved'; readonly lane: T }
+  | { readonly outcome: 'ambiguous'; readonly lanes: readonly T[] }
+  | { readonly outcome: 'not-found' };
+
+/**
+ * One lane-alias rule shared by the board, the waits view and the lane read:
+ * a direct `laneId` wins; otherwise exactly one alias match resolves, and more
+ * than one is ambiguous in plan order. Pure, generic over lanes carrying
+ * `laneId` and `aliases`.
+ */
+export function resolveLaneAlias<T extends { readonly laneId: string; readonly aliases: readonly string[] }>(
+  lanes: readonly T[],
+  id: string,
+): LaneAliasLookup<T> {
+  const direct = lanes.find((lane) => lane.laneId === id);
+  if (direct !== undefined) return { outcome: 'resolved', lane: direct };
+  const aliased = lanes.filter((lane) => lane.aliases.includes(id));
+  if (aliased.length === 1) return { outcome: 'resolved', lane: aliased[0] };
+  if (aliased.length > 1) return { outcome: 'ambiguous', lanes: aliased };
+  return { outcome: 'not-found' };
+}
+
+/** The board's first-match choice when a lookup is ambiguous, or null when absent. */
+function resolveFirstPlanLane(lanes: readonly BoardPlannedLaneFact[], id: string): BoardPlannedLaneFact | null {
+  const found = resolveLaneAlias(lanes, id);
+  if (found.outcome === 'resolved') return found.lane;
+  if (found.outcome === 'ambiguous') return found.lanes[0];
+  return null;
+}
+
 function resolvePlanLaneRef(projectId: string, planId: string, id: string, plans: readonly BoardPlanFact[]): LaneRef {
   const plan = plans.find((p) => p.projectId === projectId && p.planId === planId);
-  if (plan) {
-    const lane = plan.lanes.find((l) => l.laneId === id || l.aliases.includes(id));
-    if (lane) return { kind: 'plan', projectId, planId, laneId: lane.laneId };
-  }
-  return { kind: 'plan', projectId, planId, laneId: id };
+  const lane = plan === undefined ? null : resolveFirstPlanLane(plan.lanes, id);
+  return lane === null ? { kind: 'plan', projectId, planId, laneId: id } : { kind: 'plan', projectId, planId, laneId: lane.laneId };
 }
 
 function resolveWorkOrderLaneRef(wo: BoardWorkOrderFact, plans: readonly BoardPlanFact[]): LaneRef {
@@ -330,8 +358,8 @@ function makeCard(ref: LaneRef, facts: BoardFacts): Card {
   if (isPlan) {
     const plan = facts.plans.find((p) => p.projectId === ref.projectId && p.planId === ref.planId);
     if (plan) {
-      const lane = plan.lanes.find((l) => l.laneId === ref.laneId || l.aliases.includes(ref.laneId));
-      if (lane) {
+      const lane = resolveFirstPlanLane(plan.lanes, ref.laneId);
+      if (lane !== null) {
         planStatus = lane.status;
         tier = lane.tier;
         scope = lane.scope;
@@ -709,8 +737,8 @@ function plannedLaneOf(card: Card, facts: BoardFacts): { readonly plan: BoardPla
   if (card.planId === null || ref.kind !== 'plan') return null;
   const plan = facts.plans.find((p) => p.projectId === ref.projectId && p.planId === ref.planId);
   if (plan === undefined) return null;
-  const lane = plan.lanes.find((l) => l.laneId === ref.laneId || l.aliases.includes(ref.laneId));
-  if (lane === undefined) return null;
+  const lane = resolveFirstPlanLane(plan.lanes, ref.laneId);
+  if (lane === null) return null;
   return { plan, lane };
 }
 
@@ -788,10 +816,8 @@ function afterRowsFor(lane: BoardPlannedLaneFact, ctx: WaitsCardContext): WaitGu
   const rows: WaitGuard[] = [];
   for (const entry of lane.after) {
     const predecessorPlan = ctx.facts.plans.find((p) => p.projectId === entry.projectId && p.planId === entry.planId);
-    const predecessorLane = predecessorPlan?.lanes.find(
-      (l) => l.laneId === entry.laneId || l.aliases.includes(entry.laneId),
-    );
-    if (predecessorPlan === undefined || predecessorLane === undefined) {
+    const predecessorLane = predecessorPlan === undefined ? null : resolveFirstPlanLane(predecessorPlan.lanes, entry.laneId);
+    if (predecessorPlan === undefined || predecessorLane === null) {
       rows.push(makeRow('after-unresolved', 'blocked',
         { kind: 'plan', projectId: entry.projectId, planId: entry.planId },
         { kind: 'record', what: 'plan-import' },
@@ -820,14 +846,25 @@ function afterRowsFor(lane: BoardPlannedLaneFact, ctx: WaitsCardContext): WaitGu
   return rows;
 }
 
+function exclusiveEntryNamesLane(
+  lanes: readonly BoardPlannedLaneFact[],
+  lane: BoardPlannedLaneFact,
+  id: string,
+): boolean {
+  const found = resolveLaneAlias(lanes, id);
+  if (found.outcome === 'resolved') return found.lane.laneId === lane.laneId;
+  if (found.outcome === 'ambiguous') return found.lanes.some((candidate) => candidate.laneId === lane.laneId);
+  return false;
+}
+
 function exclusiveOrderRowsFor(plan: BoardPlanFact, lane: BoardPlannedLaneFact, ctx: WaitsCardContext): WaitGuard[] {
   const rows: WaitGuard[] = [];
   for (const entry of plan.exclusiveOrder) {
-    const selfIndex = entry.lanes.findIndex((id) => id === lane.laneId || lane.aliases.includes(id));
+    const selfIndex = entry.lanes.findIndex((id) => exclusiveEntryNamesLane(plan.lanes, lane, id));
     if (selfIndex <= 0) continue;
     for (const earlierId of entry.lanes.slice(0, selfIndex)) {
-      const earlierLane = plan.lanes.find((l) => l.laneId === earlierId || l.aliases.includes(earlierId));
-      if (earlierLane === undefined) continue;
+      const earlierLane = resolveFirstPlanLane(plan.lanes, earlierId);
+      if (earlierLane === null) continue;
       const earlierRef: LaneRef = { kind: 'plan', projectId: plan.projectId, planId: plan.planId, laneId: earlierLane.laneId };
       const earlierCard = ctx.byKey.get(formatLaneRef(earlierRef));
       const glance: LaneGlance = earlierCard === undefined
