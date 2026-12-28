@@ -920,7 +920,9 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
         sessionId: attempt.sessionId,
         detail: 'Worker command still active',
       });
-      return { outcome: 'active', attempt: running, status };
+      const { settledStart: _unread, ...answered } = status;
+      void _unread;
+      return { outcome: 'active', attempt: running, status: answered };
     }
 
     const reconciling: AttemptRecord = {

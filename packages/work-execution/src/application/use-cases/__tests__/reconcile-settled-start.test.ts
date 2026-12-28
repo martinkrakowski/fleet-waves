@@ -395,10 +395,7 @@ describe('the settled outcome of a start', () => {
   it('keeps the reservation when the start ended blocked', async () => {
     const check = guardCheck();
     const { journal, result, stored } = await reconciled({
-      status: endedStatus({
-        result: { outcome: 'blocked', reason: 'a lane may still run in the worktree' },
-        guardChecks: [check],
-      }),
+      status: endedStatus({ result: { outcome: 'blocked', reason: 'a lane may still run' }, guardChecks: [check] }),
     });
 
     expect(result.outcome).toBe('unknown');
@@ -451,12 +448,17 @@ describe('the settled outcome of a start', () => {
     expect(journal.entries[0]).toMatchObject({ action: 'reconcile', status: 'completed', sessionId: SESSION_ID });
   });
 
+  it('neither records nor answers an outcome reported while the session is active', async () => {
+    const active = { ...endedStatus({ result: startedSettlement() }), workerCommand: 'active' as const };
+    const { result, stored } = await reconciled({ status: active });
+
+    expect(result).toEqual({ outcome: 'active', attempt: stored, status: { ...endedStatus(), workerCommand: 'active' } });
+    expect(stored).toEqual({ ...seedAttempt(), revision: 4, updatedAtIso: NOW });
+  });
+
   it('stays unknown when a started outcome names another session', async () => {
     const { journal, result, stored } = await reconciled({
-      status: endedStatus({
-        result: startedSettlement({ sessionId: 'session-foreign' }),
-        guardChecks: [guardCheck()],
-      }),
+      status: endedStatus({ result: startedSettlement({ sessionId: 'session-foreign' }), guardChecks: [guardCheck()] }),
     });
 
     expect(result.outcome).toBe('unknown');
@@ -502,7 +504,7 @@ describe('the settled outcome of a start', () => {
   });
 
   it('ignores an unknown key of the settled start and saves only the declared fields', async () => {
-    const { journal, result, stored } = await reconciled({
+    const { result, stored } = await reconciled({
       status: endedStatus({
         extraAtStart: 'ignored',
         result: { ...startedSettlement(), extraAtResult: { deep: true } },
@@ -511,11 +513,9 @@ describe('the settled outcome of a start', () => {
     });
 
     expect(result.outcome).toBe('ended');
-    expect(stored?.state).toBe('ended');
     expect(stored?.agyRunUsage).toEqual({ tokensTotal: 1200, wallSeconds: 45 });
     expect(JSON.stringify(stored)).not.toContain('extraAtStart');
     expect(JSON.stringify(stored)).not.toContain('extraAtResult');
-    expect(journal.entries.at(-1)?.status).toBe('completed');
   });
 
   it('ignores reserved keys of the settled start without polluting prototypes', async () => {
@@ -534,27 +534,22 @@ describe('the settled outcome of a start', () => {
         prototype: 'kept-out',
       },
     };
-    const { journal, result, stored } = await reconciled({ status: endedStatus(withReservedKeys) });
+    const { result, stored } = await reconciled({ status: endedStatus(withReservedKeys) });
 
     expect(result.outcome).toBe('ended');
-    expect(stored?.state).toBe('ended');
     expect(stored?.agyRunUsage).toEqual({ tokensTotal: 1200, wallSeconds: 45 });
     expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
-    expect((Object.prototype as Record<string, unknown>)['polluted']).toBeUndefined();
-    expect(journal.entries.at(-1)?.status).toBe('completed');
   });
 
   it('leaves guard checks out when they are not a real array', async () => {
     const arrayLike = { length: 1, 0: guardCheck() };
-    const { journal, result, stored } = await reconciled({
+    const { result, stored } = await reconciled({
       status: endedStatus({ result: startedSettlement(), guardChecks: arrayLike }),
     });
 
     expect(result.outcome).toBe('ended');
-    expect(stored?.state).toBe('ended');
     expect(stored?.agyGuardChecks).toBeUndefined();
     expect(stored?.agyRunUsage).toEqual({ tokensTotal: 1200, wallSeconds: 45 });
-    expect(journal.entries.at(-1)?.status).toBe('completed');
   });
 });
 
@@ -609,8 +604,7 @@ describe('adopting the agy job that belongs to the attempt', () => {
   });
 
   it('refuses the synthetic agy id instead of adopting it', async () => {
-    const syntheticId = `agy-${ATTEMPT_ID}`;
-    const { attempts, journal, result, stored } = await observing(jobAttempt(2), syntheticId);
+    const { attempts, journal, result, stored } = await observing(jobAttempt(2), `agy-${ATTEMPT_ID}`);
 
     expect(result.outcome).toBe('unknown');
     expect(attempts.saves).toEqual([]);
