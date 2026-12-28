@@ -173,17 +173,15 @@ function onlyScratchDir(): string | null {
   return dirs.length === 1 ? join(tmpdir(), dirs[0]!) : null;
 }
 
-/** The rows of the attempt table of one database, as `id:revision` pairs in row order. */
-function attemptRows(databasePath: string): string[] {
+/** Every complete row of the attempt table of one database, in row order. */
+function attemptRows(databasePath: string): Array<Record<string, unknown>> {
   const handle = openStateDatabase({ filePath: databasePath, create: false });
   try {
     return handle.read((statements) =>
-      statements
-        .all('SELECT id, revision FROM attempt ORDER BY rowid')
-        .map((row) => {
-          const found = row as { readonly id?: unknown; readonly revision?: unknown };
-          return `${String(found.id)}:${String(found.revision)}`;
-        }),
+      statements.all('SELECT * FROM attempt ORDER BY rowid').map((row) => {
+        const record = row as Record<string, unknown>;
+        return Object.fromEntries(Object.keys(record).sort().map((key) => [key, record[key]]));
+      }),
     );
   } finally {
     handle.close();
@@ -367,7 +365,7 @@ describe('conductor run --dry-run copies a moved attempt store', { timeout: 60_0
     await seedRun(runtime);
     // One attempt lives in the source's side file only.
     const live = writeSideFileRow(dir);
-    let scratchRows: string[] = [];
+    let scratchRows: Array<Record<string, unknown>> = [];
     let scratchEntries: string[] = [];
 
     const result = await runDryRun(runtime, { stateDir: dir, sleep: async () => undefined }, () => {
@@ -381,7 +379,9 @@ describe('conductor run --dry-run copies a moved attempt store', { timeout: 60_0
     // The scratch directory carried the database beside the marker...
     expect(scratchEntries).toContain(DATABASE);
     // ...and the copy holds the row that was only in the source's side file.
-    expect(scratchRows).toContain('attempt-example-2:1');
+    expect(scratchRows).toContainEqual(
+      expect.objectContaining({ id: 'attempt-example-2', revision: 1, work_order_id: 'wo-example-2' }),
+    );
     // The plain file of the source does not hold that row: only SQLite's backup does.
     expect(readFileSync(join(dir, DATABASE), 'utf8')).not.toContain('attempt-example-2');
     // The run advanced, which it can only do with the attempt the scratch database holds.
@@ -397,7 +397,7 @@ describe('conductor run --dry-run copies a moved attempt store', { timeout: 60_0
     await seedRun(runtime);
     const live = writeSideFileRow(dir);
     const before = attemptRows(join(dir, DATABASE));
-    let scratchRows: string[] = [];
+    let scratchRows: Array<Record<string, unknown>> = [];
 
     const result = await runDryRun(runtime, { stateDir: dir, sleep: async () => undefined }, () => {
       const scratch = onlyScratchDir();
@@ -406,12 +406,18 @@ describe('conductor run --dry-run copies a moved attempt store', { timeout: 60_0
 
     expect(result.code).toBe(0);
     expect(result.stderr).toBe('');
-    // The real database holds the same rows as before the dry run.
+    // The real database holds the same complete rows as before the dry run.
     expect(attemptRows(join(dir, DATABASE))).toEqual(before);
-    expect(before).toEqual([`${ATTEMPT_ID}:0`, 'attempt-example-2:1']);
+    expect(before.map((row) => [row.id, row.work_order_id, row.revision])).toEqual([
+      [ATTEMPT_ID, 'wo-example-1', 0],
+      ['attempt-example-2', 'wo-example-2', 1],
+    ]);
+    expect(before.every((row) => typeof row.body === 'string' && row.body.length > 0)).toBe(true);
     // The scratch copy is where the dry run wrote: its rows differ from the real ones.
     expect(scratchRows).not.toEqual(before);
-    expect(scratchRows).toContain('attempt-example-2:1');
+    expect(scratchRows).toContainEqual(
+      expect.objectContaining({ id: 'attempt-example-2', revision: 1, work_order_id: 'wo-example-2' }),
+    );
     live.close();
   });
 
@@ -506,6 +512,8 @@ describe('conductor run --dry-run copies a moved attempt store', { timeout: 60_0
   it.each([
     ['an unknown key', '[{"schemaVersion":"database","database":"work-execution.db","store":"attempts","generation":"' + 'a'.repeat(32) + '","extra":1}]'],
     ['a reserved key', '[{"schemaVersion":"database","database":"work-execution.db","store":"attempts","generation":"' + 'a'.repeat(32) + '","__proto__":{}}]'],
+    ['the constructor reserved key', '[{"schemaVersion":"database","database":"work-execution.db","store":"attempts","generation":"' + 'a'.repeat(32) + '","constructor":{}}]'],
+    ['the prototype reserved key', '[{"schemaVersion":"database","database":"work-execution.db","store":"attempts","generation":"' + 'a'.repeat(32) + '","prototype":{}}]'],
     ['an array-like object', '{"0":{},"length":1}'],
     ['more bytes than the marker reader reads', '[{"schemaVersion":"database","database":"work-execution.db","store":"attempts","generation":"' + 'a'.repeat(32) + '","padding":"' + 'x'.repeat(600) + '"}]'],
   ])('a dry run copies no database when the attempt store file holds %s', async (_label, text) => {
@@ -538,6 +546,25 @@ describe('conductor run --dry-run copies a moved attempt store', { timeout: 60_0
 
     expect(result).toEqual({ outcome: 'refused', reason: 'check-failed' });
     expect(existsSync(target)).toBe(false);
+  });
+
+  it('a database copy leaves a rollback-journal source in its own journal mode and bytes', async () => {
+    const source = seedSourceDatabase(dir, 16);
+    const connection = openStateConnection({ filePath: source, create: false });
+    connection.exec('PRAGMA journal_mode = DELETE');
+    connection.close();
+    const before = readFileSync(source);
+    const target = join(dir, 'copy.db');
+
+    const result = await copyStateDatabase(source, target);
+
+    expect(result).toEqual({ outcome: 'copied', records: 1 });
+    expect(readFileSync(source)).toEqual(before);
+    // SQLite's file header keeps the rollback-journal marker, and no side file appeared.
+    expect(readFileSync(source)[18]).toBe(1);
+    expect(readFileSync(source)[19]).toBe(1);
+    expect(existsSync(`${source}-wal`)).toBe(false);
+    expect(existsSync(`${source}-shm`)).toBe(false);
   });
 
   it('a database copy refuses a missing source and an empty source', async () => {

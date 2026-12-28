@@ -14,6 +14,8 @@
 
 import {
   closeSync,
+  constants as fsConstants,
+  fstatSync,
   linkSync,
   lstatSync,
   mkdirSync,
@@ -25,11 +27,13 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 
 import { installSqliteWarningFilter, loadNodeSqlite, type NodeSqlite } from './node-sqlite.js';
 import {
   openStateConnection,
   StateDatabaseRefusedError,
+  stateDatabaseReasonOf,
   type StateDatabaseReason,
 } from './open-state-connection.js';
 
@@ -376,6 +380,85 @@ function sourceRefusal(source: string): StateDatabaseCopyRefusal | null {
   return null;
 }
 
+const SOURCE_OPEN_FLAGS =
+  fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
+const SOURCE_BUSY_TIMEOUT_MS = 10_000;
+const REQUIRED_SOURCE_MODE = 0o600;
+
+function closeFdQuietly(fd: number): void {
+  try {
+    closeSync(fd);
+  } catch {
+    // The descriptor was already checked; a failed close changes no refusal.
+  }
+}
+
+function refusalFrom(error: unknown, source: string): unknown {
+  const reason = stateDatabaseReasonOf(error);
+  return reason === null ? error : new StateDatabaseRefusedError(reason, source);
+}
+
+function openSourceFd(source: string): number {
+  let fd: number;
+  try {
+    fd = openSync(source, SOURCE_OPEN_FLAGS);
+  } catch (error) {
+    if (hasErrno(error, 'ENOENT')) throw new StateDatabaseRefusedError('file-missing', source);
+    if (hasErrno(error, 'ELOOP') || hasErrno(error, 'EISDIR') || hasErrno(error, 'ENXIO')) {
+      throw new StateDatabaseRefusedError('file-not-regular', source);
+    }
+    throw new StateDatabaseRefusedError('file-unreadable', source);
+  }
+  try {
+    const info = fstatSync(fd);
+    if (!info.isFile()) throw new StateDatabaseRefusedError('file-not-regular', source);
+    if ((info.mode & 0o7777) !== REQUIRED_SOURCE_MODE) {
+      throw new StateDatabaseRefusedError('file-permissions', source);
+    }
+    return fd;
+  } catch (error) {
+    closeFdQuietly(fd);
+    throw error;
+  }
+}
+
+function checkSourceSchema(connection: DatabaseSync, source: string): void {
+  const answer = connection.prepare('PRAGMA schema_version').get();
+  if (answer === null || typeof answer !== 'object') {
+    throw new StateDatabaseRefusedError('file-damaged', source);
+  }
+  const version = (answer as { schema_version?: unknown }).schema_version;
+  if (typeof version !== 'number' || !Number.isInteger(version) || version < 0) {
+    throw new StateDatabaseRefusedError('file-damaged', source);
+  }
+}
+
+/**
+ * Opens the source for a copy without switching its journal mode: a DELETE-mode database must
+ * stay DELETE mode, so nothing is written to it before SQLite's backup reads its rows.
+ */
+function openSourceForCopy(sqlite: NodeSqlite, source: string): DatabaseSync {
+  const fd = openSourceFd(source);
+  let connection: DatabaseSync;
+  try {
+    const anchored = process.platform === 'linux' ? '/proc/self/fd' : '/dev/fd';
+    const url = pathToFileURL(`${anchored}/${fd}`);
+    url.search = 'mode=rw';
+    connection = new sqlite.DatabaseSync(url, { timeout: SOURCE_BUSY_TIMEOUT_MS });
+  } catch (error) {
+    closeFdQuietly(fd);
+    throw refusalFrom(error, source);
+  }
+  closeFdQuietly(fd);
+  try {
+    checkSourceSchema(connection, source);
+    return connection;
+  } catch (error) {
+    closeQuietly(connection);
+    throw error instanceof StateDatabaseRefusedError ? error : refusalFrom(error, source);
+  }
+}
+
 /**
  * Copies one state database to another path with SQLite's own backup, so the rows that are
  * still in the source's side file travel with it. The target is created exclusively and
@@ -393,12 +476,18 @@ export async function copyStateDatabase(
   const refusedSource = sourceRefusal(source);
   if (refusedSource !== null) return { outcome: 'refused', reason: refusedSource };
 
-  const backup = backupFunctionOf(options.loadSqlite ?? loadNodeSqlite);
-  if (backup === null) return { outcome: 'refused', reason: 'sqlite-missing' };
+  installSqliteWarningFilter();
+  const sqlite = (options.loadSqlite ?? loadNodeSqlite)();
+  if (sqlite === null || typeof sqlite.backup !== 'function') {
+    return { outcome: 'refused', reason: 'sqlite-missing' };
+  }
+  const backup = sqlite.backup;
+  const open =
+    options.open ?? ((opened: { readonly filePath: string }) => openSourceForCopy(sqlite, opened.filePath));
 
   let connection: DatabaseSync;
   try {
-    connection = (options.open ?? openStateConnection)({ filePath: source, create: false });
+    connection = open({ filePath: source, create: false });
   } catch (error) {
     return {
       outcome: 'refused',
