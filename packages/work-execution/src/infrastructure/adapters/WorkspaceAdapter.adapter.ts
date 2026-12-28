@@ -953,7 +953,12 @@ async function stageWorktree(
   return after !== null && after.size === expected.size && [...after].every((entry) => expected.has(entry));
 }
 
-const MAX_ONE_LINE_PATH_CHARS = 4096;
+/**
+ * The bound on one path answer, in bytes: the host filesystem caps a path at
+ * 4096 bytes, and a path of many multibyte characters is over that cap long
+ * before it holds 4096 characters.
+ */
+const MAX_ONE_LINE_PATH_BYTES = 4096;
 const SCRATCH_FOLDER_NAME = /^\.fleet-index\.[A-Za-z0-9]{6}$/;
 
 /** Strip only the final line feed of one command answer; keep trailing spaces. */
@@ -962,10 +967,10 @@ function stripFinalLineFeed(stdout: string): string {
 }
 
 /**
- * Check one command answer once: one line holding one bounded absolute path.
- * Every later use takes this checked value. Anything else answers null (a typed
- * `git-refused` at the caller); plain text carries no object, accessor or trap,
- * and nothing throws.
+ * Check one command answer once: one line holding one absolute path of at most
+ * 4096 bytes. Every later use takes this checked value. Anything else answers
+ * null (a typed `git-refused` at the caller); plain text carries no object,
+ * accessor or trap, and nothing throws.
  */
 function parseOneAbsolutePath(stdout: unknown): string | null {
   if (typeof stdout !== 'string') {
@@ -973,7 +978,7 @@ function parseOneAbsolutePath(stdout: unknown): string | null {
   }
   const value = stripFinalLineFeed(stdout);
   return value.length > 0 &&
-    value.length <= MAX_ONE_LINE_PATH_CHARS &&
+    Buffer.byteLength(value, 'utf8') <= MAX_ONE_LINE_PATH_BYTES &&
     !/[\r\n\0]/.test(value) &&
     path.isAbsolute(value)
     ? value

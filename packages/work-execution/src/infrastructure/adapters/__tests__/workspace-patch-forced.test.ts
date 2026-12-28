@@ -114,12 +114,13 @@ const tempFiles = (dir: string) => namedEntries(dir, '.fleet-patch.');
  * Hostile input on the two mktemp answers and the rev-parse answer of
  * generateWorktreeDiff is checked once, in one path parser. Every refusal is
  * the typed result `git-refused`; nothing throws. Bounded bytes (over 4096
- * characters) and schema validation (more than one line, not absolute, empty
- * answer, null exit code, wrong type) are refused with `git-refused`. Exact
- * keys: an unknown key cannot occur because the answer is text, not an object.
- * Reserved keys (__proto__, constructor, prototype): folder names in the store
- * path are ordinary text. An array-like object where an array is declared:
- * none exists, because the answer is text and no array is declared.
+ * bytes, counted as bytes and not as characters) and schema validation (more
+ * than one line, not absolute, empty answer, null exit code, wrong type) are
+ * refused with `git-refused`. Exact keys: an unknown key cannot occur because
+ * the answer is text, not an object. Reserved keys (__proto__, constructor,
+ * prototype): folder names in the store path are ordinary text. An array-like
+ * object where an array is declared: none exists, because the answer is text
+ * and no array is declared.
  */
 
 describe('the saved patch and ignored files added by force', () => {
@@ -545,7 +546,7 @@ describe('the scratch object directory of a saved patch', () => {
     }
   });
 
-  it('refuses a path over 4096 characters with git-refused', async () => {
+  it('refuses a path over 4096 bytes with git-refused', async () => {
     const control = await lane();
     await write(control.repo, 'a.txt', 'two\n');
     expect((await save(control)).outcome).toBe('preserved');
@@ -565,6 +566,49 @@ describe('the scratch object directory of a saved patch', () => {
       expect(await save(l)).toMatchObject({ outcome: 'refused', reason: 'git-refused' });
       expect(await scratchFolders(l.patches)).toEqual([]);
     }
+  });
+
+  it('refuses a multibyte path over 4096 bytes with git-refused and never uses it', async () => {
+    // Over 4096 bytes but under 4096 characters: the bound counts bytes, not code units.
+    const long = '/stores/' + 'é'.repeat(2045);
+    expect(Buffer.byteLength(long, 'utf8')).toBe(4098);
+    expect(long.length).toBeLessThanOrEqual(4096);
+    for (const target of ['mktemp', 'mktemp -d', 'rev-parse'] as const) {
+      const l = await lane();
+      await write(l.repo, 'a.txt', 'two\n');
+      l.rec.override = (argv) => {
+        if (target === 'mktemp' && argv[0] === 'mktemp' && argv[1] !== '-d') {
+          return { exitCode: 0, signal: null, stdout: `${long}\n`, stderr: '' };
+        }
+        if (target === 'mktemp -d' && argv[0] === 'mktemp' && argv[1] === '-d') {
+          return { exitCode: 0, signal: null, stdout: `${long}\n`, stderr: '' };
+        }
+        if (target === 'rev-parse' && argv.includes('rev-parse') && argv.includes('--git-common-dir')) {
+          return { exitCode: 0, signal: null, stdout: `${long}\n`, stderr: '' };
+        }
+        return null;
+      };
+      expect(await save(l)).toMatchObject({ outcome: 'refused', reason: 'git-refused' });
+      // The refused answer is never used: no command names that path, and nothing is left behind.
+      expect(l.rec.commands.some((argv) => argv.some((word) => word.includes(long)))).toBe(false);
+      expect(await fs.readdir(l.patches)).toEqual([]);
+    }
+  });
+
+  it('uses a multibyte path of exactly 4096 bytes, which the byte bound allows', async () => {
+    const exact = '/stores/' + 'é'.repeat(2044);
+    expect(Buffer.byteLength(exact, 'utf8')).toBe(4096);
+    expect(exact.length).toBeLessThan(4096);
+    const l = await lane();
+    await write(l.repo, 'a.txt', 'two\n');
+    l.rec.override = (argv) =>
+      argv.includes('rev-parse') && argv.includes('--git-common-dir')
+        ? { exitCode: 0, signal: null, stdout: `${exact}\n`, stderr: '' }
+        : null;
+    // The store path names no real store, so git finds no HEAD and the save is
+    // refused; the point is that the answer was inside the bound and was used.
+    expect(await save(l)).toMatchObject({ outcome: 'refused', reason: 'git-refused' });
+    expect(l.rec.commands.some((argv) => argv.some((word) => word.includes(exact)))).toBe(true);
   });
 
   it('refuses malformed one-line answers, a null exit code and a wrong type with git-refused', async () => {
