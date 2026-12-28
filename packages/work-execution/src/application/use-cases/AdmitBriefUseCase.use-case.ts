@@ -163,6 +163,11 @@ function dependencyIds(request: AdmitBriefRequest): readonly string[] {
   return [...new Set(words)].filter((word) => DEPENDENCY_ID.test(word) && !batch.has(word));
 }
 
+/** Whether a brief names neither a test title nor a unit id, so that the base is never asked about it. */
+function namesNothingToCheck(dispatch: string): boolean {
+  return requiredTestTitlesOf(dispatch)?.length === 0 && unitIdOf(dispatch) === null;
+}
+
 /** Set by the tree check when the pinned commit answered for no path; also keeps the entries it read. */
 interface CommitSeen {
   commitUnreadable: boolean;
@@ -214,7 +219,7 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       return REPORT_TOO_LONG;
     }
     const findings = await this.workOnBaseFindings(request);
-    if (findings === null) {
+    if (findings === null || namesNothingToCheck(request.dispatch)) {
       return REPORT_UNREADABLE;
     }
     return Object.freeze({ outcome: 'reported', findings: Object.freeze([...findings]) });
