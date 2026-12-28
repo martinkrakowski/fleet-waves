@@ -27,7 +27,9 @@ export type StartIncompleteReasonCode =
   | 'run-exists'
   | 'work-order-closed'
   | 'reservation-incomplete'
-  | 'attempt-incomplete';
+  | 'attempt-incomplete'
+  /** The run journal could not be read: the start's own record is unknown. */
+  | 'journal-unknown';
 
 const REASON_CODES: readonly StartIncompleteReasonCode[] = [
   'worktree-path-exists-other',
@@ -45,6 +47,7 @@ const REASON_CODES: readonly StartIncompleteReasonCode[] = [
   'work-order-closed',
   'reservation-incomplete',
   'attempt-incomplete',
+  'journal-unknown',
 ];
 
 export interface StartIncompleteFact {

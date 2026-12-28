@@ -26,6 +26,26 @@ export interface StartLaneRunRequest {
    */
   readonly brief: PrepareBriefPackageRequest;
   readonly nowIso: string;
+  /**
+   * Salvage-resume: the branch, head and handover a resumed attempt starts
+   * from. Absent for an ordinary start.
+   */
+  readonly resume?: StartLaneRunResumeRequest;
+}
+
+/**
+ * The handover a resumed attempt reads: the previous attempt's notes, or the
+ * closed fact that they could not be read. Never prose of any other kind.
+ */
+export type StartLaneRunResumeHandover =
+  | { readonly status: 'read'; readonly markdown: string }
+  | { readonly status: 'unreadable' };
+
+/** Where a resumed attempt continues from. */
+export interface StartLaneRunResumeRequest {
+  readonly fromBranch: string;
+  readonly fromHead: string;
+  readonly handover: StartLaneRunResumeHandover;
 }
 
 export type StartLaneRunStep = 'reserve' | 'worktree' | 'brief' | 'attempt' | 'run';
@@ -97,7 +117,23 @@ export type StartLaneRunRefusal =
   | 'unsupported-base-branch'
   /** The saved attempt of these ids could not be read; nothing was written, retry with the same ids. */
   | 'attempt-unreadable'
-  | 'halted';
+  | 'halted'
+  /** Salvage-resume: the branch to resume from is not a conductor-owned branch. */
+  | 'branch-not-conductor'
+  /** Salvage-resume: the branch to resume from is held by another run. */
+  | 'branch-held'
+  /** Salvage-resume: the branch head is not the head the resume names. */
+  | 'head-mismatch'
+  /** Salvage-resume: the worktree to resume in carries uncommitted changes. */
+  | 'worktree-dirty'
+  /** Salvage-resume: the handover could not be read. */
+  | 'handover-unreadable'
+  /** Salvage-resume: the handover carries a secret-shaped value. */
+  | 'handover-secret-shaped'
+  /** Salvage-resume: the seat plan names no fix seat for the assignment. */
+  | 'no-fix-seat'
+  /** Salvage-resume: the same ids were already started with another resume request. */
+  | 'idempotency-conflict';
 
 export interface AbandonStartRequest {
   readonly runId: string;

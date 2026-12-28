@@ -5,9 +5,12 @@ import { setResponseHeader, setResponseStatus } from "h3";
 import type { RunnerIdentity } from "./runner-credentials.js";
 import type { RouteAnswer } from "./runner-routes.js";
 
-const BODIES = { 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 409: "Conflict", 413: "Payload Too Large" } as const;
+const BODIES = { 400: "Bad Request", 401: "Unauthorized", 404: "Not Found", 409: "Conflict", 413: "Payload Too Large", 503: "Service Unavailable" } as const;
 
-type Route = { readonly kind: "pull"; readonly identity: RunnerIdentity } | { readonly kind: "job" };
+type Route =
+  | { readonly kind: "pull"; readonly identity: RunnerIdentity }
+  | { readonly kind: "result"; readonly identity: RunnerIdentity }
+  | { readonly kind: "job" };
 
 /** The context the guard set for this request when it is of `kind`; null when the guard did not pass it. */
 export function runnerRoute<K extends Route["kind"]>(event: H3Event, kind: K): Extract<Route, { kind: K }> | null {
