@@ -386,8 +386,8 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
               : 'no available ' + gatherRole + ' seat',
         };
       }
-      // The journal's seat state, as the preview reads it: a spent (RM2) or
-      // unavailable (PF7) review seat is skipped while another remains, and a
+      // The journal's seat state, as the preview reads it: a seat whose answer
+      // was unusable, a spent (RM2) or an unavailable (PF7) review seat is skipped while another remains, and a
       // seat that answered `seat-none` (RSF1) is never selected again.
       const spentSeatIndexes = gathered.exhaustedSeatIndexes;
       const unavailableSeatIndexes = gathered.unavailableSeatIndexes;
@@ -415,7 +415,10 @@ export class CommitSeatSelectionUseCase implements CommitSeatSelectionPort {
             });
       let selected;
       if (gatherRole === 'review') {
-        selected = selectReview(new Set([...spentSeatIndexes, ...unavailableSeatIndexes]));
+        selected = selectReview(new Set([...spentSeatIndexes, ...unavailableSeatIndexes, ...gathered.unusableSeatIndexes]));
+        if (!selected.ok && gathered.unusableSeatIndexes.size > 0) {
+          selected = selectReview(new Set([...spentSeatIndexes, ...unavailableSeatIndexes]));
+        }
         if (!selected.ok && unavailableSeatIndexes.size > 0) {
           selected = selectReview(new Set([...spentSeatIndexes, ...seatNoneSeatIndexes]));
         }

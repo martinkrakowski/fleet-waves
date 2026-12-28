@@ -154,7 +154,7 @@ describe('OcmReviewTransport', () => {
     );
     await expect(transport({ ...baseRequest, kind: 'brief-check' })).rejects.toMatchObject({
       message: 'a brief-check review requires the brief text',
-      code: 'transport-failed',
+      code: 'review-input-unreadable',
     });
     // The transport is invoked twice by this test; each invocation ran only
     // the idle `--wait` spawn, never the review.
@@ -2409,7 +2409,7 @@ describe('OcmReviewTransport', () => {
       expect(result.readOnlyVerified).toBe(false);
     });
 
-    it('a throwing readDiff gives a non-pass with the diff-unavailable reason and never spawns the review', async () => {
+    it('a throwing readDiff is refused as review-input-unreadable and never spawns the review', async () => {
       let spawnCalls = 0;
       const transport = createOcmReviewTransport({
         ocmRunBin: '/test/ocm-run',
@@ -2429,16 +2429,12 @@ describe('OcmReviewTransport', () => {
         makeNonce: () => nonce,
       });
 
-      const result = await transport(kindRequest);
-
-      expect(result.result).toBe('unknown');
-      expect(result.rawOutput).toBe('diff-unavailable');
-      expect(result.findings).toEqual([]);
+      await expect(transport(kindRequest)).rejects.toMatchObject({ name: 'ReviewTransportError', code: 'review-input-unreadable' });
       // Only the idle `--wait` ran; the review itself never spawned.
       expect(spawnCalls).toBe(1);
     });
 
-    it('a null or blank diff gives a non-pass with the diff-unavailable reason', async () => {
+    it('a null or blank diff is refused as review-input-unreadable and never spawns the review', async () => {
       for (const unreadable of [null, '', '   ']) {
         let spawnCalls = 0;
         const transport = createOcmReviewTransport({
@@ -2457,10 +2453,7 @@ describe('OcmReviewTransport', () => {
           makeNonce: () => nonce,
         });
 
-        const result = await transport(kindRequest);
-
-        expect(result.result).toBe('unknown');
-        expect(result.rawOutput).toBe('diff-unavailable');
+        await expect(transport(kindRequest)).rejects.toMatchObject({ name: 'ReviewTransportError', code: 'review-input-unreadable' });
         expect(spawnCalls).toBe(1);
       }
     });
@@ -2521,7 +2514,7 @@ describe('OcmReviewTransport', () => {
       expect(spawnCalls).toBe(1);
     });
 
-    it('a kind review with no readDiff or no baseCommit is refused with diff-unavailable', async () => {
+    it('a kind review with no readDiff or no baseCommit is refused as review-input-unreadable', async () => {
       for (const missing of [{ baseCommit: 'base-sha-1' }, { readDiff: async () => 'diff text' }]) {
         let spawnCalls = 0;
         const transport = createOcmReviewTransport({
@@ -2539,10 +2532,7 @@ describe('OcmReviewTransport', () => {
           makeNonce: () => nonce,
         });
 
-        const result = await transport(kindRequest);
-
-        expect(result.result).toBe('unknown');
-        expect(result.rawOutput).toBe('diff-unavailable');
+        await expect(transport(kindRequest)).rejects.toMatchObject({ name: 'ReviewTransportError', code: 'review-input-unreadable' });
         expect(spawnCalls).toBe(1);
       }
     });
@@ -2763,7 +2753,7 @@ describe('OcmReviewTransport', () => {
           throw new Error('expected buildReviewPrompt to throw');
         } catch (error) {
           expect((error as ReviewTransportError).message).toBe('a brief-verify review requires the brief text');
-          expect((error as ReviewTransportError).code).toBe('transport-failed');
+          expect((error as ReviewTransportError).code).toBe('review-input-unreadable');
         }
       }
     });
@@ -2897,9 +2887,7 @@ describe('OcmReviewTransport', () => {
     it('code-review and pre-merge still read the diff and refuse an unreadable one', async () => {
       for (const kind of ['code-review', 'pre-merge'] as const) {
         const counted = makeCounted({ readDiff: async () => null });
-        const result = await counted.transport({ ...baseRequest, kind });
-        expect(result.result).toBe('unknown');
-        expect(result.rawOutput).toBe('diff-unavailable');
+        await expect(counted.transport({ ...baseRequest, kind })).rejects.toMatchObject({ code: 'review-input-unreadable' });
         expect(counted.diffCalls).toBe(1);
         expect(counted.prompts).toHaveLength(1);
       }

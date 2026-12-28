@@ -23,7 +23,7 @@ import type {
 } from '../../application/ports/out/IndependentReviewPort.out-port.js';
 import { chunkLongLines, longLineNoteFor } from '../../domain/review-input.js';
 import { kindInstructionSections } from './review-prompt-builder.js';
-import { resolveReviewBase } from './ReviewBaseGuard.js';
+import { readReviewDiff, resolveReviewBase } from './ReviewBaseGuard.js';
 import { UNTRUSTED_INPUT_RULE, wrapUntrusted } from '../../domain/untrusted-input.js';
 import { boundedFixDiff } from '../../domain/review-rereview.js';
 import type { IndependentReviewTransportResult } from './IndependentReviewAdapter.adapter.js';
@@ -422,13 +422,7 @@ async function validateRequestAndReadLocation(
   if (base === null) {
     throw new ReviewTransportError('The workspace base is not the run\'s recorded base', 'review-base-mismatch');
   }
-  const diff = await options.location.readDiff(base, request.candidateHeadSha);
-  if (diff === null) {
-    throw new Error('cannot read the diff under review');
-  }
-  if (diff.trim() === '') {
-    throw new Error('the diff under review is empty; nothing to review');
-  }
+  const diff = await readReviewDiff(() => options.location.readDiff(base, request.candidateHeadSha));
 
   return { before, statusBefore, diff };
 }

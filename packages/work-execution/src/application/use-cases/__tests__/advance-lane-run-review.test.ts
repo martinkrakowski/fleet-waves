@@ -1110,7 +1110,7 @@ describe('AdvanceLaneRunUseCase minors-only brief-check override (GB1)', () => {
     expect(await advance(harness)).toEqual({ outcome: 'entered', state: 'fixing' });
   });
 
-  it('a failed brief-check receipt with zero findings is an unparseable verdict: review-unknown, retried once on the same seat (RV3)', async () => {
+  it('a failed brief-check receipt with zero findings is an unparseable verdict: review-unknown, repeated on the next seat (RV3)', async () => {
     const harness = await makeHarness(runRecord(), [collectedAttempt()]);
     await conduct(harness, 'brief-check', NOW);
     harness.setReviewAnswer(async (request) => receiptWith(request, []));
@@ -1123,13 +1123,13 @@ describe('AdvanceLaneRunUseCase minors-only brief-check override (GB1)', () => {
       reasonCode: 'review-unknown',
       detail: 'unparseable-verdict',
     });
-    // V7: the unknown verdict retries once on the same seat at the same head —
+    // V7: the unknown verdict is asked for again on the next seat at the same head —
     // never `fixing`, never `code-review`.
     const next = await advance(harness);
     expect(next).toEqual({
       outcome: 'acted',
       step: 'brief-check',
-      key: reviewKey('brief-check', 0, HEAD12_A) + '/retry1',
+      key: reviewKey('brief-check', 1, HEAD12_A),
       result: 'completed',
       reasonCode: 'review-unknown',
       detail: 'unparseable-verdict',
@@ -2577,12 +2577,26 @@ describe('review cause codes reach the run journal (RV2)', () => {
       expect(facts.reviewSeat).toEqual({ ok: true, seatIndex: 0 });
     });
 
-    it('a review verdict (failed) never falls through to another seat', async () => {
+    it('a FAIL never falls through to another seat: with findings it goes to fixing, without any it is repeated on its seat', async () => {
+      const blocked = await makeHarness(runRecord(), [collectedAttempt()]);
+      await conduct(blocked, 'brief-check', NOW);
+      blocked.setReviewAnswer(async (request) => ({
+        outcome: 'receipt',
+        receipt: receiptFor(request, 'failed', [{ findingId: 'f-1', severity: 'blocker', filePath: 'src/a.ts', line: 1, summary: 's' }]),
+      }));
+      expect(await advance(blocked)).toMatchObject({ reasonCode: 'review-failed' });
+      expect(await advance(blocked)).toMatchObject({ outcome: 'entered', state: 'fixing' });
+      expect(blocked.reviewRequests.map((request) => request.reviewerModel)).toEqual(['review-model-1']);
+
       const harness = await makeHarness(runRecord(), [collectedAttempt()]);
       await conduct(harness, 'brief-check', NOW);
-      harness.setReviewAnswer(async (request) => ({ outcome: 'receipt', receipt: receiptFor(request, 'failed') }));
+      harness.setReviewAnswer(async (request) => ({
+        outcome: 'receipt',
+        receipt: { ...receiptFor(request, 'unknown'), unknownReason: 'no-findings-on-fail' },
+      }));
       await advance(harness);
       await advance(harness);
+      expect(harness.reviewRequests).toHaveLength(2);
       expect(new Set(harness.reviewRequests.map((request) => request.reviewerModel))).toEqual(new Set(['review-model-1']));
     });
 
@@ -3942,11 +3956,25 @@ describe('RSF1: a review seat that answers seat-none falls through', () => {
     expect(await previewOver(vanished, [attempt]).execute(previewRequest('code-review'))).toMatchObject({
       outcome: 'selected', seatIndex: 1,
     });
-    for (const detail of ['timeout', 'not-read-only', 'invalid-receipt']) {
+    for (const detail of ['timeout', 'invalid-receipt']) {
       const mint = makeUlidMinter();
       const entries = [...answered(mint, 'code-review', 0, HEAD12_B, 'review-no-receipt', detail)];
       const preview = await previewOver(entries, [attempt]).execute(previewRequest('code-review'));
       expect(preview).toMatchObject({ outcome: 'pinned', pinReason: 'retry-once', seatIndex: 0 });
+    }
+  });
+
+  it('an unusable answer moves the preview, the commit and the conductor to seat 1, and back to seat 0 when seat 1 fails too', async () => {
+    const attempt = collectedAttempt(COMMIT_B);
+    for (const [reasonCode, detail] of [['review-no-receipt', 'not-read-only'], ['review-unknown', 'unparseable-verdict-truncated']] as const) {
+      const mint = makeUlidMinter();
+      const once = [...answered(mint, 'code-review', 0, HEAD12_B, reasonCode, detail)];
+      const both = [...once, ...answered(mint, 'code-review', 1, HEAD12_B, reasonCode, detail)];
+      for (const [entries, seatIndex] of [[once, 1], [both, 0]] as const) {
+        expect(reviewFactsOf(ctx, runRecord(), 'code-review', entries, HEAD12_B, [attempt]).reviewSeat).toEqual({ ok: true, seatIndex });
+        expect(await previewOver(entries, [attempt]).execute(previewRequest('code-review'))).toMatchObject({ outcome: 'selected', seatIndex });
+        expect(await commitOver(entries, [attempt]).useCase.commitSeatSelection(commitRequest('review'))).toMatchObject({ seatIndex });
+      }
     }
   });
 

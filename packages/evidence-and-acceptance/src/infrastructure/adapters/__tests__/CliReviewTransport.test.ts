@@ -392,7 +392,7 @@ describe('CliReviewTransport', () => {
     it('diff unreadable', async () => {
       const location = makeLocation({ readDiff: async () => null });
       const { transport, spawnCalls, scratchDirs } = buildHarness({ location });
-      await expect(transport(BASE_REQUEST)).rejects.toThrow(/cannot read the diff under review/);
+      await expect(transport(BASE_REQUEST)).rejects.toMatchObject({ name: 'ReviewTransportError', code: 'review-input-unreadable' });
       expect(spawnCalls).toHaveLength(0);
       expect(scratchDirs).toHaveLength(0);
     });
@@ -400,7 +400,7 @@ describe('CliReviewTransport', () => {
     it('empty diff', async () => {
       const location = makeLocation({ readDiff: async () => '  \n' });
       const { transport, spawnCalls, scratchDirs } = buildHarness({ location });
-      await expect(transport(BASE_REQUEST)).rejects.toThrow(/empty; nothing to review/);
+      await expect(transport(BASE_REQUEST)).rejects.toMatchObject({ name: 'ReviewTransportError', code: 'review-input-unreadable' });
       expect(spawnCalls).toHaveLength(0);
       expect(scratchDirs).toHaveLength(0);
     });
@@ -1360,7 +1360,7 @@ describe('CliReviewTransport', () => {
           const { location, calls } = countedLocation(null);
           const { transport, spawnCalls } = buildHarness({ location });
           await expect(transport({ ...BASE_REQUEST, ...briefCheck })).rejects.toThrow(
-            /cannot read the diff under review/,
+            /could not be read/,
           );
           expect(calls.diff).toBe(1);
           expect(spawnCalls).toHaveLength(0);
@@ -1368,7 +1368,7 @@ describe('CliReviewTransport', () => {
         {
           const { location, calls } = countedLocation('  \n');
           const { transport, spawnCalls } = buildHarness({ location });
-          await expect(transport({ ...BASE_REQUEST, ...briefCheck })).rejects.toThrow(/empty; nothing to review/);
+          await expect(transport({ ...BASE_REQUEST, ...briefCheck })).rejects.toThrow(/could not be seen/);
           expect(calls.diff).toBe(1);
           expect(spawnCalls).toHaveLength(0);
         }
