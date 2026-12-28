@@ -399,13 +399,16 @@ describe('readUnitFacts', () => {
       });
       return facts.units[0]!;
     };
-    for (const blank of ['', ' ', ',', ' , ,']) {
+    for (const blank of ['', ' ', ',', ' , ,', 'none,', ',none', 'none,,none']) {
       const unit = await read(notesText({ depends: blank, owned: blank }));
       expect(unit.dependenciesMerged).toBe(null);
       expect(unit.pathsFree).toBe(null);
     }
     expect((await read('DEPENDS: none\nDEPENDS:\n')).dependenciesMerged).toBe(null);
     expect((await read('DEPENDS: none\nOWNED: packages/a\n'))).toMatchObject({ dependenciesMerged: true, pathsFree: true });
+    for (const owned of ['/', '//', '/packages/a', 'packages//a', './packages/a', 'packages/../a', '..', 'packages/a, /']) {
+      expect((await read(notesText({ owned }))).pathsFree).toBe(null);
+    }
     // CR and CRLF endings hide no line.
     expect((await read('DEPENDS: lane-b\r\nDEPENDS: none\n')).dependenciesMerged).toBe(false);
     expect((await read('OWNED: packages/a\rOWNED: packages/b\n')).pathsFree).toBe(null);

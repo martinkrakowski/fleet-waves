@@ -266,10 +266,17 @@ async function listBriefNames(base: string): Promise<readonly string[] | null> {
   return names;
 }
 
-/** The trimmed items of a comma separated line, or null when it names nothing: a blank list is unknown, not `none`. */
+/** The trimmed items of a comma separated line, or null when one is blank: such a list is unknown, not `none`. */
 function listItems(value: string): string[] | null {
-  const items = value.split(',').map((item) => item.trim()).filter((item) => item !== '');
-  return items.length === 0 ? null : items;
+  const items = value.split(',').map((item) => item.trim());
+  return items.includes('') ? null : items;
+}
+
+/** The owned paths without a trailing slash, or null when one is no plain path inside the repository. */
+function ownedPathItems(value: string): string[] | null {
+  const paths = listItems(value)?.map((item) => item.replace(/\/$/, '')) ?? null;
+  const plain = paths?.every((item) => item.split('/').every((part) => part !== '' && part !== '.' && part !== '..'));
+  return plain === true ? paths : null;
 }
 
 /** Only the four declared keys are read; every other line, unknown or reserved, is ignored. */
@@ -300,7 +307,7 @@ function parseNotesFacts(text: string): NotesFacts {
       dependsSeen = true;
     } else if (key === 'OWNED') {
       if (facts.ownedKnown) facts.owned = null;
-      else facts.owned = listItems(value)?.map((item) => item.replace(/\/+$/, '')) ?? null;
+      else facts.owned = ownedPathItems(value);
       facts.ownedKnown = true;
     }
   }
