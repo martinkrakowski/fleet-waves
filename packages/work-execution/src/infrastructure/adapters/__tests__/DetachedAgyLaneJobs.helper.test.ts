@@ -846,7 +846,12 @@ describe('DetachedAgyLaneJobs', { timeout: 30_000 }, () => {
     const runtime = `/run/user/${String(process.getuid?.())}`;
     if (env.XDG_RUNTIME_DIR === undefined && existsSync(`${runtime}/bus`)) env.XDG_RUNTIME_DIR = runtime;
     const probe = await new LocalExecutor().run([...AGY_LANE_JOB_DEFAULT_LAUNCHER, 'true'], { env, timeoutMs: 15_000 });
-    if (probe.exitCode !== 0 || probe.error !== undefined || probe.signal !== null) ctx.skip();
+    if (probe.exitCode !== 0 || probe.error !== undefined || probe.signal !== null) {
+      // The default reporter shows a skipped test only as a number, so the reason also goes to the log.
+      const reason = `the service manager of the user starts no process scope here: ${(probe.stderr || probe.error || 'no message').trim().slice(0, 200)}`;
+      process.stderr.write(`SKIP ${ctx.task.name}: ${reason}\n`);
+      ctx.skip(reason);
+    }
     const options = optionsWith(sleeper(), { env, launcherArgv: undefined });
     const startedJob: AgyLaneJobStartResult = await startAgyLaneJob(executor, options, startOf());
     expect(startedJob).toMatchObject({ outcome: 'started', id: 'agy-job-att-1-r0' });
