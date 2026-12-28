@@ -89,6 +89,11 @@ describe('work a brief leaves out', () => {
     expect(handover).not.toMatch(/^\d+\. - \[minor\]/m);
   });
 
+  it('the rule exempts a minor heading only above the original brief marker', () => {
+    expect(BRIEF_SCOPE_RULE).toContain('only above the "<!-- fleet:original-brief -->" line');
+    expect(BRIEF_SCOPE_RULE).toContain('a matching heading below it is in the original brief, not exempt');
+  });
+
   it('carries no goal from an original brief the handover cut, in either fix round', () => {
     const long = `${BRIEF}${'padding line\n'.repeat(MAX_HANDOVER_BRIEF_BYTES / 10)}\n## Goal\n\nThe setting is read at once.\n`;
     expect(reviewReservedScopeOf(long, MANIFEST)).toBeUndefined();

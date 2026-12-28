@@ -225,24 +225,12 @@ function minorLinesOf(findings: readonly HandoverFinding[]): string[] {
   const minors = findings.filter((finding) => finding.severity === 'minor').sort(compareFindings);
   const lines = new Set<string>();
   for (const minor of minors) {
-    if (typeof minor.filePath !== 'string' || withheldField(minor.filePath)) {
+    const rendered = findingEntryOf(minor);
+    if (!rendered.ok || rendered.withheld || rendered.filePath === null) {
       continue;
     }
-    if (findingPathRejectOf(minor.filePath) !== undefined) {
-      continue;
-    }
-    if (minor.line !== null && (!Number.isInteger(minor.line) || minor.line < 0)) {
-      continue;
-    }
-    if (withheldField(minor.summary)) {
-      continue;
-    }
-    const summary = cleanSummary(minor.summary);
-    if (flagged(summary)) {
-      continue;
-    }
-    const location = [minor.filePath, minor.line].filter((part) => part !== null).join(':');
-    lines.add(`- [minor] ${location} — ${summary}`);
+    const location = [rendered.filePath, rendered.line].filter((part) => part !== null).join(':');
+    lines.add(`- [minor] ${location} — ${rendered.summary}`);
   }
   return [...lines];
 }
@@ -443,13 +431,24 @@ type FixEntry = (withheld: Withheld) => string;
 
 function findingEntryOf(
   finding: HandoverFinding,
-): { readonly ok: true; readonly entry: FixEntry } | { readonly ok: false; readonly reason: HandoverBriefRefusalReason } {
+):
+  | {
+      readonly ok: true;
+      readonly entry: FixEntry;
+      readonly filePath: string | null;
+      readonly line: number | null;
+      readonly summary: string;
+      readonly withheld: boolean;
+    }
+  | { readonly ok: false; readonly reason: HandoverBriefRefusalReason } {
   let filePath = finding.filePath;
   let line = finding.line;
+  let withheld = false;
   if (typeof filePath === 'string' && withheldField(filePath)) {
     // Withhold before any charset rule, so a withheld path never blocks the brief.
     filePath = null;
     line = null;
+    withheld = true;
   }
   if (filePath !== null) {
     const pathReject = findingPathRejectOf(filePath);
@@ -460,16 +459,29 @@ function findingEntryOf(
   if (line !== null && (!Number.isInteger(line) || line < 0)) {
     return { ok: false, reason: 'invalid-finding-line' };
   }
-  // The whole value before the cap, then the text exactly as it will render.
-  let summary = withheldField(finding.summary) ? WITHHELD_FINDING_TEXT : cleanSummary(finding.summary);
-  if (flagged(summary)) {
-    summary = WITHHELD_FINDING_TEXT;
+  // The whole value before the cap, then the text exactly as it will render. A
+  // malformed or inaccessible summary is withheld like an over-long one.
+  const rawSummary = safeOwnValue(finding, 'summary');
+  let summary = WITHHELD_FINDING_TEXT;
+  if (rawSummary.kind === 'value' && typeof rawSummary.value === 'string' && !withheldField(rawSummary.value)) {
+    const cleaned = cleanSummary(rawSummary.value);
+    if (flagged(cleaned)) {
+      withheld = true;
+    } else {
+      summary = cleaned;
+    }
+  } else {
+    withheld = true;
   }
   const location = [filePath, line].filter((part) => part !== null).join(':');
   return {
     ok: true,
-    entry: (withheld) =>
-      `[${finding.severity}] ${withheld.has('locations') ? '' : location} — ${withheld.has('texts') ? WITHHELD_FINDING_TEXT : summary}`,
+    entry: (withheldRung) =>
+      `[${finding.severity}] ${withheldRung.has('locations') ? '' : location} — ${withheldRung.has('texts') ? WITHHELD_FINDING_TEXT : summary}`,
+    filePath,
+    line,
+    summary,
+    withheld,
   };
 }
 

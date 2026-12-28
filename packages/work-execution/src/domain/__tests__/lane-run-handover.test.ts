@@ -1891,6 +1891,31 @@ describe('renderHandoverBrief minor section', () => {
     expect(result.text).not.toContain('B'.repeat(10));
   });
 
+  it('leaves out a minor with a malformed summary and still renders the brief', () => {
+    const throwingSummary = finding({ severity: 'minor', filePath: 'src/t.ts', line: 1, summary: 'placeholder' });
+    Object.defineProperty(throwingSummary, 'summary', {
+      get() {
+        throw new Error('getter must not run');
+      },
+    });
+    const malformedSummary = { ...finding({ severity: 'minor', filePath: 'src/n.ts', line: 1, summary: 'placeholder' }), summary: 42 };
+    const result = renderHandoverBrief(
+      input({
+        findings: [
+          finding({ severity: 'blocker', filePath: 'src/g.ts', line: 1, summary: 'blocker' }),
+          throwingSummary,
+          malformedSummary as unknown as HandoverFinding,
+          finding({ severity: 'minor', filePath: 'src/ok.ts', line: 1, summary: 'good minor' }),
+        ],
+      }),
+    );
+    if (!result.ok) {
+      throw new Error('expected an ok render');
+    }
+    expect(result.numberedFixes).toEqual(['[blocker] src/g.ts:1 — blocker']);
+    expect(fenceUnderHeading(result.text)).toEqual(['- [minor] src/ok.ts:1 — good minor']);
+  });
+
   it('returns the brief without the minors when only they make the text match the screen', () => {
     const marker = 'zzminor';
     // Only the assembled handover is flagged, and only while it carries the minor line.
