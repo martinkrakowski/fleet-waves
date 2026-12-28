@@ -54,10 +54,25 @@ export function LogoutControl() {
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  // `sessionStorage` is browser-only; reading it on mount keeps the server
-  // render and the first client render identical (nothing rendered).
+  // `sessionStorage` is browser-only; reading it after mount keeps the server
+  // render and the first client render identical (nothing rendered). The login
+  // exchange can store a session later without a reload, and storage writes do
+  // not notify the same tab, so keep re-reading while mounted.
   useEffect(() => {
-    setStoredSessionId(readStoredWebSessionId());
+    function syncStoredSession(): void {
+      setStoredSessionId(readStoredWebSessionId());
+    }
+    syncStoredSession();
+    const timer = window.setInterval(syncStoredSession, 500);
+    window.addEventListener("focus", syncStoredSession);
+    window.addEventListener("storage", syncStoredSession);
+    document.addEventListener("visibilitychange", syncStoredSession);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", syncStoredSession);
+      window.removeEventListener("storage", syncStoredSession);
+      document.removeEventListener("visibilitychange", syncStoredSession);
+    };
   }, []);
 
   async function onConfirm(): Promise<void> {

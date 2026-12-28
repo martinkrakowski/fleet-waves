@@ -44,6 +44,13 @@ describe("LogoutControl decisions and wiring", () => {
     );
   });
 
+  it("updates the control when a session is stored after mount", () => {
+    expect(control).toContain("setInterval(syncStoredSession");
+    expect(control).toContain('window.addEventListener("storage", syncStoredSession)');
+    expect(control).toContain('window.addEventListener("focus", syncStoredSession)');
+    expect(control).toContain("window.clearInterval(timer)");
+  });
+
   it("calls nothing until confirmed", () => {
     const button = sliceBetween(control, "<Button", "</Button>");
     expect(button).toContain('onClick={() => setOpen(true)}');
