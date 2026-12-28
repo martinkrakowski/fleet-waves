@@ -3,8 +3,9 @@ import { Footer } from "../shell/footer";
 import { Sidebar } from "../shell/sidebar";
 import { Topbar } from "../shell/topbar";
 import { loadProjectNav } from "../shell/project-nav-data";
+import { loadQuestionSummary } from "../shell/server-reads";
 import { loadOrchestratorPresence } from "./orchestrators/live";
-import { loadQuestionSummary, openQuestionCount } from "./questions/summary";
+import { openQuestionCount } from "./questions/summary";
 import "./globals.css";
 
 /**
