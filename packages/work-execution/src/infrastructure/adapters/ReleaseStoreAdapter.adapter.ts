@@ -197,7 +197,7 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
         return { outcome: 'unreadable' };
       }
       const marker = JSON.stringify({ version: 1, sha: input.sha, builtAtIso: input.builtAtIso });
-      await writeAtomically(buildDir, MARKER_NAME, marker);
+      await writeAtomically(buildDir, MARKER_NAME, marker, this.fsOps);
       await fs.rename(buildDir, target);
       await fs.rm(`${buildDir}.tar`, { force: true }).catch(() => undefined);
       await fs.rm(`${buildDir}.home`, { recursive: true, force: true }).catch(() => undefined);
@@ -263,8 +263,8 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
       }
       undo = { link, sha: input.sha, linkedBefore };
       const marker = JSON.stringify({ version: 1, sha: input.sha, opId: input.opId ?? null });
-      await writeAtomically(opsDir, CURRENT_OP_NAME, marker, this.fsOps);
       ownMarker = marker;
+      await writeAtomically(opsDir, CURRENT_OP_NAME, marker, this.fsOps);
       if (input.fence !== undefined && !(await passesFence(input.fence))) {
         await this.fsOps.rm(temp, { force: true }).catch(() => undefined);
         const restored = await this.putMarkerBack(opsDir, previousMarker, ownMarker, undo);
@@ -618,7 +618,7 @@ export class ReleaseStoreAdapter implements ReleaseStorePort {
         createdAtIso: record.createdAtIso,
         repointed: true,
       });
-      await writeAtomically(path.dirname(names.intent), path.basename(names.intent), marker);
+      await writeAtomically(path.dirname(names.intent), path.basename(names.intent), marker, this.fsOps);
       return { outcome: 'ok' };
     } catch {
       return { outcome: 'unreadable' };
@@ -1182,12 +1182,14 @@ async function writeAtomically(
 ): Promise<void> {
   const temp = path.join(dir, `.${name}.${randomSuffix()}.tmp`);
   try {
-    await ops.writeFile(temp, content, { encoding: 'utf8', flag: 'wx' });
+    await ops.writeFile(temp, content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    await syncPath(temp, 'r+', ops);
     await ops.rename(temp, path.join(dir, name));
   } catch (error) {
     await ops.rm(temp, { force: true }).catch(() => undefined);
     throw error;
   }
+  await syncDirectory(dir, ops);
 }
 
 async function lstatOrNull(target: string, ops: ReleaseStoreFs = fs): Promise<Stats | null> {

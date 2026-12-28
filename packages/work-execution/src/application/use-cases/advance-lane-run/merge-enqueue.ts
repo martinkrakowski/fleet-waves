@@ -120,7 +120,7 @@ function isForeignEntry(raw: unknown, repository: { readonly owner: string; read
  * along its `supersedes` successors to the tip, own-name rows only. Null when the queue holds
  * neither. Total; the walk is bounded and cycle-safe.
  */
-function tipOfRunEntry(views: readonly QueueEntryView[], mintedId: string, headSha: string, runId: string): QueueEntryView | null {
+function tipOfRunEntry(views: readonly QueueEntryView[], mintedId: string | null, headSha: string, runId: string): QueueEntryView | null {
   // The minted entry counts only when it is this run's own at this head: a row that carries the id but
   // another head or run, or the run's repository under another name, is stale or other and is never followed.
   let current: QueueEntryView | undefined =
@@ -161,7 +161,7 @@ export type MergeEntryChoice =
  */
 export function chooseRunEntry(
   views: readonly QueueEntryView[],
-  mintedId: string,
+  mintedId: string | null,
   headSha: string,
   runId: string,
   ownNameOnly: boolean,
