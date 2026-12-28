@@ -1054,7 +1054,8 @@ function isQueryCredentialName(name: string): boolean {
  *
  * The scheme is read before the query and not before the marker: a `://`
  * inside a query value is no scheme, so the query of a URL that holds another
- * URL in one of its values is the query of the outer URL.
+ * URL in one of its values is the query of the outer URL. A scheme past its
+ * bound counts as a scheme, so a query value behind it is still hidden.
  */
 function isInUrlQuery(text: string, marker: number, run: UrlMarkerRun): boolean {
   const questionCount = countBelow(run.questions.length, marker + 1, (index) => run.questions[index] ?? 0);
@@ -1067,7 +1068,8 @@ function isInUrlQuery(text: string, marker: number, run: UrlMarkerRun): boolean 
     return false;
   }
   const scheme = run.schemes[schemeCount - 1] ?? 0;
-  if (!readUrlScheme(text, scheme).valid) {
+  const urlScheme = readUrlScheme(text, scheme);
+  if (!urlScheme.valid && !urlScheme.overlong) {
     return false;
   }
   const authority = scheme + 3;

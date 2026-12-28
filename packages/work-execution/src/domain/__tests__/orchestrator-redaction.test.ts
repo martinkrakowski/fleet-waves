@@ -1453,6 +1453,27 @@ describe('orchestrator redaction', () => {
     }
   });
 
+  it('redacts a query credential of a URL whose scheme is past its bound and keeps the rest of it', () => {
+    const exact = `${'part.'.repeat(12)}part`;
+    const overlong = `${exact}s`;
+    expect(exact).toHaveLength(64);
+    for (const scheme of [exact, overlong, 'part.'.repeat(40)]) {
+      const url = `${scheme}://example.test/p?keep=1&sig=${querySecret}&more=2#end`;
+      expect(redactOrchestratorText(`before ${url} after`, 4096)).toEqual({
+        text: `before ${scheme}://example.test/p?keep=1&sig=${queryMarker}&more=2#end after`,
+        redactions: 1,
+        truncated: false,
+      });
+    }
+  });
+
+  it('leaves a query name as it is when no letter stands before the URL marker', () => {
+    for (const before of ['', '123', '1.2+3-4']) {
+      const text = `${before}://example.test/p?sig=${querySecret}&keep=1`;
+      expect(redactOrchestratorText(text, 4096)).toEqual({ text, redactions: 0, truncated: false });
+    }
+  });
+
   it('leaves a query name outside a URL query as it is', () => {
     for (const text of [
       `?sig=${querySecret}`,
@@ -1502,6 +1523,12 @@ describe('orchestrator redaction', () => {
         unit: 'https://example.test/p?sig=abc&',
         prefix: '',
         expectedUnit: `https://example.test/p?sig=${queryMarker}&`,
+        count: 1,
+      },
+      {
+        unit: `${'part.'.repeat(13)}://example.test/p?sig=abc&`,
+        prefix: '',
+        expectedUnit: `${'part.'.repeat(13)}://example.test/p?sig=${queryMarker}&`,
         count: 1,
       },
     ];
