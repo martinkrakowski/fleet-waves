@@ -87,6 +87,12 @@ export interface OperatorComposition {
   recordOwnerItem: RecordOwnerItemUseCase;
   readProjectAttention: ReadProjectAttentionUseCase;
   listOwnerItems: ListOwnerItemsUseCase;
+  // The board's list reads: the same stores opened read-only, so a GET never
+  // quarantines or rewrites a damaged file (the writable instances above keep
+  // their role for the record writes).
+  listOwnerItemsReadOnly: ListOwnerItemsUseCase;
+  listOwnerQuestionsReadOnly: ListOwnerQuestionsUseCase;
+  listProjectProfilesReadOnly: ListProjectProfilesUseCase;
   inspectOutstandingCoordination: InspectOutstandingCoordinationUseCase;
   sendFleetRelay: SendFleetRelayUseCase;
   recordRelayAcknowledgement: RecordRelayAcknowledgementUseCase;
@@ -156,6 +162,9 @@ function unconfiguredOperatorComposition(): OperatorComposition {
     recordOwnerItem: new RecordOwnerItemUseCase(),
     readProjectAttention: new ReadProjectAttentionUseCase(),
     listOwnerItems: new ListOwnerItemsUseCase(),
+    listOwnerItemsReadOnly: new ListOwnerItemsUseCase(),
+    listOwnerQuestionsReadOnly: new ListOwnerQuestionsUseCase(),
+    listProjectProfilesReadOnly: new ListProjectProfilesUseCase(),
     inspectOutstandingCoordination: new InspectOutstandingCoordinationUseCase(),
     sendFleetRelay: new SendFleetRelayUseCase(),
     recordRelayAcknowledgement: new RecordRelayAcknowledgementUseCase(),
@@ -258,6 +267,12 @@ export function createConfiguredOperatorComposition(
     ...(options?.changeSignal ? { changeSignal: options.changeSignal } : {}),
   });
   const runJournal = new LaneRunJournalAdapter({ stateDir });
+  // The board's list reads open the same stores read-only: a read never moves
+  // a damaged file or writes a quarantine; the writable instances keep their
+  // role for the record writes.
+  const readOnlyOwnerItemRepo = new OwnerItemRepositoryAdapter({ stateDir, readOnly: true });
+  const readOnlyOwnerQuestionRepo = new OwnerQuestionRepositoryAdapter({ stateDir, readOnly: true });
+  const readOnlyProfileRepo = new ProjectProfileRepositoryAdapter({ stateDir, readOnly: true });
   const orchestratorRequestJournal = new OrchestratorRequestJournalAdapter({
     append: (entry) => runJournal.append(entry as unknown as LaneRunJournalEntryRecord),
     listForKey: (key) => runJournal.listForKey(key),
@@ -381,6 +396,11 @@ export function createConfiguredOperatorComposition(
     }),
     retireProjectProfile: new RetireProjectProfileUseCase({ profileRepo }),
     listProjectProfiles: new ListProjectProfilesUseCase({ profileRepo }),
+    listOwnerItemsReadOnly: new ListOwnerItemsUseCase({ itemRepo: readOnlyOwnerItemRepo }),
+    listOwnerQuestionsReadOnly: new ListOwnerQuestionsUseCase({
+      ownerQuestionRepo: readOnlyOwnerQuestionRepo,
+    }),
+    listProjectProfilesReadOnly: new ListProjectProfilesUseCase({ profileRepo: readOnlyProfileRepo }),
     inspectProjectProfile: new InspectProjectProfileUseCase({ profileRepo }),
     recordProjectProbe: new RecordProjectProbeUseCase({ profileRepo }),
     listOwnerQuestions: new ListOwnerQuestionsUseCase({ ownerQuestionRepo }),

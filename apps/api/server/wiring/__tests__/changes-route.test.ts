@@ -354,6 +354,18 @@ describe('GET /v1/changes', () => {
     });
   });
 
+  for (const file of ['pull-request-links.json', 'lane-declarations.json', 'brief-reads.json']) {
+    it(`a foreign write to ${file} becomes a resync`, async () => {
+      await withFakeWatcherClock(async (stateDir, feed, runTicks) => {
+        const cursor = `${feed.streamId}:${feed.headSeq}`;
+        await runTicks(1);
+        await writeFile(join(stateDir, file), '{}\n');
+        await runTicks(TICKS_AFTER_WRITE);
+        expect(kindsSince(feed, cursor)).toEqual(['resync']);
+      });
+    });
+  }
+
   it('a plan saved by this process gives a plan entry and no resync', async () => {
     await withFakeWatcherClock(async (_stateDir, feed, runTicks) => {
       const cursor = `${feed.streamId}:${feed.headSeq}`;
