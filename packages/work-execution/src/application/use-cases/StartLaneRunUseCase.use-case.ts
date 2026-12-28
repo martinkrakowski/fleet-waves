@@ -29,13 +29,20 @@
  * one. The prepare notes D7 are K6's and are not placed here.
  */
 
-import { LANE_RUN_ID_PATTERN, LANE_RUN_MAX_ROUND, parseLaneRunFixRoundLimit } from '../../domain/lane-run-records.js';
+import {
+  LANE_RUN_ID_PATTERN,
+  LANE_RUN_MAX_ROUND,
+  parseLaneRunFixRoundLimit,
+  resumedRunIdFromBranch,
+} from '../../domain/lane-run-records.js';
 import type { LaneRunFixRoundLimit, LaneRunRecord, LaneRunTier } from '../../domain/lane-run-records.js';
+import { laneRunStartResumeKey, parseLaneRunKey } from '../../domain/lane-run-keys.js';
 import { DEFAULT_BASE_BRANCH, parseBaseBranch } from '../../domain/base-branch.js';
 import type { BaseBranchValue } from '../../domain/base-branch.js';
 import { isConductorHalted } from '../../domain/conductor-halt.js';
 import { CAPACITY_RELEASE_STATES } from '../../domain/value-objects/AttemptState.vo.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import type { SeatHistoryEntry } from '../../domain/seat-selection.js';
 import {
   FREE_SEATS_NOT_ALLOWED_REASON,
@@ -77,13 +84,23 @@ import type {
 import { listOwnStringKeys, readOwnStringDataProperties, snapshotPlainData } from '@fleet/shared';
 import { composeOperatorHandoverBrief } from '../../domain/lane-run-handover.js';
 import {
+  computeStartResumeRequestDigest,
+  decideStartResumeJournalState,
   findOpenStartResumeKeysForRun,
   hasReservedKey,
   readStartLaneRunResumeRequest,
 } from './start-lane-run-resume-guard.js';
+import type {
+  StartResumeJournalDecision,
+  StartResumeRequestDigest,
+} from './start-lane-run-resume-guard.js';
 import type { CancelPreparedAttemptPort } from '../ports/in/CancelPreparedAttemptPort.in-port.js';
 import type { CommitSeatSelectionPort } from '../ports/in/CommitSeatSelectionPort.in-port.js';
-import type { PrepareBriefPackagePort, PrepareBriefPackageRequest } from '../ports/in/PrepareBriefPackagePort.in-port.js';
+import type {
+  PreparedBriefPackage,
+  PrepareBriefPackagePort,
+  PrepareBriefPackageRequest,
+} from '../ports/in/PrepareBriefPackagePort.in-port.js';
 import type { BaseCiState } from '../../domain/base-branch-ci.js';
 import { applyCiGateParity, isPlatformRepository } from '../../domain/ci-gate-parity.js';
 import type { LaneRunFirstReservationResult } from '../ports/out/LaneRunStartCapacityPort.out-port.js';
@@ -99,6 +116,7 @@ import type { LaneRunRepositoryPort } from '../ports/out/LaneRunRepositoryPort.o
 import type { ProjectProfileReadPort, ProjectProfileView } from '../ports/out/ProjectProfileReadPort.out-port.js';
 import type { WorkOrderRepositoryPort } from '../ports/out/WorkOrderRepositoryPort.out-port.js';
 import type {
+  CheckoutExistingBranchWorktreeResult,
   ResolveBaseTipRequest,
   ResolveBaseTipResult,
   WorkspacePort,
@@ -213,6 +231,9 @@ const WORKTREE_REFUSAL_REASONS: Record<string, StartLaneRunIncompleteReason> = {
   'invalid-request': 'worktree-unknown',
   'clone-config-untrusted': 'worktree-clone-config-untrusted',
 };
+
+/** The 16 start-resume ordinals, 0 to 15, pre-read before the state decision. */
+const START_RESUME_ORDINAL_COUNT = 16;
 
 /** A refusal reason with the already-masked key names (at most 16) after the closed code. */
 function withMaskedKeys(code: string, keys: readonly string[]): string {
@@ -650,6 +671,7 @@ function planStart(
     ok: false,
     result: { outcome: 'refused', reason, ...(detail === undefined ? {} : { detail }) },
   });
+  const role = seatRoleOf(request);
   const planFromBrief = request.brief.seatPlan !== undefined;
   const frozen = attempt?.seatPlan ?? null;
   if (attempt !== null && frozen === null) {
@@ -659,7 +681,7 @@ function planStart(
   if (frozen !== null && frozenPlan === undefined) {
     return refused('attempt-unreadable');
   }
-  if (frozenPlan !== undefined && recordedSeatIndexOf(attempt, frozenPlan.getSeats('first-pass')) === undefined) {
+  if (frozenPlan !== undefined && recordedSeatIndexOf(attempt, frozenPlan.getSeats(role), role) === undefined) {
     return refused('no-seat-plan', 'the saved attempt names no seat of its plan; abandon this start and start again with new ids');
   }
   if (planFromBrief) {
@@ -834,6 +856,19 @@ function briefParityOf(
   return { ok: true, value: { spec: parity.spec, acceptanceChecks: parity.acceptanceChecks } };
 }
 
+/** Whether a plan seat is the brief's model assignment (its `seatTool` is the seat's tool). */
+function seatMatchesBriefAssignment(
+  seat: SeatPlanSeat,
+  assignment: BriefModelAssignment,
+): boolean {
+  return seatMatchesAssignment(seat, {
+    model: assignment.model,
+    tool: assignment.seatTool,
+    variant: assignment.variant,
+    agent: assignment.agent,
+  });
+}
+
 /** A seat's brief assignment: built from that seat alone. */
 function assignmentOfSeat(request: StartLaneRunRequest, chosen: SeatPlanSeat): BriefModelAssignment {
   return {
@@ -845,17 +880,36 @@ function assignmentOfSeat(request: StartLaneRunRequest, chosen: SeatPlanSeat): B
   };
 }
 
-/** The seat index a saved attempt recorded for the first pass, when it still names a seat of the plan. */
+/** The seat role the start's first attempt takes: a salvage resume starts as `fix` 1. */
+function seatRoleOf(request: StartLaneRunRequest): 'first-pass' | 'fix' {
+  return request.resume === undefined ? 'first-pass' : 'fix';
+}
+
+/** Whether a saved attempt is the exact fix attempt 1 this resume request continues. */
+function isResumeAttemptOf(attempt: AttemptRecord | null, request: StartLaneRunRequest): boolean {
+  const resume = request.resume;
+  return (
+    resume === undefined ||
+    (attempt !== null &&
+      attempt.kind === 'fix' &&
+      attempt.fixNumber === 1 &&
+      attempt.priorAttemptId === null &&
+      attempt.resumedFromHead === resume.fromHead)
+  );
+}
+
+/** The seat index a saved attempt recorded for this start's role, when it still names a seat of the plan. */
 function recordedSeatIndexOf(
   attempt: AttemptRecord | null,
-  firstPassSeats: readonly SeatPlanSeat[],
+  seats: readonly SeatPlanSeat[],
+  role: 'first-pass' | 'fix',
 ): number | undefined {
   const recordedSelection = attempt?.seatSelection;
   return recordedSelection !== undefined &&
     recordedSelection !== null &&
-    recordedSelection.role === 'first-pass' &&
+    recordedSelection.role === role &&
     Number.isInteger(recordedSelection.seatIndex) &&
-    firstPassSeats[recordedSelection.seatIndex]?.id === recordedSelection.seatId
+    seats[recordedSelection.seatIndex]?.id === recordedSelection.seatId
     ? recordedSelection.seatIndex
     : undefined;
 }
@@ -902,16 +956,19 @@ function buildStartBrief(
   request: StartLaneRunRequest,
   modelAssignment: BriefModelAssignment,
   start: ValidatedStart,
-): Proceed<PrepareBriefPackageRequest> {
+  overrides: { readonly proseMarkdown?: string; readonly seatRole?: 'first-pass' | 'fix' } = {},
+): Proceed<PrepareBriefPackageUseCaseRequest> {
   const briefWithoutSeatAuto: PrepareBriefPackageRequest = { ...request.brief };
   // The start path owns the seat: a brief-request file's own auto-commit
   // would take a second ticket (and one on a Tier 2 lane), so it never passes.
   delete (briefWithoutSeatAuto as { firstPassSeat?: unknown }).firstPassSeat;
-  const brief: PrepareBriefPackageRequest = {
+  const brief: PrepareBriefPackageUseCaseRequest = {
     ...briefWithoutSeatAuto,
     modelAssignment,
     acceptanceSpec: start.parity.spec,
     ...(start.parity.acceptanceChecks === undefined ? {} : { acceptanceChecks: start.parity.acceptanceChecks }),
+    ...(overrides.proseMarkdown === undefined ? {} : { proseMarkdown: overrides.proseMarkdown }),
+    ...(overrides.seatRole === undefined ? {} : { seatRole: overrides.seatRole }),
   };
   const staticBrief = validateStaticBriefRequest(brief, start.specOptions);
   if (!staticBrief.ok) {
@@ -1038,18 +1095,558 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   }
 
   /**
-   * The salvage-resume entry: the switch gate, the validated resume-entry
-   * boundary, then — in the follow-up unit — the journal idempotency scan,
-   * the worktree checkout, the fix attempt and the run persistence. Until
-   * those steps land a validated resume start stays inert: refused, nothing
-   * written.
+   * The salvage-resume path: the validated entry, the halt and journal
+   * preflight, the pre-read idempotency decision, admission and seat selection,
+   * capacity reserve, then the intent and steps 10–15. No step after the
+   * intent throws out of the use case: every failure is a typed result, and a
+   * closing journal append that fails is `incomplete` with `journal-unknown`.
    */
-  private startSalvageResume(requested: StartLaneRunRequest): StartLaneRunResult {
+  private async startSalvageResume(requested: StartLaneRunRequest): Promise<StartLaneRunResult> {
     const entry = validateResumeEntry(requested, this.deps!);
     if (!entry.ok) {
       return entry.result;
     }
-    return INVALID_START_RESULT;
+    const preflight = await this.salvagePreflight(entry.value);
+    if (!preflight.ok) {
+      return preflight.result;
+    }
+    return await this.salvageFromJournalState(entry.value, preflight.value);
+  }
+
+  /** Steps 3–5's pre-reads: halt, existing run, journal wiring and the request digests. */
+  private async salvagePreflight(
+    entry: ValidatedResumeEntry,
+  ): Promise<Proceed<{ readonly existingRun: LaneRunRecord | null; readonly digests: StartResumeRequestDigest }>> {
+    const request = entry.request;
+    const deps = this.deps!;
+    let halted: boolean;
+    try {
+      halted = isConductorHalted(await deps.halt.read());
+    } catch {
+      halted = true;
+    }
+    if (halted) {
+      return { ok: false, result: { outcome: 'refused', reason: 'halted' } };
+    }
+    if (
+      deps.runJournal.append === undefined ||
+      deps.runJournal.listForKey === undefined ||
+      deps.newEntryId === undefined
+    ) {
+      return { ok: false, result: await this.recordIncomplete(request, 'reserve', 'journal-unknown') };
+    }
+    let existingRun: LaneRunRecord | null;
+    try {
+      existingRun = await deps.runRepo.get(request.runId);
+    } catch {
+      return { ok: false, result: await this.recordIncomplete(request, 'reserve', 'journal-unknown') };
+    }
+    const digests = computeStartResumeRequestDigest(
+      {
+        runId: request.runId,
+        attemptId: request.attemptId,
+        tier: request.tier,
+        runPolicyRevision: request.runPolicyRevision,
+        fromBranch: entry.resume.fromBranch,
+        fromHead: entry.resume.fromHead,
+        composedHandover: entry.handoverBrief,
+        canonicalBriefDigest: deps.computeDigest(JSON.stringify(entry.request.brief)),
+      },
+      deps.computeDigest,
+    );
+    return { ok: true, value: { existingRun, digests } };
+  }
+
+  /** Step 5: decide the journal state from pre-read entries, before any write. */
+  private async salvageFromJournalState(
+    entry: ValidatedResumeEntry,
+    preflight: { readonly existingRun: LaneRunRecord | null; readonly digests: StartResumeRequestDigest },
+  ): Promise<StartLaneRunResult> {
+    const request = entry.request;
+    const read = await this.readStartResumeJournalState(request, preflight.digests);
+    if (!read.ok) {
+      return read.result;
+    }
+    const { decision, runEntries, entriesForKey } = read.value;
+    if (decision.decision === 'conflict' || decision.decision === 'exhausted') {
+      const blocker = openStartResumeIntentRunId(runEntries, entriesForKey);
+      return {
+        outcome: 'refused',
+        reason: 'idempotency-conflict',
+        ...(blocker === null
+          ? {}
+          : { detail: `start-resume intent open for ${blocker}; abandon that run again to close it` }),
+      };
+    }
+    if (decision.decision === 'same-completed') {
+      return preflight.existingRun?.attemptIds[0] === request.attemptId
+        ? await this.startedAfterCompletion(request, preflight.existingRun)
+        : { outcome: 'refused', reason: 'idempotency-conflict' };
+    }
+    const activeKey = decision.key;
+    if (decision.decision === 'same-open' && preflight.existingRun?.attemptIds[0] === request.attemptId) {
+      const closed = await this.closeStartResumeKey(request, activeKey, {
+        outcome: 'completed',
+        reasonCode: 'started',
+        step: 'run',
+      });
+      return closed ?? await this.startedAfterCompletion(request, preflight.existingRun);
+    }
+    return await this.advanceSalvageResume(entry, decision, activeKey, preflight.digests.requestDigest);
+  }
+
+  /** Pre-read the run's entries and all 16 ordinals, then decide synchronously. */
+  private async readStartResumeJournalState(
+    request: StartLaneRunRequest,
+    digests: StartResumeRequestDigest,
+  ): Promise<Proceed<StartResumeJournalRead>> {
+    const { runJournal } = this.deps!;
+    try {
+      const runEntries = await runJournal.listForRun(request.runId);
+      const entriesForKey = new Map<string, readonly LaneRunJournalEntryRecord[]>();
+      for (let ordinal = 0; ordinal < START_RESUME_ORDINAL_COUNT; ordinal += 1) {
+        const built = laneRunStartResumeKey(digests.branchDigest12, digests.head12, ordinal);
+        if (!built.ok) {
+          return { ok: false, result: { outcome: 'refused', reason: 'idempotency-conflict' } };
+        }
+        entriesForKey.set(built.key, await runJournal.listForKey!(built.key));
+      }
+      const decision = decideStartResumeJournalState({
+        runId: request.runId,
+        requestDigest: digests.requestDigest,
+        branchDigest12: digests.branchDigest12,
+        head12: digests.head12,
+        runEntries,
+        entriesForKey: (key) => entriesForKey.get(key) ?? [],
+      });
+      return { ok: true, value: { decision, runEntries, entriesForKey } };
+    } catch {
+      return { ok: false, result: await this.recordIncomplete(request, 'reserve', 'journal-unknown') };
+    }
+  }
+
+  /** Steps 6–9: admission, fix seat, static brief, capacity reserve and the intent. */
+  private async advanceSalvageResume(
+    entry: ValidatedResumeEntry,
+    decision: Extract<StartResumeJournalDecision, { readonly decision: 'new' | 'same-open' }>,
+    activeKey: string,
+    requestDigest: string,
+  ): Promise<StartLaneRunResult> {
+    const request = entry.request;
+    const validated = await this.validateStartPreconditions(request);
+    if (!validated.ok) {
+      return await this.refuseAfterIntent(request, activeKey, decision, 'reserve', validated.result);
+    }
+    const start = validated.value;
+    if (await this.branchHeldByLiveRun(request, entry.resume.fromBranch)) {
+      return await this.refuseAfterIntent(request, activeKey, decision, 'reserve', {
+        outcome: 'refused',
+        reason: 'branch-held',
+      });
+    }
+    const seat = await this.selectSalvageFixSeat(request, start);
+    if (!seat.ok) {
+      return await this.refuseAfterIntent(request, activeKey, decision, 'reserve', seat.result);
+    }
+    const brief = buildStartBrief(request, seat.value.modelAssignment, start, {
+      proseMarkdown: entry.handoverBrief,
+      seatRole: 'fix',
+    });
+    if (!brief.ok) {
+      return await this.refuseAfterIntent(request, activeKey, decision, 'brief', brief.result);
+    }
+    const reserved = await this.reserveAfresh(
+      request,
+      { model: seat.value.modelAssignment.model, tool: seat.value.modelAssignment.seatTool },
+      start.projectScope,
+    );
+    if (!reserved.ok) {
+      return reserved.result;
+    }
+    const host = reserved.host;
+    if ((host.transport === 'ssh' && host.sshAlias === null) || (host.hostKind === 'opencode' && host.port === null)) {
+      return await this.releaseAsIncomplete(request);
+    }
+    if (decision.decision === 'new') {
+      const intentFailure = await this.appendStartResumeIntent(request, activeKey, requestDigest);
+      if (intentFailure !== null) {
+        return intentFailure;
+      }
+    }
+    return await this.finishSalvageAfterIntent({
+      request,
+      entry,
+      start,
+      brief: brief.value,
+      seat: seat.value,
+      host,
+      recordedHost: recordedHostOf(host),
+      activeKey,
+    });
+  }
+
+  /** Step 7a: a stopped run holding the branch is preserved; only a live run blocks. */
+  private async branchHeldByLiveRun(request: StartLaneRunRequest, fromBranch: string): Promise<boolean> {
+    const deps = this.deps!;
+    const runs = await deps.runRepo.list();
+    const states = await activeJournalStatesOf(runs, deps.runJournal, request.runId);
+    const live = new Set(
+      states.filter((entry) => !isTerminalRunState(entry.state)).map((entry) => entry.runId),
+    );
+    return runs.some(
+      (run) =>
+        live.has(run.runId) &&
+        (run.branchName === fromBranch ||
+          (run.branchName === undefined && branchForRun(run.runId) === fromBranch)),
+    );
+  }
+
+  /** Step 7b: select the first allowed fix seat, or reuse the saved attempt's recorded fix seat. */
+  private async selectSalvageFixSeat(
+    request: StartLaneRunRequest,
+    start: ValidatedStart,
+  ): Promise<Proceed<SalvageFixSeat>> {
+    const deps = this.deps!;
+    const fixSeats = start.planValue.getSeats('fix');
+    const recordedIndex = recordedSeatIndexOf(start.attempt, fixSeats, 'fix');
+    let ineligibleSeatIds: readonly string[];
+    try {
+      ineligibleSeatIds =
+        deps.freeSeatBar === undefined ? [] : await deps.freeSeatBar(request.brief.workOrderId, 'fix');
+    } catch (error) {
+      if (!(error instanceof SeatBarUnreadableError)) {
+        throw error;
+      }
+      return { ok: false, result: { outcome: 'refused', reason: 'no-seat-plan' } };
+    }
+    let seatIndex: number;
+    let seat: SeatPlanSeat | undefined;
+    if (recordedIndex !== undefined) {
+      seatIndex = recordedIndex;
+      seat = fixSeats[seatIndex];
+    } else {
+      const chosen = selectSeat({ plan: start.planValue, role: 'fix', history: [], ineligibleSeatIds });
+      if (!chosen.ok) {
+        return { ok: false, result: { outcome: 'refused', reason: 'no-fix-seat' } };
+      }
+      seatIndex = chosen.seatIndex;
+      seat = chosen.seat;
+    }
+    if (seat === undefined) {
+      return { ok: false, result: { outcome: 'refused', reason: 'no-fix-seat' } };
+    }
+    const firstPass = start.planValue.getSeats('first-pass')[0];
+    if (
+      recordedIndex === undefined &&
+      !seatMatchesBriefAssignment(seat, request.brief.modelAssignment) &&
+      (firstPass === undefined || !seatMatchesBriefAssignment(firstPass, request.brief.modelAssignment))
+    ) {
+      return { ok: false, result: INVALID_START_RESULT };
+    }
+    return { ok: true, value: { seatIndex, seat, modelAssignment: assignmentOfSeat(request, seat) } };
+  }
+
+  /** Step 9: open the start-resume intent, after the capacity reservation succeeded. */
+  private async appendStartResumeIntent(
+    request: StartLaneRunRequest,
+    key: string,
+    requestDigest: string,
+  ): Promise<StartLaneRunResult | null> {
+    const deps = this.deps!;
+    try {
+      const appended = await deps.runJournal.append!({
+        version: 1,
+        entryId: deps.newEntryId!(),
+        kind: 'intent',
+        key,
+        runId: request.runId,
+        recordedAtIso: request.nowIso,
+        mode: null,
+        expectedRevision: null,
+        mintedId: 'req:' + requestDigest,
+        outcome: null,
+        reasonCode: null,
+        detail: null,
+        grantId: null,
+        state: null,
+      });
+      if (appended.outcome === 'appended') {
+        return null;
+      }
+      if (appended.reason === 'duplicate-key') {
+        await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+        return { outcome: 'refused', reason: 'idempotency-conflict' };
+      }
+      return await this.recordIncomplete(request, 'reserve', 'journal-unknown');
+    } catch {
+      return await this.recordIncomplete(request, 'reserve', 'journal-unknown');
+    }
+  }
+
+  /**
+   * Steps 10–15: only entered with an open intent. Every step and closing
+   * append is inside the guard, so an unexpected throw is `incomplete` with
+   * `journal-unknown` instead of leaving the intent open without an answer.
+   */
+  private async finishSalvageAfterIntent(
+    context: SalvageIntentContext,
+  ): Promise<StartLaneRunResult> {
+    const { request, entry, start, brief, seat, host, recordedHost, activeKey } = context;
+    let step: StartLaneRunStep = 'worktree';
+    try {
+      const clone = start.profile.clones[host.hostName];
+      if (clone === undefined) {
+        return await this.closeRefusedAfterIntent(request, activeKey, 'worktree', {
+          outcome: 'refused',
+          reason: 'no-project-host',
+        });
+      }
+      const baseTip = await this.resolveWorktreeBaseTip(
+        request,
+        start.attempt,
+        clone.path,
+        recordedHost,
+        start.baseBranch,
+        start.profile.repository,
+      );
+      if (baseTip.outcome === 'refused') {
+        return baseTip.result.outcome === 'refused'
+          ? await this.closeRefusedAfterIntent(request, activeKey, 'worktree', baseTip.result)
+          : baseTip.result;
+      }
+      const checkout = await this.checkoutSalvageWorktree(
+        request,
+        entry,
+        activeKey,
+        clone.path,
+        host.worktreePath,
+        recordedHost,
+      );
+      if (checkout !== null) {
+        return checkout;
+      }
+      step = 'brief';
+      const briefRequest: PrepareBriefPackageUseCaseRequest = {
+        ...brief,
+        modelAssignment: seat.modelAssignment,
+        attemptId: request.attemptId,
+        worktreePath: host.worktreePath,
+        recordedHost,
+        baseCommit: baseTip.tip,
+        ciGateParity: start.platformGate,
+      };
+      const prepared = await this.deps!.prepareBrief.prepareBriefPackage(briefRequest);
+      if (prepared.outcome === 'rejected') {
+        return await this.recordRejectedBrief(request, prepared);
+      }
+      step = 'attempt';
+      const attemptFailure = await this.persistSalvageAttempt(
+        request,
+        entry,
+        start,
+        seat,
+        host,
+        baseTip.tip,
+        prepared.prepared,
+        recordedHost,
+      );
+      if (attemptFailure !== null) {
+        return attemptFailure;
+      }
+      step = 'run';
+      const runResult = await this.persistRun(
+        request,
+        start,
+        {
+          baseCommit: baseTip.tip,
+          seatIndex: seat.seatIndex,
+          briefDigest: prepared.prepared.briefDigest,
+          briefPackagePath: prepared.prepared.prosePath,
+          fixRoundLimit: prepared.prepared.fixRoundLimit,
+        },
+        host,
+        { branchName: entry.resume.fromBranch, resumedFromRunId: resumedRunIdFromBranch(entry.resume.fromBranch) },
+      );
+      if (runResult.outcome === 'refused') {
+        return await this.closeRefusedAfterIntent(request, activeKey, 'run', runResult);
+      }
+      if (runResult.outcome === 'incomplete') {
+        return runResult;
+      }
+      return (
+        (await this.closeStartResumeKey(request, activeKey, {
+          outcome: 'completed',
+          reasonCode: 'started',
+          step: 'run',
+        })) ?? runResult
+      );
+    } catch {
+      return await this.recordIncomplete(request, step, 'journal-unknown');
+    }
+  }
+
+  /** Step 10: check out the existing branch at the exact named head. */
+  private async checkoutSalvageWorktree(
+    request: StartLaneRunRequest,
+    entry: ValidatedResumeEntry,
+    activeKey: string,
+    clonePath: string,
+    worktreePath: string,
+    recordedHost: AttemptRunnerRecord,
+  ): Promise<StartLaneRunResult | null> {
+    let checkout: CheckoutExistingBranchWorktreeResult | undefined;
+    try {
+      checkout = await this.deps!.workspace.checkoutExistingBranchWorktree?.({
+        clonePath,
+        worktreePath,
+        branch: entry.resume.fromBranch,
+        expectedHead: entry.resume.fromHead,
+        recordedHost,
+      });
+    } catch {
+      return await this.recordIncomplete(request, 'worktree', 'worktree-unknown');
+    }
+    if (checkout === undefined || checkout.outcome === 'unknown') {
+      return await this.recordIncomplete(request, 'worktree', 'worktree-unknown');
+    }
+    if (checkout.outcome !== 'refused') {
+      return null;
+    }
+    if (
+      checkout.reason === 'head-mismatch' ||
+      checkout.reason === 'worktree-dirty' ||
+      checkout.reason === 'branch-checked-out'
+    ) {
+      await this.deps!.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
+      return await this.closeRefusedAfterIntent(request, activeKey, 'worktree', {
+        outcome: 'refused',
+        reason: checkout.reason === 'branch-checked-out' ? 'branch-held' : checkout.reason,
+      });
+    }
+    return await this.recordIncomplete(
+      request,
+      'worktree',
+      WORKTREE_REFUSAL_REASONS[checkout.reason] ?? 'worktree-unknown',
+    );
+  }
+
+  /** Step 12: save or reconcile the first fix attempt of the resumed run. */
+  private async persistSalvageAttempt(
+    request: StartLaneRunRequest,
+    entry: ValidatedResumeEntry,
+    start: ValidatedStart,
+    seat: SalvageFixSeat,
+    host: StartReservedHost,
+    baseCommit: string,
+    prepared: PreparedBriefPackage,
+    recordedHost: AttemptRunnerRecord,
+  ): Promise<StartLaneRunResult | null> {
+    const reservation = {
+      hostName: host.hostName,
+      hostKind: host.hostKind,
+      worktreePath: host.worktreePath,
+    };
+    if (start.attempt !== null) {
+      return await this.reconcileExistingAttempt(
+        request,
+        start.attempt,
+        reservation,
+        prepared.briefDigest,
+        prepared.prosePath,
+        recordedHost,
+      );
+    }
+    const record: AttemptRecord = {
+      id: request.attemptId,
+      workOrderId: request.brief.workOrderId,
+      kind: 'fix',
+      fixNumber: 1,
+      priorAttemptId: null,
+      resumedFromHead: entry.resume.fromHead,
+      worktreePath: host.worktreePath,
+      baseCommit,
+      state: 'intent-recorded',
+      outcome: null,
+      briefDigest: prepared.briefDigest,
+      briefPackagePath: prepared.prosePath,
+      sessionId: null,
+      completionReceipt: null,
+      artifacts: null,
+      seatPlan: start.planValue.toJSON(),
+      seatSelection: seatSelectionRecord('fix', seat.seatIndex, seat.seat),
+      reviewerSeat: null,
+      runner: recordedHost,
+      createdAtIso: request.nowIso,
+      updatedAtIso: request.nowIso,
+    };
+    return await this.saveAttemptRecord(request, record);
+  }
+
+  /** Close an open intent with a final result; `incomplete journal-unknown` when the store refuses or throws. */
+  private async closeStartResumeKey(
+    request: StartLaneRunRequest,
+    key: string,
+    close: { readonly outcome: 'completed' | 'refused'; readonly reasonCode: string; readonly step: StartLaneRunStep },
+  ): Promise<StartLaneRunResult | null> {
+    const deps = this.deps!;
+    try {
+      if (deps.runJournal.append === undefined || deps.newEntryId === undefined) {
+        return await this.recordIncomplete(request, close.step, 'journal-unknown');
+      }
+      const appended = await deps.runJournal.append({
+        version: 1,
+        entryId: deps.newEntryId(),
+        kind: 'result',
+        key,
+        runId: request.runId,
+        recordedAtIso: request.nowIso,
+        mode: null,
+        expectedRevision: null,
+        mintedId: null,
+        outcome: close.outcome,
+        reasonCode: close.reasonCode,
+        detail: null,
+        grantId: null,
+        state: null,
+      });
+      if (appended.outcome !== 'appended') {
+        return await this.recordIncomplete(request, close.step, 'journal-unknown');
+      }
+      return null;
+    } catch {
+      return await this.recordIncomplete(request, close.step, 'journal-unknown');
+    }
+  }
+
+  /** Step 15: a `refused` outcome after the intent closes that intent as `refused`. */
+  private async closeRefusedAfterIntent(
+    request: StartLaneRunRequest,
+    activeKey: string,
+    step: StartLaneRunStep,
+    result: Extract<StartLaneRunResult, { readonly outcome: 'refused' }>,
+  ): Promise<StartLaneRunResult> {
+    const reasonCode = /^[a-z][a-z0-9-]{0,63}$/.test(result.reason) ? result.reason : 'refused';
+    return (
+      (await this.closeStartResumeKey(request, activeKey, {
+        outcome: 'refused',
+        reasonCode,
+        step,
+      })) ?? result
+    );
+  }
+
+  /** Step 15: close on a `refused` outcome only when an intent is already open. */
+  private async refuseAfterIntent(
+    request: StartLaneRunRequest,
+    activeKey: string,
+    decision: Extract<StartResumeJournalDecision, { readonly decision: 'new' | 'same-open' }>,
+    step: StartLaneRunStep,
+    result: StartLaneRunResult,
+  ): Promise<StartLaneRunResult> {
+    if (decision.decision !== 'same-open' || result.outcome !== 'refused') {
+      return result;
+    }
+    return await this.closeRefusedAfterIntent(request, activeKey, step, result);
   }
 
   /** The only read of a saved attempt in this use case: one that fails is the typed refusal, never a throw or "none". */
@@ -1094,7 +1691,8 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (
       attempt !== null &&
       (attempt.state !== ('intent-recorded' satisfies AttemptStateValue) ||
-        attempt.workOrderId !== request.brief.workOrderId)
+        attempt.workOrderId !== request.brief.workOrderId ||
+        !isResumeAttemptOf(attempt, request))
     ) {
       return { ok: false, result: await this.recordIncomplete(request, 'attempt', 'attempt-differs') };
     }
@@ -1247,7 +1845,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     const rotation = deps.firstPassRotation;
     const rotated = request.tier !== 2 && rotation !== undefined && rotation.enabled;
     const firstPassSeats = planValue.getSeats('first-pass');
-    const recordedIndex = recordedSeatIndexOf(attempt, firstPassSeats);
+    const recordedIndex = recordedSeatIndexOf(attempt, firstPassSeats, seatRoleOf(request));
     if (this.catalogueRefusesPlan(planValue, attempt)) {
       return { ok: false, result: { outcome: 'refused', reason: 'no-seat-plan' } };
     }
@@ -1679,6 +2277,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     start: ValidatedStart,
     prepared: PreparedStart,
     reservation: { hostName: string; worktreePath: string },
+    salvage?: { readonly branchName: string; readonly resumedFromRunId: string | undefined },
   ): Promise<StartLaneRunResult> {
     const deps = this.deps!;
     let created: Awaited<ReturnType<StartLaneRunDependencies['runRepo']['create']>>;
@@ -1698,7 +2297,8 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         lease: null,
         revision: 1,
         runPolicyRevision: request.runPolicyRevision,
-        branchName: branchForRun(request.runId),
+        branchName: salvage?.branchName ?? branchForRun(request.runId),
+        ...(salvage?.resumedFromRunId === undefined ? {} : { resumedFromRunId: salvage.resumedFromRunId }),
         baseBranch: start.baseBranch,
         ...loweredFixRoundLimit(request.tier, prepared.fixRoundLimit, deps.reviewFixRounds),
       });
@@ -2411,6 +3011,72 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     }
     return null;
   }
+}
+
+/** The pre-read journal state of one salvage-resume request. */
+interface StartResumeJournalRead {
+  readonly decision: StartResumeJournalDecision;
+  readonly runEntries: readonly LaneRunJournalEntryRecord[];
+  readonly entriesForKey: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]>;
+}
+
+/** The fix seat the resumed run's first attempt takes. */
+interface SalvageFixSeat {
+  readonly seatIndex: number;
+  readonly seat: SeatPlanSeat;
+  readonly modelAssignment: BriefModelAssignment;
+}
+
+/** Everything steps 10–15 need after the intent is open. */
+interface SalvageIntentContext {
+  readonly request: StartLaneRunRequest;
+  readonly entry: ValidatedResumeEntry;
+  readonly start: ValidatedStart;
+  readonly brief: PrepareBriefPackageUseCaseRequest;
+  readonly seat: SalvageFixSeat;
+  readonly host: StartReservedHost;
+  readonly recordedHost: AttemptRunnerRecord;
+  readonly activeKey: string;
+}
+
+/**
+ * The run id of the first open `start-resume` intent in the pre-read entries,
+ * or null when none holds one. Used only to name the run that must be
+ * abandoned again when a conflict has an open intent behind it.
+ */
+function openStartResumeIntentRunId(
+  runEntries: readonly LaneRunJournalEntryRecord[],
+  entriesForKey: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]>,
+): string | null {
+  const grouped = new Map<string, LaneRunJournalEntryRecord[]>();
+  for (const entry of runEntries) {
+    if (entry.key === null) {
+      continue;
+    }
+    grouped.set(entry.key, [...(grouped.get(entry.key) ?? []), entry]);
+  }
+  for (const [key, entries] of entriesForKey) {
+    grouped.set(key, [...(grouped.get(key) ?? []), ...entries]);
+  }
+  for (const entries of grouped.values()) {
+    let openRunId: string | null = null;
+    let closed = false;
+    for (const entry of entries) {
+      if (
+        entry.kind === 'intent' &&
+        entry.key !== null &&
+        parseLaneRunKey(entry.key)?.kind === 'start-resume'
+      ) {
+        openRunId = typeof entry.runId === 'string' ? entry.runId : null;
+      } else if (entry.kind === 'result' && entry.outcome !== 'ambiguous' && entry.outcome !== 'uncertain') {
+        closed = true;
+      }
+    }
+    if (openRunId !== null && !closed) {
+      return openRunId;
+    }
+  }
+  return null;
 }
 
 /** The host a start's reservation names. */
