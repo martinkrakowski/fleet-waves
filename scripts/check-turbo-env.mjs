@@ -58,6 +58,9 @@ const RUNTIME_ONLY = new Set([
   // Operator-host switch of the two-phase conducted gate, read once when the conductor is composed
   // (apps/cli/src/composition/work-execution.ts, apps/cli/src/conductor-wiring.ts); a runtime setting, not a build or test input.
   "FLEET_GATE_PHASES",
+  // Operator-host switch of the base run of the changed tests, read once when the execution hosts are composed
+  // (apps/cli/src/composition/work-execution-hosts.ts); a runtime setting, no build or test output depends on it.
+  "FLEET_TEST_PROOF",
   // Operator-host switch of the merge train title suffix and the train's state directory, read once when the conductor is
   // composed (apps/cli/src/conductor-wiring.ts); runtime settings, not build or test inputs.
   "FLEET_TRAIN_TITLE_CODE",
@@ -111,6 +114,9 @@ const RUNTIME_ONLY = new Set([
   // Operator checkout path read once by the conductor release-due command (apps/cli/src/conductor-release-due.ts); no build or test output depends on it.
   "FLEET_RELEASE_CHECKOUT",
   "FLEET_INSTALLATION_FILE",
+  // Optional config root for the installation file, read by the installation
+  // loader at runtime; never a build or test input.
+  "FLEET_CONFIG_ROOT",
   "FLEET_API_URL",
   // The api review transport's endpoint and declared schema enforcement: read by the API and CLI
   // composition roots at runtime, and set by the wiring tests for the code under test. No task's
@@ -193,6 +199,8 @@ const RUNTIME_ONLY = new Set([
   String("FLEET_CLAIM_CHECK_ROOT"),
   // API process switch requiring a scoped token on live routes, read per request; tests set it for themselves, so no ambient task output depends on it.
   String("FLEET_API_LIVE_SCOPED_ONLY"),
+  // Web process switch allowing the live relays to mint session tokens, read per request; tests set it for themselves, so no ambient task output depends on it.
+  String("FLEET_WEB_LIVE_SESSION_TOKENS"),
 ]);
 
 // Credential-shaped names (or their file paths and sockets): never declared in turbo.json, never

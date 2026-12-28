@@ -14,7 +14,8 @@ export interface ReconcileAttemptRequest {
 }
 
 export type ReconcileAttemptResult =
-  | { readonly outcome: 'active'; readonly attempt: AttemptRecord; readonly status: RunnerSessionStatus }
+  // `settledStart` is for reconcile alone; an answer never carries it.
+  | { readonly outcome: 'active'; readonly attempt: AttemptRecord; readonly status: Omit<RunnerSessionStatus, 'settledStart'> }
   | { readonly outcome: 'ended'; readonly attempt: AttemptRecord; readonly receipt: CommandCompletionReceipt }
   | { readonly outcome: 'unknown'; readonly attempt: AttemptRecord; readonly reason: string }
   | { readonly outcome: 'not-found'; readonly attemptId: string }

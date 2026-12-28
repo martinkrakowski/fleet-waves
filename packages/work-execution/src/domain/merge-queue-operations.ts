@@ -36,7 +36,8 @@ export type MergeEnqueueRefusal =
   | 'invalid-enqueued-at'
   | 'invalid-deadline'
   | 'invalid-base'
-  | 'halted';
+  | 'halted'
+  | 'adopted-live';
 
 export interface MergeEnqueueInput {
   readonly repository: MergeQueueRepositoryRef;

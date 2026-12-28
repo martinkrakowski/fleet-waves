@@ -21,6 +21,9 @@ import {
   FORGE_OBSERVATION_STORE_VERSION_POLICY,
 } from './ForgeObservationRepositoryAdapter.adapter.js';
 import { FileLockTimeoutError, STORE_FILE_MAX_BYTES } from './file-store.js';
+import { withoutDiskFlushes } from './__tests__/without-disk-flushes.js';
+
+withoutDiskFlushes();
 
 const READ_AT_1 = '2026-12-01T10:00:00.000Z';
 const READ_AT_2 = '2026-12-01T11:00:00.000Z';
@@ -68,7 +71,10 @@ function observation(overrides: Partial<ForgeObservationRecord> = {}): ForgeObse
   return created.value;
 }
 
-/** An observation close to the entity's own limits, about 480 KB once stored. */
+/**
+ * An observation close to the entity's own limits, about 1.2 MB once stored. Every text is made of
+ * characters of three bytes: fewer records reach the byte cap, and each of them is validated.
+ */
 function bigRecord(repository: string): ForgeObservationRecord {
   return record({
     repository,
@@ -76,9 +82,9 @@ function bigRecord(repository: string): ForgeObservationRecord {
       number: index + 1,
       state: 'open' as const,
       headSha: HEAD_A,
-      headRef: 'r'.repeat(256),
-      baseRef: 'r'.repeat(256),
-      title: 't'.repeat(200),
+      headRef: '\u6f22'.repeat(256),
+      baseRef: '\u6f22'.repeat(256),
+      title: '\u6f22'.repeat(200),
       mergedAtIso: null,
       closedAtIso: null,
       ciState: 'passed' as const,
@@ -86,18 +92,23 @@ function bigRecord(repository: string): ForgeObservationRecord {
   });
 }
 
-/** The most big records whose stored bytes still fit, and the first one that no longer does. */
+/**
+ * The most big records whose stored bytes still fit, and the first one that no longer does. Each
+ * record is serialised once, as it stands in the stored array, and the lengths are added up.
+ */
 function fillToTheCap(): { rows: ForgeObservationRecord[]; stored: string; overflow: ForgeObservationRecord } {
   const rows: ForgeObservationRecord[] = [];
-  let stored = '';
+  const texts: string[] = [];
+  let bytes = Buffer.byteLength('[\n\n]\n', 'utf8');
   for (let index = 0; ; index += 1) {
     const candidate = bigRecord(`acme/big-${index}`);
-    const text = `${JSON.stringify([...rows, candidate], null, 2)}\n`;
-    if (Buffer.byteLength(text, 'utf8') > STORE_FILE_MAX_BYTES) {
-      return { rows, stored, overflow: candidate };
+    const text = JSON.stringify([candidate], null, 2).slice('[\n'.length, -'\n]'.length);
+    bytes += Buffer.byteLength(index === 0 ? text : `,\n${text}`, 'utf8');
+    if (bytes > STORE_FILE_MAX_BYTES) {
+      return { rows, stored: `[\n${texts.join(',\n')}\n]\n`, overflow: candidate };
     }
     rows.push(candidate);
-    stored = text;
+    texts.push(text);
   }
 }
 
@@ -655,8 +666,8 @@ describe('ForgeObservationRepositoryAdapter', () => {
     });
     expect(port.signals).toEqual([]);
     expect(await readBytes()).toBe(stored);
-    expect(await store.listObservations()).toHaveLength(rows.length);
-    expect(await store.findObservation(overflow.projectId, overflow.repository)).toBeNull();
+    // One read answers both: the store is readable, and it holds what it held.
+    expect((await store.listObservations()).map((row) => row.repository)).toEqual(rows.map((row) => row.repository));
   });
 
   it('refuses the same oversized save in memory and keeps what it held', async () => {
