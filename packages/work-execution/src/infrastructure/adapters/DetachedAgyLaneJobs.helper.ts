@@ -55,6 +55,7 @@ import {
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import type { CommandExecutorPort, CommandRunOptions } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import { agyJobSshFiles, agyJobSshIsPrivate, type AgyJobSshFiles } from './AgyJobSsh.helper.js';
+import { NAMES_ARGUMENT_FUNCTION } from './ProcessArguments.helper.js';
 
 /** The launcher argv that gives a job a process scope of its own. */
 export const AGY_LANE_JOB_DEFAULT_LAUNCHER: readonly string[] = [
@@ -70,7 +71,7 @@ const SSH_BINARIES: readonly string[] = ['/usr/bin/ssh', '/bin/ssh'];
 /** Ceiling on any one-line script answer. */
 const SCRIPT_MAX_BYTES = 4096;
 
-/** A job directory without a pid counts as running for this long. */
+/** A job directory without a pid, or whose process shows no arguments yet, counts as running for this long. */
 const START_GRACE_SECONDS = 30;
 
 /** The seconds a lane may run, as the request's own time limit declares them. */
@@ -234,8 +235,12 @@ case $data in *"
 echo PRESENT
 printf '%s' "$data"`;
 
-/** Pid read: `NOW <sec>`, `START <sec>` (0 when the meta cannot be read), `PID alive|dead|none`; or `UNKNOWN`. */
-const PID_READ_SCRIPT = ROOT_CHECK + String.raw`rootok || { echo UNKNOWN; exit 0; }
+/**
+ * Pid read: `NOW <sec>`, `START <sec>` (0 when the meta cannot be read), `PID alive|dead|none`; or `UNKNOWN`.
+ * `none` is a job that is not up yet: it has no pid file, or its process shows no arguments, as between the
+ * pid the wrapper records and the program it becomes. The start grace bounds both.
+ */
+const PID_READ_SCRIPT = ROOT_CHECK + NAMES_ARGUMENT_FUNCTION + String.raw`rootok || { echo UNKNOWN; exit 0; }
 now=$(date +%s)
 echo "NOW $now"
 if [ -L "$dir" ] || [ ! -d "$dir" ]; then echo 'START 0'; echo 'PID none'; exit 0; fi
@@ -246,11 +251,12 @@ echo "START $start"
 if [ ! -f "$dir/pid" ] || [ -L "$dir/pid" ]; then echo 'PID none'; exit 0; fi
 pid=$(head -c 12 -- "$dir/pid" 2>/dev/null)
 case $pid in ''|0*|*[!0-9]*|??????????*) echo 'PID dead'; exit 0;; esac
-if [ -r "/proc/$pid/cmdline" ] && tr '\000' '\n' < "/proc/$pid/cmdline" | grep -qxF -- "$dir"; then
-  echo 'PID alive'
-else
-  echo 'PID dead'
-fi`;
+names_argument "$pid" "$dir"
+case $? in
+  0) echo 'PID alive';;
+  2) echo 'PID none';;
+  *) echo 'PID dead';;
+esac`;
 
 /** Stop. Answers `NOJOB`, `HASRESULT`, `REQUESTED` or `UNKNOWN`; it only ever creates the file `stop`. */
 const STOP_SCRIPT = ROOT_CHECK + String.raw`rootok || { echo UNKNOWN; exit 0; }
@@ -661,8 +667,8 @@ function finishedOrUnknown(text: string): AgyLaneJobReadResult {
  * Reads one job: the result first; when it is absent the pid, and when the pid
  * is dead the result once more, because a job may write it and exit between
  * the reads. Only a dead pid with no result in the second read is
- * `ended-without-result`; a directory without a pid counts as running for
- * thirty seconds.
+ * `ended-without-result`; a directory without a pid, or with a process that
+ * shows no arguments yet, counts as running for thirty seconds.
  */
 export async function readAgyLaneJob(
   executor: CommandExecutorPort,

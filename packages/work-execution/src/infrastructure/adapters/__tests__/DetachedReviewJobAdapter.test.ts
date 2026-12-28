@@ -16,6 +16,7 @@ import {
   parseReviewJobExitFields,
 } from '../DetachedReviewJobAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { withProcessTable, type ShownProcess } from './process-table-fake.js';
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const ID = 'review-01JB0000000000000000000000';
@@ -732,6 +733,70 @@ echo "$g ${born}" > "$7/reviewers.tmp"; mv "$7/reviewers.tmp" "$7/reviewers"; ex
     it('stores ids, times and a digest of the seat key only', async () => {
       await reserve(ID, 'seat with a name/and path');
       expect(readFileSync(slot(`ticket-${ID}`), 'utf8')).toMatch(new RegExp(`^\\d+ [0-9a-f]{16} ${ID}\\n$`));
+    });
+  });
+
+  describe('what the recorded process shows', () => {
+    const NO_ARGUMENTS: ShownProcess = { args: [], state: 'R' };
+    const nowSec = (): number => Math.floor(Date.now() / 1000);
+    /** The pid is that of this test process: it is there, and a script that signalled it would end the test. */
+    const showing = (shown: ShownProcess): DetachedReviewJobAdapter =>
+      adapterWith('/usr/bin/true', withProcessTable(new LocalExecutor(), base, process.pid, shown));
+    const jobStarted = (secondsAgo: number, id = ID): void =>
+      writeJobDir(id, { start: nowSec() - secondsAgo, deadline: nowSec() - secondsAgo + 1860, pid: String(process.pid) });
+
+    it('reads a job whose process shows no arguments yet as running and leaves its request', async () => {
+      jobStarted(5);
+      writeFileSync(join(dirOf(), 'request'), SECRET_BODY);
+      expect((await showing(NO_ARGUMENTS).status({ requestId: ID })).state).toBe('running');
+      expect(existsSync(join(dirOf(), 'request'))).toBe(true);
+    });
+
+    it('reads a job whose process still shows no arguments after the start grace as died', async () => {
+      jobStarted(31);
+      expect((await showing(NO_ARGUMENTS).status({ requestId: ID })).state).toBe('died');
+    });
+
+    it('after the start grace, a process without arguments does not hide a reviewer that is still there', async () => {
+      const reviewer = spawn('/bin/sleep', ['30'], { detached: true, stdio: 'ignore' });
+      const ended = new Promise((resolve) => reviewer.on('exit', resolve));
+      try {
+        jobStarted(31);
+        writeFileSync(join(dirOf(), 'reviewers'), `${reviewer.pid} 1\n`);
+        expect((await showing(NO_ARGUMENTS).status({ requestId: ID })).state).toBe('running');
+      } finally {
+        reviewer.kill('SIGKILL');
+        await ended;
+      }
+      expect((await showing(NO_ARGUMENTS).status({ requestId: ID })).state).toBe('died');
+    });
+
+    it('reads a job whose process shows no arguments as timeout once its deadline has passed', async () => {
+      writeJobDir(ID, { meta: `${nowSec() - 1861} ${nowSec() - 1} ${ID} attempt-1 ${HEAD} code-review\n`, pid: String(process.pid) });
+      expect((await showing(NO_ARGUMENTS).status({ requestId: ID })).state).toBe('timeout');
+    });
+
+    it.each<[string, (dir: string) => ShownProcess, string]>([
+      ['names the job directory', (dir) => ({ args: ['timeout', dir], state: 'S' }), 'running'],
+      ['has ended but is not collected', () => ({ args: [], state: 'Z' }), 'died'],
+      ['belongs to another program', () => ({ args: ['sleep', '60'], state: 'S' }), 'died'],
+      ['only contains the job directory in a longer argument', (dir) => ({ args: ['cat', `${dir}/meta`], state: 'S' }), 'died'],
+      ['has only empty arguments', () => ({ args: ['', ''], state: 'S' }), 'died'],
+      ['cannot be read', () => ({ args: null, state: 'S' }), 'died'],
+    ])('within the start grace, a process that %s decides at once', async (_name, shown, state) => {
+      jobStarted(5);
+      expect((await showing(shown(dirOf())).status({ requestId: ID })).state).toBe(state);
+    });
+
+    it('a job whose process shows no arguments holds its slot until the start grace is over', async () => {
+      const jobs = Array.from({ length: 6 }, (_, n) => `review-01JB000000000000000000001${n}`);
+      for (const id of jobs) jobStarted(5, id);
+      const target = showing(NO_ARGUMENTS);
+      const next = { seatKey: 'seat-1', requestId: ID };
+      expect(await target.reserve(next)).toEqual({ outcome: 'full' });
+      const start = nowSec() - 31;
+      for (const id of jobs) writeFileSync(join(dirOf(id), 'meta'), `${start} ${start + 1860} ${id} attempt-1 ${HEAD} code-review\n`);
+      expect(await target.reserve(next)).toEqual({ outcome: 'reserved' });
     });
   });
 
