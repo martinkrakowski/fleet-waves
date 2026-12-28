@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import type { AttemptRecord } from '../../../domain/execution-records.js';
+import type { AttemptRecord, AttemptRunnerRecord } from '../../../domain/execution-records.js';
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import { laneRunConductEntry } from '../../../domain/lane-run-step-facts.js';
 import type { ReconcileAttemptRequest } from '../../ports/in/ReconcileAttemptPort.in-port.js';
@@ -35,6 +35,17 @@ const PASSES = 3;
 
 const LANE_RUNNING = { outcome: 'waiting', reason: 'lane-running' };
 const STARTED = { outcome: 'started', sessionId: 'session-late' };
+
+/** The runner record the attempt stored at its dispatch: the lane the answer must name. */
+const RECORDED_RUNNER: AttemptRunnerRecord = {
+  kind: 'opencode',
+  remotePort: 4166,
+  host: 'lane-host',
+  hostName: 'lane-host',
+  agent: null,
+  model: 'model-example-1',
+  variant: null,
+};
 
 type LateStartReader = NonNullable<AdvanceLaneRunDependencies['readLateStart']>;
 
@@ -92,6 +103,8 @@ interface HarnessOptions {
   /** What the reader answers; an `Error` is thrown. Left out: no reader is wired. */
   readonly late?: { readonly answer: unknown };
   readonly worktree?: WorktreeRunState;
+  /** Whether the attempt's journal holds the uncertain dispatch entry (default: it does). */
+  readonly uncertainDispatch?: boolean;
 }
 
 async function makeHarness(options: HarnessOptions) {
@@ -128,17 +141,19 @@ async function makeHarness(options: HarnessOptions) {
   });
   expect(leased.outcome).toBe('saved');
   await attemptRepo.saveAttempt(attemptFixture(options.attempt));
-  await executionJournal.appendJournalEntry({
-    id: 'entry-dispatch',
-    attemptId: ATTEMPT_ID,
-    workOrderId: WORK_ORDER_ID,
-    action: 'dispatch',
-    baseCommit: COMMIT,
-    recordedAtIso: NOW,
-    status: 'uncertain',
-    sessionId: null,
-    detail: 'the runner call did not answer',
-  });
+  if (options.uncertainDispatch !== false) {
+    await executionJournal.appendJournalEntry({
+      id: 'entry-dispatch',
+      attemptId: ATTEMPT_ID,
+      workOrderId: WORK_ORDER_ID,
+      action: 'dispatch',
+      baseCommit: COMMIT,
+      recordedAtIso: NOW,
+      status: 'uncertain',
+      sessionId: null,
+      detail: 'the runner call did not answer',
+    });
+  }
   await executionJournal.saveCapacityReservation({
     id: 'reservation-example-1',
     attemptId: ATTEMPT_ID,
@@ -197,6 +212,8 @@ async function makeHarness(options: HarnessOptions) {
   return {
     asked,
     reconcileCalls,
+    /** The reconcile use case of the harness, for a test that calls it directly. */
+    reconcile,
     /** One pass of the run, `minute` minutes after its start. */
     pass: (minute: number) =>
       useCase.advanceLaneRun({
@@ -218,6 +235,33 @@ async function makeHarness(options: HarnessOptions) {
 
 function minuteIso(minute: number): string {
   return new Date(Date.parse(NOW) + minute * 60_000).toISOString();
+}
+
+/** An answer whose own `outcome` is an enumerable getter that throws. */
+function answerWithThrowingGetter(): unknown {
+  return Object.defineProperty({}, 'outcome', {
+    enumerable: true,
+    get() {
+      throw new Error('the outcome getter failed');
+    },
+  });
+}
+
+/** A valid start behind a proxy whose descriptor trap throws. */
+function proxyWhoseDescriptorsThrow(): unknown {
+  return new Proxy(
+    { ...STARTED },
+    {
+      getOwnPropertyDescriptor(): never {
+        throw new Error('the descriptor trap refused');
+      },
+    },
+  );
+}
+
+/** An array with a hole: length 1, no element at index 0. */
+function sparseAnswer(): unknown {
+  return new Array(1);
 }
 
 /** Several passes that each wait on the running lane, reconcile nothing and write nothing. */
@@ -247,6 +291,9 @@ describe('a waiting run and the late result of its start', () => {
       ['a start with an empty session id', { outcome: 'started', sessionId: '' }],
       ['a refusal without a reason', { outcome: 'refused' }],
       ['an unavailable runner with a reason of another type', { outcome: 'runner-unavailable', reason: 7 }],
+      ['a hostile answer with a throwing getter', answerWithThrowingGetter()],
+      ['a hostile answer behind a throwing proxy', proxyWhoseDescriptorsThrow()],
+      ['a sparse array answer', sparseAnswer()],
     ];
     for (const [name, answer] of answers) {
       // A reconcile of an unreadable worktree journals an entry, so a needless one would show in the stores too.
@@ -332,5 +379,66 @@ describe('a waiting run and the late result of its start', () => {
         );
       }
     }
+  });
+
+  it('rejects a late-start answer naming another host in both facts and reconcile', async () => {
+    const harness = await makeHarness({
+      attempt: { runner: RECORDED_RUNNER },
+      late: { answer: { ...STARTED, runner: { ...RECORDED_RUNNER, host: 'other-host' } } },
+    });
+
+    // The worktree is idle, so an accepted answer would settle the attempt.
+    await expectUntouchedWait(harness, 'facts');
+    const result = await harness.reconcile.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: minuteIso(1) });
+    expect(result.outcome, 'reconcile').toBe('unknown');
+    const { attempt } = await harness.stored();
+    expect(attempt, 'reconcile').toMatchObject({ state: 'reconciling', sessionId: null });
+  });
+
+  it('rejects a late-start answer with a bad runner record in both facts and reconcile', async () => {
+    const harness = await makeHarness({
+      attempt: { runner: RECORDED_RUNNER },
+      late: { answer: { ...STARTED, runner: { kind: 'invalid' } } },
+    });
+
+    await expectUntouchedWait(harness, 'facts');
+    const result = await harness.reconcile.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: minuteIso(1) });
+    expect(result.outcome, 'reconcile').toBe('unknown');
+    const { attempt } = await harness.stored();
+    expect(attempt, 'reconcile').toMatchObject({ state: 'reconciling', sessionId: null });
+  });
+
+  it('rejects a late-start answer with an undeclared reasonClass in both facts and reconcile', async () => {
+    const harness = await makeHarness({
+      late: { answer: { outcome: 'refused', reason: 'no', reasonClass: 'not-a-class' } },
+    });
+
+    await expectUntouchedWait(harness, 'facts');
+    const result = await harness.reconcile.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: minuteIso(1) });
+    expect(result.outcome, 'reconcile').toBe('unknown');
+    const { attempt } = await harness.stored();
+    expect(attempt, 'reconcile').toMatchObject({ state: 'reconciling', sessionId: null });
+  });
+
+  it('does not treat a late start as definite when the attempt has no uncertain dispatch entry', async () => {
+    const harness = await makeHarness({
+      late: { answer: STARTED },
+      uncertainDispatch: false,
+    });
+
+    // The journal gate comes before the reader: no pass asks it or reconciles.
+    await expectUntouchedWait(harness, 'no uncertain dispatch entry');
+    expect(harness.asked).toEqual([]);
+    // The reconcile does not ask the reader either and ends exactly as one without a reader does.
+    const result = await harness.reconcile.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: minuteIso(1) });
+    const plain = await makeHarness({ uncertainDispatch: false });
+    const plainResult = await plain.reconcile.reconcileAttempt({ attemptId: ATTEMPT_ID, nowIso: minuteIso(1) });
+    expect(harness.asked, 'reconcile').toEqual([]);
+    expect(result, 'reconcile').toEqual(plainResult);
+    const { attempt, attemptEntries } = await harness.stored();
+    const expected = await plain.stored();
+    expect(attempt, 'reconcile').toEqual(expected.attempt);
+    expect(attempt, 'reconcile').toMatchObject({ sessionId: null });
+    expect(attemptEntries, 'reconcile').toEqual(expected.attemptEntries);
   });
 });
