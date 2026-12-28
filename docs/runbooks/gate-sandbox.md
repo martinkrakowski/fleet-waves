@@ -218,10 +218,11 @@ A read-only path that became a link is shown as that link, without its target, s
 - The checks judge themselves. A command can still print or return whatever it likes about its own worktree.
 - A caller that starts the check from another folder than the worktree is refused.
 - Commands that write to the clone's `.git`, use the user's service manager or a container service do not work inside the view.
-- A command cannot raise its own limits, because the host mounts the control groups with `nsdelegate`, as systemd does. The tests of the real view check this.
+- A command cannot raise its own limits, because the host mounts the control groups with `nsdelegate`, as systemd does. The tests of the real view check this; the wrapper does not, so run them on every host before the installation.
+- The two limit lines are only a hint for the reader. A command can print them itself, and it can hide them. A caller must never judge a failed check differently because of them.
 - A wrapper ended by `KILL` leaves its private folder in the scratch folder. A later call removes it once it is over five minutes old and no longer in use.
 - The waiting metrics of the slot program name `gate-sandbox` as the command.
 
 ## Tests
 
-`sh tests/gate-sandbox.test.sh`. The logic runs against a recording stand-in on any Linux host. The tests of the real view print a line that starts with `SKIP` where bubblewrap is missing or cannot start; that run proves nothing about the view. GitHub CI skips them. The real install also needs `node` and this repository's Yarn in the corepack folder; it uses a registry and a cache of its own, never the shared cache. **Run the test by hand on a host with bubblewrap before each installation of the wrapper**, and install only when its last line is `gate-sandbox: all tests passed`. `scripts/gate-sandbox-hash.txt` pins the file.
+`sh tests/gate-sandbox.test.sh`. The logic runs against a recording stand-in on any Linux host. The tests of the real view print a line that starts with `SKIP` where bubblewrap is missing or cannot start, or where the service manager of the user cannot set the limits (a container, a system service, the view itself); that run proves nothing about the view. GitHub CI skips them. The real install also needs `node` and this repository's Yarn in the corepack folder; it uses a registry and a cache of its own, never the shared cache. **Run the test by hand on a host with bubblewrap before each installation of the wrapper**, and install only when its last line is `gate-sandbox: all tests passed`. `scripts/gate-sandbox-hash.txt` pins the file.

@@ -126,6 +126,7 @@ cat > "$T/lib/bus" <<BUS
 how=\$(cat "$T/limits" 2>/dev/null)
 printf '%s\n' "\$@" > "$T/bus-args"
 echo "\$PPID" > "$T/bus-parent"
+echo call >> "$T/bus-calls"
 [ "\$how" != refused ] || { echo 'Failed to connect to bus' >&2; exit 1; }
 unit=\$(grep -x 'gate-sandbox-.*\.scope' "$T/bus-args")
 value() { grep -x -A2 "\$1" "$T/bus-args" | tail -n 1; }
@@ -183,9 +184,9 @@ run ./no-such-tool
 check 'a missing program of the worktree itself is a result of the command' '[ "$rc" -eq 127 ]'
 
 # The limits
-run mark
+rm -f "$T/bus-calls"; run mark
 check 'the limits are asked for once, for the wrapper itself, without swap, and the command runs' \
-  '[ "$rc" -eq 0 ] && [ -e "$T/ran" ] && [ "$(sed "1,/^fail\$/d" "$T/bus-args" | tr "\n" " ")" = "6 PIDs au 1 $(cat "$T/bus-parent") MemoryMax t 1073741824 MemorySwapMax t 0 TasksMax t 256 OOMPolicy s continue CollectMode s inactive-or-failed 0 " ]'
+  '[ "$rc" -eq 0 ] && [ -e "$T/ran" ] && [ "$(grep -c . "$T/bus-calls")" -eq 1 ] && [ "$(sed "1,/^fail\$/d" "$T/bus-args" | tr "\n" " ")" = "6 PIDs au 1 $(cat "$T/bus-parent") MemoryMax t 1073741824 MemorySwapMax t 0 TasksMax t 256 OOMPolicy s continue CollectMode s inactive-or-failed 0 " ]'
 check 'a run below the limits says nothing about them' '[ ! -s "$T/err" ]'
 unlimited() { # <how it fails> <title> <words of the reason>
   echo "$1" > "$T/limits"; run mark; rm "$T/limits"; want=$3
@@ -490,9 +491,21 @@ conf
 
 # --- the real view --------------------------------------------------------------------------
 real=yes
+# The view needs the service manager of the user as well, with both controllers in its hands. A
+# container, a system service or the view itself has none: that is a host to skip, not a failure.
+limits_work() {
+  env -i XDG_RUNTIME_DIR="/run/user/$me" /usr/bin/busctl --user --quiet call org.freedesktop.systemd1 \
+    /org/freedesktop/systemd1 org.freedesktop.DBus.Peer Ping >/dev/null 2>&1 || return 1
+  given=" $(cat "/sys/fs/cgroup/user.slice/user-$me.slice/user@$me.service/cgroup.controllers" 2>/dev/null) "
+  case $given in *' memory '*) ;; *) return 1 ;; esac
+  case $given in *' pids '*) ;; *) return 1 ;; esac
+}
 if ! /usr/bin/bwrap --unshare-user --unshare-pid --ro-bind / / true 2>/dev/null; then
   real=no
   echo 'SKIP gate-sandbox: the tests of the real view did not run, bubblewrap is missing or cannot start here'
+elif ! limits_work; then
+  real=no
+  echo 'SKIP gate-sandbox: the tests of the real view did not run, the service manager of the user cannot set limits here'
 else
   copy "$W" "$me" /usr/bin/bwrap
   # The same swap, by a small program in front of the real one.
