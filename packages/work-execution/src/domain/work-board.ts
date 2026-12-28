@@ -846,10 +846,21 @@ function afterRowsFor(lane: BoardPlannedLaneFact, ctx: WaitsCardContext): WaitGu
   return rows;
 }
 
+function exclusiveEntryNamesLane(
+  lanes: readonly BoardPlannedLaneFact[],
+  lane: BoardPlannedLaneFact,
+  id: string,
+): boolean {
+  const found = resolveLaneAlias(lanes, id);
+  if (found.outcome === 'resolved') return found.lane.laneId === lane.laneId;
+  if (found.outcome === 'ambiguous') return found.lanes.some((candidate) => candidate.laneId === lane.laneId);
+  return false;
+}
+
 function exclusiveOrderRowsFor(plan: BoardPlanFact, lane: BoardPlannedLaneFact, ctx: WaitsCardContext): WaitGuard[] {
   const rows: WaitGuard[] = [];
   for (const entry of plan.exclusiveOrder) {
-    const selfIndex = entry.lanes.findIndex((id) => id === lane.laneId || lane.aliases.includes(id));
+    const selfIndex = entry.lanes.findIndex((id) => exclusiveEntryNamesLane(plan.lanes, lane, id));
     if (selfIndex <= 0) continue;
     for (const earlierId of entry.lanes.slice(0, selfIndex)) {
       const earlierLane = resolveFirstPlanLane(plan.lanes, earlierId);

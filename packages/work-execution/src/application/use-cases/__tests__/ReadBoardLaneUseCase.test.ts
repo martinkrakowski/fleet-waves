@@ -722,6 +722,40 @@ describe('ReadBoardLaneUseCase', () => {
     expect(direct.card.scope).toBe('scope-B1');
   });
 
+  it('exclusive order resolves an entry id directly before an alias on another lane', async () => {
+    const exclusivePlan: LanePlanRecord = {
+      ...PLAN_RECORD,
+      lanes: [
+        planLane('A1', { aliases: ['B1'] }),
+        planLane('B1'),
+        planLane('C1'),
+      ],
+      exclusiveOrder: [{ file: 'packages/work-execution', lanes: ['C1', 'B1'] }],
+    };
+    const shared = deps({
+      plans: { ...deps().plans, listLanePlans: async () => [exclusivePlan] },
+      workOrders: { listWorkOrdersByProject: async () => [] },
+      attempts: { listAllAttempts: async () => [] },
+      executionJournal: { listActiveReservations: async () => [] },
+    });
+    const facts = await gatherBoardFacts(shared, { nowIso: NOW, slotBudget: null });
+    const derived = deriveWorkBoard(facts, NOW);
+    expect(derived.ok).toBe(true);
+    if (!derived.ok) return;
+    const a1 = derived.board.lanes.find((card) => card.key === FULL_A1);
+    const b1 = derived.board.lanes.find((card) => card.key === FULL_B1);
+    expect(a1?.waitsOn.filter((row) => row.reason === 'exclusive-order')).toEqual([]);
+    expect(b1?.waitsOn.filter((row) => row.reason === 'exclusive-order')).toHaveLength(1);
+    const laneA1 = expectRead(
+      await new ReadBoardLaneUseCase(shared).readBoardLane({ ref: FULL_A1, nowIso: NOW }),
+    ).boardLane;
+    expect((laneA1.waits?.guards ?? []).filter((row) => row.reason === 'exclusive-order')).toEqual([]);
+    const laneB1 = expectRead(
+      await new ReadBoardLaneUseCase(shared).readBoardLane({ ref: FULL_B1, nowIso: NOW }),
+    ).boardLane;
+    expect(laneB1.waits?.guards.filter((row) => row.reason === 'exclusive-order')).toHaveLength(1);
+  });
+
   it('applies per-request policy overrides and matches ReadWorkBoardUseCase card and guards', async () => {
     const observedAtIso = '2026-10-27T09:00:00.000Z';
     const link = {
