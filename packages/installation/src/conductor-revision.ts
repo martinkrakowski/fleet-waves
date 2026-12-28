@@ -78,6 +78,9 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     ...(policy.reviewSeatUnavailableWindowMinutes === 120 ? {} : { reviewSeatUnavailableWindowMinutes: policy.reviewSeatUnavailableWindowMinutes }),
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.codeReviewBesideBriefCheck ? { codeReviewBesideBriefCheck: true } : {}),
+    // Hashed only when it is on, so existing installations keep their revision. A change of the switch changes the
+    // revision and so cancels open conductor grants, as every hashed switch does.
+    ...(policy.convergingReviews ? { convergingReviews: true } : {}),
     ...(policy.premergeMode === 'auto-attest' ? { premergeMode: 'auto-attest' } : {}),
     // CB41: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.ciFixRounds === 1 ? {} : { ciFixRounds: policy.ciFixRounds }),
@@ -95,6 +98,8 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     ...(policy.gateSequence ? { gateSequence: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.detachedReviews ? { detachedReviews: true } : {}),
+    // Hashed only when it is on, so existing installations keep their revision.
+    ...(policy.ciRerunFailedOnce ? { ciRerunFailedOnce: true } : {}),
     // C2: hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.workOrders.approvedTtlMinutes === 120 ? {} : { workOrders: { approvedTtlMinutes: policy.workOrders.approvedTtlMinutes } }),
     // Hashed only when it is on, so existing installations keep their revision.

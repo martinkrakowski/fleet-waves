@@ -31,6 +31,7 @@ import type {
 import type { RequestAttemptAcceptanceRequest } from '../../ports/in/RequestAttemptAcceptancePort.in-port.js';
 import { CollectAttemptArtifactsUseCase } from '../CollectAttemptArtifactsUseCase.use-case.js';
 import { PrepareFixAttemptUseCase } from '../PrepareFixAttemptUseCase.use-case.js';
+import type { CommitSeatSelectionPort } from '../../ports/in/CommitSeatSelectionPort.in-port.js';
 import { RequestAttemptAcceptanceUseCase } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 import { SeatPlan } from '../../../domain/value-objects/SeatPlan.vo.js';
 
@@ -325,7 +326,15 @@ function validFixRequest(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function makeFixSetup(options: { prior?: Partial<AttemptRecord>; existingFix?: AttemptRecord } = {}) {
+function makeFixSetup(
+  options: {
+    prior?: Partial<AttemptRecord>;
+    existingFix?: AttemptRecord;
+    freeSeatBar?: (workOrderId: string, role?: 'implementer' | 'fix' | 'reviewer') => Promise<readonly string[]>;
+    budgetResting?: () => Promise<readonly string[]>;
+    commitSeatSelection?: CommitSeatSelectionPort;
+  } = {},
+) {
   const attemptRepo = makeAttemptRepo();
   attemptRepo.attempts.set(
     'attempt-1',
@@ -334,8 +343,85 @@ function makeFixSetup(options: { prior?: Partial<AttemptRecord>; existingFix?: A
   if (options.existingFix) {
     attemptRepo.attempts.set(options.existingFix.id, options.existingFix);
   }
-  const useCase = new PrepareFixAttemptUseCase({ attemptRepo });
+  const useCase = new PrepareFixAttemptUseCase({
+    attemptRepo,
+    ...(options.freeSeatBar === undefined ? {} : { freeSeatBar: options.freeSeatBar }),
+    ...(options.budgetResting === undefined ? {} : { budgetResting: options.budgetResting }),
+    ...(options.commitSeatSelection === undefined
+      ? {}
+      : {
+          commitSeatSelection: options.commitSeatSelection,
+          workOrderRepo: {
+            async findWorkOrderById() {
+              return { id: 'wo-1', projectId: 'proj-1' } as never;
+            },
+          },
+        }),
+  });
   return { attemptRepo, useCase };
+}
+
+/** The ticket number the rotation fake hands out. */
+const ROTATION_TICKET = 7;
+
+/** A rotation that chooses the fix seat at `seatIndex` and asks before it takes the ticket. */
+function rotationTicketFor(seatIndex: number): CommitSeatSelectionPort {
+  return {
+    async commitSeatSelection(request, beforeTicket) {
+      const seat = SeatPlan.create(request.seatPlan).value!.getSeats('fix')[seatIndex]!;
+      const selected = {
+        outcome: 'selected' as const,
+        role: 'fix' as const,
+        seatIndex,
+        seat,
+        ticket: ROTATION_TICKET,
+        availableCount: 3,
+      };
+      if (beforeTicket !== undefined && !(await beforeTicket(selected))) {
+        return { outcome: 'refused', code: 'seat-declined', reason: 'the chosen seat was turned down' };
+      }
+      return selected;
+    },
+  };
+}
+
+/** What stands in the way of each fix seat; `triggered` lets the waiting seat fx-3 join. */
+interface FixSeatCase {
+  readonly title: string;
+  readonly resting: readonly string[];
+  readonly barred?: readonly string[];
+  readonly unhealthy?: readonly string[];
+  readonly noOp?: readonly number[];
+  readonly triggered?: boolean;
+}
+
+async function prepareFixSeatCase(seatCase: FixSeatCase, commitSeatSelection?: CommitSeatSelectionPort) {
+  const setup = makeFixSetup({
+    prior: {
+      state: 'collected',
+      outcome: 'done',
+      stopReason: seatCase.triggered === true ? 'rate-limited' : 'gate-failed',
+      seatPlan: planJson,
+      seatSelection: fpSelection,
+      runner: RUNNER_FIRST_PASS,
+    },
+    freeSeatBar: async () => seatCase.barred ?? [],
+    budgetResting: async () => seatCase.resting,
+    ...(commitSeatSelection === undefined ? {} : { commitSeatSelection }),
+  });
+  return setup.useCase.prepareFixAttempt(
+    validFixRequest({
+      unhealthySeatIds: seatCase.unhealthy ?? [],
+      ...(seatCase.noOp === undefined ? {} : { noOpSeatIndexes: seatCase.noOp }),
+    }),
+  );
+}
+
+/** The recorded seat id and its ticket (null without one), or the refusal reason. */
+function pickedSeatOf(result: Awaited<ReturnType<typeof prepareFixSeatCase>>) {
+  return result.outcome === 'prepared'
+    ? { seatId: result.attempt.seatSelection?.seatId, ticket: result.attempt.seatSelection?.ticket ?? null }
+    : { refused: result.reason };
 }
 
 describe('PrepareFixAttemptUseCase seat plan', () => {
@@ -527,6 +613,159 @@ describe('PrepareFixAttemptUseCase seat plan', () => {
     }
     // fx-1's model sits out (payment); fx-2 is next.
     expect(fourth.attempt.seatSelection?.seatId).toBe('fx-2');
+  });
+
+  it('a fix round with every seat over budget still prepares', async () => {
+    const setup = makeFixSetup({
+      prior: {
+        state: 'collected',
+        outcome: 'done',
+        stopReason: 'gate-failed',
+        seatPlan: planJson,
+        seatSelection: fpSelection,
+        runner: RUNNER_FIRST_PASS,
+      },
+      budgetResting: async () => ['fx-1', 'fx-2', 'fx-3'],
+    });
+
+    const result = await setup.useCase.prepareFixAttempt(validFixRequest());
+
+    expect(result.outcome).toBe('prepared');
+    if (result.outcome !== 'prepared') {
+      throw new Error('unreachable');
+    }
+    expect(result.attempt.seatSelection?.seatId).toBe('fx-1');
+  });
+
+  it('a rotation ticket over budget gives way to a fix seat under budget', async () => {
+    const setup = makeFixSetup({
+      prior: {
+        state: 'collected',
+        outcome: 'done',
+        stopReason: 'gate-failed',
+        seatPlan: planJson,
+        seatSelection: fpSelection,
+        runner: RUNNER_FIRST_PASS,
+      },
+      commitSeatSelection: rotationTicketFor(0),
+      budgetResting: async () => ['fx-1'],
+    });
+
+    const result = await setup.useCase.prepareFixAttempt(validFixRequest());
+
+    expect(result.outcome).toBe('prepared');
+    if (result.outcome !== 'prepared') {
+      throw new Error('unreachable');
+    }
+    expect(result.attempt.seatSelection?.seatId).toBe('fx-2');
+  });
+
+  it.each<FixSeatCase & { readonly expected: string }>([
+    { title: 'the next seat is under budget', resting: ['fx-1'], expected: 'fx-2' },
+    { title: 'the only seat under budget waits for its trigger', resting: ['fx-1', 'fx-2'], expected: 'fx-1' },
+    { title: 'the seat under budget was triggered', resting: ['fx-1', 'fx-2'], triggered: true, expected: 'fx-3' },
+    { title: 'every seat is over budget, one triggered', resting: ['fx-1', 'fx-2', 'fx-3'], triggered: true, expected: 'fx-1' },
+    { title: 'the seat under budget is barred', resting: ['fx-1'], barred: ['fx-2'], expected: 'fx-1' },
+    { title: 'the seat under budget is unhealthy', resting: ['fx-1'], unhealthy: ['fx-2'], expected: 'fx-1' },
+    { title: 'the seat under budget made no progress', resting: ['fx-1'], noOp: [1], expected: 'fx-1' },
+    { title: 'the first seat is barred', resting: ['fx-1', 'fx-2'], barred: ['fx-1'], expected: 'fx-2' },
+    { title: 'the first seat is unhealthy', resting: ['fx-1', 'fx-2'], unhealthy: ['fx-1'], expected: 'fx-2' },
+    { title: 'the first seat made no progress', resting: ['fx-1', 'fx-2'], noOp: [0], expected: 'fx-2' },
+    {
+      title: 'the others are barred and unhealthy',
+      resting: ['fx-3'],
+      barred: ['fx-1'],
+      unhealthy: ['fx-2'],
+      triggered: true,
+      expected: 'fx-3',
+    },
+  ])('the per-lane fix seat with a spent budget when $title is $expected', async ({ expected, ...seatCase }) => {
+    expect(pickedSeatOf(await prepareFixSeatCase(seatCase))).toEqual({ seatId: expected, ticket: null });
+  });
+
+  it.each<FixSeatCase>([
+    { title: 'barred and unhealthy', resting: ['fx-1', 'fx-2'], barred: ['fx-1'], unhealthy: ['fx-2'] },
+    { title: 'barred and without progress', resting: ['fx-1', 'fx-2'], barred: ['fx-1'], noOp: [1] },
+    { title: 'unhealthy and without progress', resting: ['fx-1', 'fx-2'], unhealthy: ['fx-1'], noOp: [1] },
+  ])('a spent budget never brings back fix seats that are $title', async (seatCase) => {
+    expect(pickedSeatOf(await prepareFixSeatCase(seatCase))).toEqual({
+      refused: expect.stringMatching(/^No fix seat available: Seat plan exhausted for role fix: /),
+    });
+  });
+
+  it.each<FixSeatCase>([
+    { title: 'the chosen seat is under budget', resting: ['fx-1'] },
+    { title: 'the only seat under budget waits for its trigger', resting: ['fx-1', 'fx-2'] },
+    { title: 'every seat is over budget', resting: ['fx-1', 'fx-2', 'fx-3'], triggered: true },
+    { title: 'the seat under budget is barred', resting: ['fx-2'], barred: ['fx-1'] },
+    { title: 'the seat under budget is unhealthy', resting: ['fx-2'], unhealthy: ['fx-1'] },
+  ])('a rotation seat keeps its ticket when $title', async (seatCase) => {
+    const result = await prepareFixSeatCase(seatCase, rotationTicketFor(1));
+
+    expect(pickedSeatOf(result)).toEqual({ seatId: 'fx-2', ticket: ROTATION_TICKET });
+  });
+
+  it.each<FixSeatCase & { readonly expected: string }>([
+    { title: 'over budget with another under it', resting: ['fx-2'], expected: 'fx-1' },
+    { title: 'over budget with a triggered seat under it', resting: ['fx-1', 'fx-2'], triggered: true, expected: 'fx-3' },
+    { title: 'barred with a triggered seat under budget', resting: ['fx-1'], barred: ['fx-2'], triggered: true, expected: 'fx-3' },
+    { title: 'barred with the others over budget or waiting', resting: ['fx-1'], barred: ['fx-2'], expected: 'fx-1' },
+    { title: 'unhealthy with the others over budget or waiting', resting: ['fx-1'], unhealthy: ['fx-2'], expected: 'fx-1' },
+  ])('a rotation seat $title gives way to $expected without a ticket', async ({ expected, ...seatCase }) => {
+    const result = await prepareFixSeatCase(seatCase, rotationTicketFor(1));
+
+    expect(pickedSeatOf(result)).toEqual({ seatId: expected, ticket: null });
+  });
+
+  it('a fix round after a seat without progress asks for no ticket and still uses a seat over budget', async () => {
+    let asked = 0;
+    const result = await prepareFixSeatCase(
+      { title: '', resting: ['fx-1'], noOp: [1] },
+      {
+        async commitSeatSelection() {
+          asked += 1;
+          return { outcome: 'refused', code: 'ticket-conflict', reason: 'not expected' };
+        },
+      },
+    );
+
+    expect(asked).toBe(0);
+    expect(pickedSeatOf(result)).toEqual({ seatId: 'fx-1', ticket: null });
+  });
+
+  it('a budget answer with an entry that is not a string rests no seat', async () => {
+    const resting = ['fx-1', null] as unknown as readonly string[];
+
+    const result = await prepareFixSeatCase({ title: '', resting });
+
+    expect(pickedSeatOf(result)).toEqual({ seatId: 'fx-1', ticket: null });
+  });
+
+  it('a barred fix seat stays barred when the budget is spent', async () => {
+    const singleFixPlan = SeatPlan.create({
+      version: 1,
+      'first-pass': PLAN_RAW['first-pass'],
+      fix: [PLAN_RAW.fix[0]],
+    }).value!.toJSON();
+    const setup = makeFixSetup({
+      prior: {
+        state: 'collected',
+        outcome: 'done',
+        stopReason: 'gate-failed',
+        seatPlan: singleFixPlan,
+        seatSelection: fpSelection,
+        runner: RUNNER_FIRST_PASS,
+      },
+      freeSeatBar: async () => ['fx-1'],
+      budgetResting: async () => ['fx-1'],
+    });
+
+    const result = await setup.useCase.prepareFixAttempt(validFixRequest());
+
+    expect(result.outcome).toBe('refused');
+    if (result.outcome === 'refused') {
+      expect(result.reason).toMatch(/^No fix seat available: /);
+    }
   });
 
   it('skips an unhealthy fix seat', async () => {

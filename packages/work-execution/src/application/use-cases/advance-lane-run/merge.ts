@@ -18,7 +18,6 @@ import type { LaneRunPrBodyFrozen, LaneRunCarriedMinor, RenderPrBodyResult } fro
 import { renderPrBody } from '../../../domain/lane-run-pr-body.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunDecision } from '../../../domain/lane-run-decider.js';
-import { decideConductorReviewOutcome } from '../../../domain/lane-run-decider.js';
 import { decideStoredReviewOutcome } from '../../../domain/stored-review-outcome.js';
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
@@ -1584,22 +1583,31 @@ function hasMinorOnlyOverrideResult(entries: readonly LaneRunJournalEntryRecord[
   );
 }
 
-/** Receipt findings map onto the carried shape; only `minor` and `nit` are carried. */
-function carriedMinorsOfReceipt(receipt: {
+/**
+ * Receipt findings map onto the carried shape; only `minor` and `nit` are
+ * carried. An entry with exactly the file, line and text of one already
+ * carried is the same entry from another review and is kept once.
+ */
+function carryMinorsOfReceipt(carried: Map<string, LaneRunCarriedMinor>, receipt: {
   readonly findings: readonly { readonly severity: 'blocker' | 'major' | 'minor' | 'nit';
-    readonly filePath: string | null; readonly line: number | null }[];
-}): LaneRunCarriedMinor[] {
-  return receipt.findings
-    .filter((finding): finding is typeof finding & { severity: 'minor' | 'nit' } =>
-      finding.severity === 'minor' || finding.severity === 'nit')
-    .map((finding) => ({ severity: finding.severity, filePath: finding.filePath, line: finding.line }));
+    readonly summary: string; readonly filePath: string | null; readonly line: number | null }[];
+}): void {
+  for (const { severity, summary, filePath, line } of receipt.findings) {
+    if (severity !== 'minor' && severity !== 'nit') {
+      continue;
+    }
+    const identity = JSON.stringify([filePath, line, summary]);
+    if (!carried.has(identity)) {
+      carried.set(identity, { severity, filePath, line });
+    }
+  }
 }
 
 /**
  * GB1/RV3: the minors the open-PR body carries from the passing review
  * receipts at the accepted head — the minor-only override receipts of
  * `brief-check` and `code-review`, plus the latest `pre-merge` receipt when
- * its severity outcome is `passed` at the head. Display only and bounded at
+ * it reads as `passed` at the head (`decideStoredReviewOutcome`). Display only and bounded at
  * `CARRIED_MINORS_MAX` items: a missing read, no intent, no override result,
  * no request id, an absent dep, a non-found or throwing receipt read
  * contributes no lines — the PR still opens.
@@ -1622,12 +1630,12 @@ async function carriedMinorsOf(
   } catch {
     return [];
   }
-  const carried: LaneRunCarriedMinor[] = [];
+  const carried = new Map<string, LaneRunCarriedMinor>();
   // The minor-only override receipts of the two review steps: the key carries
   // minors only when its final journal result is the override itself —
   // `review-passed` with the fixed detail `minor-only-findings`.
   for (const step of ['brief-check', 'code-review'] as const) {
-    if (carried.length >= CARRIED_MINORS_MAX) {
+    if (carried.size >= CARRIED_MINORS_MAX) {
       break;
     }
     const key = latestReviewStepIntentKeyOf(entries, step, headSha);
@@ -1654,12 +1662,12 @@ async function carriedMinorsOf(
       continue;
     }
     if (found.outcome === 'found') {
-      carried.push(...carriedMinorsOfReceipt(found.receipt));
+      carryMinorsOfReceipt(carried, found.receipt);
     }
   }
-  // The pre-merge receipt at the exact head: when its severity outcome is
-  // `passed`, its minors join the Challenge section too.
-  if (carried.length < CARRIED_MINORS_MAX) {
+  // The pre-merge receipt at the exact head: when it reads as `passed`, its
+  // own step's scope included, its minors join the Challenge section too.
+  if (carried.size < CARRIED_MINORS_MAX) {
     try {
       const preMerge = await port.findLatestReceiptOfKind({
         attemptId: latest.id,
@@ -1669,15 +1677,15 @@ async function carriedMinorsOf(
       if (
         preMerge.outcome === 'found' &&
         preMerge.receipt.candidateHeadSha === headSha &&
-        decideConductorReviewOutcome(preMerge.receipt).outcome === 'passed'
+        decideStoredReviewOutcome(preMerge.receipt, { runId: record.runId, round: record.round, entries }) === 'passed'
       ) {
-        carried.push(...carriedMinorsOfReceipt(preMerge.receipt));
+        carryMinorsOfReceipt(carried, preMerge.receipt);
       }
     } catch {
       // Display only: an unavailable pre-merge receipt contributes no lines.
     }
   }
-  return carried.slice(0, CARRIED_MINORS_MAX);
+  return [...carried.values()].slice(0, CARRIED_MINORS_MAX);
 }
 
 /** The open-pr/push act pre-checks (K6-6): the wiring and the collected head. */

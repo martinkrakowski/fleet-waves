@@ -526,6 +526,13 @@ function isRefusedPage(result: object): boolean {
   return typeof page === 'object' && page !== null && 'outcome' in page && page.outcome === 'refused';
 }
 
+/** `release canary`: the code of the signal that ended it, once its result is written; else its outcome decides. */
+function canaryExitCode(result: object, outcome: string): number {
+  const code = 'signalExitCode' in result ? result.signalExitCode : null;
+  if (code === 129 || code === 130 || code === 143) return code;
+  return SUCCESS_OUTCOMES.has(outcome) ? 0 : 1;
+}
+
 /**
  * The process exit code for one command result: only an outcome in
  * SUCCESS_OUTCOMES completes (0). A missing or non-string outcome and any
@@ -557,6 +564,7 @@ export function exitCodeForResult(result: unknown, group?: string, subcommand?: 
   if (group === 'merge' && subcommand === 'decide') {
     return outcome === 'journalled' || outcome === 'already-journalled' ? 0 : 1;
   }
+  if (group === 'release' && subcommand === 'canary') return canaryExitCode(result, outcome);
   return SUCCESS_OUTCOMES.has(outcome) ? 0 : 1;
 }
 

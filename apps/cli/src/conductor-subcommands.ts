@@ -18,6 +18,8 @@ import { refreshSeatPlanCommand } from './conductor-refresh-seat-plan.js';
 import { releaseDueCommand } from './conductor-release-due.js';
 import { reviewJobRunCommand } from './conductor-review-job.js';
 import { statusSummaryCommand } from './conductor-status-summary.js';
+import { takeoverCommand } from './conductor-takeover.js';
+import { takeoverCloseCommand } from './conductor-takeover-close.js';
 import { releaseStartCommand, waitingStartsCommand } from './conductor-waiting-starts.js';
 import { watchCommand } from './conductor-watch.js';
 import type { CliIo } from './index.js';
@@ -187,6 +189,37 @@ orders each are shown; more and unread say how many are left out. It exits 0, 1 
       argv.includes('--summary')
         ? statusSummaryCommand(argv, io, runtime, options)
         : parkedHoldsCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'takeover',
+    usage: ['fleet-v2 conductor takeover --run <runId> [--yes --handover <abs file>]'],
+    help: `conductor takeover prints, for a parked run, one JSON document with the
+host, clone, last collected commit, takeover branch and worktree path, frozen brief path,
+bounded park findings, collected commits per attempt, the run's open pull request, a short
+Markdown handover and the next steps. Alone it creates nothing, records nothing and takes no lock.
+With --yes and --handover it reads again under the driver lease guard (a live driver lease refuses
+it), creates the worktree on the new branch at that commit and writes the handover to the named new
+file. The run stays parked and nothing of it changes; dependencies are not installed. A run that
+is not parked or changed meanwhile, has no collected commit, host or clone, or needs an unsafe
+branch is refused by name; a store that cannot be read is unknown. It needs a durable state directory,
+exits 0 for a plan or a prepared takeover, 1 for a refusal, unknown or an unwritten handover and 2 on a usage error.`,
+    run: (argv, io, runtime, options) => takeoverCommand(argv, io, runtime, options),
+  },
+  {
+    name: 'takeover-close',
+    usage: ['fleet-v2 conductor takeover-close --run <runId> --pr <n> --merge-sha <sha> [--yes]'],
+    help: `conductor takeover-close ends a parked run whose work was merged by hand in another pull
+request, one step per call. It prints one JSON document with the next step: record-stop,
+wait-for-the-pass, close-work-order or nothing-left. The replacing pull request must be merged
+with the named commit on the base branch of the work order, and its body must have one
+"Work order:" line that names it. Before the stop its branch must carry the lane name and its
+changed files must lie in the owned paths, as the close demands later. The replaced pull request, when it is still open, is closed by
+hand: the command refuses and prints how. Alone it changes nothing; --yes does the one step:
+it records a graceful stop (a live driver lease refuses it) or, once the run has ended, closes the
+work order as close-work-order --bind-external does and prints that document. extraFiles lists at
+most 20 changed files outside the owned paths. It exits 0 when a step
+was done or named or nothing is left, 1 for a refusal and 2 on a usage error.`,
+    run: (argv, io, runtime, options) => takeoverCloseCommand(argv, io, runtime, options),
   },
   {
     name: 'waiting-starts',

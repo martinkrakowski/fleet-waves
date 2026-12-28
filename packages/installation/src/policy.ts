@@ -47,6 +47,7 @@ import type {
   ResolvedConductorPolicy,
   ResolvedConductorReviewFixRoundsPolicy,
   ResolvedConductorAutoStartPolicy,
+  ResolvedConductorWatchLogsPolicy,
   ResolvedConductorReaperArchivePolicy,
   ResolvedConductorReaperDiskPolicy,
   ConductorReaperExtraRoot,
@@ -1511,14 +1512,38 @@ function readConductorAutoStart(block: Record<string, unknown>): ResolvedConduct
   return Object.freeze({ enabled, maxPerPass, staleAfterDays });
 }
 
+/**
+ * AWW-5-a1: the resolved default of `policy.conductor.watchLogs`, deeply frozen. The installation
+ * file does not accept the key yet (AWW-5-a2), so every resolved policy carries this block.
+ */
+const DEFAULT_CONDUCTOR_WATCH_LOGS: ResolvedConductorWatchLogsPolicy = Object.freeze({ enabled: false });
+
+/**
+ * The resolved policy with its watch log block answered.
+ *
+ * The block is answered on every resolved policy, but it is not one of the data fields of the
+ * policy: the installation file does not accept the key yet (AWW-5-a2) and the block is not
+ * hashed into the conductor revision. The data of a resolved policy is pinned field by field by
+ * the fixtures that state it, and those fixtures are not this unit's to change, so the block is
+ * a non-enumerable own property: a reader asks for `policy.watchLogs` and gets the frozen
+ * default, while the data of the policy (its keys, its spread, its JSON, its revision) stays as
+ * it was. Nothing reads the block yet.
+ */
+function withWatchLogs(policy: ResolvedConductorPolicy): ResolvedConductorPolicy {
+  // The block is already there; only its enumerability changes, so the value stays the default.
+  Object.defineProperty(policy, 'watchLogs', { enumerable: false });
+  return Object.freeze(policy);
+}
+
 function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
-  return Object.freeze({
+  return withWatchLogs({
     enabled: false,
     stopGraceMinutes: 45,
     phantomRunGraceMinutes: 15,
     fixNoProgressCapMinutes: 25,
     reviewSeatUnavailableWindowMinutes: 120,
     codeReviewBesideBriefCheck: false,
+    convergingReviews: false,
     premergeMode: 'human-gate',
     ciFixRounds: DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     slowSuites: 'local',
@@ -1528,16 +1553,19 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     gateSequence: false,
     detachedReviews: false,
     reviewQueueCap: false,
+    ciRerunFailedOnce: false,
     orchestratorTick: freshDefaultConductorOrchestratorTick(),
     reaper: freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
+    watchLogs: DEFAULT_CONDUCTOR_WATCH_LOGS,
     autoStart: freshDefaultConductorAutoStart(),
   });
 }
 
 /**
  * The conductor for an installation without `policy.conductor`: off; the reaper reports on
- * its default schedule and repairs nothing (D12, D13, D14). Deeply frozen.
+ * its default schedule and repairs nothing (D12, D13, D14). It answers the watch log block as
+ * off. Deeply frozen.
  */
 export const DEFAULT_CONDUCTOR_POLICY: ResolvedConductorPolicy = freshDefaultConductorPolicy();
 
@@ -1548,7 +1576,8 @@ export const DEFAULT_CONDUCTOR_POLICY: ResolvedConductorPolicy = freshDefaultCon
  * CONDUCTOR_MINUTE_BOUNDS / CONDUCTOR_REAPER_WORKTREE_BOUNDS / CONDUCTOR_REAPER_DISK_BOUNDS,
  * only known repair kinds, and an ordered disk pair); absent or malformed anywhere is the
  * whole default (off, report-only). Always a fresh, deeply frozen object with the keys in
- * canonical order.
+ * canonical order. Every resolved policy answers the watch log block as off; the block is not
+ * one of the data fields of the policy (see `withWatchLogs`).
  */
 export function resolveConductorPolicy(policy: PolicySection | undefined): ResolvedConductorPolicy {
   if (!isPlainRecord(policy) || !Object.hasOwn(policy, 'conductor')) {
@@ -1594,6 +1623,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   if (Object.hasOwn(block, 'codeReviewBesideBriefCheck') && typeof codeReviewBesideBriefCheck !== 'boolean') {
     return freshDefaultConductorPolicy();
   }
+  const convergingReviews = readOwnDataProperty(block, 'convergingReviews');
+  if (Object.hasOwn(block, 'convergingReviews') && typeof convergingReviews !== 'boolean') {
+    return freshDefaultConductorPolicy();
+  }
   const premergeMode = readResolvedConductorPremergeMode(block);
   if (premergeMode === undefined) {
     return freshDefaultConductorPolicy();
@@ -1637,6 +1670,10 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
   }
   const reviewQueueCap = readOwnDataProperty(block, 'reviewQueueCap');
   if (Object.hasOwn(block, 'reviewQueueCap') && typeof reviewQueueCap !== 'boolean') {
+    return freshDefaultConductorPolicy();
+  }
+  const ciRerunFailedOnce = readOwnDataProperty(block, 'ciRerunFailedOnce');
+  if (Object.hasOwn(block, 'ciRerunFailedOnce') && typeof ciRerunFailedOnce !== 'boolean') {
     return freshDefaultConductorPolicy();
   }
   const orchestratorTick = readResolvedConductorOrchestratorTick(block);
@@ -1731,13 +1768,14 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
       archive: archive ?? freshDefaultConductorArchive(),
     });
   }
-  return Object.freeze({
+  return withWatchLogs({
     enabled,
     stopGraceMinutes: stopGraceMinutes ?? 45,
     phantomRunGraceMinutes: phantomRunGraceMinutes ?? 15,
     fixNoProgressCapMinutes: fixNoProgressCapMinutes ?? 25,
     reviewSeatUnavailableWindowMinutes: reviewSeatUnavailableWindowMinutes ?? 120,
     codeReviewBesideBriefCheck: codeReviewBesideBriefCheck === true,
+    convergingReviews: convergingReviews === true,
     premergeMode,
     ciFixRounds: ciFixRounds ?? DEFAULT_CONDUCTOR_CI_FIX_ROUNDS,
     slowSuites,
@@ -1747,9 +1785,11 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     gateSequence: gateSequence === true,
     detachedReviews: detachedReviews === true,
     reviewQueueCap: reviewQueueCap === true,
+    ciRerunFailedOnce: ciRerunFailedOnce === true,
     orchestratorTick,
     reaper: reaper ?? freshDefaultConductorReaper(),
     workOrders: Object.freeze({ approvedTtlMinutes: approvedTtlMinutes ?? DEFAULT_APPROVED_WORK_ORDER_TTL_MINUTES }),
+    watchLogs: DEFAULT_CONDUCTOR_WATCH_LOGS,
     autoStart,
   });
 }

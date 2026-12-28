@@ -2,6 +2,7 @@
 
 import { usePathname } from "next/navigation";
 import { IconButton, Chip } from "@fleet/ui";
+import { DRAWER_ID, useDrawerOpen } from "./drawer";
 import Link from "next/link";
 import type { OrchestratorPresenceSummary } from "../app/orchestrators/live";
 import { presenceChipState } from "../app/orchestrators/orchestrator-view";
@@ -45,6 +46,7 @@ export function Topbar({
   orchestratorPresence?: OrchestratorPresenceSummary;
 }) {
   const pathname = usePathname();
+  const drawerOpen = useDrawerOpen();
   const route = ROUTES.find((candidate) => pathname?.startsWith(candidate.href));
   const chip =
     orchestratorPresence === undefined
@@ -54,7 +56,11 @@ export function Topbar({
   return (
     <header className="topbar">
       <div className="topbar-left">
-        <IconButton label="Toggle sidebar" onClick={toggleSidebar}>
+        <IconButton label="Toggle sidebar"
+          onClick={toggleSidebar}
+          ariaExpanded={drawerOpen}
+          ariaControls={DRAWER_ID}
+        >
           <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M4 6h16" />
             <path d="M4 12h16" />
