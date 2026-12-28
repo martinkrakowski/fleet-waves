@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { join, resolve } from "node:path";
 import { types } from "node:util";
 import {
@@ -11,6 +12,8 @@ import {
   AttemptReviewLocator,
   BriefAuthoringAdapter,
   BriefKnowledgeAdapter,
+  BriefReadRepositoryAdapter,
+  DeclarationRepositoryAdapter,
   ExecutionJournalAdapter,
   ExecutionObservationAdapter,
   LanePlanRepositoryAdapter,
@@ -21,6 +24,7 @@ import {
   InMemoryReaperFindingRepositoryAdapter,
   ReaperFindingRepositoryAdapter,
   ForgeActionAdapter,
+  ForgeObservationRepositoryAdapter,
   OpencodeApiUsageAdapter,
   OpencodeSessionEventAdapter,
   ConductorHaltAdapter,
@@ -74,7 +78,14 @@ import {
   AuthorityEventJournalAdapter,
   type AuthorityEventSinkPort,
   worktreeHostNameOf,
+  laneRunJournalState,
 } from "@fleet/work-execution";
+import type {
+  LaneRunJournalEntryRecord,
+  ReadWorkBoardRequest,
+  ReadWorkBoardResult,
+} from "@fleet/work-execution";
+import type { ListProjectProfilesPort } from "@fleet/operator-coordination";
 import { isSameModelFamily, underlyingModelFamily } from "@fleet/evidence-and-acceptance";
 import {
   requireValidInstallationModel,
@@ -105,6 +116,7 @@ import {
   PreviewSeatSelectionUseCase,
   ReadOrchestratorTicksUseCase,
   ReadOwnerTodoUseCase,
+  ReadWorkBoardUseCase,
   ReadSeatAssignmentsUseCase,
   ReadSeatCatalogUseCase,
   RecordSeatObservationUseCase,
@@ -120,6 +132,7 @@ import {
   flagAuditGap,
   withStopAuthorityEvents,
   type ImplementerSeatResolution,
+  type ReadWorkBoardDependencies,
   type StopAuthorityEventContext,
 } from "@fleet/work-execution/use-cases";
 import { ProbeLimiter } from "./probe-limiter";
@@ -239,6 +252,10 @@ export interface WorkComposition {
   readonly lanePlanRepo: LanePlanRepositoryAdapter;
   /** The merge-record store the merge path writes; exposed for the change-feed wiring. */
   readonly mergeRecordRepo: MergeRecordRepositoryAdapter;
+  /** The composed read-only board; no route reads it yet. */
+  readonly readWorkBoard: ReadWorkBoardUseCase;
+  /** The read-only lane-plan instance the board reads; exposed for later reads. */
+  readonly lanePlanReadOnlyRepo: LanePlanRepositoryAdapter;
 }
 
 export interface WorkCompositionOptions {
@@ -353,6 +370,8 @@ export interface WorkCrossContextDelegates {
   readonly projectProfile?: {
     readonly inspect: (req: { projectId: string }) => Promise<unknown>;
     readonly record: (req: unknown) => Promise<unknown>;
+    /** The board's active profile list; optional, the read-only list. */
+    readonly list?: ListProjectProfilesPort['listProjectProfiles'];
   };
   /**
    * The supplier-side owner item and question reads the to-do read model
@@ -405,6 +424,36 @@ const API_STOP_AUTHORITY_CONTEXT: StopAuthorityEventContext = {
   actor: "web-api",
   organizationId: null,
 };
+
+/**
+ * One board pass's run-journal map. The board reads the journal once per
+ * pass, so the map belongs to the pass that read it: two concurrent passes
+ * that shared one map would overwrite it between the per-run awaits, and the
+ * first pass would then read the second pass's run states (or none at all,
+ * which marks its runs unavailable). The map therefore travels in the pass's
+ * own async context.
+ */
+interface BoardPassScope {
+  journalByRun: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]> | null;
+}
+
+/**
+ * The board use case with its journal map scoped to one pass: every read runs
+ * in its own async context, so concurrent reads never share a map and each
+ * one projects the runs from the journal it read itself.
+ */
+class ScopedReadWorkBoardUseCase extends ReadWorkBoardUseCase {
+  constructor(
+    deps: ReadWorkBoardDependencies | undefined,
+    private readonly scope: AsyncLocalStorage<BoardPassScope>,
+  ) {
+    super(deps);
+  }
+
+  override async readWorkBoard(request?: ReadWorkBoardRequest): Promise<ReadWorkBoardResult> {
+    return this.scope.run({ journalByRun: null }, () => super.readWorkBoard(request));
+  }
+}
 
 function unconfiguredWorkComposition(): WorkComposition {
   return {
@@ -462,6 +511,8 @@ function unconfiguredWorkComposition(): WorkComposition {
     readOrchestratorTicks: new ReadOrchestratorTicksUseCase({ journal: null, isProxy: types.isProxy }),
     lanePlanRepo: new LanePlanRepositoryAdapter(),
     mergeRecordRepo: new MergeRecordRepositoryAdapter(),
+    readWorkBoard: new ReadWorkBoardUseCase(),
+    lanePlanReadOnlyRepo: new LanePlanRepositoryAdapter({ readOnly: true }),
   };
 }
 
@@ -595,6 +646,19 @@ export function createConfiguredWorkComposition(
   const seatCatalog = new SeatCatalogAdapter(installationModel);
   const readOnlySeatTicketRepo = new SeatTicketRepositoryAdapter({ stateDir, readOnly: true });
   const readOnlySeatObservationRepo = new SeatObservationRepositoryAdapter({
+    stateDir,
+    readOnly: true,
+  });
+  // The board reads only: fresh read-only instances of the stores the board
+  // gathers, so a malformed file reads as unreadable and is never moved or
+  // rewritten by a read. The writable lane-plan and merge-record instances
+  // above keep their role; they save with the change signal like the
+  // work-order store, because their files become watched.
+  const readOnlyLanePlanRepo = new LanePlanRepositoryAdapter({ stateDir, readOnly: true });
+  const readOnlyMergeRecordRepo = new MergeRecordRepositoryAdapter({ stateDir, readOnly: true });
+  const readOnlyDeclarationRepo = new DeclarationRepositoryAdapter({ stateDir, readOnly: true });
+  const readOnlyBriefReadRepo = new BriefReadRepositoryAdapter({ stateDir, readOnly: true });
+  const readOnlyForgeObservationRepo = new ForgeObservationRepositoryAdapter({
     stateDir,
     readOnly: true,
   });
@@ -806,12 +870,73 @@ export function createConfiguredWorkComposition(
     executeForgeAction: executeAuthorizedForgeAction,
   });
 
+  // The board's run projections read the journal once per board pass, never
+  // per run (a real store holds thousands of runs and entries): `list` reads
+  // the runs and then the whole journal with one `listForRuns` over the run
+  // ids, and the resolver looks that map up. A run without an entry answers
+  // null; a failed journal read rejects `list`, so the runs source reads as
+  // not-read instead of reading as complete.
+  // The map belongs to the pass that read it, so it travels in that pass's own
+  // async context: two concurrent passes would otherwise overwrite one map
+  // between the per-run awaits, and the first pass would read the second's run
+  // states (or none at all, which marks its runs unavailable).
+  const boardPassScope = new AsyncLocalStorage<BoardPassScope>();
+  const boardRunStore = {
+    list: async () => {
+      const records = await laneRunRepo.list();
+      if (records.length === 0) {
+        // `listForRuns([])` answers without opening the store; this read
+        // rejects on an unreadable journal, and a missing file reads as empty.
+        await laneRunJournal.listForRun("");
+      }
+      const journalByRun = await laneRunJournal.listForRuns(
+        records.map((record) => record.runId),
+      );
+      const pass = boardPassScope.getStore();
+      if (pass !== undefined) {
+        pass.journalByRun = journalByRun;
+      }
+      return records;
+    },
+  };
+  const boardRunStates = async (runId: string) => {
+    const entries = boardPassScope.getStore()?.journalByRun?.get(runId);
+    if (entries === undefined || entries.length === 0) {
+      return null;
+    }
+    const last = entries[entries.length - 1];
+    return {
+      state: laneRunJournalState(entries, runId),
+      updatedAtIso: last.recordedAtIso,
+    };
+  };
+
   return {
     installation: options?.installation,
     ...(runnerHost !== undefined ? { runnerHost } : {}),
     laneSessionEvents,
     lanePlanRepo,
     mergeRecordRepo,
+    lanePlanReadOnlyRepo: readOnlyLanePlanRepo,
+    readWorkBoard: new ScopedReadWorkBoardUseCase(
+      {
+        plans: readOnlyLanePlanRepo,
+        workOrders: readOnlyWorkOrderRepo,
+        attempts: readOnlyAttemptRepo,
+        executionJournal: readOnlyExecutionJournal,
+        merges: readOnlyMergeRecordRepo,
+        profiles: profileRead,
+        runs: boardRunStore,
+        runStates: boardRunStates,
+        declarations: readOnlyDeclarationRepo,
+        briefReads: readOnlyBriefReadRepo,
+        ownerItems: new OwnerItemsReadAdapter(crossContext?.ownerItemsRead, () =>
+          new Date().toISOString(),
+        ),
+        forgeObservations: () => readOnlyForgeObservationRepo.listObservations(),
+      },
+      boardPassScope,
+    ),
     probeProject: new ProbeProjectUseCase({
       profileRead,
       probe: new ProjectProbeAdapter({
