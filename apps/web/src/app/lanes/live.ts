@@ -7,10 +7,8 @@
  * body cannot be trusted, so the page renders rows and reports why.
  */
 
-import {
-  createFleetWebApiClient,
-  type FleetWebApiClient,
-} from "../../lib/api-client";
+import type { FleetWebApiClient } from "../../lib/api-client";
+import { serverReads } from "../../shell/server-reads";
 import {
   attempts as fixtureAttempts,
   capacity as fixtureCapacity,
@@ -49,11 +47,18 @@ function fixtureLanesData(reason: string, observedAtIso: string): LanesData {
 }
 
 export async function loadLanesData(
-  client: FleetWebApiClient = createFleetWebApiClient(),
+  client: FleetWebApiClient = serverReads,
   now: () => Date = () => new Date(),
 ): Promise<LanesData> {
   const observedAtIso = now().toISOString();
-  const endpoint = await client.fetchAttemptList({ limit: 200 }, null);
+  const endpoint = await client.fetchAttemptList({ limit: 200 }, null).catch(
+    () => ({
+      source: "fixture-fallback" as const,
+      status: null,
+      data: null,
+      fallbackReason: "the attempts list could not be loaded",
+    }),
+  );
 
   if (endpoint.source === "fixture-fallback") {
     return fixtureLanesData(

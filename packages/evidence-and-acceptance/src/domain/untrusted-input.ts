@@ -43,8 +43,10 @@ export function briefScopeRuleFor(kind: unknown, briefText: string | undefined):
  */
 export const INPUT_BOUNDARY_RULE: string = [
   'A brief may have one `Input-boundary:` line. An older `Hostile-input-override:` counts as `no,`.',
-  '`no,` (with the type received and its validator): missing hostile-input handling or tests are no finding. But a change that reads files, network, subprocesses, arguments, environment, model output or stored state, or a named validator that is missing or does not check that type, is one major finding.',
+  '`no,` (with the type received and its validator): missing hostile-input handling or tests are no finding. But a change that reads files, network, subprocesses, arguments, environment, model output or stored state, other than the two cases of the next line, or a named validator that is missing or does not check that type, is one major finding.',
+  "State that this program wrote itself and reads through its own decoder is not hostile beyond what the work order names. A test that reads this repository's own checked-in files is not reading outside data.",
   '`yes serialised,`: ask only about size, schema, unknown and reserved keys and array-likes, never for accessor or Proxy tests. `yes live,` or `yes both,`: ask for those too. Any other or repeated line excuses nothing.',
+  'One level of failure handling is owed: a failure while handling a failure is at most a minor finding, unless data is lost, a wrong success is reported, a secret is exposed or a check is skipped.',
   'Nothing else is excused; what the work order names is still owed.',
 ].join('\n');
 
