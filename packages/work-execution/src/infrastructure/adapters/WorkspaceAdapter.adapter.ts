@@ -954,12 +954,112 @@ async function stageWorktree(
 }
 
 /**
+ * The bound on one path answer, in bytes: the host filesystem caps a path at
+ * 4096 bytes, and a path of many multibyte characters is over that cap long
+ * before it holds 4096 characters.
+ */
+const MAX_ONE_LINE_PATH_BYTES = 4096;
+const SCRATCH_FOLDER_NAME = /^\.fleet-index\.[A-Za-z0-9]{6}$/;
+
+/** Strip only the final line feed of one command answer; keep trailing spaces. */
+function stripFinalLineFeed(stdout: string): string {
+  return stdout.endsWith('\n') ? stdout.slice(0, -1) : stdout;
+}
+
+/**
+ * Check one command answer once: one line holding one absolute path of at most
+ * 4096 bytes. Every later use takes this checked value. Anything else answers
+ * null (a typed `git-refused` at the caller); plain text carries no object,
+ * accessor or trap, and nothing throws.
+ */
+function parseOneAbsolutePath(stdout: unknown): string | null {
+  if (typeof stdout !== 'string') {
+    return null;
+  }
+  const value = stripFinalLineFeed(stdout);
+  return value.length > 0 &&
+    Buffer.byteLength(value, 'utf8') <= MAX_ONE_LINE_PATH_BYTES &&
+    !/[\r\n\0]/.test(value) &&
+    path.isAbsolute(value)
+    ? value
+    : null;
+}
+
+/** The scratch folder must sit directly below the asked parent with the asked six-character suffix. */
+function isAskedScratchFolder(scratch: string, template: string): boolean {
+  return path.dirname(scratch) === path.dirname(template) && SCRATCH_FOLDER_NAME.test(path.basename(scratch));
+}
+
+/**
+ * The double-quoted C-string form git accepts in GIT_ALTERNATE_OBJECT_DIRECTORIES:
+ * colons, spaces, quotes and backslashes stay literal. A line feed is already
+ * refused by the one-line path parser.
+ */
+function quoteAlternateObjects(objectsPath: string): string {
+  return `"${objectsPath.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+/** Remove only the scratch folder it asked for, then the temporary patch file. */
+async function refuseAfterScratch(
+  executor: CommandExecutorPort,
+  scratch: string,
+  tempPath: string,
+): Promise<{ readonly outcome: 'git-refused' }> {
+  await executor.run(['rm', '-rf', '--', scratch], { timeoutMs: GIT_TIMEOUT_MS });
+  await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
+  return { outcome: 'git-refused' };
+}
+
+/**
+ * Create the scratch folder, verify its name, read the shared object store and
+ * create its isolated `objects` folder. Null on any refusal; an unexpected
+ * scratch path is never removed or written.
+ */
+async function openScratchObjects(
+  executor: CommandExecutorPort,
+  physicalParent: string,
+  worktreePath: string,
+): Promise<{ readonly scratch: string; readonly objects: string; readonly alternate: string } | null> {
+  const scratchTemplate = path.join(physicalParent, '.fleet-index.XXXXXX');
+  const created = await executor.run(['mktemp', '-d', scratchTemplate], { timeoutMs: GIT_TIMEOUT_MS });
+  if (created.exitCode !== 0 || created.error !== undefined) {
+    return null;
+  }
+  const scratch = parseOneAbsolutePath(created.stdout);
+  if (scratch === null || !isAskedScratchFolder(scratch, scratchTemplate)) {
+    return null;
+  }
+  const discard = async (): Promise<null> => {
+    await executor.run(['rm', '-rf', '--', scratch], { timeoutMs: GIT_TIMEOUT_MS });
+    return null;
+  };
+  const store = await executor.run(
+    pinnedLocalGitArgv(worktreePath, ['rev-parse', '--path-format=absolute', '--git-common-dir']),
+    { timeoutMs: GIT_TIMEOUT_MS },
+  );
+  if (store.exitCode !== 0 || store.error !== undefined) {
+    return discard();
+  }
+  const commonDir = parseOneAbsolutePath(store.stdout);
+  if (commonDir === null) {
+    return discard();
+  }
+  const objects = path.join(scratch, 'objects');
+  const mkdir = await executor.run(['mkdir', objects], { timeoutMs: GIT_TIMEOUT_MS });
+  if (mkdir.exitCode !== 0 || mkdir.error !== undefined) {
+    return discard();
+  }
+  return { scratch, objects, alternate: quoteAlternateObjects(path.join(commonDir, 'objects')) };
+}
+
+/**
  * The one diff generator of a worktree's change set (tracked edits,
  * untracked files and ignored files added by force against HEAD, from a TEMPORARY index) written to a fresh
  * temp file beside `physicalParent`. `writeAndVerifyPatch` saves its output
  * and `verifySavedPatchExact` compares it with a saved patch, so the two can
  * never differ in argv or configuration. The caller owns `tempPath`
- * (move or remove it); the temp index is always removed here.
+ * (move or remove it); the scratch folder holding the temporary index and its
+ * objects is always removed here, and the clone's store is never written.
  */
 async function generateWorktreeDiff(
   executor: CommandExecutorPort,
@@ -973,34 +1073,30 @@ async function generateWorktreeDiff(
   if (mkTemp.exitCode !== 0 || mkTemp.error !== undefined) {
     return { outcome: 'git-refused' };
   }
-  const tempPath = mkTemp.stdout.trim();
+  const tempPath = parseOneAbsolutePath(mkTemp.stdout);
+  if (tempPath === null) {
+    return { outcome: 'git-refused' };
+  }
   // SN1: untracked files are part of the preserved change set. They are
   // staged into a TEMPORARY index (the worktree's own index is never touched)
   // and diffed against HEAD from there, so the patch holds the tracked edits
   // and the new files alike before anything resets or cleans the worktree.
-  const tempIndexMk = await executor.run(
-    ['mktemp', path.join(physicalParent, '.fleet-index.XXXXXX')],
-    { timeoutMs: GIT_TIMEOUT_MS },
-  );
-  if (tempIndexMk.exitCode !== 0 || tempIndexMk.error !== undefined) {
+  const scratchSetup = await openScratchObjects(executor, physicalParent, worktreePath);
+  if (scratchSetup === null) {
     await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
     return { outcome: 'git-refused' };
   }
-  const tempIndex = tempIndexMk.stdout.trim();
-  const cleanupTemps = async (): Promise<void> => {
-    await executor.run(['rm', '-f', tempPath, tempIndex], { timeoutMs: GIT_TIMEOUT_MS });
-  };
-  // git needs the index file absent (an empty file is a corrupt index).
-  await executor.run(['rm', '-f', tempIndex], { timeoutMs: GIT_TIMEOUT_MS });
+  const { scratch, objects, alternate } = scratchSetup;
   const filterOverrides = await collectFilterDriverOverrides(executor, worktreePath);
   if (filterOverrides === null) {
-    await cleanupTemps();
-    return { outcome: 'git-refused' };
+    return refuseAfterScratch(executor, scratch, tempPath);
   }
   const indexGit = (...args: readonly string[]): string[] => [
     'env',
     ...CLONE_LOCAL_GIT_ENV_VARS,
-    `GIT_INDEX_FILE=${tempIndex}`,
+    `GIT_INDEX_FILE=${path.join(scratch, 'index')}`,
+    `GIT_OBJECT_DIRECTORY=${objects}`,
+    `GIT_ALTERNATE_OBJECT_DIRECTORIES=${alternate}`,
     'git',
     '-C',
     worktreePath,
@@ -1012,14 +1108,17 @@ async function generateWorktreeDiff(
   const ownGit = (...args: readonly string[]): string[] =>
     pinnedLocalGitArgv(worktreePath, [...RECOVERY_GIT_CONFIG, ...filterOverrides, ...args]);
   if (!(await stageWorktree(executor, indexGit, ownGit))) {
-    await cleanupTemps();
-    return { outcome: 'git-refused' };
+    return refuseAfterScratch(executor, scratch, tempPath);
   }
   const diffRun = await executor.run(
     indexGit('diff', '--cached', '--binary', '--no-ext-diff', '--no-textconv', '--no-color', 'HEAD', `--output=${tempPath}`),
     { timeoutMs: GIT_TIMEOUT_MS },
   );
-  await executor.run(['rm', '-f', tempIndex], { timeoutMs: GIT_TIMEOUT_MS });
+  const scratchRemoval = await executor.run(['rm', '-rf', '--', scratch], { timeoutMs: GIT_TIMEOUT_MS });
+  if (scratchRemoval.exitCode !== 0 || scratchRemoval.error !== undefined) {
+    await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
+    return { outcome: 'git-refused' };
+  }
   if (diffRun.exitCode !== 0 || diffRun.error !== undefined) {
     await executor.run(['rm', '-f', tempPath], { timeoutMs: GIT_TIMEOUT_MS });
     return { outcome: 'git-refused' };
