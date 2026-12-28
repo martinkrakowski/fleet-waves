@@ -34,6 +34,41 @@ export function isLaneRunReviewUnreachableDetail(detail: string | null | undefin
   return detail !== null && detail !== undefined && LANE_RUN_REVIEW_UNREACHABLE_DETAILS.has(detail);
 }
 
+/**
+ * The details of an answer the reviewer SEAT spoilt: it was empty, cut off or not parseable
+ * (`review-unknown`), or the session was not proven read-only (`review-no-receipt`). The repeat goes to the
+ * next usable seat. A FAIL is not here in any form (`no-findings-on-fail`, `citation-invalid` and
+ * `invalid-receipt` keep the seat): moving on from one would be shopping for a reviewer.
+ */
+const UNUSABLE_ANSWER_DETAILS: Readonly<Record<string, ReadonlySet<string>>> = {
+  'review-unknown': new Set([
+    'empty', 'unparseable-verdict',
+    'unparseable-verdict-empty', 'unparseable-verdict-no-json', 'unparseable-verdict-no-fence',
+    'unparseable-verdict-multiple-fences', 'unparseable-verdict-duplicate-keys', 'unparseable-verdict-extra-keys',
+    'unparseable-verdict-bad-verdict-word', 'unparseable-verdict-bad-findings', 'unparseable-verdict-truncated',
+    'unparseable-verdict-other',
+  ]),
+  'review-no-receipt': new Set(['not-read-only']),
+};
+
+/** Every detail an unusable answer is journalled with, for the views that name it. */
+export const LANE_RUN_REVIEW_UNUSABLE_DETAILS: readonly string[] = Object.values(UNUSABLE_ANSWER_DETAILS).flatMap((details) => [...details]);
+
+/** The detail of a review nobody was asked for, because its diff or brief could not be read: no seat's fault. */
+export const LANE_RUN_REVIEW_INPUT_UNREADABLE_DETAIL = 'review-input-unreadable';
+
+/** Consecutive unreadable inputs at one head after which the run parks instead of asking again. */
+export const LANE_RUN_REVIEW_INPUT_UNREADABLE_MAX = 2;
+
+function isUnusableAnswer(reasonCode: string | null | undefined, detail: unknown): boolean {
+  return typeof reasonCode === 'string' && typeof detail === 'string' &&
+    Object.hasOwn(UNUSABLE_ANSWER_DETAILS, reasonCode) && UNUSABLE_ANSWER_DETAILS[reasonCode]!.has(detail);
+}
+
+function isInputUnreadable(reasonCode: string | null | undefined, detail: unknown): boolean {
+  return reasonCode === 'review-no-receipt' && detail === LANE_RUN_REVIEW_INPUT_UNREADABLE_DETAIL;
+}
+
 /** Consecutive `review-base-mismatch` results on one head after which the run parks `stale-base` (CRI C6). */
 export const LANE_RUN_STALE_BASE_MAX_ATTEMPTS = 2;
 
@@ -292,7 +327,9 @@ export function laneRunReviewSeatAvailability(
  * `assessment-unavailable`, anything else) → `unknown`; no remaining intent →
  * `none`. `seatIndex` is that intent's seat; `retries` is how many remaining
  * intents are not the earliest one, so the first real review of a generation
- * counts as 0 even when its key had to use `/retryN`.
+ * counts as 0 even when its key had to use `/retryN`; an intent whose input could
+ * not be read asked no seat and is not counted. `unusableAnswer` and
+ * `inputUnreadable` are present only when the latest intent ended that way.
  *
  * CB43: `seat-busy` and `review-superseded` intents never reach `matching` and are never
  * counted here: the busy retry schedule and its window live on the run record
@@ -358,8 +395,18 @@ export function laneRunReviewFact(
     verdict = 'unknown';
   }
 
-  const retries = matching.length - 1;
+  const inputUnreadable = matching.map(({ key }) => isInputUnreadable(finalReasonCodeOf(entries, key), finalDetailOf(entries, key)));
+  const retries = inputUnreadable.slice(0, -1).filter((unreadable) => !unreadable).length;
 
+  if (inputUnreadable.at(-1) === true) {
+    return Object.freeze({
+      verdict, seatIndex: latest.seatIndex, retries,
+      inputUnreadable: inputUnreadable.length - 1 - inputUnreadable.lastIndexOf(false),
+    });
+  }
+  if (isUnusableAnswer(finalReasonCode, finalDetailOf(entries, latest.key))) {
+    return Object.freeze({ verdict, seatIndex: latest.seatIndex, retries, unusableAnswer: true as const });
+  }
   if (finalReasonCode === 'review-no-receipt' && finalDetailOf(entries, latest.key) === 'seat-none') {
     return Object.freeze({ verdict, seatIndex: latest.seatIndex, retries, seatNone: true as const });
   }
@@ -444,7 +491,7 @@ export function laneRunReviewKeyIsSeatFirstVerdict(
         continue;
       }
       const finalReason = finalReasonCodeOf(entries, entry.key);
-      if (finalReason === 'review-superseded' || finalReason === 'seat-busy') {
+      if (finalReason === 'review-superseded' || finalReason === 'seat-busy' || isInputUnreadable(finalReason, finalDetailOf(entries, entry.key))) {
         continue;
       }
       sameSeat += 1;
@@ -458,15 +505,17 @@ export function laneRunReviewKeyIsSeatFirstVerdict(
 /** The longest journal the seat-usage reader accepts; a longer one reads as no usage (O(1) refusal). */
 export const LANE_RUN_REVIEW_SEAT_USAGE_MAX_ENTRIES = 100_000;
 
-/** Unparseable (`review-unknown`) verdicts one seat may give at one head before the next seat is tried (RM2). */
+/** Unusable answers (`review-unknown`, or not read-only) one seat may give at one head before it is spent (RM2). */
 export const LANE_RUN_REVIEW_UNPARSEABLE_SEAT_LIMIT = 2;
 
 /** What the journal says about review-seat use at one head for one kind (RM2). */
 export interface LaneRunReviewSeatUsage {
   /** Counted intents (`matching`) on the latest counted intent's seat; 0 when none. */
   readonly latestSeatIntents: number;
-  /** Seats with at least two counted intents whose final reason is `review-unknown`, ascending. */
+  /** Spent seats: at least two counted intents ended `review-unknown` or not read-only, ascending. */
   readonly exhaustedSeatIndexes: readonly number[];
+  /** Seats that gave at least one unusable answer (spent ones included), ascending; absent when none did. */
+  readonly unusableSeatIndexes?: readonly number[];
 }
 
 const NO_SEAT_USAGE: LaneRunReviewSeatUsage = Object.freeze({
@@ -553,9 +602,10 @@ export function snapshotLaneRunJournalForSeats(entries: unknown): readonly LaneR
  * Counts exactly the intents `laneRunReviewFact` counts (`matching`): this
  * run's step intents of `kind` at `head12`, after the latest `review-retry`
  * boundary, excluding `seat-busy` and `review-superseded` ones, so a resume
- * starts a clean count. Read-only over a snapshot of the journal; never
- * throws; a hostile or malformed input, a bad run id, a null head or a kind
- * other than `brief-check` / `code-review` reads as no usage.
+ * starts a clean count. An intent whose input could not be read is no use of a
+ * seat. Read-only over a snapshot of the journal; never throws; a hostile or
+ * malformed input, a bad run id, a null head or a kind other than
+ * `brief-check` / `code-review` / `pre-merge` reads as no usage.
  */
 export function laneRunReviewSeatUsage(
   entries: unknown,
@@ -567,7 +617,7 @@ export function laneRunReviewSeatUsage(
     typeof runId !== 'string' ||
     !LANE_RUN_ID_PATTERN.test(runId) ||
     head12 === null ||
-    (kind !== 'brief-check' && kind !== 'code-review')
+    (kind !== 'brief-check' && kind !== 'code-review' && kind !== 'pre-merge')
   ) {
     return NO_SEAT_USAGE;
   }
@@ -595,7 +645,7 @@ export function laneRunReviewSeatUsage(
     if (finalReason !== undefined && finalReason !== null && SKIPPED_REVIEW_FINAL_REASONS.has(finalReason)) {
       continue;
     }
-    if (finalReason === 'seat-busy') {
+    if (finalReason === 'seat-busy' || isInputUnreadable(finalReason, finalDetailOf(journal, entry.key))) {
       continue;
     }
     matching.push({ key: entry.key, seatIndex: parsed.seatIndex });
@@ -606,11 +656,17 @@ export function laneRunReviewSeatUsage(
   const latestSeatIndex = matching[matching.length - 1]!.seatIndex;
   let latestSeatIntents = 0;
   const unknownBySeat = new Map<number, number>();
+  const unusable = new Set<number>();
   for (const intent of matching) {
     if (intent.seatIndex === latestSeatIndex) {
       latestSeatIntents += 1;
     }
-    if (finalReasonCodeOf(journal, intent.key) === 'review-unknown') {
+    const finalReason = finalReasonCodeOf(journal, intent.key);
+    const unusableAnswer = isUnusableAnswer(finalReason, finalDetailOf(journal, intent.key));
+    if (unusableAnswer) {
+      unusable.add(intent.seatIndex);
+    }
+    if (finalReason === 'review-unknown' || unusableAnswer) {
       unknownBySeat.set(intent.seatIndex, (unknownBySeat.get(intent.seatIndex) ?? 0) + 1);
     }
   }
@@ -621,7 +677,11 @@ export function laneRunReviewSeatUsage(
     }
   }
   exhausted.sort((a, b) => a - b);
-  return Object.freeze({ latestSeatIntents, exhaustedSeatIndexes: Object.freeze(exhausted) });
+  return Object.freeze({
+    latestSeatIntents,
+    exhaustedSeatIndexes: Object.freeze(exhausted),
+    ...(unusable.size > 0 ? { unusableSeatIndexes: Object.freeze([...unusable].sort((a, b) => a - b)) } : {}),
+  });
 }
 
 type FreshReviewStep = 'brief-check' | 'code-review';

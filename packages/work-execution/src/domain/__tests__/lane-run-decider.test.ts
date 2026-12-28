@@ -1977,6 +1977,27 @@ describe('accepting, premerge, PR and CI states', () => {
     });
   });
 
+  it('a pre-merge review keeps its limit of one repeat: the next seat is asked once, then the run parks', () => {
+    const facts = (seatIndex: number, retries: number) => baseFacts({
+      state: 'awaiting-premerge', head12: HEAD, acceptedHead12: HEAD, attempt: attemptFact(), preMerge: 'none',
+      preMergeReview: { verdict: 'unknown', seatIndex, retries, unusableAnswer: true }, reviewSeat: { ok: true, seatIndex: 1 - seatIndex },
+    });
+    const rec = record({ tier: 2 });
+    expect(decide(rec, facts(0, 0))).toMatchObject({ kind: 'act', step: 'pre-merge', seatIndex: 1, retry: null });
+    expect(decide(rec, facts(1, 1))).toMatchObject({ kind: 'park', reason: 'ambiguous', qualifier: 'pre-merge' });
+  });
+
+  it('a second review whose input could not be read twice in a row parks instead of asking the next seat', () => {
+    const facts = (inputUnreadable: number) => baseFacts({
+      state: 'accepting', head12: HEAD, attempt: attemptFact(), acceptance: 'rejected', acceptanceRejection: 'second-review-required',
+      codeReview: { verdict: 'no-receipt', seatIndex: 1, retries: 1, inputUnreadable }, secondReviewSeat: { ok: true, seatIndex: 1 },
+    });
+    expect(decide(record({}), facts(1))).toMatchObject({ kind: 'act', step: 'code-review', seatIndex: 1 });
+    expect(decide(record({}), facts(2))).toEqual({
+      kind: 'park', reason: 'ambiguous', qualifier: 'code-review', parkedFrom: 'accepting',
+    });
+  });
+
   it('AR1: a review-blocked rejection at round 0 enters fixing', () => {
     const facts = baseFacts({
       state: 'accepting', acceptance: 'rejected', acceptanceRejection: 'review-findings',

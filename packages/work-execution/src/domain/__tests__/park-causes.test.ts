@@ -455,3 +455,22 @@ describe('boundedParkCauses', () => {
     expect(boundedParkCauses([ok], undefined as unknown as typeof isProxy)).toEqual([]);
   });
 });
+
+describe('a review without a usable answer', () => {
+  it.each([
+    ['review-unknown', 'unparseable-verdict-truncated', 'resume may help'],
+    ['review-unknown', 'unparseable-verdict-no-json', 'resume may help'],
+    ['review-unknown', 'empty', 'resume may help'],
+    ['review-no-receipt', 'not-read-only', 'resume does not help'],
+    ['review-no-receipt', 'review-input-unreadable', 'resume does not help'],
+  ] as const)('%s/%s is a cause that names what happened', (reasonCode, detail, help) => {
+    const { causes } = parkCausesOf(result(stepKey(0, 'code-review'), 'completed', reasonCode, detail), RUN, 0, isProxy);
+    expect(causes.map(parkCauseLine)).toEqual([`- cause: code-review/${reasonCode} (${detail}), ${help}`]);
+  });
+
+  it('is no cause once a later review of the head passed', () => {
+    const key = stepKey(0, 'code-review');
+    const entries = [...result(key, 'completed', 'review-unknown', 'empty'), ...result(`${key}/retry1`, 'completed', 'review-passed')];
+    expect(parkCausesOf(entries, RUN, 0, isProxy).causes).toEqual([]);
+  });
+});

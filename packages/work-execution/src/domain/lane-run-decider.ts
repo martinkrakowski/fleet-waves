@@ -26,6 +26,7 @@ import type {
   LaneRunParkReason,
   LaneRunRecord,
 } from './lane-run-records.js';
+import { LANE_RUN_REVIEW_INPUT_UNREADABLE_MAX } from './lane-run-review-facts.js';
 import {
   afterLaneRunAcceptance,
   afterLaneRunFailure,
@@ -518,6 +519,13 @@ export interface LaneRunReviewFact {
    * the next seat instead of retrying it.
    */
   readonly seatNone?: true;
+  /**
+   * True when the latest answer was unusable (empty, cut off, not parseable or not read-only): the repeat goes
+   * to `reviewSeat` when that is another seat. Absent otherwise.
+   */
+  readonly unusableAnswer?: true;
+  /** Consecutive latest requests whose diff or brief could not be read, so no seat was asked; absent when none. */
+  readonly inputUnreadable?: number;
 }
 
 export interface LaneRunFacts {
@@ -1194,6 +1202,37 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     return wait('review-seat-unavailable');
   };
 
+  const reviewAct = (kind: 'brief-check' | 'code-review' | 'pre-merge', seatIndex: number, retry: number | null): LaneRunDecision =>
+    act({ step: kind, round: record.round, seatIndex, head12: facts.head12, retry, attemptOrdinal: null });
+
+  /**
+   * The repeat of a review that gave no usable answer, or null for any other review. An unreadable input is asked
+   * again once on the same seat, which was not at fault, then the run parks: no other seat could read it either.
+   * After an unusable answer the seat choice decides: it names the same seat only when no other one is usable, and
+   * no seat once each has given its two answers. A pre-merge review keeps its own limit of one repeat in all.
+   */
+  const repeatAfterNoAnswer = (kind: 'brief-check' | 'code-review' | 'pre-merge', review: LaneRunReviewFact): LaneRunDecision | null => {
+    if (review.seatIndex === null) {
+      return null;
+    }
+    if (review.inputUnreadable !== undefined) {
+      return review.inputUnreadable < LANE_RUN_REVIEW_INPUT_UNREADABLE_MAX ? reviewAct(kind, review.seatIndex, 1) : park('ambiguous', kind);
+    }
+    if (review.unusableAnswer !== true) {
+      return null;
+    }
+    if (kind === 'pre-merge' && review.retries > 0) {
+      return park('ambiguous', kind);
+    }
+    if (facts.reviewSeat.ok && facts.reviewSeat.seatIndex !== review.seatIndex) {
+      return reviewAct(kind, facts.reviewSeat.seatIndex, null);
+    }
+    if ((review.latestSeatIntents ?? review.retries + 1) === 1) {
+      return reviewAct(kind, review.seatIndex, 1);
+    }
+    return review.verdict === 'no-receipt' ? reviewSeatUnavailableDecision() : park('ambiguous', kind);
+  };
+
   /**
    * The request side of a review kind: none, pending, no-receipt and unknown
    * verdicts. `passed` and `failed` are the caller's, because what follows a
@@ -1259,6 +1298,10 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
     }
     if (review.verdict === 'pending') {
       return wait(pendingReason);
+    }
+    const repeat = repeatAfterNoAnswer(kind, review);
+    if (repeat !== null) {
+      return repeat;
     }
     if (review.verdict === 'no-receipt') {
       if (review.retries === 0 && review.seatIndex !== null && review.seatNone !== true) {
@@ -1769,6 +1812,10 @@ function laneRunDeciderRules(record: LaneRunRecord, facts: LaneRunFacts, now: nu
             retry: reassess,
             attemptOrdinal: null,
           });
+        }
+        // The second review's own input could not be read, repeatedly: no seat is at fault and none can help.
+        if ((facts.codeReview.inputUnreadable ?? 0) >= LANE_RUN_REVIEW_INPUT_UNREADABLE_MAX) {
+          return park('ambiguous', 'code-review');
         }
         const second = facts.secondReviewSeat;
         if (second !== undefined && second.ok) {
