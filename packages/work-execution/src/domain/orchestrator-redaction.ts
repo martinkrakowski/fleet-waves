@@ -24,6 +24,8 @@
  * A URL with no `@` before the next whitespace has no user part and stays.
  * In the query of a URL, a parameter whose name ends in `sig`, `signature`,
  * `code`, `auth` or `credential` after `-` or `_` has only its value replaced.
+ * A `://` inside a query value is no scheme, so the query of a URL that holds
+ * another URL in one of its values is the query of the outer URL.
  * Control and invisible characters are removed before any rule runs. The place
  * where one stood between two word characters still counts as a word boundary.
  * Input past one megabyte of UTF-16 units is refused.
@@ -1047,19 +1049,28 @@ function isQueryCredentialName(name: string): boolean {
 
 /**
  * Whether `marker` stands in the query of a URL in `run`. The query begins at
- * the first `?` after the last valid `://`, has an authority before it and ends
- * at `#`.
+ * the first `?` after the scheme of the URL that owns it, has an authority
+ * before it and ends at `#`.
+ *
+ * The scheme is read before the query and not before the marker: a `://`
+ * inside a query value is no scheme, so the query of a URL that holds another
+ * URL in one of its values is the query of the outer URL.
  */
 function isInUrlQuery(text: string, marker: number, run: UrlMarkerRun): boolean {
-  const schemeCount = countBelow(run.schemes.length, marker - 2, (index) => run.schemes[index] ?? 0);
+  const questionCount = countBelow(run.questions.length, marker + 1, (index) => run.questions[index] ?? 0);
+  const question = questionCount === 0 ? undefined : run.questions[questionCount - 1];
+  if (question === undefined) {
+    return false;
+  }
+  const schemeCount = countBelow(run.schemes.length, question - 2, (index) => run.schemes[index] ?? 0);
   if (schemeCount === 0) {
     return false;
   }
   const scheme = run.schemes[schemeCount - 1] ?? 0;
-  const authority = scheme + 3;
   if (!readUrlScheme(text, scheme).valid) {
     return false;
   }
+  const authority = scheme + 3;
   const firstQuery = countBelow(run.questions.length, authority, (index) => run.questions[index] ?? 0);
   const query = run.questions[firstQuery];
   if (query === undefined || query > marker || query <= authority) {

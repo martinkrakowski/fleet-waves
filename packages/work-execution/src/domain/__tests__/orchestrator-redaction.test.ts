@@ -1390,6 +1390,37 @@ describe('orchestrator redaction', () => {
     expect(redactOrchestratorText(already, 4096)).toEqual({ text: already, redactions: 0, truncated: false });
   });
 
+  it('redacts a query credential of a URL whose query value holds another URL', () => {
+    for (const [url, expected, redactions] of [
+      [
+        `https://e.test/p?redirect=https://inner.test&sig=${querySecret}`,
+        `https://e.test/p?redirect=https://inner.test&sig=${queryMarker}`,
+        1,
+      ],
+      [
+        `https://example.test/?redirect=https://elsewhere.test/path&sig=${querySecret}`,
+        `https://example.test/?redirect=https://elsewhere.test/path&sig=${queryMarker}`,
+        1,
+      ],
+      [
+        `https://e.test/p?redirect=https://inner.test?sig=${querySecret}`,
+        `https://e.test/p?redirect=https://inner.test?sig=${queryMarker}`,
+        1,
+      ],
+      [
+        `before https://e.test/p?sig=${querySecret}&redirect=https://inner.test&code=${querySecret} after`,
+        `before https://e.test/p?sig=${queryMarker}&redirect=https://inner.test&code=${queryMarker} after`,
+        2,
+      ],
+    ] as const) {
+      expect(redactOrchestratorText(url, 4096)).toEqual({
+        text: expected,
+        redactions,
+        truncated: false,
+      });
+    }
+  });
+
   it('keeps a long credential-free URL and the text around it', () => {
     const path = 'segment/'.repeat(18);
     const url = `https://example.test/${path}?keep=1`;
