@@ -44,6 +44,12 @@ export interface LaneRunCarriedMinor {
   readonly line: number | null;
 }
 
+/** How many remarks were kept for later; never what they say. */
+export interface LaneRunFollowUpCount {
+  readonly total: number;
+  readonly complete: boolean;
+}
+
 export interface RenderPrBodyInput {
   readonly workOrderId: string;
   readonly title: string;
@@ -56,6 +62,11 @@ export interface RenderPrBodyInput {
   readonly frozen: LaneRunPrBodyFrozen;
   /** GB1: the minors whose number the Challenge section states; absent or empty renders the body unchanged. */
   readonly carriedMinors?: readonly LaneRunCarriedMinor[];
+  /**
+   * The remarks that the reviews of the run kept for later. `complete` is false when a review could not be read.
+   * Absent, or complete without any, renders the body unchanged.
+   */
+  readonly followUps?: LaneRunFollowUpCount;
 }
 
 /** The PR body refusals: the D7 note refusal, the secret-shape refusal, the size refusal. */
@@ -149,6 +160,25 @@ function carriedMinorLines(minors: readonly LaneRunCarriedMinor[]): string[] {
   return [`- Minor remarks not fixed here: ${count}`];
 }
 
+/** At most two Challenge-section lines: the number of remarks kept for later, and that some reviews could not be read. */
+function followUpLines(followUps: LaneRunFollowUpCount | undefined): string[] {
+  if (followUps === undefined) {
+    return [];
+  }
+  return [
+    ...(followUps.total > 0 ? [`- Remarks kept for later (not fixed here): ${followUps.total}`] : []),
+    ...(followUps.complete ? [] : ['- Some earlier reviews could not be read; the run status has the list.']),
+  ];
+}
+
+function isFollowUpCount(value: unknown): value is LaneRunFollowUpCount {
+  if (typeof value !== 'object' || value === null) {
+    return false;
+  }
+  const { total, complete } = value as Record<string, unknown>;
+  return isCount(total) && typeof complete === 'boolean';
+}
+
 function readFrozenSections(frozen: RenderPrBodyInput['frozen']): LaneRunPrBodyFrozen | null {
   const hardToUndo = typeof frozen?.hardToUndo === 'string' ? frozen.hardToUndo : '';
   const assumptions = typeof frozen?.assumptions === 'string' ? frozen.assumptions : '';
@@ -159,12 +189,13 @@ function readFrozenSections(frozen: RenderPrBodyInput['frozen']): LaneRunPrBodyF
   return { hardToUndo, assumptions, challengeThis };
 }
 
-/** GB1: the carried minors are optional; when present every entry must be in shape. */
+/** The carried minors and the follow-ups are optional; when present they must be in shape. */
 function hasInvalidReviewInputs(input: RenderPrBodyInput): boolean {
   return (
     !isCount(input.rounds) ||
     !input.reviews.every(isRenderableReview) ||
-    (input.carriedMinors !== undefined && !input.carriedMinors.every(isCarriedMinor))
+    (input.carriedMinors !== undefined && !input.carriedMinors.every(isCarriedMinor)) ||
+    (input.followUps !== undefined && !isFollowUpCount(input.followUps))
   );
 }
 
@@ -223,8 +254,8 @@ export function renderPrBody(input: RenderPrBodyInput): RenderPrBodyResult {
     return { ok: false, reason: 'secret-shaped' };
   }
 
-  // GB1: the number of carried minors joins the Challenge section after its paragraph;
-  // without them the body is byte-identical to the pre-GB1 rendering.
+  // The number of carried minors, then that of the follow-ups, joins the Challenge section
+  // after its paragraph; without both the body is byte-identical to the one without them.
   const body = [
     '## What',
     '',
@@ -247,6 +278,7 @@ export function renderPrBody(input: RenderPrBodyInput): RenderPrBodyResult {
     '',
     frozen.challengeThis,
     ...carriedMinorLines(input.carriedMinors ?? []),
+    ...followUpLines(input.followUps),
     '',
   ].join('\n');
 
