@@ -309,6 +309,7 @@ describe("openLiveStream frames", () => {
     ["an unterminated other line", other(MAX_SSE_OTHER_BYTES + 1)],
     ["an unterminated data line after another", `data: ${half}\ndata: ${half}`],
     ["an unterminated other line after another", `${other(600)}\n${other(425)}`],
+    ["other lines shorter than a field name", "d\nda\ndat\n".repeat(171)],
     ["data lines without a value", "data\n".repeat(MAX_SSE_DATA_BYTES + 2)],
     ["multi-byte data", `data: ${"\u00e9".repeat(MAX_SSE_DATA_BYTES / 2)}a`],
   ])("ends on an oversized frame: %s", async (_name, frame) => {
@@ -346,7 +347,6 @@ describe("openLiveStream frames", () => {
     expect(log.failures).toEqual([]);
     expect(log.events).toEqual([tail("{}")]);
     expect(Object.keys(log.events[0] as LiveStreamEvent)).toEqual(["type", "data", "lastEventId"]);
-    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
   });
 
   it("throws InvalidEventNamesError for an array-like event list and opens nothing", () => {

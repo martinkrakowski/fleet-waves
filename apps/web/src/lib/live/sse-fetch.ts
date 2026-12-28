@@ -32,6 +32,11 @@ export interface OpenLiveStreamOptions {
   readonly onEvent: (event: LiveStreamEvent) => void;
   readonly onOpen: () => void;
   readonly onFailure: (reason: LiveStreamFailure) => void;
+  /**
+   * Leaves an `EventSource` open after an error, so the browser reconnects it
+   * by its own rules; `onFailure` and `onOpen` may then be called repeatedly.
+   */
+  readonly nativeReconnect?: boolean;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -171,7 +176,8 @@ function createFrameReader(
     } else if (field === "id" && !value.includes("\0")) {
       frame.lastEventId = value;
     }
-    return true;
+    // Up to four bytes may still become a `data` line, so they are checked here.
+    return frame.otherBytes <= MAX_SSE_OTHER_BYTES;
   };
 
   return {
@@ -268,6 +274,7 @@ function openWithEventSource(
   onOpen: () => void,
   onEvent: (event: LiveStreamEvent) => void,
   onFailure: (reason: LiveStreamFailure) => void,
+  onError: () => void,
 ): void {
   if (typeof EventSource === "undefined") {
     onFailure("dropped");
@@ -291,8 +298,11 @@ function openWithEventSource(
   }
   source.onopen = onOpen;
   source.onerror = () => {
-    source.close();
-    onFailure("dropped");
+    if (options.nativeReconnect === true) {
+      onError();
+    } else {
+      onFailure("dropped");
+    }
   };
 }
 
@@ -346,7 +356,11 @@ export function openLiveStream(options: OpenLiveStreamOptions): LiveStreamHandle
   const handle: LiveStreamHandle = { close: () => { finish(); } };
   const { sessionId } = options;
   if (sessionId === null || sessionId === undefined) {
-    openWithEventSource(options, setInnerClose, onOpen, onEvent, onFailure);
+    openWithEventSource(options, setInnerClose, onOpen, onEvent, onFailure, () => {
+      if (!finished) {
+        options.onFailure("dropped");
+      }
+    });
     return handle;
   }
   if (

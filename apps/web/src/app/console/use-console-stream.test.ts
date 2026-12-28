@@ -824,9 +824,7 @@ describe("the console stream with a stored web session", () => {
 
   it("does not retry after an unauthenticated answer", async () => {
     store("web-1");
-    const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
-      async () => answer([], 401),
-    );
+    const fetchImpl = vi.fn<typeof fetch>(async () => answer([], 401));
     vi.stubGlobal("fetch", fetchImpl);
     const page = new Page();
     await settle();
@@ -847,9 +845,7 @@ describe("the console stream with a stored web session", () => {
 
   it("retries a dropped stream from the last id", async () => {
     store("web-1");
-    const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
-      async () => answer([frame(1)]),
-    );
+    const fetchImpl = vi.fn<typeof fetch>(async () => answer([frame(1)]));
     vi.stubGlobal("fetch", fetchImpl);
     const page = new Page();
     await settle();
@@ -873,9 +869,7 @@ describe("the console stream with a stored web session", () => {
 
   it("re-reads the stored session when the tab is shown again", async () => {
     const update = store("web-1");
-    const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
-      async () => answer(),
-    );
+    const fetchImpl = vi.fn<typeof fetch>(async () => answer());
     vi.stubGlobal("fetch", fetchImpl);
     const page = new Page();
     await settle();

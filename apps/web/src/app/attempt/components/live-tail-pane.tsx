@@ -97,20 +97,17 @@ export function LiveTailPane({
       (timer) => window.clearTimeout(timer),
     );
     let inner: LiveStreamHandle | null = null;
-    let onVisibilityChange: (() => void) | null = null;
     const source: LiveStreamHandle = {
       close: () => {
         retrySchedule.cancel();
-        if (onVisibilityChange !== null) {
-          document.removeEventListener("visibilitychange", onVisibilityChange);
-          onVisibilityChange = null;
-        }
-        inner?.close();
-        inner = null;
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+        closeCurrent();
       },
     };
     let cursor: string | null = null;
     let dropped = false;
+    // Without a stored session the browser's own event source runs the stream.
+    let native = false;
 
     const dispatch = (action: ConsoleAction): void => {
       session.current.stream = reduceConsoleState(
@@ -156,6 +153,8 @@ export function LiveTailPane({
       );
       dispatch({ type: "tail-row" });
       publish();
+      // A new row, not a mere open, shows that the stream works again.
+      retrySchedule.opened();
     };
     const onFrame = (event: LiveStreamEvent): void => {
       if (event.lastEventId !== "") {
@@ -179,36 +178,28 @@ export function LiveTailPane({
         dispatch({ type: "reopened" });
         dropped = false;
       }
-      retrySchedule.opened();
       dispatch({ type: "open" });
       publish();
     };
     const handleFailure = (reason: LiveStreamFailure): void => {
-      inner = null;
       dropped = true;
       dispatch({ type: "stream-dropped" });
       publish();
+      if (native) {
+        return;
+      }
+      inner = null;
       if (reason === "dropped") {
         retrySchedule.failed(openStream);
       }
     };
     function openStream(): void {
       const sessionId = readStoredWebSessionId();
-      const url =
-        cursor === null
-          ? buildTailStreamUrl([attemptId])
-          : buildTailStreamUrl([attemptId], cursor);
-      if (url === null) {
+      const url = buildTailStreamUrl([attemptId], cursor);
+      if (url === null || (sessionId === null && typeof EventSource === "undefined")) {
         return;
       }
-      if (sessionId === null && typeof EventSource === "undefined") {
-        // Nothing can be opened, so nothing may read as connecting. No timer is
-        // set: the tab shown again tries once.
-        dropped = true;
-        dispatch({ type: "stream-dropped" });
-        publish();
-        return;
-      }
+      native = sessionId === null;
       // Every stream is opened through the shared opener, so a frame that was
       // already queued when the stream was closed is never handled.
       let live: LiveStreamHandle | null = null;
@@ -221,14 +212,18 @@ export function LiveTailPane({
         onEvent: onFrame,
         onOpen: handleOpen,
         onFailure: handleFailure,
+        nativeReconnect: true,
       });
     }
 
-    const closeCurrent = (): void => {
+    function closeCurrent(): void {
       inner?.close();
       inner = null;
-    };
-    onVisibilityChange = () => {
+    }
+    function onVisibilityChange(): void {
+      if (native && readStoredWebSessionId() === null) {
+        return;
+      }
       if (document.visibilityState !== "visible") {
         retrySchedule.cancel();
         if (inner !== null) {
@@ -239,13 +234,10 @@ export function LiveTailPane({
         }
         return;
       }
-      if (session.current.stream.phase === "ended") {
-        return;
-      }
       retrySchedule.cancel();
       closeCurrent();
       openStream();
-    };
+    }
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     openStream();

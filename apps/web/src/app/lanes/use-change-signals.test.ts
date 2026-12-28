@@ -360,9 +360,7 @@ describe("change-signal stored session", () => {
   it("sends the stored session in the header and refreshes on change signals", async () => {
     store("web-1");
     const opened = stream();
-    const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
-      async () => opened.response,
-    );
+    const fetchImpl = vi.fn<typeof fetch>(async () => opened.response);
     vi.stubGlobal("fetch", fetchImpl);
     useChangeSignals();
     await settle();
@@ -385,9 +383,7 @@ describe("change-signal stored session", () => {
     store("web-1");
     vi.stubGlobal("EventSource", undefined);
     const opened = stream();
-    const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
-      async () => opened.response,
-    );
+    const fetchImpl = vi.fn<typeof fetch>(async () => opened.response);
     vi.stubGlobal("fetch", fetchImpl);
     useChangeSignals();
     await settle();
@@ -425,9 +421,7 @@ describe("change-signal stored session", () => {
 
   it("does not retry after an unauthenticated answer", async () => {
     store("web-1");
-    const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
-      async () => stream(401).response,
-    );
+    const fetchImpl = vi.fn<typeof fetch>(async () => stream(401).response);
     vi.stubGlobal("fetch", fetchImpl);
     useChangeSignals();
     await settle();
@@ -440,9 +434,7 @@ describe("change-signal stored session", () => {
 
   it("retries a dropped stream and re-reads the stored session when shown again", async () => {
     const update = store("web-1");
-    const fetchImpl = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
-      async () => stream(200, true).response,
-    );
+    const fetchImpl = vi.fn<typeof fetch>(async () => stream(200, true).response);
     vi.stubGlobal("fetch", fetchImpl);
     useChangeSignals();
     await settle();

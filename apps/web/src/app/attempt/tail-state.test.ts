@@ -427,7 +427,13 @@ describe("tail pane wiring", () => {
 
 describe("tail pane stream", () => {
   const PATH = `/live/tail?attemptId=${ATTEMPT}`;
-  const sources: { url: string; closed: boolean; listeners: Map<string, (event: unknown) => void> }[] = [];
+  const sources: {
+    url: string;
+    closed: boolean;
+    listeners: Map<string, (event: unknown) => void>;
+    onopen?: () => void;
+    onerror?: () => void;
+  }[] = [];
   const tab = Object.assign(new EventTarget(), { visibilityState: "visible" });
   const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
   const setTab = (visibilityState: string): void => {
@@ -494,6 +500,69 @@ describe("tail pane stream", () => {
     expect(react.held).toHaveBeenCalledTimes(1);
   });
 
+  it("leaves one event source to reconnect by itself without a session", () => {
+    store(null);
+    mount();
+    // The clock's state goes through the same setter; it is a plain number.
+    const phases = (): unknown[] =>
+      react.held.mock.calls.flatMap(([held]) => (typeof held === "number" ? [] : [held.stream.phase]));
+    sources[0]?.onopen?.();
+    const [open] = phases();
+    sources[0]?.onerror?.();
+    sources[0]?.onerror?.();
+    // Only the pane's clock runs; no retry of its own waits.
+    expect(vi.getTimerCount()).toBe(1);
+    setTab("hidden");
+    setTab("visible");
+    vi.advanceTimersByTime(300_000);
+    expect(sources.map(({ closed }) => closed)).toEqual([false]);
+    expect(phases().slice(1)).not.toContain(open);
+    sources[0]?.onopen?.();
+    expect(phases().at(-1)).toBe(open);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("switches to fetch when a session is stored by the time the tab is shown again", async () => {
+    store(null);
+    mount();
+    store("web-1");
+    fetchImpl.mockResolvedValue(new Response(null, { status: 401 }));
+    setTab("hidden");
+    setTab("visible");
+    await settle();
+    expect(sources.map(({ closed }) => closed)).toEqual([true]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits longer after each stream without an event and leaves no timer when unmounted", async () => {
+    store("web-1");
+    const stream = (text: string) => async (): Promise<Response> =>
+      new Response(text, { headers: { "content-type": "text/event-stream" } });
+    fetchImpl.mockImplementation(stream(""));
+    const opensAfter = async (delayMs: number): Promise<void> => {
+      const before = fetchImpl.mock.calls.length;
+      vi.advanceTimersByTime(delayMs - 1);
+      await settle();
+      expect(fetchImpl).toHaveBeenCalledTimes(before);
+      vi.advanceTimersByTime(1);
+      await settle();
+      expect(fetchImpl).toHaveBeenCalledTimes(before + 1);
+    };
+    mount();
+    await settle();
+    await opensAfter(1_000);
+    await opensAfter(2_000);
+    fetchImpl.mockImplementationOnce(stream(`event: tail\ndata: ${rowData(1)}\n\n`));
+    await opensAfter(4_000);
+    await opensAfter(1_000);
+    expect(vi.getTimerCount()).toBe(2);
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(300_000);
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(5);
+  });
+
   it("closes the stream for good once the attempt has ended", () => {
     store(null);
     mount();
@@ -531,5 +600,10 @@ describe("tail pane stream", () => {
       fetchImpl.mock.calls.map(([, init]) => new Headers(init?.headers).get(WEB_SESSION_HEADER)),
     ).toEqual(["web-1", "web-1", "web-2"]);
     expect(sources).toHaveLength(0);
+    // An ended session returns the pane to the event source, from the same id.
+    store(null);
+    setTab("hidden");
+    setTab("visible");
+    expect(sources.map(({ url }) => url)).toEqual([`${PATH}&after=cursor-1`]);
   });
 });
