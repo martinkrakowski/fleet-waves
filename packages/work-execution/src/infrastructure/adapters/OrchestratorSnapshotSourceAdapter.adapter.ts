@@ -12,7 +12,12 @@ import type {
   OrchestratorTickJournalPort,
   OrchestratorTickRecord,
 } from "../../application/ports/out/OrchestratorTickJournalPort.out-port.js";
+import type {
+  ReleaseOpenOperationPeek,
+  ReleaseStorePort,
+} from "../../application/ports/out/ReleaseStorePort.out-port.js";
 import type { WorkOrderRepositoryPort } from "../../application/ports/out/WorkOrderRepositoryPort.out-port.js";
+import { isZonedIsoDateTime } from "../../domain/conductor-halt.js";
 import { CRASHED_START_GRACE_MINUTES } from "../../application/ports/in/InspectLaneRunsPort.in-port.js";
 import type {
   AttemptRecord,
@@ -95,6 +100,14 @@ const DEFAULT_RETENTION_DAYS = 30;
 const MAX_RETENTION_DAYS = 3650;
 const TIER_LABEL_PATTERN = /^tier:\d+$/;
 const SAFE_TIER_LABEL_PATTERN = /^tier:[0-2]$/;
+const RELEASE_ACTIONS: readonly ("install" | "swap" | "rollback")[] = [
+  "install",
+  "swap",
+  "rollback",
+];
+const RELEASE_STALE_MINUTES = 60;
+const MAX_RELEASE_AGE_MINUTES = 100_000;
+const RELEASE_NOTE_PATTERN = /^release-(?:open|stale):\d{1,6}$|^release-age-unknown$/;
 
 type NoteSource =
   | "runRepo"
@@ -137,6 +150,7 @@ function addNote(
 }
 
 function orderedNotes(notes: ReadonlySet<string>): readonly string[] {
+  const releaseNote = [...notes].find((note) => RELEASE_NOTE_PATTERN.test(note));
   const ordered: string[] = [];
   for (const source of NOTE_SOURCES) {
     const portNote = `port-unwired:${source}`;
@@ -145,6 +159,8 @@ function orderedNotes(notes: ReadonlySet<string>): readonly string[] {
       ordered.push(portNote);
     } else if (notes.has(factNote)) {
       ordered.push(factNote);
+    } else if (source === "release" && releaseNote !== undefined) {
+      ordered.push(releaseNote);
     }
   }
   return ordered;
@@ -176,6 +192,8 @@ export interface OrchestratorSnapshotSourceAdapterOptions {
     WorkOrderRepositoryPort,
     "listWorkOrdersByProject"
   >;
+  readonly releaseStore?: Pick<ReleaseStorePort, "peekAnyOpenOperation">;
+  readonly releaseRoot?: string;
   readonly hosts: readonly OrchestratorSnapshotHost[];
   readonly baseBranch: string;
   readonly nowIso: () => string;
@@ -735,6 +753,135 @@ function elapsedMinutes(
     return null;
   }
   return Math.floor((nowMs - thenMs) / MINUTE_MS);
+}
+
+interface ReleaseFact {
+  readonly releaseRunning: boolean | null;
+  readonly note: string | null;
+}
+
+const UNREADABLE_RELEASE_FACT: ReleaseFact = Object.freeze({
+  releaseRunning: null,
+  note: "fact-unreadable:release",
+});
+
+function releaseSourceOf(
+  options: OrchestratorSnapshotSourceAdapterOptions,
+): {
+  readonly store: Pick<ReleaseStorePort, "peekAnyOpenOperation">;
+  readonly root: string;
+} | null {
+  const store = options.releaseStore;
+  const root = options.releaseRoot;
+  if (
+    store === undefined ||
+    typeof store.peekAnyOpenOperation !== "function" ||
+    typeof root !== "string" ||
+    root.length === 0
+  ) {
+    return null;
+  }
+  return { store, root };
+}
+
+function isNonePeek(peek: unknown): boolean {
+  return (
+    peek !== null &&
+    typeof peek === "object" &&
+    (peek as { readonly outcome?: unknown }).outcome === "none"
+  );
+}
+
+type OpenReleasePeek = Extract<ReleaseOpenOperationPeek, { readonly outcome: "open" }>;
+
+type ParsedReleasePeek =
+  | { readonly kind: "none" }
+  | { readonly kind: "open"; readonly peek: OpenReleasePeek }
+  | { readonly kind: "unreadable" };
+
+function isOpenPeek(peek: unknown): peek is OpenReleasePeek {
+  return (
+    peek !== null &&
+    typeof peek === "object" &&
+    (peek as { readonly outcome?: unknown }).outcome === "open"
+  );
+}
+
+async function readReleasePeek(
+  store: Pick<ReleaseStorePort, "peekAnyOpenOperation">,
+  root: string,
+  action: (typeof RELEASE_ACTIONS)[number],
+): Promise<ParsedReleasePeek> {
+  try {
+    const peek: unknown = await store.peekAnyOpenOperation({ root, action });
+    if (isNonePeek(peek)) {
+      return { kind: "none" };
+    }
+    if (isOpenPeek(peek)) {
+      return { kind: "open", peek };
+    }
+  } catch {
+    return { kind: "unreadable" };
+  }
+  return { kind: "unreadable" };
+}
+
+function openPeekAgeMinutes(
+  takenAt: string,
+  peek: OpenReleasePeek,
+): number | null {
+  if (!isZonedIsoDateTime(peek.openedAtIso)) {
+    return null;
+  }
+  const nowMs = Date.parse(takenAt);
+  return elapsedMinutes(
+    Number.isFinite(nowMs) ? nowMs : null,
+    Date.parse(peek.openedAtIso),
+  );
+}
+
+/** Reads the three release actions and returns one fact and at most one release note. */
+async function readReleaseFact(
+  takenAt: string,
+  options: OrchestratorSnapshotSourceAdapterOptions,
+): Promise<ReleaseFact> {
+  const source = releaseSourceOf(options);
+  if (source === null) {
+    return { releaseRunning: null, note: "port-unwired:release" };
+  }
+  let unreadable = false;
+  let ageUnknown = false;
+  let openFound = false;
+  let oldest = 0;
+  for (const action of RELEASE_ACTIONS) {
+    const result = await readReleasePeek(source.store, source.root, action);
+    if (result.kind === "none") {
+      continue;
+    }
+    if (result.kind === "unreadable") {
+      unreadable = true;
+      continue;
+    }
+    openFound = true;
+    const age = openPeekAgeMinutes(takenAt, result.peek);
+    if (age === null) {
+      ageUnknown = true;
+    } else if (age > oldest) {
+      oldest = age;
+    }
+  }
+  if (unreadable) {
+    return UNREADABLE_RELEASE_FACT;
+  }
+  if (ageUnknown) {
+    return { releaseRunning: null, note: "release-age-unknown" };
+  }
+  if (!openFound) {
+    return { releaseRunning: false, note: null };
+  }
+  const bounded = Math.min(oldest, MAX_RELEASE_AGE_MINUTES);
+  const kind = bounded >= RELEASE_STALE_MINUTES ? "stale" : "open";
+  return { releaseRunning: null, note: `release-${kind}:${bounded}` };
 }
 
 interface WorkOrderFacts {
@@ -1531,12 +1678,15 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       runSource,
       notes,
     );
-    addNote(notes, "release");
+    const release = await readReleaseFact(takenAt, this.options);
+    if (release.note !== null) {
+      notes.add(release.note);
+    }
     return {
       halt: halt.state,
       operations: {
         haltSinceMinutes: halt.minutes,
-        releaseRunning: null,
+        releaseRunning: release.releaseRunning,
         passMinutes,
         capacity,
         gateRuns,
