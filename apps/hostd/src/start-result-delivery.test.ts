@@ -315,6 +315,24 @@ describe('createStartResultDelivery', () => {
     expect((await outbox.list()).map((entry) => entry.jobId)).toEqual(['attempt-1.p1']);
   });
 
+  it('goes on with the next entry and the next pass when a report fails', async () => {
+    const outbox = makeOutbox();
+    await put(outbox, 'job-1');
+    await put(outbox, 'job-2');
+    const { client, requests } = clientOf((_request, n) => reply(n === 1 ? 409 : n === 2 ? 400 : 200));
+    const report = vi.fn((): void => {
+      throw new Error('report failed');
+    });
+    const { delivery } = makeDelivery(client, outbox, { report });
+    delivery.start();
+    await vi.waitFor(() => expect(report).toHaveBeenCalledTimes(2));
+    await put(outbox, 'job-3');
+    delivery.wake();
+    await vi.waitFor(() => expect(jobIds(requests)).toEqual(['job-1', 'job-2', 'job-3']));
+    await delivery.stop(5_000);
+    await expect(outbox.list()).resolves.toEqual([]);
+  });
+
   it('goes on after the store failed to list its entries', async () => {
     const outbox = makeOutbox();
     await put(outbox, 'attempt-1.p1');
@@ -407,6 +425,18 @@ describe('createStartResultDelivery', () => {
       // The loop sent nothing after the stop; the one request is that of the last pass, and it was aborted.
       expect(requests).toHaveLength(1);
       expect(requests[0]?.signal.aborted).toBe(true);
+    });
+
+    it('reports a dropped result also when its removal ends after the deadline', async () => {
+      let removed: ((gone: boolean) => void) | undefined;
+      const remove = vi.fn(() => new Promise<boolean>((resolve) => { removed = resolve; }));
+      const { client } = clientOf(() => reply(400));
+      const { delivery, reports } = makeDelivery(client, memoryOutbox({ remove }));
+      await expectStopAtFiveSeconds(delivery);
+      expect(reports).toEqual([]);
+      removed?.(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reports).toEqual(['fleet-hostd: start-result-dropped']);
     });
 
     it('ends at the deadline when the credential, the removal or the setting aside never answers', async () => {
