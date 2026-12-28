@@ -851,7 +851,7 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       };
     }
 
-    const settledStart = this.readSettledStart(status);
+    const settledStart = this.readSettledStart(status, attempt.sessionId);
     if (settledStart.kind === 'present' && settledStart.result.outcome === 'blocked') {
       return this.settleBlockedStart(attempt, settledStart.result, settledStart.guardChecks, nowIso);
     }
@@ -986,8 +986,12 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
     }
   }
 
-  /** The settled start of an ended worker command, read before its receipt. */
-  private readSettledStart(status: RunnerSessionStatus): SettledStartRead {
+  /**
+   * The settled start of an ended worker command, read before its receipt. A
+   * started outcome that names another session than the attempt's is invalid:
+   * its usage and runner belong to that other session, never to this record.
+   */
+  private readSettledStart(status: RunnerSessionStatus, attemptSessionId: string | null): SettledStartRead {
     if (status.workerCommand !== 'ended' || !Object.hasOwn(status, 'settledStart')) {
       return { kind: 'absent' };
     }
@@ -996,7 +1000,13 @@ export class ReconcileAttemptUseCase implements ReconcileAttemptPort {
       return { kind: 'absent' };
     }
     const parsed = parseSettledStart(raw);
-    return parsed === null ? { kind: 'invalid' } : { kind: 'present', ...parsed };
+    if (parsed === null) {
+      return { kind: 'invalid' };
+    }
+    if (parsed.result.outcome === 'started' && parsed.result.sessionId !== attemptSessionId) {
+      return { kind: 'invalid' };
+    }
+    return { kind: 'present', ...parsed };
   }
 
   /** The ended record with the usage, guard checks and runner of a settled started result. */
