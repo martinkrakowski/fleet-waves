@@ -221,10 +221,18 @@ describe('RunConductorPassUseCase automatic park resume (B2)', () => {
     ['is refused', async (): Promise<RequestResumeResult> => ({ outcome: 'refused', reason: 'not-parked' })],
     ['is already requested', async (request: RequestResumeRequest): Promise<RequestResumeResult> => ({ outcome: 'already-requested', runId: request.runId, key: 'k' })],
   ])('keeps the pass completed and raises no item when the resume request %s', async (_name, answer) => {
-    const f = await setup([{ id: runId(0), reason: 'blocker-after-round-2' }]);
+    const f = await setup([{ id: runId(0), reason: 'seat-plan-exhausted' }]);
     f.setAnswer(answer as never);
     const result = await f.pass(OLD);
     expect(f.calls).toHaveLength(1);
+    expect(result).toMatchObject({ outcome: 'completed', attention: [] });
+  });
+
+  it('does not auto-resume an old blocker-after-round-2 park', async () => {
+    // SR1: a blocker-after-round-2 park is operator-only; the conductor pass leaves it alone.
+    const f = await setup([{ id: runId(0), reason: 'blocker-after-round-2' }]);
+    const result = await f.pass(OLD);
+    expect(f.calls).toHaveLength(0);
     expect(result).toMatchObject({ outcome: 'completed', attention: [] });
   });
 

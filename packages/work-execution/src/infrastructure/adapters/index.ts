@@ -57,6 +57,7 @@ export * from "./DaemonPauseAdapter.adapter.js";
 export * from "./DaemonSingleRecordFile.helper.js";
 export * from "./DaemonStatusFileAdapter.adapter.js";
 export * from "./DeclarationRepositoryAdapter.adapter.js";
+export * from "./DetachedAgyLaneJobs.helper.js";
 export * from "./DetachedGateJobs.helper.js";
 export * from "./DetachedReviewJobAdapter.adapter.js";
 export * from "./DoctorAttentionAdapter.adapter.js";
