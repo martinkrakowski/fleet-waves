@@ -395,22 +395,46 @@ describe("LeaseStore late start results", () => {
     expect(aged.outcomeOf("attempt-1.p1")).toEqual({ state: "absent" });
   });
 
-  it("keeps the older claim stale when the retry of a live lease is cancelled or ages out", () => {
-    for (const end of ["cancel", "age"] as const) {
-      const store = make();
-      expect(store.enqueue(A, spec({ ttlMs: 900_000 })).ok).toBe(true);
-      const g = store.take(A)?.find((frame) => frame.type === "lease.grant");
-      if (g?.type !== "lease.grant") throw new Error("no grant");
-      expect(store.enqueue(B, spec({ leaseId: "lease-2", epoch: 2, maxQueueAgeMs: 1_000 })).ok).toBe(true);
-      if (end === "cancel") expect(store.cancel("attempt-1.p1", "operator")).toBe(true);
-      else clock += 1_000;
-      expect(store.isLive("attempt-1.p1", "lease-1", 1), end).toBe(true);
-      expect(store.acceptLateResult(A, claim()), end).toBe("stale");
-      expire(g);
-      expect(store.acceptLateResult(A, claim()), end).toBe("stale");
-      expect(store.acceptLateResult(B, claim({ leaseId: "lease-2", epoch: 2 })), end).toBe("unknown");
-      expect(store.outcomeOf("attempt-1.p1"), end).toEqual({ state: "absent" });
-    }
+  it("keeps late result stale when a newer epoch ages out or was granted", () => {
+    const aged = make();
+    expect(aged.enqueue(A, spec({ ttlMs: 900_000 })).ok).toBe(true);
+    const g = aged.take(A)?.find((frame) => frame.type === "lease.grant");
+    if (g?.type !== "lease.grant") throw new Error("no grant");
+    expect(aged.enqueue(B, spec({ leaseId: "lease-2", epoch: 2, maxQueueAgeMs: 1_000 })).ok).toBe(true);
+    clock += 1_000;
+    expect(aged.isLive("attempt-1.p1", "lease-1", 1)).toBe(true);
+    expect(aged.acceptLateResult(A, claim())).toBe("stale");
+    expire(g);
+    expect(aged.acceptLateResult(A, claim())).toBe("stale");
+    expect(aged.acceptLateResult(B, claim({ leaseId: "lease-2", epoch: 2 }))).toBe("unknown");
+    expect(aged.outcomeOf("attempt-1.p1")).toEqual({ state: "absent" });
+
+    const granted = make();
+    grant(granted, A, { leaseId: "lease-1", epoch: 1 });
+    expect(granted.enqueue(A, spec({ leaseId: "lease-2", epoch: 2 })).ok).toBe(true);
+    expect(granted.take(A)).toMatchObject([{ type: "cancel", reason: "superseded" }]);
+    const second = granted.take(A)?.find((frame) => frame.type === "lease.grant");
+    if (second?.type !== "lease.grant") throw new Error("no grant");
+    expect(second.epoch).toBe(2);
+    expire(second);
+    expect(granted.acceptLateResult(A, claim())).toBe("stale");
+    expect(granted.acceptLateResult(A, claim({ leaseId: "lease-2", epoch: 2 }))).toBe("ok");
+    expect(outcomeText(granted, "attempt-1.p1")).toEqual({ ok: true, result: START });
+  });
+
+  it("accepts a late result from epoch 1 after an ungranted epoch 2 retry is cancelled while lease 1 is live", () => {
+    const store = make();
+    expect(store.enqueue(A, spec({ ttlMs: 900_000 })).ok).toBe(true);
+    const g = store.take(A)?.find((frame) => frame.type === "lease.grant");
+    if (g?.type !== "lease.grant") throw new Error("no grant");
+    expect(store.enqueue(B, spec({ leaseId: "lease-2", epoch: 2, maxQueueAgeMs: 1_000 })).ok).toBe(true);
+    expect(store.cancel("attempt-1.p1", "operator")).toBe(true);
+    expect(store.isLive("attempt-1.p1", "lease-1", 1)).toBe(true);
+    expect(store.acceptLateResult(A, claim())).toBe("busy");
+    expire(g);
+    expect(store.acceptLateResult(A, claim())).toBe("ok");
+    expect(outcomeText(store, "attempt-1.p1")).toEqual({ ok: true, result: START });
+    expect(store.acceptLateResult(B, claim({ leaseId: "lease-2", epoch: 2 }))).toBe("unknown");
   });
 
   it("leaves the late result as it is when a later submit is refused", () => {
@@ -555,6 +579,21 @@ describe("LeaseStore late result hostile input", () => {
     expect(store.acceptLateResult(A, claim({ jobId: "attempt-ok.p1" }))).toBe("ok");
     for (const result of [{ ...START, extra: 1 }, { ...START, sessionId2: "session-2" }]) {
       expect(store.acceptLateResult(A, claim({ result }))).toBe("invalid");
+    }
+    expect(store.outcomeOf("attempt-1.p1")).toEqual({ state: "absent" });
+  });
+
+  it("refuses reserved keys in a claim or result with invalid, never throwing", () => {
+    const store = make();
+    expire(grant(store, A, { jobId: "attempt-ok.p1" }));
+    expect(store.acceptLateResult(A, claim({ jobId: "attempt-ok.p1" }))).toBe("ok");
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      const claimWithKey = Object.defineProperty({ ...claim({ jobId: "attempt-1.p1" }) }, key, { value: 1, enumerable: true });
+      expect(() => store.acceptLateResult(A, claimWithKey), key).not.toThrow();
+      expect(store.acceptLateResult(A, claimWithKey), key).toBe("invalid");
+      const resultWithKey = Object.defineProperty({ ...START }, key, { value: 1, enumerable: true });
+      expect(() => store.acceptLateResult(A, claim({ result: resultWithKey })), key).not.toThrow();
+      expect(store.acceptLateResult(A, claim({ result: resultWithKey })), key).toBe("invalid");
     }
     expect(store.outcomeOf("attempt-1.p1")).toEqual({ state: "absent" });
   });
