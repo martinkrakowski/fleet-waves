@@ -678,6 +678,31 @@ describe('conductor run --dry-run copies a moved attempt store', { timeout: 60_0
     expect(existsSync(source)).toBe(true);
   });
 
+  it.each(['-wal', '-shm', '-journal'])(
+    'a database copy refuses a target with a %s side file and leaves that file alone',
+    async (suffix) => {
+      const source = join(dir, 'source.db');
+      openStateDatabase({ filePath: source, create: true }).close();
+      const target = join(dir, 'target.db');
+      const sideFile = `${target}${suffix}`;
+      writeFileSync(sideFile, 'kept from an earlier database');
+
+      // The time limit is already passed, so a copy that started would fail and clean up.
+      let calls = 0;
+      const result = await copyStateDatabase(source, target, {
+        timeLimitMs: 0,
+        nowMs: () => (calls += 1),
+      });
+
+      expect(result).toEqual({ outcome: 'refused', reason: 'target-exists' });
+      expect(readFileSync(sideFile, 'utf8')).toBe('kept from an earlier database');
+      expect(existsSync(target)).toBe(false);
+
+      rmSync(sideFile);
+      await expect(copyStateDatabase(source, target)).resolves.toMatchObject({ outcome: 'copied' });
+    },
+  );
+
   it('a database copy refuses when the time limit passes', async () => {
     // More than one step of the backup, so the limit is judged while the copy runs.
     const source = seedSourceDatabase(dir, 5 * 1024 * 1024);

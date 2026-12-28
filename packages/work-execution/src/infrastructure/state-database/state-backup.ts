@@ -174,6 +174,11 @@ function lookUp(filePath: string): Stats | 'unknown' | null {
   }
 }
 
+/** True when a side file has the name one of this database would have, or cannot be looked up. */
+function hasSideFiles(target: string): boolean {
+  return SIDE_SUFFIXES.some((suffix) => lookUp(`${target}${suffix}`) !== null);
+}
+
 function backupFunctionOf(load: () => NodeSqlite | null): NodeSqlite['backup'] | null {
   installSqliteWarningFilter();
   const backup = load()?.backup;
@@ -520,6 +525,9 @@ export async function copyStateDatabase(
     };
   }
   try {
+    // A side file without its database is not this copy's: SQLite would read it into the copy,
+    // and the clean-up of a failed copy would delete it.
+    if (hasSideFiles(target)) return { outcome: 'refused', reason: 'target-exists' };
     const created = createExclusiveFile(target);
     if (created !== null) return { outcome: 'refused', reason: created };
     try {
@@ -533,7 +541,7 @@ export async function copyStateDatabase(
       removeCopyFiles(target);
       return { outcome: 'refused', reason: check.reason };
     }
-    if (SIDE_SUFFIXES.some((suffix) => lookUp(`${target}${suffix}`) !== null)) {
+    if (hasSideFiles(target)) {
       removeCopyFiles(target);
       return { outcome: 'refused', reason: 'check-failed' };
     }
