@@ -351,10 +351,95 @@ function removalGitReadArgv(repoOrWorktreePath: string, gitArgs: readonly string
   return [...REMOVAL_GIT_READ_PREFIX, '-C', repoOrWorktreePath, ...gitArgs];
 }
 
+/** Bounds of the plain-data snapshot of one executor result. */
+const COMMAND_RESULT_SNAPSHOT_LIMITS = Object.freeze({
+  maxDepth: 1,
+  maxKeys: 8,
+  maxArrayLength: 0,
+  maxNodes: 8,
+  maxStringLength: REMOVAL_READ_MAX_BUFFER_BYTES,
+});
+const COMMAND_RESULT_KEYS: ReadonlySet<string> = new Set([
+  'exitCode', 'signal', 'stdout', 'stderr', 'error', 'errorCode', 'commandEnded',
+]);
+const COMMAND_RESULT_ERROR_CODES: ReadonlySet<string> = new Set(['timeout', 'max-buffer', 'spawn-error']);
+
+/** An executor answer that is refused: every caller reads this as unknown. */
+function failedCommandResult(error: string): CommandRunResult {
+  return { signal: null, stdout: '', stderr: '', exitCode: null, error };
+}
+
+/**
+ * Snapshot one executor result once at the boundary and validate its shape.
+ * A Proxy, accessor or wrong primitive is refused without reading any trap or
+ * getter; anything malformed is an unanswered result, never trusted output.
+ */
+function snapshotCommandRunResult(raw: unknown): CommandRunResult {
+  const snap = snapshotPlainData(raw, types.isProxy, COMMAND_RESULT_SNAPSHOT_LIMITS);
+  if (!snap.ok || snap.value === null || typeof snap.value !== 'object' || Array.isArray(snap.value)) {
+    return failedCommandResult('hostile-result');
+  }
+  const record = snap.value as Record<string, unknown>;
+  if (Object.keys(record).some((key) => !COMMAND_RESULT_KEYS.has(key))) {
+    return failedCommandResult('hostile-result');
+  }
+  const exitCode = record['exitCode'];
+  if (exitCode !== null && (typeof exitCode !== 'number' || !Number.isSafeInteger(exitCode))) {
+    return failedCommandResult('hostile-result');
+  }
+  const signal = record['signal'];
+  if (signal !== null && typeof signal !== 'string') {
+    return failedCommandResult('hostile-result');
+  }
+  const stdout = record['stdout'];
+  const stderr = record['stderr'];
+  if (typeof stdout !== 'string' || typeof stderr !== 'string') {
+    return failedCommandResult('hostile-result');
+  }
+  const error = record['error'];
+  if (error !== undefined && typeof error !== 'string') {
+    return failedCommandResult('hostile-result');
+  }
+  const errorCode = record['errorCode'];
+  if (errorCode !== undefined && (typeof errorCode !== 'string' || !COMMAND_RESULT_ERROR_CODES.has(errorCode))) {
+    return failedCommandResult('hostile-result');
+  }
+  const commandEnded = record['commandEnded'];
+  if (commandEnded !== undefined && typeof commandEnded !== 'boolean') {
+    return failedCommandResult('hostile-result');
+  }
+  return {
+    exitCode: exitCode as number | null,
+    signal: signal as string | null,
+    stdout,
+    stderr,
+    ...(error !== undefined ? { error } : {}),
+    ...(errorCode !== undefined ? { errorCode: errorCode as CommandRunResult['errorCode'] } : {}),
+    ...(commandEnded !== undefined ? { commandEnded } : {}),
+  };
+}
+
+/**
+ * One executor whose every result is snapshotted before any caller reads it.
+ * A rejected run is an unanswered result.
+ */
+function snapshottingCommandExecutor(executor: CommandExecutorPort): CommandExecutorPort {
+  return {
+    run: async (argv, options) => {
+      try {
+        return snapshotCommandRunResult(await executor.run(argv, options));
+      } catch {
+        return failedCommandResult('executor-threw');
+      }
+    },
+  };
+}
+
 /**
  * C2': one hardened git read. A thrown executor rejection is answered as an
  * unanswered `CommandRunResult` (`exitCode: null`), which every caller reads
- * as unknown — it never propagates and never embeds stderr.
+ * as unknown — it never propagates and never embeds stderr. The result is
+ * snapshotted once at the boundary before any field is read.
  */
 async function runRemovalGitRead(
   executor: CommandExecutorPort,
@@ -362,12 +447,13 @@ async function runRemovalGitRead(
   gitArgs: readonly string[],
 ): Promise<CommandRunResult> {
   try {
-    return await executor.run(
+    const raw = await executor.run(
       removalGitReadArgv(repoOrWorktreePath, gitArgs),
       { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: REMOVAL_READ_MAX_BUFFER_BYTES },
     );
+    return snapshotCommandRunResult(raw);
   } catch {
-    return { signal: null, stdout: '', stderr: '', exitCode: null, error: 'executor-threw' };
+    return failedCommandResult('executor-threw');
   }
 }
 
@@ -440,13 +526,27 @@ interface ListedWorktreeEntry {
   readonly locked: boolean;
   /** The administrative entry is stale (`prunable <reason>`); never pruned here. */
   readonly prunable: boolean;
+  /** True when the entry carried the `detached` porcelain line. */
+  readonly detached?: boolean;
+}
+
+/** Whether one parsed branch name is non-empty, bounded and free of whitespace/control characters. */
+function isWellFormedListedBranch(branch: string): boolean {
+  if (branch === '' || branch.length > 4096 || /\s/.test(branch)) {
+    return false;
+  }
+  for (let index = 0; index < branch.length; index += 1) {
+    const code = branch.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function isIgnoredPorcelainLine(line: string): boolean {
   return (
     line === 'bare' ||
-    line === 'detached' ||
-    line.startsWith('branch ') ||
     line === 'annotation' ||
     line.startsWith('annotation ')
   );
@@ -459,11 +559,22 @@ function applyPorcelainAttribute(
   if (line.startsWith('HEAD ')) {
     return { ...current, head: line.slice('HEAD '.length).trim() };
   }
-  if (line.startsWith('branch refs/heads/')) {
-    return {
-      ...current,
-      branch: unquotePorcelainPath(line.slice('branch refs/heads/'.length).trim()),
-    };
+  if (line === 'detached') {
+    return { ...current, detached: true };
+  }
+  if (line === 'branch' || line.startsWith('branch ')) {
+    if (!line.startsWith('branch refs/heads/')) {
+      return null;
+    }
+    const rawBranch = line.slice('branch refs/heads/'.length).trim();
+    if (rawBranch === '') {
+      return null;
+    }
+    const branch = unquotePorcelainPath(rawBranch);
+    if (!isWellFormedListedBranch(branch)) {
+      return null;
+    }
+    return { ...current, branch };
   }
   if (line === 'locked' || line.startsWith('locked ')) {
     return { ...current, locked: true };
@@ -502,6 +613,7 @@ export function parseWorktreeList(stdout: string): ListedWorktreeEntry[] | null 
         branch: null,
         locked: false,
         prunable: false,
+        detached: false,
       };
       entries.push(current);
       continue;
@@ -527,7 +639,11 @@ const CHECKOUT_REQUEST_KEYS: ReadonlySet<string> = new Set([
 const CHECKOUT_RECORDED_HOST_KEYS: ReadonlySet<string> = new Set([
   'kind', 'remotePort', 'useFreeSeats', 'host', 'hostName', 'agent', 'model', 'variant',
 ]);
+const CHECKOUT_RECORDED_HOST_REQUIRED: readonly string[] = [
+  'kind', 'remotePort', 'host', 'agent', 'model', 'variant',
+];
 const CHECKOUT_RECORDED_HOST_STRINGS: readonly string[] = ['host', 'hostName', 'agent', 'model', 'variant'];
+const CHECKOUT_LISTED_HEAD_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 /** Resource bounds of the single plain-data snapshot of a checkout request. */
 const CHECKOUT_SNAPSHOT_LIMITS = Object.freeze({
   maxDepth: 4,
@@ -553,11 +669,14 @@ function validCheckoutRecordedHost(value: unknown): boolean {
   if (Object.keys(record).some((key) => !CHECKOUT_RECORDED_HOST_KEYS.has(key))) {
     return false;
   }
+  if (!CHECKOUT_RECORDED_HOST_REQUIRED.every((key) => Object.hasOwn(record, key))) {
+    return false;
+  }
   if (record['kind'] !== 'opencode' && record['kind'] !== 'agy') {
     return false;
   }
   const port = record['remotePort'];
-  if (port !== undefined && port !== null && (typeof port !== 'number' || !Number.isSafeInteger(port))) {
+  if (port !== null && (typeof port !== 'number' || !Number.isSafeInteger(port))) {
     return false;
   }
   if (record['useFreeSeats'] !== undefined && typeof record['useFreeSeats'] !== 'boolean') {
@@ -611,6 +730,33 @@ function snapshotCheckoutRequest(request: unknown): CheckoutExistingBranchWorktr
 /** Whether one listed worktree path names the requested path or its physical form. */
 function checkoutPathMatches(listedPath: string, worktreePath: string, physicalPath: string | null): boolean {
   return listedPath === worktreePath || (physicalPath !== null && listedPath === physicalPath);
+}
+
+/** Whether every parsed worktree entry carries the schema the checkout relies on. */
+function isValidCheckoutWorktreeEntry(entry: ListedWorktreeEntry): boolean {
+  if (typeof entry.path !== 'string' || entry.path === '') {
+    return false;
+  }
+  if (typeof entry.head !== 'string' || !CHECKOUT_LISTED_HEAD_PATTERN.test(entry.head)) {
+    return false;
+  }
+  if (entry.branch === null) {
+    return entry.detached === true;
+  }
+  return typeof entry.branch === 'string' && isWellFormedListedBranch(entry.branch);
+}
+
+/** Whether a resolved path is the clone root itself or lies inside it. */
+function isCloneOrInsideClone(physicalPath: string | null, clonePath: string, physicalClonePath: string | null): boolean {
+  if (physicalPath === null) {
+    return false;
+  }
+  for (const root of [clonePath, physicalClonePath]) {
+    if (root !== null && (physicalPath === root || physicalPath.startsWith(`${root}/`))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** True when the porcelain status carries any line other than the ignored untracked lane artifacts. */
@@ -2442,7 +2588,11 @@ export class WorkspaceAdapter implements WorkspacePort {
     if (run.exitCode === null || run.error !== undefined || run.exitCode !== 0) {
       return null;
     }
-    return parseWorktreeList(run.stdout);
+    const parsed = parseWorktreeList(run.stdout);
+    if (parsed === null || !parsed.every(isValidCheckoutWorktreeEntry)) {
+      return null;
+    }
+    return parsed;
   }
 
   /** Checkout step: one hardened porcelain status read of `worktreePath`. */
@@ -2573,6 +2723,7 @@ export class WorkspaceAdapter implements WorkspacePort {
     } catch {
       return { outcome: 'unknown' };
     }
+    executor = snapshottingCommandExecutor(executor);
     const { clonePath, worktreePath, branch, expectedHead } = valid;
     try {
       const configCheck = await checkCloneConfigTrusted(executor, clonePath, GIT_TIMEOUT_MS);
@@ -2591,6 +2742,10 @@ export class WorkspaceAdapter implements WorkspacePort {
         return { outcome: 'unknown' };
       }
       const physicalWorktreePath = await resolvePhysicalPath(executor, worktreePath, GIT_TIMEOUT_MS);
+      const physicalClonePath = await resolvePhysicalPath(executor, clonePath, GIT_TIMEOUT_MS);
+      if (isCloneOrInsideClone(physicalWorktreePath, clonePath, physicalClonePath)) {
+        return { outcome: 'refused', reason: 'path-exists-other' };
+      }
       const matching = listed.find((entry) =>
         checkoutPathMatches(entry.path, worktreePath, physicalWorktreePath),
       );

@@ -369,6 +369,136 @@ describe('WorkspaceAdapter.checkoutExistingBranchWorktree', () => {
     expect(fs.existsSync(fixture.worktreePath)).toBe(false);
   });
 
+  it('returns unknown without invoking getters or Proxy traps on hostile subprocess results', async () => {
+    const getterFixture = makeFixture();
+    let getterRuns = 0;
+    const throwingGetter = {
+      exitCode: 0,
+      signal: null,
+      stderr: '',
+      get stdout(): string {
+        getterRuns += 1;
+        throw new Error('stdout getter ran');
+      },
+    };
+    getterFixture.recording.overrideWith((argv) =>
+      isGitCall(argv) && gitArgsOf(argv).includes('--verify')
+        ? throwingGetter as unknown as CommandRunResult
+        : undefined,
+    );
+    expect(await getterFixture.adapter.checkoutExistingBranchWorktree(validRequest(getterFixture))).toEqual({
+      outcome: 'unknown',
+    });
+    expect(getterRuns).toBe(0);
+    expect(worktreeAddCalls(getterFixture)).toHaveLength(0);
+    expect(fs.existsSync(getterFixture.worktreePath)).toBe(false);
+
+    const proxyFixture = makeFixture();
+    let trapRuns = 0;
+    const proxyResult = new Proxy(
+      { exitCode: 0, signal: null, stdout: '', stderr: '' },
+      {
+        get(_target, key) {
+          if (key === 'then') {
+            return undefined;
+          }
+          trapRuns += 1;
+          throw new Error('proxy trap ran');
+        },
+      },
+    );
+    proxyFixture.recording.overrideWith((argv) =>
+      isGitCall(argv) && gitArgsOf(argv).includes('--verify')
+        ? proxyResult as unknown as CommandRunResult
+        : undefined,
+    );
+    expect(await proxyFixture.adapter.checkoutExistingBranchWorktree(validRequest(proxyFixture))).toEqual({
+      outcome: 'unknown',
+    });
+    expect(trapRuns).toBe(0);
+    expect(worktreeAddCalls(proxyFixture)).toHaveLength(0);
+    expect(fs.existsSync(proxyFixture.worktreePath)).toBe(false);
+
+    const wrongTypeFixture = makeFixture();
+    wrongTypeFixture.recording.overrideWith((argv) =>
+      isGitCall(argv) && gitArgsOf(argv).includes('--verify')
+        ? { exitCode: 0, signal: null, stdout: 42, stderr: '' } as unknown as CommandRunResult
+        : undefined,
+    );
+    expect(await wrongTypeFixture.adapter.checkoutExistingBranchWorktree(validRequest(wrongTypeFixture))).toEqual({
+      outcome: 'unknown',
+    });
+    expect(worktreeAddCalls(wrongTypeFixture)).toHaveLength(0);
+  });
+
+  it('refuses recordedHost missing required AttemptRunnerRecord fields before routing', async () => {
+    const fixture = makeFixture();
+    const routed: unknown[] = [];
+    const adapter = new WorkspaceAdapter({
+      executorForRecordedHost: (recorded) => {
+        routed.push(recorded);
+        return { ok: true, executor: fixture.recording };
+      },
+    });
+    const malformedHosts: readonly unknown[] = [
+      { kind: 'opencode' },
+      { kind: 'agy', remotePort: null, host: null, agent: null, model: null },
+      { kind: 'opencode', remotePort: 4099, host: 'lane-host', agent: 'lane', model: 'test-model' },
+    ];
+    for (const recordedHost of malformedHosts) {
+      expect(await adapter.checkoutExistingBranchWorktree({
+        ...validRequest(fixture),
+        recordedHost: recordedHost as never,
+      })).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+    }
+    expect(routed).toHaveLength(0);
+    expect(fixture.recording.calls).toHaveLength(0);
+  });
+
+  it('returns unknown when a worktree list entry is missing HEAD or branch or has a malformed branch line', async () => {
+    const listBuilders: readonly ((fixture: Fixture) => string)[] = [
+      (fixture) =>
+        `worktree ${fixture.clonePath}\nHEAD ${fixture.head}\nbranch refs/heads/main\n\n` +
+        `worktree ${fixture.worktreePath}\nbranch refs/heads/${BRANCH}\n`,
+      (fixture) =>
+        `worktree ${fixture.clonePath}\nHEAD ${fixture.head}\nbranch refs/heads/main\n\n` +
+        `worktree ${fixture.worktreePath}\nHEAD ${fixture.head}\n`,
+      (fixture) =>
+        `worktree ${fixture.clonePath}\nHEAD ${fixture.head}\nbranch refs/heads/main\n\n` +
+        `worktree ${fixture.worktreePath}\nHEAD ${fixture.head}\nbranch refs/remotes/origin/${BRANCH}\n`,
+    ];
+    for (const buildList of listBuilders) {
+      const fixture = makeFixture();
+      git(fixture.clonePath, ['worktree', 'add', '-q', fixture.worktreePath, BRANCH]);
+      const output = buildList(fixture);
+      fixture.recording.overrideWith((argv) =>
+        isGitCall(argv) && gitArgsOf(argv).includes('list')
+          ? { signal: null, stdout: output, stderr: '', exitCode: 0 }
+          : undefined,
+      );
+      expect(await fixture.adapter.checkoutExistingBranchWorktree(validRequest(fixture))).toEqual({
+        outcome: 'unknown',
+      });
+      expect(worktreeAddCalls(fixture)).toHaveLength(0);
+    }
+  });
+
+  it('refuses path-exists-other when a symlinked worktreePath resolves to the clone itself', async () => {
+    const fixture = makeFixture();
+    git(fixture.clonePath, ['checkout', '-q', BRANCH]);
+    const linkPath = path.join(fixture.root, 'clone-link');
+    fs.symlinkSync(fixture.clonePath, linkPath, 'dir');
+
+    const result = await fixture.adapter.checkoutExistingBranchWorktree({
+      ...validRequest(fixture),
+      worktreePath: linkPath,
+    });
+    expect(result).toEqual({ outcome: 'refused', reason: 'path-exists-other' });
+    expect(worktreeAddCalls(fixture)).toHaveLength(0);
+    expect(git(fixture.clonePath, ['rev-parse', '--abbrev-ref', 'HEAD'])).toBe(BRANCH);
+    expect(fs.lstatSync(linkPath).isSymbolicLink()).toBe(true);
+  });
+
   it('refuses an untrusted clone configuration before any other command', async () => {
     const fixture = makeFixture();
     git(fixture.clonePath, ['config', '--local', 'core.hooksPath', '/some/hooks']);
