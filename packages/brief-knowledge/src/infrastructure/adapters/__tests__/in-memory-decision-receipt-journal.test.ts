@@ -320,6 +320,44 @@ describe("InMemoryDecisionReceiptJournalAdapter", () => {
       expect(await adapter.monthSpendUsd(new Date("2026-10-15T00:00:00Z"))).toBe(0.6);
       expect(await adapter.monthSpendUsd(now)).toBe(0.9);
     });
+
+    it("totals the same month spend over many reservations", async () => {
+      const previousNow = now;
+      try {
+        advanceTo("2026-10-15T00:00:00.000Z");
+        const adapter = makeAdapter();
+        const october: string[] = [];
+        for (let i = 0; i < 10; i += 1) {
+          october.push(await reserveOk(adapter, { assumedCostUsd: 1, monthlyBudgetUsd: 1000 }));
+        }
+        // Four settle in October (2 + 3 + 4 + 5 = 14); five stay open (assumed 1 each = 5);
+        // the tenth settles in November, so October keeps its assumed 1.
+        for (let i = 0; i < 4; i += 1) {
+          await adapter.settle(october[i]!, receipt({ contextRef: `oct-${i}`, costUsd: i + 2 }));
+        }
+        expect(await adapter.monthSpendUsd(new Date("2026-10-20T00:00:00Z"))).toBe(20);
+        expect(await adapter.monthSpendUsd(new Date("2026-10-20T00:00:00Z"))).toBe(20);
+
+        advanceTo("2026-11-15T00:00:00.000Z");
+        // Settling an October reservation in November adds its cost to neither month.
+        await adapter.settle(october[9]!, receipt({ contextRef: "oct-late", costUsd: 100 }));
+        const november: string[] = [];
+        for (let i = 0; i < 8; i += 1) {
+          november.push(await reserveOk(adapter, { assumedCostUsd: 5, monthlyBudgetUsd: 1000 }));
+        }
+        // Three settle in November (6 + 7 + 8 = 21); five stay open (assumed 5 each = 25).
+        for (let i = 0; i < 3; i += 1) {
+          await adapter.settle(november[i]!, receipt({ contextRef: `nov-${i}`, costUsd: i + 6 }));
+        }
+        expect(await adapter.monthSpendUsd(new Date("2026-10-20T00:00:00Z"))).toBe(20);
+        // November: 21 + 25 = 46; the late 100 belongs to neither month.
+        expect(await adapter.monthSpendUsd(new Date("2026-11-20T00:00:00Z"))).toBe(46);
+        expect(await adapter.monthSpendUsd(new Date("2026-11-20T00:00:00Z"))).toBe(46);
+        expect(await adapter.monthSpendUsd(new Date("2026-09-20T00:00:00Z"))).toBe(0);
+      } finally {
+        now = previousNow;
+      }
+    });
   });
 
   // ------------------------------------------------------------------
@@ -368,6 +406,22 @@ describe("InMemoryDecisionReceiptJournalAdapter", () => {
       expect(await adapter.monthSpendUsd(now)).toBe(spend);
       const snapshot = await adapter.readJournal({ consumer: KNOWLEDGE_RANKING_CONSUMER });
       expect(snapshot.receipts).toEqual([]);
+    });
+
+    it("refuses a second settle and an unknown reservation", async () => {
+      const adapter = makeAdapter();
+      const id = await reserveOk(adapter, { assumedCostUsd: 0.4 });
+      await adapter.settle(id, receipt({ costUsd: 0.4 }));
+      const before = await journalState(adapter);
+      await expect(adapter.settle(id, receipt({ costUsd: 0.9 }))).rejects.toThrow(
+        `InMemoryDecisionReceiptJournalAdapter reservation ${id} is already settled`,
+      );
+      await expect(
+        adapter.settle("no-such-reservation", receipt({ costUsd: 0.9 })),
+      ).rejects.toThrow(
+        "InMemoryDecisionReceiptJournalAdapter cannot settle unknown reservation no-such-reservation",
+      );
+      expect(await journalState(adapter)).toEqual(before);
     });
   });
 
@@ -461,6 +515,92 @@ describe("InMemoryDecisionReceiptJournalAdapter", () => {
           adapter.settle("some-id", badReceipt as unknown as Parameters<typeof adapter.settle>[1]),
         ).rejects.toThrow("requires a receipt for reservation some-id");
       }
+    });
+
+    it("refuses an unusable provider, model or request id and leaves the reservation open", async () => {
+      const adapter = makeAdapter();
+      const id = await reserveOk(adapter);
+      const before = await journalState(adapter);
+      const probe: Probe = { calls: 0 };
+      const asReceipt = (value: unknown): DecisionCallReceipt =>
+        value as unknown as DecisionCallReceipt;
+      const RECEIPT_REFUSED = "refuses a receipt that is not plain data";
+      const namedBad = [undefined, null, "", "   ", 42, true];
+      const nonScalarBad = [[], {}];
+
+      for (const field of ["provider", "model"] as const) {
+        for (const bad of namedBad) {
+          await expect(
+            adapter.settle(id, receipt({ [field]: bad })),
+          ).rejects.toThrow(
+            `InMemoryDecisionReceiptJournalAdapter requires a non-empty ${field}`,
+          );
+        }
+        for (const bad of nonScalarBad) {
+          await expect(
+            adapter.settle(id, receipt({ [field]: bad })),
+          ).rejects.toThrow(RECEIPT_REFUSED);
+        }
+      }
+      for (const bad of namedBad.slice(1)) {
+        await expect(
+          adapter.settle(id, receipt({ requestId: bad })),
+        ).rejects.toThrow(
+          "InMemoryDecisionReceiptJournalAdapter requires a non-empty requestId",
+        );
+      }
+      for (const bad of nonScalarBad) {
+        await expect(
+          adapter.settle(id, receipt({ requestId: bad })),
+        ).rejects.toThrow(RECEIPT_REFUSED);
+      }
+
+      // The checks run before the reservation is looked up.
+      await expect(
+        adapter.settle("unknown-id", receipt({ model: "   " })),
+      ).rejects.toThrow("InMemoryDecisionReceiptJournalAdapter requires a non-empty model");
+
+      // The existing snapshot screening still refuses hostile shapes without running code.
+      for (const field of ["provider", "model", "requestId"]) {
+        await expect(
+          adapter.settle(id, asReceipt(withAccessor(receipt(), field, probe))),
+        ).rejects.toThrow(RECEIPT_REFUSED);
+      }
+      await expect(
+        adapter.settle(id, asReceipt(spiedProxy(receipt(), probe))),
+      ).rejects.toThrow(RECEIPT_REFUSED);
+      for (const bad of [holey(), { length: 1_000_000 }]) {
+        for (const field of ARRAY_FIELDS) {
+          await expect(
+            adapter.settle(id, receipt({ [field]: bad })),
+          ).rejects.toThrow(RECEIPT_REFUSED);
+        }
+      }
+      for (const bad of [null, undefined, 42, true, "entry-a"]) {
+        for (const field of ARRAY_FIELDS) {
+          await expect(
+            adapter.settle(id, receipt({ [field]: bad })),
+          ).rejects.toThrow(
+            `InMemoryDecisionReceiptJournalAdapter requires ${field} to be an array of strings`,
+          );
+        }
+      }
+      for (const key of POLLUTION_KEYS) {
+        await expect(
+          adapter.settle(id, asReceipt(withOwnKey(receipt(), key, { polluted: true }))),
+        ).rejects.toThrow(RECEIPT_REFUSED);
+      }
+      expect(probe.calls).toBe(0);
+      expect(await journalState(adapter)).toEqual(before);
+
+      // The reservation stayed open: a clean receipt with a requestId settles it.
+      await adapter.settle(id, receipt({ provider: "p", model: "m", requestId: "r" }));
+      const snapshot = await adapter.readJournal({ consumer: KNOWLEDGE_RANKING_CONSUMER });
+      expect(snapshot.receipts).toHaveLength(1);
+      expect(snapshot.receipts[0]?.provider).toBe("p");
+      expect(snapshot.receipts[0]?.model).toBe("m");
+      expect(snapshot.receipts[0]?.requestId).toBe("r");
+      expectPrototypeClean();
     });
 
     it("settle refuses empty, over-length, and secret-shaped contextRef, consumer, and unknownReason", async () => {
