@@ -113,6 +113,21 @@ function isTerminalRunState(state: LaneRunStateValue): boolean {
 }
 
 /**
+ * SEATHLTH-8: the request's avoided hosts, or `null` when there is none to
+ * honour. A value that is not an array, one over 64 entries, or one with a
+ * blank or non-string entry is ignored whole — the choice is as before.
+ */
+function sanitizedAvoidHosts(value: readonly string[] | undefined): readonly string[] | null {
+  if (!Array.isArray(value) || value.length > 64) {
+    return null;
+  }
+  if (value.some((entry) => typeof entry !== 'string' || entry.trim().length === 0)) {
+    return null;
+  }
+  return value;
+}
+
+/**
  * FANOUT-5a: the capacity slots a run holds: one per held reservation of its
  * attempts, and never less than one. A run that holds no reservation (a
  * record-parked run the journal has moved past, or a run mid-resume) still
@@ -232,12 +247,51 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
     if (availableHosts.length === 0) {
       return { outcome: 'no-capacity' };
     }
+    return this.reserveAmongAllowed(request, availableHosts);
+  }
+
+  /**
+   * SEATHLTH-8: the reserve among the hosts that passed every rule. A seat
+   * marked on only some hosts is still chosen, so the hosts left are split
+   * into those not avoided and those avoided: both groups non-empty, the
+   * reserve runs among the unmarked ones first and only when that cannot
+   * reserve (`no-capacity`, a `no-free-slot` included) once more among the
+   * avoided ones, with a new reservation id. Any other answer, and one empty
+   * group, is one call with the hosts left, exactly as before. The re-check
+   * after a reservation stays the same for both tries.
+   */
+  private async reserveAmongAllowed(
+    request: LaneRunFirstReservationRequest,
+    availableHosts: readonly ReserveExecutionCapacityCandidateHost[],
+  ): Promise<LaneRunFirstReservationResult> {
+    const avoided = sanitizedAvoidHosts(request.avoidHosts);
+    if (avoided === null) {
+      return this.reserveOnce(request, availableHosts);
+    }
+    const avoidedNames = new Set(avoided);
+    const unmarked = availableHosts.filter((host) => !avoidedNames.has(host.name));
+    const marked = availableHosts.filter((host) => avoidedNames.has(host.name));
+    if (unmarked.length === 0 || marked.length === 0) {
+      return this.reserveOnce(request, availableHosts);
+    }
+    const preferred = await this.reserveOnce(request, unmarked);
+    if (preferred.outcome !== 'no-capacity') {
+      return preferred;
+    }
+    return this.reserveOnce(request, marked);
+  }
+
+  /** One reserve call among these hosts, then the post-reservation re-check (K7-5b fix round 2). */
+  private async reserveOnce(
+    request: LaneRunFirstReservationRequest,
+    candidateHosts: readonly ReserveExecutionCapacityCandidateHost[],
+  ): Promise<LaneRunFirstReservationResult> {
     const reserved = await this.options.reserve.reserveExecutionCapacity({
       reservationId: this.options.newReservationId(),
       attemptId: request.attemptId,
       workOrderId: request.workOrderId,
       seatTool: request.seatTool,
-      candidateHosts: availableHosts,
+      candidateHosts,
       nowIso: request.nowIso,
     });
     if (reserved.outcome === 'reserved') {
