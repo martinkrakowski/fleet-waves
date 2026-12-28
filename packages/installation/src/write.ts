@@ -5,6 +5,7 @@
  * never written: it is not a file field (D4).
  */
 
+import { ALERTS_POLICY_KEYS } from './alerts-policy.js';
 import { copyDecisions } from './decision-consumers.js';
 import {
   AGY_ACKNOWLEDGEMENT_KEYS,
@@ -63,6 +64,7 @@ import { isPlainRecord, readOwnDataProperty } from './policy-read.js';
 import type {
   AgyAcknowledgement,
   AgyGuardSection,
+  AlertsPolicy,
   AutoMergePolicy,
   BoardPolicySection,
   ChainsSection,
@@ -265,6 +267,7 @@ function serializePolicy(policy: PolicySection): Record<string, unknown> {
     daemon: (daemon) => serializeByKeys(daemon as MergeDaemonSection, POLICY_DAEMON_KEYS),
     unitSize: (unitSize) => serializeUnitSize(unitSize as UnitSizePolicy),
     dispatch: (dispatch) => serializeByKeys(dispatch as DispatchPolicy, DISPATCH_POLICY_KEYS),
+    alerts: (alerts) => serializeByKeys(alerts as AlertsPolicy, ALERTS_POLICY_KEYS),
   });
 }
 
