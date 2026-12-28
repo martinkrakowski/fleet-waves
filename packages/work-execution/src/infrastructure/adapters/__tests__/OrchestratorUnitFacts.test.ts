@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promises as fs, renameSync, symlinkSync } from 'node:fs';
 import * as os from 'node:os';
@@ -388,6 +389,51 @@ describe('readUnitFacts', () => {
       sha256: sha256Of,
     });
     expect(nul.units[0]!.title).toBe(null);
+  });
+
+  it('reads a blank dependency or owned list as unknown, never as none', async () => {
+    const read = async (notes: string) => {
+      await writeBriefs('lane-a', DISPATCH, notes);
+      const facts = await readUnitFacts({
+        dir: root, lanes: [laneOf({ lane: 'lane-a' }), laneOf({ lane: 'lane-b' })], approvedOrders: [], openPullRequestFiles: [], sha256: sha256Of,
+      });
+      return facts.units[0]!;
+    };
+    for (const blank of ['', ' ', ',', ' , ,']) {
+      const unit = await read(notesText({ depends: blank, owned: blank }));
+      expect(unit.dependenciesMerged).toBe(null);
+      expect(unit.pathsFree).toBe(null);
+    }
+    expect((await read('DEPENDS: none\nDEPENDS:\n')).dependenciesMerged).toBe(null);
+    expect((await read('DEPENDS: none\nOWNED: packages/a\n'))).toMatchObject({ dependenciesMerged: true, pathsFree: true });
+    // CR and CRLF endings hide no line.
+    expect((await read('DEPENDS: lane-b\r\nDEPENDS: none\n')).dependenciesMerged).toBe(false);
+    expect((await read('OWNED: packages/a\rOWNED: packages/b\n')).pathsFree).toBe(null);
+  });
+
+  it('reads an owned folder with a trailing slash as that folder', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ owned: 'packages/a/' }));
+    const facts = await readUnitFacts({
+      dir: root, lanes: [laneOf({ lane: 'lane-a' })], approvedOrders: [], openPullRequestFiles: ['packages/a/x.ts'], sha256: sha256Of,
+    });
+    expect(facts.units[0]!.pathsFree).toBe(false);
+  });
+
+  it('reads a receipt with a malformed hash as unknown', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ depends: 'none' }));
+    const good = 'a'.repeat(64);
+    for (const [brief, notes, expected] of [['x', good, null], [good, 'A'.repeat(64), null], [good, good, false]] as const) {
+      await receiptFor('lane-a', ['Lane: lane-a', 'Verdict: PASS', `Brief-SHA256: ${brief}`, `Notes-SHA256: ${notes}`]);
+      const facts = await readUnitFacts({ ...EMPTY_INPUT, dir: root, lanes: [laneOf({ lane: 'lane-a' })], sha256: sha256Of });
+      expect(facts.units[0]!.reviewed).toBe(expected);
+    }
+  });
+
+  it('refuses a named pipe without waiting for a writer', async () => {
+    await writeBriefs('lane-a', DISPATCH, null);
+    execFileSync('mkfifo', [path.join(root, 'briefs', 'lane-a.notes.md')]);
+    const facts = await readUnitFacts({ ...EMPTY_INPUT, dir: root, lanes: [laneOf({ lane: 'lane-a' })], sha256: sha256Of });
+    expect(facts.units[0]).toMatchObject({ briefFiles: null, dependenciesMerged: null });
   });
 
   it('ignores unknown and reserved notes keys and refuses them in a receipt', async () => {

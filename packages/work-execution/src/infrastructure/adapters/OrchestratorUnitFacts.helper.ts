@@ -50,6 +50,8 @@ const MAX_FILE_BYTES = 65_536;
 const MAX_DAY_STATE_BYTES = 8_192;
 const MAX_DIR_ENTRIES = 65_536;
 const HEX64 = /^[0-9a-f]{64}$/;
+/** Every line ending counts, so a file with CR endings cannot hide a line. */
+const LINE_END = /\r\n|\r|\n/;
 const NOTES_KEY_LINE = /^([A-Z][A-Z_]*):(.*)$/;
 const TIER_VALUES: ReadonlyMap<string, '0' | '1' | '2'> = new Map([['0', '0'], ['1', '1'], ['2', '2']]);
 /** Linux descriptor paths: the only way to address a directory through its own open handle. */
@@ -264,14 +266,21 @@ async function listBriefNames(base: string): Promise<readonly string[] | null> {
   return names;
 }
 
+/** The trimmed items of a comma separated line, or null when it names nothing: a blank list is unknown, not `none`. */
+function listItems(value: string): string[] | null {
+  const items = value.split(',').map((item) => item.trim()).filter((item) => item !== '');
+  return items.length === 0 ? null : items;
+}
+
 /** Only the four declared keys are read; every other line, unknown or reserved, is ignored. */
 function parseNotesFacts(text: string): NotesFacts {
   const facts: NotesFacts = { title: null, tierText: null, tierKnown: false, depends: [], owned: null, ownedKnown: false };
   let titleSeen = false;
   let tierSeen = false;
   let dependsSeen = false;
+  let dependsBlank = false;
   const depends: string[] = [];
-  for (const line of text.split('\n')) {
+  for (const line of text.split(LINE_END)) {
     const match = NOTES_KEY_LINE.exec(line);
     if (match === null) continue;
     const key = match[1] as string;
@@ -285,15 +294,17 @@ function parseNotesFacts(text: string): NotesFacts {
       else facts.tierText = value;
       tierSeen = true;
     } else if (key === 'DEPENDS') {
-      depends.push(...value.split(',').map((item) => item.trim()).filter((item) => item !== ''));
+      const items = listItems(value);
+      if (items === null) dependsBlank = true;
+      else depends.push(...items);
       dependsSeen = true;
     } else if (key === 'OWNED') {
       if (facts.ownedKnown) facts.owned = null;
-      else facts.owned = value.split(',').map((item) => item.trim()).filter((item) => item !== '');
+      else facts.owned = listItems(value)?.map((item) => item.replace(/\/+$/, '')) ?? null;
       facts.ownedKnown = true;
     }
   }
-  facts.depends = dependsSeen ? depends : null;
+  facts.depends = dependsSeen && !dependsBlank ? depends : null;
   facts.tierKnown = tierSeen && facts.tierText !== null;
   return facts;
 }
@@ -305,7 +316,7 @@ function parseReceiptLines(text: string): ReceiptLines {
   let verdictSeen = false;
   let briefSeen = false;
   let notesSeen = false;
-  for (const raw of text.split('\n')) {
+  for (const raw of text.split(LINE_END)) {
     if (raw.trim() === '') continue;
     const match = /^([A-Za-z0-9-]+):(.*)$/.exec(raw);
     if (match === null) {
@@ -331,7 +342,7 @@ function parseReceiptLines(text: string): ReceiptLines {
       break;
     }
   }
-  if (!laneSeen || !verdictSeen || !briefSeen || !notesSeen) lines.wellFormed = false;
+  if (!laneSeen || !verdictSeen || lines.briefSha === null || lines.notesSha === null) lines.wellFormed = false;
   return lines;
 }
 
