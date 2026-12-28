@@ -1023,6 +1023,350 @@ describe('GhForgeMergeReadAdapter.readForgeMerge', () => {
 
     expect(result).toMatchObject({ outcome: 'ok', baseRef: 'chain/example' });
   });
+
+  it('refuses a read that needs more than the page cap', async () => {
+    const calls: string[][] = [];
+    const runGh = async (args: readonly string[]) => {
+      calls.push([...args]);
+      return {
+        exitCode: 0,
+        stdout: page({
+          contextsNodes: [checkRun('gate', 'SUCCESS')],
+          contextsHasNextPage: true,
+          contextsEndCursor: `c${calls.length}`,
+        }),
+        stderr: '',
+      };
+    };
+    const result = await makeAdapter({ runGh }).readForgeMerge({
+      ...BASE_REQUEST,
+      requiredContexts: ['gate'],
+    });
+
+    expect(result).toEqual({
+      outcome: 'unavailable',
+      code: 'unknown',
+      reason: 'the forge read exceeded the page cap',
+    });
+    expect(calls).toHaveLength(50);
+    expect(calls[49]).toContain('contextsAfter=c49');
+  });
+
+  it('refuses a repeated or missing cursor', async () => {
+    const repeatedContextsCalls: string[][] = [];
+    const repeatedContextsPage = page({
+      contextsNodes: [checkRun('gate', 'SUCCESS')],
+      contextsHasNextPage: true,
+      contextsEndCursor: 'c1',
+    });
+    const repeatedContextsRunGh = async (args: readonly string[]) => {
+      repeatedContextsCalls.push([...args]);
+      return { exitCode: 0, stdout: repeatedContextsPage, stderr: '' };
+    };
+    const repeatedContextsResult = await makeAdapter({ runGh: repeatedContextsRunGh }).readForgeMerge({
+      ...BASE_REQUEST,
+      requiredContexts: ['gate'],
+    });
+    expect(repeatedContextsCalls).toHaveLength(2);
+    expect(repeatedContextsCalls[1]).toContain('contextsAfter=c1');
+    expect(repeatedContextsResult).toEqual({
+      outcome: 'unavailable',
+      code: 'unknown',
+      reason: 'a connection cursor repeated',
+    });
+
+    const missingContextsCalls: string[][] = [];
+    const missingContextsRunGh = async (args: readonly string[]) => {
+      missingContextsCalls.push([...args]);
+      return {
+        exitCode: 0,
+        stdout: page({ contextsHasNextPage: true, contextsEndCursor: null }),
+        stderr: '',
+      };
+    };
+    const missingContextsResult = await makeAdapter({ runGh: missingContextsRunGh }).readForgeMerge(BASE_REQUEST);
+    expect(missingContextsResult).toEqual({
+      outcome: 'unavailable',
+      code: 'unknown',
+      reason: 'pageInfo hasNextPage is true but endCursor is null',
+    });
+    expect(missingContextsCalls).toHaveLength(1);
+
+    const repeatedThreadsCalls: string[][] = [];
+    const repeatedThreadsPage = page({
+      contextsNodes: [checkRun('gate', 'SUCCESS')],
+      threadsNodes: [openThread],
+      threadsHasNextPage: true,
+      threadsEndCursor: 't1',
+    });
+    const repeatedThreadsRunGh = async (args: readonly string[]) => {
+      repeatedThreadsCalls.push([...args]);
+      return { exitCode: 0, stdout: repeatedThreadsPage, stderr: '' };
+    };
+    const repeatedThreadsResult = await makeAdapter({ runGh: repeatedThreadsRunGh }).readForgeMerge({
+      ...BASE_REQUEST,
+      requiredContexts: ['gate'],
+    });
+    expect(repeatedThreadsCalls).toHaveLength(2);
+    expect(repeatedThreadsCalls[1]).toContain('threadsAfter=t1');
+    expect(repeatedThreadsResult).toEqual({
+      outcome: 'unavailable',
+      code: 'unknown',
+      reason: 'a connection cursor repeated',
+    });
+
+    const missingThreadsCalls: string[][] = [];
+    const missingThreadsRunGh = async (args: readonly string[]) => {
+      missingThreadsCalls.push([...args]);
+      return {
+        exitCode: 0,
+        stdout: page({
+          contextsNodes: [checkRun('gate', 'SUCCESS')],
+          threadsHasNextPage: true,
+          threadsEndCursor: null,
+        }),
+        stderr: '',
+      };
+    };
+    const missingThreadsResult = await makeAdapter({ runGh: missingThreadsRunGh }).readForgeMerge({
+      ...BASE_REQUEST,
+      requiredContexts: ['gate'],
+    });
+    expect(missingThreadsResult).toEqual({
+      outcome: 'unavailable',
+      code: 'unknown',
+      reason: 'pageInfo hasNextPage is true but endCursor is null',
+    });
+    expect(missingThreadsCalls).toHaveLength(1);
+  });
+
+  it('still reads two connections of different lengths', async () => {
+    const page1 = page({
+      contextsNodes: [checkRun('gate', 'SUCCESS')],
+      contextsHasNextPage: true,
+      contextsEndCursor: 'c1',
+      threadsNodes: Array.from({ length: 100 }, () => openThread),
+      threadsHasNextPage: true,
+      threadsEndCursor: 't1',
+    });
+    const page2 = page({
+      contextsNodes: [statusContext('premerge', 'SUCCESS', 'poster')],
+      contextsHasNextPage: true,
+      contextsEndCursor: 'c2',
+      threadsNodes: Array.from({ length: 50 }, () => openThread),
+    });
+    const page3 = page({
+      contextsNodes: [statusContext('extra', 'SUCCESS')],
+      threadsNodes: Array.from({ length: 100 }, () => openThread),
+      threadsHasNextPage: true,
+      threadsEndCursor: 't1',
+    });
+    const responses = [page1, page2, page3];
+    const calls: string[][] = [];
+    const runGh = async (args: readonly string[]) => {
+      calls.push([...args]);
+      return { exitCode: 0, stdout: responses.shift() ?? '', stderr: '' };
+    };
+
+    const result = await makeAdapter({ runGh }).readForgeMerge({
+      ...BASE_REQUEST,
+      requiredContexts: ['gate', 'premerge'],
+      posterLogin: 'poster',
+    });
+
+    expect(calls).toHaveLength(3);
+    expect(calls[1]).toContain('contextsAfter=c1');
+    expect(calls[1]).toContain('threadsAfter=t1');
+    expect(calls[2]).toContain('contextsAfter=c2');
+    expect(calls[2]).not.toContain('threadsAfter=t1');
+    expect(result).toMatchObject({
+      outcome: 'ok',
+      unresolvedThreads: 150,
+      contexts: [
+        { name: 'gate', state: 'SUCCESS', isGreen: true },
+        { name: 'premerge', state: 'SUCCESS', isGreen: true },
+      ],
+    });
+  });
+
+  it('refuses output over the existing byte bound as the existing forge-error', async () => {
+    const overBound = JSON.stringify({ data: { repository: { pullRequest: {} } } }) + ' '.repeat(1_048_576);
+    const { calls, runGh } = makeRunGh({ exitCode: 0, stdout: overBound, stderr: '' });
+    const result = await makeAdapter({ runGh }).readForgeMerge(BASE_REQUEST);
+
+    expect(result).toEqual({
+      outcome: 'unavailable',
+      code: 'forge-error',
+      reason: 'gh api graphql output too large',
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it.each([
+    ['text that does not parse', 'not-json'],
+    ['a missing field', JSON.stringify({ data: { repository: { pullRequest: { headRefOid: VALID_SHA } } } })],
+    ['a null payload', 'null'],
+    ['a wrong type', page({ state: 123 as unknown as string })],
+  ])('refuses %s as the existing unreadable result', async (_label, stdout) => {
+    const { calls, runGh } = makeRunGh({ exitCode: 0, stdout, stderr: '' });
+    const result = await makeAdapter({ runGh }).readForgeMerge(BASE_REQUEST);
+
+    expect(result).toEqual({
+      outcome: 'unavailable',
+      code: 'unreadable',
+      reason: 'gh api graphql returned an unreadable answer',
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('refuses a null cursor on a page with a next page as unavailable unknown', async () => {
+    const { calls, runGh } = makeRunGh({
+      exitCode: 0,
+      stdout: page({ contextsHasNextPage: true, contextsEndCursor: null }),
+      stderr: '',
+    });
+    const result = await makeAdapter({ runGh }).readForgeMerge(BASE_REQUEST);
+
+    expect(result).toEqual({
+      outcome: 'unavailable',
+      code: 'unknown',
+      reason: 'pageInfo hasNextPage is true but endCursor is null',
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('ignores unknown keys as the existing reader does, keeping the read ok', async () => {
+    const payload = JSON.stringify({
+      extraTop: { ignored: true },
+      data: {
+        extraData: true,
+        repository: {
+          extraRepository: 'ignored',
+          pullRequest: {
+            extraPullRequest: [1, 2],
+            state: 'OPEN',
+            headRefOid: VALID_SHA,
+            mergeStateStatus: 'CLEAN',
+            baseRefName: 'main',
+            mergedAt: null,
+            mergeCommit: null,
+            statusCheckRollup: {
+              contexts: {
+                pageInfo: { hasNextPage: false, endCursor: null, extraPageInfo: 1 },
+                nodes: [checkRun('gate', 'SUCCESS')],
+                extraContexts: true,
+              },
+            },
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null, extra: 1 },
+              nodes: [],
+              extraThreads: true,
+            },
+          },
+        },
+      },
+    });
+    const { runGh } = makeRunGh({ exitCode: 0, stdout: payload, stderr: '' });
+    const result = await makeAdapter({ runGh }).readForgeMerge({
+      ...BASE_REQUEST,
+      requiredContexts: ['gate'],
+    });
+
+    expect(result).toMatchObject({
+      outcome: 'ok',
+      prState: 'open',
+      liveHeadSha: VALID_SHA,
+      contexts: [{ name: 'gate', state: 'SUCCESS', isGreen: true }],
+      unresolvedThreads: 0,
+    });
+  });
+
+  it('ignores reserved keys as unknown keys without polluting prototypes or refusing the read', async () => {
+    const reserved =
+      '"__proto__":{"polluted":true},"constructor":{"prototype":{"polluted":true}},"prototype":{"polluted":true},';
+    const base = page({ contextsNodes: [checkRun('gate', 'SUCCESS')] });
+    const payload = base
+      .replace('{"data":', `{${reserved}"data":`)
+      .replace('"pullRequest":{', `"pullRequest":{${reserved}`);
+    const { runGh } = makeRunGh({ exitCode: 0, stdout: payload, stderr: '' });
+    const result = await makeAdapter({ runGh }).readForgeMerge({
+      ...BASE_REQUEST,
+      requiredContexts: ['gate'],
+    });
+
+    expect(result).toMatchObject({
+      outcome: 'ok',
+      liveHeadSha: VALID_SHA,
+      contexts: [{ name: 'gate', state: 'SUCCESS', isGreen: true }],
+    });
+    expect(Object.prototype).not.toHaveProperty('polluted');
+  });
+
+  it('refuses an array-like object where contexts nodes is declared an array as unreadable', async () => {
+    const payload = JSON.stringify({
+      data: {
+        repository: {
+          pullRequest: {
+            state: 'OPEN',
+            headRefOid: VALID_SHA,
+            mergeStateStatus: 'CLEAN',
+            baseRefName: 'main',
+            mergedAt: null,
+            mergeCommit: null,
+            statusCheckRollup: {
+              contexts: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: { 0: checkRun('gate', 'SUCCESS'), length: 1 },
+              },
+            },
+            reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          },
+        },
+      },
+    });
+    const { runGh } = makeRunGh({ exitCode: 0, stdout: payload, stderr: '' });
+    const result = await makeAdapter({ runGh }).readForgeMerge(BASE_REQUEST);
+
+    expect(result).toEqual({
+      outcome: 'unavailable',
+      code: 'unreadable',
+      reason: 'gh api graphql returned an unreadable contexts page',
+    });
+  });
+
+  it('treats an array-like object where threads nodes is declared an array as unknown thread count', async () => {
+    const payload = JSON.stringify({
+      data: {
+        repository: {
+          pullRequest: {
+            state: 'OPEN',
+            headRefOid: VALID_SHA,
+            mergeStateStatus: 'CLEAN',
+            baseRefName: 'main',
+            mergedAt: null,
+            mergeCommit: null,
+            statusCheckRollup: {
+              contexts: {
+                pageInfo: { hasNextPage: false, endCursor: null },
+                nodes: [checkRun('gate', 'SUCCESS')],
+              },
+            },
+            reviewThreads: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: { 0: openThread, length: 1 },
+            },
+          },
+        },
+      },
+    });
+    const { runGh } = makeRunGh({ exitCode: 0, stdout: payload, stderr: '' });
+    const result = await makeAdapter({ runGh }).readForgeMerge({
+      ...BASE_REQUEST,
+      requiredContexts: ['gate'],
+    });
+
+    expect(result).toMatchObject({ outcome: 'ok', unresolvedThreads: 'unknown' });
+  });
 });
 
 describe('GhForgeMergeReadAdapter.isConfigured', () => {
