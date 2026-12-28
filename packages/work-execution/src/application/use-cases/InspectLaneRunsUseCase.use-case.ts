@@ -14,6 +14,7 @@ import type {
   InspectLaneRunsPort,
   InspectLaneRunsRequest,
   InspectLaneRunsResult,
+  LaneRunFollowUpsView,
   LaneRunSeatEscalationView,
   LaneRunStatusView,
   StaleApprovedWorkOrderView,
@@ -36,6 +37,7 @@ import type { LaneRunLeaseRecord, LaneRunRecord } from '../../domain/lane-run-re
 import type { AttemptRecord, CapacityReservationRecord } from '../../domain/execution-records.js';
 import type { LaneRunParkFindingView } from '../../domain/park-findings-view.js';
 import { boundedFindingsView, causingParkFindingsView } from '../../domain/park-findings-view.js';
+import { runFollowUpsOf } from './advance-lane-run/run-follow-ups.js';
 import { gatingViewOf } from './gate-progress.js';
 import { ambiguousGateParkDetail } from './run-journal-reads.js';
 import { decideStoredReviewOutcome } from '../../domain/stored-review-outcome.js';
@@ -92,7 +94,9 @@ export interface InspectLaneRunsDependencies {
   readonly driverLease: Pick<ConductorDriverLeasePort, 'read'>;
   /** Read the parked head's latest code-review receipt (GB2); optional so unwired callers keep today's shape. */
   readonly attemptRepo?: Pick<AttemptRepositoryPort, 'findAttemptById'>;
-  readonly reviewReceipts?: Pick<ReviewRequestPort, 'findLatestReceiptOfKind'>;
+  /** With `findReviewReceipt` too, the status of one run lists its follow-ups. */
+  readonly reviewReceipts?: Pick<ReviewRequestPort, 'findLatestReceiptOfKind'> &
+    Partial<Pick<ReviewRequestPort, 'findReviewReceipt'>>;
   /** Read the held capacity reservations (AD-2); optional so unwired callers keep today's shape. */
   readonly executionJournal?: Pick<ExecutionJournalPort, 'listActiveReservations'> &
     Partial<Pick<ExecutionJournalPort, 'listJournalEntriesForAttempt'>>;
@@ -334,6 +338,58 @@ function seatEscalationViewOf(
   return { mode: SEAT_ESCALATION_MODE, seat: seat.trim(), spent: false };
 }
 
+/** At most this many follow-ups are listed; the total counts all. */
+const FOLLOW_UPS_SHOWN_MAX = 50;
+
+/** Whether the journal says that a review of the run passed with follow-ups. */
+function hasFollowUps(record: LaneRunRecord, entries: readonly LaneRunJournalEntryRecord[]): boolean {
+  return entries.some(
+    (entry) =>
+      entry.kind === 'result' && entry.runId === record.runId &&
+      entry.reasonCode === 'review-passed' && entry.detail === 'follow-up-findings',
+  );
+}
+
+/**
+ * The follow-ups of one run, or null when it has none or the reads are not wired. A failing read never fails the
+ * status; it makes the list incomplete.
+ */
+async function followUpsViewOf(
+  deps: InspectLaneRunsDependencies,
+  record: LaneRunRecord,
+  entries: readonly LaneRunJournalEntryRecord[],
+): Promise<LaneRunFollowUpsView | null> {
+  const { attemptRepo, reviewReceipts } = deps;
+  if (attemptRepo === undefined || reviewReceipts?.findReviewReceipt === undefined) {
+    return null;
+  }
+  let attemptsRead = true;
+  const attempts: (AttemptRecord | null)[] = [];
+  for (const attemptId of record.attemptIds) {
+    try {
+      attempts.push(await attemptRepo.findAttemptById(attemptId));
+    } catch {
+      attemptsRead = false;
+      attempts.push(null);
+    }
+  }
+  const { findings, complete } = await runFollowUpsOf({
+    reviewRequest: { findReviewReceipt: (request) => reviewReceipts.findReviewReceipt!(request) },
+    entries,
+    attempts,
+    runId: record.runId,
+  });
+  if (findings.length === 0 && complete && attemptsRead) {
+    return null;
+  }
+  return {
+    total: findings.length,
+    complete: complete && attemptsRead,
+    // One at a time: the view of a list stops at five and leaves out what it cannot bound.
+    findings: findings.slice(0, FOLLOW_UPS_SHOWN_MAX).flatMap((finding) => causingParkFindingsView([finding])),
+  };
+}
+
 /** Most runs the 24-hour aggregate reads: the newest by run id (ULIDs sort by time), so the cost stays bounded. */
 export const STAGE_AGGREGATE_MAX_RUNS = 256;
 
@@ -344,13 +400,14 @@ function newestRunIds(records: readonly LaneRunRecord[]): Set<string> {
   );
 }
 
-/** The status view of one run from its record and journal. */
+/** The status view of one run from its record and journal; `withFollowUps` reads its review receipts too. */
 async function statusViewOf(
   deps: InspectLaneRunsDependencies,
   record: LaneRunRecord,
   entries: readonly LaneRunJournalEntryRecord[],
   nowIso: string,
   timings: RunStageTimings,
+  withFollowUps: boolean,
 ): Promise<LaneRunStatusView> {
   const stopFacts = laneRunJournalStopFacts(entries, record.runId);
   const pendingIntent = laneRunJournalPendingIntent(entries, record.runId);
@@ -360,6 +417,7 @@ async function statusViewOf(
   const state = laneRunJournalState(entries, record.runId);
   const latestAttemptId = record.attemptIds.length === 0 ? null : record.attemptIds[record.attemptIds.length - 1]!;
   const gating = await gatingViewOf(deps, state, latestAttemptId);
+  const followUpFindings = withFollowUps ? await followUpsViewOf(deps, record, entries) : null;
   return {
     runId: record.runId,
     workOrderId: record.workOrderId,
@@ -387,6 +445,8 @@ async function statusViewOf(
     escalation: seatEscalationViewOf(record, entries),
     stageSeconds: timings.stageSeconds,
     ...(gating !== null ? { gating } : {}),
+    ...(hasFollowUps(record, entries) ? { hasFollowUps: true as const } : {}),
+    ...(followUpFindings !== null ? { followUpFindings } : {}),
   };
 }
 
@@ -529,14 +589,17 @@ export class InspectLaneRunsUseCase implements InspectLaneRunsPort {
         const views = await mapWithConcurrency(
           live,
           DEFAULT_JOURNAL_READ_CONCURRENCY,
-          ({ record, entries }) => statusViewOf(this.deps, record, entries, request.nowIso, timingsByRun.get(record.runId)!),
+          ({ record, entries }) => statusViewOf(this.deps, record, entries, request.nowIso, timingsByRun.get(record.runId)!, false),
         );
         runs.push(...views);
       } else {
         const views = await mapWithConcurrency(
           batch,
           DEFAULT_JOURNAL_READ_CONCURRENCY,
-          (record, index) => statusViewOf(this.deps, record, entriesOf(record, index), request.nowIso, timingsByRun.get(record.runId)!),
+          (record, index) =>
+            statusViewOf(
+              this.deps, record, entriesOf(record, index), request.nowIso, timingsByRun.get(record.runId)!, request.runId !== undefined,
+            ),
         );
         runs.push(...views);
       }
