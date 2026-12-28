@@ -348,13 +348,24 @@ describe('ExpireApprovedWorkOrdersUseCase (C2)', () => {
     const s = stores();
     await s.workOrderRepo.saveWorkOrder(workOrder('wo-1'));
     const attention = vi.fn(raised);
+    const expiry = useCase(s, attention, { suppressExpiredAttentionItem: true });
 
-    expect(await useCase(s, attention, { suppressExpiredAttentionItem: true }).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: ['wo-1'] });
+    expect(await expiry.expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: ['wo-1'] });
 
     expect((await s.workOrderRepo.findWorkOrderById('wo-1'))?.state).toBe('stopped');
     const journal = await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1');
     expect(journal).toHaveLength(1);
-    expect(journal[0]).toMatchObject({ action: 'work-order-expired', workOrderId: 'wo-1', status: 'completed' });
+    expect(journal[0]).toMatchObject({
+      id: 'work-order-expired:wo-1',
+      attemptId: 'work-order-expired-wo-1',
+      action: 'work-order-expired',
+      workOrderId: 'wo-1',
+      status: 'completed',
+    });
+    expect(attention).not.toHaveBeenCalled();
+
+    expect(await expiry.expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
+    expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1')).toHaveLength(1);
     expect(attention).not.toHaveBeenCalled();
   });
 
@@ -363,9 +374,14 @@ describe('ExpireApprovedWorkOrdersUseCase (C2)', () => {
     // A release that was saved but never journalled (as after a crash): the next pass reconciles it.
     await s.workOrderRepo.saveWorkOrder(workOrder('wo-1', { state: 'stopped', revision: 2, expiredAtIso: PAST, updatedAtIso: PAST }));
     const attention = vi.fn(raised);
+    const expiry = useCase(s, attention, { suppressExpiredAttentionItem: true });
 
-    expect(await useCase(s, attention, { suppressExpiredAttentionItem: true }).expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
+    expect(await expiry.expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
 
+    expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1')).toHaveLength(1);
+    expect(attention).not.toHaveBeenCalled();
+
+    expect(await expiry.expireApprovedWorkOrders(PAST)).toEqual({ outcome: 'completed', expired: [] });
     expect(await s.executionJournal.listJournalEntriesForAttempt('work-order-expired-wo-1')).toHaveLength(1);
     expect(attention).not.toHaveBeenCalled();
   });
