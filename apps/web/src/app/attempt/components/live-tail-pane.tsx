@@ -16,6 +16,14 @@ import Link from "next/link";
 import { Button, Card, CardBody, CardHeader, RouteChip, Switch } from "@fleet/ui";
 
 import {
+  openLiveStream,
+  type LiveStreamEvent,
+  type LiveStreamFailure,
+  type LiveStreamHandle,
+} from "../../../lib/live/sse-fetch";
+import { readStoredWebSessionId } from "../../../lib/web-session";
+import { createRetrySchedule } from "../../lanes/offline-state";
+import {
   appendTailEvent,
   buildTailStreamUrl,
   emptyTailBuffer,
@@ -84,12 +92,22 @@ export function LiveTailPane({
   const linesRef = useRef<HTMLPreElement>(null);
 
   useEffect(() => {
-    const url = buildTailStreamUrl([attemptId]);
-    if (url === null || typeof EventSource === "undefined") {
-      return undefined;
-    }
-    const source = new EventSource(url);
+    const retrySchedule = createRetrySchedule(
+      (run, delayMs) => window.setTimeout(run, delayMs),
+      (timer) => window.clearTimeout(timer),
+    );
+    let inner: LiveStreamHandle | null = null;
+    const source: LiveStreamHandle = {
+      close: () => {
+        retrySchedule.cancel();
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+        closeCurrent();
+      },
+    };
+    let cursor: string | null = null;
     let dropped = false;
+    // Without a stored session the browser's own event source runs the stream.
+    let native = false;
 
     const dispatch = (action: ConsoleAction): void => {
       session.current.stream = reduceConsoleState(
@@ -135,8 +153,13 @@ export function LiveTailPane({
       );
       dispatch({ type: "tail-row" });
       publish();
+      // A new row, not a mere open, shows that the stream works again.
+      retrySchedule.opened();
     };
-    const onFrame = (event: MessageEvent<string>): void => {
+    const onFrame = (event: LiveStreamEvent): void => {
+      if (event.lastEventId !== "") {
+        cursor = event.lastEventId;
+      }
       const parsed = parseTailFrame(event.type, event.data);
       if (!parsed.ok) {
         dispatch({ type: "malformed-frame" });
@@ -149,10 +172,7 @@ export function LiveTailPane({
       }
       takeEvent(parsed.frame);
     };
-
-    source.addEventListener("tail", onFrame);
-    source.addEventListener("control", onFrame);
-    source.onopen = () => {
+    const handleOpen = (): void => {
       // A source that comes back after a drop counts only once it is reopened.
       if (dropped) {
         dispatch({ type: "reopened" });
@@ -161,11 +181,66 @@ export function LiveTailPane({
       dispatch({ type: "open" });
       publish();
     };
-    source.onerror = () => {
+    const handleFailure = (reason: LiveStreamFailure): void => {
       dropped = true;
       dispatch({ type: "stream-dropped" });
       publish();
+      if (native) {
+        return;
+      }
+      inner = null;
+      if (reason === "dropped") {
+        retrySchedule.failed(openStream);
+      }
     };
+    function openStream(): void {
+      const sessionId = readStoredWebSessionId();
+      const url = buildTailStreamUrl([attemptId], cursor);
+      if (url === null || (sessionId === null && typeof EventSource === "undefined")) {
+        return;
+      }
+      native = sessionId === null;
+      // Every stream is opened through the shared opener, so a frame that was
+      // already queued when the stream was closed is never handled.
+      let live: LiveStreamHandle | null = null;
+      inner = { close: () => live?.close() };
+      live = openLiveStream({
+        url,
+        // Every reopen and every return to the tab re-reads the stored id.
+        sessionId,
+        events: ["tail", "control"],
+        onEvent: onFrame,
+        onOpen: handleOpen,
+        onFailure: handleFailure,
+        nativeReconnect: true,
+      });
+    }
+
+    function closeCurrent(): void {
+      inner?.close();
+      inner = null;
+    }
+    function onVisibilityChange(): void {
+      if (native && readStoredWebSessionId() === null) {
+        return;
+      }
+      if (document.visibilityState !== "visible") {
+        retrySchedule.cancel();
+        if (inner !== null) {
+          closeCurrent();
+          dropped = true;
+          dispatch({ type: "stream-dropped" });
+          publish();
+        }
+        return;
+      }
+      retrySchedule.cancel();
+      closeCurrent();
+      openStream();
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    openStream();
 
     return () => {
       source.close();
