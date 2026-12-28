@@ -6,7 +6,8 @@
 # Takes a check slot through the configured slot program (bin/gate-slot), keeps holding it as the
 # parent, and runs the command as a child inside bubblewrap. The view starts empty: only what the
 # configuration lists exists in it, plus the worktree, a private home and a private /tmp. Its network
-# is empty except for its own loopback, also for the configured install command.
+# is empty except for its own loopback, also for the configured install command. The wrapper and all
+# it starts run under a limit on memory and on the number of processes.
 # The contract, the configuration and the limits are in docs/runbooks/gate-sandbox.md.
 #
 # Exit codes: the command's own (128 plus the signal when a signal ended it); 2 for a call without
@@ -20,11 +21,14 @@ set -uo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 LC_ALL=C
 
-# No variable, option or argument changes these four. The test replaces them in a copy.
+# No variable, option or argument changes these seven. The test replaces them in a copy.
 readonly CONFIG=/etc/fleet-v2/gate-sandbox.conf
 readonly OWNER=0
 readonly TOP=/
 readonly BWRAP=/usr/bin/bwrap
+readonly BUSCTL=/usr/bin/busctl
+readonly CGROUP=/proc/self/cgroup
+readonly CGROUPS=/sys/fs/cgroup
 
 refuse() {
   echo "gate-sandbox: $1" >&2
@@ -69,8 +73,7 @@ pin() {
   pinned=$fd
 }
 
-# add_mount <ro|rw|install-rw> <path>: checks one listed path and adds it to the view, or refuses.
-# An install-rw path is always checked and added only for the install command.
+# add_mount <ro|rw> <path>: checks one listed path and adds it to the view, or refuses.
 add_mount() {
   local mode=$1 p=$2 r
   plain_path "$mode $p" "$p"
@@ -99,7 +102,6 @@ add_mount() {
     return
   fi
   pin "$p"
-  [[ $mode != install-rw || $installing == yes ]] || return 0
   pins+=("$pinned")
   if [[ $mode == ro ]]; then
     mounts+=(--ro-bind-fd "$pinned" "$p")
@@ -109,9 +111,12 @@ add_mount() {
   shown+=("$p")
 }
 
-slot='' view_path='' scratch=''
+# whole_number <text> <least> <most>
+whole_number() { [[ $1 =~ ^[1-9][0-9]{0,8}$ ]] && (( $1 >= $2 && $1 <= $3 )); }
+
+slot='' view_path='' scratch='' memory='' processes=''
 trees=() lines=() install=() mounts=() settings=() pins=() shown=()
-pinned='' installing=no
+pinned='' group=''
 
 read_config() {
   local word rest name plain
@@ -122,8 +127,10 @@ read_config() {
       slot) slot=$rest ;;
       path) view_path=$rest ;;
       scratch) scratch=$rest ;;
+      memory-mib) memory=$rest ;;
+      processes) processes=$rest ;;
       worktrees) trees+=("$rest") ;;
-      ro | rw | install-rw) lines+=("$word $rest") ;;
+      ro | rw) lines+=("$word $rest") ;;
       install) read -ra install <<< "$rest" ;;
       env | set)
         name=${rest%% *}
@@ -144,6 +151,9 @@ read_config() {
 
   [[ -n $slot && -n $view_path && -n $scratch && ${#trees[@]} -gt 0 ]] ||
     refuse "$CONFIG needs the lines slot, path, scratch and worktrees"
+  # The ranges catch a value in another unit. They do not know what the host can carry.
+  whole_number "$memory" 256 65536 || refuse "$CONFIG needs a line memory-mib with a whole number from 256 to 65536"
+  whole_number "$processes" 64 16384 || refuse "$CONFIG needs a line processes with a whole number from 64 to 16384"
   trusted "$slot" && [[ -x $slot ]] || refuse 'the slot program must be a program that only the required owner can change'
   [[ $view_path =~ ^/[^:]*(:/[^:]*)*$ ]] || refuse 'path: every part must be an absolute folder'
   plain_path scratch "$scratch"
@@ -199,9 +209,10 @@ fi
 shift
 [[ $# -gt 0 ]] || refuse 'called without a command'
 
-[[ ${#install[@]} -ne $# || "${install[*]@Q}" != "${*@Q}" ]] || installing=yes
-# Yarn then names a package that is not in the cache at once, instead of trying to reach a registry.
-[[ $installing != yes ]] || settings+=(--setenv YARN_ENABLE_NETWORK 0)
+# Yarn then names a package that is not in the cache at once, instead of trying to reach a registry,
+# and does not write its usage counts next to the cache, which it does when the output is a terminal.
+[[ ${#install[@]} -ne $# || "${install[*]@Q}" != "${*@Q}" ]] ||
+  settings+=(--setenv YARN_ENABLE_NETWORK 0 --setenv YARN_ENABLE_TELEMETRY 0)
 for line in ${lines[@]+"${lines[@]}"}; do
   read -r mode path <<< "$line"
   add_mount "$mode" "$path"
@@ -211,6 +222,7 @@ tree_fd=$pinned
 pins+=("$tree_fd")
 
 [[ -x $BWRAP ]] || refuse 'bubblewrap is not installed'
+[[ -x $BUSCTL ]] || refuse 'busctl is not installed'
 
 # A killed wrapper cannot clean up. Its folder is old and its lock is free: remove it.
 clear_folder() { chmod -R u+rwX -- "$1" 2>/dev/null; rm -rf -- "$1"; }
@@ -220,11 +232,49 @@ done < <(find "$scratch" -maxdepth 1 -type d -name 'gate-sandbox.*' -user "$EUID
 
 own=$(mktemp -d "$scratch/gate-sandbox.XXXXXX") || refuse 'no temporary folder'
 child=''
+
+# limit: moves this process into a new scope of the user's service manager, which carries the two
+# limits; everything it starts from then on is in there too. This is the request that systemd-run
+# --scope makes. Made from here, this process stays the parent that owns the slot, answers a refusal
+# with the 75 line, and can read the counters of the scope, which is gone once its last process ends.
+# The service manager accepts a limit that it cannot apply, so the kernel's own values decide.
+limit() {
+  local unit=gate-sandbox-$$-$RANDOM.scope at='' n
+  env -i XDG_RUNTIME_DIR="/run/user/$EUID" "$BUSCTL" --user --quiet call org.freedesktop.systemd1 \
+    /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit 'ssa(sv)a(sa(sv))' \
+    "$unit" fail 6 PIDs au 1 "$$" MemoryMax t "$((memory * 1048576))" MemorySwapMax t 0 \
+    TasksMax t "$processes" OOMPolicy s continue CollectMode s inactive-or-failed 0 >/dev/null ||
+    refuse 'the limits cannot be set: the service manager of the user did not accept them'
+  for (( n = 0; n < 200; n++ )); do
+    read -r at < "$CGROUP" # by this process itself, not by a child
+    [[ $at != 0::/*"$unit" ]] || break
+    sleep 0.05
+  done
+  [[ $at == 0::/*"$unit" ]] || refuse 'the limits cannot be set: the scope did not start'
+  group=$CGROUPS${at#0::}
+  [[ "$(cat "$group/memory.max" "$group/memory.swap.max" "$group/pids.max" 2>/dev/null)" == \
+    "$((memory * 1048576))"$'\n'0$'\n'"$processes" ]] || refuse 'the limits cannot be set: the kernel does not show them'
+}
+
+# tell_limits: one line for each limit that was reached. The exit code stays as it is.
+tell_limits() {
+  local what n
+  while read -r what n; do
+    [[ $what != oom_kill || $n == 0 ]] ||
+      echo "gate-sandbox: memory limit reached ($memory MiB), processes ended by the kernel: $n" >&2
+  done < "$group/memory.events"
+  while read -r what n; do
+    [[ $what != max || $n == 0 ]] ||
+      echo "gate-sandbox: process limit reached ($processes), starts that failed: $n" >&2
+  done < "$group/pids.events"
+}
+
 stop() {
   trap '' TERM INT HUP
   [[ -n $child ]] || refuse 'stopped before the command started'
   kill -s KILL "$child" 2>/dev/null
   wait "$child" 2>/dev/null
+  tell_limits
   exit "$1"
 }
 trap 'clear_folder "$own"' EXIT
@@ -272,6 +322,10 @@ view=(
 enter() {
   local fd
   exec 3>"$own/status" || exit 1
+  # At the memory limit the kernel ends the process with the highest score. That must be one in the
+  # view and not the wrapper, which could otherwise be the largest when a file in /dev/shm fills it.
+  read -r fd < /proc/self/oom_score_adj &&
+    echo "$(( fd > 900 ? 1000 : fd + 100 ))" > /proc/self/oom_score_adj || exit 1
   for fd in /proc/self/fd/*; do
     fd=${fd##*/}
     (( fd <= 3 )) || [[ " ${pins[*]} " == *" $fd "* ]] || exec {fd}>&-
@@ -279,7 +333,9 @@ enter() {
   exec "$BWRAP" "${view[@]}" -- "$@"
 }
 
-# The trial: the same view, once, with a command that only looks the tool up. A tool that the
+limit
+
+# The trial: the same view and limits, once, with a command that only looks the tool up. A tool that the
 # configured path does not hold is a fault of the view, not of the worktree.
 ( enter /bin/sh -c 'case $1 in */*) ;; *) command -v -- "$1" >/dev/null || { echo "gate-sandbox: $1 is not in the view" >&2; exit 1; } ;; esac' sh "$1" ) </dev/null >/dev/null ||
   refuse 'the trial start failed'
@@ -293,6 +349,7 @@ child=$!
 wait "$child" 2>/dev/null
 code=$?
 child=''
+tell_limits
 [[ $(< "$own/status") =~ \"exit-code\":\ *([0-9]+) ]] || refuse "the sandbox ended without a result (code $code)"
 code=${BASH_REMATCH[1]}
 same_git || refuse "the .git file of the worktree changed while the command ran (code $code)"

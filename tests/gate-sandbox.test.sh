@@ -3,8 +3,9 @@
 #   - logic, with a recording stand-in for bubblewrap: needs no sandbox support, runs everywhere;
 #   - the real view, with the installed bubblewrap: prints a SKIP line where it cannot start.
 # The wrapper has no switch that relaxes its ownership rule. The tests run a COPY in which only the
-# four constants at the top are replaced (configuration path, required owner, folder where the
-# ownership walk ends, sandbox program), so no test needs root and the shipped file stays strict.
+# seven constants at the top are replaced (configuration path, required owner, folder where the
+# ownership walk ends, sandbox program, and for the stand-in the three that set and read the limits),
+# so no test needs root and the shipped file stays strict.
 # Run it as `sh`, `dash` or `zsh tests/gate-sandbox.test.sh`.
 set -u
 [ -n "${ZSH_VERSION:-}" ] && emulate sh
@@ -43,10 +44,16 @@ echo secret > "$T/private/name"
 echo cache > "$T/cache/name"
 CONF=$T/etc/view.conf
 
-# copy <target> <owner> <sandbox program>
+# copy <target> <owner> <sandbox program>: with the stand-in the limits are a stand-in too.
 copy() {
+  case $3 in
+    "$T/lib/stand-in" | "$T/lib/absent") bus=$T/lib/bus of=$T/cgroup-of groups=$T/groups ;;
+    *) bus=/usr/bin/busctl of=/proc/self/cgroup groups=/sys/fs/cgroup ;;
+  esac
   sed -e "s|^readonly CONFIG=.*|readonly CONFIG=$CONF|" -e "s|^readonly OWNER=.*|readonly OWNER=$2|" \
-    -e "s|^readonly TOP=.*|readonly TOP=$T|" -e "s|^readonly BWRAP=.*|readonly BWRAP=$3|" "$SCRIPT" > "$1"
+    -e "s|^readonly TOP=.*|readonly TOP=$T|" -e "s|^readonly BWRAP=.*|readonly BWRAP=$3|" \
+    -e "s|^readonly BUSCTL=.*|readonly BUSCTL=$bus|" -e "s|^readonly CGROUP=.*|readonly CGROUP=$of|" \
+    -e "s|^readonly CGROUPS=.*|readonly CGROUPS=$groups|" "$SCRIPT" > "$1"
   chmod 755 "$1"
 }
 conf() { # writes the good configuration, then any extra lines
@@ -56,12 +63,14 @@ conf() { # writes the good configuration, then any extra lines
     echo "path $T/tools:/usr/bin:/bin"
     echo "worktrees $T/trees"
     echo "scratch $T/scratch"
+    echo 'memory-mib 1024'
+    echo 'processes 256'
     for d in /usr /bin /sbin /lib /lib64; do [ ! -e $d ] || echo "ro $d"; done
     echo "ro $T/tools"
     echo "ro $T/clone/.git"
     echo "rw $T/cache"
     echo 'install fake-install --now'
-    echo "install-rw $T/pkgs"
+    echo "ro $T/pkgs"
     for l in "$@"; do printf '%s\n' "$l"; done
   } > "$CONF"
 }
@@ -69,7 +78,7 @@ W=$T/lib/view
 # run <command...>: the copy, in the worktree $at; output in $T/out and $T/err, code in $rc
 at=$T/trees/one
 run() {
-  rm -f "$T"/args.* "$T/calls" "$T/ran"
+  rm -rf "$T"/args.* "$T/calls" "$T/ran" "$T/groups"
   (cd "$at" && FLEET_V2_GATE_LOCK_DIR=$T/locks FLEET_V2_GATE_POLL_SECONDS=1 "$W" "$@") > "$T/out" 2> "$T/err" </dev/null
   rc=$?
 }
@@ -110,10 +119,29 @@ rc=\$?
 exit \$rc
 STAND
 chmod 755 "$T/lib/stand-in"
+# The service manager and the kernel, as far as the limits go: notes the request, then shows it as a
+# control group. $T/limits says how it fails: refused, elsewhere, or the file that shows no limit.
+cat > "$T/lib/bus" <<BUS
+#!/bin/sh
+how=\$(cat "$T/limits" 2>/dev/null)
+printf '%s\n' "\$@" > "$T/bus-args"
+echo "\$PPID" > "$T/bus-parent"
+[ "\$how" != refused ] || { echo 'Failed to connect to bus' >&2; exit 1; }
+unit=\$(grep -x 'gate-sandbox-.*\.scope' "$T/bus-args")
+value() { grep -x -A2 "\$1" "$T/bus-args" | tail -n 1; }
+[ "\$how" = elsewhere ] && echo 0::/app/other.scope > "$T/cgroup-of" || echo "0::/app/\$unit" > "$T/cgroup-of"
+g=$T/groups/app/\$unit
+mkdir -p "\$g"
+value MemoryMax > "\$g/memory.max"; value MemorySwapMax > "\$g/memory.swap.max"; value TasksMax > "\$g/pids.max"
+case \$how in *.max) echo max > "\$g/\$how" ;; esac
+printf 'low 0\nmax 3\noom 0\noom_kill 0\noom_group_kill 0\n' > "\$g/memory.events"
+echo 'max 0' > "\$g/pids.events"
+BUS
+chmod 755 "$T/lib/bus"
 conf
 copy "$W" "$me" "$T/lib/stand-in"
-check 'the copy under test differs from the shipped file in the four constants only' \
-  '[ "$(diff "$SCRIPT" "$W" | grep -c "^>")" -eq 4 ] && [ "$(diff "$SCRIPT" "$W" | grep "^>" | grep -c "^> readonly [A-Z]*=")" -eq 4 ]'
+check 'the copy under test differs from the shipped file in the seven constants only' \
+  '[ "$(diff "$SCRIPT" "$W" | grep -c "^>")" -eq 7 ] && [ "$(diff "$SCRIPT" "$W" | grep "^>" | grep -c "^> readonly [A-Z]*=")" -eq 7 ]'
 check 'the shipped file asks for owner 0 up to the root folder' \
   'grep -qx "readonly OWNER=0" "$SCRIPT" && grep -qx "readonly TOP=/" "$SCRIPT"'
 
@@ -153,6 +181,38 @@ run no-such-tool
 check 'a tool that is not on the configured path gives 75' 'refused'
 run ./no-such-tool
 check 'a missing program of the worktree itself is a result of the command' '[ "$rc" -eq 127 ]'
+
+# The limits
+run mark
+check 'the limits are asked for once, for the wrapper itself, without swap, and the command runs' \
+  '[ "$rc" -eq 0 ] && [ -e "$T/ran" ] && [ "$(sed "1,/^fail\$/d" "$T/bus-args" | tr "\n" " ")" = "6 PIDs au 1 $(cat "$T/bus-parent") MemoryMax t 1073741824 MemorySwapMax t 0 TasksMax t 256 OOMPolicy s continue CollectMode s inactive-or-failed 0 " ]'
+check 'a run below the limits says nothing about them' '[ ! -s "$T/err" ]'
+unlimited() { # <how it fails> <title> <words of the reason>
+  echo "$1" > "$T/limits"; run mark; rm "$T/limits"; want=$3
+  check "$2: 75 and not even a trial start" 'refused && [ ! -e "$T/calls" ] && grep -qF "$want" "$T/err" && [ -z "$(ls -A "$T/scratch")" ]'
+}
+unlimited refused 'a service manager that refuses the limits' 'did not accept them'
+unlimited elsewhere 'a wrapper that is not moved to its scope' 'the scope did not start'
+for f in memory.max memory.swap.max pids.max; do
+  unlimited $f "a limit that is accepted but not in force ($f)" 'the kernel does not show them'
+done
+mv "$T/lib/bus" "$T/lib/bus.away"; run mark
+check 'a host without the program that sets the limits gives 75' 'refused && [ ! -e "$T/calls" ] && grep -qF "busctl is not installed" "$T/err"'
+mv "$T/lib/bus.away" "$T/lib/bus"
+printf '#!/bin/sh\nfor g in %s/groups/app/*; do echo "$2" > "$g/$1"; done\nexit "$3"\n' "$T" > "$T/tools/hit"
+chmod +x "$T/tools/hit"
+for code in 0 1; do
+  run hit memory.events 'oom_kill 2' $code
+  check "a reached memory limit is one line of the wrapper and the code $code stays" \
+    '[ "$rc" -eq "$code" ] && [ "$(cat "$T/err")" = "gate-sandbox: memory limit reached (1024 MiB), processes ended by the kernel: 2" ]'
+  run hit pids.events 'max 5' $code
+  check "a reached process limit is one line of the wrapper and the code $code stays" \
+    '[ "$rc" -eq "$code" ] && [ "$(cat "$T/err")" = "gate-sandbox: process limit reached (256), starts that failed: 5" ]'
+done
+: > "$T/silent"; run hit memory.events 'oom_kill 1' 1; rm -f "$T/silent"
+check 'a view that the memory limit ended gives 75, with the line before the reason' 'refused && head -n 1 "$T/err" | grep -q "memory limit reached"'
+run sh -c 'cat /proc/self/oom_score_adj'
+check 'the command is ended by the kernel before the wrapper' '[ "$(cat "$T/out")" -gt "$(cat /proc/self/oom_score_adj)" ]'
 
 # A listed folder and the worktree are swapped for links to a private folder by the trial start
 # itself: after every check, before the command.
@@ -258,7 +318,17 @@ bad_line 'the shared temporary folder' 'ro /tmp' 'must stay absent'
 for p in /dev /sys /proc /sys/fs/cgroup /run /var /snap /var/lib/dpkg/status /run/docker.sock /var/run/docker.sock /var/snap/lxd/common/lxd/unix.socket "/run/user/$me/bus" /run/systemd/private; do
   bad_line "$p" "ro $p" 'must stay absent'
 done
-bad_line 'an install folder that does not exist, for any command' "install-rw $T/none" 'does not exist'
+bad_line 'a writable folder for the install' "install-rw $T/pkgs" 'unknown line'
+for v in '' 0 255 65537 08192 8G 1e4 -1 '1024 2' 99999999999999999999; do
+  bad_line "the memory limit '$v'" "memory-mib $v" 'needs a line memory-mib'
+done
+for v in '' 0 63 16385 0100 max; do
+  bad_line "the process limit '$v'" "processes $v" 'needs a line processes'
+done
+for w in memory-mib processes; do
+  conf; grep -v "^$w " "$CONF" > "$T/c"; cat "$T/c" > "$CONF"; run mark
+  check "refused: a configuration without the line $w" 'refused && grep -qF "needs a line $w" "$T/err" && [ ! -e "$T/calls" ]'
+done
 bad_line 'a path below a writable one' "ro $T/cache/name" 'lies below the listed'
 bad_line 'a writable path below a read-only one' "rw $T/tools/mark" 'lies below the listed'
 for l in 'env YARN_ENABLE_NETWORK' 'set YARN_ENABLE_NETWORK 1' 'set yarn_enable__network 1'; do
@@ -285,9 +355,7 @@ at=$T/trees/one
 
 # The package folder
 run fake-install --now
-check 'the package folder is writable for the install command' '[ "$rc" -eq 0 ] && [ "$(grep -x -B2 "$T/pkgs" "$T/args.2" | head -n 1)" = --bind-fd ]'
-run fake-install --now --else
-check 'the package folder is absent for any other command' '[ "$rc" -eq 0 ] && ! grep -qx "$T/pkgs" "$T/args.2"'
+check 'the package folder is read-only for the install command too' '[ "$rc" -eq 0 ] && [ "$(grep -x -B2 "$T/pkgs" "$T/args.2" | head -n 1)" = --ro-bind-fd ]'
 
 # The network
 own_net() { # <start>: that start asked for a network of its own, once, and for nobody else's
@@ -296,14 +364,15 @@ own_net() { # <start>: that start asked for a network of its own, once, and for 
 run true
 check 'a command gets an empty network of its own, in the trial start and in the real one' '[ "$rc" -eq 0 ] && own_net 1 && own_net 2'
 yarn_offline() { # <start>: that start sets the variable of Yarn once, to 0
-  [ "$(head_of "$T/args.$1" | grep -x -A1 YARN_ENABLE_NETWORK | tr '\n' ' ')" = 'YARN_ENABLE_NETWORK 0 ' ]
+  [ "$(head_of "$T/args.$1" | grep -x -A1 YARN_ENABLE_NETWORK | tr '\n' ' ')" = 'YARN_ENABLE_NETWORK 0 ' ] &&
+    [ "$(head_of "$T/args.$1" | grep -x -A1 YARN_ENABLE_TELEMETRY | tail -n 1)" = 0 ]
 }
 YARN_ENABLE_NETWORK=1; export YARN_ENABLE_NETWORK
 run fake-install --now
 unset YARN_ENABLE_NETWORK
 check 'the install command gets an empty network too, in the trial start and in the real one' \
   '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = installed ] && [ "$(cat "$T/calls")" = 2 ] && own_net 1 && own_net 2'
-check 'the install command runs with the network of Yarn off, whatever the caller sets' 'yarn_offline 1 && yarn_offline 2'
+check 'the install command runs with the network and the usage counts of Yarn off, whatever the caller sets' 'yarn_offline 1 && yarn_offline 2'
 # A command that only looks like the install command. It starts and is an ordinary command (code 0),
 # or no tool has that name, so the trial start ends it (code 75).
 lookalike() { # <code> <title> <command...>
@@ -314,7 +383,7 @@ lookalike() { # <code> <title> <command...>
     check "not started: $title" 'refused && [ "$(cat "$T/calls")" = 1 ] && own_net 1 && ordinary 1'
   fi
 }
-ordinary() { ! head_of "$T/args.$1" | grep -qxE "$T/pkgs|YARN_ENABLE_NETWORK"; } # <start>
+ordinary() { ! head_of "$T/args.$1" | grep -qx "YARN_ENABLE_.*"; } # <start>
 lookalike 0 'the install command with one more word' fake-install --now --else
 lookalike 0 'the install command with one more, empty word' fake-install --now ''
 lookalike 0 'the first word of the install command' fake-install
@@ -360,7 +429,7 @@ link_read() {
       esac
       command readlink "$@"
     }
-    how=$2 dir=$3 home=/nohome scratch=/noscratch trees=() shown=() mounts=() pins=() installing=no
+    how=$2 dir=$3 home=/nohome scratch=/noscratch trees=() shown=() mounts=() pins=()
     add_mount ro "$dir/link"
     declare -p mounts' x "$SCRIPT" "$1" "$T/links" > "$T/out" 2> "$T/err"
   rc=$?
@@ -480,6 +549,38 @@ SWAP
   exec 7< "$T/private/key"
   run sh -c 'ls /proc/self/fd | wc -l; cat <&7'; exec 7<&-
   check 'real: an open file of the caller does not reach the command' '! grep -q secret "$T/out" && [ "$(head -n 1 "$T/out")" -eq 4 ]'
+  # The limits, with small ones of this test. Every loop below also ends without a limit.
+  small() { conf; sed -i -e "s/^memory-mib .*/memory-mib $1/" -e "s/^processes .*/processes $2/" "$CONF"; }
+  small 256 64
+  run sh -c 'python3 -I -c "x = bytearray(1 << 30)"; echo "then $?"'
+  check 'real: a program that takes too much memory is ended alone, and the wrapper says so' \
+    '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "then 137" ] && [ "$(grep -c "^gate-sandbox: memory limit reached (256 MiB)" "$T/err")" -eq 1 ]'
+  run sh -c 'head -c 1G /dev/zero > /dev/shm/fill; echo then'
+  check 'real: a file in shared memory counts too, and the wrapper outlives it' \
+    'grep -q "^gate-sandbox: memory limit reached" "$T/err" && [ -z "$(ls -A "$T/scratch")" ]'
+  cat > "$T/tools/fork-loop" <<'FORKS'
+#!/usr/bin/python3 -I
+import os, signal
+started = failed = 0
+for _ in range(300):
+    try:
+        if os.fork() == 0:
+            signal.alarm(60)
+            signal.pause()
+        started += 1
+    except BlockingIOError:
+        failed += 1
+print('stopped' if failed and started < 64 else 'free', started, failed, flush=True)
+FORKS
+  chmod +x "$T/tools/fork-loop"
+  run fork-loop
+  check 'real: a fork loop stops at the limit, ends with the command, and the wrapper says so' \
+    '[ "$rc" -eq 0 ] && grep -q "^stopped" "$T/out" && grep -q "^gate-sandbox: process limit reached (64)" "$T/err"'
+  run true
+  check 'real: the next check starts and says nothing about limits' '[ "$rc" -eq 0 ] && [ ! -s "$T/err" ]'
+  run unshare -UrmC sh -c 'mkdir /tmp/c && mount -t cgroup2 none /tmp/c && cat /tmp/c/memory.max && { echo max > /tmp/c/memory.max; echo max > /tmp/c/pids.max; cat /tmp/c/memory.max /tmp/c/pids.max; }'
+  check 'real: a command that mounts the control groups cannot raise its limits' '[ "$(tr "\n" " " < "$T/out")" = "268435456 268435456 64 " ]'
+  conf
   run sh -c 'ls -d /proc/[0-9]* | wc -l'; check 'real: only its own processes are visible' '[ "$(cat "$T/out")" -le 5 ]'
 
   # Ending the wrapper ends the command. The command writes nothing about its pid that the test
@@ -529,18 +630,21 @@ real_install() {
 #!/usr/bin/python3 -I
 import http.server, io, json, os, sys, tarfile
 port_file, folder = sys.argv[1:]
-data = json.dumps({'name': 'example-package', 'version': '1.0.0'}).encode()
-packed = io.BytesIO()
-with tarfile.open(fileobj=packed, mode='w:gz') as t:
-    entry = tarfile.TarInfo('package/package.json')
-    entry.size = len(data)
-    t.addfile(entry, io.BytesIO(data))
+def pack(name): # both packages have a script that records what it reaches
+    data = json.dumps({'name': name, 'version': '1.0.0', 'scripts': {'postinstall': 'fake-install > ran'}}).encode()
+    packed = io.BytesIO()
+    with tarfile.open(fileobj=packed, mode='w:gz') as t:
+        entry = tarfile.TarInfo('package/package.json')
+        entry.size = len(data)
+        t.addfile(entry, io.BytesIO(data))
+    return packed.getvalue()
 class Answer(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        url = 'http://127.0.0.1:%d/example-package/-/example-package-1.0.0.tgz' % self.server.server_port
-        about = {'name': 'example-package', 'dist-tags': {'latest': '1.0.0'},
-                 'versions': {'1.0.0': {'name': 'example-package', 'version': '1.0.0', 'dist': {'tarball': url}}}}
-        body = packed.getvalue() if self.path.endswith('.tgz') else json.dumps(about).encode()
+        name = 'built-package' if self.path.startswith('/built-') else 'example-package'
+        url = 'http://127.0.0.1:%d/%s/-/%s-1.0.0.tgz' % (self.server.server_port, name, name)
+        about = {'name': name, 'dist-tags': {'latest': '1.0.0'},
+                 'versions': {'1.0.0': {'name': name, 'version': '1.0.0', 'dist': {'tarball': url}}}}
+        body = pack(name) if self.path.endswith('.tgz') else json.dumps(about).encode()
         self.send_response(200)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
@@ -557,16 +661,18 @@ REGISTRY
   "$T/tools/registry" "$T/registry-port" "$T" > "$T/registry.log" 2>&1 &
   registry=$!
   wait_for '[ -s "$T/registry-port" ]' || return
-  # The script of the project runs during the install and records what it reaches. The settings of
-  # the project ask for the network.
-  printf '{"name":"example","packageManager":"yarn@%s","dependencies":{"example-package":"1.0.0"},"scripts":{"postinstall":"reach %s %s > reached"}}\n' \
-    "$yarn" "$port" "$name" > "$at/package.json"
-  printf 'nodeLinker: node-modules\nenableTelemetry: false\nenableNetwork: true\nunsafeHttpWhitelist: ["127.0.0.1"]\nnpmRegistryServer: "http://127.0.0.1:%s"\n' \
+  # The script of the project runs during the install and records what it reaches, and whether it can
+  # write next to the packages. The settings of the project ask for the network.
+  printf '#!/bin/sh\nfake-install > reached\ntouch %s/yarn/cache/new 2>/dev/null && echo written > cache-try || echo refused > cache-try\n' "$T" > "$T/tools/after-install"
+  chmod +x "$T/tools/after-install"
+  printf '{"name":"example","packageManager":"yarn@%s","dependencies":{"built-package":"1.0.0","example-package":"1.0.0"},"dependenciesMeta":{"built-package":{"built":true}},"scripts":{"postinstall":"after-install"}}\n' \
+    "$yarn" > "$at/package.json"
+  printf 'nodeLinker: node-modules\nenableScripts: false\nenableTelemetry: false\nenableNetwork: true\nunsafeHttpWhitelist: ["127.0.0.1"]\nnpmRegistryServer: "http://127.0.0.1:%s"\n' \
     "$(cat "$T/registry-port")" > "$at/.yarnrc.yml"
   : > "$at/yarn.lock" # makes this folder a project of its own, whatever lies above it
   mkdir "$T/yarn" "$T/checkout"
   set -- 'install yarn install --immutable' "path $T/tools:$node/bin:/usr/bin:/bin" "ro $corepack" "set COREPACK_HOME $corepack" \
-    "install-rw $T/yarn" "set YARN_GLOBAL_FOLDER $T/yarn"
+    "ro $T/yarn" "set YARN_GLOBAL_FOLDER $T/yarn"
   case $node in /usr | /usr/*) ;; *) set -- "$@" "ro $node" ;; esac
   conf "$@"
   fill() { # <folder> <arguments of the install>: the trusted step, outside the view
@@ -575,10 +681,18 @@ REGISTRY
   }
   package() { ls "$T/yarn/cache" | grep -q '^example-package-npm-1.0.0-'; }
   fill "$at" --no-immutable
-  check 'real: outside, the install fills the cache and its script reaches the host' '[ "$rc" -eq 0 ] && package && [ "$(cat "$at/reached")" = "$outside" ]'
-  rm -rf "$at/node_modules" "$at/reached"
+  check 'real: outside, the install fills the cache and its scripts reach the host' '[ "$rc" -eq 0 ] && package && [ "$(cat "$at/reached" "$at/node_modules/built-package/ran" "$at/cache-try" | tr "\n" ,)" = "$outside,$outside,written," ]'
+  rm -rf "$at/node_modules" "$at/reached" "$at/cache-try" "$T/yarn/cache/new"
+  cache_state() { find "$T/yarn" -printf '%p %s %T@ %C@\n' | sort; }
+  before=$(cache_state)
   run yarn install --immutable
-  check 'real: the install succeeds from the cache' '[ "$rc" -eq 0 ] && [ -f "$at/node_modules/example-package/package.json" ]'
+  check 'real: the install succeeds from the read-only cache and changes nothing in it' \
+    '[ "$rc" -eq 0 ] && [ -f "$at/node_modules/example-package/package.json" ] && [ "$(cache_state)" = "$before" ]'
+  check 'real: a script of the install cannot write to the package cache' '[ "$(cat "$at/cache-try")" = refused ]'
+  check 'real: the script of a dependency marked "built: true" runs, in the closed view; one without the mark does not run' \
+    '[ "$(cat "$at/node_modules/built-package/ran")" = "$closed" ] && [ ! -e "$at/node_modules/example-package/ran" ]'
+  run sh -c ': > "$1/yarn/cache/new"' x "$T"
+  check 'real: any other command cannot write to the package cache either' '[ "$rc" -ne 0 ] && [ ! -e "$T/yarn/cache/new" ]'
   check 'real: during it a port and an abstract socket of the host are closed and no route leads out' '[ "$(cat "$at/reached")" = "$closed" ]'
   rm -rf "$at/node_modules" "$T/yarn/cache"/example-package-npm-*
   YARN_ENABLE_NETWORK=1; export YARN_ENABLE_NETWORK
@@ -588,7 +702,7 @@ REGISTRY
     '[ "$rc" -eq 1 ] && ! grep -qF "$LINE" "$T/err" && grep "YN0080.*example-package@npm:1.0.0: Request to .* has been blocked because of your configuration settings" "$T/out" >/dev/null'
   cp "$at/package.json" "$at/yarn.lock" "$at/.yarnrc.yml" "$T/checkout"
   fill "$T/checkout" --immutable --mode=skip-build
-  check 'real: the step of the runbook fills the cache and runs no script' '[ "$rc" -eq 0 ] && package && [ ! -e "$T/checkout/reached" ]'
+  check 'real: the step of the runbook fills the cache and runs no script' '[ "$rc" -eq 0 ] && package && [ ! -e "$T/checkout/reached" ] && [ ! -e "$T/checkout/node_modules/built-package/ran" ]'
   run yarn install --immutable
   check 'real: the install then succeeds' '[ "$rc" -eq 0 ] && [ -f "$at/node_modules/example-package/package.json" ]'
   conf
