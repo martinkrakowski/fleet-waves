@@ -195,7 +195,7 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     try {
       const seen: CommitSeen = { commitUnreadable: false, treeChecked: false, treeEntries: [] };
       const result = await this.admit(request, seen);
-      const warnings = seen.commitUnreadable ? [] : await this.testWarnings(request, seen);
+      const warnings = await this.testWarnings(request, seen);
       const baseWarnings = seen.commitUnreadable ? [] : await this.workOnBaseWarnings(request);
       const all = [...warnings, ...baseWarnings];
       return all.length === 0 ? result : Object.freeze({ ...result, warnings: Object.freeze([...all]) });
@@ -295,7 +295,7 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     try {
       const owned = briefOwnedPaths(dispatch, notes);
       const titles = requiredTestTitlesOf(dispatch);
-      const reference = await this.referenceWarnings(request, owned);
+      const reference = seen.commitUnreadable ? [] : await this.referenceWarnings(request, owned);
       if (titles === null || titles.length === 0) {
         return reference;
       }
