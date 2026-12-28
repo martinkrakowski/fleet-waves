@@ -436,9 +436,19 @@ function toConformanceJournalEntry(entry: LaneRunJournalEntryRecord): ShadowConf
   };
 }
 
+/**
+ * The result of a review by its severities: a blocker or major fails it whatever its word, and minors or nits alone
+ * do not. A failed review that its scope cleared stays failed here, because the projection does not say so.
+ */
+function reviewResultOf({ result, findings }: ReviewReceiptProjection): ReviewReceiptProjection['result'] {
+  if (result !== 'pass' && result !== 'fail') return result;
+  if (findings.blocker !== 0 || findings.major !== 0) return 'fail';
+  return findings.minor > 0 || findings.nit > 0 ? 'pass' : result;
+}
+
 /** One review receipt as the evaluator reads it. */
 function toConformanceReviewReceipt(receipt: ReviewReceiptProjection) {
-  return { kind: receipt.kind, result: receipt.result };
+  return { kind: receipt.kind, result: reviewResultOf(receipt) };
 }
 
 /**

@@ -125,8 +125,8 @@ describe('release canary API calls', () => {
           candidateHeadSha: HEAD,
           verificationReceipts: [{ procedureName: 'gate', result: 'pass', candidateHeadSha: HEAD, exitCode: 0 }],
           reviewReceipts: [
-            { kind: 'code-review', result: 'pass', candidateHeadSha: HEAD },
-            { result: 'fail', candidateHeadSha: HEAD },
+            { kind: 'code-review', result: 'pass', candidateHeadSha: HEAD, findings: [] },
+            { result: 'fail', candidateHeadSha: HEAD, findings: [{ severity: 'major' }] },
           ],
         },
       }),
@@ -142,6 +142,72 @@ describe('release canary API calls', () => {
         ],
       },
     });
+    await api.close();
+  });
+
+  /** The evidence answer for these review receipts, each a code review of the head. */
+  const evidenceOf = (receipts: readonly object[]) => () =>
+    envelope({
+      outcome: 'found',
+      assessment: {
+        candidateHeadSha: HEAD,
+        verificationReceipts: [],
+        reviewReceipts: receipts.map((receipt) => ({ kind: 'code-review', candidateHeadSha: HEAD, ...receipt })),
+      },
+    });
+
+  it('judges a review by the severities of its findings', async () => {
+    const fake = makeFake();
+    const api = await ready(fake);
+    const cases = [
+      ['fail', ['minor'], 'pass'],
+      ['fail', ['nit', 'minor'], 'pass'],
+      ['fail', ['minor', 'major'], 'fail'],
+      ['fail', [], 'unknown'],
+      ['pass', ['major'], 'fail'],
+      ['pass', ['nit', 'blocker'], 'fail'],
+      ['pass', ['minor'], 'pass'],
+      ['pass', [], 'pass'],
+      ['pending', ['minor'], 'pending'],
+      ['unknown', ['major'], 'unknown'],
+    ] as const;
+    fake.routes.set(
+      `/v1/heads/${HEAD}/evidence`,
+      evidenceOf(cases.map(([result, severities]) => ({ result, findings: severities.map((severity) => ({ severity, summary: 's' })) }))),
+    );
+    expect(await api.readEvidence(HEAD)).toEqual({
+      ok: true,
+      value: {
+        candidateHeadSha: HEAD,
+        verificationReceipts: [],
+        reviewReceipts: cases.map(([, , result]) => ({ kind: 'code-review', result, candidateHeadSha: HEAD })),
+      },
+    });
+    await api.close();
+  });
+
+  it('reads a review without readable findings as unreadable', async () => {
+    const fake = makeFake();
+    const api = await ready(fake);
+    const minor = { severity: 'minor' };
+    const bad: readonly object[] = [
+      {},
+      { findings: null },
+      { findings: 'minor' },
+      { findings: { 0: minor, length: 1 } },
+      { findings: ['minor'] },
+      { findings: [minor, null] },
+      { findings: [[minor]] },
+      { findings: [{}] },
+      { findings: [{ severity: 1 }] },
+      { findings: [minor, { severity: 'critical' }] },
+    ];
+    for (const result of ['pass', 'fail', 'pending']) {
+      for (const change of bad) {
+        fake.routes.set(`/v1/heads/${HEAD}/evidence`, evidenceOf([{ result: 'pass', findings: [] }, { result, ...change }]));
+        expect(await api.readEvidence(HEAD), `${result} ${JSON.stringify(change)}`).toEqual({ ok: false, reason: 'unreadable' });
+      }
+    }
     await api.close();
   });
 

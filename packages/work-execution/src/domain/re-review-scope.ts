@@ -138,6 +138,15 @@ export function resolvedPriorIdsOf(
   return ids;
 }
 
+/** The prior ids that some finding, of whatever severity, names as unresolved. */
+export function reopenedPriorIdsOf(
+  findings: readonly ReReviewScopedFinding[],
+  prior: readonly ReReviewPriorRef[],
+): ReadonlySet<string> {
+  const priorIds = new Set(prior.map((ref) => ref.findingId));
+  return new Set(findings.flatMap((finding) => reopenedIdsIn(finding.summary, priorIds)));
+}
+
 /** Partition a re-review receipt's findings. Pure; O(findings + files). */
 export function partitionReReview<T extends ReReviewScopedFinding>(input: {
   readonly findings: readonly T[];
