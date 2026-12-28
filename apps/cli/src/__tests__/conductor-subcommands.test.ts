@@ -41,6 +41,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor status --summary
        fleet-v2 conductor status --parked-holds
        fleet-v2 conductor takeover --run <runId> [--yes --handover <abs file>]
+       fleet-v2 conductor takeover-close --run <runId> --pr <n> --merge-sha <sha> [--yes]
        fleet-v2 conductor waiting-starts
        fleet-v2 conductor watch <runId> [--once] [--json] [--cursor <n>] [--poll-ms <n>]
 
@@ -144,6 +145,18 @@ file. The run stays parked and nothing of it changes; dependencies are not insta
 is not parked or changed meanwhile, has no collected commit, host or clone, or needs an unsafe
 branch is refused by name; a store that cannot be read is unknown. It needs a durable state directory,
 exits 0 for a plan or a prepared takeover, 1 for a refusal, unknown or an unwritten handover and 2 on a usage error.
+
+conductor takeover-close ends a parked run whose work was merged by hand in another pull
+request, one step per call. It prints one JSON document with the next step: record-stop,
+wait-for-the-pass, close-work-order or nothing-left. The replacing pull request must be merged
+with the named commit on the base branch of the work order, and its body must have one
+"Work order:" line that names it. Before the stop its branch must carry the lane name and its
+changed files must lie in the owned paths, as the close demands later. The replaced pull request, when it is still open, is closed by
+hand: the command refuses and prints how. Alone it changes nothing; --yes does the one step:
+it records a graceful stop (a live driver lease refuses it) or, once the run has ended, closes the
+work order as close-work-order --bind-external does and prints that document. extraFiles lists at
+most 20 changed files outside the owned paths. It exits 0 when a step
+was done or named or nothing is left, 1 for a refusal and 2 on a usage error.
 
 conductor waiting-starts is read-only: it prints every waiting start record (ids, tier,
 status, codes and times) as one JSON document, exits 0, 1 when the store cannot be read and
@@ -263,8 +276,9 @@ describe('conductor subcommand table', () => {
     expect(findConductorSubcommand('status')).toBeUndefined();
   });
 
-  it('looks up takeover in the subcommand table', () => {
+  it('looks up takeover and takeover-close in the subcommand table', () => {
     expect(findConductorSubcommand('takeover')?.name).toBe('takeover');
+    expect(findConductorSubcommand('takeover-close')?.name).toBe('takeover-close');
   });
 
   it('lists the two new subcommands in the help', () => {
