@@ -13,6 +13,7 @@ import { LanePlanRepositoryAdapter } from '../../../infrastructure/adapters/Lane
 import { MergeRecordRepositoryAdapter } from '../../../infrastructure/adapters/MergeRecordRepositoryAdapter.adapter.js';
 import { OwnerItemsWriteAdapter } from '../../../infrastructure/adapters/OwnerItemsWriteAdapter.adapter.js';
 import type { ForgeListedPullRequest, ListPullRequestsResult, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
+import type { MergeRecordSaveOutcome } from '../../ports/out/MergeRecordRepositoryPort.out-port.js';
 import type { ObservePullRequestItemRequest } from '../../ports/out/OwnerItemsWritePort.out-port.js';
 import type { ProjectProfileView } from '../../ports/out/ProjectProfileReadPort.out-port.js';
 import { RecordForgeObservationUseCase, type RecordForgeObservationDependencies } from '../RecordForgeObservationUseCase.use-case.js';
@@ -140,7 +141,7 @@ describe('RecordForgeObservationUseCase', () => {
       },
     });
     const invalid: readonly unknown[] = [
-      null, undefined, 5, 'project-a', [], [PROJECT], new Array(3), getter, new Proxy({ projectId: PROJECT }, {}),
+      null, undefined, 5, 'project-a', [], [PROJECT], new Array(3), Object.assign([PROJECT], { length: 2 }), getter, new Proxy({ projectId: PROJECT }, {}),
       { projectId: 5 }, { projectId: 'not a project' }, { projectId: null }, { projectId: [PROJECT] }, { extra: 1 },
       JSON.parse('{"__proto__":{}}'), JSON.parse('{"constructor":1}'), JSON.parse('{"prototype":1}'),
       { mergedSinceIso: 'yesterday' }, { mergedSinceIso: 5 },
@@ -213,13 +214,34 @@ describe('RecordForgeObservationUseCase', () => {
     await home.link(8);
     const source = forge([pull(1, 'open')], [pull(7, 'merged')]);
     expect(await home.sync(source.port, T1).execute({})).toEqual({
-      outcome: 'unavailable',
-      reason: 'sync-incomplete',
-      repositories: [report({ pullRequests: 2, mergeRecords: 1, problems: ['pull-request-not-found'] })],
+      outcome: 'recorded',
+      repositories: [report({ pullRequests: 2, mergeRecords: 1 })],
     });
     expect(source.reads).toEqual([8, 7]);
-    await home.sync(source.port, T2).execute({});
+    expect(await home.sync(source.port, T2).execute({})).toEqual({
+      outcome: 'recorded',
+      repositories: [report()],
+    });
     expect(source.reads).toEqual([8, 7, 8]);
+  });
+
+  it('keeps explicit --pr not-found as unavailable while bare sync tolerates missing linked PRs', async () => {
+    const bare = installation();
+    await bare.link(3);
+    await bare.link(5);
+    const source = forge([pull(1, 'open')]);
+    expect(await bare.sync(source.port, T1).execute({})).toEqual({
+      outcome: 'recorded',
+      repositories: [report()],
+    });
+    expect(source.reads).toEqual([5, 3]);
+
+    const explicit = installation();
+    expect(await explicit.sync(source.port, T1).execute({ pr: { repository: REPO, number: 9 } })).toEqual({
+      outcome: 'unavailable',
+      reason: 'sync-incomplete',
+      repositories: [report({ pullRequests: 0, problems: ['pull-request-not-found'] })],
+    });
   });
 
   it('stores an unreadable forge as unavailable and records no merge from a partial read', async () => {
@@ -279,6 +301,87 @@ describe('RecordForgeObservationUseCase', () => {
       expect(result).toMatchObject({ outcome: 'unavailable', repositories: [{ problems: ['owner-item-not-updated'] }] });
       expect(await home.observations.findObservation(PROJECT, REPO)).toMatchObject({ outcome: 'read' });
     }
+  });
+
+  it('sends merged pull requests to owner items only when saveMergeRecord succeeds', async () => {
+    const record = {
+      schemaVersion: 1 as const, repository: REPO, number: 2, headSha: 'a'.repeat(40), mergedAtIso: MERGED_AT,
+      firstSeenAtIso: T1, source: 'forge-observation' as const, merger: 'unknown' as const,
+    };
+    const cases: readonly (readonly [string, MergeRecordSaveOutcome | Error, boolean, readonly string[]])[] = [
+      ['created', { outcome: 'created', record }, true, []],
+      ['unchanged', { outcome: 'unchanged', record }, true, []],
+      ['merger-upgraded', { outcome: 'merger-upgraded', record }, true, []],
+      ['integrity-conflict', { outcome: 'integrity-conflict', record }, false, ['merge-record-conflict']],
+      ['refused', { outcome: 'refused', code: 'invalid' }, false, ['merge-record-not-saved']],
+      ['throw', new Error('boom'), false, ['merge-record-not-saved']],
+    ];
+    for (const [, outcome, updates, problems] of cases) {
+      const home = installation();
+      await home.waitForMerge(2);
+      const sent: ObservePullRequestItemRequest[] = [];
+      const ownerItems = {
+        observePullRequest: async (request: ObservePullRequestItemRequest) => {
+          sent.push(request);
+          return home.ownerItems.observePullRequest(request);
+        },
+      };
+      const mergeRecords = {
+        saveMergeRecord: async (): Promise<MergeRecordSaveOutcome> => {
+          if (outcome instanceof Error) throw outcome;
+          return outcome;
+        },
+        listMergeRecords: () => home.mergeRecords.listMergeRecords(),
+      };
+      const result = await home.sync(forge([pull(2, 'merged')]).port, T1, { ownerItems, mergeRecords }).execute({});
+      expect(result).toEqual({
+        outcome: problems.length === 0 ? 'recorded' : 'unavailable',
+        ...(problems.length === 0 ? {} : { reason: 'sync-incomplete' }),
+        repositories: [report({
+          mergeRecords: outcome instanceof Error ? 0 : outcome.outcome === 'created' ? 1 : 0,
+          ownerItems: updates ? 1 : 0,
+          problems: [...problems],
+        })],
+      });
+      expect(sent.map(({ state, source }) => [state, source])).toEqual(updates ? [['merged', 'merge-record']] : []);
+      const item = await home.item();
+      expect(item?.state).toBe(updates ? 'closed' : 'open');
+      expect(item?.resolution?.kind ?? null).toBe(updates ? 'merged' : null);
+    }
+  });
+
+  it('treats a final merge item and an older observation as clean no-ops against the real installation', async () => {
+    const closedFirst = installation();
+    await closedFirst.waitForMerge(3);
+    expect(await closedFirst.sync(forge([pull(3, 'closed')]).port, T1).execute({})).toMatchObject({
+      outcome: 'recorded', repositories: [{ ownerItems: 1 }],
+    });
+    expect(await closedFirst.sync(forge([pull(3, 'merged')]).port, T2).execute({})).toEqual({
+      outcome: 'recorded', repositories: [report({ mergeRecords: 1 })],
+    });
+    expect(await closedFirst.item()).toMatchObject({ state: 'closed', resolution: { kind: 'pr-closed', observedAtIso: T1 } });
+
+    const mergedFirst = installation();
+    await mergedFirst.waitForMerge(3);
+    expect(await mergedFirst.sync(forge([pull(3, 'merged')]).port, T1).execute({})).toMatchObject({
+      outcome: 'recorded', repositories: [{ mergeRecords: 1, ownerItems: 1 }],
+    });
+    expect(await mergedFirst.sync(forge([pull(3, 'closed')]).port, T2).execute({})).toEqual({
+      outcome: 'recorded', repositories: [report()],
+    });
+    expect(await mergedFirst.item()).toMatchObject({ state: 'closed', resolution: { kind: 'merged', observedAtIso: T1 } });
+
+    const stale = installation();
+    await stale.waitForMerge(3);
+    const merged = forge([], [pull(3, 'merged')]);
+    expect(await stale.sync(merged.port, T2).execute({ pr: { repository: REPO, number: 3 } })).toMatchObject({
+      outcome: 'recorded', repositories: [{ mergeRecords: 1, ownerItems: 1 }],
+    });
+    const older = forge([], [pull(3, 'closed')]);
+    expect(await stale.sync(older.port, T1).execute({ pr: { repository: REPO, number: 3 } })).toEqual({
+      outcome: 'recorded', repositories: [report()],
+    });
+    expect(await stale.item()).toMatchObject({ state: 'closed', resolution: { kind: 'merged', observedAtIso: T2 } });
   });
 
   it('reads only the named pull request and leaves the repository observation as it was', async () => {
@@ -356,22 +459,43 @@ describe('RecordForgeObservationUseCase', () => {
     expect(await home.item()).toMatchObject({ state: 'open' });
   });
 
-  it('says so after a bounded number of tries when every look finds a newer observation', async () => {
+  it('applies newer stored observation in the re-read loop and bounds continuous supersession', async () => {
     const home = installation();
+    await home.waitForMerge(3);
     const updates: string[] = [];
-    let looks = 0;
     const result = await home.sync(forge([pull(3, 'closed')]).port, T1, {
       observations: {
         saveObservation: (request) => home.observations.saveObservation(request),
+        findObservation: async () => ({
+          schemaVersion: 1, projectId: PROJECT, repository: REPO, readAtIso: T2, outcome: 'read', pullRequests: [pull(3, 'open')],
+        }),
+      },
+      ownerItems: {
+        observePullRequest: async (request: ObservePullRequestItemRequest) => {
+          updates.push(`${request.number} ${request.state}`);
+          return home.ownerItems.observePullRequest(request);
+        },
+      },
+    }).execute({});
+    expect(result).toEqual({ outcome: 'recorded', repositories: [report({ ownerItems: 2 })] });
+    expect(updates).toEqual(['3 closed', '3 open']);
+    expect(await home.item()).toMatchObject({ state: 'open', resolution: null });
+
+    const superseded = installation();
+    const seen: string[] = [];
+    let looks = 0;
+    const bounded = await superseded.sync(forge([pull(3, 'closed')]).port, T1, {
+      observations: {
+        saveObservation: (request) => superseded.observations.saveObservation(request),
         findObservation: async () => {
           looks += 1;
           const readAtIso = new Date(Date.parse(T1) + looks).toISOString();
           return { schemaVersion: 1, projectId: PROJECT, repository: REPO, readAtIso, outcome: 'read', pullRequests: [pull(3, 'open'), pull(4, 'open')] };
         },
       },
-      ownerItems: { observePullRequest: async ({ number, state }) => { updates.push(`${number} ${state}`); return { outcome: 'unchanged' }; } },
+      ownerItems: { observePullRequest: async ({ number, state }) => { seen.push(`${number} ${state}`); return { outcome: 'unchanged' }; } },
     }).execute({});
-    expect(result).toMatchObject({ outcome: 'unavailable', repositories: [{ problems: ['observation-superseded'] }] });
-    expect(updates).toEqual(['3 closed', '3 open', '3 open', '3 open']);
+    expect(bounded).toMatchObject({ outcome: 'unavailable', repositories: [{ problems: ['observation-superseded'] }] });
+    expect(seen).toEqual(['3 closed', '3 open', '3 open', '3 open']);
   });
 });
