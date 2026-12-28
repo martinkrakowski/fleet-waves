@@ -57,6 +57,16 @@ export interface RunnerSessionStatus {
   readonly workerCommand: WorkerCommandPhase;
   readonly completionReceipt: CommandCompletionReceipt | null;
   readonly artifactsCollected: boolean;
+  /**
+   * How a start settled after it returned, and the guard checks of that start.
+   * A failed one comes with `completionReceipt: null`, so a reader that does
+   * not know this field never sees a success. Absent for a runner that does
+   * not report it.
+   */
+  readonly settledStart?: {
+    readonly result: Exclude<StartRunnerSessionResult, { readonly outcome: 'unknown' }>;
+    readonly guardChecks?: readonly AgyGuardCheckRecord[];
+  };
 }
 
 export interface StartRunnerSessionRequest {
