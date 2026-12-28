@@ -285,6 +285,10 @@ describe('ReadFeatureProgressUseCase', () => {
     }
     expect(getterRuns).toBe(0);
     expect(reads.count).toBe(0);
+
+    const valid = await useCase.readFeatureProgress({ nowIso: NOW, projectIds: [PROJECT_A] });
+    expect(valid.outcome).toBe('read');
+    expect(reads.count).toBeGreaterThan(0);
   });
 
   it('accepts the maximum number of project ids', async () => {
