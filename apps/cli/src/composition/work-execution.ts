@@ -89,6 +89,7 @@ import {
   RequestAttemptAcceptanceUseCase,
   ReserveExecutionCapacityUseCase,
   SeatCatalogAdapter,
+  SeatHealthStoreAdapter,
   SeatObservationRepositoryAdapter,
   SeatTicketRepositoryAdapter,
   ShadowLedgerFileAdapter,
@@ -368,6 +369,13 @@ function seatRunnerHostsOf(model: FleetInstallationModel | undefined) {
     const { kind, maxLanes } = runner;
     return [{ name, kind, ...(maxLanes !== undefined ? { maxLanes } : {}) }];
   });
+}
+
+/** The hosts an opencode lane may run on. */
+function opencodeLaneHostNamesOf(model: FleetInstallationModel | undefined): string[] {
+  return Object.entries(model?.hosts ?? {})
+    .filter(([, { roles, runner }]) => roles.includes('lane-runner') && runner?.kind === 'opencode')
+    .map(([name]) => name);
 }
 
 /** The owner's cost class per seat id; a seat without one is left out. */
@@ -961,6 +969,15 @@ export function composeExecution(input: ComposeExecutionInput) {
   const seatCatalogForFreeSeats = new SeatCatalogAdapter(installationModel);
   // The free-seat bar, plus the seats turned off and (when the installation asks) the seats resting.
   const conductedSeats = resolveSeatsPolicy(installationModel?.policy);
+  // Seats whose key is marked on every opencode lane host are skipped only when the installation asks for it.
+  const seatHealth =
+    stateDir === undefined || inMemory
+      ? undefined
+      : {
+          enabled: conductedSeats.skipUnhealthySeatKeys,
+          load: () => new SeatHealthStoreAdapter({ stateDir }).load(),
+          hosts: opencodeLaneHostNamesOf(installationModel),
+        };
   const freeSeatBar = seatBarResolver({
     freeSeatBar: freeSeatBarResolver({
       workOrderRepo: workOrderRepository,
@@ -970,6 +987,7 @@ export function composeExecution(input: ComposeExecutionInput) {
     seatCatalog: seatCatalogForFreeSeats,
     attempts: attemptRepository,
     restMinutes: conductedSeats.restRefusedSeats === true ? conductedSeats.cooldownMinutes : 0,
+    ...(seatHealth === undefined ? {} : { health: seatHealth }),
     nowIso: () => new Date().toISOString(),
   });
   const budgetResting = budgetRestingResolver({
