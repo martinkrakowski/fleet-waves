@@ -1233,56 +1233,63 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     requestDigest: string,
   ): Promise<StartLaneRunResult> {
     const request = entry.request;
-    const validated = await this.validateStartPreconditions(request);
-    if (!validated.ok) {
-      return await this.refuseAfterIntent(request, activeKey, decision, 'reserve', validated.result);
-    }
-    const start = validated.value;
-    if (await this.branchHeldByLiveRun(request, entry.resume.fromBranch)) {
-      return await this.refuseAfterIntent(request, activeKey, decision, 'reserve', {
-        outcome: 'refused',
-        reason: 'branch-held',
-      });
-    }
-    const seat = await this.selectSalvageFixSeat(request, start);
-    if (!seat.ok) {
-      return await this.refuseAfterIntent(request, activeKey, decision, 'reserve', seat.result);
-    }
-    const brief = buildStartBrief(request, seat.value.modelAssignment, start, {
-      proseMarkdown: entry.handoverBrief,
-      seatRole: 'fix',
-    });
-    if (!brief.ok) {
-      return await this.refuseAfterIntent(request, activeKey, decision, 'brief', brief.result);
-    }
-    const reserved = await this.reserveAfresh(
-      request,
-      { model: seat.value.modelAssignment.model, tool: seat.value.modelAssignment.seatTool },
-      start.projectScope,
-    );
-    if (!reserved.ok) {
-      return reserved.result;
-    }
-    const host = reserved.host;
-    if ((host.transport === 'ssh' && host.sshAlias === null) || (host.hostKind === 'opencode' && host.port === null)) {
-      return await this.releaseAsIncomplete(request);
-    }
-    if (decision.decision === 'new') {
-      const intentFailure = await this.appendStartResumeIntent(request, activeKey, requestDigest);
-      if (intentFailure !== null) {
-        return intentFailure;
+    let step: StartLaneRunStep = 'reserve';
+    try {
+      const validated = await this.validateStartPreconditions(request);
+      if (!validated.ok) {
+        return await this.refuseAfterIntent(request, activeKey, decision, 'reserve', validated.result);
       }
+      const start = validated.value;
+      if (await this.branchHeldByLiveRun(request, entry.resume.fromBranch)) {
+        return await this.refuseAfterIntent(request, activeKey, decision, 'reserve', {
+          outcome: 'refused',
+          reason: 'branch-held',
+        });
+      }
+      const seat = await this.selectSalvageFixSeat(request, start);
+      if (!seat.ok) {
+        return await this.refuseAfterIntent(request, activeKey, decision, 'reserve', seat.result);
+      }
+      step = 'brief';
+      const brief = buildStartBrief(request, seat.value.modelAssignment, start, {
+        proseMarkdown: entry.handoverBrief,
+        seatRole: 'fix',
+      });
+      if (!brief.ok) {
+        return await this.refuseAfterIntent(request, activeKey, decision, 'brief', brief.result);
+      }
+      step = 'reserve';
+      const reserved = await this.reserveForStart(
+        request,
+        { model: seat.value.modelAssignment.model, tool: seat.value.modelAssignment.seatTool },
+        start,
+      );
+      if (!reserved.ok) {
+        return await this.refuseAfterIntent(request, activeKey, decision, 'reserve', reserved.result);
+      }
+      const host = reserved.host;
+      if (decision.decision === 'new') {
+        const intentFailure = await this.appendStartResumeIntent(request, activeKey, requestDigest);
+        if (intentFailure !== null) {
+          return intentFailure;
+        }
+      }
+      return await this.finishSalvageAfterIntent({
+        request,
+        entry,
+        start,
+        brief: brief.value,
+        seat: seat.value,
+        host,
+        recordedHost: recordedHostOf(host),
+        activeKey,
+      });
+    } catch (error) {
+      if (decision.decision === 'new') {
+        throw error;
+      }
+      return await this.recordIncomplete(request, step, 'journal-unknown');
     }
-    return await this.finishSalvageAfterIntent({
-      request,
-      entry,
-      start,
-      brief: brief.value,
-      seat: seat.value,
-      host,
-      recordedHost: recordedHostOf(host),
-      activeKey,
-    });
   }
 
   /** Step 7a: a stopped run holding the branch is preserved; only a live run blocks. */
@@ -1373,8 +1380,8 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       if (appended.outcome === 'appended') {
         return null;
       }
+      await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
       if (appended.reason === 'duplicate-key') {
-        await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
         return { outcome: 'refused', reason: 'idempotency-conflict' };
       }
       return await this.recordIncomplete(request, 'reserve', 'journal-unknown');

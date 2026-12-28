@@ -300,6 +300,7 @@ interface HarnessState {
   failBrief: boolean;
   failAttemptSave: boolean;
   failRunCreate: boolean;
+  failWorkOrderRead: boolean;
   /** Seed a competing intent for ordinal 0 during the first reserve (a TOCTOU race). */
   raceIntentDuringReserve: boolean;
   closeOrderAfterRunCreate: boolean;
@@ -349,6 +350,7 @@ async function harness(options: {
     failBrief: false,
     failAttemptSave: false,
     failRunCreate: false,
+    failWorkOrderRead: false,
     raceIntentDuringReserve: false,
     closeOrderAfterRunCreate: false,
   };
@@ -369,7 +371,12 @@ async function harness(options: {
     computeDigest: DIGEST,
     halt: { read: async () => ({ state: 'clear', record: null }) },
     workOrderRepo: {
-      findWorkOrderById: async () => state.workOrder,
+      findWorkOrderById: async () => {
+        if (state.failWorkOrderRead) {
+          throw new Error('work order store crashed');
+        }
+        return state.workOrder;
+      },
     },
     profileRead: {
       readProjectProfile: async () => ({
@@ -412,6 +419,9 @@ async function harness(options: {
       hostServesProject: () => ({ serves: true }),
       reserveFirst: async (request: LaneRunFirstReservationRequest) => {
         state.reserveCalls.push(request);
+        if (state.reservations.some((reservation) => reservation.attemptId === request.attemptId && reservation.held)) {
+          return { outcome: 'refused', reason: 'reserve-refused' };
+        }
         if (state.raceIntentDuringReserve) {
           state.raceIntentDuringReserve = false;
           const digest = digestsFor(requestFixture());
@@ -459,9 +469,32 @@ async function harness(options: {
     },
     executionJournal: {
       listActiveReservations: async () => state.reservations,
-      refreshCapacityReservationIfHeld: async () => null,
+      refreshCapacityReservationIfHeld: async (request: {
+        attemptId: string;
+        reservationId: string;
+        observedReservedAtIso: string;
+        refreshedAtIso: string;
+      }) => {
+        const held = state.reservations.find(
+          (reservation) => reservation.attemptId === request.attemptId && reservation.held,
+        );
+        if (held === undefined) {
+          return { outcome: 'not-held' };
+        }
+        if (held.id !== request.reservationId || held.reservedAtIso !== request.observedReservedAtIso) {
+          return { outcome: 'changed' };
+        }
+        const refreshed = { ...held, reservedAtIso: request.refreshedAtIso };
+        state.reservations[state.reservations.indexOf(held)] = refreshed;
+        return { outcome: 'refreshed', reservation: refreshed };
+      },
       releaseCapacityReservation: async (attemptId: string) => {
         state.released.push(attemptId);
+        state.reservations = state.reservations.map((reservation) =>
+          reservation.attemptId === attemptId && reservation.held
+            ? { ...reservation, held: false, releasedAtIso: NOW }
+            : reservation,
+        );
         return true;
       },
       appendStartIncomplete: async (fact: StartIncompleteFact) => {
@@ -704,8 +737,49 @@ describe('StartLaneRunUseCase salvage-resume execution', () => {
       expect(entries.filter((entry) => entry.outcome === 'completed'), crash).toHaveLength(1);
       expect(h.state.runs.filter((run) => run.runId === RUN_ID), crash).toHaveLength(1);
       expect(h.state.attempts.size, crash).toBe(1);
+      expect(h.state.reserveCalls, crash).toHaveLength(1);
       expect(await h.openKeys(), crash).toEqual([]);
     }
+  });
+
+  it('returns incomplete journal-unknown on a same-open retry when admission or capacity throws', async () => {
+    const key = resumeKey(0);
+    const digest = digestsFor(requestFixture());
+    const seeded = async () =>
+      await harness({
+        runs: [stoppedRunFixture()],
+        runEntries: [
+          intentEntry(SEED_ID_PREFIX + '1', key, RUN_ID, 'req:' + digest.requestDigest, {
+            recordedAtIso: NOW,
+          }),
+        ],
+      });
+
+    const repositoryFailure = await seeded();
+    repositoryFailure.state.failWorkOrderRead = true;
+    expect(await repositoryFailure.start()).toEqual({
+      outcome: 'incomplete',
+      runId: RUN_ID,
+      attemptId: ATTEMPT_ID,
+      step: 'reserve',
+      reason: 'journal-unknown',
+    });
+    expect(await repositoryFailure.openKeys()).toEqual([key]);
+
+    const capacityFailure = await seeded();
+    capacityFailure.state.reserveResult = 'throw';
+    expect(await capacityFailure.start()).toEqual({
+      outcome: 'incomplete',
+      runId: RUN_ID,
+      attemptId: ATTEMPT_ID,
+      step: 'reserve',
+      reason: 'journal-unknown',
+    });
+    expect(await capacityFailure.openKeys()).toEqual([key]);
+    capacityFailure.state.reserveResult = undefined;
+    expect((await capacityFailure.start()).outcome).toBe('started');
+    expect((await capacityFailure.entriesForKey(key)).filter((entry) => entry.kind === 'intent')).toHaveLength(1);
+    expect(await capacityFailure.openKeys()).toEqual([]);
   });
 
   it('refuses idempotency-conflict on changed payload or same-completed without matching run', async () => {
