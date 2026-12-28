@@ -12,7 +12,11 @@
  * `snapshotPlainData`, so a null, array, primitive, extra-key, accessor or
  * Proxy request is refused without a single Proxy trap or getter running and
  * without any property ever being read twice. The reference is bounded by
- * UTF-8 bytes before it is split, and no refusal ever echoes it. No
+ * UTF-8 bytes before it is split, and no refusal ever echoes it. A candidate
+ * list carries only stored ids that pass the id rule, so a corrupt stored
+ * project id (a host path) never reaches a refusal. The installation's slot
+ * budget is taken from the request exactly as the board read takes it, so
+ * this lane view and the full board keep one capacity guard. No
  * `console.*` logging anywhere.
  */
 
@@ -40,7 +44,7 @@ export interface ReadBoardLaneDependencies extends GatherBoardFactsDependencies 
 }
 
 /** The request's own keys; `ref` and `nowIso` are required, the rest optional. */
-const REQUEST_KEYS = ['ref', 'nowIso', 'sinceIso', 'nodeCap'] as const;
+const REQUEST_KEYS = ['ref', 'nowIso', 'sinceIso', 'nodeCap', 'slotBudget'] as const;
 const REQUIRED_REQUEST_KEYS: readonly string[] = ['ref', 'nowIso'];
 
 /**
@@ -69,6 +73,11 @@ function isValidNodeCap(value: unknown): value is number {
   return (
     typeof value === 'number' && Number.isSafeInteger(value) && value >= 1 && value <= MAX_LANE_WAITS_NODE_CAP
   );
+}
+
+/** The installation's slot budget: a non-negative integer, like the board read takes it. */
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isForbiddenTextCodePoint(codePoint: number): boolean {
@@ -102,6 +111,31 @@ function isValidRefId(segment: string, forbidDotDot: boolean): boolean {
   if (ENCODER.encode(segment).byteLength > MAX_LANE_WAITS_ID_BYTES) return false;
   if (forbidDotDot && segment.includes('..')) return false;
   return true;
+}
+
+/**
+ * One STORED id that may be echoed back: plain text, bounded, no whitespace,
+ * no `..` and no path separator. A stored id that fails is never echoed, so a
+ * corrupt project id (a host path, a traversing id) can never reach a
+ * refusal's candidate list.
+ */
+function isEchoableId(value: unknown): value is string {
+  return typeof value === 'string' && isValidRefId(value, true) && !value.includes('/');
+}
+
+/**
+ * The full reference of a card, when every stored id in it may be echoed;
+ * null otherwise. The reference is rebuilt from the ids, never from a stored
+ * string, so an id carrying a separator cannot forge another reference.
+ */
+function echoableRef(ref: LaneRef): string | null {
+  if (ref.kind === 'work-order') {
+    return isEchoableId(ref.workOrderId) ? 'wo:' + ref.workOrderId : null;
+  }
+  if (!isEchoableId(ref.projectId) || !isEchoableId(ref.planId) || !isEchoableId(ref.laneId)) {
+    return null;
+  }
+  return formatLaneRef(ref);
 }
 
 interface ParsedRef {
@@ -144,14 +178,23 @@ function parseRef(ref: string): ParsedRef | null {
   return { kind: 'plan', segments };
 }
 
-/** The sorted full references of the cards a short label or plan-and-label names. */
+/**
+ * The sorted full references of the cards a short label or plan-and-label
+ * names. A card whose stored ids may not be echoed is left out: the refusal
+ * never carries a stored id that failed the id rule.
+ */
 function shortLabelCandidates(board: WorkBoard, segments: readonly string[]): string[] {
   const matching = board.lanes.filter((card) =>
     segments.length === 1
       ? card.label === segments[0]
       : card.planId === segments[0] && card.label === segments[1],
   );
-  return matching.map((card) => formatLaneRef(card.ref)).sort();
+  const refs: string[] = [];
+  for (const card of matching) {
+    const ref = echoableRef(card.ref);
+    if (ref !== null) refs.push(ref);
+  }
+  return refs.sort();
 }
 
 /**
@@ -183,17 +226,49 @@ function resolvePlanSegments(
     }
   }
   if (aliased.length > 1) {
-    return {
-      resolved: null,
-      ambiguous: aliased
-        .map((entry) => formatLaneRef({ kind: 'plan', projectId: entry.planProjectId, planId: entry.planPlanId, laneId: entry.lane }))
-        .sort(),
-    };
+    const ambiguous: string[] = [];
+    for (const entry of aliased) {
+      const ref = echoableRef({
+        kind: 'plan',
+        projectId: entry.planProjectId,
+        planId: entry.planPlanId,
+        laneId: entry.lane,
+      });
+      if (ref !== null) ambiguous.push(ref);
+    }
+    return { resolved: null, ambiguous: ambiguous.sort() };
   }
   if (aliased.length === 1) {
     return { resolved: aliased[0].lane, ambiguous: null };
   }
   return { resolved: null, ambiguous: null };
+}
+
+/**
+ * Resolves a three-segment reference to the lane id the board holds. The
+ * gathered plans answer the alias questions; the derived board answers the
+ * rest, because a work order's own plan reference creates the card even when
+ * the plan was never imported or the plans store could not be read.
+ */
+function resolvePlanRef(
+  board: WorkBoard,
+  plans: ReadonlyArray<{ projectId: string; planId: string; lanes: ReadonlyArray<{ laneId: string; aliases: readonly string[] }> }>,
+  projectId: string,
+  planId: string,
+  laneId: string,
+): { resolved: string | null; ambiguous: string[] | null } {
+  const throughPlans = resolvePlanSegments(plans, projectId, planId, laneId);
+  if (throughPlans.ambiguous !== null || throughPlans.resolved !== null) {
+    return throughPlans;
+  }
+  const onBoard = board.lanes.some(
+    (card) =>
+      card.ref.kind === 'plan' &&
+      card.ref.projectId === projectId &&
+      card.ref.planId === planId &&
+      card.ref.laneId === laneId,
+  );
+  return { resolved: onBoard ? laneId : null, ambiguous: null };
 }
 
 export class ReadBoardLaneUseCase implements ReadBoardLanePort {
@@ -259,6 +334,23 @@ export class ReadBoardLaneUseCase implements ReadBoardLanePort {
       }
       nodeCap = value;
     }
+    // The installation's slot budget, taken exactly as the board read takes
+    // it: absent and null both mean "not read", so an unconfigured
+    // installation reads the same in this lane view and in the full board.
+    let slotBudget: number | null = null;
+    if (Object.hasOwn(record, 'slotBudget')) {
+      const value = record.slotBudget;
+      if (value === undefined) {
+        return refused('invalid-request', 'the request is not a plain record with only lane-read keys');
+      }
+      if (value === null) {
+        slotBudget = null;
+      } else if (!isNonNegativeInteger(value)) {
+        return refused('invalid-request', 'slotBudget is not null or a non-negative integer');
+      } else {
+        slotBudget = value;
+      }
+    }
 
     // The reference is bounded and split before any read; a malformed
     // reference is refused without echoing it.
@@ -267,7 +359,7 @@ export class ReadBoardLaneUseCase implements ReadBoardLanePort {
       return refused('malformed-ref', 'ref is not a well-formed lane reference');
     }
 
-    const facts = await gatherBoardFacts(this.deps, { nowIso, slotBudget: null });
+    const facts = await gatherBoardFacts(this.deps, { nowIso, slotBudget });
     const derived = deriveWorkBoard(facts, nowIso, this.deps.policy ?? DEFAULT_BOARD_POLICY, { sinceIso: sinceIso ?? null });
     if (!derived.ok) {
       switch (derived.reason) {
@@ -293,7 +385,7 @@ export class ReadBoardLaneUseCase implements ReadBoardLanePort {
       if (segments.length < 3) {
         return refused('short-label-ref', 'ref is a short label; use a full lane reference', shortLabelCandidates(board, segments));
       }
-      const resolved = resolvePlanSegments(facts.plans, segments[0], segments[1], segments[2]);
+      const resolved = resolvePlanRef(board, facts.plans, segments[0], segments[1], segments[2]);
       if (resolved.ambiguous !== null) {
         return refused('ambiguous-ref', 'ref is a former lane id held by more than one lane', resolved.ambiguous);
       }
@@ -325,6 +417,10 @@ export class ReadBoardLaneUseCase implements ReadBoardLanePort {
     }
     if (waits.reason === 'invalid-ref') {
       return refused('malformed-ref', 'ref is not a well-formed lane reference');
+    }
+    // The lane is not on the derived board: an absent lane, never a broken one.
+    if (waits.reason === 'lane-not-on-board') {
+      return notFound(board);
     }
     return refused('invalid-board', 'the lane waits could not be derived');
   }

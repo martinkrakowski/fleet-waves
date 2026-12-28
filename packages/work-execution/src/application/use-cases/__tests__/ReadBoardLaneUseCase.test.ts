@@ -3,7 +3,7 @@
 import { describe, expect, it } from 'vitest';
 import { types } from 'node:util';
 
-import { ReadBoardLaneUseCase, BOARD_SOURCES } from '@fleet/work-execution';
+import { ReadBoardLaneUseCase, ReadWorkBoardUseCase, BOARD_SOURCES } from '@fleet/work-execution';
 import { ProjectProfileReadAdapter } from '../../../infrastructure/adapters/ProjectProfileReadAdapter.adapter.js';
 import type { ReadBoardLaneResult, SourceReading } from '@fleet/work-execution';
 import type { LanePlanRecord } from '../../../domain/lane-plan-records.js';
@@ -220,6 +220,59 @@ describe('ReadBoardLaneUseCase', () => {
     expect(uncapped.boardLane.waits?.truncated.nodeCap).toBe(false);
   });
 
+  it('reads the installation slot budget from the request as the board read does', async () => {
+    const useCase = new ReadBoardLaneUseCase(deps());
+    const configured = await useCase.readBoardLane({ ref: `${PROJECT_ID}/${PLAN_ID}/ZZ`, nowIso: NOW, slotBudget: 4 });
+    expect(configured.outcome).toBe('not-found');
+    if (configured.outcome !== 'not-found') return;
+    expect(readingOf(configured.sources, 'installation')).toMatchObject({ status: 'read', readAtIso: NOW });
+    const unconfigured = await useCase.readBoardLane({ ref: `${PROJECT_ID}/${PLAN_ID}/ZZ`, nowIso: NOW });
+    expect(unconfigured.outcome).toBe('not-found');
+    if (unconfigured.outcome !== 'not-found') return;
+    expect(readingOf(unconfigured.sources, 'installation')).toMatchObject({ status: 'not-read', reason: 'not-configured' });
+    const explicitNull = await useCase.readBoardLane({ ref: `${PROJECT_ID}/${PLAN_ID}/ZZ`, nowIso: NOW, slotBudget: null });
+    expect(explicitNull.outcome).toBe('not-found');
+    if (explicitNull.outcome !== 'not-found') return;
+    expect(readingOf(explicitNull.sources, 'installation')).toMatchObject({ status: 'not-read', reason: 'not-configured' });
+  });
+
+  it('agrees with the full board on the installation capacity reading', async () => {
+    const lane = await new ReadBoardLaneUseCase(deps()).readBoardLane({
+      ref: `${PROJECT_ID}/${PLAN_ID}/ZZ`,
+      nowIso: NOW,
+      slotBudget: 4,
+    });
+    const board = await new ReadWorkBoardUseCase(deps()).readWorkBoard({ nowIso: NOW, slotBudget: 4 });
+    expect(lane.outcome).toBe('not-found');
+    expect(board.outcome).toBe('read');
+    if (lane.outcome !== 'not-found' || board.outcome !== 'read') return;
+    expect(readingOf(lane.sources, 'installation')).toEqual(readingOf(board.board.sources, 'installation'));
+  });
+
+  it('reads a lane of an unimported plan that a work order names', async () => {
+    const useCase = new ReadBoardLaneUseCase(
+      deps({
+        plans: { ...deps().plans, listLanePlans: async () => [] },
+        workOrders: { listWorkOrdersByProject: async () => [WORK_ORDER_RECORD] },
+      }),
+    );
+    const result = expectRead(await useCase.readBoardLane({ ref: FULL_A1, nowIso: NOW }));
+    expect(result.boardLane.card.key).toBe(FULL_A1);
+    expect(result.boardLane.card.ref).toMatchObject({ kind: 'plan', laneId: 'A1' });
+  });
+
+  it('reads a lane of an unreadable plans store that a work order names', async () => {
+    const useCase = new ReadBoardLaneUseCase(
+      deps({
+        plans: { ...deps().plans, listLanePlans: async () => { throw new Error('plan store corrupt'); } },
+        workOrders: { listWorkOrdersByProject: async () => [WORK_ORDER_RECORD] },
+      }),
+    );
+    const result = expectRead(await useCase.readBoardLane({ ref: FULL_A1, nowIso: NOW }));
+    expect(result.boardLane.card.key).toBe(FULL_A1);
+    expect(readingOf(result.boardLane.sources, 'plans')).toMatchObject({ status: 'not-read' });
+  });
+
   it('answers not-found for a lane that is not on the board', async () => {
     const useCase = new ReadBoardLaneUseCase(deps());
     const result = await useCase.readBoardLane({ ref: `${PROJECT_ID}/${PLAN_ID}/ZZ`, nowIso: NOW });
@@ -237,7 +290,7 @@ describe('ReadBoardLaneUseCase', () => {
     const useCase = new ReadBoardLaneUseCase(
       deps({ plans: { ...deps().plans, listLanePlans: async () => { throw new Error('plan store corrupt'); } } }),
     );
-    const result = await useCase.readBoardLane({ ref: FULL_A1, nowIso: NOW });
+    const result = await useCase.readBoardLane({ ref: `${PROJECT_ID}/${PLAN_ID}/ZZ`, nowIso: NOW });
     expect(result.outcome).toBe('not-found');
     if (result.outcome !== 'not-found') return;
     expect(readingOf(result.sources, 'plans')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
@@ -249,6 +302,35 @@ describe('ReadBoardLaneUseCase', () => {
     expectRefused(result, 'ambiguous-ref');
     if (result.outcome !== 'refused') return;
     expect(result.candidates).toEqual([FULL_B1, FULL_C1].sort());
+  });
+
+  it('keeps a corrupt stored project id out of a short-label candidate list', async () => {
+    const corruptPlan: LanePlanRecord = { ...PLAN_RECORD, projectId: '/var/lib/fleet' };
+    const useCase = new ReadBoardLaneUseCase(
+      deps({ plans: { ...deps().plans, listLanePlans: async () => [corruptPlan] } }),
+    );
+    const result = await useCase.readBoardLane({ ref: 'A1', nowIso: NOW });
+    expectRefused(result, 'short-label-ref');
+    if (result.outcome !== 'refused') return;
+    // The card whose stored project id is a host path is not echoed; the
+    // cards with sound ids still are.
+    expect(result.candidates).toEqual([FULL_A1, 'wo:wo-9'].sort());
+    expect(JSON.stringify(result)).not.toContain('/var/lib/fleet');
+  });
+
+  it('keeps a corrupt stored lane id out of an ambiguous candidate list', async () => {
+    const corruptPlan: LanePlanRecord = {
+      ...PLAN_RECORD,
+      lanes: [planLane('/var/lib/fleet', { aliases: ['SHARED'] }), planLane('C1', { aliases: ['SHARED'] })],
+    };
+    const useCase = new ReadBoardLaneUseCase(
+      deps({ plans: { ...deps().plans, listLanePlans: async () => [corruptPlan] } }),
+    );
+    const result = await useCase.readBoardLane({ ref: `${PROJECT_ID}/${PLAN_ID}/SHARED`, nowIso: NOW });
+    expectRefused(result, 'ambiguous-ref');
+    if (result.outcome !== 'refused') return;
+    expect(result.candidates).toEqual([FULL_C1]);
+    expect(JSON.stringify(result)).not.toContain('/var/lib/fleet');
   });
 
   it('refuses a one-segment short label and lists the matching full refs', async () => {
@@ -359,6 +441,9 @@ describe('ReadBoardLaneUseCase', () => {
       { ref: FULL_A1, nowIso: NOW, nodeCap: 0 },
       { ref: FULL_A1, nowIso: NOW, nodeCap: 1.5 },
       { ref: FULL_A1, nowIso: NOW, nodeCap: 201 },
+      { ref: FULL_A1, nowIso: NOW, slotBudget: -1 },
+      { ref: FULL_A1, nowIso: NOW, slotBudget: 1.5 },
+      { ref: FULL_A1, nowIso: NOW, slotBudget: '4' },
       { ref: FULL_A1, nowIso: null },
     ];
     for (const bad of badRequests) {

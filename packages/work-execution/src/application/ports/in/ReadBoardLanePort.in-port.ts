@@ -22,6 +22,13 @@ export interface ReadBoardLaneRequest {
   readonly sinceIso?: string | null;
   /** The waits-for node cap; a positive integer at most `MAX_LANE_WAITS_NODE_CAP`. */
   readonly nodeCap?: number;
+  /**
+   * The installation's slot budget, exactly as the board read takes it: a
+   * non-negative integer, or null when the installation was not read. It
+   * keeps this lane view and the full board on one capacity guard; absent
+   * means null, so an unconfigured installation reads the same in both.
+   */
+  readonly slotBudget?: number | null;
 }
 
 export type ReadBoardLaneRefusalCode =
