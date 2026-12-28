@@ -36,6 +36,7 @@ import type { BaseBranchValue } from '../../domain/base-branch.js';
 import { isConductorHalted } from '../../domain/conductor-halt.js';
 import { CAPACITY_RELEASE_STATES } from '../../domain/value-objects/AttemptState.vo.js';
 import { laneRunJournalState } from '../../domain/lane-run-journal.js';
+import type { LaneRunJournalEntryRecord } from '../../domain/lane-run-journal.js';
 import type { SeatHistoryEntry } from '../../domain/seat-selection.js';
 import {
   FREE_SEATS_NOT_ALLOWED_REASON,
@@ -429,6 +430,13 @@ type ResumeEntryValidation =
   | { readonly ok: false; readonly result: StartLaneRunResult };
 
 const INVALID_START_RESULT: StartLaneRunResult = { outcome: 'refused', reason: 'invalid-request' };
+
+/**
+ * How many times `abandonStart` reads the run journal again to close a
+ * `start-resume` intent a concurrent writer appended after the last read.
+ * Bounded, so a writer that keeps appending cannot hold the abandon.
+ */
+const ABANDON_CLOSE_MAX_ROUNDS = 4;
 
 /** Bounds of the normal-start pre-pass that drops explicit `undefined` optional fields. */
 const NORMAL_START_MAX_DEPTH = 16;
@@ -1916,34 +1924,53 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
    * Best effort: close every open `start-resume` intent of the abandoned run
    * with one `cancelled-unstarted` result each. A failed read or append never
    * changes the abandon's answer.
+   *
+   * The journal is read again after every round of closes: a concurrent
+   * writer may append an open intent after the read the round started from,
+   * and an intent left open would block a later resume of the run as a
+   * conflict. The rounds are bounded, so a writer that keeps appending
+   * cannot hold the abandon forever; one refused or failed close never
+   * stops the other open keys of the round.
    */
   private async closeOpenStartResumeIntents(runId: string, nowIso: string): Promise<void> {
     const deps = this.deps!;
-    try {
-      if (deps.runJournal.append === undefined || deps.newEntryId === undefined) {
+    if (deps.runJournal.append === undefined || deps.newEntryId === undefined) {
+      return;
+    }
+    for (let round = 0; round < ABANDON_CLOSE_MAX_ROUNDS; round += 1) {
+      let entries: readonly LaneRunJournalEntryRecord[];
+      try {
+        entries = await deps.runJournal.listForRun(runId);
+      } catch {
+        // A failed read never changes the abandon's answer.
         return;
       }
-      const entries = await deps.runJournal.listForRun(runId);
-      for (const key of findOpenStartResumeKeysForRun(entries)) {
-        await deps.runJournal.append({
-          version: 1,
-          entryId: deps.newEntryId(),
-          kind: 'result',
-          key,
-          runId,
-          recordedAtIso: nowIso,
-          mode: null,
-          expectedRevision: null,
-          mintedId: null,
-          outcome: 'cancelled-unstarted',
-          reasonCode: 'abandoned',
-          detail: null,
-          grantId: null,
-          state: null,
-        });
+      const openKeys = findOpenStartResumeKeysForRun(entries);
+      if (openKeys.length === 0) {
+        return;
       }
-    } catch {
-      // Best effort by design; the abandon's answer stands either way.
+      for (const key of openKeys) {
+        try {
+          await deps.runJournal.append({
+            version: 1,
+            entryId: deps.newEntryId(),
+            kind: 'result',
+            key,
+            runId,
+            recordedAtIso: nowIso,
+            mode: null,
+            expectedRevision: null,
+            mintedId: null,
+            outcome: 'cancelled-unstarted',
+            reasonCode: 'abandoned',
+            detail: null,
+            grantId: null,
+            state: null,
+          });
+        } catch {
+          // One failed close never stops the other open keys.
+        }
+      }
     }
   }
 
