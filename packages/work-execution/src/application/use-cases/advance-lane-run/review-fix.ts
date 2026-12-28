@@ -13,6 +13,7 @@ import type {
   ReviewRequest,
   ReviewRequestFinding,
   ReviewRequestKind,
+  ReviewReceiptOfKind,
   ReviewRequestResult,
   ReviewVerdict,
 } from '../../ports/out/ReviewRequestPort.out-port.js';
@@ -60,8 +61,11 @@ import type { LaneRunDecision, LaneRunFacts, LaneRunReviewFact, LaneRunSeatFact 
 import type { LaneRunResultReasonCode } from '../../../domain/lane-run-step-facts.js';
 import type { AbortWorktreeRunResult, WorktreeRunState } from '../../../application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { RunnerForAttemptResult } from '../../../application/ports/out/RunnerForAttemptPort.out-port.js';
-import { partitionFindingsByScope } from '../../../domain/review-finding-scope.js';
+import { normalisedRepoPathOf, partitionFindingsByScope } from '../../../domain/review-finding-scope.js';
+import { partitionConvergingReview } from '../../../domain/converging-review.js';
+import type { ConvergingReviewKind } from '../../../domain/converging-review.js';
 import { partitionReReview, resolvedPriorIdsOf } from '../../../domain/re-review-scope.js';
+import type { ReReviewPartition } from '../../../domain/re-review-scope.js';
 import { reviewReservedScopeOf, type ReviewReservedScope } from '../../../domain/review-reserved-scope.js';
 import { historyEntryOf, selectReviewSeat } from '../../../domain/seat-selection.js';
 import {
@@ -83,6 +87,8 @@ import { citationDecisionOf } from './review-citation.js';
 import { REVIEW_CITATION_INVALID_DETAIL, REVIEW_CITATION_STANDS_DETAIL } from '../../../domain/review-citation.js';
 import { readFrozenBriefVerified } from './frozen-manifest.js';
 import { conductedRunnerOf } from './conducted-host.js';
+import { convergingScopeOf } from './converging-reviews.js';
+import type { ConvergingReceiptReader, ConvergingScope } from './converging-reviews.js';
 import type { AdvanceStepContext, GatheredLaneRunFacts } from './step-context.js';
 import { appendRunIntent, appendRunResult, intentMintedIdOf, performPark, refusedResult, saveOrRefuse } from './step-context.js';
 import { keyRecordedSeat } from './fix-seat-key.js';
@@ -535,6 +541,8 @@ interface ReReviewScope {
   readonly kind: 'scoped';
   readonly context: ReReviewContext;
   readonly fixFiles: readonly string[];
+  /** Present exactly when `context.converging` is: the lines the fix changed, and the model that was asked. */
+  readonly converging?: Pick<ConvergingScope, 'changedLines'> & { readonly requestedModel: string };
 }
 
 /** An unscoped review after a fix round, with the fix-diff files the conductor read from git. */
@@ -564,12 +572,7 @@ const STRICT = (reason: Extract<ReReviewDecision, { kind: 'strict' }>['reason'])
 /** At most this many prior findings are scoped; more means the strict verdict. */
 const MAX_RE_REVIEW_PRIOR_FINDINGS = 50;
 
-type EarlierReceipt = {
-  readonly receiptId: string;
-  readonly verdict: string;
-  readonly findings: readonly ReviewRequestFinding[];
-  readonly superseded?: true;
-};
+type EarlierReceipt = ReviewReceiptOfKind;
 type EarlierReceiptAt = { readonly segment: AttemptRecord; readonly receipt: EarlierReceipt };
 
 /** Every earlier head of this run, newest first: the newest attempt of each distinct head. Null on a missing record. */
@@ -594,13 +597,14 @@ function earlierHeadSegmentsOf(
   return segments;
 }
 
-/** The code-review receipts of one earlier head: journalled requests first, then the head's latest. Null when unreadable. */
+/** The receipts of one kind at one earlier head: journalled requests first, then the head's latest. Null when unreadable. */
 async function receiptsAtHeadOf(
   ctx: AdvanceStepContext,
   entries: readonly LaneRunJournalEntryRecord[],
   gathered: GatheredLaneRunFacts,
   segment: AttemptRecord,
   seenMinted: Set<string>,
+  kind: ConvergingReviewKind,
 ): Promise<EarlierReceipt[] | null> {
   const reviewRequest = ctx.deps.reviewRequest!;
   if (segment.artifacts === null) {
@@ -622,7 +626,7 @@ async function receiptsAtHeadOf(
       continue;
     }
     const parsedKey = parseLaneRunKey(entry.key);
-    if (parsedKey === null || parsedKey.kind !== 'step' || parsedKey.step !== 'code-review' || parsedKey.head12 !== segmentHead12) {
+    if (parsedKey === null || parsedKey.kind !== 'step' || parsedKey.step !== kind || parsedKey.head12 !== segmentHead12) {
       continue;
     }
     seenMinted.add(entry.mintedId);
@@ -645,7 +649,7 @@ async function receiptsAtHeadOf(
     const found = await reviewRequest.findLatestReceiptOfKind({
       attemptId: owner.id,
       candidateHeadSha: segmentHead,
-      kind: 'code-review',
+      kind,
     });
     if (found.outcome === 'found') {
       add(found.receipt);
@@ -704,13 +708,95 @@ async function openFindingsOf(
   return [...open.values()];
 }
 
-async function reReviewContextOf(
+/** The commit ids a review request takes: 40 lowercase hex. */
+const REVIEW_HEAD_PATTERN = /^[0-9a-f]{40}$/;
+
+/** The stored receipts the converging rule asks for, read under the attempts that collected their head. */
+function convergingReceiptReaderOf(
   ctx: AdvanceStepContext,
   runId: string,
+  gathered: GatheredLaneRunFacts,
+  segments: readonly AttemptRecord[],
+  entries: readonly LaneRunJournalEntryRecord[],
+): ConvergingReceiptReader {
+  // A receipt says nothing about its run: only one under a request id that this run's journal minted is this run's.
+  const ownRequestIds = new Set<string | null>(
+    entries.filter((entry) => entry.kind === 'intent' && entry.runId === runId && entry.mintedId !== null).map((entry) => entry.mintedId),
+  );
+  return {
+    receiptOf: async (requestId, head12) => {
+      for (const attempt of gathered.attemptRecords) {
+        const headSha = attempt?.artifacts?.headCommit;
+        if (!attempt || headSha === undefined || head12Of(headSha) !== head12) {
+          continue;
+        }
+        const found = await ctx.deps.reviewRequest!.findReviewReceipt({ attemptId: attempt.id, requestId, candidateHeadSha: headSha });
+        if (found.outcome !== 'not-found') {
+          return found.outcome === 'found' ? found.receipt : null;
+        }
+      }
+      return null;
+    },
+    receiptsAt: async (kind, headSha) => {
+      const segment = segments.find((attempt) => attempt.artifacts?.headCommit === headSha);
+      const atHead = segment === undefined ? null : await receiptsAtHeadOf(ctx, entries, gathered, segment, new Set(), kind);
+      return atHead?.filter((receipt) => ownRequestIds.has(receipt.requestId)) ?? null;
+    },
+  };
+}
+
+/**
+ * The scope with the converging rule added, when `policy.conductor.convergingReviews` is on and a review by the
+ * requested model may use it; else the scope as it is. Only a code review of a later round has a scope
+ * (`reReviewContextOf`), so no other review gets here. Never throws.
+ */
+async function withConvergingRule(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  latest: AttemptRecord,
+  head: string,
+  requestedModel: string | undefined,
+  scope: ReReviewScope,
+  receipts: ConvergingReceiptReader,
+  entries: readonly LaneRunJournalEntryRecord[],
+): Promise<ReReviewScope> {
+  if (
+    ctx.deps.convergingReviews !== true ||
+    requestedModel === undefined ||
+    ![scope.context.fixBaseSha, head].every((commit) => REVIEW_HEAD_PATTERN.test(commit))
+  ) {
+    return scope;
+  }
+  const facts = await convergingScopeOf({
+    receipts,
+    entries,
+    artifacts: ctx.deps.artifactPort,
+    latest,
+    head,
+    baseHead: scope.context.fixBaseSha,
+    fixFiles: scope.fixFiles,
+    tier: record.tier,
+    kind: 'code-review',
+  });
+  if (facts === null || !facts.eligibleFor(requestedModel)) {
+    return scope;
+  }
+  return {
+    ...scope,
+    context: { ...scope.context, converging: true },
+    converging: { changedLines: facts.changedLines, requestedModel },
+  };
+}
+
+async function reReviewContextOf(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
   gathered: GatheredLaneRunFacts,
   latest: AttemptRecord,
   head: string,
   round: number,
+  /** The model the review was asked of; without it the converging rule is not used. */
+  requestedModel: string | undefined,
 ): Promise<ReReviewDecision> {
   if (round < 1) {
     return { kind: 'none' };
@@ -724,11 +810,11 @@ async function reReviewContextOf(
       return STRICT('re-review-context-error');
     }
     // EVERY code-review receipt of the run at an earlier head, in journal order; heads oldest first.
-    const entries = await ctx.deps.runJournal.listForRun(runId);
+    const entries = await ctx.deps.runJournal.listForRun(record.runId);
     const receipts: EarlierReceiptAt[] = [];
     const seenMinted = new Set<string>();
     for (const segment of [...segments].reverse()) {
-      const atHead = await receiptsAtHeadOf(ctx, entries, gathered, segment, seenMinted);
+      const atHead = await receiptsAtHeadOf(ctx, entries, gathered, segment, seenMinted, 'code-review');
       if (atHead === null) {
         return STRICT('prior-receipt-unreadable');
       }
@@ -769,7 +855,9 @@ async function reReviewContextOf(
     if (priorFindings.length === 0) {
       return { kind: 'full', fixFiles };
     }
-    return { kind: 'scoped', context: { fixBaseSha: baseHead, priorFindings }, fixFiles };
+    const scope: ReReviewScope = { kind: 'scoped', context: { fixBaseSha: baseHead, priorFindings }, fixFiles };
+    const reader = convergingReceiptReaderOf(ctx, record.runId, gathered, segments, entries);
+    return await withConvergingRule(ctx, record, latest, head, requestedModel, scope, reader, entries);
   } catch {
     return STRICT('re-review-context-error');
   }
@@ -824,6 +912,62 @@ async function recordFollowUpFindings(
   }
 }
 
+type ReviewedReceipt = { readonly findings: readonly ReviewRequestFinding[]; readonly reviewerModel: string };
+
+/** Whether every finding cites a line its file has at the head. A count that cannot be read answers no. */
+async function citedLinesExist(
+  ctx: AdvanceStepContext,
+  latest: AttemptRecord,
+  head: string,
+  findings: readonly ReviewRequestFinding[],
+): Promise<boolean> {
+  const host = conductedRunnerOf(latest);
+  if (host === null) {
+    return false;
+  }
+  try {
+    for (const { filePath, line } of findings) {
+      const path = filePath === null ? null : normalisedRepoPathOf(filePath, latest.worktreePath);
+      const count =
+        path === null ? null : ((await ctx.deps.artifactPort.readFileLineCount?.(latest.worktreePath, head, path, host)) ?? null);
+      if (count === null || line === null || !(line <= count)) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The partition of a re-review receipt: by the converging rule when the request asked for it and the model that was
+ * asked answered, else by the re-review scope. Null when a finding that the converging rule would keep for later
+ * cites a line that is not known to exist: the review then fails with every finding.
+ */
+async function reReviewPartitionOf(
+  ctx: AdvanceStepContext,
+  latest: AttemptRecord,
+  head: string,
+  receipt: ReviewedReceipt,
+  scope: ReReviewScope,
+): Promise<ReReviewPartition<ReviewRequestFinding> | null> {
+  const input = {
+    findings: receipt.findings,
+    prior: scope.context.priorFindings,
+    fixFiles: scope.fixFiles,
+    worktreePath: latest.worktreePath,
+    trackedPaths: await trackedPathsOf(ctx, latest, head),
+  };
+  if (scope.converging === undefined || receipt.reviewerModel !== scope.converging.requestedModel) {
+    return partitionReReview(input);
+  }
+  const partition = partitionConvergingReview({ ...input, kind: 'code-review', changedLines: scope.converging.changedLines });
+  // When something blocks, nothing is kept for later, so no line is read.
+  const kept = partition.blocking.length > 0 ? [] : partition.followUps;
+  return (await citedLinesExist(ctx, latest, head, kept)) ? partition : null;
+}
+
 /**
  * The journal result of a re-review receipt (owner decision 2026-12-15).
  * Deterministic: a prior finding id without an explicit resolved verdict is
@@ -840,23 +984,23 @@ async function recordFollowUpFindings(
  * open in the assessment, so the head is blocked by a finding the reviewer
  * already answered. A refused or failed recording fails closed to
  * `review-failed` rather than downgrading the receipt.
+ *
+ * Under the converging rule (`reReviewPartitionOf`) only the partition differs: a major in a file of the fix may be
+ * a follow-up too, and one outside it blocks unless the reviewer marked it as one that can wait.
  */
 async function reReviewDispositionOf(
   ctx: AdvanceStepContext,
   latest: AttemptRecord,
   head: string,
-  receipt: { readonly findings: readonly ReviewRequestFinding[] },
+  receipt: ReviewedReceipt,
   mapped: { readonly result: 'completed' | 'refused'; readonly reasonCode: LaneRunResultReasonCode; readonly detail: string | null },
   scope: ReReviewScope,
 ): Promise<typeof mapped> {
-  const partition = partitionReReview({
-    findings: receipt.findings,
-    prior: scope.context.priorFindings,
-    fixFiles: scope.fixFiles,
-    worktreePath: latest.worktreePath,
-    trackedPaths: await trackedPathsOf(ctx, latest, head),
-  });
   const failed = { result: 'completed' as const, reasonCode: 'review-failed' as LaneRunResultReasonCode, detail: null };
+  const partition = await reReviewPartitionOf(ctx, latest, head, receipt, scope);
+  if (partition === null) {
+    return failed;
+  }
   if (partition.unresolvedPriorIds.length > 0) {
     if (partition.blocking.length > 0) {
       return failed;
@@ -889,6 +1033,11 @@ async function reReviewDispositionOf(
     return recorded ? { result: 'completed', reasonCode: 'review-passed', detail: 'follow-up-findings' } : failed;
   }
   return failed;
+}
+
+/** The review seat an attempt's plan names at this index. */
+function reviewSeatAt(attempt: AttemptRecord, seatIndex: number) {
+  return SeatPlan.create(attempt.seatPlan).value?.getSeats('review')[seatIndex];
 }
 
 interface ReviewInputs {
@@ -924,8 +1073,7 @@ async function reviewInputsOf(
   if (workOrder === null) {
     return { ok: false, result: { outcome: 'waiting', reason: 'facts-inconsistent' } };
   }
-  const planResult = SeatPlan.create(latest.seatPlan);
-  const reviewerSeat = planResult.value?.getSeats('review')[decision.seatIndex];
+  const reviewerSeat = reviewSeatAt(latest, decision.seatIndex);
   if (reviewerSeat === undefined) {
     return { ok: false, refuse: 'review-seat-unavailable' };
   }
@@ -1215,7 +1363,7 @@ export async function performReview(
   // Owner decision 2026-12-15: a code-review at round >= 1 is scoped.
   const scopeDecision: ReReviewDecision =
     decision.step === 'code-review'
-      ? await reReviewContextOf(ctx, record.runId, gathered, latest, head, decision.round)
+      ? await reReviewContextOf(ctx, record, gathered, latest, head, decision.round, reviewerModel)
       : { kind: 'none' };
   // Under `strict` the receipt's own verdict stands: no out-of-path disposition may
   // turn a failure into a pass. The out-of-path disposition runs only under `none` and `full`.
@@ -1739,7 +1887,7 @@ async function receiptDispositionOf(
   gathered: GatheredLaneRunFacts,
   latest: AttemptRecord,
   head: string,
-  receipt: { readonly findings: readonly ReviewRequestFinding[] },
+  receipt: ReviewedReceipt,
   mapped: MappedReceipt,
   scope: ReReviewDecision,
   passMayStand: boolean,
@@ -1900,7 +2048,7 @@ async function reconciledReceiptResultOf(
   latest: AttemptRecord,
   headCommit: string,
   decision: Extract<LaneRunDecision, { kind: 'reconcile' }>,
-  round: number,
+  review: { readonly round: number; readonly seatIndex: number },
   receipt: Extract<FindReviewReceiptResult, { outcome: 'found' }>['receipt'],
 ): Promise<MappedReceipt | null> {
   const mapped = reviewResultOfReceiptDecision(receipt);
@@ -1916,10 +2064,11 @@ async function reconciledReceiptResultOf(
     return { result: 'completed', reasonCode: 'review-unknown', detail: REVIEW_CITATION_INVALID_DETAIL };
   }
   // A reconciled code-review at round >= 1 gets the SAME scoped disposition as
-  // the live path; a context that cannot be built never lets a pass through.
+  // the live path; a context that cannot be built never lets a pass through. The model that was asked is
+  // the one of the key's seat, as in `reviewInputsOf`.
   const scope: ReReviewDecision =
     decision.step === 'code-review'
-      ? await reReviewContextOf(ctx, record.runId, gathered, latest, headCommit, round)
+      ? await reReviewContextOf(ctx, record, gathered, latest, headCommit, review.round, reviewSeatAt(latest, review.seatIndex)?.model)
       : { kind: 'none' };
   const passMayStand = scope.kind === 'strict' && scope.reason === 'prior-findings-over-cap';
   const resolved = await receiptDispositionOf(ctx, gathered, latest, headCommit, receipt, mapped, scope, passMayStand);
@@ -1994,7 +2143,7 @@ export async function reconcileReview(
   if (found.outcome === 'found') {
     const resolved =
       overBoundReceiptResultOf(found.receipt) ??
-      (await reconciledReceiptResultOf(ctx, record, gathered, latest, headCommit, decision, parsed.round, found.receipt));
+      (await reconciledReceiptResultOf(ctx, record, gathered, latest, headCommit, decision, parsed, found.receipt));
     if (resolved === null) {
       // An unreadable store never turns the receipt into a standing failure.
       return ambiguousReview(ctx, request, decision);

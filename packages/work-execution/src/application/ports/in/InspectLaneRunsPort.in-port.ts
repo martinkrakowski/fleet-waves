@@ -71,6 +71,16 @@ export interface LaneRunGatingView {
   readonly line: string;
 }
 
+/** What the reviews of a run kept for later, read from their stored receipts. */
+export interface LaneRunFollowUpsView {
+  /** All of them, also those over the limit of `findings`. */
+  readonly total: number;
+  /** False when a review could not be read or its receipt and the journal disagree: there may be more. */
+  readonly complete: boolean;
+  /** At most 50, oldest first, each with bounded text; one that cannot be shown is redacted. */
+  readonly findings: readonly LaneRunParkFindingView[];
+}
+
 export interface LaneRunStatusView {
   readonly runId: string;
   readonly workOrderId: string;
@@ -123,6 +133,10 @@ export interface LaneRunStatusView {
   readonly stageSeconds: StageSeconds;
   /** Absent unless the run is gating and the gate has recorded a running-command progress entry. */
   readonly gating?: LaneRunGatingView;
+  /** Present when the journal says that a review of the run passed with follow-ups; no receipt is read for it. */
+  readonly hasFollowUps?: true;
+  /** Only when this run was asked for by id: absent when it has no follow-ups and every review could be read. */
+  readonly followUpFindings?: LaneRunFollowUpsView;
 }
 
 /** CB52: a stale run-less approved work order, by id and age only. */

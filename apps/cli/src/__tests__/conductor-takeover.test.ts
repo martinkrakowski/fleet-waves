@@ -385,6 +385,10 @@ const NEW_FILE = join(tmpdir(), 'fleet-takeover-new.md');
 
 const STORE_TEXTS = Object.fromEntries(Object.entries(STORES).map(([name, records]) => [name, JSON.stringify(records)]));
 
+/** The one line that keeps the handover out of a pull request; the steps and the handover both carry it. */
+const LOCAL_NOTE =
+  'The handover stays local; write a description of your own that names what the change does and what proves it.';
+
 describe('conductor takeover', () => {
   it('prints the plan of a parked run with its newest commit, findings and commits per attempt', async () => {
     const { runtime, readPullRequest } = setup();
@@ -436,6 +440,21 @@ describe('conductor takeover', () => {
     expect(answer.document.handover.startsWith(`Work order: ${WORK_ORDER_ID}\n`)).toBe(true);
     expect(answer.document.nextSteps.join('\n')).toContain(`Work order: ${WORK_ORDER_ID}`);
     expect(answer.document.nextSteps.join('\n')).toContain('conductor close-work-order --bind-external');
+  });
+
+  it('suggests a description the person writes and says that the handover stays local', async () => {
+    const { document } = await takeover(setup().runtime);
+    const steps: string[] = document.nextSteps;
+    const create = steps.findIndex((step) => step.startsWith('gh pr create '));
+    expect(steps[create]).toBe(
+      `gh pr create --base 'main' --head 'takeover/feature-x-00000001' --title 'Work order: ${WORK_ORDER_ID}' --body-file '<your-description.md>'  # the body starts with: Work order: ${WORK_ORDER_ID}`,
+    );
+    expect(steps[create - 1]).toBe(LOCAL_NOTE);
+    expect(steps.filter((step) => step === LOCAL_NOTE)).toHaveLength(1);
+    expect(steps.join('\n')).not.toContain('handover-file');
+    expect(document.handover.startsWith(
+      `Work order: ${WORK_ORDER_ID}\n\n# Manual takeover handover\n\n${LOCAL_NOTE}\n\nBrief: `,
+    )).toBe(true);
   });
 
   it('refuses a run that is not parked', async () => {
@@ -846,7 +865,9 @@ describe('conductor takeover --yes', () => {
       expect((await lstat(handover)).mode & 0o777).toBe(0o600);
       const steps = answer.document.nextSteps.join('\n');
       expect(steps).toContain(`cd '${worktreePath}' && yarn install --immutable`);
-      expect(steps).toContain(`--body-file '${handover}'`);
+      expect(steps).toContain("--body-file '<your-description.md>'");
+      expect(steps).not.toContain(handover);
+      expect(text).toContain(LOCAL_NOTE);
       expect(steps).not.toContain('worktree add');
     });
   }, 60_000);
@@ -958,6 +979,26 @@ describe('conductor takeover --yes', () => {
       expect(answer.document).toEqual({ outcome: 'refused', reason: 'not-parked' });
       expect(current.readLease).not.toHaveBeenCalled();
       expect(current.createWorktreeOnNewBranch).not.toHaveBeenCalled();
+    });
+  });
+
+  it('never prints the path of the handover file in a next step, written or not', async () => {
+    await withFolder(async (stateDir, handover) => {
+      const written = await prepare(setup(), stateDir, handover);
+      expect(written.document).toMatchObject({ outcome: 'prepared', handoverPath: handover, handoverWritten: true });
+      expect(written.document.nextSteps.join('\n')).toContain('gh pr create ');
+      expect(written.document.nextSteps.join('\n')).not.toContain(handover);
+
+      const late = `${handover}.late`;
+      const current = setup();
+      current.createWorktreeOnNewBranch.mockImplementation(async () => {
+        await writeFile(late, 'mine');
+        return { outcome: 'created' };
+      });
+      const unwritten = await prepare(current, stateDir, late);
+      expect(unwritten.document).toMatchObject({ outcome: 'prepared', handoverPath: late, handoverWritten: false });
+      expect(unwritten.document.nextSteps.join('\n')).toContain('gh pr create ');
+      expect(unwritten.document.nextSteps.join('\n')).not.toContain(late);
     });
   });
 

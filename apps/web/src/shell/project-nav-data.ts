@@ -11,10 +11,11 @@
  * included), matching an unfiltered `/lanes`.
  */
 
-import {
-  createFleetWebApiClient,
-  type FleetWebApiClient,
+import type {
+  FleetWebApiClient,
+  LiveEndpointResult,
 } from "../lib/api-client";
+import { serverReads } from "./server-reads";
 import {
   getProjectAttemptCounts,
   totalAttemptsCount,
@@ -99,13 +100,18 @@ function compareByProjectId(a: string, b: string): number {
  */
 export async function loadProjectNav(client?: FleetWebApiClient): Promise<ProjectNavData> {
   try {
-    return await loadProjectNavFrom(client ?? createFleetWebApiClient());
+    return await loadProjectNavFrom(client ?? serverReads);
   } catch {
     return fixtureProjectNavData("the project list could not be loaded");
   }
 }
 
 async function loadProjectNavFrom(client: FleetWebApiClient): Promise<ProjectNavData> {
+  // Start both sidebar reads together; the attempts read may already be needed
+  // by the page, so it is never held behind the projects read.
+  const attemptsPromise = client.fetchAttemptList({ limit: 200 }, null);
+  // If the projects read fails and returns early, keep the started read handled.
+  attemptsPromise.catch(() => null);
   const projectsEndpoint = await client.fetchProjectList(
     { status: "active" },
     null,
@@ -134,7 +140,14 @@ async function loadProjectNavFrom(client: FleetWebApiClient): Promise<ProjectNav
     label: project.displayName,
   }));
 
-  const attemptsEndpoint = await client.fetchAttemptList({ limit: 200 }, null);
+  const attemptsEndpoint: LiveEndpointResult<null> = await attemptsPromise.catch(
+    () => ({
+      source: "fixture-fallback",
+      status: null,
+      data: null,
+      fallbackReason: "the attempts list could not be loaded",
+    }),
+  );
   const parsedAttempts =
     attemptsEndpoint.source === "api"
       ? parseAttemptListEnvelope(attemptsEndpoint.data)
