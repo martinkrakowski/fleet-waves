@@ -12,6 +12,9 @@ import {
   FEATURE_PROGRESS_REQUIRED_SOURCES,
   READ_FEATURE_PROGRESS_MAX_PROJECTS,
   ReadFeatureProgressUseCase,
+  deriveWorkBoard,
+  gatherBoardFacts,
+  scopeFeatureProgressFacts,
   type BoardOwnerItemFact,
   type BoardQuestionFact,
   type LanePlanRecord,
@@ -21,6 +24,7 @@ import {
   type ReadFeatureProgressDependencies,
   type ReadFeatureProgressResult,
   type SourceReading,
+  type WorkOrderRecord,
 } from '@fleet/work-execution';
 
 const NOW = '2026-12-28T10:00:00.000Z';
@@ -43,6 +47,7 @@ interface FixtureOptions {
   readonly plans?: readonly LanePlanRecord[];
   readonly links?: readonly PullRequestLinkRecord[];
   readonly merges?: readonly MergeRecordRecord[];
+  readonly workOrders?: readonly WorkOrderRecord[];
   readonly ownerItems?: readonly BoardOwnerItemFact[];
   readonly questions?: readonly BoardQuestionFact[];
   readonly failDeclarations?: boolean;
@@ -50,15 +55,20 @@ interface FixtureOptions {
   readonly isProxy?: (value: unknown) => boolean;
 }
 
-function planLane(laneId: string): LanePlanRecord['lanes'][number] {
+/** A plan lane; `after` names the predecessors the lane waits for. */
+function planLane(
+  laneId: string,
+  after: LanePlanRecord['lanes'][number]['after'] = [],
+  aliases: readonly string[] = [],
+): LanePlanRecord['lanes'][number] {
   return {
     laneId,
-    aliases: [],
+    aliases: [...aliases],
     scope: 'scope-' + laneId,
     packages: [],
     sharedFiles: [],
     tier: 2,
-    after: [],
+    after,
     decisions: [],
     status: 'planned',
     brief: null,
@@ -72,6 +82,7 @@ function plan(
   planId: string,
   featureSet: { readonly id: string; readonly title: string } | null | undefined,
   laneIds: readonly string[],
+  lanes?: readonly LanePlanRecord['lanes'][number][],
 ): LanePlanRecord {
   return {
     version: 1,
@@ -81,7 +92,7 @@ function plan(
     digest: 'a'.repeat(64),
     doc: planId + '.md',
     ...(featureSet === undefined ? {} : { featureSet }),
-    lanes: laneIds.map(planLane),
+    lanes: lanes ?? laneIds.map((laneId) => planLane(laneId)),
     decisions: [],
     exclusiveOrder: [],
     importedAtIso: EARLIER,
@@ -148,7 +159,7 @@ function fixture(options: FixtureOptions = {}): {
       listPullRequestLinkConflicts: async () => track([]),
     },
     workOrders: {
-      listWorkOrdersByProject: async () => track([]),
+      listWorkOrdersByProject: async () => track(options.workOrders ?? []),
     },
     attempts: {
       listAllAttempts: async () => track([]),
@@ -215,6 +226,58 @@ function sourceReading(progress: { readonly sources: readonly SourceReading[] },
   const reading = progress.sources.find((entry) => entry.source === source);
   expect(reading, 'expected a reading for ' + source).toBeDefined();
   return reading as SourceReading;
+}
+
+/** A work order of a plan lane; `state` is the board's own state of it. */
+function workOrder(
+  id: string,
+  projectId: string,
+  planId: string,
+  laneId: string,
+  state: WorkOrderRecord['state'],
+): WorkOrderRecord {
+  return {
+    id,
+    projectId,
+    taskId: 'task-' + id,
+    laneId,
+    repository: 'example-org/repository',
+    baseCommit: 'b'.repeat(40),
+    ownedPaths: ['src/a.ts'],
+    policyRevision: 'pol-1',
+    prerequisiteWorkOrderIds: [],
+    state,
+    revision: 1,
+    createdAtIso: EARLIER,
+    updatedAtIso: NOW,
+    planRef: { projectId, planId, laneId },
+  };
+}
+
+/**
+ * The board of the requested projects, scoped as the use case scopes it: the
+ * wait guards of a lane say what it waits for.
+ */
+async function scopedBoard(
+  deps: ReadFeatureProgressDependencies,
+  projectIds: readonly string[],
+) {
+  const facts = await gatherBoardFacts(deps, { nowIso: NOW, slotBudget: null });
+  const scoped = scopeFeatureProgressFacts(facts, new Set(projectIds));
+  const board = deriveWorkBoard(scoped, NOW);
+  if (!board.ok) {
+    throw new Error('unexpected board refusal: ' + board.reason);
+  }
+  return board.board;
+}
+
+/** The dependency guards of a card: the rows that say what the lane waits for. */
+function dependencyGuards(
+  card: { readonly waitsOn: readonly { readonly reason: string; readonly state: string }[] } | undefined,
+): { readonly reason: string; readonly state: string }[] {
+  return (card?.waitsOn ?? [])
+    .filter((row) => row.reason === 'after-not-done' || row.reason === 'after-unresolved')
+    .map((row) => ({ reason: row.reason, state: row.state }));
 }
 
 describe('ReadFeatureProgressUseCase', () => {
@@ -545,5 +608,104 @@ describe('ReadFeatureProgressUseCase', () => {
     expect(progress.featureSets).toHaveLength(1);
     expect(progress.featureSets[0].planIds).toEqual([PROJECT_A + '/' + PLAN_A]);
     expect(progress.featureSets[0].unlinkedMergedCount).toBe(1);
+  });
+
+  it('reads a requested lane whose predecessor in another project merged as queued', async () => {
+    const { deps } = fixture({
+      profiles: [profile(PROJECT_A, REPO_A), profile(PROJECT_B, REPO_B)],
+      plans: [
+        plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, ['A1', 'A2'], [
+          planLane('A1'),
+          planLane('A2', [{ projectId: PROJECT_B, planId: PLAN_B, laneId: 'B1' }]),
+        ]),
+        plan(PROJECT_B, PLAN_B, { id: 'beta', title: 'Beta' }, ['B1']),
+      ],
+      links: [link(REPO_B, 1, PROJECT_B, PLAN_B, 'B1')],
+      merges: [merge(REPO_B, 1)],
+    });
+    const progress = await readProgress(deps, [PROJECT_A]);
+    expect(progress.featureSets.map((row) => row.featureSetId)).toEqual(['alpha']);
+    expect(progress.featureSets[0]).toMatchObject({
+      planIds: [PROJECT_A + '/' + PLAN_A],
+      counts: {
+        merged: 0,
+        inFlight: 0,
+        parked: 0,
+        queued: 2,
+        excluded: 0,
+        rollup: 0,
+        totalCounted: 2,
+      },
+    });
+  });
+
+  it('does not read a merged predecessor in another project as an unresolved dependency', async () => {
+    const { deps } = fixture({
+      profiles: [profile(PROJECT_A, REPO_A), profile(PROJECT_B, REPO_B)],
+      plans: [
+        plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, ['A1', 'A2'], [
+          planLane('A1'),
+          planLane('A2', [{ projectId: PROJECT_B, planId: PLAN_B, laneId: 'B1' }]),
+        ]),
+        plan(PROJECT_B, PLAN_B, { id: 'beta', title: 'Beta' }, ['B1']),
+      ],
+      links: [link(REPO_B, 1, PROJECT_B, PLAN_B, 'B1')],
+      merges: [merge(REPO_B, 1)],
+    });
+    const board = await scopedBoard(deps, [PROJECT_A]);
+    const card = board.lanes.find((lane) => lane.key === PROJECT_A + '/' + PLAN_A + '/A2');
+    expect(card?.placement).toBe('queued');
+    expect(dependencyGuards(card)).toEqual([]);
+  });
+
+  it('does not read a predecessor in another project recorded as merged as an unresolved dependency', async () => {
+    const { deps } = fixture({
+      profiles: [profile(PROJECT_A, REPO_A), profile(PROJECT_B, REPO_B)],
+      plans: [
+        plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, ['A1', 'A2'], [
+          planLane('A1'),
+          planLane('A2', [{ projectId: PROJECT_B, planId: PLAN_B, laneId: 'B1' }]),
+        ]),
+        plan(PROJECT_B, PLAN_B, { id: 'beta', title: 'Beta' }, ['B1']),
+      ],
+      workOrders: [workOrder('wo-b1', PROJECT_B, PLAN_B, 'B1', 'merged')],
+    });
+    const board = await scopedBoard(deps, [PROJECT_A]);
+    const card = board.lanes.find((lane) => lane.key === PROJECT_A + '/' + PLAN_A + '/A2');
+    expect(dependencyGuards(card)).toEqual([]);
+  });
+
+  it('does not read a merged predecessor named by an alias in another project as an unresolved dependency', async () => {
+    const { deps } = fixture({
+      profiles: [profile(PROJECT_A, REPO_A), profile(PROJECT_B, REPO_B)],
+      plans: [
+        plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, ['A1', 'A2'], [
+          planLane('A1'),
+          planLane('A2', [{ projectId: PROJECT_B, planId: PLAN_B, laneId: 'B1-old' }]),
+        ]),
+        plan(PROJECT_B, PLAN_B, { id: 'beta', title: 'Beta' }, [], [planLane('B1', [], ['B1-old'])]),
+      ],
+      links: [link(REPO_B, 1, PROJECT_B, PLAN_B, 'B1')],
+      merges: [merge(REPO_B, 1)],
+    });
+    const board = await scopedBoard(deps, [PROJECT_A]);
+    const card = board.lanes.find((lane) => lane.key === PROJECT_A + '/' + PLAN_A + '/A2');
+    expect(dependencyGuards(card)).toEqual([]);
+  });
+
+  it('reads a predecessor in another project that has not merged as an unresolved dependency', async () => {
+    const { deps } = fixture({
+      profiles: [profile(PROJECT_A, REPO_A), profile(PROJECT_B, REPO_B)],
+      plans: [
+        plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, ['A1', 'A2'], [
+          planLane('A1'),
+          planLane('A2', [{ projectId: PROJECT_B, planId: PLAN_B, laneId: 'B1' }]),
+        ]),
+        plan(PROJECT_B, PLAN_B, { id: 'beta', title: 'Beta' }, ['B1']),
+      ],
+    });
+    const board = await scopedBoard(deps, [PROJECT_A]);
+    const card = board.lanes.find((lane) => lane.key === PROJECT_A + '/' + PLAN_A + '/A2');
+    expect(dependencyGuards(card)).toEqual([{ reason: 'after-unresolved', state: 'blocked' }]);
   });
 });

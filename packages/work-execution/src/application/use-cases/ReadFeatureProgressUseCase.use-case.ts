@@ -4,6 +4,11 @@
  * requested projects, and derive their feature progress with the pure domain
  * rule. The request is read once through the plain-data snapshot; every later
  * read uses that snapshot. Reading writes nothing and invokes no forge.
+ *
+ * The scope keeps the requested projects' lanes whole. A lane of another
+ * project can still be a predecessor of a requested lane; such a dependency is
+ * resolved against the whole installation, so a predecessor that has merged
+ * does not block the requested lane.
  */
 
 import type { IsProxy } from '@fleet/shared';
@@ -12,7 +17,12 @@ import { snapshotPlainData } from '@fleet/shared';
 import { deriveFeatureProgress } from '../../domain/feature-progress.js';
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
 import { PLAN_PROJECT_ID_PATTERN } from '../../domain/lane-plan-records.js';
-import type { BoardFacts } from '../../domain/work-board-facts.js';
+import type {
+  BoardFacts,
+  BoardPlanFact,
+  BoardPullRequestLinkFact,
+  BoardWorkOrderFact,
+} from '../../domain/work-board-facts.js';
 import {
   READ_FEATURE_PROGRESS_MAX_PROJECTS,
   type ReadFeatureProgressPort,
@@ -95,13 +105,124 @@ function mergeKey(repository: string, number: number): string {
   return repository + '#' + String(number);
 }
 
+/** The plan facts of the whole installation, by `projectId/planId`. */
+type PlanIndex = ReadonlyMap<string, BoardPlanFact>;
+
 /**
- * Keeps the records attributable to the requested projects. Owner items and
- * questions stay whole because an item of another project can block a
- * requested lane; source readings and the installation's slot budget stay
- * whole for the same honesty reasons.
+ * The lane key of a plan lane: the plan's own lane id, with an alias resolved
+ * to it, or the id as given when the plan or the lane is unknown. The board
+ * resolves a lane the same way, so a link, a work order and an `after` entry
+ * that name one lane share one key.
  */
-function filterFactsForProjects(facts: BoardFacts, projectIds: ReadonlySet<string>): BoardFacts {
+function planLaneKey(plans: PlanIndex, projectId: string, planId: string, laneId: string): string {
+  const plan = plans.get(projectId + '/' + planId);
+  const lane = plan?.lanes.find((candidate) => candidate.laneId === laneId || candidate.aliases.includes(laneId));
+  return projectId + '/' + planId + '/' + (lane === undefined ? laneId : lane.laneId);
+}
+
+/**
+ * The installation's lanes, indexed for the done-ness rule: the merge records
+ * by pull request, and the links and the work orders by the lane they belong
+ * to. A link to a work order belongs to the lane that work order implements.
+ */
+interface InstallationIndex {
+  readonly plans: PlanIndex;
+  readonly merges: ReadonlySet<string>;
+  readonly linksByLane: ReadonlyMap<string, readonly BoardPullRequestLinkFact[]>;
+  readonly workOrdersByLane: ReadonlyMap<string, readonly BoardWorkOrderFact[]>;
+}
+
+function indexInstallation(facts: BoardFacts): InstallationIndex {
+  const plans = new Map<string, BoardPlanFact>();
+  for (const plan of facts.plans) plans.set(plan.projectId + '/' + plan.planId, plan);
+
+  const workOrdersById = new Map<string, BoardWorkOrderFact>();
+  for (const workOrder of facts.workOrders) workOrdersById.set(workOrder.id, workOrder);
+
+  const linksByLane = new Map<string, BoardPullRequestLinkFact[]>();
+  const workOrdersByLane = new Map<string, BoardWorkOrderFact[]>();
+  const add = <T>(map: Map<string, T[]>, key: string, value: T): void => {
+    const list = map.get(key);
+    if (list === undefined) map.set(key, [value]);
+    else list.push(value);
+  };
+
+  for (const workOrder of facts.workOrders) {
+    const ref = workOrder.planRef;
+    if (ref === null) continue;
+    add(workOrdersByLane, planLaneKey(plans, ref.projectId, ref.planId, ref.laneId), workOrder);
+  }
+  for (const link of facts.links) {
+    if (link.lane.kind === 'plan') {
+      add(linksByLane, planLaneKey(plans, link.lane.projectId, link.lane.planId, link.lane.laneId), link);
+      continue;
+    }
+    const workOrder = workOrdersById.get(link.lane.workOrderId);
+    if (workOrder === undefined) continue;
+    const ref = workOrder.planRef;
+    if (ref === null) continue;
+    add(linksByLane, planLaneKey(plans, ref.projectId, ref.planId, ref.laneId), link);
+  }
+
+  return {
+    plans,
+    merges: new Set(facts.merges.map((merge) => mergeKey(merge.repository, merge.number))),
+    linksByLane,
+    workOrdersByLane,
+  };
+}
+
+/**
+ * Whether a lane of the whole installation has merged: one of its linked pull
+ * requests has a merge record, or one of its work orders is recorded as
+ * merged. This is the board's own rule for a done lane.
+ */
+function laneHasMerged(index: InstallationIndex, laneKey: string): boolean {
+  for (const link of index.linksByLane.get(laneKey) ?? []) {
+    if (index.merges.has(mergeKey(link.repository, link.number))) return true;
+  }
+  for (const workOrder of index.workOrdersByLane.get(laneKey) ?? []) {
+    if (workOrder.state === 'merged') return true;
+  }
+  return false;
+}
+
+/**
+ * The requested projects' plans, with the cross-project dependencies the whole
+ * installation has already satisfied removed. A dependency on a lane of
+ * another project cannot be resolved inside the request, because that plan is
+ * not among these facts: the board would read the requested lane as
+ * `after-unresolved`, that is blocked, even when the predecessor has merged.
+ * A predecessor that has merged satisfies the dependency, so it is not carried
+ * into the request and the requested lane reads as queued; a predecessor that
+ * has not keeps its entry, because the requested lane really waits for it.
+ */
+function scopedPlans(facts: BoardFacts, projectIds: ReadonlySet<string>, index: InstallationIndex): BoardPlanFact[] {
+  return facts.plans
+    .filter((plan) => projectIds.has(plan.projectId))
+    .map((plan) => ({
+      ...plan,
+      lanes: plan.lanes.map((lane) => ({
+        ...lane,
+        after: lane.after.filter(
+          (entry) =>
+            projectIds.has(entry.projectId) ||
+            !laneHasMerged(index, planLaneKey(index.plans, entry.projectId, entry.planId, entry.laneId)),
+        ),
+      })),
+    }));
+}
+
+/**
+ * The board facts of the requested projects. The records of another project
+ * are left out, and so are the cross-project dependencies the installation has
+ * already satisfied. `sources`, `questions`, `ownerItems` and `slotBudget`
+ * stay whole: an item of another project can block a requested lane, and
+ * items and questions make no cards, so the others have no effect. Exported so
+ * the scoping can be read and proved on its own; the use case is its caller.
+ */
+export function scopeFeatureProgressFacts(facts: BoardFacts, projectIds: ReadonlySet<string>): BoardFacts {
+  const index = indexInstallation(facts);
   const projects = facts.projects.filter((project) => projectIds.has(project.projectId));
   const repositories = new Set(projects.map((project) => project.repository));
   const workOrders = facts.workOrders.filter((order) => projectIds.has(order.projectId));
@@ -123,7 +244,7 @@ function filterFactsForProjects(facts: BoardFacts, projectIds: ReadonlySet<strin
   return {
     ...facts,
     projects,
-    plans: facts.plans.filter((plan) => projectIds.has(plan.projectId)),
+    plans: scopedPlans(facts, projectIds, index),
     workOrders,
     attempts,
     runs: facts.runs.filter((run) => workOrderIds.has(run.workOrderId)),
@@ -170,7 +291,7 @@ export class ReadFeatureProgressUseCase implements ReadFeatureProgressPort {
     }
 
     const facts = await gatherBoardFacts(this.deps, { nowIso: parsed.nowIso, slotBudget: null });
-    const filtered = filterFactsForProjects(facts, parsed.projectIds);
+    const filtered = scopeFeatureProgressFacts(facts, parsed.projectIds);
     const derived = deriveFeatureProgress(filtered, parsed.nowIso, this.deps.isProxy);
     if (!derived.ok) {
       return { outcome: 'rejected', reason: derived.reason };
