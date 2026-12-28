@@ -143,10 +143,11 @@ async function parkedLane(maxArchiveBytes?: number, withArchive = true) {
       isProxy: types.isProxy,
       storeCallTimeoutMs: 60_000,
     } as never).releaseParkedWorktrees({ dryRun: false, nowIso });
-  const resume = () =>
+  const resume = (nowIso?: string) =>
     recreateReleasedWorktree(
       { ...stores, workspace: recreate, isProxy: types.isProxy, workspaceCallTimeoutMs: 60_000 } as never,
       { runId: RUN, workOrderId: 'wo-1', attemptIds: [ATTEMPT] },
+      nowIso ?? new Date().toISOString(),
     );
   return {
     root, clone, wt, head, git, write, state, journal, archive, release, resume,
@@ -440,6 +441,44 @@ describe('a parked lane, archived, released and resumed', { timeout: 30_000 }, (
     expect(patches).toHaveLength(1);
     expect(await fs.readFile(path.join(path.dirname(l.wt), patches[0]!), 'utf8')).toBe(saved);
     expect(l.journal.map((entry) => entry.detail?.split(' ')[0])).toEqual(['worktree-release-intent/v1']);
+  });
+
+  it('a resume cut short before the forced files are registered is finished by the next one', async () => {
+    const l = await parkedLane(undefined, false);
+    await force(l);
+    await l.write('kept.txt', 'one\nTWO\nthree\n');
+    const before = await l.state();
+    expect(await l.release(FIRST)).toMatchObject({ released: [{ runId: RUN }], refused: [] });
+    expect(await l.exists()).toBe(false);
+    // Registering the ignored forced file fails once, leaving the intent open and the applied edits in place.
+    let dead = false;
+    l.tamperWith(async (argv) => {
+      dead ||= runs(argv, 'add', '-f', '-N');
+      return dead ? 'fail' : undefined;
+    });
+    expect(await l.resume('2026-12-21T03:30:00.000Z')).toEqual({ kind: 'refused', reason: 'patch-apply-failed' });
+    expect(l.journal.map((entry) => entry.detail?.split(' ')[0])).toEqual([
+      'worktree-release-intent/v1',
+      'worktree-released/v1',
+      'worktree-recreate/v1',
+    ]);
+    expect(await fs.readFile(path.join(l.wt, 'forced.log'), 'utf8')).toBe('on purpose\n');
+
+    l.tamperWith(async () => undefined);
+    expect(await l.resume('2026-12-21T04:31:00.000Z')).toMatchObject({ kind: 'recreated' });
+    expect(await l.state()).toEqual(before);
+    expect((await l.git(l.wt, 'ls-files', '--', 'forced.log')).trim()).toBe('forced.log');
+    expect(l.journal.map((entry) => entry.detail?.split(' ')[0])).toEqual([
+      'worktree-release-intent/v1',
+      'worktree-released/v1',
+      'worktree-recreate/v1',
+      'worktree-recreate-finish/v1',
+      'worktree-recreate/v1',
+    ]);
+    expect(l.journal.filter((entry) => entry.detail?.startsWith('worktree-recreate/v1 ')).map((entry) => entry.detail)).toEqual([
+      expect.stringContaining('phase=intent'),
+      expect.stringContaining('phase=completed'),
+    ]);
   });
 
   it('registers on a later sweep a forced file that was applied but not registered', async () => {
