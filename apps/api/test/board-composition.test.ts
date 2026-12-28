@@ -228,36 +228,45 @@ describe("read-only board composition", () => {
     });
   });
 
-  it("a configured composition reads lanes and a stored observation", async () => {
-    await new LanePlanRepositoryAdapter({ stateDir: tempDir }).saveLanePlan(lanePlan());
-    await new ForgeObservationRepositoryAdapter({ stateDir: tempDir }).saveObservation({
-      observation: forgeObservation(),
+  // Two rows with different stored values: a board answering constants fails one.
+  for (const stored of [
+    { projectId: "proj-1", planId: "plan-1", repository: "acme/app", readAtIso: NOW },
+    {
+      projectId: "proj-2",
+      planId: "plan-2",
+      repository: "acme/site",
+      readAtIso: "2026-12-20T07:45:00.000Z",
+    },
+  ]) {
+    it(`a configured composition reads lanes and a stored observation (${stored.projectId})`, async () => {
+      const { projectId, planId, repository, readAtIso } = stored;
+      await new LanePlanRepositoryAdapter({ stateDir: tempDir }).saveLanePlan(
+        lanePlan({ projectId, planId }),
+      );
+      await new ForgeObservationRepositoryAdapter({ stateDir: tempDir }).saveObservation({
+        observation: forgeObservation({ projectId, repository, readAtIso }),
+      });
+      configureFleetApiRuntime({ stateDir: tempDir });
+      const result = await board().readWorkBoard({ nowIso: NOW });
+      expect(result.outcome).toBe("read");
+      if (result.outcome !== "read") {
+        return;
+      }
+      expect(readingOf(result.board, "plans").status).toBe("read");
+      expect(result.board.lanes.map((lane) => [lane.projectId, lane.planId])).toEqual([
+        [projectId, planId],
+      ]);
+      const observations = result.board.sources.filter(
+        (entry) => entry.source === "forge-observation",
+      );
+      // The stored observation reaches the board through its source reading;
+      // the derived board carries it as a lane's pull-request status only when
+      // a link names the lane, so the reading is the board-level fact here.
+      expect(observations).toEqual([
+        { source: "forge-observation", repository, readAtIso, status: "read" },
+      ]);
     });
-    configureFleetApiRuntime({ stateDir: tempDir });
-    const result = await board().readWorkBoard({ nowIso: NOW });
-    expect(result.outcome).toBe("read");
-    if (result.outcome !== "read") {
-      return;
-    }
-    const plans = readingOf(result.board, "plans");
-    expect(plans.status).toBe("read");
-    expect(result.board.lanes).toHaveLength(1);
-    expect(result.board.lanes[0]!.projectId).toBe("proj-1");
-    const observations = result.board.sources.filter(
-      (entry) => entry.source === "forge-observation",
-    );
-    expect(observations).toEqual([
-      {
-        source: "forge-observation",
-        repository: "acme/app",
-        readAtIso: NOW,
-        status: "read",
-      },
-    ]);
-    // The stored observation reaches the board through its source reading;
-    // the derived board carries it as a lane's pull-request status only when
-    // a link names the lane, so the reading is the board-level fact here.
-  });
+  }
 
   it("a malformed owner items file is not moved by a board read", async () => {
     const file = join(tempDir, "owner-items.json");
@@ -366,6 +375,33 @@ describe("read-only board composition", () => {
     expect(listForRuns).toHaveBeenCalledTimes(1);
     expect(listForRuns.mock.calls[0]![0]).toEqual(runIds);
     expect(listForRun).not.toHaveBeenCalled();
+  });
+
+  it("a malformed run journal reads as a not-read source without any run and stays in place", async () => {
+    const file = join(tempDir, "run-journal.json");
+    writeFileSync(file, "{ not json");
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const result = await board().readWorkBoard({ nowIso: NOW });
+    expect(result.outcome).toBe("read");
+    if (result.outcome !== "read") {
+      return;
+    }
+    const reading = readingOf(result.board, "runs");
+    expect(reading.status).toBe("not-read");
+    expect(reading.reason).toBe("quarantined");
+    expect(readFileSync(file, "utf8")).toBe("{ not json");
+    expect(readdirSync(tempDir)).toEqual(["run-journal.json"]);
+  });
+
+  it("a missing run journal without any run reads as read and creates no file", async () => {
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const result = await board().readWorkBoard({ nowIso: NOW });
+    expect(result.outcome).toBe("read");
+    if (result.outcome !== "read") {
+      return;
+    }
+    expect(readingOf(result.board, "runs").status).toBe("read");
+    expect(readdirSync(tempDir)).toEqual([]);
   });
 
   it("two concurrent board reads keep their own run journal map", async () => {

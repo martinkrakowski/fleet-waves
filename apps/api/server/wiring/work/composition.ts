@@ -884,10 +884,14 @@ export function createConfiguredWorkComposition(
   const boardRunStore = {
     list: async () => {
       const records = await laneRunRepo.list();
-      const journalByRun =
-        records.length === 0
-          ? new Map<string, readonly LaneRunJournalEntryRecord[]>()
-          : await laneRunJournal.listForRuns(records.map((record) => record.runId));
+      if (records.length === 0) {
+        // `listForRuns([])` answers without opening the store; this read
+        // rejects on an unreadable journal, and a missing file reads as empty.
+        await laneRunJournal.listForRun("");
+      }
+      const journalByRun = await laneRunJournal.listForRuns(
+        records.map((record) => record.runId),
+      );
       const pass = boardPassScope.getStore();
       if (pass !== undefined) {
         pass.journalByRun = journalByRun;
