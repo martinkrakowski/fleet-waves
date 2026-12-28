@@ -1,31 +1,30 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
 import type { SeatCatalogSeat } from '../../../domain/seat-selection.js';
 import { seatHealthAttentionKind } from '../../../domain/seat-health.js';
-import type {
-  ProbeSeatKeyRequest,
-  ProbeSeatKeyResult,
-} from '../../ports/out/SeatProbePort.out-port.js';
-import type {
-  SeatHealthLoadResult,
-  SeatHealthMark,
-  SeatHealthSaveResult,
-  SeatHealthState,
+import type { ProbeSeatKeyRequest, ProbeSeatKeyResult } from '../../ports/out/SeatProbePort.out-port.js';
+import {
+  SEAT_HEALTH_MAX_CLEARED,
+  type SeatHealthClearedKey,
+  type SeatHealthMark,
+  type SeatHealthState,
 } from '../../ports/out/SeatHealthStorePort.out-port.js';
 import {
   ProbeSeatHealthUseCase,
+  type SeatHealthAttentionBody,
   type SeatHealthNoticeResult,
 } from '../ProbeSeatHealthUseCase.use-case.js';
 
 const NOW = '2026-12-01T12:00:00.000Z';
+const LATER = '2026-12-01T12:30:00.000Z';
 const KEY = 'acme|opencode@host-a';
 const OTHER_KEY = 'acme|opencode@host-b';
+const THIRD_KEY = 'acme|opencode@host-c';
 const SEATLESS_KEY = 'nox|opencode@host-a';
 const AGY_KEY = 'acme|agy@host-a';
-const THIRD_KEY = 'acme|opencode@host-c';
+const OLD_KEY = 'old|opencode@host-a';
 
-const minutesAgo = (minutes: number): string =>
-  new Date(Date.parse(NOW) - minutes * 60_000).toISOString();
+const minutesAgo = (minutes: number): string => new Date(Date.parse(NOW) - minutes * 60_000).toISOString();
 
 const mark = (key: string, extra: Partial<SeatHealthMark> = {}): SeatHealthMark => ({
   key,
@@ -42,375 +41,407 @@ const seat = (extra: Partial<SeatCatalogSeat> = {}): SeatCatalogSeat => ({
   ...extra,
 });
 
-interface Setup {
-  readonly state?: Partial<SeatHealthState>;
-  readonly load?: () => Promise<SeatHealthLoadResult>;
-  readonly saved?: () => Promise<SeatHealthSaveResult>;
-  readonly seats?: readonly SeatCatalogSeat[] | null;
-  readonly seatsThrow?: boolean;
-  readonly probe?: (request: ProbeSeatKeyRequest) => Promise<ProbeSeatKeyResult>;
-  readonly probeThrow?: boolean;
-  readonly raiseThrow?: boolean;
-  readonly resolveThrow?: boolean;
-  /** A notice call that refuses without throwing. */
-  readonly raiseRefused?: boolean;
-  readonly resolveRefused?: boolean;
-  /** The first raise refuses; the next one answers. */
-  readonly raiseRefusedOnce?: boolean;
+/** A small text sum, so that different keys get different kinds. */
+const digest = (text: string): string =>
+  [...text].reduce((sum, char) => (sum * 31 + char.charCodeAt(0)) % 0xffffffff, 7).toString(16).padStart(8, '0');
+const kindOf = (key: string): string => seatHealthAttentionKind(digest(key));
+const kindsOf = (keys: readonly string[]): string[] => keys.map(kindOf).sort();
+
+type Step = 'load' | 'save' | 'raise' | 'resolve' | 'probe';
+type Lists = Pick<SeatHealthState, 'marks' | 'cleared'>;
+
+/** What happens at one call: before it, after it, or instead of its answer. */
+interface Fault {
+  readonly before?: (world: World) => void;
+  readonly after?: (world: World) => void;
+  /** `refused` and `threw` do nothing; `stored-*` do the work and still report a failure. */
+  readonly answer?: 'refused' | 'threw' | 'stored-refused' | 'stored-threw';
+  /** The process ends before or after the call. */
+  readonly ends?: 'before' | 'after';
 }
 
-function setUp(setup: Setup = {}) {
-  const state: SeatHealthState = { version: 1, revision: 7, marks: [], cleared: [], ...setup.state };
-  const load = vi.fn(setup.load ?? (async (): Promise<SeatHealthLoadResult> => ({ outcome: 'ok', state })));
-  const save = vi.fn(async (_revision: number, _next: Pick<SeatHealthState, 'marks' | 'cleared'>): Promise<SeatHealthSaveResult> =>
-    setup.saved === undefined ? { outcome: 'saved' } : setup.saved());
-  const seats = vi.fn(() => {
-    if (setup.seatsThrow) throw new Error('catalogue');
-    return setup.seats === undefined ? [seat()] : setup.seats;
-  });
-  const probe = vi.fn(async (request: ProbeSeatKeyRequest): Promise<ProbeSeatKeyResult> => {
-    if (setup.probeThrow) throw new Error('probe');
-    return setup.probe === undefined ? { outcome: 'started' } : setup.probe(request);
-  });
-  let raiseCalls = 0;
-  const raise = vi.fn(async (): Promise<SeatHealthNoticeResult> => {
-    raiseCalls += 1;
-    if (setup.raiseThrow) throw new Error('raise');
-    if (setup.raiseRefusedOnce && raiseCalls === 1) return { outcome: 'refused', reason: 'store-unreadable' };
-    return setup.raiseRefused ? { outcome: 'refused', reason: 'store-unreadable' } : { outcome: 'raised' };
-  });
-  const resolve = vi.fn(async (): Promise<SeatHealthNoticeResult> => {
-    if (setup.resolveThrow) throw new Error('resolve');
-    return setup.resolveRefused ? { outcome: 'refused', reason: 'store-unreadable' } : { outcome: 'resolved' };
-  });
-  const useCase = new ProbeSeatHealthUseCase({
-    store: { load, save },
-    probe: { probe },
-    seats,
-    computeDigest: (text: string) => text,
-    raise,
-    resolve,
-  });
-  return { useCase, load, save, seats, probe, raise, resolve };
+interface Setup {
+  readonly marks?: readonly SeatHealthMark[];
+  readonly cleared?: readonly SeatHealthClearedKey[];
+  readonly open?: readonly string[];
+  readonly seats?: () => readonly SeatCatalogSeat[] | null;
+  readonly answer?: ProbeSeatKeyResult;
+  readonly digest?: (text: string) => string;
 }
+
+/** A store with a revision and an open-notice list, as the real ones keep them, and a fault at any call. */
+class World {
+  revision = 7;
+  marks: readonly SeatHealthMark[];
+  cleared: readonly SeatHealthClearedKey[];
+  readonly open: Map<string, string>;
+  readonly trace: Step[] = [];
+  readonly probed: ProbeSeatKeyRequest[] = [];
+  /** `lastProbeAtIso` of every mark as stored when a probe began. */
+  readonly storedAtProbe: (string | null)[][] = [];
+  /** Keys another writer marked since the call last saved, and those of them whose mark the call then removed. */
+  private readonly foreign = new Set<string>();
+  readonly wronglyRemoved: string[] = [];
+  fault: (step: Step, index: number) => Fault | undefined = () => undefined;
+  private endProcess: () => void = () => undefined;
+
+  constructor(private readonly setup: Setup = {}) {
+    this.marks = setup.marks ?? [];
+    this.cleared = setup.cleared ?? [];
+    this.open = new Map((setup.open ?? []).map((key) => [kindOf(key), 'open']));
+  }
+
+  get markedKinds(): string[] {
+    return kindsOf(this.marks.map(({ key }) => key));
+  }
+
+  get openKinds(): string[] {
+    return [...this.open.keys()].sort();
+  }
+
+  /** Another writer's save: always on the state as it is. */
+  write(next: Partial<Lists>): void {
+    for (const written of next.marks ?? []) {
+      if (!this.marks.includes(written)) this.foreign.add(written.key);
+    }
+    this.marks = next.marks ?? this.marks;
+    this.cleared = next.cleared ?? this.cleared;
+    this.revision += 1;
+  }
+
+  private async call<T>(step: Step, work: () => T, refusal: T): Promise<T> {
+    const fault = this.fault(step, this.trace.length) ?? {};
+    this.trace.push(step);
+    if (fault.ends === 'before') return this.end();
+    fault.before?.(this);
+    const isDone = fault.answer === undefined || fault.answer.startsWith('stored');
+    const result = isDone ? work() : refusal;
+    fault.after?.(this);
+    if (fault.ends === 'after') return this.end();
+    if (fault.answer?.endsWith('threw')) throw new Error(step);
+    return fault.answer === undefined ? result : refusal;
+  }
+
+  private end(): Promise<never> {
+    this.endProcess();
+    return new Promise<never>(() => undefined);
+  }
+
+  private save(expected: number, next: Lists) {
+    if (expected !== this.revision) return { outcome: 'refused', reason: 'stale' } as const;
+    for (const { key } of this.marks) {
+      if (this.foreign.has(key) && next.marks.every((kept) => kept.key !== key)) this.wronglyRemoved.push(key);
+    }
+    this.foreign.clear();
+    this.marks = next.marks;
+    const last = new Map(next.cleared.map((entry) => [entry.key, entry]));
+    this.cleared = [...last.values()]
+      .sort((a, b) => Date.parse(a.clearedAtIso) - Date.parse(b.clearedAtIso))
+      .slice(-SEAT_HEALTH_MAX_CLEARED);
+    this.revision += 1;
+    return { outcome: 'saved' } as const;
+  }
+
+  private startProbe(request: ProbeSeatKeyRequest): ProbeSeatKeyResult {
+    this.probed.push(request);
+    this.storedAtProbe.push(this.marks.map(({ lastProbeAtIso }) => lastProbeAtIso));
+    return this.setup.answer ?? { outcome: 'started' };
+  }
+
+  /** The result of one call, or `null` when the process ended in it. */
+  async run(nowIso = NOW, seats = this.setup.seats) {
+    this.foreign.clear();
+    const refusal: SeatHealthNoticeResult = { outcome: 'refused', reason: 'store-unreadable' };
+    const useCase = new ProbeSeatHealthUseCase({
+      store: {
+        load: () =>
+          this.call(
+            'load',
+            () => ({
+              outcome: 'ok' as const,
+              state: { version: 1 as const, revision: this.revision, marks: this.marks, cleared: this.cleared },
+            }),
+            { outcome: 'unreadable' as const } as never,
+          ),
+        save: (expected, next) =>
+          this.call('save', () => this.save(expected, next), { outcome: 'refused', reason: 'write-failed' } as never),
+      },
+      probe: { probe: (request) => this.call('probe', () => this.startProbe(request), { outcome: 'unknown' }) },
+      seats: seats ?? (() => [seat()]),
+      computeDigest: this.setup.digest ?? digest,
+      raise: (body: SeatHealthAttentionBody) =>
+        this.call<SeatHealthNoticeResult>(
+          'raise',
+          () => {
+            this.open.set(body.kind, body.summary);
+            return { outcome: 'raised' };
+          },
+          refusal,
+        ),
+      resolve: (kind: string) =>
+        this.call<SeatHealthNoticeResult>(
+          'resolve',
+          () => ({ outcome: this.open.delete(kind) ? 'resolved' : 'not-found' }),
+          refusal,
+        ),
+    });
+    const ended = new Promise<null>((done) => {
+      this.endProcess = () => done(null);
+    });
+    return Promise.race([useCase.probe({ nowIso }), ended]);
+  }
+}
+
+/** Refuses or breaks every call of one step. */
+const always =
+  (step: Step, fault: Fault) =>
+  (at: Step): Fault | undefined =>
+    at === step ? fault : undefined;
 
 describe('ProbeSeatHealthUseCase', () => {
   it('clears a key whose probe started', async () => {
-    const { useCase, save, probe, resolve } = setUp({
-      state: { marks: [mark(KEY, { lastProbeAtIso: minutesAgo(10) })] },
-    });
-    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'cleared',
-      key: KEY,
-      notice: 'closed',
-    });
-    expect(probe).toHaveBeenCalledTimes(1);
-    expect(probe).toHaveBeenCalledWith({ host: 'host-a', model: 'acme/one' });
-    expect(save).toHaveBeenCalledTimes(2);
-    expect(save.mock.calls[0]).toEqual([
-      7,
-      { marks: [mark(KEY, { lastProbeAtIso: NOW })], cleared: [] },
-    ]);
-    expect(save.mock.calls[1]).toEqual([
-      7,
-      { marks: [], cleared: [{ key: KEY, clearedAtIso: NOW }] },
-    ]);
-    expect(resolve).toHaveBeenCalledWith(seatHealthAttentionKind(KEY));
+    const world = new World({ marks: [mark(KEY, { lastProbeAtIso: minutesAgo(10) })] });
+    await expect(world.run()).resolves.toEqual({ outcome: 'cleared', key: KEY, notices: 'settled' });
+    expect(world.probed).toEqual([{ host: 'host-a', model: 'acme/one' }]);
+    expect(world.storedAtProbe).toEqual([[NOW]]);
+    expect(world.marks).toEqual([]);
+    expect(world.cleared).toEqual([{ key: KEY, clearedAtIso: NOW }]);
+    expect(world.openKinds).toEqual([]);
   });
 
   it('keeps the mark on a refusal, an unknown answer and a throw', async () => {
     const marks = [mark(KEY, { lastProbeAtIso: minutesAgo(10) })];
-    for (const answer of [
-      { outcome: 'refused', code: 'provider-auth' } as ProbeSeatKeyResult,
-      { outcome: 'unknown' } as ProbeSeatKeyResult,
-    ]) {
-      const { useCase, save, probe } = setUp({ state: { marks }, probe: async () => answer });
-      await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({
-        outcome: 'probed',
-        key: KEY,
-        notice: 'open',
-      });
-      expect(probe).toHaveBeenCalledTimes(1);
-      expect(save).toHaveBeenCalledTimes(1);
-      expect(save.mock.calls[0]![1]!.marks).toEqual([mark(KEY, { lastProbeAtIso: NOW })]);
+    const refusing = new World({ marks, answer: { outcome: 'refused', code: 'provider-auth' } });
+    const unknown = new World({ marks, answer: { outcome: 'unknown' } });
+    const throwing = new World({ marks });
+    throwing.fault = always('probe', { answer: 'stored-threw' });
+    for (const world of [refusing, unknown, throwing]) {
+      await expect(world.run()).resolves.toEqual({ outcome: 'probed', key: KEY, notices: 'settled' });
+      expect(world.probed).toHaveLength(1);
+      expect(world.marks).toEqual([mark(KEY, { lastProbeAtIso: NOW })]);
+      expect(world.cleared).toEqual([]);
+      expect(world.openKinds).toEqual(kindsOf([KEY]));
     }
-    const thrown = setUp({ state: { marks }, probeThrow: true });
-    await expect(thrown.useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'probed',
-      key: KEY,
-      notice: 'open',
-    });
-    expect(thrown.probe).toHaveBeenCalledTimes(1);
-    expect(thrown.save).toHaveBeenCalledTimes(1);
   });
 
   it('probes at most one key, the one probed longest ago, at most once per five minutes', async () => {
-    const seats = [seat(), seat({ id: 's2', model: 'acme/two' })];
-    const first = setUp({
-      state: {
-        marks: [
-          mark(KEY, { lastProbeAtIso: minutesAgo(10) }),
-          mark(OTHER_KEY, { lastProbeAtIso: minutesAgo(2) }),
-          mark(THIRD_KEY),
-        ],
-      },
-      seats,
+    const world = new World({
+      marks: [
+        mark(KEY, { lastProbeAtIso: minutesAgo(10) }),
+        mark(OTHER_KEY, { lastProbeAtIso: minutesAgo(2) }),
+        mark(THIRD_KEY),
+      ],
+      answer: { outcome: 'unknown' },
     });
-    await expect(first.useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'cleared',
-      key: THIRD_KEY,
-      notice: 'closed',
-    });
-    expect(first.probe).toHaveBeenCalledTimes(1);
-    expect(first.probe).toHaveBeenCalledWith({ host: 'host-c', model: 'acme/one' });
+    const hosts = () => world.probed.map(({ host }) => host);
+    await world.run();
+    expect(hosts()).toEqual(['host-c']);
+    await world.run();
+    expect(hosts()).toEqual(['host-c', 'host-a']);
+    await expect(world.run()).resolves.toEqual({ outcome: 'none', notices: 'settled' });
+    await world.run(minutesAgo(-3));
+    expect(hosts()).toEqual(['host-c', 'host-a', 'host-b']);
+    await expect(world.run(minutesAgo(-4.9))).resolves.toEqual({ outcome: 'none', notices: 'settled' });
+    await world.run(minutesAgo(-5));
+    expect(hosts()).toEqual(['host-c', 'host-a', 'host-b', 'host-a']);
+  });
 
-    const second = setUp({
-      state: {
-        marks: [
-          mark(THIRD_KEY, { lastProbeAtIso: NOW }),
-          mark(KEY, { lastProbeAtIso: minutesAgo(10) }),
-          mark(OTHER_KEY, { lastProbeAtIso: minutesAgo(2) }),
-        ],
-      },
-      seats,
-    });
-    await expect(second.useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'cleared',
-      key: KEY,
-      notice: 'closed',
-    });
-    expect(second.probe).toHaveBeenCalledTimes(1);
-
-    const resting = setUp({
-      state: { marks: [mark(THIRD_KEY, { lastProbeAtIso: minutesAgo(4) })] },
-      seats,
-    });
-    await expect(resting.useCase.probe({ nowIso: NOW })).resolves.toEqual({ outcome: 'none' });
-    expect(resting.probe).not.toHaveBeenCalled();
-
-    const later = setUp({
-      state: { marks: [mark(THIRD_KEY, { lastProbeAtIso: minutesAgo(5) })] },
-      seats,
-    });
-    await expect(later.useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'cleared',
-      key: THIRD_KEY,
-      notice: 'closed',
-    });
-    expect(later.probe).toHaveBeenCalledTimes(1);
+  it('probes a key whose last probe lies far ahead of the clock', async () => {
+    const world = new World({ marks: [mark(KEY, { lastProbeAtIso: minutesAgo(-600) })] });
+    await expect(world.run()).resolves.toMatchObject({ outcome: 'cleared', key: KEY });
   });
 
   it('never probes a key that no catalogue seat builds or an agy key', async () => {
-    const { useCase, probe } = setUp({
-      state: { marks: [mark(SEATLESS_KEY), mark(AGY_KEY)] },
-      seats: [seat(), seat({ id: 'agy', tool: 'agy', model: 'acme/one' })],
+    const claudeKey = 'acme|claude@host-a';
+    const world = new World({
+      marks: [mark(SEATLESS_KEY), mark(AGY_KEY), mark(claudeKey)],
+      seats: () => [seat(), seat({ id: 'agy', tool: 'agy' }), seat({ id: 'claude', tool: 'claude' })],
     });
-    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({ outcome: 'none' });
-    expect(probe).not.toHaveBeenCalled();
-  });
-
-  it('never probes a key of another tool even when a seat builds it', async () => {
-    const otherToolKey = 'acme|claude@host-a';
-    const { useCase, probe } = setUp({
-      state: { marks: [mark(otherToolKey)] },
-      seats: [seat({ id: 'other', tool: 'claude', model: 'acme/one' })],
-    });
-    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({ outcome: 'none' });
-    expect(probe).not.toHaveBeenCalled();
-  });
-
-  it('keeps a fresh mark added while the probe was in flight', async () => {
-    const oldMark = mark(KEY, { lastProbeAtIso: minutesAgo(10) });
-    const freshMark = mark(KEY, { markedAtIso: minutesAgo(1) });
-    let fresh = false;
-    const { useCase, save, probe, resolve } = setUp({
-      load: async (): Promise<SeatHealthLoadResult> => ({
-        outcome: 'ok',
-        state: {
-          version: 1,
-          revision: fresh ? 8 : 7,
-          marks: [fresh ? freshMark : oldMark],
-          cleared: [],
-        },
-      }),
-      probe: async () => {
-        fresh = true;
-        return { outcome: 'started' };
-      },
-    });
-    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'probed',
-      key: KEY,
-      notice: 'open',
-    });
-    expect(probe).toHaveBeenCalledTimes(1);
-    expect(save).toHaveBeenCalledTimes(1);
-    expect(resolve).not.toHaveBeenCalled();
+    await expect(world.run()).resolves.toEqual({ outcome: 'none', notices: 'settled' });
+    expect(world.probed).toEqual([]);
+    expect(world.openKinds).toEqual(kindsOf([SEATLESS_KEY, AGY_KEY, claudeKey]));
   });
 
   it('does not probe when the store or the catalogue is unreadable', async () => {
-    const storeDown = setUp({
-      state: { marks: [mark(KEY)] },
-      load: async (): Promise<SeatHealthLoadResult> => ({ outcome: 'unreadable' }),
-    });
-    await expect(storeDown.useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'refused',
-      reason: 'store-unreadable',
-      notice: 'unknown',
-    });
-    expect(storeDown.probe).not.toHaveBeenCalled();
-
-    for (const seats of [null, undefined] as const) {
-      const catalogDown = setUp({ state: { marks: [mark(KEY)] }, seats, seatsThrow: seats === undefined });
-      await expect(catalogDown.useCase.probe({ nowIso: NOW })).resolves.toEqual({
+    for (const answer of ['refused', 'threw'] as const) {
+      const world = new World({ marks: [mark(KEY)] });
+      world.fault = always('load', { answer });
+      await expect(world.run()).resolves.toEqual({
+        outcome: 'refused',
+        reason: 'store-unreadable',
+        notices: 'unsettled',
+      });
+      expect(world.trace).toEqual(['load']);
+    }
+    const throwing = (): never => {
+      throw new Error('catalogue');
+    };
+    for (const seats of [() => null, throwing]) {
+      const world = new World({ marks: [mark(KEY)], seats });
+      await expect(world.run()).resolves.toEqual({
         outcome: 'refused',
         reason: 'catalog-unreadable',
-        notice: 'unknown',
+        notices: 'settled',
       });
-      expect(catalogDown.probe).not.toHaveBeenCalled();
+      expect(world.probed).toEqual([]);
+      expect(world.openKinds).toEqual(kindsOf([KEY]));
+    }
+  });
+
+  it('does not probe when the probe time is not saved', async () => {
+    for (const answer of ['refused', 'threw', 'stored-refused', 'stored-threw'] as const) {
+      const world = new World({ marks: [mark(KEY)] });
+      world.fault = always('save', { answer });
+      await expect(world.run()).resolves.toEqual({
+        outcome: 'refused',
+        reason: 'write-failed',
+        notices: 'settled',
+      });
+      expect(world.probed).toEqual([]);
     }
   });
 
   it('keeps one notice per marked key and resolves it on clearing', async () => {
-    const { useCase, raise, resolve } = setUp({ state: { marks: [mark(KEY), mark(OTHER_KEY)] } });
-    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'cleared',
-      key: KEY,
-      notice: 'closed',
-    });
-    expect(raise).toHaveBeenCalledTimes(1);
-    expect(raise).toHaveBeenCalledWith({
-      kind: seatHealthAttentionKind(KEY),
-      subject: { kind: 'project' },
-      workOrderId: null,
-      summary: 'The acme key of opencode on host-a stays refused (provider-auth).',
-    });
-    expect(resolve).toHaveBeenCalledTimes(1);
-    expect(resolve).toHaveBeenCalledWith(seatHealthAttentionKind(KEY));
+    const world = new World({ marks: [mark(KEY), mark(OTHER_KEY)] });
+    await expect(world.run()).resolves.toEqual({ outcome: 'cleared', key: KEY, notices: 'settled' });
+    expect([...world.open]).toEqual([
+      [kindOf(OTHER_KEY), 'The acme key of opencode on host-b stays refused (provider-auth).'],
+    ]);
+    await expect(world.run()).resolves.toEqual({ outcome: 'cleared', key: OTHER_KEY, notices: 'settled' });
+    expect(world.openKinds).toEqual([]);
   });
 
   it('finishes when raising or resolving a notice fails', async () => {
-    const raiseDown = setUp({ state: { marks: [mark(KEY)] }, raiseThrow: true });
-    await expect(raiseDown.useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'cleared',
-      key: KEY,
-      notice: 'closed',
-    });
-    expect(raiseDown.resolve).toHaveBeenCalledWith(seatHealthAttentionKind(KEY));
-
-    const resolveDown = setUp({ state: { marks: [mark(KEY)] }, resolveThrow: true });
-    await expect(resolveDown.useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'cleared',
-      key: KEY,
-      notice: 'unknown',
-    });
-    expect(resolveDown.save).toHaveBeenCalledTimes(2);
+    for (const step of ['raise', 'resolve'] as const) {
+      for (const answer of ['refused', 'threw'] as const) {
+        const world = new World({ marks: [mark(KEY)] });
+        world.fault = always(step, { answer });
+        const result = await world.run();
+        // The key is cleared either way; only a notice that could not be closed is left over.
+        expect(result).toEqual({
+          outcome: 'cleared',
+          key: KEY,
+          notices: step === 'raise' ? 'settled' : 'unsettled',
+        });
+        expect(world.marks).toEqual([]);
+      }
+    }
   });
 
-  it('closes the notice when another writer cleared the mark before the save', async () => {
-    const marked: SeatHealthState = {
-      version: 1,
-      revision: 7,
-      marks: [mark(KEY, { lastProbeAtIso: minutesAgo(10) })],
-      cleared: [],
-    };
-    const clearedByOther: SeatHealthState = {
-      version: 1,
-      revision: 8,
-      marks: [],
-      cleared: [{ key: KEY, clearedAtIso: NOW }],
-    };
-    let loads = 0;
-    const { useCase, probe, raise, resolve } = setUp({
-      load: async (): Promise<SeatHealthLoadResult> => {
-        loads += 1;
-        return { outcome: 'ok', state: loads === 1 ? marked : clearedByOther };
-      },
-      saved: async (): Promise<SeatHealthSaveResult> => ({ outcome: 'refused', reason: 'stale' }),
-    });
-    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'refused',
-      reason: 'stale',
-      notice: 'closed',
-    });
-    expect(probe).not.toHaveBeenCalled();
-    expect(raise).toHaveBeenCalledTimes(1);
-    expect(resolve).toHaveBeenCalledTimes(1);
-    expect(resolve).toHaveBeenCalledWith(seatHealthAttentionKind(KEY));
+  it('reports a refused raise and raises the notice in the next call', async () => {
+    const world = new World({ marks: [mark(AGY_KEY)] });
+    world.fault = always('raise', { answer: 'refused' });
+    await expect(world.run()).resolves.toEqual({ outcome: 'none', notices: 'unsettled' });
+    world.fault = () => undefined;
+    await expect(world.run()).resolves.toEqual({ outcome: 'none', notices: 'settled' });
+    expect(world.openKinds).toEqual(kindsOf([AGY_KEY]));
   });
 
-  it('keeps the notice open when another writer still has the key marked', async () => {
-    const marked: SeatHealthState = {
-      version: 1,
-      revision: 7,
-      marks: [mark(KEY, { lastProbeAtIso: minutesAgo(10) })],
-      cleared: [],
+  it('reports a clear that was stored although the save reported a failure', async () => {
+    const world = new World({ marks: [mark(KEY)] });
+    let saves = 0;
+    world.fault = (step) => {
+      saves += step === 'save' ? 1 : 0;
+      return step === 'save' && saves === 2 ? { answer: 'stored-refused' } : undefined;
     };
-    const remarked: SeatHealthState = {
-      version: 1,
-      revision: 8,
-      marks: [mark(KEY, { markedAtIso: minutesAgo(1), code: 'provider-billing' })],
-      cleared: [],
-    };
-    let loads = 0;
-    const { useCase, resolve, raise } = setUp({
-      load: async (): Promise<SeatHealthLoadResult> => {
-        loads += 1;
-        return { outcome: 'ok', state: loads === 1 ? marked : remarked };
-      },
-      saved: async (): Promise<SeatHealthSaveResult> => ({ outcome: 'refused', reason: 'stale' }),
-    });
-    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'refused',
-      reason: 'stale',
-      notice: 'open',
-    });
-    expect(resolve).not.toHaveBeenCalled();
-    expect(raise).toHaveBeenCalledTimes(2);
-    expect(raise).toHaveBeenLastCalledWith({
-      kind: seatHealthAttentionKind(KEY),
-      subject: { kind: 'project' },
-      workOrderId: null,
-      summary: 'The acme key of opencode on host-a stays refused (provider-billing).',
-    });
+    await expect(world.run()).resolves.toEqual({ outcome: 'cleared', key: KEY, notices: 'settled' });
+    expect(world.openKinds).toEqual([]);
   });
 
-  it('reports a notice call that refuses without throwing', async () => {
-    const raiseDown = setUp({
-      state: { marks: [mark(KEY, { lastProbeAtIso: minutesAgo(10) })] },
-      raiseRefused: true,
-      probe: async () => ({ outcome: 'unknown' }),
-    });
-    await expect(raiseDown.useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'probed',
-      key: KEY,
-      notice: 'unknown',
-    });
-    expect(raiseDown.raise).toHaveBeenCalledTimes(2);
-
-    const resolveDown = setUp({
-      state: { marks: [mark(KEY, { lastProbeAtIso: minutesAgo(10) })] },
-      resolveRefused: true,
-    });
-    await expect(resolveDown.useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'cleared',
-      key: KEY,
-      notice: 'unknown',
-    });
-    expect(resolveDown.resolve).toHaveBeenCalledWith(seatHealthAttentionKind(KEY));
+  it('closes the notice of a cleared key that the full store no longer lists', async () => {
+    const cleared = Array.from({ length: SEAT_HEALTH_MAX_CLEARED }, (_, index) => ({
+      key: `p${index}|opencode@host-a`,
+      clearedAtIso: LATER,
+    }));
+    const world = new World({ marks: [mark(KEY)], cleared });
+    await world.run();
+    expect(world.cleared.map(({ key }) => key)).not.toContain(KEY);
+    expect(world.openKinds).toEqual([]);
   });
 
-  it('raises the notice again after a refused raise', async () => {
-    const { useCase, raise } = setUp({
-      state: { marks: [mark(KEY, { lastProbeAtIso: minutesAgo(10) })] },
-      raiseRefusedOnce: true,
-      probe: async () => ({ outcome: 'unknown' }),
+  it('keeps the notice of a marked key that shares its kind with a cleared one', async () => {
+    const world = new World({
+      marks: [mark(AGY_KEY)],
+      cleared: [{ key: OLD_KEY, clearedAtIso: minutesAgo(60) }],
+      digest: () => 'abcdef01',
     });
-    await expect(useCase.probe({ nowIso: NOW })).resolves.toEqual({
-      outcome: 'probed',
-      key: KEY,
-      notice: 'open',
+    await expect(world.run()).resolves.toEqual({ outcome: 'none', notices: 'settled' });
+    expect(world.openKinds).toEqual([seatHealthAttentionKind('abcdef01')]);
+  });
+
+  it('gives up after a bounded number of rounds when the store never rests', async () => {
+    const world = new World({ marks: [mark(AGY_KEY)] });
+    world.fault = always('load', { after: (at) => at.write({}) });
+    await expect(world.run()).resolves.toEqual({ outcome: 'none', notices: 'unsettled' });
+    expect(world.trace.filter((step) => step === 'raise')).toHaveLength(3);
+  });
+
+  /** What another writer does; the operator's clear closes the notice itself unless it is cut off. */
+  const clearKey = (world: World, isCutOff = false): void => {
+    world.write({
+      marks: world.marks.filter(({ key }) => key !== KEY),
+      cleared: [...world.cleared.filter(({ key }) => key !== KEY), { key: KEY, clearedAtIso: NOW }],
     });
-    expect(raise).toHaveBeenCalledTimes(2);
+    if (!isCutOff) world.open.delete(kindOf(KEY));
+  };
+  const markAgain = (world: World, extra: Partial<SeatHealthMark>): void => {
+    const current = world.marks.find(({ key }) => key === KEY);
+    clearKey(world);
+    world.write({ marks: [...world.marks, { ...mark(KEY), ...current, ...extra }] });
+  };
+  const WRITERS: Record<string, (world: World) => void> = {
+    'clears the key': (world) => clearKey(world),
+    'clears the key and ends before closing its notice': (world) => clearKey(world, true),
+    'clears the key and sets an identical mark': (world) => markAgain(world, {}),
+    'clears the key and marks it with another code': (world) => markAgain(world, { code: 'provider-billing' }),
+    'marks another key': (world) => world.write({ marks: [...world.marks, mark(THIRD_KEY)] }),
+    'saves another probe time': (world) =>
+      world.write({ marks: world.marks.map((held) => ({ ...held, lastProbeAtIso: LATER })) }),
+  };
+  const FAULTS: readonly (readonly [string, Fault])[] = [
+    ...Object.entries(WRITERS).flatMap(([name, write]) => [
+      [`another writer ${name} before the call`, { before: write }] as const,
+      [`another writer ${name} after the call`, { after: write }] as const,
+    ]),
+    ['the call refuses', { answer: 'refused' }],
+    ['the call throws', { answer: 'threw' }],
+    ['the call reports a refusal although it was carried out', { answer: 'stored-refused' }],
+    ['the call throws although it was carried out', { answer: 'stored-threw' }],
+    ['the process ends before the call', { ends: 'before' }],
+    ['the process ends after the call', { ends: 'after' }],
+  ];
+  /** A probed key, one never probed, one whose notice was left open, and none of the notices raised yet. */
+  const start = (answer: ProbeSeatKeyResult): World =>
+    new World({
+      marks: [mark(KEY), mark(AGY_KEY)],
+      cleared: [{ key: OLD_KEY, clearedAtIso: minutesAgo(60) }],
+      open: [OLD_KEY],
+      answer,
+    });
+
+  it.each(FAULTS)('leaves notices that match the marks at every step when %s', async (_name, fault) => {
+    for (const answer of [{ outcome: 'started' }, { outcome: 'unknown' }] as const) {
+      const whole = start(answer);
+      await whole.run();
+      expect(new Set(whole.trace)).toEqual(new Set(['load', 'raise', 'resolve', 'save', 'probe']));
+      for (let at = 0; at < whole.trace.length; at += 1) {
+        const where = `${answer.outcome}, call ${at} (${whole.trace[at]})`;
+        const world = start(answer);
+        world.fault = (_step, index) => (index === at ? fault : undefined);
+        const result = await world.run();
+        expect(result === null, where).toBe(fault.ends !== undefined);
+        expect(world.wronglyRemoved, where).toEqual([]);
+        expect(world.probed.length, where).toBeLessThanOrEqual(1);
+        // A writer that comes after the last read is seen by the next call.
+        const isSeen = fault.after === undefined || at < world.trace.length - 1;
+        if (result?.notices === 'settled' && isSeen) {
+          expect(world.openKinds, where).toEqual(world.markedKinds);
+        }
+        // The next call repairs what is left in its first step: it has no catalogue, so it does nothing else.
+        world.fault = () => undefined;
+        await expect(world.run(LATER, () => null), where).resolves.toMatchObject({ notices: 'settled' });
+        expect(world.openKinds, where).toEqual(world.markedKinds);
+      }
+    }
   });
 });

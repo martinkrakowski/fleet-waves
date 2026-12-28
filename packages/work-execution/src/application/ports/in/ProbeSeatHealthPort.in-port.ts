@@ -8,27 +8,26 @@ export interface ProbeSeatHealthRequest {
 }
 
 /**
- * The state of the key's attention item: `open` while the key is marked, `closed` once the
- * key is no longer marked, `unknown` when a notice call refused and the state could not be
- * established.
+ * `settled`: every marked key had its notice raised and every other known key had it closed, on
+ * the marks read last. `unsettled`: a notice call refused, the store could not be read, or other
+ * writers kept coming first; the next call repairs it.
  */
-export type SeatHealthNoticeState = 'open' | 'closed' | 'unknown';
+export type SeatHealthNotices = 'settled' | 'unsettled';
 
 export type ProbeSeatHealthResult =
-  /**
-   * `cleared`: the probe started, the mark was removed and its notice closed. `probed`: the
-   * key was probed and keeps its mark. `notice` says what is known of the key's notice.
-   */
+  /** `cleared`: the probe started and the mark was removed. `probed`: this call removed no mark. */
   | {
       readonly outcome: 'probed' | 'cleared';
       readonly key: string;
-      readonly notice: SeatHealthNoticeState;
+      readonly notices: SeatHealthNotices;
     }
-  | { readonly outcome: 'none' }
+  /** No key was due for a probe. */
+  | { readonly outcome: 'none'; readonly notices: SeatHealthNotices }
+  /** Nothing was probed. */
   | {
       readonly outcome: 'refused';
       readonly reason: 'store-unreadable' | 'catalog-unreadable' | 'stale' | 'write-failed';
-      readonly notice: SeatHealthNoticeState;
+      readonly notices: SeatHealthNotices;
     };
 
 export interface ProbeSeatHealthPort {
