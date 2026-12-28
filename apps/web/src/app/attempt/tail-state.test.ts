@@ -4,8 +4,25 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+/** The pane is called as a function; its effects run at once and are kept for cleanup. */
+const react = vi.hoisted(() => ({ cleanups: [] as (() => void)[], held: vi.fn() }));
+vi.mock("react", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("react")>()),
+  useState: (initial: unknown) => [
+    typeof initial === "function" ? initial() : initial,
+    react.held,
+  ],
+  useRef: (current: unknown) => ({ current }),
+  useLayoutEffect: () => {},
+  useEffect: (effect: () => () => void) => {
+    react.cleanups.push(effect());
+  },
+}));
+
+import { WEB_SESSION_HEADER, WEB_SESSION_STORAGE_KEY } from "../../lib/web-session";
+import { LiveTailPane } from "./components/live-tail-pane";
 import {
   initialConsoleState,
   reduceConsoleState,
@@ -376,33 +393,6 @@ describe("tail pane wiring", () => {
     expect(pane).not.toContain("aria-live");
   });
 
-  it("opens the stream through the console's own builder and closes it", () => {
-    expect(pane).toContain("buildTailStreamUrl([attemptId])");
-    expect(pane).toContain("openLiveStream({");
-    expect(pane).toMatch(
-      /if \(session\.current\.stream\.phase === "ended"\) \{\s*source\.close\(\);/,
-    );
-    expect(pane).toMatch(/return \(\) => \{\s*source\.close\(\);\s*\};/);
-  });
-
-  it("opens every stream through the shared opener and installs no raw listener", () => {
-    // A listener installed here would still handle a frame that was queued
-    // when the stream was closed and would change the pane's state after the
-    // pane was hidden or gone. The shared opener drops every frame after its
-    // own close, so the pane holds no listener of its own.
-    expect(pane).not.toContain("new EventSource");
-    // The only listener the pane installs is the one on the document.
-    expect(pane.match(/addEventListener\(/g) ?? []).toHaveLength(1);
-    expect(pane).toContain('document.addEventListener("visibilitychange"');
-    expect(pane.match(/openLiveStream\(/g) ?? []).toHaveLength(1);
-    // The pane closes the stream it opened, and the shared opener drops every
-    // frame that was queued before that close.
-    expect(pane).toContain("inner?.close()");
-    expect(pane).toMatch(
-      /openLiveStream\(\{[\s\S]*?sessionId,[\s\S]*?events: \["tail", "control"\],[\s\S]*?onEvent: onFrame,[\s\S]*?onOpen: handleOpen,[\s\S]*?onFailure: handleFailure,/,
-    );
-  });
-
   it("counts a refused frame and a new row in the stream's own words", () => {
     expect(pane).toContain('dispatch({ type: "malformed-frame" })');
     expect(pane).toMatch(
@@ -432,5 +422,114 @@ describe("tail pane wiring", () => {
     expect(pane).not.toContain("onConfirm");
     expect(pane).not.toMatch(/\bconsole\.(log|warn|error|info|debug|trace)\(/);
     expect(pane).toContain("navigator.clipboard.writeText(command.command)");
+  });
+});
+
+describe("tail pane stream", () => {
+  const PATH = `/live/tail?attemptId=${ATTEMPT}`;
+  const sources: { url: string; closed: boolean; listeners: Map<string, (event: unknown) => void> }[] = [];
+  const tab = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+  const setTab = (visibilityState: string): void => {
+    tab.visibilityState = visibilityState;
+    tab.dispatchEvent(new Event("visibilitychange"));
+  };
+  const mount = (): void => {
+    LiveTailPane({ attemptId: ATTEMPT, recordedState: null, onCopied: () => {} });
+  };
+  const unmount = (): void => react.cleanups.splice(0).forEach((cleanup) => cleanup());
+  const rowData = (seq: number): string => JSON.stringify({
+    schemaVersion: 1, source: { attemptId: ATTEMPT, kind: "runner" }, seq, at: EVENT_AT,
+    kind: "message", summary: {}, redaction: "none", text: "line",
+  });
+  const store = (id: string | null): void => {
+    vi.stubGlobal("sessionStorage", {
+      getItem: (key: string) => (key === WEB_SESSION_STORAGE_KEY ? id : null),
+    });
+  };
+  const fetchImpl = vi.fn<typeof fetch>();
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+    vi.stubGlobal("window", globalThis);
+    vi.stubGlobal("document", tab);
+    vi.stubGlobal("fetch", fetchImpl);
+    vi.stubGlobal("EventSource", class {
+      closed = false;
+      listeners = new Map<string, (event: unknown) => void>();
+      constructor(readonly url: string) {
+        sources.push(this);
+      }
+      addEventListener(type: string, listener: (event: unknown) => void): void {
+        this.listeners.set(type, listener);
+      }
+      close(): void {
+        this.closed = true;
+      }
+    });
+  });
+
+  afterEach(() => {
+    unmount();
+    sources.length = 0;
+    tab.visibilityState = "visible";
+    fetchImpl.mockReset();
+    react.held.mockClear();
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("uses the event source without a session and ignores a frame queued at close", () => {
+    store(null);
+    mount();
+    expect(sources.map(({ url }) => url)).toEqual([PATH]);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    const send = (seq: number): void =>
+      sources[0]?.listeners.get("tail")?.({ type: "tail", data: rowData(seq), lastEventId: "" });
+    send(1);
+    expect(react.held).toHaveBeenCalledTimes(1);
+    unmount();
+    expect(sources[0]?.closed).toBe(true);
+    send(2);
+    expect(react.held).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes the stream for good once the attempt has ended", () => {
+    store(null);
+    mount();
+    const data = JSON.stringify({
+      control: "ended", reason: "stream-closed", target: { type: "attempt", id: ATTEMPT },
+    });
+    sources[0]?.listeners.get("control")?.({ type: "control", data, lastEventId: "" });
+    expect(sources[0]?.closed).toBe(true);
+    setTab("hidden");
+    setTab("visible");
+    expect(sources).toHaveLength(1);
+  });
+
+  it("sends a stored session in the header, resumes from the last id and stops at a 401", async () => {
+    store("web-1");
+    fetchImpl.mockResolvedValueOnce(
+      new Response(`event: tail\nid: cursor-1\ndata: ${rowData(1)}\n\n`, {
+        headers: { "content-type": "text/event-stream" },
+      }),
+    );
+    fetchImpl.mockResolvedValue(new Response(null, { status: 401 }));
+    mount();
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1_000);
+    await settle();
+    vi.advanceTimersByTime(300_000);
+    await settle();
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([PATH, `${PATH}&after=cursor-1`]);
+    store("web-2");
+    setTab("hidden");
+    setTab("visible");
+    await settle();
+    expect(
+      fetchImpl.mock.calls.map(([, init]) => new Headers(init?.headers).get(WEB_SESSION_HEADER)),
+    ).toEqual(["web-1", "web-1", "web-2"]);
+    expect(sources).toHaveLength(0);
   });
 });

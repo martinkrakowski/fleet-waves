@@ -52,153 +52,150 @@ interface Frame {
   data: string[];
   dataBytes: number;
   otherBytes: number;
-  hasData: boolean;
   lastEventId: string;
 }
 
 interface FrameReader {
-  readonly push: (text: string) => boolean;
+  /** Takes the next bytes; false when a frame passes its bound. */
+  readonly push: (bytes: Uint8Array) => boolean;
 }
 
-const encoder = new TextEncoder();
-const DATA_LINE_PREFIX = "data:";
-const MAX_DATA_LINE_BYTES = MAX_SSE_DATA_BYTES + "data: ".length;
-
-function incompleteLineLimit(line: string): number {
-  if (line.startsWith(DATA_LINE_PREFIX)) {
-    return MAX_DATA_LINE_BYTES;
-  }
-  if (line.length <= "data".length && "data".startsWith(line)) {
-    return MAX_DATA_LINE_BYTES;
-  }
-  return MAX_SSE_OTHER_BYTES;
-}
+const LF = 0x0a;
+const CR = 0x0d;
+const SPACE = 0x20;
+const DATA_FIELD = [0x64, 0x61, 0x74, 0x61, 0x3a]; // "data:"
+const BYTE_ORDER_MARK = [0xef, 0xbb, 0xbf];
+/** The first bytes of a line, enough for a byte order mark and "data: ". */
+const LINE_HEAD_BYTES = BYTE_ORDER_MARK.length + DATA_FIELD.length + 1;
 
 function emptyFrame(lastEventId: string): Frame {
-  return {
-    type: "message",
-    data: [],
-    dataBytes: 0,
-    otherBytes: 0,
-    hasData: false,
-    lastEventId,
-  };
+  return { type: "message", data: [], dataBytes: 0, otherBytes: 0, lastEventId };
+}
+
+/** The most bytes the current line may hold in this frame, by the line's head. */
+function lineLimit(line: Uint8Array, length: number, frame: Frame): number {
+  const head = Math.min(length, DATA_FIELD.length);
+  if (!DATA_FIELD.slice(0, head).every((byte, index) => line[index] === byte)) {
+    return MAX_SSE_OTHER_BYTES - frame.otherBytes;
+  }
+  const space = length > DATA_FIELD.length && line[DATA_FIELD.length] === SPACE ? 1 : 0;
+  const separator = frame.data.length > 0 ? 1 : 0;
+  return DATA_FIELD.length + space + MAX_SSE_DATA_BYTES - frame.dataBytes - separator;
+}
+
+function lineEnd(bytes: Uint8Array, from: number): number {
+  let at = from;
+  while (at < bytes.length && bytes[at] !== LF && bytes[at] !== CR) {
+    at += 1;
+  }
+  return at;
 }
 
 /**
- * One SSE line decoder with the frame bound: 64 KiB of `data` plus 1 KiB for
- * other lines. Field names are matched against a closed list (`event`, `data`,
- * `id`, `retry`), never used as object keys; every other field line is ignored
- * as the SSE format requires. Returns false when the bound is exceeded, before
- * any event is delivered.
+ * One SSE decoder with the frame bound: 64 KiB of `data` plus 1 KiB for other
+ * lines. The only copy of an unfinished line is a buffer of fixed size, and a
+ * line's bytes are counted against what its frame has left before they are
+ * copied or decoded, so a fetched chunk of any size adds nothing past the
+ * bound. Field names are matched against a closed list (`event`, `data`, `id`),
+ * never used as object keys; every other field line, `retry` included, is
+ * ignored but counted.
  */
 function createFrameReader(
   events: readonly string[],
   onEvent: (event: LiveStreamEvent) => void,
 ): FrameReader {
-  let lastEventId = "";
-  let pending = "";
-  let pendingBytes = 0;
-  let skipLeadingLf = false;
-  let frame = emptyFrame(lastEventId);
+  // A byte order mark is removed at the start of the stream only, not per line.
+  const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+  const line = new Uint8Array(LINE_HEAD_BYTES + MAX_SSE_DATA_BYTES);
+  let length = 0;
+  let firstLine = true;
+  let afterCr = false;
+  let frame = emptyFrame("");
 
-  const addOther = (line: string): boolean => {
-    const bytes = encoder.encode(line).byteLength;
-    if (frame.otherBytes + bytes > MAX_SSE_OTHER_BYTES) {
+  const copy = (bytes: Uint8Array): void => {
+    line.set(bytes, length);
+    length += bytes.length;
+  };
+  const dropByteOrderMark = (): void => {
+    if (!firstLine || length < BYTE_ORDER_MARK.length) {
+      return;
+    }
+    firstLine = false;
+    if (BYTE_ORDER_MARK.every((byte, index) => line[index] === byte)) {
+      line.copyWithin(0, BYTE_ORDER_MARK.length, length);
+      length -= BYTE_ORDER_MARK.length;
+    }
+  };
+  const append = (bytes: Uint8Array): boolean => {
+    const head = bytes.subarray(0, Math.max(0, LINE_HEAD_BYTES - length));
+    copy(head);
+    dropByteOrderMark();
+    const rest = bytes.subarray(head.length);
+    if (length + rest.length > lineLimit(line, length, frame)) {
       return false;
     }
-    frame.otherBytes += bytes;
+    copy(rest);
     return true;
-  };
-  const addData = (value: string): boolean => {
-    const bytes = encoder.encode(value).byteLength + (frame.data.length > 0 ? 1 : 0);
-    if (frame.dataBytes + bytes > MAX_SSE_DATA_BYTES) {
-      return false;
-    }
-    frame.dataBytes += bytes;
-    frame.data.push(value);
-    frame.hasData = true;
-    return true;
-  };
-  const takeLine = (line: string): boolean => {
-    if (line.startsWith(":")) {
-      return addOther(line);
-    }
-    const colon = line.indexOf(":");
-    const field = colon < 0 ? line : line.slice(0, colon);
-    const start = colon < 0 ? line.length : colon + 1;
-    const value = line[start] === " " ? line.slice(start + 1) : line.slice(start);
-    switch (field) {
-      case "data":
-        return addData(value);
-      case "event":
-        frame.type = value.length > 0 ? value : "message";
-        return addOther(line);
-      case "id":
-        if (!value.includes("\0")) {
-          frame.lastEventId = value;
-        }
-        return addOther(line);
-      case "retry":
-        return addOther(line);
-      default:
-        // Unknown field lines are ignored, as the SSE format requires.
-        return addOther(line);
-    }
   };
   const dispatch = (): void => {
-    if (frame.hasData && events.includes(frame.type)) {
-      onEvent({
-        type: frame.type,
-        data: frame.data.join("\n"),
-        lastEventId: frame.lastEventId,
-      });
-    }
-    lastEventId = frame.lastEventId;
+    const { type, data, lastEventId } = frame;
     frame = emptyFrame(lastEventId);
+    if (data.length > 0 && events.includes(type)) {
+      onEvent({ type, data: data.join("\n"), lastEventId });
+    }
+  };
+  const addData = (value: string, valueBytes: number): boolean => {
+    frame.dataBytes += valueBytes + (frame.data.length > 0 ? 1 : 0);
+    frame.data.push(value);
+    // Only a `data` line without a colon can still pass the bound here.
+    return frame.dataBytes <= MAX_SSE_DATA_BYTES;
+  };
+  const endLine = (): boolean => {
+    const lineBytes = length;
+    const text = decoder.decode(line.subarray(0, lineBytes));
+    length = 0;
+    firstLine = false;
+    if (lineBytes === 0) {
+      dispatch();
+      return true;
+    }
+    const [field = ""] = text.split(":", 1);
+    const start = field.length + (text.startsWith(": ", field.length) ? 2 : 1);
+    const value = text.slice(start);
+    if (field === "data") {
+      return addData(value, Math.max(0, lineBytes - start));
+    }
+    frame.otherBytes += lineBytes;
+    if (field === "event") {
+      frame.type = value === "" ? "message" : value;
+    } else if (field === "id" && !value.includes("\0")) {
+      frame.lastEventId = value;
+    }
+    return true;
   };
 
   return {
-    push(text: string): boolean {
-      if (skipLeadingLf) {
-        skipLeadingLf = false;
-        if (text.startsWith("\n")) {
-          text = text.slice(1);
+    push(bytes) {
+      let at = 0;
+      while (at < bytes.length) {
+        // The LF of a CRLF pair, which may arrive in a later chunk than its CR.
+        if (afterCr && bytes[at] === LF) {
+          at += 1;
         }
-      }
-      pending += text;
-      pendingBytes += encoder.encode(text).byteLength;
-      let start = 0;
-      let consumedBytes = 0;
-      for (;;) {
-        const lf = pending.indexOf("\n", start);
-        const cr = pending.indexOf("\r", start);
-        const end = cr !== -1 && (lf === -1 || cr < lf) ? cr : lf;
-        if (end === -1) {
-          break;
+        afterCr = false;
+        const end = lineEnd(bytes, at);
+        if (!append(bytes.subarray(at, end))) {
+          return false;
         }
-        let next = end + 1;
-        if (end === cr && pending[next] === "\n") {
-          next += 1;
-        } else if (end === cr) {
-          skipLeadingLf = true;
+        if (end === bytes.length) {
+          return true;
         }
-        const line = pending.slice(start, end);
-        consumedBytes += encoder.encode(pending.slice(start, next)).byteLength;
-        start = next;
-        if (line.length === 0) {
-          dispatch();
-        } else if (!takeLine(line)) {
+        afterCr = bytes[end] === CR;
+        at = end + 1;
+        if (!endLine()) {
           return false;
         }
       }
-      const rest = pending.slice(start);
-      const restBytes = pendingBytes - consumedBytes;
-      if (restBytes > incompleteLineLimit(rest)) {
-        return false;
-      }
-      pending = rest;
-      pendingBytes = restBytes;
       return true;
     },
   };
@@ -247,7 +244,6 @@ async function readFetchStream(
   setInnerClose(() => {
     void reader.cancel().catch(() => {});
   });
-  const decoder = new TextDecoder();
   const frames = createFrameReader(options.events, onEvent);
   try {
     for (;;) {
@@ -256,7 +252,7 @@ async function readFetchStream(
         onFailure("dropped");
         return;
       }
-      if (!frames.push(decoder.decode(value, { stream: true }))) {
+      if (!frames.push(value)) {
         onFailure("dropped");
         return;
       }

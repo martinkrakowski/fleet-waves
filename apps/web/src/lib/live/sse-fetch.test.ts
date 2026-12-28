@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { WEB_SESSION_HEADER } from "../web-session";
 import {
@@ -13,88 +13,98 @@ import {
 } from "./sse-fetch";
 
 /**
- * Hostile input is read once, at the boundary in `openLiveStream`; no codec is
- * added. `parseSignalData` and `parseTailFrame` still decode the parsed text, so
- * text that does not parse, a missing field, a `null` and a wrong type are their
- * typed results and are not tested here. Every refusal of `openLiveStream` is a
- * typed `unauthenticated` or `dropped` failure, except an array-like `events`
- * list, which throws the named `InvalidEventNamesError`.
- *
- * A single "no event" assertion would still pass if the reader were replaced by
- * a constant that never delivers, so every no-event case is paired with a valid
- * frame in the same stream that must be delivered; a single "delivers" assertion
- * would still pass under an identity reader, so each refusal asserts its exact
- * typed failure or named error and that no fetch or EventSource was opened.
- * prove each fix by breaking the code and watching the test fail, then restore it, and say which you proved this way.
+ * Every refusal of `openLiveStream` is a typed `unauthenticated` or `dropped`
+ * failure, except an array-like `events` list, which throws the named
+ * `InvalidEventNamesError`. `parseSignalData` and `parseTailFrame` decode the
+ * delivered text and are tested on their own. A frame that must be ignored is
+ * always followed or preceded by one that must arrive, so a reader that never
+ * delivers fails too.
  */
 
-interface Collected {
+const SESSION = "web-session-1";
+const URL_PATH = "/live/tail?attemptId=a";
+const encoder = new TextEncoder();
+const bytesOf = (text: string): Uint8Array => encoder.encode(text);
+
+/** Everything a stream does settles in microtasks, which all run before this resolves. */
+const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+function collect(): {
   readonly events: LiveStreamEvent[];
   readonly failures: LiveStreamFailure[];
-  readonly opens: number;
-  readonly options: (
-    overrides: Partial<OpenLiveStreamOptions> & { readonly url: string },
-  ) => OpenLiveStreamOptions;
-}
-
-function collect(): Collected {
-  const events: LiveStreamEvent[] = [];
-  const failures: LiveStreamFailure[] = [];
-  let opens = 0;
-  return {
-    events,
-    failures,
-    get opens() {
-      return opens;
-    },
-    options: (overrides) => ({
-      sessionId: null,
+  opens: number;
+  readonly options: (overrides: Partial<OpenLiveStreamOptions>) => OpenLiveStreamOptions;
+} {
+  const log = {
+    events: [] as LiveStreamEvent[],
+    failures: [] as LiveStreamFailure[],
+    opens: 0,
+    options: (overrides: Partial<OpenLiveStreamOptions>): OpenLiveStreamOptions => ({
+      url: URL_PATH,
+      sessionId: SESSION,
       events: ["tail", "control"],
-      ...overrides,
-      onEvent: (event) => events.push(event),
+      onEvent: (event) => log.events.push(event),
       onOpen: () => {
-        opens += 1;
+        log.opens += 1;
       },
-      onFailure: (reason) => failures.push(reason),
+      onFailure: (reason) => log.failures.push(reason),
+      ...overrides,
     }),
   };
+  return log;
 }
 
-const settle = async (): Promise<void> => {
-  for (let step = 0; step < 12; step += 1) {
-    await Promise.resolve();
-  }
-};
-
-interface StreamAnswer {
-  readonly status?: number;
-  readonly contentType?: string | null;
-  /** Close the body once every chunk was read, as a normal end of stream does. */
-  readonly end?: boolean;
-}
-
-function responseStream(chunks: readonly string[] = [], answer: StreamAnswer = {}): Response {
-  const { status = 200, contentType = "text/event-stream; charset=utf-8", end = false } = answer;
-  const encoder = new TextEncoder();
+/** A body that gives one chunk per read, then stays open unless `end` is set. */
+function streamBody(chunks: readonly Uint8Array[], end = false) {
+  const cancel = vi.fn();
   let index = 0;
   const body = new ReadableStream<Uint8Array>({
     pull(controller) {
-      if (index >= chunks.length) {
-        if (end) {
-          controller.close();
-        }
-        return;
-      }
-      controller.enqueue(encoder.encode(chunks[index]));
+      const chunk = chunks[index];
       index += 1;
+      if (chunk !== undefined) {
+        controller.enqueue(chunk);
+      } else if (end) {
+        controller.close();
+      }
     },
+    cancel,
   });
-  const headers = new Headers();
-  if (contentType !== null) {
-    headers.set("content-type", contentType);
-  }
-  return new Response(body, { status, headers });
+  return { body, cancel };
 }
+
+function answer(
+  body: ReadableStream<Uint8Array> | null = streamBody([]).body,
+  status = 200,
+  contentType = "text/event-stream; charset=utf-8",
+): Response {
+  return new Response(body, { status, headers: { "content-type": contentType } });
+}
+
+async function readAll(chunks: readonly Uint8Array[], end = false, events?: readonly string[]) {
+  const log = collect();
+  const { body, cancel } = streamBody(chunks, end);
+  const fetchImpl = async (): Promise<Response> => answer(body);
+  const handle = openLiveStream(log.options({ fetchImpl, ...(events && { events }) }));
+  await settle();
+  return { log, cancel, handle };
+}
+
+const tail = (data: string, lastEventId = ""): LiveStreamEvent => ({
+  type: "tail",
+  data,
+  lastEventId,
+});
+
+beforeEach(() => {
+  vi.stubGlobal("EventSource", FakeEventSource);
+});
+
+afterEach(() => {
+  FakeEventSource.instances.length = 0;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
@@ -123,397 +133,231 @@ class FakeEventSource {
 
 describe("openLiveStream without a stored session id", () => {
   it("uses the event source when no session is stored", () => {
-    const seen: { readonly url: string; readonly init?: RequestInit }[] = [];
-    const fetchImpl = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
-      seen.push({ url: String(url), init });
-      return responseStream();
-    });
-    vi.stubGlobal("EventSource", FakeEventSource);
-    try {
-      const log = collect();
-      const handle = openLiveStream(
-        log.options({ url: "/live/changes", sessionId: null, fetchImpl }),
-      );
-      expect(FakeEventSource.instances).toHaveLength(1);
-      const source = FakeEventSource.instances[0] as FakeEventSource;
-      expect(source.url).toBe("/live/changes");
-      expect([...source.listeners.keys()]).toEqual(["tail", "control"]);
-      expect(fetchImpl).not.toHaveBeenCalled();
-      expect(seen).toEqual([]);
+    const log = collect();
+    const fetchImpl = vi.fn(async () => answer());
+    openLiveStream(log.options({ sessionId: null, fetchImpl }));
+    expect(FakeEventSource.instances).toHaveLength(1);
+    const source = FakeEventSource.instances[0] as FakeEventSource;
+    expect(source.url).toBe(URL_PATH);
+    expect([...source.listeners.keys()]).toEqual(["tail", "control"]);
+    // Only `fetch` could carry a header, and it is never called.
+    expect(fetchImpl).not.toHaveBeenCalled();
 
-      source.onopen?.();
-      source.send("tail", '{"seq":1}', "cursor-1");
-      expect(log.opens).toBe(1);
-      expect(log.events).toEqual([
-        { type: "tail", data: '{"seq":1}', lastEventId: "cursor-1" },
-      ]);
-      expect(log.failures).toEqual([]);
+    source.onopen?.();
+    source.send("tail", '{"seq":1}', "cursor-1");
+    expect(log.opens).toBe(1);
+    expect(log.events).toEqual([tail('{"seq":1}', "cursor-1")]);
+    expect(log.failures).toEqual([]);
 
-      source.onerror?.();
-      expect(log.failures).toEqual(["dropped"]);
-      expect(source.closed).toBe(true);
-      handle.close();
-    } finally {
-      FakeEventSource.instances.length = 0;
-      vi.unstubAllGlobals();
-    }
+    source.onerror?.();
+    expect(log.failures).toEqual(["dropped"]);
+    expect(source.closed).toBe(true);
   });
 
   it("fires no callback after close in event source mode", () => {
-    vi.stubGlobal("EventSource", FakeEventSource);
-    try {
-      const log = collect();
-      const handle = openLiveStream(log.options({ url: "/live/changes" }));
-      const source = FakeEventSource.instances[0] as FakeEventSource;
-      handle.close();
-      expect(source.closed).toBe(true);
-      source.onopen?.();
-      source.send("tail", "{}");
-      source.onerror?.();
-      expect(log.opens).toBe(0);
-      expect(log.events).toEqual([]);
-      expect(log.failures).toEqual([]);
-    } finally {
-      FakeEventSource.instances.length = 0;
-      vi.unstubAllGlobals();
-    }
+    const log = collect();
+    const handle = openLiveStream(log.options({ sessionId: null }));
+    const source = FakeEventSource.instances[0] as FakeEventSource;
+    handle.close();
+    expect(source.closed).toBe(true);
+    source.onopen?.();
+    source.send("tail", "{}");
+    source.onerror?.();
+    expect([log.opens, log.events, log.failures]).toEqual([0, [], []]);
   });
 });
 
 describe("openLiveStream with a stored session id", () => {
   it("sends the session id only in the header and refuses redirects", async () => {
     const log = collect();
-    const fetchImpl = vi.fn(async () => responseStream());
-    const handle = openLiveStream(
-      log.options({
-        url: "/live/tail?attemptId=a",
-        sessionId: "web-session-1",
-        fetchImpl,
-      }),
-    );
+    const fetchImpl = vi.fn<typeof fetch>(async () => answer());
+    openLiveStream(log.options({ fetchImpl }));
     await settle();
     expect(fetchImpl).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe("/live/tail?attemptId=a");
-    expect(url).not.toContain("web-session-1");
-    expect(init.method).toBe("GET");
-    expect(init.cache).toBe("no-store");
-    expect(init.redirect).toBe("error");
-    expect(init.headers).toEqual({
-      accept: "text/event-stream",
-      [WEB_SESSION_HEADER]: "web-session-1",
+    expect(fetchImpl.mock.calls[0]?.[0]).toBe(URL_PATH);
+    expect(fetchImpl.mock.calls[0]?.[1]).toMatchObject({
+      method: "GET",
+      cache: "no-store",
+      redirect: "error",
+      headers: { accept: "text/event-stream", [WEB_SESSION_HEADER]: SESSION },
     });
-    expect(log.opens).toBe(1);
-    expect(log.failures).toEqual([]);
-    handle.close();
+    expect([log.opens, log.failures]).toEqual([1, []]);
+    expect(FakeEventSource.instances).toHaveLength(0);
   });
 
-  it("reports a 401 answer as unauthenticated without a retry", async () => {
-    const log = collect();
-    const fetchImpl = vi.fn(async () =>
-      responseStream([], { status: 401, contentType: "application/json" }),
-    );
-    openLiveStream(
-      log.options({ url: "/live/changes", sessionId: "web-1", fetchImpl }),
-    );
-    await settle();
-    expect(fetchImpl).toHaveBeenCalledTimes(1);
-    expect(log.failures).toEqual(["unauthenticated"]);
-    expect(log.opens).toBe(0);
-    expect(log.events).toEqual([]);
-  });
-
-  it("rejects a stored id over 256 characters or invalid as a header without a fetch", () => {
-    const badIds = [
-      "",
-      "x".repeat(MAX_LIVE_SESSION_ID_LENGTH + 1),
-      "a\nb",
-      "a\rb",
-      "a\0b",
-      "a b",
-      "a\tb",
-      "café",
-    ];
-    vi.stubGlobal("EventSource", FakeEventSource);
-    try {
-      for (const sessionId of badIds) {
-        const log = collect();
-        const fetchImpl = vi.fn(async () => responseStream());
-        openLiveStream(
-          log.options({ url: "/live/changes", sessionId, fetchImpl }),
-        );
-        expect(log.failures, sessionId).toEqual(["unauthenticated"]);
-        expect(fetchImpl, sessionId).not.toHaveBeenCalled();
-        expect(FakeEventSource.instances, sessionId).toHaveLength(0);
-      }
-    } finally {
-      FakeEventSource.instances.length = 0;
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("reports another status, a wrong content type, a network error or a normal end as dropped", async () => {
-    const cases: readonly {
-      readonly answer: () => Promise<Response>;
-      readonly opens: number;
-    }[] = [
-      { answer: async () => responseStream([], { status: 503 }), opens: 0 },
-      { answer: async () => responseStream([], { contentType: "application/json" }), opens: 0 },
-      {
-        answer: async () => {
-          throw new Error("offline");
-        },
-        opens: 0,
-      },
-      { answer: async () => responseStream([], { end: true }), opens: 1 },
-    ];
-    for (const { answer, opens } of cases) {
+  it("rejects a stored id over 256 characters or invalid as a header without a fetch", async () => {
+    const fetchImpl = vi.fn(async () => answer());
+    const tooLong = "x".repeat(MAX_LIVE_SESSION_ID_LENGTH + 1);
+    for (const sessionId of ["", tooLong, "a\nb", "a\rb", "a\0b", "a b", "a\tb", "caf\u00e9"]) {
       const log = collect();
-      openLiveStream(
-        log.options({
-          url: "/live/changes",
-          sessionId: "web-1",
-          fetchImpl: answer as typeof fetch,
-        }),
-      );
-      await settle();
-      expect(log.failures).toEqual(["dropped"]);
-      expect(log.opens).toBe(opens);
-      expect(log.events).toEqual([]);
+      openLiveStream(log.options({ sessionId, fetchImpl }));
+      expect(log.failures, JSON.stringify(sessionId)).toEqual(["unauthenticated"]);
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(FakeEventSource.instances).toHaveLength(0);
+    openLiveStream(collect().options({ sessionId: tooLong.slice(1), fetchImpl }));
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each<[string, () => Response, LiveStreamFailure]>([
+    ["a 401", () => answer(undefined, 401), "unauthenticated"],
+    ["a 403", () => answer(undefined, 403), "dropped"],
+    ["a 500", () => answer(undefined, 500), "dropped"],
+    ["a redirect status", () => answer(undefined, 302), "dropped"],
+    ["a wrong content type", () => answer(undefined, 200, "application/json"), "dropped"],
+    ["a similar content type", () => answer(undefined, 200, "text/event-stream-x"), "dropped"],
+    ["an answer without a body", () => answer(null), "dropped"],
+    [
+      "a refused redirect or network error",
+      () => {
+        throw new TypeError(`failed with ${SESSION}`);
+      },
+      "dropped",
+    ],
+  ])("reports %s once by its reason alone and logs nothing", async (_name, respond, reason) => {
+    const logged = (["log", "info", "warn", "error", "debug"] as const).map((level) =>
+      vi.spyOn(console, level).mockImplementation(() => {}),
+    );
+    const log = collect();
+    const fetchImpl = vi.fn<typeof fetch>(async () => respond());
+    openLiveStream(log.options({ fetchImpl }));
+    await settle();
+    expect([log.opens, log.events, log.failures]).toEqual([0, [], [reason]]);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    for (const spy of logged) {
+      expect(spy).not.toHaveBeenCalled();
     }
   });
 
-  it("delivers type, data and lastEventId across chunks and line endings", async () => {
+  it("fires no callback after close during the fetch, during a read or twice", async () => {
     const log = collect();
-    openLiveStream(
-      log.options({
-        url: "/live/tail?attemptId=a",
-        sessionId: "web-1",
-        events: ["tail", "control", "message"],
-        fetchImpl: async () =>
-          responseStream([
-            "event: tai",
-            'l\nid: cursor-1\ndata: {"seq":',
-            '1}\ndata: line 2\n\n: keep-alive\n\n',
-            'event: control\r\ndata: {"control":"ended"}\r\n\r\n',
-            "data: unnamed\n\n",
-          ]),
-      }),
+    let respond: (response: Response) => void = () => {};
+    const fetchImpl = vi.fn<typeof fetch>(
+      () => new Promise((resolve) => { respond = resolve; }),
     );
+    const late = streamBody([bytesOf("event: tail\ndata: late\n\n")]);
+    const fetching = openLiveStream(log.options({ fetchImpl }));
+    fetching.close();
+    fetching.close();
+    expect(fetchImpl.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    respond(answer(late.body));
     await settle();
-    expect(log.opens).toBe(1);
-    expect(log.failures).toEqual([]);
-    expect(log.events).toEqual([
-      { type: "tail", data: '{"seq":1}\nline 2', lastEventId: "cursor-1" },
-      { type: "control", data: '{"control":"ended"}', lastEventId: "cursor-1" },
-      { type: "message", data: "unnamed", lastEventId: "cursor-1" },
-    ]);
+    expect(late.cancel).toHaveBeenCalledTimes(1);
+    expect([log.opens, log.events, log.failures]).toEqual([0, [], []]);
+
+    const reading = await readAll([bytesOf("event: tail\ndata: 1\n\nevent: tail\nda")]);
+    reading.handle.close();
+    reading.handle.close();
+    await settle();
+    expect(reading.cancel).toHaveBeenCalledTimes(1);
+    expect(reading.log.events).toEqual([tail("1")]);
+    expect(reading.log.failures).toEqual([]);
   });
 
-  it("fires no callback after close in fetch mode", async () => {
-    const control: {
-      push: ((chunk: string) => void) | null;
-      finish: (() => void) | null;
-    } = { push: null, finish: null };
-    const encoder = new TextEncoder();
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        control.push = (chunk) => {
-          try {
-            controller.enqueue(encoder.encode(chunk));
-          } catch {
-            // Closing the handle cancels the reader; nothing may be delivered after it.
-          }
-        };
-        control.finish = () => {
-          try {
-            controller.close();
-          } catch {
-            // The reader was already cancelled by close.
-          }
-        };
-      },
-    });
+  it("delivers nothing more when the caller closes from inside a callback", async () => {
     const log = collect();
-    const handle = openLiveStream(
-      log.options({
-        url: "/live/tail?attemptId=a",
-        sessionId: "web-1",
-        fetchImpl: async () =>
-          new Response(body, {
-            status: 200,
-            headers: { "content-type": "text/event-stream" },
-          }),
-      }),
-    );
+    const { body, cancel } = streamBody([bytesOf("event: tail\ndata: 1\n\n".repeat(2))]);
+    const onEvent = vi.fn(() => handle.close());
+    const handle = openLiveStream(log.options({ onEvent, fetchImpl: async () => answer(body) }));
     await settle();
-    expect(log.opens).toBe(1);
-    handle.close();
-    control.push?.("event: tail\ndata: {}\n\n");
-    control.finish?.();
-    await settle();
-    expect(log.events).toEqual([]);
+    expect(onEvent).toHaveBeenCalledTimes(1);
+    expect(cancel).toHaveBeenCalledTimes(1);
     expect(log.failures).toEqual([]);
   });
 });
 
-describe("openLiveStream hostile frame input", () => {
-  it("ends on an oversized frame", async () => {
-    for (const frame of [
-      `event: tail\ndata: ${"a".repeat(MAX_SSE_DATA_BYTES + 1)}\n\n`,
-      `event: tail\n: ${"x".repeat(MAX_SSE_OTHER_BYTES)}\ndata: {}\n\n`,
-    ]) {
-      const log = collect();
-      openLiveStream(
-        log.options({
-          url: "/live/tail?attemptId=a",
-          sessionId: "web-1",
-          fetchImpl: async () => responseStream([frame, "event: tail\ndata: valid\n\n"]),
-        }),
-      );
-      await settle();
-      expect(log.failures).toEqual(["dropped"]);
-      expect(log.events).toEqual([]);
+describe("openLiveStream frames", () => {
+  it.each<[string, string, readonly LiveStreamEvent[]]>([
+    ["LF line ends", "event: tail\nid: 1\ndata: a\ndata: b\n\n", [tail("a\nb", "1")]],
+    ["CR line ends", "event: tail\rid: 1\rdata: a\rdata: b\r\r", [tail("a\nb", "1")]],
+    ["CRLF line ends", "event: tail\r\ndata: a\r\ndata: b\r\n\r\n", [tail("a\nb")]],
+    ["mixed line ends", "event: tail\rdata: a\n\nevent: tail\ndata: b\r\n\r", [tail("a"), tail("b")]],
+    ["multi-byte characters", "event: tail\ndata: \u00e9\u20ac\u{1f600}\n\n", [tail("\u00e9\u20ac\u{1f600}")]],
+    ["a byte order mark, removed only at the start", "\ufeffevent: tail\ndata: \ufeffa\n\ufeffdata: b\n\n", [tail("\ufeffa")]],
+    ["several frames", "event: tail\nid: 1\ndata: a\n\n: ping\n\nevent: control\ndata: b\n\ndata: c\n\n", [
+      tail("a", "1"),
+      { type: "control", data: "b", lastEventId: "1" },
+      { type: "message", data: "c", lastEventId: "1" },
+    ]],
+    ["a frame without data", "event: tail\nid: 1\n\nevent: tail\ndata: a\n\n", [tail("a", "1")]],
+    ["an unknown event name", "event: other\ndata: x\n\nevent: tail\ndata: a\n\n", [tail("a")]],
+    ["an end in the middle of a frame", "event: tail\ndata: a\n\nevent: tail\ndata: b\n", [tail("a")]],
+  ])("reads %s the same however the bytes are split", async (_name, text, expected) => {
+    const bytes = bytesOf(text);
+    const splits: Uint8Array[][] = [[bytes], Array.from(bytes, (byte) => Uint8Array.of(byte))];
+    for (let at = 1; at < bytes.length; at += 1) {
+      const halves = [bytes.subarray(0, at), bytes.subarray(at)] as const;
+      // An empty chunk between the halves must change nothing either.
+      splits.push([...halves], [halves[0], new Uint8Array(0), halves[1]]);
+    }
+    for (const [index, chunks] of splits.entries()) {
+      const { log } = await readAll(chunks, true, ["tail", "control", "message"]);
+      expect(log.events, `split ${index}`).toEqual(expected);
+      expect([log.opens, log.failures]).toEqual([1, ["dropped"]]);
     }
   });
 
-  it("ends on an unterminated oversized line", async () => {
-    for (const line of [
-      `data: ${"a".repeat(MAX_SSE_DATA_BYTES + 1)}`,
-      `: ${"x".repeat(MAX_SSE_OTHER_BYTES)}`,
-    ]) {
-      const log = collect();
-      openLiveStream(
-        log.options({
-          url: "/live/tail?attemptId=a",
-          sessionId: "web-1",
-          fetchImpl: async () => responseStream([line]),
-        }),
-      );
-      await settle();
-      expect(log.failures).toEqual(["dropped"]);
-      expect(log.events).toEqual([]);
-    }
-  });
+  const full = "a".repeat(MAX_SSE_DATA_BYTES);
+  const half = "a".repeat(MAX_SSE_DATA_BYTES / 2);
+  const other = (bytes: number): string => `:${"x".repeat(bytes - 1)}`;
 
-  it("accepts a frame at the exact data bound and emits its data", async () => {
-    const data = "a".repeat(MAX_SSE_DATA_BYTES);
-    const log = collect();
-    openLiveStream(
-      log.options({
-        url: "/live/tail?attemptId=a",
-        sessionId: "web-1",
-        fetchImpl: async () => responseStream([`event: tail\ndata: ${data}\n\n`]),
-      }),
-    );
-    await settle();
-    expect(log.failures).toEqual([]);
-    expect(log.events).toEqual([{ type: "tail", data, lastEventId: "" }]);
-  });
-
-  it("bounded bytes: input over the frame bound is refused before it is parsed with a typed dropped failure", async () => {
-    const log = collect();
-    const overData = "b".repeat(MAX_SSE_DATA_BYTES + 1);
-    openLiveStream(
-      log.options({
-        url: "/live/tail?attemptId=a",
-        sessionId: "web-1",
-        fetchImpl: async () =>
-          responseStream([
-            `event: tail\ndata: ${overData}\n\n`,
-            "event: tail\ndata: {}\n\n",
-          ]),
-      }),
-    );
-    await settle();
+  it.each<[string, string]>([
+    ["one data line", `data: ${full}a\n\n`],
+    ["one other line", `${other(MAX_SSE_OTHER_BYTES + 1)}\ndata: {}\n\n`],
+    ["an unterminated data line", `data: ${full}a`],
+    ["an unterminated other line", other(MAX_SSE_OTHER_BYTES + 1)],
+    ["an unterminated data line after another", `data: ${half}\ndata: ${half}`],
+    ["an unterminated other line after another", `${other(600)}\n${other(425)}`],
+    ["data lines without a value", "data\n".repeat(MAX_SSE_DATA_BYTES + 2)],
+    ["multi-byte data", `data: ${"\u00e9".repeat(MAX_SSE_DATA_BYTES / 2)}a`],
+  ])("ends on an oversized frame: %s", async (_name, frame) => {
+    const good = "event: tail\ndata: ok\n\n";
+    const { log, cancel } = await readAll([bytesOf(good + frame)]);
+    expect(log.events).toEqual([tail("ok")]);
     expect(log.failures).toEqual(["dropped"]);
-    expect(log.events).toEqual([]);
+    expect(cancel).toHaveBeenCalledTimes(1);
   });
 
-  it("schema validation: a frame with no data line or an unknown event name is ignored (typed result: no event)", async () => {
-    const log = collect();
-    openLiveStream(
-      log.options({
-        url: "/live/tail?attemptId=a",
-        sessionId: "web-1",
-        fetchImpl: async () =>
-          responseStream([
-            "event: tail\nid: cursor-1\n\n",
-            "event: other\ndata: {}\n\n",
-            "event: tail\ndata: {}\n\n",
-          ]),
-      }),
-    );
-    await settle();
-    expect(log.failures).toEqual([]);
-    expect(log.events).toEqual([{ type: "tail", data: "{}", lastEventId: "cursor-1" }]);
+  it("accepts a frame at the exact bounds, also after a byte order mark", async () => {
+    const lines = [`data: ${full}`, `data:${full}`, `data:${half}\ndata: ${half.slice(1)}`];
+    for (const line of lines) {
+      const comment = other(MAX_SSE_OTHER_BYTES - "event: tail".length);
+      const frame = `\ufeff${line}\nevent: tail\n${comment}\n\n`;
+      const { log } = await readAll([bytesOf(frame)]);
+      expect(log.failures).toEqual([]);
+      expect(log.events).toEqual([tail(line.replace(/^data: ?/gm, ""))]);
+    }
   });
 
-  it("exact keys: an unknown field line is ignored as the SSE format requires (typed result: no event without data)", async () => {
-    const log = collect();
-    openLiveStream(
-      log.options({
-        url: "/live/tail?attemptId=a",
-        sessionId: "web-1",
-        fetchImpl: async () =>
-          responseStream([
-            "event: tail\nx-unknown: value\n\n",
-            "event: tail\nx-unknown: value\ndata: {}\n\n",
-          ]),
-      }),
-    );
-    await settle();
-    expect(log.failures).toEqual([]);
-    expect(log.events).toEqual([{ type: "tail", data: "{}", lastEventId: "" }]);
-    expect(Object.keys(log.events[0] as LiveStreamEvent)).toEqual([
-      "type",
-      "data",
-      "lastEventId",
+  it("refuses an oversized chunk before any of the oversized line is decoded", async () => {
+    const decode = vi.spyOn(TextDecoder.prototype, "decode");
+    const { log } = await readAll([bytesOf(`event: tail\ndata: ok\n\ndata: ${full.repeat(8)}\n\n`)]);
+    expect([log.events, log.failures]).toEqual([[tail("ok")], ["dropped"]]);
+    const sizes = decode.mock.calls.map(([input]) => input?.byteLength ?? 0);
+    expect(Math.max(0, ...sizes)).toBeLessThanOrEqual("event: tail".length);
+  });
+
+  it("ignores unknown and reserved field lines, which are never used as object keys", async () => {
+    const fields = "x-unknown: v\n__proto__: polluted\nconstructor: polluted\nprototype: polluted\n";
+    const { log } = await readAll([
+      bytesOf(`event: tail\n${fields}\nevent: tail\n${fields}data: {}\n\n`),
     ]);
-  });
-
-  it("reserved keys: __proto__, constructor and prototype field lines are matched against a closed list and never used as object keys (typed result: no event without data)", async () => {
-    const log = collect();
-    openLiveStream(
-      log.options({
-        url: "/live/tail?attemptId=a",
-        sessionId: "web-1",
-        fetchImpl: async () =>
-          responseStream([
-            "event: tail\n__proto__: polluted\nconstructor: polluted\nprototype: polluted\n\n",
-            "event: tail\n__proto__: polluted\nconstructor: polluted\nprototype: polluted\ndata: {}\n\n",
-          ]),
-      }),
-    );
-    await settle();
     expect(log.failures).toEqual([]);
-    expect(log.events).toEqual([{ type: "tail", data: "{}", lastEventId: "" }]);
-    expect(Object.keys(log.events[0] as LiveStreamEvent)).toEqual([
-      "type",
-      "data",
-      "lastEventId",
-    ]);
+    expect(log.events).toEqual([tail("{}")]);
+    expect(Object.keys(log.events[0] as LiveStreamEvent)).toEqual(["type", "data", "lastEventId"]);
     expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
   });
 
-  it("array-like events: an array-like object where a list is declared throws InvalidEventNamesError", () => {
-    const arrayLike = { 0: "tail", length: 1 } as unknown as readonly string[];
-    vi.stubGlobal("EventSource", FakeEventSource);
-    try {
-      for (const sessionId of [null, "web-1"]) {
-        const log = collect();
-        const fetchImpl = vi.fn(async () => responseStream());
-        expect(() =>
-          openLiveStream(
-            log.options({ url: "/live/tail?attemptId=a", sessionId, events: arrayLike, fetchImpl }),
-          ),
-        ).toThrow(InvalidEventNamesError);
-        expect(fetchImpl).not.toHaveBeenCalled();
-        expect(FakeEventSource.instances).toHaveLength(0);
-      }
-    } finally {
-      FakeEventSource.instances.length = 0;
-      vi.unstubAllGlobals();
+  it("throws InvalidEventNamesError for an array-like event list and opens nothing", () => {
+    const events = { 0: "tail", length: 1 } as unknown as readonly string[];
+    const fetchImpl = vi.fn(async () => answer());
+    for (const sessionId of [null, SESSION]) {
+      expect(() =>
+        openLiveStream(collect().options({ sessionId, events, fetchImpl })),
+      ).toThrow(InvalidEventNamesError);
     }
+    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(FakeEventSource.instances).toHaveLength(0);
   });
 });

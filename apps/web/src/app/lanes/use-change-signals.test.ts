@@ -249,24 +249,7 @@ describe("change-signal source wiring", () => {
   const read = (...parts: string[]) =>
     readFileSync(join(LANES_DIR, ...parts), "utf8");
 
-  const hook = read("use-change-signals.ts");
   const client = read("lanes-client.tsx");
-
-  it("subscribes to the same-origin relay and refreshes debounced", () => {
-    expect(hook).toContain("openLiveStream({");
-    expect(hook).toContain("url: CHANGE_SIGNAL_PATH");
-    // The relay frames carry `event: change`; unnamed frames arrive as `message`.
-    expect(hook).toContain('events: ["change", "message"]');
-    expect(hook).toContain("parseSignalData(event.data)");
-    expect(hook).toContain("router.refresh()");
-    expect(hook).toContain("matchesSignalKind(signal, kinds)");
-    expect(hook).toContain("document.visibilityState");
-    expect(hook).toContain("createRetrySchedule(");
-    expect(hook).toContain("retrySchedule.failed(subscribe)");
-    expect(hook).toContain("retrySchedule.opened()");
-    expect(hook).toContain("retrySchedule.cancel()");
-    expect(hook).toContain(".close()");
-  });
 
   it("adds signals next to the kept 30 s poll", () => {
     expect(client).toContain("useChangeSignals(");
@@ -415,6 +398,28 @@ describe("change-signal stored session", () => {
     opened.push('event: change\ndata: {"seq":1,"kind":"resync","id":null}\n\n');
     await settle();
     vi.advanceTimersByTime(0);
+    expect(effectHarness.refresh).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses the event source without a session and refreshes debounced", () => {
+    const fetchImpl = vi.fn();
+    vi.stubGlobal("fetch", fetchImpl);
+    useChangeSignals({ kinds: ["attempt"] });
+    expect(FakeEventSource.instances.map(({ url }) => url)).toEqual([CHANGE_SIGNAL_PATH]);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    const listeners = new Map(
+      FakeEventSource.instances[0]?.addEventListener.mock.calls as [string, (event: unknown) => void][],
+    );
+    expect([...listeners.keys()]).toEqual(["change", "message"]);
+    const send = (type: string, kind: string): void =>
+      listeners.get(type)?.({ type, data: JSON.stringify({ seq: 1, kind, id: null }) });
+    send("change", "work-order");
+    expect(vi.getTimerCount()).toBe(0);
+    send("change", "attempt");
+    send("message", "attempt");
+    vi.advanceTimersByTime(CHANGE_SIGNAL_DEBOUNCE_MS - 1);
+    expect(effectHarness.refresh).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
     expect(effectHarness.refresh).toHaveBeenCalledTimes(1);
   });
 
