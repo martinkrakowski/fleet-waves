@@ -26,6 +26,8 @@ const REPOSITORY = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 
 const SOURCE_FOLDERS = ['packages/work-execution/src', 'apps/cli/src'];
 const RULE = 'decideStoredReviewOutcome';
 const TOP_LEVEL = '(top level)';
+/** The scan parses several hundred sources, which takes some seconds on a busy host. */
+const SCAN_LIMIT_MS = 60_000;
 
 /** Comments are not read, so they are not parsed either. */
 const PARSE_OPTIONS: ts.CreateSourceFileOptions = {
@@ -36,17 +38,17 @@ const PARSE_OPTIONS: ts.CreateSourceFileOptions = {
 const VERDICT_FIELD = /^(?:verdict|result)$/;
 const REVIEW_NAME = /(?:receipt|review|found)$/i;
 /**
- * What a read has in its text: the call, a review name shortly before the field, or a destructuring with both. Only a
- * source with one of them is parsed, which keeps the scan quick.
+ * A read spells the call, or a field and a name that ends as the name of a review, each as a whole word. A source
+ * is left unparsed only when its text lacks one of them and no escape could spell it, so no read is lost, whatever
+ * stands between them.
  */
-const MAY_HOLD_A_READ = new RegExp(
-  [
-    'decideConductorReviewOutcome',
-    String.raw`(?:receipt|review|found)\b[^;]{0,200}?(?:\.|\[['"\x60])\s*(?:verdict|result)\b`,
-    String.raw`\b(?:const|let|var)\s*\{[^;]*?\b(?:verdict|result)\b[^;]*?(?:receipt|review|found)\b`,
-  ].join('|'),
-  'i',
-);
+const CALL_OR_FIELD = /\b(?:decideConductorReviewOutcome|verdict|result)\b/;
+const REVIEW_WORD = /(?:receipt|review|found)\b|decideConductorReviewOutcome/i;
+const SPELLING_ESCAPE = /\\(?:[ux]|\r?\n)/;
+
+function mayHoldARead(text: string): boolean {
+  return (CALL_OR_FIELD.test(text) && REVIEW_WORD.test(text)) || SPELLING_ESCAPE.test(text);
+}
 
 /** The expression without parentheses, `!`, `as` and `satisfies` around it. */
 function bareOf(expression: ts.Expression): ts.Expression {
@@ -121,19 +123,23 @@ function readsAt(node: ts.Node): number {
   return found ? 1 : 0;
 }
 
-/** The name a function, a method, or a function in a variable gives to what is inside it. */
+function isFunctionValue(initializer: ts.Expression | undefined): boolean {
+  const value = initializer === undefined ? undefined : bareOf(initializer);
+  return value !== undefined && (ts.isArrowFunction(value) || ts.isFunctionExpression(value));
+}
+
+/** The name a function, a class member, or a function in a variable gives to what is inside it. */
 function functionNameOf(node: ts.Node): string | null {
   if ((ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)) && node.name !== undefined) {
     return node.name.text;
   }
-  if (ts.isMethodDeclaration(node) && !ts.isComputedPropertyName(node.name)) {
-    return node.name.text;
+  if (ts.isConstructorDeclaration(node)) {
+    return 'constructor';
   }
-  if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
-    const value = bareOf(node.initializer);
-    return ts.isArrowFunction(value) || ts.isFunctionExpression(value) ? node.name.text : null;
+  if (ts.isMethodDeclaration(node) || ts.isAccessor(node) || (ts.isPropertyDeclaration(node) && isFunctionValue(node.initializer))) {
+    return ts.isComputedPropertyName(node.name) ? null : node.name.text;
   }
-  return null;
+  return ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && isFunctionValue(node.initializer) ? node.name.text : null;
 }
 
 /** The direct reads in one source text: the nearest named function and how many it holds. */
@@ -147,7 +153,7 @@ function scanSourceText(text: string): Map<string, number> {
     }
     ts.forEachChild(node, (child) => visit(child, name));
   };
-  if (MAY_HOLD_A_READ.test(text)) {
+  if (mayHoldARead(text)) {
     visit(ts.createSourceFile('source.ts', text, PARSE_OPTIONS), TOP_LEVEL);
   }
   return reads;
@@ -264,7 +270,7 @@ describe('direct reads of a stored review', () => {
     expect(differencesOf(found, [...ALLOWED_READS, { ...first!, name: 'goneReader' }])).toEqual([
       expect.stringMatching(/ goneReader: expected 1, found 0; the reads are gone/),
     ]);
-  });
+  }, SCAN_LIMIT_MS);
 
   it('a new comparison, switch, variable, destructuring or call is found in a source text', () => {
     const texts: readonly (readonly [string, number])[] = [
@@ -278,10 +284,20 @@ describe('direct reads of a stored review', () => {
       ['function f(value) { return decideConductorReviewOutcome(value); }', 1],
       ["const f = (receipts) => receipts.some((receipt) => receipt.result === 'fail');", 1],
       ["class A { f(receipt) { return receipt.result === 'fail'; } }", 1],
+      ["class A { f = (receipt) => receipt.result === 'fail'; }", 1],
+      ["class A { get f() { return this.receipt.result === 'fail'; } }", 1],
+      // Whatever stands between the name and the field, and however the field is spelled.
+      ["function f(x) { return (x.receipt as { verdict: string; findings: F[] }).verdict === 'failed'; }", 1],
+      ["function f(x) { return (x.receipt satisfies { verdict: string; findings: F[] }).verdict === 'failed'; }", 1],
+      ["function f(receipt) { return receipt /* one; two */ .verdict === 'failed'; }", 1],
+      [`function f(receipt) { return receipt /* ${'long '.repeat(100)} */ .verdict === 'failed'; }`, 1],
+      [`function f(x) { const { verdict } = x /* one; ${'long '.repeat(100)} */ .receipt; return verdict; }`, 1],
+      [String.raw`function f(receipt) { return receipt.\u0076erdict === 'failed'; }`, 1],
     ];
     for (const [text, count] of texts) {
       expect([...scanSourceText(text)], text).toEqual([['f', count]]);
     }
+    expect([...scanSourceText("class A { constructor(receipt) { this.failed = receipt.verdict === 'failed'; } }")]).toEqual([['constructor', 1]]);
     expect([...scanSourceText("export const failed = receipt.verdict === 'failed';")]).toEqual([[TOP_LEVEL, 1]]);
   });
 
