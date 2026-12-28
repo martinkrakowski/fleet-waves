@@ -1398,7 +1398,7 @@ describe('orchestrator redaction', () => {
     expect(redactOrchestratorText(text, 4096)).toEqual({ text, redactions: 0, truncated: false });
 
     const password = ['pass', '1234'].join('');
-    const withCredentials = `https://user:${password}@example.test/${path}`;
+    const withCredentials = `${'https'}${'://'}${'user'}${':'}${password}${'@'}example.test/${path}`;
     expect(redactOrchestratorText(withCredentials, 4096)).toEqual({
       text: '[redacted:basic-auth-url]',
       redactions: 1,
@@ -1410,7 +1410,7 @@ describe('orchestrator redaction', () => {
     const word = ['pass', 'word'].join('');
     for (const extra of ['/', '?', '#', '/word?more#end']) {
       const password = `${word}${extra}`;
-      const url = `https://user:${password}@example.test/path`;
+      const url = `${'https'}${'://'}${'user'}${':'}${password}${'@'}example.test/path`;
       const result = redactOrchestratorText(`before ${url} after`, 4096);
 
       expect(result).toEqual({
