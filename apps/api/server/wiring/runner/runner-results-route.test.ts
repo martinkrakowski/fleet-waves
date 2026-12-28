@@ -380,6 +380,7 @@ describe("POST /runner/v1/results", () => {
     const cases = [
       "[]",
       "[1,2,3]",
+      JSON.stringify({ 0: 1, 1: 2, length: 2 }),
       resultBody({ result: [] }),
       resultBody({ result: ["started", "session-1", null] }),
       resultBody({ result: { 0: "started", 1: "session-1", 2: null, length: 3 } }),
