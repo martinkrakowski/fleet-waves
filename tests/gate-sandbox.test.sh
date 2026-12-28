@@ -254,12 +254,16 @@ bad_line 'a folder above the worktrees' "ro $T" 'overlaps the worktrees'
 bad_line 'the folder of the temporary folders' "ro $T/scratch" 'the scratch folder'
 bad_line 'a folder that does not exist' "ro $T/none" 'does not exist'
 bad_line 'the shared temporary folder' 'ro /tmp' 'must stay absent'
-for p in /dev /sys /proc /sys/fs/cgroup /run /var /snap /run/docker.sock /var/run/docker.sock /var/snap/lxd/common/lxd/unix.socket "/run/user/$me/bus" /run/systemd/private; do
+# /var/lib/dpkg/status is a plain file on a Debian host: no file there is an exception.
+for p in /dev /sys /proc /sys/fs/cgroup /run /var /snap /var/lib/dpkg/status /run/docker.sock /var/run/docker.sock /var/snap/lxd/common/lxd/unix.socket "/run/user/$me/bus" /run/systemd/private; do
   bad_line "$p" "ro $p" 'must stay absent'
 done
 bad_line 'an install folder that does not exist, for any command' "install-rw $T/none" 'does not exist'
 bad_line 'a path below a writable one' "ro $T/cache/name" 'lies below the listed'
 bad_line 'a writable path below a read-only one' "rw $T/tools/mark" 'lies below the listed'
+for l in 'env YARN_ENABLE_NETWORK' 'set YARN_ENABLE_NETWORK 1' 'set yarn_enable__network 1'; do
+  bad_line "the line $l" "$l" 'the wrapper alone sets this'
+done
 bad_line 'an empty part in the path' 'path /usr/bin::/bin' 'path'
 ln -s "$T/private" "$T/alias"
 bad_line 'a folder reached through a link' "ro $T/alias/key" 'through a link'
@@ -291,35 +295,50 @@ own_net() { # <start>: that start asked for a network of its own, once, and for 
 }
 run true
 check 'a command gets an empty network of its own, in the trial start and in the real one' '[ "$rc" -eq 0 ] && own_net 1 && own_net 2'
-run fake-install --now
-check 'the install command keeps the network, in the trial start and in the real one' \
-  '[ "$(cat "$T/out")" = installed ] && [ "$(cat "$T/calls")" = 2 ] && ! own_net 1 && ! own_net 2'
-lookalike() { # <title> <command...>
-  title=$1; shift; run "$@"
-  check "no network for $title" '[ -e "$T/calls" ] && own_net 1 && { [ ! -e "$T/args.2" ] || own_net 2; } && ! grep -qx "$T/pkgs" "$T/args.1"'
+yarn_offline() { # <start>: that start sets the variable of Yarn once, to 0
+  [ "$(head_of "$T/args.$1" | grep -x -A1 YARN_ENABLE_NETWORK | tr '\n' ' ')" = 'YARN_ENABLE_NETWORK 0 ' ]
 }
-lookalike 'the install command with one more word' fake-install --now --else
-lookalike 'the install command with one more, empty word' fake-install --now ''
-lookalike 'the first word of the install command' fake-install
-lookalike 'the install command as one word' 'fake-install --now'
-lookalike 'the install command with a space in a word' fake-install '--now '
-lookalike 'the install command by its path' "$T/tools/fake-install" --now
-lookalike 'the install command inside another command' sh -c 'fake-install --now'
-lookalike 'the install command behind another command' env fake-install --now
-lookalike 'an option of the sandbox program as the command' --share-net fake-install --now
+YARN_ENABLE_NETWORK=1; export YARN_ENABLE_NETWORK
+run fake-install --now
+unset YARN_ENABLE_NETWORK
+check 'the install command gets an empty network too, in the trial start and in the real one' \
+  '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = installed ] && [ "$(cat "$T/calls")" = 2 ] && own_net 1 && own_net 2'
+check 'the install command runs with the network of Yarn off, whatever the caller sets' 'yarn_offline 1 && yarn_offline 2'
+# A command that only looks like the install command. It starts and is an ordinary command (code 0),
+# or no tool has that name, so the trial start ends it (code 75).
+lookalike() { # <code> <title> <command...>
+  want=$1; title=$2; shift 2; run "$@"
+  if [ "$want" -eq 0 ]; then
+    check "an ordinary command: $title" '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = installed ] && own_net 1 && own_net 2 && ordinary 1 && ordinary 2'
+  else
+    check "not started: $title" 'refused && [ "$(cat "$T/calls")" = 1 ] && own_net 1 && ordinary 1'
+  fi
+}
+ordinary() { ! head_of "$T/args.$1" | grep -qxE "$T/pkgs|YARN_ENABLE_NETWORK"; } # <start>
+lookalike 0 'the install command with one more word' fake-install --now --else
+lookalike 0 'the install command with one more, empty word' fake-install --now ''
+lookalike 0 'the first word of the install command' fake-install
+lookalike 75 'the install command as one word' 'fake-install --now'
+lookalike 0 'the install command with a space in a word' fake-install '--now '
+lookalike 0 'the install command by its path' "$T/tools/fake-install" --now
+lookalike 0 'the install command inside another command' sh -c 'fake-install --now'
+lookalike 0 'the install command behind another command' env fake-install --now
+lookalike 75 'an option of the sandbox program as the command' --share-net fake-install --now
 conf 'install fake-install --now a*b'
-lookalike 'a command that matches the install line only as a pattern' fake-install --now aXb
+lookalike 0 'a command that matches the install line only as a pattern' fake-install --now aXb
 grep -v '^install ' "$CONF" > "$T/c"; cat "$T/c" > "$CONF"
-lookalike 'the install words when no install command is configured' fake-install --now
+lookalike 0 'the install words when no install command is configured' fake-install --now
 conf
 for v in installing=yes install=true net= network=yes view= FLEET_V2_GATE_NETWORK=1; do
   rm -f "$T"/args.* "$T/calls"
   (cd "$at" && env FLEET_V2_GATE_LOCK_DIR="$T/locks" "$v" "$W" true) > "$T/out" 2> "$T/err" </dev/null
   rc=$?
-  check "the variable $v of the caller does not open the network" '[ "$rc" -eq 0 ] && own_net 1 && own_net 2'
+  check "the variable $v of the caller changes nothing" '[ "$rc" -eq 0 ] && own_net 1 && own_net 2 && ordinary 1 && ordinary 2'
 done
 : > "$T/no-empty-net"; run mark
 check 'a host without an empty network gives 75 and never a start with the open one' '[ "$(cat "$T/calls")" = 1 ] && own_net 1 && refused'
+run fake-install --now
+check 'the same for the install command' '[ "$(cat "$T/calls")" = 1 ] && own_net 1 && refused && [ ! -s "$T/out" ]'
 rm "$T/no-empty-net"
 
 # Links that are shown as links
@@ -494,6 +513,87 @@ SWAP
   fi
 fi
 
+# --- a real install -------------------------------------------------------------------------
+# With the Yarn of this repository, a registry of this test on the host's loopback, and a package
+# folder of this test. The registry answers all the time, so only the view keeps the install from it.
+real_install() {
+  yarn=$(sed -n 's/.*"packageManager": "yarn@\([0-9.]*\).*/\1/p' "$here/package.json")
+  corepack=${COREPACK_HOME:-$real_home/.cache/node/corepack}
+  node=$(command -v node) && node=$(readlink -f "$node") && node=${node%/bin/node}
+  if [ -z "$yarn" ] || [ ! -d "$corepack/v1/yarn/$yarn" ] || [ ! -x "$node/bin/yarn" ]; then
+    real=part
+    echo 'SKIP gate-sandbox: the real install did not run, node or the Yarn of this repository is not here'
+    return
+  fi
+  cat > "$T/tools/registry" <<'REGISTRY'
+#!/usr/bin/python3 -I
+import http.server, io, json, os, sys, tarfile
+port_file, folder = sys.argv[1:]
+data = json.dumps({'name': 'example-package', 'version': '1.0.0'}).encode()
+packed = io.BytesIO()
+with tarfile.open(fileobj=packed, mode='w:gz') as t:
+    entry = tarfile.TarInfo('package/package.json')
+    entry.size = len(data)
+    t.addfile(entry, io.BytesIO(data))
+class Answer(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        url = 'http://127.0.0.1:%d/example-package/-/example-package-1.0.0.tgz' % self.server.server_port
+        about = {'name': 'example-package', 'dist-tags': {'latest': '1.0.0'},
+                 'versions': {'1.0.0': {'name': 'example-package', 'version': '1.0.0', 'dist': {'tarball': url}}}}
+        body = packed.getvalue() if self.path.endswith('.tgz') else json.dumps(about).encode()
+        self.send_response(200)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+server = http.server.HTTPServer(('127.0.0.1', 0), Answer)
+server.timeout = 0.2
+with open(port_file + '.new', 'w') as f:
+    f.write(str(server.server_port))
+os.rename(port_file + '.new', port_file)
+while os.path.isdir(folder) and not os.path.exists(folder + '/net-stop'):
+    server.handle_request()
+REGISTRY
+  chmod +x "$T/tools/registry"
+  "$T/tools/registry" "$T/registry-port" "$T" > "$T/registry.log" 2>&1 &
+  registry=$!
+  wait_for '[ -s "$T/registry-port" ]' || return
+  # The script of the project runs during the install and records what it reaches. The settings of
+  # the project ask for the network.
+  printf '{"name":"example","packageManager":"yarn@%s","dependencies":{"example-package":"1.0.0"},"scripts":{"postinstall":"reach %s %s > reached"}}\n' \
+    "$yarn" "$port" "$name" > "$at/package.json"
+  printf 'nodeLinker: node-modules\nenableTelemetry: false\nenableNetwork: true\nunsafeHttpWhitelist: ["127.0.0.1"]\nnpmRegistryServer: "http://127.0.0.1:%s"\n' \
+    "$(cat "$T/registry-port")" > "$at/.yarnrc.yml"
+  : > "$at/yarn.lock" # makes this folder a project of its own, whatever lies above it
+  mkdir "$T/yarn" "$T/checkout"
+  set -- 'install yarn install --immutable' "path $T/tools:$node/bin:/usr/bin:/bin" "ro $corepack" "set COREPACK_HOME $corepack" \
+    "install-rw $T/yarn" "set YARN_GLOBAL_FOLDER $T/yarn"
+  case $node in /usr | /usr/*) ;; *) set -- "$@" "ro $node" ;; esac
+  conf "$@"
+  fill() { # <folder> <arguments of the install>: the trusted step, outside the view
+    (cd "$1" && shift && PATH=$T/tools:$node/bin:$PATH COREPACK_HOME=$corepack YARN_GLOBAL_FOLDER=$T/yarn yarn install "$@") > "$T/err" 2>&1 </dev/null
+    rc=$?
+  }
+  package() { ls "$T/yarn/cache" | grep -q '^example-package-npm-1.0.0-'; }
+  fill "$at" --no-immutable
+  check 'real: outside, the install fills the cache and its script reaches the host' '[ "$rc" -eq 0 ] && package && [ "$(cat "$at/reached")" = "$outside" ]'
+  rm -rf "$at/node_modules" "$at/reached"
+  run yarn install --immutable
+  check 'real: the install succeeds from the cache' '[ "$rc" -eq 0 ] && [ -f "$at/node_modules/example-package/package.json" ]'
+  check 'real: during it a port and an abstract socket of the host are closed and no route leads out' '[ "$(cat "$at/reached")" = "$closed" ]'
+  rm -rf "$at/node_modules" "$T/yarn/cache"/example-package-npm-*
+  YARN_ENABLE_NETWORK=1; export YARN_ENABLE_NETWORK
+  run yarn install --immutable
+  unset YARN_ENABLE_NETWORK
+  check "real: a package missing from the cache gives Yarn's own code and names the package" \
+    '[ "$rc" -eq 1 ] && ! grep -qF "$LINE" "$T/err" && grep "YN0080.*example-package@npm:1.0.0: Request to .* has been blocked because of your configuration settings" "$T/out" >/dev/null'
+  cp "$at/package.json" "$at/yarn.lock" "$at/.yarnrc.yml" "$T/checkout"
+  fill "$T/checkout" --immutable --mode=skip-build
+  check 'real: the step of the runbook fills the cache and runs no script' '[ "$rc" -eq 0 ] && package && [ ! -e "$T/checkout/reached" ]'
+  run yarn install --immutable
+  check 'real: the install then succeeds' '[ "$rc" -eq 0 ] && [ -f "$at/node_modules/example-package/package.json" ]'
+  conf
+}
+
 # --- the real network -----------------------------------------------------------------------
 if [ "$real" = yes ]; then
   # reach <port> <abstract name>: what answers there, and whether any address outside has a route.
@@ -547,22 +647,18 @@ SERVE
     run sh -c 'serve /tmp/port "$1" /tmp & n=0; until [ -s /tmp/port ] || [ $n -ge 600 ]; do n=$((n + 1)); sleep 0.1; done; reach "$(cat /tmp/port)" "$1"; : > /tmp/net-stop; wait' x "$name"
     check 'real: a server on the own loopback and an own abstract socket of the same name answer' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "answer answer unreachable" ]'
     run fake-install --now
-    check 'real: the install command keeps the network' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "$outside" ]'
-    for extra in --else ''; do
-      run fake-install --now "$extra"
-      check "real: the install command with one more word (${extra:-empty}) has no network" '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "$closed" ]'
-    done
-    run sh -c 'fake-install --now'
-    check 'real: the install command inside another command has no network' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "$closed" ]'
+    check 'real: the same for the install command' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "$closed" ]'
     (cd "$at" && env FLEET_V2_GATE_LOCK_DIR="$T/locks" installing=yes net= "$W" reach "$port" "$name") > "$T/out" 2> "$T/err" </dev/null
     rc=$?
     check 'real: variables of the caller do not open the network' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "$closed" ]'
+    real_install
   fi
-  : > "$T/net-stop"; wait "$server"
+  : > "$T/net-stop"; wait "$server" ${registry:+"$registry"}
 fi
 
 if [ "$fails" -ne 0 ]; then echo "gate-sandbox: $fails failure(s)"
 elif [ "$real" = yes ]; then echo 'gate-sandbox: all tests passed'
+elif [ "$real" = part ]; then echo 'gate-sandbox: the tests passed, but the real install was NOT tested'
 else echo 'gate-sandbox: the logic tests passed, the real view was NOT tested'
 fi
 [ "$fails" -eq 0 ]
