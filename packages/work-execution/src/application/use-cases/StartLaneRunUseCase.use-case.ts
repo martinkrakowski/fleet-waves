@@ -930,9 +930,8 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (this.deps === undefined) {
       throw new Error('Not implemented: StartLaneRunUseCase');
     }
-    // Entry guard: null, arrays, Proxies, a missing detector and
-    // prototype-polluting top-level keys are typed refusals before anything is
-    // read, never a thrown error.
+    // Entry guard: null, arrays, Proxies and prototype-polluting top-level keys
+    // are typed refusals before anything is read, never a thrown error.
     const kind = this.startKindOf(requested);
     if (kind === 'refused') {
       return INVALID_START_RESULT;
@@ -997,17 +996,19 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   /**
    * What the top level of a start request asks for: `refused` unless it is a
    * non-null, non-array object without a prototype-polluting own key that the
-   * detector says is no Proxy; `resume` when it owns a `resume` field. A read
-   * that throws refuses the same way. Never throws.
+   * detector, when wired, says is no Proxy; `resume` when it owns a `resume`
+   * field. A read that throws refuses the same way. Never throws.
    */
   private startKindOf(requested: unknown): 'refused' | 'resume' | 'normal' {
     try {
       const { isProxy } = this.deps!;
-      if (typeof requested !== 'object' || requested === null || typeof isProxy !== 'function') {
+      if (typeof requested !== 'object' || requested === null) {
         return 'refused';
       }
-      // The detector answers before `Array.isArray`, which throws on a revoked Proxy.
-      if (isProxy(requested) !== false || Array.isArray(requested)) {
+      if (typeof isProxy === 'function' && isProxy(requested) !== false) {
+        return 'refused';
+      }
+      if (Array.isArray(requested)) {
         return 'refused';
       }
       if (['__proto__', 'constructor', 'prototype'].some((key) => Object.hasOwn(requested, key))) {
@@ -1019,10 +1020,17 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     }
   }
 
-  /** The plain copy of a normal start request, or null when it cannot be read as plain data. Never throws. */
+  /**
+   * The plain copy of a normal start request, or null when it cannot be read
+   * as plain data. Without a wired detector a normal start still runs, as it
+   * always did: a getter is refused all the same, and a trap that throws is a
+   * refusal. Never throws.
+   */
   private readNormalStartRequest(requested: StartLaneRunRequest): StartLaneRunRequest | null {
     try {
-      const copy = copyNormalStartValue(requested, { isProxy: this.deps!.isProxy, nodes: 0 }, 0);
+      const { isProxy } = this.deps!;
+      const detector = typeof isProxy === 'function' ? isProxy : () => false;
+      const copy = copyNormalStartValue(requested, { isProxy: detector, nodes: 0 }, 0);
       return copy === UNREADABLE ? null : (copy as StartLaneRunRequest);
     } catch {
       return null;

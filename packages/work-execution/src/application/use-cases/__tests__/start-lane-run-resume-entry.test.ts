@@ -911,15 +911,23 @@ describe('StartLaneRunUseCase salvage-resume entry', () => {
     await expectEntryRefuses(h, 'withGetter', withGetter);
     expect(getters.calls).toBe(0);
 
-    // A Proxy is refused even when the detector dependency is missing.
-    const missingDetectorTraps = { traps: 0 };
+    // Without a wired detector a valid normal start still runs as before; a
+    // getter is still refused unread and a throwing trap is a refusal, never a
+    // thrown error.
     const missingDetector = await harness({ withoutDetector: true });
     expect(
-      await missingDetector.useCase.startLaneRun(
-        trappingProxy(normalRequest(), missingDetectorTraps),
-      ),
+      await missingDetector.useCase.startLaneRun(trappingProxy(normalRequest(), { traps: 0 })),
     ).toEqual({ outcome: 'refused', reason: 'invalid-request' });
-    expect(missingDetectorTraps.traps).toBe(0);
+    expect(await missingDetector.useCase.startLaneRun(withGetter)).toEqual({
+      outcome: 'refused',
+      reason: 'invalid-request',
+    });
+    expect(getters.calls).toBe(0);
+    const undetected = await harness({ withoutDetector: true });
+    expect(await undetected.useCase.startLaneRun(normalRequest())).toEqual({
+      outcome: 'refused',
+      reason: 'work-order-missing',
+    });
 
     // None of the refusals wrote anything or asked any port.
     expect(h.calls).toEqual(ZERO_CALLS);
