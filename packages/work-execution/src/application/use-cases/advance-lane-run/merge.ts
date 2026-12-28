@@ -823,6 +823,29 @@ function closedConfirmedOf(pull: PullRequestSnapshot, nowMs: number, branchName:
 }
 
 /**
+ * The ref of the confirming read: the very pull request the first read found,
+ * by its number. A branch lookup names the pull request the forge picks for
+ * that branch, and that pick may be another one than the first read made; the
+ * number names exactly one pull request, so the confirming read always answers
+ * about the pull request whose close is in question.
+ */
+function confirmRefOf(ref: PullRequestRef, snapshot: PullRequestSnapshot | null): PullRequestRef {
+  if (ref.kind === 'number' || snapshot === null) {
+    return ref;
+  }
+  return { kind: 'number', number: snapshot.number };
+}
+
+/**
+ * Whether two reads answered about the same pull request. A confirmation is
+ * about the pull request the first read found; an answer about another one
+ * (whatever the forge names for the same branch) confirms nothing.
+ */
+function samePullRequest(first: PullRequestSnapshot | null, second: PullRequestSnapshot | null): boolean {
+  return first !== null && second !== null && first.number === second.number;
+}
+
+/**
  * Whether this pass is in the one place the decider would end a merging run on
  * a confirmed close: an unread `premerge` or `merge-enqueue` intent whose queue
  * entry did not already merge the head.
@@ -1285,9 +1308,10 @@ export async function acceptanceFactsOf(
     // The close confirmation: this pass's own read, at the run's own branch and
     // base, of a close old enough that no undo is expected. Nothing prevents a
     // reopen at any age, so before the decider may end the run on that snapshot
-    // a second read of the same ref must confirm the close is still there; a
-    // reopen or any different answer replaces the snapshot and leaves the fact
-    // unconfirmed. Anything else leaves the fact absent and the rules as today.
+    // a second read must confirm that the very same pull request is still
+    // closed; a reopen, another pull request or any other answer leaves the
+    // fact unconfirmed. Anything else leaves the fact absent and the rules as
+    // today.
     const nowMs = passTimeMsOf(ctx);
     const readPull = prRead.pr;
     const branchName = branchRefOf(record, latest).branchName;
@@ -1301,7 +1325,7 @@ export async function acceptanceFactsOf(
     if (closedCandidate && closedStopIsPending(state, entries, record, head12)) {
       const freshRead = await prFactOf(
         ctx.deps.forgeRead,
-        ref,
+        confirmRefOf(ref, prRead.snapshot),
         head12,
         latest.artifacts.headCommit,
         ctx.deps.forgeAncestry,
@@ -1312,6 +1336,7 @@ export async function acceptanceFactsOf(
         if (
           freshRead.pr.state === 'closed' &&
           freshRead.snapshot !== null &&
+          samePullRequest(prRead.snapshot, freshRead.snapshot) &&
           closedConfirmedOf(freshRead.snapshot, nowMs, branchName, baseBranch)
         ) {
           pr = { ...freshRead.pr, closedConfirmed: true };

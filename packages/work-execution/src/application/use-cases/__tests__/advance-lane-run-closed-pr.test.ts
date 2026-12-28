@@ -7,7 +7,7 @@ import type { AttemptRecord, CollectedAttemptArtifacts } from '../../../domain/e
 import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import { laneRunConductEntry, laneRunIntentEntry } from '../../../domain/lane-run-step-facts.js';
-import type { ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
+import type { PullRequestRef, ReadPullRequestResult } from '../../ports/out/ForgeReadPort.out-port.js';
 import type { StopAttemptRequest } from '../../ports/in/StopAttemptPort.in-port.js';
 import { LaneRunRepositoryAdapter } from '../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { LaneRunJournalAdapter } from '../../../infrastructure/adapters/LaneRunJournalAdapter.adapter.js';
@@ -128,11 +128,12 @@ function closedRead(overrides: Record<string, unknown> = {}): ReadPullRequestRes
 async function makeWorld(options: {
   read?: ReadPullRequestResult | 'throw';
   reads?: readonly (ReadPullRequestResult | 'throw')[];
+  readByRef?: (ref: PullRequestRef) => ReadPullRequestResult | 'throw';
 } = {}) {
   const runRepo = new LaneRunRepositoryAdapter();
   const runJournal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const attemptRepo = new AttemptRepositoryAdapter();
-  const stats = { reads: [] as ReadPullRequestResult[], stops: [] as StopAttemptRequest[] };
+  const stats = { reads: [] as ReadPullRequestResult[], refs: [] as PullRequestRef[], stops: [] as StopAttemptRequest[] };
   let readIndex = 0;
   const deps: AdvanceLaneRunDependencies = {
     runRepo, runJournal, attemptRepo, executionJournal: new ExecutionJournalAdapter(),
@@ -144,9 +145,11 @@ async function makeWorld(options: {
       return () => '01JB00000000000000000000' + String((minted += 1)).padStart(2, '0');
     })(),
     forgeRead: {
-      readPullRequest: async () => {
-        const read = options.reads?.[readIndex] ?? options.read ?? closedRead();
+      readPullRequest: async (request) => {
+        const queued = options.reads?.[readIndex] ?? options.read ?? closedRead();
+        const read = options.readByRef === undefined ? queued : options.readByRef(request.ref);
         readIndex += 1;
+        stats.refs.push(request.ref);
         if (read === 'throw') {
           stats.reads.push({ outcome: 'unavailable', reason: 'thrown' });
           throw new Error('forge unavailable');
@@ -201,6 +204,36 @@ describe('a merging run whose pull request was closed unmerged', () => {
   it('does not stop when the pull request reopens after the closed read', async () => {
     const reopened = closedRead({ state: 'open', mergedAtIso: null, closedAtIso: null });
     const world = await makeWorld({ reads: [closedRead(), reopened] });
+    await addMergingRunWithOpenPremerge(world);
+    const result = await advance(world);
+    expect(world.stats.reads).toHaveLength(2);
+    expect(result).not.toMatchObject({ outcome: 'entered', state: 'stopped' });
+  });
+
+  it('confirms the close on the very pull request the first read found', async () => {
+    // A legacy run has no recorded pull request number: the first read looks
+    // the pull request up by branch. The confirming read asks for that pull
+    // request itself, so the forge cannot answer about another one.
+    const world = await makeWorld();
+    await addMergingRunWithOpenPremerge(world);
+    expect(await advance(world)).toMatchObject({ outcome: 'entered', state: 'stopped' });
+    expect(world.stats.refs).toEqual([
+      { kind: 'branch', branchName: 'wt-example-1' },
+      { kind: 'number', number: 9 },
+    ]);
+  });
+
+  it('keeps reconciling when the pull request reopened before the confirming read', async () => {
+    const reopened = closedRead({ state: 'open', mergedAtIso: null, closedAtIso: null });
+    const world = await makeWorld({ readByRef: (ref) => (ref.kind === 'number' ? reopened : closedRead()) });
+    await addMergingRunWithOpenPremerge(world);
+    const result = await advance(world);
+    expect(world.stats.reads).toHaveLength(2);
+    expect(result).not.toMatchObject({ outcome: 'entered', state: 'stopped' });
+  });
+
+  it('keeps reconciling when the confirming read answers about another pull request', async () => {
+    const world = await makeWorld({ readByRef: (ref) => (ref.kind === 'number' ? closedRead({ number: 10 }) : closedRead()) });
     await addMergingRunWithOpenPremerge(world);
     const result = await advance(world);
     expect(world.stats.reads).toHaveLength(2);
