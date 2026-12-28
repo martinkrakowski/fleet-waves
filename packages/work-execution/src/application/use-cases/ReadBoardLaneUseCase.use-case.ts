@@ -17,7 +17,7 @@
  */
 
 import { isCanonicalIso } from '../../domain/lane-activity-records.js';
-import { MAX_LANE_WAITS_NODE_CAP, deriveLaneWaits } from '../../domain/lane-waits.js';
+import { MAX_LANE_WAITS_ID_BYTES, MAX_LANE_WAITS_NODE_CAP, deriveLaneWaits } from '../../domain/lane-waits.js';
 import type { LaneRef } from '../../domain/work-board-facts.js';
 import { DEFAULT_BOARD_POLICY, WORK_BOARD_SCHEMA_VERSION, formatLaneRef } from '../../domain/work-board-facts.js';
 import type { BoardPolicy } from '../../domain/work-board-facts.js';
@@ -29,7 +29,7 @@ import type {
   ReadBoardLaneResult,
 } from '../ports/in/ReadBoardLanePort.in-port.js';
 import type { IsProxy } from '@fleet/shared';
-import { snapshotPlainData } from '@fleet/shared';
+import { LANE_DIFF_SECRET_PATTERNS, containsSecretShape, snapshotPlainData } from '@fleet/shared';
 import { gatherBoardFacts, type GatherBoardFactsDependencies } from './gather-board-facts.js';
 
 export interface ReadBoardLaneDependencies extends GatherBoardFactsDependencies {
@@ -71,6 +71,39 @@ function isValidNodeCap(value: unknown): value is number {
   );
 }
 
+function isForbiddenTextCodePoint(codePoint: number): boolean {
+  if (codePoint < 0x20 || (codePoint >= 0x7f && codePoint <= 0x9f)) return true;
+  if (codePoint === 0x2028 || codePoint === 0x2029) return true;
+  if (codePoint >= 0x202a && codePoint <= 0x202e) return true;
+  if (codePoint >= 0x2066 && codePoint <= 0x2069) return true;
+  return false;
+}
+
+/** Plain display text with no control characters and no secret shape. */
+function acceptableIdentifierText(value: string): boolean {
+  if (containsSecretShape(value)) return false;
+  for (const pattern of LANE_DIFF_SECRET_PATTERNS) {
+    if (pattern.regex.test(value)) return false;
+  }
+  for (let index = 0; index < value.length; index += 1) {
+    const codePoint = value.codePointAt(index);
+    if (codePoint === undefined) continue;
+    if (isForbiddenTextCodePoint(codePoint)) return false;
+    if (codePoint > 0xffff) index += 1;
+  }
+  return true;
+}
+
+/** One reference id: non-empty plain text, bounded UTF-8, no whitespace; optionally no `..`. */
+function isValidRefId(segment: string, forbidDotDot: boolean): boolean {
+  if (segment.length === 0) return false;
+  if (!acceptableIdentifierText(segment)) return false;
+  if (/\s/.test(segment)) return false;
+  if (ENCODER.encode(segment).byteLength > MAX_LANE_WAITS_ID_BYTES) return false;
+  if (forbidDotDot && segment.includes('..')) return false;
+  return true;
+}
+
 interface ParsedRef {
   readonly kind: 'work-order' | 'plan';
   /** The work-order card key (`wo:<id>`), when the reference is one. */
@@ -94,7 +127,7 @@ function parseRef(ref: string): ParsedRef | null {
   }
   if (ref.startsWith('wo:')) {
     const rest = ref.slice(3);
-    if (rest.length === 0) {
+    if (!isValidRefId(rest, false)) {
       return null;
     }
     return { kind: 'work-order', workOrderKey: ref };
@@ -104,7 +137,7 @@ function parseRef(ref: string): ParsedRef | null {
     return null;
   }
   for (const segment of segments) {
-    if (segment.length === 0) {
+    if (!isValidRefId(segment, true)) {
       return null;
     }
   }

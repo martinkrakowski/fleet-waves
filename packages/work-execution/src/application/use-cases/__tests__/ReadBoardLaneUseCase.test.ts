@@ -308,6 +308,20 @@ describe('ReadBoardLaneUseCase', () => {
       expectRefused(result, 'malformed-ref');
       expect(JSON.stringify(result)).not.toContain(bad);
     }
+    const overlongSegment = `${'p'.repeat(257)}/${'q'.repeat(4)}`;
+    const invalidSegments = [
+      '\u0000/p/l',
+      'p/\u0000/l',
+      'p/l/\u0000',
+      'wo:\u0000',
+      '\u007f/p/l',
+      overlongSegment,
+    ];
+    for (const bad of invalidSegments) {
+      const result = await useCase.readBoardLane({ ref: bad, nowIso: NOW });
+      expectRefused(result, 'malformed-ref');
+      expect(JSON.stringify(result)).not.toContain(bad);
+    }
   });
 
   it('accepts a reference at the exact byte limit and above it refuses', async () => {
