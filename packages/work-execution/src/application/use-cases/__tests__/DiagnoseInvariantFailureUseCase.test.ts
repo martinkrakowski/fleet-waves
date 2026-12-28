@@ -15,6 +15,7 @@ import type { AdvisoryStorePort } from '../../ports/out/AdvisoryStorePort.out-po
 import type { DoctorAttentionBody, DoctorClearAttentionBody } from '../../ports/out/AttentionRecordPort.out-port.js';
 import type { DoctorDiagnosisPortResult } from '../../ports/out/DoctorDiagnosisPort.out-port.js';
 import type { DoctorFindingRecord, ListFindingsResult } from '../../ports/out/FindingsLogPort.out-port.js';
+import type { DoctorNotifyResult } from '../../ports/out/DoctorNotifierPort.out-port.js';
 import { INVARIANT_IDS } from '../../../domain/invariant-checks.js';
 import { AdvisoryStoreAdapter } from '../../../infrastructure/adapters/AdvisoryStoreAdapter.adapter.js';
 import { DiagnoseInvariantFailureUseCase } from '../DiagnoseInvariantFailureUseCase.use-case.js';
@@ -767,7 +768,7 @@ interface AdvisoryOptions {
   readonly attentionOutcome?: 'raised' | 'refused';
   readonly clearOutcome?: 'cleared' | 'refused' | 'missing' | 'throws' | (() => 'cleared' | 'refused');
   readonly appendOutcome?: 'appended' | 'refused';
-  readonly notifier?: 'ok' | 'refused' | 'throws' | 'none';
+  readonly notifier?: 'ok' | 'refused' | 'throws' | 'none' | DoctorNotifyResult | (() => DoctorNotifyResult);
   readonly clock?: () => string;
   readonly store?: AdvisoryStorePort;
   /** Runs inside the attention clearance, before it answers: where a crash would fall. */
@@ -838,6 +839,8 @@ function advisoryHarness(options: AdvisoryOptions = {}): AdvisoryHarness {
               calls.push('notify');
               notified.push(notification);
               if (options.notifier === 'throws') throw new Error('boom');
+              if (typeof options.notifier === 'function') return options.notifier();
+              if (typeof options.notifier === 'object') return options.notifier;
               return options.notifier === 'refused' ? { outcome: 'refused' as const, reasonCode: 'x' } : { outcome: 'sent' as const };
             },
           },
@@ -1225,6 +1228,65 @@ describe('DiagnoseInvariantFailureUseCase advisory gating', () => {
         const again = await advisoryHarnessReplay(h, kind);
         expect(again).toBe(0);
       }
+    });
+
+    describe('the recovery attention item names only closed notification failure codes', () => {
+      /** Opens and recovers INV1's advisory over three passes with the notifier answering normally. */
+      async function recoveryHarness(notifier: AdvisoryOptions['notifier']) {
+        const h = advisoryHarness({ notifier });
+        await h.useCase.diagnoseInvariantFailures(openRequest());
+        await h.useCase.diagnoseInvariantFailures(okRequest());
+        await h.useCase.diagnoseInvariantFailures(okRequest());
+        return h;
+      }
+
+      it('shows token-file-unreadable in the recovery attention item when the notifier refuses with that code', async () => {
+        let notifyAnswer: DoctorNotifyResult = { outcome: 'sent' };
+        const h = await recoveryHarness(() => notifyAnswer);
+        const before = h.attention.length;
+        notifyAnswer = { outcome: 'refused', reasonCode: 'token-file-unreadable' };
+
+        const out = await h.useCase.diagnoseInvariantFailures(okRequest());
+
+        expect(out).toMatchObject({ notifyFailures: 1 });
+        expect(h.attention.slice(before).map((item) => item.summary)).toEqual([
+          'INV1: recovered; the recovery notice could not be sent (token-file-unreadable).',
+        ]);
+      });
+
+      it('shows unknown in the recovery attention item for an unrecognized failure code', async () => {
+        let notifyAnswer: DoctorNotifyResult = { outcome: 'sent' };
+        const h = await recoveryHarness(() => notifyAnswer);
+        const before = h.attention.length;
+        notifyAnswer = { outcome: 'refused', reasonCode: 'custom-error /secret/path' };
+
+        const out = await h.useCase.diagnoseInvariantFailures(okRequest());
+
+        expect(out).toMatchObject({ notifyFailures: 1 });
+        const summaries = h.attention.slice(before).map((item) => item.summary);
+        expect(summaries).toHaveLength(1);
+        expect(summaries[0]).toContain('INV1: recovered; the recovery notice could not be sent (unknown).');
+        const text = JSON.stringify(summaries);
+        expect(text).not.toContain('custom-error');
+        expect(text).not.toContain('/secret/path');
+      });
+
+      it('shows unknown in the recovery attention item when the notifier throws', async () => {
+        let throws = false;
+        const h = await recoveryHarness(() => {
+          if (throws) throw new Error('boom');
+          return { outcome: 'sent' as const };
+        });
+        const before = h.attention.length;
+        throws = true;
+
+        const out = await h.useCase.diagnoseInvariantFailures(okRequest());
+
+        expect(out).toMatchObject({ notifyFailures: 1 });
+        expect(h.attention.slice(before).map((item) => item.summary)).toEqual([
+          'INV1: recovered; the recovery notice could not be sent (unknown).',
+        ]);
+      });
     });
 
     it.each(KINDS)('%s: a second record that conflicts after the first event was saved does not hold back its notice', async (kind) => {
