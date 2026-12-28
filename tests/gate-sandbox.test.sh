@@ -93,6 +93,8 @@ for fd in /proc/\$\$/fd/*; do
   case \$(readlink "\$fd") in "$T/lib/stand-in") continue ;; esac
   [ "\${fd##*/}" -le 3 ] || grep -qx "\${fd##*/}" "$T/args.\$n" || readlink "\$fd" >> "$T/leaks"
 done
+# A host that forbids an empty network: bubblewrap then ends without starting anything.
+if [ -e "$T/no-empty-net" ] && grep -qx -e --unshare-net "$T/args.\$n"; then echo 'stand-in: no network namespace' >&2; exit 1; fi
 # What a listed folder is in this start, read through the descriptor the wrapper handed over.
 fd=\$(grep -x -B1 "$T/cache" "$T/args.\$n" | head -n 1)
 [ -z "\$fd" ] || cat "/proc/self/fd/\$fd/name" > "$T/seen.\$n" 2>/dev/null
@@ -283,6 +285,73 @@ check 'the package folder is writable for the install command' '[ "$rc" -eq 0 ] 
 run fake-install --now --else
 check 'the package folder is absent for any other command' '[ "$rc" -eq 0 ] && ! grep -qx "$T/pkgs" "$T/args.2"'
 
+# The network
+own_net() { # <start>: that start asked for a network of its own, once, and for nobody else's
+  [ "$(head_of "$T/args.$1" | grep -cx -e --unshare-net)" -eq 1 ] && ! head_of "$T/args.$1" | grep -qxE -e '--(share-net|unshare-all)'
+}
+run true
+check 'a command gets an empty network of its own, in the trial start and in the real one' '[ "$rc" -eq 0 ] && own_net 1 && own_net 2'
+run fake-install --now
+check 'the install command keeps the network, in the trial start and in the real one' \
+  '[ "$(cat "$T/out")" = installed ] && [ "$(cat "$T/calls")" = 2 ] && ! own_net 1 && ! own_net 2'
+lookalike() { # <title> <command...>
+  title=$1; shift; run "$@"
+  check "no network for $title" '[ -e "$T/calls" ] && own_net 1 && { [ ! -e "$T/args.2" ] || own_net 2; } && ! grep -qx "$T/pkgs" "$T/args.1"'
+}
+lookalike 'the install command with one more word' fake-install --now --else
+lookalike 'the install command with one more, empty word' fake-install --now ''
+lookalike 'the first word of the install command' fake-install
+lookalike 'the install command as one word' 'fake-install --now'
+lookalike 'the install command with a space in a word' fake-install '--now '
+lookalike 'the install command by its path' "$T/tools/fake-install" --now
+lookalike 'the install command inside another command' sh -c 'fake-install --now'
+lookalike 'the install command behind another command' env fake-install --now
+lookalike 'an option of the sandbox program as the command' --share-net fake-install --now
+conf 'install fake-install --now a*b'
+lookalike 'a command that matches the install line only as a pattern' fake-install --now aXb
+grep -v '^install ' "$CONF" > "$T/c"; cat "$T/c" > "$CONF"
+lookalike 'the install words when no install command is configured' fake-install --now
+conf
+for v in installing=yes install=true net= network=yes view= FLEET_V2_GATE_NETWORK=1; do
+  rm -f "$T"/args.* "$T/calls"
+  (cd "$at" && env FLEET_V2_GATE_LOCK_DIR="$T/locks" "$v" "$W" true) > "$T/out" 2> "$T/err" </dev/null
+  rc=$?
+  check "the variable $v of the caller does not open the network" '[ "$rc" -eq 0 ] && own_net 1 && own_net 2'
+done
+: > "$T/no-empty-net"; run mark
+check 'a host without an empty network gives 75 and never a start with the open one' '[ "$(cat "$T/calls")" = 1 ] && own_net 1 && refused'
+rm "$T/no-empty-net"
+
+# Links that are shown as links
+ln -s cache "$T/plain-link"; conf "ro $T/plain-link"; run true
+check 'a listed link is shown with its own target' '[ "$rc" -eq 0 ] && [ "$(grep -x -A2 -e --symlink "$T/args.2" | grep -x -B1 "$T/plain-link" | head -n 1)" = cache ]'
+ln -s "$T" "$T/way"; conf "ro $T/way/plain-link"; run mark
+check 'refused: a link reached through a link' 'refused && grep -qF "through a link" "$T/err"'
+rm "$T/way" "$T/plain-link"; conf
+# link_read <folder|parent>: the shipped add_mount on one link. After the check, at the moment its
+# target is read, the link becomes a folder, or the folder it is in is replaced by another one.
+link_read() {
+  rm -rf "$T/links" "$T/links.old"; mkdir "$T/links"; ln -s checked "$T/links/link"
+  /bin/bash -c '
+    eval "$(sed -n "/^within()/p; /^refuse()/,/^}/p; /^plain_path()/,/^}/p; /^pin()/,/^}/p; /^add_mount()/,/^}/p" "$1")"
+    readlink() {
+      if [[ ${!#} == */link ]]; then
+        if [[ $how == folder ]]; then rm "$dir/link"; mkdir "$dir/link"
+        else mv "$dir" "$dir.old"; mkdir "$dir"; ln -s swapped "$dir/link"; fi
+      fi
+      command readlink "$@"
+    }
+    how=$2 dir=$3 home=/nohome scratch=/noscratch trees=() shown=() mounts=() pins=() installing=no
+    add_mount ro "$dir/link"
+    printf "%s\n" "${mounts[@]}"' x "$SCRIPT" "$1" "$T/links" > "$T/out" 2> "$T/err"
+  rc=$?
+}
+link_read parent
+check 'a link whose folder is replaced after the check keeps the checked target' '[ "$rc" -eq 0 ] && [ -e "$T/links.old" ] && [ "$(sed -n 2p "$T/out")" = checked ]'
+link_read folder
+check 'a link that became a folder after the check is refused' '[ "$rc" -eq 75 ] && [ -d "$T/links/link" ] && grep -qF "changed while it was read" "$T/err"'
+rm -rf "$T/links" "$T/links.old"
+
 # What a killed wrapper leaves behind
 mkdir "$T/scratch/gate-sandbox.old" "$T/scratch/gate-sandbox.busy"
 : > "$T/scratch/gate-sandbox.old/lock"; : > "$T/scratch/gate-sandbox.busy/lock"
@@ -423,6 +492,73 @@ SWAP
     run git status --porcelain --branch
     check 'real: git reads a linked worktree through the listed .git folder' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "## one" ]'
   fi
+fi
+
+# --- the real network -----------------------------------------------------------------------
+if [ "$real" = yes ]; then
+  # reach <port> <abstract name>: what answers there, and whether any address outside has a route.
+  # Connecting a datagram socket sends nothing; the address is one reserved for documentation.
+  cat > "$T/tools/reach" <<'REACH'
+#!/usr/bin/python3 -I
+import socket, sys
+def ask(family, kind, address):
+    with socket.socket(family, kind) as s:
+        s.settimeout(20)
+        try:
+            s.connect(address)
+            return s.recv(9).decode() if kind == socket.SOCK_STREAM else 'route'
+        except OSError as e:
+            return type(e).__name__ if e.errno is None else {111: 'refused', 101: 'unreachable'}.get(e.errno, str(e))
+print(ask(socket.AF_INET, socket.SOCK_STREAM, ('127.0.0.1', int(sys.argv[1]))),
+      ask(socket.AF_UNIX, socket.SOCK_STREAM, '\0' + sys.argv[2]),
+      ask(socket.AF_INET, socket.SOCK_DGRAM, ('192.0.2.1', 53)))
+REACH
+  # serve <file> <abstract name> <folder>: answers on both until the folder has a file net-stop or is gone.
+  cat > "$T/tools/serve" <<'SERVE'
+#!/usr/bin/python3 -I
+import os, select, socket, sys
+port_file, name, folder = sys.argv[1:]
+tcp = socket.create_server(('127.0.0.1', 0))
+local = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+local.bind('\0' + name)
+local.listen()
+with open(port_file + '.new', 'w') as f:
+    f.write(str(tcp.getsockname()[1]))
+os.rename(port_file + '.new', port_file)
+while os.path.isdir(folder) and not os.path.exists(folder + '/net-stop'):
+    for s in select.select([tcp, local], [], [], 0.2)[0]:
+        with s.accept()[0] as c:
+            c.sendall(b'answer')
+SERVE
+  chmod +x "$T/tools/reach" "$T/tools/serve"
+  name=${T##*/}
+  "$T/tools/serve" "$T/port" "$name" "$T" > "$T/serve.log" 2>&1 &
+  server=$!
+  if wait_for '[ -s "$T/port" ]'; then
+    port=$(cat "$T/port")
+    printf '#!/bin/sh\nexec %s/tools/reach %s %s\n' "$T" "$port" "$name" > "$T/tools/fake-install"
+    outside=$("$T/tools/reach" "$port" "$name")
+    check "real: outside, the port, the abstract socket and a route answer ($outside)" '[ "$outside" = "answer answer route" ]'
+    closed='refused refused unreachable'
+    run reach "$port" "$name"
+    check 'real: inside, the same port and abstract socket are closed and no route leads out' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "$closed" ]'
+    run sh -c 'sed 1,2d /proc/net/dev | cut -d: -f1 | tr -d " "; sed 1d /proc/net/route'
+    check 'real: loopback is the only network device and there is no route' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = lo ]'
+    run sh -c 'serve /tmp/port "$1" /tmp & n=0; until [ -s /tmp/port ] || [ $n -ge 600 ]; do n=$((n + 1)); sleep 0.1; done; reach "$(cat /tmp/port)" "$1"; : > /tmp/net-stop; wait' x "$name"
+    check 'real: a server on the own loopback and an own abstract socket of the same name answer' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "answer answer unreachable" ]'
+    run fake-install --now
+    check 'real: the install command keeps the network' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "$outside" ]'
+    for extra in --else ''; do
+      run fake-install --now "$extra"
+      check "real: the install command with one more word (${extra:-empty}) has no network" '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "$closed" ]'
+    done
+    run sh -c 'fake-install --now'
+    check 'real: the install command inside another command has no network' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "$closed" ]'
+    (cd "$at" && env FLEET_V2_GATE_LOCK_DIR="$T/locks" installing=yes net= "$W" reach "$port" "$name") > "$T/out" 2> "$T/err" </dev/null
+    rc=$?
+    check 'real: variables of the caller do not open the network' '[ "$rc" -eq 0 ] && [ "$(cat "$T/out")" = "$closed" ]'
+  fi
+  : > "$T/net-stop"; wait "$server"
 fi
 
 if [ "$fails" -ne 0 ]; then echo "gate-sandbox: $fails failure(s)"
