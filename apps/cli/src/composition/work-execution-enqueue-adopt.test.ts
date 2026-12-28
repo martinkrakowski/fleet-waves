@@ -108,7 +108,7 @@ describe('composed enqueue live-adoption guard', () => {
   });
 
   it('the composed enqueue refuses hostile stored adoption text', async () => {
-    const valid = JSON.parse(recordText(SLUG, { mode: 'live' })) as Record<string, unknown>;
+    const valid = JSON.parse(recordText(SLUG, { mode: 'shadow' })) as Record<string, unknown>;
     const omit = (key: string): string => {
       const copy = { ...valid };
       delete copy[key];
@@ -118,7 +118,7 @@ describe('composed enqueue live-adoption guard', () => {
       JSON.stringify(valid).replace('{', `{${JSON.stringify(key)}:{},`);
     const cases: readonly [string, string][] = [
       ['unparseable text', '{not json'],
-      ['bytes over the repository limit', recordText(SLUG, { mode: 'live' }).padEnd(LAND_ADOPTION_MAX_BYTES + 1, ' ')],
+      ['bytes over the repository limit', recordText(SLUG, { mode: 'shadow' }).padEnd(LAND_ADOPTION_MAX_BYTES + 1, ' ')],
       ['null', 'null'],
       ['a missing field', omit('status')],
       ['a wrong type', JSON.stringify({ ...valid, pullRequest: String(PR) })],

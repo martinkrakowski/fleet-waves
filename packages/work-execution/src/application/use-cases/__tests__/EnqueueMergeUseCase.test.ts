@@ -295,8 +295,6 @@ describe('EnqueueMergeUseCase (live adoption guard)', () => {
       ['a null record', { status: 'ok', record: null }, digestOf],
       ['a malformed record', { status: 'ok', record: { mode: 'live' } }, digestOf],
       ['a wrong-typed field', { status: 'ok', record: adoptionRecord({ mode: 7 }) }, digestOf],
-      ['an extra key in the record', { status: 'ok', record: adoptionRecord({ extra: 1 }) }, digestOf],
-      ['a reserved key in the record', { status: 'ok', record: adoptionRecord({ prototype: 1 }) }, digestOf],
       ['a digest that is not 64 hex', { status: 'missing' }, () => 'not-a-digest'],
       ['a 63-hex digest', { status: 'missing' }, () => 'a'.repeat(63)],
     ];

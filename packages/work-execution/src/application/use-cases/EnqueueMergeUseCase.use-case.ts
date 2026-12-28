@@ -7,7 +7,6 @@ import type { ConductorHaltPort } from '../ports/out/ConductorHaltPort.out-port.
 import type { KillallHaltMarkerPort } from '../ports/out/KillallHaltMarkerPort.out-port.js';
 import type { KillallTrainPausePort } from '../ports/out/KillallTrainPausePort.out-port.js';
 import type { LandAdoptionRepositoryPort } from '../ports/out/LandAdoptionRepositoryPort.out-port.js';
-import { readLandAdoption } from '../../domain/land-adoption.js';
 import { snapshotPlainDataRecord } from '../../domain/plain-record-reads.js';
 import { isTrainStepBlocked } from './chain-pass-halt.js';
 
@@ -94,17 +93,18 @@ function asCommand(snapshot: PlainDataSnapshot): MergeQueueEnqueueCommand | null
 }
 
 /** Whether one spelling's adoption answer allows another enqueuer. */
-function adoptionAllows(answer: unknown, isProxy: IsProxy): boolean {
+function adoptionAllows(answer: unknown): boolean {
   try {
     const envelope = snapshotPlainDataRecord(answer);
     if (envelope === null) return false;
     const status = envelope['status'];
     if (status === 'missing') return true;
     if (status !== 'ok') return false;
-    // The store owns the stored record's decoding; reading the answer's record
-    // through the same reader means a malformed record never reads as absent.
-    const read = readLandAdoption(envelope['record'], isProxy);
-    return read.ok && (read.record.mode === undefined || read.record.mode === 'shadow');
+    // The repository adapter owns the stored record's single boundary decode.
+    const record = envelope['record'];
+    if (!isPlainRecord(record)) return false;
+    const mode = record['mode'];
+    return mode === undefined || mode === 'shadow';
   } catch {
     return false;
   }
@@ -119,7 +119,6 @@ function adoptionAllows(answer: unknown, isProxy: IsProxy): boolean {
 async function isAdoptionBlocked(
   copy: MergeQueueEnqueueCommand,
   adoptions: AdoptionsGuard,
-  isProxy: IsProxy,
 ): Promise<boolean> {
   if (copy.enqueuedBy === 'adopt') return false;
   const slug = `${copy.repository.owner}/${copy.repository.repo}`;
@@ -137,7 +136,7 @@ async function isAdoptionBlocked(
     } catch {
       return true;
     }
-    if (!adoptionAllows(answer, isProxy)) return true;
+    if (!adoptionAllows(answer)) return true;
   }
   return false;
 }
@@ -184,7 +183,7 @@ export class EnqueueMergeUseCase implements EnqueueMergePort {
     }
     if (
       this.deps.adoptions !== undefined && this.deps.adoptions !== null &&
-      await isAdoptionBlocked(copy, this.deps.adoptions, this.deps.isProxy)
+      await isAdoptionBlocked(copy, this.deps.adoptions)
     ) {
       return { outcome: 'refused', reason: 'adopted-live' };
     }
