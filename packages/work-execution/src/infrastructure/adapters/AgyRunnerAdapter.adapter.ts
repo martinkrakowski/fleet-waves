@@ -112,7 +112,7 @@ const AGY_RUN_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 const AGY_RUN_DEFAULT_TIMEOUT_MS = 45 * 60 * 1000;
 
 /** How much longer than agy-run's own `--timeout` the executor waits for a guarded run. */
-const AGY_RUN_TIMEOUT_MARGIN_SECONDS = 120;
+export const AGY_RUN_TIMEOUT_MARGIN_SECONDS = 120;
 
 /**
  * The only host environment variables the lane's executor process may inherit

@@ -63,6 +63,7 @@ import type {
   readGitHeadOverSsh,
   RecordedHeadRoute,
 } from '../composition.js';
+import { withAgyLaneJobs } from './agy-lane-jobs.js';
 
 /** The host-side bare relay an agy attempt's branch is verified and pushed from. */
 export interface RelayPushTarget {
@@ -937,11 +938,15 @@ export function composeExecutionHosts(input: ComposeExecutionHostsInput) {
     const resolved = executorForHostName(name);
     return resolved.ok ? resolved.executor : null;
   };
-  const wrapAgyRunner = buildAgyWrap(
-    installationModel?.hosts,
-    executorForHost,
-    agyExecutorForHost,
-    attemptResolvers,
+  // The lanes of a guarded agy host run as jobs when the operator host asks for it; else this is the wrap itself.
+  const wrapAgyRunner = withAgyLaneJobs(
+    buildAgyWrap(installationModel?.hosts, executorForHost, agyExecutorForHost, attemptResolvers),
+    {
+      hosts: installationModel?.hosts,
+      stateDir,
+      env: options?.env ?? process.env,
+      resolveAttempt: attemptResolvers.resolveAttempt,
+    },
   );
   const runnerForAttempt = new RunnerForAttemptAdapter({
     hosts: options?.installation?.hosts,
