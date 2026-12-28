@@ -113,9 +113,9 @@ function isTerminalRunState(state: LaneRunStateValue): boolean {
 }
 
 /**
- * SEATHLTH-8: the request's avoided hosts, or `null` when there is none to
- * honour. A value that is not an array, one over 64 entries, or one with a
- * blank or non-string entry is ignored whole — the choice is as before.
+ * The request's avoided hosts, or `null` when there is none to honour. A
+ * value that is not an array, one over 64 entries, or one with a blank or
+ * non-string entry is ignored whole — the choice is as before.
  */
 function sanitizedAvoidHosts(value: readonly string[] | undefined): readonly string[] | null {
   if (!Array.isArray(value) || value.length > 64) {
@@ -125,6 +125,30 @@ function sanitizedAvoidHosts(value: readonly string[] | undefined): readonly str
     return null;
   }
   return value;
+}
+
+/** What one reserve call answered, before the answer the caller reads. */
+type ReserveCallOutcome = ReserveExecutionCapacityResult['outcome'];
+
+/**
+ * One reserve attempt: the answer the caller reads and the outcome the
+ * reserve call itself answered. The two differ: a `busy-worktree` reads
+ * `no-capacity` for the caller, and a re-check that blocks after a written
+ * reservation is no answer of the reserve call at all.
+ */
+interface ReserveAttempt {
+  readonly result: LaneRunFirstReservationResult;
+  readonly reserveOutcome: ReserveCallOutcome;
+}
+
+/**
+ * Whether the reserve may be tried again among the avoided hosts: only when
+ * the reserve itself answered that it has no capacity. A `busy-worktree` is
+ * a refusal of that worktree, not of the host, and a re-check that blocks
+ * after a written reservation is no answer of the reserve call at all.
+ */
+function mayReserveAmongMarked(outcome: ReserveCallOutcome): boolean {
+  return outcome === 'no-capacity' || outcome === 'no-free-slot';
 }
 
 /**
@@ -251,14 +275,14 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   }
 
   /**
-   * SEATHLTH-8: the reserve among the hosts that passed every rule. A seat
-   * marked on only some hosts is still chosen, so the hosts left are split
-   * into those not avoided and those avoided: both groups non-empty, the
-   * reserve runs among the unmarked ones first and only when that cannot
-   * reserve (`no-capacity`, a `no-free-slot` included) once more among the
-   * avoided ones, with a new reservation id. Any other answer, and one empty
-   * group, is one call with the hosts left, exactly as before. The re-check
-   * after a reservation stays the same for both tries.
+   * The reserve among the hosts that passed every rule. A seat marked on
+   * only some hosts is still chosen, so the hosts left are split into those
+   * not avoided and those avoided: both groups non-empty, the reserve runs
+   * among the unmarked ones first and only when that call itself answered
+   * `no-capacity` or `no-free-slot` once more among the avoided ones, with a
+   * new reservation id. Any other answer, and one empty group, is one call
+   * with the hosts left, exactly as before. The re-check after a reservation
+   * stays the same for both tries.
    */
   private async reserveAmongAllowed(
     request: LaneRunFirstReservationRequest,
@@ -266,26 +290,26 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
   ): Promise<LaneRunFirstReservationResult> {
     const avoided = sanitizedAvoidHosts(request.avoidHosts);
     if (avoided === null) {
-      return this.reserveOnce(request, availableHosts);
+      return (await this.reserveOnce(request, availableHosts)).result;
     }
     const avoidedNames = new Set(avoided);
     const unmarked = availableHosts.filter((host) => !avoidedNames.has(host.name));
     const marked = availableHosts.filter((host) => avoidedNames.has(host.name));
     if (unmarked.length === 0 || marked.length === 0) {
-      return this.reserveOnce(request, availableHosts);
+      return (await this.reserveOnce(request, availableHosts)).result;
     }
     const preferred = await this.reserveOnce(request, unmarked);
-    if (preferred.outcome !== 'no-capacity') {
-      return preferred;
+    if (!mayReserveAmongMarked(preferred.reserveOutcome)) {
+      return preferred.result;
     }
-    return this.reserveOnce(request, marked);
+    return (await this.reserveOnce(request, marked)).result;
   }
 
   /** One reserve call among these hosts, then the post-reservation re-check (K7-5b fix round 2). */
   private async reserveOnce(
     request: LaneRunFirstReservationRequest,
     candidateHosts: readonly ReserveExecutionCapacityCandidateHost[],
-  ): Promise<LaneRunFirstReservationResult> {
+  ): Promise<ReserveAttempt> {
     const reserved = await this.options.reserve.reserveExecutionCapacity({
       reservationId: this.options.newReservationId(),
       attemptId: request.attemptId,
@@ -324,13 +348,21 @@ export class LaneRunAdmissionAdapter implements LaneRunAdmissionPort, LaneRunSta
           request.nowIso,
         );
         return {
-          outcome: 'no-capacity',
-          ...(stillBlocked.reason !== undefined ? { reason: stillBlocked.reason } : {}),
-          blockedBy: stillBlocked.blockers,
+          result: {
+            outcome: 'no-capacity',
+            ...(stillBlocked.reason !== undefined ? { reason: stillBlocked.reason } : {}),
+            blockedBy: stillBlocked.blockers,
+          },
+          // The reserve itself reserved; the block came from the re-check
+          // after it, which is no answer of the reserve call.
+          reserveOutcome: 'reserved',
         };
       }
     }
-    return this.firstReservationResultOf(reserved, request);
+    return {
+      result: await this.firstReservationResultOf(reserved, request),
+      reserveOutcome: reserved.outcome,
+    };
   }
 
   hostServesProject(
