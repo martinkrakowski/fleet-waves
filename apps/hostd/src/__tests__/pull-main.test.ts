@@ -520,6 +520,29 @@ describe('runPullAgent kept start results', () => {
   const framesPosts = (requests: readonly HttpRequest[], jobId: string): HttpRequest[] =>
     requests.filter((request) => request.url === `${SERVER}/runner/v1/jobs/${jobId}/frames`);
 
+  /** The grant and the job of one start, as the server hands them out. */
+  const startFrames = (worktree: string, jobId: string, leaseId = `lease-${jobId}`, epoch = 1): readonly object[] => {
+    const expiresAt = Date.now() + 60_000;
+    const args = {
+      repository: 'org/repo',
+      worktree,
+      briefRef: '.lane/brief.md',
+      attemptId: 'attempt-1',
+      jobId,
+      leaseId,
+      epoch,
+      seat: { model: 'provider/model-1' },
+      timeoutSeconds: 600,
+      baseCommit: 'a'.repeat(40),
+    };
+    return [
+      encodeLeaseGrantFrame({ jobId, leaseId, epoch, expiresAt, jobToken: JOB_TOKEN }),
+      encodeJobFrame({ jobId, leaseId, epoch, verb: 'lane.dispatch', args, expiresAt }),
+    ];
+  };
+
+  const laneWorktree = async (): Promise<string> => path.join(await realpath(dir), 'lanes-results', 'w');
+
   /**
    * Runs the agent once over one granted start job in shadow mode, with the switch on unless the test says
    * otherwise. The injected launcher is the start; everything after the first pull hangs.
@@ -530,38 +553,17 @@ describe('runPullAgent kept start results', () => {
     jobId = 'attempt-1.p1',
     prepare?: () => Promise<void>,
   ) {
-    const root = path.join(await realpath(dir), 'lanes-results');
-    const worktree = path.join(root, 'w');
+    const worktree = await laneWorktree();
+    const root = path.dirname(worktree);
     await mkdir(path.join(worktree, '.lane'), { recursive: true });
     await writeFile(path.join(worktree, '.lane', 'brief.md'), 'brief');
     const configPath = path.join(dir, `results-config-${jobId}.json`);
     await writeFile(configPath, JSON.stringify({ worktreeRoots: [root] }));
-    const now = Date.now();
-    const grant = encodeLeaseGrantFrame({ jobId, leaseId: `lease-${jobId}`, epoch: 1, expiresAt: now + 60_000, jobToken: JOB_TOKEN });
-    const job = encodeJobFrame({
-      jobId,
-      leaseId: `lease-${jobId}`,
-      epoch: 1,
-      verb: 'lane.dispatch',
-      args: {
-        repository: 'org/repo',
-        worktree,
-        briefRef: '.lane/brief.md',
-        attemptId: 'attempt-1',
-        jobId,
-        leaseId: `lease-${jobId}`,
-        epoch: 1,
-        seat: { model: 'provider/model-1' },
-        timeoutSeconds: 600,
-        baseCommit: 'a'.repeat(40),
-      },
-      expiresAt: now + 60_000,
-    });
     const { client, requests } = recordingClient(async (request, n) => {
       const custom = await handler(request, n);
       if (custom !== undefined) return custom;
       if (request.url.endsWith('/runner/v1/leases')) {
-        if (n === 1) return reply(200, lines([grant, job]));
+        if (n === 1) return reply(200, lines(startFrames(worktree, jobId)));
         return await hang(request);
       }
       return reply(200);
@@ -706,36 +708,8 @@ describe('runPullAgent kept start results', () => {
   });
 
   it('waits for a start in progress before it ends and keeps its result', async () => {
-    const root = path.join(await realpath(dir), 'lanes-settled');
-    const worktree = path.join(root, 'w');
-    await mkdir(path.join(worktree, '.lane'), { recursive: true });
-    await writeFile(path.join(worktree, '.lane', 'brief.md'), 'brief');
-    const configPath = path.join(dir, 'results-config-settled.json');
-    await writeFile(configPath, JSON.stringify({ worktreeRoots: [root] }));
-    const now = Date.now();
     const jobId = 'attempt-1.p1';
-    const grant = encodeLeaseGrantFrame({ jobId, leaseId: 'lease-1', epoch: 1, expiresAt: now + 60_000, jobToken: JOB_TOKEN });
-    const job = encodeJobFrame({
-      jobId,
-      leaseId: 'lease-1',
-      epoch: 1,
-      verb: 'lane.dispatch',
-      args: {
-        repository: 'org/repo',
-        worktree,
-        briefRef: '.lane/brief.md',
-        attemptId: 'attempt-1',
-        jobId,
-        leaseId: 'lease-1',
-        epoch: 1,
-        seat: { model: 'provider/model-1' },
-        timeoutSeconds: 600,
-        baseCommit: 'a'.repeat(40),
-      },
-      expiresAt: now + 60_000,
-    });
-    const cancel = encodeCancelFrame({ jobId, leaseId: 'lease-1', epoch: 1, reason: 'operator' });
-    await rm(OUTBOX_DIR(), { recursive: true, force: true });
+    const cancel = encodeCancelFrame({ jobId, leaseId: `lease-${jobId}`, epoch: 1, reason: 'operator' });
     let releaseLaunch: (() => void) | undefined;
     const launch = vi.fn(
       () =>
@@ -743,25 +717,14 @@ describe('runPullAgent kept start results', () => {
           releaseLaunch = (): void => resolve({ outcome: 'started', sessionId: 'ses_settled', reason: null });
         }),
     );
-    const { client, requests } = recordingClient((request, n) => {
-      if (request.url.endsWith('/runner/v1/leases')) {
-        if (n === 1) return reply(200, lines([grant, job]));
-        if (n === 2) return reply(200, lines([cancel]));
-        return hang(request);
-      }
-      return reply(200);
-    });
-    // Passing all pauses at once includes the 65 s bound: the start must still be awaited before the agent ends.
-    const sleep = (_ms: number): Promise<void> => Promise.resolve();
-    const { opts } = options(client, {
-      configPath,
-      env: { FLEET_PULL_SHADOW: '1', FLEET_HOSTD_RESULT_OUTBOX: '1' },
-      registeredRepositories: new Set(['org/repo']),
-      shadowLauncher: { launch },
-      maxJobs: 1,
-      sleep,
-    });
-    const running = runPullAgent(opts);
+    const requests: HttpRequest[] = [];
+    const running = runShadowStart(
+      (request, n) => {
+        requests.push(request);
+        return n === 2 ? reply(200, lines([cancel])) : undefined;
+      },
+      { shadowLauncher: { launch } },
+    );
     await vi.waitFor(() => expect(launch).toHaveBeenCalledTimes(1));
     // The start is cancelled while in flight; the loop ends without waiting for it.
     await vi.waitFor(() => expect(framesPosts(requests, jobId).length).toBeGreaterThan(0), { timeout: 10_000 });
@@ -769,8 +732,7 @@ describe('runPullAgent kept start results', () => {
     // Nothing was kept yet: the start is still in progress.
     expect(resultJobIds(requests)).toEqual([]);
     releaseLaunch?.();
-    const code = await running;
-    expect(code).toBe(0);
+    expect((await running).code).toBe(0);
     expect(resultJobIds(requests)).toEqual([jobId]);
     const body = JSON.parse(
       Buffer.from(requests.find((request) => request.url === RESULTS_URL)?.body ?? new Uint8Array()).toString('utf8'),
@@ -779,15 +741,13 @@ describe('runPullAgent kept start results', () => {
     await expect(readFile(entryFile(jobId))).rejects.toBeDefined();
   });
 
-  it('ends after the 65-second wait when a start never settles', async () => {
+  it('ends after the 65-second wait and still keeps the result of a start that settles later', async () => {
     vi.useFakeTimers();
     const timerSpy = vi.spyOn(globalThis, 'setTimeout');
     try {
       const jobId = 'attempt-1.p1';
-      const launch = vi.fn(
-        () =>
-          new Promise<{ outcome: 'started'; sessionId: string; reason: null }>(() => undefined),
-      );
+      let settle: ((answer: typeof STARTED) => void) | undefined;
+      const launch = vi.fn(() => new Promise<typeof STARTED>((resolve) => { settle = resolve; }));
       const cancel = encodeCancelFrame({ jobId, leaseId: `lease-${jobId}`, epoch: 1, reason: 'operator' });
       let pulls = 0;
       const running = runShadowStart(
@@ -816,10 +776,76 @@ describe('runPullAgent kept start results', () => {
       const result = await running;
       expect(result.code).toBe(0);
       expect(resultJobIds(result.requests)).toEqual([]);
+      // The agent has ended, but its process lives as long as the start does: the result is written for the next one.
+      settle?.(STARTED);
+      await vi.waitFor(async () =>
+        expect(JSON.parse(await readFile(entryFile(jobId), 'utf8'))).toMatchObject({ jobId, leaseId: `lease-${jobId}`, result: STARTED }),
+      );
     } finally {
       timerSpy.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  it('keeps the first result of a job with its own lease and reports the later one', async () => {
+    const jobId = 'attempt-1.p1';
+    const worktree = await laneWorktree();
+    const launch = vi
+      .fn(async () => STARTED)
+      .mockResolvedValueOnce({ outcome: 'started', sessionId: 'ses_first', reason: null } as never);
+    let firstEnded = false;
+    let offered = false;
+    const { code, requests, reports } = await runShadowStart(
+      (request, n) => {
+        if (request.url === RESULTS_URL) return reply(404);
+        if (request.url.endsWith('/frames')) firstEnded = true;
+        if (n === 1 || offered || !request.url.endsWith('/runner/v1/leases')) return undefined;
+        if (!firstEnded) return reply(200);
+        offered = true;
+        return reply(200, lines(startFrames(worktree, jobId, 'lease-later', 2)));
+      },
+      { shadowLauncher: { launch }, maxJobs: 2 },
+    );
+    expect(code).toBe(0);
+    expect(launch.mock.calls).toEqual([
+      [expect.objectContaining({ jobId, epoch: 1 })],
+      [expect.objectContaining({ jobId, leaseId: 'lease-later', epoch: 2 })],
+    ]);
+    expect(reports).toEqual(['fleet-hostd: start-result-dropped']);
+    const first = { jobId, leaseId: `lease-${jobId}`, epoch: 1, result: { outcome: 'started', sessionId: 'ses_first', reason: null } };
+    expect(JSON.parse(await readFile(entryFile(jobId), 'utf8'))).toMatchObject(first);
+    const bodies = requests
+      .filter((request) => request.url === RESULTS_URL)
+      .map((request) => JSON.parse(Buffer.from(request.body).toString('utf8')) as unknown);
+    expect(bodies.length).toBeGreaterThan(0);
+    for (const body of bodies) expect(body).toEqual({ v: 1, ...first });
+  });
+
+  it('leaves no wait behind that would hold the ended process', async () => {
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    try {
+      const { code, requests } = await runShadowStart(
+        (request) => (request.url === RESULTS_URL ? reply(404) : undefined),
+        { sleep: undefined, pollIntervalMs: 7 },
+        'attempt-1.p1',
+        async () => {
+          await seedEntry('attempt-9.p9');
+        },
+      );
+      expect(code).toBe(0);
+      expect(resultJobIds(requests)).toContain('attempt-9.p9');
+      // The wait after a pass that left an entry is one second; it must not keep the process alive.
+      const waits = timers.mock.calls.flatMap((call, i) => (call[1] === 1_000 ? [timers.mock.results[i]?.value as NodeJS.Timeout] : []));
+      expect(waits.length).toBeGreaterThan(0);
+      expect(waits.map((timer) => timer.hasRef())).toEqual(waits.map(() => false));
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
+  it('sends results to the origin of a server url that ends in a slash', async () => {
+    const { requests } = await runShadowStart(() => undefined, { server: `${SERVER}/` });
+    expect(resultJobIds(requests)).toEqual(['attempt-1.p1']);
   });
 
   it('keeps the exit codes with the switch on', async () => {

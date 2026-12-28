@@ -16,6 +16,8 @@ const RESULTS_PATH = '/runner/v1/results';
 const ACCEPTED_STATUS = 200;
 /** Statuses that refuse the request itself for good: the unconfirmed result goes and is reported. */
 const DISCARD_STATUSES: ReadonlySet<number> = new Set([400, 413]);
+/** The status that says the server knows another result or a newer lease: the entry is set aside, never removed. */
+const CONFLICT_STATUS = 409;
 /** Statuses that say the server cannot take this entry now, but the entry stays and the others go on. */
 const KEEP_STATUSES: ReadonlySet<number> = new Set([404, 503]);
 
@@ -29,6 +31,7 @@ export interface StartResultDeliveryOptions {
   readonly requestTimeoutMs: number;
   /** Fixed codes only; never a job id, a session id or an answer. */
   readonly report?: (line: string) => void;
+  /** The clock of the stop deadline, in milliseconds; a clock that cannot be set back unless a test gives one. */
   readonly now?: () => number;
 }
 
@@ -37,7 +40,10 @@ export interface StartResultDelivery {
   start(): void;
   /** Says a new entry may be there: the next pass starts at once instead of waiting out the pause. */
   wake(): void;
-  /** Ends the loop, then runs one last pass that must finish within `lastPassMs`. */
+  /**
+   * Ends the loop and runs one last pass, all of it within `lastPassMs`: a request of the loop that is under way is
+   * aborted, so it cannot use up the time of the last pass, and its entry stays for that pass.
+   */
   stop(lastPassMs: number): Promise<void>;
 }
 
@@ -91,10 +97,18 @@ async function readCredential(auth: RunnerAuth): Promise<Record<string, string> 
   }
 }
 
+function attemptOf(status: number | undefined): Attempt {
+  if (status === undefined) return 'network';
+  if (status === ACCEPTED_STATUS) return 'accepted';
+  if (DISCARD_STATUSES.has(status)) return 'discarded';
+  if (status === CONFLICT_STATUS) return 'conflict';
+  return KEEP_STATUSES.has(status) ? 'kept' : 'network';
+}
+
 export function createStartResultDelivery(options: StartResultDeliveryOptions): StartResultDelivery {
   const { outbox, client, auth, baseUrl, sleep, requestTimeoutMs } = options;
   const report = options.report ?? ((): void => undefined);
-  const now = options.now ?? Date.now;
+  const now = options.now ?? ((): number => performance.now());
   const resultsUrl = `${baseUrl}${RESULTS_PATH}`;
   /** Attempts per entry, kept only for entries still in the outbox. */
   const tries = new Map<string, number>();
@@ -104,6 +118,7 @@ export function createStartResultDelivery(options: StartResultDeliveryOptions): 
   let stopping = false;
   let woke = false;
   let notify: (() => void) | undefined;
+  let underWay: AbortController | undefined;
 
   const bodyOf = (entry: StartResultEntry): Uint8Array =>
     new TextEncoder().encode(
@@ -112,14 +127,12 @@ export function createStartResultDelivery(options: StartResultDeliveryOptions): 
 
   const sendOnce = async (entry: StartResultEntry, limitMs: number): Promise<Attempt> => {
     const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    underWay = controller;
+    const timer = setTimeout(() => controller.abort(), limitMs);
     try {
-      // The deadline covers reading the credential as well as the request itself.
+      // The limit and a stop cover reading the credential as well as the request itself.
       const limit = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => {
-          controller.abort();
-          reject(new Error('http-failed'));
-        }, Math.max(0, limitMs));
+        controller.signal.addEventListener('abort', () => reject(new Error('http-failed')), { once: true });
       });
       const headers = await Promise.race([readCredential(auth), limit]);
       // A refused credential keeps the entry and ends the pass.
@@ -136,17 +149,12 @@ export function createStartResultDelivery(options: StartResultDeliveryOptions): 
         }),
         limit,
       ]);
-      const status = readAnswer(answer);
-      if (status === undefined) return 'network';
-      if (status === ACCEPTED_STATUS) return 'accepted';
-      if (DISCARD_STATUSES.has(status)) return 'discarded';
-      if (status === 409) return 'conflict';
-      if (KEEP_STATUSES.has(status)) return 'kept';
-      return 'network';
+      return attemptOf(readAnswer(answer));
     } catch {
       return 'network';
     } finally {
       clearTimeout(timer);
+      underWay = undefined;
     }
   };
 
@@ -155,18 +163,18 @@ export function createStartResultDelivery(options: StartResultDeliveryOptions): 
     return Math.max(0, Math.min(requestTimeoutMs, deadline - now()));
   };
 
-  const expired = Symbol('expired');
-  /** Waits for one step no longer than the remaining final-pass deadline. */
-  const beforeDeadline = async <T>(task: Promise<T>, deadline: number | undefined): Promise<T | typeof expired> => {
-    if (deadline === undefined) return task;
+  /** No answer: the deadline passed first, or the store failed. Nothing is known then, so the entry stays. */
+  const beforeDeadline = async <T>(task: Promise<T>, deadline: number | undefined): Promise<T | undefined> => {
+    const answer = task.catch((): undefined => undefined);
+    if (deadline === undefined) return answer;
     const remaining = deadline - now();
-    if (remaining <= 0) return expired;
+    if (remaining <= 0) return undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       return await Promise.race([
-        task,
-        new Promise<typeof expired>((resolve) => {
-          timer = setTimeout(() => resolve(expired), remaining);
+        answer,
+        new Promise<undefined>((resolve) => {
+          timer = setTimeout(() => resolve(undefined), remaining);
         }),
       ]);
     } finally {
@@ -174,15 +182,17 @@ export function createStartResultDelivery(options: StartResultDeliveryOptions): 
     }
   };
 
-  const runPass = async (deadline?: number): Promise<PassOutcome> => {
-    const entries = await beforeDeadline(outbox.list(), deadline);
-    if (entries === expired) return { left: true, progress: false };
-    for (const jobId of [...tries.keys()]) {
-      if (!entries.some((entry) => entry.jobId === jobId)) tries.delete(jobId);
+  /** A pass of the loop is over as soon as a stop is asked for; the last pass is over at its deadline. */
+  const isOver = (deadline: number | undefined): boolean => (deadline === undefined ? stopping : now() >= deadline);
+
+  /** Least tried first, oldest first among equals: a new entry goes first and every entry gets its turn. */
+  const nextEntries = (entries: readonly StartResultEntry[]): readonly StartResultEntry[] => {
+    const listed = new Set(entries.map((entry) => entry.jobId));
+    for (const jobId of [...tries.keys()].filter((known) => !listed.has(known))) {
+      tries.delete(jobId);
+      conflictsReported.delete(jobId);
     }
-    if (entries.length === 0) return { left: false, progress: false };
-    // Least tried first, oldest first among equals: a new entry goes first and every entry gets its turn.
-    const ordered = [...entries]
+    return [...entries]
       .sort(
         (left, right) =>
           (tries.get(left.jobId) ?? 0) - (tries.get(right.jobId) ?? 0) ||
@@ -190,36 +200,45 @@ export function createStartResultDelivery(options: StartResultDeliveryOptions): 
           left.jobId.localeCompare(right.jobId),
       )
       .slice(0, MAX_REQUESTS_PER_PASS);
+  };
+
+  /** Removes a settled entry; answers whether it went. One that cannot be removed stays and is sent again. */
+  const removeEntry = async (jobId: string, attempt: 'accepted' | 'discarded', deadline?: number): Promise<boolean> => {
+    if ((await beforeDeadline(outbox.remove(jobId), deadline)) !== true) return false;
+    // A request refused for good drops an unconfirmed result: report it rather than losing it silently.
+    if (attempt === 'discarded') report('fleet-hostd: start-result-dropped');
+    return true;
+  };
+
+  /** Sets a contradicted entry aside; answers whether it went. The report comes first: it does not depend on the disk. */
+  const setAside = async (jobId: string, deadline?: number): Promise<boolean> => {
+    if (!conflictsReported.has(jobId)) {
+      conflictsReported.add(jobId);
+      report('fleet-hostd: start-result-conflict');
+    }
+    const answer = await beforeDeadline(outbox.quarantine(jobId), deadline);
+    if (answer === undefined) return false;
+    if (answer.dropped > 0) report('fleet-hostd: start-result-dropped');
+    return answer.ok;
+  };
+
+  const runPass = async (deadline?: number): Promise<PassOutcome> => {
+    const entries = await beforeDeadline(outbox.list(), deadline);
+    if (entries === undefined) return { left: true, progress: false };
     let progress = false;
-    for (const entry of ordered) {
-      if (deadline !== undefined && now() >= deadline) return { left: true, progress };
+    for (const entry of nextEntries(entries)) {
+      if (isOver(deadline)) break;
       tries.set(entry.jobId, (tries.get(entry.jobId) ?? 0) + 1);
       const attempt = await sendOnce(entry, limitOf(deadline));
-      if (attempt === 'network') return { left: true, progress };
+      if (attempt === 'network') break;
       if (attempt === 'kept') continue;
-      if (attempt === 'accepted' || attempt === 'discarded') {
-        // A rename that fails leaves the entry as it is.
-        const removed = await beforeDeadline(outbox.remove(entry.jobId), deadline);
-        if (removed === expired) return { left: true, progress };
-        if (removed) {
-          progress = true;
-          // A request refused for good drops an unconfirmed result: report it rather than losing it silently.
-          if (attempt === 'discarded') report('fleet-hostd: start-result-dropped');
-        }
-        continue;
-      }
-      const answer = await beforeDeadline(outbox.quarantine(entry.jobId), deadline);
-      if (answer === expired) return { left: true, progress };
-      if (answer.ok) {
-        progress = true;
-        if (!conflictsReported.has(entry.jobId)) {
-          conflictsReported.add(entry.jobId);
-          report('fleet-hostd: start-result-conflict');
-        }
-      }
-      if (answer.dropped > 0) report('fleet-hostd: start-result-dropped');
+      const gone =
+        attempt === 'conflict'
+          ? await setAside(entry.jobId, deadline)
+          : await removeEntry(entry.jobId, attempt, deadline);
+      progress ||= gone;
     }
-    return { left: true, progress };
+    return { left: entries.length > 0, progress };
   };
 
   /** Wakes the loop out of a pause or an idle wait; a pause also ends at its own time. */
@@ -242,13 +261,11 @@ export function createStartResultDelivery(options: StartResultDeliveryOptions): 
   const loop = async (): Promise<void> => {
     let backoff = PROGRESS_WAIT_MS;
     while (!stopping) {
+      // A wake-up from here on asks for one more pass; one that came before is answered by this pass.
+      if (woke) backoff = PROGRESS_WAIT_MS;
+      woke = false;
       const outcome = await runPass();
-      if (stopping) break;
-      if (woke) {
-        woke = false;
-        backoff = PROGRESS_WAIT_MS;
-        continue;
-      }
+      if (woke || stopping) continue;
       if (!outcome.left) {
         await idle();
         continue;
@@ -262,9 +279,8 @@ export function createStartResultDelivery(options: StartResultDeliveryOptions): 
 
   return {
     start: (): void => {
-      if (loopTask !== undefined) return;
-      stopping = false;
-      loopTask = loop().catch((): void => undefined);
+      if (loopTask !== undefined || stopping) return;
+      loopTask = loop();
     },
     wake: (): void => {
       woke = true;
@@ -273,10 +289,14 @@ export function createStartResultDelivery(options: StartResultDeliveryOptions): 
     stop: (lastPassMs: number): Promise<void> => {
       if (stopTask !== undefined) return stopTask;
       stopping = true;
+      // One deadline for the whole stop, from this moment: the end of the loop counts towards it.
+      const deadline = now() + (Number.isSafeInteger(lastPassMs) ? Math.max(0, lastPassMs) : 0);
       notify?.();
+      underWay?.abort();
       const lastPass = async (): Promise<void> => {
-        await (loopTask ?? Promise.resolve());
-        if (Number.isSafeInteger(lastPassMs) && lastPassMs > 0) await runPass(now() + lastPassMs);
+        // Never two passes at once: a loop that a slow store still holds at the deadline leaves no time for another.
+        await beforeDeadline(loopTask ?? Promise.resolve(), deadline);
+        if (now() < deadline) await runPass(deadline);
       };
       stopTask = lastPass();
       return stopTask;

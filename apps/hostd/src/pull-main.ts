@@ -32,6 +32,8 @@ export const MAX_MAX_JOBS = 1_000_000;
 const QUEUE_SIZE = 64;
 /** A start takes up to 10 s for git and 50 s for the session; shutdown waits no longer than their sum. */
 const SETTLED_TIMEOUT_MS = 65_000;
+/** The whole stop of the delivery, its last pass included. */
+const LAST_PASS_MS = 5_000;
 
 export interface PullAgentOptions {
   readonly configPath: string;
@@ -116,14 +118,18 @@ function defaultOnSignal(handler: () => void): () => void {
   };
 }
 
-/** Reports a start result whose write failed or disappeared, once for that call, without any start value. */
+/**
+ * Reports a start result that was not kept, once for that call, without any start value: its write failed, or the
+ * job already has a result here. The first one stays, with its own lease: a job is started at most once on a host, so
+ * the first answer is the one that can name a session. A new dispatch is a new job id, so this is not expected.
+ */
 function reportingOutbox(outbox: StartResultOutbox, report: (line: string) => void): StartResultOutbox {
   return {
     ...outbox,
     put: async (input) => {
       try {
         const answer = await outbox.put(input);
-        if (answer.state === 'failed') report('fleet-hostd: start-result-dropped');
+        if (answer.state !== 'stored') report('fleet-hostd: start-result-dropped');
         return answer;
       } catch (error) {
         report('fleet-hostd: start-result-dropped');
@@ -148,6 +154,60 @@ async function waitForSettled(task: Promise<void>, timeoutMs: number): Promise<v
     ]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+interface KeptResults {
+  readonly launcher: LaneRunnerLauncher;
+  /** Waits for the starts in progress, then runs the last pass; both are bounded. */
+  finish(): Promise<void>;
+}
+
+/**
+ * Keeps the answer of every start in an outbox and delivers it in the background, beside the job loop. Answers
+ * undefined, and reports one fixed code, when the outbox directory cannot be used: starts are never held back.
+ */
+async function keepStartResults(
+  options: PullAgentOptions,
+  inner: LaneRunnerLauncher,
+  directory: string,
+  report: (line: string) => void,
+): Promise<KeptResults | undefined> {
+  try {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    // A link in its place is not a usable directory.
+    if (!(await lstat(directory)).isDirectory()) throw new Error('not a directory');
+    await chmod(directory, 0o700);
+    const outbox = reportingOutbox(createStartResultOutbox({ directory }), report);
+    const delivery = createStartResultDelivery({
+      outbox,
+      client: options.client ?? createFetchHttpClient(),
+      auth: options.auth ?? createFileRunnerAuth(options.credentialFile),
+      baseUrl: assertSafeBaseUrl(options.server).origin,
+      // Unreferenced: a wait of up to a minute that is still open must not hold the process once the agent has ended.
+      sleep: options.sleep ?? ((ms: number) => new Promise((resolve) => void setTimeout(resolve, ms).unref())),
+      requestTimeoutMs: options.requestTimeoutMs ?? 30_000,
+      report,
+    });
+    const recorded = recordingLauncher(inner, outbox, () => report('fleet-hostd: start-result-dropped'));
+    delivery.start();
+    return {
+      launcher: {
+        launch: async (request) => {
+          const answer = await recorded.launch(request);
+          delivery.wake();
+          return answer;
+        },
+      },
+      finish: async () => {
+        // A start that settles after the bound still writes its result while this process lives; the next one sends it.
+        await waitForSettled(recorded.settled(), SETTLED_TIMEOUT_MS);
+        await delivery.stop(LAST_PASS_MS);
+      },
+    };
+  } catch {
+    report('fleet-hostd: start-result-outbox-unusable');
+    return undefined;
   }
 }
 
@@ -195,47 +255,10 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
   const handlers = buildHandlers(config);
   const laneDispatch = readLaneDispatchSetup(options, config);
   const laneDispatchEnabled = laneDispatch !== undefined;
-  // Kept start results: the launcher is wrapped so every start's answer is stored and delivered in the
-  // background, beside the job loop. An unusable outbox directory is reported once and the agent goes on
-  // without it, so starts are never held back.
-  let launcher = laneDispatch?.launcher;
-  let waitSettled: (() => Promise<void>) | undefined;
-  let finishDelivery: (() => Promise<void>) | undefined;
-  if (laneDispatch !== undefined && resultOutboxEnabled(options)) {
-    const outboxDir = path.join(stateDir, 'outbox');
-    try {
-      await mkdir(outboxDir, { recursive: true, mode: 0o700 });
-      // A link in its place is not a usable directory.
-      if (!(await lstat(outboxDir)).isDirectory()) throw new Error('not a directory');
-      await chmod(outboxDir, 0o700);
-      const outbox = reportingOutbox(createStartResultOutbox({ directory: outboxDir }), report);
-      const sleep = options.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
-      const delivery = createStartResultDelivery({
-        outbox,
-        client: options.client ?? createFetchHttpClient(),
-        auth: options.auth ?? createFileRunnerAuth(options.credentialFile),
-        baseUrl: options.server,
-        sleep,
-        requestTimeoutMs: options.requestTimeoutMs ?? 30_000,
-        report,
-      });
-      const recorded = recordingLauncher(laneDispatch.launcher, outbox, () => report('fleet-hostd: start-result-dropped'));
-      launcher = {
-        launch: async (request) => {
-          const answer = await recorded.launch(request);
-          delivery.wake();
-          return answer;
-        },
-      };
-      // A start that finishes within the bound gets its result written before the last pass. One that never
-      // finishes cannot hold shutdown open past the bound.
-      waitSettled = (): Promise<void> => recorded.settled();
-      delivery.start();
-      finishDelivery = (): Promise<void> => delivery.stop(5_000);
-    } catch {
-      report('fleet-hostd: start-result-outbox-unusable');
-    }
-  }
+  const kept =
+    laneDispatch !== undefined && resultOutboxEnabled(options)
+      ? await keepStartResults(options, laneDispatch.launcher, path.join(stateDir, 'outbox'), report)
+      : undefined;
   // The pull agent's own map: `lane.dispatch` is added here and never to `buildHandlers`, so stdio never carries it.
   const pullHandlers = new Map<string, VerbHandler>(handlers);
   if (laneDispatch !== undefined) {
@@ -244,7 +267,7 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
       createLaneDispatchHandler({
         config,
         registeredRepositories: laneDispatch.registeredRepositories,
-        launcher: launcher ?? laneDispatch.launcher,
+        launcher: kept?.launcher ?? laneDispatch.launcher,
       }),
     );
   }
@@ -305,11 +328,7 @@ export async function runPullAgent(options: PullAgentOptions): Promise<number> {
       setTimer: (callback, ms) => setTimeout(callback, ms),
       clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
       maxJobs,
-    });
-    // Whatever ended the loop, a start still in progress gets its result on disk before the last pass, within
-    // the shutdown bound.
-    if (waitSettled !== undefined) await waitForSettled(waitSettled(), SETTLED_TIMEOUT_MS);
-    if (finishDelivery !== undefined) await finishDelivery();
+    }).finally(() => kept?.finish());
     if (signalled) return 0;
     if (transport.failed?.() === true) return EXIT_UNDELIVERED;
     return receiveFailed || ends.some((end) => end.end === 'transport-failed') ? 1 : 0;

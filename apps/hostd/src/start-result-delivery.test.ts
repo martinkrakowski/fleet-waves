@@ -69,7 +69,7 @@ function clientOf(handler: (request: HttpRequest, n: number) => Promise<HttpResp
 function makeDelivery(
   client: HttpClient,
   outbox: StartResultOutbox,
-  over: Partial<{ sleep: (ms: number) => Promise<void>; report: (line: string) => void; auth: RunnerAuth }> = {},
+  over: Partial<{ sleep: (ms: number) => Promise<void>; requestTimeoutMs: number; report: (line: string) => void; auth: RunnerAuth }> = {},
 ): { delivery: StartResultDelivery; reports: string[] } {
   const reports: string[] = [];
   const delivery = createStartResultDelivery({
@@ -93,7 +93,7 @@ const jobIds = (requests: readonly HttpRequest[]): string[] =>
   requests.map((request) => JSON.parse(Buffer.from(request.body).toString('utf8'))['jobId'] as string);
 
 /** Starts the delivery, waits for the given condition, then stops it with one last pass. */
-async function runUntil(delivery: StartResultDelivery, condition: () => boolean | Promise<boolean>): Promise<void> {
+async function runUntil(delivery: StartResultDelivery, condition: () => void): Promise<void> {
   delivery.start();
   await vi.waitFor(condition);
   await delivery.stop(5_000);
@@ -157,7 +157,7 @@ describe('createStartResultDelivery', () => {
     await put(outbox, 'attempt-2.p2');
     const { client, requests } = clientOf(() => reply(409));
     const { delivery, reports } = makeDelivery(client, outbox);
-    await runUntil(delivery, () => requests.length >= 2);
+    await runUntil(delivery, () => expect(requests.length).toBeGreaterThanOrEqual(2));
     expect(jobIds(requests).slice(0, 2)).toEqual(['attempt-1.p1', 'attempt-2.p2']);
     // Set aside on disk, never removed: nothing is listed and each entry keeps its second name.
     expect(await outbox.list()).toEqual([]);
@@ -167,7 +167,7 @@ describe('createStartResultDelivery', () => {
     for (const line of reports) expect(line).not.toContain('attempt-');
   });
 
-  it('removes the entry on 200, 400 and 413 and reports the unconfirmed drops', async () => {
+  it('removes the entry on 200, 400 and 413', async () => {
     const outbox = makeOutbox();
     await put(outbox, 'attempt-1.p1');
     await put(outbox, 'attempt-2.p2');
@@ -175,7 +175,7 @@ describe('createStartResultDelivery', () => {
     const statuses = [200, 400, 413];
     const { client, requests } = clientOf((_request, n) => reply(statuses[n - 1] ?? 200));
     const { delivery, reports } = makeDelivery(client, outbox);
-    await runUntil(delivery, () => requests.length >= 3);
+    await runUntil(delivery, () => expect(requests.length).toBeGreaterThanOrEqual(3));
     expect(jobIds(requests)).toEqual(['attempt-1.p1', 'attempt-2.p2', 'attempt-3.p3']);
     expect(await outbox.list()).toEqual([]);
     expect(await readdir(outboxDir())).toEqual([]);
@@ -239,7 +239,7 @@ describe('createStartResultDelivery', () => {
     await put(outbox, 'attempt-2.p2');
     const { client, requests } = clientOf(() => reply(409));
     const { delivery, reports } = makeDelivery(client, outbox);
-    await runUntil(delivery, () => requests.length >= 2);
+    await runUntil(delivery, () => expect(requests.length).toBeGreaterThanOrEqual(2));
     expect(reports.filter((line) => line.includes('start-result-dropped'))).toHaveLength(1);
     // Both entries were set aside; the bound of the set aside entries removed the older one.
     expect(await outbox.list()).toEqual([]);
@@ -271,36 +271,160 @@ describe('createStartResultDelivery', () => {
 
   it('makes no request while the outbox is empty', async () => {
     const outbox = makeOutbox();
+    const list = vi.spyOn(outbox, 'list');
     const { client, requests } = clientOf(() => reply(200));
     const { delivery } = makeDelivery(client, outbox);
     delivery.start();
-    for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+    delivery.wake();
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    expect(await outbox.list()).toEqual([]);
     expect(requests).toEqual([]);
+    // The same delivery was at work all the time: with an entry the next wake-up makes the first request.
+    await put(outbox, 'attempt-1.p1');
+    delivery.wake();
+    await vi.waitFor(() => expect(jobIds(requests)).toEqual(['attempt-1.p1']));
     await delivery.stop(5_000);
-    expect(requests).toEqual([]);
   });
 
-  it('bounds the final pass including a slow store and credential read', async () => {
+  it('makes one pass for one wake-up', async () => {
     const outbox = makeOutbox();
     await put(outbox, 'attempt-1.p1');
+    const gate = gatedSleep();
     const { client, requests } = clientOf(() => reply(404));
-    const slowStore: StartResultOutbox = {
-      ...outbox,
-      list: () => new Promise(() => undefined),
-    };
-    const first = makeDelivery(client, slowStore);
-    const firstStart = Date.now();
-    await first.delivery.stop(50);
-    expect(Date.now() - firstStart).toBeLessThan(1_000);
-    expect(requests).toEqual([]);
+    const { delivery } = makeDelivery(client, outbox, { sleep: gate.sleep });
+    delivery.start();
+    await vi.waitFor(() => expect(gate.waits).toHaveLength(1));
+    delivery.wake();
+    await vi.waitFor(() => expect(gate.waits).toHaveLength(2));
+    expect(requests).toHaveLength(2);
+    // The wake-up also starts the wait anew at one second.
+    expect(gate.waits.map((wait) => wait.ms)).toEqual([1_000, 1_000]);
+    await delivery.stop(0);
+  });
 
-    const slowCredential: RunnerAuth = { credentialHeaders: () => new Promise(() => undefined) };
-    const second = makeDelivery(client, outbox, { auth: slowCredential });
-    const secondStart = Date.now();
-    await second.delivery.stop(50);
-    expect(Date.now() - secondStart).toBeLessThan(1_000);
-    expect(requests).toEqual([]);
+  it('reports a 409 once also when the entry cannot be set aside', async () => {
+    const outbox = makeOutbox();
+    await put(outbox, 'attempt-1.p1');
+    const quarantine = vi.fn(async () => ({ ok: false, dropped: 0 }));
+    const { client, requests } = clientOf(() => reply(409));
+    const { delivery, reports } = makeDelivery(client, { ...outbox, quarantine });
+    await runUntil(delivery, () => expect(requests.length).toBeGreaterThanOrEqual(3));
+    expect(quarantine.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(reports).toEqual(['fleet-hostd: start-result-conflict']);
     expect((await outbox.list()).map((entry) => entry.jobId)).toEqual(['attempt-1.p1']);
+  });
+
+  it('goes on after the store failed to list its entries', async () => {
+    const outbox = makeOutbox();
+    await put(outbox, 'attempt-1.p1');
+    const list = vi.fn(outbox.list).mockRejectedValueOnce(new Error('unreadable'));
+    const { client, requests } = clientOf(() => reply(200));
+    const { delivery } = makeDelivery(client, { ...outbox, list });
+    await runUntil(delivery, () => expect(jobIds(requests)).toEqual(['attempt-1.p1']));
+    expect(await outbox.list()).toEqual([]);
+  });
+
+  it('aborts the request under way when it stops and sends the untried result in the last pass', async () => {
+    const outbox = makeOutbox();
+    await put(outbox, 'attempt-1.p1');
+    // The first request never answers and ignores its abort, as a client at its worst.
+    const { client, requests } = clientOf((_request, n) => (n === 1 ? new Promise(() => undefined) : reply(200)));
+    const { delivery } = makeDelivery(client, outbox, { requestTimeoutMs: 2_000_000 });
+    delivery.start();
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    await put(outbox, 'attempt-2.p2');
+    await delivery.stop(1_000_000);
+    expect(requests[0]?.signal.aborted).toBe(true);
+    expect(jobIds(requests)).toEqual(['attempt-1.p1', 'attempt-2.p2', 'attempt-1.p1']);
+    expect(await outbox.list()).toEqual([]);
+  });
+
+  describe('with one deadline for the whole stop', () => {
+    const entry = { v: 1, jobId: 'attempt-1.p1', leaseId: 'attempt-1.p1.l1', epoch: 1, at: 1, result: STARTED } as const;
+    const never = <T>(): Promise<T> => new Promise<T>(() => undefined);
+    const memoryOutbox = (over: Partial<StartResultOutbox> = {}): StartResultOutbox => ({
+      put: async () => ({ state: 'stored', dropped: 0 }),
+      list: async () => [entry],
+      remove: async () => true,
+      quarantine: async () => ({ ok: true, dropped: 0 }),
+      ...over,
+    });
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** Asks for a stop of five seconds and expects it to end at exactly that time, not before. */
+    async function expectStopAtFiveSeconds(delivery: StartResultDelivery): Promise<void> {
+      let ended = false;
+      void delivery.stop(5_000).then(() => {
+        ended = true;
+      });
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(ended).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ended).toBe(true);
+    }
+
+    it('ends at the deadline when a request of the loop and one of the last pass never answer', async () => {
+      const { client, requests } = clientOf(() => never());
+      const { delivery } = makeDelivery(client, memoryOutbox(), { requestTimeoutMs: 30_000 });
+      delivery.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(requests).toHaveLength(1);
+      await expectStopAtFiveSeconds(delivery);
+      expect(requests).toHaveLength(2);
+      expect(requests.map((request) => request.signal.aborted)).toEqual([true, true]);
+    });
+
+    it('ends at the deadline when the store holds the loop and sends nothing when the store answers later', async () => {
+      let answer: ((entries: readonly (typeof entry)[]) => void) | undefined;
+      const list = vi.fn(() => new Promise<readonly (typeof entry)[]>((resolve) => { answer = resolve; }));
+      const { client, requests } = clientOf(() => reply(200));
+      const { delivery } = makeDelivery(client, memoryOutbox({ list }));
+      delivery.start();
+      await expectStopAtFiveSeconds(delivery);
+      // Never two passes at once: the loop's pass was still open, so no last pass began.
+      expect(list).toHaveBeenCalledTimes(1);
+      answer?.([entry]);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(requests).toEqual([]);
+      expect(list).toHaveBeenCalledTimes(1);
+    });
+
+    it('counts the time the loop takes to end towards the last pass', async () => {
+      const list = vi
+        .fn(async (): Promise<readonly (typeof entry)[]> => [entry])
+        .mockImplementationOnce(() => new Promise((resolve) => { setTimeout(() => resolve([entry]), 3_000); }));
+      const { client, requests } = clientOf(() => never());
+      const { delivery } = makeDelivery(client, memoryOutbox({ list }), { requestTimeoutMs: 30_000 });
+      delivery.start();
+      await expectStopAtFiveSeconds(delivery);
+      // The loop sent nothing after the stop; the one request is that of the last pass, and it was aborted.
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.signal.aborted).toBe(true);
+    });
+
+    it('ends at the deadline when the credential, the removal or the setting aside never answers', async () => {
+      const credentialHeaders = vi.fn(() => never<Record<string, string>>());
+      const remove = vi.fn(() => never<boolean>());
+      const quarantine = vi.fn(() => never<{ ok: boolean; dropped: number }>());
+      const cases = [
+        { status: 200, outbox: memoryOutbox(), over: { auth: { credentialHeaders } }, step: credentialHeaders },
+        { status: 200, outbox: memoryOutbox({ remove }), over: {}, step: remove },
+        { status: 409, outbox: memoryOutbox({ quarantine }), over: {}, step: quarantine },
+      ];
+      for (const { status, outbox, over, step } of cases) {
+        const { client } = clientOf(() => reply(status));
+        const { delivery } = makeDelivery(client, outbox, { requestTimeoutMs: 30_000, ...over });
+        await expectStopAtFiveSeconds(delivery);
+        expect(step).toHaveBeenCalledTimes(1);
+      }
+    });
   });
 
   it('an answer longer than 4 KiB is a network error and keeps the entry', async () => {
@@ -308,7 +432,7 @@ describe('createStartResultDelivery', () => {
     await put(outbox, 'attempt-1.p1');
     const { client, requests } = clientOf(() => reply(200, new Uint8Array(4 * 1024 + 1)));
     const { delivery } = makeDelivery(client, outbox);
-    await runUntil(delivery, () => requests.length >= 1);
+    await runUntil(delivery, () => expect(requests.length).toBeGreaterThanOrEqual(1));
     expect(requests.length).toBeGreaterThanOrEqual(1);
     expect((await outbox.list()).map((entry) => entry.jobId)).toEqual(['attempt-1.p1']);
   });
@@ -319,7 +443,7 @@ describe('createStartResultDelivery', () => {
       await put(outbox, 'attempt-1.p1');
       const { client, requests } = clientOf(() => answer as unknown as HttpResponse);
       const { delivery } = makeDelivery(client, outbox);
-      await runUntil(delivery, () => requests.length >= 1);
+      await runUntil(delivery, () => expect(requests.length).toBeGreaterThanOrEqual(1));
       expect(requests.length).toBeGreaterThanOrEqual(1);
       expect((await outbox.list()).map((entry) => entry.jobId)).toEqual(['attempt-1.p1']);
     }
@@ -337,7 +461,7 @@ describe('createStartResultDelivery', () => {
       return answer as unknown as HttpResponse;
     });
     const { delivery } = makeDelivery(client, outbox);
-    await runUntil(delivery, () => requests.length >= 2);
+    await runUntil(delivery, () => expect(requests.length).toBeGreaterThanOrEqual(2));
     // 404 keeps, 200 removes: only the status decided.
     expect((await outbox.list()).map((entry) => entry.jobId)).toEqual(['attempt-1.p1']);
   });
@@ -354,7 +478,7 @@ describe('createStartResultDelivery', () => {
       return answer as unknown as HttpResponse;
     });
     const { delivery } = makeDelivery(client, outbox);
-    await runUntil(delivery, () => requests.length >= 1);
+    await runUntil(delivery, () => expect(requests.length).toBeGreaterThanOrEqual(1));
     expect(await outbox.list()).toEqual([]);
   });
 
@@ -366,7 +490,7 @@ describe('createStartResultDelivery', () => {
       return answer as unknown as HttpResponse;
     });
     const { delivery } = makeDelivery(client, outbox);
-    await runUntil(delivery, () => requests.length >= 1);
+    await runUntil(delivery, () => expect(requests.length).toBeGreaterThanOrEqual(1));
     expect((await outbox.list()).map((entry) => entry.jobId)).toEqual(['attempt-1.p1']);
   });
 
