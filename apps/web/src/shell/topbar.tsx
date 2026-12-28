@@ -8,6 +8,7 @@ import type { OrchestratorPresenceSummary } from "../app/orchestrators/live";
 import { presenceChipState } from "../app/orchestrators/orchestrator-view";
 import { Countdown } from "./countdown";
 import { ThemeToggle } from "./theme-toggle";
+import { LogoutControl } from "./logout-control";
 
 const ROUTES = [
   { href: "/orchestrators", label: "Orchestrators" },
@@ -38,7 +39,7 @@ function toggleSidebar() {
 /**
  * The sticky application topbar: the sidebar toggle, the route breadcrumb
  * across `/lanes`, `/attempt`, `/brief` and `/knowledge`, the 15 s read
- * cadence pill, and the theme toggle.
+ * cadence pill, the theme toggle, and the sign-out control.
  */
 export function Topbar({
   orchestratorPresence,
@@ -87,6 +88,7 @@ export function Topbar({
         )}
         <Countdown />
         <ThemeToggle />
+        <LogoutControl />
       </div>
     </header>
   );
