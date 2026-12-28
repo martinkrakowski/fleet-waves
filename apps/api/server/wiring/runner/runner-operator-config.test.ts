@@ -1,4 +1,6 @@
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { existsSync, readFileSync, readdirSync, chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -13,6 +15,7 @@ import {
   RUNNER_CLIENT_DIGEST_FILE_ENV,
   RUNNER_DIGEST_FILE_ENV,
   RUNNER_DURABLE_OUTCOMES_ENV,
+  RUNNER_STATE_LOCK_NAME,
   RUNNER_TRUSTED_PROXIES_ENV,
   configureRunnerFromEnv,
   parseTrustedTlsProxies,
@@ -178,6 +181,11 @@ describe("configureRunnerFromEnv", () => {
     return state;
   };
   const digest = (): string => putDigest(`runner-1 host-1 ${"a".repeat(64)}\n`);
+  const lockPath = (state: string): string => join(state, RUNNER_STATE_LOCK_NAME);
+  const writeLock = (state: string, text: string): void => {
+    writeFileSync(lockPath(state), text, { mode: 0o600 });
+    chmodSync(lockPath(state), 0o600);
+  };
 
   // Hostile input at this boundary settles with a typed result, never a named error:
   // - Bounded bytes: the whole value is compared with "1"; any longer text is off (typed result).
@@ -331,6 +339,63 @@ describe("configureRunnerFromEnv", () => {
       expect(configureRunnerFromEnv(env), JSON.stringify(value)).toEqual({ ok: false, reason: `invalid ${DURABLE}` });
       expect(getLeaseStore().durable).toBe(false);
     }
+  });
+  it("takes no lock while the switch is off", () => {
+    const state = makeState();
+    expect(configureRunnerFromEnv({ [DIGEST]: digest(), FLEET_STATE_DIR: state })).toEqual({ ok: true });
+    expect(existsSync(lockPath(state))).toBe(false);
+  });
+  it("refuses to start while another process holds the state directory", async () => {
+    const state = makeState();
+    const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { stdio: "ignore" });
+    await once(other, "spawn");
+    try {
+      writeLock(state, `${other.pid} -\n`);
+      const result = configureRunnerFromEnv({ [DIGEST]: digest(), FLEET_STATE_DIR: state, [DURABLE]: "1" });
+      expect(result).toEqual({ ok: false, reason: `invalid ${DURABLE}` });
+      expect(JSON.stringify(result)).not.toContain(String(other.pid));
+      expect(getLeaseStore().durable).toBe(false);
+      expect(getRunnerCredentialPort()).toBeNull();
+      // The lock of the other process is left as it is.
+      expect(readFileSync(lockPath(state), "utf8")).toBe(`${other.pid} -\n`);
+    } finally {
+      other.kill("SIGKILL");
+    }
+  });
+  it("takes the state directory over when the process that held it is gone", async () => {
+    const state = makeState();
+    const gone = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+    await once(gone, "exit");
+    writeLock(state, `${gone.pid} -\n`);
+    expect(configureRunnerFromEnv({ [DIGEST]: digest(), FLEET_STATE_DIR: state, [DURABLE]: "1" })).toEqual({ ok: true });
+    expect(getLeaseStore().durable).toBe(true);
+    expect(readFileSync(lockPath(state), "utf8")).toMatch(new RegExp(`^${process.pid} `));
+  });
+  it("takes the state directory over when the guard of an ended takeover is left behind", async () => {
+    const state = makeState();
+    const gone = spawn(process.execPath, ["-e", "process.exit(0)"], { stdio: "ignore" });
+    await once(gone, "exit");
+    writeLock(state, `${gone.pid} -\n`);
+    writeFileSync(join(state, `${RUNNER_STATE_LOCK_NAME}.takeover`), `${gone.pid} -\n`, { mode: 0o600 });
+    expect(configureRunnerFromEnv({ [DIGEST]: digest(), FLEET_STATE_DIR: state, [DURABLE]: "1" })).toEqual({ ok: true });
+    expect(getLeaseStore().durable).toBe(true);
+    expect(readFileSync(lockPath(state), "utf8")).toMatch(new RegExp(`^${process.pid} `));
+  });
+  it("gives the state directory back when the switch is off again", () => {
+    const state = makeState();
+    const file = digest();
+    expect(configureRunnerFromEnv({ [DIGEST]: file, FLEET_STATE_DIR: state, [DURABLE]: "1" })).toEqual({ ok: true });
+    expect(existsSync(lockPath(state))).toBe(true);
+    expect(configureRunnerFromEnv({ [DIGEST]: file, FLEET_STATE_DIR: state })).toEqual({ ok: true });
+    expect(existsSync(lockPath(state))).toBe(false);
+    expect(getLeaseStore().durable).toBe(false);
+  });
+  it("removes the temporary file a process that ended in the middle of taking a lock left behind", () => {
+    const state = makeState();
+    const leftover = join(state, `${RUNNER_STATE_LOCK_NAME}.12345-${"a".repeat(16)}.tmp`);
+    writeFileSync(leftover, "12345 -\n", { mode: 0o600 });
+    expect(configureRunnerFromEnv({ [DIGEST]: digest(), FLEET_STATE_DIR: state, [DURABLE]: "1" })).toEqual({ ok: true });
+    expect(existsSync(leftover)).toBe(false);
   });
   it("reads only the named variables and never uses reserved keys as settings", () => {
     const state = makeState();

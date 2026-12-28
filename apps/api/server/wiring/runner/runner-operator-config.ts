@@ -1,7 +1,22 @@
 // Operator configuration of the /runner path space, read once at API startup from the API process
 // environment only. No setting is ever placed in a subprocess environment allow-list.
 // Refusal reasons are fixed codes that name the setting, never its value.
-import { mkdirSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  fsyncSync,
+  linkSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  readSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
 import { isIP } from "node:net";
 import { isAbsolute, join } from "node:path";
 
@@ -17,6 +32,8 @@ export const RUNNER_TRUSTED_PROXIES_ENV = "FLEET_RUNNER_TRUSTED_PROXIES";
 export const RUNNER_DIGEST_FILE_ENV = "FLEET_RUNNER_DIGEST_FILE";
 export const RUNNER_CLIENT_DIGEST_FILE_ENV = "FLEET_RUNNER_CLIENT_DIGEST_FILE";
 export const RUNNER_DURABLE_OUTCOMES_ENV = "FLEET_RUNNER_DURABLE_OUTCOMES";
+/** The lock in the state directory that names the process that holds it. */
+export const RUNNER_STATE_LOCK_NAME = "owner.lock";
 
 const MAX_RAW_PROXIES_LENGTH = 2048;
 const MAX_DIGEST_PATH_LENGTH = 1024;
@@ -135,6 +152,313 @@ export function parseTrustedTlsProxies(raw: string | undefined): ParsedProxies {
   return { ok: true, addresses: [...seen] };
 }
 
+// ---------------------------------------------------------------------------------------------
+// The one API process that may use a state directory
+//
+// While the durable switch is on, the memory of the lease store lives in the state directory and
+// is written whole. Two API processes that use the same state directory would overwrite each
+// other's memory: after a restart a job that was granted could be granted again. The lock file
+// names the process that holds the state directory. It is created only when there is none, a lock
+// whose holder is gone is taken over, and a lock whose holder is alive is never taken over: the
+// second process refuses to start.
+
+/** A record is a pid and the start time of that process; the start time is "-" when it is unknown. */
+const STATE_LOCK_RECORD = /^([1-9][0-9]{0,9}) ([0-9]{1,20}|-)\n$/;
+/** A record is short; a longer file at that path is not a lock of ours. */
+const STATE_LOCK_MAX_BYTES = 64;
+/** Linux `pid_max` is at most 2^22; a larger pid cannot name a real process. */
+const MAX_PLAUSIBLE_PID = 4_194_304;
+/** How often a takeover looks for the guard of another one, and how long it waits between two looks. */
+const STATE_LOCK_GUARD_ATTEMPTS = 20;
+const STATE_LOCK_GUARD_WAIT_MS = 25;
+/** How often the taking of a lock is tried again when its holder let it go in the meantime. */
+const STATE_LOCK_ATTEMPTS = 3;
+
+interface StateLock {
+  readonly pid: number;
+  readonly startedAt: string;
+}
+
+/** Close a descriptor without letting the close decide the result. */
+function closeQuietly(fd: number | null): void {
+  if (fd === null) {
+    return;
+  }
+  try {
+    closeSync(fd);
+  } catch {
+    // the result is already decided
+  }
+}
+
+/** Remove a file without letting the removal decide the result. */
+function removeQuietly(path: string): void {
+  try {
+    unlinkSync(path);
+  } catch {
+    // a file that stays behind is never read again
+  }
+}
+
+/** The start time of a process as `/proc` has it, or null when it cannot be read. */
+function processStartTime(pid: number): string | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const ticks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] ?? "";
+    return /^[0-9]{1,20}$/.test(ticks) ? ticks : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The start time of this process, or "-" when it cannot be read. */
+function ourStartTime(): string {
+  return processStartTime(process.pid) ?? "-";
+}
+
+/** Whether a process with that pid exists: a permission error still means that it does. */
+function processExists(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error: unknown) {
+    return (error as { code?: unknown } | null)?.code !== "ESRCH";
+  }
+}
+
+/** The record of a lock file, or null when the text is not one. */
+function parseStateLock(text: string): StateLock | null {
+  const match = STATE_LOCK_RECORD.exec(text);
+  if (match === null) {
+    return null;
+  }
+  const pid = Number(match[1]);
+  if (!Number.isSafeInteger(pid) || pid > MAX_PLAUSIBLE_PID) {
+    return null;
+  }
+  return { pid, startedAt: match[2]! };
+}
+
+/** The record in the lock file, read through one descriptor: a link is never followed. */
+function readStateLock(path: string): StateLock | null {
+  let fd: number | null = null;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stats = fstatSync(fd);
+    if (!stats.isFile() || stats.size > STATE_LOCK_MAX_BYTES) {
+      return null;
+    }
+    const buffer = Buffer.alloc(STATE_LOCK_MAX_BYTES);
+    const read = readSync(fd, buffer, 0, buffer.length, null);
+    return parseStateLock(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, read)));
+  } catch {
+    return null;
+  } finally {
+    closeQuietly(fd);
+  }
+}
+
+/**
+ * Whether the holder of a lock is still running: its pid, and its start time when that is known.
+ * A pid that was given to another process in the meantime is not the holder: the start time tells
+ * the two apart.
+ */
+function holderIsAlive(lock: StateLock): boolean {
+  if (!processExists(lock.pid)) {
+    return false;
+  }
+  if (lock.startedAt === "-") {
+    return true;
+  }
+  const startedAt = processStartTime(lock.pid);
+  return startedAt === null || startedAt === lock.startedAt;
+}
+
+/** Whether a record names this process. */
+function isOurLock(lock: StateLock): boolean {
+  if (lock.pid !== process.pid) {
+    return false;
+  }
+  return lock.startedAt === "-" || ourStartTime() === lock.startedAt;
+}
+
+/** The lock this process holds, or null. */
+let heldStateLock: { readonly path: string; readonly lock: StateLock } | null = null;
+
+/** Write the record to a private file and flush it, so that a lock appears with its content. */
+function writeLockRecord(path: string, record: string): string | null {
+  const temp = `${path}.${process.pid}-${randomBytes(8).toString("hex")}.tmp`;
+  let fd: number | null = null;
+  try {
+    fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    writeSync(fd, record);
+    fsyncSync(fd);
+    closeQuietly(fd);
+    fd = null;
+    return temp;
+  } catch {
+    closeQuietly(fd);
+    removeQuietly(temp);
+    return null;
+  }
+}
+
+/** Put a prepared record in place, but only when there is no lock there: the link fails then. */
+function linkLockRecord(temp: string, path: string): boolean {
+  try {
+    linkSync(temp, path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Remove the temporary files that a process which ended in the middle of taking a lock left behind. */
+function removeLockLeftovers(stateDir: string): void {
+  let names: string[];
+  try {
+    names = readdirSync(stateDir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (name.startsWith(`${RUNNER_STATE_LOCK_NAME}.`) && name.endsWith(".tmp")) {
+      removeQuietly(join(stateDir, name));
+    }
+  }
+}
+
+/** Take the guard of a takeover, or answer that another process holds it. */
+function takeGuard(guard: string, record: string): boolean {
+  const temp = writeLockRecord(guard, record);
+  if (temp === null) {
+    return false;
+  }
+  try {
+    return linkLockRecord(temp, guard);
+  } finally {
+    removeQuietly(temp);
+  }
+}
+
+/** A short wait, so that a takeover can wait for the guard of another one. */
+function waitForGuard(): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, STATE_LOCK_GUARD_WAIT_MS);
+}
+
+/** Remember the lock this process holds, and let the process give it back when it ends. */
+function holdStateLock(path: string, lock: StateLock): void {
+  heldStateLock = { path, lock };
+  process.off("exit", releaseStateLock);
+  process.on("exit", releaseStateLock);
+}
+
+/**
+ * Take over a lock whose holder is gone. The guard lets one process at a time do this, so that
+ * two processes cannot both take the same lock over; the lock is read again under the guard, and a
+ * holder that is alive by then keeps it. A guard whose holder is gone is stale and is removed here,
+ * so that a process that died in the middle of a takeover does not keep the directory.
+ */
+function takeOverStateLock(path: string, temp: string): boolean {
+  const guard = `${path}.takeover`;
+  const record = `${process.pid} ${ourStartTime()}\n`;
+  for (let attempt = 0; attempt < STATE_LOCK_GUARD_ATTEMPTS; attempt += 1) {
+    if (!takeGuard(guard, record)) {
+      const holder = readStateLock(guard);
+      if (holder !== null && !holderIsAlive(holder)) {
+        removeQuietly(guard);
+        continue;
+      }
+      waitForGuard();
+      continue;
+    }
+    try {
+      const existing = readStateLock(path);
+      if (existing !== null && holderIsAlive(existing)) {
+        return false;
+      }
+      removeQuietly(path);
+      if (!linkLockRecord(temp, path)) {
+        return false;
+      }
+      holdStateLock(path, { pid: process.pid, startedAt: ourStartTime() });
+      return true;
+    } finally {
+      removeQuietly(guard);
+    }
+  }
+  return false;
+}
+
+/** What one attempt at taking the lock answered. */
+type LockAttempt = "taken" | "held" | "gone";
+
+/**
+ * Take the lock of a state directory for this process. The lock is created only when there is
+ * none: a lock whose holder is alive is never taken over, and a file that is not a lock of ours is
+ * never taken over at all.
+ */
+function tryStateLock(path: string, record: string): LockAttempt {
+  const temp = writeLockRecord(path, record);
+  if (temp === null) {
+    return "held";
+  }
+  try {
+    if (linkLockRecord(temp, path)) {
+      holdStateLock(path, { pid: process.pid, startedAt: ourStartTime() });
+      return "taken";
+    }
+    const existing = readStateLock(path);
+    if (existing === null) {
+      return existsSync(path) ? "held" : "gone";
+    }
+    if (isOurLock(existing)) {
+      holdStateLock(path, existing);
+      return "taken";
+    }
+    if (holderIsAlive(existing)) {
+      return "held";
+    }
+    return takeOverStateLock(path, temp) ? "taken" : "held";
+  } finally {
+    removeQuietly(temp);
+  }
+}
+
+/**
+ * Take a state directory for this process. The answer is false when another process holds it: the
+ * caller then refuses to start, because two API processes would overwrite each other's memory.
+ */
+function acquireStateLock(stateDir: string): boolean {
+  const path = join(stateDir, RUNNER_STATE_LOCK_NAME);
+  removeLockLeftovers(stateDir);
+  const record = `${process.pid} ${ourStartTime()}\n`;
+  for (let attempt = 0; attempt < STATE_LOCK_ATTEMPTS; attempt += 1) {
+    const result = tryStateLock(path, record);
+    if (result === "taken") {
+      return true;
+    }
+    if (result === "held") {
+      return false;
+    }
+  }
+  return false;
+}
+
+/** Give the state directory back: the lock file is removed when it still names this process. */
+function releaseStateLock(): void {
+  const held = heldStateLock;
+  if (held === null) {
+    return;
+  }
+  heldStateLock = null;
+  process.off("exit", releaseStateLock);
+  const existing = readStateLock(held.path);
+  if (existing !== null && existing.pid === held.lock.pid && existing.startedAt === held.lock.startedAt) {
+    removeQuietly(held.path);
+  }
+}
+
 function reset(): void {
   configureTrustedTlsProxies(null);
   configureRunnerCredentialPort(null);
@@ -143,6 +467,7 @@ function reset(): void {
   if (getLeaseStore().durable) {
     resetLeaseStore();
   }
+  releaseStateLock();
 }
 
 /** Null when the setting is absent or empty. The exact string is validated and used: no trim, resolve or normalize. */
@@ -167,7 +492,16 @@ function configureDurableOutcomes(stateDir: string): boolean {
   } catch {
     return false;
   }
-  return resetLeaseStore({ memory: createRunnerMemoryFile({ stateDir }) }).durable;
+  // One API process at a time may use a state directory: a second one would overwrite the memory
+  // of the first, and a job that was granted could be granted again after a restart.
+  if (!acquireStateLock(stateDir)) {
+    return false;
+  }
+  const durable = resetLeaseStore({ memory: createRunnerMemoryFile({ stateDir }) }).durable;
+  if (!durable) {
+    releaseStateLock();
+  }
+  return durable;
 }
 
 /**
