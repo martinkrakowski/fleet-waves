@@ -106,6 +106,12 @@ let snapshotProjectionStore: SnapshotProjectionStore | null = null;
  * becomes a resync. journal.json and coordination-requests.json are written
  * without signals, so watching them would turn this process's own writes into
  * resyncs.
+ *
+ * The board's own sources are watched too: a foreign write to one of them
+ * leaves the board stale, and only a resync tells the clients to read it
+ * again. The API process never writes the declaration and brief-read stores
+ * (it opens them read-only), and the pull-request link store is written
+ * through the lane-plan store, which signals its saves.
  */
 const WATCHED = [
   "work-orders.json",
@@ -118,6 +124,9 @@ const WATCHED = [
   "lane-plans.json",
   "merge-records.json",
   "forge-observations.json",
+  "pull-request-links.json",
+  "lane-declarations.json",
+  "brief-reads.json",
 ];
 
 async function statWatchedFile(

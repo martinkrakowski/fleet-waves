@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { join, resolve } from "node:path";
 import { types } from "node:util";
 import {
@@ -79,7 +80,11 @@ import {
   worktreeHostNameOf,
   laneRunJournalState,
 } from "@fleet/work-execution";
-import type { LaneRunJournalEntryRecord } from "@fleet/work-execution";
+import type {
+  LaneRunJournalEntryRecord,
+  ReadWorkBoardRequest,
+  ReadWorkBoardResult,
+} from "@fleet/work-execution";
 import type { ListProjectProfilesPort } from "@fleet/operator-coordination";
 import { isSameModelFamily, underlyingModelFamily } from "@fleet/evidence-and-acceptance";
 import {
@@ -127,6 +132,7 @@ import {
   flagAuditGap,
   withStopAuthorityEvents,
   type ImplementerSeatResolution,
+  type ReadWorkBoardDependencies,
   type StopAuthorityEventContext,
 } from "@fleet/work-execution/use-cases";
 import { ProbeLimiter } from "./probe-limiter";
@@ -418,6 +424,36 @@ const API_STOP_AUTHORITY_CONTEXT: StopAuthorityEventContext = {
   actor: "web-api",
   organizationId: null,
 };
+
+/**
+ * One board pass's run-journal map. The board reads the journal once per
+ * pass, so the map belongs to the pass that read it: two concurrent passes
+ * that shared one map would overwrite it between the per-run awaits, and the
+ * first pass would then read the second pass's run states (or none at all,
+ * which marks its runs unavailable). The map therefore travels in the pass's
+ * own async context.
+ */
+interface BoardPassScope {
+  journalByRun: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]> | null;
+}
+
+/**
+ * The board use case with its journal map scoped to one pass: every read runs
+ * in its own async context, so concurrent reads never share a map and each
+ * one projects the runs from the journal it read itself.
+ */
+class ScopedReadWorkBoardUseCase extends ReadWorkBoardUseCase {
+  constructor(
+    deps: ReadWorkBoardDependencies | undefined,
+    private readonly scope: AsyncLocalStorage<BoardPassScope>,
+  ) {
+    super(deps);
+  }
+
+  override async readWorkBoard(request?: ReadWorkBoardRequest): Promise<ReadWorkBoardResult> {
+    return this.scope.run({ journalByRun: null }, () => super.readWorkBoard(request));
+  }
+}
 
 function unconfiguredWorkComposition(): WorkComposition {
   return {
@@ -840,19 +876,27 @@ export function createConfiguredWorkComposition(
   // ids, and the resolver looks that map up. A run without an entry answers
   // null; a failed journal read rejects `list`, so the runs source reads as
   // not-read instead of reading as complete.
-  let boardJournalByRun: ReadonlyMap<string, readonly LaneRunJournalEntryRecord[]> | null = null;
+  // The map belongs to the pass that read it, so it travels in that pass's own
+  // async context: two concurrent passes would otherwise overwrite one map
+  // between the per-run awaits, and the first pass would read the second's run
+  // states (or none at all, which marks its runs unavailable).
+  const boardPassScope = new AsyncLocalStorage<BoardPassScope>();
   const boardRunStore = {
     list: async () => {
       const records = await laneRunRepo.list();
-      boardJournalByRun =
+      const journalByRun =
         records.length === 0
           ? new Map<string, readonly LaneRunJournalEntryRecord[]>()
           : await laneRunJournal.listForRuns(records.map((record) => record.runId));
+      const pass = boardPassScope.getStore();
+      if (pass !== undefined) {
+        pass.journalByRun = journalByRun;
+      }
       return records;
     },
   };
   const boardRunStates = async (runId: string) => {
-    const entries = boardJournalByRun?.get(runId);
+    const entries = boardPassScope.getStore()?.journalByRun?.get(runId);
     if (entries === undefined || entries.length === 0) {
       return null;
     }
@@ -870,22 +914,25 @@ export function createConfiguredWorkComposition(
     lanePlanRepo,
     mergeRecordRepo,
     lanePlanReadOnlyRepo: readOnlyLanePlanRepo,
-    readWorkBoard: new ReadWorkBoardUseCase({
-      plans: readOnlyLanePlanRepo,
-      workOrders: readOnlyWorkOrderRepo,
-      attempts: readOnlyAttemptRepo,
-      executionJournal: readOnlyExecutionJournal,
-      merges: readOnlyMergeRecordRepo,
-      profiles: profileRead,
-      runs: boardRunStore,
-      runStates: boardRunStates,
-      declarations: readOnlyDeclarationRepo,
-      briefReads: readOnlyBriefReadRepo,
-      ownerItems: new OwnerItemsReadAdapter(crossContext?.ownerItemsRead, () =>
-        new Date().toISOString(),
-      ),
-      forgeObservations: () => readOnlyForgeObservationRepo.listObservations(),
-    }),
+    readWorkBoard: new ScopedReadWorkBoardUseCase(
+      {
+        plans: readOnlyLanePlanRepo,
+        workOrders: readOnlyWorkOrderRepo,
+        attempts: readOnlyAttemptRepo,
+        executionJournal: readOnlyExecutionJournal,
+        merges: readOnlyMergeRecordRepo,
+        profiles: profileRead,
+        runs: boardRunStore,
+        runStates: boardRunStates,
+        declarations: readOnlyDeclarationRepo,
+        briefReads: readOnlyBriefReadRepo,
+        ownerItems: new OwnerItemsReadAdapter(crossContext?.ownerItemsRead, () =>
+          new Date().toISOString(),
+        ),
+        forgeObservations: () => readOnlyForgeObservationRepo.listObservations(),
+      },
+      boardPassScope,
+    ),
     probeProject: new ProbeProjectUseCase({
       profileRead,
       probe: new ProjectProbeAdapter({

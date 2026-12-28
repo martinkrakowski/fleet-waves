@@ -23,7 +23,7 @@ import {
   type WorkOrderRecord,
   type WorkBoard,
 } from "@fleet/work-execution";
-import { configureFleetApiRuntime } from "../server/wiring/runtime.js";
+import { configureFleetApiRuntime, getChangeFeed } from "../server/wiring/runtime.js";
 import { configureWorkComposition, workComposition } from "../server/wiring/work/composition.js";
 
 const NOW = "2026-12-20T08:00:00.000Z";
@@ -163,6 +163,39 @@ function conductEntry(runId: string, entryId: string, state: string, recordedAtI
   };
 }
 
+/**
+ * The journal map one board read gets back: one conduct entry per run, so the
+ * read's own run states are known.
+ */
+function journalMap(
+  runIds: readonly string[],
+  state: string,
+  entryPrefix: string,
+): Map<string, readonly LaneRunJournalEntryRecord[]> {
+  return new Map(
+    runIds.map((runId, index) => [
+      runId,
+      [
+        conductEntry(
+          runId,
+          `01ARZ3NDEKTSV4RRFFQ69G5${entryPrefix}${index}`,
+          state,
+          "2026-12-20T07:30:00.000Z",
+        ),
+      ],
+    ]),
+  );
+}
+
+/** A promise the test releases by hand, so two reads can overlap on purpose. */
+function deferred(): { readonly promise: Promise<void>; readonly resolve: () => void } {
+  let release: () => void = () => undefined;
+  const promise = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { promise, resolve: release };
+}
+
 describe("read-only board composition", () => {
   let tempDir: string;
 
@@ -173,6 +206,7 @@ describe("read-only board composition", () => {
 
   afterEach(() => {
     configureFleetApiRuntime(null);
+    vi.restoreAllMocks();
     rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -334,6 +368,62 @@ describe("read-only board composition", () => {
     expect(listForRun).not.toHaveBeenCalled();
   });
 
+  it("two concurrent board reads keep their own run journal map", async () => {
+    const workOrderRepo = new WorkOrderRepositoryAdapter({ stateDir: tempDir });
+    const runsRepo = new LaneRunRepositoryAdapter({ stateDir: tempDir });
+    const runIds = [
+      "run-01ARZ3NDEKTSV4RRFFQ69G5FAV",
+      "run-01ARZ3NDEKTSV4RRFFQ69G5FAW",
+    ];
+    for (const [index, runId] of runIds.entries()) {
+      await workOrderRepo.saveWorkOrder(workOrder(`wo-${index + 1}`));
+      expect((await runsRepo.create(runRecord(runId, `wo-${index + 1}`))).outcome).toBe("saved");
+    }
+    // Each read's journal read waits for the test, so the second read's map
+    // lands while the first read is still resolving its per-run projections.
+    const firstReading = deferred();
+    const secondReading = deferred();
+    const releaseFirst = deferred();
+    const releaseSecond = deferred();
+    let journalReads = 0;
+    vi.spyOn(LaneRunJournalAdapter.prototype, "listForRuns").mockImplementation(async () => {
+      journalReads += 1;
+      if (journalReads === 1) {
+        firstReading.resolve();
+        await releaseFirst.promise;
+        return journalMap(runIds, "running", "A");
+      }
+      secondReading.resolve();
+      await releaseSecond.promise;
+      return journalMap(runIds, "collecting", "B");
+    });
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const first = board().readWorkBoard({ nowIso: NOW });
+    await firstReading.promise;
+    const second = board().readWorkBoard({ nowIso: NOW });
+    await secondReading.promise;
+    releaseFirst.resolve();
+    releaseSecond.resolve();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult.outcome).toBe("read");
+    expect(secondResult.outcome).toBe("read");
+    if (firstResult.outcome !== "read" || secondResult.outcome !== "read") {
+      return;
+    }
+    expect(readingOf(firstResult.board, "runs").status).toBe("read");
+    expect(readingOf(secondResult.board, "runs").status).toBe("read");
+    // Each read projects the runs from the journal it read itself: the first
+    // read keeps its own states, the second read keeps its own.
+    for (const card of firstResult.board.lanes) {
+      expect(card.stepText ?? "").toContain("running");
+      expect(card.stepText ?? "").not.toContain("collecting");
+    }
+    for (const card of secondResult.board.lanes) {
+      expect(card.stepText ?? "").toContain("collecting");
+      expect(card.stepText ?? "").not.toContain("running");
+    }
+  });
+
   describe("every refused forge-observations store reads as a not-read source in place", () => {
     /**
      * Each case writes one hostile `forge-observations.json`, reads the board
@@ -344,9 +434,12 @@ describe("read-only board composition", () => {
      */
     const CASES: ReadonlyArray<{ name: string; bytes: () => Buffer | string }> = [
       {
-        // Bounded bytes: refused before it is parsed.
+        // Bounded bytes: refused before it is parsed. The document is valid
+        // JSON over the bound, so the byte cap is the only reason it can be
+        // refused: under the cap the same document parses and validates.
         name: "an over-the-bound file is refused",
-        bytes: () => Buffer.alloc(STORE_FILE_MAX_BYTES + 1, 0x20),
+        bytes: () =>
+          `${JSON.stringify([forgeObservationRecord()])}${" ".repeat(STORE_FILE_MAX_BYTES)}`,
       },
       {
         // Schema validation: text that does not parse.
@@ -425,4 +518,54 @@ describe("read-only board composition", () => {
       });
     }
   });
+
+  it("a valid forge-observations document under the byte cap is read", async () => {
+    const file = join(tempDir, "forge-observations.json");
+    writeFileSync(file, JSON.stringify([forgeObservationRecord()]));
+    configureFleetApiRuntime({ stateDir: tempDir });
+    const result = await board().readWorkBoard({ nowIso: NOW });
+    expect(result.outcome).toBe("read");
+    if (result.outcome !== "read") {
+      return;
+    }
+    const readings = result.board.sources.filter((entry) => entry.source === "forge-observation");
+    expect(readings).toHaveLength(1);
+    expect(readings[0]!.status).toBe("read");
+  });
+
+  // The watcher drives itself on a 2s interval: a foreign write is confirmed
+  // only on the third tick (baseline, suspect, foreign), so the fake clock is
+  // advanced past three ticks instead of sleeping on real timers.
+  const TICKS = 2000;
+  const WATCHED_CYCLES = 7000;
+
+  for (const file of ["pull-request-links.json", "lane-declarations.json", "brief-reads.json"]) {
+    it(`a foreign write to ${file} becomes a resync`, async () => {
+      vi.useFakeTimers();
+      try {
+        configureFleetApiRuntime({ stateDir: tempDir });
+        const feed = getChangeFeed();
+        expect(feed).not.toBeNull();
+        if (feed === null) {
+          return;
+        }
+        const cursor = `${feed.streamId}:${feed.headSeq}`;
+        // The watcher baselines on its first tick, so let that pass before the
+        // foreign write; the change is then reported on the third tick after it.
+        await vi.advanceTimersByTimeAsync(TICKS);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        writeFileSync(join(tempDir, file), "{}\n");
+        await vi.advanceTimersByTimeAsync(WATCHED_CYCLES + TICKS);
+        const read = feed.read(cursor);
+        expect(read.kind).toBe("entries");
+        expect(read.kind === "entries" ? read.entries.map((entry) => entry.kind) : []).toContain(
+          "resync",
+        );
+      } finally {
+        configureFleetApiRuntime(null);
+        vi.useRealTimers();
+      }
+    });
+  }
 });
