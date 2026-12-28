@@ -12,6 +12,15 @@
  * record. Nothing here throws: what cannot be read is `null`, never a pass,
  * and `merged` and `approvedOrder` still come from the caller's input.
  *
+ * Every read is anchored to a checked directory handle, never to a path that
+ * is checked and used later. The tick directory is opened once without
+ * following a link, each fixed child folder is opened through that handle,
+ * and each file is opened through the child handle. On Linux the anchor is
+ * `/proc/self/fd/<n>`, so replacing a checked folder with a link (or with
+ * another folder) after the check cannot redirect a later read out of the
+ * directory. A host without descriptor paths has no anchor and is refused:
+ * nothing is read there rather than read through an unchecked path.
+ *
  * Hostile input, pinned explicitly. Every refusal below is a typed `null` fact
  * (or a typed `false` where the contract says so); no case throws a named
  * error and no case returns a pass:
@@ -29,9 +38,8 @@
  *   inputs come from typed callers in this process.
  */
 
-import { constants } from 'node:fs';
-import { lstatSync, realpathSync } from 'node:fs';
-import { open, opendir } from 'node:fs/promises';
+import { constants, existsSync, realpathSync } from 'node:fs';
+import { open, opendir, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 
 import { PLANNED_LANE_ID_PATTERN } from '../../domain/lane-plan-records.js';
@@ -44,6 +52,11 @@ const MAX_DIR_ENTRIES = 65_536;
 const HEX64 = /^[0-9a-f]{64}$/;
 const NOTES_KEY_LINE = /^([A-Z][A-Z_]*):(.*)$/;
 const TIER_VALUES: ReadonlyMap<string, '0' | '1' | '2'> = new Map([['0', '0'], ['1', '1'], ['2', '2']]);
+/** Linux descriptor paths: the only way to address a directory through its own open handle. */
+const DESCRIPTOR_DIRECTORY = '/proc/self/fd';
+const DESCRIPTOR_PATHS_SUPPORTED = process.platform === 'linux' && existsSync(DESCRIPTOR_DIRECTORY);
+/** A directory is opened read-only, as a directory, and never through a link. */
+const DIRECTORY_FLAGS = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 
 /** One lane of the caller's plan input. */
 export interface OrchestratorUnitFactsLane {
@@ -102,7 +115,20 @@ type FileRead =
 const ABSENT: FileRead = { kind: 'absent' };
 const REFUSED: FileRead = { kind: 'refused' };
 
-type DirectoryState = 'ok' | 'missing' | 'refused';
+/** A directory pinned by its own open handle; every child read goes through it. */
+interface PinnedDirectory {
+  readonly handle: FileHandle;
+  /** `/proc/self/fd/<fd>`: the anchored path of the pinned directory. */
+  readonly base: string;
+}
+
+/** A fixed child folder: opened and pinned, absent, or refused. */
+type Subdirectory =
+  | { readonly state: 'ok'; readonly directory: PinnedDirectory }
+  | { readonly state: 'missing' }
+  | { readonly state: 'refused' };
+
+const REFUSED_SUBDIRECTORY: Subdirectory = { state: 'refused' };
 
 interface NotesFacts {
   title: string | null;
@@ -121,22 +147,67 @@ interface ReceiptLines {
   wellFormed: boolean;
 }
 
-/** The directory must be absolute, existing and a real directory on every component. */
-function resolveTickDirectory(dir: string | null): string | null {
+/** The anchored path of a pinned directory: it always names that directory's inode. */
+function descriptorPath(handle: FileHandle): string {
+  return join(DESCRIPTOR_DIRECTORY, String(handle.fd));
+}
+
+/**
+ * The tick directory, pinned by an open handle: absolute, existing, a real
+ * directory on every path component and never a link. The handle, not the
+ * path, is what every later read goes through, so replacing the path after
+ * the check cannot redirect a read.
+ */
+async function openTickDirectory(dir: string | null): Promise<PinnedDirectory | null> {
   if (dir === null || dir === '' || !isAbsolute(dir) || dir.includes('\0')) return null;
+  if (!DESCRIPTOR_PATHS_SUPPORTED) return null;
+  const canonical = resolve(dir);
+  let handle: FileHandle | null = null;
+  let pinned = false;
   try {
-    const stat = lstatSync(dir);
-    return stat.isDirectory() && !stat.isSymbolicLink() && realpathSync(dir) === resolve(dir) ? dir : null;
+    handle = await open(canonical, DIRECTORY_FLAGS);
+    const stat = await handle.stat();
+    if (!stat.isDirectory()) return null;
+    const base = descriptorPath(handle);
+    // The opened inode must be the one the canonical path names: a path that
+    // runs through a link, or a directory replaced after the open, differs.
+    if (realpathSync(base) !== canonical) return null;
+    pinned = true;
+    return { handle, base };
   } catch {
     return null;
+  } finally {
+    if (handle !== null && !pinned) await handle.close().catch(() => undefined);
+  }
+}
+
+/**
+ * A fixed child folder, opened through the pinned parent and never through a
+ * link. A folder that is not there is `missing`; anything else that cannot be
+ * opened is `refused`.
+ */
+async function openSubdirectory(parent: PinnedDirectory, name: string): Promise<Subdirectory> {
+  let handle: FileHandle | null = null;
+  let pinned = false;
+  try {
+    handle = await open(join(parent.base, name), DIRECTORY_FLAGS);
+    const stat = await handle.stat();
+    if (!stat.isDirectory()) return { state: 'refused' };
+    pinned = true;
+    return { state: 'ok', directory: { handle, base: descriptorPath(handle) } };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return { state: code === 'ENOENT' ? 'missing' : 'refused' };
+  } finally {
+    if (handle !== null && !pinned) await handle.close().catch(() => undefined);
   }
 }
 
 /** One bounded, link-refusing, non-blocking read of a regular file. */
-async function readRecord(path: string, maxBytes: number): Promise<FileRead> {
+async function readRecord(base: string, fileName: string, maxBytes: number): Promise<FileRead> {
   let handle;
   try {
-    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    handle = await open(join(base, fileName), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? ABSENT : REFUSED;
   }
@@ -162,36 +233,18 @@ async function readRecord(path: string, maxBytes: number): Promise<FileRead> {
   }
 }
 
-/** A fixed child folder must be a real directory on every component, never a link. */
-function subdirectoryState(dir: string, name: string): DirectoryState {
-  const full = join(dir, name);
-  try {
-    const stat = lstatSync(full);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return 'refused';
-    return realpathSync(full) === full ? 'ok' : 'refused';
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : 'refused';
-  }
-}
-
-/** Reads a fixed file inside a checked child folder; a missing folder means the file is absent. */
-async function readInSubdirectory(
-  dir: string,
-  subdirectory: string,
-  state: DirectoryState,
-  fileName: string,
-  maxBytes: number,
-): Promise<FileRead> {
-  if (state === 'missing') return ABSENT;
-  if (state === 'refused') return REFUSED;
-  return readRecord(join(dir, subdirectory, fileName), maxBytes);
+/** Reads a fixed file inside a pinned child folder; a missing folder means the file is absent. */
+async function readInSubdirectory(subdirectory: Subdirectory, fileName: string, maxBytes: number): Promise<FileRead> {
+  if (subdirectory.state === 'missing') return ABSENT;
+  if (subdirectory.state === 'refused') return REFUSED;
+  return readRecord(subdirectory.directory.base, fileName, maxBytes);
 }
 
 /** The brief folder's entry names once per call, or null when it cannot be listed or is over the cap. */
-async function listBriefNames(dir: string): Promise<readonly string[] | null> {
+async function listBriefNames(base: string): Promise<readonly string[] | null> {
   let handle;
   try {
-    handle = await opendir(join(dir, 'briefs'));
+    handle = await opendir(base);
   } catch {
     return null;
   }
@@ -374,9 +427,8 @@ function briefFilesFact(dispatch: FileRead, notes: FileRead): boolean | null {
 async function unitFactsOf(
   laneInput: OrchestratorUnitFactsLane,
   lanes: readonly OrchestratorUnitFactsLane[],
-  dir: string | null,
-  briefsState: DirectoryState,
-  receiptsState: DirectoryState,
+  briefs: Subdirectory,
+  receipts: Subdirectory,
   briefNames: readonly string[] | null,
   orders: readonly OrchestratorUnitFactsOrder[] | null,
   ownerships: readonly (string | null)[] | null,
@@ -399,11 +451,9 @@ async function unitFactsOf(
       pathsFree: null,
     };
   }
-  const dispatch =
-    dir === null ? ABSENT : await readInSubdirectory(dir, 'briefs', briefsState, `${lane}.dispatch.md`, MAX_FILE_BYTES);
-  const notes = dir === null ? ABSENT : await readInSubdirectory(dir, 'briefs', briefsState, `${lane}.notes.md`, MAX_FILE_BYTES);
-  const receipt =
-    dir === null ? ABSENT : await readInSubdirectory(dir, 'fable-receipts', receiptsState, `${lane}.receipt`, MAX_FILE_BYTES);
+  const dispatch = await readInSubdirectory(briefs, `${lane}.dispatch.md`, MAX_FILE_BYTES);
+  const notes = await readInSubdirectory(briefs, `${lane}.notes.md`, MAX_FILE_BYTES);
+  const receipt = await readInSubdirectory(receipts, `${lane}.receipt`, MAX_FILE_BYTES);
   const notesFacts = notes.kind === 'ok' ? parseNotesFacts(notes.record.text) : null;
   const approvedOrder = orders === null || ownerships === null ? null : ownerships.some((owner) => owner === lane);
   return {
@@ -411,14 +461,20 @@ async function unitFactsOf(
     title: notesFacts === null ? null : notesFacts.title,
     tierText: notesFacts === null ? null : notesFacts.tierText,
     tier2: tier2Fact(notesFacts, laneInput.planTier),
-    briefFiles: dir === null ? null : briefFilesFact(dispatch, notes),
+    briefFiles: briefFilesFact(dispatch, notes),
     held: heldFact(briefNames, lane),
-    reviewed: dir === null ? null : reviewedFact(receipt, dispatch, notes, lane, sha256),
+    reviewed: reviewedFact(receipt, dispatch, notes, lane, sha256),
     merged,
     dependenciesMerged: notesFacts === null ? null : dependenciesMergedFact(notesFacts, lanes),
     approvedOrder,
     pathsFree: pathsFreeFact(notesFacts === null ? null : notesFacts.owned, lane, orders, ownerships, pullRequestFiles),
   };
+}
+
+/** Closes a pinned child folder; a folder that was never opened holds nothing. */
+async function closeSubdirectory(subdirectory: Subdirectory): Promise<void> {
+  if (subdirectory.state !== 'ok') return;
+  await subdirectory.directory.handle.close().catch(() => undefined);
 }
 
 /**
@@ -427,33 +483,38 @@ async function unitFactsOf(
  * `approvedOrder` still come from the input when the directory is unusable.
  */
 export async function readUnitFacts(input: OrchestratorUnitFactsInput): Promise<OrchestratorUnitFacts> {
-  const dir = resolveTickDirectory(input.dir);
-  const briefsState: DirectoryState = dir === null ? 'refused' : subdirectoryState(dir, 'briefs');
-  const receiptsState: DirectoryState = dir === null ? 'refused' : subdirectoryState(dir, 'fable-receipts');
-  const briefNames = dir === null || briefsState !== 'ok' ? null : await listBriefNames(dir);
-  const dayState = dir === null ? null : await dayStateOf(dir);
-  const ownerships = input.approvedOrders === null ? null : orderOwnerLanes(input.lanes, input.approvedOrders);
-  const units: OrchestratorUnitFactsUnit[] = [];
-  for (const lane of input.lanes) {
-    units.push(
-      await unitFactsOf(
-        lane,
-        input.lanes,
-        dir,
-        briefsState,
-        receiptsState,
-        briefNames,
-        input.approvedOrders,
-        ownerships,
-        input.openPullRequestFiles,
-        input.sha256,
-      ),
-    );
+  const root = await openTickDirectory(input.dir);
+  const briefs = root === null ? REFUSED_SUBDIRECTORY : await openSubdirectory(root, 'briefs');
+  const receipts = root === null ? REFUSED_SUBDIRECTORY : await openSubdirectory(root, 'fable-receipts');
+  try {
+    const briefNames = briefs.state === 'ok' ? await listBriefNames(briefs.directory.base) : null;
+    const dayState = root === null ? null : await dayStateOf(root.base);
+    const ownerships = input.approvedOrders === null ? null : orderOwnerLanes(input.lanes, input.approvedOrders);
+    const units: OrchestratorUnitFactsUnit[] = [];
+    for (const lane of input.lanes) {
+      units.push(
+        await unitFactsOf(
+          lane,
+          input.lanes,
+          briefs,
+          receipts,
+          briefNames,
+          input.approvedOrders,
+          ownerships,
+          input.openPullRequestFiles,
+          input.sha256,
+        ),
+      );
+    }
+    return { dayState, units };
+  } finally {
+    await closeSubdirectory(briefs);
+    await closeSubdirectory(receipts);
+    if (root !== null) await root.handle.close().catch(() => undefined);
   }
-  return { dayState, units };
 }
 
-async function dayStateOf(dir: string): Promise<string | null> {
-  const record = await readRecord(join(dir, 'day-state.md'), MAX_DAY_STATE_BYTES);
+async function dayStateOf(base: string): Promise<string | null> {
+  const record = await readRecord(base, 'day-state.md', MAX_DAY_STATE_BYTES);
   return record.kind === 'ok' ? record.record.text : null;
 }

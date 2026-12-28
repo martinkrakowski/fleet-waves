@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { promises as fs, renameSync, symlinkSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -14,7 +14,13 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
+  await fs.rm(movedRoot(), { recursive: true, force: true });
 });
+
+/** The name a test gives the tick directory when it swaps that directory away. */
+function movedRoot(): string {
+  return path.join(path.dirname(root), `${path.basename(root)}-moved`);
+}
 
 function sha256Of(bytes: Uint8Array): string {
   return createHash('sha256').update(bytes).digest('hex');
@@ -548,6 +554,83 @@ describe('readUnitFacts', () => {
     });
     expect(linkedReceipts.units[0]!.reviewed).toBe(null);
     expect(linkedReceipts.units[0]!.title).toBe('Own');
+  });
+
+  it('keeps reading the checked brief folder when it is swapped for a link', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ title: 'First', tier: '1' }));
+    await writeBriefs('lane-b', DISPATCH, notesText({ title: 'Second', tier: '1' }));
+    await receiptWithHashes('lane-a');
+    const outside = path.join(root, 'outside');
+    await fs.mkdir(outside);
+    await fs.writeFile(path.join(outside, 'lane-b.dispatch.md'), DISPATCH);
+    await fs.writeFile(path.join(outside, 'lane-b.notes.md'), notesText({ title: 'Escaped', tier: '1' }));
+    const outsideBrief = await fs.readFile(path.join(outside, 'lane-b.dispatch.md'));
+    const outsideNotes = await fs.readFile(path.join(outside, 'lane-b.notes.md'));
+    const outsideReceipts = path.join(root, 'outside-receipts');
+    await fs.mkdir(outsideReceipts);
+    await fs.writeFile(
+      path.join(outsideReceipts, 'lane-b.receipt'),
+      [
+        'Lane: lane-b',
+        'Verdict: PASS',
+        `Brief-SHA256: ${sha256Of(outsideBrief)}`,
+        `Notes-SHA256: ${sha256Of(outsideNotes)}`,
+        '',
+      ].join('\n'),
+    );
+    let swapped = false;
+    const facts = await readUnitFacts({
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' }), laneOf({ lane: 'lane-b' })],
+      approvedOrders: [],
+      openPullRequestFiles: [],
+      sha256: (bytes) => {
+        // The first digest of the call lands between the checked folders and the
+        // later reads: both folders are replaced by links to outside copies.
+        if (!swapped) {
+          swapped = true;
+          renameSync(path.join(root, 'briefs'), path.join(root, 'briefs-moved'));
+          symlinkSync(outside, path.join(root, 'briefs'), 'dir');
+          renameSync(path.join(root, 'fable-receipts'), path.join(root, 'receipts-moved'));
+          symlinkSync(outsideReceipts, path.join(root, 'fable-receipts'), 'dir');
+        }
+        return sha256Of(bytes);
+      },
+    });
+    expect(swapped).toBe(true);
+    const second = facts.units[1]!;
+    expect(second.title).toBe('Second');
+    expect(second.briefFiles).toBe(true);
+    expect(second.reviewed).toBe(false);
+  });
+
+  it('keeps reading the checked tick directory when it is swapped for a link', async () => {
+    await writeBriefs('lane-a', DISPATCH, notesText({ title: 'First', tier: '1' }));
+    await writeBriefs('lane-b', DISPATCH, notesText({ title: 'Second', tier: '1' }));
+    await receiptWithHashes('lane-a');
+    const outside = path.join(root, 'outside');
+    await fs.mkdir(path.join(outside, 'briefs'), { recursive: true });
+    await fs.writeFile(path.join(outside, 'briefs', 'lane-b.dispatch.md'), DISPATCH);
+    await fs.writeFile(path.join(outside, 'briefs', 'lane-b.notes.md'), notesText({ title: 'Escaped', tier: '1' }));
+    let swapped = false;
+    const facts = await readUnitFacts({
+      dir: root,
+      lanes: [laneOf({ lane: 'lane-a' }), laneOf({ lane: 'lane-b' })],
+      approvedOrders: [],
+      openPullRequestFiles: [],
+      sha256: (bytes) => {
+        // The tick directory itself is replaced by a link after it was checked.
+        if (!swapped) {
+          swapped = true;
+          renameSync(root, movedRoot());
+          symlinkSync(path.join(movedRoot(), 'outside'), root, 'dir');
+        }
+        return sha256Of(bytes);
+      },
+    });
+    expect(swapped).toBe(true);
+    expect(facts.units[1]!.title).toBe('Second');
+    expect(facts.units[1]!.briefFiles).toBe(true);
   });
 
   it('lists held and hold markers and keeps unit order', async () => {
