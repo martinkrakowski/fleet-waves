@@ -134,6 +134,46 @@ export type PrepareLaneWorktreeResult =
   | { readonly outcome: 'unknown' };
 
 /**
+ * The request to attach a salvage run's worktree to an existing local
+ * `fleet/*` branch at an exact commit, without creating a branch, forcing a
+ * checkout, hooks, fsmonitor or network access, and without touching any
+ * other worktree or branch.
+ */
+export interface CheckoutExistingBranchWorktreeRequest {
+  /** The project profile's clone on the reserved host (absolute, normalised). */
+  readonly clonePath: string;
+  /** The reservation's worktree path (absolute, normalised, outside the clone). */
+  readonly worktreePath: string;
+  /** The safe conductor branch the salvage run already holds. */
+  readonly branch: string;
+  /** 40 lowercase hex: the exact commit the local branch tip must name. */
+  readonly expectedHead: string;
+  /** Routes the executor to the recorded host when present. */
+  readonly recordedHost?: AttemptRunnerRecord | null;
+}
+
+export type CheckoutExistingBranchWorktreeResult =
+  | { readonly outcome: 'prepared' | 'already-prepared' }
+  | {
+      readonly outcome: 'refused';
+      readonly reason:
+        | 'head-mismatch'
+        | 'worktree-dirty'
+        | 'branch-checked-out'
+        | 'path-exists-other'
+        | 'git-refused'
+        | 'invalid-request';
+    }
+  /** The clone's own configuration is not trusted: key names only (masked, at most 16), never values. */
+  | {
+      readonly outcome: 'refused';
+      readonly reason: 'clone-config-untrusted';
+      readonly keys: readonly string[];
+    }
+  /** An unanswered, timed-out or unparseable git read: nothing is treated as clean or matching. */
+  | { readonly outcome: 'unknown' };
+
+/**
  * CB-D2 (CB2): the request to resolve the tip of one lane run's base branch
  * on the forge, through the reserved host's executor, at start time. The
  * answer feeds the worktree's base commit and the frozen brief, so the
@@ -754,6 +794,16 @@ export interface WorkspacePort {
    * so a retried start is safe.
    */
   prepareLaneWorktree?(request: PrepareLaneWorktreeRequest): Promise<PrepareLaneWorktreeResult>;
+
+  /**
+   * Check out an existing local `fleet/*` branch at an exact commit in a new
+   * worktree, or recognise a worktree already prepared exactly this way as
+   * `already-prepared`. Never creates or deletes a branch, never forces,
+   * never removes, prunes or resets anything, and never reaches the network.
+   */
+  checkoutExistingBranchWorktree?(
+    request: CheckoutExistingBranchWorktreeRequest,
+  ): Promise<CheckoutExistingBranchWorktreeResult>;
 
   /**
    * CB-D2 (CB2): resolve the tip of the run's base branch on the forge,

@@ -21,9 +21,12 @@
 
 import { GIT_CONFIG_ARGS } from './LaneDiffCheckAdapter.adapter.js';
 import * as path from 'node:path';
+import { types } from 'node:util';
 
 import {
   WorktreePathRefusedError,
+  type CheckoutExistingBranchWorktreeRequest,
+  type CheckoutExistingBranchWorktreeResult,
   type IsStrictDescendantRequest,
   type IsStrictDescendantResult,
   type KeepPublishedHeadRequest,
@@ -44,13 +47,14 @@ import type {
 } from '../../application/ports/out/AttemptArtifactPort.out-port.js';
 import { parseBaseBranch } from '../../domain/base-branch.js';
 import { INSPECTION_STATUS_GIT_ARGS, STATUS_NESTED_GIT_ARG } from '@fleet/hostd-protocol';
-import { isSafeSshHost } from '@fleet/shared';
+import { isSafeSshHost, snapshotPlainData } from '@fleet/shared';
 import type { CommandExecutorPort } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { CommandRunResult } from '../../application/ports/out/CommandExecutorPort.out-port.js';
 import type { AttemptRunnerRecord } from '../../domain/execution-records.js';
 import { validateWorktreeRelativePath } from '../../domain/worktree-path.js';
 import { isFixedProtectedPath, pathUnderPrefix } from '../../domain/lane-diff-check.js';
 import { isSyncGeneratedBarrelPath } from '../../domain/lane-run-packages.js';
+import { isSafeConductorBranch } from '../../domain/lane-run-records.js';
 import type { ExecutorForRecordedHostResult } from './ExecutorForHost.helper.js';
 import { resolvePhysicalPath } from './ResolvePhysicalPath.helper.js';
 import { readCommittedPathCover } from './CommittedPathCover.helper.js';
@@ -514,6 +518,117 @@ export function parseWorktreeList(stdout: string): ListedWorktreeEntry[] | null 
 /** The listed entry whose path is exactly `targetPath`, or null. */
 function listedWorktreeAt(entries: readonly ListedWorktreeEntry[], targetPath: string): ListedWorktreeEntry | null {
   return entries.find((entry) => entry.path === targetPath) ?? null;
+}
+
+const CHECKOUT_EXPECTED_HEAD_PATTERN = /^[0-9a-f]{40}$/;
+const CHECKOUT_REQUEST_KEYS: ReadonlySet<string> = new Set([
+  'clonePath', 'worktreePath', 'branch', 'expectedHead', 'recordedHost',
+]);
+const CHECKOUT_RECORDED_HOST_KEYS: ReadonlySet<string> = new Set([
+  'kind', 'remotePort', 'useFreeSeats', 'host', 'hostName', 'agent', 'model', 'variant',
+]);
+const CHECKOUT_RECORDED_HOST_STRINGS: readonly string[] = ['host', 'hostName', 'agent', 'model', 'variant'];
+/** Resource bounds of the single plain-data snapshot of a checkout request. */
+const CHECKOUT_SNAPSHOT_LIMITS = Object.freeze({
+  maxDepth: 4,
+  maxKeys: 16,
+  maxArrayLength: 16,
+  maxNodes: 64,
+  maxStringLength: 4096,
+});
+/** Untracked lane artifacts a resumed worktree may carry; every other status line refuses. */
+const CHECKOUT_IGNORED_UNTRACKED: ReadonlySet<string> = new Set([
+  '.lane/', '.lane/brief.md', '.lane/brief-manifest.json',
+]);
+
+/** Whether the recorded host block of a checkout request is plain and bounded. */
+function validCheckoutRecordedHost(value: unknown): boolean {
+  if (value === null) {
+    return true;
+  }
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (Object.keys(record).some((key) => !CHECKOUT_RECORDED_HOST_KEYS.has(key))) {
+    return false;
+  }
+  if (record['kind'] !== 'opencode' && record['kind'] !== 'agy') {
+    return false;
+  }
+  const port = record['remotePort'];
+  if (port !== undefined && port !== null && (typeof port !== 'number' || !Number.isSafeInteger(port))) {
+    return false;
+  }
+  if (record['useFreeSeats'] !== undefined && typeof record['useFreeSeats'] !== 'boolean') {
+    return false;
+  }
+  return CHECKOUT_RECORDED_HOST_STRINGS.every((key) => {
+    const field = record[key];
+    return field === undefined || field === null || (typeof field === 'string' && field.length <= 512);
+  });
+}
+
+/**
+ * The single hostile-input snapshot and validation of one
+ * `checkoutExistingBranchWorktree` request. Every refusal returns null (the
+ * caller answers `refused/invalid-request` without running a command), never
+ * throws and never echoes an input value.
+ */
+function snapshotCheckoutRequest(request: unknown): CheckoutExistingBranchWorktreeRequest | null {
+  const snap = snapshotPlainData(request, types.isProxy, CHECKOUT_SNAPSHOT_LIMITS);
+  if (!snap.ok || snap.value === null || typeof snap.value !== 'object' || Array.isArray(snap.value)) {
+    return null;
+  }
+  const record = snap.value as Record<string, unknown>;
+  if (Object.keys(record).some((key) => !CHECKOUT_REQUEST_KEYS.has(key))) {
+    return null;
+  }
+  const requiredKeys: readonly string[] = ['clonePath', 'worktreePath', 'branch', 'expectedHead'];
+  if (requiredKeys.some((key) => !Object.hasOwn(record, key))) {
+    return null;
+  }
+  if (Object.hasOwn(record, 'recordedHost') && !validCheckoutRecordedHost(record['recordedHost'])) {
+    return null;
+  }
+  if (!isBoundedAbsolutePath(record['clonePath']) || !isBoundedAbsolutePath(record['worktreePath'])) {
+    return null;
+  }
+  const clonePath = record['clonePath'] as string;
+  const worktreePath = record['worktreePath'] as string;
+  if (worktreePath === clonePath || worktreePath.startsWith(`${clonePath}/`)) {
+    return null;
+  }
+  if (!isSafeConductorBranch(record['branch'])) {
+    return null;
+  }
+  if (typeof record['expectedHead'] !== 'string' || !CHECKOUT_EXPECTED_HEAD_PATTERN.test(record['expectedHead'])) {
+    return null;
+  }
+  return record as unknown as CheckoutExistingBranchWorktreeRequest;
+}
+
+/** Whether one listed worktree path names the requested path or its physical form. */
+function checkoutPathMatches(listedPath: string, worktreePath: string, physicalPath: string | null): boolean {
+  return listedPath === worktreePath || (physicalPath !== null && listedPath === physicalPath);
+}
+
+/** True when the porcelain status carries any line other than the ignored untracked lane artifacts. */
+function checkoutStatusHasOtherChanges(stdout: string): boolean {
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+    if (line === '') {
+      continue;
+    }
+    if (
+      line.slice(0, 2) === '??' &&
+      CHECKOUT_IGNORED_UNTRACKED.has(unquotePorcelainPath(line.slice(3)))
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 /** The outcome of resolving one worktree path in the clone's `worktree list`. */
@@ -2297,6 +2412,209 @@ export class WorkspaceAdapter implements WorkspacePort {
       return addRun.exitCode === 0
         ? { outcome: 'prepared' }
         : { outcome: 'refused', reason: 'git-refused' };
+    } catch {
+      return { outcome: 'unknown' };
+    }
+  }
+
+  /** Checkout step: the local branch tip must name `expectedHead` exactly. */
+  private async checkoutBranchTip(
+    executor: CommandExecutorPort,
+    clonePath: string,
+    branch: string,
+    expectedHead: string,
+  ): Promise<'ok' | 'head-mismatch' | 'unknown'> {
+    const run = await runRemovalGitRead(executor, clonePath, [
+      'rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`,
+    ]);
+    if (run.exitCode === null || run.error !== undefined) {
+      return 'unknown';
+    }
+    return run.exitCode === 0 && run.stdout.trim() === expectedHead ? 'ok' : 'head-mismatch';
+  }
+
+  /** Checkout step: the clone's listed worktrees, or null when unreadable. */
+  private async checkoutWorktreeList(
+    executor: CommandExecutorPort,
+    clonePath: string,
+  ): Promise<ListedWorktreeEntry[] | null> {
+    const run = await runRemovalGitRead(executor, clonePath, ['worktree', 'list', '--porcelain']);
+    if (run.exitCode === null || run.error !== undefined || run.exitCode !== 0) {
+      return null;
+    }
+    return parseWorktreeList(run.stdout);
+  }
+
+  /** Checkout step: one hardened porcelain status read of `worktreePath`. */
+  private async checkoutCleanStatus(
+    executor: CommandExecutorPort,
+    worktreePath: string,
+    allowLaneUntracked: boolean,
+  ): Promise<'clean' | 'dirty' | 'unknown'> {
+    const run = await runRemovalGitRead(executor, worktreePath, [
+      'status', '--porcelain', '--untracked-files=all', STATUS_NESTED_GIT_ARG,
+    ]);
+    if (run.exitCode === null || run.error !== undefined || run.exitCode !== 0) {
+      return 'unknown';
+    }
+    const dirty = allowLaneUntracked
+      ? checkoutStatusHasOtherChanges(run.stdout)
+      : run.stdout.trim() !== '';
+    return dirty ? 'dirty' : 'clean';
+  }
+
+  /** Checkout step: the outcome of a listed entry that matches the requested path. */
+  private async checkoutListedEntryOutcome(
+    executor: CommandExecutorPort,
+    entry: ListedWorktreeEntry,
+    worktreePath: string,
+    branch: string,
+    expectedHead: string,
+  ): Promise<CheckoutExistingBranchWorktreeResult> {
+    if (entry.branch !== branch) {
+      return { outcome: 'refused', reason: 'path-exists-other' };
+    }
+    const headRun = await runRemovalGitRead(executor, worktreePath, ['rev-parse', 'HEAD']);
+    if (headRun.exitCode === null || headRun.error !== undefined || headRun.exitCode !== 0) {
+      return { outcome: 'unknown' };
+    }
+    if (headRun.stdout.trim() !== expectedHead) {
+      return { outcome: 'refused', reason: 'head-mismatch' };
+    }
+    const status = await this.checkoutCleanStatus(executor, worktreePath, true);
+    if (status === 'unknown') {
+      return { outcome: 'unknown' };
+    }
+    return status === 'dirty'
+      ? { outcome: 'refused', reason: 'worktree-dirty' }
+      : { outcome: 'already-prepared' };
+  }
+
+  /** Checkout step: refuse when any other listed worktree already holds `branch`. */
+  private async checkoutBranchElsewhereOutcome(
+    executor: CommandExecutorPort,
+    listed: readonly ListedWorktreeEntry[],
+    branch: string,
+  ): Promise<CheckoutExistingBranchWorktreeResult | null> {
+    const holder = listed.find((entry) => entry.branch === branch);
+    if (holder === undefined) {
+      return null;
+    }
+    const status = await this.checkoutCleanStatus(executor, holder.path, false);
+    if (status === 'unknown') {
+      return { outcome: 'unknown' };
+    }
+    return status === 'dirty'
+      ? { outcome: 'refused', reason: 'worktree-dirty' }
+      : { outcome: 'refused', reason: 'branch-checked-out' };
+  }
+
+  /** Checkout step: TOCTOU re-check of the newly added worktree's HEAD and clean status. */
+  private async checkoutPostAddOutcome(
+    executor: CommandExecutorPort,
+    worktreePath: string,
+    expectedHead: string,
+  ): Promise<CheckoutExistingBranchWorktreeResult> {
+    const [headRun, statusRun] = await Promise.all([
+      runRemovalGitRead(executor, worktreePath, ['rev-parse', 'HEAD']),
+      runRemovalGitRead(executor, worktreePath, [
+        'status', '--porcelain', '--untracked-files=all', STATUS_NESTED_GIT_ARG,
+      ]),
+    ]);
+    if (
+      headRun.exitCode === null || headRun.error !== undefined || headRun.exitCode !== 0 ||
+      statusRun.exitCode === null || statusRun.error !== undefined || statusRun.exitCode !== 0
+    ) {
+      return { outcome: 'unknown' };
+    }
+    if (headRun.stdout.trim() !== expectedHead) {
+      return { outcome: 'refused', reason: 'head-mismatch' };
+    }
+    return statusRun.stdout.trim() === ''
+      ? { outcome: 'prepared' }
+      : { outcome: 'refused', reason: 'worktree-dirty' };
+  }
+
+  /** Checkout step: the one `worktree add` write; null when it succeeded. */
+  private async checkoutAddWorktree(
+    executor: CommandExecutorPort,
+    clonePath: string,
+    worktreePath: string,
+    branch: string,
+  ): Promise<CheckoutExistingBranchWorktreeResult | null> {
+    const run = await executor.run(
+      pinnedLocalGitArgv(clonePath, ['-c', 'protocol.allow=never', 'worktree', 'add', worktreePath, branch]),
+      { timeoutMs: GIT_TIMEOUT_MS, maxBufferBytes: REMOVAL_READ_MAX_BUFFER_BYTES },
+    );
+    if (run.exitCode === null || run.error !== undefined) {
+      return { outcome: 'unknown' };
+    }
+    return run.exitCode === 0 ? null : { outcome: 'refused', reason: 'git-refused' };
+  }
+
+  /**
+   * Check out an existing local `fleet/*` branch at an exact commit. The
+   * request is snapshotted once through `snapshotPlainData(request,
+   * types.isProxy)` and every git read goes through `runRemovalGitRead` with
+   * bounded bytes and a wall-clock budget; an unparseable or unanswered read
+   * is `unknown`, never clean or matching. The only write is one `git worktree
+   * add` with no `-b`, no `--force`, no hooks, no fsmonitor and no network.
+   */
+  async checkoutExistingBranchWorktree(
+    request: CheckoutExistingBranchWorktreeRequest,
+  ): Promise<CheckoutExistingBranchWorktreeResult> {
+    const valid = snapshotCheckoutRequest(request);
+    if (valid === null) {
+      return { outcome: 'refused', reason: 'invalid-request' };
+    }
+    let executor: CommandExecutorPort;
+    try {
+      executor = this.executorFor(valid.recordedHost);
+    } catch {
+      return { outcome: 'unknown' };
+    }
+    const { clonePath, worktreePath, branch, expectedHead } = valid;
+    try {
+      const configCheck = await checkCloneConfigTrusted(executor, clonePath, GIT_TIMEOUT_MS);
+      if (configCheck.outcome === 'refused') {
+        return { outcome: 'refused', reason: configCheck.reason, keys: configCheck.keys };
+      }
+      if (configCheck.outcome === 'unknown') {
+        return { outcome: 'unknown' };
+      }
+      const tip = await this.checkoutBranchTip(executor, clonePath, branch, expectedHead);
+      if (tip !== 'ok') {
+        return tip === 'unknown' ? { outcome: 'unknown' } : { outcome: 'refused', reason: 'head-mismatch' };
+      }
+      const listed = await this.checkoutWorktreeList(executor, clonePath);
+      if (listed === null) {
+        return { outcome: 'unknown' };
+      }
+      const physicalWorktreePath = await resolvePhysicalPath(executor, worktreePath, GIT_TIMEOUT_MS);
+      const matching = listed.find((entry) =>
+        checkoutPathMatches(entry.path, worktreePath, physicalWorktreePath),
+      );
+      if (matching !== undefined) {
+        return this.checkoutListedEntryOutcome(executor, matching, worktreePath, branch, expectedHead);
+      }
+      let exists: boolean;
+      try {
+        exists = await this.pathExists(worktreePath, worktreePath, executor);
+      } catch {
+        return { outcome: 'unknown' };
+      }
+      if (exists) {
+        return { outcome: 'refused', reason: 'path-exists-other' };
+      }
+      const elsewhere = await this.checkoutBranchElsewhereOutcome(executor, listed, branch);
+      if (elsewhere !== null) {
+        return elsewhere;
+      }
+      const addFailure = await this.checkoutAddWorktree(executor, clonePath, worktreePath, branch);
+      if (addFailure !== null) {
+        return addFailure;
+      }
+      return this.checkoutPostAddOutcome(executor, worktreePath, expectedHead);
     } catch {
       return { outcome: 'unknown' };
     }
