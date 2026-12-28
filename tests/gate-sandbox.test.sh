@@ -39,6 +39,8 @@ cp "$here/bin/gate-slot" "$T/lib/gate-slot"
 printf 'gitdir: %s\n' "$T/clone/.git/worktrees/one" > "$T/trees/one/.git"
 cp "$T/trees/one/.git" "$T/trees/two/.git"
 echo secret > "$T/private/key"
+echo secret > "$T/private/name"
+echo cache > "$T/cache/name"
 CONF=$T/etc/view.conf
 
 # copy <target> <owner> <sandbox program>
@@ -85,6 +87,19 @@ echo "\$\$" > "$T/stand-in.pid"
 printf '%s\n' "\$@" > "$T/args.\$n"
 [ "\$(cat "$T/fail-at" 2>/dev/null)" != "\$n" ] || { echo 'stand-in: cannot start' >&2; exit 1; }
 cat <&4 > "$T/git.\$n"
+# bubblewrap closes only what it is told to show. Any other open object would reach the command.
+for fd in /proc/\$\$/fd/*; do
+  [ -e "\$fd" ] || continue
+  case \$(readlink "\$fd") in "$T/lib/stand-in") continue ;; esac
+  [ "\${fd##*/}" -le 4 ] || grep -qx "\${fd##*/}" "$T/args.\$n" || readlink "\$fd" >> "$T/leaks"
+done
+# What a listed folder is in this start, read through the descriptor the wrapper handed over.
+fd=\$(grep -x -B1 "$T/cache" "$T/args.\$n" | head -n 1)
+[ -z "\$fd" ] || cat "/proc/self/fd/\$fd/name" > "$T/seen.\$n" 2>/dev/null
+fd=\$(grep -x -B1 "$T/trees/one" "$T/args.\$n" | head -n 1)
+[ -z "\$fd" ] || readlink "/proc/self/fd/\$fd" > "$T/tree.\$n"
+if [ -e "$T/hold-trial" ]; then : > "$T/trial-up"; while [ -d "$T" ] && [ -e "$T/hold-trial" ]; do sleep 0.1; done; fi
+if [ -e "$T/swap" ]; then rm "$T/swap"; mv "$T/cache" "$T/cache.old"; ln -s private "$T/cache"; mv "$T/trees/one" "$T/trees/moved"; ln -s ../private "$T/trees/one"; fi
 while [ "\$1" != -- ]; do shift; done
 shift
 PATH=$T/tools:/usr/bin:/bin "\$@" 3>&- 4<&-
@@ -116,7 +131,8 @@ check 'the view starts empty, dies with the wrapper and has its own processes an
 check 'the .git file of the worktree reaches the view as data, never as a mount source' \
   'cmp -s "$T/git.2" "$at/.git" && [ "$(grep -cx "$at/.git" "$T/args.2")" -eq 1 ] && ! grep -qx "$T/clone/.git/worktrees/one" "$T/args.2"'
 check 'the command starts in the worktree, at its own path' \
-  '[ "$(grep -x -A1 -e --chdir "$T/args.2" | tail -n 1)" = "$at" ] && [ "$(grep -x -B1 "$at" "$T/args.2" | head -n 1)" = --bind ]'
+  '[ "$(grep -x -A1 -e --chdir "$T/args.2" | tail -n 1)" = "$at" ] && [ "$(grep -x -B2 "$at" "$T/args.2" | head -n 1)" = --bind-fd ]'
+check 'no open object is handed over that the view does not show' '[ ! -s "$T/leaks" ]'
 check 'the temporary folder is gone after the command' '[ -z "$(ls -A "$T/scratch")" ]'
 
 echo 1 > "$T/fail-at"; run mark
@@ -135,6 +151,35 @@ check 'a tool that is not on the configured path gives 75' 'refused'
 run ./no-such-tool
 check 'a missing program of the worktree itself is a result of the command' '[ "$rc" -eq 127 ]'
 
+# A listed folder and the worktree are swapped for links to a private folder by the trial start
+# itself: after every check, before the command.
+unswap() { rm -f "$T/cache" "$T/trees/one"; mv "$T/cache.old" "$T/cache"; mv "$T/trees/moved" "$T/trees/one"; }
+: > "$T/swap"; run true
+[ -L "$T/cache" ] && [ -L "$T/trees/one" ] || bad 'the stand-in did not swap the folders'
+check 'a folder swapped after its check still gives the checked folder' \
+  '[ "$(cat "$T/calls")" = 2 ] && [ "$(cat "$T/seen.1")" = cache ] && [ "$(cat "$T/seen.2")" = cache ]'
+check 'a worktree swapped after its check still gives the checked worktree' '[ "$(cat "$T/tree.2")" = "$T/trees/moved" ]'
+unswap
+run true
+check 'no path is handed over by name' '[ "$rc" -eq 0 ] && ! grep -qxE -e "--(ro-|dev-)?bind(-try)?" "$T/args.2"'
+mv "$T/cache" "$T/cache.old"; ln -s private "$T/cache"; run mark
+check 'a folder that stays swapped refuses every command and names the folder' 'refused && grep -qF "$T/cache is a link" "$T/err"'
+rm "$T/cache"; mv "$T/cache.old" "$T/cache"
+
+# What the environment of the caller can change in the wrapper
+echo 'readonly() { :; }; echo LOADED >&2' > "$T/env.sh"
+(cd "$at" && env BASH_ENV="$T/env.sh" 'BASH_FUNC_readonly%%=() { echo LOADED >&2; }' FLEET_V2_GATE_LOCK_DIR="$T/locks" "$W" true) > "$T/out" 2> "$T/err" </dev/null
+rc=$?
+check 'a start file and a function in the environment are ignored' '[ "$rc" -eq 0 ] && ! grep -q LOADED "$T/err"'
+
+# Setup errors of the slot program: the command never started, so no code of its own
+for v in 'FLEET_V2_GATE_SLOTS=0' 'FLEET_V2_GATE_POLL_SECONDS=x' 'FLEET_V2_GATE_WAIT_MAX_SECONDS=07' "FLEET_V2_GATE_LOCK_DIR=$T/none"; do
+  rm -f "$T/ran"
+  (cd "$at" && env FLEET_V2_GATE_LOCK_DIR="$T/locks" "$v" "$W" mark) > "$T/out" 2> "$T/err" </dev/null
+  rc=$?
+  check "a slot program that would refuse ${v%%=*} gives 75" 'refused'
+done
+
 # The slot
 printf '#!/bin/sh\nls -l /proc/self/fd\nflock -n %s/locks/fleet-v2-gate-slot.1 true && echo FREE || echo HELD\n' "$T" > "$T/tools/slot-state"
 chmod +x "$T/tools/slot-state"
@@ -151,7 +196,9 @@ check 'a full host starts no sandbox at all' '[ ! -e "$T/calls" ] && refused'
 : > "$T/release"; wait "$holder"
 
 # Who owns the configuration
-if [ "$me" -ne 0 ]; then
+if [ "$me" -eq 0 ]; then
+  echo 'SKIP gate-sandbox: the test with the configuration of an ordinary user, this is root'
+else
   copy "$W" 0 "$T/lib/stand-in"; run mark
   check 'a configuration of an ordinary user is refused under the shipped owner rule' 'refused && grep -q "view.conf" "$T/err"'
   copy "$W" "$me" "$T/lib/stand-in"
@@ -165,6 +212,11 @@ mv "$CONF" "$CONF.real"; ln -s "$CONF.real" "$CONF"; run mark; check 'a linked c
 rm "$CONF"; run mark; check 'a missing configuration is refused' 'refused'
 conf
 chmod 775 "$T/lib/gate-slot"; run mark; check 'a slot program others can write is refused' 'refused'; chmod 755 "$T/lib/gate-slot"
+
+owner_rule() { # <owner>: the shipped check of one file, for the slot program
+  /bin/bash -c 'eval "$(sed -n "/^trusted()/,/^}/p" "$1")"; OWNER=$2 TOP=$3; trusted "$4"' x "$SCRIPT" "$1" "$T" "$T/lib/gate-slot"
+}
+check 'a slot program of another owner is refused by the same check' 'owner_rule "$me" && ! owner_rule "$((me + 1))"'
 
 # What the configuration may say
 bad_line() { # <title> <line> <words of the reason>
@@ -186,6 +238,8 @@ bad_line 'the shared temporary folder' 'ro /tmp' 'must stay absent'
 for p in /dev /sys /proc /sys/fs/cgroup /run /var /snap /run/docker.sock /var/run/docker.sock /var/snap/lxd/common/lxd/unix.socket "/run/user/$me/bus" /run/systemd/private; do
   bad_line "$p" "ro $p" 'must stay absent'
 done
+bad_line 'an install folder that does not exist, for any command' "install-rw $T/none" 'does not exist'
+bad_line 'a path below a writable one' "ro $T/cache/name" 'lies below the writable'
 bad_line 'an empty part in the path' 'path /usr/bin::/bin' 'path'
 ln -s "$T/private" "$T/alias"
 bad_line 'a folder reached through a link' "ro $T/alias/key" 'through a link'
@@ -207,7 +261,7 @@ at=$T/trees/one
 
 # The package folder
 run fake-install --now
-check 'the package folder is writable for the install command' '[ "$rc" -eq 0 ] && [ "$(grep -x -B1 "$T/pkgs" "$T/args.2" | head -n 1)" = --bind ]'
+check 'the package folder is writable for the install command' '[ "$rc" -eq 0 ] && [ "$(grep -x -B2 "$T/pkgs" "$T/args.2" | head -n 1)" = --bind-fd ]'
 run fake-install --now --else
 check 'the package folder is absent for any other command' '[ "$rc" -eq 0 ] && ! grep -qx "$T/pkgs" "$T/args.2"'
 
@@ -222,6 +276,17 @@ exec 8>&-
 check 'an abandoned temporary folder is removed, one in use is kept' \
   '[ ! -e "$T/scratch/gate-sandbox.old" ] && [ -e "$T/scratch/gate-sandbox.busy" ]'
 rm -rf "$T/scratch/gate-sandbox.busy"
+
+# A stop during the trial start: the command never ran.
+: > "$T/hold-trial"; rm -f "$T/ran" "$T/calls"
+(cd "$at" && FLEET_V2_GATE_LOCK_DIR=$T/locks exec "$W" mark) > "$T/out" 2> "$T/err" </dev/null &
+pid=$!
+wait_for '[ -e "$T/trial-up" ]'
+if tr '\0' ' ' < "/proc/$pid/cmdline" | grep -qF "$T/lib/view"; then kill -s TERM "$pid"; else bad 'the recorded process is not the wrapper'; fi
+rm "$T/hold-trial"
+wait "$pid"
+rc=$?
+check 'TERM before the command started gives 75 and runs nothing' 'refused && [ "$(cat "$T/calls")" = 1 ]'
 
 # The only pid signalled is the one started here, and only while its command line names this test.
 cat > "$T/tools/wait-here" <<HERE
@@ -249,10 +314,23 @@ check 'a listed variable is passed on, an unset one is not, and a set one is set
 conf
 
 # --- the real view --------------------------------------------------------------------------
+real=yes
 if ! /usr/bin/bwrap --unshare-user --unshare-pid --ro-bind / / true 2>/dev/null; then
+  real=no
   echo 'SKIP gate-sandbox: the tests of the real view did not run, bubblewrap is missing or cannot start here'
 else
   copy "$W" "$me" /usr/bin/bwrap
+  # The same swap, by a small program in front of the real one.
+  cat > "$T/lib/swapper" <<SWAP
+#!/bin/sh
+if [ -e "$T/swap" ]; then rm "$T/swap"; mv "$T/cache" "$T/cache.old"; ln -s private "$T/cache"; mv "$T/trees/one" "$T/trees/moved"; ln -s ../private "$T/trees/one"; fi
+exec /usr/bin/bwrap "\$@"
+SWAP
+  chmod 755 "$T/lib/swapper"; copy "$W" "$me" "$T/lib/swapper"
+  : > "$T/swap"; run sh -c 'cat "$1/cache/name"; ls -d sub; cat key name' x "$T"
+  [ -L "$T/cache" ] && [ -L "$T/trees/one" ] || bad 'the program did not swap the folders'
+  check 'real: folders swapped after their check never reach the view' '[ "$(tr "\n" " " < "$T/out")" = "cache sub " ]'
+  unswap; copy "$W" "$me" /usr/bin/bwrap
   run sh -c 'exit 7'; check 'real: the exit code is passed on' '[ "$rc" -eq 7 ]'
   run sh -c 'kill -9 $$'; check 'real: a command ended by a signal gives 128 plus the signal' '[ "$rc" -eq 137 ]'
   run cat "$T/private/key"; check 'real: a file that is not listed is absent' '[ "$rc" -ne 0 ] && ! grep -q secret "$T/out"'
@@ -315,5 +393,8 @@ else
   fi
 fi
 
-[ "$fails" -eq 0 ] && echo 'gate-sandbox: all tests passed' || echo "gate-sandbox: $fails failure(s)"
+if [ "$fails" -ne 0 ]; then echo "gate-sandbox: $fails failure(s)"
+elif [ "$real" = yes ]; then echo 'gate-sandbox: all tests passed'
+else echo 'gate-sandbox: the logic tests passed, the real view was NOT tested'
+fi
 [ "$fails" -eq 0 ]

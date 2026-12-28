@@ -31,16 +31,22 @@ A caller needs only this section.
 | Code | Meaning |
 |---|---|
 | the command's own | The command ran and ended. 128 plus the signal when a signal ended it |
-| 75, and the last line on stderr is `gate-slot: no slot within the wait limit` | No result: no slot was free, or the view could not be made, or it ended without reporting a result. In the last two cases the line before it starts with `gate-sandbox:` and gives the reason |
-| 2 | Called without a command, or a usage or setup error of the slot program |
+| 75, and the last line on stderr is `gate-slot: no slot within the wait limit` | No result: no slot was free, or the command never started, or the view ended without reporting a result. Except for a busy host, the line before it starts with `gate-sandbox:` and gives the reason |
+| 2 | Called without a command |
 
 Treat the 75 case as "unknown, try again a limited number of times". A wrong configuration also gives it, and repeating does not help then: read the reason. A 75 without that last line is the command's own code.
 
-**Start and end.** Before every command the same view is started once as a trial. The trial also checks that a command given by name exists on the configured path. The wrapper stays the parent and holds the slot until the command has ended. When the wrapper ends, for any reason, every process in the view ends.
+Three codes can come from outside the command, without the line above:
+
+- 143, 130 or 129: the wrapper was ended by TERM, INT or HUP while it waited for a slot or while the command ran. A signal between the two, before the command started, gives the 75 line.
+- 2: the slot program found a setup error that the wrapper did not find first. The wrapper checks its settings, `flock` and the lock folder before it calls it.
+- 126 or 127: the installed wrapper was removed or changed while it waited for a slot.
+
+**Start and end.** Before every command the same view is started once as a trial. The trial also checks that a command given by name exists on the configured path. The wrapper stays the parent and holds the slot until the command has ended. When the wrapper ends, every process in the view ends. One gap remains: a wrapper ended by `KILL` in the instant between starting bubblewrap and bubblewrap asking to end with it leaves the command running, without a slot, until it is done.
 
 ## Configuration
 
-One file, `/etc/fleet-v2/gate-sandbox.conf`. No variable or argument selects another one, and nothing in a worktree is consulted. The file, the slot program it names and every folder above both must belong to root and be writable by root only. Otherwise the wrapper refuses.
+One file, `/etc/fleet-v2/gate-sandbox.conf`. No variable or argument selects another one, and nothing in a worktree is consulted. The file, the slot program it names and every folder above both must belong to root (a copy of the slot program in a home folder is refused) and be writable by root only. Otherwise the wrapper refuses.
 
 One entry per line, a word and its value. Lines that start with `#` are comments. An unknown word is refused.
 
@@ -57,7 +63,9 @@ One entry per line, a word and its value. Lines that start with `#` are comments
 | `env <name>` | Pass this variable on when the caller has it |
 | `set <name> <value>` | Set this variable |
 
-Later lines are laid over earlier ones. Refused: a path that does not exist or is reached through a link, anything that holds the home folder or overlaps the worktrees or the scratch folder, `/tmp`, and anything in `/dev`, `/sys`, `/proc`, `/run`, `/var` or `/snap`. The one exception is a single plain file in the last three, for a name resolver file.
+Every listed path and the worktree are opened once, checked as opened, and shown from that open object. A path that is swapped after its check changes nothing in the view. This needs a bubblewrap with `--bind-fd` and `--ro-bind-fd`: version 0.10 or later, or a 0.9.0 package that carries them. Check with `bwrap --help`. Without them every command gives the 75 line.
+
+Later lines are laid over earlier ones. Refused: a path that does not exist or is reached through a link, anything that holds the home folder or overlaps the worktrees or the scratch folder, a path below an `rw` path that comes before it, the folder `/tmp` itself, and anything in `/dev`, `/sys`, `/proc`, `/run`, `/var` or `/snap`. The one exception is a single plain file in the last three, for a name resolver file.
 
 An example with made-up paths:
 
@@ -97,6 +105,16 @@ Notes for choosing the paths:
 - A writable shared cache is shared: one command can change what a later one reads from it.
 - Package manager tools kept in the home folder can be listed one by one; the rest of the home folder stays absent.
 
+## When every check on a host gives 75
+
+A listed path that was moved, deleted or replaced by a link is refused, and it is part of every view. So one such path stops every check on the host, not only those of one worktree.
+
+1. Read the line before the last one on stderr. It names the path: `is a link and cannot be writable`, `is reached through a link or was moved`, `does not exist` or `cannot be opened`.
+2. Look at the path with `ls -ld` and find out who replaced it before you repair it. Treat a link that nobody made on purpose as an incident.
+3. Restore the real folder, or change the configuration when the move was intended. The next check then works; nothing has to be restarted.
+
+A read-only path that became a link is shown as that link, without its target, so the view may start and the tools then report missing files.
+
 ## Limits to know
 
 - The checks judge themselves. A command can still print or return whatever it likes about its own worktree.
@@ -107,4 +125,4 @@ Notes for choosing the paths:
 
 ## Tests
 
-`sh tests/gate-sandbox.test.sh`. The logic runs against a recording stand-in on any Linux host. The tests of the real view print a line that starts with `SKIP` where bubblewrap is missing or cannot start; that run proves nothing about the view. `scripts/gate-sandbox-hash.txt` pins the file.
+`sh tests/gate-sandbox.test.sh`. The logic runs against a recording stand-in on any Linux host. The tests of the real view print a line that starts with `SKIP` where bubblewrap is missing or cannot start; that run proves nothing about the view. GitHub CI skips them. **Run the test by hand on a host with bubblewrap before each installation of the wrapper**, and install only when its last line is `gate-sandbox: all tests passed`. `scripts/gate-sandbox-hash.txt` pins the file.
