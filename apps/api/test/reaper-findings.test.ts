@@ -120,7 +120,7 @@ describe("GET /v1/reaper/findings", () => {
     expect(text).not.toContain(EXTRA_FIELD_MARKER);
     const { code, result } = JSON.parse(text);
     expect(code).toBe("OK");
-    expect(Object.keys(result).sort()).toEqual(["findings", "outcome", "store", "total", "truncated"]);
+    expect(Object.keys(result).sort()).toEqual(["findings", "outcome", "store", "summary", "total", "truncated"]);
     expect(result.store).toBe("readable");
     expect(result.total).toBe(2);
     expect(result.truncated).toBe(false);
@@ -196,6 +196,7 @@ describe("GET /v1/reaper/findings", () => {
       total: 0,
       truncated: false,
       reason: "unreadable",
+      summary: null,
     });
     expect(readdirSync(tempDir).sort()).toEqual(before);
     expect(readFileSync(join(tempDir, "reaper-findings.json"), "utf8")).toBe(corrupt);
