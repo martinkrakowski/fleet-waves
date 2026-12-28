@@ -55,7 +55,7 @@ for j in - 1 ''; do
   : > "$T/log"
   run "$j"
   check "jobs '$j': serial, stops at the first failure with its exit code" \
-    '[ "$rc" = 7 ] && [ "$(tr "\n" " " < "$T/log")" = "a b " ] && [ "$(sed 1,3d "$T/o" | tr "\n" " ")" = "== tests/a.test.sh out-a == tests/b.test.sh " ]'
+    '[ "$rc" = 7 ] && [ "$(tr "\n" " " < "$T/log")" = "a b " ] && [ "$(sed "/^test-bin: pin ok /d" "$T/o" | tr "\n" " ")" = "== tests/a.test.sh out-a == tests/b.test.sh " ]'
 done
 for j in 0 17 02 x -1 '2 3' 100; do
   : > "$T/log"
