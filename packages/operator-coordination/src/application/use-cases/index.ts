@@ -45,5 +45,6 @@ export * from "./ResolveOwnerItemUseCase.use-case.js";
 export * from "./RetireOrchestratorSessionUseCase.use-case.js";
 export * from "./RetireProjectProfileUseCase.use-case.js";
 export * from "./SendFleetRelayUseCase.use-case.js";
+export * from "./SendOwnerAlertsUseCase.use-case.js";
 export * from "./SyncOneWayOwnerQuestionsUseCase.use-case.js";
 export * from "./UpdateProjectProfileUseCase.use-case.js";
