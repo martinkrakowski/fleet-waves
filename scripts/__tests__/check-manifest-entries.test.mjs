@@ -31,7 +31,7 @@ const COMPLETE = `bounded_contexts:
 `;
 
 /** Run the check over a scratch repository with this manifest and these files of the context. */
-function check(manifest, files = Object.values(FILES)) {
+function check(manifest, files = Object.values(FILES), reportOnly = false) {
   const root = mkdtempSync(path.join(tmpdir(), "check-manifest-entries-"));
   try {
     mkdirSync(path.join(root, ".architecture"));
@@ -50,7 +50,7 @@ function check(manifest, files = Object.values(FILES)) {
       stderr: (text) => {
         stderr += text;
       },
-    });
+    }, reportOnly);
     return { status, stdout, stderr };
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -100,7 +100,17 @@ test("returns 2 when no file is found or the manifest has no usable contexts", (
   assert.equal(check(COMPLETE.replace("adapters: [ThingStoreAdapter]", "adapters: ThingStoreAdapter")).status, 2);
 });
 
-test("yarn sync:check runs this script", () => {
+test("lists a missing entry without failing in report mode, and still fails when it cannot run", () => {
+  const gap = COMPLETE.replace("adapters: [ThingStoreAdapter]", "adapters: []");
+  const listed = check(gap, Object.values(FILES), true);
+  assert.equal(listed.status, 0);
+  assert.equal(listed.stdout, check(gap).stdout);
+  assert.match(listed.stdout, /ThingStoreAdapter is missing from layers\.infrastructure\.adapters/);
+  assert.equal(check("bounded_contexts: things\n", Object.values(FILES), true).status, 2);
+});
+
+test("yarn sync:check reports, and yarn check:manifest-entries fails", () => {
   const { scripts: commands } = JSON.parse(readFileSync(path.join(scripts, "..", "package.json"), "utf8"));
-  assert.match(commands["sync:check"], /^node scripts\/check-manifest-entries\.mjs && hexagen sync --check/);
+  assert.match(commands["sync:check"], /^node scripts\/check-manifest-entries\.mjs --report && hexagen sync --check/);
+  assert.equal(commands["check:manifest-entries"], "node scripts/check-manifest-entries.mjs");
 });
