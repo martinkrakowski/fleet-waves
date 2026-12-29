@@ -255,6 +255,7 @@ const fullV2File = {
       detachedReviews: true,
       reviewQueueCap: true,
       ciRerunFailedOnce: true,
+      salvageResume: true,
       orchestratorTick: {
         mode: 'shadow',
         actEnabled: false,
