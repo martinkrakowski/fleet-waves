@@ -45,6 +45,17 @@ describe('BriefAdmissionStoreAdapter', () => {
     expect(await open().list()).toEqual({ status: 'listed', records: [ready] });
   });
 
+  it('a held ready is replaced by done-evidence only, and that verdict stays', async () => {
+    const done: BriefAdmissionRecord = { ...ready, verdict: 'done-evidence', reason: 'check-done' };
+    await open().save(ready);
+    expect(await open().save(unsure)).toEqual({ status: 'stored', record: ready });
+    expect(await open().save(done)).toEqual({ status: 'stored', record: done });
+    for (const later of [ready, stale, unsure]) {
+      expect(await open().save(later)).toEqual({ status: 'stored', record: done });
+    }
+    expect(await open().list()).toEqual({ status: 'listed', records: [done] });
+  });
+
   it('a held unknown is replaced by another verdict', async () => {
     await open().save(unsure);
     expect(await open().save(stale)).toEqual({ status: 'stored', record: stale });
