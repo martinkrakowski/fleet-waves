@@ -216,7 +216,7 @@ const PREPARE_REQUEST = {
 const DISPATCH_REQUEST = {
   attemptId: 'attempt-3',
   workOrderId: 'wo-1',
-  worktreePath: '/lanes/example',
+  worktreePath: '/lanes/attempt-1',
   briefPackagePath: '.lane/brief.md',
   briefDigest: 'digest-example',
   baseCommit: 'abc123',
