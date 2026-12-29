@@ -249,6 +249,8 @@ const fullV2File = {
       reviewFixRounds: { tier1: 2, tier2: 1 },
       maxSeatParks: 3,
       waitAttentionHours: 24,
+      maxDiffLines: 1500,
+      maxDiffFiles: 30,
       gateSequence: true,
       detachedReviews: true,
       reviewQueueCap: true,

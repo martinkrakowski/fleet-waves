@@ -103,6 +103,8 @@ import {
   CONDUCTOR_CI_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_REVIEW_FIX_ROUNDS_BOUNDS,
   CONDUCTOR_MAX_SEAT_PARKS_BOUNDS,
+  CONDUCTOR_MAX_DIFF_LINES_BOUNDS,
+  CONDUCTOR_MAX_DIFF_FILES_BOUNDS,
   CONDUCTOR_ORCHESTRATOR_TICK_CAP_BOUNDS,
   CONDUCTOR_ORCHESTRATOR_TICK_CHAIN_MAX,
   CONDUCTOR_ORCHESTRATOR_TICK_EVERY_PASSES_BOUNDS,
@@ -3841,6 +3843,20 @@ function parseConductorPolicy(
     CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS,
     errors,
   );
+  const maxDiffLines = readConductorMinutes(
+    value,
+    'maxDiffLines',
+    'policy.conductor',
+    CONDUCTOR_MAX_DIFF_LINES_BOUNDS,
+    errors,
+  );
+  const maxDiffFiles = readConductorMinutes(
+    value,
+    'maxDiffFiles',
+    'policy.conductor',
+    CONDUCTOR_MAX_DIFF_FILES_BOUNDS,
+    errors,
+  );
   const gateSequence = Object.hasOwn(value, 'gateSequence')
     ? readRequiredBoolean(value, 'gateSequence', 'policy.conductor.gateSequence', errors)
     : undefined;
@@ -3875,6 +3891,8 @@ function parseConductorPolicy(
     ...(slowSuites !== undefined ? { slowSuites } : {}),
     ...(maxSeatParks !== undefined ? { maxSeatParks } : {}),
     ...(waitAttentionHours !== undefined ? { waitAttentionHours } : {}),
+    ...(maxDiffLines !== undefined ? { maxDiffLines } : {}),
+    ...(maxDiffFiles !== undefined ? { maxDiffFiles } : {}),
     ...(gateSequence !== undefined ? { gateSequence } : {}),
     ...(detachedReviews !== undefined ? { detachedReviews } : {}),
     ...(reviewQueueCap !== undefined ? { reviewQueueCap } : {}),
