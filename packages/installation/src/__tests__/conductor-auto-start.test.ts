@@ -9,7 +9,7 @@ import {
 } from '../policy.js';
 import { parseInstallation } from '../parse.js';
 import { positionedErrors } from '../positioned-errors.js';
-import { isFleetInstallationV2 } from '../write.js';
+import { isFleetInstallationV2, writeInstallationV2 } from '../write.js';
 
 /** A minimal valid v2 file: one host with both required roles and a runner. */
 const validV2 = {
@@ -89,6 +89,8 @@ const RESOLVED_WITHOUT_CONDUCTOR = {
   reviewFixRounds: { tier1: 2, tier2: 2 },
   maxSeatParks: 3,
   waitAttentionHours: 24,
+  maxDiffLines: 1500,
+  maxDiffFiles: 30,
   gateSequence: false,
   detachedReviews: false,
   reviewQueueCap: false,
@@ -262,5 +264,97 @@ describe('policy.conductor.autoStart', () => {
       `${AUTO_START}.maxPerPass: must be an integer 1..8`,
       `${AUTO_START}.staleAfterDays: must be an integer 1..30`,
     ]);
+  });
+});
+
+describe('policy.conductor.maxDiffLines and maxDiffFiles', () => {
+  it('resolves policy.conductor.maxDiffLines and maxDiffFiles defaults and keeps revision unchanged at defaults', () => {
+    expect(DEFAULT_CONDUCTOR_POLICY.maxDiffLines).toBe(1500);
+    expect(DEFAULT_CONDUCTOR_POLICY.maxDiffFiles).toBe(30);
+    const without = resolveConductorPolicy({ conductor: { enabled: true } } as never);
+    expect(without.maxDiffLines).toBe(1500);
+    expect(without.maxDiffFiles).toBe(30);
+    const atDefaults = resolveConductorPolicy({
+      conductor: { enabled: true, maxDiffLines: 1500, maxDiffFiles: 30 },
+    } as never);
+    expect(atDefaults.maxDiffLines).toBe(1500);
+    expect(atDefaults.maxDiffFiles).toBe(30);
+    // The revision does not move, because both fields are left out of the canonical JSON at their default.
+    expect(conductorRevision(atDefaults)).toBe(conductorRevision(without));
+    const canonical = JSON.parse(canonicalConductorJson(atDefaults)) as Record<string, unknown>;
+    expect(canonical).not.toHaveProperty('maxDiffLines');
+    expect(canonical).not.toHaveProperty('maxDiffFiles');
+  });
+
+  it('accepts in-range policy.conductor.maxDiffLines and maxDiffFiles and updates revision when non-default', () => {
+    for (const [maxDiffLines, maxDiffFiles] of [[100, 1], [1500, 30], [20000, 200]] as const) {
+      const policy = parsedPolicy(fileWith({ enabled: true, maxDiffLines, maxDiffFiles }));
+      // The parsed section holds what the file says; only the resolver fills in defaults.
+      expect(policy?.conductor).toStrictEqual({ enabled: true, maxDiffLines, maxDiffFiles });
+      const resolved = resolveConductorPolicy(policy);
+      expect(resolved.maxDiffLines).toBe(maxDiffLines);
+      expect(resolved.maxDiffFiles).toBe(maxDiffFiles);
+    }
+    const base = conductorRevision(resolveConductorPolicy({ conductor: { enabled: true } } as never));
+    const lines = resolveConductorPolicy({ conductor: { enabled: true, maxDiffLines: 2000 } } as never);
+    const files = resolveConductorPolicy({ conductor: { enabled: true, maxDiffFiles: 40 } } as never);
+    // Each field alone moves the revision, so neither of the two is ignored.
+    expect(conductorRevision(lines)).not.toBe(base);
+    expect(conductorRevision(files)).not.toBe(base);
+    const canonical = JSON.parse(canonicalConductorJson(lines)) as Record<string, unknown>;
+    expect(canonical.maxDiffLines).toBe(2000);
+    expect(canonical).not.toHaveProperty('maxDiffFiles');
+  });
+
+  it('refuses invalid policy.conductor.maxDiffLines and maxDiffFiles values', () => {
+    for (const maxDiffLines of [99, 20001, 0, -1, 1.5, '1500', true, null, [], { 0: 1500, length: 1 }]) {
+      expect(parseInstallation(fileWith({ enabled: true, maxDiffLines }))).toEqual({
+        ok: false,
+        errors: ['policy.conductor.maxDiffLines: must be an integer 100..20000'],
+      });
+      expect(resolveConductorPolicy({ conductor: { enabled: true, maxDiffLines } } as never)).toEqual(
+        DEFAULT_CONDUCTOR_POLICY,
+      );
+    }
+    for (const maxDiffFiles of [0, 201, -1, 1.5, '30', true, null, [], { 0: 30, length: 1 }]) {
+      expect(parseInstallation(fileWith({ enabled: true, maxDiffFiles }))).toEqual({
+        ok: false,
+        errors: ['policy.conductor.maxDiffFiles: must be an integer 1..200'],
+      });
+      expect(resolveConductorPolicy({ conductor: { enabled: true, maxDiffFiles } } as never)).toEqual(
+        DEFAULT_CONDUCTOR_POLICY,
+      );
+    }
+  });
+
+  it('refuses unknown and reserved keys beside maxDiffLines and maxDiffFiles', () => {
+    for (const key of ['maxDiffLine', 'maxDiffFile', 'MaxDiffLines', '__proto__', 'constructor', 'prototype']) {
+      // Parsed from text, so that `__proto__` is an own key as it is in a file.
+      const conductor: unknown = JSON.parse(`{"enabled":true,"maxDiffLines":1500,"maxDiffFiles":30,"${key}":1}`);
+      expect(parseInstallation(fileWith(conductor))).toEqual({
+        ok: false,
+        errors: ['policy.conductor: unknown key'],
+      });
+      expect(resolveConductorPolicy({ conductor } as never)).toEqual(DEFAULT_CONDUCTOR_POLICY);
+    }
+  });
+
+  it('keeps both diff limits when the installation is written and parsed again', () => {
+    const parsed = parseInstallation(fileWith({ enabled: true, maxDiffLines: 2000, maxDiffFiles: 40 }));
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok || !isFleetInstallationV2(parsed.installation)) {
+      throw new Error('expected a valid version 2 file');
+    }
+    const written = writeInstallationV2(parsed.installation);
+    const document = JSON.parse(written) as { policy?: { conductor?: Record<string, unknown> } };
+    expect(document.policy?.conductor).toMatchObject({ maxDiffLines: 2000, maxDiffFiles: 40 });
+    const again = parseInstallation(JSON.parse(written) as unknown);
+    expect(again.ok).toBe(true);
+    if (!again.ok || !isFleetInstallationV2(again.installation)) {
+      throw new Error('expected the written file to parse as a version 2 file');
+    }
+    const resolved = resolveConductorPolicy(again.installation.policy);
+    expect(resolved.maxDiffLines).toBe(2000);
+    expect(resolved.maxDiffFiles).toBe(40);
   });
 });
