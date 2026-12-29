@@ -29,7 +29,7 @@
  * I/O here goes through the injected `CliIo`.
  */
 
-import { constants as fsConstants, mkdtempSync, readFileSync, rmSync, type Dirent } from 'node:fs';
+import { closeSync, constants as fsConstants, fstatSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, type Dirent } from 'node:fs';
 import {
   lstat as fsLstat,
   mkdir as fsMkdir,
@@ -43,6 +43,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { types } from 'node:util';
+
+import { containsSecretShape } from '@fleet/shared';
 
 import {
   parseLaneRunKey,
@@ -75,6 +77,9 @@ import {
   type RunTelemetryMarkPort,
   type WorkOrderRecord,
   type StartLaneRunResult,
+  type StartLaneRunResumeHandover,
+  type StartLaneRunResumeRequest,
+  MAX_HANDOVER_BRIEF_BYTES,
   type ReapOrphanReservationsResult,
   CRASHED_START_NOTICE_MINUTES,
   crashedStartNoticeSummary,
@@ -202,7 +207,7 @@ export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor halt [--lift]
        fleet-v2 conductor stop <runId> [--force] [--revision <n>]
        fleet-v2 conductor resume <runId> [--revision <n>]
-       fleet-v2 conductor start --brief-request <file.json> --tier 1|2 [--run-id <id> --attempt-id <id>] [--max-active-runs <n>]
+       fleet-v2 conductor start --brief-request <file.json> --tier 1|2 [--run-id <id> --attempt-id <id>] [--max-active-runs <n>] [--from-branch <branch> --from-head <sha> --handover <brief.md>]
        fleet-v2 conductor start --abandon --run-id <id> --attempt-id <id>
        fleet-v2 conductor run --live|--dry-run [--once] [--max-active-runs <n>] [--pass-concurrency <n>]
        fleet-v2 conductor reap --worktrees|--sessions|--reservations [--dry-run] [--yes] [--force-unsealed]
@@ -297,9 +302,13 @@ It does not claim a request and does not start a lane. Dry-run writes no
 session. conductor start reserves capacity and prepares a worktree on a lane
 host; it needs policy.conductor.enabled and a state directory, and dispatches
 nothing.
-start --abandon works while the conductor is disabled. The status document
-also lists the reservations a crashed start left held, and conductor start
-raises one attention item per crashed start.
+start --abandon works while the conductor is disabled. A salvage resume with
+--from-branch, --from-head and --handover needs all three flags and
+policy.conductor.salvageResume on; its brief request must carry the brief text
+in proseMarkdown and no handWrittenBriefPath (the use case refuses such a
+request as invalid-request), and the old worktree of the branch must be removed
+first. The status document also lists the reservations a crashed start left
+held, and conductor start raises one attention item per crashed start.
 
 Each subcommand prints one JSON document on stdout (conductor run prints one
 JSON line per pass; conductor schedule without --json prints text lines and,
@@ -568,6 +577,9 @@ interface StartFlags {
   readonly attemptId?: string;
   readonly maxActiveRuns: number;
   readonly abandon: boolean;
+  readonly fromBranch?: string;
+  readonly fromHead?: string;
+  readonly handover?: string;
   /** Present only to reject them as usage errors. */
   readonly dryRun: boolean;
   readonly live: boolean;
@@ -580,49 +592,119 @@ function positiveInt(value: string | undefined): number | null {
   return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
 }
 
+const START_VALUE_FLAGS = [
+  'brief-request',
+  'tier',
+  'run-id',
+  'attempt-id',
+  'max-active-runs',
+  'from-branch',
+  'from-head',
+  'handover',
+] as const;
+
+type StartValueFlag = (typeof START_VALUE_FLAGS)[number];
+
+interface StartValueFlagToken {
+  readonly flag: StartValueFlag;
+  /** The text after `=`, or undefined when the value is the next argument. */
+  readonly inline: string | undefined;
+}
+
+/** The value flag a token names (`--flag` or `--flag=value`), or null. */
+function startValueFlagOf(token: string): StartValueFlagToken | null {
+  if (!token.startsWith('--')) {
+    return null;
+  }
+  const body = token.slice(2);
+  const equalsAt = body.indexOf('=');
+  const name = equalsAt === -1 ? body : body.slice(0, equalsAt);
+  const flag = START_VALUE_FLAGS.find((candidate) => candidate === name);
+  if (flag === undefined) {
+    return null;
+  }
+  return { flag, inline: equalsAt === -1 ? undefined : body.slice(equalsAt + 1) };
+}
+
+interface MutableStartFlags {
+  briefRequest?: string;
+  tier?: number;
+  runId?: string;
+  attemptId?: string;
+  maxActiveRuns?: number;
+  fromBranch?: string;
+  fromHead?: string;
+  handover?: string;
+}
+
+function missingStartFlagValueMessage(flag: StartValueFlag): string {
+  return flag === 'max-active-runs'
+    ? `--max-active-runs requires a positive integer up to ${MAX_ACTIVE_RUNS_LIMIT}\n${CONDUCTOR_HELP}\n`
+    : `--${flag} requires a value\n${CONDUCTOR_HELP}\n`;
+}
+
+function assignStartFlagValue(
+  flags: MutableStartFlags,
+  flag: StartValueFlag,
+  value: string,
+  io: CliIo,
+): boolean {
+  switch (flag) {
+    case 'brief-request':
+      flags.briefRequest = value;
+      return true;
+    case 'run-id':
+      flags.runId = value;
+      return true;
+    case 'attempt-id':
+      flags.attemptId = value;
+      return true;
+    case 'from-branch':
+      flags.fromBranch = value;
+      return true;
+    case 'from-head':
+      flags.fromHead = value;
+      return true;
+    case 'handover':
+      flags.handover = value;
+      return true;
+    case 'tier': {
+      const tier = positiveInt(value);
+      if (tier === null || (tier !== 1 && tier !== 2)) {
+        io.stderr(`--tier must be 1 or 2\n${CONDUCTOR_HELP}\n`);
+        return false;
+      }
+      flags.tier = tier;
+      return true;
+    }
+    case 'max-active-runs': {
+      const parsed = positiveInt(value);
+      if (parsed === null || parsed > MAX_ACTIVE_RUNS_LIMIT) {
+        io.stderr(`--max-active-runs requires a positive integer up to ${MAX_ACTIVE_RUNS_LIMIT}\n${CONDUCTOR_HELP}\n`);
+        return false;
+      }
+      flags.maxActiveRuns = parsed;
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * `conductor start`'s private flag reader: `--brief-request <file>`,
  * `--tier <n>`, `--run-id`, `--attempt-id`, `--max-active-runs <n>`,
- * `--abandon`; `--dry-run` and `--live` are read only to be refused. An
- * unknown flag, a repeated flag, a second value or a positional is a usage
- * error.
+ * `--from-branch`, `--from-head`, `--handover`, `--abandon`; `--dry-run` and
+ * `--live` are read only to be refused. An unknown flag, a repeated flag, a
+ * missing or empty value or a positional is a usage error.
  */
 function readStartFlags(argv: readonly string[], io: CliIo): StartFlags | null {
-  const flags: { briefRequest?: string; tier?: number; runId?: string; attemptId?: string; maxActiveRuns?: number } = {};
+  const flags: MutableStartFlags = {};
   let abandon = false;
   let dryRun = false;
   let live = false;
-  const seen = new Set<string>();
-  const readValue = (token: string, index: number): string | null => {
-    if (token.includes('=')) {
-      return token.slice(token.indexOf('=') + 1);
-    }
-    const value = argv[index + 1];
-    if (value === undefined || value.startsWith('--')) {
-      // The cap's missing value reads exactly as the run command's (KF-25 review).
-      io.stderr(
-        token === '--max-active-runs'
-          ? `--max-active-runs requires a positive integer up to ${MAX_ACTIVE_RUNS_LIMIT}\n${CONDUCTOR_HELP}\n`
-          : `${token} requires a value\n${CONDUCTOR_HELP}\n`,
-      );
-      return null;
-    }
-    return value;
-  };
+  const seen = new Set<StartValueFlag>();
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]!;
-    const flag =
-      token === '--brief-request' || token.startsWith('--brief-request=')
-        ? 'brief-request'
-        : token === '--tier' || token.startsWith('--tier=')
-          ? 'tier'
-          : token === '--run-id' || token.startsWith('--run-id=')
-            ? 'run-id'
-            : token === '--attempt-id' || token.startsWith('--attempt-id=')
-              ? 'attempt-id'
-              : token === '--max-active-runs' || token.startsWith('--max-active-runs=')
-                ? 'max-active-runs'
-                : null;
     if (token === '--abandon') {
       if (abandon) {
         io.stderr(`Repeated flag: ${token}\n${CONDUCTOR_HELP}\n`);
@@ -639,51 +721,76 @@ function readStartFlags(argv: readonly string[], io: CliIo): StartFlags | null {
       live = true;
       continue;
     }
-    if (flag === null) {
+    const parsed = startValueFlagOf(token);
+    if (parsed === null) {
       io.stderr(`Unknown conductor start flag: ${token}\n${CONDUCTOR_HELP}\n`);
       return null;
     }
-    if (seen.has(flag)) {
-      io.stderr(`Repeated flag: --${flag}\n${CONDUCTOR_HELP}\n`);
+    if (seen.has(parsed.flag)) {
+      io.stderr(`Repeated flag: --${parsed.flag}\n${CONDUCTOR_HELP}\n`);
       return null;
     }
-    const value = readValue(token, index);
-    if (value === null) {
-      return null;
-    }
-    if (!token.includes('=')) {
+    let value = parsed.inline;
+    if (value === undefined) {
+      const next = argv[index + 1];
+      if (next === undefined || next.startsWith('--')) {
+        io.stderr(missingStartFlagValueMessage(parsed.flag));
+        return null;
+      }
+      value = next;
       index += 1;
     }
-    seen.add(flag);
-    if (flag === 'brief-request') {
-      flags.briefRequest = value;
-      continue;
+    if (value.length === 0) {
+      io.stderr(missingStartFlagValueMessage(parsed.flag));
+      return null;
     }
-    if (flag === 'tier') {
-      const tier = positiveInt(value);
-      if (tier === null || (tier !== 1 && tier !== 2)) {
-        io.stderr(`--tier must be 1 or 2\n${CONDUCTOR_HELP}\n`);
-        return null;
-      }
-      flags.tier = tier;
-      continue;
+    seen.add(parsed.flag);
+    if (!assignStartFlagValue(flags, parsed.flag, value, io)) {
+      return null;
     }
-    if (flag === 'run-id') {
-      flags.runId = value;
-      continue;
-    }
-    if (flag === 'max-active-runs') {
-      const parsed = positiveInt(value);
-      if (parsed === null || parsed > MAX_ACTIVE_RUNS_LIMIT) {
-        io.stderr(`--max-active-runs requires a positive integer up to ${MAX_ACTIVE_RUNS_LIMIT}\n${CONDUCTOR_HELP}\n`);
-        return null;
-      }
-      flags.maxActiveRuns = parsed;
-      continue;
-    }
-    flags.attemptId = value;
   }
   return { maxActiveRuns: 1, ...flags, abandon, dryRun, live };
+}
+
+/**
+ * Read a handover markdown file through one descriptor: no symlink is
+ * followed (`O_NOFOLLOW`), a FIFO with no writer never blocks (`O_NONBLOCK`),
+ * only a regular file of 1..MAX_HANDOVER_BRIEF_BYTES bytes is accepted, and
+ * the read is capped at one byte past the limit so a growing file is refused
+ * before decoding. Every failure is `{ status: 'unreadable' }`; the path is
+ * never thrown or echoed.
+ */
+export function readHandoverFile(filePath: string): StartLaneRunResumeHandover {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    const stats = fstatSync(fd);
+    if (!stats.isFile() || stats.size <= 0 || stats.size > MAX_HANDOVER_BRIEF_BYTES) {
+      return { status: 'unreadable' };
+    }
+    const bytes = Buffer.alloc(MAX_HANDOVER_BRIEF_BYTES + 1);
+    let length = 0;
+    let count: number;
+    do {
+      count = readSync(fd, bytes, length, bytes.length - length, null);
+      length += count;
+    } while (count > 0 && length < bytes.length);
+    if (length === 0 || length > MAX_HANDOVER_BRIEF_BYTES) {
+      return { status: 'unreadable' };
+    }
+    const markdown = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length));
+    return { status: 'read', markdown };
+  } catch {
+    return { status: 'unreadable' };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Closing a read descriptor cannot change the answer.
+      }
+    }
+  }
 }
 
 /** How the crashed-start scan went: the caller, not the helper, tells the operator. */
@@ -767,6 +874,36 @@ function crashedStartScanWarning(command: string, scan: CrashedStartScan): strin
   return null;
 }
 
+/** How many of the three salvage-resume flags a command supplied. */
+function resumeFlagCountOf(flags: StartFlags): number {
+  return [flags.fromBranch, flags.fromHead, flags.handover].filter((value) => value !== undefined).length;
+}
+
+/** The three resume flags together, or undefined when none was supplied. */
+function startResumeOf(flags: StartFlags): StartLaneRunResumeRequest | undefined {
+  if (flags.fromBranch === undefined || flags.fromHead === undefined || flags.handover === undefined) {
+    return undefined;
+  }
+  return {
+    fromBranch: flags.fromBranch,
+    fromHead: flags.fromHead,
+    handover: readHandoverFile(flags.handover),
+  };
+}
+
+/** The three resume flags appended to a retry line, with placeholders for secret-shaped values. */
+function retryResumeArgsOf(flags: StartFlags): string {
+  if (flags.fromBranch === undefined || flags.fromHead === undefined || flags.handover === undefined) {
+    return '';
+  }
+  const shown = (value: string, placeholder: string): string =>
+    containsSecretShape(value) ? placeholder : value;
+  const fromBranch = shown(flags.fromBranch, '<from-branch>');
+  const fromHead = shown(flags.fromHead, '<from-head>');
+  const handover = shown(flags.handover, '<handover>');
+  return ` --from-branch ${fromBranch} --from-head ${fromHead} --handover ${handover}`;
+}
+
 /**
  * `conductor start` (K7-D7): reserve capacity, prepare the run's worktree at
  * the reserved path, place the brief, record the first attempt and the run.
@@ -802,6 +939,15 @@ async function startCommand(
     );
     return 2;
   }
+  const resumeFlagCount = resumeFlagCountOf(flags);
+  if (flags.abandon && resumeFlagCount > 0) {
+    io.stderr(`conductor start --abandon takes no --from-branch, --from-head or --handover\n${CONDUCTOR_HELP}\n`);
+    return 2;
+  }
+  if (resumeFlagCount !== 0 && resumeFlagCount !== 3) {
+    io.stderr(`conductor start needs --from-branch, --from-head and --handover together\n${CONDUCTOR_HELP}\n`);
+    return 2;
+  }
   const driver = buildDriverOf(runtime, options, flags.maxActiveRuns);
   if (flags.abandon) {
     if (!flags.runId || !flags.attemptId) {
@@ -825,6 +971,13 @@ async function startCommand(
     // Checked before the brief file is read and before the start port is
     // called: a disabled conductor must not touch host state.
     io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'conductor-disabled' })}\n`);
+    return 1;
+  }
+  if (resumeFlagCount === 3 && driver.policy.salvageResume !== true) {
+    // Checked before the brief and handover files are read and before the
+    // crashed-start scan writes attention items: with the switch off nothing
+    // is read or written.
+    io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'invalid-request' })}\n`);
     return 1;
   }
   if ((flags.runId === undefined) !== (flags.attemptId === undefined)) {
@@ -853,6 +1006,7 @@ async function startCommand(
     io.stderr(`conductor start has no start port in this driver\n${CONDUCTOR_HELP}\n`);
     return 2;
   }
+  const resume = startResumeOf(flags);
   // AD-2: surface crashed-start reservations as attention items. The flags
   // and the brief are validated above; the scan writes stored items, so it
   // must not run before a usage error. Best-effort; a retry with the same
@@ -869,8 +1023,10 @@ async function startCommand(
     runPolicyRevision: driver.runPolicyRevision,
     brief: brief as never,
     nowIso: nowIsoOf(options),
+    ...(resume === undefined ? {} : { resume }),
   });
   if (result.outcome === 'incomplete') {
+    const retryResume = retryResumeArgsOf(flags);
     io.stdout(
       `${JSON.stringify({
         outcome: 'incomplete',
@@ -878,7 +1034,7 @@ async function startCommand(
         attemptId: result.attemptId,
         step: result.step,
         reason: result.reason,
-        retry: `conductor start --brief-request ${flags.briefRequest} --tier ${flags.tier} --run-id ${result.runId} --attempt-id ${result.attemptId}${flags.maxActiveRuns !== undefined && flags.maxActiveRuns !== 1 ? ` --max-active-runs ${flags.maxActiveRuns}` : ''}`,
+        retry: `conductor start --brief-request ${flags.briefRequest} --tier ${flags.tier} --run-id ${result.runId} --attempt-id ${result.attemptId}${flags.maxActiveRuns !== undefined && flags.maxActiveRuns !== 1 ? ` --max-active-runs ${flags.maxActiveRuns}` : ''}${retryResume}`,
       })}\n`,
     );
     await raiseStartIncompleteAttention(runtime, brief, result, nowIsoOf(options), io);

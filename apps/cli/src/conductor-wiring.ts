@@ -733,6 +733,8 @@ export function buildLiveConductorDriver(
       enabled: resolveSeatsPolicy(runtime.installation?.policy).rotate.includes('first-pass'),
       commit: execution.commitSeatSelection,
     },
+    // Salvage resume is off unless policy.conductor.salvageResume is true.
+    salvageResume: { enabled: policy.salvageResume },
     // The hosts a seat should start on last, from the seat-health marks; behind
     // the switch and a state directory, the start asks nothing without them.
     ...avoidHostsWiringOf(runtime, options.stateDir),

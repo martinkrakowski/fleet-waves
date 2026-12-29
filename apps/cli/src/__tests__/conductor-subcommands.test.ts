@@ -16,7 +16,7 @@ const PREVIOUS_CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor halt [--lift]
        fleet-v2 conductor stop <runId> [--force] [--revision <n>]
        fleet-v2 conductor resume <runId> [--revision <n>]
-       fleet-v2 conductor start --brief-request <file.json> --tier 1|2 [--run-id <id> --attempt-id <id>] [--max-active-runs <n>]
+       fleet-v2 conductor start --brief-request <file.json> --tier 1|2 [--run-id <id> --attempt-id <id>] [--max-active-runs <n>] [--from-branch <branch> --from-head <sha> --handover <brief.md>]
        fleet-v2 conductor start --abandon --run-id <id> --attempt-id <id>
        fleet-v2 conductor run --live|--dry-run [--once] [--max-active-runs <n>] [--pass-concurrency <n>]
        fleet-v2 conductor reap --worktrees|--sessions|--reservations [--dry-run] [--yes] [--force-unsealed]
@@ -270,9 +270,13 @@ It does not claim a request and does not start a lane. Dry-run writes no
 session. conductor start reserves capacity and prepares a worktree on a lane
 host; it needs policy.conductor.enabled and a state directory, and dispatches
 nothing.
-start --abandon works while the conductor is disabled. The status document
-also lists the reservations a crashed start left held, and conductor start
-raises one attention item per crashed start.
+start --abandon works while the conductor is disabled. A salvage resume with
+--from-branch, --from-head and --handover needs all three flags and
+policy.conductor.salvageResume on; its brief request must carry the brief text
+in proseMarkdown and no handWrittenBriefPath (the use case refuses such a
+request as invalid-request), and the old worktree of the branch must be removed
+first. The status document also lists the reservations a crashed start left
+held, and conductor start raises one attention item per crashed start.
 
 Each subcommand prints one JSON document on stdout (conductor run prints one
 JSON line per pass; conductor schedule without --json prints text lines and,
