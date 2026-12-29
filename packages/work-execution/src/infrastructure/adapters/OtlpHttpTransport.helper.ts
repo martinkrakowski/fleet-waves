@@ -105,6 +105,11 @@ export function readOtlpTokenFile(path: unknown): OtlpTokenFileRead {
     }
     const buffer = Buffer.alloc(MAX_TOKEN_FILE_BYTES + 1);
     const read = readSync(fd, buffer, 0, buffer.byteLength, 0);
+    // The file may have grown after fstat; a read that fills the extra byte
+    // means it is over the cap, so refuse it instead of using the prefix.
+    if (read > MAX_TOKEN_FILE_BYTES) {
+      return { ok: false, reason: 'token-file-unreadable' };
+    }
     const raw = buffer.toString('utf8', 0, read);
     const token = raw.replace(/\s+$/, '');
     if (token.length === 0 || /\s/.test(token)) {

@@ -9,7 +9,7 @@
  * test reaches anything but 127.0.0.1.
  */
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createServer, type Server } from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -32,6 +32,28 @@ import {
   withOtlpRetry,
   MAX_TOKEN_FILE_BYTES,
 } from '../OtlpHttpTransport.helper.js';
+
+const fsReadHook = vi.hoisted(() => ({ growPath: null as string | null }));
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    readSync: (
+      fd: number,
+      buffer: NodeJS.ArrayBufferView,
+      offset: number,
+      length: number,
+      position: number | bigint | null,
+    ): number => {
+      if (fsReadHook.growPath !== null) {
+        const growPath = fsReadHook.growPath;
+        fsReadHook.growPath = null;
+        actual.appendFileSync(growPath, 't', 'utf8');
+      }
+      return actual.readSync(fd, buffer, offset, length, position);
+    },
+  };
+});
 
 const TRACE_ID = '0123456789abcdef0123456789abcdef';
 const RESOURCE = { serviceVersion: '1.2.3', projectName: 'fleet-v2' };
@@ -184,6 +206,7 @@ function writeTokenFile(content: string): string {
 }
 
 afterEach(() => {
+  fsReadHook.growPath = null;
   if (tokenDir !== null) {
     rmSync(tokenDir, { recursive: true, force: true });
     tokenDir = null;
@@ -304,6 +327,13 @@ describe('readOtlpTokenFile (OT3b-2)', () => {
     }
     // A regular file at exactly the cap is still read.
     expect(readOtlpTokenFile(regular)).toEqual({ ok: true, token: 't'.repeat(MAX_TOKEN_FILE_BYTES) });
+  });
+
+  it('refuses a file that grows past 4096 bytes between stat and read', () => {
+    const path = writeTokenFile('t'.repeat(MAX_TOKEN_FILE_BYTES));
+    fsReadHook.growPath = path;
+    expect(readOtlpTokenFile(path)).toEqual({ ok: false, reason: 'token-file-unreadable' });
+    expect(fsReadHook.growPath).toBeNull();
   });
 });
 
