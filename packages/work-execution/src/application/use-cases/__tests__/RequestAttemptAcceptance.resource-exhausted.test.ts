@@ -433,6 +433,38 @@ describe('resource-exhausted gate classification', () => {
     }
   });
 
+  it('round-trips sandbox-start-failed in stored predicate results without treating it as congestion', async () => {
+    const storedWith = (cause: string): ActionJournalEntryRecord =>
+      journalEntry(`attempt-1:accept:${HEAD_SHA}:2`, {
+        predicate: 'command 1: corepack yarn build',
+        kind: 'command',
+        verdict: 'unknown',
+        exitCode: null,
+        durationMs: 1,
+        detail: 'sandbox could not start',
+        cause,
+      });
+    const stored = storedWith('sandbox-start-failed');
+    expect(parseStoredPredicateResult(stored)?.cause).toBe('sandbox-start-failed');
+    // The gate stays unknown and is not routed to the congestion retry path.
+    const gate = new FakeGatePredicatePort({
+      outcome: 'evaluated',
+      results: [
+        PASS_COMMIT,
+        PASS_DIFF,
+        commandResult({
+          verdict: 'unknown',
+          exitCode: null,
+          detail: 'sandbox could not start',
+          cause: 'sandbox-start-failed',
+        }),
+      ],
+    });
+    const result = await new RequestAttemptAcceptanceUseCase(makeDeps({ gate }).deps).evaluateAttemptGate(gateRequest());
+    expect(result.verdict).toBe('unknown');
+    expect('congested' in result).toBe(false);
+  });
+
   it('firstNonPassingGatePredicateOf returns null when no gate run is stored for the head', () => {
     expect(firstNonPassingGatePredicateOf([], 'attempt-1', HEAD_SHA)).toBeNull();
     const otherAttempt = journalEntry(`attempt-2:accept:${HEAD_SHA}:2`, {
