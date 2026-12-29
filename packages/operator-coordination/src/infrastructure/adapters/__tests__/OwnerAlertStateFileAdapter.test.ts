@@ -179,6 +179,39 @@ describe('OwnerAlertStateFileAdapter', () => {
     expect(await restarted.read()).toEqual({ outcome: 'ok', revision: 1, state });
   });
 
+  it('refuses times and dates on days the calendar does not have and accepts a leap day', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const withDays = (time: string, day: string | null): OwnerAlertStoreState => ({
+      ...fresh,
+      planState: { ...fresh.planState, recentSentAtIsos: [time], lastMorningLineDate: day },
+    });
+    const good = '2026-12-29T10:00:00.000Z';
+    const refused: readonly (readonly [string, string | null])[] = [
+      ['2026-02-30T10:00:00.000Z', null],
+      ['2026-02-29T10:00:00+01:00', null],
+      ['2026-04-31T10:00:00Z', null],
+      [good, '2026-02-30'],
+      [good, '2026-13-01'],
+    ];
+
+    for (const [time, day] of refused) {
+      const { planState } = withDays(time, day);
+
+      expect(await adapter.save(0, withDays(time, day)), `${time} ${day}`).toEqual({ outcome: 'invalid-input' });
+
+      await writeStoreBytes(dir, stateEnvelope({ planState }));
+
+      expect(await adapter.read(), `${time} ${day}`).toEqual({ outcome: 'unreadable', reason: 'invalid-schema' });
+
+      await fs.rm(storePath(dir));
+    }
+
+    const leapDay = withDays('2028-02-29T23:30:00-05:00', '2028-02-29');
+
+    expect(await adapter.save(0, leapDay)).toEqual({ outcome: 'saved', revision: 1 });
+    expect(await adapter.read()).toEqual({ outcome: 'ok', revision: 1, state: leapDay });
+  });
+
   it('refuses an invalid next state or expected revision and leaves the file unchanged', async () => {
     const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
     const invalid = { outcome: 'invalid-input' };

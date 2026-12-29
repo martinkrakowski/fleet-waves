@@ -76,10 +76,16 @@ function hasShape(value: unknown, shape: Shape): boolean {
   return true;
 }
 
-/** An ISO time with a zone that parses; anything else is not a time. */
+/** Whether the text is a day of the calendar: parsing alone turns 30 February into 2 March. */
+function isCalendarDay(day: string): boolean {
+  const time = DATE_PATTERN.test(day) ? Date.parse(`${day}T00:00:00.000Z`) : Number.NaN;
+  return Number.isFinite(time) && new Date(time).toISOString().startsWith(day);
+}
+
+/** An ISO time with a zone, on a day of the calendar, that parses; anything else is not a time. */
 function isIsoTime(value: unknown): value is string {
   if (typeof value !== 'string' || value.length > MAX_TIMESTAMP_LENGTH) return false;
-  return ZONED_TIME_PATTERN.test(value) && Number.isFinite(Date.parse(value));
+  return ZONED_TIME_PATTERN.test(value) && isCalendarDay(value.slice(0, 10)) && Number.isFinite(Date.parse(value));
 }
 
 const isBoolean = (value: unknown): boolean => typeof value === 'boolean';
@@ -95,7 +101,7 @@ const isClaimId = (value: unknown): boolean =>
 const isKind = (value: unknown): boolean =>
   typeof value === 'string' && MESSAGE_KINDS.includes(value as OwnerAlertMessageKind);
 const isDate = (value: unknown): boolean =>
-  value === null || (typeof value === 'string' && DATE_PATTERN.test(value));
+  value === null || (typeof value === 'string' && isCalendarDay(value));
 const isVersion = (value: unknown): boolean => value === OWNER_ALERT_STATE_SCHEMA_VERSION;
 const isRevision = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
