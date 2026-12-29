@@ -163,6 +163,19 @@ describe('readOwnerAlertLivenessSignals', () => {
     expect(clear.haltedOnPurpose).toBeUndefined();
   });
 
+  it('names no pass source for a conductor halted on purpose before its first pass', async () => {
+    const stateDir = makeStateDir();
+    const read = (passes: ConductorPassTraceListResult, halt: ConductorHaltState) => readOwnerAlertLivenessSignals({
+      stateDir, nowIso: NOW, passTrace: fakePassTrace(passes), halt: fakeHalt(halt),
+    });
+    const halted: ConductorHaltState = { state: 'halted', record: { version: 1, halted: true, changedAtIso: PASS_ISO } };
+    expect(await read({ outcome: 'listed', traces: [] }, halted)).toEqual({ haltedOnPurpose: true });
+    // A conductor that should run and a list that cannot be read stay named.
+    expect((await read({ outcome: 'listed', traces: [] }, CLEAR)).unreadableSources).toEqual(['conductor-passes']);
+    expect((await read({ outcome: 'unreadable' } as ConductorPassTraceListResult, halted)).unreadableSources)
+      .toEqual(['conductor-passes']);
+  });
+
   it('emits no agy signal unless agyExpectedOn is exactly 1', async () => {
     const stateDir = makeStateDir();
     // A symlink: if the implementation ever looked at this path it would be named unreadable.
