@@ -17,6 +17,7 @@ const WORK_ORDER_ID = 'wo-fleet-v2-b2-test';
 const PARKED_AT = '2026-12-01T10:00:00.000Z';
 const OLD = '2026-12-01T10:45:00.000Z';
 const YOUNG = '2026-12-01T10:10:00.000Z';
+const FOUR_HOURS = '2026-12-01T14:00:00.000Z';
 const HOLDER = 'driver-example-1';
 const ULID_STEM = '01M63WPH4GMF2CA3NQ7JAM4H';
 
@@ -28,16 +29,19 @@ function park(reason: string): LaneRunParkRecord {
   return { reason, qualifier: reason === 'ambiguous' || reason === 'step-refused' ? 'dispatch' : null, parkedFrom: 'gating', questionId: null, class: 'other' } as LaneRunParkRecord;
 }
 
-function record(id: string, reason: string, parkCount = 1): LaneRunRecord {
+function record(id: string, reason: string, parkCount = 1, round = 0): LaneRunRecord {
   const created = LaneRun.create({
     version: 1,
     runId: id,
     workOrderId: WORK_ORDER_ID,
     tier: 2,
     seatPlanRef: 'a'.repeat(64),
-    cursors: { 'first-pass': 0, fix: null, review: null },
-    round: 0,
-    attemptIds: ['attempt-01M64PT1PX2MAZVQDYAYMZ7WNB'],
+    cursors: { 'first-pass': 0, fix: round >= 1 ? 0 : null, review: null },
+    round,
+    attemptIds:
+      round >= 1
+        ? ['attempt-01M64PT1PX2MAZVQDYAYMZ7WNB', 'attempt-01M64PT1PX2MAZVQDYAYMZ7WNC']
+        : ['attempt-01M64PT1PX2MAZVQDYAYMZ7WNB'],
     prNumber: null,
     parked: park(reason),
     parkCount,
@@ -56,14 +60,16 @@ const idleAdvance: AdvanceLaneRunPort = {
   advanceLaneRun: async () => ({ outcome: 'waiting', reason: 'parked' }),
 };
 
-async function setup(runs: ReadonlyArray<{ id: string; reason: string; spent?: boolean; parkCount?: number; label?: string }>) {
+async function setup(
+  runs: ReadonlyArray<{ id: string; reason: string; spent?: boolean; parkCount?: number; label?: string; round?: number }>,
+) {
   const repo = new LaneRunRepositoryAdapter();
   const journal = new LaneRunJournalAdapter({ verifyFence: async () => null });
   const driverLease = new ConductorDriverLeaseAdapter();
   const halt = new ConductorHaltAdapter();
   let n = 0;
   for (const run of runs) {
-    await repo.create(record(run.id, run.reason, run.parkCount ?? 1));
+    await repo.create(record(run.id, run.reason, run.parkCount ?? 1, run.round ?? 0));
     n += 1;
     await journal.append(laneRunConductEntry('01M64PT1PX2MAZVQDYAYMZ7W' + String(n).padStart(2, '0'), run.id, 'parked', PARKED_AT));
     if (run.label !== undefined) {
@@ -154,7 +160,7 @@ describe('RunConductorPassUseCase automatic park resume (B2)', () => {
   it('skips a young park and a reason outside the list while still resuming the eligible one', async () => {
     const f = await setup([
       { id: runId(0), reason: 'one-way-door' },
-      { id: runId(1), reason: 'step-refused' },
+      { id: runId(1), reason: 'ambiguous' },
     ]);
     await f.pass(YOUNG);
     expect(f.calls).toHaveLength(0);
@@ -199,7 +205,7 @@ describe('RunConductorPassUseCase automatic park resume (B2)', () => {
   });
 
   it('requests nothing while the conductor is halted', async () => {
-    const f = await setup([{ id: runId(0), reason: 'seat-plan-exhausted' }]);
+    const f = await setup([{ id: runId(0), reason: 'ambiguous' }]);
     await f.halt.set({ halted: true, nowIso: OLD });
     const halted = await f.pass(OLD);
     expect(halted).toMatchObject({ outcome: 'completed', halted: true });
@@ -207,7 +213,7 @@ describe('RunConductorPassUseCase automatic park resume (B2)', () => {
   });
 
   it('requests nothing while the killall marker is halted, and resumes once it clears', async () => {
-    const f = await setup([{ id: runId(0), reason: 'seat-plan-exhausted' }]);
+    const f = await setup([{ id: runId(0), reason: 'ambiguous' }]);
     f.setKillall('halted');
     await f.pass(OLD);
     expect(f.calls).toHaveLength(0);
@@ -221,7 +227,7 @@ describe('RunConductorPassUseCase automatic park resume (B2)', () => {
     ['is refused', async (): Promise<RequestResumeResult> => ({ outcome: 'refused', reason: 'not-parked' })],
     ['is already requested', async (request: RequestResumeRequest): Promise<RequestResumeResult> => ({ outcome: 'already-requested', runId: request.runId, key: 'k' })],
   ])('keeps the pass completed and raises no item when the resume request %s', async (_name, answer) => {
-    const f = await setup([{ id: runId(0), reason: 'seat-plan-exhausted' }]);
+    const f = await setup([{ id: runId(0), reason: 'ambiguous' }]);
     f.setAnswer(answer as never);
     const result = await f.pass(OLD);
     expect(f.calls).toHaveLength(1);
@@ -234,6 +240,19 @@ describe('RunConductorPassUseCase automatic park resume (B2)', () => {
     const result = await f.pass(OLD);
     expect(f.calls).toHaveLength(0);
     expect(result).toMatchObject({ outcome: 'completed', attention: [] });
+  });
+
+  it('resumes a fix-round seat-plan-exhausted park once after four hours and never a first-pass one', async () => {
+    const f = await setup([
+      { id: runId(0), reason: 'seat-plan-exhausted', round: 1 },
+      { id: runId(1), reason: 'seat-plan-exhausted', round: 0 },
+    ]);
+    await f.pass(OLD);
+    expect(f.calls).toHaveLength(0);
+    await f.pass(FOUR_HOURS);
+    expect(f.calls.map((c) => c.runId)).toEqual([runId(0)]);
+    await f.pass('2026-12-01T18:00:00.000Z');
+    expect(f.calls).toHaveLength(1);
   });
 
   it('requests nothing when autoEscalate is not wired', async () => {
