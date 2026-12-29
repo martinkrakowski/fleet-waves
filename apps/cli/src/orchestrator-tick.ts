@@ -15,6 +15,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import { stat } from 'node:fs/promises';
 import { types } from 'node:util';
 
 import {
@@ -209,6 +210,8 @@ function isValidZonedInstant(value: string): boolean {
   date.setUTCFullYear(year, month - 1, day);
   date.setUTCHours(0, 0, 0, 0);
   return (
+    // The tick journal compares four-digit years from 1000 on.
+    year! >= 1000 &&
     date.getUTCFullYear() === year &&
     date.getUTCMonth() === month - 1 &&
     date.getUTCDate() === day &&
@@ -253,9 +256,16 @@ function parseTicksShowArguments(argv: readonly string[], io: CliIo): DecodedRes
   return { ok: true, value: { tickId, ...(decoded.value.json === true ? { json: true } : {}) } };
 }
 
-function durableStateDirOf(options: OrchestratorCliOptions): string | null {
-  const stateDir = options.stateDir?.trim();
-  return stateDir === undefined || stateDir.length === 0 ? null : stateDir;
+type StateDir =
+  | { readonly ok: true; readonly path: string }
+  | { readonly ok: false; readonly reason: 'no-state-dir' | 'state-dir-missing' };
+
+/** The durable state directory. A path that is no directory is refused: its empty stores would read as real ones. */
+async function durableStateDirOf(options: OrchestratorCliOptions): Promise<StateDir> {
+  const path = options.stateDir?.trim();
+  if (path === undefined || path.length === 0) return { ok: false, reason: 'no-state-dir' };
+  const isDirectory = await stat(path).then((found) => found.isDirectory(), () => false);
+  return isDirectory ? { ok: true, path } : { ok: false, reason: 'state-dir-missing' };
 }
 
 function policyOf(installation: FleetInstallation | undefined): ResolvedConductorOrchestratorTickPolicy {
@@ -335,8 +345,9 @@ export async function orchestratorTickCommand(
   if (!parsed.ok) return usageError(io, 'tick', parsed.reason);
   const args = parsed.value;
   if (args.mode === 'act') return refused(io, 'act-mode');
-  const stateDir = durableStateDirOf(options);
-  if (stateDir === null) return unknown(io, 'no-state-dir');
+  const found = await durableStateDirOf(options);
+  if (!found.ok) return unknown(io, found.reason);
+  const stateDir = found.path;
   const installation = runtime?.installation;
   const policy = policyOf(installation);
   if (policy.effectiveMode === 'act') return refused(io, 'act-mode');
@@ -376,8 +387,9 @@ async function ticksListCommand(
   if (parsed === null) return 2;
   if (!parsed.ok) return usageError(io, 'ticks list', parsed.reason);
   const args = parsed.value;
-  const stateDir = durableStateDirOf(options);
-  if (stateDir === null) return unknown(io, 'no-state-dir');
+  const found = await durableStateDirOf(options);
+  if (!found.ok) return unknown(io, found.reason);
+  const stateDir = found.path;
   const journal = journalOf(stateDir);
   const readJournal =
     args.since === undefined
@@ -401,8 +413,9 @@ async function ticksShowCommand(
   const parsed = parseTicksShowArguments(argv, io);
   if (parsed === null) return 2;
   if (!parsed.ok) return usageError(io, 'ticks show', parsed.reason);
-  const stateDir = durableStateDirOf(options);
-  if (stateDir === null) return unknown(io, 'no-state-dir');
+  const found = await durableStateDirOf(options);
+  if (!found.ok) return unknown(io, found.reason);
+  const stateDir = found.path;
   const useCase = new ReadOrchestratorTicksUseCase({ journal: journalOf(stateDir) });
   const result = await useCase.execute({ id: parsed.value.tickId });
   printJson(io, result);

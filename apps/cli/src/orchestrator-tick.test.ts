@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -331,6 +331,25 @@ describe('orchestrator tick commands', () => {
     }
   });
 
+  it('reports unknown for a state directory that does not exist and creates nothing', async () => {
+    const missing = join(stateDir, 'no-such-directory');
+    const file = join(stateDir, 'a-file');
+    writeFileSync(file, '');
+    const build = vi.fn(async () => fakeWiring(async () => tickSummary()));
+    for (const path of [missing, file]) {
+      for (const argv of [['tick', '--once'], ['ticks', 'list'], ['ticks', 'show', ID_A]]) {
+        const answer = await run(argv, runtimeOf(installationOf()), {
+          stateDir: path,
+          buildOrchestratorTick: build,
+        });
+        expect(answer.code, JSON.stringify(argv)).toBe(1);
+        expect(JSON.parse(answer.stdout)).toEqual({ outcome: 'unknown', reason: 'state-dir-missing' });
+      }
+    }
+    expect(build).not.toHaveBeenCalled();
+    expect(existsSync(missing)).toBe(false);
+  });
+
   it('passes the lane hosts and every read port into the tick', async () => {
     const installation = installationOf();
     const executionJournal = { listActiveReservations: async () => [] };
@@ -371,6 +390,10 @@ describe('orchestrator tick commands', () => {
     expect(tickRuntime.halt).toBeInstanceOf(ConductorHaltAdapter);
     expect(tickRuntime.passTrace).toBeInstanceOf(ConductorPassTraceAdapter);
     expect(tickRuntime.releaseStore).toBeInstanceOf(ReleaseStoreAdapter);
+    for (const name of ['runRepo', 'runJournal', 'attemptRepo', 'workOrders', 'lanePlans', 'halt', 'passTrace']) {
+      // Every store of the tick reads the given directory and may not write it.
+      expect(Reflect.get(tickRuntime[name] as object, 'options'), name).toMatchObject({ stateDir, readOnly: true });
+    }
     expect(tickRuntime.executionJournal).toBe(executionJournal);
     expect(tickRuntime.forgeRead).toBe(forgeRead);
     expect(tickRuntime.executorForHostName).toBe(executorForHostName);
@@ -491,6 +514,7 @@ describe('orchestrator tick commands', () => {
     const cases: Array<readonly unknown[]> = [
       ['ticks', 'list', '--since', 'not-a-time'],
       ['ticks', 'list', '--since', '2026-02-30T00:00:00Z'],
+      ['ticks', 'list', '--since', '0999-12-31T23:59:59Z'],
       ['tick'],
       ['ticks', 'show'],
       ['tick', '--once', null],
