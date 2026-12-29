@@ -1,7 +1,7 @@
 /**
  * Runs the intent, tree, dependency and done checks of one brief, asks `decideBriefAdmission` for the one verdict and
- * stores one record per (digest, base). A stored verdict other than `unknown` is returned as it is. The request is
- * read once, through `snapshotPlainData`. A check that throws or cannot be read is `unknown`, never `ready`. It
+ * stores one record per (digest, base). A stored verdict other than `unknown` is returned as it is, except that a
+ * stored `ready` is checked against the merged orders again and gives way to `done-evidence`. The request is read once, through `snapshotPlainData`. A check that throws or cannot be read is `unknown`, never `ready`. It
  * starts no model and echoes no input text.
  */
 
@@ -174,7 +174,7 @@ interface CommitSeen {
   /** Whether the tree check read its entries; false when a stored record answered before it ran. */
   treeChecked: boolean;
   treeEntries: readonly BriefTreeEntry[];
-  /** The answer of `mergedFinding` once `decide` asked for it; undefined when it was not asked. */
+  /** The answer of `mergedFinding` once the admission asked for it; undefined when it was not asked. */
   merged?: readonly string[] | null;
 }
 
@@ -370,16 +370,7 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       if (found.record.verdict !== 'ready') {
         return stored(found.record);
       }
-      const recheck = await this.storedReadyRecheck(request, seen);
-      if (recheck === 'unknown') {
-        return Object.freeze({ ...unknown('check-unknown'), digest, base: request.baseCommit });
-      }
-      if (recheck === 'ready') {
-        return stored(found.record);
-      }
-      const decision = await this.decide(request, seen);
-      const built = buildAdmissionRecord({ digest, base: request.baseCommit, ...decision }, this.deps.isProxy);
-      return built.ok ? stored(built.record) : INVALID;
+      return this.recheckReady(request, found.record, seen);
     }
     const decision = await this.decide(request, seen);
     const built = buildAdmissionRecord({ digest, base: request.baseCommit, ...decision }, this.deps.isProxy);
@@ -392,26 +383,22 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     return this.keep(built.record);
   }
 
-  /** A stored ready record is rechecked against merged history before it is returned. */
-  private async storedReadyRecheck(
+  /** A stored `ready` record stands unless a merged order carries its unit id; an unreadable answer changes no record. */
+  private async recheckReady(
     request: AdmitBriefRequest,
+    record: BriefAdmissionRecord,
     seen: CommitSeen,
-  ): Promise<'ready' | 'refused' | 'unknown'> {
-    const id = unitIdOf(request.dispatch);
-    if (id === null) {
-      return 'ready';
+  ): Promise<AdmitBriefResult> {
+    const { digest, base } = record;
+    const verdict = await this.mergedVerdict(request, seen);
+    if (verdict === 'ready') {
+      return stored(record);
     }
-    let merged: readonly string[] | null = null;
-    try {
-      merged = await this.mergedFinding(request.repositoryPath, request.baseCommit, id);
-    } catch {
-      merged = null;
+    if (verdict === 'unknown') {
+      return Object.freeze({ ...unknown('check-unknown'), digest, base });
     }
-    seen.merged = merged;
-    if (merged === null) {
-      return 'unknown';
-    }
-    return merged.length > 0 ? 'refused' : 'ready';
+    const built = buildAdmissionRecord({ digest, base, verdict, reason: 'check-done' }, this.deps.isProxy);
+    return built.ok ? this.keep(built.record) : INVALID;
   }
 
   private async keep(record: BriefAdmissionRecord): Promise<AdmitBriefResult> {
@@ -441,24 +428,25 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
   /** The done check settles from the merged order only when the done evidence is ready and the base was read. */
   private async doneVerdict(request: AdmitBriefRequest, seen: CommitSeen): Promise<AdmissionVerdict> {
     const answer = await this.deps.doneEvidence.execute({ workOrderId: request.workOrderId });
-    if (answer.verdict !== 'ready' || seen.commitUnreadable) {
-      return answer.verdict;
-    }
+    return answer.verdict !== 'ready' || seen.commitUnreadable ? answer.verdict : this.mergedVerdict(request, seen);
+  }
+
+  /** `done-evidence` when a merged order carries the unit id, `unknown` when that cannot be read, else `ready`. */
+  private async mergedVerdict(
+    request: AdmitBriefRequest,
+    seen: CommitSeen,
+  ): Promise<'ready' | 'done-evidence' | 'unknown'> {
     const id = unitIdOf(request.dispatch);
     if (id === null) {
-      return answer.verdict;
+      return 'ready';
     }
     let merged: readonly string[] | null;
-    if (seen.merged !== undefined) {
-      merged = seen.merged;
-    } else {
-      try {
-        merged = await this.mergedFinding(request.repositoryPath, request.baseCommit, id);
-      } catch {
-        merged = null;
-      }
-      seen.merged = merged;
+    try {
+      merged = await this.mergedFinding(request.repositoryPath, request.baseCommit, id);
+    } catch {
+      merged = null;
     }
+    seen.merged = merged;
     if (merged === null) {
       return 'unknown';
     }

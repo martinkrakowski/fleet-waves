@@ -532,18 +532,22 @@ describe('AdmitBriefUseCase work on base', () => {
     });
     expect(mergedUnitOrder).toHaveBeenCalledTimes(2);
     expect(await recordsOf(store)).toEqual([
-      { digest: first.digest, base: BASE, verdict: 'ready', reason: 'admitted' },
+      { digest: first.digest, base: BASE, verdict: 'done-evidence', reason: 'check-done' },
     ]);
+    expect(await useCase.execute(idOnly)).toEqual(second);
   });
 
   it('answers unknown when a stored ready record cannot be rechecked', async () => {
-    for (const answer of ['missing', 'unreadable'] as const) {
+    for (const answer of ['missing', 'unreadable', 'thrown'] as const) {
       const mergedUnitOrder = vi.fn(async (): Promise<PinnedMergedOrderRead> => ({ status: 'read', order: null }));
       const read: PinnedCommitReadPort = { ...commitRead(), mergedUnitOrder };
-      const { useCase } = setup({ commitRead: read });
-      expect(await useCase.execute(idOnly)).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+      const { useCase, store } = setup({ commitRead: read });
+      const first = await useCase.execute(idOnly);
+      expect(first).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
       if (answer === 'missing') {
         read.mergedUnitOrder = undefined;
+      } else if (answer === 'thrown') {
+        mergedUnitOrder.mockRejectedValue(new Error('git failed'));
       } else {
         mergedUnitOrder.mockResolvedValue({ status: 'unreadable' });
       }
@@ -553,6 +557,7 @@ describe('AdmitBriefUseCase work on base', () => {
         reason: 'check-unknown',
         warnings: ['work-on-base-check-unreadable'],
       });
+      expect(await recordsOf(store)).toEqual([{ digest: first.digest, base: BASE, verdict: 'ready', reason: 'admitted' }]);
     }
   });
 
