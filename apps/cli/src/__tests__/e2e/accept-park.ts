@@ -33,6 +33,20 @@ export interface DrivePassesOptions {
   readonly formatExhausted: (passes: number, elapsedMs: number) => Promise<string> | string;
 }
 
+function assertDriveBounds(maxPasses: number, pauseMs: number): void {
+  if (!Number.isInteger(maxPasses) || maxPasses < 0) {
+    throw new RangeError(`maxPasses must be a non-negative integer, got ${String(maxPasses)}`);
+  }
+  if (!Number.isFinite(pauseMs) || pauseMs < 0) {
+    throw new RangeError(`pauseMs must be a non-negative finite number, got ${String(pauseMs)}`);
+  }
+}
+
+function elapsedSince(clock: DriveClock, startedAtMs: number): number {
+  const rawElapsed = clock.nowMs() - startedAtMs;
+  return Number.isFinite(rawElapsed) && rawElapsed >= 0 ? rawElapsed : 0;
+}
+
 /** Drive conductor passes until `isDone` holds, bounded by `maxPasses` rather than wall-clock time. */
 export async function drivePasses(options: DrivePassesOptions): Promise<number> {
   const {
@@ -44,12 +58,7 @@ export async function drivePasses(options: DrivePassesOptions): Promise<number> 
     afterPass,
     formatExhausted,
   } = options;
-  if (!Number.isInteger(maxPasses) || maxPasses < 0) {
-    throw new RangeError(`maxPasses must be a non-negative integer, got ${String(maxPasses)}`);
-  }
-  if (!Number.isFinite(pauseMs) || pauseMs < 0) {
-    throw new RangeError(`pauseMs must be a non-negative finite number, got ${String(pauseMs)}`);
-  }
+  assertDriveBounds(maxPasses, pauseMs);
   const startedAtMs = clock.nowMs();
   let passes = 0;
   for (;;) {
@@ -57,9 +66,7 @@ export async function drivePasses(options: DrivePassesOptions): Promise<number> 
       return passes;
     }
     if (passes >= maxPasses) {
-      const rawElapsed = clock.nowMs() - startedAtMs;
-      const elapsedMs = Number.isFinite(rawElapsed) && rawElapsed >= 0 ? rawElapsed : 0;
-      throw new Error(await formatExhausted(passes, elapsedMs));
+      throw new Error(await formatExhausted(passes, elapsedSince(clock, startedAtMs)));
     }
     const pass = await runPass();
     if (pass.code !== 0) {
