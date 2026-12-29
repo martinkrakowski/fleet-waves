@@ -201,6 +201,7 @@ describe('orchestrator tick commands', () => {
     expect(JSON.parse(answer.stdout)).toEqual({
       tickId: ID_A,
       outcome: 'proposed',
+      journal: 'written',
       proposals: 2,
       accepted: 1,
       seatId: 'seat-a',
@@ -211,6 +212,25 @@ describe('orchestrator tick commands', () => {
     expect(build).toHaveBeenCalledTimes(1);
     expect(read).toHaveBeenCalledWith(built);
     expect(execute).toHaveBeenCalledWith({ mode: 'shadow', input: snapshotOf() });
+  });
+
+  it('reports a failed journal write and exits 1', async () => {
+    const execute = vi.fn(async () => tickSummary({ journal: 'failed' }));
+    const runtime = runtimeOf(installationOf());
+    const answer = await run(['tick', '--once', '--mode', 'shadow', '--json'], runtime, {
+      stateDir,
+      now: () => NOW,
+      buildOrchestratorTick: async () => fakeWiring(execute),
+      readTickInput: async () => snapshotOf(),
+    });
+
+    expect(answer.code).toBe(1);
+    expect(answer.stderr).toBe('');
+    expect(JSON.parse(answer.stdout)).toMatchObject({
+      tickId: ID_A,
+      outcome: 'proposed',
+      journal: 'failed',
+    });
   });
 
   it('refuses to tick when the block resolves to off', async () => {
@@ -413,12 +433,15 @@ describe('orchestrator tick commands', () => {
     const runtime = runtimeOf(installationOf());
     const cases: Array<readonly unknown[]> = [
       ['ticks', 'list', '--since', 'not-a-time'],
+      ['ticks', 'list', '--since', '2026-02-30T00:00:00Z'],
       ['tick'],
       ['ticks', 'show'],
       ['tick', '--once', null],
       ['ticks', 'list', '--limit', 5],
       ['ticks', 'list', '--since', { value: NOW }],
       ['tick', '--once', '--mode', 'active'],
+      ['tick', '--once=false'],
+      ['tick', '--json=false', '--once'],
     ];
     for (const argv of cases) {
       const answer = await run(argv, runtime, { stateDir });

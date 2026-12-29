@@ -195,6 +195,25 @@ function parseTickArguments(argv: readonly string[], io: CliIo): DecodedResult<T
   return { ok: true, value: decoded.value as TickArguments };
 }
 
+function isValidZonedInstant(value: string): boolean {
+  if (!Number.isFinite(Date.parse(value))) return false;
+  const match =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/.exec(value);
+  if (match === null) return false;
+  const [year, month, day, hour, minute, second] = match.slice(1).map(Number);
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  date.setUTCHours(0, 0, 0, 0);
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day &&
+    hour! <= 23 &&
+    minute! <= 59 &&
+    second! <= 59
+  );
+}
+
 function parseTicksListArguments(argv: readonly string[], io: CliIo): DecodedResult<TicksListArguments> | null {
   if (!validTokenedInput(argv)) return { ok: false };
   const flags = parseFlags(
@@ -206,7 +225,7 @@ function parseTicksListArguments(argv: readonly string[], io: CliIo): DecodedRes
   const decoded = TICKS_LIST_ARGUMENTS_CODEC.decode(flagRecord(flags, ['json']));
   if (!decoded.ok) return { ok: false };
   const value = decoded.value as TicksListArguments;
-  if (value.since !== undefined && !Number.isFinite(Date.parse(value.since))) {
+  if (value.since !== undefined && !isValidZonedInstant(value.since)) {
     return { ok: false };
   }
   return { ok: true, value };
@@ -284,6 +303,7 @@ function tickSummaryOf(result: RunOrchestratorTickResult): Record<string, unknow
   return {
     tickId: result.tickId,
     outcome: result.outcome,
+    journal: result.journal,
     proposals: result.proposals,
     accepted: result.accepted,
     seatId: result.seatId,
@@ -325,7 +345,7 @@ export async function orchestratorTickCommand(
     const input: OrchestratorSnapshotInput | undefined = await read(built);
     const result = await built.useCase.execute({ mode: 'shadow', input });
     printJson(io, tickSummaryOf(result));
-    return result.outcome === 'failed' ? 1 : 0;
+    return result.outcome === 'failed' || result.journal === 'failed' ? 1 : 0;
   } catch {
     return unknown(io, 'tick-failed');
   }

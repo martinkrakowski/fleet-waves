@@ -467,6 +467,10 @@ function parseFlagToken(
     io.stderr(`Repeated flag: --${name}\n`);
     return null;
   }
+  if (isBoolean && equals !== -1) {
+    io.stderr(`--${name} takes no value\n`);
+    return null;
+  }
   let value = 'true';
   let consumed = index;
   if (!isBoolean) {
