@@ -342,7 +342,8 @@ async function journalCollected(
 /**
  * Whether `headCommit` belongs to a `diff-too-large` result that was parked and
  * then resumed in this run: a `result` with `reasonCode: 'diff-too-large'`,
- * followed by a `conduct` into `parked` before any later `collected` result.
+ * directly followed by a `conduct` into `parked`. The journal does not say why a run parked, so a
+ * `collected` result or any other state in between means the park was not the size park.
  * The result's step key gives the attempt ordinal whose recorded head is the
  * candidate. A null ordinal or a missing attempt record proves nothing.
  */
@@ -362,11 +363,11 @@ function wasOversizeHeadResumed(
       pendingOrdinal = null;
       continue;
     }
-    if (entry.kind !== 'conduct' || entry.state !== 'parked' || pendingOrdinal === null) {
+    if (entry.kind !== 'conduct' || pendingOrdinal === null) {
       continue;
     }
     const head = attemptRecords[pendingOrdinal - 1]?.artifacts?.headCommit ?? null;
-    if (head === headCommit) {
+    if (entry.state === 'parked' && head === headCommit) {
       return true;
     }
     pendingOrdinal = null;
