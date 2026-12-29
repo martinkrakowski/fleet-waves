@@ -80,11 +80,17 @@ function parseRecords(bytes: Buffer): Records | null {
   return records;
 }
 
+/** The first decision stays, except that `ready` gives way to `done-evidence`: work found merged is never admitted again. */
+function keepsHeld(held: BriefAdmissionRecord, next: BriefAdmissionRecord): boolean {
+  return next.verdict === 'unknown'
+    || (held.verdict !== 'unknown' && !(held.verdict === 'ready' && next.verdict === 'done-evidence'));
+}
+
 /** The record the key holds after `next`, and whether the map changed. */
 function merge(records: Records, next: BriefAdmissionRecord): BriefAdmissionSaveResult & { readonly changed: boolean } {
   const key = keyOf(next.digest, next.base);
   const held = records.get(key);
-  if (held !== undefined && (held.verdict !== 'unknown' || next.verdict === 'unknown')) {
+  if (held !== undefined && keepsHeld(held, next)) {
     return { status: 'stored', record: held, changed: false };
   }
   if (held === undefined && records.size >= MAX_RECORDS) {
