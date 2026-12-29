@@ -19,6 +19,7 @@ import {
   type BoardLaneCard,
   type BoardOwnerItemFact,
   type BoardQuestionFact,
+  type AttemptRecord,
   type LanePlanRecord,
   type MergeRecordRecord,
   type ProjectProfileView,
@@ -50,6 +51,7 @@ interface FixtureOptions {
   readonly links?: readonly PullRequestLinkRecord[];
   readonly merges?: readonly MergeRecordRecord[];
   readonly workOrders?: readonly WorkOrderRecord[];
+  readonly attempts?: readonly AttemptRecord[];
   readonly ownerItems?: readonly BoardOwnerItemFact[];
   readonly questions?: readonly BoardQuestionFact[];
   readonly failDeclarations?: boolean;
@@ -164,7 +166,7 @@ function fixture(options: FixtureOptions = {}): {
       listWorkOrdersByProject: async () => track(options.workOrders ?? []),
     },
     attempts: {
-      listAllAttempts: async () => track([]),
+      listAllAttempts: async () => track(options.attempts ?? []),
     },
     executionJournal: {
       listActiveReservations: async () => track([]),
@@ -283,6 +285,34 @@ async function fullBoardLane(options: FixtureOptions, key: string): Promise<Boar
   const card = result.board.lanes.find((lane) => lane.key === key);
   if (card === undefined) throw new Error('no card ' + key);
   return card;
+}
+
+/**
+ * A lightweight stored attempt that `mapAttemptToFact` still accepts: only
+ * the keys the mapper reads, so a test may build tens of thousands of them
+ * without paying for a full record each time.
+ */
+function stubAttempt(id: string, workOrderId: string): AttemptRecord {
+  return {
+    id,
+    workOrderId,
+    kind: 'initial',
+    fixNumber: 0,
+    state: 'collected',
+    briefDigest: null,
+    createdAtIso: EARLIER,
+    updatedAtIso: NOW,
+  } as unknown as AttemptRecord;
+}
+
+/**
+ * Attempts where only the last names `lastWorkOrderId`; every earlier one
+ * names a work order no store holds, so none of them can start a lane.
+ */
+function attemptsWhereLastNames(count: number, lastWorkOrderId: string): readonly AttemptRecord[] {
+  return Array.from({ length: count }, (_, index) =>
+    stubAttempt('att-' + String(index + 1), index === count - 1 ? lastWorkOrderId : 'wo-absent-' + String(index)),
+  );
 }
 
 describe('ReadFeatureProgressUseCase', () => {
@@ -733,5 +763,36 @@ describe('ReadFeatureProgressUseCase', () => {
       outcome: 'rejected',
       reason: 'hostile-facts',
     });
-  });
+  }, 30_000);
+
+  it('reads feature progress cleanly above 8192 attempts and refuses past the raised bound', async () => {
+    // Only the last of the 9,000 attempts names the work order of lane A1,
+    // so the lane counts as in-flight only when every attempt survived the
+    // gather and the derivation: one unmappable attempt would drop the whole
+    // attempts source and leave the lane queued while the outcome stays read.
+    const startedOrder = workOrder('wo-started', PROJECT_A, PLAN_A, 'A1', 'implementing');
+    const read = (count: number): Promise<ReadFeatureProgressResult> =>
+      new ReadFeatureProgressUseCase(fixture({
+        profiles: [profile(PROJECT_A, REPO_A)],
+        plans: [plan(PROJECT_A, PLAN_A, { id: 'alpha', title: 'Alpha' }, ['A1'])],
+        workOrders: [startedOrder],
+        attempts: attemptsWhereLastNames(count, startedOrder.id),
+      }).deps).readFeatureProgress({
+        nowIso: NOW,
+        projectIds: [PROJECT_A],
+      });
+    const aboveEightThousand = await read(9000);
+    expect(aboveEightThousand.outcome).toBe('read');
+    if (aboveEightThousand.outcome !== 'read') return;
+    expect(sourceReading(aboveEightThousand.progress, 'attempts').status).toBe('read');
+    expect(aboveEightThousand.progress.featureSets[0]).toMatchObject({
+      featureSetId: 'alpha',
+      status: 'ready',
+      counts: { merged: 0, inFlight: 1, parked: 0, queued: 0, excluded: 0, rollup: 0, totalCounted: 1 },
+    });
+    expect(await read(FEATURE_PROGRESS_LIMITS.maxArrayLength + 1)).toEqual({
+      outcome: 'rejected',
+      reason: 'hostile-facts',
+    });
+  }, 30_000);
 });
