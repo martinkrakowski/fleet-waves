@@ -30,6 +30,7 @@ const TRAIN_STATUS_MAX_BYTES = 64 * 1024;
 const RELEASE_RESULT_MAX_BYTES = 1024;
 /** The exact key set of the release result file; anything else is refused. */
 const RELEASE_RESULT_KEYS: readonly string[] = ['at', 'outcome', 'consecutiveFailures'];
+const RESERVED_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 
 /** Paths, flags, directories and the clock; no environment variable is read. */
 export interface OwnerAlertLivenessOptions {
@@ -51,6 +52,21 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** True when any object in the parsed value carries a reserved key. */
+function hasReservedKey(value: unknown): boolean {
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (typeof current !== 'object' || current === null) continue;
+    for (const key of Object.keys(current)) {
+      if (RESERVED_KEYS.has(key)) return true;
+      const child: unknown = Reflect.get(current, key);
+      if (typeof child === 'object' && child !== null) stack.push(child);
+    }
+  }
+  return false;
+}
+
 /**
  * Bounded, link-free read of a small JSON file: opened with
  * `O_NOFOLLOW | O_NONBLOCK`, regular files only, at most `maxBytes` bytes.
@@ -67,9 +83,14 @@ async function readBoundedJson(path: string, maxBytes: number): Promise<ReadOk |
     const stat = await handle.stat();
     if (!stat.isFile()) return { ok: false };
     const buffer = Buffer.alloc(maxBytes + 1);
-    const { bytesRead } = await handle.read(buffer, 0, maxBytes + 1, 0);
-    if (bytesRead > maxBytes) return { ok: false };
-    return { ok: true, value: JSON.parse(buffer.subarray(0, bytesRead).toString('utf8')) };
+    let total = 0;
+    while (total <= maxBytes) {
+      const { bytesRead } = await handle.read(buffer, total, maxBytes + 1 - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > maxBytes) return { ok: false };
+    return { ok: true, value: JSON.parse(buffer.subarray(0, total).toString('utf8')) };
   } catch {
     return { ok: false };
   } finally {
@@ -128,7 +149,7 @@ async function readTrainTick(
   nowMs: number,
 ): Promise<{ readonly atIso?: string; readonly unreadable: boolean }> {
   const file = await readBoundedJson(statusFile, TRAIN_STATUS_MAX_BYTES);
-  if (!file.ok || !isPlainObject(file.value)) return { unreadable: true };
+  if (!file.ok || !isPlainObject(file.value) || hasReservedKey(file.value)) return { unreadable: true };
   const at: unknown = file.value['at'];
   if (!isUsableInstant(at, nowMs)) return { unreadable: true };
   return { atIso: at, unreadable: false };
@@ -144,7 +165,7 @@ async function readReleaseFailures(
   nowMs: number,
 ): Promise<{ readonly failures?: number; readonly unreadable: boolean }> {
   const file = await readBoundedJson(releaseResultFile, RELEASE_RESULT_MAX_BYTES);
-  if (!file.ok || !isPlainObject(file.value)) return { unreadable: true };
+  if (!file.ok || !isPlainObject(file.value) || hasReservedKey(file.value)) return { unreadable: true };
   const keys = Object.keys(file.value);
   if (keys.length !== RELEASE_RESULT_KEYS.length || !RELEASE_RESULT_KEYS.every((key) => keys.includes(key))) {
     return { unreadable: true };
@@ -174,7 +195,7 @@ async function readAgyActivity(
   } catch {
     return { unreadable: true };
   }
-  if (stat.isSymbolicLink()) return { unreadable: true };
+  if (stat.isSymbolicLink() || !stat.isFile()) return { unreadable: true };
   const mtimeMs: number = stat.mtimeMs;
   if (!Number.isFinite(mtimeMs) || mtimeMs > nowMs + FUTURE_TOLERANCE_MS) return { unreadable: true };
   return { atIso: new Date(mtimeMs).toISOString(), unreadable: false };
