@@ -31,7 +31,8 @@ import {
  * Two doubles on `node:fs/promises`, both off until a test turns them on, so every other test in this file uses the
  * real module. The first one fails the flush of a directory that is opened for reading; the second one swaps a file
  * for another one when the file is closed for the first time, which is the moment between the reading of an entry
- * and the removal of an expired one.
+ * and the removal of an expired one. The third one ends the process right after a file was moved aside, which is the
+ * moment between the moving of a file and the looking at it again.
  */
 const doubles = vi.hoisted(() => ({
   /** The directory whose flush fails, or nothing when no flush fails. */
@@ -40,6 +41,8 @@ const doubles = vi.hoisted(() => ({
   failedFlushes: 0,
   /** The swaps to run on a close of their file. */
   swaps: [] as Array<{ path: string; done: boolean; run: () => Promise<void>; atClose?: number; closes?: number }>,
+  /** The moves after which the process ends. */
+  endAfterMove: [] as Array<{ path: string; done: boolean; atMove?: number; moves?: number }>,
 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -71,6 +74,19 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       };
       return handle;
     },
+    rename: async (...args: Parameters<typeof actual.rename>) => {
+      await actual.rename(...args);
+      const source = String(args[0]);
+      for (const end of doubles.endAfterMove) {
+        if (!end.done && end.path === source) {
+          end.moves = (end.moves ?? 0) + 1;
+          if (end.moves === (end.atMove ?? 1)) {
+            end.done = true;
+            throw new Error('the process ended after the file was moved');
+          }
+        }
+      }
+    },
   };
 });
 
@@ -85,6 +101,7 @@ beforeEach(async () => {
   doubles.failFlushPath = undefined;
   doubles.failedFlushes = 0;
   doubles.swaps = [];
+  doubles.endAfterMove = [];
 });
 
 afterEach(async () => {
@@ -443,6 +460,46 @@ describe('start result outbox', () => {
     expect(JSON.parse(await readFile(entryPath('job-fresh'), 'utf8'))).toEqual(entryOf('job-fresh', 10 * DAY));
     await expect(other.list()).resolves.toEqual([entryOf('job-fresh', 10 * DAY)]);
     await expect(filesIn()).resolves.toEqual([entryName('job-fresh')]);
+  });
+
+  it('puts back an answer that was moved aside before the process ended', async () => {
+    const expiredAt = 10 * DAY - DAY - 1;
+    await writeRaw(entryName('job-fresh'), textOf('job-fresh', expiredAt));
+    const other = createStartResultOutbox({ directory: outboxDir(), now: () => 10 * DAY });
+    doubles.swaps.push({
+      path: entryPath('job-fresh'),
+      done: false,
+      atClose: 2,
+      run: async () => {
+        await other.list();
+        await other.put(input('job-fresh'));
+      },
+    });
+    // The first move is the removal of the expired answer; the second one moves the fresh answer aside.
+    doubles.endAfterMove.push({ path: entryPath('job-fresh'), done: false, atMove: 2 });
+    const stale = createStartResultOutbox({ directory: outboxDir(), now: () => 10 * DAY });
+    await expect(stale.list()).resolves.toEqual([]);
+    await expect(lstat(entryPath('job-fresh'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect((await filesIn()).filter((name) => name.startsWith('.aside-'))).toHaveLength(1);
+    const restarted = createStartResultOutbox({ directory: outboxDir(), now: () => 10 * DAY });
+    await expect(restarted.list()).resolves.toEqual([entryOf('job-fresh', 10 * DAY)]);
+    await expect(filesIn()).resolves.toEqual([entryName('job-fresh')]);
+  });
+
+  it('answers exists for a job whose answer was moved aside and left behind', async () => {
+    await writeRaw(`.aside-${'d'.repeat(24)}`, textOf('job-fresh', 10 * DAY));
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 10 * DAY });
+    await expect(outbox.put(input('job-fresh'))).resolves.toEqual({ state: 'exists', dropped: 0 });
+    await expect(filesIn()).resolves.toEqual([entryName('job-fresh')]);
+    await expect(outbox.list()).resolves.toEqual([entryOf('job-fresh', 10 * DAY)]);
+  });
+
+  it('removes an expired answer that was moved aside', async () => {
+    const expiredAt = 10 * DAY - DAY - 1;
+    await writeRaw(`.aside-${'e'.repeat(24)}`, textOf('job-old', expiredAt));
+    const outbox = createStartResultOutbox({ directory: outboxDir(), now: () => 10 * DAY });
+    await expect(outbox.list()).resolves.toEqual([]);
+    await expect(filesIn()).resolves.toEqual([]);
   });
 
   it('waits for a start in progress and for nothing else', async () => {

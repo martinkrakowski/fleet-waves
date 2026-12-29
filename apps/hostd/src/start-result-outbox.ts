@@ -114,6 +114,7 @@ const CONFLICT_NAME = /^[0-9a-f]{64}\.conflict$/;
 /** How long the answer of a start waits for its entry; a store that takes longer goes on by itself. */
 const PUT_WAIT_MS = 5_000;
 const TEMP_NAME = /^\.tmp-[0-9a-f]{24}$/;
+const ASIDE_NAME = /^\.aside-[0-9a-f]{24}$/;
 const OPEN_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const START_INDEX = /^(?:0|[1-9][0-9]{0,15})$/;
 
@@ -378,6 +379,9 @@ export function createStartResultOutbox({
 
   const newTempPath = (): string => path.join(directory, `.tmp-${randomBytes(12).toString('hex')}`);
 
+  /** The name of a file that was moved aside to be looked at again; the outbox knows these names. */
+  const newAsidePath = (): string => path.join(directory, `.aside-${randomBytes(12).toString('hex')}`);
+
   /**
    * Whether the file under the job's name is no answer of this job, so that nobody could ever deliver it. A file that
    * cannot be read at this moment may be one, and stays.
@@ -424,7 +428,43 @@ export function createStartResultOutbox({
     return 'stored';
   };
 
+  /**
+   * Puts a file that was moved aside back under its name, unless another file is already there; a link never
+   * replaces a file, so an entry stored in the meantime stays. It answers whether the file is back under its name.
+   */
+  const restoreMoved = async (filePath: string, movedPath: string): Promise<boolean> => {
+    try {
+      await link(movedPath, filePath);
+    } catch {
+      return false;
+    }
+    await removeFile(movedPath);
+    return true;
+  };
+
+  /**
+   * Puts back the answers that were moved aside and left there by a process that ended in between: an answer that is
+   * not expired goes back under the name of its job, and an expired one goes, because it was being removed. A file
+   * whose name is taken stays where it is and is looked at again later.
+   */
+  const recoverAside = async (current: number): Promise<void> => {
+    for (const name of (await readNames()).filter((candidate) => ASIDE_NAME.test(candidate))) {
+      const asidePath = path.join(directory, name);
+      const read = await readEntryFile(asidePath);
+      if (!read.ok || current - read.value.at > ENTRY_TTL_MS) {
+        await removeFile(asidePath);
+        continue;
+      }
+      const target = entryPath(read.value.jobId);
+      if (await restoreMoved(target, asidePath)) continue;
+      // The name is taken: the file stays, unless the file under that name is this very file.
+      const taken = await lstat(target).catch(() => undefined);
+      if (taken !== undefined && taken.dev === read.dev && taken.ino === read.ino) await removeFile(asidePath);
+    }
+  };
+
   const put = async (input: StartResultInput): Promise<PutAnswer> => {
+    await recoverAside(now());
     try {
       const state = await store(input);
       return { state, dropped: state === 'stored' ? await pruneEntries(input.jobId) : 0 };
@@ -434,29 +474,17 @@ export function createStartResultOutbox({
   };
 
   /**
-   * Puts a file that was moved aside back under its name, unless another file is already there; a link never
-   * replaces a file, so an entry stored in the meantime stays.
-   */
-  const restoreMoved = async (filePath: string, movedPath: string): Promise<void> => {
-    try {
-      await link(movedPath, filePath);
-    } catch {
-      return;
-    }
-    await removeFile(movedPath);
-  };
-
-  /**
    * Unlinks an expired entry only when the file under its name is still the one that was read: the file is moved to
-   * a private name first and checked again there, so a file that was replaced or rewritten is put back under its
-   * name and stays where it is.
+   * a name of its own first and checked again there, so a file that was replaced or rewritten is put back under its
+   * name and stays where it is. The name it is moved to is one the outbox knows, so an answer that is left there by a
+   * process that ended in between is put back under its name later.
    */
   const removeExpired = async (filePath: string, loaded: LoadedEntry): Promise<void> => {
     const confirming = await readEntryFile(filePath);
     if (!confirming.ok) return;
     if (confirming.dev !== loaded.dev || confirming.ino !== loaded.ino) return;
     if (!sameEntry(confirming.value, loaded.value)) return;
-    const movedPath = newTempPath();
+    const movedPath = newAsidePath();
     try {
       await rename(filePath, movedPath);
     } catch {
@@ -473,6 +501,7 @@ export function createStartResultOutbox({
   const list = async (): Promise<readonly StartResultEntry[]> => {
     const current = now();
     await removeStaleTemps(current);
+    await recoverAside(current);
     const kept: StartResultEntry[] = [];
     for (const loaded of await loadEntries()) {
       // An expired entry that cannot be removed is still not listed.
