@@ -26,6 +26,7 @@
  */
 
 import type { AttemptRecord } from '../../domain/execution-records.js';
+import { resumedFixHeadOf } from '../../domain/stopped-attempt.js';
 import type { AttemptRepositoryPort } from '../ports/out/AttemptRepositoryPort.out-port.js';
 import type { ExecutionJournalPort } from '../ports/out/ExecutionJournalPort.out-port.js';
 import type { WorkspacePort } from '../ports/out/WorkspacePort.out-port.js';
@@ -84,17 +85,6 @@ async function appendEditOnlyJournalEntry(
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
-}
-
-const RESUMED_HEAD_PATTERN = /^[0-9a-f]{40}$/;
-
-/** A valid 40-hex resumed head on a fix attempt, or null for an absent or malformed one. */
-function resumedFixHeadOf(attempt: AttemptRecord): string | null {
-  if (attempt.kind !== 'fix') {
-    return null;
-  }
-  const head: unknown = attempt.resumedFromHead;
-  return typeof head === 'string' && RESUMED_HEAD_PATTERN.test(head) ? head : null;
 }
 
 /**

@@ -17,7 +17,8 @@ import type { DispatchAttemptRequest } from '../../../ports/in/DispatchAttemptPo
 import { simpleDeterministicHexDigest } from '../../PrepareBriefPackageUseCase.use-case.js';
 import { DispatchAttemptUseCase } from '../../DispatchAttemptUseCase.use-case.js';
 import { CommitEditOnlyAttemptUseCase } from '../../CommitEditOnlyAttemptUseCase.use-case.js';
-import { checkFixPriorSettled } from '../../PrepareFixAttemptUseCase.use-case.js';
+import { PrepareFixAttemptUseCase, checkFixPriorSettled } from '../../PrepareFixAttemptUseCase.use-case.js';
+import type { AttemptRepositoryPort } from '../../../ports/out/AttemptRepositoryPort.out-port.js';
 
 const BASE = '0'.repeat(40);
 const RESUMED_HEAD = 'a'.repeat(40);
@@ -70,6 +71,38 @@ function dispatchRequest(): DispatchAttemptRequest {
     timeLimitSeconds: 3600,
     nowIso: NOW,
   } as DispatchAttemptRequest;
+}
+
+/** Prepares the next fix attempt through the real use case and returns the record it saved. */
+async function prepareReplacement(
+  seeds: readonly AttemptRecord[],
+  priorAttemptId: string,
+  fixAttemptId: string,
+): Promise<AttemptRecord> {
+  const byId = new Map(seeds.map((record) => [record.id, record]));
+  const attemptRepo: Partial<AttemptRepositoryPort> = {
+    async saveAttempt(record) {
+      byId.set(record.id, record);
+    },
+    async findAttemptById(id) {
+      return byId.get(id) ?? null;
+    },
+    async listAttemptsByWorkOrder() {
+      return [...byId.values()];
+    },
+  };
+  const useCase = new PrepareFixAttemptUseCase({ attemptRepo: attemptRepo as AttemptRepositoryPort });
+  const answer = await useCase.prepareFixAttempt({
+    fixAttemptId,
+    workOrderId: 'wo-1',
+    priorAttemptId,
+    numberedFixes: ['1. example fix'],
+    briefDigest: DIGEST,
+    briefPackagePath: '.lane/brief.md',
+    nowIso: NOW,
+  });
+  expect(answer).not.toMatchObject({ outcome: 'refused' });
+  return byId.get(fixAttemptId)!;
 }
 
 function makeDispatchSetup(
@@ -415,17 +448,36 @@ describe('resumed fix dispatch on its resumed head', () => {
   });
 
   it('dispatches a replacement fix attempt on the resumed head after a cancelled prior', async () => {
-    const setup = makeDispatchSetup([
-      attempt({ id: 'attempt-cancelled-prior', state: 'cancelled', resumedFromHead: undefined, worktreePath: EARLIER_WORKTREE }),
-      attempt({ id: 'attempt-replacement', priorAttemptId: 'attempt-cancelled-prior', state: 'intent-recorded' }),
-    ], RESUMED_HEAD, 'attempt-replacement');
-    const result = await setup.useCase.dispatchAttempt({
-      ...dispatchRequest(),
-      attemptId: 'attempt-replacement',
+    const first = attempt({ id: 'attempt-first', state: 'cancelled' });
+    const second = await prepareReplacement([first], 'attempt-first', 'attempt-second');
+    expect(second).toMatchObject({ priorAttemptId: 'attempt-first', resumedFromHead: RESUMED_HEAD });
+    // A second replacement keeps the same start.
+    const cancelledSecond: AttemptRecord = { ...second, state: 'cancelled' };
+    const third = await prepareReplacement([first, cancelledSecond], 'attempt-second', 'attempt-third');
+
+    for (const seeds of [[first, second], [first, cancelledSecond, third]]) {
+      const replacement = seeds.at(-1)!;
+      const setup = makeDispatchSetup(seeds, RESUMED_HEAD, replacement.id);
+      const result = await setup.useCase.dispatchAttempt({ ...dispatchRequest(), attemptId: replacement.id });
+      expect(result).toMatchObject({ outcome: 'started', sessionId: 'session-resumed' });
+      expect(setup.inspections).toEqual([{ worktreePath: WORKTREE, baseCommit: RESUMED_HEAD }]);
+      expect(setup.started).toEqual([replacement.id]);
+      expect(attemptStartHead(replacement, seeds)).toBe(RESUMED_HEAD);
+    }
+  });
+
+  it('gives a replacement no resumed head when its prior sealed one or never had one', async () => {
+    const sealed = attempt({
+      id: 'attempt-first',
+      state: 'collected',
+      artifacts: { headCommit: OTHER_HEAD, commitsSinceBase: [OTHER_HEAD], collectedArtifactPaths: [], notes: 'present' },
     });
-    expect(result).toMatchObject({ outcome: 'started', sessionId: 'session-resumed' });
-    expect(setup.inspections).toEqual([{ worktreePath: WORKTREE, baseCommit: RESUMED_HEAD }]);
-    expect(setup.started).toEqual(['attempt-replacement']);
+    const afterSealed = await prepareReplacement([sealed], 'attempt-first', 'attempt-second');
+    expect(Object.hasOwn(afterSealed, 'resumedFromHead')).toBe(false);
+    const initial = attempt({ id: 'attempt-first', kind: 'initial', fixNumber: 0, state: 'cancelled' });
+    delete (initial as { resumedFromHead?: string }).resumedFromHead;
+    const afterInitial = await prepareReplacement([initial], 'attempt-first', 'attempt-second');
+    expect(Object.hasOwn(afterInitial, 'resumedFromHead')).toBe(false);
   });
 
   it('commits an edit-only resumed fix attempt on its resumed head', async () => {

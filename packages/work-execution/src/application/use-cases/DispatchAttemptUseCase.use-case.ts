@@ -39,6 +39,7 @@ import type { StopReasonValue } from '../../domain/value-objects/StopReason.vo.j
 import { isSameModelFamily, underlyingModelFamily } from '@fleet/evidence-and-acceptance';
 import { simpleDeterministicHexDigest } from './PrepareBriefPackageUseCase.use-case.js';
 import { checkFixPriorSettled } from './PrepareFixAttemptUseCase.use-case.js';
+import { resumedFixHeadOf } from '../../domain/stopped-attempt.js';
 import {
   FIX_NON_BLOCKING_SIBLING_STATES,
   attemptStateLabel,
@@ -386,17 +387,6 @@ function startGuardChecks(
   }
 }
 
-const RESUMED_HEAD_PATTERN = /^[0-9a-f]{40}$/;
-
-/** A valid 40-hex resumed head on a fix attempt, or null for an absent or malformed one. */
-function resumedFixHeadOf(attempt: AttemptRecord): string | null {
-  if (attempt.kind !== 'fix') {
-    return null;
-  }
-  const head: unknown = attempt.resumedFromHead;
-  return typeof head === 'string' && RESUMED_HEAD_PATTERN.test(head) ? head : null;
-}
-
 /**
  * A round-0 resumed fix has no prior; live siblings on the work order and ended siblings on the
  * same worktree still block, while ended siblings of an earlier stopped run on another worktree do not.
@@ -404,7 +394,6 @@ function resumedFixHeadOf(attempt: AttemptRecord): string | null {
 async function checkResumedFixSiblings(
   attemptRepo: AttemptRepositoryPort,
   fix: AttemptRecord,
-  worktreePath: string,
 ): Promise<string | null> {
   const siblings = await attemptRepo.listAttemptsByWorkOrder(fix.workOrderId);
   if (!Array.isArray(siblings)) {
@@ -414,7 +403,7 @@ async function checkResumedFixSiblings(
     if (
       a.id === fix.id ||
       FIX_NON_BLOCKING_SIBLING_STATES.includes(a.state) ||
-      (a.state === 'ended' && a.worktreePath !== worktreePath)
+      (a.state === 'ended' && fix.worktreePath !== '' && a.worktreePath !== fix.worktreePath)
     ) {
       continue;
     }
@@ -1508,11 +1497,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     const deps = this.deps!;
     const resumedHead = resumedFixHeadOf(recordedAttempt);
     if (recordedAttempt.priorAttemptId === null && resumedHead !== null) {
-      const siblingRefusal = await checkResumedFixSiblings(
-        deps.attemptRepo,
-        recordedAttempt,
-        request.worktreePath,
-      );
+      const siblingRefusal = await checkResumedFixSiblings(deps.attemptRepo, recordedAttempt);
       if (siblingRefusal !== null) {
         return { refusal: siblingRefusal };
       }
@@ -1524,7 +1509,7 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
         fixAttemptId: recordedAttempt.id,
         workOrderId: recordedAttempt.workOrderId,
         priorAttemptId: recordedAttempt.priorAttemptId,
-        worktreePath: request.worktreePath,
+        worktreePath: recordedAttempt.worktreePath,
       },
       { runRepo: deps.runRepo, runJournal: deps.runJournal },
     );
@@ -1539,11 +1524,9 @@ export class DispatchAttemptUseCase implements DispatchAttemptPort {
     if (prior?.state === 'collected' && priorHead === null) {
       return { refusal: `Prior attempt ${prior.id} is collected but has no sealed head commit` };
     }
-    let head = priorHead;
-    if (head === null && prior?.state === 'cancelled') {
-      head = resumedHead;
-    }
-    if (head !== null) {
+    const sealedPrior = prior?.state === 'collected' || prior?.state === 'cancelled';
+    const head = priorHead === null ? resumedHead : priorHead;
+    if (head !== null && (sealedPrior || priorHead === null)) {
       return { expectedCheckout: head, dispatchedOnPriorHead: true };
     }
     return { expectedCheckout: request.baseCommit, dispatchedOnPriorHead: false };

@@ -9,7 +9,7 @@ const MAX_LINEAGE = 64;
 const RESUMED_HEAD_PATTERN = /^[0-9a-f]{40}$/;
 
 /** A valid 40-hex resumed head on a fix attempt, or null for an absent or malformed one. */
-function resumedFixHeadOf(attempt: AttemptRecord): string | null {
+export function resumedFixHeadOf(attempt: AttemptRecord): string | null {
   if (attempt.kind !== 'fix') {
     return null;
   }

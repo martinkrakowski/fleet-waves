@@ -12,6 +12,7 @@
  */
 
 import type { AttemptRecord, RunnerKind } from '../../domain/execution-records.js';
+import { resumedFixHeadOf } from '../../domain/stopped-attempt.js';
 import { parseSeatTool, runnerHasHostName } from '../../domain/execution-records.js';
 import { historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
 import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
@@ -520,6 +521,8 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
     if (!next.ok) {
       return { outcome: 'refused', reason: next.reason };
     }
+    // A replacement of a resumed attempt that sealed no head starts where that attempt started.
+    const inheritedHead = prior.artifacts === null ? resumedFixHeadOf(prior) : null;
     const record: AttemptRecord = {
       id: fixAttemptId,
       workOrderId: request.workOrderId,
@@ -536,6 +539,7 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       completionReceipt: null,
       artifacts: null,
       ...(priorRunner !== undefined ? { runner: priorRunner } : {}),
+      ...(inheritedHead !== null ? { resumedFromHead: inheritedHead } : {}),
       ...seatFields,
       createdAtIso: nowIso,
       updatedAtIso: nowIso,
