@@ -47,10 +47,18 @@ import type {
   RegisterOrAdoptSessionResult,
   StoredOrchestratorSession,
 } from '@fleet/operator-coordination';
-import { readBoundedDenseArray } from '@fleet/work-execution';
+import type { FleetInstallation } from '@fleet/installation';
+import { readBoundedDenseArray, type OrchestratorSnapshotInput } from '@fleet/work-execution';
 
 import { CliUsageError, parseDurationOption } from './commands/payload.js';
+import type { FleetCliRuntime } from './composition.js';
 import type { CliIo } from './index.js';
+import { orchestratorTickCommand, orchestratorTicksCommand } from './orchestrator-tick.js';
+import type {
+  OrchestratorTickOptions,
+  OrchestratorTickRuntime,
+  OrchestratorTickWiring,
+} from './orchestrator-tick-wiring.js';
 import { newUlid } from './ulid.js';
 
 export interface OrchestratorCliOptions {
@@ -66,30 +74,53 @@ export interface OrchestratorCliOptions {
   readonly hostName?: string;
   /** Retire `attach` when standard input closes. */
   readonly attachStdinClose?: boolean;
+  /** Durable state directory of the orchestrator tick commands. */
+  readonly stateDir?: string;
+  /** Replaces the wiring builder for tests; production uses `buildOrchestratorTick`. */
+  readonly buildOrchestratorTick?: (
+    runtime: OrchestratorTickRuntime,
+    options: OrchestratorTickOptions,
+  ) => Promise<OrchestratorTickWiring | undefined>;
+  /** Replaces the snapshot reader for tests; production uses `readTickInput`. */
+  readonly readTickInput?: (
+    tick: OrchestratorTickWiring | undefined,
+  ) => Promise<OrchestratorSnapshotInput | undefined>;
 }
 
-/** What a runtime must offer: the composed coordination root, read as unknown data. */
+/** What a runtime must offer: the coordination root read as unknown data, plus tick sources. */
 export interface OrchestratorRuntimeLike {
   readonly coordination?: unknown;
+  readonly installation?: FleetInstallation;
+  readonly execution?: Pick<
+    FleetCliRuntime['execution'],
+    'executionJournal' | 'forgeRead' | 'executorForHostName'
+  >;
 }
 
 export const ORCHESTRATOR_HELP = `Usage: fleet-v2 orchestrator status [--status active|retired] [--json]
        fleet-v2 orchestrator pending [--project <id>] [--kind <kind>] [--format json|hook] [--limit <1..1000>]
        fleet-v2 orchestrator attach --kind <cli> [--model <m>] [--host <h>] [--project <id>]... [--claim <kind>]... [--interval <dur>] [--max <dur>] [--once]
+       fleet-v2 orchestrator tick --once [--mode shadow] [--json]
+       fleet-v2 orchestrator ticks list [--since <iso>] [--limit <n>] [--json]
+       fleet-v2 orchestrator ticks show <tick-id> [--json]
 
 status lists registered orchestrator sessions with derived attached and
 attentive flags. pending lists queued, non-expired web requests; --format hook
 prints one labelled data line only when at least one request is queued. attach
 runs a foreground sidecar: it registers a session, renews its lease, polls for
 queued requests, records each successful poll, prints a labelled data line for
-each newly queued request and retires the session on exit.
+each newly queued request and retires the session on exit. tick runs one
+read-only shadow tick with the resolved policy chain and prints its summary;
+ticks list and ticks show read the tick journal.
 
   --kind <cli>       attach: claude-code, agy, opencode, codex, conductor or other
   --claim <kind>     attach: a request kind to claim, repeatable (default dispatch-attempt)
   --interval <dur>   attach: poll interval with a unit (ms, s, m), at most 60s (default 30s)
   --max <dur>        attach: stop after this long
-  --once             attach: one heartbeat and poll cycle, then retire
-  --limit <n>        pending: at most n requests (1..1000, default 100)
+  --once             attach: one heartbeat and poll cycle, then retire; tick: run one tick
+  --limit <n>        pending: at most n requests (1..1000, default 100); ticks list: 1..100
+  --mode <mode>      tick: shadow only; act is refused
+  --since <iso>      ticks list: only ticks started at or after this instant
 
 Exit codes: 0 completed, 1 refused or unknown, 2 usage error.`;
 
@@ -365,19 +396,25 @@ export function orchestratorHelpRequested(argv: readonly string[]): boolean {
   return argv.length > 0 && (argv[0] === 'help' || argv.includes('--help') || argv.includes('-h'));
 }
 
-interface FlagSpec {
+export interface FlagSpec {
   /** Flags that take one value. */
   readonly values: readonly string[];
   /** Value flags that may repeat. */
   readonly repeatable: readonly string[];
   /** Flags that take no value. */
   readonly booleans: readonly string[];
+  /** Names of the positional arguments, in order; a bare token fills the next one. */
+  readonly positionals?: readonly string[];
 }
 
 /**
  * A closed flag reader: a flag outside the spec, a repeated non-repeatable
  * flag, a missing value or a bare positional is a usage error (one stderr
  * line, null). Cost: one pass over `argv`.
+ *
+ * The refusal messages are fixed: they name a flag of the spec, never the
+ * command text, so an operand or an unknown flag name (which may be a
+ * credential an operator pasted) never reaches the log.
  */
 interface ParsedFlagValue {
   readonly value: string;
@@ -420,18 +457,22 @@ function parseFlagToken(
 ): number | null {
   const token = argv[index]!;
   if (!token.startsWith('--')) {
-    io.stderr(`Unexpected argument: ${token}\n`);
+    io.stderr('Unexpected argument\n');
     return null;
   }
   const equals = token.indexOf('=');
   const name = equals === -1 ? token.slice(2) : token.slice(2, equals);
   const isBoolean = spec.booleans.includes(name);
   if (!isBoolean && !spec.values.includes(name)) {
-    io.stderr(`Unknown flag: --${name}\n`);
+    io.stderr('Unknown flag\n');
     return null;
   }
   if (out.has(name) && !spec.repeatable.includes(name)) {
     io.stderr(`Repeated flag: --${name}\n`);
+    return null;
+  }
+  if (isBoolean && equals !== -1) {
+    io.stderr(`--${name} takes no value\n`);
     return null;
   }
   let value = 'true';
@@ -446,13 +487,26 @@ function parseFlagToken(
   return consumed;
 }
 
-function parseFlags(
+export function parseFlags(
   argv: readonly string[],
   spec: FlagSpec,
   io: CliIo,
 ): Map<string, string[]> | null {
   const out = new Map<string, string[]>();
+  const positionalNames = spec.positionals ?? [];
+  let positionalIndex = 0;
   for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index]!;
+    if (!token.startsWith('--')) {
+      const name = positionalNames[positionalIndex];
+      if (name === undefined) {
+        io.stderr('Unexpected argument\n');
+        return null;
+      }
+      out.set(name, [token]);
+      positionalIndex += 1;
+      continue;
+    }
     const consumed = parseFlagToken(argv, index, spec, out, io);
     if (consumed === null) return null;
     index = consumed;
@@ -1055,6 +1109,10 @@ export async function orchestratorCommand(
   runtime: OrchestratorRuntimeLike | undefined,
   options: OrchestratorCliOptions = {},
 ): Promise<number> {
+  if (!Array.isArray(argv) || !argv.every((token) => typeof token === 'string')) {
+    io.stderr(`Invalid orchestrator arguments\n${ORCHESTRATOR_HELP}\n`);
+    return 2;
+  }
   const subcommand = argv[0];
   const rest = argv.slice(1);
   switch (subcommand) {
@@ -1064,6 +1122,10 @@ export async function orchestratorCommand(
       return pendingCommand(rest, io, runtime, options);
     case 'attach':
       return attachCommand(rest, io, runtime, options);
+    case 'tick':
+      return orchestratorTickCommand(rest, io, runtime, options);
+    case 'ticks':
+      return orchestratorTicksCommand(rest, io, runtime, options);
     default:
       io.stderr(`${ORCHESTRATOR_HELP}\n`);
       return 2;
