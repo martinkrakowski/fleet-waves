@@ -144,6 +144,34 @@ const ATTEMPT_RECORD: AttemptRecord = {
   updatedAtIso: NOW,
 };
 
+/**
+ * A lightweight stored attempt that `mapAttemptToFact` still accepts: only
+ * the keys the mapper reads, so a test may build tens of thousands of them
+ * without paying for a full record each time.
+ */
+function stubAttempt(id: string, workOrderId: string): AttemptRecord {
+  return {
+    id,
+    workOrderId,
+    kind: 'initial',
+    fixNumber: 0,
+    state: 'collected',
+    briefDigest: null,
+    createdAtIso: EARLIER,
+    updatedAtIso: NOW,
+  } as unknown as AttemptRecord;
+}
+
+/**
+ * Attempts where only the last names `lastWorkOrderId`; every earlier one
+ * names a work order no store holds, so none of them can start a lane.
+ */
+function attemptsWhereLastNames(count: number, lastWorkOrderId: string): readonly AttemptRecord[] {
+  return Array.from({ length: count }, (_, index) =>
+    stubAttempt('att-' + String(index + 1), index === count - 1 ? lastWorkOrderId : 'wo-absent-' + String(index)),
+  );
+}
+
 const RUN_RECORD: LaneRunRecord = {
   version: 1,
   runId: 'run-1',
@@ -853,6 +881,31 @@ describe('ReadWorkBoardUseCase', () => {
     );
     expect(readingOf(facts.sources, 'attention')).toMatchObject({ status: 'not-read', reason: 'unavailable' });
   });
+
+  it('reads work board cleanly with more than 8192 stored attempts', async () => {
+    // No links, runs or declarations are configured for lane A1, so the last
+    // of the 9,000 attempts is the lane's only starter: the card shows as
+    // started and in flight only when every attempt survived the gather.
+    const deps = completeDeps();
+    const useCase = new ReadWorkBoardUseCase({
+      ...deps,
+      plans: { ...deps.plans, listPullRequestLinks: async () => [] },
+      attempts: { listAllAttempts: async () => attemptsWhereLastNames(9000, 'wo-1') },
+      runs: { list: async () => [] },
+      declarations: { list: async () => [] },
+      merges: { listMergeRecords: async () => [] },
+      nowIso: () => NOW,
+    });
+    const result = await useCase.readWorkBoard({ slotBudget: 4 });
+    expect(result.outcome).toBe('read');
+    if (result.outcome !== 'read') return;
+    expect(readingOf(result.board.sources, 'attempts').status).toBe('read');
+    const card = result.board.lanes.find((lane) => lane.key === `${PROJECT_ID}/${PLAN_ID}/A1`);
+    expect(card, 'expected the lane card of A1').toBeDefined();
+    expect(card?.started).toBe(true);
+    expect(card?.placement).toBe('in-flight');
+    expect(card?.workOrderIds).toEqual(['wo-1']);
+  }, 30_000);
 });
 
 describe('ReadWorkBoardUseCase over a long question history', () => {
