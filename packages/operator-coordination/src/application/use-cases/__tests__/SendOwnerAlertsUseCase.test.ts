@@ -229,6 +229,49 @@ describe('SendOwnerAlertsUseCase', () => {  it('returns disabled without calling
     expect(store.state.lastFailureCode).toBe('timeout');
     expect(JSON.stringify(store.state)).not.toContain('private transport detail');
   });
+  it('resets the failure count between messages after a success', async () => {
+    const plan = twoPlan();
+    const { useCase, store, delivery, attention } = setup({
+      state: storeState({
+        planState: TWO_STATE, consecutiveSendFailures: 2,
+        lastFailureAtIso: at(NOON, -11), lastFailureCode: 'timeout',
+      }),
+      signals: { outcome: 'ok', signals: TWO_SIGNALS },
+    });
+    delivery.answers.push(
+      { outcome: 'delivered' },
+      { outcome: 'unavailable', reason: 'hidden', code: 'server-error' },
+    );
+    expect(await useCase.execute(req())).toEqual(done(1, 1));
+    expect(delivery.attempts.map((m) => m.body)).toEqual(plan.messages.map((m) => m.text));
+    expect(store.state.consecutiveSendFailures).toBe(1);
+    expect(store.state.lastFailureCode).toBe('server-error');
+    expect(attention.raised).toEqual([]);
+  });
+  it('does not clear a failure item written after this tick succeeded', async () => {
+    const { useCase, store, signals, delivery, attention } = setup({
+      state: storeState({ consecutiveSendFailures: 0, lastFailureCode: 'timeout' }),
+      signals: { outcome: 'ok', signals: { creditLow: true } },
+    });
+    store.onSave = (expectedRevision, nextState) => {
+      const isSuccessRecord = nextState.pendingClaim === null &&
+        nextState.lastSuccessAtIso === NOON && nextState.lastFailureCode === 'timeout';
+      if (!isSuccessRecord) return undefined;
+      const overlap = storeState({
+        ...nextState, consecutiveSendFailures: 3,
+        lastFailureCode: 'server-error', lastFailureAtIso: at(NOON, 1),
+      });
+      store.seed(overlap, expectedRevision + 2);
+      attention.raised.push('demo:server-error:3');
+      return { outcome: 'saved', revision: expectedRevision + 1 };
+    };
+    expect(await useCase.execute(req())).toEqual(done(1));
+    expect(delivery.attempts).toHaveLength(1);
+    expect(signals.calls).toEqual([NOON]);
+    expect(attention.cleared).toEqual([]);
+    expect(store.state.consecutiveSendFailures).toBe(3);
+    expect(store.state.lastFailureCode).toBe('server-error');
+  });
   it('waits 5, 10, 20, 40 and then 60 minutes after failed sends', async () => {
     for (const [index, wait] of [5, 10, 20, 40, 60].entries()) {
       const { useCase, store, delivery } = setup({

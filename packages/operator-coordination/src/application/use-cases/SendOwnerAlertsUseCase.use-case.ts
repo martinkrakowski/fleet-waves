@@ -206,7 +206,7 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
         dirty = true;
         continue;
       }
-      const step = await this.deliverOne(request, tick, index, revision, sent > 0);
+      const step = await this.deliverOne(request, tick, index, revision, state, sent > 0);
       if (step.kind === 'conflict') return { kind: 'conflict' };
       if (step.kind === 'stop') return { kind: 'outcome', outcome: { outcome: 'refused', reason: step.reason } };
       if (step.kind === 'outcome') return step;
@@ -229,17 +229,17 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
     return { kind: 'outcome', outcome: { outcome: 'completed', sent, failed, waiting: 'none' } };
   }
   private async deliverOne(request: SendOwnerAlertsRequest, tick: PreparedTick, index: number,
-    revision: number, hasSentBefore: boolean): Promise<DeliveryStep> {
+    revision: number, state: OwnerAlertStoreState, hasSentBefore: boolean): Promise<DeliveryStep> {
     const message = tick.plan.messages[index];
     const claimId = claimIdFor(tick, message);
     const claim: OwnerAlertPendingClaim = {
       claimId, kind: message.kind, topics: message.topics, claimedAtIso: request.nowIso };
     const claimed = await this.claimSave(revision,
-      this.composeState(tick.state, tick.plan, index, claim), claimId, hasSentBefore);
+      this.composeState(state, tick.plan, index, claim), claimId, hasSentBefore);
     if (claimed.kind !== 'saved') return claimed;
     const answer = await this.send(message);
-    const failures = tick.state.consecutiveSendFailures + 1;
-    const recordState = this.recordState(tick, request, index, answer, failures);
+    const failures = state.consecutiveSendFailures + 1;
+    const recordState = this.recordState(tick, request, state, index, answer, failures);
     const record = await this.saveRecord(claimed.revision, claimId, recordState);
     if (!record.ok) return { kind: 'stop', reason: record.reason };
     if (answer.outcome !== 'delivered') {
@@ -271,19 +271,18 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
       return { outcome: 'unavailable', reason: 'delivery-failed' };
     }
   }
-  private recordState(tick: PreparedTick, request: SendOwnerAlertsRequest, index: number,
-    answer: OwnerNotificationDeliveryOutcome, failures: number): OwnerAlertStoreState {
-    const base = tick.state;
+  private recordState(tick: PreparedTick, request: SendOwnerAlertsRequest, state: OwnerAlertStoreState,
+    index: number, answer: OwnerNotificationDeliveryOutcome, failures: number): OwnerAlertStoreState {
     const counted = answer.outcome === 'delivered' ? index + 1 : index;
-    const planState = planStateForSentMessages(base.planState, tick.plan.nextState,
+    const planState = planStateForSentMessages(state.planState, tick.plan.nextState,
       tick.plan.messages.slice(counted));
     if (answer.outcome === 'delivered') {
-      return { ...base, planState, pendingClaim: null, consecutiveSendFailures: 0,
+      return { ...state, planState, pendingClaim: null, consecutiveSendFailures: 0,
         lastSuccessAtIso: request.nowIso };
     }
     const code = answer.outcome === 'unavailable' && isDeliveryFailureCode(answer.code)
       ? answer.code : DEFAULT_FAILURE_CODE;
-    return { ...base, planState, pendingClaim: null, consecutiveSendFailures: failures,
+    return { ...state, planState, pendingClaim: null, consecutiveSendFailures: failures,
       lastFailureAtIso: request.nowIso, lastFailureCode: code };
   }
   private async saveRecord(revision: number, claimId: string, nextState: OwnerAlertStoreState): Promise<
@@ -311,8 +310,28 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
     if (this.deps.attention === undefined || state.consecutiveSendFailures !== 0 || state.lastFailureCode === null) {
       return;
     }
+    const current = await this.safeRead();
+    if (current.outcome !== 'ok' || current.revision !== revision ||
+        current.state.consecutiveSendFailures !== 0 ||
+        current.state.lastFailureCode !== state.lastFailureCode) {
+      return;
+    }
     try { await this.deps.attention.clearFailure(request.projectId); }
     catch { return; }
-    await this.safeSave(revision, { ...state, lastFailureCode: null });
+    const saved = await this.safeSave(revision, { ...state, lastFailureCode: null });
+    if (saved.outcome === 'conflict') await this.restoreFailureItem(request);
+  }
+  /** An overlapping failure write after a stale clear must keep its attention item. */
+  private async restoreFailureItem(request: SendOwnerAlertsRequest): Promise<void> {
+    if (this.deps.attention === undefined) return;
+    const current = await this.safeRead();
+    if (current.outcome !== 'ok' || current.state.consecutiveSendFailures < 3 ||
+        current.state.lastFailureCode === null) {
+      return;
+    }
+    try {
+      await this.deps.attention.raiseFailure(request.projectId, current.state.lastFailureCode,
+        current.state.consecutiveSendFailures);
+    } catch { /* An attention failure never changes the delivery outcome. */ }
   }
 }
