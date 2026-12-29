@@ -64,7 +64,9 @@ async function makeOcmRunStub(options: { usageFails?: boolean } = {}): Promise<s
   const stub = path.join(dir, "ocm-run");
   const usage =
     options.usageFails === true
-      ? 'echo "usage read failed" >&2\nexit 1'
+      ? // The stop reads the messages to confirm the end; only the usage read (--all-messages) fails.
+        `[ "$3" = --all-messages ] || { printf '%s\\n' '${SESSION_BODY}' '${FIRST_PAGE}'; exit 0; }\n` +
+        'echo "usage read failed" >&2\nexit 1'
       : [
           `printf '%s\\n' '${SESSION_BODY}'`,
           `printf '%s\\n' '${FIRST_PAGE}'`,
