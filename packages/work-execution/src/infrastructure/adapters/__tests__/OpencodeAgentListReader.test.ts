@@ -82,6 +82,20 @@ async function refusalOf(call: Promise<unknown>): Promise<Error> {
   throw new Error('the read was expected to refuse');
 }
 
+/** A sentinel that wins the race when the read has not answered within the bound. */
+function pendingSentinel(ms: number): { readonly promise: Promise<string>; readonly cancel: () => void } {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const promise = new Promise<string>((resolve) => {
+    timer = setTimeout(() => resolve('the read was still pending'), ms);
+  });
+  return {
+    promise,
+    cancel: () => {
+      if (timer !== undefined) clearTimeout(timer);
+    },
+  };
+}
+
 describe('the host-side agent list reader', () => {
   it('sends GET /api/agent to loopback remotePort for local and remotePort+1 for ssh with directory header', async () => {
     const local = recorder(agentListAnswer);
@@ -152,6 +166,48 @@ describe('the host-side agent list reader', () => {
     }
 
     expect(recorded.requests).toHaveLength(2);
+  });
+
+  it('refuses a blocked auth file read within the budget and sends no request', async () => {
+    const recorded = recorder(agentListAnswer);
+    const host: OpencodeOrchestratorHost = { transport: 'local', remotePort: 4166, authFile: '/etc/opencode/server-auth.env' };
+    // A file on a host that does not answer: the read never settles.
+    const blocked = new Promise<string>(() => undefined);
+    const reader = readerFor({
+      fetchImpl: recorded.fetchImpl,
+      host,
+      timeoutMs: 50,
+      readAuthFile: () => blocked,
+    });
+    const sentinel = pendingSentinel(2_000);
+    const outcome = await Promise.race([
+      refusalOf(reader(SCRATCH_DIR)).then((error) => error.message),
+      sentinel.promise,
+    ]);
+    sentinel.cancel();
+
+    expect(outcome).toBe('opencode auth file unreadable');
+    expect(recorded.requests).toHaveLength(0);
+  });
+
+  it('refuses an auth file read that outlives the budget and sends no request', async () => {
+    const recorded = recorder(agentListAnswer);
+    const host: OpencodeOrchestratorHost = { transport: 'local', remotePort: 4166, authFile: '/etc/opencode/server-auth.env' };
+    // A file that answers, but only after the budget of the whole call is spent.
+    const slow = new Promise<string>((resolve) => {
+      setTimeout(() => resolve(`${PASSWORD_KEY}=lane-credential\n`), 200);
+    });
+    const reader = readerFor({
+      fetchImpl: recorded.fetchImpl,
+      host,
+      timeoutMs: 50,
+      readAuthFile: () => slow,
+    });
+
+    const error = await refusalOf(reader(SCRATCH_DIR));
+
+    expect(error.message).toBe('opencode auth file unreadable');
+    expect(recorded.requests).toHaveLength(0);
   });
 
   it('refuses invalid ports and scratch directories before sending any request', async () => {

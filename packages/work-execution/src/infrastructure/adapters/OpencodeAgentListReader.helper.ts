@@ -7,6 +7,11 @@
  * for an ssh host, the port `bin/ocm-run` forwards — so no host name, no
  * operator-supplied URL and no credential ever reaches a command line. Every
  * failure is a fixed, secret-free error, and the auth file is read per call.
+ *
+ * One read has one budget, and it starts before the auth file is read: the
+ * read of the file, the request and the reading of the answer share it, so a
+ * file that blocks cannot keep the call (and the scratch lease it holds) past
+ * the deadline the caller gave.
  */
 
 import { open } from 'node:fs/promises';
@@ -15,7 +20,7 @@ import type {
   OpencodeAgentListReader,
   OpencodeOrchestratorHost,
 } from './OpencodeOrchestratorModelAdapter.adapter.js';
-import { scratchDirectoryRefusal } from './OrchestratorModelDeadline.helper.js';
+import { runWithinDeadline, scratchDirectoryRefusal } from './OrchestratorModelDeadline.helper.js';
 
 /** The most bytes one agent-list answer may hold, declared length and streamed bytes alike. */
 export const MAX_AGENT_LIST_RESPONSE_BYTES = 1024 * 1024;
@@ -56,7 +61,10 @@ export interface OpencodeAgentListReaderOptions {
 interface ReadPlan {
   readonly url: string;
   readonly scratchDir: string;
-  readonly timeoutMs: number;
+  /** The end of the call's budget; the auth file read and the request share it. */
+  readonly deadlineMs: number;
+  /** The signal of the request; it aborts when the call's budget is spent. */
+  readonly signal: AbortSignal;
   readonly authFile: string | null;
   readonly fetchImpl: typeof fetch;
   readonly readAuthFile: (path: string) => Promise<string>;
@@ -127,11 +135,18 @@ function parseAuthFile(text: string): { readonly user: string; readonly secret: 
   return { user, secret };
 }
 
-/** The basic-auth credential of one call; it never leaves this scope. */
+/**
+ * The basic-auth credential of one call; it never leaves this scope. The read
+ * of the file shares the call's budget: a file that blocks is abandoned when
+ * the budget is spent, so the call answers within its deadline instead of
+ * holding the caller's scratch lease past it.
+ */
 async function readCredential(plan: ReadPlan, authFile: string): Promise<string> {
   let text: string;
   try {
-    text = await plan.readAuthFile(authFile);
+    const read = await runWithinDeadline(plan.deadlineMs, () => plan.readAuthFile(authFile));
+    if (read.kind === 'expired') throw new Error(AUTH_UNREADABLE);
+    text = read.value;
   } catch {
     throw new Error(AUTH_UNREADABLE);
   }
@@ -187,7 +202,9 @@ async function readBoundedBody(response: Response): Promise<string> {
  * One read of the agent list: the decoded body, or a fixed refusal. The body
  * is an agent list when it is a bare list, or an envelope that holds exactly
  * `data` (an array) and, at most, `location`; any other own key is refused,
- * the reserved ones included.
+ * the reserved ones included. The auth file read, the request and the reading
+ * of the answer share the call's budget: a step that outlives it is abandoned
+ * and the call refuses.
  */
 async function readAgentList(plan: ReadPlan): Promise<unknown> {
   const headers: Record<string, string> = {
@@ -199,14 +216,20 @@ async function readAgentList(plan: ReadPlan): Promise<unknown> {
   }
   let response: Response;
   try {
-    response = await plan.fetchImpl(plan.url, {
-      method: 'GET',
-      headers,
-      signal: AbortSignal.timeout(plan.timeoutMs),
-      // Never follow a redirect: the address is the loopback one, so a 3xx is a
-      // failure of this request, not a new destination to ask.
-      redirect: 'error',
-    });
+    // The request shares the budget with the auth file read: a budget spent
+    // there leaves none here, and then no request is sent at all.
+    const sent = await runWithinDeadline(plan.deadlineMs, () =>
+      plan.fetchImpl(plan.url, {
+        method: 'GET',
+        headers,
+        signal: plan.signal,
+        // Never follow a redirect: the address is the loopback one, so a 3xx is a
+        // failure of this request, not a new destination to ask.
+        redirect: 'error',
+      }),
+    );
+    if (sent.kind === 'expired') throw new Error(REQUEST_FAILED);
+    response = sent.value;
   } catch {
     throw new Error(REQUEST_FAILED);
   }
@@ -214,7 +237,12 @@ async function readAgentList(plan: ReadPlan): Promise<unknown> {
     await response.body?.cancel().catch(() => undefined);
     throw new Error(REQUEST_FAILED);
   }
-  const text = await readBoundedBody(response);
+  const answer = await runWithinDeadline(plan.deadlineMs, () => readBoundedBody(response));
+  if (answer.kind === 'expired') {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(REQUEST_FAILED);
+  }
+  const text = answer.value;
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -239,7 +267,8 @@ async function readAgentList(plan: ReadPlan): Promise<unknown> {
  * never throws; the reader it returns rejects with a fixed error when the
  * options, the auth file, the request or the answer are unusable. The
  * transport, the port, the budget and the scratch directory are checked on
- * every call, before any file is read and before any request is sent.
+ * every call, before any file is read and before any request is sent, and the
+ * budget starts there: it covers the auth file read as well as the request.
  */
 export function createOpencodeAgentListReader(
   options: OpencodeAgentListReaderOptions,
@@ -258,10 +287,14 @@ export function createOpencodeAgentListReader(
     const authFile = host['authFile'];
     const fetchImpl = source['fetchImpl'];
     const readAuthFile = source['readAuthFile'];
+    // The budget of the whole call starts here, before the auth file is read,
+    // so the read of the file and the request share it.
+    const deadlineMs = Date.now() + timeoutMs;
     return readAgentList({
       url: `http://127.0.0.1:${port}${AGENT_LIST_PATH}`,
       scratchDir,
-      timeoutMs,
+      deadlineMs,
+      signal: AbortSignal.timeout(timeoutMs),
       authFile: typeof authFile === 'string' && authFile.trim() !== '' ? authFile.trim() : null,
       fetchImpl: typeof fetchImpl === 'function' ? (fetchImpl as typeof fetch) : fetch,
       readAuthFile:
