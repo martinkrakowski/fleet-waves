@@ -232,6 +232,8 @@ export interface InvariantSnapshot {
       readonly role: string;
       readonly steps: number;
       readonly usable: number;
+      /** Deliberately inactive seats counted in `steps`; absent means 0. */
+      readonly inactive?: number;
       readonly unavailable: readonly { readonly seatId: string; readonly reason: string }[];
     }[]
   >;
@@ -773,7 +775,14 @@ function inv11(p: unknown, t: Thresholds): Outcome {
 /** Chain roles, seat ids and reason codes are fixed tokens; anything else is refused as malformed. */
 const CHAIN_ROLE_TOKEN = /^[a-z][a-z-]{0,31}$/;
 const SEAT_ID_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
-const SEAT_REASONS: readonly string[] = ["unknown-seat", "unhealthy", "no-provider", "unreadable"];
+const SEAT_REASONS: readonly string[] = [
+  "unknown-seat",
+  "unhealthy",
+  "no-provider",
+  "unreadable",
+  "inactive",
+  "agent-unsupported",
+];
 
 function inv12(p: unknown): Outcome {
   if (!Array.isArray(p)) return MALFORMED;
@@ -784,6 +793,7 @@ function inv12(p: unknown): Outcome {
     const steps = own(raw, "steps");
     const usable = own(raw, "usable");
     const unavailable = own(raw, "unavailable");
+    const inactive = own(raw, "inactive");
     if (
       typeof role !== "string" ||
       !CHAIN_ROLE_TOKEN.test(role) ||
@@ -794,8 +804,13 @@ function inv12(p: unknown): Outcome {
     ) {
       return MALFORMED;
     }
-    // The counts must agree: every step is either usable or named as unavailable.
-    if ((unavailable as unknown[]).length !== steps - usable) return MALFORMED;
+    let inactiveCount = 0;
+    if (inactive !== undefined) {
+      if (!isNonNegInt(inactive)) return MALFORMED;
+      inactiveCount = inactive;
+    }
+    // The counts must agree: every step is usable, deliberately inactive, or named as unavailable.
+    if (usable + (unavailable as unknown[]).length + inactiveCount !== steps) return MALFORMED;
     const names: string[] = [];
     for (const entry of unavailable as unknown[]) {
       if (!isRec(entry)) return MALFORMED;
