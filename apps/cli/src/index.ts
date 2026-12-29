@@ -68,6 +68,7 @@ import { hostdCommand, hostdHelpRequested, HOSTD_HELP } from './hostd.js';
 import { configCheckCommand, configCheckHelpRequested, CONFIG_CHECK_HELP } from './config-check.js';
 import { runnersCommand, runnersHelpRequested, RUNNERS_HELP, type RunnersCliOptions } from './runners.js';
 import { sentinelCommand, sentinelHelpRequested, SENTINEL_HELP, type SentinelCliOptions } from './sentinel.js';
+import { alertsCommand, alertsHelpRequested, ALERTS_HELP, type AlertsCliOptions } from './alerts.js';
 import { optimizerCommand, optimizerHelpRequested, OPTIMIZER_HELP, type OptimizerCliOptions } from './optimizer.js';
 import { daemonCommand, daemonHelpRequested, DAEMON_HELP, type DaemonCliOptions } from './daemon.js';
 import { telemetryCommand, type TelemetryCliOptions } from './telemetry.js';
@@ -1286,6 +1287,7 @@ Commands:
   conductor watch <runId>
   daemon tick|status|pause|resume
   sentinel invariants [--json] [--doctor]
+  alerts tick|status|test [--json]
   optimizer plan [--json]
   runners list|doctor [--json]
   hostd render-config --host <name>
@@ -1462,6 +1464,7 @@ export async function runCli(
   todoOptions?: TodoCliOptions,
   setupOptions?: SetupCliOptions,
   trialOptions?: TrialCliOptions,
+  alertsOptions?: AlertsCliOptions,
 ): Promise<number> {
   try {
     const { stateDir, restArgv } = extractStateDirOption(
@@ -1608,6 +1611,18 @@ export async function runCli(
       return await sentinelCommand(restArgv.slice(1), io, {
         ...sentinelOptions,
         stateDir: sentinelOptions?.stateDir ?? stateDir,
+      });
+    }
+    // The alerts group composes only the alert state store, attention store and ntfy adapter;
+    // it never composes the runtime or takes the conductor driver lock.
+    if (group === 'alerts') {
+      if (alertsHelpRequested(restArgv.slice(1))) {
+        io.stdout(`${ALERTS_HELP}\n`);
+        return 0;
+      }
+      return await alertsCommand(restArgv.slice(1), io, {
+        ...alertsOptions,
+        stateDir: alertsOptions?.stateDir ?? stateDir,
       });
     }
     // The runners group reads the runner registry file and `GET /v1/runners`; it never composes the runtime or loads the installation.
