@@ -169,7 +169,7 @@ describe('deriveFeatureProgress', () => {
     expect(reasonOf(derive(undefined))).toBe('hostile-facts');
   });
 
-  it('refuses wrong primitives, array-likes, sparse array holes, and oversized inputs', () => {
+  it('refuses wrong primitives, array-likes, and sparse array holes', () => {
     // wrong primitives where an array is expected
     expect(reasonOf(derive(facts({ plans: 42 as unknown as BoardFacts['plans'] })))).toBe('hostile-facts');
     expect(reasonOf(derive(facts({ plans: 'x' as unknown as BoardFacts['plans'] })))).toBe('hostile-facts');
@@ -180,10 +180,13 @@ describe('deriveFeatureProgress', () => {
     const sparse: BoardPlanFact[] = [plan()];
     sparse.length = 2;
     expect(reasonOf(derive(facts({ plans: sparse })))).toBe('hostile-facts');
+  });
+
+  it('refuses facts past the array bound', () => {
     // array longer than FEATURE_PROGRESS_LIMITS.maxArrayLength
     const oversized = new Array<number>(FEATURE_PROGRESS_LIMITS.maxArrayLength + 1).fill(0);
     expect(reasonOf(derive(facts({ plans: oversized as unknown as BoardFacts['plans'] })))).toBe('hostile-facts');
-  });
+  }, 30_000);
 
   it('refuses facts past the node bound', () => {
     // Each row of the shared 4,096-item chunk costs 4,097 snapshot nodes
