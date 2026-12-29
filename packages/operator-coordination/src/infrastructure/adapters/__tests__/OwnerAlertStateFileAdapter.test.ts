@@ -1,0 +1,284 @@
+import { promises as fs } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  initialOwnerAlertStoreState,
+  OWNER_ALERT_STATE_SCHEMA_VERSION,
+  type OwnerAlertStoreState,
+} from '../../../application/ports/out/OwnerAlertStatePort.out-port.js';
+import {
+  OWNER_ALERT_STATE_FILE,
+  OWNER_ALERT_STATE_MAX_BYTES,
+  OwnerAlertStateFileAdapter,
+  type OwnerAlertStateFileAdapterOptions,
+} from '../OwnerAlertStateFileAdapter.adapter.js';
+import { withFileLock } from '../file-store.js';
+
+const fresh = initialOwnerAlertStoreState();
+const storePath = (stateDir: string): string => path.join(stateDir, OWNER_ALERT_STATE_FILE);
+
+/** Put bytes where the store reads them, as a damaged or foreign file would be. */
+async function writeStoreBytes(stateDir: string, text: string): Promise<void> {
+  await fs.mkdir(path.dirname(storePath(stateDir)), { recursive: true });
+  await fs.writeFile(storePath(stateDir), text, 'utf8');
+}
+
+/** The envelope of a healthy store, with the given root fields replaced. */
+function envelope(root: Record<string, unknown> = {}): string {
+  return JSON.stringify({ schemaVersion: 1, revision: 1, state: fresh, ...root });
+}
+
+/** The envelope of a store whose state holds the given fields. */
+function stateEnvelope(fields: Record<string, unknown>): string {
+  return envelope({ state: { ...fresh, ...fields } });
+}
+
+/** The envelope of a store whose planning state holds the given fields. */
+function planEnvelope(fields: Record<string, unknown>): string {
+  return stateEnvelope({ planState: { ...fresh.planState, ...fields } });
+}
+
+describe('OwnerAlertStateFileAdapter', () => {
+  let dir: string;
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'owner-alert-state-'));
+  });
+  afterEach(async () => {
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it('returns initial state at revision 0 when the state file does not exist yet', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+
+    const result = await adapter.read();
+
+    expect(result).toEqual({
+      outcome: 'ok',
+      revision: 0,
+      state: initialOwnerAlertStoreState(),
+    });
+    await expect(fs.stat(storePath(dir))).rejects.toThrow();
+  });
+
+  it('reads back the exact pending claim and revision from a fresh adapter instance', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const state: OwnerAlertStoreState = {
+      ...fresh,
+      pendingClaim: {
+        claimId: 'claim-17',
+        kind: 'reminder',
+        topics: ['runs-stopped', 'credit-low'],
+        claimedAtIso: '2026-12-29T10:00:00.000Z',
+      },
+      consecutiveSendFailures: 2,
+      lastFailureCode: 'send-failed',
+      lastFailureAtIso: '2026-12-29T09:59:00.000Z',
+      lastSuccessAtIso: '2026-12-29T09:00:00.000Z',
+    };
+
+    expect(await adapter.save(0, state)).toEqual({ outcome: 'saved', revision: 1 });
+
+    const restarted = new OwnerAlertStateFileAdapter({ stateDir: dir });
+
+    expect(await restarted.read()).toEqual({ outcome: 'ok', revision: 1, state });
+  });
+
+  it('refuses stale expectedRevision saves with conflict and preserves the newer state', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const newer: OwnerAlertStoreState = { ...fresh, lastSuccessAtIso: '2026-12-29T09:00:00.000Z' };
+    expect(await adapter.save(0, newer)).toEqual({ outcome: 'saved', revision: 1 });
+    const bytesAfterSave = await fs.readFile(storePath(dir), 'utf8');
+
+    const stale = await adapter.save(0, { ...fresh, lastSuccessAtIso: '2026-12-29T10:00:00.000Z' });
+
+    expect(stale).toEqual({ outcome: 'conflict', currentRevision: 1 });
+    expect(await fs.readFile(storePath(dir), 'utf8')).toBe(bytesAfterSave);
+    expect(await adapter.read()).toEqual({ outcome: 'ok', revision: 1, state: newer });
+  });
+
+  it('reports damaged, wrong-version, oversized, and schema-invalid files as unreadable rather than empty', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const missingTopic = { ...fresh.planState.topics } as Record<string, unknown>;
+    delete missingTopic['credit-low'];
+    const badClaim = {
+      claimId: 'claim 17',
+      kind: 'reminder',
+      topics: [],
+      claimedAtIso: '2026-12-29T10:00:00.000Z',
+    };
+    const cases: readonly (readonly [string, string, string])[] = [
+      ['corrupt json', '{ "schemaVersion": 1,', 'corrupt-json'],
+      ['wrong version', envelope({ schemaVersion: 2 }), 'unknown-schema-version'],
+      ['oversized', 'x'.repeat(OWNER_ALERT_STATE_MAX_BYTES + 1), 'file-too-large'],
+      ['null root', 'null', 'invalid-schema'],
+      ['missing revision', JSON.stringify({ schemaVersion: 1, state: fresh }), 'invalid-schema'],
+      ['extra root key', envelope({ extra: true }), 'invalid-schema'],
+      ['reserved root key', envelope({ ['__proto__']: 1 }), 'invalid-schema'],
+      ['missing topic', planEnvelope({ topics: missingTopic }), 'invalid-schema'],
+      ['array-like topics', planEnvelope({ topics: { length: 1, '0': {} } }), 'invalid-schema'],
+      ['invalid pending claim', stateEnvelope({ pendingClaim: badClaim }), 'invalid-schema'],
+      ['negative failure counter', stateEnvelope({ consecutiveSendFailures: -1 }), 'invalid-schema'],
+    ];
+
+    for (const [name, text, reason] of cases) {
+      await writeStoreBytes(dir, text);
+
+      expect(await adapter.read(), name).toEqual({ outcome: 'unreadable', reason });
+    }
+
+    await writeStoreBytes(dir, '{ "schemaVersion": 1,');
+
+    expect(await adapter.save(0, fresh)).toEqual({ outcome: 'unreadable', reason: 'corrupt-json' });
+    expect(await fs.readFile(storePath(dir), 'utf8')).toBe('{ "schemaVersion": 1,');
+  });
+
+  it('reports a file that outgrew the byte budget as too large even when its stat size is within it', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const validPrefix = envelope();
+    await writeStoreBytes(dir, validPrefix);
+    const storeFile = storePath(dir);
+    await fs.truncate(storeFile, OWNER_ALERT_STATE_MAX_BYTES + 1);
+    const prefixBytes = Buffer.byteLength(validPrefix, 'utf8');
+    const realOpen = fs.open.bind(fs);
+    const openSpy = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+      const handle = await realOpen(...args);
+      if (args[0] !== storeFile) return handle;
+      return {
+        // The stat under-reports the file, as it would when the file grew
+        // after it was measured; the bytes read are the whole file.
+        stat: async () => ({ isFile: () => true, size: prefixBytes }),
+        read: (buffer: Buffer, offset: number, length: number, position: number | null) =>
+          handle.read(buffer, offset, length, position),
+        close: () => handle.close(),
+      } as unknown as Awaited<ReturnType<typeof fs.open>>;
+    });
+    try {
+      expect(await adapter.read()).toEqual({ outcome: 'unreadable', reason: 'file-too-large' });
+      expect(await adapter.save(0, fresh)).toEqual({ outcome: 'unreadable', reason: 'file-too-large' });
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('saves and reads back a state with 120 recent sends instead of refusing it', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const recentSentAtIsos = Array.from({ length: 120 }, (_unused, index) =>
+      new Date(Date.UTC(2026, 11, 29, 10, index)).toISOString(),
+    );
+    const state: OwnerAlertStoreState = {
+      ...fresh,
+      planState: { ...fresh.planState, recentSentAtIsos },
+    };
+
+    expect(await adapter.save(0, state)).toEqual({ outcome: 'saved', revision: 1 });
+
+    const restarted = new OwnerAlertStateFileAdapter({ stateDir: dir });
+
+    expect(await restarted.read()).toEqual({ outcome: 'ok', revision: 1, state });
+  });
+
+  it('refuses times and dates on days the calendar does not have and accepts a leap day', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const withDays = (time: string, day: string | null): OwnerAlertStoreState => ({
+      ...fresh,
+      planState: { ...fresh.planState, recentSentAtIsos: [time], lastMorningLineDate: day },
+    });
+    const good = '2026-12-29T10:00:00.000Z';
+    const refused: readonly (readonly [string, string | null])[] = [
+      ['2026-02-30T10:00:00.000Z', null],
+      ['2026-02-29T10:00:00+01:00', null],
+      ['2026-04-31T10:00:00Z', null],
+      [good, '2026-02-30'],
+      [good, '2026-13-01'],
+    ];
+
+    for (const [time, day] of refused) {
+      const { planState } = withDays(time, day);
+
+      expect(await adapter.save(0, withDays(time, day)), `${time} ${day}`).toEqual({ outcome: 'invalid-input' });
+
+      await writeStoreBytes(dir, stateEnvelope({ planState }));
+
+      expect(await adapter.read(), `${time} ${day}`).toEqual({ outcome: 'unreadable', reason: 'invalid-schema' });
+
+      await fs.rm(storePath(dir));
+    }
+
+    const leapDay = withDays('2028-02-29T23:30:00-05:00', '2028-02-29');
+
+    expect(await adapter.save(0, leapDay)).toEqual({ outcome: 'saved', revision: 1 });
+    expect(await adapter.read()).toEqual({ outcome: 'ok', revision: 1, state: leapDay });
+  });
+
+  it('refuses an invalid next state or expected revision and leaves the file unchanged', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const invalid = { outcome: 'invalid-input' };
+    const overBudgetTimes = Array.from({ length: 12_000 }, () => '2026-12-29T10:00:00.000Z');
+    expect(await adapter.save(0, fresh)).toEqual({ outcome: 'saved', revision: 1 });
+    const bytesBefore = await fs.readFile(storePath(dir), 'utf8');
+
+    expect(await adapter.save(-1, fresh)).toEqual(invalid);
+    expect(await adapter.save(1.5, fresh)).toEqual(invalid);
+    expect(await adapter.save(Number.MAX_SAFE_INTEGER, fresh)).toEqual(invalid);
+    expect(await adapter.save(1, { ...fresh, consecutiveSendFailures: -1 })).toEqual(invalid);
+    expect(await adapter.save(1, { ...fresh, lastFailureCode: 'Bad Code' })).toEqual(invalid);
+    expect(
+      await adapter.save(1, { ...fresh, planState: { ...fresh.planState, recentSentAtIsos: overBudgetTimes } }),
+    ).toEqual(invalid);
+
+    expect(await fs.readFile(storePath(dir), 'utf8')).toBe(bytesBefore);
+  });
+
+  it('reports lock-timeout from read and save while another holder keeps the lock', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir, lockTimeoutMs: 50 });
+    const lockPath = `${storePath(dir)}.lock`;
+    let release = (): void => undefined;
+    let markHeld = (): void => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const ready = new Promise<void>((resolve) => {
+      markHeld = resolve;
+    });
+    const holding = withFileLock(lockPath, async () => {
+      markHeld();
+      await held;
+    });
+    await ready;
+
+    const read = await adapter.read();
+    const save = await adapter.save(0, fresh);
+
+    expect(read).toEqual({ outcome: 'unreadable', reason: 'lock-timeout' });
+    expect(save).toEqual({ outcome: 'write-failed', reason: 'lock-timeout' });
+
+    release();
+    await holding;
+  });
+
+  it('keeps its state in its own alerts folder and refuses an empty state directory', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+
+    expect(await adapter.save(0, fresh)).toEqual({ outcome: 'saved', revision: 1 });
+
+    expect(await fs.readdir(dir)).toEqual(['alerts']);
+    const onDisk = JSON.parse(await fs.readFile(storePath(dir), 'utf8')) as {
+      schemaVersion: number;
+      revision: number;
+    };
+    expect(onDisk.schemaVersion).toBe(OWNER_ALERT_STATE_SCHEMA_VERSION);
+    expect(onDisk.revision).toBe(1);
+    expect(() => new OwnerAlertStateFileAdapter({ stateDir: '' })).toThrow(TypeError);
+    expect(() => new OwnerAlertStateFileAdapter({ stateDir: '   ' })).toThrow(TypeError);
+  });
+
+  it('refuses a non-string state directory and a lock timeout outside its bounds with a TypeError', () => {
+    const build = (options: OwnerAlertStateFileAdapterOptions): (() => unknown) => () =>
+      new OwnerAlertStateFileAdapter(options);
+    expect(build({ stateDir: 42 as unknown as string })).toThrow(TypeError);
+    expect(build({ stateDir: dir, lockTimeoutMs: 0 })).toThrow(TypeError);
+    expect(build({ stateDir: dir, lockTimeoutMs: 60_001 })).toThrow(TypeError);
+  });
+});
