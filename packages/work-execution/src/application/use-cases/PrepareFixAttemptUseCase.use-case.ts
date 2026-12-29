@@ -117,7 +117,6 @@ async function isEndedSiblingExcused(
   sibling: AttemptRecord,
   workOrderId: string,
   targetWorktreePath: string,
-  priorWorktreePath: string,
   laneRun: FixPriorLaneRunReads | undefined,
 ): Promise<boolean> {
   if (await isEndedSiblingNormalized(sibling.id, workOrderId, laneRun)) {
@@ -126,8 +125,7 @@ async function isEndedSiblingExcused(
   return (
     typeof targetWorktreePath === 'string' &&
     targetWorktreePath !== '' &&
-    sibling.worktreePath !== targetWorktreePath &&
-    sibling.worktreePath !== priorWorktreePath
+    sibling.worktreePath !== targetWorktreePath
   );
 }
 
@@ -179,7 +177,7 @@ export async function checkFixPriorSettled(
     }
     if (
       a.state === 'ended' &&
-      (await isEndedSiblingExcused(a, fix.workOrderId, targetWorktreePath, prior.worktreePath, laneRun))
+      (await isEndedSiblingExcused(a, fix.workOrderId, targetWorktreePath, laneRun))
     ) {
       continue;
     }

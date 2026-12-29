@@ -364,6 +364,25 @@ describe('resumed fix dispatch on its resumed head', () => {
       { fixAttemptId: 'attempt-fix-2', workOrderId: 'wo-1', priorAttemptId: prior.id, worktreePath: EARLIER_WORKTREE },
     );
     expect(other.refusal).toBeNull();
+    // An ended sibling sharing the prior's worktree is excused when it differs from the target.
+    const sharedWithPrior = attempt({
+      id: 'attempt-prior-worktree-ended',
+      state: 'ended',
+      worktreePath: EARLIER_WORKTREE,
+    });
+    const sharedRepo = {
+      async findAttemptById(id: string) {
+        return [prior, sharedWithPrior].find((record) => record.id === id) ?? null;
+      },
+      async listAttemptsByWorkOrder() {
+        return [prior, sharedWithPrior];
+      },
+    };
+    const excused = await checkFixPriorSettled(
+      sharedRepo as never,
+      { fixAttemptId: 'attempt-fix-2', workOrderId: 'wo-1', priorAttemptId: prior.id, worktreePath: WORKTREE },
+    );
+    expect(excused.refusal).toBeNull();
   });
 
   it('refuses fix dispatch when an ended prior is not collected', async () => {
