@@ -515,6 +515,27 @@ describe('AdmitBriefUseCase work on base', () => {
     }
   });
 
+  it('rechecks a stored ready record against merged history', async () => {
+    const findTestTitles = vi.fn(async () => ({ status: 'read' as const, titles: [] }));
+    const mergedUnitOrder = vi.fn(async () => ({ status: 'read' as const, order: null as string | null }));
+    const { useCase, store, save } = withWorkOnBase(findTestTitles, mergedUnitOrder);
+    const first = await useCase.execute(idOnly);
+    expect(first).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+    expect(save).toHaveBeenCalledTimes(1);
+    mergedUnitOrder.mockResolvedValue({ status: 'read' as const, order: '42' });
+    const second = await useCase.execute(idOnly);
+    expect(second).toMatchObject({
+      outcome: 'blocked',
+      verdict: 'done-evidence',
+      reason: 'check-done',
+      warnings: ['work-on-base: merged as 42'],
+    });
+    expect(mergedUnitOrder).toHaveBeenCalledTimes(2);
+    expect(await recordsOf(store)).toEqual([
+      { digest: first.digest, base: BASE, verdict: 'ready', reason: 'admitted' },
+    ]);
+  });
+
   it('keeps the verdict of the done check when it is not ready', async () => {
     for (const verdict of ['needs-owner', 'unknown'] as const) {
       const findTestTitles = vi.fn(async () => ({ status: 'read' as const, titles: [] }));

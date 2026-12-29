@@ -367,7 +367,12 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       return unknown('store-unreadable');
     }
     if (found.status === 'found' && found.record.verdict !== 'unknown') {
-      return stored(found.record);
+      if (found.record.verdict !== 'ready' || !(await this.storedReadyRefused(request, seen))) {
+        return stored(found.record);
+      }
+      const decision = await this.decide(request, seen);
+      const built = buildAdmissionRecord({ digest, base: request.baseCommit, ...decision }, this.deps.isProxy);
+      return built.ok ? stored(built.record) : INVALID;
     }
     const decision = await this.decide(request, seen);
     const built = buildAdmissionRecord({ digest, base: request.baseCommit, ...decision }, this.deps.isProxy);
@@ -378,6 +383,22 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       return stored(built.record);
     }
     return this.keep(built.record);
+  }
+
+  /** A stored ready record is rechecked against merged history before it is returned. */
+  private async storedReadyRefused(request: AdmitBriefRequest, seen: CommitSeen): Promise<boolean> {
+    const id = unitIdOf(request.dispatch);
+    if (id === null) {
+      return false;
+    }
+    let merged: readonly string[] | null = null;
+    try {
+      merged = await this.mergedFinding(request.repositoryPath, request.baseCommit, id);
+    } catch {
+      merged = null;
+    }
+    seen.merged = merged;
+    return merged !== null && merged.length > 0;
   }
 
   private async keep(record: BriefAdmissionRecord): Promise<AdmitBriefResult> {
@@ -414,13 +435,17 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
     if (id === null) {
       return answer.verdict;
     }
-    let merged: readonly string[] | null = null;
-    try {
-      merged = await this.mergedFinding(request.repositoryPath, request.baseCommit, id);
-    } catch {
-      merged = null;
+    let merged: readonly string[] | null;
+    if (seen.merged !== undefined) {
+      merged = seen.merged;
+    } else {
+      try {
+        merged = await this.mergedFinding(request.repositoryPath, request.baseCommit, id);
+      } catch {
+        merged = null;
+      }
+      seen.merged = merged;
     }
-    seen.merged = merged;
     if (merged === null) {
       return 'unknown';
     }
