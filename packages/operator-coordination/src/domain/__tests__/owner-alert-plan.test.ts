@@ -726,6 +726,20 @@ describe('owner alert plan', () => {
     }
   });
 
+  it('does not call releases good again when their count is no longer given', () => {
+    let state = atNoon({ releaseConsecutiveFailures: 2 }).nextState;
+    expect(state.topics['release-failed'].announced).toBe(true);
+    const run = (signals: OwnerAlertSignals, times: readonly string[]): string[] => times.flatMap((time) => {
+      const result = plan(signals, {}, state, `2026-03-10T${time}:00Z`);
+      state = result.nextState;
+      return result.messages.map((message) => message.text);
+    });
+    expect(run({}, ['16:05', '16:20', '18:30'])).toEqual(['I cannot read the list of problems.']);
+    expect(state.topics['release-failed'].announced).toBe(true);
+    const solved = run({ releaseConsecutiveFailures: 0 }, ['18:40', '18:56', '20:45', '21:05']);
+    expect(solved.join(' ')).toContain('Releases are succeeding again.');
+  });
+
   it('refuses a current time without a zone', () => {
     const state = stateOn(DAY);
     for (const now of [
