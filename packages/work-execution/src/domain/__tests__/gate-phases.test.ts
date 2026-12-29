@@ -8,6 +8,8 @@ import {
   gatePhaseIndexes,
   isCiOrderedGatePhaseCommandList,
   planGatePhases,
+  CI_PARITY_LOCAL_ARGV,
+  gateCommandsMayOverlap,
 } from '../gate-phases.js';
 
 const cmd = (...argv: string[]) => ({ argv });
@@ -116,5 +118,26 @@ describe('planGatePhases with the slow suites taken from CI', () => {
 
   it('keeps a suite with arguments local: CI does not run that command', () => {
     expect(planGatePhases([cmd('yarn', 'build'), cmd('yarn', 'test', '--filter=x')], true)).toEqual({ kind: 'single' });
+  });
+});
+
+describe('gateCommandsMayOverlap', () => {
+  const list = (argvs: readonly (readonly string[])[]) => argvs.map((argv) => ({ argv: [...argv] }));
+
+  it('lets the second phase overlap, also with tests a brief added', () => {
+    expect(gateCommandsMayOverlap(list(CI_PARITY_SLOW_ARGV))).toBe(true);
+    expect(gateCommandsMayOverlap(list([...CI_PARITY_SLOW_ARGV, ['yarn', 'test', '--filter=@fleet/cli']]))).toBe(true);
+  });
+
+  it('keeps the order of every parity list that holds more than slow suites', () => {
+    for (const argvs of [
+      [...CI_PARITY_FAST_ARGV, ...CI_PARITY_SLOW_ARGV],
+      CI_PARITY_FAST_ARGV,
+      CI_PARITY_LOCAL_ARGV,
+      [...CI_PARITY_SLOW_ARGV, ['yarn', 'build']],
+      [...CI_PARITY_SLOW_ARGV, ['node', 'scripts/other.mjs']],
+    ]) {
+      expect(gateCommandsMayOverlap(list(argvs))).toBe(false);
+    }
   });
 });

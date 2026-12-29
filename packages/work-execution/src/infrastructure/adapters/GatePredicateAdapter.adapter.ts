@@ -92,7 +92,7 @@ import type {
 } from '@fleet/evidence-and-acceptance';
 import { MAX_GATE_ARGV_ENTRIES, MAX_GATE_ARG_CHARACTERS, MAX_GATE_COMMANDS, gateCommandPredicateName, isShellTestRunnerArgv } from '../../domain/value-objects/AcceptanceSpec.vo.js';
 import type { GateCommand } from '../../domain/value-objects/AcceptanceSpec.vo.js';
-import { isCiOrderedGatePhaseCommandList } from '../../domain/gate-phases.js';
+import { gateCommandsMayOverlap } from '../../domain/gate-phases.js';
 import {
   invokesPackageScript,
   isBaseScopedGateCommand,
@@ -245,7 +245,19 @@ const CI_TEST_ENV_PREFIX: readonly string[] = [
   'TURBO_CONCURRENCY=' + String(GATE_TURBO_CONCURRENCY),
 ];
 /** The environment CI declares for the e2e conductor scenarios (`CI`, `FLEET_E2E_SSH`). */
-const CI_E2E_ENV_PREFIX: readonly string[] = ['/usr/bin/env', 'CI=true', 'FLEET_E2E_SSH=1'];
+const CI_E2E_ENV_PREFIX: readonly string[] = [
+  '/usr/bin/env',
+  'CI=true',
+  'FLEET_E2E_SSH=1',
+  // As CI's e2e job: the scenarios mostly wait, so one worker for each of the eight long files.
+  'FLEET_V2_TEST_WORKERS=8',
+];
+/**
+ * How many shell test files run at once (read by `scripts/test-bin.sh`; CI spreads the files over four
+ * machines instead). It changes only how long the command takes, not what it checks, so it is no part
+ * of `ciEnvPrefix` and a passing receipt stays reusable.
+ */
+const GATE_SHELL_TEST_ENV_PREFIX: readonly string[] = ['/usr/bin/env', 'FLEET_TEST_BIN_JOBS=6'];
 /**
  * Unit GATE1: the e2e fixture starts sshd and needs `nc` (as CI's e2e job
  * installs them). When either is missing on the worktree host the command
@@ -2231,7 +2243,7 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // H52: an ordered (sequential) command set starts its jobs one at a time, so "all started" is
     // rarely true mid-gate. In that mode a still-running journalled job blocks every later command, so
     // the poll alone decides pending; the predicates run once no job runs.
-    const sequentialSet = budget.capacity === 1 || isCiOrderedGatePhaseCommandList(request.spec.commands);
+    const sequentialSet = budget.capacity === 1 || !gateCommandsMayOverlap(request.spec.commands);
     let allStarted = false;
     if (early !== undefined && request.spec.commands.length > 0) {
       allStarted = true;
@@ -2736,8 +2748,8 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // before typecheck, lint, lint:arch, sync:check, test, test:bin and
     // test:e2e start, because those commands race on the shared generated
     // outputs (`dist/**`, `.next/**`, `.output/**`, `.nitro/**`) that CI runs
-    // as ordered steps.
-    const sequential = budget.capacity === 1 || isCiOrderedGatePhaseCommandList(commands);
+    // as ordered steps. The second phase holds only suites that read them, so it may overlap.
+    const sequential = budget.capacity === 1 || !gateCommandsMayOverlap(commands);
     const runOne = async (
       command: GateCommand,
       index: number,
@@ -3470,18 +3482,25 @@ export class GatePredicateAdapter implements GatePredicatePort {
     // one of the host-wide flock slots through the trusted, host-installed
     // wrapper — never the worktree's own `bin/gate-slot`. The slot wait may
     // use at most a third of the command budget, capped at 600 s and never
-    // below 1 s.
+    // below 1 s. The e2e command has a smaller budget, which its wait counts against.
+    const budgetMs = invokesPackageScript(command.argv, 'test:e2e')
+      ? Math.min(this.commandTimeoutMs, E2E_JOB_BUDGET_MS)
+      : this.commandTimeoutMs;
     const waitSeconds = Math.max(
       1,
       Math.min(
         GATE_SLOT_MAX_WAIT_SECONDS,
-        Math.floor(this.commandTimeoutMs / GATE_SLOT_WAIT_DIVISOR_MS),
+        Math.floor(budgetMs / GATE_SLOT_WAIT_DIVISOR_MS),
       ),
     );
     return worktreeCommandArgv(
       worktreePath,
       gateSlot,
-      [...ciEnvPrefix(command), ...command.argv, ...baseScopedArgs(command, baseCommit)],
+      [
+        ...(invokesPackageScript(command.argv, 'test:bin') ? GATE_SHELL_TEST_ENV_PREFIX : ciEnvPrefix(command)),
+        ...command.argv,
+        ...baseScopedArgs(command, baseCommit),
+      ],
       waitSeconds,
       isShellTestRunnerArgv(command.argv) ? command.argv[1] : undefined,
     );

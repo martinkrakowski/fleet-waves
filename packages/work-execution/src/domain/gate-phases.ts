@@ -163,3 +163,15 @@ export function isCiOrderedGatePhaseCommandList(commands: readonly GateCommand[]
     )
   );
 }
+
+/**
+ * Whether the commands may run at the same time, as CI's jobs do. The order inside the parity set exists
+ * because the later commands read what `yarn build` writes. A list of slow commands only is the second
+ * phase: the build ended in the first one, so nothing in the list waits for another.
+ */
+export function gateCommandsMayOverlap(commands: readonly GateCommand[]): boolean {
+  return (
+    !isCiOrderedGatePhaseCommandList(commands) ||
+    commands.every((command) => classifyGateCommandPhase(command.argv) === 'slow')
+  );
+}
