@@ -107,7 +107,8 @@ export interface OrchestratorTickRuntime extends SharedSourcePorts {
   readonly releaseRoot?: string;
   readonly passTrace?: Pick<ConductorPassTracePort, 'list'>;
   readonly workOrders?: Pick<WorkOrderRepositoryPort, 'listWorkOrdersByProject'>;
-  readonly hosts?: readonly OrchestratorSnapshotHost[];
+  /** Required: without the list a snapshot would report no capacity instead of an unknown one. */
+  readonly hosts: readonly OrchestratorSnapshotHost[];
   readonly baseBranch?: string;
 }
 
@@ -358,7 +359,7 @@ function sourceOptionsOf(
     ...(runtime.releaseRoot !== undefined ? { releaseRoot: runtime.releaseRoot } : {}),
     ...(runtime.passTrace !== undefined ? { passTrace: runtime.passTrace } : {}),
     ...(runtime.workOrders !== undefined ? { workOrderRepo: runtime.workOrders } : {}),
-    hosts: runtime.hosts ?? [],
+    hosts: runtime.hosts,
     ...(policy.operatorDir !== null && policy.operatorDir.length > 0
       ? { operatorDir: policy.operatorDir }
       : {}),

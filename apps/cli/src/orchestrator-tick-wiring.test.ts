@@ -191,6 +191,7 @@ function harnessOf(overrides: Partial<OrchestratorTickRuntime> = {}): RuntimeHar
       return { ok: true, executor };
     },
     baseBranch: 'main',
+    hosts: [],
     ...overrides,
   };
   return { runtime, executors, fails };
@@ -312,9 +313,22 @@ describe('orchestrator tick wiring', () => {
       lanePlans: { listLanePlans: vi.fn(async () => []) },
       findingsLog: { listRecentFindings: vi.fn(async () => []) },
     };
+    const others = {
+      halt: { read: vi.fn(async () => null) },
+      releaseStore: { peekAnyOpenOperation: vi.fn(async () => null) },
+      releaseRoot: '/srv/release',
+      passTrace: { list: vi.fn(async () => []) },
+      hosts: [{ hostName: 'host-a' }],
+    };
+    const workOrders = { listWorkOrdersByProject: vi.fn(async () => []) };
     const options = { policy: policyOf(), expectedRepository: REPO_URL };
+    const full = await buildOrchestratorTick(
+      harnessOf({ ...ports, ...others, workOrders } as never).runtime,
+      options,
+    );
+    expect(full?.sourceOptions).toMatchObject({ ...ports, ...others, workOrderRepo: workOrders });
+
     const built = await buildOrchestratorTick(harnessOf(ports as never).runtime, options);
-    expect(built?.sourceOptions).toMatchObject(ports);
     expect(built?.sourceOptions.tickJournal).toBe(built?.dependencies?.journal);
     const input = await readTickInput(built!);
     expect(list).toHaveBeenCalledTimes(1);
