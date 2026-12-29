@@ -20,7 +20,7 @@
  * - `isCongestionCause` (RequestAttemptAcceptanceUseCase) is the congestion
  *   path: `environment-not-installed` and `gate-slot-wait-limit` stay
  *   `{ kind: 'defect', error: 'unknown-failure-kind' }` here by design (fail
- *   closed: the classifier's infrastructure set is exactly the four named
+ *   closed: the classifier's infrastructure set is exactly the five named
  *   kinds); AB-TP5B, which wires this module in, must keep the congestion
  *   check ahead of the classifier.
  *
@@ -46,12 +46,13 @@
 import { snapshotPlainData } from '@fleet/shared';
 import type { IsProxy } from '@fleet/shared';
 
-/** The four typed infrastructure kinds an uncharged retry may carry. */
+/** The five typed infrastructure kinds an uncharged retry may carry. */
 export const INFRASTRUCTURE_FAILURE_KINDS = [
   'missing-generated-types',
   'lint-arch-timeout',
   'resource-exhausted',
   'unparseable-verdict',
+  'sandbox-start-failed',
 ] as const;
 export type InfrastructureFailureKind = (typeof INFRASTRUCTURE_FAILURE_KINDS)[number];
 
@@ -69,7 +70,7 @@ export type FailureClassification =
   | { readonly kind: 'infrastructure'; readonly infraKind: InfrastructureFailureKind }
   | { readonly kind: 'defect'; readonly error: FailureClassificationError };
 
-/** Whether `value` is one of the four typed infrastructure kinds. */
+/** Whether `value` is one of the five typed infrastructure kinds. */
 export function isInfrastructureFailureKind(value: unknown): value is InfrastructureFailureKind {
   return (
     typeof value === 'string' &&
@@ -108,6 +109,7 @@ const GATE_INFRA_CAUSES: ReadonlySet<string> = new Set([
   'missing-generated-types',
   'lint-arch-timeout',
   'resource-exhausted',
+  'sandbox-start-failed',
 ]);
 
 const INFRA_RESULT: (
