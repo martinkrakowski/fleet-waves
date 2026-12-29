@@ -480,6 +480,21 @@ describe('InvariantSnapshotAdapter probes', () => {
     }
   });
 
+  it('reviewerSilence is unavailable when its reader is absent or throws and returns summaries when good', async () => {
+    expect((await read(build().adapter)).reviewerSilence).toEqual(UNAVAILABLE);
+    const throwing = build({
+      readers: {
+        reviewerSilence: async () => {
+          throw new Error('unreadable');
+        },
+      },
+    });
+    expect((await read(throwing.adapter)).reviewerSilence).toEqual(UNAVAILABLE);
+    const summaries = [{ seat: 'rev-1', noAnswer: 6, spanMinutes: 30, runs: 2 }];
+    const good = build({ readers: { reviewerSilence: async () => summaries } });
+    expect((await read(good.adapter)).reviewerSilence).toEqual(summaries);
+  });
+
   it('accepts 512 advisory rows and refuses more', async () => {
     const row = { state: 'open', openedAtIso: '2026-12-02T10:00:00.000Z', actingAtIso: null };
     const accepted = build({ readers: { advisoryAge: async () => Array.from({ length: 512 }, () => row) } });
@@ -689,7 +704,7 @@ describe('InvariantSnapshotAdapter refusals', () => {
       const snap = await read(adapter, deadline);
       for (const value of Object.values(snap)) expect(value).toEqual(UNAVAILABLE);
       expect(snap.activeRunsBacklog).toEqual(UNAVAILABLE);
-      expect(Object.keys(snap)).toHaveLength(22);
+      expect(Object.keys(snap)).toHaveLength(23);
       expect(executor.calls).toHaveLength(0);
     }
   });

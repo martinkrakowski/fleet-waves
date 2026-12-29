@@ -168,6 +168,8 @@ export interface InvariantSnapshotAdapterOptions {
     readonly scheduledJobs?: InvariantProbeReader;
     /** The stored advisories' state and times; an absent reader is unavailable. */
     readonly advisoryAge?: InvariantProbeReader;
+    /** The reviewer-silence summaries of the recent review results; an absent reader is unavailable. */
+    readonly reviewerSilence?: InvariantProbeReader;
   };
 }
 
@@ -393,7 +395,7 @@ function resolveOptions(raw: unknown): ResolvedOptions | null {
     const readersRaw = own(raw, 'readers');
     if (readersRaw !== undefined) {
       if (!isPlain(readersRaw)) return null;
-      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc', 'activeRunsBacklog', 'strandedWorkOrders', 'gateRepeatFailures', 'premergePendingRuns', 'parkedRuns', 'defaultBranchCi', 'telemetryExport', 'scheduledJobs', 'advisoryAge']) {
+      for (const key of ['gatingRuns', 'driverLease', 'haltMarker', 'journalIntegrity', 'creditBalance', 'seatStats', 'activeRunWorktrees', 'passTimings', 'seatChains', 'worktreeGc', 'activeRunsBacklog', 'strandedWorkOrders', 'gateRepeatFailures', 'premergePendingRuns', 'parkedRuns', 'defaultBranchCi', 'telemetryExport', 'scheduledJobs', 'advisoryAge', 'reviewerSilence']) {
         const reader = own(readersRaw, key);
         if (reader !== undefined && typeof reader !== 'function') return null;
         readers[key] = reader as InvariantProbeReader | undefined;
@@ -483,6 +485,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         telemetryExport,
         scheduledJobs,
         advisoryAge,
+        reviewerSilence,
       ] = await Promise.all([
         budgeted((ms) => this.gatingStalls(o, ms, injected)),
         budgeted((ms) => this.worktrees(o, ms)),
@@ -506,6 +509,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         injected('telemetryExport'),
         injected('scheduledJobs'),
         budgeted(async () => parseAdvisoryAge(await injected('advisoryAge')) ?? UNAVAILABLE),
+        injected('reviewerSilence'),
       ]);
       const snapshot = {
         gatingStalls: gatingRuns,
@@ -530,6 +534,7 @@ export class InvariantSnapshotAdapter implements InvariantSnapshotPort {
         telemetryExport,
         scheduledJobs,
         advisoryAge,
+        reviewerSilence,
       };
       return { ok: true, snapshot: snapshot as unknown as InvariantSnapshot };
     } catch {
@@ -795,6 +800,7 @@ function allUnavailable(): InvariantSnapshot {
     telemetryExport: UNAVAILABLE,
     scheduledJobs: UNAVAILABLE,
     advisoryAge: UNAVAILABLE,
+    reviewerSilence: UNAVAILABLE,
   };
   return snapshot;
 }

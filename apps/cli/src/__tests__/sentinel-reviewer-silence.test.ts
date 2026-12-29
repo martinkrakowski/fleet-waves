@@ -1,0 +1,161 @@
+import { describe, expect, it } from 'vitest';
+import { InvariantSnapshotAdapter, type CommandExecutorPort, type CommandRunResult } from '@fleet/work-execution';
+
+import { reviewerSilenceReader, type ReviewerSilenceDeps } from '../sentinel.js';
+
+const NOW = '2026-12-02T12:00:00.000Z';
+const NOW_MS = Date.parse(NOW);
+const UNAVAILABLE = { unavailable: true };
+/** The key carries a short commit; the attempt's head is the full one it is cut from. */
+const HEAD_NEW = 'abc123def4567890abc123def4567890abc123de';
+const HEAD_OLD = 'fff000111222333444555666777888999aaa000';
+const HEAD_SHORT_NEW = HEAD_NEW.slice(0, 12);
+
+/** A stub executor that answers no probe: only the injected reader decides this snapshot. */
+const executor: CommandExecutorPort = {
+  run: async (): Promise<CommandRunResult> => ({ exitCode: null, signal: null, stdout: '', stderr: '', error: 'stub', errorCode: 'spawn-error' }),
+};
+
+function minutesAgo(minutes: number): string {
+  return new Date(NOW_MS - minutes * 60_000).toISOString();
+}
+
+function plan(reviewSeatIds: readonly string[]): Record<string, unknown> {
+  return {
+    version: 1,
+    'first-pass': [{ id: 'fp-1', model: 'provider/implementer', tool: 'opencode' }],
+    fix: [{ id: 'fx-1', model: 'provider/fixer', tool: 'opencode' }],
+    review: reviewSeatIds.map((id) => ({ id, model: 'provider/reviewer' })),
+  };
+}
+
+function attemptRow(id: string, head: string | null, reviewSeatIds: readonly string[] | 'unreadable'): Record<string, unknown> {
+  return {
+    id,
+    artifacts: head === null ? null : { headCommit: head },
+    seatPlan: reviewSeatIds === 'unreadable' ? { version: 1, review: [{ model: 'provider/reviewer' }] } : plan(reviewSeatIds),
+  };
+}
+
+function reviewResult(
+  runId: string,
+  step: string,
+  seatIndex: number,
+  head: string,
+  atIso: string,
+  reasonCode: string | null,
+  detail: string | null = null,
+  suffix = '',
+): Record<string, unknown> {
+  return {
+    kind: 'result',
+    key: `${runId}/r0/${step}/${seatIndex}@${head}${suffix}`,
+    runId,
+    recordedAtIso: atIso,
+    reasonCode,
+    detail,
+  };
+}
+
+interface RunRow {
+  readonly runId: string;
+  readonly attemptIds: readonly string[] | null;
+}
+
+function deps(over: {
+  readonly runs?: readonly RunRow[];
+  readonly journals?: ReadonlyMap<string, readonly unknown[]>;
+  readonly attempts?: readonly unknown[];
+}): ReviewerSilenceDeps {
+  return {
+    loadRuns: async () => ({ listing: { runInfo: over.runs ?? [] }, journals: over.journals ?? new Map() }),
+    listAllAttempts: async () => over.attempts ?? [],
+    nowMs: () => NOW_MS,
+  };
+}
+
+async function reviewerSilenceOf(input: ReviewerSilenceDeps): Promise<unknown> {
+  const adapter = new InvariantSnapshotAdapter({
+    executor,
+    driverUnitName: 'fleet-v2-driver.service',
+    worktreeClonePath: '/clone',
+    worktreeLimit: 10,
+    worktreeFilesystemPath: '/pool',
+    readers: { reviewerSilence: reviewerSilenceReader(input) },
+  });
+  const read = await adapter.read(5000);
+  expect(read.ok).toBe(true);
+  return (read as unknown as { snapshot: Record<string, unknown> }).snapshot.reviewerSilence;
+}
+
+describe('sentinel reviewerSilence reader', () => {
+  // The newest attempt (the last listed) is the one whose head the reviewed commit is NOT cut from.
+  const runs: readonly RunRow[] = [{ runId: 'run-1', attemptIds: ['att-new', 'att-old'] }];
+
+  it('resolves reviewer seat id through frozen seatPlan and returns unavailable when seatPlan is unreadable', async () => {
+    const journals = new Map([['run-1', [reviewResult('run-1', 'code-review', 0, HEAD_SHORT_NEW, minutesAgo(30), 'seat-busy')]]]);
+    const attempts = [attemptRow('att-old', HEAD_OLD, ['rev-old']), attemptRow('att-new', HEAD_NEW, ['rev-new'])];
+
+    const good = await reviewerSilenceOf(deps({ runs, journals, attempts }));
+    expect(good).toEqual([{ seat: 'rev-new', noAnswer: 1, spanMinutes: 0, runs: 1 }]);
+
+    // A review-base-mismatch is not a silence of the seat: it never counts as a no-answer streak.
+    const mismatch = new Map([
+      ['run-1', [reviewResult('run-1', 'code-review', 0, HEAD_SHORT_NEW, minutesAgo(30), 'seat-busy', 'review-base-mismatch')]],
+    ]);
+    expect(await reviewerSilenceOf(deps({ runs, journals: mismatch, attempts }))).toEqual([
+      { seat: 'rev-new', noAnswer: 0, spanMinutes: 0, runs: 0 },
+    ]);
+
+    const unreadable = await reviewerSilenceOf(
+      deps({ runs, journals, attempts: [attemptRow('att-old', HEAD_OLD, ['rev-old']), attemptRow('att-new', HEAD_NEW, 'unreadable')] }),
+    );
+    expect(unreadable).toEqual(UNAVAILABLE);
+
+    const missing = await reviewerSilenceOf(
+      deps({ runs, journals, attempts: [attemptRow('att-old', HEAD_OLD, ['rev-old']), { id: 'att-new', artifacts: { headCommit: HEAD_NEW } }] }),
+    );
+    expect(missing).toEqual(UNAVAILABLE);
+  });
+
+  it('takes the seat plan of the attempt that holds the reviewed commit', async () => {
+    // The newest attempt's plan names another seat; the reviewed commit, not the listing order, picks the plan.
+    const attempts = [attemptRow('att-old', HEAD_OLD, ['rev-old']), attemptRow('att-new', HEAD_NEW, ['rev-new'])];
+    const journals = new Map([
+      ['run-1', [reviewResult('run-1', 'second-review', 0, HEAD_SHORT_NEW, minutesAgo(20), 'review-unknown', null, '/retry1')]],
+    ]);
+    expect(await reviewerSilenceOf(deps({ runs, journals, attempts }))).toEqual([
+      { seat: 'rev-new', noAnswer: 1, spanMinutes: 0, runs: 1 },
+    ]);
+
+    // No attempt holds the reviewed commit: the shared plan of every attempt of the run decides.
+    const shared = [attemptRow('att-old', HEAD_OLD, ['rev-shared']), attemptRow('att-new', HEAD_NEW, ['rev-shared'])];
+    const unmatched = new Map([['run-1', [reviewResult('run-1', 'code-review', 0, '999aaa', minutesAgo(10), 'seat-busy')]]]);
+    expect(await reviewerSilenceOf(deps({ runs, journals: unmatched, attempts: shared }))).toEqual([
+      { seat: 'rev-shared', noAnswer: 1, spanMinutes: 0, runs: 1 },
+    ]);
+
+    // No attempt holds the commit and the plans disagree: no seat is guessed.
+    const differing = [attemptRow('att-old', HEAD_OLD, ['rev-old']), attemptRow('att-new', HEAD_NEW, ['rev-new'])];
+    expect(await reviewerSilenceOf(deps({ runs, journals: unmatched, attempts: differing }))).toEqual(UNAVAILABLE);
+  });
+
+  it('reads no review entry in the window as an empty list', async () => {
+    const attempts = [attemptRow('att-old', HEAD_OLD, ['rev-old']), attemptRow('att-new', HEAD_NEW, ['rev-new'])];
+    const outside = new Map([
+      ['run-1', [reviewResult('run-1', 'code-review', 0, HEAD_SHORT_NEW, minutesAgo(361), 'seat-busy')]],
+    ]);
+    expect(await reviewerSilenceOf(deps({ runs, journals: outside, attempts }))).toEqual([]);
+
+    // No store content at all is the same ok empty reading, never unavailable.
+    expect(await reviewerSilenceOf(deps({}))).toEqual([]);
+
+    // One entry just inside the six-hour window is kept, so the empty case is a window judgement.
+    const inside = new Map([
+      ['run-1', [reviewResult('run-1', 'code-review', 0, HEAD_SHORT_NEW, minutesAgo(359), 'review-no-receipt', 'seat-none')]],
+    ]);
+    expect(await reviewerSilenceOf(deps({ runs, journals: inside, attempts }))).toEqual([
+      { seat: 'rev-new', noAnswer: 1, spanMinutes: 0, runs: 1 },
+    ]);
+  });
+});
