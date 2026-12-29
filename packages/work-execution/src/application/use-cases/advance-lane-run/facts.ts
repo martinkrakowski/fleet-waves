@@ -45,6 +45,7 @@ import type {
 } from '../../../domain/lane-run-decider.js';
 import { laneRunAttemptPhaseOf } from '../../../domain/lane-run-decider.js';
 import { implementerRoleFor } from '../../../domain/lane-run-transitions.js';
+import type { ImplementerSeatRole } from '../../../domain/value-objects/SeatPlan.vo.js';
 import { stopReasonOf, type SameModelFamily } from '../../../domain/seat-selection.js';
 import { fixRoundSpentOf, runSeatPlanOf, selectImplementerSeatFromLane, spentImplementerSeatIndexesOf } from '../gather-seat-selection-facts.js';
 import { withinBudget } from '../budget-preference.js';
@@ -492,9 +493,16 @@ export async function gatherFacts(ctx: AdvanceStepContext,
     }
   }
 
+  // A resumed run's round-0 seat comes from the fix chain, so the bar is asked
+  // for that chain: a seat turned off only for fixes is never picked.
   const freeSeatBar = ctx.deps.freeSeatBar === undefined
     ? []
-    : await ctx.deps.freeSeatBar(record.workOrderId, record.round > 0 || state === 'fixing' ? 'fix' : 'implementer');
+    : await ctx.deps.freeSeatBar(
+        record.workOrderId,
+        implementerRoleOf(fixSelectionRound(record, state, entries, attemptRecords), state, attemptRecords) === 'fix'
+          ? 'fix'
+          : 'implementer',
+      );
   const restingSeatIds = await restingSeatIdsOf(ctx.deps.budgetResting);
   const inexpressibleSeatIds = await inexpressibleSeatIdsOf(ctx, record, state, entries, attemptRecords);
   // Turned-off review seats only: a seat that is merely unreachable is the review's own backoff to handle.
@@ -886,6 +894,22 @@ export async function reconcileLatest(ctx: AdvanceStepContext, latest: AttemptRe
   }
 }
 
+/**
+ * The implementer role due for one seat selection: a resumed run's round 0
+ * takes its seat from the fix chain, because its first attempt is a fix
+ * attempt; every other selection keeps the round-and-state rule.
+ */
+function implementerRoleOf(
+  selectionRound: number,
+  state: LaneRunStateValue,
+  attemptRecords: readonly (AttemptRecord | null)[],
+): ImplementerSeatRole {
+  if (selectionRound === 0 && attemptRecords[0]?.kind === 'fix') {
+    return 'fix';
+  }
+  return implementerRoleFor(selectionRound, state);
+}
+
 function fixSelectionRound(
   record: LaneRunRecord,
   state: LaneRunStateValue,
@@ -932,7 +956,7 @@ async function inexpressibleSeatIdsOf(
     return [];
   }
   const plan = runSeatPlanOf(attemptRecords);
-  if (plan === null || implementerRoleFor(fixSelectionRound(record, state, entries, attemptRecords), state) !== 'fix') {
+  if (plan === null || implementerRoleOf(fixSelectionRound(record, state, entries, attemptRecords), state, attemptRecords) !== 'fix') {
     return [];
   }
   return inexpressibleFixSeatIdsOf(
@@ -990,7 +1014,7 @@ export function implementerSeatOf(
   // seat or fail closed without a family comparator) reads as no seat, which
   // parks below.
   const recorded = laneRunRecordedSeatAdvance(entries, record.runId, selectionRound);
-  const role = implementerRoleFor(selectionRound, state);
+  const role = implementerRoleOf(selectionRound, state, attemptRecords);
   // CB53: a fix round spent only by transient runner failures (agy busy, runner unavailable) is not
   // final: it parks `seat-plan-exhausted`, which a resume or the one automatic retry can recover.
   const exhausted: LaneRunSeatFact =
