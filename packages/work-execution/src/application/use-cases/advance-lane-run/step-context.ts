@@ -3,7 +3,7 @@ import { snapshotPlainData, type IsProxy } from '@fleet/shared';
 import type { AdvanceLaneRunDependencies } from '../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunRefusal, AdvanceLaneRunRequest, AdvanceLaneRunResult } from '../../ports/in/AdvanceLaneRunPort.in-port.js';
 import { readAgyGuardChecks } from '../../../domain/agy-guard-check.js';
-import type { AttemptRecord } from '../../../domain/execution-records.js';
+import type { ActionJournalEntryRecord, AttemptRecord } from '../../../domain/execution-records.js';
 import type { LaneRunFacts } from '../../../domain/lane-run-decider.js';
 import type { PremergeCarry } from '../../../domain/receipt-carry.js';
 import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
@@ -32,6 +32,7 @@ import type { ParkEscalationMode, SEAT_ESCALATION_MODE } from '../../../domain/p
 import { conductedRunnerOf } from './conducted-host.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { workOrderHoldFacts } from '../work-order-hold-facts.js';
+import { parseStoredPredicateResult } from '../RequestAttemptAcceptanceUseCase.use-case.js';
 
 /** What every advance step reads: the use case's dependencies. Per call, never per run. */
 export interface AdvanceStepContext {
@@ -293,19 +294,34 @@ function isJournalScopeCause(cause: ParkCause): boolean {
   );
 }
 
+/**
+ * The findings text of a failed `diff-check` gate predicate row, else null. The gate journals its
+ * predicate results as `accept` rows whose detail is the stored result, so the findings of a failed
+ * diff check live in that row's detail and not in the row's own text.
+ */
+function gateFindingsOf(entry: ActionJournalEntryRecord): string | null {
+  const parsed = parseStoredPredicateResult(entry);
+  if (parsed === null || parsed.kind !== 'diff-check' || parsed.verdict !== 'fail') {
+    return null;
+  }
+  return parsed.detail;
+}
+
 /** The findings body and its separator of a refused collect or gate journal entry, else null. */
 function findingsBodyOf(entry: unknown): { readonly body: string; readonly separator: '; ' | ', ' } | null {
   if (typeof entry !== 'object' || entry === null) {
     return null;
   }
   const record = entry as Record<string, unknown>;
-  const relevant =
-    (record['action'] === 'collect' && record['status'] === 'refused') ||
-    record['action'] === 'gate';
-  if (!relevant || typeof record['detail'] !== 'string') {
+  const collectRefusal = record['action'] === 'collect' && record['status'] === 'refused';
+  const gatePredicateRow = record['action'] === 'accept';
+  if (!collectRefusal && !gatePredicateRow) {
     return null;
   }
-  const detail = record['detail'];
+  const detail = collectRefusal ? record['detail'] : gateFindingsOf(entry as ActionJournalEntryRecord);
+  if (typeof detail !== 'string') {
+    return null;
+  }
   const match = FINDINGS_DETAIL.exec(detail);
   if (match !== null) {
     return { body: match[1]!, separator: '; ' };

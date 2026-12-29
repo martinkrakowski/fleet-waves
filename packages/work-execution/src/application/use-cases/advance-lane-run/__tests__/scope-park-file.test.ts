@@ -40,7 +40,11 @@ const GATE_REFUSAL = [
   laneRunResultEntry('r2', RUN, stepKey('gate'), 'completed', 'gate-failed', NOW, 'diff-check-outside-owned-paths'),
 ];
 
-function entry(detail: string, action: ActionJournalEntryRecord['action'] | 'gate' = 'collect', status: string = 'refused'): object {
+function entry(
+  detail: string,
+  action: ActionJournalEntryRecord['action'] = 'collect',
+  status: ActionJournalEntryRecord['status'] = 'refused',
+): ActionJournalEntryRecord {
   return {
     id: 'e1',
     attemptId: 'attempt-2',
@@ -52,6 +56,22 @@ function entry(detail: string, action: ActionJournalEntryRecord['action'] | 'gat
     sessionId: null,
     detail,
   };
+}
+
+/** A gate predicate row as the gate journals it: an `accept` row whose detail is the stored result. */
+function gateRow(findings: string): ActionJournalEntryRecord {
+  return entry(
+    JSON.stringify({
+      predicate: 'diff-check',
+      kind: 'diff-check',
+      verdict: 'fail',
+      exitCode: null,
+      durationMs: 12,
+      detail: findings,
+    }),
+    'accept',
+    'refused',
+  );
 }
 
 async function noticeFor(
@@ -110,7 +130,7 @@ describe('outside-scope file in the park notice', () => {
 
     const gate = await noticeFor(GATE_REFUSAL, {
       listJournalEntriesForAttempt: async () => [
-        entry('1 finding(s): leftover/x.ts:3 outside-owned-paths', 'gate', 'completed'),
+        gateRow('1 finding(s): leftover/x.ts:3 outside-owned-paths'),
       ],
     });
     expect(gate.causes).toEqual([{
@@ -120,6 +140,39 @@ describe('outside-scope file in the park notice', () => {
     expect(parkCauseText(gate.causes![0]!)).toBe(
       'gate/gate-failed (diff-check-outside-owned-paths), resume may help, outside-scope file: leftover/x.ts',
     );
+  });
+
+  it('reads the offending file of a failed gate diff check from the stored gate predicate row', async () => {
+    const several = await noticeFor(GATE_REFUSAL, {
+      listJournalEntriesForAttempt: async () => [
+        gateRow('3 finding(s): leftover/one.ts:3 outside-owned-paths; leftover/two.ts outside-allowed-paths; leftover/three.ts outside-owned-paths'),
+      ],
+    });
+    expect(several.causes![0]).toMatchObject({ file: 'leftover/one.ts', more: 2 });
+
+    const other = await noticeFor(GATE_REFUSAL, {
+      listJournalEntriesForAttempt: async () => [
+        entry(
+          JSON.stringify({
+            predicate: 'build',
+            kind: 'command',
+            verdict: 'fail',
+            exitCode: 1,
+            durationMs: 12,
+            detail: '1 finding(s): leftover/other.ts outside-owned-paths',
+          }),
+          'accept',
+          'refused',
+        ),
+      ],
+    });
+    expect(other.causes![0]).not.toHaveProperty('file');
+
+    const unreadable = await noticeFor(GATE_REFUSAL, {
+      listJournalEntriesForAttempt: async () => [entry('{not json', 'accept', 'refused')],
+    });
+    expect(unreadable.causesState).toBe('listed');
+    expect(unreadable.causes![0]).not.toHaveProperty('file');
   });
 
   it('reads production rule-at-path diff-findings details and keeps the file and extra count', async () => {
