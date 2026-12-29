@@ -762,6 +762,14 @@ export const DEFAULT_CONDUCTOR_MAX_SEAT_PARKS = 3;
 export const CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS = Object.freeze({ min: 1, max: 168 });
 export const DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS = 24;
 
+/** Inclusive bounds and default of `policy.conductor.maxDiffLines`: changed lines of one run's diff. */
+export const CONDUCTOR_MAX_DIFF_LINES_BOUNDS = Object.freeze({ min: 100, max: 20000 });
+export const DEFAULT_CONDUCTOR_MAX_DIFF_LINES = 1500;
+
+/** Inclusive bounds and default of `policy.conductor.maxDiffFiles`: changed files of one run's diff. */
+export const CONDUCTOR_MAX_DIFF_FILES_BOUNDS = Object.freeze({ min: 1, max: 200 });
+export const DEFAULT_CONDUCTOR_MAX_DIFF_FILES = 30;
+
 /** Inclusive bounds for the orchestrator tick's pass interval and retention settings. */
 export const CONDUCTOR_ORCHESTRATOR_TICK_EVERY_PASSES_BOUNDS = Object.freeze({ min: 1, max: 1000 });
 export const CONDUCTOR_ORCHESTRATOR_TICK_TIMEOUT_MINUTES_BOUNDS = Object.freeze({ min: 1, max: 30 });
@@ -1550,6 +1558,8 @@ function freshDefaultConductorPolicy(): ResolvedConductorPolicy {
     reviewFixRounds: freshDefaultConductorReviewFixRounds(),
     maxSeatParks: DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
+    maxDiffLines: DEFAULT_CONDUCTOR_MAX_DIFF_LINES,
+    maxDiffFiles: DEFAULT_CONDUCTOR_MAX_DIFF_FILES,
     gateSequence: false,
     detachedReviews: false,
     reviewQueueCap: false,
@@ -1658,6 +1668,20 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     CONDUCTOR_WAIT_ATTENTION_HOURS_BOUNDS,
   );
   if (Object.hasOwn(block, 'waitAttentionHours') && waitAttentionHours === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const maxDiffLines = readBoundedInteger(
+    readOwnDataProperty(block, 'maxDiffLines'),
+    CONDUCTOR_MAX_DIFF_LINES_BOUNDS,
+  );
+  if (Object.hasOwn(block, 'maxDiffLines') && maxDiffLines === undefined) {
+    return freshDefaultConductorPolicy();
+  }
+  const maxDiffFiles = readBoundedInteger(
+    readOwnDataProperty(block, 'maxDiffFiles'),
+    CONDUCTOR_MAX_DIFF_FILES_BOUNDS,
+  );
+  if (Object.hasOwn(block, 'maxDiffFiles') && maxDiffFiles === undefined) {
     return freshDefaultConductorPolicy();
   }
   const gateSequence = readOwnDataProperty(block, 'gateSequence');
@@ -1782,6 +1806,8 @@ export function resolveConductorPolicy(policy: PolicySection | undefined): Resol
     reviewFixRounds,
     maxSeatParks: maxSeatParks ?? DEFAULT_CONDUCTOR_MAX_SEAT_PARKS,
     waitAttentionHours: waitAttentionHours ?? DEFAULT_CONDUCTOR_WAIT_ATTENTION_HOURS,
+    maxDiffLines: maxDiffLines ?? DEFAULT_CONDUCTOR_MAX_DIFF_LINES,
+    maxDiffFiles: maxDiffFiles ?? DEFAULT_CONDUCTOR_MAX_DIFF_FILES,
     gateSequence: gateSequence === true,
     detachedReviews: detachedReviews === true,
     reviewQueueCap: reviewQueueCap === true,
