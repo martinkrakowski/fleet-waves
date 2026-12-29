@@ -846,8 +846,12 @@ export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Prom
 const REVIEWER_SILENCE_WINDOW_MS = 6 * 60 * 60 * 1000;
 /** The most attempts the reading walks; a store with more is unknown, never a shorter list. */
 const REVIEWER_SILENCE_MAX_ATTEMPTS = 20_000;
-/** A review result's journal key: `<run>/r<n>/(brief-check|code-review|pre-merge)/<seatIndex>@<head short sha>[.../retry<k>]`. */
-const REVIEWER_SILENCE_KEY = /^[^/]+\/r\d+\/(?:brief-check|code-review|pre-merge)\/(\d+)@([0-9a-f]+)(?:\/retry\d+)?$/;
+/**
+ * A review result's journal key: `<run>/r<n>/(brief-check|code-review)/<seatIndex>@<head short sha>[.../retry<k>]`.
+ * A `pre-merge` result is left out on purpose: its index counts in the high-risk reviewer chain, which the
+ * frozen seat plan does not hold, so reading it against the plan's review seats would name another reviewer.
+ */
+const REVIEWER_SILENCE_KEY = /^[^/]+\/r\d+\/(?:brief-check|code-review)\/(\d+)@([0-9a-f]+)(?:\/retry\d+)?$/;
 
 export interface ReviewerSilenceDeps {
   /** The pass's own run listing and per-run journals, already loaded and shared with the other readers of the pass. */
@@ -1012,7 +1016,7 @@ function reviewerSeatOf(
 }
 
 /**
- * The reviewer-silence reading: the review results of the last six hours, each resolved to its reviewer seat
+ * The reviewer-silence reading: the brief-check and code-review results of the last six hours, each resolved to its reviewer seat
  * through the run's frozen seat plans, summarized by seat. A store or record that cannot be read, or a review
  * entry whose seat cannot be resolved, makes the whole reading null (unavailable), never a shorter list; no
  * review entry in the window at all is an empty list. Read-only.
