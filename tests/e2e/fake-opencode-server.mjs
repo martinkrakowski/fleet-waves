@@ -91,6 +91,11 @@ const server = http.createServer((req, res) => {
         sessions.delete(parts[2]);
         return send(200, { interrupted: true });
       }
+      if (parts.length === 4 && parts[1] === 'session' && parts[3] === 'message' && req.method === 'GET') {
+        // No message, so no background work: a session that is idle has ended.
+        if (!sessions.has(parts[2])) return send(404, { error: 'not found' });
+        return send(200, { data: [], cursor: {} });
+      }
       if (parts.length === 2 && parts[0] === '__start' && req.method === 'POST') {
         const session = sessions.get(parts[1]);
         if (session === undefined) return send(404, { error: 'not found' });

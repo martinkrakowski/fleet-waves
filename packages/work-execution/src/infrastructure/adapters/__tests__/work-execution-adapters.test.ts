@@ -34,6 +34,7 @@ import { ExecutionRunnerAdapter } from '../ExecutionRunnerAdapter.adapter.js';
 import { WorkOrderRepositoryAdapter } from '../WorkOrderRepositoryAdapter.adapter.js';
 import { WorkspaceAdapter } from '../WorkspaceAdapter.adapter.js';
 import { LocalExecutor } from '../LocalExecutor.adapter.js';
+import { withSettledSession } from './settled-session.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -201,7 +202,7 @@ function scriptedRunner(
     if (result instanceof Error) throw result;
     return result;
   };
-  return { runner, calls };
+  return { runner: withSettledSession(runner), calls };
 }
 
 describe('WorkOrderRepositoryAdapter', () => {

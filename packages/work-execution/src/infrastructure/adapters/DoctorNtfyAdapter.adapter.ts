@@ -9,6 +9,7 @@
 
 import { types } from 'node:util';
 
+import type { OwnerNotificationDeliveryFailureCode } from '@fleet/operator-coordination';
 import { containsSecretShape, snapshotPlainData, type IsProxy } from '@fleet/shared';
 
 import type {
@@ -47,6 +48,81 @@ function isAbort(error: unknown): boolean {
   return name === 'AbortError' || name === 'TimeoutError';
 }
 
+/** The shared ntfy HTTP send options used by the doctor and owner-alert adapters. */
+export interface NtfyHttpSendOptions {
+  readonly endpoint: string;
+  readonly tokenFile: string;
+  readonly title: string;
+  readonly body: string;
+  readonly tags?: string;
+  readonly timeoutMs?: number;
+  readonly fetchImpl?: typeof fetch;
+}
+
+export type NtfyHttpSendResult =
+  | { readonly outcome: 'sent' }
+  | { readonly outcome: 'refused'; readonly reasonCode: OwnerNotificationDeliveryFailureCode };
+
+/**
+ * One ntfy POST behind the validated endpoint and per-send bearer-token rules.
+ * The token stays in this call's local scope; no result or error carries it or
+ * the response body. Never throws.
+ */
+export async function postNtfyText(options: NtfyHttpSendOptions): Promise<NtfyHttpSendResult> {
+  try {
+    const checked = checkOtlpEndpoint(options.endpoint);
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (
+      !checked.ok ||
+      typeof options.tokenFile !== 'string' ||
+      !Number.isSafeInteger(timeoutMs) ||
+      timeoutMs < 1
+    ) {
+      return { outcome: 'refused', reasonCode: 'not-configured' };
+    }
+    // The token is read per send and stays in this scope; it is in no return value or error.
+    const token = readOtlpTokenFile(options.tokenFile);
+    if (!token.ok) {
+      return { outcome: 'refused', reasonCode: token.reason };
+    }
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${token.token}`,
+      'content-type': 'text/plain; charset=utf-8',
+      'x-title': options.title,
+    };
+    if (options.tags !== undefined) {
+      headers.tags = options.tags;
+    }
+    let response: Response;
+    try {
+      response = await (options.fetchImpl ?? fetch)(checked.url.toString(), {
+        method: 'POST',
+        headers,
+        body: options.body,
+        signal: AbortSignal.timeout(timeoutMs),
+        redirect: 'error',
+      });
+    } catch (error) {
+      return { outcome: 'refused', reasonCode: isAbort(error) ? 'timeout' : 'unreachable' };
+    }
+    const status = response.status;
+    if (status >= 200 && status < 300) {
+      return { outcome: 'sent' };
+    }
+    if (status === 401 || status === 403) {
+      return { outcome: 'refused', reasonCode: 'unauthorized' };
+    }
+    if (status >= 500 && status < 600) {
+      return { outcome: 'refused', reasonCode: 'server-error' };
+    }
+    return { outcome: 'refused', reasonCode: 'rejected' };
+  } catch {
+    return { outcome: 'refused', reasonCode: 'unreachable' };
+  }
+}
+
+const DOCTOR_TRANSPORT_CODES: readonly string[] = ['unauthorized', 'rejected', 'server-error', 'unreachable'];
+
 export class DoctorNtfyAdapter implements DoctorNotifierPort {
   private readonly url: URL | null;
   private readonly publisherId: string;
@@ -78,29 +154,20 @@ export class DoctorNtfyAdapter implements DoctorNotifierPort {
       if (text === null) {
         return refused('invalid-input');
       }
-      // The token is read per send and stays in this scope; it is in no return value or error.
-      const token = readOtlpTokenFile(this.options.tokenFile);
-      if (!token.ok) {
-        return refused(token.reason);
+      const result = await postNtfyText({
+        endpoint: this.options.endpoint,
+        tokenFile: this.options.tokenFile,
+        title: this.publisherId,
+        body: text,
+        tags: this.publisherId,
+        timeoutMs: this.timeoutMs,
+        fetchImpl: this.fetchImpl,
+      });
+      if (result.outcome === 'sent') {
+        return { outcome: 'sent' };
       }
-      let response: Response;
-      try {
-        response = await this.fetchImpl(this.url.toString(), {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${token.token}`,
-            'content-type': 'text/plain; charset=utf-8',
-            'x-title': this.publisherId,
-            tags: this.publisherId,
-          },
-          body: text,
-          signal: AbortSignal.timeout(this.timeoutMs),
-          redirect: 'error',
-        });
-      } catch (error) {
-        return refused(isAbort(error) ? 'timeout' : 'transport-failed');
-      }
-      return response.ok ? { outcome: 'sent' } : refused('transport-failed');
+      const code = result.reasonCode;
+      return refused(DOCTOR_TRANSPORT_CODES.includes(code) ? 'transport-failed' : code);
     } catch {
       return refused('transport-failed');
     }
