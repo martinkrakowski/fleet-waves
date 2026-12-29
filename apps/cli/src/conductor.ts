@@ -29,7 +29,17 @@
  * I/O here goes through the injected `CliIo`.
  */
 
-import { constants as fsConstants, mkdtempSync, readFileSync, rmSync, type Dirent } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  type Dirent,
+} from 'node:fs';
 import {
   lstat as fsLstat,
   mkdir as fsMkdir,
@@ -44,6 +54,7 @@ import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { types } from 'node:util';
 
+import { containsSecretShape } from '@fleet/shared';
 import {
   parseLaneRunKey,
   resolveLaneRunBaseBranch,
@@ -75,6 +86,9 @@ import {
   type RunTelemetryMarkPort,
   type WorkOrderRecord,
   type StartLaneRunResult,
+  type StartLaneRunResumeHandover,
+  type StartLaneRunResumeRequest,
+  MAX_HANDOVER_BRIEF_BYTES,
   type ReapOrphanReservationsResult,
   CRASHED_START_NOTICE_MINUTES,
   crashedStartNoticeSummary,
@@ -202,7 +216,7 @@ export const CONDUCTOR_HELP = `Usage: fleet-v2 conductor status [<runId>]
        fleet-v2 conductor halt [--lift]
        fleet-v2 conductor stop <runId> [--force] [--revision <n>]
        fleet-v2 conductor resume <runId> [--revision <n>]
-       fleet-v2 conductor start --brief-request <file.json> --tier 1|2 [--run-id <id> --attempt-id <id>] [--max-active-runs <n>]
+       fleet-v2 conductor start --brief-request <file.json> --tier 1|2 [--run-id <id> --attempt-id <id>] [--max-active-runs <n>] [--from-branch <branch> --from-head <sha> --handover <brief.md>]
        fleet-v2 conductor start --abandon --run-id <id> --attempt-id <id>
        fleet-v2 conductor run --live|--dry-run [--once] [--max-active-runs <n>] [--pass-concurrency <n>]
        fleet-v2 conductor reap --worktrees|--sessions|--reservations [--dry-run] [--yes] [--force-unsealed]
@@ -300,6 +314,11 @@ nothing.
 start --abandon works while the conductor is disabled. The status document
 also lists the reservations a crashed start left held, and conductor start
 raises one attention item per crashed start.
+start with --from-branch, --from-head and --handover starts a new run from a
+stopped run's branch at that exact head. It needs all three flags and
+policy.conductor.salvageResume; the brief request must carry the brief text in
+proseMarkdown and no handWrittenBriefPath (else invalid-request), and the old
+worktree of the branch must be removed first.
 
 Each subcommand prints one JSON document on stdout (conductor run prints one
 JSON line per pass; conductor schedule without --json prints text lines and,
@@ -568,6 +587,9 @@ interface StartFlags {
   readonly attemptId?: string;
   readonly maxActiveRuns: number;
   readonly abandon: boolean;
+  readonly fromBranch?: string;
+  readonly fromHead?: string;
+  readonly handover?: string;
   /** Present only to reject them as usage errors. */
   readonly dryRun: boolean;
   readonly live: boolean;
@@ -580,15 +602,31 @@ function positiveInt(value: string | undefined): number | null {
   return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
 }
 
+type ResumeFlag = 'from-branch' | 'from-head' | 'handover';
+
+/** The flags of a resumed start, given all together or not at all, and their fields. */
+const RESUME_FLAG_FIELDS: Readonly<Record<ResumeFlag, 'fromBranch' | 'fromHead' | 'handover'>> = {
+  'from-branch': 'fromBranch',
+  'from-head': 'fromHead',
+  handover: 'handover',
+};
+const RESUME_FLAGS = Object.keys(RESUME_FLAG_FIELDS) as readonly ResumeFlag[];
+
+/** The resume flag a token names (`--flag` or `--flag=value`), or null. */
+function resumeFlagOf(token: string): ResumeFlag | null {
+  return RESUME_FLAGS.find((flag) => token === `--${flag}` || token.startsWith(`--${flag}=`)) ?? null;
+}
+
 /**
  * `conductor start`'s private flag reader: `--brief-request <file>`,
  * `--tier <n>`, `--run-id`, `--attempt-id`, `--max-active-runs <n>`,
+ * `--from-branch`, `--from-head`, `--handover` (none of the three empty),
  * `--abandon`; `--dry-run` and `--live` are read only to be refused. An
  * unknown flag, a repeated flag, a second value or a positional is a usage
  * error.
  */
 function readStartFlags(argv: readonly string[], io: CliIo): StartFlags | null {
-  const flags: { briefRequest?: string; tier?: number; runId?: string; attemptId?: string; maxActiveRuns?: number } = {};
+  const flags: { briefRequest?: string; tier?: number; runId?: string; attemptId?: string; maxActiveRuns?: number; fromBranch?: string; fromHead?: string; handover?: string } = {};
   let abandon = false;
   let dryRun = false;
   let live = false;
@@ -622,7 +660,7 @@ function readStartFlags(argv: readonly string[], io: CliIo): StartFlags | null {
               ? 'attempt-id'
               : token === '--max-active-runs' || token.startsWith('--max-active-runs=')
                 ? 'max-active-runs'
-                : null;
+                : resumeFlagOf(token);
     if (token === '--abandon') {
       if (abandon) {
         io.stderr(`Repeated flag: ${token}\n${CONDUCTOR_HELP}\n`);
@@ -681,9 +719,82 @@ function readStartFlags(argv: readonly string[], io: CliIo): StartFlags | null {
       flags.maxActiveRuns = parsed;
       continue;
     }
-    flags.attemptId = value;
+    if (flag === 'attempt-id') {
+      flags.attemptId = value;
+      continue;
+    }
+    if (value === '') {
+      io.stderr(`--${flag} requires a value\n${CONDUCTOR_HELP}\n`);
+      return null;
+    }
+    flags[RESUME_FLAG_FIELDS[flag]] = value;
   }
   return { maxActiveRuns: 1, ...flags, abandon, dryRun, live };
+}
+
+/**
+ * Read a handover markdown file through one descriptor: no symlink is followed,
+ * a FIFO never blocks, only a regular file of 1 to MAX_HANDOVER_BRIEF_BYTES
+ * bytes of UTF-8 is accepted, and at most one byte more is read, so a file that
+ * grows after the size check is refused too. Every failure is
+ * `{ status: 'unreadable' }`: it never throws and never names the path.
+ */
+export function readHandoverFile(filePath: string): StartLaneRunResumeHandover {
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    const stats = fstatSync(fd);
+    if (!stats.isFile() || stats.size === 0 || stats.size > MAX_HANDOVER_BRIEF_BYTES) {
+      return { status: 'unreadable' };
+    }
+    const bytes = Buffer.alloc(MAX_HANDOVER_BRIEF_BYTES + 1);
+    let length = 0;
+    let count: number;
+    do {
+      count = readSync(fd, bytes, length, bytes.length - length, null);
+      length += count;
+    } while (count > 0 && length < bytes.length);
+    if (length === 0 || length > MAX_HANDOVER_BRIEF_BYTES) {
+      return { status: 'unreadable' };
+    }
+    return { status: 'read', markdown: new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length)) };
+  } catch {
+    return { status: 'unreadable' };
+  } finally {
+    closeQuietly(fd);
+  }
+}
+
+/** Close a read descriptor; a failed close cannot change what was read. */
+function closeQuietly(fd: number | null): void {
+  if (fd === null) return;
+  try {
+    closeSync(fd);
+  } catch {
+    // Nothing was written through it.
+  }
+}
+
+/** The values of the three resume flags, null when none is given, or 'partial'. */
+function resumeFlagsOf(
+  flags: StartFlags,
+): { readonly fromBranch: string; readonly fromHead: string; readonly handover: string } | 'partial' | null {
+  const { fromBranch, fromHead, handover } = flags;
+  if (fromBranch === undefined && fromHead === undefined && handover === undefined) return null;
+  if (fromBranch === undefined || fromHead === undefined || handover === undefined) return 'partial';
+  return { fromBranch, fromHead, handover };
+}
+
+/** The resume flags of a retry line; a secret-shaped value is replaced by a placeholder. */
+function retryResumeArgsOf(flags: StartFlags): string {
+  let args = '';
+  for (const flag of RESUME_FLAGS) {
+    const value = flags[RESUME_FLAG_FIELDS[flag]];
+    if (value !== undefined) {
+      args += ` --${flag} ${containsSecretShape(value) ? `<${flag}>` : value}`;
+    }
+  }
+  return args;
 }
 
 /** How the crashed-start scan went: the caller, not the helper, tells the operator. */
@@ -802,6 +913,15 @@ async function startCommand(
     );
     return 2;
   }
+  const resumeFlags = resumeFlagsOf(flags);
+  if (flags.abandon && resumeFlags !== null) {
+    io.stderr(`conductor start --abandon takes no --from-branch, --from-head or --handover\n${CONDUCTOR_HELP}\n`);
+    return 2;
+  }
+  if (resumeFlags === 'partial') {
+    io.stderr(`conductor start needs --from-branch, --from-head and --handover together\n${CONDUCTOR_HELP}\n`);
+    return 2;
+  }
   const driver = buildDriverOf(runtime, options, flags.maxActiveRuns);
   if (flags.abandon) {
     if (!flags.runId || !flags.attemptId) {
@@ -825,6 +945,12 @@ async function startCommand(
     // Checked before the brief file is read and before the start port is
     // called: a disabled conductor must not touch host state.
     io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'conductor-disabled' })}\n`);
+    return 1;
+  }
+  if (resumeFlags !== null && driver.policy.salvageResume !== true) {
+    // Checked before the brief and handover files are read and before the
+    // crashed-start scan writes: with the switch off a resume touches nothing.
+    io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'invalid-request' })}\n`);
     return 1;
   }
   if ((flags.runId === undefined) !== (flags.attemptId === undefined)) {
@@ -853,6 +979,8 @@ async function startCommand(
     io.stderr(`conductor start has no start port in this driver\n${CONDUCTOR_HELP}\n`);
     return 2;
   }
+  const resume: StartLaneRunResumeRequest | null =
+    resumeFlags === null ? null : { ...resumeFlags, handover: readHandoverFile(resumeFlags.handover) };
   // AD-2: surface crashed-start reservations as attention items. The flags
   // and the brief are validated above; the scan writes stored items, so it
   // must not run before a usage error. Best-effort; a retry with the same
@@ -869,6 +997,7 @@ async function startCommand(
     runPolicyRevision: driver.runPolicyRevision,
     brief: brief as never,
     nowIso: nowIsoOf(options),
+    ...(resume === null ? {} : { resume }),
   });
   if (result.outcome === 'incomplete') {
     io.stdout(
@@ -878,7 +1007,7 @@ async function startCommand(
         attemptId: result.attemptId,
         step: result.step,
         reason: result.reason,
-        retry: `conductor start --brief-request ${flags.briefRequest} --tier ${flags.tier} --run-id ${result.runId} --attempt-id ${result.attemptId}${flags.maxActiveRuns !== undefined && flags.maxActiveRuns !== 1 ? ` --max-active-runs ${flags.maxActiveRuns}` : ''}`,
+        retry: `conductor start --brief-request ${flags.briefRequest} --tier ${flags.tier} --run-id ${result.runId} --attempt-id ${result.attemptId}${flags.maxActiveRuns !== undefined && flags.maxActiveRuns !== 1 ? ` --max-active-runs ${flags.maxActiveRuns}` : ''}${retryResumeArgsOf(flags)}`,
       })}\n`,
     );
     await raiseStartIncompleteAttention(runtime, brief, result, nowIsoOf(options), io);
