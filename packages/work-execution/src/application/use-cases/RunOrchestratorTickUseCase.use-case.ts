@@ -438,15 +438,24 @@ function modelUnavailableDecision(): TickDecision {
   };
 }
 
-function validCost(usage: OrchestratorModelUsage | null | undefined): boolean {
+function isNullableNonNegativeInteger(value: unknown): boolean {
+  return value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
+}
+
+function validUsage(usage: OrchestratorModelUsage | null | undefined): boolean {
   if (usage === null || usage === undefined) {
     return true;
   }
   const cost = usage.costUsd;
-  if (cost === null || cost === undefined) {
-    return true;
-  }
-  return typeof cost === 'number' && Number.isFinite(cost) && cost >= 0;
+  const costValid = cost === null
+    || cost === undefined
+    || (typeof cost === 'number' && Number.isFinite(cost) && cost >= 0);
+  return costValid
+    && isNullableNonNegativeInteger(usage.inputTokens)
+    && isNullableNonNegativeInteger(usage.outputTokens)
+    && typeof usage.durationMs === 'number'
+    && Number.isSafeInteger(usage.durationMs)
+    && usage.durationMs >= 0;
 }
 
 function normalizedUsage(
@@ -469,8 +478,8 @@ function validateModelAnswer(answer: OrchestratorModelAnswer): ValidatedModelAns
   const seatValid = typeof answer.seatId === 'string'
     && answer.seatId.length > 0
     && answer.seatId.length <= 128;
-  const costValid = validCost(answer.usage);
-  if (!seatValid || !costValid) {
+  const usageValid = validUsage(answer.usage);
+  if (!seatValid || !usageValid) {
     return {
       ok: false,
       seatId: null,

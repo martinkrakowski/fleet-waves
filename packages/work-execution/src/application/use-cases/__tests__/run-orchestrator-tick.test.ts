@@ -1053,6 +1053,21 @@ describe('RunOrchestratorTickUseCase', () => {
       expect(invalidCost.records[0]).toMatchObject({ outcome: 'failed', seatId: null, usage: null });
     }
 
+    for (const invalidUsage of [
+      { ...usage(), inputTokens: -1 },
+      { ...usage(), outputTokens: -1 },
+      { ...usage(), durationMs: -1 },
+      { ...usage(), durationMs: 1.5 },
+      { ...usage(), durationMs: Number.NaN },
+    ]) {
+      const badUsage = harness({
+        models: (calls) => [fakeModel(SEAT_A, () => answered(SEAT_A, text, invalidUsage), calls)],
+      });
+      const result = await badUsage.useCase.execute({ mode: 'shadow', input: passInput() });
+      expect(result.outcome, JSON.stringify(invalidUsage)).toBe('failed');
+      expect(badUsage.records[0]).toMatchObject({ outcome: 'failed', seatId: null, usage: null });
+    }
+
     for (const seatId of ['', 's'.repeat(129)]) {
       const invalidSeat = harness({
         models: (calls) => [fakeModel(SEAT_A, () => answered(seatId, text), calls)],
