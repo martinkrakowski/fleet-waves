@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   buildOrchestratorSnapshot,
+  ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES,
   renderOrchestratorSnapshot,
   snapshotHash,
   type OrchestratorSha256,
@@ -20,6 +21,7 @@ import {
 } from '../../../domain/orchestrator-proposal.js';
 import { redactOrchestratorText } from '../../../domain/orchestrator-redaction.js';
 import { ORCHESTRATOR_TICK_PROMPT } from '../../../domain/orchestrator-tick-prompt.js';
+import { FileOrchestratorTickJournalAdapter } from '../../../infrastructure/adapters/FileOrchestratorTickJournalAdapter.adapter.js';
 import type {
   OrchestratorModelPort,
   OrchestratorModelResult,
@@ -33,6 +35,7 @@ import type {
 } from '../../ports/out/OrchestratorTickJournalPort.out-port.js';
 import {
   RunOrchestratorTickUseCase,
+  type OrchestratorTextRedactor,
   type RunOrchestratorTickDependencies,
 } from '../RunOrchestratorTickUseCase.use-case.js';
 
@@ -70,6 +73,61 @@ function passInput(): Record<string, unknown> {
       releaseRunning: false,
       capacity: [{ host: 'host-a', lanesInUse: 1, lanesMax: 4, gateSlots: 8 }],
     },
+  };
+}
+
+function oversizedPassInput(): Record<string, unknown> {
+  const longValue = 'x'.repeat(128);
+  const runs = Array.from({ length: 200 }, (_value, index) => ({
+    runId: `run-${String(index).padStart(26, '0')}`,
+    workOrderId: longValue,
+    state: 'code-review',
+    round: 1,
+    parkReason: longValue,
+    pendingIntent: { step: longValue, reconciliation: 'unread' },
+    minutesInState: 0,
+    stageLimitMinutes: 0,
+    minutesSinceActivity: 0,
+  }));
+  return {
+    ...passInput(),
+    runs,
+    ops: {
+      releaseRunning: false,
+      dayState: 'é'.repeat(4_000),
+    },
+  };
+}
+
+function staleReleaseInput(): Record<string, unknown> {
+  return {
+    ...passInput(),
+    ops: {
+      releaseRunning: false,
+      notes: ['release-stale:60', 'release-stale:90'],
+    },
+  };
+}
+
+function journalRecord(
+  overrides: Partial<OrchestratorTickRecord> = {},
+): OrchestratorTickRecord {
+  return {
+    tickId: `tick-${'B'.repeat(26)}`,
+    startedAt: NOW,
+    modeConfigured: 'shadow',
+    modeApplied: 'shadow',
+    snapshotHash: SNAPSHOT_HASH,
+    snapshotBytes: Buffer.byteLength(SNAPSHOT_TEXT, 'utf8'),
+    seatId: SEAT_A,
+    outcome: 'no-op',
+    reasoning: 'previous tick',
+    proposals: [],
+    verdicts: [],
+    actions: [],
+    usage: null,
+    appliedFor: null,
+    ...overrides,
   };
 }
 
@@ -150,6 +208,10 @@ interface HarnessOptions {
   readonly models?: (calls: AskCall[]) => readonly OrchestratorModelPort[];
   readonly appendResult?: OrchestratorJournalWrite;
   readonly appendThrows?: boolean;
+  readonly appendNever?: boolean;
+  readonly journalRecords?: readonly OrchestratorTickRecord[];
+  readonly journalListThrows?: boolean;
+  readonly journalListNever?: boolean;
   readonly overrides?: Partial<RunOrchestratorTickDependencies>;
   readonly omit?: readonly (keyof RunOrchestratorTickDependencies)[];
 }
@@ -159,13 +221,17 @@ interface Harness {
   readonly askCalls: AskCall[];
   readonly records: OrchestratorTickRecord[];
   readonly appendCalls: number;
+  readonly listCalls: number;
+  readonly listQueries: Array<{ limit: number }>;
   readonly redactCalls: Array<{ text: unknown; maxBytes: unknown }>;
 }
 
 function harness(options: HarnessOptions = {}): Harness {
   const askCalls: AskCall[] = [];
   const records: OrchestratorTickRecord[] = [];
+  const listQueries: Array<{ limit: number }> = [];
   let appendCalls = 0;
+  let listCalls = 0;
   const redactCalls: Array<{ text: unknown; maxBytes: unknown }> = [];
   const redact: typeof redactOrchestratorText = (text, maxBytes) => {
     redactCalls.push({ text, maxBytes });
@@ -177,10 +243,24 @@ function harness(options: HarnessOptions = {}): Harness {
   const models = options.models
     ? options.models(askCalls)
     : [fakeModel(SEAT_A, () => answered(SEAT_A, defaultAnswer), askCalls)];
-  const journal: Pick<OrchestratorTickJournalPort, 'append'> = {
+  const journal: Pick<OrchestratorTickJournalPort, 'append' | 'list'> = {
+    list: async (query) => {
+      listCalls += 1;
+      listQueries.push({ limit: query.limit });
+      if (options.journalListNever) {
+        return await new Promise<readonly OrchestratorTickRecord[]>(() => {});
+      }
+      if (options.journalListThrows) {
+        throw new Error('MARK-JOURNAL-LIST');
+      }
+      return options.journalRecords ?? [];
+    },
     append: async (record) => {
       appendCalls += 1;
       records.push(record);
+      if (options.appendNever) {
+        return await new Promise<OrchestratorJournalWrite>(() => {});
+      }
       if (options.appendThrows) {
         throw new Error('MARK-JOURNAL-IO');
       }
@@ -211,6 +291,10 @@ function harness(options: HarnessOptions = {}): Harness {
     get appendCalls() {
       return appendCalls;
     },
+    get listCalls() {
+      return listCalls;
+    },
+    listQueries,
     redactCalls,
   };
 }
@@ -272,6 +356,31 @@ describe('RunOrchestratorTickUseCase', () => {
       appliedFor: null,
     });
     expect(h.records[0].reasoning).toContain('One unit is ready; the halt is clear.');
+  });
+
+  it('turns a synchronously thrown model call into one failed answer and asks the next model', async () => {
+    const text = answer('The queue is calm; one unit can start.', keyed({
+      dispatch: [{ lane: 'lane-ot-a', reason: 'ready for dispatch' }],
+    }));
+    const h = harness({
+      models: (askCalls) => [
+        {
+          seatId: SEAT_A,
+          ask: (request) => {
+            askCalls.push({ seatId: SEAT_A, request });
+            throw new Error('MARK-MODEL-SYNCHRONOUS-THROW');
+          },
+        },
+        fakeModel(SEAT_B, () => answered(SEAT_B, text), askCalls),
+      ],
+    });
+
+    const result = await h.useCase.execute({ mode: 'shadow', input: passInput() });
+
+    expect(result.outcome).toBe('proposed');
+    expect(result.seatId).toBe(SEAT_B);
+    expect(h.askCalls.map((call) => call.seatId)).toEqual([SEAT_A, SEAT_B]);
+    expect(h.appendCalls).toBe(1);
   });
 
   it('records model-unavailable with one attention signal when every model fails', async () => {
@@ -475,6 +584,19 @@ describe('RunOrchestratorTickUseCase', () => {
       expect(h.askCalls, String(bad)).toEqual([]);
       expect(h.appendCalls, String(bad)).toBe(0);
     }
+    for (const overrides of [
+      { maxSkipMinutes: 0 },
+      { maxSkipMinutes: 1.5 },
+      { appendTimeoutMs: 0 },
+      { appendTimeoutMs: Number.NaN },
+    ]) {
+      const h = harness({ overrides });
+      const result = await h.useCase.execute({ mode: 'shadow', input: passInput() });
+      expect(result.outcome, JSON.stringify(overrides)).toBe('failed');
+      expect(result.journal, JSON.stringify(overrides)).toBe('not-attempted');
+      expect(h.askCalls, JSON.stringify(overrides)).toEqual([]);
+      expect(h.appendCalls, JSON.stringify(overrides)).toBe(0);
+    }
     // Control: the complete dependency set does run.
     const control = harness();
     expect((await control.useCase.execute({ mode: 'shadow', input: passInput() })).outcome).toBe('proposed');
@@ -516,24 +638,30 @@ describe('RunOrchestratorTickUseCase', () => {
   });
 
   it('returns a failed journal append instead of throwing', async () => {
-    for (const write of [
-      { ok: false, reason: 'io' },
-      { ok: false, reason: 'invalid-record' },
-    ] as const) {
-      const h = harness({ appendResult: write });
-      const result = await h.useCase.execute({ mode: 'shadow', input: passInput() });
-      expect(result, write.reason).toEqual({
-        tickId: TICK_ID,
-        outcome: 'proposed',
-        journal: 'failed',
-        attention: [],
-        seatId: SEAT_A,
-        proposals: 1,
-        accepted: 1,
-        costUsd: COST_USD,
-      });
-      expect(h.appendCalls, write.reason).toBe(1);
-    }
+    const io = harness({ appendResult: { ok: false, reason: 'io' } });
+    expect(await io.useCase.execute({ mode: 'shadow', input: passInput() })).toEqual({
+      tickId: TICK_ID,
+      outcome: 'proposed',
+      journal: 'failed',
+      attention: [],
+      seatId: SEAT_A,
+      proposals: 1,
+      accepted: 1,
+      costUsd: COST_USD,
+    });
+    expect(io.appendCalls).toBe(1);
+    const refusing = harness({ appendResult: { ok: false, reason: 'invalid-record' } });
+    expect(await refusing.useCase.execute({ mode: 'shadow', input: passInput() })).toEqual({
+      tickId: TICK_ID,
+      outcome: 'failed',
+      journal: 'failed',
+      attention: [],
+      seatId: null,
+      proposals: 0,
+      accepted: 0,
+      costUsd: COST_USD,
+    });
+    expect(refusing.appendCalls).toBe(2);
     const throwing = harness({ appendThrows: true });
     const result = await throwing.useCase.execute({ mode: 'shadow', input: passInput() });
     expect(result.journal).toBe('failed');
@@ -663,5 +791,465 @@ describe('RunOrchestratorTickUseCase', () => {
       expect(h.askCalls).toEqual([]);
       expect(h.appendCalls).toBe(0);
     }
+  });
+
+  it('skips the model call when the snapshot is unchanged inside the skip window', async () => {
+    const previous = journalRecord({
+      outcome: 'proposed',
+      startedAt: '2026-12-29T09:59:00.000Z',
+    });
+    const skipped = journalRecord({
+      outcome: 'skipped-unchanged',
+      startedAt: NOW,
+    });
+    const h = harness({ journalRecords: [skipped, previous] });
+
+    const result = await h.useCase.execute({ mode: 'shadow', input: passInput() });
+
+    expect(result).toEqual({
+      tickId: TICK_ID,
+      outcome: 'skipped-unchanged',
+      journal: 'written',
+      attention: [],
+      seatId: null,
+      proposals: 0,
+      accepted: 0,
+      costUsd: null,
+    });
+    expect(h.listQueries).toEqual([{ limit: 64 }]);
+    expect(h.askCalls).toEqual([]);
+    expect(h.appendCalls).toBe(1);
+    expect(h.records[0]).toMatchObject({
+      outcome: 'skipped-unchanged',
+      seatId: null,
+      proposals: [],
+      verdicts: [],
+      usage: null,
+    });
+  });
+
+  it('asks again after a failed tick and when no record proves a skip', async () => {
+    const old = journalRecord({
+      outcome: 'proposed',
+      startedAt: '2026-12-29T07:58:00.000Z',
+    });
+    const otherHash = journalRecord({
+      outcome: 'no-op',
+      snapshotHash: 'f'.repeat(64),
+    });
+    const cases: readonly (readonly OrchestratorTickRecord[])[] = [
+      [journalRecord({ outcome: 'failed' })],
+      [journalRecord({ outcome: 'model-unavailable' })],
+      [journalRecord({ outcome: 'unparseable' })],
+      [journalRecord({ outcome: 'failed' }), journalRecord({ outcome: 'proposed' })],
+      [],
+      [old],
+      [otherHash],
+      [journalRecord({
+        outcome: 'proposed',
+        startedAt: '2026-12-29T10:01:00.000Z',
+      })],
+    ];
+
+    for (const journalRecords of cases) {
+      const h = harness({ journalRecords });
+      const result = await h.useCase.execute({ mode: 'shadow', input: passInput() });
+
+      expect(result.outcome).toBe('proposed');
+      expect(h.askCalls).toHaveLength(1);
+      expect(h.appendCalls).toBe(1);
+    }
+
+    const shortWindow = harness({
+      journalRecords: [journalRecord({
+        outcome: 'no-op',
+        startedAt: '2026-12-29T09:55:00.000Z',
+      })],
+      overrides: { maxSkipMinutes: 5 },
+    });
+    expect((await shortWindow.useCase.execute({ mode: 'shadow', input: passInput() })).outcome).toBe('proposed');
+    expect(shortWindow.askCalls).toHaveLength(1);
+  });
+
+  it('records failed when the journal list throws', async () => {
+    const h = harness({ journalListThrows: true });
+
+    const result = await h.useCase.execute({ mode: 'shadow', input: passInput() });
+
+    expect(result).toEqual({
+      tickId: TICK_ID,
+      outcome: 'failed',
+      journal: 'written',
+      attention: ['orchestrator-tick-journal-unreadable'],
+      seatId: null,
+      proposals: 0,
+      accepted: 0,
+      costUsd: null,
+    });
+    expect(h.listCalls).toBe(1);
+    expect(h.askCalls).toEqual([]);
+    expect(h.appendCalls).toBe(1);
+    expect(h.records[0]).toMatchObject({
+      outcome: 'failed',
+      seatId: null,
+      proposals: [],
+      verdicts: [],
+      usage: null,
+    });
+  });
+
+  it('records failed with snapshot-too-large without calling a model', async () => {
+    const input = oversizedPassInput();
+    const built = buildOrchestratorSnapshot(input, isProxy);
+    if (!built.ok) {
+      throw new Error(`test snapshot refused: ${built.reason}`);
+    }
+    const rendered = renderOrchestratorSnapshot(built.snapshot);
+    const bytes = Buffer.byteLength(rendered, 'utf8');
+    expect(bytes).toBeGreaterThan(ORCHESTRATOR_SNAPSHOT_TEXT_MAX_BYTES);
+    const h = harness();
+
+    const result = await h.useCase.execute({ mode: 'shadow', input });
+
+    expect(result.outcome).toBe('failed');
+    expect(result.journal).toBe('written');
+    expect(result.attention).toEqual([]);
+    expect(h.listCalls).toBe(0);
+    expect(h.askCalls).toEqual([]);
+    expect(h.appendCalls).toBe(1);
+    expect(h.records[0].reasoning).toBe(`snapshot-too-large bytes=${bytes}`);
+    expect(h.records[0].snapshotBytes).toBe(bytes);
+
+    const hashThrow = harness({
+      overrides: { sha256: () => {
+        throw new Error('MARK-HASH');
+      } },
+    });
+    const hashResult = await hashThrow.useCase.execute({ mode: 'shadow', input });
+    expect(hashResult.outcome).toBe('failed');
+    expect(hashThrow.records[0].reasoning).toBe(`snapshot-too-large bytes=${bytes}`);
+    expect(hashThrow.askCalls).toEqual([]);
+  });
+
+  it('asks no further model after the tick deadline', async () => {
+    let reads = 0;
+    const h = harness({
+      models: (calls) => [
+        fakeModel(SEAT_A, () => new Promise<OrchestratorModelResult>(() => {}), calls),
+        fakeModel(SEAT_B, () => new Promise<OrchestratorModelResult>(() => {}), calls),
+      ],
+      overrides: {
+        tickDeadlineMs: 20,
+        nowIso: () => {
+          reads += 1;
+          if (reads < 3) {
+            return NOW;
+          }
+          return new Date(Date.parse(NOW) + 20).toISOString();
+        },
+      },
+    });
+
+    const result = await h.useCase.execute({ mode: 'shadow', input: passInput() });
+
+    expect(result.outcome).toBe('model-unavailable');
+    expect(result.attention).toEqual(['orchestrator-tick-no-model']);
+    expect(h.askCalls.map((call) => call.seatId)).toEqual([SEAT_A]);
+    expect(h.appendCalls).toBe(1);
+
+    const bounded = harness({
+      overrides: { modelTimeoutMs: 1_000, tickDeadlineMs: 500 },
+    });
+    expect((await bounded.useCase.execute({ mode: 'shadow', input: passInput() })).outcome).toBe('proposed');
+    expect(bounded.askCalls[0]?.request.timeoutMs).toBe(500);
+
+    let unreadableReads = 0;
+    const unreadableClock = harness({
+      overrides: {
+        nowIso: () => {
+          unreadableReads += 1;
+          if (unreadableReads === 1) {
+            return NOW;
+          }
+          throw new Error('MARK-CLOCK');
+        },
+      },
+    });
+    expect((await unreadableClock.useCase.execute({ mode: 'shadow', input: passInput() })).outcome).toBe('model-unavailable');
+    expect(unreadableClock.askCalls).toEqual([]);
+  }, 1_000);
+
+  it('raises one stale release attention signal per tick', async () => {
+    const h = harness();
+
+    const result = await h.useCase.execute({ mode: 'shadow', input: staleReleaseInput() });
+
+    expect(result.attention).toEqual(['orchestrator-release-stale']);
+    expect(result.attention.filter((signal) => signal === 'orchestrator-release-stale')).toHaveLength(1);
+
+    const failed = harness({ journalListThrows: true });
+    const failedResult = await failed.useCase.execute({ mode: 'shadow', input: staleReleaseInput() });
+    expect(failedResult.outcome).toBe('failed');
+    expect(failedResult.attention.filter((signal) => signal === 'orchestrator-release-stale')).toHaveLength(1);
+
+    const hashFailure = harness({
+      overrides: { sha256: () => {
+        throw new Error('MARK-HASH');
+      } },
+    });
+    const hashResult = await hashFailure.useCase.execute({ mode: 'shadow', input: staleReleaseInput() });
+    expect(hashResult.outcome).toBe('failed');
+    expect(hashResult.attention.filter((signal) => signal === 'orchestrator-release-stale')).toHaveLength(1);
+  });
+
+  it('enforces deadlines on never-resolving ask and append without making a second append', async () => {
+    const unreadable = harness({
+      journalListNever: true,
+      overrides: { appendTimeoutMs: 10 },
+    });
+    const unreadableResult = await unreadable.useCase.execute({ mode: 'shadow', input: passInput() });
+    expect(unreadableResult.outcome).toBe('failed');
+    expect(unreadableResult.attention).toContain('orchestrator-tick-journal-unreadable');
+    expect(unreadable.askCalls).toEqual([]);
+    expect(unreadable.appendCalls).toBe(1);
+
+    const waitingModel = harness({
+      models: (calls) => [
+        fakeModel(SEAT_A, () => new Promise<OrchestratorModelResult>(() => {}), calls),
+      ],
+      overrides: { modelTimeoutMs: 10, tickDeadlineMs: 1_000 },
+    });
+    const waitingResult = await waitingModel.useCase.execute({ mode: 'shadow', input: passInput() });
+    expect(waitingResult.outcome).toBe('model-unavailable');
+    expect(waitingModel.askCalls).toHaveLength(1);
+    expect(waitingModel.appendCalls).toBe(1);
+
+    const waitingJournal = harness({
+      appendNever: true,
+      overrides: { appendTimeoutMs: 10 },
+    });
+    const waitingJournalResult = await waitingJournal.useCase.execute({ mode: 'shadow', input: passInput() });
+    expect(waitingJournalResult.journal).toBe('failed');
+    expect(waitingJournal.appendCalls).toBe(1);
+  }, 2_000);
+
+  it('records failed on redactor failure answer, throwing redact or sha256, invalid costUsd, or oversized seatId', async () => {
+    const text = answer('Nothing should be accepted.', keyed());
+
+    const redactorFailure = harness({
+      models: (calls) => [fakeModel(SEAT_A, () => answered(SEAT_A, text), calls)],
+      overrides: { redact: () => ({ text: '', truncated: true, redactions: 0 }) },
+    });
+    expect((await redactorFailure.useCase.execute({ mode: 'shadow', input: passInput() })).outcome).toBe('failed');
+    expect(redactorFailure.records[0]).toMatchObject({ outcome: 'failed', proposals: [] });
+
+    const redactorThrow = harness({
+      models: (calls) => [fakeModel(SEAT_A, () => answered(SEAT_A, text), calls)],
+      overrides: { redact: () => {
+        throw new Error('MARK-REDACTOR');
+      } },
+    });
+    expect((await redactorThrow.useCase.execute({ mode: 'shadow', input: passInput() })).outcome).toBe('failed');
+
+    const hashThrow = harness({
+      overrides: { sha256: () => {
+        throw new Error('MARK-HASH');
+      } },
+    });
+    const hashResult = await hashThrow.useCase.execute({ mode: 'shadow', input: passInput() });
+    expect(hashResult.outcome).toBe('failed');
+    expect(hashThrow.askCalls).toEqual([]);
+
+    const usageWithoutCost = {
+      inputTokens: 120,
+      outputTokens: 40,
+      durationMs: 750,
+    } as unknown as OrchestratorModelUsage;
+    const absentCost = harness({
+      models: (calls) => [
+        fakeModel(SEAT_A, () => answered(SEAT_A, text, usageWithoutCost), calls),
+      ],
+    });
+    expect((await absentCost.useCase.execute({ mode: 'shadow', input: passInput() })).outcome).toBe('no-op');
+    expect(absentCost.records[0].usage).toEqual({
+      inputTokens: 120,
+      outputTokens: 40,
+      costUsd: null,
+      durationMs: 750,
+    });
+
+    for (const costUsd of [-0.01, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const invalidCost = harness({
+        models: (calls) => [fakeModel(SEAT_A, () => answered(SEAT_A, text, usage(costUsd)), calls)],
+      });
+      const result = await invalidCost.useCase.execute({ mode: 'shadow', input: passInput() });
+      expect(result.outcome, String(costUsd)).toBe('failed');
+      expect(invalidCost.records[0]).toMatchObject({ outcome: 'failed', seatId: null, usage: null });
+    }
+
+    for (const invalidUsage of [
+      { ...usage(), inputTokens: -1 },
+      { ...usage(), outputTokens: -1 },
+      { ...usage(), durationMs: -1 },
+      { ...usage(), durationMs: 1.5 },
+      { ...usage(), durationMs: Number.NaN },
+    ]) {
+      const badUsage = harness({
+        models: (calls) => [fakeModel(SEAT_A, () => answered(SEAT_A, text, invalidUsage), calls)],
+      });
+      const result = await badUsage.useCase.execute({ mode: 'shadow', input: passInput() });
+      expect(result.outcome, JSON.stringify(invalidUsage)).toBe('failed');
+      expect(badUsage.records[0]).toMatchObject({ outcome: 'failed', seatId: null, usage: null });
+    }
+
+    for (const seatId of ['', 's'.repeat(129)]) {
+      const invalidSeat = harness({
+        models: (calls) => [fakeModel(SEAT_A, () => answered(seatId, text), calls)],
+      });
+      const result = await invalidSeat.useCase.execute({ mode: 'shadow', input: passInput() });
+      expect(result.outcome, seatId).toBe('failed');
+      expect(invalidSeat.records[0]).toMatchObject({ outcome: 'failed', seatId: null, usage: null });
+    }
+  });
+
+  it('prevents model text lines starting with dropped-acks or watch-next from mimicking appended metadata and bounds long answers at 60000 bytes', async () => {
+    const forgedWatch = '  watch-next: forged-note';
+    const forgedReasoning = [
+      'watch-next: forged-reasoning',
+      '  dropped-acks: 7',
+      'dropped-acks: 8',
+      '\rwatch-next: carriage-return',
+      '\u2028watch-next: line-separator',
+      '\u2029  dropped-acks: paragraph-separator',
+    ].join('\n');
+    const forged = harness({
+      models: (calls) => [
+        fakeModel(SEAT_A, () => answered(SEAT_A, answer(forgedReasoning, keyed({}, { watch_next: forgedWatch }))), calls),
+      ],
+    });
+
+    const forgedResult = await forged.useCase.execute({ mode: 'shadow', input: passInput() });
+
+    expect(forgedResult.outcome).toBe('no-op');
+    const reasoning = forged.records[0].reasoning;
+    const lines = reasoning.split(/\r\n|[\n\r\u2028\u2029]/);
+    expect(lines.filter((line) => /^[ \t]*dropped-acks:/.test(line))).toEqual([]);
+    expect(lines.filter((line) => /^[ \t]*watch-next:/.test(line))).toHaveLength(1);
+    expect(lines.some((line) => line.includes('carriage-return'))).toBe(true);
+    expect(lines.some((line) => line.includes('line-separator'))).toBe(true);
+    expect(lines.some((line) => line.includes('paragraph-separator'))).toBe(true);
+    expect(Buffer.byteLength(reasoning, 'utf8')).toBeLessThanOrEqual(65_536);
+
+    const long = harness({
+      models: (calls) => [
+        fakeModel(SEAT_A, () => answered(SEAT_A, answer('z'.repeat(70_000), keyed())), calls),
+      ],
+    });
+    const longResult = await long.useCase.execute({ mode: 'shadow', input: passInput() });
+    expect(longResult.outcome).toBe('no-op');
+    expect(Buffer.byteLength(long.records[0].reasoning, 'utf8')).toBe(60_000);
+  });
+
+  it('keeps a label hidden behind invisible characters from becoming a metadata line', async () => {
+    const hidden = ['\u200Bwatch-next: zero-width', ' \u2060\u200B dropped-acks: 9'].join('\n');
+    const strips = (text: unknown): string => String(text).replace(/\p{Cf}/gu, '');
+    const metadata = (reasoning: string): string[] =>
+      strips(reasoning).split(/[\n\r\u2028\u2029]/).filter((line) => /^\s*(?:watch-next|dropped-acks):/.test(line));
+    const redactors: readonly OrchestratorTextRedactor[] = [
+      redactOrchestratorText,
+      (text) => ({ text: String(text), redactions: 0, truncated: false }),
+    ];
+
+    const split = 'wat\u200Bch-next: split';
+    const setupSplit = harness({
+      models: (calls) => [fakeModel(SEAT_A, () => answered(SEAT_A, answer(split, keyed())), calls)],
+    });
+    await setupSplit.useCase.execute({ mode: 'shadow', input: passInput() });
+    expect(setupSplit.records[0].reasoning.trimEnd()).toBe('watch~next: split');
+
+    for (const redact of redactors) {
+      const setup = harness({
+        overrides: { redact },
+        models: (calls) => [
+          fakeModel(SEAT_A, () => answered(SEAT_A, answer(hidden, keyed({}, { watch_next: 'ordinary' }))), calls),
+        ],
+      });
+
+      const result = await setup.useCase.execute({ mode: 'shadow', input: passInput() });
+
+      expect(result.outcome).toBe('no-op');
+      expect(metadata(setup.records[0].reasoning)).toEqual(['watch-next: ordinary']);
+    }
+  });
+
+  it('escapes labels in an answer of blank lines without a long scan', async () => {
+    const setup = harness({
+      models: (calls) => [
+        fakeModel(SEAT_A, () => answered(SEAT_A, answer(`${'\u2028'.repeat(9_000)}${' '.repeat(9_000)}watch-next: x`, keyed())), calls),
+      ],
+    });
+    const startedMs = performance.now();
+
+    const result = await setup.useCase.execute({ mode: 'shadow', input: passInput() });
+
+    expect(result.outcome).toBe('no-op');
+    expect(setup.records[0].reasoning).toContain('watch~next: x');
+    expect(performance.now() - startedMs).toBeLessThan(2_000);
+  });
+
+  it('redacts the free texts of a proposal so that the real journal accepts the record', async () => {
+    const sample = ['AKIA', '0123456789ABCDEF'].join('');
+    const journal = new FileOrchestratorTickJournalAdapter();
+    const setup = harness({
+      overrides: { journal },
+      models: (calls) => [
+        fakeModel(SEAT_A, () => answered(SEAT_A, answer('Two proposals.', keyed({
+          dispatch: [{ lane: 'lane-ot-a', reason: `start it with ${sample}` }],
+          escalate_to_owner: [{ text: `look at ${sample}`, reason: 'needs a decision' }],
+        }))), calls),
+      ],
+    });
+
+    const result = await setup.useCase.execute({ mode: 'shadow', input: passInput() });
+
+    expect(result).toMatchObject({ outcome: 'proposed', journal: 'written', proposals: 2 });
+    const [stored] = await journal.list({ limit: 1 });
+    expect(JSON.stringify(stored)).not.toContain(sample);
+    expect(stored.proposals[0]).toMatchObject({ kind: 'dispatch', lane: 'lane-ot-a' });
+    expect(stored.proposals[0].reason).toMatch(/^start it with \[redacted/);
+    expect(stored.proposals[1]).toMatchObject({ kind: 'escalateToOwner', reason: 'needs a decision' });
+  });
+
+  it('records a short failed tick when the real journal refuses the record', async () => {
+    const journal = new FileOrchestratorTickJournalAdapter();
+    const setup = harness({
+      overrides: { journal },
+      models: (calls) => [
+        fakeModel(SEAT_A, () => answered(SEAT_A, answer(['xAKIA', '0123456789ABCDEF'].join(''), keyed())), calls),
+      ],
+    });
+
+    const result = await setup.useCase.execute({ mode: 'shadow', input: passInput() });
+
+    expect(result).toMatchObject({ outcome: 'failed', journal: 'written', proposals: 0, seatId: null });
+    const stored = await journal.list({ limit: 5 });
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({ outcome: 'failed', reasoning: 'failed-record-refused', proposals: [] });
+  });
+
+  it('waits for the model when a timeout is longer than a timer can be', async () => {
+    const setup = harness({
+      overrides: { modelTimeoutMs: 2 ** 40, tickDeadlineMs: 2 ** 40, appendTimeoutMs: 2 ** 40 },
+      models: (calls) => [
+        fakeModel(SEAT_A, async () => {
+          await new Promise((resolve) => { setTimeout(resolve, 20); });
+          return answered(SEAT_A, answer('Slow but fine.', keyed()));
+        }, calls),
+      ],
+    });
+
+    const result = await setup.useCase.execute({ mode: 'shadow', input: passInput() });
+
+    expect(result).toMatchObject({ outcome: 'no-op', journal: 'written' });
   });
 });
