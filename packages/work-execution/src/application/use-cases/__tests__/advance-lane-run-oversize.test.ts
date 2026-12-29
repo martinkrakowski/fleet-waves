@@ -1102,7 +1102,7 @@ describe('early oversize park after collect', () => {
       const fix = await harness.attemptRepo.findAttemptById('attempt-example-2');
       expect(fix).not.toBeNull();
       if (fix !== null) {
-        await harness.attemptRepo.saveAttempt({ ...fix, revision: fix.revision + 1, state: 'collected', artifacts });
+        await harness.attemptRepo.saveAttempt({ ...fix, revision: (fix.revision ?? 0) + 1, state: 'collected', artifacts });
       }
       return nextPass({ ...harness.deps, attemptDiffFacts: facts.port }, '2026-10-27T10:03:00.000Z');
     };
