@@ -579,13 +579,23 @@ interface FactsFake {
 }
 
 function factsFake(patchBytes: number, generatedPatchBytes = 0): FactsFake {
+  return factsCountFake(1, ['src/a.ts'], patchBytes, generatedPatchBytes);
+}
+
+/** A facts fake whose changed-line count, changed files and byte sizes are all chosen. */
+function factsCountFake(
+  changedLines: number,
+  files: readonly string[],
+  patchBytes = 0,
+  generatedPatchBytes = 0,
+): FactsFake {
   const reads: ReadAttemptDiffFactsRequest[] = [];
   return {
     reads,
     port: {
       readAttemptDiffFacts: async (request) => {
         reads.push(request);
-        return { outcome: 'read', changedLines: 1, files: ['src/a.ts'], patchBytes, generatedPatchBytes };
+        return { outcome: 'read', changedLines, files, patchBytes, generatedPatchBytes };
       },
     },
   };
@@ -603,6 +613,8 @@ async function collectWith(
     readonly limits?: ReviewEmbedLimits;
     readonly briefBytes?: number;
     readonly tier?: number;
+    readonly maxDiffLines?: number;
+    readonly maxDiffFiles?: number;
   },
 ): Promise<{ readonly harness: Harness; readonly result: Awaited<ReturnType<AdvanceLaneRunUseCase['advanceLaneRun']>> }> {
   const brief = options.briefBytes === undefined ? null : briefOfBytes(options.briefBytes);
@@ -616,6 +628,8 @@ async function collectWith(
     ...harness.deps,
     ...(options.facts === undefined ? {} : { attemptDiffFacts: options.facts }),
     ...(options.limits === undefined ? {} : { reviewEmbedLimits: options.limits }),
+    ...(options.maxDiffLines === undefined ? {} : { maxDiffLines: options.maxDiffLines }),
+    ...(options.maxDiffFiles === undefined ? {} : { maxDiffFiles: options.maxDiffFiles }),
   };
   const result = await new AdvanceLaneRunUseCase(deps).advanceLaneRun({
     runId: RUN_ID,
@@ -810,6 +824,57 @@ describe('early oversize park after collect', () => {
       }).advanceLaneRun({ runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: '2026-10-27T10:04:00.000Z' });
     }
     expect(harness.gateRequests).toHaveLength(1);
+    expect(facts.reads).toHaveLength(1);
+  });
+
+  it('parks diff-too-large before acceptance when changed lines exceed maxDiffLines', async () => {
+    const facts = factsCountFake(1501, ['src/a.ts']);
+    const { harness, result } = await collectWith({ facts: facts.port });
+    expect(result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    // The collect happened, the gate and the review did not start.
+    expect(harness.callOrder).toEqual(['commit', 'collect']);
+    expect(harness.gateRequests).toHaveLength(0);
+    expect(harness.reviewRequests).toHaveLength(0);
+    expect(facts.reads).toEqual([{ attemptId: 'attempt-example-1', headCommit: COMMIT }]);
+    expect((await collectResultOf(harness))?.detail).toBe('l1501-max1500-f1-max30');
+    const saved = await harness.runRepo.get(RUN_ID);
+    expect(saved?.parked?.reason).toBe('diff-too-large');
+    expect(saved?.parked?.parkedFrom).toBe('collecting');
+  });
+
+  it('parks diff-too-large before acceptance when changed files exceed maxDiffFiles', async () => {
+    const files = Array.from({ length: 31 }, (_, index) => `src/file-${index}.ts`);
+    const facts = factsCountFake(10, files);
+    const { harness, result } = await collectWith({ facts: facts.port });
+    expect(result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    expect(harness.gateRequests).toHaveLength(0);
+    expect(harness.reviewRequests).toHaveLength(0);
+    expect((await collectResultOf(harness))?.detail).toBe('l10-max1500-f31-max30');
+  });
+
+  it('allows diffs at exact maxDiffLines and maxDiffFiles bounds', async () => {
+    const files = Array.from({ length: 30 }, (_, index) => `src/file-${index}.ts`);
+    const facts = factsCountFake(1500, files);
+    const atDefaults = await collectWith({ facts: facts.port });
+    expect(atDefaults.result).toMatchObject(COLLECTED);
+    // A configured bound counts lines and files up to itself exactly.
+    const facts2 = factsCountFake(100, ['src/a.ts', 'src/b.ts']);
+    const atConfigured = await collectWith({ facts: facts2.port, maxDiffLines: 100, maxDiffFiles: 2 });
+    expect(atConfigured.result).toMatchObject(COLLECTED);
+    expect((await collectResultOf(atConfigured.harness))?.reasonCode).toBe('collected');
+  });
+
+  it('applies configured maxDiffLines and maxDiffFiles overrides and reads diff facts once', async () => {
+    const lower = await collectWith({ facts: factsCountFake(101, ['src/a.ts']).port, maxDiffLines: 100 });
+    expect(lower.result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    expect((await collectResultOf(lower.harness))?.detail).toBe('l101-max100-f1-max30');
+    const higher = await collectWith({ facts: factsCountFake(2000, ['src/a.ts']).port, maxDiffLines: 2000 });
+    expect(higher.result).toMatchObject(COLLECTED);
+    const facts = factsCountFake(100, ['src/a.ts', 'src/b.ts', 'src/c.ts']);
+    const both = await collectWith({ facts: facts.port, maxDiffLines: 2000, maxDiffFiles: 2 });
+    expect(both.result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    expect((await collectResultOf(both.harness))?.detail).toBe('l100-max2000-f3-max2');
+    // The one read served both the line/file check and the reviewer-embed check.
     expect(facts.reads).toHaveLength(1);
   });
 });

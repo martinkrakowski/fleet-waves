@@ -232,6 +232,16 @@ export interface AdvanceLaneRunDependencies {
    */
   readonly attemptDiffFacts?: AttemptDiffFactsPort;
   /**
+   * `policy.conductor.maxDiffLines`: changed lines a collected head's diff may have; a head past it
+   * parks `diff-too-large` right after collect. Absent or invalid → 1500.
+   */
+  readonly maxDiffLines?: number;
+  /**
+   * `policy.conductor.maxDiffFiles`: changed files a collected head's diff may touch; a head past it
+   * parks `diff-too-large` right after collect. Absent or invalid → 30.
+   */
+  readonly maxDiffFiles?: number;
+  /**
    * What each required reviewer role's seats can embed in a review prompt, built from the
    * installation's seats and chains; absent → no check (today's behaviour).
    */
