@@ -16,7 +16,7 @@ import {
   type StoredAttentionItem,
 } from '@fleet/operator-coordination';
 
-import { alertsCommand, attentionSignalReader, type AlertsCliOptions } from '../alerts.js';
+import { alertsCommand, attentionSignalReader, combinedSignalReader, type AlertsCliOptions } from '../alerts.js';
 import { runCli, type CliIo } from '../index.js';
 
 const NOW = '2026-12-29T14:00:00.000Z';
@@ -327,6 +327,67 @@ describe('fleet-v2 alerts commands', () => {
       assertSecretFree(result.out + result.err, dir);
     }
     expect(existsSync(join(dir, 'alerts', 'state.json'))).toBe(false);
+  });
+
+  it('hands every configured liveness source to the reader and an unset one not at all', async () => {
+    const dir = state.make();
+    const seen: unknown[] = [];
+    const base: AlertsCliOptions = {
+      stateDir: dir, loadInstallation: () => installWithAlerts(true, dir), delivery: new FakeDelivery(), now: () => NOW,
+      readLiveness: async (options) => { seen.push(options); return {}; },
+    };
+    await runAlerts(['tick'], { ...base, env: ntfyEnv(dir) });
+    const env = {
+      ...ntfyEnv(dir),
+      FLEET_TRAIN_STATE: '/fixture/train',
+      FLEET_ALERTS_RELEASE_RESULT_FILE: '/fixture/release.json',
+      FLEET_ALERTS_AGY_ACTIVITY_PATH: '/fixture/activity',
+      FLEET_ALERTS_AGY_EXPECTED_ON: '1',
+    };
+    await runAlerts(['tick'], { ...base, env });
+    expect(seen).toEqual([
+      { stateDir: dir, nowIso: NOW },
+      {
+        stateDir: dir, nowIso: NOW, trainStateDir: '/fixture/train', releaseResultFile: '/fixture/release.json',
+        agyActivityPath: '/fixture/activity', agyExpectedOn: '1',
+      },
+    ]);
+
+    const status = async (given: Record<string, string>) =>
+      (await runAlerts(['status', '--json'], { ...base, env: given })).json?.watched;
+    expect(await status({})).toEqual({ train: false, release: false, agy: false });
+    expect(await status({ ...env, FLEET_ALERTS_AGY_EXPECTED_ON: '0' })).toEqual({ train: true, release: true, agy: false });
+    const text = await runAlerts(['status'], { ...base, env });
+    expect(text.out).toContain('watched-train=true watched-release=true watched-agy=true');
+    expect(text.out).not.toContain('/fixture');
+  });
+
+  it('sends a message for failing releases read from the real result file', async () => {
+    const dir = state.make();
+    const resultFile = join(dir, 'release-result.json');
+    writeFileSync(resultFile, JSON.stringify({ at: minutesAgo(5), outcome: 'failed', consecutiveFailures: 3 }));
+    const delivery = new FakeDelivery();
+    const options = { stateDir: dir, loadInstallation: () => installWithAlerts(true, dir), delivery, now: () => NOW };
+    // Without the setting the file is not read.
+    await runAlerts(['tick'], { ...options, env: ntfyEnv(dir) });
+    expect(delivery.messages).toEqual([]);
+    await runAlerts(['tick'], { ...options, env: { ...ntfyEnv(dir), FLEET_ALERTS_RELEASE_RESULT_FILE: resultFile } });
+    expect(delivery.messages).toHaveLength(1);
+    expect(`${delivery.messages[0].title} ${delivery.messages[0].body}`).toMatch(/release/i);
+  });
+
+  it('keeps the signals of the readable side and names the side that cannot be read', async () => {
+    const attention = (result: Awaited<ReturnType<ReturnType<typeof attentionSignalReader>['readSignals']>>) =>
+      ({ readSignals: async () => result });
+    const items = attention({ outcome: 'ok', signals: { creditLow: true } });
+    const lost = attention({ outcome: 'unreadable', unreadableSources: ['attention-items'] });
+
+    expect(await combinedSignalReader(items, async () => ({ releaseConsecutiveFailures: 2 })).readSignals(NOW))
+      .toEqual({ outcome: 'ok', signals: { creditLow: true, releaseConsecutiveFailures: 2 } });
+    expect(await combinedSignalReader(items, async () => { throw new Error('gone'); }).readSignals(NOW))
+      .toEqual({ outcome: 'ok', signals: { creditLow: true, unreadableSources: ['liveness'] } });
+    expect(await combinedSignalReader(lost, async () => ({ haltedOnPurpose: true, unreadableSources: ['train-status'] })).readSignals(NOW))
+      .toEqual({ outcome: 'ok', signals: { haltedOnPurpose: true, unreadableSources: ['attention-items', 'train-status'] } });
   });
 
   it('returns unreadable signal source when attention store throws', async () => {
