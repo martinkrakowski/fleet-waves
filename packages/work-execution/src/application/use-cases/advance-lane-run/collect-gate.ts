@@ -15,8 +15,8 @@ import type { TargetedGateRerunResult } from '../AdvanceLaneRunUseCase.use-case.
 import { REVIEW_PROMPT_FRAMING_RESERVE_BYTES, screenFailingFile } from '@fleet/evidence-and-acceptance';
 import type { ReviewEmbedLimits, ReviewRoleEmbedLimits } from '@fleet/evidence-and-acceptance';
 import { containsSecretShape, snapshotPlainData, type IsProxy } from '@fleet/shared';
-import { LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES, isNonFinalLaneRunOutcome, laneRunJournalState, readLaneRunGateFailure } from '../../../domain/lane-run-journal.js';
-import type { LaneRunGateFailure } from '../../../domain/lane-run-journal.js';
+import { LANE_RUN_GATE_FAILURE_TAIL_MAX_BYTES, laneRunJournalState, readLaneRunGateFailure } from '../../../domain/lane-run-journal.js';
+import type { LaneRunGateFailure, LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import { classifyQuarantinedGateFailure } from '../../../domain/gate-flake-quarantine.js';
 import { isOwnedPath } from '../../../domain/park-class.js';
 import { BASE_REFRESH_REASON_CODE, decideBaseRefresh } from '../../../domain/base-refresh.js';
@@ -300,22 +300,11 @@ export async function runCollectBody(ctx: AdvanceStepContext,
     : await collect.collectAttemptArtifacts(collectRequest);
   if (collected.outcome === 'collected') {
     // Refuse early: a head that a required reviewer role cannot take, or one past the policy's
-    // line/file limits, parks here, before the gate and the review spend time. A head the diff-facts
-    // port could not measure parks here too, as too large to measure: it names no count, so it is
-    // never parked as over a limit. Unreadable facts or absent wiring never park (the review refuses
-    // later, as today). The facts are read at most once for this collect step; both checks use that
-    // one read.
-    const headCommit = collected.artifacts.headCommit;
-    const facts = await attemptDiffFactsOnce(ctx, latest, headCommit);
-    const sizeOversize = sizeOversizeDetailOf(facts, ctx.deps.maxDiffLines, ctx.deps.maxDiffFiles);
-    if (sizeOversize !== null) {
-      const parkRefusal = await appendRunResult(ctx, request, key, 'completed', 'diff-too-large', sizeOversize);
-      if (parkRefusal !== null) {
-        return refusedResult(parkRefusal);
-      }
-      return performPark(ctx, record, 'diff-too-large', null, gathered.facts.state, request);
-    }
-    const oversize = await oversizeDetailOf(ctx, record, latest, facts);
+    // line/file limits, parks here, before the gate and the review spend time. Unreadable facts or
+    // absent wiring never park (the review refuses later, as today). The facts are read at most once
+    // for this collect step; both checks use that one read.
+    const facts = await attemptDiffFactsOnce(ctx, latest, collected.artifacts.headCommit);
+    const oversize = policyOversizeDetailOf(ctx, facts) ?? (await oversizeDetailOf(ctx, record, latest, facts));
     if (oversize !== null) {
       const parkRefusal = await appendRunResult(ctx, request, key, 'completed', 'diff-too-large', oversize);
       if (parkRefusal !== null) {
@@ -339,17 +328,14 @@ export async function runCollectBody(ctx: AdvanceStepContext,
 /** The most digits a size shows in the journalled detail, so the whole token fits the journal's 64-character detail pattern. */
 const OVERSIZE_DETAIL_MAX = 9_999_999;
 
+function detailNumber(value: number): string {
+  return String(Math.min(OVERSIZE_DETAIL_MAX, Math.max(0, Math.floor(value))));
+}
+
 /** `policy.conductor.maxDiffLines` default for the collect-step size park. */
 const DEFAULT_MAX_DIFF_LINES = 1500;
 /** `policy.conductor.maxDiffFiles` default for the collect-step size park. */
 const DEFAULT_MAX_DIFF_FILES = 30;
-
-/**
- * The journalled detail of a head too large to even measure (over the port's line, file or buffer
- * limit): such a head exceeds every review seat, so it parks as too large with this fixed token.
- * It names no count and no limit, because a head the port could not measure carries none.
- */
-const OVER_MEASURING_LIMIT_DETAIL = 'over-measuring-limit';
 
 /**
  * The park's journalled detail: a lowercase token of digits and a closed role name,
@@ -362,8 +348,7 @@ function oversizeDetail(
   limit: number,
   role: ReviewRoleEmbedLimits['role'],
 ): string {
-  const digits = (value: number): string => String(Math.min(OVERSIZE_DETAIL_MAX, Math.max(0, Math.floor(value))));
-  return `p${digits(sizes.patch)}-g${digits(sizes.generated)}-b${digits(brief)}-l${digits(limit)}-${role}`;
+  return `p${detailNumber(sizes.patch)}-g${detailNumber(sizes.generated)}-b${detailNumber(brief)}-l${detailNumber(limit)}-${role}`;
 }
 
 /** What one role can take of a head: the largest diff any of its seats embeds, given the brief it carries. */
@@ -416,58 +401,90 @@ function positiveIntBound(value: number | undefined, fallback: number): number {
 }
 
 /**
- * The policy line/file answer about one head: its journalled detail when the changed lines or the
- * changed file count pass their configured limits, else null. Exact boundary values pass. Invalid
- * facts never park. A head the port could not measure carries no counts at all, so no limit can be
- * read from it: it parks as too large to measure, never as over a limit it may well be under.
+ * The journalled detail when the changed lines or the changed files pass the policy's limits, else null.
+ * A value at its limit passes, and a head without counts (`unavailable`) is never over a limit here.
  */
-function sizeOversizeDetailOf(
-  facts: AttemptDiffFactsResult | null,
-  maxDiffLines: number | undefined,
-  maxDiffFiles: number | undefined,
-): string | null {
-  if (facts === null) {
+function policyOversizeDetailOf(ctx: AdvanceStepContext, facts: AttemptDiffFactsResult | null): string | null {
+  if (facts === null || facts.outcome !== 'read') {
     return null;
   }
-  if (facts.outcome === 'unavailable') {
-    // The port answers `too-large` for a diff it cannot measure: too many lines, too many files,
-    // or a patch over its buffer. Such an answer names no count, so the line and file limits are
-    // not read from it (an 8 MiB patch refuses a one-file one-line diff as readily as a huge one).
-    return facts.reason === 'too-large' ? OVER_MEASURING_LIMIT_DETAIL : null;
-  }
-  if (!Number.isSafeInteger(facts.changedLines) || facts.changedLines < 0) {
-    return null;
-  }
-  const maxLines = positiveIntBound(maxDiffLines, DEFAULT_MAX_DIFF_LINES);
-  const maxFiles = positiveIntBound(maxDiffFiles, DEFAULT_MAX_DIFF_FILES);
-  const digits = (value: number): string => String(Math.min(OVERSIZE_DETAIL_MAX, Math.max(0, Math.floor(value))));
+  const maxLines = positiveIntBound(ctx.deps.maxDiffLines, DEFAULT_MAX_DIFF_LINES);
+  const maxFiles = positiveIntBound(ctx.deps.maxDiffFiles, DEFAULT_MAX_DIFF_FILES);
   const lines = facts.changedLines;
   const files = facts.files.length;
   if (lines <= maxLines && files <= maxFiles) {
     return null;
   }
-  return `l${digits(lines)}-max${digits(maxLines)}-f${digits(files)}-max${digits(maxFiles)}`;
+  return `l${detailNumber(lines)}-max${detailNumber(maxLines)}-f${detailNumber(files)}-max${detailNumber(maxFiles)}`;
 }
 
-/** What the diff-facts read answered about the head: its sizes, or nothing usable. */
-type CollectedPatchSizes = { readonly patch: number; readonly generated: number };
+/**
+ * Finish the size decision of a collect that a stopped process left open; null when nothing is open.
+ * A head collected without a journalled result is measured now. A journalled `diff-too-large` whose
+ * park never followed parks before the run enters the gate; once a park followed, an operator resume
+ * continues without another check. `entries` is the journal this pass was decided on: a journal that
+ * cannot be read ends the pass before any decision, so it never reads as "not too large".
+ */
+export async function finishCollectSizeDecision(
+  ctx: AdvanceStepContext,
+  record: LaneRunRecord,
+  gathered: GatheredLaneRunFacts,
+  decision: LaneRunDecision,
+  entries: readonly LaneRunJournalEntryRecord[],
+  request: AdvanceLaneRunRequest,
+): Promise<AdvanceLaneRunResult | null> {
+  const { latestAttempt: latest, facts: { state } } = gathered;
+  if (decision.kind === 'enter' && decision.to === 'gating' && state === 'collecting') {
+    return sizeParkIsOpen(entries) ? performPark(ctx, record, 'diff-too-large', null, state, request) : null;
+  }
+  if (decision.kind !== 'reconcile' || decision.step !== 'collect' || latest?.state !== 'collected' || latest.artifacts === null) {
+    return null;
+  }
+  const oversize = policyOversizeDetailOf(ctx, await attemptDiffFactsOnce(ctx, latest, latest.artifacts.headCommit));
+  if (oversize === null) {
+    return null;
+  }
+  const refusal = await appendRunResult(ctx, request, decision.key, 'reconciled', 'diff-too-large', oversize);
+  return refusal === null ? performPark(ctx, record, 'diff-too-large', null, state, request) : refusedResult(refusal);
+}
+
+/** Whether the run's latest collect decision or park is a `diff-too-large` result that no park followed. */
+function sizeParkIsOpen(entries: readonly LaneRunJournalEntryRecord[]): boolean {
+  const latest = entries
+    .filter((entry) => entry.kind === 'result'
+      ? entry.reasonCode === 'diff-too-large' || entry.reasonCode === 'collected'
+      : entry.kind === 'conduct' && entry.state === 'parked')
+    .at(-1);
+  return latest?.reasonCode === 'diff-too-large';
+}
+
+/** What the diff-facts read answered about the head: its sizes, a diff past the port's own measuring limits, or nothing usable. */
+type CollectedPatchSizes =
+  | { readonly kind: 'sized'; readonly patch: number; readonly generated: number }
+  | { readonly kind: 'over-measuring-limit' };
+
+/**
+ * The journalled detail of a head too large to even measure (over the port's line, file or buffer
+ * limit): such a head exceeds every review seat, so it parks as too large with this fixed token.
+ */
+const OVER_MEASURING_LIMIT_DETAIL = 'over-measuring-limit';
 
 /**
  * The review diff's byte size and its generated-barrel share, from the facts already read for this
- * collect step. A real read failure, an unconfigured port or facts without a usable size read as
- * null (no park, as today). A head the port could not measure never reaches this check: the size
- * check parks it as too large to measure before it.
+ * collect step. A head past the port's measuring limits (`unavailable` for being too large) is its
+ * own answer; a real read failure, an unconfigured port or facts without a usable size read as
+ * null (no park, as today).
  */
 function collectedPatchSizes(facts: AttemptDiffFactsResult | null): CollectedPatchSizes | null {
   if (facts === null || facts.outcome !== 'read') {
-    return null;
+    return facts !== null && facts.reason === 'too-large' ? { kind: 'over-measuring-limit' } : null;
   }
   const patch = facts.patchBytes;
   if (patch === undefined || !Number.isSafeInteger(patch) || patch < 0) {
     return null;
   }
   const generated = facts.generatedPatchBytes;
-  return { patch, generated: generated !== undefined && Number.isSafeInteger(generated) && generated >= 0 ? generated : 0 };
+  return { kind: 'sized', patch, generated: generated !== undefined && Number.isSafeInteger(generated) && generated >= 0 ? generated : 0 };
 }
 
 /** The required reviewer roles' limits: `reviewer` always, `high-risk-reviewer` for a Tier 2 run. */
@@ -480,8 +497,7 @@ function requiredRoleLimits(limits: ReviewEmbedLimits, tier: number): readonly R
  * seat that can take the collected head's review prompt, else null. The `reviewer` role serves the
  * brief-check, which carries the frozen brief; the high-risk role's pre-merge carries none. A role
  * whose brief cannot be read is not checked. Generated barrel bytes are reported, never subtracted.
- * The facts were already read once for this collect step; nothing reads them again here. A head the
- * port could not measure is parked by the size check before this one.
+ * The facts were already read once for this collect step; nothing reads them again here.
  */
 async function oversizeDetailOf(
   ctx: AdvanceStepContext,
@@ -500,6 +516,9 @@ async function oversizeDetailOf(
   const sizes = collectedPatchSizes(facts);
   if (sizes === null) {
     return null;
+  }
+  if (sizes.kind === 'over-measuring-limit') {
+    return OVER_MEASURING_LIMIT_DETAIL;
   }
   for (const role of roles) {
     const brief = role.role === 'reviewer' ? await frozenBriefBytesOf(ctx, latest) : 0;
@@ -911,56 +930,6 @@ export async function performGate(ctx: AdvanceStepContext,
   return runGateBody(ctx, record, gathered, decision, request, decision.key, true);
 }
 
-/**
- * A collect result that journalled a `diff-too-large` park may have stopped before the park
- * itself was saved. The next pass sees the sealed collection and is about to gate; recover the
- * unfinished park from the journal, unless an operator resume after that result continues the
- * run (the operator escape hatch for an intentionally large change, which measures nothing again).
- *
- * A journal that cannot be read leaves it unknown whether the collect journalled a size park, so
- * the collected head is not gated: the pass is refused and the next one reads the journal again.
- */
-export async function parkOnUnfinishedSizeCollect(
-  ctx: AdvanceStepContext,
-  record: LaneRunRecord,
-  request: AdvanceLaneRunRequest,
-): Promise<AdvanceLaneRunResult | null> {
-  let entries;
-  try {
-    entries = await ctx.deps.runJournal.listForRun(record.runId);
-  } catch {
-    return refusedResult({ reason: 'journal-refused' });
-  }
-  let latestIndex = -1;
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index]!;
-    if (
-      entry.kind !== 'result' || entry.runId !== record.runId || entry.key === null ||
-      isNonFinalLaneRunOutcome(entry.outcome)
-    ) {
-      continue;
-    }
-    const parsed = parseLaneRunKey(entry.key);
-    if (parsed !== null && parsed.kind === 'step' && parsed.runId === record.runId && parsed.step === 'collect') {
-      latestIndex = index;
-    }
-  }
-  if (latestIndex < 0 || entries[latestIndex]?.reasonCode !== 'diff-too-large') {
-    return null;
-  }
-  for (let index = latestIndex + 1; index < entries.length; index += 1) {
-    const entry = entries[index]!;
-    if (entry.kind !== 'result' || entry.runId !== record.runId || entry.reasonCode !== 'resumed' || entry.key === null) {
-      continue;
-    }
-    const parsed = parseLaneRunKey(entry.key);
-    if (parsed !== null && parsed.kind === 'resume' && parsed.runId === record.runId) {
-      return null;
-    }
-  }
-  return performPark(ctx, record, 'diff-too-large', null, 'collecting', request);
-}
-
 /** The gate's pre-checks before its intent (K4-6): the wiring, the attempt's artifacts, the sealed collection. */
 export async function gatePreCheck(ctx: AdvanceStepContext,
   record: LaneRunRecord,
@@ -979,7 +948,7 @@ export async function gatePreCheck(ctx: AdvanceStepContext,
   if (gathered.facts.attempt?.collection?.manifest !== 'sealed') {
     return performPark(ctx, record, 'artifacts-unsealed', null, gathered.facts.state, request);
   }
-  return parkOnUnfinishedSizeCollect(ctx, record, request);
+  return null;
 }
 
 /**
