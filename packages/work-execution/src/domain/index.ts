@@ -118,6 +118,7 @@ export * from "./orchestrator-policy.js";
 export * from "./orchestrator-proposal.js";
 export * from "./orchestrator-redaction.js";
 export * from "./orchestrator-snapshot.js";
+export * from "./orchestrator-tick-prompt.js";
 export * from "./org-seat-chain.js";
 export * from "./orphan-pull-requests.js";
 export * from "./orphan-reservations.js";
