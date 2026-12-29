@@ -2790,7 +2790,7 @@ describe("INV25 reviewer silence", () => {
   it("INV25 fails with counts-only evidence when a reviewer seat is silent and is ok otherwise", () => {
     expect(inv25([])).toMatchObject({ verdict: "ok", evidence: okEvidence(0) });
     // A seat just below any single threshold is not silent, whatever the other fields.
-    expect(inv25([row("a", 4, 30, 9)])).toMatchObject({ verdict: "ok", evidence: okEvidence(1) });
+    expect(inv25([row("a", 4, 30, 4)])).toMatchObject({ verdict: "ok", evidence: okEvidence(1) });
     expect(inv25([row("a", 5, 14, 2)])).toMatchObject({ verdict: "ok", evidence: okEvidence(1) });
     expect(inv25([row("a", 5, 15, 1)])).toMatchObject({ verdict: "ok", evidence: okEvidence(1) });
     // The summary's own rule: a trailing streak shorter than two attempts has no span.
@@ -2835,6 +2835,10 @@ describe("INV25 reviewer silence", () => {
       ["fractional runs", [{ ...good, runs: 1.5 }]],
       ["noAnswer 0 with runs 1", [row("a", 0, 0, 1)]],
       ["noAnswer 0 with a span", [row("a", 0, 3, 0)]],
+      ["noAnswer with no runs", [row("a", 5, 15, 0)]],
+      ["runs above noAnswer", [row("a", 5, 15, 6)]],
+      ["noAnswer 1 with no runs", [row("a", 1, 0, 0)]],
+      ["noAnswer 1 with two runs", [row("a", 1, 0, 2)]],
       ["noAnswer 1 with a span", [row("a", 1, 5, 1)]],
       ["257 rows", Array.from({ length: 257 }, () => row("a", 0))],
     ];

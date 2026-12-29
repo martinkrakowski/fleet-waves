@@ -1416,8 +1416,10 @@ function reviewerSilenceRow(raw: unknown): ReviewerSilenceRow | null {
     return null;
   }
   // The summary of a seat that was never asked (noAnswer 0) carries nothing, and a streak
-  // shorter than two attempts has no span to measure.
+  // shorter than two attempts has no span to measure. Any unanswered attempt belongs to at
+  // least one run, and a streak cannot touch more runs than attempts.
   if (noAnswer === 0 && (runs !== 0 || spanMinutes !== 0)) return null;
+  if (noAnswer > 0 && (runs < 1 || runs > noAnswer)) return null;
   if (noAnswer < 2 && spanMinutes !== 0) return null;
   return { seat, noAnswer, spanMinutes, runs };
 }
