@@ -12,6 +12,7 @@
  */
 
 import type { AttemptRecord, RunnerKind } from '../../domain/execution-records.js';
+import { resumedFixHeadOf } from '../../domain/stopped-attempt.js';
 import { parseSeatTool, runnerHasHostName } from '../../domain/execution-records.js';
 import { historyEntryOf, seatSelectionRecord, selectSeat } from '../../domain/seat-selection.js';
 import type { FreeSeatBarResolver } from './free-seat-eligibility.js';
@@ -112,6 +113,23 @@ async function isEndedSiblingNormalized(
   }
 }
 
+/** An ended sibling is excused when its collect refusal was normalized or it belongs to another worktree. */
+async function isEndedSiblingExcused(
+  sibling: AttemptRecord,
+  workOrderId: string,
+  targetWorktreePath: string,
+  laneRun: FixPriorLaneRunReads | undefined,
+): Promise<boolean> {
+  if (await isEndedSiblingNormalized(sibling.id, workOrderId, laneRun)) {
+    return true;
+  }
+  return (
+    typeof targetWorktreePath === 'string' &&
+    targetWorktreePath !== '' &&
+    sibling.worktreePath !== targetWorktreePath
+  );
+}
+
 export interface FixPriorCheckResult {
   readonly prior: AttemptRecord | null;
   readonly refusal: string | null;
@@ -124,7 +142,12 @@ export interface FixPriorCheckResult {
  */
 export async function checkFixPriorSettled(
   attemptRepo: AttemptRepositoryPort,
-  fix: { readonly fixAttemptId: string; readonly workOrderId: string; readonly priorAttemptId: string | null },
+  fix: {
+    readonly fixAttemptId: string;
+    readonly workOrderId: string;
+    readonly priorAttemptId: string | null;
+    readonly worktreePath?: string;
+  },
   laneRun?: FixPriorLaneRunReads,
 ): Promise<FixPriorCheckResult> {
   if (!fix.priorAttemptId || fix.priorAttemptId.trim().length === 0) {
@@ -134,6 +157,7 @@ export async function checkFixPriorSettled(
   if (!prior || prior.workOrderId !== fix.workOrderId) {
     return { prior: null, refusal: 'Prior attempt not found for work order' };
   }
+  const targetWorktreePath = fix.worktreePath ?? prior.worktreePath;
   const settledNormalized =
     prior.state === 'ended' && (await isEndedSiblingNormalized(prior.id, fix.workOrderId, laneRun));
   if (!FIX_READY_PRIOR_STATES.includes(prior.state) && !settledNormalized) {
@@ -152,7 +176,10 @@ export async function checkFixPriorSettled(
     if (a.id === fix.fixAttemptId || a.id === prior.id || FIX_NON_BLOCKING_SIBLING_STATES.includes(a.state)) {
       continue;
     }
-    if (a.state === 'ended' && (await isEndedSiblingNormalized(a.id, fix.workOrderId, laneRun))) {
+    if (
+      a.state === 'ended' &&
+      (await isEndedSiblingExcused(a, fix.workOrderId, targetWorktreePath, laneRun))
+    ) {
       continue;
     }
     blocker = a;
@@ -494,6 +521,8 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
     if (!next.ok) {
       return { outcome: 'refused', reason: next.reason };
     }
+    // A replacement of a resumed attempt that sealed no head starts where that attempt started.
+    const inheritedHead = prior.artifacts === null ? resumedFixHeadOf(prior) : null;
     const record: AttemptRecord = {
       id: fixAttemptId,
       workOrderId: request.workOrderId,
@@ -510,6 +539,7 @@ export class PrepareFixAttemptUseCase implements PrepareFixAttemptPort {
       completionReceipt: null,
       artifacts: null,
       ...(priorRunner !== undefined ? { runner: priorRunner } : {}),
+      ...(inheritedHead !== null ? { resumedFromHead: inheritedHead } : {}),
       ...seatFields,
       createdAtIso: nowIso,
       updatedAtIso: nowIso,
