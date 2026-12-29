@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { SubprocessResult, SubprocessRunner } from '../ExecutionRunnerAdapter.adapter.js';
 import { ExecutionRunnerAdapter } from '../ExecutionRunnerAdapter.adapter.js';
+import { withSettledSession } from './settled-session.js';
 
 const runnerRecord = {
   kind: 'opencode',
@@ -22,7 +23,7 @@ interface RecordedCall {
   readonly env: Readonly<Record<string, string>> | undefined;
 }
 
-/** Scripted subprocess runner: replays results in order (last repeats) and records calls. */
+/** Scripted `--status` runner: replays results in order (last repeats) and records those calls. */
 function scriptedRunner(
   results: readonly (SubprocessResult | Error)[],
 ): { readonly runner: SubprocessRunner; readonly calls: RecordedCall[] } {
@@ -35,7 +36,7 @@ function scriptedRunner(
     if (result instanceof Error) throw result;
     return result;
   };
-  return { runner, calls };
+  return { runner: withSettledSession(runner), calls };
 }
 
 /** Instant injected sleep that records the delays it was asked for. */

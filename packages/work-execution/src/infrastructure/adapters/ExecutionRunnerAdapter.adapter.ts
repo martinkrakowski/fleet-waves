@@ -44,6 +44,7 @@ import type {
 // The closed provider codes of the domain: the runner adapter reads the same list the park causes read.
 import { PROVIDER_REFUSAL_CODES } from '../../domain/park-causes.js';
 import type { ProviderRefusalCode } from '../../domain/park-causes.js';
+import { readBackgroundWork, type BackgroundWork } from './OpencodeBackgroundWork.helper.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -1473,7 +1474,23 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
         return unknownRunnerStatus();
       }
 
-      // Two exit-0 reads, OCM_WAIT_CONFIRM apart: ended, authoritatively.
+      // Idle is not ended: a session whose own background command still runs
+      // is woken by the server when that command ends, and works on.
+      const work = await this.readBackgroundWork(sessionId, guarded);
+      if (work.kind === 'unreadable') {
+        return unknownRunnerStatus();
+      }
+      if (work.kind === 'pending') {
+        return {
+          runnerReachable: 'reachable',
+          workspacePreparation: 'prepared',
+          workerCommand: 'active',
+          completionReceipt: null,
+          artifactsCollected: false,
+        };
+      }
+
+      // Two exit-0 reads, OCM_WAIT_CONFIRM apart: and no work of its own left: ended, authoritatively.
       let parsedExitStatus: number | null = null;
       let parsedEndedAtIso: string = new Date().toISOString();
       let parsedArtifactsCollected = false;
@@ -1551,6 +1568,18 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
       return { outcome: 'unknown', reason: `Abort command failed: ${String(error)}` };
     }
     if (result.exitCode === 0) {
+      // The abort ends a turn, never a command the session left in the background:
+      // that command's end would wake the session again, so the stop is not confirmed.
+      const work = await this.readBackgroundWork(request.sessionId, guarded);
+      if (work.kind === 'unreadable') {
+        return { outcome: 'still-running', reason: `Abort not confirmed: ${work.reason}` };
+      }
+      if (work.kind === 'pending') {
+        return {
+          outcome: 'still-running',
+          reason: `Session is idle but not ended: background work running ${work.ids.length}, or a completion notice not answered yet`,
+        };
+      }
       // L2: a successful abort records exitStatus: null and stoppedByRequest: true instead of 130
       const receipt: CommandCompletionReceipt = {
         attemptId: request.attemptId,
@@ -1566,6 +1595,24 @@ export class ExecutionRunnerAdapter implements ExecutionRunnerPort {
       outcome: 'still-running',
       reason: result.stderr || result.stdout || 'Abort did not confirm termination',
     };
+  }
+
+  /** Whether an idle session still waits for background work of its own; never throws. */
+  private async readBackgroundWork(
+    sessionId: string,
+    guarded: { readonly recordedRunner: AttemptRunnerRecord; readonly remotePort: number },
+  ): Promise<BackgroundWork> {
+    try {
+      const result = await this.run(
+        this.binPath(),
+        ['--usage', sessionId],
+        this.remotePortEnv(guarded.remotePort, guarded.recordedRunner.host ?? undefined),
+        { timeoutMs: RUNNER_STATUS_LOOKUP_TIMEOUT_MS },
+      );
+      return readBackgroundWork(result, sessionId);
+    } catch (error) {
+      return { kind: 'unreadable', reason: `the session's messages could not be read: ${describeThrown(error)}` };
+    }
   }
 
   /**

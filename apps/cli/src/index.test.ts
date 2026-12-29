@@ -367,7 +367,8 @@ describe('CLI installation wiring', () => {
       const spawnedCalls: Array<{ args: readonly string[]; env?: Record<string, string> }> = [];
       const mockRunner: SubprocessRunner = async (_cmd, args, env) => {
         spawnedCalls.push({ args, env });
-        return { exitCode: 0, stdout: 'Session aborted', stderr: '' };
+        const settled = '{"data":{"id":"ses-123"}}\n{"data":[]}\n';
+        return { exitCode: 0, stdout: args[0] === '--usage' ? settled : 'Session aborted', stderr: '' };
       };
 
       const runtime = createFleetCliRuntime({
@@ -409,8 +410,8 @@ describe('CLI installation wiring', () => {
 
       expect(exitCode).toBe(0);
       expect(stderr).toEqual([]);
-      expect(spawnedCalls).toHaveLength(1);
-      expect(spawnedCalls[0].args).toEqual(['--abort', '--dir', tempDir]);
+      // The abort, then the read that the session has nothing left to do.
+      expect(spawnedCalls.map((call) => call.args)).toEqual([['--abort', '--dir', tempDir], ['--usage', 'ses-123']]);
       expect(spawnedCalls[0].env?.OCM_REMOTE_PORT).toBe('4166');
 
       const saved = await runtime.execution.attemptRepository.findAttemptById(attemptId);

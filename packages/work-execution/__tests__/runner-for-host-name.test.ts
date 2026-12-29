@@ -15,6 +15,7 @@ import type {
 import type { SubprocessResult, SubprocessRunner } from "../src/infrastructure/adapters/ExecutionRunnerAdapter.adapter.js";
 import type { RunnerForHostNamePort } from "../src/application/ports/out/RunnerForHostNamePort.out-port.js";
 import { RunnerForAttemptAdapter } from "../src/infrastructure/adapters/RunnerForAttemptAdapter.adapter.js";
+import { withSettledSession } from "../src/infrastructure/adapters/__tests__/settled-session.js";
 
 /** A runner-b-shaped declared capability profile (distinct from runner-a's). */
 const runnerBCapabilities = {
@@ -189,7 +190,7 @@ describe("RunnerForAttemptAdapter.runnerForHostName", () => {
           return { outcome: "refused", reason: "legacy stub" };
         },
       },
-      runSubprocess,
+      runSubprocess: withSettledSession(runSubprocess),
     });
 
     const result = adapter.runnerForHostName("runner-b");

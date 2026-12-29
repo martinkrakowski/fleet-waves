@@ -153,6 +153,7 @@ export * from "./NoopRunTelemetryAdapter.adapter.js";
 export * from "./NoopRunTelemetryMarkAdapter.adapter.js";
 export * from "./OpencodeAgentListReader.helper.js";
 export * from "./OpencodeApiUsageAdapter.adapter.js";
+export * from "./OpencodeBackgroundWork.helper.js";
 export * from "./OpencodeLaneServerAdapter.adapter.js";
 export * from "./OpencodeOrchestratorModelAdapter.adapter.js";
 export * from "./OpencodeSessionEventAdapter.adapter.js";
