@@ -1078,7 +1078,7 @@ describe('a parked run while the credit floor holds the conductor', () => {
     let balance: Balance = { usd: 5 };
     const created = LaneRun.create({
       ...BASE_RECORD,
-      parked: { reason: 'step-refused', qualifier: 'dispatch', parkedFrom: 'ready', questionId: null },
+      parked: { reason: 'ambiguous', qualifier: 'dispatch', parkedFrom: 'ready', questionId: null },
       parkCount: 1,
     });
     if (!created.success) {
