@@ -711,17 +711,25 @@ describe('runPullAgent kept start results', () => {
     const jobId = 'attempt-1.p1';
     const cancel = encodeCancelFrame({ jobId, leaseId: `lease-${jobId}`, epoch: 1, reason: 'operator' });
     let releaseLaunch: (() => void) | undefined;
-    const launch = vi.fn(
-      () =>
-        new Promise<{ outcome: 'started'; sessionId: string; reason: null }>((resolve) => {
-          releaseLaunch = (): void => resolve({ outcome: 'started', sessionId: 'ses_settled', reason: null });
-        }),
-    );
+    let markLaunched: () => void = () => undefined;
+    const launched = new Promise<void>((resolve) => { markLaunched = resolve; });
+    const launch = vi.fn(() => {
+      markLaunched();
+      return new Promise<{ outcome: 'started'; sessionId: string; reason: null }>((resolve) => {
+        releaseLaunch = (): void => resolve({ outcome: 'started', sessionId: 'ses_settled', reason: null });
+      });
+    });
     const requests: HttpRequest[] = [];
+    let pulls = 0;
     const running = runShadowStart(
-      (request, n) => {
+      async (request) => {
         requests.push(request);
-        return n === 2 ? reply(200, lines([cancel])) : undefined;
+        if (!request.url.endsWith('/runner/v1/leases')) return undefined;
+        pulls += 1;
+        if (pulls !== 2) return undefined;
+        // A cancel that arrives before the start would leave nothing to wait for.
+        await launched;
+        return reply(200, lines([cancel]));
       },
       { shadowLauncher: { launch } },
     );
