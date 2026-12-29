@@ -356,6 +356,31 @@ describe('RunOrchestratorTickUseCase', () => {
     expect(h.records[0].reasoning).toContain('One unit is ready; the halt is clear.');
   });
 
+  it('turns a synchronously thrown model call into one failed answer and asks the next model', async () => {
+    const text = answer('The queue is calm; one unit can start.', keyed({
+      dispatch: [{ lane: 'lane-ot-a', reason: 'ready for dispatch' }],
+    }));
+    const h = harness({
+      models: (askCalls) => [
+        {
+          seatId: SEAT_A,
+          ask: (request) => {
+            askCalls.push({ seatId: SEAT_A, request });
+            throw new Error('MARK-MODEL-SYNCHRONOUS-THROW');
+          },
+        },
+        fakeModel(SEAT_B, () => answered(SEAT_B, text), askCalls),
+      ],
+    });
+
+    const result = await h.useCase.execute({ mode: 'shadow', input: passInput() });
+
+    expect(result.outcome).toBe('proposed');
+    expect(result.seatId).toBe(SEAT_B);
+    expect(h.askCalls.map((call) => call.seatId)).toEqual([SEAT_A, SEAT_B]);
+    expect(h.appendCalls).toBe(1);
+  });
+
   it('records model-unavailable with one attention signal when every model fails', async () => {
     const h = harness({
       models: (calls) => [

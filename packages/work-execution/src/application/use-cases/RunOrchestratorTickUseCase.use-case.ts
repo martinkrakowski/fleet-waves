@@ -267,14 +267,16 @@ function prepareTick(
   };
 }
 
+/** Starts one outbound call as a promise: a synchronous throw becomes a rejection. */
+function startCall<T>(call: () => Promise<T>): Promise<T> {
+  return Promise.resolve().then(() => call());
+}
+
 /** One outbound promise under a timer deadline. A late rejection is consumed. */
 async function boundedCall<T>(timeoutMs: number, call: () => Promise<T>): Promise<BoundedCall<T>> {
-  let pending: Promise<T>;
-  try {
-    pending = Promise.resolve(call());
-  } catch {
-    return { ok: false };
-  }
+  // The call starts in a microtask, so a synchronous throw becomes a rejection
+  // that the race below turns into one failed answer, never an escaping error.
+  const pending = startCall(call);
   pending.catch(() => undefined);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const bounded = new Promise<BoundedOutcome<T>>((resolve) => {
@@ -402,7 +404,7 @@ async function askModels(
       continue;
     }
     const result = answer.value;
-    if (result !== null && result !== undefined && result.kind === 'answered') {
+    if (result?.kind === 'answered') {
       return result;
     }
   }
