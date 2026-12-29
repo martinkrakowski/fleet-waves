@@ -61,11 +61,18 @@ describe("INV12 seat chains with inactive seats", () => {
       { role: "fix", steps: 2, usable: 1, unavailable: [], inactive: null },
       { role: "fix", steps: 2, usable: 1, unavailable: [], inactive: 0 },
       { role: "fix", steps: 3, usable: 1, unavailable: [], inactive: 1 },
+      { role: "fix", steps: 2, usable: 1, inactive: true, unavailable: [] },
     ];
     for (const chain of chains) {
       const r = inv12([chain]);
       expect(r.verdict).toBe("unknown");
       expect(r.evidence).toEqual(["refusal:malformed-field"]);
     }
+  });
+
+  it("INV12 refuses boolean inactive in seatChains as malformed", () => {
+    const r = inv12([{ role: "fix", steps: 2, usable: 1, inactive: true, unavailable: [] }]);
+    expect(r.verdict).toBe("unknown");
+    expect(r.evidence).toEqual(["refusal:malformed-field"]);
   });
 });

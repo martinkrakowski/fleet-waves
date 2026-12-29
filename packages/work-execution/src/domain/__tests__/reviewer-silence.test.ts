@@ -160,6 +160,70 @@ describe('reviewer silence aggregation', () => {
     }
   });
 
+  it('ignores base-mismatch and other inside an active streak without extending span', () => {
+    const summaries = summarizeReviewerSilence([
+      row('seat-a', 'run-1', 0, 'seat-busy'),
+      row('seat-a', 'run-2', 5, 'seat-busy'),
+      row('seat-a', 'run-3', 7, 'review-base-mismatch'),
+      row('seat-a', 'run-4', 9, 'other'),
+      row('seat-a', 'run-5', 15, 'seat-busy'),
+      row('seat-a', 'run-6', 20, 'seat-busy'),
+      row('seat-a', 'run-7', 25, 'seat-busy'),
+      row('seat-a', 'run-8', 30, 'seat-busy'),
+      row('seat-a', 'run-9', 35, 'seat-busy'),
+    ]);
+    expect(summaries).toEqual([{ seat: 'seat-a', noAnswer: 7, spanMinutes: 35, runs: 7 }]);
+    expect(isReviewerSeatSilent(summaries[0]!)).toBe(true);
+  });
+
+  it('parses a non-Z zoned offset chronologically', () => {
+    const summaries = summarizeReviewerSilence([
+      { seat: 'seat-a', runId: 'run-1', atIso: '2026-12-29T12:00:00+02:00', outcome: 'seat-busy' },
+      { seat: 'seat-a', runId: 'run-2', atIso: '2026-12-29T12:20:00+02:00', outcome: 'seat-busy' },
+      { seat: 'seat-a', runId: 'run-3', atIso: '2026-12-29T12:40:00+02:00', outcome: 'seat-busy' },
+      { seat: 'seat-a', runId: 'run-4', atIso: '2026-12-29T12:59:00+02:00', outcome: 'seat-busy' },
+      { seat: 'seat-a', runId: 'run-5', atIso: '2026-12-29T13:15:00+02:00', outcome: 'seat-busy' },
+    ]);
+    expect(summaries).toEqual([{ seat: 'seat-a', noAnswer: 5, spanMinutes: 75, runs: 5 }]);
+    expect(isReviewerSeatSilent(summaries![0]!)).toBe(true);
+  });
+
+  it('flags silence at exactly 2 distinct runs with 5 no-answer rows and 15 minutes span', () => {
+    const summaries = summarizeReviewerSilence([
+      row('seat-a', 'run-1', 0, 'seat-busy'),
+      row('seat-a', 'run-1', 4, 'seat-busy'),
+      row('seat-a', 'run-1', 8, 'seat-busy'),
+      row('seat-a', 'run-2', 12, 'review-no-receipt/seat-none'),
+      row('seat-a', 'run-2', 15, 'review-unknown-empty'),
+    ]);
+    expect(summaries).toEqual([{ seat: 'seat-a', noAnswer: 5, spanMinutes: 15, runs: 2 }]);
+    expect(isReviewerSeatSilent(summaries[0]!)).toBe(true);
+  });
+
+  it('refuses a sparse array or getter row in summarizeReviewerSilence', () => {
+    const good = row('seat-a', 'run-1', 0, 'seat-busy');
+    const withHole: unknown[] = [good];
+    withHole.length = 2; // hole at index 1
+    expect(summarize(withHole)).toBeNull();
+
+    const getterRow = {
+      get seat() {
+        return 'seat-a';
+      },
+      runId: 'run-1',
+      atIso: at(0),
+      outcome: 'seat-busy',
+    };
+    expect(summarize([good, getterRow])).toBeNull();
+  });
+
+  it('refuses a list longer than the cap', () => {
+    const tooLong: unknown[] = [];
+    for (let i = 0; i < 20_001; i += 1) tooLong.push(row('seat-a', 'run-1', 0, 'seat-busy'));
+    expect(summarize(tooLong)).toBeNull();
+    expect(summarize([row('seat-a', 'run-1', 0, 'seat-busy')])).not.toBeNull();
+  });
+
   it.each([
     ['a missing field', { seat: 'seat-a', runId: 'run-1', atIso: at(0) }],
     ['an extra field', { ...row('seat-a', 'run-1', 0, 'seat-busy'), schemaVersion: '2' }],
