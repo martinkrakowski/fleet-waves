@@ -25,16 +25,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The ids of the shells and subagents one assistant message left running in the background. */
-function startedIn(message: Record<string, unknown>): string[] {
+function ownValue(record: Record<string, unknown>, key: string): unknown {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
+/** The ids of the shells and subagents one assistant message left running, or null when one has no id. */
+function startedIn(message: Record<string, unknown>): string[] | null {
   const ids: string[] = [];
   for (const part of Array.isArray(message.content) ? message.content : []) {
     if (!isRecord(part) || part.type !== 'tool' || !isRecord(part.state)) continue;
     const metadata = part.state.metadata;
     // A call that has not returned yet is an active turn, which the server lists itself.
-    if (part.state.status !== 'completed' || !isRecord(metadata) || metadata.status !== 'running') continue;
-    const id = metadata.shellID ?? metadata.sessionID;
-    if (typeof id === 'string' && id !== '') ids.push(id);
+    if (part.state.status !== 'completed' || !isRecord(metadata) || ownValue(metadata, 'status') !== 'running') continue;
+    const id = nonEmptyString(ownValue(metadata, 'shellID')) ?? nonEmptyString(ownValue(metadata, 'sessionID'));
+    if (id === null) return null;
+    ids.push(id);
   }
   return ids;
 }
@@ -46,7 +55,9 @@ export function backgroundWorkOf(messages: readonly unknown[]): BackgroundWork {
   for (const message of [...messages].reverse()) {
     if (!isRecord(message)) return { kind: 'unreadable', reason: 'a session message is not an object' };
     if (message.type === 'assistant') {
-      for (const id of startedIn(message)) running.add(id);
+      const ids = startedIn(message);
+      if (ids === null) return { kind: 'unreadable', reason: 'a running background tool call has no id' };
+      for (const id of ids) running.add(id);
     } else if (message.type === 'idle') {
       unansweredNotice = false;
     } else if (message.type === 'synthetic' && isRecord(message.metadata) && NOTICE_SOURCES.has(message.metadata.source)) {

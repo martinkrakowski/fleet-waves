@@ -229,4 +229,36 @@ describe('reading a session\'s background work', () => {
   it('does not read the messages of another session', () => {
     expect(readBackgroundWork(usageAt(LAST_IDLE), 'ses_other').kind).toBe('unreadable');
   });
+
+  it('returns unreadable when a running background tool call has no id', () => {
+    const unreadable = { kind: 'unreadable', reason: 'a running background tool call has no id' };
+    const cases: Record<string, unknown>[] = [
+      { status: 'running' },
+      { status: 'running', shellID: '' },
+      { status: 'running', sessionID: '' },
+      { status: 'running', shellID: null, sessionID: null },
+      { status: 'running', shellID: 42, sessionID: false },
+      Object.assign(Object.create({ shellID: 'sh_inherited' }), { status: 'running' }),
+    ];
+    for (const metadata of cases) {
+      expect(workAfter(started(metadata), idle)).toEqual(unreadable);
+    }
+    expect(workAfter(started({ status: 'running', shellID: 'sh_1' }), idle)).toEqual({ kind: 'pending', ids: ['sh_1'] });
+    expect(workAfter(started(Object.assign(Object.create({ status: 'running' }), { shellID: 'sh_1' })), idle)).toEqual({ kind: 'settled' });
+  });
+
+  it('keeps an aborted wake turn without a following idle marker pending', () => {
+    const notice = { type: 'synthetic', metadata: { source: 'shell', shellID: 'sh_1', state: 'completed' } };
+    const startedCall = started({ status: 'running', shellID: 'sh_1' });
+    expect(workAfter(startedCall, idle, notice)).toEqual({ kind: 'pending', ids: [] });
+    expect(workAfter(startedCall, idle, notice, { type: 'assistant', content: [] })).toEqual({ kind: 'pending', ids: [] });
+    expect(workAfter(startedCall, idle, notice, { type: 'assistant', content: [] }, idle)).toEqual({ kind: 'settled' });
+  });
+
+  it('treats a session gone after server restart as settled and refuses mismatched stderr as unreadable', () => {
+    const answer = (stderr: string) => readBackgroundWork({ exitCode: 1, stdout: '', stderr }, 'ses_1');
+    expect(answer('ocm-run: no session ses_1 on the server (HTTP 404)')).toEqual({ kind: 'settled' });
+    expect(answer('ocm-run: no session ses_12 on the server (HTTP 404)').kind).toBe('unreadable');
+    expect(answer('ocm-run: could not open the tunnel').kind).toBe('unreadable');
+  });
 });
