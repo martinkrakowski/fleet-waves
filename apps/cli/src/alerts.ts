@@ -1,8 +1,15 @@
 /**
  * `fleet-v2 alerts <tick|status|test>`: the operator boundary for owner-alert
  * delivery. The group composes only the alert state store, the attention item
- * store, the ntfy delivery adapter and the delivery use case; it never composes
- * the CLI runtime or takes the conductor driver lock.
+ * store, the read-only liveness readers, the ntfy delivery adapter and the
+ * delivery use case; it never composes the CLI runtime or takes the conductor
+ * driver lock.
+ *
+ * What a tick watches beside the attention items: the conductor's passes and
+ * halt marker always; the merge train with `FLEET_TRAIN_STATE`; the release job
+ * with `FLEET_ALERTS_RELEASE_RESULT_FILE`; the orchestrator with
+ * `FLEET_ALERTS_AGY_EXPECTED_ON=1` and `FLEET_ALERTS_AGY_ACTIVITY_PATH`. An
+ * unset source is not watched, and `status` says which ones are.
  *
  * Exit codes: 0 completed or disabled, 1 refused or unreadable, 2 usage error.
  * No endpoint, token path, token value or free-form stored text is ever printed.
@@ -31,6 +38,7 @@ import {
 } from '@fleet/operator-coordination';
 import { OWNER_ALERT_NTFY_PUBLISHER, OwnerAlertNtfyAdapter } from '@fleet/work-execution';
 
+import { readOwnerAlertLivenessSignals } from './alerts-liveness.js';
 import type { CliIo } from './index.js';
 import { newUlid } from './ulid.js';
 
@@ -70,6 +78,8 @@ export interface AlertsCliOptions {
   readonly attentionItemRepo?: AttentionItemRepositoryPort;
   /** Replaces the ntfy delivery port (tests only). */
   readonly delivery?: OwnerNotificationDeliveryPort;
+  /** Replaces the liveness reader (tests only). */
+  readonly readLiveness?: typeof readOwnerAlertLivenessSignals;
   /** Replaces the proxy detector used by the shared snapshot kernel. */
   readonly isProxy?: IsProxy;
 }
@@ -236,6 +246,47 @@ export function attentionSignalReader(repo: AttentionItemRepositoryPort): OwnerA
   };
 }
 
+/** The liveness sources the environment names; an absent setting leaves its source unwatched. */
+function livenessSettings(env: Readonly<Record<string, string | undefined>>) {
+  const trainStateDir = envValue(env, 'FLEET_TRAIN_STATE')?.trim();
+  const releaseResultFile = envValue(env, 'FLEET_ALERTS_RELEASE_RESULT_FILE')?.trim();
+  const agyActivityPath = envValue(env, 'FLEET_ALERTS_AGY_ACTIVITY_PATH')?.trim();
+  const agyExpectedOn = envValue(env, 'FLEET_ALERTS_AGY_EXPECTED_ON')?.trim();
+  return {
+    ...(trainStateDir === undefined ? {} : { trainStateDir }),
+    ...(releaseResultFile === undefined ? {} : { releaseResultFile }),
+    ...(agyActivityPath === undefined ? {} : { agyActivityPath }),
+    ...(agyExpectedOn === undefined ? {} : { agyExpectedOn }),
+  };
+}
+
+/**
+ * The attention items and the liveness sources as one answer. One side that cannot be read is named and never
+ * hides what the other side found.
+ */
+export function combinedSignalReader(
+  attention: OwnerAlertSignalPort,
+  liveness: (nowIso: string) => Promise<OwnerAlertSignals>,
+): OwnerAlertSignalPort {
+  return {
+    async readSignals(nowIso: string): Promise<OwnerAlertSignalReadResult> {
+      const [items, live] = await Promise.all([
+        attention.readSignals(nowIso),
+        liveness(nowIso).catch((): OwnerAlertSignals => ({ unreadableSources: ['liveness'] })),
+      ]);
+      const itemSignals = items.outcome === 'ok' ? items.signals : {};
+      const unreadableSources = [
+        ...(items.outcome === 'ok' ? items.signals.unreadableSources ?? [] : items.unreadableSources),
+        ...(live.unreadableSources ?? []),
+      ];
+      return {
+        outcome: 'ok',
+        signals: { ...live, ...itemSignals, ...(unreadableSources.length === 0 ? {} : { unreadableSources }) },
+      };
+    },
+  };
+}
+
 /** Raise and clear the one closed delivery-failure attention item through the typed use cases. */
 function ownerAlertAttention(
   repo: AttentionItemRepositoryPort,
@@ -300,7 +351,8 @@ async function tickCommand(io: CliIo, json: boolean, options: AlertsCliOptions):
   const projectId = projectIdOf(env);
   const useCase = new SendOwnerAlertsUseCase({
     stateStore,
-    signalReader: attentionSignalReader(itemRepo),
+    signalReader: combinedSignalReader(attentionSignalReader(itemRepo), (atIso) =>
+      (options.readLiveness ?? readOwnerAlertLivenessSignals)({ stateDir, nowIso: atIso, ...livenessSettings(env) })),
     delivery: composeDelivery(ntfy, options),
     newClaimId: newUlid,
     attention: ownerAlertAttention(itemRepo, () => nowIso),
@@ -325,6 +377,12 @@ async function statusCommand(io: CliIo, json: boolean, options: AlertsCliOptions
   const tokenFileConfigured = envValue(env, 'FLEET_ALERTS_NTFY_TOKEN_FILE') !== undefined;
   const ntfyConfigured = endpointConfigured && tokenFileConfigured;
   const alertsEnabled = resolvedAlertsPolicy(options)?.enabled ?? null;
+  const liveness = livenessSettings(env);
+  const watched = {
+    train: liveness.trainStateDir !== undefined,
+    release: liveness.releaseResultFile !== undefined,
+    agy: liveness.agyExpectedOn === '1',
+  };
   const activeTopics = OWNER_ALERT_TOPICS.filter((topic) => state.planState.topics[topic].active);
   const result = {
     outcome: 'ok',
@@ -334,12 +392,14 @@ async function statusCommand(io: CliIo, json: boolean, options: AlertsCliOptions
     ntfyConfigured,
     consecutiveSendFailures: state.consecutiveSendFailures,
     lastFailureCode: state.lastFailureCode,
+    watched,
     activeTopics,
   };
   const text = [
     `alerts enabled=${alertsEnabled === null ? 'unknown' : String(alertsEnabled)} ntfy-configured=${String(ntfyConfigured)}`,
     `consecutive-send-failures=${state.consecutiveSendFailures}`,
     `last-failure-code=${state.lastFailureCode ?? 'none'}`,
+    `watched-train=${String(watched.train)} watched-release=${String(watched.release)} watched-agy=${String(watched.agy)}`,
     `active-topics=${activeTopics.join(',') || 'none'}`,
   ].join(' ');
   print(io, json, result, `${text}\n`);
