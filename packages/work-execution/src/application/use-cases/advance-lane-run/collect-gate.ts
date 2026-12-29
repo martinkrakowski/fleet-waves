@@ -306,23 +306,71 @@ export async function runCollectBody(ctx: AdvanceStepContext,
     const facts = await attemptDiffFactsOnce(ctx, latest, collected.artifacts.headCommit);
     const oversize = policyOversizeDetailOf(ctx, facts) ?? (await oversizeDetailOf(ctx, record, latest, facts));
     if (oversize !== null) {
-      const parkRefusal = await appendRunResult(ctx, request, key, 'completed', 'diff-too-large', oversize);
-      if (parkRefusal !== null) {
-        return refusedResult(parkRefusal);
+      const entries = await ctx.deps.runJournal.listForRun(record.runId);
+      if (resumedOversizeHeadOf(entries, gathered.attemptRecords) !== collected.artifacts.headCommit) {
+        const parkRefusal = await appendRunResult(ctx, request, key, 'completed', 'diff-too-large', oversize);
+        if (parkRefusal !== null) {
+          return refusedResult(parkRefusal);
+        }
+        return performPark(ctx, record, 'diff-too-large', null, gathered.facts.state, request);
       }
-      return performPark(ctx, record, 'diff-too-large', null, gathered.facts.state, request);
     }
-    const resultRefusal = await appendRunResult(ctx, request, key, 'completed', 'collected', collectedDetail);
-    if (resultRefusal !== null) {
-      return refusedResult(resultRefusal);
-    }
-    return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'collected' };
+    return journalCollected(ctx, request, key, decision, collectedDetail);
   }
   const resultRefusal = await appendRunResult(ctx, request, key, 'refused', 'collect-refused');
   if (resultRefusal !== null) {
     return refusedResult(resultRefusal);
   }
   return { outcome: 'acted', step: decision.step, key, result: 'refused', reasonCode: 'collect-refused' };
+}
+
+/** Journal a within-limits (or already-parked-and-resumed) collect as `collected`. */
+async function journalCollected(
+  ctx: AdvanceStepContext,
+  request: AdvanceLaneRunRequest,
+  key: string,
+  decision: Extract<LaneRunDecision, { kind: 'act' | 'reconcile' }>,
+  collectedDetail: string | null,
+): Promise<AdvanceLaneRunResult> {
+  const resultRefusal = await appendRunResult(ctx, request, key, 'completed', 'collected', collectedDetail);
+  if (resultRefusal !== null) {
+    return refusedResult(resultRefusal);
+  }
+  return { outcome: 'acted', step: decision.step, key, result: 'completed', reasonCode: 'collected' };
+}
+
+/**
+ * The head of a `diff-too-large` result that was parked and then resumed in this
+ * run: a `result` with `reasonCode: 'diff-too-large'`, followed by a `conduct`
+ * into `parked` before any later `collected` result. The result's step key gives
+ * the attempt ordinal whose recorded head is the candidate. A null ordinal or a
+ * missing attempt record proves nothing.
+ */
+function resumedOversizeHeadOf(
+  entries: readonly LaneRunJournalEntryRecord[],
+  attemptRecords: readonly (AttemptRecord | null)[],
+): string | null {
+  let pendingOrdinal: number | null = null;
+  for (const entry of entries) {
+    if (entry.kind === 'result' && entry.reasonCode === 'diff-too-large') {
+      const parsed = parseLaneRunKey(entry.key);
+      pendingOrdinal = parsed?.kind === 'step' ? parsed.attemptOrdinal : null;
+      continue;
+    }
+    if (entry.kind === 'result' && entry.reasonCode === 'collected') {
+      pendingOrdinal = null;
+      continue;
+    }
+    if (entry.kind !== 'conduct' || entry.state !== 'parked' || pendingOrdinal === null) {
+      continue;
+    }
+    const head = attemptRecords[pendingOrdinal - 1]?.artifacts?.headCommit ?? null;
+    if (head !== null) {
+      return head;
+    }
+    pendingOrdinal = null;
+  }
+  return null;
 }
 
 /** The most digits a size shows in the journalled detail, so the whole token fits the journal's 64-character detail pattern. */
@@ -421,9 +469,10 @@ function policyOversizeDetailOf(ctx: AdvanceStepContext, facts: AttemptDiffFacts
 /**
  * Finish the size decision of a collect that a stopped process left open; null when nothing is open.
  * A head collected without a journalled result is measured now. A journalled `diff-too-large` whose
- * park never followed parks before the run enters the gate; once a park followed, an operator resume
- * continues without another check. `entries` is the journal this pass was decided on: a journal that
- * cannot be read ends the pass before any decision, so it never reads as "not too large".
+ * park never followed parks before the run enters the gate or takes another park in `collecting`;
+ * once a park followed, an operator resume continues without another check, unless a new head is
+ * measured again. `entries` is the journal this pass was decided on: a journal that cannot be read
+ * ends the pass before any decision, so it never reads as "not too large".
  */
 export async function finishCollectSizeDecision(
   ctx: AdvanceStepContext,
@@ -434,10 +483,16 @@ export async function finishCollectSizeDecision(
   request: AdvanceLaneRunRequest,
 ): Promise<AdvanceLaneRunResult | null> {
   const { latestAttempt: latest, facts: { state } } = gathered;
-  if (decision.kind === 'enter' && decision.to === 'gating' && state === 'collecting') {
-    return sizeParkIsOpen(entries) ? performPark(ctx, record, 'diff-too-large', null, state, request) : null;
+  if (
+    state === 'collecting' && sizeParkIsOpen(entries) &&
+    (decision.kind === 'park' || (decision.kind === 'enter' && decision.to === 'gating'))
+  ) {
+    return performPark(ctx, record, 'diff-too-large', null, state, request);
   }
   if (decision.kind !== 'reconcile' || decision.step !== 'collect' || latest?.state !== 'collected' || latest.artifacts === null) {
+    return null;
+  }
+  if (resumedOversizeHeadOf(entries, gathered.attemptRecords) === latest.artifacts.headCommit) {
     return null;
   }
   const oversize = policyOversizeDetailOf(ctx, await attemptDiffFactsOnce(ctx, latest, latest.artifacts.headCommit));
