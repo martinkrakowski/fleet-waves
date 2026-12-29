@@ -29,7 +29,17 @@
  * I/O here goes through the injected `CliIo`.
  */
 
-import { closeSync, constants as fsConstants, fstatSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, type Dirent } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readSync,
+  rmSync,
+  type Dirent,
+} from 'node:fs';
 import {
   lstat as fsLstat,
   mkdir as fsMkdir,
@@ -45,7 +55,6 @@ import { pipeline } from 'node:stream/promises';
 import { types } from 'node:util';
 
 import { containsSecretShape } from '@fleet/shared';
-
 import {
   parseLaneRunKey,
   resolveLaneRunBaseBranch,
@@ -302,13 +311,14 @@ It does not claim a request and does not start a lane. Dry-run writes no
 session. conductor start reserves capacity and prepares a worktree on a lane
 host; it needs policy.conductor.enabled and a state directory, and dispatches
 nothing.
-start --abandon works while the conductor is disabled. A salvage resume with
---from-branch, --from-head and --handover needs all three flags and
-policy.conductor.salvageResume on; its brief request must carry the brief text
-in proseMarkdown and no handWrittenBriefPath (the use case refuses such a
-request as invalid-request), and the old worktree of the branch must be removed
-first. The status document also lists the reservations a crashed start left
-held, and conductor start raises one attention item per crashed start.
+start --abandon works while the conductor is disabled. The status document
+also lists the reservations a crashed start left held, and conductor start
+raises one attention item per crashed start.
+start with --from-branch, --from-head and --handover starts a new run from a
+stopped run's branch at that exact head. It needs all three flags and
+policy.conductor.salvageResume; the brief request must carry the brief text in
+proseMarkdown and no handWrittenBriefPath (else invalid-request), and the old
+worktree of the branch must be removed first.
 
 Each subcommand prints one JSON document on stdout (conductor run prints one
 JSON line per pass; conductor schedule without --json prints text lines and,
@@ -592,119 +602,65 @@ function positiveInt(value: string | undefined): number | null {
   return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null;
 }
 
-const START_VALUE_FLAGS = [
-  'brief-request',
-  'tier',
-  'run-id',
-  'attempt-id',
-  'max-active-runs',
-  'from-branch',
-  'from-head',
-  'handover',
-] as const;
+type ResumeFlag = 'from-branch' | 'from-head' | 'handover';
 
-type StartValueFlag = (typeof START_VALUE_FLAGS)[number];
+/** The flags of a resumed start, given all together or not at all, and their fields. */
+const RESUME_FLAG_FIELDS: Readonly<Record<ResumeFlag, 'fromBranch' | 'fromHead' | 'handover'>> = {
+  'from-branch': 'fromBranch',
+  'from-head': 'fromHead',
+  handover: 'handover',
+};
+const RESUME_FLAGS = Object.keys(RESUME_FLAG_FIELDS) as readonly ResumeFlag[];
 
-interface StartValueFlagToken {
-  readonly flag: StartValueFlag;
-  /** The text after `=`, or undefined when the value is the next argument. */
-  readonly inline: string | undefined;
-}
-
-/** The value flag a token names (`--flag` or `--flag=value`), or null. */
-function startValueFlagOf(token: string): StartValueFlagToken | null {
-  if (!token.startsWith('--')) {
-    return null;
-  }
-  const body = token.slice(2);
-  const equalsAt = body.indexOf('=');
-  const name = equalsAt === -1 ? body : body.slice(0, equalsAt);
-  const flag = START_VALUE_FLAGS.find((candidate) => candidate === name);
-  if (flag === undefined) {
-    return null;
-  }
-  return { flag, inline: equalsAt === -1 ? undefined : body.slice(equalsAt + 1) };
-}
-
-interface MutableStartFlags {
-  briefRequest?: string;
-  tier?: number;
-  runId?: string;
-  attemptId?: string;
-  maxActiveRuns?: number;
-  fromBranch?: string;
-  fromHead?: string;
-  handover?: string;
-}
-
-function missingStartFlagValueMessage(flag: StartValueFlag): string {
-  return flag === 'max-active-runs'
-    ? `--max-active-runs requires a positive integer up to ${MAX_ACTIVE_RUNS_LIMIT}\n${CONDUCTOR_HELP}\n`
-    : `--${flag} requires a value\n${CONDUCTOR_HELP}\n`;
-}
-
-function assignStartFlagValue(
-  flags: MutableStartFlags,
-  flag: StartValueFlag,
-  value: string,
-  io: CliIo,
-): boolean {
-  switch (flag) {
-    case 'brief-request':
-      flags.briefRequest = value;
-      return true;
-    case 'run-id':
-      flags.runId = value;
-      return true;
-    case 'attempt-id':
-      flags.attemptId = value;
-      return true;
-    case 'from-branch':
-      flags.fromBranch = value;
-      return true;
-    case 'from-head':
-      flags.fromHead = value;
-      return true;
-    case 'handover':
-      flags.handover = value;
-      return true;
-    case 'tier': {
-      const tier = positiveInt(value);
-      if (tier === null || (tier !== 1 && tier !== 2)) {
-        io.stderr(`--tier must be 1 or 2\n${CONDUCTOR_HELP}\n`);
-        return false;
-      }
-      flags.tier = tier;
-      return true;
-    }
-    case 'max-active-runs': {
-      const parsed = positiveInt(value);
-      if (parsed === null || parsed > MAX_ACTIVE_RUNS_LIMIT) {
-        io.stderr(`--max-active-runs requires a positive integer up to ${MAX_ACTIVE_RUNS_LIMIT}\n${CONDUCTOR_HELP}\n`);
-        return false;
-      }
-      flags.maxActiveRuns = parsed;
-      return true;
-    }
-  }
-  return false;
+/** The resume flag a token names (`--flag` or `--flag=value`), or null. */
+function resumeFlagOf(token: string): ResumeFlag | null {
+  return RESUME_FLAGS.find((flag) => token === `--${flag}` || token.startsWith(`--${flag}=`)) ?? null;
 }
 
 /**
  * `conductor start`'s private flag reader: `--brief-request <file>`,
  * `--tier <n>`, `--run-id`, `--attempt-id`, `--max-active-runs <n>`,
- * `--from-branch`, `--from-head`, `--handover`, `--abandon`; `--dry-run` and
- * `--live` are read only to be refused. An unknown flag, a repeated flag, a
- * missing or empty value or a positional is a usage error.
+ * `--from-branch`, `--from-head`, `--handover` (none of the three empty),
+ * `--abandon`; `--dry-run` and `--live` are read only to be refused. An
+ * unknown flag, a repeated flag, a second value or a positional is a usage
+ * error.
  */
 function readStartFlags(argv: readonly string[], io: CliIo): StartFlags | null {
-  const flags: MutableStartFlags = {};
+  const flags: { briefRequest?: string; tier?: number; runId?: string; attemptId?: string; maxActiveRuns?: number; fromBranch?: string; fromHead?: string; handover?: string } = {};
   let abandon = false;
   let dryRun = false;
   let live = false;
-  const seen = new Set<StartValueFlag>();
+  const seen = new Set<string>();
+  const readValue = (token: string, index: number): string | null => {
+    if (token.includes('=')) {
+      return token.slice(token.indexOf('=') + 1);
+    }
+    const value = argv[index + 1];
+    if (value === undefined || value.startsWith('--')) {
+      // The cap's missing value reads exactly as the run command's (KF-25 review).
+      io.stderr(
+        token === '--max-active-runs'
+          ? `--max-active-runs requires a positive integer up to ${MAX_ACTIVE_RUNS_LIMIT}\n${CONDUCTOR_HELP}\n`
+          : `${token} requires a value\n${CONDUCTOR_HELP}\n`,
+      );
+      return null;
+    }
+    return value;
+  };
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]!;
+    const flag =
+      token === '--brief-request' || token.startsWith('--brief-request=')
+        ? 'brief-request'
+        : token === '--tier' || token.startsWith('--tier=')
+          ? 'tier'
+          : token === '--run-id' || token.startsWith('--run-id=')
+            ? 'run-id'
+            : token === '--attempt-id' || token.startsWith('--attempt-id=')
+              ? 'attempt-id'
+              : token === '--max-active-runs' || token.startsWith('--max-active-runs=')
+                ? 'max-active-runs'
+                : resumeFlagOf(token);
     if (token === '--abandon') {
       if (abandon) {
         io.stderr(`Repeated flag: ${token}\n${CONDUCTOR_HELP}\n`);
@@ -721,51 +677,74 @@ function readStartFlags(argv: readonly string[], io: CliIo): StartFlags | null {
       live = true;
       continue;
     }
-    const parsed = startValueFlagOf(token);
-    if (parsed === null) {
+    if (flag === null) {
       io.stderr(`Unknown conductor start flag: ${token}\n${CONDUCTOR_HELP}\n`);
       return null;
     }
-    if (seen.has(parsed.flag)) {
-      io.stderr(`Repeated flag: --${parsed.flag}\n${CONDUCTOR_HELP}\n`);
+    if (seen.has(flag)) {
+      io.stderr(`Repeated flag: --${flag}\n${CONDUCTOR_HELP}\n`);
       return null;
     }
-    let value = parsed.inline;
-    if (value === undefined) {
-      const next = argv[index + 1];
-      if (next === undefined || next.startsWith('--')) {
-        io.stderr(missingStartFlagValueMessage(parsed.flag));
-        return null;
-      }
-      value = next;
+    const value = readValue(token, index);
+    if (value === null) {
+      return null;
+    }
+    if (!token.includes('=')) {
       index += 1;
     }
-    if (value.length === 0) {
-      io.stderr(missingStartFlagValueMessage(parsed.flag));
+    seen.add(flag);
+    if (flag === 'brief-request') {
+      flags.briefRequest = value;
+      continue;
+    }
+    if (flag === 'tier') {
+      const tier = positiveInt(value);
+      if (tier === null || (tier !== 1 && tier !== 2)) {
+        io.stderr(`--tier must be 1 or 2\n${CONDUCTOR_HELP}\n`);
+        return null;
+      }
+      flags.tier = tier;
+      continue;
+    }
+    if (flag === 'run-id') {
+      flags.runId = value;
+      continue;
+    }
+    if (flag === 'max-active-runs') {
+      const parsed = positiveInt(value);
+      if (parsed === null || parsed > MAX_ACTIVE_RUNS_LIMIT) {
+        io.stderr(`--max-active-runs requires a positive integer up to ${MAX_ACTIVE_RUNS_LIMIT}\n${CONDUCTOR_HELP}\n`);
+        return null;
+      }
+      flags.maxActiveRuns = parsed;
+      continue;
+    }
+    if (flag === 'attempt-id') {
+      flags.attemptId = value;
+      continue;
+    }
+    if (value === '') {
+      io.stderr(`--${flag} requires a value\n${CONDUCTOR_HELP}\n`);
       return null;
     }
-    seen.add(parsed.flag);
-    if (!assignStartFlagValue(flags, parsed.flag, value, io)) {
-      return null;
-    }
+    flags[RESUME_FLAG_FIELDS[flag]] = value;
   }
   return { maxActiveRuns: 1, ...flags, abandon, dryRun, live };
 }
 
 /**
- * Read a handover markdown file through one descriptor: no symlink is
- * followed (`O_NOFOLLOW`), a FIFO with no writer never blocks (`O_NONBLOCK`),
- * only a regular file of 1..MAX_HANDOVER_BRIEF_BYTES bytes is accepted, and
- * the read is capped at one byte past the limit so a growing file is refused
- * before decoding. Every failure is `{ status: 'unreadable' }`; the path is
- * never thrown or echoed.
+ * Read a handover markdown file through one descriptor: no symlink is followed,
+ * a FIFO never blocks, only a regular file of 1 to MAX_HANDOVER_BRIEF_BYTES
+ * bytes of UTF-8 is accepted, and at most one byte more is read, so a file that
+ * grows after the size check is refused too. Every failure is
+ * `{ status: 'unreadable' }`: it never throws and never names the path.
  */
 export function readHandoverFile(filePath: string): StartLaneRunResumeHandover {
-  let fd: number | undefined;
+  let fd: number | null = null;
   try {
     fd = openSync(filePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
     const stats = fstatSync(fd);
-    if (!stats.isFile() || stats.size <= 0 || stats.size > MAX_HANDOVER_BRIEF_BYTES) {
+    if (!stats.isFile() || stats.size === 0 || stats.size > MAX_HANDOVER_BRIEF_BYTES) {
       return { status: 'unreadable' };
     }
     const bytes = Buffer.alloc(MAX_HANDOVER_BRIEF_BYTES + 1);
@@ -778,19 +757,44 @@ export function readHandoverFile(filePath: string): StartLaneRunResumeHandover {
     if (length === 0 || length > MAX_HANDOVER_BRIEF_BYTES) {
       return { status: 'unreadable' };
     }
-    const markdown = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length));
-    return { status: 'read', markdown };
+    return { status: 'read', markdown: new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, length)) };
   } catch {
     return { status: 'unreadable' };
   } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Closing a read descriptor cannot change the answer.
-      }
+    closeQuietly(fd);
+  }
+}
+
+/** Close a read descriptor; a failed close cannot change what was read. */
+function closeQuietly(fd: number | null): void {
+  if (fd === null) return;
+  try {
+    closeSync(fd);
+  } catch {
+    // Nothing was written through it.
+  }
+}
+
+/** The values of the three resume flags, null when none is given, or 'partial'. */
+function resumeFlagsOf(
+  flags: StartFlags,
+): { readonly fromBranch: string; readonly fromHead: string; readonly handover: string } | 'partial' | null {
+  const { fromBranch, fromHead, handover } = flags;
+  if (fromBranch === undefined && fromHead === undefined && handover === undefined) return null;
+  if (fromBranch === undefined || fromHead === undefined || handover === undefined) return 'partial';
+  return { fromBranch, fromHead, handover };
+}
+
+/** The resume flags of a retry line; a secret-shaped value is replaced by a placeholder. */
+function retryResumeArgsOf(flags: StartFlags): string {
+  let args = '';
+  for (const flag of RESUME_FLAGS) {
+    const value = flags[RESUME_FLAG_FIELDS[flag]];
+    if (value !== undefined) {
+      args += ` --${flag} ${containsSecretShape(value) ? `<${flag}>` : value}`;
     }
   }
+  return args;
 }
 
 /** How the crashed-start scan went: the caller, not the helper, tells the operator. */
@@ -874,36 +878,6 @@ function crashedStartScanWarning(command: string, scan: CrashedStartScan): strin
   return null;
 }
 
-/** How many of the three salvage-resume flags a command supplied. */
-function resumeFlagCountOf(flags: StartFlags): number {
-  return [flags.fromBranch, flags.fromHead, flags.handover].filter((value) => value !== undefined).length;
-}
-
-/** The three resume flags together, or undefined when none was supplied. */
-function startResumeOf(flags: StartFlags): StartLaneRunResumeRequest | undefined {
-  if (flags.fromBranch === undefined || flags.fromHead === undefined || flags.handover === undefined) {
-    return undefined;
-  }
-  return {
-    fromBranch: flags.fromBranch,
-    fromHead: flags.fromHead,
-    handover: readHandoverFile(flags.handover),
-  };
-}
-
-/** The three resume flags appended to a retry line, with placeholders for secret-shaped values. */
-function retryResumeArgsOf(flags: StartFlags): string {
-  if (flags.fromBranch === undefined || flags.fromHead === undefined || flags.handover === undefined) {
-    return '';
-  }
-  const shown = (value: string, placeholder: string): string =>
-    containsSecretShape(value) ? placeholder : value;
-  const fromBranch = shown(flags.fromBranch, '<from-branch>');
-  const fromHead = shown(flags.fromHead, '<from-head>');
-  const handover = shown(flags.handover, '<handover>');
-  return ` --from-branch ${fromBranch} --from-head ${fromHead} --handover ${handover}`;
-}
-
 /**
  * `conductor start` (K7-D7): reserve capacity, prepare the run's worktree at
  * the reserved path, place the brief, record the first attempt and the run.
@@ -939,12 +913,12 @@ async function startCommand(
     );
     return 2;
   }
-  const resumeFlagCount = resumeFlagCountOf(flags);
-  if (flags.abandon && resumeFlagCount > 0) {
+  const resumeFlags = resumeFlagsOf(flags);
+  if (flags.abandon && resumeFlags !== null) {
     io.stderr(`conductor start --abandon takes no --from-branch, --from-head or --handover\n${CONDUCTOR_HELP}\n`);
     return 2;
   }
-  if (resumeFlagCount !== 0 && resumeFlagCount !== 3) {
+  if (resumeFlags === 'partial') {
     io.stderr(`conductor start needs --from-branch, --from-head and --handover together\n${CONDUCTOR_HELP}\n`);
     return 2;
   }
@@ -973,10 +947,9 @@ async function startCommand(
     io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'conductor-disabled' })}\n`);
     return 1;
   }
-  if (resumeFlagCount === 3 && driver.policy.salvageResume !== true) {
+  if (resumeFlags !== null && driver.policy.salvageResume !== true) {
     // Checked before the brief and handover files are read and before the
-    // crashed-start scan writes attention items: with the switch off nothing
-    // is read or written.
+    // crashed-start scan writes: with the switch off a resume touches nothing.
     io.stdout(`${JSON.stringify({ outcome: 'refused', reason: 'invalid-request' })}\n`);
     return 1;
   }
@@ -1006,7 +979,8 @@ async function startCommand(
     io.stderr(`conductor start has no start port in this driver\n${CONDUCTOR_HELP}\n`);
     return 2;
   }
-  const resume = startResumeOf(flags);
+  const resume: StartLaneRunResumeRequest | null =
+    resumeFlags === null ? null : { ...resumeFlags, handover: readHandoverFile(resumeFlags.handover) };
   // AD-2: surface crashed-start reservations as attention items. The flags
   // and the brief are validated above; the scan writes stored items, so it
   // must not run before a usage error. Best-effort; a retry with the same
@@ -1023,10 +997,9 @@ async function startCommand(
     runPolicyRevision: driver.runPolicyRevision,
     brief: brief as never,
     nowIso: nowIsoOf(options),
-    ...(resume === undefined ? {} : { resume }),
+    ...(resume === null ? {} : { resume }),
   });
   if (result.outcome === 'incomplete') {
-    const retryResume = retryResumeArgsOf(flags);
     io.stdout(
       `${JSON.stringify({
         outcome: 'incomplete',
@@ -1034,7 +1007,7 @@ async function startCommand(
         attemptId: result.attemptId,
         step: result.step,
         reason: result.reason,
-        retry: `conductor start --brief-request ${flags.briefRequest} --tier ${flags.tier} --run-id ${result.runId} --attempt-id ${result.attemptId}${flags.maxActiveRuns !== undefined && flags.maxActiveRuns !== 1 ? ` --max-active-runs ${flags.maxActiveRuns}` : ''}${retryResume}`,
+        retry: `conductor start --brief-request ${flags.briefRequest} --tier ${flags.tier} --run-id ${result.runId} --attempt-id ${result.attemptId}${flags.maxActiveRuns !== undefined && flags.maxActiveRuns !== 1 ? ` --max-active-runs ${flags.maxActiveRuns}` : ''}${retryResumeArgsOf(flags)}`,
       })}\n`,
     );
     await raiseStartIncompleteAttention(runtime, brief, result, nowIsoOf(options), io);
@@ -1199,215 +1172,6 @@ function driverOptionsOf(flags: RunFlags): { readonly maxActiveRuns: number; rea
   };
 }
 
-const BRIEF_REQUEST_KEYS: readonly string[] = [
-  'workOrderId',
-  'projectId',
-  'taskId',
-  'laneId',
-  'repository',
-  'baseCommit',
-  'policyRevision',
-  'modelAssignment',
-  'firstPassSeat',
-  'proseMarkdown',
-  'handWrittenBriefPath',
-  'prNotes',
-  'seatPlan',
-  'independentReviewer',
-  'ownedPaths',
-  'allowedPathPrefixes',
-  'permissions',
-  'acceptanceChecks',
-  'acceptanceSpec',
-  'stepLimit',
-  'timeLimitSeconds',
-  'resourceBounds',
-  'expectedArtifacts',
-  'ownerDecisionReferences',
-  'contextDecisions',
-  'ciGateParity',
-];
-
-const BRIEF_REQUIRED_TEXT: readonly string[] = [
-  'workOrderId',
-  'projectId',
-  'taskId',
-  'laneId',
-  'repository',
-  'baseCommit',
-  'policyRevision',
-  'independentReviewer',
-];
-
-const BRIEF_REQUIRED_STRING_ARRAYS: readonly string[] = [
-  'permissions',
-  'acceptanceChecks',
-  'expectedArtifacts',
-  'ownerDecisionReferences',
-];
-
-const BRIEF_RESERVED_KEYS: readonly string[] = ['__proto__', 'constructor', 'prototype'];
-
-function isBriefRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isBriefStringArray(value: unknown): value is readonly string[] {
-  return Array.isArray(value) && value.every((item) => typeof item === 'string');
-}
-
-function hasReservedBriefKey(value: unknown): boolean {
-  const pending: unknown[] = [value];
-  while (pending.length > 0) {
-    const current = pending.pop();
-    if (!isBriefRecord(current) && !Array.isArray(current)) {
-      continue;
-    }
-    if (!Array.isArray(current)) {
-      for (const key of Object.keys(current)) {
-        if (BRIEF_RESERVED_KEYS.includes(key)) {
-          return true;
-        }
-      }
-    }
-    for (const child of Object.values(current)) {
-      pending.push(child);
-    }
-  }
-  return false;
-}
-
-function isNonEmptyText(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-function isValidModelAssignment(value: unknown): boolean {
-  if (!isBriefRecord(value) || !isNonEmptyText(value.model)) {
-    return false;
-  }
-  if (typeof value.variant !== 'string' || typeof value.fallbackModel !== 'string') {
-    return false;
-  }
-  if (value.seatTool !== 'opencode' && value.seatTool !== 'agy') {
-    return false;
-  }
-  return value.agent === undefined || typeof value.agent === 'string';
-}
-
-function isValidBriefCommand(value: unknown): boolean {
-  return isBriefRecord(value) && isBriefStringArray(value.argv);
-}
-
-function isValidAcceptanceSpec(value: unknown): boolean {
-  if (!isBriefRecord(value)) {
-    return false;
-  }
-  if (typeof value.commitRequired !== 'boolean' || typeof value.diffCheck !== 'boolean') {
-    return false;
-  }
-  return Array.isArray(value.commands) && value.commands.every(isValidBriefCommand);
-}
-
-function isValidPrNotes(value: unknown): boolean {
-  return (
-    isBriefRecord(value) &&
-    typeof value.hardToUndo === 'string' &&
-    typeof value.assumptions === 'string' &&
-    typeof value.challengeThis === 'string'
-  );
-}
-
-function isValidStringRecord(value: unknown): boolean {
-  return isBriefRecord(value) && Object.values(value).every((item) => typeof item === 'string');
-}
-
-function isValidContextDecision(value: unknown): boolean {
-  if (!isBriefRecord(value) || typeof value.accepted !== 'boolean') {
-    return false;
-  }
-  return [
-    'proposalId',
-    'knowledgeEntryId',
-    'version',
-    'proposedBecause',
-    'decisionBecause',
-  ].every((field) => typeof value[field] === 'string');
-}
-
-function briefFieldTypeError(brief: Record<string, unknown>): string | null {
-  if (!BRIEF_REQUIRED_TEXT.every((field) => isNonEmptyText(brief[field]))) {
-    return 'a required text field is missing or not a string';
-  }
-  if (!BRIEF_REQUIRED_STRING_ARRAYS.every((field) => isBriefStringArray(brief[field]))) {
-    return 'a required string array is missing or wrongly typed';
-  }
-  if (!isBriefStringArray(brief.ownedPaths) || brief.ownedPaths.length === 0) {
-    return 'ownedPaths must be a non-empty array of strings';
-  }
-  if (brief.allowedPathPrefixes !== undefined && !isBriefStringArray(brief.allowedPathPrefixes)) {
-    return 'allowedPathPrefixes must be an array of strings';
-  }
-  if (!isValidModelAssignment(brief.modelAssignment)) {
-    return 'modelAssignment is missing or wrongly typed';
-  }
-  if (brief.firstPassSeat !== undefined && brief.firstPassSeat !== 'auto') {
-    return 'firstPassSeat is invalid';
-  }
-  if (brief.proseMarkdown !== undefined && typeof brief.proseMarkdown !== 'string') {
-    return 'proseMarkdown must be a string';
-  }
-  if (
-    brief.handWrittenBriefPath !== undefined &&
-    brief.handWrittenBriefPath !== null &&
-    typeof brief.handWrittenBriefPath !== 'string'
-  ) {
-    return 'handWrittenBriefPath must be a string';
-  }
-  if (brief.prNotes !== undefined && !isValidPrNotes(brief.prNotes)) {
-    return 'prNotes is wrongly typed';
-  }
-  if (brief.seatPlan !== undefined && !isBriefRecord(brief.seatPlan)) {
-    return 'seatPlan is wrongly typed';
-  }
-  if (!isValidAcceptanceSpec(brief.acceptanceSpec)) {
-    return 'acceptanceSpec is missing or wrongly typed';
-  }
-  if (
-    typeof brief.stepLimit !== 'number' ||
-    typeof brief.timeLimitSeconds !== 'number' ||
-    !Number.isSafeInteger(brief.stepLimit) ||
-    !Number.isSafeInteger(brief.timeLimitSeconds) ||
-    brief.stepLimit <= 0 ||
-    brief.timeLimitSeconds <= 0
-  ) {
-    return 'stepLimit and timeLimitSeconds must be positive whole numbers';
-  }
-  if (!isValidStringRecord(brief.resourceBounds)) {
-    return 'resourceBounds is wrongly typed';
-  }
-  if (
-    !Array.isArray(brief.contextDecisions) ||
-    !brief.contextDecisions.every(isValidContextDecision)
-  ) {
-    return 'contextDecisions is wrongly typed';
-  }
-  if (brief.ciGateParity !== undefined && typeof brief.ciGateParity !== 'boolean') {
-    return 'ciGateParity must be a boolean';
-  }
-  return null;
-}
-
-/** Validates the untyped brief-request JSON before the use case sees it. */
-function briefRequestError(brief: Record<string, unknown>): string | null {
-  if (hasReservedBriefKey(brief)) {
-    return 'a reserved key is present';
-  }
-  if (!Object.keys(brief).every((key) => BRIEF_REQUEST_KEYS.includes(key))) {
-    return 'an unknown key is present';
-  }
-  return briefFieldTypeError(brief);
-}
-
 /** The `--brief-request` JSON payload: an object with no `worktreePath` and no `attemptId`. */
 function readBriefRequest(filePath: string, io: CliIo): Record<string, unknown> | null {
   let parsed: unknown;
@@ -1417,20 +1181,15 @@ function readBriefRequest(filePath: string, io: CliIo): Record<string, unknown> 
     io.stderr(`--brief-request must be a readable JSON object file: ${filePath}\n${CONDUCTOR_HELP}\n`);
     return null;
   }
-  if (!isBriefRecord(parsed)) {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     io.stderr(`--brief-request must be a readable JSON object file: ${filePath}\n${CONDUCTOR_HELP}\n`);
     return null;
   }
-  const brief = parsed;
+  const brief = parsed as Record<string, unknown>;
   if ('worktreePath' in brief || 'attemptId' in brief) {
     io.stderr(
       `--brief-request must not carry worktreePath or attemptId; the start use case sets both\n${CONDUCTOR_HELP}\n`,
     );
-    return null;
-  }
-  const error = briefRequestError(brief);
-  if (error !== null) {
-    io.stderr(`--brief-request is invalid: ${error}\n${CONDUCTOR_HELP}\n`);
     return null;
   }
   return brief;

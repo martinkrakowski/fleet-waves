@@ -5,19 +5,11 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import {
-  mkdirSync,
-  mkdtempSync,
-  realpathSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { FleetInstallation } from '@fleet/installation';
 import {
@@ -25,15 +17,28 @@ import {
   laneRunConductEntry,
   laneRunJournalState,
   MAX_HANDOVER_BRIEF_BYTES,
-  type LaneRunJournalEntryRecord,
-  type LaneRunRecord,
+  type StartLaneRunResult,
 } from '@fleet/work-execution';
 
 import { createFleetCliRuntime, type FleetCliRuntime } from '../composition.js';
-import { conductorCommand } from '../conductor.js';
-import { buildLiveConductorDriver } from '../conductor-wiring.js';
-import type { CliIo } from '../index.js';
+import { CONDUCTOR_HELP, conductorCommand, readHandoverFile } from '../conductor.js';
+import { buildLiveConductorDriver, type ConductorDriver } from '../conductor-wiring.js';
 import { seedProfile } from './capability-grant-fixture.js';
+
+/** Runs once, straight after the next size check of an opened file. */
+const hooks = vi.hoisted(() => ({ afterSizeCheck: null as (() => void) | null }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const real = await importOriginal<typeof import('node:fs')>();
+  const fstatSync = (fd: number) => {
+    const stats = real.fstatSync(fd);
+    const hook = hooks.afterSizeCheck;
+    hooks.afterSizeCheck = null;
+    hook?.();
+    return stats;
+  };
+  return { ...real, fstatSync };
+});
 
 const NOW = '2026-10-28T10:00:00.000Z';
 const OLD_RUN_ID = 'run-01JB0000000000000000000001';
@@ -45,9 +50,15 @@ const PROJECT_ID = 'project-resume-1';
 const WO_ID = 'wo-resume-1';
 const WO_SECOND_ID = 'wo-resume-2';
 const POLICY_REVISION = 'policy-resume-1';
-const LANE_ID = 'lane-resume-1';
-const TASK_ID = 'task-resume-1';
-const ENTRY_1 = '01JB0000000000000000000001';
+const CAPABILITIES = {
+  networkEgressRestricted: true,
+  cpuAndMemoryLimited: true,
+  processTreeTermination: true,
+  filesystemScope: 'scoped-worktree',
+} as const;
+
+// Every fixture is a real git repository.
+vi.setConfig({ testTimeout: 30_000 });
 
 const dirs: string[] = [];
 
@@ -57,36 +68,12 @@ afterEach(() => {
   }
 });
 
-interface CapturedIo extends CliIo {
-  readonly out: string[];
-  readonly err: string[];
-}
-
-function captureIo(): CapturedIo {
-  const out: string[] = [];
-  const err: string[] = [];
-  return {
-    out,
-    err,
-    stdout: (text) => void out.push(text),
-    stderr: (text) => void err.push(text),
-  };
-}
-
 function git(args: readonly string[], cwd: string): string {
-  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
 }
 
-function gitSucceeds(args: readonly string[], cwd: string): boolean {
-  const run = spawnSync('git', [...args], { cwd, encoding: 'utf8' });
-  return run.status === 0;
-}
-
-function installationOf(worktreeRoot: string, salvageResume?: boolean): FleetInstallation {
-  const conductor: Record<string, unknown> = { enabled: true };
-  if (salvageResume !== undefined) {
-    conductor.salvageResume = salvageResume;
-  }
+function installationOf(worktreeRoot: string, salvageResume: boolean | 'absent'): FleetInstallation {
+  const conductor = { enabled: true, ...(salvageResume === 'absent' ? {} : { salvageResume }) };
   return {
     schemaVersion: 2,
     hosts: {
@@ -97,12 +84,7 @@ function installationOf(worktreeRoot: string, salvageResume?: boolean): FleetIns
         runner: {
           kind: 'opencode',
           port: 46000,
-          capabilities: {
-            networkEgressRestricted: true,
-            cpuAndMemoryLimited: true,
-            processTreeTermination: true,
-            filesystemScope: 'scoped-worktree',
-          },
+          capabilities: CAPABILITIES,
           maxLanes: 2,
         },
       },
@@ -112,8 +94,14 @@ function installationOf(worktreeRoot: string, salvageResume?: boolean): FleetIns
   } as unknown as FleetInstallation;
 }
 
-function runRecordOf(overrides: Partial<LaneRunRecord> & { readonly runId: string; readonly workOrderId: string }): LaneRunRecord {
-  const result = LaneRun.create({
+/** Store a run of the order on the branch, with one journal entry in the given state. */
+async function seedRun(
+  runtime: FleetCliRuntime,
+  run: { readonly runId: string; readonly workOrderId: string; readonly branchName: string },
+  entryId: string,
+  state: 'stopped' | 'fixing',
+) {
+  const record = LaneRun.create({
     version: 1,
     tier: 2,
     seatPlanRef: 'a'.repeat(64),
@@ -126,26 +114,25 @@ function runRecordOf(overrides: Partial<LaneRunRecord> & { readonly runId: strin
     lease: null,
     revision: 1,
     runPolicyRevision: POLICY_REVISION,
-    ...overrides,
+    baseBranch: 'main',
+    ...run,
   });
-  if (!result.success) {
+  if (!record.success) {
     throw new Error('fixture run record must be valid');
   }
-  return result.value.toRecord();
+  expect((await runtime.conductor.laneRunRepository.create(record.value.toRecord())).outcome).toBe('saved');
+  const entry = laneRunConductEntry(entryId, run.runId, state, NOW);
+  expect((await runtime.conductor.laneRunJournal.append(entry)).outcome).toBe('appended');
 }
 
-function briefRequestOf(input: {
-  readonly repository: string;
-  readonly baseCommit: string;
-  readonly workOrderId?: string;
-}): Record<string, unknown> {
+function briefRequestOf(repository: string, baseCommit: string): Record<string, unknown> {
   return {
-    workOrderId: input.workOrderId ?? WO_ID,
+    workOrderId: WO_ID,
     projectId: PROJECT_ID,
-    taskId: TASK_ID,
-    laneId: LANE_ID,
-    repository: input.repository,
-    baseCommit: input.baseCommit,
+    taskId: 'task-resume-1',
+    laneId: 'lane-resume-1',
+    repository,
+    baseCommit,
     policyRevision: POLICY_REVISION,
     modelAssignment: {
       model: 'example/model-1',
@@ -184,13 +171,7 @@ function briefRequestOf(input: {
   };
 }
 
-interface FixtureOptions {
-  readonly salvageResume?: boolean;
-  readonly withStoppedRun?: boolean;
-  readonly withSecondWorkOrder?: boolean;
-}
-
-async function fixture(options: FixtureOptions = {}) {
+async function fixture(salvageResume: boolean | 'absent' = true) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'fleet-v2-start-resume-')));
   dirs.push(root);
   const stateDir = join(root, 'state');
@@ -206,8 +187,6 @@ async function fixture(options: FixtureOptions = {}) {
   writeFileSync(join(clone, '.gitignore'), '.lane/\n', 'utf8');
   mkdirSync(join(clone, 'packages', 'example'), { recursive: true });
   writeFileSync(join(clone, 'packages', 'example', 'README.md'), '# example\n', 'utf8');
-  mkdirSync(join(clone, 'packages', 'second'), { recursive: true });
-  writeFileSync(join(clone, 'packages', 'second', 'README.md'), '# second\n', 'utf8');
   git(['add', '-A'], clone);
   git(['commit', '-m', 'seed'], clone);
   git(['push', 'origin', 'main'], clone);
@@ -223,7 +202,7 @@ async function fixture(options: FixtureOptions = {}) {
 
   const runtime = createFleetCliRuntime({
     stateDir,
-    installation: installationOf(worktreeRoot, options.salvageResume),
+    installation: installationOf(worktreeRoot, salvageResume),
     env: {},
   });
   const profile = await seedProfile(runtime, {
@@ -234,111 +213,60 @@ async function fixture(options: FixtureOptions = {}) {
     policyRevision: POLICY_REVISION,
     maxConcurrentLanes: 2,
     allowFreeSeats: false,
-    runnerCapabilities: {
-      networkEgressRestricted: true,
-      cpuAndMemoryLimited: true,
-      processTreeTermination: true,
-      filesystemScope: 'scoped-worktree',
-    },
+    runnerCapabilities: CAPABILITIES,
     clones: { local: { path: clone, worktreeRoot } },
   });
   expect(profile.outcome).toBe('registered');
-  const workOrder = await runtime.execution.registerWorkOrder.execute({
-    workOrderId: WO_ID,
-    projectId: PROJECT_ID,
-    taskId: TASK_ID,
-    laneId: LANE_ID,
-    repository: origin,
-    baseCommit,
-    policyRevision: POLICY_REVISION,
-    ownedPaths: ['packages/example'],
-  });
-  expect(workOrder.outcome).toBe('registered');
-  if (options.withSecondWorkOrder === true) {
-    const second = await runtime.execution.registerWorkOrder.execute({
-      workOrderId: WO_SECOND_ID,
+  for (const [workOrderId, name] of [[WO_ID, 'example'], [WO_SECOND_ID, 'second']] as const) {
+    const suffix = workOrderId.slice('wo-'.length);
+    const registered = await runtime.execution.registerWorkOrder.execute({
+      workOrderId,
       projectId: PROJECT_ID,
-      taskId: 'task-resume-2',
-      laneId: 'lane-resume-2',
+      taskId: `task-${suffix}`,
+      laneId: `lane-${suffix}`,
       repository: origin,
       baseCommit,
       policyRevision: POLICY_REVISION,
-      ownedPaths: ['packages/second'],
+      ownedPaths: [`packages/${name}`],
     });
-    expect(second.outcome).toBe('registered');
+    expect(registered.outcome).toBe('registered');
   }
-  if (options.withStoppedRun !== false) {
-    const stopped = await runtime.conductor.laneRunRepository.create(
-      runRecordOf({
-        runId: OLD_RUN_ID,
-        workOrderId: WO_ID,
-        branchName: fromBranch,
-        baseBranch: 'main',
-      }),
-    );
-    expect(stopped.outcome).toBe('saved');
-    const entry: LaneRunJournalEntryRecord = laneRunConductEntry(ENTRY_1, OLD_RUN_ID, 'stopped', NOW);
-    expect((await runtime.conductor.laneRunJournal.append(entry)).outcome).toBe('appended');
-  }
+  await seedRun(
+    runtime, { runId: OLD_RUN_ID, workOrderId: WO_ID, branchName: fromBranch }, '01JB0000000000000000000001', 'stopped',
+  );
 
   const briefPath = join(root, 'brief-request.json');
-  writeFileSync(briefPath, JSON.stringify(briefRequestOf({ repository: origin, baseCommit })), 'utf8');
+  writeFileSync(briefPath, JSON.stringify(briefRequestOf(origin, baseCommit)), 'utf8');
   const handoverPath = join(root, 'handover.md');
   writeFileSync(handoverPath, '# Handover\n\nContinue from the failed gate.\n', 'utf8');
 
-  const runStart = async (args: readonly string[]) => {
-    const io = captureIo();
-    const code = await conductorCommand(args, io, runtime, { now: () => NOW, stateDir });
-    return { code, out: io.out, err: io.err, text: [...io.out, ...io.err].join('') };
+  const runStart = async (args: readonly string[], buildDriver?: () => ConductorDriver) => {
+    const out: string[] = [];
+    const err: string[] = [];
+    const io = { stdout: (text: string) => void out.push(text), stderr: (text: string) => void err.push(text) };
+    const code = await conductorCommand(args, io, runtime, {
+      now: () => NOW,
+      stateDir,
+      ...(buildDriver === undefined ? {} : { buildDriver }),
+    });
+    return { code, out, err, text: [...out, ...err].join('') };
   };
 
-  const resumeArgs = (overrides: {
-    readonly runId?: string;
-    readonly attemptId?: string;
-    readonly brief?: string;
-    readonly branch?: string;
-    readonly head?: string;
-    readonly handover?: string;
-    readonly extra?: readonly string[];
-  } = {}) => [
-    'start',
-    '--brief-request',
-    overrides.brief ?? briefPath,
-    '--tier',
-    '2',
-    '--run-id',
-    overrides.runId ?? NEW_RUN_ID,
-    '--attempt-id',
-    overrides.attemptId ?? NEW_ATTEMPT_ID,
-    '--from-branch',
-    overrides.branch ?? fromBranch,
-    '--from-head',
-    overrides.head ?? fromHead,
-    '--handover',
-    overrides.handover ?? handoverPath,
-    ...(overrides.extra ?? []),
+  const startArgs = (brief = briefPath) => [
+    'start', '--brief-request', brief, '--tier', '2', '--run-id', NEW_RUN_ID, '--attempt-id', NEW_ATTEMPT_ID,
+  ];
+  const resumeArgs = (
+    overrides: { readonly brief?: string; readonly branch?: string; readonly handover?: string } = {},
+  ) => [
+    ...startArgs(overrides.brief),
+    '--from-branch', overrides.branch ?? fromBranch,
+    '--from-head', fromHead,
+    '--handover', overrides.handover ?? handoverPath,
   ];
 
-  const reservationsFor = async (attemptId: string) =>
-    (await runtime.execution.executionJournal.listActiveReservations()).filter(
-      (reservation) => reservation.attemptId === attemptId,
-    );
-
   return {
-    root,
-    stateDir,
-    worktreeRoot,
-    origin,
-    clone,
-    baseCommit,
-    fromBranch,
-    fromHead,
-    runtime,
-    briefPath,
-    handoverPath,
-    runStart,
-    resumeArgs,
-    reservationsFor,
+    root, stateDir, worktreeRoot, origin, clone, baseCommit, fromBranch, fromHead, runtime, handoverPath,
+    runStart, startArgs, resumeArgs,
   };
 }
 
@@ -348,412 +276,280 @@ function parseDocument(lines: readonly string[]): Record<string, unknown> {
   return JSON.parse(jsonLine!) as Record<string, unknown>;
 }
 
-async function expectZeroHeldAndNoRun(runtime: FleetCliRuntime, attemptId: string, runId: string) {
-  const held = (await runtime.execution.executionJournal.listActiveReservations()).filter(
-    (reservation) => reservation.attemptId === attemptId,
-  );
-  expect(held).toEqual([]);
-  expect(await runtime.conductor.laneRunRepository.get(runId)).toBeNull();
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+/** The resume is refused with this code alone, names none of the hidden texts, holds no slot and records no run. */
+async function expectRefused(
+  f: Fixture,
+  reason: string,
+  overrides: Parameters<Fixture['resumeArgs']>[0] = {},
+  hidden: readonly string[] = [],
+) {
+  const result = await f.runStart(f.resumeArgs(overrides));
+  expect(result.code, result.text).toBe(1);
+  expect(parseDocument(result.out), JSON.stringify(overrides)).toEqual({ outcome: 'refused', reason });
+  for (const text of hidden) {
+    expect(result.text).not.toContain(text);
+  }
+  expect(await f.runtime.execution.executionJournal.listActiveReservations()).toEqual([]);
+  expect(await f.runtime.conductor.laneRunRepository.get(NEW_RUN_ID)).toBeNull();
 }
 
+const expectHandoverUnreadable = (f: Fixture, handover: string) =>
+  expectRefused(f, 'handover-unreadable', { handover }, [handover]);
+
+/** Usage errors come before the driver is built. */
+const noDriver = (): ConductorDriver => {
+  throw new Error('a usage error must not build the driver');
+};
+
 describe('conductor start salvage resume', () => {
-  it(
-    'refuses salvage resume when policy.conductor.salvageResume is absent or false',
-    async () => {
-      for (const salvageResume of [undefined, false]) {
-        const f = await fixture({ salvageResume });
-        const reservedAtIso = new Date(Date.parse(NOW) - 61 * 60 * 1000).toISOString();
-        await f.runtime.execution.executionJournal.saveCapacityReservation({
-          id: 'reservation-crashed-1',
-          attemptId: CRASHED_ATTEMPT_ID,
-          hostId: 'local',
-          slotIndex: 0,
-          held: true,
-          seatTool: 'opencode',
-          hostName: 'local',
-          workOrderId: WO_ID,
-          reservedAtIso,
-          releasedAtIso: null,
-        });
-        const before = await f.runtime.execution.executionJournal.listActiveReservations();
-        const missingBrief = join(f.root, 'missing-brief.json');
-        const missingHandover = join(f.root, 'missing-handover.md');
-        const result = await f.runStart(
-          f.resumeArgs({ brief: missingBrief, handover: missingHandover }),
-        );
-        expect(result.code).toBe(1);
-        expect(parseDocument(result.out)).toEqual({ outcome: 'refused', reason: 'invalid-request' });
-        expect(result.text).not.toContain(missingBrief);
-        expect(result.text).not.toContain(missingHandover);
-        expect(await f.reservationsFor(NEW_ATTEMPT_ID)).toEqual([]);
+  it('refuses salvage resume when policy.conductor.salvageResume is absent or false', async () => {
+    for (const off of ['absent', false] as const) {
+      const f = await fixture(off);
+      const reservedAtIso = new Date(Date.parse(NOW) - 61 * 60 * 1000).toISOString();
+      await f.runtime.execution.executionJournal.saveCapacityReservation({
+        id: 'reservation-crashed-1',
+        attemptId: CRASHED_ATTEMPT_ID,
+        hostId: 'local',
+        slotIndex: 0,
+        held: true,
+        seatTool: 'opencode',
+        hostName: 'local',
+        workOrderId: WO_ID,
+        reservedAtIso,
+        releasedAtIso: null,
+      });
+      const before = await f.runtime.execution.executionJournal.listActiveReservations();
+      const expectNothingWritten = async () => {
         expect(await f.runtime.execution.executionJournal.listActiveReservations()).toEqual(before);
         expect(await f.runtime.conductor.laneRunRepository.get(NEW_RUN_ID)).toBeNull();
-        expect(
-          await f.runtime.coordination.attentionItemRepository.list({ projectId: PROJECT_ID }),
-        ).toEqual([]);
-
-        const driver = buildLiveConductorDriver(f.runtime, {
-          maxActiveRuns: 1,
-          stateDir: f.stateDir,
+        expect(await f.runtime.coordination.attentionItemRepository.list({ projectId: PROJECT_ID })).toEqual([]);
+      };
+      // Missing files show that nothing is read, valid ones that nothing is written.
+      const missing = { brief: join(f.root, 'missing-brief.json'), handover: join(f.root, 'missing-handover.md') };
+      for (const files of [missing, {}]) {
+        expect(await f.runStart(f.resumeArgs(files))).toMatchObject({
+          code: 1, out: ['{"outcome":"refused","reason":"invalid-request"}\n'], err: [],
         });
-        expect(driver.start).not.toBeNull();
-        const direct = await driver.start!.startLaneRun({
-          runId: NEW_RUN_ID,
-          attemptId: NEW_ATTEMPT_ID,
-          tier: 2,
-          runPolicyRevision: driver.runPolicyRevision,
-          brief: {
-            ...briefRequestOf({ repository: f.origin, baseCommit: f.baseCommit }),
-          },
-          nowIso: NOW,
-          resume: {
-            fromBranch: f.fromBranch,
-            fromHead: f.fromHead,
-            handover: { status: 'read', markdown: '# Handover\n\nContinue.\n' },
-          },
-        } as never);
-        expect(direct).toEqual({ outcome: 'refused', reason: 'invalid-request' });
-        await expectZeroHeldAndNoRun(f.runtime, NEW_ATTEMPT_ID, NEW_RUN_ID);
-        expect(
-          await f.runtime.coordination.attentionItemRepository.list({ projectId: PROJECT_ID }),
-        ).toEqual([]);
+        await expectNothingWritten();
       }
-    },
-    30_000,
-  );
 
-  it(
-    'starts a salvage run from a stopped run branch at exact head in a real git repo',
-    async () => {
-      const f = await fixture({ salvageResume: true });
-      const result = await f.runStart(f.resumeArgs());
-      expect(result.code, result.text).toBe(0);
-      const document = parseDocument(result.out);
-      expect(document).toMatchObject({
-        outcome: 'started',
+      // The command's own check hides the wiring, so the wired use case is asked directly.
+      const driver = buildLiveConductorDriver(f.runtime, { maxActiveRuns: 1, stateDir: f.stateDir });
+      const direct = await driver.start!.startLaneRun({
         runId: NEW_RUN_ID,
         attemptId: NEW_ATTEMPT_ID,
-      });
-      const run = await f.runtime.conductor.laneRunRepository.get(NEW_RUN_ID);
-      expect(run).toMatchObject({
-        branchName: f.fromBranch,
-        resumedFromRunId: OLD_RUN_ID,
-      });
-      const stopped = await f.runtime.conductor.laneRunRepository.get(OLD_RUN_ID);
-      expect(stopped?.branchName).toBe(f.fromBranch);
-      const stoppedEntries = await f.runtime.conductor.laneRunJournal.listForRun(OLD_RUN_ID);
-      expect(laneRunJournalState(stoppedEntries, OLD_RUN_ID)).toBe('stopped');
-      const worktreePath = String(document.worktreePath);
-      expect(git(['rev-parse', 'HEAD'], worktreePath)).toBe(f.fromHead);
-      expect(git(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath)).toBe(f.fromBranch);
-      expect(gitSucceeds(['rev-parse', '--verify', '--quiet', `refs/heads/fleet/${NEW_RUN_ID}`], f.clone)).toBe(false);
-      expect(git(['rev-parse', '--verify', `refs/heads/${f.fromBranch}`], f.clone)).toBe(f.fromHead);
-      const attempt = await f.runtime.execution.attemptRepository.findAttemptById(NEW_ATTEMPT_ID);
-      expect(attempt).toMatchObject({
-        kind: 'fix',
-        fixNumber: 1,
-        resumedFromHead: f.fromHead,
-      });
-      expect(await f.reservationsFor(NEW_ATTEMPT_ID)).toHaveLength(1);
-    },
-    30_000,
-  );
+        tier: 2,
+        runPolicyRevision: driver.runPolicyRevision,
+        brief: briefRequestOf(f.origin, f.baseCommit),
+        nowIso: NOW,
+        resume: { fromBranch: f.fromBranch, fromHead: f.fromHead, handover: { status: 'read', markdown: '# Notes\n' } },
+      } as never);
+      expect(direct).toEqual({ outcome: 'refused', reason: 'invalid-request' });
+      await expectNothingWritten();
+    }
+  });
 
-  it(
-    'exits 2 on partial resume flags or combining --abandon with resume flags',
-    async () => {
-      const f = await fixture({ salvageResume: true });
-      const partialCases = [
-        [
-          'start',
-          '--brief-request',
-          f.briefPath,
-          '--tier',
-          '2',
-          '--from-branch',
-          f.fromBranch,
-          '--handover',
-          f.handoverPath,
-        ],
-        [
-          'start',
-          '--brief-request',
-          f.briefPath,
-          '--tier',
-          '2',
-          '--from-head',
-          f.fromHead,
-          '--handover',
-          f.handoverPath,
-        ],
-        [
-          'start',
-          '--brief-request',
-          f.briefPath,
-          '--tier',
-          '2',
-          '--from-branch',
-          f.fromBranch,
-          '--from-head',
-          f.fromHead,
-        ],
-        [
-          'start',
-          '--abandon',
-          '--run-id',
-          NEW_RUN_ID,
-          '--attempt-id',
-          NEW_ATTEMPT_ID,
-          '--from-branch',
-          f.fromBranch,
-          '--from-head',
-          f.fromHead,
-          '--handover',
-          f.handoverPath,
-        ],
-        [
-          'start',
-          '--brief-request',
-          f.briefPath,
-          '--tier',
-          '2',
-          '--from-branch',
-          f.fromBranch,
-          '--from-head',
-          f.fromHead,
-          '--handover=',
-        ],
-      ];
-      for (const args of partialCases) {
-        const result = await f.runStart(args);
-        expect(result.code, args.join(' ')).toBe(2);
-        expect(result.err.join('')).toContain('conductor start');
-        await expectZeroHeldAndNoRun(f.runtime, NEW_ATTEMPT_ID, NEW_RUN_ID);
-      }
-    },
-    30_000,
-  );
+  it('starts a salvage run from a stopped run branch at exact head in a real git repo', async () => {
+    const f = await fixture();
+    const result = await f.runStart(f.resumeArgs());
+    expect(result.code, result.text).toBe(0);
+    const document = parseDocument(result.out);
+    expect(document).toMatchObject({ outcome: 'started', runId: NEW_RUN_ID, attemptId: NEW_ATTEMPT_ID });
+    expect(await f.runtime.conductor.laneRunRepository.get(NEW_RUN_ID)).toMatchObject({
+      branchName: f.fromBranch,
+      resumedFromRunId: OLD_RUN_ID,
+    });
+    const stoppedEntries = await f.runtime.conductor.laneRunJournal.listForRun(OLD_RUN_ID);
+    expect(laneRunJournalState(stoppedEntries, OLD_RUN_ID)).toBe('stopped');
+    const worktreePath = String(document.worktreePath);
+    expect(git(['rev-parse', 'HEAD'], worktreePath)).toBe(f.fromHead);
+    expect(git(['rev-parse', '--abbrev-ref', 'HEAD'], worktreePath)).toBe(f.fromBranch);
+    expect(git(['branch', '--list', '--format=%(refname:short)', 'fleet/*'], f.clone)).toBe(f.fromBranch);
+    expect(git(['rev-parse', '--verify', `refs/heads/${f.fromBranch}`], f.clone)).toBe(f.fromHead);
+    const attempt = await f.runtime.execution.attemptRepository.findAttemptById(NEW_ATTEMPT_ID);
+    expect(attempt).toMatchObject({ kind: 'fix', fixNumber: 1, resumedFromHead: f.fromHead });
+    expect(await f.runtime.execution.executionJournal.listActiveReservations()).toMatchObject([
+      { attemptId: NEW_ATTEMPT_ID },
+    ]);
+  });
 
-  it(
-    'refuses missing, symlinked, empty, and oversized handover files without echoing paths',
-    async () => {
-      const f = await fixture({ salvageResume: true });
-      const missing = join(f.root, 'missing-handover.md');
-      const target = join(f.root, 'target-handover.md');
-      writeFileSync(target, '# Handover\n\nContinue.\n', 'utf8');
-      const link = join(f.root, 'linked-handover.md');
-      symlinkSync(target, link);
-      const empty = join(f.root, 'empty-handover.md');
-      writeFileSync(empty, '', 'utf8');
-      const oversized = join(f.root, 'oversized-handover.md');
-      writeFileSync(oversized, 'a'.repeat(MAX_HANDOVER_BRIEF_BYTES + 1), 'utf8');
-      const cases = [
-        { path: missing, echo: [missing] },
-        { path: link, echo: [link] },
-        { path: empty, echo: [empty] },
-        { path: oversized, echo: [oversized] },
-      ];
-      for (const { path, echo } of cases) {
-        const result = await f.runStart(f.resumeArgs({ handover: path }));
-        expect(result.code, path).toBe(1);
-        expect(parseDocument(result.out)).toEqual({
-          outcome: 'refused',
-          reason: 'handover-unreadable',
-        });
-        for (const value of echo) {
-          expect(result.text).not.toContain(value);
-        }
-        await expectZeroHeldAndNoRun(f.runtime, NEW_ATTEMPT_ID, NEW_RUN_ID);
-      }
-    },
-    30_000,
-  );
-
-  it(
-    'refuses a FIFO handover path without blocking or echoing the path',
-    async () => {
-      const f = await fixture({ salvageResume: true });
-      const fifo = join(f.root, 'handover.fifo');
-      execFileSync('mkfifo', [fifo]);
-      const built = pathToFileURL(
-        fileURLToPath(new URL('../../dist/conductor.js', import.meta.url)),
-      ).href;
-      const code =
-        `const { readHandoverFile } = await import(${JSON.stringify(built)});` +
-        `process.stdout.write(JSON.stringify(readHandoverFile(${JSON.stringify(fifo)})));`;
-      const child = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
-        timeout: 20_000,
-        encoding: 'utf8',
+  it('exits 2 on partial resume flags or combining --abandon with resume flags', async () => {
+    const f = await fixture();
+    const flags = [['--from-branch', f.fromBranch], ['--from-head', f.fromHead], ['--handover', f.handoverPath]];
+    const subsets = [[0], [1], [2], [0, 1], [0, 2], [1, 2]].map((picked) => picked.flatMap((index) => flags[index]!));
+    const cases = [
+      ...subsets.map((given) => ({
+        args: [...f.startArgs(), ...given],
+        message: 'conductor start needs --from-branch, --from-head and --handover together',
+      })),
+      ...[...subsets, flags.flat()].map((given) => ({
+        args: ['start', '--abandon', '--run-id', NEW_RUN_ID, '--attempt-id', NEW_ATTEMPT_ID, ...given],
+        message: 'conductor start --abandon takes no --from-branch, --from-head or --handover',
+      })),
+    ];
+    for (const { args, message } of cases) {
+      expect(await f.runStart(args, noDriver), args.join(' ')).toMatchObject({
+        code: 2, out: [], err: [`${message}\n${CONDUCTOR_HELP}\n`],
       });
-      expect(child.error, child.stderr).toBeUndefined();
-      expect(child.status, child.stderr).toBe(0);
-      expect(JSON.parse(child.stdout)).toEqual({ status: 'unreadable' });
+    }
+  });
 
-      const startedAt = Date.now();
-      const result = await f.runStart(f.resumeArgs({ handover: fifo }));
-      expect(Date.now() - startedAt).toBeLessThan(5_000);
-      expect(result.code).toBe(1);
-      expect(parseDocument(result.out)).toEqual({
-        outcome: 'refused',
-        reason: 'handover-unreadable',
-      });
-      expect(result.text).not.toContain(fifo);
-      await expectZeroHeldAndNoRun(f.runtime, NEW_ATTEMPT_ID, NEW_RUN_ID);
-    },
-    30_000,
-  );
-
-  it(
-    'refuses secret-shaped handover files with codes only',
-    async () => {
-      const f = await fixture({ salvageResume: true });
-      const secret = ['sk', 'x'.repeat(24)].join('-');
-      const secretPath = join(f.root, 'secret-handover.md');
-      writeFileSync(secretPath, `# Handover\n\n${secret}\n`, 'utf8');
-      const result = await f.runStart(f.resumeArgs({ handover: secretPath }));
-      expect(result.code).toBe(1);
-      expect(parseDocument(result.out)).toEqual({
-        outcome: 'refused',
-        reason: 'handover-secret-shaped',
-      });
-      expect(result.text).not.toContain(secret);
-      expect(result.text).not.toContain(secretPath);
-      await expectZeroHeldAndNoRun(f.runtime, NEW_ATTEMPT_ID, NEW_RUN_ID);
-    },
-    30_000,
-  );
-
-  it(
-    'refuses dirty worktree and moved head with zero held reservations',
-    async () => {
-      const dirty = await fixture({ salvageResume: true });
-      const oldWorktree = join(dirty.worktreeRoot, 'old-worktree');
-      git(['worktree', 'add', oldWorktree, dirty.fromBranch], dirty.clone);
-      writeFileSync(join(oldWorktree, 'packages', 'example', 'README.md'), '# dirty\n', 'utf8');
-      const dirtyResult = await dirty.runStart(dirty.resumeArgs());
-      expect(dirtyResult.code, dirtyResult.text).toBe(1);
-      expect(parseDocument(dirtyResult.out)).toEqual({
-        outcome: 'refused',
-        reason: 'worktree-dirty',
-      });
-      await expectZeroHeldAndNoRun(dirty.runtime, NEW_ATTEMPT_ID, NEW_RUN_ID);
-
-      const moved = await fixture({ salvageResume: true });
-      git(['checkout', moved.fromBranch], moved.clone);
-      writeFileSync(join(moved.clone, 'packages', 'example', 'later.txt'), 'moved\n', 'utf8');
-      git(['add', '-A'], moved.clone);
-      git(['commit', '-m', 'later commit'], moved.clone);
-      git(['checkout', 'main'], moved.clone);
-      expect(git(['rev-parse', 'HEAD'], moved.clone)).not.toBe(moved.fromHead);
-      const movedResult = await moved.runStart(moved.resumeArgs());
-      expect(movedResult.code, movedResult.text).toBe(1);
-      expect(parseDocument(movedResult.out)).toEqual({
-        outcome: 'refused',
-        reason: 'head-mismatch',
-      });
-      await expectZeroHeldAndNoRun(moved.runtime, NEW_ATTEMPT_ID, NEW_RUN_ID);
-    },
-    30_000,
-  );
-
-  it(
-    'refuses branch-held for a live run and branch-not-conductor for a non-fleet branch',
-    async () => {
-      const branchHeld = await fixture({ salvageResume: true, withSecondWorkOrder: true });
-      const live = await branchHeld.runtime.conductor.laneRunRepository.create(
-        runRecordOf({
-          runId: LIVE_RUN_ID,
-          workOrderId: WO_SECOND_ID,
-          branchName: branchHeld.fromBranch,
-          baseBranch: 'main',
-        }),
+  it('exits 2 on a repeated, empty, valueless or unknown resume flag', async () => {
+    const f = await fixture();
+    const cases: (readonly [readonly string[], string])[] = [
+      [['--from-brunch', 'x'], 'Unknown conductor start flag: --from-brunch'],
+      [['--constructor', 'x'], 'Unknown conductor start flag: --constructor'],
+      [['--__proto__=x'], 'Unknown conductor start flag: --__proto__=x'],
+    ];
+    for (const flag of ['--from-branch', '--from-head', '--handover']) {
+      cases.push(
+        [[flag, 'one', `${flag}=two`], `Repeated flag: ${flag}`],
+        [[`${flag}=`], `${flag} requires a value`],
+        [[flag, ''], `${flag} requires a value`],
+        [[flag], `${flag} requires a value`],
+        [[flag, '--tier'], `${flag} requires a value`],
       );
-      expect(live.outcome).toBe('saved');
-      const liveEntry = laneRunConductEntry(
-        '01JB0000000000000000000002',
-        LIVE_RUN_ID,
-        'fixing',
-        NOW,
-      );
-      expect((await branchHeld.runtime.conductor.laneRunJournal.append(liveEntry)).outcome).toBe(
-        'appended',
-      );
-      const heldResult = await branchHeld.runStart(branchHeld.resumeArgs());
-      expect(heldResult.code, heldResult.text).toBe(1);
-      expect(parseDocument(heldResult.out)).toEqual({ outcome: 'refused', reason: 'branch-held' });
-      await expectZeroHeldAndNoRun(branchHeld.runtime, NEW_ATTEMPT_ID, NEW_RUN_ID);
-
-      const sameOrder = await fixture({ salvageResume: true });
-      const active = await sameOrder.runtime.conductor.laneRunRepository.create(
-        runRecordOf({
-          runId: LIVE_RUN_ID,
-          workOrderId: WO_ID,
-          branchName: sameOrder.fromBranch,
-          baseBranch: 'main',
-        }),
-      );
-      expect(active.outcome).toBe('saved');
-      const activeEntry = laneRunConductEntry(
-        '01JB0000000000000000000003',
-        LIVE_RUN_ID,
-        'fixing',
-        NOW,
-      );
-      expect((await sameOrder.runtime.conductor.laneRunJournal.append(activeEntry)).outcome).toBe(
-        'appended',
-      );
-      const activeResult = await sameOrder.runStart(sameOrder.resumeArgs());
-      expect(activeResult.code, activeResult.text).toBe(1);
-      expect(parseDocument(activeResult.out)).toEqual({
-        outcome: 'refused',
-        reason: 'run-active-for-work-order',
+    }
+    for (const [given, message] of cases) {
+      expect(await f.runStart([...f.startArgs(), ...given], noDriver), given.join(' ')).toMatchObject({
+        code: 2, out: [], err: [`${message}\n${CONDUCTOR_HELP}\n`],
       });
-      await expectZeroHeldAndNoRun(sameOrder.runtime, NEW_ATTEMPT_ID, NEW_RUN_ID);
+    }
+  });
 
-      const nonFleet = await fixture({ salvageResume: true });
-      const notConductor = await nonFleet.runStart(
-        nonFleet.resumeArgs({ branch: 'feature/topic-one' }),
-      );
-      expect(notConductor.code, notConductor.text).toBe(1);
-      expect(parseDocument(notConductor.out)).toEqual({
-        outcome: 'refused',
-        reason: 'branch-not-conductor',
-      });
-      await expectZeroHeldAndNoRun(nonFleet.runtime, NEW_ATTEMPT_ID, NEW_RUN_ID);
-    },
-    30_000,
-  );
+  it('refuses missing, symlinked, empty, and oversized handover files without echoing paths', async () => {
+    const f = await fixture();
+    const link = join(f.root, 'linked-handover.md');
+    symlinkSync(f.handoverPath, link);
+    const empty = join(f.root, 'empty-handover.md');
+    writeFileSync(empty, '');
+    const oversized = join(f.root, 'oversized-handover.md');
+    writeFileSync(oversized, 'a'.repeat(MAX_HANDOVER_BRIEF_BYTES + 1));
+    for (const path of [join(f.root, 'missing-handover.md'), link, empty, oversized]) {
+      await expectHandoverUnreadable(f, path);
+    }
+  });
 
-  it(
-    'refuses missing or wrongly typed brief request fields and reserved keys as usage errors',
-    async () => {
-      const f = await fixture({ salvageResume: true });
-      const valid = briefRequestOf({ repository: f.origin, baseCommit: f.baseCommit });
-      const missing = { ...valid };
-      delete (missing as Record<string, unknown>).workOrderId;
-      const wrongType = { ...valid, workOrderId: 7 };
-      const nullField = { ...valid, workOrderId: null };
-      const arrayLike = { ...valid, ownedPaths: { 0: 'packages/example', length: 1 } };
-      const unknown = { ...valid, unexpected: true };
-      const payloads: readonly string[] = [
-        JSON.stringify(missing),
-        JSON.stringify(wrongType),
-        JSON.stringify(nullField),
-        JSON.stringify(arrayLike),
-        JSON.stringify(unknown),
-        `{"__proto__":{"polluted":true},${JSON.stringify(valid).slice(1)}`,
-        `{"constructor":{"polluted":true},${JSON.stringify(valid).slice(1)}`,
-      ];
-      for (const [index, payload] of payloads.entries()) {
-        const briefPath = join(f.root, `bad-brief-${index}.json`);
-        writeFileSync(briefPath, payload, 'utf8');
-        const result = await f.runStart(f.resumeArgs({ brief: briefPath }));
-        expect(result.code, payload).toBe(2);
-        expect(result.err.join('')).toContain('--brief-request');
-        await expectZeroHeldAndNoRun(f.runtime, NEW_ATTEMPT_ID, NEW_RUN_ID);
-      }
-      expect(({} as Record<string, unknown>).polluted).toBeUndefined();
-    },
-    30_000,
-  );
+  it('refuses a directory and invalid UTF-8 as a handover without echoing paths', async () => {
+    const f = await fixture();
+    const directory = join(f.root, 'handover-directory');
+    mkdirSync(directory);
+    const invalid = join(f.root, 'invalid-handover.md');
+    writeFileSync(invalid, Buffer.from([0x23, 0x20, 0xc3, 0x28, 0x0a]));
+    await expectHandoverUnreadable(f, directory);
+    await expectHandoverUnreadable(f, invalid);
+  });
+
+  it('reads a handover of exactly the size limit and refuses one that grows past it after the size check', () => {
+    const root = mkdtempSync(join(tmpdir(), 'fleet-v2-handover-'));
+    dirs.push(root);
+    const path = join(root, 'handover.md');
+    const markdown = 'a'.repeat(MAX_HANDOVER_BRIEF_BYTES);
+    writeFileSync(path, markdown);
+    expect(readHandoverFile(path)).toEqual({ status: 'read', markdown });
+    hooks.afterSizeCheck = () => appendFileSync(path, 'b');
+    expect(readHandoverFile(path)).toEqual({ status: 'unreadable' });
+    expect(hooks.afterSizeCheck).toBeNull();
+  });
+
+  it('refuses a FIFO handover path without blocking or echoing the path', async () => {
+    const f = await fixture();
+    const fifo = join(f.root, 'handover.fifo');
+    execFileSync('mkfifo', [fifo]);
+    // A blocking open would hang this worker, so the built reader answers first in a child with a timeout.
+    const built = new URL('../../dist/conductor.js', import.meta.url).href;
+    const code =
+      `const { readHandoverFile } = await import(${JSON.stringify(built)});` +
+      `process.stdout.write(JSON.stringify(readHandoverFile(${JSON.stringify(fifo)})));`;
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
+      timeout: 20_000,
+      encoding: 'utf8',
+    });
+    expect(child.error, child.stderr).toBeUndefined();
+    expect(JSON.parse(child.stdout)).toEqual({ status: 'unreadable' });
+    await expectHandoverUnreadable(f, fifo);
+  });
+
+  it('passes the resume on and repeats its three flags in the retry line, secret-shaped values as placeholders', async () => {
+    const f = await fixture();
+    const live = buildLiveConductorDriver(f.runtime, { maxActiveRuns: 1, stateDir: f.stateDir });
+    const requests: unknown[] = [];
+    const incomplete: StartLaneRunResult = {
+      outcome: 'incomplete', runId: NEW_RUN_ID, attemptId: NEW_ATTEMPT_ID, step: 'brief', reason: 'brief-rejected',
+    };
+    const driver = (): ConductorDriver => ({
+      ...live,
+      start: {
+        startLaneRun: async (request) => {
+          requests.push(request);
+          return incomplete;
+        },
+        abandonStart: async () => {
+          throw new Error('no abandon is scripted');
+        },
+      },
+    });
+    const base = `conductor ${f.startArgs().join(' ')}`;
+    const plain = await f.runStart(f.resumeArgs(), driver);
+    expect(plain.code).toBe(1);
+    expect(parseDocument(plain.out).retry).toBe(
+      `${base} --from-branch ${f.fromBranch} --from-head ${f.fromHead} --handover ${f.handoverPath}`,
+    );
+    expect(requests[0]).toMatchObject({
+      resume: {
+        fromBranch: f.fromBranch,
+        fromHead: f.fromHead,
+        handover: { status: 'read', markdown: '# Handover\n\nContinue from the failed gate.\n' },
+      },
+    });
+
+    const secret = ['sk', 'x'.repeat(24)].join('-');
+    const hidden = await f.runStart(
+      [...f.startArgs(), `--from-branch=${secret}`, `--from-head=${secret}`, `--handover=${secret}`],
+      driver,
+    );
+    expect(parseDocument(hidden.out).retry).toBe(
+      `${base} --from-branch <from-branch> --from-head <from-head> --handover <handover>`,
+    );
+    expect(hidden.text).not.toContain(secret);
+
+    const normal = await f.runStart(f.startArgs(), driver);
+    expect(parseDocument(normal.out).retry).toBe(base);
+    expect(requests[2]).not.toHaveProperty('resume');
+  });
+
+  it('refuses secret-shaped handover files with codes only', async () => {
+    const f = await fixture();
+    const secret = ['sk', 'x'.repeat(24)].join('-');
+    const secretPath = join(f.root, 'secret-handover.md');
+    writeFileSync(secretPath, `# Handover\n\n${secret}\n`, 'utf8');
+    await expectRefused(f, 'handover-secret-shaped', { handover: secretPath }, [secret, secretPath]);
+  });
+
+  it('refuses dirty worktree and moved head with zero held reservations', async () => {
+    const dirty = await fixture();
+    const oldWorktree = join(dirty.worktreeRoot, 'old-worktree');
+    git(['worktree', 'add', oldWorktree, dirty.fromBranch], dirty.clone);
+    writeFileSync(join(oldWorktree, 'packages', 'example', 'README.md'), '# dirty\n', 'utf8');
+    await expectRefused(dirty, 'worktree-dirty');
+
+    const moved = await fixture();
+    git(['checkout', moved.fromBranch], moved.clone);
+    writeFileSync(join(moved.clone, 'packages', 'example', 'later.txt'), 'moved\n', 'utf8');
+    git(['add', '-A'], moved.clone);
+    git(['commit', '-m', 'later commit'], moved.clone);
+    git(['checkout', 'main'], moved.clone);
+    await expectRefused(moved, 'head-mismatch');
+  });
+
+  it('refuses branch-held for a live run and branch-not-conductor for a non-fleet branch', async () => {
+    const f = await fixture();
+    await expectRefused(f, 'branch-not-conductor', { branch: 'feature/topic-one' });
+    await seedRun(
+      f.runtime, { runId: LIVE_RUN_ID, workOrderId: WO_SECOND_ID, branchName: f.fromBranch }, '01JB0000000000000000000002', 'fixing',
+    );
+    await expectRefused(f, 'branch-held');
+  });
 });

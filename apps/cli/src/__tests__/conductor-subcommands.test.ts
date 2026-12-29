@@ -270,13 +270,14 @@ It does not claim a request and does not start a lane. Dry-run writes no
 session. conductor start reserves capacity and prepares a worktree on a lane
 host; it needs policy.conductor.enabled and a state directory, and dispatches
 nothing.
-start --abandon works while the conductor is disabled. A salvage resume with
---from-branch, --from-head and --handover needs all three flags and
-policy.conductor.salvageResume on; its brief request must carry the brief text
-in proseMarkdown and no handWrittenBriefPath (the use case refuses such a
-request as invalid-request), and the old worktree of the branch must be removed
-first. The status document also lists the reservations a crashed start left
-held, and conductor start raises one attention item per crashed start.
+start --abandon works while the conductor is disabled. The status document
+also lists the reservations a crashed start left held, and conductor start
+raises one attention item per crashed start.
+start with --from-branch, --from-head and --handover starts a new run from a
+stopped run's branch at that exact head. It needs all three flags and
+policy.conductor.salvageResume; the brief request must carry the brief text in
+proseMarkdown and no handWrittenBriefPath (else invalid-request), and the old
+worktree of the branch must be removed first.
 
 Each subcommand prints one JSON document on stdout (conductor run prints one
 JSON line per pass; conductor schedule without --json prints text lines and,
