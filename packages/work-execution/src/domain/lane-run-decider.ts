@@ -2376,13 +2376,14 @@ export function evaluateGlobalLaneRunGuards(
       const phase = facts.attempt === null ? null : facts.attempt.phase;
       if (phase === null || phase === 'ended' || phase === 'collected' || phase === 'cancelled') {
         // The queue merged the head but the forge read does not say so yet: the run is not stopped.
-        // This covers a merging state and a park taken from merging (the queue entry is already
-        // merged even though the forge read does not say so yet).
-        if (
-          facts.mergeEnqueue === 'merged' &&
-          (facts.state === 'merging' ||
-            (facts.state === 'parked' && record.parked !== null && record.parked.parkedFrom === 'merging'))
-        ) {
+        // A park taken from merging waits only while that read can still change: a pull request that
+        // is closed, or merged without the lane head, never ends the wait, so the stop ends the run.
+        const parkedAwaitingForge =
+          facts.state === 'parked' &&
+          record.parked !== null &&
+          record.parked.parkedFrom === 'merging' &&
+          (facts.pr === null || facts.pr.state === 'open');
+        if (facts.mergeEnqueue === 'merged' && (facts.state === 'merging' || parkedAwaitingForge)) {
           return WAIT_FACTS_INCONSISTENT;
         }
         return enter('stopped');

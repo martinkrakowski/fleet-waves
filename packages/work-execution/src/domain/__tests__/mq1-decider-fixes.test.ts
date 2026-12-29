@@ -266,6 +266,19 @@ describe('nextLaneRunAction force stop in merging', () => {
         parkedRecord(mergingPark),
       ),
     ).toEqual({ kind: 'enter', to: 'merged' });
+    // Row 7b: an open pull request can still turn merged; a closed one, or one merged without the lane head, cannot.
+    const forgeRead = (state: 'open' | 'closed' | 'merged') =>
+      decide(
+        runFacts({
+          state: 'parked',
+          mergeEnqueue: 'merged',
+          pr: { state, head12: 'f'.repeat(12), containsLaneHead: false },
+        }),
+        parkedRecord(mergingPark),
+      );
+    expect(forgeRead('open')).toEqual(INCONSISTENT);
+    expect(forgeRead('closed')).toEqual({ kind: 'enter', to: 'stopped' });
+    expect(forgeRead('merged')).toEqual({ kind: 'enter', to: 'stopped' });
     // Row 8: the credit hold path waits the same way.
     expect(
       nextLaneRunActionUnderCreditHold(
