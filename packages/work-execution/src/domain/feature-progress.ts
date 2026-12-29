@@ -29,15 +29,18 @@ export const FEATURE_PROGRESS_SCHEMA_VERSION = 1 as const;
 
 /**
  * Bounds sized from realistic installation counts (plan §6, PV2): ~40 plans
- * × 15 lanes (≈ 24k nodes) plus ~1,000 work orders, ~2,000 attempts, ~2,000
- * runs, ~1,000 merges and ~1,000 links (≈ 110k nodes) — roughly 135k–160k
- * nodes in total, with headroom.
+ * × 15 lanes (≈ 24k nodes) plus ~1,000 work orders, attempts, runs, merges
+ * and links each (≈ 110k nodes) — roughly 135k–160k nodes in total. Live
+ * installations already hold several thousand attempts, so the array and
+ * node bounds leave eight times the 8,192-attempt mark as headroom: a
+ * store of ~9k attempts stays far inside, and only a hostile or runaway
+ * installation past 65,536 array items or 2,097,152 nodes is refused.
  */
 export const FEATURE_PROGRESS_LIMITS: PlainDataLimits = Object.freeze({
   maxDepth: 12,
   maxKeys: 64,
-  maxArrayLength: 8192,
-  maxNodes: 262_144,
+  maxArrayLength: 65_536,
+  maxNodes: 2_097_152,
   maxStringLength: 16_384,
 });
 

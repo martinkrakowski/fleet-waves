@@ -120,6 +120,34 @@ const ATTEMPT_RECORD: AttemptRecord = {
   updatedAtIso: NOW,
 };
 
+/**
+ * A lightweight stored attempt that `mapAttemptToFact` still accepts: only
+ * the keys the mapper reads, so a test may build tens of thousands of them
+ * without paying for a full record each time.
+ */
+function stubAttempt(id: string, workOrderId: string): AttemptRecord {
+  return {
+    id,
+    workOrderId,
+    kind: 'initial',
+    fixNumber: 0,
+    state: 'collected',
+    briefDigest: null,
+    createdAtIso: NOW,
+    updatedAtIso: NOW,
+  } as unknown as AttemptRecord;
+}
+
+/**
+ * Attempts where only the last names `lastWorkOrderId`; every earlier one
+ * names a work order no store holds, so none of them can start a lane.
+ */
+function attemptsWhereLastNames(count: number, lastWorkOrderId: string): readonly AttemptRecord[] {
+  return Array.from({ length: count }, (_, index) =>
+    stubAttempt('att-' + String(index + 1), index === count - 1 ? lastWorkOrderId : 'wo-absent-' + String(index)),
+  );
+}
+
 const RESERVATION_RECORD: CapacityReservationRecord = {
   schemaVersion: 1,
   id: 'res-1',
@@ -946,4 +974,18 @@ describe('ReadBoardLaneUseCase', () => {
       message: 'Not implemented: ReadBoardLaneUseCase',
     });
   });
+
+  it('reads board lane cleanly with more than 8192 stored attempts', async () => {
+    // No runs or declarations are configured and no links exist, so the last
+    // of the 9,000 attempts is lane A1's only starter: the card reads as
+    // started and in flight only when every attempt survived the gather.
+    const useCase = new ReadBoardLaneUseCase(
+      deps({ attempts: { listAllAttempts: async () => attemptsWhereLastNames(9000, 'wo-1') } }),
+    );
+    const result = expectRead(await useCase.readBoardLane({ ref: FULL_A1, nowIso: NOW }));
+    expect(readingOf(result.boardLane.sources, 'attempts').status).toBe('read');
+    expect(result.boardLane.card.started).toBe(true);
+    expect(result.boardLane.card.placement).toBe('in-flight');
+    expect(result.boardLane.card.workOrderIds).toEqual(['wo-1']);
+  }, 30_000);
 });
