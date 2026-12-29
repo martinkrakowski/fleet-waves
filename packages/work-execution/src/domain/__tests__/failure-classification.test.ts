@@ -34,6 +34,24 @@ describe('classifyFailure (AB-TP5A22)', () => {
       ).toEqual({ kind: 'infrastructure', infraKind: 'lint-arch-timeout' });
     });
 
+    it('classifies typed sandbox-start-failed on fail and unknown gate records as infrastructure', () => {
+      const expected = { kind: 'infrastructure', infraKind: 'sandbox-start-failed' };
+      for (const verdict of ['fail', 'unknown'] as const) {
+        const element = { verdict, cause: 'sandbox-start-failed' };
+        expect(classifyFailure({ source: 'gate', ...element }, isProxy)).toEqual(expected);
+        expect(classifyFailure({ source: 'gate', results: [element] }, isProxy)).toEqual(expected);
+      }
+      // A cause outside the list still fails closed on both verdicts.
+      expect(classifyFailure({ source: 'gate', verdict: 'fail', cause: 'sandbox-start' }, isProxy)).toEqual({
+        kind: 'defect',
+        error: 'defect',
+      });
+      expect(classifyFailure({ source: 'gate', verdict: 'unknown', cause: 'sandbox-start' }, isProxy)).toEqual({
+        kind: 'defect',
+        error: 'unknown-failure-kind',
+      });
+    });
+
     it('classifies typed missing-generated-types on a top-level failing gate record as infrastructure', () => {
       expect(
         classifyFailure(
@@ -575,7 +593,9 @@ describe('classifyFailure (AB-TP5A22)', () => {
   });
 
   describe('helpers', () => {
-    it('isInfrastructureFailureKind accepts exactly the four kinds', () => {
+    it('isInfrastructureFailureKind accepts exactly the five kinds', () => {
+      expect(INFRASTRUCTURE_FAILURE_KINDS).toHaveLength(5);
+      expect(INFRASTRUCTURE_FAILURE_KINDS).toContain('sandbox-start-failed');
       for (const kind of INFRASTRUCTURE_FAILURE_KINDS) {
         expect(isInfrastructureFailureKind(kind)).toBe(true);
       }
