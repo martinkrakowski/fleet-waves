@@ -152,4 +152,52 @@ describe('DoctorNtfyAdapter', () => {
     }
     expect(sent).toHaveLength(0);
   });
+
+  it('refuses timeoutMs above 60000 before reading the token file', async () => {
+    // The token file is absent: a `token-file-unreadable` refusal would prove
+    // the token read was reached, and a fetch call would prove the send was.
+    const missingToken = join(dir, 'absent');
+    for (const timeoutMs of [60_001, 1_000_000, Number.MAX_SAFE_INTEGER]) {
+      const { adapter, sent } = adapterWith({ timeoutMs, tokenFile: missingToken });
+      expect(await adapter.notify(NOTIFICATION)).toEqual({ outcome: 'refused', reasonCode: 'not-configured' });
+      expect(sent).toHaveLength(0);
+    }
+    // Exactly the cap is still accepted (the send goes through).
+    expect(await adapterWith({ timeoutMs: 60_000 }).adapter.notify(NOTIFICATION)).toEqual({ outcome: 'sent' });
+  });
+
+  it('cancels the response body stream on 2xx ntfy answers', async () => {
+    // A body whose cancel throws, rejects or never settles never changes the
+    // outcome: the message was delivered, so the answer stays `sent`.
+    interface MadeBody {
+      gets: () => number;
+      body: unknown;
+    }
+    const bodyWith = (cancel: () => Promise<void>): MadeBody => {
+      let cancelled = 0;
+      return {
+        gets: () => cancelled,
+        body: {
+          cancel: (): Promise<void> => {
+            cancelled += 1;
+            return cancel();
+          },
+        },
+      };
+    };
+    const respondFactory = (made: MadeBody) => (): Response =>
+      ({ status: 200, body: made.body } as unknown as Response);
+    for (const cancel of [
+      () => { throw new Error('cancel boom'); },
+      () => Promise.reject(new Error('cancel rejected')),
+      () => new Promise<void>(() => {}),
+      async () => undefined,
+    ]) {
+      const made = bodyWith(cancel);
+      const { adapter } = adapterWith({}, respondFactory(made));
+      expect(await adapter.notify(NOTIFICATION)).toEqual({ outcome: 'sent' });
+      // The cancel itself is the assertion: every 2xx body is cancelled.
+      expect(made.gets()).toBe(1);
+    }
+  });
 });

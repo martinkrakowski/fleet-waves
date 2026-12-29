@@ -11,7 +11,8 @@
 
 import { afterEach, describe, expect, it } from 'vitest';
 import { createServer, type Server } from 'node:http';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spanDispositionText } from '../../../domain/run-telemetry-ids.js';
@@ -29,6 +30,7 @@ import {
   otlpRetrySleep,
   readOtlpTokenFile,
   withOtlpRetry,
+  MAX_TOKEN_FILE_BYTES,
 } from '../OtlpHttpTransport.helper.js';
 
 const TRACE_ID = '0123456789abcdef0123456789abcdef';
@@ -272,6 +274,36 @@ describe('readOtlpTokenFile (OT3b-2)', () => {
     expect(readOtlpTokenFile(spaced)).toEqual({ ok: false, reason: 'token-empty' });
     // No reason carries file content.
     expect(JSON.stringify(readOtlpTokenFile(newline))).not.toContain(TOKEN_FRAGMENTS[0]);
+  });
+
+  it('refuses symlink, non-regular, and oversized token files while accepting a 4096-byte regular file', () => {
+    // The regular file the others are built beside (writeTokenFile makes a fresh directory).
+    const regular = writeTokenFile('t'.repeat(MAX_TOKEN_FILE_BYTES));
+    const dir = tokenDir as string;
+    const tokenName = regular.slice(dir.length + 1);
+
+    const link = join(dir, 'token-link');
+    symlinkSync(tokenName, link);
+    expect(readOtlpTokenFile(link)).toEqual({ ok: false, reason: 'token-file-unreadable' });
+
+    const directory = join(dir, 'token-dir');
+    mkdirSync(directory);
+    expect(readOtlpTokenFile(directory)).toEqual({ ok: false, reason: 'token-file-unreadable' });
+
+    const fifo = join(dir, 'token-fifo');
+    execFileSync('mkfifo', [fifo]);
+    expect(readOtlpTokenFile(fifo)).toEqual({ ok: false, reason: 'token-file-unreadable' });
+
+    const oversized = join(dir, 'token-oversized');
+    writeFileSync(oversized, 't'.repeat(MAX_TOKEN_FILE_BYTES + 1), 'utf8');
+    expect(readOtlpTokenFile(oversized)).toEqual({ ok: false, reason: 'token-file-unreadable' });
+
+    // No reason echoes the refused path.
+    for (const refused of [link, directory, fifo, oversized]) {
+      expect(JSON.stringify(readOtlpTokenFile(refused))).not.toContain(refused);
+    }
+    // A regular file at exactly the cap is still read.
+    expect(readOtlpTokenFile(regular)).toEqual({ ok: true, token: 't'.repeat(MAX_TOKEN_FILE_BYTES) });
   });
 });
 
