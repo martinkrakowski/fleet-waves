@@ -22,6 +22,13 @@ const CLEARANCE: AttentionItemClearanceRecord = {
   atIso: '2026-11-08T00:00:00.000Z',
 };
 
+/** The ended-ref lists the planner reads; each is optional and each is bound. */
+const ENDED_REF_LISTS = [
+  'terminalAttemptRefs',
+  'releasedReservationRefs',
+  'terminalWorkOrderRefs',
+] as const;
+
 function makeItem(overrides: Partial<AttentionItemRecord> = {}): AttentionItemRecord {
   return {
     itemId: 'att-1',
@@ -720,6 +727,46 @@ describe('planAttentionCompaction', () => {
         },
       });
       expectRefusal(planAttentionCompaction(withField(lengthProxy)));
+    }
+  });
+
+  it('refuses 257-character slugs in each ended-ref list, accepts exactly 1024 refs, and refuses a length accessor', () => {
+    const overLong = 'x'.repeat(ATTENTION_COMPACTION_MAX_STRING + 1);
+    const exactly = Array.from({ length: ATTENTION_COMPACTION_MAX_REFS }, (_, i) => `ref-${i}`);
+
+    for (const field of ENDED_REF_LISTS) {
+      expectRefusal(planAttentionCompaction({ items: [], terminalRunRefs: [], [field]: [overLong] }));
+      const accepted = planAttentionCompaction({ items: [], terminalRunRefs: [], [field]: exactly });
+      expect(accepted.success).toBe(true);
+      const accessor = Object.defineProperty({}, 'length', { get: () => 1 });
+      expectRefusal(planAttentionCompaction({ items: [], terminalRunRefs: [], [field]: accessor }));
+    }
+  });
+
+  it('accepts exactly 1024 refs in each new ended-ref list and refuses one more', () => {
+    for (const field of ENDED_REF_LISTS) {
+      const exact = Array.from({ length: ATTENTION_COMPACTION_MAX_REFS }, (_, i) => `ref-${i}`);
+      const accepted = planAttentionCompaction({ items: [], terminalRunRefs: [], [field]: exact });
+      expect(accepted.success).toBe(true);
+      if (accepted.success) {
+        expect(accepted.value.staleItemIds).toEqual([]);
+      }
+      const oneMore = Array.from({ length: ATTENTION_COMPACTION_MAX_REFS + 1 }, (_, i) => `ref-${i}`);
+      expectRefusal(planAttentionCompaction({ items: [], terminalRunRefs: [], [field]: oneMore }));
+    }
+  });
+
+  it('refuses a real length accessor on each ended-ref list without running its getter', () => {
+    for (const field of ENDED_REF_LISTS) {
+      let ran = false;
+      const accessor = Object.defineProperty({}, 'length', {
+        get() {
+          ran = true;
+          return 1;
+        },
+      });
+      expectRefusal(planAttentionCompaction({ items: [], terminalRunRefs: [], [field]: accessor }));
+      expect(ran).toBe(false);
     }
   });
 });
