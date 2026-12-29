@@ -1188,6 +1188,12 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       return { outcome: 'refused', reason: 'idempotency-conflict' };
     }
     const activeKey = decision.key;
+    if (decision.decision === 'same-open' && firstStartResumeKeyOf(runEntries) !== activeKey) {
+      return await this.closeRefusedAfterIntent(request, activeKey, 'reserve', {
+        outcome: 'refused',
+        reason: 'idempotency-conflict',
+      });
+    }
     if (decision.decision === 'same-open' && preflight.existingRun?.attemptIds[0] === request.attemptId) {
       const closed = await this.closeStartResumeKey(request, activeKey, {
         outcome: 'completed',
@@ -1422,7 +1428,7 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   /**
    * Another call opened the intent first. A slot is held per attempt id, so a call of this same
    * run may be working in it: it is released only when another run's intent is still open, which
-   * bars every start of this run on the key. This very request, or a key closed meanwhile, is
+   * bars every start of this run on the key, and this run has no start on another key. This very request, or a key closed meanwhile, is
    * `incomplete` and the retry decides anew. A read that throws is the caller's `journal-unknown`.
    */
   private async answerTakenKey(
@@ -1438,10 +1444,28 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     if (undecided) {
       return await this.recordIncomplete(request, 'reserve', 'journal-unknown');
     }
-    if (!sameRun) {
+    if (!sameRun && firstStartResumeKeyOf(await deps.runJournal.listForRun(request.runId)) === null) {
       await deps.executionJournal.releaseCapacityReservation(request.attemptId, request.nowIso);
     }
     return { outcome: 'refused', reason: 'idempotency-conflict' };
+  }
+
+  /**
+   * Two requests for one run with another branch or head use two keys, so both intents can be
+   * recorded. Only the first recorded one goes on. A later one closes its own intent and nothing
+   * else: the slot is held per attempt id, so the first may be working in it.
+   */
+  private async withdrawLaterStart(
+    request: StartLaneRunRequest,
+    activeKey: string,
+  ): Promise<StartLaneRunResult | null> {
+    const first = firstStartResumeKeyOf(await this.deps!.runJournal.listForRun(request.runId));
+    return first === null || first === activeKey
+      ? null
+      : await this.closeRefusedAfterIntent(request, activeKey, 'reserve', {
+          outcome: 'refused',
+          reason: 'idempotency-conflict',
+        });
   }
 
   /**
@@ -1472,6 +1496,10 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     const { request, entry, start, brief, seat, host, recordedHost, activeKey, ownsSlot } = context;
     let step: StartLaneRunStep = 'worktree';
     try {
+      const withdrawn = await this.withdrawLaterStart(request, activeKey);
+      if (withdrawn !== null) {
+        return withdrawn;
+      }
       const overtaken = await this.overtaken(request, activeKey, step);
       if (overtaken !== null) {
         return overtaken;
@@ -3168,6 +3196,24 @@ function canonicalBriefJson(brief: unknown): string {
       : value,
   );
 }
+
+/** The key of the first recorded start of one run that is open or completed, in append order; null without one. */
+function firstStartResumeKeyOf(runEntries: readonly LaneRunJournalEntryRecord[]): string | null {
+  const given = new Set(
+    runEntries.filter((entry) => entry.kind === 'result' && START_GIVEN_UP.has(entry.outcome)).map((entry) => entry.key),
+  );
+  const first = runEntries.find(
+    (entry) =>
+      entry.kind === 'intent' &&
+      entry.key !== null &&
+      !given.has(entry.key) &&
+      parseLaneRunKey(entry.key)?.kind === 'start-resume',
+  );
+  return first?.key ?? null;
+}
+
+/** The results that end a start without a run. */
+const START_GIVEN_UP: ReadonlySet<LaneRunJournalEntryRecord['outcome']> = new Set(['refused', 'not-started', 'cancelled-unstarted']);
 
 /**
  * The run id of the first open `start-resume` intent in the pre-read entries,

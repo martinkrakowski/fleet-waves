@@ -106,8 +106,8 @@ function journalEntry(overrides: Partial<LaneRunJournalEntryRecord>): LaneRunJou
   };
 }
 
-function resumeKey(ordinal: number): string {
-  const key = laneRunStartResumeKey(DIGEST(FROM_BRANCH).slice(0, 12), FROM_HEAD.slice(0, 12), ordinal);
+function resumeKey(ordinal: number, head = FROM_HEAD): string {
+  const key = laneRunStartResumeKey(DIGEST(FROM_BRANCH).slice(0, 12), head.slice(0, 12), ordinal);
   if (!key.ok) {
     throw new Error('test fixture: start-resume key refused');
   }
@@ -441,6 +441,33 @@ describe('StartLaneRunUseCase salvage-resume execution', () => {
     expect(calls.second).toEqual(CONFLICT);
     expect(await h.held()).toEqual([ATTEMPT_ID]);
     expect(await calls.finishFirst()).toEqual(STARTED);
+  });
+
+  it('lets only the first recorded of two starts of one run from different heads go on, and keeps its slot', async () => {
+    const head = 'f'.repeat(40);
+    const changed = { resume: { ...RESUME, fromHead: head } };
+    const crashes: Hook = async (real) => {
+      const done = await real();
+      h.once.forRun = fail;
+      return done;
+    };
+    const takenByOtherRun: Hook = async (real) => {
+      await h.seed({ ...otherIntent(), key: resumeKey(0, head) });
+      return await real();
+    };
+    let h: Harness;
+    for (const [intent, answered] of [
+      [undefined, CONFLICT], [crashes, incomplete('worktree', 'journal-unknown')], [takenByOtherRun, CONFLICT],
+    ] as const) {
+      h = await harness();
+      const calls = await startSecondAfterFirstInCheckout(h, changed, intent);
+      expect(calls.second).toEqual(answered);
+      expect([await h.held(), h.count('checkout')]).toEqual([[ATTEMPT_ID], 1]);
+      expect(await calls.finishFirst()).toEqual(STARTED);
+      expect(await h.start(changed)).toMatchObject(CONFLICT);
+      expect([await h.held(), await h.openKeys(), h.count('createRun')]).toEqual([[ATTEMPT_ID], [], 1]);
+      expect(await h.start()).toEqual(STARTED);
+    }
   });
 
   it('decides anew after duplicate-key on a key another run closed meanwhile, keeping the slot', async () => {
