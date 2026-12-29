@@ -113,9 +113,12 @@ export async function performPrepare(ctx: AdvanceStepContext,
     return performFixPrepare(ctx, record, gathered, decision, request, refuse);
   }
   const planResult = SeatPlan.create(source.seatPlan);
+  // A resumed run's round-0 source is a fix attempt: its replacement comes from
+  // the fix chain, one fix number on, still carrying the resumed head.
+  const resumedFix = source.kind === 'fix';
   const seat =
     planResult.success && planResult.value !== undefined
-      ? planResult.value.getSeats('first-pass')[decision.seatIndex]
+      ? planResult.value.getSeats(resumedFix ? 'fix' : 'first-pass')[decision.seatIndex]
       : undefined;
   if (seat === undefined) {
     return refuse('seat-missing');
@@ -149,9 +152,10 @@ export async function performPrepare(ctx: AdvanceStepContext,
       : {}),
     id: attemptId,
     workOrderId: source.workOrderId,
-    kind: 'initial',
-    fixNumber: 0,
+    kind: resumedFix ? 'fix' : 'initial',
+    fixNumber: resumedFix ? source.fixNumber + 1 : 0,
     priorAttemptId: source.id,
+    ...(resumedFix && source.resumedFromHead !== undefined ? { resumedFromHead: source.resumedFromHead } : {}),
     worktreePath: source.worktreePath,
     baseCommit: source.baseCommit,
     state: 'intent-recorded',
@@ -163,7 +167,7 @@ export async function performPrepare(ctx: AdvanceStepContext,
     completionReceipt: null,
     artifacts: null,
     seatPlan: source.seatPlan ?? null,
-    seatSelection: seatSelectionRecord('first-pass', decision.seatIndex, seat),
+    seatSelection: seatSelectionRecord(resumedFix ? 'fix' : 'first-pass', decision.seatIndex, seat),
     reviewerSeat: source.reviewerSeat ?? null,
     createdAtIso: nowIso,
     updatedAtIso: nowIso,
@@ -967,7 +971,7 @@ async function dispatchPastEndpointGate(
   if (!inputsReadable) {
     return unreadableInputsPark(ctx, record, facts, decision, request);
   }
-  const raise = await raiseRoundAndCursor(ctx, record, facts, decision, request);
+  const raise = await raiseRoundAndCursor(ctx, record, facts, decision, request, latest.kind === 'fix');
   if (raise.refusal !== null) {
     return raise.refusal;
   }
@@ -1497,8 +1501,13 @@ async function raiseRoundAndCursor(
   facts: LaneRunFacts,
   decision: Extract<LaneRunDecision, { kind: 'act' }>,
   request: AdvanceLaneRunRequest,
+  latestAttemptIsFix: boolean,
 ): Promise<{ record: LaneRunRecord; refusal: AdvanceLaneRunResult | null }> {
-  const role = implementerRoleFor(decision.round, facts.state);
+  // A resumed run's round 0 runs on the fix chain, so its cursor is `fix`; the
+  // first-pass cursor it never set stays null.
+  const role = decision.round === 0 && record.cursors['first-pass'] === null && latestAttemptIsFix
+    ? 'fix' as const
+    : implementerRoleFor(decision.round, facts.state);
   const roundRaised = decision.round > record.round;
   // R7b2a: the escalation payload is spent once its attempt dispatches, so it is cleared here (even
   // when the round and cursor already match) and a later re-park can never carry it forward.
