@@ -151,6 +151,7 @@ export * from "./MergeVerificationAdapter.adapter.js";
 export * from "./NoopChangeSignalAdapter.adapter.js";
 export * from "./NoopRunTelemetryAdapter.adapter.js";
 export * from "./NoopRunTelemetryMarkAdapter.adapter.js";
+export * from "./OpencodeAgentListReader.helper.js";
 export * from "./OpencodeApiUsageAdapter.adapter.js";
 export * from "./OpencodeLaneServerAdapter.adapter.js";
 export * from "./OpencodeOrchestratorModelAdapter.adapter.js";
