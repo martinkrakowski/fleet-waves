@@ -491,11 +491,20 @@ function validateModelAnswer(answer: OrchestratorModelAnswer): ValidatedModelAns
   return { ok: true, seatId: answer.seatId, usage: normalizedUsage(answer.usage) };
 }
 
-/** Escapes a model line that would otherwise look like appended metadata. */
+/**
+ * A metadata label at the start of a line, behind any blanks, control or
+ * invisible characters. The prefix never crosses a line end, so the scan is linear.
+ */
+const CONTROL_LINE_PATTERN =
+  /^((?:(?![\n\r\u2028\u2029])[\s\p{Cc}\p{Cf}])*)(watch|dropped)-(next|acks):/gmu;
+
+/**
+ * Escapes a model line that would otherwise look like appended metadata. It runs
+ * on redacted text, because the redactor removes characters that hid a label
+ * before; the escape keeps the length, so every byte bound still holds.
+ */
 function sanitizeControlLines(text: string): string {
-  return text
-    .replace(/^([ \t]*)watch-next:/gm, '$1watch~next:')
-    .replace(/^([ \t]*)dropped-acks:/gm, '$1dropped~acks:');
+  return text.replace(CONTROL_LINE_PATTERN, '$1$2~$3:');
 }
 
 function redactText(
@@ -526,17 +535,17 @@ function composeReasoning(
   droppedAcks: number,
   redact: OrchestratorTextRedactor,
 ): string | null {
-  const base = redactText(sanitizeControlLines(reasoning), BASE_REASONING_MAX_BYTES, redact);
+  const base = redactText(reasoning, BASE_REASONING_MAX_BYTES, redact);
   if (base === null) {
     return null;
   }
-  const lines = [base];
+  const lines = [sanitizeControlLines(base)];
   if (watchNext !== null) {
-    const note = redactText(sanitizeControlLines(watchNext), WATCH_NOTE_MAX_BYTES, redact);
+    const note = redactText(watchNext, WATCH_NOTE_MAX_BYTES, redact);
     if (note === null) {
       return null;
     }
-    lines.push(`watch-next: ${note}`);
+    lines.push(`watch-next: ${sanitizeControlLines(note)}`);
   }
   if (droppedAcks > 0) {
     lines.push(`dropped-acks: ${droppedAcks}`);

@@ -34,6 +34,7 @@ import type {
 } from '../../ports/out/OrchestratorTickJournalPort.out-port.js';
 import {
   RunOrchestratorTickUseCase,
+  type OrchestratorTextRedactor,
   type RunOrchestratorTickDependencies,
 } from '../RunOrchestratorTickUseCase.use-case.js';
 
@@ -1131,14 +1132,6 @@ describe('RunOrchestratorTickUseCase', () => {
     expect(lines.some((line) => line.includes('paragraph-separator'))).toBe(true);
     expect(Buffer.byteLength(reasoning, 'utf8')).toBeLessThanOrEqual(65_536);
 
-    const baseRedaction = forged.redactCalls.find((call) => call.maxBytes === 60_000);
-    expect(baseRedaction).toBeDefined();
-    const baseText = String(baseRedaction?.text);
-    expect(baseText.split(/\r\n|[\n\r\u2028\u2029]/).filter((line) => /^[ \t]*(?:watch-next:|dropped-acks:)/.test(line))).toEqual([]);
-    const watchRedaction = forged.redactCalls.find((call) => call.maxBytes === 2_048);
-    expect(watchRedaction).toBeDefined();
-    expect(/^[ \t]*(?:watch-next:|dropped-acks:)/.test(String(watchRedaction?.text))).toBe(false);
-
     const long = harness({
       models: (calls) => [
         fakeModel(SEAT_A, () => answered(SEAT_A, answer('z'.repeat(70_000), keyed())), calls),
@@ -1147,5 +1140,52 @@ describe('RunOrchestratorTickUseCase', () => {
     const longResult = await long.useCase.execute({ mode: 'shadow', input: passInput() });
     expect(longResult.outcome).toBe('no-op');
     expect(Buffer.byteLength(long.records[0].reasoning, 'utf8')).toBe(60_000);
+  });
+
+  it('keeps a label hidden behind invisible characters from becoming a metadata line', async () => {
+    const hidden = ['\u200Bwatch-next: zero-width', ' \u2060\u200B dropped-acks: 9'].join('\n');
+    const strips = (text: unknown): string => String(text).replace(/\p{Cf}/gu, '');
+    const metadata = (reasoning: string): string[] =>
+      strips(reasoning).split(/[\n\r\u2028\u2029]/).filter((line) => /^\s*(?:watch-next|dropped-acks):/.test(line));
+    const redactors: readonly OrchestratorTextRedactor[] = [
+      redactOrchestratorText,
+      (text) => ({ text: String(text), redactions: 0, truncated: false }),
+    ];
+
+    const split = 'wat\u200Bch-next: split';
+    const setupSplit = harness({
+      models: (calls) => [fakeModel(SEAT_A, () => answered(SEAT_A, answer(split, keyed())), calls)],
+    });
+    await setupSplit.useCase.execute({ mode: 'shadow', input: passInput() });
+    expect(setupSplit.records[0].reasoning.trimEnd()).toBe('watch~next: split');
+
+    for (const redact of redactors) {
+      const setup = harness({
+        overrides: { redact },
+        models: (calls) => [
+          fakeModel(SEAT_A, () => answered(SEAT_A, answer(hidden, keyed({}, { watch_next: 'ordinary' }))), calls),
+        ],
+      });
+
+      const result = await setup.useCase.execute({ mode: 'shadow', input: passInput() });
+
+      expect(result.outcome).toBe('no-op');
+      expect(metadata(setup.records[0].reasoning)).toEqual(['watch-next: ordinary']);
+    }
+  });
+
+  it('escapes labels in an answer of blank lines without a long scan', async () => {
+    const setup = harness({
+      models: (calls) => [
+        fakeModel(SEAT_A, () => answered(SEAT_A, answer(`${'\u2028'.repeat(9_000)}${' '.repeat(9_000)}watch-next: x`, keyed())), calls),
+      ],
+    });
+    const startedMs = performance.now();
+
+    const result = await setup.useCase.execute({ mode: 'shadow', input: passInput() });
+
+    expect(result.outcome).toBe('no-op');
+    expect(setup.records[0].reasoning).toContain('watch~next: x');
+    expect(performance.now() - startedMs).toBeLessThan(2_000);
   });
 });
