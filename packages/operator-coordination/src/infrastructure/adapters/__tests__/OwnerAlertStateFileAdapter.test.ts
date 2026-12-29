@@ -274,6 +274,55 @@ describe('OwnerAlertStateFileAdapter', () => {
     expect(() => new OwnerAlertStateFileAdapter({ stateDir: '   ' })).toThrow(TypeError);
   });
 
+  it('refuses a symlink at the state file path on read and does not follow it on save', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const targetPath = path.join(dir, 'target.txt');
+    const targetBytes = 'do not touch';
+    await fs.writeFile(targetPath, targetBytes, 'utf8');
+    await fs.mkdir(path.dirname(storePath(dir)), { recursive: true });
+    await fs.symlink(targetPath, storePath(dir));
+
+    expect(await adapter.read()).toEqual({ outcome: 'unreadable', reason: 'io-error' });
+    expect(await adapter.save(0, fresh)).toEqual({ outcome: 'unreadable', reason: 'io-error' });
+
+    expect(await fs.readFile(targetPath, 'utf8')).toBe(targetBytes);
+    expect((await fs.lstat(storePath(dir))).isSymbolicLink()).toBe(true);
+  });
+
+  it('creates the state file with mode 0600', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+
+    expect(await adapter.save(0, fresh)).toEqual({ outcome: 'saved', revision: 1 });
+
+    const stat = await fs.stat(storePath(dir));
+    expect(stat.mode & 0o777).toBe(0o600);
+  });
+
+  it('returns write-failed when the alerts directory is not writable', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const alertsDir = path.dirname(storePath(dir));
+    await fs.mkdir(alertsDir, { recursive: true });
+    await fs.chmod(alertsDir, 0o500);
+
+    try {
+      expect(await adapter.save(0, fresh)).toEqual({ outcome: 'write-failed', reason: 'io-error' });
+      await expect(fs.stat(storePath(dir))).rejects.toThrow();
+    } finally {
+      await fs.chmod(alertsDir, 0o700);
+    }
+  });
+
+  it('rejects reserved keys nested below the root as invalid-schema', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const base = stateEnvelope({});
+
+    for (const key of ['__proto__', 'constructor', 'prototype'] as const) {
+      await writeStoreBytes(dir, base.replace('"topics":', `"${key}":{},"topics":`));
+
+      expect(await adapter.read(), key).toEqual({ outcome: 'unreadable', reason: 'invalid-schema' });
+    }
+  });
+
   it('refuses a non-string state directory and a lock timeout outside its bounds with a TypeError', () => {
     const build = (options: OwnerAlertStateFileAdapterOptions): (() => unknown) => () =>
       new OwnerAlertStateFileAdapter(options);
