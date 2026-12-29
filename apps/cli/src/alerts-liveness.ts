@@ -115,18 +115,19 @@ function defaultHalt(stateDir: string): Pick<ConductorHaltPort, 'read'> {
   return new ConductorHaltAdapter({ stateDir, readOnly: true });
 }
 
-/** The last recorded conductor pass instant, or a named unreadable source. */
+/** The last recorded conductor pass instant, or a named unreadable source. `none` is a readable trace without a pass. */
 async function readConductorPassAt(
   passTrace: Pick<ConductorPassTracePort, 'list'>,
   nowMs: number,
-): Promise<{ readonly atIso?: string; readonly unreadable: boolean }> {
+): Promise<{ readonly atIso?: string; readonly none?: true; readonly unreadable: boolean }> {
   let listed;
   try {
     listed = await passTrace.list();
   } catch {
     return { unreadable: true };
   }
-  if (listed.outcome !== 'listed' || listed.traces.length === 0) return { unreadable: true };
+  if (listed.outcome !== 'listed') return { unreadable: true };
+  if (listed.traces.length === 0) return { none: true, unreadable: true };
   const lastIso: unknown = listed.traces[listed.traces.length - 1]?.nowIso;
   if (!isUsableInstant(lastIso, nowMs)) return { unreadable: true };
   return { atIso: lastIso, unreadable: false };
@@ -230,9 +231,9 @@ export async function readOwnerAlertLivenessSignals(
 
   const pass = await readConductorPassAt(options.passTrace ?? defaultPassTrace(options.stateDir), nowMs);
   if (pass.atIso !== undefined) signals.conductorLastFinishedPassAtIso = pass.atIso;
-  if (pass.unreadable) unreadableSources.push('conductor-passes');
-
   const halt = await readHalt(options.halt ?? defaultHalt(options.stateDir));
+  // A conductor halted on purpose before its first pass has nothing to report.
+  if (pass.unreadable && !(pass.none === true && halt.halted === true)) unreadableSources.push('conductor-passes');
   if (halt.halted === true) signals.haltedOnPurpose = true;
   if (halt.unreadable) unreadableSources.push('conductor-halt');
 
