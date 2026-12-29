@@ -63,6 +63,7 @@ import {
   ExecutionJournalAdapter,
   readInvariantSeatStats,
   readRunJournalFenceUsage,
+  summarizeReviewerSilence,
   slowestPhaseOf,
   withBlindFailures,
   withFileLock,
@@ -76,6 +77,9 @@ import {
   type ForgeReadPort,
   type InvariantProbeReader,
   type InvariantThresholds,
+  type ReviewerAttemptObservation,
+  type ReviewerObservationOutcome,
+  type ReviewerSilenceSummary,
   type WorkOrderRecord,
   type RunInvariantChecksRequest,
   type RunInvariantChecksResult,
@@ -838,6 +842,243 @@ export async function readStrandedWorkOrders(deps: StrandedWorkOrdersDeps): Prom
   return rows.sort(compareStrandedRows).slice(0, STRANDED_WORK_ORDERS_MAX_ROWS);
 }
 
+/** The reviewer-silence window: a silent seat taken out of the chain stops counting six hours later. */
+const REVIEWER_SILENCE_WINDOW_MS = 6 * 60 * 60 * 1000;
+/** The most attempts the reading walks; a store with more is unknown, never a shorter list. */
+const REVIEWER_SILENCE_MAX_ATTEMPTS = 20_000;
+/**
+ * A review result's journal key: `<run>/r<n>/(brief-check|code-review)/<seatIndex>@<head short sha>[.../retry<k>]`.
+ * A `pre-merge` result is left out on purpose: its index counts in the high-risk reviewer chain, which the
+ * frozen seat plan does not hold, so reading it against the plan's review seats would name another reviewer.
+ */
+const REVIEWER_SILENCE_KEY = /^[^/]+\/r\d+\/(?:brief-check|code-review)\/(\d+)@([0-9a-f]{12})(?:\/retry\d+)?$/;
+
+export interface ReviewerSilenceDeps {
+  /** The pass's own run listing and per-run journals, already loaded and shared with the other readers of the pass. */
+  readonly loadRuns: () => Promise<{
+    readonly listing: { readonly runInfo: readonly { readonly runId: string; readonly attemptIds: readonly string[] | null }[] };
+    readonly journals: ReadonlyMap<string, readonly unknown[]>;
+  } | null>;
+  /** The read-only attempt store, answered once per reading. */
+  readonly listAllAttempts: () => Promise<unknown>;
+  readonly nowMs: () => number;
+}
+
+/** One attempt as the reading needs it: its head and its frozen review seat ids, `null` when the plan is unreadable. */
+interface ReviewerSilenceAttempt {
+  readonly headCommit: string | null;
+  readonly reviewSeatIds: readonly string[] | null;
+  /** When the plan was last replaced, `null` when it never was, `NaN` when that time is unreadable. */
+  readonly planReplacedAtMs: number | null;
+}
+
+/**
+ * When an operator last replaced the attempt's seat plan. A review recorded up to then was asked under a plan
+ * the attempt no longer holds, so its index may not be read against the present one.
+ */
+function planReplacedAtMsOf(row: unknown): number | null {
+  const refresh = ownData(row, 'seatPlanRefresh');
+  if (refresh === undefined || refresh === null) return null;
+  const atIso = ownData(refresh, 'refreshedAtIso');
+  return isZonedIsoDateTime(atIso) ? Date.parse(atIso) : Number.NaN;
+}
+
+/** Whether the attempt's present plan is the one a review recorded at `atMs` was asked under. */
+function planHeldAt(attempt: ReviewerSilenceAttempt, atMs: number): boolean {
+  return attempt.planReplacedAtMs === null || atMs > attempt.planReplacedAtMs;
+}
+
+/** The frozen plan's review seat ids, `null` when the plan or one of its seat ids is unreadable. */
+function reviewSeatIdsOf(seatPlan: unknown): readonly string[] | null {
+  const review = ownData(seatPlan, 'review');
+  if (!Array.isArray(review)) return null;
+  const ids: string[] = [];
+  for (const seat of review) {
+    const id = ownData(seat, 'id');
+    if (typeof id !== 'string' || id.trim() === '') return null;
+    ids.push(id);
+  }
+  return ids;
+}
+
+/** The attempts by id, or null when the store's answer is not a readable list within the attempt bound. */
+function reviewerSilenceAttempts(records: unknown): Map<string, ReviewerSilenceAttempt> | null {
+  const rows = denseList(records, REVIEWER_SILENCE_MAX_ATTEMPTS);
+  if (rows === null) return null;
+  const byId = new Map<string, ReviewerSilenceAttempt>();
+  for (const row of rows) {
+    const id = ownData(row, 'id');
+    if (typeof id !== 'string' || id === '') return null;
+    const head = ownData(ownData(row, 'artifacts'), 'headCommit');
+    byId.set(id, {
+      headCommit: typeof head === 'string' ? head : null,
+      reviewSeatIds: reviewSeatIdsOf(ownData(row, 'seatPlan')),
+      planReplacedAtMs: planReplacedAtMsOf(row),
+    });
+  }
+  return byId;
+}
+
+/** A journal result's observation outcome, from its typed reason token and detail only. */
+function reviewerOutcomeOf(reasonCode: unknown, detail: unknown): ReviewerObservationOutcome {
+  if (reasonCode === 'review-passed' || reasonCode === 'review-failed') return 'answered';
+  if (reasonCode === 'seat-busy') return detail === 'review-base-mismatch' ? 'review-base-mismatch' : 'seat-busy';
+  if (reasonCode === 'review-no-receipt') return detail === 'seat-none' ? 'review-no-receipt/seat-none' : 'other';
+  if (reasonCode === 'review-unknown') return detail === null || detail === '' ? 'review-unknown-empty' : 'other';
+  return 'other';
+}
+
+/** One review result in the silence window, before its reviewer seat is resolved. */
+interface ReviewerSilenceReview {
+  readonly runId: string;
+  readonly seatIndex: number;
+  readonly head: string;
+  readonly atIso: string;
+  readonly reasonCode: unknown;
+  readonly detail: unknown;
+}
+
+/** The result of reading one journal entry as a possible review result. */
+type ReviewerSilenceReviewRead =
+  | { readonly status: 'review'; readonly review: ReviewerSilenceReview }
+  | { readonly status: 'ignored' }
+  | { readonly status: 'invalid' };
+
+/** One journal entry as a review result, or as an entry that is not one. */
+function reviewerSilenceReviewOf(
+  entry: unknown,
+  runId: string,
+  nowMs: number,
+): ReviewerSilenceReviewRead {
+  if (ownData(entry, 'kind') !== 'result') return { status: 'ignored' };
+  const key = ownData(entry, 'key');
+  if (typeof key !== 'string') return { status: 'ignored' };
+  const match = REVIEWER_SILENCE_KEY.exec(key);
+  if (match === null) return { status: 'ignored' };
+  const atIso = ownData(entry, 'recordedAtIso');
+  if (!isZonedIsoDateTime(atIso)) return { status: 'invalid' };
+  const atMs = Date.parse(atIso);
+  if (atMs < nowMs - REVIEWER_SILENCE_WINDOW_MS || atMs > nowMs) return { status: 'ignored' };
+  const entryRunId = ownData(entry, 'runId');
+  if (typeof entryRunId !== 'string' || entryRunId === '' || entryRunId !== runId) return { status: 'invalid' };
+  return {
+    status: 'review',
+    review: {
+      runId: entryRunId,
+      seatIndex: Number(match[1]),
+      head: match[2],
+      atIso,
+      reasonCode: ownData(entry, 'reasonCode'),
+      detail: ownData(entry, 'detail'),
+    },
+  };
+}
+
+/** The review results in the window, without reading the attempt store yet. */
+function reviewerSilenceReviews(
+  journals: ReadonlyMap<string, readonly unknown[]>,
+  nowMs: number,
+): readonly ReviewerSilenceReview[] | null {
+  const reviews: ReviewerSilenceReview[] = [];
+  for (const [runId, entries] of journals) {
+    const list = denseList(entries, BACKLOG_MAX_JOURNAL_ENTRIES);
+    if (list === null) return null;
+    for (const entry of list) {
+      const read = reviewerSilenceReviewOf(entry, runId, nowMs);
+      if (read.status === 'invalid') return null;
+      if (read.status === 'review') reviews.push(read.review);
+    }
+  }
+  return reviews;
+}
+
+function sameSeatIds(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((id, index) => id === b[index]);
+}
+
+/**
+ * The reviewer seat id of one review entry. The frozen plan of the attempt that holds the reviewed commit
+ * decides; when no attempt of the run holds it, the plan every attempt of the run agrees on decides. `null`
+ * when the seat cannot be resolved: no attempt, an unreadable plan, a plan replaced since the review,
+ * disagreeing plans, an index out of range or an invalid id — never a guessed seat.
+ */
+function reviewerSeatOf(
+  review: Pick<ReviewerSilenceReview, 'seatIndex' | 'head' | 'atIso'>,
+  attemptIds: readonly string[] | null,
+  attempts: ReadonlyMap<string, ReviewerSilenceAttempt>,
+): string | null {
+  if (attemptIds === null) return null;
+  const { seatIndex, head } = review;
+  const atMs = Date.parse(review.atIso);
+  const all: ReviewerSilenceAttempt[] = [];
+  const holding: ReviewerSilenceAttempt[] = [];
+  for (const id of attemptIds) {
+    const attempt = attempts.get(id);
+    if (attempt === undefined) return null;
+    all.push(attempt);
+    if (attempt.headCommit !== null && attempt.headCommit.startsWith(head)) holding.push(attempt);
+  }
+  if (holding.length > 0) {
+    let seat: string | null = null;
+    for (const attempt of holding) {
+      const ids = planHeldAt(attempt, atMs) ? attempt.reviewSeatIds : null;
+      if (ids === null || seatIndex >= ids.length) return null;
+      if (seat === null) seat = ids[seatIndex];
+      else if (seat !== ids[seatIndex]) return null;
+    }
+    return seat;
+  }
+  let shared: readonly string[] | null = null;
+  for (const attempt of all) {
+    const ids = planHeldAt(attempt, atMs) ? attempt.reviewSeatIds : null;
+    if (ids === null) return null;
+    if (shared === null) shared = ids;
+    else if (!sameSeatIds(shared, ids)) return null;
+  }
+  return shared !== null && seatIndex < shared.length ? shared[seatIndex] : null;
+}
+
+/**
+ * The reviewer-silence reading: the brief-check and code-review results of the last six hours, each resolved to its reviewer seat
+ * through the run's frozen seat plans, summarized by seat. A store or record that cannot be read, or a review
+ * entry whose seat cannot be resolved, makes the whole reading null (unavailable), never a shorter list; no
+ * review entry in the window at all is an empty list. Read-only.
+ */
+export async function readReviewerSilence(deps: ReviewerSilenceDeps): Promise<readonly ReviewerSilenceSummary[] | null> {
+  try {
+    const snapshot = await deps.loadRuns();
+    if (snapshot === null) return null;
+    const reviews = reviewerSilenceReviews(snapshot.journals, deps.nowMs());
+    if (reviews === null) return null;
+    // With no review result in the window, the attempt store is not needed and its state cannot change the reading.
+    if (reviews.length === 0) return [];
+    const attempts = reviewerSilenceAttempts(await deps.listAllAttempts());
+    if (attempts === null) return null;
+    const runsById = new Map(snapshot.listing.runInfo.map((run) => [run.runId, run]));
+    const rows: ReviewerAttemptObservation[] = [];
+    for (const review of reviews) {
+      const run = runsById.get(review.runId);
+      if (run === undefined) return null;
+      const seat = reviewerSeatOf(review, run.attemptIds, attempts);
+      if (seat === null) return null;
+      rows.push({
+        seat,
+        runId: review.runId,
+        atIso: review.atIso,
+        outcome: reviewerOutcomeOf(review.reasonCode, review.detail),
+      });
+    }
+    return summarizeReviewerSilence(rows);
+  } catch {
+    return null;
+  }
+}
+
+/** The `reviewerSilence` probe reader: the reading, or the fixed unavailable marker. */
+export function reviewerSilenceReader(deps: ReviewerSilenceDeps): InvariantProbeReader {
+  return async () => (await readReviewerSilence(deps)) ?? { unavailable: true };
+}
+
 /**
  * INV17's reading: the default branch's head state under the installation's required checks, read through the
  * forge's read-only CI query. Any gap (no GitHub forge, no required checks, a refused or unknown answer, a timeout
@@ -1113,6 +1354,12 @@ export function composeSentinelRun(
       return unavailable;
     }
   };
+  // The reviewer-silence probe: the review results of the last six hours against the runs' frozen seat plans.
+  // No invariant reads it yet; the wiring lands before the check that will.
+  readers.reviewerSilence =
+    attemptRepo === undefined
+      ? async () => unavailable
+      : reviewerSilenceReader({ loadRuns, listAllAttempts: () => attemptRepo.listAllAttempts(), nowMs: passNowMs });
   readers.defaultBranchCi = (ms) => defaultBranchCiReading(options, ms);
   // INV19: the installation says whether telemetry is exported; the disposition store says whether it is.
   readers.telemetryExport = async () => {
