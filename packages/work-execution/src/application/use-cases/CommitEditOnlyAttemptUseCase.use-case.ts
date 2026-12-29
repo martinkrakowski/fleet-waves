@@ -86,6 +86,17 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
+const RESUMED_HEAD_PATTERN = /^[0-9a-f]{40}$/;
+
+/** A valid 40-hex resumed head on a fix attempt, or null for an absent or malformed one. */
+function resumedFixHeadOf(attempt: AttemptRecord): string | null {
+  if (attempt.kind !== 'fix') {
+    return null;
+  }
+  const head: unknown = attempt.resumedFromHead;
+  return typeof head === 'string' && RESUMED_HEAD_PATTERN.test(head) ? head : null;
+}
+
 /**
  * SN1: the bound on how many dirty paths one worktree inspection may report.
  * Cost of every check below: O(1) per descriptor read plus O(cap) for each
@@ -391,9 +402,9 @@ export class CommitEditOnlyAttemptUseCase {
   /**
    * CB27: the head a fix attempt bases on. Lineage is only the prior-attempt
    * chain, every record of which must belong to the fix attempt's work order
-   * and worktree. The nearest recorded head wins; the attempt's recorded base
-   * commit is used only when the whole chain was read without a break and
-   * carries no head anywhere (a refused first pass never recorded one).
+   * and worktree. The nearest recorded head wins; when the whole chain was
+   * read without a break and carries no sealed head, the attempt's own resumed
+   * head or that of the oldest prior read wins before the recorded base commit.
    * `null` means no base commit either (park `no-base-head`); `'ambiguous'`
    * means a missing record, foreign record, cycle, depth cap or read failure
    * (fail closed, `no-prior-head`).
@@ -402,6 +413,7 @@ export class CommitEditOnlyAttemptUseCase {
     deps: CommitEditOnlyAttemptDependencies,
     attempt: AttemptRecord,
   ): Promise<string | null | 'ambiguous'> {
+    let oldestResumedHead: string | null = null;
     try {
       const seen = new Set<string>([attempt.id]);
       let nextId: string | null | undefined = attempt.priorAttemptId;
@@ -423,12 +435,20 @@ export class CommitEditOnlyAttemptUseCase {
         if (isNonEmptyString(head)) {
           return head;
         }
+        const priorResumedHead = resumedFixHeadOf(record);
+        if (priorResumedHead !== null) {
+          oldestResumedHead = priorResumedHead;
+        }
         nextId = record.priorAttemptId;
       }
     } catch {
       return 'ambiguous';
     }
-    return isNonEmptyString(attempt.baseCommit) ? attempt.baseCommit : null;
+    return (
+      resumedFixHeadOf(attempt) ??
+      oldestResumedHead ??
+      (isNonEmptyString(attempt.baseCommit) ? attempt.baseCommit : null)
+    );
   }
 
   async commitEditOnlyAttempt(
@@ -487,20 +507,25 @@ export class CommitEditOnlyAttemptUseCase {
       return { outcome: 'refused', reason: 'not-ended', findings: [] };
     }
 
-    // Step 4: the dispatch head — a fix attempt's prior attempt head, else the base.
+    // Step 4: the dispatch head — a fix attempt's resumed head or prior attempt head, else the base.
     let dispatchHead: string | null;
     if (attempt.kind === 'fix') {
+      const resumedHead = resumedFixHeadOf(attempt);
       if (!attempt.priorAttemptId) {
-        return journalUnknown({ outcome: 'unknown', reason: 'the fix attempt records no prior attempt', step: 'inspect', code: 'no-prior-attempt' });
+        if (resumedHead === null) {
+          return journalUnknown({ outcome: 'unknown', reason: 'the fix attempt records no prior attempt', step: 'inspect', code: 'no-prior-attempt' });
+        }
+        dispatchHead = resumedHead;
+      } else {
+        const lineageHead = await this.fixLineageHead(deps, attempt);
+        if (lineageHead === 'ambiguous') {
+          return journalUnknown({ outcome: 'unknown', reason: 'the prior attempt lineage could not be read', step: 'inspect', code: 'no-prior-head' });
+        }
+        if (lineageHead === null) {
+          return journalUnknown({ outcome: 'unknown', reason: 'no earlier attempt head and no recorded base commit', step: 'inspect', code: 'no-base-head' });
+        }
+        dispatchHead = lineageHead;
       }
-      const lineageHead = await this.fixLineageHead(deps, attempt);
-      if (lineageHead === 'ambiguous') {
-        return journalUnknown({ outcome: 'unknown', reason: 'the prior attempt lineage could not be read', step: 'inspect', code: 'no-prior-head' });
-      }
-      if (lineageHead === null) {
-        return journalUnknown({ outcome: 'unknown', reason: 'no earlier attempt head and no recorded base commit', step: 'inspect', code: 'no-base-head' });
-      }
-      dispatchHead = lineageHead;
     } else {
       dispatchHead = attempt.baseCommit;
     }
