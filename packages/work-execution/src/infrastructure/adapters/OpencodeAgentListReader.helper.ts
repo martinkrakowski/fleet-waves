@@ -1,0 +1,268 @@
+// Adapter helper — the host-side reader of an opencode server's agent list.
+/**
+ * The host-side wiring of the `OpencodeOrchestratorModelAdapter`'s `readAgents`
+ * seam: it asks the opencode server of one lane host for its agent list and
+ * returns the decoded body. The request always goes to that host's loopback
+ * address — the remote port itself for a local host, the remote port plus one
+ * for an ssh host, the port `bin/ocm-run` forwards — so no host name, no
+ * operator-supplied URL and no credential ever reaches a command line. Every
+ * failure is a fixed, secret-free error, and the auth file is read per call.
+ */
+
+import { open } from 'node:fs/promises';
+
+import type {
+  OpencodeAgentListReader,
+  OpencodeOrchestratorHost,
+} from './OpencodeOrchestratorModelAdapter.adapter.js';
+import { scratchDirectoryRefusal } from './OrchestratorModelDeadline.helper.js';
+
+/** The most bytes one agent-list answer may hold, declared length and streamed bytes alike. */
+export const MAX_AGENT_LIST_RESPONSE_BYTES = 1024 * 1024;
+
+/** The most bytes one auth file may hold. */
+export const MAX_AUTH_FILE_BYTES = 16 * 1024;
+
+const DEFAULT_TIMEOUT_MS = 10_000;
+const MAX_TIMEOUT_MS = 600_000;
+const MAX_PORT = 65_535;
+const AGENT_LIST_PATH = '/api/agent';
+const AUTH_SECRET_KEY = 'OPENCODE_SERVER_PASSWORD';
+const AUTH_USER_KEY = 'OPENCODE_SERVER_USERNAME';
+const DEFAULT_AUTH_USER = 'opencode';
+/** The only own keys an agent-list envelope may hold. */
+const ENVELOPE_KEYS = new Set(['data', 'location']);
+
+/** The fixed refusals: none of them carries the request, the body, the file or a credential. */
+const OPTIONS_INVALID = 'agent list reader options invalid';
+const RESPONSE_TOO_LARGE = 'agent list response too large';
+const AUTH_UNREADABLE = 'opencode auth file unreadable';
+const REQUEST_FAILED = 'agent list request failed';
+const RESPONSE_INVALID = 'agent list response invalid';
+const AUTH_INCOMPLETE = 'opencode auth file missing password';
+
+export interface OpencodeAgentListReaderOptions {
+  /** The lane host the opencode server runs on. */
+  readonly host: OpencodeOrchestratorHost;
+  /** The wall-clock budget of one read in milliseconds; 10 000 by default. */
+  readonly timeoutMs?: number;
+  /** The fetch used for the request; the global `fetch` when omitted. */
+  readonly fetchImpl?: typeof fetch;
+  /** Reads the auth file's text; the bounded default reader when omitted. */
+  readonly readAuthFile?: (path: string) => Promise<string>;
+}
+
+/** One call's checked plan; nothing is read or sent before it exists. */
+interface ReadPlan {
+  readonly url: string;
+  readonly scratchDir: string;
+  readonly timeoutMs: number;
+  readonly authFile: string | null;
+  readonly fetchImpl: typeof fetch;
+  readonly readAuthFile: (path: string) => Promise<string>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The port the request goes to: the remote port itself for a local host and
+ * the remote port plus one for an ssh host, the port `bin/ocm-run` forwards.
+ * An ssh host without room for that forward is refused.
+ */
+function dialPort(transport: unknown, remotePort: unknown): number | null {
+  if (transport !== 'local' && transport !== 'ssh') return null;
+  if (typeof remotePort !== 'number' || !Number.isInteger(remotePort)) return null;
+  const isSsh = transport === 'ssh';
+  const ceiling = isSsh ? MAX_PORT - 1 : MAX_PORT;
+  if (remotePort < 1 || remotePort > ceiling) return null;
+  return isSsh ? remotePort + 1 : remotePort;
+}
+
+/** The budget of one read; an absent budget is the default, an unusable one is a refusal. */
+function timeoutOf(value: unknown): number | null {
+  if (value === undefined) return DEFAULT_TIMEOUT_MS;
+  if (typeof value !== 'number' || !Number.isInteger(value)) return null;
+  if (value < 1 || value > MAX_TIMEOUT_MS) return null;
+  return value;
+}
+
+/** Reads the auth file's text, at most one byte over the cap, and closes it. */
+async function readAuthFileBounded(path: string): Promise<string> {
+  const handle = await open(path, 'r');
+  try {
+    const buffer = Buffer.alloc(MAX_AUTH_FILE_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return buffer.toString('utf8', 0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * The credentials of a shell env file: lines with an optional `export` and an
+ * optional pair of matching quotes around the value are read, every other line
+ * is ignored, and the last line of a key wins.
+ */
+function parseAuthFile(text: string): { readonly user: string; readonly secret: string | null } {
+  let user = DEFAULT_AUTH_USER;
+  let secret: string | null = null;
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim().replace(/^export[ \t]+/, '');
+    const separator = line.indexOf('=');
+    if (separator < 0) continue;
+    const key = line.slice(0, separator).trim();
+    const value = line.slice(separator + 1).trim();
+    const quoted = value.length >= 2 && value[0] === value[value.length - 1];
+    const unquoted = quoted && (value.startsWith('"') || value.startsWith("'")) ? value.slice(1, -1) : value;
+    if (key === AUTH_USER_KEY) user = unquoted;
+    if (key === AUTH_SECRET_KEY) secret = unquoted;
+  }
+  return { user, secret };
+}
+
+/** The basic-auth credential of one call; it never leaves this scope. */
+async function readCredential(plan: ReadPlan, authFile: string): Promise<string> {
+  let text: string;
+  try {
+    text = await plan.readAuthFile(authFile);
+  } catch {
+    throw new Error(AUTH_UNREADABLE);
+  }
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_AUTH_FILE_BYTES) {
+    throw new Error(AUTH_UNREADABLE);
+  }
+  const values = parseAuthFile(text);
+  if (values.secret === null) {
+    throw new Error(AUTH_INCOMPLETE);
+  }
+  return Buffer.from(`${values.user}:${values.secret}`, 'utf8').toString('base64');
+}
+
+/**
+ * The answer's text, read in chunks and abandoned the moment it passes the
+ * cap: a declared oversized length is refused before reading, and an undeclared
+ * or lying one is cut at the cap, so a large answer is never fully buffered.
+ */
+async function readBoundedBody(response: Response): Promise<string> {
+  const declared = Number(response.headers.get('content-length') ?? '0');
+  if (Number.isFinite(declared) && declared > MAX_AGENT_LIST_RESPONSE_BYTES) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(RESPONSE_TOO_LARGE);
+  }
+  const reader = response.body?.getReader();
+  if (reader === undefined) return '';
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let tooLarge = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || value === undefined) break;
+      if (total + value.byteLength > MAX_AGENT_LIST_RESPONSE_BYTES) {
+        tooLarge = true;
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } catch {
+    throw new Error(REQUEST_FAILED);
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  if (tooLarge) {
+    throw new Error(RESPONSE_TOO_LARGE);
+  }
+  return new TextDecoder().decode(Buffer.concat(chunks));
+}
+
+/**
+ * One read of the agent list: the decoded body, or a fixed refusal. The body
+ * is an agent list when it is a bare list, or an envelope that holds exactly
+ * `data` (an array) and, at most, `location`; any other own key is refused,
+ * the reserved ones included.
+ */
+async function readAgentList(plan: ReadPlan): Promise<unknown> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'x-opencode-directory': plan.scratchDir,
+  };
+  if (plan.authFile !== null) {
+    headers['Authorization'] = `Basic ${await readCredential(plan, plan.authFile)}`;
+  }
+  let response: Response;
+  try {
+    response = await plan.fetchImpl(plan.url, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(plan.timeoutMs),
+      // Never follow a redirect: the address is the loopback one, so a 3xx is a
+      // failure of this request, not a new destination to ask.
+      redirect: 'error',
+    });
+  } catch {
+    throw new Error(REQUEST_FAILED);
+  }
+  if (response.status !== 200) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(REQUEST_FAILED);
+  }
+  const text = await readBoundedBody(response);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(RESPONSE_INVALID);
+  }
+  if (Array.isArray(parsed)) {
+    return parsed;
+  }
+  if (!isRecord(parsed)) {
+    throw new Error(RESPONSE_INVALID);
+  }
+  const keys = Object.keys(parsed);
+  if (!keys.includes('data') || !keys.every((key) => ENVELOPE_KEYS.has(key)) || !Array.isArray(parsed['data'])) {
+    throw new Error(RESPONSE_INVALID);
+  }
+  return parsed;
+}
+
+/**
+ * The host-side reader of the agent list of one lane host. The factory itself
+ * never throws; the reader it returns rejects with a fixed error when the
+ * options, the auth file, the request or the answer are unusable. The
+ * transport, the port, the budget and the scratch directory are checked on
+ * every call, before any file is read and before any request is sent.
+ */
+export function createOpencodeAgentListReader(
+  options: OpencodeAgentListReaderOptions,
+): OpencodeAgentListReader {
+  const source: Record<string, unknown> = isRecord(options) ? options : {};
+  const host: Record<string, unknown> = isRecord(source['host']) ? source['host'] : {};
+  return async (scratchDir: string): Promise<unknown> => {
+    const port = dialPort(host['transport'], host['remotePort']);
+    const timeoutMs = timeoutOf(source['timeoutMs']);
+    if (port === null || timeoutMs === null) {
+      throw new Error(OPTIONS_INVALID);
+    }
+    if (typeof scratchDir !== 'string' || scratchDirectoryRefusal(scratchDir) !== null) {
+      throw new Error(OPTIONS_INVALID);
+    }
+    const authFile = host['authFile'];
+    const fetchImpl = source['fetchImpl'];
+    const readAuthFile = source['readAuthFile'];
+    return readAgentList({
+      url: `http://127.0.0.1:${port}${AGENT_LIST_PATH}`,
+      scratchDir,
+      timeoutMs,
+      authFile: typeof authFile === 'string' && authFile.trim() !== '' ? authFile.trim() : null,
+      fetchImpl: typeof fetchImpl === 'function' ? (fetchImpl as typeof fetch) : fetch,
+      readAuthFile:
+        typeof readAuthFile === 'function'
+          ? (readAuthFile as (path: string) => Promise<string>)
+          : readAuthFileBounded,
+    });
+  };
+}
