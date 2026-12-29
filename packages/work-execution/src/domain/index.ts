@@ -158,6 +158,7 @@ export * from "./review-queue-cap.js";
 export * from "./review-reserved-scope.js";
 export * from "./review-transport-screen.js";
 export * from "./reviewer-health.js";
+export * from "./reviewer-silence.js";
 export * from "./run-claim.js";
 export * from "./run-cleanup.js";
 export * from "./run-health-sample.js";
