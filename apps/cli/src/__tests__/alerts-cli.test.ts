@@ -181,6 +181,28 @@ describe('fleet-v2 alerts commands', () => {
     expect(existsSync(join(dir, 'alerts', 'state.json'))).toBe(false);
   });
 
+  it('refuses a tick and reports status as unknown when the installation file is invalid', async () => {
+    const dir = state.make();
+    const env = ntfyEnv(dir);
+    const delivery = new FakeDelivery();
+    const broken: (() => LoadResult)[] = [
+      () => ({ status: 'invalid', file: join(dir, 'fleet.json'), errors: ['x'], warnings: [] }) as unknown as LoadResult,
+      () => { throw new Error('unreadable'); },
+    ];
+    for (const loadInstallation of broken) {
+      const options = { stateDir: dir, env, loadInstallation, delivery, now: () => NOW };
+      const tick = await runAlerts(['tick', '--json'], options);
+      expect(tick.code).toBe(1);
+      expect(tick.json).toEqual({ outcome: 'refused', reason: 'installation-invalid' });
+      const status = await runAlerts(['status', '--json'], options);
+      expect(status.code).toBe(1);
+      expect(status.json?.alertsEnabled).toBeNull();
+      expect((await runAlerts(['status'], options)).out).toContain('enabled=unknown');
+    }
+    expect(delivery.messages).toHaveLength(0);
+    expect(existsSync(join(dir, 'alerts', 'state.json'))).toBe(false);
+  });
+
   it('counts a park and a stall of one run once in runsStopped', async () => {
     const dir = state.make();
     const repo = await seed(dir, [

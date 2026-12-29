@@ -119,15 +119,15 @@ function projectIdOf(env: Readonly<Record<string, string | undefined>>): string 
   return configured !== undefined && PROJECT_ID_PATTERN.test(configured) ? configured : DEFAULT_PROJECT_ID;
 }
 
-function resolvedAlertsPolicy(options: AlertsCliOptions): ReturnType<typeof resolveAlertsPolicy> {
-  let policy: unknown;
+/** The alerts policy, or null when the installation file is invalid: a broken file is never read as "switched off". */
+function resolvedAlertsPolicy(options: AlertsCliOptions): ReturnType<typeof resolveAlertsPolicy> | null {
   try {
     const loaded = (options.loadInstallation ?? (() => loadInstallation()))();
-    policy = loaded.status === 'invalid' ? undefined : (loaded.installation as { policy?: unknown }).policy;
+    if (loaded.status === 'invalid') return null;
+    return resolveAlertsPolicy((loaded.installation as { policy?: unknown }).policy);
   } catch {
-    policy = undefined;
+    return null;
   }
-  return resolveAlertsPolicy(policy);
 }
 
 function print(io: CliIo, json: boolean, result: Record<string, unknown>, text: string): void {
@@ -287,6 +287,7 @@ async function tickCommand(io: CliIo, json: boolean, options: AlertsCliOptions):
   const { stateDir, env = process.env } = options;
   if (stateDir === undefined) return refusal(io, json, 'state-dir-missing');
   const policy = resolvedAlertsPolicy(options);
+  if (policy === null) return refusal(io, json, 'installation-invalid');
   if (policy.enabled !== true) {
     print(io, json, { outcome: 'disabled' }, 'disabled\n');
     return 0;
@@ -323,7 +324,7 @@ async function statusCommand(io: CliIo, json: boolean, options: AlertsCliOptions
   const endpointConfigured = envValue(env, 'FLEET_ALERTS_NTFY_ENDPOINT') !== undefined;
   const tokenFileConfigured = envValue(env, 'FLEET_ALERTS_NTFY_TOKEN_FILE') !== undefined;
   const ntfyConfigured = endpointConfigured && tokenFileConfigured;
-  const alertsEnabled = resolvedAlertsPolicy(options).enabled;
+  const alertsEnabled = resolvedAlertsPolicy(options)?.enabled ?? null;
   const activeTopics = OWNER_ALERT_TOPICS.filter((topic) => state.planState.topics[topic].active);
   const result = {
     outcome: 'ok',
@@ -336,13 +337,13 @@ async function statusCommand(io: CliIo, json: boolean, options: AlertsCliOptions
     activeTopics,
   };
   const text = [
-    `alerts enabled=${String(alertsEnabled)} ntfy-configured=${String(ntfyConfigured)}`,
+    `alerts enabled=${alertsEnabled === null ? 'unknown' : String(alertsEnabled)} ntfy-configured=${String(ntfyConfigured)}`,
     `consecutive-send-failures=${state.consecutiveSendFailures}`,
     `last-failure-code=${state.lastFailureCode ?? 'none'}`,
     `active-topics=${activeTopics.join(',') || 'none'}`,
   ].join(' ');
   print(io, json, result, `${text}\n`);
-  return 0;
+  return alertsEnabled === null ? 1 : 0;
 }
 
 function closedFailureCode(reason: string): string {
