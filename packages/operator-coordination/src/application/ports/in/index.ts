@@ -40,5 +40,6 @@ export * from "./ResolveOwnerItemPort.in-port.js";
 export * from "./RetireOrchestratorSessionPort.in-port.js";
 export * from "./RetireProjectProfilePort.in-port.js";
 export * from "./SendFleetRelayPort.in-port.js";
+export * from "./SendOwnerAlertsPort.in-port.js";
 export * from "./SyncOneWayOwnerQuestionsPort.in-port.js";
 export * from "./UpdateProjectProfilePort.in-port.js";
