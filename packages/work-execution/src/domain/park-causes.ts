@@ -104,6 +104,7 @@ const DETAIL_TOKENS: readonly string[] = [
   ...LANE_RUN_REVIEW_UNUSABLE_DETAILS, LANE_RUN_REVIEW_INPUT_UNREADABLE_DETAIL,
   // gate
   'command-not-found', 'gate-record-unwritable', 'gate-failures-exhausted',
+  'diff-check-outside-owned-paths', 'diff-check-outside-allowed-paths',
   // collect
   'manifest-unreadable', 'digest-mismatch', 'published-head-replaced', 'published-head-unreadable',
   // the edit-only commit's closed refusals
@@ -400,6 +401,16 @@ export function parkCausesOf(entries: unknown, runId: unknown, round: unknown, i
   }
 }
 
+/** True for the causes of a scope-check refusal, whose `file` names an outside-scope path. */
+function isScopeCheckCause(cause: ParkCause): boolean {
+  return (
+    cause.reasonCode === 'edit-only-diff-findings' ||
+    cause.reasonCode === 'edits-outside-owned-paths' ||
+    cause.detail === 'diff-check-outside-owned-paths' ||
+    cause.detail === 'diff-check-outside-allowed-paths'
+  );
+}
+
 /** A cause as fixed text: `<step>/<reasonCode>[ (<detail>)], resume may help|resume does not help`. */
 export function parkCauseText(cause: ParkCause): string {
   const detail = cause.detail === null ? '' : ` (${cause.detail})`;
@@ -408,6 +419,9 @@ export function parkCauseText(cause: ParkCause): string {
     return text;
   }
   const more = cause.more === undefined ? '' : ` (+${cause.more} more)`;
+  if (isScopeCheckCause(cause)) {
+    return `${text}, outside-scope file: ${cause.file}${more}`;
+  }
   const test = cause.test === undefined ? '' : `, test: ${cause.test}`;
   const excerpt = cause.excerpt === undefined ? '' : `, excerpt: ${cause.excerpt}`;
   return `${text}, failing test outside the run's allowed paths: ${cause.file}${more}${test}${excerpt}`;
