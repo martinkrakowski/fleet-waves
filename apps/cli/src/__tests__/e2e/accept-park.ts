@@ -12,8 +12,66 @@ export const HAPPY_PATH_PASS_BUDGET = 12;
 // A pause between passes lets the lane end and the forge/review fakes answer
 // instead of burning the pass budget on back-to-back waits.
 export const PASS_PAUSE_MS = 750;
-/** The run-driving loop's own wall-clock budget inside the 150 s scenario bound. */
-export const DRIVE_BUDGET_MS = 120000;
+
+export interface DriveClock {
+  readonly nowMs: () => number;
+  readonly sleep: (ms: number) => Promise<void>;
+}
+
+export const SYSTEM_DRIVE_CLOCK: DriveClock = {
+  nowMs: () => Date.now(),
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+};
+
+export interface DrivePassesOptions {
+  readonly maxPasses: number;
+  readonly pauseMs?: number;
+  readonly clock?: DriveClock;
+  readonly isDone: () => Promise<boolean>;
+  readonly runPass: () => Promise<{ readonly code: number }>;
+  readonly afterPass?: (passNumber: number) => Promise<void>;
+  readonly formatExhausted: (passes: number, elapsedMs: number) => Promise<string> | string;
+}
+
+/** Drive conductor passes until `isDone` holds, bounded by `maxPasses` rather than wall-clock time. */
+export async function drivePasses(options: DrivePassesOptions): Promise<number> {
+  const {
+    maxPasses,
+    pauseMs = PASS_PAUSE_MS,
+    clock = SYSTEM_DRIVE_CLOCK,
+    isDone,
+    runPass,
+    afterPass,
+    formatExhausted,
+  } = options;
+  if (!Number.isInteger(maxPasses) || maxPasses < 0) {
+    throw new RangeError(`maxPasses must be a non-negative integer, got ${String(maxPasses)}`);
+  }
+  if (!Number.isFinite(pauseMs) || pauseMs < 0) {
+    throw new RangeError(`pauseMs must be a non-negative finite number, got ${String(pauseMs)}`);
+  }
+  const startedAtMs = clock.nowMs();
+  let passes = 0;
+  for (;;) {
+    if (await isDone()) {
+      return passes;
+    }
+    if (passes >= maxPasses) {
+      const rawElapsed = clock.nowMs() - startedAtMs;
+      const elapsedMs = Number.isFinite(rawElapsed) && rawElapsed >= 0 ? rawElapsed : 0;
+      throw new Error(await formatExhausted(passes, elapsedMs));
+    }
+    const pass = await runPass();
+    if (pass.code !== 0) {
+      throw new Error(`conductor pass ${passes + 1} exited with code ${pass.code}`);
+    }
+    passes += 1;
+    await clock.sleep(pauseMs);
+    if (afterPass !== undefined) {
+      await afterPass(passes);
+    }
+  }
+}
 
 /** The last 600 bytes of the fixture's ocm-run stderr log, for a failure message. */
 export async function ocmRunTailOf(current: ConductedFixture): Promise<string> {
