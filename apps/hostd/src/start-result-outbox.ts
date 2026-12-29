@@ -49,9 +49,9 @@ export type PutState = 'stored' | 'exists' | 'failed';
 
 export interface PutAnswer {
   /**
-   * `stored` when the entry is on disk and flushed, `exists` when the job already has one, `failed` when that is not
-   * certain: mostly nothing was stored, but if only the last flush failed the entry is there, may not outlive a crash
-   * of the host, and a second call answers `exists`.
+   * `stored` when the entry is linked: the flush of the directory after the link may have failed, and the name can
+   * still be lost if the host crashes, but a second call answers `exists`. `exists` when the job already has one.
+   * `failed` when it is not certain that this call linked the entry.
    */
   readonly state: PutState;
   /** The number of older entries removed to make room for this one. */
@@ -85,6 +85,18 @@ export interface StartResultOutboxOptions {
   readonly maxQuarantined?: number;
 }
 
+/** A stored entry with the identity of the file it was read from. */
+interface LoadedEntry {
+  readonly value: StartResultEntry;
+  readonly dev: number;
+  readonly ino: number;
+}
+
+/** The reading of one entry file: the answer, or the reason it cannot be used. */
+type EntryRead =
+  | { readonly ok: true; readonly value: StartResultEntry; readonly dev: number; readonly ino: number }
+  | { readonly ok: false; readonly reason: StartResultRefusal };
+
 export interface RecordingLauncher extends LaneRunnerLauncher {
   /** Resolves when no start is in progress, and at once when there is none. */
   settled(): Promise<void>;
@@ -105,7 +117,7 @@ const TEMP_NAME = /^\.tmp-[0-9a-f]{24}$/;
 const OPEN_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const START_INDEX = /^(?:0|[1-9][0-9]{0,15})$/;
 
-function refuse(reason: StartResultRefusal): StartResultDecode {
+function refuse(reason: StartResultRefusal): { readonly ok: false; readonly reason: StartResultRefusal } {
   return { ok: false, reason };
 }
 
@@ -161,6 +173,20 @@ function decodeStartResultEntry(input: unknown): StartResultDecode {
   return { ok: true, value: { v: 1, jobId, leaseId, epoch, at, result: result.value } };
 }
 
+/** Whether two stored entries are the same answer of the same start. */
+function sameEntry(left: StartResultEntry, right: StartResultEntry): boolean {
+  return (
+    left.v === right.v &&
+    left.jobId === right.jobId &&
+    left.leaseId === right.leaseId &&
+    left.epoch === right.epoch &&
+    left.at === right.at &&
+    left.result.outcome === right.result.outcome &&
+    left.result.sessionId === right.result.sessionId &&
+    left.result.reason === right.result.reason
+  );
+}
+
 /** Runs the given tasks one after another, whatever the ones before them did. */
 function createSerial(): <T>(task: () => Promise<T>) => Promise<T> {
   let tail: Promise<unknown> = Promise.resolve();
@@ -198,7 +224,7 @@ export function createStartResultOutbox({
     }
   };
 
-  const readEntryFile = async (filePath: string): Promise<StartResultDecode> => {
+  const readEntryFile = async (filePath: string): Promise<EntryRead> => {
     let handle: Awaited<ReturnType<typeof open>> | undefined;
     try {
       handle = await open(filePath, OPEN_FLAGS);
@@ -213,7 +239,9 @@ export function createStartResultOutbox({
         total += bytesRead;
       }
       if (total > MAX_ENTRY_BYTES) return refuse('too-large');
-      return decodeStartResultText(buffer.subarray(0, total).toString('utf8'));
+      const decoded = decodeStartResultText(buffer.subarray(0, total).toString('utf8'));
+      if (!decoded.ok) return decoded;
+      return { ok: true, value: decoded.value, dev: info.dev, ino: info.ino };
     } catch {
       return refuse('unreadable');
     } finally {
@@ -261,16 +289,18 @@ export function createStartResultOutbox({
     }
   };
 
-  const loadEntries = async (): Promise<StartResultEntry[]> => {
-    const loaded: StartResultEntry[] = [];
+  const loadEntries = async (): Promise<LoadedEntry[]> => {
+    const loaded: LoadedEntry[] = [];
     for (const name of await readNames()) {
       if (!ENTRY_NAME.test(name)) continue;
       const decoded = await readEntryFile(path.join(directory, name));
       if (!decoded.ok) continue;
       if (name !== entryName(decoded.value.jobId)) continue;
-      loaded.push(decoded.value);
+      loaded.push({ value: decoded.value, dev: decoded.dev, ino: decoded.ino });
     }
-    loaded.sort((left, right) => left.at - right.at || left.jobId.localeCompare(right.jobId));
+    loaded.sort(
+      (left, right) => left.value.at - right.value.at || left.value.jobId.localeCompare(right.value.jobId),
+    );
     return loaded;
   };
 
@@ -288,7 +318,9 @@ export function createStartResultOutbox({
   const pruneEntries = async (storedJobId: string): Promise<number> => {
     if ((await readNames()).filter((name) => ENTRY_NAME.test(name)).length <= maxEntries) return 0;
     const entries = await loadEntries();
-    const older = entries.filter((entry) => entry.jobId !== storedJobId).map((entry) => entryPath(entry.jobId));
+    const older = entries
+      .filter((entry) => entry.value.jobId !== storedJobId)
+      .map((entry) => entryPath(entry.value.jobId));
     return removeOldest(older, entries.length - maxEntries);
   };
 
@@ -384,7 +416,11 @@ export function createStartResultOutbox({
     } finally {
       await removeFile(tempPath);
     }
-    await syncDirectory();
+    try {
+      await syncDirectory();
+    } catch {
+      // The name is linked, so the answer is there; a flush that fails cannot unlink it, and a crash may still lose it.
+    }
     return 'stored';
   };
 
@@ -397,14 +433,26 @@ export function createStartResultOutbox({
     }
   };
 
+  /**
+   * Unlinks an expired entry only when the file under its name is still the one that was read: a file that was
+   * replaced or rewritten in the meantime is not the expired answer and stays where it is.
+   */
+  const removeExpired = async (filePath: string, loaded: LoadedEntry): Promise<void> => {
+    const confirming = await readEntryFile(filePath);
+    if (!confirming.ok) return;
+    if (confirming.dev !== loaded.dev || confirming.ino !== loaded.ino) return;
+    if (!sameEntry(confirming.value, loaded.value)) return;
+    await removeFile(filePath);
+  };
+
   const list = async (): Promise<readonly StartResultEntry[]> => {
     const current = now();
     await removeStaleTemps(current);
     const kept: StartResultEntry[] = [];
-    for (const entry of await loadEntries()) {
+    for (const loaded of await loadEntries()) {
       // An expired entry that cannot be removed is still not listed.
-      if (current - entry.at > ENTRY_TTL_MS) await removeFile(entryPath(entry.jobId));
-      else kept.push(entry);
+      if (current - loaded.value.at > ENTRY_TTL_MS) await removeExpired(entryPath(loaded.value.jobId), loaded);
+      else kept.push(loaded.value);
     }
     return kept;
   };
