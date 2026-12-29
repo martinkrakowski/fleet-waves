@@ -353,6 +353,13 @@ describe('parseOrchestratorProposals', () => {
     for (const mark of ['\r', '\n', '\u2028', '\u2029', '\u202E', '\u200B', '\u034F']) {
       expect(parse(proposalLine(keyed({}, { watch_next: `a${mark}b` })))).toEqual(refused('malformed-item'));
     }
+    // A hidden character that only forms once a control byte between its two halves is gone refuses it as well.
+    for (const mark of ['\u{E0001}', '\u{E0061}', '\u{1D173}']) {
+      expect(parse(proposalLine(keyed({}, { watch_next: `a${mark}b` })))).toEqual(refused('malformed-item'));
+      expect(parse(proposalLine(keyed({}, { watch_next: `a${mark[0]}\u0000${mark[1]}b` })))).toEqual(
+        refused('malformed-item'),
+      );
+    }
     // A note that is empty after cleaning is malformed.
     expect(parse(proposalLine(keyed({}, { watch_next: '\u0000' })))).toEqual(refused('malformed-item'));
     // The length is bounded after cleaning: 300 characters are accepted, 301 are too long.

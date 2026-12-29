@@ -427,12 +427,12 @@ function checkWatchNext(value: unknown): Success<string | null> | Refusal {
     typeof value !== 'string'
     || value.length === 0
     || WATCH_LINE_SEPARATOR.test(value)
-    || containsHiddenWatchCharacter(value)
   ) {
     return refuse('malformed-item');
   }
+  // Hidden characters are looked for in the cleaned note: a removed control byte can join two surrogate halves.
   const cleaned = removeWatchControls(value);
-  if (cleaned.length === 0) {
+  if (cleaned.length === 0 || containsHiddenWatchCharacter(cleaned)) {
     return refuse('malformed-item');
   }
   if (cleaned.length > MAX_ORCHESTRATOR_WATCH_NEXT_LENGTH) {
