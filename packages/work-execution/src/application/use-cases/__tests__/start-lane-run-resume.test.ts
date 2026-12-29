@@ -310,6 +310,15 @@ describe('StartLaneRunUseCase salvage-resume execution', () => {
     expect(await h.held()).toEqual([ATTEMPT_ID]);
   });
 
+  it('omits resumedFromRunId for a non-run conductor branch', async () => {
+    const h = await harness();
+    expect(await h.start({ resume: { ...RESUME, fromBranch: RESCUE_BRANCH } })).toEqual(STARTED);
+    const created = await h.run();
+    expect(created?.branchName).toBe(RESCUE_BRANCH);
+    expect(Object.hasOwn(created ?? {}, 'resumedFromRunId')).toBe(false);
+    expect(h.state.checkouts[0]?.branch).toBe(RESCUE_BRANCH);
+  });
+
   it('recovers across every crash point between start-resume intent and result without registering twice', async () => {
     const lostAnswer: Hook = async (real) => {
       await real();
@@ -346,6 +355,24 @@ describe('StartLaneRunUseCase salvage-resume execution', () => {
       // One more identical call answers the same and does nothing again.
       expect(await h.start(), label).toEqual(STARTED);
       await done();
+    }
+  });
+
+  it('returns incomplete journal-unknown on a same-open retry when admission or capacity throws', async () => {
+    for (const step of ['workOrder', 'reserve'] as const) {
+      const h = await harness();
+      h.once.checkout = fail;
+      await h.start();
+      await h.release();
+      h.once[step] = fail;
+      expect(await h.start(), step).toEqual(incomplete('reserve', 'journal-unknown'));
+      expect(await h.openKeys(), step).toEqual([resumeKey(0)]);
+      // A refused reserve writes nothing either: an identical retry may just have taken the slot.
+      h.once.reserve = answer({ outcome: 'refused', reason: 'reserve-refused' });
+      expect(await h.start(), step).toEqual({ outcome: 'refused', reason: 'reserve-refused' });
+      expect(await h.openKeys(), step).toEqual([resumeKey(0)]);
+      expect(await h.start(), step).toEqual(STARTED);
+      expect(await h.entries(), step).toHaveLength(2);
     }
   });
 
@@ -546,6 +573,35 @@ describe('StartLaneRunUseCase salvage-resume execution', () => {
     }
   });
 
+  it('leaves the answer to the retry when the run appears after the journal was read', async () => {
+    for (const [overrides, retried] of [[{}, STARTED], [{ runPolicyRevision: 'another-policy' }, CONFLICT]] as const) {
+      const h = await harness();
+      // The outer call reads no run, then an empty journal; the inner call runs to its end before the second read.
+      h.once.getRun = async (real) => {
+        const seen = await real();
+        h.once.getRun = async (reread) => {
+          expect(await h.start()).toEqual(STARTED);
+          return await reread();
+        };
+        return seen;
+      };
+      expect(await h.start(overrides)).toEqual(incomplete('reserve', 'journal-unknown'));
+      expect(await h.start(overrides)).toEqual(retried);
+      expect(h.count('createRun')).toBe(1);
+    }
+
+    // Completed between the run read and the journal read: the run is read again, and a failing read is typed.
+    for (const reread of [undefined, fail]) {
+      const h = await harness();
+      h.once.forRun = async (real) => {
+        expect(await h.start()).toEqual(STARTED);
+        h.once.getRun = reread;
+        return await real();
+      };
+      expect(await h.start()).toEqual(reread === undefined ? STARTED : incomplete('run', 'journal-unknown'));
+    }
+  });
+
   it('creates no run when its start is abandoned at any step after the journal was read', async () => {
     for (const [step, atStep, reason, checkouts] of [
       ['workOrder', 'worktree', 'journal-unknown', 0],
@@ -587,6 +643,134 @@ describe('StartLaneRunUseCase salvage-resume execution', () => {
       expect(await h.start()).toEqual(STARTED);
       expect(await h.entries(1)).toHaveLength(2);
       expect(await h.openKeys()).toEqual([]);
+    }
+  });
+
+  it('starts nothing without its slot and starts once on the retry when the slot is freed at any step', async () => {
+    const head = 'f'.repeat(40);
+    const late = await harness();
+    // The second start reuses the slot, another run takes its key, and the first has recorded no intent yet.
+    let second: unknown;
+    late.once.intent = async (real) => {
+      late.once.intent = async (append) => {
+        await late.seed({ ...otherIntent(), key: resumeKey(0, head) });
+        return await append();
+      };
+      second = [await late.start({ resume: { ...RESUME, fromHead: head } }), await late.held()];
+      return await real();
+    };
+    expect(await late.start()).toEqual(incomplete('worktree', 'reservation-incomplete'));
+    expect(second).toEqual([CONFLICT, []]);
+    expect(late.count('checkout')).toBe(0);
+    expect(await late.start()).toEqual(STARTED);
+    expect([late.count('createRun'), await late.openKeys()]).toEqual([1, []]);
+
+    for (const step of ['intent', 'baseTip', 'checkout', 'brief', 'saveAttempt'] as const) {
+      const h = await harness();
+      h.once[step] = async (real) => {
+        const done = await real();
+        await h.release();
+        return done;
+      };
+      expect(await h.start(), step).toMatchObject({ outcome: 'incomplete', reason: 'reservation-incomplete' });
+      expect(h.count('createRun'), step).toBe(0);
+      expect(await h.start(), step).toEqual(STARTED);
+      expect([h.count('createRun'), await h.held(), await h.openKeys()], step).toEqual([1, [ATTEMPT_ID], []]);
+    }
+  });
+
+  it('refuses non-conductor branches and branches held by live runs', async () => {
+    const live = { ...STOPPED_RUN, runId: OTHER_RUN_ID, workOrderId: 'wo-other-1', attemptIds: ['attempt-live-1'] };
+    const h = await harness({ runs: [STOPPED_RUN, live] });
+    expect(await h.start({ resume: { ...RESUME, fromBranch: 'feature/not-conductor' } }))
+      .toEqual({ outcome: 'refused', reason: 'branch-not-conductor' });
+    expect(await h.start()).toEqual({ outcome: 'refused', reason: 'branch-held' });
+    expect(h.count('reserve')).toBe(0);
+    expect(await h.entries()).toEqual([]);
+  });
+
+  it('releases slot and closes intent on head-mismatch or worktree-dirty and returns journal-unknown if closing append throws', async () => {
+    for (const [reason, refusal] of [
+      ['head-mismatch', 'head-mismatch'], ['worktree-dirty', 'worktree-dirty'], ['branch-checked-out', 'branch-held'],
+    ] as const) {
+      const clean = await harness();
+      clean.once.checkout = answer({ outcome: 'refused', reason });
+      expect(await clean.start(), reason).toEqual({ outcome: 'refused', reason: refusal });
+      expect(await clean.held(), reason).toEqual([]);
+      expect((await clean.entries()).at(-1), reason).toMatchObject({ outcome: 'refused', reasonCode: refusal });
+
+      // The same when the slot was left by a call that died before its intent.
+      const reused = await harness();
+      reused.once.intent = fail;
+      await reused.start();
+      reused.once.checkout = answer({ outcome: 'refused', reason });
+      expect(await reused.start(), reason).toEqual({ outcome: 'refused', reason: refusal });
+      expect([await reused.held(), await reused.openKeys(), reused.count('reserve')], reason).toEqual([[], [], 1]);
+
+      const throwing = await harness();
+      throwing.once.checkout = answer({ outcome: 'refused', reason });
+      throwing.once.close = fail;
+      expect(await throwing.start(), reason).toEqual(incomplete('worktree', 'journal-unknown'));
+      expect(await throwing.held(), reason).toEqual([]);
+      expect(await throwing.openKeys(), reason).toEqual([resumeKey(0)]);
+      // The retry reserved the slot itself, so it may release it and close the intent.
+      throwing.once.checkout = answer({ outcome: 'refused', reason });
+      expect(await throwing.start(), reason).toEqual({ outcome: 'refused', reason: refusal });
+      expect(await throwing.held(), reason).toEqual([]);
+      expect(await throwing.openKeys(), reason).toEqual([]);
+    }
+  });
+
+  it('closes the intent and stops the run when the work order closes while the run is recorded', async () => {
+    const h = await harness();
+    h.once.createRun = async (real) => {
+      h.state.workOrder = { ...WORK_ORDER, state: 'stopped' };
+      return await real();
+    };
+    expect(await h.start()).toEqual({ outcome: 'refused', reason: 'work-order-not-open' });
+    expect(await h.held()).toEqual([]);
+    expect((await h.entries()).at(-1)).toMatchObject({ outcome: 'refused', reasonCode: 'work-order-not-open' });
+    // The stopped run is never answered as `started`.
+    expect(await h.start()).toEqual(CONFLICT);
+  });
+
+  it('keeps the slot and the intent on a host without a clone and starts once the clone is there', async () => {
+    const h = await harness();
+    const { clones } = h.state;
+    h.state.clones = {};
+    expect(await h.start()).toEqual(incomplete('worktree', 'no-clone-on-host'));
+    expect(await h.held()).toEqual([ATTEMPT_ID]);
+    expect(await h.openKeys()).toEqual([resumeKey(0)]);
+    h.state.clones = clones;
+    expect(await h.start()).toEqual(STARTED);
+    expect(h.count('reserve')).toBe(1);
+  });
+
+  it('returns incomplete journal-unknown or worktree-unknown when journal or checkout fails', async () => {
+    for (const step of ['getRun', 'forRun', 'forKey'] as const) {
+      const unreadable = await harness();
+      unreadable.once[step] = fail;
+      expect(await unreadable.start(), step).toEqual(incomplete('reserve', 'journal-unknown'));
+      expect(unreadable.count('reserve'), step).toBe(0);
+      expect(await unreadable.entries(), step).toEqual([]);
+    }
+
+    const unwired = await harness({ without: 'append' });
+    expect(await unwired.start()).toEqual(incomplete('reserve', 'journal-unknown'));
+    expect(unwired.count('reserve')).toBe(0);
+
+    const noCapacity = await harness();
+    noCapacity.once.reserve = answer({ outcome: 'no-capacity' });
+    expect(await noCapacity.start()).toEqual({ outcome: 'no-capacity' });
+    expect(await noCapacity.entries()).toEqual([]);
+    expect(await noCapacity.start()).toEqual(STARTED);
+    expect(await noCapacity.entries()).toHaveLength(2);
+
+    for (const checkout of [undefined, fail, answer({ outcome: 'unknown' })]) {
+      const failing = await harness(checkout === undefined ? { without: 'checkout' } : {});
+      failing.once.checkout = checkout;
+      expect(await failing.start()).toEqual(incomplete('worktree', 'worktree-unknown'));
+      expect(await failing.openKeys()).toEqual([resumeKey(0)]);
     }
   });
 });
