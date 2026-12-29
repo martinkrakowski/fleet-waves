@@ -1036,6 +1036,7 @@ export function composeSentinelRun(
           role: chain.role,
           steps: chain.steps,
           usable: chain.usable,
+          inactive: chain.usable > 0 ? Math.max(0, chain.steps - chain.usable - chain.unavailable.length) : 0,
           unavailable: chain.unavailable.map((entry) => ({ seatId: entry.seatId, reason: entry.reason })),
         }));
   };
@@ -1448,7 +1449,11 @@ async function runDoctor(
     // A check blind for N runs in a row is a failure of kind `probe-unavailable` for the doctor (suggest-only).
     // A failing INV23 raises its own item per finding (`raiseJobItems`), which a diagnosis would only repeat.
     // One that is unknown although every reachable host answered only has hosts the list marks as unreachable: no fault to diagnose.
-    const diagnosable = (results ?? []).filter((r) => r.id !== 'INV23' || (r.verdict !== 'fail' && !r.evidence.includes('hostsUnread=0')));
+    const diagnosable = (results ?? []).filter(
+      (r) =>
+        (r.id !== 'INV23' || (r.verdict !== 'fail' && !r.evidence.includes('hostsUnread=0'))) &&
+        !(r.id === 'INV21' && r.verdict === 'unknown'),
+    );
     const doctorResults = withBlindFailures(diagnosable, blind);
     const failed = doctorResults.some((r) => r.verdict === 'fail');
     // An active advisory recovers only through later passes, so its check is sent also when it is `ok`. An
