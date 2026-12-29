@@ -303,11 +303,20 @@ describe('OwnerAlertStateFileAdapter', () => {
     const alertsDir = path.dirname(storePath(dir));
     await fs.mkdir(alertsDir, { recursive: true });
     await fs.chmod(alertsDir, 0o500);
+    const realOpen = fs.open.bind(fs);
+    // Root bypasses the mode bits, so refuse the temp-file create explicitly.
+    const openSpy = vi.spyOn(fs, 'open').mockImplementation(async (target, ...rest) => {
+      if (typeof target === 'string' && target.startsWith(alertsDir) && target.endsWith('.tmp')) {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      }
+      return realOpen(target, ...rest);
+    });
 
     try {
       expect(await adapter.save(0, fresh)).toEqual({ outcome: 'write-failed', reason: 'io-error' });
       await expect(fs.stat(storePath(dir))).rejects.toThrow();
     } finally {
+      openSpy.mockRestore();
       await fs.chmod(alertsDir, 0o700);
     }
   });
