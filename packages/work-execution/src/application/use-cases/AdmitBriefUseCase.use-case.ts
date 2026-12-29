@@ -367,7 +367,14 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       return unknown('store-unreadable');
     }
     if (found.status === 'found' && found.record.verdict !== 'unknown') {
-      if (found.record.verdict !== 'ready' || !(await this.storedReadyRefused(request, seen))) {
+      if (found.record.verdict !== 'ready') {
+        return stored(found.record);
+      }
+      const recheck = await this.storedReadyRecheck(request, seen);
+      if (recheck === 'unknown') {
+        return Object.freeze({ ...unknown('check-unknown'), digest, base: request.baseCommit });
+      }
+      if (recheck === 'ready') {
         return stored(found.record);
       }
       const decision = await this.decide(request, seen);
@@ -386,10 +393,13 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
   }
 
   /** A stored ready record is rechecked against merged history before it is returned. */
-  private async storedReadyRefused(request: AdmitBriefRequest, seen: CommitSeen): Promise<boolean> {
+  private async storedReadyRecheck(
+    request: AdmitBriefRequest,
+    seen: CommitSeen,
+  ): Promise<'ready' | 'refused' | 'unknown'> {
     const id = unitIdOf(request.dispatch);
     if (id === null) {
-      return false;
+      return 'ready';
     }
     let merged: readonly string[] | null = null;
     try {
@@ -398,7 +408,10 @@ export class AdmitBriefUseCase implements AdmitBriefPort {
       merged = null;
     }
     seen.merged = merged;
-    return merged !== null && merged.length > 0;
+    if (merged === null) {
+      return 'unknown';
+    }
+    return merged.length > 0 ? 'refused' : 'ready';
   }
 
   private async keep(record: BriefAdmissionRecord): Promise<AdmitBriefResult> {

@@ -536,6 +536,26 @@ describe('AdmitBriefUseCase work on base', () => {
     ]);
   });
 
+  it('answers unknown when a stored ready record cannot be rechecked', async () => {
+    for (const answer of ['missing', 'unreadable'] as const) {
+      const mergedUnitOrder = vi.fn(async (): Promise<PinnedMergedOrderRead> => ({ status: 'read', order: null }));
+      const read: PinnedCommitReadPort = { ...commitRead(), mergedUnitOrder };
+      const { useCase } = setup({ commitRead: read });
+      expect(await useCase.execute(idOnly)).toMatchObject({ outcome: 'ready', verdict: 'ready', reason: 'admitted' });
+      if (answer === 'missing') {
+        read.mergedUnitOrder = undefined;
+      } else {
+        mergedUnitOrder.mockResolvedValue({ status: 'unreadable' });
+      }
+      expect(await useCase.execute(idOnly)).toMatchObject({
+        outcome: 'unknown',
+        verdict: 'unknown',
+        reason: 'check-unknown',
+        warnings: ['work-on-base-check-unreadable'],
+      });
+    }
+  });
+
   it('keeps the verdict of the done check when it is not ready', async () => {
     for (const verdict of ['needs-owner', 'unknown'] as const) {
       const findTestTitles = vi.fn(async () => ({ status: 'read' as const, titles: [] }));
