@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   initialOwnerAlertStoreState,
@@ -132,6 +132,34 @@ describe('OwnerAlertStateFileAdapter', () => {
 
     expect(await adapter.save(0, fresh)).toEqual({ outcome: 'unreadable', reason: 'corrupt-json' });
     expect(await fs.readFile(storePath(dir), 'utf8')).toBe('{ "schemaVersion": 1,');
+  });
+
+  it('reports an oversized file as too large even when a read returns only a valid prefix', async () => {
+    const adapter = new OwnerAlertStateFileAdapter({ stateDir: dir });
+    const validPrefix = envelope();
+    await writeStoreBytes(dir, validPrefix);
+    const storeFile = storePath(dir);
+    await fs.truncate(storeFile, OWNER_ALERT_STATE_MAX_BYTES + 1);
+    const prefixBytes = Buffer.byteLength(validPrefix, 'utf8');
+    const realOpen = fs.open.bind(fs);
+    const openSpy = vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
+      const handle = await realOpen(...args);
+      if (args[0] !== storeFile) return handle;
+      return {
+        stat: () => handle.stat(),
+        read: (buffer: Buffer, offset: number, length: number, position: number | null) => {
+          if (position !== 0) return Promise.resolve({ bytesRead: 0, buffer });
+          return handle.read(buffer, offset, Math.min(length, prefixBytes), 0);
+        },
+        close: () => handle.close(),
+      } as unknown as Awaited<ReturnType<typeof fs.open>>;
+    });
+    try {
+      expect(await adapter.read()).toEqual({ outcome: 'unreadable', reason: 'file-too-large' });
+      expect(await adapter.save(0, fresh)).toEqual({ outcome: 'unreadable', reason: 'file-too-large' });
+    } finally {
+      openSpy.mockRestore();
+    }
   });
 
   it('refuses an invalid next state or expected revision and leaves the file unchanged', async () => {

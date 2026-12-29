@@ -197,10 +197,16 @@ async function readStoreFile(filePath: string): Promise<DiskRead> {
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) return { kind: 'unreadable', reason: 'io-error' };
+    if (stat.size > OWNER_ALERT_STATE_MAX_BYTES) return { kind: 'unreadable', reason: 'file-too-large' };
     const buffer = Buffer.alloc(OWNER_ALERT_STATE_MAX_BYTES + 1);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    if (bytesRead > OWNER_ALERT_STATE_MAX_BYTES) return { kind: 'unreadable', reason: 'file-too-large' };
-    return parseStoreBytes(buffer.subarray(0, bytesRead));
+    let total = 0;
+    while (total < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, total, buffer.length - total, total);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > OWNER_ALERT_STATE_MAX_BYTES) return { kind: 'unreadable', reason: 'file-too-large' };
+    return parseStoreBytes(buffer.subarray(0, total));
   } catch {
     return { kind: 'unreadable', reason: 'io-error' };
   } finally {
