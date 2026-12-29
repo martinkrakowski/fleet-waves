@@ -11,6 +11,8 @@ export * from "./ObservationPublicationPort.out-port.js";
 export * from "./OrchestratorRequestJournalPort.out-port.js";
 export * from "./OrchestratorRequestRepositoryPort.out-port.js";
 export * from "./OrchestratorSessionRepositoryPort.out-port.js";
+export * from "./OwnerAlertSignalPort.out-port.js";
+export * from "./OwnerAlertStatePort.out-port.js";
 export * from "./OwnerItemRepositoryPort.out-port.js";
 export * from "./OwnerNotificationDeliveryPort.out-port.js";
 export * from "./OwnerQuestionRepositoryPort.out-port.js";

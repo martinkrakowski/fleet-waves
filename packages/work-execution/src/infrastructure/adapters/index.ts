@@ -164,6 +164,7 @@ export * from "./OrphanPullRequestNoticeAdapter.adapter.js";
 export * from "./OtlpHttpRunTelemetryAdapter.adapter.js";
 export * from "./OtlpHttpTransport.helper.js";
 export * from "./OtlpJsonEncoder.helper.js";
+export * from "./OwnerAlertNtfyAdapter.adapter.js";
 export * from "./OwnerDecisionAdapter.adapter.js";
 export * from "./OwnerItemsReadAdapter.adapter.js";
 export * from "./OwnerItemsWriteAdapter.adapter.js";
