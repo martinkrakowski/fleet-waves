@@ -61,6 +61,7 @@ export type OrchestratorTickDropReason =
   | 'scratch-missing'
   | 'executor-unavailable'
   | 'worktree-root-missing'
+  | 'worktrees-on-another-host'
   | 'port-missing'
   | 'scratch-prepare-failed'
   | 'model-refused';
@@ -152,31 +153,9 @@ function droppedNote(seatId: string, reason: OrchestratorTickDropReason): Orches
   return { kind: 'seat-dropped', seatId, reason };
 }
 
-interface HostLocation {
-  readonly hostName: string;
-  readonly hostSpec: HostSection;
-  readonly worktreeRoot: string;
-}
-
-/**
- * An agy host with a `worktreeHost` uses that host's root and executor, as the
- * lane-runner candidates use that host's root: the scratch worktree and the
- * model run on the filesystem that owns it, never across a path that names
- * another host's directory.
- */
-function hostLocationOf(
-  installation: FleetInstallation | undefined,
-  hostName: string,
-): HostLocation | null {
-  const host = installation?.hosts?.[hostName];
-  if (host === undefined) return null;
-  const homeName = host.runner?.kind === 'agy' ? host.runner.worktreeHost : undefined;
-  const effectiveName = homeName ?? hostName;
-  const home = effectiveName === hostName ? host : installation?.hosts?.[effectiveName];
-  if (home?.runner === undefined) return null;
-  const root = home.worktreeRoot?.trim();
-  if (root === undefined || root === '') return null;
-  return { hostName: effectiveName, hostSpec: home, worktreeRoot: root };
+/** Whether this host keeps the worktrees of its lanes on another host. */
+function keepsWorktreesElsewhere(host: HostSection): boolean {
+  return host.runner?.kind === 'agy' && host.runner.worktreeHost !== undefined;
 }
 
 function opencodePortOf(spec: HostSection): number | null {
@@ -210,23 +189,29 @@ function candidateFor(
   if (scratch === undefined || scratch.host.trim() === '' || scratch.cloneDir.trim() === '') {
     return { candidate: null, note: droppedNote(seatId, 'scratch-missing') };
   }
-  const location = hostLocationOf(runtime.installation, scratch.host);
-  if (location === null) {
+  const hostSpec = runtime.installation?.hosts?.[scratch.host];
+  const worktreeRoot = hostSpec?.worktreeRoot?.trim();
+  if (hostSpec?.runner === undefined || worktreeRoot === undefined || worktreeRoot === '') {
     return { candidate: null, note: droppedNote(seatId, 'worktree-root-missing') };
   }
-  const resolved = runtime.executorForHostName(location.hostName);
+  // The model runs on the host the policy names and on no other. A host that keeps its worktrees
+  // elsewhere cannot see the scratch folder, so its seat is unusable here. It never moves to the other host.
+  if (keepsWorktreesElsewhere(hostSpec)) {
+    return { candidate: null, note: droppedNote(seatId, 'worktrees-on-another-host') };
+  }
+  const resolved = runtime.executorForHostName(scratch.host);
   if (!resolved.ok) return { candidate: null, note: droppedNote(seatId, 'executor-unavailable') };
-  if (tool === 'opencode' && opencodePortOf(location.hostSpec) === null) {
+  if (tool === 'opencode' && opencodePortOf(hostSpec) === null) {
     return { candidate: null, note: droppedNote(seatId, 'port-missing') };
   }
   return {
     candidate: {
       seat,
       tool,
-      hostName: location.hostName,
+      hostName: scratch.host,
       cloneDir: scratch.cloneDir,
-      worktreeRoot: location.worktreeRoot,
-      hostSpec: location.hostSpec,
+      worktreeRoot,
+      hostSpec,
       executor: resolved.executor,
     },
     note: null,

@@ -109,7 +109,7 @@ function installationOf(): FleetInstallation {
         sshAlias: 'agy-a',
         worktreeRoot: '/srv/agy-own/worktrees',
         roles: ['lane-runner'],
-        runner: { kind: 'agy', port: 4096, agyMode: 'edit-only', worktreeHost: 'host-wt' },
+        runner: { kind: 'agy', port: 4096, agyMode: 'edit-only' },
       },
       'host-wt': {
         transport: 'local',
@@ -251,8 +251,8 @@ describe('orchestrator tick wiring', () => {
     expect(scratchCalls).toHaveLength(1);
     expect(built?.seats[0]?.executor).toBe(executors.get('host-a'));
     expect(built?.seats[0]?.modelExecutor).toBeInstanceOf(LocalExecutor);
-    expect(built?.seats[1]?.executor).toBe(executors.get('host-wt'));
-    expect(built?.seats[1]?.modelExecutor).toBe(executors.get('host-wt'));
+    expect(built?.seats[1]?.executor).toBe(executors.get('host-agy'));
+    expect(built?.seats[1]?.modelExecutor).toBe(executors.get('host-agy'));
 
     await built!.seats[1]!.adapter.ask({
       tickId: ULID,
@@ -261,7 +261,7 @@ describe('orchestrator tick wiring', () => {
       timeoutMs: 600_000,
     });
     expect(
-      executors.get('host-wt')?.calls.some((argv) =>
+      executors.get('host-agy')?.calls.some((argv) =>
         argv.some((part) => part.includes('agy-run')),
       ),
     ).toBe(true);
@@ -378,7 +378,7 @@ describe('orchestrator tick wiring', () => {
 
   it('shares the tick deadline between the usable seats', async () => {
     const { runtime, fails } = harnessOf();
-    fails.add('host-wt');
+    fails.add('host-agy');
     const built = await buildOrchestratorTick(runtime, {
       policy: policyOf({ chain: ['seat-opencode', 'seat-agy', 'seat-opencode-two'] }),
       expectedRepository: REPO_URL,
@@ -417,7 +417,7 @@ describe('orchestrator tick wiring', () => {
     // The model is asked: the run starts instead of timing out before it does.
     expect(result).toMatchObject({ kind: 'unavailable', reason: 'empty' });
     expect(
-      executors.get('host-wt')?.calls.some((argv) => argv.some((part) => part.includes('agy-run'))),
+      executors.get('host-agy')?.calls.some((argv) => argv.some((part) => part.includes('agy-run'))),
     ).toBe(true);
   });
 
@@ -437,16 +437,32 @@ describe('orchestrator tick wiring', () => {
     );
   });
 
-  it('takes the worktree root of an agy host from its worktree host', async () => {
+  it('drops an agy seat whose host keeps its worktrees on another host and runs nothing anywhere', async () => {
+    const installation = installationOf() as unknown as {
+      hosts: Record<string, { runner: Record<string, unknown> }>;
+    };
+    installation.hosts['host-agy'].runner.worktreeHost = 'host-wt';
+    const { runtime, executors } = harnessOf({ installation: installation as never });
+    const built = await buildOrchestratorTick(runtime, {
+      policy: policyOf({ chain: ['seat-agy', 'seat-opencode'] }),
+      expectedRepository: REPO_URL,
+    });
+    expect(built?.notes).toEqual([
+      { kind: 'seat-dropped', seatId: 'seat-agy', reason: 'worktrees-on-another-host' },
+    ]);
+    expect(built?.seats.map((seat) => seat.seatId)).toEqual(['seat-opencode']);
+    expect([...executors.keys()]).toEqual(['host-a']);
+  });
+
+  it('runs an agy seat in the worktree root of its own host', async () => {
     const { runtime, executors } = harnessOf();
     const built = await buildOrchestratorTick(runtime, {
       policy: policyOf({ chain: ['seat-agy'] }),
       expectedRepository: REPO_URL,
     });
-    expect(built?.seats[0]?.worktreeRoot).toBe('/srv/wt/worktrees');
-    expect(built?.seats[0]?.scratchDir).toBe('/srv/wt/worktrees/orchestrator-scratch/seat-agy');
-    expect(executors.get('host-wt')?.calls.some((argv) => argv.includes('/srv/wt/worktrees'))).toBe(true);
-    expect(executors.get('host-agy')?.calls ?? []).toEqual([]);
+    expect(built?.seats[0]?.hostName).toBe('host-agy');
+    expect(built?.seats[0]?.scratchDir).toBe('/srv/agy-own/worktrees/orchestrator-scratch/seat-agy');
+    expect([...executors.keys()]).toEqual(['host-agy']);
   });
 
   it('does not refresh a scratch worktree while a model lease holds it', async () => {
