@@ -565,15 +565,25 @@ describe('StartLaneRunUseCase salvage-resume execution', () => {
   });
 
   it('names the run whose open intent blocks a resume and starts exactly once after that run is abandoned again', async () => {
-    const h = await harness({ entries: [otherIntent()] });
-    const detail = `start-resume intent open for ${OTHER_RUN_ID}; abandon that run again to close it`;
-    expect(await h.start()).toEqual({ ...CONFLICT, detail });
-    expect(h.count('reserve')).toBe(0);
     const abandon = { runId: OTHER_RUN_ID, attemptId: 'attempt-salvage-other', nowIso: LATER };
-    expect((await h.useCase.abandonStart(abandon)).outcome).toBe('abandoned');
-    expect(await h.start()).toEqual(STARTED);
-    expect(await h.entries(1)).toHaveLength(2);
-    expect(await h.openKeys()).toEqual([]);
+    const detail = `start-resume intent open for ${OTHER_RUN_ID}; abandon that run again to close it`;
+    // Also when that run exists, started by a request with another branch: only its leftover intent is closed.
+    const existing = { ...STOPPED_RUN, runId: OTHER_RUN_ID, attemptIds: [abandon.attemptId], branchName: 'fleet/other' };
+    for (const [runs, answered] of [
+      [[STOPPED_RUN], { outcome: 'abandoned' }],
+      [[STOPPED_RUN, existing], { outcome: 'refused', reason: 'run-exists' }],
+    ] as const) {
+      const ended = journalEntry({ kind: 'conduct', runId: OTHER_RUN_ID, state: 'stopped' });
+      const h = await harness({ runs, entries: [otherIntent(), ended] });
+      expect(await h.start()).toEqual({ ...CONFLICT, detail });
+      expect(h.count('reserve')).toBe(0);
+      const before = await h.run(OTHER_RUN_ID);
+      expect(await h.useCase.abandonStart(abandon)).toMatchObject(answered);
+      expect(await h.run(OTHER_RUN_ID)).toEqual(before);
+      expect(await h.start()).toEqual(STARTED);
+      expect(await h.entries(1)).toHaveLength(2);
+      expect(await h.openKeys()).toEqual([]);
+    }
   });
 
   it('refuses non-conductor branches and branches held by live runs', async () => {

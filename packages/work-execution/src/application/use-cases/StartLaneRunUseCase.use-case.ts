@@ -2514,9 +2514,12 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     }
     // A run exists: the start completed (or another driver completed it);
     // stop the run instead. The worktree and the brief stay (D15: nothing
-    // removes a worktree; the reaper reports it under its kinds).
+    // removes a worktree; the reaper reports it under its kinds). No start of
+    // this run can still use an open intent, and one left by a request with
+    // another branch or head has no other way out, so they are closed here.
     const run = await deps.runRepo.get(read.runId);
     if (run !== null) {
+      await this.closeOpenStartResumeIntents(read.runId, read.nowIso);
       return { outcome: 'refused', reason: 'run-exists' };
     }
     const attemptRead = await this.readAttempt(read.attemptId);
