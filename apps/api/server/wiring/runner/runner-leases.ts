@@ -74,11 +74,16 @@ export interface LeaseSpec {
   readonly trailing: readonly TrailingFrame[];
   /** Dropped when no runner took it within this time; at most, and by default, MAX_QUEUE_AGE_MS. */
   readonly maxQueueAgeMs?: number;
+  /**
+   * When what the job belongs to was created, as the caller has it on record. Only a job whose record is younger than
+   * the loss of a memory is queued while the store is `recovered`; without a time nothing is assumed.
+   */
+  readonly createdAt?: number;
 }
 
 export type EnqueueResult =
   | { readonly ok: true }
-  | { readonly ok: false; readonly reason: "invalid" | "queue-full" | "duplicate" | "stale-epoch" | "cancelled" };
+  | { readonly ok: false; readonly reason: "invalid" | "queue-full" | "duplicate" | "stale-epoch" | "cancelled" | "recovering" };
 
 export type BatchFrame =
   | { readonly kind: "renew"; readonly frame: LeaseRenewFrame }
@@ -356,12 +361,22 @@ export class LeaseStore {
   }
 
   /**
-   * Whether what happened before the restart may be unknown, because an unreadable memory was set aside.
-   * No job is queued then and a missing result reads `unknown`. It ends once everything from before would
-   * have been forgotten anyway.
+   * Whether what happened before the restart may be unknown, because an unreadable or missing memory was found.
+   * Only a job that is provably younger than that is queued then, and a missing result reads `unknown`. It ends
+   * once everything from before would have been forgotten anyway.
    */
   get recovered(): boolean {
     return this.now() < this.recoveredUntil;
+  }
+
+  /** Whether the job can have been granted before the memory was lost. Only a creation time after the loss, and not in the future, rules it out. */
+  private mayBeLost({ createdAt }: LeaseSpec): boolean {
+    return this.recovered && !(isSafeNonNegative(createdAt) && createdAt > this.recoveredUntil - JOB_MEMORY_MS && createdAt <= this.now());
+  }
+
+  /** Save everything the store holds now. A refused save is tried again at the next change or pull. */
+  saveNow(): boolean {
+    return this.saveMemory();
   }
 
   /** Load what the memory holds: the grants, the cancels, the results and the late results. Live leases and queued jobs are not kept: their tokens are gone. */
@@ -487,12 +502,12 @@ export class LeaseStore {
     }
     const live = this.live.get(spec.jobId);
     const mark = this.epochMarks.get(spec.jobId);
-    if (this.recovered) {
-      // This very epoch may have been granted before the memory was set aside.
-      return { ok: false, reason: "stale-epoch" };
-    }
     if (spec.epoch <= Math.max(live?.epoch ?? -1, mark?.epoch ?? -1)) {
       return { ok: false, reason: "stale-epoch" };
+    }
+    if (this.mayBeLost(spec)) {
+      // This very epoch may have been granted before the memory was lost.
+      return { ok: false, reason: "recovering" };
     }
     if (this.cancelled.size >= MAX_CANCELLED_JOBS || (mark === undefined && this.epochMarks.size >= MAX_EPOCH_MARKS)) {
       return { ok: false, reason: "queue-full" };
