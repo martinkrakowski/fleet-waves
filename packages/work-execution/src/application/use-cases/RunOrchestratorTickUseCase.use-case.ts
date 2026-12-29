@@ -15,6 +15,7 @@ import {
   type OrchestratorVerdict,
 } from '../../domain/orchestrator-policy.js';
 import {
+  MAX_ORCHESTRATOR_REASON_LENGTH,
   parseOrchestratorProposals,
   type OrchestratorProposal,
   type OrchestratorProposalJsonDecoder,
@@ -130,6 +131,11 @@ const DEFAULT_APPEND_TIMEOUT_MS = 10_000;
 const JOURNAL_LIST_LIMIT = 64;
 const MILLISECONDS_PER_MINUTE = 60_000;
 const EMPTY: readonly never[] = Object.freeze([]);
+/** A longer timer would fire at once. */
+const MAX_TIMER_MS = 2_147_483_647;
+/** What a proposal text becomes when its redacted form is not usable. */
+const WITHHELD_TEXT = '[redacted]';
+const PROPOSAL_TEXT_MAX_BYTES = 800;
 
 function isPositiveInt(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) > 0;
@@ -280,7 +286,7 @@ async function boundedCall<T>(timeoutMs: number, call: () => Promise<T>): Promis
   pending.catch(() => undefined);
   let timer: ReturnType<typeof setTimeout> | undefined;
   const bounded = new Promise<BoundedOutcome<T>>((resolve) => {
-    timer = setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs);
+    timer = setTimeout(() => resolve({ kind: 'timeout' }), Math.min(timeoutMs, MAX_TIMER_MS));
   });
   try {
     const outcome = await Promise.race([
@@ -557,6 +563,20 @@ function composeReasoning(
   return combined;
 }
 
+/** One free text of a proposal, redacted and still a line within the bound of a proposal text. */
+function redactProposalText(text: string, redact: OrchestratorTextRedactor): string {
+  const redacted = redactText(text, PROPOSAL_TEXT_MAX_BYTES, redact)?.trim() ?? '';
+  return redacted === '' || redacted.length > MAX_ORCHESTRATOR_REASON_LENGTH ? WITHHELD_TEXT : redacted;
+}
+
+/** The proposal as it is recorded: its ids stay, its free texts are redacted. */
+function redactProposal(proposal: OrchestratorProposal, redact: OrchestratorTextRedactor): OrchestratorProposal {
+  const reason = redactProposalText(proposal.reason, redact);
+  return proposal.kind === 'escalateToOwner'
+    ? { ...proposal, reason, text: redactProposalText(proposal.text, redact) }
+    : { ...proposal, reason };
+}
+
 function decideAnswer(
   base: ReadyTickBase,
   answer: OrchestratorModelAnswer,
@@ -598,7 +618,7 @@ function decideAnswer(
     reasoning,
     attention: EMPTY,
     seatId,
-    proposals: parsed.proposals,
+    proposals: parsed.proposals.map((proposal) => redactProposal(proposal, deps.redact)),
     verdicts: policy.verdicts,
     usage,
   };
@@ -682,15 +702,34 @@ async function appendRecord(
   base: TickBase,
   decision: TickDecision,
   deps: RunOrchestratorTickDependencies,
-): Promise<'written' | 'failed'> {
+): Promise<'written' | 'refused' | 'failed'> {
   const answer = await boundedCall(
     appendTimeoutMsOf(deps),
     () => deps.journal.append(recordOf(base, decision)),
   );
   if (!answer.ok || answer.value?.ok !== true) {
-    return 'failed';
+    return answer.ok && answer.value?.ok === false && answer.value.reason === 'invalid-record' ? 'refused' : 'failed';
   }
   return 'written';
+}
+
+/**
+ * Records the tick. A journal that refuses the record has certainly written
+ * nothing, so a short failed record without any model text takes its place.
+ * After any other failure the write is uncertain and is not repeated.
+ */
+async function recordTick(
+  base: TickBase,
+  decision: TickDecision,
+  deps: RunOrchestratorTickDependencies,
+): Promise<RunOrchestratorTickResult> {
+  const first = await appendRecord(base, decision, deps);
+  if (first !== 'refused') {
+    return resultOf(base, decision, first);
+  }
+  const replacement = failedDecision('failed-record-refused', null, decision.usage, decision.attention);
+  const second = await appendRecord(base, replacement, deps);
+  return resultOf(base, replacement, second === 'written' ? 'written' : 'failed');
 }
 
 function resultOf(
@@ -749,7 +788,6 @@ export class RunOrchestratorTickUseCase implements RunOrchestratorTickPort {
         attention: withStaleAttention(base, EMPTY),
       };
     }
-    const journal = await appendRecord(base, decision, deps);
-    return resultOf(base, decision, journal);
+    return recordTick(base, decision, deps);
   }
 }

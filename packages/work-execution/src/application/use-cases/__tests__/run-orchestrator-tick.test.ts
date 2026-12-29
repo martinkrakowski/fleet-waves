@@ -21,6 +21,7 @@ import {
 } from '../../../domain/orchestrator-proposal.js';
 import { redactOrchestratorText } from '../../../domain/orchestrator-redaction.js';
 import { ORCHESTRATOR_TICK_PROMPT } from '../../../domain/orchestrator-tick-prompt.js';
+import { FileOrchestratorTickJournalAdapter } from '../../../infrastructure/adapters/FileOrchestratorTickJournalAdapter.adapter.js';
 import type {
   OrchestratorModelPort,
   OrchestratorModelResult,
@@ -637,24 +638,30 @@ describe('RunOrchestratorTickUseCase', () => {
   });
 
   it('returns a failed journal append instead of throwing', async () => {
-    for (const write of [
-      { ok: false, reason: 'io' },
-      { ok: false, reason: 'invalid-record' },
-    ] as const) {
-      const h = harness({ appendResult: write });
-      const result = await h.useCase.execute({ mode: 'shadow', input: passInput() });
-      expect(result, write.reason).toEqual({
-        tickId: TICK_ID,
-        outcome: 'proposed',
-        journal: 'failed',
-        attention: [],
-        seatId: SEAT_A,
-        proposals: 1,
-        accepted: 1,
-        costUsd: COST_USD,
-      });
-      expect(h.appendCalls, write.reason).toBe(1);
-    }
+    const io = harness({ appendResult: { ok: false, reason: 'io' } });
+    expect(await io.useCase.execute({ mode: 'shadow', input: passInput() })).toEqual({
+      tickId: TICK_ID,
+      outcome: 'proposed',
+      journal: 'failed',
+      attention: [],
+      seatId: SEAT_A,
+      proposals: 1,
+      accepted: 1,
+      costUsd: COST_USD,
+    });
+    expect(io.appendCalls).toBe(1);
+    const refusing = harness({ appendResult: { ok: false, reason: 'invalid-record' } });
+    expect(await refusing.useCase.execute({ mode: 'shadow', input: passInput() })).toEqual({
+      tickId: TICK_ID,
+      outcome: 'failed',
+      journal: 'failed',
+      attention: [],
+      seatId: null,
+      proposals: 0,
+      accepted: 0,
+      costUsd: COST_USD,
+    });
+    expect(refusing.appendCalls).toBe(2);
     const throwing = harness({ appendThrows: true });
     const result = await throwing.useCase.execute({ mode: 'shadow', input: passInput() });
     expect(result.journal).toBe('failed');
@@ -834,6 +841,7 @@ describe('RunOrchestratorTickUseCase', () => {
       [journalRecord({ outcome: 'failed' })],
       [journalRecord({ outcome: 'model-unavailable' })],
       [journalRecord({ outcome: 'unparseable' })],
+      [journalRecord({ outcome: 'failed' }), journalRecord({ outcome: 'proposed' })],
       [],
       [old],
       [otherHash],
@@ -1187,5 +1195,61 @@ describe('RunOrchestratorTickUseCase', () => {
     expect(result.outcome).toBe('no-op');
     expect(setup.records[0].reasoning).toContain('watch~next: x');
     expect(performance.now() - startedMs).toBeLessThan(2_000);
+  });
+
+  it('redacts the free texts of a proposal so that the real journal accepts the record', async () => {
+    const sample = ['AKIA', '0123456789ABCDEF'].join('');
+    const journal = new FileOrchestratorTickJournalAdapter();
+    const setup = harness({
+      overrides: { journal },
+      models: (calls) => [
+        fakeModel(SEAT_A, () => answered(SEAT_A, answer('Two proposals.', keyed({
+          dispatch: [{ lane: 'lane-ot-a', reason: `start it with ${sample}` }],
+          escalate_to_owner: [{ text: `look at ${sample}`, reason: 'needs a decision' }],
+        }))), calls),
+      ],
+    });
+
+    const result = await setup.useCase.execute({ mode: 'shadow', input: passInput() });
+
+    expect(result).toMatchObject({ outcome: 'proposed', journal: 'written', proposals: 2 });
+    const [stored] = await journal.list({ limit: 1 });
+    expect(JSON.stringify(stored)).not.toContain(sample);
+    expect(stored.proposals[0]).toMatchObject({ kind: 'dispatch', lane: 'lane-ot-a' });
+    expect(stored.proposals[0].reason).toMatch(/^start it with \[redacted/);
+    expect(stored.proposals[1]).toMatchObject({ kind: 'escalateToOwner', reason: 'needs a decision' });
+  });
+
+  it('records a short failed tick when the real journal refuses the record', async () => {
+    const journal = new FileOrchestratorTickJournalAdapter();
+    const setup = harness({
+      overrides: { journal },
+      models: (calls) => [
+        fakeModel(SEAT_A, () => answered(SEAT_A, answer(['xAKIA', '0123456789ABCDEF'].join(''), keyed())), calls),
+      ],
+    });
+
+    const result = await setup.useCase.execute({ mode: 'shadow', input: passInput() });
+
+    expect(result).toMatchObject({ outcome: 'failed', journal: 'written', proposals: 0, seatId: null });
+    const stored = await journal.list({ limit: 5 });
+    expect(stored).toHaveLength(1);
+    expect(stored[0]).toMatchObject({ outcome: 'failed', reasoning: 'failed-record-refused', proposals: [] });
+  });
+
+  it('waits for the model when a timeout is longer than a timer can be', async () => {
+    const setup = harness({
+      overrides: { modelTimeoutMs: 2 ** 40, tickDeadlineMs: 2 ** 40, appendTimeoutMs: 2 ** 40 },
+      models: (calls) => [
+        fakeModel(SEAT_A, async () => {
+          await new Promise((resolve) => { setTimeout(resolve, 20); });
+          return answered(SEAT_A, answer('Slow but fine.', keyed()));
+        }, calls),
+      ],
+    });
+
+    const result = await setup.useCase.execute({ mode: 'shadow', input: passInput() });
+
+    expect(result).toMatchObject({ outcome: 'no-op', journal: 'written' });
   });
 });
