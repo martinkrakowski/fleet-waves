@@ -24,6 +24,8 @@ import { LaneRunJournalAdapter } from '../../../../infrastructure/adapters/LaneR
 import { LaneRunRepositoryAdapter } from '../../../../infrastructure/adapters/LaneRunRepositoryAdapter.adapter.js';
 import { AdvanceLaneRunUseCase } from '../../AdvanceLaneRunUseCase.use-case.js';
 import type { AdvanceLaneRunDependencies } from '../../AdvanceLaneRunUseCase.use-case.js';
+import { DispatchAttemptUseCase } from '../../DispatchAttemptUseCase.use-case.js';
+import type { DispatchAttemptRequest } from '../../../ports/in/DispatchAttemptPort.in-port.js';
 import { PrepareFixAttemptUseCase } from '../../PrepareFixAttemptUseCase.use-case.js';
 import { simpleDeterministicHexDigest } from '../../PrepareBriefPackageUseCase.use-case.js';
 import type { PrepareFixAttemptRequest } from '../../../ports/in/PrepareFixAttemptPort.in-port.js';
@@ -163,6 +165,8 @@ interface HarnessOptions {
   readonly mode: 'seat-failed' | 'fixing';
   /** The free-seat bar's answer per role; a seat turned off only for fixes bars the fix chain alone. */
   readonly barForFix?: readonly string[];
+  /** Wire the real dispatch use case with in-memory ports instead of the refusing fake. */
+  readonly realDispatch?: boolean;
 }
 
 async function makeHarness(options: HarnessOptions) {
@@ -219,7 +223,45 @@ async function makeHarness(options: HarnessOptions) {
   const fixRequests: PrepareFixAttemptRequest[] = [];
   const briefRequests: { readonly proseMarkdown?: string }[] = [];
   const barRoles: SeatBarRole[] = [];
+  const dispatchInspections: { worktreePath: string; baseCommit: string }[] = [];
+  const startedAttempts: string[] = [];
   const prepareFix = new PrepareFixAttemptUseCase({ attemptRepo });
+  const realDispatch = new DispatchAttemptUseCase({
+    workOrderRepo: { findWorkOrderById: async (id: string) => (id === WORK_ORDER.id ? WORK_ORDER : null) },
+    attemptRepo,
+    journal: executionJournal,
+    workspace: {
+      inspectWorktree: async (request: { worktreePath: string; baseCommit: string }) => {
+        dispatchInspections.push({ worktreePath: request.worktreePath, baseCommit: request.baseCommit });
+        return {
+          worktreePath: request.worktreePath,
+          checkedOutCommit: RESUMED_HEAD,
+          matchesBaseCommit: request.baseCommit === RESUMED_HEAD,
+          uncommittedPaths: [],
+          untrackedPaths: [],
+          residueFromEarlierAttempts: [],
+          missingExpectedArtifacts: [],
+        };
+      },
+      readWorktreeFile: async (_worktreePath: string, relativePath: string) =>
+        relativePath.endsWith('-manifest.json') ? MANIFEST : RESUMED_PROSE,
+    },
+    runner: {
+      describeRunner: () => ({
+        kind: 'opencode' as const, hostName: 'lane-host-example', host: null,
+        remotePort: 4166, agent: null, model: null, variant: null,
+      }),
+      describeCapabilities: () => ({
+        filesystemScope: 'scoped-worktree' as const, networkEgressRestricted: true,
+        cpuAndMemoryLimited: true, processTreeTermination: true,
+        authoritativeCompletion: true, artifactPersistence: true,
+      }),
+      startSession: async (request: { attemptId: string }) => {
+        startedAttempts.push(request.attemptId);
+        return { outcome: 'started' as const, sessionId: 'session-' + request.attemptId };
+      },
+    },
+  } as never);
 
   const deps: AdvanceLaneRunDependencies = {
     runRepo,
@@ -286,20 +328,22 @@ async function makeHarness(options: HarnessOptions) {
         throw new Error('no preview in these tests');
       },
     },
-    dispatchAttempt: {
-      // A start the runner refuses: the attempt is saved cancelled with its stop reason.
-      dispatchAttempt: async (request) => {
-        const latest = (await attemptRepo.findAttemptById(request.attemptId)) as AttemptRecord;
-        await attemptRepo.saveAttempt({
-          ...latest,
-          revision: (latest.revision ?? 0) + 1,
-          state: 'cancelled',
-          outcome: 'stopped',
-          stopReason: 'rate-limited',
-        });
-        return { outcome: 'refused', reason: 'runner refused the start' };
-      },
-    },
+    dispatchAttempt: options.realDispatch
+      ? realDispatch
+      : {
+          // A start the runner refuses: the attempt is saved cancelled with its stop reason.
+          dispatchAttempt: async (request) => {
+            const latest = (await attemptRepo.findAttemptById(request.attemptId)) as AttemptRecord;
+            await attemptRepo.saveAttempt({
+              ...latest,
+              revision: (latest.revision ?? 0) + 1,
+              state: 'cancelled',
+              outcome: 'stopped',
+              stopReason: 'rate-limited',
+            });
+            return { outcome: 'refused', reason: 'runner refused the start' };
+          },
+        },
     ...(options.barForFix === undefined
       ? {}
       : {
@@ -337,7 +381,10 @@ async function makeHarness(options: HarnessOptions) {
     });
   };
 
-  return { deps, advance, runRecord, latestSavedAttempt, admit, fixRequests, briefRequests, barRoles };
+  return {
+    deps, resumed: attempt, advance, runRecord, latestSavedAttempt, admit,
+    fixRequests, briefRequests, barRoles, dispatchInspections, startedAttempts,
+  };
 }
 
 describe('the fix seats of a resumed run', () => {
@@ -369,6 +416,7 @@ describe('the fix seats of a resumed run', () => {
       priorAttemptId: 'attempt-resumed',
       seatSelection: { role: 'fix', seatIndex: 1, seatId: FIX_B.id },
     });
+    expect(followUp.resumedFromHead).toBeUndefined();
     expect(harness.briefRequests[0]?.proseMarkdown).toContain(PROSE);
   });
 
@@ -387,5 +435,58 @@ describe('the fix seats of a resumed run', () => {
     expect((await harness.runRecord()).attemptIds).toEqual(['attempt-resumed']);
     expect(harness.fixRequests).toHaveLength(0);
     expect(harness.briefRequests).toHaveLength(0);
+  });
+
+  it('replays a resumed round-0 fix attempt and its pivot through the real DispatchAttemptUseCase', async () => {
+    const seats: readonly Seat[] = [
+      { id: 'fx-replay-a', model: ASSIGNMENT.model, tool: 'opencode' },
+      { id: 'fx-replay-b', model: ASSIGNMENT.model, tool: 'opencode' },
+    ];
+    const harness = await makeHarness({ fix: seats, mode: 'seat-failed', realDispatch: true });
+    const dispatchRequest = (attemptId: string): DispatchAttemptRequest => ({
+      attemptId,
+      workOrderId: WORK_ORDER.id,
+      worktreePath: harness.resumed.worktreePath,
+      briefPackagePath: '.lane/brief.md',
+      briefDigest: DIGEST,
+      baseCommit: BASE_COMMIT,
+      stepLimit: 100,
+      timeLimitSeconds: 2700,
+      nowIso: LATER,
+    });
+    const seeded = (await harness.deps.attemptRepo.findAttemptById(harness.resumed.id)) as AttemptRecord;
+    await harness.deps.attemptRepo.saveAttempt({
+      ...seeded, state: 'intent-recorded', revision: (seeded.revision ?? 0) + 1,
+    });
+    await harness.admit(harness.resumed.id);
+
+    const first = await harness.deps.dispatchAttempt!.dispatchAttempt(dispatchRequest(harness.resumed.id));
+    expect(first).toMatchObject({ outcome: 'started', sessionId: 'session-attempt-resumed' });
+
+    // The first seat fails on the resumed head; the pivot onto the next fix seat dispatches on that same head.
+    const failed = (await harness.deps.attemptRepo.findAttemptById(harness.resumed.id)) as AttemptRecord;
+    await harness.deps.attemptRepo.saveAttempt({
+      ...failed,
+      state: 'cancelled',
+      outcome: 'stopped',
+      stopReason: 'none',
+      revision: (failed.revision ?? 0) + 1,
+    });
+    expect(await harness.advance()).toMatchObject({
+      outcome: 'acted', step: 'prepare', result: 'completed', reasonCode: 'prepared',
+    });
+    const pivot = await harness.latestSavedAttempt();
+    expect(pivot).toMatchObject({
+      kind: 'fix', fixNumber: 2, priorAttemptId: 'attempt-resumed', resumedFromHead: RESUMED_HEAD,
+      seatSelection: { role: 'fix', seatIndex: 1, seatId: 'fx-replay-b' },
+    });
+    await harness.admit(pivot.id);
+    const second = await harness.deps.dispatchAttempt!.dispatchAttempt(dispatchRequest(pivot.id));
+    expect(second).toMatchObject({ outcome: 'started', sessionId: 'session-' + pivot.id });
+    expect(harness.startedAttempts).toEqual(['attempt-resumed', pivot.id]);
+    expect(harness.dispatchInspections).toEqual([
+      { worktreePath: harness.resumed.worktreePath, baseCommit: RESUMED_HEAD },
+      { worktreePath: harness.resumed.worktreePath, baseCommit: RESUMED_HEAD },
+    ]);
   });
 });
