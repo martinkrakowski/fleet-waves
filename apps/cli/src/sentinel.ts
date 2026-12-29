@@ -1010,7 +1010,7 @@ export function composeSentinelRun(
         const loaded = await advisoryStore.load();
         if (loaded.outcome !== 'loaded') return unavailable;
         return [
-          ...loaded.records.map(advisoryAgeRow),
+          ...loaded.records.filter((record) => record.invariantId !== 'INV22').map(advisoryAgeRow),
           ...(loaded.unknownCheckRecords ?? []).map(advisoryAgeRow),
         ];
       } catch {

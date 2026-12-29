@@ -89,6 +89,9 @@ const RUNTIME_ONLY = new Set([
   "FLEET_DOCTOR_IMPLEMENTER_MODELS",
   "FLEET_DOCTOR_MODEL",
   "FLEET_DOCTOR_NTFY_ENDPOINT",
+  "FLEET_DOCTOR_PROJECT_ID",
+  // Address of the owner-alert channel, read once at the alerts CLI boundary (apps/cli/src/alerts.ts); no build or test output depends on it.
+  "FLEET_ALERTS_NTFY_ENDPOINT",
   // Operator probe configuration for `fleet-v2 sentinel invariants` (apps/cli/src/sentinel.ts): read once at the CLI
   // boundary to locate the worktree clone and filesystem; they change no build or test output, so they are not task inputs.
   // The host gate-slot settings `bin/gate-slot` reads, read once when the sentinel is composed (apps/cli/src/sentinel.ts) so the
@@ -220,6 +223,8 @@ const CREDENTIAL = new Set([
   "FLEET_RUNNER_CLIENT_DIGEST_FILE",
   // Path to the ntfy publish token for the Lane Doctor (apps/cli/src/sentinel.ts); never a task input.
   "FLEET_DOCTOR_NTFY_TOKEN_FILE",
+  // Path to the ntfy publish token of the owner alerts (apps/cli/src/alerts.ts); never a task input.
+  "FLEET_ALERTS_NTFY_TOKEN_FILE",
   "AWS_SECRET_ACCESS_KEY",
   "GH_ENTERPRISE_TOKEN",
   "GITHUB_ENTERPRISE_TOKEN",

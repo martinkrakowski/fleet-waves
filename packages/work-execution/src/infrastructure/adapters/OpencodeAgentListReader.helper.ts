@@ -12,6 +12,10 @@
  * read of the file, the request and the reading of the answer share it, so a
  * file that blocks cannot keep the call (and the scratch lease it holds) past
  * the deadline the caller gave.
+ *
+ * A body that stalls is cancelled through the reader that holds its lock, and
+ * no cancel is awaited without a bound, so an answer that never comes cannot
+ * keep the call either.
  */
 
 import { open } from 'node:fs/promises';
@@ -161,14 +165,28 @@ async function readCredential(plan: ReadPlan, authFile: string): Promise<string>
 }
 
 /**
+ * Starts a cancel and never waits for it: a cancel that never settles must not
+ * hold the call, and a rejection is swallowed. The refusal answers at once.
+ */
+function startCancel(cancel: () => Promise<unknown> | undefined): void {
+  try {
+    void Promise.resolve(cancel()).catch(() => undefined);
+  } catch {
+    // A cancel that fails at once is swallowed too.
+  }
+}
+
+/**
  * The answer's text, read in chunks and abandoned the moment it passes the
  * cap: a declared oversized length is refused before reading, and an undeclared
  * or lying one is cut at the cap, so a large answer is never fully buffered.
+ * Every chunk is read against the call's deadline, so a body that stalls is
+ * abandoned at once.
  */
-async function readBoundedBody(response: Response): Promise<string> {
+async function readBoundedBody(response: Response, deadlineMs: number): Promise<string> {
   const declared = Number(response.headers.get('content-length') ?? '0');
   if (Number.isFinite(declared) && declared > MAX_AGENT_LIST_RESPONSE_BYTES) {
-    await response.body?.cancel().catch(() => undefined);
+    startCancel(() => response.body?.cancel());
     throw new Error(RESPONSE_TOO_LARGE);
   }
   const reader = response.body?.getReader();
@@ -176,9 +194,23 @@ async function readBoundedBody(response: Response): Promise<string> {
   const chunks: Uint8Array[] = [];
   let total = 0;
   let tooLarge = false;
+  let cancelled = false;
+  // The reader holds the lock on the body, so a cancel of the body itself is
+  // refused while it is held: the cancel goes through the reader, and it is
+  // never awaited, so a cancel that never settles does not hold the call.
+  const cancelThroughReader = (): void => {
+    if (cancelled) return;
+    cancelled = true;
+    startCancel(() => reader.cancel());
+  };
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const chunk = await runWithinDeadline(deadlineMs, () => reader.read());
+      if (chunk.kind === 'expired') {
+        cancelThroughReader();
+        throw new Error(REQUEST_FAILED);
+      }
+      const { done, value } = chunk.value;
       if (done || value === undefined) break;
       if (total + value.byteLength > MAX_AGENT_LIST_RESPONSE_BYTES) {
         tooLarge = true;
@@ -190,7 +222,7 @@ async function readBoundedBody(response: Response): Promise<string> {
   } catch {
     throw new Error(REQUEST_FAILED);
   } finally {
-    await reader.cancel().catch(() => undefined);
+    cancelThroughReader();
   }
   if (tooLarge) {
     throw new Error(RESPONSE_TOO_LARGE);
@@ -234,15 +266,14 @@ async function readAgentList(plan: ReadPlan): Promise<unknown> {
     throw new Error(REQUEST_FAILED);
   }
   if (response.status !== 200) {
-    await response.body?.cancel().catch(() => undefined);
+    // The cancel of the answer is never awaited: a body whose cancel never
+    // settles must not hold the refusal.
+    startCancel(() => response.body?.cancel());
     throw new Error(REQUEST_FAILED);
   }
-  const answer = await runWithinDeadline(plan.deadlineMs, () => readBoundedBody(response));
-  if (answer.kind === 'expired') {
-    await response.body?.cancel().catch(() => undefined);
-    throw new Error(REQUEST_FAILED);
-  }
-  const text = answer.value;
+  // The body read shares the budget: a body that stalls is abandoned at the
+  // deadline and cancelled through the reader that holds its lock.
+  const text = await readBoundedBody(response, plan.deadlineMs);
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
