@@ -44,6 +44,7 @@ function healthy(): Record<string, unknown> {
     scheduledJobs: { jobs: 2, hostsUnread: 0, hostsNotChecked: [], settling: 0, findingCount: 0, findings: [] },
     strandedWorkOrders: [],
     advisoryAge: [],
+    reviewerSilence: [],
     legacyRootWrites: {
       armed: true,
       markerIso: "2026-12-01T00:00:00.000Z",
@@ -2756,6 +2757,138 @@ describe("INV24 stranded work orders", () => {
     }
     expect(getterRuns).toBe(0);
     expect(trapRuns).toBe(0);
+  });
+});
+
+describe("INV25 reviewer silence", () => {
+  const row = (seat: string, noAnswer: number, spanMinutes = 0, runs = 0) => ({
+    seat,
+    noAnswer,
+    spanMinutes,
+    runs,
+  });
+  const silentSeat = () => row("review-seat-a", 5, 15, 2);
+  const inv25 = (reviewerSilence: unknown) =>
+    run({ reviewerSilence }).find((r) => r.id === "INV25")!;
+  const okEvidence = (seats: number) => [
+    "silentSeats=0",
+    `seats=${seats}`,
+    "minNoAnswer=5",
+    "minSpanMin=15",
+    "minRuns=2",
+  ];
+  const silentEvidence = (silentSeats: number, seats: number) => [
+    "check=reviewer-silence",
+    `silentSeats=${silentSeats}`,
+    `seats=${seats}`,
+    "minNoAnswer=5",
+    "minSpanMin=15",
+    "minRuns=2",
+  ];
+  const refused = (code: string) => ({ verdict: "unknown", evidence: [`refusal:${code}`] });
+
+  it("INV25 fails with counts-only evidence when a reviewer seat is silent and is ok otherwise", () => {
+    expect(inv25([])).toMatchObject({ verdict: "ok", evidence: okEvidence(0) });
+    // A seat just below any single threshold is not silent, whatever the other fields.
+    expect(inv25([row("a", 4, 30, 9)])).toMatchObject({ verdict: "ok", evidence: okEvidence(1) });
+    expect(inv25([row("a", 5, 14, 2)])).toMatchObject({ verdict: "ok", evidence: okEvidence(1) });
+    expect(inv25([row("a", 5, 15, 1)])).toMatchObject({ verdict: "ok", evidence: okEvidence(1) });
+    // The summary's own rule: a trailing streak shorter than two attempts has no span.
+    expect(inv25([row("a", 1, 0, 1)])).toMatchObject({ verdict: "ok", evidence: okEvidence(1) });
+    // At every threshold together the seat is silent, and the evidence keeps counts only.
+    const failing = inv25([silentSeat(), row("other", 0)]);
+    expect(failing).toMatchObject({ verdict: "fail", evidence: silentEvidence(1, 2) });
+    expect(failing.evidence.join("|")).not.toContain("review-seat-a");
+    expect(failing.evidence.join("|")).not.toContain("other");
+    expect(
+      inv25(Array.from({ length: 7 }, (_, i) => row(`seat-${i}`, 6, 20, 3))),
+    ).toMatchObject({ verdict: "fail", evidence: silentEvidence(7, 7) });
+  });
+
+  it("INV25 refuses malformed rows and hostile live inputs without throwing", () => {
+    const good = silentSeat();
+    const without = (key: string) =>
+      Object.fromEntries(Object.entries(good).filter(([name]) => name !== key));
+    const malformed: [string, unknown][] = [
+      ["null", null],
+      ["number", 7],
+      ["string", "rows"],
+      ["boolean", true],
+      ["empty record", {}],
+      ["array-like", { length: 1, 0: good }],
+      ["array-like of enormous length", { length: 1e9 }],
+      ["null row", [null]],
+      ["string row", ["a"]],
+      ["array row", [[good]]],
+      ["no seat", [without("seat")]],
+      ["no noAnswer", [without("noAnswer")]],
+      ["no span", [without("spanMinutes")]],
+      ["no runs", [without("runs")]],
+      ["extra key", [{ ...good, extra: 1 }]],
+      ["own __proto__", JSON.parse(`[{"__proto__":1,"seat":"a","noAnswer":0,"spanMinutes":0,"runs":0}]`)],
+      ["own constructor", [{ ...good, constructor: 1 }]],
+      ["own prototype", [{ ...good, prototype: 1 }]],
+      ["number seat", [{ ...good, seat: 5 }]],
+      ["empty seat", [row("", 0)]],
+      ["blank seat", [row("   ", 0)]],
+      ["negative noAnswer", [{ ...good, noAnswer: -1 }]],
+      ["fractional runs", [{ ...good, runs: 1.5 }]],
+      ["noAnswer 0 with runs 1", [row("a", 0, 0, 1)]],
+      ["noAnswer 0 with a span", [row("a", 0, 3, 0)]],
+      ["noAnswer 1 with a span", [row("a", 1, 5, 1)]],
+      ["257 rows", Array.from({ length: 257 }, () => row("a", 0))],
+    ];
+    for (const [label, probe] of malformed) {
+      const all = run({ reviewerSilence: probe });
+      expect(all.find((r) => r.id === "INV25"), label).toMatchObject(refused("malformed-field"));
+      expect(all.filter((r) => r.id !== "INV25").every((r) => r.verdict === "ok"), label).toBe(true);
+    }
+    // Hostile live values: the whole snapshot run is refused as hostile input, no getter and no trap runs.
+    let getterRuns = 0;
+    let trapRuns = 0;
+    const count = () => {
+      trapRuns += 1;
+      return undefined;
+    };
+    const trap = {
+      get: count,
+      ownKeys: () => [String(count())],
+      getOwnPropertyDescriptor: count,
+      getPrototypeOf: () => count() ?? null,
+    };
+    const getterRow = {
+      noAnswer: 0,
+      spanMinutes: 0,
+      runs: 0,
+      get seat(): string {
+        getterRuns += 1;
+        throw new Error("boom");
+      },
+    };
+    const holey = new Array(2);
+    holey[1] = good;
+    const cases: [string, unknown][] = [
+      ["getter in a row", [getterRow]],
+      ["proxy list", new Proxy([good], trap)],
+      ["proxy row", [new Proxy(good, trap)]],
+      ["array hole", holey],
+      ["seat over the snapshot string cap", [row("s".repeat(257), 0)]],
+      ["symbol probe", Symbol("k")],
+      ["present but undefined", undefined],
+    ];
+    for (const [label, probe] of cases) {
+      const r = run({ reviewerSilence: probe });
+      expect(r.map((x) => x.id), label).toEqual([...INVARIANT_IDS]);
+      expect(r.find((x) => x.id === "INV25"), label).toMatchObject(refused("hostile-input"));
+      expect(r.every((x) => x.verdict === "unknown" && x.evidence[0] === "refusal:hostile-input"), label).toBe(true);
+    }
+    expect(getterRuns).toBe(0);
+    expect(trapRuns).toBe(0);
+  });
+
+  it("INV25 has a glossary entry and allows no doctor action", () => {
+    expect(INVARIANT_GLOSSARY.INV25).toContain("review-stage reviewer seat");
+    expect(INVARIANT_ALLOWED_ACTIONS.INV25).toEqual(["none"]);
   });
 });
 
