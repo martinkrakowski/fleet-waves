@@ -210,7 +210,9 @@ describe("Console page wiring", () => {
     const routeConductorIndex = ROUTES.findIndex(({ href }) => href === "/conductor");
     const routeConsoleIndex = ROUTES.findIndex(({ href }) => href === "/console");
     const routeSeatsIndex = ROUTES.findIndex(({ href }) => href === "/seats");
+    expect(routeConductorIndex).toBeGreaterThan(-1);
     expect(routeConsoleIndex).toBeGreaterThan(routeConductorIndex);
+    expect(routeSeatsIndex).toBeGreaterThan(routeConsoleIndex);
     expect(routeConsoleIndex + 1).toBe(routeSeatsIndex);
     expect(ROUTES[routeConsoleIndex]).toEqual({
       href: "/console",
