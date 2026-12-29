@@ -196,6 +196,64 @@ describe('SendOwnerAlertsUseCase', () => {  it('returns disabled without calling
     expect(await useCase.execute(req(at(NOON, 5)))).toEqual(done());
     expect(delivery.attempts).toHaveLength(1);
   });
+  it('marks the repeat as such and repeats no more when it fails first and crashes later', async () => {
+    const { useCase, store, delivery } = setup({
+      state: storeState({ pendingClaim: {
+        claimId: 'crashed', kind: 'alert', topics: ['credit-low'], claimedAtIso: at(NOON, -3) } }),
+      signals: { outcome: 'ok', signals: { creditLow: true } },
+    });
+    const claims: Array<string | undefined> = [];
+    store.onSave = (_revision, next) => { claims.push(next.pendingClaim?.claimId); return undefined; };
+    delivery.answers = [{ outcome: 'unavailable', reason: 'hidden', code: 'server-error' }];
+    expect(await useCase.execute(req())).toEqual(done(0, 1));
+    expect(claims).toEqual(['claim-1.again', 'crashed']);
+    // The next try is claimed as the repeat again; the process ends before its outcome is stored.
+    store.onSave = (revision, next) => {
+      if (next.pendingClaim !== null) return undefined;
+      return { outcome: 'conflict', currentRevision: revision + 1 };
+    };
+    expect(await useCase.execute(req(at(NOON, 5)))).toEqual({ outcome: 'refused', reason: 'write-failed' });
+    expect(store.state.pendingClaim?.claimId).toBe('claim-2.again');
+    store.onSave = undefined;
+    expect(await useCase.execute(req(at(NOON, 65)))).toEqual(done(1));
+    expect(delivery.attempts).toHaveLength(2);
+    expect(store.state.pendingClaim).toBeNull();
+  });
+  it('drops a crashed claim once its message is not planned any more so that a new one is sent', async () => {
+    for (const claimId of ['crashed', 'crashed.again']) {
+      const old = setup({ state: storeState({ pendingClaim: {
+        claimId, kind: 'alert', topics: ['credit-low'], claimedAtIso: at(NOON, -4) } }) });
+      expect(await old.useCase.execute(req()), claimId).toEqual(done());
+      expect(old.store.state.pendingClaim, claimId).toBeNull();
+      const next = setup({ state: old.store.state, signals: { outcome: 'ok', signals: { creditLow: true } } });
+      expect(await next.useCase.execute(req(at(NOON, 60))), claimId).toEqual(done(1));
+      expect(next.delivery.attempts, claimId).toHaveLength(1);
+    }
+  });
+  it('remembers a counted repeat when another message of the same tick fails', async () => {
+    const { useCase, store, delivery } = setup({
+      state: storeState({ planState: TWO_STATE, pendingClaim: {
+        claimId: 'crashed.again', kind: 'morning', topics: twoPlan().messages[1].topics, claimedAtIso: at(NOON, -4) } }),
+      signals: { outcome: 'ok', signals: TWO_SIGNALS },
+    });
+    const solved = twoPlan().messages[0].text;
+    delivery.answers = [{ outcome: 'unavailable', reason: 'hidden', code: 'server-error' }];
+    expect(await useCase.execute(req())).toEqual(done(1, 1));
+    expect(store.state.planState.lastMorningLineDate).toBe('2026-03-10');
+    expect(await useCase.execute(req(at(NOON, 5)))).toEqual(done(1));
+    expect(delivery.attempts.map((m) => m.body)).toEqual([solved, solved]);
+  });
+  it('treats a claim of exactly three minutes and one from the future as left by a crash', async () => {
+    for (const minutes of [-3, 1]) {
+      const { useCase, delivery } = setup({
+        state: storeState({ pendingClaim: {
+          claimId: 'crashed', kind: 'alert', topics: ['credit-low'], claimedAtIso: at(NOON, minutes) } }),
+        signals: { outcome: 'ok', signals: { creditLow: true } },
+      });
+      expect(await useCase.execute(req()), String(minutes)).toEqual(done(1));
+      expect(delivery.attempts, String(minutes)).toHaveLength(1);
+    }
+  });
   it('sends nothing while a claim is younger than three minutes', async () => {
     const { useCase, store, delivery } = setup({
       state: storeState({ pendingClaim: {

@@ -106,6 +106,12 @@ function sameMessage(claim: OwnerAlertPendingClaim, message: OwnerAlertMessage):
   return claim.kind === message.kind && claim.topics.length === message.topics.length &&
     claim.topics.every((topic, i) => topic === message.topics[i]);
 }
+/** The message of a crashed claim goes first, so its outcome is stored before another message can fail. */
+function crashedMessageFirst(plan: OwnerAlertPlanResult, claim: OwnerAlertPendingClaim | null): OwnerAlertPlanResult {
+  if (claim === null) return plan;
+  const crashed = plan.messages.filter((message) => sameMessage(claim, message));
+  return { ...plan, messages: [...crashed, ...plan.messages.filter((message) => !crashed.includes(message))] };
+}
 function isSuppressedRepeat(claim: OwnerAlertPendingClaim | null, message: OwnerAlertMessage): boolean {
   return claim !== null && claim.claimId.endsWith('.again') && sameMessage(claim, message);
 }
@@ -181,11 +187,14 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
     const nowMs = Date.parse(request.nowIso);
     const claim = read.state.pendingClaim;
     if (isActiveClaim(claim, nowMs)) return { kind: 'outcome', outcome: completed(0, 0, 'claim-in-progress') };
-    const plan = planOwnerAlerts(signalsFrom(signalsResult), request.policy, read.state.planState, request.nowIso);
+    const plan = crashedMessageFirst(
+      planOwnerAlerts(signalsFrom(signalsResult), request.policy, read.state.planState, request.nowIso), claim);
+    // A claim whose message is not planned any more is over; kept, it would swallow a later new message.
+    const openClaim = claim !== null && plan.messages.some((message) => sameMessage(claim, message)) ? claim : null;
     const waiting = retryWaitMs(read.state, nowMs) > 0 ? 'retry-later' : 'none';
     if (waiting === 'retry-later' || plan.messages.length === 0) {
       const saved = await this.saveBeforeSend(read.revision,
-        this.composeState(read.state, plan, 0, read.state.pendingClaim));
+        this.composeState(read.state, plan, 0, openClaim));
       if (saved.kind === 'saved') {
         if (waiting === 'none') await this.clearIfNeeded(request, saved.revision, saved.state);
         return { kind: 'outcome', outcome: completed(0, 0, waiting) };
@@ -193,40 +202,36 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
       return saved;
     }
     return { kind: 'tick', tick: { revision: read.revision, state: read.state, plan,
-      crashClaim: claim, baseClaimId: this.deps.newClaimId() } };
+      crashClaim: openClaim, baseClaimId: this.deps.newClaimId() } };
   }
   private async deliver(request: SendOwnerAlertsRequest, tick: PreparedTick): Promise<StepResult> {
     let revision = tick.revision;
     let state = tick.state;
     let sent = 0;
     let failed = 0;
-    let dirty = false;
     const messages = tick.plan.messages;
-    for (let index = 0; index < messages.length; index += 1) {
-      if (isSuppressedRepeat(tick.crashClaim, messages[index])) {
-        sent += 1;
-        state = this.composeState(state, tick.plan, index + 1, null);
-        dirty = true;
-        continue;
-      }
-      const step = await this.deliverOne(request, tick, index, revision, state, sent > 0);
+    let first = 0;
+    if (messages.length > 0 && isSuppressedRepeat(tick.crashClaim, messages[0])) {
+      // Stored before anything is sent, so no later failure can forget it.
+      const saved = await this.saveBeforeSend(revision, this.composeState(state, tick.plan, 1, null));
+      if (saved.kind !== 'saved') return saved;
+      revision = saved.revision;
+      state = saved.state;
+      sent = 1;
+      first = 1;
+    }
+    for (let index = first; index < messages.length; index += 1) {
+      const step = await this.deliverOne(request, tick, index, revision, state, index > first);
       if (step.kind === 'conflict') return { kind: 'conflict' };
       if (step.kind === 'stop') return { kind: 'outcome', outcome: { outcome: 'refused', reason: step.reason } };
       if (step.kind === 'outcome') return step;
       revision = step.revision;
       state = step.state;
-      dirty = false;
       if (step.kind === 'failure-recorded') {
         failed += 1;
         return { kind: 'outcome', outcome: { outcome: 'completed', sent, failed, waiting: 'none' } };
       }
       sent += 1;
-    }
-    if (dirty) {
-      const saved = await this.saveBeforeSend(revision, state);
-      if (saved.kind !== 'saved') return saved;
-      revision = saved.revision;
-      state = saved.state;
     }
     await this.clearIfNeeded(request, revision, state);
     return { kind: 'outcome', outcome: { outcome: 'completed', sent, failed, waiting: 'none' } };
@@ -242,7 +247,9 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
     if (claimed.kind !== 'saved') return claimed;
     const answer = await this.send(message);
     const failures = state.consecutiveSendFailures + 1;
-    const recordState = this.recordState(tick, request, state, index, answer, failures);
+    // A repeat that failed was not delivered: the crash it repeats stays known, so the next try is still the one repeat.
+    const claimAfterFailure = claimId.endsWith('.again') ? tick.crashClaim : null;
+    const recordState = this.recordState(tick, request, state, index, answer, failures, claimAfterFailure);
     const record = await this.saveRecord(claimed.revision, claimId, recordState);
     if (!record.ok) return { kind: 'stop', reason: record.reason };
     if (answer.outcome !== 'delivered') {
@@ -279,7 +286,8 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
     }
   }
   private recordState(tick: PreparedTick, request: SendOwnerAlertsRequest, state: OwnerAlertStoreState,
-    index: number, answer: OwnerNotificationDeliveryOutcome, failures: number): OwnerAlertStoreState {
+    index: number, answer: OwnerNotificationDeliveryOutcome, failures: number,
+    claimAfterFailure: OwnerAlertPendingClaim | null): OwnerAlertStoreState {
     const counted = answer.outcome === 'delivered' ? index + 1 : index;
     const planState = planStateForSentMessages(state.planState, tick.plan.nextState,
       tick.plan.messages.slice(counted));
@@ -289,7 +297,7 @@ export class SendOwnerAlertsUseCase implements SendOwnerAlertsPort {
     }
     const code = answer.outcome === 'unavailable' && isDeliveryFailureCode(answer.code)
       ? answer.code : DEFAULT_FAILURE_CODE;
-    return { ...state, planState, pendingClaim: null, consecutiveSendFailures: failures,
+    return { ...state, planState, pendingClaim: claimAfterFailure, consecutiveSendFailures: failures,
       lastFailureAtIso: request.nowIso, lastFailureCode: code };
   }
   private async saveRecord(revision: number, claimId: string, nextState: OwnerAlertStoreState): Promise<
