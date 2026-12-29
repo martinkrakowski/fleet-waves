@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { LaneRun } from '../entities/LaneRun.js';
-import { nextLaneRunAction } from '../lane-run-decider.js';
+import { nextLaneRunAction, nextLaneRunActionUnderCreditHold } from '../lane-run-decider.js';
 import type { LaneRunFacts } from '../lane-run-decider.js';
 import type { LaneRunRecord } from '../lane-run-records.js';
 import { decideMergeStep } from '../merge-queue-decider.js';
@@ -161,6 +161,121 @@ describe('nextLaneRunAction force stop in merging', () => {
   });
 
   it('waits facts-inconsistent on force stop when mergeEnqueue is merged', () => {
+    expect(decide(runFacts({ mergeEnqueue: 'merged' }))).toEqual(INCONSISTENT);
+  });
+
+  it('a force stop waits only when a merging park\u0027s queue entry is merged', () => {
+    const parkedRecord = (parked: {
+      reason: string;
+      qualifier: string | null;
+      parkedFrom: string;
+      questionId: string | null;
+    }): LaneRunRecord => {
+      const result = LaneRun.create({
+        version: 1,
+        runId: 'run-01JB0000000000000000000000',
+        workOrderId: 'wo-example-1',
+        tier: 2,
+        seatPlanRef: 'a'.repeat(64),
+        cursors: { 'first-pass': 0, fix: null, review: null },
+        round: 0,
+        attemptIds: ['attempt-example-1'],
+        prNumber: null,
+        parked,
+        parkCount: 1,
+        lease: null,
+        revision: 1,
+        runPolicyRevision: 'policy-example-1',
+      });
+      if (!result.success) {
+        throw new Error('fixture must be a valid LaneRun record');
+      }
+      return result.value.toRecord();
+    };
+    const mergingPark = {
+      reason: 'owner-merge',
+      qualifier: null,
+      parkedFrom: 'merging',
+      questionId: null,
+    };
+    const otherPark = {
+      reason: 'stop-unconfirmed',
+      qualifier: null,
+      parkedFrom: 'running',
+      questionId: null,
+    };
+    // Row 1: parked from merging, merged queue, every nothing-to-stop phase.
+    for (const phase of [null, 'ended', 'collected', 'cancelled']) {
+      expect(
+        decide(
+          runFacts({
+            state: 'parked',
+            mergeEnqueue: 'merged',
+            pr: null,
+            attempt: phase === null ? null : { ...runFacts().attempt, phase },
+          }),
+          parkedRecord(mergingPark),
+        ),
+      ).toEqual(INCONSISTENT);
+    }
+    // Row 2: graceful stop, same wait.
+    expect(
+      decide(runFacts({ state: 'parked', mergeEnqueue: 'merged', stopMode: 'graceful' }), parkedRecord(mergingPark)),
+    ).toEqual(INCONSISTENT);
+    // Row 3: queue answer is none or held: the run is stopped.
+    for (const mergeEnqueue of ['none', 'held'] as const) {
+      expect(
+        decide(runFacts({ state: 'parked', mergeEnqueue }), parkedRecord(mergingPark)),
+      ).toEqual({ kind: 'enter', to: 'stopped' });
+    }
+    // Row 4: parked from running with a merged queue: the run is stopped.
+    expect(
+      decide(runFacts({ state: 'parked', mergeEnqueue: 'merged' }), parkedRecord(otherPark)),
+    ).toEqual({ kind: 'enter', to: 'stopped' });
+    // Row 5: live attempt phase running: the stop is issued again.
+    expect(
+      decide(
+        runFacts({
+          state: 'parked',
+          mergeEnqueue: 'merged',
+          attempt: { ...runFacts().attempt, phase: 'running', dispatchResult: 'started', stopsIssued: 0 },
+        }),
+        parkedRecord(mergingPark),
+      ),
+    ).toEqual({ kind: 'act', step: 'stop', key: 'run-01JB0000000000000000000000/r0/stop/0', round: 0, seatIndex: 0, head12: null, retry: null });
+    // Row 6: prepared attempt: reconcile dispatch first.
+    expect(
+      decide(
+        runFacts({
+          state: 'parked',
+          mergeEnqueue: 'merged',
+          attempt: { ...runFacts().attempt, phase: 'prepared', dispatchResult: 'started' },
+        }),
+        parkedRecord(mergingPark),
+      ),
+    ).toEqual({ kind: 'reconcile', step: 'dispatch', key: 'run-01JB0000000000000000000000/r0/reconcile/0' });
+    // Row 7: a merged PR carrying the lane head ends the run merged.
+    expect(
+      decide(
+        runFacts({
+          state: 'parked',
+          mergeEnqueue: 'merged',
+          attempt: { ...runFacts().attempt, phase: 'collected' },
+          pr: { state: 'merged', head12: HEAD.slice(0, 12), containsLaneHead: true },
+        }),
+        parkedRecord(mergingPark),
+      ),
+    ).toEqual({ kind: 'enter', to: 'merged' });
+    // Row 8: the credit hold path waits the same way.
+    expect(
+      nextLaneRunActionUnderCreditHold(
+        parkedRecord(mergingPark),
+        runFacts({ state: 'parked', mergeEnqueue: 'merged' }) as LaneRunFacts,
+        NOW,
+      ),
+    ).toEqual(INCONSISTENT);
+    // Row 9: existing merging rows stay.
+    expect(decide(runFacts({ mergeEnqueue: 'none' }))).toEqual({ kind: 'enter', to: 'stopped' });
     expect(decide(runFacts({ mergeEnqueue: 'merged' }))).toEqual(INCONSISTENT);
   });
 });
