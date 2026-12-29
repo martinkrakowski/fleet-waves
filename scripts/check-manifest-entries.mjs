@@ -12,7 +12,7 @@
 // `hexagen sync --check` already wants to create it.
 //
 // Output names file and symbol. Exit 0 clean, 1 findings, 2 the check itself could not run.
-// Usage: node scripts/check-manifest-entries.mjs [repository root]
+// Usage: node scripts/check-manifest-entries.mjs (checks the repository this script lives in)
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -68,7 +68,7 @@ function gapsOfKind(root, context, kind) {
 }
 
 /** Every undeclared file of every bounded context, and how many files were looked at. */
-export function findManifestGaps(root) {
+function findManifestGaps(root) {
   const contexts = loadYaml(readFileSync(path.join(root, MANIFEST), "utf8"))?.bounded_contexts;
   if (!Array.isArray(contexts)) throw new Error("bounded_contexts is not a list");
   const results = contexts.flatMap((context) => KINDS.map((kind) => gapsOfKind(root, context, kind)));
@@ -78,26 +78,34 @@ export function findManifestGaps(root) {
   };
 }
 
-function main(root) {
+function report(root, stdout) {
   const { checked, gaps } = findManifestGaps(root);
   // A layout that no longer matches would otherwise pass for ever.
   if (checked === 0) throw new Error("no port, use case or adapter file found");
   for (const { file, symbol, context, where } of gaps) {
-    process.stdout.write(`${file}: ${symbol} is missing from ${where} of ${context} in ${MANIFEST}\n`);
+    stdout(`${file}: ${symbol} is missing from ${where} of ${context} in ${MANIFEST}\n`);
   }
   if (gaps.length > 0) {
-    process.stdout.write(`check-manifest-entries: ${gaps.length} missing entries; add them to the manifest.\n`);
+    stdout(`check-manifest-entries: ${gaps.length} missing entries; add them to the manifest.\n`);
     return 1;
   }
-  process.stdout.write(`check-manifest-entries: ${checked} files declared.\n`);
+  stdout(`check-manifest-entries: ${checked} files declared.\n`);
   return 0;
 }
 
-if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+/** Check the repository at `root` and return the exit code. */
+export function run(root, { stdout, stderr }) {
   try {
-    process.exitCode = main(path.resolve(process.argv[2] ?? repositoryRoot));
+    return report(root, stdout);
   } catch (error) {
-    process.stderr.write(`check-manifest-entries: ${error instanceof Error ? error.message : String(error)}\n`);
-    process.exitCode = 2;
+    stderr(`check-manifest-entries: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 2;
   }
+}
+
+if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = run(repositoryRoot, {
+    stdout: (text) => process.stdout.write(text),
+    stderr: (text) => process.stderr.write(text),
+  });
 }

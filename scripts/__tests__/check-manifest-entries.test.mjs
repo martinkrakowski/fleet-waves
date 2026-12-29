@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { run } from "../check-manifest-entries.mjs";
 
 const scripts = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const script = path.join(scripts, "check-manifest-entries.mjs");
 
 const FILES = {
   in: "application/ports/in/ReadThingPort.in-port.ts",
@@ -31,7 +30,7 @@ const COMPLETE = `bounded_contexts:
       ThingStorePort: "Keep things."
 `;
 
-/** Run the script over a scratch repository with this manifest and these files of the context. */
+/** Run the check over a scratch repository with this manifest and these files of the context. */
 function check(manifest, files = Object.values(FILES)) {
   const root = mkdtempSync(path.join(tmpdir(), "check-manifest-entries-"));
   try {
@@ -42,8 +41,17 @@ function check(manifest, files = Object.values(FILES)) {
       mkdirSync(path.dirname(target), { recursive: true });
       writeFileSync(target, "export {};\n");
     }
-    const run = spawnSync(process.execPath, [script, root], { encoding: "utf8" });
-    return { status: run.status, stdout: run.stdout, stderr: run.stderr };
+    let stdout = "";
+    let stderr = "";
+    const status = run(root, {
+      stdout: (text) => {
+        stdout += text;
+      },
+      stderr: (text) => {
+        stderr += text;
+      },
+    });
+    return { status, stdout, stderr };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -85,7 +93,7 @@ test("finds an undeclared file in a subfolder and ignores files under __tests__"
   assert.doesNotMatch(result.stdout, /FakeAdapter/);
 });
 
-test("exits 2 when no file is found or the manifest has no usable contexts", () => {
+test("returns 2 when no file is found or the manifest has no usable contexts", () => {
   assert.equal(check(COMPLETE, []).status, 2);
   assert.equal(check("bounded_contexts: things\n").status, 2);
   assert.equal(check("bounded_contexts: [\n").status, 2);
