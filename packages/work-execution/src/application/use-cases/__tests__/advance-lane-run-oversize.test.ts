@@ -933,18 +933,23 @@ describe('early oversize park after collect', () => {
   }
 
   /** Seed an ended fix attempt whose collect returns `artifacts`, and point the run at it. */
-  async function seedFixAttempt(harness: Harness, artifacts: CollectedAttemptArtifacts): Promise<void> {
+  async function seedFixAttempt(
+    harness: Harness,
+    artifacts: CollectedAttemptArtifacts,
+    options: { readonly id?: string; readonly fixNumber?: number; readonly priorAttemptId?: string } = {},
+  ): Promise<void> {
     const saved = await harness.runRepo.get(RUN_ID);
     expect(saved).not.toBeNull();
     if (saved === null) {
       return;
     }
+    const id = options.id ?? 'attempt-example-2';
     const fix = endedAttempt({
-      id: 'attempt-example-2',
+      id,
       kind: 'fix',
-      fixNumber: 1,
-      priorAttemptId: 'attempt-example-1',
-      completionReceipt: receipt({ attemptId: 'attempt-example-2' }),
+      fixNumber: options.fixNumber ?? 1,
+      priorAttemptId: options.priorAttemptId ?? 'attempt-example-1',
+      completionReceipt: receipt({ attemptId: id }),
     });
     await harness.attemptRepo.saveAttempt(fix);
     const updated: LaneRunRecord = {
@@ -955,7 +960,17 @@ describe('early oversize park after collect', () => {
       revision: saved.revision + 1,
     };
     expect((await harness.runRepo.save(updated, { holderId: HOLDER, fence: 1, nowIso: LATER })).outcome).toBe('saved');
-    harness.setCollectAnswer(async () => ({ outcome: 'collected', artifacts }));
+    harness.setCollectAnswer(async (request) => {
+      const existing = await harness.attemptRepo.findAttemptById(request.attemptId);
+      await harness.attemptRepo.saveAttempt({
+        ...(existing ?? attemptFixture({ id: request.attemptId })),
+        revision: (existing?.revision ?? 0) + 1,
+        state: 'collected',
+        artifacts,
+        updatedAtIso: LATER,
+      });
+      return { outcome: 'collected', artifacts };
+    });
   }
 
   it('parks diff-too-large first when another park is decided while the size park is open', async () => {
@@ -1023,6 +1038,37 @@ describe('early oversize park after collect', () => {
     expect(otherFacts.reads).toEqual([
       { attemptId: 'attempt-example-1', headCommit: COMMIT },
       { attemptId: 'attempt-example-2', headCommit: otherHead },
+    ]);
+  });
+
+  it('keeps same-head suppression for every resumed oversized head after multiple diff-too-large parks', async () => {
+    const facts = factsCountFake(1501, ['src/a.ts']);
+    const secondHead = 'b'.repeat(40);
+    const secondArtifacts: CollectedAttemptArtifacts = {
+      ...COLLECTED_ARTIFACTS, headCommit: secondHead, commitsSinceBase: [secondHead],
+    };
+    const secondCollectKey = stepKey({ round: 0, step: 'collect', seatIndex: 0, attemptOrdinal: 2, head12: null });
+    const thirdCollectKey = stepKey({ round: 0, step: 'collect', seatIndex: 0, attemptOrdinal: 3, head12: null });
+    const started = await collectWith({ facts: facts.port });
+    expect(started.result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    await resumeParked(started.harness, '2026-10-27T10:02:00.000Z');
+    started.harness.setManifestVerdict('sealed');
+    await seedFixAttempt(started.harness, secondArtifacts);
+    expect(await nextPass({ ...started.harness.deps, attemptDiffFacts: facts.port }, '2026-10-27T10:03:00.000Z'))
+      .toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    expect((await collectResultOf(started.harness, secondCollectKey))?.reasonCode).toBe('diff-too-large');
+    await resumeParked(started.harness, '2026-10-27T10:04:00.000Z');
+    await seedFixAttempt(started.harness, secondArtifacts, {
+      id: 'attempt-example-3', fixNumber: 2, priorAttemptId: 'attempt-example-2',
+    });
+    expect(await nextPass({ ...started.harness.deps, attemptDiffFacts: facts.port }, '2026-10-27T10:04:30.000Z'))
+      .toMatchObject(COLLECTED);
+    expect((await collectResultOf(started.harness, thirdCollectKey))?.reasonCode).toBe('collected');
+    expect((await started.harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+    expect(facts.reads).toEqual([
+      { attemptId: 'attempt-example-1', headCommit: COMMIT },
+      { attemptId: 'attempt-example-2', headCommit: secondHead },
+      { attemptId: 'attempt-example-3', headCommit: secondHead },
     ]);
   });
 

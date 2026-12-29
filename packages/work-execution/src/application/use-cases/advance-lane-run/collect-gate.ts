@@ -307,7 +307,7 @@ export async function runCollectBody(ctx: AdvanceStepContext,
     const oversize = policyOversizeDetailOf(ctx, facts) ?? (await oversizeDetailOf(ctx, record, latest, facts));
     if (oversize !== null) {
       const entries = await ctx.deps.runJournal.listForRun(record.runId);
-      if (resumedOversizeHeadOf(entries, gathered.attemptRecords) !== collected.artifacts.headCommit) {
+      if (!wasOversizeHeadResumed(entries, gathered.attemptRecords, collected.artifacts.headCommit)) {
         const parkRefusal = await appendRunResult(ctx, request, key, 'completed', 'diff-too-large', oversize);
         if (parkRefusal !== null) {
           return refusedResult(parkRefusal);
@@ -340,16 +340,17 @@ async function journalCollected(
 }
 
 /**
- * The head of a `diff-too-large` result that was parked and then resumed in this
- * run: a `result` with `reasonCode: 'diff-too-large'`, followed by a `conduct`
- * into `parked` before any later `collected` result. The result's step key gives
- * the attempt ordinal whose recorded head is the candidate. A null ordinal or a
- * missing attempt record proves nothing.
+ * Whether `headCommit` belongs to a `diff-too-large` result that was parked and
+ * then resumed in this run: a `result` with `reasonCode: 'diff-too-large'`,
+ * followed by a `conduct` into `parked` before any later `collected` result.
+ * The result's step key gives the attempt ordinal whose recorded head is the
+ * candidate. A null ordinal or a missing attempt record proves nothing.
  */
-function resumedOversizeHeadOf(
+function wasOversizeHeadResumed(
   entries: readonly LaneRunJournalEntryRecord[],
   attemptRecords: readonly (AttemptRecord | null)[],
-): string | null {
+  headCommit: string,
+): boolean {
   let pendingOrdinal: number | null = null;
   for (const entry of entries) {
     if (entry.kind === 'result' && entry.reasonCode === 'diff-too-large') {
@@ -365,12 +366,12 @@ function resumedOversizeHeadOf(
       continue;
     }
     const head = attemptRecords[pendingOrdinal - 1]?.artifacts?.headCommit ?? null;
-    if (head !== null) {
-      return head;
+    if (head === headCommit) {
+      return true;
     }
     pendingOrdinal = null;
   }
-  return null;
+  return false;
 }
 
 /** The most digits a size shows in the journalled detail, so the whole token fits the journal's 64-character detail pattern. */
@@ -492,7 +493,7 @@ export async function finishCollectSizeDecision(
   if (decision.kind !== 'reconcile' || decision.step !== 'collect' || latest?.state !== 'collected' || latest.artifacts === null) {
     return null;
   }
-  if (resumedOversizeHeadOf(entries, gathered.attemptRecords) === latest.artifacts.headCommit) {
+  if (wasOversizeHeadResumed(entries, gathered.attemptRecords, latest.artifacts.headCommit)) {
     return null;
   }
   const oversize = policyOversizeDetailOf(ctx, await attemptDiffFactsOnce(ctx, latest, latest.artifacts.headCommit));
