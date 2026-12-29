@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Fails when a port, use case or adapter file of a bounded context has no entry in
+// Reports when a port, use case or adapter file of a bounded context has no entry in
 // .architecture/manifest.yaml, or when a port has no line in its context's `contracts`.
 //
 // Why: `hexagen sync --check` reads the manifest and looks for missing files, and
@@ -12,7 +12,10 @@
 // `hexagen sync --check` already wants to create it.
 //
 // Output names file and symbol. Exit 0 clean, 1 findings, 2 the check itself could not run.
-// Usage: node scripts/check-manifest-entries.mjs (checks the repository this script lives in)
+// With `--report` findings are listed and the exit code stays 0. `yarn sync:check` uses that form,
+// because it also runs for changes that may not edit the manifest; `yarn check:manifest-entries`
+// is the form that fails.
+// Usage: node scripts/check-manifest-entries.mjs [--report] (checks the repository this script lives in)
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -78,7 +81,7 @@ function findManifestGaps(root) {
   };
 }
 
-function report(root, stdout) {
+function report(root, stdout, reportOnly) {
   const { checked, gaps } = findManifestGaps(root);
   // A layout that no longer matches would otherwise pass for ever.
   if (checked === 0) throw new Error("no port, use case or adapter file found");
@@ -87,16 +90,16 @@ function report(root, stdout) {
   }
   if (gaps.length > 0) {
     stdout(`check-manifest-entries: ${gaps.length} missing entries; add them to the manifest.\n`);
-    return 1;
+    return reportOnly ? 0 : 1;
   }
   stdout(`check-manifest-entries: ${checked} files declared.\n`);
   return 0;
 }
 
 /** Check the repository at `root` and return the exit code. */
-export function run(root, { stdout, stderr }) {
+export function run(root, { stdout, stderr }, reportOnly = false) {
   try {
-    return report(root, stdout);
+    return report(root, stdout, reportOnly);
   } catch (error) {
     stderr(`check-manifest-entries: ${error instanceof Error ? error.message : String(error)}\n`);
     return 2;
@@ -104,8 +107,15 @@ export function run(root, { stdout, stderr }) {
 }
 
 if (process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  process.exitCode = run(repositoryRoot, {
-    stdout: (text) => process.stdout.write(text),
-    stderr: (text) => process.stderr.write(text),
-  });
+  const [option, ...rest] = process.argv.slice(2);
+  if (rest.length > 0 || (option !== undefined && option !== "--report")) {
+    process.stderr.write("usage: check-manifest-entries.mjs [--report]\n");
+    process.exitCode = 2;
+  } else {
+    const output = {
+      stdout: (text) => process.stdout.write(text),
+      stderr: (text) => process.stderr.write(text),
+    };
+    process.exitCode = run(repositoryRoot, output, option === "--report");
+  }
 }
