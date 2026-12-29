@@ -394,6 +394,49 @@ describe('orchestrator tick wiring', () => {
     expect(built?.seats.every((seat) => seat.modelTimeoutMs === 600_000)).toBe(true);
   });
 
+  it('gives an agy seat the time its tool needs to start a model', async () => {
+    const { runtime, executors } = harnessOf();
+    const built = await buildOrchestratorTick(runtime, {
+      policy: policyOf({ chain: ['seat-agy'], timeoutMinutes: 1 }),
+      expectedRepository: REPO_URL,
+    });
+    const seat = built?.seats[0];
+    // agy runs in whole minutes: a run, the abort's reserve and the brief write.
+    expect(seat?.modelTimeoutMs).toBeGreaterThanOrEqual(90_000);
+    expect(built?.modelTimeoutMs).toBe(seat?.modelTimeoutMs);
+    expect(built?.tickDeadlineMs).toBeGreaterThanOrEqual(seat?.modelTimeoutMs ?? 0);
+    expect(built?.dependencies?.modelTimeoutMs).toBe(built?.modelTimeoutMs);
+    expect(built?.dependencies?.tickDeadlineMs).toBe(built?.tickDeadlineMs);
+
+    const result = await seat!.adapter.ask({
+      tickId: ULID,
+      prompt: 'read the brief',
+      snapshotText: '{}',
+      timeoutMs: built!.modelTimeoutMs,
+    });
+    // The model is asked: the run starts instead of timing out before it does.
+    expect(result).toMatchObject({ kind: 'unavailable', reason: 'empty' });
+    expect(
+      executors.get('host-wt')?.calls.some((argv) => argv.some((part) => part.includes('agy-run'))),
+    ).toBe(true);
+  });
+
+  it('holds the budget of every seat of a chain inside the tick deadline', async () => {
+    const { runtime } = harnessOf();
+    const built = await buildOrchestratorTick(runtime, {
+      policy: policyOf({ chain: ['seat-opencode', 'seat-agy'], timeoutMinutes: 2 }),
+      expectedRepository: REPO_URL,
+    });
+    const opencode = built?.seats[0];
+    const agy = built?.seats[1];
+    expect(opencode?.modelTimeoutMs).toBe(60_000);
+    expect(agy?.modelTimeoutMs).toBeGreaterThanOrEqual(90_000);
+    expect(built?.modelTimeoutMs).toBe(agy?.modelTimeoutMs);
+    expect(built?.tickDeadlineMs).toBe(
+      (opencode?.modelTimeoutMs ?? 0) + (agy?.modelTimeoutMs ?? 0),
+    );
+  });
+
   it('takes the worktree root of an agy host from its worktree host', async () => {
     const { runtime, executors } = harnessOf();
     const built = await buildOrchestratorTick(runtime, {

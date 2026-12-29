@@ -44,6 +44,15 @@ const SEAT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const MINUTE_MS = 60_000;
 const MAX_PORT = 65_535;
 const OPENCODE_AGENT = 'orchestrator-tick';
+/**
+ * The smallest budget an agy seat may get. agy runs in whole minutes, so a
+ * run needs a full minute, the abort ends the remote run with 30 seconds of
+ * the budget in reserve, and the brief is written into the scratch worktree
+ * before the run starts. Two minutes is the smallest budget from which the
+ * run can still start: a smaller one times out before the model is asked
+ * anything, so the seat would never answer a tick.
+ */
+const AGY_SEAT_MIN_BUDGET_MS = 120_000;
 
 export type OrchestratorTickDropReason =
   | 'seat-id-invalid'
@@ -105,6 +114,7 @@ export interface OrchestratorTickSeat {
   readonly scratch: OrchestratorScratchWorktree;
   readonly executor: CommandExecutorPort;
   readonly modelExecutor: CommandExecutorPort;
+  /** The budget of this seat: its share of the deadline, never below what its tool needs to start a model. */
   readonly modelTimeoutMs: number;
   readonly adapter: OrchestratorModelPort;
 }
@@ -118,7 +128,9 @@ export interface OrchestratorTickWiring {
   readonly journal: 'present' | 'absent';
   readonly notes: readonly OrchestratorTickNote[];
   readonly seats: readonly OrchestratorTickSeat[];
+  /** The deadline of the whole tick: the policy's timeout, raised to hold every seat's own budget. */
   readonly tickDeadlineMs: number;
+  /** The bound of one model call: the largest seat budget, so no seat is narrowed below what its tool needs. */
   readonly modelTimeoutMs: number;
 }
 
@@ -346,12 +358,12 @@ function sourceOptionsOf(
 
 interface BuiltSeat {
   readonly candidate: PreparedSeat;
+  readonly budgetMs: number;
   readonly adapter: OrchestratorModelPort;
 }
 
 function seatOfBuilt(
   built: BuiltSeat,
-  modelTimeoutMs: number,
   ocmExecutor: CommandExecutorPort,
 ): OrchestratorTickSeat {
   const candidate = built.candidate;
@@ -365,46 +377,67 @@ function seatOfBuilt(
     scratch: candidate.scratch,
     executor: candidate.executor,
     modelExecutor: candidate.tool === 'agy' ? candidate.executor : ocmExecutor,
-    modelTimeoutMs,
+    modelTimeoutMs: built.budgetMs,
     adapter: built.adapter,
   };
 }
 
 /**
+ * The budget of one seat: its share of the tick's deadline, never less than
+ * the time its own tool needs to start a model. An agy seat that got less
+ * than its floor would time out before the model runs, so it gets the floor
+ * and the tick's deadline is raised to hold it.
+ */
+function seatBudgetMs(tool: 'opencode' | 'agy', shareMs: number): number {
+  if (tool === 'agy') return Math.max(shareMs, AGY_SEAT_MIN_BUDGET_MS);
+  return shareMs;
+}
+
+/**
  * Builds the model adapters and shares the deadline only among seats whose
  * adapter could be constructed, so a refused seat never narrows the budget of
- * the usable ones.
+ * the usable ones. Every seat keeps at least the budget its tool needs, and
+ * the returned total is what the tick's deadline must hold for every seat to
+ * reach its model, however long the seats before it take.
  */
 function buildUsableSeats(
   prepared: readonly PreparedSeat[],
   options: OrchestratorTickOptions,
-  tickDeadlineMs: number,
+  policyDeadlineMs: number,
   ocmExecutor: CommandExecutorPort,
   notes: OrchestratorTickNote[],
-): { readonly seats: OrchestratorTickSeat[]; readonly modelTimeoutMs: number } {
+): {
+  readonly seats: readonly OrchestratorTickSeat[];
+  readonly modelTimeoutMs: number;
+  readonly requiredMs: number;
+} {
   let remaining = prepared;
   while (remaining.length > 0) {
-    const modelTimeoutMs = Math.floor(tickDeadlineMs / remaining.length);
+    const shareMs = Math.floor(policyDeadlineMs / remaining.length);
     const built: BuiltSeat[] = [];
     for (const candidate of remaining) {
+      const budgetMs = seatBudgetMs(candidate.tool, shareMs);
       try {
         built.push({
           candidate,
-          adapter: modelAdapterFor(candidate, options, modelTimeoutMs, ocmExecutor),
+          budgetMs,
+          adapter: modelAdapterFor(candidate, options, budgetMs, ocmExecutor),
         });
       } catch {
         notes.push(droppedNote(candidate.seat.id, 'model-refused'));
       }
     }
     if (built.length === remaining.length) {
+      const budgets = built.map((entry) => entry.budgetMs);
       return {
-        seats: built.map((entry) => seatOfBuilt(entry, modelTimeoutMs, ocmExecutor)),
-        modelTimeoutMs,
+        seats: built.map((entry) => seatOfBuilt(entry, ocmExecutor)),
+        modelTimeoutMs: budgets.reduce((largest, budget) => Math.max(largest, budget), 0),
+        requiredMs: budgets.reduce((sum, budget) => sum + budget, 0),
       };
     }
     remaining = built.map((entry) => entry.candidate);
   }
-  return { seats: [], modelTimeoutMs: 0 };
+  return { seats: [], modelTimeoutMs: 0, requiredMs: 0 };
 }
 
 /** Composes the shadow tick, or `undefined` when the effective mode is off. */
@@ -414,7 +447,7 @@ export async function buildOrchestratorTick(
 ): Promise<OrchestratorTickWiring | undefined> {
   const policy = options.policy;
   if (policy.effectiveMode === 'off') return undefined;
-  const tickDeadlineMs = policy.timeoutMinutes * MINUTE_MS;
+  const policyDeadlineMs = policy.timeoutMinutes * MINUTE_MS;
   const sourceOptions = sourceOptionsOf(runtime, policy);
   const source = new OrchestratorSnapshotSourceAdapter(sourceOptions);
   const stateDir = runtime.stateDir?.trim();
@@ -429,13 +462,19 @@ export async function buildOrchestratorTick(
     options.expectedRepository,
   );
   const ocmExecutor = options.ocmExecutor ?? new LocalExecutor();
-  const { seats, modelTimeoutMs } = buildUsableSeats(
+  const { seats, modelTimeoutMs, requiredMs } = buildUsableSeats(
     prepared,
     options,
-    tickDeadlineMs,
+    policyDeadlineMs,
     ocmExecutor,
     notes,
   );
+  // The deadline of the tick holds every seat's budget: a seat whose tool needs
+  // more than its share of the policy's timeout still reaches its model, and
+  // the seats after it keep their own time. On the policy's timeout alone a
+  // seat would time out before the model starts, and the tick would answer
+  // nothing at all.
+  const tickDeadlineMs = Math.max(policyDeadlineMs, requiredMs);
   const finalNotes: readonly OrchestratorTickNote[] =
     seats.length === 0 ? [...notes, { kind: 'chain-empty' } as const] : notes;
   const dependencies: RunOrchestratorTickDependencies | null =
