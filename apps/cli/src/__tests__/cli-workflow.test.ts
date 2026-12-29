@@ -275,11 +275,12 @@ describe('Fleet CLI workflow', { timeout: 60_000 }, () => {
 
     // Stub for the reviewed `ocm-run` runner subprocess: a detached start
     // reports a session id, --status reports an authoritative ended receipt,
-    // and --abort confirms termination.
+    // --usage a session with nothing left to do, and --abort confirms termination.
     writeFileSync(
       path.join(binDir, 'ocm-run'),
       [
         '#!/bin/sh',
+        `if [ "$1" = "--usage" ]; then printf '{"data":{"id":"%s"}}\\n{"data":[]}\\n' "$2"; exit 0; fi`,
         'for arg in "$@"; do',
         '  if [ "$arg" = "--status" ]; then',
         `    printf '%s\\n' '{"active":false,"endedAtIso":"2026-10-15T08:30:00.000Z","exitStatus":0,"artifactsCollected":true,"port":${RUNNER_PORT}}'`,
