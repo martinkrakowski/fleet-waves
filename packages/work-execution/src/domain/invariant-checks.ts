@@ -14,6 +14,7 @@ import { snapshotPlainData } from "@fleet/shared";
 import type { IsProxy, PlainDataLimits } from "@fleet/shared";
 import { isZonedIsoDateTime } from "./conductor-halt.js";
 import { ID_TOKEN_PATTERN } from "./held-work-order.js";
+import type { ReviewerSilenceSummary } from "./reviewer-silence.js";
 import { PHANTOM_GRACE_MINUTES_BOUNDS, PHANTOM_GRACE_MINUTES_DEFAULT, decidePhantomRun } from "./phantom-run-guard.js";
 
 export const INVARIANT_IDS = [
@@ -307,6 +308,14 @@ export interface InvariantSnapshot {
       readonly sinceIso: string;
     }[]
   >;
+  /**
+   * The reviewer-silence summaries of the recent review results, one per reviewer seat id that was
+   * asked to review in the window, sorted by seat id. Optional: the probe is wired before the check
+   * that will read it, so while no probe fills it the future check reads unknown, never ok. An
+   * unresolvable review entry (no run row, no attempt, an unreadable frozen seat plan, disagreeing
+   * plans, an index out of range, an invalid id) is unavailable, never an empty list.
+   */
+  readonly reviewerSilence?: InvariantProbe<readonly ReviewerSilenceSummary[]>;
   /**
    * INV21: the writes under a state or config root the installation retired. Optional: while no probe fills
    * it the check reads unknown, as every check without its configuration does. An unarmed probe means the
