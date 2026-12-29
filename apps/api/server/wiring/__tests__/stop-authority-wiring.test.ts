@@ -47,11 +47,18 @@ const RETRY_ENTRY_ID = "01JD0000000000000000000002";
 /** Kept off the OCM_* env so the recorded port/host are the only match. */
 const RUNNER_REMOTE_PORT = 4096;
 
-/** A tiny executable stand-in for the bundled `ocm-run` runner script. */
+/** A tiny executable stand-in for the bundled `ocm-run` runner script: every stop works, no session has work left. */
 async function makeOcmRunStub(): Promise<string> {
   const dir = await makeTempDir("fleet-fc12d-ocm-run-");
   const stub = path.join(dir, "ocm-run");
-  await writeFile(stub, "#!/bin/sh\nexit 0\n", "utf8");
+  await writeFile(
+    stub,
+    `#!/bin/sh
+[ "$1" = --usage ] && printf '{"data":{"id":"%s"}}\\n{"data":[]}\\n' "$2"
+exit 0
+`,
+    "utf8",
+  );
   await chmod(stub, 0o755);
   return stub;
 }

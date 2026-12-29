@@ -62,6 +62,8 @@ afterAll(async () => {
 interface FakeSession {
   state: 'created' | 'busy';
   directory: string;
+  /** What GET /api/session/<id>/message answers, newest first. */
+  messages?: readonly unknown[];
 }
 
 function readBody(req: http.IncomingMessage): Promise<string> {
@@ -78,7 +80,7 @@ function readBody(req: http.IncomingMessage): Promise<string> {
 
 /**
  * A fake opencode v2 server implementing exactly what `ocm-run --detach`,
- * `--status` and `--abort` call, plus the test-only `POST /__start/<id>` that
+ * `--status`, `--usage` and `--abort` call, plus the test-only `POST /__start/<id>` that
  * the fake client uses to flip a created session to busy.
  */
 class FakeOpencodeServer {
@@ -166,6 +168,11 @@ class FakeOpencodeServer {
         return this.send(res, 200, {
           data: { id: parts[2], location: { directory: session.directory } },
         });
+      }
+      if (parts.length === 4 && parts[0] === 'api' && parts[1] === 'session' && parts[3] === 'message' && req.method === 'GET') {
+        const session = this.sessions.get(parts[2]);
+        if (session === undefined) return this.send(res, 404, { error: 'not found' });
+        return this.send(res, 200, { data: session.messages ?? [], cursor: {} });
       }
       if (
         parts.length === 4 &&
@@ -399,6 +406,32 @@ describe.skipIf(!toolsAvailable)('ExecutionRunnerAdapter runs the real bin/ocm-r
       expect(stop.outcome).toBe('terminated');
       expect(ctx.server.interrupts).toContain(started.sessionId);
       expect(ctx.server.sessions.has(started.sessionId)).toBe(false);
+    } finally {
+      await ctx.cleanup();
+    }
+  });
+
+  it('reads through the real ocm-run that an idle session still waits for a background command', { timeout: 60000 }, async () => {
+    const ctx = await setup(true);
+    try {
+      const background = {
+        type: 'assistant',
+        content: [{ type: 'tool', name: 'shell', state: { status: 'completed', metadata: { status: 'running', shellID: 'sh_1' } } }],
+      };
+      const idle = { type: 'idle', outcome: 'succeeded' };
+      const notice = { type: 'synthetic', text: 'two\nlines', metadata: { source: 'shell', shellID: 'sh_1', state: 'completed' } };
+      const lane: FakeSession = { state: 'created', directory: ctx.worktreePath, messages: [idle, background] };
+      ctx.server.sessions.set('ses_itidle', lane);
+      const ref = {
+        attemptId: 'att-it-1',
+        sessionId: 'ses_itidle',
+        worktreePath: ctx.worktreePath,
+        runner: ctx.adapter.describeRunner(),
+      };
+      expect((await ctx.adapter.inspectSession(ref)).workerCommand).toBe('active');
+      expect((await ctx.adapter.stopSession({ ...ref, gracePeriodSeconds: 10 })).outcome).toBe('still-running');
+      lane.messages = [idle, notice, idle, background];
+      expect((await ctx.adapter.inspectSession(ref)).workerCommand).toBe('ended');
     } finally {
       await ctx.cleanup();
     }

@@ -25,6 +25,7 @@ import type {
   StartRunnerSessionRequest,
 } from './application/ports/out/ExecutionRunnerPort.out-port.js';
 import type { DispatchAttemptRequest } from './application/ports/in/DispatchAttemptPort.in-port.js';
+import { withSettledSession } from './infrastructure/adapters/__tests__/settled-session.js';
 
 function createMockWorkOrder(overrides?: Partial<WorkOrderRecord>): WorkOrderRecord {
   return {
@@ -504,7 +505,7 @@ describe('Runner Adapter Seat, Port and Status Fidelity', () => {
       });
 
       const adapter = new ExecutionRunnerAdapter({
-        runSubprocess: runner,
+        runSubprocess: withSettledSession(runner),
         remotePort: 4166,
         // CB2: ended requires a confirming second exit-0 read after a pause;
         // this runner always exits 0, and the sleep is instant in tests.
@@ -787,7 +788,7 @@ describe('Runner Adapter Seat, Port and Status Fidelity', () => {
       });
 
       const adapter = new ExecutionRunnerAdapter({
-        runSubprocess: runner,
+        runSubprocess: withSettledSession(runner),
         remotePort: 4166,
       });
 
@@ -1524,7 +1525,7 @@ describe('Runner Adapter Seat, Port and Status Fidelity', () => {
       };
 
       const adapter = new ExecutionRunnerAdapter({
-        runSubprocess: runner,
+        runSubprocess: withSettledSession(runner),
         remotePort: 4166,
       });
 
