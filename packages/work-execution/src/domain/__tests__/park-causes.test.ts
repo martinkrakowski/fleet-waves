@@ -24,6 +24,7 @@ import {
   PARK_CAUSES_ENTRIES_CAP,
   PARK_CAUSES_MAX,
   parkCauseLine,
+  parkCauseText,
   parkCausesOf,
 } from '../park-causes.js';
 
@@ -432,6 +433,38 @@ describe('parkCausesOf', () => {
     expect(parkCausesOf(entries, RUN, 2, isProxy).causes).toEqual([
       { step: 'collect', reasonCode: 'collect-refused', detail: null, resumeHelps: false },
     ]);
+  });
+});
+
+describe('parkCauseText', () => {
+  it('renders outside-scope file and extra count in parkCauseText without altering failing-test causes', () => {
+    expect(parkCauseText({
+      step: 'collect', reasonCode: 'edit-only-diff-findings', detail: null, resumeHelps: false,
+      file: 'packages/example/a.ts', more: 2,
+    })).toBe('collect/edit-only-diff-findings, resume does not help, outside-scope file: packages/example/a.ts (+2 more)');
+    expect(parkCauseText({
+      step: 'gate', reasonCode: 'gate-failed', detail: 'diff-check-outside-allowed-paths', resumeHelps: true,
+      file: 'outside/file.ts',
+    })).toBe('gate/gate-failed (diff-check-outside-allowed-paths), resume may help, outside-scope file: outside/file.ts');
+    expect(parkCauseText({
+      step: 'collect', reasonCode: 'edits-outside-owned-paths', detail: null, resumeHelps: false,
+      file: 'other.txt',
+    })).toBe('collect/edits-outside-owned-paths, resume does not help, outside-scope file: other.txt');
+    expect(parkCauseText({
+      step: 'gate', reasonCode: 'gate-failed', detail: null, resumeHelps: true,
+      file: 'src/x.test.ts', test: 'names a thing', excerpt: 'expected 1', more: 1,
+    })).toBe("gate/gate-failed, resume may help, failing test outside the run's allowed paths: src/x.test.ts (+1 more), test: names a thing, excerpt: expected 1");
+    expect(parkCauseText({
+      step: 'accept', reasonCode: 'acceptance-rejected', detail: 'slow-gate', resumeHelps: false,
+      file: 'test/y.spec.ts',
+    })).toBe("accept/acceptance-rejected (slow-gate), resume does not help, failing test outside the run's allowed paths: test/y.spec.ts");
+    // The safe-path screen applies to a file re-bound from a request.
+    expect(boundedParkCauses([{
+      step: 'collect', reasonCode: 'edit-only-diff-findings', detail: null, resumeHelps: false,
+      file: 'dir with space/a.ts',
+    }], isProxy)).toEqual([{
+      step: 'collect', reasonCode: 'edit-only-diff-findings', detail: null, resumeHelps: false,
+    }]);
   });
 });
 
