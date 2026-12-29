@@ -117,7 +117,7 @@ import {
   performPrepare,
 } from './advance-lane-run/prepare-dispatch.js';
 import { abandonAmbiguousIntentForStop, performAbandonGate, performCancel, performStop } from './advance-lane-run/stop-cancel.js';
-import { performCollect, performGate } from './advance-lane-run/collect-gate.js';
+import { finishCollectSizeDecision, performCollect, performGate } from './advance-lane-run/collect-gate.js';
 import { performReconcile } from './advance-lane-run/reconcile.js';
 import { performReview, reconcileReview, startCodeReviewBesideBriefCheck } from './advance-lane-run/review-fix.js';
 import { performAccept, performOpenPr, performPush } from './advance-lane-run/merge.js';
@@ -231,6 +231,16 @@ export interface AdvanceLaneRunDependencies {
    * park a head that a required reviewer role cannot take; absent → no check.
    */
   readonly attemptDiffFacts?: AttemptDiffFactsPort;
+  /**
+   * `policy.conductor.maxDiffLines`: changed lines a collected head's diff may have; a head past it
+   * parks `diff-too-large` right after collect. Absent or invalid → 1500.
+   */
+  readonly maxDiffLines?: number;
+  /**
+   * `policy.conductor.maxDiffFiles`: changed files a collected head's diff may touch; a head past it
+   * parks `diff-too-large` right after collect. Absent or invalid → 30.
+   */
+  readonly maxDiffFiles?: number;
   /**
    * What each required reviewer role's seats can embed in a review prompt, built from the
    * installation's seats and chains; absent → no check (today's behaviour).
@@ -596,7 +606,8 @@ export class AdvanceLaneRunUseCase implements AdvanceLaneRunPort {
       gathered = abandoned.gathered;
       decision = decide(decisionRecord, gathered.facts, request.nowIso);
     }
-    return this.performDecision(decisionRecord, gathered, decision, request);
+    const sizePark = await finishCollectSizeDecision(this.ctx, decisionRecord, gathered, decision, entries, request);
+    return sizePark ?? this.performDecision(decisionRecord, gathered, decision, request);
   }
 
   private async performDecision(

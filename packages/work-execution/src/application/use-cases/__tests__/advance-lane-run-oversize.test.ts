@@ -17,7 +17,7 @@ import { LaneRun } from '../../../domain/entities/LaneRun.js';
 import type { LaneRunRecord } from '../../../domain/lane-run-records.js';
 import type { LaneRunStateValue } from '../../../domain/value-objects/LaneRunState.vo.js';
 import { buildLaneRunStepKey } from '../../../domain/lane-run-keys.js';
-import { laneRunConductEntry } from '../../../domain/lane-run-step-facts.js';
+import { laneRunConductEntry, laneRunIntentEntry, laneRunResultEntry } from '../../../domain/lane-run-step-facts.js';
 import type { LaneRunJournalEntryRecord } from '../../../domain/lane-run-journal.js';
 import type { ReconcileAttemptResult } from '../../ports/in/ReconcileAttemptPort.in-port.js';
 import type {
@@ -579,13 +579,23 @@ interface FactsFake {
 }
 
 function factsFake(patchBytes: number, generatedPatchBytes = 0): FactsFake {
+  return factsCountFake(1, ['src/a.ts'], patchBytes, generatedPatchBytes);
+}
+
+/** A facts fake whose changed-line count, changed files and byte sizes are all chosen. */
+function factsCountFake(
+  changedLines: number,
+  files: readonly string[],
+  patchBytes = 0,
+  generatedPatchBytes = 0,
+): FactsFake {
   const reads: ReadAttemptDiffFactsRequest[] = [];
   return {
     reads,
     port: {
       readAttemptDiffFacts: async (request) => {
         reads.push(request);
-        return { outcome: 'read', changedLines: 1, files: ['src/a.ts'], patchBytes, generatedPatchBytes };
+        return { outcome: 'read', changedLines, files, patchBytes, generatedPatchBytes };
       },
     },
   };
@@ -603,6 +613,8 @@ async function collectWith(
     readonly limits?: ReviewEmbedLimits;
     readonly briefBytes?: number;
     readonly tier?: number;
+    readonly maxDiffLines?: number;
+    readonly maxDiffFiles?: number;
   },
 ): Promise<{ readonly harness: Harness; readonly result: Awaited<ReturnType<AdvanceLaneRunUseCase['advanceLaneRun']>> }> {
   const brief = options.briefBytes === undefined ? null : briefOfBytes(options.briefBytes);
@@ -616,6 +628,8 @@ async function collectWith(
     ...harness.deps,
     ...(options.facts === undefined ? {} : { attemptDiffFacts: options.facts }),
     ...(options.limits === undefined ? {} : { reviewEmbedLimits: options.limits }),
+    ...(options.maxDiffLines === undefined ? {} : { maxDiffLines: options.maxDiffLines }),
+    ...(options.maxDiffFiles === undefined ? {} : { maxDiffFiles: options.maxDiffFiles }),
   };
   const result = await new AdvanceLaneRunUseCase(deps).advanceLaneRun({
     runId: RUN_ID,
@@ -811,5 +825,138 @@ describe('early oversize park after collect', () => {
     }
     expect(harness.gateRequests).toHaveLength(1);
     expect(facts.reads).toHaveLength(1);
+  });
+
+  it('parks diff-too-large before acceptance when changed lines exceed maxDiffLines', async () => {
+    const facts = factsCountFake(1501, ['src/a.ts']);
+    const { harness, result } = await collectWith({ facts: facts.port });
+    expect(result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    // The collect happened, the gate and the review did not start.
+    expect(harness.callOrder).toEqual(['commit', 'collect']);
+    expect(harness.gateRequests).toHaveLength(0);
+    expect(harness.reviewRequests).toHaveLength(0);
+    expect(facts.reads).toEqual([{ attemptId: 'attempt-example-1', headCommit: COMMIT }]);
+    expect((await collectResultOf(harness))?.detail).toBe('l1501-max1500-f1-max30');
+    const saved = await harness.runRepo.get(RUN_ID);
+    expect(saved?.parked?.reason).toBe('diff-too-large');
+    expect(saved?.parked?.parkedFrom).toBe('collecting');
+  });
+
+  it('parks diff-too-large before acceptance when changed files exceed maxDiffFiles', async () => {
+    const files = Array.from({ length: 31 }, (_, index) => `src/file-${index}.ts`);
+    const facts = factsCountFake(10, files);
+    const { harness, result } = await collectWith({ facts: facts.port });
+    expect(result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    expect(harness.gateRequests).toHaveLength(0);
+    expect(harness.reviewRequests).toHaveLength(0);
+    expect((await collectResultOf(harness))?.detail).toBe('l10-max1500-f31-max30');
+  });
+
+  it('allows diffs at exact maxDiffLines and maxDiffFiles bounds', async () => {
+    const files = Array.from({ length: 30 }, (_, index) => `src/file-${index}.ts`);
+    const facts = factsCountFake(1500, files);
+    const atDefaults = await collectWith({ facts: facts.port });
+    expect(atDefaults.result).toMatchObject(COLLECTED);
+    expect((await atDefaults.harness.runRepo.get(RUN_ID))?.parked).toBeNull();
+    // One line or one file past the bound parks.
+    const parked = { outcome: 'parked', reason: 'diff-too-large', qualifier: null };
+    expect((await collectWith({ facts: factsCountFake(1501, files).port })).result).toEqual(parked);
+    expect((await collectWith({ facts: factsCountFake(1500, [...files, 'src/one-more.ts']).port })).result).toEqual(parked);
+    // A configured bound counts lines and files up to itself exactly.
+    const facts2 = factsCountFake(100, ['src/a.ts', 'src/b.ts']);
+    const atConfigured = await collectWith({ facts: facts2.port, maxDiffLines: 100, maxDiffFiles: 2 });
+    expect(atConfigured.result).toMatchObject(COLLECTED);
+    expect((await collectResultOf(atConfigured.harness))?.reasonCode).toBe('collected');
+  });
+
+  it('applies configured maxDiffLines and maxDiffFiles overrides and reads diff facts once', async () => {
+    const lower = await collectWith({ facts: factsCountFake(101, ['src/a.ts']).port, maxDiffLines: 100 });
+    expect(lower.result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    expect((await collectResultOf(lower.harness))?.detail).toBe('l101-max100-f1-max30');
+    const higher = await collectWith({ facts: factsCountFake(2000, ['src/a.ts']).port, maxDiffLines: 2000 });
+    expect(higher.result).toMatchObject(COLLECTED);
+    const facts = factsCountFake(100, ['src/a.ts', 'src/b.ts', 'src/c.ts']);
+    const both = await collectWith({ facts: facts.port, maxDiffLines: 2000, maxDiffFiles: 2 });
+    expect(both.result).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+    expect((await collectResultOf(both.harness))?.detail).toBe('l100-max2000-f3-max2');
+    expect(facts.reads).toHaveLength(1);
+    // Below the line and file limits, the one read also serves the reviewer check.
+    const embed = factsCountFake(100, ['src/a.ts'], 200_000);
+    const byReviewer = await collectWith({ facts: embed.port, limits: limitsOf({ role: 'reviewer', seats: [OCM] }) });
+    expect((await collectResultOf(byReviewer.harness))?.detail).toBe('p200000-g0-b8-l119000-reviewer');
+    expect(embed.reads).toHaveLength(1);
+  });
+
+  /** A run in `collecting` whose attempt is collected, with a journalled collect intent and no saved park. */
+  async function interruptedCollect(): Promise<Harness> {
+    const ended = endedAttempt({ runner: CONDUCTED_RUNNER });
+    const harness = await makeHarness(runRecord(), [{ ...ended, state: 'collected', artifacts: COLLECTED_ARTIFACTS }]);
+    harness.setManifestVerdict('sealed');
+    await conduct(harness, 'collecting', NOW);
+    const intent = await harness.runJournal.append(laneRunIntentEntry(harness.deps.newUlid(), RUN_ID, collectKey(), null, NOW));
+    expect(intent.outcome).toBe('appended');
+    return harness;
+  }
+
+  async function journalCollectResult(harness: Harness, reasonCode: 'collected' | 'diff-too-large'): Promise<void> {
+    const entry = laneRunResultEntry(harness.deps.newUlid(), RUN_ID, collectKey(), 'completed', reasonCode, NOW);
+    expect((await harness.runJournal.append(entry)).outcome).toBe('appended');
+  }
+
+  function nextPass(deps: Harness['deps']): ReturnType<AdvanceLaneRunUseCase['advanceLaneRun']> {
+    return new AdvanceLaneRunUseCase(deps).advanceLaneRun({
+      runId: RUN_ID, lease: { holderId: HOLDER, fence: 1 }, halted: false, nowIso: LATER,
+    });
+  }
+
+  it('parks on the next pass when a journalled diff-too-large result has no park yet', async () => {
+    const harness = await interruptedCollect();
+    await journalCollectResult(harness, 'diff-too-large');
+    const facts = factsCountFake(1501, ['src/a.ts']);
+    expect(await nextPass({ ...harness.deps, attemptDiffFacts: facts.port })).toEqual({
+      outcome: 'parked', reason: 'diff-too-large', qualifier: null,
+    });
+    expect((await harness.runRepo.get(RUN_ID))?.parked?.parkedFrom).toBe('collecting');
+    expect(harness.gateRequests).toHaveLength(0);
+    // The recorded decision is used; nothing is measured again.
+    expect(facts.reads).toHaveLength(0);
+    // A collect within the limits enters the gate as before.
+    const within = await interruptedCollect();
+    await journalCollectResult(within, 'collected');
+    expect(await nextPass(within.deps)).toMatchObject({ outcome: 'entered', state: 'gating' });
+  });
+
+  it('does not go on when the journal cannot be read, and parks on the pass after it', async () => {
+    const harness = await interruptedCollect();
+    await journalCollectResult(harness, 'diff-too-large');
+    const runJournal: Harness['deps']['runJournal'] = {
+      append: (...args) => harness.runJournal.append(...args),
+      listForKey: (key) => harness.runJournal.listForKey(key),
+      listForRun: async () => {
+        throw new Error('journal unreadable');
+      },
+    };
+    const before = await harness.runJournal.listForRun(RUN_ID);
+    await expect(nextPass({ ...harness.deps, runJournal })).rejects.toThrow('journal unreadable');
+    expect(await harness.runJournal.listForRun(RUN_ID)).toEqual(before);
+    expect(harness.gateRequests).toHaveLength(0);
+    expect(await nextPass(harness.deps)).toEqual({ outcome: 'parked', reason: 'diff-too-large', qualifier: null });
+  });
+
+  it('measures a collected head whose collect result was never journalled', async () => {
+    const harness = await interruptedCollect();
+    const facts = factsCountFake(1501, ['src/a.ts']);
+    expect(await nextPass({ ...harness.deps, attemptDiffFacts: facts.port })).toEqual({
+      outcome: 'parked', reason: 'diff-too-large', qualifier: null,
+    });
+    expect(await collectResultOf(harness)).toMatchObject({
+      outcome: 'reconciled', reasonCode: 'diff-too-large', detail: 'l1501-max1500-f1-max30',
+    });
+    expect(facts.reads).toHaveLength(1);
+    // At the bound the collect is reconciled as before.
+    const within = await interruptedCollect();
+    expect(await nextPass({ ...within.deps, attemptDiffFacts: factsCountFake(1500, ['src/a.ts']).port })).toMatchObject({
+      outcome: 'acted', step: 'collect', result: 'reconciled', reasonCode: 'collected',
+    });
   });
 });
