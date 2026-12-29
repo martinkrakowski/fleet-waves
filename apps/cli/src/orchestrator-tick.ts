@@ -303,6 +303,14 @@ function tickRuntimeOf(
   };
 }
 
+/** A tick that got an answer it could use, or needed none; any other outcome is a refused or unknown tick. */
+const COMPLETED_OUTCOMES: ReadonlySet<RunOrchestratorTickResult['outcome']> = new Set([
+  'proposed',
+  'actions-applied',
+  'no-op',
+  'skipped-unchanged',
+] as const);
+
 function tickSummaryOf(result: RunOrchestratorTickResult): Record<string, unknown> {
   return {
     tickId: result.tickId,
@@ -349,7 +357,7 @@ export async function orchestratorTickCommand(
     const input: OrchestratorSnapshotInput | undefined = await read(built);
     const result = await built.useCase.execute({ mode: 'shadow', input });
     printJson(io, tickSummaryOf(result));
-    return result.outcome === 'failed' || result.journal === 'failed' ? 1 : 0;
+    return COMPLETED_OUTCOMES.has(result.outcome) && result.journal !== 'failed' ? 0 : 1;
   } catch {
     return unknown(io, 'tick-failed');
   }

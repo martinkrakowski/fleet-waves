@@ -233,6 +233,27 @@ describe('orchestrator tick commands', () => {
     });
   });
 
+  it('exits 0 only for a completed tick and 1 when the model gave nothing usable', async () => {
+    const cases = [
+      ['proposed', 0],
+      ['actions-applied', 0],
+      ['no-op', 0],
+      ['skipped-unchanged', 0],
+      ['model-unavailable', 1],
+      ['unparseable', 1],
+      ['failed', 1],
+    ] as const;
+    for (const [outcome, code] of cases) {
+      const answer = await run(['tick', '--once'], runtimeOf(installationOf()), {
+        stateDir,
+        buildOrchestratorTick: async () => fakeWiring(async () => tickSummary({ outcome })),
+        readTickInput: async () => snapshotOf(),
+      });
+      expect(answer.code, outcome).toBe(code);
+      expect(JSON.parse(answer.stdout), outcome).toMatchObject({ tickId: ID_A, outcome });
+    }
+  });
+
   it('refuses to tick when the block resolves to off', async () => {
     const build = vi.fn(async () => fakeWiring(async () => tickSummary()));
     for (const policy of [installPolicyOf({ mode: 'off' }), installPolicyOf()]) {
@@ -489,18 +510,19 @@ describe('orchestrator tick commands', () => {
 
   it('refuses unknown and reserved keys and extra arguments as usage errors', async () => {
     const runtime = runtimeOf(installationOf());
-    for (const argv of [
-      ['ticks', 'list', '--bogus'],
-      ['tick', '--once', 'extra'],
-      ['tick', '--once', '--__proto__'],
-      ['ticks', 'list', '--constructor', 'value'],
-      ['ticks', 'list', '--prototype', 'value'],
-      ['ticks', 'show', ID_A, 'extra'],
-    ]) {
+    const cases: ReadonlyArray<readonly [readonly string[], string]> = [
+      [['ticks', 'list', '--bogus'], 'Unknown flag'],
+      [['tick', '--once', 'extra'], 'Unexpected argument'],
+      [['tick', '--once', '--__proto__'], 'Unknown flag'],
+      [['ticks', 'list', '--constructor', 'value'], 'Unknown flag'],
+      [['ticks', 'list', '--prototype', 'value'], 'Unknown flag'],
+      [['ticks', 'show', ID_A, 'extra'], 'Unexpected argument'],
+    ];
+    for (const [argv, message] of cases) {
       const answer = await run(argv, runtime, { stateDir });
       expect(answer.code, JSON.stringify(argv)).toBe(2);
       expect(answer.stdout).toBe('');
-      expect(answer.stderr).not.toBe('');
+      expect(answer.stderr.trim(), JSON.stringify(argv)).toBe(message);
     }
   });
 
