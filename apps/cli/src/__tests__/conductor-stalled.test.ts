@@ -129,10 +129,11 @@ async function seedParkedRun(
   entryId: string,
   prNumber: number | null = null,
   retried = false,
+  reason: 'ambiguous' | 'step-refused' = 'ambiguous',
 ): Promise<void> {
   await seedWorkOrder(runtime, workOrderId);
   const parked = {
-    reason: 'step-refused',
+    reason,
     qualifier: 'prepare',
     parkedFrom: 'fixing',
     questionId: null,
@@ -364,6 +365,22 @@ describe('stall attention through the live conductor driver (PT1a, SN2)', () => 
     // Never a second automatic resume on a later pass.
     await driver.pass.runPass({ holderId: HOLDER, nowIso: new Date().toISOString() });
     expect((await runtime.conductor.laneRunJournal.listForKey(key.key)).filter((entry) => entry.kind === 'intent')).toHaveLength(1);
+  });
+
+  it('an old park whose cause cannot pass by itself is never resumed, and its stall item is raised at once', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'fleet-v2-no-resume-stall-'));
+    const runtime = runtimeOf(stateDir);
+    await seedParkedRun(runtime, RUN_OLD, WORK_ORDER_OLD, 61, 'blocker', '01M64PT1PX2MAZVQDYAYMZ7WN1', null, false, 'step-refused');
+    const driver = buildLiveConductorDriver(runtime, { maxActiveRuns: 1, stateDir });
+    await driver.pass.runPass({ holderId: HOLDER, nowIso: new Date().toISOString() });
+    const key = laneRunResumeKey(RUN_OLD, 1, 'web');
+    if (!key.ok) {
+      throw new Error('key');
+    }
+    expect(await runtime.conductor.laneRunJournal.listForKey(key.key)).toEqual([]);
+    const stall = (await items(runtime)).filter((entry) => entry.item.kind === 'conductor-stall');
+    expect(stall).toHaveLength(1);
+    expect(stall[0]!.item).toMatchObject({ state: 'open', subject: { kind: 'run', ref: RUN_OLD } });
   });
 
   it('a run under the policy threshold raises nothing', async () => {

@@ -592,4 +592,48 @@ describe("API setup guard", () => {
       expect(response.body).toEqual({ error: "Not Found" });
     });
   });
+
+  describe("encoded setup paths in normal mode", () => {
+    let reached: Mock<() => void>;
+
+    beforeEach(async () => {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      reached = vi.fn<() => void>();
+      const app = createApp();
+      app.use(setupGuardMiddleware);
+      app.use(securityMiddleware);
+      app.use(
+        eventHandler(() => {
+          reached();
+          return { ok: true };
+        }),
+      );
+      server = createServer(toNodeListener(app));
+      await new Promise<void>((resolve) => {
+        server.listen(0, "127.0.0.1", () => resolve());
+      });
+      baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    });
+
+    it("404s encoded setup paths in normal mode for both unconfigured and configured runtimes", async () => {
+      const cases = [
+        { method: "GET", path: "/%73etup/state" },
+        { method: "POST", path: "/s%65tup/write" },
+        { method: "POST", path: "/%73etup/detect" },
+      ];
+      const expectNotFound = async (): Promise<void> => {
+        for (const { method, path } of cases) {
+          const response = await request(path, { method });
+          expect(response.status, `${method} ${path}`).toBe(404);
+          expect(response.body, `${method} ${path}`).toEqual({ error: "Not Found" });
+        }
+        expect(reached).not.toHaveBeenCalled();
+      };
+      // Unconfigured first, where the setup guard alone answers; then configured.
+      await expectNotFound();
+      configureFleetApiRuntime({ stateDir: tempDir });
+      setActiveApiToken(TOKEN);
+      await expectNotFound();
+    });
+  });
 });
