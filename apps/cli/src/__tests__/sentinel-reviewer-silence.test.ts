@@ -66,10 +66,11 @@ function deps(over: {
   readonly runs?: readonly RunRow[];
   readonly journals?: ReadonlyMap<string, readonly unknown[]>;
   readonly attempts?: readonly unknown[];
+  readonly listAllAttempts?: () => Promise<unknown>;
 }): ReviewerSilenceDeps {
   return {
     loadRuns: async () => ({ listing: { runInfo: over.runs ?? [] }, journals: over.journals ?? new Map() }),
-    listAllAttempts: async () => over.attempts ?? [],
+    listAllAttempts: over.listAllAttempts ?? (async () => over.attempts ?? []),
     nowMs: () => NOW_MS,
   };
 }
@@ -149,6 +150,18 @@ describe('sentinel reviewerSilence reader', () => {
 
     // No store content at all is the same ok empty reading, never unavailable.
     expect(await reviewerSilenceOf(deps({}))).toEqual([]);
+
+    // An attempt listing that fails or is oversized cannot change an empty window reading.
+    const failedAttemptListing = deps({
+      listAllAttempts: async () => {
+        throw new Error('unreadable');
+      },
+    });
+    expect(await reviewerSilenceOf(failedAttemptListing)).toEqual([]);
+    const oversizedAttemptListing = deps({
+      listAllAttempts: async () => Array.from({ length: 20_001 }, () => null),
+    });
+    expect(await reviewerSilenceOf(oversizedAttemptListing)).toEqual([]);
 
     // One entry just inside the six-hour window is kept, so the empty case is a window judgement.
     const inside = new Map([

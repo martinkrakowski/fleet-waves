@@ -902,6 +902,70 @@ function reviewerOutcomeOf(reasonCode: unknown, detail: unknown): ReviewerObserv
   return 'other';
 }
 
+/** One review result in the silence window, before its reviewer seat is resolved. */
+interface ReviewerSilenceReview {
+  readonly runId: string;
+  readonly seatIndex: number;
+  readonly head: string;
+  readonly atIso: string;
+  readonly reasonCode: unknown;
+  readonly detail: unknown;
+}
+
+/** The result of reading one journal entry as a possible review result. */
+type ReviewerSilenceReviewRead =
+  | { readonly status: 'review'; readonly review: ReviewerSilenceReview }
+  | { readonly status: 'ignored' }
+  | { readonly status: 'invalid' };
+
+/** One journal entry as a review result, or as an entry that is not one. */
+function reviewerSilenceReviewOf(
+  entry: unknown,
+  runId: string,
+  nowMs: number,
+): ReviewerSilenceReviewRead {
+  if (ownData(entry, 'kind') !== 'result') return { status: 'ignored' };
+  const key = ownData(entry, 'key');
+  if (typeof key !== 'string') return { status: 'ignored' };
+  const match = REVIEWER_SILENCE_KEY.exec(key);
+  if (match === null) return { status: 'ignored' };
+  const atIso = ownData(entry, 'recordedAtIso');
+  if (!isZonedIsoDateTime(atIso)) return { status: 'invalid' };
+  const atMs = Date.parse(atIso);
+  if (atMs < nowMs - REVIEWER_SILENCE_WINDOW_MS || atMs > nowMs) return { status: 'ignored' };
+  const entryRunId = ownData(entry, 'runId');
+  if (typeof entryRunId !== 'string' || entryRunId === '' || entryRunId !== runId) return { status: 'invalid' };
+  return {
+    status: 'review',
+    review: {
+      runId: entryRunId,
+      seatIndex: Number(match[1]),
+      head: match[2],
+      atIso,
+      reasonCode: ownData(entry, 'reasonCode'),
+      detail: ownData(entry, 'detail'),
+    },
+  };
+}
+
+/** The review results in the window, without reading the attempt store yet. */
+function reviewerSilenceReviews(
+  journals: ReadonlyMap<string, readonly unknown[]>,
+  nowMs: number,
+): readonly ReviewerSilenceReview[] | null {
+  const reviews: ReviewerSilenceReview[] = [];
+  for (const [runId, entries] of journals) {
+    const list = denseList(entries, BACKLOG_MAX_JOURNAL_ENTRIES);
+    if (list === null) return null;
+    for (const entry of list) {
+      const read = reviewerSilenceReviewOf(entry, runId, nowMs);
+      if (read.status === 'invalid') return null;
+      if (read.status === 'review') reviews.push(read.review);
+    }
+  }
+  return reviews;
+}
+
 function sameSeatIds(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((id, index) => id === b[index]);
 }
@@ -957,32 +1021,25 @@ export async function readReviewerSilence(deps: ReviewerSilenceDeps): Promise<re
   try {
     const snapshot = await deps.loadRuns();
     if (snapshot === null) return null;
+    const reviews = reviewerSilenceReviews(snapshot.journals, deps.nowMs());
+    if (reviews === null) return null;
+    // With no review result in the window, the attempt store is not needed and its state cannot change the reading.
+    if (reviews.length === 0) return [];
     const attempts = reviewerSilenceAttempts(await deps.listAllAttempts());
     if (attempts === null) return null;
     const runsById = new Map(snapshot.listing.runInfo.map((run) => [run.runId, run]));
-    const nowMs = deps.nowMs();
     const rows: ReviewerAttemptObservation[] = [];
-    for (const [runId, entries] of snapshot.journals) {
-      const list = denseList(entries, BACKLOG_MAX_JOURNAL_ENTRIES);
-      if (list === null) return null;
-      for (const entry of list) {
-        if (ownData(entry, 'kind') !== 'result') continue;
-        const key = ownData(entry, 'key');
-        if (typeof key !== 'string') continue;
-        const match = REVIEWER_SILENCE_KEY.exec(key);
-        if (match === null) continue;
-        const atIso = ownData(entry, 'recordedAtIso');
-        if (!isZonedIsoDateTime(atIso)) return null;
-        const atMs = Date.parse(atIso);
-        if (atMs < nowMs - REVIEWER_SILENCE_WINDOW_MS || atMs > nowMs) continue;
-        const entryRunId = ownData(entry, 'runId');
-        if (typeof entryRunId !== 'string' || entryRunId === '' || entryRunId !== runId) return null;
-        const run = runsById.get(entryRunId);
-        if (run === undefined) return null;
-        const seat = reviewerSeatOf(Number(match[1]), match[2], run.attemptIds, attempts);
-        if (seat === null) return null;
-        rows.push({ seat, runId, atIso, outcome: reviewerOutcomeOf(ownData(entry, 'reasonCode'), ownData(entry, 'detail')) });
-      }
+    for (const review of reviews) {
+      const run = runsById.get(review.runId);
+      if (run === undefined) return null;
+      const seat = reviewerSeatOf(review.seatIndex, review.head, run.attemptIds, attempts);
+      if (seat === null) return null;
+      rows.push({
+        seat,
+        runId: review.runId,
+        atIso: review.atIso,
+        outcome: reviewerOutcomeOf(review.reasonCode, review.detail),
+      });
     }
     return summarizeReviewerSilence(rows);
   } catch {
