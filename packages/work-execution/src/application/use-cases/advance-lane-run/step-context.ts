@@ -283,6 +283,7 @@ async function parkCausesFor(
 const OUTSIDE_SCOPE_DETAILS: readonly string[] = ['diff-check-outside-owned-paths', 'diff-check-outside-allowed-paths'];
 const OUTSIDE_SCOPE_RULES: readonly string[] = ['outside-owned-paths', 'outside-allowed-paths'];
 const FINDINGS_DETAIL = /^\d+ finding\(s\): (.+)$/;
+const DIFF_FINDINGS_PREFIX = 'edit-only commit refused: diff-findings (';
 const SAFE_SCOPE_PATH = /^[A-Za-z0-9][A-Za-z0-9._/()[\]-]{0,199}$/;
 
 function isJournalScopeCause(cause: ParkCause): boolean {
@@ -292,8 +293,8 @@ function isJournalScopeCause(cause: ParkCause): boolean {
   );
 }
 
-/** The findings body of a refused collect or gate journal entry, when it carries `<N> finding(s): ...`. */
-function findingsBodyOf(entry: unknown): string | null {
+/** The findings body and its separator of a refused collect or gate journal entry, else null. */
+function findingsBodyOf(entry: unknown): { readonly body: string; readonly separator: '; ' | ', ' } | null {
   if (typeof entry !== 'object' || entry === null) {
     return null;
   }
@@ -304,18 +305,46 @@ function findingsBodyOf(entry: unknown): string | null {
   if (!relevant || typeof record['detail'] !== 'string') {
     return null;
   }
-  const match = FINDINGS_DETAIL.exec(record['detail']);
-  return match === null ? null : match[1]!;
+  const detail = record['detail'];
+  const match = FINDINGS_DETAIL.exec(detail);
+  if (match !== null) {
+    return { body: match[1]!, separator: '; ' };
+  }
+  if (!detail.startsWith(DIFF_FINDINGS_PREFIX)) {
+    return null;
+  }
+  if (detail.endsWith('...)')) {
+    return { body: detail.slice(DIFF_FINDINGS_PREFIX.length, -4), separator: ', ' };
+  }
+  if (detail.endsWith(')')) {
+    return { body: detail.slice(DIFF_FINDINGS_PREFIX.length, -1), separator: ', ' };
+  }
+  return null;
 }
 
-/** The unique, re-screened outside-scope path of one `<path>[:<line>] <rule>` finding, else null. */
+/** A repo-relative path after the line suffix is removed, only when it passes the safe screen. */
+function screenedScopePath(raw: string): string | null {
+  const path = raw.replace(/:\d+$/, '');
+  return SAFE_SCOPE_PATH.test(path) && screenedLine(path, 200) === path ? path : null;
+}
+
+/** The re-screened outside-scope path of one `<path>[:<line>] <rule>` finding, else null. */
 function scopePathOf(finding: string): string | null {
   const split = finding.lastIndexOf(' ');
   if (split < 1 || !OUTSIDE_SCOPE_RULES.includes(finding.slice(split + 1))) {
     return null;
   }
-  const path = finding.slice(0, split).replace(/:\d+$/, '');
-  return SAFE_SCOPE_PATH.test(path) && screenedLine(path, 200) === path ? path : null;
+  return screenedScopePath(finding.slice(0, split));
+}
+
+/** The re-screened outside-scope path of one `<rule>@<path>` finding, else null. */
+function ruleAtPathScopePathOf(finding: string): string | null {
+  for (const rule of OUTSIDE_SCOPE_RULES) {
+    if (finding.startsWith(rule + '@')) {
+      return screenedScopePath(finding.slice(rule.length + 1));
+    }
+  }
+  return null;
 }
 
 /** Outside-scope paths from the newest matching entry of an attempt's journal, unique in encounter order. */
@@ -326,12 +355,12 @@ function outsideScopePathsOf(entries: unknown): readonly string[] {
   const paths: string[] = [];
   const seen = new Set<string>();
   for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const body = findingsBodyOf(entries[index]);
-    if (body === null) {
+    const findings = findingsBodyOf(entries[index]);
+    if (findings === null) {
       continue;
     }
-    for (const finding of body.split('; ')) {
-      const path = scopePathOf(finding);
+    for (const finding of findings.body.split(findings.separator)) {
+      const path = findings.separator === ', ' ? ruleAtPathScopePathOf(finding) : scopePathOf(finding);
       if (path !== null && !seen.has(path)) {
         seen.add(path);
         paths.push(path);

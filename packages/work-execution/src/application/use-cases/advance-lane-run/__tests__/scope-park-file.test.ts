@@ -122,6 +122,38 @@ describe('outside-scope file in the park notice', () => {
     );
   });
 
+  it('reads production rule-at-path diff-findings details and keeps the file and extra count', async () => {
+    const single = await noticeFor(COLLECT_REFUSAL, {
+      listJournalEntriesForAttempt: async () => [
+        entry('edit-only commit refused: diff-findings (outside-owned-paths@packages/example/other.ts)'),
+      ],
+    });
+    expect(single.causes).toEqual([{
+      step: 'collect', reasonCode: 'edit-only-diff-findings', detail: null, resumeHelps: false,
+      file: 'packages/example/other.ts',
+    }]);
+    expect(parkCauseText(single.causes![0]!)).toBe(
+      'collect/edit-only-diff-findings, resume does not help, outside-scope file: packages/example/other.ts',
+    );
+
+    const multiple = await noticeFor(COLLECT_REFUSAL, {
+      listJournalEntriesForAttempt: async () => [
+        entry('edit-only commit refused: diff-findings (outside-owned-paths@packages/example/a.ts, secret-shape@packages/example/b.ts, outside-allowed-paths@packages/example/c.ts, outside-owned-paths@packages/example/a.ts...)'),
+      ],
+    });
+    expect(multiple.causes).toEqual([{
+      step: 'collect', reasonCode: 'edit-only-diff-findings', detail: null, resumeHelps: false,
+      file: 'packages/example/a.ts', more: 1,
+    }]);
+
+    const omitted = await noticeFor(COLLECT_REFUSAL, {
+      listJournalEntriesForAttempt: async () => [
+        entry('edit-only commit refused: diff-findings (outside-owned-paths@<path-omitted>, secret-shape@packages/example/secret.txt)'),
+      ],
+    });
+    expect(omitted.causes![0]).not.toHaveProperty('file');
+  });
+
   it('ignores secret-pattern findings and falls back cleanly when the attempt journal is absent or throws', async () => {
     const withSecrets = await noticeFor(COLLECT_REFUSAL, {
       listJournalEntriesForAttempt: async () => [
