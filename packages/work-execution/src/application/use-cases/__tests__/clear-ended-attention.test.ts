@@ -269,4 +269,103 @@ describe('clearEndedAttentionItems', () => {
     expect(result).toEqual(completed(1));
     expect(clearedItemIds(harness.cleared)).toEqual(['att-crashed-free']);
   });
+
+  it('does not treat a missing attempt row as ended for a dead-attempt item', async () => {
+    const harness = makeHarness({
+      items: [item('att-dead', 'dead-attempt', 'attempt', 'attempt-gone')],
+      attempts: [],
+      reservations: [slot('slot-gone', true, 'attempt-gone')],
+    });
+
+    const result = await clearEndedAttentionItems(harness.deps, { enabled: true });
+
+    expect(result).toEqual(completed(0));
+    expect(harness.cleared).toEqual([]);
+  });
+
+  it('refuses malformed store rows instead of reading them as released or throwing', async () => {
+    const items = [
+      item('att-leaked', 'leaked-slot', 'reservation', 'slot-1'),
+      item('att-dead', 'dead-attempt', 'attempt', 'attempt-1'),
+    ];
+    const malformedRows = [
+      [{ reservationId: 'slot-1', released: 'false', attemptId: 'attempt-1' }],
+      [null],
+    ] as unknown as readonly (readonly {
+      reservationId: string;
+      released: boolean;
+      attemptId?: string;
+    }[])[];
+
+    for (const reservations of malformedRows) {
+      const harness = makeHarness({
+        items,
+        attempts: [attempt('attempt-1')],
+        reservations,
+      });
+
+      const result = await clearEndedAttentionItems(harness.deps, { enabled: true });
+
+      expect(result).toEqual(completed(0, ['reservations']));
+      expect(harness.cleared).toEqual([]);
+    }
+  });
+
+  it('passes the read snapshot so a raise before the clear leaves the newer item open', async () => {
+    const original = item('att-dead', 'dead-attempt', 'attempt', 'attempt-1');
+    let stored = { ...original };
+    const seen: { itemId: string; raisedCount: number; lastRaisedAtIso: string }[] = [];
+    const harness = makeHarness({
+      items: [original],
+      attempts: [attempt('attempt-1')],
+    });
+    const deps: ClearEndedAttentionDeps = {
+      ...harness.deps,
+      readWorkOrderStates: async () => {
+        const raised = {
+          ...stored,
+          lastRaisedAtIso: '2026-11-01T00:05:00.000Z',
+          raisedCount: 2,
+        };
+        stored = raised;
+        // A store that hands out its live record and raises in place.
+        Object.assign(original, raised);
+        return { ok: true, items: [] };
+      },
+      clearItem: async (_item, expected) => {
+        seen.push({
+          itemId: expected.itemId,
+          raisedCount: expected.raisedCount,
+          lastRaisedAtIso: expected.lastRaisedAtIso,
+        });
+        if (
+          stored.raisedCount !== expected.raisedCount ||
+          stored.lastRaisedAtIso !== expected.lastRaisedAtIso ||
+          stored.state !== expected.state
+        ) {
+          return 'unchanged';
+        }
+        stored = { ...stored, state: 'cleared' };
+        return 'cleared';
+      },
+    };
+
+    const result = await clearEndedAttentionItems(deps, { enabled: true });
+
+    expect(result).toEqual({
+      outcome: 'completed',
+      cleared: 0,
+      unchanged: 1,
+      failed: 0,
+      unreadableStores: [],
+    });
+    expect(seen).toEqual([
+      {
+        itemId: 'att-dead',
+        raisedCount: 1,
+        lastRaisedAtIso: '2026-11-01T00:00:00.000Z',
+      },
+    ]);
+    expect(stored.state).toBe('open');
+  });
 });

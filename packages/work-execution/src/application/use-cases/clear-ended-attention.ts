@@ -45,6 +45,14 @@ interface WorkOrderState {
   readonly ended: boolean;
 }
 
+/** The item version the pass read; the store clears only while it still matches. */
+export interface ClearEndedAttentionItemSnapshot {
+  readonly itemId: string;
+  readonly state: AttentionItemRecord['state'];
+  readonly raisedCount: number;
+  readonly lastRaisedAtIso: string;
+}
+
 /** The stores the helper reads and the one action it takes. */
 export interface ClearEndedAttentionDeps {
   /** The open attention items, in store order. */
@@ -55,8 +63,11 @@ export interface ClearEndedAttentionDeps {
   readonly readReservationStates: () => Promise<EndedAttentionStoreRead<ReservationState>>;
   /** The known work orders and whether they have ended. */
   readonly readWorkOrderStates: () => Promise<EndedAttentionStoreRead<WorkOrderState>>;
-  /** Clears one item; the answer is what the store made of it. */
-  readonly clearItem: (item: AttentionItemRecord) => Promise<'cleared' | 'unchanged' | 'failed'>;
+  /** Clears one item only while it still matches the snapshot the pass read. */
+  readonly clearItem: (
+    item: AttentionItemRecord,
+    expected: ClearEndedAttentionItemSnapshot,
+  ) => Promise<'cleared' | 'unchanged' | 'failed'>;
 }
 
 /** The switch of the helper; it is off unless it is explicitly on. */
@@ -79,16 +90,56 @@ export type ClearEndedAttentionResult =
 
 const ENDED_KINDS: ReadonlySet<string> = new Set(ENDED_ATTENTION_COMPACTION_KINDS);
 
-/** One store read: its rows, or a refusal. A throw is a refusal, never a crash. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isAttentionItemRow(row: unknown): row is AttentionItemRecord {
+  if (!isRecord(row) || !isRecord(row.subject)) {
+    return false;
+  }
+  return (
+    typeof row.itemId === 'string' &&
+    typeof row.kind === 'string' &&
+    typeof row.state === 'string' &&
+    typeof row.subject.kind === 'string' &&
+    typeof row.subject.ref === 'string' &&
+    typeof row.raisedCount === 'number' &&
+    typeof row.lastRaisedAtIso === 'string'
+  );
+}
+
+function isAttemptRow(row: unknown): row is AttemptState {
+  return isRecord(row) && typeof row.attemptId === 'string' && typeof row.ended === 'boolean';
+}
+
+function isReservationRow(row: unknown): row is ReservationState {
+  if (!isRecord(row) || typeof row.reservationId !== 'string' || typeof row.released !== 'boolean') {
+    return false;
+  }
+  return row.attemptId === undefined || row.attemptId === null || typeof row.attemptId === 'string';
+}
+
+function isWorkOrderRow(row: unknown): row is WorkOrderState {
+  return isRecord(row) && typeof row.workOrderId === 'string' && typeof row.ended === 'boolean';
+}
+
+/** One store read: its validated rows, or a refusal. A throw is a refusal, never a crash. */
 async function readStore<T>(
-  read: () => Promise<EndedAttentionStoreRead<T>>,
+  read: () => Promise<EndedAttentionStoreRead<unknown>>,
+  isRow: (row: unknown) => row is T,
 ): Promise<EndedAttentionStoreRead<T>> {
   try {
     const answer = await read();
     if (!answer.ok || !Array.isArray(answer.items)) {
       return { ok: false };
     }
-    return answer;
+    for (let index = 0; index < answer.items.length; index += 1) {
+      if (!isRow(answer.items[index])) {
+        return { ok: false };
+      }
+    }
+    return { ok: true, items: answer.items as readonly T[] };
   } catch {
     return { ok: false };
   }
@@ -139,7 +190,7 @@ function endedRefs(
       // no attempt row and is ended only when every slot it took is released.
       const isEnded = known.has(ref)
         ? ended.has(ref) && !held.has(ref)
-        : released.has(ref) && !held.has(ref);
+        : item.kind === 'crashed-start' && released.has(ref) && !held.has(ref);
       if (!isEnded) {
         continue;
       }
@@ -164,13 +215,24 @@ function endedRefs(
   ];
 }
 
-/** Clears one item; a throw is a failure of that item, never of the pass. */
+/** The version of one item as the pass read it. */
+function snapshotOf(item: AttentionItemRecord): ClearEndedAttentionItemSnapshot {
+  return {
+    itemId: item.itemId,
+    state: item.state,
+    raisedCount: item.raisedCount,
+    lastRaisedAtIso: item.lastRaisedAtIso,
+  };
+}
+
+/** Clears one item only while it still matches its snapshot; a throw is a failure. */
 async function clearOne(
   deps: ClearEndedAttentionDeps,
   item: AttentionItemRecord,
+  expected: ClearEndedAttentionItemSnapshot,
 ): Promise<'cleared' | 'unchanged' | 'failed'> {
   try {
-    return await deps.clearItem(item);
+    return await deps.clearItem(item, expected);
   } catch {
     return 'failed';
   }
@@ -190,17 +252,24 @@ export async function clearEndedAttentionItems(
   if (options.enabled !== true) {
     return { outcome: 'disabled' };
   }
-  const attention = await readStore(() => deps.readOpenAttentionItems());
+  const attention = await readStore(() => deps.readOpenAttentionItems(), isAttentionItemRow);
   if (!attention.ok) {
     return { outcome: 'unreadable', store: 'attention' };
   }
   const eligible = attention.items
     .filter((item) => item.state === 'open' && ENDED_KINDS.has(item.kind))
     .slice(0, ATTENTION_COMPACTION_MAX_ITEMS);
+  // Capture the snapshot before any other read or clear can race with a raise.
+  const snapshots = new Map<string, ClearEndedAttentionItemSnapshot>();
+  for (const entry of eligible) {
+    if (!snapshots.has(entry.itemId)) {
+      snapshots.set(entry.itemId, snapshotOf(entry));
+    }
+  }
 
-  const attempts = await readStore(() => deps.readAttemptStates());
-  const reservations = await readStore(() => deps.readReservationStates());
-  const workOrders = await readStore(() => deps.readWorkOrderStates());
+  const attempts = await readStore(() => deps.readAttemptStates(), isAttemptRow);
+  const reservations = await readStore(() => deps.readReservationStates(), isReservationRow);
+  const workOrders = await readStore(() => deps.readWorkOrderStates(), isWorkOrderRow);
   const unreadable: ('attempts' | 'reservations' | 'work-orders')[] = [];
   if (!attempts.ok) {
     unreadable.push('attempts');
@@ -230,18 +299,25 @@ export async function clearEndedAttentionItems(
     return { outcome: 'plan-refused' };
   }
 
-  const byItemId = new Map<string, AttentionItemRecord>();
+  const byItemId = new Map<
+    string,
+    { readonly item: AttentionItemRecord; readonly snapshot: ClearEndedAttentionItemSnapshot }
+  >();
   for (const entry of eligible) {
     if (!byItemId.has(entry.itemId)) {
-      byItemId.set(entry.itemId, entry);
+      byItemId.set(entry.itemId, {
+        item: entry,
+        snapshot: snapshots.get(entry.itemId) ?? snapshotOf(entry),
+      });
     }
   }
   let cleared = 0;
   let unchanged = 0;
   let failed = 0;
   for (const itemId of plan.value.staleItemIds) {
-    const entry = byItemId.get(itemId);
-    const outcome = entry === undefined ? 'failed' : await clearOne(deps, entry);
+    const planned = byItemId.get(itemId);
+    const outcome =
+      planned === undefined ? 'failed' : await clearOne(deps, planned.item, planned.snapshot);
     if (outcome === 'cleared') {
       cleared += 1;
     } else if (outcome === 'unchanged') {
