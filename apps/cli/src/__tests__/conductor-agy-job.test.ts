@@ -821,7 +821,8 @@ describe.skipIf(process.platform !== 'linux')('conductor agy-job run, started by
 
     killOwn(join(base, `at-${step}`));
     await allEnded();
-    expect(await read(0)).toEqual({ outcome: 'ended-without-result' });
+    // A process that is just ending shows no arguments any more, and the job reads as running for that moment.
+    await waitFor(async () => expect(await read(0)).toEqual({ outcome: 'ended-without-result' }));
     rmSync(join(base, 'hold'));
 
     // Dead: its directory is never run again, and what it left there does not hold up the next dispatch.
