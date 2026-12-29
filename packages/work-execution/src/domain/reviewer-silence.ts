@@ -1,15 +1,10 @@
 /**
  * Pure reviewer-silence streak aggregation by reviewer seat id.
- * No I/O, no clock read, no input mutation and no throws on typed input.
- *
- * A row is decoded before it is counted. A row that is not a plain record
- * with the four declared fields, or whose seat, run id, timestamp or outcome
- * is malformed, is rejected: it can neither open a seat group nor extend,
- * reset or break a streak, so a malformed row never makes a seat silent.
+ * No I/O, no clock read, no input mutation and no throws.
  */
 
 import { isZonedIsoDateTime } from './conductor-halt.js';
-import { snapshotPlainDataRecord } from './plain-record-reads.js';
+import { readExactPlainRecord } from './plain-record-reads.js';
 
 export const REVIEWER_SILENCE_NO_ANSWER_OUTCOMES = [
   'seat-busy',
@@ -47,91 +42,32 @@ export const REVIEWER_SILENCE_THRESHOLDS = Object.freeze({
   minRuns: 2,
 });
 
-/** A platform id (a seat id or a run id): letters, digits and `-_.` separators, at most 128 characters. */
-const PLATFORM_ID_PATTERN = /^[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*$/;
-const PLATFORM_ID_MAX_LENGTH = 128;
-
+const ROW_KEYS = ['seat', 'runId', 'atIso', 'outcome'] as const;
+const MAX_ID_LENGTH = 256;
 const NO_ANSWER_OUTCOMES: ReadonlySet<ReviewerObservationOutcome> = new Set(
   REVIEWER_SILENCE_NO_ANSWER_OUTCOMES,
 );
-const OUTCOMES: ReadonlySet<string> = new Set(REVIEWER_OBSERVATION_OUTCOMES);
 
-/** The outcome of decoding a list of rows: the well-formed rows and how many were rejected. */
-export interface ReviewerObservationDecode {
-  readonly rows: readonly ReviewerAttemptObservation[];
-  readonly rejected: number;
+function isId(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '' && value.length <= MAX_ID_LENGTH;
 }
 
-/** True when the value is one of the known reviewer observation outcomes. */
-export function isReviewerObservationOutcome(value: unknown): value is ReviewerObservationOutcome {
-  return typeof value === 'string' && OUTCOMES.has(value);
+/** One row with exactly the four declared fields, or null. The row itself is never echoed. */
+function readRow(value: unknown): ReviewerAttemptObservation | null {
+  const fields = readExactPlainRecord(value, ROW_KEYS);
+  if (fields === null) return null;
+  const { seat, runId, atIso, outcome: rawOutcome } = fields;
+  const outcome = REVIEWER_OBSERVATION_OUTCOMES.find((known) => known === rawOutcome);
+  if (!isId(seat) || !isId(runId) || !isZonedIsoDateTime(atIso) || outcome === undefined) return null;
+  return { seat, runId, atIso, outcome };
 }
 
-/** True when the value is a platform id: the id grammar every seat id and run id follows. */
-function isPlatformId(value: unknown): value is string {
+/** Oldest first. An answer sorts after other rows of the same instant, so the input order never decides a streak. */
+function compareRows(a: ReviewerAttemptObservation, b: ReviewerAttemptObservation): number {
   return (
-    typeof value === 'string' &&
-    value.length >= 1 &&
-    value.length <= PLATFORM_ID_MAX_LENGTH &&
-    PLATFORM_ID_PATTERN.test(value)
+    Date.parse(a.atIso) - Date.parse(b.atIso) ||
+    Number(a.outcome === 'answered') - Number(b.outcome === 'answered')
   );
-}
-
-/** True when the value is a reviewer seat id: the platform's id grammar. */
-export function isReviewerSeatId(value: unknown): value is string {
-  return isPlatformId(value);
-}
-
-/** True when the value is a run id: the platform's id grammar. */
-function isRunId(value: unknown): value is string {
-  return isPlatformId(value);
-}
-
-/**
- * Decode one row of reviewer observations. A row that is not a plain record,
- * or whose seat, run id, timestamp or outcome is malformed, is rejected: the
- * decoder answers null, never throws and never echoes the rejected row.
- */
-export function decodeReviewerAttemptObservation(value: unknown): ReviewerAttemptObservation | null {
-  try {
-    const fields = snapshotPlainDataRecord(value);
-    if (fields === null) {
-      return null;
-    }
-    const seat = fields['seat'];
-    const runId = fields['runId'];
-    const atIso = fields['atIso'];
-    const outcome = fields['outcome'];
-    if (
-      !isReviewerSeatId(seat) ||
-      !isRunId(runId) ||
-      !isZonedIsoDateTime(atIso) ||
-      !isReviewerObservationOutcome(outcome)
-    ) {
-      return null;
-    }
-    return { seat, runId, atIso, outcome };
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Decode a list of rows: every malformed row is dropped and counted, and the
- * well-formed rows keep the order they arrived in. Never throws.
- */
-export function decodeReviewerAttemptObservations(rows: readonly unknown[]): ReviewerObservationDecode {
-  const decoded: ReviewerAttemptObservation[] = [];
-  let rejected = 0;
-  for (const row of rows) {
-    const observation = decodeReviewerAttemptObservation(row);
-    if (observation === null) {
-      rejected += 1;
-      continue;
-    }
-    decoded.push(observation);
-  }
-  return { rows: decoded, rejected };
 }
 
 function compareSeats(a: ReviewerSilenceSummary, b: ReviewerSilenceSummary): number {
@@ -144,7 +80,7 @@ function summarizeSeat(
   seat: string,
   observations: readonly ReviewerAttemptObservation[],
 ): ReviewerSilenceSummary {
-  const ordered = [...observations].sort((a, b) => Date.parse(a.atIso) - Date.parse(b.atIso));
+  const ordered = [...observations].sort(compareRows);
   let noAnswer = 0;
   let earliestMs = 0;
   let latestMs = 0;
@@ -175,31 +111,25 @@ function summarizeSeat(
 }
 
 /**
- * The trailing unanswered streak of every seat, sorted by seat id. Rows are
- * decoded first, so a malformed row is rejected instead of aggregated.
+ * The trailing unanswered streak of every seat, sorted by seat id, or null when the reading is not a
+ * list of well-formed rows. One bad row refuses the whole reading: a dropped row could hide an answer
+ * or a silence, and the caller must be able to say "unknown" instead of "fine". Never throws.
  */
-export function summarizeReviewerSilence(
-  rows: readonly ReviewerAttemptObservation[],
-): readonly ReviewerSilenceSummary[] {
-  const bySeat = new Map<string, ReviewerAttemptObservation[]>();
-  for (const row of rows) {
-    const observation = decodeReviewerAttemptObservation(row);
-    if (observation === null) {
-      continue;
+export function summarizeReviewerSilence(rows: unknown): readonly ReviewerSilenceSummary[] | null {
+  try {
+    if (!Array.isArray(rows)) return null;
+    const bySeat = new Map<string, ReviewerAttemptObservation[]>();
+    for (const value of rows as unknown[]) {
+      const row = readRow(value);
+      if (row === null) return null;
+      const observations = bySeat.get(row.seat);
+      if (observations === undefined) bySeat.set(row.seat, [row]);
+      else observations.push(row);
     }
-    const observations = bySeat.get(observation.seat);
-    if (observations === undefined) {
-      bySeat.set(observation.seat, [observation]);
-    } else {
-      observations.push(observation);
-    }
+    return [...bySeat].map(([seat, observations]) => summarizeSeat(seat, observations)).sort(compareSeats);
+  } catch {
+    return null;
   }
-  const summaries: ReviewerSilenceSummary[] = [];
-  for (const [seat, observations] of bySeat) {
-    summaries.push(summarizeSeat(seat, observations));
-  }
-  summaries.sort(compareSeats);
-  return summaries;
 }
 
 export function isReviewerSeatSilent(summary: ReviewerSilenceSummary): boolean {

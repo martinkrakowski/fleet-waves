@@ -1,18 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
-import * as domain from '../index.js';
 import {
-  decodeReviewerAttemptObservation,
-  decodeReviewerAttemptObservations,
-  isReviewerObservationOutcome,
-  isReviewerSeatId,
   isReviewerSeatSilent,
-  REVIEWER_OBSERVATION_OUTCOMES,
   REVIEWER_SILENCE_NO_ANSWER_OUTCOMES,
   REVIEWER_SILENCE_THRESHOLDS,
-  summarizeReviewerSilence,
+  summarizeReviewerSilence as summarize,
   type ReviewerAttemptObservation,
   type ReviewerObservationOutcome,
+  type ReviewerSilenceSummary,
 } from '../reviewer-silence.js';
 
 const BASE_MS = Date.parse('2026-12-29T10:00:00.000Z');
@@ -28,6 +23,13 @@ function row(
   outcome: ReviewerObservationOutcome,
 ): ReviewerAttemptObservation {
   return { seat, runId, atIso: at(minute), outcome };
+}
+
+/** The summaries of a reading that must be accepted. */
+function summarizeReviewerSilence(rows: readonly ReviewerAttemptObservation[]): readonly ReviewerSilenceSummary[] {
+  const summaries = summarize(rows);
+  if (summaries === null) throw new Error('the reading was refused');
+  return summaries;
 }
 
 describe('reviewer silence aggregation', () => {
@@ -131,116 +133,45 @@ describe('reviewer silence aggregation', () => {
     expect(isReviewerSeatSilent(oneRun)).toBe(false);
   });
 
-  it('does not re-export reviewer-silence from the domain barrel', () => {
-    expect('summarizeReviewerSilence' in domain).toBe(false);
-    expect('REVIEWER_SILENCE_THRESHOLDS' in domain).toBe(false);
-    expect('isReviewerSeatSilent' in domain).toBe(false);
-  });
-
-  it('ignores observations with an invalid timestamp without producing a NaN span', () => {
-    const rows: ReviewerAttemptObservation[] = [
-      { seat: 'seat-a', runId: 'run-1', atIso: 'bad', outcome: 'seat-busy' },
-      row('seat-a', 'run-2', 0, 'seat-busy'),
-      { seat: 'seat-a', runId: 'run-3', atIso: '2026-02-30T10:00:00.000Z', outcome: 'seat-busy' },
-      row('seat-a', 'run-4', 15, 'seat-busy'),
-    ];
-
-    const [summary] = summarizeReviewerSilence(rows);
-    expect(summary).toEqual({ seat: 'seat-a', noAnswer: 2, spanMinutes: 15, runs: 2 });
-    expect(Number.isFinite(summary!.spanMinutes)).toBe(true);
-  });
-
-  it('rejects a row whose seat id is malformed', () => {
-    const malformedSeats = ['', ' ', 'seat a', 'seat:a', 'seat/a', 42, null, undefined];
-    for (const seat of malformedSeats) {
-      expect(decodeReviewerAttemptObservation({ seat, runId: 'run-1', atIso: at(0), outcome: 'seat-busy' })).toBeNull();
-      expect(isReviewerSeatId(seat)).toBe(false);
-    }
-
-    expect(isReviewerSeatId('seat-a')).toBe(true);
-    expect(isReviewerSeatId('rv.luna_2')).toBe(true);
-    expect(decodeReviewerAttemptObservation(row('seat-a', 'run-1', 0, 'seat-busy'))).toEqual({
-      seat: 'seat-a',
-      runId: 'run-1',
-      atIso: at(0),
-      outcome: 'seat-busy',
-    });
-  });
-
-  it('rejects a row whose outcome is not a known reviewer outcome', () => {
-    const malformedOutcomes = ['SEAT-BUSY', 'seat_busy', 'answered ', '', 'unknown', 7, null];
-    for (const outcome of malformedOutcomes) {
-      expect(decodeReviewerAttemptObservation({ seat: 'seat-a', runId: 'run-1', atIso: at(0), outcome })).toBeNull();
-      expect(isReviewerObservationOutcome(outcome)).toBe(false);
-    }
-
-    expect(REVIEWER_OBSERVATION_OUTCOMES).toEqual([
-      'answered',
-      'seat-busy',
-      'review-no-receipt/seat-none',
-      'review-unknown-empty',
-      'review-base-mismatch',
-      'other',
-    ]);
-    expect(isReviewerObservationOutcome('other')).toBe(true);
-    expect(isReviewerObservationOutcome('review-base-mismatch')).toBe(true);
-  });
-
-  it('drops malformed rows when decoding a list of rows and counts them', () => {
-    const decoded = decodeReviewerAttemptObservations([
-      row('seat-a', 'run-1', 0, 'seat-busy'),
-      { seat: '', runId: 'run-2', atIso: at(1), outcome: 'seat-busy' },
-      { seat: 'seat-b', runId: 'run-3', atIso: at(2), outcome: 'not-an-outcome' },
-      { seat: 'seat-b', runId: 'run-4', atIso: 'bad', outcome: 'seat-busy' },
-      { seat: 'seat-c', runId: 'run 6', atIso: at(3), outcome: 'seat-busy' },
-      row('seat-b', 'run-5', 3, 'answered'),
-    ]);
-
-    expect(decoded.rows).toEqual([row('seat-a', 'run-1', 0, 'seat-busy'), row('seat-b', 'run-5', 3, 'answered')]);
-    expect(decoded.rejected).toBe(4);
-  });
-
-  it('ignores a malformed row when summarizing a seat streak', () => {
-    const rows: ReviewerAttemptObservation[] = [
-      row('seat-a', 'run-1', 0, 'seat-busy'),
-      { seat: '', runId: 'run-2', atIso: at(5), outcome: 'seat-busy' } as unknown as ReviewerAttemptObservation,
-      { seat: 'seat-a', runId: 'run-3', atIso: at(15), outcome: 'seat-busy ' } as unknown as ReviewerAttemptObservation,
-    ];
-
-    expect(summarizeReviewerSilence(rows)).toEqual([{ seat: 'seat-a', noAnswer: 1, spanMinutes: 0, runs: 1 }]);
-  });
-
-  it('never lets a malformed row extend or break a seat streak', () => {
-    const rows: ReviewerAttemptObservation[] = [
-      row('seat-a', 'run-1', 0, 'seat-busy'),
-      row('seat-a', 'run-2', 3, 'seat-busy'),
-      row('seat-a', 'run-3', 6, 'review-no-receipt/seat-none'),
-      row('seat-a', 'run-4', 9, 'review-unknown-empty'),
-      row('seat-a', 'run-5', 15, 'seat-busy'),
-      { seat: 'seat-a', runId: 'run-6', atIso: at(20), outcome: 'answered?' } as unknown as ReviewerAttemptObservation,
-      { seat: 'seat b', runId: 'run-7', atIso: at(25), outcome: 'seat-busy' } as unknown as ReviewerAttemptObservation,
-    ];
-
-    const [summary] = summarizeReviewerSilence(rows);
-    expect(summary).toEqual({ seat: 'seat-a', noAnswer: 5, spanMinutes: 15, runs: 5 });
-    expect(isReviewerSeatSilent(summary!)).toBe(true);
-    expect(summarizeReviewerSilence(rows)).toHaveLength(1);
-  });
-
   it('handles unsorted input timestamps without mutating the caller array', () => {
-    const rows: ReviewerAttemptObservation[] = [
-      row('seat-b', 'run-1', 30, 'seat-busy'),
-      row('seat-a', 'run-2', 20, 'seat-busy'),
-      row('seat-a', 'run-1', 0, 'seat-busy'),
-      row('seat-a', 'run-3', 10, 'seat-busy'),
+    const rows = [
+      row('seat-a', 'run-3', 20, 'seat-busy'),
+      row('seat-a', 'run-1', 0, 'answered'),
+      row('seat-a', 'run-2', 10, 'seat-busy'),
     ];
-    const snapshot = [...rows];
+    const before = structuredClone(rows);
+    expect(summarizeReviewerSilence(rows)).toEqual([{ seat: 'seat-a', noAnswer: 2, spanMinutes: 10, runs: 2 }]);
+    expect(rows).toEqual(before);
+  });
 
-    expect(summarizeReviewerSilence(rows)).toEqual([
-      { seat: 'seat-a', noAnswer: 3, spanMinutes: 20, runs: 3 },
-      { seat: 'seat-b', noAnswer: 1, spanMinutes: 0, runs: 1 },
-    ]);
-    expect(rows).toEqual(snapshot);
-    expect(rows.map((entry) => entry.runId)).toEqual(['run-1', 'run-2', 'run-1', 'run-3']);
+  it('lets an answer end the streak of the same instant in either input order', () => {
+    const busy = row('seat-a', 'run-1', 5, 'seat-busy');
+    const answered = row('seat-a', 'run-2', 5, 'answered');
+    const none = [{ seat: 'seat-a', noAnswer: 0, spanMinutes: 0, runs: 0 }];
+    expect(summarizeReviewerSilence([busy, answered])).toEqual(none);
+    expect(summarizeReviewerSilence([answered, busy])).toEqual(none);
+  });
+
+  it('accepts an empty reading and any non-blank seat id, and refuses a reading that is not a list', () => {
+    expect(summarize([])).toEqual([]);
+    expect(summarizeReviewerSilence([row('vendor/model:tag', 'run-1', 0, 'seat-busy')])[0]?.seat).toBe('vendor/model:tag');
+    for (const reading of [null, undefined, 'rows', {}, { length: 1, 0: row('seat-a', 'run-1', 0, 'seat-busy') }]) {
+      expect(summarize(reading)).toBeNull();
+    }
+  });
+
+  it.each([
+    ['a missing field', { seat: 'seat-a', runId: 'run-1', atIso: at(0) }],
+    ['an extra field', { ...row('seat-a', 'run-1', 0, 'seat-busy'), schemaVersion: '2' }],
+    ['a blank seat', { ...row('seat-a', 'run-1', 0, 'seat-busy'), seat: ' ' }],
+    ['an overlong run id', { ...row('seat-a', 'run-1', 0, 'seat-busy'), runId: 'r'.repeat(257) }],
+    ['a time without a zone', { ...row('seat-a', 'run-1', 0, 'seat-busy'), atIso: '2026-12-29T10:00:00' }],
+    ['an impossible time', { ...row('seat-a', 'run-1', 0, 'seat-busy'), atIso: 'bad' }],
+    ['an unknown outcome', { ...row('seat-a', 'run-1', 0, 'seat-busy'), outcome: 'constructor' }],
+    ['no record', null],
+  ])('refuses the whole reading when one row has %s', (_name, bad) => {
+    const good = row('seat-a', 'run-1', 1, 'seat-busy');
+    expect(summarize([good])).not.toBeNull();
+    expect(summarize([good, bad])).toBeNull();
   });
 });
