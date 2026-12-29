@@ -24,7 +24,7 @@
  *   lifetime").
  */
 
-import { readFileSync } from 'node:fs';
+import { constants, closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import type {
   RunTelemetrySendDeadline,
 } from '../../application/ports/out/RunTelemetryPort.out-port.js';
@@ -75,27 +75,56 @@ export type OtlpTokenFileRead =
   | { ok: true; token: string }
   | { ok: false; reason: 'token-file-unreadable' | 'token-empty' };
 
+/** The largest token file read: larger files are refused before any read. */
+export const MAX_TOKEN_FILE_BYTES = 4096;
+
 /**
  * Reads the bearer token file once with `node:fs` at build time (plan §3.9):
- * trailing whitespace is trimmed, and an empty token or one that still
- * contains a newline or a space is refused. The token is returned only here;
- * it is never logged, never placed in a reason and never exposed elsewhere.
+ * the file is opened without following symlinks and without blocking
+ * (`O_NOFOLLOW | O_NONBLOCK`), must be a regular file of at most
+ * `MAX_TOKEN_FILE_BYTES` bytes, and the descriptor is always closed. Trailing
+ * whitespace is trimmed, and an empty token or one that still contains a
+ * newline or a space is refused. The token is returned only here; it is never
+ * logged, never placed in a reason and never exposed elsewhere.
  */
 export function readOtlpTokenFile(path: unknown): OtlpTokenFileRead {
   if (typeof path !== 'string' || path.length === 0) {
     return { ok: false, reason: 'token-file-unreadable' };
   }
-  let raw: string;
+  let fd: number;
   try {
-    raw = readFileSync(path, 'utf8');
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch {
+    // A symlink is `ELOOP` here; every other open failure is the same refusal.
     return { ok: false, reason: 'token-file-unreadable' };
   }
-  const token = raw.replace(/\s+$/, '');
-  if (token.length === 0 || /\s/.test(token)) {
-    return { ok: false, reason: 'token-empty' };
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_TOKEN_FILE_BYTES) {
+      return { ok: false, reason: 'token-file-unreadable' };
+    }
+    const buffer = Buffer.alloc(MAX_TOKEN_FILE_BYTES + 1);
+    const read = readSync(fd, buffer, 0, buffer.byteLength, 0);
+    // The file may have grown after fstat; a read that fills the extra byte
+    // means it is over the cap, so refuse it instead of using the prefix.
+    if (read > MAX_TOKEN_FILE_BYTES) {
+      return { ok: false, reason: 'token-file-unreadable' };
+    }
+    const raw = buffer.toString('utf8', 0, read);
+    const token = raw.replace(/\s+$/, '');
+    if (token.length === 0 || /\s/.test(token)) {
+      return { ok: false, reason: 'token-empty' };
+    }
+    return { ok: true, token };
+  } catch {
+    return { ok: false, reason: 'token-file-unreadable' };
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // An already-closed descriptor is harmless.
+    }
   }
-  return { ok: true, token };
 }
 
 export interface CreateFetchOtlpPostOptions {
