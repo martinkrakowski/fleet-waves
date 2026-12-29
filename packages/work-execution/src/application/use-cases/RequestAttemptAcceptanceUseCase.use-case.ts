@@ -359,14 +359,17 @@ function isCongestionCause(value: unknown): value is GatePredicateCause {
 
 /**
  * Every `GatePredicateCause` a stored predicate result may carry, including
- * the TP5A1 typed host-side causes (`missing-generated-types`,
- * `lint-arch-timeout`). Unlike `isCongestionCause` this does not route to the
+ * the typed host-side causes (`missing-generated-types`, `lint-arch-timeout`,
+ * `sandbox-start-failed`). Unlike `isCongestionCause` this does not route to the
  * retry path — it only lets a stored result round-trip without being
  * discarded as malformed.
  */
 function isGatePredicateCause(value: unknown): value is GatePredicateCause {
   return (
-    isCongestionCause(value) || value === 'missing-generated-types' || value === 'lint-arch-timeout'
+    isCongestionCause(value) ||
+    value === 'missing-generated-types' ||
+    value === 'lint-arch-timeout' ||
+    value === 'sandbox-start-failed'
   );
 }
 

@@ -40,14 +40,16 @@ export type GatePredicateVerdict = 'pass' | 'fail' | 'unknown' | 'skipped' | 'no
  * types (`apps/web/.next/types`) are absent — a generated-artifact gap, not
  * a source error. `lint-arch-timeout` is a `lint:arch` command whose
  * executor reports the typed `errorCode: 'timeout'` — the architecture
- * budget, not a finding.
+ * budget, not a finding. `sandbox-start-failed` is a check environment that
+ * could not start, so the command never ran.
  */
 export type GatePredicateCause =
   | 'gate-slot-wait-limit'
   | 'resource-exhausted'
   | 'environment-not-installed'
   | 'missing-generated-types'
-  | 'lint-arch-timeout';
+  | 'lint-arch-timeout'
+  | 'sandbox-start-failed';
 
 export interface GatePredicateResult {
   /** 'commit', 'diff-check', or 'command <n>: <argv joined by spaces, cut to 120 characters>'. */
@@ -70,7 +72,8 @@ export interface GatePredicateResult {
    * absent); `missing-generated-types` is a failing `typecheck` whose host
    * probe confirms `apps/web/.next/types` is absent (verdict `fail`);
    * `lint-arch-timeout` is a `lint:arch` command the executor classified as
-   * `errorCode: 'timeout'` (verdict `fail`). Any other result omits it.
+   * `errorCode: 'timeout'` (verdict `fail`); `sandbox-start-failed` is a check
+   * environment that could not start. Any other result omits it.
    */
   readonly cause?: GatePredicateCause;
   /** Commands with a coverage declaration that ran. */
