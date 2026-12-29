@@ -527,4 +527,199 @@ describe('planAttentionCompaction', () => {
       expect(result.value.staleItemIds).toEqual(['att-a']);
     }
   });
+
+  it('clears open items for ended attempts, released reservations, and terminal work orders while keeping held slots open', () => {
+    const crashedRefs = Array.from({ length: 14 }, (_, i) => `attempt-crashed-${i + 1}`);
+    const deadRefs = ['dead-1', 'dead-2', 'dead-3'];
+    const items: AttentionItemRecord[] = [
+      ...crashedRefs.map((ref, i) =>
+        makeItem({ itemId: `att-crashed-${i + 1}`, kind: 'crashed-start', subject: { kind: 'attempt', ref } }),
+      ),
+      ...deadRefs.map((ref, i) =>
+        makeItem({ itemId: `att-dead-${i + 1}`, kind: 'dead-attempt', subject: { kind: 'attempt', ref } }),
+      ),
+      makeItem({
+        itemId: 'att-leaked-released',
+        kind: 'leaked-slot',
+        subject: { kind: 'reservation', ref: 'slot-released' },
+      }),
+      makeItem({
+        itemId: 'att-wo-ended',
+        kind: 'work-order-waiting',
+        subject: { kind: 'work-order', ref: 'wo-ended' },
+      }),
+      makeItem({
+        itemId: 'att-leaked-held',
+        kind: 'leaked-slot',
+        subject: { kind: 'reservation', ref: 'slot-held' },
+      }),
+      makeItem({
+        itemId: 'att-crashed-active',
+        kind: 'crashed-start',
+        subject: { kind: 'attempt', ref: 'attempt-active' },
+      }),
+      makeItem({
+        itemId: 'att-wo-active',
+        kind: 'work-order-waiting',
+        subject: { kind: 'work-order', ref: 'wo-active' },
+      }),
+      makeItem({
+        itemId: 'att-dead-cleared',
+        kind: 'dead-attempt',
+        state: 'cleared',
+        clearance: CLEARANCE,
+        subject: { kind: 'attempt', ref: 'dead-1' },
+      }),
+    ];
+
+    const result = planAttentionCompaction({
+      items,
+      terminalRunRefs: ['run-other'],
+      terminalAttemptRefs: [...crashedRefs, ...deadRefs],
+      releasedReservationRefs: ['slot-released'],
+      terminalWorkOrderRefs: ['wo-ended'],
+    });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.value.staleItemIds).toEqual([
+        ...crashedRefs.map((_, i) => `att-crashed-${i + 1}`),
+        ...deadRefs.map((_, i) => `att-dead-${i + 1}`),
+        'att-leaked-released',
+        'att-wo-ended',
+      ]);
+    }
+  });
+
+  it('keeps subject kinds isolated so a ref in one ended set never clears another subject kind', () => {
+    const uniqueRefs = ['only-run', 'only-attempt', 'only-reservation', 'only-work-order'];
+    const shared = 'shared-id';
+    const kinds: readonly AttentionItemSubjectKind[] = ['run', 'attempt', 'reservation', 'work-order'];
+    const items: AttentionItemRecord[] = [];
+    for (const ref of [...uniqueRefs, shared]) {
+      for (const kind of kinds) {
+        items.push(makeItem({ itemId: `att-${ref}-${kind}`, subject: { kind, ref } }));
+      }
+    }
+    items.push(
+      makeItem({ itemId: 'att-worktree', subject: { kind: 'worktree', ref: 'wt-0123456789ab' } }),
+      makeItem({ itemId: 'att-pr', subject: { kind: 'pr', ref: 'octo/repo#12' } }),
+      makeItem({ itemId: 'att-project', subject: { kind: 'project', ref: shared } }),
+    );
+
+    const result = planAttentionCompaction({
+      items,
+      terminalRunRefs: ['only-run', shared],
+      terminalAttemptRefs: ['only-attempt', shared],
+      releasedReservationRefs: ['only-reservation', shared],
+      terminalWorkOrderRefs: ['only-work-order', shared],
+    });
+    expect(result.success).toBe(true);
+    if (result.success) {
+      expect(result.value.staleItemIds).toEqual([
+        ...uniqueRefs.map((ref, i) => `att-${ref}-${kinds[i]}`),
+        ...kinds.map((kind) => `att-${shared}-${kind}`),
+      ]);
+    }
+  });
+
+  it('preserves existing run-only compaction when optional ended-ref lists are omitted', () => {
+    const items = [
+      makeItem({ itemId: 'att-run-open', subject: { kind: 'run', ref: 'run-1' } }),
+      makeItem({
+        itemId: 'att-run-cleared',
+        state: 'cleared',
+        clearance: CLEARANCE,
+        subject: { kind: 'run', ref: 'run-1' },
+      }),
+      makeItem({ itemId: 'att-attempt', subject: { kind: 'attempt', ref: 'run-1' } }),
+      makeItem({ itemId: 'att-reservation', subject: { kind: 'reservation', ref: 'run-1' } }),
+      makeItem({ itemId: 'att-work-order', subject: { kind: 'work-order', ref: 'run-1' } }),
+    ];
+    const omitted = planAttentionCompaction({ items, terminalRunRefs: ['run-1'] });
+    expect(omitted.success).toBe(true);
+    if (omitted.success) {
+      expect(omitted.value.staleItemIds).toEqual(['att-run-open']);
+    }
+
+    const explicitEmpty = planAttentionCompaction({
+      items,
+      terminalRunRefs: ['run-1'],
+      terminalAttemptRefs: [],
+      releasedReservationRefs: [],
+      terminalWorkOrderRefs: [],
+    });
+    expect(explicitEmpty.success).toBe(true);
+    if (explicitEmpty.success) {
+      expect(explicitEmpty.value.staleItemIds).toEqual(['att-run-open']);
+    }
+  });
+
+  it('refuses invalid, oversized, and hostile attempt, reservation, and work-order ref lists', () => {
+    const fields = ['terminalAttemptRefs', 'releasedReservationRefs', 'terminalWorkOrderRefs'] as const;
+    const tooManyRefs = Array.from({ length: ATTENTION_COMPACTION_MAX_REFS + 1 }, (_, i) => `ref-${i}`);
+    const overLong = 'x'.repeat(ATTENTION_COMPACTION_MAX_STRING + 1);
+    const badRefs = ['path/attempt-1', '..', '', 'has space', 'bad\nref', '__proto__', 'x'.repeat(129), overLong];
+
+    for (const field of fields) {
+      const withField = (value: unknown): unknown => ({ items: [], terminalRunRefs: [], [field]: value });
+      for (const bad of [null, undefined, 42, true, 'SENTINEL', {}, { length: 1, 0: 'attempt-1' }, tooManyRefs]) {
+        expectRefusal(planAttentionCompaction(withField(bad)));
+      }
+      for (const ref of badRefs) {
+        expectRefusal(planAttentionCompaction(withField([ref])));
+      }
+      for (const badElement of [42, null, {}, undefined]) {
+        expectRefusal(planAttentionCompaction(withField(['attempt-1', badElement])));
+      }
+
+      const sparse = new Array(2);
+      sparse[0] = 'attempt-1';
+      expectRefusal(planAttentionCompaction(withField(sparse)));
+
+      let rootGetterRan = false;
+      const root = {
+        items: [],
+        terminalRunRefs: [],
+        get [field]() {
+          rootGetterRan = true;
+          return ['attempt-1'];
+        },
+      };
+      expectRefusal(planAttentionCompaction(root));
+      expect(rootGetterRan).toBe(false);
+
+      let indexGetterRan = false;
+      const indexGetter = ['attempt-1'];
+      Object.defineProperty(indexGetter, 1, {
+        enumerable: true,
+        configurable: true,
+        get() {
+          indexGetterRan = true;
+          return 'attempt-2';
+        },
+      });
+      expectRefusal(planAttentionCompaction(withField(indexGetter)));
+      expect(indexGetterRan).toBe(false);
+
+      const proxy = new Proxy(['attempt-1'], {
+        getOwnPropertyDescriptor() {
+          throw new Error('trap');
+        },
+      });
+      expectRefusal(planAttentionCompaction(withField(proxy)));
+
+      const lengthProxy = new Proxy(['attempt-1'], {
+        getOwnPropertyDescriptor() {
+          return {
+            enumerable: false,
+            configurable: true,
+            get() {
+              return 2;
+            },
+          };
+        },
+      });
+      expectRefusal(planAttentionCompaction(withField(lengthProxy)));
+    }
+  });
 });
