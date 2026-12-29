@@ -38,8 +38,8 @@ const doubles = vi.hoisted(() => ({
   failFlushPath: undefined as string | undefined,
   /** How many flushes failed. */
   failedFlushes: 0,
-  /** The swaps to run on the first close of their file. */
-  swaps: [] as Array<{ path: string; done: boolean; run: () => Promise<void> }>,
+  /** The swaps to run on a close of their file. */
+  swaps: [] as Array<{ path: string; done: boolean; run: () => Promise<void>; atClose?: number; closes?: number }>,
 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -59,9 +59,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       handle.close = async () => {
         for (const swap of doubles.swaps) {
           if (!swap.done && swap.path === target) {
-            swap.done = true;
-            await swap.run();
-            break;
+            swap.closes = (swap.closes ?? 0) + 1;
+            if (swap.closes === (swap.atClose ?? 1)) {
+              swap.done = true;
+              await swap.run();
+              break;
+            }
           }
         }
         await close();
@@ -420,6 +423,26 @@ describe('start result outbox', () => {
     await expect(lstat(entryPath('job-linked'))).resolves.toBeDefined();
     expect((await lstat(entryPath('job-linked'))).isSymbolicLink()).toBe(true);
     expect(await readFile(target, 'utf8')).toBe('untouched');
+  });
+
+  it('keeps a fresh answer stored after the confirming read of an expired entry', async () => {
+    const expiredAt = 10 * DAY - DAY - 1;
+    await writeRaw(entryName('job-fresh'), textOf('job-fresh', expiredAt));
+    const other = createStartResultOutbox({ directory: outboxDir(), now: () => 10 * DAY });
+    doubles.swaps.push({
+      path: entryPath('job-fresh'),
+      done: false,
+      atClose: 2,
+      run: async () => {
+        await other.list();
+        await other.put(input('job-fresh'));
+      },
+    });
+    const stale = createStartResultOutbox({ directory: outboxDir(), now: () => 10 * DAY });
+    await expect(stale.list()).resolves.toEqual([]);
+    expect(JSON.parse(await readFile(entryPath('job-fresh'), 'utf8'))).toEqual(entryOf('job-fresh', 10 * DAY));
+    await expect(other.list()).resolves.toEqual([entryOf('job-fresh', 10 * DAY)]);
+    await expect(filesIn()).resolves.toEqual([entryName('job-fresh')]);
   });
 
   it('waits for a start in progress and for nothing else', async () => {

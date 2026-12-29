@@ -434,15 +434,40 @@ export function createStartResultOutbox({
   };
 
   /**
-   * Unlinks an expired entry only when the file under its name is still the one that was read: a file that was
-   * replaced or rewritten in the meantime is not the expired answer and stays where it is.
+   * Puts a file that was moved aside back under its name, unless another file is already there; a link never
+   * replaces a file, so an entry stored in the meantime stays.
+   */
+  const restoreMoved = async (filePath: string, movedPath: string): Promise<void> => {
+    try {
+      await link(movedPath, filePath);
+    } catch {
+      return;
+    }
+    await removeFile(movedPath);
+  };
+
+  /**
+   * Unlinks an expired entry only when the file under its name is still the one that was read: the file is moved to
+   * a private name first and checked again there, so a file that was replaced or rewritten is put back under its
+   * name and stays where it is.
    */
   const removeExpired = async (filePath: string, loaded: LoadedEntry): Promise<void> => {
     const confirming = await readEntryFile(filePath);
     if (!confirming.ok) return;
     if (confirming.dev !== loaded.dev || confirming.ino !== loaded.ino) return;
     if (!sameEntry(confirming.value, loaded.value)) return;
-    await removeFile(filePath);
+    const movedPath = newTempPath();
+    try {
+      await rename(filePath, movedPath);
+    } catch {
+      return;
+    }
+    const moved = await readEntryFile(movedPath);
+    if (moved.ok && moved.dev === loaded.dev && moved.ino === loaded.ino && sameEntry(moved.value, loaded.value)) {
+      await removeFile(movedPath);
+      return;
+    }
+    await restoreMoved(filePath, movedPath);
   };
 
   const list = async (): Promise<readonly StartResultEntry[]> => {
