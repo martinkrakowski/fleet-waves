@@ -4,6 +4,7 @@
  */
 
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -245,5 +246,59 @@ describe('OwnerAlertNtfyAdapter', () => {
     expect(sent).toHaveLength(0);
     const secretOutcome = await adapter.deliverOwnerNotification({ title: 'title', body: SECRET });
     expect(JSON.stringify(secretOutcome)).not.toContain(SECRET);
+  });
+
+  it('cancels the response body stream on 2xx ntfy answers', async () => {
+    // A 2xx body whose cancel throws, rejects or never settles never changes
+    // the outcome: the message was delivered, so it stays `delivered`.
+    let cancels = 0;
+    const respondFactory = (cancel: () => Promise<void>): (() => Response) => {
+      const body = {
+        cancel: (): Promise<void> => {
+          cancels += 1;
+          return cancel();
+        },
+      };
+      return (): Response => ({ status: 200, body } as unknown as Response);
+    };
+    for (const cancel of [
+      () => { throw new Error('cancel boom'); },
+      () => Promise.reject(new Error('cancel rejected')),
+      () => new Promise<void>(() => {}),
+      async () => undefined,
+    ]) {
+      cancels = 0;
+      const { adapter } = adapterWith({}, respondFactory(cancel));
+      expect(await adapter.deliverOwnerNotification(MESSAGE)).toEqual({ outcome: 'delivered' });
+      // The cancel itself is the assertion: every 2xx body is cancelled.
+      expect(cancels).toBe(1);
+    }
+  });
+
+  it('returns timeout against a real local http server that never responds', async () => {
+    let hanging: Server | null = createServer(() => {
+      // Intentionally no response: the send must hit its own timeout.
+    });
+    try {
+      await new Promise<void>((resolve) => {
+        hanging!.listen(0, '127.0.0.1', () => resolve());
+      });
+      const port = (hanging!.address() as { port: number }).port;
+      // fetchImpl: undefined falls back to the global fetch against the real server.
+      const { adapter } = adapterWith({
+        endpoint: `http://127.0.0.1:${port}/t`,
+        timeoutMs: 50,
+        fetchImpl: undefined,
+      });
+      expect(await adapter.deliverOwnerNotification(MESSAGE)).toEqual(refused('timeout'));    } finally {
+      const closing = hanging;
+      hanging = null;
+      if (closing !== null) {
+        closing.closeAllConnections();
+        await new Promise<void>((resolve) => {
+          closing.close(() => resolve());
+        });
+      }
+    }
   });
 });
