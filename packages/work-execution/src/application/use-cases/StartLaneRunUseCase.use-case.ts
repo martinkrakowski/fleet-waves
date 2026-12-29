@@ -1428,8 +1428,9 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
   /**
    * Another call opened the intent first. A slot is held per attempt id, so a call of this same
    * run may be working in it: it is released only when another run's intent is still open, which
-   * bars every start of this run on the key, and this run has no start on another key. This very request, or a key closed meanwhile, is
-   * `incomplete` and the retry decides anew. A read that throws is the caller's `journal-unknown`.
+   * bars every start of this run on the key, and this run has no start on another key. This very
+   * request, or a key closed meanwhile, is `incomplete` and the retry decides anew. A read that
+   * throws is the caller's `journal-unknown`.
    */
   private async answerTakenKey(
     request: StartLaneRunRequest,
@@ -1594,6 +1595,11 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       }
       if (runResult.outcome === 'incomplete') {
         return runResult;
+      }
+      // An abandon may have landed between the last check and the run record. It frees the slot
+      // before it looks for a run, and this reads the slot after the record: one of them sees it.
+      if ((await this.heldReservationFor(request.attemptId)) === null && (await this.stopAbandonedRun(request))) {
+        return await this.recordIncomplete(request, step, 'reservation-incomplete');
       }
       return (
         (await this.closeStartResumeKey(request, activeKey, {
@@ -2491,8 +2497,20 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
     return { outcome: 'refused', reason: 'work-order-not-open' };
   }
 
+  /** Stops a run whose start was abandoned while it was recorded; false when its attempt already went further. */
+  private async stopAbandonedRun(request: AbandonStartRequest): Promise<boolean> {
+    const deps = this.deps!;
+    const attempt = await deps.attemptRepo.findAttemptById(request.attemptId);
+    if (attempt?.state === 'intent-recorded') {
+      const { attemptId, nowIso } = request;
+      const answer = await deps.cancelPreparedAttempt.cancelPreparedAttempt({ attemptId, nowIso });
+      return answer.outcome === 'cancelled' && (await this.markRunStopped(request));
+    }
+    return attempt?.state === 'cancelled' && (await this.markRunStopped(request));
+  }
+
   /** Appends the `stopped` conduct entry for the run; false when it cannot be appended. */
-  private async markRunStopped(request: StartLaneRunRequest): Promise<boolean> {
+  private async markRunStopped(request: Pick<StartLaneRunRequest, 'runId' | 'nowIso'>): Promise<boolean> {
     const deps = this.deps!;
     try {
       if (deps.runJournal.append === undefined || deps.newEntryId === undefined) {
@@ -2585,6 +2603,10 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
         return { outcome: 'refused', reason: 'attempt-not-prepared' };
       }
       await this.closeOpenStartResumeIntents(read.runId, read.nowIso);
+      // A start past its last check may have recorded the run meanwhile.
+      if ((await deps.runRepo.get(read.runId)) !== null && !(await this.stopAbandonedRun(read))) {
+        return { outcome: 'refused', reason: 'run-exists' };
+      }
       return { outcome: 'abandoned', capacity: cancelled.capacity, attemptCancelled: true };
     }
     const released = await deps.executionJournal.releaseCapacityReservation(
@@ -2592,6 +2614,9 @@ export class StartLaneRunUseCase implements StartLaneRunPort {
       read.nowIso,
     );
     await this.closeOpenStartResumeIntents(read.runId, read.nowIso);
+    if ((await deps.runRepo.get(read.runId)) !== null && !(await this.stopAbandonedRun(read))) {
+      return { outcome: 'refused', reason: 'run-exists' };
+    }
     return {
       outcome: 'abandoned',
       capacity: released ? 'released' : 'none-held',

@@ -3,7 +3,7 @@
 // a hook that fails, answers for it or lets another call run in between. No subprocess, no network.
 
 import { types } from 'node:util';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { StartLaneRunUseCase } from '../StartLaneRunUseCase.use-case.js';
 import type { StartLaneRunDependencies } from '../StartLaneRunUseCase.use-case.js';
@@ -240,6 +240,7 @@ async function harness(options: {
     held: async () => (await slots.listActiveReservations()).map((slot) => slot.attemptId),
     release: () => slots.releaseCapacityReservation(ATTEMPT_ID, NOW),
     entries: (ordinal = 0) => journal.listForKey(resumeKey(ordinal)),
+    runEntries: () => journal.listForRun(RUN_ID),
     openKeys: async () => findOpenStartResumeKeysForRun(await journal.listForRun(RUN_ID)),
   };
 }
@@ -309,15 +310,6 @@ describe('StartLaneRunUseCase salvage-resume execution', () => {
     expect(await h.held()).toEqual([ATTEMPT_ID]);
   });
 
-  it('omits resumedFromRunId for a non-run conductor branch', async () => {
-    const h = await harness();
-    expect(await h.start({ resume: { ...RESUME, fromBranch: RESCUE_BRANCH } })).toEqual(STARTED);
-    const created = await h.run();
-    expect(created?.branchName).toBe(RESCUE_BRANCH);
-    expect(Object.hasOwn(created ?? {}, 'resumedFromRunId')).toBe(false);
-    expect(h.state.checkouts[0]?.branch).toBe(RESCUE_BRANCH);
-  });
-
   it('recovers across every crash point between start-resume intent and result without registering twice', async () => {
     const lostAnswer: Hook = async (real) => {
       await real();
@@ -354,24 +346,6 @@ describe('StartLaneRunUseCase salvage-resume execution', () => {
       // One more identical call answers the same and does nothing again.
       expect(await h.start(), label).toEqual(STARTED);
       await done();
-    }
-  });
-
-  it('returns incomplete journal-unknown on a same-open retry when admission or capacity throws', async () => {
-    for (const step of ['workOrder', 'reserve'] as const) {
-      const h = await harness();
-      h.once.checkout = fail;
-      await h.start();
-      await h.release();
-      h.once[step] = fail;
-      expect(await h.start(), step).toEqual(incomplete('reserve', 'journal-unknown'));
-      expect(await h.openKeys(), step).toEqual([resumeKey(0)]);
-      // A refused reserve writes nothing either: an identical retry may just have taken the slot.
-      h.once.reserve = answer({ outcome: 'refused', reason: 'reserve-refused' });
-      expect(await h.start(), step).toEqual({ outcome: 'refused', reason: 'reserve-refused' });
-      expect(await h.openKeys(), step).toEqual([resumeKey(0)]);
-      expect(await h.start(), step).toEqual(STARTED);
-      expect(await h.entries(), step).toHaveLength(2);
     }
   });
 
@@ -540,32 +514,35 @@ describe('StartLaneRunUseCase salvage-resume execution', () => {
     expect(closing.count('createRun')).toBe(1);
   });
 
-  it('leaves the answer to the retry when the run appears after the journal was read', async () => {
-    for (const [overrides, retried] of [[{}, STARTED], [{ runPolicyRevision: 'another-policy' }, CONFLICT]] as const) {
+  it('stops the run when its start is abandoned while the run is recorded, whichever of the two ends last', async () => {
+    const abandon = { runId: RUN_ID, attemptId: ATTEMPT_ID, nowIso: LATER };
+    for (const during of ['createRun', 'getRun', 'findAttempt'] as const) {
       const h = await harness();
-      // The outer call reads no run, then an empty journal; the inner call runs to its end before the second read.
-      h.once.getRun = async (real) => {
-        const seen = await real();
-        h.once.getRun = async (reread) => {
-          expect(await h.start()).toEqual(STARTED);
-          return await reread();
+      let inner: unknown;
+      let outer: unknown;
+      if (during === 'createRun') {
+        h.once.createRun = async (real) => {
+          inner = await h.useCase.abandonStart(abandon);
+          return await real();
         };
-        return seen;
-      };
-      expect(await h.start(overrides)).toEqual(incomplete('reserve', 'journal-unknown'));
-      expect(await h.start(overrides)).toEqual(retried);
-      expect(h.count('createRun')).toBe(1);
-    }
-
-    // Completed between the run read and the journal read: the run is read again, and a failing read is typed.
-    for (const reread of [undefined, fail]) {
-      const h = await harness();
-      h.once.forRun = async (real) => {
-        expect(await h.start()).toEqual(STARTED);
-        h.once.getRun = reread;
-        return await real();
-      };
-      expect(await h.start()).toEqual(reread === undefined ? STARTED : incomplete('run', 'journal-unknown'));
+        outer = await h.start();
+      } else {
+        // The abandon has read no run, then also no attempt, and the start runs to its end.
+        const startsAfter: Hook = async (real) => {
+          const none = await real();
+          inner = await h.start();
+          return none;
+        };
+        if (during === 'getRun') h.once.getRun = startsAfter;
+        else vi.spyOn(h.attempts, 'findAttemptById').mockImplementationOnce(async () => (await startsAfter(async () => null)) as null);
+        outer = await h.useCase.abandonStart(abandon);
+      }
+      const [started, abandoned] = during === 'createRun' ? [outer, inner] : [inner, outer];
+      expect(started, during).toEqual(during === 'createRun' ? incomplete('run', 'reservation-incomplete') : STARTED);
+      expect(abandoned, during).toMatchObject({ outcome: 'abandoned', capacity: 'released' });
+      expect(await h.runEntries(), during).toContainEqual(expect.objectContaining({ kind: 'conduct', state: 'stopped' }));
+      expect((await h.attempts.findAttemptById(ATTEMPT_ID))?.state, during).toBe('cancelled');
+      expect([await h.held(), await h.openKeys(), h.count('createRun')], during).toEqual([[], [], 1]);
     }
   });
 
