@@ -301,6 +301,30 @@ describe('orchestrator tick wiring', () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
+  it('hands every read port of the runtime to the snapshot source and reads the live runs through it', async () => {
+    const list = vi.fn(async () => []);
+    const ports = {
+      runRepo: { list },
+      runJournal: { listForRuns: vi.fn(async () => new Map()) },
+      executionJournal: { listActiveReservations: vi.fn(async () => []) },
+      attemptRepo: { listAllAttempts: vi.fn(async () => []) },
+      forgeRead: { listOpenPullRequestsByBase: vi.fn(), readPullRequestChangedFiles: vi.fn() },
+      lanePlans: { listLanePlans: vi.fn(async () => []) },
+      findingsLog: { listRecentFindings: vi.fn(async () => []) },
+    };
+    const options = { policy: policyOf(), expectedRepository: REPO_URL };
+    const built = await buildOrchestratorTick(harnessOf(ports as never).runtime, options);
+    expect(built?.sourceOptions).toMatchObject(ports);
+    expect(built?.sourceOptions.tickJournal).toBe(built?.dependencies?.journal);
+    const input = await readTickInput(built!);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(input?.sourcesUnavailable).not.toContain('runs');
+
+    const without = await buildOrchestratorTick(harnessOf().runtime, options);
+    expect('runRepo' in without!.sourceOptions).toBe(false);
+    expect((await readTickInput(without!))?.sourcesUnavailable).toContain('runs');
+  });
+
   it('builds nothing when the effective mode is off', async () => {
     const { runtime, executors } = harnessOf();
     const built = await buildOrchestratorTick(runtime, {

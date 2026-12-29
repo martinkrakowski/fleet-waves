@@ -74,8 +74,27 @@ export type OrchestratorTickNote =
     }
   | { readonly kind: 'chain-empty' };
 
-/** The ports and identity helpers an orchestrator tick needs, all supplied by the caller. */
-export interface OrchestratorTickRuntime {
+/** The read ports the snapshot source takes under the same name from the runtime. */
+const SHARED_SOURCE_PORTS = [
+  'runRepo',
+  'runJournal',
+  'executionJournal',
+  'attemptRepo',
+  'forgeRead',
+  'lanePlans',
+  'findingsLog',
+] as const;
+
+type SharedSourcePorts = Pick<
+  OrchestratorSnapshotSourceAdapterOptions,
+  (typeof SHARED_SOURCE_PORTS)[number]
+>;
+
+/**
+ * The ports and identity helpers an orchestrator tick needs, all supplied by the caller. A read port
+ * the runtime does not have is left out, and the snapshot then names that source as missing.
+ */
+export interface OrchestratorTickRuntime extends SharedSourcePorts {
   readonly installation?: FleetInstallation;
   /** Absent means the journal is in-memory and reported as absent. */
   readonly stateDir?: string;
@@ -320,11 +339,20 @@ function modelAdapterFor(
   });
 }
 
+function sharedSourcePortsOf(runtime: OrchestratorTickRuntime): SharedSourcePorts {
+  return Object.fromEntries(
+    SHARED_SOURCE_PORTS.filter((name) => runtime[name] !== undefined).map((name) => [name, runtime[name]]),
+  );
+}
+
 function sourceOptionsOf(
   runtime: OrchestratorTickRuntime,
   policy: ResolvedConductorOrchestratorTickPolicy,
+  tickJournal: FileOrchestratorTickJournalAdapter,
 ): OrchestratorSnapshotSourceAdapterOptions {
   return {
+    ...sharedSourcePortsOf(runtime),
+    tickJournal,
     ...(runtime.halt !== undefined ? { halt: runtime.halt } : {}),
     ...(runtime.releaseStore !== undefined ? { releaseStore: runtime.releaseStore } : {}),
     ...(runtime.releaseRoot !== undefined ? { releaseRoot: runtime.releaseRoot } : {}),
@@ -433,14 +461,14 @@ export async function buildOrchestratorTick(
   const policy = options.policy;
   if (policy.effectiveMode === 'off') return undefined;
   const policyDeadlineMs = policy.timeoutMinutes * MINUTE_MS;
-  const sourceOptions = sourceOptionsOf(runtime, policy);
-  const source = new OrchestratorSnapshotSourceAdapter(sourceOptions);
   const stateDir = runtime.stateDir?.trim();
   const durable = stateDir !== undefined && stateDir.length > 0;
   const journal = new FileOrchestratorTickJournalAdapter({
     ...(durable ? { stateDir } : {}),
     isProxy: types.isProxy,
   });
+  const sourceOptions = sourceOptionsOf(runtime, policy, journal);
+  const source = new OrchestratorSnapshotSourceAdapter(sourceOptions);
   const { seats: prepared, notes } = await prepareCandidates(
     runtime,
     policy,
