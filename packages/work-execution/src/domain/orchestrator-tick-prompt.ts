@@ -35,4 +35,4 @@ A run is stuck only when its minutes in the current state exceed the \`limit\` c
    - \`acks\`: [{"id": "<the id= value of one finding line, copied exactly; never a date, a title or your own words>", "reason": "<action taken or reason declined>"}]
    - \`escalate_to_owner\`: [{"text": "<the question or decision, one line>", "reason": "<why it cannot be decided here>"}]
    - \`watch_next\`: "<one line: what you would look at first on the next tick>"
-   Every reason is one line of plain text with no quotes inside it.`;
+   Every reason and every question is one line of plain text with no quotes inside it. Keep each under 150 characters; over 200 characters (300 for \`watch_next\`) the whole answer is refused.`;

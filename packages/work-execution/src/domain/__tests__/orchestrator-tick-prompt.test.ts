@@ -5,16 +5,19 @@ import { describe, expect, it } from 'vitest';
 
 import { ORCHESTRATOR_TICK_PROMPT } from '../orchestrator-tick-prompt.js';
 import {
+  MAX_ORCHESTRATOR_ESCALATION_TEXT_LENGTH,
+  MAX_ORCHESTRATOR_REASON_LENGTH,
+  MAX_ORCHESTRATOR_WATCH_NEXT_LENGTH,
   parseOrchestratorProposals,
   type OrchestratorProposalJsonDecoder,
 } from '../orchestrator-proposal.js';
 
 const PROPOSAL_PREFIX = 'SHADOW-PROPOSALS ';
-const EXPECTED_SHA256 = '6210e002443fd150d8f84bc9b7f6ac82d235e62471a4ba255e5210c90e458b4f';
+const EXPECTED_SHA256 = '7674af5ebb2ab66da46cf1983994a38d44cd74642a71dbcda485837494343730';
 const KEY_LINE = /^ {3}- `([a-z_]+)`: /gm;
 const RUN_ID = `run-${'A'.repeat(26)}`;
 const WORK_ORDER_ID = 'wo-fleet-v2-tick-example';
-const FINDING_ID = '2026-12-18 17:05 ET';
+const FINDING_ID = 'finding-example-1';
 
 const VALID_ITEMS: Readonly<Record<string, Readonly<Record<string, string>>>> = Object.freeze({
   dispatch: Object.freeze({ lane: 'LANE1', reason: 'one line reason' }),
@@ -99,7 +102,7 @@ describe('ORCHESTRATOR_TICK_PROMPT', () => {
     }
 
     const bracketed = oneItemEach(keys);
-    bracketed['acks'] = [{ id: '[2026-12-18 17:05 ET]', reason: 'one line reason' }];
+    bracketed['acks'] = [{ id: '[finding-example-1]', reason: 'one line reason' }];
     const dropped = parse(answerText(bracketed));
     expect(dropped.ok).toBe(true);
     if (dropped.ok) {
@@ -124,10 +127,34 @@ describe('ORCHESTRATOR_TICK_PROMPT', () => {
     expect(ORCHESTRATOR_TICK_PROMPT).toContain(PROPOSAL_PREFIX);
   });
 
-  it('names no host and no script in the prompt', () => {
+  it('holds no home path, remote command or script file name', () => {
     for (const forbidden of ['/home/', 'ssh ', '.sh', '.py']) {
       expect(ORCHESTRATOR_TICK_PROMPT).not.toContain(forbidden);
     }
+  });
+
+  it('states the length limits of the real parser, which refuses the whole answer one character above them', () => {
+    expect(MAX_ORCHESTRATOR_ESCALATION_TEXT_LENGTH).toBe(MAX_ORCHESTRATOR_REASON_LENGTH);
+    expect(ORCHESTRATOR_TICK_PROMPT).toContain(
+      `over ${MAX_ORCHESTRATOR_REASON_LENGTH} characters (${MAX_ORCHESTRATOR_WATCH_NEXT_LENGTH} for \`watch_next\`) the whole answer is refused`,
+    );
+    const answerWith = (extra: number): Record<string, unknown> => {
+      const answer = emptyAnswer(wireKeys());
+      answer['stop'] = [{ runId: RUN_ID, reason: 'r'.repeat(MAX_ORCHESTRATOR_REASON_LENGTH + extra) }];
+      return answer;
+    };
+    expect(parse(answerText(answerWith(0))).ok).toBe(true);
+    expect(parse(answerText(answerWith(1)))).toEqual({ ok: false, reason: 'too-long' });
+
+    const question = emptyAnswer(wireKeys());
+    question['escalate_to_owner'] = [{ text: 'q'.repeat(MAX_ORCHESTRATOR_ESCALATION_TEXT_LENGTH + 1), reason: 'one line reason' }];
+    expect(parse(answerText(question))).toEqual({ ok: false, reason: 'too-long' });
+
+    const watch = emptyAnswer(wireKeys());
+    watch['watch_next'] = 'w'.repeat(MAX_ORCHESTRATOR_WATCH_NEXT_LENGTH);
+    expect(parse(answerText(watch)).ok).toBe(true);
+    watch['watch_next'] = 'w'.repeat(MAX_ORCHESTRATOR_WATCH_NEXT_LENGTH + 1);
+    expect(parse(answerText(watch))).toEqual({ ok: false, reason: 'too-long' });
   });
 
   it('asks acknowledgements by the id= value of a finding line', () => {
