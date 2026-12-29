@@ -74,6 +74,7 @@ describe('parseOrchestratorProposals', () => {
     ];
     expect(result).toEqual({
       ok: true,
+      droppedAcks: 0,
       proposals: expected,
       reasoning: 'brief reasoning\n',
       watchNext: 'look at the queue first',
@@ -96,6 +97,7 @@ describe('parseOrchestratorProposals', () => {
 
     expect(parse(`${PREFIX}{"dispatch":[],"stop":[],"resume":[],"close":[],"acks":[],"escalate_to_owner":[]}`)).toEqual({
       ok: true,
+      droppedAcks: 0,
       proposals: [],
       reasoning: '',
       watchNext: null,
@@ -108,6 +110,7 @@ describe('parseOrchestratorProposals', () => {
       + '"acks": [], "escalate_to_owner": [], "watch_next": "next pass; two queued starts (unit-a, unit-b) launch"}\n\n';
     expect(parse(spaced)).toEqual({
       ok: true,
+      droppedAcks: 0,
       proposals: [],
       reasoning: 'Short state.\n\n**Watch next:** the queue.\n\n',
       watchNext: 'next pass; two queued starts (unit-a, unit-b) launch',
@@ -200,7 +203,14 @@ describe('parseOrchestratorProposals', () => {
       refused('malformed-item'),
     );
     expect(parse(one('dispatch', { lane: 'lane-1', reason: 'x'.repeat(201) }) as string)).toEqual(refused('too-long'));
-    expect(parse(one('acks', { id: 'x'.repeat(257), reason: 'long id' }) as string)).toEqual(refused('too-long'));
+    // An acknowledgement id that fails the finding id shape (here: too long) is dropped and counted, not a refusal.
+    expect(parse(one('acks', { id: 'x'.repeat(257), reason: 'long id' }) as string)).toEqual({
+      ok: true,
+      droppedAcks: 1,
+      proposals: [],
+      reasoning: '',
+      watchNext: null,
+    });
     expect(parse(one('escalate_to_owner', { text: 'x'.repeat(201), reason: 'long text' }) as string)).toEqual(
       refused('too-long'),
     );
@@ -221,13 +231,15 @@ describe('parseOrchestratorProposals', () => {
     expect(atLimit.ok).toBe(true);
   });
 
-  it('refuses control, format and default-ignorable characters in reason, text and watch_next', () => {
+  it('refuses control, format and default-ignorable characters in reason, text and watch_next except the C0 and C1 controls', () => {
     const hidden = [
       '\u202E', '\u202A', '\u2066', '\u2069', '\u200E', '\u061C', // bidi controls
       '\u200B', '\u200C', '\u200D', '\u2060', '\uFEFF', // zero-width and joiners
       '\u034F', '\u115F', '\u17B4', '\u180E', '\uFE0F', '\u00AD', // default-ignorable and soft hyphen
       '\u0000', '\u001B', '\u007F', '\u0085', '\u009F', '\u2028', '\u2029', // controls and separators
     ];
+    // The C0 and C1 controls are stripped from the watch note instead; the watch note test covers that.
+    const controls = ['\u0000', '\u001B', '\u007F', '\u0085', '\u009F'];
     for (const mark of hidden) {
       expect(parse(proposalLine(keyed({ dispatch: [{ lane: 'lane-1', reason: `a${mark}b` }] })))).toEqual(
         refused('malformed-item'),
@@ -235,19 +247,173 @@ describe('parseOrchestratorProposals', () => {
       expect(parse(proposalLine(keyed({ escalate_to_owner: [{ text: `a${mark}b`, reason: 'fine' }] })))).toEqual(
         refused('malformed-item'),
       );
+    }
+    for (const mark of hidden.filter((candidate) => !controls.includes(candidate))) {
       expect(parse(proposalLine(keyed({}, { watch_next: `a${mark}b` })))).toEqual(refused('malformed-item'));
     }
     // Ordinary non-ASCII punctuation stays accepted.
     expect(parse(proposalLine(keyed({ dispatch: [{ lane: 'lane-1', reason: 'a — b ≈ c é' }] }))).ok).toBe(true);
   });
 
-  it('accepts heading-style finding ids and refuses any other shape', () => {
+  it('accepts heading-style finding ids and drops and counts any other shape', () => {
     for (const id of ['2026-12-18 17:05 ET', 'finding-17', 'F_1.2']) {
-      expect(parse(proposalLine(keyed({ acks: [{ id, reason: 'handled' }] }))).ok).toBe(true);
+      const kept = parse(proposalLine(keyed({ acks: [{ id, reason: 'handled' }] })));
+      expect(kept).toEqual({
+        ok: true,
+        droppedAcks: 0,
+        proposals: [{ kind: 'ackFinding', id, reason: 'handled' }],
+        reasoning: '',
+        watchNext: null,
+      });
     }
     for (const id of [' leading', 'a\u034Fb', 'a\u202Eb', 'é', 'a\nb', 'a/b', '-x']) {
-      expect(parse(proposalLine(keyed({ acks: [{ id, reason: 'handled' }] })))).toEqual(refused('malformed-item'));
+      const dropped = parse(proposalLine(keyed({ acks: [{ id, reason: 'handled' }] })));
+      expect(dropped, JSON.stringify(id)).toEqual({
+        ok: true,
+        droppedAcks: 1,
+        proposals: [],
+        reasoning: '',
+        watchNext: null,
+      });
     }
+  });
+
+  it('drops an acknowledgement with a misshapen id and counts it', () => {
+    const kept = { id: '2026-12-18 14:05 ET', reason: 'seen' };
+    const misshapen = { id: 'header (with brackets) #1', reason: 'seen' };
+    // A misshapen id is dropped, the other acknowledgement of the same answer is kept.
+    expect(parse(proposalLine(keyed({ acks: [misshapen, kept, misshapen] })))).toEqual({
+      ok: true,
+      droppedAcks: 2,
+      proposals: [{ kind: 'ackFinding', id: kept.id, reason: kept.reason }],
+      reasoning: '',
+      watchNext: null,
+    });
+    // An empty id and an over-long id are dropped as well.
+    for (const id of ['', 'x'.repeat(257)]) {
+      expect(parse(proposalLine(keyed({ acks: [{ id, reason: 'seen' }] })))).toEqual({
+        ok: true,
+        droppedAcks: 1,
+        proposals: [],
+        reasoning: '',
+        watchNext: null,
+      });
+    }
+    // The reason of a dropped acknowledgement is never read: a missing or malformed reason does not refuse the answer.
+    expect(parse(proposalLine(keyed({ acks: [{ id: 'header (with brackets)' }] })))).toEqual({
+      ok: true,
+      droppedAcks: 1,
+      proposals: [],
+      reasoning: '',
+      watchNext: null,
+    });
+    expect(parse(proposalLine(keyed({ acks: [{ id: 'header (with brackets)', reason: 'x'.repeat(201) }] })))).toEqual({
+      ok: true,
+      droppedAcks: 1,
+      proposals: [],
+      reasoning: '',
+      watchNext: null,
+    });
+    // A kept acknowledgement with a malformed reason still refuses the whole answer.
+    expect(parse(proposalLine(keyed({ acks: [{ id: kept.id, reason: '' }] })))).toEqual(refused('malformed-item'));
+    // A dropped acknowledgement never counts toward the total of proposals.
+    const atLimit = parse(proposalLine(keyed({
+      acks: Array.from({ length: 30 }, () => misshapen),
+      dispatch: Array.from({ length: 25 }, () => ({ lane: 'lane-1', reason: 'one line' })),
+      stop: Array.from({ length: 25 }, () => ({ runId: RUN_ID, reason: 'one line' })),
+    })));
+    expect(atLimit).toEqual({
+      ok: true,
+      droppedAcks: 30,
+      proposals: [
+        ...Array.from({ length: 25 }, () => ({ kind: 'dispatch', lane: 'lane-1', reason: 'one line' })),
+        ...Array.from({ length: 25 }, () => ({ kind: 'stop', runId: RUN_ID, reason: 'one line' })),
+      ],
+      reasoning: '',
+      watchNext: null,
+    });
+    // No other kind is dropped: a bad run id in a stop still refuses the whole answer.
+    expect(parse(proposalLine(keyed({ stop: [{ runId: 'not-a-run-id', reason: 'one line' }] })))).toEqual(
+      refused('malformed-item'),
+    );
+  });
+
+  it('strips control bytes from the watch note', () => {
+    // A C0 or C1 control byte is removed from the note without a replacement.
+    for (const mark of ['\u0000', '\u0009', '\u000B', '\u000C', '\u001B', '\u007F', '\u0085', '\u009F']) {
+      expect(parse(proposalLine(keyed({}, { watch_next: `a${mark}b` })))).toEqual({
+        ok: true,
+        droppedAcks: 0,
+        proposals: [],
+        reasoning: '',
+        watchNext: 'ab',
+      });
+    }
+    // A line separator or a hidden format character still refuses the answer.
+    for (const mark of ['\r', '\n', '\u2028', '\u2029', '\u202E', '\u200B', '\u034F']) {
+      expect(parse(proposalLine(keyed({}, { watch_next: `a${mark}b` })))).toEqual(refused('malformed-item'));
+    }
+    // A hidden character that only forms once a control byte between its two halves is gone refuses it as well.
+    for (const mark of ['\u{E0001}', '\u{E0061}', '\u{1D173}']) {
+      expect(parse(proposalLine(keyed({}, { watch_next: `a${mark}b` })))).toEqual(refused('malformed-item'));
+      expect(parse(proposalLine(keyed({}, { watch_next: `a${mark[0]}\u0000${mark[1]}b` })))).toEqual(
+        refused('malformed-item'),
+      );
+    }
+    // A note that is empty after cleaning is malformed.
+    expect(parse(proposalLine(keyed({}, { watch_next: '\u0000' })))).toEqual(refused('malformed-item'));
+    // The length is bounded after cleaning: 300 characters are accepted, 301 are too long.
+    const atLimit = `a${'x'.repeat(299)}`;
+    expect(parse(proposalLine(keyed({}, { watch_next: atLimit })))).toEqual({
+      ok: true,
+      droppedAcks: 0,
+      proposals: [],
+      reasoning: '',
+      watchNext: atLimit,
+    });
+    expect(parse(proposalLine(keyed({}, { watch_next: `a${'x'.repeat(300)}` })))).toEqual(refused('too-long'));
+    // A stripped control byte does not count toward the length.
+    expect(parse(proposalLine(keyed({}, { watch_next: `a\u0000${'x'.repeat(299)}` })))).toEqual({
+      ok: true,
+      droppedAcks: 0,
+      proposals: [],
+      reasoning: '',
+      watchNext: atLimit,
+    });
+  });
+
+  it('still refuses an acknowledgement with a missing id', () => {
+    expect(parse(proposalLine(keyed({ acks: [{ reason: 'seen' }] })))).toEqual(refused('malformed-item'));
+    expect(parse(proposalLine(keyed({ acks: [{ id: 7, reason: 'seen' }] })))).toEqual(refused('malformed-item'));
+    expect(parse(proposalLine(keyed({ acks: [{ id: null, reason: 'seen' }] })))).toEqual(refused('malformed-item'));
+    // An acknowledgement item that is not a plain object refuses the answer too.
+    for (const item of [null, 'text', 7, ['id']]) {
+      expect(parse(proposalLine(keyed({ acks: [item] })))).toEqual(refused('malformed-item'));
+    }
+    // A list that is an array-like object instead of an array refuses the answer.
+    const arrayLike = { 0: { id: '2026-12-18 14:05 ET', reason: 'seen' }, length: 1 };
+    expect(parse(proposalLine(keyed({ acks: arrayLike })))).toEqual(refused('malformed-item'));
+  });
+
+  it('refuses any unknown key other than the watch note', () => {
+    expect(parse(proposalLine(keyed({ merge: [] })))).toEqual(refused('unknown-key'));
+    // An unknown key inside an acknowledgement refuses the answer, even when its id has no finding id shape.
+    expect(parse(proposalLine(keyed({ acks: [{ id: 'header (with brackets)', reason: 'seen', extra: 1 }] })))).toEqual(
+      refused('unknown-key'),
+    );
+    // The reserved keys are unknown keys as well.
+    expect(parse(proposalLine(keyed({ constructor: [] })))).toEqual(refused('unknown-key'));
+    expect(parse(proposalLine(keyed({ prototype: [] })))).toEqual(refused('unknown-key'));
+    const reserved = `${PREFIX}{"dispatch":[],"stop":[],"resume":[],"close":[],"acks":[],"escalate_to_owner":[],"__proto__":{"polluted":true}}`;
+    expect(parse(reserved)).toEqual(refused('unknown-key'));
+    // The watch note is the one key outside the six lists that is accepted.
+    expect(parse(proposalLine(keyed({}, { watch_next: 'allowed' })))).toEqual({
+      ok: true,
+      droppedAcks: 0,
+      proposals: [],
+      reasoning: '',
+      watchNext: 'allowed',
+    });
   });
 
   it('refuses a getter, Proxy or non-plain parser input', () => {
