@@ -270,6 +270,24 @@ describe('clearEndedAttentionItems', () => {
     expect(clearedItemIds(harness.cleared)).toEqual(['att-crashed-free']);
   });
 
+  it('clears a crashed start without an attempt row without clearing another item on the same attempt', async () => {
+    const harness = makeHarness({
+      items: [
+        item('att-crashed', 'crashed-start', 'attempt', 'attempt-gone'),
+        item('att-dead', 'dead-attempt', 'attempt', 'attempt-gone'),
+      ],
+      attempts: [],
+      reservations: [slot('slot-gone', true, 'attempt-gone')],
+    });
+
+    const result = await clearEndedAttentionItems(harness.deps, { enabled: true });
+
+    // The crashed start is ended by its released slot; the dead attempt has no
+    // row of its own, so it keeps the evidence its own kind gives it.
+    expect(result).toEqual(completed(1));
+    expect(clearedItemIds(harness.cleared)).toEqual(['att-crashed']);
+  });
+
   it('does not treat a missing attempt row as ended for a dead-attempt item', async () => {
     const harness = makeHarness({
       items: [item('att-dead', 'dead-attempt', 'attempt', 'attempt-gone')],
