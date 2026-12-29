@@ -4,7 +4,7 @@
  * clone, and the real file-backed state stores.
  */
 
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -349,6 +349,20 @@ describe('conductor start salvage resume', () => {
       expect(direct).toEqual({ outcome: 'refused', reason: 'invalid-request' });
       await expectNothingWritten();
     }
+
+    // Positive control: the same wired call passes the switch gate when the policy enables salvage resume.
+    const enabled = await fixture(true);
+    const enabledDriver = buildLiveConductorDriver(enabled.runtime, { maxActiveRuns: 1, stateDir: enabled.stateDir });
+    const passed = await enabledDriver.start!.startLaneRun({
+      runId: NEW_RUN_ID,
+      attemptId: NEW_ATTEMPT_ID,
+      tier: 2,
+      runPolicyRevision: enabledDriver.runPolicyRevision,
+      brief: briefRequestOf(enabled.origin, enabled.baseCommit),
+      nowIso: NOW,
+      resume: { fromBranch: enabled.fromBranch, fromHead: enabled.fromHead, handover: { status: 'read', markdown: '# Notes\n' } },
+    } as never);
+    expect(passed).toMatchObject({ outcome: 'started', runId: NEW_RUN_ID, attemptId: NEW_ATTEMPT_ID });
   });
 
   it('starts a salvage run from a stopped run branch at exact head in a real git repo', async () => {
@@ -458,17 +472,9 @@ describe('conductor start salvage resume', () => {
     const f = await fixture();
     const fifo = join(f.root, 'handover.fifo');
     execFileSync('mkfifo', [fifo]);
-    // A blocking open would hang this worker, so the built reader answers first in a child with a timeout.
-    const built = new URL('../../dist/conductor.js', import.meta.url).href;
-    const code =
-      `const { readHandoverFile } = await import(${JSON.stringify(built)});` +
-      `process.stdout.write(JSON.stringify(readHandoverFile(${JSON.stringify(fifo)})));`;
-    const child = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
-      timeout: 20_000,
-      encoding: 'utf8',
-    });
-    expect(child.error, child.stderr).toBeUndefined();
-    expect(JSON.parse(child.stdout)).toEqual({ status: 'unreadable' });
+    // The reader opens with O_NOFOLLOW | O_NONBLOCK, so a FIFO answers immediately
+    // from source without importing a built artifact (the 30s test timeout is the guard).
+    expect(readHandoverFile(fifo)).toEqual({ status: 'unreadable' });
     await expectHandoverUnreadable(f, fifo);
   });
 
