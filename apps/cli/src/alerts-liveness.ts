@@ -28,6 +28,8 @@ import {
 const FUTURE_TOLERANCE_MS = 60_000;
 const TRAIN_STATUS_MAX_BYTES = 64 * 1024;
 const RELEASE_RESULT_MAX_BYTES = 1024;
+/** The release job reports every check, two hours apart at most; an older report no longer tells how releases go. */
+const RELEASE_RESULT_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 /** The exact key set of the release result file; anything else is refused. */
 const RELEASE_RESULT_KEYS: readonly string[] = ['at', 'outcome', 'consecutiveFailures'];
 const RESERVED_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
@@ -158,7 +160,7 @@ async function readTrainTick(
 /**
  * The release result file's consecutive-failure count, or a named unreadable
  * source. Exact keys, an `outcome`/count pair that agrees, an integer count
- * in range, and a calendar-valid instant are all required.
+ * in range, and a calendar-valid instant of the last six hours are all required.
  */
 async function readReleaseFailures(
   releaseResultFile: string,
@@ -173,7 +175,7 @@ async function readReleaseFailures(
   const at: unknown = file.value['at'];
   const outcome: unknown = file.value['outcome'];
   const failures: unknown = file.value['consecutiveFailures'];
-  if (!isUsableInstant(at, nowMs)) return { unreadable: true };
+  if (!isUsableInstant(at, nowMs) || nowMs - Date.parse(at) > RELEASE_RESULT_MAX_AGE_MS) return { unreadable: true };
   if (outcome !== 'ok' && outcome !== 'failed') return { unreadable: true };
   if (typeof failures !== 'number' || !Number.isInteger(failures) || failures < 0 || failures > 1000) {
     return { unreadable: true };
@@ -197,8 +199,10 @@ async function readAgyActivity(
   }
   if (stat.isSymbolicLink() || !stat.isFile()) return { unreadable: true };
   const mtimeMs: number = stat.mtimeMs;
-  if (!Number.isFinite(mtimeMs) || mtimeMs > nowMs + FUTURE_TOLERANCE_MS) return { unreadable: true };
-  return { atIso: new Date(mtimeMs).toISOString(), unreadable: false };
+  const modified = new Date(mtimeMs);
+  // A time outside the calendar range has no ISO form and would throw below.
+  if (Number.isNaN(modified.getTime()) || mtimeMs > nowMs + FUTURE_TOLERANCE_MS) return { unreadable: true };
+  return { atIso: modified.toISOString(), unreadable: false };
 }
 
 /**

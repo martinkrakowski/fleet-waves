@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const lstatCalls = vi.hoisted(() => [] as string[]);
 const shortReadLimits = vi.hoisted(() => new Map<string, number>());
+const mtimes = vi.hoisted(() => new Map<string, number>());
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
@@ -29,7 +30,9 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   }) as unknown as typeof actual.open;
   const lstat = (async (...args: unknown[]) => {
     lstatCalls.push(String(args[0]));
-    return (actual.lstat as (...a: unknown[]) => Promise<unknown>)(...args);
+    const stat = await (actual.lstat as (...a: unknown[]) => Promise<object>)(...args);
+    const mtimeMs = mtimes.get(String(args[0]));
+    return mtimeMs === undefined ? stat : Object.assign(stat, { mtimeMs });
   }) as unknown as typeof actual.lstat;
   return { ...actual, open, lstat };
 });
@@ -58,6 +61,7 @@ function makeStateDir(): string {
 }
 
 afterEach(() => {
+  mtimes.clear();
   while (dirs.length > 0) {
     const dir = dirs.pop() as string;
     rmSync(dir, { recursive: true, force: true });
@@ -165,7 +169,7 @@ describe('readOwnerAlertLivenessSignals', () => {
     const unreadablePath = join(stateDir, 'agy-activity');
     symlinkSync(join(stateDir, 'no-such-target'), unreadablePath);
 
-    for (const agyExpectedOn of ['0', '', undefined]) {
+    for (const agyExpectedOn of ['0', '', 'true', '1 ', '01', undefined]) {
       lstatCalls.length = 0;
       const signals = await readOwnerAlertLivenessSignals({
         stateDir,
@@ -277,6 +281,77 @@ describe('readOwnerAlertLivenessSignals', () => {
     expect(empty.unreadableSources).toContain('conductor-passes');
   });
 
+  it('names a release result older than six hours instead of reporting its count', async () => {
+    const releaseResultFile = join(makeStateDir(), 'release-result.json');
+    const read = (atMs: number) => {
+      writeFileSync(releaseResultFile, validReleaseResultLine(new Date(atMs).toISOString(), 'ok', 0));
+      return readOwnerAlertLivenessSignals({ stateDir: makeStateDir(), nowIso: NOW, releaseResultFile });
+    };
+    const limitMs = 6 * 60 * 60 * 1000;
+
+    const atLimit = await read(NOW_MS - limitMs);
+    expect(atLimit.releaseConsecutiveFailures).toBe(0);
+    expect(atLimit.unreadableSources ?? []).not.toContain('release-result');
+
+    const tooOld = await read(NOW_MS - limitMs - 1);
+    expect(tooOld.releaseConsecutiveFailures).toBeUndefined();
+    expect(tooOld.unreadableSources).toContain('release-result');
+  });
+
+  it('accepts a time up to one minute ahead in every source and names the source beyond it', async () => {
+    const read = async (aheadMs: number) => {
+      const iso = new Date(NOW_MS + aheadMs).toISOString();
+      const dir = makeStateDir();
+      const releaseResultFile = join(dir, 'release-result.json');
+      const agyActivityPath = join(dir, 'agy-activity');
+      writeFileSync(join(dir, 'status.json'), JSON.stringify({ at: iso }));
+      writeFileSync(releaseResultFile, validReleaseResultLine(iso, 'ok', 0));
+      writeFileSync(agyActivityPath, '');
+      mtimes.set(agyActivityPath, NOW_MS + aheadMs);
+      return readOwnerAlertLivenessSignals({
+        stateDir: dir,
+        nowIso: NOW,
+        trainStateDir: dir,
+        releaseResultFile,
+        agyActivityPath,
+        agyExpectedOn: '1',
+        passTrace: fakePassTrace({ outcome: 'listed', traces: [validTraceRow(iso)] }),
+        halt: fakeHalt(CLEAR),
+      });
+    };
+
+    expect((await read(60_000)).unreadableSources ?? []).toEqual([]);
+    expect(await read(60_001)).toEqual({
+      agyExpectedOn: true,
+      unreadableSources: ['conductor-passes', 'train-status', 'release-result', 'agy-activity'],
+    });
+  });
+
+  it('names an activity time outside the calendar range, an unreadable pass list and a halt read that throws', async () => {
+    const stateDir = makeStateDir();
+    const agyActivityPath = join(stateDir, 'agy-activity');
+    writeFileSync(agyActivityPath, '');
+    for (const mtimeMs of [-8.64e15 - 1, Number.NaN]) {
+      mtimes.set(agyActivityPath, mtimeMs);
+      const signals = await readOwnerAlertLivenessSignals({
+        stateDir,
+        nowIso: NOW,
+        agyActivityPath,
+        agyExpectedOn: '1',
+        passTrace: fakePassTrace({ outcome: 'unreadable', reason: 'store-unreadable' }),
+        halt: {
+          async read() {
+            throw new Error('boom');
+          },
+        },
+      });
+      expect(signals).toEqual({
+        agyExpectedOn: true,
+        unreadableSources: ['conductor-passes', 'conductor-halt', 'agy-activity'],
+      });
+    }
+  });
+
   it('refuses impossible calendar dates like February 30 and accepts leap day February 29', async () => {
     const impossibleDir = makeStateDir();
     writeFileSync(join(impossibleDir, 'status.json'), JSON.stringify({ at: '2026-02-30T12:00:00Z' }));
@@ -305,7 +380,7 @@ describe('readOwnerAlertLivenessSignals', () => {
     writeFileSync(leapRelease, validReleaseResultLine('2024-02-29T12:00:00Z', 'ok', 0));
     const leapResult = await readOwnerAlertLivenessSignals({
       stateDir: makeStateDir(),
-      nowIso: NOW,
+      nowIso: '2024-02-29T13:00:00.000Z',
       releaseResultFile: leapRelease,
     });
     expect(leapResult.releaseConsecutiveFailures).toBe(0);
