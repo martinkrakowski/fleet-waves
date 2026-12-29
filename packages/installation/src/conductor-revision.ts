@@ -94,6 +94,10 @@ export function canonicalConductorJson(policy: ResolvedConductorPolicy): string 
     ...(policy.maxSeatParks === 3 ? {} : { maxSeatParks: policy.maxSeatParks }),
     // Hashed only when it differs from the default, so existing installations keep their revision.
     ...(policy.waitAttentionHours === 24 ? {} : { waitAttentionHours: policy.waitAttentionHours }),
+    // Hashed only when it differs from the default, so existing installations keep their revision.
+    ...(policy.maxDiffLines === 1500 ? {} : { maxDiffLines: policy.maxDiffLines }),
+    // Hashed only when it differs from the default, so existing installations keep their revision.
+    ...(policy.maxDiffFiles === 30 ? {} : { maxDiffFiles: policy.maxDiffFiles }),
     // Hashed only when it is on, so existing installations keep their revision.
     ...(policy.gateSequence ? { gateSequence: true } : {}),
     // Hashed only when it is on, so existing installations keep their revision.

@@ -558,6 +558,10 @@ export interface ConductorPolicy {
   readonly maxSeatParks?: number;
   /** Hours an approved work order may wait without a run before one attention item is raised (it is not released); 1..168, default 24. */
   readonly waitAttentionHours?: number;
+  /** How many changed lines a run's diff may carry; 100..20000, default 1500. */
+  readonly maxDiffLines?: number;
+  /** How many changed files a run's diff may carry; 1..200, default 30. */
+  readonly maxDiffFiles?: number;
   /** Whether an ordered gate list runs on its host as one sequence, each command still with its own result; default false. */
   readonly gateSequence?: boolean;
   /**
@@ -766,6 +770,10 @@ export interface ResolvedConductorPolicy {
   readonly maxSeatParks: number;
   /** Hours before a waiting approved work order raises an attention item (1..168, default 24). */
   readonly waitAttentionHours: number;
+  /** How many changed lines a run's diff may carry (100..20000, default 1500). */
+  readonly maxDiffLines: number;
+  /** How many changed files a run's diff may carry (1..200, default 30). */
+  readonly maxDiffFiles: number;
   /** Whether an ordered gate list runs on its host as one sequence (default false). */
   readonly gateSequence: boolean;
   /** Whether a review runs as a detached job that a later pass accepts from its receipt (default false). */
