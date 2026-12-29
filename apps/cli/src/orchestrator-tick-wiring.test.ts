@@ -7,6 +7,7 @@ import type { FleetInstallation } from '@fleet/installation';
 import {
   AgyOrchestratorModelAdapter,
   FileOrchestratorTickJournalAdapter,
+  leaseScratchDirectory,
   LocalExecutor,
   OpencodeOrchestratorModelAdapter,
   type CommandExecutorPort,
@@ -25,7 +26,7 @@ const REPO_URL = 'https://github.com/example/fleet-waves.git';
 const COMMIT = 'a'.repeat(40);
 const CLONE_DIR = '/srv/clones/fleet-waves';
 const NOW = '2026-12-29T12:00:00.000Z';
-const ULID = '01MB1DX14837YTFADPJEHTQQCH';
+const ULID = '01ARZ3NDEKTSV4RRFFQ69G5FAV';
 const OPERATOR_DIR = '/srv/operators/tick-facts';
 const READ_ONLY_AGENT = [
   {
@@ -204,7 +205,7 @@ afterEach(() => {
 });
 
 function durableStateDir(): string {
-  const dir = join(tmpdir(), `orchestrator-tick-wiring-${ULID}-${Math.random().toString(36).slice(2)}`);
+  const dir = join(tmpdir(), `orchestrator-tick-wiring-${process.pid}-${Math.random().toString(36).slice(2)}`);
   afterCleanups.push(() => {
     try {
       rmSync(dir, { recursive: true, force: true });
@@ -250,8 +251,20 @@ describe('orchestrator tick wiring', () => {
     expect(scratchCalls).toHaveLength(1);
     expect(built?.seats[0]?.executor).toBe(executors.get('host-a'));
     expect(built?.seats[0]?.modelExecutor).toBeInstanceOf(LocalExecutor);
-    expect(built?.seats[1]?.executor).toBe(executors.get('host-agy'));
-    expect(built?.seats[1]?.modelExecutor).toBe(executors.get('host-agy'));
+    expect(built?.seats[1]?.executor).toBe(executors.get('host-wt'));
+    expect(built?.seats[1]?.modelExecutor).toBe(executors.get('host-wt'));
+
+    await built!.seats[1]!.adapter.ask({
+      tickId: ULID,
+      prompt: 'read the brief',
+      snapshotText: '{}',
+      timeoutMs: 600_000,
+    });
+    expect(
+      executors.get('host-wt')?.calls.some((argv) =>
+        argv.some((part) => part.includes('agy-run')),
+      ),
+    ).toBe(true);
   });
 
   it('never builds an action port', async () => {
@@ -365,7 +378,7 @@ describe('orchestrator tick wiring', () => {
 
   it('shares the tick deadline between the usable seats', async () => {
     const { runtime, fails } = harnessOf();
-    fails.add('host-agy');
+    fails.add('host-wt');
     const built = await buildOrchestratorTick(runtime, {
       policy: policyOf({ chain: ['seat-opencode', 'seat-agy', 'seat-opencode-two'] }),
       expectedRepository: REPO_URL,
@@ -389,6 +402,58 @@ describe('orchestrator tick wiring', () => {
     });
     expect(built?.seats[0]?.worktreeRoot).toBe('/srv/wt/worktrees');
     expect(built?.seats[0]?.scratchDir).toBe('/srv/wt/worktrees/orchestrator-scratch/seat-agy');
-    expect(executors.get('host-agy')?.calls.some((argv) => argv.includes('/srv/wt/worktrees'))).toBe(true);
+    expect(executors.get('host-wt')?.calls.some((argv) => argv.includes('/srv/wt/worktrees'))).toBe(true);
+    expect(executors.get('host-agy')?.calls ?? []).toEqual([]);
+  });
+
+  it('does not refresh a scratch worktree while a model lease holds it', async () => {
+    const { runtime, executors } = harnessOf();
+    const lease = leaseScratchDirectory(
+      'opencode:runner-a',
+      '/srv/a/worktrees/orchestrator-scratch/seat-opencode',
+    );
+    expect(lease).not.toBeNull();
+    try {
+      const built = await buildOrchestratorTick(runtime, {
+        policy: policyOf({ chain: ['seat-opencode'] }),
+        expectedRepository: REPO_URL,
+      });
+      expect(built?.seats).toEqual([]);
+      expect(built?.notes).toEqual([
+        { kind: 'seat-dropped', seatId: 'seat-opencode', reason: 'scratch-prepare-failed' },
+        { kind: 'chain-empty' },
+      ]);
+      expect(executors.get('host-a')?.calls ?? []).toEqual([]);
+    } finally {
+      lease?.finish();
+    }
+  });
+
+  it('does not let a refused seat narrow the shared timeout', async () => {
+    const base = installationOf();
+    const withRefused = {
+      ...base,
+      seats: [
+        ...(base.seats ?? []),
+        {
+          id: 'seat-bad-model',
+          tool: 'opencode',
+          model: '--not-a-model',
+          roles: ['implementer'],
+          costClass: 'paid',
+        },
+      ],
+    } as FleetInstallation;
+    const { runtime } = harnessOf({ installation: withRefused });
+    const built = await buildOrchestratorTick(runtime, {
+      policy: policyOf({ chain: ['seat-opencode', 'seat-bad-model'] }),
+      expectedRepository: REPO_URL,
+    });
+    expect(built?.seats.map((seat) => seat.seatId)).toEqual(['seat-opencode']);
+    expect(built?.notes).toEqual([
+      { kind: 'seat-dropped', seatId: 'seat-bad-model', reason: 'model-refused' },
+    ]);
+    expect(built?.modelTimeoutMs).toBe(1_200_000);
+    expect(built?.seats[0]?.modelTimeoutMs).toBe(1_200_000);
   });
 });

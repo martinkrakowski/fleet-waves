@@ -18,6 +18,7 @@ import {
   createOpencodeAgentListReader,
   createOrchestratorScratchWorktree,
   FileOrchestratorTickJournalAdapter,
+  leaseScratchDirectory,
   LocalExecutor,
   OpencodeOrchestratorModelAdapter,
   OrchestratorSnapshotSourceAdapter,
@@ -139,15 +140,31 @@ function droppedNote(seatId: string, reason: OrchestratorTickDropReason): Orches
   return { kind: 'seat-dropped', seatId, reason };
 }
 
-/** An agy host with a `worktreeHost` uses that host's root, as the lane-runner candidates do. */
-function worktreeRootOf(installation: FleetInstallation | undefined, hostName: string): string | null {
+interface HostLocation {
+  readonly hostName: string;
+  readonly hostSpec: HostSection;
+  readonly worktreeRoot: string;
+}
+
+/**
+ * An agy host with a `worktreeHost` uses that host's root and executor, as the
+ * lane-runner candidates use that host's root: the scratch worktree and the
+ * model run on the filesystem that owns it, never across a path that names
+ * another host's directory.
+ */
+function hostLocationOf(
+  installation: FleetInstallation | undefined,
+  hostName: string,
+): HostLocation | null {
   const host = installation?.hosts?.[hostName];
   if (host === undefined) return null;
   const homeName = host.runner?.kind === 'agy' ? host.runner.worktreeHost : undefined;
-  const home = homeName === undefined ? host : installation?.hosts?.[homeName];
+  const effectiveName = homeName ?? hostName;
+  const home = effectiveName === hostName ? host : installation?.hosts?.[effectiveName];
   if (home?.runner === undefined) return null;
   const root = home.worktreeRoot?.trim();
-  return root === undefined || root === '' ? null : root;
+  if (root === undefined || root === '') return null;
+  return { hostName: effectiveName, hostSpec: home, worktreeRoot: root };
 }
 
 function opencodePortOf(spec: HostSection): number | null {
@@ -181,29 +198,35 @@ function candidateFor(
   if (scratch === undefined || scratch.host.trim() === '' || scratch.cloneDir.trim() === '') {
     return { candidate: null, note: droppedNote(seatId, 'scratch-missing') };
   }
-  const hostName = scratch.host;
-  const resolved = runtime.executorForHostName(hostName);
-  if (!resolved.ok) return { candidate: null, note: droppedNote(seatId, 'executor-unavailable') };
-  const hostSpec = runtime.installation?.hosts?.[hostName];
-  const worktreeRoot = worktreeRootOf(runtime.installation, hostName);
-  if (hostSpec === undefined || worktreeRoot === null) {
+  const location = hostLocationOf(runtime.installation, scratch.host);
+  if (location === null) {
     return { candidate: null, note: droppedNote(seatId, 'worktree-root-missing') };
   }
-  if (tool === 'opencode' && opencodePortOf(hostSpec) === null) {
+  const resolved = runtime.executorForHostName(location.hostName);
+  if (!resolved.ok) return { candidate: null, note: droppedNote(seatId, 'executor-unavailable') };
+  if (tool === 'opencode' && opencodePortOf(location.hostSpec) === null) {
     return { candidate: null, note: droppedNote(seatId, 'port-missing') };
   }
   return {
     candidate: {
       seat,
       tool,
-      hostName,
+      hostName: location.hostName,
       cloneDir: scratch.cloneDir,
-      worktreeRoot,
-      hostSpec,
+      worktreeRoot: location.worktreeRoot,
+      hostSpec: location.hostSpec,
       executor: resolved.executor,
     },
     note: null,
   };
+}
+
+/** The scratch lease key the model adapters use, so preparation never races a model lease. */
+function scratchLeaseScopeOf(candidate: Candidate): string {
+  if (candidate.tool === 'agy') return 'agy';
+  const transport = candidate.hostSpec.transport === 'ssh' ? 'ssh' : 'local';
+  if (transport !== 'ssh') return 'opencode:local';
+  return `opencode:${candidate.hostSpec.sshAlias?.trim() ?? ''}`;
 }
 
 /** Resolves every chain seat once and prepares its scratch worktree once per tick. */
@@ -228,7 +251,17 @@ async function prepareCandidates(
       ...(expectedRepository !== undefined ? { expectedRepository } : {}),
       executor: candidate.executor,
     });
-    const prepared = await scratch.prepare();
+    const lease = leaseScratchDirectory(scratchLeaseScopeOf(candidate), scratch.scratchDir);
+    if (lease === null) {
+      notes.push(droppedNote(seatId, 'scratch-prepare-failed'));
+      continue;
+    }
+    let prepared;
+    try {
+      prepared = await scratch.prepare();
+    } finally {
+      lease.finish();
+    }
     if (!prepared.ok) {
       notes.push(droppedNote(seatId, 'scratch-prepare-failed'));
       continue;
@@ -311,6 +344,69 @@ function sourceOptionsOf(
   };
 }
 
+interface BuiltSeat {
+  readonly candidate: PreparedSeat;
+  readonly adapter: OrchestratorModelPort;
+}
+
+function seatOfBuilt(
+  built: BuiltSeat,
+  modelTimeoutMs: number,
+  ocmExecutor: CommandExecutorPort,
+): OrchestratorTickSeat {
+  const candidate = built.candidate;
+  return {
+    seatId: candidate.seat.id,
+    tool: candidate.tool,
+    model: candidate.seat.model,
+    hostName: candidate.hostName,
+    worktreeRoot: candidate.worktreeRoot,
+    scratchDir: candidate.scratch.scratchDir,
+    scratch: candidate.scratch,
+    executor: candidate.executor,
+    modelExecutor: candidate.tool === 'agy' ? candidate.executor : ocmExecutor,
+    modelTimeoutMs,
+    adapter: built.adapter,
+  };
+}
+
+/**
+ * Builds the model adapters and shares the deadline only among seats whose
+ * adapter could be constructed, so a refused seat never narrows the budget of
+ * the usable ones.
+ */
+function buildUsableSeats(
+  prepared: readonly PreparedSeat[],
+  options: OrchestratorTickOptions,
+  tickDeadlineMs: number,
+  ocmExecutor: CommandExecutorPort,
+  notes: OrchestratorTickNote[],
+): { readonly seats: OrchestratorTickSeat[]; readonly modelTimeoutMs: number } {
+  let remaining = prepared;
+  while (remaining.length > 0) {
+    const modelTimeoutMs = Math.floor(tickDeadlineMs / remaining.length);
+    const built: BuiltSeat[] = [];
+    for (const candidate of remaining) {
+      try {
+        built.push({
+          candidate,
+          adapter: modelAdapterFor(candidate, options, modelTimeoutMs, ocmExecutor),
+        });
+      } catch {
+        notes.push(droppedNote(candidate.seat.id, 'model-refused'));
+      }
+    }
+    if (built.length === remaining.length) {
+      return {
+        seats: built.map((entry) => seatOfBuilt(entry, modelTimeoutMs, ocmExecutor)),
+        modelTimeoutMs,
+      };
+    }
+    remaining = built.map((entry) => entry.candidate);
+  }
+  return { seats: [], modelTimeoutMs: 0 };
+}
+
 /** Composes the shadow tick, or `undefined` when the effective mode is off. */
 export async function buildOrchestratorTick(
   runtime: OrchestratorTickRuntime,
@@ -332,28 +428,14 @@ export async function buildOrchestratorTick(
     policy,
     options.expectedRepository,
   );
-  const modelTimeoutMs = prepared.length === 0 ? 0 : Math.floor(tickDeadlineMs / prepared.length);
   const ocmExecutor = options.ocmExecutor ?? new LocalExecutor();
-  const seats: OrchestratorTickSeat[] = [];
-  for (const candidate of prepared) {
-    try {
-      seats.push({
-        seatId: candidate.seat.id,
-        tool: candidate.tool,
-        model: candidate.seat.model,
-        hostName: candidate.hostName,
-        worktreeRoot: candidate.worktreeRoot,
-        scratchDir: candidate.scratch.scratchDir,
-        scratch: candidate.scratch,
-        executor: candidate.executor,
-        modelExecutor: candidate.tool === 'agy' ? candidate.executor : ocmExecutor,
-        modelTimeoutMs,
-        adapter: modelAdapterFor(candidate, options, modelTimeoutMs, ocmExecutor),
-      });
-    } catch {
-      notes.push(droppedNote(candidate.seat.id, 'model-refused'));
-    }
-  }
+  const { seats, modelTimeoutMs } = buildUsableSeats(
+    prepared,
+    options,
+    tickDeadlineMs,
+    ocmExecutor,
+    notes,
+  );
   const finalNotes: readonly OrchestratorTickNote[] =
     seats.length === 0 ? [...notes, { kind: 'chain-empty' } as const] : notes;
   const dependencies: RunOrchestratorTickDependencies | null =
