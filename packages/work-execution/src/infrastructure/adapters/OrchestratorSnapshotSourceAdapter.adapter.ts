@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import type { AttemptRepositoryPort } from "../../application/ports/out/AttemptRepositoryPort.out-port.js";
 import type { ConductorHaltPort } from "../../application/ports/out/ConductorHaltPort.out-port.js";
 import type { ConductorPassTracePort } from "../../application/ports/out/ConductorPassTracePort.out-port.js";
@@ -53,6 +55,7 @@ import type {
   OrchestratorSnapshotPr,
   OrchestratorSnapshotRun,
   OrchestratorSnapshotUnit,
+  OrchestratorSnapshotUnitWhy,
   OrchestratorSource,
 } from "../../domain/orchestrator-snapshot.js";
 import {
@@ -62,12 +65,24 @@ import {
   TIMING_STAGES,
   type TimingStage,
 } from "../../domain/stage-timings.js";
+import {
+  comparablePaths,
+  readUnitFacts,
+  type OrchestratorUnitFacts,
+  type OrchestratorUnitFactsLane,
+  type OrchestratorUnitFactsOrder,
+  type OrchestratorUnitFactsUnit,
+} from "./OrchestratorUnitFacts.helper.js";
 
 /** The most runs read and handed on: the domain's plain-data bound. */
 const MAX_RUNS = 4096;
 const UNKNOWN_STATE = "unknown";
 const SHA_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_OPEN_PULL_REQUESTS = 1000;
+/** The most open pull requests whose changed files one snapshot reads. */
+const MAX_PULL_REQUESTS_WITH_FILES = 30;
+/** The timeout of one pull request's changed-file read. */
+const PULL_REQUEST_FILES_TIMEOUT_MS = 10_000;
 const MAX_LABELS_PER_PULL_REQUEST = 64;
 const MAX_PLANS = 1000;
 const MAX_LANES_PER_PLAN = 300;
@@ -183,7 +198,10 @@ export interface OrchestratorSnapshotSourceAdapterOptions {
     "listActiveReservations"
   >;
   readonly attemptRepo?: Pick<AttemptRepositoryPort, "listAllAttempts">;
-  readonly forgeRead?: Pick<ForgeReadPort, "listOpenPullRequestsByBase">;
+  readonly forgeRead?: Pick<
+    ForgeReadPort,
+    "listOpenPullRequestsByBase" | "readPullRequestChangedFiles"
+  >;
   readonly lanePlans?: Pick<LanePlanRepositoryPort, "listLanePlans">;
   readonly findingsLog?: Pick<FindingsLogPort, "listRecentFindings">;
   readonly tickJournal?: Pick<OrchestratorTickJournalPort, "list">;
@@ -194,6 +212,10 @@ export interface OrchestratorSnapshotSourceAdapterOptions {
   >;
   readonly releaseStore?: Pick<ReleaseStorePort, "peekAnyOpenOperation">;
   readonly releaseRoot?: string;
+  /** The operator tick directory the unit facts are read from. */
+  readonly operatorDir?: string;
+  /** The digest of one brief or notes file; a standard SHA-256 when it is absent. */
+  readonly sha256?: (bytes: Uint8Array) => string;
   readonly hosts: readonly OrchestratorSnapshotHost[];
   readonly baseBranch: string;
   readonly nowIso: () => string;
@@ -210,6 +232,24 @@ interface RunSourceResult {
 interface OperationsSourceResult {
   readonly halt: "clear" | "halted";
   readonly operations: OrchestratorSnapshotOperations;
+}
+
+/** The open pull requests of one read and whether the list could be read. */
+interface PullRequestFacts {
+  readonly pullRequests: readonly OrchestratorSnapshotPr[];
+  readonly available: boolean;
+}
+
+/** The units of one read and the operator day state they were read with. */
+interface UnitSourceFacts {
+  readonly units: readonly OrchestratorSnapshotUnit[];
+  readonly dayState: string | null;
+}
+
+/** One plan lane with the input the unit-facts helper reads it with. */
+interface PlanLane {
+  readonly record: PlannedLaneRecord;
+  readonly input: OrchestratorUnitFactsLane;
 }
 
 type SnapshotPendingIntent = OrchestratorSnapshotPendingIntent | "none" | null;
@@ -473,14 +513,134 @@ function afterRefsResolved(
   return true;
 }
 
-function mapUnits(
-  plans: readonly LanePlanRecord[],
-): readonly OrchestratorSnapshotUnit[] {
-  const lanesByRef = new Map<string, PlannedLaneRecord>();
+/** The tier of one lane as the helper reads it: an unknown tier is no tier. */
+function planTierOf(tier: unknown): 0 | 1 | 2 | null {
+  if (tier === 0 || tier === 1 || tier === 2) {
+    return tier;
+  }
+  return null;
+}
+
+/** The digest of one file's bytes, as a review receipt records it. */
+function sha256Of(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** Every lane of every plan, in plan order, with the helper's input for it. */
+function planLanesOf(plans: readonly LanePlanRecord[]): readonly PlanLane[] {
+  const lanes: PlanLane[] = [];
+  let unitCount = 0;
   for (const plan of plans) {
     if (plan.lanes.length > MAX_LANES_PER_PLAN) {
       throw new Error("lane plan too large");
     }
+    for (const lane of plan.lanes) {
+      if (lane.status !== "dropped" && lane.mergedPr === null) {
+        unitCount += 1;
+        if (unitCount > MAX_UNITS) {
+          throw new Error("unit list too large");
+        }
+      }
+      lanes.push({
+        record: lane,
+        input: {
+          lane: lane.laneId,
+          planTier: planTierOf(lane.tier),
+          merged: lane.mergedPr !== null,
+        },
+      });
+    }
+  }
+  return lanes;
+}
+
+/**
+ * The reason one unit is not ready. The codes stand in a fixed order: every
+ * known reason wins over the unknown one, and a merged lane never reaches here.
+ */
+function unitWhy(
+  lane: PlannedLaneRecord,
+  facts: OrchestratorUnitFactsUnit,
+  afterRefs: boolean,
+): OrchestratorSnapshotUnitWhy {
+  if (facts.merged) {
+    return "merged";
+  }
+  if (lane.status === "deferred" || facts.held === true) {
+    return "held";
+  }
+  if (facts.approvedOrder === true) {
+    return "has-order";
+  }
+  if (facts.briefFiles === false) {
+    return "no-brief";
+  }
+  if (!afterRefs || facts.dependenciesMerged === false) {
+    return "deps-unmerged";
+  }
+  if (facts.pathsFree === false) {
+    return "paths-busy";
+  }
+  return "unknown";
+}
+
+/**
+ * One unit of the snapshot. Without an operator directory no fact is known:
+ * the unit keeps the plan's tier and hold and is not ready.
+ */
+function mapUnit(
+  lane: PlannedLaneRecord,
+  facts: OrchestratorUnitFactsUnit | null,
+  afterRefs: boolean,
+): OrchestratorSnapshotUnit {
+  if (facts === null) {
+    const hold = lane.status === "deferred";
+    return {
+      lane: lane.laneId,
+      ready: false,
+      hold,
+      tier2: lane.tier !== 0 && lane.tier !== 1,
+      fableReviewedBrief: false,
+      title: null,
+      tierText: null,
+      why: hold ? "held" : "unknown",
+      reviewEvidence: "none",
+      pathsFree: null,
+    };
+  }
+  const tier2 = facts.tier2 !== false;
+  const hold = lane.status === "deferred" || facts.held === true;
+  const ready =
+    lane.status === "planned" &&
+    facts.briefFiles === true &&
+    facts.held === false &&
+    facts.merged === false &&
+    facts.approvedOrder === false &&
+    afterRefs &&
+    facts.dependenciesMerged === true &&
+    facts.pathsFree === true &&
+    (!tier2 || facts.reviewed === true);
+  return {
+    lane: lane.laneId,
+    ready,
+    hold,
+    tier2,
+    fableReviewedBrief: facts.reviewed === true,
+    title: facts.title,
+    tierText: facts.tierText,
+    why: ready ? null : unitWhy(lane, facts, afterRefs),
+    reviewEvidence: facts.reviewed === true ? "receipt-unverified" : "none",
+    pathsFree: facts.pathsFree,
+  };
+}
+
+function mapUnits(
+  plans: readonly LanePlanRecord[],
+  lanes: readonly PlanLane[],
+  facts: readonly OrchestratorUnitFactsUnit[] | null,
+): readonly OrchestratorSnapshotUnit[] {
+  const lanesByRef = new Map<string, PlannedLaneRecord>();
+  for (const plan of plans) {
     for (const lane of plan.lanes) {
       lanesByRef.set(
         planLaneKey(plan.projectId, plan.planId, lane.laneId),
@@ -490,22 +650,13 @@ function mapUnits(
   }
 
   const units: OrchestratorSnapshotUnit[] = [];
-  for (const plan of plans) {
-    for (const lane of plan.lanes) {
-      if (lane.status === "dropped" || lane.mergedPr !== null) {
-        continue;
-      }
-      const ready =
-        lane.status === "planned" && afterRefsResolved(lane, lanesByRef);
-      units.push({
-        lane: lane.laneId,
-        ready,
-        hold: lane.status === "deferred",
-        // An unknown tier is read as Tier 2: the snapshot type has no unknown tier.
-        tier2: lane.tier !== 0 && lane.tier !== 1,
-        fableReviewedBrief: false,
-      });
+  for (let index = 0; index < lanes.length; index += 1) {
+    const lane = lanes[index]!.record;
+    if (lane.status === "dropped" || lane.mergedPr !== null) {
+      continue;
     }
+    const unitFacts = facts === null ? null : facts[index] ?? null;
+    units.push(mapUnit(lane, unitFacts, afterRefsResolved(lane, lanesByRef)));
   }
   return orderedUnits(units);
 }
@@ -888,6 +1039,22 @@ interface WorkOrderFacts {
   readonly id: string;
   readonly state: WorkOrderStateValue;
   readonly updatedAtIso: unknown;
+  readonly ownedPaths: readonly string[] | null;
+}
+
+/** A list of plain strings, or null when the value is not such a list. */
+function stringListOf(value: unknown): readonly string[] | null {
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const list: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") {
+      return null;
+    }
+    list.push(item);
+  }
+  return list;
 }
 
 /** The identity and lifecycle state of one work-order row. */
@@ -910,10 +1077,32 @@ function workOrderFactsOf(value: unknown): WorkOrderFacts | null {
     id,
     state: state as WorkOrderStateValue,
     updatedAtIso: ownDataProperty(value, "updatedAtIso"),
+    ownedPaths: stringListOf(ownDataProperty(value, "ownedPaths")),
   };
 }
 
-/** Read and validate every work-order row before any approved-order fact is derived. */
+/**
+ * The orders that hold their unit and their paths: every one that is not merged
+ * or stopped, so also one that is being built. Null when they cannot be read.
+ * An order without paths, or with one that cannot be compared, has unknown paths.
+ */
+function activeOrdersOf(
+  workOrders: readonly WorkOrderFacts[] | null,
+): readonly OrchestratorUnitFactsOrder[] | null {
+  if (workOrders === null) {
+    return null;
+  }
+  const orders: OrchestratorUnitFactsOrder[] = [];
+  for (const order of workOrders) {
+    if (order.state === "merged" || order.state === "stopped") {
+      continue;
+    }
+    orders.push({ id: order.id, ownedPaths: comparablePaths(order.ownedPaths ?? []) });
+  }
+  return orders;
+}
+
+/** Read and validate every work-order row before any order fact is derived. */
 async function readWorkOrderFacts(
   workOrderRepo: Pick<WorkOrderRepositoryPort, "listWorkOrdersByProject">,
   notes: Set<string>,
@@ -1273,8 +1462,14 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     const unavailable: OrchestratorSource[] = [];
     const notes = new Set<string>();
     const runSource = await this.readRuns(takenAt, unavailable, notes);
-    const openPrs = await this.readPullRequests(unavailable, notes);
-    const units = await this.readUnits(unavailable, notes);
+    const workOrders = await this.readWorkOrders(notes);
+    const pullRequests = await this.readPullRequests(unavailable, notes);
+    const unitSource = await this.readUnits(
+      unavailable,
+      notes,
+      workOrders,
+      pullRequests,
+    );
     const findings = await this.readFindings(takenAt, unavailable, notes);
     const reservations = await this.readReservations(notes);
     let crashedStarts = 0;
@@ -1298,14 +1493,16 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       usableRunSource,
       reservations,
       notes,
+      unitSource.dayState,
+      workOrders,
     );
     return {
       takenAt,
       halt: operationsSource.halt,
       runs: usableRunSource.runs,
       crashedStarts: usableRunSource.available ? crashedStarts : 0,
-      openPrs,
-      units,
+      openPrs: pullRequests.pullRequests,
+      units: unitSource.units,
       findings,
       sourcesUnavailable: unavailable,
       ops: operationsSource.operations,
@@ -1610,6 +1807,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     takenAt: string,
     runSource: RunSourceResult,
     notes: Set<string>,
+    workOrders: readonly WorkOrderFacts[] | null,
   ): Promise<{
     readonly entries: readonly {
       readonly workOrderId: string;
@@ -1617,15 +1815,6 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     }[];
     readonly total: number;
   } | null> {
-    const workOrderRepo = this.options.workOrderRepo;
-    if (
-      workOrderRepo === undefined ||
-      typeof workOrderRepo.listWorkOrdersByProject !== "function"
-    ) {
-      addNote(notes, "workOrderRepo");
-      return null;
-    }
-    const workOrders = await readWorkOrderFacts(workOrderRepo, notes);
     if (workOrders === null) {
       return null;
     }
@@ -1668,6 +1857,8 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     runSource: RunSourceResult,
     reservations: readonly CapacityReservationRecord[] | null,
     notes: Set<string>,
+    dayState: string | null,
+    workOrders: readonly WorkOrderFacts[] | null,
   ): Promise<OperationsSourceResult> {
     const halt = await this.readHalt(takenAt, notes);
     const passMinutes = await this.readPassMinutes(notes);
@@ -1677,6 +1868,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       takenAt,
       runSource,
       notes,
+      workOrders,
     );
     const release = await readReleaseFact(takenAt, this.options);
     if (release.note !== null) {
@@ -1692,7 +1884,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
         gateRuns,
         queuedStarts: null,
         approvedWithoutRun,
-        dayState: null,
+        dayState,
         notes: orderedNotes(notes),
       },
     };
@@ -1770,7 +1962,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
   private async readPullRequests(
     unavailable: OrchestratorSource[],
     notes: Set<string>,
-  ): Promise<readonly OrchestratorSnapshotPr[]> {
+  ): Promise<PullRequestFacts> {
     const forgeRead = this.options.forgeRead;
     if (
       forgeRead === undefined ||
@@ -1778,7 +1970,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     ) {
       addNote(notes, "forgeRead");
       unavailable.push("prs");
-      return [];
+      return { pullRequests: [], available: false };
     }
     try {
       const result = await forgeRead.listOpenPullRequestsByBase({
@@ -1800,18 +1992,117 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
         // An item that cannot be read would make the list look complete.
         throw new Error("unreadable pull request");
       }
-      return mapped as OrchestratorSnapshotPr[];
+      return {
+        pullRequests: mapped as OrchestratorSnapshotPr[],
+        available: true,
+      };
     } catch {
       addNote(notes, "forgeRead", true);
       unavailable.push("prs");
-      return [];
+      return { pullRequests: [], available: false };
+    }
+  }
+
+  /**
+   * The changed files of every open pull request. The list is null when it
+   * cannot be read in full: more open pull requests than the bound, an absent
+   * method, a failed read or an unreadable file list.
+   */
+  private async readOpenPullRequestFiles(
+    pullRequests: PullRequestFacts,
+  ): Promise<readonly string[] | null> {
+    if (!pullRequests.available) {
+      return null;
+    }
+    if (pullRequests.pullRequests.length > MAX_PULL_REQUESTS_WITH_FILES) {
+      return null;
+    }
+    const forgeRead = this.options.forgeRead;
+    if (
+      forgeRead === undefined ||
+      typeof forgeRead.readPullRequestChangedFiles !== "function"
+    ) {
+      return null;
+    }
+    const readPullRequestChangedFiles =
+      forgeRead.readPullRequestChangedFiles.bind(forgeRead);
+    const answers = await Promise.all(
+      pullRequests.pullRequests.map(async (pullRequest): Promise<unknown> => {
+        try {
+          return await readPullRequestChangedFiles({
+            pullRequestNumber: pullRequest.number,
+            timeoutMs: PULL_REQUEST_FILES_TIMEOUT_MS,
+          });
+        } catch {
+          return null;
+        }
+      }),
+    );
+    const files: string[] = [];
+    for (const answer of answers) {
+      if (
+        !isRecord(answer) ||
+        answer.outcome !== "found" ||
+        !Array.isArray(answer.files)
+      ) {
+        return null;
+      }
+      const list: readonly unknown[] = answer.files;
+      for (const file of list) {
+        if (typeof file !== "string") {
+          return null;
+        }
+        files.push(file);
+      }
+    }
+    return files;
+  }
+
+  /** The work-order rows of one read, read once for the units and the operations. */
+  private async readWorkOrders(
+    notes: Set<string>,
+  ): Promise<readonly WorkOrderFacts[] | null> {
+    const workOrderRepo = this.options.workOrderRepo;
+    if (
+      workOrderRepo === undefined ||
+      typeof workOrderRepo.listWorkOrdersByProject !== "function"
+    ) {
+      addNote(notes, "workOrderRepo");
+      return null;
+    }
+    return readWorkOrderFacts(workOrderRepo, notes);
+  }
+
+  /** The facts of every plan lane, read from the operator directory. */
+  private async readPlanUnitFacts(
+    lanes: readonly PlanLane[],
+    workOrders: readonly WorkOrderFacts[] | null,
+    pullRequests: PullRequestFacts,
+  ): Promise<OrchestratorUnitFacts | null> {
+    const operatorDir = this.options.operatorDir;
+    if (operatorDir === undefined || operatorDir.length === 0) {
+      return null;
+    }
+    const openPullRequestFiles = await this.readOpenPullRequestFiles(pullRequests);
+    try {
+      return await readUnitFacts({
+        dir: operatorDir,
+        lanes: lanes.map((lane) => lane.input),
+        approvedOrders: activeOrdersOf(workOrders),
+        openPullRequestFiles,
+        sha256: this.options.sha256 ?? sha256Of,
+      });
+    } catch {
+      return null;
     }
   }
 
   private async readUnits(
     unavailable: OrchestratorSource[],
     notes: Set<string>,
-  ): Promise<readonly OrchestratorSnapshotUnit[]> {
+    workOrders: readonly WorkOrderFacts[] | null,
+    pullRequests: PullRequestFacts,
+  ): Promise<UnitSourceFacts> {
     const lanePlans = this.options.lanePlans;
     if (
       lanePlans === undefined ||
@@ -1819,7 +2110,7 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
     ) {
       addNote(notes, "lanePlans");
       unavailable.push("units");
-      return [];
+      return { units: [], dayState: null };
     }
     try {
       const plans = await lanePlans.listLanePlans();
@@ -1829,11 +2120,16 @@ export class OrchestratorSnapshotSourceAdapter implements OrchestratorSnapshotSo
       if (plans.length > MAX_PLANS) {
         throw new Error("lane plan list too large");
       }
-      return mapUnits(plans);
+      const lanes = planLanesOf(plans);
+      const facts = await this.readPlanUnitFacts(lanes, workOrders, pullRequests);
+      return {
+        units: mapUnits(plans, lanes, facts?.units ?? null),
+        dayState: facts?.dayState ?? null,
+      };
     } catch {
       addNote(notes, "lanePlans", true);
       unavailable.push("units");
-      return [];
+      return { units: [], dayState: null };
     }
   }
 

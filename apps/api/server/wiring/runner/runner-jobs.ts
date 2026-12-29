@@ -70,6 +70,8 @@ export interface RunnerJobDeps {
   readonly registry?: RunnerRegistry;
   /** The host the job must run on. */
   readonly hostName?: string;
+  /** When the attempt of the job was created, in milliseconds, as the conductor's records have it. */
+  readonly createdAt?: number;
   /** Reads the captured outcome of a job; defaults to the lease store's reader. */
   readonly readOutcome?: (jobId: string) => OutcomeRead;
 }
@@ -259,6 +261,7 @@ export function handleSubmitRunnerJob(rawBody: unknown, deps: RunnerJobDeps = {}
       epoch: args.epoch,
       ttlMs: START_LEASE_TTL_MS,
       ...(args.jobId.startsWith(`${args.attemptId}.p`) ? { maxQueueAgeMs: START_MAX_QUEUE_AGE_MS } : {}),
+      ...(deps.createdAt === undefined ? {} : { createdAt: deps.createdAt }),
       trailing: [{ type: "job", verb: "lane.dispatch", args: jobFrameArgs(args) }],
     };
     const result = (deps.store ?? getLeaseStore()).enqueue(target, spec);
@@ -272,6 +275,8 @@ export function handleSubmitRunnerJob(rawBody: unknown, deps: RunnerJobDeps = {}
       case "stale-epoch":
       case "cancelled":
         return refuse(409);
+      // Nothing was queued by this request, and unlike a 409 it says nothing about an earlier one.
+      case "recovering":
       case "queue-full":
         return refuse(429);
       default:
